@@ -58,7 +58,7 @@ pub(super) struct Stand {
     pub driven: bool,
 }
 impl Root {
-    pub(super) fn stand(&self, seconds: f32, lookup: &mut impl FnMut(&str) -> Option<Presentation>) -> Stand {
+    pub(super) fn stand(&self, seconds: f32, lookup: &impl Fn(&str) -> Option<Presentation>) -> Stand {
         match self.controller.as_deref().and_then(lookup) {
             Some(state) => Stand { parent: placement::driven(&state, self.relative), state, driven: true },
             None => Stand {
@@ -153,9 +153,8 @@ pub(super) struct Ready {
 impl Ready {
     /// Find the actors with a skeleton again, after the list has changed.
     pub fn find(&mut self, roots: &[Root], catalog: &Catalog) {
-        let rigged = |r: &Root| r.parts.iter().any(|p| !catalog.models[p.slot].rig.is_empty());
         self.rigged.clear();
-        self.rigged.extend(roots.iter().enumerate().filter(|(_, r)| rigged(r)).map(|(i, _)| i));
+        self.rigged.extend(roots.iter().enumerate().filter(|(_, r)| r.rigged(catalog)).map(|(i, _)| i));
     }
     fn least(&self) -> usize {
         #[cfg(test)]
@@ -177,7 +176,7 @@ impl Ready {
         joints: Option<(&History, f32)>,
         viewmodel_preview: Option<Mat4>,
         skips: impl Fn(usize) -> bool,
-        lookup: &mut impl FnMut(&str) -> Option<Presentation>,
+        lookup: &impl Fn(&str) -> Option<Presentation>,
     ) {
         self.actors.clear();
         self.work.clear();

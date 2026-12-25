@@ -179,7 +179,7 @@ impl Snapshot {
 impl Renderer {
     async fn read_cluster_cut(&self,c:&Cuts)->JsResult<Snapshot>{
         if c.frame==0{return Err(err("draw a frame before reading cluster decisions"))}
-        let parts=[&c.feedback,&c.commands,&c.status,&c.grants];
+        let parts=[&c.feedback,c.latest().1,&c.status,&c.grants];
         let buffer=self.staging(parts.iter().map(|b|b.size() as usize).sum());
         let mut encoder=self.device.create_command_encoder(&Default::default());
         let mut offset=0;

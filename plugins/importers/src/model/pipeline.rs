@@ -411,9 +411,15 @@ impl Source {
             Some(Value::Bool(v)) => *v,
             Some(_) => bail!("keepFoliage must be true or false"),
         };
+        let levels = Between::read(settings, requested, coarse, threshold)?;
+        ensure!(
+            levels.is_empty() || self.atlas_coarse.is_empty() && self.rig.morphs.is_empty(),
+            "levels needs a model without blend shapes and baked UVs"
+        );
         let coarse_policy = SimplifyPolicy {
             lock_borders,
             max_error: max_coarse_error,
+            paint: !levels.is_empty(),
         };
         let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
@@ -848,6 +854,47 @@ impl Source {
             high.push([info.first, info.count]);
             pack.model.pieces.push(piece);
         }
+        ensure!(
+            deferred || levels.is_empty(),
+            "levels has nothing to go between: this model has no more than coarseTriangles"
+        );
+        // They follow the finest level on its page, each reduced from that.
+        let fine_vertices = pack.detail.vertices.len();
+        let fine_triangles = pack.detail.indices.len() / 3;
+        let mut delivered = Vec::new();
+        for level in &levels {
+            let counts: Vec<usize> = high.iter().map(|r: &[u32; 2]| r[1] as usize / 3).collect();
+            let budgets = optimize::allocate_coarse_budgets(&counts, level.triangles);
+            let mut scratch = vec![u32::MAX; fine_vertices];
+            let mut error = 0f32;
+            let before = pack.detail.indices.len();
+            let mut ranges = Vec::with_capacity(high.len());
+            for ((piece, &[first, count]), &budget) in pack.model.pieces.iter_mut().zip(&high).zip(&budgets) {
+                let look = RawPiece {
+                    vertices: Vec::new(),
+                    targets: Vec::new(),
+                    indices: Vec::new(),
+                    node: piece.node,
+                    skin: piece.skin,
+                    material: piece.material.clone(),
+                    material_name: piece.material_name.clone(),
+                    tress: piece.tress,
+                };
+                let ids = pack.detail.indices[first as usize..(first + count) as usize].to_vec();
+                let fine = optimize::extract_chunk_piece(&pack.detail.vertices, &ids, &look, &mut scratch);
+                let mut low = reduce_with(&fine, budget, true, coarse_policy, &mut error)?;
+                optimize::weld(&mut low);
+                optimize::reorder(&mut low)?;
+                let info = append(&mut pack.detail, low)?;
+                for k in 0..3 {
+                    piece.min[k] = piece.min[k].min(info.min[k]);
+                    piece.max[k] = piece.max[k].max(info.max[k]);
+                }
+                ranges.push([info.first, info.count]);
+            }
+            delivered.push(json!({"below": level.below, "triangles": (pack.detail.indices.len() - before) / 3}));
+            pack.model.steps.push(art::visual::Step { below: level.below, ranges });
+        }
         if deferred {
             pack.model.detail = Some(Detail {
                 page: 0,
@@ -884,7 +931,7 @@ impl Source {
                 self.warnings.insert("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.".into());
             }
         }
-        let delivered_triangles = pack.detail.indices.len().max(pack.stream.indices.len()) / 3;
+        let delivered_triangles = fine_triangles.max(pack.stream.indices.len() / 3);
         let cluster_eligible = pack.model.rig.morphs.is_empty()
             && pack.model.pieces.iter().all(|p| {
                 p.morph.is_none()
@@ -916,6 +963,9 @@ impl Source {
             "vertices":pack.detail.vertices.len().max(pack.stream.vertices.len()),"parts":pack.model.pieces.len(),
             "inputParts":source_pieces,"nodes":source_nodes,"runtimeNodes":rig.nodes.len(),"skins":rig.skins.len(),"joints":rig.joint_count(),"clips":clips,
             "min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"meters":true,"warnings":self.warnings});
+        if !delivered.is_empty() {
+            report["levels"] = json!(delivered);
+        }
         if welded_vertices > 0 {
             report["weldedVertices"] = json!(welded_vertices);
         }
@@ -1124,6 +1174,50 @@ fn append_shared(
 struct SimplifyPolicy {
     lock_borders: bool,
     max_error: Option<f32>,
+    /// Count a change of vertex colour as an error.
+    paint: bool,
+}
+/// What a change of a vertex colour from none to all of one channel costs, as
+/// a part of the size of the piece.
+const PAINT: f32 = 0.02;
+/// Most levels between the finest and the coarse one.
+const MAX_BETWEEN: usize = 6;
+/// A level that `levels` asks for.
+struct Between {
+    triangles: usize,
+    below: f32,
+}
+impl Between {
+    /// From fine to coarse.
+    fn read(settings: &Value, fine: usize, coarse: usize, threshold: u32) -> Result<Vec<Self>> {
+        let list = match settings.get("levels") {
+            None | Some(Value::Null) => return Ok(Vec::new()),
+            Some(Value::Array(list)) => list,
+            Some(_) => bail!("levels must be a list like [{{\"triangles\":1200,\"below\":300}}]"),
+        };
+        ensure!(list.len() <= MAX_BETWEEN, "levels holds at most {MAX_BETWEEN} entries");
+        let mut out = Vec::<Self>::new();
+        for (i, level) in list.iter().enumerate() {
+            let fields = level.as_object().with_context(|| format!("levels[{i}] must be an object with triangles and below"))?;
+            if let Some(other) = fields.keys().find(|k| *k != "triangles" && *k != "below") {
+                bail!("levels[{i}] has an unknown field {other:?}. It takes triangles and below");
+            }
+            let triangles = level["triangles"].as_u64().with_context(|| format!("levels[{i}].triangles must be a whole number"))? as usize;
+            let below = level["below"].as_f64().with_context(|| format!("levels[{i}].below must be a size in pixels"))? as f32;
+            let finer = out.last().map_or(fine, |l| l.triangles);
+            ensure!(
+                triangles < finer && triangles > coarse,
+                "levels[{i}].triangles must lie below that of the level before, or triangles ({finer}), and above coarseTriangles ({coarse})"
+            );
+            let limit = out.last().map_or(8192., |l| l.below);
+            ensure!(
+                below >= threshold as f32 && (below < limit || out.is_empty() && below == limit),
+                "levels[{i}].below must lie below that of the level before (at most 8192) and not below threshold ({threshold})"
+            );
+            out.push(Self { triangles, below });
+        }
+        Ok(out)
+    }
 }
 fn reduce(piece: &RawPiece, limit: usize, coarse: bool) -> Result<RawPiece> {
     let mut err = 0.0f32;
@@ -1190,6 +1284,10 @@ fn simplify_piece_with(
         if has_wind {
             weights.push(0.08);
         }
+        let painted = policy.paint && v.iter().any(|p| p.color != v[0].color);
+        if painted {
+            weights.extend([PAINT; 4]);
+        }
         let mut attr = Vec::with_capacity(v.len() * weights.len());
         for (vi, p) in v.iter().enumerate() {
             attr.extend([
@@ -1213,10 +1311,16 @@ fn simplify_piece_with(
             if has_wind {
                 attr.push(art::visual::wind::decode_weight(p.normal[3]));
             }
+            if painted {
+                attr.extend(p.color.map(|c| c as f32 / 255.));
+            }
         }
         let strict_shape = policy.lock_borders || policy.max_error.is_some();
         let mut options = if policy.lock_borders {
             S::Regularize | S::LockBorder
+        } else if policy.paint && piece.skin.is_none() {
+            // Even triangles would cost a painted sheet its lines, and nothing bends it.
+            S::Permissive
         } else {
             S::Regularize | S::Permissive
         };

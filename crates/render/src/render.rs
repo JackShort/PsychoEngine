@@ -226,6 +226,9 @@ struct Programs{
     sims:Option<Arc<dyn crate::gpu_sim::SimPrograms>>,
     /// Shared `@group(0)` bind group layout exposed to compiled `RenderPlugin`s.
     plugin_frame_layout:w::BindGroupLayout,
+    /// Sort the pixels by material for geometry that draws once, without and
+    /// with tile feedback. Present where the device can do that: see notes.rs.
+    sorters:Option<[RenderPipeline;2]>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -237,7 +240,7 @@ impl Programs{
         self.rtt,
         self.surface.ray_queries,
         graphics::graph_materials_digest(self.graph.spec.as_ref()),
-    )
+    ).with_notes(self.sorters.is_some())
  }
  #[inline(never)]
  #[allow(clippy::too_many_arguments)]
@@ -250,10 +253,14 @@ impl Programs{
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&tile_sampler());
     let surface=SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt,wanted,custom_plan.has_deferred());
-    let env=custom_pipelines::ForwardEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec));
+    #[cfg(not(target_arch="wasm32"))]
+    let sorters=crate::notes::served(d).then(||crate::notes::sorters(d));
+    #[cfg(target_arch="wasm32")]
+    let sorters=None;
+    let env=custom_pipelines::ForwardEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec)).with_notes(sorters.is_some());
     let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
     Box::new(Self{
-       surface,custom,
+       surface,custom,sorters,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
@@ -346,6 +353,9 @@ struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
+    /// For the notes and the pass over the screen that reads them.
+    noted:Option<[BindGroup;2]>,
+    layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
@@ -357,6 +367,9 @@ struct CustomVisualBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
+    /// For the notes and the pass over the screen that reads them.
+    noted:Option<[BindGroup;2]>,
+    layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
@@ -518,6 +531,8 @@ impl SteadyBindings{
                     solid_coverage:mp.solid_coverage().map(|pipe|make_solid_coverage(&vm_u,pipe,bu.vertex_uses_params)),
                     coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(&vm_u,pipe,i==0,bu.mask_uses_orm,cov_params))),
                     gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(&vm_u,pipe,fwd_params)),
+                    noted:None,
+                    layer:None,
                     solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                     living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                     deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
@@ -539,6 +554,11 @@ impl SteadyBindings{
                 solid_coverage:mp.solid_coverage().map(|pipe|make_solid_coverage(u,pipe,bu.vertex_uses_params)),
                 coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(u,pipe,i==0,bu.mask_uses_orm,cov_params))),
                 gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
+                #[cfg(not(target_arch="wasm32"))]
+                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note,bu.vertex_uses_params),make_custom_gbuf(u,&n.fill,fwd_params)]),
+                #[cfg(target_arch="wasm32")]
+                noted:None,
+                layer:mp.layer().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
                 solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
@@ -686,6 +706,9 @@ struct Targets{
     /// Lazy thin G-buffer targets (`2 × Rgba32Uint` = 32 B/sample) for deferred
     /// custom Master Materials (never aliased with `vis`).
     pub(super) custom_gbuf:Option<crate::custom_gbuf::CustomGbufTargets>,
+    /// While geometry draws once: which triangle each pixel shows.
+    #[cfg(not(target_arch="wasm32"))]
+    pub(super) notes:Option<crate::notes::View>,
 }
 impl Targets{
  /// The composition pass reads one frame's targets and one world's steady
@@ -779,7 +802,7 @@ impl Targets{
         material_group(d,p,maps,program,&list)
     }))
  }
- fn custom_resolve_groups_with(d:&Device,p:&Programs,r:&Persistent,u:&Buffer,gbuf0:&w::TextureView,gbuf1:&w::TextureView)->Vec<BindGroup>{
+ fn custom_resolve_groups_with(d:&Device,p:&Programs,r:&Persistent,u:&Buffer,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers)->Vec<BindGroup>{
     let t=&r.transport;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     let pipe=p.surface.custom_resolve(d);
@@ -792,7 +815,7 @@ impl Targets{
             tex(32,t.reflections()),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),
             tex(37,&r.distant.image.view),tex(39,&r.shadow.view),buf(44,&r.local.book),
             tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),
-            tex(50,gbuf0),tex(51,gbuf1),
+            tex(50,gbuf0),tex(51,gbuf1),tex(54,&layers.view),tex(55,&layers.glow),
         ];
         list.extend(air.as_ref().map(|b|buf(63,b)));
         #[cfg(not(target_arch="wasm32"))]
@@ -800,22 +823,39 @@ impl Targets{
         group(d,pipe,&list)
     }).collect()
  }
- pub(super) fn custom_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&w::TextureView,gbuf1:&w::TextureView)->Vec<BindGroup>{
-    Self::custom_resolve_groups_with(d,p,r,&r.uniform,gbuf0,gbuf1)
+ pub(super) fn custom_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers)->Vec<BindGroup>{
+    Self::custom_resolve_groups_with(d,p,r,&r.uniform,gbuf0,gbuf1,layers)
  }
  pub(super) fn ensure_custom_gbuf(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
     let size=(self.color.width,self.color.height);
-    if let Some(cg)=&mut self.custom_gbuf && cg.size==size{
+    let layered=r.world.visuals.as_ref().is_some_and(|m|!m.surface_layer_draws().is_empty());
+    if let Some(cg)=&mut self.custom_gbuf && cg.serves(size,layered){
         if vm_uniform.is_some() && cg.vm_resolve_groups.is_empty(){
-            cg.rebuild_vm_resolve_groups(|g0,g1|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1)).unwrap_or_default());
+            cg.rebuild_vm_resolve_groups(|g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default());
         }
         return;
     }
     self.custom_gbuf=Some(crate::custom_gbuf::CustomGbufTargets::new(
-        d,size.0,size.1,
-        |g0,g1|Self::custom_resolve_groups(d,p,r,g0,g1),
-        |g0,g1|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1)).unwrap_or_default(),
+        d,size.0,size.1,layered,
+        |g0,g1,over|Self::custom_resolve_groups(d,p,r,g0,g1,over),
+        |g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default(),
     ));
+ }
+ fn note_bytes(&self)->usize{
+    #[cfg(not(target_arch="wasm32"))]
+    return self.notes.as_ref().map_or(0,|n|n.bytes);
+    #[cfg(target_arch="wasm32")]
+    0
+ }
+ /// Everything a view needs to read notes this frame.
+ #[cfg(not(target_arch="wasm32"))]
+ pub(super) fn ensure_notes(&mut self,d:&Device,p:&Programs,r:&Persistent){
+    let (Some(models),Some(sorters))=(r.world.visuals.as_ref(),p.sorters.as_ref())else{return};
+    let Some(starts)=&models.note_starts else{return};
+    let masters=models.custom_gbuf_ranges().iter().filter_map(|range|Some((range.master,p.custom.get(range.master)?.programs.noted()?)));
+    let cut=models.cuts.as_ref().map(|c|(&c.compacted,&c.commands));
+    crate::notes::View::fit(&mut self.notes,d,(self.color.width,self.color.height),&self.depth.view,sorters,
+        [starts,&models.indices],cut,p.custom.generation(),masters);
  }
  pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
     let Some(models)=r.world.visuals.as_ref().filter(|m|m.vis_supported)else{return};
@@ -854,8 +894,8 @@ impl Targets{
     }
     if let Some(cg)=&mut self.custom_gbuf{
         cg.rebuild_resolve_groups(
-            |g0,g1|Self::custom_resolve_groups(d,p,r,g0,g1),
-            |g0,g1|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1)).unwrap_or_default(),
+            |g0,g1,over|Self::custom_resolve_groups(d,p,r,g0,g1,over),
+            |g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default(),
         );
     }
  }
@@ -1055,7 +1095,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view),buf(15,&r.exposure)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Box::new(Self{veil,veiled:Default::default(),signals,skin,glossy:None,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
+    Box::new(Self{veil,veiled:Default::default(),signals,skin,glossy:None,vis:None,custom_gbuf:None,#[cfg(not(target_arch="wasm32"))]notes:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -1068,7 +1108,7 @@ impl Targets{
         .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum::<usize>()
         +self.glossy_bytes()
         +self.vis.as_ref().map_or(0,|v|v.bytes)
-        +self.custom_gbuf.as_ref().map_or(0,|c|c.bytes)
+        +self.custom_gbuf.as_ref().map_or(0,|c|c.memory())+self.note_bytes()
  }
  fn glossy_bytes(&self)->usize{self.glossy.as_ref().map_or(0,|g|g.images().iter().map(|i|i.bytes).sum())}
  fn allocations(&self)->[&Image;21]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
@@ -1084,6 +1124,9 @@ pub struct Renderer{
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
    cluster_error_scale:f32,
+   /// Whether this frame draws the geometry of materials that can once, with
+   /// a note of its triangle per pixel. See notes.rs.
+   #[cfg(not(target_arch="wasm32"))]noting:bool,
    #[cfg(not(target_arch="wasm32"))]present_modes:Vec<w::PresentMode>,
    #[cfg(not(target_arch="wasm32"))]vsync:crate::scalability::Vsync,
    journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,
@@ -1373,7 +1416,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
       #[cfg(not(target_arch="wasm32"))]
-      let requested=requested|if crate::ray_query::wanted(&adapter){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
+      let requested=requested|features&w::Features::PRIMITIVE_INDEX|if crate::ray_query::wanted(&adapter){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
       let has=|f|requested.contains(f);
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
@@ -1764,6 +1807,7 @@ impl Plan{
          presentation:Default::default(),
          anti_aliasing:Default::default(),
          cluster_error_scale:1.,
+         #[cfg(not(target_arch="wasm32"))]noting:false,
          #[cfg(not(target_arch="wasm32"))]present_modes,
          #[cfg(not(target_arch="wasm32"))]vsync,
          #[cfg(not(target_arch="wasm32"))]capture:None,
@@ -2521,12 +2565,19 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,stale,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind);
       if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
+      #[cfg(not(target_arch="wasm32"))]
+      self.prepare_notes(!matches!(camera.debug,4|12));
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
       if instances_reallocated||custom_upgraded{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
           self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
           self.rebind_subs();
           self.invalidate_live_inspector();
+      }
+      #[cfg(not(target_arch="wasm32"))]
+      if self.noting{
+          self.targets.ensure_notes(&self.device,&self.program,&self.steady);
+          for sub in &mut self.subs{sub.targets.ensure_notes(&self.device,&self.program,&self.steady);}
       }
       if need_build_attr{
           let built=self.steady.world.build_shadow_attribution(
@@ -2627,7 +2678,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           let mut pass=commands.begin_render_pass(&w::RenderPassDescriptor{label:Some("film tile requests"),
               color_attachments:&self.targets.forward_attachments(false,false,false)[..self.program.signals.formats().len()],
               depth_stencil_attachment:z_attach_scene(&self.targets.depth.view),..Default::default()});
-          self.record_coverage(&mut pass,false,Share::All);
+          self.record_coverage(&mut pass,false,Share::All,false);
           drop(pass);
           // A film adds up the requests of an exposure itself, with `filmTiles`.
           if !offline&&let (Some(requests),Some(gather))=(self.targets.signals.feedback.as_ref(),self.program.gather.as_ref()){
@@ -2688,6 +2739,36 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
    }
 }
 impl Renderer{
+   /// What a game that runs has to know of its pictures now and then: the
+   /// graphics memory, the output and what the picture lacks. To gather all
+   /// that `report` holds takes longer than a picture may, so this adds one
+   /// part to `report`. Ask for the parts from 0 on, one in each picture, until
+   /// it says that nothing is missing.
+   pub fn glance(&self,part:u32,report:&mut Value)->bool{
+       let r=&self.steady;
+       let visuals=r.world.visuals.as_ref();
+       match part{
+           0=>{
+               let pools=self.pools_report(self.non_cache_bytes(None)+r.distant.static_bytes());
+               *report=json!({"memoryPools":pools,"scalableTargetBytes":self.targets.scalable_bytes()+
+                   self.subs.iter().map(views::Sub::scalable_bytes).sum::<usize>()});
+           }
+           1=>report["geometry"]=json!({"visuals":visuals.map(|v|v.lacks())}),
+           2=>report["shading"]=self.shading_report(),
+           _=>{
+               let plan=&r.local.plan;
+               report["localShadows"]=json!({"fallback":plan.fallback(),"requests":plan.requested,"atlas":plan.edge});
+               report["virtualTexture"]=self.virtual_report();
+               report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
+               report["device"]=json!({"timestampsAvailable":self.device_info["timestampsAvailable"]});
+               report["frame"]=json!(self.frames);
+               report["mode"]=json!(self.frame.settings[3]);
+               report["notices"]=json!(crate::notices::notices(report));
+               return true
+           }
+       }
+       false
+   }
   /// Every pool with its limit and use, and what the rest of the renderer
   /// holds. `bytes` is the estimate of everything together.
   fn pools_report(&self,bytes:usize)->Value{
@@ -2780,8 +2861,8 @@ impl Renderer{
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"visBuffer","bytes":vis.bytes}));}
       }
       if let Some(cg)=&self.targets.custom_gbuf{
-          bytes+=cg.bytes;
-          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"customGbuf","bytes":cg.bytes}));}
+          bytes+=cg.memory();
+          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"customGbuf","bytes":cg.memory()}));}
       }
       if let Some(capture)=self.film.as_ref(){bytes+=capture.bytes();}
       bytes+=self.lead.bytes()+self.plugin_lead.bytes();
@@ -2950,6 +3031,30 @@ impl Renderer{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
           sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile,probes:&r.transport.buffers[0]}
   }
+  /// Decide whether this frame takes notes, and ready what they refer to.
+  #[cfg(not(target_arch="wasm32"))]
+  fn prepare_notes(&mut self,wanted:bool){
+      self.noting=false;
+      #[cfg(test)]
+      let wanted=wanted&&!crate::notes::OFF.get();
+      let Some(v)=self.steady.world.visuals.as_mut()else{return};
+      if wanted&&self.program.custom.takes_notes()&&v.custom_gbuf_ranges().iter().any(crate::visual::Visuals::may_note){
+          self.noting=v.tell_starts(&self.queue);
+      }
+      if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,self.noting);}
+  }
+  /// What draws a range with notes in this frame, or None if it draws the ordinary way.
+  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&RenderPipeline,&[BindGroup;2])>{
+      #[cfg(not(target_arch="wasm32"))]
+      if self.noting&&crate::visual::Visuals::may_note(range){
+          let programs=self.program.custom.get(range.master)?.programs.noted()?;
+          let groups=self.bind.visuals.as_ref()?.custom.get(&range.master)?.noted.as_ref()?;
+          return Some((&programs.note,&programs.fill,groups));
+      }
+      #[cfg(target_arch="wasm32")]
+      let _=range;
+      None
+  }
   fn ensure_drawn_custom_pipelines(&mut self,ids:bool)->bool{
       if self.program.custom.is_empty(){return false}
       let mut needs:std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>=Default::default();
@@ -2958,12 +3063,18 @@ impl Renderer{
           needs.entry(tid).or_default().forward.terrain_scenery=true;
       }
       if let Some(vis)=&self.steady.world.visuals{
-          let note_opaque=|range:&crate::visual::CustomRange,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
+          #[cfg(not(target_arch="wasm32"))]
+          let noting=self.noting;
+          #[cfg(target_arch="wasm32")]
+          let noting=false;
+          let note_opaque=|range:&crate::visual::CustomRange,held:bool,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
               let Some(active)=self.program.custom.get(range.master)else{return};
               let mp=&active.programs;
               let entry=needs.entry(range.master).or_default();
               if range.deferred{
-                  entry.gbuf.gbuf_model=true;
+                  let once=noting&&!held&&!range.masked;
+                  entry.gbuf.noted|=once;
+                  entry.gbuf.gbuf_model|=!once||self.program.rtt||mp.cannot_note();
               }else{
                   match range.program{
                       crate::visual::Program::Plain=>entry.forward.solid=true,
@@ -2980,8 +3091,8 @@ impl Renderer{
                   entry.gbuf.coverage_1=true;
               }
           };
-          for range in vis.custom_opaque_ranges(){note_opaque(range,&mut needs);}
-          for range in vis.custom_viewmodel_opaque_ranges(){note_opaque(range,&mut needs);}
+          for range in vis.custom_opaque_ranges(){note_opaque(range,false,&mut needs);}
+          for range in vis.custom_viewmodel_opaque_ranges(){note_opaque(range,true,&mut needs);}
           for draw in vis.transparent_draws_slice(){
               if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
                   let mp=&active.programs;
@@ -2990,6 +3101,7 @@ impl Renderer{
                   if ids&&(mp.has_vertex||mp.has_mask){entry.gbuf.coverage_1=true;}
               }
           }
+          for draw in vis.surface_layer_draws(){needs.entry(draw.custom_master).or_default().gbuf.layer=true;}
           for draw in vis.viewmodel_transparent_draws_slice(){
               if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
                   let mp=&active.programs;
@@ -3037,15 +3149,21 @@ impl Renderer{
           geo.instances.draw(pass,&geo.source,false);
       }
   }
-  pub(super) fn record_custom_gbuf(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView,share:Share){
+  pub(super) fn record_custom_gbuf(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView,share:Share,noting:bool){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some((m_vis,bind))=geo.visuals.as_ref().zip(b.visuals.as_ref())else{return};
       let ranges=m_vis.custom_gbuf_ranges();
       if ranges.is_empty(){return}
+      let filled=noting&&self.record_noted_surfaces(e,cg);
+      let ordinary=|range:&&crate::visual::CustomRange|!noting||self.noted(range).is_none();
+      if filled&&!ranges.iter().any(|r|ordinary(&r)){
+          if cg.layered{self.record_surface_layers(e,cg,depth_view);}
+          return;
+      }
       let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
           label:Some("custom material gbuffer"),
           timestamp_writes:None,
-          color_attachments:&cg.color_attachments(),
+          color_attachments:&cg.color_attachments(filled),
           depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{
               view:depth_view,
               depth_ops:None,
@@ -3053,11 +3171,90 @@ impl Renderer{
           }),
           ..Default::default()
       });
-      for range in ranges{
+      for range in ranges.iter().filter(ordinary){
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
           let (Some(pipe),Some(bg))=(active.programs.gbuf_model(),cbind.gbuf_model.as_ref())else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
           m_vis.draw_custom(&mut pass,range,share);
+      }
+      drop(pass);
+      if cg.layered{self.record_surface_layers(e,cg,depth_view);}
+  }
+  /// Draw what draws once into the depth, with a note per pixel. It comes after
+  /// everything else in the depth, so that no note is left where that is in front.
+  fn record_notes(&self,e:&mut w::CommandEncoder,share:Share){
+      #[cfg(not(target_arch="wasm32"))]
+      {
+          let v=&*self.targets;
+          let (Some(notes),Some(models))=(&v.notes,self.steady.world.visuals.as_ref())else{return};
+          let late=share==Share::Late;
+          let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
+              label:Some(if late{"late geometry with notes"}else{"geometry with notes"}),timestamp_writes:None,
+              color_attachments:&[attach(&notes.notes,late)],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
+          for range in models.custom_gbuf_ranges(){
+              let Some((note,_,groups))=self.noted(range)else{continue};
+              pass.set_pipeline(note);pass.set_bind_group(0,&groups[0],&[]);
+              models.draw_custom_direct(&mut pass,range,share);
+              if !late{models.draw_custom_cuts(&mut pass,range);}
+          }
+      }
+      #[cfg(target_arch="wasm32")]
+      let _=(e,share);
+  }
+  /// Work out the surface of every pixel that has a note. Returns whether it cleared the targets.
+  fn record_noted_surfaces(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets)->bool{
+      #[cfg(not(target_arch="wasm32"))]
+      {
+          let v=&*self.targets;
+          let (Some(notes),Some(models),Some(sorters))=(&v.notes,self.steady.world.visuals.as_ref(),&self.program.sorters)else{return false};
+          let feedback=v.signals.feedback.as_ref();
+          let mut colors=cg.color_attachments(false).to_vec();
+          if let Some(tiles)=feedback{colors.push(attach(&tiles.view,true));}
+          let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
+              label:Some("surface from notes"),timestamp_writes:None,color_attachments:&colors,
+              depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&notes.sort,
+                  depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Discard}),stencil_ops:None}),..Default::default()});
+          let tiles=usize::from(feedback.is_some());
+          pass.set_pipeline(&sorters[tiles]);pass.set_bind_group(0,&notes.sorted[tiles],&[]);
+          pass.draw(0..3,0..1);
+          let mut last=0;
+          for range in models.custom_gbuf_ranges(){
+              if range.master==last{continue}
+              let Some(((_,fill,groups),own))=self.noted(range).zip(notes.groups.get(&range.master))else{continue};
+              last=range.master;
+              pass.set_pipeline(fill);pass.set_bind_group(0,&groups[1],&[]);pass.set_bind_group(1,own,&[]);
+              pass.draw(0..3,range.master..range.master+1);
+          }
+          true
+      }
+      #[cfg(target_arch="wasm32")]
+      {
+          let _=(e,cg);
+          false
+      }
+  }
+  /// Gather the layers that lie on surfaces, over the finished depth. Later
+  /// ones cover earlier ones, so they come in the order of their distance.
+  fn record_surface_layers(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView){
+      let Some((models,bind))=self.steady.world.visuals.as_ref().zip(self.bind.visuals.as_ref())else{return};
+      let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
+          label:Some("layers on surfaces"),
+          timestamp_writes:None,
+          color_attachments:&cg.layers.color_attachments(),
+          depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:depth_view,depth_ops:None,stencil_ops:None}),
+          ..Default::default()
+      });
+      models.bind_model_buffers(&mut pass);
+      let mut set=0;
+      for draw in models.surface_layer_draws(){
+          if set!=draw.custom_master{
+              let ready=self.program.custom.get(draw.custom_master).and_then(|a|a.programs.layer())
+                  .zip(bind.custom.get(&draw.custom_master).and_then(|b|b.layer.as_ref()));
+              let Some((pipe,group))=ready else{continue};
+              pass.set_pipeline(pipe);pass.set_bind_group(0,group,&[]);
+              set=draw.custom_master;
+          }
+          pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
       }
   }
   pub(super) fn record_opaque_models(&self,pass:&mut w::RenderPass<'_>,i:usize,share:Share){
@@ -3176,7 +3373,7 @@ impl Renderer{
       }
   }
   /// The depth of the scene. `share` names the whole pieces of models that it draws.
-  fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool,share:Share){
+  fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool,share:Share,noting:bool){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
         let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -3225,12 +3422,13 @@ impl Renderer{
                         pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
                     }
                 }
-            }else{self.record_model_coverage(pass,share)}
+            }else{self.record_model_coverage(pass,share,noting)}
         }
   }
   /// The depth of opaque models: whole pieces of `share`, and clustered
-  /// placements unless only the late pieces are wanted.
-  fn record_model_coverage(&self,pass:&mut w::RenderPass<'_>,share:Share){
+  /// placements unless only the late pieces are wanted. With `noting` it leaves
+  /// out what `record_notes` draws.
+  fn record_model_coverage(&self,pass:&mut w::RenderPass<'_>,share:Share,noting:bool){
         let p=&self.program;
         let models=self.steady.world.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.bind.visuals.as_ref());
         let Some(((v,program),bind))=models else{return};
@@ -3261,6 +3459,7 @@ impl Renderer{
             }
         }
         for range in v.custom_opaque_ranges(){
+            if noting&&self.noted(range).is_some(){continue}
             let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
             if range.masked{
                 if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
@@ -3514,6 +3713,10 @@ impl Renderer{
     let hide=behind.is_some_and(|b|b.culls());
     let [first,seen]=if hide{[Share::First,Share::Seen]}else{[Share::All;2]};
     let separate_depth=depth_cut||has_custom_gbuf||hide;
+    #[cfg(not(target_arch="wasm32"))]
+    let noting=self.noting&&has_custom_gbuf&&v.notes.is_some();
+    #[cfg(target_arch="wasm32")]
+    let noting=false;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
     for (cut,_) in geo.cuts(){cut.clear(e,false)}
@@ -3541,8 +3744,9 @@ impl Renderer{
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(if depth_cut{"cluster visibility prepass"}else{"depth prepass"}),
             timestamp_writes:render(17),
             color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
-        self.record_coverage(&mut pass,false,first);
+        self.record_coverage(&mut pass,false,first,noting);
         drop(pass);
+        if noting{self.record_notes(e,first);}
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
@@ -3575,9 +3779,11 @@ impl Renderer{
         if hide{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
                 color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
-            self.record_model_coverage(&mut pass,Share::Late);
+            self.record_model_coverage(&mut pass,Share::Late,noting);
+            drop(pass);
+            if noting{self.record_notes(e,Share::Late);}
         }
-        self.record_custom_gbuf(e,cg,&v.depth.view,seen);
+        self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
     }
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
@@ -3587,9 +3793,9 @@ impl Renderer{
         encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(separate_depth,light_kept,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
-        if !separate_depth{self.record_coverage(&mut pass,ids,Share::All);}
+        if !separate_depth{self.record_coverage(&mut pass,ids,Share::All,false);}
         // Pieces that came into sight since the last frame.
-        else if hide&&!has_custom_gbuf{self.record_model_coverage(&mut pass,Share::Late);}
+        else if hide&&!has_custom_gbuf{self.record_model_coverage(&mut pass,Share::Late,false);}
         if !ids{
         self.record_scenery(&mut pass,i);
         self.record_opaque_models(&mut pass,i,seen);
@@ -3858,7 +4064,7 @@ impl Renderer{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
                 label:Some("viewmodel custom material gbuffer"),
                 timestamp_writes:None,
-                color_attachments:&cg.color_attachments(),
+                color_attachments:&cg.color_attachments(false),
                 depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{
                     view:&vm_depth.view,
                     depth_ops:None,
@@ -4282,6 +4488,7 @@ impl Renderer{
         (outcome.compiled, outcome.cached, outcome.compile_ms)
     }
     #[cfg(test)]
+    pub(crate) fn test_noting(&self)->bool{self.noting&&self.targets.notes.is_some()}
     pub(crate) fn test_read_custom_gbuf_pixel(&self, x: u32, y: u32) -> ([u32; 4], [u32; 4]) {
         let cg = self.targets.custom_gbuf.as_ref().expect("custom_gbuf allocated");
         let read_tex = |tex: &w::Texture| -> [u32; 4] {
@@ -4334,3 +4541,4 @@ impl Renderer{
             "refinement":self.cluster_summary(0,0).await?}).to_string())
     }
 }
+

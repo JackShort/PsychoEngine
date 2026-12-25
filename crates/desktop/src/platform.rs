@@ -1746,7 +1746,7 @@ impl Platform {
                     }
                     self.cut = true;
                 }
-                Event::Statistics { gpu, report, level, tick } => {
+                Event::Statistics { gpu, report, whole, level, tick } => {
                     let frame = report["frame"].as_u64().unwrap_or(0) as u32;
                     if self.phase == "playing" || self.phase == "replay" {
                         self.cadence.feedback(frame, &gpu);
@@ -1756,7 +1756,17 @@ impl Platform {
                             self.view.size.scale = self.resolution.scale;
                         }
                     }
-                    self.telemetry = self.describe_graphics(&report, level, gpu, tick);
+                    if whole || !self.telemetry["frame"].is_u64() {
+                        self.telemetry = self.describe_graphics(&report, level, gpu, tick);
+                    } else {
+                        // `inspect` asks for the rest when somebody wants to know.
+                        for (key, value) in [("level", json!(level)), ("gpu", json!(gpu)), ("tick", json!(tick)), ("frame", json!(frame))] {
+                            self.telemetry[key] = value;
+                        }
+                        for key in ["output", "memoryPools", "notices"] {
+                            self.telemetry[key] = report[key].clone();
+                        }
+                    }
                     self.notices.follow(&report).iter().for_each(|line| render::journal::say(line));
                 }
             }

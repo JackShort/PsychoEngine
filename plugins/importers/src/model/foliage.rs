@@ -551,7 +551,7 @@ fn thin(
     let mut order = (0..cards.len()).collect::<Vec<_>>();
     order.sort_by(|&a, &b| cards[a].cover.total_cmp(&cards[b].cover).then(a.cmp(&b)));
     for limit in FLATTEN {
-        let policy = SimplifyPolicy { lock_borders: false, max_error: Some(limit) };
+        let policy = SimplifyPolicy { max_error: Some(limit), ..Default::default() };
         for &i in &order {
             if total > budget && faces(&cards[i]) > 2 {
                 let mesh = simplify_piece_with(&cards[i].mesh, 2, true, true, policy, None)?;

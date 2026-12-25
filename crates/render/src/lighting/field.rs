@@ -356,6 +356,33 @@ impl Field {
             }
         }
     }
+    /// A bit for each slot of a level whose probe stands within one of these spheres.
+    fn shone_on(&self, k: usize, spheres: &[Vec4]) -> Vec<u64> {
+        if spheres.is_empty() {
+            return vec![];
+        }
+        let (level, first) = (&self.levels[k], self.first[k]);
+        let mut bits = vec![0u64; (level.dims[3] as usize).div_ceil(64)];
+        let (low, last) = (level.place(first), level.size() - 1);
+        for s in spheres {
+            let (centre, square) = (s.truncate(), s.w * s.w);
+            // One cell more than the sphere needs, so that rounding leaves none out.
+            let from = ((centre - s.w - low) / level.step).floor().as_ivec3().max(IVec3::ZERO);
+            let to = ((centre + s.w - low) / level.step).ceil().as_ivec3().min(last);
+            for y in from.y..=to.y {
+                for z in from.z..=to.z {
+                    for x in from.x..=to.x {
+                        let cell = first + glam::ivec3(x, y, z);
+                        if centre.distance_squared(level.place(cell)) < square {
+                            let slot = level.slot(cell);
+                            bits[slot / 64] |= 1 << (slot % 64);
+                        }
+                    }
+                }
+            }
+        }
+        bits
+    }
     /// Choose this frame's probes. `film` traces every probe with that many
     /// rays, as an offline frame has no budget and must not depend on what
     /// was drawn before it. Fine probes within the spheres of `bright` ask for
@@ -374,6 +401,7 @@ impl Field {
         due.clear();
         let mut extra = 0;
         let mut start = 0;
+        let shone = self.shone_on(1, bright);
         for k in 0..3 {
             let level = &self.levels[k];
             let count = level.dims[3] as usize;
@@ -400,10 +428,7 @@ impl Field {
                 let wants = if *n == 0 && new <= NEW_WITH_MORE_RAYS {
                     true
                 } else {
-                    k == 1 && !bright.is_empty() && {
-                        let p = level.place(self.first[k] + level.cell(i as usize, self.first[k]));
-                        bright.iter().any(|b| b.truncate().distance_squared(p) < b.w * b.w)
-                    }
+                    k == 1 && shone.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
                 };
                 extra += u32::from(wants);
                 due.push((start as u32 + i) | u32::from(wants) << 16);
@@ -586,6 +611,24 @@ mod tests {
         let level = &f.levels[f.level(i)];
         let cell = level.cell(i - f.offset(f.level(i)), f.first[f.level(i)]);
         (cell * 2 - (level.size() - 1)).as_vec3().length() * 0.5
+    }
+    #[test]
+    fn a_probe_asks_for_more_rays_exactly_where_a_bright_sphere_reaches() {
+        let mut f = Field::new(false);
+        for focus in [vec3(0., 0., 0.), vec3(37.3, 4.1, -81.7), vec3(-900.2, 60., 412.9)] {
+            f.follow(focus);
+            let far = focus + vec3(500., 0., 0.);
+            let spheres = [focus.extend(6.), (focus + vec3(9.3, 1.2, -20.4)).extend(13.), far.extend(13.), (focus - vec3(30., 8., 30.)).extend(0.4)];
+            let (level, bits) = (&f.levels[1], f.shone_on(1, &spheres));
+            let mut found = 0;
+            for i in 0..level.dims[3] as usize {
+                let p = level.place(f.first[1] + level.cell(i, f.first[1]));
+                let within = spheres.iter().any(|b| b.truncate().distance_squared(p) < b.w * b.w);
+                assert_eq!(bits[i / 64] >> (i % 64) & 1 != 0, within, "slot {i}");
+                found += usize::from(within);
+            }
+            assert!(found > 0);
+        }
     }
     #[test]
     fn a_frame_never_traces_more_than_the_limit_and_no_probe_waits_for_ever() {

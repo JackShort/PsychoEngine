@@ -35,7 +35,8 @@ pub(crate) const FALLBACK_ZERO_SLOT: u32 = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32
 /// - bit 2 (`4`): `unlit`
 /// - bit 3 (`8`): `translucent` (`BlendMode::Translucent`)
 /// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
-/// - bits 5 and 6 (`32`, `64`): [`scene_flags`], which the caller adds
+/// - bit 5 (`32`): [`ON_SURFACE`]
+/// - bit 6 (`64`): [`scene_flags`], which the caller adds
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -53,8 +54,14 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     if resolved.has_vertex() {
         flags |= 16;
     }
+    if resolved.master.on_surface {
+        flags |= ON_SURFACE;
+    }
     flags
 }
+
+/// The layer lies on opaque surfaces and is blended into them before they are lit.
+pub(crate) const ON_SURFACE: u32 = 32;
 
 /// The surface shifts what lies behind it, so the picture is copied right before it draws.
 pub(crate) const BENDS_SCENE: u32 = 64;

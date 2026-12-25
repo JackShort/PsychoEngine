@@ -627,11 +627,22 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     return out;
 }
 
-// Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
-// custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
-@fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
-    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
-    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
+// What a programmable material says of its surface, before any light.
+struct Told{
+    n:vec3f,gn:vec3f,base:vec3f,ao:f32,rough:f32,metal:f32,wetness:f32,veil:f32,
+    glow:vec3f,painted_glow:vec3f,emission:vec3f,
+    layer:Coating,canopy:bool,organic:bool,cloth:bool,allow_light:bool,unlit:bool,
+    alpha:f32,coat:vec2f,sheen:vec2f,
+}
+// How the place, the texture coordinate and the place on the model change from
+// a pixel to the next.
+struct Slopes{dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f}
+fn slopes(v:Varying)->Slopes{
+    return Slopes(dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv),dpdx(v.local_p),dpdy(v.local_p));
+}
+fn told_surface(v:Varying,by:Slopes)->Told{
+    let dx=by.dx;let dy=by.dy;let ds=by.ds;let dt=by.dt;
+    let ldx=by.ldx;let ldy=by.ldy;
     let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
     let kind=v.props.z;
     vertex_frame=vec4f(0.);
@@ -689,6 +700,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     var custom_unlit=false;
     // authored surface evaluation
     /*OE_CUSTOM_MATERIAL_SURFACE*/
+    /*OE_MATERIAL_HAS_SPOKEN*/
     if !custom_unlit&&f.storm.w>.0001{
         let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
         let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
@@ -728,8 +740,29 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         base*=1.-.19*wetness;
         rough=mix(rough,max(.118,rough*.384),wetness);
     }
-    let dndu=dpdx(n);
-    let dndv=dpdy(n);
+    let glow_slot=varying_glow_slot(v.props);
+    let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
+        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
+    var glow=vec3f(0.);
+    if !lightmapped&&glow_slot<RTT_FIRST{
+        glow=v.dye.xyz;
+        if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
+            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+        }
+    }
+    return Told(n,gn,base,ao,rough,metal,wetness,veil,glow,painted_glow,custom_emission+glow+painted_glow,
+        layer,canopy,organic,cloth,allow_light,custom_unlit,custom_alpha,custom_coat,custom_sheen);
+}
+
+// Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
+// custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
+@fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+    let t=told_surface(v,slopes(v));
+    return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
+}
+fn gbuf_words(v:Varying,t:Told,dndu:vec3f,dndv:vec3f)->CustomGbufOut{
+    let n=t.n;let layer=t.layer;
+    let custom_coat=t.coat;let custom_sheen=t.sheen;
     let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
     let vel=v.pos.xy/f.screen.xy-uv_for(v.old);
 
@@ -760,22 +793,10 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         coat_r=sat(custom_coat.y);
     }
 
-    let glow_slot=varying_glow_slot(v.props);
-    let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
-        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
-    var glow=vec3f(0.);
-    if !lightmapped&&glow_slot<RTT_FIRST{
-        glow=v.dye.xyz;
-        if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
-            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
-        }
-    }
-    let emission=custom_emission+glow+painted_glow;
-
     let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
-    let live_glow=((v.props.y&256u)!=0u&&luma(glow+painted_glow)>.25)||luma(painted_glow)>.25;
+    let live_glow=((v.props.y&256u)!=0u&&luma(t.glow+t.painted_glow)>.25)||luma(t.painted_glow)>.25;
     let reactive=sat(max(
-        select(.0,.64,organic||cloth||live_glow),
+        select(.0,.64,t.organic||t.cloth||live_glow),
         select(bend_stir(v.p),0.,is_viewmodel),
     ));
 
@@ -783,18 +804,18 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let pack_sheen_w=select(select(0.,layer.weight,is_fabric),sheen_w,has_sheen);
     let pack_sheen_r=select(select(0.,layer.rough,is_fabric),sheen_r,has_sheen);
     var flags=0u;
-    if custom_unlit{flags|=CGBUF_UNLIT;}
-    if canopy{flags|=CGBUF_CANOPY;}
-    if organic{flags|=CGBUF_ORGANIC;}
-    if allow_light{flags|=CGBUF_ALLOW_LIGHT;}
+    if t.unlit{flags|=CGBUF_UNLIT;}
+    if t.canopy{flags|=CGBUF_CANOPY;}
+    if t.organic{flags|=CGBUF_ORGANIC;}
+    if t.allow_light{flags|=CGBUF_ALLOW_LIGHT;}
     if has_coat{flags|=CGBUF_HAS_COAT;}
     if has_sheen{flags|=CGBUF_HAS_SHEEN;}
     if is_fabric{flags|=CGBUF_FABRIC;}
     if layer.family==0u&&layer.weight>0.{flags|=CGBUF_CONDUCTOR;}
 
     let z_bits=max(1u,bitcast<u32>(v.pos.z))|select(0u,0x80000000u,v.data.y<0.);
-    let base_enc=vec4f(sqrt(clamp(base,vec3f(0.),vec3f(1.))),sat(ao));
-    let rmvw=vec4f(sat(rough),sat(metal),sat(spec_var*(1./.09)),sat(wetness));
+    let base_enc=vec4f(sqrt(clamp(t.base,vec3f(0.),vec3f(1.))),sat(t.ao));
+    let rmvw=vec4f(sat(t.rough),sat(t.metal),sat(spec_var*(1./.09)),sat(t.wetness));
     let cs=vec4f(select(0.,coat_w,has_coat),sat(coat_r),sat(pack_sheen_w),sat(pack_sheen_r));
     let g0=vec4u(
         z_bits,
@@ -804,9 +825,30 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     );
     let g1=vec4u(
         pack2x16float(vel),
-        pack_rgb9e5(emission),
+        pack_rgb9e5(t.emission),
         pack_u4x8(cs),
-        pack_oct2x8(gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
+        pack_oct2x8(t.gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
     );
     return CustomGbufOut(g0,g1);
+}
+
+// A translucent layer that lies on opaque surfaces: snow, dust, paint. It draws
+// over the depth of the scene before anything is lit, and `custom_resolve`
+// lays what gathers here over the surface below, which is then lit once. The
+// blending gathers colour times opacity, and what still shows through in alpha.
+struct LayerOut{
+    @location(0) base:vec4f,
+    @location(1) normal:vec4f,
+    @location(2) surface:vec4f,
+    @location(3) glow:vec4f,
+}
+@fragment fn custom_layer_model(v:Varying)->LayerOut{
+    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+    let t=told_surface(v,slopes(v));
+    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    if t.alpha>=0.{alpha=sat(t.alpha);}
+    if coverage<v.dye.w||alpha<.002{discard;}
+    return LayerOut(vec4f(clamp(t.base,vec3f(0.),vec3f(1.)),alpha),vec4f(.5+.5*t.n,alpha),
+        vec4f(sat(t.rough),sat(t.metal),sat(t.wetness),alpha),vec4f(t.emission,alpha));
 }

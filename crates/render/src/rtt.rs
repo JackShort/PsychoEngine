@@ -608,15 +608,17 @@ impl RttSlot {
 
     pub(super) fn ensure_custom_gbuf(&mut self, d: &Device, p: &Programs, r: &Persistent) {
         let size = (self.color.width, self.color.height);
-        if self.custom_gbuf.as_ref().is_some_and(|c| c.size == size) {
+        let layered = r.world.visuals.as_ref().is_some_and(|m| !m.surface_layer_draws().is_empty());
+        if self.custom_gbuf.as_ref().is_some_and(|c| c.serves(size, layered)) {
             return;
         }
         self.custom_gbuf = Some(crate::custom_gbuf::CustomGbufTargets::new(
             d,
             size.0,
             size.1,
-            |g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1),
-            |_, _| vec![],
+            layered,
+            |g0, g1, over| Targets::custom_resolve_groups(d, p, r, g0, g1, over),
+            |_, _, _| vec![],
         ));
     }
 
@@ -663,8 +665,8 @@ impl RttSlot {
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
             cg.rebuild_resolve_groups(
-                |g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1),
-                |_, _| vec![],
+                |g0, g1, over| Targets::custom_resolve_groups(d, p, r, g0, g1, over),
+                |_, _, _| vec![],
             );
         }
         self.custom_generation = p.custom.generation();
@@ -702,7 +704,7 @@ impl RttSlot {
         .chain(self.particles.iter().flat_map(|v| v.images()))
         .map(|i| i.bytes)
         .sum();
-        base + self.clouds.bytes() + self.custom_gbuf.as_ref().map_or(0, |c| c.bytes)
+        base + self.clouds.bytes() + self.custom_gbuf.as_ref().map_or(0, |c| c.memory())
     }
 }
 
@@ -1241,7 +1243,7 @@ impl Renderer {
                 depth_stencil_attachment: z_attach_scene(&slot.depth.view),
                 ..Default::default()
             });
-            self.record_coverage(&mut pass, false, Share::All);
+            self.record_coverage(&mut pass, false, Share::All, false);
             drop(pass);
             if depth_cut {
                 for (cut, _) in geo.cuts() {
@@ -1288,7 +1290,7 @@ impl Renderer {
         if has_custom_gbuf
             && let Some(cg) = &slot.custom_gbuf
         {
-            self.record_custom_gbuf(e, cg, &slot.depth.view, Share::All);
+            self.record_custom_gbuf(e, cg, &slot.depth.view, Share::All, false);
         }
         let mut veil_drawn = false;
         {
@@ -1307,7 +1309,7 @@ impl Renderer {
                 ..Default::default()
             });
             if !separate_depth {
-                self.record_coverage(&mut pass, false, Share::All);
+                self.record_coverage(&mut pass, false, Share::All, false);
             }
             self.record_scenery(&mut pass, probe_idx);
             self.record_opaque_models(&mut pass, probe_idx, Share::All);

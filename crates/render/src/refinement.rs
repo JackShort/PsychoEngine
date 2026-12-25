@@ -258,7 +258,7 @@ struct Bindings{
     /// For the first run and the second.
     rank:[BindGroup;2],
     allocate:[BindGroup;2],
-    compact:BindGroup,
+    compact:[BindGroup;2],
     reject:BindGroup,
     skinned:Option<(BindGroup,BindGroup)>,
 }
@@ -391,7 +391,12 @@ pub(crate) struct Cuts{
     /// CPU milliseconds of the last `prepare`: placements, the error scale
     /// and skinned poses.
     pub cpu_ms:f32,
-    compacted:Buffer,
+    pub compacted:Buffer,
+    /// Indices and draws of the second run of a frame, while something still
+    /// reads those of the first after it.
+    again:Option<(Buffer,Buffer)>,
+    /// Whether the last run wrote there.
+    apart:std::cell::Cell<bool>,
     nodes:Buffer,placements:Buffer,addresses:Buffer,floors:Buffer,
     pipelines:Pipelines,
     bindings:RefCell<Vec<Option<Bindings>>>,
@@ -546,7 +551,7 @@ impl Cuts{
         let skinned_gpu=SkinnedGpu::new(device,groups,&used,jobs,start);
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0),joints(g)))).collect();
         let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
-            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,feedback,
+            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
@@ -600,6 +605,27 @@ impl Cuts{
         let start=||Valve{adjusted:self.frame+1,..Valve::default()};
         self.valve=start();
         if let Some(c)=&mut self.casters{c.valve=start();}
+    }
+    /// Say before a frame whether what its first run draws has to last beyond
+    /// the second. Costs the bytes of the shared output once more.
+    pub fn keep_first(&mut self,d:&Device,keep:bool){
+        let size=|b:&Buffer|b.size() as usize;
+        let fits=match &self.again{
+            None=>!keep,
+            Some((indices,draws))=>keep&&size(indices)==size(&self.compacted)&&size(draws)==size(&self.commands),
+        };
+        if fits{return}
+        self.again=keep.then(||(tables::output(d,size(&self.compacted)/4),
+            empty(d,"cluster indexed indirect of the second run",B::STORAGE|B::INDIRECT|B::COPY_SRC,size(&self.commands))));
+        self.bytes=self.weigh();
+        self.unbind();
+    }
+    /// The indices and draws that the last run wrote.
+    pub fn latest(&self)->(&Buffer,&Buffer){
+        match &self.again{
+            Some((indices,draws)) if self.apart.get()=>(indices,draws),
+            _=>(&self.compacted,&self.commands),
+        }
     }
     /// Buffers were replaced, so the cached bindings are stale.
     pub fn unbind(&mut self){
@@ -709,10 +735,12 @@ impl Cuts{
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
             let judge=group(device,&p.judge,&[buf(1,&self.nodes),buf(4,&self.status)]);
             let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
-            let allocate=[&p.allocate,&p.allocate_again].map(|p|group(device,p,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
+            let first=(&self.compacted,&self.commands);
+            let again=self.again.as_ref().map_or(first,|(indices,draws)|(indices,draws));
+            let allocate=[(&p.allocate,first),(&p.allocate_again,again)].map(|(p,(out,draws))|group(device,p,&[buf(2,&self.placements),buf(7,out),buf(8,draws),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
-            let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
-                buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]);
+            let compact=[first.0,again.0].map(|out|group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
+                buf(6,indices),buf(7,out),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]));
             let skinned=self.skinned_gpu.as_ref().zip(joints).map(|(sk,jbuf)|{(
                 group(device,&sk.pose_nodes,&[buf(5,jbuf),buf(10,&self.nodes),buf(11,&sk.rest_nodes),buf(12,&sk.bone_ranges),buf(13,&sk.node_bones),buf(14,&sk.skin_meta),buf(4,&self.status)]),
                 group(device,&sk.pose_floors,&[buf(10,&self.nodes),buf(14,&sk.skin_meta),buf(15,&self.floors)]),
@@ -743,6 +771,7 @@ impl Cuts{
         pass.set_bind_group(0,&bindings.judge,&[]);
         pass.dispatch_workgroups(gx,gy,1);
         let run=usize::from(occlusion);
+        self.apart.set(occlusion);
         pass.set_pipeline([&p.rank,&p.rank_again][run]);
         pass.set_bind_group(0,&bindings.rank[run],&[]);
         pass.dispatch_workgroups(self.elements.len()as u32,1,1);
@@ -750,7 +779,7 @@ impl Cuts{
         pass.set_bind_group(0,&bindings.allocate[run],&[]);
         pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
-        pass.set_bind_group(0,&bindings.compact,&[]);
+        pass.set_bind_group(0,&bindings.compact[run],&[]);
         pass.dispatch_workgroups(gx,gy,1);
     }
 
@@ -804,13 +833,14 @@ impl Cuts{
     }
     /// Draw every submitted placement, or only those of one style.
     pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64,style:Option<Style>){
-        p.set_index_buffer(self.compacted.slice(..),w::IndexFormat::Uint32);
+        let (indices,draws)=self.latest();
+        p.set_index_buffer(indices.slice(..),w::IndexFormat::Uint32);
         for(i,item)in self.elements.iter().enumerate(){
             let Some(instance)=item.instance else{continue};
             if style.is_some_and(|k|k!=item.style){continue}
             let offset=stride*u64::from(instance);
             p.set_vertex_buffer(0,instances.slice(offset..offset+stride));
-            p.draw_indexed_indirect(&self.commands,(i*COMMAND)as u64);
+            p.draw_indexed_indirect(draws,(i*COMMAND)as u64);
         }
     }
     pub fn demand(&self)->Vec<(u32,u32)>{

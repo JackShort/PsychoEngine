@@ -134,6 +134,7 @@ Review `warnings` and counts. Submit `fab.import` with the same input, omit `dry
 | `clipPrecision` | How far the skin may be off, in metres, when an export [packs the clips](#packed-clips). Defaults to 0.0001. `"exact"` keeps every key, and `{exact:["climb"]}` keeps those of single clips. Also available on `models.prepare`. |
 | `morphs` | Defaults to true. Import blend shapes, rest weights and weight animation. Set false to use the original base vertices and remove the associated channels. Also available on `models.prepare`. |
 | `triangles`, `coarseTriangles` | Targets per model. Fine can keep every triangle of the source, up to 100 million, and coarse up to 500,000. Give a model above 65,536 triangles [clustered geometry](clustered-geometry.md). Fine defaults to 32,000. Coarse defaults to one twelfth clamped to 64–2,400. The simplifier considers normals, UVs, common skin influences and each vertex’s largest positional morph. Small islands can raise delivered counts. Where loose planks, boxes or bolts cannot meet the coarse target without tearing, the small ones go whole and the others stay closed, up to four times the target or 2,000 triangles. Inspect both counts. |
+| `levels` | Off unless asked. [Levels between the finest and the coarse one](#levels-in-between), like `[{triangles:1200, below:300}]`. |
 | `keepFoliage` | Off unless asked. Set `true` for a tree or shrub with masked leaf cards, to [keep its crown at the coarse level](#keep-a-crown-at-the-coarse-level). |
 | `clustered` | Off unless asked. Set `true` or specify `{leafTriangles:192,pixelError:1.25,pageKiB:144}` to build a cluster hierarchy for opaque placements, rigid, moving or skinned. Omit it or set `false` for conventional levels. Worth asking for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera; leave it off for small or distant props, light scenes and where download size matters. [Clustered geometry](clustered-geometry.md#when-to-turn-clusters-on) gives the measured guidance, from one Mac, and explains the per-region error target, residency, parent substitution, budgets and inspection. |
 | `threshold`, `mergeStatic` | Fine geometry activates at a projected diameter of 112 pixels by default, within 1–8,192. Compact mode increases the threshold. Hysteresis reduces popping. Rigid models without skins, morphs or clips bake node transforms and batch compatible opaque materials unless `mergeStatic:false`. Disable merging to retain static hierarchy for later clip authoring. |
@@ -168,6 +169,26 @@ await call("asset.import", {
 `report.foliage` gives the number of cards at both levels, the largest growth and the `coverage` of each foliage material against the detailed level, where 1 is equal. A coverage well below 1 means the target is too low for this crown. Raise `coarseTriangles`. Cards at twice their length can look coarse up close, so keep `threshold` low enough that the detailed level takes over before that.
 
 The model must be static with `mergeStatic` on, and can't use `lockBorders`, `maxCoarseError` or baked UVs. A placement drawn through [clustered geometry](clustered-geometry.md) uses the levels of its own hierarchy, which this setting doesn't shape.
+
+### Levels in between
+
+A model has a fine and a coarse level, and `threshold` is where they change over. That is too few for one that is seen from close up and from far away in the same scene, a tree or a tile of ground in a strategy game for example: either thousands of copies draw far more triangles than they have pixels, or the coarse level shows. `levels` puts up to six more between the two:
+
+```js
+await call("asset.import", {
+  base:ctx.revision, id:"elm", path:"assets/elm.glb", requestKey:"import-elm",
+  author:"Example author", license:"Original example", distribute:true,
+  settings:{visual:true, triangles:9000, coarseTriangles:120, threshold:30, levels:[{triangles:1900, below:130}, {triangles:500, below:60}]}
+})
+```
+
+- They go from fine to coarse. A level replaces the finer ones while the model is smaller than `below` pixels across, and grows back a little later, so it doesn't flicker between two. Below `threshold` the coarse one takes over.
+- `triangles` must fall from level to level and stay between `triangles` and `coarseTriangles` of the model. `below` must fall as well and not lie below `threshold`.
+- Every level is reduced from the finest one, and all of them share its page, so the threshold is the only point where a download can be missing.
+- Vertex colours count in each reduction of such a model, the coarse one included. A road that is painted on a sheet of ground keeps its edges. Without a skin the triangles may also become long and thin, which saves most of them on flat ground.
+- Not with blend shapes or [baked UVs](#prepare-topology-and-uvs). A [clustered](clustered-geometry.md) placement uses the levels of its own hierarchy.
+
+`report.levels` has what each level came to.
 
 ### Opaque FBX vertex colors
 

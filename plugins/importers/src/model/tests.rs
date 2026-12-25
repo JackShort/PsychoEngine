@@ -2128,3 +2128,96 @@ fn pipeline_accepts_lifted_coarse_triangles_and_threshold_settings() {
     .expect("coarseTriangles > 500_000 and threshold > 8192 should be accepted");
     assert_eq!(pkg.report["inputTriangles"], 2);
 }
+
+/// A flat square of 64 × 64 fields, 100 m wide, with a bright road painted along z.
+fn painted_ground() -> Vec<u8> {
+    let n = 65u32;
+    let at = |i: u32| i as f32 * 100. / 64. - 50.;
+    let road = |x: f32| x.abs() < 8.;
+    let mut data = Vec::new();
+    let points: Vec<(f32, f32)> = (0..n).flat_map(|z| (0..n).map(move |x| (at(x), at(z)))).collect();
+    points.iter().for_each(|&(x, z)| [x, 0., z].iter().for_each(|v| data.extend(v.to_le_bytes())));
+    points.iter().for_each(|_| [0f32, 1., 0.].iter().for_each(|v| data.extend(v.to_le_bytes())));
+    points.iter().for_each(|&(x, _)| data.extend([if road(x) { 255u8 } else { 0 }, 40, 40, 255]));
+    let start = data.len();
+    for z in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = z * n + x;
+            [i, i + n, i + 1, i + 1, i + n, i + n + 1].iter().for_each(|v| data.extend(v.to_le_bytes()));
+        }
+    }
+    let count = points.len();
+    let doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "materials":[{"name":"ground"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":2},"indices":3,"material":0}]}],
+        "buffers":[{"byteLength":data.len()}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":count*12},{"buffer":0,"byteOffset":count*12,"byteLength":count*12},
+            {"buffer":0,"byteOffset":count*24,"byteLength":count*4},{"buffer":0,"byteOffset":start,"byteLength":data.len()-start}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":count,"type":"VEC3","min":[-50,0,-50],"max":[50,0,50]},
+            {"bufferView":1,"componentType":5126,"count":count,"type":"VEC3"},
+            {"bufferView":2,"componentType":5121,"normalized":true,"count":count,"type":"VEC4"},
+            {"bufferView":3,"componentType":5125,"count":(data.len()-start)/4,"type":"SCALAR"}]});
+    glb((doc, data))
+}
+
+#[test]
+fn levels_go_between_the_finest_and_the_coarse_one_and_keep_the_paint() {
+    let settings = |levels: Value| json!({"vertexColors":"rgba","triangles":8192,"coarseTriangles":60,"threshold":100,"levels":levels});
+    let source = painted_ground();
+    let asked = json!([{"triangles":1600,"below":700},{"triangles":300,"below":240}]);
+    let made = convert("ground.glb", &source, &settings(asked)).unwrap();
+    let (model, page) = (&made.imported.model, &made.imported.detail);
+    model.validate_detail(page).unwrap();
+    assert_eq!(model.steps.iter().map(|s| s.below).collect::<Vec<_>>(), [700., 240.]);
+    assert_eq!((made.report["triangles"].as_u64(), made.report["levels"][1]["below"].as_f64()), (Some(8192), Some(240.)));
+    // How far the paint of a level is off that of the finest one, on average over the ground.
+    let off = |vertices: &[ModelVertex], indices: &[u32]| {
+        let mut sum = 0f32;
+        for k in 0..2500 {
+            let at = Vec3::new((k % 50) as f32 * 2. - 48.9, 0., (k / 50) as f32 * 2. - 48.7);
+            let paint = |t: &[u32]| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| &vertices[i as usize]);
+                let [p, q, r] = [a, b, c].map(|v| Vec3::from(v.pos));
+                let side = |u: Vec3, v: Vec3| (v - u).cross(at - u).y;
+                let w = [side(q, r), side(r, p), side(p, q)];
+                let whole = (q - p).cross(r - p).y;
+                let inside = whole != 0. && w.iter().all(|x| x / whole >= -1e-3);
+                inside.then(|| (w[0] * a.color[0] as f32 + w[1] * b.color[0] as f32 + w[2] * c.color[0] as f32) / whole / 255.)
+            };
+            // The edge of the road lies between two rows of points.
+            let want = ((9.375 - at.x.abs()) / 1.5625).clamp(0., 1.);
+            sum += (indices.chunks(3).find_map(paint).expect("no hole in the ground") - want).abs();
+        }
+        sum / 2500.
+    };
+    let count = |r: &[[u32; 2]]| r.iter().map(|r| r[1] as usize / 3).sum::<usize>();
+    let mut last = 8192;
+    for (step, most) in model.steps.iter().zip([1600, 300]) {
+        let n = count(&step.ranges);
+        assert!(n <= most + most / 10 && n * 2 < last, "{n} of {most}");
+        last = n;
+        let ids: Vec<u32> = step.ranges.iter().flat_map(|r| page.indices[r[0] as usize..(r[0] + r[1]) as usize].to_vec()).collect();
+        assert!(off(&page.vertices, &ids) < 1e-4, "{n} triangles are off by {}", off(&page.vertices, &ids));
+    }
+    assert!(off(&made.imported.stream.vertices, &made.imported.stream.indices) < 0.09);
+    // Nothing changes for a model that asks for none.
+    let plain = settings(Value::Null);
+    let mut without = plain.clone();
+    without.as_object_mut().unwrap().remove("levels");
+    let [a, b] = [plain, without].map(|s| convert("ground.glb", &source, &s).unwrap());
+    assert_eq!(a.encode().unwrap(), b.encode().unwrap());
+    assert!(a.imported.model.steps.is_empty() && a.report.get("levels").is_none());
+    for bad in [
+        json!({"triangles":1600,"below":700}),
+        json!([{"triangles":1600}]),
+        json!([{"triangles":1600,"below":700,"size":1}]),
+        json!([{"triangles":9000,"below":700}]),
+        json!([{"triangles":50,"below":700}]),
+        json!([{"triangles":1600,"below":90}]),
+        json!([{"triangles":1600,"below":300},{"triangles":300,"below":300}]),
+        json!([{"triangles":300,"below":700},{"triangles":1600,"below":300}]),
+    ] {
+        let error = convert("ground.glb", &source, &settings(bad.clone())).err().unwrap_or_else(|| panic!("took {bad}"));
+        assert!(format!("{error:#}").contains("levels"), "{error:#}");
+    }
+}

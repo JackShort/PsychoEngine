@@ -41,7 +41,7 @@ impl Ahead {
     }
     /// The model in `slot` stands whole at `world`. Errors are projected as in
     /// `beyond` of refinement.wgsl, which is near enough here.
-    pub(super) fn ask(&mut self, slot: usize, world: Mat4, sight: Sight<'_>) {
+    pub(super) fn ask(&self, slot: usize, world: Mat4, sight: Sight<'_>, pages: &mut Vec<u32>) {
         let Some(meshes) = self.meshes.get(&slot) else { return };
         for m in meshes {
             let b = m.whole.transform(world);
@@ -55,9 +55,9 @@ impl Ahead {
             match m.levels.iter().rev().find(|l| l.0 * scale < limit) {
                 Some(&(_, 0)) => {}
                 Some(&(_, page)) => {
-                    self.pages.insert(page);
+                    pages.push(page);
                 }
-                None => self.pages.extend(&m.roots),
+                None => pages.extend(&m.roots),
             }
         }
     }
@@ -76,12 +76,12 @@ mod tests {
         let g = Group { slot: 3, nodes: vec![root(40), root(41)], roots: 2, pixels: 1.25, apex, ..Default::default() };
         let mut catalog = Catalog::default();
         catalog.hierarchy = vec![g.clone(), Group { slot: 4, ..g }];
-        let mut a = Ahead::new(&catalog, &BTreeSet::from([3]));
+        let a = Ahead::new(&catalog, &BTreeSet::from([3]));
         let view = View { eye: Vec3::ZERO, clip: Mat4::perspective_infinite_reverse_rh(1., 1.5, 0.1), px: 1000., compact: false };
-        let mut at = |slot, z: f32| {
-            a.pages.clear();
-            a.ask(slot, Mat4::from_translation(vec3(0., 0., z)), Sight::from(&view));
-            a.pages.iter().copied().collect::<Vec<_>>()
+        let at = |slot, z: f32| {
+            let mut pages = vec![];
+            a.ask(slot, Mat4::from_translation(vec3(0., 0., z)), Sight::from(&view), &mut pages);
+            pages
         };
         assert_eq!(at(3, -30.), [40, 41]);
         assert_eq!(at(3, -100.), [42]);

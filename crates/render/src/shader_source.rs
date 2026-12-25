@@ -300,7 +300,7 @@ mod live_shader_tests {
         let cr = &base_map["custom_resolve:Fragment"];
         println!("custom_resolve (base): {cr:?}");
         assert!(cr.storage <= 4, "custom_resolve storage > 4: {cr:?}");
-        assert!(cr.sampled <= 9, "custom_resolve sampled > 9: {cr:?}");
+        assert!(cr.sampled <= 11, "custom_resolve sampled > 11: {cr:?}");
         assert!(cr.samplers <= 3, "custom_resolve samplers > 3: {cr:?}");
         assert!(cr.uniforms <= 3, "custom_resolve uniforms > 3: {cr:?}");
         assert_eq!(cr.storage_textures, 0);
@@ -316,7 +316,7 @@ mod live_shader_tests {
         let cr_rq = &rays_map["custom_resolve:Fragment"];
         println!("custom_resolve (+rays): {cr_rq:?}");
         assert!(cr_rq.storage <= 5, "custom_resolve+rays storage > 5: {cr_rq:?}");
-        assert!(cr_rq.sampled <= 9, "custom_resolve+rays sampled > 9: {cr_rq:?}");
+        assert!(cr_rq.sampled <= 11, "custom_resolve+rays sampled > 11: {cr_rq:?}");
         assert!(cr_rq.samplers <= 3, "custom_resolve+rays samplers > 3: {cr_rq:?}");
         assert!(cr_rq.uniforms <= 3, "custom_resolve+rays uniforms > 3: {cr_rq:?}");
         assert_eq!(cr_rq.storage_textures, 0);
@@ -425,6 +425,7 @@ mod live_shader_tests {
             "solid_depth:Fragment",
             "visual_cutout:Fragment",
             "custom_gbuf_model:Fragment",
+            "custom_layer_model:Fragment",
         ];
 
         // Validate base unspecialized custom_gbuf.wgsl (strict uniformity, zero lighting).

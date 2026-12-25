@@ -391,6 +391,11 @@ pub struct MaterialAsset {
     pub two_sided: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unlit: bool,
+    /// A translucent layer that lies on opaque surfaces, such as snow, dust or
+    /// paint. It is blended into the surface under it before that is lit, so
+    /// the pixel is lit once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_surface: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shading: Option<crate::shading::Shading>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1126,6 +1131,30 @@ pub fn validate_structure(project: &Project) -> Result<()> {
             mat.max_displacement_m,
             &surface_assets,
         )?;
+        if mat.on_surface {
+            let reason = if mat.blend != BlendMode::Translucent {
+                Some("needs blend \"translucent\"")
+            } else if mat.surface.is_none() {
+                Some("needs a surface hook that gives its opacity")
+            } else if mat.unlit {
+                Some("takes the light of the surface under it, so it cannot be unlit")
+            } else if mat.shading.is_some() {
+                Some("takes the shading of the surface under it, so it cannot have its own")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(format!("{label}: onSurface {reason}"));
+            }
+            if let Some((name, _)) = project.material_instances.iter().find(|(_, inst)| {
+                inst.parent == *id
+                    && (inst.blend.is_some_and(|b| b != BlendMode::Translucent) || inst.unlit == Some(true) || inst.shading.is_some())
+            }) {
+                return Err(format!(
+                    "materialInstances.{name}: its parent {id:?} lies on surfaces (onSurface), so blend, unlit and shading cannot change"
+                ));
+            }
+        }
         if mat.params.len() > MAX_PARAMS_PER_MATERIAL {
             return Err(format!(
                 "{label}: at most {MAX_PARAMS_PER_MATERIAL} parameters (got {})",
@@ -1260,6 +1289,45 @@ pub fn validate_structure(project: &Project) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_on_surfaces_must_be_translucent_and_lit_like_them() {
+        let project = |change: fn(&mut MaterialAsset), inst: Option<MaterialInstance>| {
+            let mut p = crate::fixtures::example();
+            let mut m = MaterialAsset {
+                blend: BlendMode::Translucent,
+                on_surface: true,
+                surface: Some("var o = oe_surface(p); o.opacity = 0.5; return o;".into()),
+                ..Default::default()
+            };
+            change(&mut m);
+            p.materials.insert("slush".into(), m);
+            if let Some(i) = inst {
+                p.material_instances.insert("slush_dark".into(), i);
+            }
+            p
+        };
+        let of = |inst: MaterialInstance| Some(MaterialInstance { parent: "slush".into(), ..inst });
+        assert_eq!(validate_structure(&project(|_| {}, None)), Ok(()));
+        assert_eq!(validate_structure(&project(|_| {}, of(Default::default()))), Ok(()));
+        let refused = |p: &crate::Project, what: &str| {
+            let e = validate_structure(p).unwrap_err();
+            assert!(e.contains("onSurface") && e.contains(what), "{e}");
+        };
+        refused(&project(|m| m.blend = BlendMode::Opaque, None), "translucent");
+        refused(&project(|m| m.blend = BlendMode::Masked, None), "translucent");
+        refused(&project(|m| m.surface = None, None), "surface hook");
+        refused(&project(|m| m.unlit = true, None), "unlit");
+        refused(&project(|m| m.shading = Some(Default::default()), None), "shading");
+        refused(&project(|_| {}, of(MaterialInstance { blend: Some(BlendMode::Opaque), ..Default::default() })), "slush_dark");
+        refused(&project(|_| {}, of(MaterialInstance { unlit: Some(true), ..Default::default() })), "slush_dark");
+        // The setting is written only where it is on.
+        let text = serde_json::to_string(&MaterialAsset::default()).unwrap();
+        assert!(!text.contains("onSurface"), "{text}");
+        let back: MaterialAsset = serde_json::from_str(r#"{"blend":"translucent","onSurface":true}"#).unwrap();
+        assert!(back.on_surface);
+    }
+
     use crate::run::PoseMode;
     use serde_json::json;
 

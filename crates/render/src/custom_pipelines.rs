@@ -101,6 +101,9 @@ pub(super) struct ForwardEnvKey {
     pub rtt: bool,
     pub ray_queries: bool,
     pub graph_digest: [u8; 32],
+    /// Whether materials may draw their geometry once, with notes. See notes.rs.
+    /// It decides what is compiled, and changes no program, so no key has it.
+    pub notes: bool,
 }
 
 impl ForwardEnvKey {
@@ -119,7 +122,14 @@ impl ForwardEnvKey {
             rtt,
             ray_queries,
             graph_digest,
+            notes: false,
         }
+    }
+    /// `served` says whether the device can. The IDs that a scene asks for come from the depth
+    /// pass that draws everything, so with them nothing takes notes.
+    pub fn with_notes(mut self, served: bool) -> Self {
+        self.notes = served && !self.signals.ids && !self.signals.material_ids;
+        self
     }
 
     pub fn gbuf_key(&self) -> GbufEnvKey {
@@ -172,6 +182,10 @@ impl ForwardEnvKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GbufNeed {
     pub gbuf_model: bool,
+    /// Draws the geometry once and fills the thin G-buffer from notes: see notes.rs.
+    pub noted: bool,
+    /// Gathers a layer that lies on surfaces.
+    pub layer: bool,
     pub solid_coverage: bool,
     pub coverage_0: bool,
     pub coverage_1: bool,
@@ -182,6 +196,8 @@ pub(super) struct GbufNeed {
 impl GbufNeed {
     pub fn is_empty(&self) -> bool {
         !(self.gbuf_model
+            || self.noted
+            || self.layer
             || self.solid_coverage
             || self.coverage_0
             || self.coverage_1
@@ -191,6 +207,8 @@ impl GbufNeed {
 
     pub fn union_with(&mut self, other: Self) {
         self.gbuf_model |= other.gbuf_model;
+        self.noted |= other.noted;
+        self.layer |= other.layer;
         self.solid_coverage |= other.solid_coverage;
         self.coverage_0 |= other.coverage_0;
         self.coverage_1 |= other.coverage_1;
@@ -368,6 +386,8 @@ impl CustomProjectPlan {
             let need = MasterNeed {
                 gbuf: GbufNeed {
                     gbuf_model: any_plain_deferred,
+                    noted: any_plain_deferred && any_opaque,
+                    layer: mat.on_surface,
                     solid_coverage: has_vertex && any_opaque,
                     coverage_0: any_masked,
                     coverage_1: any_masked || has_vertex,
@@ -378,7 +398,7 @@ impl CustomProjectPlan {
                     solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
-                    blend: any_translucent,
+                    blend: any_translucent && !mat.on_surface,
                     viewmodel_blend: any_translucent && in_vm,
                     terrain_scenery: any_terrain && has_surface,
                 },
@@ -453,7 +473,14 @@ pub(super) struct GbufMasterPrograms {
     pub master_name: String,
     pub digest: [u8; 32],
     pub module: w::ShaderModule,
+    /// The program before it was compiled, from which `noted` makes its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    linked: String,
     gbuf_model: OnceLock<RenderPipeline>,
+    /// Or why this material cannot, and draws the ordinary way.
+    #[cfg(not(target_arch = "wasm32"))]
+    noted: OnceLock<Result<crate::notes::Programs, String>>,
+    layer: OnceLock<RenderPipeline>,
     shadow_opaque: [OnceLock<RenderPipeline>; 2],
     shadow_cutout: [OnceLock<RenderPipeline>; 2],
     coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 128]>,
@@ -463,6 +490,29 @@ pub(super) struct GbufMasterPrograms {
 impl GbufMasterPrograms {
     pub fn gbuf_model(&self) -> Option<&RenderPipeline> {
         self.gbuf_model.get()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn noted(&self) -> Option<&crate::notes::Programs> {
+        self.noted.get().and_then(|p| p.as_ref().ok())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn not_noted(&self) -> Option<&str> {
+        self.noted.get().and_then(|p| p.as_ref().err()).map(String::as_str)
+    }
+    fn tried_noted(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.noted.get().is_some();
+        #[cfg(target_arch = "wasm32")]
+        true
+    }
+    fn noted_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.noted().map_or(0, |_| 2);
+        #[cfg(target_arch = "wasm32")]
+        0
+    }
+    pub fn layer(&self) -> Option<&RenderPipeline> {
+        self.layer.get()
     }
     pub fn solid_coverage(&self, mask: usize) -> Option<&RenderPipeline> {
         self.coverage_variants[mask]
@@ -483,6 +533,8 @@ impl GbufMasterPrograms {
 
     pub fn pipeline_count(&self, mask: usize) -> usize {
         usize::from(self.gbuf_model.get().is_some())
+            + self.noted_count()
+            + usize::from(self.layer.get().is_some())
             + usize::from(self.shadow_opaque[0].get().is_some())
             + usize::from(self.shadow_opaque[1].get().is_some())
             + usize::from(self.shadow_cutout[0].get().is_some())
@@ -493,6 +545,8 @@ impl GbufMasterPrograms {
     pub fn current_need(&self, mask: usize) -> GbufNeed {
         GbufNeed {
             gbuf_model: self.gbuf_model.get().is_some(),
+            noted: self.noted_count() > 0,
+            layer: self.layer.get().is_some(),
             solid_coverage: self.solid_coverage(mask).is_some(),
             coverage_0: self.coverage(mask, 0).is_some(),
             coverage_1: self.coverage(mask, 1).is_some(),
@@ -504,6 +558,8 @@ impl GbufMasterPrograms {
     pub fn missing(&self, need: GbufNeed, mask: usize) -> GbufNeed {
         GbufNeed {
             gbuf_model: need.gbuf_model && self.gbuf_model.get().is_none(),
+            noted: need.noted && !self.tried_noted(),
+            layer: need.layer && self.layer.get().is_none(),
             solid_coverage: need.solid_coverage && self.solid_coverage(mask).is_none(),
             coverage_0: need.coverage_0 && self.coverage(mask, 0).is_none(),
             coverage_1: need.coverage_1 && self.coverage(mask, 1).is_none(),
@@ -521,6 +577,13 @@ impl GbufMasterPrograms {
     fn install_built(&self, built: BuiltGbufPipelines) {
         if let Some(p) = built.gbuf_model {
             let _ = self.gbuf_model.set(p);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = built.noted {
+            let _ = self.noted.set(p);
+        }
+        if let Some(p) = built.layer {
+            let _ = self.layer.set(p);
         }
         if built.solid_coverage.is_some() || built.coverage_0.is_some() || built.coverage_1.is_some() {
             let var = self.coverage_variants[built.signals_mask].get_or_init(GbufCoverageVariant::new);
@@ -658,6 +721,20 @@ impl MasterPrograms {
     pub fn gbuf_model(&self) -> Option<&RenderPipeline> {
         self.gbuf.as_deref().and_then(GbufMasterPrograms::gbuf_model)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn noted(&self) -> Option<&crate::notes::Programs> {
+        self.gbuf.as_deref().and_then(GbufMasterPrograms::noted)
+    }
+    /// Whether it was tried to have this material take notes, in vain.
+    pub fn cannot_note(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.gbuf.as_deref().is_some_and(|g| g.not_noted().is_some());
+        #[cfg(target_arch = "wasm32")]
+        true
+    }
+    pub fn layer(&self) -> Option<&RenderPipeline> {
+        self.gbuf.as_deref().and_then(GbufMasterPrograms::layer)
+    }
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.forward.as_deref().and_then(ForwardMasterPrograms::solid)
     }
@@ -769,6 +846,9 @@ impl MasterPrograms {
 struct BuiltGbufPipelines {
     signals_mask: usize,
     gbuf_model: Option<RenderPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    noted: Option<Result<crate::notes::Programs, String>>,
+    layer: Option<RenderPipeline>,
     solid_coverage: Option<RenderPipeline>,
     coverage_0: Option<RenderPipeline>,
     coverage_1: Option<RenderPipeline>,
@@ -790,6 +870,7 @@ struct BuiltForwardPipelines {
 fn build_gbuf_pipelines(
     d: &Device,
     module: &w::ShaderModule,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] linked: &str,
     signals: opaque::Demand,
     need: GbufNeed,
 ) -> BuiltGbufPipelines {
@@ -806,6 +887,18 @@ fn build_gbuf_pipelines(
             &CUSTOM_GBUF_FORMATS,
             true,
         );
+        telemetry.add_record(rec);
+        p
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let noted = need.noted.then(|| {
+        crate::notes::Programs::new(d, linked, signals.feedback).map(|(programs, records)| {
+            records.into_iter().for_each(|rec| telemetry.add_record(rec));
+            programs
+        })
+    });
+    let layer = need.layer.then(|| {
+        let (p, rec) = raster_timed(d, module, "visual", Some("custom_layer_model"), &crate::custom_gbuf::LAYER_FORMATS, true);
         telemetry.add_record(rec);
         p
     });
@@ -847,6 +940,9 @@ fn build_gbuf_pipelines(
     BuiltGbufPipelines {
         signals_mask: signals_mask(signals),
         gbuf_model,
+        #[cfg(not(target_arch = "wasm32"))]
+        noted,
+        layer,
         solid_coverage,
         coverage_0,
         coverage_1,
@@ -916,6 +1012,8 @@ struct BuiltGbufMaster {
     digest: [u8; 32],
     master_name: String,
     module: w::ShaderModule,
+    #[cfg(not(target_arch = "wasm32"))]
+    linked: String,
     pipelines: BuiltGbufPipelines,
 }
 
@@ -925,7 +1023,12 @@ impl BuiltGbufMaster {
             master_name: self.master_name,
             digest: self.digest,
             module: self.module,
+            #[cfg(not(target_arch = "wasm32"))]
+            linked: self.linked,
             gbuf_model: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            noted: OnceLock::new(),
+            layer: OnceLock::new(),
             shadow_opaque: [OnceLock::new(), OnceLock::new()],
             shadow_cutout: [OnceLock::new(), OnceLock::new()],
             coverage_variants: Box::new(std::array::from_fn(|_| OnceLock::new())),
@@ -1011,20 +1114,26 @@ fn compile_tasks(
     for task in gbuf_misses {
         let label = format!("custom gbuf {}", task.master_name);
         let linked = crate::gpu::shader_source::link_custom_gbuf(&task.src, task.disable_deriv);
-        let (module, mod_rec) = module_timed(d, &label, linked);
-        let mut pipelines = build_gbuf_pipelines(d, &module, env.signals, task.need);
+        let (module, mod_rec) = module_timed(d, &label, linked.clone());
+        let mut pipelines = build_gbuf_pipelines(d, &module, &linked, env.signals, task.need);
         pipelines.telemetry.add_record(mod_rec);
         gbuf_masters.push(BuiltGbufMaster {
             digest: task.digest,
             master_name: task.master_name.clone(),
             module,
+            #[cfg(not(target_arch = "wasm32"))]
+            linked,
             pipelines,
         });
     }
 
     let mut gbuf_up = Vec::with_capacity(gbuf_upgrades.len());
     for up in gbuf_upgrades {
-        let built = build_gbuf_pipelines(d, &up.existing.module, env.signals, up.missing);
+        #[cfg(not(target_arch = "wasm32"))]
+        let linked = up.existing.linked.as_str();
+        #[cfg(target_arch = "wasm32")]
+        let linked = "";
+        let built = build_gbuf_pipelines(d, &up.existing.module, linked, env.signals, up.missing);
         gbuf_up.push((up.digest, built));
     }
 
@@ -1169,11 +1278,16 @@ impl CustomPipelineCache {
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
     }
+    /// Whether materials may draw their geometry once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn takes_notes(&self) -> bool {
+        self.env.notes
+    }
 
     pub fn deferred_opaque_masters(&self) -> usize {
         self.active
             .values()
-            .filter(|m| m.programs.gbuf_model().is_some())
+            .filter(|m| m.programs.gbuf_model().is_some() || m.programs.current_need().gbuf.noted)
             .count()
     }
 
@@ -1185,6 +1299,16 @@ impl CustomPipelineCache {
     ) -> PreparedReconcile {
         let gbuf_env = env.gbuf_key();
         let mask = env.signals_mask();
+        let mut plan = plan;
+        for spec in &mut plan.masters {
+            let need = &mut spec.need.gbuf;
+            need.noted &= env.notes;
+            // Pieces with holes and the pictures of other cameras still take the ordinary way.
+            // Anything else that does asks for it once it is drawn.
+            if need.noted && !need.coverage_0 && !env.rtt {
+                need.gbuf_model = false;
+            }
+        }
 
         let mut gbuf_digests = Vec::with_capacity(plan.masters.len());
         let mut fwd_digests = Vec::with_capacity(plan.masters.len());

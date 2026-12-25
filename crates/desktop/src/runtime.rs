@@ -87,6 +87,16 @@ impl View {
     pub fn report(&self) -> Value {
         parse(&both!(self, r => r.report()))
     }
+    /// One part of what the running game has to know. See `Renderer::glance`.
+    fn glance(&self, part: u32, report: &mut Value) -> bool {
+        match self {
+            View::Spatial(r) => r.glance(part, report),
+            View::Planar(_) => {
+                *report = self.report();
+                true
+            }
+        }
+    }
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
@@ -214,6 +224,8 @@ pub enum Event {
     Statistics {
         gpu: Vec<f32>,
         report: Value,
+        /// Whether the report holds everything, or only what a running game needs.
+        whole: bool,
         level: Option<String>,
         tick: u32,
     },
@@ -1924,6 +1936,8 @@ pub struct Runtime {
     /// The tick of the last picture.
     shown_tick: i64,
     must_refresh: bool,
+    /// The parts of the regular report so far.
+    glance: Option<(u32, Value)>,
     hold: Option<Hold>,
     /// How the last wait of that kind went.
     restored: Value,
@@ -2097,6 +2111,7 @@ impl Runtime {
             rtt_cut_tick: -1,
             shown_tick: -1,
             must_refresh: true,
+            glance: None,
             hold: None,
             restored: Value::Null,
             last_hud: -90,
@@ -3214,8 +3229,8 @@ impl Runtime {
             pages += 1;
         }
     }
-    /// What the renderer holds and drew last. [`Event::Statistics`] brings it
-    /// on every 32nd frame only.
+    /// What the renderer holds and drew last. While the game runs [`Event::Statistics`]
+    /// brings only a part of it now and then.
     pub fn graphics(&mut self) -> Option<Value> {
         self.view.as_mut().map(|view| graphics_report(view, &self.virtual_pages, &self.restored))
     }
@@ -3733,7 +3748,17 @@ impl Runtime {
         let view = self.view.as_mut().expect("renderer");
         // The first submitted frame of a resident world owns the new
         // lighting, geometry and memory figures.
-        if self.rebuild_level || refreshed || args.sequence & 31 == 0 || changed_display || (self.render_when_occluded && frame == 1) {
+        let whole = self.rebuild_level || refreshed || changed_display || (self.render_when_occluded && frame == 1);
+        if whole {
+            self.glance = None;
+        } else if args.sequence & 31 == 0 {
+            self.glance.get_or_insert_default();
+        }
+        let glance = self.glance.as_mut().is_some_and(|(part, report)| {
+            *part += 1;
+            view.glance(*part - 1, report)
+        });
+        if whole || glance {
             self.rebuild_level = false;
             let level = self
                 .levels
@@ -3741,12 +3766,16 @@ impl Runtime {
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
             // The report reads the latest timestamp row without taking it,
             // so it goes before the rows are drained.
-            let report = graphics_report(view, &self.virtual_pages, &self.restored);
+            let report = match self.glance.take() {
+                Some((_, report)) => report,
+                None => graphics_report(view, &self.virtual_pages, &self.restored),
+            };
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
             self.events.push(Event::Statistics {
                 gpu,
                 report,
+                whole,
                 level,
                 tick,
             });

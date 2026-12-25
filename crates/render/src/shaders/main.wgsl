@@ -2599,6 +2599,15 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
 // materials. Reuses `vis_gbuf0`/`vis_gbuf1` (@50/@51) and calls the shared
 // `shade_lit_surface(...)` lighting path with zero material-texture or RTT
 // bindings.
+// Layers that lie on surfaces, gathered by `custom_gbuf.wgsl::custom_layer_model`:
+// colour (encoded as sRGB), normal, and roughness, metal and wetness, each times
+// its opacity, with what still shows through in alpha. A single texel stands in
+// where there are none.
+@group(0) @binding(54) var surface_layers:texture_2d_array<f32>;
+@group(0) @binding(55) var surface_glow:texture_2d<f32>;
+fn layer_linear(c:vec3f)->vec3f{
+   return select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+}
 @fragment fn custom_resolve(q:Quad)->Pixel{
    let px=vec2i(q.pos.xy);
    let g0=textureLoad(vis_gbuf0,px,0);
@@ -2612,17 +2621,17 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let p=f.eye.xyz+dir;
    let dist=length(dir);
    let V=-dir/max(.001,dist);
-   let n=vis_oct_decode(unpack2x16snorm(g0.y));
+   var n=vis_oct_decode(unpack2x16snorm(g0.y));
    let base_ao=unpack4x8unorm(g0.z);
-   let base=base_ao.rgb*base_ao.rgb;
+   var base=base_ao.rgb*base_ao.rgb;
    let ao=base_ao.a;
    let rmvw=unpack4x8unorm(g0.w);
-   let rough=rmvw.x;
-   let metal=rmvw.y;
-   let spec_var=rmvw.z*.09;
-   let wetness=rmvw.w;
+   var rough=rmvw.x;
+   var metal=rmvw.y;
+   var spec_var=rmvw.z*.09;
+   var wetness=rmvw.w;
    let vel=unpack2x16float(g1.x);
-   let emission=unpack_rgb9e5(g1.y);
+   var emission=unpack_rgb9e5(g1.y);
    let cs=unpack4x8unorm(g1.z);
    let gn=unpack_oct2x8(g1.w&0xffffu);
    let reactive=f32((g1.w>>16u)&255u)*(1./255.);
@@ -2634,12 +2643,25 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let has_coat=(flags&CGBUF_HAS_COAT)!=0u;
    let has_sheen=(flags&CGBUF_HAS_SHEEN)!=0u;
    let is_fabric=(flags&CGBUF_FABRIC)!=0u;
-   let coat_w=select(0.,cs.x,has_coat);
+   var coat_w=select(0.,cs.x,has_coat);
    let coat_r_base=cs.y;
-   let sheen_w=select(0.,cs.z,has_sheen);
+   var sheen_w=select(0.,cs.z,has_sheen);
    let sheen_r=select(.5,cs.w,has_sheen);
    let fabric_w=select(cs.z,1.,has_sheen);
    let fabric_r=select(cs.w,rough,has_sheen);
+   if !unlit&&textureDimensions(surface_layers).x>1u&&(f.shading.y&SHADE_VIEWMODEL)==0u{
+       let over=textureLoad(surface_layers,px,0,0);
+       let left=over.a;
+       if left<1.{
+           let bent=textureLoad(surface_layers,px,1,0).xyz*2.-(1.-left);
+           let told=textureLoad(surface_layers,px,2,0).xyz;
+           base=base*left+layer_linear(over.rgb);
+           n=normalize(n*left+bent+vec3f(0.,1e-6,0.));
+           rough=rough*left+told.x;metal=metal*left+told.y;wetness=wetness*left+told.z;
+           emission=emission*left+textureLoad(surface_glow,px,0).rgb;
+           spec_var*=left;coat_w*=left;sheen_w*=left;
+       }
+   }
    var layer=Coating(0u,0.,0.,.04);
    if is_fabric{layer=Coating(5u,fabric_w,fabric_r,.04);}
    else if (flags&CGBUF_CONDUCTOR)!=0u{layer.weight=1./127.;}

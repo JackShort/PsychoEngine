@@ -55,6 +55,8 @@ mod baked;
 mod behind;
 mod visbuffer;
 pub(crate) mod custom_gbuf;
+#[cfg(not(target_arch="wasm32"))]
+pub(crate) mod notes;
 mod residency;
 #[doc(hidden)]
 pub mod visual;

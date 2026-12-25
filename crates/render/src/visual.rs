@@ -31,6 +31,8 @@ mod rest;
 mod ready;
 #[path = "visual_beat.rs"]
 mod beat;
+#[path = "visual_lists.rs"]
+mod lists;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
 #[path="visual_rows.rs"]
@@ -1454,6 +1456,7 @@ struct Stats {
     shadow_triangles: usize,
     shadow: usize,
     transparent: usize,
+    surface_layers: usize,
     viewmodel_opaque: usize,
     viewmodel_transparent: usize,
     viewmodel_triangles: usize,
@@ -1488,6 +1491,27 @@ struct Stats {
     plants: usize,
     plant_error: f32,
     unresolved: usize,
+}
+impl Stats {
+    /// Count what another list of pieces has as well.
+    fn add(&mut self, o: &Self) {
+        // Named one by one, so that a new number cannot be forgotten here.
+        let Self {
+            cut_programs, custom_cuts, programs, hidden, visible, submitted, culled, high,
+            triangles, opaque_triangles, transparent_triangles, shadow_triangles, shadow,
+            transparent, surface_layers, viewmodel_opaque, viewmodel_transparent,
+            viewmodel_triangles, refractive, bending, frosted, flesh, strand_px, strand_parts,
+            strand_triangles, families, skinned, logical_joints, sampled, held, reused,
+            shared_palettes, morph_controls, morph_parts, slab_rows, missing_clips,
+            omitted_proxies, fades, layers, look, ik, plants, plant_error, unresolved,
+        } = o;
+        macro_rules! sum { ($($name:ident)*) => { $(self.$name += $name;)* } }
+        macro_rules! most { ($($name:ident)*) => { $(self.$name = self.$name.max(*$name);)* } }
+        macro_rules! each { ($($name:ident)*) => { $(self.$name.iter_mut().zip($name).for_each(|(a, b)| *a += b);)* } }
+        sum!(custom_cuts hidden visible submitted culled high triangles opaque_triangles transparent_triangles shadow_triangles shadow transparent surface_layers viewmodel_opaque viewmodel_transparent viewmodel_triangles refractive bending frosted strand_parts strand_triangles skinned logical_joints sampled held reused shared_palettes morph_controls morph_parts slab_rows missing_clips omitted_proxies fades layers look ik plants unresolved);
+        most!(flesh strand_px plant_error);
+        each!(cut_programs programs families);
+    }
 }
 #[derive(Clone, Copy, Default)]
 enum ViewmodelSight {
@@ -1588,9 +1612,14 @@ struct Planner {
     /// The near and far pair also takes casters this close to the focus (for local maps).
     pair: f32,
     transparent: Batch,
+    /// Layers that are blended into the surfaces they lie on.
+    surface_layers: Batch,
     instances: Vec<Object>,
     /// Every piece in some list this frame, once.
     objects: Vec<Object>,
+    /// See visual_lists.rs. Between two frames these only keep their room.
+    lists: lists::Lists,
+    groups: Vec<lists::Group>,
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
@@ -1916,8 +1945,11 @@ impl Planner {
             pair: 0.,
             strands: true,
             transparent: Batch::default(),
+            surface_layers: Batch::default(),
             instances: vec![],
             objects: vec![],
+            lists: Default::default(),
+            groups: vec![],
             joints: vec![],
             stamps: Default::default(),
             morphs,
@@ -1999,9 +2031,10 @@ impl Planner {
         audit: bool,
         proxy_limit: usize,
         joints: Option<(&world::visual::joints::History, f32)>,
-        lookup: impl FnMut(&str) -> Option<world::Presentation>,
+        lookup: impl FnMut(&str) -> Option<world::Presentation> + Send,
     ) {
-        self.extract_with_custom(catalog, sight, seconds, reset, audit, proxy_limit, joints, None, lookup);
+        let lookup = std::sync::Mutex::new(lookup);
+        self.extract_with_custom(catalog, sight, seconds, reset, audit, proxy_limit, joints, None, |id| lookup.lock().unwrap()(id));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2015,7 +2048,7 @@ impl Planner {
         proxy_limit: usize,
         joints: Option<(&world::visual::joints::History, f32)>,
         mut custom: Option<&mut crate::materials::CustomMaterials>,
-        mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
+        lookup: impl Fn(&str) -> Option<world::Presentation> + Sync,
     ) {
         let sight = sight.into();
         #[cfg(any(test, feature = "path-tracer"))]
@@ -2043,7 +2076,7 @@ impl Planner {
         self.pages.finer.clear();
         self.ahead.pages.clear();
         self.has_wind = false;
-        self.demand.begin(sight.first().clip);
+        self.demand.begin();
         self.stats = Stats::default();
         self.custom_cuts.clear();
         self.viewmodel_opaque.clear();
@@ -2073,12 +2106,11 @@ impl Planner {
             self.sun_static_attr[k].clear();
             self.sun_dynamic_attr[k].clear();
         }
-        let sun_frustums = self.sun_frustums;
-        let lamps = self.lamp_reach.as_ref();
         let mut current = vec![];
         let mut placed = vec![];
         let mut fresh = vec![];
         let has_any_pres_sim = !self.pres_sim.is_empty();
+        let has_keys = self.shadow_keys.is_some();
         // Between the pictures of a film only the simulation runs. It needs
         // the actors that wear cloth and hair, and whatever sparks can hit.
         let advancing = self.pres_sim.advancing();
@@ -2099,37 +2131,77 @@ impl Planner {
         } else {
             self.beats.plan(&mut self.roots, seconds, reset || audit || self.filming || gathers);
         }
-        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
-        for (root_index, root) in self.roots.iter_mut().enumerate() {
+        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &lookup);
+        let (simulated, fitting) = if has_any_pres_sim {
+            let sim = &self.pres_sim;
+            ((0..self.roots.len()).map(|i| sim.moves_root(i)).collect(), (0..self.models.len()).map(|i| sim.is_fitting(i)).collect())
+        } else {
+            (vec![], vec![])
+        };
+        let (mut out, mut groups) = (std::mem::take(&mut self.lists), std::mem::take(&mut self.groups));
+        out.open(self);
+        let env = lists::Env {
+            catalog,
+            sight,
+            vm_sight,
+            has_viewmodels: self.has_viewmodels,
+            aim: demand::Aim::new(sight.first().clip),
+            sun: self.sun_frustums,
+            lamps: self.lamp_reach.as_ref(),
+            focus: self.focus,
+            pair: self.pair,
+            wind: self.wind,
+            wind_clock: self.wind_clock,
+            bends: &self.bends,
+            bends_moving: self.bends_moving,
+            seconds,
+            reset,
+            lit: self.lit,
+            filming: self.filming,
+            advancing,
+            strands: self.strands,
+            gathers,
+            attributes: self.collect_shadow_attribution,
+            turn: self.cut_detail.turn,
+            traced_sent: self.traced_sent,
+            split_limit,
+            simulated: &simulated,
+            fitting: &fitting,
+        };
+        // Reports, the path tracer and what the player holds need more than the groups know.
+        let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
+        let mut turns = if alone {
+            lists::Turns::alone(self.roots.len())
+        } else {
+            lists::gather(&mut groups, &mut self.roots, has_keys, &env, &self.models, &self.ahead, custom.as_deref(), &lookup);
+            lists::Turns::of(&mut groups)
+        };
+        while let Some((root_index, known)) = turns.next(&mut out, &self.roots, split_limit) {
+            let root = &mut self.roots[root_index];
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
-            let stand = self.ready.stand(root_index).unwrap_or_else(|| root.stand(seconds, &mut lookup));
-            root.last_parent = stand.parent;
-            let absent = root.absent(&stand);
-            root.hidden = absent;
-            let ready::Stand { state, parent, driven } = stand;
-            let direct = root.direct();
-            let beyond = root.home.as_ref().is_some_and(|h| h.far);
-            if absent {
-                self.stats.hidden += 1;
-                root.look = None;
-                for part in &mut root.parts {
-                    part.withdraw(root.controller.is_some(), self.traced_sent, &mut self.traced_updates);
-                }
+            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| root.stand(seconds, &lookup));
+            if root.absent(&stand) {
+                root.withdraw(&stand, self.traced_sent, &mut out);
                 if audit {
                     self.marks
                         .push(json!({"id":root.id,"tag":root.tag,"status":"hidden"}))
                 }
                 continue;
             }
+            root.last_parent = stand.parent;
+            root.hidden = false;
+            let ready::Stand { state, parent, driven } = stand;
+            let direct = root.direct();
+            let beyond = root.home.as_ref().is_some_and(|h| h.far);
             // What rested in the last frame as well is drawn as it was then.
             let vm_pivoted = self.viewmodel_preview.is_some() && root.parts.iter().any(|p| p.viewmodel);
             let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, &state, parent, driven) };
             let rests = look.is_some() && root.look == look;
             root.look = look;
             let simulated = has_any_pres_sim && self.pres_sim.moves_root(root_index);
-            let before = self.stats.submitted;
+            let before = out.stats.submitted;
             let mut clips = vec![];
             let mut shape_weights = vec![];
             let mut shape_count = 0;
@@ -2140,12 +2212,21 @@ impl Planner {
             if !advancing {
                 (root.beat.load, root.beat.px) = (0, 0.);
             }
+            let mut who = lists::Who {
+                root: root_index,
+                part: 0,
+                id: &root.id,
+                tag: root.tag,
+                driven: root.controller.is_some(),
+                breaks: root.breaks,
+                animated: false,
+            };
             for (part_index, part) in root.parts.iter_mut().enumerate() {
                 if !part.stands(&state) {
                     if part.form == Some(Form::Broken) && !advancing {
-                        self.ahead.ask(part.slot, parent * part.local, sight);
+                        self.ahead.ask(part.slot, parent * part.local, sight, &mut out.ahead);
                     }
-                    part.withdraw(root.controller.is_some() || root.breaks, self.traced_sent, &mut self.traced_updates);
+                    part.withdraw(who.driven || who.breaks, self.traced_sent, &mut out.traced);
                     continue;
                 }
                 part.gone = None;
@@ -2157,7 +2238,8 @@ impl Planner {
                 let (selected,animation,looping,missing) = placement::select(
                     &model.rig,&state,direct,driven,part.primary,part.clip,part.looping
                 );
-                self.stats.missing_clips += usize::from(missing);
+                (who.part, who.animated) = (part_index, root.movable || selected.is_some());
+                out.stats.missing_clips += usize::from(missing);
                 let time = model
                     .rig
                     .clock(selected, state.seconds, part.speed, looping);
@@ -2195,7 +2277,7 @@ impl Planner {
                     }
                 } else if keeps {
                     clock = part.clock;
-                    self.stats.held += 1;
+                    out.stats.held += 1;
                 } else if !model.rig.is_empty() {
                     let ready::Made { stats, clock: key, reused } = made.unwrap_or_else(|| {
                         let controls = Playback {
@@ -2214,21 +2296,21 @@ impl Planner {
                         ready::Made { stats, clock, reused }
                     });
                     clock=key;
-                    self.stats.reused+=usize::from(reused);
-                    self.stats.sampled+=usize::from(!reused);
-                    self.stats.layers += stats.layers;
-                    self.stats.fades += stats.fades;
-                    self.stats.look += stats.look;
-                    self.stats.ik += stats.ik;
-                    self.stats.plants += stats.plants;
+                    out.stats.reused+=usize::from(reused);
+                    out.stats.sampled+=usize::from(!reused);
+                    out.stats.layers += stats.layers;
+                    out.stats.fades += stats.fades;
+                    out.stats.look += stats.look;
+                    out.stats.ik += stats.ik;
+                    out.stats.plants += stats.plants;
                     pelvis_drop = pelvis_drop.max(stats.pelvis_drop);
                     for foot in &part.pose.footprints {
                         if foot.contact && foot.weight >= 0.999 {
-                            self.stats.plant_error = self.stats.plant_error.max(foot.error);
+                            out.stats.plant_error = out.stats.plant_error.max(foot.error);
                         }
                         if audit { contacts.push(json!(foot)); }
                     }
-                    self.stats.morph_controls += stats.morphs;
+                    out.stats.morph_controls += stats.morphs;
                     if audit {
                         for (&node, row) in &part.pose.morphs {
                             shape_count += row.len();
@@ -2240,8 +2322,8 @@ impl Planner {
                             }
                         }
                     }
-                    self.stats.unresolved += stats.unresolved;
-                    self.stats.missing_clips += stats.missing_clips;
+                    out.stats.unresolved += stats.unresolved;
+                    out.stats.missing_clips += stats.missing_clips;
                     if let Some(a) = animation.filter(|_| audit) {
                         for node in a
                             .look
@@ -2257,13 +2339,13 @@ impl Planner {
                     }
                 } else if part.primary && direct {
                     if let Some(a) = &state.animation {
-                        self.stats.unresolved += a.look.len() + a.ik.len() + a.morphs.len();
-                        self.stats.missing_clips += a.layers.len() + state.clip.is_some() as usize;
+                        out.stats.unresolved += a.look.len() + a.ik.len() + a.morphs.len();
+                        out.stats.missing_clips += a.layers.len() + state.clip.is_some() as usize;
                     }
                 }
                 let clocks = [clock, if reset || keeps { clock } else { part.clock }];
                 part.clock = clock;
-                self.stats.logical_joints += part.pose.joints.len();
+                out.stats.logical_joints += part.pose.joints.len();
                 // The joints go to the graphics card with the first piece that something sees.
                 let mut joint_base = None;
                 // Where each joint moves things in the world. One of no size hides them.
@@ -2376,218 +2458,22 @@ impl Planner {
                         continue;
                     }
                 }
-                let center = bounds.center();
-                let r = bounds.radius();
-                // Refine, sort and estimate texel demand for the view that
-                // sees this part largest. Viewmodel parts cull and LOD against
-                // the dedicated viewmodel frustum (independent FOV and tight near clip).
-                let active_sight = if part.viewmodel { vm_sight } else { Some(sight) };
-                let (view, visible, px) = if let Some(s) = active_sight {
-                    let view = s.nearest(center, r + 0.05);
-                    if self.has_viewmodels || s.views().len() > 1 {
-                        self.demand.aim(view.clip);
-                    }
-                    let distance = center.distance(view.eye);
-                    let visible = s.visible_box(seen.lo, seen.hi, 0.05);
-                    let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
-                    let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
-                    (view, visible, px)
-                } else {
-                    (sight.first(), false, 0.)
-                };
+                let drawn = (part.high, part.step, part.tress);
+                let now = out.choose(&env, &who, part, model, gpu.loaded, &state, world, [bounds, seen], &current, rests, driven);
+                let (view, visible, section_mask) = (now.view, now.visible, now.section_mask);
                 if !advancing && !model.rig.is_empty() {
                     let blends = state.animation.as_ref().is_some_and(ready::blends);
                     root.beat.load += beat::load(&model.rig, blends);
-                    root.beat.px = root.beat.px.max(px);
-                }
-                let last_high=(part.high,part.step);
-                // Neither a film's picture nor the boxes that sparks hit on the way to it may
-                // follow the form that the picture before it chose.
-                let drawn=(part.high,part.step,part.tress);
-                if advancing || reset && self.filming {
-                    (part.high,part.step,part.tress)=(false,0,0.);
-                }
-                let away = center.distance(self.focus);
-                let pad = 0.02;
-                let mut part_cascades = [false; crate::cascades::CASCADES];
-                if let Some(frustums) = sun_frustums
-                    && part.casts
-                {
-                    for (k, frustum) in frustums.iter().enumerate() {
-                        part_cascades[k] = frustum.intersects_aabb(seen.lo, seen.hi, pad);
-                    }
-                }
-                let any_sun = part_cascades.iter().any(|&v| v);
-                let shadow = (sun_frustums.is_none() || self.shadow_keys.is_some())
-                    && part.casts
-                    && match lamps {
-                        Some(lamps) => lamps.touching(center, r).next().is_some(),
-                        None => sight.distance(center) <= 140. + r || self.pair > 0. && away <= self.pair + r,
-                    };
-                if let Some(detail) = &model.detail {
-                    let compact = if view.compact { 1.23 } else { 1. };
-                    let limit = detail.threshold * compact;
-                    if visible && px >= limit * 0.65 && gpu.loaded.is_none() {
-                        self.requests.insert(detail.page);
-                    }
-                    if model.page.is_some() && (visible && px >= limit * 0.65 || part.high) {
-                        self.pages.finer.insert(detail.page);
-                    }
-                    let wanted=px >= limit * if part.high { 0.82 } else { 1. };
-                    let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
-                    if !advancing {
-                        part.step=model.step(px/compact,if part.high {part.step} else {u8::MAX});
-                        part.high=loaded&&wanted;
-                    }
-                }
-                let section_mask = if driven { state.section_mask } else { part.section_mask };
-                // Classify rigid driven parts dynamically while they move, fade or
-                // switch LOD so they do not thrash cached static village depth.
-                // One whose pieces lie still keeps its place in the static depth.
-                let part_rigged = !model.rig.is_empty() && broken.is_none();
-                let part_dynamic = if part_rigged {
-                    true
-                } else if root.controller.is_some() && any_sun {
-                    use std::hash::Hasher;
-                    let (non_lod_stamp, stamp) = if part.stamped && (part.high,part.step) == last_high {
-                        (part.last_non_lod_stamp, part.last_shadow_stamp)
-                    } else {
-                        let mut h = samples::Fold::default();
-                        h.write(bytemuck::bytes_of(&world));
-                        h.write_u32(state.opacity.to_bits());
-                        h.write_u32(section_mask);
-                        h.write_u64(broken.map_or(0, |p| p.version));
-                        let non_lod_stamp = h.finish().max(1);
-                        h.write_u8(if part.high {1+part.step} else {0});
-                        (non_lod_stamp, h.finish().max(1))
-                    };
-                    part.stamped = true;
-                    // A mover out of view still casts and still moves.
-                    if cut {
-                        part.last_shadow_stamp = stamp;
-                        part.last_non_lod_stamp = non_lod_stamp;
-                        part.dynamic_ttl = 0;
-                        part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-                    } else if part.last_shadow_stamp != 0 && part.last_shadow_stamp != stamp {
-                        let mut reason = crate::shadow_attribution::CasterReasons::EMPTY;
-                        if part.last_non_lod_stamp != 0 && part.last_non_lod_stamp != non_lod_stamp {
-                            reason.insert(crate::shadow_attribution::CasterReasons::MOVED);
-                        }
-                        if (part.high,part.step) != last_high {
-                            reason.insert(crate::shadow_attribution::CasterReasons::LOD_CHANGED);
-                        }
-                        if reason.is_empty() {
-                            reason.insert(crate::shadow_attribution::CasterReasons::UNKNOWN);
-                        }
-                        part.last_shadow_stamp = stamp;
-                        part.last_non_lod_stamp = non_lod_stamp;
-                        part.dynamic_ttl = 16;
-                        part.dynamic_reason = reason;
-                    } else {
-                        part.last_shadow_stamp = stamp;
-                        part.last_non_lod_stamp = non_lod_stamp;
-                        part.dynamic_ttl = part.dynamic_ttl.saturating_sub(1);
-                        if part.dynamic_ttl == 0 {
-                            part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-                        }
-                    }
-                    part.dynamic_ttl > 0
-                } else {
-                    false
-                };
-                // Hair with both forms shows strands once it is wide enough
-                // on screen and cards below that. The limit to leave is
-                // lower than the one to enter, and the change takes a few
-                // frames: strands thin out over cards that are still there.
-                if model.strand_pixels > 0. && !advancing {
-                    let mut wide = 0f32;
-                    for (i, piece) in model.pieces.iter().enumerate() {
-                        if piece.tress == Some(Tress::Strands) {
-                            let b = current[i].1;
-                            wide = wide.max(2. * b.radius() * view.px / (b.center().distance(view.eye) - 0.3 * b.radius()).max(0.05));
-                        }
-                    }
-                    let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
-                    let wanted = self.strands && part.high && wide >= limit;
-                    part.tress = strand_fade(part.tress, wanted, reset);
-                    self.stats.strand_px = self.stats.strand_px.max(wide);
-                } else {
-                    part.tress = 0.;
+                    root.beat.px = root.beat.px.max(now.px);
                 }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
-                let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
-                let part_traced_active = has_traced
-                    && state.opacity >= 0.9999
-                    && world.is_finite()
-                    && world.determinant().abs() >= 1e-12
-                    && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
-                part.told = part.told.filter(|t| rests && t.1 == part_traced_active);
-                if let Some(slot) = part.traced_slot
-                    && (root.controller.is_some() || root.breaks)
-                    && part.told.get_or_insert((self.traced_sent, part_traced_active)).0 >= self.traced_sent
-                {
-                    self.traced_updates.push(crate::traced::DynamicUpdate {
-                        slot,
-                        world,
-                        tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
-                        emission: part.emission * state.emission,
-                        active: part_traced_active,
-                    });
-                }
-                if let Some(pieces) = broken
-                    && !part.broken_traced.is_empty()
-                {
-                    let unchanged = rests
-                        && part.broken_told.is_some_and(|(sent, ver, act)| {
-                            sent < self.traced_sent && ver == pieces.version && act == part_traced_active
-                        });
-                    if !unchanged {
-                        part.broken_told = Some((self.traced_sent, pieces.version, part_traced_active));
-                        let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
-                        let em = part.emission * state.emission;
-                        for &(joint, slot) in &part.broken_traced {
-                            let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
-                            let pw = world * jm;
-                            let active = part_traced_active
-                                && jm != Mat4::ZERO
-                                && pw.is_finite()
-                                && pw.determinant().abs() >= 1e-12;
-                            self.traced_updates.push(crate::traced::DynamicUpdate {
-                                slot,
-                                world: if active { pw } else { Mat4::IDENTITY },
-                                tint: itint,
-                                emission: em,
-                                active,
-                            });
-                        }
-                    }
-                }
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
                 if let Some(k) = &mut kept {
-                    k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, part_traced_active);
+                    k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
                 }
-                let in_view = |b: Bounds| visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04));
-                let in_shadow = |b: Bounds, reach: Bounds| {
-                    let (center, radius) = (b.center(), b.radius());
-                    let near = shadow
-                        && match lamps {
-                            Some(lamps) => lamps.touching(center, radius).next().is_some(),
-                            None => sight.distance(center) <= 140. + radius || self.pair > 0. && center.distance(self.focus) <= self.pair + radius,
-                        };
-                    let mut hits = [false; crate::cascades::CASCADES];
-                    if let Some(frustums) = sun_frustums
-                        && any_sun
-                    {
-                        for (k, frustum) in frustums.iter().enumerate() {
-                            hits[k] = part_cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, pad);
-                        }
-                    }
-                    (near, hits)
-                };
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    let program = part.piece_materials.get(i).and_then(Option::as_ref).filter(|m| m.programmable).map(|m| m.id.as_deref());
-                    if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref(), program.flatten())) {
+                    if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref(), part.program(i).flatten())) {
                         continue;
                     }
                     let (matrix, b, offset, reach, solid) = match &kept {
@@ -2871,7 +2757,7 @@ impl Planner {
                     let own = has_wpo || shading.has_slab();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if let Some(row) = &mut row {
-                        row.program = program.map(|id| custom.as_deref().map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
+                        row.program = part.program(i).map(|id| custom.as_deref().map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
                     }
                     if opacity <= 0. || cutoff > 1. {
                         if let Some(row) = row {
@@ -2945,7 +2831,7 @@ impl Planner {
                             piece.boxes.len()
                         };
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
-                        let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
+                        let covered = now.traced_active && part.traced.get(i).copied().unwrap_or(false);
                         // Only rays that read boxes need those that follow the ground.
                         let traced_ground = covered && piece.material.vertex_layers.is_some();
                         // The rest size is stable over a clip. Switching the
@@ -3009,7 +2895,7 @@ impl Planner {
                         };
                         let divides = divides && sheet.is_none();
                         // Without room for them now there is none later in this frame either.
-                        let full = self.proxies.len().saturating_add(proxies) > split_limit;
+                        let full = out.proxies.len().saturating_add(proxies) > split_limit;
                         let split = if !divides || full && row.is_none() && !saves {
                             vec![]
                         } else if let Some(skin) = piece.skin {
@@ -3051,18 +2937,18 @@ impl Planner {
                         continue;
                     }
                     let hits = {
-                        let (near, cascades) = if casts { in_shadow(b, reach) } else { Default::default() };
-                        rest::Hits { visible: show && in_view(reach), near, cascades }
+                        let (near, cascades) = if casts { now.in_shadow(&env, b, reach) } else { Default::default() };
+                        rest::Hits { visible: show && now.in_view(reach), near, cascades }
                     };
                     if row.is_none() && !hits.any() && !gathers {
-                        self.stats.culled += 1;
+                        out.stats.culled += 1;
                         fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     let joint_base = piece.skin.map(|k| part.pose.starts[k] + *joint_base.get_or_insert_with(|| {
-                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut self.stats)
+                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut out.stats)
                     }));
                     let joints = joint_base.map_or(0, |first| first as u32 + 1);
                     let repeat = mat_repeat.unwrap_or_else(|| {
@@ -3080,7 +2966,7 @@ impl Planner {
                         0
                     };
                     let has_morph = morph != 0;
-                    self.stats.morph_parts += usize::from(has_morph);
+                    out.stats.morph_parts += usize::from(has_morph);
                     let slab_words = shading.pack_slab();
                     let has_slab = shading.has_slab();
                     let desc_cap = if has_any_pres_sim {
@@ -3095,7 +2981,7 @@ impl Planner {
                                 let slab_row = self.morphs.rows.len();
                                 self.morphs.rows.push(slab_words);
                                 self.morphs.rows[head][2] = 0x8000_0000 | (slab_row as u32 + 1);
-                                self.stats.slab_rows += 1;
+                                out.stats.slab_rows += 1;
                             }
                         } else if self.morphs.rows.len() + 2 <= desc_cap {
                             let head = self.morphs.rows.len();
@@ -3103,7 +2989,7 @@ impl Planner {
                             self.morphs.rows.push([0, 0, 0x8000_0000 | (slab_row as u32 + 1), 0]);
                             self.morphs.rows.push(slab_words);
                             morph = ((head as u32) + 1) << 8;
-                            self.stats.slab_rows += 2;
+                            out.stats.slab_rows += 2;
                         }
                     }
                     let mut has_pres_sim = false;
@@ -3363,450 +3249,29 @@ impl Planner {
                 }
                 // Then draw all of them, in the order of the model.
                 let mut fresh = fresh.drain(..).peekable();
-                for (i, piece) in model.pieces.iter().enumerate() {
+                for i in 0..model.pieces.len() {
                     // Most pieces are kept, so this looks before it takes.
                     let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
                     if let Some(leaves) = held {
-                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
+                        let split = leaves.count.checked_add(out.proxies.len()).is_some_and(|n| n <= split_limit);
                         let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
-                        self.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
+                        out.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
                     } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
-                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
-                        let first = self.proxies.len();
-                        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
-                        self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));
-                        self.planes.0.extend(of.iter().zip(first..).filter_map(|((_, planes), at)| planes.map(|p| (at, p))));
+                        out.stand(leaves, row, split_limit);
                     }
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
                         (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
-                            let (near, cascades) = if made.shade > 0. { in_shadow(bounds, reach) } else { Default::default() };
-                            let hits = rest::Hits { visible: in_view(reach), near, cascades };
-                            if !hits.any() && !gathers {
-                                self.stats.culled += 1;
-                                continue;
-                            }
-                            Some(rest::Sent { made, hits, matrix: world, old: world, bounds, reach, joints: 0, morph: 0, sim: false })
+                            let sent = now.sent(&env, made, bounds, reach, world);
+                            out.stats.culled += usize::from(sent.is_none());
+                            sent
                         }
                         _ => None,
                     };
-                    let Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim }) = sent else { continue };
-                    let rest::Made { mut object, start, count, program, shadow_master, shadow_masked, .. } = made;
-                    let (has_wpo, custom_masked_prog) = (made.bulges, made.custom_masked);
-                    let (piece_shadow, piece_cascades, piece_any_sun) = (hits.near, hits.cascades, hits.sun());
-                    let bc = b.center();
-                    self.has_wind |= made.wind;
-                    let wind_moving = made.wind && self.wind != 0.;
-                    let bent = made.wind && crate::bends::over(&self.bends, reach.lo, reach.hi).next().is_some();
-                    if hits.visible {
-                        let opacity = object.tint.w;
-                        self.demand.include(b, 0., opacity, made.texture, made.emissive, made.clear);
-                        // Relief and secondary layered maps are read where their colour map is.
-                        self.demand.include(b, 0., opacity, made.relief, None, made.clear);
-                        self.demand.include(b, 0., opacity, made.second, None, made.clear);
-                        // A custom surface samples the layers its parameters name.
-                        if object.custom_mat[0] != 0
-                            && let Some(cm) = custom.as_deref()
-                        {
-                            for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
-                                if made.texture != Some(layer) {
-                                    self.demand.include(b, 0., opacity, Some(layer), None, made.clear);
-                                }
-                            }
-                        }
-                    }
-                    let bends = piece.skin.is_some() && part_rigged;
-                    let moving = matrix != old
-                        || bends
-                        || part_dynamic && broken.is_some()
-                        || morph != 0
-                        || has_pres_sim
-                        || wind_moving
-                        || has_wpo;
-                    let glow = object.glow.truncate();
-                    if part.glow[i].live(glow, object.uv_xform, made.glow_map, moving, cut) && glow.max_element() > 0. {
-                        object.response.y += LIVE_GLOW;
-                    }
-                    object.previous = rows(old);
-                    let lit = self.lit && made.light != 0;
-                    if lit {
-                        object.custom_mat[3] = made.light;
-                    }
-                    #[cfg(any(test, feature = "path-tracer"))]
-                    if let Some(all) = &mut self.gathered
-                        && !part.viewmodel
-                    {
-                        all.push(Gathered {
-                            object,
-                            matrix,
-                            start,
-                            count,
-                            job: part.cluster_jobs.get(i).copied().flatten().filter(|_| !made.clear),
-                            casts: made.traced,
-                            blend: made.blend,
-                            opacity: object.tint.w,
-                            cutoff: object.glow.w,
-                            family: made.family as u32,
-                            weight: made.weight,
-                            place: made.light,
-                            moves: root.movable || selected.is_some() || piece.skin.is_some() || morph != 0,
-                        });
-                    }
-                    let object_row = self.objects.len() as u32;
-                    self.objects.push(object);
-                    // Tinted glass covers a share of the texels of a shadow map.
-                    let mut caster_row = object_row;
-                    if made.shade < 1. && (piece_shadow || piece_any_sun) {
-                        caster_row += 1;
-                        self.objects.push(Object { tint: object.tint.truncate().extend(object.tint.w * made.shade), ..object });
-                    }
-                    if hits.visible {
-                        let item = Pending {
-                            start,
-                            count,
-                            distance: bc.distance_squared(view.eye),
-                            object: object_row,
-                            program,
-                            masked: made.masked,
-                            deferred: made.deferred && !lit,
-                            custom_master: object.custom_mat[0],
-                            reach: Vec4::ZERO,
-                            boxed: 0,
-                        };
-                        self.stats.families[made.family] += 1;
-                        if made.strand {
-                            self.stats.strand_parts += 1;
-                            self.stats.strand_triangles += count as usize / 3;
-                        }
-                        if !part.viewmodel && made.family == 3 {
-                            // The nearest the piece can be to the eye bounds
-                            // how far its light spreads on screen.
-                            let nearest = b.center().distance(view.eye) - b.radius();
-                            self.stats.flesh = self.stats.flesh.max(crate::skin::reach(made.weight, view.px, nearest.max(0.05)));
-                        }
-                        let mut used_cluster = false;
-                        if part.viewmodel {
-                            if made.clear {
-                                self.viewmodel_transparent.pending.push(item);
-                                self.stats.viewmodel_transparent += 1;
-                                self.stats.transparent += 1;
-                                self.stats.transparent_triangles += count as usize / 3;
-                                self.stats.viewmodel_triangles += count as usize / 3;
-                            } else {
-                                self.stats.programs[program as usize] += 1;
-                                self.stats.viewmodel_opaque += 1;
-                                self.stats.opaque_triangles += count as usize / 3;
-                                self.stats.viewmodel_triangles += count as usize / 3;
-                                self.viewmodel_opaque.pending.push(item);
-                            }
-                        } else if made.clear {
-                            self.transparent.pending.push(item);
-                            self.stats.transparent += 1;
-                            self.stats.transparent_triangles += count as usize / 3;
-                            self.stats.refractive += usize::from(made.family == 2);
-                            let scene = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
-                            self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
-                            self.stats.frosted += usize::from(made.family == 2 && made.roughness > 0.);
-                        } else if !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            used_cluster = true;
-                            let master = object.custom_mat[0];
-                            let vis_eligible = master == 0 && program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && !made.wind && !made.slab;
-                            let style = if master == 0 {
-                                self.stats.cut_programs[program as usize] += 1;
-                                crate::refinement::Style { program: program as u32, ..Default::default() }
-                            } else {
-                                let range = CustomRange { master, program, masked: made.masked, deferred: made.deferred, start: 0, end: 0, cuts: true };
-                                self.stats.custom_cuts += 1;
-                                if !self.custom_cuts.iter().any(|r| r.style() == range.style()) {
-                                    self.custom_cuts.push(range);
-                                }
-                                range.style()
-                            };
-                            // A skinned cluster poses its node bounds on the GPU from
-                            // the same `model_joints` slice the vertex shader reads.
-                            if let Some(skin)=piece.skin {
-                                let a=part.pose.starts[skin];
-                                let n=model.rig.skins[skin].joints.len();
-                                self.jobs.submit_skinned(job,self.instances.len(),matrix,style,joints,vis_eligible,made.foliage,&part.pose.joints[a..a+n]);
-                            } else {
-                                self.jobs.submit_cluster(job,self.instances.len(),matrix,style,0,vis_eligible,made.foliage);
-                            }
-                            self.jobs.set_wind(job, made.wind);
-                            self.instances.push(object);
-                            self.stats.programs[program as usize] += 1;
-                        } else {
-                            self.stats.programs[program as usize] += 1;
-                            self.stats.opaque_triangles += count as usize / 3;
-                            self.opaque.pending.push(Pending { boxed: self.boxes.len() as u32, ..item });
-                            self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
-                        }
-                        self.stats.submitted += 1;
-                        self.stats.high += part.high as usize;
-                        if !used_cluster {
-                            self.stats.triangles += count as usize / 3;
-                        }
-                        self.stats.skinned += piece.skin.is_some() as usize;
-                    } else {
-                        self.stats.culled += 1;
-                        // Its shadow is cut by the same posed bounds.
-                        if let Some(&Some(job)) = part.cluster_jobs.get(i)
-                            && piece.skin.is_some()
-                        {
-                            self.jobs.pose(job, joints);
-                        }
-                    }
-                    let (mut piece_stamp, mut still_stamp) = (0u64, 0u64);
-                    let compute_stamp = |from: u64, wind_moving: bool| {
-                        use std::hash::Hasher;
-                        let mut hash = samples::Fold::after(from);
-                        if wind_moving {
-                            hash.write_u32(self.wind.to_bits());
-                            hash.write_u32(self.wind_clock.to_bits());
-                        }
-                        if bent {
-                            for row in crate::bends::over(&self.bends, reach.lo, reach.hi) {
-                                hash.write(bytemuck::bytes_of(row));
-                            }
-                        }
-                        hash.finish()
-                    };
-                    // Shadow maps cut what the camera would cut.
-                    let cut = part.cluster_jobs.get(i).copied().flatten().filter(|_| !has_wpo && !made.clear);
-                    let lamp_cut = cut.is_some() && piece_shadow && self.shadow_keys.is_some() && sun_frustums.is_some();
-                    let mut radius = reach.radius();
-                    if piece_shadow {
-                        if let Some(keys) = &mut self.shadow_keys {
-                            // Lamps keep depth that only the wind has outdated.
-                            still_stamp = compute_stamp(made.stamp, false);
-                            if !wind_moving {
-                                piece_stamp = still_stamp;
-                            }
-                            let gust = u64::from(self.wind.to_bits()) << 32 | u64::from(self.wind_clock.to_bits());
-                            let turns = part_rigged || broken.is_some() || morph != 0 || has_pres_sim || has_wpo;
-                            let can = turns || root.controller.is_some();
-                            let caster = crate::shadows::Caster {
-                                center: reach.center(),
-                                radius,
-                                stamp: still_stamp,
-                                sway: if wind_moving { gust } else { 0 },
-                                cut: lamp_cut,
-                                step: if rests { 0. } else if turns { STRIDE } else { travelled(old, matrix, radius) },
-                            };
-                            // What sways has turns of its own. An exposure of a
-                            // film may not depend on earlier ones.
-                            // The pieces of a broken model are movers from the first moment on.
-                            let moves = part.stirs[i].moves(still_stamp) || broken.is_some();
-                            if can && !wind_moving && !self.filming && moves {
-                                radius = -radius;
-                                self.shadow_movers.push(caster);
-                            } else {
-                                keys.push(caster);
-                            }
-                        }
-                        if !lamp_cut {
-                            self.shadow.pending.push(Pending {
-                                start,
-                                count,
-                                distance: bc.distance_squared(view.eye),
-                                object: caster_row,
-                                program: Program::Plain,
-                                masked: shadow_masked,
-                                deferred: false,
-                                custom_master: shadow_master,
-                                reach: reach.center().extend(radius),
-                                boxed: 0,
-                            });
-                        }
-                        if sun_frustums.is_none() {
-                            self.stats.shadow += 1;
-                            self.stats.shadow_triangles += count as usize / 3;
-                        }
-                    }
-                    let mut sun_masks = [0u8; 2];
-                    if sun_frustums.is_some() && piece_any_sun {
-                        let piece_non_wind_dynamic = part_dynamic
-                            || bends
-                            || morph != 0
-                            || has_pres_sim
-                            || (bent && self.bends_moving)
-                            || custom_masked_prog
-                            || has_wpo;
-                        // Differs between a cascade where plants sway and a calm one.
-                        let attribution = |wind_moving: bool| {
-                            let piece_dynamic = piece_non_wind_dynamic || wind_moving;
-                            use crate::shadow_attribution::{
-                                BoundsAabb, CasterBucket, CasterLod, CasterReasons,
-                            };
-                            let lod = if part.high {
-                                CasterLod::Fine
-                            } else if cut.is_some() {
-                                CasterLod::Cut
-                            } else if part.cluster_jobs.get(i).is_some_and(Option::is_some) {
-                                CasterLod::Foundation
-                            } else {
-                                CasterLod::Coarse
-                            };
-                            let (bucket, reasons) = if piece_dynamic {
-                                let mut r = CasterReasons::EMPTY;
-                                if bends {
-                                    r.insert(CasterReasons::SKINNED);
-                                }
-                                if has_pres_sim {
-                                    r.insert(CasterReasons::PRESENTATION_SIM);
-                                }
-                                if !model.rig.is_empty() && piece.skin.is_none() {
-                                    r.insert(CasterReasons::MOVED);
-                                }
-                                if !part_rigged && part_dynamic {
-                                    r.insert(part.dynamic_reason);
-                                }
-                                if morph != 0 {
-                                    r.insert(CasterReasons::MORPH);
-                                }
-                                if wind_moving {
-                                    r.insert(CasterReasons::WIND);
-                                }
-                                if bent && self.bends_moving {
-                                    r.insert(CasterReasons::FOLIAGE_BEND);
-                                }
-                                if custom_masked_prog || has_wpo {
-                                    r.insert(CasterReasons::CUSTOM_MATERIAL);
-                                }
-                                if r.is_empty() {
-                                    r.insert(CasterReasons::UNKNOWN);
-                                }
-                                (CasterBucket::Dynamic, r)
-                            } else {
-                                (CasterBucket::Static, CasterReasons::STATIC_FULL_REDRAW)
-                            };
-                            (
-                                lod,
-                                bucket,
-                                reasons,
-                                ((root_index as u64) << 32) | (part_index as u64),
-                                BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
-                            )
-                        };
-                        // Mix entity tag and piece index so identical instances cannot cancel.
-                        let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
-                        let mut sun_stamps = [0u64; 2];
-                        let mut static_mask = 0u8;
-                        let mut dynamic_mask = 0u8;
-                        let piece_dist = bc.distance_squared(view.eye);
-                        for (k, &hit) in piece_cascades.iter().enumerate() {
-                            if !hit {
-                                continue;
-                            }
-                            let calm = wind_moving && sun_frustums.is_some_and(|f| f[k].calm);
-                            let wind_moving = wind_moving && !calm;
-                            let piece_dynamic = piece_non_wind_dynamic || wind_moving;
-                            if sun_stamps[calm as usize] == 0 {
-                                let stamp = if calm {
-                                    if still_stamp == 0 {
-                                        still_stamp = compute_stamp(made.stamp, false);
-                                    }
-                                    still_stamp
-                                } else {
-                                    if piece_stamp == 0 {
-                                        piece_stamp = compute_stamp(made.stamp, wind_moving);
-                                    }
-                                    piece_stamp
-                                };
-                                // The kept depth of a cut follows the camera's detail.
-                                let turn = if cut.is_some() { self.cut_detail.turn.wrapping_mul(0xd6e8_feb8_6659_fd93) } else { 0 };
-                                sun_stamps[calm as usize] = (stamp ^ id_mix ^ turn).max(1);
-                            }
-                            let sun_stamp = sun_stamps[calm as usize];
-                            let item = Pending {
-                                start,
-                                count,
-                                distance: piece_dist,
-                                object: caster_row,
-                                program: Program::Plain,
-                                masked: shadow_masked,
-                                deferred: false,
-                                custom_master: shadow_master,
-                                reach: Vec4::ZERO,
-                                boxed: 0,
-                            };
-                            if piece_dynamic {
-                                if cut.is_none() {
-                                    self.sun_dynamic[k].pending.push(item);
-                                }
-                                self.sun_dynamic_hash[k] = self.sun_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
-                                self.sun_dynamic_count[k] += 1;
-                                if wind_moving {
-                                    self.sun_wind_hash[k] = self.sun_wind_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
-                                }
-                                if piece_non_wind_dynamic {
-                                    self.sun_non_wind_dynamic_hash[k] = self.sun_non_wind_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
-                                }
-                                if self.collect_shadow_attribution {
-                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
-                                    self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
-                                        cascade: k,
-                                        source: crate::shadow_attribution::CasterSource::Visual,
-                                        asset: model.source.clone(),
-                                        lod,
-                                        bucket,
-                                        instance_key,
-                                        draw_key: u64::from(start),
-                                        triangles: count as usize / 3,
-                                        bounds,
-                                        reasons,
-                                        entity: Some(root.id.clone()),
-                                        tag: Some(root.tag),
-                                    });
-                                }
-                                dynamic_mask |= 1u8 << k;
-                            } else {
-                                if cut.is_none() {
-                                    self.sun_static[k].pending.push(item);
-                                }
-                                self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
-                                self.sun_static_places[k] = self.sun_static_places[k].wrapping_mul(0x100000001b3) ^ compute_stamp(made.place, false) ^ id_mix;
-                                self.sun_static_count[k] += 1;
-                                if self.collect_shadow_attribution {
-                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
-                                    self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
-                                        cascade: k,
-                                        source: crate::shadow_attribution::CasterSource::Visual,
-                                        asset: model.source.clone(),
-                                        lod,
-                                        bucket,
-                                        instance_key,
-                                        draw_key: u64::from(start),
-                                        triangles: count as usize / 3,
-                                        bounds,
-                                        reasons,
-                                        entity: Some(root.id.clone()),
-                                        tag: Some(root.tag),
-                                    });
-                                }
-                                static_mask |= 1u8 << k;
-                            }
-                        }
-                        if static_mask != 0 || dynamic_mask != 0 {
-                            self.sun_piece_masks.push((static_mask, dynamic_mask));
-                        }
-                        sun_masks = [static_mask, dynamic_mask];
-                    }
-                    if let Some(job) = cut.filter(|_| lamp_cut || sun_masks != [0; 2]) {
-                        self.cut_casters.push(CutCaster {
-                            master: shadow_master,
-                            masked: shadow_masked,
-                            job,
-                            object: caster_row,
-                            matrix,
-                            wind: made.wind,
-                            least: count,
-                            masks: sun_masks,
-                            lamps: lamp_cut,
-                            reach: reach.center().extend(radius),
-                        });
-                    }
+                    let Some(sent) = sent else { continue };
+                    out.piece(&env, &who, &now, custom.as_deref(), part, model, i, sent);
                 }
                 part.rest = kept;
                 part.drawn = visible;
@@ -3814,13 +3279,13 @@ impl Planner {
                     (part.high,part.step,part.tress)=drawn;
                 }
             }
-            if self.stats.submitted != before {
-                self.stats.visible += 1;
+            if out.stats.submitted != before {
+                out.stats.visible += 1;
             }
             if audit {
                 let mut mark = json!({"id":root.id,"tag":root.tag,"driven":driven,"controller":root.controller,
-                "world":parent.to_cols_array(),"parts":root.parts.len(),"clips":clips,"targets":targets,"drawn":self.stats.submitted-before,
-                "status":if self.stats.submitted>before{"submitted"}else{"culled"}});
+                "world":parent.to_cols_array(),"parts":root.parts.len(),"clips":clips,"targets":targets,"drawn":out.stats.submitted-before,
+                "status":if out.stats.submitted>before{"submitted"}else{"culled"}});
                 if shape_count > 0 {
                     mark["morphCount"] = json!(shape_count);
                     mark["morphs"] = Value::Array(shape_weights);
@@ -3832,6 +3297,9 @@ impl Planner {
                 self.marks.push(mark);
             }
         }
+        drop(turns);
+        out.close(self);
+        (self.lists, self.groups) = (out, groups);
         // The light picks from all of them: see `Chosen` in lighting.rs. Cut short
         // here, the list would differ with every step of the camera, and light
         // probes would start over for boxes that never moved.
@@ -3841,10 +3309,11 @@ impl Planner {
         self.sorted_boxes.clear();
         self.sorted_boxes.extend(self.opaque.boxed.iter().flatten().map(|&i| self.boxes[i as usize]));
         self.transparent.compile(&self.objects, &mut self.instances, true);
+        self.surface_layers.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
         // Those of lamps wait until it is known which of them draw.
-        if sun_frustums.is_none() {
+        if self.sun_frustums.is_none() {
             self.shadow.compile(&self.objects, &mut self.instances, false);
         }
     }
@@ -4059,6 +3528,9 @@ pub struct Visuals {
     /// Identity `[0, 1, 2, ...]` u32 stream bound at vertex slot 0 for `visual`
     /// so indirect cluster draws stay portable without INDIRECT_FIRST_INSTANCE.
     pub(crate) instance_ids: Buffer,
+    /// Where the triangles of each object start, for the notes of notes.rs. Made on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) note_starts: Option<Buffer>,
     /// Finds the opaque pieces that stand behind others.
     pub(crate) behind: crate::behind::Behind,
     /// Whether the scene has clusters that compute can rasterize.
@@ -4345,6 +3817,8 @@ impl Visuals {
             indices,
             instances,
             instance_ids,
+            #[cfg(not(target_arch = "wasm32"))]
+            note_starts: None,
             behind: Default::default(),
             vis_supported,
             vis_missing,
@@ -4755,6 +4229,41 @@ impl Visuals {
         }
         reallocated
     }
+    /// Whether the geometry of a range may draw once, with a note per pixel.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn may_note(range: &CustomRange) -> bool {
+        range.deferred && !range.masked
+    }
+    /// Write down for each object of a range that takes notes where its triangles start: in the
+    /// indices for a whole piece, or in the draws of the cut for a clustered placement. Call it
+    /// once a frame, after `commit_shadows` and the placements of the cut. Returns whether notes
+    /// can tell all of these objects apart.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tell_starts(&mut self, q: &Queue) -> bool {
+        let ranges = self.planner.opaque.custom_ranges[..self.planner.opaque.custom_gbuf_end].iter().filter(|r| Self::may_note(r));
+        let count = self.planner.instances.len();
+        if !crate::notes::fits(count, ranges.clone().map(|r| r.master)) {
+            return false;
+        }
+        let mut starts = vec![0u32; count];
+        for draw in ranges.flat_map(|r| &self.planner.opaque.draws[r.start..r.end]) {
+            starts[draw.instances.start as usize..draw.instances.end as usize].fill(draw.indices.start);
+        }
+        for (i, item) in self.cuts.iter().flat_map(|c| &c.elements).enumerate() {
+            if let Some(row) = item.instance.filter(|_| item.style.deferred && !item.style.masked) {
+                starts[row as usize] = crate::notes::CUT | i as u32;
+            }
+        }
+        // As long as the rows themselves, so that both grow together.
+        let bytes = self.instance_ids.size();
+        if self.note_starts.as_ref().is_none_or(|b| b.size() < bytes) {
+            self.note_starts = Some(empty(&self.device, "where the triangles of objects start", B::STORAGE | B::COPY_DST, bytes as usize));
+        }
+        if let Some(b) = self.note_starts.as_ref().filter(|_| count > 0) {
+            q.write_buffer(b, 0, bytemuck::cast_slice(&starts));
+        }
+        true
+    }
     /// Decide whether this frame looks for pieces behind others. Call it once
     /// a frame, after `commit_shadows`.
     pub(crate) fn find_behind(&mut self, q: &Queue, allowed: bool) {
@@ -5051,6 +4560,25 @@ impl Visuals {
     pub fn vacancy(&self)->([usize;2],Option<&BTreeMap<u32,usize>>){
         self.residency.as_ref().map_or(([usize::MAX;2],None),|r|([r.vacancy(&self.need()),r.free()],Some(&r.sizes)))
     }
+    /// The models whose detail is on its way, and how many pages of each.
+    fn waiting(&self,cuts:&Cuts)->Value{
+        let mut waiting=BTreeMap::<u32,usize>::new();
+        for (key,page) in cuts.demand(){
+            if key>=0x80000000&&let Some(&slot)=self.page_models.get(&page){*waiting.entry(slot).or_default()+=1;}
+        }
+        waiting.iter()
+            .map(|(&slot,pages)|json!({"slot":slot,"source":self.advice["models"].as_array().and_then(|m|m.iter().find(|m|m["slot"]==slot)).map(|m|m["source"].clone()),"pages":pages})).collect()
+    }
+    /// Of the report, what tells that a picture lacks something.
+    pub fn lacks(&self)->Value{
+        let refinement=self.cuts.as_ref().map(|cuts|{
+            let mut report=cuts.report();
+            report["waiting"]=self.waiting(cuts);
+            report
+        });
+        let refused=self.advice["models"].as_array().into_iter().flatten().filter(|m|m["asked"]==true&&m["clustered"]==false).collect::<Vec<_>>();
+        json!({"refinement":refinement,"clusterAdvice":{"models":refused},"presentationSim":self.presentation_sim_report()})
+    }
     pub fn residency_report(&self)->Value{
         let Some(r)=&self.residency else{return Value::Null};
         let mut report=r.report(&self.need());
@@ -5063,6 +4591,7 @@ impl Visuals {
             .draws
             .iter()
             .chain(&self.planner.transparent.draws)
+            .chain(&self.planner.surface_layers.draws)
             .map(|entry| (entry.indices.clone(), entry.instances.clone(), entry.custom_master))
     }
     pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>) {
@@ -5108,6 +4637,10 @@ impl Visuals {
     }
     pub(crate) fn has_custom_gbuf_draws(&self) -> bool {
         self.planner.opaque.custom_gbuf_end > 0
+    }
+    /// The layers that lie on surfaces, the farthest first.
+    pub(crate) fn surface_layer_draws(&self) -> &[Draw] {
+        &self.planner.surface_layers.draws
     }
     pub(crate) fn transparent_draws_slice(&self) -> &[Draw] {
         &self.planner.transparent.draws
@@ -5279,7 +4812,7 @@ impl Visuals {
             + self.planner.jobs.rows.iter().filter(|v| v.instance.is_some()).count()
     }
     pub fn transparent_draws(&self) -> usize {
-        self.planner.transparent.draws.len() + self.planner.viewmodel_transparent.draws.len()
+        self.planner.transparent.draws.len() + self.planner.viewmodel_transparent.draws.len() + self.planner.surface_layers.draws.len()
     }
     pub fn report(&self) -> Value {
         let p = &self.planner;
@@ -5307,6 +4840,7 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
+        report["partsOnSurfaces"]=json!(s.surface_layers);
         if let Some(b)=self.baked.as_ref().filter(|b|b.light.layers>0) {
             report["bakedLight"]=json!({"shown":p.lit,"arrived":b.ready,"bytes":b.bytes(),"size":b.light.size,"pages":b.light.pages,"layers":b.light.layers,"probes":b.light.air.map_or(0,|a|a.count()),"sun":b.light.sun});
         }
@@ -5328,12 +4862,7 @@ impl Visuals {
         report["residency"]=self.residency_report();
         report["clusterAdvice"]=self.advice.clone();
         if let Some(cuts)=&self.cuts{
-            let mut waiting=BTreeMap::<u32,usize>::new();
-            for (key,page) in cuts.demand(){
-                if key>=0x80000000&&let Some(&slot)=self.page_models.get(&page){*waiting.entry(slot).or_default()+=1;}
-            }
-            report["refinement"]["waiting"]=waiting.iter()
-                .map(|(&slot,pages)|json!({"slot":slot,"source":self.advice["models"].as_array().and_then(|m|m.iter().find(|m|m["slot"]==slot)).map(|m|m["source"].clone()),"pages":pages})).collect();
+            report["refinement"]["waiting"]=self.waiting(cuts);
         }
         // Opaque pieces by forward program, and those that draw clusters.
         let names = ["plain", "deep", "living"];

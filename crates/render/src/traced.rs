@@ -395,6 +395,9 @@ pub struct Mesh {
     pub model_rows: Vec<Row>,
     /// Active rows of the instance tree, which a ray walks from `base`.
     pub tree: u32,
+    /// The first of them, a tree of the placements that never change. The tree of
+    /// the others follows it, so that a refit makes and uploads only that one.
+    pub fixed: u32,
     /// Reserved capacity of the instance tree (`4 * placed.len() - 1` when non-empty).
     /// Model BLAS rows always begin at `base + tree_capacity`, so TLAS refits
     /// never shift model offsets.
@@ -443,13 +446,14 @@ fn mat4_changed(a: Mat4, b: Mat4) -> bool {
 impl Mesh {
     /// Rebuild ONLY the top-level instance tree (TLAS) when dynamic placements
     /// move, hide, show, or re-tint. Model BLAS rows are untouched and keep
-    /// their exact buffer offsets. Returns `Some(top_rows)` when the TLAS
-    /// changed and must be uploaded to the occluder buffer at `base`.
-    pub fn refit_instances(&mut self, base: u32, updates: &[DynamicUpdate]) -> Option<Vec<Row>> {
+    /// their exact buffer offsets, and so does the tree of the placements that
+    /// never change. Returns `Some((first, rows))` when the TLAS changed: `rows`
+    /// must be uploaded to the occluder buffer at `base + first`.
+    pub fn refit_instances(&mut self, base: u32, updates: &[DynamicUpdate]) -> Option<(usize, Vec<Row>)> {
         if updates.is_empty() || self.placed.is_empty() {
             return None;
         }
-        let mut changed = false;
+        let (mut changed, mut freed) = (false, false);
         for u in updates {
             let Some(p) = self.placed.get_mut(self.visual_offset.saturating_add(u.slot)) else {
                 continue;
@@ -469,39 +473,48 @@ impl Mesh {
                 p.tint = u.tint;
                 p.emission = u.emission;
             }
+            // What changes once leaves the fixed tree for good.
+            freed |= !std::mem::replace(&mut p.dynamic, true);
             changed = true;
         }
         if !changed {
             return None;
         }
-        let placements: Vec<Placement> = self
-            .placed
-            .iter()
-            .filter(|p| p.active)
-            .map(|p| {
-                let (model, end) = self.shape_ranges[p.shape];
-                Placement {
-                    world: p.world,
-                    bounds: self.shape_bounds[p.shape].transform(p.world),
-                    model,
-                    end,
-                    tint: p.tint,
-                    emission: p.emission,
-                    tag: p.tag,
-                }
-            })
-            .collect();
-        let top = if placements.is_empty() {
-            vec![]
-        } else {
-            trace::instances(&placements, base)
-        };
-        debug_assert!(top.len() <= self.tree_capacity as usize);
-        self.tree = top.len() as u32;
+        let first = if freed { 0 } else { self.fixed as usize };
+        let top = self.top(base, freed);
         if !self.rows.is_empty() {
-            self.rows[..top.len()].copy_from_slice(&top);
+            self.rows[first..first + top.len()].copy_from_slice(&top);
         }
-        Some(top)
+        Some((first, top))
+    }
+    /// The rows of the instance tree, from the fixed part on or, if that still
+    /// stands, from the end of it.
+    fn top(&mut self, base: u32, fixed: bool) -> Vec<Row> {
+        let of = |dynamic: bool| -> Vec<Placement> {
+            let placed = self.placed.iter().filter(|p| p.active && p.dynamic == dynamic);
+            placed
+                .map(|p| {
+                    let (model, end) = self.shape_ranges[p.shape];
+                    Placement {
+                        world: p.world,
+                        bounds: self.shape_bounds[p.shape].transform(p.world),
+                        model,
+                        end,
+                        tint: p.tint,
+                        emission: p.emission,
+                        tag: p.tag,
+                    }
+                })
+                .collect()
+        };
+        let tree = |placements: Vec<Placement>, base| if placements.is_empty() { vec![] } else { trace::instances(&placements, base) };
+        let mut rows = if fixed { tree(of(false), base) } else { vec![] };
+        let kept = if fixed { rows.len() as u32 } else { self.fixed };
+        rows.extend(tree(of(true), base + kept));
+        self.fixed = kept;
+        self.tree = rows.len() as u32 + if fixed { 0 } else { kept };
+        debug_assert!(self.tree <= self.tree_capacity);
+        rows
     }
 
     /// Enrich traced triangle albedos/emissions in place from `cache` (or a
@@ -639,7 +652,7 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
             trace::rebase(&mut rows, at);
             let abs_end = at + rows.len() as u32;
             let bounds = m.bounds();
-            first.push((at, abs_end, bounds, mesh.shapes.len()));
+            first.push(mesh.shapes.len());
             mesh.shapes.push(((at - base) as usize, (abs_end - base) as usize));
             mesh.shape_bounds.push(bounds);
             mesh.shape_ranges.push((at, abs_end));
@@ -657,30 +670,12 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
         }
         models.push(first);
     }
-    let placements: Vec<Placement> = parts
-        .iter()
-        .zip(&models)
-        .flat_map(|(part, first)| {
-            part.instances.iter().filter(|i| i.active).map(move |i| {
-                let (model, end, bounds, _) = first[i.model];
-                Placement {
-                    world: i.world,
-                    bounds: bounds.transform(i.world),
-                    model,
-                    end,
-                    tint: i.tint,
-                    emission: i.emission,
-                    tag: i.tag,
-                }
-            })
-        })
-        .collect();
     mesh.placed = parts
         .iter()
         .zip(&models)
         .flat_map(|(part, first)| {
             part.instances.iter().map(move |i| Placed {
-                shape: first[i.model].3,
+                shape: first[i.model],
                 world: i.world,
                 tint: i.tint,
                 emission: i.emission,
@@ -690,14 +685,7 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
             })
         })
         .collect();
-    let top = if placements.is_empty() {
-        vec![]
-    } else {
-        trace::instances(&placements, base)
-    };
-    debug_assert!(top.len() <= tree);
-    mesh.tree = top.len() as u32;
-    mesh.rows = top;
+    mesh.rows = mesh.top(base, true);
     if mesh.rows.len() < tree {
         mesh.rows.resize(tree, [0.; 12]);
     }
@@ -840,11 +828,12 @@ mod tests {
             emission: 3.5,
             active: true,
         }];
-        let top = mesh.refit_instances(base, &moved).expect("TLAS must refit");
+        let (first, top) = mesh.refit_instances(base, &moved).expect("TLAS must refit");
+        assert_eq!((first, top.len()), (3, 3), "the tree of what never moves stays as it is");
         assert_eq!(mesh.model_rows, blas_before, "model BLAS rows must never be rebuilt on TLAS refit");
         let mut buf = vec![[0.; 12]; base as usize];
         buf.extend(mesh.rows.iter().copied());
-        buf[base as usize..base as usize + top.len()].copy_from_slice(&top);
+        buf[base as usize + first..base as usize + first + top.len()].copy_from_slice(&top);
         let hit = trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(0., 0.5, 0.), -Vec3::Z, 1e-3, 50.).unwrap();
         assert!((hit.t - 9.5).abs() < 1e-4 && hit.tag == 2002 && (hit.emission - 3.5).abs() < 1e-4);
         assert!(hit.albedo.z > hit.albedo.x);
@@ -857,11 +846,19 @@ mod tests {
             emission: 0.,
             active: false,
         }];
-        let top2 = mesh.refit_instances(base, &hidden).expect("hiding must refit TLAS");
-        buf[base as usize..base as usize + top2.len()].copy_from_slice(&top2);
+        let (first, top2) = mesh.refit_instances(base, &hidden).expect("hiding must refit TLAS");
+        buf[base as usize + first..base as usize + first + top2.len()].copy_from_slice(&top2);
         assert!(trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(0., 0.5, 0.), -Vec3::Z, 1e-3, 50.).is_none());
         let still = trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(-6., 0.5, 0.), -Vec3::Z, 1e-3, 50.).unwrap();
         assert_eq!(still.tag, 2001);
+
+        // A placement that was not expected to change joins those that do.
+        let gone = [DynamicUpdate { slot: static_slot, world: Mat4::from_translation(vec3(6., 0.5, -4.)), tint: Vec3::ONE, emission: 0., active: true }];
+        let (first, top3) = mesh.refit_instances(base, &gone).expect("moving must refit TLAS");
+        assert_eq!((first, mesh.fixed), (0, 0));
+        buf[base as usize..base as usize + top3.len()].copy_from_slice(&top3);
+        let at = |x: f32| trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(x, 0.5, 0.), -Vec3::Z, 1e-3, 50.);
+        assert!(at(-6.).is_none() && at(6.).is_some());
     }
 
     #[test]

@@ -209,7 +209,7 @@ pub struct Tracer<'a> {
     physics: &'a Physics,
     terrain: &'a Terrain,
     config: &'a Occlusion,
-    index: Option<QueryIndex<'a>>,
+    index: Option<Arc<QueryIndex<'a>>>,
     /// How far the frame of the colliders lies from the one of the places given here.
     shift: Vec3,
     pub rays: u32,
@@ -221,6 +221,13 @@ impl<'a> Tracer<'a> {
     /// For places that count from where a streamed level opened.
     pub fn shifted(self, shift: [f32; 3]) -> Self {
         Self { shift: shift.into(), ..self }
+    }
+    /// One that counts its own rays, for another thread.
+    fn beside(&self) -> Self {
+        Self { index: self.index.clone(), rays: 0, ..*self }
+    }
+    fn index(&mut self) -> &QueryIndex<'a> {
+        self.index.get_or_insert_with(|| Arc::new(self.physics.query_index()))
     }
     /// Fold every new collider between two points into `out`. Hits within
     /// `near` of the start or `far` of the end are not obstacles.
@@ -270,8 +277,8 @@ impl<'a> Tracer<'a> {
                 subtick: None,
             },
         };
-        let index = self.index.get_or_insert_with(|| self.physics.query_index());
-        for hit in index.query(self.terrain, &query)? {
+        let terrain = self.terrain;
+        for hit in self.index().query(terrain, &query)? {
             if hit.distance < near
                 || hit.distance > distance as f32 - far
                 || self.config.ignore.contains(&hit.id)
@@ -448,6 +455,38 @@ struct Tracked {
     epoch: u64,
     source: Source,
     last: Option<u64>,
+}
+/// A voice whose turn it is.
+struct Due {
+    source: usize,
+    sample: u64,
+    at: Vec3,
+    route: Option<Route>,
+    /// Its rays, and how many more it may take to look around a corner.
+    cost: u32,
+    corners: u32,
+}
+impl Due {
+    fn measure(&self, tracer: &mut Tracer, eye: Vec3) -> Result<(Obstruction, Obstruction, Option<DiffractionPath>)> {
+        let config = tracer.config;
+        let (direct, blocker) = tracer.path_with_blocker(eye, self.at, config.rays)?;
+        let bent = match &self.route {
+            Some(route) => tracer.bent(eye, self.at, route)?,
+            None => Obstruction::CLEAR,
+        };
+        let diffraction = if config.diffraction.enabled
+            && self.route.is_none()
+            && direct.transmission < 0.999
+            && let Some(hit_id) = blocker
+        {
+            let max_rays = config.budget.saturating_sub(tracer.rays).min(config.diffraction.max_edges * 2);
+            let budget_rays = if max_rays < 2 && tracer.rays == config.rays { 2 } else { max_rays };
+            tracer.diffract(eye, self.at, &hit_id, budget_rays)?
+        } else {
+            None
+        };
+        Ok((direct, bent, diffraction))
+    }
 }
 struct Moved {
     sample: u64,
@@ -629,51 +668,60 @@ impl Probe {
             .collect::<Vec<_>>();
         due.sort_by_key(|&i| (self.sources[i].last.map_or(0, |t| t.saturating_add(1)), i));
         let mut tracer = Tracer::new(physics, terrain, config).shifted(self.shift);
-        for i in due {
+        let due = due.into_iter().map(|i| {
             let (t, at) = place(&self.sources[i]);
             let route = scene.route(at, eye);
             let cost = config.rays + route.as_ref().map_or(0, |r| r.hops.max(1) as u32 + 1);
-            if tracer.rays > 0 && tracer.rays + cost > config.budget {
+            // How many rays its corners may need on top.
+            let corners = if config.diffraction.enabled && route.is_none() { config.diffraction.max_edges * 2 } else { 0 };
+            Due { source: i, sample: t, at, route, cost, corners }
+        });
+        let due = due.collect::<Vec<_>>();
+        let mut rest = &due[..];
+        while let Some(first) = rest.first() {
+            // Those that have room even if each needs as many rays as it may don't wait for each other.
+            let mut most = tracer.rays;
+            let fit = rest.iter().take_while(|d| {
+                most = most.saturating_add(d.cost + d.corners);
+                most <= config.budget
+            });
+            #[cfg(test)]
+            let fit = fit.take(if ALONE.get() { 1 } else { usize::MAX });
+            let (now, later) = rest.split_at(fit.count().max(1));
+            rest = later;
+            let measured = if now.len() > 1 {
+                tracer.index();
+                let all = crate::parallel::par_map_indexed(now, 2, |_, d| {
+                    let mut tracer = tracer.beside();
+                    d.measure(&mut tracer, eye).map(|m| (m, tracer.rays))
+                });
+                let all = all.into_iter().map(|m| m.map(|(m, rays)| {
+                    tracer.rays += rays;
+                    m
+                }));
+                all.collect::<Result<Vec<_>>>()?
+            } else if tracer.rays > 0 && tracer.rays + first.cost > config.budget {
                 self.deferred += 1;
                 continue;
-            }
-            let (direct, blocker) = tracer.path_with_blocker(eye, at, config.rays)?;
-            let bent = match &route {
-                Some(route) => tracer.bent(eye, at, route)?,
-                None => Obstruction::CLEAR,
-            };
-            let diffraction = if config.diffraction.enabled
-                && route.is_none()
-                && direct.transmission < 0.999
-                && let Some(hit_id) = blocker
-            {
-                let max_rays = config
-                    .budget
-                    .saturating_sub(tracer.rays)
-                    .min(config.diffraction.max_edges * 2);
-                let budget_rays = if max_rays < 2 && tracer.rays == config.rays {
-                    2
-                } else {
-                    max_rays
-                };
-                tracer.diffract(eye, at, &hit_id, budget_rays)?
             } else {
-                None
+                vec![first.measure(&mut tracer, eye)?]
             };
-            let s = &mut self.sources[i];
-            s.last = Some(sample);
-            self.probes += 1;
-            self.rows.push(Acoustic {
-                voice: s.voice.clone(),
-                start: s.number,
-                sample: Some(t),
-                tick: None,
-                transmission: direct.transmission,
-                lowpass: direct.lowpass,
-                portal_transmission: bent.transmission,
-                portal_lowpass: bent.lowpass,
-                diffraction,
-            })
+            for (d, (direct, bent, diffraction)) in now.iter().zip(measured) {
+                let s = &mut self.sources[d.source];
+                s.last = Some(sample);
+                self.probes += 1;
+                self.rows.push(Acoustic {
+                    voice: s.voice.clone(),
+                    start: s.number,
+                    sample: Some(d.sample),
+                    tick: None,
+                    transmission: direct.transmission,
+                    lowpass: direct.lowpass,
+                    portal_transmission: bent.transmission,
+                    portal_lowpass: bent.lowpass,
+                    diffraction,
+                })
+            }
         }
         self.rays += tracer.rays;
         self.peak = self.peak.max(tracer.rays);
@@ -792,5 +840,56 @@ impl Probe {
             "budget":self.scene.spatial.occlusion.budget});
         request.acoustics.extend(self.rows);
         report
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Measure one voice after the other.
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Body, BodyKind, Shape};
+    use serde_json::json;
+
+    /// Voices measured beside each other get the rows, the turns and the rays they get one by one.
+    #[test]
+    fn voices_measured_together_hear_what_they_hear_one_by_one() {
+        let mut physics = Physics::default();
+        for i in 0..24 {
+            let at = glam::Vec2::from_angle(i as f32 * 0.7) * (4. + i as f32 * 0.5);
+            let body = Body { kind: BodyKind::Static, shape: Shape::Box { half_extents: [1.1, 2., 0.2] }, ..Default::default() };
+            physics.insert(&format!("wall{i}"), &body, [at.x, 1., at.y], [0., 0., 0., 1.]).unwrap();
+        }
+        let terrain = Terrain { form: Landform::Void, ..Default::default() };
+        let run = |alone: bool, budget: u32, corners: bool| {
+            ALONE.set(alone);
+            let bank = Bank::compile(&json!({
+                "graphs":{"hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}},
+                "graphMix":{"spatial":{"occlusion":{"rays":3,"budget":budget,"default":{"transmission":0.25,"lowpass":800},
+                    "diffraction":{"enabled":corners,"margin":0.2,"maxDetour":16,"maxEdges":4}}}},
+            })).unwrap();
+            let mut probe = Probe::live(&bank).unwrap();
+            for i in 0..40 {
+                let at = glam::Vec2::from_angle(i as f32) * (6. + i as f32 * 0.4);
+                let e: Trigger = serde_json::from_value(json!({"cue":"hum","at":[at.x, 1. + (i % 3) as f32, at.y]})).unwrap();
+                assert!(probe.track(&bank, &format!("v{i}"), &e, 0));
+            }
+            for tick in 0..6 {
+                probe.tick(tick * u64::from(TICK), [0., 1.5, 0.], &physics, &terrain).unwrap();
+            }
+            ALONE.set(false);
+            (probe.rows.iter().map(|r| serde_json::to_string(r).unwrap()).collect::<Vec<_>>(), probe.rays, probe.peak, probe.deferred, probe.probes)
+        };
+        for budget in [1, 5, 11, 12, 40, 96, 1000] {
+            for corners in [false, true] {
+                let (together, one) = (run(false, budget, corners), run(true, budget, corners));
+                assert_eq!(together, one, "budget {budget}, corners {corners}");
+                assert!(!one.0.is_empty());
+            }
+        }
     }
 }

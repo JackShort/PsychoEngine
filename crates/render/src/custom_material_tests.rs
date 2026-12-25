@@ -2760,6 +2760,75 @@ fn gpu_translucent_surface_fades_near_the_opaque_scene() {
     assert!(lit[..3].iter().all(|v| (v / lit[2] - 1.).abs() < 0.03), "{lit:?}");
 }
 
+/// A layer that lies on a surface gives the surface its colour, roughness and glow by its opacity
+/// before that is lit: the picture is that of an opaque surface with the mixed values, and close
+/// to that of an ordinary translucent layer, which is lit on its own. What stands in front hides it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_a_layer_on_a_surface_is_lit_with_it() {
+    #[derive(PartialEq, Clone, Copy, Debug)]
+    enum How {
+        Layer,
+        Translucent,
+        Mixed,
+    }
+    // One that covers the wall, one half, one that also glows, and one behind the post.
+    let cards = [("full", -1.2, 1., 0.), ("half", -0.5, 0.5, 0.), ("glowing", 0.2, 0.5, 0.8), ("hidden", 0.8, 1., 0.)];
+    let draw = |how: How| {
+        let mut mats = BTreeMap::new();
+        let mut add = |name: &str, blend, body: &str| {
+            let surface = Some(format!("var o = oe_surface(p); {body} return o;"));
+            mats.insert(name.to_string(), MaterialAsset { blend, on_surface: blend == BlendMode::Translucent && how == How::Layer, two_sided: true, surface, ..Default::default() });
+        };
+        // The last scene has no cards: its wall holds the mixed values itself.
+        let mut wall = "o.base = vec3f(0.42, 0.2, 0.1); o.roughness = 0.5; o.emission = vec3f(0.0);".to_string();
+        let mut quads = vec![("wall", [-3., -0.6, 3., 3.], 0., "wall"), ("post", [0.75, 0.1, 1.3, 0.9], 0.3, "post")];
+        for (name, x, opacity, glow) in cards {
+            if how == How::Mixed {
+                wall += &format!(
+                    "if p.position.x > {x:.2} && p.position.x < {:.2} && p.position.y > 0.2 && p.position.y < 0.8 {{ let k = {opacity:.2}; o.base = mix(o.base, vec3f(0.1, 0.32, 0.6), k); o.roughness = mix(o.roughness, 0.8, k); o.emission = vec3f(0.0, {glow:.2}, 0.0) * k; }} ",
+                    x + 0.5
+                );
+            } else {
+                add(name, BlendMode::Translucent, &format!("o.base = vec3f(0.1, 0.32, 0.6); o.roughness = 0.8; o.emission = vec3f(0.0, {glow:.2}, 0.0); o.opacity = {opacity:.2};"));
+                quads.push((name, [x, 0.2, x + 0.5, 0.8], 0.01, name));
+            }
+        }
+        add("wall", BlendMode::Opaque, &wall);
+        add("post", BlendMode::Opaque, "o.base = vec3f(0.05); o.roughness = 0.8;");
+        let (p, manifest_text, base, code) = headless_quad_fixture(mats, BTreeMap::new(), &quads);
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        assert!(r.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#).unwrap());
+        let report: serde_json::Value = serde_json::from_str(&r.report()).unwrap();
+        let visuals = &report["geometry"]["visuals"];
+        let on = if how == How::Layer { 4 } else { 0 };
+        assert_eq!(visuals["partsOnSurfaces"], on, "{how:?}");
+        [-0.95, -0.25, 0.45, 0.98, 0.1].map(|x: f32| {
+            // Halfway up the cards. The last one is bare wall.
+            let scale = 64. / (4. * 25f32.to_radians().tan());
+            let at = |v: f32| (64. + v * scale) as u32;
+            let read = crate::render::native::wait(Some(&r.device), r.linear_pixels(at(x), at(-0.5), 1, 1)).unwrap();
+            [read[0], read[1], read[2]]
+        })
+    };
+    let [layer, apart, mixed] = [How::Layer, How::Translucent, How::Mixed].map(draw);
+    println!("layer {layer:?}\napart {apart:?}\nmixed {mixed:?}");
+    for (i, (a, b)) in layer.iter().zip(&mixed).enumerate() {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 0.004 + 0.02 * y, "card {i} differs from an opaque surface of the mixed values: {a:?} {b:?}");
+        }
+    }
+    for (i, (a, b)) in layer.iter().zip(&apart).enumerate() {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 0.01 + 0.06 * y, "card {i} differs from a translucent layer: {a:?} {b:?}");
+        }
+    }
+    // The cards do differ from the wall, or all of this would say nothing.
+    assert!(layer[0][2] > layer[4][2] * 2. && layer[1][2] > layer[4][2] * 1.4 && layer[2][1] > layer[1][1] * 1.3, "{layer:?}");
+}
+
 /// A dense surface looks alike whatever stands behind it: the air, the clouds and the ambient
 /// occlusion of the opaque scene stop at it. A black card hangs 4 m from the eye in thick fog,
 /// before a wall with a deep notch on one side and nothing on the other. A clear card shows the
@@ -3641,6 +3710,92 @@ fn gpu_material_programs_shade_clustered_models() {
     assert!(green[1] > 0.5 && green[1] > green[0] * 3., "the masked program shades its cut, got {green:?}");
     assert!(open[1] < 0.4, "the mask opens its cut, got {open:?}");
     }
+}
+
+/// Geometry that draws once, with a note per pixel, gives the picture that drawing it twice gives:
+/// at an angle, with slopes of all that a material may take slopes of, for whole pieces, for
+/// triangles smaller than a pixel, for a cut, and beside pieces with holes, which draw twice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_geometry_that_draws_once_looks_the_same() {
+    let lit = |body: &str| MaterialAsset { two_sided: true, surface: Some(format!("var o = oe_surface(p); {body} return o;")), ..Default::default() };
+    let mats = BTreeMap::from([
+        ("plain".to_string(), lit("o.base = vec3f(0.6, 0.2, 0.1);")),
+        // Stripes that fade by their width on the screen, and a normal from slopes of a height.
+        ("lines".to_string(), lit("let q = p.uv * 40.0; let w = fwidth(q); let e = smoothstep(vec2f(0.0), w * 1.5, abs(fract(q) - 0.5)); o.base = vec3f(e, 0.3) * 0.8;")),
+        ("bumps".to_string(), lit("let h = sin(p.position.x * 9.0) * cos(p.position.y * 7.0) * 0.05; let a = dpdx(p.position); let b = dpdy(p.position); let g = cross(b, p.normal) * dpdx(h) + cross(p.normal, a) * dpdy(h); let d = dot(a, cross(b, p.normal)); o.normal_world = normalize(abs(d) * p.normal - sign(d) * g); o.base = vec3f(0.5); o.roughness = 0.3;")),
+        ("holes".to_string(), MaterialAsset { blend: BlendMode::Masked, two_sided: true, mask: Some("return select(0.0, 1.0, fract(p.uv.x * 4.0) < 0.5);".into()), ..lit("o.base = vec3f(0.1, 0.5, 0.2);") }),
+    ]);
+    let mut stream = Stream::default();
+    let mut wave = |x0: f32, y0: f32, size: f32, n: u32, z: f32| {
+        let (v0, first) = (stream.vertices.len() as u32, stream.indices.len());
+        let (row, step) = (n + 1, size / n as f32);
+        for j in 0..row {
+            for i in 0..row {
+                let (x, y) = (x0 + i as f32 * step, y0 + j as f32 * step);
+                let (h, slope) = ((x * 5.).sin() * 0.08, (x * 5.).cos() * 0.4);
+                stream.vertices.push(ModelVertex::new(vec3(x, y, z + h), vec3(-slope, 0., 1.).normalize(), vec2(i as f32, (n - j) as f32) / n as f32));
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let a = v0 + j * row + i;
+                stream.indices.extend([a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+            }
+        }
+        let mut piece = Piece::measure(&stream, first).unwrap();
+        piece.material = Finish { color: [1.; 4], roughness: 0.7, metallic: 0., ..Default::default() };
+        piece
+    };
+    let pieces = vec![
+        ("cut", wave(-0.4, 0.3, 1.2, 8, 0.5), "bumps"),
+        ("floor", wave(-3., -3., 6., 6, 0.), "lines"),
+        ("fine", wave(-1.7, -0.9, 1.2, 90, 0.4), "bumps"),
+        ("coarse", wave(0.3, -1.2, 1.3, 1, 0.7), "plain"),
+        ("open", wave(-1.5, 0.4, 0.9, 1, 0.6), "holes"),
+    ];
+    let (mut project, manifest_text, base, code) = headless_piece_fixture(mats, BTreeMap::new(), stream, pieces);
+    project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+    let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    let piece = &manifest.visuals.models[0].pieces[0];
+    manifest.pages.push(art::scene::Page { id: 32, visual_vertices: 81, visual_indices: piece.count, ..Default::default() });
+    let node = |error, geometry, children| art::refinement::Node { min: piece.min, max: piece.max, error, geometry, children };
+    let half = piece.count / 2;
+    let nodes = vec![node(0.5, [0, piece.first, piece.count], [1, 2]), node(0., [32, 0, half], [0, 0]), node(0., [32, half, half], [0, 0])];
+    manifest.visuals.hierarchy.push(art::refinement::Group { slot: 0, piece: 0, materials: vec![], roots: 1, pixels: 1.25, nodes, ..Default::default() });
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let manifest = serde_json::to_string(&manifest).unwrap();
+    const SIZE: u32 = 192;
+    let draw = |once: bool| {
+        crate::notes::OFF.set(!once);
+        let level = crate::Level { base: base.clone(), coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest, false, SIZE, SIZE, 1.0, false, None, None, None, level).unwrap();
+        for _ in 0..4 {
+            assert!(r.draw(&game, r#"{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"jitter":false}"#).unwrap());
+            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        assert_eq!(r.test_noting(), once);
+        let gbuf: Vec<_> = (0..SIZE).step_by(24).flat_map(|y| (0..SIZE).step_by(24).map(move |x| (x, y))).map(|(x, y)| r.test_read_custom_gbuf_pixel(x, y)).collect();
+        let color = crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, SIZE, SIZE)).unwrap();
+        crate::notes::OFF.set(false);
+        (gbuf, color)
+    };
+    let [(gbuf, once), (gbuf_twice, twice)] = [true, false].map(draw);
+    let covered = |g: &[([u32; 4], [u32; 4])]| g.iter().map(|g| g.0 != [0; 4]).collect::<Vec<_>>();
+    assert_eq!(covered(&gbuf), covered(&gbuf_twice));
+    assert!(covered(&gbuf).iter().filter(|c| **c).count() > 40, "the materials cover the picture");
+    let mut off: Vec<(f32, usize)> =
+        once.chunks(3).zip(twice.chunks(3)).enumerate().map(|(i, (a, b))| (a.iter().zip(b).map(|(x, y)| (x - y).abs() / (0.05 + y.abs())).fold(0., f32::max), i)).collect();
+    off.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let beyond = |by: f32| off.iter().filter(|o| o.0 > by).count();
+    println!("beyond 1 %: {}, 5 %: {}, 20 %: {} of {}", beyond(0.01), beyond(0.05), beyond(0.2), off.len());
+    for &(by, i) in &off[..6] {
+        let (x, y) = (i as u32 % SIZE, i as u32 / SIZE);
+        println!("{x},{y}: {by:.3} {:?} {:?}", &once[i * 3..i * 3 + 3], &twice[i * 3..i * 3 + 3]);
+    }
+    // How rough the normals make a pixel comes from the pixels beside it, and where triangles are
+    // smaller than those, each way guesses that differently. Neither is nearer to a finer picture.
+    assert!(beyond(0.01) < off.len() / 100 && beyond(0.2) == 0, "{} of {} pixels differ", beyond(0.01), off.len());
 }
 
 /// Skin and hair ask for the sun in a program of their own. What stands in the

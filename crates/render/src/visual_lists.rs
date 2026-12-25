@@ -1,0 +1,1435 @@
+//! The lists that a frame is drawn from, and how the pieces of the actors get
+//! into them.
+//!
+//! In a city nearly every actor rests, and what it shows is known from the last
+//! frame. What is left is to ask where it is seen, and that depends on no other
+//! actor. So groups of neighbours do it on all threads, each into lists of its
+//! own, and `Turns` joins them. An actor that does not rest needs what all share,
+//! such as the table of joints, and is worked out alone. It has its turn between
+//! those that came before and after it, so every list has the order of the
+//! actors, whoever rests, and does not depend on the number of threads.
+use super::*;
+use crate::{cascades::{CASCADES, Frustum}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster};
+use world::Presentation;
+
+/// Actors in a group. Enough for a thread to be worth its waking, and few enough
+/// that no thread waits long for the last one.
+const GROUP: usize = 256;
+
+/// What the pieces of a frame are asked against, the same for all.
+pub(super) struct Env<'a> {
+    pub catalog: &'a Catalog,
+    pub sight: Sight<'a>,
+    /// Of the parts that the player holds.
+    pub vm_sight: Option<Sight<'a>>,
+    pub has_viewmodels: bool,
+    pub aim: demand::Aim,
+    pub sun: Option<[Frustum; CASCADES]>,
+    pub lamps: Option<&'a Nearby>,
+    pub focus: Vec3,
+    pub pair: f32,
+    pub wind: f32,
+    pub wind_clock: f32,
+    pub bends: &'a [crate::bends::Row],
+    pub bends_moving: bool,
+    pub seconds: f32,
+    pub reset: bool,
+    pub lit: bool,
+    pub filming: bool,
+    pub advancing: bool,
+    pub strands: bool,
+    /// Whether somebody wants the pieces that nothing sees, too.
+    pub gathers: bool,
+    pub attributes: bool,
+    /// See `Detail::turn`.
+    pub turn: u64,
+    pub traced_sent: u64,
+    /// The boxes in the bounce light beyond which a piece is one box.
+    pub split_limit: usize,
+    /// By actor, whether something simulated belongs to it, and by model,
+    /// whether its simulated meshes are being fitted. Empty if there is nothing.
+    pub simulated: &'a [bool],
+    pub fitting: &'a [bool],
+}
+/// The actor that a part belongs to.
+pub(super) struct Who<'a> {
+    pub root: usize,
+    pub part: usize,
+    pub id: &'a str,
+    pub tag: u32,
+    /// Whether the game can move it.
+    pub driven: bool,
+    pub breaks: bool,
+    /// Whether anything moves it or an animation does.
+    pub animated: bool,
+}
+/// Where a part is seen in this frame and how it is drawn.
+pub(super) struct Now<'a> {
+    pub view: &'a View,
+    aim: demand::Aim,
+    sight: Option<Sight<'a>>,
+    pub visible: bool,
+    shadow_only: bool,
+    /// Its size on screen in pixels.
+    pub px: f32,
+    cascades: [bool; CASCADES],
+    shadow: bool,
+    pub section_mask: u32,
+    pub rigged: bool,
+    pub dynamic: bool,
+    pub broken: bool,
+    pub rests: bool,
+    pub traced_active: bool,
+}
+const PAD: f32 = 0.02;
+impl Now<'_> {
+    /// Whether a piece belongs to a section that is not shown.
+    pub fn hides(&self, i: usize) -> bool {
+        cfg!(not(fault = "section_mask_ignore_hide")) && i < 32 && self.section_mask & 1 << i == 0
+    }
+    pub fn in_view(&self, b: Bounds) -> bool {
+        self.visible && !self.shadow_only && self.sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04))
+    }
+    /// Whether the shadow maps of lamps see a piece, and which cascades do.
+    pub fn in_shadow(&self, env: &Env, b: Bounds, reach: Bounds) -> (bool, [bool; CASCADES]) {
+        let (center, radius) = (b.center(), b.radius());
+        let near = self.shadow
+            && match env.lamps {
+                Some(lamps) => lamps.touching(center, radius).next().is_some(),
+                None => env.sight.distance(center) <= 140. + radius || env.pair > 0. && center.distance(env.focus) <= env.pair + radius,
+            };
+        let mut hits = [false; CASCADES];
+        if let Some(frustums) = &env.sun {
+            for (k, frustum) in frustums.iter().enumerate() {
+                hits[k] = self.cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, PAD);
+            }
+        }
+        (near, hits)
+    }
+    /// A piece that was kept, unless nothing sees it.
+    pub fn sent(&self, env: &Env, made: rest::Made, bounds: Bounds, reach: Bounds, matrix: Mat4) -> Option<rest::Sent> {
+        let (near, cascades) = if made.shade > 0. { self.in_shadow(env, bounds, reach) } else { Default::default() };
+        let hits = rest::Hits { visible: self.in_view(reach), near, cascades };
+        (hits.any() || env.gathers).then_some(rest::Sent { made, hits, matrix, old: matrix, bounds, reach, joints: 0, morph: 0, sim: false })
+    }
+}
+/// A clustered placement on its way to `Jobs`.
+#[derive(Default)]
+pub(super) struct Placed {
+    job: usize,
+    /// Its row in the frame's instances, or `None` if only its shadow shows.
+    instance: Option<u32>,
+    style: crate::refinement::Style,
+    matrix: Mat4,
+    joint_base: u32,
+    vis_eligible: bool,
+    foliage: bool,
+    wind: bool,
+    joints: Vec<Mat4>,
+}
+/// What tells whether the depth that the sun's cascades keep still holds.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sums {
+    pub static_hash: [u64; CASCADES],
+    /// The same without what the detail level changes.
+    pub static_places: [u64; CASCADES],
+    pub static_count: [u32; CASCADES],
+    pub dynamic_hash: [u64; CASCADES],
+    pub dynamic_count: [u32; CASCADES],
+    pub wind_hash: [u64; CASCADES],
+    pub non_wind_dynamic_hash: [u64; CASCADES],
+}
+impl Sums {
+    fn add(&mut self, o: &Self) {
+        for k in 0..CASCADES {
+            self.static_hash[k] = self.static_hash[k].wrapping_add(o.static_hash[k]);
+            self.static_places[k] = self.static_places[k].wrapping_add(o.static_places[k]);
+            self.static_count[k] += o.static_count[k];
+            self.dynamic_hash[k] = self.dynamic_hash[k].wrapping_add(o.dynamic_hash[k]);
+            self.dynamic_count[k] += o.dynamic_count[k];
+            self.wind_hash[k] = self.wind_hash[k].wrapping_add(o.wind_hash[k]);
+            self.non_wind_dynamic_hash[k] = self.non_wind_dynamic_hash[k].wrapping_add(o.non_wind_dynamic_hash[k]);
+        }
+    }
+}
+/// Mixed so well that a sum of these tells which of them it holds, in whatever
+/// order they were added.
+fn spread(v: u64) -> u64 {
+    let v = (v ^ v >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let v = (v ^ v >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    v ^ v >> 31
+}
+
+/// The lists of the planner while it goes through the actors, or those of a group.
+#[derive(Default)]
+pub(super) struct Lists {
+    objects: Vec<Object>,
+    instances: Vec<Object>,
+    opaque: Vec<Pending>,
+    transparent: Vec<Pending>,
+    surface_layers: Vec<Pending>,
+    viewmodel_opaque: Vec<Pending>,
+    viewmodel_transparent: Vec<Pending>,
+    shadow: Vec<Pending>,
+    sun_static: [Vec<Pending>; CASCADES],
+    sun_dynamic: [Vec<Pending>; CASCADES],
+    sun_static_attr: [Vec<RawCasterSubmission>; CASCADES],
+    sun_dynamic_attr: [Vec<RawCasterSubmission>; CASCADES],
+    sun_piece_masks: Vec<(u8, u8)>,
+    sun: Sums,
+    boxes: Vec<crate::behind::Piece>,
+    placed: Vec<Placed>,
+    custom_cuts: Vec<CustomRange>,
+    cut_casters: Vec<CutCaster>,
+    keys: Option<Vec<Caster>>,
+    movers: Vec<Caster>,
+    pub proxies: Vec<BoxProxy>,
+    planes: Vec<(usize, BoxProxy)>,
+    pub traced: Vec<crate::traced::DynamicUpdate>,
+    requests: Vec<u32>,
+    finer: Vec<u32>,
+    pub ahead: Vec<u32>,
+    asks: Vec<demand::Ask>,
+    #[cfg(any(test, feature = "path-tracer"))]
+    gathered: Option<Vec<Gathered>>,
+    has_wind: bool,
+    pub stats: Stats,
+}
+/// How long the lists of a group were at some point.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Mark {
+    objects: usize,
+    instances: usize,
+    opaque: usize,
+    transparent: usize,
+    surface_layers: usize,
+    shadow: usize,
+    sun_static: [usize; CASCADES],
+    sun_dynamic: [usize; CASCADES],
+    sun_piece_masks: usize,
+    boxes: usize,
+    placed: usize,
+    cut_casters: usize,
+    keys: usize,
+    movers: usize,
+    proxies: usize,
+    planes: usize,
+    traced: usize,
+    rooms: usize,
+}
+impl Lists {
+    /// Swap with the planner those lists that it goes on with after the actors.
+    fn swap(&mut self, p: &mut Planner) {
+        use std::mem::swap;
+        swap(&mut self.objects, &mut p.objects);
+        swap(&mut self.instances, &mut p.instances);
+        swap(&mut self.opaque, &mut p.opaque.pending);
+        swap(&mut self.transparent, &mut p.transparent.pending);
+        swap(&mut self.surface_layers, &mut p.surface_layers.pending);
+        swap(&mut self.viewmodel_opaque, &mut p.viewmodel_opaque.pending);
+        swap(&mut self.viewmodel_transparent, &mut p.viewmodel_transparent.pending);
+        swap(&mut self.shadow, &mut p.shadow.pending);
+        for k in 0..CASCADES {
+            swap(&mut self.sun_static[k], &mut p.sun_static[k].pending);
+            swap(&mut self.sun_dynamic[k], &mut p.sun_dynamic[k].pending);
+        }
+        swap(&mut self.sun_static_attr, &mut p.sun_static_attr);
+        swap(&mut self.sun_dynamic_attr, &mut p.sun_dynamic_attr);
+        swap(&mut self.sun_piece_masks, &mut p.sun_piece_masks);
+        swap(&mut self.boxes, &mut p.boxes);
+        swap(&mut self.custom_cuts, &mut p.custom_cuts);
+        swap(&mut self.cut_casters, &mut p.cut_casters);
+        swap(&mut self.keys, &mut p.shadow_keys);
+        swap(&mut self.movers, &mut p.shadow_movers);
+        swap(&mut self.proxies, &mut p.proxies);
+        swap(&mut self.planes, &mut p.planes.0);
+        swap(&mut self.traced, &mut p.traced_updates);
+        #[cfg(any(test, feature = "path-tracer"))]
+        swap(&mut self.gathered, &mut p.gathered);
+        swap(&mut self.stats, &mut p.stats);
+    }
+    /// Take the lists of the planner, which has cleared them.
+    pub fn open(&mut self, p: &mut Planner) {
+        self.clear(p.shadow_keys.is_some());
+        self.swap(p);
+    }
+    /// Give them back and tell it the rest.
+    pub fn close(&mut self, p: &mut Planner) {
+        self.swap(p);
+        p.has_wind = self.has_wind;
+        p.requests.extend(self.requests.drain(..));
+        p.pages.finer.extend(self.finer.drain(..));
+        p.ahead.pages.extend(self.ahead.drain(..));
+        p.demand.settle(&self.asks);
+        for placed in self.placed.drain(..) {
+            let Some(instance) = placed.instance else {
+                p.jobs.pose(placed.job, placed.joint_base);
+                continue;
+            };
+            let (job, instance) = (placed.job, instance as usize);
+            p.jobs.submit_skinned(job, instance, placed.matrix, placed.style, placed.joint_base, placed.vis_eligible, placed.foliage, &placed.joints);
+            p.jobs.set_wind(job, placed.wind);
+        }
+        p.sun_static_hash = self.sun.static_hash;
+        p.sun_static_places = self.sun.static_places;
+        p.sun_static_count = self.sun.static_count;
+        p.sun_dynamic_hash = self.sun.dynamic_hash;
+        p.sun_dynamic_count = self.sun.dynamic_count;
+        p.sun_wind_hash = self.sun.wind_hash;
+        p.sun_non_wind_dynamic_hash = self.sun.non_wind_dynamic_hash;
+    }
+    fn clear(&mut self, keys: bool) {
+        self.objects.clear();
+        self.instances.clear();
+        for list in [
+            &mut self.opaque, &mut self.transparent, &mut self.surface_layers, &mut self.shadow,
+            &mut self.viewmodel_opaque, &mut self.viewmodel_transparent,
+        ] {
+            list.clear();
+        }
+        self.sun_static.iter_mut().chain(&mut self.sun_dynamic).for_each(Vec::clear);
+        self.sun_static_attr.iter_mut().chain(&mut self.sun_dynamic_attr).for_each(Vec::clear);
+        self.sun_piece_masks.clear();
+        self.sun = Sums::default();
+        self.boxes.clear();
+        self.placed.clear();
+        self.custom_cuts.clear();
+        self.cut_casters.clear();
+        if keys {
+            self.keys.get_or_insert_default().clear();
+        } else {
+            self.keys = None;
+        }
+        self.movers.clear();
+        self.proxies.clear();
+        self.planes.clear();
+        self.traced.clear();
+        self.requests.clear();
+        self.finer.clear();
+        self.ahead.clear();
+        self.asks.clear();
+        self.has_wind = false;
+        self.stats = Stats::default();
+    }
+    fn mark(&self, rooms: usize) -> Mark {
+        Mark {
+            objects: self.objects.len(),
+            instances: self.instances.len(),
+            opaque: self.opaque.len(),
+            transparent: self.transparent.len(),
+            surface_layers: self.surface_layers.len(),
+            shadow: self.shadow.len(),
+            sun_static: self.sun_static.each_ref().map(Vec::len),
+            sun_dynamic: self.sun_dynamic.each_ref().map(Vec::len),
+            sun_piece_masks: self.sun_piece_masks.len(),
+            boxes: self.boxes.len(),
+            placed: self.placed.len(),
+            cut_casters: self.cut_casters.len(),
+            keys: self.keys.as_ref().map_or(0, Vec::len),
+            movers: self.movers.len(),
+            proxies: self.proxies.len(),
+            planes: self.planes.len(),
+            traced: self.traced.len(),
+            rooms,
+        }
+    }
+    /// Go on with what a group has between two points.
+    fn join(&mut self, group: &mut Group, a: Mark, b: Mark, roots: &[Root], split_limit: usize) {
+        if a == b {
+            return;
+        }
+        let from = &mut group.lists;
+        // What names a row of another list names it by its new place.
+        let objects = (self.objects.len() as u32).wrapping_sub(a.objects as u32);
+        let boxed = (self.boxes.len() as u32).wrapping_sub(a.boxes as u32);
+        let instances = (self.instances.len() as u32).wrapping_sub(a.instances as u32);
+        let moved = |p: &Pending| Pending { object: p.object.wrapping_add(objects), ..*p };
+        self.objects.extend_from_slice(&from.objects[a.objects..b.objects]);
+        self.instances.extend_from_slice(&from.instances[a.instances..b.instances]);
+        self.boxes.extend_from_slice(&from.boxes[a.boxes..b.boxes]);
+        self.opaque.extend(from.opaque[a.opaque..b.opaque].iter().map(|p| Pending { boxed: p.boxed.wrapping_add(boxed), ..moved(p) }));
+        self.transparent.extend(from.transparent[a.transparent..b.transparent].iter().map(moved));
+        self.surface_layers.extend(from.surface_layers[a.surface_layers..b.surface_layers].iter().map(moved));
+        self.shadow.extend(from.shadow[a.shadow..b.shadow].iter().map(moved));
+        for k in 0..CASCADES {
+            self.sun_static[k].extend(from.sun_static[k][a.sun_static[k]..b.sun_static[k]].iter().map(moved));
+            self.sun_dynamic[k].extend(from.sun_dynamic[k][a.sun_dynamic[k]..b.sun_dynamic[k]].iter().map(moved));
+        }
+        self.sun_piece_masks.extend_from_slice(&from.sun_piece_masks[a.sun_piece_masks..b.sun_piece_masks]);
+        self.placed.extend(from.placed[a.placed..b.placed].iter_mut().map(|p| {
+            let mut p = std::mem::take(p);
+            p.instance = p.instance.map(|i| i.wrapping_add(instances));
+            p
+        }));
+        self.cut_casters.extend(from.cut_casters[a.cut_casters..b.cut_casters].iter().map(|c| CutCaster { object: c.object.wrapping_add(objects), ..*c }));
+        if let (Some(keys), Some(from)) = (&mut self.keys, &from.keys) {
+            keys.extend_from_slice(&from[a.keys..b.keys]);
+        }
+        self.movers.extend_from_slice(&from.movers[a.movers..b.movers]);
+        self.traced.extend(from.traced[a.traced..b.traced].iter().cloned());
+        // The group took as many boxes as it wanted. That holds while there is room for all.
+        let first = self.proxies.len();
+        if first + (b.proxies - a.proxies) + group.most <= split_limit {
+            self.proxies.extend_from_slice(&from.proxies[a.proxies..b.proxies]);
+            self.planes.extend(from.planes[a.planes..b.planes].iter().map(|&(at, p)| (at - a.proxies + first, p)));
+        } else {
+            for &[root, part, row] in &group.rooms[a.rooms..b.rooms] {
+                let row = roots[root as usize].parts[part as usize].rest.as_ref().map(|r| &r.rows[row as usize]);
+                if let Some(leaves) = row.and_then(|r| r.leaves.as_ref()) {
+                    self.stand(leaves, row, split_limit);
+                }
+            }
+        }
+    }
+    /// What does not depend on the order, once for the whole group.
+    fn add(&mut self, from: &Self) {
+        self.requests.extend_from_slice(&from.requests);
+        self.finer.extend_from_slice(&from.finer);
+        self.ahead.extend_from_slice(&from.ahead);
+        self.asks.extend_from_slice(&from.asks);
+        for cut in &from.custom_cuts {
+            if !self.custom_cuts.iter().any(|r| r.style() == cut.style()) {
+                self.custom_cuts.push(*cut);
+            }
+        }
+        self.has_wind |= from.has_wind;
+        self.sun.add(&from.sun);
+        self.stats.add(&from.stats);
+    }
+    /// The boxes that stand for a piece in the bounce light: several while there
+    /// is room for them, or else one.
+    pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
+        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= limit);
+        let first = self.proxies.len();
+        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
+        self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));
+        self.planes.extend(of.iter().zip(first..).filter_map(|((_, planes), at)| planes.map(|p| (at, p))));
+    }
+    /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
+    /// `bounds` and `seen` hold it without and with the plants pressed down, and `current` has
+    /// its pieces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose<'a>(
+        &mut self,
+        env: &Env<'a>,
+        who: &Who,
+        part: &mut Part,
+        model: &Model,
+        loaded: Option<u32>,
+        state: &Presentation,
+        world: Mat4,
+        [bounds, seen]: [Bounds; 2],
+        current: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)],
+        rests: bool,
+        driven: bool,
+    ) -> Now<'a> {
+        let reset = env.reset || !part.drawn;
+        let broken = state.pieces.as_ref().filter(|_| part.form == Some(Form::Broken));
+        let center = bounds.center();
+        let r = bounds.radius();
+        // Refine, sort and estimate texel demand for the view that
+        // sees this part largest. Viewmodel parts cull and LOD against
+        // the dedicated viewmodel frustum (independent FOV and tight near clip).
+        let active_sight = if part.viewmodel { env.vm_sight } else { Some(env.sight) };
+        let mut aim = env.aim;
+        let (view, visible, px) = if let Some(s) = active_sight {
+            let view = s.nearest(center, r + 0.05);
+            if env.has_viewmodels || s.views().len() > 1 {
+                aim = demand::Aim::new(view.clip);
+            }
+            let distance = center.distance(view.eye);
+            let visible = s.visible_box(seen.lo, seen.hi, 0.05);
+            let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
+            let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
+            (view, visible, px)
+        } else {
+            (env.sight.first(), false, 0.)
+        };
+        let last_high=(part.high,part.step);
+        // Neither a film's picture nor the boxes that sparks hit on the way to it may
+        // follow the form that the picture before it chose.
+        if env.advancing || reset && env.filming {
+            (part.high,part.step,part.tress)=(false,0,0.);
+        }
+        let away = center.distance(env.focus);
+        let pad = 0.02;
+        let mut cascades = [false; crate::cascades::CASCADES];
+        if let Some(frustums) = env.sun
+            && part.casts
+        {
+            for (k, frustum) in frustums.iter().enumerate() {
+                cascades[k] = frustum.intersects_aabb(seen.lo, seen.hi, pad);
+            }
+        }
+        let any_sun = cascades.iter().any(|&v| v);
+        let shadow = (env.sun.is_none() || self.keys.is_some())
+            && part.casts
+            && match env.lamps {
+                Some(lamps) => lamps.touching(center, r).next().is_some(),
+                None => env.sight.distance(center) <= 140. + r || env.pair > 0. && away <= env.pair + r,
+            };
+        if let Some(detail) = &model.detail {
+            let compact = if view.compact { 1.23 } else { 1. };
+            let limit = detail.threshold * compact;
+            if visible && px >= limit * 0.65 && loaded.is_none() {
+                self.requests.push(detail.page);
+            }
+            if model.page.is_some() && (visible && px >= limit * 0.65 || part.high) {
+                self.finer.push(detail.page);
+            }
+            let wanted=px >= limit * if part.high { 0.82 } else { 1. };
+            let loaded=loaded.is_some()&&!env.fitting.get(part.slot).is_some_and(|&f| f);
+            if !env.advancing {
+                part.step=model.step(px/compact,if part.high {part.step} else {u8::MAX});
+                part.high=loaded&&wanted;
+            }
+        }
+        let section_mask = if driven { state.section_mask } else { part.section_mask };
+        // Classify rigid driven parts dynamically while they move, fade or
+        // switch LOD so they do not thrash cached static village depth.
+        // One whose pieces lie still keeps its place in the static depth.
+        let rigged = !model.rig.is_empty() && broken.is_none();
+        let dynamic = if rigged {
+            true
+        } else if who.driven && any_sun {
+            use std::hash::Hasher;
+            let (non_lod_stamp, stamp) = if part.stamped && (part.high,part.step) == last_high {
+                (part.last_non_lod_stamp, part.last_shadow_stamp)
+            } else {
+                let mut h = samples::Fold::default();
+                h.write(bytemuck::bytes_of(&world));
+                h.write_u32(state.opacity.to_bits());
+                h.write_u32(section_mask);
+                h.write_u64(broken.map_or(0, |p| p.version));
+                let non_lod_stamp = h.finish().max(1);
+                h.write_u8(if part.high {1+part.step} else {0});
+                (non_lod_stamp, h.finish().max(1))
+            };
+            part.stamped = true;
+            // A mover out of view still casts and still moves.
+            if env.reset {
+                part.last_shadow_stamp = stamp;
+                part.last_non_lod_stamp = non_lod_stamp;
+                part.dynamic_ttl = 0;
+                part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
+            } else if part.last_shadow_stamp != 0 && part.last_shadow_stamp != stamp {
+                let mut reason = crate::shadow_attribution::CasterReasons::EMPTY;
+                if part.last_non_lod_stamp != 0 && part.last_non_lod_stamp != non_lod_stamp {
+                    reason.insert(crate::shadow_attribution::CasterReasons::MOVED);
+                }
+                if (part.high,part.step) != last_high {
+                    reason.insert(crate::shadow_attribution::CasterReasons::LOD_CHANGED);
+                }
+                if reason.is_empty() {
+                    reason.insert(crate::shadow_attribution::CasterReasons::UNKNOWN);
+                }
+                part.last_shadow_stamp = stamp;
+                part.last_non_lod_stamp = non_lod_stamp;
+                part.dynamic_ttl = 16;
+                part.dynamic_reason = reason;
+            } else {
+                part.last_shadow_stamp = stamp;
+                part.last_non_lod_stamp = non_lod_stamp;
+                part.dynamic_ttl = part.dynamic_ttl.saturating_sub(1);
+                if part.dynamic_ttl == 0 {
+                    part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
+                }
+            }
+            part.dynamic_ttl > 0
+        } else {
+            false
+        };
+        // Hair with both forms shows strands once it is wide enough
+        // on screen and cards below that. The limit to leave is
+        // lower than the one to enter, and the change takes a few
+        // frames: strands thin out over cards that are still there.
+        if model.strand_pixels > 0. && !env.advancing {
+            let mut wide = 0f32;
+            for (i, piece) in model.pieces.iter().enumerate() {
+                if piece.tress == Some(Tress::Strands) {
+                    let b = current[i].1;
+                    wide = wide.max(2. * b.radius() * view.px / (b.center().distance(view.eye) - 0.3 * b.radius()).max(0.05));
+                }
+            }
+            let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
+            let wanted = env.strands && part.high && wide >= limit;
+            part.tress = strand_fade(part.tress, wanted, reset);
+            self.stats.strand_px = self.stats.strand_px.max(wide);
+        } else {
+            part.tress = 0.;
+        }
+        let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
+        let traced_active = has_traced
+            && state.opacity >= 0.9999
+            && world.is_finite()
+            && world.determinant().abs() >= 1e-12
+            && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
+        part.told = part.told.filter(|t| rests && t.1 == traced_active);
+        if let Some(slot) = part.traced_slot
+            && (who.driven || who.breaks)
+            && part.told.get_or_insert((env.traced_sent, traced_active)).0 >= env.traced_sent
+        {
+            self.traced.push(crate::traced::DynamicUpdate {
+                slot,
+                world,
+                tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
+                emission: part.emission * state.emission,
+                active: traced_active,
+            });
+        }
+        if let Some(pieces) = broken
+            && !part.broken_traced.is_empty()
+        {
+            let unchanged = rests
+                && part.broken_told.is_some_and(|(sent, ver, act)| {
+                    sent < env.traced_sent && ver == pieces.version && act == traced_active
+                });
+            if !unchanged {
+                part.broken_told = Some((env.traced_sent, pieces.version, traced_active));
+                let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
+                let em = part.emission * state.emission;
+                for &(joint, slot) in &part.broken_traced {
+                    let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
+                    let pw = world * jm;
+                    let active = traced_active
+                        && jm != Mat4::ZERO
+                        && pw.is_finite()
+                        && pw.determinant().abs() >= 1e-12;
+                    self.traced.push(crate::traced::DynamicUpdate {
+                        slot,
+                        world: if active { pw } else { Mat4::IDENTITY },
+                        tint: itint,
+                        emission: em,
+                        active,
+                    });
+                }
+            }
+        }
+        Now {
+            view,
+            aim,
+            sight: active_sight,
+            visible,
+            shadow_only: part.shadow_only,
+            px,
+            cascades,
+            shadow,
+            section_mask,
+            rigged,
+            dynamic,
+            broken: broken.is_some(),
+            rests,
+            traced_active,
+        }
+    }
+    /// Put a piece into every list that draws it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn piece(
+        &mut self,
+        env: &Env,
+        who: &Who,
+        now: &Now,
+        custom: Option<&CustomMaterials>,
+        part: &mut Part,
+        model: &Model,
+        i: usize,
+        sent: rest::Sent,
+    ) {
+        let piece = &model.pieces[i];
+        let rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim } = sent;
+            let rest::Made { mut object, start, count, program, shadow_master, shadow_masked, .. } = made;
+            let (has_wpo, custom_masked_prog) = (made.bulges, made.custom_masked);
+            let (piece_shadow, piece_cascades, piece_any_sun) = (hits.near, hits.cascades, hits.sun());
+            let bc = b.center();
+            self.has_wind |= made.wind;
+            let wind_moving = made.wind && env.wind != 0.;
+            let bent = made.wind && crate::bends::over(env.bends, reach.lo, reach.hi).next().is_some();
+            if hits.visible {
+                let opacity = object.tint.w;
+                now.aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
+                // Relief and secondary layered maps are read where their colour map is.
+                now.aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
+                now.aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
+                // A custom surface samples the layers its parameters name.
+                if object.custom_mat[0] != 0
+                    && let Some(cm) = custom
+                {
+                    for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
+                        if made.texture != Some(layer) {
+                            now.aim.ask(&mut self.asks, b, 0., opacity, Some(layer), None, made.clear);
+                        }
+                    }
+                }
+            }
+            let bends = piece.skin.is_some() && now.rigged;
+            let moving = matrix != old
+                || bends
+                || now.dynamic && now.broken
+                || morph != 0
+                || has_pres_sim
+                || wind_moving
+                || has_wpo;
+            let glow = object.glow.truncate();
+            if part.glow[i].live(glow, object.uv_xform, made.glow_map, moving, env.reset) && glow.max_element() > 0. {
+                object.response.y += LIVE_GLOW;
+            }
+            object.previous = rows(old);
+            let lit = env.lit && made.light != 0;
+            if lit {
+                object.custom_mat[3] = made.light;
+            }
+            #[cfg(any(test, feature = "path-tracer"))]
+            if let Some(all) = &mut self.gathered
+                && !part.viewmodel
+            {
+                all.push(Gathered {
+                    object,
+                    matrix,
+                    start,
+                    count,
+                    job: part.cluster_jobs.get(i).copied().flatten().filter(|_| !made.clear),
+                    casts: made.traced,
+                    blend: made.blend,
+                    opacity: object.tint.w,
+                    cutoff: object.glow.w,
+                    family: made.family as u32,
+                    weight: made.weight,
+                    place: made.light,
+                    moves: who.animated || piece.skin.is_some() || morph != 0,
+                });
+            }
+            let object_row = self.objects.len() as u32;
+            self.objects.push(object);
+            // Tinted glass covers a share of the texels of a shadow map.
+            let mut caster_row = object_row;
+            if made.shade < 1. && (piece_shadow || piece_any_sun) {
+                caster_row += 1;
+                self.objects.push(Object { tint: object.tint.truncate().extend(object.tint.w * made.shade), ..object });
+            }
+            if hits.visible {
+                let item = Pending {
+                    start,
+                    count,
+                    distance: bc.distance_squared(now.view.eye),
+                    object: object_row,
+                    program,
+                    masked: made.masked,
+                    deferred: made.deferred && !lit,
+                    custom_master: object.custom_mat[0],
+                    reach: Vec4::ZERO,
+                    boxed: 0,
+                };
+                self.stats.families[made.family] += 1;
+                if made.strand {
+                    self.stats.strand_parts += 1;
+                    self.stats.strand_triangles += count as usize / 3;
+                }
+                if !part.viewmodel && made.family == 3 {
+                    // The nearest the piece can be to the eye bounds
+                    // how far its light spreads on screen.
+                    let nearest = b.center().distance(now.view.eye) - b.radius();
+                    self.stats.flesh = self.stats.flesh.max(crate::skin::reach(made.weight, now.view.px, nearest.max(0.05)));
+                }
+                let mut used_cluster = false;
+                if part.viewmodel {
+                    if made.clear {
+                        self.viewmodel_transparent.push(item);
+                        self.stats.viewmodel_transparent += 1;
+                        self.stats.transparent += 1;
+                        self.stats.transparent_triangles += count as usize / 3;
+                        self.stats.viewmodel_triangles += count as usize / 3;
+                    } else {
+                        self.stats.programs[program as usize] += 1;
+                        self.stats.viewmodel_opaque += 1;
+                        self.stats.opaque_triangles += count as usize / 3;
+                        self.stats.viewmodel_triangles += count as usize / 3;
+                        self.viewmodel_opaque.push(item);
+                    }
+                } else if made.clear {
+                    if object.custom_mat[0] != 0 && object.custom_mat[2] & crate::materials::custom::ON_SURFACE != 0 {
+                        self.surface_layers.push(item);
+                        self.stats.surface_layers += 1;
+                    } else {
+                        self.transparent.push(item);
+                    }
+                    self.stats.transparent += 1;
+                    self.stats.transparent_triangles += count as usize / 3;
+                    self.stats.refractive += usize::from(made.family == 2);
+                    let scene = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
+                    self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
+                    self.stats.frosted += usize::from(made.family == 2 && made.roughness > 0.);
+                } else if !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
+                    used_cluster = true;
+                    let master = object.custom_mat[0];
+                    let vis_eligible = master == 0 && program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && !made.wind && !made.slab;
+                    let style = if master == 0 {
+                        self.stats.cut_programs[program as usize] += 1;
+                        crate::refinement::Style { program: program as u32, ..Default::default() }
+                    } else {
+                        let range = CustomRange { master, program, masked: made.masked, deferred: made.deferred, start: 0, end: 0, cuts: true };
+                        self.stats.custom_cuts += 1;
+                        if !self.custom_cuts.iter().any(|r| r.style() == range.style()) {
+                            self.custom_cuts.push(range);
+                        }
+                        range.style()
+                    };
+                    // A skinned cluster poses its node bounds on the GPU from
+                    // the same `model_joints` slice the vertex shader reads.
+                    self.placed.push(Placed {
+                        job,
+                        instance: Some(self.instances.len() as u32),
+                        style,
+                        matrix,
+                        joint_base: joints,
+                        vis_eligible,
+                        foliage: made.foliage,
+                        wind: made.wind,
+                        // Without them on the graphics card the bounds need the joints here.
+                        joints: match piece.skin {
+                            Some(skin) if joints == 0 => {
+                                let first = part.pose.starts[skin];
+                                part.pose.joints[first..first + model.rig.skins[skin].joints.len()].to_vec()
+                            }
+                            _ => vec![],
+                        },
+                    });
+                    self.instances.push(object);
+                    self.stats.programs[program as usize] += 1;
+                } else {
+                    self.stats.programs[program as usize] += 1;
+                    self.stats.opaque_triangles += count as usize / 3;
+                    self.opaque.push(Pending { boxed: self.boxes.len() as u32, ..item });
+                    self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
+                }
+                self.stats.submitted += 1;
+                self.stats.high += part.high as usize;
+                if !used_cluster {
+                    self.stats.triangles += count as usize / 3;
+                }
+                self.stats.skinned += piece.skin.is_some() as usize;
+            } else {
+                self.stats.culled += 1;
+                // Its shadow is cut by the same posed bounds.
+                if let Some(&Some(job)) = part.cluster_jobs.get(i)
+                    && piece.skin.is_some()
+                {
+                    self.placed.push(Placed { job, joint_base: joints, ..Default::default() });
+                }
+            }
+            let (mut piece_stamp, mut still_stamp) = (0u64, 0u64);
+            let compute_stamp = |from: u64, wind_moving: bool| {
+                use std::hash::Hasher;
+                let mut hash = samples::Fold::after(from);
+                if wind_moving {
+                    hash.write_u32(env.wind.to_bits());
+                    hash.write_u32(env.wind_clock.to_bits());
+                }
+                if bent {
+                    for row in crate::bends::over(env.bends, reach.lo, reach.hi) {
+                        hash.write(bytemuck::bytes_of(row));
+                    }
+                }
+                hash.finish()
+            };
+            // Shadow maps cut what the camera would cut.
+            let cut = part.cluster_jobs.get(i).copied().flatten().filter(|_| !has_wpo && !made.clear);
+            let lamp_cut = cut.is_some() && piece_shadow && self.keys.is_some() && env.sun.is_some();
+            let mut radius = reach.radius();
+            if piece_shadow {
+                if let Some(keys) = &mut self.keys {
+                    // Lamps keep depth that only the wind has outdated.
+                    still_stamp = compute_stamp(made.stamp, false);
+                    if !wind_moving {
+                        piece_stamp = still_stamp;
+                    }
+                    let gust = u64::from(env.wind.to_bits()) << 32 | u64::from(env.wind_clock.to_bits());
+                    let turns = now.rigged || now.broken || morph != 0 || has_pres_sim || has_wpo;
+                    let can = turns || who.driven;
+                    let caster = crate::shadows::Caster {
+                        center: reach.center(),
+                        radius,
+                        stamp: still_stamp,
+                        sway: if wind_moving { gust } else { 0 },
+                        cut: lamp_cut,
+                        step: if now.rests { 0. } else if turns { STRIDE } else { travelled(old, matrix, radius) },
+                    };
+                    // What sways has turns of its own. An exposure of a
+                    // film may not depend on earlier ones.
+                    // The pieces of a broken model are movers from the first moment on.
+                    let moves = part.stirs[i].moves(still_stamp) || now.broken;
+                    if can && !wind_moving && !env.filming && moves {
+                        radius = -radius;
+                        self.movers.push(caster);
+                    } else {
+                        keys.push(caster);
+                    }
+                }
+                if !lamp_cut {
+                    self.shadow.push(Pending {
+                        start,
+                        count,
+                        distance: bc.distance_squared(now.view.eye),
+                        object: caster_row,
+                        program: Program::Plain,
+                        masked: shadow_masked,
+                        deferred: false,
+                        custom_master: shadow_master,
+                        reach: reach.center().extend(radius),
+                        boxed: 0,
+                    });
+                }
+                if env.sun.is_none() {
+                    self.stats.shadow += 1;
+                    self.stats.shadow_triangles += count as usize / 3;
+                }
+            }
+            let mut sun_masks = [0u8; 2];
+            if env.sun.is_some() && piece_any_sun {
+                let piece_non_wind_dynamic = now.dynamic
+                    || bends
+                    || morph != 0
+                    || has_pres_sim
+                    || (bent && env.bends_moving)
+                    || custom_masked_prog
+                    || has_wpo;
+                // Differs between a cascade where plants sway and a calm one.
+                let attribution = |wind_moving: bool| {
+                    let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                    use crate::shadow_attribution::{
+                        BoundsAabb, CasterBucket, CasterLod, CasterReasons,
+                    };
+                    let lod = if part.high {
+                        CasterLod::Fine
+                    } else if cut.is_some() {
+                        CasterLod::Cut
+                    } else if part.cluster_jobs.get(i).is_some_and(Option::is_some) {
+                        CasterLod::Foundation
+                    } else {
+                        CasterLod::Coarse
+                    };
+                    let (bucket, reasons) = if piece_dynamic {
+                        let mut r = CasterReasons::EMPTY;
+                        if bends {
+                            r.insert(CasterReasons::SKINNED);
+                        }
+                        if has_pres_sim {
+                            r.insert(CasterReasons::PRESENTATION_SIM);
+                        }
+                        if !model.rig.is_empty() && piece.skin.is_none() {
+                            r.insert(CasterReasons::MOVED);
+                        }
+                        if !now.rigged && now.dynamic {
+                            r.insert(part.dynamic_reason);
+                        }
+                        if morph != 0 {
+                            r.insert(CasterReasons::MORPH);
+                        }
+                        if wind_moving {
+                            r.insert(CasterReasons::WIND);
+                        }
+                        if bent && env.bends_moving {
+                            r.insert(CasterReasons::FOLIAGE_BEND);
+                        }
+                        if custom_masked_prog || has_wpo {
+                            r.insert(CasterReasons::CUSTOM_MATERIAL);
+                        }
+                        if r.is_empty() {
+                            r.insert(CasterReasons::UNKNOWN);
+                        }
+                        (CasterBucket::Dynamic, r)
+                    } else {
+                        (CasterBucket::Static, CasterReasons::STATIC_FULL_REDRAW)
+                    };
+                    (
+                        lod,
+                        bucket,
+                        reasons,
+                        ((who.root as u64) << 32) | (who.part as u64),
+                        BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
+                    )
+                };
+                // Mix entity tag and piece index so identical instances cannot cancel.
+                let id_mix = ((u64::from(who.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
+                let mut sun_stamps = [0u64; 2];
+                let mut static_mask = 0u8;
+                let mut dynamic_mask = 0u8;
+                let piece_dist = bc.distance_squared(now.view.eye);
+                for (k, &hit) in piece_cascades.iter().enumerate() {
+                    if !hit {
+                        continue;
+                    }
+                    let calm = wind_moving && env.sun.is_some_and(|f| f[k].calm);
+                    let wind_moving = wind_moving && !calm;
+                    let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                    if sun_stamps[calm as usize] == 0 {
+                        let stamp = if calm {
+                            if still_stamp == 0 {
+                                still_stamp = compute_stamp(made.stamp, false);
+                            }
+                            still_stamp
+                        } else {
+                            if piece_stamp == 0 {
+                                piece_stamp = compute_stamp(made.stamp, wind_moving);
+                            }
+                            piece_stamp
+                        };
+                        // The kept depth of a cut follows the camera's detail.
+                        let turn = if cut.is_some() { env.turn.wrapping_mul(0xd6e8_feb8_6659_fd93) } else { 0 };
+                        sun_stamps[calm as usize] = (stamp ^ id_mix ^ turn).max(1);
+                    }
+                    let sun_stamp = sun_stamps[calm as usize];
+                    let item = Pending {
+                        start,
+                        count,
+                        distance: piece_dist,
+                        object: caster_row,
+                        program: Program::Plain,
+                        masked: shadow_masked,
+                        deferred: false,
+                        custom_master: shadow_master,
+                        reach: Vec4::ZERO,
+                        boxed: 0,
+                    };
+                    if piece_dynamic {
+                        if cut.is_none() {
+                            self.sun_dynamic[k].push(item);
+                        }
+                        self.sun.dynamic_hash[k] = self.sun.dynamic_hash[k].wrapping_add(spread(sun_stamp));
+                        self.sun.dynamic_count[k] += 1;
+                        if wind_moving {
+                            self.sun.wind_hash[k] = self.sun.wind_hash[k].wrapping_add(spread(sun_stamp));
+                        }
+                        if piece_non_wind_dynamic {
+                            self.sun.non_wind_dynamic_hash[k] = self.sun.non_wind_dynamic_hash[k].wrapping_add(spread(sun_stamp));
+                        }
+                        if env.attributes {
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
+                            self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
+                                cascade: k,
+                                source: crate::shadow_attribution::CasterSource::Visual,
+                                asset: model.source.clone(),
+                                lod,
+                                bucket,
+                                instance_key,
+                                draw_key: u64::from(start),
+                                triangles: count as usize / 3,
+                                bounds,
+                                reasons,
+                                entity: Some(who.id.to_string()),
+                                tag: Some(who.tag),
+                            });
+                        }
+                        dynamic_mask |= 1u8 << k;
+                    } else {
+                        if cut.is_none() {
+                            self.sun_static[k].push(item);
+                        }
+                        self.sun.static_hash[k] = self.sun.static_hash[k].wrapping_add(spread(sun_stamp));
+                        self.sun.static_places[k] = self.sun.static_places[k].wrapping_add(spread(compute_stamp(made.place, false) ^ id_mix));
+                        self.sun.static_count[k] += 1;
+                        if env.attributes {
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
+                            self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
+                                cascade: k,
+                                source: crate::shadow_attribution::CasterSource::Visual,
+                                asset: model.source.clone(),
+                                lod,
+                                bucket,
+                                instance_key,
+                                draw_key: u64::from(start),
+                                triangles: count as usize / 3,
+                                bounds,
+                                reasons,
+                                entity: Some(who.id.to_string()),
+                                tag: Some(who.tag),
+                            });
+                        }
+                        static_mask |= 1u8 << k;
+                    }
+                }
+                if static_mask != 0 || dynamic_mask != 0 {
+                    self.sun_piece_masks.push((static_mask, dynamic_mask));
+                }
+                sun_masks = [static_mask, dynamic_mask];
+            }
+            if let Some(job) = cut.filter(|_| lamp_cut || sun_masks != [0; 2]) {
+                self.cut_casters.push(CutCaster {
+                    master: shadow_master,
+                    masked: shadow_masked,
+                    job,
+                    object: caster_row,
+                    matrix,
+                    wind: made.wind,
+                    least: count,
+                    masks: sun_masks,
+                    lamps: lamp_cut,
+                    reach: reach.center().extend(radius),
+                });
+            }
+    }
+}
+
+/// An actor that a group could not finish.
+struct Left {
+    root: usize,
+    /// The place in `Group::marks` of where its lists were then.
+    mark: usize,
+    /// Where it stands, if that is known.
+    stand: Option<ready::Stand>,
+}
+/// Neighbours in the list of actors, and what those of them that rest show.
+#[derive(Default)]
+pub(super) struct Group {
+    lists: Lists,
+    /// Actor, part and piece of all that stands in the bounce light.
+    rooms: Vec<[u32; 3]>,
+    /// The most room that one of these asks for.
+    most: usize,
+    marks: Vec<Mark>,
+    left: Vec<Left>,
+}
+/// What `Lists::choose` changes in a part. It has to find the same once more if the rest of the
+/// actor turns out to need more work.
+struct Before {
+    part: usize,
+    form: (bool, u8, f32),
+    stamps: (u64, u64, u8, bool),
+    reason: crate::shadow_attribution::CasterReasons,
+    told: Option<(u64, bool)>,
+}
+impl Before {
+    fn of(index: usize, part: &Part) -> Self {
+        Self {
+            part: index,
+            form: (part.high, part.step, part.tress),
+            stamps: (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped),
+            reason: part.dynamic_reason,
+            told: part.told,
+        }
+    }
+    fn restore(&self, part: &mut Part) {
+        (part.high, part.step, part.tress) = self.form;
+        (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped) = self.stamps;
+        part.dynamic_reason = self.reason;
+        part.told = self.told;
+    }
+}
+impl Root {
+    /// Whether it has a skeleton that `ready::Ready` poses. The pieces of a broken model have
+    /// one as well, but the simulation places them.
+    pub(super) fn rigged(&self, catalog: &Catalog) -> bool {
+        self.parts.iter().any(|p| p.form != Some(Form::Broken) && !catalog.models[p.slot].rig.is_empty())
+    }
+}
+impl Group {
+    fn leave(&mut self, root: usize, stand: Option<ready::Stand>) {
+        let now = self.lists.mark(self.rooms.len());
+        if self.marks.last() != Some(&now) {
+            self.marks.push(now);
+        }
+        self.left.push(Left { root, mark: self.marks.len() - 1, stand });
+    }
+    fn fill(
+        &mut self,
+        first: usize,
+        roots: &mut [Root],
+        env: &Env,
+        models: &[SourceModel],
+        ahead: &ahead::Ahead,
+        custom: Option<&CustomMaterials>,
+        lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
+    ) {
+        let (mut before, mut nows) = (vec![], vec![]);
+        for (root, index) in roots.iter_mut().zip(first..) {
+            if root.rigged(env.catalog) {
+                self.leave(index, None);
+                continue;
+            }
+            let stand = root.stand(env.seconds, lookup);
+            if root.absent(&stand) {
+                root.withdraw(&stand, env.traced_sent, &mut self.lists);
+                continue;
+            }
+            let ready::Stand { state, parent, driven } = &stand;
+            let look = rest::Look::new(root, state, *parent, *driven);
+            let rests = look.is_some() && root.look == look && !env.simulated.get(index).is_some_and(|&s| s);
+            // All of its parts have to be known.
+            let known = |p: &Part| !p.stands(state) || models[p.slot].base.is_none() || p.rest.is_some();
+            if !rests || !root.parts.iter().all(known) {
+                self.leave(index, Some(stand));
+                continue;
+            }
+            (before.clear(), nows.clear());
+            let from = [self.lists.ahead.len(), self.lists.traced.len(), self.lists.requests.len(), self.lists.finer.len()];
+            let mut who = Who {
+                root: index,
+                part: 0,
+                id: &root.id,
+                tag: root.tag,
+                driven: root.controller.is_some(),
+                breaks: root.breaks,
+                animated: root.movable,
+            };
+            let mut holds = true;
+            for (part_index, part) in root.parts.iter_mut().enumerate() {
+                who.part = part_index;
+                if !part.stands(state) {
+                    if part.form == Some(Form::Broken) {
+                        ahead.ask(part.slot, *parent * part.local, env.sight, &mut self.lists.ahead);
+                    }
+                    part.withdraw(who.driven || who.breaks, env.traced_sent, &mut self.lists.traced);
+                    continue;
+                }
+                part.gone = None;
+                let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
+                let Some(base) = gpu.base else { continue };
+                before.push(Before::of(part_index, part));
+                let mut kept = part.rest.take().expect("asked for above");
+                let world = *parent * part.local;
+                let (bounds, seen) = kept.blow(env.wind, env.bends);
+                let now = self.lists.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven);
+                kept.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
+                holds = (0..model.pieces.len()).all(|i| now.hides(i) || kept.rows[i].holds(custom, part.program(i).flatten()));
+                part.rest = Some(kept);
+                if !holds {
+                    break;
+                }
+                nows.push((part_index, world, now));
+            }
+            if !holds {
+                before.iter().for_each(|b| b.restore(&mut root.parts[b.part]));
+                self.lists.ahead.truncate(from[0]);
+                self.lists.traced.truncate(from[1]);
+                self.lists.requests.truncate(from[2]);
+                self.lists.finer.truncate(from[3]);
+                self.leave(index, Some(stand));
+                continue;
+            }
+            root.last_parent = *parent;
+            root.hidden = false;
+            (root.beat.load, root.beat.px) = (0, 0.);
+            let submitted = self.lists.stats.submitted;
+            for (part_index, world, now) in &nows {
+                let part = &mut root.parts[*part_index];
+                who.part = *part_index;
+                let model = &env.catalog.models[part.slot];
+                let kept = part.rest.take().expect("put back above");
+                // Those of a hidden section are never made.
+                for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
+                    if let Some(leaves) = &row.leaves {
+                        self.rooms.push([index, *part_index, i].map(|v| v as u32));
+                        // With all the room there is only what never splits stays whole.
+                        self.lists.stand(leaves, Some(row), isize::MAX as usize);
+                        if leaves.count < isize::MAX as usize {
+                            self.most = self.most.max(leaves.count);
+                        }
+                    }
+                    let Some(made) = row.made else { continue };
+                    match now.sent(env, made, row.bounds, row.reach, *world) {
+                        Some(sent) => self.lists.piece(env, &who, now, custom, part, model, i, sent),
+                        None => self.lists.stats.culled += 1,
+                    }
+                }
+                part.rest = Some(kept);
+                (part.clock, part.held) = (None, None);
+                part.drawn = now.visible;
+            }
+            self.lists.stats.visible += usize::from(self.lists.stats.submitted != submitted);
+        }
+    }
+}
+impl Root {
+    /// Take it out of the frame, as nothing of it shows.
+    pub(super) fn withdraw(&mut self, stand: &ready::Stand, sent: u64, out: &mut Lists) {
+        self.last_parent = stand.parent;
+        self.hidden = true;
+        self.look = None;
+        out.stats.hidden += 1;
+        let controlled = self.controller.is_some();
+        self.parts.iter_mut().for_each(|p| p.withdraw(controlled, sent, &mut out.traced));
+    }
+}
+impl Part {
+    /// The id of the program that shades a piece, if it has one of its own.
+    pub(super) fn program(&self, i: usize) -> Option<Option<&str>> {
+        self.piece_materials.get(i).and_then(Option::as_ref).filter(|m| m.programmable).map(|m| m.id.as_deref())
+    }
+}
+/// Work out the actors that rest, on all threads.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gather(
+    groups: &mut Vec<Group>,
+    roots: &mut [Root],
+    keys: bool,
+    env: &Env,
+    models: &[SourceModel],
+    ahead: &ahead::Ahead,
+    custom: Option<&CustomMaterials>,
+    lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
+) {
+    groups.resize_with(roots.len().div_ceil(GROUP), Group::default);
+    let mut work: Vec<_> = roots.chunks_mut(GROUP).zip(groups).collect();
+    let fill = |i: usize, (roots, group): &mut (&mut [Root], &mut Group)| {
+        group.lists.clear(keys);
+        (group.rooms.clear(), group.marks.clear(), group.left.clear());
+        group.most = 0;
+        group.fill(i * GROUP, roots, env, models, ahead, custom, lookup);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    world::parallel::par_for_each_mut_dynamic(&mut work, 3, fill);
+    #[cfg(target_arch = "wasm32")]
+    work.iter_mut().enumerate().for_each(|(i, w)| fill(i, w));
+}
+/// Joins the lists of the groups and hands out the actors that they left.
+pub(super) struct Turns<'g> {
+    groups: std::slice::IterMut<'g, Group>,
+    /// The present one, the next of those it left, and how far it is joined.
+    now: Option<(&'g mut Group, usize, Mark)>,
+    /// Without groups, the actors that are to come.
+    alone: Range<usize>,
+}
+impl<'g> Turns<'g> {
+    pub fn of(groups: &'g mut [Group]) -> Self {
+        Self { groups: groups.iter_mut(), now: None, alone: 0..0 }
+    }
+    pub fn alone(roots: usize) -> Self {
+        Self { groups: Default::default(), now: None, alone: 0..roots }
+    }
+    /// The next actor to work out, once `out` holds all that comes before it.
+    pub fn next(&mut self, out: &mut Lists, roots: &[Root], split_limit: usize) -> Option<(usize, Option<ready::Stand>)> {
+        loop {
+            if let Some((group, next, at)) = &mut self.now {
+                if let Some(left) = group.left.get_mut(*next) {
+                    let (root, mark, stand) = (left.root, group.marks[left.mark], left.stand.take());
+                    *next += 1;
+                    out.join(group, *at, mark, roots, split_limit);
+                    *at = mark;
+                    return Some((root, stand));
+                }
+                let end = group.lists.mark(group.rooms.len());
+                out.join(group, *at, end, roots, split_limit);
+                out.add(&group.lists);
+                self.now = None;
+            }
+            match self.groups.next() {
+                Some(group) => self.now = Some((group, 0, Mark::default())),
+                None => return self.alone.next().map(|i| (i, None)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visual::tests::{camera, handed_on, project, triangle};
+    use world::parallel::with_threads;
+
+    /// Every list that a frame leaves behind.
+    fn everything(plan: &Planner) -> Vec<String> {
+        let pending = |b: &[Batch]| b.iter().flat_map(|b| &b.pending).map(|p| (p.object, p.start, p.boxed, p.reach.to_array())).collect::<Vec<_>>();
+        let casters = plan.cut_casters.iter().map(|c| (c.job, c.object, c.masks, c.reach.to_array())).collect::<Vec<_>>();
+        let jobs = plan.jobs.rows.iter().map(|j| (j.instance, j.style)).collect::<Vec<_>>();
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        vec![
+            handed_on(plan),
+            format!("{:?}", plan.traced_updates),
+            format!("{:?} {:?} {:?}", plan.requests, plan.pages.finer, plan.ahead.pages),
+            format!("{:?} {:?}", bits(&plan.demand.scores), bits(&plan.demand.translucent_scores)),
+            format!("{:?} {:?}", pending(&plan.sun_static), pending(&plan.sun_dynamic)),
+            format!("{casters:?} {jobs:?} {:?}", bytemuck::cast_slice::<_, u32>(&plan.objects)),
+            format!("{:?}", plan.roots.iter().flat_map(|r| &r.parts).map(|p| (p.drawn, p.high, p.step, p.dynamic_ttl, p.last_shadow_stamp)).collect::<Vec<_>>()),
+            format!("{:?} {:?}", plan.stats.omitted_proxies, (plan.stats.refractive, plan.stats.transparent_triangles, plan.stats.cut_programs)),
+        ]
+    }
+
+    #[test]
+    fn actors_that_rest_are_drawn_the_same_by_any_number_of_threads_and_by_none_apart() {
+        use art::visual::wind::Wind;
+        const ACTORS: usize = 3 * GROUP + 40;
+        const KINDS: [&str; 4] = ["wall", "tree", "pane", "hall"];
+        let entities: Vec<_> = (0..ACTORS)
+            .map(|i| {
+                let visual = match KINDS[i % 4] {
+                    "hall" => json!({"kind":"model","asset":"hall","form":"whole","parts":[
+                        {"kind":"model","asset":"rubble","form":"broken"}]}),
+                    kind => json!({"kind":"model","asset":kind}),
+                };
+                json!({"id":format!("a{i}"),"name":format!("A {i}"),"components":{"Driver":{},"Visual":visual}})
+            })
+            .collect();
+        let p = project(json!(entities));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        ["wall", "tree", "pane", "hall", "rubble"].iter().for_each(|name| triangle(&mut m, &mut g, name));
+        let models = &mut m.visuals.models;
+        models[0].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+        models[0].detail = Some(Detail { page: 32, threshold: 8., ranges: vec![[0, 3]] });
+        models[1].pieces[0].material.wind = Some(Wind { amplitude: 0.22, flutter: 0.04, frequency: 1.5 });
+        let glass = world::shading::Shading { family: world::shading::Family::Glass, ..Default::default() };
+        (models[2].pieces[0].material.shading, models[2].pieces[0].material.color) = (Some(glass), [0.3, 0.1, 0.1, 1.]);
+        models[4].pieces[0].skin = Some(0);
+        models[4].rig.nodes = vec![Node::default()];
+        models[4].rig.skins.push(Skin { joints: vec![0], inverse: vec![Mat4::IDENTITY.to_cols_array()] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+        for i in 0..ACTORS {
+            m.visuals.slots.push(i as u32 % 4);
+            if i % 4 == 3 {
+                m.visuals.slots.push(4);
+            }
+        }
+        let state = |id: &str, frame: usize| {
+            let i: usize = id[1..].parse().unwrap();
+            let step = match i % 11 {
+                // Some always move, some stop now and then, and most stand still.
+                0 => frame,
+                1 => frame / 5,
+                _ => 0,
+            };
+            Presentation {
+                translation: [(i % 40) as f32 - 20. + step as f32 * 0.1, (i / 40) as f32 - 10., -((i % 7) as f32)],
+                visible: i % 13 != 5 || frame / 4 % 2 == 0,
+                opacity: if i % 17 == 3 && frame > 8 { 0.6 } else { 1. },
+                pieces: (i % 4 == 3 && i % 5 == frame / 3).then(|| world::visual::Pieces { version: 1, joints: vec![Mat4::IDENTITY].into() }),
+                ..Default::default()
+            }
+        };
+        let wide = Frustum::from_clip(Mat4::orthographic_rh(-15., 15., -15., 15., -100., 100.));
+        let mut run = |threads: usize, alone: bool, limit: usize| {
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.sun_frustums = Some([wide; CASCADES]);
+            plan.shadow_keys = Some(vec![]);
+            // Every third wall is drawn as clusters.
+            for root in plan.roots.iter_mut().step_by(12) {
+                root.parts[0].cluster_jobs = vec![Some(plan.jobs.add(0, root.tag))];
+            }
+            (0..24)
+                .map(|frame| {
+                    (plan.wind, plan.wind_clock) = (1. + (frame / 6) as f32, frame as f32);
+                    if frame == 12 {
+                        plan.models[0].loaded = Some(24);
+                        plan.forget();
+                    }
+                    // Walls change their detail as the camera comes closer.
+                    let view = View { px: 100. + frame as f32 * 60., ..camera() };
+                    with_threads(threads, || plan.extract(&m.visuals, &view, frame as f32 / 60., frame == 0, alone, limit, None, |id| Some(state(id, frame))));
+                    let left: usize = plan.groups.iter().map(|g| g.left.len()).sum();
+                    if !alone && frame % 6 == 5 {
+                        assert!(left > ACTORS / 15 && left < ACTORS / 2, "{left} are left in frame {frame}");
+                    }
+                    everything(&plan)
+                })
+                .collect::<Vec<_>>()
+        };
+        // With room for all boxes, for some that are split, and for hardly any.
+        for limit in [usize::MAX, ACTORS, 300] {
+            let one_by_one = run(1, true, limit);
+            for threads in [1, 2, 7, 16] {
+                for (frame, (a, b)) in one_by_one.iter().zip(run(threads, false, limit)).enumerate() {
+                    for (k, (a, b)) in a.iter().zip(&b).enumerate() {
+                        assert!(a == b, "list {k} of frame {frame} differs on {threads} threads with room for {limit}");
+                    }
+                }
+            }
+        }
+    }
+}

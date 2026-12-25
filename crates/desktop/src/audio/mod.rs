@@ -28,16 +28,16 @@ use std::{
 pub enum Mode {
     /// The system's default output device.
     Device,
-    /// No device: the host advances the clock itself and discards the mix.
+    /// No device: the mix goes on by the clock, as after a device was unplugged, and nothing hears it.
     Null,
-    /// As `Null`, and the mix is written as a 16-bit WAV on exit.
+    /// No device, and the mix is written as a 16-bit WAV on exit.
     Dump(PathBuf),
 }
 /// Who mixes.
 enum Mix {
-    /// This thread, for a run without a device.
+    /// This thread, for a run whose mix is written to a file.
     Here(Box<Booth>),
-    /// A thread of its own, ahead of the device.
+    /// A thread of its own, ahead of the device or by the clock.
     Ahead(Mixing),
 }
 pub struct Output {
@@ -146,7 +146,13 @@ impl Output {
                 };
                 (Mix::Ahead(mix), desk, state)
             }
-            _ => {
+            Mode::Null => {
+                let (desk, booth) = desk::open(Engine::new(48000., reverb));
+                let mix = booth.spawn();
+                mix.shared.pace(Pace::Clock);
+                (Mix::Ahead(mix), desk, "null".into())
+            }
+            Mode::Dump(_) => {
                 let (desk, booth) = desk::open(Engine::new(48000., reverb));
                 (Mix::Here(Box::new(booth)), desk, "null".into())
             }
@@ -161,7 +167,7 @@ impl Output {
     pub fn lose_device(&mut self) {
         self.stale.store(true, Ordering::Relaxed);
     }
-    /// Look after the device. Without one asked for, mix what is due.
+    /// Look after the device. For a mix that goes to a file, mix what is due.
     pub fn pump(&mut self) {
         let mix = match &mut self.mix {
             Mix::Ahead(mix) => mix,

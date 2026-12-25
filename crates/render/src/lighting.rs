@@ -694,9 +694,9 @@ impl Transport{
  /// TLAS without rebuilding model BLASes or clearing GI probe history.
  pub fn refit_traced(&mut self,q:&w::Queue,updates:&[crate::traced::DynamicUpdate]){
     if updates.is_empty()||self.traced.rows==0||self.traced.reason.is_some(){return}
-    let Some(top)=self.traced.summary.refit_instances(TRACE_BASE,updates) else {return};
-    if !top.is_empty()&&(top.len()<=self.traced.capacity){
-        q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&top));
+    let Some((first,top))=self.traced.summary.refit_instances(TRACE_BASE,updates) else {return};
+    if !top.is_empty()&&first+top.len()<=self.traced.capacity{
+        q.write_buffer(&self.acceleration,((rigid::ROWS+first)*48)as u64,bytemuck::cast_slice(&top));
     }
     #[cfg(not(target_arch="wasm32"))]
     if let Some(h)=&mut self.hardware{h.update_instances(q,&self.traced.summary);}

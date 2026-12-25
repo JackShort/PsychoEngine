@@ -540,6 +540,29 @@ fn inside(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
 fn visible(clip: &Mat4, center: Vec3, radius: f32) -> bool {
     inside(&planes(clip), center, radius)
 }
+/// Where in a list the entry of each lamp's face stands.
+#[derive(Default)]
+struct Faces(Vec<u32>);
+impl Faces {
+    fn slot(key: &Key) -> usize {
+        key.lamp * 6 + key.face as usize
+    }
+    fn get(&self, key: &Key) -> Option<usize> {
+        self.0.get(Self::slot(key)).filter(|&&i| i != u32::MAX).map(|&i| i as usize)
+    }
+    fn keep(&mut self, key: &Key, at: usize) {
+        let slot = Self::slot(key);
+        if self.0.len() <= slot {
+            self.0.resize(slot + 1, u32::MAX);
+        }
+        self.0[slot] = at as u32;
+    }
+    fn forget(&mut self, key: &Key) {
+        if let Some(i) = self.0.get_mut(Self::slot(key)) {
+            *i = u32::MAX;
+        }
+    }
+}
 /// One face that the camera can see, before allocation.
 struct Request {
     key: Key,
@@ -872,104 +895,129 @@ impl Plan {
         mapped.map(|(_, light)| (Vec3::from_slice(&light.pos_radius[..3]), light.pos_radius[3]))
     }
     fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool) -> Vec<Request> {
-        let mut out = vec![];
-        let tiles = self.budget.levels();
         self.nearby.fill(casters.iter().map(|c| (c.center, c.radius + 0.001)));
-        for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate() {
-            if *mode == Shadow::None {
-                self.modes[k] = 2;
-                continue;
-            }
-            if *mode != Shadow::Map || light.color_watts[3] <= 0. {
-                continue;
-            }
-            self.modes[k] = 1;
-            let pos = Vec4::from_array(light.pos_radius);
-            let range = pos.w;
-            let origin = pos.truncate();
-            let delta = origin - camera.eye;
-            let distance = delta.length();
-            let spot = light.cone[0] > 0.;
-            let power = (1. + light.color_watts[3]).ln();
-            let coverage = (range / (distance + range * 0.25)).min(2.);
-            let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
-            // Texels a face needs to match the screen's detail near the light.
-            let pixels = camera.focal * range / distance.max(0.5 * range);
-            // From inside its range a shadow can lie right before the eye.
-            let scale = camera.focal / distance.max(range);
-            let texels = (self.budget.detail * pixels).max(1.);
-            let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
-            let rect = light.shape_kind() == SHAPE_RECT;
-            let normal = Vec3::from_slice(&light.direction[..3]);
-            let mut seen = [None; 6];
-            for face in 0..if spot { 1 } else { 6 } {
-                let (axis, half) = if spot {
-                    let axis = Vec4::from_array(light.direction);
-                    (axis.truncate().normalize_or_zero(), axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557))
-                } else {
-                    (face_axis(face), std::f32::consts::FRAC_PI_4)
-                };
-                if axis.length_squared() < 0.5 || range <= 0.055 || (rect && !faces_front(axis, normal)) {
-                    continue;
-                }
-                let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
-                if !visible(&camera.clip, origin + axis * 0.5 * range, reach) {
-                    self.culled += 1;
-                    continue;
-                }
-                seen[face as usize] = Some((axis, half));
-            }
-            if seen == [None; 6] {
-                continue;
-            }
-            let faces = |c: &Caster| {
-                let (offset, r) = (c.center - origin, c.radius + 0.001);
-                (0..if spot { 1 } else { 6 }).filter(move |&face| spot || touches_face(offset, r, face))
-            };
-            // Sums, as the casters come in no particular order.
-            let mut stamps = [0u64; 6];
-            let mut sways = [if wind { self.generation } else { 0 }; 6];
-            let mut cut = [false; 6];
-            for c in self.nearby.touching(origin, range).map(|i| &casters[i as usize]) {
-                for face in faces(c) {
-                    stamps[face] = stamps[face].wrapping_add(spread(c.stamp));
-                    sways[face] = sways[face].wrapping_add(spread(c.sway));
-                    cut[face] |= c.cut;
-                }
-            }
-            let mut moving = [0u64; 6];
-            let mut steps = [0f32; 6];
-            for c in actors.iter().filter(|c| c.center.distance_squared(origin) <= (c.radius + 0.001 + range).powi(2)) {
-                for face in faces(c) {
-                    moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
-                    steps[face] = steps[face].max(c.step);
-                    cut[face] |= c.cut;
-                }
-            }
-            for face in 0..6 {
-                let Some((axis, half)) = seen[face as usize] else { continue };
-                let key = Key { lamp: k, face, clip: projection(origin, axis, half, range), group: stamps[face as usize], sway: sways[face as usize] };
-                let prev = self.entries.iter().find(|e| e.key.lamp == k && e.key.face == face && e.seen + 1 == self.generation);
-                let face_direction = (camera.forward * (distance + range * 0.5) - delta).normalize_or_zero();
-                let starved = prev.is_some_and(|e| !e.valid);
-                let score = importance
-                    * (1.3 + axis.dot(face_direction))
-                    * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
-                out.push(Request { key, origin, axis, range, half, importance: score, scale, want, actors: moving[face as usize], step: steps[face as usize], cut: cut[face as usize] });
+        // The entries of the last frame, by lamp and face.
+        let mut held = Faces::default();
+        for (i, e) in self.entries.iter().enumerate().rev().filter(|(_, e)| e.seen + 1 == self.generation) {
+            held.keep(&e.key, i);
+        }
+        let lamps: Vec<(usize, Shadow, &Radiance)> =
+            self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate().map(|(k, ((_, mode), light))| (k, *mode, light)).collect();
+        // No lamp needs anything of another, so they share the work.
+        let of = world::parallel::par_map_indexed(&lamps, 16, |_, &(k, mode, light)| match mode {
+            Shadow::Map if light.color_watts[3] > 0. => self.lamp_requests(k, light, camera, casters, actors, wind, &held),
+            _ => Default::default(),
+        });
+        for &(k, mode, light) in &lamps {
+            match mode {
+                Shadow::None => self.modes[k] = 2,
+                Shadow::Map if light.color_watts[3] > 0. => self.modes[k] = 1,
+                _ => {}
             }
         }
-        out
+        self.culled += of.iter().map(|(_, culled)| culled).sum::<usize>();
+        of.into_iter().flat_map(|(requests, _)| requests).flatten().collect()
+    }
+    /// What one lamp asks for, per face, and how many of its faces the camera cannot see.
+    #[allow(clippy::too_many_arguments)]
+    fn lamp_requests(&self, k: usize, light: &Radiance, camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> ([Option<Request>; 6], usize) {
+        let mut out = [const { None }; 6];
+        let mut culled = 0;
+        let tiles = self.budget.levels();
+        let pos = Vec4::from_array(light.pos_radius);
+        let range = pos.w;
+        let origin = pos.truncate();
+        let delta = origin - camera.eye;
+        let distance = delta.length();
+        let spot = light.cone[0] > 0.;
+        let power = (1. + light.color_watts[3]).ln();
+        let coverage = (range / (distance + range * 0.25)).min(2.);
+        let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
+        // Texels a face needs to match the screen's detail near the light.
+        let pixels = camera.focal * range / distance.max(0.5 * range);
+        // From inside its range a shadow can lie right before the eye.
+        let scale = camera.focal / distance.max(range);
+        let texels = (self.budget.detail * pixels).max(1.);
+        let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
+        let rect = light.shape_kind() == SHAPE_RECT;
+        let normal = Vec3::from_slice(&light.direction[..3]);
+        let mut seen = [None; 6];
+        for face in 0..if spot { 1 } else { 6 } {
+            let (axis, half) = if spot {
+                let axis = Vec4::from_array(light.direction);
+                (axis.truncate().normalize_or_zero(), axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557))
+            } else {
+                (face_axis(face), std::f32::consts::FRAC_PI_4)
+            };
+            if axis.length_squared() < 0.5 || range <= 0.055 || (rect && !faces_front(axis, normal)) {
+                continue;
+            }
+            let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
+            if !visible(&camera.clip, origin + axis * 0.5 * range, reach) {
+                culled += 1;
+                continue;
+            }
+            seen[face as usize] = Some((axis, half));
+        }
+        if seen == [None; 6] {
+            return (out, culled);
+        }
+        let faces = |c: &Caster| {
+            let (offset, r) = (c.center - origin, c.radius + 0.001);
+            (0..if spot { 1 } else { 6 }).filter(move |&face| spot || touches_face(offset, r, face))
+        };
+        // Sums, as the casters come in no particular order.
+        let mut stamps = [0u64; 6];
+        let mut sways = [if wind { self.generation } else { 0 }; 6];
+        let mut cut = [false; 6];
+        for c in self.nearby.touching(origin, range).map(|i| &casters[i as usize]) {
+            for face in faces(c) {
+                stamps[face] = stamps[face].wrapping_add(spread(c.stamp));
+                sways[face] = sways[face].wrapping_add(spread(c.sway));
+                cut[face] |= c.cut;
+            }
+        }
+        let mut moving = [0u64; 6];
+        let mut steps = [0f32; 6];
+        for c in actors.iter().filter(|c| c.center.distance_squared(origin) <= (c.radius + 0.001 + range).powi(2)) {
+            for face in faces(c) {
+                moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
+                steps[face] = steps[face].max(c.step);
+                cut[face] |= c.cut;
+            }
+        }
+        for face in 0..6 {
+            let Some((axis, half)) = seen[face as usize] else { continue };
+            let key = Key { lamp: k, face, clip: projection(origin, axis, half, range), group: stamps[face as usize], sway: sways[face as usize] };
+            let prev = held.get(&key).map(|i| &self.entries[i]);
+            let face_direction = (camera.forward * (distance + range * 0.5) - delta).normalize_or_zero();
+            let starved = prev.is_some_and(|e| !e.valid);
+            let score = importance
+                * (1.3 + axis.dot(face_direction))
+                * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
+            out[face as usize] = Some(Request { key, origin, axis, range, half, importance: score, scale, want, actors: moving[face as usize], step: steps[face as usize], cut: cut[face as usize] });
+        }
+        (out, culled)
     }
     /// Carry state over to this frame's requests and find each a tile.
     fn allocate(&mut self, mut requests: Vec<Request>) {
         self.fit(&mut requests);
         let mut old = std::mem::take(&mut self.entries);
+        let mut held = Faces::default();
+        old.iter().enumerate().rev().for_each(|(i, e)| held.keep(&e.key, i));
         let mut next = Vec::with_capacity(requests.len());
         // Requests whose tile is too small and found no larger one free.
         let mut grow = vec![];
         for r in requests {
-            let found = old.iter().position(|e| e.key.lamp == r.key.lamp && e.key.face == r.key.face);
-            let mut e = found.map(|i| old.swap_remove(i)).unwrap_or(Entry {
+            let found = held.get(&r.key).map(|i| {
+                held.forget(&r.key);
+                let e = old.swap_remove(i);
+                if let Some(moved) = old.get(i) {
+                    held.keep(&moved.key, i);
+                }
+                e
+            });
+            let mut e = found.unwrap_or(Entry {
                 key: r.key,
                 axis: r.axis,
                 range: r.range,
@@ -1327,6 +1375,10 @@ impl Plan {
         })
     }
     /// Texels across a face of this frame's views at 1 m from the light.
+    /// Faces that no map had room for.
+    pub fn fallback(&self) -> usize {
+        self.requested - self.views
+    }
     pub fn report(&self) -> Value {
         let assigned = self.entries.iter().filter(|e| e.tile.is_some()).map(|e| {
             let t = e.tile.unwrap();
@@ -1345,7 +1397,7 @@ impl Plan {
             "capacity":VIEWS,"updateBudget":self.budget.statics,"compositionBudget":self.budget.composed,
             "requests":self.requested,"views":self.views,"cached":self.hits,"held":self.held,"updated":self.updates.len(),
             "refreshed":self.refreshed,"cutTurn":self.detail.turn,"waiting":self.waiting,
-            "composed":self.compositions.len(),"fallback":self.requested-self.views,"parked":parked,
+            "composed":self.compositions.len(),"fallback":self.fallback(),"parked":parked,
             "culled":self.culled,"evicted":self.evicted,"staticCache":self.cache,
             "freeTexels":free,"usedTexels":(self.edge as u64).pow(2)-free,
             "pluginLayers":self.legacy.iter().flatten().count(),
