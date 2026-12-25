@@ -21,6 +21,7 @@ pub struct World {
     pub tiles: Tiles,
     pub owners: Map<String, Option<String>>,
     pub initial: Cell,
+    pub(super) sequences: crate::cutscene::Programs,
     pub(super) named: Map<Cell, String>,
     /// Layers of the named cells outside the extent, by column.
     outside: Map<[i32; 2], Vec<i32>>,
@@ -120,6 +121,7 @@ impl World {
         };
         let mut world = Self {
             initial: grid.origins[&c.initial],
+            sequences: crate::cutscene::programs(&p),
             named: grid.origins.iter().map(|(k, &v)| (v, k.clone())).collect(),
             outside: Map::new(),
             layers: [0; 2],

@@ -32,7 +32,8 @@ fn live_cells(w: &World) -> usize {
             around += (-reach..=reach).filter(|&x| gap(x) + gap(y) + gap(z) <= release * release).count();
         }
     }
-    around.saturating_mul(1 + w.stream.focus.len()).min(w.stream.budget.max_live as usize)
+    let shown = if w.sequences.is_empty() { 0 } else { crate::arcade::MAX_PLACES };
+    around.saturating_mul(1 + w.stream.focus.len() + shown).min(w.stream.budget.max_live as usize)
 }
 
 /// The most copies of a stamp that can be live together.

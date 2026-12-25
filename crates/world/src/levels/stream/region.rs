@@ -200,7 +200,7 @@ impl Region {
         let stage = Arc::make_mut(stage);
         stage.walk = Ok(walk);
         // Their cameras stand in the scene of the whole world.
-        stage.sequences = crate::cutscene::programs(&w.project);
+        stage.sequences = w.sequences.clone();
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
