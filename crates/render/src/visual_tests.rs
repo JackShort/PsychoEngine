@@ -1542,7 +1542,7 @@ fn a_wide_map_draws_the_still_casters_that_reach_into_its_tiles() {
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false,
+        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false, glass: false,
     };
     let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
@@ -1580,7 +1580,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let mut make = |start, program, masked, distance, tag: u32| {
         let object = objects.len() as u32;
         objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false }
     };
     let mut batch = Batch::default();
     batch.pending.extend([

@@ -24,8 +24,8 @@ struct ClumpJoint { current:mat4x4f, old:mat4x4f }
 @group(0) @binding(21) var<storage,read_write> lines:array<vec4u>;
 @group(0) @binding(22) var<storage,read_write> clump_groups:array<u32,4>;
 @group(0) @binding(23) var<storage,read> clumps:array<Clump>;
-// Per block where its indices start, in the first run and among the late ones,
-// and what became of each clump.
+// Per block where its indices start, in the first run and among the late ones (how
+// many wait for that run, until it comes), and what became of each clump.
 @group(0) @binding(24) var<storage,read_write> verdicts:array<u32>;
 @group(0) @binding(25) var<storage,read> clump_joints:array<ClumpJoint>;
 @group(0) @binding(26) var<storage,read> clump_skins:array<vec4u>;
@@ -149,15 +149,24 @@ fn clump_box(c:Clump,e:u32,place:Placement)->Placed{
   if straight&&turned_away(c,eye){return Placed(Box(mid,reach),true,false);}
   return Placed(world_box(PatchNode(vec4f(mid-reach,0.),vec4f(mid+reach,0.),vec4u(0u),vec4u(0u)),place),true,true);
 }
-// Settle one clump of a block, and count its indices with the others.
-fn sum_block(block:u32,lane:u32,size:u32,at:u32){
-  sizes[lane]=vec2u(size,0u);
+// Settle one clump of a block, and count its indices with the others. The first
+// run counts those that it holds back as well, for the late one.
+fn sum_block(block:u32,lane:u32,size:vec2u,late:bool){
+  sizes[lane]=size;
   workgroupBarrier();
   if lane==0u{
-    var sum=0u;
-    for(var j=0u;j<64u;j++){sum+=sizes[j].x;}
-    verdicts[block*BLOCK_WORDS+at]=sum;
+    var sum=vec2u(0u);
+    for(var j=0u;j<64u;j++){sum+=sizes[j];}
+    let own=block*BLOCK_WORDS;
+    if late{verdicts[own+1u]=sum.x;}else{verdicts[own]=sum.x;verdicts[own+1u]=sum.y;}
   }
+}
+var<workgroup> waiting:u32;
+// Whether a block has anything to do, the same for all lanes. Most have not: they
+// face away or stand behind something.
+fn waits(lane:u32,start:u32,end:u32)->bool{
+  if lane==0u{waiting=end-start;}
+  return workgroupUniformLoad(&waiting)!=0u;
 }
 @compute @workgroup_size(64)
 fn cull_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
@@ -180,13 +189,14 @@ fn cull_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) 
     size=select(0u,clump_size(c),verdict==SHOWN);
   }
   verdicts[block*BLOCK_WORDS+2u+lane]=verdict;
-  sum_block(block,lane,size,0u);
+  sum_block(block,lane,vec2u(size,u32(verdict==HELD)),false);
 }
 // The held ones once more, against the depth of what this frame drew.
 @compute @workgroup_size(64)
 fn cull_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
   let block=id.x;
   let own=block*BLOCK_WORDS+2u+lane;
+  if !waits(lane,0u,verdicts[block*BLOCK_WORDS+1u]){return;}
   let e=lined_for(block,lane);
   var size=0u;
   if verdicts[own]==HELD{
@@ -201,7 +211,7 @@ fn cull_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) la
       }
     }
   }
-  sum_block(block,lane,size,1u);
+  sum_block(block,lane,vec2u(size,0u),true);
 }
 // Turn the sizes of the blocks into where each starts.
 fn scan_blocks(lane:u32,at:u32,start:u32)->u32{
@@ -296,10 +306,11 @@ fn draw_late(@builtin(global_invocation_id) id:vec3u){
   draw_range(n+e,range);
 }
 fn copy_block(block:u32,lane:u32,verdict:u32,at:u32){
+  let first=block*BLOCK_WORDS;
+  if !waits(lane,verdicts[first+at],verdicts[first+BLOCK_WORDS+at]){return;}
   let line=lines[lined_for(block,lane)];
   let start=line.w&~CLUMP_PLAIN;
   let plain=(line.w&CLUMP_PLAIN)!=0u;
-  let first=block*BLOCK_WORDS;
   let k=(block-line.x)*64u+lane;
   var size=0u;
   if k<line.z&&verdicts[first+2u+lane]==verdict{size=clump_size(clumps[line.y+k]);}

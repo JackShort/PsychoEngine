@@ -2497,7 +2497,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // The interface needs nothing of the picture, so it runs beside the models.
       let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&(tex.is_some()||late)&&self.ports.is_empty());
       let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
-      world::parallel::beside(move||world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom)),||{
+      world::parallel::beside(move||{
+          world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom))},||{
           if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
       });
       self.upload_material_values();
@@ -2522,7 +2523,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (Some(v),Some(play))if vis_active&&quality.has(quality::DECALS)=>v.local_decals(&r.world.manifest.visuals,&play.decals),
           _=>vec![],
       };
-      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local,self.cluster_error_scale);
+      r.world.prepare_cuts(&self.queue,{let t=self.targets.depth.texture.size();(t.width*t.height) as f32},camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local,self.cluster_error_scale);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
       if !matches!(f.settings[2],4|12){
@@ -3423,9 +3424,11 @@ impl Renderer{
       }
   }
   /// Copies the picture so far for the glass and the bending surfaces that draw over it.
-  fn copy_scene(e:&mut w::CommandEncoder,p:&Programs,color:&Image,scene:&Image,levels:&[(w::TextureView,BindGroup)],frosted:bool){
-      e.copy_texture_to_texture(color.texture.as_image_copy(),scene.texture.as_image_copy(),
-          w::Extent3d{width:color.width,height:color.height,depth_or_array_layers:1});
+  fn copy_scene(e:&mut w::CommandEncoder,p:&Programs,color:&Image,scene:&Image,levels:&[(w::TextureView,BindGroup)],area:opaque::Area,frosted:bool){
+      let Some([x,y,width,height])=area.texels([color.width,color.height])else{return};
+      let origin=w::Origin3d{x,y,z:0};
+      e.copy_texture_to_texture(w::TexelCopyTextureInfo{origin,..color.texture.as_image_copy()},w::TexelCopyTextureInfo{origin,..scene.texture.as_image_copy()},
+          w::Extent3d{width,height,depth_or_array_layers:1});
       // Rough glass reads a blurred scene. Each level is a small pass.
       if frosted{
           for (view,source) in levels{
@@ -3453,7 +3456,7 @@ impl Renderer{
       let passes=layers.chunks(if scene.is_some(){1}else{layers.len().max(1)});
       let last=passes.len().saturating_sub(1);
       for (k,layers) in passes.enumerate(){
-          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].frosted);}
+          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].area,layers[0].frosted);}
           let timestamp_writes=timer.as_ref().map(|t|w::RenderPassTimestampWrites{query_set:t.query_set,
               beginning_of_pass_write_index:t.beginning_of_pass_write_index.filter(|_|k==0),
               end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==last)})
@@ -3915,6 +3918,9 @@ impl Renderer{
             self.record_model_coverage(&mut pass,Share::Late,noting);
         }
         if noting&&(hide||clumped){self.record_notes(e,hide.then_some(Share::Late),true,clumped);}
+        // The notes above and the surfaces below each take about as long to encode as all other
+        // lists together. Nothing that a pass discards here is read by the other half.
+        self.reel.turn(&self.device,e);
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
         if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
@@ -3987,7 +3993,7 @@ impl Renderer{
                 self.reel.turn(&self.device,e);
                 if refract{
                     journal.add(Pass::Refraction);
-                    Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.transparent_layers().first().is_some_and(|l|l.frosted));
+                    if let Some(first)=m.transparent_layers().first(){Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,first.area,first.frosted);}
                 }
                 if through{
                 v.veiled.set(true);

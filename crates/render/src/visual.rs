@@ -1130,6 +1130,8 @@ pub(crate) struct Draw {
     pub custom_master: u32,
     /// Whether a transparent one shows a blurred copy of what lies behind it.
     pub frosted: bool,
+    /// Whether it refracts what lies behind it, from anywhere in the picture.
+    pub glass: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CustomRange {
@@ -1258,6 +1260,7 @@ struct Pending {
     object: u32,
     /// Whether it shows a blurred copy of what lies behind it.
     frosted: bool,
+    glass: bool,
     /// The forward program that shades the piece when it is opaque.
     program: Program,
     /// Whether the piece can discard fragments in the coverage prepass
@@ -1350,6 +1353,7 @@ impl Batch {
                     if last.indices.start == item.start && last.custom_master == item.custom_master {
                         last.instances.end += 1;
                         last.frosted |= item.frosted;
+                        last.glass |= item.glass;
                         continue;
                     }
                 }
@@ -1359,6 +1363,7 @@ impl Batch {
                     masked: item.masked,
                     custom_master: item.custom_master,
                     frosted: item.frosted,
+                    glass: item.glass,
                 });
             }
             self.builtin_end = self.draws.len();
@@ -1427,7 +1432,7 @@ impl Batch {
                 instances: inst_start..instances.len() as u32,
                 masked,
                 custom_master: master,
-                frosted: false,
+                frosted: false, glass: false,
             });
             if master != 0 {
                 if let Some(last) = self.custom_ranges.last_mut()
@@ -4778,7 +4783,7 @@ mod strand_tests {
             count: 3,
             distance: 0.,
             object: 0,
-            frosted: false,
+            frosted: false, glass: false,
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
             deferred: false,
@@ -4808,7 +4813,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

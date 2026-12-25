@@ -382,6 +382,37 @@ pub(crate) struct Layer {
     pub runs: Vec<(usize, std::ops::Range<u32>)>,
     /// Whether one of them is rough glass, which reads the blurred levels of the copy.
     pub frosted: bool,
+    /// What they read of the copy.
+    pub area: Area,
+}
+/// The part of the picture that a layer needs a copy of, in shares of its width and height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Area {
+    #[default]
+    Nothing,
+    Part([f32; 4]),
+    Whole,
+}
+impl Area {
+    fn join(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Nothing, a) | (a, Self::Nothing) => a,
+            (Self::Part([x, y, z, w]), Self::Part([a, b, c, d])) => Self::Part([x.min(a), y.min(b), z.max(c), w.max(d)]),
+            _ => Self::Whole,
+        };
+    }
+    /// Corner and size in texels, with a border for the filter.
+    pub fn texels(self, [w, h]: [u32; 2]) -> Option<[u32; 4]> {
+        let [x0, y0, x1, y1] = match self {
+            Self::Nothing => return None,
+            Self::Whole => return Some([0, 0, w, h]),
+            Self::Part(p) => p,
+        };
+        let at = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32) as u32;
+        let (x, y) = (at(x0, w).saturating_sub(2), at(y0, h).saturating_sub(2));
+        let (right, bottom) = ((at(x1, w) + 3).min(w), (at(y1, h) + 3).min(h));
+        (right > x && bottom > y).then(|| [x, y, right - x, bottom - y])
+    }
 }
 impl Layer {
     fn push(&mut self, k: usize, at: u32, frosted: bool) {
@@ -403,7 +434,11 @@ pub(crate) fn in_turn(draws: &[crate::visual::Draw], bends: impl Fn(u32) -> bool
             if bends && !layers.last().unwrap().runs.is_empty() {
                 layers.push(Layer::default());
             }
-            layers.last_mut().unwrap().push(k, at, draw.frosted);
+            let last = layers.last_mut().unwrap();
+            last.push(k, at, draw.frosted);
+            if bends || draw.glass {
+                last.area = Area::Whole;
+            }
         }
     }
     layers
@@ -426,11 +461,19 @@ pub(crate) fn layers(draws: &[crate::visual::Draw], reach: &[Vec4], clips: &[Mat
                 let [x, y] = cells(clip, ball, GRID);
                 y.flat_map(move |y| taken[y * GRID[0] + x.start..y * GRID[0] + x.end].iter().copied())
             }).max().unwrap_or(0) as usize;
-            let layer = if bends { highest(ball.truncate().extend(ball.w * 2.)) } else { highest(ball).saturating_sub(1) };
+            let wide = ball.truncate().extend(ball.w * 2.);
+            let layer = if bends { highest(wide) } else { highest(ball).saturating_sub(1) };
             if layer == layers.len() {
                 layers.push(Layer::default());
             }
             layers[layer].push(k, at, draw.frosted);
+            if draw.glass {
+                layers[layer].area = Area::Whole;
+            } else if bends {
+                for clip in clips {
+                    layers[layer].area.join(outline(clip, wide));
+                }
+            }
             for (clip, taken) in clips.iter().zip(&mut taken) {
                 let [x, y] = cells(clip, ball, GRID);
                 for y in y {
@@ -440,6 +483,17 @@ pub(crate) fn layers(draws: &[crate::visual::Draw], reach: &[Vec4], clips: &[Mat
         }
     }
     layers
+}
+/// Where a ball can lie in the picture.
+fn outline(clip: &Mat4, ball: Vec4) -> Area {
+    const FINE: [usize; 2] = [512, 512];
+    let [x, y] = cells(clip, ball, FINE);
+    if x.is_empty() || y.is_empty() {
+        return Area::Nothing;
+    }
+    // Rows count upwards in clip space and downwards in the picture.
+    let [w, h] = FINE.map(|n| n as f32);
+    Area::Part([x.start as f32 / w, 1. - y.end as f32 / h, x.end as f32 / w, 1. - y.start as f32 / h])
 }
 /// The cells of a grid over the picture that a ball can cover.
 fn cells(clip: &Mat4, ball: Vec4, grid: [usize; 2]) -> [std::ops::Range<usize>; 2] {
@@ -517,7 +571,7 @@ mod tests {
                 let master = if i % 5 == 0 { 2 } else { 1 };
                 match draws.last_mut() {
                     Some(d) if d.custom_master == master && d.instances.len() < 3 => d.instances.end += 1,
-                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, frosted: false }),
+                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, frosted: false, glass: false }),
                 }
             }
             let sorted = layers(&draws, &balls, &clips, |m| m == 2);
@@ -547,6 +601,24 @@ mod tests {
                     if over(balls[early], balls[late]) {
                         assert!(place(early).1 < place(late).1, "{early} {late}");
                         assert!(late % 5 != 0 || place(early).0 < place(late).0, "{early} is not in the copy for {late}");
+                    }
+                }
+            }
+            // Each copy holds what the surfaces of its layer can show, and no more than the picture.
+            let size = [2560, 1440];
+            for (i, ball) in balls.iter().enumerate().filter(|(i, _)| i % 5 == 0) {
+                let Some([x, y, w, h]) = sorted[place(i).0].area.texels(size) else { panic!("{i} bends what is not copied") };
+                assert!(x + w <= size[0] && y + h <= size[1]);
+                for clip in &clips {
+                    // Points on the ball of twice its size, as far as they are in the picture.
+                    for k in 0..200 {
+                        let (turn, up) = (k as f32 * 2.4, 1. - k as f32 / 100.);
+                        let side = (1. - up * up).max(0.).sqrt();
+                        let p = *clip * (ball.truncate() + vec3(turn.cos() * side, up, turn.sin() * side) * ball.w * 2.).extend(1.);
+                        let at = vec2(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5) * vec2(size[0] as f32, size[1] as f32);
+                        if p.w > 0. && at.cmpge(Vec2::ZERO).all() && at.x < size[0] as f32 && at.y < size[1] as f32 {
+                            assert!(at.x >= x as f32 && at.y >= y as f32 && at.x <= (x + w) as f32 && at.y <= (y + h) as f32, "{i}: {at} outside {x} {y} {w} {h}");
+                        }
                     }
                 }
             }

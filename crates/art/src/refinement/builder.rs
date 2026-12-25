@@ -432,6 +432,9 @@ fn reduce(indices: &[u32], points: &VertexDataAdapter, attributes: &[f32], locks
 const LOCK: u8 = 1;
 const PROTECT: u8 = 2;
 
+/// Triangles of a whole level below which a coarser one is not worth its place.
+const FEW: usize = 64;
+
 struct Builder<'a, V> {
     vertices: &'a [V],
     /// Some vertex carries skin weights: lock dominant joint changes.
@@ -845,15 +848,19 @@ impl<V: Vertex> Builder<'_, V> {
     /// level holds far fewer triangles than the patches together. Each is
     /// simplified from the source, not from the level before, so its error
     /// is its own. Each may lose half as much again as the last, from half of
-    /// the source down to a third of the conventional coarse level. One try
+    /// the source down to a few triangles, or until a tenth of its size is lost:
+    /// a house of thirty pixels takes no more than what thirty pixels show, and
+    /// a scene may hold thousands of them. One try
     /// does not depend on another, so several run at once where there are
     /// `threads` for them.
     fn apex(&self, source: &[u32], coarse: usize, threads: usize) -> Vec<(Vec<u32>, f32)> {
-        let goal = (coarse / 3).max(4) * 3;
+        let goal = (coarse / 3).clamp(4, FEW) * 3;
+        // Past a tenth of its size nobody can tell what the model is.
+        let most = self.limit * 12.;
         // A cutout's covered area is held against the source.
         let covered = self.cutout.then(|| self.covered(source));
         let mut levels: Vec<(Vec<u32>, f32)> = vec![];
-        let limits = std::iter::successors(Some(self.limit * 0.0625), |l| Some(l * 1.5)).take(24).collect::<Vec<_>>();
+        let limits = std::iter::successors(Some(self.limit * 0.0625), |l| Some(l * 1.5)).take_while(|l| *l <= most * 1.5).collect::<Vec<_>>();
         let tries = limits.chunks(threads.max(1)).flat_map(|some| {
             crate::work::spread(some, |_| 0, |&limit| {
                 let (kept, lost) = self.islands.drop(source, limit, |_| !self.cutout);
@@ -881,8 +888,6 @@ impl<V: Vertex> Builder<'_, V> {
         }
         // Of too many, those go that serve the fewest views: with little less
         // to draw than the one before, or little more error in the one after.
-        // Past a tenth of its size nobody can tell what the model is.
-        let most = self.limit * 12.;
         while levels.len() > MAX_APEX {
             let worth = |k: usize| {
                 let error = |k: usize| f64::from(levels[k].1.min(most).max(self.limit * 1e-3)).ln();

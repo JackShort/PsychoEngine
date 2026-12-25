@@ -129,8 +129,9 @@ In a town under fire some wall falls or some wreck comes to rest in nearly every
 - The tiles around casters that came, went or changed are cleared and drawn again at the next turn, from the casters that reach into them. When that is more than half of all tiles, the whole cascade is drawn.
 - Another level of detail hardly shows in a texel this wide. Tiles that differ in nothing else wait, and each turn draws at most 256 of them.
 - The live map gets its static depth back only where movers stood in the frame before and where tiles changed. Beyond a quarter of the map it is copied whole.
+- When the view moves on, the kept depth is shifted by whole texels and by the change of its depth range, as long as at least half of it stays in view. Only the tiles that came into view are drawn.
 
-A new view, a new page and the copies of static depth that do not fit the [shadow pool](graphics-memory.md) still take a whole cascade. `shading.sunShadows.actions` names a turn that drew some tiles `patchStatic`, and `refresh.staticCache.patches` counts them. The near, far and detail cascades draw their static depth whole.
+Another direction or width of the light, a new page, a view that jumps by more than half the map and a copy of static depth that does not fit the [shadow pool](graphics-memory.md) still take a whole cascade. `shading.sunShadows.actions` names a turn that drew some tiles `patchStatic`, and `refresh.staticCache.patches` counts them. The near, far and detail cascades draw their static depth whole.
 
 A cascade is left out while the next wider one is already finer than the picture shows it, which is the case for the near ones in a view from high up. Its `reasons` then say `finerThanPicture`.
 
@@ -160,7 +161,7 @@ A yard of 420 finely modelled pylons, 200 fences, 160 swaying trees and two walk
 | Standard, 2560 × 1440 | 0.27 | 0.10 | 3.88 | 1.03 |
 | Compact, 1280 × 720 | 0.15 | 0.07 | 1.19 | 0.35 |
 
-The frame in which a cascade takes a new view still pays for the whole cascade. The copies of static depth that this needs come out of the [shadow pool](graphics-memory.md) and are the first to go when it is full. A creeping sun now uses as many as a still one: up to 48 MiB more than before in the standard profile and 12 MiB more in the compact one. Without a copy a cascade is drawn whole whenever something in it moves.
+The frame in which the near, far or detail cascade takes a new view still pays for the whole cascade. A wider one [moves its depth along](#what-changes-in-a-wide-map) if only the focus has moved. The copies of static depth that this needs come out of the [shadow pool](graphics-memory.md) and are the first to go when it is full. A creeping sun now uses as many as a still one: up to 48 MiB more than before in the standard profile and 12 MiB more in the compact one. Without a copy a cascade is drawn whole whenever something in it moves.
 
 Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
 

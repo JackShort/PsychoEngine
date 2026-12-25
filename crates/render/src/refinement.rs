@@ -338,6 +338,16 @@ impl Need{
         narrower
     }
 }
+/// Triangles in sight per pixel of the picture past which more of them only cost time.
+const DENSE:f32=2.;
+/// How far a crowded picture widens the pixel limit. Beyond it the shapes begin to show.
+const DENSE_MOST:f32=2.;
+/// What `Valve::follow` takes for its output when so many triangles stand in each pixel.
+fn crowded(density:f32,scale:f32)->f32{
+    let share=density/DENSE;
+    // One more step would go too far, and a scale that something else set is not held.
+    if scale>DENSE_MOST{0.}else if scale*1.25>DENSE_MOST{share.min(1.)}else{share}
+}
 /// A factor on the pixel limit that follows what a cut asks for.
 struct Valve{
     scale:f32,
@@ -437,6 +447,8 @@ pub(crate) struct Cuts{
     /// Multiplies the profile pixel limit while the cut wants more than the
     /// shared output holds. Read back, so it lags the frame by a few.
     valve:Valve,
+    /// See `Cuts::sight`.
+    sight:f32,
     /// What the views need of the page pool, as a share of its budget: the
     /// camera's cut alone, then with the pages of the sun's casters.
     pub crowd:[f32;2],
@@ -621,7 +633,7 @@ impl Cuts{
         let skinned_gpu=SkinnedGpu::new(device,groups,&used,jobs,start);
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0)[..g.nodes.len()].to_vec(),joints(g)))).collect();
         let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,blocks,placements,addresses,floors,grants,sw_queue,
-            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
+            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),sight:0.,crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),sieve:walk::Sieve::new(device,kept_levels.room),kept:kept_levels,clumps,#[cfg(test)]slow:false,frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
@@ -769,7 +781,8 @@ impl Cuts{
         let demand=if self.cap>=self.sizing.whole{0.}else{s.latest[ASKED] as f32};
         let share=demand/(self.cap as f32).max(1.);
         let clumps=self.clumps.as_ref().filter(|c|c.room>0&&!c.whole()).map_or(0.,|c|s.latest[CLUMPED] as f32/c.first() as f32);
-        self.valve.follow(share.max(clumps),self.crowd[0],s.frame,self.frame);
+        let dense=self.clumps.as_ref().filter(|c|c.room>0&&self.sight>0.).map_or(0.,|_|crowded(s.latest[CLUMPED] as f32/3./self.sight,self.valve.scale));
+        self.valve.follow(share.max(clumps).max(dense),self.crowd[0],s.frame,self.frame);
         // The casters give way first. What they still hold at their own limit
         // is what the camera needs as well.
         if let Some(c)=self.casters.as_mut().filter(|c|s.cast>=c.valve.adjusted){
@@ -777,6 +790,8 @@ impl Cuts{
             c.valve.follow(share,self.crowd[1],s.frame,self.frame);
         }
     }
+    /// The pixels of the picture that the camera's cut is for, before `prepare`.
+    pub fn sight(&mut self,pixels:f32){self.sight=pixels;}
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool,error_scale:f32){
         let begin=crate::timestamp();
         self.frame+=1;
@@ -1284,6 +1299,22 @@ mod tests{
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
     #[test]
+    fn a_picture_full_of_triangles_draws_coarser_but_only_so_far(){
+        let mut valve=Valve::default();
+        // The city from afar: twice the error takes a fifth of the triangles.
+        let density=|scale:f32|5.*scale.powf(-0.3);
+        for frame in 1..200{valve.follow(crowded(density(valve.scale),valve.scale),0.,frame,frame)}
+        assert!(valve.scale>1.5&&valve.scale<=DENSE_MOST,"{}",valve.scale);
+        let held=valve.scale;
+        // As little as this could be drawn finer, and is once there is less to see.
+        for frame in 200..220{valve.follow(crowded(1.6,valve.scale),0.,frame,frame)}
+        assert_eq!(valve.scale,held);
+        for frame in 220..300{valve.follow(crowded(0.5,valve.scale),0.,frame,frame)}
+        assert_eq!(valve.scale,1.);
+        // A full pool may go further, and this does not hold it there.
+        assert_eq!(crowded(5.,2.4),0.);
+    }
+    #[test]
     fn the_error_scale_widens_for_a_full_pool_and_does_not_swing(){
         let need=|output,pool,settled,refused|Need{output,pool,settled,refused};
         // A full output acts on every reading, a full pool once old marks end.
@@ -1314,7 +1345,9 @@ impl crate::stream::Resources{
             self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices,Some(&model.joints)))))
     }
     /// `local` are the tags of actors that `Visuals::local_decals` found.
-    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32],error_scale:f32){
+    /// `sight` is how many pixels the picture has.
+    pub(crate) fn prepare_cuts(&mut self,q:&Queue,sight:f32,pixels:f32,vis_enabled:bool,local:&[u32],error_scale:f32){
+        if let Some(c)=self.visuals.as_mut().and_then(|v|v.cuts.as_mut()){c.sight(sight);}
         self.instances.prepare_cut(q,pixels,error_scale);
         if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled,local,error_scale);}
         self.release();

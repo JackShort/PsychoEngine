@@ -266,6 +266,10 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. Covering it while the game loads does not stop the loading: shaders still compile and the menu's materials still upload, and the menu waits. On macOS this also holds for a window that opens behind another one, and only a hidden game that has finished loading may enter App Nap. |
 | Screen and sleep | Windows and macOS do not count a controller as somebody at the computer. The player does it for them, for a game in the foreground: every 30 seconds while a controller is used, during a replay, and during play until nothing was touched for 30 minutes, so that a film inside a game is not cut off. No screen saver starts then either. When the computer goes to sleep the game pauses, and it goes on from the same tick. |
 
+### A game that needs all the time
+
+The ticks that a picture owes are worked out on other threads while the picture before them is drawn. A game whose ticks take longer than they last would owe more of them with each picture, and every picture would come later still. So a picture may begin at most as many ticks as fit into 34 ms, or into the time that everything else in the last picture took if that is longer, and never fewer than two. Beyond that the game runs slower than the clock and the pictures keep coming. `inspect` shows what the ticks take under `metrics.frameTime`.
+
 ## Sound
 
 The player mixes at the output device's rate in Rust and hands the device interleaved samples. It follows the page's mixer: five buses (music, ambient, effects, dialogue, interface), music ducking under dialogue, room sends, zone reverb from the build's impulse response, a master gain and a limiter. Cue files are the build's PCM WAV files. Sound graphs and continuous streams come from the same `SoundBank` the page uses, rendered at 48 kHz and resampled when the device runs at another rate. The mix itself, spatialization and what the simulation asks to hear are unchanged.
@@ -435,6 +439,8 @@ Press **F11** or **Alt+Enter** to toggle between a window and fullscreen. The sh
 | `windowed` | A resizable window with a title bar. Returning to it restores the previous size and position on the same display. |
 | `borderless` | Windowed fullscreen covers the display on the current desktop. |
 | `fullscreen` | A native fullscreen Space on Mac. Windows and X11 use an exclusive mode matching the current desktop resolution and refresh rate when available. |
+
+On a Mac a display setting such as "More Space" counts more pixels than the panel has, and macOS shrinks every picture to it. A 16-inch MacBook Pro then reports 4112 × 2658 for a panel of 3456 × 2234. In both full-screen modes the player draws the panel's own pixels, which is sharper and nearly a third less work. A window keeps the pixels that macOS counts.
 
 Where the host only supports composited fullscreen, including Wayland, the shortcut uses borderless. The player saves the last successful change for the game under `game.renderer.windowMode`. Until a player has changed it, the mode is the one [the project asks for](portable-ui.md#window-modes), or windowed. Use `--window-mode windowed` to recover from an unsuitable preference. A `--script` run ignores the saved mode and leaves it alone unless given its own `--data` directory.
 
