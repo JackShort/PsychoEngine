@@ -269,14 +269,50 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
                 "focusMix": {"keys":[{"frame":24,"value":0},{"frame":48,"value":1}]},
                 "grade.contrast": {"keys":[{"frame":24,"value":1},{"frame":48,"value":1.5}]}
             }
+        }, {
+            // So do what keeps things in the picture, the horizon and the mix.
+            "id": "both",
+            "range": [48, 72],
+            "startTick": 0,
+            "speed": 0,
+            "muteEvents": true,
+            "follow": "crown",
+            "framing": {"subjects": ["block", "crown"], "safe": [0.1, 0.1, 0.9, 0.8], "lensMm": [20, 60], "maxOffset": [2, 1, 4]},
+            "stabilization": {"version": 1, "mode": "worldUp", "up": [0.2, 1, 0]},
+            "tracks": {
+                "eye": {"keys":[{"frame":48,"value":[1,2,5]},{"frame":72,"value":[-3,1,2]}]},
+                "target": [3, 0.5, -4],
+                "focalMm": 60,
+                "roll": 0.2,
+                "gain.music": {"keys":[{"frame":48,"value":1},{"frame":72,"value":0.2}]},
+                "gain.master": 0.5
+            }
+        }, {
+            "id": "over",
+            "range": [72, 96],
+            "startTick": 0,
+            "speed": 0,
+            "muteEvents": true,
+            "framing": {"subjects": ["block", "crown"], "locks": ["lens"]},
+            "stabilization": {"version": 1, "mode": "transport"},
+            "tracks": {
+                "eye": {"keys":[{"frame":72,"value":[3,9,0]},{"frame":84,"value":[3.01,9.5,-4]},{"frame":96,"value":[5,9,-9]}]},
+                "target": [3, 0.5, -4],
+                "focalMm": 40
+            }
         }],
-        "bindings": {"face": {"entity": "hat", "offset": [0.1, 1.2, 0.3]}}
+        "bindings": {
+            "face": {"entity": "hat", "offset": [0.1, 1.2, 0.3]},
+            "crown": {"entity": "hat", "socket": "top", "offset": [0, 0.1, 0], "size": [0.6, 0.5, 0.4]},
+            "block": {"entity": "post", "socket": "center"}
+        }
     });
     for (id, parent, t) in [
         ("post", None, json!({"translation":[3,0,-4],"rotation":[0,0.6,0,0.8]})),
         ("hat", Some("post"), json!({"translation":[0.2,0.5,-2],"rotation":[0.6,0,0,0.8],"scale":[1.5,1.5,1.5]})),
     ] {
-        let e = json!({"id":id,"name":id,"parent":parent,"components":{"Transform":t}});
+        let v = json!({"kind":"box","size":[0.5,1.5,0.7],"translation":[0,0.8,0],"color":"#ffffff"});
+        let e = json!({"id":id,"name":id,"parent":parent,"components":{"Transform":t,"Visual":v}});
         p.scene.entities.push(serde_json::from_value(e).unwrap());
     }
     let seq: timeline::Sequence = serde_json::from_value(raw.clone()).unwrap();
@@ -331,6 +367,44 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
         let focus = f64::from(game.optics.unwrap().focus_meters);
         assert!((film["focusMeters"].as_f64().unwrap() - focus).abs() < 2e-3 * focus, "{focus} at {frame}: {}", film["focusMeters"]);
     }
+    let own = rt_player.evaluate(&p, &run, 0.).unwrap().camera;
+    let mut trail = None;
+    let (mut moved, mut wider) = (false, false);
+    for frame in 48..96 {
+        let film = &director.describe(frame).unwrap()["views"][0]["camera"];
+        // A tick for each frame, as the horizon goes on from the one before.
+        trail = program.trail(f64::from(frame), trail.as_ref(), 2.5, &own, &see);
+        let lens = program.lens(f64::from(frame), &own, &world::sequence::aim::Sight { trail: trail.as_ref(), ..see });
+        let near = |key: &Value, at: [f32; 3], what: &str| {
+            for i in 0..3 {
+                let wanted = key[i].as_f64().unwrap();
+                assert!((wanted - f64::from(at[i])).abs() < 1e-4, "{what} {at:?} at {frame}, a film has {key}");
+            }
+        };
+        near(&film["eye"], lens.eye, "eye");
+        near(&film["target"], lens.target, "target");
+        assert!((film["fov"].as_f64().unwrap() - f64::from(lens.fov)).abs() < 1e-3, "frame {frame}: {} and {}", film["fov"], lens.fov);
+        let [eye, target] = [lens.eye, lens.target].map(glam::Vec3::from_array);
+        let ahead = (target - eye).normalize();
+        let side = ahead.cross(lens.upright()).normalize();
+        let up = side.cross(ahead) * lens.roll.cos() - side * lens.roll.sin();
+        near(&film["stabilization"]["up"], up.to_array(), "up");
+        moved |= film["framing"]["offsetMeters"][2].as_f64().unwrap() > 0.1;
+        wider |= film["framing"]["focalMm"] != film["framing"]["authoredFocalMm"];
+        if frame < 72 {
+            let g = lens.gains.unwrap();
+            assert!((film["gains"]["music"].as_f64().unwrap() - f64::from(g.music)).abs() < 1e-6 && g.master == 0.5 && g.ui == 1.);
+        } else {
+            assert!(lens.gains.is_none());
+        }
+        // The page knows no frames before, so it can only take over what doesn't need them.
+        if frame < 72 {
+            let page = rt_player.evaluate(&p, &run, f64::from(frame)).unwrap().camera;
+            near(&film["eye"], page.eye, "eye of the page");
+            near(&json!(lens.up), page.up.unwrap(), "up of the page");
+        }
+    }
+    assert!(moved && wider);
 }
 #[test]
 fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {

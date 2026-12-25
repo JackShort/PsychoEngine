@@ -29,6 +29,8 @@ mod traced;
 mod rest;
 #[path = "visual_boxes.rs"]
 pub(crate) mod boxes;
+#[path = "visual_fill.rs"]
+mod fill;
 #[path = "visual_paint.rs"]
 mod paint;
 #[path = "visual_ready.rs"]
@@ -320,6 +322,9 @@ struct Volume {
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
     coverage: f32,
+    /// How the surfaces of a piece with holes in its texture fill it as one box, and each of its
+    /// `boxes`.
+    fills: Option<(fill::Fill, Vec<fill::Fill>)>,
     /// Mean linear vertex colour over the surface of the coarse level, which
     /// tints the box proxies as it tints the traced triangles.
     paint: Vec3,
@@ -391,6 +396,7 @@ impl Volume {
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
+            fills: None,
             paint: Vec3::ONE,
             has_low_alpha: false,
             glass: None,
@@ -403,6 +409,7 @@ impl Volume {
             ..Self::bare(p)
         };
         volume.measure_paint(p, stream);
+        volume.measure_fill(p, stream);
         volume.measure_glass(p, stream);
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
@@ -416,6 +423,29 @@ impl Volume {
     }
     fn measure_paint(&mut self, p: &Piece, stream: &Stream) {
         self.paint = mean_paint(&stream.vertices, &stream.indices[p.first as usize..][..p.count as usize]);
+    }
+    fn measure_fill(&mut self, p: &Piece, stream: &Stream) {
+        if p.material.cutoff <= 0. || p.skin.is_some() || p.material.vertex_layers.is_some() {
+            return;
+        }
+        let triangles = || {
+            let corner = |&i: &u32| Vec3::from_array(stream.vertices[i as usize].pos);
+            stream.indices[p.first as usize..][..p.count as usize].chunks_exact(3).map(move |t| [corner(&t[0]), corner(&t[1]), corner(&t[2])])
+        };
+        let boxes: Vec<_> = p.boxes.iter().map(|&[lo, hi]| Bounds { lo: Vec3::from_array(lo), hi: Vec3::from_array(hi) }).collect();
+        self.fills = Some((fill::Fill::measure(&[self.rest], triangles())[0], fill::Fill::measure(&boxes, triangles())));
+    }
+    /// How much a piece fills of what bounds it in the world, or of what bounds one of its `boxes`,
+    /// with `opaque` of its texture there.
+    fn filled(&self, part: Option<usize>, b: Bounds, matrix: Mat4, opaque: f32) -> f32 {
+        let Some((whole, parts)) = &self.fills else { return self.coverage * opaque };
+        let fill = part.map_or(Some(whole), |i| parts.get(i)).copied().unwrap_or(fill::Fill::WALL);
+        // A box that is turned has a larger one around it, and some rays that meet this miss it.
+        let surface = |d: Vec3| d.x * d.y + d.y * d.z + d.z * d.x;
+        let scale = Vec3::new(matrix.x_axis.truncate().length(), matrix.y_axis.truncate().length(), matrix.z_axis.truncate().length());
+        let around = b.transform(matrix);
+        let share = surface((b.hi - b.lo) * scale) / surface(around.hi - around.lo).max(1e-12);
+        fill.at(opaque) * share.min(1.)
     }
     fn measure_glass(&mut self, p: &Piece, stream: &Stream) {
         if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
@@ -1631,6 +1661,8 @@ struct Planner {
     /// The looks of clustered placements that material programs shade.
     custom_cuts:Vec<CustomRange>,
     coverage: Vec<f32>,
+    /// Which textures show leaves.
+    leaves: Vec<bool>,
     cells: cells::Cells,
     pages: pages::Pages,
     /// Where the frame of a streamed world stands, in metres.
@@ -1893,6 +1925,7 @@ impl Planner {
             volume.ok_or("missing clustered model")?.include_bones(g.bones.iter().take(g.roots as usize).flatten());
         }
         let mut coverage = vec![1.; material::MAX_LAYERS];
+        let mut leaves = vec![false; material::MAX_LAYERS];
         let mut relief = vec![None; material::MAX_LAYERS];
         let mut second_layer = vec![None; material::MAX_LAYERS];
         let mut lightmapped = vec![false; material::MAX_LAYERS];
@@ -1901,6 +1934,9 @@ impl Planner {
                 && let Some(dst) = lightmapped.get_mut(layer.slot as usize)
             {
                 *dst = true;
+            }
+            if let Some(leaves) = leaves.get_mut(layer.slot as usize) {
+                *leaves = layer.flags & material::LEAVES != 0;
             }
             if let Some(r) = layer.relief {
                 if !manifest.materials.iter().any(|m| m.slot == r) {
@@ -1983,6 +2019,7 @@ impl Planner {
             jobs,
             custom_cuts: vec![],
             coverage,
+            leaves,
             cells,
             pages: pages::Pages::new(catalog)?,
             frame: None,
@@ -2269,6 +2306,7 @@ impl Planner {
             surfaces: &self.surface_slots,
             screens: &self.rtt_slots,
             coverage: &self.coverage,
+            leaves: &self.leaves,
             relief: &self.relief,
             second: &self.second_layer,
             lightmapped: &self.lightmapped,
@@ -2646,7 +2684,7 @@ impl Planner {
                     let stands = part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015;
                     let mut held = stands && moved.is_some() && piece.skin.is_some();
                     if stands && !held {
-                        let &paint::Paint { power, albedo, sheer, .. } = paint;
+                        let &paint::Paint { power, albedo, sheer, leafy, .. } = paint;
                         let volume = &gpu.volume[i];
                         let proxies = if piece.skin.is_some() {
                             volume.occluders.len()
@@ -2680,8 +2718,7 @@ impl Planner {
                         let stand = rigid.then(|| planes::Stand::new(matrix));
                         // `local` has its own axes. A box that is `loose` around a
                         // sheet too small or too round for them is open inside.
-                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>, ground: bool| {
-                            let coverage = fill * coverage;
+                        let leaf = |b: Bounds, coverage: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>, ground: bool| {
                             if coverage <= 0. {
                                 return None;
                             }
@@ -2702,6 +2739,9 @@ impl Planner {
                             }
                             if covered {
                                 proxy.max[3] = -1. - proxy.max[3];
+                            }
+                            if leafy {
+                                proxy = proxy.leaves();
                             }
                             if piece.skin.is_some() {
                                 proxy = proxy.envelope(root.tag);
@@ -2725,16 +2765,16 @@ impl Planner {
                             let joints = &placed[part.pose.starts[skin]..];
                             let mut all = Vec::with_capacity(proxies);
                             all.extend(volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
-                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None, false)
+                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill * coverage, None, None, false)
                             }));
                             all
                         } else {
-                            piece.boxes.iter().zip(piece.solids()).filter_map(|(&[lo, hi], solid)| {
+                            piece.boxes.iter().zip(piece.solids()).enumerate().filter_map(|(k, (&[lo, hi], solid))| {
                                 let all=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
                                 let [a,b]=solid.bounds;
                                 let own=solid.slant.filter(|_|rigid).map(|s|planes::Stand::leaning(matrix*s));
                                 let stand=own.as_ref().or(stand.as_ref()).map(|s|(Bounds {lo:a,hi:b},s));
-                                leaf(all.displaced(offset).transform(matrix),1.,stand,None,solid.ground)
+                                leaf(all.displaced(offset).transform(matrix),volume.filled(Some(k),all,matrix,coverage),stand,None,solid.ground)
                             }).collect()
                         };
                         let whole = if let Some(sheet) = sheet {
@@ -2743,9 +2783,9 @@ impl Planner {
                             let world = local.transform(axes);
                             let d = (world.hi - world.lo).max(Vec3::splat(0.03));
                             let fill = sheet.area * sheet.turn.z_axis.abs().element_sum() / (d.x * d.y + d.y * d.z + d.z * d.x);
-                            leaf(world, 1., Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)), false)
+                            leaf(world, coverage, Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)), false)
                         } else {
-                            leaf(solid, volume.coverage, stand.as_ref().map(|s| (volume.rest, s)), None, false)
+                            leaf(solid, volume.filled(None, volume.rest, matrix, coverage), stand.as_ref().map(|s| (volume.rest, s)), None, false)
                         };
                         if !sheer {
                             leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
@@ -3501,7 +3541,7 @@ impl Visuals {
             let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, most);
             let mut r = crate::residency::Residency::new(budget, BLOCK, &clustered);
             r.coarse = manifest.visuals.hierarchy.iter().flat_map(|g| g.coarse_pages()).collect();
-            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, r.0 as usize * BLOCK + r.1 as usize * 4)).collect();
+            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, [r.0, r.1])).collect();
             r
         });
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
@@ -3641,13 +3681,16 @@ impl Visuals {
             let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
             // The clock that `need` reads, where the page is as good as wanted.
             let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
+            let spare=self.spare(id);
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.blocks()>pool_v as usize||words>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
-            let Some(room)=residency.admit(id,stream.blocks()as u32,words as u32,frame,&demand)else{
+            let size=[stream.blocks()as u32,words as u32];
+            let room=if spare{residency.admit_spare(id,size[0],size[1],frame)}else{residency.admit(id,size[0],size[1],frame,&demand)};
+            let Some(room)=room else{
                 // Every resident page is still in use. Keep the parent and
                 // let the client ask again once the cut lets one go.
                 self.released.push(id);
@@ -4340,11 +4383,14 @@ impl Visuals {
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported,error_scale)
         }
     }
-    /// Bytes that missing hierarchy pages may take now, how many of them are
-    /// free as it is, and the size of each such page. Other pages always have
-    /// room.
-    pub fn vacancy(&self)->([usize;2],Option<&BTreeMap<u32,usize>>){
-        self.residency.as_ref().map_or(([usize::MAX;2],None),|r|([r.vacancy(&self.need()),r.free()],Some(&r.sizes)))
+    /// The pool, and the room that missing hierarchy pages may take in it now:
+    /// all of it, and what is free as it is.
+    pub fn vacancy(&self)->Option<(&crate::residency::Residency,[crate::residency::Room;2])>{
+        self.residency.as_ref().map(|r|(r,[r.vacancy(&self.need()),r.free()]))
+    }
+    /// Whether a page is known to be only handy, and nothing that a view waits for.
+    fn spare(&self,page:u32)->bool{
+        self.cuts.as_ref().is_some_and(|c|c.handy(page,self.planner.ahead.pages.contains(&page)))
     }
     /// The models whose detail is on its way, and how many pages of each.
     fn waiting(&self,cuts:&Cuts)->Value{

@@ -161,6 +161,27 @@ pub struct Admission{
     pub moves:Vec<Move>,
 }
 
+/// Room for pages. Each takes some of both halves of the pool, and some bytes
+/// of the budget. Whichever runs out first decides: pages of models with small
+/// triangles fill one half while the other still has room to spare.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Room{
+    pub bytes:usize,
+    pub vertices:usize,
+    pub indices:usize,
+    stride:usize,
+}
+impl Room{
+    pub fn holds(&self,[v,i]:[u32;2])->bool{
+        v as usize<=self.vertices&&i as usize<=self.indices&&v as usize*self.stride+i as usize*4<=self.bytes
+    }
+    pub fn take(&mut self,[v,i]:[u32;2]){
+        self.vertices=self.vertices.saturating_sub(v as usize);
+        self.indices=self.indices.saturating_sub(i as usize);
+        self.bytes=self.bytes.saturating_sub(v as usize*self.stride+i as usize*4);
+    }
+}
+
 pub struct Residency{
     vertices:Pool,
     indices:Pool,
@@ -183,8 +204,9 @@ pub struct Residency{
     /// Vertices and indices of all hierarchy pages, and of the largest.
     total:[u64;2],
     largest:[u64;2],
-    /// Bytes of each hierarchy page, for the ones that are not resident.
-    pub sizes:BTreeMap<u32,usize>,
+    /// Vertices and indices of each hierarchy page, for the ones that are not
+    /// resident.
+    pub sizes:BTreeMap<u32,[u32;2]>,
     /// Pages of roots and whole levels. They cover for all others, so they go
     /// last.
     pub coarse:BTreeSet<u32>,
@@ -312,13 +334,18 @@ impl Residency{
     #[cfg(any(test,not(target_arch="wasm32")))]
     pub fn ends(&self)->[u32;2]{[self.vertices.end(),self.indices.end()]}
     /// What the views need as a share of the budget: the pages they use now
-    /// and the `missing` ones they ask for next. Zero under a diagnostic's
-    /// ceiling, which tests how a too small pool behaves.
+    /// and the `missing` ones they ask for next. The fuller half of the pool
+    /// counts if that is a larger share. Zero under a diagnostic's ceiling,
+    /// which tests how a too small pool behaves.
     pub fn crowd(&self,demand:&Demand,missing:impl Iterator<Item=u32>)->f32{
         if self.limit!=self.budget{return 0.}
-        let held=self.entries.iter().filter(|(p,_)|demand.last(**p)+HOLD>demand.seen).map(|(_,e)|e.bytes).sum::<usize>();
-        let asked=missing.filter(|p|!self.entries.contains_key(p)).filter_map(|p|self.sizes.get(&p)).sum::<usize>();
-        (held+asked) as f32/self.budget.max(1) as f32
+        let held=self.entries.iter().filter(|(p,_)|demand.last(**p)+HOLD>demand.seen).map(|(_,e)|[e.vertex[1],e.index[1]]);
+        let asked=missing.filter(|p|!self.entries.contains_key(p)).filter_map(|p|self.sizes.get(&p).copied());
+        let [v,i]=held.chain(asked).fold([0usize;2],|a,s|[a[0]+s[0] as usize,a[1]+s[1] as usize]);
+        // While the pool follows a new budget, what it is going to hold counts.
+        let [most_v,most_i]=if self.resizing{self.capacity(self.budget)}else{[self.vertices.capacity(),self.indices.capacity()]};
+        let share=|n:usize,most:usize|n as f32/most.max(1) as f32;
+        share(v*self.stride+i*4,self.budget).max(share(v,most_v as usize)).max(share(i,most_i as usize))
     }
     pub fn pool(&self)->(u32,u32){(self.vertices.capacity(),self.indices.capacity())}
     pub fn pool_bytes(&self)->usize{self.vertices.capacity() as usize*self.stride+self.indices.capacity() as usize*4}
@@ -334,7 +361,7 @@ impl Residency{
         self.limit
     }
     #[cfg(test)]
-    fn fits(&self,v:u32,i:u32,demand:&Demand)->bool{self.bytes(v,i)<=self.vacancy(demand)}
+    fn fits(&self,v:u32,i:u32,demand:&Demand)->bool{self.vacancy(demand).holds([v,i])}
     fn bytes(&self,v:u32,i:u32)->usize{v as usize*self.stride+i as usize*4}
     fn evictable(&self,page:u32,entry:&Entry,demand:&Demand)->bool{
         demand.seen>=entry.installed+HOLD&&demand.last(page)+HOLD<=demand.seen
@@ -357,14 +384,29 @@ impl Residency{
             self.evicted.insert(page);
         }
     }
-    /// Bytes of pages that could be installed now, counting the space eviction
-    /// may free. Fragmentation can still defer one.
-    pub fn vacancy(&self,demand:&Demand)->usize{
-        let spare=self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand)).map(|(_,e)|e.bytes).sum::<usize>();
-        self.limit.saturating_add(spare).saturating_sub(self.used)
+    /// Room for pages that could be installed now, counting the space eviction
+    /// may free.
+    pub fn vacancy(&self,demand:&Demand)->Room{
+        let mut room=self.free();
+        let mut spare=0;
+        for (_,e) in self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand)){
+            spare+=e.bytes;
+            room.vertices+=e.vertex[1] as usize;
+            room.indices+=e.index[1] as usize;
+        }
+        room.bytes=self.limit.saturating_add(spare).saturating_sub(self.used);
+        room
     }
-    /// Bytes that nothing holds.
-    pub fn free(&self)->usize{self.limit.saturating_sub(self.used)}
+    /// Room that nothing holds.
+    pub fn free(&self)->Room{
+        let left=|p:&Pool|(p.capacity()-p.used_total()) as usize;
+        Room{bytes:self.limit.saturating_sub(self.used),vertices:left(&self.vertices),indices:left(&self.indices),stride:self.stride}
+    }
+    /// Whether free runs hold this page after no more than a few others slid.
+    pub fn open(&self,[v,i]:[u32;2])->bool{
+        let near=|p:&Pool,n:u32|p.opening(n).is_some_and(|o|o.cost<=n.saturating_mul(SPREAD));
+        near(&self.vertices,v)&&near(&self.indices,i)
+    }
     fn place(&mut self,v:u32,i:u32)->Option<(u32,u32)>{
         let a=self.vertices.alloc(v)?;
         let Some(b)=self.indices.alloc(i)else{self.vertices.release(a,v);return None};
@@ -374,6 +416,17 @@ impl Residency{
     /// GPU has not used for `HOLD` frames. Returns `None`, with nothing
     /// evicted, when the page cannot fit without removing a needed page.
     pub fn admit(&mut self,page:u32,v:u32,i:u32,frame:u64,demand:&Demand)->Option<Admission>{
+        self.settle(page,v,i,frame,Some(demand))
+    }
+    /// The same for a page that no view needs and that is only handy to have.
+    /// It takes room that is free and never that of another page. Two such
+    /// pages would otherwise push each other out for as long as both are asked
+    /// for.
+    pub fn admit_spare(&mut self,page:u32,v:u32,i:u32,frame:u64)->Option<Admission>{
+        if !self.free().holds([v,i])||!self.open([v,i]){self.deferred+=1;return None}
+        self.settle(page,v,i,frame,None)
+    }
+    fn settle(&mut self,page:u32,v:u32,i:u32,frame:u64,demand:Option<&Demand>)->Option<Admission>{
         if self.entries.contains_key(&page){return None}
         let bytes=self.bytes(v,i);
         // Plan the evictions on a copy first. A refusal must leave every
@@ -387,7 +440,7 @@ impl Residency{
             // together opens a run. Where many would have to slide, more
             // pages that no view needs leave instead, up to a point.
             if let Some((a,b))=&room&&a.cost<=v.saturating_mul(SPREAD)&&b.cost<=i.saturating_mul(SPREAD){break a.cost>0||b.cost>0}
-            let spare=order.get_or_insert_with(||self.candidates(demand)).get(take);
+            let spare=order.get_or_insert_with(||demand.map_or(vec![],|d|self.candidates(d))).get(take);
             if let Some((a,b))=room{
                 if spare.is_none()||extra>=bytes*SPREAD as usize{break a.cost>0||b.cost>0}
                 extra+=self.entries[spare.unwrap()].bytes;
@@ -702,13 +755,68 @@ mod tests{
     #[test]
     fn crowding_counts_pages_in_use_and_pages_asked_for(){
         let mut r=Residency::new(400,40,&[(1,40);4]);
-        r.sizes=(32..36).map(|p|(p,200)).collect();
+        r.sizes=(32..36).map(|p|(p,[1,40])).collect();
         let quiet=demand(100,&[]);
         r.admit(32,1,40,1,&quiet).unwrap();
         r.admit(33,1,40,1,&quiet).unwrap();
         let busy=demand(100,&[(32,99),(33,50)]);
         assert_eq!(r.crowd(&busy,std::iter::empty()),0.5);
         assert_eq!(r.crowd(&busy,[34,35,32].into_iter()),1.5);
+    }
+
+    #[test]
+    fn the_fuller_half_of_the_pool_decides(){
+        // Half of the pages hold many vertices, the others many triangles.
+        // 32 to 35 are of the second kind, and a view uses only those.
+        let (wide,dense)=((10,10),(2,90));
+        let pages=[[wide;4],[dense;4]].concat();
+        let all=8*(6*40+50*4);
+        let mut r=Residency::new(all/2,40,&pages);
+        r.sizes=(32..36).map(|p|(p,[dense.0,dense.1])).collect();
+        let (v,i)=r.pool();
+        assert_eq!((v,i),(34,290));
+        let d=demand(100,&(32..36).map(|p|(p,99)).collect::<Vec<_>>());
+        for p in 32..35{assert!(r.admit(p,dense.0,dense.1,99,&d).is_some());}
+        // A quarter of the bytes is free, and yet no more triangles fit.
+        assert_eq!(r.used()*4,all/2*3);
+        assert!(r.free().bytes>=2*40+90*4&&!r.free().holds([2,90])&&!r.vacancy(&d).holds([2,90]));
+        assert!(r.free().holds([10,10]));
+        assert!(r.admit(35,dense.0,dense.1,100,&d).is_none());
+        // The views have to ask for less, which the bytes alone don't say.
+        assert!(r.crowd(&d,std::iter::empty())<=1.);
+        assert!(r.crowd(&d,[35].into_iter())>1.2);
+        let mut room=r.free();
+        room.take([10,10]);
+        assert_eq!((room.vertices,room.indices),(18,10));
+    }
+
+    #[test]
+    fn pages_that_are_only_handy_never_push_each_other_out(){
+        // Room for three of six equal pages. A view needs the first.
+        let pages=[(10,30);6];
+        let size=10*40+30*4;
+        let mut r=Residency::new(2*size,40,&pages);
+        assert_eq!(r.pool(),(30,90));
+        r.set_limit(Some(3*size));
+        let (mut loads,mut wasted)=(0,0);
+        for frame in 1..400u64{
+            let d=demand(frame,&[(32,frame)]);
+            if frame==1{r.admit(32,10,30,frame,&d).unwrap();}
+            for p in 33..38{
+                // As a player asks: what is there already is not fetched.
+                if r.entry(p).is_some()||!r.free().holds([10,30])||!r.open([10,30]){continue}
+                loads+=1;
+                match r.admit_spare(p,10,30,frame){
+                    Some(a)=>assert!(a.evicted.is_empty()),
+                    None=>wasted+=1,
+                }
+            }
+        }
+        assert_eq!((loads,wasted,r.report(&demand(400,&[]))["evictions"].as_u64()),(2,0,Some(0)));
+        // They still give way to one that a view needs.
+        let d=demand(400,&[(32,399)]);
+        assert!(r.admit_spare(37,10,30,400).is_none());
+        assert_eq!(r.admit(37,10,30,400,&d).unwrap().evicted,[33]);
     }
 
     #[test]

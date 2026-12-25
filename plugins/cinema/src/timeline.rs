@@ -317,7 +317,7 @@ impl Track {
         Ok(())
     }
 }
-pub(super) const BUSES: [&str; 6] = ["master", "music", "ambient", "effects", "dialogue", "ui"];
+pub(super) use world::sequence::BUSES;
 impl Shot {
     pub fn number(&self, key: &str, t: f64, default: f64) -> f64 {
         self.tracks.get(key).map_or(default, |c| c.value(t).x)
@@ -390,7 +390,7 @@ impl Shot {
             }
         }
         if let Some(fit) = &self.framing {
-            fit.check(seq)?;
+            fit.check().map_err(anyhow::Error::msg)?;
         }
         for id in self.binds() {
             ensure!(world::valid_id(id), "invalid binding {id}");
@@ -463,7 +463,7 @@ impl Shot {
                 "invalid take time {tick}"
             );
         }
-        if let Some(control) = &self.stabilization { control.check(self)?; }
+        if let Some(control) = &self.stabilization { control.check(self.tracks.contains_key("rotation")).map_err(anyhow::Error::msg)?; }
         lights::check(self,p)?;
         ensure!(self.params.len() <= world::params::MAX_PARAMS, "too many parameter tracks");
         if !self.params.is_empty() {

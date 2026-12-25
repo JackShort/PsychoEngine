@@ -172,7 +172,7 @@ pub(super) fn replay(
         if tick<start{
             request.stream_history.push(audio::StreamEvent{
                 sample:u64::from(tick)*u64::from(TICK),
-                listener:Some(Listener{eye,target,roll:c.roll,cut,..Default::default()}),
+                listener:Some(Listener{eye,target,up:c.up,roll:c.roll,cut,..Default::default()}),
                 ..Default::default()
             });
             continue
@@ -188,8 +188,10 @@ pub(super) fn replay(
             tick: Some(tick - start),
             eye,
             target,
+            up: c.up,
             roll: c.roll,
             cut,
+            gains: c.gains.unwrap_or_default(),
             tension: game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.) as f32,
             ..Default::default()
         })

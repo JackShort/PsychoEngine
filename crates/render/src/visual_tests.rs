@@ -1048,6 +1048,29 @@ fn skin_region_preserves_solid_walls_but_does_not_fill_empty_space() {
         empty.add(Vec3::ZERO, dx, dx);
         assert_eq!(empty.coverage(), 0.);
     }
+    // Leaves with holes, in boxes. A wall stops what its texture does.
+    use super::fill::Fill;
+    let quad = |p: Vec3, a: Vec3, b: Vec3| [[p, p + a, p + b], [p + b, p + a, p + a + b]];
+    let bounds = |t: &[[Vec3; 3]]| {
+        let mut b = Bounds::default();
+        t.iter().flatten().for_each(|&p| b.add(p));
+        b
+    };
+    let fill = |t: &[[Vec3; 3]]| Fill::measure(&[bounds(t)], t.iter().copied())[0];
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.03, "{a} instead of {b}");
+    let wall = quad(Vec3::ZERO, 3. * Vec3::X, 2. * Vec3::Y);
+    for opaque in [0., 0.1, 0.3, 0.8, 1.] {
+        assert_eq!(Fill::WALL.at(opaque), opaque);
+        near(fill(&wall).at(opaque), opaque);
+    }
+    // One leaf across a cube fills it as far as its surface goes in that of the cube.
+    near(fill(&quad(Vec3::ZERO, vec3(1., 0., 1.), Vec3::Y)).at(1.), 2_f32.sqrt() / 3.);
+    // Leaves behind each other hide each other, and more so in one corner than all over the box.
+    let stack = |size: f32| (0..8).flat_map(|i| quad(vec3(0., 0., i as f32 / 7.), size * Vec3::X, size * Vec3::Y)).collect::<Vec<_>>();
+    let mut corner = stack(0.5);
+    corner.extend(quad(Vec3::ZERO, 1e-3 * Vec3::X, Vec3::Y).into_iter().chain(quad(Vec3::ZERO, Vec3::X, 1e-3 * Vec3::Y)));
+    let [all, some] = [stack(1.), corner].map(|t| fill(&t).at(0.5));
+    assert!(some < 0.5 * all && all < 1., "{some} and {all}");
 }
 
 #[test]

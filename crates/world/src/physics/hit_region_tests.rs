@@ -306,19 +306,40 @@ fn ray_hr(origin: [f32; 3], direction: [f32; 3], hit_regions: bool) -> PhysicsQu
 fn a_sequence_looks_at_a_bone_and_keeps_it_in_focus() {
     let script = "return {step(f){const out={actors:{enemy:{translation:[f.tick*0.02,0,0]}}};if(f.tick===1)out.sequence={play:'face'};return out}}";
     let mut project = project_with_enemy(script, vec![], None, false);
-    let shot = |bone: &str| {
+    let shot = |rig: serde_json::Value| {
         json!({"version": 1, "fps": [60, 1],
-            "bindings": {"face": {"entity": "enemy", "rig": {"node": bone}, "offset": [0, 0.08, 0.1]}},
+            "bindings": {"face": {"entity": "enemy", "rig": rig, "offset": [0, 0.08, 0.1]}},
             "shots": [{"id": "close", "range": [0, 60], "follow": "enemy", "lookAt": "face", "focusOn": "face",
                 "tracks": {"eye": [0.3, 1.7, 1.2], "aperture": 1.4}}]})
     };
-    let sequences = |p: &mut crate::Project, bone: &str| {
-        p.game.play.as_mut().unwrap().sequences.insert("face".into(), shot(bone));
+    let sequences = |p: &mut crate::Project, rig: serde_json::Value| {
+        p.game.play.as_mut().unwrap().sequences.insert("face".into(), shot(rig));
     };
-    sequences(&mut project, "Nose");
-    let e = project.validate().unwrap_err();
-    assert!(e.contains("binding face: the model of enemy has no bone Nose"), "{e}");
-    sequences(&mut project, "Head");
+    for (rig, says) in [
+        (json!({"node": "Nose"}), "the model of enemy has no bone Nose"),
+        (json!({"socket": "hat"}), "the model of enemy has no bone socket.hat"),
+        (json!({"role": "head"}), "the model of enemy has no bone role head"),
+        (json!({"part": "Visual.parts.0", "node": "Head"}), "only a film finds the bones of the part Visual.parts.0"),
+    ] {
+        sequences(&mut project, rig);
+        let e = project.validate().unwrap_err();
+        assert!(e.contains(&format!("binding face: {says}")), "{e}");
+    }
+    // A socket is a bone with a name of its own, and a prepared model knows the roles of its bones.
+    let asset = project.by_id("enemy").unwrap().components.visual.as_ref().unwrap().asset.clone().unwrap();
+    project.assets.get_mut(&asset).unwrap().settings["character"] = json!({"skeleton": {"roles": {"head": 2}}});
+    let places = [json!({"socket": "muzzle"}), json!({"role": "head", "part": "Visual"})].map(|rig| {
+        sequences(&mut project, rig);
+        project.validate().unwrap();
+        let mut run = crate::Run::new(&project, &crate::cook_rules(script).unwrap(), 7, 0).unwrap();
+        run.advance(30).unwrap();
+        let play = run.state.play.as_ref().unwrap();
+        let bone = |name: &str| play.query_bone(run.nav.stage.as_deref().unwrap(), 30, "enemy", name).unwrap().unwrap().matrix;
+        let at = ["socket.muzzle", "Head"].map(|n| glam::Mat4::from_cols_array(&bone(n)).transform_point3(glam::vec3(0., 0.08, 0.1)));
+        (glam::Vec3::from(play.camera.target), at)
+    });
+    assert!(places[0].0.distance(places[0].1[0]) < 1e-4 && places[1].0.distance(places[1].1[1]) < 1e-4, "{places:?}");
+    sequences(&mut project, json!({"node": "Head"}));
     project.validate().unwrap();
     let mut run = crate::Run::new(&project, &crate::cook_rules(script).unwrap(), 7, 0).unwrap();
     let mut lowest = f32::MAX;

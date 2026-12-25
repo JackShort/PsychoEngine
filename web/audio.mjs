@@ -640,14 +640,24 @@ export class Mixer {
   }
   settings(){
     if(!this.ctx)return
-    const t=this.ctx.currentTime
-    this.master.gain.setTargetAtTime(this.prefs.sound?clamp(this.prefs.volume):0,t,.022)
-    for(const name of buses){
-      this.bus[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
-      this.placed[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
-    }
+    this.levels()
     if(!this.prefs.sound)this.stop(false,!!this.pausedFrom)
     else if(this.playing&&!this.running&&this.ctx.state==='running')this.startLoops()
+  }
+  // What the player has set, and on top of that what a cutscene does with the mix.
+  levels(){
+    const t=this.ctx.currentTime,gain=name=>clamp(this.gains?.[name]??1,0,4)
+    this.master.gain.setTargetAtTime(this.prefs.sound?clamp(this.prefs.volume)*gain('master'):0,t,.022)
+    for(const name of buses){
+      const level=clamp(this.prefs[name]??1)*gain(name)
+      this.bus[name].gain.setTargetAtTime(level,t,.04)
+      this.placed[name].gain.setTargetAtTime(level,t,.04)
+    }
+  }
+  mix(gains){
+    if(!gains&&!this.gains||['master',...buses].every(k=>(gains?.[k]??1)===(this.gains?.[k]??1)))return
+    this.gains=gains
+    if(this.ctx)this.levels()
   }
   get playing(){return this.phase==='playing'||this.phase==='replay'}
   scene(phase,tick=0){
@@ -657,7 +667,7 @@ export class Mixer {
     const resume=tick>0&&phase===this.pausedFrom
     const from=this.pausedFrom||this.phase
     this.phase=phase;this.tick=tick
-    if(phase==='menu'||tick===0){this.seen.clear();this.lastCue.clear()}
+    if(phase==='menu'||tick===0){this.mix();this.seen.clear();this.lastCue.clear()}
     if(!hold&&(phase==='menu'||phase==='result'||tick===0)){this.sustained.clear();this.parameters.clear();this.lagging=false}
     this.stop(phase==='result',hold||resume)
     if(hold||resume){
@@ -1214,6 +1224,7 @@ export class Mixer {
     this.tick=tick
     const camera=heard(state?.camera,state?.soundFrame)
     this.camera=this.prefs.motion&&camera?.roll?{...camera,roll:0}:camera
+    this.mix(camera?.gains)
     const tension=clamp(state?.tension)
     if(!this.running||this.ctx.state==='suspended')return
     const t=this.ctx.currentTime

@@ -1,7 +1,7 @@
 //! Sequences that a game starts itself, from `game.play.sequences`: which part of the film format a
 //! running game can show, the check of a project, and what a sequence says at one of its frames.
 //! How the world plays them is in `arcade/cutscene.rs`.
-use crate::sequence::{Cue, Marker, Sequence, SequenceTrigger, Shot, Track, aim};
+use crate::sequence::{Cue, MAX_GAIN, Marker, Sequence, SequenceTrigger, Shot, Track, aim};
 use crate::{
     Lens, ParamValue, Project, Result,
     climate::Weather,
@@ -36,6 +36,7 @@ const GRADE: [&str; 12] = [
     "grade.stops", "grade.whiteBalance", "grade.contrast", "grade.saturation", "grade.lift", "grade.gain", "grade.gamma",
     "grade.vignette", "grade.bloom", "grade.bloomThreshold", "grade.sharpen", "grade.grain",
 ];
+const GAIN: [&str; 6] = ["gain.master", "gain.music", "gain.ambient", "gain.effects", "gain.dialogue", "gain.ui"];
 /// An aperture that blurs next to nothing, for a camera without one.
 const PINHOLE: f32 = 128.;
 const ACTOR: [&str; 7] = ["translation", "rotation", "scale", "tint", "emission", "opacity", "seconds"];
@@ -131,10 +132,20 @@ impl Program {
         let place = self.shot(frame);
         let shot = &self.sequence.shots[place];
         let see = &Sight { trail: see.trail.filter(|t| t.shot == place), grade: own.grade.unwrap_or(see.grade), ..*see };
+        // An actor of another level or a free slot of a pool isn't there either. The picture stays the
+        // game's then, but the shot goes on to be heard.
+        let gains = shot.gains(frame, own.gains);
+        let Some(lens) = shot.lens(&self.sequence, frame, &self.base(shot, own, see), &self.mounts, see) else {
+            return Lens { gains, ..own.clone() };
+        };
+        Lens { grade: lens.grade.or(own.grade), optics: self.optics(shot, frame, &lens, see), gains, ..lens }
+    }
+    /// What the tracks of a shot go over.
+    fn base(&self, shot: &Shot, own: &Lens, see: &Sight) -> Lens {
         let aimed = shot.follow.is_some()
             || shot.look_at.is_some()
             || ["eye", "target", "rotation"].iter().any(|k| shot.tracks.contains_key(*k));
-        let base = match shot.camera.as_deref() {
+        match shot.camera.as_deref() {
             None => blank(),
             // A camera of another level isn't there.
             Some(id) => match self.cameras.get(id) {
@@ -144,19 +155,24 @@ impl Program {
                 }
                 None => Lens { arm: own.arm.clone().filter(|_| !aimed), ..own.clone() },
             },
-        };
-        // An actor of another level or a free slot of a pool isn't there either.
-        let Some(lens) = shot.lens(&self.sequence, frame, &base, &self.mounts, see) else { return own.clone() };
-        Lens { grade: lens.grade.or(own.grade), optics: self.optics(shot, frame, &lens, see), ..lens }
+        }
     }
     /// Whether the picture of a frame depends on where something is.
     pub fn bound(&self, frame: f64) -> bool {
         self.sequence.shots[self.shot(frame)].bound()
     }
-    /// Where the camera of a frame takes the things to be that it follows, one tick after `old`.
-    pub fn trail(&self, frame: f64, old: Option<&Trail>, speed: f64, see: &Sight) -> Option<Trail> {
+    /// Whether the camera of a frame depends on the ticks before.
+    pub fn trails(&self, frame: f64) -> bool {
+        self.sequence.shots[self.shot(frame)].trails()
+    }
+    /// What the camera of a frame keeps, one tick after `old`. `own` is the game's own camera.
+    pub fn trail(&self, frame: f64, old: Option<&Trail>, speed: f64, own: &Lens, see: &Sight) -> Option<Trail> {
         let place = self.shot(frame);
-        self.sequence.shots[place].trail(place, old, self.frame(1, speed), (&self.sequence, &self.mounts, see))
+        let shot = &self.sequence.shots[place];
+        if !shot.trails() {
+            return None;
+        }
+        shot.trail((place, frame), old, self.frame(1, speed), &self.base(shot, own, see), (&self.sequence, &self.mounts, see))
     }
     /// Depth of field and motion blur. The focus is at the target if nothing sets it.
     fn optics(&self, shot: &Shot, frame: f64, lens: &Lens, see: &Sight) -> Option<Optics> {
@@ -258,6 +274,7 @@ pub(crate) fn blank() -> Lens {
         target: [0.; 3],
         fov: 49.,
         roll: 0.,
+        up: None,
         cut: false,
         focus: 0.,
         near_meters: None,
@@ -269,6 +286,7 @@ pub(crate) fn blank() -> Lens {
         optics: None,
         arm: None,
         film_lights: Vec::new(),
+        gains: None,
     }
 }
 /// Two cameras between which the picture can go without a jump in its blur and its colours. `grade`
@@ -300,6 +318,11 @@ pub(crate) fn shine(w: &mut Weather, light: &BTreeMap<String, DVec4>) {
 fn sources(p: &Project) -> Option<&BTreeMap<String, Value>> {
     p.game.play.as_ref().map(|play| &play.sequences).filter(|m| !m.is_empty())
 }
+/// The roles of bones that the sequences name. An export keeps these of its models.
+pub fn roles(p: &Project) -> BTreeSet<String> {
+    let bindings = sources(p).into_iter().flat_map(BTreeMap::values).filter_map(|raw| raw["bindings"].as_object());
+    bindings.flat_map(|all| all.values()).filter_map(|b| Some(b["rig"]["role"].as_str()?.to_string())).collect()
+}
 /// The sequences of a checked project.
 pub fn programs(p: &Project) -> Programs {
     let Some(all) = sources(p) else { return Programs::new() };
@@ -324,8 +347,13 @@ fn check_fields(raw: &Value) -> Result<()> {
         None => {}
     }
     for (name, v) in raw["bindings"].as_object().into_iter().flatten() {
-        if let Some(k) = stray(v, &["entity", "offset", "rig"]).or_else(|| stray(&v["rig"], &["node"])) {
+        // `screen` is what a review of a film compares with. It moves nothing.
+        let known = ["entity", "offset", "rig", "socket", "center", "size", "part", "screen"];
+        if let Some(k) = stray(v, &known).or_else(|| stray(&v["rig"], &["node", "role", "socket", "part"])) {
             return Err(format!("binding {name}: a running game doesn't read the field {k}"));
+        }
+        if !v["part"].is_null() && v["part"] != "full" {
+            return Err(format!("binding {name}: part is \"full\". Name the point with offset, socket or rig"));
         }
     }
     let rows = |key: &str| raw[key].as_array().into_iter().flatten();
@@ -333,7 +361,7 @@ fn check_fields(raw: &Value) -> Result<()> {
         let id = &shot["id"];
         let known = [
             "id", "range", "camera", "follow", "lookAt", "local", "dampingFrames", "focusOn", "focusFrom", "grade", "dissolve",
-            "tracks", "actors", "params", "lights",
+            "tracks", "actors", "params", "lights", "framing", "stabilization",
         ];
         match stray(shot, &known) {
             Some(k @ ("startTick" | "speed" | "muteEvents")) => {
@@ -344,10 +372,15 @@ fn check_fields(raw: &Value) -> Result<()> {
             Some(k) => return Err(format!("shot {id}: a running game doesn't read the field {k}")),
             None => {}
         }
-        if let Some(k) = stray(&shot["tracks"], &[&CAMERA[..], &GRADE[..], &LIGHT[..]].concat()) {
+        if let Some(k) = stray(&shot["tracks"], &[&CAMERA[..], &GRADE[..], &LIGHT[..], &GAIN[..]].concat()) {
             return Err(format!("shot {id}: a running game can't show the track {k}"));
         }
         for (actor, v) in shot["actors"].as_object().into_iter().flatten() {
+            if !v["pose"].is_null() {
+                return Err(format!(
+                    "shot {id}, actor {actor}: only a film plays pose. In a game set the animation of the actor from a script while the shot shows"
+                ));
+            }
             if let Some(k) = stray(v, &["clip", "tracks"]).or_else(|| stray(&v["tracks"], &ACTOR)) {
                 return Err(format!("shot {id}, actor {actor}: a running game doesn't read {k}"));
             }
@@ -455,8 +488,14 @@ fn check(p: &Project, raw: &Value, actors: &BTreeSet<String>, whole: bool) -> Re
                 if whole {
                     return Err(format!("shot {id}: the scene has no {entity}"));
                 }
-            } else if let Some(bone) = s.bindings.get(name).and_then(aim::Binding::bone) {
+            } else if let Some(bone) = program.mounts.bone(name) {
                 crate::physics::animated::find_bone(p, entity, bone, &mut models).map_err(|e| format!("binding {name}: {e}"))?;
+            }
+        }
+        for name in shot.framing.iter().flat_map(|f| &f.subjects) {
+            let entity = s.bindings.get(name).map_or(name, |b| &b.entity);
+            if program.mounts.has(entity) && !program.mounts.sized(name) {
+                return Err(format!("shot {id}: framing doesn't know how large {name} is. Give it a Visual, or a binding with a size"));
             }
         }
         for (actor, v) in &shot.actors {
@@ -479,7 +518,19 @@ fn check(p: &Project, raw: &Value, actors: &BTreeSet<String>, whole: bool) -> Re
                 light.check(t).map_err(|e| format!("shot {id}, light {name}, frame {t}: {e}"))?;
             }
             if program.shot(t) == i {
-                program.lens(t, &blank(), &see).validate().map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
+                let lens = program.lens(t, &blank(), &see);
+                lens.validate().map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
+                // Where a camera looks that goes by something isn't known here.
+                if let Some(control) = shot.stabilization.as_ref().filter(|_| shot.follow.is_none() && shot.look_at.is_none() && shot.camera.as_deref() != Some("game")) {
+                    let ahead = Vec3::from_array(lens.target).as_dvec3() - Vec3::from_array(lens.eye).as_dvec3();
+                    control.seed(ahead.normalize()).map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
+                }
+            }
+            for key in GAIN {
+                let gain = shot.number(key, t, 1.);
+                if !(0.0..=MAX_GAIN).contains(&gain) {
+                    return Err(format!("shot {id}, frame {t}: {key} is {gain}, but goes from 0 to {MAX_GAIN}"));
+                }
             }
             for (name, track) in &shot.params {
                 let value = ParamValue::from_dvec4(game.params[name].kind, track.param_value(t));

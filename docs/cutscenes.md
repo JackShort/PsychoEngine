@@ -123,13 +123,78 @@ A camera can go along with an actor instead of along a path of its own. This sho
 | `focusFrom` | Where a change of focus starts. The track `focusMix` goes from 0, which is there, to 1, which is `focusOn`. |
 | `dampingFrames` | 0 to 24. Smooths the way of a camera that follows, for example over the up and down of steps. |
 
-Each takes the id of an entity or a name from `bindings`. A **binding** is a point on an entity: `offset` counts in metres along its own axes. With `rig` it counts from a bone of its model, by the name that the [`bone` query](hit-regions.md) takes. The model needs a pose binding for that, and `project.validate` says so if it has none. An entity can be an actor, something that rides on one, or a thing that never moves. An actor that isn't drawn works too, so an empty one with a script can carry the camera.
+Each takes the id of an entity or a name from `bindings`. A **binding** is a point on an entity, and `offset` goes on from there in metres along its own axes:
+
+| Field of a binding | Where the point is |
+| --- | --- |
+| only `entity` | At the origin of the entity, for most actors between their feet. |
+| `socket` | `"center"` or `"top"` of the box around what the entity shows, `"root"` for the origin. The box is that of the model at rest, so a character who ducks doesn't lower it. |
+| `size`, `center` | The box in metres, if it should be another one. An entity that shows nothing has none of its own. |
+| `rig: {node: "head"}` | At a bone of its model, by the name that the [`bone` query](hit-regions.md) takes. |
+| `rig: {role: "hand.L"}` | At the bone that has this role in a [prepared character](characters.md), whatever its name is. |
+| `rig: {socket: "grip"}` | At a socket that `models.assemble` made. |
+
+For all three kinds of `rig` the model needs a pose binding, and `project.validate` says so if it has none or doesn't know the bone. An entity can be an actor, something that rides on one, or a thing that never moves. An actor that isn't drawn works too, so an empty one with a script can carry the camera.
 
 The camera stands where its things are in the same tick, so a followed actor keeps its place in the picture. With `dampingFrames` the camera falls behind by 0.4 × (`dampingFrames` + 1) frames. At 24 frames a second and 6, that is 0.12 s, or 16 cm behind somebody who walks. A film smooths over the frames before and after instead and doesn't fall behind, but a game can't know what comes next. When the thing jumps more than 8 m in a tick, the camera jumps along and the picture has a cut there.
 
 If the thing isn't there, because the level doesn't have it, its cell isn't loaded or its slot of a pool is free, the game's own camera shows. Without the thing in `focusOn` the focus is at `target`. What is in focus never counts as nearer than the lens can show, also behind the camera.
 
 `clearance` is a track in metres that keeps the camera at least so far above the ground of a [terrain](terrain.md). It doesn't see walls or mesh terrain.
+
+## Keep two things in the picture
+
+Two actors who move seldom stay in a picture that was set up once. `framing` moves the camera of a shot just far enough that both do:
+
+```json
+{
+  "id": "talk", "range": [0, 96],
+  "tracks": {"eye": [2, 1.6, 5], "target": [0, 1.2, 0], "focalMm": 50},
+  "framing": {"subjects": ["hero", "guard"], "safe": [0.1, 0.1, 0.9, 0.85], "dampingFrames": 8}
+}
+```
+
+| Field of `framing` | Default | Meaning |
+| --- | --- | --- |
+| `subjects` | | Two things, by id or by a name from `bindings`. The boxes around them are what stays in the picture. |
+| `safe` | `[0.05, 0.05, 0.95, 0.95]` | The part of the picture for them: left, top, right and bottom from 0 to 1. |
+| `offsets` | `[4, 3, 12]` | How many metres the camera may go to the side, up or down, and back. |
+| `lensMm` | | The shortest and the longest focal length it may take, as in `[24, 50]`. Without it the lens stays. |
+| `locks` | `[]` | What stays as written: `lens`, `eye` for the whole place, or `truck` (side), `pedestal` (up and down) and `dolly` (back) one by one. |
+| `dampingFrames` | 0 | 0 to 24. The camera comes back more slowly when it has room again. It never lets anything leave the picture for that. |
+
+The camera never turns for this, so the shot keeps its angle. If both can't fit within these limits, it goes as far as the shot lets it. If one of the two isn't there or is hidden by its level, the shot shows as it was written. Lights, focus and sound go by the place where the camera ends up.
+
+The world doesn't know the shape of a player's screen. It reckons with 16:9, or with the `aspect` of the sequence. On a wider screen there is more room at the sides, and on a narrower one the sides are cut off. For a game that people play upright on a phone, set `aspect` to what they see.
+
+## Look straight down
+
+A camera that flies over something and looks at it all the while turns the picture over in the moment in which it looks straight down, because up in the picture is up in the world. `stabilization` says what is up instead:
+
+```json
+"stabilization": {"version": 1, "mode": "transport"}
+```
+
+With `transport` the horizon goes along with the view, so the picture stays calm on any path. With `worldUp` one axis of the world is up all the time, which suits a map: `{"version": 1, "mode": "worldUp", "up": [0, 0, -1]}` has north at the top. `up` is optional. For `worldUp` it is `[0, 1, 0]` if you leave it out, and for `transport` it says how the shot starts. The camera must not look along the axis of `worldUp`. Where the check can see that it does, it says so, and if it happens in play, the picture takes the usual up for as long. `roll` tilts the picture on top of that. A shot with a track for `rotation` says itself what is up and takes no `stabilization`.
+
+With `transport` the horizon depends on the way so far. It is part of the state, so a saved game goes on with the same picture. A new shot starts with a horizon of its own.
+
+## Turn the music down
+
+The tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue` and `gain.ui` say how loud each part of the sound is while a shot is on screen. This one takes the music down for a line and lets it come back:
+
+```json
+"tracks": {"gain.music": {"keys": [
+  {"frame": 0, "value": 1}, {"frame": 12, "value": 0.25},
+  {"frame": 84, "value": 0.25}, {"frame": 96, "value": 1}]}}
+```
+
+1 is as loud as the game has it, 0 is silent and 3 is the most. `master` is for everything at once. The value multiplies what is there: `graphMix.gains` of the game, the volumes that players chose in the settings, and the `gain` of each sound. So nobody hears music that they have turned off, and a script that plays a quieter sound still does.
+
+- **A shot without such a track** has the sound of the game. If the music should stay down over a cut, the next shot needs the track too.
+- **A blend** takes the sound along: `blendIn` brings the values in, and `blendOut` leads back to the game.
+- **At the end, after a skip or a stop, and in a new run** everything is as loud as before. Nothing stays behind. The players take about a tenth of a second for it, so it doesn't click.
+- **A pause** holds the values, and a saved game comes back with them.
 
 ## Light a shot
 
@@ -233,6 +298,7 @@ Two things differ. The ticks do, so whatever else runs in the game has had less 
 ## Who has the say
 
 - **Camera.** The sequence's picture replaces the game's. The script goes on setting its own camera underneath, and the picture returns to that. Split screen shows one picture while a sequence plays, without a blend.
+- **Sound.** The `gain` tracks of a shot multiply the mix of the game. They never replace it, and scripts go on starting and stopping sounds as they like.
 - **Parameters.** While a shot with a track for a parameter is on screen, what scripts write to that parameter is ignored.
 - **Actors and weather.** Tracks are laid over what the scripts set in the same tick. Fields without a track stay with the script. A moved body behaves as if a script had moved it. The values stay after the sequence.
 - **Pause.** The sequence counts in ticks of the world. It stands still while the game is paused, and while `scripts` is frozen.
@@ -249,23 +315,24 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 
 | Part | Fields |
 | --- | --- |
-| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `grade`, `dissolve`, `tracks`, `actors`, `params`, `lights` |
-| Binding | `entity`, `offset`, `rig` with `node` |
+| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `framing`, `stabilization`, `grade`, `dissolve`, `tracks`, `actors`, `params`, `lights` |
+| Binding | `entity`, `offset`, `socket`, `center`, `size`, `rig` with one of `node`, `role` and `socket` |
 | Camera tracks | `eye`, `target`, `rotation`, `focalMm`, `fov`, `roll`, `aperture` (f-number), `focusMeters`, `focusMix`, `focusOffset`, `shutter` (degrees), `nearMeters`, `farMeters`, `clearance` |
 | Colour tracks | `grade.stops`, `grade.whiteBalance`, `grade.contrast`, `grade.saturation`, `grade.lift`, `grade.gain`, `grade.gamma`, `grade.vignette`, `grade.bloom`, `grade.bloomThreshold`, `grade.sharpen`, `grade.grain` |
+| Sound tracks | `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue`, `gain.ui` |
 | Weather tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
 | Light | `follow`, `lookAt`, `local`, `cameraRelative`, `color`, `source` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
 | Actor | `clip` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
 | Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
 | Subtitle | `range`, `text` |
 
-`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
+`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. `aspect` is also the picture that `framing` reckons with. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
 
-`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
+`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. Two things of a film are among them. The `pose` of an actor, which bends single joints, only works in a film. In a game, set the `animation` of the actor from a script while the shot shows. And `rig.part` finds bones only in the entity's own model. If the model is a part of a bigger visual, make it an entity of its own. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
 
 ## Cost
 
-A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. Repeat it with
+A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. `framing`, `stabilization` and a `gain` track together added about 3 µs more, comparing the fastest ticks on a busy machine. Repeat it with
 
 ```sh
 cargo test --release -p world --lib -- cost_of_a_tick --ignored --nocapture

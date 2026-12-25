@@ -2178,13 +2178,15 @@ pub fn run(req: CustomBuildRequest) -> Result<Value> {
 
     fs::write(output_dir.join("Cargo.toml"), &cargo_toml)?;
     fs::write(output_dir.join(entry_rel), &entry_source)?;
-    // The player's own build script gives the main thread its stack on Windows.
-    let build_script = output_dir.join("build.rs");
-    if req.target == BuildTarget::Desktop {
-        fs::copy(engine_root.join("crates/desktop/build.rs"), &build_script)
-            .context("failed to copy the desktop player's build script")?;
-    } else if build_script.is_file() {
-        let _ = fs::remove_file(&build_script);
+    // The player's own build script gives the main thread its stack on Windows, and the program its manifest.
+    for file in ["build.rs", "player.manifest"] {
+        let to = output_dir.join(file);
+        if req.target == BuildTarget::Desktop {
+            fs::copy(engine_root.join("crates/desktop").join(file), &to)
+                .with_context(|| format!("failed to copy the desktop player's {file}"))?;
+        } else if to.is_file() {
+            let _ = fs::remove_file(&to);
+        }
     }
 
     // Copy engine checkout Cargo.lock for deterministic 100% offline dependency resolution.

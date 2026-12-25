@@ -5,7 +5,7 @@
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool}
 // Near heights a metre apart, then wide ones around them, then the surface
 // shares of both in the same order: see lighting/relief.rs. The ground of a
 // streamed world has its colour in place of the shares.
@@ -60,10 +60,10 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     return c*(1.-.27*f.storm.z);
 }
 // The box around a part of a rigged model has a negative red. Its whole number
-// stands for the model (BoxProxy::envelope).
+// stands for the model (BoxProxy::envelope). That around leaves has a negative green.
 fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
 fn box_albedo(node:OESceneNode)->vec3f{
-    let c=node.reflectance.xyz;
+    let c=vec3f(node.reflectance.x,abs(node.reflectance.y),node.reflectance.z);
     return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
 }
 // Whether a box stands for the ground, or a branch of the tree has such a box:
@@ -74,7 +74,7 @@ fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.
 // a valley meets the far hill rather than the sky.
 // `model` is the rigged model whose box holds the origin, or zero.
 fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
-    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false,false);
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission.
     let traced=mesh_enabled(MESH_PROBES);
@@ -127,6 +127,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
            // Below the ground there is no light, though its boxes are open there.
            h.inside=box_ground(node)&&h.n.y<-.05;
            h.albedo=box_albedo(node);
+           h.leafy=node.reflectance.y<0.;
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
         }
@@ -136,7 +137,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         // Ground may be a mesh too, so traced surfaces count as far as the ground.
         let end=select(h.d,far,h.d>=range);
         let m=mesh_trace(o,d,.009,end,f.mesh.w,false);
-        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);far=h.d;}
+        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true,false);far=h.d;}
     }
     // No object lies in range: the ground beyond, or nothing.
     h.d=max(h.d,far);
@@ -319,19 +320,33 @@ fn bounce(p:vec3f,n:vec3f)->vec3f{
    if valid<=0.{return vec3f(0.);}
    return grid_dir(probe,n)*valid*observed(probe,p+n*.09-probe_pos(probe));
 }
+// The sun on leaves that lie every way, as seen from where a ray comes from: on the sides that
+// face it, and through those that don't. `x` is the cosine between the ways to the sun and back
+// along the ray. The leaf's own numbers are those of the canopy in main.wgsl.
+fn sun_on_leaves(x:f32)->vec3f{
+   let lit=.212+x*(.333+.121*x);
+   let far=.212-x*(.333-.121*x);
+   let forward=sq(sq(.5-.5*x));
+   return vec3f(lit)+vec3f(.96,1.,.64)*(.52+.47*forward)*far;
+}
 fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.d>=max_dist{return sky_light(d);}
     if h.inside{return vec3f(0.);}
     let p=o+d*h.d;
     let ndl=sat(dot(f.sun.xyz,h.n));
+    var share=vec3f(ndl);
+    var facing=h.n;
+    if h.leafy{share=sun_on_leaves(-dot(f.sun.xyz,d));facing=f.sun.xyz;}
     var sun=vec3f(0.);
-    if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false,vec2f(0.))*cloud_shadow(p);}
+    if share.y>0.{sun=sunlight()*share*umbra(p,facing,false,vec2f(0.))*cloud_shadow(p);}
     var incident=(sun+lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
         // A mesh hit can lie a wall's width from probes on the far side, so
         // it reads the visibility-weighted field rather than the nearest probe.
         var field=vec3f(0.);
         if h.mesh{field=indirect(p+h.n*.05,h.n);}else{field=bounce(p,h.n);}
+        // The sky and the ground shine on both sides, too.
+        if h.leafy{field=(field*.64+bounce(p,-h.n)*.36)*vec3f(1.52,1.56,1.43);}
         incident+=min(vec3f(3.1),field);
     }
     return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);

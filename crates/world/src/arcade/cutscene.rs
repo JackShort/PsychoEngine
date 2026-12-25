@@ -62,7 +62,7 @@ pub struct Playing{
     pub options:Options,
     /// Where the blend starts, if another sequence was on screen. The game's camera otherwise.
     #[serde(default,skip_serializing_if="Option::is_none")]pub from:Option<Lens>,
-    /// Where a camera with `dampingFrames` is on its way to the things that it follows.
+    /// What the camera of the shot keeps from the ticks before.
     #[serde(default,skip_serializing_if="Option::is_none")]pub trail:Option<Trail>,
 }
 /// The way back to the game's camera.
@@ -108,6 +108,8 @@ impl Cutscene{
     pub(crate) fn carried(&self,fresh:Option<&Lens>,place:impl FnMut(&mut [f32;3])->Result<()>)->Result<Self>{
         let mut next=self.clone();
         next.shift(place)?;
+        // As in a film, the horizon starts anew where a level does.
+        if let Some(t)=next.playing.as_mut().and_then(|p|p.trail.as_mut()){(t.horizon,t.fit)=(None,None)}
         if let (Some(own),Some(camera))=(&mut next.own,fresh){*own=Own{camera:camera.clone(),views:vec![]}}
         Ok(next)
     }
@@ -447,8 +449,8 @@ impl Arcade{
         let playing=self.cutscene.as_ref().and_then(|c|c.playing.as_ref());
         let Some((p,program))=playing.and_then(|p|Some((p,stage.sequences.get(&p.name)?))) else{return};
         let t=program.frame(tick.saturating_sub(p.began),p.options.speed);
-        if !program.bound(t)&&p.trail.is_none(){return}
-        let trail=self.see(stage,tick,None,|v|program.trail(t,p.trail.as_ref(),p.options.speed,v));
+        if !program.bound(t)&&!program.trails(t)&&p.trail.is_none(){return}
+        let trail=self.see(stage,tick,None,|v|program.trail(t,p.trail.as_ref(),p.options.speed,self.own_camera(),v));
         if let Some(p)=self.cutscene.as_mut().and_then(|c|c.playing.as_mut()){p.trail=trail}
         let covered=self.uncover();
         self.cover(stage,tick,covered,due);

@@ -58,6 +58,7 @@ pub(super) struct Tables<'a> {
     pub surfaces: &'a BTreeMap<String, u32>,
     pub screens: &'a BTreeMap<String, u32>,
     pub coverage: &'a [f32],
+    pub leaves: &'a [bool],
     pub relief: &'a [Option<u32>],
     pub second: &'a [Option<u32>],
     pub lightmapped: &'a [bool],
@@ -113,6 +114,8 @@ pub(super) struct Paint {
     pub power: f32,
     pub albedo: Vec3,
     pub sheer: bool,
+    /// Its thin leaves let light through.
+    pub leafy: bool,
 }
 impl Paint {
     /// `tint` is that of the part and the actor.
@@ -311,6 +314,7 @@ impl Paint {
             power,
             albedo: if power > 0.02 { emitted / power } else { seen * (1. - metallic * 0.25) },
             sheer: mat.is_some_and(PieceMaterial::sheer) && power <= 0.02,
+            leafy: shading.family == Family::Foliage || texture.is_some_and(|t| tables.leaves.get(t as usize) == Some(&true)),
         }
     }
 }

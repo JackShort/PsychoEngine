@@ -370,6 +370,12 @@ fn live_simulation(settings:&Value)->Vec<(&'static str,Value)>{
         (value.is_boolean()||value.is_object()).then(||(key,value.clone()))
     }).collect()
 }
+/// The bones of a prepared model that cutscenes find by their role, where the player looks for them.
+pub(crate) fn named_roles(settings:&Value,named:&std::collections::BTreeSet<String>)->Option<Value>{
+    let all=settings["character"]["skeleton"]["roles"].as_object()?;
+    let kept=all.iter().filter(|(role,_)|named.contains(*role)).map(|(k,v)|(k.clone(),v.clone())).collect::<serde_json::Map<_,_>>();
+    (!kept.is_empty()).then(||json!({"skeleton":{"roles":kept}}))
+}
 fn retain_bones(root:&Path,model:&world::Asset)->Result<Option<Value>>{
     let Some(binding)=model.settings.get(world::visual::bones::asset::FIELD) else{
         return Ok(None);
@@ -403,9 +409,11 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     // into world.json, and assets::users(p, k) transitively keeps surfaces they reference.
     // The player gets baked light with the geometry of its level.
     c.assets.retain(|k,a|a.format!=crate::baked_light::FORMAT&&used.contains(k));
+    let named=world::cutscene::roles(p);
     for asset in c.assets.values_mut(){
         let binding=retain_bones(root,asset)?;
         let live=live_simulation(&asset.settings);
+        let roles=named_roles(&asset.settings,&named);
         asset.source.clear();asset.settings=if asset.format=="wav"{
             let mut meta=serde_json::json!({"cue":asset.settings["cue"],"caption":asset.settings["caption"]});
             // Tracked voices reconstruct source frames and rate in the player.
@@ -418,6 +426,7 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
         if let Some(data)=binding{asset.settings[world::visual::bones::asset::FIELD]=data;}
         for(key,value) in live{asset.settings[key]=value;}
+        if let Some(character)=roles{asset.settings["character"]=character;}
     }
     Ok(c)
 }
