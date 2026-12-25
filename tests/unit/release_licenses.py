@@ -385,8 +385,8 @@ class Distribution(unittest.TestCase):
         self.assertTrue(any("web-build" in p["uses"] for p in packages))
         for p in packages:
             locked = self.lock[p["name"], p["version"]]
-            if p["name"] in release.FORKS:
-                self.assertEqual(release.fork_commit(p["name"], locked["source"]), p["commit"])
+            if p["name"] in release.PINNED:
+                self.assertEqual(release.pinned_commit(p["name"], locked["source"]), p["commit"])
                 self.assertIn(p["commit"], p["source"])
             else:
                 self.assertEqual(locked["checksum"], p["sourceSha256"])
