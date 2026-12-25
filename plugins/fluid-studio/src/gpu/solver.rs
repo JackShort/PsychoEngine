@@ -43,7 +43,7 @@ fn per_brick(marked: bool) -> u64 {
 }
 /// How far gas is pulled out of shape before its marks are laid anew: the
 /// change of the speed over a metre, summed up over time.
-const LIFE: f32 = 2.5;
+const LIFE: f32 = 4.;
 /// Marks stay for so many seconds at least, or their pattern would flicker.
 const STAY: f32 = 0.12;
 

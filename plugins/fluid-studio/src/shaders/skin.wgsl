@@ -51,8 +51,14 @@ fn torn(at:vec3i,c:vec3i,which:u32)->f32{
  let b=id.group.x+id.group.y*32768u;if b>=arrayLength(&list){return;}
  let c=vec3i(id.local);let at=list[b].xyz;var out=vec3f(0.);
  for(var a=0;a<3;a++){var e=vec3i(0);e[a]=1;out[a]=full_at(at,c-e)-full_at(at,c+e);}
+ // How thick the gas gets around here, against which its edge is measured.
+ var top=0.;
+ for(var k=0;k<216;k++){
+  let q=at*8+2*c+vec3i(k%6,k/6%6,k/36)-2;let n=brick_at(q>>vec3u(3u));
+  if n!=0u{let g=gas_of((n-1u)*512u+inside(q&vec3i(7)));top=max(top,g.x+g.w);}
+ }
  // Deep inside and between two heads there is no way out.
  out/=length(out)+view.turns.z;
  let i=b*64u+block(c);let d=drift[i];
- bent[i*3u]=vec4f(mark(d.xy),torn(at,c,0u));bent[i*3u+1u]=vec4f(mark(d.zw),torn(at,c,1u));bent[i*3u+2u]=vec4f(out,0.);
+ bent[i*3u]=vec4f(mark(d.xy),torn(at,c,0u));bent[i*3u+1u]=vec4f(mark(d.zw),torn(at,c,1u));bent[i*3u+2u]=vec4f(out,top);
 }

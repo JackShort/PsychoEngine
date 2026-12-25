@@ -450,6 +450,21 @@ fn bumps_stay_on_the_gas_and_are_finer_than_it() {
 }
 
 #[test]
+fn crisp_narrows_the_edge_and_leaves_the_rest() {
+    let Some((gpu, _turn)) = card() else { return };
+    // Pixels that hide a tenth to nine tenths of what is behind them, and all
+    // that a picture hides.
+    let edge = |p: &[f32]| p.iter().skip(3).step_by(4).filter(|a| (0.1..0.9).contains(*a)).count() as f32;
+    let cover = |p: &[f32]| p.iter().skip(3).step_by(4).sum::<f32>();
+    let of = |recipe: &str, crisp: f32| follow(gpu, &format!("{recipe}\ndetail({{ size: 0.4, depth: 0, crisp: {crisp} }})"), &[14]).remove(0);
+    let (soft, sharp) = (of(DRIFT, 0.), of(DRIFT, 1.));
+    println!("the edge is {} pixels, sharpened {}. Cover {:.0} and {:.0}", edge(&soft), edge(&sharp), cover(&soft), cover(&sharp));
+    assert!(edge(&sharp) < edge(&soft) * 0.6);
+    // The faint rim outside the edge is gone, and it hid a little.
+    assert!((0.8..1.02).contains(&(cover(&sharp) / cover(&soft))));
+}
+
+#[test]
 fn bumps_come_round_with_a_loop() {
     let Some((gpu, _turn)) = card() else { return };
     let source = format!("fluid({{ cell: 0.05, warm: 1.5 }})\nground()\nsource(\"smoke\", sphere(0.25).at(0, 0.3, 0), {{ smoke: 2, heat: 200 }})\nturbulence({{ strength: 3, scale: 0.3, speed: 2 }})\ngas({{ fade: 0.8 }})\nrepeat({{ seconds: 1.5, blend: 0.6 }}){SKIN}");

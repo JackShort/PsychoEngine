@@ -150,6 +150,7 @@ pub struct Painter<'a> {
     fill: Kernel,
     soften: Kernel,
     bend: Kernel,
+    sharp: Kernel,
     draw: Kernel,
     /// The tile of bumps, once a picture needs it.
     bumps: std::cell::OnceCell<Buffer>,
@@ -188,6 +189,7 @@ impl<'a> Painter<'a> {
             fill: gpu.kernel("fill", &skin, "fill", "urrrrrwrw"),
             soften: gpu.kernel("soften", &skin, "soften", "urrrrrwrw"),
             bend: gpu.kernel("bend", &skin, "bend", "urrrrrwrw"),
+            sharp: gpu.kernel("sharp", &[look, include_str!("../shaders/sharp.wgsl")].concat(), "sharp", "urrrrrw"),
             draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrwrr"),
             bumps: std::cell::OnceCell::new(),
             body: gpu.filled("black bodies", &bodies),
@@ -233,7 +235,7 @@ impl<'a> Painter<'a> {
         // Lines at a round number of metres, about eight across the stage.
         let every = 10f32.powf((round / 2.).log10().floor());
         let every = [1., 2., 5., 10.].map(|m| m * every).into_iter().find(|m| *m >= round / 4.).unwrap_or(every);
-        let detail = doc.detail.as_ref().filter(|d| d.depth > 0. && !v.drift.is_empty());
+        let detail = doc.detail.as_ref().filter(|d| (d.depth > 0. || d.crisp > 0.) && !v.drift.is_empty());
         let view = View {
             eye: [0.; 4],
             right: [0.; 4],
@@ -254,7 +256,7 @@ impl<'a> Painter<'a> {
             // A sheet is lit by its scene, which has a ground of its own.
             sky: if lamps == Lamps::Stage { [1., 1., 1., 0.3] } else { [0., 0., 1., 0.25] },
             back: [at.back, at.back, at.back, 0.4],
-            detail: detail.map_or([0.; 4], |d| [d.size, d.size * d.depth / v.cell, d.rough, 0.]),
+            detail: detail.map_or([0.; 4], |d| [d.size, d.size * d.depth / v.cell, d.rough, d.crisp]),
             turns: [v.turns[0], v.turns[1], 0.25 * 0.56 / (soft(detail.map_or(0., |d| d.size * d.depth / v.cell)) as f32).sqrt(), 0.],
         };
         let top = |k: usize| v.most.iter().map(|m| m[k]).fold(0f32, f32::max);
@@ -282,6 +284,7 @@ impl<'a> Painter<'a> {
         let set = gpu.uniform(&scene.view);
         let list = gpu.filled("list", &list);
         let groups = [(bricks as u32).min(ROW), (bricks as u32).div_ceil(ROW)];
+        let mut lit = scene.gas.clone();
         if detail.is_some() {
             let rounder = gpu.buffer("gas, rounder", (bricks * CELLS * 8) as u64);
             let mut w = gpu.work();
@@ -289,11 +292,15 @@ impl<'a> Painter<'a> {
             w.go();
             scene.gas = rounder;
             self.bend(&scene, &list, &v.drift, groups);
+            lit = gpu.buffer("gas, sharper", (bricks * CELLS * 8) as u64);
+            let mut w = gpu.work();
+            w.run(&self.sharp, &[&set, &scene.table, &scene.most, &scene.gas, &list, &scene.bent, &lit], [groups[0], groups[1], 2]);
+            w.go();
         }
         let nothing = gpu.buffer("around, before", (bricks * 64 * 16) as u64);
         let spare = gpu.buffer("around, next", 16);
         let mut w = gpu.work();
-        w.run(&self.sun_depth, &[&set, &scene.table, &scene.most, &scene.gas, &list, &scene.shade, &nothing, &spare, &self.body], [groups[0], groups[1], 2]);
+        w.run(&self.sun_depth, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, &nothing, &spare, &self.body], [groups[0], groups[1], 2]);
         w.go();
         // Each round adds a bounce. White smoke needs many of them.
         for round in 0..ROUNDS {
@@ -302,7 +309,7 @@ impl<'a> Painter<'a> {
             let set = gpu.uniform(&view);
             let (from, to) = if round % 2 == 0 { (&nothing, &scene.around) } else { (&scene.around, &nothing) };
             let mut w = gpu.work();
-            w.run(&self.gather, &[&set, &scene.table, &scene.most, &scene.gas, &list, &scene.shade, from, to, &self.body], [groups[0], groups[1], 1]);
+            w.run(&self.gather, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, from, to, &self.body], [groups[0], groups[1], 1]);
             w.go();
             gpu.finish()?;
         }
@@ -410,7 +417,7 @@ impl<'a> Painter<'a> {
         view.lines[1] = height as f32;
         let image = gpu.buffer("image", u64::from(width) * u64::from(height) * 16);
         let none = gpu.buffer("no bumps", 16);
-        let bumps = if view.detail[1] > 0. { self.bumps.get_or_init(|| gpu.filled("bumps", &super::noise::bumps())) } else { &none };
+        let bumps = if view.detail[0] > 0. { self.bumps.get_or_init(|| gpu.filled("bumps", &super::noise::bumps())) } else { &none };
         let samples = if channel.film() { FILM_SAMPLES } else { SAMPLES };
         for sample in 0..samples {
             for row in (0..height).step_by(ROWS as usize) {

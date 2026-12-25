@@ -35,7 +35,7 @@ The simulation is for authoring. No game holds it, only what is made from it.
 
 **Gas**: `gas({ lift, weight, fade, clear, cool, swirl, drag })`. `lift` 1 is what hot air has. `weight` pulls smoke down. `fade` and `cool` are shares lost each second. `clear` is an amount of smoke lost each second (0, about 0.01 for a blast): the thin haze goes first and thick smoke keeps a sharp edge. `swirl` (1) gives strength back to small whirls. More of it mixes in more air, so gas rises slower and wider, and above 3 it scrubs the edge of old smoke soft.
 `turbulence({ strength, scale, speed })` stirs in whirls of the size `scale`. `breakup({ … })` frays edges at a small scale. Four cells is the smallest that either can have. With `settle` they calm down: the strength falls to a third in that many seconds.
-`detail({ size, depth, rough })` gives thick smoke and fire round bumps and creases finer than a cell, which drift with the gas. `size` is the width of the largest ones in metres (ten cells), `depth` how deep the creases go as a share of that (0.5, up to 2), `rough` how much the finer ones count (0.5, up to 1). It takes a tenth more time to simulate, a second for each picture, and changes nothing about the motion. A new value only draws again.
+`detail({ size, depth, rough, crisp })` gives thick smoke and fire round bumps and creases finer than a cell, which drift with the gas. `size` is the width of the largest ones in metres (ten cells), `depth` how deep the creases go as a share of that (0.5, up to 2), `rough` how much the finer ones count (0.5, up to 1), `crisp` how sharply the gas ends (0.5; 0 leaves the three or four cells over which it fades, 1 half a cell). It takes a tenth more time to simulate, a second for each picture, and changes nothing about the motion. A new value only draws again.
 
 **Burning**: fuel burns once it is as hot as `ignition`. `burning({ rate, ignition, heat, soot, expand, flame, glow, smother })`: share burned each second (6), heat of a unit of fuel (1700 K), smoke it leaves (0.2), how much it swells (1), seconds that a flame glows on (0.25), how fast it cools (2500 K/s at 2000 K), and how much fuel in the middle waits for air (0.7).
 
@@ -59,6 +59,7 @@ look({ smoke: "#c9c7c4", density: 40 })
 - Rises too fast: less `heat`. Hangs like a balloon: more, or a smaller source.
 - Like fog, without light and shade on it: raise `density`. Thin smoke has no shape.
 - Soft like cotton wool: raise `density` until you no longer see through it, then add `detail({ size: 0.3, depth: 0.7 })`, with a `size` of a third of the billows.
+- Crumpled like clay: less `breakup` and `turbulence`, more `swirl` (2 to 3). Round heads come from the whirls of the gas itself, small ones on them from `detail({ rough: 0.65, crisp: 0.6 })`.
 - A smooth column: more `turbulence`, at about the width of the column.
 - Steam is white, thin and gone soon: `look({ smoke: "#f7f7f7", density: 6 })` and `gas({ fade: 1.2 })`.
 - Dust is heavy: no heat and `gas({ weight: 0.3 })`.
@@ -98,8 +99,9 @@ shock({ at: [0, 0.3, 0], start: 0.15, speed: 20, radius: 6, strength: 700 })
 - `fuel` is how much there is to burn, `rate` how suddenly. A bit of gas ends up 1 + `expand` × `fuel` times as large, and thinner by as much.
 - A round ball without lumps: more `rough` and a `grain` of a third of the source.
 - `density` and `detail` belong together. Smoke that lets light through hides its bumps, whatever their depth. The smoke of a blast grows thinner as it swells, so give a blast ten times as large a tenth of the density.
-- No fire to be seen: less `soot`, less `smoke` in the burst, or less `cool`. Bright cells between dark cracks come from `detail` over hot gas.
-- Thrown earth: 50 to 100 small sources with a `.path()` that slows down, `heat` near 0, `gas({ weight: 0.5 })` and a `detail` of a tenth of the whole.
+- No fire to be seen: less `soot`, less `smoke` in the burst, or less `cool`. Bright cells between dark cracks come from `detail` over hot gas and a strong `breakup` with a `settle` of about 1, which leaves the smoke after it round. Too few cracks: a deeper `depth` or a little more `soot`. Outlines like ink: less of both.
+- Thrown earth: 200 to 350 thin sources with a `.path()` that slows down, in bundles, so that few of a bundle reach its end and it runs to a point. `heat` near 0, `gas({ weight: 0.15 })`, little `breakup` (it curls the streaks into beads) and a `crisp` below 0.2. More `weight` lets the dust slump into a ring.
+- Smoke that goes thin before the end: no `clear` and no `fade`.
 - Old smoke that turns to fog instead of billows: a shorter `settle`, less `swirl` (1 to 2), more `clear`, then smaller cells.
 - Debris that trails smoke: small sources with a `.path()`.
 

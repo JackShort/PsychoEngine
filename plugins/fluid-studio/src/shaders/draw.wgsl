@@ -134,7 +134,7 @@ fn film(x:vec3f)->vec3f{
  let o=view.eye.xyz;let channel=u32(view.up.w);let h=view.low.w;
  var color=vec3f(0.);var alpha=1.;
  // Bumps are finer than cells.
- let stride=select(1.,.5,view.detail.y>0.);
+ let stride=select(1.,.5,view.detail.x>0.);
  let oc=to_cells(o);let span=through(oc,d);
  if channel==0u{
   let back=behind(o,d,r.y);

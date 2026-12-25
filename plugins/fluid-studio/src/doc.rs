@@ -292,6 +292,9 @@ pub struct Detail {
     pub depth: f32,
     /// How much the finer bumps count beside the next larger ones.
     pub rough: f32,
+    /// How sharply the gas ends, from 0 as the cells have it to 1 within half a
+    /// cell.
+    pub crisp: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
