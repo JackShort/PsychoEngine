@@ -313,6 +313,7 @@ pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter, world_view::R
             call.meter,
             world_view::ReadReport {
                 read_bytes: world.read_bytes,
+                taken: world.slots.taken,
             },
         ))
     })

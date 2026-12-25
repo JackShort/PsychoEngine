@@ -83,6 +83,29 @@ pub(super) struct WorldScope {
     pub byte_budget: usize,
     pub busy: bool,
     pub fault: Option<String>,
+    pub slots: Slots,
+}
+/// The free actors of all pools, for the calls of one module.
+#[derive(Default)]
+pub(super) struct Slots {
+    pub module: String,
+    pub free: Arc<Map<String, Vec<Handle>>>,
+    pub taken: Taken,
+}
+/// What a call got to know of the free actors.
+#[derive(Default)]
+pub(super) struct Taken {
+    /// How many it got from each pool, from the front.
+    pub count: Map<String, usize>,
+    /// It read the whole list, which depends on the calls before it.
+    pub listed: bool,
+}
+impl Slots {
+    /// The free actors of a pool that the module may use, without those that the call has got.
+    fn left(&self, spawn: &Set<String>, pool: &str) -> &[Handle] {
+        let all = self.free.get(pool).filter(|_| spawn.contains(pool)).map_or(&[][..], Vec::as_slice);
+        &all[self.taken.count.get(pool).map_or(0, |n| *n)..]
+    }
 }
 
 impl Default for WorldScope {
@@ -100,13 +123,15 @@ impl Default for WorldScope {
             byte_budget: 0,
             busy: false,
             fault: None,
+            slots: Slots::default(),
         }
     }
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default)]
 pub(super) struct ReadReport {
     pub read_bytes: usize,
+    pub taken: Taken,
 }
 
 fn set<'a>(cx: &mut HostCtx<'a>, obj: Val<'a>, key: &str, val: Val<'a>) -> Result<()> {
@@ -1447,6 +1472,38 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     return Ok(Val::null());
                 };
                 handle_val(cx, &member.handle)
+            }
+            // The next free actor of a pool, or nothing.
+            "place" => {
+                let Some(pool) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::undefined());
+                };
+                let stage = s.stage.clone();
+                let slots = &mut s.world.slots;
+                let spec = stage.plan.as_ref().and_then(|p| p.config.behaviors.get(&slots.module));
+                let Some(slot) = spec.and_then(|b| slots.left(&b.spawn, &pool).first()).cloned() else {
+                    return Ok(Val::undefined());
+                };
+                *slots.taken.count.entry(pool).or_default() += 1;
+                handle_val(cx, &slot)
+            }
+            // All that are left, by pool.
+            "places" => {
+                let stage = s.stage.clone();
+                let slots = &mut s.world.slots;
+                slots.taken.listed = true;
+                let spec = stage.plan.as_ref().and_then(|p| p.config.behaviors.get(&slots.module));
+                let pools = cx.object_with_capacity(spec.map_or(0, |b| b.spawn.len()));
+                for (spawn, pool) in spec.into_iter().flat_map(|b| b.spawn.iter().map(|pool| (&b.spawn, pool))) {
+                    let left = slots.left(spawn, pool);
+                    let list = cx.array_with_capacity(left.len());
+                    for slot in left {
+                        let h = handle_val(cx, slot)?;
+                        cx.array_push(list, h).map_err(|e| cx.format_val(e))?;
+                    }
+                    set(cx, pools, pool, list)?;
+                }
+                Ok(pools)
             }
             "actorIds" => {
                 if !s.world.is_world {

@@ -102,6 +102,63 @@ fn a_script_with_too_many_commands_uses_up_its_actors_in_order() {
     assert_eq!(play.sdk.as_ref().unwrap().members["unit-01"].bindings["move"].state["n"], 2);
 }
 
+/// Play `one` for every actor, in single calls and in batches, on 1, 3 and 16 threads.
+fn alone_and_together(pool: usize, ticks: u32, one: &str) -> Result<String> {
+    let mut p = crowd(12, pool, &format!("const one=c=>{{{one}}};return {{onTick:one,onBatch(_,all){{for(const c of all)one(c)}}}}"));
+    for (name, n) in [("even", 100), ("odd", 200)] {
+        p.scripts.insert(name.into(), format!("return {{n:{n}}}"));
+        sdk(&mut p).libraries.insert(name.into(), name.into());
+    }
+    let alone = same(&p, ticks).0;
+    sdk(&mut p).behaviors.get_mut("motion").unwrap().batch = true;
+    let play = |threads| {
+        with_threads(threads, || {
+            let mut r = run(&p);
+            r.advance(ticks).map(|_| r.state.digest())
+        })
+    };
+    let together = play(1);
+    for threads in [3, 16] {
+        assert_eq!(play(threads), together, "{threads} threads");
+    }
+    if let (Ok(a), Ok(b)) = (&alone, &together) {
+        assert_eq!(a, b, "a batch differs from single calls");
+    }
+    // The errors name the hook, which is another one in a batch.
+    assert_eq!(alone.is_ok(), together.is_ok(), "{alone:?} {together:?}");
+    together.and(alone)
+}
+#[test]
+fn a_batch_shares_its_free_actors() {
+    let copies = "if(c.id.startsWith('copy')){if(c.tick%5===0)c.destroy();return}const i=Number(c.id.slice(5));";
+    for (name, then) in [
+        ("some fail after they spawned", "if((c.tick+i)%4<2)try{const h=c.spawn('copy',{translation:[i,c.tick,0]});c.state.n=Number(h.id.slice(5));if(i%3===0)throw new Error('half')}catch(e){c.state.starts+=e.message.length}"),
+        // Loading a library starts the call again, and with it the count of what it spawned.
+        ("libraries load in between", "if((c.tick+i)%4===0){const h=c.spawn('copy',{translation:[i,0,0]});c.state.n=useLibrary(i%2?'odd':'even').n+Number(h.id.slice(5))}"),
+        ("some find none", "for(let k=0;k<2;k++)try{c.state.n=Number(c.spawn('copy',{translation:[i,k,0]}).id.slice(5))}catch(e){if(e.message!=='pool_exhausted copy')throw e;c.state.starts++}"),
+        ("the list", "if(c.tick%2&&i%2)c.spawn('copy',{});c.state.n=input.free.copy.length;if(c.tick%4&&i%3===0)c.state.n+=Number(c.spawn('copy',{}).id.slice(5))"),
+    ] {
+        alone_and_together(60, 23, &format!("{copies}{then}")).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for (pool, ask, says) in [(5, "copy", "pool_exhausted copy"), (5, "nothing", "pool_exhausted nothing")] {
+        let e = alone_and_together(pool, 5, &format!("if(c.tick===3&&c.id.startsWith('unit'))c.spawn('{ask}',{{}})")).unwrap_err();
+        assert!(e.contains("tick 3") && e.contains(says), "{e}");
+    }
+}
+#[test]
+fn a_script_that_reads_the_free_actors_sees_those_that_are_left() {
+    let p = crowd(6, 9, "return {onTick(c){if(c.tick>1||c.id.startsWith('copy'))return;const i=Number(c.id.slice(5));\
+        if(i%2)c.spawn('copy',{});const seen=input.free.copy.length;c.state.n=seen*10+input.free.copy.length-(c.spawn('copy',{}),input.free.copy.length)}}");
+    let (end, [_, again]) = same(&p, 2);
+    end.unwrap();
+    assert!(again > 0, "what it sees depends on its turn");
+    let mut r = run(&p);
+    r.advance(1).unwrap();
+    let store = r.state.play.as_ref().unwrap().sdk.as_ref().unwrap();
+    let seen: Vec<_> = (0..6).map(|i| store.members[&format!("unit-{i:02}")].bindings["move"].state["n"].clone()).collect();
+    assert_eq!(seen, [91, 71, 61, 41, 31, 11]);
+}
+
 #[test]
 fn the_first_error_in_the_order_of_the_calls_counts() {
     for (bad, text) in [

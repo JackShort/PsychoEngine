@@ -6,7 +6,7 @@
 // from variables that hold nothing between calls. A script can't leave anything on them: they
 // are frozen. The context itself is a new object in every call.
 const __engineKit=(()=>{
-  let frame,free,rows,mode,actorsBuilt,cursors,soundParameters,joints,nativePlugins,playing,sequenceEvents
+  let frame,free,pooled,rows,mode,actorsBuilt,cursors,soundParameters,joints,nativePlugins,playing,sequenceEvents
   const places=[]
   function getActors(){
     if(actorsBuilt)return actorsBuilt
@@ -31,6 +31,15 @@ const __engineKit=(()=>{
     }
     return (actorsBuilt=a)
   }
+  // A behavior gets a free actor of its pools when it spawns one. The whole list would cost every
+  // call, and most spawn nothing. A script that reads the list all the same gets what is left, and
+  // from then on it spawns from there.
+  const show=(object,value)=>Object.defineProperty(object,"free",{value,enumerable:true,writable:true,configurable:true}).free
+  const listed=__engineFreeze({
+    enumerable:true,configurable:true,
+    get(){return show(frame,free=__engineWorld("places"))},
+    set(v){show(frame,v)}
+  })
   const same=(h,ref)=>!!h&&typeof h.id==="string"&&h.id===ref.id&&
       h.world===ref.world&&h.generation===ref.generation
   const valid=ref=>{
@@ -185,7 +194,7 @@ const __engineKit=(()=>{
       remove:(target,key)=>command("remove",{target:handle(target),key}),
       change:(target,value)=>command("change",{target:handle(target),value}),
       spawn:(pool,value={},components={})=>{
-        const slot=free[pool]?.shift()
+        const slot=free?free[pool]?.shift():__engineWorld("place",`${pool}`)
         if(!slot)throw new Error("pool_exhausted "+pool)
         if(!made)made={}
         made[slot.id]=slot
@@ -242,6 +251,8 @@ const __engineKit=(()=>{
   }
   function run(f,loadBehavior,loadGame){
     frame=f;({free,rows,mode}=f)
+    pooled=!free
+    if(pooled)Object.defineProperty(f,"free",listed)
     const batch=f.module?loadBehavior(f.module):loadGame()
     cursors=f.soundCursors||{};delete f.soundCursors
     soundParameters=f.soundParameters||{};delete f.soundParameters
@@ -249,8 +260,8 @@ const __engineKit=(()=>{
     playing=f.sequenceState;delete f.sequenceState
     sequenceEvents=f.sequenceEvents||[];delete f.sequenceEvents
     nativePlugins=f.nativePlugins||{};delete f.nativePlugins
-    const tasks=rows.map((row,i)=>places[i].bind(row))
-    const list=tasks.map(t=>t.ctx)
+    const tasks=[],list=[]
+    for(let i=0;i<rows.length;i++)list[i]=(tasks[i]=places[i].bind(rows[i])).ctx
     let output={}
     if(!frame.module){
       const root=list[0]
@@ -340,7 +351,7 @@ const __engineKit=(()=>{
             invoke("onBatch",{tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,input:{...frame.input},query,scene,...instruments({owner:"batch"})},due)
           }else for(const c of due)invoke("onTick",c)
         }
-        if(!frame.batch||list.length<2||!Object.keys(free).length){
+        if(!frame.batch||list.length<2||!pooled){
           runGroup(list)
         }else{
           // A later owner's callback must never consume an earlier owner's
