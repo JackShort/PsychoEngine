@@ -412,6 +412,11 @@ impl Job {
 /// one that takes longer than LONG_MS is cut into more submissions each time.
 /// A piece lasts as long as its slowest path, so cutting shortens a strip's
 /// submissions but makes the whole strip slower. Most pictures need none.
+///
+/// What remains: nothing cuts a strip the first time. The dearest scene tried,
+/// 400 balls of glass under 200 lamps, took 280 ms for one on an RTX 4090
+/// Laptop GPU. One about seven times as dear could reach the two seconds in its
+/// first sample. Strips of fewer pixels are the way out, at the price of speed.
 struct Pace {
     rows: u32,
     /// Milliseconds, by strip.
