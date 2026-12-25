@@ -60,7 +60,7 @@ pub struct Run{
  parted:BTreeMap<String,reload::Parted>,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub nav:Navigation,pub simulation:String,
- /// Until the run leaves the place where it began, so that it can start there again at once.
+ /// The place where the run began, so that it can start there again at once. See `go`.
  opening:Option<std::sync::Arc<crate::levels::Opening>>,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:Tape,
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,

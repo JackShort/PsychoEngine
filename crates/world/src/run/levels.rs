@@ -174,10 +174,11 @@ impl Run {
         }
     }
 
-    /// Go on in another place. The one where the run began is let go.
+    /// Go on in another place. The one where the run began is let go, except in a streamed world.
+    /// There the two share most of what they hold, and freeing the rest would hold up a tick.
     fn go(&mut self, nav: Navigation) {
         self.nav = nav;
-        self.opening = None;
+        self.opening = self.opening.take().filter(|o| o.streamed() && std::sync::Arc::ptr_eq(&o.project, &self.template));
     }
     pub(super) fn sync_level(&mut self) -> Result<()> {
         if let Some(nav) = matching_navigation(&self.template, &self.state, &self.nav)? {

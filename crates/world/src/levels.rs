@@ -441,6 +441,9 @@ impl Opening {
         }
         Ok(Self { project, active: Some(active), nav, live: Some(live) })
     }
+    pub fn streamed(&self) -> bool {
+        self.live.is_some()
+    }
     pub fn state(&self, seed: u32, seat: u8) -> Result<State> {
         let mut state = State::start(self.active.as_ref().unwrap_or(&self.project), &self.nav, seed, seat)?;
         if let Some(live) = &self.live {
