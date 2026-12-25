@@ -394,7 +394,7 @@ interface SoundCursor {
   status:"playing"|"paused"|"ended"|"stopped", playing:boolean, paused:boolean, ended:boolean, frozen:boolean,
   gain:number, at?:Vec3, bus?:SoundBus
 }
-interface BatchFrame extends Pick<GameplayCalls,"span"|"gauge"|"counter"|"track"|"scene"|"query"|"soundCursor"|"soundClock"|"soundValue"> {
+interface BatchFrame extends Pick<GameplayCalls,"span"|"gauge"|"counter"|"track"|"scene"|"query"|"soundCursor"|"soundClock"|"soundValue"|"sequence"> {
   tick:number, seat:number, dt:number, seed:number, input:Record<string,number>
 }
 interface Weather {
@@ -443,7 +443,7 @@ type ActorSnapshot = Data & Partial<BodySnapshot> & {
   animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
 }
 interface RuntimeTrigger {
-  name:string, source:"host"|"script"|"sequence", tick:number, count:number, detail?:unknown
+  name:string, source:"host"|"script"|"sequence", tick:number, count:number, detail?:unknown, skipped?:boolean
 }
 /** Quantized 6DoF rigid pose in the active WebXR reference space (metres, unit quaternion XYZW). */
 interface XrPose { position:Vec3, orientation:Quat }
@@ -472,9 +472,23 @@ interface RenderTargetChange {
 }
 type ProgressSections=Record<string,{version:number,data:Data}>
 interface StoredProgress { format:number, serial:number, sections:ProgressSections, resumed?:boolean }
+/** The sequence that plays, at the start of this tick. */
+interface SequenceState {
+  name:string, shot:string, frame:number, frames:number, seconds:number, duration:number, speed:number,
+  canSkip:boolean, holdsInput:boolean
+}
+/** `skipped` marks what the player didn't get to see. A stop gives no end. */
+interface SequenceEvent {
+  type:"start"|"marker"|"skip"|"stop"|"end", name:string, frame:number, label?:string, skipped?:boolean
+}
+/** Blends and `prepare` count in ticks, up to 600. `skip` is true for the command alone, or the control that skips as well. */
+interface SequenceOptions {
+  speed?:number, blendIn?:number, blendOut?:number, holdInput?:boolean, skip?:boolean|string, prepare?:number
+}
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[], progress?:StoredProgress,
   joints?:Record<string,JointReading>, jointBreaks?:JointBreakEvent[],
+  sequenceState?:SequenceState, sequenceEvents?:SequenceEvent[],
   params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
 }
@@ -581,6 +595,7 @@ interface GameChanges {
   views?:SeatView[], renderTargets?:Record<string,RenderTargetChange>, rumble?:RumbleRequest[],
   sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
+  sequence?:(SequenceOptions&{play:string})|{skip:true}|{stop:true},
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,
   npc?:NpcChanges
 }
@@ -588,6 +603,7 @@ interface GameModule {
   step(f:GameFrame):GameChanges | void
   onTimer?(c:GameContext, timer:TimerEvent):void
   onMessage?(c:GameContext, message:Message):void
+  onSequence?(c:GameContext, event:SequenceEvent):void
   onReload?(c:GameContext):void
   migrate?(oldState:Data, fromVersion:number, version:number):Data
 }

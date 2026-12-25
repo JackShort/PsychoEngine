@@ -5,10 +5,10 @@ use crate::service::{GRANTS, Service};
 use std::cell::Cell;
 use std::path::PathBuf;
 
-struct QaLab {
-    root: PathBuf,
-    service: Service,
-    session: String,
+pub(super) struct QaLab {
+    pub(super) root: PathBuf,
+    pub(super) service: Service,
+    pub(super) session: String,
     keys: Cell<u32>,
 }
 
@@ -19,7 +19,7 @@ impl Drop for QaLab {
 }
 
 impl QaLab {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let root = std::env::temp_dir().join(store::token(
             &rusqlite::Connection::open_in_memory()?,
             "engine_qa",
@@ -54,12 +54,12 @@ impl QaLab {
         })
     }
 
-    fn call(&self, op: &str, mut a: Value) -> Result<Value> {
+    pub(super) fn call(&self, op: &str, mut a: Value) -> Result<Value> {
         a["session"] = json!(self.session);
         self.service.call(op, a)
     }
 
-    fn put(&self, op: &str, mut a: Value) -> Result<Value> {
+    pub(super) fn put(&self, op: &str, mut a: Value) -> Result<Value> {
         self.keys.set(self.keys.get() + 1);
         a["requestKey"] = json!(format!("qk{}", self.keys.get()));
         self.call(op, a)
@@ -154,6 +154,12 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
                 "boom": {"file": "missing_wav_asset"}
             }
         });
+        // A sequence of the game with a sound and a clip that are not there.
+        play.sequences.insert("intro".into(), json!({
+            "version": 1, "fps": [24, 1],
+            "shots": [{"id": "one", "range": [0, 24], "tracks": {"eye": [0, 2, 5], "target": [0, 1, 0]}, "actors": {"hero": {"clip": "bow"}}}],
+            "cues": [{"frame": 0, "cue": "boom"}, {"frame": 9, "cue": "phantom_bell"}]
+        }));
         p.scripts.insert(
             "game".into(),
             "function step(f){ const n = f.tick; return { sounds: [
@@ -184,6 +190,9 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
         .collect();
     assert_eq!(cues, ["*-phantom", "phantom-*", "phantom_cue"], "{issues:?}");
 
+    let targets: Vec<&str> = issues.iter().filter_map(|i| i["target"].as_str()).filter(|t| t.starts_with("play.sequences/")).collect();
+    assert_eq!(targets, ["play.sequences/intro/cue/phantom_bell", "play.sequences/intro/actor/hero"], "{issues:?}");
+
     // Every issue carries required structured fields.
     for issue in issues {
         assert!(matches!(issue["severity"].as_str(), Some("error" | "warning" | "info")));
@@ -209,6 +218,7 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
             p.assets.clear();
             let play = p.game.play.as_mut().unwrap();
             play.audio = Value::Null;
+            play.sequences.clear();
             play.sdk = Some(serde_json::from_value(json!({
                 "version": 1,
                 "libraries": {"rules": "rules_lib", "table": "table_lib"},

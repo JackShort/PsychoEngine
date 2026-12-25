@@ -1,0 +1,84 @@
+// Start from a blank project. Walk into the gateway and a cutscene shows how the gate opens.
+// The program watches it to the end in one run, skips it in another and compares the two.
+// docs/cutscenes.md explains each field.
+const director=`
+return {
+  onTrigger(c, touch) {
+    if (touch.phase !== "begin" || c.state.seen || c.sequence()) return
+    // Space skips. The player can't walk away meanwhile.
+    c.playSequence("gate", {blendIn:20, blendOut:30, holdInput:true, skip:"skip"})
+  },
+  onSequence(c, event) {
+    if (event.type === "marker") c.state.last = event.label
+    // Comes after a skip as well, so what the story needs belongs here.
+    if (event.type === "end") c.state.seen = true
+  }
+}`
+const walk=`
+return {step(f) {
+  const x = f.actors.traveler.translation[0] + (f.input.moveX || 0) * 6 * f.dt
+  return {
+    state: f.state,
+    actors: {traveler:{translation:[x,0,0]}},
+    camera: {eye:[x + 2,3,7], target:[x + 1,.7,0], fov:50}
+  }
+}}`
+const gate={
+  version:1, fps:[24,1],
+  shots:[
+    {id:"approach", range:[0,48], tracks:{
+      fov:38, target:[3,1.2,0],
+      eye:{keys:[{frame:0,value:[-1,1,5]},{frame:48,value:[1,2,4]}]}
+    }},
+    {id:"opening", range:[48,120], tracks:{eye:[4.6,.5,2.6], target:[3,1.6,0], fov:45},
+      actors:{gate:{tracks:{
+        translation:{keys:[{frame:54,value:[3,1,0]},{frame:108,value:[3,3.2,0]}]},
+        emission:{keys:[{frame:48,value:1},{frame:54,value:2.5}]}
+      }}}}
+  ],
+  markers:[{frame:54,label:"moving"},{frame:108,label:"open"}],
+  cues:[{frame:54,cue:"thud"}]
+}
+const add=(id,at,Visual,more={})=>({op:"create",id,at,components:{Driver:{},...(Visual?{Visual}:{}),...more}})
+const box=(size,color)=>({kind:"box",size,color})
+const ops=[
+  {op:"game.set",field:"play",value:{
+    state:{},
+    controls:{move:true,actions:[{id:"skip",label:"Skip",key:"Space"}]},
+    sequences:{gate},
+    sdk:{version:1,behaviors:{director:{script:"director",hooks:["onTrigger","onSequence"],state:{type:"object",properties:{
+      seen:{type:"boolean",default:false},last:{type:"string",default:""}}}}}}
+  }},
+  {op:"game.set",field:"rules",value:"walk"},
+  {op:"script.set",id:"walk",source:walk},
+  {op:"script.set",id:"director",source:director},
+  {op:"terrain.configure",value:{form:"void",water:"dry"}},
+  add("traveler",[0,0,0],{kind:"sphere",size:[.4,.4,.4],color:"#ffa953"},
+    {Body:{kind:"kinematic",terrain:false,shape:{type:"sphere",radius:.2}}}),
+  add("gate",[3,1,0],box([.2,2,2],"#579eda")),
+  add("threshold",[1.5,0,0],null,{
+    Driver:{bindings:{director:{module:"director"}}},
+    Body:{kind:"static",terrain:false,sensor:true,shape:{type:"box",halfExtents:[.45,1,1]}}})
+]
+const revision=(await call("scene.patch",{base:ctx.revision,ops,requestKey:ctx.task+"/scene"})).revision
+async function play(name,skipAt) {
+  const key=what=>ctx.task+"/"+name+"/"+what
+  const {run}=await call("run.start",{revision,seat:0,requestKey:key("start")})
+  const press=async(tick,input)=>call("run.input",{run,expectedTick:tick,command:{id:name+tick,action:"input",input},requestKey:key("input"+tick)})
+  let tick=0
+  const until=async to=>{tick=(await call("run.step",{run,expectedTick:tick,ticks:to-tick,requestKey:key("step"+to)})).tick}
+  await press(0,{moveX:1})
+  await until(60)
+  const during=await call("play.inspect",{run})
+  if(skipAt){await until(skipAt);await press(skipAt,{skip:1})}
+  await until(420)
+  const {rows}=await call("run.events",{run,limit:200})
+  const {rows:[row]}=await call("play.actors",{run,id:"gate",fields:["translation","emission"]})
+  const {rows:[mind]}=await call("play.bindings",{run,id:"threshold"})
+  await call("run.stop",{run,expectedTick:tick,requestKey:key("stop")})
+  return {during:during.sequence,
+    events:rows.filter(e=>e.kind.startsWith("sequence.")).map(e=>({tick:e.tick,kind:e.kind})),
+    end:{gate:row,state:mind.state}}
+}
+const watched=await play("watch"), skipped=await play("skip",90)
+return {revision,watched,skipped,same:JSON.stringify(watched.end)===JSON.stringify(skipped.end)}

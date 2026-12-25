@@ -140,6 +140,10 @@ fn map_project_issue_kind(rule: &str) -> (&'static str, &'static str) {
             "broken_behavior_reference",
             "Verify game.play.sdk behaviors, scripts, component schemas, and actor bindings.",
         ),
+        "sequence.invalid" => (
+            "broken_sequence_reference",
+            "Repair the sequence in game.play.sequences. docs/cutscenes.md lists what a running game can show.",
+        ),
         "visual.invalid" => (
             "broken_asset_reference",
             "Verify Visual asset, clip, and material references against imported assets.",
@@ -1061,6 +1065,41 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
                         "Declare the cue in play.audio.cues, play.audio.graphs, or play.audio.soundEvents.",
                     );
                 }
+            }
+        }
+    }
+
+    // Sounds and clips that the sequences of the game name.
+    let sequences = p.game.play.iter().flat_map(|play| &play.sequences);
+    for (name, doc) in sequences {
+        checked += 1;
+        let cues: BTreeSet<&str> =
+            doc["cues"].as_array().into_iter().flatten().filter_map(|c| c["cue"].as_str()).collect();
+        for cue in cues {
+            if !declared_cues.contains(cue) && !BUILTIN_AUDIO_PRESETS.contains(&cue) {
+                audit.push(
+                    "error",
+                    "broken_audio_cue_reference",
+                    format!("play.sequences/{name}/cue/{cue}"),
+                    format!("Sequence '{name}' plays audio cue '{cue}', which is not declared in play.audio"),
+                    "Declare the cue in play.audio.cues, play.audio.graphs, or play.audio.soundEvents.",
+                );
+            }
+        }
+        let layers = doc["shots"].as_array().into_iter().flatten().filter_map(|s| s["actors"].as_object()).flatten();
+        let clips: BTreeSet<(&str, &str)> = layers.filter_map(|(id, l)| Some((id.as_str(), l["clip"].as_str()?))).collect();
+        for (id, clip) in clips {
+            let asset = p.by_id(id).and_then(|e| e.components.visual.as_ref()?.asset.as_ref());
+            if let Some(asset) = asset
+                && model_clips.get(asset).is_some_and(|known| !known.contains(clip))
+            {
+                audit.push(
+                    "error",
+                    "broken_clip_reference",
+                    format!("play.sequences/{name}/actor/{id}"),
+                    format!("Sequence '{name}' plays clip '{clip}' on '{id}', which is absent from model '{asset}'"),
+                    "Use a clip of the model or retarget the clip with models.prepare.",
+                );
             }
         }
     }

@@ -31,6 +31,8 @@ mod sweep_tests;
 #[cfg(test)]
 mod qa_tests;
 #[cfg(test)]
+mod cutscene_tests;
+#[cfg(test)]
 mod triage_tests;
 #[derive(Serialize,Deserialize)]
 struct Saved{
@@ -465,6 +467,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
                 "outcome":run.state.result,"hits":game.hits,"digest":run.state.digest()});
+            if let Some(view)=game.sequence_view(stage,tick){report["sequence"]=view}
             let notices=game.notices(stage);
             if !notices.is_empty(){report["notices"]=json!(notices);}
             return Ok(report)

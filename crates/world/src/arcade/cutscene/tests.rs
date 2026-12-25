@@ -582,3 +582,31 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     p.game.play.as_mut().unwrap().params.get_mut("glow").unwrap().writers=vec![crate::ParamSource::Script];
     assert!(p.validate().is_err());
 }
+/// What a tick costs without sequences, with some that wait, and while one plays.
+#[test]#[ignore="a measurement, run it alone in release"]fn cost_of_a_tick(){
+    let mut plain=project("return {step(f){return {}}}");
+    for i in 0..200{
+        plain.scene.entities.push(serde_json::from_value(json!({"id":format!("extra{i}"),"name":"Extra","components":{"Transform":{"translation":[i,0,0]},"Driver":{}}})).unwrap());
+    }
+    let mut waiting=plain.clone();
+    plain.game.play.as_mut().unwrap().sequences.clear();
+    // A long one with ten actors on two tracks each.
+    let actors=(0..10).map(|i|(format!("extra{i}"),json!({"tracks":{"opacity":0.5,"translation":{"keys":[{"frame":0,"value":[0,0,0]},{"frame":7200,"value":[9,0,0]}]}}}))).collect::<serde_json::Map<_,_>>();
+    waiting.game.play.as_mut().unwrap().sequences.insert("long".into(),json!({"version":1,"fps":[24,1],"shots":[{"id":"one","range":[0,7200],
+        "tracks":{"eye":{"keys":[{"frame":0,"value":[0,2,5]},{"frame":7200,"value":[9,2,5]}]},"target":[0,1,0],"fog":0.4},"actors":actors}]}));
+    let mut playing=waiting.clone();
+    playing.scripts.insert(playing.game.rules.clone(),"return {step(f){return f.tick===1?{sequence:{play:'long'}}:{}}}".into());
+    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing)].map(|(name,p)|(name,start(p),Vec::new()));
+    for (_,r,_) in &mut runs{r.advance(60).unwrap();}
+    for _ in 0..60{
+        for (_,r,times) in &mut runs{
+            let from=std::time::Instant::now();
+            r.advance(60).unwrap();
+            times.push(from.elapsed().as_secs_f64()*1e6/60.);
+        }
+    }
+    for (name,_,times) in &mut runs{
+        times.sort_by(f64::total_cmp);
+        println!("{name}: {:.1} microseconds a tick, best {:.1}",times[30],times[0]);
+    }
+}
