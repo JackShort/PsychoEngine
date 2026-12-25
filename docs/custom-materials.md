@@ -125,15 +125,15 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `repeat` | `f32` in `[0.001, 1024]` | none | UV tiling multiplier. |
 | `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
 | `functions` | `string[]` | `[]` | `MaterialFunction` IDs imported into this material's WGSL scope (transitive dependencies resolve automatically). |
-| `surface` | ASCII WGSL (`<= 16,384` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
-| `mask` | ASCII WGSL (`<= 16,384` B) | none | Lightweight cutout mask body `(p: MaterialInput, params: OEParams) -> f32` for coverage and shadow passes when `blend: "masked"`. |
-| `vertex` | ASCII WGSL (`<= 16,384` B) | none | World Position Offset (WPO) vertex body `(v: VertexInput, params: OEParams) -> VertexOutput`. |
-| `maxDisplacementMeters` | `f32` in `[0, 64]` | none | Maximum WPO displacement radius in metres. Clamps `length(o.offset)` on the GPU and inflates CPU frustum/shadow culling bounds. Overridable on `MaterialInstance` and preview candidates. |
+| `surface` | ASCII WGSL (`<= 262,144` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
+| `mask` | ASCII WGSL (`<= 262,144` B) | none | Lightweight cutout mask body `(p: MaterialInput, params: OEParams) -> f32` for coverage and shadow passes when `blend: "masked"`. |
+| `vertex` | ASCII WGSL (`<= 262,144` B) | none | World Position Offset (WPO) vertex body `(v: VertexInput, params: OEParams) -> VertexOutput`. |
+| `maxDisplacementMeters` | `f32` in `[0, 1000]` | none | Maximum WPO displacement radius in metres. Clamps `length(o.offset)` on the GPU and inflates CPU frustum/shadow culling bounds. Overridable on `MaterialInstance` and preview candidates. |
 | `description` | `string` | none | Human-readable summary. |
 
-**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters` (`f32` in `[0, 64]`), `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
+**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters` (`f32` in `[0, 1000]`), `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
 
-**`MaterialFunction` fields** (`materialFunctions.<id>`): `params` (array of up to 16 `{ name, type }` entries where `type` is `"f32" | "vec2f" | "vec3f" | "vec4f" | "u32" | "bool"`), `returns` (same WGSL type set), `body` (ASCII WGSL up to `16,384` bytes), and optional `description`. Project validation reports `vertexSafe: true` when the function (and its transitive callees) uses only pure vertex-safe helpers and zero screen-space derivatives.
+**`MaterialFunction` fields** (`materialFunctions.<id>`): `params` (array of up to 16 `{ name, type }` entries where `type` is `"f32" | "vec2f" | "vec3f" | "vec4f" | "u32" | "bool"`), `returns` (same WGSL type set), `body` (ASCII WGSL up to `262,144` bytes), and optional `description`. Project validation reports `vertexSafe: true` when the function (and its transitive callees) uses only pure vertex-safe helpers and zero screen-space derivatives.
 
 ## Saving a material as textures (`material.bake`)
 
@@ -397,7 +397,7 @@ struct VertexOutput {
 }
 ```
 
-- **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 64.0]` on `Material` and overridable on `MaterialInstance` and preview `candidate.materialInstances` (zero recompile). When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
+- **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 1000.0]` on `Material` and overridable on `MaterialInstance` and, up to `64.0`, on preview `candidate.materialInstances` (zero recompile). When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
 - **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
@@ -547,14 +547,14 @@ The value is what the last call in the hook passed. A shift that would leave the
 
 Two deterministic iteration mechanisms are permitted:
 
-1. **Constant-bound `for` loops:** Allowed when the loop variable is `u32` or `i32` with a constant initializer, constant upper bound, constant positive increment (`>= 1`), no counter mutation inside the body, no integer overflow, trip count `<= 64`, and nested loop iteration product `<= 256`:
+1. **Constant-bound `for` loops:** Allowed when the loop variable is `u32` or `i32` with a constant initializer, constant upper bound, constant positive increment (`>= 1`), no counter mutation inside the body, no integer overflow, trip count `<= 1,024`, and nested loop iteration product `<= 65,536`:
    ```wgsl
    var acc = 0.0;
    for (var i = 0u; i < 6u; i += 1u) {
        acc += oe_noise2(p.uv * f32(i + 1u));
    }
    ```
-2. **Compile-time unrolling (`// oe:repeat N i`):** Expands into `N` scoped blocks `{ const i: u32 = 0u; ... }` for `1 <= N <= 64`, up to nesting depth `2` (no shadowing of outer repeat variables, expanded shader `<= 256 KiB`):
+2. **Compile-time unrolling (`// oe:repeat N i`):** Expands into `N` scoped blocks `{ const i: u32 = 0u; ... }` for `1 <= N <= 1,024`, up to nesting depth `2` (no shadowing of outer repeat variables, expanded shader `<= 2 MiB`):
    ```wgsl
    var acc = 0.0;
    // oe:repeat 4 i
@@ -570,13 +570,13 @@ Every `MaterialFunction` and programmable `Material` is validated standalone (in
   - On `Material`: `valid`, `programmable`, `hasVertex`, `blend`, `operationsPerPixel`, `operationsPerVertex`, `paramLayout`, optional `maxDisplacementMeters`, and a 64-hex-char BLAKE3 `shaderFingerprint` (for programmable masters).
   - On `MaterialFunction` (project validation): `valid`, `operationsPerPixel`, and `vertexSafe` (`true` when the function and all transitive callees pass pure vertex-stage validation).
 - **Warnings:** `warnings` in the reports of `material.validate`, `material.set`, `material.function`, `gpu.validate` and `project.validate` lists lines that compile and may still go wrong on some computers, with `path`, `line`, `column` and what to write instead. So far there is one rule, `shader.lost_store`: with Vulkan, a value stored in a component that the shader picks while it runs (`v[k] = x`) can get lost without an error. Write `v.x` or `v.y` by name, use an array, or pick the whole vector: `v = select(v, vec3f(x), vec3u(0u, 1u, 2u) == vec3u(k));`. The counter of a loop up to a number is fine as an index.
-- **Source bounds:** Non-empty ASCII WGSL up to `16,384` bytes (`16 KiB`) per body, with no `@` attributes.
+- **Source bounds:** Non-empty ASCII WGSL up to `262,144` bytes (`256 KiB`) per body, with no `@` attributes.
 - **No `discard`:** Calling `discard` inside `surface`, `mask`, or `vertex` is rejected. For alpha cutouts, set `blend: "masked"` (with `cutoff`, default `0.5`) and return coverage in `[0, 1]` from `mask` (or `o.opacity` from `surface`) so the engine tests coverage consistently across forward, ID, and shadow passes.
 - **Vertex-stage purity:** `vertex` hooks reject `dpdx`/`dpdy`/`fwidth`, `discard`, texture sampling (`oe_sample`, `oe_triplanar`), `oe_bump_height`, and non-`vertexSafe` functions.
 - **No recursion:** Direct and mutual call cycles across `MaterialFunction`s are rejected.
-- **No unbounded loops:** `while`, `loop`, dynamic upper-bound `for`, mutating loop counters, or trip counts above `64` are rejected.
+- **No unbounded loops:** `while`, `loop`, dynamic upper-bound `for`, mutating loop counters, or trip counts above `1,024` are rejected.
 - **Pure shader scope:** No extra function declarations, module-scope constants, global variables, bindings, overrides, or entry points. No barriers, atomics, storage texture writes, workgroup operations, direct texture ops (use `oe_sample` / `oe_triplanar` in fragment hooks), ray queries, or subgroup ops.
-- **Complexity caps:** At most `64` mutable local variables and control-flow nesting depth `<= 16`.
+- **Complexity caps:** At most `512` mutable local variables and control-flow nesting depth `<= 64`.
 
 ## Starter presets (`material.presets`)
 
@@ -664,13 +664,13 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 | --- | --- | --- |
 | Programmable Master Materials | **No hard 64-master cap** | Each programmable Master (`surface`, `mask`, or `vertex`) compiles independently into the BLAKE3 pipeline cache; active instances share the 32 KiB uniform parameter table. Pure-data PBR `Material`s compile zero WGSL. |
 | `MaterialInstance`s | Zero compile cost | Bounded only by total packed rows in the uniform parameter table. |
-| `MaterialFunction`s | **128** per project | Up to `16` params per function; topologically ordered at link time; pure helpers automatically marked `vertexSafe: true`. |
+| `MaterialFunction`s | **1,024** per project | Up to `16` params per function; topologically ordered at link time; pure helpers automatically marked `vertexSafe: true`. |
 | Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
-| `maxDisplacementMeters` | `0.0..=64.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
+| `maxDisplacementMeters` | `0.0..=1000.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
 | Uniform parameter table | **32 KiB** (`2,048` `vec4f` rows) | Bound as one uniform buffer at `@group(0) @binding(16)` (`OEMaterialParamTable`) shared across masters, instances, and 60 Hz updates. |
 | Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; reused by `Program::Plain` opaque/masked first-person viewmodels after `Pass::Compose` (0 extra VRAM); fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |
 | Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers (`custom_resolve+rays` at **5/8**) and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
-| Per-body WGSL source size | **16 KiB** (`16,384` bytes) | Expanded `// oe:repeat` limit: `256 KiB`. |
+| Per-body WGSL source size | **256 KiB** (`262,144` bytes) | Expanded `// oe:repeat` limit: `2 MiB`. |
 | Baseline overhead when unused | **0** | Base `main.wgsl` is always unmodified with zero custom shader, binding, or digest overhead. |
 
 ## Verification & compile benchmarks

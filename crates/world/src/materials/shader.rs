@@ -1821,7 +1821,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         local_consts: &BTreeMap<Handle<LocalVariable>, Option<i64>>,
     ) -> crate::Result<(u32, &'a [S])> {
         let err_unbounded = || {
-            "unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 64 iterations) or // oe:repeat N var ... // oe:end".to_string()
+            "unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 1024 iterations) or // oe:repeat N var ... // oe:end".to_string()
         };
 
         let (loop_var, upper_exclusive, body_tail) =
