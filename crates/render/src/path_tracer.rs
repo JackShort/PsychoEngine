@@ -180,7 +180,7 @@ struct Kernels {
     picture: RenderPipeline,
     resolve: RenderPipeline,
     /// The noise filter's two steps, once a picture asks for it.
-    clean: RefCell<Option<[w::ComputePipeline; 2]>>,
+    clean: OnceCell<[w::ComputePipeline; 2]>,
     table: Vec<[f32; 2]>,
     /// Milliseconds that each step of making these took.
     steps: Value,
@@ -342,6 +342,23 @@ impl Kernels {
     /// The pipeline that traces pictures.
     fn trace(&self, d: &Device) -> &w::ComputePipeline {
         self.trace.get_or_init(|| cs(d, &shader(d, "path tracer", &self.code, true), "path_trace"))
+    }
+    /// The pipeline that bakes surfaces, the air (`path_air`) or mirrors (`path_mirror`).
+    fn baker(&self, d: &Device, entry: &str) -> &w::ComputePipeline {
+        let slot = match entry {
+            "path_air" => &self.air,
+            "path_mirror" => &self.mirror,
+            _ => &self.bake,
+        };
+        slot.get_or_init(|| cs(d, &shader(d, "light baker", &bake::bake_source(&self.code), true), entry))
+    }
+    /// The two steps of the noise filter.
+    fn filter(&self, d: &Device) -> [w::ComputePipeline; 2] {
+        let make = || {
+            let code = shader(d, "path tracer noise filter", include_str!("shaders/path_clean.wgsl"), false);
+            [cs(d, &code, "clean_ready"), cs(d, &code, "clean_picture")]
+        };
+        self.clean.get_or_init(make).clone()
     }
 }
 
@@ -913,11 +930,7 @@ impl Renderer {
         let show = empty(d, "path tracer picture", Usage::UNIFORM | Usage::COPY_DST, 32);
         let noise_out = empty(d, "path tracer noise", Usage::STORAGE | Usage::COPY_SRC, width.div_ceil(16) as usize * height.div_ceil(16) as usize * 16);
         let clean = options.denoise.then(|| {
-            let mut slot = kernels.clean.borrow_mut();
-            let [ready, picture] = slot.get_or_insert_with(|| {
-                let code = shader(d, "path tracer noise filter", include_str!("shaders/path_clean.wgsl"), false);
-                [cs(d, &code, "clean_ready"), cs(d, &code, "clean_picture")]
-            });
+            let [ready, picture] = &kernels.filter(d);
             let uniform = empty(d, "path tracer noise filter", Usage::UNIFORM | Usage::COPY_DST, 32);
             let work = empty(d, "path tracer light over colour", Usage::STORAGE, picture_bytes * 2);
             let out = empty(d, "path tracer clean picture", Usage::STORAGE | Usage::COPY_SRC, picture_bytes);
@@ -1107,7 +1120,7 @@ impl Renderer {
             job.report["denoiseSkipped"] = json!("fewer than 8 samples were finished");
             return Ok(());
         }
-        let Some((clean, pipelines)) = job.clean.as_mut().zip(kernels.clean.borrow().clone()) else { return Ok(()) };
+        let Some((clean, pipelines)) = job.clean.as_mut().zip(kernels.clean.get().cloned()) else { return Ok(()) };
         let second = job.samples / 2;
         let counts = [(job.samples - second) as f32, second as f32, job.samples as f32, 0.];
         // The second pass reads rows around its own, so the first is done with all before.
