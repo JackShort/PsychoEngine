@@ -215,6 +215,11 @@ fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
 // else one more than the rigged model whose box holds it.
 fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     var q=p;
+    // Right at a surface half of what a probe sees is that surface, and it
+    // would hand that to a whole cell. So a probe keeps this far from what it
+    // has left or stands beside, or half way to what comes next.
+    let apart=.3*step_size;
+    var gap=apart;var away=vec3f(0.);
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
     let traced=mesh_enabled(MESH_PROBES);
@@ -222,8 +227,21 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
-       if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       let deep=min(d0,d1);
+       if any(deep<vec3f(-gap)){i=u32(a.lo.w);continue;}
        if a.hi.w>0.&&husk_holds(husk,a){i++;continue;}
+       if any(deep<vec3f(0.)){
+          // Something small fills too little of the view to matter.
+          let large=any(a.hi.xz-a.lo.xz>vec2f(.5*step_size));
+          if large&&a.hi.w>=.999&&a.reflectance.x>=0.&&!box_ground(a){
+             var k=0u;
+             if deep.y<deep.x{k=1u;}
+             if deep.z<deep[k]{k=2u;}
+             gap=-deep[k];
+             away=select(vec3f(0.),vec3f(select(-1.,1.,d0[k]>d1[k])),vec3u(0u,1u,2u)==vec3u(k));
+          }
+          i++;continue;
+       }
        // The box of a bone reaches past the surface that moves with it. The
        // probes in a large one light that surface, so they stay.
        if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
@@ -250,7 +268,7 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
               if d.z<d[k]{k=2u;}
               way=select(way,vec3f(select(-1.,1.,d0[k]>d1[k])*(d[k]+.041)),vec3u(0u,1u,2u)==vec3u(k));
           }
-          q+=way;
+          q+=way;gap=0.;away=normalize(way);
           // The nearest face of what stands on the ground can be its bottom.
           // Under it a probe sees little but that, and no ground.
           let under=q.y<floor_at(q.xz)&&!floor_open(q.xz);
@@ -270,6 +288,13 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     // The way out of one box of a mountain can end in the next. Such a probe is black,
     // and past the grid nobody asks what it sees.
     if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.).d<.005{valid=0.;}
+    let stands=valid>0.&&dot(away,away)>0.;
+    // The box of a turned or round thing can end short of its surface.
+    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.).d;}
+    let room=min(apart-gap,.52*step_size-length(q-p));
+    if stands&&room>0.{
+       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.).d);
+    }
     return vec4f(q,valid);
 }
 fn bounce(p:vec3f,n:vec3f)->vec3f{

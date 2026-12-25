@@ -135,12 +135,14 @@ fn what_moves_takes_the_light_of_the_room_it_is_in() {
         // How far off baked probes may be does not hang on how good live ones
         // are.
         assert!(shown[2] <= [8., 3.5, 3.5, 4.5][i], "{name}: {shown:?}");
-        // Nor may a bake be a step back from them. In the sun it is, by 1.3.
+        // Nor may a bake be a step back from them. In the sun it is, by 2.1:
+        // 7.4 against 5.2. Live probes had 6.2 until they kept a distance from
+        // large things. The bake is as it was.
         // Its probes don't know of the shadow that the ball casts on the floor
         // and make the underside too bright. The rest is too dark, and more
         // so than from live probes once the ball casts no shadow: 10.7 steps
         // off against 4.7. Why is not known.
-        assert!(shown[2] - shown[0] <= [1.5, 1., 1., 1.][i], "{name}: {shown:?}");
+        assert!(shown[2] - shown[0] <= [2.3, 1., 1., 1.][i], "{name}: {shown:?}");
     }
     println!("mean {sums:.2?}");
 }

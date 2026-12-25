@@ -329,8 +329,9 @@ fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
 struct Frame{counts:vec4u,mesh:vec4u}
 struct Meeting{t:f32,front:bool}
 const MESH_PROBES=1u;
-const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u));
-var<private> nodes:array<OESceneNode,1>;
+struct Hit{d:f32}
+const f=Frame(vec4u(0u,2u,0u,0u),vec4u(0u));
+var<private> nodes:array<OESceneNode,2>;
 fn mesh_enabled(k:u32)->bool{return false;}
 fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true);}
 fn oe_leaf_basis(n:OESceneNode)->mat3x3f{return mat3x3f(1.,0.,0.,0.,1.,0.,0.,0.,1.);}
@@ -338,9 +339,18 @@ fn oe_leaf_extent(n:OESceneNode)->vec3f{return vec3f(1.);}
 // The ground is at zero, and past x = 50 it has a hole.
 fn floor_at(p:vec2f)->f32{return 0.;}
 fn floor_open(p:vec2f)->bool{return p.x>50.;}
-struct Seen{d:f32}
-// Another box stands at x from 82 to 84.
-fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Seen{return Seen(select(ground,.001,abs(o.x-83.)<1.));}
+// The boxes of the case, and another one that stands at x from 82 to 84.
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
+    var h=Hit(range);
+    for(var i=0u;i<2u;i++){
+        let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+        let a=(nodes[i].lo.xyz-o)*inv;let b=(nodes[i].hi.xyz-o)*inv;
+        let c=min(a,b);let e=max(a,b);let entry=max(c.x,max(c.y,c.z));
+        if entry>0.&&entry<=min(e.x,min(e.y,e.z)){h.d=min(h.d,entry);}
+    }
+    if abs(o.x-83.)<1.{h.d=.001;}
+    return h;
+}
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
 ",
         part(trace, "fn box_model(", "fn box_albedo("),
@@ -349,6 +359,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Seen{return Seen(se
         part(trace, "struct Husk{", "fn bounce("),
         "fn put(k:u32,lo:vec3f,hi:vec3f,p:vec3f,step:f32){
     nodes[0]=OESceneNode(vec4f(lo,1.),vec4f(hi,1.),vec4f(.8,.1,.1,0.));
+    // A ceiling, over the last one only.
+    nodes[1]=OESceneNode(vec4f(-9.,select(90.,2.5,k==10u),-9.,2.),vec4f(9.,99.,9.,1.),vec4f(.8,.8,.8,0.));
     let q=relocate(p,step,husk_around(p,step));
     out[4u*k]=q.x;out[4u*k+1u]=q.y;out[4u*k+2u]=q.z;out[4u*k+3u]=q.w;
 }
@@ -362,22 +374,27 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Seen{return Seen(se
     put(6u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // and so does one in a smaller crate
     put(7u,vec3f(79.,-9.,-9.),vec3f(82.,20.,9.),vec3f(81.5,6.,0.),20.); // the way out leads into the next box
     put(8u,vec3f(84.,-9.,-9.),vec3f(87.,20.,9.),vec3f(86.5,6.,0.),20.); // and here into the open
+    put(9u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,2.1,0.),5.);      // right over a crate
+    put(10u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,2.1,0.),5.);     // and under a low ceiling
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 36);
+    let out = run(&d, &q, source, &[], 44);
     let near = |k: usize, want: [f32; 4]| {
         assert!(out[4 * k..4 * k + 4].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{k}: {:?}, not {want:?}", &out[4 * k..4 * k + 4]);
     };
     assert_eq!(out[3], 0., "a probe under a crate counts");
-    near(1, [0., 2.959, 0., 1.]);
-    near(2, [0.191, 0.191, 0., 1.]);
-    near(3, [60., -1.041, 0., 1.]);
-    near(4, [1.041, 1.4, 0., 1.]);
+    // Those that leave go on for three tenths of a step.
+    near(1, [0., 1.789, 0., 1.]);
+    near(2, [6.191, 0.191, 0., 1.]);
+    near(3, [60., -2.211, 0., 1.]);
+    near(4, [2.211, 1.4, 0., 1.]);
     near(5, [0.6, 1.4, 0., 1.]);
     near(6, [0., 0.191, 0., 1.]);
     assert_eq!(out[31], 0., "a probe that ends in another box counts");
-    near(8, [87.041, 6., 0., 1.]);
+    near(8, [93.041, 6., 0., 1.]);
+    near(9, [0., 3.5, 0., 1.]);
+    near(10, [0., 2.3, 0., 1.]);
 }
 
 /// Rays of a probe pass what is small and stands free. They never pass a part
