@@ -63,27 +63,32 @@ pe --session "$SID" fluid.bake --base "$REV" --id campfire --entity camp --posit
 | --- | --- |
 | `as` | Name of the surface, `<id>-film` by default. Baking to the same name again replaces it. |
 | `entity`, `position` | Put the emitter on this entity, new or not. `position` is where the recipe's origin goes. |
+| `light` | `false` puts no lamp beside the emitter of `entity`. |
 | `view` | From where it is filmed, as for `fluid.inspect`. `front` by default. |
 | `frames` | Pictures in the film, 4 to 256. 64 by default, 128 for more than 5 s. |
 | `ease` | From 1 to 8. Above 1 the start of a film that plays once gets more pictures than its end. It keeps its true speed. 1.5 to 2 suits an explosion. |
 | `size` | Edge of the whole sheet: 2048, 1024 or 512. |
 | `maxBytes` | What the surface may add to a download, 3 MiB by default. A sheet that is too large is halved until it fits, and the answer says so. |
 
-The answer has the `emitter`, its `place`, the `size` of the picture in metres, the `sheet` with its grid, frames and pixels, `bytes` in the project and `graphicsBytes` on the graphics card. `sharpFrom` is the distance in metres from which the film is as fine as a screen of 1080 lines. `light` is a lamp as bright as the fire, for fires that stay. The picture shows eight moments as the particle plays them, above what was drawn.
+The answer has the `emitter`, its `place`, the `size` of the picture in metres, the `sheet` with its grid, frames and pixels, `bytes` in the project and `graphicsBytes` on the graphics card. `sharpFrom` is the distance in metres from which the film is as fine as a screen of 1080 lines. The picture shows eight moments as the particle plays them, above what was drawn.
+
+A particle lights nothing around it, so with `entity` the fire also gets a lamp, `<entity>-light`. A fire that stays has its mean light. The lamp of an explosion follows it: `light.keys` in the answer say how many lumens and which color it has when, and a behavior named `film-light` plays them whenever the emitter starts. The bake adds that behavior and its script to the game. It needs `play.sdk`, which new projects have.
 
 The lens follows from the pictures. It stands level with the place where the gas comes from, leaves out what is too thin to be seen, and widens with an explosion. The film of a recipe with `repeat` loops. Any other plays once.
+
+Fast gas crosses much of a picture from one moment to the next. The bake compares every second picture with a blend of its neighbors. Where that is off by more than half a step of 255, it follows the gas from picture to picture (after Horn and Schunck 1981), and the particle [moves the pictures](particle-sheets.md#motion-between-the-frames) while it blends them. `blending` in the answer has the mean difference with and without. Slow smoke and small flames do without.
 
 The smoke of `look()` decides how deep the shadows of the film are, and `color` of the emitter tints it. Light bounces about in pale smoke and fills its shade, so film soot as dark smoke.
 
 A film is one picture that turns with the camera. It cannot show the gas from above, from inside or cut by a wall, and its two sides may be swapped, as the sun decides which one is bright.
 
-`fluid.export` writes such a film as `dist/<name>.png` for other programs, with its grid, timing and channels in a JSON file beside it.
+`fluid.export` writes such a film as `dist/<name>.png` for other programs, with its grid, timing and channels in a JSON file beside it. The motion between its pictures, if it has any, is in `dist/<name>-motion.png`.
 
 ## How it works
 
 Space is divided into bricks of 8 × 8 × 8 cells. Only bricks with gas in them, and those around it, take memory. They wake ahead of the gas and are given back behind it. There is no limit to their number but `memory`, 4 GiB unless the recipe says otherwise. When that is not enough, the run ends before the frame that did not fit and `limited` says at which moment and what it would have needed. Nothing is left out of a frame without a word.
 
-Each step moves the gas along the flow, there and back, to halve the error (Selle and others 2008). Fuel burns, heats the gas and makes it swell (after Feldman, O'Brien and Arikan 2003). Lift, whirls (Fedkiw, Stam and Jensen 2001) and the forces of the recipe act. Fourth differences take out waves of two cells, which the cells cannot carry. Without that they stand as combs in slow gas, the whirls feed on them, and within seconds they rub the edge of old smoke into haze. What drifting adds to the smoke or the heat, or takes from them, is measured in each step and corrected. A multigrid solver (after McAdams, Sifakis and Teran 2010) then finds the pressure on the sparse bricks. What it leaves over is measured in every step and reported as `divergence`.
+Each step moves the gas along the flow, there and back, to halve the error (Selle and others 2008). Whirls smaller than a cell mix its gas with that of its neighbors, the more the faster the flow changes there (Smagorinsky 1963). Without that, flames that rise straight up part into stripes as wide as a cell. Fuel burns, heats the gas and makes it swell (after Feldman, O'Brien and Arikan 2003). Lift, whirls (Fedkiw, Stam and Jensen 2001) and the forces of the recipe act. Fourth differences take out waves of two cells, which the cells cannot carry. Without that they stand as combs in slow gas, the whirls feed on them, and within seconds they rub the edge of old smoke into haze. What drifting adds to the smoke or the heat, or takes from them, is measured in each step and corrected. A multigrid solver (after McAdams, Sifakis and Teran 2010) then finds the pressure on the sparse bricks. What it leaves over is measured in every step and reported as `divergence`.
 
 `detail` adds shape that the cells are too coarse for. The simulation carries two sets of marks with the gas, which say how far each bit has drifted since they were laid. A picture looks up a pattern of round bumps at the place where the gas came from, so the bumps move with it. Before the flow has pulled the pattern out of shape, a set is laid anew, and the two take turns so that this cannot be seen (after Neyret 2003). In a crease, a point shows the gas that lies further out. Detail therefore cuts into the smoke, and into the fire in it, and adds none. The cells blur the end of the gas over three or four of them. `crisp` draws it where the gas is half as thick as it gets nearby, as narrow as half a cell, and light meets the same edge. Flames, which hold young soot and little smoke, are treated in another way. The pattern for them is four times as long as wide. In the middle of a strand a point shows the gas that lies below it, so the strand reaches up, and between two strands the gas that lies above it, where the fire may already be out. `licks` says how far. `cracks` makes gas cooler the deeper it lies in a crease and the middle of a bump hotter, and bends the pattern so that no cell is round. The bumps shade each other, and the sky reaches less far into the creases. The gas is made round over one cell first, or thick smoke would show the steps of the grid.
 
@@ -105,7 +110,7 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - **Pressure.** On average 0.005 1/s of swelling is left in a plume and 0.02 in an explosion. The worst step of the explosion recipe left 7 % of what it had to take out, others 1 to 3 %.
 - **Smoke and heat.** A puff that only drifts keeps its smoke and its heat to 0.02 % over 3 s.
 - **Films.** The three recipes baked to sheets of 2048 pixels take 1.8 to 3 MB of a download and 12 MB on the graphics card. A bake simulates the run a second time and took two and a half to eleven minutes. Baking again from the same run, to another name or size, took one.
-- **Films beside the simulation.** Played in a game at the size that they were drawn, smoke differs from the studio's picture by about 1 step of 255 and the flames of a campfire by 3. The first half second of an explosion differs by 8 to 11, most of all at its rim, as one heat for each pixel cannot tell a thin veil of white gas from a thick one of orange.
+- **Films beside the simulation.** Played in a game at the size that they were drawn, smoke differs from the studio's picture by about 1 step of 255 and the flames of a campfire by 3. The first half second of an explosion differs by 3 to 5, most of all at its rim, as one heat for each pixel cannot fully tell a thin veil of white gas from a thick one of orange. A browser shows the same as the native player, to one step at most.
 - **Rise.** A plume's front rises 2.03 to 2.32 times F^¼ t^¾, depending on where one takes its origin to be. Measured plumes have 2.1 to 2.7, so ours is at their slow end.
 
 ## Limits
@@ -113,12 +118,12 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - Gas only. There are no liquids yet.
 - Sources and colliders are simple shapes. Models cannot be used yet.
 - Pictures approximate how light bounces inside smoke. The path tracer does not draw these volumes yet.
-- A baked film shows one side. There are no directions of movement between its pictures, so with few of them fast flames fade into one another instead of moving.
-- Up close, fast flames show faint stripes along the cells. Smaller cells or `detail` hide them.
+- A baked film shows one side.
 - Without `detail`, the sunny side of smoke that hides everything within a cell or two is a third too dark, or more. How much light arrives is known once for each cell there. With it, 3 to 9 % are missing.
 - `detail` needs smoke that is thick enough to hide what is behind it. On thin smoke it can hardly be seen.
+- The last dim fire of an explosion shows small squares up close. Its first flash is so bright that the heat of a pixel has only a dozen steps left for what glows after half a second.
 - `standard` and `high` runs of large scenes take minutes. Begin with `draft`.
 
 ## Tests
 
-`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, marks that drift as far as the wind, bumps that stay on the gas, edges that get narrower, sunlight in smoke against the depth that theory gives it, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It builds a fire with `detail`, and once more with deeper creases, which must not simulate again. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.
+`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, flames without stripes, thousands of bricks, the end of a loop against its beginning, marks that drift as far as the wind, bumps that stay on the gas, edges that get narrower, sunlight in smoke against the depth that theory gives it, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It builds a fire with `detail`, and once more with deeper creases, which must not simulate again. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, follows the lamp of a small explosion through a running game, and looks for anything of the studio in an exported one.

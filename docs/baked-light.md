@@ -96,7 +96,7 @@ And a grey ball in a room of plain walls, one of them red, with sun through a do
 | In the middle of the room | 3.2 | 3.7 |
 | In the sun beside a doorway | 6.0 | 7.4 |
 
-So baked probes are worth their bytes in shade, among lamps, and for the time they save in each frame. In the open and in the sun, live probes are as good or better. A baked probe doesn't know of the shadow that a moving thing itself casts. That is why the ball in the sun is too bright from below, by 23 steps where live light is by 12, and a person in a corner is too bright on the side of the walls.
+So baked probes are worth their bytes in shade, among lamps, and for the time they save in each frame. In the open and in the sun, live probes are as good or better. A baked probe doesn't know of the shadow that a moving thing itself casts. The underside of the ball in the sun is 23 steps of red too bright for that reason, where live light is 12: traced without its shadow, the ball is 8 steps brighter there than baked probes make it. The rest of the ball is up to 10 steps too dark either way, and why is not known. A person in a corner is too bright, perhaps because the person keeps light from the walls around them.
 
 Probes a metre apart take an eighth of the bytes and 10 s less to bake. The person is then 6.0, 12.0, 10.5, 8.9 and 4.3 off, and the ball in shade 5.3 and beside the red wall 5.6.
 
@@ -150,7 +150,7 @@ Measured in the room above, 19 fixed parts, 12 texels a metre, one atlas page of
 | Look for the worst place | 25 s or more for nine views |
 | The asset in the project | 0.6 MB for the walls, 0.3 MB with `shared`; 1.3 MB with the probes and a reflection volume |
 | Added to an exported game | 3.8 MB, 1.9 MB with `shared`; 0.58 and 0.31 MB when compressed with gzip. The probes of the air add 2.0 MB, never more than 2.1 MB in a level, and a reflection volume 0.13 MB |
-| Player without a bake | no growth that can be measured. The web player is 22.9 MB with this code and 23.2 MB without it, probably because the compiler inlines other functions |
+| Player without a bake | 63 KB more in the web player, 28.32 instead of 28.26 MB, and 22 KB with gzip. That is main before and after the modeler, the path tracer, baked light and the gas studio came in together. None of the authoring tools are in it |
 | Frame without a bake | unchanged: the median of five pairs is 0.07 ms more of 45 ms, which is noise |
 | Frame with a bake | 4.9 ms less of 48 ms at 2560 × 1440, because the baked surfaces read no probes. With a reflection volume too 5.2 ms less. Both are the median of seven pairs, of which none was slower |
 

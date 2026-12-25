@@ -105,7 +105,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model materials", join(
                 "Pictures show colors as the player's screen does, in the sun of a new project. Lamps of another color or a dark room change them there, so light the scene better instead of recoloring the model. Metal has no color but what it mirrors: `place` gives an empty scene a reflection probe. Elsewhere add one as large as the room to `environment.reflectionProbes`, or a sky image. What is seen through casts no shadow (glass, or `opacity` under 0.6) unless `shadow: true`.",
                 &["materials"],
-            ) + "\n\n## layers\n\n" + &own("layers") + "\n\n## shared\n\n" + &own("shared")),
+            ) + "\n\n## sizes\n\n" + &crate::kernel::finish::motif::sizes() + "\n\n## layers\n\n" + &own("layers") + "\n\n## shared\n\n" + &own("shared")),
         ];
         written.into_iter().map(|(name, text)| (name.to_owned(), text)).chain(recipes).collect()
     })

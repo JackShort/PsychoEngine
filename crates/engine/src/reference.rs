@@ -213,6 +213,7 @@ pub fn component(name:&str)->Result<Value>{
                   "soft":preset(range(0.,100.,"metres over which it fades into geometry behind it, 0 to go by its size"),json!(0.)),
                   "fade":pair(range(0.,1.,"share of the lifetime"),json!([0.,0.2]),"Shares of the lifetime spent fading in and out. Together at most 1."),
                   "zoom":pair(json!({"type":"number","minimum":0.01,"maximum":8}),json!([1.,1.]),"For a film shot through a lens that pulls back: width of the first frame as a share of radius, and the exponent with which it grows to all of it."),
+                  "motion":preset(range(0.,1.,"how far a full value of the surface's normal map moves a frame on toward the next while they blend, as a share of the frame: red to the right, green down, 128 for no motion. Fast gas then does not show twice. 0 without such a map"),json!(0.)),
                   "gas":on(false,"Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, the metallic map its heat and alpha how much it hides."),
                   "sunRight":on(false,"With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun."),
                   "fire":preset(range(0.,1000.,"with gas: brightness of what is hot"),json!(5.)),"fireColor":preset(color.clone(),json!("#ff7e23"))}});

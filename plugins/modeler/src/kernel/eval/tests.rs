@@ -440,3 +440,20 @@ fn cuts_in_a_row_take_the_same_materials_as_one_by_one() {
         }
     }
 }
+
+/// The border of a painted region parts the triangles that it crosses.
+#[test]
+fn a_painted_region_says_what_it_added() {
+    let source = "const skin = material(\"skin\", { color: \"#808080\" })\nconst white = material(\"white\", { color: \"#ffffff\" })\npart(\"ball\", sphere(1).paint(white, box(0.5, 0.5, 3)), { material: skin })\npart(\"other\", sphere(0.3).move([3, 0, 0]).paint(white, \"side\"), { material: skin })";
+    let doc = crate::kernel::recipe::run(source, &Default::default()).unwrap();
+    let mut cache = Cache::default();
+    let model = evaluate(&doc, &mut cache).unwrap().0;
+    let plain = crate::kernel::recipe::run("part(\"ball\", sphere(1))", &Default::default()).unwrap();
+    let plain = evaluate(&plain, &mut Cache::default()).unwrap().0.parts[0].solid.triangles.len();
+    let told = painted(&doc, &cache);
+    assert_eq!(told, [Painted { line: "Line 3: ".into(), part: "ball".into(), triangles: [plain, model.parts[0].solid.triangles.len()] }]);
+    assert!(told[0].triangles[1] > plain + 50, "{told:?}");
+    // A second build takes the shape from the cache and still says so.
+    evaluate(&doc, &mut cache).unwrap();
+    assert_eq!(painted(&doc, &cache), told);
+}

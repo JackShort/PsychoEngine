@@ -4,7 +4,8 @@ fluid.bake and fluid.export.
 A small fire is built, looked at in every channel, asked for its numbers,
 changed by a parameter and by a mistake, and run in too little memory. A long
 one becomes a job and is stopped. One that loops is baked twice, and exported in
-a game that must hold nothing of the studio.
+a game that must hold nothing of the studio. The lamp of a small explosion has to
+follow it in a running game.
 
 Needs scripts/native.sh and the engine. Takes a minute or two. Look at the
 pictures too, `--out` keeps them.
@@ -37,6 +38,13 @@ repeat({ seconds: 1, blend: 0.4 })
 detail({ size: 0.2 })
 """
 SKIN = FIRE.replace("fuel: 0.6 }", "fuel: 0.6, deep: 0.5 }") + "detail({ size: 0.2, depth: p.deep })\n"
+POP = """fluid({ cell: 0.05, seconds: 0.8 })
+ground()
+burst("pop", sphere(0.2).at(0, 0.25, 0), { fuel: 3, heat: 1500, smoke: 0.2, spread: 2 })
+burning({ rate: 5, expand: 2 })
+"""
+# A game that sets the effect off at tick 30 and again at tick 120.
+SET_OFF = "return {step(f){const t = f.tick; return {actors: {pop: {emitter: {rate: t >= 30 && t < 100 || t >= 120 ? 0.0001 : 0}}}}}}"
 # Words that only the simulator, its commands and its recipes have. The first two
 # are in the authoring player, so the search would find it.
 STUDIO = [b"the second simulation came out", b"the memory is full before the first picture", b"fluid.build", b"fluid.bake", b"fluid-studio", b"fluid_studio", b"warm: 1"]
@@ -105,7 +113,15 @@ def main():
             return c("session.attach")["revision"]
 
         def whole(answer):
-            return c("job.wait", job=answer["job"], timeoutMs=250000)["result"] if "job" in answer else answer
+            # On a busy computer a bake can take longer than one wait.
+            until = time.monotonic() + 1000
+            while "job" in answer and time.monotonic() < until:
+                state = c("job.wait", job=answer["job"], timeoutMs=250000)
+                if state["state"] not in ("queued", "running"):
+                    assert state["state"] == "succeeded", state
+                    return state["result"]
+            assert "job" not in answer, answer
+            return answer
 
         first = whole(c("fluid.build", base=head(), id="fire", source=FIRE, requestKey="fire"))
         print("built", {k: first[k] for k in ("digest", "bricks", "divergence", "hottest", "took", "card")})
@@ -157,7 +173,7 @@ def main():
             files = c("fluid.export", asset=asset, path=f"dist/{name}.png", requestKey=f"export-{name}")["files"]
             return [folder / f["path"] for f in files]
 
-        png, about = exported("round-film", "round")
+        png, about, *_ = exported("round-film", "round")
         assert json.loads(about.read_text())["sheet"] == sheet
         frames = pictures(png, sheet)
         steps = [apart(a, b) for a, b in zip(frames, frames[1:])]
@@ -165,9 +181,52 @@ def main():
         print(f"steps between pictures {min(steps):.2f} to {max(steps):.2f}, from the last to the first {seam:.2f}")
         assert 0 < seam <= max(steps), "the loop jumps"
 
+        # One that burns once has a lamp that follows it.
+        whole(c("fluid.build", base=head(), id="pop", source=POP, channels=[], views=[], requestKey="pop"))
+        pop = whole(c("fluid.bake", base=head(), id="pop", entity="pop", size=512, frames=16, requestKey="bake-pop", waitMs=250000))
+        # Gas this fast shows twice between two pictures, so the film says where it goes.
+        moves, blend = pop["emitter"]["simulation"]["sheet"].get("motion", 0), pop["blending"]
+        print("between two pictures", blend, moves)
+        assert blend["motion"] and moves > 0 and blend["moved"] < blend["faded"] * .8, blend
+        files = exported("pop-film", "pop")
+        assert [f.name for f in files] == ["pop.png", "pop.json", "pop-motion.png"], files
+        assert json.loads(files[1].read_text())["motion"]["reach"] == moves
+        light = pop["light"]
+        keys, peak = light["keys"], light["Light"]["lumens"]
+        print("a lamp", {k: light[k] for k in ("entity", "place")}, [(k["at"], k["lumens"]) for k in keys])
+        assert light["entity"] == "pop-light" and peak > 0 and max(k["lumens"] for k in keys) == peak and keys[-1]["lumens"] == 0, light
+
+        def lamp(ticks, key):
+            """How bright the lamp is in a running game, tick by tick."""
+            run, out = c("run.start", revision=head(), seat=0, requestKey=key)["run"], {}
+            for now, then in zip([0, *ticks], ticks):
+                c("run.step", run=run, expectedTick=now, ticks=then - now, requestKey=f"{key}-{then}")
+                out[then] = c("play.actors", run=run, id="pop-light", fields=["light"])["rows"][0]["light"]["lumens"]
+            return out
+
+        def planned(seconds):
+            after = next((i for i, k in enumerate(keys) if k["at"] > seconds), None)
+            if after is None:
+                return 0
+            a, b = keys[max(0, after - 1)], keys[after]
+            return a["lumens"] + (b["lumens"] - a["lumens"]) * max(0, seconds - a["at"]) / (b["at"] - a["at"])
+
+        seen = lamp([1, 4, 8, 15, 30, 70], "once")
+        off = {t: abs(v - planned((t - 1) / 60)) / peak for t, v in seen.items()}
+        print("lumens", seen)
+        assert all(x < .01 for x in off.values()) and max(seen.values()) > peak * .3 and seen[70] == 0, off
+        c("scene.patch", base=head(), requestKey="set-off", ops=[
+            dict(op="component.set", entity="pop", component="Emitter", value={**pop["emitter"], "rate": 0}),
+            dict(op="script.set", id="game", source=SET_OFF)])
+        late = lamp([10, 29, 38, 100, 119, 128], "late")
+        print("set off by the game", late)
+        assert late[10] == late[29] == late[100] == late[119] == 0 and late[38] > peak * .1 and abs(late[128] - late[38]) < peak * .01, late
+
         shutil.rmtree(folder / ".engine/fluid")
         again = whole(c("fluid.bake", base=head(), requestKey="again", **{**bake, "as": "again"}))
         assert exported("again", "again")[0].read_bytes() == png.read_bytes() and again["bytes"] == film["bytes"], "another film the second time"
+        whole(c("fluid.bake", base=head(), id="pop", size=512, frames=16, requestKey="pop-again", waitMs=250000, **{"as": "pop-again"}))
+        assert [f.read_bytes() for f in exported("pop-again", "pop-again")[::2]] == [f.read_bytes() for f in files[::2]], "another motion the second time"
         print(refused(lambda: c("fluid.export", asset="nothing", path="dist/no.png", requestKey="no"), "unknown_film"))
 
         built = await_build(c, c("build.create", revision=head(), requestKey="game"), 1800)

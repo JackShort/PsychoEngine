@@ -121,6 +121,8 @@ pub enum Op {
         faces: Vec<Vec<u32>>,
         /// Surface name of each face. One name covers all of them.
         #[serde(default)] names: Vec<String>,
+        /// Edges that turn by more degrees than this are hard.
+        #[serde(default, skip_serializing_if = "Option::is_none")] crease: Option<f64>,
     },
 
     // Solids from outlines. The outline lies in XZ for Y, XY for Z and ZY for

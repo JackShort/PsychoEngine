@@ -20,6 +20,9 @@ mod layer_tests;
 mod letters;
 mod metal;
 mod mineral;
+pub mod motif;
+#[cfg(test)]
+mod motif_tests;
 pub(in crate::kernel) mod noise;
 pub(crate) mod ray;
 mod repeat;
@@ -130,6 +133,8 @@ pub struct Finish {
     brush: Option<Arc<Vec<u8>>>,
     /// Layers that no face shows, and how to change that.
     idle: Vec<String>,
+    /// Patterns that the textures draw larger than life, or not at all.
+    fine: Vec<String>,
     /// Why wide faces of a large model do not repeat an image, if so.
     held: Option<String>,
 }
@@ -144,8 +149,17 @@ impl Finish {
     }
     /// What to do when the textures are too coarse to stand beside.
     pub fn advice(&self) -> Option<String> {
-        let all: Vec<String> = self.idle.iter().cloned().chain(self.held.clone().filter(|_| self.texel > CLOSE)).chain(self.coarse()).collect();
+        let all: Vec<String> = self.idle.iter().cloned().chain(self.fine()).chain(self.held.clone().filter(|_| self.texel > CLOSE)).chain(self.coarse()).collect();
         (!all.is_empty()).then(|| all.join(" "))
+    }
+    fn fine(&self) -> Option<String> {
+        const MOST: usize = 3;
+        if self.fine.is_empty() {
+            return None;
+        }
+        let more = if self.fine.len() > MOST { format!(" So it is with {} more.", self.fine.len() - MOST) } else { String::new() };
+        let sharper = if self.size() < 4096 { "Quality `ultra` with finish({ atlas: 4096 })" } else { "finish({ detail: { name: 3 } })" };
+        Some(format!("{}{more} {sharper} gives more texels.", self.fine[..self.fine.len().min(MOST)].join(" ")))
     }
     fn coarse(&self) -> Option<String> {
         if self.texel <= CLOSE {
@@ -377,7 +391,7 @@ pub fn finish(model: &mut Model, settings: &Map<String, Value>, options: &Option
     let masks = marks.as_ref().zip(packed).map(|(m, at)| Arc::new(ground.pack(model, m, at)));
     let brush = ground.brush(model, &|i| image.metal(i)).map(Arc::new);
     let texel = texel(ground.texels.size);
-    let mut done = Finish { uvs: ground.layout.uvs.clone(), textured: shapes.textured, lit, bright, image, tiles: vec![], coats: vec![Coat::default(); model.parts.len()], texel, wanted: wanted as u32, masks, brush, idle, held };
+    let mut done = Finish { uvs: ground.layout.uvs.clone(), textured: shapes.textured, lit, bright, image, tiles: vec![], coats: vec![Coat::default(); model.parts.len()], texel, wanted: wanted as u32, masks, brush, idle, fine: vec![], held };
     if let Some(w) = &ground.wide {
         done.tiles = w.wanted.iter().map(|&(m, level)| cache.tile(m, level, &alone[m as usize], options)).collect();
         for (i, m) in w.meshes.iter().enumerate().filter(|(_, m)| !m.of.is_empty()) {
@@ -392,6 +406,19 @@ pub fn finish(model: &mut Model, settings: &Map<String, Value>, options: &Option
         if ground.layout.filled <= 0. {
             // Every face repeats, so the shared image stands for nothing.
             done.texel = done.tiles.first().map_or(texel, |t| f64::from(t.size[0]) / t.image.size() as f64);
+        }
+    }
+    // A quick look has fewer texels, which says nothing about the real thing.
+    let real = if options.quality == Quality::Final { texel } else { last };
+    for (m, r) in alone.iter().enumerate().filter(|(m, _)| done.textured[*m] && pick.is_none()) {
+        let name = &model.materials[m].name;
+        let tile = done.tiles.iter().find(|t| t.material as usize == m);
+        let (drawn, texel) = tile.map_or((last, real), |t| [f64::from(t.size[0].max(t.size[1])) / t.image.size() as f64; 2].into());
+        let mut fitted = r.clone();
+        fitted.fit(drawn as f32);
+        done.fine.extend(motif::lost(name, r, fitted.scale, texel as f32));
+        for (l, f) in r.layers.iter().zip(&fitted.layers) {
+            done.fine.extend(motif::lost(&format!("{name}.{}", l.name), &l.recipe, f.recipe.scale, texel as f32));
         }
     }
     model.finish = Some(Arc::new(done));
@@ -653,9 +680,9 @@ impl Shapes {
     }
 }
 
-fn remember(l: &Layout, sky: &[f32]) -> Vec<u8> {
+fn remember(l: &Layout, seen: &[f32]) -> Vec<u8> {
     let mut p = Pack::default();
-    p.list(&[l.density, l.filled, l.area]).count(sky.len()).runs(bytemuck::cast_slice::<f32, u32>(sky));
+    p.list(&[l.density, l.filled, l.area]).list(seen);
     for i in 0..l.uvs.len() {
         p.list(&l.uvs[i]).count(l.twin[i]).count(l.charts[i].len());
         for c in &l.charts[i] {
@@ -669,8 +696,7 @@ fn recall(bytes: &[u8], parts: usize) -> Option<(Layout, Vec<f32>)> {
     let mut u = Unpack(bytes);
     let [density, filled, area] = u.list()?.try_into().ok()?;
     let mut l = Layout { density, filled, area, ..Layout::default() };
-    let texels = u.count()?;
-    let sky = u.runs::<u32>(texels)?.into_iter().map(f32::from_bits).collect();
+    let seen = u.list()?;
     for _ in 0..parts {
         l.uvs.push(u.list()?);
         l.twin.push(u.count()?);
@@ -678,7 +704,7 @@ fn recall(bytes: &[u8], parts: usize) -> Option<(Layout, Vec<f32>)> {
         l.charts.push((0..charts).map(|_| Some(Chart { triangles: u.list()?, uv: u.list()?, outline: u.list()? })).collect::<Option<_>>()?);
         l.loose.push(u.list::<u8>()?.into_iter().map(|l| l == 1).collect());
     }
-    Some((l, sky))
+    Some((l, seen))
 }
 
 impl Ground {
@@ -717,10 +743,15 @@ impl Ground {
         let most = if shapes.quality == Quality::Preview { 1024 } else { 4096 };
         let size = size(&layout, shapes).min(shapes.limit.map_or(most, |l| most.min(l.max(64) as usize)));
         let texels = Texels::new(model, &layout, &forms, size);
-        let open = open.filter(|o| o.len() == texels.face.len());
-        let sky = open.unwrap_or_else(|| sky(model, &texels, &shade, &world, shapes.quality, None));
+        // Only what the rays found is kept. A large texture has a hundred times
+        // as many texels, and they follow from it quickly.
+        let mut probes = Probes::new(&texels, &world, shapes.quality);
+        if !open.is_some_and(|o| probes.recall(&o)) {
+            probes.look(model, &shade, None);
+        }
+        let sky = probes.spread(&texels, &world);
         if let Some(s) = store.filter(|_| !known) {
-            s.put("ground", key, remember(&layout, &sky));
+            s.put("ground", key, remember(&layout, &probes.seen()));
         }
         let wide = shapes.coarse.as_ref().filter(|_| layout.loose.iter().flatten().any(|l| *l)).map(|c| Wide::new(model, &c.recipes, &layout, &forms, &shade, &world));
         Ok(Self { layout, forms, texels, sky, wide })
@@ -884,93 +915,123 @@ fn clear(model: &Model, m: Option<u32>) -> bool {
     m.and_then(|m| model.materials.get(m as usize)).is_some_and(|m| crate::kernel::preview::material::Look::of(m).clear())
 }
 
-/// Shadow changes slowly, so measure it at one texel in many and spread it
-/// over the neighbours that face the same way.
-fn sky(model: &Model, t: &Texels, shade: &Sky, world: &[Vec3], quality: Quality, far: Option<f32>) -> Vec<f32> {
-    let (cell, rays) = match quality {
-        Quality::Preview => ((t.size / 128).max(1), 24),
-        Quality::Final => ((t.size / 256).max(1), 64),
-    };
-    let across = t.size.div_ceil(cell);
-    struct Probe {
-        chart: u32,
-        part: u32,
-        p: Vec3,
-        n: Vec3,
-        open: f32,
-    }
-    // For each cell, the texel of every chart in it that lies most central.
-    let cells: Vec<Vec<Probe>> = (0..across * across)
-        .into_par_iter()
-        .map(|c| {
-            let (cx, cy) = (c % across * cell, c / across * cell);
-            let middle = (cell as f32 - 1.) * 0.5;
-            let mut best: Vec<(u32, f32, usize)> = vec![];
-            for y in 0..cell.min(t.size - cy) {
-                for x in 0..cell.min(t.size - cx) {
-                    let i = (cy + y) * t.size + cx + x;
-                    if t.face[i] == EMPTY {
-                        continue;
-                    }
-                    let chart = t.faces[t.face[i] as usize].chart;
-                    let d = (x as f32 - middle).powi(2) + (y as f32 - middle).powi(2);
-                    match best.iter_mut().find(|b| b.0 == chart) {
-                        Some(b) if d < b.1 => (b.1, b.2) = (d, i),
-                        Some(_) => {}
-                        None => best.push((chart, d, i)),
-                    }
-                }
-            }
-            best.into_iter()
-                .map(|(chart, _, i)| {
-                    let f = &t.faces[t.face[i] as usize];
-                    let at = t.at[i];
-                    Probe { chart, part: f.part, p: f.point(at) + world[f.part as usize], n: f.normal.lerp(f.smooth(at), 0.5).normalize_or(f.normal), open: 1. }
-                })
-                .collect()
-        })
-        .collect();
-    // All rays of one part in one call.
-    let mut cells = cells;
-    for part in 0..model.parts.len() as u32 {
-        let list: Vec<(usize, usize)> = cells
-            .iter()
-            .enumerate()
-            .flat_map(|(c, p)| p.iter().enumerate().filter(|(_, p)| p.part == part).map(move |(k, _)| (c, k)))
-            .collect();
-        if list.is_empty() {
-            continue;
-        }
-        let points: Vec<(Vec3, Vec3)> = list.iter().map(|&(c, k)| (cells[c][k].p, cells[c][k].n)).collect();
-        let open = match far {
-            Some(far) => shade.within(part as usize, &points, rays, far),
-            None => shade.open(part as usize, &points, rays),
+/// How much sky the texels see. Shadow changes slowly, so rays go from one
+/// place in every small square of the image, once for each chart in it. The
+/// texels between take what the places saw that face the same way.
+struct Probes {
+    cells: Vec<Vec<Probe>>,
+    /// Texels along a cell, cells along the image, and rays from each place.
+    cell: usize,
+    across: usize,
+    rays: u32,
+}
+struct Probe {
+    chart: u32,
+    part: u32,
+    p: Vec3,
+    n: Vec3,
+    open: f32,
+}
+impl Probes {
+    fn new(t: &Texels, world: &[Vec3], quality: Quality) -> Self {
+        let (cell, rays) = match quality {
+            Quality::Preview => ((t.size / 128).max(1), 24),
+            Quality::Final => ((t.size / 256).max(1), 64),
         };
-        list.iter().zip(open).for_each(|(&(c, k), o)| cells[c][k].open = o);
-    }
-    (0..t.size * t.size)
-        .into_par_iter()
-        .map(|i| {
-            if t.face[i] == EMPTY {
-                return 1.;
-            }
-            let f = &t.faces[t.face[i] as usize];
-            let (p, n) = (f.point(t.at[i]) + world[f.part as usize], f.smooth(t.at[i]));
-            let wide = f.right.length().max(f.up.length()) * cell as f32;
-            let (cx, cy) = ((i % t.size / cell) as i32, (i / t.size / cell) as i32);
-            let (mut sum, mut total) = (0., 1e-6);
-            for y in (cy - 2).max(0)..(cy + 3).min(across as i32) {
-                for x in (cx - 2).max(0)..(cx + 3).min(across as i32) {
-                    for probe in cells[y as usize * across + x as usize].iter().filter(|q| q.chart == f.chart) {
-                        let near = probe.p.distance_squared(p) / (wide * wide * 1.3).max(1e-18);
-                        let same = probe.n.dot(n).max(0.);
-                        let w = libm::expf(-near) * same * same * same + 1e-5 * same + 1e-9;
-                        sum += probe.open * w;
-                        total += w;
+        let across = t.size.div_ceil(cell);
+        // For each cell, the texel of every chart in it that lies most central.
+        let cells = (0..across * across)
+            .into_par_iter()
+            .map(|c| {
+                let (cx, cy) = (c % across * cell, c / across * cell);
+                let middle = (cell as f32 - 1.) * 0.5;
+                let mut best: Vec<(u32, f32, usize)> = vec![];
+                for y in 0..cell.min(t.size - cy) {
+                    for x in 0..cell.min(t.size - cx) {
+                        let i = (cy + y) * t.size + cx + x;
+                        if t.face[i] == EMPTY {
+                            continue;
+                        }
+                        let chart = t.faces[t.face[i] as usize].chart;
+                        let d = (x as f32 - middle).powi(2) + (y as f32 - middle).powi(2);
+                        match best.iter_mut().find(|b| b.0 == chart) {
+                            Some(b) if d < b.1 => (b.1, b.2) = (d, i),
+                            Some(_) => {}
+                            None => best.push((chart, d, i)),
+                        }
                     }
                 }
+                best.into_iter()
+                    .map(|(chart, _, i)| {
+                        let f = &t.faces[t.face[i] as usize];
+                        let at = t.at[i];
+                        Probe { chart, part: f.part, p: f.point(at) + world[f.part as usize], n: f.normal.lerp(f.smooth(at), 0.5).normalize_or(f.normal), open: 1. }
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { cells, cell, across, rays }
+    }
+    /// Send the rays. Things further than `far` do not count.
+    fn look(&mut self, model: &Model, shade: &Sky, far: Option<f32>) {
+        // All rays of one part in one call.
+        for part in 0..model.parts.len() as u32 {
+            let list: Vec<(usize, usize)> = self
+                .cells
+                .iter()
+                .enumerate()
+                .flat_map(|(c, p)| p.iter().enumerate().filter(|(_, p)| p.part == part).map(move |(k, _)| (c, k)))
+                .collect();
+            if list.is_empty() {
+                continue;
             }
-            (sum / total).clamp(0., 1.)
-        })
-        .collect()
+            let points: Vec<(Vec3, Vec3)> = list.iter().map(|&(c, k)| (self.cells[c][k].p, self.cells[c][k].n)).collect();
+            let open = match far {
+                Some(far) => shade.within(part as usize, &points, self.rays, far),
+                None => shade.open(part as usize, &points, self.rays),
+            };
+            list.iter().zip(open).for_each(|(&(c, k), o)| self.cells[c][k].open = o);
+        }
+    }
+    /// What each place saw, in an order that the layout alone decides.
+    fn seen(&self) -> Vec<f32> {
+        self.cells.iter().flatten().map(|p| p.open).collect()
+    }
+    /// The way back, if it is about these places.
+    fn recall(&mut self, seen: &[f32]) -> bool {
+        let fits = self.cells.iter().map(Vec::len).sum::<usize>() == seen.len();
+        if fits {
+            self.cells.iter_mut().flatten().zip(seen).for_each(|(p, o)| p.open = *o);
+        }
+        fits
+    }
+    /// The share of open sky at each texel.
+    fn spread(&self, t: &Texels, world: &[Vec3]) -> Vec<f32> {
+        let Self { cells, cell, across, .. } = self;
+        (0..t.size * t.size)
+            .into_par_iter()
+            .map(|i| {
+                if t.face[i] == EMPTY {
+                    return 1.;
+                }
+                let f = &t.faces[t.face[i] as usize];
+                let (p, n) = (f.point(t.at[i]) + world[f.part as usize], f.smooth(t.at[i]));
+                let wide = f.right.length().max(f.up.length()) * *cell as f32;
+                let (cx, cy) = ((i % t.size / cell) as i32, (i / t.size / cell) as i32);
+                let (mut sum, mut total) = (0., 1e-6);
+                for y in (cy - 2).max(0)..(cy + 3).min(*across as i32) {
+                    for x in (cx - 2).max(0)..(cx + 3).min(*across as i32) {
+                        for probe in cells[y as usize * across + x as usize].iter().filter(|q| q.chart == f.chart) {
+                            let near = probe.p.distance_squared(p) / (wide * wide * 1.3).max(1e-18);
+                            let same = probe.n.dot(n).max(0.);
+                            let w = libm::expf(-near) * same * same * same + 1e-5 * same + 1e-9;
+                            sum += probe.open * w;
+                            total += w;
+                        }
+                    }
+                }
+                (sum / total).clamp(0., 1.)
+            })
+            .collect()
+    }
 }

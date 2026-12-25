@@ -250,6 +250,14 @@ fn groups(solid: &Solid, mates: &[u32], facet_of: &[u32], facets: &[Facet]) -> (
             .fold(0f64, |m, b| m.max(b.2))
     };
     let blended = blends(solid, mates, facet_of, facets);
+    // The sharper of two says where a hard edge begins.
+    let corner = |f: u32, g: u32| {
+        let of = |f: u32| solid.surfaces[facets[f as usize].surface as usize].crease.map(|c| c.to_radians() + 1e-6);
+        match (of(f), of(g)) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(CORNER),
+        }
+    };
     let smooth = |h: usize, m: usize| {
         let (f, g) = (facet_of[h / 3], facet_of[m / 3]);
         if f == g {
@@ -262,11 +270,11 @@ fn groups(solid: &Solid, mates: &[u32], facet_of: &[u32], facets: &[Facet]) -> (
                 < match a {
                     SurfaceKind::Flat => unwrap::COPLANAR * 2.,
                     SurfaceKind::Curved | SurfaceKind::Bevel => FOLD,
-                    SurfaceKind::Free => CORNER,
+                    SurfaceKind::Free => corner(f, g),
                 };
         }
         if a == SurfaceKind::Free && b == SurfaceKind::Free {
-            return angle < CORNER;
+            return angle < corner(f, g);
         }
         if a == SurfaceKind::Bevel || b == SurfaceKind::Bevel {
             let [f, g] = [f, g].map(|f| facets[f as usize].surface);

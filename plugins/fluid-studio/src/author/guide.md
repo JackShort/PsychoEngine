@@ -126,16 +126,18 @@ repeat({ seconds: 2, blend: 0.8 })
 
 - With `entity` the effect is in the scene. `position` is where the recipe's origin goes. Without `entity`, put `emitter` from the answer on an entity at `place`, which counts from the recipe's origin.
 - A fire or a plume that stays needs `repeat` in its recipe. An explosion plays once when its emitter enters the scene. To set it off later, author it with `rate: 0` and set the rate above 0 from the game's script. Set it to 0 and up again for the next one.
-- `light` is a lamp as bright as the fire. Put it on an entity of its own at that `place`, as the film lights nothing around it. It is as weak beside the sun as a real fire. Raise its lumens for a scene that should glow at night.
+- A film lights nothing around it, so with `entity` a lamp `ENTITY-light` comes along, as bright as the fire. The lamp of an explosion follows it with the behavior `film-light`, and starts again whenever the emitter's rate goes from 0 to more. `light` in the answer has the lamp, its `place` and, for an explosion, its `keys` over time. `light: false` leaves it out.
+- The lamp is as weak beside the sun as a real fire. Raise its lumens, or those of its `keys`, for a scene that should glow at night. Baking with `entity` again sets them back.
 - The first picture in the answer has two rows: the film as stored, and what was drawn.
 - `sharpFrom` is the distance in metres where a pixel of the film is as large as one of the screen. Nearer than that it is soft.
 - `maxBytes` is what the film may take in the download. A sheet that is too large is halved until it fits. Fewer `frames` with the same `size` give each more pixels: 32 are often enough for smoke, a fast fire wants 64. `ease: 1.5` to 2 gives the start of an explosion more of them than its end.
+- `blending` compares pictures blended from their neighbors with the real ones, in steps of 255: `faded` without and `moved` with the motion between them, which the film gets where it helps.
 - `look({ smoke })` also decides how deep the shadows are: light bounces about in pale smoke and fills them. The emitter's `color` only tints. For soot bake dark smoke.
 - A film is a picture. It turns with the camera, so do not look at it from straight above, fly through it or let two walls cut it. Bake a `view` from above for a game that looks down.
 - Its side can be mirrored, as the sun decides which side is bright. Text, wind and anything that has to lean one way does not suit a film.
 - After a change to the recipe, bake again.
 
-`pe guide particles` and `pe describe component.Emitter` have the fields of the emitter. `fluid.export` writes the sheet as a PNG with a description for other programs.
+`pe guide particles` and `pe describe component.Emitter` have the fields of the emitter. `fluid.export` writes the sheet as a PNG with a description for other programs, and a second PNG with the motion between its pictures if the film has any.
 
 ## checks
 

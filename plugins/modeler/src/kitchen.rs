@@ -77,6 +77,7 @@ pub(crate) struct Made {
     pub(crate) logs: Vec<String>,
     /// Bevels that `fit` made narrower.
     pub(crate) narrowed: Vec<String>,
+    pub(crate) painted: Vec<crate::kernel::eval::Painted>,
     /// Library entries the recipe called.
     pub(crate) used: BTreeMap<String, BTreeSet<String>>,
     /// Restored parts that are still in use.
@@ -144,8 +145,9 @@ pub(crate) fn make(
     let (model, stats) = crate::kernel::eval::evaluate(&doc, &mut shapes).map_err(explain)?;
     run.notes.extend(crate::kernel::eval::notes(&doc, &shapes));
     let narrowed = crate::kernel::eval::narrowed(&doc, &shapes);
+    let painted = crate::kernel::eval::painted(&doc, &shapes);
     let images = images.of(&doc);
-    Ok(Made { images, own: run.doc, notes: run.notes, narrowed, logs: run.logs, used: run.used, doc, model, stats, kept, notices, recipe_ms, shapes_ms: millis(clock) })
+    Ok(Made { images, own: run.doc, notes: run.notes, narrowed, painted, logs: run.logs, used: run.used, doc, model, stats, kept, notices, recipe_ms, shapes_ms: millis(clock) })
 }
 /// Give a model its textures.
 pub(crate) fn dress(kitchen: &Kitchen, made: &mut Made, quality: Quality, limit: u32) -> Result<()> {

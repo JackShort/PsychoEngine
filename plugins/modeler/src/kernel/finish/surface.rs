@@ -182,6 +182,8 @@ pub struct Recipe {
     pub eye: bool,
     /// Fine bumps all over, in the normal and roughness images.
     pub relief: Option<Relief>,
+    /// Somebody chose the scale.
+    pub scaled: bool,
     /// Drawn by a material of the project, so nothing is painted here.
     pub shared: bool,
     /// What lies over it, from the bottom to the top.
@@ -213,7 +215,7 @@ fn spread(seed: f64) -> u32 {
 impl Recipe {
     pub fn new(m: Option<&Material>, all: &serde_json::Map<String, Value>) -> Self {
         let Some(m) = m else {
-            return Self { family: Plain, look: Look::clay(), wear: 0., dirt: 0., scale: 1., seed: 0, eye: false, relief: None, shared: false, layers: vec![] };
+            return Self { family: Plain, look: Look::clay(), wear: 0., dirt: 0., scale: 1., seed: 0, eye: false, relief: None, scaled: false, shared: false, layers: vec![] };
         };
         let number = |k: &str| m.settings.get(k).and_then(Value::as_f64).map(|x| x as f32);
         let whole = |k: &str| all.get(k).and_then(Value::as_f64).map(|x| x as f32);
@@ -234,6 +236,7 @@ impl Recipe {
                 "hammered" => Some(Relief::Hammered),
                 _ => None,
             }),
+            scaled: number("scale").is_some(),
             shared: m.shared.is_some(),
             layers: vec![],
         }
@@ -241,7 +244,7 @@ impl Recipe {
     /// Only what says how the pattern lies and where dirt gathers. The rest is
     /// blank.
     pub fn laid(&self) -> Self {
-        Self { look: Look::clay(), wear: 0., relief: None, layers: vec![], ..*self }
+        Self { look: Look::clay(), wear: 0., relief: None, scaled: false, layers: vec![], ..*self }
     }
     /// Glass keeps its one colour, so that it stays clear and smooth. An eye
     /// has a picture of its own, see `crate::kernel::eye`.
@@ -252,15 +255,9 @@ impl Recipe {
     /// finished image can show them.
     pub fn fit(&mut self, texel: f32) {
         self.layers.iter_mut().for_each(|l| l.recipe.fit(texel));
-        let unit = match self.family {
-            Leather => 0.0036,
-            Fabric => 0.0021,
-            Carbon => 0.0032,
-            Skin => 0.0032,
-            Foliage => 0.024,
-            _ => return,
-        };
-        self.scale *= (texel * 4.4 / (unit * self.scale)).clamp(1., 3.);
+        if let Some(m) = self.family.motif() {
+            self.scale *= m.growth(m.size * self.scale, texel);
+        }
     }
     /// How uneven age has made a surface. New things are even all over.
     pub fn age(&self) -> f32 {
@@ -334,12 +331,8 @@ impl Recipe {
     /// makes the surface rougher instead.
     fn bumps(&self, s: &Site, film: &mut Film) {
         let Some(relief) = self.relief else { return };
-        let unit = match relief {
-            Relief::Cast => 0.0045,
-            Relief::Sand => 0.0018,
-            Relief::Hammered => 0.016,
-        };
-        let size = unit * (s.texel * 4. / unit).clamp(1., 4.);
+        let motif = relief.motif();
+        let size = motif.size * motif.growth(motif.size, s.texel);
         let seen = holds(size, s.texel);
         let seed = self.seed + 61;
         let up = match relief {

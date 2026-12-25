@@ -287,7 +287,9 @@ impl Marks {
                 })
             }
             Measure::Cavities { width } => {
-                let open = super::sky(model, t, shade, world, quality, Some(*width));
+                let mut probes = super::Probes::new(t, world, quality);
+                probes.look(model, shade, Some(*width));
+                let open = probes.spread(t, world);
                 each(k, &|i| super::noise::smooth(0.04, 0.55, 1. - open[i]))
             }
             Measure::Near { part, width } => {

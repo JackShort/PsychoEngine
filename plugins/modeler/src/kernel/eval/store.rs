@@ -26,6 +26,9 @@ pub(super) enum Remark {
     /// How far a wall may be off where its inside follows the distance to all
     /// faces, because they do not meet when each one moves inward.
     Rounded(f64),
+    /// Triangles before and after a region was painted, whose border parts
+    /// those that it crosses.
+    Parted([usize; 2]),
 }
 /// Remarks to hold before those of other evaluations are dropped.
 const MOST_REMARKS: usize = 4096;

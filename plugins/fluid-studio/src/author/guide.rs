@@ -39,6 +39,7 @@ pub fn schema(op: &str, root: &mut Value) {
             say("as", "Name of the film among the assets. ID-film by default. The same name again replaces it.".into());
             say("entity", "An entity that gets the emitter. If there is none with this name, it is made.".into());
             say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
+            say("light", "false puts no lamp beside the emitter of `entity`.".into());
             say("view", format!("The side it is filmed from: a name ({}) or {{azimuth, elevation}}. From the front at the height of the gas by default.", names.join(", ")));
             say("frames", "Pictures in the film, 64 by default and 128 for more than 5 s. The particle blends each into the next.".into());
             say("ease", "From 1 to 8, for what does not loop. Above 1 the start gets more pictures than the end, 1.5 to 2 for an explosion. The film keeps its true speed. Default 1.".into());

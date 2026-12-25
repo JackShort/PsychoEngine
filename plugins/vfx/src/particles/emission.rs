@@ -88,7 +88,8 @@ impl SheetGpu {
             sheet.gas,
             sheet.sun_right,
         ];
-        let flags = flags.iter().enumerate().map(|(i, on)| u32::from(*on) << i).sum();
+        let flags: u32 = flags.iter().enumerate().map(|(i, on)| u32::from(*on) << i).sum();
+        let motion = (sheet.motion * 65535.).round() as u32;
         let tall = aspect * 2. * sheet.foot.max(1. - sheet.foot);
         Self {
             cells: vec4(
@@ -100,7 +101,7 @@ impl SheetGpu {
             play: vec4(sheet.fade[0], sheet.fade[1], sheet.turn, 1f32.hypot(tall)),
             form: vec4(aspect, sheet.foot, sheet.soft, sheet.zoom[0]),
             fire: linear(to_rgb(&sheet.fire_color)).extend(sheet.fire),
-            ids: [0, flags, sheet.zoom[1].to_bits(), sheet.ease.to_bits()],
+            ids: [0, flags | motion << 16, sheet.zoom[1].to_bits(), sheet.ease.to_bits()],
         }
     }
 }

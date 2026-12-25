@@ -95,7 +95,13 @@ def tool(send, name, /, **args):
 
 def build(sid,rev,key):
     job=cli("build.create",{"revision":rev,"requestKey":key},sid)
-    result=cli("job.wait",{"job":job["id"],"timeoutMs":65000},sid)
+    # The first build compresses the browser player on one thread. On a busy
+    # computer that takes longer than one wait.
+    until=time.monotonic()+400
+    while True:
+        result=cli("job.wait",{"job":job["id"],"timeoutMs":65000},sid)
+        if result["state"] not in ("queued","running") or time.monotonic()>until:
+            break
     assert result["state"]=="succeeded",result
     bid=result["build"]
     assert cli("build.verify",{"build":bid},sid)["verified"]>4

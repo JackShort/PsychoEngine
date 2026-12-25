@@ -1,13 +1,22 @@
 //! Slow results that outlive a command. They lie in `.engine/models` of the
-//! project, each under a digest of everything it was made from, and whatever
-//! was not used for the longest time goes first. Any file may be deleted at
-//! any time, and one that is damaged counts as missing.
+//! project, each under a digest of everything it was made from. When there are
+//! too many, those that another version of the program wrote go first, since
+//! nothing reads them any more, and then whatever was not used for the longest
+//! time. Any file may be deleted at any time, and one that is damaged counts
+//! as missing.
 use crate::kernel::keep::Keep;
 use engine::{project, store};
-use std::{fs, path::PathBuf, sync::OnceLock, time::SystemTime};
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::OnceLock,
+    time::SystemTime,
+};
 
 const FOLDER: &str = ".engine/models";
-/// All of them together, and one alone.
+/// All of them together, and one alone, as they lie on the disk.
 const MOST: u64 = 384 << 20;
 const LARGEST: usize = 96 << 20;
 
@@ -29,6 +38,11 @@ fn program() -> &'static [u8] {
         out
     })
 }
+/// What the names of its files have in common.
+fn tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| blake3::hash(program()).to_hex()[..12].to_owned())
+}
 impl Stash {
     pub fn of(root: &std::path::Path) -> Self {
         let open = || {
@@ -40,10 +54,10 @@ impl Stash {
     }
     fn path(&self, kind: &str, from: &[u8]) -> Option<PathBuf> {
         let mut h = blake3::Hasher::new();
-        for part in [program(), kind.as_bytes(), from] {
+        for part in [kind.as_bytes(), from] {
             h.update(&(part.len() as u64).to_le_bytes()).update(part);
         }
-        Some(self.folder.as_ref()?.join(format!("{kind}-{}", h.finalize().to_hex())))
+        Some(self.folder.as_ref()?.join(format!("{kind}-{}-{}", tag(), h.finalize().to_hex())))
     }
 }
 impl Keep for Stash {
@@ -57,10 +71,15 @@ impl Keep for Stash {
         }
         // The time says when it was used last.
         _ = fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
-        Some(all)
+        let mut out = vec![];
+        DeflateDecoder::new(&all[..]).read_to_end(&mut out).ok()?;
+        Some(out)
     }
-    fn put(&self, kind: &str, from: &[u8], mut made: Vec<u8>) {
-        let Some(path) = self.path(kind, from).filter(|_| made.len() <= LARGEST) else { return };
+    fn put(&self, kind: &str, from: &[u8], made: Vec<u8>) {
+        let Some(path) = self.path(kind, from) else { return };
+        // The quickest setting. Lists of points and numbers shrink to a third.
+        let mut small = DeflateEncoder::new(vec![], Compression::fast());
+        let Some(mut made) = small.write_all(&made).and_then(|()| small.finish()).ok().filter(|s| s.len() <= LARGEST) else { return };
         let own = blake3::hash(&made);
         made.extend(own.as_bytes());
         // Several commands may write the same at once.
@@ -76,11 +95,12 @@ impl Keep for Stash {
 impl Stash {
     fn trim(&self, most: u64) {
         let Some(list) = self.folder.as_ref().and_then(|f| fs::read_dir(f).ok()) else { return };
-        let mut all: Vec<(SystemTime, u64, PathBuf)> =
-            list.flatten().filter_map(|e| e.metadata().ok().filter(fs::Metadata::is_file).map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()))).collect();
+        let ours = |e: &fs::DirEntry| e.file_name().to_string_lossy().contains(&format!("-{}-", tag()));
+        let mut all: Vec<(bool, SystemTime, u64, PathBuf)> =
+            list.flatten().filter_map(|e| e.metadata().ok().filter(fs::Metadata::is_file).map(|m| (ours(&e), m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()))).collect();
         all.sort();
-        let mut size: u64 = all.iter().map(|e| e.1).sum();
-        for (_, len, path) in all {
+        let mut size: u64 = all.iter().map(|e| e.2).sum();
+        for (_, _, len, path) in all {
             if size <= most {
                 break;
             }
@@ -117,13 +137,35 @@ mod tests {
         assert!(stash.get("a", b"one").is_none() && !path.exists());
 
         for (k, age) in [(b"1", 30), (b"2", 20), (b"3", 10)] {
-            stash.put("n", k, vec![0; 100]);
+            stash.put("n", k, k.repeat(100));
             let at = SystemTime::now() - std::time::Duration::from_secs(age);
             fs::File::options().write(true).open(stash.path("n", k).unwrap()).unwrap().set_modified(at).unwrap();
         }
+        let size = |k: &[u8]| fs::metadata(stash.path("n", k).unwrap()).unwrap().len();
+        let three = size(b"1") + size(b"2") + size(b"3");
         // Used just now, so the second is the oldest.
-        assert!(stash.get("n", b"1").is_some());
-        stash.trim(300);
+        assert_eq!(stash.get("n", b"1"), Some(b"1".repeat(100)));
+        // What another version left goes before all of these, however new.
+        let folder = stash.folder.clone().unwrap();
+        let (left, old) = (folder.join("n-0123456789ab-77"), folder.join("ground-77"));
+        [&left, &old].into_iter().for_each(|p| fs::write(p, [0; 100]).unwrap());
+        stash.trim(three);
+        assert!(!left.exists() && !old.exists());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        stash.trim(three - 1);
         assert_eq!([b"1", b"2", b"3"].map(|k| stash.get("n", k).is_some()), [true, false, true]);
+    }
+
+    /// Most of a mask is all or nothing.
+    #[test]
+    fn what_repeats_takes_little_room() {
+        let lab = crate::tests::Lab::new();
+        let stash = Stash::of(&lab.project_root());
+        let mut p = Pack::default();
+        p.list(&(0..40_000u32).map(|i| if i % 1000 < 900 { 0. } else { (i % 1000 - 900) as f32 / 100. }).collect::<Vec<f32>>());
+        stash.put("a", b"net", p.0.clone());
+        let size = fs::metadata(stash.path("a", b"net").unwrap()).unwrap().len() as usize;
+        assert!(size * 5 < p.0.len(), "{size} of {}", p.0.len());
+        assert_eq!(stash.get("a", b"net"), Some(p.0));
     }
 }

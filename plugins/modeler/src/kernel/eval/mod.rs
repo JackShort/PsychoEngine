@@ -106,6 +106,34 @@ pub fn narrowed(doc: &Doc, cache: &Cache) -> Vec<String> {
     };
     remarks(doc, cache).into_iter().filter_map(tell).collect()
 }
+/// A region that was painted: its line, its part, and the triangles before and
+/// after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Painted {
+    pub line: String,
+    pub part: String,
+    pub triangles: [usize; 2],
+}
+/// Every painted region of the document, the costliest first.
+pub fn painted(doc: &Doc, cache: &Cache) -> Vec<Painted> {
+    let tell = |(part, line, remark, _): (&str, String, &Remark, &Op)| match remark {
+        Remark::Parted(triangles) => Some(Painted { line, part: part.into(), triangles: *triangles }),
+        _ => None,
+    };
+    let mut all: Vec<Painted> = remarks(doc, cache).into_iter().filter_map(tell).collect();
+    all.sort_by_key(|p| std::cmp::Reverse(p.triangles[1].saturating_sub(p.triangles[0])));
+    all
+}
+/// The shape whose region a node painted, if it is such a node. The recipe's
+/// `paint` with a region cuts it out, paints what it cut and joins the two.
+fn repainted(doc: &Doc, node: usize) -> Option<Ref> {
+    let op = |r: Ref| &doc.nodes[r as usize].op;
+    let Op::Union { items } = op(node as Ref) else { return None };
+    let [rest, patch] = items[..] else { return None };
+    let (Op::Cut { from, tools, .. }, Op::Paint { of, .. }) = (op(rest), op(patch)) else { return None };
+    let Op::Intersect { items } = op(*of) else { return None };
+    (tools.len() == 1 && items[..] == [*from, tools[0]]).then_some(*from)
+}
 /// Every remark on the document with its part and line.
 fn remarks<'a>(doc: &'a Doc, cache: &'a Cache) -> Vec<(&'a str, String, &'a Remark, &'a Op)> {
     let (plan, hashes) = (Plan::new(doc), hash::nodes(doc));
@@ -289,6 +317,16 @@ impl Shapes {
                             cache.remark(self.hashes[w.node], remark);
                         }
                         done.ran.into_iter().for_each(|i| ran[i] = true);
+                        if let Some(from) = repainted(doc, w.node).map(|r| self.hashes[r as usize]) {
+                            let before = self.ready.get(&from).cloned().or_else(|| match cache.get(&from) {
+                                Some(Item::Shape(s)) => Some(s),
+                                _ => None,
+                            });
+                            if let Some(before) = before {
+                                let after = done.shapes.iter().find(|s| s.0 == w.node).map_or(0, |s| s.1.solid.triangles.len());
+                                cache.remark(self.hashes[w.node], Remark::Parted([before.solid.triangles.len(), after]));
+                            }
+                        }
                         for (i, shape) in done.shapes {
                             cache.put(self.hashes[i], Item::Shape(shape.clone()));
                             self.ready.insert(self.hashes[i], shape);

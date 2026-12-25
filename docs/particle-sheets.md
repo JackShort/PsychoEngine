@@ -43,6 +43,12 @@ The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds
 
 An explosion starts small and ends large, so a fixed view wastes most of the early frames. Film it with a lens that widens as the gas grows, about the point given by `foot`, and tell the emitter how: with `zoom: [start, power]`, frame `f` of `n` shows `start + (1 - start) * (f / (n - 1)) ^ power` of the full width. The particle then grows by the same amount, and two frames blend at the same scale.
 
+## Motion between the frames
+
+Gas that crosses much of its width from one frame to the next shows twice while they blend. A map of its motion prevents that: the particle moves both frames toward each other as it fades. The surface's normal map holds it. Red is motion to the right and green motion down, on the way from each frame to the next, by where a thing is half way there, with 128 for none. `motion` says what share of the frame's width and height a full value stands for. The motion of the last frame leads to the first one of a loop.
+
+The map takes no more memory on the graphics card, as every surface has one, and the draw reads the surface once more a pixel. `fluid.bake` finds the motion by itself and adds it where it helps.
+
 ## Cost
 
 Compute passes sort the particles, and only while there are any: two for up to 2,048 of them, four for up to 4,096 and 22 for 65,536. On an Apple M2 Max that takes under 0.1 ms of GPU time for 1,000 particles and about 0.5 ms for 100,000. The draw reads the surface up to four times a pixel. Large pictures on top of one another cost the most: prefer ten particles of a rich film to a hundred of a poor one. A scene without a sheet binds no surfaces and compiles none of this.

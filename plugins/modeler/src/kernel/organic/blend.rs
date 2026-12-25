@@ -174,7 +174,7 @@ fn finish(mut web: Web, all: &[&Solid], field: &Field, grid: &Grid) -> Solid {
         .map(|s| {
             let one = |x: &Surface| {
                 *known.entry((x.name.clone(), x.material)).or_insert_with(|| {
-                    surfaces.push(Surface { kind: SurfaceKind::Free, ..x.clone() });
+                    surfaces.push(Surface { kind: SurfaceKind::Free, crease: None, ..x.clone() });
                     surfaces.len() as u32 - 1
                 })
             };

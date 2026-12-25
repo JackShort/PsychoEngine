@@ -149,6 +149,8 @@ interface EmitterSheet {
   fade?:Vec2,
   /** For a film shot through a lens that pulls back: width of the first frame as a share of radius, and the exponent with which it grows. Default [1,1]. */
   zoom?:Vec2,
+  /** How far a full value of the surface's normal map moves a frame on toward the next while they blend, as a share of the frame. Default 0, no such map. */
+  motion?:number,
   /** Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, metallic its heat, alpha how much it hides. */
   gas?:boolean,
   /** With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun. */

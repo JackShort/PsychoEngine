@@ -9,7 +9,8 @@ struct Sheet{
     form:vec4f,
     // Linear colour of its fire, and its brightness.
     fire:vec4f,
-    // One-based material layer (0 while there is none), flags, bits of the exponent by which the
+    // One-based material layer (0 while there is none), flags with the reach of the motion
+    // in the upper half, bits of the exponent by which the
     // width grows, bits of the exponent by which the film slows down.
     ids:vec4u,
 }

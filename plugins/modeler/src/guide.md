@@ -104,7 +104,7 @@ finish({ levels: [6000, { triangles: 800, error: mm(8) }, { triangles: 300, maps
 - `model.export` writes the levels of a recipe into the file with `MSFT_lod`, so programs that do not know it show the full model. `level: 1` writes one level as a file of its own.
 - Importing a model again starts without levels. Send `model.levels` once more.
 
-**From your own numbers.** `model.mesh` makes an asset from lists that a script computed, and `mesh(points, faces)` a solid inside a recipe:
+**From your own numbers.** `model.mesh` makes an asset from lists that a script computed, and `mesh(points, faces, { crease: 40 })` a solid inside a recipe, where edges that turn by more than `crease` are hard. Without it `mesh` finds the flat and the round surfaces by itself:
 
 ```json
 {"name":"model.mesh","args":{"base":"r_…","id":"wedge","mesh":{"positions":[0,0,0, 1,0,0, 0,1,0, 0,0,1],"triangles":[0,2,1, 0,1,3, 0,3,2, 1,2,3]},"materials":[{"name":"steel","color":"#8a8f98","metallic":1}],"requestKey":"wedge-1"}}

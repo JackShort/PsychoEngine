@@ -16,7 +16,7 @@ const FAINT: f32 = 0.03;
 /// so that nobody sees where it was cut.
 const FADE: f32 = 0.05;
 
-type Rgb = [f32; 3];
+pub type Rgb = [f32; 3];
 
 /// One picture as drawn: light of the sun and the sky that it throws back and
 /// how much it hides, then the light of its fire.
@@ -110,6 +110,22 @@ fn heat(scale: &[f32], light: f32) -> u8 {
     let below = above.saturating_sub(1);
     (if light - scale[below] < scale[above] - light { below } else { above }) as u8
 }
+/// The heat that looks most like the drawn fire, in front of something dark and
+/// of something light. A thin veil of white gas is as bright as thick orange
+/// gas, so the same brightness alone would give it an orange rim.
+fn alike(glows: &[Rgb], same: u8, cover: f32, drawn: Rgb) -> u8 {
+    let seen = |c: &Rgb, back: f32| {
+        let left = back * (1. - hides(cover, *c));
+        c.map(|x| ((x + left) / (1. + x + left)).sqrt())
+    };
+    let wanted = [0.02, 0.3].map(|back| (back, seen(&drawn, back)));
+    let off = |h: u8| -> f32 { wanted.iter().map(|(back, w)| { let s = seen(&glows[usize::from(h)], *back); (0..3).map(|k| (s[k] - w[k]).powi(2)).sum::<f32>() }).sum() };
+    (same.saturating_sub(40)..=same.saturating_add(40)).map(|h| (off(h), h)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(same, |b| b.1)
+}
+/// How much a particle hides of what is behind it.
+fn hides(cover: f32, flame: Rgb) -> f32 {
+    cover.max(0.9 * (flame[0].max(flame[1]).max(flame[2]) * 1.4).clamp(0., 1.))
+}
 
 impl Plane {
     pub fn new(width: u32, height: u32, light: &[u8], glow: Option<&[u8]>) -> Self {
@@ -202,6 +218,7 @@ impl Sheet {
         let edge = planes.first().map_or(0, |p| p.width * columns);
         let mut out = Self { edge, rgba: vec![0; (edge * edge * 4) as usize], heat: vec![0; (edge * edge) as usize] };
         let scale = fire.scale();
+        let glows: Vec<Rgb> = (0..=255u8).map(|h| fire.glow(f32::from(h) / 255.)).collect();
         for (n, plane) in planes.iter().enumerate() {
             let n = n as u32;
             let (x0, y0) = (n % columns * plane.width, n / columns * plane.height);
@@ -215,7 +232,9 @@ impl Sheet {
                 // surface keep them best.
                 out.rgba[4 * at..4 * at + 4].copy_from_slice(&[sun, ((u16::from(sun) + u16::from(sky)) / 2) as u8, sky, cover]);
                 if fire.strength > 0. {
-                    out.heat[at] = heat(&scale, lum([t[3], t[4], t[5]]) * BODY);
+                    let drawn = [t[3], t[4], t[5]].map(|x| x * BODY);
+                    let same = heat(&scale, lum(drawn));
+                    out.heat[at] = if same > 0 { alike(&glows, same, t[2].clamp(0., 1.), drawn) } else { 0 };
                 }
             }
         }
@@ -260,8 +279,8 @@ pub struct Scene {
 }
 impl Scene {
     pub const DAY: Self = Self { sun: [3.6, 3.4, 3.], sky: [0.35, 0.45, 0.6], back: [0.12, 0.14, 0.17] };
-    fn show(&self, sun: f32, sky: f32, cover: f32, flame: Rgb, smoke: Rgb) -> Rgb {
-        let hide = cover.max(0.9 * (flame[0].max(flame[1]).max(flame[2]) * 1.4).clamp(0., 1.));
+    pub fn show(&self, sun: f32, sky: f32, cover: f32, flame: Rgb, smoke: Rgb) -> Rgb {
+        let hide = hides(cover, flame);
         std::array::from_fn(|k| smoke[k] * (self.sun[k] * SUN * sun + self.sky[k] * SKY * sky) * cover + flame[k] + self.back[k] * (1. - hide))
     }
     /// The drawn numbers in the same light, without a sheet between.
@@ -272,21 +291,24 @@ impl Scene {
         }).collect()
     }
 }
-/// Light that the fire sends each way, on average over the film, as a lamp's
-/// at a distance of 1 m, and how high above the particle its middle is. `size`
-/// is that of the picture at each moment.
-pub fn shine(planes: &[Plane], foot: f32, size: impl Fn(usize) -> [f32; 2]) -> (Rgb, f32) {
-    let (mut light, mut high) = ([0f32; 3], 0f32);
+/// Light that the fire sends each way at each moment, as a lamp's at a distance
+/// of 1 m, and how high above the particle the middle of all of it is. `size` is
+/// that of the picture at each moment.
+pub fn shine(planes: &[Plane], foot: f32, size: impl Fn(usize) -> [f32; 2]) -> (Vec<Rgb>, f32) {
+    let (mut lights, mut high) = (vec![], 0f32);
     for (i, p) in planes.iter().enumerate() {
         let [w, h] = size(i);
-        let area = w * h / p.texels.len() as f32 * BODY / planes.len() as f32;
+        let area = w * h / p.texels.len() as f32 * BODY;
+        let mut light = [0f32; 3];
         for (n, t) in p.texels.iter().enumerate() {
             let c = [t[3], t[4], t[5]].map(|x| x * area);
             (0..3).for_each(|k| light[k] += c[k]);
             high += lum(c) * (1. - foot - ((n as u32 / p.width) as f32 + 0.5) / p.height as f32) * h;
         }
+        lights.push(light);
     }
-    (light, high / lum(light).max(1e-9))
+    let all: f32 = lights.iter().map(|l| lum(*l)).sum();
+    (lights, high / all.max(1e-9))
 }
 /// Bytes of a color on the screen, with a film's curve.
 pub fn screen(c: Rgb) -> [u8; 3] {
@@ -329,8 +351,11 @@ mod tests {
         let sheet = Sheet::new(std::slice::from_ref(&plane), 1, &fire);
         let smoke = [0.2; 3];
         let (a, b) = (Scene::DAY.studio(&plane, smoke), sheet.play(1, 1, 0, &fire, smoke, &Scene::DAY));
-        let apart: Vec<f32> = a.iter().zip(&b).map(|(a, b)| (lum(*a) - lum(*b)).abs() / (0.2 + lum(*a))).collect();
-        assert!(apart.iter().all(|x| *x < 0.1), "{apart:?}");
+        // Color counts as much as brightness, so that is compared on the screen.
+        let apart: Vec<f32> = a.iter().zip(&b).map(|(a, b)| screen(*a).iter().zip(screen(*b)).map(|(a, b)| f32::from(a.abs_diff(b))).sum::<f32>() / 3.).collect();
+        let most = apart.iter().copied().fold(0., f32::max);
+        println!("apart by {:.2} steps, {most:.2} at worst", apart.iter().sum::<f32>() / apart.len() as f32);
+        assert!(most < 10., "{apart:?}");
     }
     #[test]
     fn a_number_that_is_none_is_noticed() {
@@ -347,6 +372,21 @@ mod tests {
         let sheet = Sheet::new(std::slice::from_ref(&plane), 1, &fire);
         let [r, g, b] = fire.glow(f32::from(sheet.heat[255]) / 255.);
         assert!((g / r - 0.35).abs() < 0.12 && b / r < 0.25, "{fire:?} {r} {g} {b}");
+    }
+    #[test]
+    fn a_thin_veil_of_white_gas_gets_no_orange_rim() {
+        // White gas that is as bright as orange gas of the same film, and
+        // hides nearly nothing.
+        let fire = Fire { strength: 29., color: [255, 166, 50] };
+        let veil = [0.01, 0.01, 0.05, 0.3, 0.27, 0.2];
+        let plane = Plane { width: 8, height: 8, texels: vec![veil; 64] };
+        let sheet = Sheet::new(std::slice::from_ref(&plane), 1, &fire);
+        let blue = |c: Vec<Rgb>| f32::from(screen(c[0])[2]);
+        let drawn = blue(Scene::DAY.studio(&plane, [0.2; 3]));
+        let same = heat(&fire.scale(), lum([0.3, 0.27, 0.2]) * BODY);
+        let before = f32::from(screen(Scene::DAY.show(0.2, 0.2, 0.05, fire.glow(f32::from(same) / 255.), [0.2; 3]))[2]);
+        let now = blue(sheet.play(1, 1, 0, &fire, [0.2; 3], &Scene::DAY));
+        assert!((now - drawn).abs() < 0.8 * (before - drawn).abs(), "drawn {drawn}, by brightness alone {before}, now {now}");
     }
     #[test]
     fn a_smaller_lens_cuts_out_what_it_shows() {
@@ -372,7 +412,7 @@ mod tests {
         p.texels[6 * 8 + 4] = [0., 0., 0., 2., 1., 0.];
         // A pixel of 0.25 by 0.5 m, 1.5 pixels above the lower edge.
         let (light, high) = shine(&[p], 0., |_| [2., 4.]);
-        assert_eq!((light, high), ([2. * 0.125 * BODY, 0.125 * BODY, 0.], 0.75));
+        assert_eq!((light, high), (vec![[2. * 0.125 * BODY, 0.125 * BODY, 0.]], 0.75));
     }
     #[test]
     fn cold_air_beside_a_flame_stays_dark() {

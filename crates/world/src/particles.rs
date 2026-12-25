@@ -212,6 +212,10 @@ pub struct Sheet {
     /// Width of the first frame as a share of `radius`, and the exponent with which it grows to
     /// all of it, for a film shot through a lens that pulls back. `[1, 1]` for any other.
     pub zoom: [f32; 2],
+    /// How far a full value of the surface's normal map moves a frame on toward the next while
+    /// they blend, as a share of the frame's width and height (0 = the map says nothing; 0..1).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub motion: f32,
     /// Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from
     /// the sky, metallic its heat and alpha how much it hides.
     pub gas: bool,
@@ -241,6 +245,7 @@ impl Default for Sheet {
             soft: 0.,
             fade: [0., 0.2],
             zoom: [1., 1.],
+            motion: 0.,
             gas: false,
             sun_right: false,
             fire: 5.,
@@ -283,11 +288,12 @@ impl Sheet {
         }
         if !range(self.zoom[0], 0.01, 1.)
             || !range(self.zoom[1], 0.05, 8.)
+            || !range(self.motion, 0., 1.)
             || !range(self.fire, 0., 1000.)
             || !crate::valid_color(&self.fire_color)
         {
             return Err(
-                "sheet requires zoom [0.01..1, 0.05..8], fire 0..1000 and a #RRGGBB fireColor"
+                "sheet requires zoom [0.01..1, 0.05..8], motion 0..1, fire 0..1000 and a #RRGGBB fireColor"
                     .into(),
             );
         }
@@ -2174,7 +2180,7 @@ mod tests {
         with(&|s| s.frames = 64).unwrap();
         with(&|s| s.zoom = [0.36, 0.42]).unwrap();
         assert_eq!((sheet.frame_count(), Sheet { frames: 9, ..sheet.clone() }.frame_count()), (64, 9));
-        let wrong: [&dyn Fn(&mut Sheet); 11] = [
+        let wrong: [&dyn Fn(&mut Sheet); 12] = [
             &|s| s.surface.clear(),
             &|s| s.columns = 0,
             &|s| s.rows = 33,
@@ -2185,6 +2191,7 @@ mod tests {
             &|s| s.foot = f32::NAN,
             &|s| s.fade = [0.6, 0.5],
             &|s| s.zoom = [0., 1.],
+            &|s| s.motion = 1.5,
             &|s| s.fire_color = "orange".into(),
         ];
         for (i, edit) in wrong.iter().enumerate() {
@@ -2199,6 +2206,8 @@ mod tests {
         let text = serde_json::to_string(&Config::default()).unwrap();
         assert!(["sheet", "sizeSpread", "outward"].iter().all(|k| !text.contains(k)), "{text}");
         let read: Config = serde_json::from_str(r#"{"sheet":{"surface":"film","loop":true,"sunRight":true}}"#).unwrap();
-        assert!(read.sheet.is_some_and(|s| s.looped && s.sun_right && s.columns == 8));
+        let read = read.sheet.unwrap();
+        assert!(read.looped && read.sun_right && read.columns == 8);
+        assert!(!serde_json::to_string(&read).unwrap().contains("motion"), "sheets without it are stored as before");
     }
 }

@@ -126,6 +126,32 @@ fn image(
         gl::image::Source::Uri { uri, .. } => source.decode(&external(files, file, uri)?),
     }
 }
+/// The images inside the file that more than one material wears, unless the
+/// settings have a say in what a material wears.
+fn shared<'a>(doc: &gl::Document, buffers: &'a [Vec<u8>], settings: &Value) -> Vec<&'a [u8]> {
+    if !settings["maps"].is_null() || !settings["materials"].is_null() {
+        return vec![];
+    }
+    let mut worn = BTreeMap::<usize, BTreeSet<Option<usize>>>::new();
+    for m in doc.materials() {
+        let pbr = m.pbr_metallic_roughness();
+        let maps = [
+            pbr.base_color_texture().map(|t| t.texture()),
+            pbr.metallic_roughness_texture().map(|t| t.texture()),
+            m.normal_texture().map(|t| t.texture()),
+            m.occlusion_texture().map(|t| t.texture()),
+            m.emissive_texture().map(|t| t.texture()),
+        ];
+        for t in maps.into_iter().flatten() {
+            worn.entry(t.source().index()).or_default().insert(m.index());
+        }
+    }
+    let inside = |i: usize| match doc.images().nth(i)?.source() {
+        gl::image::Source::View { view, .. } => buffers.get(view.buffer().index())?.get(view.offset()..view.offset() + view.length()),
+        gl::image::Source::Uri { .. } => None,
+    };
+    worn.iter().filter(|(_, m)| m.len() > 1).filter_map(|(&i, _)| inside(i)).collect()
+}
 fn material_name(m: &gl::Material) -> String {
     m.name()
         .map(str::to_owned)
@@ -1126,6 +1152,9 @@ impl Source {
             budget: lightmap::Budget::default(),
             usage: map_usage(&doc, &buffers, &mapping, settings),
         };
+        if let Ok(limit) = surfaces::texture_edge(settings) {
+            self.read_ahead(&shared(&doc, &buffers, settings), limit);
+        }
         let mut skins = BTreeMap::new();
         for n in doc.nodes() {
             let Some(&index) = mapping.get(&n.index()) else {

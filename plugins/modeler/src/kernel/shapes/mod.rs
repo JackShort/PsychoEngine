@@ -50,7 +50,7 @@ pub fn build_noted(op: &Op) -> Result<(Solid, Option<String>)> {
         Op::Revolve { profile, axis, angle, segments } => revolve::revolve(profile, *axis, *angle, *segments),
         Op::Sweep { profile, path, scale, twist, segments } => sweep::sweep(profile, path, scale, *twist, *segments),
         Op::Loft { sections, smooth, segments } => loft::loft(sections, *smooth, *segments),
-        Op::Mesh { points, faces, names } => mesh::mesh(points, faces, names),
+        Op::Mesh { points, faces, names, crease } => mesh::mesh(points, faces, names, *crease),
         _ => Err(Fault::new("not_a_shape", "This operation is not built from numbers alone.")),
     }?;
     let solid = finish(solid).map_err(|(s, e)| cross::pinched(op, &s).unwrap_or(e))?;

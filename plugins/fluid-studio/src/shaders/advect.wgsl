@@ -53,6 +53,28 @@ fn own_speed(b:u32,c:vec3i)->vec3f{
  for(var a=0u;a<3u;a++){v[a]=.5*(v[a]+speed_of(cell(b,c+AXES[a]),a));}
  return v;
 }
+// Whirls smaller than a cell mix its gas with its neighbors', the more the
+// faster the flow changes here (Smagorinsky 1963). The drift alone mixes along
+// the way that the gas goes and not across it, so flames that rise straight up
+// would part into stripes as wide as a cell. `calm` does the same for the
+// speed. The square of his constant, 0.24.
+const MIXING:f32=.06;
+// The share of the difference to each neighbor that is gone after this step.
+fn mixing(b:u32,c:vec3i)->f32{
+ var s=0.;
+ for(var a=0u;a<3u;a++){
+  let d=speed_of(cell(b,c+AXES[a]),a)-speed_of(cell(b,c),a);s+=2.*d*d;
+  let e=(a+1u)%3u;let A=AXES[a];let E=AXES[e];
+  // Across two opposite edges, as differences over two cells miss what
+  // changes from one to the next.
+  for(var k=0;k<2;k++){
+   let q=c+k*(A+E);
+   let o=speed_of(cell(b,q),a)-speed_of(cell(b,q-E),a)+speed_of(cell(b,q),e)-speed_of(cell(b,q-A),e);
+   s+=.5*o*o;
+  }
+ }
+ return min(MIXING*sqrt(s)*step.dt/step.h,.125);
+}
 @compute @workgroup_size(8,8,4) fn gas_there(id:Id){
  let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);
  if kinds[i]>=SOLID{to[i]=vec4f(0.);return;}
@@ -65,7 +87,10 @@ fn own_speed(b:u32,c:vec3i)->vec3f{
  let p=vec3f(c)+.5;let own=own_speed(b,c);
  let came=gas_at(b,trace(b,p,own,1.),false);
  let again=gas_at(b,trace(b,p,own,-1.),true).value;
- to[i]=clamp(there[i]+.5*(from_[i]-again),came.low,came.high);
+ var out=clamp(there[i]+.5*(from_[i]-again),came.low,came.high);
+ let share=mixing(b,c);
+ for(var a=0u;a<3u;a++){for(var k=-1;k<2;k+=2){let j=cell(b,c+k*AXES[a]);if j>=512u&&kinds[j]<SOLID{out+=share*(there[j]-there[i]);}}}
+ to[i]=out;
 }
 fn flow_at(b:u32,p:vec3f,a:u32,back:bool)->vec3f{
  let q=p-select(vec3f(.5),vec3f(0.),vec3u(0u,1u,2u)==vec3u(a));

@@ -972,6 +972,39 @@ mod tests {
             queue.write_buffer(&rig.uniform, 0, bytemuck::bytes_of(&frame));
             Some(Self { pipelines: VfxParticleHost.create_pipelines(&device), device, queue, rig, frame })
         }
+        /// Another film: its colors and its response, `edge` texels wide.
+        fn film(&mut self, edge: u32, maps: [&[u8]; 2]) {
+            for (i, texels) in maps.into_iter().enumerate() {
+                let texture = self.device.create_texture(&w::TextureDescriptor {
+                    label: Some("film"),
+                    size: w::Extent3d { width: edge, height: edge, depth_or_array_layers: 2 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: w::TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                self.queue.write_texture(
+                    w::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: w::Origin3d { x: 0, y: 0, z: 1 },
+                        aspect: w::TextureAspect::All,
+                    },
+                    texels,
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(edge * 4), rows_per_image: Some(edge) },
+                    w::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
+                );
+                self.rig.maps[i] = texture.create_view(&w::TextureViewDescriptor {
+                    dimension: Some(w::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                self.rig.surfaces[i] = texture;
+            }
+            self.queue.write_buffer(&self.rig.layers, 16, bytemuck::cast_slice(&[edge as f32, 0., 0., edge as f32]));
+        }
         /// What the lens sees 0.6 seconds after the start, when at least `cards` sheet particles live.
         fn shoot(&self, list: &[(&str, [f32; 3], &str, &world::particles::Config)], cards: usize) -> Vec<f32> {
             let Self { device, queue, pipelines, rig, frame } = self;
@@ -1069,6 +1102,44 @@ mod tests {
                 assert!(close(at(48), [0., 1., 0.]), "{label}: near card {:?}", at(48));
                 assert!(close(at(1), [0., 0., 0.]), "{label}: beside them {:?}", at(1));
             }
+        }
+    }
+
+    /// Half way between two frames, a bar that moves by half of the frame shows twice and
+    /// faint. With its motion it shows once, whole and half way there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_move_a_frame_on_toward_the_next() {
+        const EDGE: u32 = Studio::EDGE;
+        let Some(mut studio) = Studio::new(Vec3::Z * 10., Vec3::Y) else { return };
+        // Two frames of 32 by 64 texels: a bar around a quarter, then around three quarters.
+        const SIDE: usize = 64;
+        let bar = |i: usize| {
+            let (x, second) = (i % SIDE % 32, i % SIDE >= 32);
+            let middle = if second { 24 } else { 8 };
+            if (middle - 4..middle + 4).contains(&x) { [255u8; 4] } else { [0, 0, 0, 255] }
+        };
+        let colors: Vec<u8> = (0..SIDE * SIDE).flat_map(bar).collect();
+        // Half of the frame to the right, as a full texel stands for half of it.
+        let motion = [255u8, 128, 0, 0].repeat(SIDE * SIDE);
+        studio.film(SIDE as u32, [&colors, &motion]);
+        for gpu_sim in [false, true] {
+            let row = |motion: f32| {
+                // Two frames in 2.4 s: at 0.6 s it is half way from the first frame to the second.
+                let mut config = world::particles::Config { gpu_sim, ..cards(1, 2.4) };
+                let sheet = config.sheet.as_mut().unwrap();
+                (sheet.rows, sheet.blend, sheet.motion) = (1, true, motion);
+                let picture = studio.shoot(&[("card", [0.; 3], "#ffffff", &config)], 1);
+                [0.25f32, 0.5, 0.75].map(|x| {
+                    // The card is 8 m wide, 10 m away, on a picture 20 m wide there.
+                    let x = ((0.5 + (x - 0.5) * 0.4) * EDGE as f32) as usize;
+                    picture[(EDGE as usize / 2 * EDGE as usize + x) * 4]
+                })
+            };
+            let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05);
+            let (faded, moved) = (row(0.), row(0.5));
+            assert!(close(faded, [0.5, 0., 0.5]), "gpu_sim {gpu_sim}: faded {faded:?}");
+            assert!(close(moved, [0., 1., 0.]), "gpu_sim {gpu_sim}: moved {moved:?}");
         }
     }
 

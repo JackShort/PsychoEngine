@@ -6,6 +6,7 @@ use super::{
     film::{self, Fire, Plane, Scene, Sheet},
     keep_picture,
     lens::{self, Film, Plan},
+    motion::{self, Blend},
     round,
     sheet::{Tile, sheet},
     stored, tool, views, wait_for,
@@ -69,6 +70,7 @@ struct Wish {
     bytes: u32,
     entity: Option<String>,
     position: Option<[f32; 3]>,
+    light: bool,
 }
 impl Wish {
     fn new(p: &Project, a: &Value) -> Result<Self> {
@@ -91,7 +93,7 @@ impl Wish {
         let entity = a.opt("entity").map(|e| error::id(e).map(str::to_owned)).transpose()?;
         let position = a.get("position").map(|v| serde_json::from_value::<[f32; 3]>(v.clone())).transpose()?;
         ensure!(position.is_none() || entity.is_some(), "position needs an entity to put there");
-        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position })
+        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position, light: a.get("light").is_none_or(|v| v != &json!(false)) })
     }
 }
 
@@ -125,28 +127,34 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let (w, h) = (EDGES[0] / film.columns, EDGES[0] / film.rows);
     let planes: Vec<Plane> = kept[head + 1..].chunks_exact((w * h * 12) as usize).map(|b| Plane::read(w, h, b)).collect();
     ensure!(planes.len() == film.frames.len(), "a kept film cannot be read");
-    let baked = Baked::new(&film, &planes, &wish)?;
+    let baked = Baked::new(&film, &planes, &wish, doc.look.smoke)?;
     let mut told = notices(&doc, &run, &film, &wish);
     if baked.edge < wish.edge {
         told.push(format!("The sheet is {} pixels wide, as a larger one takes more than maxBytes: {}.", baked.edge, wish.bytes));
     }
-    let emitter = emitter(&doc, &film, &baked.fire, &wish.asset);
+    let emitter = emitter(&doc, &film, &baked, &wish.asset);
     let mut out = report(&doc, &film, &baked, &wish);
     out["id"] = json!(id);
     out["asset"] = json!(wish.asset);
     out["emitter"] = emitter.clone();
-    if let Some(light) = lamp(&film, &baked) {
-        out["light"] = light;
+    let light = lamp(&film, &baked);
+    if let Some(light) = &light {
+        out["light"] = light.clone();
     }
     let about = json!({"fluid":id,"digest":run.digest,"recipe":world::fingerprint(&serde_json::to_value(&record)?),"sheet":out["sheet"],"place":out["place"],"emitter":emitter});
     // Others may have worked on the branch meanwhile, so the film goes on top.
     for _ in 0..8 {
         let head = store::head(&db.sql, &s.branch)?;
         let request = json!({"base":head,"requestKey":format!("{}:{head}", world::fingerprint(a))});
-        match db.edit(s, OP, &request, |p| save(db, p, &wish, &baked, &film, &about)) {
+        match db.edit(s, OP, &request, |p| save(db, p, &wish, &baked, &film, &about, light.as_ref())) {
             Ok(edit) => {
                 out["revision"] = edit["revision"].clone();
                 out["bytes"] = edit["details"]["bytes"].clone();
+                match (edit["details"]["lit"].as_bool(), &wish.entity) {
+                    (Some(true), Some(entity)) => out["light"]["entity"] = json!(format!("{entity}-light")),
+                    (Some(false), _) => told.push("The effect has no lamp in the scene. One that follows an explosion needs a behavior, and this game has no play.sdk. `light.keys` in the answer say how strong it is when, for a script of your own.".to_owned()),
+                    _ => {}
+                }
                 if !told.is_empty() {
                     out["notices"] = json!(told);
                 }
@@ -209,15 +217,38 @@ struct Baked {
     fire: Fire,
     maps: Maps,
     bytes: usize,
-    /// Mean light of the fire, in all directions, and its height, for a lamp.
-    shine: ([f32; 3], f32),
+    /// Light of the fire at each moment, in all directions, and its height.
+    shine: (Vec<[f32; 3]>, f32),
+    /// How far pictures blended from their neighbors are off, in steps of 255:
+    /// faded only, and moved too.
+    errors: [f32; 2],
+    /// The way that a full texel of the motion stands for, if it has any.
+    motion: Option<f32>,
 }
+/// Motion goes into a sheet if blended pictures are off by more than so many
+/// steps of 255, and if it takes away a fifth at least.
+const SHOWS: f32 = 0.5;
 const FLAGS: u32 = material::ALPHA | material::MODEL;
 impl Baked {
-    fn new(film: &Film, planes: &[Plane], wish: &Wish) -> Result<Self> {
+    fn new(film: &Film, planes: &[Plane], wish: &Wish, smoke: film::Rgb) -> Result<Self> {
         let fire = Fire::fit(planes);
         let lens = &film.lens;
         let shine = film::shine(planes, lens.foot, |i| lens.size(i, planes.len()));
+        let count = planes.len();
+        let share = |i: usize| lens.share(i, count);
+        let halves: Vec<Plane> = planes.iter().map(Plane::half).collect();
+        let blend = Blend { sheet: &Sheet::new(&halves, film.columns, &fire), grid: [film.columns, film.rows], fire: &fire, smoke, foot: lens.foot };
+        let errors = if count > 2 { blend.errors(&halves, &film.frames, film.looped, share) } else { [0.; 2] };
+        drop(halves);
+        let fields = if errors[0] > SHOWS && errors[1] < 0.8 * errors[0] {
+            // The last picture leads to the first one, or stays.
+            let after = |i: usize| if i + 1 < count { i + 1 } else if film.looped { 0 } else { i };
+            motion::between(planes, &(0..count).map(|i| (i, after(i))).collect::<Vec<_>>(), lens.foot, share)
+        } else {
+            vec![]
+        };
+        ensure!(fields.iter().all(motion::Field::sound), "the motion of a picture holds something that is not a number");
+        let motion = (!fields.is_empty()).then(|| motion::farthest(&fields));
         let mut smaller: Vec<Plane>;
         let mut now = planes;
         for edge in EDGES {
@@ -228,7 +259,11 @@ impl Baked {
             if edge > wish.edge {
                 continue;
             }
-            let mut out = Self { edge, fire, shine, bytes: 0, maps: maps(&Sheet::new(now, film.columns, &fire))? };
+            let mut maps = maps(&Sheet::new(now, film.columns, &fire))?;
+            if let Some(far) = motion {
+                maps.normal = image::RgbaImage::from_raw(edge, edge, motion::texels(&fields, film.columns, [edge / film.columns, edge / film.rows], edge, far));
+            }
+            let mut out = Self { edge, fire, shine: shine.clone(), errors, motion, bytes: 0, maps };
             out.bytes = out.encode(0)?.len();
             if out.bytes <= wish.bytes as usize {
                 return Ok(out);
@@ -244,7 +279,7 @@ impl Baked {
     }
     /// The sheet as a game reads it.
     fn read(&self) -> Result<Sheet> {
-        largest(&self.encode(0)?)
+        Ok(largest(&self.encode(0)?)?.0)
     }
 }
 fn maps(sheet: &Sheet) -> Result<Maps> {
@@ -252,15 +287,16 @@ fn maps(sheet: &Sheet) -> Result<Maps> {
     let image = |data: Vec<u8>| image::RgbaImage::from_raw(edge, edge, data).ok_or_else(|| anyhow::anyhow!("a sheet has the wrong size"));
     Ok(Maps { color: Some(image(sheet.rgba.clone())?), metallic: Some(image(sheet.heat.iter().flat_map(|h| [*h, *h, *h, 255]).collect())?), ..Maps::default() })
 }
-/// The finest level of a surface, as a sheet.
-fn largest(content: &[u8]) -> Result<Sheet> {
+/// The finest level of a surface, as a sheet, and its motion as a picture's texels.
+fn largest(content: &[u8]) -> Result<(Sheet, Vec<u8>)> {
     let levels = material::parse(content).map_err(anyhow::Error::msg)?;
     let best = levels.iter().max_by_key(|l| l.edge).ok_or_else(|| anyhow::anyhow!("the surface is empty"))?;
     let tile = best.decode().map_err(anyhow::Error::msg)?;
-    Ok(Sheet { edge: tile.edge, heat: tile.response.chunks_exact(4).map(|p| p[3]).collect(), rgba: tile.color })
+    let motion = tile.response.chunks_exact(4).flat_map(|p| [p[0], p[1], 0, 255]).collect();
+    Ok((Sheet { edge: tile.edge, heat: tile.response.chunks_exact(4).map(|p| p[3]).collect(), rgba: tile.color }, motion))
 }
 
-fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about: &Value) -> Result<Value> {
+fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about: &Value, lamp: Option<&Value>) -> Result<Value> {
     // Another asset may have the name by now.
     ensure!(p.assets.get(&wish.asset).is_none_or(|a| a.format == "surface"), "`{}` is another asset by now", wish.asset);
     let wanted = json!({"flags":material::ALPHA});
@@ -272,6 +308,7 @@ fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about
     settings["film"] = about.clone();
     let source = json!({"uid":format!("{OP}:{}", about["fluid"].as_str().unwrap_or_default()),"license":"MIT","seller":"this project"});
     surfaces::stage(&db.root, p, &wish.asset, &source, "surface", &content, &settings, &json!({}))?;
+    let mut lit = None;
     if let Some(entity) = &wish.entity {
         let at = wish.position.map(|at| std::array::from_fn::<f32, 3, _>(|k| at[k] + film.lens.at[k]));
         let emitter = serde_json::from_value(about["emitter"].clone())?;
@@ -284,12 +321,19 @@ fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about
             let at = at.unwrap_or(film.lens.at);
             p.scene.entities.push(serde_json::from_value(json!({"id":entity,"name":entity,"components":{"Transform":{"translation":at},"Emitter":about["emitter"]}}))?);
         }
+        if let Some(lamp) = lamp.filter(|_| wish.light) {
+            // As high above the emitter as the fire is above the film's place.
+            let from = p.scene.entities.iter().find(|e| e.id == *entity).map_or(film.lens.at, |e| e.components.transform.translation);
+            let at = [from[0], from[1] + baked.shine.1, from[2]];
+            lit = Some(light(p, entity, lamp, at)?);
+        }
     }
-    Ok(json!({"bytes":content.len()}))
+    Ok(json!({"bytes":content.len(),"lit":lit}))
 }
 
 /// The component that plays the film.
-fn emitter(doc: &Doc, film: &Film, fire: &Fire, asset: &str) -> Value {
+fn emitter(doc: &Doc, film: &Film, baked: &Baked, asset: &str) -> Value {
+    let fire = &baked.fire;
     let lens = &film.lens;
     let short = |x: f32| round(f64::from(x));
     let mut sheet = json!({"surface":asset,"columns":film.columns,"rows":film.rows,"gas":true,"seconds":short(film.seconds),"foot":short(lens.foot),"soft":short((lens.radius * 0.1).clamp(0.01, 100.))});
@@ -301,6 +345,9 @@ fn emitter(doc: &Doc, film: &Film, fire: &Fire, asset: &str) -> Value {
     }
     if lens.zoom[0] < 1. {
         sheet["zoom"] = json!(lens.zoom.map(short));
+    }
+    if let Some(far) = baked.motion {
+        sheet["motion"] = json!(round(f64::from(far)));
     }
     if fire.strength > 0. {
         sheet["fire"] = json!(short(fire.strength));
@@ -330,19 +377,89 @@ fn emitter(doc: &Doc, film: &Film, fire: &Fire, asset: &str) -> Value {
         },
     })
 }
-/// A lamp with the fire's own light, for a fire that stays.
+/// Entity, behavior and script that light the surroundings of a film.
+const LIGHT: &str = "film-light";
+const LIGHT_SCRIPT: &str = include_str!("film-light.psy");
+/// A lamp with the fire's own light: the mean of a fire that stays, or the
+/// course of one that burns once.
 fn lamp(film: &Film, baked: &Baked) -> Option<Value> {
-    let (light, high) = baked.shine;
-    let most = light[0].max(light[1]).max(light[2]);
-    if !film.looped || most <= 0. {
+    // The engine's lamps light a surface at 1 m with 0.0159 for each lumen.
+    let of = |light: [f32; 3]| {
+        let most = light[0].max(light[1]).max(light[2]);
+        (f64::from(most) / 0.0159, film::hex(film::color(light.map(|x| x / most.max(1e-9)))))
+    };
+    let (lights, high) = &baked.shine;
+    let mean: [f32; 3] = std::array::from_fn(|k| lights.iter().map(|l| l[k]).sum::<f32>() / lights.len() as f32);
+    let course: Vec<(f32, f64, String)> = lights.iter().enumerate().map(|(i, l)| { let (lumens, color) = of(*l); (film.time(i), lumens, color) }).collect();
+    let peak = course.iter().map(|c| c.1).fold(0., f64::max);
+    if peak <= 0. {
         return None;
     }
-    // The engine's lamps light a surface at 1 m with 0.0159 for each lumen.
-    let lumens = f64::from(most) / 0.0159;
-    let reach = (f64::from(most) * 40.).sqrt().clamp(2., 200.);
+    let (lumens, color) = if film.looped { of(mean) } else { course.iter().find(|c| c.1 >= peak).map(|c| (c.1, c.2.clone()))? };
+    let reach = (lumens * 0.0159 * 40.).sqrt().clamp(2., 200.);
     let at = film.lens.at;
     let place = [at[0], at[1] + high, at[2]].map(|x| round(f64::from(x)));
-    Some(json!({"Light":{"color":film::hex(film::color(light.map(|x| x / most))),"lumens":round(lumens),"radius":round(reach)},"place":place}))
+    let mut out = json!({"Light":{"color":color,"lumens":round(lumens),"radius":round(reach)},"place":place});
+    if !film.looped {
+        out["keys"] = keys(&course, peak, film.seconds).into_iter().map(|(at, lumens, color)| json!({"at":round(f64::from(at)),"lumens":round(lumens),"color":color})).collect();
+    }
+    Some(out)
+}
+/// The moments that a line between their neighbors would miss by more than a
+/// fiftieth of the peak, up to the one where nothing glows any more.
+fn keys(course: &[(f32, f64, String)], peak: f64, seconds: f32) -> Vec<(f32, f64, String)> {
+    let ends = course.iter().rposition(|c| c.1 > peak * 0.005).map_or(0, |i| i + 1);
+    let mut all = course[..ends].to_vec();
+    all.push(course.get(ends).map_or((seconds, 0., "#000000".to_owned()), |c| (c.0, 0., c.2.clone())));
+    let mut out = vec![all[0].clone()];
+    let mut from = 0;
+    for to in 2..all.len() {
+        let (a, b) = (&all[from], &all[to]);
+        let misses = |i: usize| (a.1 + (b.1 - a.1) * f64::from((all[i].0 - a.0) / (b.0 - a.0)) - all[i].1).abs() > peak * 0.02;
+        if (from + 1..to).any(misses) {
+            from = to - 1;
+            out.push(all[from].clone());
+        }
+    }
+    out.push(all[all.len() - 1].clone());
+    out
+}
+/// Put the lamp beside its effect. One that changes needs a behavior, which the
+/// project gets once. A game without `play.sdk` has none and gets no lamp.
+fn light(p: &mut Project, effect: &str, light: &Value, at: [f32; 3]) -> Result<bool> {
+    let mut components = json!({"Transform":{"translation":at},"Light":light["Light"]});
+    if let Some(keys) = light.get("keys") {
+        let Some(sdk) = p.game.play.as_mut().and_then(|play| play.sdk.as_mut()) else { return Ok(false) };
+        if !sdk.behaviors.contains_key(LIGHT) {
+            let number = json!({"type":"number"});
+            sdk.behaviors.insert(LIGHT.to_owned(), serde_json::from_value(json!({
+                "script": LIGHT, "read": ["Emitter"], "write": ["Light"],
+                "params": {"type":"object","properties":{
+                    "effect": {"type":"string","default":""},
+                    "keys": {"type":"array","items":{"type":"object","properties":{"at":number,"lumens":number,"color":{"type":"string"}}}},
+                }},
+                "state": {"type":"object","properties":{"from":{"type":"integer","default":-1},"on":{"type":"boolean","default":false}}},
+            }))?);
+        }
+        p.scripts.entry(LIGHT.to_owned()).or_insert_with(|| LIGHT_SCRIPT.to_owned());
+        components["Light"]["lumens"] = json!(0);
+        components["Driver"] = json!({"bindings":{"light":{"module":LIGHT,"params":{"effect":effect,"keys":keys}}}});
+        // Behaviors can read the emitter of an actor only.
+        if let Some(e) = p.scene.entities.iter_mut().find(|e| e.id == effect) {
+            e.components.driver.get_or_insert_with(Default::default);
+        }
+    }
+    let id = format!("{effect}-light");
+    let mut new: world::Entity = serde_json::from_value(json!({"id":id,"name":id,"components":components}))?;
+    new.parent = p.scene.entities.iter().find(|e| e.id == effect).and_then(|e| e.parent.clone());
+    match p.scene.entities.iter_mut().find(|e| e.id == id) {
+        Some(old) => {
+            old.components.transform.translation = at;
+            (old.components.light, old.components.driver) = (new.components.light, new.components.driver);
+        }
+        None => p.scene.entities.push(new),
+    }
+    Ok(true)
 }
 fn report(doc: &Doc, film: &Film, baked: &Baked, wish: &Wish) -> Value {
     let lens = &film.lens;
@@ -357,6 +474,7 @@ fn report(doc: &Doc, film: &Film, baked: &Baked, wish: &Wish) -> Value {
             "edge": baked.edge, "columns": film.columns, "rows": film.rows, "frames": film.frames.len(), "pixels": pixels,
             "from": round(f64::from(film.frames[0]) / f64::from(doc.fps)), "seconds": short(film.seconds), "loop": film.looped, "zoom": lens.zoom.map(short),
         },
+        "blending": {"faded": short(baked.errors[0]), "moved": short(baked.errors[1]), "motion": baked.motion.is_some()},
         "maxBytes": wish.bytes,
         "graphicsBytes": if baked.edge > 512 { material::detail::paired_bc7_bytes(baked.edge) + material::detail::paired_bc7_bytes(512) } else { material::detail::paired_bc7_bytes(512) },
         // Where a pixel of the sheet is a pixel of a screen with 1080 lines
@@ -439,23 +557,38 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let Some(stem) = path.strip_suffix(".png").filter(|p| p.starts_with("dist/")) else {
         return Err(explain(Fault::new("bad_path", "`path` names a picture beneath dist.").fix(format!("path: \"dist/{id}.png\""))));
     };
-    let mut sheet = largest(&assets::bytes(&db.root, asset)?)?;
+    let (mut sheet, motion) = largest(&assets::bytes(&db.root, asset)?)?;
     // One picture holds all: heat goes to green, which says nothing in a game.
     for (p, h) in sheet.rgba.chunks_exact_mut(4).zip(&sheet.heat) {
         p[1] = *h;
     }
-    let image = image::RgbaImage::from_raw(sheet.edge, sheet.edge, sheet.rgba).ok_or_else(|| anyhow::anyhow!("a sheet has the wrong size"))?;
-    let mut png = vec![];
-    image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let edge = sheet.edge;
+    let png = |texels: Vec<u8>| -> Result<Vec<u8>> {
+        let image = image::RgbaImage::from_raw(edge, edge, texels).ok_or_else(|| anyhow::anyhow!("a sheet has the wrong size"))?;
+        let mut png = vec![];
+        image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+        Ok(png)
+    };
     let mut about = asset.settings["film"].clone();
     about["channels"] = json!({
-        "red": "sunlight from the left that reaches white smoke, as its square root",
+        "red": "sunlight from the left that reaches the smoke, as its square root",
         "green": "heat, 0 to 1, which the emitter shows by fire and fireColor",
         "blue": "light of the sky, as its square root",
         "alpha": "how much it hides, not multiplied into the others",
     });
+    let mut all = vec![(path.to_owned(), png(sheet.rgba)?), (format!("{stem}.json"), vec![])];
+    if let Some(reach) = about["emitter"]["simulation"]["sheet"]["motion"].as_f64() {
+        all.push((format!("{stem}-motion.png"), png(motion)?));
+        about["motion"] = json!({
+            "red": "motion to the right on the way to the next frame, 128 for none",
+            "green": "motion down, 128 for none",
+            "reach": reach,
+            "unit": "share of a frame that 127 steps stand for",
+        });
+    }
+    all[1].1 = serde_json::to_vec_pretty(&about)?;
     let mut files = vec![];
-    for (name, data) in [(path.to_owned(), png), (format!("{stem}.json"), serde_json::to_vec_pretty(&about)?)] {
+    for (name, data) in all {
         let to = project::local(&db.root, &name)?;
         if std::fs::read(&to).is_ok_and(|old| old != data) && !a.flag("replace") {
             return fault("export_exists", &format!("{name} holds another file."), json!({"fix":"Choose another path, or add replace: true."}));

@@ -613,7 +613,7 @@ fn budgets_name_what_is_heavy() {
     let r = check(&model(parts), &doc);
     let codes: Vec<&str> = r.findings.iter().map(|f| f.code.as_str()).collect();
     assert_eq!(codes, ["too_many_triangles", "too_many_materials"], "{}", show(&r));
-    assert!(r.findings[0].message.contains("`disc` (252)"), "{}", show(&r));
+    assert!(r.findings[0].message.contains("the round surfaces of `disc` (128, 48 %) and the flat faces of `disc` (124, 47 %).") && r.findings[0].fix.contains("`segments`"), "{}", show(&r));
 }
 #[test]
 fn a_bore_too_close_to_the_surface_is_measured() {
