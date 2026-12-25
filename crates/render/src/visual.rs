@@ -29,6 +29,8 @@ mod traced;
 mod rest;
 #[path = "visual_ready.rs"]
 mod ready;
+#[path = "visual_beat.rs"]
+mod beat;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
 #[path="visual_rows.rs"]
@@ -741,6 +743,8 @@ struct Part {
     /// Whether the two stamps were taken since the actor came to rest.
     stamped: bool,
     rest: Option<Box<rest::Rest>>,
+    /// What it keeps while it is not posed for every picture.
+    held: Option<Box<beat::Held>>,
     /// What the traced scene was told since the actor came to rest, and the
     /// value of `Planner::traced_sent` then.
     told: Option<(u64, bool)>,
@@ -756,6 +760,10 @@ impl Part {
     fn stands(&self, state: &world::Presentation) -> bool {
         self.shows() && world::visual::Pieces::shows(state.pieces.as_ref(), self.form)
     }
+    /// Whether it keeps its pose in this picture. One out of view does so as well.
+    fn keeps(&self, beat: &beat::Beat) -> bool {
+        beat.holds && self.held.is_some()
+    }
     /// Forget how it was drawn while it is not. All of this holds until it shows again, once the
     /// traced scene has heard of it.
     fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) {
@@ -763,6 +771,7 @@ impl Part {
             return;
         }
         self.drawn = false;
+        self.held = None;
         self.last_shadow_stamp = 0;
         self.last_non_lod_stamp = 0;
         self.dynamic_ttl = 0;
@@ -869,6 +878,7 @@ struct Root {
     parts: Vec<Part>,
     /// How it looked in the last frame, when that can be told from numbers.
     look: Option<rest::Look>,
+    beat: beat::Beat,
     /// Whether nothing of it shows, and so none of its decals.
     hidden: bool,
     /// Whether a part shows the pieces of a broken model, and whether it is
@@ -894,6 +904,7 @@ impl Root {
             home: None,
             parts: vec![],
             look: None,
+            beat: Default::default(),
             hidden: false,
             breaks: false,
             broken: false,
@@ -1065,6 +1076,7 @@ impl Root {
                 dynamic_reason: crate::shadow_attribution::CasterReasons::EMPTY,
                 stamped: false,
                 rest: None,
+                held: None,
                 told: None,
                 stirs: vec![Stir::default(); model.pieces.len()],
             });
@@ -1460,6 +1472,8 @@ struct Stats {
     skinned: usize,
     logical_joints: usize,
     sampled: usize,
+    /// Poses kept from an earlier picture.
+    held: usize,
     reused: usize,
     shared_palettes: usize,
     morph_controls: usize,
@@ -1522,6 +1536,7 @@ struct Planner {
     origin: Vec3,
     roots: Vec<Root>,
     ready: ready::Ready,
+    beats: beat::Beats,
     models: Vec<SourceModel>,
     keys: Tracks,
     opaque: Batch,
@@ -1860,6 +1875,7 @@ impl Planner {
             origin: Vec3::ZERO,
             roots,
             ready,
+            beats: Default::default(),
             models,
             keys: stream.take_tracks(),
             opaque: Batch { boxed: Some(vec![]), ..Default::default() },
@@ -2078,6 +2094,11 @@ impl Planner {
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
         self.shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
+        if advancing {
+            self.roots.iter_mut().for_each(|r| r.beat.holds = false);
+        } else {
+            self.beats.plan(&mut self.roots, seconds, reset || audit || self.filming || gathers);
+        }
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
@@ -2115,6 +2136,10 @@ impl Planner {
             let mut targets = vec![];
             let mut contacts = vec![];
             let mut pelvis_drop = 0f32;
+            let beat = root.beat;
+            if !advancing {
+                (root.beat.load, root.beat.px) = (0, 0.);
+            }
             for (part_index, part) in root.parts.iter_mut().enumerate() {
                 if !part.stands(&state) {
                     if part.form == Some(Form::Broken) && !advancing {
@@ -2151,7 +2176,10 @@ impl Planner {
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
                 let made = self.ready.made(root_index, part_index);
-                if made.is_none() {
+                let keeps = part.keeps(&beat);
+                // Since the pose, its bounds and boxes have only moved.
+                let moved = part.held.as_ref().filter(|_| keeps).and_then(|h| h.moved(world));
+                if made.is_none() && !keeps {
                     part.turn_pose();
                 }
                 let mut clock=None;
@@ -2165,6 +2193,9 @@ impl Planner {
                     if part.previous_joints.len() != part.pose.joints.len() {
                         part.previous_joints.clone_from(&part.pose.joints);
                     }
+                } else if keeps {
+                    clock = part.clock;
+                    self.stats.held += 1;
                 } else if !model.rig.is_empty() {
                     let ready::Made { stats, clock: key, reused } = made.unwrap_or_else(|| {
                         let controls = Playback {
@@ -2230,21 +2261,32 @@ impl Planner {
                         self.stats.missing_clips += a.layers.len() + state.clip.is_some() as usize;
                     }
                 }
-                let clocks = [clock, if reset { clock } else { part.clock }];
+                let clocks = [clock, if reset || keeps { clock } else { part.clock }];
                 part.clock = clock;
                 self.stats.logical_joints += part.pose.joints.len();
                 // The joints go to the graphics card with the first piece that something sees.
                 let mut joint_base = None;
                 // Where each joint moves things in the world. One of no size hides them.
                 placed.clear();
-                placed.extend(part.pose.joints.iter().map(|&joint| (joint != Mat4::ZERO).then(|| world * joint)));
+                if moved.is_none() {
+                    placed.extend(part.pose.joints.iter().map(|&joint| (joint != Mat4::ZERO).then(|| world * joint)));
+                }
                 let mut bounds = Bounds::default();
                 let mut seen = Bounds::default();
                 current.clear();
                 if let Some(k) = &mut kept {
                     (bounds, seen) = k.blow(self.wind, &self.bends);
                 }
-                for (i, piece) in model.pieces.iter().enumerate().filter(|_| kept.is_none()) {
+                if let (Some(moved), Some(held)) = (&moved, &part.held) {
+                    for (row, piece) in held.rows.iter().zip(&model.pieces) {
+                        let matrix = piece.node.filter(|_| piece.skin.is_none()).map_or(world, |i| world * part.pose.world[i]);
+                        let b = moved.around(row.bounds);
+                        current.push((matrix, b, row.offset, b, moved.along(row.solid)));
+                        bounds.union(b);
+                        seen.union(b);
+                    }
+                }
+                for (i, piece) in model.pieces.iter().enumerate().filter(|_| kept.is_none() && moved.is_none()) {
                     let matrix = match (piece.skin, piece.node) {
                         (None, Some(index)) => world * part.pose.world[index],
                         _ => world,
@@ -2306,6 +2348,17 @@ impl Planner {
                     bounds.union(aabb);
                     seen.union(reach);
                 }
+                // Keep them if the next pictures may go by them. The wind goes on in between.
+                let saves = moved.is_none() && beat.every > 1 && !advancing && !simulated && !part.viewmodel && broken.is_none()
+                    && !model.rig.is_empty() && model.pieces.iter().all(|p| p.material.wind.is_none());
+                if saves {
+                    let held = part.held.get_or_insert_default();
+                    held.world = world;
+                    held.rows.clear();
+                    held.rows.extend(current.iter().map(|&(_, bounds, offset, _, solid)| beat::Row { bounds, solid, offset, leaves: None }));
+                } else if moved.is_none() && !advancing {
+                    part.held = None;
+                }
                 if kept.is_none() && rests && !simulated {
                     kept = rest::Rest::new(model, &gpu.volume, world, &current, self.wind).map(Box::new);
                 }
@@ -2342,6 +2395,11 @@ impl Planner {
                 } else {
                     (sight.first(), false, 0.)
                 };
+                if !advancing && !model.rig.is_empty() {
+                    let blends = state.animation.as_ref().is_some_and(ready::blends);
+                    root.beat.load += beat::load(&model.rig, blends);
+                    root.beat.px = root.beat.px.max(px);
+                }
                 let last_high=(part.high,part.step);
                 // Neither a film's picture nor the boxes that sparks hit on the way to it may
                 // follow the form that the picture before it chose.
@@ -2862,7 +2920,9 @@ impl Planner {
                     let shade = if view.compact { shade.round() } else { shade };
                     let casts = casts && shade > 0.;
                     let mut leaves = None;
-                    if part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015 {
+                    let stands = part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015;
+                    let mut held = stands && moved.is_some() && piece.skin.is_some();
+                    if stands && !held {
                         let emitted = if eff_rtt_slot.is_some() {
                             color * part.emission * state.emission * override_emission
                         } else {
@@ -2950,13 +3010,15 @@ impl Planner {
                         let divides = divides && sheet.is_none();
                         // Without room for them now there is none later in this frame either.
                         let full = self.proxies.len().saturating_add(proxies) > split_limit;
-                        let split = if !divides || full && row.is_none() {
+                        let split = if !divides || full && row.is_none() && !saves {
                             vec![]
                         } else if let Some(skin) = piece.skin {
                             let joints = &placed[part.pose.starts[skin]..];
-                            volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
+                            let mut all = Vec::with_capacity(proxies);
+                            all.extend(volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
                                 leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None, false)
-                            }).collect()
+                            }));
+                            all
                         } else {
                             piece.boxes.iter().zip(piece.solids()).filter_map(|(&[lo, hi], solid)| {
                                 let all=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
@@ -2979,9 +3041,13 @@ impl Planner {
                         if !sheer {
                             leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
                         }
+                        if saves && piece.skin.is_some() && let Some(kept) = &mut part.held {
+                            kept.rows[i].leaves = leaves.take();
+                            held = true;
+                        }
                     }
                     if advancing {
-                        fresh.push(rest::Fresh { index: i, leaves, made: None });
+                        fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
                     let hits = {
@@ -2990,13 +3056,13 @@ impl Planner {
                     };
                     if row.is_none() && !hits.any() && !gathers {
                         self.stats.culled += 1;
-                        fresh.push(rest::Fresh { index: i, leaves, made: None });
+                        fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     let joint_base = piece.skin.map(|k| part.pose.starts[k] + *joint_base.get_or_insert_with(|| {
-                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset, &mut self.joints, &mut self.stats)
+                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut self.stats)
                     }));
                     let joints = joint_base.map_or(0, |first| first as u32 + 1);
                     let repeat = mat_repeat.unwrap_or_else(|| {
@@ -3004,7 +3070,7 @@ impl Planner {
                     });
                     let mut morph = if let Some(shapes) = &gpu.volume[i].shapes {
                         let now = part.pose.weights(piece.node);
-                        let previous = if reset {
+                        let previous = if reset || keeps {
                             now
                         } else {
                             part.previous_morphs[&piece.node.unwrap()].as_slice()
@@ -3292,7 +3358,7 @@ impl Planner {
                         (row.ready, row.leaves, row.made) = (true, leaves, Some(made));
                     } else {
                         let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
-                        fresh.push(rest::Fresh { index: i, leaves, made });
+                        fresh.push(rest::Fresh { index: i, leaves, held, made });
                     }
                 }
                 // Then draw all of them, in the order of the model.
@@ -3301,7 +3367,12 @@ impl Planner {
                     // Most pieces are kept, so this looks before it takes.
                     let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
-                    if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
+                    let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
+                    if let Some(leaves) = held {
+                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
+                        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
+                        self.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
+                    } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
                         let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
                         let first = self.proxies.len();
                         let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
@@ -5271,6 +5342,7 @@ impl Visuals {
             "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
+        report["heldPoses"]=json!(s.held);
         report["sharedPalettes"]=json!(s.shared_palettes);
         report["paletteJoints"]=json!(p.joints.len());
         report["paletteUpload"]=json!(std::mem::size_of_val(p.joints.as_slice()));

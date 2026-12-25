@@ -24,10 +24,10 @@ const LEAST: usize = 2000;
 /// About how much work a pose is. With a pose graph, a fade or a layer it takes
 /// two to three times as long as with one clip.
 pub(super) fn weight(rig: &Rig, animation: Option<&Animation>) -> usize {
-    let blends = animation.is_some_and(|a| {
-        a.graph.is_some() || a.locomotion.is_some() || a.transition.is_some() || a.inertialize.is_some() || !a.layers.is_empty()
-    });
-    (rig.nodes.len() + rig.joint_count()) / 2 * if blends { 3 } else { 1 }
+    (rig.nodes.len() + rig.joint_count()) / 2 * if animation.is_some_and(blends) { 3 } else { 1 }
+}
+pub(super) fn blends(a: &Animation) -> bool {
+    a.graph.is_some() || a.locomotion.is_some() || a.transition.is_some() || a.inertialize.is_some() || !a.layers.is_empty()
 }
 
 /// The names a part's joint layers are found by.
@@ -197,6 +197,9 @@ impl Ready {
                 for i in 0..root.parts.len() {
                     let model = &catalog.models[root.parts[i].slot];
                     if model.rig.is_empty() || !root.parts[i].stands(&stand.state) || root.parts[i].form == Some(Form::Broken) {
+                        continue;
+                    }
+                    if root.parts[i].keeps(&root.beat) {
                         continue;
                     }
                     let names = Names::new(joints, &root.id, root.parts[i].part_key, model);
@@ -444,5 +447,122 @@ mod tests {
         };
         let straight = pictures(1, false);
         assert!(straight == pictures(1, true) && straight == pictures(8, true));
+    }
+
+    /// A crowd that is posed in turns looks like one that is posed for every
+    /// picture, but for limbs that lag behind by less than a pixel.
+    #[test]
+    fn a_distant_crowd_is_posed_in_turns_and_its_boxes_go_along() {
+        const ACTORS: usize = 60;
+        let entities: Vec<_> = (0..ACTORS)
+            .map(|i| json!({"id":format!("actor{i}"),"name":format!("Actor {i}"),"components":{"Driver":{},"Visual":{"kind":"model","asset":"tall"}}}))
+            .collect();
+        let p = project(json!(entities));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        chain(&mut m, &mut g, "tall", 7);
+        m.visuals.slots = vec![0; ACTORS];
+        let keys = g.keys.clone();
+        // Actor 0 is near. The others walk in the distance, some of them out of view, and some turn.
+        let state = |i: usize, frame: usize| {
+            let t = frame as f32 / 60.;
+            let turn = if i % 3 == 0 { t * 0.8 } else if i % 7 == 0 { t * 9. } else { 0. };
+            Presentation {
+                translation: if i == 0 { [0., 0., 5.] } else { [(i % 10) as f32 * 9. - 45. + t * 1.4, 0., -400. - (i / 10) as f32 * 9.] },
+                rotation: Quat::from_rotation_y(turn).to_array(),
+                clip: Some("walk".into()),
+                seconds: i as f32 * 0.137 + t,
+                visible: true,
+                opacity: 1.,
+                ..Default::default()
+            }
+        };
+        struct Picture {
+            held: usize,
+            posed: usize,
+            visible: usize,
+            joints: Vec<Joint>,
+            boxes: Vec<BoxProxy>,
+            parts: Vec<(Vec<Mat4>, bool)>,
+        }
+        let mut run = |budget: usize, reset: bool, audit: bool, film: bool, pace: f32| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.shadow_keys = Some(vec![]);
+            plan.beats.budget = Some(budget);
+            plan.filming = film;
+            (0..40)
+                .map(|frame| {
+                    let eye = vec3(0., 0., 10.);
+                    let clip = Mat4::perspective_rh(0.3, 0.4, 0.1, 2000.) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+                    let view = View { eye, clip, px: 900., compact: false };
+                    plan.extract(&m.visuals, &view, 1. + frame as f32 * pace / 60., reset || frame == 0, audit, 4096, None, |id| {
+                        Some(state(id[5..].parse().unwrap(), frame))
+                    });
+                    Picture {
+                        held: plan.stats.held,
+                        posed: plan.stats.sampled + plan.stats.reused,
+                        visible: plan.stats.visible,
+                        joints: plan.joints.clone(),
+                        boxes: plan.proxies.clone(),
+                        parts: plan.roots.iter().map(|r| (r.parts[0].pose.joints.clone(), r.parts[0].drawn)).collect(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = run(usize::MAX, false, false, false, 1.);
+        let turns = run(0, false, false, false, 1.);
+        assert!(all.iter().all(|f| f.held == 0 && f.posed == ACTORS));
+        // Nothing is kept at a cut, for a report, in a film or while time stands still.
+        for (reset, audit, film, pace) in [(true, false, false, 1.), (false, true, false, 1.), (false, false, true, 1.), (false, false, false, 0.)] {
+            assert!(run(0, reset, audit, film, pace).iter().all(|f| f.held == 0), "{reset} {audit} {film} {pace}");
+        }
+        let mut ages = [0; ACTORS];
+        for (frame, (now, true_now)) in turns.iter().zip(&all).enumerate() {
+            assert_eq!(now.held + now.posed, ACTORS);
+            assert!((10..ACTORS - 10).contains(&now.visible), "{} in view", now.visible);
+            assert_eq!(now.boxes.len(), true_now.boxes.len(), "the light probes notice every other number");
+            if frame > 2 {
+                // Each picture has about as much to do.
+                assert!((ACTORS / 6..=ACTORS / 2).contains(&now.posed), "frame {frame}: {} posed", now.posed);
+            }
+            let mut stay = [false; ACTORS];
+            for i in 0..ACTORS {
+                let joints = &now.parts[i].0;
+                // Everybody walks, so a pose that stays is one that was kept.
+                let stays = frame > 0 && *joints == turns[frame - 1].parts[i].0;
+                ages[i] = if stays { ages[i] + 1 } else { 0 };
+                stay[i] = stays;
+                assert!(ages[i] < 4 && (i > 0 || !stays), "frame {frame}, actor {i}");
+                assert!(stays || *joints == true_now.parts[i].0, "frame {frame}, actor {i}");
+            }
+            assert_eq!(stay.iter().filter(|s| **s).count(), now.held);
+            // What the graphics card gets: a pose that stays has not moved, and a new one
+            // comes from the one shown last.
+            assert!(now.joints.len() / 7 >= now.visible / 2);
+            for rows in now.joints.chunks(7) {
+                let i = now.parts.iter().position(|p| p.0.iter().zip(rows).all(|(a, b)| *a == b.current)).unwrap();
+                let still = rows.iter().all(|j| j.previous == j.current);
+                let seen = frame > 0 && turns[frame - 1].parts[i].1;
+                let from_last = seen && rows.iter().zip(&turns[frame - 1].parts[i].0).all(|(j, old)| j.previous == *old);
+                assert!(if stay[i] || !seen { still } else { from_last }, "frame {frame}, actor {i}");
+            }
+            for (a, b) in now.boxes.iter().zip(&true_now.boxes) {
+                assert_eq!(a.albedo, b.albedo);
+                let off = (0..3).flat_map(|k| [a.min[k] - b.min[k], a.max[k] - b.max[k]]).fold(0f32, |m, v| m.max(v.abs()));
+                // These figures are 4 m tall and throw their limbs about. A pixel is 0.45 m there.
+                assert!(off < 0.9, "frame {frame}: a box is {off} m off");
+            }
+        }
+        // Bounds hold what they held, wherever a small turn has taken it.
+        let own = Bounds { lo: vec3(-0.5, 0., -0.3), hi: vec3(0.7, 1.9, 0.4) };
+        let held = beat::Held { world: Mat4::from_translation(vec3(3., 0., -9.)), rows: vec![] };
+        let now = Mat4::from_translation(vec3(3.2, 0.1, -8.9)) * Mat4::from_rotation_y(0.03);
+        let around = held.moved(now).unwrap().around(own.transform(held.world));
+        for corner in 0..8 {
+            let pick = |k: usize| if corner >> k & 1 == 0 { own.lo[k] } else { own.hi[k] };
+            let at = now.transform_point3(vec3(pick(0), pick(1), pick(2)));
+            assert!(at.cmpge(around.lo).all() && at.cmple(around.hi).all(), "{at} {around:?}");
+        }
+        assert!(held.moved(now * Mat4::from_rotation_y(0.2)).is_none());
     }
 }
