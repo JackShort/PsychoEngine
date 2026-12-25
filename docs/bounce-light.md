@@ -163,6 +163,8 @@ The same goes for probes below [mesh terrain](terrain.md). They used to count, w
 
 An update has only 9 rays on Compact and 12 on Standard. They used to decide alone whether the probe is buried. Below a hill about 4 of 9 meet the ground from below, and now and then only 2 did. Then the probe counted for up to two seconds and lit the hill with the dark under it, so dark patches came and went on the cliffs of highland. Now each probe keeps the mean of that share, as it does for its light, in ten bits that nobody read. Under steep hills many rays end on the upright sides of the boxes, which tell nothing. So a ray that meets a box of the ground from below counts four times: probes in the open come to 0.18 at most, against the limit of 0.25. And a wide probe whose way out of one box ends in the next one counts as missing.
 
+Ground steeper than 45 degrees used to get the boxes of a wall. Such a flank was a flight of steps with light between them, and none was marked as ground, so probes inside counted and stayed dark. From two views of a steep slope in highland, 0.35 and 0.45 percent of the picture had less than half its light on Compact, all the time. Now there are no such spots, with 3,239 boxes instead of 3,468.
+
 This costs no rays. Highland on Compact, 480 to 2,400 frames after a cut, in 30 looks. "Dark" is the share of the picture that has less than 0.7 of its usual light, in the worst look. The error is the one against the true surface, over 8 looks, of which 5 percent is the reference's noise:
 
 | View | Probes that change sides in 16 frames, before | now | Dark, before | now | Error before | now | Standard |

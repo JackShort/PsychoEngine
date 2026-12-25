@@ -316,8 +316,10 @@ fn occupied(
         let [a, b, c] =
             [tri[0], tri[1], tri[2]].map(|k| Vec3::from_array(g.vertices[k as usize].pos));
         let facing = (b - a).cross(c - a).abs();
-        // Slopes up to 45 degrees count as ground.
-        let axis = if facing.y >= facing.x.max(facing.z) {
+        // Slopes up to 45 degrees count as floor. Ground is a mountain's flank too, up to
+        // about 70 degrees: as walls its boxes would be steps with light between them.
+        let rise = if ground { 2.75 } else { 1. };
+        let axis = if facing.y * rise >= facing.x.max(facing.z) {
             0
         } else if facing.x >= facing.z {
             1
@@ -626,33 +628,39 @@ mod tests {
         // Level ground is marked as ground too.
         assert!(piece.solids().any(|s| s.ground && s.slant.is_none()));
     }
-    /// Boxes with slanted tops lie close to ground that rolls and leave no gap between them.
+    /// Boxes with slanted tops lie close to ground that rolls, and to a mountain's flank, and
+    /// leave no gap between them.
     #[test]
     fn boxes_of_a_hillside_follow_its_slope() {
-        let height = |x: f32, z: f32| 6. * (x * 0.09).sin() + 4. * (z * 0.07 + 1.).cos();
-        let mut stream = Stream::default();
-        for (i, j) in (0..=32).flat_map(|j| (0..=32).map(move |i| (i, j))) {
-            let (x, z) = (i as f32 * 2., j as f32 * 2.);
-            stream.vertices.push(ModelVertex { pos: [x, height(x, z), z], normal: [0, 127, 0, 0], ..Default::default() });
+        let rolls = |x: f32, z: f32| 6. * (x * 0.09).sin() + 4. * (z * 0.07 + 1.).cos();
+        let flank = |x: f32, z: f32| 1.4 * x + 2. * (z * 0.07 + 1.).cos();
+        let hills: [(&dyn Fn(f32, f32) -> f32, f32); 2] = [(&rolls, 1.), (&flank, 2.)];
+        for (height, scale) in hills {
+            let mut stream = Stream::default();
+            for (i, j) in (0..=32).flat_map(|j| (0..=32).map(move |i| (i, j))) {
+                let (x, z) = (i as f32 * 2., j as f32 * 2.);
+                stream.vertices.push(ModelVertex { pos: [x, height(x, z), z], normal: [0, 127, 0, 0], ..Default::default() });
+            }
+            for (i, j) in (0..32).flat_map(|j| (0..32).map(move |i| (i, j))) {
+                let a = j * 33 + i;
+                stream.indices.extend([a, a + 33, a + 1, a + 1, a + 33, a + 34]);
+            }
+            let mut piece = Piece::measure(&stream, 0).unwrap();
+            piece.material.vertex_layers = Some(Default::default());
+            (piece.boxes, piece.slopes) = build(&piece, &stream, [0, stream.indices.len() as u32]);
+            assert!(piece.boxes.len() <= MAX_PROXY_BOXES && piece.slopes.len() == piece.boxes.len());
+            assert!(piece.solids().all(|s| s.ground));
+            let (mut off, mut least, mut most) = (0., 0f32, 0f32);
+            for (i, j) in (0..64).flat_map(|j| (0..64).map(move |i| (i, j))) {
+                let (x, z) = (i as f32 + 0.5, j as f32 + 0.5);
+                let over = piece.solids().filter(|s| s.bounds[0].x <= x && x <= s.bounds[1].x && s.bounds[0].z <= z && z <= s.bounds[1].z);
+                let top = over.map(|s| s.slant.unwrap().transform_point3(vec3(x, s.bounds[1].y, z)).y).fold(f32::MIN, f32::max);
+                let d = top - height(x, z);
+                off += d.abs() / 4096.;
+                (least, most) = (least.min(d), most.max(d));
+            }
+            assert!(off < 0.45 * scale && least > -scale && most < 1.5 * scale, "{off} m off the ground, {least} to {most}");
         }
-        for (i, j) in (0..32).flat_map(|j| (0..32).map(move |i| (i, j))) {
-            let a = j * 33 + i;
-            stream.indices.extend([a, a + 33, a + 1, a + 1, a + 33, a + 34]);
-        }
-        let mut piece = Piece::measure(&stream, 0).unwrap();
-        piece.material.vertex_layers = Some(Default::default());
-        (piece.boxes, piece.slopes) = build(&piece, &stream, [0, stream.indices.len() as u32]);
-        assert!(piece.boxes.len() <= MAX_PROXY_BOXES && piece.slopes.len() == piece.boxes.len());
-        let (mut off, mut least, mut most) = (0., 0f32, 0f32);
-        for (i, j) in (0..64).flat_map(|j| (0..64).map(move |i| (i, j))) {
-            let (x, z) = (i as f32 + 0.5, j as f32 + 0.5);
-            let over = piece.solids().filter(|s| s.bounds[0].x <= x && x <= s.bounds[1].x && s.bounds[0].z <= z && z <= s.bounds[1].z);
-            let top = over.map(|s| s.slant.unwrap().transform_point3(vec3(x, s.bounds[1].y, z)).y).fold(f32::MIN, f32::max);
-            let d = top - height(x, z);
-            off += d.abs() / 4096.;
-            (least, most) = (least.min(d), most.max(d));
-        }
-        assert!(off < 0.45 && least > -1. && most < 1.5, "{off} m off the ground, {least} to {most}");
     }
     #[test]
     fn walls_of_a_room_stay_as_thin_as_they_are() {
