@@ -286,13 +286,14 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let per_depth=1./depth;
     let per_near=1./view.lens.y;
     var near=0.;var found=0.;var covered=0.;
+    var aside=0.;var passed=0.;
     var turn=start;var per=1./f32(search);var spread=reach;
     // A small blocker can stand between the taps. Four more around the point
     // itself then find it, and it still shades only as much as its size does.
     for(var k=0u;k<search+4u;k++){
         let close=k>=search;
         if k==search{
-            if found>0.{break;}
+            if found+passed>0.{break;}
             if all(abs(ndc)<=vec2f(1.-2.*unit)){
                 // All at once: the first four turns, in texels, and too close for the
                 // cone to matter.
@@ -313,7 +314,10 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
             // Next to the edge of a cube face, four taps that can read the next one.
             turn=start;per=.25;spread=1.5*unit;
         }
-        let o=turn*(disk_reach(select(k,k-search,close),per)*spread);
+        // Closer together in the middle, as the cone holds only the inner taps
+        // where the blocker is near the receiver.
+        let far=(f32(select(k,k-search,close))+.5)*per*spread;
+        let o=turn*far;
         turn=golden_turn(turn);
         let c=ndc+o;
         var tap=vec3f(middle+o*stride,1.);
@@ -321,11 +325,17 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
         let blocker=(1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z;
         if blocker>clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse){
             if !close{covered+=1.;}
-            if blocker>inverse+max(0.,length(o)-1.5*unit)*cone{near+=blocker;found+=1.;}
+            let inside=max(0.,far-1.5*unit)*cone;
+            if blocker>inverse+inside{near+=blocker;found+=1.;}
+            else if blocker>inverse+.5*inside{aside+=blocker;passed+=1.;}
         }
     }
-    if found==0.{return 1.;}
-    if covered==f32(search){return 0.;}
+    if found==0.{
+        // Blockers just outside the cone tell how wide a disk to compare. The
+        // comparison keeps to the cone, so they shade nothing themselves.
+        if passed==0.{return 1.;}
+        near=aside;found=passed;
+    }else if covered==f32(search){return 0.;}
     // Penumbra radius at the receiver in metres, then in clip units.
     let width=radius*max(0.,d*near/found-1.);
     let disk=clamp(width*inverse/view.lens.w,unit,reach);

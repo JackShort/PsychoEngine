@@ -114,7 +114,8 @@ Once everybody rests, the pictures are identical to the ones before. In the crow
 A mapped light with a source casts shadows that are sharp where the caster meets the receiver and widen with distance from the caster. The filter searches the light's view around each shaded point for blockers. It reaches twice the source's radius at the receiver, which covers a blocker a third of the way from the source, and at most an eighth of the view, or 16 texels of a small tile. The mean blocker distance `b` and the receiver distance `d` set the penumbra radius `radius × (d − b) / b`, and comparison taps cover a disk of that radius. A disk wider than 16 texels takes up to twice the taps in the table.
 
 - Each tap compares against the depth where its ray meets the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself.
-- A surface counts as a blocker only inside the cone from the shaded point to the source. The floor before a wall is nearer to the lamp than the wall, but shades nothing there.
+- A surface counts as a blocker only inside the cone from the shaded point to the source. The floor before a wall is nearer to the lamp than the wall, but shades nothing there. If the search finds blockers only a little outside the cone, they set the width of the disk, and the comparison still keeps to the cone.
+- The search taps lie closer together in the middle, because only the inner ones are inside the cone where the blocker is near the receiver.
 - If the search finds nothing, four taps around the point itself look for a small blocker between the others. It shades as much as its size does, not as a hard shadow.
 - A tap past the edge of a cube face reads the next face. Where the whole disk lies in the face, the taps skip the steps for that, which changes nothing in the picture.
 
@@ -129,11 +130,11 @@ The penumbra fixture places a spot with a 12 cm sphere source 4 m up, beside a f
 
 | Distance from the fin | Edge where it meets the fin's side | Soft | Fixed comparison | Ray-cast reference |
 | --- | --- | ---: | ---: | ---: |
-| 0.3 m | 0.56 m up | 4.5 cm | 4.5 cm | 3.8 cm |
-| 1.2 m | 1.5 m up | 12.8 cm | 3.8 cm | 12.0 cm |
-| 2.4 m | 2.2 m up | 21.8 cm | 6.8 cm | 23.3 cm |
+| 0.3 m | 0.56 m up | 3.1 cm | 2.7 cm | 3.3 cm |
+| 1.2 m | 1.5 m up | 10.7 cm | 3.0 cm | 11.9 cm |
+| 2.4 m | 2.2 m up | 21.1 cm | 3.5 cm | 23.2 cm |
 
-The key spot's tile was 1024 texels at this view, against the earlier 256. The edge widths include about 3 cm from the map texels and the 3 × 3 pixel mean of the measurement.
+The key spot's tile was 1024 texels. The widths are measured with the camera 1.3 m away, as the mean of 21 lines side by side with a point every 2.5 mm. The check in the browser looks from 7 m away, where a pixel covers 9 mm and it takes the mean of 3 × 3 of them in steps of 7.5 mm. It reads 1 to 3 cm more on the fixed comparison and can miss an edge that is a fifth too narrow, which a test of the renderer measures instead.
 
 ## Area lights
 
