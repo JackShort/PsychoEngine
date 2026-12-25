@@ -135,11 +135,7 @@ fn frame_subjects(
         return (lens.fov, framing);
     }
     let forward = -ray.axis;
-    let up = if forward.y.abs() > 0.99995 {
-        Vec3::NEG_Z
-    } else {
-        Vec3::Y
-    };
+    let up = world::upright(lens.up, forward);
     let basis = Mat4::from_rotation_z(-lens.roll) * Mat4::look_to_rh(Vec3::ZERO, forward, up);
     let usable = 1. - 2. * f64::from(ray.arm.margin);
     let mut required = [0_f32; 8];
@@ -178,6 +174,11 @@ struct Pose {
     roll: f32,
     focus: f32,
     fov: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up: Option<[f32; 3]>,
+    /// The mixer hears from here, so what the shot does with the mix goes along.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gains: Option<world::audio::Gains>,
 }
 
 #[derive(Serialize)]
@@ -300,6 +301,8 @@ fn resolve(
             roll: lens.roll,
             focus: lens.focus,
             fov,
+            up: lens.up,
+            gains: lens.gains,
         },
         framing,
     }

@@ -5,53 +5,11 @@ use clock::Camera;
 use glam::DVec3;
 use std::{collections::BTreeMap, sync::Mutex};
 use timeline::Shot;
+pub(super) use world::sequence::steady::{Control, Mode};
+use world::sequence::steady;
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-enum Mode {
-    Transport,
-    WorldUp,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Control {
-    version: u32,
-    mode: Mode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    up: Option<[f64; 3]>,
-}
-
-impl Control {
-    pub fn check(&self, shot: &Shot) -> Result<()> {
-        ensure!(self.version == 1, "stabilization.version must be 1");
-        ensure!(
-            !shot.tracks.contains_key("rotation"),
-            "stabilization controls a look-at shot. Use tracks.roll to bank or remove tracks.rotation"
-        );
-        if let Some(axis) = self.up {
-            ensure!(
-                DVec3::from_array(axis).try_normalize().is_some(),
-                "stabilization.up must be a finite nonzero world vector"
-            );
-        }
-        Ok(())
-    }
-    fn seed(&self, forward: DVec3) -> Result<DVec3> {
-        let up = if let Some(axis) = self.up {
-            DVec3::from_array(axis).normalize()
-        } else if self.mode == Mode::Transport && forward.y.abs() > 0.99995 {
-            DVec3::NEG_Z
-        } else {
-            DVec3::Y
-        };
-        let right = forward.cross(up);
-        ensure!(
-            right.length_squared() > 1e-10,
-            "stabilization.up parallel to view. Set a different up vector or use transport before reaching the pole"
-        );
-        Ok(right.normalize())
-    }
+fn seed(ctl: &Control, forward: DVec3) -> Result<DVec3> {
+    ctl.seed(forward).map_err(anyhow::Error::msg)
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +19,10 @@ pub(super) struct Axes {
     pub up: DVec3,
 }
 impl Axes {
+    /// Those of a cutscene in the game that has an up of its own.
+    pub fn of_game(forward: DVec3, up: DVec3, roll: f64) -> Option<Self> {
+        Some(Self::bank(Mode::Transport, forward, forward.cross(up).try_normalize()?, roll))
+    }
     fn bank(mode: Mode, forward: DVec3, right: DVec3, roll: f64) -> Self {
         let up = right.cross(forward);
         let (s, c) = roll.sin_cos();
@@ -82,19 +44,8 @@ struct Mark {
     right: DVec3,
 }
 impl Mark {
-    /// Shortest-arc rotation. A 180 degree step has no unique plane of
-    /// rotation, so an intermediate key or a camera cut is required.
     fn carry(self, forward: DVec3) -> Result<DVec3> {
-        let denom = 1. + self.forward.dot(forward);
-        ensure!(
-            denom > 1e-8,
-            "ambiguous stabilization reversal. Add an intermediate look direction or a cut"
-        );
-        let r = self.right - (self.forward + forward) * (self.right.dot(forward) / denom);
-        // Reproject to bound drift in very long shots.
-        (r - forward * r.dot(forward))
-            .try_normalize()
-            .context("degenerate stabilization basis")
+        steady::carry(self.forward, self.right, forward).map_err(anyhow::Error::msg)
     }
     fn direction(c: &Camera) -> DVec3 {
         (c.target - c.eye).normalize()
@@ -130,7 +81,7 @@ impl Cache {
     ) -> Result<Axes> {
         let forward = Mark::direction(c);
         let right = if ctl.mode == Mode::WorldUp {
-            ctl.seed(forward)?
+            seed(ctl, forward)?
         } else {
             let mut marks = self
                 .0
@@ -160,7 +111,7 @@ impl Cache {
                 let dir = Mark::direction(lens);
                 let right = match marks.last() {
                     Some(prev) if d.take.levels.continuous(prev.tick, lens.tick) => prev.carry(dir),
-                    _ => ctl.seed(dir),
+                    _ => seed(ctl, dir),
                 }
                 .with_context(|| format!("stabilization frame {at}"))?;
                 marks.push(Mark {
@@ -172,7 +123,7 @@ impl Cache {
             let from = marks[i];
             if !d.take.levels.continuous(from.tick, c.tick) {
                 // Brief visits wholly between frame centres are separate cuts.
-                ctl.seed(forward)?
+                seed(ctl, forward)?
             } else if which as f64 == frame {
                 from.right
             } else {

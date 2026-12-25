@@ -782,6 +782,8 @@ impl Director<'_> {
         let mut eye = DVec3::ZERO;
         let mut target = DVec3::ZERO;
         let mut roll = 0.;
+        let mut up = None;
+        let mut game_gains = None;
         if let Some(id) = shot.camera.as_deref() {
             let fov = if id == "game" {
                 let lens = |tick| self.take.row(tick)?.lens.as_ref().context("missing game camera");
@@ -805,6 +807,8 @@ impl Director<'_> {
                 grade=lens.grade.unwrap_or(grade);
                 optics=lens.optics;
                 game_lights=lens.film_lights;
+                up=lens.up;
+                game_gains=lens.gains;
                 lens.fov
             } else {
                 let e = project.by_id(id)
@@ -933,11 +937,12 @@ impl Director<'_> {
         let lighting = json!({"sun":sun.normalize().to_array(),"strength":number("strength",env.sun_strength as f64,0.,200.)?,
             "rain":number("rain",env.rain as f64,0.,1.)?,"wind":number("wind",env.wind as f64,-32.,32.)?,
             "fog":number("fog",env.fog as f64,0.,32.)?,"exposure":exposure});
-        let mut gains = json!({});
+        let mut gains = game_gains.map_or_else(|| json!({}), |g| json!(g));
         for name in BUSES {
             let k = format!("gain.{name}");
             if shot.tracks.contains_key(&k) {
-                gains[name] = json!(number(&k, 1., 0., 3.)?);
+                // On top of what a cutscene in the game does with the mix.
+                gains[name] = json!(number(&k, 1., 0., 3.)? * gains[name].as_f64().unwrap_or(1.));
             }
         }
         let mut actors = Value::Null;
@@ -963,6 +968,9 @@ impl Director<'_> {
             }
             params = Value::Object(map);
         }
+        let roll = number("roll", roll, -100., 100.)?;
+        let steady = up.filter(|_| !shot.tracks.contains_key("rotation"))
+            .and_then(|up| stabilize::Axes::of_game((target - eye).normalize(), Vec3::from_array(up).as_dvec3(), roll));
         Ok(Camera {
             tick,
             entry: self.take.levels.entry(tick),
@@ -970,8 +978,8 @@ impl Director<'_> {
             alpha,
             eye,
             target,
-            roll: number("roll", roll, -100., 100.)?,
-            steady: None,
+            roll,
+            steady,
             game_lights,
             planes: clip::Planes::sample(shot,frame)?,
             fov,

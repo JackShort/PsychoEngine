@@ -52,6 +52,10 @@ const CASTER_PAIR:usize=13;
 struct Camera{
     // Only the gameplay worker runs the arm. Direct draws retain full camera control.
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
+    // For the mixer, which reads the same camera.
+    #[serde(rename="gains")] _gains:Option<serde::de::IgnoredAny>,
+    /// What is up in the picture before `roll` turns it.
+    up:Option<[f32;3]>,
     /// Near and far planes in metres along a single live camera's view axis.
     clip:Option<[f64;2]>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
@@ -98,7 +102,7 @@ struct Camera{
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
-      grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
@@ -2117,7 +2121,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           }
       }
       if let Some(first)=lenses.first(){
-          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
+          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;camera.up=None;
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.cluster_error_scale.is_some_and(|v|!(1.0..=16.0).contains(&v)){return Err(err("clusterErrorScale must be in 1..16"))}
@@ -2165,7 +2169,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           }
           Mat4::look_to_rh(eye,dir,side.normalize().cross(dir))
       } else {
-          let up=if dir.y.abs()>0.99995{Vec3::NEG_Z}else{Vec3::Y};
+          let up=world::upright(camera.up,dir);
           Mat4::from_rotation_z(-camera.roll)*Mat4::look_to_rh(eye,dir,up)
       };
       let fov=camera.fov.clamp(5.,155.).to_radians();

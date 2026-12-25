@@ -35,13 +35,21 @@ fn project() -> Result<Project> {
                             "fill":{"cameraRelative":true,"tracks":{"position":[-0.7,0.3,0.1],"lumens":77.7,"linearRgb":[0.3,0.7,0.9]}},
                             "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":90,"value":0.9},{"frame":130,"value":0.1}]}}}},
                         "tracks":{"eye":[-0.7,1.9,4.3],"target":[0.1,0.2,0],"aperture":1.7,"clearance":0.4,"focusOffset":[0,0.05,0],
-                            "focusMix":{"keys":[{"frame":90,"value":0},{"frame":120,"value":1}]},"grade.contrast":{"keys":[{"frame":90,"value":1},{"frame":130,"value":1.3}]}}}
-                ],"bindings":{"head":{"entity":"lamp","offset":[0.1,1.6,0.05]}}}}}},
+                            "focusMix":{"keys":[{"frame":90,"value":0},{"frame":120,"value":1}]},"grade.contrast":{"keys":[{"frame":90,"value":1},{"frame":130,"value":1.3}]}}},
+                    // Over the top and down the other side, with both in the picture.
+                    {"id":"over","range":[130,190],"stabilization":{"version":1,"mode":"transport"},
+                        "framing":{"subjects":["crown","post"],"safe":[0.1,0.1,0.9,0.8],"maxOffset":[2,2,5],"lensMm":[17,70],"dampingFrames":5},
+                        "tracks":{"eye":{"interpolation":"cubic","keys":[{"frame":130,"value":[0.3,5.1,7.3]},{"frame":160,"value":[0.1,9.3,0.02]},{"frame":190,"value":[-0.2,4.7,-6.1]}]},
+                            "target":[0,0.7,0],"focalMm":41,"roll":0.21,"gain.music":{"keys":[{"frame":130,"value":1},{"frame":150,"value":0.23}]},"gain.master":1.7}},
+                    {"id":"level","range":[190,210],"follow":"crown","lookAt":"post","stabilization":{"version":1,"mode":"worldUp","up":[0.2,1,0.1]},
+                        "framing":{"subjects":["lamp","post"],"locks":["pedestal"]},"tracks":{"eye":[0.3,0.7,4.1],"fov":31}}
+                ],"bindings":{"head":{"entity":"lamp","offset":[0.1,1.6,0.05]},"crown":{"entity":"lamp","socket":"top","offset":[0,0.1,0]},
+                    "post":{"entity":"side","socket":"center","center":[0.1,-1.1,0.3],"size":[0.7,2.3,0.9]}}}}}},
         "scene":{"schema":1,"scene":"set","entities":[
             entity("camera", json!({"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}})),
             entity("side", json!({"Transform":{"translation":[6.1,2.2,0.4]},"Camera":{"target":[0,1.3,0],"fov":37}})),
             entity("bulb", json!({"Light":{"color":"#ffffff","lumens":60,"radius":4}})),
-            entity("lamp", json!({"Transform":{"translation":[1,0,0]},"Driver":{}}))]},
+            entity("lamp", json!({"Transform":{"translation":[1,0,0]},"Driver":{},"Visual":{"kind":"box","size":[0.6,1.7,0.5],"rotation":[0.1,0.2,0,0.97],"color":"#ffffff"}}))]},
         "scripts":{"main":"return {step(f){return {}}}"}
     });
     serde_json::from_value(text).map_err(|e| e.to_string())
@@ -66,7 +74,7 @@ fn report() -> Result<String> {
             let u = ticks as f32 / 200.;
             let lamp = |id: &str| (id == "lamp").then(|| matrix([1.1, 0.9, 1.3], [0.1, u, 0.05, 1.], [7.1 * u, u * u, -2.9 * u]));
             let see = Sight { pose: &lamp, bone: &|_, _| None, shift: shift.into(), ground: Some(p.game.terrain()), grade: Default::default(), trail: None };
-            trail = program.trail(frame, trail.as_ref(), speed, &see);
+            trail = program.trail(frame, trail.as_ref(), speed, &own, &see);
             let lens = program.lens(frame, &own, &Sight { trail: trail.as_ref(), ..see });
             let mut writes = Writes::default();
             program.write(program.shot(frame), frame, specs, shift, &mut writes);

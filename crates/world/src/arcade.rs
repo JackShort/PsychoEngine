@@ -514,6 +514,8 @@ impl Stage{
 pub struct Lens{
     pub eye:[f32;3],pub target:[f32;3],pub fov:f32,
     #[serde(default)] pub roll:f32,
+    /// What is up in the picture before `roll` turns it. Without it that is +Y, or -Z straight up and down.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub up:Option<[f32;3]>,
     #[serde(default)] pub cut:bool,
     #[serde(default)] pub focus:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
@@ -526,6 +528,8 @@ pub struct Lens{
     #[serde(default,skip_serializing_if="Option::is_none")] pub arm:Option<Box<CameraArm>>,
     /// What the lights of a shot do to the picture.
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub film_lights:Vec<crate::sequence::lights::Cue>,
+    /// How loud a shot makes the mix that the game and the player set.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub gains:Option<crate::audio::Gains>,
 }
 impl Lens{
     pub fn validate(&self)->Result<()>{
@@ -537,6 +541,8 @@ impl Lens{
         }
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
+        if self.gains.is_some_and(|g|!g.valid()){return Err("camera gains must be 0 to 4".into())}
+        if self.up.is_some_and(|v|!v.iter().all(|x|x.abs()<=1e3)||Vec3::from_array(v).length_squared()<1e-6){return Err("camera.up needs a direction".into())}
         crate::sequence::lights::validate(&self.film_lights)?;
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
@@ -545,6 +551,10 @@ impl Lens{
             return Err("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus".into())
         }
         Ok(())
+    }
+    /// What is up in the picture before `roll` turns it.
+    pub fn upright(&self)->Vec3{
+        upright(self.up,(Vec3::from_array(self.target)-Vec3::from_array(self.eye)).normalize_or(Vec3::NEG_Z))
     }
     pub fn interpolated(&self,old:&Self,alpha:f32)->Self{
         if self.cut||alpha>=1.{return self.clone()}
@@ -555,13 +565,18 @@ impl Lens{
         let optics=match (old.optics,self.optics){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.optics};
         let mut arm=self.arm.clone();
         if let (Some(now),Some(before))=(&mut arm,&old.arm){now.interpolate_subjects(before,alpha)}
+        let gains=match (old.gains,self.gains){(None,None)=>None,(a,b)=>Some(a.unwrap_or_default().blend(b.unwrap_or_default(),alpha))};
+        let up=match (old.up,self.up){
+            (None,None)=>None,
+            _=>Some(old.upright().lerp(self.upright(),alpha)).filter(|v|v.length_squared()>1e-4).map(|v|v.normalize().to_array()).or(self.up),
+        };
         let viewmodel_fov=match (old.viewmodel_fov,self.viewmodel_fov){
             (None,None)=>None,
             (Some(a),Some(b))=>Some(lerp(a,b)),
             (Some(a),None)=>Some(lerp(a,self.fov.clamp(10.,120.))),
             (None,Some(b))=>Some(lerp(old.fov.clamp(10.,120.),b)),
         };
-        let result=Self{grade,optics,arm,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
+        let result=Self{grade,optics,arm,gains,up,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
             roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),
             near_meters:clip(old.near_meters,self.near_meters,crate::DEFAULT_NEAR_METERS),
             far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
@@ -570,6 +585,12 @@ impl Lens{
             viewmodel:self.viewmodel,cut:false,film_lights:crate::sequence::lights::blend(&self.film_lights,&old.film_lights,alpha)};
         if result.validate().is_ok(){result}else{self.clone()}
     }
+}
+
+/// The up axis of a view. One along the view itself doesn't count.
+pub fn upright(up:Option<[f32;3]>,ahead:Vec3)->Vec3{
+    let own=up.map(|v|Vec3::from_array(v).normalize_or_zero()).filter(|v|ahead.cross(*v).length_squared()>1e-8);
+    own.unwrap_or(if ahead.y.abs()>0.99995{Vec3::NEG_Z}else{Vec3::Y})
 }
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -859,7 +880,7 @@ impl Arcade{
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
                 viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
-                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true,film_lights:vec![]}
+                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,up:None,focus:0.,cut:true,film_lights:vec![],gains:None}
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);

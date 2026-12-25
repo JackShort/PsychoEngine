@@ -546,5 +546,24 @@ console.log('Streamed beds, cues, cursors, IMA-ADPCM and FLAC decode in windows 
   assert.deepEqual(['de-AT','de','en-GB','fr',''].map(lang=>words(line,lang)),['Ja','Ja','Yes','Yes','Yes'])
   assert.deepEqual([words('A bell','de'),words({fr:'Oui'},'de'),words(undefined)],['A bell','Oui',''])
 }
+{
+  // A cutscene multiplies what the player has set, and leaves nothing behind.
+  const mixer=new Mixer({},{volume:.5,music:.8,sound:true},'test',()=>{})
+  const names=['music','ambient','effects','dialogue','ui'],set={},calls=[]
+  const knob=name=>({gain:{setTargetAtTime:v=>{set[name]=v;calls.push(name)}}})
+  mixer.ctx={currentTime:0};mixer.master=knob('master')
+  mixer.bus=Object.fromEntries(names.map(n=>[n,knob(n)]));mixer.placed=Object.fromEntries(names.map(n=>[n,knob('placed.'+n)]))
+  mixer.mix()
+  assert.equal(calls.length,0)
+  mixer.mix({music:.25,effects:2,master:.5})
+  assert.deepEqual([set.master,set.music,set['placed.music'],set.effects,set.ui],[.25,.2,.2,2,1])
+  const before=calls.length
+  mixer.mix({music:.25,effects:2,master:.5})
+  assert.equal(calls.length,before)
+  mixer.prefs.sound=false;mixer.levels()
+  assert.equal(set.master,0)
+  mixer.prefs.sound=true;mixer.mix()
+  assert.deepEqual([set.master,set.music,set.effects],[.5,.8,1])
+}
 
 console.log('PASS >3600s FLAC with 65535 block size, >4 ambient beds, and relaxed audio limits')
