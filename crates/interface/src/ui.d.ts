@@ -83,6 +83,13 @@ interface DisplayState {
   xr?: XrDisplayState
   [field: string]: unknown
 }
+/** What is printed on a controller's buttons. */
+interface ButtonNames {
+  /** "other" is a maker nobody knows. Its buttons are named like those of "xbox". */
+  family: "xbox" | "playstation" | "nintendo" | "other"
+  /** The names of the 16 buttons, by the numbers that `button` has in the controls. */
+  buttons: readonly string[]
+}
 interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<string, unknown>> {
   game: Readonly<{ tick: number, phase: string, title: string, state: Gameplay,
     hud: Record<string, unknown>, outcome?: unknown,
@@ -95,6 +102,10 @@ interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<strin
     /** A save or a replay that takes a moment to open, and how far it is. command("cancelLoad") turns back.
      *  While a view does not read this, the engine shows its own panel. */
     opening?: Readonly<{ kind: "load" | "replay", slot: string, tick: number, ticks: number }> | null,
+    /** The controller that was used last, also after a key was pressed. Null without one. `inUse` is
+     *  false while the keyboard, the mouse or a finger gave the last input. With several seats, `seats`
+     *  has the controller of each, or null. */
+    controller?: Readonly<ButtonNames & { inUse: boolean, seats?: readonly (Readonly<ButtonNames> | null)[] }> | null,
     [field: string]: unknown }>
   state: State
   viewport: Viewport

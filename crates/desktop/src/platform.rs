@@ -1949,7 +1949,7 @@ impl Platform {
             json!({"kind":load.mode,"slot":load.slot,"tick":tick,"ticks":ticks})
         });
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
-            "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
+            "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),"controller":self.input.hub.controller(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.clone()}else{json!("")},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),

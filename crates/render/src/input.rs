@@ -6,6 +6,7 @@
 //! Device state belongs to the player. The simulation receives only named
 //! actions and levels. Each frame a player polls its controllers, takes a
 //! `sample` for the next tick, and calls `commit` once a tick has used it.
+mod family;
 mod haptics;
 mod keys;
 mod look;
@@ -14,6 +15,7 @@ mod pads;
 #[cfg(target_arch = "wasm32")]
 mod page;
 mod queue;
+pub use family::Family;
 pub use haptics::{Cue, Haptics};
 pub use world::controls::Modifiers;
 pub use look::Motion;
@@ -318,7 +320,7 @@ mod tests {
     fn pad(index: usize, held: bool, x: f64) -> Pad {
         let mut buttons = vec![0.; 16];
         buttons[0] = f64::from(held);
-        Pad { index, id: format!("pad-{index}"), buttons, axes: [x, 0., 0., 0.], rumble: true }
+        Pad { index, id: format!("pad-{index}"), buttons, axes: [x, 0., 0., 0.], rumble: true, family: None }
     }
     fn named(id: &str, pad: Pad) -> Pad {
         Pad { id: id.into(), ..pad }
@@ -384,6 +386,65 @@ mod tests {
         // It returns to its seat without a press.
         r.poll(&[idle(1)]);
         assert!(drop(&mut r, 1));
+    }
+    #[test]
+    fn the_names_shown_are_those_of_the_controller_used_last() {
+        for order in [Order::Arrival, Order::Index] {
+            let shown = |r: &Rig| r.input.hub.controller();
+            let family = |r: &Rig| shown(r)["family"].clone();
+            let [ps, xbox] = ["PlayStation 5 controller", "Xbox Controller"];
+            let mut r = rig(order, Value::Null);
+            assert_eq!(shown(&r), Value::Null);
+            // One that nobody has touched counts while there is no other.
+            r.poll(&[named(xbox, idle(0)), named(ps, idle(4))]);
+            assert_eq!((family(&r), &shown(&r)["inUse"]), (json!("xbox"), &json!(false)));
+            r.poll(&[named(xbox, idle(0)), named(ps, held(4))]);
+            assert_eq!((family(&r), &shown(&r)["inUse"], &shown(&r)["buttons"][8]), (json!("playstation"), &json!(true), &json!("Create")));
+            // A button that is only held does not take the names back.
+            r.poll(&[named(xbox, held(0)), named(ps, held(4))]);
+            r.poll(&[named(xbox, held(0)), named(ps, pad(4, true, 1.))]);
+            assert_eq!(family(&r), "playstation");
+            // The keyboard leaves the names, and says that it is in use.
+            r.input.key("KeyC", true);
+            assert_eq!((family(&r), &shown(&r)["inUse"]), (json!("playstation"), &json!(false)));
+            // A window without the focus reads no controller.
+            r.input.poll(&[], false);
+            assert_eq!(family(&r), "playstation");
+            r.poll(&[named(xbox, idle(0)), named(ps, idle(4))]);
+            assert_eq!(family(&r), "playstation");
+            // Pulled out, it leaves them to the one that is still there.
+            r.input.hub.drop_pad(4, &mut r.input.queue);
+            assert_eq!(family(&r), "xbox");
+            r.input.hub.drop_pad(0, &mut r.input.queue);
+            assert_eq!(shown(&r), Value::Null);
+        }
+    }
+    #[test]
+    fn each_seat_has_the_names_of_its_own_controller() {
+        let mut r = rig(Order::Index, json!(["", "P2", "P3"]));
+        let [ps, switch] = ["PlayStation 4 controller", "Switch Pro controller"];
+        r.poll(&[named(ps, idle(4)), named(switch, idle(5))]);
+        assert_eq!(r.input.hub.controller()["seats"], json!([null, null, null]));
+        r.poll(&[named(ps, held(4)), named(switch, idle(5))]);
+        r.poll(&[named(ps, idle(4)), named(switch, held(5))]);
+        let shown = r.input.hub.controller();
+        assert_eq!((&shown["family"], &shown["seats"][0]), (&json!("nintendo"), &Value::Null));
+        assert_eq!((&shown["seats"][1]["family"], &shown["seats"][2]["buttons"][0]), (&json!("playstation"), &json!("B")));
+        r.input.hub.drop_pad(4, &mut r.input.queue);
+        assert_eq!(r.input.hub.controller()["seats"][1], Value::Null);
+    }
+    #[test]
+    fn the_make_never_reaches_the_simulation() {
+        let play = |id: &str| {
+            let mut r = rig(Order::Index, Value::Null);
+            let states = [idle(0), pad(0, true, 0.5), pad(0, true, -1.), idle(0)];
+            let samples: Vec<Value> = states.into_iter().map(|p| r.poll(&[named(id, p)])).collect();
+            (samples, r.trace(), r.input.poll(&[named(id, held(0))], true))
+        };
+        let xbox = play("Xbox Controller");
+        for id in ["PlayStation 5 controller", "Switch Pro controller", "?"] {
+            assert_eq!(play(id), xbox, "{id}");
+        }
     }
     #[test]
     fn every_controller_drives_a_single_seat() {

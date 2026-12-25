@@ -9,6 +9,7 @@ function rig(){
   let keys,changes
   connect({InputRules:class{
     pad(...args){read.push(args)}
+    controller(){return this.shown??'null'}
     poll(menu){read.push(menu);return keys}
     changes(){const list=changes;changes=undefined;return list}
     dropPad(index){read.push('drop '+index);return index===this.used}
@@ -44,6 +45,18 @@ test('each connected gamepad is read once and its keys and changes are reported'
   rules.used=3
   assert.deepEqual([hub.drop(0),hub.drop(3),hub.drop(3),hub.drop(undefined)],[false,true,true,false])
   assert.deepEqual(take(),['drop 0','drop 3','drop 3'])
+})
+
+test('the names of the buttons change only with the controller',()=>{
+  const {hub,rules}=rig()
+  assert.equal(hub.controller,null)
+  rules.shown='{"family":"playstation","buttons":["Cross"],"inUse":true}'
+  const shown=hub.controller
+  assert.equal(shown.buttons[0],'Cross')
+  // Every frame asks, and gets the same object while nothing has changed.
+  assert.equal(hub.controller,shown)
+  rules.shown='null'
+  assert.equal(hub.controller,null)
 })
 
 test('effects reach the motors, and one that a device refuses is counted',()=>{

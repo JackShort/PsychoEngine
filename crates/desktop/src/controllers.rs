@@ -5,7 +5,7 @@
 //! pass for one. It could read the other makes too, but then not XInput, and
 //! an unplugged controller can panic there, which ends a game. So the
 //! `makes` module reads PlayStation and Switch controllers beside it.
-use crate::input::{Pad, RumbleBatch};
+use crate::input::{Family, Pad, RumbleBatch};
 use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,7 @@ fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
         // Sticks read down and right as positive, as the page's do.
         axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
         rumble: g.is_ff_supported(),
+        family: g.vendor_id().and_then(|vendor| Family::made(vendor, g.product_id().unwrap_or(0))),
     }
 }
 

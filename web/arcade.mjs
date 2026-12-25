@@ -1,6 +1,6 @@
 // Static player for an authored game. Only the local worker can advance, save,
 // restore or replay the simulation. DOM state never becomes part of a recording.
-import {PlayerInput,keyName,padName} from './dom-input.mjs'
+import {PlayerInput,keyName} from './dom-input.mjs'
 import {afterRules} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
@@ -500,12 +500,22 @@ function keys(){
       announce('captureHint','Press a key, tap a modifier or hold it with a key or click for '+b.label+'.')
     }
     const other=document.createElement('small')
-    const pad=b.axis==null?padName(b.button):b.axis<2?'Left stick':'Right stick'
+    const pad=b.axis==null?input.padNames[b.button]:b.axis<2?'Left stick':'Right stick'
     const pointer=['Left click','Middle click','Right click'][b.mouse]
     other.textContent=[...b.keys.slice(1).map(keyName),pointer,pad].filter(Boolean).join(' · ')
     row.append(b.label,other,button)
     $('keys').append(row)
   }
+}
+function how(){
+  announce('how',[ui.tips,config.controls?.look?'Drag to look around.':'','Escape or '+input.padNames[9]+' pauses the game.'].filter(Boolean).join(' '))
+}
+// Another controller is in use, and its buttons may have other names.
+function padChanged(){
+  if(!panel.open||$('bindings').hidden||capture)return
+  const ref=document.activeElement?.dataset.ref
+  keys();how()
+  if(ref)[...$('keys').querySelectorAll('button')].find(b=>b.dataset.ref===ref)?.focus()
 }
 function showPanel(page){
   const pages={options:'Settings',bindings:'Controls',records:'Saves & replays'}
@@ -514,7 +524,7 @@ function showPanel(page){
   announce('panelStatus','')
   if(page==='bindings'){
     keys()
-    announce('how',[ui.tips,config.controls?.look?'Drag to look around.':'','Escape or Start pauses the game.'].filter(Boolean).join(' '))
+    how()
   }else if(page==='records')showSlots()
   panel.showModal()
   panel.scrollTop=0
@@ -642,7 +652,7 @@ function configure(data){
   const saved=storage.read('arcade.keys.'+game.id)
   if(saved&&typeof saved==='object'&&!Array.isArray(saved))prefs.keys=saved
   readSlots()
-  input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard})
+  input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard,pad:padChanged})
   display=new Display(ui,prefs,input)
   audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule)
   const mixer=audio

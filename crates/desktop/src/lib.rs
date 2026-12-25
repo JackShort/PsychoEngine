@@ -492,6 +492,7 @@ impl Host {
                         buttons: list("buttons", 16),
                         axes: list("axes", 4).try_into().unwrap_or([0.; 4]),
                         rumble: state["rumble"] == true,
+                        family: None,
                     }
                 };
                 let list: Vec<Pad> = match (step.get("pad"), step["pads"].as_array()) {

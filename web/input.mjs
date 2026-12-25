@@ -43,7 +43,9 @@ export const keyName=code=>String(code||'').split('+').map(part=>({
   Mouse0:'Left click',Mouse1:'Middle click',Mouse2:'Right click',Mouse3:'Mouse 4',Mouse4:'Mouse 5',
   Equal:'+',Minus:'−',Period:'.',Comma:',',Slash:'/',Backslash:'\\',BracketLeft:'[',BracketRight:']'
 })[part]||part.replace(/^(Key|Digit)/,'')).join('+')
-export const padName=i=>['A','B','X','Y','LB','RB','LT','RT','Back','Start','LS','RS','D↑','D↓','D←','D→'][i]||''
+// The names of a controller's buttons in the standard layout, by the browser's
+// name for the device. Without one they are those of an unknown maker.
+export const padNames=id=>JSON.parse(player.buttonNames(String(id||''))).buttons
 const pointerName=i=>['Left click','Middle click','Right click'][i]||''
 
 export function bindings(controls={},remap={}){
@@ -157,6 +159,12 @@ export class PadHub {
     this.pads=new Map()
   }
   get connected(){return this.rules.connected}
+  // The controller used last and its button names, or null.
+  get controller(){
+    const text=this.rules.controller()
+    if(text!==this.controllerText){this.controllerText=text;this.shown=JSON.parse(text)}
+    return this.shown
+  }
   reset(){this.rules.resetPads()}
   // Returns whether somebody played with it.
   drop(index){

@@ -1,4 +1,5 @@
 //! Controllers: buttons, sticks, local seats and rumble.
+use super::family::{Family, Shown};
 use super::{ActionQueue, Binding, Controls, Levels, Order, clamp, round, round3};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -32,6 +33,8 @@ pub struct Pad {
     pub axes: [f64; 4],
     /// Whether the player can drive a rumble motor on this device.
     pub rumble: bool,
+    /// The make, if the player knows it better than the name says it.
+    pub family: Option<Family>,
 }
 impl Pad {
     fn down(&self, button: usize, trigger: f64) -> bool {
@@ -211,6 +214,7 @@ struct Slot {
     armed: bool,
     adapter: PadAdapter,
     rumble: bool,
+    family: Family,
 }
 /// Every connected controller, keyed by its index. With one local seat all
 /// of them drive the same actions, so plugging in a second pad or swapping
@@ -225,6 +229,7 @@ pub struct PadHub {
     /// The controllers somebody plays with. With one seat that is the one that
     /// gave the last input, unless a key or the pointer did.
     in_use: Vec<usize>,
+    shown: Shown,
     /// Seats kept for controllers that left, the longest wait first.
     reserved: Vec<(usize, String)>,
     suffixes: Vec<String>,
@@ -242,6 +247,7 @@ impl PadHub {
             order,
             slots: vec![],
             in_use: vec![],
+            shown: Shown::default(),
             reserved: vec![],
             suffixes: vec![String::new()],
             changes: VecDeque::new(),
@@ -270,6 +276,7 @@ impl PadHub {
         self.stop();
         self.suffixes = list;
         self.in_use.clear();
+        self.shown.seats(self.suffixes.len());
         self.reserved.clear();
         let seat = (self.seats() == 1).then_some(0);
         for at in 0..self.slots.len() {
@@ -313,7 +320,8 @@ impl PadHub {
             Order::Index => self.slots.partition_point(|s| s.index < pad.index),
         };
         let adapter = PadAdapter { source, ..PadAdapter::default() };
-        self.slots.insert(at, Slot { index: pad.index, name: pad.id.clone(), seat: None, armed: false, adapter, rumble: pad.rumble });
+        self.slots.insert(at, Slot { index: pad.index, name: pad.id.clone(), seat: None, armed: false, adapter, rumble: pad.rumble, family: pad.family() });
+        self.shown.arrives(pad.index, pad.family());
         self.note("connect", at);
         if self.seats() == 1 {
             self.seat(at, Some(0));
@@ -354,12 +362,17 @@ impl PadHub {
         if !self.in_use.contains(&index) {
             self.in_use.push(index);
         }
+        if let Some(slot) = self.slots.iter().find(|s| s.index == index) {
+            self.shown.uses(index, slot.family, slot.seat);
+        }
     }
     /// Release what a controller held and keep its seat for it. The rumble of
     /// other controllers goes on. Returns whether somebody played with it, so
     /// that the player pauses the game.
     pub fn drop_pad(&mut self, index: usize, queue: &mut ActionQueue) -> bool {
         let used = self.in_use.iter().position(|i| *i == index).map(|at| self.in_use.remove(at)).is_some();
+        let next = self.slots.iter().find(|s| s.index != index).map(|s| (s.index, s.family));
+        self.shown.leaves(index, next);
         // Without the focus no controller has a slot.
         let Some(at) = self.slots.iter().position(|s| s.index == index) else { return used };
         self.note("disconnect", at);
@@ -409,13 +422,13 @@ impl PadHub {
             }
         }
         let gone: Vec<usize> = self.slots.iter().map(|s| s.index).filter(|i| !present.contains(i)).collect();
-        let in_use = self.in_use.clone();
+        let kept = (self.in_use.clone(), self.shown.clone());
         for index in gone {
             self.drop_pad(index, queue);
         }
         // Without the focus the list is empty, though no controller has left.
         // For one that has left the player calls `drop_pad`.
-        self.in_use = in_use;
+        (self.in_use, self.shown) = kept;
     }
     fn cancel(&mut self, index: usize) {
         if !self.batch.cancelled.contains(&index) {
@@ -476,6 +489,11 @@ impl PadHub {
             });
         }
     }
+    /// The controller used last and the names of its buttons, or null. The
+    /// interface reads it as `u.game.controller`.
+    pub fn controller(&self) -> Value {
+        self.shown.describe(&self.in_use)
+    }
     pub fn inspect(&self) -> Value {
         json!({
             "seats": self.seats(),
@@ -483,7 +501,7 @@ impl PadHub {
             "unsupported": self.unsupported,
             "changes": self.changes,
             "reserved": self.reserved.iter().map(|(seat, name)| (seat.to_string(), json!(name))).collect::<Map<String, Value>>(),
-            "pads": self.slots.iter().map(|s| json!({"index":s.index,"id":s.name,"seat":s.seat,"used":s.adapter.used,"rumble":s.rumble})).collect::<Vec<_>>(),
+            "pads": self.slots.iter().map(|s| json!({"index":s.index,"id":s.name,"seat":s.seat,"used":s.adapter.used,"rumble":s.rumble,"family":s.family.name()})).collect::<Vec<_>>(),
         })
     }
     /// Running effects and how often rumble was cut short.
