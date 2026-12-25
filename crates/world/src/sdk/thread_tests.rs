@@ -1,6 +1,6 @@
 //! The calls to behaviors run on several threads. Nothing in a game may show on how many.
 use super::*;
-use crate::{parallel::with_threads, sdk::dispatch::TRIES};
+use crate::{parallel::with_threads, sdk::dispatch::{BATCH, TRIES}};
 
 /// A game in which `count` actors run `script`, and with a pool of `pool` more.
 fn crowd(count: usize, pool: usize, script: &str) -> Project {
@@ -129,11 +129,15 @@ fn the_first_error_in_the_order_of_the_calls_counts() {
 fn the_last_call_that_asks_for_a_sequence_gets_it() {
     // Some calls are slow, so that they end in another order than they are made in. Fields of
     // actors are checked on the thread of the call, the sequence is not.
-    let game = |ask: &str| {
-        let mut p = crowd(11, 0, &format!(
-            "return {{onTick(c){{const i=Number(c.id.slice(5));let n=0;for(let k=0;k<(11-i)*300;k++)n+=k%3;
-                c.change(c.me,{{translation:[i,n%5,c.tick]}});{ask};c.change(c.me,{{scale:[1,1,2]}})}}}}"
+    let game = |ask: &str, batch: bool| {
+        let count = if batch { BATCH + 5 } else { 11 };
+        let mut p = crowd(count, 0, &format!(
+            "function tick(c){{const i=Number(c.id.slice(5));let n=0;for(let k=0;k<({count}-i)*10;k++)n+=k%3;
+                c.change(c.me,{{translation:[i,n%5,c.tick]}});{ask};c.change(c.me,{{scale:[1,1,2]}})}}
+            return {{onTick:tick,onBatch(x,rows){{rows.forEach(tick)}}}}"
         ));
+        let spec = sdk(&mut p).behaviors.get_mut("motion").unwrap();
+        (spec.batch, spec.budget) = (batch, 2_000_000);
         let shot = json!({"id":"a","range":[0,30],"tracks":{"eye":[0,1,4],"target":[0,1,0]}});
         for name in ["one", "two", "three"] {
             let sequence = json!({"version":1,"fps":[60,1],"shots":[shot]});
@@ -141,28 +145,41 @@ fn the_last_call_that_asks_for_a_sequence_gets_it() {
         }
         p
     };
-    let playing = |p: &Project, ticks| {
-        same(p, ticks).0.unwrap();
-        let mut r = run(p);
-        r.advance(ticks).unwrap();
-        let cutscene = r.state.play.as_ref().unwrap().cutscene.clone();
-        cutscene.and_then(|c| c.playing).map(|p| (p.name, p.began))
-    };
-    let name = "['one','two','three'][i%3]";
-    // Unit 10 is the last one, and takes the second name.
-    let p = game(&format!("if(c.tick===4)c.playSequence({name},{{skip:true}})"));
-    assert_eq!(playing(&p, 9), Some(("two".into(), 5)));
-    // Unit 7 is the last one that asks in every third tick.
-    let p = game(&format!("if(c.tick%3===0&&i<8)c.playSequence({name})"));
-    assert_eq!(playing(&p, 9), Some(("two".into(), 7)));
-    // A later order of another kind counts as well.
-    let p = game(&format!("if(c.tick===2)c.playSequence('one',{{skip:true}});if(c.tick===4)i===10?c.skipSequence():c.playSequence({name})"));
-    assert_eq!(playing(&p, 9), None);
-    // The error is that of the order that counts.
-    let e = same(&game("if(c.tick===4)c.playSequence('none-'+i)"), 9).0.unwrap_err();
-    assert!(e.contains("none-10"), "{e}");
-    let e = same(&game("if(c.tick===4)c.playSequence('one',{speed:i>8?i:1})"), 9).0.unwrap_err();
-    assert!(e.contains("speed"), "{e}");
+    let name = |i: usize| ["one", "two", "three"][i % 3].to_string();
+    let any = "c.playSequence(['one','two','three'][i%3],{skip:true})";
+    // The calls go in the order of the names, so in the batches 99 is the last.
+    for (batch, last) in [(false, 10), (true, 99)] {
+        let playing = |ask: &str| {
+            let p = game(ask, batch);
+            let end = same(&p, 7).0.unwrap();
+            let mut r = run(&p);
+            r.advance(7).unwrap();
+            assert_eq!(r.state.digest(), end);
+            let cutscene = r.state.play.as_ref().unwrap().cutscene.clone();
+            cutscene.and_then(|c| c.playing).map(|p| (p.name, p.began))
+        };
+        let refused = |ask: &str| same(&game(ask, batch), 5).0.unwrap_err();
+        assert_eq!(playing(&format!("if(c.tick===4){any}")), Some((name(last), 5)));
+        // Others ask in other ticks, and not the last one.
+        assert_eq!(playing(&format!("if(c.tick%3===0&&i<8){any}")), Some((name(7), 7)));
+        // Orders of other kinds take part in the same way.
+        for (first, then, end) in [
+            (any, "c.stopSequence()", None),
+            (any, "c.skipSequence()", None),
+            ("c.stopSequence()", any, Some((name(last), 5))),
+        ] {
+            let ask = format!("if(c.tick===2)c.playSequence('one',{{skip:true}});if(c.tick===4){{if(i!=={last}){first};else {then}}}");
+            assert_eq!(playing(&ask), end, "{first} and {then}");
+        }
+        // One wrong order ends the tick, also if another would have taken its place.
+        for (bad, text) in [("c.playSequence('none')", "has no none"), ("c.playSequence('one',{speed:9})", "sequence speed")] {
+            let e = refused(&format!("if(c.tick===4){{if(i===6){bad};else {any}}}"));
+            assert!(e.contains("unit-06/move") && e.contains(text), "{e}");
+        }
+        // Of several wrong ones the first is named.
+        let e = refused("if(c.tick===4&&i>2)c.playSequence('none-'+i)");
+        assert!(e.contains("unit-03/move") && e.contains("none-3"), "{e}");
+    }
 }
 
 #[test]

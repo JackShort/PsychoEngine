@@ -564,7 +564,10 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 if self.out.get(field).is_none(){self.out[field]=json!([])}
                 self.out[field].as_array_mut().ok_or("events and sounds must be arrays")?.push(c["value"].clone());Ok(())
             },
-            "sequence"=>{self.out["sequence"]=c["value"].clone();Ok(())},
+            "sequence"=>{
+                crate::arcade::check_sequence(self.stage,&c["value"])?;
+                self.out["sequence"]=c["value"].take();Ok(())
+            },
             "joint"=>{
                 self.allow(owner,"Body")?;
                 let id=c["key"].as_str().ok_or("expected a joint id")?;

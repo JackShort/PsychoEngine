@@ -136,6 +136,27 @@ pub(super) struct Order{
     play:Option<String>,#[serde(default)]stop:bool,
     speed:Option<f64>,#[serde(default)]blend_in:u32,#[serde(default)]blend_out:u32,#[serde(default)]hold_input:bool,#[serde(default)]skip:Skip,#[serde(default)]prepare:u32,
 }
+enum Wish{Play(String,Options),Ask(Request)}
+impl Order{
+    fn read(self,stage:&Stage)->Result<Wish>{
+        Ok(match self{
+            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip,prepare}=>{
+                if !stage.sequences.contains_key(&name){return Err(format!("sequence: play.sequences has no {name}"))}
+                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip,prepare};
+                options.validate()?;
+                Wish::Play(name,options)
+            }
+            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip),prepare:0} if stop!=skip=>
+                Wish::Ask(if stop{Request::Stop}else{Request::Skip}),
+            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,prepare}, {skip:true} or {stop:true}".into()),
+        })
+    }
+}
+/// Whether an order can be carried out. A later one in the same tick takes its place, so that each
+/// is checked when it is given.
+pub(crate) fn check_sequence(stage:&Stage,order:&Value)->Result<()>{
+    Order::deserialize(order).map_err(|e|format!("sequence: {e}"))?.read(stage).map(|_|())
+}
 /// What the sequence does in this tick beside its picture.
 #[derive(Default)]
 pub(super) struct Due{
@@ -405,17 +426,12 @@ impl Arcade{
         for v in &mut self.views{v.cut=true}
     }
     pub(super) fn request_cutscene(&mut self,stage:&Stage,tick:u32,order:Order)->Result<()>{
-        let request=match order{
-            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip,prepare}=>{
-                if !stage.sequences.contains_key(&name){return Err(format!("sequence: play.sequences has no {name}"))}
-                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip,prepare};
-                options.validate()?;
+        let request=match order.read(stage)?{
+            Wish::Play(name,options)=>{
                 self.cutscene.get_or_insert_default().next=Some(Next{name,at:tick+1+options.prepare,options});
                 return Ok(())
             }
-            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip),prepare:0} if stop!=skip=>
-                if stop{Request::Stop}else{Request::Skip},
-            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,prepare}, {skip:true} or {stop:true}".into()),
+            Wish::Ask(request)=>request,
         };
         // Nothing plays that a skip or a stop could reach.
         let reached=|c:&Cutscene|c.playing.is_some()||c.next.is_some()&&request==Request::Stop;

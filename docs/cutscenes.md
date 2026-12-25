@@ -103,7 +103,7 @@ return (await call("render.sweep", {
 
 | Call | What it does |
 | --- | --- |
-| `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name fails the tick. |
+| `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name or a wrong option fails the tick. |
 | `c.skipSequence()` | Ends the sequence as if it had been watched. Does nothing if it may not be skipped. |
 | `c.stopSequence()` | Stops it where it is. Always works. |
 | `c.sequence()` | What plays at this tick, or `null`: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. |
@@ -116,7 +116,7 @@ return (await call("render.sweep", {
 | `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
 | `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stopSequence` calls it off. |
 
-A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given.
+A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given, also if one behavior asks for `playSequence` and another for `stopSequence`. The world script comes first. Behaviors follow by `priority`, then by the name of the behavior and the id of the actor. An order that can't be carried out fails the tick, also if a later one would have replaced it.
 
 The world script of a game with the SDK has the same calls on its `f`, as in `f.sequence()`. In a game without the SDK, `step(f)` returns `sequence:{play:"gate", blendIn:20}`, `{skip:true}` or `{stop:true}` and reads `f.sequenceState` and `f.sequenceEvents`.
 

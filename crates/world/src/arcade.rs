@@ -8,6 +8,7 @@ mod camera_arm;
 pub use camera_arm::CameraArm;
 mod bends;
 mod cutscene;
+pub(crate) use cutscene::check_sequence;
 mod decals;
 mod haptics;
 mod rows;

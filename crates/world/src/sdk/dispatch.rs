@@ -536,7 +536,7 @@ impl<'a> Turn<'a>{
     }
 }
 /// The most owners in one call.
-const BATCH:usize=128;
+pub(super) const BATCH:usize=128;
 /// How many calls a tick makes if all behaviors run.
 pub(crate) fn calls(store:&Storage,config:&Config)->usize{
     let mut owners=Map::<&str,usize>::new();
