@@ -176,10 +176,6 @@ fn lamp_source_radius(light:OESceneLamp)->f32{
     if kind==3u{return light.cone.w;}
     return 0.;
 }
-fn lamp_disk(k:u32,count:u32,spin:f32)->vec2f{
-    let a=f32(k)*2.39996323+spin;
-    return sqrt((f32(k)+.5)/f32(count))*vec2f(cos(a),sin(a));
-}
 fn lamp_clip_depth(view:LampView,d:f32)->f32{
     return view.lens.z*(d-view.lens.y)/(max(d,1e-6)*(view.lens.z-view.lens.y));
 }
@@ -281,16 +277,24 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
     // A disk wider than 16 texels takes up to twice the taps.
     let search=u32(f32(max(f.cascade.y,8u))*clamp(reach/(16.*unit),1.,2.));
+    let start=vec2f(cos(spin),sin(spin));
+    let per_depth=1./depth;
+    let per_near=1./view.lens.y;
     var near=0.;var found=0.;var covered=0.;
+    var turn=start;var per=1./f32(search);var spread=reach;
     // A small blocker can stand between the taps. Four more around the point
     // itself then find it, and it still shades only as much as its size does.
     for(var k=0u;k<search+4u;k++){
-        if k==search&&found>0.{break;}
         let close=k>=search;
-        let o=lamp_disk(select(k,k-search,close),select(search,4u,close),spin)*select(reach,1.5*unit,close);
+        if k==search{
+            if found>0.{break;}
+            turn=start;per=.25;spread=1.5*unit;
+        }
+        let o=turn*(disk_reach(select(k,k-search,close),per)*spread);
+        turn=golden_turn(turn);
         let c=ndc+o;
         let tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);
-        let blocker=(1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)/depth)/view.lens.y*tap.z;
+        let blocker=(1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z;
         if blocker>clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse){
             if !close{covered+=1.;}
             if blocker>inverse+max(0.,length(o)-1.5*unit)*cone{near+=blocker;found+=1.;}
@@ -303,14 +307,16 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let disk=clamp(width*inverse/view.lens.w,unit,reach);
     let taps=u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.));
     var lit=0.;
+    turn=start;per=1./f32(taps);
     for(var k=0u;k<taps;k++){
-        let o=lamp_disk(k,taps,spin)*disk;
+        let o=turn*(disk_reach(k,per)*disk);
+        turn=golden_turn(turn);
         let c=ndc+o;
         let tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);
         let edge=max(clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse),inverse+max(0.,length(o)-1.5*unit)*cone);
         lit+=textureSampleCompareLevel(local_depth,local_filter,tap.xy,0,depth*(1.-view.lens.y*edge/tap.z));
     }
-    return lit/f32(taps);
+    return lit*per;
 }
 // Visibility of lamp `index` from `p`. A mapped face with a view reads the
 // atlas; `soft` allows the contact-hardening filter, which fog and probe

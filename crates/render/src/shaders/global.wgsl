@@ -163,6 +163,12 @@ fn grid_weight(p:vec3f,level:u32)->f32{
    return sat(min(m.x,min(m.y,m.z)));
 }
 fn rgb(x:vec3f) -> vec3f { return x*x; }
+// Sunflower points cover a disk evenly for any tap count. Point `k` lies this
+// far from the middle, with `per` as one over the count, and each next one a
+// golden angle further round. Turning a vector on costs much less than a sine
+// and cosine per tap.
+fn disk_reach(k:u32,per:f32)->f32{return sqrt((f32(k)+.5)*per);}
+fn golden_turn(v:vec2f)->vec2f{return vec2f(-.7373689*v.x-.6754903*v.y,.6754903*v.x-.7373689*v.y);}
 fn luma(c:vec3f) -> f32 {return dot(c,vec3f(.2126,.7152,.0722));}
 fn uv_for(clip:vec4f) -> vec2f {return clip.xy/max(clip.w,.000001)*vec2f(.5,-.5)+.5;}
 // Unified Reverse-Z depth helpers (near=1, far=0) shared across live and film views.
