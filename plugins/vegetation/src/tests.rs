@@ -1182,6 +1182,8 @@ mod author_tests {
     #[test]
     fn cooker_all_25_presets_round_trip_and_compile() {
         let index = cook_handle("describe", &json!({})).unwrap();
+        let mut commands = engine::plugin::CommandRegistry::new();
+        crate::author::register_cooker_commands(&mut commands).unwrap();
         let mut n = 0usize;
         for x in index["species"]
             .as_array()
@@ -1192,6 +1194,8 @@ mod author_tests {
         {
             let created = cook_handle("create", &json!({"preset": x})).unwrap();
             let src = &created["source"];
+            let next = created["report"]["readyFor"].as_str().unwrap();
+            assert!(commands.get(next).is_some(), "{next} is no command");
             let validated = cook_handle("validate", &json!({"source": src})).unwrap();
             assert_eq!(created["report"], validated);
             let compiled = cook_handle("compile", &json!({"source": src})).unwrap();
