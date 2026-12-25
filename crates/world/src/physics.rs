@@ -33,6 +33,8 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod rest;
+mod solids;
+pub use solids::{Solid, Solids};
 mod solver_types;
 mod contact_solver;
 mod joint_solver;
@@ -239,6 +241,10 @@ pub struct Body {
     /// Optional per-triangle piece/section index for `Shape::Mesh` (length == `triangles.len()`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub triangle_sections: Vec<u16>,
+    /// Every section is a solid with vertices of its own that touches no other, and sections
+    /// follow each other in rising order. Each then gets its own collision tree.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub separate_sections: bool,
     /// Optional per-vertex UV coordinates for `Shape::Mesh` (length == `vertices.len()`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uvs: Vec<[f32; 2]>,
@@ -279,6 +285,7 @@ impl Default for Body {
             surfaces: vec![],
             triangle_surfaces: vec![],
             triangle_sections: vec![],
+            separate_sections: false,
             uvs: vec![],
             frame: None,
         }
@@ -296,6 +303,11 @@ impl Body {
     fn validated_hull(&self) -> Result<Option<Box<convex::Hull>>> {
         let hull = convex::prepare(&self.shape)?;
         if hull.is_none() { self.shape.validate()?; }
+        self.validate_around(hull.as_deref())?;
+        Ok(hull)
+    }
+    /// All but the shape, which `hull` belongs to if it is a solid.
+    fn validate_around(&self, hull: Option<&convex::Hull>) -> Result<()> {
         if self.inertia.is_some() || self.inertia_orientation.is_some() || self.center_of_mass != [0.;3] {
             if self.kind!=BodyKind::Dynamic {return Err("Only dynamic bodies can override mass properties".into())}
             MassProperties::of(self).validate()?;
@@ -327,11 +339,11 @@ impl Body {
             }
         }
         check_motion(self, self.velocity, self.angular_velocity)?;
-        if let Some(h) = hull.as_ref().filter(|_| self.inertia.is_none() && self.kind==BodyKind::Dynamic) {
+        if let Some(h) = hull.filter(|_| self.inertia.is_none() && self.kind==BodyKind::Dynamic) {
             let (moments,_) = h.frame(self.mass,self.center_of_mass);
             MassProperties { inertia:Some(arr(moments)), ..Default::default() }.validate()?;
         }
-        Ok(hull)
+        Ok(())
     }
     fn validate_surfaces(&self) -> Result<()> {
         if let Some(s) = &self.surface
@@ -361,6 +373,7 @@ impl Body {
         let has_mesh_meta = !self.surfaces.is_empty()
             || !self.triangle_surfaces.is_empty()
             || !self.triangle_sections.is_empty()
+            || self.separate_sections
             || !self.uvs.is_empty();
         if has_mesh_meta {
             let Shape::Mesh {
@@ -1340,6 +1353,9 @@ impl Physics {
         translation: [f32; 3],
         rotation: [f32; 4],
     ) -> Result<()> {
+        self.insert_shared(id, SharedBody::new(body.clone())?, translation, rotation)
+    }
+    fn insert_shared(&mut self, id: &str, body: SharedBody, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
         let limit = self.max_bodies();
         if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= limit {
             return Err(format!(
@@ -1348,7 +1364,7 @@ impl Physics {
         }
         check_transform(translation, rotation)?;
         if let Some(plane) = self.0.config.plane {
-            plane.body(body, rotation)?;
+            plane.body(&body, rotation)?;
         }
         let pose = Pose {
             translation: translation.map(zero),
@@ -1365,7 +1381,7 @@ impl Physics {
         };
         let entry = Entry {
             pose,
-            body: SharedBody::new(body.clone())?,
+            body,
             force: [0.; 3],
             torque: [0.; 3],
             quiet: 0,

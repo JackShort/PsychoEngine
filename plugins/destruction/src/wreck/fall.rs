@@ -1,7 +1,7 @@
 //! Damage, falling, breaking up and coming to rest.
 use super::*;
 use glam::Vec3Swizzles;
-use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Shape};
+use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Shape, Solid, Solids};
 
 /// Ticks in which a loose lump passes through the building it came off, until it is clear of it.
 /// One that a blow threw has longer, unless it is out of its hole before that.
@@ -16,8 +16,6 @@ const LONGEST: u32 = 60 * 30;
 /// Speeds in metres per second from which a lump comes apart and its lowest pieces are crushed.
 const CRACKS: f32 = 3.;
 const CRUSHES: f32 = 6.;
-/// Most points of the boxes and shells that stand for a building.
-const MOST_POINTS: usize = 50_000;
 
 /// One blow. `to` is not `from` for a shot that goes through.
 #[derive(Clone, Copy, Debug)]
@@ -536,67 +534,51 @@ impl Wreck {
         self.change();
     }
 
-    /// The body of what stands and lies still, or `None` when only air is left.
-    fn solid(&self, def: &Def) -> Option<Body> {
+    /// The body of what stands and lies still and the solids it consists of, or `None` when only
+    /// air is left. `known` finds a solid of the body so far.
+    fn solid<'a>(&self, def: &Def, known: impl Fn(u16) -> Option<&'a Arc<Solid>>) -> Option<(Body, Solids)> {
         let t = &def.table;
-        let (mut vertices, mut triangles, mut sections) = (vec![], vec![], vec![]);
-        let boxes = t.parts.iter().map(|p| p.points.len()).sum::<usize>() > MOST_POINTS;
+        let (mut solids, mut corners) = (Solids::with_capacity(t.parts.len()), 0);
         for (i, p) in t.parts.iter().enumerate() {
-            let at = match self.place[i] {
-                Place::Stands => Motion::STILL,
-                Place::Rests => self.lies[&(i as u32)],
+            let Some(own) = &p.solid else { continue };
+            let solid = match self.place[i] {
+                Place::Stands => own.clone(),
+                Place::Rests => {
+                    let m = self.lies[&(i as u32)];
+                    let Ok(solid) = own.moved(|v| m.at(v.into()).to_array(), known(i as u16)) else { continue };
+                    solid
+                }
                 _ => continue,
             };
-            let first = vertices.len();
-            if first + p.points.len().max(8) > usize::from(u16::MAX) {
+            corners += solid.corners();
+            if corners > usize::from(u16::MAX) {
+                corners -= solid.corners();
                 break;
             }
-            if boxes {
-                vertices.extend((0..8).map(|k| at.at(p.center + p.half * Vec3::new([-1., 1.][k & 1], [-1., 1.][k >> 1 & 1], [-1., 1.][k >> 2])).to_array()));
-                for q in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
-                    let q = q.map(|v| (first + v) as u16);
-                    triangles.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
-                }
-            } else {
-                vertices.extend(p.points.iter().map(|&v| at.at(v).to_array()));
-                triangles.extend(p.triangles.iter().map(|c| c.map(|v| v + first as u16)));
-            }
-            sections.resize(triangles.len(), i as u16);
+            solids.push((i as u16, solid));
         }
         for (i, (h, m)) in self.heaps.iter().zip(&t.mounds).enumerate() {
-            let first = vertices.len();
-            if h.holds < 0.1 || first + 9 > usize::from(u16::MAX) {
+            if h.holds < 0.1 || corners + 9 > usize::from(u16::MAX) {
                 continue;
             }
             // Flatter than the heap looks, since its rim is only a scatter of bits.
             let wide = m.radius * (0.4 + 0.6 * h.holds.sqrt()) * 0.8;
-            vertices.push((m.at + Vec3::Y * m.radius * 0.34 * h.holds).to_array());
+            let mut vertices = vec![(m.at + Vec3::Y * m.radius * 0.34 * h.holds).to_array()];
             for (x, z) in [(1., 0.), (0.7071, 0.7071), (0., 1.), (-0.7071, 0.7071), (-1., 0.), (-0.7071, -0.7071), (0., -1.), (0.7071, -0.7071)] {
                 vertices.push((m.at + Vec3::new(x * wide, -0.05, z * wide)).to_array());
             }
-            triangles.extend((0..8).map(|k| [first, first + 1 + (k + 1) % 8, first + 1 + k].map(|v| v as u16)));
-            sections.resize(triangles.len(), (t.parts.len() + i) as u16);
+            let faces: Vec<[u16; 3]> = (0..8).map(|k| [0, 1 + (k + 1) % 8, 1 + k]).collect();
+            if let Ok(heap) = Solid::new(&vertices, &faces) {
+                corners += 9;
+                solids.push(((t.parts.len() + i) as u16, Arc::new(heap)));
+            }
         }
-        // A flat sliver is no triangle for the solver.
-        let v = |i: u16| Vec3::from_array(vertices[usize::from(i)]).as_dvec3();
-        let keep: Vec<bool> = triangles.iter().map(|c| (v(c[1]) - v(c[0])).cross(v(c[2]) - v(c[0])).length_squared() > 1e-10).collect();
-        let mut kept = keep.iter();
-        triangles.retain(|_| *kept.next().unwrap());
-        let mut kept = keep.iter();
-        sections.retain(|_| *kept.next().unwrap());
-        if triangles.is_empty() {
+        if solids.is_empty() {
             return None;
         }
         let own = def.body.as_ref().map(|b| Body { layer: b.layer, mask: b.mask, surface: b.surface.clone(), ..Default::default() }).unwrap_or_default();
-        Some(Body {
-            kind: BodyKind::Static,
-            shape: Shape::Mesh { vertices, triangles },
-            triangle_sections: sections,
-            group: def.seed | 1,
-            friction: t.matter.friction,
-            restitution: t.matter.restitution * 0.5,
-            ..own
-        })
+        let body = Body { kind: BodyKind::Static, group: def.seed | 1, friction: t.matter.friction, restitution: t.matter.restitution * 0.5, ..own };
+        Some((body, solids))
     }
     /// A compound convex body (or single convex hull fallback) around a lump.
     fn lump(&self, def: &Def, g: &Group, base: &Motion) -> Body {
@@ -1010,7 +992,10 @@ impl Wrecks {
                 let own = ctx.physics.piece_owner(id).is_some();
                 let stale = !own && ctx.physics.body(id).is_some();
                 if w.reshape || stale {
-                    ctx.physics.replace_own(id, w.solid(def).as_ref(), base.t, base.q)?;
+                    match w.solid(def, |section| ctx.physics.own_solid(id, section)) {
+                        Some((body, solids)) => ctx.physics.replace_own_solids(id, body, solids, base.t, base.q)?,
+                        None => ctx.physics.replace_own(id, None, base.t, base.q)?,
+                    };
                 }
             }
             w.reshape = false;

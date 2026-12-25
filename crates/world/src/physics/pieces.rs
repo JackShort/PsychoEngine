@@ -14,10 +14,21 @@ pub(super) type Change = (u64, Vec<[[f32; 3]; 2]>);
 
 /// The sections in which two versions of a mesh differ, in world space. None when the two can't be
 /// compared piece by piece.
-fn difference(old: &Body, new: &Body, at: Vec3, turn: Quat) -> Option<Vec<[[f32; 3]; 2]>> {
+fn difference(old: &SharedBody, new: &SharedBody, at: Vec3, turn: Quat) -> Option<Vec<[[f32; 3]; 2]>> {
     let alike = |b: &Body| (b.kind, b.sensor, b.layer, b.mask);
     if alike(old) != alike(new) {
         return None;
+    }
+    let world = |l: Vec3, h: Vec3| {
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for k in 0..8 {
+            let p = at + turn * Vec3::new([l.x, h.x][k & 1], [l.y, h.y][k >> 1 & 1], [l.z, h.z][k >> 2]);
+            (lo, hi) = (lo.min(p), hi.max(p));
+        }
+        [lo.to_array(), hi.to_array()]
+    };
+    if let (Some(old), Some(new)) = (old.solids(), new.solids()) {
+        return Some(solids::difference(old, new).into_iter().map(|b| world(b.min.as_vec3(), b.max.as_vec3())).collect());
     }
     let sections = |b: &Body| {
         let Shape::Mesh { vertices, triangles } = &b.shape else { return None };
@@ -45,12 +56,9 @@ fn difference(old: &Body, new: &Body, at: Vec3, turn: Quat) -> Option<Vec<[[f32;
         }
         let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         for (_, l, h) in [a, b].into_iter().flatten() {
-            for k in 0..8 {
-                let p = at + turn * Vec3::new([l.x, h.x][k & 1], [l.y, h.y][k >> 1 & 1], [l.z, h.z][k >> 2]);
-                (lo, hi) = (lo.min(p), hi.max(p));
-            }
+            (lo, hi) = (lo.min(*l), hi.max(*h));
         }
-        out.push([lo.to_array(), hi.to_array()]);
+        out.push(world(lo, hi));
     }
     Some(out)
 }
@@ -97,10 +105,27 @@ impl Physics {
         if self.held(entity) || self.cell_owner(entity).is_some() {
             return Ok(false);
         }
+        self.replace_with(entity, body.map(|b| SharedBody::new(b.clone())).transpose()?, translation, rotation)?;
+        Ok(true)
+    }
+    /// `replace_own` with a static body in the shape of many solids, which replaces the one that
+    /// `body` has. A solid that was there before costs next to nothing.
+    pub fn replace_own_solids(&mut self, entity: &str, body: Body, solids: Solids, translation: [f32; 3], rotation: [f32; 4]) -> Result<bool> {
+        if self.held(entity) || self.cell_owner(entity).is_some() {
+            return Ok(false);
+        }
+        self.replace_with(entity, Some(SharedBody::of(body, solids)?), translation, rotation)?;
+        Ok(true)
+    }
+    /// The solid with this number in the body that `replace_own_solids` gave the entity.
+    pub fn own_solid(&self, entity: &str, section: u16) -> Option<&std::sync::Arc<Solid>> {
+        let solids = self.0.bodies.get(entity)?.body.solids()?;
+        Some(&solids[solids.binary_search_by_key(&section, |s| s.0).ok()?].1)
+    }
+    fn replace_with(&mut self, entity: &str, body: Option<SharedBody>, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
         let mut change = None;
-        if let Some(old) = self.body(entity) {
-            let pose = self.pose(entity).unwrap();
-            if let Some(new) = body
+        if let Some(Entry { body: old, pose, .. }) = self.0.bodies.get(entity) {
+            if let Some(new) = &body
                 && pose.enabled
                 && (pose.translation, pose.rotation) == (translation, rotation)
             {
@@ -109,7 +134,7 @@ impl Physics {
             self.remove(entity)?;
         }
         if let Some(body) = body {
-            self.insert(entity, body, translation, rotation)?;
+            self.insert_shared(entity, body, translation, rotation)?;
             self.0.aside().piece_owners.insert(entity.into(), entity.into());
         }
         let version = self.shape_version(entity) + 1;
@@ -123,7 +148,7 @@ impl Physics {
         } else {
             self.0.shape_changes.remove(entity);
         }
-        Ok(true)
+        Ok(())
     }
     /// Undo `replace_own` with the body that the entity had.
     pub fn return_own(&mut self, entity: &str, body: Option<&Body>, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {

@@ -7,10 +7,13 @@
 //! levels, so the walk needs no allocation.
 use super::super::geometry::Bounds;
 use super::super::*;
+use std::sync::Arc;
 use std::f64::consts::FRAC_PI_2;
 
 /// Triangles per leaf.
 const LEAF: usize = 8;
+/// Solids per leaf of the tree over a body of many. Each has a box of its own below that.
+const FEW: usize = 2;
 /// A walk holds at most one entry per level plus one. There are at most 15 levels.
 const STACK: usize = 32;
 const EDGE_EPS: f64 = 1.0e-10;
@@ -73,6 +76,16 @@ pub(in crate::physics) struct MeshTree {
     /// Greatest distance of a vertex from the local origin. A turning
     /// kinematic mesh moves no point further than its spin times this.
     pub radius: f64,
+    /// Where the mesh consists of solids, `order` names these, and all about triangles is theirs.
+    solids: Vec<Placed>,
+}
+
+/// A solid of a mesh, and the numbers of its first vertex and triangle there.
+#[derive(Debug)]
+struct Placed {
+    solid: Arc<Solid>,
+    vertex: u16,
+    triangle: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -393,8 +406,34 @@ impl MeshTree {
             canon,
             vertex_flat,
             radius,
+            solids: vec![],
         };
-        tree.build(&mut items);
+        tree.build(&mut items, LEAF);
+        tree
+    }
+    /// A tree over the trees of solids whose vertices and triangles follow each other.
+    pub fn of(solids: Vec<Arc<Solid>>) -> Self {
+        let (mut vertex, mut triangle) = (0, 0);
+        let mut items = solids.iter().map(|s| s.tree.bounds()).enumerate().collect::<Vec<_>>();
+        let mut tree = Self {
+            nodes: Vec::with_capacity(2 * items.len().div_ceil(FEW)),
+            order: Vec::with_capacity(items.len()),
+            tri_normals: vec![],
+            tri_edges: vec![],
+            canon: vec![],
+            vertex_flat: vec![],
+            radius: solids.iter().map(|s| s.tree.radius).fold(0., f64::max),
+            solids: solids
+                .into_iter()
+                .map(|solid| {
+                    let at = Placed { vertex: vertex as u16, triangle, solid };
+                    vertex += at.solid.vertices.len();
+                    triangle += at.solid.triangles.len() as u32;
+                    at
+                })
+                .collect(),
+        };
+        tree.build(&mut items, FEW);
         tree
     }
 
@@ -417,6 +456,11 @@ impl MeshTree {
         n_local: V,
         ref_local: V,
     ) -> Option<V> {
+        if !self.solids.is_empty() {
+            let at = &self.solids[self.solids.partition_point(|p| p.triangle as usize <= tri) - 1];
+            let own = tri_verts.map(|v| v - at.vertex);
+            return at.solid.tree.filter_normal(tri - at.triangle as usize, own, tri_local, q_local, n_local, ref_local);
+        }
         let n_t = self.tri_normals[tri];
         if n_t == V::ZERO {
             return None;
@@ -744,7 +788,7 @@ impl MeshTree {
         };
         (out.dot(n_local) <= 1.0 - 1.0e-9).then_some(out)
     }
-    fn build(&mut self, items: &mut [(usize, Bounds)]) {
+    fn build(&mut self, items: &mut [(usize, Bounds)], leaf: usize) {
         let bounds = items.iter().fold(items[0].1, |b, (_, v)| b.union(*v));
         let at = self.nodes.len();
         self.nodes.push(Node {
@@ -752,7 +796,7 @@ impl MeshTree {
             first: 0,
             count: 0,
         });
-        if items.len() <= LEAF {
+        if items.len() <= leaf {
             self.nodes[at].first = self.order.len() as u32;
             self.nodes[at].count = items.len() as u32;
             self.order.extend(items.iter().map(|&(i, _)| i as u32));
@@ -769,15 +813,24 @@ impl MeshTree {
         let key = |b: Bounds| b.min[axis] + b.max[axis];
         items.sort_unstable_by(|a, b| key(a.1).total_cmp(&key(b.1)).then(a.0.cmp(&b.0)));
         let (a, b) = items.split_at_mut(items.len() / 2);
-        self.build(a);
+        self.build(a, leaf);
         self.nodes[at].first = self.nodes.len() as u32;
-        self.build(b);
+        self.build(b, leaf);
     }
     pub fn bounds(&self) -> Bounds {
         self.nodes[0].bounds
     }
     /// Depth-first, first child first, entering only nodes that pass.
     pub fn walk(&self, mut enter: impl FnMut(Bounds) -> bool, visit: &mut impl FnMut(usize)) {
+        if self.solids.is_empty() {
+            return self.leaves(&mut enter, &mut |_, i| visit(i));
+        }
+        self.leaves(&mut enter, &mut |enter, i| {
+            let at = &self.solids[i];
+            at.solid.tree.leaves(enter, &mut |_, i| visit(at.triangle as usize + i));
+        });
+    }
+    fn leaves<E: FnMut(Bounds) -> bool>(&self, enter: &mut E, each: &mut impl FnMut(&mut E, usize)) {
         let mut stack = [0u32; STACK];
         let mut depth = 1;
         while depth > 0 {
@@ -789,7 +842,7 @@ impl MeshTree {
             }
             if node.count > 0 {
                 let run = node.first as usize..(node.first + node.count) as usize;
-                self.order[run].iter().for_each(|&i| visit(i as usize));
+                self.order[run].iter().for_each(|&i| each(enter, i as usize));
             } else {
                 stack[depth] = node.first;
                 stack[depth + 1] = index as u32 + 1;

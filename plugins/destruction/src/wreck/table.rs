@@ -3,7 +3,9 @@
 use super::support;
 use glam::{Mat4, Vec3};
 use serde_json::Value;
+use std::sync::Arc;
 use world::Result;
+use world::physics::Solid;
 
 pub struct Part {
     pub center: Vec3,
@@ -22,13 +24,28 @@ pub struct Part {
     /// A convex shape a little inside the piece.
     pub points: Vec<Vec3>,
     pub triangles: Vec<[u16; 3]>,
+    /// What others collide with while it stands or lies: that shape, or a box in a model of very
+    /// many points. None if it is as good as flat.
+    pub solid: Option<Arc<Solid>>,
 }
 impl Part {
+    fn make_solid(&mut self, boxed: bool) {
+        let corners: Vec<Vec3> = if boxed { (0..8).map(|k| self.center + self.half * Vec3::new([-1., 1.][k & 1], [-1., 1.][k >> 1 & 1], [-1., 1.][k >> 2])).collect() } else { self.points.clone() };
+        let faces: &[[u16; 3]] = if boxed { &BOX } else { &self.triangles };
+        // A flat sliver is no triangle for the solver.
+        let v = |i: u16| corners[usize::from(i)].as_dvec3();
+        let faces: Vec<_> = faces.iter().copied().filter(|c| (v(c[1]) - v(c[0])).cross(v(c[2]) - v(c[0])).length_squared() > 1e-10).collect();
+        let corners: Vec<_> = corners.iter().map(Vec3::to_array).collect();
+        self.solid = if faces.is_empty() { None } else { Solid::new(&corners, &faces).ok().map(Arc::new) };
+    }
     /// How far the piece reaches from the origin in this direction.
     pub fn reach(&self, way: Vec3) -> f32 {
         self.center.dot(way) + self.half.dot(way.abs())
     }
 }
+/// Most points of the shells that stand for a model. Beyond that they are boxes.
+const MOST_POINTS: usize = 50_000;
+const BOX: [[u16; 3]; 12] = [[0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6]];
 /// Two pieces that touch.
 pub struct Join {
     pub a: usize,
@@ -366,8 +383,11 @@ impl Table {
                 cluster,
                 points,
                 triangles,
+                solid: None,
             });
         }
+        let boxed = parts.iter().map(|p| p.points.len()).sum::<usize>() > MOST_POINTS;
+        world::parallel::par_for_each_mut(&mut parts, 16, |_, p| p.make_solid(boxed));
         if parts.is_empty() || parts.len() != shells.len() || parts.len() > crate::MAX_PARTS {
             return Err(format!("a model needs 1 to {} pieces, each with a shape", crate::MAX_PARTS));
         }

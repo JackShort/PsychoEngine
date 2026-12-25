@@ -17,6 +17,7 @@ pub(super) struct Identity(std::sync::Weak<Definition>);
 struct Definition {
     body: Body,
     index: Option<MeshTree>,
+    solids: Option<Solids>,
     hull: Option<Box<convex::Hull>>,
     moments: V,
     orientation: Option<[f32; 4]>,
@@ -41,6 +42,10 @@ pub(crate) fn text(v: &impl Serialize) -> serde_json::Result<Vec<u8>> {
 }
 impl SharedBody {
     pub fn new(mut body: Body) -> Result<Self> {
+        if body.separate_sections {
+            let solids = solids::split(&body)?;
+            return Self::of(body, solids);
+        }
         let hull = body.validated_hull()?;
         checkpoint::body(&mut body);
         let (moments, orientation) = match &hull {
@@ -59,11 +64,30 @@ impl SharedBody {
         Ok(Self(Arc::new(Definition {
             body,
             index,
+            solids: None,
             hull,
             moments,
             orientation,
             json: OnceLock::new(),
         })))
+    }
+    /// This body in the shape of these solids. A body that is read back gets the same trees.
+    pub fn of(mut body: Body, solids: Solids) -> Result<Self> {
+        solids::fill(&mut body, &solids)?;
+        body.validate_around(None)?;
+        checkpoint::body(&mut body);
+        Ok(Self(Arc::new(Definition {
+            index: Some(MeshTree::of(solids.iter().map(|(_, s)| s.clone()).collect())),
+            solids: Some(solids),
+            hull: None,
+            moments: motion::inertia(&body),
+            orientation: body.inertia_orientation,
+            json: OnceLock::new(),
+            body,
+        })))
+    }
+    pub fn solids(&self) -> Option<&Solids> {
+        self.0.solids.as_ref()
     }
     /// Names this definition for as long as the name is held, without keeping
     /// its geometry. Definitions never change, so one name means one shape.
