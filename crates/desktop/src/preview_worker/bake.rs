@@ -38,7 +38,7 @@ pub fn handle(session: &mut PreviewSession, req: &Value, cancelled: &AtomicBool,
     let status = session.load_scene(req, false, size("width")?, size("height")?, cancelled, progress)?;
     let active = session.active_mut().ok_or("Renderer not initialized")?;
     pose(&mut active.game, &active.opening, None, 0, cancelled, progress)?;
-    draw_view(active, &mut None, &Value::Null, 0, SETTLE, true, false, false, 0, None, cancelled, progress)?;
+    draw_view(active, &mut None, &Value::Null, 0, SETTLE, true, false, false, false, 0, None, cancelled, progress)?;
     let r = active.view.spatial_mut().ok_or("only a scene with a perspective camera has light to bake")?;
     r.path_arm();
     if !r.draw(&active.game, r#"{"alpha":1.0,"scale":1.0,"cut":false}"#)? {
