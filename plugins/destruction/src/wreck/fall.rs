@@ -1,5 +1,6 @@
 //! Damage, falling, breaking up and coming to rest.
 use super::*;
+use glam::Vec3Swizzles;
 use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Shape};
 
 /// Ticks in which a loose lump passes through the building it came off, until it is clear of it.
@@ -122,7 +123,7 @@ impl Wreck {
         let middle = at.at(p.center);
         // The nearest heap takes it. What does not fit lies on the next one.
         let mut near: Vec<usize> = (0..t.mounds.len()).collect();
-        let away = |i: usize| (t.mounds[i].at.x - middle.x).hypot(t.mounds[i].at.z - middle.z);
+        let away = |i: usize| (t.mounds[i].at - middle).xz().length();
         near.sort_by(|&a, &b| away(a).total_cmp(&away(b)).then(a.cmp(&b)));
         let mut volume = p.volume * t.rubble * 1.35;
         for i in near {
@@ -1920,7 +1921,7 @@ fn field_weight(field: &Field, p: Vec3) -> f32 {
         }
         FieldShape::Cylinder => {
             if e.x <= 1e-5 || e.y <= 1e-5 { return 0.; }
-            (d.x.hypot(d.z) / e.x).max((d.y / e.y).abs())
+            (d.xz().length() / e.x).max((d.y / e.y).abs())
         }
         FieldShape::Ray => {
             if e.x <= 1e-5 { return 0.; }

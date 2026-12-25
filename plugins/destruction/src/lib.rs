@@ -2,6 +2,8 @@
 //! fracture graph, material response, two-phase body handoff, cosmetic debris,
 //! authoring cooker, and WebGPU shader plugin crate.
 
+// What runs in a game has to come out the same on every system. See clippy.toml.
+#![deny(clippy::disallowed_methods)]
 pub mod contact;
 pub mod damage;
 pub mod debris;
@@ -19,23 +21,31 @@ pub mod timeline;
 pub mod wreck;
 
 #[cfg(feature = "render")]
+#[allow(clippy::disallowed_methods)]
 pub mod render;
 
 #[cfg(feature = "author")]
+#[allow(clippy::disallowed_methods)]
 pub mod cook;
 
 #[cfg(feature = "author")]
+#[allow(clippy::disallowed_methods)]
 pub mod author;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod narrow_tests;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod rig;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod timing_tests;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod wide_tests;
 
 /// Parts that fit one integer mask. Assemblies of up to `N` parts and `B` bonds keep the array

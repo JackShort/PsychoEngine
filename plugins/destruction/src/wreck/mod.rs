@@ -13,6 +13,7 @@ mod script;
 mod support;
 pub(crate) mod table;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests;
 
 pub use cache::CacheTrack;

@@ -300,7 +300,7 @@ impl Table {
             return Err("the pieces have no size here".into());
         }
         let grown = det.abs();
-        let wide = grown.powf(2. / 3.);
+        let wide = libm::powf(grown, 2. / 3.);
         let axes = [place.x_axis, place.y_axis, place.z_axis].map(|a| a.truncate().abs());
 
         let primary_name = v["material"].as_str().unwrap_or("concrete");
@@ -399,7 +399,7 @@ impl Table {
             .iter()
             .map(|row| {
                 let [x, y, z, radius, volume] = numbers::<5>(row)?;
-                Ok(Mound { at: place.transform_point3(Vec3::new(x, y, z)), radius: radius * grown.cbrt(), volume: (volume * grown).max(1e-3) })
+                Ok(Mound { at: place.transform_point3(Vec3::new(x, y, z)), radius: radius * libm::cbrtf(grown), volume: (volume * grown).max(1e-3) })
             })
             .collect::<Result<Vec<_>>>()?;
         // A large piece takes more than a small one, weighted by material resistance.
@@ -410,7 +410,7 @@ impl Table {
                     0.
                 } else {
                     let res = materials[usize::from(p.material)].resistance.max(0.05);
-                    p.volume.max(1e-3).powf(0.7) * res
+                    libm::powf(p.volume.max(1e-3), 0.7) * res
                 }
             })
             .collect();
@@ -439,7 +439,7 @@ impl Table {
             share: size.iter().map(|s| s / all).collect(),
             mass,
             typical_mass,
-            pitch: mean.element_product().max(1e-6).cbrt(),
+            pitch: libm::cbrtf(mean.element_product().max(1e-6)),
             floor: parts.iter().map(|p| p.center.y - p.half.y).fold(f32::MAX, f32::min),
             center: parts.iter().zip(&size).map(|(p, s)| p.center * (s / all)).sum(),
             radius: parts.iter().map(|p| p.center.length() + p.half.length()).fold(0., f32::max),

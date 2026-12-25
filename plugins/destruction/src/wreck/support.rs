@@ -4,6 +4,7 @@
 //! sideways if it must, up only if it hangs. Everything it passes carries it too. When pieces go,
 //! the ways change, and a join that now bears several times what it was built for gives way.
 use super::table::Table;
+use glam::Vec3Swizzles;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -47,7 +48,7 @@ pub fn carry_anchored(
                 continue;
             }
             let way = t.parts[to].center - t.parts[at].center;
-            let side = way.x.hypot(way.z);
+            let side = way.xz().length();
             let step = if way.y >= 0. { way.y + 2.5 * side } else { 3. * side - 5. * way.y };
             let next = cost[at] + step + 0.01;
             if next < cost[to] {
@@ -74,7 +75,7 @@ pub fn carry_anchored(
                     return None;
                 }
                 let way = t.parts[to].center - t.parts[at].center;
-                let side = way.x.hypot(way.z);
+                let side = way.xz().length();
                 let long = (side * side + way.y * way.y).sqrt().max(1e-3);
                 let down = (-way.y / long).max(0.);
                 Some((j as usize, to, join.area * (0.15 + down), 1. + 1.5 * side / long))
@@ -98,7 +99,7 @@ pub fn cluster_multiplier(t: &Table, join: usize, cluster_strength: f32) -> f32 
     let j = &t.joins[join];
     let depth = t.levels.saturating_sub(j.level);
     let tier = if t.levels > 0 && depth > 0 {
-        cluster_strength.powi(i32::from(depth))
+        (0..depth).fold(1., |all, _| all * cluster_strength)
     } else {
         1.0
     };
@@ -151,7 +152,7 @@ pub fn carry_union(nodes: &[UnionNode], edges: &[UnionEdge]) -> Carried {
             let e = &edges[ei];
             let to = e.a + e.b - at;
             let way = nodes[to].center - nodes[at].center;
-            let side = way.x.hypot(way.z);
+            let side = way.xz().length();
             let step = if way.y >= 0. { way.y + 2.5 * side } else { 3. * side - 5. * way.y };
             let next = cost[at] + step + 0.01;
             if next < cost[to] {
@@ -177,7 +178,7 @@ pub fn carry_union(nodes: &[UnionNode], edges: &[UnionEdge]) -> Carried {
                     return None;
                 }
                 let way = nodes[to].center - nodes[at].center;
-                let side = way.x.hypot(way.z);
+                let side = way.xz().length();
                 let long = (side * side + way.y * way.y).sqrt().max(1e-3);
                 let down = (-way.y / long).max(0.);
                 Some((ei, to, e.area * (0.15 + down), 1. + 1.5 * side / long))

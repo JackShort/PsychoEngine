@@ -1,14 +1,16 @@
 #!/bin/sh
 # Run the animation parity example natively and as WebAssembly under Node,
 # then require byte-identical reports. See docs/animation-graph.md. Name
-# cutscene_parity to compare that example instead.
+# another example to compare it instead, and its package unless that is
+# world: cutscene_parity, or collapse_parity pe-destruction.
 set -eu
 cd "$(dirname "$0")/.."
 name=${1:-animation_parity}
+package=${2:-world}
 out=target/$name
 mkdir -p "$out"
-./scripts/with-env cargo run --locked -q -p world --example "$name" > "$out/native.txt"
-./scripts/with-env cargo build --locked -q -p world --example "$name" --target wasm32-unknown-unknown
+./scripts/with-env cargo run --locked -q -p "$package" --example "$name" > "$out/native.txt"
+./scripts/with-env cargo build --locked -q -p "$package" --example "$name" --target wasm32-unknown-unknown
 # The example calls nothing from the host. The script runtime linked into
 # the crate declares browser imports, which stay unused here and fail
 # loudly if that ever changes.
