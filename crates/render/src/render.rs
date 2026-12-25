@@ -378,6 +378,8 @@ struct CustomViewmodelBindings{
     deep:Option<[BindGroup;2]>,
     blend:Option<[BindGroup;2]>,
 }
+/// The scene behind the see-through pieces of a material, and whether those bring their own light.
+pub(super) type CustomScenes=std::collections::BTreeMap<(u32,bool),BindGroup>;
 struct CustomVisualBindings{
     shadow_opaque:[Option<BindGroup>;2],
     shadow_cutout:[Option<BindGroup>;2],
@@ -390,7 +392,8 @@ struct CustomVisualBindings{
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
-    blend:Option<[BindGroup;2]>,
+    /// For pieces that take light, and for those that bring their own.
+    blend:[Option<[BindGroup;2]>;2],
 }
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
@@ -579,7 +582,7 @@ impl SteadyBindings{
                 solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
-                blend:mp.blend().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,false))),
+                blend:[false,true].map(|unlit|mp.blend(unlit).map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,false)))),
             });
         }
         VisualBindings{
@@ -691,7 +694,7 @@ struct Targets{
     /// pipelines' second group: that copy with the scene depth, or without
     /// for held equipment.
     scene:Image,refract:Option<BindGroup>,viewmodel_refract:Option<BindGroup>,
-    custom_refract:std::collections::BTreeMap<u32,BindGroup>,
+    custom_refract:CustomScenes,
     /// What transparent surfaces hide of each pixel and at which distance.
     /// One texel until some are in view.
     veil:Image,
@@ -954,7 +957,7 @@ impl Targets{
     (world.map(|program|make("refraction scene",program,depth)),
         held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
- pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(std::collections::BTreeMap<u32,BindGroup>,std::collections::BTreeMap<u32,BindGroup>){
+ pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(CustomScenes,std::collections::BTreeMap<u32,BindGroup>){
     if p.custom.is_empty(){return Default::default()}
     let mut world_map=std::collections::BTreeMap::new();
     let mut vm_map=std::collections::BTreeMap::new();
@@ -966,9 +969,11 @@ impl Targets{
         entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)],
     });
     for (master_id,active) in p.custom.active_iter(){
-        if let Some(pipe)=active.programs.blend(){
-            let layout=pipe.get_bind_group_layout(1);
-            world_map.insert(master_id,make(&layout,depth));
+        for unlit in [false,true]{
+            if let Some(pipe)=active.programs.blend(unlit){
+                let layout=pipe.get_bind_group_layout(1);
+                world_map.insert((master_id,unlit),make(&layout,depth));
+            }
         }
         if let Some(pipe)=active.programs.viewmodel_blend(){
             let layout=pipe.get_bind_group_layout(1);
@@ -3180,7 +3185,7 @@ impl Renderer{
               if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
                   let mp=&active.programs;
                   let entry=needs.entry(draw.custom_master).or_default();
-                  entry.forward.blend=true;
+                  if draw.unlit{entry.forward.blend_unlit=true;}else{entry.forward.blend=true;}
                   if ids&&(mp.has_vertex||mp.has_mask){entry.gbuf.coverage_1=true;}
               }
           }
@@ -3379,7 +3384,7 @@ impl Renderer{
       pass:&mut w::RenderPass<'_>,
       i:usize,
       base_scene:Option<&BindGroup>,
-      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      custom_scenes:&CustomScenes,
       runs:&[(usize,std::ops::Range<u32>)],
   ){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
@@ -3387,18 +3392,18 @@ impl Renderer{
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
       m.bind_model_buffers(pass);
-      let mut active_master:Option<u32>=None;
+      let mut active_master:Option<(u32,bool)>=None;
       for (k,instances) in runs{
           let draw=&draws[*k];
           let eff=if draw.custom_master!=0
-              &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend()).is_some()
-              &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
-              &&custom_scenes.contains_key(&draw.custom_master)
+              &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend(draw.unlit)).is_some()
+              &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend[usize::from(draw.unlit)].as_ref()).is_some()
+              &&custom_scenes.contains_key(&(draw.custom_master,draw.unlit))
           {
-              draw.custom_master
-          }else{0};
+              (draw.custom_master,draw.unlit)
+          }else{(0,false)};
           if active_master!=Some(eff){
-              if eff==0{
+              if eff.0==0{
                   let (Some(pipe),Some(bg),Some(sc))=(p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],base_scene) else{
                       continue;
                   };
@@ -3406,8 +3411,8 @@ impl Renderer{
                   pass.set_bind_group(0,&bg[i],&[]);
                   pass.set_bind_group(1,sc,&[]);
               }else{
-                  let pipe=p.custom.get(eff).unwrap().programs.blend().unwrap();
-                  let bg=&bind.custom.get(&eff).unwrap().blend.as_ref().unwrap()[i];
+                  let pipe=p.custom.get(eff.0).unwrap().programs.blend(eff.1).unwrap();
+                  let bg=&bind.custom.get(&eff.0).unwrap().blend[usize::from(eff.1)].as_ref().unwrap()[i];
                   let sc=&custom_scenes[&eff];
                   pass.set_pipeline(pipe);
                   pass.set_bind_group(0,bg,&[]);
@@ -3441,7 +3446,7 @@ impl Renderer{
       targets:[&Image;4],
       scene:Option<(&Image,&[(w::TextureView,BindGroup)])>,
       base_scene:Option<&BindGroup>,
-      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      custom_scenes:&CustomScenes,
       timer:Option<w::RenderPassTimestampWrites<'_>>,
   ){
       let [color,motion,veil,depth]=targets;

@@ -1128,6 +1128,8 @@ pub(crate) struct Draw {
     pub instances: Range<u32>,
     pub masked: bool,
     pub custom_master: u32,
+    /// Whether its custom material brings its own light.
+    pub unlit: bool,
     /// Whether a transparent one shows a blurred copy of what lies behind it.
     pub frosted: bool,
 }
@@ -1267,6 +1269,8 @@ struct Pending {
     deferred: bool,
     /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
     custom_master: u32,
+    /// Whether that material brings its own light.
+    unlit: bool,
     /// Centre and radius of what it can cover. The radius is negative for a
     /// piece that lamps draw over their kept depth because it moves.
     reach: Vec4,
@@ -1347,7 +1351,7 @@ impl Batch {
                 let start = instances.len() as u32;
                 instances.push(objects[item.object as usize]);
                 if let Some(last) = self.draws.last_mut() {
-                    if last.indices.start == item.start && last.custom_master == item.custom_master {
+                    if last.indices.start == item.start && last.custom_master == item.custom_master && last.unlit == item.unlit {
                         last.instances.end += 1;
                         last.frosted |= item.frosted;
                         continue;
@@ -1358,6 +1362,7 @@ impl Batch {
                     instances: start..start + 1,
                     masked: item.masked,
                     custom_master: item.custom_master,
+                    unlit: item.unlit,
                     frosted: item.frosted,
                 });
             }
@@ -1427,6 +1432,7 @@ impl Batch {
                 instances: inst_start..instances.len() as u32,
                 masked,
                 custom_master: master,
+                unlit: false,
                 frosted: false,
             });
             if master != 0 {
@@ -4745,6 +4751,7 @@ mod strand_tests {
             masked: false,
             deferred: false,
             custom_master: 0,
+            unlit: false,
             reach: Vec4::ZERO,
             half: Vec3::ZERO,
             boxed: 0,
@@ -4770,7 +4777,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, unlit: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

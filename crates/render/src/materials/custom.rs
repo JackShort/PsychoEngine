@@ -50,7 +50,7 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
         flags |= 2;
     }
     if resolved.unlit {
-        flags |= 4;
+        flags |= UNLIT;
     }
     if resolved.blend == BlendMode::Translucent {
         flags |= 8;
@@ -64,6 +64,8 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     flags
 }
 
+/// The material brings its own light. The shaders read this bit as `4u`.
+pub(crate) const UNLIT: u32 = 4;
 /// The layer lies on opaque surfaces and is blended into them before they are lit.
 pub(crate) const ON_SURFACE: u32 = 32;
 

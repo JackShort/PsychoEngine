@@ -224,6 +224,8 @@ pub(super) struct ForwardNeed {
     pub deep: bool,
     pub living: bool,
     pub blend: bool,
+    /// For translucent pieces that bring their light with them.
+    pub blend_unlit: bool,
     pub viewmodel_blend: bool,
     pub terrain_scenery: bool,
 }
@@ -234,6 +236,7 @@ impl ForwardNeed {
             || self.deep
             || self.living
             || self.blend
+            || self.blend_unlit
             || self.viewmodel_blend
             || self.terrain_scenery)
     }
@@ -243,6 +246,7 @@ impl ForwardNeed {
         self.deep |= other.deep;
         self.living |= other.living;
         self.blend |= other.blend;
+        self.blend_unlit |= other.blend_unlit;
         self.viewmodel_blend |= other.viewmodel_blend;
         self.terrain_scenery |= other.terrain_scenery;
     }
@@ -336,17 +340,21 @@ impl CustomProjectPlan {
             let mut any_opaque = false;
             let mut any_masked = false;
             let mut any_translucent = false;
+            let mut any_lit_blend = false;
+            let mut any_unlit_blend = false;
             let mut any_plain_deferred = false;
             let mut any_plain_forward = false;
             let mut any_deep = false;
             let mut any_living = false;
 
-            let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>| {
+            let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>, unlit: bool| {
                 match blend {
                     BlendMode::Opaque => any_opaque = true,
                     BlendMode::Masked => any_masked = true,
                     BlendMode::Translucent => {
                         any_translucent = true;
+                        any_unlit_blend |= unlit;
+                        any_lit_blend |= !unlit;
                         return;
                     }
                 }
@@ -369,12 +377,16 @@ impl CustomProjectPlan {
                 }
             };
 
-            note_variant(mat.blend, mat.shading);
+            note_variant(mat.blend, mat.shading, mat.unlit);
             for inst in project.material_instances.values() {
                 if inst.parent != id {
                     continue;
                 }
-                note_variant(inst.blend.unwrap_or(mat.blend), inst.shading.or(mat.shading));
+                note_variant(
+                    inst.blend.unwrap_or(mat.blend),
+                    inst.shading.or(mat.shading),
+                    inst.unlit.unwrap_or(mat.unlit),
+                );
             }
 
             let any_terrain = terrain_master.as_deref() == Some(id.as_str());
@@ -398,7 +410,8 @@ impl CustomProjectPlan {
                     solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
-                    blend: any_translucent && !mat.on_surface,
+                    blend: any_lit_blend && !mat.on_surface,
+                    blend_unlit: any_unlit_blend && !mat.on_surface,
                     viewmodel_blend: any_translucent && in_vm,
                     terrain_scenery: any_terrain && has_surface,
                 },
@@ -620,6 +633,7 @@ pub(super) struct ForwardMasterPrograms {
     pub module: w::ShaderModule,
     solid: OnceLock<RenderPipeline>,
     blend: OnceLock<RenderPipeline>,
+    blend_unlit: OnceLock<RenderPipeline>,
     viewmodel_blend: OnceLock<RenderPipeline>,
     deep: OnceLock<RenderPipeline>,
     living: OnceLock<RenderPipeline>,
@@ -631,8 +645,8 @@ impl ForwardMasterPrograms {
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.solid.get()
     }
-    pub fn blend(&self) -> Option<&RenderPipeline> {
-        self.blend.get()
+    pub fn blend(&self, unlit: bool) -> Option<&RenderPipeline> {
+        if unlit { self.blend_unlit.get() } else { self.blend.get() }
     }
     pub fn viewmodel_blend(&self) -> Option<&RenderPipeline> {
         self.viewmodel_blend.get()
@@ -650,6 +664,7 @@ impl ForwardMasterPrograms {
     pub fn pipeline_count(&self) -> usize {
         usize::from(self.solid.get().is_some())
             + usize::from(self.blend.get().is_some())
+            + usize::from(self.blend_unlit.get().is_some())
             + usize::from(self.viewmodel_blend.get().is_some())
             + usize::from(self.deep.get().is_some())
             + usize::from(self.living.get().is_some())
@@ -662,6 +677,7 @@ impl ForwardMasterPrograms {
             deep: self.deep.get().is_some(),
             living: self.living.get().is_some(),
             blend: self.blend.get().is_some(),
+            blend_unlit: self.blend_unlit.get().is_some(),
             viewmodel_blend: self.viewmodel_blend.get().is_some(),
             terrain_scenery: self.terrain_scenery.get().is_some(),
         }
@@ -673,6 +689,7 @@ impl ForwardMasterPrograms {
             deep: need.deep && self.deep.get().is_none(),
             living: need.living && self.living.get().is_none(),
             blend: need.blend && self.blend.get().is_none(),
+            blend_unlit: need.blend_unlit && self.blend_unlit.get().is_none(),
             viewmodel_blend: need.viewmodel_blend && self.viewmodel_blend.get().is_none(),
             terrain_scenery: need.terrain_scenery && self.terrain_scenery.get().is_none(),
         }
@@ -688,6 +705,9 @@ impl ForwardMasterPrograms {
         }
         if let Some(p) = built.blend {
             let _ = self.blend.set(p);
+        }
+        if let Some(p) = built.blend_unlit {
+            let _ = self.blend_unlit.set(p);
         }
         if let Some(p) = built.viewmodel_blend {
             let _ = self.viewmodel_blend.set(p);
@@ -754,8 +774,9 @@ impl MasterPrograms {
     pub fn shadow_cutout(&self, level: usize) -> Option<&RenderPipeline> {
         self.gbuf.as_ref().and_then(|g| g.shadow_cutout(level))
     }
-    pub fn blend(&self) -> Option<&RenderPipeline> {
-        self.forward.as_deref().and_then(ForwardMasterPrograms::blend)
+    /// Of what stands in front of the scene. Pieces that bring their light with them have one of their own.
+    pub fn blend(&self, unlit: bool) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(|f| f.blend(unlit))
     }
     pub fn viewmodel_blend(&self) -> Option<&RenderPipeline> {
         self.forward
@@ -860,6 +881,7 @@ struct BuiltGbufPipelines {
 struct BuiltForwardPipelines {
     solid: Option<RenderPipeline>,
     blend: Option<RenderPipeline>,
+    blend_unlit: Option<RenderPipeline>,
     viewmodel_blend: Option<RenderPipeline>,
     deep: Option<RenderPipeline>,
     living: Option<RenderPipeline>,
@@ -979,12 +1001,14 @@ fn build_forward_pipelines(
         telemetry.add_record(rec);
         p
     });
-    let blend = need.blend.then(|| {
+    let mut see_through = |features| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, env.forward);
+            forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, features);
         telemetry.add_record(rec);
         p
-    });
+    };
+    let blend = need.blend.then(|| see_through(env.forward));
+    let blend_unlit = need.blend_unlit.then(|| see_through(env.forward.unlit()));
     let viewmodel_blend = need.viewmodel_blend.then(|| {
         let (p, rec) = viewmodel_blend_timed(d, module, attachments, env.forward);
         telemetry.add_record(rec);
@@ -1000,6 +1024,7 @@ fn build_forward_pipelines(
     BuiltForwardPipelines {
         solid,
         blend,
+        blend_unlit,
         viewmodel_blend,
         deep,
         living,
@@ -1056,6 +1081,7 @@ impl BuiltForwardMaster {
             module: self.module,
             solid: OnceLock::new(),
             blend: OnceLock::new(),
+            blend_unlit: OnceLock::new(),
             viewmodel_blend: OnceLock::new(),
             deep: OnceLock::new(),
             living: OnceLock::new(),

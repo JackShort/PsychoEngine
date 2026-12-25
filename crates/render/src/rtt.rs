@@ -310,7 +310,7 @@ pub(super) struct RttSlot {
     pub scene: Image,
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
     pub refract: Option<BindGroup>,
-    pub custom_refract: BTreeMap<u32, BindGroup>,
+    pub custom_refract: crate::render::CustomScenes,
     pub veil: Image,
     pub veiled: std::cell::Cell<bool>,
     pub custom_gbuf: Option<crate::custom_gbuf::CustomGbufTargets>,
