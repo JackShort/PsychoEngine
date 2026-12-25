@@ -210,9 +210,19 @@ An 80,436-triangle row of war-damaged houses, 1,163 loose pieces of hard-edged b
 
 ### The apex
 
-The cooker also simplifies each group as a whole, locking only the group's outer border. No border between patches binds there, so at the same error a level holds far fewer triangles than the patches together. Each level starts from the source, so its error is its own and does not add up. Each may lose half as much again as the one before, from a quarter of the source down to a third of the conventional coarse level. A level is kept when it saves at least a quarter of the last kept one, up to eight. The coarsest levels sit in the foundation after the support spans, so they are always resident. In a large model the finer ones have [a page each](#what-stays-in-memory). Each is no more exact than the one before. Scenery prototypes keep their roots as the floor. A cutout's levels must also keep its covered area against the source. See [Cutout coverage](#cutout-coverage).
+The cooker also simplifies each group as a whole, locking only the group's outer border. No border between patches binds there, so at the same error a level holds far fewer triangles than the patches together. Each level starts from the source, so its error is its own and does not add up. Each may lose half as much again as the one before, from a quarter of the source down to a third of the conventional coarse level. A level is kept when it saves at least a quarter of the last kept one, up to eight. Triangles that no view from outside can see, such as those inside closed walls, are left out of a level. A level only shows when the camera stands outside the placement's box, by at least its error on screen, so a camera inside a building does not miss them. The coarsest levels sit in the foundation after the support spans, so they are always resident. In a large model the finer ones have [a page each](#what-stays-in-memory). Each is no more exact than the one before. Scenery prototypes keep their roots as the floor. A cutout's levels must also keep its covered area against the source. See [Cutout coverage](#cutout-coverage).
 
 When the levels still started from the roots, the relief's first piece had 1,992 root triangles with an error of 0.118 object units and levels of 996 triangles at 0.176 and 498 at 0.31. At the relief route's coarsest setting, the roots in view held 9,264 triangles. Six placements drew their coarsest level instead and the view drew 3,086 triangles.
+
+### Groups of a level in sight
+
+A large level is one long run of triangles, and most of them face away or lie behind something: from high above a town, about one in five wins a pixel. On cards with indirect compute the level is therefore drawn in groups of about 128 triangles.
+
+- The cooker orders the triangles of a level so that neighbours follow each other, apart by the way they face and by whether their back can ever show (`Apex.closed`). A run of triangles belongs to one joint, so a broken wall moves its groups as they are.
+- In the second run of the cut, after the depth prepass, a group is drawn when its box is in the view, not behind what the prepass drew, and not turned away. Only groups whose back never shows are dropped for facing away, because the renderer draws both sides of a triangle.
+- Triangles with several joints are always drawn. A level that comes apart into tiny groups, more than one for every four triangles, is drawn whole. In the wind and in an orthographic view nothing is dropped for facing away.
+
+The groups are found when a level arrives and take 32 bytes each. Shadow maps draw levels whole.
 
 ### Copies in live cells
 

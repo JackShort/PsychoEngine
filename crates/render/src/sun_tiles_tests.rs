@@ -1,5 +1,6 @@
 //! Whatever comes, goes or moves, the maps show what one drawn afresh would.
 use super::*;
+use art::*;
 use crate::gpu::{z_attach_shadow, z_load};
 use w::util::DeviceExt;
 
@@ -45,26 +46,26 @@ fn tiles_cover_what_touches_them() {
 fn only_what_differs_is_due() {
     let list = |skip: &[u64]| (0..60u64).filter(|k| !skip.contains(k)).map(|k| still(k, 0, at(k as usize, 10, k as usize + 1, 11).map(|v| v + 1e-3))).collect::<Vec<_>>();
     let mut sun = SunTiles::default();
-    assert!(sun.look(1, &list(&[])).is_none(), "nothing is known yet");
+    assert!(sun.look(1, &list(&[]), None).is_none(), "nothing is known yet");
     sun.build(1, &list(&[]));
-    assert!(sun.look(1, &list(&[])).unwrap().tiles.is_empty() && sun.look(0, &list(&[])).is_none());
+    assert!(sun.look(1, &list(&[]), None).unwrap().tiles.is_empty() && sun.look(0, &list(&[]), None).is_none());
     // One goes, then comes back while another goes. Those next to them stay.
     let of = |k: usize| tiles(&[at(k, 10, k + 1, 11).map(|v| v + 1e-3)]);
-    let turn = sun.look(1, &list(&[20])).unwrap();
+    let turn = sun.look(1, &list(&[20]), None).unwrap();
     assert_eq!(turn.tiles, of(20));
     sun.renew(1, turn);
     let mut both = of(20);
     both.join(&of(40));
-    assert_eq!(sun.look(1, &list(&[40])).unwrap().tiles, both);
+    assert_eq!(sun.look(1, &list(&[40]), None).unwrap().tiles, both);
     // One takes the place of another, and the last ones go.
     let mut now = list(&[20, 57, 58, 59]);
     now[3] = still(900, 0, now[3].rect);
     let mut three = of(3);
     [57, 58, 59].iter().for_each(|&k| three.join(&of(k)));
-    assert_eq!(sun.look(1, &now).unwrap().tiles, three);
+    assert_eq!(sun.look(1, &now, None).unwrap().tiles, three);
     // Everything elsewhere is another map.
     let moved: Vec<_> = (0..60).map(|k| still(k + 100, 0, [-1., -1., 1., 1.])).collect();
-    assert!(sun.look(1, &moved).is_none());
+    assert!(sun.look(1, &moved, None).is_none());
 }
 
 #[test]
@@ -74,7 +75,7 @@ fn another_level_of_detail_waits_for_its_share() {
     sun.build(0, &list(1));
     let (mut turns, mut seen) = (0, Tiles::default());
     loop {
-        let turn = sun.look(0, &list(2)).unwrap();
+        let turn = sun.look(0, &list(2), None).unwrap();
         if turn.tiles.is_empty() {
             break;
         }
@@ -176,7 +177,13 @@ fn maps_drawn_in_parts_are_those_drawn_whole() {
     let mut houses: Vec<(u64, Card)> = (0..400).map(|k| (k, card(&mut roll))).collect();
     let (kept, live, whole) = (rig.map(), rig.map(), rig.map());
     let (mut sun, mut next) = (SunTiles::default(), 400);
-    let (mut drawn, mut places) = (0, 0);
+    let (mut drawn, mut places, mut moves) = (0, 0, 0);
+    // Where the view is, in texels and depth.
+    let mut view = (0i32, 0i32, 0f32);
+    let seen = |(rect, z): Card, view: (i32, i32, f32)| -> Card {
+        let [x, y] = [view.0, view.1].map(|v| v as f32 * 2. / TEXELS as f32);
+        ([rect[0] - x, rect[1] - y, rect[2] - x, rect[3] - y], z * 0.5 + 0.25 - view.2)
+    };
     for frame in 0..60 {
         let mut e = rig.d.create_command_encoder(&Default::default());
         // Houses change on every second frame, and that is when the map has its turn.
@@ -190,15 +197,28 @@ fn maps_drawn_in_parts_are_those_drawn_whole() {
                 houses.insert(roll(houses.len()), (next, card(&mut roll)));
             }
         }
-        let movers: Vec<Card> = (0..roll(12)).map(|_| card(&mut roll)).collect();
-        let stills: Vec<_> = houses.iter().map(|&(place, (rect, _))| still(place, 0, rect)).collect();
-        let cards: Vec<Card> = houses.iter().map(|h| h.1).collect();
+        let before = view;
+        if turn && frame > 0 && roll(3) == 0 {
+            view = (view.0 + roll(31) as i32 - 15, view.1 + roll(31) as i32 - 15, view.2 + (roll(101) as f32 - 50.) / 2048.);
+            view.2 = view.2.clamp(-0.2, 0.2);
+        }
+        let clip = |v: (i32, i32, f32)| Mat4::from_translation(vec3(-v.0 as f32 * 2. / TEXELS as f32, -v.1 as f32 * 2. / TEXELS as f32, -v.2));
+        let shift = (view != before).then(|| Shift::between(&clip(before), &clip(view), TEXELS).unwrap());
+        moves += usize::from(shift.is_some());
+        let movers: Vec<Card> = (0..roll(12)).map(|_| seen(card(&mut roll), view)).collect();
+        let stills: Vec<_> = houses.iter().map(|&(place, c)| still(place, 0, seen(c, view).0)).filter(|s| s.rect[0] < 1. && s.rect[1] < 1. && s.rect[2] > -1. && s.rect[3] > -1.).collect();
+        let cards: Vec<Card> = houses.iter().map(|h| seen(h.1, view)).collect();
         sun.begin();
-        let look = if turn { sun.look(0, &stills) } else { None };
+        let look = if turn { sun.look(0, &stills, shift) } else { None };
         if turn {
             if let Some(look) = look {
-                if let Some(p) = Parts::new(&rig.d, &rig.parts, &look.tiles.rects(), TEXELS, None) {
-                    let some: Vec<Card> = cards.iter().copied().filter(|c| look.tiles.touches(c.0)).collect();
+                let parts = Parts::new(&rig.d, &rig.parts, &look.tiles.rects(), TEXELS, None);
+                let some: Vec<Card> = cards.iter().copied().filter(|c| look.tiles.touches(c.0)).collect();
+                if let Some(shift) = &look.shift {
+                    let moved = Moved::new(&rig.d, &rig.parts, shift, &kept.1);
+                    rig.pass(&mut e, &live.1, true, |pass| { moved.draw(pass, &rig.parts); parts.iter().for_each(|p| p.clear(pass, &rig.parts)) }, &some);
+                    rig.copy(&mut e, &live.0, &kept.0);
+                } else if let Some(p) = parts {
                     drawn += some.len();
                     rig.pass(&mut e, &kept.1, false, |pass| p.clear(pass, &rig.parts), &some);
                 }
@@ -220,9 +240,38 @@ fn maps_drawn_in_parts_are_those_drawn_whole() {
         rig.pass(&mut e, &whole.1, true, |_| {}, &cards.iter().chain(&movers).copied().collect::<Vec<_>>());
         rig.q.submit([e.finish()]);
         let [a, b] = [&live.0, &whole.0].map(|t| rig.read(rig.d.create_command_encoder(&Default::default()), t));
-        let off = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+        // Depth that has moved on is added up, not worked out anew.
+        let off = a.iter().zip(&b).filter(|&(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs() > 1e-5).count();
         assert_eq!(off, 0, "frame {frame}: {off} texels differ");
     }
-    assert!(places > 40, "the depth was mostly put back in places: {places}");
+    assert!(moves > 5 && places + moves > 40, "the depth was mostly put back in places: {places}");
     assert!(drawn < 29 * 400 / 3, "a turn draws few of the houses: {drawn}");
+}
+
+#[test]
+fn a_view_moves_on_by_whole_texels_of_the_same_grid() {
+    use crate::cascades::{matrix, reach};
+    let (side, width) = (4096, 1024.);
+    let sun = vec3(0.4, 0.8, 0.3).normalize();
+    let at = |c: Vec3, sun: Vec3| matrix(c, sun, width, side, reach(width));
+    let (a, b) = (vec3(10.3, 2., -40.7), vec3(31.1, 2., -28.2));
+    let shift = Shift::between(&at(a, sun), &at(b, sun), side).unwrap();
+    assert!(shift.texels[0].abs().max(shift.texels[1].abs()) > 40);
+    // A point goes where it is told to.
+    let p = vec3(120., 30., 77.);
+    let (old, new) = (at(a, sun).transform_point3(p), at(b, sun).transform_point3(p));
+    assert!((old + shift.by - new).abs().max_element() < 1e-5, "{old} {new} {shift:?}");
+    // Another sun turns the grid, and too far is too far.
+    assert_eq!(Shift::between(&at(a, sun), &at(b, vec3(0.41, 0.8, 0.3).normalize()), side), None);
+    assert_eq!(Shift::between(&at(a, sun), &at(a + vec3(600., 0., 0.), sun), side), None);
+    // Two tiles come in at one side, and one that is cut at the other.
+    let shift = Shift { by: vec3(-4. / SIDE as f32, 1. / SIDE as f32, 0.), texels: [0; 2] };
+    let new = shift.new_tiles();
+    assert_eq!(new.count(), 2 * SIDE + SIDE - 2);
+    assert!(new.touches(at_tile(63, 5)) && new.touches(at_tile(62, 5)) && !new.touches(at_tile(61, 5)) && new.touches(at_tile(5, 0)) && !new.touches(at_tile(5, 1)));
+}
+/// The middle of a tile.
+fn at_tile(x: usize, y: usize) -> Rect {
+    let [x, y] = [x, y].map(|v| (v as f32 + 0.5) * 2. / SIDE as f32 - 1.);
+    [x, y, x, y]
 }

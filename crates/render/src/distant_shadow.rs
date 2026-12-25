@@ -3,7 +3,7 @@
 //! cascades (`near`, `far`, `distant[0]`, `distant[1]`, `detail`).
 use super::*;
 use crate::shadow_cache::{Budget, Policy};
-use crate::sun_tiles::{Casters, Parts, SunTiles, Turn};
+use crate::sun_tiles::{Casters, Moved, Parts, Shift, SunTiles, Turn};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
     DynamicKey, Eye, Frustum, Gather, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
@@ -76,6 +76,8 @@ pub(super) struct Distant {
     pub tiles: SunTiles,
     /// What of each wide map to clear in the kept depth, and to put back in the live one.
     parts: [[Option<Parts>; 2]; DISTANT],
+    /// What of each kept depth goes on into a view that has moved.
+    moved: [Option<Moved>; DISTANT],
     uniforms: Vec<Buffer>,
     /// Light view each layer was last drawn with. Shading keeps using it
     /// until the layer's next turn.
@@ -116,6 +118,7 @@ impl Distant {
             sample_count: 1,
             usage: w::TextureUsages::TEXTURE_BINDING
                 | w::TextureUsages::RENDER_ATTACHMENT
+                | w::TextureUsages::COPY_SRC
                 | w::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -144,6 +147,7 @@ impl Distant {
             policy: Policy::default(),
             tiles: SunTiles::default(),
             parts: Default::default(),
+            moved: Default::default(),
             uniforms,
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
@@ -188,7 +192,7 @@ impl Distant {
             sample_count: 1,
             dimension: w::TextureDimension::D2,
             format: DEPTH,
-            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC | w::TextureUsages::TEXTURE_BINDING,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC | w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -216,6 +220,12 @@ impl Distant {
             },
             w::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
         );
+    }
+    /// Keep what the live map of a wide cascade shows.
+    fn keep_live(&self, e: &mut w::CommandEncoder, layer: usize) {
+        let to = self.static_cache[2 + layer].as_ref().expect("assigned static shadow");
+        let from = w::TexelCopyTextureInfo { origin: w::Origin3d { x: 0, y: 0, z: layer as u32 }, ..self.image.texture.as_image_copy() };
+        e.copy_texture_to_texture(from, to.texture.as_image_copy(), to.texture.size());
     }
     pub fn static_bytes(&self) -> usize {
         self.static_cache.iter().flatten().map(|s| s.bytes).sum()
@@ -388,11 +398,18 @@ impl Distant {
                 state.static_counts[k],
             );
             let force = fresh || (k >= 2 && !self.valid[k - 2]);
-            // In the same view a wide map draws only what changed.
-            let turn = k.checked_sub(2).filter(|&layer| layer < DISTANT && !force && trial[k].keeps(&sk, state.others[k]));
-            let turn = turn.and_then(|layer| self.tiles.look(layer, casters[layer].stills));
+            // In the same view a wide map draws only what changed, and in one that has moved
+            // on also what came into it.
+            let turn = k.checked_sub(2).filter(|&layer| layer < DISTANT && !force).and_then(|layer| {
+                let shift = match trial[k].moved(&sk, state.others[k]) {
+                    Some(from) => Some(Shift::between(&from, &frustums[k].clip, side)?),
+                    None if trial[k].keeps(&sk, state.others[k]) => None,
+                    None => return None,
+                };
+                self.tiles.look(layer, casters[layer].stills, shift)
+            });
             let decision = if let Some(turn) = turn {
-                let some = !turn.tiles.is_empty();
+                let some = !turn.tiles.is_empty() || turn.shift.is_some();
                 turns[k - 2] = some.then_some(turn);
                 trial[k].renew(sk, some, state.static_places[k], dk, state.wind_hashes[k], state.non_wind_dynamic_hashes[k])
             } else {
@@ -475,7 +492,7 @@ impl Distant {
             debug_assert_eq!(trial[k].has_static_texture, self.static_cache[k].is_some());
         }
         self.tiles.begin();
-        self.parts = Default::default();
+        (self.parts, self.moved) = Default::default();
         for (layer, casters) in casters.into_iter().enumerate() {
             let k = 2 + layer;
             match self.actions[k] {
@@ -488,6 +505,7 @@ impl Distant {
                 Action::PatchStaticAndCompose => {
                     if let Some(turn) = turns[layer].take() {
                         self.parts[layer][0] = Parts::new(d, programs, &turn.tiles.rects(), side, None);
+                        self.moved[layer] = turn.shift.map(|shift| Moved::new(d, programs, &shift, self.static_view(k)));
                         self.tiles.renew(layer, turn);
                     }
                 }
@@ -548,10 +566,10 @@ impl Distant {
             let ts = || timer.map(|c| c.render(crate::timing::Timer::lighting_pair(if detail { DETAIL_PAIR } else { 2 + layer })));
             let has_dyn = self.has_dynamic[cascade];
             // The kept depth where the live map differs from it, and what moves over that.
-            let compose = |e: &mut w::CommandEncoder, timestamp_writes| {
+            let compose = |e: &mut w::CommandEncoder, timestamp_writes, copied: bool| {
                 let known = self.tiles.back.get(layer).is_some_and(Option::is_some);
                 let parts = self.parts.get(layer).and_then(|p| p[1].as_ref());
-                if !known {
+                if !known && !copied {
                     self.copy_static_to_live(e, cascade, &self.image.texture, layer);
                 }
                 if !has_dyn && parts.is_none() {
@@ -596,10 +614,30 @@ impl Distant {
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
                         far(&mut pass, cascade);
                     }
-                    compose(e, None);
+                    compose(e, None, false);
                 }
                 Action::PatchStaticAndCompose => {
-                    if let Some([Some(parts), _]) = self.parts.get(layer) {
+                    let parts = self.parts.get(layer).and_then(|p| p[0].as_ref());
+                    let moved = self.moved.get(layer).and_then(Option::as_ref);
+                    if let Some(moved) = moved {
+                        // The live map takes in what goes on, and the kept depth is a copy of that.
+                        {
+                            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                                label: Some(label),
+                                timestamp_writes: ts(),
+                                color_attachments: &[],
+                                depth_stencil_attachment: z_attach_shadow(&self.layers[layer]),
+                                ..Default::default()
+                            });
+                            moved.draw(&mut pass, &p.sun_tiles);
+                            if let Some(parts) = parts {
+                                parts.clear(&mut pass, &p.sun_tiles);
+                                b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
+                                far(&mut pass, cascade);
+                            }
+                        }
+                        self.keep_live(e, layer);
+                    } else if let Some(parts) = parts {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some(label),
                             timestamp_writes: ts(),
@@ -611,9 +649,9 @@ impl Distant {
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
                         far(&mut pass, cascade);
                     }
-                    compose(e, None);
+                    compose(e, None, moved.is_some());
                 }
-                Action::ComposeOverStatic => compose(e, ts()),
+                Action::ComposeOverStatic => compose(e, ts(), false),
             }
         }
     }

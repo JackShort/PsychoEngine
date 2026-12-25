@@ -395,10 +395,17 @@ impl CascadeCache {
             && self.others == others
             && self.live_static.is_some_and(|live| StaticKey { hash: live.hash, count: live.count, ..*now } == live)
     }
-    /// A turn of a layer that `keeps` what it shows. `patched` says whether some tiles
+    /// The view of the kept depth, if `now` differs from it in that and in the casters that
+    /// the tiles tell apart, but in nothing else.
+    pub fn moved(&self, now: &StaticKey, others: u64) -> Option<Mat4> {
+        let live = self.live_static?;
+        let clip = live.clip_bits;
+        (clip != now.clip_bits && self.keeps(&StaticKey { clip_bits: clip, ..*now }, others)).then(|| Mat4::from_cols_array(&clip.map(f32::from_bits)))
+    }
+    /// A turn of a layer that `keeps` what it shows, or has `moved`. `patched` says whether some tiles
     /// of the kept depth are drawn anew, after which that shows all of `still`.
     pub fn renew(&mut self, still: StaticKey, patched: bool, places: u64, moving: DynamicKey, wind_hash: u64, non_wind_hash: u64) -> Decision {
-        let changed = self.live_static.is_some_and(|live| live.hash != still.hash || live.count != still.count);
+        let (moved, changed) = self.live_static.map_or((false, false), |live| (live.clip_bits != still.clip_bits, live.hash != still.hash || live.count != still.count));
         (self.live_static, self.cached_static, self.live_places) = (Some(still), Some(still), places);
         let mut decision = self.follow(moving, wind_hash, non_wind_hash);
         if patched {
@@ -406,7 +413,8 @@ impl CascadeCache {
                 decision.reasons.clear();
             }
             decision.action = Action::PatchStaticAndCompose;
-            decision.reasons.insert(0, if changed { RefreshReason::StaticCastersChanged } else { RefreshReason::CadencePolicy });
+            let still = if moved { RefreshReason::CameraMoved } else if changed { RefreshReason::StaticCastersChanged } else { RefreshReason::CadencePolicy };
+            decision.reasons.insert(0, still);
         }
         decision
     }

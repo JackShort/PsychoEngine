@@ -8,8 +8,12 @@
 //! Another level of detail hardly shows in a texel this wide. Tiles that differ in
 //! nothing else wait, and a few of them are drawn on every turn.
 //!
+//! A view that only moved on along its texels takes the kept depth with it, and draws
+//! the tiles that came into it.
+//!
 //! In the live map the movers lie over a copy of the kept depth. The next frame
 //! puts that back only where they were, unless they were nearly everywhere.
+use art::*;
 use crate::cascades::DISTANT;
 use crate::gpu::{DEPTH, group, tex, upload};
 use wgpu as w;
@@ -119,6 +123,43 @@ impl Tiles {
     }
 }
 
+/// How far another view of the same direction lies from the last one, in clip space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shift {
+    /// What the depth of a point changes by, after where it goes.
+    pub by: Vec3,
+    pub texels: [i32; 2],
+}
+impl Shift {
+    /// `None` unless `to` shows `from` moved by whole texels, and at least half of it.
+    pub fn between(from: &Mat4, to: &Mat4, side: u32) -> Option<Self> {
+        let axes = |m: &Mat4| [m.x_axis, m.y_axis, m.z_axis];
+        let by = to.w_axis - from.w_axis;
+        let texels = by.truncate() * 0.5 * side as f32;
+        let whole = [texels.x, texels.y].map(f32::round);
+        let fits = axes(from) == axes(to) && by.w == 0. && (texels.x - whole[0]).abs().max((texels.y - whole[1]).abs()) < 0.05;
+        let part = (1. - by.x.abs() * 0.5) * (1. - by.y.abs() * 0.5);
+        (fits && by.x.abs().max(by.y.abs()) < 1. && part >= MOST).then_some(Self { by: vec3(whole[0], whole[1], 0.) * 2. / side as f32 + vec3(0., 0., by.z), texels: whole.map(|v| v as i32) })
+    }
+    fn of(&self, r: Rect) -> Rect {
+        [r[0] + self.by.x, r[1] + self.by.y, r[2] + self.by.x, r[3] + self.by.y]
+    }
+    /// Where the last view lies in this one.
+    fn old(&self) -> Rect {
+        self.of([-1., -1., 1., 1.])
+    }
+    /// The tiles that the last view didn't show, or not all of it.
+    fn new_tiles(&self) -> Tiles {
+        let [x0, y0, x1, y1] = self.old();
+        let mut out = Tiles::default();
+        let beside = [[-1., -1., x0, 1.], [x1, -1., 1., 1.], [-1., -1., 1., y0], [-1., y1, 1., 1.]];
+        // Texels lie well within a tile, so a border on one of its edges leaves the next out.
+        let some = 0.25 / 4096.;
+        beside.into_iter().filter(|r| r[2] - r[0] > some && r[3] - r[1] > some).for_each(|r| out.add([r[0] + some, r[1] + some, r[2] - some, r[3] - some]));
+        out
+    }
+}
+
 /// What the kept depth of one map shows.
 #[derive(Clone, Default)]
 struct Kept {
@@ -129,6 +170,12 @@ struct Kept {
     next: usize,
 }
 impl Kept {
+    /// The same in a view that has moved on.
+    fn moved(&self, shift: &Shift) -> Self {
+        let mut stale = Tiles::default();
+        self.stale.rects().into_iter().for_each(|r| stale.add(shift.of(r)));
+        Self { stills: self.stills.iter().map(|s| Still { rect: shift.of(s.rect), ..*s }).collect(), stale, next: self.next }
+    }
     /// Tiles in which `now` differs, and those where only the detail does.
     fn changes(&self, now: &[Still]) -> [Tiles; 2] {
         let mut out = [Tiles::default(); 2];
@@ -166,6 +213,8 @@ impl Kept {
 /// What a frame draws anew in the kept depth of a map.
 pub struct Turn {
     pub tiles: Tiles,
+    /// The view has moved on by that much.
+    pub shift: Option<Shift>,
     kept: Kept,
 }
 
@@ -192,10 +241,20 @@ pub struct SunTiles {
     pub back: [Option<Vec<Rect>>; DISTANT],
 }
 impl SunTiles {
-    /// What differs from the kept depth of a map, which has to be of the same view.
-    /// `None` when nothing is known of that, or most of it changed.
-    pub fn look(&self, layer: usize, now: &[Still]) -> Option<Turn> {
-        let turn = self.kept[layer].as_ref()?.due(now);
+    /// What differs from the kept depth of a map, which has to be of the same view or one
+    /// that `shift` tells. `None` when nothing is known of it, or most of it changed.
+    pub fn look(&self, layer: usize, now: &[Still], shift: Option<Shift>) -> Option<Turn> {
+        let kept = self.kept[layer].as_ref()?;
+        let turn = match shift {
+            Some(shift) => {
+                let mut turn = kept.moved(&shift).due(now);
+                let new = shift.new_tiles();
+                turn.tiles.join(&new);
+                turn.kept.stale.leave(&new);
+                Turn { shift: Some(shift), ..turn }
+            }
+            None => kept.due(now),
+        };
         (turn.tiles.count() as f32 <= MOST * (SIDE * SIDE) as f32).then_some(turn)
     }
     pub fn begin(&mut self) {
@@ -208,6 +267,10 @@ impl SunTiles {
     }
     /// It draws the tiles of a turn.
     pub fn renew(&mut self, layer: usize, turn: Turn) {
+        if turn.shift.is_some() {
+            // The live map is drawn from the start.
+            self.over[layer] = None;
+        }
         (self.tiles[layer], self.kept[layer]) = (Some(turn.tiles), Some(turn.kept));
     }
     /// Nothing is known of the kept depth and the live map any more.
@@ -233,7 +296,7 @@ impl Kept {
         stale.leave(&tiles);
         let (some, next) = stale.take(self.next, SHARE);
         tiles.join(&some);
-        Turn { tiles, kept: Self { stills: now.to_vec(), stale, next } }
+        Turn { tiles, shift: None, kept: Self { stills: now.to_vec(), stale, next } }
     }
 }
 
@@ -241,19 +304,20 @@ impl Kept {
 pub struct Programs {
     clear: w::RenderPipeline,
     restore: w::RenderPipeline,
+    shift: w::RenderPipeline,
 }
 impl Programs {
     pub fn new(d: &w::Device) -> Self {
         let module = crate::gpu::shader(d, "parts of sun maps", world::wgsl!("shaders/sun_tiles.wgsl"), false);
-        let of = |label, fragment: Option<&'static str>| {
+        let of = |label, vertex: &'static str, fragment: Option<&'static str>| {
             d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: None,
                 vertex: w::VertexState {
                     module: &module,
-                    entry_point: Some("part"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &[Some(w::VertexBufferLayout { array_stride: 16, step_mode: w::VertexStepMode::Instance, attributes: &w::vertex_attr_array![0 => Float32x4] })],
+                    buffers: &[Some(w::VertexBufferLayout { array_stride: if vertex == "part" { 16 } else { 32 }, step_mode: w::VertexStepMode::Instance, attributes: &w::vertex_attr_array![0 => Float32x4, 1 => Float32x4][..if vertex == "part" { 1 } else { 2 }] })],
                 },
                 fragment: fragment.map(|entry| w::FragmentState { module: &module, entry_point: Some(entry), compilation_options: Default::default(), targets: &[] }),
                 primitive: w::PrimitiveState { topology: w::PrimitiveTopology::TriangleStrip, ..Default::default() },
@@ -269,9 +333,33 @@ impl Programs {
                 cache: None,
             })
         };
-        Self { clear: of("parts of a sun map to clear", None), restore: of("parts of a sun map to restore", Some("restore")) }
+        Self {
+            clear: of("parts of a sun map to clear", "part", None),
+            restore: of("parts of a sun map to restore", "part", Some("restore")),
+            shift: of("a sun map that moves on", "moved", Some("shift")),
+        }
     }
 }
+/// Draws the kept depth of a map where the view that has moved on shows it.
+pub struct Moved {
+    rows: w::Buffer,
+    kept: w::BindGroup,
+}
+impl Moved {
+    pub fn new(d: &w::Device, p: &Programs, shift: &Shift, kept: &w::TextureView) -> Self {
+        // Rows of texels go down while the clip space goes up.
+        let row = [shift.old(), [shift.texels[0] as f32, -shift.texels[1] as f32, shift.by.z, 0.]];
+        Self { rows: upload(d, "a sun map that moves on", w::BufferUsages::VERTEX, &row), kept: group(d, &p.shift, &[tex(0, kept)]) }
+    }
+    /// The rest of the map has to be clear.
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>, p: &Programs) {
+        pass.set_pipeline(&p.shift);
+        pass.set_bind_group(0, &self.kept, &[]);
+        pass.set_vertex_buffer(0, self.rows.slice(..));
+        pass.draw(0..4, 0..1);
+    }
+}
+
 /// Some rectangles on the card.
 pub struct Parts {
     rects: w::Buffer,
