@@ -161,6 +161,20 @@ A probe inside a wall has no light to give, so it must not count. It is marked a
 
 The same goes for probes below [mesh terrain](terrain.md). They used to count, which drew dark bands where a slope bends. Deep in a mountain the rays of a wide probe end before they meet its slopes. So one more ray goes straight up, and a probe is buried if it meets the ground from below. On Compact the ground is made of [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model), and rays that meet one of them from below count the same way.
 
+An update has only 9 rays on Compact and 12 on Standard. They used to decide alone whether the probe is buried. Below a hill about 4 of 9 meet the ground from below, and now and then only 2 did. Then the probe counted for up to two seconds and lit the hill with the dark under it, so dark patches came and went on the cliffs of highland. Now each probe keeps the mean of that share, as it does for its light, in ten bits that nobody read. Under steep hills many rays end on the upright sides of the boxes, which tell nothing. So a ray that meets a box of the ground from below counts four times: probes in the open come to 0.18 at most, against the limit of 0.25. And a wide probe whose way out of one box ends in the next one counts as missing.
+
+This costs no rays. Highland on Compact, 480 to 2,400 frames after a cut, in 30 looks. "Dark" is the share of the picture that has less than 0.7 of its usual light, in the worst look. The error is the one against the true surface, over 8 looks, of which 5 percent is the reference's noise:
+
+| View | Probes that change sides in 16 frames, before | now | Dark, before | now | Error before | now | Standard |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Valley, from high up | 8.7 | 0 | 4.4% | 0 | 6.7% | 6.5% | 6.8% |
+| Meadow | 33 | 0 | 0.7% | 0 | 5.7% | 5.6% | 5.4% |
+| Valley floor | 32 | 0 | 3.3% | 0 | 6.5% | 6.4% | 6.9% |
+| Ground around a sunken room | 35 | 0.1 | 5.3% | 0 | 9.8% | 9.8% | 11.5% |
+| In that room | 107 | 0.9 | 0 | 0 | 7.6% | 7.6% | 6.6% |
+| Steep slope | 147 | 0.1 | 8.0% | 0.1% | 10.6% | 6.3% | 7.4% |
+| Steep slope, from high above | 148 | 0.8 | 7.6% | 0.1% | 17.6% | 6.9% | 7.2% |
+
 In a closed hall with a roof 0.3 m thick, the light by day and by night should be the same. It differed by 1.7 percent on average and by 40 in the worst thousandth of the pixels on Standard. Now that is 0.03 and 0.7 percent. On Compact, whose cells are a third larger, it goes from 1.9 and 64 percent to 1.2 and 24.
 
 Mean light in a room 16 m wide with walls 0.3 m thick, against the [path-traced reference](mesh-tracing.md#path-traced-reference) at 512 paths a pixel. Error is the summed difference over the reference's light, and includes the reference's own noise of 4 to 12 percent.

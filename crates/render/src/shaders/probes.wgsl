@@ -267,6 +267,9 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
        let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
        if m.t<1e4&&!m.front{valid=0.;}
     }
+    // The way out of one box of a mountain can end in the next. Such a probe is black,
+    // and past the grid nobody asks what it sees.
+    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.).d<.005{valid=0.;}
     return vec4f(q,valid);
 }
 fn bounce(p:vec3f,n:vec3f)->vec3f{
@@ -356,6 +359,12 @@ var<workgroup> probe_sums:array<ProbeSum,64>;
 var<workgroup> probe_starts:array<vec4f,4>;
 var<workgroup> probe_rays:array<u32,4>;
 var<workgroup> probe_husks:array<Husk,4>;
+// A probe is buried when more than this share of its rays meet a solid from within.
+const BURIED=.25;
+// A ray that meets a box of the ground from below counts as so many. Under a steep
+// hill most rays end on the upright sides of the boxes, which tell nothing, while
+// one in the open meets hardly any from below.
+const BELOW=4u;
 fn probe_ray(j:u32,total:u32,vertical:f32,azimuth:f32)->vec3f{
     let y=1.-2.*((f32(j)+vertical)/f32(total));
     let t=2.39996323*f32(j)+azimuth;
@@ -425,7 +434,8 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        // keeps the probe from lighting points past that surface.
        let reach=min(vec3f(hit.d+skip),limit);
        let depth=select(reach,reach*.2,hit.inside);
-       sum.enclosed+=select(0u,1u,hit.inside||(skip>0.&&hit.d<.02));
+       if hit.inside{sum.enclosed+=select(BELOW,1u,hit.mesh);}
+       else if skip>0.&&hit.d<.02{sum.enclosed++;}
        let w=probe_weights(ray);
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
@@ -454,8 +464,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // Six bits have no room for the samples that a long quiet time gathers.
     let named=f32((entry>>18u)&63u);
     let held=named+select(0.,(named-56.)*21.,named>56.&&named<62.);
-    let can_reuse=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
-    let blend=select(1.,select(select(4./(held+4.),.157,held==62.),.542,held==63.),can_reuse);
+    let here=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18;
+    let can_reuse=here&&(prev.pos.w&1u)!=0u;
+    let fresh=select(select(4./(held+4.),.157,held==62.),.542,held==63.);
+    let blend=select(1.,fresh,can_reuse);
     // One ray in a few dozen that meets the wall behind a lamp would light a whole
     // street until the mean has grown. It counts for no more than the other rays
     // together at first, and in full once the probe holds enough samples to place it.
@@ -473,13 +485,16 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let plus_n=all.mu/a;let minus_n=all.mv/b;
     let plus2_n=all.su/a;let minus2_n=all.sv/b;
     var probe:Probe;
-    // A probe whose rays mostly start inside a closed surface is buried.
-    let buried=f32(all.enclosed)>.25*f32(total);
+    // An update has few rays. By those alone a buried probe would count now and then,
+    // and light a hill with the dark below it. So their mean tells, which also goes on
+    // while the probe is buried.
+    let enclosed=mix(probe_enclosed(prev),f32(all.enclosed)*inv,select(1.,fresh,here));
+    let buried=enclosed>BURIED;
     // The balance is a share of the mean, so mix the light and divide after.
     let old=luma(vec3f(unpack2x16float(prev.sh0.x),unpack2x16float(prev.sh0.y).x));
     let high=mix(old*probe_balance(prev),all.high*inv,blend);
     let balance=high/max(1e-6,mix(old,luma(rad_n.xyz),blend));
-    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),total,f.counts.w,balance);
+    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),enclosed,f.counts.w,balance);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),

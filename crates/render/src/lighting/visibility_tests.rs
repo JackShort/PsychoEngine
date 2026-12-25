@@ -162,6 +162,7 @@ fn level_ground_under_a_bright_horizon_gets_the_light_that_falls_on_it() {
     let source = [
         part(light, "struct Probe {", "@group"),
         part(light, "fn probe_balance(", "// `kind` is"),
+        "fn sat(x:f32)->f32{return clamp(x,0.,1.);}\n",
         part(light, "fn grid_dir(", "
 }
 "),
@@ -188,7 +189,7 @@ fn sky(way:u32,r:vec3f)->f32{
             for(var k=0u;k<4u;k++){exact[k]+=4.*c*max(0.,dot(r,normals[k]));}
         }
         var p:Probe;
-        p.pos=probe_pack_pos(vec3f(1.,2.,3.),1.,768u,70000u,high/mean);
+        p.pos=probe_pack_pos(vec3f(1.,2.,3.),1.,.75,70000u,high/mean);
         p.sh0=vec4u(pack2x16float(vec2f(mean)),pack2x16float(vec2f(mean,0.)),pack2x16float(vec2f(PROBE_SLOPE.x*x)),pack2x16float(vec2f(PROBE_SLOPE.x*x,0.)));
         p.sh1=vec4u(pack2x16float(vec2f(PROBE_SLOPE.y*y)),pack2x16float(vec2f(PROBE_SLOPE.y*y,0.)),0u,0u);
         for(var k=0u;k<4u;k++){
@@ -211,7 +212,7 @@ fn sky(way:u32,r:vec3f)->f32{
         assert!(read[3] >= 0. && (way == 2 || read[3] < exact[3] * 1.08), "{way}: {read:?}, exact {exact:?}");
     }
     // The other two fields beside it.
-    assert_eq!(out[24] as u32, 1 | 768 << 1 | (70000 % 512) << 11);
+    assert_eq!(out[24] as u32, 1 | 767 << 1 | (70000 % 512) << 11);
 }
 
 #[test]
@@ -276,6 +277,50 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
 }
 
 #[test]
+fn a_probe_below_a_hill_stays_buried_from_update_to_update() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let light = include_str!("../shaders/light.wgsl");
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        part(light, "struct Probe {", "@group"),
+        part(light, "fn probe_pos(", "// `kind` is"),
+        part(trace, "const BURIED=", "fn probe_weights("),
+        "const TAU=6.2831853;
+fn sat(x:f32)->f32{return clamp(x,0.,1.);}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+// Rays that rise by more than `slope` meet the ground from below.
+fn updates(slope:f32)->vec2f{
+    let start=vec4f(1.,2.,3.,1.);
+    let total=9u;let inv=1./9.;let here=true;
+    var prev:Probe;
+    var counted=0.;var alone=0.;
+    for(var i=0u;i<400u;i++){
+        var all=0u;
+        for(var j=0u;j<total;j++){
+            let r=probe_ray(j,total,fract(f32(i)*.7548777),fract(f32(i)*.5698403)*TAU);
+            all+=select(0u,1u,r.y>slope);
+        }
+        let fresh=4./(min(f32(i),40.)+4.);
+",
+        &part(trace, "    let enclosed=mix(", "    // The balance is").replace("all.enclosed", "all"),
+        "        prev.pos=probe_pack_pos(start.xyz,select(1.,0.,buried),enclosed,i,0.);
+        if i>=20u{counted+=probe_valid(prev);alone+=select(1.,0.,f32(all)*inv>BURIED);}
+    }
+    return vec2f(counted,alone);
+}
+@compute @workgroup_size(1) fn main(){
+    let below=updates(.35);let above=updates(.8);
+    out[0]=below.x;out[1]=below.y;out[2]=above.x;
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 3);
+    assert_eq!(out[0], 0., "a buried probe counts in some updates");
+    assert!(out[1] > 0., "the rays of one update always told, so this tests nothing");
+    assert_eq!(out[2], 380., "a probe in the open counts as buried");
+}
+
+#[test]
 fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
     let Some((d, q)) = crate::test_card::device() else { return };
     let trace = include_str!("../shaders/probes.wgsl");
@@ -293,6 +338,9 @@ fn oe_leaf_extent(n:OESceneNode)->vec3f{return vec3f(1.);}
 // The ground is at zero, and past x = 50 it has a hole.
 fn floor_at(p:vec2f)->f32{return 0.;}
 fn floor_open(p:vec2f)->bool{return p.x>50.;}
+struct Seen{d:f32}
+// Another box stands at x from 82 to 84.
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Seen{return Seen(select(ground,.001,abs(o.x-83.)<1.));}
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
 ",
         part(trace, "fn box_model(", "fn box_albedo("),
@@ -312,10 +360,12 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
     put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),3.9);     // a pillar
     put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // which a wide probe sees past
     put(6u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // and so does one in a smaller crate
+    put(7u,vec3f(79.,-9.,-9.),vec3f(82.,20.,9.),vec3f(81.5,6.,0.),20.); // the way out leads into the next box
+    put(8u,vec3f(84.,-9.,-9.),vec3f(87.,20.,9.),vec3f(86.5,6.,0.),20.); // and here into the open
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 28);
+    let out = run(&d, &q, source, &[], 36);
     let near = |k: usize, want: [f32; 4]| {
         assert!(out[4 * k..4 * k + 4].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{k}: {:?}, not {want:?}", &out[4 * k..4 * k + 4]);
     };
@@ -326,6 +376,8 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
     near(4, [1.041, 1.4, 0., 1.]);
     near(5, [0.6, 1.4, 0., 1.]);
     near(6, [0., 0.191, 0., 1.]);
+    assert_eq!(out[31], 0., "a probe that ends in another box counts");
+    near(8, [87.041, 6., 0., 1.]);
 }
 
 /// Rays of a probe pass what is small and stands free. They never pass a part

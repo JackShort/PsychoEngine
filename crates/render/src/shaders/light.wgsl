@@ -8,7 +8,7 @@
 @group(0) @binding(39) var sun_pair:texture_depth_2d_array;
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
-   // bit 0 = valid, bits 1..10 = ray count, bits 11..19 = the frame it was
+   // bit 0 = valid, bits 1..10 = probe_enclosed, bits 11..19 = the frame it was
    // traced in, bits 20..31 = its balance (see probe_balance).
    // Remaining 48 bytes pack 12 SH irradiance + 12 visibility floats as FP16
    // so every probe fits in one 64-byte GPU cache line (2x lower bandwidth).
@@ -22,6 +22,8 @@ fn probe_pos(p:Probe)->vec3f{
    return vec3f(bitcast<f32>(p.pos.x),bitcast<f32>(p.pos.y),bitcast<f32>(p.pos.z));
 }
 fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
+// The share of its rays that met something solid from within: see BURIED.
+fn probe_enclosed(p:Probe)->f32{return f32((p.pos.w>>1u)&1023u)*(1./1023.);}
 // How much more of a probe's light comes from above and below than from the
 // horizon: its mean times (3y*y-1)/2, over its mean. From -.5 to 1, and 0 where
 // it comes from everywhere alike.
@@ -36,8 +38,8 @@ fn balance_share(n:vec3f)->f32{return 1.875*n.y*n.y-.625*dot(n,n);}
 // up. Sideways that overshoots beside a lamp or a bright opening, and a little
 // less gave the smaller error in rooms.
 const PROBE_SLOPE=vec2f(1.83,2.);
-fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,frame:u32,balance:f32)->vec4u{
-   let packed=select(0u,1u,valid>.5)|(min(rays,1023u)<<1u)|((frame&511u)<<11u)
+fn probe_pack_pos(pos:vec3f,valid:f32,enclosed:f32,frame:u32,balance:f32)->vec4u{
+   let packed=select(0u,1u,valid>.5)|(u32(round(sat(enclosed)*1023.))<<1u)|((frame&511u)<<11u)
       |(bitcast<u32>(i32(round(clamp(balance,-.5,1.)*2047.)))<<20u);
    return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
 }
