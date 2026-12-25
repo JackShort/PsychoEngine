@@ -260,7 +260,7 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 | --- | --- | --- |
 | `speed` | 1 | 0.05 to 8. Sounds play faster or slower only by their own `pitch`. |
 | `blendIn`, `blendOut` | 0 | Ticks, up to 600, in which the picture goes from the game's camera to the sequence and back. 0 is a cut. |
-| `holdInput` | false | Scripts and plugins see no controls of any player. Interface events still arrive. A key still held at the end counts as pressed only when it is pressed again. |
+| `holdInput` | false | Scripts and plugins see no controls of any player. Interface events still arrive. A key still held at the end counts as pressed only when it is pressed again. So does the control that skips: its press is for the cutscene alone, and the player who skips with the jump button doesn't jump. |
 | `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
 | `skipBy` | `"one"` | How many players must press the control named in `skip`: `"one"`, `"majority"` for more than half, or `"all"`. See [skipping by vote](#skipping-by-vote). |
 | `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stopSequence` calls it off. |

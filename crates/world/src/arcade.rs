@@ -1902,7 +1902,7 @@ impl State{
         // script or validation error the publicly observable state stays put.
         let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
         let tick=self.tick+1;
-        let held=game.controls.clone();
+        let mut held=game.controls.clone();
         let prev_xr=game.xr;
         game.subtick.clear();
         let mut step=Step::default();
@@ -1947,11 +1947,14 @@ impl State{
         }
         let mut due=game.advance_cutscene(stage,tick,cutscene::Before{flat:&held,seats:held_seats,xr:prev_xr.as_ref(),voters},&mut step)?;
         let players=due.holds.then(||game.hold_input());
+        if let Some(key)=&due.spent{game.spend(key,&mut held)}
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
         temp.mark(crate::sdk::Cut::Perception);
         let (mut view,rows,receiving)=game.frame_parts(stage,tick,self.seed,&held,prev_xr.as_ref())?;
         view["seat"]=json!(self.player);
+        // A headset's buttons are not among the controls.
+        if let Some(key)=&due.spent && let Some(pressed)=view["pressed"].as_object_mut(){pressed.remove(key);}
         let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
           .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
         if !messages.is_empty(){

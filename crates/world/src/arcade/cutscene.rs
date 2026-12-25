@@ -209,6 +209,8 @@ pub(crate) fn check_sequence(stage:&Stage,order:&Value)->Result<()>{
 pub(super) struct Due{
     /// Scripts see no controls in this tick.
     pub holds:bool,
+    /// The control that ended a sequence which held the input back. Its press was for that.
+    pub spent:Option<String>,
     pub triggers:Vec<crate::params::FiredTrigger>,
     /// For the scripts, in order.
     pub events:Vec<Value>,
@@ -301,6 +303,7 @@ impl Arcade{
             p.hear(before.voters.take());
             if let Skip::Control(key)=&p.options.skip{
                 let pressed=self.pressed_by(key,&before);
+                due.spent=(p.options.hold_input&&!pressed.is_empty()).then(||key.clone());
                 skip|=if p.options.skip_by.one(){!pressed.is_empty()}else{p.count(pressed)};
             }
         }
@@ -341,6 +344,7 @@ impl Arcade{
             }
             if !skip{self.sequence_sounds(stage,program,after,to,&mut due)}
             due.holds=p.options.hold_input&&!ends;
+            if !skip{due.spent=None}
             if ends{
                 let ticks=if skip{0}else{p.options.blend_out};
                 note(&mut due,step,tick,"end",json!({"name":name,"frame":program.sequence.end_frame(),"skipped":skip}));
@@ -394,6 +398,13 @@ impl Arcade{
         let seats=self.seat_controls.keys().map(|k|(*k,BTreeMap::new())).collect();
         self.subtick.clear();
         Held{flat:std::mem::take(&mut self.controls),seats:std::mem::replace(&mut self.seat_controls,seats)}
+    }
+    /// Let the control that skipped a sequence be one that was down before, for scripts.
+    /// `before` has the controls of the last tick.
+    pub(super) fn spend(&mut self,key:&str,before:&mut BTreeMap<String,i16>){
+        let own=|name:&String|crate::controls::seat_of(key,name).is_some();
+        before.extend(self.controls.iter().filter(|(name,v)|**v!=0&&own(name)).map(|(name,v)|(name.clone(),*v)));
+        self.subtick.retain(|name,_|!own(name));
     }
     pub(super) fn return_input(&mut self,held:Held){(self.controls,self.seat_controls)=(held.flat,held.seats)}
     /// `None` if scripts see the controls. Otherwise whether they saw them in the tick before.

@@ -182,12 +182,15 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     assert!(play(&r).views.iter().all(|v|!v.cut));
 }
 #[test]fn held_input_comes_back_without_a_press(){
-    let see="s.keys=s.keys||[];s.keys.push([f.input.right||0,f.pressed.right?1:0,f.released.right?1:0]);";
+    let see="s.keys=s.keys||[];s.keys.push([f.input.right||0,f.pressed.right?1:0,f.released.right?1:0]);\
+        s.menu=s.menu||[];if(f.input.menu||f.pressed.menu||f.released.menu)s.menu.push([f.tick,f.input.menu||0,f.pressed.menu?1:0]);";
     let mut r=run(&format!("{see}if(f.tick===3)out.sequence={{play:'intro',holdInput:true,skip:'menu'}}"));
     press(&mut r,2,json!({"right":1}));
     press(&mut r,10,json!({"right":0}));
     press(&mut r,12,json!({"right":0.5}));
     press(&mut r,20,json!({"right":0.5,"menu":1}));
+    press(&mut r,22,json!({"right":0.5}));
+    press(&mut r,23,json!({"right":0.5,"menu":1}));
     press(&mut r,25,json!({"right":0}));
     press(&mut r,26,json!({"right":1}));
     r.advance(12).unwrap();
@@ -199,6 +202,8 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     // The skip gives the control back that is still down.
     assert_eq!(keys[19..26],[[0.5,0.,0.],[0.5,0.,0.],[0.5,0.,0.],[0.5,0.,0.],[0.5,0.,0.],[0.,0.,1.],[1.,1.,0.]]);
     assert!(log(&r).contains(&"20:skip".into()));
+    // Its own press was for the sequence. The game sees the control down, and the next press.
+    assert_eq!(play(&r).state["menu"],json!([[20,1,0],[21,1,0],[22,0,0],[23,1,1],[24,1,0],[25,0,0]]));
 }
 #[test]fn the_sequence_owns_what_it_sets(){
     let set="out.params={glow:0.9,heat:0.1};out.actors={mover:{translation:[9,9,9],tint:[1,0,0]},lamp:{opacity:1}};out.weather={fog:0,rain:1};";
