@@ -244,7 +244,11 @@ impl PlayerInput {
             levels.set("lookX", self.aim.level[0]);
             levels.set("lookY", self.aim.level[1]);
         }
-        let values = if now.menu || !now.focused { Map::new() } else { self.queue.sample(levels, self.order) };
+        let mut values = if now.menu || !now.focused { Map::new() } else { self.queue.sample(levels, self.order) };
+        if self.hub.seats() > 1 && now.playing && !now.menu && now.focused {
+            // A vote on skipping a sequence counts them. The run records them only for that.
+            values.insert(world::network_view::VOTERS.into(), self.hub.taken_seats().into());
+        }
         let mut pulse = self.menu.offer().filter(|_| now.playing).cloned();
         if now.playing && !now.menu && now.focused {
             let subtick = self.queue.sample_subtick();
@@ -310,12 +314,13 @@ mod tests {
     struct Rig {
         input: PlayerInput,
         keys: Vec<&'static str>,
+        voters: Value,
     }
     fn rig(order: Order, players: Value) -> Rig {
         let mut input = PlayerInput::new(order);
         input.bind(&json!({"bindings":[{"id":"fire","sign":1,"ref":"fire+","keys":["Space"],"button":0,"mouse":0,"action":true},{"id":"crouch","sign":1,"ref":"crouch+","keys":["KeyC"],"button":3,"action":true}],
             "move":true,"look":true,"moveDeadzone":0.2,"lookDeadzone":0.2,"trigger":0.45,"sensitivity":1,"players":players}));
-        Rig { input, keys: vec![] }
+        Rig { input, keys: vec![], voters: Value::Null }
     }
     fn pad(index: usize, held: bool, x: f64) -> Pad {
         let mut buttons = vec![0.; 16];
@@ -338,7 +343,8 @@ mod tests {
         }
         fn moment(&mut self, pads: &[Pad], now: Moment) -> Value {
             self.keys.extend(self.input.poll(pads, now.menu));
-            let values = self.input.sample(now).values;
+            let mut values = self.input.sample(now).values;
+            self.voters = values.remove("voters").unwrap_or_default();
             self.input.commit();
             Value::Object(values)
         }
@@ -482,7 +488,7 @@ mod tests {
         let mut r = rig(Order::Arrival, json!(["", "P2", "P3"]));
         // Nothing joins while idle, and a press made during connection is ignored.
         assert_eq!(r.poll(&[idle(0), held(1)]), json!({}));
-        assert_eq!(r.seats(), json!({"pad-0":null,"pad-1":null}));
+        assert_eq!((r.seats(), &r.voters), (json!({"pad-0":null,"pad-1":null}), &json!([0])));
         r.poll(&[held(0), idle(1)]);
         assert_eq!(r.seats(), json!({"pad-0":1,"pad-1":null}));
         // The joining press itself is not an action.
@@ -491,6 +497,7 @@ mod tests {
         r.poll(&[idle(0), idle(1)]);
         assert_eq!(r.seats(), json!({"pad-0":1,"pad-1":2}));
         assert_eq!(r.poll(&[pad(0, true, 1.), pad(1, false, -1.)]), json!({"moveXP2":1.,"moveXP3":-1.,"fireP2":1.}));
+        assert_eq!(r.voters, json!([0, 1, 2]));
         // The third controller shares the keyboard's seat. A fourth has none.
         r.poll(&[idle(0), idle(1), idle(2), idle(3)]);
         r.poll(&[idle(0), idle(1), held(2), idle(3)]);
@@ -501,6 +508,7 @@ mod tests {
         // Unplug seat 2's controller. Its seat is held for it and its input clears.
         assert_eq!(r.poll(&[held(0), idle(2), idle(3)]), json!({"fireP2":1.}));
         assert_eq!(r.input.hub.inspect()["reserved"], json!({"2":"pad-1"}));
+        assert_eq!(r.voters, json!([0, 1]));
         // It returns on another index and resumes without pressing to join.
         let back = |held| named("pad-1", pad(4, held, 0.));
         r.poll(&[idle(0), back(false), idle(2), idle(3)]);
@@ -514,7 +522,7 @@ mod tests {
         let menu = Moment { menu: true, ..PLAY };
         r.moment(&[idle(0), idle(2), idle(3)], menu);
         assert_eq!(r.moment(&[held(0), idle(2), held(3)], menu), json!({}));
-        assert_eq!(r.keys, ["Accept", "Accept"]);
+        assert_eq!((&r.keys[..], &r.voters), (&["Accept", "Accept"][..], &Value::Null));
         // A pause forgets held buttons, never the seats.
         r.input.reset();
         assert_eq!(r.seats(), json!({"pad-0":1,"pad-2":0,"pad-3":2}));

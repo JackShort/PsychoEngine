@@ -334,6 +334,7 @@ impl Run {
         next.cache = self.cache.clone();
         next.applied = self.applied;
         next.exchange = self.exchange.clone();
+        next.taken = self.taken.clone();
         next.paused_error = self.paused_error.clone();
         Ok(next)
     }

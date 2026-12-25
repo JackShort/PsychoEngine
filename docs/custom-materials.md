@@ -472,7 +472,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 | `"vec3"` | `[x, y, z]` | `vec3f` | 3 | Each component finite within `±1e6` and optional `min`/`max`. |
 | `"vec4"` | `[x, y, z, w]` | `vec4f` | 4 | Each component finite within `±1e6` and optional `min`/`max`. |
 | `"color"` | `"#RRGGBB"` or linear `[r, g, b]` | `vec3f` | 3 | `#RRGGBB` converts via gamma-2 linear; linear `[r, g, b]` allows HDR values in `[0, 64]`. |
-| `"surface"` | `""` or imported `"surface"` asset ID | `u32` | 1 | Pass to `oe_sample` or `oe_triplanar`. Empty `""` packs sentinel `248u` (samples as neutral white, roughness `0.5`, metallic `0.0`). |
+| `"surface"` | `""` or imported `"surface"` asset ID | `u32` | 1 | Pass to `oe_sample` or `oe_triplanar`. Empty `""` packs sentinel `2016u` (samples as neutral white, roughness `0.5`, metallic `0.0`). |
 
 ### Built-in `oe_*` standard library reference
 

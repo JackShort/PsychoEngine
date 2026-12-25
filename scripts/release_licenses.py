@@ -18,9 +18,12 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 WEB = "wasm32-unknown-unknown"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-# Our own fork, pinned by commit: address, and where the package is in it. Git names the contents
-# of a commit by their hash, so it stands in for the checksum that Cargo.lock has for others.
-FORKS = {"psychoscript": ("https://github.com/JackShort/psychoscript", "rust/crates/psychoscript")}
+# Packages from git, pinned by commit: address, and where the package is in it. Git names the
+# contents of a commit by their hash, so it stands in for the checksum that Cargo.lock has for others.
+PINNED = {
+    "psychoscript": ("https://github.com/JackShort/psychoscript", "rust/crates/psychoscript"),
+    "regress": ("https://github.com/ridiculousfish/regress", ""),
+}
 WORKSPACE_MANIFESTS = {
     "engine": "crates/engine/Cargo.toml",
     "pe": "crates/pe/Cargo.toml",
@@ -120,11 +123,11 @@ def locked(data):
     return records
 
 
-def fork_commit(name, source):
-    """The commit of a package from one of our forks, or None."""
-    if name not in FORKS:
+def pinned_commit(name, source):
+    """The commit of a package from git, or None."""
+    if name not in PINNED:
         return None
-    match = re.fullmatch(re.escape("git+" + FORKS[name][0]) + r"\?rev=([0-9a-f]{40})#([0-9a-f]{40})", source or "")
+    match = re.fullmatch(re.escape("git+" + PINNED[name][0]) + r"\?rev=([0-9a-f]{40})#([0-9a-f]{40})", source or "")
     return match[1] if match and match[1] == match[2] else None
 
 
@@ -170,7 +173,7 @@ def graph(root, env, target, lock):
                             and pkg.get("license") == "MIT",
                             "unreviewed local dependency")
                     continue
-                require(fork_commit(key[0], pkg["source"]) or
+                require(pinned_commit(key[0], pkg["source"]) or
                         pkg["source"] == REGISTRY and re.fullmatch(r"[0-9a-f]{64}", record.get("checksum", "")),
                         "unreviewed dependency source or missing package checksum")
                 uses = roles.setdefault(key, set())
@@ -256,29 +259,34 @@ def sources(pkg, checksum, *, full=False, archive_bytes=False):
     return files, sorted(notices)
 
 
-def fork_sources(pkg, commit):
-    """The same for a fork: the files of the pinned commit, and one hash of them all."""
+def pinned_sources(pkg, commit):
+    """The same for a package from git: the files of the pinned commit, and one hash of them all."""
     name = pkg["name"]
-    inside = FORKS[name][1]
+    inside = PINNED[name][1]
     folder = Path(pkg["manifest_path"]).parent
-    top = folder.parents[len(PurePosixPath(inside).parts) - 1]
-    # The license is at the top of the repository. The package only links to it.
-    proc = subprocess.run(["git", "-C", str(top), "archive", "--format=tar", commit, "LICENSE", inside],
-                          capture_output=True, timeout=90)
-    require(proc.returncode == 0, "missing pinned commit of " + name)
+    top = [folder, *folder.parents][len(PurePosixPath(inside).parts)]
+
+    def git(*args):
+        proc = subprocess.run(["git", "-C", str(top), *args], capture_output=True, timeout=90)
+        require(proc.returncode == 0, "missing pinned commit of " + name)
+        return proc.stdout
+
+    # The license is at the top of the repository. A package further inside only links to it.
+    legal = sorted(n for n in git("ls-tree", "--name-only", commit).decode().splitlines() if LEGAL.match(n))
+    archive = git("archive", "--format=tar", commit, *legal, inside or ".")
     files, state = {}, hashlib.sha256()
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r|") as stream:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r|") as stream:
         for info in stream:
             if not info.isfile():
                 continue
-            rel = info.name.removeprefix(inside + "/")
+            rel = info.name.removeprefix(inside + "/") if inside else info.name
             data = stream.extractfile(info).read()
             require((top / info.name).read_bytes() == data, "checked out source differs from the commit of " + name)
             state.update(f"{digest(data)}  {rel}\n".encode())
-            if rel in ("Cargo.toml", "LICENSE"):
+            if rel == "Cargo.toml" or rel in legal:
                 files[rel] = data
-    require({"Cargo.toml", "LICENSE"} <= set(files), "missing source manifest or license of " + name)
-    return files, ["LICENSE"], state.hexdigest()
+    require(legal and {"Cargo.toml", *legal} <= set(files), "missing source manifest or license of " + name)
+    return files, legal, state.hexdigest()
 
 
 class Collection:
@@ -322,11 +330,11 @@ class Collection:
         self.inputs[identity] = pkg
         prefix = "cargo/" + identity + "/"
         license_id = pkg.get("license")
-        commit = fork_commit(name, pkg.get("source"))
+        commit = pinned_commit(name, pkg.get("source"))
         source = f"https://static.crates.io/crates/{name}/{identity}.crate"
         if commit:
-            files, legal, checksum = fork_sources(pkg, commit)
-            source = f"{FORKS[name][0]}/tree/{commit}/{FORKS[name][1]}"
+            files, legal, checksum = pinned_sources(pkg, commit)
+            source = f"{PINNED[name][0]}/tree/{commit}/{PINNED[name][1]}".rstrip("/")
         else:
             files, legal = sources(pkg, checksum)
         item = {
@@ -347,7 +355,7 @@ class Collection:
                 pair = github[1].removesuffix(".git")
                 item["sourceTree"] = f"https://github.com/{pair}/tree/{sha}"
         if commit:
-            item.update(repository=FORKS[name][0], commit=commit, dirty=False, sourceTree=f"{FORKS[name][0]}/tree/{commit}")
+            item.update(repository=PINNED[name][0], commit=commit, dirty=False, sourceTree=f"{PINNED[name][0]}/tree/{commit}")
         for rel in legal:
             item["notices"].append(self.put(prefix + rel, files[rel]))
 

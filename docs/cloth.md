@@ -179,7 +179,7 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 `crates/art/src/cloth.rs` (`ClothTopology`, `ClothCollider`, `ClothParams`), `plugins/importers/src/model/strands.rs` (`extract_alembic_guides`, `guides_from_card_metadata`, `bind_card_vertices_to_guides`), and `plugins/cloth/src/xpbd/mod.rs` (`XpbdClothSim`, `HairStrandGroomSim`, `GpuXpbdRunner`) pair a CPU reference with the standalone WGSL compute kernel `plugins/cloth/shaders/sim_xpbd.wgsl`:
 
 - **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, bending constraints on the signed angle between neighbouring triangles (exact for flat cloth too, and a rest fold keeps its side), air forces on each triangle (drag along its normal, `dot(n, v_rel) * n`, and `lift` along its face), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
-- **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains, up to 64 per piece, taken from the strands that the importer grows on hair cards, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
+- **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains, up to 4,096 per piece, taken from the strands that the importer grows on hair cards, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
 
 #### Live renderer wiring (`PresentationSim`)
 

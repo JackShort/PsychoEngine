@@ -38,8 +38,8 @@ Apply [saves](../kits/saves/1.1.0.json) and then [the quest manifest](../kits/qu
 | Field | Meaning |
 | --- | --- |
 | `requires` | Quests that must be completed before this one can start. |
-| `stages` | 1 to 16 stages in order. A stage has an `id` and 1 to 8 objectives. |
-| `objectives[].target` | Count that finishes the objective, 1 to 100,000. Defaults to 1. |
+| `stages` | 1 to 256 stages in order. A stage has an `id` and 1 to 64 objectives. |
+| `objectives[].target` | Count that finishes the objective, 1 to 100,000,000. Defaults to 1. |
 | `objectives[].on` | Signal that advances the objective through `notify`. Without it only `progress` does. |
 | `objectives[].optional` | The stage can finish without it. |
 | `objectives[].fail` | Reaching the target fails the quest. The failure reason is the objective ID. |
@@ -47,7 +47,7 @@ Apply [saves](../kits/saves/1.1.0.json) and then [the quest manifest](../kits/qu
 | `repeatable` | The quest may start again after it completes or fails. |
 | `reward` | Any data. The kit returns it on completion and never interprets it. |
 
-A catalog has up to 64 quests. Objective IDs are unique within a quest. Each stage needs at least one objective that is neither optional nor a failure condition.
+A catalog has up to 4,096 quests. Objective IDs are unique within a quest. Each stage needs at least one objective that is neither optional nor a failure condition.
 
 `inspect(book)` returns `{ok,issues}` with a `code` and `path` per fault: `version`, `count`, `identifier`, `quest`, `limit`, `requires`, `cycle`, `stage`, `objective`, `target`, `signal` and `unwinnable`. `cycle` reports prerequisites that lead back to the quest itself.
 

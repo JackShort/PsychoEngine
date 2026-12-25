@@ -738,7 +738,27 @@ pub struct ParsedControls {
     /// Deterministic fixed-point sub-tick offsets in `0..=1000` (`[0.0, 1.0]`)
     /// keyed by action ID for discrete inputs raised within this tick.
     pub subtick: BTreeMap<String, u16>,
+    /// The seats taken by a person, see [`VOTERS`].
+    pub voters: Option<Vec<u8>>,
     pub version: u8,
+}
+
+/// An input record whose `voters` is a list names the seats that count in a vote on skipping a
+/// sequence. The host of a room or the player of a split screen adds it. A number is an axis.
+pub const VOTERS: &str = "voters";
+/// Whether a record names voters, which only the host of a room may.
+pub fn names_voters(input: &Value) -> bool {
+    input.get(VOTERS).is_some_and(Value::is_array)
+}
+fn parse_voters(v: Option<&Value>) -> Result<Option<Vec<u8>>> {
+    let Some(list) = v.and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let seat = |v: &Value| v.as_u64().filter(|&s| s < MAX_COMPACT_SEATS as u64).map(|s| s as u8);
+    let seats: Option<std::collections::BTreeSet<u8>> = list.iter().map(seat).collect();
+    let seats = seats.filter(|_| list.len() <= MAX_COMPACT_SEATS);
+    let seats = seats.ok_or("voters must be a list of seats")?;
+    Ok(Some(seats.into_iter().collect()))
 }
 
 fn parse_subtick_map(v: &Value) -> Result<BTreeMap<String, u16>> {
@@ -798,6 +818,10 @@ fn validate_reserved_fields(name: &str, v: &Value) -> Result<bool> {
     }
     if name == "subtick" {
         parse_subtick_map(v)?;
+        return Ok(true);
+    }
+    if name == VOTERS && v.is_array() {
+        parse_voters(Some(v))?;
         return Ok(true);
     }
     if name == crate::PROGRESS && v.is_object() {
@@ -883,6 +907,7 @@ pub fn parse_controls(input: &Value) -> Result<ParsedControls> {
             flat,
             by_seat,
             subtick,
+            voters: parse_voters(fields.get(VOTERS))?,
             version: INPUT_RECORD_V2,
         });
     }
@@ -913,6 +938,7 @@ pub fn parse_controls(input: &Value) -> Result<ParsedControls> {
         flat: axes,
         by_seat: BTreeMap::new(),
         subtick,
+        voters: parse_voters(fields.get(VOTERS))?,
         version: 1,
     })
 }

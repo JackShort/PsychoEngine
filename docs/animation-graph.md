@@ -44,12 +44,12 @@ return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
 
 | Graph field | Meaning |
 |---|---|
-| `parameters` | Up to 64 named inputs. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
+| `parameters` | Up to 512 named inputs. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
 | `entry` | The state a newly bound actor starts in. |
-| `states` | 1 to 64 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
-| `blends` | Up to 64 named [blend trees](#blend-trees) that states can play. |
+| `states` | 1 to 512 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
+| `blends` | Up to 512 named [blend trees](#blend-trees) that states can play. |
 | `events` | Extra [markers](#animation-events) by clip name, as arrays of `{name, time}` in clip seconds. |
-| `transitions` | Up to 256, in priority order. |
+| `transitions` | Up to 4,096, in priority order. |
 
 | Transition field | Meaning and default |
 |---|---|
@@ -134,8 +134,8 @@ A state can play a blend tree in place of a single clip. The tree weights its cl
 
 | Kind | Fields | Weights |
 |---|---|---|
-| `1d` | `parameter` and 1 to 12 `children` of `{clip, at}` in ascending order of `at`. | Linear between the two neighbouring children. A value outside the range plays the first or last child alone. |
-| `2d` | `parameters` as two names and 1 to 12 `children` of `{clip, at:[x,y]}` at distinct positions. | Gradient bands. A child's share falls off linearly toward every other child and its smallest share wins, then shares are normalized. A child plays alone at its own position. The result is continuous for any placement and uses no trigonometry. |
+| `1d` | `parameter` and 1 to 128 `children` of `{clip, at}` in ascending order of `at`. | Linear between the two neighbouring children. A value outside the range plays the first or last child alone. |
+| `2d` | `parameters` as two names and 1 to 128 `children` of `{clip, at:[x,y]}` at distinct positions. | Gradient bands. A child's share falls off linearly toward every other child and its smallest share wins, then shares are normalized. A child plays alone at its own position. The result is continuous for any placement and uses no trigonometry. |
 
 Put `at` in the units gameplay measures, such as metres per second, and send that measurement as the parameter. Weights always lie in 0 to 1 and sum to 1.
 
@@ -157,7 +157,7 @@ An event is a named marker on a clip. It fires into the simulation on the tick w
 }
 ```
 
-A graph event must name a clip that some state plays. A time past the end of the clip is rejected when the graph first binds to a model. Each clip takes up to 64 graph events.
+A graph event must name a clip that some state plays. A time past the end of the clip is rejected when the graph first binds to a model. Each clip takes up to 512 graph events.
 
 Gameplay receives events on the next tick in two forms. `f.actors.<id>.markers` lists the names, exactly as for a plain clip, and SDK modules that read `Animation` get the same list. `f.actors.<id>.animation.graph.events` adds one row per event:
 
@@ -185,7 +185,7 @@ Timing is exact and never duplicated.
 
 - Intervals are half open in playback direction. A marker on a tick boundary fires on the tick that reaches it, with `at` equal to 1, and not again on the next. A marker at 0.25 s on a clip that starts on tick 1 fires on tick 16.
 - A marker on the loop seam fires once per loop. A marker at time 0 also fires on entering the state.
-- A fast clip that passes a marker several times in one tick reports every pass, earliest first. One actor reports at most 64 events per tick.
+- A fast clip that passes a marker several times in one tick reports every pass, earliest first. One actor reports at most 512 events per tick.
 - A finished clip holds its last frame and does not repeat its end marker. A stopped clock fires nothing.
 
 Under blending the rule is that only clips the character is committed to can fire.
@@ -320,7 +320,7 @@ At the cut tick the simulation records the outgoing and incoming cut-boundary cl
 
 ## Multi-effector full-body IK (`animation.fbik`)
 
-`animation.fbik` runs a deterministic damped FABRIK/CCD full-body solver after two-bone `ik`, supporting up to 16 effectors and 64 bone angular limits with pelvis shift and twist so multi-limb goals (two-handed weapon/prop grips, planted feet, torso reach) stay cohesive without limb-to-torso popping.
+`animation.fbik` runs a deterministic damped FABRIK/CCD full-body solver after two-bone `ik`, supporting up to 128 effectors and 1,024 bone angular limits with pelvis shift and twist so multi-limb goals (two-handed weapon/prop grips, planted feet, torso reach) stay cohesive without limb-to-torso popping.
 
 ```json
 {
@@ -377,7 +377,7 @@ Corrective and combination rules evaluate deterministically after explicit `anim
 }
 ```
 
-Each rule (`<= 256` per rig/actor) combines `1..=8` inputs (`from`, `to`, `curve`: `linear`, `smooth`, `square`, `cube`) using `multiply`, `min`, `max` or `sum`, multiplies by `gain`, clamps to `[min, max]`, and drives up to 32 `morphs` (additive or override) and up to 32 arc-preserving `joints` (quaternion rotation deltas scaled along the true circular arc plus local translation/scale deltas). Pass `{"expressions":{"enabled":false}}` to clear runtime overrides.
+Each rule (`<= 4096` per rig/actor) combines `1..=32` inputs (`from`, `to`, `curve`: `linear`, `smooth`, `square`, `cube`) using `multiply`, `min`, `max` or `sum`, multiplies by `gain`, clamps to `[min, max]`, and drives up to 256 `morphs` (additive or override) and up to 256 arc-preserving `joints` (quaternion rotation deltas scaled along the true circular arc plus local translation/scale deltas). Pass `{"expressions":{"enabled":false}}` to clear runtime overrides.
 
 ## How a tick resolves
 
@@ -385,7 +385,7 @@ Each rule (`<= 256` per rig/actor) combines `1..=8` inputs (`from`, `to`, `curve
 2. Every playing state advances by `animation.rate × speed` ticks. Integral rates keep exact tick boundaries: a 1 second loop wraps on tick 60, and a 0.5 second jump ends on tick 30.
 3. Fades advance by one tick and finished sources leave the blend.
 4. A pending `enter` applies. Otherwise the first qualifying transition is taken. The old state becomes a fading source and the destination starts at its offset with no weight until the next tick.
-5. Weights follow the order of entry. Each newer state covers the running mix of all older ones by the progress of its own fade. Up to four sources can fade at once. A fifth interruption drops the oldest. At most 16 samples reach the evaluator, and the smallest shares are dropped first.
+5. Weights follow the order of entry. Each newer state covers the running mix of all older ones by the progress of its own fade. Up to 16 sources can fade at once. A further interruption drops the oldest. At most 128 samples reach the evaluator, and the smallest shares are dropped first.
 
 The evaluator folds samples in order, each by its share of the running total. That is a weighted mean for translation and scale, and a sequence of shortest-arc interpolations for rotation. Between two ticks the renderer moves each clock back by the unused part of `step` and each weight toward its previous value, so a wrapped loop and a starting fade stay smooth at any display rate.
 

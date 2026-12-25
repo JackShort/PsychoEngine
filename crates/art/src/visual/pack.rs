@@ -405,6 +405,24 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_claims_more_vertices_than_it_holds_is_refused() {
+        let mut page = Stream { vertices: cloud(300), indices: (0..300).collect(), ..Default::default() };
+        page.pack_page();
+        let mut bytes = vec![];
+        page.write(&mut bytes);
+        assert_eq!(Stream::read(&bytes).unwrap().vertices.len(), page.vertices.len());
+        let change = |word: usize, to: u32| {
+            let mut bytes = bytes.clone();
+            bytes[4 * word..][..4].copy_from_slice(&to.to_le_bytes());
+            Stream::read(&bytes).err().unwrap()
+        };
+        // Room for so many would end the program. The groups that are there are counted first.
+        assert_eq!(change(1, super::super::ADDRESS_LIMIT as u32), "incomplete vertex groups");
+        assert_eq!(change(1, page.vertices.len() as u32 + 1), "incomplete vertex groups");
+        // The blocks have to be there as well.
+        assert_eq!(change(4, MOST_BLOCKS as u32), "truncated model stream");
+    }
+    #[test]
     fn a_vertex_comes_back_as_it_went_in() {
         let all = cloud(2_500);
         let words = vertices(&all);

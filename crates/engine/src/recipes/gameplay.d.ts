@@ -483,15 +483,17 @@ interface StoredProgress { format:number, serial:number, sections:ProgressSectio
 /** The sequence that plays, at the start of this tick. */
 interface SequenceState {
   name:string, shot:string, frame:number, frames:number, seconds:number, duration:number, speed:number,
-  canSkip:boolean, holdsInput:boolean
+  canSkip:boolean, holdsInput:boolean,
+  /** With `skipBy` "majority" or "all": the seats that want to skip, how many seats have a player, and how many votes it takes. */
+  skipVotes?:{seats:number[], of:number, needed:number}
 }
 /** `skipped` marks what the player didn't get to see. A stop gives no end. */
 interface SequenceEvent {
   type:"start"|"marker"|"skip"|"stop"|"end", name:string, frame:number, label?:string, skipped?:boolean
 }
-/** Blends and `prepare` count in ticks, up to 600. `skip` is true for the command alone, or the control that skips as well. */
+/** Blends and `prepare` count in ticks, up to 600. `skip` is true for the command alone, or the control that skips as well. `skipBy` says how many players must press that control. */
 interface SequenceOptions {
-  speed?:number, blendIn?:number, blendOut?:number, holdInput?:boolean, skip?:boolean|string, prepare?:number
+  speed?:number, blendIn?:number, blendOut?:number, holdInput?:boolean, skip?:boolean|string, skipBy?:"one"|"majority"|"all", prepare?:number
 }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[], progress?:StoredProgress,

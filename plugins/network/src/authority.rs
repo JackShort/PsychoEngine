@@ -121,6 +121,10 @@ impl Proposal {
             !world::hands_progress(&p.input),
             "a room takes no progress from its players"
         );
+        ensure!(
+            !world::network_view::names_voters(&p.input),
+            "only the room says which seats vote"
+        );
         for key in p.input.as_object().unwrap().keys() {
             ensure!(
                 seat.axes.contains(key) || (seat.ui && key == "uiEvents"),
@@ -252,7 +256,7 @@ impl Authority {
             });
         }
     }
-    pub fn advance(&mut self, cfg: &Config, _active: &[u8], trace: &mut Trace) -> Result<()> {
+    pub fn advance(&mut self, cfg: &Config, present: &[u8], trace: &mut Trace) -> Result<()> {
         let tick = self.run.state.tick + 1;
         let mut due = self.scheduled.remove(&tick).unwrap_or_default();
         due.sort_by_key(|d| (d.proposal.seat, d.proposal.sequence));
@@ -281,7 +285,11 @@ impl Authority {
             }
             proposals.push(p);
         }
-        let commands = compose(cfg, &self.run.state, &proposals)?;
+        let mut commands = compose(cfg, &self.run.state, &proposals)?;
+        if let Some(key) = self.run.voting() {
+            // Part of the commit, so every peer counts the same seats.
+            commands.extend(self.run.name_voters(&voters(cfg, present, key)));
+        }
         let start = self.run.events.len();
         let receipts = self.run.receipts.len();
         for c in &commands {
@@ -312,6 +320,17 @@ impl Authority {
         });
         Ok(())
     }
+}
+/// The seats that can vote with the control `key`, as the simulation numbers them. With compact
+/// records that is the seat of the room, else the one that the name of the axis stands for.
+fn voters(cfg: &Config, present: &[u8], key: &str) -> Vec<u8> {
+    let mut seats = BTreeSet::new();
+    for &seat in present {
+        let axes = &cfg.seats[usize::from(seat)].axes;
+        let votes = axes.iter().filter_map(|axis| world::controls::seat_of(key, axis));
+        seats.extend(votes.map(|named| if cfg.compact_inputs { seat } else { named }));
+    }
+    seats.into_iter().collect()
 }
 pub(super) fn event_ids(events: &[world::Event]) -> Vec<String> {
     events

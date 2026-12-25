@@ -178,7 +178,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [network.md](network.md) | Authoritative fixed-step multiplayer (lockstep rollback and server-projected relevancy, up to 64 seats, lag compensation, browser/native rooms). |
+| [network.md](network.md) | Authoritative fixed-step multiplayer (lockstep rollback and server-projected relevancy, up to 254 seats, lag compensation, browser/native rooms). |
 | [network-rooms.md](network-rooms.md) | Large room scaling, standby host migration, WebTransport UDP datagrams, join-code lobbies, and dedicated `pe host` servers. |
 | [network-mesh.md](network-mesh.md) | Multi-server spatial authority sharding and seamless cross-node entity handoff for large multiplayer worlds. |
 | [network-services.md](network-services.md) | Optional private local identities, lobbies, leaderboards, release channels, and conflict-checked saves (`network.services`). |

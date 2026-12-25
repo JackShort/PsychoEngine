@@ -286,6 +286,10 @@ impl PadHub {
     pub fn seats(&self) -> usize {
         self.suffixes.len()
     }
+    /// The seats somebody plays at: the keyboard's, and each that a controller has joined.
+    pub fn taken_seats(&self) -> Vec<usize> {
+        (0..self.seats()).filter(|seat| *seat == 0 || self.taken(*seat)).collect()
+    }
     pub fn connected(&self) -> bool {
         !self.slots.is_empty()
     }

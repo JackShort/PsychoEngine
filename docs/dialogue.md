@@ -42,14 +42,14 @@ Apply [saves](../kits/saves/1.1.0.json), [inventory](../kits/inventory/1.0.0.jso
 | --- | --- |
 | `flags`, `counters` | Every flag and counter with its starting value. Conditions and effects may name only these. |
 | `locales` | Text per locale. Every key a node or choice uses must exist in every locale. |
-| `entry` | A node ID, or up to 8 `{node,when}` options. The first option whose condition holds opens the conversation. |
+| `entry` | A node ID, or up to 64 `{node,when}` options. The first option whose condition holds opens the conversation. |
 | `nodes[].text`, `speaker` | Locale key of the line, and an optional speaker ID. A locale entry under the speaker ID is its display name. |
 | `nodes[].effects` | Effects applied each time the conversation arrives at the node. |
-| `nodes[].choices` | 1 to 8 choices. Each has an `id`, a `label` key and optional `when`, `effects`, `next` and `hide`. A choice without `next` ends the conversation. |
+| `nodes[].choices` | 1 to 64 choices. Each has an `id`, a `label` key and optional `when`, `effects`, `next` and `hide`. A choice without `next` ends the conversation. |
 | `nodes[].next`, `label` | A node without `choices` offers one choice with the ID `continue`. It leads to `next`, or ends the conversation. `label` is its locale key. |
 | `hide` | Leave the choice out of `view` while its condition fails. Without it the choice is listed as disabled. |
 
-A catalog has up to 32 dialogues of up to 64 nodes and up to 16 locales.
+A catalog has up to 4,096 dialogues of up to 4,096 nodes and up to 128 locales.
 
 ### Conditions
 
@@ -57,7 +57,7 @@ A condition is an object with one field.
 
 | Condition | True when |
 | --- | --- |
-| `{all:[...]}`, `{any:[...]}`, `{not:c}` | Up to 8 members, nested up to 4 deep. |
+| `{all:[...]}`, `{any:[...]}`, `{not:c}` | Up to 64 members, nested up to 16 deep. |
 | `{flag:{id,is}}` | The flag equals `is`, which defaults to true. |
 | `{counter:{id,min,max}}` | The counter is within the bounds given. |
 | `{visited:{node,dialogue,min}}` | The node has been reached at least `min` times, by default once, in this dialogue or the one named. |
@@ -81,7 +81,7 @@ A condition is an object with one field.
 | `{progress:{quest,objective,amount}}` | Advances one objective. |
 | `{notify:{signal,amount}}` | Reports a signal to every active quest. |
 
-A node or choice takes up to 8 effects. They run in order against copies of the flags, counters, inventory and quests. If any effect is refused, nothing changes and the reply carries that effect's reason, such as `insufficient`, `capacity` or `locked`. A choice also applies the arrival effects of the node it leads to, so a choice is refused when its destination cannot be entered.
+A node or choice takes up to 64 effects. They run in order against copies of the flags, counters, inventory and quests. If any effect is refused, nothing changes and the reply carries that effect's reason, such as `insufficient`, `capacity` or `locked`. A choice also applies the arrival effects of the node it leads to, so a choice is refused when its destination cannot be entered.
 
 ### Checking a catalog
 

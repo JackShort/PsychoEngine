@@ -254,7 +254,7 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 | `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name or a wrong option fails the tick. |
 | `c.skipSequence()` | Ends the sequence as if it had been watched. Does nothing if it may not be skipped. |
 | `c.stopSequence()` | Stops it where it is. Always works. |
-| `c.sequence()` | What plays at this tick, or `null`: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. |
+| `c.sequence()` | What plays at this tick, or `null`: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. With a [vote](#skipping-by-vote) also `skipVotes`. |
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -262,6 +262,7 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 | `blendIn`, `blendOut` | 0 | Ticks, up to 600, in which the picture goes from the game's camera to the sequence and back. 0 is a cut. |
 | `holdInput` | false | Scripts and plugins see no controls of any player. Interface events still arrive. A key still held at the end counts as pressed only when it is pressed again. |
 | `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
+| `skipBy` | `"one"` | How many players must press the control named in `skip`: `"one"`, `"majority"` for more than half, or `"all"`. See [skipping by vote](#skipping-by-vote). |
 | `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stopSequence` calls it off. |
 
 A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given, also if one behavior asks for `playSequence` and another for `stopSequence`. The world script comes first. Behaviors follow by `priority`, then by the name of the behavior and the id of the actor. An order that can't be carried out fails the tick, also if a later one would have replaced it.
@@ -295,6 +296,37 @@ Two things differ. The ticks do, so whatever else runs in the game has had less 
 
 `stop` writes and fires nothing more. The actors stay where they are.
 
+## Skipping by vote
+
+With several players, one who has seen the cutscene can take it away from the rest. `skipBy` prevents that:
+
+```js
+c.playSequence("intro", {holdInput: true, skip: "skip", skipBy: "all"})
+```
+
+A press of the control is a vote. It stays until the cutscene is over, so nobody has to hold the button, and it can't be taken back. As soon as there are enough, the cutscene is skipped as always, with one `skip` event. There is no time limit, because the cutscene itself ends the vote.
+
+`c.sequence().skipVotes` has what the players should see. It is only there with `"majority"` or `"all"`.
+
+| Field | Meaning |
+| --- | --- |
+| `seats` | The numbers of the seats that want to skip, from 0. |
+| `of` | How many seats count. |
+| `needed` | How many votes it takes. |
+
+```js
+const vote = f.sequence()?.skipVotes
+out.ui = {message: vote?.seats.length ? vote.seats.length + " of " + vote.of + " want to skip" : ""}
+```
+
+- **Who counts in a room.** Every seat whose player is connected and that owns the control. A seat without a player, such as one that a script plays, never counts. When a player leaves, their vote goes with them and the rest is counted again in the same tick, so nobody waits for somebody who is gone. A player who joins or comes back counts from then on, and has to press.
+- **Who counts on a split screen.** The player at the keyboard, and each other seat with a controller that has joined and is connected.
+- **Alone** one press is enough with every value of `skipBy`.
+- **A new vote.** The votes go when the sequence ends, stops or starts again, and when the level changes.
+- **Scripts** can still call `skipSequence`, which asks nobody. Votes need the name of a control in `skip`. `skipBy` with `skip: true` is an error.
+- **Recordings.** Who is there is part of the input: a record `{"voters": [0, 1]}` in the tick in which the vote starts, and in each in which somebody comes or goes. The room or the player writes it. A test or a tool that plays without them can give it the same way, from the tick that shows the first frame. Otherwise only seat 0 counts.
+- **A [mesh](network-mesh.md)** of servers doesn't say who is there yet, so only seat 0 counts. Use `skipBy: "one"`, or count interface events in the script.
+
 ## Who has the say
 
 - **Camera.** The sequence's picture replaces the game's. The script goes on setting its own camera underneath, and the picture returns to that. Split screen shows one picture while a sequence plays, without a blend.
@@ -305,7 +337,7 @@ Two things differ. The ticks do, so whatever else runs in the game has had less 
 - **Cuts.** A cut between two shots is marked as such. No picture lies between the two, and both players start their smoothing over time and motion blur anew. Actors that the new shot sets jump there as well.
 - **Levels.** A sequence goes on in the next level. An actor that the level doesn't have is passed over. Without the camera of a shot, or the thing that it follows, the game's camera shows. Places count from where the level opened, like those of scene cameras.
 - **Streamed worlds.** While a sequence plays, the world is also loaded where the picture is, and around the next shot from 180 ticks before its cut. The distant ground and [distant models](streaming.md#distant-models) of that shot are fetched and made ready in the same time, after those of the picture. For a first shot that is far away use `prepare`. The place of the player stays loaded in the same way, for the end of the sequence or a skip, so raise `stream.budget.maxLive` if both don't fit.
-- **Several players.** One sequence plays for all. On a split screen every player can skip. In a [room](network.md) every seat that owns the control named in `skip` can, so give it to one seat if only the host should. For a vote, set `skip: true`, count the votes in the script and call `skipSequence`. Votes from controls need `holdInput: false`. Because the sequence is part of the state, a corrected prediction corrects it too. Events and sounds reach a player once, when the host has confirmed them.
+- **Several players.** One sequence plays for all. On a split screen every player can skip. In a [room](network.md) every seat that owns the control named in `skip` can, so give it to one seat if only the host should, or let the players [vote](#skipping-by-vote). Because the sequence is part of the state, a corrected prediction corrects it too. Events and sounds reach a player once, when the host has confirmed them.
 - **A sequence of the page.** If the page that hosts the player loads a sequence, that one has the picture. The game's sequence stays in the state, moves only when the game's ticks do, and shows again after `clear`.
 - **Films.** A shot with `camera: "game"` in an offline film shows the cutscene as the player saw it.
 

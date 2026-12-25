@@ -287,7 +287,7 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
 }
 #[test]fn a_sequence_goes_on_in_the_next_level(){
     for carry in [false,true]{
-        let mut p=project(&script("if(f.tick===3)out.sequence={play:'trip',blendOut:3};if(f.tick===10)out.level={to:'hall',leadTicks:1,carry:{state:['log','keep'],camera:CARRY}}")
+        let mut p=project(&script("if(f.tick===3)out.sequence={play:'trip',blendOut:3,skip:'jump',skipBy:'all'};if(f.tick===10)out.level={to:'hall',leadTicks:1,carry:{state:['log','keep'],camera:CARRY}}")
             .replace("CARRY",if carry{"true"}else{"false"}).replace("s.log=","s.keep=1;s.log="));
         let game=p.game.play.as_mut().unwrap();
         game.state=json!({"log":[],"keep":0,"seen":null});
@@ -303,10 +303,15 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         p.scene.entities.push(serde_json::from_value(json!({"id":"alt","name":"Inside","tags":["inside"],
             "components":{"Transform":{"translation":[0,7,10]},"Camera":{"target":[0,2,0],"fov":62}}})).unwrap());
         let mut r=start(&p);
+        press(&mut r,4,json!({"voters":[0,1]}));
+        press(&mut r,6,json!({"jump":1}));
         r.advance(9).unwrap();
         assert_eq!(play(&r).camera.eye,[0.,20.,1.]);
+        assert_eq!(votes(&r)["seats"],json!([0]));
         while r.active_level().unwrap().id=="yard"{r.step().unwrap();}
         assert!(r.state.tick<20);
+        // Who is there stays, what they wanted doesn't.
+        assert_eq!(votes(&r),json!({"seats":[],"of":2,"needed":2}));
         let own=if carry{[0.,4.,7.]}else{[0.,7.,10.]};
         assert_eq!((play(&r).camera.eye,play(&r).camera.cut),(own,true),"the hall has no such camera");
         while r.state.tick<24{r.step().unwrap();}
@@ -370,11 +375,174 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     assert!(play(&r).cutscene.is_none());
 }
 #[test]fn every_player_of_a_split_screen_can_skip(){
-    for name in ["jump","jumpP2","jumpP4","jumpP5"]{
+    for name in ["jump","jumpP2","jumpP16","jumpP17"]{
         let mut r=run("if(f.tick===1)out.sequence={play:'intro',holdInput:true,skip:'jump'}");
         press(&mut r,10,json!({name:1}));
         r.advance(12).unwrap();
-        assert_eq!(play(&r).cutscene.is_none(),name!="jumpP5","{name}");
+        assert_eq!(play(&r).cutscene.is_none(),name!="jumpP17","{name}");
+    }
+}
+/// The intro from tick 2 on, which the seats skip with `jump`.
+fn ballot(by:&str,more:&str)->Run{run(&format!("if(f.tick===1)out.sequence={{play:'intro',holdInput:true,skip:'jump',skipBy:'{by}'}};{more}"))}
+fn votes(r:&Run)->Value{
+    play(r).sequence_view(r.nav.stage.as_ref().unwrap(),r.state.tick).map_or(Value::Null,|v|v["skipVotes"].clone())
+}
+fn skips(r:&Run)->Vec<String>{log(r).into_iter().filter(|v|v.ends_with(":skip")).collect()}
+#[test]fn as_many_seats_as_the_script_says_skip(){
+    // Each presses in a tick of its own and lets go again. The seat 3 has a control and no person.
+    for (by,seats,at) in [("majority",json!([0,1,2]),12),("majority",json!([0,1,2,4]),14),("majority",json!([0,1]),12),("all",json!([0,1,2]),14),("all",json!([1]),12)]{
+        let mut r=ballot(by,"");
+        press(&mut r,2,json!({"voters":seats}));
+        for (tick,name) in [(8,"jumpP4"),(10,"jump"),(12,"jumpP2"),(14,"jumpP3"),(16,"jumpP5")]{
+            press(&mut r,tick,json!({name:1}));
+            press(&mut r,tick+1,json!({}));
+        }
+        r.advance(at-1).unwrap();
+        assert!(play(&r).cutscene.is_some(),"{by} {seats}");
+        r.advance(10).unwrap();
+        assert_eq!(skips(&r),[format!("{at}:skip")],"{by} {seats}");
+        assert_eq!(log(&r).iter().filter(|v|v.ends_with(":end!")).count(),1);
+        assert!(play(&r).cutscene.is_none());
+    }
+    // One is enough unless the script says otherwise, and then there is no vote to show.
+    let mut r=ballot("one","");
+    press(&mut r,2,json!({"voters":[0,1,2]}));
+    press(&mut r,8,json!({"jumpP2":1}));
+    r.advance(7).unwrap();
+    assert!(votes(&r).is_null()&&play(&r).state["seen"].get("skipVotes").is_none());
+    r.advance(1).unwrap();
+    assert_eq!(skips(&r),["8:skip"]);
+}
+#[test]fn a_vote_can_be_shown_and_goes_with_its_seat(){
+    let mut r=ballot("all","");
+    r.advance(1).unwrap();
+    assert!(votes(&r).is_null());
+    press(&mut r,2,json!({"voters":[2,0,1]}));
+    press(&mut r,5,json!({"jump":1,"jumpP4":1}));
+    // Still held, so it isn't pressed again.
+    press(&mut r,6,json!({"jump":1,"jumpP2":1}));
+    r.advance(1).unwrap();
+    assert_eq!(votes(&r),json!({"seats":[],"of":3,"needed":3}));
+    r.advance(4).unwrap();
+    assert_eq!(votes(&r),json!({"seats":[0,1],"of":3,"needed":3}));
+    assert_eq!(play(&r).state["seen"]["skipVotes"],votes(&r));
+    // One leaves and takes its vote along, comes back and has to vote anew.
+    press(&mut r,8,json!({"voters":[0,2]}));
+    press(&mut r,9,json!({"voters":[0,1,2]}));
+    r.advance(3).unwrap();
+    assert_eq!(votes(&r),json!({"seats":[0],"of":3,"needed":3}));
+    // A record with nothing but the seats leaves the controls alone, so this is no new press.
+    press(&mut r,12,json!({"jump":1,"jumpP2":1,"jumpP3":1}));
+    r.advance(1).unwrap();
+    press(&mut r,11,json!({"jump":1}));
+    r.advance(2).unwrap();
+    assert_eq!(skips(&r),["12:skip"]);
+    // The last one that was waited for leaves.
+    let mut r=ballot("all","");
+    press(&mut r,2,json!({"voters":[0,1,2]}));
+    press(&mut r,5,json!({"jump":1,"jumpP2":1}));
+    press(&mut r,20,json!({"voters":[0,1]}));
+    r.advance(19).unwrap();
+    assert!(skips(&r).is_empty());
+    r.advance(1).unwrap();
+    assert_eq!(skips(&r),["20:skip"]);
+    // All leave. Nobody has agreed to anything then.
+    let mut r=ballot("majority","");
+    press(&mut r,2,json!({"voters":[0,1]}));
+    press(&mut r,5,json!({"jump":1}));
+    press(&mut r,9,json!({"voters":[]}));
+    r.advance(12).unwrap();
+    assert_eq!((skips(&r).len(),votes(&r)),(0,json!({"seats":[],"of":0,"needed":1})));
+}
+#[test]fn seats_with_the_same_controls_vote_for_themselves(){
+    let seats=|seats:Value|json!({"v":2,"seats":seats});
+    let mut r=ballot("all","");
+    press(&mut r,2,json!({"voters":[3,7]}));
+    press(&mut r,5,seats(json!({"3":{"jump":1},"5":{"jump":1}})));
+    // The one that holds it on doesn't hide the other.
+    press(&mut r,8,seats(json!({"3":{"jump":1},"5":{"jump":1},"7":{"jump":1}})));
+    r.advance(7).unwrap();
+    assert_eq!(votes(&r),json!({"seats":[3],"of":2,"needed":2}));
+    r.advance(1).unwrap();
+    assert_eq!(skips(&r),["8:skip"]);
+}
+#[test]fn votes_are_state_and_end_with_the_sequence(){
+    let more="if(f.tick===20)out.sequence={play:'intro',skip:'jump',skipBy:'all'};if(f.tick===30)out.sequence={stop:true};if(f.tick===33)out.sequence={play:'glide',skip:'jump',skipBy:'majority'};if(f.tick===50)out.sequence={skip:true}";
+    let mut r=ballot("majority",more);
+    for tick in [2,21,34]{press(&mut r,tick,json!({"voters":[0,1]}))}
+    for tick in [8,24,40]{press(&mut r,tick,json!({"jumpP2":1}));press(&mut r,tick+1,json!({}))}
+    let mut digests=vec![r.state.digest()];
+    for tick in 1..=60{
+        r.step().unwrap();
+        digests.push(r.state.digest());
+        let voted=matches!(tick,8..=20|24..=30|40..=50);
+        if (2..=30).contains(&tick)||(34..=50).contains(&tick){assert_eq!(votes(&r)["seats"],if voted{json!([1])}else{json!([])},"tick {tick}")}
+    }
+    // The script skips without a vote.
+    assert_eq!(skips(&r),["51:skip"]);
+    for tick in [1,2,7,8,20,21,23,31,45,50]{
+        r.seek(tick).unwrap();
+        let mut other=ballot("majority",more);
+        other.resume(&r.saved().unwrap()).unwrap();
+        assert_eq!(other.state,r.state,"tick {tick}");
+        r.state.invariant().unwrap();
+        for t in tick+1..=60{r.step().unwrap();assert_eq!(r.state.digest(),digests[t as usize],"tick {t} from {tick}");}
+    }
+    let mut other=ballot("majority",more);
+    other.restore(&r.recording()).unwrap();
+    assert_eq!(other.state.digest(),r.state.digest());
+    // Back before the vote and on without it.
+    r.seek(7).unwrap();
+    press(&mut r,10,json!({"jump":1}));
+    r.advance(4).unwrap();
+    assert_eq!(votes(&r)["seats"],json!([0]));
+}
+#[test]fn a_frozen_game_counts_the_seats_once_it_goes_on(){
+    let mut r=ballot("all","");
+    r.control(json!({"voters":[0,1]})).unwrap();
+    press(&mut r,5,json!({"jump":1}));
+    r.advance(8).unwrap();
+    r.state.play.as_mut().unwrap().locks=Some(serde_json::from_value(json!({"systems":["scripts"]})).unwrap());
+    r.control(json!({"jump":1,"voters":[0]})).unwrap();
+    let before=r.recording().inputs.len();
+    r.advance(5).unwrap();
+    assert_eq!((votes(&r),r.recording().inputs.len()),(json!({"seats":[0],"of":1,"needed":1}),before+1));
+    r.state.play.as_mut().unwrap().locks=None;
+    r.advance(1).unwrap();
+    assert_eq!(skips(&r),["14:skip"]);
+}
+#[test]fn a_player_says_who_is_there_and_only_a_vote_records_it(){
+    // Without a vote the recording is what it always was.
+    let mut plain=ballot("one","");
+    let mut told=ballot("one","");
+    for (r,input) in [(&mut plain,json!({"right":1})),(&mut told,json!({"right":1,"voters":[0,1]}))]{r.control(input).unwrap();r.advance(9).unwrap();}
+    assert_eq!(told.recording(),plain.recording());
+    let mut r=ballot("all","");
+    r.control(json!({"voters":[0,1]})).unwrap();
+    r.advance(4).unwrap();
+    r.control(json!({"jump":1,"voters":[0,1]})).unwrap();
+    r.advance(4).unwrap();
+    assert_eq!(votes(&r),json!({"seats":[0],"of":2,"needed":2}));
+    // The second controller is put away.
+    r.control(json!({"jump":1,"voters":[0]})).unwrap();
+    r.advance(4).unwrap();
+    assert_eq!(skips(&r),["9:skip"]);
+    let inputs=r.recording().inputs;
+    assert_eq!(inputs.iter().filter(|c|c.input.get("voters").is_some()).map(|c|c.tick).collect::<Vec<_>>(),[2,9]);
+    let mut other=ballot("all","");
+    other.restore(&r.recording()).unwrap();
+    assert_eq!(other.state,r.state);
+    // An axis of that name is still one, and nobody has to name the only player.
+    assert_eq!(crate::controls(&json!({"voters":1})).unwrap()["voters"],1000);
+    let mut r=ballot("all","");
+    press(&mut r,5,json!({"jump":1}));
+    r.advance(5).unwrap();
+    assert_eq!(skips(&r),["5:skip"]);
+    for bad in [json!([254]),json!([-1]),json!([0.5]),json!(["0"])]{assert!(crate::controls(&json!({"voters":bad})).unwrap_err().contains("voters"))}
+    for (order,says) in [("skip:true,skipBy:'all'","skipBy needs a control"),("skipBy:'majority'","skipBy needs a control"),("skip:'jump',skipBy:'most'","most")]{
+        let mut r=run(&format!("if(f.tick===1)out.sequence={{play:'intro',{order}}}"));
+        let e=r.advance(1).unwrap_err();
+        assert!(e.contains(says),"{e}");
     }
 }
 #[test]fn the_largest_skip_fits_in_a_tick(){
@@ -1059,6 +1227,9 @@ fn sides(lens:&Lens)->[Vec3;3]{
         "tracks":{"eye":{"keys":[{"frame":0,"value":[0,2,5]},{"frame":7200,"value":[9,2,5]}]},"target":[0,1,0],"fog":0.4},"actors":actors}]}));
     let mut playing=waiting.clone();
     playing.scripts.insert(playing.game.rules.clone(),"return {step(f){return f.tick===1?{sequence:{play:'long'}}:{}}}".into());
+    // The same with one of eight votes given.
+    let mut voting=playing.clone();
+    voting.scripts.insert(voting.game.rules.clone(),"return {step(f){return f.tick===1?{sequence:{play:'long',skip:'jump',skipBy:'all'}}:{}}}".into());
     // The same behind an actor that it moves.
     let mut following=playing.clone();
     let shot=&mut following.game.play.as_mut().unwrap().sequences.get_mut("long").unwrap()["shots"][0];
@@ -1070,8 +1241,11 @@ fn sides(lens:&Lens)->[Vec3;3]{
     play["bindings"]=json!({"a":{"entity":"extra3","size":[1,2,1]},"b":{"entity":"extra5","size":[1,2,1]}});
     for (key,value) in [("framing",json!({"subjects":["a","b"],"dampingFrames":6,"lensMm":[18,50]})),("stabilization",json!({"version":1,"mode":"transport"}))]{play["shots"][0][key]=value}
     for (key,value) in [("gain.music",json!(0.4)),("focalMm",json!(50))]{play["shots"][0]["tracks"][key]=value}
-    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing),("following",&following),("framed",&framed)].map(|(name,p)|(name,start(p),Vec::new()));
-    for (_,r,_) in &mut runs{r.advance(60).unwrap();}
+    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing),("voting",&voting),("following",&following),("framed",&framed)].map(|(name,p)|(name,start(p),Vec::new()));
+    for (_,r,_) in &mut runs{
+        r.control(json!({"jump":1,"right":1,"voters":[0,1,2,3,4,5,6,7]})).unwrap();
+        r.advance(60).unwrap();
+    }
     for _ in 0..60{
         for (_,r,times) in &mut runs{
             let from=std::time::Instant::now();

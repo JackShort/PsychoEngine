@@ -103,11 +103,10 @@ impl Room {
             .values()
             .find(|p| p.seat == seat && p.status.is_none_or(|until| until > self.tick()))
     }
-    fn owner_list(&self) -> Vec<u8> {
-        (0..self.config.seats.len())
-            .filter(|&i| self.peers_at(i).is_some())
-            .map(|i| i as u8)
-            .collect()
+    /// The seats whose player is connected. One that may still come back isn't there.
+    fn present(&self) -> Vec<u8> {
+        let here = self.peers.values().filter(|p| p.status.is_none());
+        here.map(|p| p.seat as u8).collect()
     }
     fn active_replica_count(&self) -> usize {
         self.peers
@@ -222,9 +221,9 @@ impl Room {
             // Apply any live hot-patches scheduled for this exact tick BEFORE stepping the authority!
             self.hotpatches
                 .apply_due(&mut self.server.run, tick, &mut self.trace)?;
-            let active = self.owner_list();
+            let present = self.present();
             self.server
-                .advance(&self.config, &active, &mut self.trace)?;
+                .advance(&self.config, &present, &mut self.trace)?;
             // Quantize dirty entities ONCE per tick into the shared tick slab.
             self.recapture_slab();
             // Detect cross-shard hysteresis crossings and enqueue authenticated handoff pushes.
@@ -1515,6 +1514,74 @@ mod tests {
             join(&mut sampled, &source, &format!("s-{seat}"), seat).unwrap();
         }
         assert_eq!(sampled.peers.values().filter(|p| p.has_replicas()).count(), 3);
+    }
+
+    /// Two people and a seat without one watch a cutscene that all have to skip. Once each seat
+    /// has an axis of its own, and once they share the names.
+    #[test]
+    fn a_room_skips_a_cutscene_when_everybody_there_agrees() {
+        let script = r#"return {step(f){
+            const state = {seen: f.sequenceState && f.sequenceState.skipVotes || null, log: f.state.log || []};
+            for (const e of f.sequenceEvents || []) state.log.push(f.tick + ":" + e.type);
+            const by = f.tick === 2 || f.tick === 32;
+            return by ? {state, sequence: {play: "intro", holdInput: true, skip: "skip", skipBy: "all"}} : {state};
+        }}"#;
+        for compact in [false, true] {
+            let mut source = scripted_source(script);
+            let shot = json!({"id":"a","range":[0,600],"tracks":{"eye":[0,2,5],"target":[0,0,0],"fov":40}});
+            source.project.game.play.as_mut().unwrap().sequences =
+                serde_json::from_value(json!({"intro":{"version":1,"fps":[60,1],"shots":[shot]}})).unwrap();
+            let seats = ["", "P2", "P3"].map(|suffix| Seat {
+                axes: vec![format!("skip{}", if compact { "" } else { suffix })],
+                entities: vec![],
+                ui: false,
+                team: None,
+            });
+            let axis = |seat: usize| if compact || seat == 0 { "skip" } else { "skipP2" };
+            let mut cfg = scripted_config(&source, seats.into());
+            cfg.compact_inputs = compact;
+            let mut room = Room::new(cfg, &source).unwrap();
+            join(&mut room, &source, "ann", 0).unwrap();
+            join(&mut room, &source, "ben", 1).unwrap();
+            let press = |room: &mut Room, client: &str, seat: usize, sequence: u32, down: u32| {
+                let tick = room.tick() + 1;
+                let input = json!({"client":client,"sequence":sequence,"tick":tick,"input":{axis(seat):down}});
+                room.apply(&source, "network.input", &input).unwrap();
+            };
+            let advance = |room: &mut Room, ticks: u32| {
+                let step = room.apply(&source, "network.advance", &json!({"ticks":ticks,"settle":true})).unwrap();
+                assert_eq!(step["converged"], true);
+                let digest = room.server.run.state.digest();
+                for peer in room.peers.values().filter(|p| p.status.is_none()) {
+                    assert_eq!(peer.confirmed_digest(), digest);
+                }
+                room.server.run.state.play.as_ref().unwrap().state.clone()
+            };
+            advance(&mut room, 5);
+            // Nobody may say for others who is there.
+            let forged = json!({"client":"ann","sequence":1,"tick":6,"input":{"voters":[0]}});
+            assert!(room.apply(&source, "network.input", &forged).is_err());
+            press(&mut room, "ann", 0, 1, 1);
+            let state = advance(&mut room, 5);
+            assert_eq!(state["seen"], json!({"seats":[0],"of":2,"needed":2}), "compact {compact}");
+            assert_eq!(state["log"], json!(["3:start"]));
+            press(&mut room, "ann", 0, 2, 0);
+            press(&mut room, "ben", 1, 1, 1);
+            let state = advance(&mut room, 5);
+            assert_eq!(state["log"], json!(["3:start", "11:skip", "11:end"]));
+            // The next time one agrees and the other goes away.
+            press(&mut room, "ben", 1, 2, 0);
+            advance(&mut room, 20);
+            press(&mut room, "ann", 0, 3, 1);
+            let state = advance(&mut room, 5);
+            assert_eq!((state["log"].as_array().unwrap().len(), &state["seen"]["of"]), (4, &json!(2)));
+            room.apply(&source, "network.disconnect", &json!({"client":"ben"})).unwrap();
+            let state = advance(&mut room, 1);
+            assert_eq!(state["log"][4], "41:skip");
+            // The room names the seats at each start and when one goes, and in no other tick.
+            let named = room.server.commits.iter().filter(|c| c.commands.iter().any(|c| world::network_view::names_voters(&c.input)));
+            assert_eq!(named.map(|c| c.tick).collect::<Vec<_>>(), [3, 33, 41]);
+        }
     }
 
     #[test]

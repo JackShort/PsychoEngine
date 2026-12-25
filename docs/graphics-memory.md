@@ -12,7 +12,7 @@ Textures, detailed geometry and shadows are the largest users of graphics memory
 
 Everything else is counted and not limited. That covers the frame's own buffers, which follow the output resolution, and the base 512 material arrays, the sky, probes, ray tracing structures, particles, plugins, and live cloth and hair. These are fixed by the scene or the resolution, so an eviction could not make them smaller. Only [automatic resolution](profiling.md) can, and it looks at this part alone. Full pools never lower the resolution.
 
-[Live cloth and hair](cloth.md#live-renderer-wiring-presentationsim) count under `other`, also the buffers with which a fine cloth mesh follows its simulation. Most of it is one store of at most 32 MiB for a scene, made at load. `geometry.presentationSim.bytes` in the report gives their share. None of it comes from the detailed geometry pool.
+[Live cloth and hair](cloth.md#live-renderer-wiring-presentationsim) count under `other`, also the buffers with which a fine cloth mesh follows its simulation. Most of it is one store of at most 256 MiB for a scene, less where the device binds smaller buffers, made at load. `geometry.presentationSim.bytes` in the report gives their share. None of it comes from the detailed geometry pool.
 
 [Partitioned 3D Mesh Terrain](terrain.md) chunks cook into ordinary `VMD1` models and deduplicated triplanar `MaterialInstance`s, so their vertices and textures share the standard geometry and texture residency pools without a separate terrain GPU pool.
 

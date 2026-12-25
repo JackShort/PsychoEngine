@@ -77,6 +77,8 @@ pub struct Run<R=Rules>{
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
  pub horizon:u32,pub paused_error:Option<String>,
  pub(crate) exchange:crate::progress::Exchange,
+ /// The seats of a split screen that somebody plays at, as the player last said.
+ pub(crate) taken:Option<Vec<u8>>,
 }
 impl Run{
  /// Get the VMs of the game ready, so that the first tick need not start them.
@@ -145,7 +147,7 @@ impl Run{
      let (state,nav)=(opening.state(seed,seat)?,opening.nav.clone());
      let id=fingerprint(&(simulation,digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,opening:Some(std::sync::Arc::new(opening)),simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,opening:Some(std::sync::Arc::new(opening)),simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default(),taken:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -168,8 +170,14 @@ impl Run{
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
     self.paused_error=None;self.cross_epoch()?;self.cross_edits()
  }
- pub fn control(&mut self,input:Value)->Result<u32>{
-    let held=crate::arcade::controls(&input)?;
+ pub fn control(&mut self,mut input:Value)->Result<u32>{
+    let parsed=crate::network_view::parse_controls(&input)?;
+    let held=parsed.flat;
+    // Who plays is only recorded where a vote needs it, see `step`.
+    if parsed.voters.is_some(){
+        self.taken=parsed.voters;
+        if let Some(fields)=input.as_object_mut(){fields.remove(crate::network_view::VOTERS);}
+    }
     if self.state.play.is_none(){return Err("control requires a scripted scene".into())}
     let tick=self.state.tick;
     if self.state.result.is_some(){return Err("match_finished".into())}
@@ -306,9 +314,20 @@ impl Run{
      let [a,b,c,d,e,f,g]=self.temp.elapsed;
      [self.state.tick as f32,(g-a)as f32,(c-b)as f32,(d-a)as f32,(e-d)as f32,(f-e)as f32,(g-f)as f32]
  }
+ /// The control that seats vote with in the next tick to skip a sequence, if they do.
+ pub fn voting(&self)->Option<&str>{self.state.play.as_ref()?.vote(self.state.tick+1).map(|(key,_)|key)}
+ /// What tells the next tick that these seats, in rising order, may vote. `None` if nobody votes
+ /// or it knows, so that a recording only has the changes.
+ pub fn name_voters(&self,seats:&[u8])->Option<Command>{
+    let (_,known)=self.state.play.as_ref()?.vote(self.state.tick+1)?;
+    if known==Some(seats){return None}
+    let tick=self.state.tick+1;
+    Some(Command{action:Action::Input,seat:0,tick,id:format!("voters-{tick}"),input:serde_json::json!({crate::network_view::VOTERS:seats})})
+ }
  pub fn step(&mut self)->Result<()>{
     if let Some(e)=&self.paused_error{return Err(e.clone())}
     self.hand_progress();
+    if self.state.tick>=self.horizon && let Some(command)=self.taken.as_ref().and_then(|seats|self.name_voters(seats)){let _=self.enqueue(command);}
     let next=self.state.tick+1;
     let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
@@ -496,7 +515,7 @@ impl Run{
  /// Another run of the same game at its opening state. It has no VM yet, so it can go to another thread.
  pub fn blank(&self)->Result<Run<Resting>>{
     Ok(Run{loading:None,opening:self.opening.clone(),edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
-        rules:Resting::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()})
+        rules:Resting::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default(),taken:None})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
     if tick>self.horizon{return Err("seek_past_recording".into())}

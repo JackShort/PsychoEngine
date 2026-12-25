@@ -1965,16 +1965,21 @@ impl State{
         game.subtick.clear();
         let mut step=Step::default();
         let mut fired_triggers=Vec::new();
+        let (mut held_seats,mut voters)=(None,None);
         for cmd in commands{
             let accepted=cmd.seat==self.player&&cmd.action==Action::Input;
             let reason=if cmd.seat!=self.player{"foreign"}else if !accepted{"invalid_action"}else{"accept"};
             if accepted{
                 let parsed=crate::network_view::parse_controls(&cmd.input)?;
-                let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")||o[k].is_object()&&k==PROGRESS));
+                let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")||o[k].is_object()&&k==PROGRESS||o[k].is_array()&&k==crate::network_view::VOTERS));
                 if !params_only{
                     game.controls=parsed.flat;
-                    if parsed.version==crate::network_view::INPUT_RECORD_V2{game.seat_controls=parsed.by_seat;}
+                    if parsed.version==crate::network_view::INPUT_RECORD_V2{
+                        let old=std::mem::replace(&mut game.seat_controls,parsed.by_seat);
+                        held_seats.get_or_insert(old);
+                    }
                 }
+                if parsed.voters.is_some(){voters=parsed.voters}
                 if !parsed.subtick.is_empty(){
                     game.subtick.extend(parsed.subtick);
                 }
@@ -1998,7 +2003,7 @@ impl State{
         for event in game.sounds.advance(tick,game.locks.as_ref().is_some_and(|v|v.has("audio")))?{
             step.events.push(game.sound_event(stage,tick,event));
         }
-        let mut due=game.advance_cutscene(stage,tick,&held,prev_xr.as_ref(),&mut step)?;
+        let mut due=game.advance_cutscene(stage,tick,cutscene::Before{flat:&held,seats:held_seats,xr:prev_xr.as_ref(),voters},&mut step)?;
         let players=due.holds.then(||game.hold_input());
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;

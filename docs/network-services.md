@@ -28,7 +28,7 @@ Use these objects as `change` in `network.enqueue`, then flush the ID.
 | Kind | Fields and effects |
 | --- | --- |
 | `identity` | `profile`, `display`. Create or rename a local display identity. No sign-in is involved. |
-| `lobby` | `lobby`, `build`, `host`, `seats` from 1 to 16. Reserve seat 0 for the host. |
+| `lobby` | `lobby`, `build`, `host`, `seats` from 1 to 254. Reserve seat 0 for the host. |
 | `join`, `leave`, `close` | Choose `lobby`. Join takes `profile` and zero-based `seat`. Leave takes `profile`. Close takes `host`. Occupied seats reject duplicate claims. |
 | `score` | `board`, `profile`, integer `points`. Keep the highest score for each profile. Break ties by profile ID. The trusted host should submit a score derived from authoritative state. |
 | `publish` | `channel`, `build`, `path` from `network.export` and `base` channel version, initially 0. Verify the package and atomically advance a local reference. The service sends nothing outside the machine. |
