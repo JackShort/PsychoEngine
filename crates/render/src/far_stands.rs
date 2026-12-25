@@ -111,6 +111,11 @@ pub(super) struct Stands {
     /// Cells in reach, nearest first, and the last ones not yet derived.
     ring: Vec<C3>,
     missing: Vec<C3>,
+    /// Where the picture can stand soon, the cells there that are not yet derived, nearest last,
+    /// and the looks that the others show.
+    ahead: Vec<C3>,
+    later: Vec<C3>,
+    soon: BTreeSet<u64>,
     /// Whether any cell can hold a lamp, and where the eye was when the
     /// lamps were told which cells count.
     shines: bool,
@@ -642,25 +647,43 @@ impl Renderer {
         let focus = world::levels::cells::Address::new(origin, eye.to_array(), size).map(|a| a.cell).unwrap_or(origin);
         let layer = world.layer_under(origin, eye.to_array());
         let reach = far.cells as i32;
-        let away = |c: C3| (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs());
+        let apart = |a: C3, b: C3| (a[0] - b[0]).abs().max((a[2] - b[2]).abs());
+        let away = |c: C3| apart(c, focus);
         let at = [focus[0], layer, focus[2]];
-        if own.at != Some(at) {
-            own.at = Some(at);
-            own.ring.clear();
-            for z in focus[2] - reach..=focus[2] + reach {
-                for x in focus[0] - reach..=focus[0] + reach {
-                    own.ring.extend(world.shown(x, z, layer).map(|y| [x, y, z]).filter(|&c| world.exists(c)));
-                }
+        // A film or still doesn't get anything ready for the next shot.
+        let mut ahead = vec![];
+        for p in game.run.views_ahead().filter(|_| !whole).map(|eye| place(world, origin, eye)) {
+            if p != at && !ahead.contains(&p) {
+                ahead.push(p);
             }
-            own.ring.sort_by_key(|&c| (away(c), c));
-            own.known.retain(|&c, _| away(c) <= reach + 2);
+        }
+        let moved = own.at != Some(at);
+        if moved || own.ahead != ahead {
+            let ring = |[x, layer, z]: C3| {
+                let columns = (z - reach..=z + reach).flat_map(|z| (x - reach..=x + reach).map(move |x| (x, z)));
+                let mut ring = columns.filter_map(|(x, z)| world.shown(x, z, layer).map(|y| [x, y, z])).filter(|&c| world.exists(c)).collect::<Vec<_>>();
+                ring.sort_by_key(|&c| (apart(c, [x, layer, z]), c));
+                ring
+            };
+            if moved {
+                own.at = Some(at);
+                own.ring = ring(at);
+            }
+            own.known.retain(|&c, _| away(c) <= reach + 2 || ahead.iter().any(|&p| apart(c, p) <= reach + 2));
             own.missing = own.ring.iter().rev().filter(|c| !own.known.contains_key(*c)).copied().collect();
+            let later = ahead.iter().flat_map(|&p| ring(p)).collect::<Vec<_>>();
+            own.soon = later.iter().filter_map(|c| own.known.get(c)).flat_map(|k| k.stands.iter().map(|s| s.look)).collect();
+            own.later = later.into_iter().rev().filter(|c| !own.known.contains_key(c)).collect();
+            own.ahead = ahead;
         }
         let start = crate::timestamp();
         let limit = DERIVE[usize::from(own.missing.len() * 4 > own.ring.len())];
-        while (whole || crate::timestamp() - start < limit)
-            && let Some(c) = own.missing.pop()
-        {
+        while whole || crate::timestamp() - start < limit {
+            let soon = own.missing.is_empty();
+            let Some(c) = own.missing.pop().or_else(|| own.later.pop()) else { break };
+            if own.known.contains_key(&c) {
+                continue;
+            }
             let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2] };
             if let Ok(content) = world.glimpse(c) {
                 let shaded = lamps.learn(&content);
@@ -678,6 +701,9 @@ impl Renderer {
                 if shaded {
                     lamps.enclose(c, &walls(&content, &known.stands, &own.shapes));
                 }
+            }
+            if soon {
+                own.soon.extend(known.stands.iter().map(|s| s.look));
             }
             own.known.insert(c, known);
         }
@@ -714,7 +740,7 @@ impl Renderer {
         }
         let settled = |c: &C3| fades.get(c).is_some_and(|&f| f <= 0.) && live.contains(*c);
         let states = fades.keys().map(|c| (*c, settled(c))).collect::<Vec<_>>();
-        let key = hash(&(at, own.missing.len(), field.pages.keys().collect::<Vec<_>>(), states));
+        let key = hash(&(at, own.missing.len(), field.pages.keys().filter(|k| within(k.0, focus, reach)).collect::<Vec<_>>(), states));
         let mut stale = own.key != key;
         let cells = |own: &Stands| {
             let ready = |c: &&C3| own.known.get(*c).is_some_and(|k| !k.stands.is_empty()) && field.pages.contains_key(&page_of(**c)) && !settled(c);
@@ -730,29 +756,34 @@ impl Renderer {
 
         // Pictures as large as their models are where the live cells end.
         let release = world.stream.release(size) as f32;
-        let wants = own
-            .copies
-            .iter()
-            .map(|(look, &n)| {
-                let shape = own.shapes[look].as_ref().unwrap();
-                let texels = 0.7 * 2. * shape.half[1] * views[0].px / release.max(1.);
-                // A resolution that follows the load would draw them again and again.
-                let held = shape.picture.as_ref().map(|p| p.edge).filter(|&e| !whole && texels <= e as f32 * 1.2 && texels > e as f32 * 0.4);
-                (held.unwrap_or((texels.ceil() as u32).next_power_of_two()).clamp(32, 256), n)
-            })
-            .collect::<Vec<_>>();
+        let edge = |look: &u64| {
+            let shape = own.shapes[look].as_ref().unwrap();
+            let texels = 0.7 * 2. * shape.half[1] * views[0].px / release.max(1.);
+            // A resolution that follows the load would draw them again and again.
+            let held = shape.picture.as_ref().map(|p| p.edge).filter(|&e| !whole && texels <= e as f32 * 1.2 && texels > e as f32 * 0.4);
+            held.unwrap_or((texels.ceil() as u32).next_power_of_two()).clamp(32, 256)
+        };
+        let edges = share(&own.copies.iter().map(|(look, &n)| (edge(look), n)).collect::<Vec<_>>());
+        // What comes into view with the next shot takes the room that is left.
+        let mut room = BUDGET - edges.iter().flatten().map(|&e| bytes(e)).sum::<u64>();
+        let soon = own.soon.iter().filter(|look| !own.copies.contains_key(look)).map(|look| {
+            let fits = std::iter::successors(Some(edge(look)), |&e| (e > 32).then_some(e / 2)).find(|&e| bytes(e) <= room);
+            room -= fits.map_or(0, bytes);
+            (*look, fits)
+        });
+        let pictures = own.copies.keys().copied().zip(edges).chain(soon).collect::<Vec<_>>();
         for (look, shape) in &mut own.shapes {
-            if let Some(shape) = shape.as_mut().filter(|_| !own.copies.contains_key(look)) {
+            if let Some(shape) = shape.as_mut().filter(|_| !own.copies.contains_key(look) && !own.soon.contains(look)) {
                 shape.picture = None;
             }
         }
         let mut baked = false;
         own.pages.clear();
         let mut asking = 0;
-        for (look, edge) in own.copies.keys().zip(share(&wants)) {
-            let shape = own.shapes.get_mut(look).unwrap().as_mut().unwrap();
+        for (look, edge) in pictures {
+            let shape = own.shapes.get_mut(&look).unwrap().as_mut().unwrap();
             let Some(edge) = edge else {
-                stale |= shape.picture.take().is_some();
+                stale |= shape.picture.take().is_some() && own.copies.contains_key(&look);
                 continue;
             };
             let Some(maps) = shape.maps(&self.steady.materials) else { continue };
@@ -774,7 +805,7 @@ impl Renderer {
             }
             let baker = own.baker.get_or_insert_with(|| Baker::new(&self.device));
             let bind = baker.bake(&self.device, &self.queue, visuals, &self.steady.materials.maps[0], shape, edge);
-            stale = true;
+            stale |= own.copies.contains_key(&look);
             shape.picture = Some(Picture { edge, maps, bind });
         }
 

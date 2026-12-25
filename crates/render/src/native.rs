@@ -1220,6 +1220,68 @@ mod headless_tests {
         assert_eq!(renderer.occluded_frame_count(), 0);
     }
 
+    #[test]
+    fn a_far_shot_has_its_ground_at_the_cut_and_the_game_keeps_its_own() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        let shot = |id: &str, range: [u32; 2], x: i32| json!({"id": id, "range": range, "tracks": {"eye": [x, 6, 9], "target": [x, 0, 0], "fov": 60}});
+        // The second shot is 70 cells away, where no page is in reach of the first.
+        project.game.play = Some(serde_json::from_value(json!({
+            "levels": {
+                "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
+                "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
+                    "stream": {"extent": {"min": [-2, 0, -1], "max": [90, 0, 1]}, "assign": true, "far": {"cells": 16, "standins": 64}}}},
+            "sequences": {"trip": {"version": 1, "fps": [60, 1], "shots": [shot("home", [0, 260], 0), shot("away", [260, 330], 70 * 32)]}}
+        })).unwrap());
+        for (id, x) in [("near", 3), ("far", 70 * 32 + 3)] {
+            project.scene.entities.push(serde_json::from_value(json!({"id": id, "name": id, "components": {
+                "Transform": {"translation": [x, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20}
+            }})).unwrap());
+        }
+        let source = r#"return {step(f){return f.tick===1?{sequence:{play:"trip"}}:{}}}"#;
+        project.scripts.insert(project.game.rules.clone(), source.into());
+        let code = world::cook_rules(source).unwrap();
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        let world = game.run.stream_region().unwrap().world.clone();
+        let mut asked = std::collections::BTreeMap::new();
+        // The tick after the command shows frame 0.
+        let (cut, end) = (2 + 260, 2 + 330);
+        for tick in 1..end + 5 {
+            game.advance(1).unwrap();
+            assert_eq!(game.run.state.tick, tick);
+            let x = if (cut..end).contains(&tick) { 70 * 32 } else { 0 };
+            assert!(renderer.draw(&game, &json!({"eye": [x, 6, 9], "target": [x, 0, 0], "fov": 60, "live": true}).to_string()).expect("draw"));
+            let wants: Value = serde_json::from_str(&renderer.cell_wants(&game)).unwrap();
+            let names = |field: &str| wants[field].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            if [cut, end].contains(&tick) {
+                assert_eq!(names("pages"), [""; 0], "at tick {tick}");
+                assert_eq!(names("cells"), [""; 0], "at tick {tick}");
+                assert_eq!(renderer.cells.unknown(), 0, "at tick {tick}");
+            }
+            for (x, z) in (-1..=5).flat_map(|x| (-1..=0).map(move |z| (x, z))) {
+                if names("pages").contains(&format!("stream/pages/p{x}_0_{z}.json")) {
+                    asked.entry(x).or_insert(tick);
+                    let page = world::levels::stream::far::page(&world, [x, z], 0).unwrap();
+                    renderer.cell_data(&page.to_string()).expect("page");
+                }
+            }
+            for (x, z) in (-2..=90).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+                if names("cells").contains(&format!("stream/cells/c{x}_0_{z}.json")) {
+                    let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                    renderer.cell_data(&pack.to_string()).expect("cell");
+                }
+            }
+            if tick == 1 { println!("{wants}"); }
+        }
+        println!("{asked:?}");
+        assert!(asked[&0] == 1 && !asked.contains_key(&2), "{asked:?}");
+        assert!((cut - 185..cut - 170).contains(&asked[&4]), "{asked:?}");
+    }
+
     /// Boxes and planes of one colour each, by their quads and normals, on
     /// streamed ground. Answers with the light of the picture and a function
     /// from a place on the ground to its red, green and blue.
