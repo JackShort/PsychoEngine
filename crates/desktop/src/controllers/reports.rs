@@ -71,18 +71,22 @@ fn axis(value: f64, highest: f64) -> f64 {
     (value / highest * 2. - 1.).clamp(-1., 1.)
 }
 
-/// Read one input report. Nothing for those that say something else.
-pub fn read(kind: Kind, bluetooth: bool, r: &[u8]) -> Option<Held> {
+/// Read one input report. Nothing for those that say something else. `sticks`
+/// is for the long report of a Switch controller.
+pub fn read(kind: Kind, bluetooth: bool, sticks: &Sticks, r: &[u8]) -> Option<Held> {
     match (kind, r.first()?) {
         // Over a cable both models use number 1, each with its own order.
         (Kind::Ps5, 0x01) if !bluetooth => sony(r.get(1..)?, 4, 7),
         (Kind::Ps4, 0x01) if !bluetooth => sony(r.get(1..)?, 7, 4),
         // Over Bluetooth they start with a short one, which has one order for
-        // both. A controller that got an output report sends the long one.
+        // both. For the PlayStation 4 only SDL says so. A controller that got an
+        // output report sends the long one.
         (Kind::Ps4 | Kind::Ps5, 0x01) => sony(r.get(1..)?, 7, 4),
         (Kind::Ps5, 0x31) if bluetooth => sony(r.get(2..)?, 4, 7),
         (Kind::Ps4, 0x11..=0x19) if bluetooth && r.get(1)? & 0x80 != 0 => sony(r.get(3..)?, 7, 4),
         (Kind::Switch, 0x3f) => switch_short(r),
+        // An answer to an order has the buttons too.
+        (Kind::Switch, 0x30 | 0x21) => switch_long(r, sticks),
         _ => None,
     }
 }
@@ -107,8 +111,9 @@ fn sony(r: &[u8], triggers: usize, buttons: usize) -> Option<Held> {
     Some(held)
 }
 /// What a Switch Pro Controller sends over Bluetooth until it is asked for more.
-/// The order of the first eight buttons is SDL's and that of the public
-/// SDL_GameControllerDB. dekuNukem's table gives them for a single Joy-Con.
+/// The order of the first eight buttons and the ends of the sticks have only one
+/// source, SDL and its public SDL_GameControllerDB. dekuNukem's table gives the
+/// buttons for a single Joy-Con.
 fn switch_short(r: &[u8]) -> Option<Held> {
     if r.len() < 12 {
         return None;
@@ -122,6 +127,85 @@ fn switch_short(r: &[u8]) -> Option<Held> {
     hat(&mut held, r[3]);
     held.axes = [4, 6, 8, 10].map(|i| axis(f64::from(u16::from_le_bytes([r[i], r[i + 1]])), 65535.));
     Some(held)
+}
+
+/// What a Switch Pro Controller sends over a cable, and over Bluetooth once a
+/// program has asked for it.
+fn switch_long(r: &[u8], sticks: &Sticks) -> Option<Held> {
+    if r.len() < 12 {
+        return None;
+    }
+    let mut held = Held::default();
+    // B, A, Y, X, R, ZR. Then Minus, Plus and the sticks, the D-pad, L and ZL.
+    press(&mut held, r, &[
+        (3, 0x04, 0), (3, 0x08, 1), (3, 0x01, 2), (3, 0x02, 3), (3, 0x40, 5), (3, 0x80, 7),
+        (4, 0x01, 8), (4, 0x02, 9), (4, 0x08, 10), (4, 0x04, 11),
+        (5, 0x02, 12), (5, 0x01, 13), (5, 0x08, 14), (5, 0x04, 15), (5, 0x40, 4), (5, 0x80, 6),
+    ]);
+    let [x, y] = pair(&r[6..9]);
+    let [look_x, look_y] = pair(&r[9..12]);
+    // Up is the larger number here. Chromium and SDL both turn it around.
+    let [left, right] = &sticks.0;
+    held.axes = [left[0].level(x), -left[1].level(y), right[0].level(look_x), -right[1].level(look_y)];
+    Some(held)
+}
+/// Two numbers of 12 bits in three bytes.
+fn pair(r: &[u8]) -> [u16; 2] {
+    let [a, b, c] = [r[0], r[1], r[2]].map(u16::from);
+    [a | (b & 0x0f) << 8, b >> 4 | c << 4]
+}
+/// The numbers of one stick axis at its ends and at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    low: f64,
+    rest: f64,
+    high: f64,
+}
+impl Span {
+    fn level(&self, value: u16) -> f64 {
+        let off = f64::from(value) - self.rest;
+        (off / if off < 0. { self.rest - self.low } else { self.high - self.rest }).clamp(-1., 1.)
+    }
+}
+/// How the sticks of a Switch controller were measured, left and right, each
+/// across and up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sticks([[Span; 2]; 2]);
+impl Default for Sticks {
+    /// About the usual numbers, for a controller that doesn't say its own.
+    fn default() -> Self {
+        Self([[Span { low: 600., rest: 2048., high: 3500. }; 2]; 2])
+    }
+}
+/// Where the memory of the controller keeps the numbers from the factory, and
+/// those of the player who measured the sticks again. And how many bytes.
+pub const FACTORY: (u32, u8) = (0x603d, 18);
+pub const PLAYER: (u32, u8) = (0x8010, 22);
+impl Sticks {
+    /// Take what the controller answered for `FACTORY` or `PLAYER`.
+    pub fn learn(&mut self, place: (u32, u8), values: &[u8]) {
+        if values.len() < usize::from(place.1) {
+            return;
+        }
+        let blocks = if place == FACTORY {
+            [Some(&values[..9]), Some(&values[9..18])]
+        } else {
+            // Each block begins with two bytes that say whether it is there.
+            [0, 11].map(|at| (values[at..at + 2] == [0xb2, 0xa1]).then(|| &values[at + 2..at + 11]))
+        };
+        // The left stick has the way up, the middle and the way down, and the
+        // right one the middle, the way down and the way up.
+        for (stick, order) in [[0, 1, 2], [2, 0, 1]].into_iter().enumerate() {
+            let Some(block) = blocks[stick] else { continue };
+            let [up, rest, down] = order.map(|i| pair(&block[i * 3..i * 3 + 3]).map(f64::from));
+            for axis in 0..2 {
+                // Memory that was never written says 4095 everywhere, or zero.
+                if up[axis] > 0. && down[axis] > 0. && rest[axis] - down[axis] >= 0. && rest[axis] + up[axis] <= 4095. {
+                    self.0[stick][axis] = Span { low: rest[axis] - down[axis], rest: rest[axis], high: rest[axis] + up[axis] };
+                }
+            }
+        }
+    }
 }
 
 /// Motor levels from 0 to 1: the strong, slow one and the weak, fast one.
@@ -161,8 +245,7 @@ pub fn sony_rumble(kind: Kind, bluetooth: bool, motors: Motors) -> Vec<u8> {
         // games can send to them. Firmware from 2.24 on has a second way, whose
         // place the descriptions give differently. This one works on both.
         r[start] = 0x01 | 0x02;
-        // SDL halves the levels in this way, because they come out twice as
-        // strong as on an Xbox controller.
+        // SDL alone halves the levels here, to come close to other controllers.
         (r[start + 2], r[start + 3]) = (weak / 2, strong / 2);
         if bluetooth {
             r[2] = 0x10;
@@ -171,7 +254,7 @@ pub fn sony_rumble(kind: Kind, bluetooth: bool, motors: Motors) -> Vec<u8> {
         r[start] = 0x01;
         (r[start + 3], r[start + 4]) = (weak, strong);
         if bluetooth {
-            // The report has a checksum, and the controller answers every 4 ms.
+            // The report has a checksum. The 4 is SDL's: a report every 4 ms.
             r[1] = 0xc0 | 4;
         }
     }
@@ -192,8 +275,8 @@ fn checksum<const N: usize>(parts: [&[u8]; N]) -> u32 {
 /// two motors. Each of them plays a high and a low tone at once. The tones
 /// are the ones of the motors at rest, 320 and 160 Hz.
 fn switch_motors(motors: Motors) -> [u8; 8] {
-    // Together they stay within what one tone may have. dekuNukem and SDL both
-    // warn that more can damage the motors.
+    // dekuNukem warns that more than one tone's full level can damage the
+    // motors, and nobody says what both may have together. So they share it.
     let sum = (motors.strong + motors.weak).max(1.);
     let (high, low) = (amplitude(motors.weak / sum), amplitude(motors.strong / sum));
     let one = [0x00, 0x01 | (2 * high), 0x40 | ((low & 1) << 7), 0x40 + low / 2];
@@ -221,6 +304,27 @@ pub fn switch_order(count: u8, motors: Motors, order: u8, values: &[u8]) -> Vec<
 }
 /// The orders used here.
 pub const VIBRATION: u8 = 0x48;
+/// Which report to send, with its number.
+pub const REPORTS: u8 = 0x03;
+/// The four lights, one bit each.
+pub const LIGHTS: u8 = 0x30;
+/// Read the memory at an address.
+pub const MEMORY: u8 = 0x10;
+
+/// Over a cable a Switch controller first has to be talked into using it.
+pub fn switch_cable(word: u8) -> Vec<u8> {
+    vec![0x80, word]
+}
+pub fn switch_cable_did(r: &[u8], word: u8) -> bool {
+    r.len() > 1 && r[..2] == [0x81, word]
+}
+pub fn switch_memory((address, len): (u32, u8)) -> Vec<u8> {
+    [&address.to_le_bytes()[..], &[len]].concat()
+}
+/// What the memory holds there, if this report is the answer for that place.
+pub fn switch_remembers(r: &[u8], (address, len): (u32, u8)) -> Option<&[u8]> {
+    (switch_did(r, MEMORY) && r.get(15..19)? == address.to_le_bytes() && r.get(19) == Some(&len)).then(|| r.get(20..20 + usize::from(len)))?
+}
 /// Whether this report says that a Switch controller did as it was told.
 pub fn switch_did(r: &[u8], order: u8) -> bool {
     r.len() > 14 && r[0] == 0x21 && r[13] & 0x80 != 0 && r[14] == order
@@ -230,6 +334,9 @@ pub fn switch_did(r: &[u8], order: u8) -> bool {
 mod tests {
     use super::*;
 
+    fn read(kind: Kind, bluetooth: bool, r: &[u8]) -> Option<Held> {
+        super::read(kind, bluetooth, &Sticks::default(), r)
+    }
     fn pressed(held: &Held) -> Vec<usize> {
         (0..16).filter(|i| held.buttons[*i] == 1.).collect()
     }
@@ -352,5 +459,55 @@ mod tests {
         assert!(switch_did(&answer, VIBRATION) && !switch_did(&answer, 0x03) && !switch_did(&answer[..14], VIBRATION));
         answer[13] = 0;
         assert!(!switch_did(&answer, VIBRATION));
+    }
+    /// Two numbers of 12 bits as the controller packs them.
+    fn packed(x: u16, y: u16) -> [u8; 3] {
+        [x as u8, (x >> 8) as u8 | (y << 4) as u8, (y >> 4) as u8]
+    }
+    #[test]
+    fn a_switch_controller_on_a_cable_has_another_report() {
+        let mut r = vec![0; 64];
+        (r[0], r[3], r[4], r[5]) = (0x30, 0x04 | 0x40, 0x02 | 0x08, 0x02 | 0x80);
+        r[6..9].copy_from_slice(&packed(2048, 4000));
+        r[9..12].copy_from_slice(&packed(100, 2048));
+        let held = read(Kind::Switch, false, &r).unwrap();
+        assert_eq!(pressed(&held), [0, 5, 6, 9, 10, 12], "B, R, ZL, Plus, the left stick and up");
+        assert_eq!(held.axes, [0., -1., -1., 0.], "up is negative, as everywhere");
+        // Home, Capture and the inner buttons of a Joy-Con are not in the layout.
+        (r[3], r[4], r[5]) = (0x30, 0x30, 0x30);
+        assert_eq!(read(Kind::Switch, false, &r).unwrap().buttons, [0.; 16]);
+        assert_eq!(read(Kind::Switch, false, &r[..11]), None);
+        assert_eq!(read(Kind::Switch, false, &[0x81, 0x02]), None);
+    }
+    #[test]
+    fn the_sticks_are_measured_by_the_factory_and_by_the_player() {
+        let factory = [packed(1400, 1300), packed(2000, 2100), packed(1500, 1200), packed(1900, 2200), packed(1000, 1100), packed(1600, 1700)].concat();
+        let mut sticks = Sticks::default();
+        sticks.learn(FACTORY, &factory);
+        let span = |low: f64, rest: f64, high: f64| Span { low, rest, high };
+        assert_eq!(sticks.0, [[span(500., 2000., 3400.), span(900., 2100., 3400.)], [span(900., 1900., 3500.), span(1100., 2200., 3900.)]]);
+        assert_eq!([500, 1250, 2000, 2700, 3400, 4095].map(|v| sticks.0[0][0].level(v)), [-1., -0.5, 0., 0.5, 1., 1.]);
+        // The player measured only the right one.
+        let before = sticks.clone();
+        let player = [&[0xff; 11][..], &[0xb2, 0xa1], &packed(2000, 2000), &packed(1000, 1000), &packed(1000, 1000)].concat();
+        sticks.learn(PLAYER, &player);
+        assert_eq!((sticks.0[0], sticks.0[1]), (before.0[0], [span(1000., 2000., 3000.); 2]));
+        // Memory that was never written, and an answer that is too short.
+        for (place, values) in [(FACTORY, vec![0xff; 18]), (FACTORY, vec![0; 18]), (PLAYER, vec![0xff; 22]), (FACTORY, vec![1; 17])] {
+            let before = sticks.clone();
+            sticks.learn(place, &values);
+            assert_eq!(sticks, before);
+        }
+    }
+    #[test]
+    fn the_memory_answers_for_the_place_that_was_asked() {
+        assert_eq!(switch_memory(FACTORY), [0x3d, 0x60, 0, 0, 18]);
+        let mut r = [0; 64];
+        (r[0], r[13], r[14]) = (0x21, 0x90, MEMORY);
+        r[15..20].copy_from_slice(&[0x3d, 0x60, 0, 0, 18]);
+        r[20..38].fill(7);
+        assert_eq!(switch_remembers(&r, FACTORY), Some(&[7; 18][..]));
+        assert_eq!(switch_remembers(&r, PLAYER), None);
+        assert_eq!(switch_remembers(&r[..30], FACTORY), None);
     }
 }

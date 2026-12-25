@@ -218,12 +218,14 @@ struct Asks {
 }
 #[derive(Clone, Default)]
 struct Shows {
+    /// It has shown that it is a controller to play with.
+    here: bool,
     held: Option<Held>,
     rumbles: bool,
 }
 impl Line {
-    fn new(rumbles: bool) -> io::Result<Self> {
-        Ok(Self { wake: event(false)?, asks: Mutex::default(), shows: Mutex::new(Shows { held: None, rumbles }) })
+    fn new(session: &Session) -> io::Result<Self> {
+        Ok(Self { wake: event(false)?, asks: Mutex::default(), shows: Mutex::new(Shows { here: session.here(), held: None, rumbles: session.rumbles() }) })
     }
     fn ask(&self, change: impl FnOnce(&mut Asks)) {
         change(&mut lock(&self.asks));
@@ -236,17 +238,18 @@ impl Line {
 fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
     let (mut reads, mut writes) = (Transfer::new(&port.file)?, Transfer::new(&port.file)?);
     reads.begin(vec![0; port.input], false)?;
-    let mut leaves = None;
+    let (mut leaves, mut told) = (None, false);
     loop {
         let now = Instant::now();
         let asks = std::mem::take(&mut *lock(&line.asks));
-        if asks.still || asks.leave {
+        if asks.still {
             session.still();
         }
         if let Some((motors, ms)) = asks.pulse {
             session.pulse(motors, ms, now);
         }
         if asks.leave {
+            session.leave();
             leaves = Some(now + GOODBYE);
         }
         if writes.since.is_some_and(|since| since + PATIENCE <= now) {
@@ -268,6 +271,9 @@ fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
             return Ok(());
         }
         lock(&line.shows).rumbles = session.rumbles();
+        if session.silent() && !std::mem::replace(&mut told, true) {
+            journal::say("A Switch controller on a cable does not answer. Try it over Bluetooth.");
+        }
 
         let until = |at: Instant| at.saturating_duration_since(now);
         let write = writes.since.map(|since| until(since + PATIENCE));
@@ -286,7 +292,10 @@ fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
         if done(&reads) {
             let len = reads.end()?;
             session.report(&reads.buffer[..len]);
-            lock(&line.shows).held = session.held().cloned();
+            {
+                let mut shows = lock(&line.shows);
+                (shows.here, shows.held) = (session.here(), session.held().cloned());
+            }
             let buffer = std::mem::take(&mut reads.buffer);
             reads.begin(buffer, false)?;
         }
@@ -332,6 +341,9 @@ impl Makes {
         for (i, known) in lock(&self.known).iter().enumerate() {
             let Some(line) = &known.line else { continue };
             let shows = lock(&line.shows).clone();
+            if !shows.here {
+                continue;
+            }
             // Nothing is held before the first report.
             let held = shows.held.unwrap_or_default();
             let family = if known.kind == Kind::Switch { Family::Nintendo } else if known.kind == Kind::Ps5 { Family::DualSense } else { Family::PlayStation };
@@ -391,10 +403,6 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
         for path in paths() {
             let Some((vendor, product)) = numbers(&path) else { continue };
             let Some(kind) = Kind::made(vendor, product).filter(|_| !ignored(&ignore, vendor, product)) else { continue };
-            // Over a cable a Switch controller says nothing until it is asked.
-            if kind == Kind::Switch && !bluetooth(&path) {
-                continue;
-            }
             if lock(known).iter().any(|k| k.path == path && k.line.is_some()) {
                 continue;
             }
@@ -440,8 +448,8 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
     }
 }
 fn start(port: Port, kind: Kind, path: &str, tell: &Sender<News>, keep: &Sender<()>) -> io::Result<Arc<Line>> {
-    let line = Arc::new(Line::new(port.writes)?);
     let session = Session::new(kind, bluetooth(path), port.writes);
+    let line = Arc::new(Line::new(&session)?);
     let (mine, tell, keep, path) = (line.clone(), tell.clone(), keep.clone(), path.to_owned());
     std::thread::Builder::new().name("controller".into()).spawn(move || {
         // It ends with an error when the controller is unplugged or switched off.
@@ -485,11 +493,11 @@ mod tests {
     }
     /// The thread of a controller, and whether it has ended.
     fn begin(port: Port) -> (Arc<Line>, Receiver<bool>) {
-        let line = Arc::new(Line::new(true).unwrap());
+        let session = Session::new(Kind::Ps5, false, port.writes);
+        let line = Arc::new(Line::new(&session).unwrap());
         let (tell, ended) = mpsc::channel();
         let mine = line.clone();
         std::thread::spawn(move || {
-            let session = Session::new(Kind::Ps5, false, port.writes);
             let _ = tell.send(talk(&port, &mine, session).is_ok());
         });
         (line, ended)

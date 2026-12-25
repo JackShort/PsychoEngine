@@ -1,11 +1,12 @@
 //! The conversation with one PlayStation or Switch controller: what to send
 //! next, and what its answers mean. It touches no device, so the tests run it
 //! without one. `hid` carries the reports.
-use super::reports::{self, Held, Kind, Motors};
+use super::reports::{self, Held, Kind, Motors, Sticks};
 use std::time::{Duration, Instant};
 
 const MS: Duration = Duration::from_millis(1);
-/// Attempts in a row before a controller counts as one without motors.
+/// Attempts in a row before a controller counts as one without motors, and how
+/// often an order is said that gets no answer.
 const TRIES: u32 = 3;
 
 pub struct Session {
@@ -14,6 +15,9 @@ pub struct Session {
     /// Another program lets this one only read.
     writes: bool,
     held: Option<Held>,
+    sticks: Sticks,
+    /// Its memory was asked how the sticks were measured.
+    measured: bool,
     /// What the game asked for, and when it ends.
     wanted: Option<(Motors, Instant)>,
     /// What the controller was told last, and when.
@@ -22,26 +26,36 @@ pub struct Session {
     /// The levels in the report that is on its way.
     sending: Motors,
     failed: u32,
-    /// Orders that a Switch controller has yet to confirm.
+    /// What a Switch controller has yet to be told, or to confirm.
     orders: Vec<Order>,
     vibrates: bool,
     count: u8,
+    /// It must be told that this program lets go of it.
+    bye: bool,
+}
+enum Say {
+    /// Over a cable, and whether it answers.
+    Cable(u8, bool),
+    Order(u8, Vec<u8>),
+    Memory((u32, u8)),
 }
 struct Order {
-    number: u8,
-    values: Vec<u8>,
+    say: Say,
     tries: u32,
+    most: u32,
     /// When to give up waiting for the answer.
     until: Option<Instant>,
 }
 
 impl Session {
     pub fn new(kind: Kind, bluetooth: bool, writes: bool) -> Self {
-        Self {
+        let mut new = Self {
             kind,
             bluetooth,
             writes,
             held: None,
+            sticks: Sticks::default(),
+            measured: false,
             wanted: None,
             told: Motors::default(),
             sent: None,
@@ -50,7 +64,29 @@ impl Session {
             orders: vec![],
             vibrates: false,
             count: 0,
+            bye: false,
+        };
+        if new.on_cable() && writes {
+            // dekuNukem's, SDL's and Chromium's order: hello, the fast speed,
+            // hello again at that speed, and stay with the cable. One that was
+            // only just plugged in needs a moment for the first.
+            new.say(Say::Cable(0x02, true), 20);
+            new.say(Say::Cable(0x03, true), TRIES);
+            new.say(Say::Cable(0x02, true), TRIES);
+            new.say(Say::Cable(0x04, false), 1);
+            new.say(Say::Order(reports::REPORTS, vec![0x30]), TRIES);
+            // The lights run until somebody says which player this is.
+            new.say(Say::Order(reports::LIGHTS, vec![1]), TRIES);
         }
+        new
+    }
+    /// A Switch controller on a cable, which says nothing until it is asked.
+    fn on_cable(&self) -> bool {
+        self.kind == Kind::Switch && !self.bluetooth
+    }
+    /// Whether the game should know of this controller.
+    pub fn here(&self) -> bool {
+        self.held.is_some() || !self.on_cable()
     }
     /// What is held, once the controller has said so.
     pub fn held(&self) -> Option<&Held> {
@@ -59,12 +95,30 @@ impl Session {
     pub fn rumbles(&self) -> bool {
         self.writes && self.failed < TRIES
     }
+    /// It was asked for its buttons in vain.
+    pub fn silent(&self) -> bool {
+        !self.here() && (self.orders.is_empty() || !self.rumbles())
+    }
     /// The controller sent a report.
     pub fn report(&mut self, r: &[u8]) {
-        if let Some(held) = reports::read(self.kind, self.bluetooth, r) {
+        if let Some(held) = reports::read(self.kind, self.bluetooth, &self.sticks, r) {
             self.held = Some(held);
         }
-        if self.kind == Kind::Switch && self.orders.first().is_some_and(|o| reports::switch_did(r, o.number)) {
+        if self.kind != Kind::Switch {
+            return;
+        }
+        // The long report has the bare numbers of the sticks.
+        if r[0] == 0x30 && !std::mem::replace(&mut self.measured, true) {
+            self.say(Say::Memory(reports::FACTORY), TRIES);
+            self.say(Say::Memory(reports::PLAYER), TRIES);
+        }
+        let did = match self.orders.first().map(|o| &o.say) {
+            Some(Say::Cable(word, _)) => reports::switch_cable_did(r, *word),
+            Some(Say::Order(number, _)) => reports::switch_did(r, *number),
+            Some(Say::Memory(place)) => reports::switch_remembers(r, *place).map(|values| self.sticks.learn(*place, values)).is_some(),
+            None => false,
+        };
+        if did {
             self.orders.remove(0);
         }
     }
@@ -76,6 +130,12 @@ impl Session {
     }
     pub fn still(&mut self) {
         self.wanted = None;
+    }
+    /// This program lets go of the controller.
+    pub fn leave(&mut self) {
+        self.still();
+        self.orders.clear();
+        self.bye = self.on_cable() && self.held.is_some();
     }
     fn level(&self, now: Instant) -> Motors {
         self.wanted.filter(|(_, end)| now < *end).map_or(Motors::default(), |(motors, _)| motors)
@@ -115,7 +175,7 @@ impl Session {
             return None;
         }
         let order = self.orders.first().map(|o| o.until.unwrap_or(now));
-        let at = order.or_else(|| self.motors_due(now))?;
+        let at = order.or_else(|| self.motors_due(now)).or(self.bye.then_some(now))?;
         Some(at.saturating_duration_since(now).max(MS))
     }
     /// The report to send now, if there is one. The last one must have
@@ -124,7 +184,7 @@ impl Session {
         if !self.rumbles() {
             return None;
         }
-        if self.orders.first().is_some_and(|o| o.until.is_some_and(|until| until <= now) && o.tries >= TRIES) {
+        if self.orders.first().is_some_and(|o| o.until.is_some_and(|until| until <= now) && o.tries >= o.most) {
             // It may do it without saying so.
             self.orders.remove(0);
         }
@@ -137,26 +197,40 @@ impl Session {
             order.tries += 1;
             order.until = Some(now + 100 * MS);
             self.sending = self.told;
+            let (number, values) = match &order.say {
+                Say::Cable(word, answers) => {
+                    let report = reports::switch_cable(*word);
+                    if !answers {
+                        self.orders.remove(0);
+                    }
+                    return Some(report);
+                }
+                Say::Order(number, values) => (*number, values.clone()),
+                Say::Memory(place) => (reports::MEMORY, reports::switch_memory(*place)),
+            };
             self.count = self.count.wrapping_add(1);
-            return Some(reports::switch_order(self.count, self.told, order.number, &order.values));
+            return Some(reports::switch_order(self.count, self.told, number, &values));
         }
         if self.motors_due(now).is_none_or(|at| now < at) {
-            return None;
+            // It may look for its console again.
+            let bye = self.told.still() && std::mem::take(&mut self.bye);
+            self.sending = self.told;
+            return bye.then(|| reports::switch_cable(0x05));
         }
         if self.kind != Kind::Switch {
             self.sending = motors;
             return Some(reports::sony_rumble(self.kind, self.bluetooth, motors));
         }
         if !std::mem::replace(&mut self.vibrates, true) {
-            self.order(reports::VIBRATION, &[1]);
+            self.say(Say::Order(reports::VIBRATION, vec![1]), TRIES);
             return self.next(now);
         }
         self.sending = motors;
         self.count = self.count.wrapping_add(1);
         Some(reports::switch_rumble(self.count, motors))
     }
-    fn order(&mut self, number: u8, values: &[u8]) {
-        self.orders.push(Order { number, values: values.to_vec(), tries: 0, until: None });
+    fn say(&mut self, say: Say, most: u32) {
+        self.orders.push(Order { say, tries: 0, most, until: None });
     }
     /// The last report from `next` arrived or was refused.
     pub fn written(&mut self, arrived: bool, now: Instant) {
@@ -170,7 +244,7 @@ impl Session {
     }
     /// Whether the motors stand still and nothing is left to say.
     pub fn done(&self) -> bool {
-        !self.rumbles() || self.told.still() && self.wanted.is_none()
+        !self.rumbles() || self.told.still() && self.wanted.is_none() && !self.bye
     }
 }
 
@@ -208,6 +282,10 @@ mod tests {
         let now = Instant::now();
         for kind in [Kind::Ps4, Kind::Ps5, Kind::Switch] {
             for bluetooth in [false, true] {
+                // This one has to be asked for its buttons. See below.
+                if (kind, bluetooth) == (Kind::Switch, false) {
+                    continue;
+                }
                 let mut s = session(kind, bluetooth);
                 assert!(run(&mut s, now, 5000, |_| true).is_empty() && s.due(now).is_none() && s.done());
                 // Nor when a cue asks for nothing.
@@ -303,5 +381,86 @@ mod tests {
         (long[0], long[2], long[3], long[4], long[5], long[9]) = (0x31, 0x80, 0x80, 0x80, 0x80, 0x20 | 8);
         s.report(&long);
         assert_eq!(s.held().unwrap().buttons[0], 1.);
+    }
+    /// A Switch controller on a cable that answers like the descriptions say.
+    fn answer(r: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0; 64];
+        match r[0] {
+            0x80 if r[1] != 0x04 => (out[0], out[1]) = (0x81, r[1]),
+            0x01 => {
+                // The sticks at 2,000 of 4,095, as in every report.
+                out[6..12].copy_from_slice(&[0xd0, 0x07, 0x7d, 0xd0, 0x07, 0x7d]);
+                (out[0], out[13], out[14]) = (0x21, 0x80, r[10]);
+                if r[10] == reports::MEMORY {
+                    out[15..20].copy_from_slice(&r[11..16]);
+                    // The factory measured 2,000 at rest and 1,000 to each side.
+                    let block = [[0xe8, 0x83, 0x3e], [0xd0, 0x07, 0x7d], [0xe8, 0x83, 0x3e], [0xd0, 0x07, 0x7d], [0xe8, 0x83, 0x3e], [0xe8, 0x83, 0x3e]].concat();
+                    out[20..38].copy_from_slice(&if r[11] == 0x3d { block } else { vec![0xff; 18] });
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+    #[test]
+    fn a_switch_controller_on_a_cable_is_talked_into_it() {
+        let now = Instant::now();
+        let mut s = Session::new(Kind::Switch, false, true);
+        assert!(!s.here() && !s.silent(), "it has not said anything yet");
+        let mut said = vec![];
+        let mut long = [0; 64];
+        long[0] = 0x30;
+        long[6..12].copy_from_slice(&[0xd0, 0x07, 0x7d, 0xb8, 0x8b, 0xbb]);
+        for at in 0..100 {
+            let now = now + at * MS;
+            while let Some(r) = s.next(now) {
+                s.written(true, now);
+                if let Some(answer) = answer(&r) {
+                    s.report(&answer);
+                }
+                said.push(if r[0] == 0x80 { (r[0], r[1]) } else { (r[0], r[10]) });
+            }
+            if at >= 10 {
+                s.report(&long);
+            }
+        }
+        let cable = [(0x80, 0x02), (0x80, 0x03), (0x80, 0x02), (0x80, 0x04)];
+        assert_eq!(said, [&cable[..], &[(0x01, 0x03), (0x01, 0x30), (0x01, 0x10), (0x01, 0x10)]].concat());
+        assert!(s.here() && s.due(now).is_none());
+        // The right stick is at 3,000 both ways, which is its end up and to the right.
+        assert_eq!(s.held().unwrap().axes, [0., 0., 1., -1.]);
+        // It gets its rumble, and in the end the leave to go.
+        let now = now + 200 * MS;
+        s.pulse(FULL, 5000, now);
+        assert_eq!(s.next(now).unwrap()[10], 0x48);
+        s.written(true, now);
+        let mut did = [0; 64];
+        (did[0], did[13], did[14]) = (0x21, 0x80, 0x48);
+        s.report(&did);
+        assert_eq!(run(&mut s, now + 30 * MS, 40, |_| true).len(), 1);
+        s.leave();
+        assert!(!s.done());
+        let sent = run(&mut s, now + 70 * MS, 100, |_| true);
+        assert_eq!(sent.iter().map(|(_, r)| r[0]).collect::<Vec<_>>(), [0x10, 0x80]);
+        assert_eq!((sent[1].1.clone(), s.done()), (vec![0x80, 0x05], true));
+    }
+    #[test]
+    fn one_that_never_answers_stays_unknown_to_the_game() {
+        let now = Instant::now();
+        let mut s = Session::new(Kind::Switch, false, true);
+        let sent = run(&mut s, now, 10_000, |_| true);
+        assert!(s.silent() && s.due(now + 10_000 * MS).is_none(), "it is not asked for ever");
+        assert!(sent.len() < 40 && sent.last().unwrap().0 < 4000);
+        s.leave();
+        assert!(s.done(), "nor told goodbye");
+        // Another program has already done all this.
+        let mut long = [0; 64];
+        long[0] = 0x30;
+        s.report(&long);
+        assert!(s.here() && !s.silent());
+        // One that takes no report at all.
+        let mut s = Session::new(Kind::Switch, false, true);
+        assert_eq!(run(&mut s, now, 5000, |_| false).len(), 3);
+        assert!(s.silent());
     }
 }

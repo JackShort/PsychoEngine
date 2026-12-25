@@ -295,13 +295,14 @@ Xbox controllers and those that pass for one come through XInput. The player rea
 | --- | --- | --- | --- |
 | PlayStation 4, also through Sony's wireless adapter | `054c`: `05c4`, `09cc`, `0ba0` | Cable, Bluetooth | Cable, Bluetooth |
 | PlayStation 5, also the Edge | `054c`: `0ce6`, `0df2` | Cable, Bluetooth | Cable, Bluetooth |
-| Switch Pro Controller | `057e`: `2009` | Bluetooth | Bluetooth |
+| Switch Pro Controller | `057e`: `2009` | Cable, Bluetooth | Cable, Bluetooth |
 
-- **No real one has confirmed this yet.** Nobody who worked on it had one of these controllers. The layouts are those that two independent public descriptions give alike. `crates/desktop/src/controllers/reports.rs` names them. The tests check the bytes, the checksum over Bluetooth and the exchange with a pipe in place of a controller.
+- **No real one has confirmed this yet.** Nobody who worked on it had one of these controllers. The layouts are those that two independent public descriptions give alike, apart from a few details with one source. `crates/desktop/src/controllers/reports.rs` names the sources and those details. The tests check the bytes, the checksum over Bluetooth and the exchange with a pipe in place of a controller.
 - No other device is opened. Windows must give the maker and the product in the device's path, and the open device must confirm both.
+- Over a cable a Switch Pro Controller is silent until a program asks it to use the cable. The player does that, switches on the first of its four lights, and reads from its memory how its sticks were measured. When the game closes, the player lets go of it. One that does not answer within a few seconds is left out.
 - A rumble report changes only the motors. The lights, the player number and the triggers keep what they have.
 - Each controller has a thread of its own, so the game never waits for one. A controller that refuses three reports in a row, or takes longer than a second for one, counts as one without motors and still plays. If another program keeps the writing to itself, the controller plays without rumble. If it keeps the reading too, the player tries again every two seconds.
-- Over Bluetooth, the first rumble makes a PlayStation controller send a longer report from then on, until it is switched off. This player reads both. A program that reads controllers through DirectInput no longer sees that controller until it was switched off and on. So the player sends nothing before a game asks for rumble.
+- Over Bluetooth, the first rumble makes a PlayStation controller send a longer report from then on, until it is switched off. This player reads both. A program that reads controllers through DirectInput no longer sees that controller until it was switched off and on. So the player sends a PlayStation controller nothing before a game asks for rumble.
 - When the game closes or the computer goes to sleep, the motors stop. A PlayStation controller may rumble on if the player is ended by force in the middle of a pulse. Pulses are at most five seconds long.
 
 ## Saves and preferences
