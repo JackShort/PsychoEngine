@@ -801,7 +801,7 @@ impl Bench {
     }
     /// A file of the cooked scene.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(fs::read(project::local(&self.stage.dir, name)?)?)
+        self.stage.read(name)
     }
     /// Trace the light of the scene. The player leaves each finished part in
     /// `folder`. `watch` hears about once a second how far it is, and an error

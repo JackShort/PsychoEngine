@@ -99,6 +99,20 @@ pub(crate) fn settle(path:&Path)->Result<()>{
     let _=path;
     Ok(())
 }
+/// Whether a folder has all these files with these sizes. The list of a folder
+/// names the sizes. Asking for each file alone takes ten times as long on Windows.
+pub(crate) fn has_all<'a>(dir:&Path,files:impl IntoIterator<Item=(&'a str,u64)>)->bool{
+    let mut lists=BTreeMap::<&str,std::collections::HashMap<std::ffi::OsString,u64>>::new();
+    files.into_iter().all(|(name,bytes)|{
+        let (folder,file)=name.rsplit_once('/').unwrap_or(("",name));
+        let list=lists.entry(folder).or_insert_with(||fs::read_dir(dir.join(folder)).into_iter().flatten().flatten()
+            .filter_map(|e|Some((e.file_name(),e.metadata().ok().filter(|m|m.is_file())?.len()))).collect());
+        // The list of a file with several names can be behind.
+        Path::new(name).components().all(|c|matches!(c,std::path::Component::Normal(_)))
+            &&(list.get(std::ffi::OsStr::new(file))==Some(&bytes)
+                ||fs::symlink_metadata(dir.join(name)).is_ok_and(|m|m.is_file()&&m.len()==bytes))
+    })
+}
 pub fn save_json(path:impl AsRef<Path>,data:&impl Serialize)->Result<()>{
     let mut text=serde_json::to_string_pretty(data)?;text.push('\n');atomic(path,text)
 }

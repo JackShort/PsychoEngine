@@ -11,6 +11,8 @@ pub mod collection;
 pub mod change;
 pub mod checkpoint;
 mod shelf;
+#[cfg(windows)]
+mod junction;
 pub mod error;
 pub mod source;
 pub mod store;
