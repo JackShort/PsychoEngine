@@ -30,6 +30,8 @@ A plugin or a new step can keep its own through `art::work::Shelf`. The names ha
 
 The pages of a build stay in memory until they are packed, up to 1 GiB. Beyond that they go through a folder.
 
+A page of a model is named after what is in it, `scenery/<32 digits of its checksum>.mesh`, and the list in `scenery.json` says which numbers stand for it. When a model gets more or fewer pages, the numbers of all models after it move, but their files stay, with their compressed copies. In a city of eight offices with 3,946 pages, where the fifth office came to need one page more, a build takes 3,446 pages from the last one. When the names held the numbers, it was 1,972.
+
 ## Many files on Windows
 
 Windows takes 0.5 to 1.5 ms for each file that is made or gets a second name, whatever its size and on however many threads. A city has about 20,000 pages, so what counts is how often they get a name:

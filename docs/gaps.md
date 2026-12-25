@@ -46,6 +46,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 - **A tower 4 m wide loses its true tint on the ground within 8 m of it,** where the wide probe grid lights the ground. The error there went from 13 to 18 percent when small objects stopped tinting it. Figures that aren't traced, those with `Driver` or all of them with mesh tracing off, still tint the ground a little. *Small, low priority.*
 - **What streamed ground pays for its light.** It reads the probes at every pixel, as models do. At 1920 by 1080 on a busy M2 Max the forward pass takes 1.0 to 1.4 ms. Reading them at the corners from 40 to 80 m on was tried on 23 December 2026: it gains nothing where ground fills the picture and 0.2 to 0.3 ms from high cameras, and it lets light onto the floors of long halls. Nobody has measured a phone. *Small, low priority.*
+- **Small dark spots on very steep ground on Compact.** In highland, 0.5 percent of the picture stays below half its light, all the time, where Standard has none. Some probes in steep ground probably still count although they lie below it. Nobody has looked which. **Check:** highland on Compact from `eye:[130,40,-90], target:[190,45,-150]` and from `eye:[150,130,-60], target:[200,80,-200]`, the pass `bounce` against that of Standard, 600 frames after a cut. *Small, low priority.*
+- **Bounce light beside a small bright opening swings after a cut.** On a dark wall next to a narrow window or door in the sun, the light goes up and down by as much as half during the first 2 s, until the probes have gathered enough rays. Seen in passing on 24 December, not measured further. *Small, low priority.*
 
 ### Smaller rendering items
 

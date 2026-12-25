@@ -25,11 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, await_build, deep, root, workplace
 
 
-def office(path, seed):
+def office(path, seed, triangles=273_000):
     """Four walls of windows, each set back in its frame and with a sill. Two vertices to a triangle."""
     rng = random.Random(seed)
     bays = rng.randint(29, 36)
-    floors = round(273_000/28/4/bays)
+    floors = round(triangles/28/4/bays)
     wide, high = bays*1.5, floors*3.
     points, normals, uv, colors, ids = array("f"), array("f"), array("f"), array("B"), array("I")
 
@@ -136,12 +136,12 @@ def make(engine, out, offices, entities):
                 seconds=round(time.monotonic()-start))
 
 
-def change(engine, out, state, k):
+def change(engine, out, state, k, **size):
     """Build office `k` anew."""
     c = Client(engine, out/"state")
     c.session = state["session"]
     state["changes"] += 1
-    office(out/f"project/assets/office{k}.glb", 1000*state["changes"]+k)
+    office(out/f"project/assets/office{k}.glb", 1000*state["changes"]+k, **size)
     state["revision"] = imported(c, state["revision"], k, f"change-{state['changes']}")
 
 
@@ -160,17 +160,21 @@ def check(engine, offices, entities):
     """A build that takes most from the last one has the same files as one from nothing."""
     with workplace(None, "large-scene-") as out:
         state = make(engine, out, offices, entities)
-        build(engine, out, state, "first")
-        change(engine, out, state, offices-1)
+        pages = lambda files: {(name.split("/")[-1], digest) for name, digest in files.items() if "/scenery/" in name and not name.endswith("/foundation.mesh")}
+        before = pages(build(engine, out, state, "first")[1])
+        # The first model needs more pages than before, and those after it keep theirs.
+        change(engine, out, state, 0, triangles=300_000)
         result, files = build(engine, out, state, "after-change")
         taken = result["reuse"]["linkedFiles"]
         assert 0 < taken < result["files"], result["reuse"]
-        for kept in ["builds", "cook-parts"]:
-            shutil.rmtree(deep(out/"project/.engine"/kept))
+        kept = len(before & pages(files))
+        assert taken >= kept > (offices-1)/offices*.9*len(before), (kept, len(before), result["reuse"])
+        for folder in ["builds", "cook-parts"]:
+            shutil.rmtree(deep(out/"project/.engine"/folder))
         result, whole = build(engine, out, state, "from-nothing")
         assert result["reuse"]["linkedFiles"] == 0, result["reuse"]
         assert files == whole, sorted(name for name in files.keys() | whole.keys() if files.get(name) != whole.get(name))[:20]
-        print(json.dumps(dict(files=len(files), taken=taken)))
+        print(json.dumps(dict(files=len(files), taken=taken, pages=len(before), kept=kept)))
 
 
 def main():
