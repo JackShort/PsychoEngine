@@ -2277,9 +2277,16 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            // The transparent pipeline uses straight alpha. Preserve the
            // reflected lobe as the destination shows through at grazing angles.
            let pane=pane_alpha(layer,abs(dot(gn,V)));
-           direct*=1.-.86*layer.weight;
-           gi*=1.-.76*layer.weight;
-           diffuse_tint*=1.-.76*layer.weight;
+           // That alpha also stands for what the faces reflect. Polished glass
+           // scatters light only where it is not clear. Rough glass also
+           // shows light from wider around than the blur of the view reaches.
+           // The veil stands in for it, up to all that the alpha adds: 12 fits
+           // the mean of a pane in a path-traced room.
+           let aside=min(1.,12.*sq(layer.rough));
+           let matte=mix((1.-layer.weight)/max(.035,pane),1.,aside);
+           direct*=matte*(1.-.86*layer.weight);
+           gi*=matte*(1.-.76*layer.weight);
+           diffuse_tint*=matte*(1.-.76*layer.weight);
            spec/=max(.035,pane);
            ambient_spec/=max(.035,pane);
            spec_weight/=max(.035,pane);

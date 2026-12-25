@@ -222,6 +222,8 @@ Where a glass pixel reads the scene in a single tap, the red and blue channels b
 
 Glass whose layer roughness is under 0.35 and that lies within 64 m also reflects the opaque scene. The shader marches along the reflected ray through the scene depth, 12 steps in the standard profile, 6 in compact and 24 in film, and refines the first crossing in 3 halving steps. Closer than 4 m the steps shrink with the distance to the glass, so a lantern in the hand is searched as finely as a window across the room. The hit, weighted by the Fresnel term, replaces up to 78 percent of the lit surface. It fades out with roughness from 0.08 to 0.35, with distance from 44 to 64 m and toward the frame border. A ray that turns back toward the camera or leaves the frame finds nothing, and the glass keeps its probe and sky reflections. Debug views draw glass without refraction, tint or these reflections.
 
+Polished glass at full layer weight scatters no light, whatever its colour: it shows what it lets through and what it reflects. Rough glass also shows light from wider around than its blur reaches. An even pale veil on its surface stands in for that: 12 × roughness² of the full veil, all of it from roughness 0.29. A lower weight lets that share of the surface catch light as paint does.
+
 Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
 
 | | Compact | Standard | Film |

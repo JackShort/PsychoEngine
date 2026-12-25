@@ -284,6 +284,35 @@ fn panes_behind_each_other_multiply_their_tint() {
         assert!(two[c] < one[c] && one[c] < none[c]);
     }
 }
+/// Before a black wall, the sun's and the bounced light on matter are that of
+/// the pane alone. A polished one used to hold some, like a thin coat of paint.
+/// Frosted glass and glass that is only part clear do.
+#[test]
+fn polished_glass_scatters_no_light() {
+    let scattered = |weight: f32, roughness: f32| {
+        let mut room = Room::default();
+        room.boxes(paint([0.; 3], [0.; 3]), &[(vec3(0., 2., -2.), vec3(4., 4., 0.05))]);
+        let mut pane = glass([1.; 3], roughness);
+        pane.shading.as_mut().unwrap().weight = weight;
+        room.boxes(pane, &[(vec3(0., 2., -0.4), vec3(0.5, 0.5, 0.003))]);
+        let (game, mut r) = room.open();
+        [1, 2].map(|view| {
+            let options = json!({"eye":[0.4,2.1,3.],"target":[0,2,-0.4],"fov":14,"sun":[0.45,0.3,0.84],"strength":1,"debug":view}).to_string();
+            for _ in 0..24 {
+                assert!(r.draw(&game, &options).unwrap());
+            }
+            let light = crate::render::native::wait(Some(&r.device), r.linear_pixels(210, 150, 60, 60)).unwrap();
+            assert!(light.iter().all(|v| v.is_finite()), "not a number at {weight} {roughness}");
+            light.iter().sum::<f32>() / light.len() as f32
+        })
+    };
+    let [clear, frosted, part] = [(1., 0.), (1., 0.5), (0.65, 0.)].map(|(weight, roughness)| scattered(weight, roughness));
+    for k in 0..2 {
+        assert!(clear[k].abs() < 0.0005, "polished glass scatters {clear:?}");
+        assert!(frosted[k] > 0.005 && part[k] > 0.005, "frosted glass scatters {frosted:?}, part-clear glass {part:?}");
+    }
+}
+
 /// A block as deep as it is wide still bends the line it stands in front of.
 #[test]
 fn a_solid_block_still_bends_the_view() {
@@ -493,8 +522,10 @@ fn the_sun_and_a_lamp_reach_the_seat_of_a_closed_car() {
         let (light, uneven) = through(finish, night, 0., compact, name);
         assert!((light - 1.).abs() < 0.005 && uneven < 0.0005, "{name}: {light} of the light, unevenness {uneven}");
     }
+    // The grain is a share of the light that the panes show, a quarter less since
+    // they lost their veil.
     let (light, uneven) = through(tinted(), true, 0., false, "car-tinted");
-    assert!(light > 0.55 && light < 0.85 && uneven < 0.007, "tinted: {light} of the light, unevenness {uneven}");
+    assert!(light > 0.55 && light < 0.85 && uneven < 0.008, "tinted: {light} of the light, unevenness {uneven}");
     let mut half = glass([1.; 3], 0.05);
     half.shading.as_mut().unwrap().weight = 0.65;
     let (light, uneven) = through(half, false, 0.1, false, "car-driving");
