@@ -97,13 +97,9 @@ impl Overlay {
     }
     fn ui_pipeline(d: &w::Device, format: w::TextureFormat, panels: bool) -> w::RenderPipeline {
         let source = if panels {
-            concat!(
-                include_str!("shaders/ui.wgsl"),
-                "\n",
-                include_str!("shaders/ui-surface.wgsl")
-            )
+            world::wgsl!("shaders/ui.wgsl", "shaders/ui-surface.wgsl")
         } else {
-            include_str!("shaders/ui.wgsl")
+            world::wgsl!("shaders/ui.wgsl")
         };
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("portable UI"),

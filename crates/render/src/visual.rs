@@ -3680,7 +3680,7 @@ impl Relocation {
             shift: plain.then(|| {
                 let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("shift indices"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("shaders/relocate.wgsl").into()),
+                    source: wgpu::ShaderSource::Wgsl(world::wgsl!("shaders/relocate.wgsl").into()),
                 });
                 d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("shift indices"), layout: None, module: &module, entry_point: Some("rebase"), compilation_options: Default::default(), cache: None,

@@ -132,7 +132,7 @@ impl Sketch {
         let module = shader(
             d,
             "diagnostic lines",
-            include_str!("../shaders/diagnostic_overlay.wgsl"),
+            world::wgsl!("../shaders/diagnostic_overlay.wgsl"),
             false,
         );
         let target = Image::new(

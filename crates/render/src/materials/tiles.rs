@@ -641,7 +641,7 @@ pub fn side_for_limit(budget: usize, format: Format, max_tex_2d: u32) -> u32 {
 
 /// The pass that `Tiles::encode` records.
 pub(crate) fn gather(d: &w::Device) -> w::ComputePipeline {
-    let module = crate::gpu::module(d, "virtual tile feedback", include_str!("../shaders/virtual_gather.wgsl").into());
+    let module = crate::gpu::module(d, "virtual tile feedback", world::wgsl!("../shaders/virtual_gather.wgsl").into());
     crate::gpu::cs(d, &module, "gather")
 }
 

@@ -57,22 +57,22 @@ const _: () = assert!(size_of::<OceanUniform>() == 96);
 
 /// Embedded native WGSL sources and linked shader builders for all 14 shaders.
 pub mod shaders {
-    pub const COMMON: &str = include_str!("../shaders/common.wgsl");
+    pub const COMMON: &str = world::wgsl!("../shaders/common.wgsl");
     /// Finds the coast's grids. For shaders that bind `sea`.
-    pub const COAST_GRIDS: &str = include_str!("../shaders/coast_grids.wgsl");
-    pub const FFT_ROWS: &str = include_str!("../shaders/fft_rows.wgsl");
-    pub const FFT_COLUMNS: &str = include_str!("../shaders/fft_columns.wgsl");
-    pub const FROTH: &str = include_str!("../shaders/froth.wgsl");
-    pub const COAST_FLOOR: &str = include_str!("../shaders/coast_floor.wgsl");
-    pub const COAST_FORCE: &str = include_str!("../shaders/coast_force.wgsl");
-    pub const COAST_STEP: &str = include_str!("../shaders/coast_step.wgsl");
-    pub const COAST_FINISH: &str = include_str!("../shaders/coast_finish.wgsl");
-    pub const SPRAY_CLEAR: &str = include_str!("../shaders/spray_clear.wgsl");
-    pub const SPRAY_FLIGHT: &str = include_str!("../shaders/spray_flight.wgsl");
-    pub const SPRAY_DRAW: &str = include_str!("../shaders/spray_draw.wgsl");
-    pub const SURFACE_DRAW: &str = include_str!("../shaders/surface_draw.wgsl");
-    pub const WATER_FILM: &str = include_str!("../shaders/water_film.wgsl");
-    pub const BOUNDED_WATER: &str = include_str!("../shaders/bounded_water.wgsl");
+    pub const COAST_GRIDS: &str = world::wgsl!("../shaders/coast_grids.wgsl");
+    pub const FFT_ROWS: &str = world::wgsl!("../shaders/fft_rows.wgsl");
+    pub const FFT_COLUMNS: &str = world::wgsl!("../shaders/fft_columns.wgsl");
+    pub const FROTH: &str = world::wgsl!("../shaders/froth.wgsl");
+    pub const COAST_FLOOR: &str = world::wgsl!("../shaders/coast_floor.wgsl");
+    pub const COAST_FORCE: &str = world::wgsl!("../shaders/coast_force.wgsl");
+    pub const COAST_STEP: &str = world::wgsl!("../shaders/coast_step.wgsl");
+    pub const COAST_FINISH: &str = world::wgsl!("../shaders/coast_finish.wgsl");
+    pub const SPRAY_CLEAR: &str = world::wgsl!("../shaders/spray_clear.wgsl");
+    pub const SPRAY_FLIGHT: &str = world::wgsl!("../shaders/spray_flight.wgsl");
+    pub const SPRAY_DRAW: &str = world::wgsl!("../shaders/spray_draw.wgsl");
+    pub const SURFACE_DRAW: &str = world::wgsl!("../shaders/surface_draw.wgsl");
+    pub const WATER_FILM: &str = world::wgsl!("../shaders/water_film.wgsl");
+    pub const BOUNDED_WATER: &str = world::wgsl!("../shaders/bounded_water.wgsl");
 
     pub fn with_common(src: &str) -> String {
         let mut out = String::with_capacity(COMMON.len() + src.len() + 2);

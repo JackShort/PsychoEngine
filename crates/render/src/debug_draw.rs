@@ -443,7 +443,7 @@ mod pass {
         fn gpu(d: &w::Device, format: w::TextureFormat) -> Gpu {
             let module = d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("debug draw"),
-                source: w::ShaderSource::Wgsl(include_str!("shaders/debug_draw.wgsl").into()),
+                source: w::ShaderSource::Wgsl(world::wgsl!("shaders/debug_draw.wgsl").into()),
             });
             let pipeline = d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("debug draw"),

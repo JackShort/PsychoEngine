@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, CommandEncoder, Device, Queue};
 
-pub const XPBD_WGSL: &str = include_str!("../../shaders/sim_xpbd.wgsl");
+pub const XPBD_WGSL: &str = world::wgsl!("../../shaders/sim_xpbd.wgsl");
 
 /// Maximum guide strands extracted automatically per hair-strand groom piece.
 const MAX_LIVE_GUIDES: usize = 4096;

@@ -125,7 +125,7 @@ fn unfold(r: &Renderer, v: &crate::visual::Visuals, batches: &mut [Batch]) -> Js
     }
     let module = d.create_shader_module(w::ShaderModuleDescriptor {
         label: Some("drawn model triangles"),
-        source: w::ShaderSource::Wgsl(include_str!("../shaders/diagnostic_spans.wgsl").into()),
+        source: w::ShaderSource::Wgsl(world::wgsl!("../shaders/diagnostic_spans.wgsl").into()),
     });
     let pipeline = cs(d, &module, "unfold");
     let rows = upload(d, "drawn model ranges", Usage::STORAGE, &jobs);
@@ -150,7 +150,7 @@ impl Lines {
         let s = &r.steady.world;
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("triangle list to edges"),
-            source: w::ShaderSource::Wgsl(include_str!("../shaders/diagnostic_edges.wgsl").into()),
+            source: w::ShaderSource::Wgsl(world::wgsl!("../shaders/diagnostic_edges.wgsl").into()),
         });
         let pipeline = cs(d, &module, "expand");
         let mut e = d.create_command_encoder(&Default::default());

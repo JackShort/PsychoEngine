@@ -27,22 +27,22 @@ const DEFAULT_MESH_VERTICES: u32 = 24; // 8-triangle octahedron default
 
 /// Embedded native WGSL shader sources and linked shader table for `naga` validation.
 pub mod shaders {
-    pub const COMMON: &str = include_str!("../shaders/common.wgsl");
-    pub const GENERATE: &str = include_str!("../shaders/generate.wgsl");
-    pub const PUBLISH: &str = include_str!("../shaders/publish.wgsl");
-    pub const DISPLAY: &str = include_str!("../shaders/display.wgsl");
-    pub const RESET: &str = include_str!("../shaders/reset.wgsl");
-    pub const CLASSIFY: &str = include_str!("../shaders/classify.wgsl");
-    pub const RANK: &str = include_str!("../shaders/rank.wgsl");
-    pub const LINK: &str = include_str!("../shaders/link.wgsl");
-    pub const ACCUMULATE: &str = include_str!("../shaders/accumulate.wgsl");
+    pub const COMMON: &str = world::wgsl!("../shaders/common.wgsl");
+    pub const GENERATE: &str = world::wgsl!("../shaders/generate.wgsl");
+    pub const PUBLISH: &str = world::wgsl!("../shaders/publish.wgsl");
+    pub const DISPLAY: &str = world::wgsl!("../shaders/display.wgsl");
+    pub const RESET: &str = world::wgsl!("../shaders/reset.wgsl");
+    pub const CLASSIFY: &str = world::wgsl!("../shaders/classify.wgsl");
+    pub const RANK: &str = world::wgsl!("../shaders/rank.wgsl");
+    pub const LINK: &str = world::wgsl!("../shaders/link.wgsl");
+    pub const ACCUMULATE: &str = world::wgsl!("../shaders/accumulate.wgsl");
 
-    pub const LIGHT: &str = include_str!("../shaders/light.wgsl");
-    pub const MESH: &str = include_str!("../shaders/mesh.wgsl");
-    pub const VEIL: &str = include_str!("../shaders/veil.wgsl");
-    pub const SHEETS: &str = include_str!("../shaders/sheets.wgsl");
-    pub const RECEIVER: &str = include_str!("../shaders/receiver.wgsl");
-    pub const TRAIL: &str = include_str!("../shaders/trail.wgsl");
+    pub const LIGHT: &str = world::wgsl!("../shaders/light.wgsl");
+    pub const MESH: &str = world::wgsl!("../shaders/mesh.wgsl");
+    pub const VEIL: &str = world::wgsl!("../shaders/veil.wgsl");
+    pub const SHEETS: &str = world::wgsl!("../shaders/sheets.wgsl");
+    pub const RECEIVER: &str = world::wgsl!("../shaders/receiver.wgsl");
+    pub const TRAIL: &str = world::wgsl!("../shaders/trail.wgsl");
 
     pub fn compute_source(src: &str) -> String {
         format!("{COMMON}\n{src}")

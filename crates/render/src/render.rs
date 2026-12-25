@@ -244,9 +244,9 @@ impl Programs{
  #[inline(never)]
  #[allow(clippy::too_many_arguments)]
  fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds,streamed:bool,look:crate::particles::ParticleLook)->Box<Self>{
-    let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
+    let culling=shader(d,"visibility",world::wgsl!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
-    #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
+    #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",world::wgsl!("shaders/probes.wgsl"),true),"update_probes");
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});

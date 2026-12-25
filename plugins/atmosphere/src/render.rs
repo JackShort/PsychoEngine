@@ -37,25 +37,25 @@ const STATS_BYTES: u64 = 32 * 4; // 128 B
 
 /// Embedded native WGSL sources and linked shader builders for all 10 storm passes.
 pub mod shaders {
-    pub const COMMON: &str = include_str!("../shaders/common.wgsl");
-    pub const HASH: &str = include_str!("../shaders/hash.wgsl");
-    pub const NOISE3D: &str = include_str!("../shaders/noise3d.wgsl");
-    pub const ATLAS: &str = include_str!("../shaders/atlas.wgsl");
-    pub const CACHE: &str = include_str!("../shaders/cache.wgsl");
-    pub const FIELD: &str = include_str!("../shaders/field.wgsl");
-    pub const SURFACES: &str = include_str!("../shaders/surfaces.wgsl");
-    pub const VOLUMES: &str = include_str!("../shaders/volumes.wgsl");
+    pub const COMMON: &str = world::wgsl!("../shaders/common.wgsl");
+    pub const HASH: &str = world::wgsl!("../shaders/hash.wgsl");
+    pub const NOISE3D: &str = world::wgsl!("../shaders/noise3d.wgsl");
+    pub const ATLAS: &str = world::wgsl!("../shaders/atlas.wgsl");
+    pub const CACHE: &str = world::wgsl!("../shaders/cache.wgsl");
+    pub const FIELD: &str = world::wgsl!("../shaders/field.wgsl");
+    pub const SURFACES: &str = world::wgsl!("../shaders/surfaces.wgsl");
+    pub const VOLUMES: &str = world::wgsl!("../shaders/volumes.wgsl");
 
-    pub const STORM_NOISE: &str = include_str!("../shaders/stormNoise.wgsl");
-    pub const STORM_SHAPE: &str = include_str!("../shaders/stormShape.wgsl");
-    pub const STORM_LIGHT: &str = include_str!("../shaders/stormLight.wgsl");
-    pub const STORM_SKY: &str = include_str!("../shaders/stormSky.wgsl");
-    pub const STORM_CENSUS: &str = include_str!("../shaders/stormCensus.wgsl");
-    pub const STORM_SURVEY: &str = include_str!("../shaders/stormSurvey.wgsl");
-    pub const STORM_INTEGRATE: &str = include_str!("../shaders/stormIntegrate.wgsl");
-    pub const STORM_MOTION: &str = include_str!("../shaders/stormMotion.wgsl");
-    pub const STORM_RESOLVE: &str = include_str!("../shaders/stormResolve.wgsl");
-    pub const STORM_DRAW: &str = include_str!("../shaders/stormDraw.wgsl");
+    pub const STORM_NOISE: &str = world::wgsl!("../shaders/stormNoise.wgsl");
+    pub const STORM_SHAPE: &str = world::wgsl!("../shaders/stormShape.wgsl");
+    pub const STORM_LIGHT: &str = world::wgsl!("../shaders/stormLight.wgsl");
+    pub const STORM_SKY: &str = world::wgsl!("../shaders/stormSky.wgsl");
+    pub const STORM_CENSUS: &str = world::wgsl!("../shaders/stormCensus.wgsl");
+    pub const STORM_SURVEY: &str = world::wgsl!("../shaders/stormSurvey.wgsl");
+    pub const STORM_INTEGRATE: &str = world::wgsl!("../shaders/stormIntegrate.wgsl");
+    pub const STORM_MOTION: &str = world::wgsl!("../shaders/stormMotion.wgsl");
+    pub const STORM_RESOLVE: &str = world::wgsl!("../shaders/stormResolve.wgsl");
+    pub const STORM_DRAW: &str = world::wgsl!("../shaders/stormDraw.wgsl");
 
     fn concat(parts: &[&str]) -> String {
         parts.join("\n")

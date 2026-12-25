@@ -28,7 +28,7 @@ pub struct Span {
 pub fn link(src: String) -> String {
     src.replace(
         "/*OE_STREAM_FUNCTIONS*/",
-        include_str!("../../../render/src/shaders/deformation.wgsl"),
+        crate::wgsl!("../../../render/src/shaders/deformation.wgsl"),
     )
     .replace(
         "/*OE_STREAM_MORPH*/",

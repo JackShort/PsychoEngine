@@ -18,7 +18,7 @@ pub(super) struct Blits {
 }
 impl Blits {
     pub(super) fn new(d: &Device) -> Self {
-        let module = crate::gpu::module(d, "local shadow copies", include_str!("shaders/local_blit.wgsl").into());
+        let module = crate::gpu::module(d, "local shadow copies", world::wgsl!("shaders/local_blit.wgsl").into());
         let pipeline = |fs: &'static str| {
             crate::gpu::render(d, &module, fs.into(), move |d, module| d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(fs),

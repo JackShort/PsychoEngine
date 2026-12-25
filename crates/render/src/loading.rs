@@ -237,7 +237,7 @@ impl Picture {
 }
 impl Drawn {
     fn new(d: &w::Device, q: &w::Queue, card: &Card, format: w::TextureFormat, scale: f32) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor { label: Some("loading picture"), source: w::ShaderSource::Wgsl(include_str!("shaders/loading.wgsl").into()) });
+        let module = d.create_shader_module(w::ShaderModuleDescriptor { label: Some("loading picture"), source: w::ShaderSource::Wgsl(world::wgsl!("shaders/loading.wgsl").into()) });
         let pipeline = d.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("loading picture"),
             layout: None,

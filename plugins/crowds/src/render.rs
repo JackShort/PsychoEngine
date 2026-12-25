@@ -46,10 +46,10 @@ const _: () = assert!(size_of::<CrowdUniform>() == 64);
 
 /// Embedded native WGSL sources and linked shader builders for all 4 crowd shaders.
 pub mod shaders {
-    pub const TIERS: &str = include_str!("../shaders/tiers.wgsl");
-    pub const DISTRICT: &str = include_str!("../shaders/district.wgsl");
-    pub const SHADOWS: &str = include_str!("../shaders/shadows.wgsl");
-    pub const FIGURES: &str = include_str!("../shaders/figures.wgsl");
+    pub const TIERS: &str = world::wgsl!("../shaders/tiers.wgsl");
+    pub const DISTRICT: &str = world::wgsl!("../shaders/district.wgsl");
+    pub const SHADOWS: &str = world::wgsl!("../shaders/shadows.wgsl");
+    pub const FIGURES: &str = world::wgsl!("../shaders/figures.wgsl");
 
     pub fn tiers() -> String {
         ::render::plugin::link_shader(TIERS, false)

@@ -5,7 +5,7 @@ use crate::{detail, schema::MAX_DETAIL_SLOTS, sim::FluidsState};
 use render::plugin::{TraceCtx, Traced, TracedInput, TracedMesh, TracedVolumes};
 use std::sync::OnceLock;
 
-const LOOK: &str = include_str!("../shaders/trace/look.wgsl");
+const LOOK: &str = world::wgsl!("../shaders/trace/look.wgsl");
 /// A picture has room for this many volumes: PT_PLUMES in path_volumes.wgsl.
 const MOST: usize = 8;
 /// Bytes of a triangle of the liquids.
@@ -35,15 +35,15 @@ impl Tracing {
 }
 
 pub(super) fn bounds_source() -> String {
-    shaders::join(&[shaders::UNIFORM, shaders::D_GRID, LOOK, include_str!("../shaders/trace/bounds.wgsl")])
+    shaders::join(&[shaders::UNIFORM, shaders::D_GRID, LOOK, world::wgsl!("../shaders/trace/bounds.wgsl")])
 }
 pub(super) fn volume_source() -> String {
     let parts = [shaders::UNIFORM, shaders::D_GRID, shaders::D_TAP, shaders::D_SMOOTH, shaders::D_SOLIDS, shaders::D_FIRE, shaders::D_SURFACE_TAP, LOOK];
-    [shaders::join(&parts), include_str!("../shaders/trace/volume.wgsl").into()].join("\n")
+    [shaders::join(&parts), world::wgsl!("../shaders/trace/volume.wgsl").into()].join("\n")
 }
 pub(super) fn surface_source() -> String {
     use shaders::*;
-    join(&[UNIFORM, NOISE, D_GRID, D_TAP, D_SOLIDS, D_POOL, D_SURFACE_TAP, include_str!("../shaders/trace/surface.wgsl")])
+    join(&[UNIFORM, NOISE, D_GRID, D_TAP, D_SOLIDS, D_POOL, D_SURFACE_TAP, world::wgsl!("../shaders/trace/surface.wgsl")])
 }
 
 pub(super) fn give(of: &FluidsRenderInstance, gpu: &TraceCtx<'_>) -> Option<Traced> {

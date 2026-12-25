@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Self-contained WGSL compute shader source matching `cpu.rs` for warm GPU workers.
-pub const EROSION_WGSL: &str = include_str!("shaders.wgsl");
+pub const EROSION_WGSL: &str = world::wgsl!("shaders.wgsl");
 
 /// Default bounded capacity of [`ErosionStageCache`] (8 cached modifier prefix stages).
 pub const DEFAULT_STAGE_CACHE_CAPACITY: usize = 8;

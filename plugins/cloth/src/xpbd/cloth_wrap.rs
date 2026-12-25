@@ -23,7 +23,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 
-pub const WGSL: &str = include_str!("../../shaders/cloth_wrap.wgsl");
+pub const WGSL: &str = world::wgsl!("../../shaders/cloth_wrap.wgsl");
 /// How much the corner normals round a triangle, as usual for Phong tessellation.
 const ROUND: f32 = 0.75;
 /// Bytes that a vertex takes in one bank: an offset and a normal.

@@ -141,7 +141,7 @@ impl Renderer {
         let params = empty(d, "sample weight and channel", B::UNIFORM | B::COPY_DST, 16);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("linear shutter integration"),
-            source: w::ShaderSource::Wgsl(include_str!("shaders/cinema.wgsl").into()),
+            source: w::ShaderSource::Wgsl(world::wgsl!("shaders/cinema.wgsl").into()),
         });
         let resolve = cs(d, &shader, "accumulate");
         let channels = channels(d, &self.targets, &resolve, &sum, &params);

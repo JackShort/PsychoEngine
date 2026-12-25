@@ -625,7 +625,7 @@ impl Transport{
        (statics,covered_statics)
    };
    let carry={
-       let pipeline=cs(d,&module(d,"moved origin",include_str!("shaders/probe_carry.wgsl").into()),"carry_probes");
+       let pipeline=cs(d,&module(d,"moved origin",world::wgsl!("shaders/probe_carry.wgsl").into()),"carry_probes");
        let by=empty(d,"moved origin",B::UNIFORM|B::COPY_DST,16);
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)

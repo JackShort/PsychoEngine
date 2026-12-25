@@ -22,7 +22,7 @@ pub fn reach(weight: f32, focal: f32, distance: f32) -> f32 {
 pub fn source() -> String {
     let rows = taps().map(|[r, turn]| format!("vec2f({r:.5},{turn:.5})")).join(",");
     let table = format!("const SKIN_COUNT={TAPS}u;\nconst SKIN_TAPS=array<vec2f,{TAPS}>({rows});");
-    include_str!("shaders/skin.wgsl").replace("/*SKIN_TAPS*/", &table)
+    world::wgsl!("shaders/skin.wgsl").replace("/*SKIN_TAPS*/", &table)
 }
 /// The pass adds what scattering changes to the opaque colour and leaves
 /// that target's alpha, the ambient share, alone.

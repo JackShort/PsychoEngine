@@ -26,24 +26,15 @@ use wgpu::{
 };
 
 /// Embedded WGSL source for analytic & stateful GPU particle simulation compute passes.
-pub const EMISSION_WGSL: &str = concat!(
-    include_str!("../../shaders/particle_sheet_table.wgsl"),
-    include_str!("../../shaders/emission.wgsl")
-);
+pub const EMISSION_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/emission.wgsl");
 /// Embedded WGSL source of the passes that sort particles that play a sheet.
-pub const PARTICLE_ORDER_WGSL: &str = concat!(
-    include_str!("../../shaders/particle_sheet_table.wgsl"),
-    include_str!("../../shaders/particle_order.wgsl")
-);
+pub const PARTICLE_ORDER_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/particle_order.wgsl");
 /// Embedded WGSL snippet linked into `particles.wgsl` when an emitter has a `sheet`.
-pub const PARTICLE_SHEETS_WGSL: &str = concat!(
-    include_str!("../../shaders/particle_sheet_table.wgsl"),
-    include_str!("../../shaders/particle_sheets.wgsl")
-);
+pub const PARTICLE_SHEETS_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/particle_sheets.wgsl");
 /// Embedded WGSL source for world-space particle billboards, ribbons, sparks, and ground marks.
-pub const PARTICLES_WGSL: &str = include_str!("../../shaders/particles.wgsl");
+pub const PARTICLES_WGSL: &str = world::wgsl!("../../shaders/particles.wgsl");
 /// Embedded WGSL lamp-lighting snippet linked into `particles.wgsl` when `sceneLight` is used.
-pub const PARTICLE_LAMPS_WGSL: &str = include_str!("../../shaders/particle_lamps.wgsl");
+pub const PARTICLE_LAMPS_WGSL: &str = world::wgsl!("../../shaders/particle_lamps.wgsl");
 
 /// `particles.wgsl` linked for what the emitters of a scene ask of the draw.
 pub fn particle_shader(look: ParticleLook) -> String {
@@ -61,7 +52,7 @@ pub fn particle_shader(look: ParticleLook) -> String {
         source = swap(source, card, "");
         source = swap(source, "fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}", PARTICLE_SHEETS_WGSL);
         if look.detail {
-            let maps = include_str!("../../shaders/particle_sheets_detail.wgsl");
+            let maps = world::wgsl!("../../shaders/particle_sheets_detail.wgsl");
             source = swap(source, "/*OE_SHEET_DETAIL*/", maps);
             source = swap(
                 source,

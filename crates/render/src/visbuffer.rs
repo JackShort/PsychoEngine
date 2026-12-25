@@ -46,7 +46,7 @@ pub(crate) struct VisPrograms {
 
 impl VisPrograms {
     pub(crate) fn new(d: &Device) -> Self {
-        let module = shader(d, "visibility buffer rasterizer", include_str!("shaders/vis_raster.wgsl"), false);
+        let module = shader(d, "visibility buffer rasterizer", world::wgsl!("shaders/vis_raster.wgsl"), false);
         Self {
             raster_depth: cs(d, &module, "vis_raster_depth"),
             raster_payload: cs(d, &module, "vis_raster_payload"),
