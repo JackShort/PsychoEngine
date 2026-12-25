@@ -304,6 +304,7 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
  for(page,bytes)in crate::work::spread(&model_pages,|(_,g)|g.size(),|(id,g)|{let(page,bytes)=g.encode(*id,"",*id);(page.by_contents(),bytes)}){
     index.pages.push(page);pages.push(bytes);
  }
+ crate::work::let_go(model_pages);
  Ok(Package{index,pages,room})
 }
 fn proxies(out:&mut Vec<BoxProxy>,m:Mat4,p:&Prop,id:u32,mesh:&Mesh){
