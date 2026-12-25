@@ -21,6 +21,7 @@ mod instance;
 mod journal;
 mod levels;
 mod notices;
+mod opening;
 mod pacing;
 mod placement;
 mod platform;

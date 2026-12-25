@@ -3852,10 +3852,9 @@ impl Runtime {
         self.navigate(|next| next.seek(tick).map(|_| ()), None)?;
         Ok(self.game.tick())
     }
-    /// Returns the tick the recording reaches. With `rewind` the game is
-    /// left at tick zero so the recording can be watched. `state` is what `build` kept beside
-    /// the recording. An empty one costs a replay.
-    pub fn restore(&mut self, record: &str, state: &[u8], build: &str, rewind: bool, interface: Option<&str>) -> Res<u32> {
+    /// Go on with the run of a save, which `Opening` gave. Returns its tick. With `rewind` the
+    /// game is left at tick zero so the recording can be watched.
+    pub fn restore(&mut self, run: world::Run<world::Resting>, rewind: bool, interface: Option<&str>) -> Res<u32> {
         let mut until = 0;
         let has_ui = self.interface.is_some();
         let mut commit = |view: &mut View| -> Res<()> {
@@ -3870,7 +3869,7 @@ impl Runtime {
         };
         self.navigate(
             |next| {
-                next.open_save(record, state, build)?;
+                next.take_run(run.wake()?)?;
                 until = next.tick();
                 if rewind {
                     next.seek(0)?;

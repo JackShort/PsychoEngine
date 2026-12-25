@@ -203,6 +203,9 @@ fn follows(earlier: &Value, later: &Value) -> bool {
         && all[first.len()..].iter().all(|input| input["tick"].as_u64() >= Some(at))
 }
 
+/// What was noted of the recovery before the player took it up.
+pub struct Taken([(String, Option<String>); 2]);
+
 /// One written generation of a slot.
 fn mark(simulation: &str, slot: &str, item: &Value) -> String {
     format!("{simulation}.{}.{slot}", item["generation"])
@@ -453,13 +456,24 @@ impl Saves {
     }
     /// The player takes it up. If the game ends twice without a word on the way there, it is offered
     /// no longer.
-    pub fn recovery_taken(&self) {
-        let Some(item) = self.open("recovery") else { return };
+    pub fn recovery_taken(&self) -> Option<Taken> {
+        let item = self.open("recovery")?;
         let (key, generation) = (format!("{}recovery-taken", self.prefix), item["generation"].to_string());
+        let before = Taken([key.clone(), self.seen_key()].map(|key| (key.clone(), self.store.get(&key))));
         if self.store.get(&key).is_some_and(|taken| taken == generation) {
             self.recovery_seen();
         } else {
             let _ = self.store.set(&key, &generation);
+        }
+        Some(before)
+    }
+    /// The player turned back on the way there. That was no try.
+    pub fn recovery_left(&self, before: Taken) {
+        for (key, value) in before.0 {
+            match value {
+                Some(value) => drop(self.store.set(&key, &value)),
+                None => self.store.remove(&key),
+            }
         }
     }
     /// What an error left behind, unless a game was played and closed in order since.
@@ -657,9 +671,18 @@ mod tests {
         // The next error leaves a new one.
         saves.keep_recovery(&json!({"tick":4,"record":record(4)}), None).unwrap();
         assert_eq!(saves.recovery().unwrap().tick(), 4);
-        // The game ended on the way there. It gets a second try and no third.
+        // Turning back is no try, however often. The game ended on the way there: it gets a second try
+        // and no third.
+        let turn_back = |saves: &Saves| {
+            for _ in 0..3 {
+                saves.recovery_left(saves.recovery_taken().unwrap());
+                assert!(saves.recovery().is_some());
+            }
+        };
+        turn_back(&saves);
         saves.recovery_taken();
         assert!(saves.recovery().is_some());
+        turn_back(&saves);
         saves.recovery_taken();
         assert!(saves.recovery().is_none());
         // Another error within a minute of taking it up, and one later.
