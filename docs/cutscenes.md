@@ -6,38 +6,98 @@ For films from recorded takes see [cinema.md](cinema.md). A web page that hosts 
 
 ## A first cutscene
 
-[cutscene.psy](../examples/programs/cutscene.psy) builds a small scene with a gate, plays its cutscene to the end in one run, skips it in another and compares the two. Run it on a blank project with `script.run`. The parts that matter:
+[cutscene.psy](../examples/programs/cutscene.psy) is a small game with one cutscene. You walk to a gate, see it open and walk through. Make a blank project, open its `main` branch, run the program and play:
+
+```sh
+pe project.create --path "$PWD/gate" --template blank --key create-gate
+pe session.open --project "$PWD/gate" --branch main --key open-gate
+# Set SID from the returned session field.
+pe --session "$SID" script.run cutscene.psy --key gate
+pe play "$PWD/gate"
+```
+
+Walk with D. Space skips the cutscene. The program also played the game twice by itself, once watching and once skipping, and its reply shows that both ended the same.
+
+A cutscene has three parts: a sequence that says what is seen, a command that starts it, and a hook that hears when it is over.
+
+### What is seen
+
+A **sequence** is a list of **shots**, and a shot is one view without a cut. Time is counted in **frames**. `fps: [24, 1]` means 24 frames a second, so frames 0 to 48 are the first two seconds. Sequences have names and are part of `play`:
 
 ```json
-{"play": {
-  "controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]},
-  "sequences": {"gate": {
-    "version": 1, "fps": [24, 1],
-    "shots": [
-      {"id": "approach", "range": [0, 48], "tracks": {
-        "fov": 38, "target": [3, 1.2, 0],
-        "eye": {"keys": [{"frame": 0, "value": [-1, 1, 5]}, {"frame": 48, "value": [1, 2, 4]}]}}},
-      {"id": "opening", "range": [48, 120],
-        "tracks": {"eye": [4.6, 0.5, 2.6], "target": [3, 1.6, 0], "fov": 45},
-        "actors": {"gate": {"tracks": {"translation": {"keys": [{"frame": 54, "value": [3, 1, 0]}, {"frame": 108, "value": [3, 3.2, 0]}]}}}}}
-    ],
-    "markers": [{"frame": 108, "label": "open"}],
-    "cues": [{"frame": 54, "cue": "thud"}]
-  }}
-}}
+{"sequences": {"gate": {
+  "version": 1, "fps": [24, 1],
+  "shots": [
+    {"id": "approach", "range": [0, 48], "tracks": {
+      "fov": 38, "target": [3, 1.4, 0],
+      "eye": {"interpolation": "cubic", "keys": [
+        {"frame": 0, "value": [-2, 1, 3]}, {"frame": 48, "value": [0, 1.8, 1.8]}]}}},
+    {"id": "opening", "range": [48, 120],
+      "tracks": {"eye": [6.5, 0.6, 1.4], "target": [3, 1.4, 0], "fov": 45},
+      "actors": {"gate": {"tracks": {"translation": {"interpolation": "cubic", "keys": [
+        {"frame": 54, "value": [3, 1, 0]}, {"frame": 108, "value": [3, 3.1, 0]}]}}}}}
+  ],
+  "markers": [{"frame": 54, "label": "moving"}, {"frame": 108, "label": "open"}],
+  "cues": [{"frame": 54, "cue": "rumble"}]
+}}}
 ```
+
+A **track** is one thing that a shot sets. It is a fixed value, or `keys` with values at certain frames. Between two keys the value changes evenly. With `interpolation: "cubic"` it starts and stops gently, and with `"hold"` it jumps at the next key. In the first shot the camera (`eye`) moves and looks at the gate (`target`). The second shot starts at frame 48 from another place, which is the cut. There the camera stands still and the gate rises.
+
+`actors` moves things of the scene by their id. They need a `Driver` component, which can be empty. A **marker** is a name for a frame that scripts hear about. A **cue** plays a sound of `play.audio`.
+
+### What starts it, and what comes after
+
+A behavior or the world script starts the sequence. If you haven't written one yet, read [sdk.md](sdk.md) first. In the example it sits on an invisible box in front of the gate, whose `Body` has `sensor: true`, so it feels the player come in:
 
 ```js
 return {
   onTrigger(c, touch) {
-    if (touch.phase === "begin" && !c.sequence())
-      c.playSequence("gate", {blendIn:20, blendOut:30, holdInput:true, skip:"skip"})
+    if (touch.phase !== "begin" || c.state.seen || c.sequence()) return
+    c.playSequence("gate", {blendIn:20, holdInput:true, skip:"skip"})
   },
   onSequence(c, event) {
-    if (event.type === "end") c.state.opened = true
+    if (event.type === "end") c.state.seen = true
   }
 }
 ```
+
+`c.sequence()` is there so that a cutscene that plays isn't started again. The picture takes 20 ticks to go from the game's camera to the first shot, a third of a second, as the world always has 60 ticks a second. `blendOut` would do the same on the way back. The camera goes in a straight line, and here a pillar of the gate is in between, so the example cuts back instead. `holdInput` keeps the player from walking on unseen. `skip: "skip"` lets the control with the id `skip` end it:
+
+```json
+{"controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]}}
+```
+
+`onSequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task.
+
+### See it without playing
+
+To set up a shot you don't have to walk there each time. This program for `script.run` walks to the gate and takes pictures at four ticks: on the way in, on both sides of the cut and back in the game.
+
+```js
+return (await call("render.sweep", {
+  series: [{
+    commands: [{tick: 1, action: "input", input: {moveX: 1}}],
+    samples: [
+      {tick: 30, label: "way in"}, {tick: 138, label: "before the cut"},
+      {tick: 140, label: "after the cut"}, {tick: 330, label: "game again"}
+    ]
+  }],
+  resolution: [640, 360], columns: 2, requestKey: ctx.task + "/look"
+})).previews
+```
+
+### If it doesn't show
+
+| What you see | Why |
+| --- | --- |
+| Nothing happens | The actor's `Driver` doesn't name the behavior in `bindings`, or the behavior has a list of `hooks` without the one that starts it. If `run.events` has a `sequence.start`, it did play. |
+| `end` is never heard | The behavior has a list of `hooks` without `onSequence`, or the sequence was stopped, which gives `stop`. |
+| It starts over and over | The command is given in every tick, for example in `step`. Ask `c.sequence()` or keep a note in `c.state`. |
+| An actor doesn't move | The shot on screen has no track for it. Each shot has its own `actors`. |
+| The picture jumps from the game to the cutscene | `blendIn` is 0, which is a cut. |
+| The camera flies through a wall | It goes in a straight line for `blendIn` and `blendOut`. Leave the option out for a cut. |
+| The key doesn't skip | `skip` is `true`, which allows only the command. Give the control's id. |
 
 ## Commands
 
@@ -58,7 +118,7 @@ return {
 
 A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given.
 
-In a game without the SDK, `step(f)` returns `sequence:{play:"gate", blendIn:20}`, `{skip:true}` or `{stop:true}` and reads `f.sequenceState` and `f.sequenceEvents`.
+The world script of a game with the SDK has the same calls on its `f`, as in `f.sequence()`. In a game without the SDK, `step(f)` returns `sequence:{play:"gate", blendIn:20}`, `{skip:true}` or `{stop:true}` and reads `f.sequenceState` and `f.sequenceEvents`.
 
 ## Events
 

@@ -11,6 +11,8 @@ fn the_cutscene_example_ends_the_same_after_a_skip() -> Result<()> {
     assert_eq!(result["same"], true, "{done}");
     assert_eq!(result["watched"]["end"]["state"], json!({"seen": true, "last": "open"}));
     assert_eq!(result["watched"]["during"]["shot"], "approach");
+    assert_eq!(result["watched"]["message"], "Space skips");
+    assert_eq!(result["watched"]["won"], "You are through the gate.");
     let kinds = |run: &str| -> Vec<String> {
         let rows = result[run]["events"].as_array().unwrap().iter();
         rows.map(|e| e["kind"].as_str().unwrap().trim_start_matches("sequence.").to_string()).collect()
@@ -19,8 +21,7 @@ fn the_cutscene_example_ends_the_same_after_a_skip() -> Result<()> {
     assert_eq!(kinds("skipped"), ["start", "skip", "marker", "marker", "end"]);
 
     let report = lab.call("qa.check", json!({"revision": result["revision"]}))?;
-    let ours = |i: &&Value| i["target"].as_str().is_some_and(|t| t.contains("sequences"));
-    assert_eq!(report["issues"].as_array().unwrap().iter().filter(ours).count(), 0, "{report}");
+    assert_eq!(report["issues"], json!([]), "{report}");
 
     let (db, _) = lab.service.connect(&lab.session)?;
     let p = store::read(&db.sql, result["revision"].as_str().unwrap())?;

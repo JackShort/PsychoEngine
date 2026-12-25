@@ -488,6 +488,7 @@ interface SequenceOptions {
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[], progress?:StoredProgress,
   joints?:Record<string,JointReading>, jointBreaks?:JointBreakEvent[],
+  /** Only without the SDK. With it, call `sequence()` and listen with `onSequence`. */
   sequenceState?:SequenceState, sequenceEvents?:SequenceEvent[],
   params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
