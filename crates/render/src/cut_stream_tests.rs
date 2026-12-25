@@ -84,8 +84,12 @@ impl Rig {
     }
     /// The picture is 1000 pixels wide for a metre at a metre away.
     fn look(&mut self, away: f32, again: bool) -> Look {
+        self.look_at([0., away], again)
+    }
+    /// The same with the model this far to the side and away.
+    fn look_at(&mut self, [side, away]: [f32; 2], again: bool) -> Look {
         self.jobs.reset();
-        self.jobs.submit(0, 0, Mat4::from_translation(vec3(0., 0., -away)));
+        self.jobs.submit(0, 0, Mat4::from_translation(vec3(side, 0., -away)));
         self.cuts.prepare(&self.q, &self.jobs, -1., false, 1.);
         let frame = crate::lighting::Frame {
             clip: Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1., 0.07),
@@ -196,23 +200,25 @@ fn a_level_that_is_not_there_leaves_the_finer_picture_as_it_is() {
 fn a_level_that_is_exact_enough_shows_while_the_cut_waits_for_pages() {
     // The root is far coarser than the finer level, and smaller.
     let Some(mut r) = Rig::of(group_from(150, 0.1)) else { return };
-    for again in [false, true] {
+    // In the middle of the picture, where the level is clear before the walk, and across its
+    // edge, where a cut may be smaller.
+    for (again, at) in [(false, [0., 30.]), (true, [0., 30.]), (false, [45., 45.]), (true, [45., 45.])] {
         for p in [LEAVES, ROOT, FINE] {
             r.cuts.evict(&r.q, p);
         }
         r.load(ROOT);
-        let l = r.look(30., again);
+        let l = r.look_at(at, again);
         assert_eq!(l.drawn, corners(8, 50));
         assert!(l.asked(LEAVES) >= MISSING);
         r.load(FINE);
-        let l = r.look(30., again);
+        let l = r.look_at(at, again);
         assert_eq!(l.drawn, corners(9, 80));
         assert!(l.held(FINE) && !l.held(ROOT) && l.feedback[7] == 0);
         // Whether the cut is smaller shows once the leaves are there. Nothing
         // has to leave for that.
-        assert_eq!(l.asked(LEAVES), SPARE);
+        assert_eq!(l.asked(LEAVES), if at[0] == 0. { 0 } else { SPARE });
         r.load(LEAVES);
-        let l = r.look(30., again);
+        let l = r.look_at(at, again);
         assert_eq!(l.drawn, corners(9, 80));
         assert!(l.held(FINE) && !l.held(LEAVES));
         // From close by the level is too coarse as well.

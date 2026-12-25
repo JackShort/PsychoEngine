@@ -184,7 +184,7 @@ pub(crate) mod live_shader_tests {
     #[test]
     fn walks_without_a_limit_only_go_forward() {
         for (name, source, jumps) in [
-            ("probes.wgsl", include_str!("shaders/probes.wgsl"), 3),
+            ("probes.wgsl", include_str!("shaders/probes.wgsl"), 5),
             ("reference.wgsl", include_str!("shaders/reference.wgsl"), 2),
         ] {
             assert_eq!(source.matches(".lo.w)").count(), jumps, "{name}");
