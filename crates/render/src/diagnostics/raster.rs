@@ -310,7 +310,7 @@ impl Stages {
                     buf(44, &s.local.book),
                     tex(45, &s.local.profiles.view),
                     buf(46, &s.local.tables),
-                    tex(47, s.clouds.shadow_view()),
+                    tex(47, s.sky_shadow_view()),
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);

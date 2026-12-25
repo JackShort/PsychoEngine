@@ -111,12 +111,12 @@ pub(crate) fn prepare(source: &Project, p: &Project, cast: &crate::arcade::Cast,
 impl Model {
     /// World-space pose of each linked node, in link order, as the model is
     /// shown with these presentations at this tick.
-    pub(crate) fn bones(
+    pub(crate) fn bones<'a>(
         &self,
-        poses: &BTreeMap<String, Presentation>,
+        pose: impl FnOnce(&str) -> Option<&'a Presentation>,
         tick: u32,
     ) -> Result<Vec<super::ragdoll::BonePose>> {
-        let source = self.anchor.controller.as_ref().and_then(|id| poses.get(id));
+        let source = self.anchor.controller.as_ref().and_then(|id| pose(id));
         let fallback = Presentation {
             visible: self.anchor.visible,
             seconds: tick as f32 / crate::HZ as f32,
@@ -540,7 +540,7 @@ impl Catalog {
         actor_id: &str,
         model: &ActorModel,
         poses: &BTreeMap<String, Presentation>,
-        previous: Option<&BTreeMap<String, Presentation>>,
+        previous: Option<&crate::Patched<Presentation>>,
         tick: u32,
         subtick: (f32, u16),
         cache: &PoseCache,
@@ -684,7 +684,7 @@ impl Catalog {
         &self,
         physics: &Physics,
         poses: &BTreeMap<String, Presentation>,
-        previous: Option<&BTreeMap<String, Presentation>>,
+        previous: Option<&crate::Patched<Presentation>>,
         tick: u32,
         subtick: (f32, u16),
         cache: &PoseCache,
@@ -792,7 +792,7 @@ impl Catalog {
         &self,
         physics: &Physics,
         poses: &BTreeMap<String, Presentation>,
-        previous: Option<&BTreeMap<String, Presentation>>,
+        previous: Option<&crate::Patched<Presentation>>,
         tick: u32,
         subtick: (f32, u16),
         cache: &PoseCache,
@@ -1030,7 +1030,7 @@ pub(crate) fn query_physics_at(
     stage: &Stage,
     physics: &Physics,
     poses: &BTreeMap<String, Presentation>,
-    previous: Option<&BTreeMap<String, Presentation>>,
+    previous: Option<&crate::Patched<Presentation>>,
     tick: u32,
     frame_cache: &FrameQueries,
     pose_cache: &PoseCache,

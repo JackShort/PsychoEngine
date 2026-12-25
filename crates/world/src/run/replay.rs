@@ -163,6 +163,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_goes_back_to_any_tick_from_few_snapshots() {
+        let mut run = game("");
+        play(&mut run, 3_200);
+        let kept: Vec<u32> = run.cache.iter().map(|s| s.state.tick).collect();
+        assert_eq!(kept, [vec![120], (1..=13).map(|i| i * 240).collect()].concat());
+        assert_eq!([100, 200, 700, 3_100].map(|t| run.nearest(t)), [0, 120, 480, 2_880]);
+        let mut fresh = game("");
+        play(&mut fresh, 1_130);
+        run.seek(1_130).unwrap();
+        assert_eq!(run.saved().unwrap(), fresh.saved().unwrap());
+        // From there on it keeps them close together again.
+        play(&mut run, 200);
+        assert_eq!(run.nearest(1_329), 1_320);
+    }
+    #[test]
     fn a_replay_in_parts_ends_as_the_same_run() {
         fn moves<T: Send>(v: T) -> T {
             v

@@ -14,6 +14,7 @@ pub(super) enum Pass {
     DistantShadows,
     LocalShadows,
     CloudShadow,
+    HazeShadow,
     Bounce,
     Rtt(usize),
     Depth,
@@ -227,6 +228,11 @@ impl Renderer {
             out.image("cloudShadow", self.steady.clouds.shadow_image(), true);
             illumination.push("cloudShadow");
         }
+        let haze_shadow = self.frame.haze_ctrl.x > 0.;
+        if haze_shadow && let Some(image) = self.steady.haze.image() {
+            out.image("softShadow", image, true);
+            illumination.push("softShadow");
+        }
         if cloud_active {
             out.image("cloudHistory", t.clouds.hist_image(i), true);
             out.image("cloudMeta", t.clouds.meta_image(i), true);
@@ -371,6 +377,7 @@ impl Renderer {
                     if cloud_shadow { &["cloudShadow"] } else { &[] },
                     &["cloud LUTs"],
                 ),
+                Pass::HazeShadow => out.stage("softShadow", "render", &[], &["softShadow"], &["draw lists", "materials"]),
                 Pass::Bounce => out.stage(
                     "indirect",
                     "compute",
@@ -518,6 +525,9 @@ impl Renderer {
                     if cloud_shadow {
                         reads.push("cloudShadow");
                     }
+                    if haze_shadow {
+                        reads.push("softShadow");
+                    }
                     out.stage(
                         "volumeLighting",
                         "compute",
@@ -566,6 +576,9 @@ impl Renderer {
                     }
                     if cloud_shadow {
                         reads.push("cloudShadow");
+                    }
+                    if haze_shadow {
+                        reads.push("softShadow");
                     }
                     if cloud_active {
                         reads.push("cloudHistory");

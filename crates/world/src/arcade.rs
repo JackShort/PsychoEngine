@@ -124,7 +124,8 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub wetness_direct:Option<bool>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
- #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub materials:BTreeMap<String,MaterialOverride>,
+ /// Shared with the tick before and with what is drawn until it changes.
+ #[serde(default,skip_serializing_if="crate::visual::no_overrides")] pub materials:crate::visual::MaterialOverrides,
  /// Set only in what [`State::presentation`] returns, for a model that has broken.
  #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
@@ -132,16 +133,61 @@ crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,v
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
 crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces);
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:Default::default(),pieces:None}}
+}
+/// What the actors show in one picture. Whoever asks for them in the order of
+/// their ids, which most do, finds each with one comparison instead of a search.
+pub struct Shown<'a>{
+    frame:Option<&'a Arcade>,
+    alpha:f32,
+    rows:Vec<(&'a str,&'a Presentation,&'a Presentation)>,
+    /// The row after the one that was found last. Threads may disturb each other here, which costs them a search.
+    next:std::sync::atomic::AtomicUsize,
+}
+impl Shown<'_>{
+ pub fn get(&self,id:&str)->Option<Presentation>{
+    use std::sync::atomic::Ordering::Relaxed;
+    // Only a few others lie between two that somebody asks for one after the other.
+    let from=self.next.load(Relaxed);
+    let near=self.rows.iter().skip(from).take(8).position(|r|r.0>=id).filter(|&i|i>0||self.rows[from].0==id);
+    let at=match near{
+        Some(i) if self.rows[from+i].0==id=>from+i,
+        _=>self.rows.binary_search_by(|r|r.0.cmp(id)).ok()?,
+    };
+    self.next.store(at+1,Relaxed);
+    let (id,current,previous)=self.rows[at];
+    // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
+    if !current.visible{
+        let (translation,rotation,scale)=(current.translation,current.rotation,current.scale);
+        return Some(Presentation{translation,rotation,scale,visible:false,..Default::default()})
+    }
+    Some(self.frame?.shown(id,current,previous,self.alpha))
+ }
+}
+impl Arcade{
+ fn shown(&self,id:&str,current:&Presentation,previous:&Presentation,alpha:f32)->Presentation{
+    let alpha=alpha.clamp(0.,1.);
+    let mut pose=current.sample(previous,alpha);
+    pose.visible&=self.physics.pose(id).is_none_or(|b|b.enabled);
+    pose.pieces=self.native_states.pieces(id,alpha);
+    pose
+ }
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
     let frame=self.play.as_ref()?;
     let current=frame.poses.get(id)?;
-    let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
-    pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
-    pose.pieces=frame.native_states.pieces(id,alpha.clamp(0.,1.));
-    Some(pose)
+    Some(frame.shown(id,current,frame.previous.get(id).unwrap_or(current),alpha))
+ }
+ /// The same for all actors of a picture. See [`Shown`].
+ pub fn shown(&self,alpha:f32)->Shown<'_>{
+    let frame=self.play.as_ref();
+    let mut rows=Vec::with_capacity(frame.map_or(0,|f|f.poses.len()));
+    if let Some(f)=frame{
+        let mut previous=f.previous.along();
+        rows.extend(f.poses.iter().map(|(id,current)|(id.as_str(),current,previous(id).unwrap_or(current))));
+    }
+    Shown{frame,alpha,rows,next:Default::default()}
  }
  /// Whether a simulation shows the pieces of this entity's model instead of the whole. See [`crate::visual::Form`].
  pub fn broken(&self,id:&str)->bool{
@@ -352,7 +398,7 @@ impl EmitterSpec{
                 .collect();
             chain.into_iter().rev().reduce(|a, b| a * b).unwrap()
         }
-        entities.iter().filter_map(|e|{
+        let mut list:Vec<Self>=entities.iter().filter_map(|e|{
             let emitter=e.components.emitter.as_ref()?;
             let config=emitter.simulation.as_ref()?;
             let world_m=world_mat(terrain, cast, e);
@@ -387,7 +433,10 @@ impl EmitterSpec{
                 base_linear_color:hex_to_linear(&emitter.color),
                 config:config.clone(),
             })
-        }).collect()
+        }).collect();
+        // In the order of their actors, so that a tick can walk along the tables of those.
+        list.sort_by(|a,b|(&a.mount_actor,&a.id).cmp(&(&b.mount_actor,&b.id)));
+        list
     }
 }
 
@@ -514,6 +563,8 @@ impl Stage{
 pub struct Lens{
     pub eye:[f32;3],pub target:[f32;3],pub fov:f32,
     #[serde(default)] pub roll:f32,
+    /// What is up in the picture before `roll` turns it. Without it that is +Y, or -Z straight up and down.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub up:Option<[f32;3]>,
     #[serde(default)] pub cut:bool,
     #[serde(default)] pub focus:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
@@ -526,6 +577,8 @@ pub struct Lens{
     #[serde(default,skip_serializing_if="Option::is_none")] pub arm:Option<Box<CameraArm>>,
     /// What the lights of a shot do to the picture.
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub film_lights:Vec<crate::sequence::lights::Cue>,
+    /// How loud a shot makes the mix that the game and the player set.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub gains:Option<crate::audio::Gains>,
 }
 impl Lens{
     pub fn validate(&self)->Result<()>{
@@ -537,6 +590,8 @@ impl Lens{
         }
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
+        if self.gains.is_some_and(|g|!g.valid()){return Err("camera gains must be 0 to 4".into())}
+        if self.up.is_some_and(|v|!v.iter().all(|x|x.abs()<=1e3)||Vec3::from_array(v).length_squared()<1e-6){return Err("camera.up needs a direction".into())}
         crate::sequence::lights::validate(&self.film_lights)?;
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
@@ -545,6 +600,10 @@ impl Lens{
             return Err("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus".into())
         }
         Ok(())
+    }
+    /// What is up in the picture before `roll` turns it.
+    pub fn upright(&self)->Vec3{
+        upright(self.up,(Vec3::from_array(self.target)-Vec3::from_array(self.eye)).normalize_or(Vec3::NEG_Z))
     }
     pub fn interpolated(&self,old:&Self,alpha:f32)->Self{
         if self.cut||alpha>=1.{return self.clone()}
@@ -555,13 +614,18 @@ impl Lens{
         let optics=match (old.optics,self.optics){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.optics};
         let mut arm=self.arm.clone();
         if let (Some(now),Some(before))=(&mut arm,&old.arm){now.interpolate_subjects(before,alpha)}
+        let gains=match (old.gains,self.gains){(None,None)=>None,(a,b)=>Some(a.unwrap_or_default().blend(b.unwrap_or_default(),alpha))};
+        let up=match (old.up,self.up){
+            (None,None)=>None,
+            _=>Some(old.upright().lerp(self.upright(),alpha)).filter(|v|v.length_squared()>1e-4).map(|v|v.normalize().to_array()).or(self.up),
+        };
         let viewmodel_fov=match (old.viewmodel_fov,self.viewmodel_fov){
             (None,None)=>None,
             (Some(a),Some(b))=>Some(lerp(a,b)),
             (Some(a),None)=>Some(lerp(a,self.fov.clamp(10.,120.))),
             (None,Some(b))=>Some(lerp(old.fov.clamp(10.,120.),b)),
         };
-        let result=Self{grade,optics,arm,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
+        let result=Self{grade,optics,arm,gains,up,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
             roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),
             near_meters:clip(old.near_meters,self.near_meters,crate::DEFAULT_NEAR_METERS),
             far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
@@ -570,6 +634,12 @@ impl Lens{
             viewmodel:self.viewmodel,cut:false,film_lights:crate::sequence::lights::blend(&self.film_lights,&old.film_lights,alpha)};
         if result.validate().is_ok(){result}else{self.clone()}
     }
+}
+
+/// The up axis of a view. One along the view itself doesn't count.
+pub fn upright(up:Option<[f32;3]>,ahead:Vec3)->Vec3{
+    let own=up.map(|v|Vec3::from_array(v).normalize_or_zero()).filter(|v|ahead.cross(*v).length_squared()>1e-8);
+    own.unwrap_or(if ahead.y.abs()>0.99995{Vec3::NEG_Z}else{Vec3::Y})
 }
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -586,7 +656,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")] pub locks:Option<Locks>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather:Option<crate::climate::Weather>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather_blend:Option<crate::climate::Transition>,
-    pub state:Value,pub ui:Value,
+    pub state:crate::Lent<Value>,pub ui:Value,
     pub camera:Lens,pub previous_camera:Lens,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
@@ -599,7 +669,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
     pub poses:crate::Shared<Presentation>,
-    pub previous:crate::Shared<Presentation>,
+    pub previous:crate::Patched<Presentation>,
     /// Parent-relative local transforms for Scene Graph child entities (empty in v1).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub locals:BTreeMap<String,Transform>,
@@ -611,7 +681,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
+    #[serde(default,skip_serializing_if="crate::shared::none")]pub emitter_trails:crate::Shared<crate::particles::EmitterTrail>,
     /// Presentation-only births that the trails above leave out. Never serialized, hashed or compared.
     #[serde(skip)]pub emission:crate::particles::Ledger,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
@@ -859,7 +929,7 @@ impl Arcade{
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
                 viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
-                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true,film_lights:vec![]}
+                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,up:None,focus:0.,cut:true,film_lights:vec![],gains:None}
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);
@@ -988,8 +1058,8 @@ impl Arcade{
         let previous_render_targets=render_targets.clone();
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone().into(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state:state.into(),
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:Default::default(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1122,22 +1192,29 @@ impl Arcade{
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
         use crate::particles::Scale;
+        let mut poses=crate::shared::Along::new(&self.poses);
+        let mut before=self.previous.along();
+        let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
+        // Several can stand on the same actor, one after the other.
+        let mut last:(Option<&str>,_)=(None,(None,None,false));
         for spec in &stage.emitters{
             let local=spec.config.space==crate::particles::Space::Local;
-            let member=spec.mount_actor.as_ref().is_none_or(|id|{
-                self.sdk.as_ref().is_none_or(|s|s.members.contains_key(id))&&self.poses.contains_key(id)
-            });
+            if let Some(id)=spec.mount_actor.as_deref().filter(|id|last.0!=Some(id)){
+                last=(Some(id),(poses.get(id),before(id),members.as_mut().is_none_or(|m|m.get(id).is_some())));
+            }
+            let (pose,prev,listed)=if spec.mount_actor.is_some(){last.1}else{(None,None,true)};
+            let member=spec.mount_actor.is_none()||listed&&pose.is_some();
             if local{
-                let pose=spec.mount_actor.as_ref().filter(|_|spec.direct).and_then(|id|self.poses.get(id));
+                let pose=pose.filter(|_|spec.direct);
                 let (rate,scale)=pose.and_then(|p|p.emitter.as_ref())
                     .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
                 self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config);
                 continue
             }
             let (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
-                if member && let Some(pose)=self.poses.get(actor_id){
+                if member && let Some(pose)=pose{
                     let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
-                    let prev=self.previous.get(actor_id).unwrap_or(pose);
+                    let prev=prev.unwrap_or(pose);
                     let (pos,rot,prev_pos,prev_rot)=if spec.direct{
                         (pose.translation,pose.rotation,prev.translation,prev.rotation)
                     }else{
@@ -1243,10 +1320,12 @@ impl Arcade{
         let (mut frame,rows,_)=self.frame_parts(stage,tick,seed,previous,previous_xr)?;
         frame["actors"]=crate::rules::FrameActors::json(&rows)?;
         frame["contacts"]=json!(self.physics.pending_contacts());
+        frame["state"]=Value::clone(&self.state);
         Ok(frame)
     }
     /// The frame with its actors apart, and how many actors can receive one. The frame holds an
-    /// empty object in their place, and no contacts.
+    /// empty object in their place, and no contacts. A call of the SDK takes the state from the
+    /// game, so for one it is nothing here.
     fn frame_parts<'a>(&'a self,stage:&'a Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,rows::Rows<'a>,usize)>{
         let mut shown=vec![];
         let sdk_managed=stage.plan.is_some();
@@ -1287,7 +1366,7 @@ impl Arcade{
         if !self.subtick.is_empty(){frame["subtick"]=crate::network_view::subtick_json(&self.subtick)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
-        frame["state"]=self.state.clone();
+        if !sdk_managed{frame["state"]=Value::clone(&self.state);}
         frame["actors"]=json!({});
         // Behaviors read joints too, whatever the world script leaves out.
         let wanted=match &stage.plan{
@@ -1316,7 +1395,7 @@ impl Arcade{
     /// so active ragdoll motor springs track the pure animated pose.
     fn animated_ragdoll_bones(&mut self,model:&crate::physics::animated::Model,actor:&str,tick:u32)->Result<Vec<physics::ragdoll::BonePose>>{
         let saved=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()).and_then(|a|a.ragdoll.take());
-        let result=model.bones(&self.poses,tick);
+        let result=model.bones(|id|self.poses.get(id),tick);
         if let Some(r)=saved && let Some(a)=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()){
             a.ragdoll=Some(r);
         }
@@ -1357,7 +1436,7 @@ impl Arcade{
                     if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
                     let started=if let Some(model)=models.get(&link.actor){
                         let now=self.animated_ragdoll_bones(model,&link.actor,tick)?;
-                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
+                        let before=model.bones(|id|self.previous.get(id),tick.saturating_sub(1))?;
                         link.enter(&mut self.physics,&now,&before)
                     }else{
                         let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
@@ -1448,7 +1527,7 @@ impl Arcade{
                 if !unit{return Err(format!("ragdolls.{actor_id}: a ragdoll actor needs unit scale"))}
                 if !link.live(&self.physics)?{
                     let started=if let (Some(now),Some(model))=(animated.as_ref(),models.get(&actor_id)){
-                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
+                        let before=model.bones(|id|self.previous.get(id),tick.saturating_sub(1))?;
                         link.enter(&mut self.physics,now,&before)
                     }else{
                         let velocity=self.physics.pose(&actor_id).map_or([0.;3],|b|b.velocity);
@@ -1972,7 +2051,7 @@ impl State{
         }
         if let Some(state)=changes.state.take(){
             crate::state_size::check_for_budgets("state",&state,64,&stage.budgets)?;
-            game.state=state;
+            game.state=state.into();
         }
         if let Some(value)=changes.progress.take(){step.progress=Some(crate::progress::returned(value,&stage.budgets)?);}
         if let Some(ui)=changes.ui.take(){
@@ -2099,7 +2178,7 @@ impl State{
         }
         game.hits=Value::Object(hits);
         temp.mark(crate::sdk::Cut::Queries);
-        game.previous.clone_from(&game.poses);
+        game.previous.follow(&game.poses);
         game.joint_layers.advance(&locks);
         if game.locks.is_none(){
             for pose in game.poses.values_mut(){pose.advance_animation();}
@@ -2224,6 +2303,35 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn a_picture_shows_every_actor_as_a_search_for_it_does(){
+    let mut run=start("return {step(f){return {actors:{mover:{translation:[f.tick,1,0]}}}}}");
+    run.advance(3).unwrap();
+    let game=run.state.play.as_mut().unwrap();
+    for i in 0..9{
+        let mut p=game.poses["mover"].clone();
+        p.translation[2]=i as f32;
+        p.materials=BTreeMap::from([("*".to_string(),crate::MaterialOverride{opacity:Some(i as f32*0.1),..Default::default()})]).into();
+        game.poses.insert(format!("n{i}"),p.clone());
+        if i==6{game.poses.get_mut("n6").unwrap().visible=false}
+        // One of them is new in this tick.
+        if i!=4{p.translation[2]+=1.;game.previous.insert(format!("n{i}"),p);}
+    }
+    let names=["camera","mover","n0","n1","n2","n3","n4","n5","n6","n7","n8","nobody"];
+    for alpha in [0.,0.3,1.]{
+        let shown=run.state.shown(alpha);
+        for id in names.iter().chain(names.iter().rev()).chain(["n3","n3","n7","","n0"].iter()){
+            let (seen,found)=(shown.get(id),run.state.presentation(id,alpha));
+            if *id=="n6"{
+                let seen=seen.unwrap();
+                assert!(!seen.visible&&!found.unwrap().visible&&seen.translation[2]==6.);
+                continue
+            }
+            assert_eq!(seen,found,"{id} at {alpha}");
+        }
+    }
+    run.state.play=None;
+    assert!(run.state.shown(0.5).get("n1").is_none());
+ }
  #[test]fn a_hierarchy_is_followed_to_its_end(){
     let family=|entities:&[Entity]|{
         let cast=Cast::new(true,entities);
@@ -2299,7 +2407,7 @@ mod tests{
     r.advance(1).unwrap();
     let (old,new)=(before.play.as_ref().unwrap(),r.state.play.as_ref().unwrap());
     // The last tick's poses are the previous ones now, without a copy of either.
-    assert!(std::ptr::eq(&*new.previous,&*old.poses));
+    assert!(new.previous.shares(&old.poses));
     assert_eq!((old.poses["mover"].translation[0],new.poses["mover"].translation[0]),(3.,4.));
     let text=serde_json::to_string(new).unwrap();
     assert_eq!(serde_json::from_str::<Arcade>(&text).unwrap(),*new);

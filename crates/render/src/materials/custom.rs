@@ -50,7 +50,7 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
         flags |= 2;
     }
     if resolved.unlit {
-        flags |= 4;
+        flags |= UNLIT;
     }
     if resolved.blend == BlendMode::Translucent {
         flags |= 8;
@@ -64,6 +64,8 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     flags
 }
 
+/// The material brings its own light. The shaders read this bit as `4u`.
+pub(crate) const UNLIT: u32 = 4;
 /// The layer lies on opaque surfaces and is blended into them before they are lit.
 pub(crate) const ON_SURFACE: u32 = 32;
 
@@ -123,7 +125,7 @@ struct ParamPacker {
     data: Vec<[f32; 4]>,
     /// Rows that the device can bind. Millions, even in a browser.
     limit: usize,
-    packed_cache: HashMap<Vec<[u32; 4]>, u32>,
+    packed_cache: HashMap<Vec<[u32; 4]>, u32, std::hash::BuildHasherDefault<crate::visual::Fold>>,
     overflow_count: u32,
 }
 
@@ -132,7 +134,7 @@ impl ParamPacker {
         Self {
             data: vec![[0.0; 4]; FIRST_SLOT as usize],
             limit,
-            packed_cache: HashMap::new(),
+            packed_cache: HashMap::default(),
             overflow_count: 0,
         }
     }

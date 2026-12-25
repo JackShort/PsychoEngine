@@ -25,6 +25,8 @@ pub(super) struct Env<'a> {
     pub has_viewmodels: bool,
     pub aim: demand::Aim,
     pub sun: Option<[Frustum; CASCADES]>,
+    /// What the map of soft shadows holds.
+    pub haze: Option<Frustum>,
     /// See `Planner::picture`.
     pub picture: u32,
     pub lamps: Option<&'a Nearby>,
@@ -85,7 +87,9 @@ pub(super) struct Now<'a> {
     moved: u32,
     pub broken: bool,
     pub rests: bool,
+    /// Whether the traced scene shows some of it, and whether these are the pieces it broke into.
     pub traced_active: bool,
+    pub broken_traced: bool,
 }
 const PAD: f32 = 0.02;
 impl Now<'_> {
@@ -114,11 +118,25 @@ impl Now<'_> {
         }
         (near, hits)
     }
+    /// Whether a piece that only casts shadows gathers in the map of soft ones, if it is
+    /// see-through and has a `program`. No other shadow map draws it then.
+    pub fn is_haze(&self, env: &Env, blend: bool, program: u32) -> bool {
+        self.shadow_only && blend && program != 0 && env.haze.is_some()
+    }
+    /// Which maps see the shadow of a piece.
+    pub fn casts(&self, env: &Env, b: Bounds, reach: Bounds, still: bool, haze: bool) -> rest::Hits {
+        if haze {
+            let seen = env.haze.is_some_and(|f| f.intersects_aabb(reach.lo, reach.hi, PAD));
+            return rest::Hits { haze: seen, ..Default::default() };
+        }
+        let (near, cascades) = self.in_shadow(env, b, reach, still);
+        rest::Hits { near, cascades, ..Default::default() }
+    }
     /// A piece that was kept, unless nothing sees it.
     pub fn sent(&self, env: &Env, made: rest::Made, bounds: Bounds, reach: Bounds, matrix: Mat4) -> Option<rest::Sent> {
         let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
-        let (near, cascades) = if made.shade > 0. { self.in_shadow(env, bounds, reach, still) } else { Default::default() };
-        let hits = rest::Hits { visible: self.in_view(reach), near, cascades };
+        let shadows = if made.shade > 0. { self.casts(env, bounds, reach, still, made.haze) } else { Default::default() };
+        let hits = rest::Hits { visible: self.in_view(reach), ..shadows };
         (hits.any() || env.gathers).then_some(rest::Sent { made, hits, matrix, old: matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
 }
@@ -177,6 +195,7 @@ pub(super) struct Lists {
     opaque: Vec<Pending>,
     transparent: Vec<Pending>,
     surface_layers: Vec<Pending>,
+    haze: Vec<Pending>,
     viewmodel_opaque: Vec<Pending>,
     viewmodel_transparent: Vec<Pending>,
     shadow: Vec<Pending>,
@@ -226,6 +245,7 @@ struct Places<'l> {
     opaque: &'l mut [Pending],
     transparent: &'l mut [Pending],
     surface_layers: &'l mut [Pending],
+    haze: &'l mut [Pending],
     shadow: &'l mut [Pending],
     sun_static: [&'l mut [Pending]; CASCADES],
     sun_dynamic: [&'l mut [Pending]; CASCADES],
@@ -259,6 +279,7 @@ impl Places<'_> {
         self.opaque.iter_mut().for_each(|p| p.boxed = p.boxed.wrapping_add(boxed));
         moved(self.transparent, &from.transparent[a.transparent..b.transparent]);
         moved(self.surface_layers, &from.surface_layers[a.surface_layers..b.surface_layers]);
+        moved(self.haze, &from.haze[a.haze..b.haze]);
         moved(self.shadow, &from.shadow[a.shadow..b.shadow]);
         for k in 0..CASCADES {
             moved(self.sun_static[k], &from.sun_static[k][a.sun_static[k]..b.sun_static[k]]);
@@ -286,17 +307,20 @@ impl Places<'_> {
                 *to = (row - a.proxies + at.proxies, plane);
             }
         } else {
-            let (mut proxies, mut planes) = (self.proxies.iter_mut().zip(at.proxies..), self.planes.iter_mut());
+            let (mut proxies, mut planes) = (0, 0);
             for room in &rooms[a.rooms..b.rooms] {
                 let [root, part, row] = room.of.map(|v| v as usize);
                 let row = roots[root].parts[part].rest.as_ref().map(|r| &r.rows[row]);
-                for (proxy, plane) in row.and_then(|r| Some((r, r.leaves.as_ref()?))).iter().flat_map(|(r, l)| l.stand(Some(r), room.splits)) {
-                    let Some((to, place)) = proxies.next() else { break };
-                    *to = proxy;
-                    if let Some(plane) = plane {
-                        planes.next().into_iter().for_each(|to| *to = (place, plane));
-                    }
+                let Some((row, leaves)) = row.and_then(|r| Some((r, r.leaves.as_ref()?))) else { continue };
+                let (first, boxes) = (at.proxies + proxies, leaves.boxes(room.splits));
+                for (to, &proxy) in self.proxies[proxies..].iter_mut().zip(boxes) {
+                    *to = if room.splits { proxy } else { row.whole(proxy) };
                 }
+                let own = leaves.planes(room.splits);
+                for (to, &(i, plane)) in self.planes[planes..].iter_mut().zip(own) {
+                    *to = (first + i, plane);
+                }
+                (proxies, planes) = (proxies + boxes.len(), planes + own.len());
             }
         }
     }
@@ -321,6 +345,7 @@ struct Mark {
     opaque: usize,
     transparent: usize,
     surface_layers: usize,
+    haze: usize,
     shadow: usize,
     sun_static: [usize; CASCADES],
     sun_dynamic: [usize; CASCADES],
@@ -345,6 +370,7 @@ impl Lists {
         swap(&mut self.opaque, &mut p.opaque.pending);
         swap(&mut self.transparent, &mut p.transparent.pending);
         swap(&mut self.surface_layers, &mut p.surface_layers.pending);
+        swap(&mut self.haze, &mut p.haze.pending);
         swap(&mut self.viewmodel_opaque, &mut p.viewmodel_opaque.pending);
         swap(&mut self.viewmodel_transparent, &mut p.viewmodel_transparent.pending);
         swap(&mut self.shadow, &mut p.shadow.pending);
@@ -403,7 +429,7 @@ impl Lists {
         self.objects.clear();
         self.instances.clear();
         for list in [
-            &mut self.opaque, &mut self.transparent, &mut self.surface_layers, &mut self.shadow,
+            &mut self.opaque, &mut self.transparent, &mut self.surface_layers, &mut self.haze, &mut self.shadow,
             &mut self.viewmodel_opaque, &mut self.viewmodel_transparent,
         ] {
             list.clear();
@@ -440,6 +466,7 @@ impl Lists {
             opaque: self.opaque.len(),
             transparent: self.transparent.len(),
             surface_layers: self.surface_layers.len(),
+            haze: self.haze.len(),
             shadow: self.shadow.len(),
             sun_static: self.sun_static.each_ref().map(Vec::len),
             sun_dynamic: self.sun_dynamic.each_ref().map(Vec::len),
@@ -476,6 +503,7 @@ impl Lists {
         grow(&mut self.opaque, &from.opaque, a.opaque, b.opaque);
         grow(&mut self.transparent, &from.transparent, a.transparent, b.transparent);
         grow(&mut self.surface_layers, &from.surface_layers, a.surface_layers, b.surface_layers);
+        grow(&mut self.haze, &from.haze, a.haze, b.haze);
         grow(&mut self.shadow, &from.shadow, a.shadow, b.shadow);
         for k in 0..CASCADES {
             grow(&mut self.sun_static[k], &from.sun_static[k], a.sun_static[k], b.sun_static[k]);
@@ -517,6 +545,7 @@ impl Lists {
         let mut opaque = cut(&mut self.opaque, stretches, |m| m.opaque);
         let mut transparent = cut(&mut self.transparent, stretches, |m| m.transparent);
         let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers);
+        let mut haze = cut(&mut self.haze, stretches, |m| m.haze);
         let mut shadow = cut(&mut self.shadow, stretches, |m| m.shadow);
         let mut k = 0;
         let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k]), k += 1).0);
@@ -541,6 +570,7 @@ impl Lists {
             opaque: opaque.next().unwrap(),
             transparent: transparent.next().unwrap(),
             surface_layers: surface_layers.next().unwrap(),
+            haze: haze.next().unwrap(),
             shadow: shadow.next().unwrap(),
             sun_static: sun_static.each_mut().map(|v| v.next().unwrap()),
             sun_dynamic: sun_dynamic.each_mut().map(|v| v.next().unwrap()),
@@ -582,11 +612,13 @@ impl Lists {
     /// The boxes that stand for a piece in the bounce light: several while there
     /// is room for them, or else one.
     pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
-        let split = leaves.splits(self.proxies.len(), limit);
-        for (proxy, plane) in leaves.stand(row, split) {
-            self.planes.extend(plane.map(|p| (self.proxies.len(), p)));
-            self.proxies.push(proxy);
+        let at = self.proxies.len();
+        let split = leaves.splits(at, limit);
+        self.proxies.extend_from_slice(leaves.boxes(split));
+        if let Some(row) = row.filter(|_| !split) {
+            self.proxies[at..].iter_mut().for_each(|p| *p = row.whole(*p));
         }
+        self.planes.extend(leaves.planes(split).iter().map(|&(i, plane)| (at + i, plane)));
     }
     /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
     /// `bounds` and `seen` hold it without and with the plants pressed down, and `current` has
@@ -741,40 +773,81 @@ impl Lists {
         } else {
             part.tress = 0.;
         }
-        let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
+        let has_traced = !part.trees.is_empty() && broken.is_none() || (!part.broken_traced.is_empty() && broken.is_some());
         let traced_active = has_traced
             && state.opacity >= 0.9999
             && world.is_finite()
-            && world.determinant().abs() >= 1e-12
+            && world.determinant().abs() >= 1e-12;
+        let broken_traced = traced_active
+            && broken.is_some()
             && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
-        part.told = part.told.filter(|t| rests && t.1 == traced_active);
-        if let Some(slot) = part.traced_slot
-            && (who.driven || who.breaks)
+        // Shared trees have their nodes at rest. As long as a node is
+        // away from there, each tree that holds it steps aside for
+        // others that are placed where their node is.
+        let shares = |kind, clips: bool| {
+            part.trees.iter().any(|t| t.kind == kind && section_mask & t.sections == t.sections)
+                && part.rest_nodes.iter().all(|&(node, rest, moved)| {
+                    moved && !clips || part.pose.world.get(node).is_some_and(|m| m.abs_diff_eq(rest, 1e-4))
+                })
+        };
+        let whole = shares(traced::TreeKind::Whole, true);
+        let settled = whole || shares(traced::TreeKind::Still, false);
+        // An actor can rest while a clip moves its nodes.
+        let (mut still, mut same) = (rests, true);
+        for tree in &mut part.trees {
+            // Pieces that share a tree are traced while all of them show.
+            let active = traced_active
+                && broken.is_none()
+                && section_mask & tree.sections == tree.sections
+                && match tree.kind {
+                    traced::TreeKind::Whole => whole,
+                    traced::TreeKind::Still => settled && !whole,
+                    traced::TreeKind::Own => !whole,
+                    traced::TreeKind::Spare => !settled,
+                };
+            same &= tree.active == active;
+            still &= !active || !part.on_nodes || part.previous[tree.piece] == current[tree.piece].0;
+            tree.active = active;
+        }
+        part.told = part.told.filter(|t| still && same && t.1 == traced_active);
+        // Nodes that move far away follow in every fourth frame. The
+        // rest pose that comes after is told as soon as it is due.
+        let waits = part.on_nodes
+            && same
+            && part.told.is_none()
+            && center.distance(view.eye) - r > TRACED_NODES_NEAR
+            && !(env.traced_sent + who.root as u64).is_multiple_of(4);
+        if !part.trees.is_empty()
+            && !waits
+            && (who.driven || who.breaks || part.on_nodes)
             && part.told.get_or_insert((env.traced_sent, traced_active)).0 >= env.traced_sent
         {
-            self.traced.push(crate::traced::DynamicUpdate {
-                slot,
-                world,
-                tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
-                emission: part.emission * state.emission,
-                active: traced_active,
-            });
+            let tint = traced::instance_tint(part, Vec3::from_array(state.tint));
+            for tree in &part.trees {
+                self.traced.push(crate::traced::DynamicUpdate {
+                    slot: tree.slot,
+                    world: if part.on_nodes && !tree.kind.shared() { current[tree.piece].0 } else { world },
+                    tint,
+                    emission: part.emission * state.emission,
+                    active: tree.active,
+                });
+            }
         }
         if let Some(pieces) = broken
             && !part.broken_traced.is_empty()
         {
             let unchanged = rests
                 && part.broken_told.is_some_and(|(sent, ver, act)| {
-                    sent < env.traced_sent && ver == pieces.version && act == traced_active
+                    sent < env.traced_sent && ver == pieces.version && act == broken_traced
                 });
             if !unchanged {
-                part.broken_told = Some((env.traced_sent, pieces.version, traced_active));
+                part.broken_told = Some((env.traced_sent, pieces.version, broken_traced));
                 let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
                 let em = part.emission * state.emission;
                 for &(joint, slot) in &part.broken_traced {
                     let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
                     let pw = world * jm;
-                    let active = traced_active
+                    let active = broken_traced
                         && jm != Mat4::ZERO
                         && pw.is_finite()
                         && pw.determinant().abs() >= 1e-12;
@@ -803,7 +876,8 @@ impl Lists {
             moved: part.moved,
             broken: broken.is_some(),
             rests,
-            traced_active,
+            traced_active: broken_traced || part.trees.iter().any(|t| t.active),
+            broken_traced,
         }
     }
     /// Put a piece into every list that draws it.
@@ -890,6 +964,17 @@ impl Lists {
                 caster_row += 1;
                 self.objects.push(Object { tint: object.tint.truncate().extend(object.tint.w * made.shade), ..object });
             }
+            if hits.haze {
+                // What adds up has no order, so the same meshes come together.
+                self.haze.push(Pending {
+                    start,
+                    count,
+                    object: caster_row,
+                    custom_master: object.custom_mat[0],
+                    ..Default::default()
+                });
+                self.stats.haze += 1;
+            }
             if hits.visible {
                 let item = Pending {
                     start,
@@ -902,6 +987,7 @@ impl Lists {
                     masked: made.masked,
                     deferred: made.deferred && !lit,
                     custom_master: object.custom_mat[0],
+                    unlit: object.custom_mat[2] & crate::materials::custom::UNLIT != 0,
                     reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
                     half: Vec3::ZERO,
                     boxed: 0,
@@ -1062,6 +1148,7 @@ impl Lists {
                         masked: shadow_masked,
                         deferred: false,
                         custom_master: shadow_master,
+                        unlit: false,
                         reach: reach.center().extend(radius),
                         half: reach.half(),
                         boxed: 0,
@@ -1180,6 +1267,7 @@ impl Lists {
                         masked: shadow_masked,
                         deferred: false,
                         custom_master: shadow_master,
+                        unlit: false,
                         reach: reach.center().extend(radius),
                         half: reach.half(),
                         boxed: 0,
@@ -1309,28 +1397,34 @@ struct Before {
     stamps: (u64, u64, u8, bool),
     reason: crate::shadow_attribution::CasterReasons,
     told: Option<(u64, bool)>,
+    /// Where the notes of its traced trees begin.
+    trees: usize,
 }
 impl Before {
-    fn of(index: usize, part: &Part) -> Self {
+    fn of(index: usize, part: &Part, trees: &mut Vec<bool>) -> Self {
+        let from = trees.len();
+        trees.extend(part.trees.iter().map(|t| t.active));
         Self {
             part: index,
             form: (part.high, part.step, part.tress),
             stamps: (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped),
             reason: part.dynamic_reason,
             told: part.told,
+            trees: from,
         }
     }
-    fn restore(&self, part: &mut Part) {
+    fn restore(&self, part: &mut Part, trees: &[bool]) {
         (part.high, part.step, part.tress) = self.form;
         (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped) = self.stamps;
         part.dynamic_reason = self.reason;
         part.told = self.told;
+        part.trees.iter_mut().zip(&trees[self.trees..]).for_each(|(t, was)| t.active = *was);
     }
 }
 impl Root {
     /// Whether it has a skeleton that `ready::Ready` poses. The pieces of a broken model have
     /// one as well, but the simulation places them.
-    pub(super) fn rigged(&self, catalog: &Catalog) -> bool {
+    pub(super) fn has_rig(&self, catalog: &Catalog) -> bool {
         self.parts.iter().any(|p| p.form != Some(Form::Broken) && !catalog.models[p.slot].rig.is_empty())
     }
 }
@@ -1352,9 +1446,9 @@ impl Group {
         custom: Option<&CustomMaterials>,
         lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
     ) {
-        let (mut before, mut nows) = (vec![], vec![]);
+        let (mut before, mut trees, mut nows) = (vec![], vec![], vec![]);
         for (root, index) in roots.iter_mut().zip(first..) {
-            if root.rigged(env.catalog) {
+            if root.rigged {
                 self.leave(index, None);
                 continue;
             }
@@ -1372,7 +1466,7 @@ impl Group {
                 self.leave(index, Some(stand));
                 continue;
             }
-            (before.clear(), nows.clear());
+            (before.clear(), trees.clear(), nows.clear());
             let from = [self.lists.ahead.len(), self.lists.traced.len(), self.lists.requests.len(), self.lists.finer.len()];
             let mut who = Who {
                 root: index,
@@ -1397,7 +1491,7 @@ impl Group {
                 part.gone = None;
                 let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
                 let Some(base) = gpu.base else { continue };
-                before.push(Before::of(part_index, part));
+                before.push(Before::of(part_index, part, &mut trees));
                 let mut kept = part.rest.take().expect("asked for above");
                 let world = *parent * part.local;
                 let (bounds, seen) = kept.blow(env.wind, env.bends);
@@ -1411,7 +1505,7 @@ impl Group {
                 nows.push((part_index, world, now));
             }
             if !holds {
-                before.iter().for_each(|b| b.restore(&mut root.parts[b.part]));
+                before.iter().for_each(|b| b.restore(&mut root.parts[b.part], &trees));
                 self.lists.ahead.truncate(from[0]);
                 self.lists.traced.truncate(from[1]);
                 self.lists.requests.truncate(from[2]);
@@ -1420,7 +1514,7 @@ impl Group {
                 continue;
             }
             root.last_parent = *parent;
-            root.hidden = false;
+            (root.hidden, root.gone) = (false, false);
             (root.beat.load, root.beat.px) = (0, 0.);
             let submitted = self.lists.stats.submitted;
             for (part_index, world, now) in &nows {
@@ -1459,8 +1553,11 @@ impl Root {
         self.hidden = true;
         self.look = None;
         out.stats.hidden += 1;
+        if self.gone {
+            return;
+        }
         let controlled = self.controller.is_some();
-        self.parts.iter_mut().for_each(|p| p.withdraw(controlled, sent, &mut out.traced));
+        self.gone = self.parts.iter_mut().fold(true, |gone, p| p.withdraw(controlled, sent, &mut out.traced) && gone);
     }
 }
 impl Part {

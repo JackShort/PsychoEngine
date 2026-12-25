@@ -190,6 +190,35 @@ impl Rig {
         }
         out
     }
+    /// The nodes that a clip takes away from [`Self::rest`], with all below
+    /// them. A game can still pose the others by name.
+    pub fn moved_by_clips<'k>(&self, keys: impl Into<Keys<'k>>) -> Vec<bool> {
+        let keys = keys.into();
+        let mut out = vec![false; self.nodes.len()];
+        for (index, clip) in self.clips.iter().enumerate() {
+            for c in clip.channels.iter().filter(|c| !matches!(c.path, Path::Weights(_))) {
+                let rest = self.rest_value(c.node, c.path);
+                // The tangents of a cubic curve can lead away from equal keys.
+                let stays = c.curve != Curve::Cubic
+                    && c.records(keys.exact).is_some_and(|k| {
+                        k.iter().all(|k| {
+                            let v = Vec4::from_array(k.value);
+                            v.abs_diff_eq(rest, 1e-5) || c.path == Path::Rotation && v.abs_diff_eq(-rest, 1e-5)
+                        })
+                    });
+                out[c.node] |= !stays;
+            }
+            if let Some(block) = self.block(index, keys) {
+                packed::read(block, clip.length, 0., |_, _| (), |node, path, _| {
+                    out[node] |= !matches!(path, Path::Weights(_));
+                });
+            }
+        }
+        for i in 0..out.len() {
+            out[i] |= self.nodes[i].parent.is_some_and(|p| out[p]);
+        }
+        out
+    }
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.skins.is_empty() && self.clips.is_empty()
     }

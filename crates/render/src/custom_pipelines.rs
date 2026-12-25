@@ -186,6 +186,8 @@ pub(super) struct GbufNeed {
     pub noted: bool,
     /// Gathers a layer that lies on surfaces.
     pub layer: bool,
+    /// Gathers soft shadows.
+    pub haze: bool,
     pub solid_coverage: bool,
     pub coverage_0: bool,
     pub coverage_1: bool,
@@ -198,6 +200,7 @@ impl GbufNeed {
         !(self.gbuf_model
             || self.noted
             || self.layer
+            || self.haze
             || self.solid_coverage
             || self.coverage_0
             || self.coverage_1
@@ -209,6 +212,7 @@ impl GbufNeed {
         self.gbuf_model |= other.gbuf_model;
         self.noted |= other.noted;
         self.layer |= other.layer;
+        self.haze |= other.haze;
         self.solid_coverage |= other.solid_coverage;
         self.coverage_0 |= other.coverage_0;
         self.coverage_1 |= other.coverage_1;
@@ -224,6 +228,8 @@ pub(super) struct ForwardNeed {
     pub deep: bool,
     pub living: bool,
     pub blend: bool,
+    /// For translucent pieces that bring their light with them.
+    pub blend_unlit: bool,
     pub viewmodel_blend: bool,
     pub terrain_scenery: bool,
 }
@@ -234,6 +240,7 @@ impl ForwardNeed {
             || self.deep
             || self.living
             || self.blend
+            || self.blend_unlit
             || self.viewmodel_blend
             || self.terrain_scenery)
     }
@@ -243,6 +250,7 @@ impl ForwardNeed {
         self.deep |= other.deep;
         self.living |= other.living;
         self.blend |= other.blend;
+        self.blend_unlit |= other.blend_unlit;
         self.viewmodel_blend |= other.viewmodel_blend;
         self.terrain_scenery |= other.terrain_scenery;
     }
@@ -300,6 +308,22 @@ fn collect_entity_viewmodel_materials(
     }
 }
 
+/// The materials of pieces that only cast shadows. See-through ones gather in the map of soft
+/// shadows, so that their program is there before the first of them shows.
+fn collect_shade_materials(v: &world::Visual, inherited: bool, project: &world::Project, masters: &mut HashSet<String>) {
+    let shade = inherited || v.shadow_only;
+    if shade {
+        for id in v.material.iter().chain(v.materials.values()) {
+            if let Some(r) = resolve(project, id).filter(|r| r.is_programmable()) {
+                masters.insert(r.master_id.to_owned());
+            }
+        }
+    }
+    for child in &v.parts {
+        collect_shade_materials(child, shade, project, masters);
+    }
+}
+
 impl CustomProjectPlan {
     pub fn has_deferred(&self) -> bool {
         self.masters.iter().any(|m| m.need.gbuf.gbuf_model)
@@ -327,6 +351,11 @@ impl CustomProjectPlan {
             }
         }
 
+        let mut shade_masters: HashSet<String> = HashSet::new();
+        for v in project.scene.entities.iter().filter_map(|e| e.components.visual.as_ref()) {
+            collect_shade_materials(v, false, project, &mut shade_masters);
+        }
+
         let mut masters = Vec::with_capacity(indices.len());
         for (id, master_id) in indices {
             let Some(mat) = project.materials.get(&id) else {
@@ -336,17 +365,21 @@ impl CustomProjectPlan {
             let mut any_opaque = false;
             let mut any_masked = false;
             let mut any_translucent = false;
+            let mut any_lit_blend = false;
+            let mut any_unlit_blend = false;
             let mut any_plain_deferred = false;
             let mut any_plain_forward = false;
             let mut any_deep = false;
             let mut any_living = false;
 
-            let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>| {
+            let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>, unlit: bool| {
                 match blend {
                     BlendMode::Opaque => any_opaque = true,
                     BlendMode::Masked => any_masked = true,
                     BlendMode::Translucent => {
                         any_translucent = true;
+                        any_unlit_blend |= unlit;
+                        any_lit_blend |= !unlit;
                         return;
                     }
                 }
@@ -369,12 +402,16 @@ impl CustomProjectPlan {
                 }
             };
 
-            note_variant(mat.blend, mat.shading);
+            note_variant(mat.blend, mat.shading, mat.unlit);
             for inst in project.material_instances.values() {
                 if inst.parent != id {
                     continue;
                 }
-                note_variant(inst.blend.unwrap_or(mat.blend), inst.shading.or(mat.shading));
+                note_variant(
+                    inst.blend.unwrap_or(mat.blend),
+                    inst.shading.or(mat.shading),
+                    inst.unlit.unwrap_or(mat.unlit),
+                );
             }
 
             let any_terrain = terrain_master.as_deref() == Some(id.as_str());
@@ -388,6 +425,7 @@ impl CustomProjectPlan {
                     gbuf_model: any_plain_deferred,
                     noted: any_plain_deferred && any_opaque,
                     layer: mat.on_surface,
+                    haze: any_translucent && (has_surface || compiled.has_mask) && shade_masters.contains(&id),
                     solid_coverage: has_vertex && any_opaque,
                     coverage_0: any_masked,
                     coverage_1: any_masked || has_vertex,
@@ -398,7 +436,8 @@ impl CustomProjectPlan {
                     solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
-                    blend: any_translucent && !mat.on_surface,
+                    blend: any_lit_blend && !mat.on_surface,
+                    blend_unlit: any_unlit_blend && !mat.on_surface,
                     viewmodel_blend: any_translucent && in_vm,
                     terrain_scenery: any_terrain && has_surface,
                 },
@@ -481,6 +520,7 @@ pub(super) struct GbufMasterPrograms {
     #[cfg(not(target_arch = "wasm32"))]
     noted: OnceLock<Result<crate::notes::Programs, String>>,
     layer: OnceLock<RenderPipeline>,
+    haze: OnceLock<RenderPipeline>,
     shadow_opaque: [OnceLock<RenderPipeline>; 2],
     shadow_cutout: [OnceLock<RenderPipeline>; 2],
     coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 128]>,
@@ -514,6 +554,9 @@ impl GbufMasterPrograms {
     pub fn layer(&self) -> Option<&RenderPipeline> {
         self.layer.get()
     }
+    pub fn haze(&self) -> Option<&RenderPipeline> {
+        self.haze.get()
+    }
     pub fn solid_coverage(&self, mask: usize) -> Option<&RenderPipeline> {
         self.coverage_variants[mask]
             .get()
@@ -535,6 +578,7 @@ impl GbufMasterPrograms {
         usize::from(self.gbuf_model.get().is_some())
             + self.noted_count()
             + usize::from(self.layer.get().is_some())
+            + usize::from(self.haze.get().is_some())
             + usize::from(self.shadow_opaque[0].get().is_some())
             + usize::from(self.shadow_opaque[1].get().is_some())
             + usize::from(self.shadow_cutout[0].get().is_some())
@@ -547,6 +591,7 @@ impl GbufMasterPrograms {
             gbuf_model: self.gbuf_model.get().is_some(),
             noted: self.noted_count() > 0,
             layer: self.layer.get().is_some(),
+            haze: self.haze.get().is_some(),
             solid_coverage: self.solid_coverage(mask).is_some(),
             coverage_0: self.coverage(mask, 0).is_some(),
             coverage_1: self.coverage(mask, 1).is_some(),
@@ -560,6 +605,7 @@ impl GbufMasterPrograms {
             gbuf_model: need.gbuf_model && self.gbuf_model.get().is_none(),
             noted: need.noted && !self.tried_noted(),
             layer: need.layer && self.layer.get().is_none(),
+            haze: need.haze && self.haze.get().is_none(),
             solid_coverage: need.solid_coverage && self.solid_coverage(mask).is_none(),
             coverage_0: need.coverage_0 && self.coverage(mask, 0).is_none(),
             coverage_1: need.coverage_1 && self.coverage(mask, 1).is_none(),
@@ -584,6 +630,9 @@ impl GbufMasterPrograms {
         }
         if let Some(p) = built.layer {
             let _ = self.layer.set(p);
+        }
+        if let Some(p) = built.haze {
+            let _ = self.haze.set(p);
         }
         if built.solid_coverage.is_some() || built.coverage_0.is_some() || built.coverage_1.is_some() {
             let var = self.coverage_variants[built.signals_mask].get_or_init(GbufCoverageVariant::new);
@@ -620,6 +669,7 @@ pub(super) struct ForwardMasterPrograms {
     pub module: w::ShaderModule,
     solid: OnceLock<RenderPipeline>,
     blend: OnceLock<RenderPipeline>,
+    blend_unlit: OnceLock<RenderPipeline>,
     viewmodel_blend: OnceLock<RenderPipeline>,
     deep: OnceLock<RenderPipeline>,
     living: OnceLock<RenderPipeline>,
@@ -631,8 +681,8 @@ impl ForwardMasterPrograms {
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.solid.get()
     }
-    pub fn blend(&self) -> Option<&RenderPipeline> {
-        self.blend.get()
+    pub fn blend(&self, unlit: bool) -> Option<&RenderPipeline> {
+        if unlit { self.blend_unlit.get() } else { self.blend.get() }
     }
     pub fn viewmodel_blend(&self) -> Option<&RenderPipeline> {
         self.viewmodel_blend.get()
@@ -650,6 +700,7 @@ impl ForwardMasterPrograms {
     pub fn pipeline_count(&self) -> usize {
         usize::from(self.solid.get().is_some())
             + usize::from(self.blend.get().is_some())
+            + usize::from(self.blend_unlit.get().is_some())
             + usize::from(self.viewmodel_blend.get().is_some())
             + usize::from(self.deep.get().is_some())
             + usize::from(self.living.get().is_some())
@@ -662,6 +713,7 @@ impl ForwardMasterPrograms {
             deep: self.deep.get().is_some(),
             living: self.living.get().is_some(),
             blend: self.blend.get().is_some(),
+            blend_unlit: self.blend_unlit.get().is_some(),
             viewmodel_blend: self.viewmodel_blend.get().is_some(),
             terrain_scenery: self.terrain_scenery.get().is_some(),
         }
@@ -673,6 +725,7 @@ impl ForwardMasterPrograms {
             deep: need.deep && self.deep.get().is_none(),
             living: need.living && self.living.get().is_none(),
             blend: need.blend && self.blend.get().is_none(),
+            blend_unlit: need.blend_unlit && self.blend_unlit.get().is_none(),
             viewmodel_blend: need.viewmodel_blend && self.viewmodel_blend.get().is_none(),
             terrain_scenery: need.terrain_scenery && self.terrain_scenery.get().is_none(),
         }
@@ -688,6 +741,9 @@ impl ForwardMasterPrograms {
         }
         if let Some(p) = built.blend {
             let _ = self.blend.set(p);
+        }
+        if let Some(p) = built.blend_unlit {
+            let _ = self.blend_unlit.set(p);
         }
         if let Some(p) = built.viewmodel_blend {
             let _ = self.viewmodel_blend.set(p);
@@ -735,6 +791,9 @@ impl MasterPrograms {
     pub fn layer(&self) -> Option<&RenderPipeline> {
         self.gbuf.as_deref().and_then(GbufMasterPrograms::layer)
     }
+    pub fn haze(&self) -> Option<&RenderPipeline> {
+        self.gbuf.as_deref().and_then(GbufMasterPrograms::haze)
+    }
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.forward.as_deref().and_then(ForwardMasterPrograms::solid)
     }
@@ -754,8 +813,9 @@ impl MasterPrograms {
     pub fn shadow_cutout(&self, level: usize) -> Option<&RenderPipeline> {
         self.gbuf.as_ref().and_then(|g| g.shadow_cutout(level))
     }
-    pub fn blend(&self) -> Option<&RenderPipeline> {
-        self.forward.as_deref().and_then(ForwardMasterPrograms::blend)
+    /// Of what stands in front of the scene. Pieces that bring their light with them have one of their own.
+    pub fn blend(&self, unlit: bool) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(|f| f.blend(unlit))
     }
     pub fn viewmodel_blend(&self) -> Option<&RenderPipeline> {
         self.forward
@@ -849,6 +909,7 @@ struct BuiltGbufPipelines {
     #[cfg(not(target_arch = "wasm32"))]
     noted: Option<Result<crate::notes::Programs, String>>,
     layer: Option<RenderPipeline>,
+    haze: Option<RenderPipeline>,
     solid_coverage: Option<RenderPipeline>,
     coverage_0: Option<RenderPipeline>,
     coverage_1: Option<RenderPipeline>,
@@ -860,6 +921,7 @@ struct BuiltGbufPipelines {
 struct BuiltForwardPipelines {
     solid: Option<RenderPipeline>,
     blend: Option<RenderPipeline>,
+    blend_unlit: Option<RenderPipeline>,
     viewmodel_blend: Option<RenderPipeline>,
     deep: Option<RenderPipeline>,
     living: Option<RenderPipeline>,
@@ -899,6 +961,11 @@ fn build_gbuf_pipelines(
     });
     let layer = need.layer.then(|| {
         let (p, rec) = raster_timed(d, module, "visual", Some("custom_layer_model"), &crate::custom_gbuf::LAYER_FORMATS, true);
+        telemetry.add_record(rec);
+        p
+    });
+    let haze = need.haze.then(|| {
+        let (p, rec) = raster_timed(d, module, "visual_haze", Some("custom_haze_model"), &[crate::gpu::HDR], false);
         telemetry.add_record(rec);
         p
     });
@@ -943,6 +1010,7 @@ fn build_gbuf_pipelines(
         #[cfg(not(target_arch = "wasm32"))]
         noted,
         layer,
+        haze,
         solid_coverage,
         coverage_0,
         coverage_1,
@@ -979,12 +1047,14 @@ fn build_forward_pipelines(
         telemetry.add_record(rec);
         p
     });
-    let blend = need.blend.then(|| {
+    let mut see_through = |features| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, env.forward);
+            forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, features);
         telemetry.add_record(rec);
         p
-    });
+    };
+    let blend = need.blend.then(|| see_through(env.forward));
+    let blend_unlit = need.blend_unlit.then(|| see_through(env.forward.unlit()));
     let viewmodel_blend = need.viewmodel_blend.then(|| {
         let (p, rec) = viewmodel_blend_timed(d, module, attachments, env.forward);
         telemetry.add_record(rec);
@@ -1000,6 +1070,7 @@ fn build_forward_pipelines(
     BuiltForwardPipelines {
         solid,
         blend,
+        blend_unlit,
         viewmodel_blend,
         deep,
         living,
@@ -1029,6 +1100,7 @@ impl BuiltGbufMaster {
             #[cfg(not(target_arch = "wasm32"))]
             noted: OnceLock::new(),
             layer: OnceLock::new(),
+            haze: OnceLock::new(),
             shadow_opaque: [OnceLock::new(), OnceLock::new()],
             shadow_cutout: [OnceLock::new(), OnceLock::new()],
             coverage_variants: Box::new(std::array::from_fn(|_| OnceLock::new())),
@@ -1056,6 +1128,7 @@ impl BuiltForwardMaster {
             module: self.module,
             solid: OnceLock::new(),
             blend: OnceLock::new(),
+            blend_unlit: OnceLock::new(),
             viewmodel_blend: OnceLock::new(),
             deep: OnceLock::new(),
             living: OnceLock::new(),

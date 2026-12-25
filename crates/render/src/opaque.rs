@@ -572,7 +572,7 @@ mod tests {
                 let master = if i % 5 == 0 { 2 } else { 1 };
                 match draws.last_mut() {
                     Some(d) if d.custom_master == master && d.instances.len() < 3 => d.instances.end += 1,
-                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, frosted: false, glass: false }),
+                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, unlit: false, frosted: false, glass: false }),
                 }
             }
             let sorted = layers(&draws, &balls, &clips, |m| m == 2);

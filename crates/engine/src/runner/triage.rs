@@ -33,6 +33,7 @@ pub(super) struct ModuleMetrics {
     pub query_visits: u64,
     pub query_matches: u64,
     pub heap_growth_bytes: u64,
+    pub instructions: u64,
     pub commands: u64,
     pub rejected: u64,
     pub samples: Vec<f64>,
@@ -289,6 +290,7 @@ fn load_from_run(db: &Db, s: &Session, id: &str, a: &Value) -> Result<ProfileSna
         m.query_visits = row["queryVisits"].as_u64().unwrap_or(0);
         m.query_matches = row["queryMatches"].as_u64().unwrap_or(0);
         m.heap_growth_bytes = row["heapGrowthBytes"].as_u64().unwrap_or(0);
+        m.instructions = row["instructions"].as_u64().unwrap_or(0);
         m.commands = row["commands"].as_u64().unwrap_or(0);
         m.rejected = row["rejected"].as_u64().unwrap_or(0);
         if let Some(vm) = row["vmTotals"].as_object() {
@@ -329,6 +331,7 @@ fn load_from_run(db: &Db, s: &Session, id: &str, a: &Value) -> Result<ProfileSna
                     m.query_visits = 0;
                     m.query_matches = 0;
                     m.heap_growth_bytes = 0;
+                    m.instructions = 0;
                     m.commands = 0;
                     m.vm_phases.clear();
                 }
@@ -342,6 +345,7 @@ fn load_from_run(db: &Db, s: &Session, id: &str, a: &Value) -> Result<ProfileSna
                     m.query_visits += row["costs"]["queryVisits"].as_u64().unwrap_or(0);
                     m.query_matches += row["costs"]["queryMatches"].as_u64().unwrap_or(0);
                     m.heap_growth_bytes += row["costs"]["heapGrowthBytes"].as_u64().unwrap_or(0);
+                    m.instructions += row["costs"]["instructions"].as_u64().unwrap_or(0);
                     m.commands += row["costs"]["commands"].as_u64().unwrap_or(0);
                     if let Some(vm) = row["costs"]["vm"].as_object() {
                         for (phase, val) in vm {
@@ -582,6 +586,7 @@ pub(super) fn load_from_profile_measure(id: &str, doc: &Value) -> Result<Profile
             m.query_visits = row["queryVisits"].as_u64().unwrap_or(0);
             m.query_matches = row["queryMatches"].as_u64().unwrap_or(0);
             m.heap_growth_bytes = row["heapGrowthBytes"].as_u64().unwrap_or(0);
+            m.instructions = row["instructions"].as_u64().unwrap_or(0);
             m.commands = row["commands"].as_u64().unwrap_or(0);
             if let Some(arr) = row["samples"].as_array() {
                 for (i, v) in arr.iter().enumerate() {
@@ -696,6 +701,7 @@ pub(super) fn load_from_chrome_trace(id: &str, doc: &Value) -> Result<ProfileSna
                         m.query_visits += costs.get("queryVisits").and_then(Value::as_u64).unwrap_or(0);
                         m.query_matches += costs.get("queryMatches").and_then(Value::as_u64).unwrap_or(0);
                         m.heap_growth_bytes += costs.get("heapGrowthBytes").and_then(Value::as_u64).unwrap_or(0);
+                        m.instructions += costs.get("instructions").and_then(Value::as_u64).unwrap_or(0);
                         m.commands += costs.get("commands").and_then(Value::as_u64).unwrap_or(0);
                         if let Some(vm) = costs.get("vm").and_then(Value::as_object) {
                             for (phase, v) in vm {
@@ -1361,6 +1367,8 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             "queryVisits": m.query_visits,
             "queryMatches": m.query_matches,
             "heapGrowthBytes": m.heap_growth_bytes,
+            // Profiles from before the count have none, which is not the same as zero.
+            "instructions": (m.instructions > 0).then_some(m.instructions),
             "commands": m.commands,
             "rejected": m.rejected,
         });
@@ -2026,7 +2034,7 @@ pub(super) fn diff_analyses(
 
         // Compute numeric evidence deltas (inputBytes, queryVisits, heapGrowthBytes, etc.).
         let mut metric_deltas = serde_json::Map::new();
-        for field in ["inputBytes", "outputBytes", "queryVisits", "heapGrowthBytes", "hostPrepareMs"] {
+        for field in ["inputBytes", "outputBytes", "queryVisits", "heapGrowthBytes", "instructions", "hostPrepareMs"] {
             let bv = b.and_then(|c| c.evidence[field].as_f64());
             let tv = t.and_then(|c| c.evidence[field].as_f64());
             if let (Some(x), Some(y)) = (bv, tv) {

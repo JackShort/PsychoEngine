@@ -80,7 +80,7 @@ impl Reference {
                 buf(28, &t.lights),
                 tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
                 sample(23, &p.tile),
-                tex(47, s.clouds.shadow_view()),
+                tex(47, s.sky_shadow_view()),
                 tex(50, &depth.view),
                 tex(51, &surfaces[0].view),
                 tex(52, &surfaces[1].view),

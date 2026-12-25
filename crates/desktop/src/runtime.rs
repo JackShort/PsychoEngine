@@ -2465,6 +2465,7 @@ impl Runtime {
     }
     /// Only the open device tells what the graphics card is, and so the tier.
     fn opened(&mut self, opening: Opening) {
+        crate::crash::again();
         self.tier = opening.tier_name();
         self.compact = matches!(self.tier, "compact" | "mobile");
         self.opening = Some(opening);
@@ -2522,6 +2523,7 @@ impl Runtime {
     }
     /// Load what the renderer needs besides its pipelines, and draw with it.
     fn install(&mut self, mut next: View, restore: Option<String>) -> Res<()> {
+        crate::crash::again();
         let restore = restore.or_else(|| self.interface_state());
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {

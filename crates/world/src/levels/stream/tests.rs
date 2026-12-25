@@ -368,9 +368,9 @@ fn a_named_cell_opens_with_its_own_state_and_streaming_keeps_the_run() {
     // A cell without a scene opens with the project's state, and the initial
     // level with its own again.
     r.advance(7).unwrap();
-    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r)), ("c0_0_1", json!({"ground":"none","visits":0})));
+    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r).into_inner()), ("c0_0_1", json!({"ground":"none","visits":0})));
     r.advance(15).unwrap();
-    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r)), ("start", json!({"ground":"pine","visits":0,"opened":true})));
+    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r).into_inner()), ("start", json!({"ground":"pine","visits":0,"opened":true})));
     let end = (r.state.tick, r.state.digest());
     let saved = r.recording();
     r.seek(middle.0).unwrap();

@@ -9,6 +9,7 @@ const GROUND_TILES: u32 = 2;
 const REFLECTION_BOXES: u32 = 4;
 const LOCAL_DEPTH: u32 = 8;
 const SKY_IMAGE: u32 = 16;
+const LIT: u32 = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ForwardFeatures(u32);
@@ -55,6 +56,12 @@ impl ForwardFeatures {
             absent |= SKY_IMAGE;
         }
         Self(absent)
+    }
+
+    /// For surfaces that bring their light with them. Their program leaves out
+    /// all that lights a surface, and glass, skin and decals with it.
+    pub fn unlit(self) -> Self {
+        Self(self.0 | LIT)
     }
 
     pub fn constants(self) -> [(&'static str, f64); 1] {

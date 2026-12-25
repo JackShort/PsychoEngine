@@ -167,6 +167,26 @@ fn layers_and_masks_treat_packed_tracks_like_keys() {
     }
 }
 
+/// Bounce light keeps what no clip moves in one tree.
+#[test]
+fn a_rig_knows_which_nodes_its_clips_move() {
+    for (tracks, moved) in [
+        (&[0usize][..], [true; 3]),
+        (&[2], [false, true, true]),
+        (&[3, 5], [false, false, true]),
+        // One key away from rest poses the node as well. Weights do not.
+        (&[4], [false, false, true]),
+        (&[3, 6, 7], [false; 3]),
+    ] {
+        let (mut rig, keys) = figure();
+        let mut index = 0..;
+        rig.clips[0].channels.retain(|_| tracks.contains(&index.next().unwrap()));
+        assert_eq!(rig.moved_by_clips(&keys), moved, "{tracks:?}");
+        let (small, packed) = pack(&rig, &keys, 11);
+        assert_eq!(small.moved_by_clips(Keys { exact: &[], packed: &packed }), moved, "{tracks:?} packed");
+    }
+}
+
 #[test]
 fn a_damaged_block_is_refused() {
     let (rig, keys) = figure();

@@ -202,14 +202,51 @@ impl Cooked {
     }
 }
 
-/// Whether a piece can be traced at all: it neither deforms nor follows a
-/// joint and is not hair or wind-swaying foliage.
+/// Whether a piece can be traced at all: it does not deform and is not hair
+/// or wind-swaying foliage. One on a node moves with it as a whole.
 pub fn rigid_piece(piece: &Piece) -> bool {
     piece.skin.is_none()
         && piece.morph.is_none()
-        && piece.node.is_none()
         && piece.tress.is_none()
         && piece.material.wind.is_none()
+}
+/// How the chosen pieces of a model share trees. A list with pieces of
+/// several nodes is one tree with all of them where the rest pose has them.
+/// Any other tree lies in the space of its node and is placed with it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shares {
+    /// Every piece that shows, for as long as all nodes are at rest. A ray
+    /// that crosses a house then walks one tree instead of one for each beam.
+    pub whole: Option<Vec<bool>>,
+    /// The pieces of all nodes that no clip moves, for while one does.
+    pub still: Option<Vec<bool>>,
+    /// The pieces of each other node.
+    pub own: Vec<Vec<bool>>,
+    /// The pieces of each node in `still`, for a game that poses one of them.
+    pub spare: Vec<Vec<bool>>,
+}
+impl Shares {
+    /// `moved` tells the nodes that clips move, `shown` the pieces that the
+    /// placement shows. What it hides may be drawn by another that moves it.
+    pub fn new(model: &crate::visual::Model, moved: &[bool], pieces: &[bool], shown: u32) -> Self {
+        let mut groups: BTreeMap<Option<usize>, Vec<bool>> = BTreeMap::new();
+        for (i, piece) in model.pieces.iter().enumerate().filter(|(i, _)| pieces[*i]) {
+            groups.entry(piece.node).or_insert_with(|| vec![false; pieces.len()])[i] = true;
+        }
+        let shows = |group: &[bool]| group.iter().take(32).enumerate().all(|(i, on)| !on || shown & (1 << i) != 0);
+        // One tree for several nodes. One alone has its own.
+        let join = |groups: &[&Vec<bool>]| (groups.len() > 1).then(|| (0..pieces.len()).map(|i| groups.iter().any(|g| g[i])).collect());
+        let whole = join(&groups.values().filter(|g| shows(g)).collect::<Vec<_>>());
+        let (spare, own): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(node, group)| node.is_none_or(|n| !moved[n]) && shows(group));
+        let list = |groups: Vec<(Option<usize>, Vec<bool>)>| groups.into_iter().map(|g| g.1).collect::<Vec<_>>();
+        let (spare, mut own) = (list(spare), list(own));
+        let still = join(&spare.iter().collect::<Vec<_>>());
+        if still.is_none() {
+            own.extend(spare);
+            return Self { whole, still, own, spare: vec![] };
+        }
+        Self { whole: whole.filter(|w| still.as_ref() != Some(w)), still, own, spare }
+    }
 }
 /// Whether a material stops light like an opaque solid.
 pub fn opaque(response: &Finish, shading: world::shading::Shading) -> bool {
@@ -230,16 +267,25 @@ fn corners(indices: &[u32], stream: &Stream) -> Vec<[Vec3; 3]> {
 /// Triangles of the chosen pieces of a model from the stream that holds its
 /// coarse geometry, in model space. An imported piece carries its own
 /// material. A shape's albedo is its vertex colour: the placement tints it.
-/// `coarse` replaces the drawn triangles of the pieces that it covers.
+/// `coarse` replaces the drawn triangles of the pieces that it covers. Pieces
+/// of one node stay in its space, see [`Shares`].
 pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[bool], imported: bool, coarse: Option<&Coarse>) -> Vec<Triangle> {
     let mut triangles = vec![];
+    let mut nodes = model.pieces.iter().zip(pieces).filter(|(_, on)| **on).map(|(p, _)| p.node);
+    let first = nodes.next();
+    let rest = nodes.any(|n| Some(n) != first).then(|| model.rig.rest());
     for (k, (piece, _)) in model.pieces.iter().zip(pieces).enumerate().filter(|(_, (_, on))| **on) {
         let Some((indices, solid)) = piece_indices(model, k, stream, coarse) else {
             continue;
         };
-        let points = corners(indices, stream);
+        let mut points = corners(indices, stream);
         let m = piece.coarse_material();
-        let normals: Vec<Vec3> = indices.chunks_exact(3).map(|t| t.iter().map(|&i| normal(stream.vertices[i as usize].normal)).sum()).collect();
+        let mut normals: Vec<Vec3> = indices.chunks_exact(3).map(|t| t.iter().map(|&i| normal(stream.vertices[i as usize].normal)).sum()).collect();
+        if let Some(place) = rest.as_ref().and_then(|rest| Some(rest[piece.node?])) {
+            points.iter_mut().flatten().for_each(|p| *p = place.transform_point3(*p));
+            let turn = place.inverse().transpose();
+            normals.iter_mut().for_each(|n| *n = turn.transform_vector3(*n));
+        }
         // Mesh terrain is a sheet with solid ground below it.
         let solid =
             if m.vertex_layers.is_some() || solid == Some(true) { vec![true; points.len()] } else { solids(&points, &normals) };
@@ -342,7 +388,7 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
             })
     }
     #[allow(clippy::too_many_arguments)]
-    fn visit(project: &Project, v: &Visual, catalog: &Catalog, slots: &mut std::slice::Iter<'_, u32>, parent: Mat4, shown: bool, alpha: f32, root: bool, out: &mut Uses) {
+    fn visit(project: &Project, v: &Visual, catalog: &Catalog, slots: &mut std::slice::Iter<'_, u32>, parent: Mat4, shown: bool, controlled: bool, alpha: f32, root: bool, out: &mut Uses) {
         let local = placement::local(parent, v);
         let alpha = if root || v.visible { alpha * v.opacity } else { 0. };
         let shown = shown && v.gi && !v.shadow_only && alpha >= 1.;
@@ -353,12 +399,13 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
                 let axes = [world.x_axis, world.y_axis, world.z_axis].map(|a| a.length());
                 let entry = out.entry((slot, v.kind == "model")).or_default();
                 entry.placements += 1;
+                *entry.masks.entry(v.section_mask).or_default() |= controlled;
                 entry.scale = axes.into_iter().fold(entry.scale, f32::max);
                 entry.looks.insert((v.material.as_deref().unwrap_or_default().into(), v.repeat.to_bits()));
             }
         }
         for child in &v.parts {
-            visit(project, child, catalog, slots, local, shown, alpha, false, out);
+            visit(project, child, catalog, slots, local, shown, controlled, alpha, false, out);
         }
     }
     let mut uses = Uses::new();
@@ -368,14 +415,15 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
             // A simulation may show what starts hidden, so the player traces
             // whatever has a controller of its own.
             let direct = e.components.driver.is_some() || e.components.body.is_some();
-            visit(project, v, catalog, &mut slots, crate::scene::entity_matrix(project, e), v.visible || direct, 1., true, &mut uses);
+            let controlled = placement::Anchor::new(project, e).is_ok_and(|a| a.controller.is_some());
+            visit(project, v, catalog, &mut slots, crate::scene::entity_matrix(project, e), v.visible || direct, controlled, 1., true, &mut uses);
         }
     }
     let mut cooked = Cooked::default();
-    let mut found = vec![];
+    let (mut all, mut spares) = (vec![], vec![]);
     for (&(slot, imported), used) in &uses {
         let Some(model) = catalog.models.get(slot as usize).filter(|m| m.page.is_none()) else { continue };
-        if !model.rig.is_empty() {
+        if !model.rig.skins.is_empty() {
             continue;
         }
         let pieces: Vec<bool> = model
@@ -383,23 +431,35 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
             .iter()
             .map(|p| rigid_piece(p) && (!imported || (opaque(&p.material, p.material.shading.unwrap_or_default()) && p.material.color[3] >= 1.)))
             .collect();
-        if pieces.contains(&true) {
-            found.push(Found { slot, imported, pieces, placements: used.placements, looks: used.looks.len(), scale: used.scale });
+        let moved = model.rig.moved_by_clips(base.visuals.tracks());
+        // The whole and the spare trees only take what room is left.
+        let mut trees: BTreeMap<Vec<bool>, bool> = BTreeMap::new();
+        for (&shown, &controlled) in &used.masks {
+            let shares = Shares::new(model, &moved, &pieces, shown);
+            let spare = shares.spare.into_iter().filter(|_| controlled).chain(shares.whole).map(|p| (p, true));
+            for (pieces, spare) in shares.still.into_iter().chain(shares.own).map(|p| (p, false)).chain(spare) {
+                *trees.entry(pieces).or_insert(true) &= spare;
+            }
+        }
+        for (pieces, spare) in trees {
+            let found = Found { slot, imported, pieces, placements: used.placements, looks: used.looks.len(), scale: used.scale };
+            if spare { spares.push(found) } else { all.push(found) }
         }
     }
     #[cfg(feature = "cook")]
     {
-        cooked.coarse = coarse::fit(catalog, &mut base.visuals, &found, MODEL_ROWS, shelf);
+        cooked.coarse = coarse::fit(catalog, &mut base.visuals, &all, MODEL_ROWS, shelf);
     }
+    all.extend(spares);
     let size = |f: &Found| catalog.models[f.slot as usize].pieces.iter().map(|p| p.count as usize).sum();
-    let plans = crate::work::spread(&found, size, |f| {
+    let plans = crate::work::spread(&all, size, |f| {
         let mut triangles = model_triangles(&catalog.models[f.slot as usize], &base.visuals, &f.pieces, f.imported, cooked.coarse(f.slot as usize));
         if triangles.len() > MODEL_TRIANGLES {
             triangles = decimate_for_trace(&triangles, COARSE_FALLBACK_TRIANGLES).0;
         }
         Model::plan(&triangles)
     });
-    for (Found { slot, imported, pieces, .. }, plan) in found.into_iter().zip(plans) {
+    for (Found { slot, imported, pieces, .. }, plan) in all.into_iter().zip(plans) {
         if let Some(plan) = plan {
             cooked.models.push(CookedModel { slot, imported, pieces, plan });
         }
@@ -416,6 +476,8 @@ struct Use {
     scale: f32,
     /// Surfaces laid over it. Each may get a tree of its own.
     looks: BTreeSet<(String, u32)>,
+    /// Which pieces placements show, and whether a game can pose one of them.
+    masks: BTreeMap<u32, bool>,
 }
 #[cfg_attr(not(feature = "cook"), allow(dead_code))]
 struct Found {

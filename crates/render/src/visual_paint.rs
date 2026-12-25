@@ -25,10 +25,10 @@ pub(super) struct Dress {
     wetness_direct: Option<bool>,
     layer_blend: Option<f32>,
     layer_blend_offset: Option<f32>,
-    materials: BTreeMap<String, world::MaterialOverride>,
+    materials: world::visual::MaterialOverrides,
 }
 impl Dress {
-    fn plain(state: &world::Presentation) -> Self {
+    fn of(state: &world::Presentation) -> Self {
         Self {
             tint: state.tint,
             emission: state.emission,
@@ -39,22 +39,15 @@ impl Dress {
             wetness_direct: state.wetness_direct,
             layer_blend: state.layer_blend,
             layer_blend_offset: state.layer_blend_offset,
-            materials: BTreeMap::new(),
+            materials: state.materials.clone(),
         }
     }
     /// Note what the actor wears now. Returns whether it wore the same before.
     pub fn worn(kept: &mut Option<Box<Self>>, state: &world::Presentation) -> bool {
-        let mut now = Self::plain(state);
-        if let Some(kept) = kept {
-            // Overrides are compared where they are, so that nothing is copied.
-            let materials = std::mem::take(&mut kept.materials);
-            let same = **kept == now && materials == state.materials;
-            kept.materials = materials;
-            if same {
-                return true;
-            }
+        let now = Self::of(state);
+        if kept.as_ref().is_some_and(|kept| **kept == now) {
+            return true;
         }
-        now.materials.clone_from(&state.materials);
         *kept = Some(Box::new(now));
         false
     }
@@ -65,6 +58,7 @@ pub(super) struct Tables<'a> {
     pub surfaces: &'a BTreeMap<String, u32>,
     pub screens: &'a BTreeMap<String, u32>,
     pub coverage: &'a [f32],
+    pub leaves: &'a [bool],
     pub relief: &'a [Option<u32>],
     pub second: &'a [Option<u32>],
     pub lightmapped: &'a [bool],
@@ -120,6 +114,8 @@ pub(super) struct Paint {
     pub power: f32,
     pub albedo: Vec3,
     pub sheer: bool,
+    /// Its thin leaves let light through.
+    pub leafy: bool,
 }
 impl Paint {
     /// `tint` is that of the part and the actor.
@@ -318,6 +314,7 @@ impl Paint {
             power,
             albedo: if power > 0.02 { emitted / power } else { seen * (1. - metallic * 0.25) },
             sheer: mat.is_some_and(PieceMaterial::sheer) && power <= 0.02,
+            leafy: shading.family == Family::Foliage || texture.is_some_and(|t| tables.leaves.get(t as usize) == Some(&true)),
         }
     }
 }

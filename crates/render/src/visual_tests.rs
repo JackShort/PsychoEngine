@@ -1064,6 +1064,29 @@ fn skin_region_preserves_solid_walls_but_does_not_fill_empty_space() {
         empty.add(Vec3::ZERO, dx, dx);
         assert_eq!(empty.coverage(), 0.);
     }
+    // Leaves with holes, in boxes. A wall stops what its texture does.
+    use super::fill::Fill;
+    let quad = |p: Vec3, a: Vec3, b: Vec3| [[p, p + a, p + b], [p + b, p + a, p + a + b]];
+    let bounds = |t: &[[Vec3; 3]]| {
+        let mut b = Bounds::default();
+        t.iter().flatten().for_each(|&p| b.add(p));
+        b
+    };
+    let fill = |t: &[[Vec3; 3]]| Fill::measure(&[bounds(t)], t.iter().copied())[0];
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.03, "{a} instead of {b}");
+    let wall = quad(Vec3::ZERO, 3. * Vec3::X, 2. * Vec3::Y);
+    for opaque in [0., 0.1, 0.3, 0.8, 1.] {
+        assert_eq!(Fill::WALL.at(opaque), opaque);
+        near(fill(&wall).at(opaque), opaque);
+    }
+    // One leaf across a cube fills it as far as its surface goes in that of the cube.
+    near(fill(&quad(Vec3::ZERO, vec3(1., 0., 1.), Vec3::Y)).at(1.), 2_f32.sqrt() / 3.);
+    // Leaves behind each other hide each other, and more so in one corner than all over the box.
+    let stack = |size: f32| (0..8).flat_map(|i| quad(vec3(0., 0., i as f32 / 7.), size * Vec3::X, size * Vec3::Y)).collect::<Vec<_>>();
+    let mut corner = stack(0.5);
+    corner.extend(quad(Vec3::ZERO, 1e-3 * Vec3::X, Vec3::Y).into_iter().chain(quad(Vec3::ZERO, Vec3::X, 1e-3 * Vec3::Y)));
+    let [all, some] = [stack(1.), corner].map(|t| fill(&t).at(0.5));
+    assert!(some < 0.5 * all && all < 1., "{some} and {all}");
 }
 
 #[test]
@@ -1096,6 +1119,211 @@ fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
     assert_eq!(volume.occluders[0].2, volume.coverage);
     assert_eq!(volume.bones[0].1.lo, previous.lo);
     assert_eq!(volume.bones[0].1.hi, vec3(16., 1., 0.));
+}
+
+/// A house whose door can swing was left to a few coarse boxes, and the light
+/// around them drew a dark patch on its roof.
+#[test]
+fn the_parts_of_a_model_with_nodes_are_traced_each_where_its_node_is() {
+    let p = project(json!([
+        {"id":"house","name":"House","components":{"Transform":{"translation":[10,0,0]},"Visual":{"kind":"model","asset":"house"}}},
+        {"id":"leaf","name":"Leaf","components":{"Driver":{},"Visual":{"kind":"model","asset":"house"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "house");
+    triangle(&mut m, &mut g, "door");
+    let door = m.visuals.models.pop().unwrap();
+    let model = &mut m.visuals.models[0];
+    model.pieces.extend(door.pieces);
+    model.pieces.iter_mut().enumerate().for_each(|(i, p)| p.node = Some(i));
+    model.rig.nodes = vec![Node { name: "walls".into(), ..Default::default() }, Node { name: "door".into(), parent: Some(0), ..Default::default() }];
+    model.rig.nodes[1].rest.translation = [0., 0., 3.];
+    let channels = vec![Channel { node: 1, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2 }];
+    model.rig.clips.push(Clip { name: "slide".into(), length: 1., channels });
+    g.keys = vec![Key { time: 0., value: [0., 0., 3., 0.] }, Key { time: 1., value: [0., 0., 5., 0.] }];
+    m.visuals.slots = vec![0, 0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let library = plan.trace(&m.visuals, &art::trace::Cooked::default(), &g, crate::traced::VISUAL_ROWS);
+    // One tree for the walls, one for the door, and one for both while the door is shut.
+    assert_eq!((library.instances.len(), library.models.len()), (6, 3));
+    // The cooker plans the same trees.
+    let mut base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
+    let cooked = art::trace::cook(&p, &m.visuals, &mut base);
+    let g = base.visuals;
+    assert_eq!(plan.trace(&m.visuals, &cooked, &g, crate::traced::VISUAL_ROWS).cooked, 3);
+
+    let mut mesh = crate::traced::assemble(&[&library], 0);
+    let places = |mesh: &crate::traced::Mesh| {
+        let mut all: Vec<_> = mesh.placed.iter().filter(|p| p.active).map(|p| p.world.w_axis.truncate().to_array()).collect();
+        all.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])));
+        all
+    };
+    // Whether the boxes of each actor give way to triangles.
+    let covered = |plan: &Planner| {
+        plan.roots.iter().map(|r| plan.proxies.iter().filter(|b| b.min[3] == r.tag as f32).map(|b| b.max[3] < 0.).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    plan.extract(&m.visuals, &camera(), 0., true, true, 128, None, |_| None);
+    assert!(mesh.refit_instances(0, &plan.traced_updates).is_some());
+    assert_eq!(places(&mesh), [[0., 0., 0.], [10., 0., 0.]]);
+    assert_eq!(covered(&plan), [[true, true], [true, true]]);
+    plan.traced_sent += 1;
+    // One that shows the door alone leaves its walls out of the light.
+    let door = Presentation { section_mask: 2, translation: [5., 0., 0.], ..Default::default() };
+    plan.extract(&m.visuals, &camera(), 0.1, false, false, 128, None, |id| (id == "leaf").then(|| door.clone()));
+    assert!(mesh.refit_instances(0, &plan.traced_updates).is_some());
+    assert_eq!(places(&mesh), [[5., 0., 3.], [10., 0., 0.]]);
+    assert_eq!(covered(&plan), [vec![true, true], vec![true]]);
+    // At rest nothing is told again.
+    plan.traced_sent += 1;
+    for t in [0.2, 0.3] {
+        plan.extract(&m.visuals, &camera(), t, false, false, 128, None, |id| (id == "leaf").then(|| door.clone()));
+    }
+    assert!(plan.traced_updates.is_empty());
+    // A clip slides the door in every frame, though the actor itself stays.
+    for (t, z) in [(0.25, 3.5), (0.5, 4.), (0.75, 4.5)] {
+        let slides = Presentation { clip: Some("slide".into()), seconds: t, ..door.clone() };
+        plan.extract(&m.visuals, &camera(), 0.4 + t, false, false, 128, None, |id| (id == "leaf").then(|| slides.clone()));
+        plan.traced_sent += 1;
+        assert!(mesh.refit_instances(0, &plan.traced_updates).is_some(), "the door stays behind at {t}");
+        assert_eq!(places(&mesh)[0], [5., 0., z]);
+    }
+
+    // Far away the door follows in every fourth frame, and comes to rest where it stops.
+    let far = |t: f32| Presentation { clip: Some("slide".into()), seconds: t, translation: [5., 0., -200.], ..Default::default() };
+    let mut told = vec![];
+    for k in 0..16 {
+        let at = far((k as f32 * 0.05).min(0.5));
+        plan.extract(&m.visuals, &camera(), 2. + k as f32 * 0.1, false, false, 128, None, |id| (id == "leaf").then(|| at.clone()));
+        told.push(mesh.refit_instances(0, &plan.traced_updates).is_some());
+        plan.traced_sent += 1;
+    }
+    let count = told[1..].iter().filter(|t| **t).count();
+    assert!((2..5).contains(&count), "{told:?}");
+    assert!(places(&mesh).contains(&[5., 0., -196.]), "{:?}", places(&mesh));
+
+    // With room for some of the nodes only, the others keep their boxes.
+    let trees: usize = library.models[..2].iter().map(|m| m.rows.len()).sum();
+    let short = plan.trace(&m.visuals, &art::trace::Cooked::default(), &g, trees + 3 * art::trace::INSTANCE_ROWS);
+    assert_eq!(short.instances.len(), 3);
+    plan.extract(&m.visuals, &camera(), 2., true, false, 128, None, |_| None);
+    let mut mesh = crate::traced::assemble(&[&short], 0);
+    assert!(mesh.refit_instances(0, &plan.traced_updates).is_some());
+    let boxes = covered(&plan).concat();
+    assert_eq!((boxes.len(), boxes.iter().filter(|c| **c).count()), (4, places(&mesh).len()));
+    assert_eq!(places(&mesh).len(), 3);
+}
+
+/// Rays walk one tree for a house while all its parts are at rest. A door that
+/// a clip swings and a hatch that a game poses must never stay behind in it.
+#[test]
+fn parts_that_stay_share_a_tree_until_a_game_poses_one() {
+    let p = project(json!([
+        {"id":"fixed","name":"Fixed","components":{"Transform":{"translation":[20,0,0]},"Visual":{"kind":"model","asset":"house"}}},
+        {"id":"house","name":"House","components":{"Driver":{},"Visual":{"kind":"model","asset":"house"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    for name in ["house", "roof", "hatch", "door", "bell"] {
+        triangle(&mut m, &mut g, name);
+    }
+    let pieces: Vec<_> = m.visuals.models.drain(1..).flat_map(|m| m.pieces).collect();
+    let model = &mut m.visuals.models[0];
+    model.pieces.extend(pieces);
+    model.pieces.iter_mut().enumerate().for_each(|(i, p)| p.node = Some(i));
+    let node = |name: &str, parent, x| {
+        let mut n = Node { name: name.into(), parent, ..Default::default() };
+        n.rest.translation = [x, 0., 0.];
+        n
+    };
+    // The bell hangs on the door.
+    model.rig.nodes = vec![node("walls", None, 0.), node("roof", Some(0), 1.), node("hatch", Some(1), 1.), node("door", Some(0), 3.), node("bell", Some(3), 1.)];
+    let track = |node, first| Channel { node, path: Path::Translation, curve: Curve::Linear, first, count: 2 };
+    // The clip has keys for the roof as well, which leave it at rest.
+    model.rig.clips.push(Clip { name: "open".into(), length: 1., channels: vec![track(3, 0), track(1, 2)] });
+    let key = |time, x| Key { time, value: [x, 0., 0., 0.] };
+    g.keys = vec![key(0., 3.), key(1., 5.), key(0., 1.), key(1., 1.)];
+    assert_eq!(model.rig.moved_by_clips(&g.keys), [false, false, false, true, true]);
+    m.visuals.slots = vec![0, 0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let mut base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
+    base.visuals.keys = vec![key(0., 3.), key(1., 5.), key(0., 1.), key(1., 1.)];
+    let cooked = art::trace::cook(&p, &m.visuals, &mut base);
+    let g = base.visuals;
+    let library = plan.trace(&m.visuals, &cooked, &g, crate::traced::VISUAL_ROWS);
+    // Both houses have a tree of everything, one of what no clip moves, the
+    // door and the bell. The one that a game can pose keeps walls, roof and
+    // hatch ready apart. All are cooked.
+    assert_eq!((library.models.len(), library.cooked, library.instances.len()), (7, 7, 2 * 4 + 3));
+    let mut mesh = crate::traced::assemble(&[&library], 0);
+    let mut frame = |plan: &mut Planner, t: f32, state: Presentation| {
+        plan.extract(&m.visuals, &camera(), t, t == 0., false, 128, None, |id| (id == "house").then(|| state.clone()));
+        plan.traced_sent += 1;
+        mesh.refit_instances(0, &plan.traced_updates);
+        // Every piece is met where it is drawn, by a ray that looks straight at it.
+        let rows = &mesh.rows;
+        for root in &plan.roots {
+            let part = &root.parts[0];
+            for (i, place) in part.previous.iter().enumerate() {
+                let point = place.transform_point3(vec3(0.2, 0.2, 0.));
+                let up = place.transform_vector3(Vec3::Z) * 0.5;
+                let hit = art::trace::trace(rows, 0, mesh.tree as usize, point + up, -2. * up, 1e-3, 1.);
+                assert!(hit.is_some_and(|h| (h.t - 0.5).abs() < 1e-3 && h.tag == root.tag), "piece {i} of {} at {t}", root.id);
+            }
+        }
+        assert!(plan.proxies.iter().all(|b| b.max[3] < 0.), "a box stands beside the triangles");
+        mesh.placed.iter().filter(|p| p.active).count()
+    };
+    let at = |clip: Option<&str>, seconds| Presentation { clip: clip.map(Into::into), seconds, ..Default::default() };
+    assert_eq!(frame(&mut plan, 0., at(None, 0.)), 2);
+    assert_eq!(frame(&mut plan, 0.1, at(Some("open"), 0.5)), 1 + 3);
+    assert_eq!(frame(&mut plan, 0.15, at(Some("open"), 0.)), 2);
+    // A game turns the hatch by name. The house falls apart into its nodes.
+    let look = world::visual::Look { node: "hatch".into(), target: [2., 9., 0.], ..Default::default() };
+    let posed = Presentation { animation: Some(world::visual::Animation { look: vec![look], ..Default::default() }), ..at(Some("open"), 0.5) };
+    assert_eq!(frame(&mut plan, 0.2, posed.clone()), 1 + 5);
+    let house = &plan.roots[1].parts[0];
+    assert!(!house.previous[2].abs_diff_eq(Mat4::from_translation(Vec3::X * 2.), 0.1), "the hatch did not turn");
+    assert_eq!(frame(&mut plan, 0.3, at(None, 0.)), 2);
+    assert_eq!(frame(&mut plan, 0.4, Presentation { clip: None, ..posed }), 1 + 5);
+
+    // Without room for the spare trees a posed house goes back to its boxes.
+    let trees: usize = library.models[..3].iter().map(|m| m.rows.len()).sum();
+    let short = plan.trace(&m.visuals, &cooked, &g, trees + 6 * art::trace::INSTANCE_ROWS);
+    assert_eq!((short.models.len(), short.instances.len()), (3, 6));
+}
+
+/// Placements that move in a tree are met as in a new one.
+#[test]
+fn a_refitted_instance_tree_answers_like_a_new_one() {
+    let mut library = crate::traced::Library::new(100_000);
+    let corner = |x, y| vec3(x, y, 0.);
+    let model = library.model(&[art::trace::Triangle { points: [corner(-1., -1.), corner(1., -1.), corner(0., 1.)], albedo: Vec3::splat(0.5), emission: 0., two_sided: true }], None).unwrap();
+    let spin = |i: usize, t: f32| Mat4::from_rotation_translation(Quat::from_rotation_y(i as f32 + t), vec3((i % 20) as f32 * 3. + t.sin(), (i / 20) as f32 * 3., (i as f32 + t).cos()));
+    for i in 0..400 {
+        library.place_instance(model, spin(i, 0.), Vec3::ONE, 0., 2000 + i as u32, true, true).unwrap();
+    }
+    let mut mesh = crate::traced::assemble(&[&library], 0);
+    let mut met = 0;
+    for step in 1..6 {
+        let t = step as f32 * 0.3;
+        // Every other one moves, and in the end one hides.
+        let updates: Vec<_> = (0..400)
+            .filter(|i| i % 2 == 0)
+            .map(|slot| crate::traced::DynamicUpdate { slot, world: spin(slot, t), tint: Vec3::ONE, emission: 0., active: step < 5 || slot != 42 })
+            .collect();
+        assert!(mesh.refit_instances(0, &updates).is_some());
+        let mut fresh = crate::traced::assemble(&[&library], 0);
+        let all: Vec<_> = mesh.placed.iter().enumerate().map(|(slot, p)| crate::traced::DynamicUpdate { slot, world: p.world, tint: p.tint, emission: p.emission, active: p.active }).collect();
+        fresh.refit_instances(0, &all);
+        for i in 0..400 {
+            let from = vec3((i % 20) as f32 * 3. + 0.1, (i / 20) as f32 * 3., 9.);
+            let hit = |m: &crate::traced::Mesh| art::trace::trace(&m.rows, 0, m.tree as usize, from, vec3(0.02, 0.01, -1.).normalize(), 1e-3, 50.).map(|h| (h.tag, h.t));
+            assert_eq!(hit(&mesh), hit(&fresh), "ray {i} in step {step}");
+            met += usize::from(hit(&mesh).is_some());
+        }
+    }
+    assert!(met > 500, "{met}");
 }
 
 #[test]
@@ -1558,7 +1786,7 @@ fn a_wide_map_draws_the_still_casters_that_reach_into_its_tiles() {
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false, glass: false,
+        custom_master: 0, unlit: false, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false, glass: false,
     };
     let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
@@ -1596,7 +1824,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let mut make = |start, program, masked, distance, tag: u32| {
         let object = objects.len() as u32;
         objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, unlit: false, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false }
     };
     let mut batch = Batch::default();
     batch.pending.extend([
@@ -4459,11 +4687,11 @@ fn dynamic_substrate_slabs_are_not_dropped_when_morphs_exist() {
                 serde_json::from_value(json!({"morphs":[{"node":"head","target":"smile","weight":0.75}]}))
                     .unwrap(),
             ),
-            materials: face_mats.clone(),
+            materials: face_mats.clone().into(),
             ..Default::default()
         }),
         "armor" => Some(Presentation {
-            materials: armor_mats.clone(),
+            materials: armor_mats.clone().into(),
             ..Default::default()
         }),
         _ => None,
@@ -4564,7 +4792,7 @@ fn broken_models_trace_rigid_pieces_dynamically_in_tlas() {
     // Whole part has 1 active TLAS slot; broken part has 2 initially-inactive rigid piece slots.
     let whole_part = &plan.roots[0].parts[0];
     let broken_part = &plan.roots[0].parts[1];
-    assert!(whole_part.traced_slot.is_some());
+    assert!(!whole_part.trees.is_empty());
     assert_eq!(broken_part.broken_traced.len(), 2);
     let mut mesh = crate::traced::assemble(&[&lib], 0);
     assert_eq!(mesh.placed.iter().filter(|p| p.active).count(), 1, "only whole model active while intact");
@@ -4581,7 +4809,7 @@ fn broken_models_trace_rigid_pieces_dynamically_in_tlas() {
     plan.traced_sent += 1;
     let updates = plan.traced_updates.clone();
     assert!(!updates.is_empty());
-    let top = mesh.refit_instances(0, &updates);
+    let top = mesh.refit_instances(0, &updates).map(<[_]>::to_vec);
     assert!(top.is_some(), "breaking a building must refit TLAS");
     // Whole slot withdrew; piece 0 is active at new matrix; piece 1 (Mat4::ZERO) is inactive!
     assert_eq!(mesh.placed.iter().filter(|p| p.active).count(), 1);

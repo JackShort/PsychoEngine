@@ -154,7 +154,7 @@ impl Bus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Gains {
     pub music: f32,
@@ -186,7 +186,18 @@ impl Gains {
             Bus::Ui => self.ui,
         }
     }
-    fn valid(self) -> bool {
+    pub(crate) fn blend(self, to: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            music: mix(self.music, to.music),
+            ambient: mix(self.ambient, to.ambient),
+            effects: mix(self.effects, to.effects),
+            dialogue: mix(self.dialogue, to.dialogue),
+            ui: mix(self.ui, to.ui),
+            master: mix(self.master, to.master),
+        }
+    }
+    pub(crate) fn valid(self) -> bool {
         (0.0..=4.).contains(&self.master)
             && Bus::ALL.iter().all(|b| (0.0..=4.).contains(&self.at(*b)))
     }

@@ -26,8 +26,10 @@ fn project(src:&str)->Project{
         "triggers":{"boom":{},"door":{}},
         "audio":{"graphs":{"hum":{"duration":5,"nodes":[{"id":"o","type":"oscillator","hz":110}],"output":"o"},
             "hit":{"duration":0.05,"nodes":[{"id":"o","type":"oscillator","hz":440}],"output":"o"}}},
-        "sequences":{"intro":intro(),"tail":{"version":1,"fps":[60,1],"shots":[
-                {"id":"only","range":[0,30],"follow":"mover","lookAt":"lamp","dampingFrames":6,"tracks":{"eye":[0,2,5]}}]},"glide":{"version":1,"fps":[30,1],"shots":[{"id":"only","range":[0,60],"camera":"high"}]}}})).unwrap());
+        "sequences":{"intro":intro(),"tail":{"version":1,"fps":[60,1],
+            "bindings":{"head":{"entity":"mover","socket":"top","size":[1,2,1]},"foot":{"entity":"lamp","size":[0.5,1,0.5]}},"shots":[
+                {"id":"only","range":[0,30],"follow":"mover","lookAt":"lamp","dampingFrames":6,"tracks":{"eye":[0,2,5],"gain.music":0.5},
+                    "stabilization":{"version":1,"mode":"transport"},"framing":{"subjects":["head","foot"],"dampingFrames":6}}]},"glide":{"version":1,"fps":[30,1],"shots":[{"id":"only","range":[0,60],"camera":"high"}]}}})).unwrap());
     p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
         {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
         {"id":"high","name":"High","components":{"Transform":{"translation":[0,20,1]},"Camera":{"target":[0,0,0],"fov":60}}},
@@ -626,6 +628,186 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
     }
     assert!(last<0.1&&r.state.tick<55,"{last}");
 }
+#[test]fn a_shot_turns_the_mix_down_and_gives_it_back(){
+    let mut p=walk(json!([{"id":"a","range":[0,20],"camera":"high","tracks":{"gain.music":{"keys":[{"frame":0,"value":0.2},{"frame":20,"value":0.6}]},"gain.effects":2}},
+        {"id":"b","range":[20,40],"camera":"high"},
+        {"id":"c","range":[40,60],"follow":"mover","tracks":{"eye":[0,1,4],"target":[0,1,0],"gain.master":0.5}}]),",blendIn:9,blendOut:9,skip:true","");
+    let gains=|r:&Run|play(r).camera.gains;
+    let near=|a:f32,b:f32,r:&Run|assert!((a-b).abs()<1e-5,"tick {}: {a} instead of {b}",r.state.tick);
+    let share=|k:u32|{let t=(k+1) as f32/10.;t*t*(3.-2.*t)};
+    let mut r=start(&p);
+    r.advance(1).unwrap();
+    assert!(gains(&r).is_none());
+    for frame in 0..20{
+        r.step().unwrap();
+        let there=if frame<9{share(frame)}else{1.};
+        let g=gains(&r).unwrap();
+        near(g.music,1.+there*(0.2+0.02*frame as f32-1.),&r);
+        near(g.effects,1.+there,&r);
+        assert_eq!((g.ambient,g.dialogue,g.ui,g.master),(1.,1.,1.,1.));
+    }
+    // The next shot says nothing about it.
+    r.step().unwrap();
+    assert!(gains(&r).is_none());
+    r.advance(39).unwrap();
+    near(gains(&r).unwrap().master,0.5,&r);
+    for k in 0..9{
+        r.step().unwrap();
+        near(gains(&r).unwrap().master,0.5+0.5*share(k),&r);
+    }
+    r.step().unwrap();
+    assert!(gains(&r).is_none()&&play(&r).cutscene.is_none());
+    // A skip gives everything back at once.
+    p.scripts.insert(p.game.rules.clone(),script("if(f.tick===1)out.sequence={play:'walk',blendOut:9,skip:true};if(f.tick===10)out.sequence={skip:true}"));
+    let mut r=start(&p);
+    r.advance(10).unwrap();
+    assert!(gains(&r).is_some());
+    r.step().unwrap();
+    assert!(gains(&r).is_none());
+    // What it follows is gone. The picture is the game's, and the sound goes on.
+    let program=&crate::cutscene::programs(&p)["walk"];
+    let own=play(&r).camera.clone();
+    let see=Sight{pose:&|_|None,bone:&|_,_|None,shift:Vec3::ZERO,ground:None,grade:Default::default(),trail:None};
+    let lens=program.lens(50.,&own,&see);
+    assert_eq!((lens.eye,lens.gains.unwrap().master),(own.eye,0.5));
+    // What the game itself does with the mix counts as well.
+    let own=Lens{gains:Some(serde_json::from_value(json!({"music":0.5,"ui":0.7})).unwrap()),..own};
+    let g=program.lens(0.,&own,&see).gains.unwrap();
+    assert_eq!((g.music,g.effects,g.ui),(0.1,2.,0.7));
+}
+/// Right and up of the picture, as the renderer finds them.
+fn sides(lens:&Lens)->[Vec3;3]{
+    let ahead=(Vec3::from(lens.target)-Vec3::from(lens.eye)).normalize();
+    let side=ahead.cross(lens.upright()).normalize();
+    let bank=glam::Quat::from_axis_angle(ahead,-lens.roll);
+    [bank*side,bank*side.cross(ahead),ahead]
+}
+#[test]fn a_view_from_above_does_not_turn_over(){
+    let over=|control:Value|{
+        let mut shot=json!({"id":"a","range":[0,60],"tracks":{"target":[0,1,0],"eye":{"keys":[{"frame":0,"value":[0,9,6]},{"frame":60,"value":[0,9,-6]}]}}});
+        if !control.is_null(){shot["stabilization"]=control}
+        shot
+    };
+    // The largest turn of the picture in a tick beyond what the view itself turns, in degrees.
+    let most=|shots:Value|{
+        let mut r=start(&walk(shots,"",""));
+        r.advance(2).unwrap();
+        let (mut most,mut last)=(0f32,sides(&play(&r).camera));
+        while r.state.tick<61{
+            r.step().unwrap();
+            let c=&play(&r).camera;
+            assert!(!c.cut);
+            let now=sides(c);
+            let turn=glam::Quat::from_rotation_arc(last[2],now[2]);
+            most=most.max((turn*last[1]).angle_between(now[1]).to_degrees());
+            // Between two ticks as well.
+            let half=play(&r).camera_across(0.5,None);
+            assert!(sides(&half)[1].dot(now[1])>0.99||c.up.is_none(),"tick {}",r.state.tick);
+            last=now;
+        }
+        (most,last)
+    };
+    assert!(most(json!([over(Value::Null)])).0>170.,"without it the picture turns over");
+    let (turned,last)=most(json!([over(json!({"version":1,"mode":"transport"}))]));
+    assert!(turned<0.1&&last[1].dot(Vec3::NEG_Y)>0.5,"{turned} {last:?}");
+    let (turned,last)=most(json!([over(json!({"version":1,"mode":"worldUp","up":[0,0,-1]}))]));
+    assert!(turned<0.1&&last[1].z< -0.5,"{turned} {last:?}");
+    // A new shot starts with a horizon of its own, and a bank adds to it without adding up.
+    let mut two=json!([over(json!({"version":1,"mode":"transport"})),{"id":"b","range":[60,90],"stabilization":{"version":1,"mode":"transport"},
+        "tracks":{"eye":[0,2,6],"target":[0,1,0],"roll":0.5}}]);
+    let mut r=start(&walk(two.clone(),"",""));
+    for tick in [63,90]{
+        while r.state.tick<tick{r.step().unwrap();}
+        let c=&play(&r).camera;
+        assert!(c.up.unwrap()[1]>0.9&&c.roll==0.5&&(sides(c)[1].y-0.5f32.cos()).abs()<0.03,"tick {tick}: {c:?}");
+    }
+    two[1]["tracks"]["rotation"]=json!([0,0,0,1]);
+    two[1]["tracks"].as_object_mut().unwrap().remove("target");
+    let mut p=walk(json!([over(Value::Null)]),"","");
+    p.game.play.as_mut().unwrap().sequences.get_mut("walk").unwrap()["shots"]=two;
+    assert!(p.validate().unwrap_err().contains("controls a look-at shot"));
+}
+#[test]fn a_shot_keeps_two_things_in_the_picture(){
+    let shot=|framing:Value|json!([{"id":"a","range":[0,60],"framing":framing,"tracks":{"eye":[0,1.5,5],"target":[0,1,0],"focalMm":50}}]);
+    let make=|framing:Value|{
+        let mut p=walk(json!([{"id":"a","range":[0,60],"camera":"high"}]),"","");
+        p.scene.entities.iter_mut().find(|e|e.id=="hat").unwrap().components.visual=Some(serde_json::from_value(json!({"kind":"box","size":[0.6,0.4,0.6],"color":"#ffffff"})).unwrap());
+        let s=p.game.play.as_mut().unwrap().sequences.get_mut("walk").unwrap();
+        s["shots"]=shot(framing);
+        s["bindings"]["pole"]=json!({"entity":"post","size":[0.4,2,0.4],"center":[0,1,0]});
+        p.validate().unwrap();
+        p
+    };
+    // How far the corners of both reach in the picture, and how far the camera went.
+    let look=|p:&Project,ticks:std::ops::RangeInclusive<u32>|{
+        let mut r=start(p);
+        let ground=r.nav.stage.as_ref().unwrap().terrain.height(3.,-4.);
+        let mut rows=vec![];
+        for tick in ticks{
+            while r.state.tick<tick{r.step().unwrap();}
+            let g=play(&r);
+            let c=&g.camera;
+            let [right,up,ahead]=sides(c);
+            // The hat rides on the mover, and is all that one sees of it.
+            let m=aim::matrix([1.;3],g.poses["mover"].rotation,g.poses["mover"].translation);
+            let hat=glam::vec3(0.,0.5,0.1);
+            let boxes=[(m,hat,glam::vec3(0.3,0.2,0.3)),(glam::Mat4::from_translation(glam::vec3(3.,ground,-4.)),Vec3::Y,glam::vec3(0.2,1.,0.2))];
+            let mut reach=[1f32,1.,0.,0.];
+            for (m,center,half) in boxes{for i in 0..8{
+                let sign=glam::vec3(if i&1>0{1.}else{-1.},if i&2>0{1.}else{-1.},if i&4>0{1.}else{-1.});
+                let p=m.transform_point3(center+half*sign)-Vec3::from(c.eye);
+                let tall=0.5/(c.fov.to_radians()*0.5).tan()/p.dot(ahead);
+                let (x,y)=(0.5+p.dot(right)*tall*9./16.,0.5-p.dot(up)*tall);
+                reach=[reach[0].min(x),reach[1].min(y),reach[2].max(x),reach[3].max(y)];
+            }}
+            rows.push((reach,Vec3::from(c.eye)-glam::vec3(0.,1.5,5.),c.clone()));
+        }
+        rows
+    };
+    let inside=|reach:[f32;4],safe:[f32;4]|reach[0]>=safe[0]-1e-4&&reach[1]>=safe[1]-1e-4&&reach[2]<=safe[2]+1e-4&&reach[3]<=safe[3]+1e-4;
+    let same=[0.05,0.05,0.95,0.95];
+    let p=make(json!({"subjects":["mover","pole"]}));
+    let rows=look(&p,2..=61);
+    assert!(rows.iter().all(|(reach,_,_)|inside(*reach,same)),"{:?}",rows.iter().map(|r|r.0).find(|r|!inside(*r,same)));
+    assert!(rows.iter().any(|r|r.1.length()>0.2),"it had to move");
+    // It moves parallel to itself, and stays where nothing asks for more.
+    let ahead=Vec3::new(0.,-0.5,-5.).normalize();
+    assert!(rows.iter().all(|r|sides(&r.2)[2].dot(ahead)>0.999999&&r.2.fov==rows[0].2.fov));
+    // A lens may take part. Damping never lets anything leave the picture.
+    let p=make(json!({"subjects":["mover","pole"],"locks":["eye"],"lensMm":[18,60],"safe":[0.02,0.1,0.98,0.9]}));
+    let rows=look(&p,2..=61);
+    assert!(rows.iter().all(|(reach,way,_)|inside(*reach,[0.02,0.1,0.98,0.9])&&way.length()<1e-5));
+    assert!(rows.windows(2).any(|w|w[0].2.fov!=w[1].2.fov));
+    let p=make(json!({"subjects":["mover","pole"],"dampingFrames":12}));
+    assert!(look(&p,2..=61).iter().all(|(reach,_,_)|inside(*reach,same)));
+    // Where it can't be done, the camera stops at its limits.
+    let p=make(json!({"subjects":["mover","pole"],"maxOffset":[0.1,0.1,0.2]}));
+    assert!(look(&p,2..=61).iter().all(|(_,way,_)|way.length()<0.25));
+    // Without one of the two the shot shows as it was written.
+    let program=&crate::cutscene::programs(&p)["walk"];
+    let see=Sight{pose:&|_|None,bone:&|_,_|None,shift:Vec3::ZERO,ground:None,grade:Default::default(),trail:None};
+    assert_eq!(program.lens(3.,&crate::cutscene::blank(),&see).eye,[0.,1.5,5.]);
+}
+#[test]fn a_binding_names_a_point_of_the_box(){
+    let mut p=walk(json!([{"id":"a","range":[0,60],"camera":"high"}]),"","");
+    p.scene.entities.iter_mut().find(|e|e.id=="hat").unwrap().components.visual=Some(serde_json::from_value(json!({"kind":"box","size":[0.6,0.4,0.6],"color":"#ffffff"})).unwrap());
+    let s=p.game.play.as_mut().unwrap().sequences.get_mut("walk").unwrap();
+    s["shots"]=json!([{"id":"a","range":[0,60],"follow":"top","lookAt":"middle","tracks":{"eye":[0,0,3]}}]);
+    s["bindings"]=json!({"top":{"entity":"mover","socket":"top","offset":[0,0.1,0]},"middle":{"entity":"post","socket":"center","size":[1,2,1],"center":[0,1,0.5],"screen":[0.5,0.3],"part":"full"}});
+    p.validate().unwrap();
+    let mut r=start(&p);
+    let ground=r.nav.stage.as_ref().unwrap().terrain.height(3.,-4.);
+    while r.state.tick<40{
+        r.step().unwrap();
+        if r.state.tick<2{continue}
+        let g=play(&r);
+        let m=&g.poses["mover"];
+        // The hat is all there is to see of the mover, so its top is the top.
+        let top=Vec3::from(m.translation)+glam::Quat::from_array(m.rotation)*glam::vec3(0.,0.8,0.1);
+        assert!(Vec3::from(g.camera.eye).distance(top+Vec3::Z*3.)<1e-4,"tick {}",r.state.tick);
+        assert!(Vec3::from(g.camera.target).distance(glam::vec3(3.,ground+1.,-3.5))<1e-4);
+    }
+}
 #[test]fn subtitles_come_with_their_frames_and_go_with_a_skip(){
     let mut p=project(&script("if(f.tick===3||f.tick===60)out.sequence={play:'talk',skip:true,speed:2};if(f.tick===70)out.sequence={skip:true}"));
     let lines=json!([{"range":[10,20],"text":"Who's there?"},{"range":[20,30],"text":{"en":"Me.","de":"Ich.","pt-BR":"Eu."}},{"range":[34,40],"text":{"fr":"Moi."}}]);
@@ -803,8 +985,19 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
     };
     for (path,value,says) in [
         ("/startTick",json!(3),"startTick picks the time"),
-        ("/bindings",json!({"face":{"entity":"mover","socket":"top"}}),"binding face: a running game doesn't read the field socket"),
-        ("/bindings",json!({"face":{"entity":"mover","rig":{"role":"head"}}}),"doesn't read the field role"),
+        ("/bindings",json!({"face":{"entity":"mover","socket":"eyes"}}),"binding face: its socket is root, center or top"),
+        ("/bindings",json!({"face":{"entity":"mover","rig":{}}}),"exactly one of node, role and socket"),
+        ("/bindings",json!({"face":{"entity":"mover","rig":{"role":"head"},"socket":"top"}}),"either rig or socket"),
+        ("/bindings",json!({"face":{"entity":"mover","size":[1,0,1]}}),"its size is 0.001 to 2000 m"),
+        ("/bindings",json!({"face":{"entity":"mover","part":"head"}}),"part is \"full\""),
+        ("/shots/0/framing",json!({"subjects":["mover","mover"]}),"framing: two distinct subjects"),
+        ("/shots/0/framing",json!({"subjects":["mover","nobody"]}),"the scene has no nobody"),
+        ("/shots/0/framing",json!({"subjects":["mover","lamp"]}),"framing doesn't know how large mover is"),
+        ("/shots/0/framing",json!({"subjects":["mover","lamp"],"locks":["zoom"]}),"unknown lock zoom"),
+        ("/shots/0/framing",json!({"subjects":["mover","lamp"],"zoom":1}),"zoom"),
+        ("/shots/0/stabilization",json!({"version":1,"mode":"gimbal"}),"gimbal"),
+        ("/shots/0/stabilization",json!({"version":1,"mode":"worldUp","up":[0,20,1]}),"parallel to view"),
+        ("/shots/0/actors/mover/pose",json!({"look":[]}),"set the animation of the actor from a script"),
         ("/bindings",json!({"face":{"entity":"mover","offset":[0,2000,0]}}),"within 1000 m"),
         ("/shots/0/follow",json!("nobody"),"the scene has no nobody"),
         ("/shots/0/focusOn",json!("mover"),"focusOn needs a track for aperture"),
@@ -812,7 +1005,8 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
         ("/shots/0/dampingFrames",json!(25),"up to 24"),
         ("/shots/0/grade",json!({"stops":99}),"stops"),
         ("/shots/0/tracks/grade.gamma",json!(0),"gamma"),
-        ("/shots/0/tracks/gain.music",json!(1),"can't show the track gain.music"),
+        ("/shots/0/tracks/gain.music",json!(3.5),"gain.music is 3.5, but goes from 0 to 3"),
+        ("/shots/0/tracks/gain.voices",json!(1),"can't show the track gain.voices"),
         ("/subtitles",json!([{"range":[0,9],"text":"a"},{"range":[8,12],"text":"b"}]),"subtitle at frame 8: it starts before the one in front of it has ended"),
         ("/subtitles",json!([{"range":[9,9],"text":"a"}]),"subtitle at frame 9: its range"),
         ("/subtitles",json!([{"range":[0,99999],"text":"a"}]),"ends with the sequence"),
@@ -870,7 +1064,13 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
     let shot=&mut following.game.play.as_mut().unwrap().sequences.get_mut("long").unwrap()["shots"][0];
     for (key,value) in [("follow",json!("extra3")),("lookAt",json!("extra4")),("focusOn",json!("extra4")),("dampingFrames",json!(6))]{shot[key]=value}
     shot["tracks"]["aperture"]=json!(2);
-    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing),("following",&following)].map(|(name,p)|(name,start(p),Vec::new()));
+    // And with everything that a camera can keep from tick to tick.
+    let mut framed=following.clone();
+    let play=framed.game.play.as_mut().unwrap().sequences.get_mut("long").unwrap();
+    play["bindings"]=json!({"a":{"entity":"extra3","size":[1,2,1]},"b":{"entity":"extra5","size":[1,2,1]}});
+    for (key,value) in [("framing",json!({"subjects":["a","b"],"dampingFrames":6,"lensMm":[18,50]})),("stabilization",json!({"version":1,"mode":"transport"}))]{play["shots"][0][key]=value}
+    for (key,value) in [("gain.music",json!(0.4)),("focalMm",json!(50))]{play["shots"][0]["tracks"][key]=value}
+    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing),("following",&following),("framed",&framed)].map(|(name,p)|(name,start(p),Vec::new()));
     for (_,r,_) in &mut runs{r.advance(60).unwrap();}
     for _ in 0..60{
         for (_,r,times) in &mut runs{

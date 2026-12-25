@@ -1606,7 +1606,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var wetness=select(f.storm.z*select(1.,v.data.z,model_slot),v.data.z,model_slot&&wet_direct);
    let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
    let allow_light=built!=17u&&v.data.x!=1001.;
-   var layer=coating(select(0u,v.props.w,model_slot));
+   var layer=coating(select(0u,v.props.w,model_slot&&oe_has(oe_lit)));
    if built==20u{layer=Coating(5u,.69,.74,.04);}
    var canopy=layer.family==6u;
    var organic=built==2u||built==3u||built==22u||built==23u||canopy;
@@ -1901,7 +1901,8 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var custom_unlit=false;
    // authored surface evaluation
    /*OE_CUSTOM_MATERIAL_SURFACE*/
-   if !custom_unlit&&f.storm.w>.0001{
+   let takes_light=oe_has(oe_lit)&&!custom_unlit;
+   if takes_light&&f.storm.w>.0001{
        let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
        let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
@@ -1923,7 +1924,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    if v.custom_mat.x!=0u&&(v.custom_mat.z&1u)!=0u{
        gn=select(gn,-gn,dot(gn,V)<0.);
    }
-   if !custom_unlit{
+   if takes_light{
        if layer.family==2u{
            rough=mix(rough,layer.rough,layer.weight);
            metal*=1.-layer.weight;
@@ -1938,13 +1939,13 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // mesh keeps its own glow.
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
-   if !custom_unlit&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
+   if takes_light&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
        let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
        n=paint.normal;painted_glow=paint.glow;
    }
-   if !custom_unlit{
+   if takes_light{
        base*=1.-.19*wetness;
        rough=mix(rough,max(.118,rough*.384),wetness);
    }
@@ -1977,7 +1978,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            cavity*=held.metal;
        }
    }
-   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,custom_unlit,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach,custom_alpha,custom_coat,custom_sheen);
+   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,!takes_light,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach,custom_alpha,custom_coat,custom_sheen);
 }
 // Estevez & Kulla (2017) Charlie micro-fibre sheen NDF + smooth visibility
 // and analytic directional albedo matching `world::shading::SheenSlab`.
@@ -2078,7 +2079,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixe
    var scatter=vec4f(0.);
    var indirect_packed=vec4u(0u);
    var glossy_note=0u;
-   if s.unlit{
+   if s.unlit||!oe_has(oe_lit){
        // True unlit short-circuit: skip sun, local lamps, DDGI, IBL, traced
        // environment, clearcoat, sheen, and SSAO ambient share.
        let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
@@ -3020,7 +3021,7 @@ fn see_through(v:Varying)->Veiled{
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
    // near one draws both. Where it passes the rim, each side draws itself.
-   var thin=glass_pane(v.data.y);
+   var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
    if thin{
        let away=v.p-f.eye.xyz;
        let far_side=dot(away,v.n)>0.;
@@ -3034,8 +3035,9 @@ fn see_through(v:Varying)->Veiled{
    }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
-   on_glass=coating(v.props.w).family==2u;
-   let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny,lpx,lpy);
+   let lit=oe_has(oe_lit);
+   on_glass=lit&&coating(v.props.w).family==2u;
+   let state=eval_surface_material(v,true,lit,true,px,py,ux,uy,nx,ny,lpx,lpy);
    // How far a programmable surface shifts the scene behind it, in metres
    // to the right and up in the view.
    var bend=vec2f(0.);
@@ -3044,8 +3046,9 @@ fn see_through(v:Varying)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var out=finish_surface_lighting(v,state,true,true,true,px,py,ux,uy,nx,ny,spec_var);
-   let layer=coating(v.props.w);
+   var out=finish_surface_lighting(v,state,true,lit,true,px,py,ux,uy,nx,ny,spec_var);
+   // What brings its light with it is no pane of glass.
+   let layer=coating(select(0u,v.props.w,lit));
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
    if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
    var pane=1.;

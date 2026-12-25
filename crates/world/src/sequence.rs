@@ -9,7 +9,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod aim;
+pub mod framing;
 pub mod lights;
+pub mod steady;
+
+/// The volumes that a shot can turn down with a track `gain.` and the name.
+pub const BUSES: [&str; 6] = ["master", "music", "ambient", "effects", "dialogue", "ui"];
+/// The most that such a track can give. One leaves the mix of the game as it is.
+pub const MAX_GAIN: f64 = 3.;
 
 fn one() -> f64 {
     1.
@@ -118,6 +125,12 @@ pub struct Shot {
     /// `eye` and `target` turn with the thing that they count from.
     #[serde(default)]
     pub local: bool,
+    /// Two things that the camera keeps in the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<framing::Fit>,
+    /// What is up in the picture when the camera looks straight down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilization: Option<steady::Control>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<crate::grading::Grade>,
     #[serde(default)]
@@ -371,12 +384,32 @@ impl Shot {
             .get(key)
             .map_or(default, |c| c.value(t).truncate())
     }
-    /// The camera of a frame: the tracks over `base`, which holds what no track sets. The same steps
-    /// as in offline film. `None` if a thing that it follows or looks at isn't there.
-    pub(crate) fn lens(&self, seq: &Sequence, t: f64, base: &crate::Lens, mounts: &aim::Mounts, see: &aim::Sight) -> Option<crate::Lens> {
+    /// How loud the parts of the mix are, on top of `base`, if anybody has a say in it.
+    pub(crate) fn gains(&self, t: f64, base: Option<crate::audio::Gains>) -> Option<crate::audio::Gains> {
+        if !self.tracks.keys().any(|k| k.starts_with("gain.")) {
+            return base;
+        }
+        let mut g = base.unwrap_or_default();
+        for (key, v) in [
+            ("gain.master", &mut g.master),
+            ("gain.music", &mut g.music),
+            ("gain.ambient", &mut g.ambient),
+            ("gain.effects", &mut g.effects),
+            ("gain.dialogue", &mut g.dialogue),
+            ("gain.ui", &mut g.ui),
+        ] {
+            if let Some(track) = self.tracks.get(key) {
+                *v = (*v * track.value(t).x.clamp(0., MAX_GAIN) as f32).min(4.);
+            }
+        }
+        Some(g)
+    }
+    /// Where the camera of a frame stands before framing moves it. The same steps as in offline film.
+    /// `None` if a thing that it follows or looks at isn't there.
+    fn stand(&self, t: f64, base: &crate::Lens, scene: (&Sequence, &aim::Mounts, &aim::Sight)) -> Option<aim::Stand> {
+        let (seq, _, see) = scene;
         let place = |v: [f32; 3]| glam::Vec3::from_array(v).as_dvec3();
         let mark = |of: fn(&aim::Trail) -> Option<&aim::Mark>| see.trail.and_then(of);
-        let scene = (seq, mounts, see);
         let mut eye = self.point(scene, (&self.follow, mark(|t| t.follow.as_ref())), ("eye", place(base.eye)), t)?;
         let mut target = self.point(scene, (&self.look_at, mark(|t| t.look_at.as_ref())), ("target", place(base.target)), t)?;
         let mut fov = f64::from(base.fov);
@@ -393,26 +426,51 @@ impl Shot {
             target = eye + quat(track.value(t)) * DVec3::NEG_Z;
         }
         if self.tracks.contains_key("focalMm") {
-            let aspect = seq.aspect.map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64);
-            let sensor_height = seq.sensor_mm * (seq.crop[2] - seq.crop[0]) / aspect;
             let focal = self.number("focalMm", t, 35.0).clamp(4.0, 400.0);
-            let crop_h = (seq.crop[3] - seq.crop[1]).max(0.01);
+            let [sensor_height, crop_h] = seq.sensor();
             // The arc tangent that is behind glam gives the same bits on every platform.
             let half = glam::DVec2::new(crop_h * focal, 0.5 * sensor_height).to_angle();
             fov = (2.0 * half).to_degrees();
         } else if self.tracks.contains_key("fov") {
             fov = self.number("fov", t, fov);
         }
-        let clip = |key: &str, own: Option<f32>| self.tracks.get(key).map_or(own, |track| Some(track.value(t).x as f32));
+        let clip = |key: &str, own: Option<f32>, none: f32| self.number(key, t, f64::from(own.unwrap_or(none)));
+        let mut stand = aim::Stand {
+            eye,
+            target,
+            fov,
+            half: glam::DVec2::from_angle((0.5 * fov.clamp(5.0, 155.0)).to_radians()),
+            roll: self.number("roll", t, f64::from(base.roll)),
+            up: base.up.map(place),
+            planes: [
+                clip("nearMeters", base.near_meters, crate::DEFAULT_NEAR_METERS),
+                clip("farMeters", base.far_meters, crate::DEFAULT_FAR_METERS),
+            ],
+        };
+        if self.stabilization.is_some()
+            && let Some(ahead) = stand.ahead()
+        {
+            stand.up = self.upright(ahead, see.trail);
+        }
+        Some(stand)
+    }
+    /// The camera of a frame: the tracks over `base`, which holds what no track sets.
+    pub(crate) fn lens(&self, seq: &Sequence, t: f64, base: &crate::Lens, mounts: &aim::Mounts, see: &aim::Sight) -> Option<crate::Lens> {
+        let scene = (seq, mounts, see);
+        let mut stand = self.stand(t, base, scene)?;
+        self.fit(&mut stand, scene);
+        let clip = |key: &str, own: Option<f32>, at: f64| if self.tracks.contains_key(key) { Some(at as f32) } else { own };
         Some(crate::Lens {
-            eye: eye.as_vec3().to_array(),
-            target: target.as_vec3().to_array(),
-            fov: fov.clamp(5.0, 155.0) as f32,
-            roll: self.number("roll", t, f64::from(base.roll)) as f32,
+            eye: stand.eye.as_vec3().to_array(),
+            target: stand.target.as_vec3().to_array(),
+            fov: stand.fov.clamp(5.0, 155.0) as f32,
+            roll: stand.roll as f32,
+            up: stand.up.map(|up| up.as_vec3().to_array()),
+            gains: self.gains(t, base.gains),
             cut: false,
             focus: self.number("focusMeters", t, f64::from(base.focus)).max(0.0) as f32,
-            near_meters: clip("nearMeters", base.near_meters),
-            far_meters: clip("farMeters", base.far_meters),
+            near_meters: clip("nearMeters", base.near_meters, stand.planes[0]),
+            far_meters: clip("farMeters", base.far_meters, stand.planes[1]),
             grade: self.grade(t, base.grade.unwrap_or(see.grade)).or(base.grade),
             film_lights: base.film_lights.iter().cloned().chain(self.lit(t, scene)).take(lights::MAX_CUES).collect(),
             ..base.clone()
@@ -433,6 +491,19 @@ impl Shot {
 }
 
 impl Sequence {
+    /// How much wider than high the picture is taken to be.
+    fn wide(&self) -> f64 {
+        self.aspect.map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64)
+    }
+    /// The height of the sensor in millimetres, and the part of it that is used.
+    fn sensor(&self) -> [f64; 2] {
+        [self.sensor_mm * (self.crop[2] - self.crop[0]) / self.wide(), (self.crop[3] - self.crop[1]).max(0.01)]
+    }
+    /// The focal length in millimetres of a lens with this cosine and sine of half its angle.
+    fn focal(&self, half: glam::DVec2) -> f64 {
+        let [height, used] = self.sensor();
+        0.5 * height * half.x / (used * half.y)
+    }
     pub fn fps_f64(&self) -> f64 {
         self.fps[0] as f64 / self.fps[1] as f64
     }
@@ -514,7 +585,7 @@ impl Sequence {
             if shot.speed <= 0.0 && !shot.mute_events && !shot.tracks.contains_key("speed") {
                 return Err(format!("shot {} requires muteEvents=true for hold or reverse", shot.id));
             }
-            shot.check_binds().and_then(|()| shot.check_lights()).map_err(|e| format!("shot {}: {e}", shot.id))?;
+            shot.check_binds().and_then(|()| shot.check_steady()).and_then(|()| shot.check_lights()).map_err(|e| format!("shot {}: {e}", shot.id))?;
             if !shot.params.is_empty() {
                 let specs = param_specs.ok_or("parameter tracks require a scripted host")?;
                 for (name, track) in &shot.params {

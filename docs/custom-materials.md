@@ -114,7 +114,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
 | `twoSided` | `bool` | `false` | Flips shading normals on back faces. Back faces draw with either value, except those of a surface that [bends the scene](#bending-the-scene): they draw only with `true`. |
 | `onSurface` | `bool` | `false` | A layer that lies on opaque surfaces, such as snow, dust, mud or paint. See [Layers on surfaces](#layers-on-surfaces). Needs `blend: "translucent"` and a `surface` hook that sets `o.opacity`. Cannot have `unlit` or `shading`. |
-| `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. |
+| `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. A `translucent` one is built without any of that code, so stacked cards of smoke or fire cost a fraction of lit ones. It is no glass either: `refraction`, thin panes and coats need `unlit: false`. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
 | `color` | `#RRGGBB` | none | Base albedo color multiplier. |
@@ -402,7 +402,7 @@ struct VertexOutput {
 - **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
-- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
+- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_sample_grad`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
 
 ```js
 // Author a swaying cloth banner with WPO + zero-compile instance override
@@ -476,7 +476,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 
 ### Built-in `oe_*` standard library reference
 
-All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 4 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
+All 29 helpers are predeclared: 24 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 5 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
 
 | Category | Signature | Stage | Behavior |
 | --- | --- | --- | --- |
@@ -489,8 +489,10 @@ All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `verte
 | | `oe_hash33(p: vec3f) -> vec3f` | `Both` | Deterministic 3D-to-3D hash in `[0, 1)^3`. |
 | **Noise & FBM** | `oe_noise2(p: vec2f) -> f32` | `Both` | Smooth 2D value noise in `[0, 1]`. |
 | | `oe_noise3(p: vec3f) -> f32` | `Both` | Smooth 3D value noise in `[0, 1]`. |
+| | `oe_noise33(p: vec3f) -> vec3f` | `Both` | Three independent 3D value noises in `[0, 1]^3` for little more than the price of one. Use it to shift a place along two or three axes. |
 | | `oe_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | Rotated 2D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
 | | `oe_fbm3(p: vec3f, octaves: u32) -> f32` | `Both` | 3D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
+| | `oe_fbm33(p: vec3f, octaves: u32) -> vec3f` | `Both` | Three independent 3D fractal Brownian motions in `[0, 1]^3` for little more than the price of one (`octaves` clamped to `1u..=8u`). |
 | | `oe_ridged_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | 2D ridged multifractal FBM in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
 | **Patterns** | `oe_voronoi2(p: vec2f) -> vec3f` | `Both` | 2D Voronoi returning `vec3f(dist_to_center, dist_to_edge, cell_id)`. |
 | | `oe_voronoi3(p: vec3f) -> vec2f` | `Both` | 3D Voronoi returning `vec2f(dist_to_center, cell_id)`. |
@@ -506,6 +508,7 @@ All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `verte
 | **Scene** | `oe_depth_fade(metres: f32) -> f32` | `Fragment only` | `0` where a translucent surface touches the opaque scene behind it, rising to `1` once the scene lies `metres` farther away along the view axis. Always `1` in an opaque or masked material, in the first-person layer and in a bake. See [Soft edges](#soft-edges-near-the-scene). |
 | | `oe_bend_scene(metres: vec2f)` | `Fragment only` | Shows what lies behind a translucent surface, smoke and glass included, shifted by `metres`, measured at the surface to the right and up in the view. Does nothing in an opaque or masked material, in the first-person layer, in a bake or with `refraction: false`. See [Bending the scene](#bending-the-scene). |
 | **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | `Fragment only` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
+| | `oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample` | `Fragment only` | The same with the step of `uv` from one pixel to the next right and down given, as `dpdx(uv)` and `dpdy(uv)` taken outside of it. Use it inside a branch, where neighbours that go another way make those wrong, and for a coarser picture on purpose: a surface that is mostly empty can look at a coarse one first and return early. |
 | | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | `Fragment only` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
 
 > **Forbidden in `vertex` hooks:** Screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, texture sampling (`oe_sample`, `oe_triplanar`, or direct texture intrinsics), `oe_bump_height`, and any `MaterialFunction` with `vertexSafe: false`.

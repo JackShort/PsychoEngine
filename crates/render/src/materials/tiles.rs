@@ -19,9 +19,14 @@
 //! frame. A slot is reclaimed from the tile least recently wanted, never
 //! from one the latest feedback asked for.
 use art::material::{Layer, MAX_LAYERS, block::Format, tiled};
-use std::collections::{HashMap, HashSet};
+use crate::visual::Fold;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex};
 use wgpu as w;
+
+/// By the keys of tiles. Every picture asks for thousands of them.
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fold>>;
+type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fold>>;
 
 /// Readbacks in flight.
 const DEPTH: usize = 3;
@@ -191,14 +196,14 @@ impl Residency {
             width,
             rows,
             words: bit.div_ceil(32).max(1),
-            resident: HashMap::new(),
+            resident: HashMap::default(),
             owner: vec![u32::MAX; (side * side) as usize],
             used: vec![0; (side * side) as usize],
             free: (0..side * side).rev().collect(),
             mirror: vec![0; (width * rows.max(1)) as usize],
             dirty: vec![false; MAX_LAYERS],
             wanted: vec![],
-            needed: HashSet::new(),
+            needed: HashSet::default(),
             companions,
             second_companions,
             heights,
@@ -307,7 +312,7 @@ impl Residency {
     /// The tiles one layer's feedback asks for at its bias, with those of its
     /// relief map and second layer and all their ancestors.
     fn family(&self, slot: usize, tiles: &[[u32; 3]]) -> HashSet<u32> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         let Some(e) = self.entries[slot] else { return out };
         let bias = u32::from(self.bias[slot]);
         for &[level, x, y] in tiles {
@@ -330,7 +335,7 @@ impl Residency {
         let capacity = self.owner.len();
         let mut families: Vec<_> = seen.iter().map(|(slot, tiles)| self.family(*slot, tiles)).collect();
         // Layers can share a relief map, so count each tile's users.
-        let mut users: HashMap<u32, u32> = HashMap::new();
+        let mut users: HashMap<u32, u32> = HashMap::default();
         for k in families.iter().flatten() {
             *users.entry(*k).or_default() += 1;
         }
@@ -411,7 +416,7 @@ impl Residency {
 
     /// Start an offline exposure: hide every tile and want none.
     fn open(&mut self) {
-        self.shown = Some(HashSet::new());
+        self.shown = Some(HashSet::default());
         self.needed.clear();
         self.wanted.clear();
         self.blurred = 0;

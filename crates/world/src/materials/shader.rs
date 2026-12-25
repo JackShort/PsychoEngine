@@ -53,6 +53,8 @@ pub struct CompiledMasterShader {
     pub surface_dispatch: String,
     pub mask_dispatch: String,
     pub shadow_mask_dispatch: String,
+    /// How much a layer hides, for its soft shadow.
+    pub haze_dispatch: String,
     pub vertex_visual_dispatch: String,
     pub vertex_depth_dispatch: String,
     pub vertex_shadow_dispatch: String,
@@ -61,13 +63,14 @@ pub struct CompiledMasterShader {
 }
 
 impl CompiledMasterShader {
-    /// Injects all 8 custom-material WGSL markers into `main_wgsl`.
+    /// Injects all custom-material WGSL markers into `main_wgsl`.
     pub fn apply_to_main(&self, main_wgsl: &str) -> String {
         main_wgsl
             .replace("/*OE_CUSTOM_MATERIAL_DECLS*/", &self.decls)
             .replace("/*OE_CUSTOM_MATERIAL_SURFACE*/", &self.surface_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_MASK*/", &self.mask_dispatch)
             .replace("/*OE_CUSTOM_SHADOW_MASK*/", &self.shadow_mask_dispatch)
+            .replace("/*OE_CUSTOM_HAZE*/", &self.haze_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", &self.vertex_visual_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
@@ -363,9 +366,7 @@ const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;
    if (v.custom_mat.z&1u)==0u&&dot(facing,f.eye.xyz-v.p)<=0.{discard;}";
 
 const MAIN_SAMPLE_WGSL: &str = r#"
-fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
-    let du = dpdx(uv);
-    let dv = dpdy(uv);
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
     if slot < MATERIAL_COUNT && surfaces.layer[slot].x > 0.0 {
         let s = baked_grad(slot, uv, du, dv);
         let d = s.detail;
@@ -373,6 +374,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         return OETexSample(s.base, s.alpha, vec3f(d.x, d.y, z), s.roughness, s.metal);
     }
     return OETexSample(vec3f(1.0), 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
 }
 "#;
 
@@ -382,9 +386,7 @@ fn oe_depth_fade(metres: f32) -> f32 {
     return 1.0;
 }
 fn oe_bend_scene(metres: vec2f) {}
-fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
-    let du = dpdx(uv);
-    let dv = dpdy(uv);
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
     if slot < bake_layers.x {
         let dim = vec2f(textureDimensions(bake_rgb, 0));
         let span = max(length(du * dim), length(dv * dim));
@@ -396,6 +398,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         return OETexSample(tex.rgb * tex.rgb, tex.a, vec3f(d.x, d.y, z), nrm.z, nrm.w);
     }
     return OETexSample(vec3f(1.0), 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
 }
 "#;
 
@@ -947,7 +952,7 @@ pub fn compile_master_shader(
     };
 
     // 3. Build /*OE_CUSTOM_MATERIAL_MASK*/ and /*OE_CUSTOM_SHADOW_MASK*/
-    let (mask_dispatch, shadow_mask_dispatch) = if has_mask || has_surface {
+    let (mask_dispatch, shadow_mask_dispatch, haze_dispatch) = if has_mask || has_surface {
         let mask_call = if has_mask {
             "oe_custom_mask(oe_cm_in, oe_unpack_params(v.custom_mat.y))"
         } else {
@@ -997,9 +1002,27 @@ pub fn compile_master_shader(
         if oe_cm_alpha < v.opacity.y {{ discard; }}
     }}"#
         );
-        (mask_d, shadow_d)
+        let haze_d = format!(
+            r#"    let oe_cm_in = MaterialInput(
+        vec3f(1.0),
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(0.0, 1.0, 0.0),
+        opening_place(v.p),
+        v.uv,
+        normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+        0.5,
+        0.0,
+        1.0,
+        alpha,
+        f.eye.w,
+        f.storm.z,
+        vec4f(vec3f(1.0), alpha),
+    );
+    alpha = {mask_call};"#
+        );
+        (mask_d, shadow_d, haze_d)
     } else {
-        (String::new(), String::new())
+        (String::new(), String::new(), String::new())
     };
 
     // 4. Build WPO vertex dispatches (only when `has_vertex`)
@@ -1015,7 +1038,7 @@ pub fn compile_master_shader(
 
     // 5. Compute exact static resource bindings for wgpu auto-layout.
     let mask_uses_orm = (mat.mask.as_deref().or(mat.surface.as_deref()))
-        .is_some_and(|src| hook_calls(project, src, Some(&fn_order), &["oe_sample", "oe_triplanar"]));
+        .is_some_and(|src| hook_calls(project, src, Some(&fn_order), &["oe_sample", "oe_sample_grad", "oe_triplanar"]));
 
     let bindings = MasterBindingUsage {
         vertex_uses_params: has_vertex && layout.vec4_count > 0,
@@ -1038,6 +1061,7 @@ pub fn compile_master_shader(
         surface_dispatch,
         mask_dispatch,
         shadow_mask_dispatch,
+        haze_dispatch,
         vertex_visual_dispatch,
         vertex_depth_dispatch,
         vertex_shadow_dispatch,
@@ -1495,15 +1519,16 @@ fn oe_depth_fade(metres: f32) -> f32 {
     return clamp(1.0 / max(metres, 1e-4), 0.0, 1.0);
 }
 fn oe_bend_scene(metres: vec2f) {}
-fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
-    let du = dpdx(uv);
-    let dv = dpdy(uv);
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
     let c = vec3f(
         fract(uv.x + f32(slot) * 0.01),
         fract(uv.y),
         clamp(length(du) + length(dv), 0.0, 1.0),
     );
     return OETexSample(c, 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
 }
 "#;
 
@@ -1517,8 +1542,10 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         "oe_hash33",
         "oe_noise2",
         "oe_noise3",
+        "oe_noise33",
         "oe_fbm2",
         "oe_fbm3",
+        "oe_fbm33",
         "oe_ridged_fbm2",
         "oe_voronoi2",
         "oe_voronoi3",
@@ -1532,7 +1559,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         "oe_remap",
     ];
 
-    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bend_scene", "oe_bump_height", "oe_depth_fade", "oe_sample", "oe_triplanar"];
+    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bend_scene", "oe_bump_height", "oe_depth_fade", "oe_sample", "oe_sample_grad", "oe_triplanar"];
 
     const MAX_USER_LOCALS: usize = 512;
     const MAX_BLOCK_DEPTH: usize = 64;
@@ -3740,6 +3767,11 @@ return o;"#
                 "oe_sample",
                 vec![],
                 "var o = oe_vertex(v); o.offset = oe_sample(0u, v.uv).base; return o;",
+            ),
+            (
+                "oe_sample_grad",
+                vec![],
+                "var o = oe_vertex(v); o.offset = oe_sample_grad(0u, v.uv, v.uv, v.uv).base; return o;",
             ),
             (
                 "oe_triplanar",

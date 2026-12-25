@@ -301,7 +301,7 @@ impl Plan{
         Ok(Member{handle:Handle{world:self.world.clone(),id:id.into(),generation},components,bindings})
     }
     pub fn start(&self,game:&mut Arcade,stage:&Stage)->Result<()>{
-        if let Some(schema)=&self.config.state_schema{game.state=schema.value("state",&game.state)?}
+        if let Some(schema)=&self.config.state_schema{game.state=schema.value("state",&game.state)?.into()}
         let slot_limit=stage.budgets.simulation.sdk_slots;
         if stage.actors.len()>slot_limit{
             return Err(format!("simulation.sdkSlots budget exceeded: observed {} scripted slots, limit {slot_limit} (raise game.budgets.simulation.sdkSlots)",stage.actors.len()))
@@ -318,7 +318,7 @@ impl Plan{
                 members.insert(id.clone(),self.member(id,d,1)?);
             }
         }
-        game.previous=game.poses.clone();
+        game.previous.follow(&game.poses);
         game.sdk=Some(Storage{version:self.config.version,members:members.into(),generations:generations.into(),timers:Map::new(),queue:vec![],streams:Map::new(),results:Map::new(),serial:0,reload:None});
         Ok(())
     }

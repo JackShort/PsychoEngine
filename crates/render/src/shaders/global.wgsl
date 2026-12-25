@@ -6,6 +6,8 @@ const oe_ground_tiles:u32=2u;
 const oe_reflection_boxes:u32=4u;
 const oe_local_depth:u32=8u;
 const oe_sky_image:u32=16u;
+// Absent from the program of unlit see-through surfaces alone.
+const oe_lit:u32=32u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
 // Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
@@ -98,6 +100,10 @@ struct Frame {
     cloud_ctrl:vec4u,    // active, shadow active, seed, flags (bit0=temporal, bit1=sky coupled, bit2=cirrus)
     cloud_shadow_u:vec4f,// orthographic sun-aligned shadow projection U row
     cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
+    haze_u:vec4f,        // soft shadows of see-through pieces: row to the share of the map across
+    haze_v:vec4f,        // and down
+    haze_z:vec4f,        // row to the depth behind its centre
+    haze_ctrl:vec4f,     // drawn this frame, its edge and that of the clouds' map in texels, least spread
     clip_planes:vec4f,   // near, far, 1/near, 1/far (metres, Reverse-Z)
     camera_dir:vec4f,    // unit-axial view center ray xyz, directed clip flag w
     material_params:array<vec4f,64>, // per-tick runtime game.gpu.materials[].params
@@ -249,6 +255,21 @@ fn planet_altitude(p:vec3f)->f32{
     let dist=sqrt(max(1.,xz2+rh*rh));
     return (xz2+h*(2.*r+h))/(dist+r);
 }
+// Smoke and other see-through pieces that only cast shadows. The map holds how much light their
+// layers take, and that times their depth and its square: see haze_shadow.rs.
+fn haze_shadow(p:vec3f)->f32{
+    let at=vec4f(p,1.);
+    let uv=vec2f(dot(f.haze_u,at),dot(f.haze_v,at));
+    let margin=min(min(uv.x,1.-uv.x),min(uv.y,1.-uv.y));
+    if margin<=0.{return 1.;}
+    let side=f.haze_ctrl.y;
+    let s=textureSampleLevel(cloud_shadow_map,sky_sampler,clamp(uv*side,vec2f(.5),vec2f(side-.5))/vec2f(textureDimensions(cloud_shadow_map,0)),0.);
+    if s.x<.002{return 1.;}
+    let mean=s.y/s.x;
+    let spread=sqrt(max(0.,s.z/s.x-mean*mean))+f.haze_ctrl.w;
+    let above=smoothstep(-1.7,1.7,(dot(f.haze_z,at)-mean)/spread);
+    return mix(1.,exp(-s.x*above),smoothstep(0.,.08,margin));
+}
 // Volumetric cloud shadow lookup (from the sun-aligned 2D cloud optical-depth
 // shadow map) combined with finite AirCell volume chords.
 fn cloud_shadow(p:vec3f)->f32{
@@ -257,9 +278,11 @@ fn cloud_shadow(p:vec3f)->f32{
         let uv=vec2f(dot(f.cloud_shadow_u,vec4f(p,1.)),dot(f.cloud_shadow_v,vec4f(p,1.)));
         let margin=min(min(uv.x,1.-uv.x),min(uv.y,1.-uv.y));
         if margin>0.{
-            let dim=vec2f(textureDimensions(cloud_shadow_map,0));
-            let half_px=.5/max(dim,vec2f(1.));
-            let s=textureSampleLevel(cloud_shadow_map,sky_sampler,clamp(uv,half_px,vec2f(1.)-half_px),0.);
+            // Soft shadows share the texture, left of the clouds.
+            let whole=vec2f(textureDimensions(cloud_shadow_map,0));
+            let dim=select(whole,vec2f(f.haze_ctrl.z),f.haze_ctrl.y>0.);
+            let place=clamp(uv*dim,vec2f(.5),max(vec2f(.5),dim-.5))+vec2f(f.haze_ctrl.y,0.);
+            let s=textureSampleLevel(cloud_shadow_map,sky_sampler,place/whole,0.);
             let alt=planet_altitude(p);
             var col_t=s.x;
             if alt>=s.z{
@@ -272,6 +295,7 @@ fn cloud_shadow(p:vec3f)->f32{
         }
     }
     shadow=max(.10,shadow);
+    if f.haze_ctrl.x>0.{shadow*=haze_shadow(p);}
     // Cheap sun-ray chord for probe and forward illumination. The view
     // integral uses the eroded 3D density field in the composition pass.
     for(var i=0u;oe_has(oe_air_cells)&&i<f.air_counts.x;i++){

@@ -326,20 +326,43 @@ export async function initFixture(page,config){
       for(const data of fine)r.materials(data)
     }
     const t2=performance.now()
+    // A large scene has 20,000 pages in 20 MB of JSON, so it is parsed once.
+    let names,folder,overfull
+    function showPages(pages,prefix=''){
+      names=new Map(pages.map(p=>[p.id,p.name]))
+      folder=prefix+'scenery/'
+      overfull=false
+    }
+    showPages(JSON.parse(meta).pages)
     async function load(id){
-        const p=JSON.parse(meta).pages.find(p=>p.id===id)
-        const bytes=await fetchItem('scenery/'+p.name+'.mesh')
+        const bytes=await fetchItem(folder+names.get(id)+'.mesh')
         r.page(id,bytes)
     }
-    // The cells of a streamed world can hold more models than the renderer has
-    // room for. Then a view asks for the ones it shows, draw by draw.
+    // Load all pages of the scene that is shown, or as many as the pool takes.
+    async function fillPages(){
+      const refused=()=>JSON.parse(r.report()).geometry.residency?.deferred??0
+      const before=refused()
+      let n=0
+      for(const id of [...names.keys()].slice(1)){
+        await load(id)
+        if(++n%64===0&&refused()>before){overfull=true;return}
+      }
+    }
+    // A scene can hold more models than the renderer has room for, and so can
+    // the cells of a streamed world. Then a view asks for the ones it shows,
+    // draw by draw.
     async function settlePages(draw,skip=new Set()){
-      if(!window.world.game.play?.levels?.cells?.stream)return
-      const room=()=>JSON.parse(r.report()).geometry.resident.length+skip.size<window.meta.pages.length
-      for(let n=0;n<64&&room();n++){
+      if(!overfull&&!window.world.game.play?.levels?.cells?.stream)return
+      const room=()=>overfull||JSON.parse(r.report()).geometry.resident.length+skip.size<window.meta.pages.length
+      // A full pool asks for nothing while its newest pages may not leave yet,
+      // so only some quiet draws in a row mean that a view has all it needs.
+      // Mirrors crates/desktop/src/preview_worker/session.rs.
+      const [most,calm]=overfull?[2048,16]:[64,1]
+      for(let n=0,quiet=0;n<most&&room();n++){
         await draw(!n)
         const ids=[...r.requests()].filter(id=>!skip.has(id))
-        if(!ids.length)return
+        quiet=ids.length?0:quiet+1
+        if(quiet===calm)return
         for(const id of ids)await load(id)
       }
     }
@@ -430,7 +453,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,fetchItem,draw,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,wasm,fetchItem,draw,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }

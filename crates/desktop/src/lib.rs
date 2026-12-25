@@ -78,7 +78,7 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
   --crash-test KIND    Fail on purpose once the game runs, to see the report:
-                       panic, fault, overflow or device.
+                       panic, fault, overflow, abort or device.
   --preview-worker DIR No window. Run a warm headless preview worker in DIR.
   --version            Print the engine version.";
 
@@ -141,7 +141,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
-            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault, overflow or device")?),
+            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault, overflow, abort or device")?),
             "--preview-worker" => cli.preview_worker = Some(value()?.into()),
             #[cfg(feature = "path-tracer")]
             "--film-worker" => cli.film_worker = Some(value()?.into()),
@@ -369,6 +369,10 @@ impl Host {
         };
         let build = bundle.build().to_string();
         crash::game(&folder, &data, &bundle.manifest);
+        // An exported game that somebody plays, not a folder that a developer tries out.
+        if self.cli.content.is_none() && self.script.is_none() {
+            crash::accompany();
+        }
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
@@ -780,6 +784,7 @@ impl ApplicationHandler for Host {
         }
     }
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        crash::busy();
         if let Some(live) = &mut self.live {
             live.shell.runtime.times.woke(Instant::now());
         }
@@ -789,6 +794,7 @@ impl ApplicationHandler for Host {
         self.finish();
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let _rest = crash::Rest;
         if self.closed {
             return;
         }
@@ -896,6 +902,9 @@ fn run() -> Res<()> {
 /// The whole player, from the program's arguments to its exit code. `register_plugins` adds the
 /// compiled plugins (`SimPlugin` and `RenderPlugin`) before anything asks for them.
 pub fn launch(register_plugins: fn()) -> ExitCode {
+    if crash::second() {
+        return ExitCode::SUCCESS;
+    }
     // Launch stages count from here.
     render::timestamp();
     register_plugins();
@@ -905,10 +914,14 @@ pub fn launch(register_plugins: fn()) -> ExitCode {
         crash::open();
     }
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            crash::over();
+            ExitCode::SUCCESS
+        }
         Err(reason) => {
             let said = crash::ended(&reason);
             console::say(std::io::stderr(), &said);
+            crash::over();
             if !preview_worker {
                 console::show(&said);
             }

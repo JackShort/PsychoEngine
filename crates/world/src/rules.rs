@@ -27,6 +27,8 @@ pub struct Rules {
     crew:Arc<Crew>,
     /// Why the last call has to be made again.
     again:Option<Again>,
+    /// Whether a view gets the state of the game in one piece, because it can't read it field by field.
+    whole:bool,
     pub invocations:u64,
     pub evaluated:u64
 }
@@ -37,7 +39,7 @@ impl Resting{
     /// With a new VM. It does the same as the old one, since nothing of a run stays in any.
     pub(crate) fn wake(self)->Result<Rules>{
         let Self{crew,invocations,evaluated}=self;
-        Ok(Rules{machine:Some(Machine::start(&crew.module)?),crew,again:None,invocations,evaluated})
+        Ok(Rules{machine:Some(Machine::start(&crew.module)?),crew,again:None,whole:false,invocations,evaluated})
     }
 }
 /// A VM with a script in it. It stays on its thread.
@@ -156,7 +158,7 @@ impl Crew{
     fn keep(self:&Arc<Self>,machine:Machine){HANDS.with_borrow_mut(|hands|hands.push((Arc::downgrade(self),machine)))}
     /// This thread's VM, or a new one.
     pub(crate) fn hand(self:&Arc<Self>)->Hand{
-        Hand(Rules{machine:self.take(),crew:self.clone(),again:None,invocations:0,evaluated:0})
+        Hand(Rules{machine:self.take(),crew:self.clone(),again:None,whole:false,invocations:0,evaluated:0})
     }
     /// Start the VMs of `threads` threads, so that the first tick need not.
     fn warm(self:&Arc<Self>,threads:usize){
@@ -258,7 +260,7 @@ impl Rules{
     /// The rules of `crew` with the VM of this thread, or a new one. `keep` leaves it for the next.
     pub(crate) fn of_thread(crew:Arc<Crew>)->Self{
         let machine=crew.take().or_else(||Machine::start(&crew.module).ok());
-        Self{machine,crew,again:None,invocations:0,evaluated:0}
+        Self{machine,crew,again:None,whole:false,invocations:0,evaluated:0}
     }
     pub(crate) fn keep(mut self){if let Some(machine)=self.machine.take(){self.crew.keep(machine)}}
     fn vm(&mut self)->Result<&mut LiveSession>{
@@ -851,7 +853,10 @@ impl Rules{
         if let Some(m)=&mut self.machine{m.fresh=false}
         let answer=answer.map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
         mark(5);
-        if clock.is_some(){*sample=Some(ScriptTiming::record(stamps))}
+        if clock.is_some(){
+            let steps=self.machine.as_ref().and_then(|m|m.vm.last_entry_steps()).unwrap_or(0);
+            *sample=Some(ScriptTiming::record(stamps,steps));
+        }
         self.invocations+=1;self.evaluated+=1;
         Ok(answer)
     }

@@ -89,7 +89,7 @@ impl Run{
         let mut frame=game.frame(stage,state.tick,state.seed,&game.controls)?;
         frame["seat"]=serde_json::json!(state.player);
         let reply=sdk::dispatch(game,frame,nav,state.tick,state.seed,&mut rules,&mut Scratch::default(),&mut Step::default(),true)?;
-        game.state=reply["state"].clone();
+        game.state=reply["state"].clone().into();
         state.invariant()?;
         Ok((state,rules))
     }

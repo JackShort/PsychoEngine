@@ -446,6 +446,8 @@ pub struct Mixer {
     beat: u64,
     next: f64,
     pub camera: Option<Value>,
+    /// What a cutscene does with the buses and, last, with all of them.
+    gains: [f64; BUSES.len() + 1],
     /// When a tick is heard while no graphs keep that clock.
     ticks: Ticks,
     /// New captions, as text or by language, and how many milliseconds each stays. An empty one takes the last away.
@@ -527,6 +529,7 @@ impl Mixer {
             beat: 0,
             next: 0.,
             camera: None,
+            gains: [1.; BUSES.len() + 1],
             ticks: Ticks::default(),
             captions: vec![],
             captioned: None,
@@ -670,17 +673,28 @@ impl Mixer {
     }
     pub fn settings(&mut self) {
         self.with(|m, e| {
-            let t = e.frame;
-            e.approach(Knob::Master, if m.prefs.sound() { m.prefs.level("volume", 0.76) as f32 } else { 0. }, t, 0.022);
-            for (i, name) in BUSES.iter().enumerate() {
-                e.approach(Knob::Bus(i), m.prefs.level(name, 1.) as f32, t, 0.04);
-            }
+            m.levels(e);
             if !m.prefs.sound() {
                 m.stop(e, false);
             } else if m.playing() && m.live && !m.running {
                 m.start_loops(e);
             }
         })
+    }
+    /// What the player has set, and on top of that what a cutscene does with the mix.
+    fn levels(&self, e: &mut Desk) {
+        let t = e.frame;
+        let all = if self.prefs.sound() { self.prefs.level("volume", 0.76) * self.gains[BUSES.len()] } else { 0. };
+        e.approach(Knob::Master, all as f32, t, 0.022);
+        for (i, name) in BUSES.iter().enumerate() {
+            e.approach(Knob::Bus(i), (self.prefs.level(name, 1.) * self.gains[i]) as f32, t, 0.04);
+        }
+    }
+    /// Take over the gains of the picture. Says whether they have changed.
+    fn mix(&mut self, gains: &Value) -> bool {
+        let gain = |name: &str| clamp(gains[name].as_f64().unwrap_or(1.), 0., 4.);
+        let new = std::array::from_fn(|i| gain(BUSES.get(i).copied().unwrap_or("master")));
+        std::mem::replace(&mut self.gains, new) != new
     }
     pub fn scene(&mut self, phase: &str, tick: u32) {
         self.with(|m, e| {
@@ -698,6 +712,9 @@ impl Mixer {
             if phase == "menu" || tick == 0 {
                 m.seen.clear();
                 m.last_cue.clear();
+                if m.mix(&Value::Null) {
+                    m.levels(e);
+                }
             }
             m.stop(e, phase == "result");
             if m.playing() && m.usable() {
@@ -1431,6 +1448,9 @@ impl Mixer {
                 Value::Null => None,
                 camera => Some(heard(camera, &state["soundFrame"])),
             };
+            if m.mix(&state["camera"]["gains"]) {
+                m.levels(e);
+            }
             let tension = unit(state["tension"].as_f64());
             if !m.running || !m.live {
                 return;
@@ -1653,6 +1673,18 @@ impl Mixer {
             o.insert("cut".into(), json!(true));
         }
         self.camera = Some(cam);
+        let first = self.tension < 0.;
+        if self.mix(&camera["gains"]) {
+            for i in 0..=BUSES.len() {
+                let (knob, level) = if i < BUSES.len() { (Knob::Bus(i), 1.) } else { (Knob::Master, 0.82) };
+                let level = (level * self.gains[i]) as f32;
+                if first {
+                    e.set(knob, level, sample);
+                } else {
+                    e.approach(knob, level, sample, 0.03);
+                }
+            }
+        }
         let tension = clamp(tension, 0., 1.);
 
         if sound_cursors.is_some() || !self.instances.is_empty() || !self.parked.is_empty() {
@@ -2248,12 +2280,25 @@ mod tests {
                 {"preset": "crowd", "gain": 0.2}
             ]
         });
-        let (desk, _booth) = desk::open(Engine::new(48000., 0.));
+        let (desk, mut booth) = desk::open(Engine::new(48000., 0.));
         let mut mixer = Mixer::new(config, Value::Null, desk, library, &Value::Null);
         assert_eq!(mixer.ambient.len(), 8);
         mixer.scene("playing", 1);
         assert_eq!(mixer.beds.len(), 8, "all 8 ambient beds must start without a 4-bed cap");
         assert_eq!(mixer.active.len(), 8);
+        // A cutscene turns them down. What it doesn't name stays, and without it all is as before.
+        let mut heard = |mixer: &mut Mixer, gains: Value| {
+            mixer.update(1, &json!({"camera": {"eye": [0, 0, 0], "target": [0, 0, -1], "gains": gains}}));
+            let mut out = vec![0.; 48000 * 2];
+            booth.render(&mut out, 2);
+            booth.render(&mut out, 2);
+            out.iter().map(|x| f64::from(x * x)).sum::<f64>().sqrt()
+        };
+        let whole = heard(&mut mixer, Value::Null);
+        for (gains, wanted) in [(json!({"ambient": 0.25}), 0.25), (json!({"music": 0.}), 1.), (json!({"ambient": 0.5, "master": 0.5}), 0.25), (Value::Null, 1.)] {
+            let share = heard(&mut mixer, gains.clone()) / whole;
+            assert!((share / wanted - 1.).abs() < 0.2, "{gains}: {share} of the sound");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

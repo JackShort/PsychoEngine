@@ -347,7 +347,7 @@ impl Planner {
                 self.cells.beyond.insert((content.cell, tree.0));
             }
         }
-        self.ready.find(&self.roots, catalog);
+        self.ready.find(&mut self.roots, catalog);
         self.cells.key = Some(key);
         self.cells.unsettled = true;
         self.cells.origin = live.origin;
@@ -463,6 +463,8 @@ impl Planner {
             dress: None,
             beat: Default::default(),
             hidden: false,
+            gone: false,
+            rigged: false,
             breaks: false,
             broken: false,
             last_parent: anchor.fallback,

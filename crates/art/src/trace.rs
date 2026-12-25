@@ -9,6 +9,7 @@
 //! them in the same storage buffer after the box rows and the WebGPU
 //! baseline needs no extra binding. See docs/mesh-tracing.md.
 use crate::{Mat4, Vec3};
+use glam::Affine3A;
 use serde::{Deserialize, Serialize};
 
 pub mod boxes;
@@ -446,28 +447,82 @@ pub struct Placement {
 /// Rows of the instance tree starting at absolute row `base`. A leaf row
 /// (kind 1) is followed by the inverse world matrix and the instance.
 pub fn instances(placements: &[Placement], base: u32) -> Vec<Row> {
-    let items: Vec<Bounds> = placements.iter().map(|p| p.bounds).collect();
-    let (nodes, order) = hierarchy(&items, 1);
-    let (start, total) = rows_of(&nodes, 2);
-    let mut rows = Vec::with_capacity(total as usize);
-    for n in &nodes {
-        let escape = base + start[n.escape as usize];
-        if n.count == 0 {
-            rows.push(node_row(&n.bounds, escape, 0.));
-            continue;
+    Instances::new(placements, base).rows
+}
+/// An instance tree that placements can move in without a new one.
+#[derive(Default)]
+pub struct Instances {
+    pub rows: Vec<Row>,
+    pub base: u32,
+    nodes: Vec<Node>,
+    /// The first row of each node.
+    start: Vec<u32>,
+    /// The node of each placement.
+    leaf: Vec<u32>,
+    /// The surface of all boxes when the tree was built.
+    built: f32,
+}
+impl Instances {
+    /// How much more surface the boxes may get before a new tree pays.
+    const LOOSE: f32 = 1.3;
+    pub fn new(placements: &[Placement], base: u32) -> Self {
+        let items: Vec<Bounds> = placements.iter().map(|p| p.bounds).collect();
+        let (nodes, order) = hierarchy(&items, 1);
+        let (start, total) = rows_of(&nodes, 2);
+        let mut rows = Vec::with_capacity(total as usize);
+        let mut leaf = vec![0; placements.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            let escape = base + start[n.escape as usize];
+            if n.count == 0 {
+                rows.push(node_row(&n.bounds, escape, 0.));
+                continue;
+            }
+            let item = order[n.first as usize] as usize;
+            leaf[item] = i as u32;
+            rows.push(node_row(&n.bounds, escape, 1.));
+            rows.extend(leaf_rows(&placements[item]));
         }
-        let p = &placements[order[n.first as usize] as usize];
-        rows.push(node_row(&n.bounds, escape, 1.));
-        let inv = p.world.inverse().transpose();
-        // Three rows of the inverse affine map, so local = rows · (p, 1).
-        let mut m = [0.; 12];
-        m[..4].copy_from_slice(&inv.x_axis.to_array());
-        m[4..8].copy_from_slice(&inv.y_axis.to_array());
-        m[8..].copy_from_slice(&inv.z_axis.to_array());
-        rows.push(m);
-        rows.push([p.tint.x, p.tint.y, p.tint.z, p.emission, p.model as f32, p.end as f32, 0., p.tag as f32, 0., 0., 0., 0.]);
+        let built = surface(&nodes);
+        Self { rows, base, nodes, start, leaf, built }
     }
-    rows
+    /// Say where placement `item` is now. [`Self::fit`] has to follow.
+    pub fn put(&mut self, item: usize, p: &Placement) {
+        let node = self.leaf[item] as usize;
+        self.nodes[node].bounds = p.bounds;
+        let at = self.start[node] as usize + 1;
+        self.rows[at..at + 2].copy_from_slice(&leaf_rows(p));
+    }
+    /// Fit all boxes to what they hold. Returns whether the tree is still
+    /// good: placements that travel far leave it with large boxes.
+    pub fn fit(&mut self) -> bool {
+        let mut all = 0.;
+        // Children come after their parent.
+        for i in (0..self.nodes.len()).rev() {
+            if self.nodes[i].count == 0 {
+                let left = &self.nodes[i + 1];
+                self.nodes[i].bounds = left.bounds.union(self.nodes[left.escape as usize].bounds);
+            }
+            let b = self.nodes[i].bounds;
+            let row = &mut self.rows[self.start[i] as usize];
+            row[..3].copy_from_slice(&b.lo.to_array());
+            row[4..7].copy_from_slice(&b.hi.to_array());
+            all += b.area();
+        }
+        all <= self.built * Self::LOOSE
+    }
+}
+/// The surface of all boxes of a tree, by which rays meet them.
+fn surface(nodes: &[Node]) -> f32 {
+    nodes.iter().map(|n| n.bounds.area()).sum()
+}
+fn leaf_rows(p: &Placement) -> [Row; 2] {
+    let inv = Mat4::from(Affine3A::from_mat4(p.world).inverse()).transpose();
+    // Three rows of the inverse affine map, so local = rows · (p, 1).
+    let mut m = [0.; 12];
+    m[..4].copy_from_slice(&inv.x_axis.to_array());
+    m[4..8].copy_from_slice(&inv.y_axis.to_array());
+    m[8..].copy_from_slice(&inv.z_axis.to_array());
+    [m, [p.tint.x, p.tint.y, p.tint.z, p.emission, p.model as f32, p.end as f32, 0., p.tag as f32, 0., 0., 0., 0.]]
 }
 
 /// Whether a set of triangles bounds a solid: every edge, after welding

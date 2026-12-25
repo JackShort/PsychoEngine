@@ -213,7 +213,7 @@ fn report() {
     let mut path = Text { bytes: [0; 1024], length: 0 };
     let saved = create(&name, &mut path).is_some_and(|mut out| {
         let kept = (|| {
-            head(&mut out, format_args!("{What}"))?;
+            head(&mut out, format_args!("{What}"), super::now())?;
             write!(out, "\nStack of the {} thread, innermost call first\n", if MAIN.load(SeqCst) { "main" } else { "failed" })?;
             stack(&mut out)?;
             out.write_all(b"\nmacOS keeps a crash log of all threads too. The Console app lists it under Crash Reports.\n")

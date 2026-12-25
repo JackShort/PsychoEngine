@@ -400,6 +400,9 @@ struct Readback{
     needed:Vec<u64>,
     /// The same for the camera's own cut, without the sun's casters.
     seen:Vec<u64>,
+    /// Per page ID, the last observed cut frame that missed the page, for more
+    /// than that it would be handy.
+    missed:Vec<u64>,
     /// Counters of the last cut of the sun's casters, and its frame.
     casters:Vec<u32>,
     cast:u64,
@@ -998,7 +1001,7 @@ impl Cuts{
                 s.samples+=1;
                 s.cumulative+=u64::from(v[7]);
                 // Every sample counts toward page use, not only the newest.
-                if s.needed.len()<count{s.needed.resize(count,0);s.seen.resize(count,0);}
+                if s.needed.len()<count{s.needed.resize(count,0);s.seen.resize(count,0);s.missed.resize(count,0);}
                 for (page,&mark) in v.iter().skip(FIELDS+count).take(count).enumerate(){
                     if mark!=0{s.needed[page]=s.needed[page].max(frame);s.seen[page]=s.seen[page].max(frame);}
                 }
@@ -1007,6 +1010,9 @@ impl Cuts{
                         if mark!=0{s.needed[page]=s.needed[page].max(frame);}
                     }
                     casters::ask(&mut v,&casters,count);
+                }
+                for (page,&key) in v.iter().skip(FIELDS).take(count).enumerate(){
+                    if key>SPARE{s.missed[page]=s.missed[page].max(frame);}
                 }
                 if frame>s.frame{
                     s.frame=frame;s.latest=v;
@@ -1027,6 +1033,14 @@ impl Cuts{
             p.set_vertex_buffer(0,instances.slice(offset..offset+stride));
             p.draw_indexed_indirect(draws,(i*COMMAND)as u64);
         }
+    }
+    /// Whether a page is only handy: a cut says so, or the caller's `ahead`
+    /// where no cut asks for it, and none missed it lately. Split views report
+    /// in turn, and one may need what the other does not.
+    pub fn handy(&self,page:u32,ahead:bool)->bool{
+        let s=self.readback.lock().unwrap();
+        let (Some(&key),Some(&missed))=(s.latest.get(FIELDS+page as usize),s.missed.get(page as usize))else{return false};
+        (key==SPARE||key==0&&ahead)&&(missed==0||missed+crate::residency::HOLD<=s.frame)
     }
     /// Draw the clumps that the second run found in sight after all, of one style.
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
@@ -1368,13 +1382,15 @@ impl crate::stream::Resources{
         // The pages wanted most share the room there is. The others wait until
         // the cut lets a resident page go, instead of being fetched and refused.
         // Those that would only be handy take what is free without that.
-        let ([mut vacancy,mut free],sizes)=self.visuals.as_ref().map_or(([usize::MAX;2],None),|v|v.vacancy());
+        // Pages outside the pool always have room.
+        let mut pool=self.visuals.as_ref().and_then(|v|v.vacancy());
         let mut add=|id,spare:bool|if !self.resident.contains(&id)&&seen.insert(id){
-            let bytes=sizes.and_then(|s|s.get(&id)).copied().unwrap_or(0);
-            if bytes<=if spare{free}else{vacancy}{
-                (vacancy,free)=(vacancy.saturating_sub(bytes),free.saturating_sub(bytes));
-                out.push(id)
+            if let Some((r,[vacancy,free]))=&mut pool&&let Some(&size)=r.sizes.get(&id){
+                if if spare{!free.holds(size)||!r.open(size)}else{!vacancy.holds(size)}{return}
+                vacancy.take(size);
+                free.take(size);
             }
+            out.push(id)
         };
         for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id,false)}
         for id in models{add(id,false)}

@@ -21,6 +21,7 @@ mod planes;
 mod demand;
 #[path = "visual_samples.rs"]
 mod samples;
+pub(crate) use samples::Fold;
 #[path = "visual_morph.rs"]
 mod morph;
 #[path="visual_traced.rs"]
@@ -29,6 +30,8 @@ mod traced;
 mod rest;
 #[path = "visual_boxes.rs"]
 pub(crate) mod boxes;
+#[path = "visual_fill.rs"]
+mod fill;
 #[path = "visual_paint.rs"]
 mod paint;
 #[path = "visual_ready.rs"]
@@ -320,6 +323,9 @@ struct Volume {
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
     coverage: f32,
+    /// How the surfaces of a piece with holes in its texture fill it as one box, and each of its
+    /// `boxes`.
+    fills: Option<(fill::Fill, Vec<fill::Fill>)>,
     /// Mean linear vertex colour over the surface of the coarse level, which
     /// tints the box proxies as it tints the traced triangles.
     paint: Vec3,
@@ -391,6 +397,7 @@ impl Volume {
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
+            fills: None,
             paint: Vec3::ONE,
             has_low_alpha: false,
             glass: None,
@@ -403,6 +410,7 @@ impl Volume {
             ..Self::bare(p)
         };
         volume.measure_paint(p, stream);
+        volume.measure_fill(p, stream);
         volume.measure_glass(p, stream);
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
@@ -416,6 +424,29 @@ impl Volume {
     }
     fn measure_paint(&mut self, p: &Piece, stream: &Stream) {
         self.paint = mean_paint(&stream.vertices, &stream.indices[p.first as usize..][..p.count as usize]);
+    }
+    fn measure_fill(&mut self, p: &Piece, stream: &Stream) {
+        if p.material.cutoff <= 0. || p.skin.is_some() || p.material.vertex_layers.is_some() {
+            return;
+        }
+        let triangles = || {
+            let corner = |&i: &u32| Vec3::from_array(stream.vertices[i as usize].pos);
+            stream.indices[p.first as usize..][..p.count as usize].chunks_exact(3).map(move |t| [corner(&t[0]), corner(&t[1]), corner(&t[2])])
+        };
+        let boxes: Vec<_> = p.boxes.iter().map(|&[lo, hi]| Bounds { lo: Vec3::from_array(lo), hi: Vec3::from_array(hi) }).collect();
+        self.fills = Some((fill::Fill::measure(&[self.rest], triangles())[0], fill::Fill::measure(&boxes, triangles())));
+    }
+    /// How much a piece fills of what bounds it in the world, or of what bounds one of its `boxes`,
+    /// with `opaque` of its texture there.
+    fn filled(&self, part: Option<usize>, b: Bounds, matrix: Mat4, opaque: f32) -> f32 {
+        let Some((whole, parts)) = &self.fills else { return self.coverage * opaque };
+        let fill = part.map_or(Some(whole), |i| parts.get(i)).copied().unwrap_or(fill::Fill::WALL);
+        // A box that is turned has a larger one around it, and some rays that meet this miss it.
+        let surface = |d: Vec3| d.x * d.y + d.y * d.z + d.z * d.x;
+        let scale = Vec3::new(matrix.x_axis.truncate().length(), matrix.y_axis.truncate().length(), matrix.z_axis.truncate().length());
+        let around = b.transform(matrix);
+        let share = surface((b.hi - b.lo) * scale) / surface(around.hi - around.lo).max(1e-12);
+        fill.at(opaque) * share.min(1.)
     }
     fn measure_glass(&mut self, p: &Piece, stream: &Stream) {
         if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
@@ -694,6 +725,10 @@ fn resolve_piece_materials(
     Ok(out)
 }
 
+/// Up to this many metres from the eye the nodes of a model move in the
+/// traced scene in every frame.
+const TRACED_NODES_NEAR: f32 = 48.;
+
 struct Part {
     slot: usize,
     part_key: u32,
@@ -742,8 +777,16 @@ struct Part {
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
     traced: Vec<bool>,
-    /// Slot index in `Visuals::traced.instances` for dynamic TLAS refit.
-    traced_slot: Option<usize>,
+    /// The trees of those pieces, for dynamic TLAS refit.
+    trees: Vec<traced::TracedTree>,
+    /// Of each piece the two shared trees and the one of its node, as numbers
+    /// in `trees`. No such tree has the largest number.
+    cover: Vec<[u16; 3]>,
+    /// The nodes in shared trees, where these have them, and whether clips
+    /// move them.
+    rest_nodes: Vec<(usize, Mat4, bool)>,
+    /// Whether the model has nodes, which place its trees.
+    on_nodes: bool,
     /// Per-joint `(joint_index, traced_slot)` dynamic TLAS slots for `Form::Broken` parts so
     /// standing, falling, and resting building pieces cast real-time traced GI/reflections/shadows.
     broken_traced: Vec<(usize, usize)>,
@@ -784,11 +827,15 @@ impl Part {
     fn keeps(&self, beat: &beat::Beat) -> bool {
         beat.holds && self.held.is_some()
     }
+    /// Whether a tree that the traced scene shows holds a piece.
+    fn covers(&self, i: usize) -> bool {
+        self.cover[i].iter().any(|&t| self.trees.get(usize::from(t)).is_some_and(|t| t.active))
+    }
     /// Forget how it was drawn while it is not. All of this holds until it shows again, once the
-    /// traced scene has heard of it.
-    fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) {
+    /// traced scene has heard of it, which is what this answers.
+    fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) -> bool {
         if *self.gone.get_or_insert(sent) < sent {
-            return;
+            return true;
         }
         self.drawn = false;
         self.held = None;
@@ -796,10 +843,11 @@ impl Part {
         self.last_non_lod_stamp = 0;
         self.dynamic_ttl = 0;
         self.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-        if let Some(slot) = self.traced_slot
-            && controlled
-        {
-            updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+        if controlled || self.on_nodes {
+            for tree in &mut self.trees {
+                tree.active = false;
+                updates.push(crate::traced::DynamicUpdate { slot: tree.slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+            }
         }
         if !self.broken_traced.is_empty() {
             self.broken_told = None;
@@ -807,6 +855,7 @@ impl Part {
                 updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
             }
         }
+        false
     }
 }
 /// What the last picture showed of a part, for the motion in the next one.
@@ -909,6 +958,10 @@ struct Root {
     beat: beat::Beat,
     /// Whether nothing of it shows, and so none of its decals.
     hidden: bool,
+    /// Whether all of its parts are withdrawn and the traced scene has heard of it.
+    gone: bool,
+    /// Whether it has a skeleton that `ready::Ready` poses.
+    rigged: bool,
     /// Whether a part shows the pieces of a broken model, and whether it is
     /// broken now.
     breaks: bool,
@@ -935,6 +988,8 @@ impl Root {
             dress: None,
             beat: Default::default(),
             hidden: false,
+            gone: false,
+            rigged: false,
             breaks: false,
             broken: false,
             last_parent: fallback,
@@ -1099,7 +1154,10 @@ impl Root {
                 step: 0,
                 tress: 0.,
                 traced: vec![],
-                traced_slot: None,
+                trees: vec![],
+                cover: vec![],
+                rest_nodes: vec![],
+                on_nodes: false,
                 broken_traced: vec![],
                 broken_told: None,
                 last_shadow_stamp: 0,
@@ -1128,6 +1186,8 @@ pub(crate) struct Draw {
     pub instances: Range<u32>,
     pub masked: bool,
     pub custom_master: u32,
+    /// Whether its custom material brings its own light.
+    pub unlit: bool,
     /// Whether a transparent one shows a blurred copy of what lies behind it.
     pub frosted: bool,
     /// Whether it refracts what lies behind it, from anywhere in the picture.
@@ -1251,7 +1311,7 @@ fn sorted_at(squared: f32, offset: f32) -> f32 {
 }
 /// One draw of a piece in one list. Most pieces are in several, and sorting
 /// moves the rows, so the instance itself stays in one place.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Pending {
     start: u32,
     count: u32,
@@ -1270,6 +1330,8 @@ struct Pending {
     deferred: bool,
     /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
     custom_master: u32,
+    /// Whether that material brings its own light.
+    unlit: bool,
     /// Centre and radius of what it can cover. The radius is negative for a
     /// piece that lamps draw over their kept depth because it moves.
     reach: Vec4,
@@ -1350,7 +1412,7 @@ impl Batch {
                 let start = instances.len() as u32;
                 instances.push(objects[item.object as usize]);
                 if let Some(last) = self.draws.last_mut() {
-                    if last.indices.start == item.start && last.custom_master == item.custom_master {
+                    if last.indices.start == item.start && last.custom_master == item.custom_master && last.unlit == item.unlit {
                         last.instances.end += 1;
                         last.frosted |= item.frosted;
                         last.glass |= item.glass;
@@ -1362,6 +1424,7 @@ impl Batch {
                     instances: start..start + 1,
                     masked: item.masked,
                     custom_master: item.custom_master,
+                    unlit: item.unlit,
                     frosted: item.frosted,
                     glass: item.glass,
                 });
@@ -1432,6 +1495,7 @@ impl Batch {
                 instances: inst_start..instances.len() as u32,
                 masked,
                 custom_master: master,
+                unlit: false,
                 frosted: false, glass: false,
             });
             if master != 0 {
@@ -1534,6 +1598,7 @@ struct Stats {
     shadow: usize,
     transparent: usize,
     surface_layers: usize,
+    haze: usize,
     viewmodel_opaque: usize,
     viewmodel_transparent: usize,
     viewmodel_triangles: usize,
@@ -1576,7 +1641,7 @@ impl Stats {
         let Self {
             cut_programs, custom_cuts, programs, hidden, visible, submitted, culled, high,
             triangles, opaque_triangles, transparent_triangles, shadow_triangles, shadow,
-            transparent, surface_layers, viewmodel_opaque, viewmodel_transparent,
+            transparent, surface_layers, haze, viewmodel_opaque, viewmodel_transparent,
             viewmodel_triangles, refractive, bending, frosted, flesh, strand_px, strand_parts,
             strand_triangles, families, skinned, logical_joints, sampled, held, reused,
             shared_palettes, morph_controls, morph_parts, slab_rows, missing_clips,
@@ -1585,7 +1650,7 @@ impl Stats {
         macro_rules! sum { ($($name:ident)*) => { $(self.$name += $name;)* } }
         macro_rules! most { ($($name:ident)*) => { $(self.$name = self.$name.max(*$name);)* } }
         macro_rules! each { ($($name:ident)*) => { $(self.$name.iter_mut().zip($name).for_each(|(a, b)| *a += b);)* } }
-        sum!(custom_cuts hidden visible submitted culled high triangles opaque_triangles transparent_triangles shadow_triangles shadow transparent surface_layers viewmodel_opaque viewmodel_transparent viewmodel_triangles refractive bending frosted strand_parts strand_triangles skinned logical_joints sampled held reused shared_palettes morph_controls morph_parts slab_rows missing_clips omitted_proxies fades layers look ik plants unresolved);
+        sum!(custom_cuts hidden visible submitted culled high triangles opaque_triangles transparent_triangles shadow_triangles shadow transparent surface_layers haze viewmodel_opaque viewmodel_transparent viewmodel_triangles refractive bending frosted strand_parts strand_triangles skinned logical_joints sampled held reused shared_palettes morph_controls morph_parts slab_rows missing_clips omitted_proxies fades layers look ik plants unresolved);
         most!(flesh strand_px plant_error);
         each!(cut_programs programs families);
     }
@@ -1629,6 +1694,8 @@ struct Planner {
     /// The looks of clustered placements that material programs shade.
     custom_cuts:Vec<CustomRange>,
     coverage: Vec<f32>,
+    /// Which textures show leaves.
+    leaves: Vec<bool>,
     cells: cells::Cells,
     pages: pages::Pages,
     /// Where the frame of a streamed world stands, in metres.
@@ -1696,6 +1763,9 @@ struct Planner {
     transparent_layers: Vec<crate::render::Layer>,
     /// Layers that are blended into the surfaces they lie on.
     surface_layers: Batch,
+    /// Soft shadows, and where their map stands.
+    haze: Batch,
+    haze_frustum: Option<crate::cascades::Frustum>,
     instances: Vec<Object>,
     /// Every piece in some list this frame, once.
     objects: Vec<Object>,
@@ -1890,6 +1960,7 @@ impl Planner {
             volume.ok_or("missing clustered model")?.include_bones(g.bones.iter().take(g.roots as usize).flatten());
         }
         let mut coverage = vec![1.; material::MAX_LAYERS];
+        let mut leaves = vec![false; material::MAX_LAYERS];
         let mut relief = vec![None; material::MAX_LAYERS];
         let mut second_layer = vec![None; material::MAX_LAYERS];
         let mut lightmapped = vec![false; material::MAX_LAYERS];
@@ -1898,6 +1969,9 @@ impl Planner {
                 && let Some(dst) = lightmapped.get_mut(layer.slot as usize)
             {
                 *dst = true;
+            }
+            if let Some(leaves) = leaves.get_mut(layer.slot as usize) {
+                *leaves = layer.flags & material::LEAVES != 0;
             }
             if let Some(r) = layer.relief {
                 if !manifest.materials.iter().any(|m| m.slot == r) {
@@ -1975,11 +2049,12 @@ impl Planner {
         let descriptor_limit = morphs.capacity;
         pres_sim.reserve_banks(&mut morphs.capacity, morph_room)?;
         let mut ready = ready::Ready::default();
-        ready.find(&roots, catalog);
+        ready.find(&mut roots, catalog);
         Ok(Self {
             jobs,
             custom_cuts: vec![],
             coverage,
+            leaves,
             cells,
             pages: pages::Pages::new(catalog)?,
             frame: None,
@@ -2031,6 +2106,8 @@ impl Planner {
             strands: true,
             transparent: Batch { reach: Some(vec![]), ..Default::default() },
             surface_layers: Batch::default(),
+            haze: Batch::default(),
+            haze_frustum: None,
             instances: vec![],
             objects: vec![],
             lists: Default::default(),
@@ -2231,6 +2308,7 @@ impl Planner {
             has_viewmodels: self.has_viewmodels,
             aim: demand::Aim::new(sight.first().clip),
             sun: self.sun_frustums,
+            haze: self.haze_frustum,
             picture: self.picture,
             lamps: self.lamp_reach.as_ref(),
             focus: self.focus,
@@ -2265,6 +2343,7 @@ impl Planner {
             surfaces: &self.surface_slots,
             screens: &self.rtt_slots,
             coverage: &self.coverage,
+            leaves: &self.leaves,
             relief: &self.relief,
             second: &self.second_layer,
             lightmapped: &self.lightmapped,
@@ -2284,7 +2363,7 @@ impl Planner {
                 continue;
             }
             root.last_parent = stand.parent;
-            root.hidden = false;
+            (root.hidden, root.gone) = (false, false);
             let ready::Stand { state, parent, driven } = stand;
             let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
@@ -2646,7 +2725,7 @@ impl Planner {
                     let stands = part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015;
                     let mut held = stands && moved.is_some() && piece.skin.is_some();
                     if stands && !held {
-                        let &paint::Paint { power, albedo, sheer, .. } = paint;
+                        let &paint::Paint { power, albedo, sheer, leafy, .. } = paint;
                         let volume = &gpu.volume[i];
                         let proxies = if piece.skin.is_some() {
                             volume.occluders.len()
@@ -2654,7 +2733,7 @@ impl Planner {
                             piece.boxes.len()
                         };
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
-                        let covered = now.traced_active && part.traced.get(i).copied().unwrap_or(false);
+                        let covered = part.traced.get(i).copied().unwrap_or(false) && (now.broken_traced || part.covers(i));
                         // Only rays that read boxes need those that follow the ground.
                         let traced_ground = covered && piece.material.vertex_layers.is_some();
                         // The rest size is stable over a clip. Switching the
@@ -2680,8 +2759,7 @@ impl Planner {
                         let stand = rigid.then(|| planes::Stand::new(matrix));
                         // `local` has its own axes. A box that is `loose` around a
                         // sheet too small or too round for them is open inside.
-                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>, ground: bool| {
-                            let coverage = fill * coverage;
+                        let leaf = |b: Bounds, coverage: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>, ground: bool| {
                             if coverage <= 0. {
                                 return None;
                             }
@@ -2702,6 +2780,9 @@ impl Planner {
                             }
                             if covered {
                                 proxy.max[3] = -1. - proxy.max[3];
+                            }
+                            if leafy {
+                                proxy = proxy.leaves();
                             }
                             if piece.skin.is_some() {
                                 proxy = proxy.envelope(root.tag);
@@ -2725,16 +2806,16 @@ impl Planner {
                             let joints = &placed[part.pose.starts[skin]..];
                             let mut all = Vec::with_capacity(proxies);
                             all.extend(volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
-                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None, false)
+                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill * coverage, None, None, false)
                             }));
                             all
                         } else {
-                            piece.boxes.iter().zip(piece.solids()).filter_map(|(&[lo, hi], solid)| {
+                            piece.boxes.iter().zip(piece.solids()).enumerate().filter_map(|(k, (&[lo, hi], solid))| {
                                 let all=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
                                 let [a,b]=solid.bounds;
                                 let own=solid.slant.filter(|_|rigid).map(|s|planes::Stand::leaning(matrix*s));
                                 let stand=own.as_ref().or(stand.as_ref()).map(|s|(Bounds {lo:a,hi:b},s));
-                                leaf(all.displaced(offset).transform(matrix),1.,stand,None,solid.ground)
+                                leaf(all.displaced(offset).transform(matrix),volume.filled(Some(k),all,matrix,coverage),stand,None,solid.ground)
                             }).collect()
                         };
                         let whole = if let Some(sheet) = sheet {
@@ -2743,12 +2824,12 @@ impl Planner {
                             let world = local.transform(axes);
                             let d = (world.hi - world.lo).max(Vec3::splat(0.03));
                             let fill = sheet.area * sheet.turn.z_axis.abs().element_sum() / (d.x * d.y + d.y * d.z + d.z * d.x);
-                            leaf(world, 1., Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)), false)
+                            leaf(world, coverage, Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)), false)
                         } else {
-                            leaf(solid, volume.coverage, stand.as_ref().map(|s| (volume.rest, s)), None, false)
+                            leaf(solid, volume.filled(None, volume.rest, matrix, coverage), stand.as_ref().map(|s| (volume.rest, s)), None, false)
                         };
                         if !sheer {
-                            leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
+                            leaves = Some(rest::Leaves::new(whole, split, if divides { proxies } else { usize::MAX }));
                         }
                         if saves && piece.skin.is_some() && let Some(kept) = &mut part.held {
                             kept.rows[i].leaves = leaves.take();
@@ -2759,9 +2840,10 @@ impl Planner {
                         fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
+                    let haze = now.is_haze(&env, paint.blend, paint.custom[0]);
                     let hits = {
-                        let (near, cascades) = if casts { now.in_shadow(&env, b, reach, false) } else { Default::default() };
-                        rest::Hits { visible: show && now.in_view(reach), near, cascades }
+                        let shadows = if casts { now.casts(&env, b, reach, false, haze) } else { Default::default() };
+                        rest::Hits { visible: show && now.in_view(reach), ..shadows }
                     };
                     if row.is_none() && !hits.any() && !gathers {
                         out.stats.culled += 1;
@@ -2994,6 +3076,7 @@ impl Planner {
                         slab: paint.slab.is_some(),
                         wind: paint.wind,
                         bulges: paint.bulges,
+                        haze,
                         custom_masked: paint.custom_masked,
                         shadow_masked,
                         shadow_master,
@@ -3031,8 +3114,8 @@ impl Planner {
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
                     if let Some(leaves) = held {
-                        let of = leaves.of(leaves.splits(out.proxies.len(), split_limit));
-                        out.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
+                        let of = leaves.boxes(leaves.splits(out.proxies.len(), split_limit));
+                        out.proxies.extend(of.iter().map(|&proxy| moved.map_or(proxy, |m| m.leaf(proxy))));
                     } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
                         out.stand(leaves, row, split_limit);
                     }
@@ -3092,6 +3175,8 @@ impl Planner {
             crate::render::in_turn(&self.transparent.draws, bends)
         };
         self.surface_layers.compile(&self.objects, &mut self.instances, true);
+        self.haze.pending.sort_unstable_by_key(|p| (p.custom_master, p.start));
+        self.haze.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
         // Those of lamps wait until it is known which of them draw.
@@ -3102,6 +3187,7 @@ impl Planner {
     /// After a step between two pictures, once cloth has met the limbs in their new pose.
     fn restore_shown(&mut self) {
         for (root, parts) in std::mem::take(&mut self.shown) {
+            self.roots[root].gone = false;
             for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
                 shown.restore(part);
             }
@@ -3473,7 +3559,7 @@ impl Visuals {
                         }
                     }
                     if part.traced.iter().all(|&f| !f) {
-                        part.traced_slot = None;
+                        part.trees.clear();
                     }
                 }
             }
@@ -3511,7 +3597,7 @@ impl Visuals {
             let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, most);
             let mut r = crate::residency::Residency::new(budget, BLOCK, &clustered);
             r.coarse = manifest.visuals.hierarchy.iter().flat_map(|g| g.coarse_pages()).collect();
-            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, r.0 as usize * BLOCK + r.1 as usize * 4)).collect();
+            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, [r.0, r.1])).collect();
             r
         });
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
@@ -3651,13 +3737,16 @@ impl Visuals {
             let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
             // The clock that `need` reads, where the page is as good as wanted.
             let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
+            let spare=self.spare(id);
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.blocks()>pool_v as usize||words>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
-            let Some(room)=residency.admit(id,stream.blocks()as u32,words as u32,frame,&demand)else{
+            let size=[stream.blocks()as u32,words as u32];
+            let room=if spare{residency.admit_spare(id,size[0],size[1],frame)}else{residency.admit(id,size[0],size[1],frame,&demand)};
+            let Some(room)=room else{
                 // Every resident page is still in use. Keep the parent and
                 // let the client ask again once the cut lets one go.
                 self.released.push(id);
@@ -3811,9 +3900,8 @@ impl Visuals {
         let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
-        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| {
-            preview.lookup(state, id, alpha)
-        });
+        let shown = state.shown(alpha);
+        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| Some(preview.over(id, shown.get(id)?)));
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
             q.write(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
         }
@@ -4362,11 +4450,14 @@ impl Visuals {
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported,error_scale)
         }
     }
-    /// Bytes that missing hierarchy pages may take now, how many of them are
-    /// free as it is, and the size of each such page. Other pages always have
-    /// room.
-    pub fn vacancy(&self)->([usize;2],Option<&BTreeMap<u32,usize>>){
-        self.residency.as_ref().map_or(([usize::MAX;2],None),|r|([r.vacancy(&self.need()),r.free()],Some(&r.sizes)))
+    /// The pool, and the room that missing hierarchy pages may take in it now:
+    /// all of it, and what is free as it is.
+    pub fn vacancy(&self)->Option<(&crate::residency::Residency,[crate::residency::Room;2])>{
+        self.residency.as_ref().map(|r|(r,[r.vacancy(&self.need()),r.free()]))
+    }
+    /// Whether a page is known to be only handy, and nothing that a view waits for.
+    fn spare(&self,page:u32)->bool{
+        self.cuts.as_ref().is_some_and(|c|c.handy(page,self.planner.ahead.pages.contains(&page)))
     }
     /// The models whose detail is on its way, and how many pages of each.
     fn waiting(&self,cuts:&Cuts)->Value{
@@ -4447,6 +4538,14 @@ impl Visuals {
         self.planner.opaque.custom_gbuf_end > 0
     }
     /// The layers that lie on surfaces, the farthest first.
+    pub(crate) fn haze_draws(&self) -> &[Draw] {
+        &self.planner.haze.draws
+    }
+    /// Where the map of soft shadows stands, for the next `update`. Without one, see-through
+    /// pieces that only cast shadows leave grain in the others.
+    pub(crate) fn set_haze(&mut self, frustum: Option<crate::cascades::Frustum>) {
+        self.planner.haze_frustum = frustum;
+    }
     pub(crate) fn surface_layer_draws(&self) -> &[Draw] {
         &self.planner.surface_layers.draws
     }
@@ -4663,6 +4762,7 @@ impl Visuals {
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
         report["partsOnSurfaces"]=json!(s.surface_layers);
+        report["partsSoftShadow"]=json!(s.haze);
         if let Some(b)=self.baked.as_ref().filter(|b|b.light.layers>0) {
             report["bakedLight"]=json!({"shown":p.lit,"arrived":b.ready,"bytes":b.bytes(),"size":b.light.size,"pages":b.light.pages,"layers":b.light.layers,"probes":b.light.air.map_or(0,|a|a.count()),"sun":b.light.sun});
         }
@@ -4792,6 +4892,7 @@ mod strand_tests {
             masked: false,
             deferred: false,
             custom_master: 0,
+            unlit: false,
             reach: Vec4::ZERO,
             half: Vec3::ZERO,
             boxed: 0,
@@ -4817,7 +4918,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, unlit: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false, glass: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

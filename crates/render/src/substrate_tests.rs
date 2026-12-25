@@ -181,7 +181,7 @@ fn planner_packs_composable_slabs_runtime_overrides_and_displacement_bounds() {
         false,
         32,
         None,
-        |id| (id == "panel").then(|| Presentation { materials: mats.clone(), ..Default::default() }),
+        |id| (id == "panel").then(|| Presentation { materials: mats.clone().into(), ..Default::default() }),
     );
     assert_eq!(plan2.stats.slab_rows, 2);
     let slab_row = plan2.morphs.rows[1];

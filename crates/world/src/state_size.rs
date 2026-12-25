@@ -7,9 +7,25 @@ fn size(n: usize) -> String {
         _ => format!("{:.1} KiB", n as f64 / 1024.),
     }
 }
+/// How many bytes of JSON a value takes, without writing them anywhere.
+fn length(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("a value is always JSON");
+    count.0
+}
 /// The `count` entries with the longest JSON, with their sizes.
 fn largest(entries: &Map<String, Value>, count: usize) -> String {
-    let mut rows = entries.iter().map(|(k, v)| (v.to_string().len(), k)).collect::<Vec<_>>();
+    let mut rows = entries.iter().map(|(k, v)| (length(v), k)).collect::<Vec<_>>();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
     rows.iter()
         .take(count)
@@ -33,7 +49,7 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
     let Some(keys) = state.as_object() else {
         return Err(format!("{name} must be an object"));
     };
-    let bytes = state.to_string().len();
+    let bytes = length(state);
     let limit = kib.saturating_mul(1024);
     if bytes <= limit {
         return Ok(());
@@ -71,11 +87,11 @@ pub fn check_audio(audio: &Value) -> crate::Result<()> {
     };
     let graphs = keys.contains_key("graphs");
     let kib = if graphs { 128 } else { 32 };
-    let (bytes, limit) = (audio.to_string().len(), kib * 1024);
+    let (bytes, limit) = (length(audio), kib * 1024);
     if bytes <= limit {
         return Ok(());
     }
-    let mut sections = keys.iter().map(|(k, v)| (v.to_string().len(), k, v)).collect::<Vec<_>>();
+    let mut sections = keys.iter().map(|(k, v)| (length(v), k, v)).collect::<Vec<_>>();
     sections.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
     let top = sections
         .iter()
@@ -118,6 +134,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn the_length_is_that_of_the_text() {
+        let v = json!({"a\"b\n": [1, -2.5, 1e-9, 0.1, null, true], "ü": {"\u{1}": "tab\t and \\"}, "empty": {}});
+        assert_eq!(length(&v), v.to_string().len());
+    }
     #[test]
     fn a_refused_sound_config_reports_its_size_and_largest_parts() {
         let graph = |n: usize| json!({"duration": 1, "nodes": [{"id": "x".repeat(n), "type": "noise"}]});

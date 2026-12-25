@@ -482,6 +482,23 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
 
+// Into the map of soft shadows, which has no depth to test against.
+@vertex fn visual_haze(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{
+    var v=model_shadow(corner,model_instances[inst],f.sun_far);
+    let at=vec4f(v.p,1.);
+    v.pos=vec4f(dot(f.haze_u,at)*2.-1.,1.-dot(f.haze_v,at)*2.,.5,1.);
+    return v;
+}
+@fragment fn custom_haze_model(v:ModelShadow)->@location(0) vec4f{
+    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+    var alpha=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    /*OE_CUSTOM_HAZE*/
+    let taken=-log(1.-clamp(alpha,0.,.98));
+    if taken<.001{discard;}
+    let depth=dot(f.haze_z,vec4f(v.p,1.));
+    return vec4f(taken,taken*depth,taken*depth*depth,1.);
+}
+
 fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
     let slot=kind-64u;

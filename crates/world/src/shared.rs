@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, btree_map};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
+mod patched;
 mod refill;
+pub use patched::Patched;
 pub use refill::Refill;
 use refill::over;
 
@@ -45,6 +47,10 @@ impl<V> Shared<V> {
     pub fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.map, &other.map)
     }
+}
+/// For fields that are left out of a file while they are empty.
+pub(crate) fn none<V>(map: &Shared<V>) -> bool {
+    map.is_empty()
 }
 impl<V> Default for Shared<V> {
     fn default() -> Self {
@@ -149,6 +155,16 @@ impl<T> From<T> for Lent<T> {
 impl<T: PartialEq> PartialEq for Lent<T> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+impl PartialEq<serde_json::Value> for Lent<serde_json::Value> {
+    fn eq(&self, other: &serde_json::Value) -> bool {
+        **self == *other
+    }
+}
+impl<T: std::fmt::Display> std::fmt::Display for Lent<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 impl<T: Serialize> Serialize for Lent<T> {

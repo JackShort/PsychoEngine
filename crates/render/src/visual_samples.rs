@@ -81,7 +81,7 @@ pub(super) struct Stamps(Vec<u64>);
 /// Thousands of pieces do that every frame, and nothing outside chooses the
 /// words, so it needs no protection against made-up collisions.
 #[derive(Default)]
-pub(super) struct Fold(u64);
+pub(crate) struct Fold(u64);
 impl Fold {
     /// Go on from what another one has folded.
     pub fn after(stamp: u64) -> Self {

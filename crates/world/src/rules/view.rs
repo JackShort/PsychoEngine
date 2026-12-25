@@ -24,17 +24,47 @@ pub struct ViewReply {
     /// While what it read stays as it is, the view returns the same again, if it did not
     /// change the state itself.
     pub settled: bool,
-    /// The fields of the view's record and of `game` in it that the view read.
-    pub read: [BTreeSet<String>; 2],
+    /// The fields of the view's record, of `game` in it and of `game.state` that the view read.
+    pub read: [BTreeSet<String>; 3],
 }
 
-/// The fields of the view's record and of `game` in it. Each becomes a value of the script when
-/// that first reads it.
+/// What the script says when a built-in meets a field that waits to be read.
+const UNREADABLE: &str = "A built-in cannot call the getter or setter";
+/// The place of `game` and that of its `state` among the records.
+const GAME: usize = 1;
+const STATE: usize = 2;
+/// The fields of the view's record, of `game` in it and of `game.state`. Each becomes a value of
+/// the script when that first reads it.
 struct Scope {
-    fields: [Map<String, Value>; 2],
-    read: [BTreeSet<String>; 2],
+    fields: [Map<String, Value>; 3],
+    read: [BTreeSet<String>; 3],
     /// Whether a field was still unread, while the engine looks at the records itself.
     unread: Option<bool>,
+    /// The record of `game.state` once the script has it. Its fields are then in their own place.
+    state: Option<u64>,
+    parted: bool,
+    /// Whether the state stays in one piece.
+    whole: bool,
+}
+impl Scope {
+    /// Give `game.state` a place of its own, if it is a record. The view then depends on just
+    /// those of its fields that it reads, and not on all that a game keeps.
+    fn part(&mut self) -> bool {
+        if !self.parted && !self.whole && let Some(Value::Object(state)) = self.fields[GAME].get_mut("state") {
+            let state = std::mem::take(state);
+            self.fields[STATE] = state;
+            self.parted = true;
+        }
+        self.parted
+    }
+    /// The fields of the view's record and of `game`, as they were given.
+    fn given(self) -> ([Map<String, Value>; 2], [BTreeSet<String>; 3]) {
+        let [ui, mut game, state] = self.fields;
+        if self.parted {
+            game.insert("state".into(), Value::Object(state));
+        }
+        ([ui, game], self.read)
+    }
 }
 std::thread_local! {
     static SCOPE: std::cell::RefCell<Option<Scope>> = const { std::cell::RefCell::new(None) };
@@ -44,13 +74,14 @@ fn scope<T>(f: impl FnOnce(&mut Scope) -> T) -> Option<T> {
 }
 struct Guard;
 impl Guard {
-    fn enter(fields: [Map<String, Value>; 2]) -> Result<Self> {
+    fn enter(fields: [Map<String, Value>; 2], whole: bool) -> Result<Self> {
         SCOPE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
                 return Err("nested UI VM evaluation".into());
             }
-            *slot = Some(Scope { fields, read: Default::default(), unread: None });
+            let [ui, game] = fields;
+            *slot = Some(Scope { fields: [ui, game, Map::new()], read: Default::default(), unread: None, state: None, parted: false, whole });
             Ok(Self)
         })
     }
@@ -95,16 +126,24 @@ fn record<'a>(c: &mut HostCtx<'a>, which: usize) -> Result<Val<'a>> {
     Ok(object)
 }
 fn place<'a>(c: &mut HostCtx<'a>, args: &psychoscript::Args<'a>) -> Option<(usize, String)> {
-    let which = args.get(0).as_f64().filter(|n| *n == 0. || *n == 1.)?;
+    let which = args.get(0).as_f64().filter(|n| [0., 1., 2.].contains(n))?;
     Some((which as usize, c.text(args.get(1))?.into_owned()))
 }
 pub(super) fn read_host() -> HostFunction {
     HostFunction::direct(|c, args| {
         let Some((which, key)) = place(c, &args) else { return Ok(Val::undefined()) };
+        let state = which == GAME && key == "state" && scope(|s| s.unread.is_none() && s.part()) == Some(true);
+        let own = if state { Some(record(c, STATE).map_err(|e| c.error(&e))?) } else { None };
+        let id = own.and_then(|v| c.object_id(v));
         let read = scope(|s| -> Result<Val<'_>> {
             if let Some(unread) = &mut s.unread {
                 *unread = true;
                 return Ok(Val::undefined());
+            }
+            if let Some(v) = own {
+                s.state = id;
+                s.read[which].insert(key);
+                return Ok(v);
             }
             let v = s.fields[which].get(&key).map_or(Ok(Val::undefined()), |v| component(c, v, 0));
             s.read[which].insert(key);
@@ -115,7 +154,7 @@ pub(super) fn read_host() -> HostFunction {
             None => return Ok(Val::undefined()),
         };
         let this = args.this();
-        if c.object_id(this).is_some() && scope(|s| s.unread.is_none()) == Some(true) {
+        if c.object_id(this).is_some() && !c.is_frozen(this) && scope(|s| s.unread.is_none()) == Some(true) {
             define(c, this, args.get(1), &[("value", v), ("writable", Val::bool(true))])?;
         }
         Ok(v)
@@ -345,6 +384,22 @@ impl<'a> Before<'a> {
         {
             return c.object_id(v) == *id;
         }
+        if which == GAME
+            && key == "state"
+            && let Some((id, expected)) = scope(|s| {
+                let keys = given_order(&s.fields[STATE]).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                s.parted.then_some((s.state, keys))
+            })
+            .flatten()
+        {
+            // The record that the engine made of it, with nothing added, left out or written.
+            let mine = c.object_id(v);
+            return mine == id
+                && mine.is_some_and(|id| look.seen.insert(id))
+                && !c.is_frozen(v)
+                && names(c, v) == expected
+                && expected.iter().all(|key| self.same(c, look, STATE, v, key));
+        }
         let Some(value) = scope(|s| s.fields[which].get_mut(key).map(Value::take)).flatten() else { return false };
         let same = look.is(c, v, &value);
         scope(|s| s.fields[which].insert(key.to_owned(), value));
@@ -355,7 +410,7 @@ impl<'a> Before<'a> {
 impl Rules {
     /// Run the handlers for the events in `ui`, then the view. Only the fields that they read
     /// become values of the script. `game` is a record of its own in `ui`, if it is one, and
-    /// comes back. `last` is the tree of the frame before: what says the same is shared with it.
+    /// comes back. So is `state` in it. `last` is the tree of the frame before: what says the same is shared with it.
     /// `known` says that nothing changed that the last view read.
     pub fn show(
         &mut self,
@@ -365,11 +420,42 @@ impl Rules {
         known: bool,
         budget: u32,
     ) -> Result<(ViewReply, Option<Map<String, Value>>)> {
+        let with_game = game.is_some();
+        let (reply, given) = self.show_once([ui, game.unwrap_or_default()], with_game, last, known, budget);
+        let (reply, [_, game]) = match (reply, given) {
+            // A few built-ins, such as `structuredClone`, can't read a record whose fields wait
+            // to be read. From then on this interface gets the state in one piece.
+            (Err(e), Some((fields, true))) if e.to_string().contains(UNREADABLE) => {
+                self.whole = true;
+                self.machine = Some(super::Machine::start(&self.crew.module)?);
+                let (reply, given) = self.show_once(fields, with_game, last, known, budget);
+                (reply?, given.ok_or("nested UI VM evaluation")?.0)
+            }
+            (reply, given) => (reply?, given.ok_or("nested UI VM evaluation")?.0),
+        };
+        Ok((reply, with_game.then_some(game)))
+    }
+    /// Whether what a view read of the state counts as all of it.
+    pub fn takes_state_whole(&self) -> bool {
+        self.whole
+    }
+    /// Also gives back the fields, and whether the state was one of the records.
+    #[allow(clippy::type_complexity)]
+    fn show_once(
+        &mut self,
+        fields: [Map<String, Value>; 2],
+        with_game: bool,
+        last: &[Rc<Piece>],
+        known: bool,
+        budget: u32,
+    ) -> (Result<ViewReply>, Option<([Map<String, Value>; 2], bool)>) {
         let mut l = limits();
         l.max_steps = Some(budget as u64);
-        let events = ui.get("events").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
-        let with_game = game.is_some();
-        let _guard = Guard::enter([ui, game.unwrap_or_default()])?;
+        let events = fields[0].get("events").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+        let _guard = match Guard::enter(fields, self.whole) {
+            Ok(guard) => guard,
+            Err(e) => return (Err(e), None),
+        };
         let reply = self.enter(&l, |c, entry| -> Result<_> {
             let f = c.get_root(entry).ok_or("missing gameplay module")?;
             let (ui, game) = Self::records(c, with_game)?;
@@ -433,12 +519,16 @@ impl Rules {
             Ok(out)
         });
         let left = SCOPE.with(|cell| cell.borrow_mut().take());
-        let mut reply = reply?;
-        self.invocations += u64::from(reply.tree.is_some());
-        self.evaluated += 1;
-        let Some(Scope { fields: [_, fields], read, .. }) = left else { return Err("nested UI VM evaluation".into()) };
-        reply.read = read;
-        Ok((reply, with_game.then_some(fields)))
+        let Some(left) = left else { return (reply, None) };
+        let parted = left.parted;
+        let (fields, read) = left.given();
+        let reply = reply.map(|mut reply| {
+            self.invocations += u64::from(reply.tree.is_some());
+            self.evaluated += 1;
+            reply.read = read;
+            reply
+        });
+        (reply, Some((fields, parted)))
     }
     fn records<'a>(c: &mut HostCtx<'a>, with_game: bool) -> Result<(Val<'a>, Option<Val<'a>>)> {
         let ui = record(c, 0)?;

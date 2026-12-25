@@ -149,6 +149,24 @@ The shaded side of the cloth gets as much bounce light as in the path tracer, an
 
 Two walls in the shade, with a flag of 2 m or a head of hair hanging in front of them, are 7 and 8 percent off on Standard and 10 and 13 on Compact. The same walls alone are 8 and 9 percent off.
 
+### Leaves
+
+The crown of a tree is a few boxes, too, and a ray that meets one goes on with some chance. That chance used to be the share of holes in the texture alone, whether the box was full of leaves or held a single twig. In a test forest the boxes of a sparse crown let 27 percent of all rays through, its leaves 44 percent.
+
+Now the surfaces of every piece with an alpha test are measured when its mesh arrives. A small grid over each side of a box counts the layers there. So a wall with a hole in its texture still is one closed layer, while the leaves of a crown hide each other and leave gaps. With that the boxes let 46 percent through, and 25 instead of 27 percent in a dense crown.
+
+A ray that ends on leaves used to see one side of the box, in the dark if the sun was behind it. Leaves lie every way and let light through, so it now sees the mean of leaves in the sun of that direction, and the light of the sky from both sides. This counts for textures of leaves and for the material family `foliage`.
+
+Light of the ground in live cells against the path tracer, high sun on dense trees and low sun on sparse ones. Each picture had 120 frames for the probes to settle:
+
+| View | Mean, before | Mean, now | Error, before | Error, now |
+| --- | ---: | ---: | ---: | ---: |
+| High sun, near | -9% | -5% | 10% | 7% |
+| High sun, from above | -5% | -3% | 7% | 5% |
+| High sun, against the light | -9% | -6% | 10% | 7% |
+| Low sun, near | -11% | -4% | 20% | 16% |
+| Low sun, from above | -5% | 0% | 14% | 11% |
+
 ## Light stays behind walls
 
 Three rules keep light out of closed rooms:

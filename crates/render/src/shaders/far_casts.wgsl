@@ -87,16 +87,10 @@ fn place(frame: u32, p: vec3f, sun: vec3f) -> vec4f {
     v.pos.z = max(v.pos.z, 0.);
     // The three corners around the sun's direction on the grid, as in
     // stand_card.
-    let above = normalize(vec3f(d.x, max(d.y, 0.), d.z) + vec3f(0., 1e-5, 0.));
-    let t = above.xz / (abs(above.x) + above.y + abs(above.z));
-    let g = (vec2f(t.x + t.y, t.x - t.y) * .5 + .5) * f32(FRAMES - 1u);
-    let base = min(vec2u(max(g, vec2f(0.))), vec2u(FRAMES - 2u));
-    let f = clamp(g - vec2f(base), vec2f(0.), vec2f(1.));
-    let side = select(vec2u(0u, 1u), vec2u(1u, 0u), f.x > f.y);
-    let index = vec2u(1u, FRAMES);
-    let frames = vec3u(dot(base, index), dot(base + side, index), dot(base + vec2u(1u), index));
+    let around = frames_around(d);
+    let frames = around.frames;
     let level_read = clamp(log2(max(look.size.z * texel / (2. * look.size.y), 1e-3)), 0., 5.);
-    v.mixed = vec4f(1. - max(f.x, f.y), abs(f.x - f.y), level_read, f32(frames.x + FRAMES * FRAMES * (frames.y + FRAMES * FRAMES * frames.z)));
+    v.mixed = vec4f(around.weights.xy, level_read, f32(frames.x + FRAMES * FRAMES * (frames.y + FRAMES * FRAMES * frames.z)));
     let one = place(frames.x, p, d);
     let two = place(frames.y, p, d);
     let three = place(frames.z, p, d);

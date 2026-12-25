@@ -59,27 +59,38 @@ pub(super) type Leaf = (BoxProxy, Option<BoxProxy>);
 /// there is room for them.
 #[derive(Default)]
 pub(super) struct Leaves {
-    pub whole: Option<Leaf>,
-    pub split: Vec<Leaf>,
+    whole: Option<BoxProxy>,
+    whole_plane: Option<(usize, BoxProxy)>,
+    split: Vec<BoxProxy>,
+    /// Each with the place of its box in `split`.
+    split_planes: Vec<(usize, BoxProxy)>,
     /// The room that the split ones ask for. The largest number keeps it whole.
     pub count: usize,
 }
 impl Leaves {
-    /// The boxes of a piece, each with its plane if it has one.
-    pub fn stand<'l>(&'l self, row: Option<&'l Row>, split: bool) -> impl Iterator<Item = Leaf> + 'l {
-        let row = row.filter(|_| !split);
-        self.of(split).iter().map(move |&(proxy, plane)| (row.map_or(proxy, |r| r.whole(proxy)), plane))
+    pub fn new(whole: Option<Leaf>, split: Vec<Leaf>, count: usize) -> Self {
+        Self {
+            whole: whole.map(|l| l.0),
+            whole_plane: whole.and_then(|l| l.1).map(|p| (0, p)),
+            split_planes: split.iter().enumerate().filter_map(|(i, l)| Some((i, l.1?))).collect(),
+            split: split.into_iter().map(|l| l.0).collect(),
+            count,
+        }
     }
     /// How many boxes and planes that are while it is whole, and while it is split.
     pub fn takes(&self) -> [[u32; 2]; 2] {
-        [false, true].map(|split| [self.of(split).len(), self.of(split).iter().filter(|l| l.1.is_some()).count()].map(|n| n as u32))
+        [false, true].map(|split| [self.boxes(split).len(), self.planes(split).len()].map(|n| n as u32))
     }
     /// Whether there is room for the split ones after `len` boxes.
     pub fn splits(&self, len: usize, limit: usize) -> bool {
         self.count.checked_add(len).is_some_and(|n| n <= limit)
     }
-    pub fn of(&self, split: bool) -> &[Leaf] {
+    pub fn boxes(&self, split: bool) -> &[BoxProxy] {
         if split { &self.split } else { self.whole.as_slice() }
+    }
+    /// The planes, each with the place of its box.
+    pub fn planes(&self, split: bool) -> &[(usize, BoxProxy)] {
+        if split { &self.split_planes } else { self.whole_plane.as_slice() }
     }
 }
 /// A piece as it is drawn, whether it is in view or not.
@@ -97,6 +108,8 @@ pub(super) struct Made {
     pub deferred: bool,
     /// Drawn after everything solid.
     pub clear: bool,
+    /// Gathers in the map of soft shadows.
+    pub haze: bool,
     pub foliage: bool,
     pub strand: bool,
     pub slab: bool,
@@ -128,19 +141,21 @@ pub(super) struct Made {
     pub stamp: u64,
 }
 /// Where a piece is seen this frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Hits {
     pub visible: bool,
     /// By the shadow maps of lamps.
     pub near: bool,
     pub cascades: [bool; crate::cascades::CASCADES],
+    /// By the map of soft shadows.
+    pub haze: bool,
 }
 impl Hits {
     pub fn sun(&self) -> bool {
         self.cascades.contains(&true)
     }
     pub fn any(&self) -> bool {
-        self.visible || self.near || self.sun()
+        self.visible || self.near || self.haze || self.sun()
     }
 }
 /// A piece on its way to the lists of this frame.

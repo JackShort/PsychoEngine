@@ -133,7 +133,7 @@ impl Arcade {
                     .map_err(|e| format!("plugin {id}.carry: {e}"))?;
             }
         }
-        self.previous.clone_from(&self.poses);
+        self.previous.follow(&self.poses);
         if let (Some(next), Some(before)) = (&mut self.sdk, &old.sdk) {
             next.inherit(before, carry, frames.is_some().then_some(tick))?;
             if let Some(schema) = stage
@@ -141,7 +141,7 @@ impl Arcade {
                 .as_ref()
                 .and_then(|p| p.config.state_schema.as_ref())
             {
-                self.state = schema.value("carry.state", &self.state)?;
+                self.state = schema.value("carry.state", &self.state)?.into();
             }
         } else {
             level.generations.clone_from(&previous.generations);

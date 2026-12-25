@@ -43,6 +43,7 @@ Options:
   --add-plugin <crate>=<path>   Link a third-party Tier 1 Rust plugin crate (repeatable)
   --compile                     Invoke cargo build on the generated custom target crate
   --release                     Use shipping profile (--profile web for web, --release for native)
+  --speed                       Build all of a web player for speed. It gets about 1.6 MB larger to download
   --offline                     Pass --offline / CARGO_NET_OFFLINE=true when compiling
   --force                       Allow overwriting an existing non-empty output directory
   --engine-root <DIR>           Override PsychoEngine source checkout path
@@ -463,6 +464,8 @@ pub struct CustomBuildRequest {
     pub add_plugins: Vec<ThirdPartyPluginSpec>,
     pub compile: bool,
     pub release: bool,
+    /// Whether every part of a web player is built for speed, and not only what runs in every frame.
+    pub speed: bool,
     pub force: bool,
     pub offline: bool,
     pub engine_root: Option<PathBuf>,
@@ -552,6 +555,7 @@ struct RawOptions {
     add_plugins: Vec<ThirdPartyPluginSpec>,
     compile: bool,
     release: bool,
+    speed: bool,
     force: bool,
     offline: bool,
     engine_root: Option<PathBuf>,
@@ -706,6 +710,11 @@ fn apply_json_object(opts: &mut RawOptions, obj: &Map<String, Value>) -> Result<
                     .as_bool()
                     .context("expected boolean for 'release'")?;
             }
+            "speed" => {
+                opts.speed = value
+                    .as_bool()
+                    .context("expected boolean for 'speed'")?;
+            }
             "force" => {
                 opts.force = value
                     .as_bool()
@@ -811,6 +820,7 @@ fn parse_cli_args(raw: &[String]) -> Result<CustomBuildRequest> {
                 }
                 "compile" => opts.compile = take_bool(&mut iter)?,
                 "release" => opts.release = take_bool(&mut iter)?,
+                "speed" => opts.speed = take_bool(&mut iter)?,
                 "force" => opts.force = take_bool(&mut iter)?,
                 "offline" => opts.offline = take_bool(&mut iter)?,
                 "engine-root" | "engineRoot" => {
@@ -893,6 +903,7 @@ fn parse_cli_args(raw: &[String]) -> Result<CustomBuildRequest> {
         add_plugins: opts.add_plugins,
         compile: opts.compile,
         release: opts.release,
+        speed: opts.speed,
         force: opts.force,
         offline: opts.offline,
         engine_root: opts.engine_root,
@@ -1506,6 +1517,19 @@ fn web_profile(plugins: &[PluginCatalogEntry]) -> String {
             out.push_str(line);
             out.push('\n');
         }
+    }
+    out
+}
+
+/// The same crate with every part of the player built for speed. The size of the download matters
+/// little to a game with a gigabyte of its own, and a game's step takes a quarter less time.
+fn all_for_speed(toml: &str) -> String {
+    let (rest, profile) = toml.split_once("[profile.web]\n").expect("a web player has this profile");
+    let whole = profile.split("[profile.web.package.").next().unwrap_or_default();
+    let mut out = format!("{rest}[profile.web]\n");
+    for line in whole.lines() {
+        out.push_str(if line.starts_with("opt-level") { "opt-level = 3" } else { line });
+        out.push('\n');
     }
     out
 }
@@ -2166,25 +2190,31 @@ pub fn run(req: CustomBuildRequest) -> Result<Value> {
         let _ = fs::remove_file(&stale_entry);
     }
 
-    let cargo_toml = render_cargo_toml(
+    let mut cargo_toml = render_cargo_toml(
         &package_name,
         req.target,
         &engine_root,
         &first_party,
         &third_party,
     );
+    if req.speed {
+        ensure!(req.target == BuildTarget::Web, "--speed is for web players. The others are built for speed anyway");
+        cargo_toml = all_for_speed(&cargo_toml);
+    }
     let entry_rel = req.target.entry_rel_path();
     let entry_source = render_entry_source(req.target, &first_party, &third_party);
 
     fs::write(output_dir.join("Cargo.toml"), &cargo_toml)?;
     fs::write(output_dir.join(entry_rel), &entry_source)?;
-    // The player's own build script gives the main thread its stack on Windows.
-    let build_script = output_dir.join("build.rs");
-    if req.target == BuildTarget::Desktop {
-        fs::copy(engine_root.join("crates/desktop/build.rs"), &build_script)
-            .context("failed to copy the desktop player's build script")?;
-    } else if build_script.is_file() {
-        let _ = fs::remove_file(&build_script);
+    // The player's own build script gives the main thread its stack on Windows, and the program its manifest.
+    for file in ["build.rs", "player.manifest"] {
+        let to = output_dir.join(file);
+        if req.target == BuildTarget::Desktop {
+            fs::copy(engine_root.join("crates/desktop").join(file), &to)
+                .with_context(|| format!("failed to copy the desktop player's {file}"))?;
+        } else if to.is_file() {
+            let _ = fs::remove_file(&to);
+        }
     }
 
     // Copy engine checkout Cargo.lock for deterministic 100% offline dependency resolution.
@@ -2431,6 +2461,7 @@ mod tests {
             "bar-ext=/tmp/bar",
             "--compile",
             "--release",
+            "--speed",
             "--force",
             "--offline",
         ]))
@@ -2443,7 +2474,7 @@ mod tests {
             PluginSelection::Explicit(s(&["ocean", "atmosphere", "animation"]))
         );
         assert_eq!(req.add_plugins.len(), 2);
-        assert!(req.compile && req.release && req.force && req.offline);
+        assert!(req.compile && req.release && req.speed && req.force && req.offline);
 
         // JSON mode via `build.custom`
         let req_json = parse_cli_args(&s(&[
@@ -2452,6 +2483,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(req_json.target, BuildTarget::Pe);
+        assert!(!req_json.speed);
         assert_eq!(req_json.selection, PluginSelection::None);
         assert_eq!(req_json.add_plugins.len(), 1);
 
@@ -2769,6 +2801,8 @@ mod tests {
         let navigation = *lookup_catalog("navigation").unwrap();
         let web_nav_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[navigation], &[]);
         assert!(web_nav_toml.contains("[profile.web.package.pe-navigation]\nopt-level = \"s\""));
+        let fast = all_for_speed(&web_nav_toml);
+        assert!(fast.contains("pe-navigation = {") && fast.ends_with("[profile.web]\ninherits = \"release\"\nopt-level = 3\nstrip = \"debuginfo\"\nlto = true\ncodegen-units = 1\n"), "{fast}");
 
         let ui = *lookup_catalog("ui").unwrap();
         let web_ui_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[ui], &[]);
@@ -2833,6 +2867,7 @@ mod tests {
             add_plugins: vec![],
             compile: false,
             release: false,
+            speed: false,
             force: false,
             offline: false,
             engine_root: Some(root.clone()),

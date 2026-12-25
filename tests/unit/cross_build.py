@@ -374,6 +374,7 @@ class CrossBuild(unittest.TestCase):
         with mock.patch.object(cross,"plan",return_value=p), \
              mock.patch.object(cross,"environment",return_value={"CARGO_HOME":str(self.lab)}), \
              mock.patch.object(cross,"seed_cargo",return_value=[]), \
+             mock.patch.object(cross,"seed_forks",return_value=[]), \
              mock.patch.object(cross.subprocess,"run",side_effect=failure):
             with self.assertRaises(cross.subprocess.CalledProcessError):
                 cross.build(self.options(ARM, "--replace"))
@@ -389,6 +390,7 @@ class CrossBuild(unittest.TestCase):
         with mock.patch.object(cross, "plan", return_value=p), \
              mock.patch.object(cross, "environment", return_value={"CARGO_HOME": str(self.lab)}), \
              mock.patch.object(cross, "seed_cargo", return_value=[]), \
+             mock.patch.object(cross, "seed_forks", return_value=[]), \
              mock.patch.object(cross.subprocess, "run") as run, \
              mock.patch.object(cross, "deliver") as deliver:
             with self.assertRaisesRegex(ValueError, "Output already exists"):

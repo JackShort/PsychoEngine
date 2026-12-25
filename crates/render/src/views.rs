@@ -69,7 +69,7 @@ impl Renderer{
         std::mem::swap(&mut self.steady.medium,&mut medium);
         let (p,r)=(&self.program,&self.steady);
         let targets=Targets::new(d,p,r,dim,self.frame.uses_lens());
-        let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
+        let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.sky_shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
         let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
         std::mem::swap(&mut self.steady.medium,&mut medium);
@@ -84,7 +84,7 @@ impl Renderer{
             std::mem::swap(&mut self.steady.medium,&mut sub.medium);
             let (d,p,r)=(&self.device,&self.program,&self.steady);
             sub.targets.rebind_steady(d,p,r,vm_u);
-            sub.inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
+            sub.inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.sky_shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
             sub.stamp=self.bind.gi[0].clone();
             std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
             std::mem::swap(&mut self.steady.medium,&mut sub.medium);

@@ -53,6 +53,10 @@ const CASTER_PAIR:usize=13;
 struct Camera{
     // Only the gameplay worker runs the arm. Direct draws retain full camera control.
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
+    // For the mixer, which reads the same camera.
+    #[serde(rename="gains")] _gains:Option<serde::de::IgnoredAny>,
+    /// What is up in the picture before `roll` turns it.
+    up:Option<[f32;3]>,
     /// Near and far planes in metres along a single live camera's view axis.
     clip:Option<[f64;2]>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
@@ -99,7 +103,7 @@ struct Camera{
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
-      grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
@@ -356,7 +360,7 @@ impl Recipe{
 }
 const WATER_RECORDS_FALLBACK_BYTES:usize=4096;
 struct Persistent{
-    lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
+    lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,haze:crate::haze_shadow::HazeShadow,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,exposure:Buffer,
     fx:crate::particles::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,
@@ -378,6 +382,8 @@ struct CustomViewmodelBindings{
     deep:Option<[BindGroup;2]>,
     blend:Option<[BindGroup;2]>,
 }
+/// The scene behind the see-through pieces of a material, and whether those bring their own light.
+pub(super) type CustomScenes=std::collections::BTreeMap<(u32,bool),BindGroup>;
 struct CustomVisualBindings{
     shadow_opaque:[Option<BindGroup>;2],
     shadow_cutout:[Option<BindGroup>;2],
@@ -387,10 +393,12 @@ struct CustomVisualBindings{
     /// For the notes, the pass over the screen that reads them, and late notes.
     noted:Option<[BindGroup;4]>,
     layer:Option<BindGroup>,
+    haze:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
-    blend:Option<[BindGroup;2]>,
+    /// For pieces that take light, and for those that bring their own.
+    blend:[Option<[BindGroup;2]>;2],
 }
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
@@ -429,6 +437,8 @@ fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials
     group(d,pass,&inputs)
 }
 impl Persistent{
+    /// The shadow of the clouds, with the soft shadows beside it once there are any.
+    pub(super) fn sky_shadow_view(&self)->&w::TextureView{self.haze.image().map_or_else(||self.clouds.shadow_view(),|a|&a.view)}
     /// Show the pictures that a bake took from the reflection volumes while its
     /// light holds, and the live ones otherwise. Returns whether that changed.
     fn follow_baked_reflections(&mut self)->bool{
@@ -458,7 +468,7 @@ impl SteadyBindings{
         #[allow(unused_mut)]
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),buf(7,&t.buffers[1]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.sky_shadow_view()),sample(34,&p.shadow_filter)];
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
@@ -472,7 +482,7 @@ impl SteadyBindings{
     };
     let forward=|_:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>,uses_params:bool,rq:bool,lit:bool|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,t.reflections()),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,t.reflections()),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.sky_shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{
@@ -576,10 +586,11 @@ impl SteadyBindings{
                 #[cfg(target_arch="wasm32")]
                 noted:None,
                 layer:mp.layer().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
+                haze:mp.haze().map(|pipe|visibility(u,pipe,false,bu.mask_uses_orm,cov_params)),
                 solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
-                blend:mp.blend().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,false))),
+                blend:[false,true].map(|unlit|mp.blend(unlit).map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,false)))),
             });
         }
         VisualBindings{
@@ -623,12 +634,12 @@ impl SteadyBindings{
                 buf(44,&r.local.book),
                 tex(45,&r.local.profiles.view),
                 buf(46,&r.local.tables),
-                tex(47,r.clouds.shadow_view()),
+                tex(47,r.sky_shadow_view()),
             ],
         })
     });
     Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
-         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
+         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.sky_shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
@@ -691,7 +702,7 @@ struct Targets{
     /// pipelines' second group: that copy with the scene depth, or without
     /// for held equipment.
     scene:Image,refract:Option<BindGroup>,viewmodel_refract:Option<BindGroup>,
-    custom_refract:std::collections::BTreeMap<u32,BindGroup>,
+    custom_refract:CustomScenes,
     /// What transparent surfaces hide of each pixel and at which distance.
     /// One texel until some are in view.
     veil:Image,
@@ -738,7 +749,7 @@ impl Targets{
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
         tex(8,&r.shadow.view),buf(26,&r.transport.buffers[0]),tex(22,sky_refl),sample(23,&p.tile),
         buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.sky_shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
  pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,uniform:&Buffer,depth:&Image,water:&Image,veil:&Image)->Option<ParticleGroups>{
@@ -772,7 +783,7 @@ impl Targets{
     #[allow(unused_mut)]
     let mut list=vec![buf(0,uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
         buf(28,&t.lights),buf(29,&t.cluster_words),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),tex(37,&r.distant.image.view),
-        tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())];
+        tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.sky_shadow_view())];
     #[cfg(not(target_arch="wasm32"))]
     if p.glossy.as_ref().is_some_and(|g|g.ray_queries) && let Some(h)=&t.hardware{list.extend(h.entries())}
     list
@@ -810,7 +821,7 @@ impl Targets{
             tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
             buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,t.reflections()),
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
-            tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
+            tex(47,r.sky_shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         let air=air(d,p,Some(models));
         list.extend(air.as_ref().map(|b|buf(63,b)));
@@ -831,7 +842,7 @@ impl Targets{
             tex(22,sky_refl),sample(23,&p.tile),buf(28,&t.lights),buf(29,&t.cluster_words),
             tex(32,t.reflections()),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),
             tex(37,&r.distant.image.view),tex(39,&r.shadow.view),buf(44,&r.local.book),
-            tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),
+            tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.sky_shadow_view()),
             tex(50,gbuf0),tex(51,gbuf1),tex(54,&layers.view),tex(55,&layers.glow),
             tex(56,&told.shade),tex(57,&told.words),
         ];
@@ -954,7 +965,7 @@ impl Targets{
     (world.map(|program|make("refraction scene",program,depth)),
         held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
- pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(std::collections::BTreeMap<u32,BindGroup>,std::collections::BTreeMap<u32,BindGroup>){
+ pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(CustomScenes,std::collections::BTreeMap<u32,BindGroup>){
     if p.custom.is_empty(){return Default::default()}
     let mut world_map=std::collections::BTreeMap::new();
     let mut vm_map=std::collections::BTreeMap::new();
@@ -966,9 +977,11 @@ impl Targets{
         entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)],
     });
     for (master_id,active) in p.custom.active_iter(){
-        if let Some(pipe)=active.programs.blend(){
-            let layout=pipe.get_bind_group_layout(1);
-            world_map.insert(master_id,make(&layout,depth));
+        for unlit in [false,true]{
+            if let Some(pipe)=active.programs.blend(unlit){
+                let layout=pipe.get_bind_group_layout(1);
+                world_map.insert((master_id,unlit),make(&layout,depth));
+            }
         }
         if let Some(pipe)=active.programs.viewmodel_blend(){
             let layout=pipe.get_bind_group_layout(1);
@@ -1821,7 +1834,7 @@ impl Plan{
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
       let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,closing,materials,custom_materials,shadow,transport,noise,world,stream:game.run.stream_world()});
+      let steady=Box::new(Persistent{haze:crate::haze_shadow::HazeShadow::new(compact),decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,closing,materials,custom_materials,shadow,transport,noise,world,stream:game.run.stream_world()});
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
@@ -2191,7 +2204,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           }
       }
       if let Some(first)=lenses.first(){
-          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
+          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;camera.up=None;
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.cluster_error_scale.is_some_and(|v|!(1.0..=16.0).contains(&v)){return Err(err("clusterErrorScale must be in 1..16"))}
@@ -2251,7 +2264,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           }
           Mat4::look_to_rh(eye,dir,side.normalize().cross(dir))
       } else {
-          let up=if dir.y.abs()>0.99995{Vec3::NEG_Z}else{Vec3::Y};
+          let up=world::upright(camera.up,dir);
           Mat4::from_rotation_z(-camera.roll)*Mat4::look_to_rh(eye,dir,up)
       };
       let fov=camera.fov.clamp(5.,155.).to_radians();
@@ -2469,6 +2482,10 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let look=self.frames.wrapping_add(1).max(1);
       frustum_plan.bind(&mut f,shadows);
       let frustums=frustum_plan.frustums;
+      // A path traced picture follows the rays through the smoke itself.
+      r.haze.view=(!skip_maps).then(||crate::haze_shadow::View::new(center,sun_position,eye.distance(focus),r.haze.side));
+      let haze_view=r.haze.view.map(|v|v.frustum);
+      if let Some(v)=&mut r.world.visuals{v.set_haze(haze_view);}
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0,look);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
@@ -2651,7 +2668,10 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       #[cfg(not(target_arch="wasm32"))]
       self.prepare_notes(!matches!(camera.debug,4|12));
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
-      if instances_reallocated||custom_upgraded{
+      let r=&mut self.steady;
+      let hazy=!skip_maps&&r.world.visuals.as_ref().is_some_and(|v|!v.haze_draws().is_empty());
+      let haze_new=r.haze.prepare(&self.device,&mut f,hazy,r.clouds.shadow_size());
+      if instances_reallocated||custom_upgraded||haze_new{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
           self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
           self.rebind_subs();
@@ -2935,7 +2955,8 @@ impl Renderer{
   fn non_cache_bytes(&self, mut list: Option<&mut Vec<Value>>) -> usize {
       let r=&self.steady;
       let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes()+r.dome.cloud_sky_bytes();
-      let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()
+      let haze_bytes=r.haze.bytes();
+      let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+haze_bytes+r.local.bytes()
           +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.gpu_bytes()+r.transport.bytes
           +if r.custom_materials.enabled{r.custom_materials.buffer.size()as usize}else{0}
           +r.fx.bytes()+self.cells.picture_bytes()+self.water_records_fallback.size()as usize+349524+std::mem::size_of::<Frame>();
@@ -2943,6 +2964,7 @@ impl Renderer{
           a.push(json!({"id":"localShadows","bytes":r.local.bytes()}));
           a.push(json!({"id":"volumeGrid","bytes":r.medium.bytes}));
           a.push(json!({"id":"volumetricClouds","bytes":cloud_bytes}));
+          a.push(json!({"id":"softShadow","bytes":haze_bytes}));
           a.push(json!({"id":"particles","bytes":r.fx.bytes()}));
           a.push(json!({"id":"distantSun","bytes":r.distant.live_bytes()}));
       }
@@ -3196,11 +3218,12 @@ impl Renderer{
               if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
                   let mp=&active.programs;
                   let entry=needs.entry(draw.custom_master).or_default();
-                  entry.forward.blend=true;
+                  if draw.unlit{entry.forward.blend_unlit=true;}else{entry.forward.blend=true;}
                   if ids&&(mp.has_vertex||mp.has_mask){entry.gbuf.coverage_1=true;}
               }
           }
           for draw in vis.surface_layer_draws(){needs.entry(draw.custom_master).or_default().gbuf.layer=true;}
+          for draw in vis.haze_draws(){needs.entry(draw.custom_master).or_default().gbuf.haze=true;}
           for draw in vis.viewmodel_transparent_draws_slice(){
               if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
                   let mp=&active.programs;
@@ -3351,6 +3374,23 @@ impl Renderer{
   }
   /// Gather the layers that lie on surfaces, over the finished depth. Later
   /// ones cover earlier ones, so they come in the order of their distance.
+  /// Gather the see-through pieces that only cast shadows: see haze_shadow.rs.
+  fn record_haze(&self,e:&mut w::CommandEncoder){
+      let Some((models,bind))=self.steady.world.visuals.as_ref().zip(self.bind.visuals.as_ref())else{return};
+      let Some(mut pass)=self.steady.haze.begin(e)else{return};
+      models.bind_model_buffers(&mut pass);
+      let mut set=0;
+      for draw in models.haze_draws(){
+          if set!=draw.custom_master{
+              let ready=self.program.custom.get(draw.custom_master).and_then(|a|a.programs.haze())
+                  .zip(bind.custom.get(&draw.custom_master).and_then(|b|b.haze.as_ref()));
+              let Some((pipe,group))=ready else{continue};
+              pass.set_pipeline(pipe);pass.set_bind_group(0,group,&[]);
+              set=draw.custom_master;
+          }
+          pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
+      }
+  }
   fn record_surface_layers(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView){
       let Some((models,bind))=self.steady.world.visuals.as_ref().zip(self.bind.visuals.as_ref())else{return};
       let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
@@ -3400,7 +3440,7 @@ impl Renderer{
       pass:&mut w::RenderPass<'_>,
       i:usize,
       base_scene:Option<&BindGroup>,
-      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      custom_scenes:&CustomScenes,
       runs:&[(usize,std::ops::Range<u32>)],
   ){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
@@ -3408,18 +3448,18 @@ impl Renderer{
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
       m.bind_model_buffers(pass);
-      let mut active_master:Option<u32>=None;
+      let mut active_master:Option<(u32,bool)>=None;
       for (k,instances) in runs{
           let draw=&draws[*k];
           let eff=if draw.custom_master!=0
-              &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend()).is_some()
-              &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
-              &&custom_scenes.contains_key(&draw.custom_master)
+              &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend(draw.unlit)).is_some()
+              &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend[usize::from(draw.unlit)].as_ref()).is_some()
+              &&custom_scenes.contains_key(&(draw.custom_master,draw.unlit))
           {
-              draw.custom_master
-          }else{0};
+              (draw.custom_master,draw.unlit)
+          }else{(0,false)};
           if active_master!=Some(eff){
-              if eff==0{
+              if eff.0==0{
                   let (Some(pipe),Some(bg),Some(sc))=(p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],base_scene) else{
                       continue;
                   };
@@ -3427,8 +3467,8 @@ impl Renderer{
                   pass.set_bind_group(0,&bg[i],&[]);
                   pass.set_bind_group(1,sc,&[]);
               }else{
-                  let pipe=p.custom.get(eff).unwrap().programs.blend().unwrap();
-                  let bg=&bind.custom.get(&eff).unwrap().blend.as_ref().unwrap()[i];
+                  let pipe=p.custom.get(eff.0).unwrap().programs.blend(eff.1).unwrap();
+                  let bg=&bind.custom.get(&eff.0).unwrap().blend[usize::from(eff.1)].as_ref().unwrap()[i];
                   let sc=&custom_scenes[&eff];
                   pass.set_pipeline(pipe);
                   pass.set_bind_group(0,bg,&[]);
@@ -3464,7 +3504,7 @@ impl Renderer{
       targets:[&Image;4],
       scene:Option<(&Image,&[(w::TextureView,BindGroup)])>,
       base_scene:Option<&BindGroup>,
-      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      custom_scenes:&CustomScenes,
       timer:Option<w::RenderPassTimestampWrites<'_>>,
   ){
       let [color,motion,veil,depth]=targets;
@@ -3823,6 +3863,11 @@ impl Renderer{
         journal.add(Pass::CloudShadow);
         r.clouds.record_shared(e,&p.clouds,&self.frame,&r.dome,timer);
     }
+    if self.frame.haze_ctrl.x>0.{
+        journal.add(Pass::HazeShadow);
+        self.record_haze(e);
+    }
+    if self.frame.haze_ctrl.y>0.&&self.frame.cloud_ctrl[1]!=0{r.haze.take_clouds(e,r.clouds.shadow_image());}
     journal.add(Pass::Bounce);
     // A failed build skips one update; the next frame takes the walk.
     #[cfg(not(target_arch="wasm32"))]

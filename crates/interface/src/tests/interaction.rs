@@ -612,3 +612,70 @@ fn the_view_runs_again_only_after_a_handler_that_changed_something() {
         assert!(run(outside, body) > 0, "{outside} {body}");
     }
 }
+
+/// A game keeps far more in its state than its interface shows. The view depends on just the
+/// fields of the state that it read. In tests each view that did not run is also compared with one that does.
+#[test]
+fn the_view_runs_again_only_for_the_fields_of_the_state_that_it_read() {
+    let runs = |view: &str, states: &[Value]| -> Vec<u64> {
+        let mut s = Surface::load(&build(&json!({"jsx":format!(r#"{view}
+          function view(u){{return <screen><panel id="box"><button id="a">{{show(u.game.state)}}</button><button id="b">B</button></panel></screen>}}
+          function handle(e,s,u){{if(e.kind==="scroll")on(u.game.state,s)}}"#),
+          "initial":{},"css":"#box{flex-direction:column;height:50px;overflow:scroll}button{height:40px;flex-shrink:0}"}))).unwrap();
+        let mut frame = |i: usize, state: &Value| {
+            if state == "scroll" {
+                s.event(&json!({"type":"scroll","node":"box","delta":1})).unwrap();
+                return 0;
+            }
+            let before = s.vm.invocations;
+            s.update(&json!({"tick":i,"state":state}), Viewport::default(), i as f32, None).unwrap();
+            s.vm.invocations - before
+        };
+        // Focus and layout settle first.
+        for i in 0..3 {
+            frame(i, &states[0]);
+        }
+        let mut last = states[0].clone();
+        states[1..].iter().enumerate().map(|(i, state)| {
+            if state == "scroll" {
+                frame(0, state);
+            } else {
+                last = state.clone();
+            }
+            frame(i + 3, &last)
+        }).collect()
+    };
+    let one = json!({"n":1,"list":[1,2],"deep":{"x":1}});
+    let with = |key: &str, v: Value| {
+        let mut state = one.clone();
+        state[key] = v;
+        state
+    };
+    let reads = "function show(g){return g.n+g.list.length};function on(g){void g.deep.x}";
+    let states = [one.clone(), with("deep", json!({"x":2})), with("deep", json!(null)), with("n", json!(2)), with("n", json!(2)), one.clone(), one.clone(), with("list", json!([3]))];
+    assert_eq!(runs(reads, &states), [0, 0, 1, 0, 1, 0, 1]);
+    // A field that was not there could not be read, and one that leaves is no longer.
+    let missing = "function show(g){return typeof g.later};function on(){}";
+    assert_eq!(runs(missing, &[one.clone(), with("later", json!(1)), with("later", json!(1)), one.clone()]), [1, 0, 1]);
+    // What looks at all of them depends on all.
+    for all in ["JSON.stringify(g)", "Object.values(g).length", "({...g}).n", "Object.entries(g).join()", "Object.assign({},g).n", "(()=>{let t='';for(const k in g)t+=g[k];return t})()",
+        // It can't read fields one at a time, so the engine hands it the state in one piece.
+        "JSON.stringify(structuredClone(g))", "structuredClone(g).n"] {
+        let view = format!("function show(g){{return {all}}};function on(){{}}");
+        assert_eq!(runs(&view, &[one.clone(), one.clone(), with("deep", json!({"x":2}))]), [0, 1], "{all}");
+    }
+    // The names alone tell nothing about what is in them.
+    assert_eq!(runs("function show(g){return Object.keys(g).join()};function on(){}", &[one.clone(), with("n", json!(2))]), [0]);
+    // A frozen state can still be read, as often as the view likes.
+    let frozen = "function show(g){Object.freeze(g);return g.n+g.n+g.list[1]+(Object.isFrozen(g)?'':'!')};function on(){}";
+    assert_eq!(runs(frozen, &[one.clone(), with("deep", json!(0)), with("n", json!(5))]), [0, 1]);
+    // The state can be something else than a record, and become one.
+    let any = "function show(g){return JSON.stringify(g??null)};function on(){}";
+    assert_eq!(runs(any, &[json!(null), json!(null), one.clone(), json!([1]), json!([1]), json!(4)]), [0, 1, 1, 0, 1]);
+    // Handlers read the state, or write into the copy that this frame has of it. The next frame
+    // has a new one, so the view runs then as well.
+    for (on, again) in [("void g.deep.x", 0), ("void g", 0), ("void Object.keys(g)", 0), ("g.n=5", 1), ("g.n=g.n+1", 1), ("g.more=1", 1), ("delete g.deep", 1), ("Object.freeze(g)", 1), ("g.list.push(3)", 1), ("s.kept=g.list", 1)] {
+        let view = format!("function show(g){{return g.n}};function on(g,s){{{on}}}");
+        assert_eq!(runs(&view, &[one.clone(), json!("scroll"), one.clone(), one.clone()]), [again, again, 0], "{on}");
+    }
+}
