@@ -221,9 +221,28 @@ Blend shapes stay with the vertices of the finest mesh. The middle levels of par
 
 ### Maps of a level's own
 
-`{ triangles: 1500, maps: true }` bakes the finest level into textures for that level alone. The level is made without regard to texture seams and vertex colours, since its maps hold them, and is laid out anew. Of several thin layers within one pixel, at the size that the level is good to, the outermost shows. The size of the image follows from `goodTo`, with about two texels for each pixel, and 512, 1024 or 2048 in place of `true` sets it. One image serves all opaque materials. Glass, cutouts, hair, eyes, plants in the wind, second layers, wrinkles and materials of the project keep the shared textures, and so do middle levels of parts with blend shapes. The limits on sliding textures and lost colours do not apply to such a level, so `goodTo` rises where those were the limit.
+`{ triangles: 1500, maps: true }` bakes the finest level into textures for that level alone. The level is made without regard to texture seams and vertex colours, since its maps hold them, and is laid out anew. Of several thin layers within one pixel, at the size that the level is good to, the outermost shows. The size of the image follows from `goodTo`, with about two texels for each pixel, and 512, 1024 or 2048 in place of `true` sets it. One image serves all opaque materials. Glass, cutouts, hair, eyes, plants in the wind, second layers, wrinkles and materials of the project keep the shared textures, and so do middle levels of parts with blend shapes. The limits on sliding textures and lost colours do not apply to such a level, so `goodTo` rises where those were the limit. Instead, a hole that shows what nobody could see in the finest mesh, such as the dark space under a lost tile, counts as a gap there.
 
 In the asset, each piece has `level_materials` beside `material`: one entry for each level after the finest, empty for those that wear the shared material. The player, the bundle and the path tracer read them. `model.export` leaves them out and says so.
+
+### A closed shell for a far level
+
+A roof of single tiles or a wall of loose stones cannot lose many triangles as it is: whole tiles go, and one looks through the gap. Seen from far away only the outer surface counts. So a level can be a shell: one closed surface around the model, which is reduced, laid out anew and painted with the rays of a level's own maps.
+
+```js
+finish({ levels: [8000, { triangles: 2000, maps: true }, { triangles: 600, shell: true }] })
+```
+
+With `maps`, and for a level without them that would be torn or hardly ever show, both ways are made with the same number of triangles and measured alike. The one with the higher `goodTo` stays. `way` says which it was, `shell` or `reduced`, and `otherGoodTo` how far the other one was good. `shell: true` or `shell: false` decides by hand.
+
+- The surface comes from distances on a sparse grid. The model is grown by one cell and shrunk again ([Nooruddin and Turk 2003](https://doi.org/10.1109/TVCG.2003.1196006)), which closes slits up to about three cells and keeps flat walls and corners where they were. All that lies inside is gone. The grid is as fine as a few hundred thousand triangles allow, about 1/250 of the size of the model.
+- What is thinner than the grid, such as a sheet, a rail or a blade, gets a thin closed skin of its own instead of falling through. `lost` gives the width in metres of the widest bar that a level has no longer.
+- No step may make two triangles run through each other. A closed surface without such places never shows its inner side, from anywhere.
+- Parts on a joint, those that a clip moves and those on a skeleton each have a shell for themselves, so a door still opens. On a skeleton the weights come from the nearest place of the model. What hangs on a bone without weights follows that bone.
+- Glass with something behind most of it becomes part of the surface, and what is behind it is painted on. Glass that stands free, cutouts, hair, eyes, plants in the wind and materials of the project keep a small mesh of their own, named in `keeps`.
+- An imported model says only by its clips and skeleton what moves. Give `shell: false` if a scene hides or moves its parts one by one.
+
+Shapes decide the shell, so a build that only changes colours takes it from `.engine/models` and bakes the maps again.
 
 ## Baking
 

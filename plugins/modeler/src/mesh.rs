@@ -117,8 +117,8 @@ fn mesh(stream: &Stream, own: &[u32], skinned: bool) -> Mesh {
 /// wind, comes from the vertex that each one is nearest to.
 /// `from` names the vertex of the finest level for each one. `new` are the
 /// pieces whose texture coordinates or colours are not from there, and the
-/// sheet of each.
-pub fn write(model: &Imported, read: &Read, low: &Set, from: &[Vec<u32>], new: &BTreeMap<u32, Option<usize>>) -> Vec<Option<Low>> {
+/// sheet of each. `gone` says which pieces something else stands for.
+pub fn write(model: &Imported, read: &Read, low: &Set, from: &[Vec<u32>], new: &BTreeMap<u32, Option<usize>>, gone: &[bool]) -> Vec<Option<Low>> {
     let stream = levels::finest(model).0;
     let mut out: Vec<Option<Low>> = model.model.pieces.iter().map(|_| None).collect();
     for ((piece, from), own) in low.pieces.iter().zip(from).zip(&read.own) {
@@ -141,10 +141,10 @@ pub fn write(model: &Imported, read: &Read, low: &Set, from: &[Vec<u32>], new: &
             out[k as usize] = Some(Low { vertices, indices: mesh.triangles.into_flattened(), from, sheet: new.get(&k).copied().flatten(), ..Low::default() });
         }
     }
-    // A coat that is gone has to say so, or the importer's own coarse one
+    // A piece that is gone has to say so, or the importer's own coarse one
     // stays. A piece cannot be empty, so it keeps a triangle without a size.
-    for ((low, part), old) in out.iter_mut().zip(&model.model.pieces).zip(levels::finest(model).1) {
-        let coat = part.material_name.as_deref().is_some_and(crate::kernel::glb::is_coat);
+    for (k, ((low, part), old)) in out.iter_mut().zip(&model.model.pieces).zip(levels::finest(model).1).enumerate() {
+        let coat = gone.get(k) == Some(&true) || part.material_name.as_deref().is_some_and(crate::kernel::glb::is_coat);
         if let (None, true, Some(&v)) = (&low, coat, old.first()) {
             *low = Some(Low { vertices: vec![stream.vertices[v as usize]], indices: vec![0; 3], from: vec![v], ..Low::default() });
         }

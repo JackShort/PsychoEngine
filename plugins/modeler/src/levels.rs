@@ -4,7 +4,7 @@
 //! an imported one go the same way and end up in the same place: the finest
 //! and the middle ones on the page that loads near the camera, the coarsest in
 //! the stream that is always there.
-use super::{explain, game, mesh, own, record::FIELD, sides, sides::Side, skin::Skin, stash::Stash};
+use super::{explain, game, mesh, own::{self, TORN}, record::FIELD, sides, sides::Side, skin::Skin, stash::Stash};
 use anyhow::{Context, Result, ensure};
 use engine::{
     assets,
@@ -15,6 +15,7 @@ use engine::{
 };
 use crate::kernel::{
     compare::{Ask, Report, compare as measure, length},
+    glb,
     levels::{Want, reduce},
     mesh::{Raw, Set},
     model::Model,
@@ -22,6 +23,7 @@ use crate::kernel::{
 use pe_importers::model::pipeline::prep;
 use pe_pcg::geometry::{FitKind, FitSettings};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use world::{Asset, Project};
 
 /// Where the settings of an asset say which levels it has.
@@ -33,9 +35,9 @@ const ALWAYS: usize = 24_000;
 pub fn wants(v: &Value) -> Result<Vec<Want>> {
     let list = v.as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
     let one = |(i, v): (usize, &Value)| match v.as_u64() {
-        Some(n) => Ok(Want { triangles: Some(n as usize), error: None, maps: None }),
+        Some(n) => Ok(Want { triangles: Some(n as usize), error: None, maps: None, shell: None }),
         None => serde_json::from_value(v.clone()).or_else(|e| {
-            fault("levels_open", &format!("Level {} is {v}, which cannot be read: {e}.", i + 1), json!({"fix":"levels: [2000, {triangles: 300, error: 0.005, maps: true}]"}))
+            fault("levels_open", &format!("Level {} is {v}, which cannot be read: {e}.", i + 1), json!({"fix":"levels: [2000, {triangles: 300, error: 0.005, maps: true, shell: true}]"}))
         }),
     };
     list.iter().enumerate().map(one).collect()
@@ -57,7 +59,7 @@ pub fn usual(model: &Model) -> Option<Vec<Want>> {
 /// always there as it is.
 pub fn plain(all: usize, size: f64) -> Option<Vec<Want>> {
     // Whichever comes first ends a level, so none is torn to meet a number.
-    let want = |n: usize, off: f64| Want { triangles: Some(n), error: Some(size / off), maps: None };
+    let want = |n: usize, off: f64| Want { triangles: Some(n), error: Some(size / off), maps: None, shell: None };
     match all {
         0..=LITTLE => None,
         _ if size <= 0. => None,
@@ -69,8 +71,6 @@ pub fn plain(all: usize, size: f64) -> Option<Vec<Want>> {
 pub const LITTLE: usize = 300;
 /// Errors as parts of the length of the bounds. The worst place may be three
 /// pixels off, so the first is good to about 1000 pixels and the other to 200.
-/// A level that is good to fewer pixels than this hardly ever shows.
-const TORN: u32 = 60;
 const NEAR: f64 = 330.;
 const FAR: f64 = 70.;
 
@@ -85,7 +85,8 @@ pub struct Made {
     pub kept: bool,
 }
 /// The asset with these levels. None if it is cheaper than all of them.
-pub fn apply(asset: &Asset, bytes: &[u8], wants: &[Want], stash: &Stash) -> Result<Option<Made>> {
+/// `moves` names the nodes of it that turn or slide on their own.
+pub fn apply(asset: &Asset, bytes: &[u8], wants: &[Want], moves: &BTreeSet<String>, stash: &Stash) -> Result<Option<Made>> {
     let model = prep::imported(asset, bytes)?;
     let read = mesh::read(&model, 0)?;
     let own = read.set.triangles();
@@ -102,17 +103,37 @@ pub fn apply(asset: &Asset, bytes: &[u8], wants: &[Want], stash: &Stash) -> Resu
         return Ok((skipped == 0).then(Vec::new).map(|rows| Made { bytes: bytes.to_vec(), rows, notices, last: read.set, kept: false }));
     }
     let size = read.set.whole().bounds().map_or(1., |b| b.size().length());
-    let (made, kept) = own::levels(&model, &read.set, wants, stash)?;
-    let theme = if wants.iter().any(Want::baked) { Skin::read(asset, bytes, &model, 0)? } else { Skin::plain() };
+    let covers = [false, true].map(|middle| own::cover(&model, &read.set, moves, middle));
+    let (made, kept) = own::levels(&model, &read.set, wants, &covers, stash)?;
+    let theme = if wants.iter().any(Want::baked) || made.iter().any(|l| l.shell) { Skin::read(asset, bytes, &model, 0)? } else { Skin::plain() };
     let mut rows = vec![];
     let mut levels = vec![];
     let mut last = Set::default();
     let count = made.len();
     for (i, mut l) in made.into_iter().enumerate() {
-        let worn = if wants[i].baked() { own::wear(&model, &read, &theme, &mut l, &wants[i], i + 1 < count)? } else { None };
+        let cover = &covers[usize::from(i + 1 < count)];
+        let worn = if wants[i].baked() || l.shell { own::wear(&model, &read, &theme, &mut l, &wants[i], cover, i + 1 < count)? } else { None };
         let r = &l.report;
         rows.push(json!({"level":i + 1,"triangles":r.low.triangles,"vertices":r.low.vertices,"bytes":r.low.bytes,
             "error":metres(r.surface.hausdorff),"goodTo":r.good_to,"verdict":r.verdict}));
+        rows[i]["way"] = json!(if l.shell { "shell" } else { "reduced" });
+        if let Some(n) = l.other {
+            rows[i]["otherGoodTo"] = json!(n);
+        }
+        if l.shell {
+            // Honest about what no surface can stand for.
+            let own = l.set.whole();
+            let apart: BTreeSet<u32> = (0..own.triangles.len()).map(|t| own.material(t)).filter(|&m| cover.body[m as usize].is_none()).collect();
+            if !apart.is_empty() {
+                rows[i]["keeps"] = json!(apart.iter().map(|&m| glb::plain_name(&l.set.materials[m as usize])).collect::<BTreeSet<_>>());
+            }
+            if r.outline.lost > 0. {
+                rows[i]["lost"] = json!(metres(r.outline.lost));
+            }
+        }
+        if wants[i].shell == Some(true) && !l.shell {
+            notices.push(format!("Level {} is no shell, since everything in this model keeps a mesh of its own: glass, leaves, hair, cloth in the wind or materials of the project. It was made from the parts.", i + 1));
+        }
         if let Some(w) = &worn {
             rows[i]["maps"] = w.about.clone();
         }
@@ -129,8 +150,12 @@ pub fn apply(asset: &Asset, bytes: &[u8], wants: &[Want], stash: &Stash) -> Resu
             let before = if i == 0 { own } else { rows[i - 1]["triangles"].as_u64().unwrap_or(0) as usize };
             notices.push(format!("Level {} is good to only {} pixels, so it hardly ever shows, and {before} triangles are drawn until then. Its verdict says why. Allow it more triangles, or give it maps of its own with maps: true.", i + 1, r.good_to));
         }
+        if i > 0 && l.shell && rows[i - 1]["goodTo"].as_u64().is_some_and(|n| n < u64::from(r.good_to)) {
+            notices.push(format!("Level {} never shows, since level {} is good to more pixels with fewer triangles. Leave level {} out, or give it many more triangles.", i, i + 1, i));
+        }
         let (sheets, wearing) = worn.map_or_else(Default::default, |w| (vec![w.sheet], w.pieces.into_iter().map(|k| (k, Some(0))).collect()));
-        levels.push(prep::levels::Level { below: l.report.good_to as f32, pieces: mesh::write(&model, &read, &l.set, &l.from, &wearing), sheets });
+        let gone: Vec<bool> = cover.body.iter().map(|b| l.shell && b.is_some()).collect();
+        levels.push(prep::levels::Level { below: l.report.good_to as f32, pieces: mesh::write(&model, &read, &l.set, &l.from, &wearing, &gone), sheets });
         last = l.set;
     }
     if last.triangles() > ALWAYS {
@@ -161,7 +186,7 @@ pub fn levels(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         let bytes = assets::bytes(&db.root, &old)?;
         let hull = a.get("hull").map(fitting).transpose()?;
         let wants = wants(a.get("levels").context("levels is a list such as [2000, 300]")?)?;
-        let Some(made) = apply(&old, &bytes, &wants, &Stash::of(&db.root))? else {
+        let Some(made) = apply(&old, &bytes, &wants, &BTreeSet::new(), &Stash::of(&db.root))? else {
             return fault("levels_order", &format!("`{id}` already has no more triangles than any of these levels."), json!({"fix":"Ask for fewer triangles. model.compare {high, low} tells how many it has."}));
         };
         let limit = p.budgets().assets.max_file_bytes;
@@ -221,7 +246,7 @@ fn hulls(set: &Set, fit: &FitSettings) -> Result<Value> {
         Err(e) => e,
     };
     for most in [2000, 500, 120, 60].into_iter().filter(|&n| n < set.triangles()) {
-        let low = reduce(set, &[Want { triangles: Some(most), error: None, maps: None }]).map_err(explain)?.remove(0);
+        let low = reduce(set, &[Want { triangles: Some(most), error: None, maps: None, shell: None }]).map_err(explain)?.remove(0);
         match one(&low.set) {
             Ok(done) => return Ok(json!({"kind":fit.kind,"shapes":done.shapes,"error":metres(low.report.surface.hausdorff)})),
             Err(e) => why = e,

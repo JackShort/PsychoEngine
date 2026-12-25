@@ -166,7 +166,7 @@ pub fn schema(op: &str, root: &mut Value) {
         say("level", "Write one of the recipe's levels alone. 0 is the model itself.");
         say("levels", "false leaves the cheaper versions out of the file.");
     } else if op == "model.levels" {
-        say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. The last one is always in memory, so make it small.");
+        say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps, shell}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. shell: true wraps the model in one closed surface for it, false keeps its parts, and without it the nearer of the two is taken. The last one is always in memory, so make it small.");
         say("hull", "Also fit simple collision shapes: \"convex\", \"compound\", or the settings of geometry.fit.");
     } else if op == "model.mesh" {
         say("mesh", "{positions, triangles, normals?, tangents?, uvs?, colors?, joints?, weights?, materials?, hard?, crease?}: flat lists or small ones, in metres, Y up. See guide \"model levels\".");

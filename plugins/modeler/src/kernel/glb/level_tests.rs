@@ -10,7 +10,7 @@ fn made(name: &str, portable: bool, wants: &[usize]) -> (Model, Dressing, Vec<Le
     let (model, _) = example(name);
     let dressing = Dressing { portable, ..dressing(&model, name) };
     let set = Set::of(&model, &dressing).unwrap();
-    let wants: Vec<Want> = wants.iter().map(|&n| Want { triangles: Some(n), error: None, maps: None }).collect();
+    let wants: Vec<Want> = wants.iter().map(|&n| Want { triangles: Some(n), error: None, maps: None, shell: None }).collect();
     let levels = reduce(&set, &wants).unwrap();
     (model, dressing, levels)
 }

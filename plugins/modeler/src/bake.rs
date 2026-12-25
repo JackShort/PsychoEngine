@@ -294,7 +294,7 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value, draw: bool) -> Result
     }
     drop(sources);
     drop((paints, kin));
-    let mut pieces = mesh::write(&low.model, &low.read, &set, &from, &wears);
+    let mut pieces = mesh::write(&low.model, &low.read, &set, &from, &wears, &[]);
     if corners {
         for &k in &own {
             if let Some(piece) = &mut pieces[k as usize] {

@@ -5,6 +5,7 @@
 //! even triangles, [`displace`] adds seeded relief, and [`skin`] binds points
 //! to bones. `field`, `grid` and `contour` turn solids into one surface, `web`
 //! is a mesh that can be edited, and `remesh` evens it out.
+pub(in crate::kernel) mod apart;
 mod blend;
 mod contour;
 mod displace;
@@ -21,6 +22,7 @@ pub mod skin;
 mod subdivide;
 mod thin;
 mod web;
+pub(in crate::kernel) mod wrap;
 
 pub use blend::blend;
 pub use displace::{Rough, displace};

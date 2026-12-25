@@ -6,6 +6,9 @@ mod charts;
 mod collapse;
 mod loose;
 mod quadric;
+mod shell;
+#[cfg(test)]
+mod shell_tests;
 mod spare;
 #[cfg(test)]
 mod tests;
@@ -18,6 +21,7 @@ use crate::kernel::{
 };
 use collapse::{Queue, Web};
 pub use collapse::Costs;
+pub use shell::{Cover, Wrapped};
 use serde::{Deserialize, Serialize};
 
 /// Levels in one chain.
@@ -39,6 +43,10 @@ pub struct Want {
     /// Maps of its own, baked from the finest level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maps: Option<Maps>,
+    /// One closed surface around the whole model in place of its parts. None
+    /// takes whichever is nearer to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
 }
 /// How large a level's own maps are along each side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +59,7 @@ pub enum Maps {
 }
 impl Want {
     pub fn baked(&self) -> bool {
-        self.maps.is_some_and(|m| m != Maps::Fit(false))
+        self.maps.map_or(self.shell == Some(true), |m| m != Maps::Fit(false))
     }
 }
 #[derive(Clone, Debug)]
@@ -66,6 +74,11 @@ pub struct Level {
     /// The shape allows no fewer triangles without losing a piece or a
     /// material.
     pub least: bool,
+    /// It is a surface around the model, and has none of its parts.
+    pub shell: bool,
+    /// Up to how many pixels the other of the two ways is good, if both were
+    /// tried.
+    pub other: Option<u32>,
 }
 
 /// For a model that is `size` metres across.
@@ -123,7 +136,7 @@ fn firmly(set: &Set, wants: &[Want]) -> Result<Vec<Level>> {
             let fits = off <= error;
             if fits || turn + 1 == TRIES {
                 let report = high.compare(&made, &Ask { baked: want.baked(), ..ask })?;
-                tried = Some((w, q, Level { set: made, from, report, least: !more }));
+                tried = Some((w, q, Level { set: made, from, report, least: !more, shell: false, other: None }));
                 break;
             }
             // The last try takes away only what costs nothing.
@@ -145,6 +158,9 @@ pub fn check(set: &Set, wants: &[Want]) -> Result<()> {
     for (i, w) in wants.iter().enumerate() {
         if let Some(Maps::Texels(n)) = w.maps.filter(|m| !matches!(m, Maps::Fit(_) | Maps::Texels(512 | 1024 | 2048))) {
             return Err(Fault::new("levels_maps", format!("Level {} asks for maps of {n} texels.", i + 1)).fix("maps: true for as large as it needs, or 512, 1024 or 2048"));
+        }
+        if w.shell == Some(true) && w.maps == Some(Maps::Fit(false)) {
+            return Err(Fault::new("levels_shell", format!("Level {} asks for a shell without maps. A shell has none of the model's materials, so it needs maps of its own.", i + 1)).fix("{ triangles: 2000, shell: true }"));
         }
         if w.triangles.is_none() && w.error.is_none() {
             return Err(Fault::new("levels_open", format!("Level {} says neither how many triangles it may have nor how far it may be off.", i + 1)).fix("{ triangles: 2000 } or { error: 0.005 }"));

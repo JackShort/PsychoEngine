@@ -16,7 +16,9 @@ fn with(extra: Value) -> Value {
 }
 /// One of the shipped recipes with its textures' UVs.
 pub(in crate::kernel) fn example(name: &str) -> (crate::kernel::model::Model, Set) {
-    let source = recipe::EXAMPLES.iter().find(|e| e.name == name).unwrap().source;
+    built(name, recipe::EXAMPLES.iter().find(|e| e.name == name).unwrap().source)
+}
+pub(in crate::kernel) fn built(name: &str, source: &str) -> (crate::kernel::model::Model, Set) {
     let doc = recipe::program(source, &Default::default()).unwrap().doc;
     let mut model = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap().0;
     finish::finish(&mut model, &doc.finish, &finish::Options { limit: Some(256), ..Default::default() }, &mut Default::default()).unwrap();
@@ -127,4 +129,17 @@ fn two_meshes_in_one_keep_what_each_of_them_has() {
     a.check().unwrap();
     assert_eq!((a.colors[0], a.colors[24]), ([1.; 4], [0.5, 0.5, 0.5, 1.]));
     assert!((a.volume() - 2. * solid.volume()).abs() < 1e-6);
+}
+
+#[test]
+fn a_mesh_without_triangles_can_be_added_to() {
+    // Its texture coordinates and colours are there and have no entry.
+    let mut empty = Raw::read(&with(json!({"uv": [0,0, 1,0, 1,1, 0,1, 0,0, 1,0, 1,1, 0,1]}))).unwrap().mesh;
+    empty.triangles.clear();
+    empty.materials.clear();
+    empty.compact();
+    let plain = Raw::read(&cube()).unwrap().mesh;
+    empty.append(&plain);
+    empty.check().unwrap();
+    assert_eq!((empty.positions.len(), empty.triangles.len()), (24, 12));
 }

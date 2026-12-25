@@ -67,7 +67,7 @@ fn an_imported_model_gets_levels_in_place_and_keeps_the_rest() {
     let lab = Lab::new();
     import(&lab, "eye", include_bytes!("../../../tests/fixtures/shading.assets/eye.glb"));
     let (was, _, before) = asset(&lab, "eye");
-    let out = lab.put("model.levels", json!({"base":lab.head(),"id":"eye","levels":[1500, 400, 100],"hull":"convex"})).unwrap();
+    let out = lab.put("model.levels", json!({"base":lab.head(),"id":"eye","levels":[1500, 400, {"triangles":100,"shell":false}],"hull":"convex"})).unwrap();
     println!("{out:#}");
     let (now, _, after) = asset(&lab, "eye");
     assert_eq!((&now.author, &now.license, now.distribute), (&was.author, &was.license, was.distribute));
@@ -168,6 +168,23 @@ fn a_new_colour_keeps_the_levels_and_a_new_shape_does_not() {
     }
 }
 
+/// Wide faces of a large model have their colour in the vertices. It decides
+/// nothing about a level with maps, and one without them may lose it.
+#[test]
+fn a_new_paint_keeps_the_levels_that_have_maps() {
+    let source = |color: &str, level: &str| format!(r##"
+const red = material("red", "wood", {{ color: "{color}", dirt: 0.4 }}), blue = material("blue", "wood", {{ color: "#2040a0", dirt: 0.4 }})
+const pegs = [0, 1, 2, 3].map((i) => box(2, 5, 2).bevel("all", mm(40)).on([i * 3, 0.3, 0]).paint(i % 2 ? red : blue))
+part("rack", union(box(12, 0.4, 3).on([4.5, 0, 0]).paint(blue), ...pegs))
+finish({{ levels: [{level}] }})"##);
+    for (level, keeps) in [("{ triangles: 60, maps: true }", true), ("{ triangles: 80, shell: true }", true), ("{ triangles: 60, shell: false }", false)] {
+        let lab = Lab::new();
+        let build = |color: &str| lab.build(json!({"id":"rack","source":source(color, level),"quality":"draft","views":[]})).unwrap()["ms"]["reused"].as_str().unwrap().ends_with("levels");
+        assert!(!build("#a02020"));
+        assert_eq!(build("#20a020"), keeps, "{level}");
+    }
+}
+
 /// Both would be good to any size, and the asset holds sizes up to 8192.
 #[test]
 fn a_flat_model_may_have_several_levels_that_are_perfect() {
@@ -184,7 +201,7 @@ fn a_flat_model_may_have_several_levels_that_are_perfect() {
 fn what_will_not_please_is_said_beforehand() {
     let lab = Lab::new();
     let said = |a: Value| lab.build(a).unwrap()["notices"].to_string();
-    let source = format!("{CRATE}finish({{ levels: [70] }})");
+    let source = format!("{CRATE}finish({{ levels: [{{ triangles: 70, shell: false }}] }})");
     let torn = said(json!({"id":"crate","source":source,"quality":"draft","views":[]}));
     assert!(torn.contains("Level 1 is torn") || torn.contains("Level 1 is good to only"), "{torn}");
     assert!(!torn.contains("take longer"), "{torn}");

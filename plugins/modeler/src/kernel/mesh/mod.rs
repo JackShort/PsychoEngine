@@ -257,7 +257,11 @@ impl Mesh {
             }
         }
         for u in &mut self.uvs {
-            join(&mut u.at, other.uv(&u.name).map_or(&[], |o| &o.at), n, Vec2::ZERO);
+            // A set that is there has a place for every vertex, also of a mesh
+            // that had none before.
+            u.at.resize(n.0, Vec2::ZERO);
+            u.at.extend(other.uv(&u.name).map_or(&[][..], |o| &o.at));
+            u.at.resize(n.0 + n.1, Vec2::ZERO);
         }
         let t = (self.triangles.len(), other.triangles.len());
         join(&mut self.materials, &other.materials, t, 0);

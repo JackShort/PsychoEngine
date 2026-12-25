@@ -94,6 +94,8 @@ mod bake_tests;
 #[cfg(all(test, feature = "author"))]
 mod cheap_tests;
 #[cfg(all(test, feature = "author"))]
+mod shell_tests;
+#[cfg(all(test, feature = "author"))]
 mod drive_tests;
 #[cfg(all(test, feature = "author"))]
 mod export_tests;

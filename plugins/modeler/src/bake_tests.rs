@@ -69,7 +69,7 @@ fn a_level_can_have_maps_of_its_own() {
 fn maps_of_a_bare_level_do_not_show_the_coat_that_is_gone() {
     let lab = Lab::new();
     for (kind, id) in [("fur", "furry"), ("scales", "scaly")] {
-        let source = format!("const skin = material(\"skin\", {{ color: \"#a06030\" }})\npart(\"egg\", ellipsoid(0.22, 0.34, 0.2).on([0, 0, 0]), {{ material: skin, coat: {{ kind: \"{kind}\", length: 0.04, triangles: 9000 }} }})\nfinish({{ levels: [{{ triangles: 4500, maps: true }}, {{ triangles: 600, maps: true }}] }})");
+        let source = format!("const skin = material(\"skin\", {{ color: \"#a06030\" }})\npart(\"egg\", ellipsoid(0.22, 0.34, 0.2).on([0, 0, 0]), {{ material: skin, coat: {{ kind: \"{kind}\", length: 0.04, triangles: 9000 }} }})\nfinish({{ levels: [{{ triangles: 4500, maps: true, shell: false }}, {{ triangles: 600, maps: true, shell: false }}] }})");
         let out = lab.build(json!({"id":id,"source":source,"quality":"draft","views":[]})).unwrap();
         println!("{kind} {:#}", out["levels"]);
         let made = asset(&lab, id);

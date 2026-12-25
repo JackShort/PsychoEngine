@@ -542,6 +542,7 @@ fn cook(p: &Project, id: &str, made: &Made, record: &Record, mut facts: Value, l
     let clock = Instant::now();
     let mut reused = false;
     if let Some(wants) = wants {
+        let moves = model.parts.iter().filter(|p| p.joint.is_some()).map(|p| p.name.clone()).collect();
         let asset = Asset {
             source: "model.glb".into(),
             license: String::new(),
@@ -552,7 +553,7 @@ fn cook(p: &Project, id: &str, made: &Made, record: &Record, mut facts: Value, l
             bytes: bytes.len(),
             settings: json!({}),
         };
-        if let Some(done) = levels::apply(&asset, &bytes, &wants, stash)? {
+        if let Some(done) = levels::apply(&asset, &bytes, &wants, &moves, stash)? {
             (bytes, notices, reused) = (done.bytes, done.notices, done.kept);
             settings[levels::LEVELS] = json!({"wants":wants,"rows":done.rows});
         }
