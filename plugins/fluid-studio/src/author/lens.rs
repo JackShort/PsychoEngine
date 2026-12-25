@@ -25,6 +25,9 @@ pub struct Plan {
     pub frames: Vec<u32>,
     /// Seconds that all pictures take, the last one included.
     pub seconds: f32,
+    /// How much closer the first pictures follow each other, as the emitter
+    /// has it.
+    pub ease: f32,
     pub looped: bool,
     pub lens: Lens,
 }
@@ -36,8 +39,25 @@ pub struct Film {
     pub rows: u32,
     pub frames: Vec<u32>,
     pub seconds: f32,
+    pub ease: f32,
     pub looped: bool,
     pub lens: Lens,
+}
+impl Film {
+    /// When the particle gets to picture `i`.
+    pub fn time(&self, i: usize) -> f32 {
+        self.seconds * reached(i as f32 / self.frames.len() as f32, self.ease)
+    }
+    /// How many pictures show the same moment as the one before, and the frames
+    /// a second that a recipe needs to give each its own.
+    pub fn twice(&self) -> (usize, u32) {
+        let same = self.frames.windows(2).filter(|w| w[0] == w[1]).count();
+        (same, (self.ease * self.frames.len() as f32 / self.seconds).ceil() as u32)
+    }
+}
+/// Share of its time at which an eased film gets to a share of its pictures.
+fn reached(share: f32, ease: f32) -> f32 {
+    if ease > 1. { 1. - (1. - share).powf(1. / ease) } else { share }
 }
 /// Metres from the particle to where a picture ends: to either side, down and up.
 pub type Reach = [f32; 3];
@@ -94,17 +114,23 @@ fn union(all: &[Range]) -> Range {
 
 /// The moments of a run, or None if there is nothing to see. `wish` is the number
 /// of pictures if somebody chose it.
-pub fn plan(doc: &Doc, run: &Run, azimuth: f32, elevation: f32, wish: Option<u32>) -> Option<Plan> {
+pub fn plan(doc: &Doc, run: &Run, azimuth: f32, elevation: f32, wish: Option<u32>, ease: f32) -> Option<Plan> {
     let seen = |m: &&Moment| m.visible.is_some();
     let looped = doc.repeat.is_some() && run.limited.is_none();
     let (first, last) = if looped { (0, doc.frames() - 1) } else { (run.moments.iter().find(seen)?.frame, run.moments.iter().rfind(seen)?.frame) };
     let there = last - first + 1;
     let long = there as f32 / doc.fps;
+    let ease = if looped { 1. } else { ease };
     // Half a hundred pictures are enough for a few seconds, as the particle
     // blends each into the next.
     let most = wish.unwrap_or(if long > 5. { 128 } else { 64 });
     let count = there.min(most).max(1);
+    // The emitter gets to the last picture before its time is up.
+    let end = reached((count - 1) as f32 / count as f32, ease).max(1e-3);
     let pick = |i: u32| {
+        if ease > 1. {
+            return first + (reached(i as f32 / count as f32, ease) / end * (there - 1) as f32).round() as u32;
+        }
         let (i, there, count) = (f64::from(i), f64::from(there), f64::from(count));
         first + if looped { (i * there / count).round() } else { (i * (there - 1.) / (count - 1.).max(1.)).round() } as u32
     };
@@ -112,8 +138,9 @@ pub fn plan(doc: &Doc, run: &Run, azimuth: f32, elevation: f32, wish: Option<u32
     let step = if looped { long / count as f32 } else { (there - 1) as f32 / doc.fps / (count - 1).max(1) as f32 };
     let boxes: Vec<Option<Range>> = frames.iter().map(|f| run.moments.iter().find(|m| m.frame == *f).and_then(|m| m.whole.or(m.visible))).collect();
     let lens = around(&boxes, spring(doc), doc.ground, looped, azimuth, elevation)?;
-    // The emitter keeps its last picture for as long as any other.
-    Some(Plan { frames, seconds: step.max(1e-3) * count as f32, looped, lens })
+    // An even film keeps its last picture for as long as any other.
+    let seconds = if ease > 1. { (there - 1) as f32 / doc.fps / end } else { step * count as f32 };
+    Some(Plan { frames, seconds: seconds.max(1e-3 * count as f32), ease, looped, lens })
 }
 /// The film for gas that reaches so far on each picture.
 pub fn film(plan: &Plan, reach: &[Option<Reach>]) -> Option<Film> {
@@ -125,7 +152,7 @@ pub fn film(plan: &Plan, reach: &[Option<Reach>]) -> Option<Film> {
     let cells = GRIDS.iter().map(|(c, r)| c * r).filter(|n| *n >= count).min()?;
     let skew = |(c, r): (u32, u32)| (c as f32 / r as f32 / lens.aspect).ln().abs();
     let (columns, rows) = GRIDS.iter().copied().filter(|(c, r)| c * r == cells).min_by(|a, b| skew(*a).total_cmp(&skew(*b)))?;
-    Some(Film { columns, rows, frames: plan.frames.clone(), seconds: plan.seconds, looped: plan.looped, lens })
+    Some(Film { columns, rows, frames: plan.frames.clone(), seconds: plan.seconds, ease: plan.ease, looped: plan.looped, lens })
 }
 
 /// The middle of where gas comes from, if that stands still. The particle turns
@@ -224,7 +251,7 @@ mod tests {
             let s = size(i);
             (i > 0).then_some(([-s, 0., -s], [s, 1.5 * s, s]))
         }));
-        let p = plan(&doc, &r, 0., 0., None).unwrap();
+        let p = plan(&doc, &r, 0., 0., None, 1.).unwrap();
         assert!(holds(&p, &r), "{p:?}");
         assert_eq!((p.frames.len(), p.frames[0], *p.frames.last().unwrap(), p.lens.foot), (48, 1, 48, 0.));
         // 47 steps of a 24th and the last picture as long as the rest.
@@ -237,21 +264,43 @@ mod tests {
             let need = need.unwrap();
             assert!(need[0] <= wide && need[2] <= 2. * wide * f.lens.aspect && need[0] > wide * 0.7, "{i} {need:?} {wide}");
         }
-        let few = plan(&doc, &r, 0., 0., Some(16)).unwrap();
+        let few = plan(&doc, &r, 0., 0., Some(16), 1.).unwrap();
         assert!(holds(&few, &r) && few.frames.len() == 16 && few.frames.is_sorted_by(|a, b| a < b));
+    }
+    #[test]
+    fn an_eased_film_keeps_true_time_and_has_more_pictures_of_the_start() {
+        let doc = Doc { ground: Some(0.), seconds: 4., fps: 60., ..Doc::default() };
+        let r = run((0..=240u32).map(|i| (i > 0).then_some(([-1., 0., -1.], [1., 1., 1.]))));
+        let reach = vec![Some([1., 0., 1.]); 64];
+        let of = |ease: f32| film(&plan(&doc, &r, 0., 0., None, ease).unwrap(), &reach).unwrap();
+        for ease in [1.5f32, 2., 3.] {
+            let f = of(ease);
+            for (i, frame) in f.frames.iter().enumerate() {
+                // What particle_sheet_table.wgsl makes of the time.
+                let at = 64. * (1. - (1. - f.time(i) / f.seconds).powf(ease));
+                assert!((at - i as f32).abs() < 1e-2, "{ease} {i} {at}");
+                assert!((f.time(i) - (*frame - 1) as f32 / 60.).abs() < 0.01, "{ease} {i} {frame}");
+            }
+            assert!(f.frames[32] < of(1.).frames[32] - 20 && f.frames[63] == 240 && f.twice().0 == 0, "{:?}", f.frames);
+        }
+        // Without enough frames at the start it says how many would do.
+        let slow = Doc { fps: 24., ..doc };
+        let r = run((0..=96u32).map(|i| (i > 0).then_some(([-1., 0., -1.], [1., 1., 1.]))));
+        let (same, fps) = film(&plan(&slow, &r, 0., 0., None, 4.).unwrap(), &reach).unwrap().twice();
+        assert!(same > 2 && (25..60).contains(&fps), "{same} {fps}");
     }
     #[test]
     fn the_particle_stands_where_the_gas_comes_from() {
         let doc = crate::recipe::run("fluid({ seconds: 1 })\nground()\nsource(\"fire\", sphere(0.2).at(1, 0.2, 0), { fuel: 1 })", &Default::default()).unwrap().doc;
         let r = run((0..=24u32).map(|i| Some(([0.8, 0., -0.2], [1.2 + i as f32 * 0.1, 2., 0.2]))));
-        let p = plan(&doc, &r, 0., 0., None).unwrap();
+        let p = plan(&doc, &r, 0., 0., None, 1.).unwrap();
         assert!(holds(&p, &r) && p.lens.at == [1., 0., 0.], "{p:?}");
     }
     #[test]
     fn a_loop_keeps_its_lens_and_spreads_its_pictures_over_the_round() {
         let doc = Doc { ground: Some(0.), seconds: 4., repeat: Some(Repeat { seconds: 4., blend: 1. }), ..Doc::default() };
         let r = run((0..96u32).map(|i| Some(([-0.2, 0., -0.2], [0.25, 1. + 0.2 * (i as f32).sin(), 0.2]))));
-        let p = plan(&doc, &r, 0., 0., None).unwrap();
+        let p = plan(&doc, &r, 0., 0., None, 1.).unwrap();
         assert!(holds(&p, &r) && p.looped);
         assert_eq!((p.frames.len(), p.frames[0], p.lens.zoom, p.lens.at), (64, 0, [1., 1.], [0., 0., 0.]));
         assert!((p.seconds - 4.).abs() < 1e-3 && *p.frames.last().unwrap() < 96);
@@ -262,10 +311,10 @@ mod tests {
     fn high_smoke_and_a_view_from_above_are_framed_where_they_are() {
         let doc = Doc { seconds: 1., ..Doc::default() };
         let r = run((0..=24u32).map(|i| Some(([2., 5., 3.], [3. + i as f32 * 0.1, 6. + i as f32 * 0.05, 4.]))));
-        let p = plan(&doc, &r, 0., 0., None).unwrap();
+        let p = plan(&doc, &r, 0., 0., None, 1.).unwrap();
         assert!(holds(&p, &r) && p.lens.at[1] >= 5., "{p:?}");
-        let above = plan(&doc, &r, 0., 89., None).unwrap();
+        let above = plan(&doc, &r, 0., 89., None, 1.).unwrap();
         assert!(above.lens.aspect < 1.2 && (0.2..0.8).contains(&above.lens.foot), "{above:?}");
-        assert!(plan(&doc, &run((0..=24).map(|_| None)), 0., 0., None).is_none());
+        assert!(plan(&doc, &run((0..=24).map(|_| None)), 0., 0., None, 1.).is_none());
     }
 }

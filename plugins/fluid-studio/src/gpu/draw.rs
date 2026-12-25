@@ -67,8 +67,8 @@ pub enum Lamps {
     /// As the recipe's look says.
     Stage,
     /// For sheets of gas: a red sun left of a camera at this azimuth and a
-    /// blue sky, each of strength 1, on white smoke. So one picture tells how
-    /// much of either reaches the gas.
+    /// blue sky, each of strength 1, on smoke as bright as the recipe's but
+    /// without its hue. So one picture tells how much of either reaches the gas.
     Left(f32),
     /// Nothing but its own fire, on smoke of the recipe's color.
     Fire,
@@ -203,7 +203,9 @@ impl<'a> Painter<'a> {
             let a = azimuth.to_radians();
             let (left, near) = (Vec3::new(a.cos(), 0., a.sin()), Vec3::new(a.sin(), 0., -a.cos()));
             at = Light { sun: left * 0.8 + near * 0.35 + Vec3::Y * 0.5, sunlight: Vec3::X, zenith: Vec3::Z, horizon: Vec3::Z, fire: 0., back: 0. };
-            color = [0.999; 3];
+            // Dark smoke swallows light at every bounce and so keeps deep shade,
+            // where white smoke lights up its own.
+            color = [color.iter().sum::<f32>() / 3.; 3];
         }
         if lamps == Lamps::Fire {
             at = Light { sunlight: Vec3::ZERO, zenith: Vec3::ZERO, horizon: Vec3::ZERO, fire: 1., back: 0., ..at };

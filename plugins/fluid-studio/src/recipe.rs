@@ -305,6 +305,7 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("cool", &mut g.cool, 0., 100.)?;
                 c.num("swirl", &mut g.swirl, 0., 50.)?;
                 c.num("drag", &mut g.drag, 0., 100.)?;
+                c.num("clear", &mut g.clear, 0., 100.)?;
             }
             "burning" => {
                 let b = &mut doc.burning;
@@ -387,6 +388,7 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("strength", &mut n.strength, 0., 1000.)?;
                 c.num("scale", &mut n.scale, 0.002, 1000.)?;
                 c.num("speed", &mut n.speed, 0., 100.)?;
+                c.num("settle", &mut n.settle, 0., 1000.)?;
             }
             "repeat" => {
                 let mut r = Repeat { seconds: 2., blend: 0. };
@@ -422,6 +424,9 @@ fn read(said: &Value) -> Result<Doc> {
         c.end()?;
     }
     if let Some(r) = &doc.repeat {
+        if doc.turbulence.settle > 0. || doc.breakup.settle > 0. {
+            return Err(Fault::new("bad_value", "A loop has no end, so its turbulence cannot settle.").fix("Leave out settle, or repeat()"));
+        }
         // A loop starts in the middle of things, and ends with what was before.
         if !warmed {
             doc.warm = (r.seconds + r.blend).max(2.);
@@ -468,6 +473,7 @@ mod tests {
         let f = fault("source(\"a\", sphere(0.2), { smoke: -1 })");
         assert_eq!((f.code.as_str(), f.line, f.fix.as_str()), ("bad_value", Some(1), "smoke: 0"));
         assert_eq!(fault("ground()").code, "no_source");
+        assert!(fault("source(\"a\", sphere(0.2), { smoke: 1 })\nbreakup({ settle: 1 })\nrepeat({ seconds: 2 })").message.contains("settle"));
         let f = fault("fluid({ cell: 0.1 })\nsource(\"a\", sphere(0.02), { smoke: 1 })");
         assert_eq!((f.code.as_str(), f.line), ("source_too_small", Some(2)));
         let f = fault("const x = {}\nsource(\"a\", sphere(x.radius), { smoke: 1 })");

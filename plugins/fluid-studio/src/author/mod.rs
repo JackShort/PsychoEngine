@@ -361,7 +361,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id as? entity? position?:array view? frames?:integer size?:integer maxBytes?:integer waitMs?:integer requestKey",
+            signature: "base id as? entity? position?:array view? frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer requestKey",
             result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?",
             summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games.",
             handler: Arc::new(|ctx, args| {

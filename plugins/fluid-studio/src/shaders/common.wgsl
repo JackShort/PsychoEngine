@@ -11,7 +11,7 @@ struct Step{
  counts:vec4u,
  // Lift, weight, fade, cool.
  gas:vec4f,
- // Swirl, drag, smoke correction.
+ // Swirl, drag, corrections of smoke and heat.
  more:vec4f,
  // Rate, ignition, heat, soot.
  burn:vec4f,
@@ -22,6 +22,8 @@ struct Step{
  shred:vec4f,
  // Where the two patterns of each noise lie in the tile.
  shifts:array<vec4f,4>,
+ // Smoke that goes each second.
+ clear:vec4f,
 }
 struct Force{
  at:vec4f,       // place, kind

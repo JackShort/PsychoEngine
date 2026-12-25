@@ -65,12 +65,15 @@ pe --session "$SID" fluid.bake --base "$REV" --id campfire --entity camp --posit
 | `entity`, `position` | Put the emitter on this entity, new or not. `position` is where the recipe's origin goes. |
 | `view` | From where it is filmed, as for `fluid.inspect`. `front` by default. |
 | `frames` | Pictures in the film, 4 to 256. 64 by default, 128 for more than 5 s. |
+| `ease` | From 1 to 8. Above 1 the start of a film that plays once gets more pictures than its end. It keeps its true speed. 1.5 to 2 suits an explosion. |
 | `size` | Edge of the whole sheet: 2048, 1024 or 512. |
 | `maxBytes` | What the surface may add to a download, 3 MiB by default. A sheet that is too large is halved until it fits, and the answer says so. |
 
 The answer has the `emitter`, its `place`, the `size` of the picture in metres, the `sheet` with its grid, frames and pixels, `bytes` in the project and `graphicsBytes` on the graphics card. `sharpFrom` is the distance in metres from which the film is as fine as a screen of 1080 lines. `light` is a lamp as bright as the fire, for fires that stay. The picture shows eight moments as the particle plays them, above what was drawn.
 
 The lens follows from the pictures. It stands level with the place where the gas comes from, leaves out what is too thin to be seen, and widens with an explosion. The film of a recipe with `repeat` loops. Any other plays once.
+
+The smoke of `look()` decides how deep the shadows of the film are, and `color` of the emitter tints it. Light bounces about in pale smoke and fills its shade, so film soot as dark smoke.
 
 A film is one picture that turns with the camera. It cannot show the gas from above, from inside or cut by a wall, and its two sides may be swapped, as the sun decides which one is bright.
 
@@ -80,7 +83,7 @@ A film is one picture that turns with the camera. It cannot show the gas from ab
 
 Space is divided into bricks of 8 × 8 × 8 cells. Only bricks with gas in them, and those around it, take memory. They wake ahead of the gas and are given back behind it. There is no limit to their number but `memory`, 4 GiB unless the recipe says otherwise. When that is not enough, the run ends before the frame that did not fit and `limited` says at which moment and what it would have needed. Nothing is left out of a frame without a word.
 
-Each step moves the gas along the flow, there and back, to halve the error (Selle and others 2008). Fuel burns, heats the gas and makes it swell (after Feldman, O'Brien and Arikan 2003). Lift, whirls (Fedkiw, Stam and Jensen 2001) and the forces of the recipe act. A multigrid solver (after McAdams, Sifakis and Teran 2010) then finds the pressure on the sparse bricks. What it leaves over is measured in every step and reported as `divergence`.
+Each step moves the gas along the flow, there and back, to halve the error (Selle and others 2008). Fuel burns, heats the gas and makes it swell (after Feldman, O'Brien and Arikan 2003). Lift, whirls (Fedkiw, Stam and Jensen 2001) and the forces of the recipe act. Fourth differences take out waves of two cells, which the cells cannot carry. Without that they stand as combs in slow gas, the whirls feed on them, and within seconds they rub the edge of old smoke into haze. What drifting adds to the smoke or the heat, or takes from them, is measured in each step and corrected. A multigrid solver (after McAdams, Sifakis and Teran 2010) then finds the pressure on the sparse bricks. What it leaves over is measured in every step and reported as `divergence`.
 
 The same recipe gives the same `digest` on the same machine. Another graphics card rounds differently.
 
@@ -97,10 +100,10 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - **Time.** 60 to 90 ms for a million cells and a step. The campfire recipe with cells of 1.75 cm took two minutes for 4 s, the explosion with cells of 6 cm less than two for 2.5 s.
 - **Memory.** 100 to 150 MiB for a million cells. The largest run so far held 24,688 bricks, 12.6 million cells, in 1.9 GiB.
 - **Pressure.** On average 0.005 1/s of swelling is left in a plume and 0.02 in an explosion. The worst step of the explosion recipe left 7 % of what it had to take out, others 1 to 3 %.
-- **Smoke.** A puff that only drifts keeps its amount to 0.02 % over 3 s.
+- **Smoke and heat.** A puff that only drifts keeps its smoke and its heat to 0.02 % over 3 s.
 - **Films.** The three recipes baked to sheets of 2048 pixels take 1.8 to 3 MB of a download and 12 MB on the graphics card. A bake simulates the run a second time and took two and a half to eleven minutes. Baking again from the same run, to another name or size, took one.
 - **Films beside the simulation.** Played in a game at the size that they were drawn, smoke differs from the studio's picture by about 1 step of 255 and the flames of a campfire by 3. The first half second of an explosion differs by 8 to 11, most of all at its rim, as one heat for each pixel cannot tell a thin veil of white gas from a thick one of orange.
-- **Rise.** A plume's front rises 1.96 to 2.23 times F^¼ t^¾, depending on where one takes its origin to be. Measured plumes have 2.1 to 2.7, so ours is at their slow end.
+- **Rise.** A plume's front rises 2.03 to 2.32 times F^¼ t^¾, depending on where one takes its origin to be. Measured plumes have 2.1 to 2.7, so ours is at their slow end.
 
 ## Limits
 
@@ -113,4 +116,4 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 
 ## Tests
 
-`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.
+`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.

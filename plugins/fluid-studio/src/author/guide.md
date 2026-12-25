@@ -33,8 +33,8 @@ The simulation is for authoring. No game holds it, only what is made from it.
 
 **Forces**: `wind([x, y, z])` is how fast the air moves. `push({ at, axis, strength, radius })` blows along the axis, `vortex` turns about it, `attract` pulls the gas to `at` (less than 0 pushes away), `drag` slows down. `strength` in m/s². `shock({ at, start, speed, radius, strength })` runs outward once, `speed` in m/s, and throws the gas along that it meets.
 
-**Gas**: `gas({ lift, weight, fade, cool, swirl, drag })`. `lift` 1 is what hot air has. `weight` pulls smoke down. `fade` and `cool` are shares lost each second. `swirl` (1) gives strength back to small whirls. More of it mixes in more air, so gas rises slower and wider.
-`turbulence({ strength, scale, speed })` stirs in whirls of the size `scale`. `breakup({ … })` frays edges at a small scale. Four cells is the smallest that either can have.
+**Gas**: `gas({ lift, weight, fade, clear, cool, swirl, drag })`. `lift` 1 is what hot air has. `weight` pulls smoke down. `fade` and `cool` are shares lost each second. `clear` is an amount of smoke lost each second (0, about 0.01 for a blast): the thin haze goes first and thick smoke keeps a sharp edge. `swirl` (1) gives strength back to small whirls. More of it mixes in more air, so gas rises slower and wider, and above 3 it scrubs the edge of old smoke soft.
+`turbulence({ strength, scale, speed })` stirs in whirls of the size `scale`. `breakup({ … })` frays edges at a small scale. Four cells is the smallest that either can have. With `settle` they calm down: the strength falls to a third in that many seconds.
 
 **Burning**: fuel burns once it is as hot as `ignition`. `burning({ rate, ignition, heat, soot, expand, flame, glow, smother })`: share burned each second (6), heat of a unit of fuel (1700 K), smoke it leaves (0.2), how much it swells (1), seconds that a flame glows on (0.25), how fast it cools (2500 K/s at 2000 K), and how much fuel in the middle waits for air (0.7).
 
@@ -85,15 +85,16 @@ fluid({ cell: 0.06, seconds: 2.5 })
 ground()
 burst("blast", sphere(0.6).at(0, 0.5, 0), { fuel: 4, heat: 1600, smoke: 0.3, spread: 9, rough: 1, grain: 0.35, seconds: 0.1 })
 burning({ rate: 5, soot: 1.2, expand: 6, heat: 2600 })
-gas({ cool: 0.35 })
-turbulence({ strength: 6, scale: 0.7 })
-breakup({ strength: 25, scale: 0.24, speed: 4 })
+gas({ cool: 0.35, clear: 0.01 })
+turbulence({ strength: 6, scale: 0.7, settle: 0.5 })
+breakup({ strength: 25, scale: 0.24, speed: 4, settle: 0.5 })
 look({ smoke: "#6b625b", stage: "day" })
 shock({ at: [0, 0.3, 0], start: 0.15, speed: 20, radius: 6, strength: 700 })
 ```
 
 - `fuel` is how much there is to burn, `rate` how suddenly. A bit of gas ends up 1 + `expand` × `fuel` times as large, and thinner by as much.
 - A round ball without lumps: more `rough` and a `grain` of a third of the source.
+- Old smoke that turns to fog instead of billows: a shorter `settle`, less `swirl` (1 to 2), more `clear`, then smaller cells.
 - Debris that trails smoke: small sources with a `.path()`.
 
 ## loops
@@ -120,7 +121,8 @@ repeat({ seconds: 2, blend: 0.8 })
 - `light` is a lamp as bright as the fire. Put it on an entity of its own at that `place`, as the film lights nothing around it. It is as weak beside the sun as a real fire. Raise its lumens for a scene that should glow at night.
 - The first picture in the answer has two rows: the film as stored, and what was drawn.
 - `sharpFrom` is the distance in metres where a pixel of the film is as large as one of the screen. Nearer than that it is soft.
-- `maxBytes` is what the film may take in the download. A sheet that is too large is halved until it fits. Fewer `frames` with the same `size` give each more pixels: 32 are often enough for smoke, a fast fire wants 64.
+- `maxBytes` is what the film may take in the download. A sheet that is too large is halved until it fits. Fewer `frames` with the same `size` give each more pixels: 32 are often enough for smoke, a fast fire wants 64. `ease: 1.5` to 2 gives the start of an explosion more of them than its end.
+- `look({ smoke })` also decides how deep the shadows are: light bounces about in pale smoke and fills them. The emitter's `color` only tints. For soot bake dark smoke.
 - A film is a picture. It turns with the camera, so do not look at it from straight above, fly through it or let two walls cut it. Bake a `view` from above for a game that looks down.
 - Its side can be mirrored, as the sun decides which side is bright. Text, wind and anything that has to lean one way does not suit a film.
 - After a change to the recipe, bake again.

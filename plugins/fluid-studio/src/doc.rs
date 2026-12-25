@@ -49,8 +49,8 @@ impl Default for Doc {
             wind: [0.; 3],
             gas: Gas::default(),
             burning: Burning::default(),
-            turbulence: Noise { strength: 0., scale: 0.2, speed: 1. },
-            breakup: Noise { strength: 0., scale: 0.05, speed: 2. },
+            turbulence: Noise { strength: 0., scale: 0.2, speed: 1., settle: 0. },
+            breakup: Noise { strength: 0., scale: 0.05, speed: 2., settle: 0. },
             sources: vec![],
             colliders: vec![],
             forces: vec![],
@@ -89,10 +89,14 @@ pub struct Gas {
     pub swirl: f32,
     /// Share of the speed lost each second.
     pub drag: f32,
+    /// Smoke that goes each second wherever there is any, so that thin gas is
+    /// gone first and thick gas keeps a sharp edge.
+    #[serde(default)]
+    pub clear: f32,
 }
 impl Default for Gas {
     fn default() -> Self {
-        Self { lift: 1., weight: 0., fade: 0., cool: 0.1, swirl: 1., drag: 0. }
+        Self { lift: 1., weight: 0., fade: 0., cool: 0.1, swirl: 1., drag: 0., clear: 0. }
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +133,10 @@ pub struct Noise {
     pub scale: f32,
     /// How often the pattern changes each second.
     pub speed: f32,
+    /// Seconds in which the strength falls to about a third, as the turbulence
+    /// of a blast does. 0 keeps it up for ever.
+    #[serde(default)]
+    pub settle: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -8,7 +8,7 @@
  let b=brick(id);if b<2u{return;}
  let c=spot(id);let i=b*512u+inside(c);
  // The last step still waits for its correction.
- let g=gas[i]*vec4f(step.more.z,1.,1.,1.);var v=flow[i].xyz;
+ let g=gas[i]*vec4f(step.more.z,step.more.w,1.,1.);var v=flow[i].xyz;
  for(var a=0u;a<3u;a++){v[a]=.5*(v[a]+flow[cell(b,c+AXES[a])][a]);}
  let n=id.group.x+id.group.y*32768u;
  out[n*512u+inside(c)]=vec4u(pack2x16float(g.xy),pack2x16float(g.zw),pack2x16float(v.xy),pack2x16float(vec2f(v.z,whirl[i].w)));

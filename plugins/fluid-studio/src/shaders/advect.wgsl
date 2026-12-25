@@ -88,6 +88,23 @@ fn side_speed(b:u32,c:vec3i,a:u32)->vec3f{
  }
  return v;
 }
+// Waves of two cells are nothing the cells can carry: they stand as combs in
+// slow gas, and the swirl feeds on them. Fourth differences single them out. A
+// wave of eight cells loses a fiftieth of what one of two cells loses.
+const CALM=.12;
+fn calm(b:u32,c:vec3i)->vec4f{
+ let m=from_[cell(b,c)].xyz;var sum=vec3f(0.);
+ for(var a=0u;a<3u;a++){
+  let e=AXES[a];
+  let one=wind_or(cell(b,c-e))+wind_or(cell(b,c+e));let two=wind_or(cell(b,c-2*e))+wind_or(cell(b,c+2*e));
+  var d=6.*m-4.*one+two;
+  // Along its own axis the pressure takes care of a speed.
+  d[a]=0.;
+  sum+=d;
+ }
+ return vec4f(CALM/16.*sum,0.);
+}
+fn wind_or(i:u32)->vec3f{return select(from_[i].xyz,step.wind.xyz,i<512u);}
 @compute @workgroup_size(8,8,4) fn flow_there(id:Id){
  let b=brick(id);if b<2u{return;}let c=spot(id);var out=vec4f(0.);
  for(var a=0u;a<3u;a++){
@@ -104,5 +121,5 @@ fn side_speed(b:u32,c:vec3i,a:u32)->vec3f{
   let again=flow_at(b,trace(b,p,own,-1.),a,true).x;
   out[a]=clamp(there[i][a]+.5*(from_[i][a]-again),came.y,came.z);
  }
- to[i]=out;
+ to[i]=out-calm(b,c);
 }

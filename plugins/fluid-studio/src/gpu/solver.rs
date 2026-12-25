@@ -33,7 +33,7 @@ const NOTHING: [f32; 4] = [1e-3, 1., 1e-3, 1e-2];
 /// Memory if the recipe does not say, in MiB.
 pub const MEMORY: u32 = 4096;
 /// Bytes of a brick in all buffers of the finest level.
-const BYTES: u64 = CELLS as u64 * (5 * 16 + 5 * 4) + 27 * 4 + 16 + 4 + 4 + 2 * 48;
+const BYTES: u64 = CELLS as u64 * (5 * 16 + 5 * 4) + 27 * 4 + 16 + 4 + 4 + 2 * 64;
 /// Coarse levels hold about a third as many bricks where bricks are thin.
 const PER_BRICK: u64 = BYTES + multigrid::COARSE / 3;
 
@@ -54,6 +54,7 @@ struct Step {
     stir: [f32; 4],
     shred: [f32; 4],
     shifts: [[f32; 4]; 4],
+    clear: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -81,6 +82,7 @@ struct Measure {
     most: [f32; 4],
     sums: [f32; 4],
     flow: [f32; 4],
+    warm: [f32; 4],
 }
 
 /// Why a simulation cannot go on.
@@ -187,9 +189,9 @@ pub struct Solver<'a> {
     measures: Vec<Measure>,
     /// Highest speed along an axis.
     speed: f32,
-    /// What the next step multiplies the smoke with, so that drifting neither
-    /// makes nor loses any.
-    keep: f32,
+    /// What the next step multiplies smoke and heat with, so that drifting
+    /// neither makes nor loses any.
+    keep: [f32; 2],
     cycles: u32,
     /// Bricks that a loop wants besides its own.
     guests: Vec<[i32; 3]>,
@@ -246,7 +248,7 @@ impl<'a> Solver<'a> {
             solved: 0,
             measures: vec![],
             speed: 0.,
-            keep: 1.,
+            keep: [1.; 2],
             cycles: 3,
             guests: vec![],
             tally: Tally::default(),
@@ -277,7 +279,7 @@ impl<'a> Solver<'a> {
         let thin = shows(&self.doc) * 0.1;
         let any = self.active.iter().zip(&self.measures).filter(|(_, m)| m.flow[2] > 0. || m.most[0] > thin);
         let whole = volume::bounds(any.flat_map(|((p, _), _)| [p.map(|x| x * EDGE), p.map(|x| x * EDGE + 7)])).map(corners);
-        Moment { frame: 0, bricks: self.active.len() as u32, smoke: sum(0) * f64::from(self.keep), hottest: most(1), fastest: self.speed, fuel: sum(2), visible, whole }
+        Moment { frame: 0, bricks: self.active.len() as u32, smoke: sum(0) * f64::from(self.keep[0]), hottest: most(1) * self.keep[1], fastest: self.speed, fuel: sum(2), visible, whole }
     }
 
     /// The gas one frame later.
@@ -386,6 +388,7 @@ impl<'a> Solver<'a> {
                 most: std::array::from_fn(|k| h[0].most[k].max(h[1].most[k])),
                 sums: std::array::from_fn(|k| h[0].sums[k] + h[1].sums[k]),
                 flow: [h[0].flow[0].max(h[1].flow[0]), h[0].flow[1] + h[1].flow[1], (h[0].flow[2] as u32 | h[1].flow[2] as u32) as f32, h[0].flow[3] + h[1].flow[3]],
+                warm: std::array::from_fn(|k| h[0].warm[k] + h[1].warm[k]),
             })
             .collect();
         let sum = |f: &dyn Fn(&Measure) -> f32| self.measures.iter().map(|m| f64::from(f(m))).sum::<f64>();
@@ -395,10 +398,12 @@ impl<'a> Solver<'a> {
         if self.measures.iter().any(|m| !m.sums.iter().chain(&m.flow).all(|x| x.is_finite())) || !self.speed.is_finite() || !after.is_finite() {
             return Err(wild());
         }
-        let keep = if after > 1e-6 && before > 1e-6 { (before / after) as f32 } else { 1. };
-        self.keep = keep.clamp(0.8, 1.25);
+        let kept = |after: f64, before: f64| if after > 1e-6 && before > 1e-6 { (before / after) as f32 } else { 1. };
+        let (keep, warm) = (kept(after, before), kept(sum(&|m| m.warm[0]), sum(&|m| m.warm[1])));
+        self.keep = [keep, warm].map(|k| k.clamp(0.8, 1.25));
         let t = &mut self.tally;
         t.corrected = t.corrected.max((keep - 1.).abs());
+        t.warmed = t.warmed.max((warm - 1.).abs());
         let left = (sum(&|m| m.flow[1]) / cells).sqrt() as f32 / self.doc.cell;
         let first = (sum(&|m| m.flow[3]) / cells).sqrt() as f32 / self.doc.cell;
         t.swelling = t.swelling.max(left);
@@ -536,12 +541,13 @@ impl<'a> Solver<'a> {
             wind: wind.extend(d.air).to_array(),
             counts: [d.sources.len() as u32, d.colliders.len() as u32, self.forces().iter().filter(|f| f.more[0] > 0.).count() as u32, shows(d).to_bits()],
             gas: four(d.gas.lift, d.gas.weight, d.gas.fade, d.gas.cool),
-            more: four(d.gas.swirl, d.gas.drag, self.keep, 0.),
+            more: four(d.gas.swirl, d.gas.drag, self.keep[0], self.keep[1]),
             burn: four(d.burning.rate, d.burning.ignition, d.burning.heat, d.burning.soot),
             burn_more: four(d.burning.expand, d.burning.flame, d.burning.glow, d.burning.smother),
             stir,
             shred,
             shifts: [a[0], a[1], b[0], b[1]],
+            clear: [d.gas.clear, 0., 0., 0.],
         }
     }
     /// Two places in the noise tile and the share of the second. In a loop the
@@ -584,7 +590,8 @@ impl<'a> Solver<'a> {
         for s in &mut shifts {
             (0..3).for_each(|k| s[k] -= way[k]);
         }
-        ([n.strength, tiles, share, 0.], shifts)
+        let left = if n.settle > 0. { (-self.time.max(0.) / n.settle).exp() } else { 1. };
+        ([n.strength * left, tiles, share, 0.], shifts)
     }
     fn body(&self, body: &Body) -> Thing {
         let (kind, size) = match body.shape {

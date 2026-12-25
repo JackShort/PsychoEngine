@@ -124,6 +124,12 @@ def main():
         assert old["digest"] == first["digest"], "an old revision shows its own fire"
         assert c("fluid.inspect", id="fire", what="recipe")["params"] == dict(fuel=1.2)
 
+        # A film that plays once may give its start more pictures.
+        print(refused(lambda: c("fluid.bake", base=head(), id="fire", ease=.5, requestKey="slow"), "bad_ease"))
+        once = whole(c("fluid.bake", base=head(), id="fire", ease=2, size=512, frames=16, waitMs=250000, requestKey="once"))
+        print("eased", once["sheet"], once["emitter"]["simulation"]["lifetime"], once["notices"])
+        assert once["emitter"]["simulation"]["sheet"]["ease"] == 2 and once["sheet"]["seconds"] > 1 and spread(once["previews"][0]) > 60, once
+
         # A fire that loops becomes an effect for a game.
         loop = whole(c("fluid.build", base=head(), id="round", source=ROUND, requestKey="round"))
         assert loop["seam"]["difference"] < loop["seam"]["betweenFrames"], loop["seam"]
