@@ -161,6 +161,18 @@ pub(crate) mod live_shader_tests {
         validate_wgsl("reference.wgsl", &link(&source, true));
     }
 
+    /// A row that sends such a walk backwards would keep the graphics card busy for good.
+    #[test]
+    fn walks_without_a_limit_only_go_forward() {
+        for (name, source, jumps) in [
+            ("probes.wgsl", include_str!("shaders/probes.wgsl"), 3),
+            ("reference.wgsl", include_str!("shaders/reference.wgsl"), 2),
+        ] {
+            assert_eq!(source.matches(".lo.w)").count(), jumps, "{name}");
+            assert_eq!(source.matches("i=max(i+1u,u32(").count(), jumps, "{name}");
+        }
+    }
+
     #[test]
     fn all_reverse_z_scene_shaders_parse_and_validate() {
         validate_wgsl("main.wgsl", &link(include_str!("shaders/main.wgsl"), true));

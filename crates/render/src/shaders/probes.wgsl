@@ -91,15 +91,17 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         }
     }
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+    // Only ever forward, whatever a row says. No limit ends this walk, and one
+    // that goes in circles holds up the graphics card until the computer restarts.
     var i=0u;
     loop{
         if i>=f.counts.y{break;}
         let node=nodes[i];
-        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
+        if traced&&node.reflectance.w<0.{i=max(i+1u,u32(node.lo.w));continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
-        if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        if entry>h.d||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
         if node.hi.w>0.{
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
@@ -148,7 +150,7 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
-       if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       if any(min(d0,d1)<vec3f(0.)){i=max(i+1u,u32(a.lo.w));continue;}
        // The box of a bone reaches past the surface that moves with it. The
        // probes in a large one light that surface, so they stay.
        if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
