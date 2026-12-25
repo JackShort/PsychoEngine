@@ -196,6 +196,9 @@ unsafe extern "system" fn received(
         // Zero says that another program called it off.
         WM_ENDSESSION if wide != 0 => {
             ENDING.store(true, Ordering::SeqCst);
+            // The close request can wait behind another event or find a game
+            // that still loads, and Windows waits for neither.
+            crate::crash::closing();
             pass(WM_CLOSE, 0, 0);
             0
         }

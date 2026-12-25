@@ -28,6 +28,8 @@ const LENGTH: usize = 1000;
 /// The longest wait for each part of a report.
 const PATIENCE: Duration = Duration::from_secs(5);
 const FOLDER: &str = "crash-reports";
+#[cfg(windows)]
+const DAMAGE: &str = "a damaged heap: something wrote past its memory or freed it twice, maybe long before";
 const SAVED: &str = "A report was saved on this computer. It has not been sent to anyone.";
 
 struct Facts {

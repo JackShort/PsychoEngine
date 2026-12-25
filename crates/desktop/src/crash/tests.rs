@@ -57,7 +57,7 @@ fn child() {
             return;
         }
         #[cfg(windows)]
-        "abort" | "invalid" | "twice" | "past" | "taken" => {
+        "abort" | "invalid" | "shared abort" | "shared invalid" | "kept" | "twice" | "past" | "taken" => {
             // As above.
             std::thread::sleep(std::time::Duration::from_millis(500));
             fault::give_up(&how);
@@ -98,6 +98,7 @@ fn beside(how: &str) {
             "exit" => ExitProcess(3),
             "hanging" | "resting" | "dragged" => _ = TerminateProcess(GetCurrentProcess(), 1),
             "killed" => std::thread::sleep(Duration::from_secs(60)),
+            "twice" | "past" => fault::give_up(how),
             "closed" => {
                 closing();
                 TerminateProcess(GetCurrentProcess(), 0);
@@ -132,8 +133,8 @@ fn gone(id: u32) {
 #[test]
 fn an_end_that_no_handler_sees_is_reported_by_the_second_process() {
     for (how, code, what) in [
-        ("abort", 0xc000_0409u32, Some("the program or a library gave up at once, or the system had no more memory for it (code 0xc0000409)")),
-        ("refused", 0xc000_0409, Some("the program or a library gave up at once")),
+        ("abort", 0xc000_0409u32, Some("the game stopped itself at once, because it found its memory damaged, got no more of it, or a library gave up (code 0xc0000409)")),
+        ("refused", 0xc000_0409, Some("the game stopped itself at once")),
         ("exit", 3, Some("the game was ended from outside, such as by the Task Manager, or by a library (code 0x00000003)")),
         ("resting", 1, Some("the game was ended from outside")),
         ("dragged", 1, Some("the game was ended from outside")),
@@ -142,6 +143,8 @@ fn an_end_that_no_handler_sees_is_reported_by_the_second_process() {
         // The game reports these itself.
         ("fault", 0xc000_0005, Some("access violation writing address 0x8")),
         ("panic", 101, Some("panicked at ")),
+        ("twice", 0xc000_0374, Some("a damaged heap: ")),
+        ("past", 0xc000_0409, Some("the game stopped itself at once")),
     ] {
         let data = scratch(&format!("after {how}")).join("Zoë");
         let (exit, said) = run(&format!("after {how}"), &data);
@@ -170,7 +173,7 @@ fn the_second_process_leaves_the_games_folder_alone() {
     let home = dir.join("Zoës Spiele \u{65e5}\u{672c} & 100%");
     fs::create_dir_all(&home).unwrap();
     let exe = home.join("Bell Yard.exe");
-    fs::hard_link(std::env::current_exe().unwrap(), &exe).unwrap();
+    fs::hard_link(program(), &exe).unwrap();
     let game = Command::new(&exe).args(["crash::tests::child", "--exact", "--nocapture"]).env("PE_CRASH_CHILD", "after abort").env("PSYCHOENGINE_PLAYER_DATA", dir.join("data")).current_dir(&home).output().unwrap();
     let said = String::from_utf8_lossy(&game.stdout).into_owned();
     gone(said.split("helper ").nth(1).and_then(|s| s.split('.').next()).unwrap().parse().unwrap());
@@ -191,7 +194,7 @@ fn two_games_do_not_mix_up_their_reports() {
     use std::io::{BufRead, BufReader};
     let dir = scratch("two games");
     let mut games = ["one", "two"].map(|name| {
-        let mut game = Command::new(std::env::current_exe().unwrap())
+        let mut game = Command::new(program())
             .args(["crash::tests::child", "--exact", "--nocapture"])
             .env("PE_CRASH_CHILD", "after killed")
             .env("PSYCHOENGINE_PLAYER_DATA", dir.join(name))
@@ -236,9 +239,40 @@ fn fail(how: &str) -> (String, Option<Vec<u8>>, Option<i32>, String) {
     println!("{text}");
     (text, dump, code, said)
 }
+/// This program as a game is on Windows: with the player's manifest, which asks
+/// for the segment heap. Children without it have "old " before their kind.
+#[cfg(windows)]
+fn program() -> PathBuf {
+    use std::{os::windows::ffi::OsStrExt, sync::OnceLock};
+    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
+    static MADE: OnceLock<PathBuf> = OnceLock::new();
+    let make = || {
+        let exe = std::env::current_exe().unwrap();
+        let (made, new) = (exe.with_extension("segment.exe"), exe.with_extension(format!("{}.exe", std::process::id())));
+        fs::copy(&exe, &new).unwrap();
+        let wide: Vec<u16> = new.as_os_str().encode_wide().chain([0]).collect();
+        let manifest = include_bytes!("../../player.manifest");
+        // SAFETY: the name ends in NUL, and the length is that of the manifest. Kind 24, ID 1.
+        unsafe {
+            let update = BeginUpdateResourceW(wide.as_ptr(), 0);
+            assert!(!update.is_null() && UpdateResourceW(update, 24 as _, 1 as _, 1033, manifest.as_ptr().cast(), manifest.len() as u32) != 0 && EndUpdateResourceW(update, 0) != 0);
+        }
+        // Another run of these tests may hold the older one.
+        if fs::rename(&new, &made).is_ok() { made } else { new }
+    };
+    MADE.get_or_init(make).clone()
+}
+#[cfg(not(windows))]
+fn program() -> PathBuf {
+    std::env::current_exe().unwrap()
+}
 /// Exit code and output of a child that failed.
 fn run(how: &str, data: &Path) -> (Option<i32>, String) {
-    let run = Command::new(std::env::current_exe().unwrap())
+    let (program, how) = match how.strip_prefix("old ") {
+        Some(how) => (std::env::current_exe().unwrap(), how),
+        None => (program(), how),
+    };
+    let run = Command::new(program)
         .args(["crash::tests::child", "--exact", "--nocapture"])
         .env("PE_CRASH_CHILD", how)
         .env("PSYCHOENGINE_PLAYER_DATA", data)
@@ -369,8 +403,12 @@ fn a_program_that_gives_up_leaves_a_report() {
     for (how, code, what, dumped) in [
         ("abort", 0xc000_0409u32, "the program or a library gave up (code 0xc0000409) in ", true),
         ("invalid", 0xc000_0409, "a library called the C runtime with an invalid argument (code 0xc0000409) in ", true),
+        ("shared abort", 0xc000_0409, "the program or a library gave up (code 0xc0000409) in ", true),
+        ("shared invalid", 0xc000_0409, "a library called the C runtime with an invalid argument (code 0xc0000409) in ", true),
         ("twice", 0xc000_0374, "a damaged heap: ", false),
-        ("past", 0xc000_0374, "a damaged heap: ", false),
+        // The segment heap ends the program over this one, see `after past`.
+        ("old past", 0xc000_0374, "a damaged heap: ", false),
+        ("old twice", 0xc000_0374, "a damaged heap: ", false),
         ("taken", 0xc000_0005, "access violation writing address 0x8 ", true),
     ] {
         let begun = std::time::Instant::now();
@@ -385,6 +423,15 @@ fn a_program_that_gives_up_leaves_a_report() {
         let first = text.lines().find(|l| l.starts_with("What happened")).unwrap();
         assert!(!first.contains("ucrtbase"), "{first}");
     }
+}
+#[cfg(windows)]
+#[test]
+fn a_library_that_forgives_invalid_arguments_goes_on() {
+    // Its handler is in place when ours are set again.
+    let data = scratch("kept");
+    let (exit, said) = run("kept", &data);
+    assert_eq!(exit, Some(7), "{said}");
+    assert!(!data.join(FOLDER).exists(), "{said}");
 }
 /// Whoever pauses the threads that hold a lock must not wait for it.
 #[cfg(windows)]

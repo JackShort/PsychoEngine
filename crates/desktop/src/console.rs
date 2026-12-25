@@ -66,8 +66,8 @@ mod host {
         // No standard error is null, or -1 from GetStdHandle. An automated run
         // must end, not wait for a click.
         let handle = std::io::stderr().as_raw_handle();
-        let automated = std::env::args_os().any(|a| a == "--script" || a == "--route");
-        !handle.is_null() && handle as isize != -1 || automated || !seen()
+        let automated = || std::env::args_os().any(|a| a == "--script" || a == "--route");
+        !handle.is_null() && handle as isize != -1 || automated() || !seen()
     }
     pub fn show(reason: &str) {
         if quiet() {

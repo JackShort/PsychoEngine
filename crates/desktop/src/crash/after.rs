@@ -19,7 +19,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::SeqCst},
 };
 use windows_sys::Win32::{
     Foundation::{DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
@@ -95,6 +95,11 @@ struct Page {
 }
 const _: () = assert!(size_of::<Page>() < 1 << 16 && super::LENGTH + 4 <= 1016);
 static PAGE: AtomicPtr<Page> = AtomicPtr::new(null_mut());
+/// The second process has started.
+static RUNS: AtomicBool = AtomicBool::new(false);
+pub fn runs() -> bool {
+    RUNS.load(SeqCst)
+}
 fn page() -> Option<&'static Page> {
     // SAFETY: the memory stays until the process ends.
     unsafe { PAGE.load(SeqCst).as_ref() }
@@ -187,7 +192,9 @@ pub fn begin(quiet: bool) -> io::Result<u32> {
         };
         let game = inherited(GetCurrentProcess(), PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)?;
         let memory = inherited(memory.as_raw_handle(), FILE_MAP_READ)?;
-        second(&[game.as_raw_handle(), memory.as_raw_handle()])
+        let id = second(&[game.as_raw_handle(), memory.as_raw_handle()])?;
+        RUNS.store(true, SeqCst);
+        Ok(id)
     }
 }
 /// Run this program again with these handles and no others.
@@ -294,15 +301,17 @@ fn end(marks: u32, code: u32, hung: u64) -> Option<End> {
         return None;
     }
     let what = match code {
-        0xc000_0409 => "the program or a library gave up at once, or the system had no more memory for it",
-        0xc000_0374 => "a damaged heap",
+        0xc000_0409 => "the game stopped itself at once, because it found its memory damaged, got no more of it, or a library gave up",
+        0xc000_0374 => super::DAMAGE,
         0xc000_0005 => "access violation",
         0xc000_00fd => "stack overflow",
         0xcfff_ffff => "Windows ended the game because it did not answer",
         _ if error => "an error that the game could not report itself",
         _ => "the game was ended from outside, such as by the Task Manager, or by a library",
     };
-    let hung = if hung >= HANGS { format!("the game was hanging, its main thread had not answered for {} s. Then: ", hung / 1000) } else { String::new() };
+    // After an error Windows' own reporting can hold the process for seconds,
+    // which looks the same from here.
+    let hung = if hung >= HANGS && !error { format!("the game was hanging, its main thread had not answered for {} s. Then: ", hung / 1000) } else { String::new() };
     let end = End { what: format!("{hung}{what} (code {code:#010x})"), write: !has(Mark::Reported), show: error && !has(Mark::Told) && !has(Mark::Closing) && !has(Mark::Quiet) };
     (end.write || end.show).then_some(end)
 }
@@ -336,6 +345,8 @@ mod tests {
     fn a_game_that_hung_is_said_to_have() {
         let what = |hung| end(0, 1, hung).unwrap().what;
         assert!(what(4999).starts_with("the game was ended from outside"));
+        assert!(end(0, 0xc000_0409, 42_900).unwrap().what.starts_with("the game stopped itself at once"));
+        assert!(end(0, 0xcfff_ffff, 42_900).unwrap().what.starts_with("the game was hanging"));
         assert!(what(42_900).starts_with("the game was hanging, its main thread had not answered for 42 s. Then: the game was ended from outside"));
     }
     #[test]
