@@ -388,7 +388,12 @@ fn one_face_of_a_pane_draws_what_its_two_sides_add_up_to() {
         finish.color[3] = 0.4;
         finish
     };
-    let cases: [(&str, art::visual::Finish, &[(Vec3, Vec3)], [f32; 3]); 9] = [
+    let part = || {
+        let mut finish = glass([0.9, 0.8, 0.6], 0.05);
+        finish.shading.as_mut().unwrap().weight = 0.65;
+        finish
+    };
+    let cases: [(&str, art::visual::Finish, &[(Vec3, Vec3)], [f32; 3]); 10] = [
         ("aslant", glass([1.; 3], 0.05), &[WINDOW], [2., 2.2, 0.5]),
         ("past its edge", glass([1.; 3], 0.05), &[WINDOW], [2.39, 2.1, -0.22]),
         ("edge on", glass([1.; 3], 0.05), &[WINDOW], [2.4, 2., 0.05]),
@@ -396,6 +401,7 @@ fn one_face_of_a_pane_draws_what_its_two_sides_add_up_to() {
         ("tinted", glass([0.3, 0.6, 0.5], 0.05), &[WINDOW], [0.8, 2., 2.]),
         ("frosted", glass([0.9, 0.8, 0.6], 0.3), &[WINDOW], [0.8, 2., 2.]),
         ("fading", faint(), &[WINDOW], [0.8, 2., 2.]),
+        ("part clear", part(), &[WINDOW], [0.8, 2., 2.]),
         ("three in a row", glass(AMBER, 0.05), &[(vec3(0., 2., -0.5), WINDOW.1), WINDOW, (vec3(0., 2., 0.5), WINDOW.1)], [0.8, 2.1, 2.4]),
         ("close", glass([1.; 3], 0.05), &[WINDOW], [0.1, 2., 0.4]),
     ];

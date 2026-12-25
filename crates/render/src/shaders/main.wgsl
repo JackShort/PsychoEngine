@@ -390,14 +390,23 @@ fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
 // The upper 24 bits of the texture reference travel in the flat
 // properties varying, separate from the morph row and emissive layer.
 struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+// The matte light of the part of the glass that is not clear, once shaded.
+var<private> pane_body:vec3f=vec3f(0.);
 fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
-fn pane_alpha(layer:Coating,nov:f32)->f32{
+// Rough glass shows light from wider around than the blur of the view reaches.
+// How much of an even veil stands in for that.
+fn pane_veil(rough:f32)->f32{return min(1.,12.*sq(rough));}
+fn pane_share(layer:Coating,nov:f32,lost:f32)->f32{
     let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
-    return 1.-layer.weight*(1.-fresnel)*(.945-.19*layer.rough);
+    return 1.-layer.weight*(1.-fresnel)*(1.-lost-.19*layer.rough);
 }
+// How opaque one face is. Polished glass takes only what it reflects.
+fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055*pane_veil(layer.rough));}
+// The share of its own glow that a face shows, for lit bulbs and signs.
+fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055);}
 // Root to tip direction of a fibre: an angle around the stored normal, from
 // a reference that depends on the normal alone. Zero holds no direction.
 // The cooker's art::visual::flow writes the byte with the same frame.
@@ -2273,19 +2282,24 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        //   Stage 2: Optional fuzz / sheen slab (`SheenSlab`) attenuating base energy-conservingly
        //   Stage 3: Optional top clearcoat slab (`CoatSlab`, Eye cornea, or legacy Clearcoat)
        //            attenuating (base + sheen) by `(1 - w * F_coat) * mix(1, tint, w)`
+       var glow=s.emission;
        if model_slot&&layer.family==2u{
            // The transparent pipeline uses straight alpha. Preserve the
            // reflected lobe as the destination shows through at grazing angles.
            let pane=pane_alpha(layer,abs(dot(gn,V)));
            // That alpha also stands for what the faces reflect. Polished glass
-           // scatters light only where it is not clear. Rough glass also
-           // shows light from wider around than the blur of the view reaches.
-           // The veil stands in for it, up to all that the alpha adds: 12 fits
-           // the mean of a pane in a path-traced room.
-           let aside=min(1.,12.*sq(layer.rough));
-           let matte=mix((1.-layer.weight)/max(.035,pane),1.,aside);
-           direct*=matte*(1.-.86*layer.weight);
-           gi*=matte*(1.-.76*layer.weight);
+           // scatters light only where it is not clear. The veil of rough
+           // glass goes up to all that the alpha adds, and fits the mean of a
+           // pane in a path-traced room.
+           let aside=pane_veil(layer.rough);
+           glow*=pane_glow(layer,abs(dot(gn,V)))/max(.035,pane);
+           let held=(1.-layer.weight)/max(.035,pane);
+           let matte=mix(held,1.,aside);
+           direct*=1.-.86*layer.weight;
+           gi*=1.-.76*layer.weight;
+           pane_body=(direct+gi)*held;
+           direct*=matte;
+           gi*=matte;
            diffuse_tint*=matte*(1.-.76*layer.weight);
            spec/=max(.035,pane);
            ambient_spec/=max(.035,pane);
@@ -2376,7 +2390,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            direct=vec3f(0.);
            gi=vec3f(0.);
        }
-       c=direct+gi+spec+s.emission;
+       c=direct+gi+spec+glow;
        if body{
           let rim=pow(1.-nv,2.);
           c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
@@ -2388,6 +2402,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        // Viewmodels draw after world composition and skip world aerial fog washout.
        let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
        c=mix(horizon(-V),c,through);
+       pane_body*=through;
        var ambient_share=1.;
        if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
        switch f.settings.z{
@@ -2939,10 +2954,26 @@ fn see_through(v:Varying)->Veiled{
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
    if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
    var pane=1.;
+   // Light leaves a piece of glass through its other side. What is not clear in
+   // it has caught its light and held back the scene on the way in, so that
+   // side only reflects.
+   var other_alpha=alpha;
+   var other_light=out.color.rgb;
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
-       pane=pane_alpha(layer,abs(dot(facing,eye)));
+       let nov=abs(dot(facing,eye));
+       pane=pane_alpha(layer,nov);
+       let open=alpha;
        alpha*=pane;
+       other_alpha=alpha;
+       if f.settings.z==0u{
+           other_alpha=open*pane_alpha(Coating(2u,1.,layer.rough,layer.reflectance),nov);
+           other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
+           if !thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.{
+               alpha=other_alpha;
+               out.color=vec4f(other_light,out.color.a);
+           }
+       }
    }
    if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
    // Only the face toward the eye bends the view. The far side of a solid
@@ -2955,8 +2986,8 @@ fn see_through(v:Varying)->Veiled{
    let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u;
    let near=thin||dot(facing,toward)>0.;
    // The light of the far side, and how much of the scene it hides.
-   let back=out.color.rgb;
-   var hides=alpha;
+   let back=other_light*other_alpha;
+   var hides=select(alpha,other_alpha,thin);
    if refracts{hides*=mix(1.,.01,smoothstep(.01,.05,extent));}
    if refracts&&!near{
        // The near side of a solid takes the scene straight behind it away in
@@ -2999,7 +3030,7 @@ fn see_through(v:Varying)->Veiled{
        var light=out.color.rgb*alpha+through.light*(1.-alpha);
        if thin{
            // The far side draws first, and the near one lets this much through.
-           light+=(1.-blend)*back*alpha;
+           light+=(1.-blend)*back;
            blend=1.-(1.-blend)*(1.-hides);
        }
        light/=max(blend,.02);
@@ -3024,9 +3055,11 @@ fn see_through(v:Varying)->Veiled{
    }
    var cover=alpha;
    if thin{
-       cover=1.-sq(1.-alpha);
-       // Two layers of one colour have that colour.
-       if !refracts{blend=cover;}
+       cover=1.-(1.-alpha)*(1.-other_alpha);
+       if !refracts{
+           blend=cover;
+           out.color=vec4f((out.color.rgb*alpha+(1.-alpha)*back)/max(cover,1e-6),out.color.a);
+       }
    }
    return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(length(toward),1.,0.,cover));
 }
