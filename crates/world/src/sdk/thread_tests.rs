@@ -126,6 +126,46 @@ fn the_first_error_in_the_order_of_the_calls_counts() {
 }
 
 #[test]
+fn the_last_call_that_asks_for_a_sequence_gets_it() {
+    // Some calls are slow, so that they end in another order than they are made in. Fields of
+    // actors are checked on the thread of the call, the sequence is not.
+    let game = |ask: &str| {
+        let mut p = crowd(11, 0, &format!(
+            "return {{onTick(c){{const i=Number(c.id.slice(5));let n=0;for(let k=0;k<(11-i)*300;k++)n+=k%3;
+                c.change(c.me,{{translation:[i,n%5,c.tick]}});{ask};c.change(c.me,{{scale:[1,1,2]}})}}}}"
+        ));
+        let shot = json!({"id":"a","range":[0,30],"tracks":{"eye":[0,1,4],"target":[0,1,0]}});
+        for name in ["one", "two", "three"] {
+            let sequence = json!({"version":1,"fps":[60,1],"shots":[shot]});
+            p.game.play.as_mut().unwrap().sequences.insert(name.into(), sequence);
+        }
+        p
+    };
+    let playing = |p: &Project, ticks| {
+        same(p, ticks).0.unwrap();
+        let mut r = run(p);
+        r.advance(ticks).unwrap();
+        let cutscene = r.state.play.as_ref().unwrap().cutscene.clone();
+        cutscene.and_then(|c| c.playing).map(|p| (p.name, p.began))
+    };
+    let name = "['one','two','three'][i%3]";
+    // Unit 10 is the last one, and takes the second name.
+    let p = game(&format!("if(c.tick===4)c.playSequence({name},{{skip:true}})"));
+    assert_eq!(playing(&p, 9), Some(("two".into(), 5)));
+    // Unit 7 is the last one that asks in every third tick.
+    let p = game(&format!("if(c.tick%3===0&&i<8)c.playSequence({name})"));
+    assert_eq!(playing(&p, 9), Some(("two".into(), 7)));
+    // A later order of another kind counts as well.
+    let p = game(&format!("if(c.tick===2)c.playSequence('one',{{skip:true}});if(c.tick===4)i===10?c.skipSequence():c.playSequence({name})"));
+    assert_eq!(playing(&p, 9), None);
+    // The error is that of the order that counts.
+    let e = same(&game("if(c.tick===4)c.playSequence('none-'+i)"), 9).0.unwrap_err();
+    assert!(e.contains("none-10"), "{e}");
+    let e = same(&game("if(c.tick===4)c.playSequence('one',{speed:i>8?i:1})"), 9).0.unwrap_err();
+    assert!(e.contains("speed"), "{e}");
+}
+
+#[test]
 fn a_call_needs_the_same_steps_on_every_thread() {
     // Every actor works a bit more than the one before it.
     let work = "let n=c.query({limit:5}).rows.length;for(let i=0;i<200+Number(c.id.slice(5))*7;i++)n+=i%3;c.state.n=n";
