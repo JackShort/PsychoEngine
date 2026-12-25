@@ -43,7 +43,7 @@ Stills come from the preview worker, so `backend:"browser"` does not go with `pa
 | `denoise` | false | Take out the noise that is left. Needs 8 samples, in film for each moment. |
 | `points` | none | Up to 128 places in a still, `[u,v]` from 0 to 1, whose light the report gives as numbers: linear, before exposure, the mean of 5 by 5 pixels, with its standard error. |
 
-The same settings, scene and device give the same picture, to the bit. `timeLimit` is the exception: how many samples fit depends on the machine.
+The same settings, scene and device give the same picture, to the bit. `timeLimit` is the exception: how many samples fit depends on the machine. Another graphics backend rounds differently, so a few paths go elsewhere. With 400 balls of glass under 200 lamps, 8 to 512 samples and no `denoise`, up to 3% of the pixel values differed between Vulkan and Direct3D 12 on one card, most of them by 1 of 255, single bright dots by more. Another `seed` changed the picture 14 to 34 times as much.
 
 Each picture has a report in the command's `pathTrace` result:
 
