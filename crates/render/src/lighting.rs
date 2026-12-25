@@ -700,11 +700,11 @@ impl Transport{
  /// Per-frame TLAS-only refit for moving/dynamic rigid traced instances.
  /// Updates ONLY the top-level instance rows in `acceleration` and hardware
  /// TLAS without rebuilding model BLASes or clearing GI probe history.
- pub fn refit_traced(&mut self,q:&w::Queue,updates:&[crate::traced::DynamicUpdate]){
+ pub fn refit_traced(&mut self,q:&dyn crate::post::Mail,updates:&[crate::traced::DynamicUpdate]){
     if updates.is_empty()||self.traced.rows==0||self.traced.reason.is_some(){return}
     let Some((first,top))=self.traced.summary.refit_instances(TRACE_BASE,updates) else {return};
     if !top.is_empty()&&first+top.len()<=self.traced.capacity{
-        q.write_buffer(&self.acceleration,((rigid::ROWS+first)*48)as u64,bytemuck::cast_slice(&top));
+        q.write_late(&self.acceleration,((rigid::ROWS+first)*48)as u64,bytemuck::cast_slice(&top));
     }
     #[cfg(not(target_arch="wasm32"))]
     if let Some(h)=&mut self.hardware{h.update_instances(q,&self.traced.summary);}
@@ -747,14 +747,14 @@ impl Transport{
     let powers:Vec<f32>=lights.iter().map(clusters::light_power).collect();
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
     self.clusters.build_3d_weighted(self.layout,self.cluster_focus,y_slices,&reach,&powers);
-    q.write(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
+    q.write_late(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
     // authorized for this presentation, not a tail from an earlier frame.
     let prior=self.bright.len();
     self.bright.clear();
     self.bright.extend_from_slice(lights);
     if prior>lights.len(){self.bright.resize(prior,Radiance::default());}
-    if !self.bright.is_empty(){q.write(&self.lights,0,bytemuck::cast_slice(&self.bright))}
+    if !self.bright.is_empty(){q.write_late(&self.lights,0,bytemuck::cast_slice(&self.bright))}
     self.bright.truncate(lights.len());
  }
  /// Take over where the boxes are now, for what particles hit between two pictures. The light
@@ -999,7 +999,7 @@ impl Transport{
     if had_rows>self.nodes.len(){self.nodes.resize(had_rows,BoxProxy::default());}
     if had_nodes!=valid_nodes||self.rigid.renewed(){written.push(valid_nodes..self.nodes.len())}
     for rows in written.into_iter().filter(|r|!r.is_empty()){
-        q.write(&self.acceleration,rows.start as u64*48,bytemuck::cast_slice(&self.nodes[rows]));
+        q.write_late(&self.acceleration,rows.start as u64*48,bytemuck::cast_slice(&self.nodes[rows]));
     }
     self.nodes.truncate(valid_nodes);
  }

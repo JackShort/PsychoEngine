@@ -201,9 +201,9 @@ impl Renderer{
             // Weather sprites wrap around each eye and sort toward it.
             let view=View{eye,clip,px:optic.px,compact:self.compact};
             r.fx.prepare(&self.queue,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects,true);
-            if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
+            if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.closing);}
             r.world.rewind(&self.queue);
-            self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
+            self.queue.write(&r.uniform,0,bytemuck::bytes_of(&f));
             let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
             let has_vm_draws=r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_draws());
             if vm_enabled && has_vm_draws && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){

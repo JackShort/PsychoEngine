@@ -5,7 +5,7 @@ use bytemuck::{Pod,Zeroable};
 use serde_json::{json,Value};
 use ::render::{gpu,lamps::Mount,rig::View,timing::Timer};
 use super::emission;
-use wgpu::{Buffer,BufferUsages as Usage,Device,Queue};
+use wgpu::{Buffer,BufferUsages as Usage,Device};
 
 const VAPOR:u32=0;
 const MOTE:u32=2;
@@ -157,7 +157,7 @@ impl Effects{
         }
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self,q:&Queue,state:&world::State,view:View,t:f32,alpha:f32,wind:f32,rain:f32,snow:f32,enabled:bool){
+    pub fn prepare(&mut self,q:&dyn render::post::Mail,state:&world::State,view:View,t:f32,alpha:f32,wind:f32,rain:f32,snow:f32,enabled:bool){
         self.data.clear();self.dropped=0;self.emitted=0;
         if enabled{
             self.ambient(state,alpha,view,t,wind,rain,snow);
@@ -168,7 +168,7 @@ impl Effects{
                 let d=view.eye.distance_squared(s.pos.truncate());
                 std::cmp::Reverse(d.to_bits())
             });
-            q.write_buffer(&self.buffer,0,bytemuck::cast_slice(&self.data))
+            q.write_late(&self.buffer,0,bytemuck::cast_slice(&self.data))
         }
     }
 }

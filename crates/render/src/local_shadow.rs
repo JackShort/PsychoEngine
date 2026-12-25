@@ -505,17 +505,17 @@ impl Atlas {
             }
             f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
-        q.write(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
+        q.write_late(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
         let faces_off = crate::lighting::clusters::WORDS + crate::decals::WORDS;
         let views_off = faces_off + crate::shadows::EXTRA_FACE_WORDS;
         f.shadow_book = [faces_off as u32, views_off as u32, self.plan.views as u32, 0];
         if self.plan.overflow_faces_used || self.had_overflow_faces {
-            q.write(cluster_words, (faces_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_faces));
+            q.write_late(cluster_words, (faces_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_faces));
             self.had_overflow_faces = self.plan.overflow_faces_used;
         }
         if self.plan.views > crate::shadows::UNIFORM_VIEWS {
             let extra_n = self.plan.views - crate::shadows::UNIFORM_VIEWS;
-            q.write(cluster_words, (views_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_views[..extra_n]));
+            q.write_late(cluster_words, (views_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_views[..extra_n]));
         }
         let mut written = vec![false; self.uniforms.len()];
         for face in self.plan.updates.iter().chain(&self.plan.compositions) {

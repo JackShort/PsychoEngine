@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::any::Any;
 use std::sync::OnceLock;
 use wgpu::{
-    self as w, BindGroup, Buffer, CommandEncoder, ComputePipeline, Device, Queue, RenderPipeline,
+    self as w, BindGroup, Buffer, CommandEncoder, ComputePipeline, Device, RenderPipeline,
     ShaderModule, TextureFormat, TextureView,
 };
 
@@ -284,7 +284,7 @@ impl ParticleSystemHandle for VfxParticleSystem {
 
     fn prepare(
         &mut self,
-        queue: &Queue,
+        queue: &dyn render::post::Mail,
         state: &world::State,
         view: View,
         t: f32,
@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_gpu() -> Option<(Device, Queue)> {
+    fn open_gpu() -> Option<(Device, w::Queue)> {
         card_turn::take();
         let instance = w::Instance::default();
         let adapter = match wait(None, instance.request_adapter(&w::RequestAdapterOptions::default())) {
@@ -782,7 +782,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     impl Rig {
-        fn new(device: &Device, queue: &Queue) -> Self {
+        fn new(device: &Device, queue: &w::Queue) -> Self {
             use w::BufferUsages as Usage;
             let texture = |label, format, layers, edge| {
                 device.create_texture(&w::TextureDescriptor {
@@ -927,7 +927,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     struct Studio {
         device: Device,
-        queue: Queue,
+        queue: w::Queue,
         pipelines: Box<dyn ParticlePipelinesHandle>,
         rig: Rig,
         frame: ::render::lighting::Frame,
@@ -1156,7 +1156,7 @@ mod tests {
 
     /// The first three channels of an HDR image, row by row, with alpha as the fourth.
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_half_floats(device: &Device, queue: &Queue, image: &gpu::Image) -> Vec<f32> {
+    fn read_half_floats(device: &Device, queue: &w::Queue, image: &gpu::Image) -> Vec<f32> {
         let row = image.width * 8;
         assert_eq!(row % 256, 0);
         let size = (row * image.height) as usize;

@@ -747,6 +747,8 @@ struct Part {
     rest: Option<Box<rest::Rest>>,
     /// What it keeps while it is not posed for every picture.
     held: Option<Box<beat::Held>>,
+    /// Whether its cloth and hair move on their own: see `drapes`.
+    draped: bool,
     /// What the traced scene was told since the actor came to rest, and the
     /// value of `Planner::traced_sent` then.
     told: Option<(u64, bool)>,
@@ -820,6 +822,12 @@ impl Shown {
     }
 }
 /// How often a piece has lately changed what a lamp sees of it.
+/// Whether cloth or hair so many pixels across moves on its own. A smaller one
+/// takes as long to simulate as any other and moves by a pixel or two. It
+/// hangs from its bones until the camera comes closer.
+fn drapes(px: f32, before: bool) -> bool {
+    px >= if before { 12. } else { 16. }
+}
 /// How far limbs, loose pieces and cloth may get in one frame, in metres. Only
 /// the pace at which small shadows of lamps follow them depends on it.
 const STRIDE: f32 = 0.1;
@@ -1079,6 +1087,7 @@ impl Root {
                 stamped: false,
                 rest: None,
                 held: None,
+                draped: false,
                 told: None,
                 stirs: vec![Stir::default(); model.pieces.len()],
             });
@@ -2475,6 +2484,15 @@ impl Planner {
                 let drawn = (part.high, part.step, part.tress);
                 let now = out.choose(&env, &who, part, model, gpu.loaded, &state, world, [bounds, seen], &current, rests, driven);
                 let (view, visible, section_mask) = (now.view, now.visible, now.section_mask);
+                let simulated = simulated && {
+                    // The cloth decides, not the pole that it hangs from.
+                    let wide = (0..current.len())
+                        .filter(|&piece_index| self.pres_sim.has_piece(crate::gpu_sim::SimPieceKey { root_index, part_index, piece_index, high_lod: part.high }))
+                        .map(|i| current[i].1.radius())
+                        .fold(0., f32::max);
+                    part.draped = self.filming || advancing || drapes(now.px * wide / bounds.radius().max(1e-6), part.draped);
+                    part.draped
+                };
                 if !advancing && !model.rig.is_empty() {
                     let blends = state.animation.as_ref().is_some_and(ready::blends);
                     root.beat.load += beat::load(&model.rig, blends);

@@ -211,7 +211,7 @@ impl Renderer {
                 self.targets.custom = graphics::Scratch::new(
                     &self.device,
                     &self.program.graph,
-                    &self.steady.uniform,
+                    &self.steady.closing,
                     &self.targets.water,
                 );
             }
@@ -696,6 +696,7 @@ impl Renderer {
                 world,
                 shadow: self.steady.shadow.clone(),
                 uniform: self.steady.uniform.clone(),
+                closing: self.steady.closing.clone(),
                 exposure: self.steady.exposure.clone(),
                 noise: self.steady.noise.clone(),
             });
@@ -718,7 +719,7 @@ impl Renderer {
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
-            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
+            let dust = Targets::dust_group(d, p, &steady, &steady.closing, &t.depth, &t.water, &t.veil);
             Ok((steady, bind, select, dust, native_plugins))
         })();
         let validation_error = validation.pop().await;

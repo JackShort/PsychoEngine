@@ -3,7 +3,15 @@
 use crate::{gpu::empty, shared::Shared};
 use serde_json::{Value, json};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
+/// Pictures in a batch while every one of them is measured, see `Timer::next`.
 const BATCH: u32 = 32;
+/// To read out the times of a picture, the card has to finish it. The next one
+/// cannot begin meanwhile, which costs about a millisecond. So only one picture
+/// in this many is measured. An odd number, because some passes run in every
+/// second, fourth or eighth picture, and a batch should see each of them.
+const EVERY: u32 = 5;
+/// Pictures in a batch of those.
+const SPARSE: u32 = 8;
 const PAIRS: u32 = 10;
 pub(crate) const PASS_NAMES: [&str; PAIRS as usize] = [
     "culling",
@@ -259,6 +267,9 @@ pub struct Timer {
     marker: w::ComputePipeline,
     range: Buffer,
     count: u32,
+    /// Pictures so far, and whether this one is measured.
+    pictures: u32,
+    measures: bool,
     frames: Vec<(u32, u32)>,
     period: f32,
     overlay: Shared<Option<(u32, f32)>>,
@@ -305,6 +316,8 @@ impl Timer {
             marker,
             range,
             count: 0,
+            pictures: 0,
+            measures: true,
             frames: vec![],
             period: q.get_timestamp_period(),
             ready: Shared::default(),
@@ -318,6 +331,16 @@ impl Timer {
             prev_begin: Shared::default(),
             prev_end: Shared::default(),
         })
+    }
+    /// Start a picture. While somebody looks at the single passes, each is
+    /// measured, otherwise one in `EVERY`.
+    pub fn next(&mut self) {
+        self.measures = self.detail.is_some() || self.pictures.is_multiple_of(EVERY);
+        self.pictures = self.pictures.wrapping_add(1);
+    }
+    /// Whether the passes of this picture should note their times.
+    pub fn measures(&self) -> bool {
+        self.measures
     }
     /// Note when a frame begins, ahead of its first pass. Passes without timestamps, such as the
     /// compute work of plugins, then count in the frame's time wherever they stand. The pass
@@ -365,7 +388,7 @@ impl Timer {
             u64::from(self.count) * STRIDE,
         );
         self.count += 1;
-        if self.count != BATCH {
+        if self.count < if self.detail.is_some() { BATCH } else { SPARSE } {
             return None;
         }
         self.count = 0;
@@ -624,7 +647,7 @@ impl Timer {
         (v.is_finite() && v > 0.).then_some((row[0] as u32, v))
     }
     /// Latest completed measurement of core pass `i` within the last resolved
-    /// 32-frame batch, even when the final frame of the batch skipped it.
+    /// batch, even when the final frame of the batch skipped it.
     pub fn recent_pass_batch(&self, i: usize) -> Option<(u32, f32)> {
         self.core_latest.borrow().get(i).copied().flatten()
     }

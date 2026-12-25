@@ -470,7 +470,7 @@ impl Overlay {
     fn draw_batch(
         &mut self,
         d: &w::Device,
-        q: &w::Queue,
+        q: &dyn crate::post::Mail,
         enc: &mut w::CommandEncoder,
         display: &w::TextureView,
         depth: &w::TextureView,
@@ -542,7 +542,7 @@ impl Overlay {
             if need_quad_upload {
                 let offset = (slot_cap - panel_count) * std::mem::size_of::<Quad>();
                 let tail = self.atlas.panels.len() - panel_count;
-                q.write_buffer(
+                q.write_late(
                     quads_buf,
                     offset as u64,
                     bytemuck::cast_slice(&self.atlas.panels[tail..]),
@@ -554,7 +554,7 @@ impl Overlay {
                 .get_or_insert_with(|| Self::ui_pipeline(d, format, true))
         };
         if need_quad_upload {
-            q.write_buffer(
+            q.write_late(
                 quads_buf,
                 0,
                 bytemuck::cast_slice(&self.atlas.quads[..quad_count]),
@@ -577,7 +577,7 @@ impl Overlay {
         ];
         let screen_bits = screen_data.map(f32::to_bits);
         if slot != 0 || self.uploaded_screen != Some(screen_bits) {
-            q.write_buffer(screen_buf, 0, bytemuck::cast_slice(&screen_data));
+            q.write_late(screen_buf, 0, bytemuck::cast_slice(&screen_data));
             if slot == 0 {
                 self.uploaded_screen = Some(screen_bits);
             }
@@ -632,7 +632,7 @@ impl Overlay {
         &mut self,
         game: &Game,
         d: &w::Device,
-        q: &w::Queue,
+        q: &dyn crate::post::Mail,
         enc: &mut w::CommandEncoder,
         display: &w::TextureView,
         depth: &w::TextureView,
@@ -677,7 +677,7 @@ impl Overlay {
         &mut self,
         game: &Game,
         d: &w::Device,
-        q: &w::Queue,
+        q: &dyn crate::post::Mail,
         enc: &mut w::CommandEncoder,
         display: &w::TextureView,
         full_depth: &w::TextureView,
@@ -1099,7 +1099,7 @@ mod stub {
             &mut self,
             _game: &Game,
             _d: &w::Device,
-            _q: &w::Queue,
+            _q: &dyn crate::post::Mail,
             _enc: &mut w::CommandEncoder,
             _display: &w::TextureView,
             _depth: &w::TextureView,
@@ -1114,7 +1114,7 @@ mod stub {
             &mut self,
             _game: &Game,
             _d: &w::Device,
-            _q: &w::Queue,
+            _q: &dyn crate::post::Mail,
             _enc: &mut w::CommandEncoder,
             _display: &w::TextureView,
             _full_depth: &w::TextureView,

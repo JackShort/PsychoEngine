@@ -500,7 +500,7 @@ impl RttSlot {
             .view;
         let veil = Targets::veil(d, 1, 1);
         let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy, &veil);
-        let dust = Targets::dust_group(d, p, r, &depth, &water, &veil);
+        let dust = Targets::dust_group(d, p, r, &r.uniform, &depth, &water, &veil);
         let blit_water = group(
             d,
             &p.rtt_blit,
@@ -592,7 +592,7 @@ impl RttSlot {
             let indirect_view = &indirect.expect("rtt indirect gbuf or fallback").view;
             self.compose_indirect =
                 Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
-            self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
+            self.dust = Targets::dust_group(d, p, r, &r.uniform, &self.depth, &self.water, &self.veil);
         }
     }
 
@@ -660,7 +660,7 @@ impl RttSlot {
             .expect("rtt indirect gbuf or fallback")
             .view;
         self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
-        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
+        self.dust = Targets::dust_group(d, p, r, &r.uniform, &self.depth, &self.water, &self.veil);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
@@ -1097,7 +1097,7 @@ impl Renderer {
                 r.world.rewind(&self.queue);
                 // Pictures on screens in the scene keep a ray per pixel.
                 f.occlusion_range.w = 0.;
-                self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
+                self.queue.write(&r.uniform, 0, bytemuck::bytes_of(&f));
             }
             if !self.native_plugins.is_empty() {
                 self.prepare_native_plugins_for_frame(

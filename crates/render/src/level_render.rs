@@ -89,6 +89,7 @@ impl Renderer {
             world,
             shadow: self.steady.shadow.clone(),
             uniform: self.steady.uniform.clone(),
+            closing: self.steady.closing.clone(),
             exposure: self.steady.exposure.clone(),
             noise: self.steady.noise.clone(),
         });
@@ -112,7 +113,7 @@ impl Renderer {
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
-        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
+        let dust = Targets::dust_group(d, p, &steady, &steady.closing, &t.depth, &t.water, &t.veil);
         Ok(PreparedLevel {
             native_plugins,
             id: project.scene.scene.clone(),

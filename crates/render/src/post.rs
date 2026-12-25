@@ -18,6 +18,12 @@ pub trait Mail: w::WasmNotSendSync {
     fn write(&self, to: &w::Buffer, at: u64, bytes: &[u8]) {
         self.queue().write_buffer(to, at, bytes);
     }
+    /// The same for what the passes that close a picture read. While the last
+    /// picture is being closed, the next can already begin with what `write`
+    /// brings, but this has to wait.
+    fn write_late(&self, to: &w::Buffer, at: u64, bytes: &[u8]) {
+        self.write(to, at, bytes);
+    }
 }
 
 impl Mail for w::Queue {
@@ -43,7 +49,9 @@ pub(crate) struct Post {
 struct Belt {
     device: w::Device,
     chunks: w::util::StagingBelt,
-    copies: Option<w::CommandEncoder>,
+    /// Of `write` and of `write_late`. The card starts a list of copies when
+    /// nobody uses any of the places in it anymore.
+    copies: [Option<w::CommandEncoder>; 2],
 }
 
 impl Deref for Post {
@@ -64,7 +72,7 @@ impl Post {
             belt: std::sync::Mutex::new(Belt {
                 device: _device.clone(),
                 chunks: w::util::StagingBelt::new(_device.clone(), Self::CHUNK),
-                copies: None,
+                copies: [None, None],
             }),
             queue,
         }
@@ -78,12 +86,13 @@ impl Post {
         {
             let first = {
                 let belt = &mut *self.belt.lock().unwrap();
-                belt.copies.take().map(|copies| {
-                    belt.chunks.finish_and_recall_on_submit(&copies);
-                    copies.finish()
-                })
+                let copies = belt.copies.each_mut().map(Option::take);
+                if let Some(any) = copies.iter().flatten().next() {
+                    belt.chunks.finish_and_recall_on_submit(any);
+                }
+                copies.map(|list| list.map(w::CommandEncoder::finish))
             };
-            self.queue.submit(first.into_iter().chain(lists))
+            self.queue.submit(first.into_iter().flatten().chain(lists))
         }
     }
 }
@@ -94,11 +103,22 @@ impl Mail for Post {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn write(&self, to: &w::Buffer, at: u64, bytes: &[u8]) {
+        self.belt.lock().unwrap().write(0, to, at, bytes);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_late(&self, to: &w::Buffer, at: u64, bytes: &[u8]) {
+        self.belt.lock().unwrap().write(1, to, at, bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Belt {
+    fn write(&mut self, list: usize, to: &w::Buffer, at: u64, bytes: &[u8]) {
         let Some(size) = std::num::NonZeroU64::new(bytes.len() as u64) else { return };
-        let belt = &mut *self.belt.lock().unwrap();
-        let copies = belt.copies.get_or_insert_with(|| {
-            belt.device.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("picture, contents") })
+        let copies = self.copies[list].get_or_insert_with(|| {
+            let label = ["picture, contents", "picture, contents that the last one closes with"][list];
+            self.device.create_command_encoder(&w::CommandEncoderDescriptor { label: Some(label) })
         });
-        belt.chunks.write_buffer(copies, to, at, size).copy_from_slice(bytes);
+        self.chunks.write_buffer(copies, to, at, size).copy_from_slice(bytes);
     }
 }

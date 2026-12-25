@@ -1,6 +1,7 @@
 use art::{*,scene::{Manifest,BoxProxy,Radiance}};
 use wgpu::{self as w,BindGroup,Buffer,Device,Queue,RenderPipeline,ComputePipeline,TextureFormat};
 use std::sync::{Arc,Mutex};
+use crate::post::Mail;
 use super::{Game,JsResult,err,gpu::*,rig::{Sight,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
 use wasm_bindgen::prelude::*;
 use serde::Deserialize;
@@ -353,7 +354,10 @@ struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,exposure:Buffer,
-    fx:crate::particles::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
+    fx:crate::particles::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,
+    /// What `uniform` holds, for the passes that close a picture: see `Renderer::close`.
+    closing:Buffer,
+    noise:w::TextureView,transport:Transport,world:Resources,
 }
 struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
@@ -721,7 +725,7 @@ impl Targets{
  /// resources. Resizing replaces the former, a level change the latter.
  #[allow(clippy::too_many_arguments)]
  pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image,clouds:&crate::clouds::CloudTargets)->[BindGroup;2]{
-    let u=&r.uniform;
+    let u=&r.closing;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
@@ -730,9 +734,9 @@ impl Targets{
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
- pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image,veil:&Image)->Option<ParticleGroups>{
+ pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,uniform:&Buffer,depth:&Image,water:&Image,veil:&Image)->Option<ParticleGroups>{
     let ctx=crate::particles::DustBindCtx{
-        uniform:&r.uniform,
+        uniform,
         noise:&r.noise,
         tile_sampler:&p.tile,
         sky_refl:r.dome.reflection_view(r.clouds.sky_coupled()),
@@ -883,14 +887,14 @@ impl Targets{
     ));
  }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
-    self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
+    self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.closing,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
     let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
     self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
-    self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace,&self.ssgi);
-    self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
+    self.ssgi_pass=Self::ssgi_groups(d,p,&r.closing,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace,&self.ssgi);
+    self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.closing),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r,&r.uniform));}
-    self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
+    self.dust=Self::dust_group(d,p,r,&r.closing,&self.depth,&self.water,&self.veil);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
     self.custom_generation=p.custom.generation();
@@ -985,7 +989,7 @@ impl Targets{
         self.veil=Self::veil(d,self.color.width,self.color.height);
         let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
         self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
-        self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
+        self.dust=Self::dust_group(d,p,r,&r.closing,&self.depth,&self.water,&self.veil);
     }
  }
  fn ensure_glass(&mut self,d:&Device,p:&Programs){
@@ -1076,7 +1080,7 @@ impl Targets{
     let ssgi_trace=Image::storage(d,"ssgi trace",sw,sh,HDR);
     let ssgi=Image::storage(d,"ssgi",sw,sh,HDR);
     let water=Image::new(d,"water and particles",w,h,HDR);
-    let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
+    let custom=graphics::Scratch::new(d,&p.graph,&r.closing,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
     let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
     let w1=w0.div_ceil(2).max(1);let h1=h0.div_ceil(2).max(1);
@@ -1096,6 +1100,7 @@ impl Targets{
     let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
+    let u=&r.closing;
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(2,&motion.view),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
     let indirect_view=&signals.indirect.as_ref().or(indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
@@ -1105,7 +1110,7 @@ impl Targets{
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
     let veil=Self::veil(d,1,1);
     let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi,&veil);
-    let dust=Self::dust_group(d,p,r,&depth,&water,&veil);
+    let dust=Self::dust_group(d,p,r,&r.closing,&depth,&water,&veil);
     let spatial=group(d,&p.spatial,&[buf(0,u),tex(1,&custom.result(&water).view),sample(4,&p.sampler)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view),buf(15,&r.exposure)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
@@ -1794,7 +1799,8 @@ impl Plan{
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier,max_dim);
       let shadow_size=render_budgets.sun_shadow;
-      let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
+      let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,std::mem::size_of::<Frame>());
+      let closing=empty(&device,"view of the closing passes",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
       let noise=grain_map(&device,&queue);
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
@@ -1806,7 +1812,7 @@ impl Plan{
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
       let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world});
+      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,closing,materials,custom_materials,shadow,transport,noise,world});
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
@@ -2417,7 +2423,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
       r.local.plan.detail=r.world.visuals.as_mut().map(|v|v.turn_cut(look)).unwrap_or_default();
-      let frustum_plan=r.distant.frustums(quality.cascades,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
+      let alone=lenses.len()==1&&due_rtt.is_empty()&&!skip_maps;
+      let from=alone.then(||crate::cascades::Eye::new(proj,self.config.height as f32,eye.distance(center)));
+      let frustum_plan=r.distant.frustums(quality.cascades,from,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       frustum_plan.bind(&mut f,shadows);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
@@ -2527,11 +2535,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           }
       }
       if f.uses_lens(){
-          self.targets.ensure_lens(&self.device,&self.program,&r.uniform,&r.exposure);
-          for sub in &mut self.subs{sub.ensure_lens(&self.device,&self.program,&r.uniform);}
+          self.targets.ensure_lens(&self.device,&self.program,&r.closing,&r.exposure);
+          for sub in &mut self.subs{sub.ensure_lens(&self.device,&self.program,&r.closing);}
       }
       if !offline&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne(){
-          self.targets.ensure_particles(&self.device,&self.program,&self.steady.uniform);
+          self.targets.ensure_particles(&self.device,&self.program,&self.steady.closing);
       }
       if !due_rtt.is_empty(){
           self.prepare_rtt_slots(&due_rtt,refractive,rtt_custom_gbuf);
@@ -2549,12 +2557,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let decal_catalog=&r.world.manifest.visuals;
       if r.decals.update_with_attachments(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|preview.lookup(posed,id,decal_alpha),|id,bone|decal_vis.and_then(|v|v.decal_attachment(decal_catalog,id,bone)),|id|r.materials.slot(id)){
           for (at,words) in r.decals.sections(){
-              self.queue.write_buffer(&r.transport.cluster_words,(at*4)as u64,bytemuck::cast_slice(words));
+              self.queue.write_late(&r.transport.cluster_words,(at*4)as u64,bytemuck::cast_slice(words));
           }
       }
       // Each material's relief map follows the decal rows.
       if let Some((offset,links))=r.decals.links(&r.materials.links[..]){
-          self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
+          self.queue.write_late(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
       let new_light=self.light_frame==0||camera.clear_gi||camera.gi!=last.settings[3]||crate::lighting::jumped(&f,&last);
@@ -2630,7 +2638,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       f.rtt=[0,self.rtt_populated_mask(),0,0];
       let r=&mut self.steady;
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
-      self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
+      self.queue.write(&r.uniform,0,bytemuck::bytes_of(&f));
       *self.frame=f;
       self.bend_keys=bend_keys;
       let kept=self.film_history_draw(game,camera.film_history)?;
@@ -2668,7 +2676,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let i=(self.frames%2)as usize;
       let mut commands=self.reel.begin(&self.device);
       let mut journal=Journal::default();
-      if let Some(clock)=self.clock.as_ref().filter(|_|camera.debug==0){clock.begin(&mut commands);}
+      if let Some(clock)=&mut self.clock{clock.next()}
+      if let Some(clock)=self.clock.as_ref().filter(|c|c.measures()&&camera.debug==0){clock.begin(&mut commands);}
       let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
       self.reel.turn(&self.device,&mut commands);
       if !due_rtt.is_empty(){
@@ -2682,7 +2691,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          let r=&mut self.steady;
          r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects,run.is_none());
          r.world.rewind(&self.queue);
-         self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
+         self.queue.write(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
          if !self.native_plugins.is_empty(){
              self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,false,offline,&kept);
          }
@@ -2727,7 +2736,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(layer)=&mut self.overlay{layer.camera=interface_clip.to_cols_array();layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];}
       if !offline&&self.overlay.as_ref().is_some_and(|l|!l.apart)&&let Some(destination)=&display{
          journal.add(Pass::Overlay);
-         let ts=self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10));
+         let ts=self.clock.as_ref().filter(|c|c.measures()&&camera.debug==0).map(|c|c.render(10));
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
          let mut layer=self.overlay.take().unwrap();
@@ -2751,7 +2760,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          self.overlay=Some(layer);
          outcome?;
       }
-      let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
+      let sample=if camera.debug==0{self.clock.as_mut().filter(|c|c.measures()).and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
       let lists=self.reel.end(commands);
       let submission=self.presentation.submit(||self.queue.submit(lists));
       #[cfg(not(target_arch="wasm32"))]
@@ -3581,7 +3590,7 @@ impl Renderer{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-    let timer=self.clock.as_ref().filter(|_|self.frame.settings[2]==0);
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
     let mut encoded=0u32;
     let render=|idx|timer.map(|clock|clock.render(idx));
     let compute=|idx|timer.map(|clock|clock.compute(idx));
@@ -3733,7 +3742,7 @@ impl Renderer{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-    let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&k==0&&self.frame.settings[2]==0);
     let mut encoded=0u32;
     // One view a frame reports cluster demand, in turn, so the three-deep
     // readback ring serves every view's streaming requests.
@@ -3928,6 +3937,7 @@ impl Renderer{
         let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
         r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
         r.fx.record_order(&self.device,e,&p.particles,&r.uniform);
+        self.close(e);
         if self.film.is_none(){
             // The filter samples what the trace stored. Separate passes keep
             // that order explicit and give each its own timer pair.
@@ -4024,9 +4034,16 @@ impl Renderer{
         self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
     }else{
         self.record_viewmodel(e,i,&v.color.view,ids);
+        self.close(e);
         if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
     }
     encoded
+  }
+  /// From here on a picture only works on its own pixels. The next one may
+  /// already write what the passes before this read, and with that begin.
+  fn close(&self,e:&mut w::CommandEncoder){
+    let r=&self.steady;
+    e.copy_buffer_to_buffer(&r.uniform,0,&r.closing,0,r.uniform.size());
   }
   /// Dedicated first-person viewmodel pass rendered into `target` (`v.water` in normal
   /// frames, `v.color` in debug views) with an isolated Reverse-Z depth buffer so held

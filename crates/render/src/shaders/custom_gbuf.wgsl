@@ -366,6 +366,19 @@ fn metal_and_glow(y:f32)->u32{
     return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
 }
 
+// What every vertex of a model has alike.
+fn visual_alike(o:ptr<function,Varying>,inst:u32){
+    let instance=model_instances[inst];
+    (*o).slab=slab_for(instance.refs.w);
+    (*o).custom_mat=instance.custom_mat;
+    (*o).dye=instance.glow;
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    (*o).props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+}
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
@@ -395,21 +408,13 @@ fn metal_and_glow(y:f32)->u32{
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    o.slab=slab;
     o.blend_v=v.color.r;
-    o.custom_mat=instance.custom_mat;
+    visual_alike(&o,inst);
     o.local_p=shape.point;
     o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-    o.dye=instance.glow;
-    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    let primary_slot=instance_primary_slot(instance);
-    let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
-    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
     if !PLAIN&&instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));

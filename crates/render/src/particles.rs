@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::any::Any;
 use std::sync::{Arc, OnceLock, RwLock};
 use wgpu::{
-    self as w, BindGroup, Buffer, CommandEncoder, Device, Queue, RenderPipeline, Sampler,
+    self as w, BindGroup, Buffer, CommandEncoder, Device, RenderPipeline, Sampler,
     TextureView,
 };
 
@@ -125,7 +125,7 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
-        queue: &Queue,
+        queue: &dyn crate::post::Mail,
         state: &world::State,
         view: View,
         t: f32,
@@ -343,7 +343,7 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
-        q: &Queue,
+        q: &dyn crate::post::Mail,
         state: &world::State,
         view: View,
         t: f32,

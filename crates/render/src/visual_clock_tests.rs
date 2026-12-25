@@ -181,3 +181,10 @@ fn packed_clips_draw_what_their_keys_draw() {
         }
     }
 }
+
+#[test]
+fn cloth_hangs_still_on_what_is_a_few_pixels_across() {
+    assert!(drapes(16., false) && !drapes(15., false));
+    // On the edge it does not switch back and forth.
+    assert!(drapes(13., true) && !drapes(11., true));
+}

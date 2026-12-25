@@ -335,7 +335,7 @@ impl Renderer {
                     r.transport.follow_boxes(&self.queue, &mut f, center, terrain, water_y, moving, &camera.boxes, planes);
                 }
             }
-            self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
+            self.queue.write(&r.uniform, 0, bytemuck::bytes_of(&f));
             let mut commands = self.device.create_command_encoder(&Default::default());
             let water = Self::resolve_water_records(&self.native_plugins, &self.water_records_fallback);
             r.fx.record_stateful(&self.device, &mut commands, &self.program.particles, &r.uniform,

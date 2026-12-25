@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
+use wgpu::{self as w, Buffer, BufferUsages as Usage, Device};
 use world::particles::{BirthRun, RateLog, Scale, Window};
 
 fn encode_recorded(v: Option<bool>) -> u8 {
@@ -231,14 +231,14 @@ impl Sheets {
         self.runs.push([first, count, self.count, 0]);
         self.count += count;
     }
-    fn write(&self, q: &Queue) {
+    fn write(&self, q: &dyn render::post::Mail) {
         if self.rows.is_empty() {
             return;
         }
         let head = [self.first, self.count, self.runs.len() as u32, 0];
-        q.write_buffer(&self.table, 0, bytemuck::bytes_of(&head));
-        q.write_buffer(&self.table, 16, bytemuck::cast_slice(&self.rows));
-        q.write_buffer(&self.runs_buf, 0, bytemuck::cast_slice(&self.runs));
+        q.write_late(&self.table, 0, bytemuck::bytes_of(&head));
+        q.write_late(&self.table, 16, bytemuck::cast_slice(&self.rows));
+        q.write_late(&self.runs_buf, 0, bytemuck::cast_slice(&self.runs));
     }
     fn bytes(&self) -> u64 {
         [&self.table, &self.runs_buf, &self.ranks, &self.steps].iter().map(|b| b.size()).sum()
@@ -1178,7 +1178,7 @@ impl Simulation {
     }
     pub fn prepare(
         &mut self,
-        q: &Queue,
+        q: &dyn render::post::Mail,
         state: &world::State,
         seconds: f32,
         alpha: f32,
@@ -1190,7 +1190,7 @@ impl Simulation {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_with_depth_flag(
         &mut self,
-        q: &Queue,
+        q: &dyn render::post::Mail,
         state: &world::State,
         seconds: f32,
         alpha: f32,
@@ -1370,9 +1370,9 @@ impl Simulation {
             self.analytic_count += w.active;
         }
         if self.analytic_count > 0 {
-            q.write_buffer(&self.blocks, 0, bytemuck::cast_slice(&self.packed));
+            q.write_late(&self.blocks, 0, bytemuck::cast_slice(&self.packed));
             if !self.packed_trails.is_empty() {
-                q.write_buffer(&self.trails, 0, bytemuck::cast_slice(&self.packed_trails));
+                q.write_late(&self.trails, 0, bytemuck::cast_slice(&self.packed_trails));
             }
         }
 
@@ -1547,7 +1547,7 @@ impl Simulation {
                 }));
                 for run in self.born.chunk_by(|a, b| a.meta[3] + 1 == b.meta[3]) {
                     let slot = u64::from(s.first_primary + run[0].meta[3]);
-                    q.write_buffer(
+                    q.write_late(
                         &self.state_ping[self.ping.load(Ordering::Relaxed)],
                         slot * std::mem::size_of::<ParticleStateGpu>() as u64,
                         bytemuck::cast_slice(run),
@@ -1697,12 +1697,12 @@ impl Simulation {
                 ],
                 shift: shift.extend(0.).to_array(),
             };
-            q.write_buffer(
+            q.write_late(
                 &self.sim_emitters_buf,
                 0,
                 bytemuck::cast_slice(&self.packed_stateful),
             );
-            q.write_buffer(&self.sim_params_buf, 0, bytemuck::bytes_of(&params));
+            q.write_late(&self.sim_params_buf, 0, bytemuck::bytes_of(&params));
             if enabled {
                 self.stateful_count = self.stateful_sprite_capacity;
             }
@@ -1979,7 +1979,7 @@ mod tests {
         }
     }
 
-    fn gpu() -> Option<(Device, Queue)> {
+    fn gpu() -> Option<(Device, w::Queue)> {
         card_turn::take();
         let instance = w::Instance::default();
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
@@ -1995,7 +1995,7 @@ mod tests {
         Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
     }
 
-    fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
+    fn read_buf<T: Pod>(d: &Device, q: &w::Queue, src: &Buffer, count: usize) -> Vec<T> {
         let bytes = (count * std::mem::size_of::<T>()) as u64;
         let staging = gpu::empty(
             d,

@@ -60,25 +60,19 @@ fn note_shares(a:vec2f,b:vec2f,c:vec2f)->vec3f{
     let sum=s.x+s.y+s.z;
     return select(s/sum,vec3f(1./3.),sum==0.);
 }
-fn note_mix2(s:vec3f,a:vec2f,b:vec2f,c:vec2f)->vec2f{return a+(b-a)*s.y+(c-a)*s.z;}
-fn note_mix3(s:vec3f,a:vec3f,b:vec3f,c:vec3f)->vec3f{return a+(b-a)*s.y+(c-a)*s.z;}
-fn note_mix4(s:vec3f,a:vec4f,b:vec4f,c:vec4f)->vec4f{return a+(b-a)*s.y+(c-a)*s.z;}
-// What the rasterizer hands the fragment stage for these shares.
-fn note_varying(s:vec3f,pos:vec4f,a:Varying,b:Varying,c:Varying)->Varying{
-    var v=a;
-    v.pos=pos;
-    v.p=note_mix3(s,a.p,b.p,c.p);
-    v.n=note_mix3(s,a.n,b.n,c.n);
-    v.albedo=note_mix4(s,a.albedo,b.albedo,c.albedo);
-    v.uv=note_mix2(s,a.uv,b.uv,c.uv);
-    v.old=note_mix4(s,a.old,b.old,c.old);
-    v.vertex_mask=a.vertex_mask+(b.vertex_mask-a.vertex_mask)*s.y+(c.vertex_mask-a.vertex_mask)*s.z;
-    v.flow=note_mix3(s,a.flow,b.flow,c.flow);
-    v.tangent=note_mix4(s,a.tangent,b.tangent,c.tangent);
-    v.blend_v=a.blend_v+(b.blend_v-a.blend_v)*s.y+(c.blend_v-a.blend_v)*s.z;
-    v.local_p=note_mix3(s,a.local_p,b.local_p,c.local_p);
-    v.local_n=note_mix3(s,a.local_n,b.local_n,c.local_n);
-    return v;
+// Adds one corner to what the rasterizer would hand the fragment stage.
+fn note_add(v:ptr<function,Varying>,a:Varying,share:f32){
+    (*v).p+=a.p*share;
+    (*v).n+=a.n*share;
+    (*v).albedo+=a.albedo*share;
+    (*v).uv+=a.uv*share;
+    (*v).old+=a.old*share;
+    (*v).vertex_mask+=a.vertex_mask*share;
+    (*v).flow+=a.flow*share;
+    (*v).tangent+=a.tangent*share;
+    (*v).blend_v+=a.blend_v*share;
+    (*v).local_p+=a.local_p*share;
+    (*v).local_n+=a.local_n*share;
 }
 
 struct NotedOut{
@@ -93,20 +87,29 @@ struct NotedOut{
     // show nothing at all.
     let object=max(note.x&NOTE_OBJECT,1u)-1u;
     let k=note_corners(object,note.y);
-    let a=visual(object,k.x);let b=visual(object,k.y);let c=visual(object,k.z);
+    // Where the corners are comes first and alone. What they carry follows one
+    // corner at a time: three at once would not fit the registers.
+    let qa=visual_depth(object,k.x).pos;
+    let qb=visual_depth(object,k.y).pos;
+    let qc=visual_depth(object,k.z).pos;
     let ndc=vec2f(at.x/f.screen.x*2.-1.,1.-at.y/f.screen.y*2.);
-    let qa=a.pos.xy-ndc*a.pos.w;let qb=b.pos.xy-ndc*b.pos.w;let qc=c.pos.xy-ndc*c.pos.w;
+    let a=qa.xy-ndc*qa.w;let b=qb.xy-ndc*qb.w;let c=qc.xy-ndc*qc.w;
     // The other pixels of the block of two by two, on the plane of this triangle.
     note_side=vec2f(1.)-2.*vec2f(px&vec2i(1));
     let hx=vec2f(note_side.x*2./f.screen.x,0.);let hy=vec2f(0.,-note_side.y*2./f.screen.y);
-    let s=note_shares(qa,qb,qc);
-    let sx=note_shares(qa-hx*a.pos.w,qb-hx*b.pos.w,qc-hx*c.pos.w);
-    let sy=note_shares(qa-hy*a.pos.w,qb-hy*b.pos.w,qc-hy*c.pos.w);
-    let w=vec3f(a.pos.w,b.pos.w,c.pos.w);
-    let pos=vec4f(at.xy,textureLoad(noted_depth,px,0),1./dot(s,w));
-    let v=note_varying(s,pos,a,b,c);
-    let vx=note_varying(sx,pos,a,b,c);
-    let vy=note_varying(sy,pos,a,b,c);
+    let s=note_shares(a,b,c);
+    let sx=note_shares(a-hx*qa.w,b-hx*qb.w,c-hx*qc.w);
+    let sy=note_shares(a-hy*qa.w,b-hy*qb.w,c-hy*qc.w);
+    var v:Varying;
+    visual_alike(&v,object);
+    v.pos=vec4f(at.xy,textureLoad(noted_depth,px,0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
+    var vx=v;var vy=v;
+    for(var i=0u;i<3u;i++){
+        let corner=visual(object,k[i]);
+        note_add(&v,corner,s[i]);
+        note_add(&vx,corner,sx[i]);
+        note_add(&vy,corner,sy[i]);
+    }
     let by=Slopes((vx.p-v.p)*note_side.x,(vy.p-v.p)*note_side.y,(vx.uv-v.uv)*note_side.x,(vy.uv-v.uv)*note_side.y,
         (vx.local_p-v.local_p)*note_side.x,(vy.local_p-v.local_p)*note_side.y);
     // The material runs for both neighbours up to where it speaks, which
