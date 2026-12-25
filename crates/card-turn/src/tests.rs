@@ -148,7 +148,10 @@ fn every_file_that_opens_the_card_takes_a_turn() {
                 walk(&path, found);
             } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("card-turn/src/tests.rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let opens = [".request_adapter(", ".enumerate_adapters(", "fn player_bin("].iter().any(|call| text.contains(call));
+                let mut opens = [".request_adapter(", ".enumerate_adapters(", "fn player_bin("].iter().any(|call| text.contains(call));
+                // A test that asks for the installed player means to start it.
+                let of_tests = path.components().rev().take(2).any(|part| part.as_os_str().to_string_lossy().contains("test"));
+                opens |= of_tests && text.contains("desktop::local(");
                 if opens && !text.contains("card_turn::take") {
                     found.push(path.file_name().unwrap().to_string_lossy().into_owned());
                 }
