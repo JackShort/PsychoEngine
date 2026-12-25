@@ -119,6 +119,9 @@ pub(super) struct Draft {
     /// Indices into the source vertices and the error of each level of the
     /// whole group, finest first.
     pub apex: Vec<(Vec<u32>, f32)>,
+    /// How many indices at the front of each are of triangles whose back never
+    /// shows.
+    pub closed: Vec<u32>,
 }
 
 /// Pieces of a mesh that share no position with one another, such as the
@@ -1083,8 +1086,18 @@ pub(super) fn build_on<V: Vertex>(
     let source = faces.iter().flat_map(|f| f.v).collect::<Vec<_>>();
     let mut front = Vec::with_capacity(roots);
     builder.partition(&mut faces, roots, &mut front);
-    let apex = builder.apex(&source, coarse, threads);
+    let mut apex = builder.apex(&source, coarse, threads);
     drop(source);
+    // What bends may show anything. Parts that a joint each carries hold still.
+    let hides = !cutout && (!skinned || solid);
+    let closed = apex
+        .iter_mut()
+        .map(|(ids, error)| {
+            let (out, closed) = outer::arrange(vertices, ids, *error, hides);
+            *ids = out;
+            closed
+        })
+        .collect();
     let mut q: VecDeque<_> = front.into();
     let mut group = Group {
         slot,
@@ -1114,6 +1127,7 @@ pub(super) fn build_on<V: Vertex>(
         group,
         indices: encoded,
         apex,
+        closed,
     })
 }
 

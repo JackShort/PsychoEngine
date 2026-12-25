@@ -77,8 +77,9 @@ struct SwQueue {
 @group(0) @binding(19) var<storage,read> tasks:array<vec4u>;
 
 // Counters before the request keys. The Rust side reads the same layout.
-// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
-const FIELDS:u32=24u;
+// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters, 24 indices
+// that clumps in sight want, 25 those they drew.
+const FIELDS:u32=26u;
 // Grant modes. The distance bucket sits in bits 8 to 12, the apex level
 // in bits 13 to 15. What the placement should draw once it is there sits in
 // bits 16 to 19: 0 for the cut, else one more than the level.
@@ -90,6 +91,7 @@ const PAGED:u32=16u; // the level's triangles are those of a page
 const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
 const AHEAD:u32=64u; // so much was clear before the walk, see foresee
 const KEPT:u32=128u; // the level stands unpacked and takes no room
+const CLUMPED:u32=0x100000u; // only the clumps in sight are drawn, see clumps.wgsl
 const UNSURE:u32=0x200000u; // so far, for the cut lacks pages and may turn out smaller
 // A page asked for with this comes only while there is free room for it.
 const SPARE:u32=1u;
@@ -104,6 +106,8 @@ const PLACE_CASTER:u32=16u;
 // Such a caster, in reach of shadow maps that keep their depth this frame. It
 // counts to the demand and keeps its pages, and takes no room.
 const PLACE_IDLE:u32=32u;
+// The levels of this one may be drawn by clumps.
+const PLACE_CLUMPS:u32=64u;
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -389,13 +393,15 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
 // Test against the minimum (farthest) Reverse-Z depth of ALL 8x8 tiles touched
 // by the current frame's prepass, including the candidate itself. Strict
 // comparison and an expanded footprint prevent culling an object by itself.
-fn obscured(box:Box)->bool{
+fn obscured(box:Box)->bool{return hidden(box,f.clip);}
+// The same for the view that the depth was drawn from.
+fn hidden(box:Box,clip:mat4x4f)->bool{
   var low=vec2f(1.);
   var high=vec2f(0.);
   var front=0.;
   for(var corner=0u;corner<8u;corner++){
     let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
-    let p=f.clip*vec4f(box.mid+dir*box.extent,1.);
+    let p=clip*vec4f(box.mid+dir*box.extent,1.);
     if p.w<=camera_near(){return false;}
     let uv=uv_for(p);
     low=min(low,uv);high=max(high,uv);
@@ -665,7 +671,8 @@ fn rank(draw:u32,lane:u32,again:bool){
         mode|=select(0u,PAGED,page!=0u);
         sw_size=0u;
         let own=low.range.w+u32(show);
-        mark(own);
+        // One drawn by clumps needs no whole copy.
+        if (place.control.y&PLACE_CLUMPS)==0u{mark(own);}
         if pages[own].y!=0u{
           source=pages[own].x;
           mode=(mode&~PAGED)|KEPT;

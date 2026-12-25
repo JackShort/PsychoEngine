@@ -22,7 +22,7 @@ fn group_from(count: u32, error: f32) -> Group {
     let whole = Node { min: [-1.; 3], max: [1.; 3], ..Default::default() };
     let root = Node { geometry: [ROOT, 0, count], children: [1, 4], error, ..whole };
     let leaves = (0..4).map(|i| Node { geometry: [LEAVES, i * 150, 150], ..whole });
-    let apex = vec![Apex { page: FINE, first: 0, count: 240, error: 0.02 }, Apex { page: 0, first: 6, count: 30, error: 0.4 }];
+    let apex = vec![Apex { page: FINE, first: 0, count: 240, error: 0.02, closed: 0 }, Apex { page: 0, first: 6, count: 30, error: 0.4, closed: 0 }];
     Group { nodes: std::iter::once(root).chain(leaves).collect(), roots: 1, pixels: 1., apex, ..Default::default() }
 }
 /// A page's words at `at`: the vertex group of each run of triangles, last
@@ -314,7 +314,7 @@ fn a_level_stands_unpacked_while_its_page_stays() {
 #[test]
 fn what_nobody_draws_makes_room() {
     let Some((d, q)) = gpu() else { return };
-    let level = |count, k: u32| Apex { page: 0, first: k * 100, count, error: 0.1 * (k + 1) as f32 };
+    let level = |count, k: u32| Apex { page: 0, first: k * 100, count, error: 0.1 * (k + 1) as f32, closed: 0 };
     let groups = [Group { apex: vec![level(90, 0), level(60, 1), level(30, 2)], ..group() }];
     let module = shader(&d, "levels", include_str!("shaders/refinement.wgsl"), false);
     let mut k = super::kept::Kept::new(&d, &module, &groups, &BTreeSet::from([0]), PAGES, 128);

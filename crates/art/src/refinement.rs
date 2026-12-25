@@ -11,6 +11,8 @@ pub(crate) mod tests;
 #[cfg(feature = "cook")]
 mod builder;
 #[cfg(feature = "cook")]
+mod outer;
+#[cfg(feature = "cook")]
 mod drafts;
 #[cfg(feature = "cook")]
 mod pages;
@@ -281,6 +283,15 @@ impl Bone {
 fn foundation(page: &u32) -> bool {
     *page == 0
 }
+/// Triangles of a whole level that lie together at most: they belong to one part
+/// and face about the same way.
+pub const CLUMP: usize = 128;
+/// The way a triangle faces most: its axis, and whether against it.
+pub fn facing([a, b, c]: [Vec3; 3]) -> u32 {
+    let n = (b - a).cross(c - a);
+    let k = if n.x.abs() >= n.y.abs().max(n.z.abs()) { 0 } else if n.y.abs() >= n.z.abs() { 1 } else { 2 };
+    k as u32 * 2 + u32::from(n[k] < 0.)
+}
 /// One level of a whole group, drawn instead of its cut.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +304,9 @@ pub struct Apex {
     pub count: u32,
     /// Object-space error against the source.
     pub error: f32,
+    /// How many indices at the front are of triangles whose back never shows.
+    #[serde(default, skip_serializing_if = "crate::refinement::foundation")]
+    pub closed: u32,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -508,6 +522,8 @@ impl Group {
             if !place
                 || apex.count == 0
                 || apex.count % 3 != 0
+                || apex.closed > apex.count
+                || apex.closed % 3 != 0
                 || u64::from(apex.count) >= fine
                 || !apex.error.is_finite()
                 || apex.error < error

@@ -370,8 +370,8 @@ struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
-    /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;3]>,
+    /// For the notes, the pass over the screen that reads them, and late notes.
+    noted:Option<[BindGroup;4]>,
     layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
@@ -384,8 +384,8 @@ struct CustomVisualBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
-    /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;3]>,
+    /// For the notes, the pass over the screen that reads them, and late notes.
+    noted:Option<[BindGroup;4]>,
     layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
@@ -572,7 +572,7 @@ impl SteadyBindings{
                 coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(u,pipe,i==0,bu.mask_uses_orm,cov_params))),
                 gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
                 #[cfg(not(target_arch="wasm32"))]
-                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note,bu.vertex_uses_params),make_custom_gbuf(u,&n.fill[0],fwd_params),make_custom_gbuf(u,&n.fill[1],fwd_params)]),
+                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note[0],bu.vertex_uses_params),make_custom_gbuf(u,&n.fill[0],fwd_params),make_custom_gbuf(u,&n.fill[1],fwd_params),make_shadow_opaque(u,&n.note[1],bu.vertex_uses_params)]),
                 #[cfg(target_arch="wasm32")]
                 noted:None,
                 layer:mp.layer().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
@@ -3127,7 +3127,7 @@ impl Renderer{
       if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,&self.queue,self.noting);}
   }
   /// What draws a range with notes in this frame, or None if it draws the ordinary way.
-  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&[RenderPipeline;2],&[BindGroup;3])>{
+  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&[RenderPipeline;2],&[RenderPipeline;2],&[BindGroup;4])>{
       #[cfg(not(target_arch="wasm32"))]
       if self.noting&&crate::visual::Visuals::may_note(range){
           let programs=self.program.custom.get(range.master)?.programs.noted()?;
@@ -3265,24 +3265,26 @@ impl Renderer{
   }
   /// Draw what draws once into the depth, with a note per pixel. It comes after
   /// everything else in the depth, so that no note is left where that is in front.
-  fn record_notes(&self,e:&mut w::CommandEncoder,share:Share){
+  /// `share` says which whole pieces. `late` is for what the first depth of the frame
+  /// shows to be in sight after all, `clumps` whether some of that is of cuts.
+  fn record_notes(&self,e:&mut w::CommandEncoder,share:Option<Share>,late:bool,clumps:bool){
       #[cfg(not(target_arch="wasm32"))]
       {
           let v=&*self.targets;
           let (Some(notes),Some(models))=(&v.notes,self.steady.world.visuals.as_ref())else{return};
-          let late=share==Share::Late;
           let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
               label:Some(if late{"late geometry with notes"}else{"geometry with notes"}),timestamp_writes:None,
               color_attachments:&[attach(&notes.notes,late)],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
           for range in models.custom_gbuf_ranges(){
               let Some((note,_,groups))=self.noted(range)else{continue};
-              pass.set_pipeline(note);pass.set_bind_group(0,&groups[0],&[]);
-              models.draw_custom_direct(&mut pass,range,share);
+              pass.set_pipeline(&note[usize::from(late)]);pass.set_bind_group(0,&groups[if late{3}else{0}],&[]);
+              if let Some(share)=share{models.draw_custom_direct(&mut pass,range,share);}
               if !late{models.draw_custom_cuts(&mut pass,range);}
+              else if clumps{models.draw_custom_cuts_late(&mut pass,range);}
           }
       }
       #[cfg(target_arch="wasm32")]
-      let _=(e,share);
+      let _=(e,share,late,clumps);
   }
   /// Work out the surface of every pixel that has a note. Returns whether it cleared the targets.
   fn record_noted_surfaces(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets)->bool{
@@ -3834,6 +3836,9 @@ impl Renderer{
     let noting=self.noting&&has_custom_gbuf&&v.notes.is_some();
     #[cfg(target_arch="wasm32")]
     let noting=false;
+    // Only what is drawn with notes can come in two draws.
+    let clumped=noting&&depth_cut&&geo.visuals.as_ref().is_some_and(|m|m.custom_gbuf_ranges().iter().all(|r|!r.cuts||!crate::visual::Visuals::may_note(r)||self.noted(r).is_some()));
+    if let Some(c)=geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()){c.by_clumps(clumped);}
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
     for (cut,source,_) in geo.cuts_with_joints(){
@@ -3868,7 +3873,7 @@ impl Renderer{
             color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false,first,noting);
         drop(pass);
-        if noting{self.record_notes(e,first);}
+        if noting{self.record_notes(e,Some(first),false,false);}
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
@@ -3902,9 +3907,8 @@ impl Renderer{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
                 color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
             self.record_model_coverage(&mut pass,Share::Late,noting);
-            drop(pass);
-            if noting{self.record_notes(e,Share::Late);}
         }
+        if noting&&(hide||clumped){self.record_notes(e,hide.then_some(Share::Late),true,clumped);}
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
         if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}

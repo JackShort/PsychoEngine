@@ -3452,7 +3452,8 @@ impl Visuals {
                 }
             }
         }
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
+        let mut cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
+        if let Some(c)=&mut cuts{c.found_clumps(d,q,&stream.vertices,&stream.indices);}
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         // Hierarchy pages and the models that only cells place come and go in
@@ -3656,6 +3657,7 @@ impl Visuals {
             q.write_buffer(&self.indices,first as u64*4,bytemuck::cast_slice(&list));
             // The page table becomes visible only after both payload writes.
             if let Some(cuts)=self.cuts.as_mut().filter(|_|clusters){
+                cuts.tell_clumps(&self.device,q,id,&stream.vertices,&stream.indices);
                 cuts.install(q,id,(first+starts.len()) as u32,stream.triangles.len()as u32);
                 self.starts.insert(id,starts);
             }else{
@@ -4540,6 +4542,15 @@ impl Visuals {
             && let Some(c) = &self.cuts
         {
             c.draw(p, &self.instance_ids, 4, Some(range.style()));
+        }
+    }
+    /// What the second run of the cut found in sight after all.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn draw_custom_cuts_late(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
+        if range.cuts
+            && let Some(c) = &self.cuts
+        {
+            c.draw_late(p, &self.instance_ids, 4, range.style());
         }
     }
     /// Whether a forward program has clustered placements in view.

@@ -79,7 +79,7 @@ impl RowTables {
             floors: empty(d, "cluster floors", kept, count * size_of::<Floor>()),
             grants: empty(d, "cluster output grants", kept, count * GRANT),
             placements: empty(d, "cluster transforms", B::STORAGE | B::COPY_DST, count * size_of::<Placement>()),
-            commands: empty(d, "cluster indexed indirect", B::STORAGE | B::INDIRECT | B::COPY_SRC, count * COMMAND),
+            commands: draws(d, count),
             skin_meta: skinned.then(|| empty(d, "skinned cluster meta", B::STORAGE | B::COPY_DST, count * 16)),
         }
     }
@@ -95,6 +95,10 @@ fn write_nodes(q: &Queue, [nodes, blocks]: [&Buffer; 2], skin: Option<[&Buffer; 
         let bones = bones.map_or_else(|| vec![[0; 2]; records.len()], <[_]>::to_vec);
         q.write_buffer(ranges, u64::from(first) * 8, bytemuck::cast_slice(&bones));
     }
+}
+/// Draws of so many rows, then the late ones of their clumps.
+pub(super) fn draws(d: &Device, rows: usize) -> Buffer {
+    empty(d, "cluster indexed indirect", B::STORAGE | B::INDIRECT | B::COPY_SRC, 2 * rows * COMMAND)
 }
 pub(super) fn output(d: &Device, indices: usize) -> Buffer {
     empty(d, "selected cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, indices * 4)
@@ -203,6 +207,7 @@ impl Cuts {
             .map(|b| b.size() as usize)
             .sum::<usize>()
             + self.casters.as_ref().map_or(0, |c| c.bytes())
+            + self.clumps.as_ref().map_or(0, |c| c.bytes())
     }
     /// One frame's step after the rows of the live cells. True when the tables
     /// were replaced, and copies that found no room may ask again. `at_once`
@@ -261,7 +266,7 @@ impl Cuts {
         true
     }
     fn start(&self, d: &Device, plan: Plan, at_once: bool) -> Move {
-        let (old, skinned, front) = (self.room, self.skinned_gpu.is_some(), self.kept.room);
+        let (old, skinned, front) = (self.room, self.skinned_gpu.is_some(), self.kept.room + self.clumps.as_ref().map_or(0, |c| c.room));
         #[cfg(not(target_arch = "wasm32"))]
         let work = {
             let (d, plan) = (d.clone(), plan.clone());

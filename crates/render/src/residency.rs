@@ -58,6 +58,12 @@ impl Pool{
         if len>n{self.free.insert(start+n,len-n);}
         Some(start)
     }
+    /// Add free elements behind the last.
+    pub fn extend(&mut self,more:u32){
+        let start=self.capacity;
+        self.capacity+=more;
+        self.release(start,more);
+    }
     pub fn release(&mut self,start:u32,n:u32){
         if n==0{return}
         debug_assert!(start+n<=self.capacity);

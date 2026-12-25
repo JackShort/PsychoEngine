@@ -15,6 +15,8 @@ mod tables;
 mod casters;
 #[path="cut_kept.rs"]
 mod kept;
+#[path="cut_clumps.rs"]
+pub(crate) mod clumps;
 #[path="cut_walk.rs"]
 pub(crate) mod walk;
 pub(crate) use casters::{Cast,for_camera};
@@ -22,10 +24,13 @@ pub(crate) use casters::{Cast,for_camera};
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
 /// 16 apex draws, 17 floors drawn for lack of room, 18 indices wanted by
 /// every placement together before hidden ones go, 19 distance buckets served whole,
-/// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
-pub(crate) const FIELDS:usize=24;
+/// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters, 24 indices
+/// that clumps in sight want, 25 those they drew.
+pub(crate) const FIELDS:usize=26;
 /// The first of the two counters that tell what a frame asked of the output.
 const ASKED:usize=18;
+/// What clumps in sight want of their part of it.
+const CLUMPED:usize=24;
 /// Bytes of one per-placement grant: wanted, least, first, mode, floor
 /// source index, first node, instance index, and SW index count.
 pub(crate) const GRANT:usize=32;
@@ -58,6 +63,10 @@ pub(crate) struct Style{
     pub masked:bool,
     /// Whether a material program shades it from the thin G-buffer.
     pub deferred:bool,
+}
+impl Style{
+    /// Whether a picture that notes triangles does so for these.
+    pub fn noted(&self)->bool{self.deferred&&!self.masked}
 }
 #[derive(Debug)]
 pub(crate) struct Job{
@@ -302,6 +311,7 @@ struct Bindings{
     levels:[BindGroup;2],
     compact:[BindGroup;2],
     reject:BindGroup,
+    clumps:Option<clumps::Bound>,
     skinned:Option<Poses>,
 }
 /// Frames before a scale that crowded the pool is tried again. A step of the
@@ -448,6 +458,7 @@ pub(crate) struct Cuts{
     walk:walk::Walk,
     sieve:walk::Sieve,
     kept:kept::Kept,
+    clumps:Option<clumps::Clumps>,
     /// For a test: decide nothing before the walk.
     #[cfg(test)]
     pub slow:bool,
@@ -582,6 +593,8 @@ impl Cuts{
         // As much again as the output holds at most.
         let kept_levels=kept::Kept::new(device,&module,groups,&used,offsets.len(),output.min((max_storage/4) as usize-output));
         for (row,job) in floor_rows.iter_mut().zip(&jobs.rows){row.range[3]=kept_levels.entry(job.index);}
+        // Notes, which they need, are of the native player alone.
+        let clumps=(native&&kept_levels.len()>0).then(||clumps::Clumps::new(device,offsets.len(),kept_levels.heads()));
         // A world whose cells hold every clustered model starts with none.
         let (kept,none)=(B::STORAGE|B::COPY_DST|B::COPY_SRC,(records.is_empty(),[Record::default()],[Floor::default()]));
         let (start,lows)=if none.0{(&none.1[..],&none.2[..])}else{(&records[..],&floor_rows[..])};
@@ -597,7 +610,7 @@ impl Cuts{
         addresses.resize(offsets.len()+kept_levels.len(),[0;2]);
         let addresses=upload(device,"verified geometry pages",B::STORAGE|B::COPY_DST,&addresses);
         let status=empty(device,"cluster cut decisions",kept,walk::choices(start.len()));
-        let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,lows.len()*COMMAND);
+        let commands=tables::draws(device,lows.len());
         let compacted=tables::output(device,kept_levels.room+output);
         let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::COPY_DST,SW_QUEUE_HEADER+start.len()*SW_CLUSTER_BYTES);
         // Request keys per page, then one mark per page the cut needed. Both have
@@ -609,7 +622,7 @@ impl Cuts{
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0)[..g.nodes.len()].to_vec(),joints(g)))).collect();
         let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,blocks,placements,addresses,floors,grants,sw_queue,
             sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
-            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),sieve:walk::Sieve::new(device,kept_levels.room),kept:kept_levels,#[cfg(test)]slow:false,frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
+            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),sieve:walk::Sieve::new(device,kept_levels.room),kept:kept_levels,clumps,#[cfg(test)]slow:false,frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
     }
@@ -630,10 +643,27 @@ impl Cuts{
     /// the freed range lands after every earlier frame finished with it.
     pub fn evict(&mut self,q:&Queue,page:u32){
         if page==0||!self.pages.contains(&page){return}
+        if let Some((c,level))=self.clumps.as_mut().zip(self.kept.level(page)){c.lose(q,level);}
         self.offsets[page as usize]=[0,0];
         self.extent[page as usize]=0;
         self.kept.lose(q,&self.addresses,page);
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[0u32,0]));
+    }
+    /// Hand over what a page holds before `install`, where a level comes as one. It
+    /// stays while the page moves.
+    pub fn tell_clumps(&mut self,d:&Device,q:&Queue,page:u32,vertices:&[art::visual::ModelVertex],indices:&[u32]){
+        let Some((c,level))=self.clumps.as_mut().zip(self.kept.level(page))else{return};
+        let (skinned,closed)=self.kept.tells(level);
+        if c.place(d,q,level,&clumps::clumps(vertices,indices,skinned,closed)){self.unbind();self.bytes=self.weigh();}
+    }
+    /// The same for all levels that lie in the foundation, which these are of.
+    pub fn found_clumps(&mut self,d:&Device,q:&Queue,vertices:&[art::visual::ModelVertex],indices:&[u32]){
+        let Some(c)=&mut self.clumps else{return};
+        let levels=world::parallel::par_map_indexed(&self.kept.founded(),32,|_,(level,own,(skinned,closed))|
+            (*level,clumps::clumps(vertices,&indices[own.clone()],*skinned,*closed)));
+        c.fill(d,q,levels);
+        self.unbind();
+        self.bytes=self.weigh();
     }
     /// Lower the shared output a test may use, never below every floor and
     /// the largest cut, or restore all of it with `None`.
@@ -672,17 +702,46 @@ impl Cuts{
     /// Say before a frame whether what its first run draws has to last beyond
     /// the second. Costs the bytes of the shared output once more.
     pub fn keep_first(&mut self,d:&Device,q:&Queue,keep:bool){
+        self.ready_clumps(d,q,keep);
         let size=|b:&Buffer|b.size() as usize;
+        let whole=self.kept.room+self.output;
         let fits=match &self.again{
             None=>!keep,
-            Some((indices,draws))=>keep&&size(indices)==size(&self.compacted)&&size(draws)==size(&self.commands),
+            Some((indices,draws))=>keep&&size(indices)==whole*4&&size(draws)==size(&self.commands),
         };
         if fits{return}
-        self.again=keep.then(||(tables::output(d,size(&self.compacted)/4),
+        self.again=keep.then(||(tables::output(d,whole),
             empty(d,"cluster indexed indirect of the second run",B::STORAGE|B::INDIRECT|B::COPY_SRC,size(&self.commands))));
         if let Some((indices,_))=&self.again{self.kept.carry(d,q,&self.compacted,indices);}
         self.bytes=self.weigh();
         self.unbind();
+    }
+    /// Clumps have a part of the output of their own, behind the shared one.
+    fn ready_clumps(&mut self,d:&Device,q:&Queue,keep:bool){
+        let Some(c)=&mut self.clumps else{return};
+        let (front,rows)=(self.kept.room+self.output,self.grants.size() as usize/GRANT);
+        let free=(self.limits.1 as usize/4).saturating_sub(front);
+        let whole=self.sizing.whole;
+        c.room=if !keep{0}else if c.held()>0{whole.min(2*self.output).min(free)}else{c.room.min(free)};
+        let mut fresh=false;
+        if self.compacted.size() as usize!=(front+c.room)*4{
+            let next=tables::output(d,front+c.room);
+            self.kept.carry(d,q,&self.compacted,&next);
+            self.compacted=next;
+            fresh=true;
+        }
+        if c.room>0{
+            let drawn=self.elements.iter().zip(&self.floor_rows).filter(|(e,_)|e.instance.is_some()&&e.style.noted()).map(|(_,f)|f.range[3]);
+            fresh|=c.ready(d,q,rows,drawn,self.kept.room,self.output,c.room>=whole);
+        }
+        if fresh{self.unbind();self.bytes=self.weigh();}
+    }
+    /// Say before the first run of a view whether its picture notes triangles and
+    /// has a second run. Then only the clumps in sight of what `Style::noted` says
+    /// are drawn, first by `draw` and after the second run by `draw_late`.
+    #[cfg_attr(target_arch="wasm32",allow(dead_code))]
+    pub fn by_clumps(&self,on:bool){
+        if let Some(c)=&self.clumps{c.live.set(on&&c.room>0);}
     }
     /// The indices and draws that the last run wrote.
     pub fn latest(&self)->(&Buffer,&Buffer){
@@ -705,7 +764,9 @@ impl Cuts{
         if pixels>=0.||s.latest.len()<FIELDS{return}
         // An output that holds every whole cut cannot fill, however small it is.
         let demand=if self.cap>=self.sizing.whole{0.}else{s.latest[ASKED] as f32};
-        self.valve.follow(demand/(self.cap as f32).max(1.),self.crowd[0],s.frame,self.frame);
+        let share=demand/(self.cap as f32).max(1.);
+        let clumps=self.clumps.as_ref().filter(|c|c.room>0&&!c.whole()).map_or(0.,|c|s.latest[CLUMPED] as f32/c.first() as f32);
+        self.valve.follow(share.max(clumps),self.crowd[0],s.frame,self.frame);
         // The casters give way first. What they still hold at their own limit
         // is what the camera needs as well.
         if let Some(c)=self.casters.as_mut().filter(|c|s.cast>=c.valve.adjusted){
@@ -722,6 +783,7 @@ impl Cuts{
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
         self.upload.clear();
+        let clumps=self.clumps.as_ref().is_some_and(|c|c.room>0);
         debug_assert_eq!(self.elements.len(),jobs.rows.len());
         for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
             entry.instance=job.instance;
@@ -734,6 +796,7 @@ impl Cuts{
                 | (((self.prototype||job.wind) as u32)<<1)
                 | (vis_flag<<2)
                 | (foliage_flag<<3)
+                | ((clumps&&job.style.noted()) as u32)<<6
                 | (inst<<8);
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
@@ -825,13 +888,22 @@ impl Cuts{
             let compact=[first.0,again.0].map(|out|group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
                 buf(6,indices),behind(7,out,front),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]));
             let skinned=self.skinned_gpu.as_ref().zip(joints).map(|(sk,jbuf)|sk.bind(device,jbuf,[&self.nodes,&self.status,&self.floors]));
-            *cached=Some(Bindings{depth:depth.clone(),foresee,sift,classify,judge,rank,allocate,levels,compact,reject,skinned});
+            let clumps=self.clumps.as_ref().filter(|c|c.room>0).map(|c|c.bind(device,uniform,
+                [&self.placements,&self.addresses,&self.floors,&self.grants,&self.commands,&self.feedback],[indices,&self.compacted],self.kept.room,[depth,wide],
+                [joints,self.skinned_gpu.as_ref().and(joints).and(self.skinned_gpu.as_ref()).map(|s|&s.skin_meta)]));
+            *cached=Some(Bindings{depth:depth.clone(),foresee,sift,classify,judge,rank,allocate,levels,compact,reject,clumps,skinned});
         }
         let bindings=cached.as_ref().unwrap();
         let poses=self.skinned_gpu.as_ref().zip(bindings.skinned.as_ref()).filter(|_|!occlusion);
         if let Some((sk,poses))=poses{sk.pose_roots(pass,poses,self.walk.posed(),self.elements.len());}
         let walk=self.sieve.groups();
+        let clumps=self.clumps.as_ref().zip(bindings.clumps.as_ref()).filter(|(c,_)|c.live.get());
+        let rows=self.elements.len();
         if occlusion{
+            if let Some((c,bound))=clumps{
+                c.catch_up(pass,bound,rows);
+                c.live.set(false);
+            }
             pass.set_pipeline(&p.reject);
             pass.set_bind_group(0,&bindings.reject,&[]);
         }else{
@@ -856,9 +928,12 @@ impl Cuts{
         pass.set_pipeline([&p.rank,&p.rank_again][run]);
         pass.set_bind_group(0,&bindings.rank[run],&[]);
         pass.dispatch_workgroups(self.elements.len()as u32,1,1);
+        let clumps=clumps.filter(|_|!occlusion);
+        if let Some((c,bound))=clumps{c.sort_out(pass,bound);}
         pass.set_pipeline([&p.allocate,&p.allocate_again][run]);
         pass.set_bind_group(0,&bindings.allocate[run],&[]);
         pass.dispatch_workgroups(1,1,1);
+        if let Some((c,bound))=clumps{c.copy(pass,bound,rows);}
         pass.set_pipeline(&p.levels);
         pass.set_bind_group(0,&bindings.levels[run],&[]);
         pass.dispatch_workgroups_indirect(self.sieve.copies(),0);
@@ -934,6 +1009,19 @@ impl Cuts{
             p.draw_indexed_indirect(draws,(i*COMMAND)as u64);
         }
     }
+    /// Draw the clumps that the second run found in sight after all, of one style.
+    #[cfg_attr(target_arch="wasm32",allow(dead_code))]
+    pub fn draw_late(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64,style:Style){
+        p.set_index_buffer(self.compacted.slice(..),w::IndexFormat::Uint32);
+        // They stand behind the draws of the first run.
+        let rows=self.commands.size()/2;
+        for(i,item)in self.elements.iter().enumerate(){
+            let Some(instance)=item.instance.filter(|_|item.style==style&&!item.apex.is_empty())else{continue};
+            let offset=stride*u64::from(instance);
+            p.set_vertex_buffer(0,instances.slice(offset..offset+stride));
+            p.draw_indexed_indirect(&self.commands,rows+(i*COMMAND)as u64);
+        }
+    }
     pub fn demand(&self)->Vec<(u32,u32)>{
         let s=self.readback.lock().unwrap();
         self.pages.iter().filter_map(|&p|{
@@ -972,7 +1060,7 @@ impl Cuts{
             "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
             "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>(),
             "apexDraws":v[16],"shedDraws":v[17],"demand":v[18],"servedBuckets":v[19],
-            "swClusters":v[20],"swIndices":v[21],"hwClusters":v[22],"foliageDenseClusters":v[23]})
+            "swClusters":v[20],"swIndices":v[21],"hwClusters":v[22],"foliageDenseClusters":v[23],"clumpDemand":v[CLUMPED],"clumpIndices":v[CLUMPED+1]})
     }
     pub fn report(&self)->Value{
         let casters=self.casters_report();
@@ -986,6 +1074,7 @@ impl Cuts{
             "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale(),
             "errorScaleCause":(self.scale()>1.).then(||match self.valve.full{Full::Output=>"output",Full::Pool=>"pool"}),
             "keptLevels":self.kept.held().0,"keptIndices":self.kept.held().1,"keptRoom":self.kept.room,
+            "clumps":self.clumps.as_ref().map_or(0,|c|c.held()),"clumpRoom":self.clumps.as_ref().map_or(0,|c|c.room),
             "skinned":self.elements.iter().filter(|e|e.skinned).count(),"skinnedGpu":self.skinned_gpu.is_some(),"casters":casters,"cpuMs":self.cpu_ms})
     }
 }
@@ -1110,7 +1199,7 @@ mod tests{
         assert_eq!(rows[BLOCK+1].tree,[BLOCK as u32,1,0,1]);
         // The coarsest apex level replaces the roots as the floor, and the
         // cut may choose any level.
-        group.apex=vec![art::refinement::Apex{page:0,first:18,count:6,error:0.2},art::refinement::Apex{page:0,first:24,count:3,error:0.5}];
+        group.apex=vec![art::refinement::Apex{page:0,first:18,count:6,error:0.2,closed:0},art::refinement::Apex{page:0,first:24,count:3,error:0.5,closed:0}];
         let (_,draws,floors,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[0,18,6],[0,24,3]][..]));
         assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0,0,0,0,0],[6,3,0,0,0,0,0,0],[0.2,0.5,0.,0.,0.,0.,0.,0.]));

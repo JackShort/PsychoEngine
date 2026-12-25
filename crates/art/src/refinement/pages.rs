@@ -493,15 +493,15 @@ impl Models {
             let roots = 0..draft.group.roots as usize;
             // Each finer level has a page to itself, since it is drawn alone.
             let away = Self::streamed(&draft, piece, settings_value);
-            for (k, (ids, error)) in std::mem::take(&mut draft.apex).into_iter().enumerate() {
+            for (k, ((ids, error), closed)) in std::mem::take(&mut draft.apex).into_iter().zip(std::mem::take(&mut draft.closed)).enumerate() {
                 if away.is_some_and(|n| k < n) {
                     if !fits(&mut staged, ALONE) {
                         return Ok("page budget");
                     }
                     let [first, count] = staged.last_mut().unwrap().append(vertices, &ids);
-                    draft.group.apex.push(Apex { page: page_start + staged.len() as u32 - 1, first, count, error });
+                    draft.group.apex.push(Apex { page: page_start + staged.len() as u32 - 1, first, count, error, closed });
                 } else {
-                    levels.push((ids, error));
+                    levels.push((ids, error, closed));
                 }
             }
             if away.is_some() {
@@ -524,9 +524,9 @@ impl Models {
                 }
             }
             // A cutout's apex levels kept its covered area against the roots.
-            for (ids, error) in levels.drain(..) {
+            for (ids, error, closed) in levels.drain(..) {
                 let [at, count] = foundation.append(vertices, &ids);
-                draft.group.apex.push(Apex { page: 0, first: base_first + at, count, error });
+                draft.group.apex.push(Apex { page: 0, first: base_first + at, count, error, closed });
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();
@@ -623,7 +623,7 @@ pub(crate) fn prototype(
             return Ok(Err("below cluster threshold"));
         }
     }
-    let Some(Draft { mut group, indices, apex }) = builder::build(
+    let Some(Draft { mut group, indices, apex, .. }) = builder::build(
         &high.verts,
         &high.indices,
         low.indices.len() / 3,

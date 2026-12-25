@@ -24,6 +24,10 @@ struct Level {
     /// Where it starts in the foundation, or 0 when it is all of a page.
     first: u32,
     count: u32,
+    /// Its indices of triangles whose back never shows, at the front.
+    closed: u32,
+    /// Whether joints move it.
+    skinned: bool,
     at: Option<u32>,
 }
 
@@ -56,7 +60,7 @@ impl Kept {
                     if a.page != 0 {
                         of.insert(a.page, levels.len());
                     }
-                    levels.push(Level { page: a.page, first: a.first, count: a.count, at: None });
+                    levels.push(Level { page: a.page, first: a.first, count: a.count, closed: a.closed, skinned: !groups[i].bones.is_empty(), at: None });
                 }
                 start
             })
@@ -69,6 +73,29 @@ impl Kept {
     /// Entries behind those of the pages.
     pub fn len(&self) -> usize {
         self.levels.len()
+    }
+    /// The level that is all of a page.
+    pub fn level(&self, page: u32) -> Option<usize> {
+        self.of.get(&page).copied()
+    }
+    /// What tells a level apart into clumps: whether joints move it, and its
+    /// indices of triangles whose back never shows.
+    pub fn tells(&self, level: usize) -> (bool, u32) {
+        (self.levels[level].skinned, self.levels[level].closed)
+    }
+    /// The levels in the foundation, their indices there and what `tells` has.
+    pub fn founded(&self) -> Vec<(usize, std::ops::Range<usize>, (bool, u32))> {
+        let own = self.levels.iter().enumerate().filter(|(_, l)| l.page == 0);
+        own.map(|(k, l)| (k, l.first as usize..(l.first + l.count) as usize, self.tells(k))).collect()
+    }
+    /// The first level of each level's group.
+    pub fn heads(&self) -> Vec<u32> {
+        let mut heads = vec![0; self.levels.len()];
+        for (k, &start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(k + 1).map_or(heads.len(), |&n| n as usize);
+            heads[start as usize..end].fill(start);
+        }
+        heads
     }
     /// The entry of a group's first level.
     pub fn entry(&self, group: usize) -> u32 {

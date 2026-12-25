@@ -1463,7 +1463,7 @@ fn between_two_turns_a_cascade_gathers_what_moves_and_what_rests_since() {
     m.visuals.slots = vec![0, 0];
     let mut plan = Planner::new(&proj, &m, &mut g).unwrap();
     let clip = matrix(Vec3::ZERO, vec3(0.3, 0.9, 0.2).normalize(), 1024., 2048, reach(1024.));
-    let mut frame = |plan: &mut Planner, picture: u32, x: f32, kept: Option<u32>| {
+    let frame = |plan: &mut Planner, picture: u32, x: f32, kept: Option<u32>| {
         let mut frustums = [Frustum::default(); CASCADES];
         frustums[3] = kept.map_or(Frustum::from_clip(clip), |kept| Frustum::between(clip, kept));
         plan.sun_frustums = Some(frustums);
