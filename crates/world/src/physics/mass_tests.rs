@@ -229,3 +229,35 @@ fn script_atomic_mass_fields_rollback_and_seek() {
     run.advance(10).unwrap();
     assert_eq!(run.state.digest(), digest);
 }
+
+/// A splinter in a blast ends up at the fastest that the world allows. It must
+/// not end the tick for everything else.
+#[test]
+fn what_an_impulse_throws_too_fast_goes_on_at_the_limit() {
+    let t = Terrain::default();
+    let mut p = Physics::default();
+    let splinter = Body { mass: 0.01, ..body(cube(0.02, 0.01, 0.03)) };
+    for (id, x) in [("spun", 0.), ("thrown", 40.), ("both", 80.)] {
+        put(&mut p, id, splinter.clone(), [x, 5., 0.]);
+    }
+    p.apply("spun", BodyAction::AngularImpulse([3., -1., 0.])).unwrap();
+    p.apply("thrown", BodyAction::Impulse([0., 900., 0.])).unwrap();
+    let spun = p.pose("spun").unwrap().angular_velocity;
+    assert_eq!(spun.iter().fold(0f32, |m, v| m.max(v.abs())), MAX_SPIN);
+    // It keeps its direction as far as the moments of the body let it.
+    assert!(spun[0] > 0. && spun[1] < 0. && spun[2] == 0.);
+    assert_eq!(p.pose("thrown").unwrap().velocity, [0., MAX_SPEED, 0.]);
+    // A force that acts through the tick reaches the solver instead.
+    p.apply("both", BodyAction::Force([0., 0., 90_000.])).unwrap();
+    p.apply("both", BodyAction::Torque([0., 9_000., 0.])).unwrap();
+    for _ in 0..3 {
+        p.step(&t, 0.).unwrap();
+        for id in ["spun", "thrown", "both"] {
+            let pose = p.pose(id).unwrap();
+            assert!(bounded(pose.velocity, MAX_SPEED) && bounded(pose.angular_velocity, MAX_SPIN), "{id}: {pose:?}");
+        }
+    }
+    // What is no number at all is still refused.
+    assert!(p.apply("spun", BodyAction::AngularImpulse([f32::NAN, 0., 0.])).is_err());
+    assert!(p.apply("spun", BodyAction::AngularVelocity([MAX_SPIN * 2., 0., 0.])).is_err());
+}

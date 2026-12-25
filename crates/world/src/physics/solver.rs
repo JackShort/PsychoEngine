@@ -41,6 +41,13 @@ fn rotation(q: Q) -> [f32; 4] {
     q.to_array().map(|x| snap(x, 8388608.))
 }
 
+/// The same direction, but no component beyond `most`. What an impulse or a
+/// contact makes faster than the world allows goes on at the limit, as in Unreal
+/// Engine and Box3D. A splinter in a blast must not end the tick for all.
+pub(super) fn capped(v: V, most: f32) -> V {
+    let (peak, most) = (v.abs().max_element(), f64::from(most));
+    if peak > most && peak.is_finite() { (v * (most / peak)).clamp(V::splat(-most), V::splat(most)) } else { v }
+}
 fn check_state(id: &str, origin: V, q: Q, v: V, w: V) -> Result<()> {
     if !origin.is_finite()
         || !q.is_finite()
@@ -274,7 +281,8 @@ impl<'a> Rigid<'a> {
             self.support = Some((index, y));
         }
     }
-    fn check(&self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
+        (self.v, self.w) = (capped(self.v, MAX_SPEED), capped(self.w, MAX_SPIN));
         check_state(self.id, self.origin(), self.q, self.v, self.w)
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
@@ -371,6 +379,7 @@ impl<'a> Rigid<'a> {
             sb.w = (sb.w + (sb.inv_inertia * self.torque) * dt)
                 / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
         }
+        (sb.v, sb.w) = (capped(sb.v, MAX_SPEED), capped(sb.w, MAX_SPIN));
         check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
     }
     fn drift(&mut self, dt: f64) -> Result<()> {
@@ -430,6 +439,8 @@ impl<'a> Rigid<'a> {
         if !self.enabled || !sb.dynamic {
             return Ok(());
         }
+        // Contacts and joints have added to it since.
+        (sb.v, sb.w) = (capped(sb.v, MAX_SPEED), capped(sb.w, MAX_SPIN));
         if let Some(((p0, q0, v0, w0), (p1, q1, v1, w1))) = frame {
             let dq = (q1 * q0.conjugate()).normalize();
             sb.up = (q1 * V::Y).normalize();
@@ -458,8 +469,8 @@ impl<'a> Rigid<'a> {
             sb.dp = p_new - sb.p0;
             sb.q = (q1 * q_loc_next).normalize();
             sb.inv_inertia = self.inv_inertia_for(sb.q);
-            sb.v = v1 + w1.cross(p_new - p1) + q1 * v_loc;
-            sb.w = w1 + q1 * w_loc_next;
+            sb.v = capped(v1 + w1.cross(p_new - p1) + q1 * v_loc, MAX_SPEED);
+            sb.w = capped(w1 + q1 * w_loc_next, MAX_SPIN);
             return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
         }
         if sb.sleeping && !sb.woken {
@@ -468,6 +479,8 @@ impl<'a> Rigid<'a> {
         sb.dp += sb.v * dt;
         if sb.w != V::ZERO {
             (sb.q, sb.w) = self.body.drift_rotation(sb.q, sb.w, self.moments, dt);
+            // Turning about another axis can be faster, with the same momentum.
+            sb.w = capped(sb.w, MAX_SPIN);
             sb.inv_inertia = self.inv_inertia_for(sb.q);
         }
         check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
@@ -526,8 +539,8 @@ impl<'a> Rigid<'a> {
         let mut pose = Pose {
             translation: vector(self.origin()),
             rotation: rotation(self.q),
-            velocity: if sleeping { [0.; 3] } else { vector(self.v) },
-            angular_velocity: if sleeping { [0.; 3] } else { vector(self.w) },
+            velocity: if sleeping { [0.; 3] } else { vector(capped(self.v, MAX_SPEED)) },
+            angular_velocity: if sleeping { [0.; 3] } else { vector(capped(self.w, MAX_SPIN)) },
             enabled: true,
             sleeping,
             grounded: supported,

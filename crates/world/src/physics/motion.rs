@@ -276,7 +276,7 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         Wake => {}
     }
     if impulse != V::ZERO {
-        pose.velocity = arr(vec(pose.velocity) + impulse / f64::from(body.mass));
+        pose.velocity = arr(solver::capped(vec(pose.velocity) + impulse / f64::from(body.mass), MAX_SPEED));
     }
     if !body.lock_rotation && angular_impulse != V::ZERO {
         let dw = if let Some(axis) = plane {
@@ -288,7 +288,7 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
                 angular_impulse,
             )
         };
-        pose.angular_velocity = arr(vec(pose.angular_velocity) + dw);
+        pose.angular_velocity = arr(solver::capped(vec(pose.angular_velocity) + dw, MAX_SPIN));
     }
     if body.lock_rotation {
         torque = V::ZERO;

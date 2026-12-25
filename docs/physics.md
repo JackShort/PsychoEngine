@@ -125,7 +125,7 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 | Action `type` | `value` | Effect |
 | --- | --- | --- |
 | `velocity`, `angularVelocity` | Three numbers | Replace world velocity or spin. Static bodies require zero. |
-| `impulse`, `angularImpulse` | Three numbers | Change momentum immediately, in N·s or N·m·s |
+| `impulse`, `angularImpulse` | Three numbers | Change momentum immediately, in N·s or N·m·s. What becomes faster than 10,000 m/s or 1,000 rad/s along an axis goes on at that limit. |
 | `force`, `torque` | Three numbers | Accumulate N or N·m for the next tick, then clear |
 | `impulseAt`, `forceAt` | `{"point":[1,1,0],"impulse":[0,2,0]}` or the equivalent with `force` | Apply linear and angular effects at the supplied world point |
 | `rotation` | XYZW array | Set absolute orientation while preserving velocity |

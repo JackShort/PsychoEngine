@@ -190,7 +190,8 @@ fn serialized_api_and_atomic_input_rejection() {
     for action in [
         BodyAction::Velocity([f32::NAN, 0., 0.]),
         BodyAction::Rotation([0.; 4]),
-        BodyAction::Impulse([1.0e8, 0., 0.]),
+        BodyAction::Velocity([1.0e8, 0., 0.]),
+        BodyAction::Impulse([f32::INFINITY, 0., 0.]),
         BodyAction::KinematicTarget {
             translation: [1.; 3],
             rotation: IDENTITY,
@@ -551,8 +552,9 @@ fn failed_tick_is_transactional() {
             mass: 0.001,
             ..body(sphere(0.1))
         },
-        [1.; 3],
+        [MAX_POSITION - 0.5, 1., 1.],
     );
+    // It leaves the world within the tick.
     w.apply("small", BodyAction::Force([1.0e8, 0., 0.]))
         .unwrap();
     let before = w.clone();
