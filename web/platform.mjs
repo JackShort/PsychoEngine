@@ -2,7 +2,7 @@
 // layout, typography, animation, semantic actions and all visible game UI.
 import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
-import {Saves,States,told} from './storage.mjs'
+import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
 import {Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
@@ -39,9 +39,10 @@ const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
 let outputChoice=outputOptions().output
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
-let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
+let worker,game,hud,ready=false,busy=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
+const loads=new Loading()
 let saves,states,progress,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,lastTickTimeMs=null,cut=true,caption='',captionUntil=0
 let speed=1,nextId=1
@@ -110,7 +111,7 @@ const cursor=new PlayCursor(surface,{
   },
   report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
 })
-function inGame(){return ready&&phase==='playing'&&focused&&!document.hidden&&!restoring&&!feedback.modal&&!feedback.editing&&!bindingState.listening}
+function inGame(){return ready&&phase==='playing'&&focused&&!document.hidden&&!loads.now&&!feedback.modal&&!feedback.editing&&!bindingState.listening}
 function cursorSync(){cursor.sync(inGame())}
 const now=()=>performance.now()
 const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[])
@@ -471,21 +472,26 @@ function download(name){
   }catch(e){persistence={...persistence,error:e.message}}
 }
 function restore(item,mode,external=false,slot=''){
-  if(!item||restoring)return
-  const request=restoring={slot,item,external}
+  const load=item&&loads.begin(mode,slot,item,external)
+  if(!load)return
   // A load initiated in the menu may still carry its trusted click. An
   // active surface must relinquish ownership before replacing the world.
   if(mode!=='load'||cursor.active)cursor.release()
   persistence.error=null
   const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,external}
   const open=state=>{
-    if(restoring!==request)return
-    send('restore',{id:mode,record:item.record,state,rewind:mode==='replay',restoredView,
+    if(loads.now!==load)return
+    send('restore',{id:mode,request:load.request,record:item.record,state,rewind:mode==='replay',restoredView,
       interface:mode==='load'&&item.build===build?item.interface:undefined})
-    progress.start(true,external)
   }
   if(external)open()
   else states.read(slot,item).then(open)
+}
+// The player turns back, or another run begins. The game goes on as it stood. If the save was open
+// by the time the worker hears of it, `restored` is on its way and the game goes on with that.
+function leaveSave(){
+  if(!loads.leave())return
+  send('leaveSave');resetInput();previous=0;cursorSync()
 }
 function importRecording(replay){
   const picker=document.createElement('input')
@@ -514,12 +520,13 @@ function command(c,list){
   const d=c.data||{}
   switch(c.name){
     case 'start':case 'restart':
+      leaveSave()
       cursor.set(cursorPreference||cursorDefault)
       rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;speed=1;nextId=1
       send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});progress.start();break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
-    case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});progress.start();break
+    case 'menu':leaveSave();send('reset',{id:'menu',seed:game.seed,seat:0});progress.start();break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
     case 'speed':speed=Math.min(16,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
@@ -579,11 +586,12 @@ function command(c,list){
       if(!haptics.enabled)haptics.stop()
       try{localStorage.setItem('game.input.haptics',haptics.enabled?'on':'off')}catch{}
       break
-    case 'save':send('save',{id:d.slot||'local'});break
+    case 'save':if(!loads.hold('save',{id:d.slot||'local'}))send('save',{id:d.slot||'local'});break
     case 'load':case 'replay':restore(saves.openable(d.slot||'local'),c.name,false,d.slot||'local');break
+    case 'cancelLoad':leaveSave();break
     case 'exportRecording':download(d.slot||'local');break
     case 'importRecording':importRecording(d.replay===true);break
-    case 'seek':send('seek',{tick:d.tick,id:'seek'});break
+    case 'seek':if(!loads.hold('seek',{tick:d.tick,id:'seek'}))send('seek',{tick:d.tick,id:'seek'});break
     case 'rebind':
       rules.clearCapture()
       if(d.listen&&axes.some(b=>b.ref===d.ref)){
@@ -646,7 +654,7 @@ function pollDevices(xrMeta,time,diegeticOn){
    // which releases whatever they held.
    let list=[]
    if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
-   const menu=phase!=='playing'||feedback.modal||feedback.editing
+   const menu=phase!=='playing'||loads.now||feedback.modal||feedback.editing
    pads.read(list,!!menu,route)
    const uiActive=!!xrMeta&&(diegeticOn||(xrMeta.inputs?.count||0)>0)
    const xrSample=xrInput.poll(xrMeta,controls,{
@@ -654,9 +662,9 @@ function pollDevices(xrMeta,time,diegeticOn){
      onSnapTurn:(dir,angle)=>stereo?.snapTurn(dir,angle),
    },input,route)
    for(const k in xrSample.analog)rules.raise(k,xrSample.analog[k])
-   const sampled=rules.sample(phase==='playing',!!menu,focused,cursor.locked,cursor.locked&&inGame())
+   const sampled=rules.sample(phase==='playing'&&!loads.now,!!menu,focused,cursor.locked,cursor.locked&&inGame())
    let {values={},pulse}=sampled?JSON.parse(sampled):{}
-   if(phase==='playing'){
+   if(phase==='playing'&&!loads.now){
      if(xrSample.xr){values.xr=xrSample.xr;xrClearPending=false}
      else if(xrClearPending){values.xr=null}
      if(xrSample.pulse)pulse={...pulse,...xrSample.pulse}
@@ -943,11 +951,14 @@ function receive({data:d}){
       break
    }
    case 'progress':progress.take(d.write);break
-   case 'reset':case 'restored':
+   case 'opening':loads.told(d);break
+   case 'reset':case 'restored':{
+      // Whether somebody still waits for it or not, the worker goes on with this run now.
+      const load=d.restoredView&&loads.end(d.request)
+      if(d.restoredView)progress.start(true,d.restoredView.external)
       progress.begun()
       sentControls='';actionTrace.length=0;deviceTrace.length=0
       if(d.restoredView){
-        restoring=false
         replayUntil=d.restoredView.until
         camera=d.restoredView.camera||baseCamera
         nextId=d.restoredView.nextId||d.nextId||nextId
@@ -956,11 +967,15 @@ function receive({data:d}){
       }
       tick=hud.tick;previous=0;cut=true
       change(d.id==='menu'?'menu':d.id==='replay'?'replay':'playing')
+      for(const message of load?.after??[])send(...message)
       break
+   }
    case 'invalid':case 'rejected':
       if(d.id==='load'||d.id==='replay'){
-        const {slot,item,external}=restoring
-        restoring=false;previous=0;progress.failed()
+        const load=loads.end(d.request)
+        if(!load)break
+        const {slot,item,external}=load
+        previous=0
         if(!String(d.reason).includes('other_version'))persistence={...persistence,error:d.reason}
         else if(external)persistence={...persistence,error:'This recording is from another version of the game and does not fit this one.'}
         else{
@@ -989,7 +1004,7 @@ function receive({data:d}){
       }
       if(d.type==='skip')break
       cameraArm=d.cameraArm
-      if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
+      if(frame.phase===phase&&!loads.now&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
       if(frame.phase===phase)feedbackReceived(d.interface,frame.events)
       if(hud?.outcome&&(phase==='playing'||phase==='replay'))change('result')
       if(phase==='replay'&&tick>=replayUntil)change('paused')
@@ -1033,9 +1048,10 @@ function loop(time){
 function step(time,eyes){
  const scan=time-lastDisplay;lastDisplay=time
  cadence.callback(scan)
- if(!ready||restoring||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
+ if(!ready||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
  if(busy){busyCallbacks++;return 0}
- const active=phase==='playing'||phase==='replay'
+ // The game stands still while a save opens.
+ const active=!loads.now&&(phase==='playing'||phase==='replay')
  if(!eyes&&!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
  const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
@@ -1053,7 +1069,7 @@ function step(time,eyes){
  frame={sequence:++sequence,tick,phase,events:ui,pulse,values,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0,
    hz:active?cadence.selected:30,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
  busyCallbacks=heldCallbacks=0
- const activeInput=phase==='playing'?values:undefined
+ const activeInput=active&&phase==='playing'?values:undefined
  const xrDisplay={
    supported:xr.supported,active:xr.active,
    ...(stereo&&{space:stereo.spaceType,diegetic:diegeticOn,hands:{left:!!stereo.inputs?.left,right:!!stereo.inputs?.right}}),
@@ -1064,16 +1080,16 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,opening:loads.model(),progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
- const lookPreview=phase==='playing'&&cursor.locked&&controls?.lookPreview?controls.lookPreview:undefined
+ const lookPreview=active&&phase==='playing'&&cursor.locked&&controls?.lookPreview?controls.lookPreview:undefined
  const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
-    interface:uiPacket,
+    interface:uiPacket,...(loads.now&&{opening:true}),
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),
     ...(lookPreview&&{lookPreview}),

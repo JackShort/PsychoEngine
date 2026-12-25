@@ -2052,8 +2052,7 @@ impl Platform {
         self.camera_arm = camera_arm;
         let arrival = self.now();
         self.tick = tick;
-        let active = self.phase == "playing" || self.phase == "replay";
-        if sent.phase == self.phase && active {
+        if sent.phase == self.phase && self.runs() {
             self.resolution.present(frame, sent.ms, self.cadence.refresh);
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));

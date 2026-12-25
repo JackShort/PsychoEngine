@@ -364,7 +364,8 @@ function start(item,watch=false){
   gesture(!watch)
   if(item)post('restore',{record:item.record,state:item.state,id})
   else post('reset',{id,seed:game.seed,seat:0})
-  progress.start(!!item,item?.slot==='imported')
+  // A save opens in slices, and the run before it is there until `restored` comes.
+  if(!item)progress.start()
 }
 function opened(id){
   if(operation?.id!==id)return
@@ -733,7 +734,9 @@ function receive({data:d}){
     case 'frame':receivedFrame(d);break
     case 'state':changed(d);break
     case 'progress':progress.take(d.write);break
-    case 'reset':case 'restored':progress.begun();opened(d.id);break
+    case 'opening':$('load').value=d.tick/d.ticks;break
+    case 'restored':progress.start(true,operation?.item?.slot==='imported') // And on as after a reset.
+    case 'reset':progress.begun();opened(d.id);break
     case 'snapshot':store(d);break
     case 'seeked':seeked(d);break
     case 'invalid':{

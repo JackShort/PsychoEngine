@@ -65,6 +65,29 @@ export function told(persistence,slot,status){
   const {error:earlier,...rest}=persistence
   return {...rest,...error}
 }
+// The save that is opening. The game that is there stands still meanwhile, and only the
+// finished run replaces it.
+export class Loading {
+  constructor(){this.now=null;this.count=0}
+  // Null for a second press of the same one. Another save takes its place.
+  begin(mode,slot,item,external=false){
+    const one=this.now
+    if(one&&!external&&!one.external&&one.mode===mode&&one.slot===slot)return null
+    return this.now={request:++this.count,mode,slot,item,external,tick:0,ticks:item.tick??0,after:[]}
+  }
+  // A save or a seek asked for after a load is meant for the run that it brings. Without that
+  // run it would write another one over the save, so it goes with it.
+  hold(...message){return !!this.now?.after.push(message)}
+  told({request,tick,ticks}){if(this.now?.request===request)Object.assign(this.now,{tick,ticks})}
+  // The answer to `request` is here. Null if nobody waits for that one any more.
+  end(request){return this.now?.request===request?this.leave():null}
+  leave(){const one=this.now;this.now=null;return one}
+  // `u.game.opening`.
+  model(){
+    const one=this.now
+    return one&&{kind:one.mode,slot:one.slot,tick:one.tick,ticks:one.ticks}
+  }
+}
 // One written generation of a slot.
 const mark=(simulation,slot,item)=>simulation+'.'+item.generation+'.'+slot
 export class Saves {

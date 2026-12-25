@@ -223,6 +223,69 @@ const virtualPages=new VirtualPages({
   // After a jump of the camera many are wanted at once. One per decoder.
   fetches:8,decodes:()=>maxDecoders(),
 })
+// A save on its way to being the game. Without a state of this build it opens by a replay, which can
+// take a minute. That goes on in slices between two messages, so pictures come and whoever turns back
+// is heard. A tick is never cut. One with a state is there within the first slice.
+class SaveOpening {
+  constructor({begin,finish,tell,fail,later,first=50,slice=24}){
+    Object.assign(this,{begin,finish,tell,fail,later,first,slice});this.replay=null
+  }
+  async start(request){
+    this.leave()
+    try{this.replay=this.begin(request)}catch(e){return this.fail(request,e)}
+    return this.step(request,this.first)
+  }
+  async step(request,ms){
+    const replay=this.replay
+    try{
+      if(!replay.advance(ms)){
+        this.tell(request,replay.tick(),replay.ticks())
+        this.later(()=>{if(this.replay===replay)return this.step(request,this.slice)})
+        return
+      }
+    }catch(e){this.leave();return this.fail(request,e)}
+    this.replay=null
+    return this.finish(request,replay)
+  }
+  leave(){this.replay?.free();this.replay=null}
+}
+// End of SaveOpening.
+const saveOpening=new SaveOpening({
+  begin:data=>g.beginSave(data.record,data.state??new Uint8Array(),manifest.build),
+  finish:openSave,
+  tell:({request},tick,ticks)=>send('opening',{request,tick,ticks}),
+  fail:({id,request},e)=>send('invalid',{id,request,reason:message(e)}),
+  // A message to itself is quicker, but the page's messages could wait behind all of them.
+  later:step=>setTimeout(()=>turn(step)),
+})
+// The game goes on with the run of a replay that is at its end.
+async function openSave(data,replay){
+  const {id,request}=data
+  let mine=true
+  try {
+    let until
+    await navigate(next=>{
+      mine=false
+      next.finishSave(replay)
+      until=next.tick()
+      if(data.rewind)next.seek(0)
+    },()=>{
+      if(data.interface&&interfacePack){
+        const prior=renderer.interface_snapshot()
+        try{renderer.interface_restore(data.interface);lastUiStatic=null}
+        catch(e){renderer.interface_restore(prior);lastUiStatic=null;throw e}
+      }
+    })
+    renderer?.seekTiles?.()
+    hold=!renderer?.seekTiles||renderer.tilesFound()?null:{since:now(),draws:0}
+    const nextId=data.restoredView?.external?JSON.parse(data.record).inputs.reduce((n,i)=>{
+       const m=/^action-(\d+)$/.exec(i.id)
+       return m?Math.max(n,Number(m[1])+1):n
+    },1):undefined
+    send('restored',{id,request,nextId,restoredView:data.restoredView?{...data.restoredView,until}:undefined})
+  } catch(e) { send('invalid',{id,request,reason:message(e)}) }
+  finally{if(mine)replay.free()}
+}
 let eventsIndex = 0, lastHud = -90, carry = 0, lastCommittedLook = [0, 0], mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
@@ -944,7 +1007,8 @@ function completeLater(){
   compileLater(owner,()=>owner===renderer,turn).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
 }
 async function render(data) {
-  if (!renderer || suspended) { send('skip'); return }
+  // The page asked for this picture before it heard that the save is open.
+  if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
   if(data.menu||data.stereo||timeline)hold=null
   const rate = hold?0:normal(data.speed,0,16)
@@ -1209,29 +1273,8 @@ async function handle(data) {
       catch(e){send('notice',{text:'Your progress could not be read. '+message(e)})}
       return
     case 'save': return checkpoint(id)
-    case 'restore':
-      try {
-        let until
-        await navigate(next=>{
-          next.openSave(data.record,data.state??new Uint8Array(),manifest.build)
-          until=next.tick()
-          if(data.rewind)next.seek(0)
-        },()=>{
-          if(data.interface&&interfacePack){
-            const prior=renderer.interface_snapshot()
-            try{renderer.interface_restore(data.interface);lastUiStatic=null}
-            catch(e){renderer.interface_restore(prior);lastUiStatic=null;throw e}
-          }
-        })
-        renderer?.seekTiles?.()
-        hold=!renderer?.seekTiles||renderer.tilesFound()?null:{since:now(),draws:0}
-        const nextId=data.restoredView?.external?JSON.parse(data.record).inputs.reduce((n,i)=>{
-           const m=/^action-(\d+)$/.exec(i.id)
-           return m?Math.max(n,Number(m[1])+1):n
-        },1):undefined
-        send('restored',{id,nextId,restoredView:data.restoredView?{...data.restoredView,until}:undefined})
-      } catch(e) { send('invalid',{id,reason:message(e)}) }
-      return
+    case 'restore':return saveOpening.start(data)
+    case 'leaveSave':return saveOpening.leave()
     case 'seek':
       try {await navigate(next=>next.seek(data.tick));send('seeked',{id,tick:g.tick()})}
       catch(e){send('invalid',{id,reason:message(e)})}
@@ -1296,6 +1339,7 @@ async function recover(e,request){
 }
 function fatal(reason){
    suspended=true
+   saveOpening.leave()
    if (g) {try {checkpoint('recovery')}catch{}}
    send('error',{reason,tick:g?.tick()??0})
 }
