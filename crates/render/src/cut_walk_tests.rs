@@ -125,8 +125,6 @@ fn the_sieve_leaves_out_only_what_cannot_be_drawn() {
             let mut e = d.create_command_encoder(&Default::default());
             c.encode_casters(&d, &mut e, &uniform, &source, None, None);
             let casters = c.casters.as_ref().unwrap();
-            let commands = empty(&d, "kept", B::COPY_DST | B::COPY_SRC, c.commands.size() as usize);
-            e.copy_buffer_to_buffer(&c.commands, 0, &commands, 0, commands.size());
             for again in [false, true] {
                 c.clear(&mut e, again);
                 let mut pass = e.begin_compute_pass(&Default::default());
@@ -143,7 +141,7 @@ fn the_sieve_leaves_out_only_what_cannot_be_drawn() {
                 (drawn.concat(), drawn, told)
             };
             let walked = [&casters.sieve, &c.sieve].map(|s| read::<u32>(&d, &q, s.groups())[3]);
-            ([cut(&commands, &casters.compacted, &casters.feedback), cut(&c.commands, &c.compacted, &c.feedback)], walked)
+            ([cut(&casters.commands, &casters.compacted, &casters.feedback), cut(&c.commands, &c.compacted, &c.feedback)], walked)
         });
         let [(a, some), (b, every)] = made;
         assert!(a == b, "frame {n}");

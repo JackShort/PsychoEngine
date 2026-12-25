@@ -38,7 +38,7 @@ pub(super) struct Casters {
     /// cascades drawn then are still in use.
     pub(super) feedback: Buffer,
     /// Their own, so that the shadows can be drawn after the camera's cut.
-    commands: Buffer,
+    pub(super) commands: Buffer,
     /// The camera's output twice, for what it sees and for what only shadows
     /// show, and a floor for every placement beside it.
     pub(super) compacted: Buffer,
@@ -73,7 +73,7 @@ impl Casters {
             grants: like("caster output grants", &c.grants, kept),
             placements: like("caster transforms", &c.placements, B::STORAGE | B::COPY_DST),
             feedback: like("caster demand", &c.feedback, kept),
-            commands: like("caster indexed indirect", &c.commands, B::STORAGE | B::INDIRECT),
+            commands: like("caster indexed indirect", &c.commands, B::STORAGE | B::INDIRECT | B::COPY_SRC),
             // More than that, since cells of a large world come and go, and houses break.
             compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, (c.kept.room + rows::roomy(Self::wants(c), 1 << 16, Self::most(c))) * 4),
             front: c.kept.room,
