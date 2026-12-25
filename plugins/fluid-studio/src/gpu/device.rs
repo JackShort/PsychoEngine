@@ -60,7 +60,7 @@ impl Gpu {
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
         let adapter = ready(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
         let want = w::DeviceDescriptor { label: Some("fluid studio"), required_limits: adapter.limits(), ..Default::default() };
-        let (device, queue) = ready(adapter.request_device(&want)).map_err(|e| e.to_string())?;
+        let (device, queue) = ready(render::broken_off::request_device(&adapter, &want)).map_err(|e| e.to_string())?;
         Self::new((adapter.get_info(), device, queue))
     }
     /// Errors of the device reach nobody unless somebody asks.

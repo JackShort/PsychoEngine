@@ -99,9 +99,21 @@ struct Cli {
     film_worker: Option<PathBuf>,
     tool: Option<(tools::Run, PathBuf)>,
 }
-fn arguments() -> Res<Option<Cli>> {
+impl Cli {
+    /// Whether somebody or something keeps what this run draws or counts, so that it
+    /// must know of work the system broke off. See `render::broken_off`.
+    /// Every argument is named here: a new kind of run has to say which it is.
+    fn keeps_results(&self) -> bool {
+        let Self { content: _, data: _, profile: _, graphics_memory: _, output: _, window_mode: _, size: _, audio: _, report: _, crash_test: _, script, route, preview_worker, #[cfg(feature = "path-tracer")] film_worker, tool } = self;
+        #[cfg(feature = "path-tracer")]
+        if film_worker.is_some() {
+            return true;
+        }
+        script.is_some() || route.is_some() || preview_worker.is_some() || tool.is_some()
+    }
+}
+fn arguments(mut args: impl Iterator<Item = String>) -> Res<Option<Cli>> {
     let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None, #[cfg(feature = "path-tracer")] film_worker: None, tool: None };
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -391,6 +403,8 @@ impl Host {
                 let view = live.shell.runtime.view.as_mut().ok_or("no renderer")?;
                 view.pump();
                 match view.take_capture()? {
+                    // Scripted play can't go back to draw it again.
+                    Some(_) if render::broken_off::total() > 0 => return Err(format!("{}. Run the script again when less runs beside it", render::broken_off::WHY)),
                     Some(image) => {
                         png(&path, &image)?;
                         // An extended frame clips at white in the PNG. Its
@@ -855,9 +869,12 @@ impl ApplicationHandler for Host {
 }
 
 fn run() -> Res<()> {
-    let Some(cli) = arguments()? else {
+    let Some(cli) = arguments(std::env::args().skip(1))? else {
         return Ok(());
     };
+    if cli.keeps_results() {
+        render::broken_off::listen();
+    }
     if let Some(dir) = &cli.preview_worker {
         return preview_worker::run(dir);
     }
@@ -926,5 +943,25 @@ pub fn launch(register_plugins: fn()) -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_whose_results_are_kept_hears_of_lost_work_and_a_game_does_not() {
+        let keeps = |line: &str| arguments(line.split_whitespace().map(str::to_owned)).unwrap().unwrap().keeps_results();
+        for game in ["", "game", "game --data saves --profile high --size 960x540 --window-mode windowed --audio null --output sdr", "game --crash-test panic"] {
+            assert!(!keeps(game), "{game}");
+        }
+        for kept in ["--preview-worker work", "game --script play.json", "game --route route.json --report report.json"] {
+            assert!(keeps(kept), "{kept}");
+        }
+        #[cfg(feature = "path-tracer")]
+        assert!(keeps("game --film-worker work"));
+        #[cfg(feature = "fluid-studio")]
+        assert!(keeps(&format!("--tool {} work", pe_fluid_studio::order::TOOL)));
     }
 }

@@ -19,6 +19,7 @@ pub mod interface_host;
 pub mod ipc;
 pub mod session;
 pub mod terrain_erode;
+mod whole;
 
 use crate::bundle::Res;
 use serde_json::{Value, json};
@@ -290,7 +291,7 @@ pub fn run(dir: &Path) -> Res<()> {
 /// local IPC endpoint, FIFO GPU queue, heartbeat loop, cancellation, and cleanup.
 pub fn run_with_config<F, H>(dir: &Path, config: WorkerConfig, make_handler: F) -> Res<()>
 where
-    F: FnOnce() -> H + Send + 'static,
+    F: Fn() -> H + Send + 'static,
     H: FnMut(&Value, &AtomicBool, &ProgressTracker) -> Res<Value>,
 {
     let channel = dir
@@ -310,7 +311,7 @@ where
         .name("preview-gpu".into())
         .stack_size(16 << 20)
         .spawn(move || {
-            let mut handler = make_handler();
+            let mut worker = whole::Whole::new(make_handler, render::broken_off::total);
             while let Some(job) = gpu_state.next_job(config.idle_timeout) {
                 let reply = if gpu_state.closing.load(Ordering::Acquire) {
                     ipc::error_reply(true, "Preview is closing")
@@ -318,7 +319,8 @@ where
                     ipc::error_reply(false, "Capture cancelled")
                 } else {
                     job.queued.store(false, Ordering::Release);
-                    match handler(&job.req, &job.cancelled, &gpu_state.progress) {
+                    let stop = || job.cancelled.load(Ordering::Acquire);
+                    match worker.run(stop, |handler| handler(&job.req, &job.cancelled, &gpu_state.progress)) {
                         Ok(out) => out,
                         Err(err) => {
                             ipc::error_reply(gpu_state.closing.load(Ordering::Acquire), &err)
@@ -327,6 +329,11 @@ where
                 };
                 deliver_or_cleanup(&job, reply);
                 gpu_state.finish_job();
+                if worker.spent {
+                    // The next request starts a program of its own. This answer has to leave first.
+                    thread::sleep(Duration::from_millis(500));
+                    gpu_state.request_shutdown();
+                }
             }
             // Idle shutdown or explicit close: wake accept loop so process exits cleanly.
             gpu_endpoint.wake_for_shutdown();
@@ -542,6 +549,7 @@ mod tests {
         };
         let handle = thread::spawn(move || {
             run_with_config(&server_dir, cfg, move || {
+                let (started_h, saw_cancel_h) = (started_h.clone(), saw_cancel_h.clone());
                 move |_req: &Value, cancelled: &AtomicBool, _progress: &ProgressTracker| {
                     started_h.store(true, Ordering::Release);
                     for _ in 0..200 {

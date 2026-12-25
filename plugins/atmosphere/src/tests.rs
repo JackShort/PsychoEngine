@@ -1120,7 +1120,7 @@ fn wgpu_all_10_pipelines_and_bind_groups_validate_against_core_group0() {
             return;
         }
     };
-    let opened = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()));
+    let opened = wait(render::broken_off::request_device(&adapter, &wgpu::DeviceDescriptor::default()));
     let (device, queue) = opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}"));
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

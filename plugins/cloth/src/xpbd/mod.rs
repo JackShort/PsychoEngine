@@ -4843,7 +4843,7 @@ pub(crate) mod tests {
             return None;
         }
         let desc = w::DeviceDescriptor { label: Some("cloth test device"), required_limits, ..Default::default() };
-        let opened = wait(None, adapter.request_device(&desc));
+        let opened = wait(None, render::broken_off::request_device(&adapter, &desc));
         Some(opened.unwrap_or_else(|e| panic!("{} did not open on {}: {e}", info.name, info.backend)))
     }
 

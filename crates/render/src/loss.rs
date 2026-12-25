@@ -71,7 +71,7 @@ fn a_removed_device_says_so() {
     let instance = w::Instance::new(w::InstanceDescriptor { backends: w::Backends::DX12, ..w::InstanceDescriptor::new_without_display_handle() });
     let options = w::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() };
     let adapter = crate::render::native::wait(None, instance.request_adapter(&options)).unwrap();
-    let (device, _queue) = crate::render::native::wait(None, adapter.request_device(&Default::default())).unwrap();
+    let (device, _queue) = crate::render::native::wait(None, crate::broken_off::request_device(&adapter, &Default::default())).unwrap();
     let witness = Witness::of(&device);
     assert_eq!(witness.reason(), None);
     assert!(remove(&device));

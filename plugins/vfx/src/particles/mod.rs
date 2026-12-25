@@ -753,7 +753,7 @@ mod tests {
                 return None;
             }
         };
-        let opened = wait(None, adapter.request_device(&w::DeviceDescriptor::default()));
+        let opened = wait(None, render::broken_off::request_device(&adapter, &w::DeviceDescriptor::default()));
         Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
     }
 

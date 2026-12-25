@@ -2302,8 +2302,13 @@ fn trace_view(r: &mut Renderer, game: &Game, trace: Trace<'_>, present: &dyn Fn(
 fn sample_view(r: &Renderer, game: &Game, trace: Trace<'_>, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
     use super::diagnose::wait_on;
     let read = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
+    let before = render::broken_off::total();
     let mut report = read(wait_on(r, r.path_start(game, &trace.options.to_string()))?)?;
     while report["done"].is_null() {
+        // The worker begins again, so more samples would be for nothing.
+        if render::broken_off::total() != before {
+            return Err(render::broken_off::WHY.into());
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
