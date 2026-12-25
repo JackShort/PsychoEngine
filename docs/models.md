@@ -76,11 +76,25 @@ Coordinates are right-handed metres with Y up. Entity roots use terrain-relative
 | `roughness`, `metallic` | Values from 0 to 1 for untextured primitives and meshes. Defaults are 0.55 and 0. Imported models use their material factors. |
 | `material`, `repeat` | An optional project surface replaces the base, normal, roughness and metal maps. Apply to individual geometry. `repeat` scales UVs between 0.001 and 1024. |
 | `emission`, `opacity` | Emission adds colored light from 0 to 128, subject to any imported emissive mask. Opacity multiplies down the hierarchy and defaults to 1. Transparent pieces draw back to front by piece centre. |
+| `sortOffset` | Metres added to that distance, 0 by default. See [the order of see-through things](#the-order-of-see-through-things). Adds up through nested parts. |
 | `visible`, `castsShadow`, `gi` | Default true. A disabled group blocks that feature for its descendants. GI uses proxy geometry. Shadows use the selected mesh level. |
 | `receivesDecals` | Default true. False keeps [projected decals](lighting-depth.md#decals) off the piece and its descendants. Set it on characters and vehicles, so that the footprints, tracks and scorch marks they cross do not climb their feet and wheels. |
 | `shadowOnly` | Default false. The piece and its descendants cast shadows but appear in no view and in no bounce light. Use it for a simpler caster in place of a detailed model, or for a cutout that gives smoke or other translucent cards a shadow. A `masked` material's cutout applies. Needs `castsShadow` and cannot be part of a viewmodel. |
 
 An entity can contain up to 2,048 Visual nodes and nest 16 levels. Repeated primitives or model IDs share vertex and index data. Keep a moving assembly under one driver or body. Static child entities follow the nearest driving ancestor through any intervening static transforms. A child can start its own clip using its authored Visual. For script control of clip clocks, markers or root motion, put the model directly on the driven entity as its top-level Visual.
+
+### The order of see-through things
+
+Translucent pieces draw from back to front by the distance of their centre from the eye. That goes wrong where two of them share a place: smoke round a flame, a decal of light on glass, the cards of one explosion. The nearer centre can change from frame to frame, and one piece then jumps in front of the other.
+
+`sortOffset` adds metres to that distance and moves nothing else. Below 0 a piece draws later, over what stands nearer. Above 0 it draws earlier. Set it on a `Visual` or let a script change it:
+
+```js
+// The flame keeps in front of its smoke from every side
+return {actors:{flame:{sortOffset:-0.5}}}
+```
+
+The offset of a script adds to that of the scene. To keep a group in one order while its members move or grow, give each the difference between the distance that it should count as and the distance of its centre. Opaque pieces, shadows and particles ignore it.
 
 ## Import local and licensed assets
 

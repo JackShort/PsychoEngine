@@ -214,7 +214,7 @@ interface TransformSnapshot {
   local?:{translation:Vec3,rotation:Quat,scale:Vec3}
 }
 interface VisualSnapshot {
-  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number,
+  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number, sortOffset?:number,
   roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
   layerBlend?:number, layerBlendOffset?:number,
   materials?:Record<string,MaterialOverrideSnapshot>
@@ -350,6 +350,8 @@ interface ActorChange {
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
+  /** Metres added to the distance by which see-through pieces are sorted. Below 0 the actor draws later, over things that stand nearer. */
+  sortOffset?:number,
   roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
   materials?:Record<string,MaterialOverride|null>,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
@@ -436,7 +438,7 @@ interface BehaviorContext extends GameContext {
 type ActorSnapshot = Data & Partial<BodySnapshot> & {
   handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
   translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
-  tint?:Vec3, emission?:number, opacity?:number,
+  tint?:Vec3, emission?:number, opacity?:number, sortOffset?:number,
   roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean, layerBlend?:number, layerBlendOffset?:number,
   materials?:Record<string,MaterialOverrideSnapshot>,
   light?:LightSnapshot, emitter?:EmitterSnapshot,

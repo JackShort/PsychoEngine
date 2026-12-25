@@ -467,6 +467,47 @@ fn translucency_sorts_back_to_front_and_all_light_boxes_are_handed_on() {
 }
 
 #[test]
+fn a_sort_offset_moves_only_the_order_of_what_is_see_through() {
+    // Seen from +z, so without offsets the far end of the row draws first.
+    let mut p = project(json!([
+        {"id":"far","name":"far","components":{"Driver":{},"Visual":{"kind":"box","opacity":0.5,"translation":[0,0,-2]}}},
+        {"id":"middle","name":"middle","components":{"Driver":{},"Visual":{"kind":"box","opacity":0.5}}},
+        {"id":"near","name":"near","components":{"Driver":{},"Visual":{"parts":[
+            {"kind":"box","opacity":0.5,"translation":[0,0,2]},
+            {"kind":"box","opacity":0.5,"translation":[0,0,2.5]}
+        ]}}}
+    ]));
+    let order = |p: &Project, moved: &[(&str, f32)]| {
+        let mut manifest = Manifest::default();
+        let mut stream = Stream::default();
+        triangle(&mut manifest, &mut stream, "box");
+        manifest.visuals.slots = vec![0; 4];
+        let mut plan = Planner::new(p, &manifest, &mut stream).unwrap();
+        plan.extract(&manifest.visuals, &camera(), 0., true, false, 1, None, |id| {
+            let &(_, sort_offset) = moved.iter().find(|m| m.0 == id)?;
+            Some(world::Presentation { sort_offset, ..Default::default() })
+        });
+        plan.instances.iter().take(4).map(|v| v.current[2].w).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&p, &[]), [-2., 0., 2., 2.5]);
+    // A script brings the farthest to the front, and it stays where it is.
+    assert_eq!(order(&p, &[("far", -4.)]), [0., 2., -2., 2.5]);
+    // More than the distance to the eye still sorts.
+    assert_eq!(order(&p, &[("far", -4000.), ("middle", -5000.)]), [2., 2.5, -2., 0.]);
+    // Set in the scene it holds for all parts below and adds to theirs and to the script's.
+    let near = p.scene.entities[2].components.visual.as_mut().unwrap();
+    near.sort_offset = 3.;
+    assert_eq!(order(&p, &[]), [-2., 2., 2.5, 0.]);
+    near_part(&mut p).sort_offset = 6.;
+    assert_eq!(order(&p, &[]), [2.5, -2., 2., 0.]);
+    assert_eq!(order(&p, &[("near", -3.)]), [2.5, -2., 0., 2.]);
+}
+/// The last part of the last entity.
+fn near_part(p: &mut Project) -> &mut Visual {
+    p.scene.entities[2].components.visual.as_mut().unwrap().parts.last_mut().unwrap()
+}
+
+#[test]
 fn animation_previous_pose_script_override_detail_and_camera_seek() {
     let p = project(
         json!([{"id":"rig","name":"Rig","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"move"}}}]),

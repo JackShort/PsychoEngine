@@ -30,7 +30,7 @@ fn component_of(field:&str)->Option<&'static str>{
     Some(match field{
         "translation"|"rotation"|"scale"|"snap"=>"Transform",
         "clip"|"seconds"|"animation"=>"Animation",
-        "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
+        "visible"|"opacity"|"sortOffset"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
         "light"=>"Light","emitter"=>"Emitter",
         "enabled"|"velocity"|"angularVelocity"|"impulse"|"force"|"torque"|"actions"|"navigate"|"mass"|"inertia"|"inertiaOrientation"|"centerOfMass"|"massProperties"=>"Body",
         _=>return None,
@@ -352,7 +352,7 @@ impl<'a> Changeset<'a>{
                     }
                 }
                 "at"=>{change.insert("translation".into(),v.clone());}
-                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"|"clip"|"seconds"=>{
+                "translation"|"rotation"|"scale"|"visible"|"opacity"|"sortOffset"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"|"clip"|"seconds"=>{
                     change.insert(k.clone(),v.clone());
                 }
                 "Visual"|"Body"|"Animation"=>{

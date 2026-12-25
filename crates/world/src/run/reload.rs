@@ -244,6 +244,7 @@ impl Run{
                             || old_authored.map(|e|&e.components.visual)!=new_authored.map(|e|&e.components.visual)
                         {
                             merged.tint=fresh_pose.tint;
+                            merged.sort_offset=fresh_pose.sort_offset;
                             merged.roughness=fresh_pose.roughness;
                             merged.metallic=fresh_pose.metallic;
                             merged.wetness=fresh_pose.wetness;

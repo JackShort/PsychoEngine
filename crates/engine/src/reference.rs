@@ -108,6 +108,7 @@ pub fn component(name:&str)->Result<Value>{
             "segments":{"type":"integer","minimum":3,"maximum":128},"tube":{"type":"number","minimum":0.001,"exclusiveMaximum":0.5},
             "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"},
             "shadowOnly":{"type":"boolean","default":false,"description":"Cast shadows without appearing in any view or in bounce light. Inherited by nested parts."},
+            "sortOffset":{"type":"number","minimum":-10000,"maximum":10000,"default":0,"description":"Metres added to the distance by which see-through pieces are sorted. Below 0 the piece draws later, over things that stand nearer. Adds up through nested parts."},
             "receivesDecals":{"type":"boolean","default":true,"description":"Let projected decals paint this geometry. False keeps ground marks off things that move over them. Inherited by nested parts."},
             "form":{"type":["string","null"],"enum":["whole","broken",null],"description":"State of a breakable model that this node shows. The simulation swaps whole for broken when the first piece comes off. destruction.breakable makes the broken model and sets both."},
             "viewmodel":{"type":"boolean","default":false,"description":"Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip, isolated depth). Inherited by nested parts."},

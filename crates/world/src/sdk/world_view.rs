@@ -387,6 +387,9 @@ fn component_val<'a>(
             set(cx, o, "visible", Val::bool(pose.visible))?;
             set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
             set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            if pose.sort_offset != 0. {
+                set(cx, o, "sortOffset", Val::num(f64::from(pose.sort_offset)))?;
+            }
             if let Some(v) = pose.roughness {
                 set(cx, o, "roughness", Val::num(f64::from(v)))?;
             }
@@ -498,6 +501,9 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
             set(cx, o, "tint", tint)?;
             set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
             set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            if pose.sort_offset != 0. {
+                set(cx, o, "sortOffset", Val::num(f64::from(pose.sort_offset)))?;
+            }
             if let Some(v) = pose.roughness {
                 set(cx, o, "roughness", Val::num(f64::from(v)))?;
             }
@@ -603,6 +609,7 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                         }
                         "emission" => set(cx, o, "emission", Val::num(f64::from(pose.emission)))?,
                         "opacity" => set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?,
+                        "sortOffset" => set(cx, o, "sortOffset", Val::num(f64::from(pose.sort_offset)))?,
                         "roughness" => {
                             if let Some(v) = pose.roughness {
                                 set(cx, o, "roughness", Val::num(f64::from(v)))?;

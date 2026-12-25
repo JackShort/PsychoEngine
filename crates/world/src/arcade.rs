@@ -114,6 +114,8 @@ pub struct Presentation{
  pub translation:[f32;3],pub rotation:[f32;4],pub scale:[f32;3],pub visible:bool,
  #[serde(default="all_sections",skip_serializing_if="is_all_sections")] pub section_mask:u32,
  pub clip:Option<String>,pub seconds:f32,pub tint:[f32;3],pub emission:f32,pub opacity:f32,
+ /// Metres added to the distance by which see-through pieces are sorted, on top of what the `Visual` says.
+ #[serde(default,skip_serializing_if="unmoved")] pub sort_offset:f32,
  #[serde(default,skip_serializing_if="Option::is_none")] pub roughness:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub metallic:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub wetness:Option<f32>,
@@ -124,11 +126,11 @@ pub struct Presentation{
  /// Set only in what [`State::presentation`] returns, for a model that has broken.
  #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
-crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,
+crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,sort_offset,
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
 crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces,MaterialOverride);
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -813,7 +815,7 @@ struct Change{
     animation:Option<Box<crate::visual::AnimationChange>>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
     visible:Option<bool>,section_mask:Option<u32>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
-    emission:Option<f32>,opacity:Option<f32>,
+    emission:Option<f32>,opacity:Option<f32>,sort_offset:Option<f32>,
     #[serde(default,deserialize_with="deserialize_nullable")]roughness:Option<Option<f32>>,
     #[serde(default,deserialize_with="deserialize_nullable")]metallic:Option<Option<f32>>,
     #[serde(default,deserialize_with="deserialize_nullable")]wetness:Option<Option<f32>>,
@@ -865,6 +867,7 @@ impl Presentation{
         Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation,scale:mix(old.scale,self.scale),
             seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
             opacity:old.opacity+(self.opacity-old.opacity)*t,
+            sort_offset:old.sort_offset+(self.sort_offset-old.sort_offset)*t,
             roughness:opt_lerp(old.roughness,self.roughness),
             metallic:opt_lerp(old.metallic,self.metallic),
             wetness:opt_lerp(old.wetness,self.wetness),
@@ -877,6 +880,7 @@ impl Presentation{
         let ok=|a:&[f32],lo,hi|a.iter().all(|v| (lo..=hi).contains(v));
         if !ok(&self.translation,-100_000.,100_000.)||!ok(&self.scale,0.0001,1000.)||!ok(&self.tint,0.,64.)||
             !ok(&[self.emission],0.,1e4)||!ok(&[self.opacity],0.,1.)||!ok(&[self.seconds],0.,1e6)||
+            !ok(&[self.sort_offset],-crate::visual::MAX_SORT_OFFSET,crate::visual::MAX_SORT_OFFSET)||
             self.roughness.is_some_and(|v|!(0.0..=1.0).contains(&v))||
             self.metallic.is_some_and(|v|!(0.0..=1.0).contains(&v))||
             self.wetness.is_some_and(|v|!(0.0..=1.0).contains(&v))||
@@ -890,10 +894,12 @@ impl Presentation{
         Ok(())
     }
 }
+fn unmoved(x:&f32)->bool{*x==0.}
 fn apply_visual_material(pose:&mut Presentation,c:&Change)->Result<()>{
     if c.layer_blend.flatten().is_some()&&c.layer_blend_offset.flatten().is_some(){
         return Err("cannot set both layerBlend and layerBlendOffset in the same change".into());
     }
+    if let Some(v)=c.sort_offset{pose.sort_offset=v;}
     if let Some(v)=c.roughness{pose.roughness=v;}
     if let Some(v)=c.metallic{pose.metallic=v;}
     if let Some(v)=c.wetness{pose.wetness=v;}
@@ -2683,6 +2689,26 @@ mod tests{
         let mut bad=door(&format!("return {{step(f){{return {{joints:{src}}}}}}}"));
         let error=bad.advance(1).unwrap_err();
         assert!(error.contains(expect),"{error}");
+    }
+ }
+ #[test]fn a_script_moves_an_actor_in_the_order_of_see_through_things(){
+    let mut plain=start("return {step(f){return {actors:{mover:{translation:[f.tick,0,0]}}}}}");
+    plain.advance(2).unwrap();
+    assert!(!serde_json::to_string(&plain.state).unwrap().contains("sortOffset"));
+    let mut r=start(r#"return {step(f){
+        if(f.tick===1)return {actors:{mover:{sortOffset:-4}}}
+        if(f.tick===2)return {actors:{mover:{sortOffset:-6}},state:{seen:f.actors.mover.sortOffset}}
+        if(f.tick===3)return {actors:{mover:{sortOffset:2,snap:true}}}
+        return {actors:{mover:{sortOffset:0}}}
+    }}"#);
+    let at=|r:&Run,part:f32|r.state.presentation("mover",part).unwrap().sort_offset;
+    r.step().unwrap();assert_eq!(at(&r,1.),-4.);
+    r.step().unwrap();assert_eq!((at(&r,1.),at(&r,0.5)),(-6.,-5.));
+    assert_eq!(r.state.play.as_ref().unwrap().state["seen"],-4);
+    r.step().unwrap();assert_eq!((at(&r,1.),at(&r,0.5)),(2.,2.));
+    r.step().unwrap();assert_eq!(at(&r,1.),0.);
+    for bad in ["-10001","10001","'near'"]{
+        assert!(start(&format!("return {{step(f){{return {{actors:{{mover:{{sortOffset:{bad}}}}}}}}}}}")).step().is_err(),"{bad}");
     }
  }
  #[test]fn runtime_actor_material_overrides_interpolate_reset_and_keep_digest_stable(){

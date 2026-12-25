@@ -699,6 +699,8 @@ struct Part {
     casts: bool,
     shadow_only: bool,
     decals: bool,
+    /// Metres to add to the distance by which its see-through pieces are sorted.
+    sort_offset: f32,
     gi: bool,
     viewmodel: bool,
     section_mask: u32,
@@ -932,6 +934,7 @@ impl Root {
         casts: bool,
         shadow_only: bool,
         decals: bool,
+        sort_offset: f32,
         gi: bool,
         viewmodel: bool,
         viewmodel_shadow: bool,
@@ -953,6 +956,7 @@ impl Root {
         let casts = casts && v.casts_shadow;
         let shadow_only = shadow_only || v.shadow_only;
         let decals = decals && v.receives_decals;
+        let sort_offset = sort_offset + v.sort_offset;
         let gi = gi && v.gi && !shadow_only;
         let form = v.form.or(form);
         self.breaks |= form == Some(Form::Broken);
@@ -1044,6 +1048,7 @@ impl Root {
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
                 shadow_only,
                 decals,
+                sort_offset,
                 gi: if viewmodel { false } else { gi },
                 viewmodel,
                 section_mask: v.section_mask,
@@ -1091,7 +1096,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, decals, gi, viewmodel, viewmodel_shadow, false, form, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, decals, sort_offset, gi, viewmodel, viewmodel_shadow, false, form, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1206,6 +1211,15 @@ impl Program {
             _ => Self::Plain,
         }
     }
+}
+/// The number by which a see-through piece is sorted, from the square of its
+/// distance and the metres to add to it. A piece may end up behind the eye.
+fn sorted_at(squared: f32, offset: f32) -> f32 {
+    if offset == 0. {
+        return squared;
+    }
+    let at = squared.sqrt() + offset;
+    at * at.abs()
 }
 /// One draw of a piece in one list. Most pieces are in several, and sorting
 /// moves the rows, so the instance itself stays in one place.
@@ -1711,6 +1725,7 @@ impl Planner {
                     true,
                     false,
                     true,
+                    0.,
                     true,
                     false,
                     false,
@@ -3156,7 +3171,7 @@ impl Planner {
                         let item = Pending {
                             start,
                             count,
-                            distance: bc.distance_squared(view.eye),
+                            distance: sorted_at(bc.distance_squared(view.eye), part.sort_offset + state.sort_offset),
                             object: object_row,
                             program,
                             masked: made.masked,
