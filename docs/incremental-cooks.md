@@ -76,7 +76,7 @@ The same city on 25 December 2026, with pages that are named by their contents a
 
 | | Before | After |
 | --- | --- | --- |
-| Picture after office 0, 20 or 39 changed, from a cold start | 37 to 63 s, 53 s in the middle | 17 to 32 s, 25 s in the middle |
+| Picture after office 0, 20 or 39 changed, from a cold start | 34 to 63 s, 50 s in the middle | 17 to 32 s, 25 s in the middle |
 | Files that a preview writes for it | 19,700 | 490 |
 | Picture when nothing changed, from a cold start | 7.5 to 12 s | 7 to 12 s |
 | Preparing a picture, nothing kept | 90 to 134 s | 84 to 131 s |
