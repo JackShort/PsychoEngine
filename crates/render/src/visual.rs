@@ -3948,7 +3948,7 @@ impl Visuals {
             let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, most);
             let mut r = crate::residency::Residency::new(budget, BLOCK, &clustered);
             r.coarse = manifest.visuals.hierarchy.iter().flat_map(|g| g.coarse_pages()).collect();
-            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, r.0 as usize * BLOCK + r.1 as usize * 4)).collect();
+            r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, [r.0, r.1])).collect();
             r
         });
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
@@ -4086,13 +4086,16 @@ impl Visuals {
             let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
             // The clock that `need` reads, where the page is as good as wanted.
             let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
+            let spare=self.spare(id);
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.blocks()>pool_v as usize||words>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
-            let Some(room)=residency.admit(id,stream.blocks()as u32,words as u32,frame,&demand)else{
+            let size=[stream.blocks()as u32,words as u32];
+            let room=if spare{residency.admit_spare(id,size[0],size[1],frame)}else{residency.admit(id,size[0],size[1],frame,&demand)};
+            let Some(room)=room else{
                 // Every resident page is still in use. Keep the parent and
                 // let the client ask again once the cut lets one go.
                 self.released.push(id);
@@ -4750,11 +4753,14 @@ impl Visuals {
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported,error_scale)
         }
     }
-    /// Bytes that missing hierarchy pages may take now, how many of them are
-    /// free as it is, and the size of each such page. Other pages always have
-    /// room.
-    pub fn vacancy(&self)->([usize;2],Option<&BTreeMap<u32,usize>>){
-        self.residency.as_ref().map_or(([usize::MAX;2],None),|r|([r.vacancy(&self.need()),r.free()],Some(&r.sizes)))
+    /// The pool, and the room that missing hierarchy pages may take in it now:
+    /// all of it, and what is free as it is.
+    pub fn vacancy(&self)->Option<(&crate::residency::Residency,[crate::residency::Room;2])>{
+        self.residency.as_ref().map(|r|(r,[r.vacancy(&self.need()),r.free()]))
+    }
+    /// Whether a page is known to be only handy, and nothing that a view waits for.
+    fn spare(&self,page:u32)->bool{
+        self.cuts.as_ref().is_some_and(|c|c.handy(page,self.planner.ahead.pages.contains(&page)))
     }
     pub fn residency_report(&self)->Value{
         let Some(r)=&self.residency else{return Value::Null};
