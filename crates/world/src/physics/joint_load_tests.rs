@@ -369,6 +369,10 @@ fn net(n: usize, load: f32, ropes: bool) -> Physics {
 /// of `load` kg lying on it. They start in balance: from one to the next the
 /// slope changes by `bend`. The hinges have `limits`.
 fn bridge(planks: usize, load: f32, bend: f64, limits: Option<[f32; 2]>) -> Physics {
+    bridge_in(planks, load, bend, limits, PhysicsConfig::default().substeps)
+}
+
+fn bridge_in(planks: usize, load: f32, bend: f64, limits: Option<[f32; 2]>, substeps: u8) -> Physics {
     let name = |i: usize| format!("plank{i:02}");
     let (wide, gap) = (0.3f64, 0.02f64);
     let end = |i: usize| {
@@ -391,7 +395,7 @@ fn bridge(planks: usize, load: f32, bend: f64, limits: Option<[f32; 2]>) -> Phys
             joints.push(Joint { a, b, anchor_a, anchor_b, kind, ..Joint::default() });
         }
     }
-    let mut w = Physics::new(PhysicsConfig { joints, ..Default::default() }).unwrap();
+    let mut w = Physics::new(PhysicsConfig { joints, substeps, ..Default::default() }).unwrap();
     w.insert("posts", &solid(sphere(0.02)), [0.; 3], IDENTITY).unwrap();
     for i in 0..planks {
         let (a, b) = (end(i), end(i + 1));
@@ -417,6 +421,20 @@ fn a_net_with_a_heavy_load_stays_at_rest() {
         fastest(&mut ropes, 100);
         let [speed, turn] = fastest(&mut ropes, 100);
         assert!(speed < 0.01 && turn < 0.2, "{n} by {n} of ropes with {load} kg: {speed} m/s, {turn} rad/s");
+    }
+}
+
+/// A straight bridge can only carry a load with a very hard pull, which turns the
+/// light planks fast. Shorter substeps follow a harder pull.
+#[test]
+fn a_long_straight_bridge_comes_to_rest_under_a_load() {
+    for (load, substeps) in [(80., 4), (200., 8)] {
+        let mut w = bridge_in(24, load, 0., None, substeps);
+        fastest(&mut w, 300);
+        let [speed, turn] = fastest(&mut w, 100);
+        assert!(speed < 0.5 && turn < 1., "{load} kg, {substeps} substeps: {speed} m/s, {turn} rad/s");
+        let lowest = w.poses().map(|(_, pose)| pose.translation[1]).fold(0f32, f32::min);
+        assert!(lowest > -0.3, "{load} kg, {substeps} substeps: {lowest} m");
     }
 }
 
