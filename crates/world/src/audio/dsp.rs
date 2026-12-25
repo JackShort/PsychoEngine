@@ -20,6 +20,7 @@ pub(super) fn sin(turns: f32) -> f32 {
     t[i] + (t[i + 1] - t[i]) * (u - i as f32)
 }
 
+#[derive(Clone)]
 enum Lane {
     Fixed(f32),
     Parameter { slot: usize, scale: f32, bias: f32 },
@@ -56,6 +57,56 @@ impl Lane {
             }
         }
     }
+    /// Lowest and highest value from sample `i` to `j`, while the parameters
+    /// go from `now` to `then`.
+    fn span(&self, i: u32, j: u32, now: &[f32], then: &[f32]) -> [f32; 2] {
+        match self {
+            Self::Fixed(v) => [*v; 2],
+            Self::Parameter { slot, scale, bias } => {
+                let [a, b] = [now, then].map(|p| p[*slot] * *scale + *bias);
+                [a.min(b), a.max(b)]
+            }
+            Self::Curve { keys, .. } => {
+                let value = |t: u32| {
+                    let next = keys.partition_point(|k| k.0 <= t);
+                    match (next.checked_sub(1).map(|k| keys[k]), keys.get(next)) {
+                        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * ((t - a.0) as f32 / (b.0 - a.0) as f32),
+                        (Some(k), None) => k.1,
+                        (None, _) => keys[0].1,
+                    }
+                };
+                let between = keys.iter().filter(|k| i < k.0 && k.0 < j).map(|k| k.1);
+                [i, j].map(value).into_iter().chain(between).fold([f32::MAX, f32::MIN], |[a, b], v| [a.min(v), b.max(v)])
+            }
+        }
+    }
+    /// The value `k` samples after `i`, where `param` knows the parameters.
+    fn ahead(&mut self, i: u32, k: u32, param: &impl Fn(usize, u32) -> f32) -> f32 {
+        match self {
+            Self::Parameter { slot, scale, bias } => param(*slot, k) * *scale + *bias,
+            _ => self.at(i.saturating_add(k), &[]),
+        }
+    }
+    /// Whether it keeps its value from sample `i` to `j` with constant parameters.
+    fn holds(&self, i: u32, j: u32) -> bool {
+        match self {
+            Self::Curve { keys, .. } => j <= keys[0].0 || keys[keys.len() - 1].0 <= i,
+            _ => true,
+        }
+    }
+    /// The next sample may be an earlier one.
+    fn rewind(&mut self) {
+        if let Self::Curve { index, .. } = self {
+            *index = 0
+        }
+    }
+}
+/// A tail that has fallen by 80 dB is over: time constants until then.
+const FADED: f32 = 9.21;
+/// Samples until feedback of `gain` every `length` samples has faded.
+fn echoes(length: usize, gain: f32) -> f32 {
+    let gain = gain.abs();
+    length as f32 * if gain < 1e-4 { 1. } else { 1. + (FADED / -gain.ln()).ceil() }
 }
 fn blep(t: f32, dt: f32) -> f32 {
     if t < dt {
@@ -103,18 +154,60 @@ impl Oscillator {
         }
         Vec2::splat(v)
     }
+    /// Go on by a sum of the frequencies of each sample, or back.
+    fn go(&mut self, hz: f64) {
+        self.phase = (self.phase + hz / f64::from(RATE)).rem_euclid(1.);
+        // The remainder of a tiny negative number rounds to the whole.
+        if self.phase >= 1. {
+            self.phase = 0.
+        }
+    }
 }
 struct Noise {
+    seed: u32,
     state: u32,
     color: Color,
     memory: [f32; 3],
 }
+fn scramble(mut n: u32) -> u32 {
+    n ^= n << 13;
+    n ^= n >> 17;
+    n ^= n << 5;
+    n
+}
+/// The state `n` steps after `state`. A step is linear in the bits, so the
+/// table holds what 1, 2, 4 and so on steps make of each bit.
+fn leap(mut state: u32, n: u32) -> u32 {
+    static STEPS: OnceLock<[[u32; 32]; 32]> = OnceLock::new();
+    let go = |rows: &[u32; 32], x: u32| (0..32).filter(|b| x >> b & 1 == 1).fold(0, |sum, b| sum ^ rows[b]);
+    let steps = STEPS.get_or_init(|| {
+        let mut out = [std::array::from_fn(|b| scramble(1 << b)); 32];
+        for k in 1..32 {
+            out[k] = out[k - 1].map(|x| go(&out[k - 1], x))
+        }
+        out
+    });
+    for (k, rows) in steps.iter().enumerate() {
+        if n >> k & 1 == 1 {
+            state = go(rows, state)
+        }
+    }
+    state
+}
 impl Noise {
+    /// Coloured noise forgets its past in this many samples, but for 60 dB.
+    const PAST: u32 = 3500;
+    /// As it is after its first `n` samples.
+    fn seek(&mut self, n: u32) {
+        let past = if matches!(self.color, Color::White) { 0 } else { n.min(Self::PAST) };
+        self.state = leap(self.seed, n - past);
+        self.memory = [0.; 3];
+        for _ in 0..past {
+            self.next();
+        }
+    }
     fn next(&mut self) -> Vec2 {
-        let mut n = self.state;
-        n ^= n << 13;
-        n ^= n >> 17;
-        n ^= n << 5;
+        let n = scramble(self.state);
         self.state = n;
         let w = (n >> 8) as f32 * (1. / 8388608.) - 1.;
         let [a, b, c] = &mut self.memory;
@@ -149,6 +242,11 @@ impl Sustain {
             self.sustain * (1. - ramp(self.tail, self.end))
         }
     }
+    /// The greatest gain from sample `i` to `j`.
+    fn loudest(self, i: u32, j: u32) -> f32 {
+        let corners = [self.start, self.peak, self.hold, self.tail].into_iter().filter(|t| i < *t && *t < j);
+        corners.chain([i, j]).map(|t| self.gain(t)).fold(0., f32::max)
+    }
 }
 
 /// Trapezoidal-integrator state-variable filter. The feedback denominator
@@ -171,6 +269,26 @@ impl Filter {
             first: Vec2::ZERO,
             second: Vec2::ZERO,
         }
+    }
+    /// Forget every sample so far.
+    pub fn clear(&mut self) {
+        (self.first, self.second) = (Vec2::ZERO, Vec2::ZERO)
+    }
+    /// How much louder than its input it can be at its resonance.
+    fn boost(&self) -> f32 {
+        match self.mode {
+            Mode::Lowpass => (1. / self.k).max(1.),
+            Mode::Highpass => (1. / self.k).max(1.) * 1.3,
+            Mode::Bandpass => 1.,
+            Mode::Notch => 1.3,
+        }
+    }
+    /// Samples it rings on with its corner at `hz`.
+    fn ring(&self, hz: f32) -> f32 {
+        let half = self.k * 0.5;
+        // Below critical damping the slower of its two poles counts.
+        let slow = if half > 1. { half - (half * half - 1.).sqrt() } else { half };
+        FADED * HZ / (std::f32::consts::TAU * hz * slow)
     }
     pub fn process(&mut self, input: Vec2, hz: f32) -> Vec2 {
         if self.hz != hz {
@@ -208,6 +326,9 @@ impl<T: Copy + Default> Line<T> {
     }
     fn read(&self) -> T {
         self.buffer[self.cursor]
+    }
+    fn clear(&mut self) {
+        self.buffer.fill(T::default())
     }
     fn put(&mut self, v: T) {
         self.buffer[self.cursor] = v;
@@ -385,6 +506,7 @@ impl Processor {
                     .bytes()
                     .fold(seed, |a, b| crate::mix(a ^ u32::from(b)));
                 Self::Noise(Noise {
+                    seed: crate::mix(override_seed.unwrap_or(hash)).max(1),
                     state: crate::mix(override_seed.unwrap_or(hash)).max(1),
                     color: *color,
                     memory: [0.; 3],
@@ -468,6 +590,96 @@ impl Processor {
     }
 }
 
+/// How much louder than its input a reverb can be. The largest room without
+/// damping makes a tone that it resonates with 7.6 times as loud, and noise 3.1 times.
+pub(super) const WET: f32 = 8.;
+impl Processor {
+    /// Greatest amplitude and samples of ringing that leave this node from
+    /// sample `i` to `j`. `slots` holds the same of the nodes before it.
+    fn estimate(&self, slots: &[Vec2], refs: &[usize], [i, j]: [u32; 2], now: &[f32], then: &[f32]) -> Vec2 {
+        let v = |j: usize| slots[refs[j]];
+        let span = |lane: &Lane| lane.span(i, j, now, then);
+        let most = |lane: &Lane| span(lane).into_iter().fold(0f32, |m, v| m.max(v.abs()));
+        match self {
+            Self::Sample(head, _) => vec2(head.loudest(), 0.),
+            Self::Oscillator(_) | Self::Noise(_) => vec2(1., 0.),
+            Self::Gain(g, pan) => {
+                let side = if most(pan) == 0. { 1. } else { std::f32::consts::SQRT_2 };
+                vec2(v(0).x * most(g) * side, v(0).y)
+            }
+            Self::Multiply => vec2(v(0).x * v(1).x, v(0).y.max(v(1).y)),
+            Self::Mix => refs.iter().fold(Vec2::ZERO, |sum, &j| vec2(sum.x + slots[j].x, sum.y.max(slots[j].y))),
+            Self::Envelope(env) => vec2(v(0).x * env.loudest(i, j), v(0).y),
+            Self::Filter(f, hz) => vec2(v(0).x * f.boost(), v(0).y + f.ring(span(hz)[0])),
+            Self::Delay(d) => {
+                let [dry, wet] = span(&d.mix);
+                let gain = 1. - dry + wet / (1. - d.feedback.abs());
+                vec2(v(0).x * gain, v(0).y + echoes(d.line.buffer.len(), d.feedback))
+            }
+            Self::Reverb(room) => {
+                let (mix, ring) = match &room.0 {
+                    ReverbKind::Algorithmic(room) => (&room.mix, echoes(2383, room.gain)),
+                    ReverbKind::Convolution { conv, mix } => (mix, conv.tail_frames() as f32),
+                };
+                let [dry, wet] = span(mix);
+                vec2(v(0).x * (1. - dry + wet * WET), v(0).y + ring)
+            }
+            Self::Drive(amount, mix) => {
+                let (x, k) = (v(0).x, most(amount));
+                vec2(x + (x * (1. + k) / (1. + x * k) - x).max(0.) * most(mix), v(0).y)
+            }
+        }
+    }
+    /// `n` samples pass from `i` on. `still` says that parameters and pitch are constant.
+    fn pass(&mut self, i: u32, n: u32, still: bool, param: &impl Fn(usize, u32) -> f32, pitch: &impl Fn(u32) -> f32) {
+        let end = i.saturating_add(n);
+        // One sample counts for all when nothing changes.
+        let each = |lane: &Lane| if still && lane.holds(i, end) { (1, n) } else { (n, 1) };
+        match self {
+            Self::Sample(head, rate) => {
+                let (steps, times) = each(rate);
+                let way = (0..steps).map(|k| head.step(rate.ahead(i, k, param), pitch(k))).sum::<u64>();
+                head.go(u128::from(way) * u128::from(times))
+            }
+            Self::Oscillator(osc) => {
+                let (steps, times) = each(&osc.hz);
+                let hz = |k| f64::from((osc.hz.ahead(i, k, param) * pitch(k)).clamp(0., 21600.));
+                let sum = (0..steps).map(hz).sum::<f64>();
+                osc.go(sum * f64::from(times))
+            }
+            _ => (),
+        }
+    }
+    /// Back to `n` samples before `i`, when `age` samples had passed since
+    /// the start, with nothing in its filters.
+    fn rewind(&mut self, i: u32, n: u32, age: u32, params: &[f32], pitch: f32) {
+        let lanes = |lanes: [&mut Lane; 2]| lanes.into_iter().for_each(Lane::rewind);
+        match self {
+            Self::Sample(head, rate) => {
+                rate.rewind();
+                head.back(n, rate.at(i - n, params), pitch)
+            }
+            Self::Oscillator(osc) => {
+                lanes([&mut osc.hz, &mut osc.depth]);
+                let hz = (osc.hz.at(i - n, params) * pitch).clamp(0., 21600.);
+                osc.go(-f64::from(hz) * f64::from(n))
+            }
+            Self::Noise(noise) => noise.seek(age - n),
+            Self::Gain(a, b) | Self::Drive(a, b) => lanes([a, b]),
+            Self::Filter(f, hz) => {
+                hz.rewind();
+                f.clear()
+            }
+            Self::Delay(d) => {
+                d.mix.rewind();
+                d.line.clear()
+            }
+            // A graph with a reverb never sleeps.
+            Self::Reverb(_) | Self::Multiply | Self::Mix | Self::Envelope(_) => (),
+        }
+    }
+}
+
 /// One processor set per voice. All oscillators, delay lines, noise seeds,
 /// automation positions and filter history persist across output packets.
 pub(super) struct VoiceDsp {
@@ -475,6 +687,14 @@ pub(super) struct VoiceDsp {
     slots: Vec<Vec2>,
 }
 impl VoiceDsp {
+    /// Its file readers alone, to look at where they are at another time.
+    pub(super) fn clocks(&self) -> Self {
+        let nodes = self.nodes.iter().map(|node| match node {
+            Processor::Sample(head, rate) => Processor::Sample(head.clone(), rate.clone()),
+            _ => Processor::Mix,
+        });
+        Self { nodes: nodes.collect(), slots: vec![] }
+    }
     pub(super) fn readers(&self, plan: &Plan) -> Option<Value> {
         let mut readers = serde_json::Map::new();
         for (j, op) in self.nodes.iter().enumerate() {
@@ -501,6 +721,55 @@ impl VoiceDsp {
             slots: vec![Vec2::ZERO; nodes.len()],
             nodes,
         }
+    }
+    /// Greatest amplitude from sample `i` on, for one control block and while
+    /// the parameters go from `now` to `then`, and how long the graph rings.
+    pub(super) fn estimate(&mut self, plan: &Plan, i: u32, now: &[f32], then: &[f32]) -> (f32, u32) {
+        let end = i.saturating_add(acoustics::BLOCK);
+        for (slot, node) in self.nodes.iter().enumerate() {
+            // The next frame writes every slot before it reads it.
+            self.slots[slot] = node.estimate(&self.slots, &plan.inputs[slot], [i, end], now, then)
+        }
+        let out = self.slots[self.slots.len() - 1];
+        let side = if plan.spec.pan == 0. { 1. } else { std::f32::consts::SQRT_2 };
+        (out.x * side * plan.spec.gain, out.y.min(1e9) as u32)
+    }
+    /// `n` samples pass from `i` on that nobody renders. Readers and
+    /// oscillators keep their place in time. `param` gives a parameter and
+    /// `pitch` the pitch so many samples after `i`, `still` that all stay the same.
+    pub(super) fn pass(&mut self, i: u32, n: u32, still: bool, param: impl Fn(usize, u32) -> f32, pitch: impl Fn(u32) -> f32) {
+        self.nodes.iter_mut().for_each(|node| node.pass(i, n, still, &param, &pitch))
+    }
+    /// Render the `n` samples before `i` again after a rest, `age` samples
+    /// after the start. The clocks then stand exactly where they stood.
+    pub(super) fn rouse(
+        &mut self,
+        plan: &Plan,
+        [i, n, age]: [u32; 3],
+        params: &[f32],
+        pitch: f32,
+        mut out: impl FnMut(u32, Vec2),
+    ) -> Result<()> {
+        let mut clocks = Vec::with_capacity(self.nodes.len());
+        for node in &mut self.nodes {
+            clocks.push(match node {
+                Processor::Sample(head, _) => (0., head.clock()),
+                Processor::Oscillator(osc) => (osc.phase, (0, 0)),
+                _ => Default::default(),
+            });
+            node.rewind(i, n, age, params, pitch)
+        }
+        for k in 0..n {
+            out(k, self.frame(plan, i - n + k, params, pitch, 1.)?)
+        }
+        for (node, (phase, clock)) in self.nodes.iter_mut().zip(clocks) {
+            match node {
+                Processor::Sample(head, _) => head.set_clock(clock),
+                Processor::Oscillator(osc) => osc.phase = phase,
+                _ => (),
+            }
+        }
+        Ok(())
     }
     /// Move file readers and oscillators to where they are after `n` samples,
     /// without rendering them. Their controls are taken as constant at the

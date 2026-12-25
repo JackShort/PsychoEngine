@@ -467,6 +467,8 @@ pub(super) struct Plan {
     pub work: u64,
     pub live_cost: u64,
     pub delay_frames: u32,
+    /// Its clock can run on without the rest. One of a modulated oscillator can't.
+    pub steady: bool,
     /// The baked clip of a finite graph, shared by the bank and its streams.
     pub baked: std::sync::OnceLock<std::sync::Arc<Clip>>,
 }
@@ -616,7 +618,9 @@ impl Plan {
             .iter()
             .map(|&i| edges[i].iter().map(|&j| slots[j]).collect())
             .collect();
+        let steady = !spec.nodes.iter().any(|n| matches!(n.op, Op::Oscillator { modulator: Some(_), .. }));
         Ok(Self {
+            steady,
             spec,
             order,
             inputs,

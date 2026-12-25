@@ -17,6 +17,8 @@ pub(super) struct Pcm {
     pub channels: u16,
     pub frames: u32,
     pub encoded: usize,
+    /// Greatest amplitude. A stream is not read for it.
+    peak: f32,
     backing: Backing,
 }
 impl Pcm {
@@ -46,6 +48,7 @@ impl Pcm {
                 channels: info.channels as u16,
                 frames: info.frames as u32,
                 encoded: src.len(),
+                peak: 1.,
                 backing: Backing::Stream(Arc::new(asset)),
             });
         }
@@ -95,11 +98,13 @@ impl Pcm {
             return Err("incomplete PCM frame".into());
         }
         let frames = (data.len() / stride) as u32;
+        let peak = data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
         Ok(Self {
             hz,
             channels,
             frames,
             encoded: src.len(),
+            peak: f32::from(peak) * (1. / 32768.),
             backing: Backing::Pcm16(data.into()),
         })
     }
@@ -428,6 +433,7 @@ impl Bank {
     }
 }
 
+#[derive(Clone)]
 struct BlockSlot {
     block: u32,
     samples: Vec<i16>,
@@ -437,6 +443,7 @@ struct BlockSlot {
 // source rates at unity wrap exactly. Recompute the increment from the
 // parameter lane each output frame without relaunching or rounding the voice.
 const ONE: u64 = (RATE as u64) << 20;
+#[derive(Clone)]
 pub(super) struct Head {
     pcm: Arc<Pcm>,
     start: u32,
@@ -549,8 +556,11 @@ impl Head {
     /// Advance `n` output frames at a constant rate.
     #[inline]
     pub fn skip(&mut self, n: u32, rate: f32, pitch: f32) {
-        let step = (f64::from(rate) * f64::from(pitch) * f64::from(self.pcm.hz) * 1048576.).round() as u64;
-        let (to, span) = (u128::from(self.position) + u128::from(step) * u128::from(n), u128::from(self.span));
+        self.go(u128::from(self.step(rate, pitch)) * u128::from(n))
+    }
+    #[inline]
+    pub fn go(&mut self, way: u128) {
+        let (to, span) = (u128::from(self.position) + way, u128::from(self.span));
         self.position = if to < span {
             to as u64
         } else if self.looping {
@@ -559,6 +569,29 @@ impl Head {
         } else {
             self.span
         };
+    }
+    /// Greatest amplitude from here on.
+    pub fn loudest(&self) -> f32 {
+        if self.position >= self.span { 0. } else { self.pcm.peak }
+    }
+    /// Go back `n` output frames at a constant rate. A reader that has come to
+    /// its end stays there.
+    pub fn back(&mut self, n: u32, rate: f32, pitch: f32) {
+        if self.position >= self.span {
+            return;
+        }
+        let way = i128::from(self.step(rate, pitch)) * i128::from(n);
+        let to = i128::from(self.position) - way;
+        self.position = if self.looping { to.rem_euclid(i128::from(self.span)) } else { to.max(0) } as u64;
+    }
+    pub fn clock(&self) -> (u64, u64) {
+        (self.position, self.wraps)
+    }
+    pub fn set_clock(&mut self, clock: (u64, u64)) {
+        (self.position, self.wraps) = clock
+    }
+    pub fn step(&self, rate: f32, pitch: f32) -> u64 {
+        (f64::from(rate) * f64::from(pitch) * f64::from(self.pcm.hz) * 1048576.).round() as u64
     }
     pub fn describe(&self) -> Value {
         json!({"sourceRate":self.pcm.hz,"start":self.start,"end":self.start+self.size,

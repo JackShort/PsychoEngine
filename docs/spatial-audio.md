@@ -207,6 +207,34 @@ A network peer runs the same probe on its page, beside `NetworkEffects`. It meas
 
 `streamInspect().active[]` shows each 3D voice's `obstruction` as it is heard now, zone walls included, and `once: true` for a one-shot.
 
+### Voices that nobody hears
+
+A voice of a sound bank that is too quiet to hear rests, which saves nearly all of its time. This holds for `audio.render`, live play in the browser and in the native player, and film. There is nothing to set. By the levels a player can't hear it:
+
+- A voice rests once its level has stayed 84 dB below full scale or lower for a quarter of a second, or from its start if it begins that quiet. The level is an upper estimate from the graph or what is left of the clip, its parameters and envelopes, distance, walls and the gain of its bus. A graph that rings on, for example through a delay, first gets the time for that. With more than 64 `graphMix.voices` the limit is lower.
+- Its clock goes on. File readers, oscillators, envelopes, moves and parameters stand where they would have been. It is back in the sample in which it could be heard again, with its filters already ringing, so there is no fade and no missing start. A listener who jumps next to it hears it at once.
+- The decision depends only on the game and the mix clock and never on how busy the computer is, so a film still has the samples of `audio.render`, and the size of the blocks makes no difference.
+- A voice in a zone goes on feeding that zone's reverb, wherever the listener is. Only the paths to the ears rest then. The same goes for a graph with a `reverb` node, a long `delay` or an oscillator with a `modulator`.
+
+To let distant sounds rest, let them fall silent. With `"model": "linear"` and `rolloff` 1 a sound is silent from `max` on. With `inverse` it stays as loud beyond `max` as it is there: with `min` 1 and `max` 60 that is 36 dB down, which can be heard. A sound that a script or a parameter turns down to 0 rests too, wherever it is.
+
+In `streamInspect().active[]` a resting voice has `quiet`: `"asleep"` when only its clock runs, and `"unplaced"` when its graph still runs. In the report of `audio.render` such a stretch counts as silence in the levels of the voice.
+
+On an M2 Max shared with other programs:
+
+| | Before | Now |
+| --- | --- | --- |
+| 48 graph voices, all in earshot, one sample | 2.9 µs | 2.9 µs |
+| The same with 40 of them out of earshot | 2.4 µs | 0.65 µs |
+| The same in the browser's build, run in Node | 5.6 µs | 1.4 µs |
+| Busy scene of the native player with files and three rooms, five of six sounds 3 km away, 128 samples | 0.41 ms | 0.22 ms |
+| 128 samples in which a listener jumps to 48 voices, native | 0.35 ms | 1.0 ms |
+| The same in the browser's build | 0.7 to 1.0 ms | 2.2 to 3.3 ms |
+
+The last two rows are the price: the filters of a voice that comes back are filled at once. 128 samples play for 2.7 ms, so in a browser a jump into the middle of 48 resting voices or more could leave a short gap in the sound. Nobody has listened for one yet.
+
+Against a mix in which nothing rests, a fast approach, a jump to the sound or into its room, and voices that swing around the limit differed by at most 94 dB below full scale, and by 109 dB on average. Where nothing but far sounds plays, what is left out can be the whole mix: 63 voices just under the limit add up to 77 dB below full scale.
+
 ### Reverb
 
 The stream returns ten stereo lanes under `spatial`: the five buses, then the five again for 3D voices and zone returns. The page sends the first five to its own rooms as before. The second five take each bus's level and skip both of the page's rooms, because those voices already carry their zone's reverb. A positional source is therefore heard through its zone's room only, as in `audio.render`. Without zones it is dry: the built-in `reverb` room no longer applies to it.
