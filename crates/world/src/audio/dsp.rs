@@ -1,9 +1,13 @@
 //! Scalar signal processors. Each output occupies one sample slot, regardless
 //! of fan-out. Memory grows with the requested delays and final clip, never
 //! with the number of samples times the number of nodes.
+//!
+//! `inline(always)` marks what every sample of every voice goes through. The
+//! browser's build is made for size and would call it, which costs a fifth.
 use super::{graph::*, *};
 use std::sync::OnceLock;
 
+#[inline(always)]
 pub(super) fn sin(turns: f32) -> f32 {
     const N: usize = 4096;
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
@@ -41,6 +45,7 @@ impl Lane {
             },
         }
     }
+    #[inline(always)]
     fn at(&mut self, i: u32, params: &[f32]) -> f32 {
         match self {
             Self::Fixed(v) => *v,
@@ -206,6 +211,7 @@ impl Noise {
             self.next();
         }
     }
+    #[inline(always)]
     fn next(&mut self) -> Vec2 {
         let n = scramble(self.state);
         self.state = n;
@@ -290,6 +296,7 @@ impl Filter {
         let slow = if half > 1. { half - (half * half - 1.).sqrt() } else { half };
         FADED * HZ / (std::f32::consts::TAU * hz * slow)
     }
+    #[inline(always)]
     pub fn process(&mut self, input: Vec2, hz: f32) -> Vec2 {
         if self.hz != hz {
             self.hz = hz;
