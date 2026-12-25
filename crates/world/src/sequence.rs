@@ -335,6 +335,44 @@ impl Shot {
             .get(key)
             .map_or(default, |c| c.value(t).truncate())
     }
+    /// The camera of a frame: the tracks over `base`, which holds what no track sets. Places in
+    /// tracks are `shift` away. The same steps as in offline film.
+    pub(crate) fn lens(&self, seq: &Sequence, t: f64, base: &crate::Lens, shift: DVec3) -> crate::Lens {
+        let mut eye = glam::Vec3::from_array(base.eye).as_dvec3();
+        let mut target = glam::Vec3::from_array(base.target).as_dvec3();
+        let mut fov = f64::from(base.fov);
+        if let Some(track) = self.tracks.get("eye") {
+            eye = track.value(t).truncate() + shift;
+        }
+        if let Some(track) = self.tracks.get("rotation") {
+            target = eye + quat(track.value(t)) * DVec3::NEG_Z;
+        } else if let Some(track) = self.tracks.get("target") {
+            target = track.value(t).truncate() + shift;
+        }
+        if self.tracks.contains_key("focalMm") {
+            let aspect = seq.aspect.map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64);
+            let sensor_height = seq.sensor_mm * (seq.crop[2] - seq.crop[0]) / aspect;
+            let focal = self.number("focalMm", t, 35.0).clamp(4.0, 400.0);
+            let crop_h = (seq.crop[3] - seq.crop[1]).max(0.01);
+            // The arc tangent that is behind glam gives the same bits on every platform.
+            let half = glam::DVec2::new(crop_h * focal, 0.5 * sensor_height).to_angle();
+            fov = (2.0 * half).to_degrees();
+        } else if self.tracks.contains_key("fov") {
+            fov = self.number("fov", t, fov);
+        }
+        let clip = |key: &str, own: Option<f32>| self.tracks.get(key).map_or(own, |track| Some(track.value(t).x as f32));
+        crate::Lens {
+            eye: eye.as_vec3().to_array(),
+            target: target.as_vec3().to_array(),
+            fov: fov.clamp(5.0, 155.0) as f32,
+            roll: self.number("roll", t, f64::from(base.roll)) as f32,
+            cut: false,
+            focus: self.number("focusMeters", t, f64::from(base.focus)).max(0.0) as f32,
+            near_meters: clip("nearMeters", base.near_meters),
+            far_meters: clip("farMeters", base.far_meters),
+            ..base.clone()
+        }
+    }
     pub fn origin(&self, seq: &Sequence) -> f64 {
         self.start_tick
             .unwrap_or_else(|| seq.start_tick + seq.ticks(self.range[0] as f64))
@@ -587,90 +625,31 @@ impl SequencePlayer {
         let tick = take_tick.floor() as u32;
         let alpha = (take_tick - f64::from(tick)).clamp(0.0, 1.0) as f32;
 
-        // Compute camera lens matching cinema::clock
-        let aspect = self
-            .sequence
-            .aspect
-            .map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64);
-        let sensor_height =
-            self.sequence.sensor_mm * (self.sequence.crop[2] - self.sequence.crop[0]) / aspect;
-        let mut eye = DVec3::new(0., 4., 7.);
-        let mut target = DVec3::ZERO;
-        let mut fov = 49.0_f64;
-        let mut roll = 0.0_f64;
-        let mut near_meters: Option<f32> = None;
-        let mut far_meters: Option<f32> = None;
-        let mut viewmodel_fov: Option<f32> = None;
-        let mut viewmodel_near_meters: Option<f32> = None;
-        let mut viewmodel: Option<bool> = None;
+        let mut base = crate::cutscene::blank();
         if let Some(cam_id) = shot.camera.as_deref() {
             if cam_id == "game"
                 && let Some(play) = &run.state.play
             {
                 let lens = play.camera_across(alpha, run.origin_moved().as_ref());
-                eye = glam::Vec3::from_array(lens.eye).as_dvec3();
-                target = glam::Vec3::from_array(lens.target).as_dvec3();
-                fov = f64::from(lens.fov);
-                roll = f64::from(lens.roll);
-                near_meters = lens.near_meters;
-                far_meters = lens.far_meters;
-                viewmodel_fov = lens.viewmodel_fov;
-                viewmodel_near_meters = lens.viewmodel_near_meters;
-                viewmodel = lens.viewmodel;
+                base = crate::Lens { cut: false, focus: 0., grade: None, optics: None, arm: None, ..lens };
             } else if let Some(ent) = project.by_id(cam_id)
                 && let Some(cam) = &ent.components.camera
             {
                 let shift = glam::Vec3::from_array(run.frame_shift());
-                eye = (glam::Vec3::from_array(project.position(ent)) + shift).as_dvec3();
-                target = (glam::Vec3::from_array(cam.target) + shift).as_dvec3();
-                fov = f64::from(cam.fov);
-                near_meters = cam.near_meters;
-                far_meters = cam.far_meters;
-                viewmodel_fov = cam.viewmodel_fov;
-                viewmodel_near_meters = cam.viewmodel_near_meters;
-                viewmodel = cam.viewmodel;
+                base = crate::Lens {
+                    eye: (glam::Vec3::from_array(project.position(ent)) + shift).to_array(),
+                    target: (glam::Vec3::from_array(cam.target) + shift).to_array(),
+                    fov: cam.fov,
+                    near_meters: cam.near_meters,
+                    far_meters: cam.far_meters,
+                    viewmodel_fov: cam.viewmodel_fov,
+                    viewmodel_near_meters: cam.viewmodel_near_meters,
+                    viewmodel: cam.viewmodel,
+                    ..base
+                };
             }
         }
-        if shot.tracks.contains_key("eye") {
-            eye = shot.vector("eye", t, eye);
-        }
-        if let Some(rot_track) = shot.tracks.get("rotation") {
-            let q = quat(rot_track.value(t));
-            target = eye + q * DVec3::NEG_Z;
-        } else if shot.tracks.contains_key("target") {
-            target = shot.vector("target", t, target);
-        }
-        if shot.tracks.contains_key("focalMm") {
-            let focal = shot.number("focalMm", t, 35.0).clamp(4.0, 400.0);
-            let crop_h = (self.sequence.crop[3] - self.sequence.crop[1]).max(0.01);
-            fov = (2.0 * (0.5 * sensor_height / (crop_h * focal)).atan()).to_degrees();
-        } else if shot.tracks.contains_key("fov") {
-            fov = shot.number("fov", t, fov);
-        }
-        roll = shot.number("roll", t, roll);
-        let focus = shot.number("focusMeters", t, 0.0).max(0.0);
-        if shot.tracks.contains_key("nearMeters") {
-            near_meters = Some(shot.number("nearMeters", t, f64::from(near_meters.unwrap_or(crate::DEFAULT_NEAR_METERS))) as f32);
-        }
-        if shot.tracks.contains_key("farMeters") {
-            far_meters = Some(shot.number("farMeters", t, f64::from(far_meters.unwrap_or(crate::DEFAULT_FAR_METERS))) as f32);
-        }
-        let camera = crate::Lens {
-            eye: eye.as_vec3().to_array(),
-            target: target.as_vec3().to_array(),
-            fov: fov.clamp(5.0, 155.0) as f32,
-            roll: roll as f32,
-            cut: false,
-            focus: focus as f32,
-            near_meters,
-            far_meters,
-            viewmodel_fov,
-            viewmodel_near_meters,
-            viewmodel,
-            grade: None,
-            optics: None,
-            arm: None,
-        };
+        let camera = shot.lens(&self.sequence, t, &base, DVec3::ZERO);
         camera.validate()?;
 
         let env = &project.game.environment;

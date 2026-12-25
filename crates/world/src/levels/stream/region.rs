@@ -199,6 +199,8 @@ impl Region {
         let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;
         let stage = Arc::make_mut(stage);
         stage.walk = Ok(walk);
+        // Their cameras stand in the scene of the whole world.
+        stage.sequences = crate::cutscene::programs(&w.project);
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
