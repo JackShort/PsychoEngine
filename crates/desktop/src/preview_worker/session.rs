@@ -912,10 +912,12 @@ impl PreviewSession {
                 let draw_count = if first { warmup + 1 } else { 1 };
                 let spatial = active.view.spatial().is_some();
                 let lens = |game: &Game| resolve_lens(&active.world, game, spec, spatial);
+                let shown = active.game.tick();
                 history::along(&mut active.view, &mut active.game, &way, spec, &lens, t, |view, game, to| match &mut interface {
                     Some(host) => host.advance(view.stage(), game, to, cancelled, progress),
                     None => advance_to(game, to, "replay", t, cancelled, progress),
                 })?;
+                let cut = !first && follows_game(spec) && has_cut(&active.game, shown);
                 let (image8, lens, settled) = draw_view(
                     active,
                     &mut way,
@@ -923,6 +925,7 @@ impl PreviewSession {
                     t,
                     draw_count,
                     first,
+                    cut,
                     frames > 1,
                     jitter,
                     debug,
@@ -996,7 +999,7 @@ impl PreviewSession {
                 |g, open, rec, target| replay_to(g, open, rec, target, cancelled, progress),
                 |g, spec| {
                     let mut lens = resolve_lens(&world_snapshot, g, spec, true)?;
-                    if spec.is_null() || spec == "$game" {
+                    if follows_game(spec) {
                         lens["cut"] = json!(parse(&g.game_camera(1.0))["cut"] == true);
                     }
                     Ok(lens)
@@ -2095,6 +2098,15 @@ pub(super) fn pose(
 }
 
 /// What a camera may set beyond its pose, passed on as the player does.
+fn follows_game(spec: &Value) -> bool {
+    spec.is_null() || spec == "$game"
+}
+/// Whether the game has cut its camera since the picture of tick `shown`. Nothing of that picture
+/// may show in the next one.
+fn has_cut(game: &Game, shown: u32) -> bool {
+    parse(&game.game_camera(1.0))["cut"] == true || parse(&game.missed_cuts(shown as i32))["camera"] == true
+}
+
 const LENS: [&str; 7] =
     ["nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel", "grade", "optics"];
 
@@ -2106,7 +2118,7 @@ fn resolve_lens(world: &Value, game: &Game, spec: &Value, spatial: bool) -> Res<
         .filter(|e| e["components"]["Camera"].is_object())
         .collect();
 
-    let mut cam = if spec.is_null() || spec.as_str() == Some("$game") {
+    let mut cam = if follows_game(spec) {
         let gc = parse(&game.game_camera(1.0));
         if gc.is_object() { Some(gc) } else { None }
     } else {
@@ -2332,6 +2344,7 @@ fn draw_view_with_game(
     tick: u32,
     count: u32,
     first: bool,
+    cut: bool,
     clip: bool,
     jitter: bool,
     debug: u32,
@@ -2363,7 +2376,7 @@ fn draw_view_with_game(
         opts.insert("alpha".into(), json!(1.0));
         opts.insert("seconds".into(), json!(f64::from(tick) / 60.0));
         opts.insert("jitter".into(), json!(jitter));
-        opts.insert("cut".into(), json!(reset));
+        opts.insert("cut".into(), json!(reset || cut));
         opts.insert("clearGi".into(), json!(reset));
         if dbg != 0 {
             opts.insert("debug".into(), json!(dbg));
@@ -2518,6 +2531,7 @@ pub(super) fn draw_view(
     tick: u32,
     count: u32,
     first: bool,
+    cut: bool,
     clip: bool,
     jitter: bool,
     debug: u32,
@@ -2542,6 +2556,7 @@ pub(super) fn draw_view(
         tick,
         count,
         first,
+        cut,
         clip,
         jitter,
         debug,
@@ -2686,6 +2701,7 @@ fn run_sweep(
                 tick,
                 warmup + 1,
                 true,
+                false,
                 false,
                 jitter,
                 0,
