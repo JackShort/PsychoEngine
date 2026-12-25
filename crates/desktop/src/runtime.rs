@@ -2256,10 +2256,6 @@ impl Runtime {
         self.arm = None;
         self.arm_active = false;
         if let Some(bundle) = bundle {
-            self.next_generation();
-            self.held.clear();
-            self.held.insert(0);
-            self.failed.clear();
             self.select_level();
             // Keep the interface's named lens list in step with resident scenery.
             let cameras = lenses(&self.source["scene"]["entities"])
@@ -2270,18 +2266,25 @@ impl Runtime {
                 })
                 .collect();
             self.events.push(Event::LevelCameras(cameras));
-            self.level_prefix = bundle.prefix;
-            self.scenery = bundle.scenery;
-            self.scenery_text = bundle.raw;
-            self.base = bundle.base;
-            self.coarse = bundle.materials;
-            self.sky = bundle.sky;
-            let resident = self
-                .view
-                .as_mut()
-                .and_then(View::spatial)
-                .map(|r| r.resident_materials());
-            self.queue_materials(resident);
+            // What is here and on its way goes on in the same world.
+            if !bundle.kept {
+                self.next_generation();
+                self.held.clear();
+                self.held.insert(0);
+                self.failed.clear();
+                self.level_prefix = bundle.prefix;
+                self.scenery = bundle.scenery;
+                self.scenery_text = bundle.raw;
+                self.base = bundle.base;
+                self.coarse = bundle.materials;
+                self.sky = bundle.sky;
+                let resident = self
+                    .view
+                    .as_mut()
+                    .and_then(View::spatial)
+                    .map(|r| r.resident_materials());
+                self.queue_materials(resident);
+            }
         }
         self.must_refresh = true;
         self.rebuild_level = true;

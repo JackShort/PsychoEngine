@@ -272,12 +272,13 @@ export class LevelStream {
       if(changed){
         if(!due || after.id!==job.to)throw Error('Level boundary mismatch')
         const commit=this.now()
+        let kept=false
         if(job.prepared){
           const resource=job.prepared
           job.prepared=null
-          renderer.commitLevel(game,resource)
+          kept=!!renderer.commitLevel(game,resource)
         }
-        this.publish(job.ready,game)
+        this.publish(job.ready,game,kept)
         job.commitMs=this.now()-commit
         this.report(job,'loaded')
         this.discard()
@@ -316,13 +317,14 @@ export class LevelStream {
       }
       beforeCommit?.()
       const commit=this.now()
+      let kept=false
       if(staged){
         const resource=staged
         staged=null
-        renderer.commitLevel(next,resource)
+        kept=!!renderer.commitLevel(next,resource)
       }
       this.discard()
-      this.publish(bundle,next)
+      this.publish(bundle,next,kept)
       if(job){job.commitMs=this.now()-commit;this.report(job,'restored')}
       this.observe(next,status)
       game.free()

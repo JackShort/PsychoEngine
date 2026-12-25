@@ -19,6 +19,9 @@ pub struct LevelBundle {
     pub base: Vec<u8>,
     pub materials: Option<Vec<u8>>,
     pub sky: Option<Vec<u8>>,
+    /// The renderer kept what it had loaded, as this is another place in the
+    /// same streamed world.
+    pub kept: bool,
 }
 pub enum Tick {
     Held,
@@ -116,6 +119,7 @@ impl Store {
             base,
             materials,
             sky,
+            kept: false,
         })
     }
 }
@@ -450,7 +454,10 @@ impl Levels {
                     let Some(renderer) = view.as_deref_mut().and_then(View::spatial) else {
                         return Err("Levels require the spatial renderer".into());
                     };
-                    renderer.commit_level(game, prepared)?;
+                    let kept = renderer.commit_level(game, prepared)?;
+                    if let Some(ready) = &mut job.ready {
+                        ready.kept = kept;
+                    }
                 }
                 loaded = Some(job.ready.take());
                 Self::report(events, &job, "loaded", None, now);
@@ -511,7 +518,10 @@ impl Levels {
                 let Some(renderer) = view.as_deref_mut().and_then(View::spatial) else {
                     return Err("Levels require the spatial renderer".into());
                 };
-                renderer.commit_level(&next, staged)?;
+                let kept = renderer.commit_level(&next, staged)?;
+                if let Some(bundle) = &mut bundle {
+                    bundle.kept = kept;
+                }
             }
             Ok((landed, bundle))
         })();

@@ -8,6 +8,11 @@ pub struct PreparedLevel {
     id: String,
     catalog: bool,
     dimensions: [u32; 4],
+    /// None for another place in the streamed world that is loaded.
+    staged: Option<Staged>,
+}
+/// All that a level brings.
+struct Staged {
     steady: Box<Persistent>,
     native_plugins: Vec<Box<dyn crate::plugin::RenderPluginInstance>>,
     bind: SteadyBindings,
@@ -26,7 +31,7 @@ impl Renderer {
     fn stage_level(
         &self,
         project: &world::Project,
-        stream: Option<&world::levels::stream::World>,
+        stream: Option<&Arc<world::levels::stream::World>>,
         manifest: Manifest,
         base: &[u8],
         coarse: &[u8],
@@ -73,10 +78,10 @@ impl Renderer {
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {
-            local:local_shadow::Atlas::new_with_edge(d,project,stream,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
+            local:local_shadow::Atlas::new_with_edge(d,project,stream.map(|w|&**w),self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
-            lamps:crate::lamps::Lamps::new(project,stream),
+            lamps:crate::lamps::Lamps::new(project,stream.map(|w|&**w)),
             decals:crate::decals::Decals::new(project,self.compact),bends:crate::bends::authored(project),
             rtt:rtt::RttAtlas::new(d,p,project,self.compact,p.rtt),
             medium:medium::Grid::new(d,project,self.tier.froxels()),
@@ -91,6 +96,7 @@ impl Renderer {
             uniform: self.steady.uniform.clone(),
             exposure: self.steady.exposure.clone(),
             noise: self.steady.noise.clone(),
+            stream: stream.cloned(),
         });
         let gpu_ctx = crate::plugin::GpuCtx {
             device: d,
@@ -114,21 +120,119 @@ impl Renderer {
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
         let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
         Ok(PreparedLevel {
-            native_plugins,
             id: project.scene.scene.clone(),
             catalog,
             dimensions: t.dimensions(),
-            steady,
-            bind,
-            detail_program: p.detail,
-            rtt_program: p.rtt,
-            kinds: p.held(),
-            custom_generation: p.custom.generation(),
-            custom_plan,
-            select,
-            compose,
-            dust,
+            staged: Some(Staged {
+                native_plugins,
+                steady,
+                bind,
+                detail_program: p.detail,
+                rtt_program: p.rtt,
+                kinds: p.held(),
+                custom_generation: p.custom.generation(),
+                custom_plan,
+                select,
+                compose,
+                dust,
+            }),
         })
+    }
+
+    /// Whether the game goes on in the streamed world that is loaded. Every
+    /// place in it opens with the same models, textures and sky. A picture
+    /// that must not depend on the ones before it takes them anew.
+    fn same_world(&self, game: &Game) -> bool {
+        let (here, there) = (&self.steady.stream, game.run.stream_world());
+        self.live() && here.as_ref().zip(there.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Go to another place in it. What the world has loaded stays, and what
+    /// depends on the place starts over, as in a new level.
+    fn relocate(&mut self, game: &Game) -> JsResult<()> {
+        let (d, q, project) = (&self.device, &self.queue, &game.project);
+        let stream = self.steady.stream.as_deref();
+        let r = &self.steady;
+        let native_plugins = {
+            let t = &self.targets;
+            let gpu_ctx = crate::plugin::GpuCtx {
+                device: d,
+                queue: q,
+                hdr_format: HDR,
+                depth_format: DEPTH,
+                extent: [t.color.width, t.color.height],
+                frame_bind_group_layout: &self.program.plugin_frame_layout,
+            };
+            crate::plugin::global_render_registry().instantiate_active(&gpu_ctx, project).map_err(err)?
+        };
+        let local = local_shadow::Atlas::new_with_edge(d, project, stream, self.tier, self.render_budgets.local_shadow_atlas, &self.program.blits);
+        let lamps = crate::lamps::Lamps::new(project, stream);
+        let distant = distant_shadow::Distant::new(d, r.distant.image.width);
+        let medium = medium::Grid::new(d, project, self.tier.froxels());
+        let clouds = crate::clouds::CloudSystem::new(d, q, self.tier);
+        let fx = crate::particles::Effects::new(d, project, self.compact, &r.materials);
+        let r = &mut self.steady;
+        (r.local, r.lamps, r.distant, r.medium, r.clouds, r.fx) = (local, lamps, distant, medium, clouds, fx);
+        // The light in the probes is that of the other place.
+        *r.transport.skipped.get_mut() = true;
+        self.native_plugins = native_plugins;
+        self.rebind_kinds();
+        Ok(())
+    }
+
+    /// Replace all that belongs to the level before.
+    fn bring_in(&mut self, game: &Game, level: Staged, catalog: bool) -> JsResult<()> {
+        self.native_plugins = level.native_plugins;
+        self.steady = level.steady;
+        if self.program.rtt {
+            // The program can have learned to read them since.
+            self.steady.rtt.allocate(&self.device, &self.program, self.compact);
+        }
+        if !catalog {
+            let bind_matches = level.detail_program == self.program.detail
+                && level.rtt_program == self.program.rtt
+                && level.kinds == self.program.held()
+                && level.custom_generation == self.program.custom.generation();
+            self.reconcile_surface_programs(
+                &game.project,
+                bind_matches.then_some(level.bind),
+                Some((level.select, level.dust)),
+                !bind_matches,
+            )
+            .map_err(err)?;
+        } else {
+            let env = self.program.env_key();
+            let custom_outcome = self.program.custom.reconcile_sync(
+                &self.device,
+                self.program.graph.spec.as_ref(),
+                env,
+                level.custom_plan,
+            );
+            let custom_changed = custom_outcome.active_changed;
+            let bind_matches = !custom_changed
+                && level.detail_program == self.program.detail
+                && level.rtt_program == self.program.rtt
+                && level.kinds == self.program.held()
+                && level.custom_generation == self.program.custom.generation();
+            self.bind = if bind_matches {
+                level.bind
+            } else {
+                SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer())
+            };
+            self.targets.select = level.select;
+            if bind_matches && self.targets.clouds.active() == self.steady.clouds.is_allocated() {
+                self.targets.compose = level.compose;
+                self.targets.dust = level.dust;
+                self.targets.custom_gbuf = None;
+            } else {
+                self.targets.rebind_steady(&self.device, &self.program, &self.steady, self.bind.viewmodel_uniform());
+            }
+            if custom_changed {
+                self.rebind_subs();
+            }
+            self.admit_needs()?;
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -148,7 +252,7 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let staged = self.stage_level(
             &game.project,
-            game.run.stream_world().as_deref(),
+            game.run.stream_world().as_ref(),
             manifest,
             base,
             coarse,
@@ -206,10 +310,13 @@ impl Renderer {
             projected = game.run.level_presentation(&id).map_err(err)?;
             &projected
         };
+        if self.same_world(game) {
+            return Ok(PreparedLevel { id, catalog: true, dimensions: self.targets.dimensions(), staged: None });
+        }
         let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
-        let staged = self.stage_level(project, game.run.stream_world().as_deref(), manifest, &base, &coarse, &sky, true);
+        let staged = self.stage_level(project, game.run.stream_world().as_ref(), manifest, &base, &coarse, &sky, true);
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {
@@ -221,8 +328,10 @@ impl Renderer {
         staged.map_err(err)
     }
 
+    /// Show the level from the next frame on. True if everything that was
+    /// loaded stays, as in another place of the same streamed world.
     #[wasm_bindgen(js_name=commitLevel)]
-    pub fn commit_level(&mut self, game: &Game, level: PreparedLevel) -> JsResult<()> {
+    pub fn commit_level(&mut self, game: &Game, level: PreparedLevel) -> JsResult<bool> {
         let matched = if level.catalog {
             game.run.active_level().is_some_and(|s| s.id == level.id)
         } else {
@@ -234,61 +343,16 @@ impl Renderer {
         if self.targets.dimensions() != level.dimensions || !matched {
             return Err(err("staged level no longer matches the current frame"));
         }
-        self.native_plugins = level.native_plugins;
         self.program.sims = self.sim_programs();
         self.plugin_lead.leave();
         if self.film.is_none() {
             self.lead.leave();
         }
-        self.steady = level.steady;
-        if self.program.rtt {
-            // The program can have learned to read them since.
-            self.steady.rtt.allocate(&self.device, &self.program, self.compact);
-        }
         self.rtt_slots = Default::default();
-        if !level.catalog {
-            let bind_matches = level.detail_program == self.program.detail
-                && level.rtt_program == self.program.rtt
-                && level.kinds == self.program.held()
-                && level.custom_generation == self.program.custom.generation();
-            self.reconcile_surface_programs(
-                &game.project,
-                bind_matches.then_some(level.bind),
-                Some((level.select, level.dust)),
-                !bind_matches,
-            )
-            .map_err(err)?;
-        } else {
-            let env = self.program.env_key();
-            let custom_outcome = self.program.custom.reconcile_sync(
-                &self.device,
-                self.program.graph.spec.as_ref(),
-                env,
-                level.custom_plan,
-            );
-            let custom_changed = custom_outcome.active_changed;
-            let bind_matches = !custom_changed
-                && level.detail_program == self.program.detail
-                && level.rtt_program == self.program.rtt
-                && level.kinds == self.program.held()
-                && level.custom_generation == self.program.custom.generation();
-            self.bind = if bind_matches {
-                level.bind
-            } else {
-                SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer())
-            };
-            self.targets.select = level.select;
-            if bind_matches && self.targets.clouds.active() == self.steady.clouds.is_allocated() {
-                self.targets.compose = level.compose;
-                self.targets.dust = level.dust;
-                self.targets.custom_gbuf = None;
-            } else {
-                self.targets.rebind_steady(&self.device, &self.program, &self.steady, self.bind.viewmodel_uniform());
-            }
-            if custom_changed {
-                self.rebind_subs();
-            }
-            self.admit_needs()?;
+        let kept = level.staged.is_none();
+        match level.staged {
+            None => self.relocate(game)?,
+            Some(staged) => self.bring_in(game, staged, level.catalog)?,
         }
         self.arrived();
         *self.frame = Frame::default();
@@ -299,6 +363,6 @@ impl Renderer {
         self.shadow_attribution = None;
         self.frozen_shadow_attribution = None;
         self.invalidate_live_inspector();
-        Ok(())
+        Ok(kept)
     }
 }

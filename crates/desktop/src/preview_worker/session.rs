@@ -1449,7 +1449,7 @@ impl PreviewSession {
                 )
                 .and_then(|prepared| r.commit_level(&game, prepared));
             match staged {
-                Ok(()) => Some(Ok(())),
+                Ok(_) => Some(Ok(())),
                 Err(_) => Some(
                     r.replace_scene_now(
                         &game,

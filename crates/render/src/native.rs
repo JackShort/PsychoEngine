@@ -1162,6 +1162,60 @@ mod headless_tests {
         assert_eq!(renderer.occluded_frame_count(), 0);
     }
 
+    #[test]
+    fn another_place_in_a_streamed_world_looks_as_if_the_game_had_opened_there() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        project.game.play = Some(serde_json::from_value(json!({"levels": {
+            "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}, "east": {}}, "references": ["pillar"],
+            "cells": {"size": 32, "origins": {"start": [0, 0, 0], "east": [8, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
+                "stream": {"extent": {"min": [-2, 0, -2], "max": [10, 0, 2]}, "assign": true}}
+        }})).unwrap());
+        // A lamp on the left in the west, and one on the right in the east.
+        for (id, x) in [("west", -3), ("east", 8 * 32 + 3)] {
+            project.scene.entities.push(serde_json::from_value(json!({"id": id, "name": id, "components": {
+                "Transform": {"translation": [x, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20, "shadow": "map"}
+            }})).unwrap());
+        }
+        let source = r#"return {step(f){return f.tick===2?{level:{to:"east"}}:{}}}"#;
+        project.scripts.insert(project.game.rules.clone(), source.into());
+        let code = world::cook_rules(source).unwrap();
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let open = |game: &Game| {
+            let level = Level { base: base.clone(), coarse: None };
+            let mut renderer = Renderer::open_headless(game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+            // As in a window. A still would build the world anew.
+            renderer.exact = false;
+            for (x, z) in (-2..=10).flat_map(|x| (-2..=2).map(move |z| (x, z))) {
+                let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                renderer.cell_data(&pack.to_string()).expect("cell_data");
+            }
+            renderer
+        };
+        let look = |renderer: &mut Renderer, game: &Game| {
+            for _ in 0..40 {
+                assert!(renderer.draw(game, r#"{"eye":[0,6,9],"target":[0,0,0],"fov":60}"#).expect("draw"));
+            }
+            renderer.request_capture();
+            assert!(renderer.draw(game, r#"{"eye":[0,6,9],"target":[0,0,0],"fov":60}"#).expect("draw"));
+            renderer.take_capture().expect("take_capture").expect("image").rgba
+        };
+        let apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
+        let mut renderer = open(&game);
+        let west = look(&mut renderer, &game);
+        game.advance(3).unwrap();
+        let next = renderer.prepare_level_now(&game, "east".into(), manifest.clone(), base.clone(), vec![], vec![]).expect("prepare");
+        game.advance(1).unwrap();
+        assert_eq!(game.run.active_level().unwrap().id, "east");
+        assert!(renderer.commit_level(&game, next).expect("commit"), "the world was built again");
+        let east = look(&mut renderer, &game);
+        let fresh = look(&mut open(&game), &game);
+        assert!(apart(&west, &east) > 4., "the places look alike");
+        assert!(apart(&fresh, &east) < 1., "{} apart from a game that opened there", apart(&fresh, &east));
+        assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
     /// Boxes and planes of one colour each, by their quads and normals, on
     /// streamed ground. Answers with the light of the picture and a function
     /// from a place on the ground to its red, green and blue.

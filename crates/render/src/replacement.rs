@@ -698,6 +698,7 @@ impl Renderer {
                 uniform: self.steady.uniform.clone(),
                 exposure: self.steady.exposure.clone(),
                 noise: self.steady.noise.clone(),
+                stream: game.run.stream_world(),
             });
             let gpu_ctx = crate::plugin::GpuCtx {
                 device: d,

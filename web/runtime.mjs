@@ -340,22 +340,26 @@ function selectLevel(game){
   const terrain=levels?.index.stream?{...levelTerrain,form:'void'}:source.game.play.levels.scenes[header.scene]?.terrain??levelTerrain
   source.game={...source.game,scene:header.scene,terrain,environment:header.environment}
 }
-function publishLevel(bundle,game){
+// `kept` says that the renderer kept what it had loaded, as this is another
+// place in the same streamed world. What is on its way goes on too.
+function publishLevel(bundle,game,kept=false){
   discardArm()
   if(bundle){
-    nextGeneration()
-    held.clear();held.add(0);failed.clear();if(typeof failedDetails!=='undefined')failedDetails.clear()
     selectLevel(game)
     // Keep the interface's named lens list in step with resident scenery.
     send('levelCameras',{cameras:source.scene.entities.filter(e=>e.components.Camera).map(e=>({
       id:e.id,eye:e.components.Transform.translation,...e.components.Camera
     }))})
-    levelPrefix=bundle.prefix
-    scenery=bundle.scenery
-    base=bundle.base
-    coarseMaterials=bundle.materials
-    skyMap=bundle.sky
-    queueMaterials(renderer.residentMaterials?.())
+    if(!kept){
+      nextGeneration()
+      held.clear();held.add(0);failed.clear();if(typeof failedDetails!=='undefined')failedDetails.clear()
+      levelPrefix=bundle.prefix
+      scenery=bundle.scenery
+      base=bundle.base
+      coarseMaterials=bundle.materials
+      skyMap=bundle.sky
+      queueMaterials(renderer.residentMaterials?.())
+    }
   }
   mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;controlKey=null
 }

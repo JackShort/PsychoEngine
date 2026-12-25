@@ -346,6 +346,8 @@ struct Persistent{
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,exposure:Buffer,
     fx:crate::particles::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
+    /// The streamed world that all of this was made for.
+    stream:Option<Arc<world::levels::stream::World>>,
 }
 struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
@@ -1752,7 +1754,7 @@ impl Plan{
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
       let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world});
+      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world,stream:game.run.stream_world()});
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
