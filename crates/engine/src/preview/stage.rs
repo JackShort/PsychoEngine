@@ -210,9 +210,14 @@ fn cook_of(stage: &Path) -> Option<PathBuf> {
     let led = fs::read_dir(stage).ok()?.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_symlink()))?;
     Some(fs::read_link(led.path()).ok()?.parent()?.to_owned())
 }
-/// Whether a stage still has its cook. Cooks go whole, see `discard`.
+/// Whether a stage still has its cook, and in its own project. Cooks go whole, see `discard`.
+/// Some programs copy a project with its links, and those lead to the cooks of the original,
+/// which doesn't know that somebody else uses them.
 fn leads(stage: &Path) -> bool {
-    cook_of(stage).is_none_or(|cook| cook.join(COOK_INDEX).is_file())
+    let ours = || stage.parent()?.with_file_name("preview-cache").canonicalize().ok();
+    cook_of(stage).is_none_or(|cook| {
+        cook.join(COOK_INDEX).is_file() && cook.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| Some(p) == ours())
+    })
 }
 /// The names of the cooks that stages lead to, also those of stages that are being made.
 /// `caches` is the folder of the cooks.
@@ -1052,7 +1057,7 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
         && manifest["files"]["world.json"]["sha256"] == world_sha
         && manifest["files"]["orders.psbc"]["sha256"] == orders_sha
     {
-        let intact = manifest["files"]
+        let intact = leads(&stage_dir) && manifest["files"]
             .as_object()
             .is_some_and(|map| project::has_all(&stage_dir, map.iter().map(|(name, item)| (name.as_str(), item["bytes"].as_u64().unwrap_or(u64::MAX)))));
         if intact {
@@ -1341,6 +1346,96 @@ mod tests {
         fs::create_dir(caches.join(".tmp-cook-of-another"))?;
         prune_dir(&caches, MAX_CACHE_ENTRIES, MOST_BYTES, &[])?;
         assert!(!caches.join(format!("{OLD}cook-1")).exists() && caches.join(".tmp-cook-of-another").exists());
+        Ok(())
+    }
+
+    /// Every file below a folder that isn't a link, with its size.
+    #[cfg(windows)]
+    fn sizes(dir: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+        let mut out = BTreeMap::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                out.extend(sizes(&item.path())?);
+            } else if item.file_type()?.is_file() {
+                out.insert(item.path(), item.metadata()?.len());
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_of_a_stage_survive_a_move_a_copy_and_a_disk_without_them() -> Result<()> {
+        let tmp = TempDirGuard::empty("stage_links")?;
+        let p = project::template("blank")?;
+        let show = |root: &Path| -> Result<PreparedStage> {
+            let db = Db::open(root, "ada")?;
+            let s = open_session(&db)?;
+            prepare(&db, &s, &s.head)
+        };
+        let [first, moved, copied] = ["first", "moved", "copied"].map(|n| tmp.0.join(n));
+        fs::create_dir(&first)?;
+        project::write(&first, &p)?;
+        let stage = show(&first)?;
+        let files = files_of(&stage)?;
+        assert!(show(&first)?.exact_hit);
+
+        // In a project that was moved, the links lead nowhere.
+        fs::rename(&first, &moved)?;
+        let stage = show(&moved)?;
+        assert!(!stage.exact_hit && !stage.cooked);
+        assert_eq!(files_of(&stage)?, files);
+        assert!(show(&moved)?.exact_hit);
+
+        // A copy whose links still lead to the original gets its own.
+        fn copy(from: &Path, to: &Path) -> Result<()> {
+            fs::create_dir(to)?;
+            for item in fs::read_dir(from)? {
+                let item = item?;
+                let (at, kind) = (to.join(item.file_name()), item.file_type()?);
+                if kind.is_symlink() {
+                    crate::junction::make(&fs::read_link(item.path())?, &at)?;
+                } else if kind.is_dir() {
+                    copy(&item.path(), &at)?;
+                } else {
+                    fs::copy(item.path(), &at)?;
+                }
+            }
+            Ok(())
+        }
+        copy(&moved, &copied)?;
+        let cooks = moved.join(".engine/preview-cache");
+        let before = sizes(&cooks)?;
+        let stage = show(&copied)?;
+        assert!(!stage.exact_hit && !stage.cooked);
+        assert_eq!(files_of(&stage)?, files);
+
+        // However a stage goes, the cook that it leads to keeps every file.
+        let cook = cook_of(&stage.dir).context("no link")?;
+        assert!(cook.starts_with(copied.canonicalize()?) || cook.starts_with(&copied), "{cook:?}");
+        let ours = sizes(&cook)?;
+        assert!(discard(&stage.dir) && sizes(&cook)? == ours);
+        let stage = show(&copied)?;
+        fs::remove_dir_all(&stage.dir)?;
+        assert_eq!(sizes(&cook)?, ours);
+        let stage = show(&copied)?;
+        fs::rename(&stage.dir, stage.dir.with_file_name(format!("{OLD}{}", stage.id)))?;
+        prune_dir(&copied.join(".engine/preview-stages"), 0, 0, &[])?;
+        assert_eq!((stage.dir.parent().context("parent")?.read_dir()?.count(), sizes(&cook)?), (0, ours));
+        assert_eq!(sizes(&cooks)?, before);
+
+        // Where no link can be made, here because the folder is there already, the files get
+        // names of their own. That is also what happens on a network drive.
+        let whole = verify_cook_cache(&cook)?.context("no cook")?;
+        let plain = tmp.0.join("plain");
+        for folder in whole.keys().filter_map(|rel| Some(rel.split_once('/')?.0)).collect::<BTreeSet<_>>() {
+            fs::create_dir_all(plain.join(folder))?;
+        }
+        link_all(&cook, &whole, &plain)?;
+        assert!(cook_of(&plain).is_none() && sizes(&plain)?.len() == whole.len());
+        fs::remove_dir_all(&plain)?;
+        assert!(verify_cook_cache(&cook)?.is_some());
         Ok(())
     }
 

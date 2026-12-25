@@ -31,7 +31,7 @@ The pages of a build stay in memory until they are packed.
 
 Windows takes 0.5 to 1.5 ms for each file that is made or gets a second name, whatever its size and on however many threads. A city has about 20,000 pages, so what counts is how often they get a name:
 
-* A preview makes none for the files of its cook. Its folders are junctions, which lead to the folders of the cook. They need no special rights. Where a disk can't do that, the files are linked.
+* A preview makes none for the files of its cook. Its folders are junctions, which lead to the folders of the cook. They need no special rights. Where a disk can't do that, such as a network drive, the files are linked or copied. After a project was moved or copied, the next preview makes the links anew. Removing a preview leaves the files of the cook alone.
 * A cook writes every page once. The pages of a changed scene are mostly new, because the numbers of the pages of one model move those of the next.
 * A build for browsers has every page twice, as it is and compressed, and a build for the desktop once. It has a folder of its own with ordinary files, because `verify`, exports and web servers read it by name. This is where most of the time goes when nothing changed.
 
