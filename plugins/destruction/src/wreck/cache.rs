@@ -268,7 +268,7 @@ impl Wrecks {
         if !self.caches.contains_key(name) && self.caches.len() >= MAX_CACHES {
             return Err(format!("too many destruction caches (limit {MAX_CACHES})"));
         }
-        let initial = CacheTrack::capture(0, &def.table, self.live.get(target));
+        let initial = CacheTrack::capture(0, &def.table, self.live.get(target).map(|w| &**w));
         let track = CacheTrack {
             version: CACHE_VERSION,
             parts: def.table.parts.len() as u32,
@@ -278,7 +278,7 @@ impl Wrecks {
             events: Vec::new(),
         };
         let last_version = self.live.get(target).map(|w| w.version);
-        let was_moving = self.live.get(target).is_some_and(Wreck::moves);
+        let was_moving = self.live.get(target).is_some_and(|w| w.moves());
         self.recorders.insert(
             target.to_owned(),
             Recorder {
@@ -416,10 +416,10 @@ impl Wrecks {
                 rec.track.length = rec.track.length.max(rel.saturating_add(1));
                 let w = self.live.get(target);
                 let cur_ver = w.map(|w| w.version);
-                let moving = w.is_some_and(Wreck::moves);
+                let moving = w.is_some_and(|w| w.moves());
                 let changed = cur_ver != rec.last_version || moving || rec.was_moving;
                 if changed && rec.track.frames.len() < MAX_CACHE_FRAMES {
-                    let frame = CacheTrack::capture(rel, &def.table, w);
+                    let frame = CacheTrack::capture(rel, &def.table, w.map(|w| &**w));
                     if rec.track.frames.last().is_some_and(|last| last.tick == rel) {
                         *rec.track.frames.last_mut().unwrap() = frame;
                     } else {

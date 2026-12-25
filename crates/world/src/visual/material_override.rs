@@ -64,6 +64,10 @@ pub struct MaterialOverride {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, crate::materials::ParamValue>,
 }
+crate::refill!(MaterialOverride {
+    tint, emission, emission_color, opacity, roughness, metallic, wetness, wetness_direct, layer_blend, layer_blend_offset, uv_offset, uv_scale, render_target, coat_weight, coat_roughness, sheen_weight, sheen_roughness, params
+});
+crate::refill!(crate::materials::ParamValue);
 
 /// Validates a material slot selector key (`"*"`, piece index `"0"`..`"31"`,
 /// or an authored material name like `"hands"` or `"screen"`).

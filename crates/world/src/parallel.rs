@@ -728,6 +728,27 @@ where
     });
 }
 
+/// Take a large value apart on a thread of its own, so that nobody waits for its memory to be
+/// freed. When that thread is behind, or can't start, the caller does it.
+pub fn discard<T: Send + 'static>(value: T) {
+    #[cfg(target_arch = "wasm32")]
+    drop(value);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        static BIN: OnceLock<Option<SyncSender<Box<dyn Send>>>> = OnceLock::new();
+        let bin = BIN.get_or_init(|| {
+            let (bin, values) = sync_channel::<Box<dyn Send>>(4);
+            let work = move || values.into_iter().for_each(drop);
+            std::thread::Builder::new().name("pe-world-discard".into()).spawn(work).ok().map(|_| bin)
+        });
+        if let Some(bin) = bin {
+            // What does not fit comes back and is dropped here.
+            let _ = bin.try_send(Box::new(value));
+        }
+    }
+}
+
 /// Claim elements of `slice` dynamically one at a time across workers.
 ///
 /// Ideal for coarse, uneven work items (such as physics islands sorted by

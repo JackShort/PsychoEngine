@@ -230,7 +230,7 @@ impl Run {
                     staged.refresh_plugins(&nav)?;
                     self.nav = nav;
                 }
-                self.state = staged;
+                crate::parallel::discard(std::mem::replace(&mut self.state, staged));
                 return Ok(step);
             }
             return self
@@ -309,7 +309,7 @@ impl Run {
         if let Some(nav) = navigation {
             self.nav = nav
         }
-        self.state = staged;
+        crate::parallel::discard(std::mem::replace(&mut self.state, staged));
         Ok(entry)
     }
 }

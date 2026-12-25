@@ -1,7 +1,7 @@
 //! Copying a value over another one of its kind, so that the memory stays where it is.
 use super::Lent;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 /// Like `Clone::clone_from`, which a derived `Clone` can't do field by field. Afterwards the value
 /// equals the other one. Implement it with [`refill!`](crate::refill), which names every field.
@@ -35,9 +35,35 @@ impl<K: Clone + Ord, V: Refill> Refill for BTreeMap<K, V> {
         }
     }
 }
-/// Copy a map over another one, if that has the same keys.
-pub(super) fn over<K: PartialEq, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
-    map.len() == from.len() && all(map.iter_mut().zip(from))
+/// Copy a map over another one, if that has nearly the same keys.
+pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
+    let few = 8 + from.len() / 8;
+    let (mut gone, mut new) = (vec![], vec![]);
+    let mut have = map.iter_mut().peekable();
+    for (k, v) in from {
+        loop {
+            match have.peek().map(|(key, _)| (*key).cmp(k)) {
+                Some(Ordering::Less) => gone.extend(have.next().map(|(key, _)| key.clone())),
+                Some(Ordering::Equal) => {
+                    have.next().unwrap().1.refill(v);
+                    break;
+                }
+                _ => {
+                    new.push((k.clone(), v.clone()));
+                    break;
+                }
+            }
+        }
+        if gone.len() + new.len() > few {
+            return false;
+        }
+    }
+    gone.extend(have.map(|(key, _)| key.clone()));
+    for key in gone {
+        map.remove(&key);
+    }
+    map.extend(new);
+    true
 }
 fn all<'a, K: PartialEq + 'a, V: Refill + 'a>(
     mut pairs: impl Iterator<Item = ((&'a K, &'a mut V), (&'a K, &'a V))>,

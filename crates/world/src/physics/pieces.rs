@@ -12,6 +12,15 @@ const REMEMBERED: usize = 4;
 /// version before.
 pub(super) type Change = (u64, Vec<[[f32; 3]; 2]>);
 
+/// What `replace_own_solids` puts in the place of an entity's own body. Its shape is the solids and
+/// not the one that `body` has.
+pub struct Remains<'a> {
+    pub entity: &'a str,
+    pub body: Option<(Body, Solids)>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
 /// The sections in which two versions of a mesh differ, in world space. None when the two can't be
 /// compared piece by piece.
 fn difference(old: &SharedBody, new: &SharedBody, at: Vec3, turn: Quat) -> Option<Vec<[[f32; 3]; 2]>> {
@@ -105,48 +114,49 @@ impl Physics {
         if self.held(entity) || self.cell_owner(entity).is_some() {
             return Ok(false);
         }
-        self.replace_with(entity, body.map(|b| SharedBody::new(b.clone())).transpose()?, translation, rotation)?;
+        let body = body.map(|b| SharedBody::new(b.clone())).transpose()?;
+        self.replace_all(vec![(entity, body, translation, rotation)])?;
         Ok(true)
     }
-    /// `replace_own` with a static body in the shape of many solids, which replaces the one that
-    /// `body` has. A solid that was there before costs next to nothing.
-    pub fn replace_own_solids(&mut self, entity: &str, body: Body, solids: Solids, translation: [f32; 3], rotation: [f32; 4]) -> Result<bool> {
-        if self.held(entity) || self.cell_owner(entity).is_some() {
-            return Ok(false);
-        }
-        self.replace_with(entity, Some(SharedBody::of(body, solids)?), translation, rotation)?;
-        Ok(true)
+    /// `replace_own` for several entities at once. A solid that was there before costs next to
+    /// nothing.
+    pub fn replace_own_solids(&mut self, all: Vec<Remains<'_>>) -> Result<()> {
+        let all = all.into_iter().filter(|r| !self.held(r.entity) && self.cell_owner(r.entity).is_none()).collect::<Vec<_>>();
+        let made = crate::parallel::par_try_map_indexed(&all, 2, |_, r| {
+            r.body.as_ref().map(|(body, solids)| SharedBody::of(body.clone(), solids.clone())).transpose()
+        })?;
+        self.replace_all(all.into_iter().zip(made).map(|(r, body)| (r.entity, body, r.translation, r.rotation)).collect())
     }
     /// The solid with this number in the body that `replace_own_solids` gave the entity.
     pub fn own_solid(&self, entity: &str, section: u16) -> Option<&std::sync::Arc<Solid>> {
         let solids = self.0.bodies.get(entity)?.body.solids()?;
         Some(&solids[solids.binary_search_by_key(&section, |s| s.0).ok()?].1)
     }
-    fn replace_with(&mut self, entity: &str, body: Option<SharedBody>, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
-        let mut change = None;
-        if let Some(Entry { body: old, pose, .. }) = self.0.bodies.get(entity) {
-            if let Some(new) = &body
-                && pose.enabled
-                && (pose.translation, pose.rotation) == (translation, rotation)
-            {
-                change = difference(old, new, translation.into(), Quat::from_array(rotation).normalize());
+    fn replace_all(&mut self, all: Vec<(&str, Option<SharedBody>, [f32; 3], [f32; 4])>) -> Result<()> {
+        let changes = crate::parallel::par_map_indexed(&all, 2, |_, (entity, body, translation, rotation)| {
+            let Entry { body: old, pose, .. } = self.0.bodies.get(*entity)?;
+            let new = body.as_ref()?;
+            let still = pose.enabled && (pose.translation, pose.rotation) == (*translation, *rotation);
+            still.then(|| difference(old, new, (*translation).into(), Quat::from_array(*rotation).normalize()))?
+        });
+        let gone = all.iter().map(|a| a.0).filter(|id| self.0.bodies.contains_key(*id)).map(str::to_owned).collect();
+        self.remove_many(&gone)?;
+        for ((entity, body, translation, rotation), change) in all.into_iter().zip(changes) {
+            if let Some(body) = body {
+                self.insert_shared(entity, body, translation, rotation)?;
+                self.0.aside().piece_owners.insert(entity.into(), entity.into());
             }
-            self.remove(entity)?;
-        }
-        if let Some(body) = body {
-            self.insert_shared(entity, body, translation, rotation)?;
-            self.0.aside().piece_owners.insert(entity.into(), entity.into());
-        }
-        let version = self.shape_version(entity) + 1;
-        self.0.shape_versions.insert(entity.into(), version);
-        if let Some(change) = change {
-            let known = self.0.shape_changes.entry(entity.into()).or_default();
-            known.push((version, change));
-            if known.len() > REMEMBERED {
-                known.remove(0);
+            let version = self.shape_version(entity) + 1;
+            self.0.shape_versions.insert(entity.into(), version);
+            if let Some(change) = change {
+                let known = self.0.shape_changes.entry(entity.into()).or_default();
+                known.push((version, change));
+                if known.len() > REMEMBERED {
+                    known.remove(0);
+                }
+            } else {
+                self.0.shape_changes.remove(entity);
             }
-        } else {
-            self.0.shape_changes.remove(entity);
         }
         Ok(())
     }

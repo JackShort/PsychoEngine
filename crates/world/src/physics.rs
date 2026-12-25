@@ -29,6 +29,7 @@ pub(crate) use mesh::text;
 mod motion;
 mod notes;
 mod pieces;
+pub use pieces::Remains;
 mod planar;
 pub use planar::Plane;
 mod query;

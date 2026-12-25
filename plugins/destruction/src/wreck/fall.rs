@@ -1,7 +1,7 @@
 //! Damage, falling, breaking up and coming to rest.
 use super::*;
 use glam::Vec3Swizzles;
-use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Shape, Solid, Solids};
+use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Remains, Shape, Solid, Solids};
 
 /// Ticks in which a loose lump passes through the building it came off, until it is clear of it.
 /// One that a blow threw has longer, unless it is out of its hole before that.
@@ -707,7 +707,7 @@ impl Wrecks {
             if w.worn.iter().sum::<f32>() > left {
                 out.push(id.clone());
                 if let Some(w) = fresh {
-                    self.live.insert(id.clone(), w);
+                    self.live.insert(id.clone(), w.into());
                 }
             }
         }
@@ -716,7 +716,7 @@ impl Wrecks {
     /// Bring a building down, whatever is left of it.
     pub fn collapse(&mut self, ctx: &TickCtx<'_>, id: &str, cause: u32) -> bool {
         let (Some(def), Some(_)) = (self.defs.get(id), stand(ctx, id)) else { return false };
-        let w = self.live.entry(id.to_owned()).or_insert_with(|| Wreck::new(&def.table));
+        let w = self.live.entry(id.to_owned()).or_insert_with(|| Wreck::new(&def.table).into());
         if w.falling {
             return false;
         }
@@ -888,7 +888,7 @@ impl Wrecks {
                     handled.insert(id.clone());
                     continue;
                 }
-                let w = self.live.entry(id.clone()).or_insert_with(|| Wreck::new(t));
+                let w = self.live.entry(id.clone()).or_insert_with(|| Wreck::new(t).into());
                 w.unsure = false;
                 let mut s = Scene { id, def, base: *base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
                 if !w.falling && w.broken && w.left(t) <= def.traits.collapse {
@@ -954,16 +954,38 @@ impl Wrecks {
         }
         let union_handled = self.settle_unions(ctx);
         let defs = self.defs.clone();
-        let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
+        // Every model looks after itself which of its pieces still hold.
+        let (terrain, tick) = (&ctx.stage.terrain, ctx.tick);
+        let mut due = vec![];
         for (id, w) in &mut self.live {
+            if !w.unsure || union_handled.contains(id) || self.playbacks.contains_key(id) {
+                continue;
+            }
+            if let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id))
+                && (tick ^ def.seed) % PACE == 0
+            {
+                due.push((id, w, def, base, Log::default()));
+            }
+        }
+        world::parallel::par_for_each_mut_dynamic(&mut due, 2, |_, (id, w, def, base, log)| {
+            w.settle(&mut Scene { id, def, base: *base, terrain, tick, log });
+        });
+        due.into_iter().for_each(|(.., log)| self.log.append(log));
+        let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
+        let mut changed = vec![];
+        for (id, shared) in &mut self.live {
             if self.playbacks.contains_key(id) {
                 continue;
             }
             let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
-            if !union_handled.contains(id) && w.unsure && (ctx.tick ^ def.seed) % PACE == 0 {
-                w.settle(&mut Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log });
+            let stale = shared.broken
+                && def.traits.collision
+                && (shared.reshape || ctx.physics.body(id).is_some() && ctx.physics.piece_owner(id).is_none());
+            if !stale && !shared.reshape && shared.groups.is_empty() && shared.holes.is_empty() {
+                continue;
             }
-            w.wake(&mut Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log }, most.saturating_sub(solid));
+            let w = &mut **shared;
+            w.wake(&mut Scene { id, def, base, terrain, tick, log: &mut self.log }, most.saturating_sub(solid));
             let mut groups = std::mem::take(&mut w.groups);
             for g in &mut groups {
                 let name = g.body(id);
@@ -988,19 +1010,18 @@ impl Wrecks {
                 }
             }
             w.groups = groups;
-            if w.broken && def.traits.collision {
-                let own = ctx.physics.piece_owner(id).is_some();
-                let stale = !own && ctx.physics.body(id).is_some();
-                if w.reshape || stale {
-                    match w.solid(def, |section| ctx.physics.own_solid(id, section)) {
-                        Some((body, solids)) => ctx.physics.replace_own_solids(id, body, solids, base.t, base.q)?,
-                        None => ctx.physics.replace_own(id, None, base.t, base.q)?,
-                    };
-                }
+            // A piece that woke leaves a hole.
+            if stale || w.reshape && w.broken && def.traits.collision {
+                changed.push((id.clone(), def, base));
             }
             w.reshape = false;
         }
-        Ok(())
+        let physics = &*ctx.physics;
+        let bodies = world::parallel::par_map_indexed(&changed, 2, |_, (id, def, _)| {
+            self.live[id].solid(def, |section| physics.own_solid(id, section))
+        });
+        let remains = changed.iter().zip(bodies);
+        ctx.physics.replace_own_solids(remains.map(|((entity, _, at), body)| Remains { entity, body, translation: at.t, rotation: at.q }).collect())
     }
 
     /// Convert strong external physics collisions into localized structural damage on both intact
@@ -1121,6 +1142,7 @@ impl Wrecks {
             if !w.moves() && !has_removal {
                 continue;
             }
+            let w = &mut **w;
             let home = base.undo();
             // Advance optional removal-on-sleep timers for resting chunks.
             if has_removal {
@@ -1441,7 +1463,7 @@ impl Wrecks {
                     }
                     total_affected += knocked.len().max(1) as u32;
                     if let Some(w) = fresh {
-                        self.live.insert(id, w);
+                        self.live.insert(id, w.into());
                     }
                 }
                 FieldMode::Impulse | FieldMode::RadialVelocity => {
@@ -1510,7 +1532,7 @@ impl Wrecks {
                         w.change();
                         total_affected += hit_any;
                         if let Some(w) = fresh {
-                            self.live.insert(id, w);
+                            self.live.insert(id, w.into());
                         }
                     }
                 }
@@ -1538,7 +1560,7 @@ impl Wrecks {
                         w.change();
                         total_affected += changed;
                         if let Some(w) = fresh {
-                            self.live.insert(id, w);
+                            self.live.insert(id, w.into());
                         }
                     }
                 }
@@ -1648,6 +1670,7 @@ impl Wrecks {
                     }
                     if restored > 0 {
                         // Reconnect joins whose endpoints now both stand.
+                        let w = &mut **w;
                         let place = &w.place;
                         w.cut.retain(|&j| {
                             let join = &t.joins[j as usize];

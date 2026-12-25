@@ -28,7 +28,7 @@ use table::Table;
 use world::physics::Body;
 use world::plugin::TickCtx;
 use world::visual::{Form, Pieces, Visual, placement};
-use world::{Entity, Project, Result};
+use world::{Entity, Lent, Project, Result};
 
 pub(crate) fn random(seed: u32, at: IVec3, lane: u32) -> f32 {
     let mut h = seed ^ lane.wrapping_mul(0x9e37_79b9);
@@ -324,6 +324,11 @@ impl Log {
         }
         self.rows.push_back(row);
     }
+    /// All that happened in another one, after what happened here.
+    fn append(&mut self, other: Self) {
+        self.sequence += other.sequence - other.rows.len() as u32;
+        other.rows.into_iter().for_each(|row| self.add(row));
+    }
 }
 
 /// Spatial shape of a runtime field on breakable models.
@@ -423,7 +428,7 @@ const MAX_WRECK_FIELDS: usize = 64;
 #[derive(Clone, Default)]
 pub struct Wrecks {
     defs: Arc<BTreeMap<String, Def>>,
-    live: BTreeMap<String, Wreck>,
+    live: BTreeMap<String, Lent<Wreck>>,
     log: Log,
     fields: Vec<ScheduledField>,
     next_field: u32,
@@ -553,9 +558,9 @@ impl Wrecks {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Saved {
-            V1(BTreeMap<String, Wreck>, Log),
+            V1(BTreeMap<String, Lent<Wreck>>, Log),
             V2 {
-                live: BTreeMap<String, Wreck>,
+                live: BTreeMap<String, Lent<Wreck>>,
                 log: Log,
                 #[serde(default)]
                 fields: Vec<ScheduledField>,
@@ -681,7 +686,7 @@ impl Wrecks {
         let defs = self.defs.clone();
         for id in std::iter::once(target.to_owned()).chain(others) {
             if let Some(def) = defs.get(&id) {
-                let w = self.live.entry(id).or_insert_with(|| Wreck::new(&def.table));
+                let w = self.live.entry(id).or_insert_with(|| Wreck::new(&def.table).into());
                 w.unsure = true;
                 w.broken = true;
                 w.change();
@@ -735,7 +740,7 @@ impl Wrecks {
                 _ => false,
             };
             if fits {
-                let mut w = w.clone();
+                let mut w = Wreck::clone(w);
                 for g in std::mem::take(&mut w.groups) {
                     let m = g.motion(&g.at);
                     for p in g.parts {
@@ -745,7 +750,7 @@ impl Wrecks {
                 }
                 w.change();
                 w.reshape = true;
-                self.live.insert(id.clone(), w);
+                self.live.insert(id.clone(), w.into());
             }
         }
     }
