@@ -225,6 +225,12 @@ impl Arcade {
                 }
             }
         }
+        if let Some(c) = &mut self.cutscene {
+            c.shift(|p| {
+                add(p);
+                Ok(())
+            })?;
+        }
         for view in self.views.iter_mut().chain(self.previous_views.iter_mut()) {
             add(&mut view.eye);
             add(&mut view.target);

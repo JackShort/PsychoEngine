@@ -212,7 +212,8 @@ impl Renderer{
                     sub.ensure_custom_gbuf(&self.device,&self.program,r,Some(&vm_bind.uniform));
                 }
                 let (vm_proj,vm_px,vm_near,vm_far)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,width,height);
-                let (vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip.map(|m|crate::lens::settle_clip(m,f.origin-sub.frame.origin)));
+                let (mut vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip.map(|m|crate::lens::settle_clip(m,f.origin-sub.frame.origin)));
+                if vm_frame.occlusion_range.w>0.&&!sub.targets.hold_glossy(&self.device,&self.program,r,&vm_bind.uniform){vm_frame.occlusion_range.w=0.;}
                 self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
                 sub.viewmodel_clip=Some(vm_clip);
                 sub.viewmodel_active=true;

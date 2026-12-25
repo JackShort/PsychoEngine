@@ -18,6 +18,9 @@
 // Roughness from which the pass's share starts to give way to the probes.
 // It is gone where forward rays end too, f.mesh_reach.z.
 const GLOSSY_FADE=.3;
+// Whether this is the run for what is held in first person. Its depth holds
+// nothing else, and its history shares the world's targets.
+fn held_run()->bool{return (f.shading.y&2u)!=0u;}
 // Pixel of the full picture that a half-resolution pixel stands for.
 fn full_pixel(half:vec2i)->vec2i{return min(half*2,vec2i(f.screen.xy)-1);}
 fn depth_at(px:vec2i)->f32{return textureLoad(scene_depth,clamp(px,vec2i(0),vec2i(f.screen.xy)-1),0);}
@@ -142,7 +145,7 @@ fn glossy_trace(@builtin(global_invocation_id) id:vec3u){
     if sink<.01{way=normalize(way+ground*(.011-sink));}
     let far_fade=1.-smoothstep(50.,72.,d);
     var screen=ScreenHit(vec3f(0.),0.,0.);
-    if far_fade>0.{screen=march_screen(p+ground*.048,way,fract(u.x+u.y));screen.sure*=far_fade;}
+    if far_fade>0.&&!held_run(){screen=march_screen(p+ground*.048,way,fract(u.x+u.y));screen.sure*=far_fade;}
     var rgb=screen.rgb*screen.sure;
     var cover=screen.sure;
     var t=screen.t;
@@ -236,7 +239,9 @@ fn glossy_settle(@builtin(global_invocation_id) id:vec3u){
     if any(half>=size){return;}
     let now=textureLoad(hits,half,0);
     let px=full_pixel(half);
-    if f.settings.y!=0u||noted(px)==0u{textureStore(hits_out,half,now);return;}
+    let note=noted(px);
+    if note==0u&&held_run(){return;}
+    if f.settings.y!=0u||note==0u{textureStore(hits_out,half,now);return;}
     var mean=vec4f(0.);var square=vec4f(0.);var n=0.;
     for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
         let q=clamp(half+vec2i(x,y)*2,vec2i(0),size-1);

@@ -685,11 +685,11 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
                 let n = world_objs.len() as u32;
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &world_depth_bg, &[]);
+                pass.set_vertex_buffer(0, id_buf.slice(..));
                 pass.draw(0..6, 0..n);
 
                 pass.set_pipeline(&color_pipe);
                 pass.set_bind_group(0, &world_color_bg, &[]);
-                pass.set_vertex_buffer(0, id_buf.slice(..));
                 pass.draw(0..6, 0..n);
             }
         }
@@ -707,11 +707,11 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &vm_depth_bg, &[]);
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..n);
 
             pass.set_pipeline(&color_pipe);
             pass.set_bind_group(0, &vm_color_bg, &[]);
-            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..n);
         }
         // 3. DoF prefilter reading color_tex (where viewmodel pixels carry negative distance in .a).

@@ -184,11 +184,6 @@ fn sun_depth(i:u32,uv:vec2f)->f32{
    if i<2u{return textureLoad(sun_pair,at,i32(i),0);}
    return textureLoad(sun_distant,at,i32(i)-2,0);
 }
-// Sunflower points: even coverage of a disk for any tap count.
-fn sun_disk(k:u32,count:u32,spin:f32)->vec2f{
-   let a=f32(k)*2.39996323+spin;
-   return sqrt((f32(k)+.5)/f32(count))*vec2f(cos(a),sin(a));
-}
 fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
    let r=1.15/sun_side(i);
    let d0=vec2f(.3827,-.9239)*r;let d1=vec2f(.9239,.3827)*r;
@@ -219,9 +214,13 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL);
    let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
    let bias=(.5*metres+.02)/span;
+   let start=vec2f(cos(spin),sin(spin));
    var near=0.;var found=0.;
+   var turn=start;
+   let per_search=1./f32(f.cascade.y);
    for(var k=0u;k<f.cascade.y;k++){
-      let o=sun_disk(k,f.cascade.y,spin)*reach;
+      let o=turn*(disk_reach(k,per_search)*reach);
+      turn=golden_turn(turn);
       let d=sun_depth(i,uv+o);
       if d<z+clamp(dot(slope,o),-limit,limit)-bias{near+=d;found+=1.;}
    }
@@ -235,11 +234,14 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let gap=max(0.,z-near/found)*span;
    let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
    var lit=0.;
+   turn=start;
+   let per_tap=1./f32(f.cascade.z);
    for(var k=0u;k<f.cascade.z;k++){
-      let o=sun_disk(k,f.cascade.z,spin)*radius;
+      let o=turn*(disk_reach(k,per_tap)*radius);
+      turn=golden_turn(turn);
       lit+=sun_compare(i,uv+o,z+clamp(dot(slope,o),-limit,limit));
    }
-   return lit/f32(f.cascade.z);
+   return lit*per_tap;
 }
 // oe_sun_cascade_sample in sun.wgsl, step for step, on the native pair.
 fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacing:f32)->f32{

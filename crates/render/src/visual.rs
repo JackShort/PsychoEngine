@@ -1,6 +1,6 @@
 //! Arbitrary instanced visuals, driven by the same interpolated presentation as
 //! simulation, picking, shadows and DDGI. Geometry never changes on a pose update.
-use crate::{gpu::empty, rig::Sight};
+use crate::{behind::Share, gpu::empty, rig::Sight};
 use crate::refinement::{Cuts,Jobs};
 use art::{
     scene::{BoxProxy, Manifest},
@@ -1207,6 +1207,8 @@ struct Pending {
     /// Centre and radius of what it can cover. The radius is negative for a
     /// piece that lamps draw over their kept depth because it moves.
     reach: Vec4,
+    /// Of an opaque piece in view, its place in the planner's `boxes`.
+    boxed: u32,
 }
 #[derive(Default)]
 struct Batch {
@@ -1225,6 +1227,8 @@ struct Batch {
     /// instance, beginning with the one `reach_start` names.
     reach: Option<Vec<Vec4>>,
     reach_start: usize,
+    /// Of the pieces in view, `Pending::boxed` of each instance.
+    boxed: Option<Vec<u32>>,
 }
 impl Batch {
     fn clear(&mut self) {
@@ -1276,6 +1280,9 @@ impl Batch {
         if let Some(reach) = &mut self.reach {
             reach.clear();
         }
+        if let Some(boxed) = &mut self.boxed {
+            boxed.clear();
+        }
         self.pending.sort_unstable_by(|a, b| {
             (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
                 .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
@@ -1326,6 +1333,9 @@ impl Batch {
             instances.extend(self.pending[begin..end].iter().map(|item| objects[item.object as usize]));
             if let Some(reach) = &mut self.reach {
                 reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
+            }
+            if let Some(boxed) = &mut self.boxed {
+                boxed.extend(self.pending[begin..end].iter().map(|item| item.boxed));
             }
             let draw_idx = self.draws.len();
             self.draws.push(Draw {
@@ -1394,15 +1404,22 @@ impl Batch {
     }
     /// The built-in opaque draws of one program.
     fn of(&self, program: Program) -> &[Draw] {
+        &self.draws[self.span_of(program)]
+    }
+    /// Where the draws that `of` gives lie among all.
+    fn span_of(&self, program: Program) -> Range<usize> {
         let i = program as usize;
-        let end = if i + 1 < 3 { self.starts[i + 1] } else { self.builtin_end };
-        &self.draws[self.starts[i]..end]
+        self.starts[i]..if i + 1 < 3 { self.starts[i + 1] } else { self.builtin_end }
     }
     /// Either the built-in solid (`!masked`) or masked (`masked`) opaque draws of one program.
     fn slice(&self, program: Program, masked: bool) -> &[Draw] {
-        let draws = self.of(program);
-        let split = draws.partition_point(|d| !d.masked);
-        if masked { &draws[split..] } else { &draws[..split] }
+        &self.draws[self.span(program, masked)]
+    }
+    /// Where the draws that `slice` gives lie among all.
+    fn span(&self, program: Program, masked: bool) -> Range<usize> {
+        let all = self.span_of(program);
+        let split = all.start + self.draws[all.clone()].partition_point(|d| !d.masked);
+        if masked { split..all.end } else { all.start..split }
     }
 }
 #[derive(Default)]
@@ -1513,6 +1530,9 @@ struct Planner {
     viewmodel_sight: ViewmodelSight,
     viewmodel_preview: Option<Mat4>,
     has_viewmodels: bool,
+    /// What each opaque piece in view can cover, as found and as drawn.
+    boxes: Vec<crate::behind::Piece>,
+    sorted_boxes: Vec<crate::behind::Piece>,
     /// Local shadow map casters (or fallback shadow list in unit tests).
     shadow: Batch,
     /// Frustum-culled per-cascade sun shadow batches, split into static and
@@ -1842,13 +1862,15 @@ impl Planner {
             ready,
             models,
             keys: stream.take_tracks(),
-            opaque: Batch::default(),
+            opaque: Batch { boxed: Some(vec![]), ..Default::default() },
             viewmodel_opaque: Batch::default(),
             viewmodel_transparent: Batch::default(),
             viewmodel_sight: ViewmodelSight::Inherit,
             viewmodel_preview: None,
             has_viewmodels,
             shadow: Batch { reach: Some(vec![]), ..Default::default() },
+            boxes: vec![],
+            sorted_boxes: vec![],
             sun_frustums: None,
             sun_static: Default::default(),
             sun_dynamic: Default::default(),
@@ -1989,6 +2011,7 @@ impl Planner {
         self.jobs.reset();
         self.instances.clear();
         self.objects.clear();
+        self.boxes.clear();
         self.joints.clear();
         self.stamps.clear();
         for model in &mut self.models{model.samples.reset();}
@@ -3379,6 +3402,7 @@ impl Planner {
                             deferred: made.deferred && !lit,
                             custom_master: object.custom_mat[0],
                             reach: Vec4::ZERO,
+                            boxed: 0,
                         };
                         self.stats.families[made.family] += 1;
                         if made.strand {
@@ -3444,7 +3468,8 @@ impl Planner {
                         } else {
                             self.stats.programs[program as usize] += 1;
                             self.stats.opaque_triangles += count as usize / 3;
-                            self.opaque.pending.push(item);
+                            self.opaque.pending.push(Pending { boxed: self.boxes.len() as u32, ..item });
+                            self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
                         }
                         self.stats.submitted += 1;
                         self.stats.high += part.high as usize;
@@ -3520,6 +3545,7 @@ impl Planner {
                                 deferred: false,
                                 custom_master: shadow_master,
                                 reach: reach.center().extend(radius),
+                                boxed: 0,
                             });
                         }
                         if sun_frustums.is_none() {
@@ -3632,6 +3658,7 @@ impl Planner {
                                 deferred: false,
                                 custom_master: shadow_master,
                                 reach: Vec4::ZERO,
+                                boxed: 0,
                             };
                             if piece_dynamic {
                                 if cut.is_none() {
@@ -3740,6 +3767,8 @@ impl Planner {
         self.stats.omitted_proxies = self.proxies.len().saturating_sub(proxy_limit);
         self.opaque.compile(&self.objects, &mut self.instances, false);
         self.opaque.join_cuts(&mut self.custom_cuts);
+        self.sorted_boxes.clear();
+        self.sorted_boxes.extend(self.opaque.boxed.iter().flatten().map(|&i| self.boxes[i as usize]));
         self.transparent.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
@@ -3959,6 +3988,8 @@ pub struct Visuals {
     /// Identity `[0, 1, 2, ...]` u32 stream bound at vertex slot 0 for `visual`
     /// so indirect cluster draws stay portable without INDIRECT_FIRST_INSTANCE.
     pub(crate) instance_ids: Buffer,
+    /// Finds the opaque pieces that stand behind others.
+    pub(crate) behind: crate::behind::Behind,
     /// Whether the scene has clusters that compute can rasterize.
     pub(crate) vis_supported: bool,
     pub joints: Buffer,
@@ -4243,6 +4274,7 @@ impl Visuals {
             indices,
             instances,
             instance_ids,
+            behind: Default::default(),
             vis_supported,
             vis_missing,
             joints,
@@ -4652,6 +4684,11 @@ impl Visuals {
         }
         reallocated
     }
+    /// Decide whether this frame looks for pieces behind others. Call it once
+    /// a frame, after `commit_shadows`.
+    pub(crate) fn find_behind(&mut self, q: &Queue, allowed: bool) {
+        self.behind.prepare(&self.device, q, &self.planner.opaque.draws, &self.planner.sorted_boxes, allowed);
+    }
     pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32, local_shadows: bool) {
         // The mapped lamps can all be in the cells of a streamed world.
         if local_shadows != self.planner.shadow_keys.is_some() {
@@ -4957,17 +4994,15 @@ impl Visuals {
             .chain(&self.planner.transparent.draws)
             .map(|entry| (entry.indices.clone(), entry.instances.clone(), entry.custom_master))
     }
-    pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>, with_instance_ids: bool) {
-        if with_instance_ids {
-            p.set_vertex_buffer(0, self.instance_ids.slice(..));
-        }
+    pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>) {
+        p.set_vertex_buffer(0, self.instance_ids.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
     }
-    pub(crate) fn draw_slice(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw], with_instance_ids: bool) {
+    pub(crate) fn draw_slice(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw]) {
         if draws.is_empty() {
             return;
         }
-        self.bind_model_buffers(p, with_instance_ids);
+        self.bind_model_buffers(p);
         for item in draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone());
         }
@@ -4978,7 +5013,7 @@ impl Visuals {
         if draws.is_empty() {
             return;
         }
-        self.bind_model_buffers(p, true);
+        self.bind_model_buffers(p);
         for item in draws {
             for run in self.planner.shadow.near(item, volume, moving) {
                 p.draw_indexed(item.indices.clone(), 0, run);
@@ -5112,13 +5147,13 @@ impl Visuals {
     }
     /// What one material program draws in one way, whole pieces and clustered
     /// placements alike. The caller has set a pipeline of the `visual` entry.
-    pub(crate) fn draw_custom(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
-        self.draw_custom_direct(p, range);
+    pub(crate) fn draw_custom(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange, share: Share) {
+        self.draw_custom_direct(p, range, share);
         self.draw_custom_cuts(p, range);
     }
     /// The whole pieces of a range.
-    pub(crate) fn draw_custom_direct(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
-        self.draw_slice(p, &self.planner.opaque.draws[range.start..range.end], true);
+    pub(crate) fn draw_custom_direct(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange, share: Share) {
+        self.draw_pieces(p, range.start..range.end, share);
     }
     /// The clustered placements of a range.
     pub(crate) fn draw_custom_cuts(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
@@ -5143,29 +5178,22 @@ impl Visuals {
         !self.planner.opaque.slice(program, masked).is_empty()
     }
     /// The non-clustered solid or masked opaque draws of one forward program.
-    pub fn draw_direct(&self, p: &mut wgpu::RenderPass<'_>, program: Program, masked: bool) {
-        let draws = self.planner.opaque.slice(program, masked);
-        if draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.instance_ids.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
-        }
+    pub(crate) fn draw_direct(&self, p: &mut wgpu::RenderPass<'_>, program: Program, masked: bool, share: Share) {
+        self.draw_pieces(p, self.planner.opaque.span(program, masked), share);
     }
     /// The opaque pieces of one forward program, clustered placements
     /// included. The cut is shared; each program draws its own commands.
-    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
+    pub(crate) fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program, share: Share) {
         self.draw_cuts(p, program);
-        let draws = self.planner.opaque.of(program);
-        if draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.instance_ids.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        self.draw_pieces(p, self.planner.opaque.span_of(program), share);
+    }
+    /// A share of some draws of whole opaque pieces.
+    fn draw_pieces(&self, p: &mut wgpu::RenderPass<'_>, draws: Range<usize>, share: Share) {
+        if share == Share::All {
+            self.draw_slice(p, &self.planner.opaque.draws[draws]);
+        } else if !draws.is_empty() {
+            p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            self.behind.draw(p, draws, share);
         }
     }
     pub fn opaque_triangles(&self) -> usize {
@@ -5225,6 +5253,7 @@ impl Visuals {
             "transparentDraws":p.viewmodel_transparent.draws.len(),
             "triangles":s.viewmodel_triangles,
         });
+        report["behind"]=self.behind.report();
         report["residency"]=self.residency_report();
         report["clusterAdvice"]=self.advice.clone();
         if let Some(cuts)=&self.cuts{
@@ -5340,6 +5369,7 @@ mod strand_tests {
             deferred: false,
             custom_master: 0,
             reach: Vec4::ZERO,
+            boxed: 0,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -5362,7 +5392,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0 };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

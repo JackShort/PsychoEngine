@@ -262,6 +262,10 @@ export class QualityController {
       demoteRatio:this.demoteRatio,last:this.last,history:this.history.slice()}
   }
 }
+// The lowest automatic scale, as in crates/desktop/src/pacing.rs. Half the size
+// with every feature looks more like the full picture than two thirds without
+// traced light, which is the first thing to go at the floor.
+const FLOOR=low=>low?.58:.5
 // A reading over this many times the budget lowers the scale after one window.
 const FAR=1.5
 // Lowering has to save at least this part of what fewer pixels could save.
@@ -279,8 +283,7 @@ export class Resolution {
     this.gpuBudget=this.low?24:12
     // Until the renderer reports the budget it resolved for this game.
     this.memoryBudget=(this.low?192:384)*1048576
-    const defaultFloor=this.low?.58:.66
-    this.floor=typeof options.floor==='number'&&options.floor>=.46&&options.floor<=.95?options.floor:defaultFloor
+    this.floor=typeof options.floor==='number'&&options.floor>=.46&&options.floor<=.95?options.floor:FLOOR(this.low)
     this.start=profile==='mobile'?.66:this.low?.73:.88
     this.scale=this.start
     this.resolveWidth=options.resolveWidth||0
@@ -335,7 +338,7 @@ export class Resolution {
     this.ms=1000/(this.low?30:60)
     this.gpuBudget=this.low?24:12
     this.memoryBudget=(this.low?192:384)*1048576
-    this.floor=this.low?.58:.66
+    this.floor=FLOOR(this.low)
     this.start=profile==='mobile'?.66:this.low?.73:.88
     if(this.mode==='auto')this.scale=this.start
     this.relief=new QualityController(profile)

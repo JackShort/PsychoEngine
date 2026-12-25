@@ -57,6 +57,15 @@ impl Arcade {
         }
         self.camera.cut = !level.cells.as_ref().is_some_and(|s| s.continuous_camera);
         self.previous_camera.clone_from(&self.camera);
+        if let Some(c) = &old.cutscene {
+            let next = c.carried((!carry.camera).then_some(&self.camera), |p| {
+                if let Some(grid) = rebase {
+                    *p = shift(grid, *p)?;
+                }
+                Ok(())
+            })?;
+            self.cutscene = Some(Box::new(next));
+        }
         if carry.weather {
             self.weather = Some(old.weather(previous_stage).clone());
             self.weather_blend.clone_from(&old.weather_blend);

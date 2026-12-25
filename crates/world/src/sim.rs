@@ -92,6 +92,7 @@ impl State{
         game.decals.validate()?;
         game.bends.validate()?;
         game.validate_gpu_params()?;
+        if let Some(c)=&game.cutscene{c.validate()?;}
     }
     Ok(())
  }

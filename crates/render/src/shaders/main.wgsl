@@ -619,7 +619,7 @@ struct DepthPoint{
 // Depth-only vertex path for opaque model pieces that cannot discard.
 // Uses the same position algebra as `visual` so `Equal` depth tests match
 // without computing or exporting shading varyings.
-@vertex fn visual_depth(@builtin(vertex_index) corner:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+@vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];
@@ -2093,7 +2093,9 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
-               shades[side]=umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,s.pos_xy);
+               let got=umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,s.pos_xy);
+               // By name: on Vulkan a store to `shades[side]` got lost, and skin and hair stood in no shadow.
+               if far{shades.y=got;}else{shades.x=got;}
            }
        }
        let shade=shades.x*s.shadow_factor;
@@ -2374,7 +2376,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if glossy_note!=0u{reflection=0.;}
        let gi_ok=allow_light&&!s.lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
        /*OE_GLOSSY_DITHER*/
-       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
+       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&(!is_viewmodel||glossy_note!=0u));
    }
    var o:Pixel;
    o.color=vec4f(c,color_alpha);

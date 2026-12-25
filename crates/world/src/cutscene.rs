@@ -1,0 +1,386 @@
+//! Sequences that a game starts itself, from `game.play.sequences`: which part of the film format a
+//! running game can show, the check of a project, and what a sequence says at one of its frames.
+//! How the world plays them is in `arcade/cutscene.rs`.
+use crate::sequence::{Cue, Marker, Sequence, SequenceTrigger, Shot, Track};
+use crate::{Lens, ParamValue, Project, Result, climate::Weather, valid_id};
+use glam::{DQuat, DVec3, DVec4, Vec3};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
+
+pub const MAX_SEQUENCES: usize = 64;
+/// Triggers of a sequence don't count in the budget of a tick, because a skip fires all that are left.
+pub const MAX_TRIGGERS: usize = 256;
+pub const MAX_MARKERS: usize = 256;
+pub const MAX_CUES: usize = 1024;
+pub const MAX_CUES_PER_FRAME: usize = 8;
+pub const MAX_SHOTS: usize = 256;
+/// One hour at normal speed.
+pub const MAX_TICKS: f64 = 216_000.;
+
+const LIGHT: [&str; 6] = ["sun", "strength", "fog", "rain", "wind", "exposure"];
+const CAMERA: [&str; 9] =
+    ["eye", "target", "rotation", "focalMm", "fov", "roll", "focusMeters", "nearMeters", "farMeters"];
+const ACTOR: [&str; 7] = ["translation", "rotation", "scale", "tint", "emission", "opacity", "seconds"];
+
+pub type Programs = BTreeMap<String, Arc<Program>>;
+
+/// A sequence with what it needs of the scene.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub sequence: Sequence,
+    /// The frame from which each shot is on screen. A dissolve is a cut at its middle.
+    cuts: Vec<f64>,
+    /// The scene's cameras, in the frame that the level opened in.
+    cameras: BTreeMap<String, Lens>,
+}
+
+/// What a shot sets of one actor. A field without a track stays with the game.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Write {
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub scale: Option<[f32; 3]>,
+    pub tint: Option<[f32; 3]>,
+    pub emission: Option<f32>,
+    pub opacity: Option<f32>,
+    pub clip: Option<String>,
+    pub seconds: Option<f32>,
+}
+
+/// All that a sequence writes in a tick. Later writes replace earlier ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Writes {
+    pub params: BTreeMap<String, ParamValue>,
+    pub light: BTreeMap<String, DVec4>,
+    pub actors: BTreeMap<String, Write>,
+}
+
+fn quat(v: DVec4) -> DQuat {
+    DQuat::from_array(v.to_array()).normalize()
+}
+fn within(v: DVec4, lo: f64, hi: f64) -> [f32; 3] {
+    v.truncate().clamp(DVec3::splat(lo), DVec3::splat(hi)).as_vec3().to_array()
+}
+
+impl Program {
+    fn new(p: &Project, raw: &Value) -> Result<Self> {
+        let mut sequence: Sequence = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+        sequence.cues.sort_by_key(|c| c.frame);
+        sequence.markers.sort_by_key(|m| m.frame);
+        sequence.triggers.sort_by_key(|t| t.frame);
+        let cuts = sequence.shots.iter().map(|s| f64::from(s.range[0]) + f64::from(s.dissolve) * 0.5).collect();
+        let mut cameras = BTreeMap::new();
+        for id in sequence.shots.iter().filter_map(|s| s.camera.as_deref()).filter(|id| *id != "game") {
+            if let Some(e) = p.by_id(id)
+                && let Some(c) = &e.components.camera
+            {
+                let lens = Lens {
+                    eye: p.position(e),
+                    target: c.target,
+                    fov: c.fov.clamp(5., 155.),
+                    near_meters: c.near_meters,
+                    far_meters: c.far_meters,
+                    viewmodel_fov: c.viewmodel_fov,
+                    viewmodel_near_meters: c.viewmodel_near_meters,
+                    viewmodel: c.viewmodel,
+                    grade: c.grade,
+                    optics: c.optics,
+                    ..blank()
+                };
+                cameras.insert(id.to_string(), lens);
+            }
+        }
+        Ok(Self { sequence, cuts, cameras })
+    }
+    pub fn end(&self) -> f64 {
+        f64::from(self.sequence.end_frame())
+    }
+    /// The frame after `ticks`. Worked out anew each time, so nothing adds up.
+    pub fn frame(&self, ticks: u32, speed: f64) -> f64 {
+        let [n, d] = self.sequence.fps.map(f64::from);
+        f64::from(ticks) * n * speed / (d * f64::from(crate::HZ))
+    }
+    /// The place in the list of the shot on screen.
+    pub fn shot(&self, frame: f64) -> usize {
+        self.cuts.partition_point(|&cut| cut <= frame).saturating_sub(1)
+    }
+    /// The camera of a frame. `own` is the game's own camera, `shift` how far the origin has moved
+    /// since the level opened.
+    pub fn lens(&self, frame: f64, own: &Lens, shift: [f32; 3]) -> Lens {
+        let shot = &self.sequence.shots[self.shot(frame)];
+        let aimed = ["eye", "target", "rotation"].iter().any(|k| shot.tracks.contains_key(*k));
+        let base = match shot.camera.as_deref() {
+            None => blank(),
+            // A camera of another level isn't there.
+            Some(id) => match self.cameras.get(id) {
+                Some(lens) => {
+                    let near = |p: [f32; 3]| (Vec3::from_array(p) + Vec3::from_array(shift)).to_array();
+                    Lens { eye: near(lens.eye), target: near(lens.target), ..lens.clone() }
+                }
+                None => Lens { arm: own.arm.clone().filter(|_| !aimed), ..own.clone() },
+            },
+        };
+        let lens = shot.lens(&self.sequence, frame, &base, Vec3::from_array(shift).as_dvec3());
+        Lens { grade: lens.grade.or(own.grade), ..lens }
+    }
+    /// What shot `i` says at a frame.
+    pub fn write(&self, i: usize, frame: f64, specs: &BTreeMap<String, crate::ParamSpec>, shift: [f32; 3], out: &mut Writes) {
+        let shot = &self.sequence.shots[i];
+        let [start, end] = shot.range.map(f64::from);
+        let t = frame.clamp(start, end);
+        for (name, track) in &shot.params {
+            let Some(spec) = specs.get(name) else { continue };
+            let value = ParamValue::from_dvec4(spec.kind, track.param_value(t));
+            if let Ok(value) = spec.parse_value(name, &value.to_json()) {
+                out.params.insert(name.clone(), value);
+            }
+        }
+        for key in LIGHT {
+            if let Some(track) = shot.tracks.get(key) {
+                out.light.insert(key.into(), track.value(t));
+            }
+        }
+        for (id, actor) in &shot.actors {
+            let w = out.actors.entry(id.clone()).or_default();
+            if let Some(clip) = &actor.clip {
+                w.clip = Some(clip.clone());
+                w.seconds = Some(self.sequence.seconds_from_frame(t - start).clamp(0., 1e6) as f32);
+            }
+            for (key, track) in &actor.tracks {
+                let v = track.value(t);
+                match key.as_str() {
+                    "translation" => {
+                        let at = DVec4::from((v.truncate() + Vec3::from_array(shift).as_dvec3(), 0.));
+                        w.translation = Some(within(at, -100_000., 100_000.))
+                    }
+                    "rotation" => w.rotation = Some(quat(v).as_quat().normalize().to_array()),
+                    "scale" => w.scale = Some(within(v, 0.0001, 1000.).map(|x| x.max(0.0001))),
+                    "tint" => w.tint = Some(within(v, 0., 64.)),
+                    "emission" => w.emission = Some(v.x.clamp(0., 1e4) as f32),
+                    "opacity" => w.opacity = Some(v.x.clamp(0., 1.) as f32),
+                    "seconds" => w.seconds = Some(v.x.clamp(0., 1e6) as f32),
+                    _ => {}
+                }
+            }
+        }
+    }
+    /// Whether the shot on screen at a frame sets this parameter.
+    pub fn owns_param(&self, frame: f64, name: &str) -> bool {
+        self.sequence.shots[self.shot(frame)].params.contains_key(name)
+    }
+    pub fn triggers(&self, after: f64, to: f64) -> &[SequenceTrigger] {
+        crossed(&self.sequence.triggers, |v| v.frame, after, to)
+    }
+    pub fn markers(&self, after: f64, to: f64) -> &[Marker] {
+        crossed(&self.sequence.markers, |v| v.frame, after, to)
+    }
+    pub fn cues(&self, after: f64, to: f64) -> &[Cue] {
+        crossed(&self.sequence.cues, |v| v.frame, after, to)
+    }
+}
+/// The rows of a sorted list whose frame is later than `after` and not later than `to`.
+fn crossed<T>(rows: &[T], frame: impl Fn(&T) -> u32, after: f64, to: f64) -> &[T] {
+    let until = |t: f64| rows.partition_point(|v| f64::from(frame(v)) <= t);
+    let start = until(after);
+    &rows[start..until(to).max(start)]
+}
+/// The camera of a shot that names none and has no track for something.
+pub(crate) fn blank() -> Lens {
+    Lens {
+        eye: [0., 4., 7.],
+        target: [0.; 3],
+        fov: 49.,
+        roll: 0.,
+        cut: false,
+        focus: 0.,
+        near_meters: None,
+        far_meters: None,
+        viewmodel_fov: None,
+        viewmodel_near_meters: None,
+        viewmodel: None,
+        grade: None,
+        optics: None,
+        arm: None,
+    }
+}
+/// Set the parts of the weather that a sequence has tracks for.
+pub(crate) fn shine(w: &mut Weather, light: &BTreeMap<String, DVec4>) {
+    for (key, v) in light {
+        match key.as_str() {
+            "sun" => {
+                if let Some(sun) = v.truncate().try_normalize() {
+                    w.sun = sun.as_vec3().to_array()
+                }
+            }
+            "strength" => w.sun_strength = v.x.clamp(0., 10.) as f32,
+            "fog" => w.fog = v.x.clamp(0., 4.) as f32,
+            "rain" => w.rain = v.x.clamp(0., 1.) as f32,
+            "wind" => w.wind = v.x.clamp(-10., 10.) as f32,
+            "exposure" => w.exposure = (v.x as f32).clamp(0.1, 4.),
+            _ => {}
+        }
+    }
+}
+
+fn sources(p: &Project) -> Option<&BTreeMap<String, Value>> {
+    p.game.play.as_ref().map(|play| &play.sequences).filter(|m| !m.is_empty())
+}
+/// The sequences of a checked project.
+pub fn programs(p: &Project) -> Programs {
+    let all = sources(p).into_iter().flatten();
+    all.filter_map(|(name, raw)| Some((name.clone(), Arc::new(Program::new(p, raw).ok()?)))).collect()
+}
+
+/// The first field that isn't in the list.
+fn stray<'a>(v: &'a Value, known: &[&str]) -> Option<&'a str> {
+    v.as_object()?.keys().map(String::as_str).find(|k| !known.contains(k))
+}
+fn check_fields(raw: &Value) -> Result<()> {
+    let known = [
+        "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect", "shots", "cues", "markers", "triggers",
+    ];
+    match stray(raw, &known) {
+        Some("startTick") => {
+            return Err("startTick picks the time of a recorded take. A running game has none, so leave it out".into());
+        }
+        Some(k) => return Err(format!("a running game doesn't read the field {k}")),
+        None => {}
+    }
+    let rows = |key: &str| raw[key].as_array().into_iter().flatten();
+    for shot in rows("shots") {
+        let id = &shot["id"];
+        match stray(shot, &["id", "range", "camera", "dissolve", "tracks", "actors", "params"]) {
+            Some(k @ ("startTick" | "speed" | "muteEvents")) => {
+                return Err(format!(
+                    "shot {id}: {k} is for a recorded take. A running game goes on at its own pace, so leave it out"
+                ));
+            }
+            Some(k) => return Err(format!("shot {id}: a running game doesn't read the field {k}")),
+            None => {}
+        }
+        if let Some(k) = stray(&shot["tracks"], &[&CAMERA[..], &LIGHT[..]].concat()) {
+            return Err(format!("shot {id}: a running game can't show the track {k}"));
+        }
+        for (actor, v) in shot["actors"].as_object().into_iter().flatten() {
+            if let Some(k) = stray(v, &["clip", "tracks"]).or_else(|| stray(&v["tracks"], &ACTOR)) {
+                return Err(format!("shot {id}, actor {actor}: a running game doesn't read {k}"));
+            }
+        }
+    }
+    for cue in rows("cues") {
+        if let Some(k) = stray(cue, &["frame", "cue", "gain", "pitch", "bus", "at"]) {
+            return Err(format!("cue at frame {}: a running game doesn't read the field {k}", cue["frame"]));
+        }
+    }
+    Ok(())
+}
+/// Frames that show whether the values between the keys are in range as well.
+fn samples(shot: &Shot) -> Vec<f64> {
+    let [start, end] = shot.range.map(f64::from);
+    let mut at = (0..=32).map(|i| start + (end - start) * f64::from(i) / 32.).collect::<Vec<_>>();
+    let tracks = shot.tracks.values().chain(shot.params.values());
+    for track in tracks {
+        if let Track::Animated(curve) = track {
+            at.extend(curve.keys.iter().take(4096).map(|k| f64::from(k.frame)))
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    at
+}
+fn check(p: &Project, raw: &Value, actors: &std::collections::BTreeSet<String>, whole: bool) -> Result<()> {
+    check_fields(raw)?;
+    let program = Program::new(p, raw)?;
+    let s = &program.sequence;
+    s.validate(p)?;
+    for (what, n, most) in [
+        ("shots", s.shots.len(), MAX_SHOTS),
+        ("triggers", s.triggers.len(), MAX_TRIGGERS),
+        ("markers", s.markers.len(), MAX_MARKERS),
+        ("cues", s.cues.len(), MAX_CUES),
+    ] {
+        if n > most {
+            return Err(format!("{n} {what}, at most {most} are allowed in a sequence that a game plays"));
+        }
+    }
+    if s.ticks(program.end()) > MAX_TICKS {
+        return Err("a sequence that a game plays lasts at most an hour".into());
+    }
+    if let Some(m) = s.markers.iter().find(|m| f64::from(m.frame) > program.end() || !valid_id(&m.label)) {
+        return Err(format!("marker {:?} at frame {} needs a name as label and a frame of the sequence", m.label, m.frame));
+    }
+    if let Some(t) = s.triggers.iter().find(|t| t.detail.to_string().len() > 1024) {
+        return Err(format!("trigger {} at frame {}: detail is over 1024 bytes", t.name, t.frame));
+    }
+    for c in &s.cues {
+        let placed = c.at.is_none_or(|at| at.iter().all(|v| (-100_000.0..=100_000.).contains(v)));
+        let bus = c.bus.as_ref().is_none_or(|b| serde_json::from_value::<crate::audio::Bus>(Value::String(b.clone())).is_ok());
+        if f64::from(c.frame) > program.end()
+            || !valid_id(&c.cue)
+            || !(0.0..=3.).contains(&c.gain)
+            || !(0.22..=4.).contains(&c.pitch)
+            || !placed
+            || !bus
+        {
+            return Err(format!(
+                "cue {:?} at frame {} needs a cue name, a frame of the sequence, gain 0 to 3, pitch 0.22 to 4 and a known bus",
+                c.cue, c.frame
+            ));
+        }
+    }
+    if s.cues.windows(MAX_CUES_PER_FRAME + 1).any(|w| w[0].frame == w[MAX_CUES_PER_FRAME].frame) {
+        return Err(format!("at most {MAX_CUES_PER_FRAME} cues on one frame"));
+    }
+    let game = p.game.play.as_ref().ok_or("sequences need a scripted game")?;
+    for (i, shot) in s.shots.iter().enumerate() {
+        let id = &shot.id;
+        let has = |k: &str| shot.tracks.contains_key(k);
+        match shot.camera.as_deref() {
+            Some("game") => {}
+            Some(cam) if program.cameras.contains_key(cam) || !whole && p.by_id(cam).is_none() => {}
+            Some(cam) => return Err(format!("shot {id}: the scene has no camera {cam}")),
+            None if has("eye") && (has("target") || has("rotation")) => {}
+            None => {
+                return Err(format!(
+                    "shot {id} needs a camera of the scene, camera \"game\", or tracks for eye and target or rotation"
+                ));
+            }
+        }
+        for (actor, v) in &shot.actors {
+            if !actors.contains(actor) && (whole || p.by_id(actor).is_some()) {
+                return Err(format!("shot {id}: {actor} has no pose in the game. Give it a Driver, which can be empty"));
+            }
+            if v.clip.as_ref().is_some_and(|c| c.is_empty() || c.len() > 160) {
+                return Err(format!("shot {id}, actor {actor}: invalid clip name"));
+            }
+        }
+        for t in samples(shot) {
+            if program.shot(t) == i {
+                program.lens(t, &blank(), [0.; 3]).validate().map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
+            }
+            for (name, track) in &shot.params {
+                let value = ParamValue::from_dvec4(game.params[name].kind, track.param_value(t));
+                game.params[name].parse_value(name, &value.to_json()).map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Check the sequences of a project. One without any returns at once.
+pub fn validate(p: &Project) -> Result<()> {
+    let Some(all) = sources(p) else { return Ok(()) };
+    if all.len() > MAX_SEQUENCES {
+        return Err(format!("{} sequences, at most {MAX_SEQUENCES} are allowed", all.len()));
+    }
+    let actors = crate::arcade::scene_graph_actor_ids(p);
+    // The cells of a streamed world bring entities that the project doesn't name.
+    let levels = p.game.play.as_ref().and_then(|play| play.levels.as_ref());
+    let whole = levels.and_then(|l| l.cells.as_ref()).is_none_or(|c| c.stream.is_none());
+    for (name, raw) in all {
+        if !valid_id(name) {
+            return Err(format!("invalid sequence name {name:?}"));
+        }
+        check(p, raw, &actors, whole).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}

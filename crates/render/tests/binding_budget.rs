@@ -247,8 +247,7 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
         assert!(n <= 16, "vertex entry {} exceeds 16 locations ({n})", entry.name);
         locs.insert(entry.name.clone(), n);
     }
-    assert_eq!(locs["visual_depth"], 0, "visual_depth reads its vertices from storage");
-    for entry in ["visual", "visual_near", "visual_far"] {
+    for entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
         assert_eq!(locs[entry], 1, "{entry} takes only its instance as an attribute");
     }
 
@@ -550,8 +549,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 .iter()
                 .map(|a| count_locations(&module, a.ty, a.binding.as_ref()))
                 .sum();
-            let max_locs = if v_entry == "visual_depth" { 0 } else { 1 };
-            assert!(loc_count <= max_locs, "{label}/{v_entry} locations {loc_count} > {max_locs}");
+            assert!(loc_count <= 1, "{label}/{v_entry} locations {loc_count} > 1");
         }
         // Verify exact @binding(16) size (32,768 B) and MasterBindingUsage match.
         for ep in [

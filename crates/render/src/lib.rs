@@ -52,6 +52,7 @@ pub use plugin::link_shader;
 mod instances;
 mod refinement;
 mod baked;
+mod behind;
 mod visbuffer;
 pub(crate) mod custom_gbuf;
 mod residency;

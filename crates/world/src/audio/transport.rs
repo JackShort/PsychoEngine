@@ -94,6 +94,10 @@ struct Source {
     speed: f64,
 }
 impl Sources {
+    /// The rate at which a tracked instance plays a cue with this pitch. `None` if it can't be tracked.
+    pub(crate) fn rate(&self, cue: &str, pitch: f64) -> Option<f64> {
+        speed(self.0.get(cue)?.speed * pitch).ok()
+    }
     pub fn new(p: &Project) -> Self {
         let Some(play) = &p.game.play else {
             return Self::default();
@@ -342,6 +346,10 @@ impl Cursor {
 }
 
 impl Transport {
+    /// How many more instances can start now.
+    pub(crate) fn room(&self) -> usize {
+        MAX_VOICES.saturating_sub(self.voices.values().filter(|v| !v.ended()).count())
+    }
     pub fn is_empty(&self) -> bool {
         self.voices.is_empty()
     }

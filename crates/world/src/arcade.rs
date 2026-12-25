@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 mod camera_arm;
 pub use camera_arm::CameraArm;
 mod bends;
+mod cutscene;
 mod decals;
 mod haptics;
 mod rows;
@@ -15,6 +16,7 @@ mod reply_tests;
 mod seats;
 pub mod xr;
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
+pub use cutscene::{Cutscene,MAX_BLEND};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
 pub use seats::{Cuts,SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
@@ -190,6 +192,8 @@ pub struct Play{
     #[serde(skip_serializing_if="crate::visual::graph::Library::is_empty")]pub animation:crate::visual::graph::Library,
     pub physics:PhysicsConfig,
     #[serde(default,skip_serializing_if="Option::is_none")]pub network:Option<crate::network_view::NetworkConfig>,
+    /// Sequences that the game can start by name. See [`crate::cutscene`].
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub sequences:BTreeMap<String,Value>,
     /// Runtime-only projection from the checked cell directory.
     #[serde(skip)] pub cell_solids:crate::levels::window::Solids,
 }
@@ -492,6 +496,7 @@ pub struct Stage{
     pub timelines:crate::visual::Timelines,
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
     pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
+    pub sequences:crate::cutscene::Programs,
     /// How far the origin of a streamed world has moved since the level opened. Fog volumes and the
     /// heights of haze keep the frame that it opened in, `water_y` follows.
     pub frame_shift:[f32;3],
@@ -542,7 +547,7 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
         let mut bound=Default::default();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,bound)}
+        Self{sound_bank,sequences:crate::cutscene::programs(p),audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,bound)}
     }
     /// The stage of a streamed world after its live cells changed. `frame` has the game and the
     /// scene of now, `source` the assets that both name. All that doesn't depend on the scene or
@@ -674,6 +679,8 @@ pub struct Arcade{
     pub locals:BTreeMap<String,Transform>,
     #[serde(default,skip_serializing_if="crate::visual::joints::History::is_empty")]
     pub joint_layers:crate::visual::joints::History,
+    /// The sequence that the game plays.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub cutscene:Option<Box<Cutscene>>,
     pub hits:Value,
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
@@ -738,6 +745,7 @@ struct Changes{
     passes:BTreeMap<String,Option<[f32;4]>>,
     decals:Option<decals::DecalChanges>,
     bends:Option<bends::BendChanges>,
+    sequence:Option<cutscene::Order>,
     finish:Option<Finish>,
     debug:Option<Value>,
     progress:Option<Value>,
@@ -1047,7 +1055,7 @@ impl Arcade{
         let previous_render_targets=render_targets.clone();
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
@@ -1331,10 +1339,12 @@ impl Arcade{
             held.insert(key.clone(),json!(*v as f64/1000.));
             if *v!=0&&previous.get(key).copied().unwrap_or(0)==0{pressed.insert(key.clone(),json!(true));}
         }
-        for (key,v) in previous{
+        // While a sequence holds the controls back, they come up once, in its first tick.
+        let hidden=self.input_held(tick);
+        for (key,v) in previous.iter().filter(|_|hidden!=Some(false)){
             if *v!=0&&self.controls.get(key).copied().unwrap_or(0)==0{released.insert(key.clone(),json!(true));}
         }
-        xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
+        xr::merge_actions(self.xr.as_ref().filter(|_|hidden.is_none()),previous_xr.filter(|_|hidden!=Some(false)),&mut held,&mut pressed,&mut released);
         let recv_limit=stage.budgets.simulation.receiving_actors;
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
@@ -1362,6 +1372,7 @@ impl Arcade{
         if let Some(level)=self.level_view(stage){frame["level"]=level}
         if let (Some(npc),Some(plan))=(&self.npc,&stage.npc){frame["npc"]=npc.frame_with(plan,self,stage)?;}
         frame["weather"]=json!(self.weather(stage));
+        if let Some(view)=self.sequence_view(stage,tick){frame["sequenceState"]=view}
         Ok((frame,rows,receiving))
     }
     pub(crate) fn edit_actor(&mut self,id:&str,v:Value)->Result<()>{
@@ -1978,6 +1989,8 @@ impl State{
         for event in game.sounds.advance(tick,game.locks.as_ref().is_some_and(|v|v.has("audio")))?{
             step.events.push(game.sound_event(stage,tick,event));
         }
+        let mut due=game.advance_cutscene(stage,tick,&held,prev_xr.as_ref(),&mut step)?;
+        let players=due.holds.then(||game.hold_input());
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
         temp.mark(crate::sdk::Cut::Perception);
@@ -1993,7 +2006,10 @@ impl State{
             view[PROGRESS]=cmd.input[PROGRESS].clone();
         }
         if !game.params.values.is_empty(){view["params"]=game.params.to_frame_json();}
-        if !fired_triggers.is_empty(){view["triggers"]=json!(fired_triggers);}
+        if !fired_triggers.is_empty()||!due.triggers.is_empty(){
+            view["triggers"]=json!(fired_triggers.iter().chain(&due.triggers).collect::<Vec<_>>());
+        }
+        if !due.events.is_empty(){view["sequenceEvents"]=Value::Array(std::mem::take(&mut due.events));}
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
@@ -2013,6 +2029,7 @@ impl State{
         }
         let mut changes=answer.or_else(Changes::from_json)?;
         for (k,v) in std::mem::take(&mut changes.params){
+            if game.sequence_owns(stage,tick,&k){continue}
             game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
         }
         if fired_triggers.len()+changes.triggers.len()>crate::params::MAX_TRIGGERS_PER_TICK{
@@ -2039,13 +2056,18 @@ impl State{
         // Immediate mode: each step replaces the set. Stored as returned and never read here.
         game.debug.set(changes.debug.take());
         game.previous_camera.clone_from(&game.camera);
+        let covered=!locks.has("camera")&&game.uncover();
         game.camera.cut=false;
         if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
         game.commit_views(changes.views.take(),locks.has("camera"))?;
         game.commit_render_targets(std::mem::take(&mut changes.render_targets),locks.has("camera"))?;
+        if !locks.has("camera"){game.cover(stage,tick,covered,&due)}
         // A weather lock holds both the current value and any active blend.
         // Explicit run.intervene patches still use the checked setter directly.
         if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}
+        if !locks.has("weather"){game.light_cutscene(stage,&due)?}
+        changes.sounds.splice(..0,std::mem::take(&mut due.sounds));
+        if let Some(order)=changes.sequence.take(){game.request_cutscene(stage,order)?}
         if locks.has("audio"){changes.sounds.clear()}
         game.commit_npc(stage,changes.npc.take())?;
         game.commit_gpu_params(stage,std::mem::take(&mut changes.materials),std::mem::take(&mut changes.passes))?;
@@ -2091,6 +2113,7 @@ impl State{
         if changes.actors.len()>change_limit{
             return Err(format!("simulation.actorChanges budget exceeded: observed {} distinct actors, limit {change_limit} (raise game.budgets.simulation.actorChanges)",changes.actors.len()))
         }
+        game.move_cutscene(&mut due,&mut changes.actors);
         game.telemetry.record_changes(changes.actors.len());
         let joint_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{256usize.saturating_mul(scale)};
         if changes.joints.len()>joint_limit{return Err(format!("tick budget is {joint_limit} joint changes"))}
@@ -2244,6 +2267,7 @@ impl State{
             step.events.push(Event::new(tick,"match.ended",&end.reason));
             self.result=Some(MatchEnd{tick,winner:end.win.then_some(0),reason:end.reason,active:vec![1]});
         }
+        if let Some(held)=players{game.return_input(held)}
         self.tick=tick;self.orders+=step.receipts.iter().filter(|r|r.accepted).count()as u32;
         self.play=Some(game);
         temp.measure(5);

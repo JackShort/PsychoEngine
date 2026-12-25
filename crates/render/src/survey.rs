@@ -53,7 +53,7 @@ impl Renderer{
         {
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("opaque and masked subject coverage"),
                 color_attachments:&[attach(&v.ids.view,false),attach(&v.unused.view,false)],depth_stencil_attachment:z_attach_scene(&v.z.view),..Default::default()});
-            self.record_coverage(&mut pass,true);
+            self.record_coverage(&mut pass,true,crate::behind::Share::All);
         }
         dispatch(&mut e,"subject coverage reduction",&v.reduce,&bindings,width.div_ceil(8),height.div_ceil(8),None);
         e.copy_buffer_to_buffer(&sums,0,&read,0,len as u64);
