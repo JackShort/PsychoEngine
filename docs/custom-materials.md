@@ -113,7 +113,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `blend` | `"opaque" \| "masked" \| "translucent"` | `"opaque"` | Pipeline routing and alpha-cutout mode. |
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
 | `twoSided` | `bool` | `false` | Flips shading normals on back faces. Back faces draw with either value, except those of a surface that [bends the scene](#bending-the-scene): they draw only with `true`. |
-| `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. |
+| `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. A `translucent` one is built without any of that code, so stacked cards of smoke or fire cost a fraction of lit ones. It is no glass either: `refraction`, thin panes and coats need `unlit: false`. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
 | `color` | `#RRGGBB` | none | Base albedo color multiplier. |
@@ -475,7 +475,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 
 ### Built-in `oe_*` standard library reference
 
-All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 4 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
+All 29 helpers are predeclared: 24 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 5 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
 
 | Category | Signature | Stage | Behavior |
 | --- | --- | --- | --- |
@@ -488,8 +488,10 @@ All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `verte
 | | `oe_hash33(p: vec3f) -> vec3f` | `Both` | Deterministic 3D-to-3D hash in `[0, 1)^3`. |
 | **Noise & FBM** | `oe_noise2(p: vec2f) -> f32` | `Both` | Smooth 2D value noise in `[0, 1]`. |
 | | `oe_noise3(p: vec3f) -> f32` | `Both` | Smooth 3D value noise in `[0, 1]`. |
+| | `oe_noise33(p: vec3f) -> vec3f` | `Both` | Three independent 3D value noises in `[0, 1]^3` for little more than the price of one. Use it to shift a place along two or three axes. |
 | | `oe_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | Rotated 2D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
 | | `oe_fbm3(p: vec3f, octaves: u32) -> f32` | `Both` | 3D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
+| | `oe_fbm33(p: vec3f, octaves: u32) -> vec3f` | `Both` | Three independent 3D fractal Brownian motions in `[0, 1]^3` for little more than the price of one (`octaves` clamped to `1u..=8u`). |
 | | `oe_ridged_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | 2D ridged multifractal FBM in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
 | **Patterns** | `oe_voronoi2(p: vec2f) -> vec3f` | `Both` | 2D Voronoi returning `vec3f(dist_to_center, dist_to_edge, cell_id)`. |
 | | `oe_voronoi3(p: vec3f) -> vec2f` | `Both` | 3D Voronoi returning `vec2f(dist_to_center, cell_id)`. |

@@ -122,6 +122,18 @@ fn oe_noise3(p: vec3f) -> f32 {
     return mix(nxy0, nxy1, u.z);
 }
 
+// Three noises that know nothing of each other, for little more than the price of one.
+fn oe_noise33(p: vec3f) -> vec3f {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n00 = mix(oe_hash33(i), oe_hash33(i + vec3f(1.0, 0.0, 0.0)), u.x);
+    let n10 = mix(oe_hash33(i + vec3f(0.0, 1.0, 0.0)), oe_hash33(i + vec3f(1.0, 1.0, 0.0)), u.x);
+    let n01 = mix(oe_hash33(i + vec3f(0.0, 0.0, 1.0)), oe_hash33(i + vec3f(1.0, 0.0, 1.0)), u.x);
+    let n11 = mix(oe_hash33(i + vec3f(0.0, 1.0, 1.0)), oe_hash33(i + vec3f(1.0, 1.0, 1.0)), u.x);
+    return mix(mix(n00, n10, u.y), mix(n01, n11, u.y), u.z);
+}
+
 fn oe_fbm2(p: vec2f, octaves: u32) -> f32 {
     let oct = clamp(octaves, 1u, 8u);
     let rot = mat2x2f(0.8, 0.6, -0.6, 0.8);
@@ -152,6 +164,24 @@ fn oe_fbm3(p: vec3f, octaves: u32) -> f32 {
             break;
         }
         sum += amp * oe_noise3(q);
+        norm += amp;
+        q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn oe_fbm33(p: vec3f, octaves: u32) -> vec3f {
+    let oct = clamp(octaves, 1u, 8u);
+    var q = p;
+    var amp = 0.5;
+    var sum = vec3f(0.0);
+    var norm = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= oct {
+            break;
+        }
+        sum += amp * oe_noise33(q);
         norm += amp;
         q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
         amp *= 0.5;
