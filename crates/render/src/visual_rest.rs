@@ -64,6 +64,20 @@ pub(super) struct Leaves {
     /// The room that the split ones ask for. The largest number keeps it whole.
     pub count: usize,
 }
+impl Leaves {
+    /// The boxes of a piece, each with its plane if it has one.
+    pub fn stand<'l>(&'l self, row: Option<&'l Row>, split: bool) -> impl Iterator<Item = Leaf> + 'l {
+        let row = row.filter(|_| !split);
+        self.of(split).iter().map(move |&(proxy, plane)| (row.map_or(proxy, |r| r.whole(proxy)), plane))
+    }
+    /// How many boxes and planes that are while it is whole, and while it is split.
+    pub fn takes(&self) -> [[u32; 2]; 2] {
+        [false, true].map(|split| [self.of(split).len(), self.of(split).iter().filter(|l| l.1.is_some()).count()].map(|n| n as u32))
+    }
+    fn of(&self, split: bool) -> &[Leaf] {
+        if split { self.split.as_slice() } else { self.whole.as_slice() }
+    }
+}
 /// A piece as it is drawn, whether it is in view or not.
 #[derive(Clone, Copy)]
 pub(super) struct Made {

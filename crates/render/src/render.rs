@@ -2564,14 +2564,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
-      r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
       // more of them than its own draws made.
       let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
       let wind=sways&&f.weather.x!=0.;
-      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,casters,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
+      let (from,overrides,local)=(local_shadow::View::of(&f),camera.lights.is_some()||!camera.boxes.is_empty(),&mut r.local);
+      world::parallel::beside(||local.plan(&from,lights,casters,wind,overrides,skip_maps,offline),
+          ||r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING)));
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,offline);
       r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
       let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional

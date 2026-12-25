@@ -370,6 +370,22 @@ fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>
         stencil_ops: None,
     })
 }
+/// What the plan of the lamps' shadows reads of a frame.
+pub struct View {
+    camera: Camera,
+    maps: bool,
+    first: bool,
+}
+impl View {
+    pub fn of(f: &Frame) -> Self {
+        let eye = f.eye.truncate();
+        Self {
+            camera: Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) },
+            maps: f.shading[0] & crate::quality::LOCAL_MAPS != 0,
+            first: f.counts[3] == 0,
+        }
+    }
+}
 impl Atlas {
     pub fn new_with_edge(d: &Device, project: &world::Project, world: Option<&world::levels::stream::World>, tier: crate::tier::Tier, max_edge: u32, blits: &Blits) -> Self {
         let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
@@ -450,6 +466,14 @@ impl Atlas {
     ) -> Vec<Binding> {
         self.uniforms.iter().map(|u| Binding::new(d, p, r, maps, models, u)).collect()
     }
+    /// Decide which faces draw in this frame. `prepare` then sends that.
+    pub fn plan(&mut self, view: &View, lights: &[Radiance], [still, moving]: [&[Caster]; 2], wind: bool, overrides: bool, skip: bool, offline: bool) {
+        // An exposure gives out the tiles anew.
+        if offline && view.first {
+            self.plan.clear();
+        }
+        self.plan.plan(lights, &view.camera, still, moving, wind, !offline, overrides, skip, view.maps, false);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -459,22 +483,9 @@ impl Atlas {
         lights: &[Radiance],
         clusters: &crate::lighting::clusters::Clusters,
         cluster_words: &Buffer,
-        [still, moving]: [&[Caster]; 2],
-        wind: bool,
-        overrides: bool,
-        skip: bool,
-        plugins: bool,
         offline: bool,
     ) {
         self.profiles.upload(q);
-        let eye = f.eye.truncate();
-        let camera = Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) };
-        let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
-        // An exposure gives out the tiles anew.
-        if offline && f.counts[3] == 0 {
-            self.plan.clear();
-        }
-        self.plan.plan(lights, &camera, still, moving, wind, !offline, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if !offline && f.shading[2] > 0 {
             clusters.budget_mesh_lamps(&mut self.plan.modes, lights, crate::lighting::clusters::MAX_MESH_LAMPS_PER_CELL);
         }

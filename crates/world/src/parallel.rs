@@ -717,6 +717,23 @@ where
     });
 }
 
+/// Sort by an order in which no two elements that differ are equal, so that the result is the same
+/// for any number of threads.
+pub fn par_sort_by<T, F>(slice: &mut [T], threshold: usize, order: F)
+where
+    T: Send,
+    F: Fn(&T, &T) -> std::cmp::Ordering + Sync,
+{
+    let workers = worker_count(slice.len(), threshold);
+    if workers < 2 {
+        return slice.sort_unstable_by(order);
+    }
+    let run = slice.len().div_ceil(workers).max(256);
+    par_for_each_mut_dynamic(&mut slice.chunks_mut(run).collect::<Vec<_>>(), 2, |_, run| run.sort_unstable_by(&order));
+    // This one finds the sorted runs and only merges them.
+    slice.sort_by(order);
+}
+
 /// Mutate every element of `slice` in parallel chunks, passing `(index, &mut item)`.
 pub fn par_for_each_mut<T, F>(slice: &mut [T], threshold: usize, f: F)
 where

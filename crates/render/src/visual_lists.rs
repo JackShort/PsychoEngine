@@ -195,14 +195,15 @@ pub(super) struct Lists {
     has_wind: bool,
     pub stats: Stats,
 }
-/// What a group has between two points, and where its place in the joined lists begins.
+/// What a group has between two points, and its place in the joined lists.
 #[derive(Clone, Copy)]
 struct Stretch {
     group: usize,
     a: Mark,
     b: Mark,
     at: Mark,
-    /// Whether its boxes in the bounce light come from the group.
+    end: Mark,
+    /// Whether its boxes in the bounce light come as the group made them.
     whole: bool,
 }
 /// The places of one stretch in the joined lists.
@@ -227,7 +228,8 @@ struct Places<'l> {
     planes: &'l mut [(usize, BoxProxy)],
 }
 impl Places<'_> {
-    fn fill(&mut self, from: &mut Lists) {
+    fn fill(&mut self, group: &mut Group, roots: &[Root]) {
+        let (from, rooms) = (&mut group.lists, &group.rooms);
         let Stretch { a, b, at, .. } = self.stretch;
         // What names a row of another list names it by its new place.
         let objects = (at.objects as u32).wrapping_sub(a.objects as u32);
@@ -268,17 +270,30 @@ impl Places<'_> {
             for (to, &(row, plane)) in self.planes.iter_mut().zip(&from.planes[a.planes..b.planes]) {
                 *to = (row - a.proxies + at.proxies, plane);
             }
+        } else {
+            let (mut proxies, mut planes) = (self.proxies.iter_mut().zip(at.proxies..), self.planes.iter_mut());
+            for room in &rooms[a.rooms..b.rooms] {
+                let [root, part, row] = room.of.map(|v| v as usize);
+                let row = roots[root].parts[part].rest.as_ref().map(|r| &r.rows[row]);
+                for (proxy, plane) in row.and_then(|r| Some((r, r.leaves.as_ref()?))).iter().flat_map(|(r, l)| l.stand(Some(r), room.splits)) {
+                    let Some((to, place)) = proxies.next() else { break };
+                    *to = proxy;
+                    if let Some(plane) = plane {
+                        planes.next().into_iter().for_each(|to| *to = (place, plane));
+                    }
+                }
+            }
         }
     }
 }
 /// The parts of `list` at each stretch, from the first to the last.
-fn cut<'l, T>(mut list: &'l mut [T], stretches: &[Stretch], of: impl Fn(&Mark) -> usize, wanted: impl Fn(&Stretch) -> bool) -> std::vec::IntoIter<&'l mut [T]> {
+fn cut<'l, T>(mut list: &'l mut [T], stretches: &[Stretch], of: impl Fn(&Mark) -> usize) -> std::vec::IntoIter<&'l mut [T]> {
     let mut gone = 0;
     let cut = stretches.iter().map(|s| {
-        let (at, count) = (of(&s.at), if wanted(s) { of(&s.b) - of(&s.a) } else { 0 });
-        let (part, rest) = std::mem::take(&mut list).split_at_mut(at + count - gone);
-        (list, gone) = (rest, at + count);
-        let first = part.len() - count;
+        let (at, end) = (of(&s.at), of(&s.end));
+        let (part, rest) = std::mem::take(&mut list).split_at_mut(end - gone);
+        let first = at - std::mem::replace(&mut gone, end);
+        list = rest;
         &mut part[first..]
     });
     cut.collect::<Vec<_>>().into_iter()
@@ -423,7 +438,7 @@ impl Lists {
     }
     /// Make room for what a group has between two points, which `fill` brings. What comes
     /// after it can be added at once.
-    fn join(&mut self, group: &mut Group, a: Mark, b: Mark, roots: &[Root], split_limit: usize) -> Option<Stretch> {
+    fn join(&mut self, group: &mut Group, a: Mark, b: Mark, split_limit: usize) -> Option<Stretch> {
         if a == b {
             return None;
         }
@@ -460,38 +475,39 @@ impl Lists {
             grow(&mut self.proxies, &from.proxies, a.proxies, b.proxies);
             grow(&mut self.planes, &from.planes, a.planes, b.planes);
         } else {
-            for &[root, part, row] in &group.rooms[a.rooms..b.rooms] {
-                let row = roots[root as usize].parts[part as usize].rest.as_ref().map(|r| &r.rows[row as usize]);
-                if let Some(leaves) = row.and_then(|r| r.leaves.as_ref()) {
-                    self.stand(leaves, row, split_limit);
-                }
+            let (mut proxies, mut planes) = (at.proxies, at.planes);
+            for room in &mut group.rooms[a.rooms..b.rooms] {
+                room.splits = room.count.checked_add(proxies).is_some_and(|n| n <= split_limit);
+                let takes = room.takes[usize::from(room.splits)];
+                (proxies, planes) = (proxies + takes[0] as usize, planes + takes[1] as usize);
             }
+            self.proxies.resize(proxies, BoxProxy::default());
+            self.planes.resize(planes, Default::default());
         }
-        Some(Stretch { group: 0, a, b, at, whole })
+        Some(Stretch { group: 0, a, b, at, end: self.mark(0), whole })
     }
     /// Bring what the groups have into the places that `join` made for it, on all threads.
-    fn fill(&mut self, groups: &mut [Group], stretches: &[Stretch]) {
-        let all = |_: &Stretch| true;
-        let mut objects = cut(&mut self.objects, stretches, |m| m.objects, all);
-        let mut instances = cut(&mut self.instances, stretches, |m| m.instances, all);
-        let mut boxes = cut(&mut self.boxes, stretches, |m| m.boxes, all);
-        let mut opaque = cut(&mut self.opaque, stretches, |m| m.opaque, all);
-        let mut transparent = cut(&mut self.transparent, stretches, |m| m.transparent, all);
-        let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers, all);
-        let mut shadow = cut(&mut self.shadow, stretches, |m| m.shadow, all);
+    fn fill(&mut self, groups: &mut [Group], stretches: &[Stretch], roots: &[Root]) {
+        let mut objects = cut(&mut self.objects, stretches, |m| m.objects);
+        let mut instances = cut(&mut self.instances, stretches, |m| m.instances);
+        let mut boxes = cut(&mut self.boxes, stretches, |m| m.boxes);
+        let mut opaque = cut(&mut self.opaque, stretches, |m| m.opaque);
+        let mut transparent = cut(&mut self.transparent, stretches, |m| m.transparent);
+        let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers);
+        let mut shadow = cut(&mut self.shadow, stretches, |m| m.shadow);
         let mut k = 0;
-        let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k], all), k += 1).0);
+        let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k]), k += 1).0);
         k = 0;
-        let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| (cut(list, stretches, |m| m.sun_dynamic[k], all), k += 1).0);
-        let mut sun_piece_masks = cut(&mut self.sun_piece_masks, stretches, |m| m.sun_piece_masks, all);
-        let mut placed = cut(&mut self.placed, stretches, |m| m.placed, all);
-        let mut cut_casters = cut(&mut self.cut_casters, stretches, |m| m.cut_casters, all);
+        let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| (cut(list, stretches, |m| m.sun_dynamic[k]), k += 1).0);
+        let mut sun_piece_masks = cut(&mut self.sun_piece_masks, stretches, |m| m.sun_piece_masks);
+        let mut placed = cut(&mut self.placed, stretches, |m| m.placed);
+        let mut cut_casters = cut(&mut self.cut_casters, stretches, |m| m.cut_casters);
         let keyed = self.keys.is_some();
-        let mut keys = cut(self.keys.as_deref_mut().unwrap_or_default(), stretches, |m| if keyed { m.keys } else { 0 }, all);
-        let mut movers = cut(&mut self.movers, stretches, |m| m.movers, all);
-        let mut traced = cut(&mut self.traced, stretches, |m| m.traced, all);
-        let mut proxies = cut(&mut self.proxies, stretches, |m| m.proxies, |s| s.whole);
-        let mut planes = cut(&mut self.planes, stretches, |m| m.planes, |s| s.whole);
+        let mut keys = cut(self.keys.as_deref_mut().unwrap_or_default(), stretches, |m| if keyed { m.keys } else { 0 });
+        let mut movers = cut(&mut self.movers, stretches, |m| m.movers);
+        let mut traced = cut(&mut self.traced, stretches, |m| m.traced);
+        let mut proxies = cut(&mut self.proxies, stretches, |m| m.proxies);
+        let mut planes = cut(&mut self.planes, stretches, |m| m.planes);
         let mut places = stretches.iter().map(|&stretch| Places {
             stretch,
             objects: objects.next().unwrap(),
@@ -516,7 +532,7 @@ impl Lists {
             let own: Vec<_> = std::iter::from_fn(|| places.next_if(|p| p.stretch.group == i)).collect();
             (group, own)
         }).collect();
-        let fill = |_: usize, (group, own): &mut (&mut Group, Vec<Places>)| own.iter_mut().for_each(|p| p.fill(&mut group.lists));
+        let fill = |_: usize, (group, own): &mut (&mut Group, Vec<Places>)| own.iter_mut().for_each(|p| p.fill(group, roots));
         #[cfg(not(target_arch = "wasm32"))]
         world::parallel::par_for_each_mut_dynamic(&mut work, 3, fill);
         #[cfg(target_arch = "wasm32")]
@@ -541,10 +557,10 @@ impl Lists {
     /// is room for them, or else one.
     pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
         let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= limit);
-        let first = self.proxies.len();
-        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
-        self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));
-        self.planes.extend(of.iter().zip(first..).filter_map(|((_, planes), at)| planes.map(|p| (at, p))));
+        for (proxy, plane) in leaves.stand(row, split) {
+            self.planes.extend(plane.map(|p| (self.proxies.len(), p)));
+            self.proxies.push(proxy);
+        }
     }
     /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
     /// `bounds` and `seen` hold it without and with the plants pressed down, and `current` has
@@ -1218,12 +1234,22 @@ struct Left {
     /// Where it stands, if that is known.
     stand: Option<ready::Stand>,
 }
+/// What a piece takes up in the bounce light.
+struct Room {
+    /// Actor, part and piece.
+    of: [u32; 3],
+    /// The room it asks for to be split, as in `Leaves`.
+    count: usize,
+    /// Its boxes and planes while it is whole, and while it is split.
+    takes: [[u32; 2]; 2],
+    splits: bool,
+}
 /// Neighbours in the list of actors, and what those of them that rest show.
 #[derive(Default)]
 pub(super) struct Group {
     lists: Lists,
-    /// Actor, part and piece of all that stands in the bounce light.
-    rooms: Vec<[u32; 3]>,
+    /// All that stands in the bounce light.
+    rooms: Vec<Room>,
     /// The most room that one of these asks for.
     most: usize,
     marks: Vec<Mark>,
@@ -1358,7 +1384,7 @@ impl Group {
                 // Those of a hidden section are never made.
                 for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
                     if let Some(leaves) = &row.leaves {
-                        self.rooms.push([index, *part_index, i].map(|v| v as u32));
+                        self.rooms.push(Room { of: [index, *part_index, i].map(|v| v as u32), count: leaves.count, takes: leaves.takes(), splits: false });
                         // With all the room there is only what never splits stays whole.
                         self.lists.stand(leaves, Some(row), isize::MAX as usize);
                         if leaves.count < isize::MAX as usize {
@@ -1444,7 +1470,7 @@ impl<'g> Turns<'g> {
             let (index, next, at) = self.now;
             let left = group.left.get_mut(next).map(|left| (left.root, left.mark, left.stand.take()));
             let end = left.as_ref().map_or_else(|| group.lists.mark(group.rooms.len()), |left| group.marks[left.1]);
-            self.stretches.extend(out.join(group, at, end, roots, split_limit).map(|s| Stretch { group: index, ..s }));
+            self.stretches.extend(out.join(group, at, end, split_limit).map(|s| Stretch { group: index, ..s }));
             if let Some((root, _, stand)) = left {
                 self.now = (index, next + 1, end);
                 return Some((root, stand));
@@ -1453,7 +1479,7 @@ impl<'g> Turns<'g> {
             self.now = (index + 1, 0, Mark::default());
         }
         if !self.stretches.is_empty() {
-            out.fill(self.groups, &std::mem::take(&mut self.stretches));
+            out.fill(self.groups, &std::mem::take(&mut self.stretches), roots);
         }
         self.alone.next().map(|i| (i, None))
     }

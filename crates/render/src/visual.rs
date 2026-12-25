@@ -1298,7 +1298,7 @@ impl Batch {
         if let Some(boxed) = &mut self.boxed {
             boxed.clear();
         }
-        self.pending.sort_unstable_by(|a, b| {
+        world::parallel::par_sort_by(&mut self.pending, 2048, |a, b| {
             (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
                 .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
