@@ -387,6 +387,22 @@ fn may_distribute(sha256: &str) -> bool {
     let known: Value = serde_json::from_str(include_str!("../../../licenses/shader-compiler.json")).unwrap_or_default();
     known["files"].as_array().is_some_and(|f| f.iter().any(|f| f["sha256"] == sha256 && f["distribute"] == true))
 }
+/// Why a preview may have failed in this player, if it is one that `scripts/native.sh` built
+/// and its source has changed since. It cannot run what a newer engine cooks.
+pub(crate) fn outdated(player: &Path) -> Option<String> {
+    outdated_in(&pack::root(), player)
+}
+fn outdated_in(root: &Path, player: &Path) -> Option<String> {
+    let host = Target::host();
+    let folder = host.folder(root);
+    // The authoring player is built with the one that ships and has no receipt of its own.
+    if player.parent().is_none_or(|p| p != folder && p != folder.join("authoring")) {
+        return None;
+    }
+    let now = source_digest(root).ok()??;
+    let receipt: Value = serde_json::from_slice(&fs::read(folder.join("psychoengine-player.json")).ok()?).ok()?;
+    (receipt["sourceSha256"] != now).then(|| format!("{} was built before the player's source last changed, which may be the reason. {}", player.display(), host.build(root)))
+}
 /// What the player is compiled from, as `scripts/native_player.py` digests it.
 /// `None` in an installation without source.
 fn source_digest(root: &Path) -> Result<Option<String>> {

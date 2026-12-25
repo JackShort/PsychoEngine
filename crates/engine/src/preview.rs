@@ -318,6 +318,8 @@ fn hear(from: &mut impl BufRead, line: &mut Vec<u8>, patience: &Patience) -> io:
         }
     }
 }
+/// Begins what a worker says that it could not do.
+const FAILED: &str = "Preview failed: ";
 /// Read progress lines up to the result. Returning early drops the socket,
 /// which tells the worker to stop. `lost` is set when the worker is gone.
 fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch) -> Result<Value> {
@@ -359,7 +361,7 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
             .context("Preview host interrupted. Retry the same request.")?;
         let Some(count) = message["steps"].as_u64() else {
             if let Some(e) = message.opt("error") {
-                bail!("Preview failed: {e}")
+                bail!("{FAILED}{e}")
             }
             return Ok(message);
         };
@@ -503,7 +505,10 @@ fn send(
             params![s.id, backend_name, key],
         )?;
     }
-    result
+    result.map_err(|e| match resolved.player_bin.as_deref().filter(|_| e.to_string().starts_with(FAILED)).and_then(crate::desktop::outdated) {
+        Some(note) => anyhow::anyhow!("{e} {note}"),
+        None => e,
+    })
 }
 
 /// A recording for the page. Its commands go as text, because `integrity` covers

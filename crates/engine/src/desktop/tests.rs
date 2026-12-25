@@ -172,6 +172,18 @@ fn a_changed_source_is_reported() {
     assert!(!stale());
     fs::write(dir.0.join("crates/desktop/src/main.rs"), "two").unwrap();
     assert!(stale());
+
+    // A preview that fails in such a player says so.
+    let native = Target::host().folder(&dir.0);
+    fs::create_dir_all(&native).unwrap();
+    receipt(&native, &value);
+    for player in [native.join("player"), native.join("authoring/player")] {
+        assert!(outdated_in(&dir.0, &player).unwrap().contains("native.sh"));
+    }
+    assert_eq!(outdated_in(&dir.0, &dir.0.join("target/release/player")), None);
+    value["sourceSha256"] = json!(source_digest(&dir.0).unwrap().unwrap());
+    receipt(&native, &value);
+    assert_eq!(outdated_in(&dir.0, &native.join("player")), None);
 }
 /// The player script writes this digest. Its own test pins the same value.
 #[test]
