@@ -18,8 +18,15 @@ pub(crate) const NOTICES:&str="THIRD-PARTY-NOTICES.txt";
 /// the first failure in that order is returned. A streamed world exports many
 /// thousand small files, and on Windows each one waits for the virus scanner.
 pub(crate) fn each<T:Sync,R:Send>(items:&[T],work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
+    each_of(items,usize::MAX,work)
+}
+/// Threads that give new names to files. One folder takes one name at a time, so more
+/// only get in each other's way, and Windows takes twice as long with 24 as with 4.
+pub(crate) const NAMING:usize=4;
+/// `each` on at most `most` threads.
+pub(crate) fn each_of<T:Sync,R:Send>(items:&[T],most:usize,work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
     use std::sync::atomic::{AtomicUsize,Ordering};
-    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(items.len()/2);
+    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(most).min(items.len()/2);
     if threads<2{return items.iter().map(work).collect()}
     let next=AtomicUsize::new(0);
     let mut done=std::thread::scope(|scope|{
@@ -424,8 +431,8 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
    let adopted=reuse.adopt(dest,&folder,&list,startup)?;
-   // Files that the earlier build has as they are go one by one, as they share a
-   // folder. The rest is made on all threads and reaches the drive together.
+   // What the earlier build has and could not lend is tried once more, one by one.
+   // The rest is made on all threads and reaches the drive together.
    let left:Vec<_>=files.iter().filter(|(name,_)|!adopted.contains_key(*name)).collect();
    let same=each(&left,|(name,data)|Ok(reuse.lends(name,data,startup(name))))?;
    let (lent,fresh):(Vec<_>,Vec<_>)=left.into_iter().zip(same).partition(|(_,same)|*same);
