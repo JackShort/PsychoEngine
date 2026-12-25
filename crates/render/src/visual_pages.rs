@@ -108,6 +108,7 @@ impl Planner {
             };
             if part == Part::Own {
                 volume.measure_paint(piece, stream);
+                volume.measure_fill(piece, stream);
             }
             if part == Part::Own && volume.glass.is_none() {
                 volume.measure_glass(piece, stream);

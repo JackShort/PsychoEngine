@@ -465,7 +465,7 @@ fn a_ray_that_meets_the_ground_from_below_is_inside_it() {
     let source = [
         "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}
 struct Frame{counts:vec4u,mesh:vec4u,trail:vec4f,ground_layers:array<vec4u,1>}
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool}
 struct Meeting{t:f32,front:bool,n:vec3f,albedo:vec3f,emission:f32}
 const MESH_PROBES=1u;
 // No plain ground, only the box.
@@ -505,13 +505,20 @@ fn far(k:u32,solid:f32,x:f32,red:f32){
     put(4u,1.,-9.);put(5u,2.,-9.);  // things that are not ground
     far(12u,1.5,200.,1.);far(13u,1.,200.,1.);far(14u,1.,40.,0.);
     far(15u,1.5,200.,0.); // a branch that names no ground is not entered
+    // A box of leaves has a negative green, which is a mark and no colour.
+    f.counts.y=1u;
+    nodes[0]=OESceneNode(vec4f(-4.,-1.,-4.,1.),vec4f(4.,1.,4.,1.),vec4f(.5,-.25,.5,0.));
+    let h=cast_ray(vec3f(0.,9.,0.),vec3f(0.,-1.,0.),80.,80.,0.);
+    out[16]=f32(h.leafy);out[17]=h.albedo.y;
+    nodes[0].reflectance.y=.25;
+    out[18]=f32(cast_ray(vec3f(0.,9.,0.),vec3f(0.,-1.,0.),80.,80.,0.).leafy);
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 16);
+    let out = run(&d, &q, source, &[], 19);
     assert_eq!([1, 3, 5, 7, 9, 11].map(|i| out[i]), [1., 0., 1., 0., 0., 0.]);
     assert!([0, 2, 8].iter().all(|&i| (out[i] - 8.).abs() < 1e-3), "{out:?}");
-    assert_eq!(out[12..16], [200., 400., 40., 400.]);
+    assert_eq!(out[12..], [200., 400., 40., 400., 1., 0.25, 0.]);
     // The slope is 20 cm thick to either side, along its normal.
     assert!([4, 6, 10].iter().all(|&i| (out[i] - 9. + 0.2 * 1.25f32.sqrt()).abs() < 1e-3), "{out:?}");
 }

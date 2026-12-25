@@ -45,6 +45,8 @@ impl BoxProxy{
  pub fn envelope(mut self,tag:u32)->Self{
     self.albedo[0]=-((1+tag%1023)as f32+self.albedo[0].clamp(0.,0.999));self
  }
+ /// Mark a box of thin leaves, which light also reaches from behind. Its green is negative.
+ pub fn leaves(mut self)->Self{self.albedo[1]=-self.albedo[1].max(1e-4);self}
  /// Mark a solid box that stands for the ground. A probe that sees it from below is buried.
  pub fn ground(mut self)->Self{self.albedo[3]=Self::GROUND;self}
  pub const GROUND:f32=1.;
