@@ -20,7 +20,7 @@ pub(crate) struct Room {
     /// Pieces from this one on are a model of their own, which may cast no shadow.
     panes: Option<(usize, bool)>,
     /// A light at a place in the scene.
-    lamp: Option<Value>,
+    pub(crate) lamp: Option<Value>,
     /// Metres that both models move in a tick.
     speed: f32,
     compact: bool,

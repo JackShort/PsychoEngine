@@ -116,7 +116,7 @@ A mapped light with a source casts shadows that are sharp where the caster meets
 - Each tap compares against the depth where its ray meets the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself.
 - A surface counts as a blocker only inside the cone from the shaded point to the source. The floor before a wall is nearer to the lamp than the wall, but shades nothing there.
 - If the search finds nothing, four taps around the point itself look for a small blocker between the others. It shades as much as its size does, not as a hard shadow.
-- A tap past the edge of a cube face reads the next face.
+- A tap past the edge of a cube face reads the next face. Where the whole disk lies in the face, the taps skip the steps for that, which changes nothing in the picture.
 
 The pattern rotates per pixel, and live frames turn it with the temporal jitter.
 
