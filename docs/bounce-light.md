@@ -157,15 +157,15 @@ Now the surfaces of every piece with an alpha test are measured when its mesh ar
 
 A ray that ends on leaves used to see one side of the box, in the dark if the sun was behind it. Leaves lie every way and let light through, so it now sees the mean of leaves in the sun of that direction, and the light of the sky from both sides. This counts for textures of leaves and for the material family `foliage`.
 
-Light of the ground in live cells against the path tracer, high sun on dense trees and low sun on sparse ones:
+Light of the ground in live cells against the path tracer, high sun on dense trees and low sun on sparse ones. Each picture had 120 frames for the probes to settle:
 
 | View | Mean, before | Mean, now | Error, before | Error, now |
 | --- | ---: | ---: | ---: | ---: |
-| High sun, near | -9% | -7% | 12% | 9% |
-| High sun, from above | -6% | -4% | 8% | 7% |
-| High sun, against the light | -11% | -9% | 12% | 10% |
-| Low sun, near | -17% | -11% | 23% | 19% |
-| Low sun, from above | -9% | -5% | 16% | 14% |
+| High sun, near | -9% | -5% | 10% | 7% |
+| High sun, from above | -5% | -3% | 7% | 5% |
+| High sun, against the light | -9% | -6% | 10% | 7% |
+| Low sun, near | -11% | -4% | 20% | 16% |
+| Low sun, from above | -5% | 0% | 14% | 11% |
 
 ## Light stays behind walls
 
