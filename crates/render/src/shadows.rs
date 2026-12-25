@@ -18,9 +18,9 @@ use std::collections::BTreeSet;
 pub const LEGACY: usize = 12;
 /// Timestamp pairs: static depth, composition and the plugin copy.
 pub const UPDATES: usize = 3;
-/// Views the shader can read in one frame (first `UNIFORM_VIEWS` live in the
-/// fast-path uniform `LampBook`, remaining views overflow into `clusters`).
-pub const VIEWS: usize = 2048;
+/// Views the shader can read in one frame: every face of every lamp. The first
+/// `UNIFORM_VIEWS` live in the fast-path uniform `LampBook`, the others in `clusters`.
+pub const VIEWS: usize = MAX_LAMPS * 6;
 /// Lamps whose face directory lives in the fast-path uniform `LampBook`.
 pub const UNIFORM_LAMPS: usize = 256;
 /// Views stored in the fast-path uniform `LampBook` (44,032 B total, keeping
@@ -37,7 +37,7 @@ pub const VIEW_WORDS: usize = std::mem::size_of::<View>() / 4;
 /// Overflow views in `clusters` for view indices `UNIFORM_VIEWS..VIEWS`.
 pub const EXTRA_VIEWS: usize = VIEWS - UNIFORM_VIEWS;
 pub const EXTRA_VIEW_WORDS: usize = EXTRA_VIEWS * VIEW_WORDS;
-/// Total `u32` words appended to `clusters` for lamps `256..1024` and views `512..2048`.
+/// Total `u32` words appended to `clusters` for the lamps and views past the uniform's.
 pub const OVERFLOW_WORDS: usize = EXTRA_FACE_WORDS + EXTRA_VIEW_WORDS;
 /// How far a position rounds, at most, when the frame of a streamed world
 /// moves, in metres.
@@ -64,6 +64,9 @@ pub struct Budget {
     pub detail: f32,
     /// Faces whose static casters may be drawn in one frame.
     pub statics: usize,
+    /// The same for faces that have nothing to show yet. Until then every pixel
+    /// that their lamp reaches walks the proxy hierarchy, which costs more.
+    pub empty: usize,
     /// Faces that may restore their static depth and draw moving casters over
     /// it in one frame.
     pub composed: usize,
@@ -75,11 +78,11 @@ pub type Move = (Tile, Tile);
 impl Budget {
     pub fn new(tier: Tier) -> Self {
         match tier {
-            Tier::Standard => Self { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1., statics: 4, composed: 24, legacy: (256, 12) },
-            Tier::Compact => Self { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, composed: 8, legacy: (128, 6) },
-            Tier::Mobile => Self { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, composed: 4, legacy: (128, 6) },
-            Tier::High => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 1.5, statics: 8, composed: 48, legacy: (256, 12) },
-            Tier::Ultra => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 2.0, statics: 12, composed: 64, legacy: (256, 12) },
+            Tier::Standard => Self { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1., statics: 4, empty: 4, composed: 24, legacy: (256, 12) },
+            Tier::Compact => Self { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, empty: 2, composed: 8, legacy: (128, 6) },
+            Tier::Mobile => Self { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, empty: 1, composed: 4, legacy: (128, 6) },
+            Tier::High => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 1.5, statics: 8, empty: 32, composed: 48, legacy: (256, 12) },
+            Tier::Ultra => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 2.0, statics: 12, empty: 48, composed: 64, legacy: (256, 12) },
         }
     }
     pub fn with_edge(tier: Tier, max_edge: u32) -> Self {
@@ -673,7 +676,7 @@ impl Plan {
     /// Draw slots that one frame may need. A face that is drawn takes one: its
     /// static view, or with a static cache its composition.
     pub fn slots(&self) -> usize {
-        if self.faces == 0 { 0 } else { self.budget.statics.max(self.budget.composed) }
+        if self.faces == 0 { 0 } else { self.budget.empty.max(self.budget.composed) }
     }
     /// A film takes the time to draw every face that has changed, so none of
     /// them falls back to the coarse trace. It has the largest atlas its
@@ -686,6 +689,7 @@ impl Plan {
         }
         self.fixed = true;
         self.budget.statics = self.budget.statics.max(all);
+        self.budget.empty = self.budget.empty.max(all);
         self.budget.composed = self.budget.composed.max(all);
     }
     /// Forget every depth image. Tiles return to the allocator.
@@ -1199,8 +1203,8 @@ impl Plan {
         }
         let drawn = |i: usize| self.entries[i].look.drawn;
         due.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)).then(b.4.total_cmp(&a.4)).then(drawn(a.0).cmp(&drawn(b.0))));
-        let empty = empty.min(self.budget.statics);
-        let later = due.split_off((self.budget.statics - empty).min(due.len()));
+        let later = due.split_off(self.budget.statics.saturating_sub(empty).min(due.len()));
+        let empty = empty.min(self.budget.empty - due.len());
         (due.into_iter().map(|d| (d.0, d.1)).collect(), empty, later.iter().filter(|d| d.1 || d.2).count())
     }
     /// The faces that draw their moving casters over the depth they have. First
@@ -1241,6 +1245,14 @@ impl Plan {
         let (turns, empty, later) = self.turns(count);
         let (movers, behind) = self.movers(count, empty + turns.len(), &turns);
         self.waiting = later + behind;
+        let mut room = empty;
+        let (mut turn, mut moves) = (vec![None; count], vec![false; count]);
+        for &(i, detail) in &turns {
+            turn[i] = Some(detail);
+        }
+        for i in movers {
+            moves[i] = true;
+        }
         let mut slot = 0;
         for i in 0..count {
             let e = &mut self.entries[i];
@@ -1253,10 +1265,10 @@ impl Plan {
             let now = e.wanted(tile);
             let kept = e.kept(&now, self.cache, self.hold);
             let shows = e.shows(&now, self.hold);
-            let room = self.updates.len() < self.budget.statics;
-            let turn = turns.iter().find(|t| room && t.0 == i);
-            let fresh = turn.is_some() || (kept.is_none() && !shows && room);
-            let compose = self.cache && (fresh || movers.contains(&i));
+            let first = kept.is_none() && !shows && room > 0;
+            room -= first as usize;
+            let fresh = turn[i].is_some() || first;
+            let compose = self.cache && (fresh || moves[i]);
             // It goes on with what its tile shows.
             let behind = !fresh && (kept.is_none() || (self.cache && !compose && (e.actors != e.shown_actors || e.shown != kept)));
             if behind && !shows {
@@ -1271,7 +1283,7 @@ impl Plan {
             } else {
                 kept
             };
-            if turn.is_some_and(|t| t.1) {
+            if turn[i] == Some(true) {
                 self.refreshed += 1;
                 self.refreshed_at = self.generation;
             }
@@ -1394,7 +1406,7 @@ impl Plan {
         json!({"atlas":self.edge,"wantedAtlas":self.wanted,"wantedTexels":self.demand,"resizes":self.resizes,
             "shrinkAtlas":self.shrink,"pendingAtlas":self.resize,"shrinkFrames":SHRINK_FRAMES,
             "largestTile":self.budget.largest,"smallestTile":self.budget.smallest,
-            "capacity":VIEWS,"updateBudget":self.budget.statics,"compositionBudget":self.budget.composed,
+            "capacity":VIEWS,"updateBudget":self.budget.statics,"emptyBudget":self.budget.empty,"compositionBudget":self.budget.composed,
             "requests":self.requested,"views":self.views,"cached":self.hits,"held":self.held,"updated":self.updates.len(),
             "refreshed":self.refreshed,"cutTurn":self.detail.turn,"waiting":self.waiting,
             "composed":self.compositions.len(),"fallback":self.fallback(),"parked":parked,
@@ -2081,11 +2093,11 @@ mod tests {
         assert_eq!(fallback["proxyUsesMeshTracing"], false);
     }
     #[test]
-    fn supports_1024_lamps_and_2048_views_across_uniform_and_overflow_book() {
-        assert_eq!((MAX_LAMPS, VIEWS, BOOK_BYTES, TABLE_BYTES), (1024, 2048, 44_032, 10_240));
+    fn supports_every_face_of_1024_lamps_across_uniform_and_overflow_book() {
+        assert_eq!((MAX_LAMPS, VIEWS, BOOK_BYTES, TABLE_BYTES), (1024, 6144, 44_032, 10_240));
         assert_eq!(VIEW_WORDS, 20);
         // 1024 mapped spotlights (1 face each) + 200 mapped point lights -> > 1000 visible faces,
-        // exercising both lamp indices >= 256 (up to 1023) and view indices >= 512 (up to 2047).
+        // exercising both lamp indices >= 256 (up to 1023) and view indices >= 512.
         let ids: Vec<_> = (0..MAX_LAMPS).map(|i| (format!("l{i}"), Shadow::Map)).collect();
         let budget = Budget {
             edge: 8192,
@@ -2094,6 +2106,7 @@ mod tests {
             preferred: 64,
             detail: 0.25,
             statics: VIEWS,
+            empty: VIEWS,
             composed: 0,
             legacy: (256, 12),
         };
@@ -2108,17 +2121,17 @@ mod tests {
                 l
             })
             .collect();
-        // Frame 0 plans and asks to grow atlas; frame 1 resizes and fills all 2048 views.
+        // Frame 0 plans and asks to grow atlas; frame 1 resizes and fills every view.
         look(&mut p, &lights, &[], &[], &camera());
         look(&mut p, &lights, &[], &[], &camera());
-        assert_eq!(p.views, VIEWS, "should fill all 2048 shadow views");
+        assert!(p.views > 2048 && p.views == p.requested, "{} of {} faces have a view", p.views, p.requested);
         assert!(p.overflow_faces_used, "lamps >= 256 must populate extra_faces");
         assert!(p.entries.iter().any(|e| e.valid && e.key.lamp < UNIFORM_LAMPS));
         assert!(p.entries.iter().any(|e| e.valid && e.key.lamp == MAX_LAMPS - 1));
         // Verify exact 20-word layout of extra_views matches sources.wgsl::lamp_entry_at.
         let raw_words: &[u32] = bytemuck::cast_slice(&p.extra_views);
-        let sample = p.extra_views[VIEWS - UNIFORM_VIEWS - 1];
-        let base = (VIEWS - UNIFORM_VIEWS - 1) * VIEW_WORDS;
+        let last = p.views - UNIFORM_VIEWS - 1;
+        let (sample, base) = (p.extra_views[last], last * VIEW_WORDS);
         let cols = sample.clip.to_cols_array();
         for k in 0..16 {
             assert_eq!(f32::from_bits(raw_words[base + k]), cols[k]);

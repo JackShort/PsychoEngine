@@ -1,10 +1,12 @@
 //! World-space 3D height-stratified froxel light clusters. Match lamp_list() in sources.wgsl.
 //!
-//! Each level is a 16 x Y_SLICES x 16 grid of froxel cells around the camera
-//! focus, four times wider than the one before. Standard profiles stratify
-//! vertical height into `Y_SLICES = 4` bands per level (4 m, 16 m, 64 m) so
-//! multi-storey interiors do not steal each other's light slots; compact and
-//! disabled cluster layouts, plus 2D callers such as decals, use `y_slices = 1`.
+//! Each level is a square grid of froxel cells around the camera focus, four
+//! times wider than the one before. Standard profiles cut a level into up to
+//! 64 x 64 cells, as many as keep its lists short enough to fill every frame,
+//! so that a view from far above finds few lamps per pixel too. They also
+//! stratify vertical height into `Y_SLICES = 4` bands per level (4 m, 16 m,
+//! 64 m) so multi-storey interiors do not steal each other's light slots.
+//! Compact and disabled layouts have 16 x 16 cells and `y_slices = 1`.
 //! A point reads the finest level that contains it. The widest level saturates
 //! to its edge cells in XZ and Y, so a light beyond every level is still found
 //! by a point beside it. A cell wholly inside the next finer level is never
@@ -19,9 +21,13 @@ pub const TILE_LAMPS: usize = 64;
 pub const LEVELS: usize = 3;
 /// Vertical height slices per level on 3D froxel light clusters.
 pub const Y_SLICES: usize = 4;
+/// Fewest and most cells along one side of a level.
 const SIDE: usize = 16;
-const CELLS: usize = SIDE * SIDE;
-const MAX_CELLS: usize = LEVELS * Y_SLICES * CELLS;
+const FINEST: usize = 64;
+/// List entries that a level finer than `SIDE` may take. One that needs more
+/// halves its cells along each side.
+const FINE_ENTRIES: usize = 40_000;
+const MAX_CELLS: usize = LEVELS * Y_SLICES * FINEST * FINEST;
 /// Maximum lights listed per froxel cell (8-bit count in `sources.wgsl`).
 pub const CELL_LIMIT: usize = 255;
 /// Shared packed index pool entries across all cells (`262,144 * 4 B = 1 MiB`),
@@ -38,23 +44,30 @@ pub struct Layout {
     pub limit: usize,
     /// Leading lights that take part.
     pub lamps: usize,
+    /// Most cells along one side of a level.
+    pub side: usize,
 }
 impl Layout {
     /// A draw that switches clusters off gets the previous fixed grid:
     /// one 128 m level, eight lights per cell and the first 64 lights.
     pub fn new(compact: bool, enabled: bool) -> Self {
         match (enabled, compact) {
-            (false, _) => Self { levels: 1, limit: 8, lamps: TILE_LAMPS },
-            (true, true) => Self { levels: 2, limit: 16, lamps: MAX_LAMPS },
-            (true, false) => Self { levels: LEVELS, limit: CELL_LIMIT, lamps: MAX_LAMPS },
+            (false, _) => Self { levels: 1, limit: 8, lamps: TILE_LAMPS, side: SIDE },
+            (true, true) => Self { levels: 2, limit: 16, lamps: MAX_LAMPS, side: SIDE },
+            (true, false) => Self { levels: LEVELS, limit: CELL_LIMIT, lamps: MAX_LAMPS, side: FINEST },
         }
     }
-    pub fn cell(level: usize) -> f32 {
-        8. * 4f32.powi(level as i32)
+    /// Half the width of one level (64 m, 256 m, 1024 m).
+    fn half(level: usize) -> f32 {
+        64. * 4f32.powi(level as i32)
+    }
+    /// The step in which one level follows the camera (8 m, 32 m, 128 m).
+    pub fn step(level: usize) -> f32 {
+        Self::half(level) / 8.
     }
     /// Vertical slice height of one level (4 m, 16 m, 64 m).
     pub fn y_cell(level: usize) -> f32 {
-        Self::cell(level) * 0.5
+        Self::half(level) / 16.
     }
     /// Snapped vertical origin for one level around `focus_y`.
     pub fn y_origin(level: usize, focus_y: f32) -> f32 {
@@ -70,20 +83,42 @@ impl Layout {
         }
     }
     /// Origin x and z, cell size and half extent of one level.
-    pub fn grid(level: usize, [x, z]: [f32; 2]) -> [f32; 4] {
-        let cell = Self::cell(level);
-        [(x / cell).round() * cell, (z / cell).round() * cell, cell, cell * 8.]
+    pub fn grid(&self, level: usize, [x, z]: [f32; 2]) -> [f32; 4] {
+        let (half, step) = (Self::half(level), Self::step(level));
+        [(x / step).round() * step, (z / step).round() * step, 2. * half / self.side as f32, half]
     }
     pub fn grids(&self, focus: [f32; 2]) -> [[f32; 4]; LEVELS] {
-        std::array::from_fn(|level| Self::grid(level.min(self.levels - 1), focus))
+        std::array::from_fn(|level| self.grid(level.min(self.levels - 1), focus))
     }
     /// Side of the square, in metres, inside which cells do not saturate.
     pub fn extent(&self) -> f32 {
-        Self::cell(self.levels - 1) * SIDE as f32
+        2. * Self::half(self.levels - 1)
     }
 }
-fn column(position: f32, [origin, cell, half]: [f32; 3]) -> usize {
-    ((position - origin + half) / cell).floor().clamp(0., 15.) as usize
+/// Cells along one side of a level.
+fn side([_, _, cell, half]: [f32; 4]) -> usize {
+    (2. * half / cell).round() as usize
+}
+fn column(position: f32, origin: f32, [_, _, cell, half]: [f32; 4]) -> usize {
+    ((position - origin + half) / cell).floor().clamp(0., (2. * half / cell).round() - 1.) as usize
+}
+/// One axis of a cell against a light: the square of the distance between
+/// them, and whether what the light reaches in there lies inside the next finer level. The
+/// cells at the ends go on without end.
+struct Lap {
+    away: f32,
+    hidden: bool,
+}
+impl Lap {
+    fn new(i: usize, last: usize, start: f32, size: f32, [at, reach]: [f32; 2], finer: Option<[f32; 2]>) -> Self {
+        let lo = if i == 0 { f32::NEG_INFINITY } else { start + i as f32 * size };
+        let hi = if i == last { f32::INFINITY } else { start + (i + 1) as f32 * size };
+        let away = (lo - at).max(at - hi).max(0.);
+        Self {
+            away: away * away,
+            hidden: finer.is_some_and(|[middle, half]| lo.max(at - reach) > middle - half && hi.min(at + reach) < middle + half),
+        }
+    }
 }
 fn y_slice_index(y: f32, origin: f32, y_cell: f32, y_half: f32, y_slices: usize) -> usize {
     if y_slices <= 1 {
@@ -96,6 +131,7 @@ fn y_slice_index(y: f32, origin: f32, y_cell: f32, y_half: f32, y_slices: usize)
 
 pub struct Clusters {
     pub layout: Layout,
+    /// Origin, cell size and half extent of every level as it was built.
     pub grids: [[f32; 4]; LEVELS],
     /// Vertical height slices per level (1 for 2D columns, `Y_SLICES` for 3D froxels).
     pub y_slices: usize,
@@ -109,8 +145,14 @@ pub struct Clusters {
     pub partial: Vec<u32>,
     pub omitted: Vec<u32>,
     pub assigned: usize,
-    scratch: Vec<Vec<u16>>,
-    counts: Vec<u8>,
+    /// Lights in the fullest cell.
+    largest: usize,
+    /// Cells of all levels.
+    cells: usize,
+    /// Which light reaches which cell, in the order of the lights.
+    pairs: Vec<(u32, u16)>,
+    counts: Vec<u32>,
+    sorted: Vec<u16>,
 }
 impl Default for Clusters {
     fn default() -> Self {
@@ -120,13 +162,16 @@ impl Default for Clusters {
             grids: layout.grids([0.; 2]),
             y_slices: 1,
             y_origins: [0.; LEVELS],
-            words: vec![0; LEVELS * CELLS],
+            words: vec![0; LEVELS * layout.side * layout.side],
             overflow: 0,
             partial: vec![],
             omitted: vec![],
             assigned: 0,
-            scratch: vec![Vec::new(); MAX_CELLS],
-            counts: vec![0; MAX_CELLS],
+            largest: 0,
+            cells: LEVELS * layout.side * layout.side,
+            pairs: vec![],
+            counts: vec![],
+            sorted: vec![],
         }
     }
 }
@@ -188,101 +233,129 @@ impl Clusters {
         self.y_slices = ys;
         self.grids = layout.grids([focus[0], focus[2]]);
         self.y_origins = layout.y_origins(focus[1], ys);
-        let active_cells = layout.levels * ys * CELLS;
-        self.counts[..active_cells].fill(0);
-        for bucket in &mut self.scratch[..active_cells] {
-            bucket.clear();
-        }
         self.overflow = 0;
         self.partial.clear();
         self.omitted.clear();
+        self.pairs.clear();
+        self.counts.clear();
+        self.largest = 0;
         let active_lamps = lights.len().min(layout.lamps).min(MAX_LAMPS);
-        for (index, &[x, y, z, r]) in lights.iter().take(active_lamps).enumerate() {
-            if r <= 0. {
-                continue;
-            }
-            for level in 0..layout.levels {
-                let [ox, oz, cell, half] = self.grids[level];
-                let oy = self.y_origins[level];
-                let y_cell = cell * 0.5;
-                let y_half = y_cell * (ys as f32 * 0.5);
+        let mut first = 0;
+        let mut firsts = [0; LEVELS];
+        for level in 0..layout.levels {
+            let oy = self.y_origins[level];
+            let y_cell = Layout::y_cell(level);
+            let y_half = y_cell * (ys as f32 * 0.5);
+            let [ox, oz, _, half] = self.grids[level];
+            let finer = level.checked_sub(1).map(|l| (self.grids[l], self.y_origins[l], Layout::y_cell(l) * (ys as f32 * 0.5)));
+            let here = |&(_, &[x, y, z, r]): &(usize, &[f32; 4])| {
+                if r <= 0. {
+                    return false;
+                }
                 let outside_xz = (x - ox).abs() - r >= half || (z - oz).abs() - r >= half;
                 let outside_y = ys > 1 && (y - oy).abs() - r >= y_half;
                 if (outside_xz || outside_y) && level + 1 < layout.levels {
-                    continue;
+                    return false;
                 }
-                let (gx, gz) = ([ox, cell, half], [oz, cell, half]);
-                let finer = level.checked_sub(1).map(|l| (self.grids[l], self.y_origins[l]));
-                // A cell C at `level` only needs light L = [p-r, p+r] if (L ∩ C)
-                // extends outside the finer level's strict containment box (f - fh, f + fh).
-                let hidden_span = |i: usize, last: usize, o: f32, c: f32, h: f32, p: f32, f: f32, fh: f32| {
-                    let lo = if i == 0 { p - r } else { (o - h + i as f32 * c).max(p - r) };
-                    let hi = if i == last { p + r } else { (o - h + (i + 1) as f32 * c).min(p + r) };
-                    lo > f - fh && hi < f + fh
-                };
-                if let Some(([fx, fz, fc, fh], foy)) = finer {
-                    let inside_xz = (x - fx).abs() + r < fh && (z - fz).abs() + r < fh;
-                    let inside_y = ys <= 1 || (y - foy).abs() + r < fc * 0.25 * ys as f32;
-                    if inside_xz && inside_y {
-                        continue;
-                    }
+                !finer.is_some_and(|([fx, fz, _, fh], foy, fyh)| {
+                    (x - fx).abs() + r < fh && (z - fz).abs() + r < fh && (ys <= 1 || (y - foy).abs() + r < fyh)
+                })
+            };
+            let slices = |y: f32, r: f32| {
+                if ys > 1 { (y_slice_index(y - r, oy, y_cell, y_half, ys), y_slice_index(y + r, oy, y_cell, y_half, ys)) } else { (0, 0) }
+            };
+            // As fine as the lists allow.
+            let grid = loop {
+                let grid = self.grids[level];
+                if side(grid) <= SIDE {
+                    break grid;
                 }
-                let (sy_lo, sy_hi) = if ys > 1 {
-                    (
-                        y_slice_index(y - r, oy, y_cell, y_half, ys),
-                        y_slice_index(y + r, oy, y_cell, y_half, ys),
-                    )
-                } else {
-                    (0, 0)
-                };
-                for sy in sy_lo..=sy_hi {
-                    let y_hidden = finer.is_some_and(|([_, _, fc, _], foy)| {
-                        ys <= 1 || hidden_span(sy, ys - 1, oy, y_cell, y_half, y, foy, fc * 0.25 * ys as f32)
-                    });
-                    for b in column(z - r, gz)..=column(z + r, gz) {
-                        for a in column(x - r, gx)..=column(x + r, gx) {
-                            if y_hidden
-                                && finer.is_some_and(|([fx, fz, _, fh], _)| {
-                                    hidden_span(a, SIDE - 1, ox, cell, half, x, fx, fh)
-                                        && hidden_span(b, SIDE - 1, oz, cell, half, z, fz, fh)
-                                })
-                            {
+                let entries: usize = lights
+                    .iter()
+                    .take(active_lamps)
+                    .enumerate()
+                    .filter(here)
+                    .map(|(_, &[x, y, z, r])| {
+                        let (low, high) = slices(y, r);
+                        let across = |at: f32, origin: f32| column(at + r, origin, grid) - column(at - r, origin, grid) + 1;
+                        (high - low + 1) * across(x, ox) * across(z, oz)
+                    })
+                    .sum();
+                if entries <= FINE_ENTRIES {
+                    break grid;
+                }
+                self.grids[level][2] *= 2.;
+            };
+            let (side, cell) = (side(grid), grid[2]);
+            firsts[level] = first;
+            self.counts.resize(first + ys * side * side, 0);
+            for (index, &[x, y, z, r]) in lights.iter().take(active_lamps).enumerate().filter(here) {
+                // A point on the edge of a cell may be rounded into its neighbour.
+                let near = (r + 0.01) * (r + 0.01);
+                let (low, high) = slices(y, r);
+                let (from, to) = (column(x - r, ox, grid), column(x + r, ox, grid));
+                let mut across: [Lap; FINEST] = std::array::from_fn(|_| Lap { away: 0., hidden: false });
+                for a in from..=to {
+                    across[a] = Lap::new(a, side - 1, ox - half, cell, [x, r], finer.map(|([fx, _, _, fh], ..)| [fx, fh]));
+                }
+                for sy in low..=high {
+                    let up = if ys > 1 {
+                        Lap::new(sy, ys - 1, oy - y_half, y_cell, [y, r], finer.map(|(_, foy, fyh)| [foy, fyh]))
+                    } else {
+                        Lap { away: 0., hidden: finer.is_some() }
+                    };
+                    for b in column(z - r, oz, grid)..=column(z + r, oz, grid) {
+                        let along = Lap::new(b, side - 1, oz - half, cell, [z, r], finer.map(|([_, fz, _, fh], ..)| [fz, fh]));
+                        for (a, lap) in across.iter().enumerate().take(to + 1).skip(from) {
+                            // Points that a finer level holds never read this cell.
+                            if up.hidden && along.hidden && lap.hidden || up.away + along.away + lap.away >= near {
                                 continue;
                             }
-                            let k = (level * ys + sy) * CELLS + b * SIDE + a;
-                            self.scratch[k].push(index as u16);
+                            let k = first + (sy * side + b) * side + a;
+                            self.counts[k] += 1;
+                            self.pairs.push((k as u32, index as u16));
                         }
                     }
                 }
             }
+            first += ys * side * side;
+        }
+        self.cells = first;
+        for level in layout.levels..LEVELS {
+            self.grids[level] = self.grids[layout.levels - 1];
+        }
+        // Every cell's lights together, in list order. `counts` holds where a cell's begin.
+        let mut end = 0;
+        for count in &mut self.counts {
+            end += std::mem::replace(count, end);
+        }
+        self.sorted.clear();
+        self.sorted.resize(self.pairs.len(), 0);
+        for &(k, index) in &self.pairs {
+            let at = &mut self.counts[k as usize];
+            self.sorted[*at as usize] = index;
+            *at += 1;
         }
         let grids = self.grids;
         let y_origins = self.y_origins;
-        let rank_cell = |k: usize, bucket: &mut Vec<u16>, keep: usize, refused: &mut [bool; MAX_LAMPS], overflow: &mut u32| {
-            if bucket.len() <= keep {
-                return;
-            }
+        // The lights that a full cell keeps, and how many.
+        let rank_cell = |k: usize, bucket: &mut [u16], keep: usize, refused: &mut [bool; MAX_LAMPS], overflow: &mut u32| {
             if keep == 0 {
                 for &idx in bucket.iter() {
                     refused[idx as usize] = true;
                 }
                 *overflow = overflow.saturating_add(bucket.len() as u32);
-                bucket.clear();
                 return;
             }
-            let level = k / (ys * CELLS);
-            let rem = k % (ys * CELLS);
-            let sy = rem / CELLS;
-            let cell_2d = rem % CELLS;
-            let b = cell_2d / SIDE;
-            let a = cell_2d % SIDE;
-            let [ox, oz, cell, half] = grids[level];
+            let level = firsts[..layout.levels].iter().rposition(|&first| first <= k).unwrap_or(0);
+            let ([ox, oz, cell, half], side) = (grids[level], side(grids[level]));
+            let rem = k - firsts[level];
+            let (sy, b, a) = (rem / (side * side), rem / side % side, rem % side);
             let cx = ox - half + (a as f32 + 0.5) * cell;
             let cz = oz - half + (b as f32 + 0.5) * cell;
             let cy = if ys > 1 {
-                let y_cell = cell * 0.5;
-                let y_half = y_cell * (ys as f32 * 0.5);
-                y_origins[level] - y_half + (sy as f32 + 0.5) * y_cell
+                let y_cell = Layout::y_cell(level);
+                y_origins[level] - y_cell * (ys as f32 * 0.5) + (sy as f32 + 0.5) * y_cell
             } else {
                 focus[1]
             };
@@ -305,27 +378,26 @@ impl Clusters {
                 refused[idx as usize] = true;
             }
             *overflow = overflow.saturating_add((bucket.len() - keep) as u32);
-            bucket.truncate(keep);
-            bucket.sort_unstable();
+            bucket[..keep].sort_unstable();
         };
         let mut accepted = [false; MAX_LAMPS];
         let mut refused = [false; MAX_LAMPS];
-        let header_cells = LEVELS * ys * CELLS;
+        let header_cells = self.cells;
         self.words.clear();
         self.words.resize(header_cells, 0);
-        for k in 0..active_cells {
-            let bucket = &mut self.scratch[k];
-            if bucket.len() > cell_limit {
-                rank_cell(k, bucket, cell_limit, &mut refused, &mut self.overflow);
+        let mut start = 0;
+        for k in 0..self.cells {
+            let end = self.counts[k] as usize;
+            let bucket = &mut self.sorted[start..end];
+            start = end;
+            let room = cell_limit.min(POOL - (self.words.len() - header_cells));
+            if bucket.len() > room {
+                rank_cell(k, bucket, room, &mut refused, &mut self.overflow);
             }
-            let pool_room = POOL.saturating_sub(self.words.len() - header_cells);
-            if bucket.len() > pool_room {
-                rank_cell(k, bucket, pool_room, &mut refused, &mut self.overflow);
-            }
-            let n = bucket.len();
-            self.counts[k] = n as u8;
+            let n = bucket.len().min(room);
+            self.largest = self.largest.max(n);
             self.words[k] = (self.words.len() as u32) << 8 | n as u32;
-            for &idx in bucket.iter() {
+            for &idx in &bucket[..n] {
                 accepted[idx as usize] = true;
                 self.words.push(idx as u32);
             }
@@ -338,6 +410,13 @@ impl Clusters {
             }
         }
         self.assigned = self.words.len() - header_cells;
+    }
+    /// Whether the lists were built for this layout around this focus.
+    pub fn fits(&self, layout: Layout, focus: [f32; 3], y_slices: usize) -> bool {
+        self.layout == layout
+            && self.y_slices == y_slices
+            && self.y_origins == layout.y_origins(focus[1], y_slices)
+            && layout.grids([focus[0], focus[2]]).iter().zip(&self.grids).all(|(asked, built)| asked[..2] == built[..2])
     }
     /// Slice of light indices packed for cell `k` in `self.words`.
     fn cell_slice(&self, k: usize) -> &[u32] {
@@ -370,25 +449,26 @@ impl Clusters {
     /// matching `lamp_list()` in `sources.wgsl`.
     fn cell_index_3d(&self, x: f32, y: f32, z: f32) -> usize {
         let ys = self.y_slices;
+        let mut first = 0;
         let mut level = 0;
         while level + 1 < self.layout.levels {
-            let [ox, oz, cell, half] = self.grids[level];
+            let [ox, oz, _, half] = self.grids[level];
             let in_xz = (x - ox).abs() < half && (z - oz).abs() < half;
-            let in_y = ys <= 1 || (y - self.y_origins[level]).abs() < cell * 0.25 * ys as f32;
+            let in_y = ys <= 1 || (y - self.y_origins[level]).abs() < Layout::y_cell(level) * 0.5 * ys as f32;
             if in_xz && in_y {
                 break;
             }
+            first += side(self.grids[level]).pow(2) * ys;
             level += 1;
         }
-        let [ox, oz, cell, half] = self.grids[level];
+        let grid = self.grids[level];
         let sy = if ys > 1 {
-            let y_cell = cell * 0.5;
-            let y_half = y_cell * (ys as f32 * 0.5);
-            y_slice_index(y, self.y_origins[level], y_cell, y_half, ys)
+            let y_cell = Layout::y_cell(level);
+            y_slice_index(y, self.y_origins[level], y_cell, y_cell * (ys as f32 * 0.5), ys)
         } else {
             0
         };
-        (level * ys + sy) * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half])
+        first + (sy * side(grid) + column(z, grid[1], grid)) * side(grid) + column(x, grid[0], grid)
     }
     /// Budget `MESH_LAMPS` triangle tracing across crowded cluster cells.
     /// In every cell with more than `limit` active `mode == 0` lights, only
@@ -415,7 +495,7 @@ impl Clusters {
         let mut eligible = [false; MAX_LAMPS];
         let mut has_crowded = [false; MAX_LAMPS];
         let mut home_crowded = [false; MAX_LAMPS];
-        let cells = self.layout.levels * self.y_slices * CELLS;
+        let cells = self.cells;
         let mut cell_proxy = [0usize; CELL_LIMIT];
         for k in 0..cells {
             let mut m = 0usize;
@@ -504,7 +584,7 @@ impl Clusters {
                 }
             }
         }
-        let cells = self.layout.levels * self.y_slices * CELLS;
+        let cells = self.cells;
         let mut max_traced_per_cell = 0usize;
         let mut traced_assignments = 0usize;
         let mut cells_with_overlapping_traced = 0usize;
@@ -573,13 +653,13 @@ impl Clusters {
         })
     }
     pub fn report(&self) -> Value {
-        let cells = self.layout.levels * self.y_slices * CELLS;
-        let mut report = json!({"levels":self.layout.levels,"cellsPerLevel":[SIDE,SIDE],
+        let levels = &self.grids[..self.layout.levels];
+        let mut report = json!({"levels":self.layout.levels,"cellsPerLevel":levels.iter().map(|&g| [side(g); 2]).collect::<Vec<_>>(),
             "heightSlices":self.y_slices,
             "heightSliceSizesM":(0..self.layout.levels).map(Layout::y_cell).collect::<Vec<_>>(),
-            "cellSizesM":(0..self.layout.levels).map(Layout::cell).collect::<Vec<_>>(),
+            "cellSizesM":levels.iter().map(|g| g[2]).collect::<Vec<_>>(),
             "extentM":self.layout.extent(),"lightLimit":self.layout.lamps,"cellLimit":self.layout.limit,
-            "poolCapacity":POOL,"assignments":self.assigned,"largestCell":self.counts[..cells].iter().max(),
+            "poolCapacity":POOL,"assignments":self.assigned,"largestCell":self.largest,
             "stochasticManyLightRis":self.y_slices > 1,
             "bytes":WORDS*4,"overflow":self.overflow});
         if self.overflow > 0 {
@@ -596,7 +676,7 @@ mod tests {
     use art::Dice;
 
     fn reaches(light: [f32; 4], x: f32, z: f32) -> bool {
-        (light[0] - x).abs() < light[3] && (light[2] - z).abs() < light[3]
+        (light[0] - x).hypot(light[2] - z) < light[3]
     }
     #[test]
     fn every_point_finds_each_light_whose_column_reaches_it() {
@@ -643,16 +723,45 @@ mod tests {
         assert!(clusters.lookup(200., 0.).contains(&22));
     }
     #[test]
+    fn a_wide_field_of_lamps_gives_short_lists_and_a_crowd_of_large_ones_loses_none() {
+        let mut dice = Dice::new(3);
+        let layout = Layout::new(false, true);
+        let mut field = |n: usize, half: f32, r: f32| -> Vec<[f32; 4]> { (0..n).map(|_| [dice.f(-half, half), dice.f(4., 9.), dice.f(-half, half), r]).collect() };
+        // The lamps of a city, seen from far above.
+        let city = field(700, 520., 15.);
+        let mut clusters = Clusters::default();
+        clusters.build_3d(layout, [0., 0., 0.], Y_SLICES, &city);
+        assert_eq!(clusters.grids.map(|g| g[2]), [2., 8., 32.]);
+        let (mut listed, mut reaching) = (0, 0);
+        for i in 0..100 * 100 {
+            let at = art::vec3((i % 100) as f32 * 10. - 495., 0., (i / 100) as f32 * 10. - 495.);
+            listed += clusters.lookup_3d(at.x, at.y, at.z).len();
+            reaching += city.iter().filter(|l| art::vec3(l[0], l[1], l[2]).distance(at) < l[3]).count();
+        }
+        assert!(listed < reaching * 6 && listed < 20_000, "{listed} lamps to look at where {reaching} shine");
+        // So many entries that only wide cells hold them.
+        let crowd = field(200, 60., 40.);
+        clusters.build_3d(layout, [0., 0., 0.], Y_SLICES, &crowd);
+        assert_eq!((clusters.grids[0][2], clusters.overflow), (8., 0));
+        for i in 0..400 {
+            let at = art::vec3((i % 20) as f32 * 6. - 57., 2., (i / 20) as f32 * 6. - 57.);
+            let found = clusters.lookup_3d(at.x, at.y, at.z);
+            for (k, l) in crowd.iter().enumerate() {
+                assert!(art::vec3(l[0], l[1], l[2]).distance(at) >= l[3] || found.contains(&(k as u32)), "lamp {k} missing at {at}");
+            }
+        }
+    }
+    #[test]
     fn list_order_gives_priority_and_dark_rows_keep_their_index() {
-        let mut lights = vec![[4., 0., 4., 1.]; CELL_LIMIT + 8];
+        let mut lights = vec![[5., 0., 5., 0.9]; CELL_LIMIT + 8];
         lights[3][3] = 0.;
         let mut clusters = Clusters::default();
         clusters.build(Layout::new(false, true), [0., 0.], &lights);
-        let found = clusters.lookup(4., 4.);
+        let found = clusters.lookup(5., 5.);
         assert_eq!(found.len(), CELL_LIMIT);
         assert_eq!(&found[..4], &[0, 1, 2, 4]);
         assert_eq!(clusters.omitted, (CELL_LIMIT as u32 + 1..CELL_LIMIT as u32 + 8).collect::<Vec<u32>>());
-        // The 32 m and 128 m cells around the crowd lie inside a finer level.
+        // What the wider levels have around the crowd lies inside a finer one.
         assert_eq!(clusters.header(), [3, CELL_LIMIT as u32, MAX_LAMPS as u32, CELL_LIMIT as u32]);
         assert_eq!(clusters.overflow, 7);
         // Beyond every level the edge cell still pairs a light with nearby points.
@@ -674,11 +783,16 @@ mod tests {
     #[test]
     fn origins_snap_to_each_level_so_lists_change_only_on_a_cell_step() {
         let layout = Layout::new(false, true);
-        assert_eq!(layout.grids([3.9, -3.9])[0], [0., -0., 8., 64.]);
+        assert_eq!(layout.grids([3.9, -3.9])[0], [0., -0., 2., 64.]);
         assert_eq!(layout.grids([4.1, 20.])[0][..2], [8., 24.]);
-        assert_eq!(layout.grids([4.1, 20.])[1], [0., 32., 32., 256.]);
-        assert_eq!(layout.grids([70., 20.])[2], [128., 0., 128., 1024.]);
+        assert_eq!(layout.grids([4.1, 20.])[1], [0., 32., 8., 256.]);
+        assert_eq!(layout.grids([70., 20.])[2], [128., 0., 32., 1024.]);
+        let mut clusters = Clusters::default();
+        clusters.build_3d(layout, [3., 1., 3.], Y_SLICES, &[]);
+        assert!(clusters.fits(layout, [-3.9, -1.9, 3.9], Y_SLICES));
+        assert!(!clusters.fits(layout, [4.1, 1., 3.], Y_SLICES) && !clusters.fits(layout, [3., 2.1, 3.], Y_SLICES));
         let compact = Layout::new(true, true);
+        assert_eq!(compact.grids([0.; 2])[1], [0., 0., 32., 256.]);
         assert_eq!(compact.grids([70., 20.])[2], compact.grids([70., 20.])[1]);
     }
     #[test]
@@ -720,9 +834,9 @@ mod tests {
         let mut modes = [0u8; MAX_LAMPS];
         // Five overlapping proxy lights in one cell: two bright braziers (indices 2, 4)
         // and three dim fills (indices 0, 1, 3), including one whose radius pokes into
-        // an adjacent quiet cell (x = 7.5, r = 4.0) — still downgraded because its home
-        // cell is crowded.
-        let xs = [0.0, 0.2, 0.4, 7.5, 0.8];
+        // quiet cells (x = 1.5, r = 4.0) — still downgraded because its home cell is
+        // crowded.
+        let xs = [0.0, 0.2, 0.4, 1.5, 0.8];
         for (i, lumens) in [25., 40., 350., 30., 320.].into_iter().enumerate() {
             let l = art::scene::Radiance::point(art::vec3(xs[i], 2., 0.), 4., art::Vec3::ONE, lumens, 0.);
             reach.push(l.pos_radius);
@@ -743,7 +857,7 @@ mod tests {
         let mut dice = Dice::new(19);
         let layout = Layout::new(false, true);
         let reaches_3d = |l: [f32; 4], x: f32, y: f32, z: f32| {
-            (l[0] - x).abs() < l[3] && (l[1] - y).abs() < l[3] && (l[2] - z).abs() < l[3]
+            art::vec3(l[0], l[1], l[2]).distance(art::vec3(x, y, z)) < l[3]
         };
         for focus in [[0., 2., 0.], [130.3, 19.4, -77.9], [-512.5, -14.2, 220.]] {
             let lights: Vec<[f32; 4]> = (0..MAX_LAMPS)
@@ -789,7 +903,7 @@ mod tests {
         }
         let mut flat = Clusters::default();
         flat.build(layout, [0., 0.], &storey_lights);
-        assert!(flat.overflow > 0 && !flat.omitted.is_empty(), "2D columns must overflow 270 stacked lights");
+        assert!(flat.overflow > 0 && !flat.partial.is_empty(), "2D columns must overflow 270 stacked lights");
 
         let mut froxel = Clusters::default();
         froxel.build_3d(layout, [0., 2., 0.], Y_SLICES, &storey_lights);
@@ -821,18 +935,18 @@ mod tests {
         let mut powers = Vec::with_capacity(300);
         for i in 0..300 {
             if i < 260 {
-                // Near the corner of cell [0..8, 0..4, 0..8] with weak power,
-                // radius 0.9 stays strictly inside this single froxel cell.
-                lights.push([7.0, 2., 7.0, 0.9]);
+                // Near the corner of cell [4..6, 0..4, 4..6] with weak power,
+                // radius 0.3 stays strictly inside this single froxel cell.
+                lights.push([5.6, 2., 5.6, 0.3]);
                 powers.push(1.0);
             } else {
                 // Directly at cell center with strong power.
-                lights.push([4., 2., 4., 0.9]);
+                lights.push([5., 2., 5., 0.3]);
                 powers.push(500.0);
             }
         }
         clusters.build_3d_weighted(layout, [0., 2., 0.], Y_SLICES, &lights, &powers);
-        let found = clusters.lookup_3d(4., 2., 4.);
+        let found = clusters.lookup_3d(5., 2., 5.);
         assert_eq!(found.len(), 255);
         assert_eq!(clusters.overflow, 45);
         for hero in 260u32..300 {

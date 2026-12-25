@@ -692,7 +692,7 @@ impl Renderer {
             let own_cell = Vec3::from_array(std::array::from_fn(|i| ((focus[i] - origin[i]) * size as i32) as f32));
             let side = size as f32 * 0.5 - (eye - own_cell).with_y(0.).abs().max_element();
             let layout = self.steady.transport.layout;
-            let clusters = (layout.extent() - crate::lighting::clusters::Layout::cell(layout.levels - 1)) * 0.5;
+            let clusters = (layout.extent() - crate::lighting::clusters::Layout::step(layout.levels - 1)) * 0.5;
             let metres = (ends as f32 * size as f32 + side).clamp(0., clusters);
             own.spreads = !lamps.reach(metres, world.stream.release(size) as f32, whole);
         }

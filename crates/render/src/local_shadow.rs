@@ -4,7 +4,7 @@
 //! live in a second, cached atlas, from which a tile is restored before the
 //! casters that move draw over it.
 use super::*;
-use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, Tables, VIEWS, book_bytes};
+use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, Tables, book_bytes};
 use crate::lighting::clusters::MAX_LAMPS;
 use wgpu as w;
 
@@ -549,13 +549,18 @@ impl Atlas {
     }
     /// Copy each moved tile from `from` to its new place in `to`.
     fn carry(&self, d: &Device, e: &mut w::CommandEncoder, moves: &[Move], from: &w::TextureView, to: &w::TextureView) {
-        let mut offsets = vec![Vec4::ZERO; VIEWS];
-        for (k, (a, b)) in moves.iter().enumerate() {
-            let scale = (a.size / b.size) as f32;
-            offsets[k] = vec4(a.x as f32 - b.x as f32 * scale, a.y as f32 - b.y as f32 * scale, scale, 0.);
-        }
-        let table = upload(d, "local shadow moves", w::BufferUsages::UNIFORM, &offsets);
-        let bind = group(d, &self.blits.moved, &[tex(0, from), buf(3, &table)]);
+        // As many as the table of local_blit.wgsl holds.
+        const MOVES: usize = 2048;
+        let parts = moves.chunks(MOVES).map(|moves| {
+            let mut offsets = vec![Vec4::ZERO; MOVES];
+            for (offset, (a, b)) in offsets.iter_mut().zip(moves) {
+                let scale = (a.size / b.size) as f32;
+                *offset = vec4(a.x as f32 - b.x as f32 * scale, a.y as f32 - b.y as f32 * scale, scale, 0.);
+            }
+            let table = upload(d, "local shadow moves", w::BufferUsages::UNIFORM, &offsets);
+            (moves, group(d, &self.blits.moved, &[tex(0, from), buf(3, &table)]))
+        });
+        let parts = parts.collect::<Vec<_>>();
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("local shadow move"),
             color_attachments: &[],
@@ -563,12 +568,13 @@ impl Atlas {
             ..Default::default()
         });
         pass.set_pipeline(&self.blits.moved);
-        pass.set_bind_group(0, &bind, &[]);
-        for (k, (_, b)) in moves.iter().enumerate() {
-            let t = *b;
-            pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
-            pass.set_scissor_rect(t.x, t.y, t.size, t.size);
-            pass.draw(0..3, k as u32..k as u32 + 1);
+        for (moves, bind) in &parts {
+            pass.set_bind_group(0, bind, &[]);
+            for (k, (_, t)) in moves.iter().enumerate() {
+                pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
+                pass.set_scissor_rect(t.x, t.y, t.size, t.size);
+                pass.draw(0..3, k as u32..k as u32 + 1);
+            }
         }
     }
     /// Whether this frame draws or copies any local shadow depth.

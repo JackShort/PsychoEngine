@@ -31,23 +31,27 @@ fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
 // saturates to its edge cells. See lighting/clusters.rs.
 struct LampList{start:u32,count:u32}
 fn lamp_list(p:vec3f)->LampList{
-    let ys=u32(max(1.,f.cluster_y.w));
+    let ys=max(1.,f.cluster_y.w);
     var level=0u;
+    // Where the cells of the level begin. Each has as many along a side as fit.
+    var first=0u;
     for(;level+1u<f.cluster.x;level++){
         let g=f.cluster_grid[level];
         let in_xz=all(abs(p.xz-g.xy)<vec2f(g.w));
-        let in_y=ys<=1u||abs(p.y-f.cluster_y[level])<(g.z*.25*f32(ys));
+        let in_y=ys<=1.||abs(p.y-f.cluster_y[level])<g.w*.03125*ys;
         if in_xz&&in_y{break;}
+        let side=u32(2.*g.w/g.z+.5);
+        first+=side*side*u32(ys);
     }
     let g=f.cluster_grid[level];
-    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    var sy=0u;
-    if ys>1u{
-        let yc=g.z*.5;
-        let yh=yc*.5*f32(ys);
-        sy=u32(clamp(floor((p.y-f.cluster_y[level]+yh)/yc),0.,f32(ys-1u)));
+    let side=2.*g.w/g.z;
+    let c=clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(side-1.));
+    var sy=0.;
+    if ys>1.{
+        let yc=g.w*.0625;
+        sy=clamp(floor((p.y-f.cluster_y[level])/yc+.5*ys),0.,ys-1.);
     }
-    let cell=clusters[(level*ys+sy)*256u+c.y*16u+c.x];
+    let cell=clusters[first+u32((sy*side+c.y)*side+c.x)];
     return LampList(cell>>8u,cell&255u);
 }
 fn lamp_at(list:LampList,i:u32)->u32{return clusters[list.start+i];}
@@ -231,6 +235,13 @@ fn lamp_tap(rect:vec3f,texel:f32,beside:vec2u,c:vec2f)->vec3f{
     let edge=1.-tile.w;
     return vec3f(tile.xy+(clamp(at,vec2f(-edge),vec2f(edge))*vec2f(.5,-.5)+.5)*tile.z,m);
 }
+// The share of a profile's soft shadow taps that shows where the widest penumbra
+// has a radius of `metres`. Less than four pixels across, and few taps do.
+fn soft_share(metres:f32,p:vec3f)->f32{
+    let depth=dot(vec4f(f.clip[0].w,f.clip[1].w,f.clip[2].w,f.clip[3].w),vec4f(p,1.));
+    return clamp(metres*f.lens.x*.25/max(depth,1e-3),0.,1.);
+}
+fn soft_taps(most:u32,share:f32)->u32{return clamp(u32(ceil(f32(most)*share)),min(most,4u),most);}
 // Percentage-closer soft shadow for a lamp with a source of `radius`
 // metres, like sun_soft. The mean blocker distance sets the disk: a contact
 // stays sharp and the edge widens with distance from the caster. Taps lie
@@ -276,7 +287,8 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
     // A disk wider than 16 texels takes up to twice the taps.
-    let search=u32(f32(max(f.cascade.y,8u))*clamp(reach/(16.*unit),1.,2.));
+    let seen=soft_share(2.*radius,q);
+    let search=soft_taps(u32(f32(max(f.cascade.y,8u))*clamp(reach/(16.*unit),1.,2.)),seen);
     let start=vec2f(cos(spin),sin(spin));
     let per_depth=1./depth;
     let per_near=1./view.lens.y;
@@ -305,7 +317,7 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     // Penumbra radius at the receiver in metres, then in clip units.
     let width=radius*max(0.,d*near/found-1.);
     let disk=clamp(width*inverse/view.lens.w,unit,reach);
-    let taps=u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.));
+    let taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.)),seen);
     var lit=0.;
     turn=start;per=1./f32(taps);
     for(var k=0u;k<taps;k++){

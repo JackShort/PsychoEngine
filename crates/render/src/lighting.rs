@@ -785,10 +785,8 @@ impl Transport{
         q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
-    let focus_xz=[focus.x,focus.z];
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
-    let tiles_shifted=tile_origin!=self.tile_origin||self.layout!=self.clusters.layout||self.layout.grids(focus_xz)!=self.clusters.grids
-        ||self.clusters.y_slices!=y_slices||self.layout.y_origins(focus.y,y_slices)!=self.clusters.y_origins;
+    let tiles_shifted=tile_origin!=self.tile_origin||!self.clusters.fits(self.layout,[focus.x,focus.y,focus.z],y_slices);
     self.tile_origin=tile_origin;
     self.cluster_focus=[focus.x,focus.y,focus.z];
     f.domain=vec4(tile_origin[0],tile_origin[1],self.relief.near[0],self.relief.near[1]);

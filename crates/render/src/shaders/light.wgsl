@@ -193,7 +193,7 @@ fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
 // which sets the disk that the comparison taps cover: a contact stays
 // sharp and a shadow widens with distance from its caster. Each tap
 // follows the receiver's own plane so a wide disk does not shade a slope.
-fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
+fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let clip=sun_clip(i);
    let metres=sun_pitch(i);
    let texel=1./sun_side(i);
@@ -215,10 +215,12 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
    let bias=(.5*metres+.02)/span;
    let start=vec2f(cos(spin),sin(spin));
+   let seen=soft_share(f.soft.y,p);
+   let search=soft_taps(f.cascade.y,seen);
    var near=0.;var found=0.;
    var turn=start;
-   let per_search=1./f32(f.cascade.y);
-   for(var k=0u;k<f.cascade.y;k++){
+   let per_search=1./f32(search);
+   for(var k=0u;k<search;k++){
       let o=turn*(disk_reach(k,per_search)*reach);
       turn=golden_turn(turn);
       let d=sun_depth(i,uv+o);
@@ -230,13 +232,14 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    if found==0.{return sun_four(i,uv,z);}
    // The comparison disk never leaves the searched one, so a search that is all
    // blocked already is the answer.
-   if found==f32(f.cascade.y){return 0.;}
+   if found==f32(search){return 0.;}
    let gap=max(0.,z-near/found)*span;
    let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
    var lit=0.;
    turn=start;
-   let per_tap=1./f32(f.cascade.z);
-   for(var k=0u;k<f.cascade.z;k++){
+   let taps=soft_taps(f.cascade.z,seen);
+   let per_tap=1./f32(taps);
+   for(var k=0u;k<taps;k++){
       let o=turn*(disk_reach(k,per_tap)*radius);
       turn=golden_turn(turn);
       lit+=sun_compare(i,uv+o,z+clamp(dot(slope,o),-limit,limit));
@@ -274,7 +277,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    let coord=sun_clip(i)*vec4f(q,1.);
    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
-   if soft{return sun_soft(i,uv,coord.z,n,px);}
+   if soft{return sun_soft(i,p,uv,coord.z,n,px);}
    if !filtered{return sun_compare(i,uv,coord.z);}
    return sun_four(i,uv,coord.z);
 }
