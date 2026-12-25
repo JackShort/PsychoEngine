@@ -88,24 +88,28 @@ fn a_wire_casts_a_soft_shadow_as_strong_as_a_hard_one() {
 
 /// The shadow edge of a fin under a spot with a 12 cm source, 1.2 m behind the fin.
 /// Rays from the floor to the source make it 11.9 cm wide from 10 to 90 % of the light.
-/// It was 9.3 cm when blockers just outside the cone to the source counted for nothing.
+/// It was 10.5 cm when blockers just outside the cone to the source counted for nothing.
 #[test]
 fn a_soft_edge_is_as_wide_as_its_lamp_makes_it() {
     const TOP: f32 = 0.04;
-    let mut room = Room::default();
-    room.boxes(paint([0.45; 3], [0.; 3]), &[(vec3(1.5, 0.02, 0.), vec3(4.5, 0.02, 3.))]);
-    room.boxes(paint([0.3; 3], [0.; 3]), &[(vec3(0., 1.25, 0.), vec3(0.05, 1.25, 1.))]);
-    room.lamp = Some(json!({"Transform":{"translation":[-2,4,0]},"Light":{"color":"#ffffff","lumens":9000,"radius":9,"shadow":"map",
-        "source":{"kind":"sphere","radius":0.12},"spot":{"direction":[3,-4,0],"inner":40,"outer":52}}}));
     let (w, h) = (960, 540);
-    let (game, mut r) = room.open_in([w, h], None);
     let at = vec3(1.2, TOP, -1.6);
     let eye = at + vec3(0., 1.2, 0.6);
     let options = json!({"eye":eye.to_array(),"target":at.to_array(),"fov":45,"debug":1,"jitter":false,"effects":false}).to_string();
-    for _ in 0..40 {
-        assert!(r.draw(&game, &options).unwrap());
-    }
-    let light = crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, w, h)).unwrap();
+    let floor = |shadow: &str, lumens: f32| {
+        let mut room = Room::default();
+        room.boxes(paint([0.45; 3], [0.; 3]), &[(vec3(1.5, 0.02, 0.), vec3(4.5, 0.02, 3.))]);
+        room.boxes(paint([0.3; 3], [0.; 3]), &[(vec3(0., 1.25, 0.), vec3(0.05, 1.25, 1.))]);
+        room.lamp = Some(json!({"Transform":{"translation":[-2,4,0]},"Light":{"color":"#ffffff","lumens":lumens,"radius":9,"shadow":shadow,
+            "source":{"kind":"sphere","radius":0.12},"spot":{"direction":[3,-4,0],"inner":40,"outer":52}}}));
+        let (game, mut r) = room.open_in([w, h], None);
+        for _ in 0..40 {
+            assert!(r.draw(&game, &options).unwrap());
+        }
+        crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, w, h)).unwrap()
+    };
+    // The lamp shines brighter at one end of the line, which would narrow the edge.
+    let (shaded, bare, dark) = (floor("map", 9000.), floor("none", 9000.), floor("none", 0.01));
     let ahead = (at - eye).normalize();
     let right = ahead.cross(Vec3::Y).normalize();
     let up = right.cross(ahead);
@@ -114,7 +118,8 @@ fn a_soft_edge_is_as_wide_as_its_lamp_makes_it() {
         let ray = p - eye;
         let metre = h as f32 / 2. / (ray.dot(ahead) * half);
         let (x, y) = (w as f32 / 2. + ray.dot(right) * metre, h as f32 / 2. - ray.dot(up) * metre);
-        light[((y as u32 * w + x as u32) * 3) as usize]
+        let i = ((y as u32 * w + x as u32) * 3) as usize;
+        [shaded[i] - dark[i], bare[i] - dark[i]]
     };
     // Across the edge, as the mean of lines side by side along it.
     let step = 0.0025;
@@ -124,14 +129,14 @@ fn a_soft_edge_is_as_wide_as_its_lamp_makes_it() {
                 let along = (l - 20) as f32 * 0.0025;
                 seen(at + vec3(along, 0., (k - 120) as f32 * step - along / 2.))
             };
-            (0..41).map(line).sum::<f32>() / 41.
+            let [lit, all] = (0..41).map(line).fold([0.; 2], |sum, v| [sum[0] + v[0], sum[1] + v[1]]);
+            lit / all
         })
         .collect();
-    let mean = |part: &[f32]| part.iter().sum::<f32>() / part.len() as f32;
-    let (first, last) = (mean(&across[..15]), mean(&across[226..]));
-    assert!(first > 3. * last, "the line must run from the light into the shadow: {first} to {last}");
-    let cross = |share: f32| across.iter().position(|v| (v - first) / (last - first) >= share).unwrap() as f32;
-    let width = (cross(0.9) - cross(0.1)) * step * 100.;
+    let (first, last) = (across[0], across[240]);
+    assert!(first > 0.99 && last < 0.01, "the line must run from the light into the shadow: {first} to {last}");
+    let under = |share: f32| across.iter().position(|v| *v <= share).unwrap() as f32;
+    let width = (under(0.1) - under(0.9)) * step * 100.;
     println!("{width:.2} cm");
-    assert!((10.3..13.).contains(&width), "{width:.2} cm");
+    assert!((11. ..13.).contains(&width), "{width:.2} cm");
 }

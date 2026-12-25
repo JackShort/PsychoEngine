@@ -130,11 +130,11 @@ The penumbra fixture places a spot with a 12 cm sphere source 4 m up, beside a f
 
 | Distance from the fin | Edge where it meets the fin's side | Soft | Fixed comparison | Ray-cast reference |
 | --- | --- | ---: | ---: | ---: |
-| 0.3 m | 0.56 m up | 3.1 cm | 2.7 cm | 3.3 cm |
-| 1.2 m | 1.5 m up | 10.7 cm | 3.0 cm | 11.9 cm |
-| 2.4 m | 2.2 m up | 21.1 cm | 3.5 cm | 23.2 cm |
+| 0.3 m | 0.56 m up | 3.3 cm | 2.9 cm | 3.3 cm |
+| 1.2 m | 1.5 m up | 11.4 cm | 3.2 cm | 11.9 cm |
+| 2.4 m | 2.2 m up | 22.1 cm | 3.8 cm | 23.2 cm |
 
-The key spot's tile was 1024 texels. The widths are measured with the camera 1.3 m away, as the mean of 21 lines side by side with a point every 2.5 mm. The check in the browser looks from 7 m away, where a pixel covers 9 mm and it takes the mean of 3 × 3 of them in steps of 7.5 mm. It reads 1 to 3 cm more on the fixed comparison and can miss an edge that is a fifth too narrow, which a test of the renderer measures instead.
+The key spot's tile was 1024 texels. The widths are measured with the camera 1.3 m away, as the mean of 21 lines side by side with a point every 2.5 mm. Each point is divided by its light without shadows: the lamp shines about 15 percent brighter at one end of a line than at the other, which alone makes an edge look up to 1 cm narrower. The check in the browser looks from 7 m away, where a pixel covers 9 mm and it takes the mean of 3 × 3 of them in steps of 7.5 mm, falloff included. It can miss an edge that is a seventh too narrow, which a test of the renderer measures instead.
 
 ## Area lights
 
