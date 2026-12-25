@@ -2790,6 +2790,7 @@ mod tests {
     use crate::materials::presets::{starter_functions, starter_materials};
     use crate::materials::{BlendMode, FnParam, MaterialInstance, WgslType};
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn a_very_expensive_material_is_named_with_its_cost() {
         let costs = |surface: &str| {
