@@ -29,6 +29,7 @@ WORKSPACE_MANIFESTS = {
     "desktop": "crates/desktop/Cargo.toml",
     "pe-macros": "crates/pe-macros/Cargo.toml",
     "unwrap": "crates/unwrap/Cargo.toml",
+    "card-turn": "crates/card-turn/Cargo.toml",
     "pe-modeler": "plugins/modeler/Cargo.toml",
     "pe-fluid-studio": "plugins/fluid-studio/Cargo.toml",
     "pe-ocean": "plugins/ocean/Cargo.toml",
