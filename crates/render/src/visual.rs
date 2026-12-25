@@ -815,10 +815,10 @@ impl Part {
         beat.holds && self.held.is_some()
     }
     /// Forget how it was drawn while it is not. All of this holds until it shows again, once the
-    /// traced scene has heard of it.
-    fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) {
+    /// traced scene has heard of it, which is what this answers.
+    fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) -> bool {
         if *self.gone.get_or_insert(sent) < sent {
-            return;
+            return true;
         }
         self.drawn = false;
         self.held = None;
@@ -837,6 +837,7 @@ impl Part {
                 updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
             }
         }
+        false
     }
 }
 /// What the last picture showed of a part, for the motion in the next one.
@@ -939,6 +940,10 @@ struct Root {
     beat: beat::Beat,
     /// Whether nothing of it shows, and so none of its decals.
     hidden: bool,
+    /// Whether all of its parts are withdrawn and the traced scene has heard of it.
+    gone: bool,
+    /// Whether it has a skeleton that `ready::Ready` poses.
+    rigged: bool,
     /// Whether a part shows the pieces of a broken model, and whether it is
     /// broken now.
     breaks: bool,
@@ -965,6 +970,8 @@ impl Root {
             dress: None,
             beat: Default::default(),
             hidden: false,
+            gone: false,
+            rigged: false,
             breaks: false,
             broken: false,
             last_parent: fallback,
@@ -2014,7 +2021,7 @@ impl Planner {
         let descriptor_limit = morphs.capacity;
         pres_sim.reserve_banks(&mut morphs.capacity, morph_room)?;
         let mut ready = ready::Ready::default();
-        ready.find(&roots, catalog);
+        ready.find(&mut roots, catalog);
         Ok(Self {
             jobs,
             custom_cuts: vec![],
@@ -2326,7 +2333,7 @@ impl Planner {
                 continue;
             }
             root.last_parent = stand.parent;
-            root.hidden = false;
+            (root.hidden, root.gone) = (false, false);
             let ready::Stand { state, parent, driven } = stand;
             let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
@@ -2788,7 +2795,7 @@ impl Planner {
                             leaf(solid, volume.filled(None, volume.rest, matrix, coverage), stand.as_ref().map(|s| (volume.rest, s)), None, false)
                         };
                         if !sheer {
-                            leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
+                            leaves = Some(rest::Leaves::new(whole, split, if divides { proxies } else { usize::MAX }));
                         }
                         if saves && piece.skin.is_some() && let Some(kept) = &mut part.held {
                             kept.rows[i].leaves = leaves.take();
@@ -3073,8 +3080,8 @@ impl Planner {
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
                     if let Some(leaves) = held {
-                        let of = leaves.of(leaves.splits(out.proxies.len(), split_limit));
-                        out.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
+                        let of = leaves.boxes(leaves.splits(out.proxies.len(), split_limit));
+                        out.proxies.extend(of.iter().map(|&proxy| moved.map_or(proxy, |m| m.leaf(proxy))));
                     } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
                         out.stand(leaves, row, split_limit);
                     }
@@ -3146,6 +3153,7 @@ impl Planner {
     /// After a step between two pictures, once cloth has met the limbs in their new pose.
     fn restore_shown(&mut self) {
         for (root, parts) in std::mem::take(&mut self.shown) {
+            self.roots[root].gone = false;
             for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
                 shown.restore(part);
             }

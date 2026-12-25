@@ -299,17 +299,20 @@ impl Places<'_> {
                 *to = (row - a.proxies + at.proxies, plane);
             }
         } else {
-            let (mut proxies, mut planes) = (self.proxies.iter_mut().zip(at.proxies..), self.planes.iter_mut());
+            let (mut proxies, mut planes) = (0, 0);
             for room in &rooms[a.rooms..b.rooms] {
                 let [root, part, row] = room.of.map(|v| v as usize);
                 let row = roots[root].parts[part].rest.as_ref().map(|r| &r.rows[row]);
-                for (proxy, plane) in row.and_then(|r| Some((r, r.leaves.as_ref()?))).iter().flat_map(|(r, l)| l.stand(Some(r), room.splits)) {
-                    let Some((to, place)) = proxies.next() else { break };
-                    *to = proxy;
-                    if let Some(plane) = plane {
-                        planes.next().into_iter().for_each(|to| *to = (place, plane));
-                    }
+                let Some((row, leaves)) = row.and_then(|r| Some((r, r.leaves.as_ref()?))) else { continue };
+                let (first, boxes) = (at.proxies + proxies, leaves.boxes(room.splits));
+                for (to, &proxy) in self.proxies[proxies..].iter_mut().zip(boxes) {
+                    *to = if room.splits { proxy } else { row.whole(proxy) };
                 }
+                let own = leaves.planes(room.splits);
+                for (to, &(i, plane)) in self.planes[planes..].iter_mut().zip(own) {
+                    *to = (first + i, plane);
+                }
+                (proxies, planes) = (proxies + boxes.len(), planes + own.len());
             }
         }
     }
@@ -591,11 +594,13 @@ impl Lists {
     /// The boxes that stand for a piece in the bounce light: several while there
     /// is room for them, or else one.
     pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
-        let split = leaves.splits(self.proxies.len(), limit);
-        for (proxy, plane) in leaves.stand(row, split) {
-            self.planes.extend(plane.map(|p| (self.proxies.len(), p)));
-            self.proxies.push(proxy);
+        let at = self.proxies.len();
+        let split = leaves.splits(at, limit);
+        self.proxies.extend_from_slice(leaves.boxes(split));
+        if let Some(row) = row.filter(|_| !split) {
+            self.proxies[at..].iter_mut().for_each(|p| *p = row.whole(*p));
         }
+        self.planes.extend(leaves.planes(split).iter().map(|&(i, plane)| (at + i, plane)));
     }
     /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
     /// `bounds` and `seen` hold it without and with the plants pressed down, and `current` has
@@ -1347,7 +1352,7 @@ impl Before {
 impl Root {
     /// Whether it has a skeleton that `ready::Ready` poses. The pieces of a broken model have
     /// one as well, but the simulation places them.
-    pub(super) fn rigged(&self, catalog: &Catalog) -> bool {
+    pub(super) fn has_rig(&self, catalog: &Catalog) -> bool {
         self.parts.iter().any(|p| p.form != Some(Form::Broken) && !catalog.models[p.slot].rig.is_empty())
     }
 }
@@ -1371,7 +1376,7 @@ impl Group {
     ) {
         let (mut before, mut nows) = (vec![], vec![]);
         for (root, index) in roots.iter_mut().zip(first..) {
-            if root.rigged(env.catalog) {
+            if root.rigged {
                 self.leave(index, None);
                 continue;
             }
@@ -1437,7 +1442,7 @@ impl Group {
                 continue;
             }
             root.last_parent = *parent;
-            root.hidden = false;
+            (root.hidden, root.gone) = (false, false);
             (root.beat.load, root.beat.px) = (0, 0.);
             let submitted = self.lists.stats.submitted;
             for (part_index, world, now) in &nows {
@@ -1476,8 +1481,11 @@ impl Root {
         self.hidden = true;
         self.look = None;
         out.stats.hidden += 1;
+        if self.gone {
+            return;
+        }
         let controlled = self.controller.is_some();
-        self.parts.iter_mut().for_each(|p| p.withdraw(controlled, sent, &mut out.traced));
+        self.gone = self.parts.iter_mut().fold(true, |gone, p| p.withdraw(controlled, sent, &mut out.traced) && gone);
     }
 }
 impl Part {

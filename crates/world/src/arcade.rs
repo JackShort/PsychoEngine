@@ -147,10 +147,20 @@ pub struct Shown<'a>{
 impl Shown<'_>{
  pub fn get(&self,id:&str)->Option<Presentation>{
     use std::sync::atomic::Ordering::Relaxed;
-    let guess=self.next.load(Relaxed);
-    let at=if self.rows.get(guess).is_some_and(|r|r.0==id){guess}else{self.rows.binary_search_by(|r|r.0.cmp(id)).ok()?};
+    // Only a few others lie between two that somebody asks for one after the other.
+    let from=self.next.load(Relaxed);
+    let near=self.rows.iter().skip(from).take(8).position(|r|r.0>=id).filter(|&i|i>0||self.rows[from].0==id);
+    let at=match near{
+        Some(i) if self.rows[from+i].0==id=>from+i,
+        _=>self.rows.binary_search_by(|r|r.0.cmp(id)).ok()?,
+    };
     self.next.store(at+1,Relaxed);
     let (id,current,previous)=self.rows[at];
+    // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
+    if !current.visible{
+        let (translation,rotation,scale)=(current.translation,current.rotation,current.scale);
+        return Some(Presentation{translation,rotation,scale,visible:false,..Default::default()})
+    }
     Some(self.frame?.shown(id,current,previous,self.alpha))
  }
 }
@@ -388,7 +398,7 @@ impl EmitterSpec{
                 .collect();
             chain.into_iter().rev().reduce(|a, b| a * b).unwrap()
         }
-        entities.iter().filter_map(|e|{
+        let mut list:Vec<Self>=entities.iter().filter_map(|e|{
             let emitter=e.components.emitter.as_ref()?;
             let config=emitter.simulation.as_ref()?;
             let world_m=world_mat(terrain, cast, e);
@@ -423,7 +433,10 @@ impl EmitterSpec{
                 base_linear_color:hex_to_linear(&emitter.color),
                 config:config.clone(),
             })
-        }).collect()
+        }).collect();
+        // In the order of their actors, so that a tick can walk along the tables of those.
+        list.sort_by(|a,b|(&a.mount_actor,&a.id).cmp(&(&b.mount_actor,&b.id)));
+        list
     }
 }
 
@@ -1179,22 +1192,29 @@ impl Arcade{
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
         use crate::particles::Scale;
+        let mut poses=crate::shared::Along::new(&self.poses);
+        let mut before=self.previous.along();
+        let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
+        // Several can stand on the same actor, one after the other.
+        let mut last:(Option<&str>,_)=(None,(None,None,false));
         for spec in &stage.emitters{
             let local=spec.config.space==crate::particles::Space::Local;
-            let member=spec.mount_actor.as_ref().is_none_or(|id|{
-                self.sdk.as_ref().is_none_or(|s|s.members.contains_key(id))&&self.poses.contains_key(id)
-            });
+            if let Some(id)=spec.mount_actor.as_deref().filter(|id|last.0!=Some(id)){
+                last=(Some(id),(poses.get(id),before(id),members.as_mut().is_none_or(|m|m.get(id).is_some())));
+            }
+            let (pose,prev,listed)=if spec.mount_actor.is_some(){last.1}else{(None,None,true)};
+            let member=spec.mount_actor.is_none()||listed&&pose.is_some();
             if local{
-                let pose=spec.mount_actor.as_ref().filter(|_|spec.direct).and_then(|id|self.poses.get(id));
+                let pose=pose.filter(|_|spec.direct);
                 let (rate,scale)=pose.and_then(|p|p.emitter.as_ref())
                     .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
                 self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config);
                 continue
             }
             let (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
-                if member && let Some(pose)=self.poses.get(actor_id){
+                if member && let Some(pose)=pose{
                     let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
-                    let prev=self.previous.get(actor_id).unwrap_or(pose);
+                    let prev=prev.unwrap_or(pose);
                     let (pos,rot,prev_pos,prev_rot)=if spec.direct{
                         (pose.translation,pose.rotation,prev.translation,prev.rotation)
                     }else{
@@ -2292,6 +2312,7 @@ mod tests{
         p.translation[2]=i as f32;
         p.materials=BTreeMap::from([("*".to_string(),crate::MaterialOverride{opacity:Some(i as f32*0.1),..Default::default()})]).into();
         game.poses.insert(format!("n{i}"),p.clone());
+        if i==6{game.poses.get_mut("n6").unwrap().visible=false}
         // One of them is new in this tick.
         if i!=4{p.translation[2]+=1.;game.previous.insert(format!("n{i}"),p);}
     }
@@ -2299,7 +2320,13 @@ mod tests{
     for alpha in [0.,0.3,1.]{
         let shown=run.state.shown(alpha);
         for id in names.iter().chain(names.iter().rev()).chain(["n3","n3","n7","","n0"].iter()){
-            assert_eq!(shown.get(id),run.state.presentation(id,alpha),"{id} at {alpha}");
+            let (seen,found)=(shown.get(id),run.state.presentation(id,alpha));
+            if *id=="n6"{
+                let seen=seen.unwrap();
+                assert!(!seen.visible&&!found.unwrap().visible&&seen.translation[2]==6.);
+                continue
+            }
+            assert_eq!(seen,found,"{id} at {alpha}");
         }
     }
     run.state.play=None;

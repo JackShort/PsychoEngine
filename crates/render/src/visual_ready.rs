@@ -152,9 +152,12 @@ pub(super) struct Ready {
 }
 impl Ready {
     /// Find the actors with a skeleton again, after the list has changed.
-    pub fn find(&mut self, roots: &[Root], catalog: &Catalog) {
+    pub fn find(&mut self, roots: &mut [Root], catalog: &Catalog) {
         self.rigged.clear();
-        self.rigged.extend(roots.iter().enumerate().filter(|(_, r)| r.rigged(catalog)).map(|(i, _)| i));
+        for (i, root) in roots.iter_mut().enumerate() {
+            root.rigged = root.has_rig(catalog);
+            self.rigged.extend(root.rigged.then_some(i));
+        }
     }
     fn least(&self) -> usize {
         #[cfg(test)]
