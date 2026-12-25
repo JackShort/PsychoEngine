@@ -23,9 +23,7 @@ fn part(g: Grid, c: vec3i) -> Part {
     for (var j = 0u; j < 6u; j++) {
         let axis = j >> 1u;
         let up = (j & 1u) == 1u;
-        var e = vec3i(0);
-        e[axis] = select(-1, 1, up);
-        let n = c + e;
+        let n = c + select(vec3i(0), vec3i(select(-1, 1, up)), vec3u(0u, 1u, 2u) == vec3u(axis));
         var a = 0.0;
         var q = 0.0;
         var fluid = false;
@@ -35,7 +33,7 @@ fn part(g: Grid, c: vec3i) -> Part {
             a = w[axis] * select(wide(own, axis), wide(m, axis), up);
             fluid = ((m >> 24u) & 3u) == 1u;
             if (fluid) { q = press[k]; }
-            if (fluid && !up && (k >> 9u) != (i >> 9u)) { out.links[axis + 1u] = a; }
+            if (fluid && !up && (k >> 9u) != (i >> 9u)) { out.links = select(out.links, vec4f(a), vec4u(0u, 1u, 2u, 3u) == vec4u(axis + 1u)); }
         } else {
             a = w[axis] * select(wide(own, axis), select(0.0, 1.0, ((g.open >> j) & 1u) != 0u), up);
         }

@@ -173,7 +173,7 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
               var k=0u;
               if d.y<d.x{k=1u;}
               if d.z<d[k]{k=2u;}
-              way[k]=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+              way=select(way,vec3f(select(-1.,1.,d0[k]>d1[k])*(d[k]+.041)),vec3u(0u,1u,2u)==vec3u(k));
           }
           q+=way;
           // The nearest face of what stands on the ground can be its bottom.

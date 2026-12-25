@@ -16,7 +16,7 @@ fn weight(f:vec3f,k:i32)->f32{
 fn offset(k:i32)->vec3i{return vec3i(k&1,(k>>1u)&1,k>>2u);}
 fn speed_of(i:u32,a:u32)->f32{return select(flow[i][a],step.wind[a],i<512u);}
 fn along(b:u32,p:vec3f,a:u32)->f32{
- var q=p-.5;q[a]+=.5;
+ let q=p-select(vec3f(.5),vec3f(0.),vec3u(0u,1u,2u)==vec3u(a));
  let c=corner(q);var sum=0.;
  for(var k=0;k<8;k++){sum+=weight(c.f,k)*speed_of(cell(b,c.base+offset(k)),a);}
  return sum;
@@ -68,7 +68,7 @@ fn own_speed(b:u32,c:vec3i)->vec3f{
  to[i]=clamp(there[i]+.5*(from_[i]-again),came.low,came.high);
 }
 fn flow_at(b:u32,p:vec3f,a:u32,back:bool)->vec3f{
- var q=p-.5;q[a]+=.5;
+ let q=p-select(vec3f(.5),vec3f(0.),vec3u(0u,1u,2u)==vec3u(a));
  let c=corner(q);var sum=0.;var low=1e30;var high=-1e30;
  for(var k=0;k<8;k++){
   let i=cell(b,c.base+offset(k));
