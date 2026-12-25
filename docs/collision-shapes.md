@@ -43,7 +43,7 @@ A character controller body cannot be a mesh. `moveAndSlide` asks for a primitiv
 
 A mesh can use the full range of its 16-bit indices: 3–65,536 vertices and 1–131,072 triangles. The same limits apply to collision meshes from `geometry.generate` and to exact fits with `settings.kind:"mesh"` in `geometry.collision` and `geometry.fit`.
 
-Each mesh keeps a tree of triangle boxes in its local frame. Each leaf holds up to eight triangles. The tree is built once per shape, shared by cloned snapshots and rebuilt on restore. Its build splits at the median along the widest axis and breaks ties by triangle index, so it is the same on every platform. The largest accepted mesh gives a tree 15 levels deep.
+Each mesh keeps a tree of triangle boxes in its local frame. Each leaf holds up to eight triangles. The tree is built once per mesh and shared by every body that has it, also in snapshots. A run that starts over or restores a save uses the trees that are still there and builds the others. Its build splits at the median along the widest axis and breaks ties by triangle index, so it is the same on every platform. The largest accepted mesh gives a tree 15 levels deep.
 
 The tree keeps the work per contact and query bounded by what is near the moving shape, not by the mesh size:
 

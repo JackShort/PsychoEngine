@@ -25,6 +25,7 @@ mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
 use mesh::SharedBody;
+pub(crate) use mesh::Ready;
 pub(crate) use mesh::text;
 mod motion;
 mod notes;

@@ -200,7 +200,8 @@ impl Run{
             }
         }
         let effective=Arc::new(effective);
-        let (fresh_initial,next_nav)=crate::levels::start_with_plugins(&effective,self.initial.seed,self.initial.player,None,self.native_plugins.clone())?;
+        let opening=crate::levels::Opening::new(&effective,None,self.native_plugins.clone())?;
+        let (fresh_initial,next_nav)=(opening.state(self.initial.seed,self.initial.player)?,opening.nav);
         let mut candidate=self.state.clone();
         if let (Some(cur_play),Some(fresh_play))=(candidate.play.as_mut(),fresh_initial.play.as_ref()){
             if effective.game.environment!=self.template.game.environment{

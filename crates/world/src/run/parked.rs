@@ -82,6 +82,7 @@ impl Parked {
     fn blank(&self) -> Result<Run> {
         Ok(Run {
             loading: None,
+            opening: None,
             edits: vec![],
             transitions: vec![],
             applied: 0,

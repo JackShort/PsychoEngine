@@ -174,9 +174,14 @@ impl Run {
         }
     }
 
+    /// Go on in another place. The one where the run began is let go.
+    fn go(&mut self, nav: Navigation) {
+        self.nav = nav;
+        self.opening = None;
+    }
     pub(super) fn sync_level(&mut self) -> Result<()> {
         if let Some(nav) = matching_navigation(&self.template, &self.state, &self.nav)? {
-            self.nav = nav;
+            self.go(nav);
         }
         self.prefetch_level();
         Ok(())
@@ -228,7 +233,7 @@ impl Run {
                 let step = staged.step_staged(commands, &self.nav, &mut self.rules, &mut self.temp)?;
                 if let Some(nav) = matching_navigation(&self.template, &staged, &self.nav)? {
                     staged.refresh_plugins(&nav)?;
-                    self.nav = nav;
+                    self.go(nav);
                 }
                 self.state = staged;
                 return Ok(step);
@@ -307,7 +312,7 @@ impl Run {
         entry.receipts = step.receipts;
         entry.progress = step.progress;
         if let Some(nav) = navigation {
-            self.nav = nav
+            self.go(nav)
         }
         self.state = staged;
         Ok(entry)

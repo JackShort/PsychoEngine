@@ -406,17 +406,31 @@ fn scoped_in(
     Arc::make_mut(stage).level = Some(layout.context(p, config, id)?);
     Ok((active, nav))
 }
-pub(crate) fn start_with_plugins(
-    p: &Arc<Project>,
-    seed: u32,
-    seat: u8,
-    source: Option<Arc<stream::World>>,
-    plugins: Arc<crate::plugin::PluginRegistry>,
-) -> Result<(State, Navigation)> {
-    if stream::enabled(p) {
-        let c = config(p).unwrap();
-        // Only the catalog and its derived data can survive a restart. Re-open the
-        // original cells even if the current stage has the same level name.
+/// A project's first level as it is before anything has happened in it. A run
+/// can start in it again and again.
+pub(crate) struct Opening {
+    pub project: Arc<Project>,
+    /// The part of the project that is loaded, if it has levels.
+    active: Option<Project>,
+    pub nav: Navigation,
+    live: Option<stream::Live>,
+}
+impl Opening {
+    pub fn new(
+        p: &Arc<Project>,
+        source: Option<Arc<stream::World>>,
+        plugins: Arc<crate::plugin::PluginRegistry>,
+    ) -> Result<Self> {
+        let project = p.clone();
+        let Some(c) = config(p) else {
+            return Ok(Self { nav: Navigation::cook_with_plugins(p, plugins), project, active: None, live: None });
+        };
+        if !stream::enabled(p) {
+            let (active, nav) = scoped_with_plugins(p, &c.initial, plugins)?;
+            return Ok(Self { project, active: Some(active), nav, live: None });
+        }
+        // Only the catalog and its derived data can survive a change of cells. Open
+        // the original ones even if the current stage has the same level name.
         let world = match source {
             Some(w) if Arc::ptr_eq(&w.project, p) => w,
             _ => Arc::new(stream::World::new(p.clone())?),
@@ -425,19 +439,15 @@ pub(crate) fn start_with_plugins(
         if let Some(stage) = nav.stage.as_mut() {
             Arc::make_mut(stage).native_plugins = plugins;
         }
-        let mut state = State::start(&active, &nav, seed, seat)?;
-        let level = state.play.as_mut().and_then(|g| g.level.as_mut()).ok_or("missing streamed level")?;
-        level.stream = Some(live);
-        return Ok((state, nav));
+        Ok(Self { project, active: Some(active), nav, live: Some(live) })
     }
-    if let Some(c) = config(p) {
-        let (active, nav) = scoped_with_plugins(p, &c.initial, plugins)?;
-        let state = State::start(&active, &nav, seed, seat)?;
-        Ok((state, nav))
-    } else {
-        let nav = Navigation::cook_with_plugins(p, plugins);
-        let state = State::start(p, &nav, seed, seat)?;
-        Ok((state, nav))
+    pub fn state(&self, seed: u32, seat: u8) -> Result<State> {
+        let mut state = State::start(self.active.as_ref().unwrap_or(&self.project), &self.nav, seed, seat)?;
+        if let Some(live) = &self.live {
+            let level = state.play.as_mut().and_then(|g| g.level.as_mut()).ok_or("missing streamed level")?;
+            level.stream = Some(live.clone());
+        }
+        Ok(state)
     }
 }
 /// Construct the active level with a blank runtime. All activation and transfer

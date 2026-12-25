@@ -934,6 +934,9 @@ impl Arcade{
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);
+        // Building the trees of large meshes takes longest, and none needs another.
+        let meshes:Vec<_>=p.scene.entities.iter().filter_map(|e|e.components.body.as_ref()).filter(|b|matches!(b.shape,Shape::Mesh{..})).collect();
+        let _ready=crate::parallel::par_map_indexed(&meshes,2,|_,b|crate::physics::Ready::of(b));
         let mut poses=BTreeMap::new();
         let mut locals=BTreeMap::new();
         for e in &p.scene.entities{

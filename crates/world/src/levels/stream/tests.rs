@@ -426,6 +426,9 @@ fn delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged() {
     assert_eq!(serde_json::to_value(&d.events).unwrap(), serde_json::to_value(&fresh.events).unwrap());
     d.restore(&rec).unwrap();
     assert_eq!(d.state.digest(), *base.last().unwrap());
+    // And so does one that has gone far.
+    a.reset(17, 0).unwrap();
+    assert_eq!(a.state.digest(), fresh.state.digest());
 }
 
 #[test]

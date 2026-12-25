@@ -60,6 +60,8 @@ pub struct Run{
  parted:BTreeMap<String,reload::Parted>,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub nav:Navigation,pub simulation:String,
+ /// Until the run leaves the place where it began, so that it can start there again at once.
+ opening:Option<std::sync::Arc<crate::levels::Opening>>,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:Tape,
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
@@ -129,10 +131,11 @@ impl Run{
          w.install_navigation(&simulation,tiles);
          Some(std::sync::Arc::new(w))
      }else{None};
-     let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
+     let opening=crate::levels::Opening::new(&template,source,native_plugins.clone())?;
+     let (state,nav)=(opening.state(seed,seat)?,opening.nav.clone());
      let id=fingerprint(&(simulation,digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,opening:Some(std::sync::Arc::new(opening)),simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -143,7 +146,12 @@ impl Run{
     self.rewind_rules(None)?;
     self.loading=None;
     if crate::levels::config(&self.template).is_some(){
-        (self.initial,self.nav)=crate::levels::start_with_plugins(&self.template,seed,seat,self.stream_world(),self.native_plugins.clone())?;
+        let opening=match self.opening.take().filter(|o|std::sync::Arc::ptr_eq(&o.project,&self.template)){
+            Some(opening)=>opening,
+            None=>std::sync::Arc::new(crate::levels::Opening::new(&self.template,self.stream_world(),self.native_plugins.clone())?),
+        };
+        (self.initial,self.nav)=(opening.state(seed,seat)?,opening.nav.clone());
+        self.opening=Some(opening);
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
     self.state=self.initial.clone();
     self.exchange=Default::default();
@@ -466,7 +474,7 @@ impl Run{
     self.cache.iter().rev().map(|s|s.state.tick).find(|at|*at<=tick).unwrap_or(0)
  }
  fn fork_empty(&self)->Result<Self>{
-    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+    Ok(Run{loading:None,opening:self.opening.clone(),edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
         rules:Rules::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{

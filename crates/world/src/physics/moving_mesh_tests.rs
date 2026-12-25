@@ -252,6 +252,15 @@ fn depth(a: Collider, b: Collider) -> Option<f64> {
 #[test]
 fn casts_against_a_translating_mesh_take_the_relative_motion() {
     let target = mesh::SharedBody::new(kinematic(grid())).unwrap();
+    // Bodies with the same mesh share its tree, and others do not.
+    let again = mesh::SharedBody::new(Body { friction: 0.3, ..kinematic(grid()) }).unwrap();
+    assert!(std::ptr::eq(target.tree().unwrap(), again.tree().unwrap()));
+    let mut other = grid();
+    if let Shape::Mesh { vertices, .. } = &mut other {
+        vertices[0][1] += 0.001;
+    }
+    let other = mesh::SharedBody::new(kinematic(other)).unwrap();
+    assert!(!std::ptr::eq(target.tree().unwrap(), other.tree().unwrap()));
     let shapes = shapes();
     let hulls = shapes.iter().map(|s| convex::prepare(s).unwrap()).collect::<Vec<_>>();
     let mut seed = 91u32;
