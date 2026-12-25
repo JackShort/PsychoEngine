@@ -1,19 +1,23 @@
-#![cfg(windows)]
 #![deny(clippy::all)]
-//! The process that stays between single commands, as a user of Windows meets it.
+//! The process that stays between single commands, as a user meets it. On Windows it listens on
+//! a named pipe and runs from a copy of the engine, elsewhere on a socket with a lock beside it.
 //! `tests/e2e/sdk.py` compares its answers with those of commands that run by themselves.
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::windows::io::AsRawHandle,
     path::PathBuf,
     process::{Command, Stdio},
-    ptr, thread,
+    thread,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{cell::RefCell, collections::BTreeSet, os::unix::net::UnixStream};
+#[cfg(windows)]
+use std::{os::windows::io::AsRawHandle, ptr};
+#[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE_FLAG_INHERIT, SetHandleInformation},
+    Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE_FLAG_INHERIT, SetHandleInformation},
     System::{
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW},
         Pipes::GetNamedPipeServerProcessId,
@@ -26,15 +30,24 @@ struct Place {
     root: PathBuf,
     engine: PathBuf,
     session: Option<String>,
+    /// Every socket that was seen. Those of processes that were cut off stay behind.
+    #[cfg(unix)]
+    sockets: RefCell<BTreeSet<PathBuf>>,
 }
 impl Place {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!("pe-resident-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let engine = root.join("engine.exe");
+        let engine = root.join(format!("engine{}", std::env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_engine"), &engine).unwrap();
-        let mut place = Self { root, engine, session: None };
+        let mut place = Self {
+            root,
+            engine,
+            session: None,
+            #[cfg(unix)]
+            sockets: Default::default(),
+        };
         let project = place.root.join("game");
         place.call("project.create", json!({"path":project,"template":"blank","requestKey":"new"}));
         let opened = place.call("session.open", json!({"project":project,"requestKey":"open"}));
@@ -68,6 +81,7 @@ impl Place {
         self.call("run.step", json!({"run":run,"expectedTick":from,"ticks":ticks,"requestKey":format!("{from}+{ticks}")}))
     }
     /// The pipes that processes of this place could listen on. Each has a folder with its copy.
+    #[cfg(windows)]
     fn pipes(&self) -> Vec<PathBuf> {
         let copies = fs::read_dir(self.root.join("local/PsychoEngine/resident")).into_iter().flatten().flatten();
         copies.map(|e| PathBuf::from(r"\\.\pipe\").join(e.file_name())).collect()
@@ -84,6 +98,51 @@ impl Place {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    /// The processes of this place, by their number, and the sockets they listen on. The engine
+    /// is a copy of our own, so its path tells them from those of a user.
+    #[cfg(unix)]
+    fn processes(&self) -> BTreeSet<(u32, PathBuf)> {
+        let list = Command::new("ps").args(["-axww", "-o", "pid=", "-o", "command="]).output().unwrap();
+        assert!(list.status.success(), "{list:?}");
+        let text = String::from_utf8_lossy(&list.stdout);
+        let found: BTreeSet<(u32, PathBuf)> = text.lines().filter_map(|row| {
+            let (id, command) = row.trim_start().split_once(' ')?;
+            let (engine, socket) = command.split_once(" __resident ")?;
+            engine.contains(self.root.file_name()?.to_str()?).then_some((id.parse().ok()?, socket.trim_end().into()))
+        }).collect();
+        self.sockets.borrow_mut().extend(found.iter().map(|(_, socket)| socket.clone()));
+        found
+    }
+    #[cfg(unix)]
+    fn found(&self) -> Option<u32> {
+        // One that finds another there ends by itself, so ask the lock who stays.
+        let found: BTreeSet<_> = self.processes().into_iter().filter(|(id, socket)| {
+            let holder = fs::read_to_string(socket.with_extension("lock")).unwrap_or_default();
+            holder.trim() == id.to_string() && UnixStream::connect(socket).is_ok()
+        }).collect();
+        assert!(found.len() < 2, "{found:?}");
+        found.first().map(|(id, _)| *id)
+    }
+    #[cfg(unix)]
+    fn open(&self) -> UnixStream {
+        let id = self.resident();
+        let socket = self.processes().into_iter().find(|(i, _)| *i == id).unwrap().1;
+        UnixStream::connect(socket).unwrap()
+    }
+    #[cfg(windows)]
+    fn open(&self) -> fs::File {
+        // Asking who stays takes the pipe for a moment. The engine's own client waits for it too.
+        let start = Instant::now();
+        loop {
+            match fs::File::options().read(true).write(true).open(&self.pipes()[0]) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && start.elapsed() < Duration::from_secs(20) => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                pipe => return pipe.unwrap(),
+            }
+        }
+    }
+    #[cfg(windows)]
     fn found(&self) -> Option<u32> {
         let found: Vec<_> = self.pipes().iter().filter_map(|at| {
             let pipe = fs::File::options().read(true).write(true).open(at).ok()?;
@@ -97,6 +156,18 @@ impl Place {
         assert!(stop(self.resident()));
     }
 }
+/// End a process at once, as a computer that goes down does, and wait until it is gone.
+#[cfg(unix)]
+fn stop(id: u32) -> bool {
+    let is = |args: &[&str]| Command::new(args[0]).args(&args[1..]).arg(id.to_string()).output().unwrap().status.success();
+    let ended = is(&["kill", "-9"]);
+    let start = Instant::now();
+    while is(&["ps", "-p"]) && start.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    ended
+}
+#[cfg(windows)]
 fn stop(id: u32) -> bool {
     unsafe {
         let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id);
@@ -108,6 +179,21 @@ fn stop(id: u32) -> bool {
         CloseHandle(process) != 0
     }
 }
+#[cfg(unix)]
+impl Drop for Place {
+    fn drop(&mut self) {
+        // The folder of the sockets belongs to all engines of the user, so ours go one by one.
+        for (id, _) in self.processes() {
+            stop(id);
+        }
+        for socket in self.sockets.take() {
+            let _ = fs::remove_file(socket.with_extension("lock"));
+            let _ = fs::remove_file(socket);
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+#[cfg(windows)]
 impl Drop for Place {
     fn drop(&mut self) {
         // One that starts late can take the pipe after another has ended. Windows keeps the folder
@@ -122,12 +208,21 @@ impl Drop for Place {
         }
     }
 }
+fn wait_until(or: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{or}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 #[test]
 fn a_process_stays_and_holds_nothing_of_its_caller() {
     let place = Place::new("stays");
-    // A shell can leave handles open for every program that it starts.
+    // Every call here reads the output until all who hold it have closed it. On Windows a shell
+    // can also leave handles open for every program that it starts.
     let (mut read, write) = io::pipe().unwrap();
+    #[cfg(windows)]
     assert_ne!(unsafe { SetHandleInformation(write.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }, 0);
     let run = place.call("run.start", json!({"seat":0,"requestKey":"run"}))["run"].clone();
     drop(write);
@@ -142,10 +237,10 @@ fn a_process_stays_and_holds_nothing_of_its_caller() {
     let ask = |more: Value| {
         let mut request = json!({"api":world::ENGINE_API,"id":1,"op":"run.inspect","args":{"session":place.session,"run":run},"actor":"local"});
         request.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        let mut pipe = fs::File::options().read(true).write(true).open(&place.pipes()[0]).unwrap();
-        writeln!(pipe, "{request}").unwrap();
+        let mut stream = place.open();
+        writeln!(stream, "{request}").unwrap();
         let mut answer = String::new();
-        BufReader::new(pipe).read_line(&mut answer).unwrap();
+        BufReader::new(stream).read_line(&mut answer).unwrap();
         serde_json::from_str::<Value>(&answer).unwrap()
     };
     let full = ask(json!({"grants":["read","execute"],"state":place.root.join("state")}));
@@ -164,11 +259,8 @@ fn a_process_stays_and_holds_nothing_of_its_caller() {
     place.end();
     assert_eq!(place.step(&run, 5, 5)["tick"], 10);
     assert_ne!(place.resident(), first);
-    let start = Instant::now();
-    while place.pipes().len() > 1 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the copy of the engine before stayed");
-        thread::sleep(Duration::from_millis(20));
-    }
+    #[cfg(windows)]
+    wait_until("the copy of the engine before stayed", || place.pipes().len() == 1);
 }
 
 #[test]
@@ -194,8 +286,34 @@ fn commands_at_the_same_moment_do_not_disturb_each_other() {
     assert!(refused[0]["code"] == "tick_conflict" || refused[0]["code"] == "run_conflict", "{both:?}");
     assert_eq!(place.step(&run["run"], 30, 5)["tick"], 35);
     assert_eq!(place.resident(), first);
+    #[cfg(unix)]
+    wait_until("a second process stayed", || place.processes().len() == 1);
 }
 
+/// A socket stays behind when its process is cut off, and nobody else may take it for one that
+/// answers. Without its socket a process ends, because nobody finds it any more.
+#[cfg(unix)]
+#[test]
+fn a_socket_of_a_process_that_was_cut_off_is_taken_over() {
+    let place = Place::new("cut");
+    let run = place.call("run.start", json!({"seat":0,"requestKey":"run"}))["run"].clone();
+    let first = place.resident();
+    let (_, socket) = place.processes().into_iter().find(|(id, _)| *id == first).unwrap();
+    place.end();
+    assert!(socket.exists() && UnixStream::connect(&socket).is_err());
+    assert_eq!(place.step(&run, 0, 5)["tick"], 5);
+    let second = place.resident();
+    assert_ne!(second, first);
+    assert!(place.processes().contains(&(second, socket.clone())), "{:?}", place.processes());
+    assert_eq!(place.step(&run, 5, 5)["tick"], 10);
+
+    fs::remove_file(&socket).unwrap();
+    wait_until("a process without its socket stayed", || place.processes().is_empty());
+    assert_eq!(place.step(&run, 10, 5)["tick"], 15);
+    place.resident();
+}
+
+#[cfg(windows)]
 #[test]
 fn copies_that_nobody_uses_go_and_a_damaged_one_is_made_anew() {
     let place = Place::new("copies");
@@ -238,6 +356,7 @@ fn a_stopped_command_leaves_its_run_as_it_was() {
     assert_eq!(place.resident(), first);
 }
 
+#[cfg(windows)]
 #[test]
 fn a_process_ends_when_it_is_left_alone_in_the_job_of_its_caller() {
     let place = Place::new("job");
