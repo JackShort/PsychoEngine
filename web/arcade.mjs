@@ -367,10 +367,23 @@ function start(item,watch=false){
   // A save opens in slices, and the run before it is there until `restored` comes.
   if(!item)progress.start()
 }
+// The game goes on as it stood, unless the save was open before the worker heard of this.
+let left
+function turnBack(){
+  if(!operation?.item)return
+  post('leaveSave')
+  left=operation;operation=null
+  comeBack(left)
+}
+function comeBack({previous}){
+  if(previous==='paused'){phase('playing');pause()}
+  else menu()
+}
 function opened(id){
-  if(operation?.id!==id)return
-  const {item,watch}=operation
-  operation=null
+  const one=operation??left
+  if(one?.id!==id)return
+  const {item,watch}=one
+  operation=left=null
   tick=lastAuto=hud.tick
   run++
   cut=true
@@ -508,6 +521,7 @@ function back(){
     capture=null
     announce('captureHint','Change cancelled.')
   }else if(panel.open)panel.close()
+  else if(operation)turnBack()
   else if(mode==='replay')menu()
   else if(mode==='paused')$('resume').click()
   else if(mode==='playing')pause()
@@ -567,6 +581,7 @@ function bindPage(){
     else if(resumeSlot())start(resumeSlot())
   }
   $('pause').onclick=pause
+  $('turnBack').onclick=turnBack
   $('home').onclick=$('leaveReplay').onclick=menu
   $('save').onclick=()=>post('save',{id:'manual'})
   $('audio').onclick=()=>{
@@ -734,19 +749,24 @@ function receive({data:d}){
     case 'frame':receivedFrame(d);break
     case 'state':changed(d);break
     case 'progress':progress.take(d.write);break
-    case 'opening':$('load').value=d.tick/d.ticks;break
-    case 'restored':progress.start(true,operation?.item?.slot==='imported') // And on as after a reset.
+    case 'opening':
+      $('load').value=d.tick/d.ticks
+      if(operation&&$('turnBack').hidden){$('actions').hidden=$('turnBack').hidden=false;$('turnBack').focus()}
+      break
+    case 'restored':progress.start(true,(operation??left)?.item?.slot==='imported') // And on as after a reset.
     case 'reset':progress.begun();opened(d.id);break
     case 'snapshot':store(d);break
     case 'seeked':seeked(d);break
     case 'invalid':{
+      if(!operation&&left?.id===d.id)break
       progress.failed()
       const other=operation?.item&&String(d.reason).includes('other_version')
       if(other)refuse(operation.item)
       else if(operation?.item)operation.item.invalid=true
       if(other)foreignTold=true
-      if(operation?.previous==='paused'){phase('playing');pause();operation=null}
-      else menu()
+      const from=operation
+      operation=null
+      comeBack(from??{})
       notice(other?'This save is from another version of the game and does not fit this one. It stays stored.':'This recording could not be restored. '+d.reason,other?8000:4400);break
     }
     case 'statistics':metrics.graphics={frame:d.frame,internal:d.internal,bytes:d.bytes,gi:d.gi,profile:d.profile};break

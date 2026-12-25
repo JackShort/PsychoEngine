@@ -297,7 +297,7 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 | Windows | `%APPDATA%\games.psychoengine.<project-id>` |
 | Linux | `$XDG_DATA_HOME/games.psychoengine.<project-id>`, or `~/.local/share/...` |
 
-`--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so each version of the game keeps its own. **Continue** also [tries a save of another version](portable-ui.md#saves-of-another-version) and opens it if it leads to the same state. One that does not fit stays in the folder. Saves are not shared with the browser player, whose storage belongs to the browser.
+`--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so each version of the game keeps its own. **Continue** also [tries a save of another version](portable-ui.md#saves-of-another-version) and opens it if it leads to the same state. One that does not fit stays in the folder. The window [goes on meanwhile](portable-ui.md#while-a-save-opens). Saves are not shared with the browser player, whose storage belongs to the browser.
 
 The player writes a save on a thread of its own, so the game doesn't stop for the disk. `u.game.persistence`, `hasSave` and `lastSaved` change once the save is on the disk, a few frames after the command. If a slot is saved again while its last save still waits, only the newer one is written. Loading, exporting and closing wait for all of them.
 

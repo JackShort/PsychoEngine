@@ -72,7 +72,7 @@ test('a save that does not fit says so once',async()=>{
   assert.equal(w.replays[0].freed,1)
 })
 test('the page knows which save it waits for',()=>{
-  const loads=new Loading(),item={tick:900}
+  const loads=new Loading(),item={}
   assert.equal(loads.model(),null)
   assert.equal(loads.hold('save',{id:'local'}),false,'a save goes to the worker at once')
   const one=loads.begin('load','local',item)
@@ -81,9 +81,9 @@ test('the page knows which save it waits for',()=>{
   assert.deepEqual(loads.model(),{kind:'load',slot:'local',tick:300,ticks:900})
   assert.equal(loads.hold('save',{id:'local'}),true)
   // Another one takes its place, and what was meant for the first goes with it.
-  const two=loads.begin('load','camp',{tick:5})
+  const two=loads.begin('load','camp',{})
   loads.told({request:one.request,tick:600,ticks:900})
-  assert.deepEqual(loads.model(),{kind:'load',slot:'camp',tick:0,ticks:5})
+  assert.equal(loads.model(),null,'nothing is known of this one yet')
   assert.equal(loads.end(one.request),null)
   assert.deepEqual(two.after,[])
   loads.hold('seek',{tick:3})

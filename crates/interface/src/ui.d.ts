@@ -92,6 +92,9 @@ interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<strin
     /** In the menu after an error: the tick it stopped at. command("load",{slot:"recovery"}) goes on from there.
      *  With `continues` so does command("load"), because the last save is of the same run or there is none. */
     recovery?: Readonly<{ tick: number, continues: boolean }> | null,
+    /** A save or a replay that takes a moment to open, and how far it is. command("cancelLoad") turns back.
+     *  While a view does not read this, the engine shows its own panel. */
+    opening?: Readonly<{ kind: "load" | "replay", slot: string, tick: number, ticks: number }> | null,
     [field: string]: unknown }>
   state: State
   viewport: Viewport

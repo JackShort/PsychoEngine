@@ -225,7 +225,31 @@ A save that does not fit is never deleted, and the version that wrote it still o
 {!u.game.hasSave && u.game.otherSaves?.some(s => s.refused) && <text role="status">Your saved game is from another version of this game and cannot be opened here.</text>}
 ```
 
-Listing saves plays nothing, so the menu does not wait for it. The desktop player reads the files beside the running menu, so the list is empty for the first frames. Opening a save takes as long as the engine needs to simulate the run, whichever version wrote it. For ten minutes of play that was 7 to 32 seconds in three example games on a desktop PC, so expect one to three minutes for an hour. The picture stands still meanwhile.
+Listing saves plays nothing, so the menu does not wait for it. The desktop player reads the files beside the running menu, so the list is empty for the first frames. Opening a save takes as long as the engine needs to simulate the run, whichever version wrote it. For ten minutes of play that was 7 to 32 seconds in three example games on a desktop PC, so expect one to three minutes for an hour. [The game goes on drawing meanwhile](#while-a-save-opens).
+
+### While a save opens
+
+A save of the same build is there at once. Any other plays through first, on the desktop on a thread of its own and in the browser in short slices between two pictures. The game that is there stands still, and the menu keeps working. Only the finished run replaces it, so turning back costs nothing: the game goes on as it stood, the save stays as it is, and it does not count as an attempt. The same goes for closing the game.
+
+The engine shows this in a small panel with a bar and a **Cancel** button, which Escape and the controller's back button press as well. Its text follows `viewport.locale` in English, German, Spanish, French, Italian, Dutch and Portuguese, and is English otherwise. The game's style sheet does not reach it, and no handler hears of it.
+
+To show it in the style of your game, read `u.game.opening`. While a view reads that, the engine's panel stays away. It is `null`, or a record with `kind` (`load` or `replay`), `slot`, and how far it is: `tick` of `ticks`. `command("cancelLoad")` turns back.
+
+```jsx
+{u.game.opening && <dialog id="opening" onDismiss="cancelLoad">
+  <text role="status">Opening your save</text>
+  <panel role="progressbar" min={0} max={u.game.opening.ticks} value={u.game.opening.tick}/>
+  <button id="cancel" onPress="cancelLoad">Cancel</button>
+</dialog>}
+// in handle:
+if(e.action==="cancelLoad")command("cancelLoad")
+```
+
+- A second `load` of the same save changes nothing. Another `load`, `replay`, `start`, `restart` or `menu` takes its place.
+- A `save` or `seek` that comes after a `load` is meant for the run that opens. It waits for it, and is dropped when the player turns back or the save does not fit.
+- A `load` opens the newest save that the player holds. One asked for just before may not be among them yet. `u.game.lastSaved` changes once it is.
+- In a network session the host decides about the run, so `load` does nothing there but say so.
+- In the browser a single tick can't be interrupted. A cancel is heard after the slice that runs, about 25 ms, or after the tick if that takes longer. If the save is open by then, the game goes on with it.
 
 ### Window modes
 

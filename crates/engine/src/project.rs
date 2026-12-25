@@ -554,6 +554,27 @@ mod template_tests {
         Ok(())
     }
     #[test]
+    fn a_new_games_menu_shows_a_save_that_opens() -> Result<()> {
+        let p=template("blank")?;
+        for phase in ["menu","paused"]{
+            let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;
+            let mut frame=|time:f32,opening:Value|->Result<Vec<String>>{
+                let model=json!({"phase":phase,"title":"T","description":"D","settings":{"sound":true},"hasSave":true,"persistence":{"mode":"none"},"opening":opening});
+                view.update(&model,Default::default(),time,None).map_err(anyhow::Error::msg)?;
+                if time==2.{view.event(&json!({"type":"key","key":"Escape"})).map_err(anyhow::Error::msg)?;}
+                Ok(view.tree.nodes.iter().filter(|n|n.visible).map(|n|n.id.clone()).collect())
+            };
+            let has=|ids:&[String],id:&str|ids.iter().any(|i|i==id);
+            assert!(!has(&frame(0.,Value::Null)?,"opening-save"));
+            let ids=frame(1.,json!({"kind":"load","slot":"local","tick":600,"ticks":2400}))?;
+            assert!(has(&ids,"opening-save")&&has(&ids,"cancelLoad")&&!has(&ids,"engine-opening"),"{phase}: {ids:?}");
+            frame(2.,json!({"kind":"load","slot":"local","tick":1200,"ticks":2400}))?;
+            assert!(!has(&frame(3.,Value::Null)?,"opening-save"));
+            assert_eq!(view.take_commands().iter().map(|c|c["name"].clone()).collect::<Vec<_>>(),["cancelLoad"],"{phase}");
+        }
+        Ok(())
+    }
+    #[test]
     fn a_new_games_message_leaves_room_for_captions() -> Result<()> {
         let p=template("blank")?;
         let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;

@@ -5,6 +5,7 @@ mod dragging;
 mod example;
 mod groups;
 mod interaction;
+mod opening;
 mod paint;
 mod panels;
 mod reader;

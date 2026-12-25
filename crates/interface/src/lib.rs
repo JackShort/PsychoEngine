@@ -18,6 +18,7 @@ mod editing;
 #[cfg(feature = "compiler")]
 pub mod jsx;
 pub mod layout;
+mod opening;
 pub mod panel;
 pub mod pick;
 pub mod plane;
@@ -212,12 +213,17 @@ pub struct Surface {
     locale: Option<String>,
     /// How many of the last elements of `root` are overlays.
     shown_overlays: usize,
+    /// Whether the interface has the name `opening` anywhere.
+    names_opening: bool,
+    /// The engine's own panel, which is the last of them.
+    shown_opening: Option<opening::Opening>,
 }
 impl Surface {
     pub fn load(bytes: &[u8]) -> Result<Self> {
         let package = package::Package::open(bytes)?;
         let vm = world::Rules::new(&package.code)?;
         let state = package.config.initial.clone();
+        let names_opening = package.code.windows(7).any(|w| w == b"opening");
         Ok(Self {
             package,
             tree: Default::default(),
@@ -250,6 +256,8 @@ impl Surface {
             strings: Default::default(),
             locale: None,
             shown_overlays: 0,
+            names_opening,
+            shown_opening: None,
         })
     }
     pub fn revision(&self) -> u32 {
@@ -452,6 +460,7 @@ impl Surface {
                 if self.commands.len() + raised.len() <= MAX_COMMANDS {
                     self.commands.extend(raised)
                 }
+                self.hear_panel();
                 // Focus went to something out of sight. Lay it out where it
                 // scrolls to, because the next key may already press it.
                 if self.tree.get(&self.router.input.focus).is_some_and(|n| !n.visible) {
@@ -538,6 +547,7 @@ impl Surface {
             || view != &self.view
             || view != &self.tree.viewport
             || !self.reads_input_like(vm_input)
+            || self.untold(model.get("opening"), &self.last_read_keys) != self.shown_opening
         {
             return false;
         }
@@ -556,6 +566,7 @@ impl Surface {
             || view != &self.view
             || view != &self.tree.viewport
             || !self.reads_input_like(vm_input)
+            || self.untold(platform.get("opening"), &self.last_read_keys) != self.shown_opening
         {
             return false;
         }
@@ -799,6 +810,11 @@ impl Surface {
             let old = self.root.get(root.len());
             root.push(world::Piece::of(overlay).kept(old));
         }
+        let opening = self.untold(model_out.get("opening"), if shown { &reply.read[1] } else { &self.last_read_keys });
+        if let Some(panel) = opening {
+            let old = self.root.get(root.len());
+            root.push(world::Piece::of(&panel.piece(&view.locale)).kept(old));
+        }
         let state_mutated = shown && (reply.state != self.state || reply.local != self.local);
         let resolve_input = ResolveInputKey::of(&self.router.input);
         let need_resolve = self.tree.version == 0
@@ -832,7 +848,8 @@ impl Surface {
         if shown {
             (self.state, self.local, self.windows) = (reply.state, reply.local, reply.windows);
         }
-        self.shown_overlays = self.overlays.len();
+        self.shown_overlays = self.overlays.len() + usize::from(opening.is_some());
+        self.shown_opening = opening;
         self.strings = strings;
         self.locale = Some(view.locale.clone());
         self.view = view;

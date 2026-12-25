@@ -558,7 +558,8 @@ fn work_out(
     props: &Value,
     place: Place,
 ) -> Result<(Fields, Style, Paint)> {
-    let sheet = &ctx.package.sheet;
+    let plain = css::Sheet::default();
+    let sheet = if crate::opening::owns(&target.id) { &plain } else { &ctx.package.sheet };
     let mut base = sheet.resolve(target, up, &inline(props)?, view)?;
     for (k, v) in crate::choice::defaults(&target.tag) {
         base.entry((*k).into()).or_insert_with(|| (*v).into());
