@@ -314,6 +314,87 @@ fn a_library_inside_a_library_counts_for_nobody_else() {
         }
     }
 }
+/// The script engine counts the arrays, objects and functions in a VM, two million at most, and
+/// clears none away during a call. How many a call may make must not depend on what its VM holds
+/// of others.
+#[test]
+fn a_call_has_the_same_room_in_every_vm() {
+    // All numbers are thousands. A library may make 20, the libraries of a call may hold a bit more
+    // than 30, and a large VM takes 160.
+    let make = |n: usize| format!("for(let i=0;i<{};i++)n+=[[],[],[],[],[],[],[],[],[]].length;", n * 100);
+    let table = |n: usize| format!("const rows=Array.from({{length:{}}},()=>[[],[],[],[],[],[],[],[],[]]); return {{rows,n:rows.length}}", n * 100);
+    let mine = "n+=useLibrary(['one','two','three'][i%3]).n;";
+    let one = "n+=useLibrary('one').n;";
+    for (name, script, libraries, stops) in [
+        ("leftovers", format!("if((c.tick+i)%2){{{}}}else{{{}}}", make(110), make(50)), [0; 3], None),
+        ("libraries of others", mine.into(), [15; 3], None),
+        ("libraries that load beside others", format!("if(c.tick<2){{{}}}else{{{mine}}}", make(140)), [18, 15, 12], None),
+        ("a library and much else", format!("{one}if(c.tick>1){{{}}}", make(130)), [15, 0, 0], None),
+        ("too much for any call", make(170), [0; 3], Some("handler onTick: ObjectLimitExceeded")),
+        ("too much beside its library", format!("{one}if(c.tick>1){{{}}}", make(152)), [15, 0, 0], Some("handler onTick: ObjectLimitExceeded")),
+        ("too large a library after much else", format!("if(c.tick<2){{{}}}else{{{mine}}}", make(140)), [1, 21, 1], Some("library two did not load: ObjectLimitExceeded")),
+        ("too large a library", mine.into(), [1, 21, 1], Some("library two did not load: ObjectLimitExceeded")),
+        ("too large libraries", format!("{one}n+=useLibrary('two').n;"), [18, 18, 0], Some("the libraries of this call hold more than 2 MB")),
+        ("too large libraries one by one", format!("if(c.tick<3){{{mine}}}else{{{one}n+=useLibrary('two').n}}"), [18, 18, 1], Some("the libraries of this call hold more than 2 MB")),
+    ] {
+        let mut p = crowd(9, 0, &format!("return {{onTick(c){{let n=0;const i=Number(c.id.slice(5));{script}c.state.n=n}}}}"));
+        for (id, n) in ["one", "two", "three"].into_iter().zip(libraries) {
+            p.scripts.insert(id.into(), table(n));
+            sdk(&mut p).libraries.insert(id.into(), id.into());
+        }
+        let play = |threads: usize, seek: bool| {
+            with_threads(threads, || {
+                let mut r = run(&p);
+                r.rules.set_room(20_000);
+                let mut end = r.advance(3).map(|_| ());
+                if seek {
+                    r.seek(2).unwrap();
+                    end = r.seek(3).map(|_| ());
+                }
+                (end.map_err(|e| e.to_string()), r.state.digest())
+            })
+        };
+        let first = play(1, false);
+        match stops {
+            None => assert_eq!(first.0, Ok(()), "{name}"),
+            Some(e) => assert!(first.0.as_ref().is_err_and(|got| got.contains(e)), "{name}: {:?}", first.0),
+        }
+        for (threads, seek) in [(3, false), (16, false), (1, true), (16, true)] {
+            if !seek || stops.is_none() {
+                assert_eq!(play(threads, seek), first, "{name}, {threads} threads, seek: {seek}");
+            }
+        }
+    }
+}
+/// Games of real size at the limits: three libraries that fit in a VM one by one or all together,
+/// and calls that make many objects beside them.
+#[test]
+#[ignore = "a measurement"]
+fn measure_full_vms() {
+    for (name, thousands, more, ticks) in [("fit", 900, 0, 20), ("busy", 900, 1500, 20), ("apart", 1500, 0, 2)] {
+        let mut p = crowd(9, 0, &format!(
+            "return {{onTick(c){{const i=Number(c.id.slice(5));let n=useLibrary(['one','two','three'][i%3]).n;for(let i=0;i<{};i++)n+=[[],[],[],[],[],[],[],[],[]].length;c.state.n=n}}}}",
+            more * 100
+        ));
+        sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 200_000;
+        for id in ["one", "two", "three"] {
+            p.scripts.insert(id.into(), format!("const rows=Array.from({{length:{}}},()=>[[],[],[],[],[],[],[],[],[]]); return {{rows,n:rows.length}}", thousands * 100));
+            sdk(&mut p).libraries.insert(id.into(), id.into());
+        }
+        if ticks > 2 {
+            measure_tests::keep(&format!("room-{name}"), &p);
+        }
+        for threads in [1, 16] {
+            with_threads(threads, || {
+                let mut r = run(&p);
+                r.advance(ticks).unwrap();
+                let start = std::time::Instant::now();
+                r.advance(ticks).unwrap();
+                println!("ROOM {name} threads {threads}: {:.1} ms a tick, {}", start.elapsed().as_secs_f64() * 1000. / f64::from(ticks), &r.state.digest()[..12]);
+            });
+        }
+    }
+}
 /// Two libraries that need each other end with an error, and with the same one everywhere.
 #[test]
 fn libraries_that_need_each_other_say_so() {

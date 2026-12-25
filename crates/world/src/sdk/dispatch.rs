@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize,Ordering::Relaxed};
 use super::*;
+use crate::rules::Again;
 use super::frame::{Bound,Frame,Module,Row};
 use crate::Scratch;
 
@@ -325,18 +326,19 @@ impl<'a> Turn<'a>{
         lap("end");
         Ok((answer,timings))
     }
-    /// Make a call again as often as it stops for a library that this VM has not loaded. Nothing
-    /// of the attempts before counts, so the call does the same in any VM.
+    /// Make a call again as often as it stops for a library that this VM has not loaded, or for the
+    /// room that others take in it. Nothing of the attempts before counts, so the call does the
+    /// same in any VM.
     fn settle(&self,call:&Call<'_>,budget:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
         let used=scene::used()?;
         let (before,mut needed)=(seen.len(),vec![]);
         loop{
             let mut answer=self.enter(call,budget,rules,seen)?;
-            let Some(name)=rules.missing()else{return Ok(answer)};
+            let Some(again)=rules.again()else{return Ok(answer)};
             scene::rewind(&used)?;
             seen.truncate(before);
-            needed.push(name);
-            if let Err(e)=rules.load(&needed,self.loading_steps()){
+            let afresh=match again{Again::Load(name)=>{needed.push(name);false}Again::Afresh=>true};
+            if let Err(e)=rules.load(&needed,self.loading_steps(),afresh){
                 answer.0.0=Err(e);
                 return Ok(answer)
             }

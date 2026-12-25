@@ -25,8 +25,8 @@ pub struct Rules {
     /// Gone after an error.
     machine:Option<Machine>,
     crew:Arc<Crew>,
-    /// The library that the last call stopped for.
-    missing:Option<String>,
+    /// Why the last call has to be made again.
+    again:Option<Again>,
     pub invocations:u64,
     pub evaluated:u64
 }
@@ -36,6 +36,28 @@ struct Machine{
     entry:Root,
     /// How many rows it has the SDK's functions for.
     places:usize,
+    /// Whether it holds only what the next call needs.
+    fresh:bool,
+    /// Whether it may grow beyond the usual limit. One that was full has such a VM after it.
+    large:bool,
+}
+/// How many arrays, objects and functions a library may make while it loads. The libraries that a
+/// call uses may hold twice as many, and it still has room for so many of its own.
+const ROOM:usize=psychoscript::DEFAULT_MAX_OBJECTS;
+/// The script engine has a limit for the objects and strings in a VM, and clears none away while a
+/// script runs. So how many a call can make depends on what the VM still holds of others.
+fn full(d:&psychoscript::Diagnostic)->bool{
+    use psychoscript::DiagnosticKind::*;
+    matches!(d.kind,ObjectLimitExceeded|StringLimitExceeded)
+}
+/// Why a call must be made again. What a VM did before may not decide whether a call passes.
+#[doc(hidden)]
+pub enum Again{
+    /// It needs a library that this VM does not have.
+    Load(String),
+    /// Its VM was full. It has to pass in one that holds nothing else. A call that passes in any
+    /// other passes there too, so that VM alone decides.
+    Afresh,
 }
 impl Machine{
     fn start(m:&CompiledModule)->Result<Self>{
@@ -45,7 +67,19 @@ impl Machine{
             ctx.set_data(Loading::default());
             ctx.root(value).ok_or_else(||"failed to pin gameplay entry point".to_string())
         }).map_err(error)??;
-        Ok(Self{vm,entry,places:0})
+        Ok(Self{vm,entry,places:0,fresh:false,large:false})
+    }
+    fn has(&self,library:&str)->bool{self.vm.with_data(|l:&Loading|l.tried.contains(library))==Some(true)}
+    /// Load a library in an entry of its own.
+    fn load(&mut self,name:&str,l:&Limits)->std::result::Result<(),psychoscript::Diagnostic>{
+        let Self{vm,entry,..}=self;
+        vm.enter_with(l,|c|{
+            let name=c.string(name);
+            // What it throws, it throws again where the script asks for it.
+            if let Some(f)=c.get_root(*entry){let _=c.call(f,Val::undefined(),&[name,Val::bool(false)]);}
+        })?;
+        vm.with_data_mut(|l:&mut Loading|l.tried.insert(name.into()));
+        Ok(())
     }
 }
 /// What all VMs with the same script share. A script can't leave anything in one for a later call,
@@ -57,6 +91,9 @@ pub struct Crew{
     /// Modules whose calls ahead of their turn were for nothing, and for how many passes they stay
     /// in order.
     paused:Mutex<BTreeMap<String,u32>>,
+    /// Tests of the object limit set a small one, which takes them less time.
+    #[cfg(test)]
+    room:AtomicUsize,
 }
 std::thread_local!{
     /// The VMs that this thread keeps for calls ahead of their turn, and whose they are.
@@ -70,10 +107,27 @@ impl Crew{
         crews.retain(|crew|crew.strong_count()>0);
         if let Some(crew)=crews.iter().filter_map(Weak::upgrade).find(|crew|crew.digest==digest){return Ok(crew)}
         let module=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
-        let crew=Arc::new(Self{module,digest,paused:Default::default()});
+        let crew=Arc::new(Self{module,digest,paused:Default::default(),#[cfg(test)]room:AtomicUsize::new(ROOM)});
         crews.push(Arc::downgrade(&crew));
         Ok(crew)
     }
+    fn room(&self)->usize{
+        #[cfg(test)]
+        return self.room.load(Relaxed);
+        #[cfg(not(test))]
+        ROOM
+    }
+    /// The limits of an entry. In a large VM there is room for what the libraries may hold, for what
+    /// one more or a call makes, and for some objects of the engine's own. A VM must never grow
+    /// beyond its limit: a call could use the places that were cleared, also those above it.
+    fn limits(&self,steps:u32,large:bool)->Limits{
+        let (objects,strings)=(self.room(),2*self.room());
+        let more=|n:usize,held:usize|if large{n+held+100_000}else{n};
+        Limits{max_steps:Some(steps as u64),max_objects:Some(more(objects,2*objects)),max_strings:Some(more(strings,2*strings)),..limits()}
+    }
+    /// How many bytes the libraries of a VM may hold. An object takes at least 64 of them, and a
+    /// string 16 and as many where it is used.
+    fn held(&self)->usize{2*self.room()*psychoscript::OBJECT_BYTES as usize}
     /// The modules that stay in order in this pass.
     pub(crate) fn paused(&self)->BTreeSet<String>{
         let mut paused=self.paused.lock().unwrap_or_else(|e|e.into_inner());
@@ -92,7 +146,7 @@ impl Crew{
     fn keep(self:&Arc<Self>,machine:Machine){HANDS.with_borrow_mut(|hands|hands.push((Arc::downgrade(self),machine)))}
     /// This thread's VM, or a new one.
     pub(crate) fn hand(self:&Arc<Self>)->Hand{
-        Hand(Rules{machine:self.take(),crew:self.clone(),missing:None,invocations:0,evaluated:0})
+        Hand(Rules{machine:self.take(),crew:self.clone(),again:None,invocations:0,evaluated:0})
     }
     /// Start the VMs of `threads` threads, so that the first tick need not.
     fn warm(self:&Arc<Self>,threads:usize){
@@ -113,8 +167,8 @@ impl OrderPolicy for Hand{
         if self.0.machine.is_none(){self.0.machine=Some(Machine::start(&self.0.crew.module)?);}
         self.0.call(frame,budget,clock,sample)
     }
-    fn missing(&mut self)->Option<String>{self.0.missing()}
-    fn load(&mut self,libraries:&[String],steps:u32)->Result<()>{self.0.load(libraries,steps)}
+    fn again(&mut self)->Option<Again>{self.0.again()}
+    fn load(&mut self,libraries:&[String],steps:u32,afresh:bool)->Result<()>{self.0.load(libraries,steps,afresh)}
 }
 impl Drop for Hand{
     fn drop(&mut self){if let Some(machine)=self.0.machine.take(){self.0.crew.keep(machine)}}
@@ -175,7 +229,7 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
 impl Rules{
     pub fn new(code:&[u8])->Result<Self>{
         let crew=Crew::of(code)?;
-        Ok(Self{machine:Some(Machine::start(&crew.module)?),crew,missing:None,invocations:0,evaluated:0})
+        Ok(Self{machine:Some(Machine::start(&crew.module)?),crew,again:None,invocations:0,evaluated:0})
     }
     fn vm(&mut self)->Result<&mut LiveSession>{
         self.machine.as_mut().map(|m|&mut m.vm).ok_or("invalidated gameplay VM, restore a committed checkpoint".into())
@@ -221,13 +275,24 @@ impl Rules{
         if let Some(m)=&mut self.machine{m.vm.with_data_mut(|l:&mut Loading|l.apart=on);}
     }
     pub(crate) fn invalidate(&mut self){self.machine=None;}
+    fn limits(&self,steps:u32)->Limits{self.crew.limits(steps,self.machine.as_ref().is_some_and(|m|m.large))}
+    /// Make a call. Without the SDK nothing outside the VM has to be put back if it must be made again.
+    fn transfer<T>(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
+        read:impl for<'a> Fn(&mut HostCtx<'a>,Val<'a>)->Result<T>)->Result<T>{
+        let answer=self.attempt(frame,budget,clock,sample,&read);
+        if !matches!(self.again.take(),Some(Again::Afresh)){return answer}
+        self.load(&[],0,true)?;
+        self.attempt(frame,budget,clock,sample,&read)
+    }
     // A thrown exception and a hard interpreter limit must both retire the
     // session. Only replay or reset may create a successor from trusted code.
     fn enter<T>(&mut self,limits:&Limits,f:impl FnOnce(&mut HostCtx<'_>,Root)->Result<T>)->Result<T>{
-        let Machine{vm,entry,..}=self.machine.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
+        let Machine{vm,entry,fresh,..}=self.machine.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
         let result=vm.enter_with(limits,|c|f(c,*entry));
-        self.missing=vm.with_data_mut(|l:&mut Loading|l.missing.take()).flatten();
-        let intact=self.missing.is_some()&&!vm.is_fatal();
+        let missing=vm.with_data_mut(|l:&mut Loading|l.missing.take()).flatten();
+        let intact=missing.is_some()&&!vm.is_fatal();
+        let full=!*fresh&&result.as_ref().is_err_and(full);
+        self.again=missing.map(Again::Load).or(full.then_some(Again::Afresh));
         let result=result.map_err(error).and_then(|r|r);
         if result.is_err()&&!intact{self.invalidate()}
         result
@@ -235,6 +300,8 @@ impl Rules{
 }
 #[cfg(test)]
 impl Rules{
+    /// How many objects a library of this script may make.
+    pub(crate) fn set_room(&mut self,objects:usize){self.crew.room.store(objects,Relaxed)}
     /// The VMs of all threads for this script, and the bytes that they take together.
     pub(crate) fn crew_memory(&mut self)->[u64;2]{
         let crew=self.lend().unwrap();
@@ -307,10 +374,13 @@ pub trait OrderPolicy{
     /// Count a call that another VM made.
     #[doc(hidden)]
     fn credit(&mut self){}
-    /// The library that the last call stopped for, if it did. What it returned counts for nothing.
-    fn missing(&mut self)->Option<String>{None}
-    /// Load the libraries that the VM does not have, each within so many steps.
-    fn load(&mut self,_libraries:&[String],_steps:u32)->Result<()>{Ok(())}
+    /// Whether the last call has to be made again. What it returned counts for nothing then.
+    #[doc(hidden)]
+    fn again(&mut self)->Option<Again>{None}
+    /// Load the libraries that the VM does not have, each within so many steps. `afresh` starts
+    /// with a new VM, which then holds nothing else.
+    #[doc(hidden)]
+    fn load(&mut self,_libraries:&[String],_steps:u32,_afresh:bool)->Result<()>{Ok(())}
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,_clock:fn()->f64,_sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.bounded(view,budget)
     }
@@ -403,28 +473,31 @@ impl OrderPolicy for Rules{
         answer.or_else(json)
     }
     fn retained(&self)->usize{self.heap_bytes()}
-    fn missing(&mut self)->Option<String>{self.missing.take()}
-    fn load(&mut self,libraries:&[String],steps:u32)->Result<()>{
+    fn again(&mut self)->Option<Again>{self.again.take()}
+    fn load(&mut self,libraries:&[String],steps:u32,afresh:bool)->Result<()>{
+        // The call may have caught the error and run out of steps.
+        let mut machine=match self.machine.take().filter(|_|!afresh){Some(m)=>m,None=>Machine::start(&self.crew.module)?};
+        let failed=|name:&str,e|format!("library {name} did not load: {}",error(e));
+        machine.large|=afresh;
+        let l=self.crew.limits(steps,machine.large);
         for name in libraries{
-            // The call may have caught the error and run out of steps.
-            if self.machine.is_none(){self.machine=Some(Machine::start(&self.crew.module)?);}
-            if self.vm()?.with_data(|l:&Loading|l.tried.contains(name))==Some(true){continue}
-            let mut l=limits();
-            l.max_steps=Some(steps as u64);
-            let Machine{vm,entry,..}=self.machine.as_mut().ok_or("no gameplay VM")?;
-            let done=vm.enter_with(&l,|c|->Result<()>{
-                let f=c.get_root(*entry).ok_or("missing gameplay module")?;
-                let name=c.string(name);
-                // What it throws, it throws again where the script asks for it.
-                let _=c.call(f,Val::undefined(),&[name,Val::bool(false)]);
-                Ok(())
-            });
-            if let Err(e)=done.map_err(error).and_then(|r|r){
-                self.invalidate();
-                return Err(format!("library {name} did not load: {e}"))
-            }
-            self.vm()?.with_data_mut(|l:&mut Loading|l.tried.insert(name.clone()));
+            if machine.has(name){continue}
+            // A library has to load within the usual limit. A large VM can't tell, and one that is
+            // full can't either. So it shows that in a VM of its own. For a new VM all have shown it.
+            let alone=||->Result<()>{Machine::start(&self.crew.module)?.load(name,&self.crew.limits(steps,false)).map_err(|e|failed(name,e))};
+            if machine.large&&!afresh{alone()?}
+            if afresh{machine.vm.collect_garbage()}
+            let Err(e)=machine.load(name,&l)else{continue};
+            if afresh||!full(&e){return Err(failed(name,e))}
+            if !machine.large{alone()?}
+            return self.load(libraries,steps,true)
         }
+        if machine.vm.heap_bytes()>self.crew.held(){
+            if !afresh{return self.load(libraries,steps,true)}
+            return Err(format!("the libraries of this call hold more than {} MB",self.crew.held()/1_000_000))
+        }
+        machine.fresh=afresh;
+        self.machine=Some(machine);
         Ok(())
     }
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
@@ -432,7 +505,7 @@ impl OrderPolicy for Rules{
     }
     fn call(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.apart(true);
-        let answer=self.transfer(frame,budget,clock,sample,whole);
+        let answer=self.attempt(frame,budget,clock,sample,&whole);
         self.apart(false);
         answer
     }
@@ -716,11 +789,11 @@ impl Rules{
     fn update(&mut self,frame:&serde_json::Value,budget:u32)->Result<serde_json::Value>{
         self.transfer(frame,budget,None,&mut None,whole)
     }
-    fn transfer<T>(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
-        read:impl for<'a> FnOnce(&mut HostCtx<'a>,Val<'a>)->Result<T>)->Result<T>{
+    fn attempt<T>(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
+        read:&impl for<'a> Fn(&mut HostCtx<'a>,Val<'a>)->Result<T>)->Result<T>{
         self.reserve(frame.rows().unwrap_or(0))?;
-        let mut l=limits();
-        l.max_steps=Some(budget as u64);
+        if let Some(m)=self.machine.as_mut().filter(|m|m.fresh){m.vm.collect_garbage()}
+        let l=self.limits(budget);
         let mut hook=None;
         let mut stamps=[0.;6];
         let mut mark=|i:usize|if let Some(now)=clock{stamps[i]=now()};
@@ -738,7 +811,9 @@ impl Rules{
             let value=read(c,reply)?;
             mark(4);
             Ok(value)
-        }).map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
+        });
+        if let Some(m)=&mut self.machine{m.fresh=false}
+        let answer=answer.map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
         mark(5);
         if clock.is_some(){*sample=Some(ScriptTiming::record(stamps))}
         self.invocations+=1;self.evaluated+=1;
@@ -749,7 +824,7 @@ impl Rules{
     fn reserve(&mut self,rows:usize)->Result<()>{
         if self.machine.as_ref().is_some_and(|m|rows<=m.places){return Ok(())}
         let want=rows.next_power_of_two();
-        let made=self.enter(&limits(),|c,entry|{
+        let made=self.enter(&self.limits(100_000_000),|c,entry|{
             let f=c.get_root(entry).ok_or("missing gameplay module")?;
             let reply=c.call(f,Val::undefined(),&[Val::num(want as f64),Val::bool(false)]).map_err(|e|c.format_val(e))?;
             Ok(reply.as_f64())
