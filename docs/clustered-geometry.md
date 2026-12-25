@@ -247,6 +247,15 @@ GPU time of a whole frame of a dense forest in a browser on an M3 Max, output 25
 
 In the cabin at full resolution it is 51.8 → 44.6 ms. Preparing the lists and the longer way through the draws takes up to 0.3 ms of the thread that draws.
 
+On Windows with an NVIDIA RTX 4090 Laptop GPU, whole frames at 1920 × 1080 of a wall with rows of finely modeled balls behind it, in turns with and without. The laptop held the card at 780 MHz or less, a third of its full clock, and changed it between the runs, so compare only within a line:
+
+| Backend | Hidden | Frame |
+| --- | --- | --- |
+| Vulkan | 1.38 million | 7.9 → 6.9 ms |
+| Vulkan | 4.61 million | 12.6 → 8.1 ms |
+| Direct3D 12 | 1.38 million | 12.1 → 10.6 ms |
+| Direct3D 12 | 4.61 million | 9.7 → 6.6 ms |
+
 ## Moving placements
 
 A placement that the simulation moves keeps the shared hierarchy. This covers a `Driver`, a kinematic or dynamic body and any child of either: doors, vehicles and debris. Each copy has its own cut. The cooker output is identical to the static cook of the same model. Moving copies need no new page data, only the placement matrix.
