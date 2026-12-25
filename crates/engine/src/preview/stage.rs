@@ -1304,13 +1304,13 @@ mod tests {
 
         // A stage that another session shows keeps its cook, however old both are.
         let stages = tmp.0.join(".engine/preview-stages");
+        let looks = prepare_world(&db, &p, &tmp.0, LOOSE)?;
+        assert_eq!((looks.cooked, &files_of(&looks)?), (false, &files));
         for i in 0..2 * MAX_CACHE_ENTRIES {
             let newer = caches.join(format!("cook-{i}"));
             fs::create_dir(&newer)?;
             fs::write(newer.join(COOK_INDEX), b"{}")?;
         }
-        let looks = prepare_world(&db, &p, &tmp.0, LOOSE)?;
-        assert_eq!((looks.cooked, &files_of(&looks)?), (false, &files));
         assert!(discard(&again.dir));
         assert!(weight(&looks.dir, fs::symlink_metadata(&looks.dir), &mut BTreeSet::new()) > fs::metadata(cook.join("scenery/foundation.mesh"))?.len());
         prune(&db, &stages, &caches, "", &[]);
@@ -1342,7 +1342,7 @@ mod tests {
         }
 
         // What a process that was stopped had begun to remove goes with the next cleaning.
-        fs::create_dir(caches.join(format!("{OLD}cook-1")))?;
+        fs::create_dir_all(caches.join(format!("{OLD}cook-1")))?;
         fs::create_dir(caches.join(".tmp-cook-of-another"))?;
         prune_dir(&caches, MAX_CACHE_ENTRIES, MOST_BYTES, &[])?;
         assert!(!caches.join(format!("{OLD}cook-1")).exists() && caches.join(".tmp-cook-of-another").exists());
