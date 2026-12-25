@@ -110,15 +110,9 @@ fn stand_card(s: Stand, corner: u32) -> S {
     let lean = max(0., look.size.x * length(d.xz) - look.size.y * d.y) * spot.y * half.y / frame.y;
     v.p = v.eye + (flat - v.eye) * (away / max(away - lean, away * .1));
     // The three corners around the eye's direction on the grid.
-    let up = normalize(vec3f(d.x, max(d.y, 0.), d.z) + vec3f(0., 1e-5, 0.));
-    let t = up.xz / (abs(up.x) + up.y + abs(up.z));
-    let g = (vec2f(t.x + t.y, t.x - t.y) * .5 + .5) * f32(FRAMES - 1u);
-    let base = min(vec2u(max(g, vec2f(0.))), vec2u(FRAMES - 2u));
-    let f = clamp(g - vec2f(base), vec2f(0.), vec2f(1.));
-    let side = select(vec2u(0u, 1u), vec2u(1u, 0u), f.x > f.y);
-    let index = vec2u(1u, FRAMES);
-    v.frames = vec3u(dot(base, index), dot(base + side, index), dot(base + vec2u(1u), index));
-    v.weights = vec4f(1. - max(f.x, f.y), abs(f.x - f.y), min(f.x, f.y), clamp(log2(max(texels, 1e-3)), 0., 5.));
+    let around = frames_around(d);
+    v.frames = around.frames;
+    v.weights = vec4f(around.weights, clamp(log2(max(texels, 1e-3)), 0., 5.));
     v.pos = u.clip * vec4f(root + rotate(q, (v.p + look.centre.xyz) * s.scale), 1.);
     // Smaller than a pixel, or not there: no triangle.
     if fade <= .001 || texels > look.size.z {
@@ -206,10 +200,41 @@ fn bends(eye: vec3f, ray: vec3f, frame: u32) -> f32 {
     let w = textureSampleLevel(view_weights, smooth_views, (vec2f(at) + spot) / f32(FRAMES), 0.);
     return w.x / max(w.y, .004);
 }
+// How far a point of a model lies behind what shows around it in a picture,
+// in parts of its reach.
+fn behind_leaves(p: vec3f, frame: u32, lod: f32) -> f32 {
+    let at = vec2u(frame % FRAMES, frame / FRAMES);
+    let d = frame_dir(at);
+    let right = frame_right(d);
+    let inset = vec2f(.5 * exp2(lod) / look.size.z);
+    let spot = clamp(vec2f(dot(p, right), dot(p, cross(d, right))) / frame_half(look.size, d) * vec2f(.5, -.5) + .5, inset, vec2f(1.) - inset);
+    let uv = (vec2f(at) + spot) / f32(FRAMES);
+    let c = textureSampleLevel(view_colors, smooth_views, uv, lod).a;
+    if c <= .05 {
+        return 0.;
+    }
+    return clamp(textureSampleLevel(view_shapes, smooth_views, uv, max(lod - 1., 0.)).z / c, 0., 1.) * 2. - 1. - dot(p, d) / look.centre.w;
+}
+// How much of the sun and of the sky the leaves of a crown let through to a
+// point in it. The pictures from around the sun show how far it lies behind
+// the first leaf there. In a gap between leaves it lies behind what is around
+// it as the eye sees it.
+fn own_shade(p: vec3f, sun: vec3f, facing: u32, lod: f32) -> vec2f {
+    let around = frames_around(sun);
+    var lit = 0.;
+    for (var k = 0u; k < 3u; k++) {
+        if around.weights[k] >= .02 {
+            lit += around.weights[k] * exp(-20. * max(behind_leaves(p, around.frames[k], lod) - .015, 0.));
+        }
+    }
+    let gap = max(behind_leaves(p, facing, min(lod + 2.5, 5.)), 0.);
+    return vec2f(lit, mix(.45, 1., exp(-6. * gap)));
+}
 // The light that a live model gets in main.wgsl, without what cannot be seen
-// from afar. `leaf` is how much of the surface is foliage, and `roof` what the
-// models around it hold back from above.
-fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
+// from afar. `leaf` is how much of the surface is foliage, `roof` what the
+// models around it hold back from above, and `own` what its own leaves let
+// through of the sun and of the sky.
+fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32, own: vec2f) -> Pixel {
     let L = sun_way();
     let away = u.eye.xyz - v.p;
     let d = length(away);
@@ -227,8 +252,8 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     // Past the cascades, as dark as the models of the cell make it on average.
     let known = far_known(v.p);
     let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), mix(exp(-roof / max(L.y, .2)), 1., known));
-    let sun = u.direct.rgb * shade;
-    let open = mix(1., exp(-roof), .7);
+    let sun = u.direct.rgb * shade * own.x;
+    let open = mix(1., exp(-roof), .7) * own.y;
     let f0 = vec3f(.04);
     let around = far_around(Fill(v.red, v.green, v.blue, v.balance), v.p, n * mix(1., .44 / 1.56, leaf), n, eye, f0, rough);
     let bounce = around.diffuse * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
@@ -243,13 +268,13 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
         discard;
     }
     let ray = normalize(v.p - v.eye);
+    let main = select(select(v.frames.z, v.frames.y, v.weights.y >= v.weights.z), v.frames.x, v.weights.x >= max(v.weights.y, v.weights.z));
     var eye = v.eye;
     var moved = vec3f(0.);
     var before = vec3f(0.);
     if v.shelter.z != 0. {
         // What the wind has moved here, the pictures show where it rests.
         let height = v.root.y + rotate(v.turn, (v.p + look.centre.xyz) * v.scale.xyz).y;
-        let main = select(select(v.frames.z, v.frames.y, v.weights.y >= v.weights.z), v.frames.x, v.weights.x >= max(v.weights.y, v.weights.z));
         let reach = v.shelter.z * bends(v.eye, ray, main);
         moved = stand_lean(v.gust.xy, height, reach);
         before = stand_lean(v.gust.zw, height, reach);
@@ -286,5 +311,10 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     g.old = u.previous * vec4f(rest + before, 1.);
     let matter = rough / color.a;
     let leaf = clamp((matter - .45) / .55, 0., 1.);
-    return light_stand(g, color.rgb / color.a, mix(clamp(matter / .45, .05, 1.), .62, leaf), leaf, v.shelter.x * max(0., v.shelter.y - g.p.y + v.root.y));
+    var own = vec2f(1.);
+    if leaf > .02 {
+        let sun = normalize(rotate(vec4f(-v.turn.xyz, v.turn.w), sun_way()) / v.scale.xyz);
+        own = mix(own, own_shade(p / color.a, sun, main, v.weights.w), leaf);
+    }
+    return light_stand(g, color.rgb / color.a, mix(clamp(matter / .45, .05, 1.), .62, leaf), leaf, v.shelter.x * max(0., v.shelter.y - g.p.y + v.root.y), own);
 }

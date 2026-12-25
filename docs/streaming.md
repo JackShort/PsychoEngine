@@ -114,6 +114,8 @@ Distant models and boxes take their bounce light from the edge of the widest pro
 
 Distant models cast sun shadows on the ground and on each other, as far as the [sun's shadow maps](lighting-depth.md#sun-shadow-cascades) reach: 512 m from the focus in the standard profile, 192 m in the compact one. The shadow is drawn from the pictures that are nearest to the sun's direction. A model casts it once its picture has faded in completely. Until then, and as soon as its cell goes live, the model itself casts, so no shadow is missing or there twice. Past the shadow maps the ground is sunlit, and models are as dark as the others in their cell make it on average.
 
+The leaves of a distant tree also shade each other. The pictures from around the sun's direction show how far each leaf lies behind the first one there, and the gaps between leaves get less light from the sky. In a made-up forest at 1280 × 720 on an M2 Max, this costs 0.05 to 0.1 ms of graphics time per frame. Crowns there are between 18 % darker and 15 % brighter than in a path-traced picture, depending on the sun and the kind of tree. The brightest are the ones that the sun lights from behind the camera.
+
 Boxes cast no shadow. In play the shadow of a picture doesn't sway in the wind. The lit foot of a wide model, such as the wall of a house, can show a thin dark strip, because the picture that casts lies across the model there.
 
 These shadows are drawn only when a shadow map takes a new view, when a cell comes or goes, or when new pictures are ready. In a forest with 24 models in each 32 m cell, of which up to 24,000 are in the widest map, they cost this much at 1280 × 720 on an M2 Max in Chrome, in milliseconds per frame:
