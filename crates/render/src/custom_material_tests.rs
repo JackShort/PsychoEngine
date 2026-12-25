@@ -3402,8 +3402,8 @@ return o;"#
         .expect("allocations must report customGbuf");
     assert_eq!(
         cg_alloc["bytes"].as_u64().unwrap(),
-        u64::from(w) * u64::from(h) * 32,
-        "customGbuf must account for exact 32 B/sample"
+        u64::from(w) * u64::from(h) * (32 + 21),
+        "customGbuf must account for 32 B of surface and 21 B of light per pixel"
     );
 
     // 2. Read back linear HDR pixels and project world points to pixel coords.
@@ -4242,7 +4242,7 @@ return o;"#
     );
     assert_eq!(m0["pipelineCount"], m0["gbufPipelines"]);
 
-    // Verify exact 32 B/sample thin G-buffer allocation with 0 extra VRAM.
+    // The thin G-buffer takes 32 B per pixel, and the light on it 21 B.
     let allocs = rep["allocations"].as_array().unwrap();
     let cg_alloc = allocs
         .iter()
@@ -4250,8 +4250,8 @@ return o;"#
         .expect("customGbuf must be lazily allocated for deferred viewmodel");
     assert_eq!(
         cg_alloc["bytes"].as_u64().unwrap(),
-        u64::from(w) * u64::from(h) * 32,
-        "customGbuf must be exact 32 B/sample"
+        u64::from(w) * u64::from(h) * (32 + 21),
+        "customGbuf must be 32 B of surface and 21 B of light per pixel"
     );
 
     // 2. Read back post-Compose + post-viewmodel RGBA16F water target.

@@ -17,6 +17,7 @@
 
 use crate::gpu::*;
 use serde_json::{Value, json};
+use wgpu::util::DeviceExt;
 use wgpu::{self as w, BindGroup, Buffer, BufferUsages as B, ComputePipeline, Device, TextureFormat};
 
 /// Maximum projected bounding-box diameter in pixels for compute SW rasterization.
@@ -66,6 +67,8 @@ pub(crate) struct VisTargets {
     depth_bg: BindGroup,
     payload_bg: BindGroup,
     unpack_bg: BindGroup,
+    /// Arguments of the draw that shades what the rasterizer covered.
+    pub resolve_args: Buffer,
     pub resolve_bg: [BindGroup; 2],
 }
 
@@ -82,14 +85,20 @@ impl VisTargets {
         make_resolve: impl FnOnce(&Image, &Image) -> [BindGroup; 2],
     ) -> Self {
         let pixels = (width as usize).saturating_mul(height as usize).max(1);
+        // Both start at zero and `vis_unpack` leaves them so.
         let depth = empty(d, "visbuffer depth u32", B::STORAGE | B::COPY_DST, pixels * 4);
         let payload = empty(d, "visbuffer payload u32", B::STORAGE | B::COPY_DST, pixels * 4);
+        let resolve_args = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("visbuffer resolve arguments"),
+            contents: bytemuck::cast_slice(&[3u32, 0, 0, 0]),
+            usage: B::STORAGE | B::INDIRECT,
+        });
         let gbuf0 = Self::rgba32uint_image(d, "visbuffer gbuf0", width, height);
         let gbuf1 = Self::rgba32uint_image(d, "visbuffer gbuf1", width, height);
         let resolve_bg = make_resolve(&gbuf0, &gbuf1);
         let bytes = depth.size() as usize + payload.size() as usize + gbuf0.bytes + gbuf1.bytes;
         let (depth_bg, payload_bg, unpack_bg) =
-            Self::compute_groups(d, vis, uniform, sw_queue, models, &depth, &payload, &gbuf0, &gbuf1);
+            Self::compute_groups(d, vis, uniform, sw_queue, models, &depth, &payload, &gbuf0, &gbuf1, &resolve_args);
         Self {
             width,
             height,
@@ -101,6 +110,7 @@ impl VisTargets {
             depth_bg,
             payload_bg,
             unpack_bg,
+            resolve_args,
             resolve_bg,
         }
     }
@@ -123,6 +133,7 @@ impl VisTargets {
         payload: &Buffer,
         gbuf0: &Image,
         gbuf1: &Image,
+        resolve_args: &Buffer,
     ) -> (BindGroup, BindGroup, BindGroup) {
         let depth_bg = group(
             d,
@@ -165,6 +176,7 @@ impl VisTargets {
                 buf(7, payload),
                 tex(8, &gbuf0.view),
                 tex(9, &gbuf1.view),
+                buf(16, resolve_args),
             ],
         );
         (depth_bg, payload_bg, unpack_bg)
@@ -190,6 +202,7 @@ impl VisTargets {
             &self.payload,
             &self.gbuf0,
             &self.gbuf1,
+            &self.resolve_args,
         );
         self.depth_bg = depth_bg;
         self.payload_bg = payload_bg;
@@ -208,8 +221,6 @@ impl VisTargets {
         timer: Option<&crate::timing::Timer>,
     ) {
         let workgroups = (max_clusters as u32).clamp(1, VIS_RASTER_WORKGROUPS);
-        e.clear_buffer(&self.depth, 0, None);
-        e.clear_buffer(&self.payload, 0, None);
         {
             let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some("visbuffer raster depth"),

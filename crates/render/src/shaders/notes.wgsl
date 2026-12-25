@@ -16,8 +16,8 @@
 @group(1) @binding(4) var<storage,read> note_cut:array<u32>;
 @group(1) @binding(5) var<storage,read> note_draws:array<array<u32,5>>;
 const NOTE_CUT=0x80000000u;
-// A note is the object plus one, the material above it, and the triangle.
-// Match notes.rs.
+// A note is the object plus one, the material above it, in the top bit whether
+// it is a `plain_model`, and the triangle. Match notes.rs.
 const NOTE_OBJECT_BITS=22u;
 const NOTE_OBJECT=0x003fffffu;
 
@@ -26,14 +26,15 @@ struct NotePoint{
     @location(0) @interpolate(flat) note:u32,
 }
 @vertex fn visual_note(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->NotePoint{
-    return NotePoint(visual_depth(inst,corner).pos,(inst+1u)|(model_instances[inst].custom_mat.x<<NOTE_OBJECT_BITS));
+    let told=(model_instances[inst].custom_mat.x<<NOTE_OBJECT_BITS)|select(0u,0x80000000u,plain_model(model_instances[inst]));
+    return NotePoint(visual_depth(inst,corner).pos,(inst+1u)|told);
 }
 @fragment fn note(at:NotePoint,@builtin(primitive_index) triangle:u32)->@location(0) vec2u{
     return vec2u(at.note,triangle);
 }
 
 // Covers the screen at the depth of one material, which `sort_notes` has given
-// every pixel that shows it.
+// every pixel that shows it. The plain models of a material come 512 further.
 @vertex fn screen_note(@builtin(vertex_index) i:u32,@builtin(instance_index) master:u32)->@builtin(position) vec4f{
     let at=vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.;
     return vec4f(at,f32(master)/1024.,1.);

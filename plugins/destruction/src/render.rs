@@ -22,12 +22,27 @@ use render::plugin::{
 use serde_json::{Value, json};
 use std::mem::size_of;
 use std::num::NonZeroU64;
+use wgpu::util::DeviceExt;
 use world::Project;
 use world::plugin::{PluginId, PluginState};
 
 const EMITTER_BYTES_PER_PACKET: u64 = 128; // 8 * vec4f
 const PIECES_BYTES_PER_PACKET: u64 = (CHIPS_PER_PACKET as u64) * 80; // 32 * 5 * vec4f = 2,560 B
-const SUMMARY_BYTES_PER_PACKET: u64 = 32; // 2 * vec4u
+const LIST_BYTES_PER_PACKET: u64 = (CHIPS_PER_PACKET as u64) * 4; // 32 * u32
+/// Bytes in front of the list of chips: the arguments of both draws.
+const LIST_START: u64 = 64;
+/// Where the arguments of the shades start.
+const SHADES: u64 = 20;
+
+/// The faces of a chip over twelve vertices. A face owns the vertex it starts
+/// with, since the normal is flat and comes from there, and borrows the corners
+/// it shares with others.
+pub const CHIP_INDICES: [u16; 36] = [
+    0, 5, 6, 1, 0, 6, 2, 4, 7, 3, 7, 4, 4, 5, 0, 5, 4, 2, 6, 5, 2, 7, 6, 2, 8, 7, 1, 9, 7, 3, 10,
+    1, 3, 11, 0, 3,
+];
+/// What the arguments of both draws are before any chip is listed.
+const NO_CHIPS: [u32; 16] = [CHIP_INDICES.len() as u32, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// 32-byte uniform matching `DestructionUniform` in `shaders/fragmentPose.wgsl`.
 #[repr(C)]
@@ -164,13 +179,15 @@ fn create_packet_buffers(
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
-    let summary = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pe-destruction.summary"),
-        size: cap * SUMMARY_BYTES_PER_PACKET,
-        usage: wgpu::BufferUsages::STORAGE,
+    let alive = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-destruction.alive"),
+        size: LIST_START + cap * LIST_BYTES_PER_PACKET,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    (emitters, pieces, summary)
+    (emitters, pieces, alive)
 }
 
 /// Live GPU instance for `pe-destruction` cosmetic debris rendering.
@@ -178,7 +195,9 @@ pub struct DestructionRenderInstance {
     uniform: wgpu::Buffer,
     emitters: wgpu::Buffer,
     pieces: wgpu::Buffer,
-    summary: wgpu::Buffer,
+    alive: wgpu::Buffer,
+    nothing: wgpu::Buffer,
+    indices: wgpu::Buffer,
 
     packet_capacity: usize,
     max_hardware_packets: usize,
@@ -212,7 +231,17 @@ impl DestructionRenderInstance {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (emitters, pieces, summary) = create_packet_buffers(d, packet_capacity);
+        let (emitters, pieces, alive) = create_packet_buffers(d, packet_capacity);
+        let nothing = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pe-destruction.nothing"),
+            contents: bytemuck::cast_slice(&NO_CHIPS),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+        let indices = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pe-destruction.indices"),
+            contents: bytemuck::cast_slice(&CHIP_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
 
         // 1. fragmentPose compute pipeline
         let pose_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -228,7 +257,7 @@ impl DestructionRenderInstance {
                 bgl_storage(3, wgpu::ShaderStages::COMPUTE, false),
             ],
         });
-        let pose_bg = Self::build_pose_bg(d, &pose_bgl, &uniform, &emitters, &pieces, &summary);
+        let pose_bg = Self::build_pose_bg(d, &pose_bgl, &uniform, &emitters, &pieces, &alive);
         let pose_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pe-destruction.pose.layout"),
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&pose_bgl)],
@@ -255,6 +284,7 @@ impl DestructionRenderInstance {
                 bgl_storage(0, wgpu::ShaderStages::VERTEX, true),
                 bgl_storage(1, wgpu::ShaderStages::VERTEX, true),
                 bgl_depth_2d(2, wgpu::ShaderStages::FRAGMENT),
+                bgl_storage(3, wgpu::ShaderStages::VERTEX, true),
             ],
         });
         let shade_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -317,9 +347,10 @@ impl DestructionRenderInstance {
             entries: &[
                 bgl_storage(0, wgpu::ShaderStages::VERTEX, true),
                 bgl_storage(1, wgpu::ShaderStages::VERTEX, true),
+                bgl_storage(2, wgpu::ShaderStages::VERTEX, true),
             ],
         });
-        let draw_bg = Self::build_draw_bg(d, &draw_bgl, &emitters, &pieces);
+        let draw_bg = Self::build_draw_bg(d, &draw_bgl, &emitters, &pieces, &alive);
         let draw_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pe-destruction.draw.layout"),
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&draw_bgl)],
@@ -373,7 +404,9 @@ impl DestructionRenderInstance {
             uniform,
             emitters,
             pieces,
-            summary,
+            alive,
+            nothing,
+            indices,
             packet_capacity,
             max_hardware_packets,
             pose_pipe,
@@ -397,7 +430,7 @@ impl DestructionRenderInstance {
         uniform: &wgpu::Buffer,
         emitters: &wgpu::Buffer,
         pieces: &wgpu::Buffer,
-        summary: &wgpu::Buffer,
+        alive: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-destruction.pose.bg"),
@@ -406,7 +439,7 @@ impl DestructionRenderInstance {
                 bg_buf(0, uniform),
                 bg_buf(1, emitters),
                 bg_buf(2, pieces),
-                bg_buf(3, summary),
+                bg_buf(3, alive),
             ],
         })
     }
@@ -416,11 +449,12 @@ impl DestructionRenderInstance {
         layout: &wgpu::BindGroupLayout,
         emitters: &wgpu::Buffer,
         pieces: &wgpu::Buffer,
+        alive: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-destruction.draw.bg"),
             layout,
-            entries: &[bg_buf(0, emitters), bg_buf(1, pieces)],
+            entries: &[bg_buf(0, emitters), bg_buf(1, pieces), bg_buf(2, alive)],
         })
     }
 
@@ -435,10 +469,10 @@ impl DestructionRenderInstance {
         if target <= self.packet_capacity {
             return;
         }
-        let (emitters, pieces, summary) = create_packet_buffers(device, target);
+        let (emitters, pieces, alive) = create_packet_buffers(device, target);
         self.emitters = emitters;
         self.pieces = pieces;
-        self.summary = summary;
+        self.alive = alive;
         self.packet_capacity = target;
         self.pose_bg = Self::build_pose_bg(
             device,
@@ -446,9 +480,9 @@ impl DestructionRenderInstance {
             &self.uniform,
             &self.emitters,
             &self.pieces,
-            &self.summary,
+            &self.alive,
         );
-        self.draw_bg = Self::build_draw_bg(device, &self.draw_bgl, &self.emitters, &self.pieces);
+        self.draw_bg = Self::build_draw_bg(device, &self.draw_bgl, &self.emitters, &self.pieces, &self.alive);
     }
 }
 
@@ -494,9 +528,10 @@ impl RenderPluginInstance for DestructionRenderInstance {
         if self.active_packets == 0 {
             return;
         }
-        let instances = self.active_packets.saturating_mul(CHIPS_PER_PACKET as u32);
         match stage {
             RenderStage::PreCompute => {
+                // Every view lists the chips it sees.
+                encoder.copy_buffer_to_buffer(&self.nothing, 0, &self.alive, 0, LIST_START);
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("pe-destruction.fragmentPose"),
                     timestamp_writes: None,
@@ -516,6 +551,7 @@ impl RenderPluginInstance for DestructionRenderInstance {
                         bg_buf(0, &self.emitters),
                         bg_buf(1, &self.pieces),
                         bg_tex(2, ctx.depth_view),
+                        bg_buf(3, &self.alive),
                     ],
                 });
                 {
@@ -547,7 +583,7 @@ impl RenderPluginInstance for DestructionRenderInstance {
                     pass.set_pipeline(&self.shade_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &shade_bg, &[]);
-                    pass.draw(0..6, 0..instances);
+                    pass.draw_indirect(&self.alive, SHADES);
                 }
 
                 // 2. Opaque 3D faceted debris shards (Reverse-Z depth write + HDR color + motion).
@@ -587,7 +623,8 @@ impl RenderPluginInstance for DestructionRenderInstance {
                     pass.set_pipeline(&self.draw_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.draw_bg, &[]);
-                    pass.draw(0..36, 0..instances);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed_indirect(&self.alive, 0);
                 }
                 self.passes_encoded += 2;
             }

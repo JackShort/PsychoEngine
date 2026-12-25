@@ -109,6 +109,10 @@ struct ModelInstance {
     uv_xform:vec4f,
     custom_mat:vec4u,
 }
+// Whether every model this program draws only stands or moves as a whole:
+// `plain_model` holds for it. notes.rs makes such a copy of the program that
+// fills the screen, which leaves out what bends a vertex.
+const PLAIN:bool=false;
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
 @group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
@@ -132,7 +136,7 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
-    if row==0u {return result;}
+    if PLAIN||row==0u {return result;}
     let head=(row-1u)*4u;
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
@@ -180,7 +184,7 @@ const SLAB_FLAG:u32=0x80000000u;
 fn slab_for(refs:u32)->vec4u{
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
-    if row==0u{return vec4u(0u);}
+    if PLAIN||row==0u{return vec4u(0u);}
     let head=(row-1u)*4u;
     let tag=model_deltas[head+2u];
     if (tag&SLAB_FLAG)==0u{return vec4u(0u);}
@@ -210,7 +214,7 @@ fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
     let joint_base=instance.refs.y&JOINT_MASK;
-    if joint_base==0u{return m;}
+    if PLAIN||joint_base==0u{return m;}
     let joint=v.joints+vec4u(joint_base-1u);
     let weights=v.weights;
     var skin=model_joint(joint.x,previous)*weights.x;
@@ -227,8 +231,14 @@ fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
     return normalize(normal*sign_det+vec3f(1e-20));
 }
 struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+// Nothing streams, morphs or bends it, no wind moves it, it has no slab and no
+// strands, and its surface is the ordinary one.
+fn plain_model(instance:ModelInstance)->bool{
+    return (instance.refs.y&JOINT_MASK)==0u&&(instance.refs.w>>8u)==0u&&(instance.refs.z&0x1fc0700u)==0u&&instance.glow.w>=0.;
+}
 fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
+    if PLAIN{return Coating(0u,f32((bits>>11u)&127u)/127.,0.,sq((ior-1.)/(ior+1.)));}
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
 fn fibre_flow(norm:vec4f)->vec3f{
@@ -332,6 +342,7 @@ fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
 }
 fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
+    if PLAIN{return rest_p;}
     var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,select(f.eye.w,f.view.w,old));
     let count=select(f.bend.x,f.bend.y,old);
     if count==0u||norm_w<=0.{return p;}
@@ -380,7 +391,7 @@ fn metal_and_glow(y:f32)->u32{
     if coating(instance.refs.z).family==3u{
         o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
     }
-    /*OE_STREAM_VISUAL*/
+    if !PLAIN{/*OE_STREAM_VISUAL*/}
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -400,7 +411,7 @@ fn metal_and_glow(y:f32)->u32{
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
-    if instance.glow.w<0.{
+    if !PLAIN&&instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);

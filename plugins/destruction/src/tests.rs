@@ -1907,3 +1907,41 @@ fn a_finished_model_is_cut_attached_and_breaks_in_a_run() {
     let shown = state.pieces("hut", 1.).unwrap();
     assert_eq!(shown.joints.len() as u64, pieces + made["report"]["heaps"].as_u64().unwrap());
 }
+
+#[cfg(feature = "render")]
+#[test]
+fn a_chip_keeps_its_twelve_faces_with_shared_corners() {
+    // The corners of every face, as the shader lists them for its twelve vertices.
+    let source = crate::render::shaders::FRAGMENT_DRAW;
+    let table = source.split("var faces = array<vec3u, 12>(").nth(1).unwrap();
+    let table = table.split(");\n").next().unwrap();
+    let numbers: Vec<[u32; 3]> = table
+        .split("vec3u(")
+        .skip(1)
+        .map(|face| {
+            let n: Vec<u32> = face
+                .split(')')
+                .next()
+                .unwrap()
+                .split(',')
+                .map(|n| n.trim().trim_end_matches('u').parse().unwrap())
+                .collect();
+            [n[0], n[1], n[2]]
+        })
+        .collect();
+    assert_eq!(numbers.len(), 12);
+    for (face, own) in crate::render::CHIP_INDICES.chunks_exact(3).zip(0u16..) {
+        // The first vertex is the face's own, so its flat normal is the face's.
+        assert_eq!(face[0], own);
+        let drawn = [0, 1, 2].map(|k| numbers[face[k] as usize][0]);
+        assert_eq!(drawn, numbers[own as usize], "face {own}");
+    }
+    // The solid is closed: every edge is walked once each way.
+    let mut edges = std::collections::HashSet::new();
+    for [a, b, c] in &numbers {
+        for edge in [(a, b), (b, c), (c, a)] {
+            assert!(edges.insert(edge));
+        }
+    }
+    assert!(edges.iter().all(|(a, b)| edges.contains(&(*b, *a))));
+}

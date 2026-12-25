@@ -58,6 +58,8 @@ struct ModelJoint {
 @group(0) @binding(7) var<storage, read_write> vis_payload: array<atomic<u32>>;
 @group(0) @binding(8) var vis_gbuf0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(9) var vis_gbuf1: texture_storage_2d<rgba32uint, write>;
+// What `vis_resolve` is drawn with: no instance while no cluster came this way.
+@group(0) @binding(16) var<storage, read_write> vis_resolve_args: array<u32, 4>;
 
 // GPU skinned cluster bound update bindings (disjoint entry points).
 struct PatchNode {
@@ -306,13 +308,15 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= dim_u.x || id.y >= dim_u.y { return; }
     let pixel = vec2i(id.xy);
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
-    if total == 0u {
-        textureStore(vis_gbuf0, pixel, vec4u(0u));
-        return;
-    }
+    if all(id == vec3u(0u)) { vis_resolve_args[1] = min(total, 1u); }
+    // Nobody reads the pictures then.
+    if total == 0u { return; }
     let idx = id.y * dim_u.x + id.x;
     let z_bits = atomicLoad(&vis_depth[idx]);
     let payload = atomicLoad(&vis_payload[idx]);
+    // Left as the next frame wants to find them.
+    if z_bits != 0u { atomicStore(&vis_depth[idx], 0u); }
+    if payload != 0u { atomicStore(&vis_payload[idx], 0u); }
     if z_bits == 0u || payload == 0u {
         textureStore(vis_gbuf0, pixel, vec4u(0u));
         return;

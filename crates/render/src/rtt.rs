@@ -617,8 +617,8 @@ impl RttSlot {
             size.0,
             size.1,
             layered,
-            |g0, g1, over| Targets::custom_resolve_groups(d, p, r, g0, g1, over),
-            |_, _, _| vec![],
+            |g0, g1, over, told| Targets::custom_resolve_groups(d, p, r, g0, g1, over, told),
+            |_, _, _, _| vec![],
         ));
     }
 
@@ -665,8 +665,8 @@ impl RttSlot {
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
             cg.rebuild_resolve_groups(
-                |g0, g1, over| Targets::custom_resolve_groups(d, p, r, g0, g1, over),
-                |_, _, _| vec![],
+                |g0, g1, over, told| Targets::custom_resolve_groups(d, p, r, g0, g1, over, told),
+                |_, _, _, _| vec![],
             );
         }
         self.custom_generation = p.custom.generation();
@@ -1292,6 +1292,7 @@ impl Renderer {
             && let Some(cg) = &slot.custom_gbuf
         {
             self.record_custom_gbuf(e, cg, &slot.depth.view, Share::All, false);
+            self.record_told_light(e, cg, &cg.resolve_groups[probe_idx]);
         }
         let mut veil_drawn = false;
         {
@@ -1319,7 +1320,7 @@ impl Renderer {
                     (&slot.custom_gbuf, p.surface.custom_resolve_ready_pipe())
             {
                 pass.set_pipeline(resolve_pipe);
-                pass.set_bind_group(0, &cg.resolve_groups[probe_idx], &[]);
+                pass.set_bind_group(0, &cg.resolve_groups[probe_idx].resolve, &[]);
                 pass.draw(0..3, 0..1);
             }
             self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p), &b.plugin_frame[probe_idx], self.ground_lamps());

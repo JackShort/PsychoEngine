@@ -82,6 +82,81 @@ impl SurfaceLayers {
     }
 }
 
+/// The passes that find out about the light on the thin G-buffer, in their order, and how many
+/// words each writes for a pixel. The first writes the sun's shadow. A shadow lookup costs several
+/// times as much inside `custom_resolve`: so large a program keeps few pixels at work at once.
+pub const LIGHT_PASSES: [(&str, usize); 3] = [("custom_shade", 0), ("custom_bounce", 2), ("custom_lamps", 3)];
+/// The bindings that each of them reads, of those that `custom_resolve` reads.
+pub const LIGHT_READS: [&[u32]; 3] = [
+    &[0, 3, 37, 39, 50, 51, 54, 55],
+    &[0, 6, 50, 51, 54, 55, 63],
+    &[0, 13, 23, 28, 29, 33, 34, 44, 45, 46, 47, 50, 51, 54, 55, 56, 57, 58, 59],
+];
+/// All of these words.
+const LIGHT_WORDS: usize = 5;
+/// The words that `custom_lamps` reads. It writes the ones behind them.
+const LAMPS_READ: u32 = 2;
+/// What the pass `i` of `LIGHT_PASSES` draws into.
+pub fn light_formats(i: usize) -> Vec<w::TextureFormat> {
+    match LIGHT_PASSES[i].1 {
+        0 => vec![w::TextureFormat::R8Unorm],
+        words => vec![w::TextureFormat::R32Uint; words],
+    }
+}
+
+/// What those passes tell `custom_resolve`.
+pub struct ToldLight {
+    pub shade: w::TextureView,
+    pub words: w::TextureView,
+    /// The words that are there before the lamps.
+    pub before_lamps: w::TextureView,
+    each: [w::TextureView; LIGHT_WORDS],
+}
+impl ToldLight {
+    const BYTES: usize = 1 + 4 * LIGHT_WORDS;
+    fn new(d: &w::Device, width: u32, height: u32) -> Self {
+        let make = |label, layers, format| {
+            d.create_texture(&w::TextureDescriptor {
+                label: Some(label),
+                size: w::Extent3d { width, height, depth_or_array_layers: layers },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let shade = make("shadow on the thin G-buffer", 1, w::TextureFormat::R8Unorm);
+        let words = make("light on the thin G-buffer", LIGHT_WORDS as u32, w::TextureFormat::R32Uint);
+        let some = |dimension, base_array_layer, count| {
+            words.create_view(&w::TextureViewDescriptor { dimension: Some(dimension), base_array_layer, array_layer_count: Some(count), ..Default::default() })
+        };
+        Self {
+            shade: shade.create_view(&Default::default()),
+            words: some(w::TextureViewDimension::D2Array, 0, LIGHT_WORDS as u32),
+            before_lamps: some(w::TextureViewDimension::D2Array, 0, LAMPS_READ),
+            each: std::array::from_fn(|k| some(w::TextureViewDimension::D2, k as u32, 1)),
+        }
+    }
+    /// What the pass `i` of `LIGHT_PASSES` draws into.
+    pub fn color_attachments(&self, i: usize) -> Vec<Option<w::RenderPassColorAttachment<'_>>> {
+        let first: usize = LIGHT_PASSES[..i].iter().map(|p| p.1).sum();
+        let views = match LIGHT_PASSES[i].1 {
+            0 => std::slice::from_ref(&self.shade),
+            words => &self.each[first..first + words],
+        };
+        views.iter().map(|view| crate::gpu::attach(view, false)).collect()
+    }
+}
+/// The groups of `custom_resolve` and of the passes before it.
+#[derive(Clone)]
+pub struct ResolveGroups {
+    pub resolve: w::BindGroup,
+    pub light: [w::BindGroup; LIGHT_PASSES.len()],
+}
+
 /// Per-view (or per-RTT-slot) lazy thin G-buffer textures and per-probe-parity
 /// `custom_resolve` bind groups.
 pub struct CustomGbufTargets {
@@ -97,8 +172,9 @@ pub struct CustomGbufTargets {
     /// Whether layers gather here, and where.
     pub layered: bool,
     pub layers: SurfaceLayers,
-    pub resolve_groups: Vec<w::BindGroup>,
-    pub vm_resolve_groups: Vec<w::BindGroup>,
+    pub told: ToldLight,
+    pub resolve_groups: Vec<ResolveGroups>,
+    pub vm_resolve_groups: Vec<ResolveGroups>,
 }
 
 impl CustomGbufTargets {
@@ -133,15 +209,16 @@ impl CustomGbufTargets {
         width: u32,
         height: u32,
         layered: bool,
-        make_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers) -> Vec<w::BindGroup>,
-        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers) -> Vec<w::BindGroup>,
+        make_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers, &ToldLight) -> Vec<ResolveGroups>,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers, &ToldLight) -> Vec<ResolveGroups>,
     ) -> Self {
         let (gbuf0, gbuf0_view) = Self::create_layer(d, "custom material gbuf0", width, height);
         let (gbuf1, gbuf1_view) = Self::create_layer(d, "custom material gbuf1", width, height);
         let extent = if layered { (width, height) } else { (1, 1) };
         let layers = SurfaceLayers::new(d, extent.0, extent.1);
-        let resolve_groups = make_resolve(&gbuf0_view, &gbuf1_view, &layers);
-        let vm_resolve_groups = make_vm_resolve(&gbuf0_view, &gbuf1_view, &layers);
+        let told = ToldLight::new(d, width, height);
+        let resolve_groups = make_resolve(&gbuf0_view, &gbuf1_view, &layers, &told);
+        let vm_resolve_groups = make_vm_resolve(&gbuf0_view, &gbuf1_view, &layers, &told);
         let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(32);
         Self {
             size: (width, height),
@@ -152,6 +229,7 @@ impl CustomGbufTargets {
             bytes,
             layered,
             layers,
+            told,
             resolve_groups,
             vm_resolve_groups,
         }
@@ -163,23 +241,23 @@ impl CustomGbufTargets {
         self.size == size && (self.layered || !layered)
     }
     pub fn memory(&self) -> usize {
-        self.bytes + if self.layered { self.layers.bytes } else { 0 }
+        self.bytes + self.size.0 as usize * self.size.1 as usize * ToldLight::BYTES + if self.layered { self.layers.bytes } else { 0 }
     }
 
     pub fn rebuild_resolve_groups(
         &mut self,
-        make_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers) -> Vec<w::BindGroup>,
-        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers) -> Vec<w::BindGroup>,
+        make_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers, &ToldLight) -> Vec<ResolveGroups>,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers, &ToldLight) -> Vec<ResolveGroups>,
     ) {
-        self.resolve_groups = make_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers);
-        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers);
+        self.resolve_groups = make_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers, &self.told);
+        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers, &self.told);
     }
 
     pub fn rebuild_vm_resolve_groups(
         &mut self,
-        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers) -> Vec<w::BindGroup>,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView, &SurfaceLayers, &ToldLight) -> Vec<ResolveGroups>,
     ) {
-        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers);
+        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view, &self.layers, &self.told);
     }
 
     /// With `go_on` over what they hold.

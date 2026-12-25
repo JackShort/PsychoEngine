@@ -300,7 +300,7 @@ mod live_shader_tests {
         let cr = &base_map["custom_resolve:Fragment"];
         println!("custom_resolve (base): {cr:?}");
         assert!(cr.storage <= 4, "custom_resolve storage > 4: {cr:?}");
-        assert!(cr.sampled <= 11, "custom_resolve sampled > 11: {cr:?}");
+        assert!(cr.sampled <= 13, "custom_resolve sampled > 13: {cr:?}");
         assert!(cr.samplers <= 3, "custom_resolve samplers > 3: {cr:?}");
         assert!(cr.uniforms <= 3, "custom_resolve uniforms > 3: {cr:?}");
         assert_eq!(cr.storage_textures, 0);
@@ -316,10 +316,30 @@ mod live_shader_tests {
         let cr_rq = &rays_map["custom_resolve:Fragment"];
         println!("custom_resolve (+rays): {cr_rq:?}");
         assert!(cr_rq.storage <= 5, "custom_resolve+rays storage > 5: {cr_rq:?}");
-        assert!(cr_rq.sampled <= 11, "custom_resolve+rays sampled > 11: {cr_rq:?}");
+        assert!(cr_rq.sampled <= 13, "custom_resolve+rays sampled > 13: {cr_rq:?}");
         assert!(cr_rq.samplers <= 3, "custom_resolve+rays samplers > 3: {cr_rq:?}");
         assert!(cr_rq.uniforms <= 3, "custom_resolve+rays uniforms > 3: {cr_rq:?}");
         assert_eq!(cr_rq.storage_textures, 0);
+    }
+
+    /// The passes before `custom_resolve` get their bindings by a list, as each reads less.
+    #[test]
+    fn light_passes_read_what_their_lists_say() {
+        let plain = link_detail_and_virtual(include_str!("shaders/main.wgsl"), true, true, true);
+        let baked = crate::materials::link_baked(plain.clone());
+        for (name, source) in [("plain", link(&plain, true)), ("rays", link_ray_query(&plain)), ("baked", link(&baked, true)), ("baked rays", link_ray_query(&baked))] {
+            let entries = inspect_module(name, &source);
+            let resolve = &entries["custom_resolve:Fragment"].slots;
+            for (i, (pass, words)) in crate::custom_gbuf::LIGHT_PASSES.iter().enumerate() {
+                let reads = &entries[&format!("{pass}:Fragment")];
+                println!("{name} {pass}: {reads:?}");
+                assert!(reads.slots.iter().all(|slot| resolve.contains(slot)), "{pass} reads what custom_resolve does not");
+                let listed: Vec<_> = resolve.iter().copied().filter(|slot| crate::custom_gbuf::LIGHT_READS[i].contains(slot)).collect();
+                assert_eq!(reads.slots, listed, "{name} {pass}");
+                assert!(reads.storage <= 8 && reads.sampled <= 16);
+                assert_eq!(crate::custom_gbuf::light_formats(i).len(), (*words).max(1));
+            }
+        }
     }
 
     #[test]

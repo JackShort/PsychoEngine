@@ -154,6 +154,15 @@ pub fn raster_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,forma
 pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
  raster_with_constants(d,module,vs,Some(fs),formats,true,&features.constants())
 }
+/// The program that shades the thin G-buffer. See `TOLD` in main.wgsl.
+pub fn custom_resolve(d:&Device,module:&ShaderModule,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
+ let [absent]=features.constants();
+ raster_with_constants(d,module,"fullscreen",Some("custom_resolve"),formats,true,&[absent,("TOLD",1.)])
+}
+/// A pass over the screen that finds out about the light on the thin G-buffer.
+pub fn told_light(d:&Device,module:&ShaderModule,fs:&str,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
+ raster_with_constants(d,module,"fullscreen",Some(fs),formats,false,&features.constants())
+}
 pub fn forward_surface_timed(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->(w::RenderPipeline,CompileRecord){
  raster_with_constants_timed(d,module,vs,Some(fs),formats,true,&features.constants())
 }
@@ -216,6 +225,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let vis_resolve=fs==Some("vis_resolve");
  let custom_resolve=fs==Some("custom_resolve");
  let custom_gbuf=fs==Some("custom_gbuf_model");
+ let tells=matches!(fs,Some("custom_shade"|"custom_bounce"|"custom_lamps"));
  // Layers on surfaces gather colour times opacity, and in alpha what still shows through.
  let gathers=fs==Some("custom_layer_model");
  let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
@@ -231,7 +241,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // Deferred custom resolve writes color, motion, normals, scatter, and
      // indirect while preserving R32Uint coverage tags (`ColorWrites::empty()`).
      let hides=layer&&slot==1;
-     let writes=if depth_only{false}else if vis_resolve||custom_gbuf||gathers{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve||transparent};
+     let writes=if depth_only{false}else if vis_resolve||custom_gbuf||gathers||tells{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve||transparent};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.

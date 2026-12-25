@@ -19,8 +19,11 @@ use wgpu::{self as w, naga};
 pub(crate) const FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 /// Sorts the pixels of the screen by material, so that each only runs its own.
 const SORT: w::TextureFormat = w::TextureFormat::Depth32Float;
-/// Bits of a note that tell the object. The others tell the material. Match notes.wgsl.
+/// Bits of a note that tell the object. Those above tell the material, and the last whether the
+/// object is a `plain_model`. Match notes.wgsl.
 const OBJECT_BITS: u32 = 22;
+/// What the last bit adds to the number of a material.
+pub(crate) const PLAIN: u32 = 1 << (31 - OBJECT_BITS);
 /// Marks an object that a cut draws. Match notes.wgsl.
 pub(crate) const CUT: u32 = 1 << 31;
 /// More slopes than this would hold too many values at once. No material of ours comes near.
@@ -40,7 +43,7 @@ pub(crate) fn served(d: &w::Device) -> bool {
 }
 /// Whether notes can tell all of these objects and materials apart.
 pub(crate) fn fits(objects: usize, masters: impl IntoIterator<Item = u32>) -> bool {
-    objects < (1 << OBJECT_BITS) - 1 && masters.into_iter().all(|m| m < 1 << (32 - OBJECT_BITS))
+    objects < (1 << OBJECT_BITS) - 1 && masters.into_iter().all(|m| m < PLAIN)
 }
 
 fn word(c: u8) -> bool {
@@ -205,6 +208,8 @@ impl Writer<'_> {
     }
 }
 
+/// See custom_gbuf.wgsl.
+const NOT_PLAIN: &str = "const PLAIN:bool=false;";
 /// Where the first two copies of `told_surface` may stop.
 const SPOKEN: &str = "/*OE_MATERIAL_HAS_SPOKEN*/";
 
@@ -220,6 +225,11 @@ pub(crate) fn source(linked: &str, tiles: bool) -> Result<String, String> {
         }
         src = src.replace(&head, &format!("fn {name}(inst:u32,corner:u32)"));
     }
+    // Pipelines of it may say that they only ever see such models.
+    if src.matches(NOT_PLAIN).count() != 1 {
+        return Err("the program does not say whether its models are plain".into());
+    }
+    src = src.replace(NOT_PLAIN, "override PLAIN:bool=false;");
     let copies = copies(&src)?;
     let (fields, out) = if tiles {
         ("@location(2) tiles:u32,", "out.tiles=virtual_request_grad_local(v,by.dx,by.dy,by.ds,by.dt,by.ldx,by.ldy);")
@@ -368,14 +378,17 @@ fn copies(src: &str) -> Result<String, String> {
 /// What draws one material in this way: `note` along with the depth, and `fill` over the screen.
 pub(crate) struct Programs {
     pub note: w::RenderPipeline,
-    pub fill: w::RenderPipeline,
+    /// For any model, and for a `plain_model`.
+    pub fill: [w::RenderPipeline; 2],
 }
 impl Programs {
     pub fn new(d: &w::Device, linked: &str, tiles: bool) -> Result<(Self, [CompileRecord; 3]), String> {
         let (module, a) = module_timed(d, "geometry drawn once", source(linked, tiles)?);
         let (note, b) = raster_timed(d, &module, "visual_note", Some("note"), &[FORMAT], true);
         let start = crate::timestamp();
-        let fill = over_screen(d, "surface from notes", &module, ["screen_note", "custom_gbuf_noted"], tiles, true);
+        let stages = ["screen_note", "custom_gbuf_noted"];
+        let fill = [("surface from notes", false), ("surface of plain models from notes", true)]
+            .map(|(label, plain)| over_screen(d, label, &module, stages, tiles, Some(plain)));
         let c = CompileRecord { elapsed_ms: (crate::timestamp() - start).max(0.), dxil: Default::default() };
         Ok((Self { note, fill }, [a, b, c]))
     }
@@ -390,14 +403,25 @@ fn formats(tiles: bool) -> Vec<w::TextureFormat> {
     }
     list
 }
-/// A pipeline of the pass over the screen. One that `fills` runs where the sorted depth is its own.
-fn over_screen(d: &w::Device, label: &str, module: &w::ShaderModule, [vertex, fragment]: [&str; 2], tiles: bool, fills: bool) -> w::RenderPipeline {
+/// A pipeline of the pass over the screen. One that `fills` runs where the sorted depth is its own,
+/// and says whether it does so for plain models only.
+fn over_screen(
+    d: &w::Device,
+    label: &str,
+    module: &w::ShaderModule,
+    [vertex, fragment]: [&str; 2],
+    tiles: bool,
+    fills: Option<bool>,
+) -> w::RenderPipeline {
+    let constants: &[(&str, f64)] = if fills == Some(true) { &[("PLAIN", 1.)] } else { &[] };
+    let compilation_options = w::PipelineCompilationOptions { constants, ..Default::default() };
+    let fills = fills.is_some();
     let write_mask = if fills { w::ColorWrites::ALL } else { w::ColorWrites::empty() };
     let targets: Vec<_> = formats(tiles).into_iter().map(|format| Some(w::ColorTargetState { format, blend: None, write_mask })).collect();
     d.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
-        vertex: w::VertexState { module, entry_point: Some(vertex), compilation_options: Default::default(), buffers: &[] },
+        vertex: w::VertexState { module, entry_point: Some(vertex), compilation_options: compilation_options.clone(), buffers: &[] },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
             format: SORT,
@@ -407,7 +431,7 @@ fn over_screen(d: &w::Device, label: &str, module: &w::ShaderModule, [vertex, fr
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: Some(w::FragmentState { module, entry_point: Some(fragment), compilation_options: Default::default(), targets: &targets }),
+        fragment: Some(w::FragmentState { module, entry_point: Some(fragment), compilation_options, targets: &targets }),
         multiview_mask: None,
         cache: None,
     })
@@ -427,7 +451,7 @@ const SORTER: &str = "
 /// What sorts the pixels of the screen by material, without and with tile feedback.
 pub(crate) fn sorters(d: &w::Device) -> [w::RenderPipeline; 2] {
     let (module, _) = module_timed(d, "notes by material", SORTER.into());
-    [false, true].map(|tiles| over_screen(d, "notes by material", &module, ["screen", "sort_notes"], tiles, false))
+    [false, true].map(|tiles| over_screen(d, "notes by material", &module, ["screen", "sort_notes"], tiles, None))
 }
 
 /// The notes of one view, and what reads them.
@@ -438,7 +462,7 @@ pub(crate) struct View {
     /// Without and with tile feedback.
     pub sorted: [w::BindGroup; 2],
     /// Per material.
-    pub groups: BTreeMap<u32, w::BindGroup>,
+    pub groups: BTreeMap<u32, [w::BindGroup; 2]>,
     /// What the groups were made of.
     depth: w::TextureView,
     parts: [w::Buffer; 4],
@@ -496,10 +520,12 @@ impl View {
         }
         for (master, programs) in masters {
             v.groups.entry(master).or_insert_with(|| {
-                d.create_bind_group(&w::BindGroupDescriptor {
-                    label: Some("notes"),
-                    layout: &programs.fill.get_bind_group_layout(1),
-                    entries: &[tex(0, &v.notes), tex(1, &v.depth), buf(2, &v.parts[0]), buf(3, &v.parts[1]), buf(4, &v.parts[2]), buf(5, &v.parts[3])],
+                programs.fill.each_ref().map(|fill| {
+                    d.create_bind_group(&w::BindGroupDescriptor {
+                        label: Some("notes"),
+                        layout: &fill.get_bind_group_layout(1),
+                        entries: &[tex(0, &v.notes), tex(1, &v.depth), buf(2, &v.parts[0]), buf(3, &v.parts[1]), buf(4, &v.parts[2]), buf(5, &v.parts[3])],
+                    })
                 })
             });
         }

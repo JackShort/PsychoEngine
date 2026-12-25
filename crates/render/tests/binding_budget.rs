@@ -290,7 +290,7 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
     assert!(ssgi.sampled <= 6 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
     for (name, (c, _)) in &all {
         if name.starts_with("vis_raster/") {
-            assert!(c.storage <= 7, "{name}: {c:?}");
+            assert!(c.storage <= 8, "{name}: {c:?}");
             assert!(c.storage_textures <= 2, "{name}: {c:?}");
         }
         if name.starts_with("refinement/") {
@@ -650,7 +650,7 @@ fn custom_gbuf_and_custom_resolve_stay_within_phase3_budgets() {
         ("forward+tiles+rays/custom_resolve:Fragment", &all["forward+tiles+rays/custom_resolve:Fragment"], 5),
     ] {
         assert!(c.storage <= max_storage, "{label} storage: {c:?}");
-        assert!(c.sampled <= 9, "{label} sampled: {c:?}");
+        assert!(c.sampled <= 11, "{label} sampled: {c:?}");
         assert!(c.samplers <= 3, "{label} samplers: {c:?}");
         assert!(c.uniforms <= 3, "{label} uniforms: {c:?}");
         assert_eq!(c.storage_textures, 0, "{label} storage_textures: {c:?}");

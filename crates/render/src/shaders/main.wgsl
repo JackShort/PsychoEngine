@@ -2027,14 +2027,50 @@ struct LitInput{
    body_dye:vec3f, body_data:vec2f,
    dx:vec3f, dy:vec3f, ds:vec2f, dt:vec2f, bend_x:vec3f, bend_y:vec3f,
 }
-fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
+// Whether this program only shades pixels of the thin G-buffer, whose light
+// passes of their own have found out about. A constant of the pipeline, so that
+// the program leaves out how the others light a surface, and what the thin
+// G-buffer has no room for: skin, hair, glass, eyes, baked light and screens.
+override TOLD:bool=false;
+struct ToldLight{shade:f32,bounce:vec3f,toward:vec3f,diffuse:vec3f,glossy:vec3f,coat:vec3f}
+var<private> told_light:ToldLight;
+const PLAIN_BOUNCE:vec3f=vec3f(.296,.321,.351);
+// Folds I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for first-order probe
+// irradiance. This also broadens tap selection on thin foliage, with one
+// gather for both sides.
+const THIN_BOTH:f32=(1.-.56)/(1.+.56);
+// The roughness of a highlight, wider by how much the normals of a pixel vary.
+fn lobe_rough(rough:f32,varies:f32,relief:f32)->f32{return sqrt(clamp(rough*rough+min(varies,.18)+relief,.0016,1.));}
+// The lobe's dominant direction, which leans from the mirror towards the
+// normal as the lobe widens (Lagarde and de Rousiers 2014).
+fn gather_normal(n:vec3f,lobe_n:vec3f,V:vec3f,spec_rough:f32)->vec3f{
+   let alpha=spec_rough*spec_rough;
+   return normalize(mix(n,reflect(-V,lobe_n),(1.-alpha)*(sqrt(1.-alpha)+alpha)));
+}
+fn surface_f0(base:vec3f,metal:f32,wetness:f32)->vec3f{return mix(vec3f(.039+.039*wetness),base,metal);}
+// The share of the sun's light that a matte surface takes up. Reflection and
+// transmission integrate opposite hemispheres. Approximate the broad lobe with
+// wrapped cosines and a narrow forward-scatter peak.
+fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
+   let ndl=dot(n,f.sun.xyz);
+   if !canopy{return vec3f(sat(ndl)+trans*sat(-ndl));}
+   let facing=smoothstep(-.49,.49,dot(n,V));
+   let front=sat((.19+ndl)*(1./1.19));
+   let back=sat((.19-ndl)*(1./1.19));
+   let forward=sq(sq(sat(.5-.5*dot(f.sun.xyz,V))));
+   let through=vec3f(.96,1.,.64)*(.52+.47*forward);
+   return vec3f(mix(back,front,facing))+through*mix(front,back,facing);
+}
+fn shade_lit_surface(s:LitInput,of_model:bool,of_living:bool,of_deep:bool)->Pixel{
+   let model_slot=of_model||TOLD;let living=of_living&&!TOLD;let deep=of_deep&&!TOLD;
+   let lightmapped=s.lightmapped&&!TOLD;
    let p=s.p;let V=s.V;let dist=s.dist;let kind=s.kind;
    let built=select(kind,0u,model_slot);
    let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
    let base=s.base;let ao=s.ao;let rough=s.rough;let metal=s.metal;let wetness=s.wetness;
    let allow_light=s.allow_light;let layer=s.layer;
-   let canopy=s.canopy;let organic=s.organic;let cloth=s.cloth;let body=s.body;
-   let fibre_strand=s.fibre_strand;let flesh=s.flesh;
+   let canopy=s.canopy;let organic=s.organic;let cloth=s.cloth&&!TOLD;let body=s.body&&!TOLD;
+   let fibre_strand=s.fibre_strand&&!TOLD;let flesh=s.flesh&&!TOLD;
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    var c:vec3f;
    var color_alpha:f32;
@@ -2070,26 +2106,23 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        color_alpha=select(0.,-max(.001,dist),is_viewmodel);
    }else{
        let spread=min(2.*s.spec_var,.18)+s.relief;
-       let spec_rough=sqrt(clamp(rough*rough+spread,.0016,1.));
+       let spec_rough=lobe_rough(rough,2.*s.spec_var,s.relief);
        // Gather first so sun, shadow and local light results need not stay
        // live across the eight probe taps.
-       var bounce=vec3f(.296,.321,.351);
-       // Fold I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for
-       // first-order probe irradiance. This also broadens tap selection
-       // on thin foliage, with one gather for both sides.
-       let diffuse_n=select(macro_n,n*((1.-.56)/(1.+.56)),canopy);
-       // The probe light a glossy lobe gathers, read from the same taps about
-       // the lobe's dominant direction, which leans from the mirror towards
-       // the normal as the lobe widens (Lagarde and de Rousiers 2014).
+       var bounce=PLAIN_BOUNCE;
+       let diffuse_n=select(macro_n,n*THIN_BOTH,canopy);
+       // The probe light a glossy lobe gathers comes from the same taps.
        // An anisotropic lobe reflects about a normal bent toward its stretch.
-       let lobe_alpha=spec_rough*spec_rough;
        let lobe_n=select(n,lobe_normal_about(n,V,spec_rough,s.detail_axis),deep&&s.detail_axis.w>0.);
-       let gather_n=normalize(mix(n,reflect(-V,lobe_n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
+       let gather_n=gather_normal(n,lobe_n,V,spec_rough);
        var toward=bounce;
-       if s.lightmapped{
+       if lightmapped{
            bounce=s.baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
            toward=bounce;
-       }/*OE_BAKED_BOUNCE*/else if allow_light{
+       }/*OE_BAKED_BOUNCE*/else if TOLD{
+           bounce=told_light.bounce;
+           toward=told_light.toward;
+       }else if allow_light{
            // Beyond the probe grids this is the directional sky.
            let pair=indirect_pair(p,diffuse_n,gather_n);
            bounce=pair.n;
@@ -2123,18 +2156,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            skin.back=gn;
        }
        let trans=select(0.,.29,organic||cloth||built==11u);
-       // Reflection and transmission integrate opposite hemispheres. Approximate
-       // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
        let leaf_dot=dot(n,V);
-       var lambert=vec3f(sat(ndl)+trans*sat(-ndl));
-       if canopy{
-           let facing=smoothstep(-.49,.49,leaf_dot);
-           let front=sat((.19+ndl)*(1./1.19));
-           let back=sat((.19-ndl)*(1./1.19));
-           let forward=sq(sq(sat(.5-.5*dot(f.sun.xyz,V))));
-           let through=vec3f(.96,1.,.64)*(.52+.47*forward);
-           lambert=vec3f(mix(back,front,facing))+through*mix(front,back,facing);
-       }
+       var lambert=sun_wrap(n,V,trans,canopy);
        // The sun reaches the far side of an ear unless something else shades
        // that side. The near side's own shadow says nothing of it, so thin skin
        // asks twice, through the one lookup the shader holds.
@@ -2150,7 +2173,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            fade=hair_sun(p,shadow_n,base,s.pos_xy);
            shades.x=dot(fade.xyz,vec3f(1./3.));
        }
-       if allow_light&&fade.w<1.{
+       if TOLD{shades.x=told_light.shade;}
+       else if allow_light&&fade.w<1.{
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
@@ -2161,7 +2185,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        }
        let shade=shades.x*s.shadow_factor;
        let backlit=select(vec3f(0.),crossing*shades.y,lit_behind);
-       var f0=mix(vec3f(.039+.039*wetness),base,metal);
+       var f0=surface_f0(base,metal,wetness);
        if layer.family==2u||layer.family==3u||layer.family==4u{
            f0=mix(f0,vec3f(layer.reflectance),layer.weight);
        }
@@ -2190,12 +2214,16 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        let coat_f0=s.coat_f0;
        let coat_tint=s.coat_tint;
        let coat_n=s.coat_n;
-       let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*s.coat_var,.18),.0016,1.));
+       let coat_r=lobe_rough(coat_r_base,2.*s.coat_var,0.);
        // The coat walks the lamps again, through the one call the shader holds.
        var tress:Tress;
        var coat_lamps=vec3f(0.);
        let axis_weight=lobe_axis.w;
-       for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
+       if TOLD{
+           tress.surface.diffuse=told_light.diffuse;
+           tress.surface.glossy=told_light.glossy;
+           coat_lamps=told_light.coat;
+       }else{for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
            let top=slab==1u;
            if top{lobe_axis.w=0.;}
            let slab_rough=select(spec_rough,coat_r,top);
@@ -2205,7 +2233,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
                skin,select(tight,coat_r,top),select(broad,coat_r,top),strand,base,under,select(thin,1.,top),
                select(0.,base_irrad*sat(slab_rough*2.),f.settings.z==0u),s.pos_xy);
            if top{coat_lamps=got.surface.glossy;}else{tress=got;}
-       }
+       }}
        lobe_axis.w=axis_weight;
        let local=tress.surface;
        // A full metal keeps some matte light, so that it reads without much to
@@ -2213,7 +2241,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        let conducts=model_slot&&layer.family==0u&&layer.weight>0.;
        let diffuse=base*(1.-metal*select(.698,1.,conducts));
        var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
-       var gi=select(diffuse*bounce*ao,s.baked_indirect,s.lightmapped);
+       var gi=select(diffuse*bounce*ao,s.baked_indirect,lightmapped);
        var diffuse_tint=diffuse*ao;
        if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);diffuse_tint*=vec3f(1.)+vec3f(.52,.56,.43);}
        // A fibre mirrors the view into a cone around itself, not across a surface.
@@ -2273,7 +2301,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        //   Stage 2: Optional fuzz / sheen slab (`SheenSlab`) attenuating base energy-conservingly
        //   Stage 3: Optional top clearcoat slab (`CoatSlab`, Eye cornea, or legacy Clearcoat)
        //            attenuating (base + sheen) by `(1 - w * F_coat) * mix(1, tint, w)`
-       if model_slot&&layer.family==2u{
+       if model_slot&&layer.family==2u&&!TOLD{
            // The transparent pipeline uses straight alpha. Preserve the
            // reflected lobe as the destination shows through at grazing angles.
            let pane=pane_alpha(layer,abs(dot(gn,V)));
@@ -2343,7 +2371,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        }
        // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
        // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
-       if s.coat_is_cornea{
+       if s.coat_is_cornea&&!TOLD{
            spec*=1.-s.detail_iris;
            ambient_spec*=1.-s.detail_iris;
            spec_weight*=1.-s.detail_iris;
@@ -2365,7 +2393,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            ambient_spec=ambient_spec*beneath+coat_env_spec;
            spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
        }
-       if s.rtt_screen{
+       if s.rtt_screen&&!TOLD{
            direct=vec3f(0.);
            gi=vec3f(0.);
        }
@@ -2417,7 +2445,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
           // share of the reflection that traced hits and box probes replace.
           case 24u:{
              let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
-             let modelled=!(layered||canopy||organic||body||s.lightmapped||spec_scale!=1.||built==15u);
+             let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
              c=vec3f(select(0.,1.,modelled),local_env.a,0.);
           }
           default:{}
@@ -2439,7 +2467,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
        if flesh{reflection*=layer.rough;}
        if glossy_note!=0u{reflection=0.;}
-       let gi_ok=allow_light&&!s.lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       let gi_ok=allow_light&&!lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
        /*OE_GLOSSY_DITHER*/
        indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&(!is_viewmodel||glossy_note!=0u));
    }
@@ -2608,82 +2636,142 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
 fn layer_linear(c:vec3f)->vec3f{
    return select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
 }
-@fragment fn custom_resolve(q:Quad)->Pixel{
+// What the thin G-buffer holds of a pixel, with the layers that lie on it.
+struct ThinPixel{
+   p:vec3f, V:vec3f, dist:f32, axial:f32, n:vec3f, gn:vec3f,
+   base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32, spec_var:f32,
+   vel:vec2f, reactive:f32, emission:vec3f,
+   flags:u32, coat_w:f32, coat_r:f32, sheen_w:f32, sheen_r:f32, layer:Coating,
+}
+fn thin_pixel(q:Quad)->ThinPixel{
    let px=vec2i(q.pos.xy);
    let g0=textureLoad(vis_gbuf0,px,0);
-   if g0.x==0u{discard;}
    let g1=textureLoad(vis_gbuf1,px,0);
+   var t:ThinPixel;
    // The free sign of the depth marks a model that casts no shadow.
-   let z=bitcast<f32>(g0.x&0x7fffffffu);
-   let axial=camera_axial(z);
-   let ray=camera_ray(q.uv);
-   let dir=ray*axial;
-   let p=f.eye.xyz+dir;
-   let dist=length(dir);
-   let V=-dir/max(.001,dist);
-   var n=vis_oct_decode(unpack2x16snorm(g0.y));
+   t.axial=camera_axial(bitcast<f32>(g0.x&0x7fffffffu));
+   let dir=camera_ray(q.uv)*t.axial;
+   t.p=f.eye.xyz+dir;
+   t.dist=length(dir);
+   t.V=-dir/max(.001,t.dist);
+   t.n=vis_oct_decode(unpack2x16snorm(g0.y));
    let base_ao=unpack4x8unorm(g0.z);
-   var base=base_ao.rgb*base_ao.rgb;
-   let ao=base_ao.a;
+   t.base=base_ao.rgb*base_ao.rgb;
+   t.ao=base_ao.a;
    let rmvw=unpack4x8unorm(g0.w);
-   var rough=rmvw.x;
-   var metal=rmvw.y;
-   var spec_var=rmvw.z*.09;
-   var wetness=rmvw.w;
-   let vel=unpack2x16float(g1.x);
-   var emission=unpack_rgb9e5(g1.y);
+   t.rough=rmvw.x;
+   t.metal=rmvw.y;
+   t.spec_var=rmvw.z*.09;
+   t.wetness=rmvw.w;
+   t.vel=unpack2x16float(g1.x);
+   t.emission=unpack_rgb9e5(g1.y);
    let cs=unpack4x8unorm(g1.z);
-   let gn=unpack_oct2x8(g1.w&0xffffu);
-   let reactive=f32((g1.w>>16u)&255u)*(1./255.);
-   let flags=g1.w>>24u;
-   let unlit=(flags&CGBUF_UNLIT)!=0u;
-   let canopy=(flags&CGBUF_CANOPY)!=0u;
-   let organic=(flags&CGBUF_ORGANIC)!=0u;
-   let allow_light=(flags&CGBUF_ALLOW_LIGHT)!=0u;
-   let has_coat=(flags&CGBUF_HAS_COAT)!=0u;
-   let has_sheen=(flags&CGBUF_HAS_SHEEN)!=0u;
-   let is_fabric=(flags&CGBUF_FABRIC)!=0u;
-   var coat_w=select(0.,cs.x,has_coat);
-   let coat_r_base=cs.y;
-   var sheen_w=select(0.,cs.z,has_sheen);
-   let sheen_r=select(.5,cs.w,has_sheen);
-   let fabric_w=select(cs.z,1.,has_sheen);
-   let fabric_r=select(cs.w,rough,has_sheen);
-   if !unlit&&textureDimensions(surface_layers).x>1u&&(f.shading.y&SHADE_VIEWMODEL)==0u{
+   t.gn=unpack_oct2x8(g1.w&0xffffu);
+   t.reactive=f32((g1.w>>16u)&255u)*(1./255.);
+   t.flags=g1.w>>24u;
+   let has_sheen=(t.flags&CGBUF_HAS_SHEEN)!=0u;
+   t.coat_w=select(0.,cs.x,(t.flags&CGBUF_HAS_COAT)!=0u);
+   t.coat_r=cs.y;
+   t.sheen_w=select(0.,cs.z,has_sheen);
+   t.sheen_r=select(.5,cs.w,has_sheen);
+   let fabric=vec2f(select(cs.z,1.,has_sheen),select(cs.w,t.rough,has_sheen));
+   if (t.flags&CGBUF_UNLIT)==0u&&textureDimensions(surface_layers).x>1u&&(f.shading.y&SHADE_VIEWMODEL)==0u{
        let over=textureLoad(surface_layers,px,0,0);
        let left=over.a;
        if left<1.{
            let bent=textureLoad(surface_layers,px,1,0).xyz*2.-(1.-left);
            let told=textureLoad(surface_layers,px,2,0).xyz;
-           base=base*left+layer_linear(over.rgb);
-           n=normalize(n*left+bent+vec3f(0.,1e-6,0.));
-           rough=rough*left+told.x;metal=metal*left+told.y;wetness=wetness*left+told.z;
-           emission=emission*left+textureLoad(surface_glow,px,0).rgb;
-           spec_var*=left;coat_w*=left;sheen_w*=left;
+           t.base=t.base*left+layer_linear(over.rgb);
+           t.n=normalize(t.n*left+bent+vec3f(0.,1e-6,0.));
+           t.rough=t.rough*left+told.x;t.metal=t.metal*left+told.y;t.wetness=t.wetness*left+told.z;
+           t.emission=t.emission*left+textureLoad(surface_glow,px,0).rgb;
+           t.spec_var*=left;t.coat_w*=left;t.sheen_w*=left;
        }
    }
-   var layer=Coating(0u,0.,0.,.04);
-   if is_fabric{layer=Coating(5u,fabric_w,fabric_r,.04);}
-   else if (flags&CGBUF_CONDUCTOR)!=0u{layer.weight=1./127.;}
+   t.layer=Coating(0u,0.,0.,.04);
+   if (t.flags&CGBUF_FABRIC)!=0u{t.layer=Coating(5u,fabric.x,fabric.y,.04);}
+   else if (t.flags&CGBUF_CONDUCTOR)!=0u{t.layer.weight=1./127.;}
+   return t;
+}
+// The light on the pixels of the thin G-buffer comes in three passes before
+// `custom_resolve`: the sun's shadow, the light of the probes, and the lamps.
+// A large program keeps few pixels at work at once, so a shadow lookup costs
+// several times as much inside it as in a program of its own.
+@group(0) @binding(56) var told_shade:texture_2d<f32>;
+// 0 and 1 hold the probes' light about the normal and about the mirror
+// direction. 2 to 4 hold the lamps: diffuse, highlights, and those of a coat.
+@group(0) @binding(57) var told_words:texture_2d_array<u32>;
+fn thin_lit(q:Quad)->bool{
+   return textureLoad(vis_gbuf0,vec2i(q.pos.xy),0).x!=0u&&((textureLoad(vis_gbuf1,vec2i(q.pos.xy),0).w>>24u)&CGBUF_UNLIT)==0u;
+}
+@fragment fn custom_shade(q:Quad)->@location(0) vec4f{
+   if !thin_lit(q){return vec4f(1.);}
+   let t=thin_pixel(q);
+   if (t.flags&CGBUF_ALLOW_LIGHT)==0u{return vec4f(1.);}
+   let ndl=dot(t.n,f.sun.xyz);
+   // What faces away from the sun needs no shadow, unless light wraps around
+   // it or shines through.
+   let wraps=CGBUF_CANOPY|CGBUF_ORGANIC|CGBUF_FABRIC|CGBUF_HAS_COAT|CGBUF_HAS_SHEEN;
+   if ndl<=0.&&(t.flags&wraps)==0u&&f.settings.z==0u{return vec4f(0.);}
+   let n=select(t.n,t.n*clamp(ndl*5.,-1.,1.),(t.flags&CGBUF_CANOPY)!=0u);
+   return vec4f(umbra(t.p,n,true,q.pos.xy));
+}
+struct BounceOut{@location(0) n:u32,@location(1) r:u32}
+@fragment fn custom_bounce(q:Quad)->BounceOut{
+   if !thin_lit(q){return BounceOut(0u,0u);}
+   let t=thin_pixel(q);
+   if (t.flags&CGBUF_ALLOW_LIGHT)==0u{let plain=pack_rgb9e5(PLAIN_BOUNCE);return BounceOut(plain,plain);}
+   let pair=indirect_pair(t.p,select(t.n,t.n*THIN_BOTH,(t.flags&CGBUF_CANOPY)!=0u),gather_normal(t.n,t.n,t.V,lobe_rough(t.rough,2.*t.spec_var,0.)));
+   return BounceOut(pack_rgb9e5(pair.n),pack_rgb9e5(pair.r));
+}
+struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) coat:u32}
+@fragment fn custom_lamps(q:Quad)->LampsOut{
+   if f.counts.z==0u||!thin_lit(q){return LampsOut(0u,0u,0u);}
+   let t=thin_pixel(q);
+   let px=vec2i(q.pos.xy);
+   let canopy=(t.flags&CGBUF_CANOPY)!=0u;
+   let organic=(t.flags&CGBUF_ORGANIC)!=0u;
+   let sunlit=scene_sun(t.p)*textureLoad(told_shade,px,0).x*sun_wrap(t.n,t.V,select(0.,.29,organic),canopy);
+   let floor_irrad=luma(sunlit)+luma(unpack_rgb9e5(textureLoad(told_words,px,0,0).x)*t.ao)*PI;
+   let skin=Flesh();
+   var out:LampsOut;
+   for(var slab=0u;slab<select(1u,2u,(t.flags&CGBUF_HAS_COAT)!=0u);slab++){
+       let top=slab==1u;
+       let rough=lobe_rough(select(t.rough,t.coat_r,top),2.*t.spec_var,0.);
+       let got=lamp_light(t.p,t.n,t.gn,t.V,select(surface_f0(t.base,t.metal,t.wetness),vec3f(.04),top),rough,0u,
+           skin,rough,rough,vec3f(0.,1.,0.),t.base,t.layer,1.,select(0.,floor_irrad*sat(rough*2.),f.settings.z==0u),q.pos.xy);
+       if top{out.coat=pack_rgb9e5(got.surface.glossy);}
+       else{out.diffuse=pack_rgb9e5(got.surface.diffuse);out.glossy=pack_rgb9e5(got.surface.glossy);}
+   }
+   return out;
+}
+@fragment fn custom_resolve(q:Quad)->Pixel{
+   let px=vec2i(q.pos.xy);
+   let word=textureLoad(vis_gbuf0,px,0).x;
+   if word==0u{discard;}
+   let t=thin_pixel(q);
+   told_light=ToldLight(textureLoad(told_shade,px,0).x,
+       unpack_rgb9e5(textureLoad(told_words,px,0,0).x),unpack_rgb9e5(textureLoad(told_words,px,1,0).x),
+       unpack_rgb9e5(textureLoad(told_words,px,2,0).x),unpack_rgb9e5(textureLoad(told_words,px,3,0).x),unpack_rgb9e5(textureLoad(told_words,px,4,0).x));
    let lit=LitInput(
-       q.pos.xy, 1./max(axial,1e-5),
-       p, V, dist,
-       n, gn, n,
-       base, ao, rough, metal, wetness, spec_var,
-       64u, allow_light, unlit, canopy, organic, false,
-       false, false, false, layer,
-       emission, false, vec3f(0.), false,
-       sheen_w, sheen_r, vec3f(1.),
-       has_coat, coat_w, coat_r_base, .04, vec3f(1.),
-       n, spec_var, false,
-       vel, reactive,
+       q.pos.xy, 1./max(t.axial,1e-5),
+       t.p, t.V, t.dist,
+       t.n, t.gn, t.n,
+       t.base, t.ao, t.rough, t.metal, t.wetness, t.spec_var,
+       64u, (t.flags&CGBUF_ALLOW_LIGHT)!=0u, (t.flags&CGBUF_UNLIT)!=0u, (t.flags&CGBUF_CANOPY)!=0u, (t.flags&CGBUF_ORGANIC)!=0u, false,
+       false, false, false, t.layer,
+       t.emission, false, vec3f(0.), false,
+       t.sheen_w, t.sheen_r, vec3f(1.),
+       (t.flags&CGBUF_HAS_COAT)!=0u, t.coat_w, t.coat_r, .04, vec3f(1.),
+       t.n, t.spec_var, false,
+       t.vel, t.reactive,
        1., vec4f(0.), 0.,
        1., 0., 1.,
        vec3f(0.), 1., 0., false,
        vec3f(0.), vec2f(0.),
        vec3f(0.), vec3f(0.), vec2f(0.), vec2f(0.), vec3f(0.), vec3f(0.),
    );
-   return without_shadow(shade_lit_surface(lit,true,false,false),(g0.x>>31u)!=0u);
+   return without_shadow(shade_lit_surface(lit,true,false,false),(word>>31u)!=0u);
 }
 struct VisPixel{
    @location(0) color:vec4f,

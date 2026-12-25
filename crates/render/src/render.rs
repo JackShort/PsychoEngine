@@ -140,7 +140,8 @@ struct SurfacePrograms{
     ray_queries:bool,
     signals:opaque::Demand,
     forward:ForwardFeatures,
-    custom_resolve:std::sync::OnceLock<RenderPipeline>,
+    /// `custom_resolve`, and the passes before it that find out about the light.
+    custom_resolve:std::sync::OnceLock<(RenderPipeline,[RenderPipeline;3])>,
     visuals:Option<VisualPrograms>,
     fixed:[RenderPipeline;2],
     coverage:[RenderPipeline;2],sky:RenderPipeline,scenery:RenderPipeline,
@@ -149,6 +150,10 @@ struct SurfacePrograms{
     /// The module of every pipeline here, for the kinds compiled later and lazy `custom_resolve`.
     lighting:w::ShaderModule,
     kinds:[Option<RenderPipeline>;Kind::ALL.len()],
+}
+fn resolve_pipelines(d:&Device,lighting:&w::ShaderModule,formats:&[w::TextureFormat],forward:ForwardFeatures)->(RenderPipeline,[RenderPipeline;3]){
+    (crate::gpu::custom_resolve(d,lighting,formats,forward),
+     std::array::from_fn(|i|crate::gpu::told_light(d,lighting,crate::custom_gbuf::LIGHT_PASSES[i].0,&crate::custom_gbuf::light_formats(i),forward)))
 }
 impl SurfacePrograms{
  fn kind(&self,kind:Kind)->Option<&RenderPipeline>{self.kinds[kind as usize].as_ref()}
@@ -176,7 +181,7 @@ impl SurfacePrograms{
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
           lighting.clone(),
           Kind::ALL.map(|kind|(wanted.has(kind)&&!matches!(kind,Kind::Clouds|Kind::LitGround|Kind::Cloth)&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,&signals,forward))),
-          want_custom_resolve.then(||forward_surface(d,lighting,"fullscreen","custom_resolve",attachments,forward)),
+          want_custom_resolve.then(||resolve_pipelines(d,lighting,attachments,forward)),
        )
     };
     #[cfg(not(target_arch="wasm32"))]
@@ -188,11 +193,11 @@ impl SurfacePrograms{
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
     Self{detail,rtt,ray_queries,signals,forward,custom_resolve,visuals,fixed,coverage,sky,scenery,lighting,kinds,gather}
  }
- pub(super) fn custom_resolve(&self,d:&Device)->&RenderPipeline{
-    self.custom_resolve.get_or_init(||forward_surface(d,&self.lighting,"fullscreen","custom_resolve",self.signals.formats(),self.forward))
+ pub(super) fn custom_resolve(&self,d:&Device)->&(RenderPipeline,[RenderPipeline;3]){
+    self.custom_resolve.get_or_init(||resolve_pipelines(d,&self.lighting,self.signals.formats(),self.forward))
  }
  pub(super) fn custom_resolve_ready_pipe(&self)->Option<&RenderPipeline>{
-    self.custom_resolve.get()
+    self.custom_resolve.get().map(|p|&p.0)
  }
  pub(super) fn custom_resolve_ready(&self)->bool{
     self.custom_resolve.get().is_some()
@@ -354,7 +359,7 @@ struct CustomViewmodelBindings{
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
     /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;2]>,
+    noted:Option<[BindGroup;3]>,
     layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
@@ -368,7 +373,7 @@ struct CustomVisualBindings{
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
     /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;2]>,
+    noted:Option<[BindGroup;3]>,
     layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
@@ -555,7 +560,7 @@ impl SteadyBindings{
                 coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(u,pipe,i==0,bu.mask_uses_orm,cov_params))),
                 gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
                 #[cfg(not(target_arch="wasm32"))]
-                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note,bu.vertex_uses_params),make_custom_gbuf(u,&n.fill,fwd_params)]),
+                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note,bu.vertex_uses_params),make_custom_gbuf(u,&n.fill[0],fwd_params),make_custom_gbuf(u,&n.fill[1],fwd_params)]),
                 #[cfg(target_arch="wasm32")]
                 noted:None,
                 layer:mp.layer().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
@@ -802,12 +807,12 @@ impl Targets{
         material_group(d,p,maps,program,&list)
     }))
  }
- fn custom_resolve_groups_with(d:&Device,p:&Programs,r:&Persistent,u:&Buffer,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers)->Vec<BindGroup>{
+ fn custom_resolve_groups_with(d:&Device,p:&Programs,r:&Persistent,u:&Buffer,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers,told:&crate::custom_gbuf::ToldLight)->Vec<crate::custom_gbuf::ResolveGroups>{
     let t=&r.transport;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
-    let pipe=p.surface.custom_resolve(d);
+    let (pipe,light)=p.surface.custom_resolve(d);
     let air=air(d,p,r.world.visuals.as_ref());
-    (0..2).map(|_|{
+    let groups={
         #[allow(unused_mut)]
         let mut list=vec![
             buf(0,u),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),
@@ -816,29 +821,38 @@ impl Targets{
             tex(37,&r.distant.image.view),tex(39,&r.shadow.view),buf(44,&r.local.book),
             tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),
             tex(50,gbuf0),tex(51,gbuf1),tex(54,&layers.view),tex(55,&layers.glow),
+            tex(56,&told.shade),tex(57,&told.words),
         ];
         list.extend(air.as_ref().map(|b|buf(63,b)));
         #[cfg(not(target_arch="wasm32"))]
         if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
-        group(d,pipe,&list)
-    }).collect()
+        let resolve=group(d,pipe,&list);
+        // The passes before it read less. The lamps read words that come before their own.
+        for entry in &mut list{if entry.binding==57{*entry=tex(57,&told.before_lamps)}}
+        crate::custom_gbuf::ResolveGroups{resolve,light:std::array::from_fn(|i|{
+            let read=crate::custom_gbuf::LIGHT_READS[i];
+            let own:Vec<_>=list.iter().filter(|e|read.contains(&e.binding)).cloned().collect();
+            group(d,&light[i],&own)
+        })}
+    };
+    vec![groups.clone(),groups]
  }
- pub(super) fn custom_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers)->Vec<BindGroup>{
-    Self::custom_resolve_groups_with(d,p,r,&r.uniform,gbuf0,gbuf1,layers)
+ pub(super) fn custom_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&w::TextureView,gbuf1:&w::TextureView,layers:&crate::custom_gbuf::SurfaceLayers,told:&crate::custom_gbuf::ToldLight)->Vec<crate::custom_gbuf::ResolveGroups>{
+    Self::custom_resolve_groups_with(d,p,r,&r.uniform,gbuf0,gbuf1,layers,told)
  }
  pub(super) fn ensure_custom_gbuf(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
     let size=(self.color.width,self.color.height);
     let layered=r.world.visuals.as_ref().is_some_and(|m|!m.surface_layer_draws().is_empty());
     if let Some(cg)=&mut self.custom_gbuf && cg.serves(size,layered){
         if vm_uniform.is_some() && cg.vm_resolve_groups.is_empty(){
-            cg.rebuild_vm_resolve_groups(|g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default());
+            cg.rebuild_vm_resolve_groups(|g0,g1,over,told|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over,told)).unwrap_or_default());
         }
         return;
     }
     self.custom_gbuf=Some(crate::custom_gbuf::CustomGbufTargets::new(
         d,size.0,size.1,layered,
-        |g0,g1,over|Self::custom_resolve_groups(d,p,r,g0,g1,over),
-        |g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default(),
+        |g0,g1,over,told|Self::custom_resolve_groups(d,p,r,g0,g1,over,told),
+        |g0,g1,over,told|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over,told)).unwrap_or_default(),
     ));
  }
  fn note_bytes(&self)->usize{
@@ -894,8 +908,8 @@ impl Targets{
     }
     if let Some(cg)=&mut self.custom_gbuf{
         cg.rebuild_resolve_groups(
-            |g0,g1,over|Self::custom_resolve_groups(d,p,r,g0,g1,over),
-            |g0,g1,over|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over)).unwrap_or_default(),
+            |g0,g1,over,told|Self::custom_resolve_groups(d,p,r,g0,g1,over,told),
+            |g0,g1,over,told|vm_uniform.map(|u|Self::custom_resolve_groups_with(d,p,r,u,g0,g1,over,told)).unwrap_or_default(),
         );
     }
  }
@@ -3044,7 +3058,7 @@ impl Renderer{
       if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,&self.queue,self.noting);}
   }
   /// What draws a range with notes in this frame, or None if it draws the ordinary way.
-  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&RenderPipeline,&[BindGroup;2])>{
+  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&[RenderPipeline;2],&[BindGroup;3])>{
       #[cfg(not(target_arch="wasm32"))]
       if self.noting&&crate::visual::Visuals::may_note(range){
           let programs=self.program.custom.get(range.master)?.programs.noted()?;
@@ -3222,8 +3236,10 @@ impl Renderer{
               if range.master==last{continue}
               let Some(((_,fill,groups),own))=self.noted(range).zip(notes.groups.get(&range.master))else{continue};
               last=range.master;
-              pass.set_pipeline(fill);pass.set_bind_group(0,&groups[1],&[]);pass.set_bind_group(1,own,&[]);
-              pass.draw(0..3,range.master..range.master+1);
+              for (i,first) in [0,crate::notes::PLAIN].into_iter().enumerate(){
+                  pass.set_pipeline(&fill[i]);pass.set_bind_group(0,&groups[1+i],&[]);pass.set_bind_group(1,&own[i],&[]);
+                  pass.draw(0..3,first+range.master..first+range.master+1);
+              }
           }
           true
       }
@@ -3231,6 +3247,16 @@ impl Renderer{
       {
           let _=(e,cg);
           false
+      }
+  }
+  /// Find out about the light on the thin G-buffer, for `custom_resolve`.
+  pub(super) fn record_told_light(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,groups:&crate::custom_gbuf::ResolveGroups){
+      let Some((_,pipes))=self.program.surface.custom_resolve.get()else{return};
+      for (i,pipe) in pipes.iter().enumerate(){
+          let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(crate::custom_gbuf::LIGHT_PASSES[i].0),timestamp_writes:None,
+              color_attachments:&cg.told.color_attachments(i),depth_stencil_attachment:None,..Default::default()});
+          pass.set_pipeline(pipe);pass.set_bind_group(0,&groups.light[i],&[]);
+          pass.draw(0..3,0..1);
       }
   }
   /// Gather the layers that lie on surfaces, over the finished depth. Later
@@ -3787,6 +3813,7 @@ impl Renderer{
             if noting{self.record_notes(e,Share::Late);}
         }
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
+        if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
     }
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
@@ -3806,7 +3833,7 @@ impl Renderer{
             && let (Some(cg),Some(resolve_pipe))=(&v.custom_gbuf,p.surface.custom_resolve_ready_pipe())
         {
             pass.set_pipeline(resolve_pipe);
-            pass.set_bind_group(0,&cg.resolve_groups[i],&[]);
+            pass.set_bind_group(0,&cg.resolve_groups[i].resolve,&[]);
             pass.draw(0..3,0..1);
         }
         if vis_active
@@ -3814,7 +3841,7 @@ impl Renderer{
         {
             pass.set_pipeline(program);
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
-            pass.draw(0..3,0..1);
+            pass.draw_indirect(&vis.resolve_args,0);
         }
         self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),&self.bind.plugin_frame[i],self.ground_lamps());
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
@@ -4084,6 +4111,8 @@ impl Renderer{
                     pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
                 }
             }
+            drop(pass);
+            self.record_told_light(e,cg,&cg.vm_resolve_groups[i]);
         }
     }
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|(_,g)|self.frame.occlusion_range.w>0.&&!ids&&g.holds());
@@ -4172,7 +4201,7 @@ impl Renderer{
         && let (Some(cg),Some(resolve_pipe))=(&v.custom_gbuf,p.surface.custom_resolve_ready_pipe())
     {
         pass.set_pipeline(resolve_pipe);
-        pass.set_bind_group(0,&cg.vm_resolve_groups[i],&[]);
+        pass.set_bind_group(0,&cg.vm_resolve_groups[i].resolve,&[]);
         pass.draw(0..3,0..1);
     }
     // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
