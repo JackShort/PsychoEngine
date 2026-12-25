@@ -82,10 +82,10 @@ pub(super) fn rule(w: &World, origin: Cell, foci: &[Address], held: &[Cell]) -> 
                     let Some(c) = (|| Some([f.cell[0].checked_add(dx)?, f.cell[1].checked_add(dy)?, f.cell[2].checked_add(dz)?]))() else {
                         continue;
                     };
-                    if !w.exists(c) || offset(c, origin, size).iter().any(|v| v.abs() > limit) {
+                    let d = gap2(f, c, size);
+                    if d > load.max(release) || !w.exists(c) || offset(c, origin, size).iter().any(|v| v.abs() > limit) {
                         continue;
                     }
-                    let d = gap2(f, c, size);
                     let why = if d <= load {
                         "near"
                     } else if d <= release && held.binary_search(&c).is_ok() {
@@ -499,8 +499,15 @@ impl Arcade {
         self.release_actors_batch(&static_release)?;
 
         // Residency: a cell-owned mobile actor (and its Scene Graph subtree) outside every live cell parks.
+        // Nearly all are in a live cell, as is their home, and change nothing.
+        let settled = |id: &str, home: Cell, at: [f32; 3]| {
+            live.contains(home)
+                && live.visitors.binary_search_by(|v| v.as_str().cmp(id)).is_err()
+                && Address::new(live.origin, at, size).is_ok_and(|a| live.contains(a.cell))
+        };
         let movers = w
             .roaming(&self.poses)
+            .filter(|(id, home, p)| !settled(id, *home, p.translation))
             .map(|(id, home, p)| (id.clone(), home, p.translation, p.rotation))
             .collect::<Vec<_>>();
         let mut park_release = vec![];

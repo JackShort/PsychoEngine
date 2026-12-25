@@ -4,7 +4,7 @@
 //! pure functions of the catalog, so a cold or warm cache yields the same run.
 use super::*;
 use crate::{Entity, Terrain};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use window::Tiles;
 
 #[derive(Clone, Debug)]
@@ -31,7 +31,8 @@ pub struct World {
     pub(super) shared: Vec<usize>,
     /// Shared roots that would have no pose, although their tree holds something that has a place.
     pub(super) scenery: Set<usize>,
-    homes: Map<String, Home>,
+    /// Every tick looks up all actors that are present, among those of the whole world.
+    homes: HashMap<String, Home>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
     /// Shared derived data for every region of this world.
@@ -129,7 +130,7 @@ impl World {
             roots: Map::new(),
             shared: vec![],
             scenery: Set::new(),
-            homes: Map::new(),
+            homes: HashMap::new(),
             stamped: stream.stamps.iter().map(|s| s.id.clone()).collect(),
             cache: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
@@ -299,9 +300,8 @@ impl World {
     /// Those of `actors` that may have left their home cell, with that cell:
     /// authored roots that can move, and everything from a stamp.
     pub(super) fn roaming<'a, V>(&self, actors: &'a Map<String, V>) -> impl Iterator<Item = (&'a String, Cell, &'a V)> {
-        let mut homes = crate::shared::Along::new(&self.homes);
-        actors.iter().filter_map(move |(id, v)| {
-            let cell = match homes.get(id) {
+        actors.iter().filter_map(|(id, v)| {
+            let cell = match self.homes.get(id) {
                 Some(h) => h.roams.then_some(h.cell),
                 None => self.stamped_home(id),
             }?;
