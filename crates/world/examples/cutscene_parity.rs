@@ -29,12 +29,18 @@ fn project() -> Result<Project> {
                         "rotation":{"keys":[{"frame":50,"value":[0,0,0,1]},{"frame":90,"value":[0.5,0.1,0.7,0.5]}]},
                         "translation":{"keys":[{"frame":50,"value":[0,0,0]},{"frame":90,"value":[7.1,0.3,-2.9]}]},"opacity":0.61}}}},
                     {"id":"ride","range":[90,130],"follow":"lamp","lookAt":"head","local":true,"dampingFrames":7,"focusOn":"head","focusFrom":"side",
-                        "grade":{"stops":0.3},"tracks":{"eye":[-0.7,1.9,4.3],"target":[0.1,0.2,0],"aperture":1.7,"clearance":0.4,"focusOffset":[0,0.05,0],
+                        "grade":{"stops":0.3},"lights":{
+                            "key":{"follow":"lamp","lookAt":"head","local":true,"color":"#fe9a41","tracks":{"position":[0.9,1.3,-2.1],"target":[0.1,0.2,0.3],
+                                "lumens":{"interpolation":"cubic","keys":[{"frame":90,"value":31},{"frame":130,"value":907}]},"outer":33.3}},
+                            "fill":{"cameraRelative":true,"tracks":{"position":[-0.7,0.3,0.1],"lumens":77.7,"linearRgb":[0.3,0.7,0.9]}},
+                            "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":90,"value":0.9},{"frame":130,"value":0.1}]}}}},
+                        "tracks":{"eye":[-0.7,1.9,4.3],"target":[0.1,0.2,0],"aperture":1.7,"clearance":0.4,"focusOffset":[0,0.05,0],
                             "focusMix":{"keys":[{"frame":90,"value":0},{"frame":120,"value":1}]},"grade.contrast":{"keys":[{"frame":90,"value":1},{"frame":130,"value":1.3}]}}}
                 ],"bindings":{"head":{"entity":"lamp","offset":[0.1,1.6,0.05]}}}}}},
         "scene":{"schema":1,"scene":"set","entities":[
             entity("camera", json!({"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}})),
             entity("side", json!({"Transform":{"translation":[6.1,2.2,0.4]},"Camera":{"target":[0,1.3,0],"fov":37}})),
+            entity("bulb", json!({"Light":{"color":"#ffffff","lumens":60,"radius":4}})),
             entity("lamp", json!({"Transform":{"translation":[1,0,0]},"Driver":{}}))]},
         "scripts":{"main":"return {step(f){return {}}}"}
     });

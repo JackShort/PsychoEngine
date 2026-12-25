@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod aim;
+pub mod lights;
 
 fn one() -> f64 {
     1.
@@ -133,6 +134,9 @@ pub struct Shot {
     pub actors: BTreeMap<String, Actor>,
     #[serde(default)]
     pub params: BTreeMap<String, Track>,
+    /// Lights that only this shot has, and lamps of the scene that it dims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lights: BTreeMap<String, lights::Fixture>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -410,6 +414,7 @@ impl Shot {
             near_meters: clip("nearMeters", base.near_meters),
             far_meters: clip("farMeters", base.far_meters),
             grade: self.grade(t, base.grade.unwrap_or(see.grade)).or(base.grade),
+            film_lights: base.film_lights.iter().cloned().chain(self.lit(t, scene)).take(lights::MAX_CUES).collect(),
             ..base.clone()
         })
     }
@@ -509,7 +514,7 @@ impl Sequence {
             if shot.speed <= 0.0 && !shot.mute_events && !shot.tracks.contains_key("speed") {
                 return Err(format!("shot {} requires muteEvents=true for hold or reverse", shot.id));
             }
-            shot.check_binds().map_err(|e| format!("shot {}: {e}", shot.id))?;
+            shot.check_binds().and_then(|()| shot.check_lights()).map_err(|e| format!("shot {}: {e}", shot.id))?;
             if !shot.params.is_empty() {
                 let specs = param_specs.ok_or("parameter tracks require a scripted host")?;
                 for (name, track) in &shot.params {

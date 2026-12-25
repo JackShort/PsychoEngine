@@ -220,6 +220,7 @@ impl Arcade {
         for lens in [&mut self.camera, &mut self.previous_camera] {
             add(&mut lens.eye);
             add(&mut lens.target);
+            lens.film_lights.iter_mut().flat_map(|cue| cue.places()).for_each(add);
             if let Some(arm) = &mut lens.arm {
                 for s in &mut arm.subjects {
                     for i in 0..3 {

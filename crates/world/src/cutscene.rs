@@ -268,6 +268,7 @@ pub(crate) fn blank() -> Lens {
         grade: None,
         optics: None,
         arm: None,
+        film_lights: Vec::new(),
     }
 }
 /// Two cameras between which the picture can go without a jump in its blur and its colours. `grade`
@@ -332,7 +333,7 @@ fn check_fields(raw: &Value) -> Result<()> {
         let id = &shot["id"];
         let known = [
             "id", "range", "camera", "follow", "lookAt", "local", "dampingFrames", "focusOn", "focusFrom", "grade", "dissolve",
-            "tracks", "actors", "params",
+            "tracks", "actors", "params", "lights",
         ];
         match stray(shot, &known) {
             Some(k @ ("startTick" | "speed" | "muteEvents")) => {
@@ -363,7 +364,7 @@ fn check_fields(raw: &Value) -> Result<()> {
 fn samples(shot: &Shot) -> Vec<f64> {
     let [start, end] = shot.range.map(f64::from);
     let mut at = (0..=32).map(|i| start + (end - start) * f64::from(i) / 32.).collect::<Vec<_>>();
-    let tracks = shot.tracks.values().chain(shot.params.values());
+    let tracks = shot.tracks.values().chain(shot.params.values()).chain(shot.lights.values().flat_map(|l| l.tracks.values()));
     for track in tracks {
         if let Track::Animated(curve) = track {
             at.extend(curve.keys.iter().take(4096).map(|k| f64::from(k.frame)))
@@ -466,7 +467,17 @@ fn check(p: &Project, raw: &Value, actors: &BTreeSet<String>, whole: bool) -> Re
                 return Err(format!("shot {id}, actor {actor}: invalid clip name"));
             }
         }
+        for (name, light) in &shot.lights {
+            let Some(source) = &light.source else { continue };
+            let lamp = p.by_id(source).map(|e| e.components.light.is_some());
+            if !lamp.unwrap_or(!whole) {
+                return Err(format!("shot {id}, light {name}: the scene has no {source} with a Light"));
+            }
+        }
         for t in samples(shot) {
+            for (name, light) in &shot.lights {
+                light.check(t).map_err(|e| format!("shot {id}, light {name}, frame {t}: {e}"))?;
+            }
             if program.shot(t) == i {
                 program.lens(t, &blank(), &see).validate().map_err(|e| format!("shot {id}, frame {t}: {e}"))?;
             }

@@ -401,7 +401,7 @@ pub struct EmitterSpec{
     pub base_linear_color:[f32;3],
     pub config:crate::particles::Config,
 }
-fn hex_to_linear(s:&str)->[f32;3]{
+pub(crate) fn hex_to_linear(s:&str)->[f32;3]{
     let hex=u32::from_str_radix(s.trim_start_matches('#'),16).unwrap_or(0xffffff);
     let c=|shift:u32|{let v=((hex>>shift)&0xff) as f32/255.;v*v};
     [c(16),c(8),c(0)]
@@ -606,6 +606,8 @@ pub struct Lens{
     #[serde(default,skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub arm:Option<Box<CameraArm>>,
+    /// What the lights of a shot do to the picture.
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub film_lights:Vec<crate::sequence::lights::Cue>,
 }
 impl Lens{
     pub fn validate(&self)->Result<()>{
@@ -617,6 +619,7 @@ impl Lens{
         }
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
+        crate::sequence::lights::validate(&self.film_lights)?;
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
         if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>100_000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
@@ -646,7 +649,7 @@ impl Lens{
             far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
             viewmodel_fov,
             viewmodel_near_meters:clip(old.viewmodel_near_meters,self.viewmodel_near_meters,crate::DEFAULT_VIEWMODEL_NEAR_METERS),
-            viewmodel:self.viewmodel,cut:false};
+            viewmodel:self.viewmodel,cut:false,film_lights:crate::sequence::lights::blend(&self.film_lights,&old.film_lights,alpha)};
         if result.validate().is_ok(){result}else{self.clone()}
     }
 }
@@ -938,7 +941,7 @@ impl Arcade{
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
                 viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
-                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
+                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true,film_lights:vec![]}
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);

@@ -1,7 +1,7 @@
 """Pictures of a cutscene that a game plays, at fixed ticks and without a window.
 
 Shows the game's camera, the way into the sequence, a hard cut, focus, a camera that goes along with an
-actor, a skip and the way back. The checks find a cut that isn't one, a focus that doesn't move and an
+actor, lights that belong to a shot, a skip and the way back. The checks find a cut that isn't one, a focus that doesn't move and an
 actor that leaves its place in the picture. Whether it looks right is for a person to say, so --out
 keeps the pictures and a clip over the cut.
 
@@ -21,7 +21,7 @@ from debug_draw import decode
 
 # Told in tick 10, so frame 0 shows in tick 11 and the cut in tick 71. The next cut only turns, which
 # would smear over the whole picture if it counted as motion.
-CUT, TURN, ALONG, END = 71, 131, 161, 221
+CUT, TURN, ALONG, LIT, END = 71, 131, 161, 221, 251
 SCRIPT = """
 function step(f){
   const out={state:f.state,camera:{eye:[0,5,14],target:[0,1,0],fov:45}}
@@ -40,9 +40,16 @@ INTRO = dict(version=1, fps=[60, 1], shots=[
          actors=dict(mover=dict(tracks=dict(translation=[-1.2, 1, 0])))),
     dict(id="turn", range=[120, 150], tracks=dict(eye=[-2.5, 1.6, 3.5], target=[-7, 1.4, -2], fov=40, shutter=180)),
     dict(id="along", range=[150, 210], follow="mover", lookAt="mover", focusOn="mover", tracks=dict(eye=[0, .4, 5], fov=40, aperture=1.2),
-         actors=dict(mover=dict(tracks=dict(translation=dict(keys=[dict(frame=150, value=[-4, 1, 0]), dict(frame=210, value=[2, 1, 0])])))))])
+         actors=dict(mover=dict(tracks=dict(translation=dict(keys=[dict(frame=150, value=[-4, 1, 0]), dict(frame=210, value=[2, 1, 0])]))))),
+    # Halfway a red spot comes on beside the box, and a blue light that rides on the camera.
+    dict(id="lit", range=[210, 240], tracks=dict(eye=[0, 1.6, 6], target=[0, 1.2, 0], fov=40),
+         actors=dict(mover=dict(tracks=dict(translation=[0, 1, 0]))), lights=dict(
+             key=dict(follow="mover", lookAt="mover", color="#ff3018", tracks=dict(position=[2.5, 1, 3], radius=12, lumens=dict(
+                 interpolation="hold", keys=[dict(frame=210, value=0), dict(frame=225, value=900)]))),
+             fill=dict(cameraRelative=True, color="#2040ff", tracks=dict(position=[-3, 0, 3], radius=12, lumens=dict(
+                 interpolation="hold", keys=[dict(frame=210, value=0), dict(frame=225, value=1500)])))))])
 SHOTS = [("game", 5), ("way in", 21), ("before the cut", CUT - 1), ("on the cut", CUT), ("after the cut", CUT + 1),
-         ("focus near", 88), ("focus far", TURN - 3), ("turned", TURN), ("along", ALONG + 10), ("farther along", END - 10), ("way back", END + 15), ("game again", END + 40)]
+         ("focus near", 88), ("focus far", TURN - 3), ("turned", TURN), ("along", ALONG + 10), ("farther along", LIT - 10), ("unlit", LIT + 10), ("lit", LIT + 28), ("way back", END + 15), ("game again", END + 40)]
 
 
 def box(size, color, at, **more):
@@ -95,6 +102,13 @@ def edges(rows):
     return [green[0] / len(line), (green[-1] + 1) / len(line)]
 
 
+def box_color(rows):
+    """The mean colour in the middle of the picture, where the green box stands."""
+    h, w = len(rows), len(rows[0])
+    part = [p[:3] for row in rows[h * 2 // 5:h * 3 // 5] for p in row[w * 12 // 25:w * 13 // 25]]
+    return [sum(p[i] for p in part) / len(part) for i in range(3)]
+
+
 def check(opt, out):
     client = Client(opt.engine.resolve(), out / "state")
     client.env.pop("ENGINE_SOCKET", None)
@@ -128,7 +142,10 @@ def check(opt, out):
                 w, h = size
                 found[name] = sharpness(decode(still["previews"][0]), w * 21 // 100, w * 37 // 100, h // 5, h // 2)
             along = [decode(client("render.capture", **shared, tick=tick, requestKey=f"along-{tick}-{profile}")["previews"][0])
-                     for tick in (ALONG + 10, END - 10)]
+                     for tick in (ALONG + 10, LIT - 10)]
+            lit = [decode(client("render.capture", **shared, tick=tick, requestKey=f"lit-{tick}-{profile}")["previews"][0])
+                   for tick in (LIT + 10, LIT + 28)]
+            found["lit"] = [box_color(rows) for rows in lit]
             found["along"] = dict(actor=[edges(rows) for rows in along], scene=apart(*along))
             print(profile, json.dumps(found), flush=True)
     finally:
@@ -139,6 +156,8 @@ def check(opt, out):
             assert found[name]["before"] > 40, (profile, name, found[name])
             assert found[name]["after"] < opt.most, ("the shot before a cut still shows", profile, name, found[name])
         assert found["far"] > found["near"] * 1.25, ("the wall doesn't come into focus", profile, found)
+        dark, lit = found["lit"]
+        assert lit[0] > dark[0] + 15 and lit[2] > dark[2] + 5, ("the lights of the shot don't show", profile, dark, lit)
         first, last = found["along"]["actor"]
         still = all(abs(a - b) < .01 for a, b in zip(first, last))
         assert still and found["along"]["scene"] > 40, ("the camera doesn't go along", profile, found["along"])

@@ -1,41 +1,68 @@
-//! Only the offline camera can supply these bounded, resolved operations.
+//! The lights of a shot, from an offline film or a cutscene of the running game.
 //! Keep scene lights and their atlas indices intact. Extra fixtures use
 //! the normal proxy visibility path after the last gameplay light.
 use super::*;
 
-#[derive(serde::Deserialize)]
-#[serde(
-    tag = "mode",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub(crate) enum Cue {
-    Dim {
-        id: String,
-        source: String,
-        dimmer: f32,
-    },
-    Add {
-        id: String,
-        position: [f32; 3],
-        linear_rgb: [f32; 3],
-        lumens: f32,
-        radius: f32,
-        scattering: f32,
-        spot: Option<world::illumination::Spot>,
-    },
-}
-
-impl Cue {
-    fn name(&self) -> &str {
-        match self {
-            Self::Dim { id, .. } | Self::Add { id, .. } => id,
-        }
-    }
-}
+pub(crate) use world::sequence::lights::Cue;
 
 impl Lamps {
+    /// The same for a game, whose camera is at `view`. A game goes on without a light that has no
+    /// room, and without a lamp to dim that isn't there.
+    pub(crate) fn direct_live(&mut self, cues: &[Cue], view: &Mat4) -> Result<&[Radiance], String> {
+        if cues.is_empty() || self.overridden {
+            return Ok(&self.current);
+        }
+        let camera = view.inverse();
+        for cue in cues {
+            let Some(cue) = cue.clone().placed(|p| camera.transform_point3(Vec3::new(p.x, p.y, -p.z))) else { continue };
+            match &cue {
+                Cue::Dim { source, dimmer, .. } => {
+                    if let Some(lamp) = self.dimmed(source).and_then(|i| self.current.get_mut(i)) {
+                        lamp.color_watts[3] *= dimmer.clamp(0., 1.);
+                    }
+                }
+                Cue::Add { .. } if self.current.len() >= MAX_LAMPS => {}
+                Cue::Add { .. } => self.add(&cue)?,
+            }
+        }
+        Ok(&self.current)
+    }
+    /// The row of a lamp of the scene, if it has one now.
+    fn dimmed(&self, source: &str) -> Option<usize> {
+        match self.sources.iter().position(|v| v.id == source) {
+            Some(i) => self.rows.of(i),
+            None => self.cells.index(source).map(|i| self.rows.count(self.sources.len()) + i),
+        }
+    }
+    fn add(&mut self, cue: &Cue) -> Result<(), String> {
+        let Cue::Add { id, position, camera_relative: false, linear_rgb, lumens, radius, scattering, spot, target: None } = cue else {
+            return Err("a film light needs its place in the world".into());
+        };
+        if self.current.len() >= MAX_LAMPS
+            || position.iter().any(|v| !v.is_finite())
+            || linear_rgb.iter().any(|v| !(0.0..=1.).contains(v))
+        {
+            return Err("invalid film light or renderer capacity exceeded".into());
+        }
+        let mut light = world::Light {
+            color: "#ffffff".into(),
+            lumens: *lumens,
+            radius: *radius,
+            scattering: Some(*scattering),
+            spot: spot.clone(),
+            shadow: None,
+            source: None,
+            profile: None,
+            emissive: None,
+        };
+        light.edit(Default::default())?;
+        let pose = Mat4::from_translation(Vec3::from_array(*position));
+        let mut radiance = Radiance::local(&light, pose);
+        radiance.color_watts[..3].copy_from_slice(linear_rgb);
+        self.current.push(radiance);
+        self.film_names.push(id.clone());
+        Ok(())
+    }
     pub(crate) fn direct(&mut self, operations: &[Cue]) -> Result<&[Radiance], String> {
         if operations.is_empty() {
             return Ok(&self.current);
@@ -46,17 +73,16 @@ impl Lamps {
         let mut seen_names = std::collections::HashSet::with_capacity(operations.len());
         let mut edited = std::collections::HashSet::new();
         for cue in operations {
-            if !world::valid_id(cue.name()) || !seen_names.insert(cue.name()) {
+            if !world::valid_id(cue.id()) || !seen_names.insert(cue.id()) {
                 return Err("invalid or repeated film light".into());
             }
             match cue {
                 Cue::Dim { source, dimmer, .. } => {
-                    let index = match self.sources.iter().position(|v| &v.id == source) {
-                        // One that waits for a row has no light to dim.
-                        Some(i) if self.rows.of(i).is_none() => continue,
-                        Some(i) => self.rows.of(i),
-                        None => self.cells.index(source).map(|i| self.rows.count(self.sources.len()) + i),
-                    };
+                    let index = self.dimmed(source);
+                    // One that waits for a row has no light to dim.
+                    if index.is_none() && self.sources.iter().any(|v| &v.id == source) {
+                        continue;
+                    }
                     // A cell that is not live has no lamp to dim.
                     if index.is_none() && self.cells.known() {
                         continue;
@@ -67,39 +93,7 @@ impl Lamps {
                     }
                     self.current[index].color_watts[3] *= *dimmer;
                 }
-                Cue::Add {
-                    id,
-                    position,
-                    linear_rgb,
-                    lumens,
-                    radius,
-                    scattering,
-                    spot,
-                } => {
-                    if self.current.len() >= MAX_LAMPS
-                        || position.iter().any(|v| !v.is_finite())
-                        || linear_rgb.iter().any(|v| !(0.0..=1.).contains(v))
-                    {
-                        return Err("invalid film light or renderer capacity exceeded".into());
-                    }
-                    let mut light = world::Light {
-                        color: "#ffffff".into(),
-                        lumens: *lumens,
-                        radius: *radius,
-                        scattering: Some(*scattering),
-                        spot: spot.clone(),
-                        shadow: None,
-                        source: None,
-                        profile: None,
-                        emissive: None,
-                    };
-                    light.edit(Default::default())?;
-                    let pose = Mat4::from_translation(Vec3::from_array(*position));
-                    let mut radiance = Radiance::local(&light, pose);
-                    radiance.color_watts[..3].copy_from_slice(linear_rgb);
-                    self.current.push(radiance);
-                    self.film_names.push(id.clone());
-                }
+                Cue::Add { .. } => self.add(cue)?,
             }
         }
         Ok(&self.current)
@@ -157,6 +151,8 @@ mod tests {
         Cue::Add {
             id: "key".into(),
             position: [1., 2., 3.],
+            camera_relative: false,
+            target: None,
             linear_rgb: [0.2, 0.6, 1.],
             radius: 8.,
             lumens: 100.,
@@ -203,6 +199,32 @@ mod tests {
     }
 
     #[test]
+    fn a_game_places_what_rides_on_its_camera_and_goes_on_without_the_rest() {
+        let mut lamps = setup(2);
+        let rest = lamps.current.clone();
+        // To the right of a camera that looks along X is Z.
+        let view = Mat4::look_to_rh(Vec3::new(1., 2., 3.), Vec3::X, Vec3::Y);
+        let mut held = key();
+        let Cue::Add { camera_relative, target, spot, .. } = &mut held else { unreachable!() };
+        *camera_relative = true;
+        *target = Some([4., 4., 9.]);
+        *spot = Some(world::illumination::Spot { direction: [0., 0., -1.], inner: 10., outer: 20. });
+        let dim = |source: &str| Cue::Dim { id: "fade".into(), source: source.into(), dimmer: 0.25 };
+        // One points at its own place, and one dims a lamp that isn't there.
+        let mut lost = key();
+        let Cue::Add { target, spot, .. } = &mut lost else { unreachable!() };
+        *target = Some([1., 2., 3.]);
+        *spot = Some(world::illumination::Spot { direction: [0., 0., -1.], inner: 10., outer: 20. });
+        let out = lamps.direct_live(&[held, lost, dim("lamp1"), dim("nothing")], &view).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(Vec3::from_slice(&out[2].pos_radius[..3]).distance(Vec3::splat(4.)) < 1e-5);
+        assert!(Vec3::from_slice(&out[2].direction[..3]).distance(Vec3::Z) < 1e-5);
+        assert_eq!((out[0], out[1].color_watts[3]), (rest[0], rest[1].color_watts[3] * 0.25));
+        let mut full = setup(MAX_LAMPS);
+        assert_eq!(full.direct_live(&[key()], &view).unwrap().len(), MAX_LAMPS);
+    }
+
+    #[test]
     fn allows_many_film_dims_and_adds_and_unclamped_world_positions() {
         let mut lamps = setup(24);
         let original = lamps.current.clone();
@@ -218,6 +240,8 @@ mod tests {
             ops.push(Cue::Add {
                 id: format!("add{i}"),
                 position: [50_000. + i as f32, 25_000., -80_000.],
+                camera_relative: false,
+                target: None,
                 linear_rgb: [1., 0.8, 0.6],
                 lumens: 300.,
                 radius: 10.,
@@ -236,6 +260,8 @@ mod tests {
         let bad = Cue::Add {
             id: "nan".into(),
             position: [f32::NAN, 0., 0.],
+            camera_relative: false,
+            target: None,
             linear_rgb: [1., 1., 1.],
             lumens: 100.,
             radius: 5.,

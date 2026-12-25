@@ -131,6 +131,38 @@ If the thing isn't there, because the level doesn't have it, its cell isn't load
 
 `clearance` is a track in metres that keeps the camera at least so far above the ground of a [terrain](terrain.md). It doesn't see walls or mesh terrain.
 
+## Light a shot
+
+`lights` belong to one shot. They come and go with its picture, so nothing has to stand in the scene for them. This shot lights a face from the side, adds some blue from the camera and turns a lamp of the scene down:
+
+```json
+{
+  "id": "reveal", "range": [0, 96], "lookAt": "face",
+  "tracks": {"eye": [2, 1.6, 3], "fov": 35},
+  "lights": {
+    "key": {"follow": "face", "lookAt": "face", "color": "#ffe3cc", "tracks": {
+      "position": [1.2, 0.6, 1.5], "radius": 4, "inner": 17, "outer": 32,
+      "lumens": {"keys": [{"frame": 0, "value": 30}, {"frame": 96, "value": 90}]}}},
+    "fill": {"cameraRelative": true, "color": "#93baff",
+      "tracks": {"position": [-1.4, 1, 1.8], "lumens": 40, "radius": 4}},
+    "dusk": {"source": "lantern",
+      "tracks": {"dimmer": {"keys": [{"frame": 0, "value": 1}, {"frame": 96, "value": 0.25}]}}}
+  }
+}
+```
+
+| Field of a light | Meaning |
+| --- | --- |
+| `follow` | `position` counts from this thing instead of from the world. With `local: true` the offset turns with it. |
+| `cameraRelative` | `position` counts from the camera: metres to the right, up and forward. |
+| `lookAt` | Makes it a spot that points at this thing, or as far from it as the track `target` says. A track for `target` alone makes a spot that points at a place. |
+| `color` | `#rrggbb`. White if you leave it out. |
+| `source` | Turns a lamp of the scene down instead: the id of an entity with a `Light`. The only track is `dimmer`, from 0 to 1 times what the lamp gives. |
+
+The tracks are `position`, `target`, `lumens`, `radius` (8 m), `scattering` (0), `linearRgb` in place of `color`, and `inner` and `outer` for a spot, the angles in degrees between its middle and where it gets weaker and ends (15 and 30). Only `lumens` is needed, and `position` unless the light follows something.
+
+A blend in or out takes the lights along: they come up and go down with it. Between two shots they change with the cut. They cast the same shadows as a `Light` without `shadow: "map"`, so for a sharp shadow dim or move a lamp of the scene. The game itself doesn't notice them. Characters see no better in their light, and scripts don't find them. If what a light follows or looks at isn't there, neither is the light.
+
 ## Subtitles
 
 `subtitles` are lines with the frames that show them. `range` has the first frame with the line and the first without it.
@@ -217,11 +249,12 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 
 | Part | Fields |
 | --- | --- |
-| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `grade`, `dissolve`, `tracks`, `actors`, `params` |
+| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `grade`, `dissolve`, `tracks`, `actors`, `params`, `lights` |
 | Binding | `entity`, `offset`, `rig` with `node` |
 | Camera tracks | `eye`, `target`, `rotation`, `focalMm`, `fov`, `roll`, `aperture` (f-number), `focusMeters`, `focusMix`, `focusOffset`, `shutter` (degrees), `nearMeters`, `farMeters`, `clearance` |
 | Colour tracks | `grade.stops`, `grade.whiteBalance`, `grade.contrast`, `grade.saturation`, `grade.lift`, `grade.gain`, `grade.gamma`, `grade.vignette`, `grade.bloom`, `grade.bloomThreshold`, `grade.sharpen`, `grade.grain` |
-| Light tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
+| Weather tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
+| Light | `follow`, `lookAt`, `local`, `cameraRelative`, `color`, `source` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
 | Actor | `clip` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
 | Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
 | Subtitle | `range`, `text` |

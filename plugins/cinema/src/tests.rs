@@ -429,7 +429,8 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
     // Two sounds 10 m ahead of the hero, before and after its frame has moved.
     p.game.play.as_mut().unwrap().audio = json!({"cues":{"tap":{"preset":"tap"}}});
     let source = r#"return {step(f){const [x,y,z]=f.actors.hero.translation
-        return {state:{},camera:{eye:[x,y+3,z+8],target:[x,y+1,z],fov:55},sounds:f.tick===70||f.tick===170?[{cue:"tap",at:[x+10,y,z]}]:[]}}}"#;
+        return {state:{},camera:{eye:[x,y+3,z+8],target:[x,y+1,z],fov:55,
+            filmLights:[{mode:"add",id:"own",position:[x,y+4,z+1],linearRgb:[1,1,1],lumens:300,radius:5,scattering:0,spot:null}]},sounds:f.tick===70||f.tick===170?[{cue:"tap",at:[x+10,y,z]}]:[]}}}"#;
     p.scripts.insert(p.game.rules.clone(), source.into());
     let code = world::cook_rules(source).unwrap();
     let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
@@ -479,6 +480,15 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
         assert_eq!(taps.len(), 2, "{label}");
         for (at, tick) in taps.iter().zip([70., 170.]) {
             assert!((at - (40. * tick / 60. + 10.)).abs() < 1., "{label}: {at} at {tick}");
+        }
+        // The light that the game's own camera has comes along with it, and only with it.
+        for c in &cameras {
+            let own = c.lighting["filmLights"].as_array().and_then(|v| v.iter().find(|cue| cue["id"] == "own"));
+            assert_eq!(own.is_some(), label == "game", "{label}");
+            if let Some(cue) = own {
+                let lamp: [f64; 3] = serde_json::from_value(cue["position"].clone()).unwrap();
+                assert!(glam::DVec3::from(lamp).distance(c.eye + glam::dvec3(0., 1., -7.)) < 1e-3, "{lamp:?} beside {}", c.eye);
+            }
         }
         for c in cameras.iter().filter(|_| label == "fixed") {
             let lamp: [f64; 3] = serde_json::from_value(c.lighting["filmLights"][0]["position"].clone()).unwrap();

@@ -141,7 +141,7 @@ player.setSpeed(1)
 await player.sequence({op:'play'})
 ```
 
-A shot can [follow and look at things](cutscenes.md#follow-look-at-and-focus-on-things) by the same fields as in a cutscene. `dampingFrames` and the fields for focus have no effect here.
+A shot can [follow and look at things](cutscenes.md#follow-look-at-and-focus-on-things) by the same fields as in a cutscene. `dampingFrames` and the fields for focus have no effect here. It can also have [lights of its own](cutscenes.md#light-a-shot).
 
 A game can play [cutscenes](cutscenes.md) of its own. If the page has a sequence loaded, the page's one has the picture. The game's stays in the state, moves only when the game's ticks do, and shows again after `clear`.
 

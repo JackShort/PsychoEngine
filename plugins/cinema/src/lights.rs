@@ -2,7 +2,7 @@
 //! survive. Extra fixtures are resolved on the same shutter clock as the lens.
 use super::*;
 use clock::{Camera, bounded};
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use timeline::{Shot, Track};
 
@@ -191,13 +191,13 @@ pub(super) fn check(shot: &Shot, p: &Project) -> Result<()> {
 }
 
 pub(super) fn sample(d: &Director<'_>, shot: &Shot, frame: f64, c: &mut Camera) -> Result<()> {
-    if shot.lights.is_empty() {
+    if shot.lights.is_empty() && c.game_lights.is_empty() {
         return Ok(());
     }
     // The core engine prioritizes active local lights dynamically when scene +
     // film lights exceed the GPU cluster budget, so cinema sampling does not
     // refuse scenes or shots with > 1,024 combined local lights.
-    let cues = shot
+    let mut cues = shot
         .lights
         .iter()
         .map(|(id, lamp)| {
@@ -205,6 +205,28 @@ pub(super) fn sample(d: &Director<'_>, shot: &Shot, frame: f64, c: &mut Camera) 
                 .with_context(|| format!("light {id}"))
         })
         .collect::<Result<Vec<_>>>()?;
+    cues.extend(from_game(shot, c)?);
     c.lighting["filmLights"] = Value::Array(cues);
     Ok(())
+}
+/// The lights of the game's own cutscene, where it films with the game's camera. The shot goes
+/// first where both have the same name or dim the same lamp.
+fn from_game(shot: &Shot, c: &Camera) -> Result<Vec<Value>> {
+    use world::sequence::lights::Cue;
+    let mut taken: BTreeSet<&str> = shot.lights.keys().map(String::as_str).collect();
+    let dimmed: BTreeSet<&str> = shot.lights.values().filter_map(|lamp| lamp.source.as_deref()).collect();
+    let forward = (c.target - c.eye).normalize();
+    let (right, up) = c.axes();
+    let place = |p: Vec3| {
+        let p = p.as_dvec3();
+        (c.eye + right * p.x + up * p.y + forward * p.z).as_vec3()
+    };
+    let own = c.game_lights.iter().filter(|cue| match cue {
+        Cue::Dim { source, .. } => !dimmed.contains(source.as_str()),
+        Cue::Add { .. } => true,
+    });
+    own.filter(|cue| taken.insert(cue.id()))
+        .filter_map(|cue| cue.clone().placed(place))
+        .map(|cue| Ok(serde_json::to_value(cue)?))
+        .collect()
 }

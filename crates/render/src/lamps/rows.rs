@@ -172,6 +172,8 @@ mod tests {
             .map(|i| Cue::Add {
                 id: format!("film{i}"),
                 position: [i as f32, 4., 0.],
+                camera_relative: false,
+                target: None,
                 linear_rgb: [1., 1., 1.],
                 lumens: 200.,
                 radius: 8.,

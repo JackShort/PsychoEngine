@@ -122,6 +122,7 @@ impl Cutscene{
                 place(&mut at)?;
                 s[..3].copy_from_slice(&at);
             }
+            for at in lens.film_lights.iter_mut().flat_map(|cue|cue.places()){place(at)?}
         }
         for at in &mut self.places{place(at)?}
         for at in self.playing.iter_mut().filter_map(|p|p.trail.as_mut()).flat_map(Trail::places){place(at)?}

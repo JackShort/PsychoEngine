@@ -2126,8 +2126,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
       }
       let offline=self.film.is_some();
-      if !camera.film_lights.is_empty() && (!offline||camera.lights.is_some()) {
-          return Err(err("film lights require an offline scene without presentation overrides"));
+      if offline && !camera.film_lights.is_empty() && camera.lights.is_some() {
+          return Err(err("film lights require a scene without presentation overrides"));
       }
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
@@ -2396,7 +2396,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.lamps.sample_with_preview(&r.world.manifest,posed_state,camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref(),(!preview.is_empty()).then_some(&preview));
       let (own,others)=r.lamps.named();
       r.local.plan.follow(own,others);
-      let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
+      let lights=if offline{r.lamps.direct(&camera.film_lights)}else{r.lamps.direct_live(&camera.film_lights,&cam_view)}.map_err(err)?;
       if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);

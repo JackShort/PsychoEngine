@@ -143,7 +143,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
   - **The world has one state.** Both shots can move the same actor, set the same parameter or change the weather. A film draws the two in turn with a state each. The live player would have to say whose values count, or keep the sequence from writing them twice.
   - **What exists.** `follow` in `crates/render/src/views.rs` already draws several views with a history each, and their areas may overlap. The blend of the two before the interface is missing, and a later view takes its focus and aperture from the first.
   - **A cheaper way** is to keep the last picture of the old shot and fade it out over the new one. That takes one image of the size of the display and one pass, but the old shot stands still meanwhile. With 10 to 20 ticks that may be good enough. *Medium.*
-- **More of the film format.** The project check refuses `framing`, `stabilization`, `lights`, the tracks `gain.*`, `pose` of an actor, and bindings with `socket` or with a `part`, `role` or `socket` of a rig. `lights` is the most useful of them, since an actor with a `Light` has to stand in for it today. *Medium, no game has asked.*
+- **More of the film format.** The project check refuses `framing`, `stabilization`, the tracks `gain.*`, `pose` of an actor, and bindings with `socket` or with a `part`, `role` or `socket` of a rig. *Medium, no game has asked.*
 - **Skipping by vote.** In a room every seat that has the control for skipping skips for all. While the input is held back, a script can't count votes from controls, only from interface events. *Optional.*
 
 ## Characters, navigation and physics

@@ -1,6 +1,6 @@
 # Lighting a shot
 
-Add a `lights` map to any shot in a version 1 sequence. The game still owns its light rigs and their replayed animation. Each view in a cut or dissolve can add temporary point lights or spots and attenuate selected scene lights. These edits exist only in the film renderer.
+Add a `lights` map to any shot in a version 1 sequence. The game still owns its light rigs and their replayed animation. Each view in a cut or dissolve can add temporary point lights or spots and attenuate selected scene lights. These edits exist only in the picture. The [cutscenes of a running game](cutscenes.md#light-a-shot) take the same `lights`, and a film shot with `camera: "game"` shows those of the cutscene that the game played.
 
 ## A moving key and a practical
 
@@ -49,7 +49,7 @@ Each track accepts a constant or the same global frame keys as a lens track, wit
 
 ## Capacity and diagnostics
 
-A shot may have up to eight cues. The scene and added lights together may contain up to 64 sources. The engine keeps each original light's ordering and shadow map assignment. Additional lights use its proxy visibility and contribute to direct and bounced illumination. They do not allocate extra shadow maps. An existing mapped practical can be dimmed when accurate projected shadows matter.
+The scene and the added lights together may contain up to 1,024 sources. The engine keeps each original light's ordering and shadow map assignment. Additional lights use its proxy visibility and contribute to direct and bounced illumination. They do not allocate extra shadow maps. An existing mapped practical can be dimmed when accurate projected shadows matter.
 
 Local lighting uses [light clusters](lighting-depth.md#light-clusters): three nested 16 × 16 grids of 8 m, 32 m and 128 m cells in X and Z around the camera focus. Both ends of each axis clamp to the edge cell beyond the widest grid. Each cell accepts the first 32 active sources whose horizontal radius bounds overlap it, with all gameplay lights first. Added sources follow in cue ID order. Sources at zero power keep their identity but use no cell slots.
 

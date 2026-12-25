@@ -210,7 +210,8 @@ impl Sequence {
 impl Shot {
     /// Everything that the shot names, from entities and bindings.
     pub fn binds(&self) -> impl Iterator<Item = &String> {
-        [&self.follow, &self.look_at, &self.focus_on, &self.focus_from].into_iter().flatten()
+        let camera = [&self.follow, &self.look_at, &self.focus_on, &self.focus_from].into_iter().flatten();
+        camera.chain(self.lights.values().flat_map(super::lights::Fixture::binds))
     }
     /// Whether its picture depends on where something is.
     pub fn bound(&self) -> bool {
