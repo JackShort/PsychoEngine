@@ -9,8 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Historical Phase 1 custom-material count constant (no longer enforced as a hard
 /// project limit since Phase 2 compiles each programmable Master Material individually).
 pub const MAX_CUSTOM_MATERIALS: usize = 64;
-pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048; // 32 KiB uniform buffer
+/// Rows that the materials of a project may take together, and the table that a bake reads. What actors
+/// change at run time comes on top: the renderer's own table grows with it.
+pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048;
 pub const MAX_MATERIAL_FUNCTIONS: usize = 1024;
+/// The parameters of all materials in a frame, as the renderer's `CustomMaterials` packs them. No base points
+/// past the end, so nothing has to be clamped.
+const PARAM_TABLE_WGSL: &str = "struct OEMaterialParamTable { data: array<vec4f> }
+@group(0) @binding(16) var<storage, read> oe_mat_params: OEMaterialParamTable;
+";
 pub const MAX_REPEAT_ITERATIONS: u32 = 1024;
 pub const MATERIAL_STDLIB_WGSL: &str = include_str!("stdlib.wgsl");
 
@@ -445,13 +452,12 @@ fn emit_params_struct_named(
     out.push_str("}\n");
 
     if with_unpacker {
-        let last_idx = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32;
         out.push_str(&format!(
             "fn {unpacker_name}(base: u32) -> {struct_name} {{\n"
         ));
         for row in 0..layout.vec4_count {
             out.push_str(&format!(
-                "    let oe_r{row} = oe_mat_params.data[min(base + {row}u, {last_idx}u)];\n"
+                "    let oe_r{row} = oe_mat_params.data[base + {row}u];\n"
             ));
         }
         out.push_str(&format!("    return {struct_name}(\n"));
@@ -817,10 +823,7 @@ pub fn compile_master_shader(
 
     // 1. Build /*OE_CUSTOM_MATERIAL_DECLS*/
     let mut decls = String::new();
-    decls.push_str(&format!(
-        "struct OEMaterialParamTable {{ data: array<vec4f, {MAX_MATERIAL_PARAMS_VEC4}> }}\n"
-    ));
-    decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
+    decls.push_str(PARAM_TABLE_WGSL);
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
     if has_fragment {
@@ -1096,10 +1099,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
 
     // 1. Build /*OE_CUSTOM_MATERIAL_DECLS*/
     let mut decls = String::new();
-    decls.push_str(&format!(
-        "struct OEMaterialParamTable {{ data: array<vec4f, {MAX_MATERIAL_PARAMS_VEC4}> }}\n"
-    ));
-    decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
+    decls.push_str(PARAM_TABLE_WGSL);
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
     decls.push_str(MAIN_DEPTH_FADE_WGSL);

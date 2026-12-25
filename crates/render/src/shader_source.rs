@@ -481,7 +481,7 @@ mod live_shader_tests {
                 assert!(map.contains_key(ep), "{master_id}: missing entry {ep}");
             }
             let cg = &map["custom_gbuf_model:Fragment"];
-            assert!(cg.storage <= 2, "{master_id} custom_gbuf_model storage > 2: {cg:?}");
+            assert!(cg.storage <= 3, "{master_id} custom_gbuf_model storage > 3: {cg:?}");
             assert!(cg.sampled <= 6, "{master_id} custom_gbuf_model sampled > 6: {cg:?}");
             assert_eq!(cg.storage_textures, 0, "{master_id}: {cg:?}");
             for forbidden in [1u32, 2, 3, 6, 13, 22, 23, 28, 32, 33, 34, 37, 39, 44, 45, 46, 47, 50, 51, 52, 53] {

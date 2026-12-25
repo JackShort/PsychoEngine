@@ -14,7 +14,7 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 
 - **Pairwise disjoint IDs:** IDs across `materials`, `materialInstances`, and imported `"surface"` assets in `assets` must be unique and non-colliding.
 - **Pure-data PBR materials:** A `Material` without `surface`, `mask`, or `vertex` is a pure-data PBR material. It compiles zero WGSL, adds zero shader cost, and renders through base `main.wgsl` directly.
-- **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share the 32 KiB (`2,048` `vec4f`) uniform parameter table.
+- **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share one parameter table, which grows with what is on screen.
 - **Deterministic identifiers:** Function names and material parameter names must be valid non-reserved ASCII WGSL identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 64 chars, not `_`, not starting with `__`, not a WGSL keyword/predeclared type, and not colliding with `oe_*` stdlib or internal prefixes).
 
 ## Authoring commands
@@ -664,14 +664,14 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 
 | Budget | Limit | Notes |
 | --- | --- | --- |
-| Programmable Master Materials | **No hard 64-master cap** | Each programmable Master (`surface`, `mask`, or `vertex`) compiles independently into the BLAKE3 pipeline cache; active instances share the 32 KiB uniform parameter table. Pure-data PBR `Material`s compile zero WGSL. |
-| `MaterialInstance`s | Zero compile cost | Bounded only by total packed rows in the uniform parameter table. |
+| Programmable Master Materials | **No hard 64-master cap** | Each programmable Master (`surface`, `mask`, or `vertex`) compiles independently into the BLAKE3 pipeline cache; active instances share one parameter table. Pure-data PBR `Material`s compile zero WGSL. |
+| `MaterialInstance`s | Zero compile cost | The materials and instances of a project may take `2,048` rows (`vec4f`) of the parameter table together. Values that actors change at run time come on top. |
 | `MaterialFunction`s | **1,024** per project | Up to `16` params per function; topologically ordered at link time; pure helpers automatically marked `vertexSafe: true`. |
 | Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
 | `maxDisplacementMeters` | `0.0..=1000.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
-| Uniform parameter table | **32 KiB** (`2,048` `vec4f` rows) | Bound as one uniform buffer at `@group(0) @binding(16)` (`OEMaterialParamTable`) shared across masters, instances, and 60 Hz updates. |
+| Parameter table | **None in practice** (a storage buffer of `vec4f` rows, 128 MiB in a browser) | Bound at `@group(0) @binding(16)` (`OEMaterialParamTable`), shared across masters, instances and 60 Hz updates. It starts at 32 KiB and doubles when a frame needs more, so any number of actors can have `materials.<slot>.params` of their own. Only the rows in use are uploaded. |
 | Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; reused by `Program::Plain` opaque/masked first-person viewmodels after `Pass::Compose` (0 extra VRAM); fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |
-| Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers (`custom_resolve+rays` at **5/8**) and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
+| Extra storage buffers | **1**, for the shaders of programmable Masters that have parameters | Keeps `vis_resolve+rays` at **7/8** storage buffers (`custom_resolve+rays` at **5/8**) and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
 | Per-body WGSL source size | **256 KiB** (`262,144` bytes) | Expanded `// oe:repeat` limit: `2 MiB`. |
 | Baseline overhead when unused | **0** | Base `main.wgsl` is always unmodified with zero custom shader, binding, or digest overhead. |
 

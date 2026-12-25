@@ -4,6 +4,8 @@
 // path_tracer.rs lists the triangles in chunks of one placement each.
 // Positions go back to the CPU for the hierarchy; everything the material
 // code interpolates stays on the GPU. Match path_surface.wgsl.
+// They stand at the end of pt_out: the parameters of a material that moves
+// vertices take the last storage buffer that WebGPU promises a stage.
 struct PathChunk{
     first:u32,     // first index
     triangles:u32, // at most 64
@@ -13,16 +15,16 @@ struct PathChunk{
 }
 @group(1) @binding(0) var<storage,read> pt_vertices:array<u32>;
 @group(1) @binding(1) var<storage,read> pt_indices:array<u32>;
-@group(1) @binding(2) var<storage,read> pt_chunks:array<PathChunk>;
 // Ten words a triangle: three positions and the packed flat properties.
 @group(1) @binding(3) var<storage,read_write> pt_points:array<u32>;
-// PT_TRIANGLE words a triangle, then the flat rows of placements.
+// PT_TRIANGLE words a triangle, then the flat rows of placements and the chunks.
 @group(1) @binding(4) var<storage,read_write> pt_out:array<u32>;
 struct PathProp{model:mat4x4f,info:vec4f}
 @group(1) @binding(5) var<storage,read> pt_props:array<PathProp>;
 // phase: what makes a place in the frame one of the world. own: the first word
 // of the corners in the actors' own space, or 0 while no decal asks for them.
-struct PathCapture{chunks:u32,rows:u32,phase:vec2f,own:u32}
+// list: the first word of this pass's chunks.
+struct PathCapture{chunks:u32,rows:u32,phase:vec2f,own:u32,list:u32}
 @group(1) @binding(6) var<uniform> pt_capture:PathCapture;
 const PT_VERTEX:u32=9u;
 const PT_TRIANGLE:u32=29u;
@@ -85,6 +87,10 @@ fn pt_row(o:Varying,row:u32){
     pt_out[a+16u]=o.custom_mat.x;pt_out[a+17u]=o.custom_mat.y;pt_out[a+18u]=o.custom_mat.z;pt_out[a+19u]=o.custom_mat.w;
 }
 fn pt_chunk(group:vec3u)->u32{return group.x+group.y*65535u;}
+fn pt_chunk_at(c:u32)->PathChunk{
+    let a=pt_capture.list+c*5u;
+    return PathChunk(pt_out[a],pt_out[a+1u],pt_out[a+2u],pt_out[a+3u],pt_out[a+4u]);
+}
 // The number that a draw would give the vertex stage. Match pack_cut in
 // refinement.wgsl: the vertex group of every 256 triangles of a page stands
 // before them, last first.
@@ -111,7 +117,7 @@ fn pt_pack_props(p:vec4u)->u32{return (p.x&255u)|((p.y&255u)<<8u)|((p.z&255u)<<1
 fn capture_models(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let c=pt_chunk(group);
     if c>=pt_capture.chunks{return;}
-    let chunk=pt_chunks[c];
+    let chunk=pt_chunk_at(c);
     if lane>=chunk.triangles{return;}
     let tri=chunk.out+lane;
     let skin=coating(model_instances[chunk.placement].refs.z).family==3u;
@@ -127,7 +133,7 @@ fn capture_models(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
 fn capture_props(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let c=pt_chunk(group);
     if c>=pt_capture.chunks{return;}
-    let chunk=pt_chunks[c];
+    let chunk=pt_chunk_at(c);
     if lane>=chunk.triangles{return;}
     let tri=chunk.out+lane;
     let at=pt_props[chunk.placement];
@@ -157,7 +163,7 @@ fn pt_field_turn(q:vec4f,v:vec3f)->vec3f{
 fn capture_ground(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let c=pt_chunk(group);
     if c>=pt_capture.chunks{return;}
-    let chunk=pt_chunks[c];
+    let chunk=pt_chunk_at(c);
     if lane>=chunk.triangles{return;}
     let tri=chunk.out+lane;
     for(var k=0u;k<3u;k++){
@@ -181,7 +187,7 @@ fn capture_ground(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
 fn capture_given(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let c=pt_chunk(group);
     if c>=pt_capture.chunks{return;}
-    let chunk=pt_chunks[c];
+    let chunk=pt_chunk_at(c);
     if lane>=chunk.triangles{return;}
     let tri=chunk.out+lane;
     for(var k=0u;k<3u;k++){
@@ -199,7 +205,7 @@ fn capture_given(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_in
 fn capture_copies(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let c=pt_chunk(group);
     if c>=pt_capture.chunks{return;}
-    let chunk=pt_chunks[c];
+    let chunk=pt_chunk_at(c);
     if lane>=chunk.triangles{return;}
     let tri=chunk.out+lane;
     let copy=pt_copies[chunk.placement];

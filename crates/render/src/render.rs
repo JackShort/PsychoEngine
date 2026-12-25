@@ -1939,6 +1939,15 @@ impl Renderer{
       self.page_ready(id);
       Ok(())
    }
+   /// Sends the values of all materials to the GPU. When more of them are in the picture than
+   /// ever before, their buffer grows, and all that bound the old one binds the new one.
+   pub(crate) fn upload_material_values(&mut self){
+      if !self.steady.custom_materials.upload(&self.device,&self.queue){return}
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
+      self.rebind_subs();
+      self.invalidate_live_inspector();
+   }
    fn page_ready(&mut self,id:u32){
       // A page of clusters shows in the next cut, which the sun's casters
       // follow at their own pace. Lamps cast from what is always resident.
@@ -2401,7 +2410,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
       r.world.update(&self.queue,sight,posed_state,ground,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
-      r.custom_materials.upload(&self.queue);
+      self.upload_material_values();
+      let r=&mut self.steady;
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
       // neither the mark nor the pass costs anything.

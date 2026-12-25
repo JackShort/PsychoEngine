@@ -1,5 +1,5 @@
 //! Unit and live GPU render + readback tests for Phase 1 programmable custom
-//! materials, 32 KiB uniform parameter buffer (`@binding(16)`), tangent-space
+//! materials, growing parameter table (`@binding(16)`), tangent-space
 //! bump normals, `Masked` coverage & shadow cutouts, `Translucent` blending,
 //! procedural stdlib + `MaterialFunction` + multi-texture `oe_sample`, 60 Hz
 //! zero-recompile parameter updates, and headless GPU material baking.
@@ -991,7 +991,7 @@ fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame(
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let size = 120u32;
     let white4 = [255u8; 4 * 4];
@@ -1167,7 +1167,7 @@ return o;"#
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let size = 96u32;
     let white4 = [255u8; 4 * 4];
@@ -1291,7 +1291,7 @@ fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     // Must route exclusively to masked coverage (never solid_depth).
     let solid = collect_draws(&plan.opaque, Some(false));
@@ -1444,7 +1444,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let solid = collect_draws(&plan.opaque, Some(false));
     let trans = collect_draws(&plan.transparent, None);
@@ -1616,7 +1616,7 @@ return o;"#
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let red_px = [255u8, 0, 0, 255].repeat(4);
     let green_px = [0u8, 255, 0, 255].repeat(4);
@@ -1663,7 +1663,7 @@ return o;"#
                 gpu.px(&pixels, size / 2, size / 2),
                 gpu.px(&pixels, 12, 12),
                 plan.instances[0].custom_mat,
-                custom.data()[1],
+                custom.data()[plan.instances[0].custom_mat[1] as usize],
             );
         }
     }
@@ -1858,7 +1858,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
                 }
             },
         );
-        custom.upload(&gpu.q);
+        let _ = custom.upload(&gpu.d, &gpu.q);
         let solid = collect_draws(&plan.opaque, Some(false));
         gpu.render_scene(&cam, Vec3::Z, 7, &plan.instances, &solid, &[], &[])
     };
@@ -2203,7 +2203,7 @@ fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_anim
     let cam = ortho_camera();
     plan.wind_clock = 0.0;
     plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     // Verify WPO flag bit 4 (16), max_displacement in lane 3, and shadow routing.
     let wpo_master_id = custom.master_ids["wpo_lift"];
@@ -2618,7 +2618,7 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
     plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let red_id = custom.master_ids["trans_red"];
     let blue_id = custom.master_ids["trans_blue"];

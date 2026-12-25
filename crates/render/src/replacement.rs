@@ -572,7 +572,7 @@ impl Renderer {
         if self.steady.custom_materials.enabled {
             let r = &mut self.steady;
             r.custom_materials.begin_frame(&game.project, &game.run.state, 1.0, &r.materials);
-            r.custom_materials.upload(&self.queue);
+            self.upload_material_values();
         }
         self.generation = 0;
         self.light_frame = 0;

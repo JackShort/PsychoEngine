@@ -1282,6 +1282,54 @@ mod headless_tests {
         assert!((cut - 185..cut - 170).contains(&asked[&4]), "{asked:?}");
     }
 
+    #[test]
+    fn every_actor_of_a_crowd_keeps_its_own_material_values() {
+        const CROWD: usize = 200;
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        // Sixteen rows an actor. Blue is what a material shows without values of its own.
+        let pads = (0..15).map(|i| format!(r#""pad{i}": {{"kind": "vec4", "default": [0, 0, 0, 0]}}"#)).collect::<Vec<_>>().join(", ");
+        project.materials.insert("flag".into(), serde_json::from_str(&format!(
+            r##"{{"params": {{{pads}, "tint": {{"kind": "color", "default": "#0000ff"}}}}, "unlit": true,
+               "surface": "var o = oe_surface(p); o.base = vec3f(0.0); o.emission = params.tint + params.pad0.yzw; return o;"}}"##)).unwrap());
+        let mut entities = serde_json::to_value(&project.scene.entities[..1]).unwrap();
+        let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
+        manifest.visuals.slots = vec![0; CROWD];
+        for i in 0..CROWD {
+            // The later ones stand in front.
+            entities.as_array_mut().unwrap().push(json!({"id": format!("a{i:03}"), "name": "One of many", "components": {
+                "Transform": {"translation": [0, 0, i as f32 * 0.01]}, "Driver": {}, "Visual": {"kind": "model", "asset": "pillar", "material": "flag"}}}));
+            manifest.labels.insert(2001 + i as u32, format!("a{i:03}"));
+        }
+        project.scene.entities = serde_json::from_value(entities).unwrap();
+        // From the second tick on each has values of its own, and the last one is green.
+        let rules = format!(r##"return {{step(f){{const actors={{}};if(f.tick>1)for(let i=0;i<{CROWD};i++)
+            actors['a'+String(i).padStart(3,'0')]={{materials:{{'*':{{params:{{pad0:[i+1,0,0,0],tint:i==={CROWD}-1?'#00ff00':'#ff0000'}}}}}}}};
+            return {{actors,state:{{t:f.tick}}}}}}}}"##);
+        project.scripts.insert(project.game.rules.clone(), rules.clone());
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(&rules).unwrap()).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &serde_json::to_string(&manifest).unwrap(), false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        let mut middle = |game: &Game| {
+            let look = r#"{"eye":[0,1.2,7],"target":[0,1.2,0],"fov":30}"#;
+            for _ in 0..3 {
+                assert!(renderer.draw(game, look).expect("draw"));
+            }
+            renderer.request_capture();
+            assert!(renderer.draw(game, look).expect("draw"));
+            let at = (24 * 64 + 32) * 4;
+            let rgb: [u8; 3] = renderer.take_capture().unwrap().unwrap().rgba[at..at + 3].try_into().unwrap();
+            (rgb, renderer.steady.custom_materials.buffer.size())
+        };
+        game.advance(1).unwrap();
+        let ([r, g, b], small) = middle(&game);
+        assert!(b > 150 && r < 90 && g < 90, "without values of its own: {:?}", [r, g, b]);
+        game.advance(2).unwrap();
+        let ([r, g, b], large) = middle(&game);
+        assert!(g > 150 && r < 90 && b < 90, "the last of the crowd is green: {:?}", [r, g, b]);
+        assert!(large > small, "{CROWD} actors with 16 rows each need more than the {small} bytes at the start");
+    }
+
     /// Boxes and planes of one colour each, by their quads and normals, on
     /// streamed ground. Answers with the light of the picture and a function
     /// from a place on the ground to its red, green and blue.

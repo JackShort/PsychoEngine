@@ -1,9 +1,10 @@
 //! Phase 2 GPU programmable custom-material runtime:
-//! - Deterministic 32 KiB uniform parameter buffer (`@group(0) @binding(16)`, 2048 `vec4f`s)
-//! - Zero storage buffers consumed (`vis_resolve` stays at <= 6/8, <= 7/8 with `+rays`)
+//! - Deterministic parameter table (`@group(0) @binding(16)`, a storage buffer of `vec4f`s) that
+//!   grows with what a frame shows. Only the rows in use are uploaded
+//! - One storage buffer for custom Masters alone (`vis_resolve` has none of it)
 //! - Slot 0 reserved exclusively for the terrain ground custom-material header
-//! - Last slot (`FALLBACK_ZERO_SLOT = 2047`) permanently zeroed as a clean overflow
-//!   fallback block so `oe_mat_params.data[min(base + row, 2047u)]` never aliases slot 0
+//! - The `ZERO_ROWS` after it (`FALLBACK_ZERO_SLOT = 1`) permanently zeroed, for materials without
+//!   parameters. No Master has more rows, so nothing reads past them
 //! - Hash-consed / deduplicated parameter rows across static materials and dynamic
 //!   per-actor overrides, with scene-referenced and terrain materials prioritized first
 //! - WPO `maxDisplacementMeters` packed into `custom_mat[3]` and `has_vertex` bit 4 (`16`) in `custom_mat[2]`
@@ -19,15 +20,18 @@ use world::materials::{
 /// Unbound surface slot sentinel matching `art::material::MAX_LAYERS`.
 pub(crate) const UNBOUND_SURFACE_SLOT: u32 = art::material::MAX_LAYERS as u32;
 
-/// Byte size of the GPU `OEMaterialParamTable` uniform buffer (`2048 * 16 = 32,768 B < 49,152 B`).
-pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
+/// Bytes that the GPU table starts with: the rows that a project's own materials may take.
+pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * ROW_BYTES;
+const ROW_BYTES: usize = size_of::<[f32; 4]>();
 
-/// Permanently zeroed fallback row at the tail of `OEMaterialParamTable`.
-/// Because generated WGSL unpackers clamp every row access via
-/// `min(base + row, MAX_MATERIAL_PARAMS_VEC4 - 1)`, pointing any paramless or
-/// overflowing material at `FALLBACK_ZERO_SLOT` guarantees every row reads clean
-/// zeros and NEVER aliases terrain header slot `0` or another material's rows.
-pub(crate) const FALLBACK_ZERO_SLOT: u32 = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32;
+/// First of the permanently zeroed rows of `OEMaterialParamTable`. A material without parameters, or one
+/// that found no room, points here. It reads clean zeros and NEVER aliases terrain header slot `0` or
+/// another material's rows.
+pub(crate) const FALLBACK_ZERO_SLOT: u32 = 1;
+/// As many as the largest Master can have: each of its parameters takes a row at most.
+const ZERO_ROWS: u32 = world::materials::MAX_PARAMS_PER_MATERIAL as u32;
+/// The first row that is handed out.
+const FIRST_SLOT: u32 = FALLBACK_ZERO_SLOT + ZERO_ROWS;
 
 /// Packs custom material flags into `custom_mat.z` (and `oe_mat_params.data[0].z`):
 /// - bit 0 (`1`): `two_sided`
@@ -106,34 +110,35 @@ struct StaticSlot {
 }
 
 /// CPU-side parameter table packer with hash-consed row deduplication and
-/// strict slot-0 (terrain header) + tail (`FALLBACK_ZERO_SLOT`) isolation.
+/// strict slot-0 (terrain header) + zero block (`FALLBACK_ZERO_SLOT`) isolation.
 struct ParamPacker {
+    /// The rows in use.
     data: Vec<[f32; 4]>,
-    cursor: u32,
+    /// Rows that the device can bind. Millions, even in a browser.
+    limit: usize,
     packed_cache: HashMap<Vec<[u32; 4]>, u32>,
     overflow_count: u32,
 }
 
 impl ParamPacker {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
-            data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
-            cursor: 1,
+            data: vec![[0.0; 4]; FIRST_SLOT as usize],
+            limit,
             packed_cache: HashMap::new(),
             overflow_count: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.cursor = 1;
+        self.data.truncate(FIRST_SLOT as usize);
         self.data.fill([0.0; 4]);
         self.packed_cache.clear();
         self.overflow_count = 0;
     }
 
-    /// Hash-cons and allocate `rows` inside `data[1..FALLBACK_ZERO_SLOT]`.
-    /// Identical packed rows share a single slot. Never touches slot `0` or
-    /// `FALLBACK_ZERO_SLOT`. Returns `None` on overflow.
+    /// Hash-cons and allocate `rows` from `FIRST_SLOT` on. Identical packed rows
+    /// share a single slot. Returns `None` when the device can bind no more.
     fn alloc_rows(&mut self, rows: &[[f32; 4]]) -> Option<u32> {
         if rows.is_empty() {
             return Some(FALLBACK_ZERO_SLOT);
@@ -142,13 +147,12 @@ impl ParamPacker {
         if let Some(&existing) = self.packed_cache.get(&key) {
             return Some(existing);
         }
-        if (self.cursor as usize) + rows.len() > FALLBACK_ZERO_SLOT as usize {
+        if self.data.len() + rows.len() > self.limit {
             self.overflow_count = self.overflow_count.saturating_add(1);
             return None;
         }
-        let base = self.cursor;
-        self.data[base as usize..base as usize + rows.len()].copy_from_slice(rows);
-        self.cursor += rows.len() as u32;
+        let base = self.data.len() as u32;
+        self.data.extend_from_slice(rows);
         self.packed_cache.insert(key, base);
         Some(base)
     }
@@ -257,7 +261,7 @@ pub(crate) struct CustomMaterials {
     /// Row and lane of each surface parameter of the masters that have any.
     surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
     packer: ParamPacker,
-    /// The parameters of this project's materials don't all fit.
+    /// The parameters of this project's materials don't all fit on this device.
     crowded: bool,
     static_slots: BTreeMap<String, StaticSlot>,
     /// [`scene_flags`] of the masters that have any.
@@ -271,9 +275,11 @@ impl CustomMaterials {
         let buffer = crate::gpu::empty(
             device,
             "custom material params",
-            w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+            w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             PARAM_BUFFER_BYTES,
         );
+        let limits = device.limits();
+        let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
         let mut out = Self {
             enabled: false,
             master_ids: BTreeMap::new(),
@@ -284,7 +290,7 @@ impl CustomMaterials {
             shader_fingerprint: [0u8; 32],
             master_row_counts: BTreeMap::new(),
             surface_lanes: BTreeMap::new(),
-            packer: ParamPacker::new(),
+            packer: ParamPacker::new((most / ROW_BYTES as u64).min(u32::MAX as u64) as usize),
             crowded: false,
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
@@ -300,7 +306,7 @@ impl CustomMaterials {
     }
 
     /// Refreshes master indices, parameter layouts, row counts, and terrain
-    /// ground master ID from `project` while keeping the same 32 KiB GPU uniform buffer.
+    /// ground master ID from `project` while keeping the same GPU buffer.
     pub fn refresh(&mut self, project: &world::Project) {
         self.enabled = has_programmable_materials(project);
         #[cfg(test)]
@@ -358,8 +364,8 @@ impl CustomMaterials {
         self.static_slots.get(id).map(|s| s.stamp)
     }
 
-    /// Resets the per-frame parameter cursor to `1` (slot `0` is reserved for
-    /// terrain and `FALLBACK_ZERO_SLOT` for overflow isolation), pre-allocates
+    /// Empties the table down to `FIRST_SLOT` (slot `0` is reserved for terrain and
+    /// the rows at `FALLBACK_ZERO_SLOT` stay zero), pre-allocates
     /// deduplicated static slots for programmable `MaterialAsset` and
     /// `MaterialInstance` entries prioritizing terrain & scene-referenced
     /// materials first, and populates `data[0]` when `terrain.surfaces.ground`
@@ -463,7 +469,7 @@ impl CustomMaterials {
                     .static_slots
                     .get(resolved.master_id)
                     .map(|s| s.param_base)
-                    .filter(|&b| b != 0 && b < FALLBACK_ZERO_SLOT)
+                    .filter(|&b| b >= FIRST_SLOT)
                     .unwrap_or(FALLBACK_ZERO_SLOT),
             };
             debug_assert_ne!(param_base, 0);
@@ -489,7 +495,7 @@ impl CustomMaterials {
     /// Packs (or hash-cons reuses) a dynamic parameter slice for a per-actor
     /// `MaterialOverride.params` override when at least one overridden key
     /// matches `master_name`'s parameter layout. Returns `Some(param_base)`
-    /// (guaranteed `1..FALLBACK_ZERO_SLOT`, never slot 0) if a slice was
+    /// (guaranteed `FIRST_SLOT` or more, never slot 0) if a slice was
     /// allocated or deduplicated, or `None` if no keys matched or the table is full.
     pub fn alloc_override(
         &mut self,
@@ -564,7 +570,7 @@ impl CustomMaterials {
     pub fn surfaces(&self, master_id: u32, param_base: u32) -> impl Iterator<Item = u32> + '_ {
         self.surface_lanes
             .get(&master_id)
-            .filter(|_| param_base != 0 && param_base < FALLBACK_ZERO_SLOT)
+            .filter(|_| param_base >= FIRST_SLOT)
             .into_iter()
             .flatten()
             .filter_map(move |&(row, lane)| {
@@ -582,10 +588,10 @@ impl CustomMaterials {
     pub fn slot_hash(&self, master_id: u32, param_base: u32) -> u64 {
         let rows = self.master_row_counts.get(&master_id).copied().unwrap_or(0) as usize;
         let base = param_base as usize;
-        if rows == 0 || base == 0 || base >= FALLBACK_ZERO_SLOT as usize {
+        if rows == 0 || base < FIRST_SLOT as usize {
             return u64::from(master_id);
         }
-        let end = (base + rows).min(FALLBACK_ZERO_SLOT as usize);
+        let end = (base + rows).min(self.packer.data.len());
         let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(master_id);
         for row in &self.packer.data[base..end] {
             for f in row {
@@ -596,12 +602,22 @@ impl CustomMaterials {
         h
     }
 
-    /// Uploads the staged 32 KiB uniform parameter table to the GPU when enabled.
-    pub fn upload(&self, queue: &w::Queue) {
+    /// Uploads the rows in use when enabled. Returns `true` when they needed a larger
+    /// buffer: every bind group that holds the old one must be made again.
+    #[must_use]
+    pub fn upload(&mut self, device: &w::Device, queue: &w::Queue) -> bool {
         if !self.enabled {
-            return;
+            return false;
         }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.packer.data));
+        let rows: &[u8] = bytemuck::cast_slice(&self.packer.data);
+        let grows = rows.len() as u64 > self.buffer.size();
+        if grows {
+            // Twice the room, so that a battle that builds up does this a few times and not on every frame
+            let bytes = rows.len().next_power_of_two().min(self.packer.limit * ROW_BYTES);
+            self.buffer = crate::gpu::empty(device, "custom material params", self.buffer.usage(), bytes);
+        }
+        queue.write_buffer(&self.buffer, 0, rows);
+        grows
     }
 
     #[cfg(test)]
@@ -611,7 +627,7 @@ impl CustomMaterials {
 
     #[cfg(test)]
     pub fn cursor(&self) -> u32 {
-        self.packer.cursor
+        self.packer.data.len() as u32
     }
 }
 
@@ -631,30 +647,30 @@ mod tests {
     }
 
     #[test]
-    fn param_packer_deduplicates_identical_rows_and_isolates_slot_zero_and_tail() {
-        let mut packer = ParamPacker::new();
+    fn param_packer_deduplicates_identical_rows_and_isolates_slot_zero_and_zero_rows() {
+        let limit = 3000;
+        let mut packer = ParamPacker::new(limit);
         let row_a = [[0.25, 0.5, 0.75, 1.0], [1.0, 2.0, 3.0, 4.0]];
         // 5,000 identical allocations hash-cons into a single 2-row slice.
         for _ in 0..5_000 {
-            assert_eq!(packer.alloc_rows(&row_a), Some(1));
+            assert_eq!(packer.alloc_rows(&row_a), Some(FIRST_SLOT));
         }
-        assert_eq!(packer.cursor, 3);
+        assert_eq!(packer.data.len(), FIRST_SLOT as usize + 2);
         assert_eq!(packer.overflow_count, 0);
 
-        // Fill every remaining row up to FALLBACK_ZERO_SLOT (2047).
-        let remaining = (FALLBACK_ZERO_SLOT - packer.cursor) as usize;
+        // Fill every remaining row that the device could bind.
+        let remaining = limit - packer.data.len();
         for i in 0..remaining {
             let base = packer.alloc_rows(&[[(i as f32) + 10.0, 0.0, 0.0, 0.0]]);
-            assert_eq!(base, Some(3 + i as u32));
+            assert_eq!(base, Some(FIRST_SLOT + 2 + i as u32));
         }
-        assert_eq!(packer.cursor, FALLBACK_ZERO_SLOT);
+        assert_eq!(packer.data.len(), limit);
         // Existing identical rows still resolve cleanly even when the table is full.
-        assert_eq!(packer.alloc_rows(&row_a), Some(1));
-        // A new unique row overflows cleanly without overwriting slot 0 or FALLBACK_ZERO_SLOT.
+        assert_eq!(packer.alloc_rows(&row_a), Some(FIRST_SLOT));
+        // A new unique row overflows cleanly without overwriting slot 0 or the zero rows.
         assert_eq!(packer.alloc_rows(&[[99999.0, 1.0, 2.0, 3.0]]), None);
         assert_eq!(packer.overflow_count, 1);
-        assert_eq!(packer.data[0], [0.0; 4]);
-        assert_eq!(packer.data[FALLBACK_ZERO_SLOT as usize], [0.0; 4]);
+        assert!(packer.data[..FIRST_SLOT as usize].iter().all(|row| *row == [0.0; 4]));
         // Paramless materials resolve to FALLBACK_ZERO_SLOT, never slot 0.
         assert_eq!(packer.alloc_rows(&[]), Some(FALLBACK_ZERO_SLOT));
     }
@@ -725,7 +741,7 @@ mod tests {
             .iter()
             .map(|(k, m)| (k.clone(), layout_params(&m.params)))
             .collect();
-        let mut packer = ParamPacker::new();
+        let mut packer = ParamPacker::new(MAX_MATERIAL_PARAMS_VEC4);
         let mut bases: BTreeMap<&str, u32> = BTreeMap::new();
         for id in ids {
             let resolved = resolve(&project, id).unwrap();
@@ -737,7 +753,7 @@ mod tests {
                 None => bases
                     .get(resolved.master_id)
                     .copied()
-                    .filter(|&b| b != 0 && b < FALLBACK_ZERO_SLOT)
+                    .filter(|&b| b >= FIRST_SLOT)
                     .unwrap_or(FALLBACK_ZERO_SLOT),
             };
             assert_ne!(base, 0, "material {id} must never alias terrain header slot 0");
@@ -745,23 +761,25 @@ mod tests {
         }
         // Active hero material got its exact unique parameter value, not evicted by unused instances.
         let hero_base = bases["z_active_hero"] as usize;
-        assert!(hero_base >= 1 && hero_base < FALLBACK_ZERO_SLOT as usize);
+        assert!(hero_base >= FIRST_SLOT as usize);
         assert!((packer.data[hero_base][0] - 0.3125).abs() < 1e-6);
         // Overflowing unused instances inherited master m_prop's valid default row, never slot 0.
         assert!(packer.overflow_count > 0);
         let master_base = bases["m_prop"];
         assert_eq!(bases["a_unused_2499"], master_base);
-        // Tail fallback row remains clean zero.
-        assert_eq!(packer.data[FALLBACK_ZERO_SLOT as usize], [0.0; 4]);
+        // The zero rows remain clean.
+        assert!(packer.data[..FIRST_SLOT as usize].iter().all(|row| *row == [0.0; 4]));
 
         // A frame notices that they don't fit and starts over with those in use.
         let Some((device, _)) = crate::test_card::device() else { return };
         let mut custom = CustomMaterials::new(&device, &project);
+        let real = std::mem::replace(&mut custom.packer.limit, MAX_MATERIAL_PARAMS_VEC4);
         custom.begin_frame_with(&project, &state, 1.0, |_| UNBOUND_SURFACE_SLOT);
         assert!(custom.crowded);
         let base = custom.static_slots["z_active_hero"].param_base as usize;
         assert!((custom.packer.data[base][0] - 0.3125).abs() < 1e-6);
-        project.material_instances.retain(|id, _| !id.starts_with("a_unused_1") && !id.starts_with("a_unused_2"));
+        // With what the device can really bind, all of them fit.
+        custom.packer.limit = real;
         custom.refresh(&project);
         custom.begin_frame_with(&project, &state, 1.0, |_| UNBOUND_SURFACE_SLOT);
         assert!(!custom.crowded);

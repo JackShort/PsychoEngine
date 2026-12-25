@@ -43,6 +43,7 @@ pub struct Chunk {
     /// start. They take a word each, and `first` counts from there.
     pub page: u32,
 }
+pub const CHUNK_WORDS: usize = size_of::<Chunk>() / 4;
 /// Triangles of one source of vertices, in chunks of one placement each,
 /// with the flags that every triangle of a chunk shares.
 #[derive(Default)]

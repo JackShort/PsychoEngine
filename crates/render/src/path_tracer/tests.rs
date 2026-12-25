@@ -43,7 +43,7 @@ fn portable(name: &str, counts: [usize; 3]) {
 fn capture_shaders_bind_what_the_renderer_gives_them() {
     let code = crate::gpu::shader_source::link(&capture_source(&forward(true, true, true)).unwrap(), true);
     let all = survey("capture", &code);
-    let own = |rows: Option<u32>| [1, 2, 3, 4, 6].into_iter().chain(rows).map(|b| (1, b)).collect::<Vec<_>>();
+    let own = |rows: Option<u32>| [1, 3, 4, 6].into_iter().chain(rows).map(|b| (1, b)).collect::<Vec<_>>();
     // Models bring their own vertices at 60, the others theirs at 0.
     let entries = [
         ("capture_models", &[(0, 0), (0, 14), (0, 15), (0, 26), (0, 60)][..], None),

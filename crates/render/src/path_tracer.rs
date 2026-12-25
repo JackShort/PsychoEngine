@@ -701,7 +701,7 @@ impl Renderer {
         let given_total: u32 = given.iter().sum();
         // A scene that does not fit gives up detail evenly until it does.
         let own = if self.steady.decals.sticks() { scene::OWN_WORDS } else { 0 };
-        let most = (storage / ((scene::TRIANGLE_WORDS + own) * 4) * 63 / 64).saturating_sub(given_total as usize);
+        let most = (storage / ((scene::TRIANGLE_WORDS + own) * 4) * 31 / 32).saturating_sub(given_total as usize);
         let mut eye = Eye {
             at: self.frame.eye.truncate(),
             px: self.frame.lens.x,
@@ -735,12 +735,15 @@ impl Renderer {
         self.path_movers(kernels, project, models.keys().copied()).map_err(err)?;
         let gathered = world.visuals.as_ref().map_or(&[][..], |v| v.gathered());
         let rows = gathered.len();
-        // The triangles, their corners in the actors' own space, the rows.
+        // The triangles, their corners in the actors' own space, the rows, the chunks.
         let corners = total as usize * scene::TRIANGLE_WORDS;
         let flat = corners + total as usize * own;
         let own = if own > 0 { corners as u32 } else { 0 };
         let points = empty(d, "path tracer corners", Usage::STORAGE | Usage::COPY_SRC, (total as usize * scene::POINT_WORDS * 4).max(16));
-        let mesh = empty(d, "path tracer triangles", Usage::STORAGE, ((flat + rows * scene::ROW_WORDS) * 4).max(16));
+        let mut listed = flat + rows * scene::ROW_WORDS;
+        let chunks = models.values().chain([&fixed]).chain(&field).chain(&given).map(|l| l.chunks.len()).sum::<usize>();
+        let words = listed + chunks * scene::CHUNK_WORDS;
+        let mesh = empty(d, "path tracer triangles", Usage::STORAGE | Usage::COPY_DST, (words * 4).max(16));
         // The path tracer's own frame: the next draw writes over the shared one.
         let mut frame = self.frame.clone();
         frame.rtt[0] = 0;
@@ -762,10 +765,11 @@ impl Renderer {
         let [east, above, south] = self.cells.world();
         let mut passes = vec![];
         let mut plan = |name: &'static str, pipeline: &w::ComputePipeline, list: &List, vertices: Option<Buffer>, indices: Option<&Buffer>, scene: &[w::BindGroupEntry<'_>], extra: Option<(u32, &Buffer)>| {
-            let chunks = upload(d, name, Usage::STORAGE, &list.chunks);
             let count = list.chunks.len() as u32;
-            let params = upload(d, name, Usage::UNIFORM, &[count, flat as u32, east.to_bits(), south.to_bits(), own, 0, 0, 0]);
-            let mut inputs = vec![buf(2, &chunks), buf(3, &points), buf(4, &mesh), buf(6, &params)];
+            self.queue.write_buffer(&mesh, listed as u64 * 4, bytemuck::cast_slice(&list.chunks));
+            let params = upload(d, name, Usage::UNIFORM, &[count, flat as u32, east.to_bits(), south.to_bits(), own, listed as u32, 0, 0]);
+            listed += list.chunks.len() * scene::CHUNK_WORDS;
+            let mut inputs = vec![buf(3, &points), buf(4, &mesh), buf(6, &params)];
             inputs.extend(vertices.as_ref().map(|b| buf(0, b)));
             inputs.extend(indices.map(|b| buf(1, b)));
             if let Some((slot, rows)) = extra {
