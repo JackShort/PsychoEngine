@@ -34,7 +34,7 @@ impl Gpu {
     /// A device of its own, for tests and examples. The authoring player hands
     /// over the one that the engine chose.
     pub fn open() -> Res<Self> {
-        let instance = w::Instance::default();
+        let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
         let adapter = ready(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
         let want = w::DeviceDescriptor { label: Some("fluid studio"), required_limits: adapter.limits(), ..Default::default() };

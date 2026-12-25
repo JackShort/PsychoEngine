@@ -1471,7 +1471,7 @@ fn wgpu_all_pipelines_and_bind_groups_validate_and_lazy_spectral_allocation_work
     }
 
     card_turn::take();
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
         Err(e) => {

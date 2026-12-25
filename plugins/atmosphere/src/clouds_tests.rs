@@ -199,7 +199,7 @@ fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
 
 fn gpu() -> Option<(Device, Queue)> {
     card_turn::take();
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = match wait(
         None,
         instance.request_adapter(&w::RequestAdapterOptions {

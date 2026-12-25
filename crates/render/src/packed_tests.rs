@@ -39,7 +39,7 @@ fn compare(offset: usize) {
     let words = pack::vertices(&vertices());
     let bytes = ((offset * pack::BLOCK + words.len()) * 4) as u64;
     card_turn::take();
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
     let Ok(adapter) = pool::tests::block(instance.request_adapter(&w::RequestAdapterOptions::default())) else { return };
     let most = adapter.limits();
     if most.max_storage_buffer_binding_size < bytes || most.max_buffer_size < bytes {

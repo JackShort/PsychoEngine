@@ -1286,7 +1286,7 @@ fn live_wgpu_pipelines_bind_groups_and_command_encoding_validate() {
     assert!(!RenderPlugin::is_active(&DestructionPlugin, &empty_proj));
 
     card_turn::take();
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
         Err(e) => {
