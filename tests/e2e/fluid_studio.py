@@ -1,19 +1,25 @@
-"""The smoke and fire studio over the real program: fluid.build and fluid.inspect.
+"""The smoke and fire studio over the real program: fluid.build, fluid.inspect,
+fluid.bake and fluid.export.
 
 A small fire is built, looked at in every channel, asked for its numbers,
 changed by a parameter and by a mistake, and run in too little memory. A long
-one becomes a job and is stopped.
+one becomes a job and is stopped. One that loops is baked twice, and exported in
+a game that must hold nothing of the studio.
 
 Needs scripts/native.sh and the engine. Takes a minute or two. Look at the
 pictures too, `--out` keeps them.
 """
 import argparse
+import gzip
+import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from author import Client, root, workplace  # noqa: E402
+from author import Client, await_build, root, workplace  # noqa: E402
 from output_switch import png as read_png  # noqa: E402
 
 FIRE = """const p = params({ fuel: 0.6 })
@@ -24,6 +30,14 @@ source("fire", sphere(0.2).at(0, 0.2, 0), { fuel: p.fuel, heat: 1300, smoke: 0.2
 LONG = """fluid({ cell: 0.02, seconds: 20 })
 source("smoke", sphere(0.3), { smoke: 1, heat: 300 })
 """
+ROUND = """fluid({ cell: 0.04, seconds: 1, warm: 1 })
+ground()
+source("fire", sphere(0.15).at(0, 0.15, 0), { fuel: 0.6, heat: 1300, smoke: 0.3 })
+repeat({ seconds: 1, blend: 0.4 })
+"""
+# Words that only the simulator, its commands and its recipes have. The first two
+# are in the authoring player, so the search would find it.
+STUDIO = [b"the second simulation came out", b"the memory is full before the first picture", b"fluid.build", b"fluid.bake", b"fluid-studio", b"fluid_studio", b"warm: 1"]
 CHANNELS = ["beauty", "density", "temperature", "fuel", "velocity", "vorticity", "slice", "gas"]
 
 
@@ -31,6 +45,38 @@ def spread(path):
     """How far the darkest and the brightest pixel of a picture are apart."""
     pixels = b"".join(read_png(Path(path))[-1])
     return max(pixels) - min(pixels)
+
+
+def opened(path):
+    """What a file of a game holds, unpacked if it is packed."""
+    data = path.read_bytes()
+    return gzip.decompress(data) if path.suffix == ".gz" else data
+
+
+def without_studio(game):
+    """An exported game holds the effect and nothing that made it."""
+    files = [f for f in game.rglob("*") if f.is_file()]
+    found = {str(f.relative_to(game)): word for f in files for word in STUDIO if word in opened(f)}
+    assert not found, found
+    player = os.environ.get("PSYCHOENGINE_PLAYER_BIN")
+    assert not player or all(word in Path(player).read_bytes() for word in STUDIO[:2]), "the search looks for words that nobody uses"
+    print("a game with the effect", len(files), "files", sum(f.stat().st_size for f in files), "bytes, nothing of the studio in them")
+
+
+def pictures(path, sheet):
+    """The frames of an exported film, each as the bytes of its pixels."""
+    width, height, n, rows = read_png(Path(path))
+    w, h, columns = width // sheet["columns"], height // sheet["rows"], sheet["columns"]
+    return [b"".join(rows[i // columns * h + y][i % columns * w * n:(i % columns + 1) * w * n] for y in range(h)) for i in range(sheet["frames"])]
+
+
+def apart(a, b):
+    """Mean difference in steps of 255. Transparent pixels count by their alpha."""
+    total = 0
+    for i in range(0, len(a), 4):
+        for k in (0, 1, 2):
+            total += abs(a[i + k] * a[i + 3] - b[i + k] * b[i + 3])
+    return total / 255 / (len(a) / 4 * 3)
 
 
 def refused(call, code):
@@ -77,6 +123,41 @@ def main():
         old = whole(c("fluid.inspect", id="fire", revision=first["revision"], channels=["temperature"]))
         assert old["digest"] == first["digest"], "an old revision shows its own fire"
         assert c("fluid.inspect", id="fire", what="recipe")["params"] == dict(fuel=1.2)
+
+        # A fire that loops becomes an effect for a game.
+        loop = whole(c("fluid.build", base=head(), id="round", source=ROUND, requestKey="round"))
+        assert loop["seam"]["difference"] < loop["seam"]["betweenFrames"], loop["seam"]
+        bake = dict(id="round", size=512, frames=16, waitMs=250000)
+        film = whole(c("fluid.bake", base=head(), entity="camp", position=[1, 0, 2], requestKey="bake", **bake))
+        print("baked", {k: film[k] for k in ("bytes", "size", "sheet", "sharpFrom", "place", "light")})
+        sheet, emitter = film["sheet"], film["emitter"]["simulation"]["sheet"]
+        assert (sheet["edge"], sheet["frames"], sheet["loop"], emitter["loop"], emitter["gas"]) == (512, 16, True, True, True), film
+        assert abs(sheet["seconds"] - 1) < 1e-3 and film["bytes"] < 1 << 20 and emitter["fire"] > 0, film
+        assert film["light"]["Light"]["lumens"] > 0 and spread(film["previews"][0]) > 60
+        camp = c("scene.query", component="Emitter", fields=["components"])["rows"][0]["components"]
+        assert camp["Emitter"]["simulation"]["sheet"]["surface"] == "round-film", camp
+
+        def exported(asset, name):
+            files = c("fluid.export", asset=asset, path=f"dist/{name}.png", requestKey=f"export-{name}")["files"]
+            return [folder / f["path"] for f in files]
+
+        png, about = exported("round-film", "round")
+        assert json.loads(about.read_text())["sheet"] == sheet
+        frames = pictures(png, sheet)
+        steps = [apart(a, b) for a, b in zip(frames, frames[1:])]
+        seam = apart(frames[-1], frames[0])
+        print(f"steps between pictures {min(steps):.2f} to {max(steps):.2f}, from the last to the first {seam:.2f}")
+        assert 0 < seam <= max(steps), "the loop jumps"
+
+        shutil.rmtree(folder / ".engine/fluid")
+        again = whole(c("fluid.bake", base=head(), requestKey="again", **{**bake, "as": "again"}))
+        assert exported("again", "again")[0].read_bytes() == png.read_bytes() and again["bytes"] == film["bytes"], "another film the second time"
+        print(refused(lambda: c("fluid.export", asset="nothing", path="dist/no.png", requestKey="no"), "unknown_film"))
+
+        built = await_build(c, c("build.create", revision=head(), requestKey="game"), 1800)
+        assert built["state"] == "succeeded", built
+        game = Path(c("export.web", build=built["result"]["build"], path="dist/game", requestKey="web")["path"])
+        without_studio(game)
 
         before = head()
         print(refused(lambda: c("fluid.build", base=before, id="bad", source=FIRE.replace("fuel: p", "feul: p"), requestKey="bad"), "feul"))

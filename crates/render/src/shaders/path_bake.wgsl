@@ -65,9 +65,9 @@ fn path_bake(@builtin(global_invocation_id) gid:vec3u){
 }
 
 // Probes of the air: what comes in from everywhere, the same light as above,
-// and how far it is to what surrounds them. Match path_tracer/bake/air.rs.
+// and how far it is to what surrounds them, up to
+// `world.w` as in probes.wgsl. Match path_tracer/bake/air.rs.
 const PA_WORDS:u32=9u;
-const PA_REACH:f32=22.; // as the fine live probes
 @compute @workgroup_size(64)
 fn path_air(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x+pt.size.z;
@@ -85,7 +85,7 @@ fn path_air(@builtin(global_invocation_id) gid:vec3u){
     var light=select(max(vec3f(0.),pt_finite(path.glow+path.direct+path.found+path.indirect)),vec3f(0.),pt_buried);
     let peak=pt_most(light);
     if pt.limits.x>0.&&peak>pt.limits.x{light*=pt.limits.x/peak;}
-    let far=select(1.,.2,pt_buried)*min(pt_first,PA_REACH);
+    let far=select(1.,.2,pt_buried)*min(pt_first,pt.world.w);
     let k=d*d;let cube=k*k*k;
     let ahead=select(vec3f(0.),cube,d>vec3f(0.));
     let back=cube-ahead;
@@ -97,7 +97,7 @@ fn path_air(@builtin(global_invocation_id) gid:vec3u){
     pt_sums[base+5u]+=vec4f(far*ahead,back.x);
     pt_sums[base+6u]+=vec4f(far*back,back.y);
     pt_sums[base+7u]+=vec4f(far*far*ahead,back.z);
-    pt_sums[base+8u]+=vec4f(far*far*back,0.);
+    pt_sums[base+8u]+=vec4f(far*far*back,luma(light)*(1.5*d.y*d.y-.5));
 }
 
 // The light that comes to the middle of a reflection volume through each texel

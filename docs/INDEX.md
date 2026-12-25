@@ -76,7 +76,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [modeler.md](modeler.md) | Make 3D models from recipes with `model.build` and `model.inspect`: named parts, joints, checks, previews, per-part history, and placement with working physics. |
-| [fluid-studio.md](fluid-studio.md) | Simulate smoke, fire, explosions and steam from recipes with `fluid.build` and `fluid.inspect`: sparse bricks, burning, forces, loops, pictures and measured errors. |
+| [fluid-studio.md](fluid-studio.md) | Simulate smoke, fire, explosions and steam from recipes with `fluid.build` and `fluid.inspect`, and `fluid.bake` them into films that particles play in a game: sparse bricks, burning, forces, loops, pictures and measured errors. |
 | [models.md](models.md) | Import, prepare, inspect, replace, and live-swap 3D glTF/FBX models, skeletons, LODs, and animation clips. |
 | [import-formats.md](import-formats.md) | Supported model, texture, HDR sky, light profile, font, and PCM/streamed audio import formats. |
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |

@@ -37,7 +37,7 @@ A film with its light painted in fits one time of day. With `gas: true` the fram
 
 The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds the lamps nearby. Heat glows by `fire` in `fireColor`: cool gas deep and dark, the hottest nearly white. Film the gas with the sun to its left, or set `sunRight`. The picture is mirrored when the scene's sun stands on the other side.
 
-Render the red and blue passes with one lamp each and a white smoke. The channels are read as colour, so store them with the usual sRGB curve.
+`fluid.bake` makes such a film from a [simulated fire or smoke](fluid-studio.md), with an emitter that fits it. To film gas from elsewhere, render the red and blue passes with one lamp each and a white smoke. The channels are read as colour, so store them with the usual sRGB curve.
 
 ## A lens that pulls back
 

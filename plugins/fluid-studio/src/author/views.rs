@@ -61,6 +61,13 @@ fn view(v: &Value) -> Result<View> {
     let label = map.get("label").and_then(Value::as_str).map_or(name, |l| l.chars().take(40).collect());
     Ok(View { label, ..own })
 }
+/// Azimuth and elevation of a view, for a film. Its lens follows the gas.
+pub fn direction(v: &Value) -> Result<(f32, f32)> {
+    if let Some(k) = ["zoom", "at"].into_iter().find(|k| v.get(*k).is_some()) {
+        return Err(Fault::new("bad_view", format!("`{k}` has no use here, as the lens of a film follows the gas.")).fix("view: {\"azimuth\": 30, \"elevation\": 10}"));
+    }
+    view(v).map(|v| (v.azimuth, v.elevation))
+}
 fn seconds(frame: u32, doc: &Doc) -> String {
     format!("{} s", (f64::from(frame) / f64::from(doc.fps) * 100.).round() / 100.)
 }
@@ -130,7 +137,7 @@ fn one(doc: &Doc, what: &'static str, views: &[Value], when: &Value, channels: &
     for c in &channels {
         for v in &views {
             for f in &frames {
-                shots.push(Shot { frame: *f, channel: *c, camera: Camera { azimuth: v.azimuth, elevation: v.elevation, zoom: v.zoom, at: v.at, width: edge, height: edge } });
+                shots.push(Shot { frame: *f, channel: *c, camera: Camera { azimuth: v.azimuth, elevation: v.elevation, zoom: v.zoom, at: v.at, span: None, width: edge, height: edge } });
                 let name = described(*c).0;
                 let parts = [(channels.len() > 1 || *c != Channel::Beauty).then(|| name.to_owned()), (views.len() > 1).then(|| v.label.clone()), Some(seconds(*f, doc))];
                 labels.push(parts.into_iter().flatten().collect::<Vec<_>>().join(", "));

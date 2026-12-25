@@ -2,7 +2,7 @@
 use crate::folder::Folder;
 use anyhow::{Context, Result, bail, ensure};
 use art::visual::{
-    kept::Kept,
+    kept::{Kept, Part},
     light::{Light, PROBE},
     room::{Ask, Block, Left},
 };
@@ -57,7 +57,7 @@ struct Trace {
 }
 impl Default for Trace {
     fn default() -> Self {
-        Self { samples: 256, bounces: 8, clamp: None, seed: 0, smooth: 4, shared: false, probe_spacing: 1., reflection_edge: 64 }
+        Self { samples: 256, bounces: 8, clamp: None, seed: 0, smooth: 4, shared: false, probe_spacing: 0.5, reflection_edge: 64 }
     }
 }
 /// What a request asks for, over what the last bake of the level had.
@@ -103,6 +103,9 @@ fn wishes(a: &Value, last: Option<&Settings>) -> Result<(Ask, Trace)> {
 }
 
 struct Made {
+    /// The level by itself with its light, to look at.
+    scene: Project,
+    kept: Kept,
     id: String,
     asset: Asset,
     report: Value,
@@ -165,6 +168,10 @@ fn trace(db: &Db, s: &Session, p: &Project, a: &Value, watch: Watch) -> Result<O
     let last = baked_light::of(p, level.as_deref()).map(|(id, asset)| Ok::<_, anyhow::Error>((id.to_owned(), baked_light::settings(asset)?, asset.distribute))).transpose()?;
     let (ask, options) = wishes(a, last.as_ref().map(|l| &l.1))?;
     ask.check().map_err(anyhow::Error::msg)?;
+    let old = last.as_ref().filter(|_| !a.flag("again")).and_then(|(id, settings, _)| {
+        let same = serde_json::to_value(&options).is_ok_and(|now| settings.trace == now);
+        same.then(|| Kept::read(&assets::bytes(&db.root, &p.assets[id]).ok()?).ok()).flatten()
+    });
     let around = baked_light::around(&scene)?;
     let digest = baked_light::fingerprint(&around);
     // After the parts come the probes of the air, at place 0, and the pictures
@@ -214,7 +221,26 @@ fn trace(db: &Db, s: &Session, p: &Project, a: &Value, watch: Watch) -> Result<O
     let missing: Vec<u32> = room.blocks.iter().map(|b| b.place).chain(others).filter(|p| !carried.contains_key(p)).collect();
     let mut about = Value::Null;
     if !missing.is_empty() {
+        // The player takes a sample of each part whose geometry and place are
+        // the same, and traces it only if its light has changed. When a bake
+        // carries on, the parts that kept their light are done already.
+        let old = old.as_ref().filter(|_| carried.is_empty());
+        let known: BTreeMap<&str, (&Part, &[u32])> = old.into_iter().flat_map(Kept::parts).map(|(b, texels)| (b.digest.as_str(), (b, texels))).collect();
+        let parts = room.blocks.iter().filter_map(|b| known.get(b.digest.as_str()).map(|(part, texels)| (b.place, part.size, *texels)));
+        let cubes = old.and_then(|o| o.mirror.as_ref().map(|m| (m, &o.cubes)));
+        let cubes = cubes.into_iter().flat_map(|(mirror, cubes)| {
+            let now = scene.game.environment.reflection_probes.iter().zip(1..);
+            now.filter_map(move |(v, place)| {
+                let k = mirror.captures.iter().position(|c| *c == v.origin().to_array())?;
+                Some((place, [6, mirror.each() as u32 / 6], &cubes[k * mirror.each()..(k + 1) * mirror.each()]))
+            })
+        });
+        folder.know(parts.chain(cubes))?;
         let mut order = options.clone();
+        let gone: Vec<_> = known.iter().filter(|(digest, _)| !room.blocks.iter().any(|b| b.digest == **digest)).filter_map(|(_, (part, _))| part.bounds).collect();
+        if !gone.is_empty() {
+            order["gone"] = json!(gone);
+        }
         if !carried.is_empty() {
             order["only"] = json!(missing);
         }
@@ -229,6 +255,7 @@ fn trace(db: &Db, s: &Session, p: &Project, a: &Value, watch: Watch) -> Result<O
             continue;
         };
         kept.push(b.digest.clone(), part.size, &part.texels).map_err(anyhow::Error::msg)?;
+        kept.blocks.last_mut().unwrap().bounds = state.bounds.get(&b.place).copied();
         texels += u64::from(part.size[0]) * u64::from(part.size[1]);
     }
     if kept.blocks.is_empty() {
@@ -280,19 +307,28 @@ fn trace(db: &Db, s: &Session, p: &Project, a: &Value, watch: Watch) -> Result<O
         report["noise"] = json!(round(noise));
         report["dropped"] = json!(round(about["dropped"].as_f64().unwrap_or(0.)));
     }
-    settings = Settings { level, room: false, report: report.clone(), ..settings };
+    settings = Settings { room: false, report: report.clone(), ..settings };
+    scene.assets.insert(id.clone(), asset(&bytes, &settings, distribute)?);
+    settings.level = level;
     let asset = asset(&bytes, &settings, distribute)?;
     assets::persist(&db.root, &asset.digest, &bytes)?;
     if least < ask.texels_per_meter * 0.8 {
         report["coarsest"] = json!({"texelsPerMeter":least,"why":"parts that would be wider than a page"});
     }
+    if let Some(n) = about["kept"].as_u64() {
+        (report["kept"], report["traced"]) = (json!(n), about["texels"].clone());
+    }
     if !carried.is_empty() {
         report["carried"] = json!(carried.len());
     }
     report["left"] = json!(reasons(&left));
+    // Neither gave light nor held it back.
+    if about["notTraced"].as_array().is_some_and(|g| !g.is_empty()) {
+        report["notTraced"] = about["notTraced"].take();
+    }
     report["seconds"] = json!(round(begun.elapsed().as_secs_f64()));
     report["traceSeconds"] = json!(round(about["traceMs"].as_f64().unwrap_or(0.) / 1000.));
-    Ok(Out::Made(Box::new(Made { id, asset, report, folder })))
+    Ok(Out::Made(Box::new(Made { scene, kept, id, asset, report, folder })))
 }
 fn put(p: &mut Project, made: &Made) -> Result<()> {
     let level = made.asset.settings["level"].as_str();
@@ -304,7 +340,7 @@ fn put(p: &mut Project, made: &Made) -> Result<()> {
     Ok(())
 }
 /// The answer once the light is in the project.
-fn answer(mut edit: Value, made: Made) -> Value {
+fn answer(db: &Db, s: &Session, a: &Value, mut edit: Value, made: Made, watch: Watch) -> Value {
     let mut out = made.report;
     (out["state"], out["asset"], out["level"]) = (json!("baked"), json!(made.id), made.asset.settings["level"].clone());
     for key in ["revision", "sequence"] {
@@ -313,6 +349,12 @@ fn answer(mut edit: Value, made: Made) -> Value {
         }
     }
     made.folder.close();
+    // The light is in the project by now, whatever becomes of this.
+    if a.get("compare").and_then(Value::as_bool).unwrap_or(true)
+        && let Err(e) = crate::worst::find(db, s, &made.scene, &made.kept, watch, &mut out)
+    {
+        out["worst"] = json!({"why":format!("the level could not be compared with the traced picture: {e:#}")});
+    }
     out
 }
 fn same(id: &str, settings: &Settings, revision: &str) -> Value {
@@ -349,7 +391,7 @@ pub fn bake(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         Out::Same(id, settings) => Ok(same(&id, &settings, base)),
         Out::Made(made) => {
             let edit = db.edit(s, OP, a, |p| put(p, &made).map(|()| json!({"asset":made.id})))?;
-            Ok(answer(edit, *made))
+            Ok(answer(db, s, a, edit, *made, &mut |_| Ok(())))
         }
     }
 }
@@ -365,7 +407,7 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: Watch) -> Result<Value> {
         let request = json!({"base":head,"requestKey":format!("{}:{head}", world::fingerprint(a))});
         match db.edit(s, OP, &request, |p| put(p, &made).map(|()| json!({"asset":made.id}))) {
             Ok(edit) => {
-                let mut out = answer(edit, made);
+                let mut out = answer(db, s, a, edit, made, watch);
                 if head != a.text("base")? {
                     let p = store::read(&db.sql, &store::head(&db.sql, &s.branch)?)?;
                     let states = baked_light::states(&p)?;

@@ -4,11 +4,11 @@ use serde_json::{Value, json};
 
 const TEXT: &str = include_str!("guide.md");
 /// What `guide` lists. The first is the way in.
-pub const TOPICS: &[&str] = &["fluid", "fluid api", "fluid smoke", "fluid fire", "fluid explosions", "fluid loops", "fluid checks"];
+pub const TOPICS: &[&str] = &["fluid", "fluid api", "fluid smoke", "fluid fire", "fluid explosions", "fluid loops", "fluid games", "fluid checks"];
 
 pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     let own = ["smoke", "fire", "flame", "flames", "explosion", "explosions", "steam", "campfire", "chimney", "fireball", "soot", "plume", "volumetric", "gas", "simulation", "simulate"];
-    if phrase.starts_with("fluid ") || words.iter().any(|w| own.contains(w)) { &["fluid.build", "fluid.inspect", "fluid"] } else { &[] }
+    if phrase.starts_with("fluid ") || words.iter().any(|w| own.contains(w)) { &["fluid.build", "fluid.inspect", "fluid.bake", "fluid"] } else { &[] }
 }
 /// `fluid api`, `fluid.api` and `fluid/api` are the same topic.
 pub fn read(topic: &str) -> Option<&'static str> {
@@ -34,6 +34,27 @@ pub fn schema(op: &str, root: &mut Value) {
     say("moments", "Times in seconds, such as [0.5, 1, 2], or how many to spread over the whole.".into());
     say("channels", "What to show of the gas: beauty as a camera sees it, or a field in colors with its highest value. slice cuts through the middle and shows the bricks.".into());
     say("waitMs", "How long to wait for the simulation. After that the answer names a job, and job.wait returns the pictures. Default 60000.".into());
+    match op {
+        "fluid.bake" => {
+            say("as", "Name of the film among the assets. ID-film by default. The same name again replaces it.".into());
+            say("entity", "An entity that gets the emitter. If there is none with this name, it is made.".into());
+            say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
+            say("view", format!("The side it is filmed from: a name ({}) or {{azimuth, elevation}}. From the front at the height of the gas by default.", names.join(", ")));
+            say("frames", "Pictures in the film, 64 by default and 128 for more than 5 s. The particle blends each into the next.".into());
+            say("size", "Edge of the whole sheet in pixels at the most, 2048 by default.".into());
+            say("maxBytes", format!("Bytes that the film may add to the game, {} by default. The sheet is made smaller until it fits.", super::bake::BYTES));
+            p["size"]["enum"] = json!(super::bake::EDGES);
+            p["view"] = json!({"description":p["view"]["description"],"anyOf":[{"type":"string","enum":names},{"type":"object"}]});
+            return;
+        }
+        "fluid.export" => {
+            say("asset", "A film that fluid.bake made.".into());
+            say("path", "The picture beneath dist, such as dist/fire.png. The description gets the same name with .json.".into());
+            say("replace", "Write over other files of these names.".into());
+            return;
+        }
+        _ => {}
+    }
     if op == "fluid.build" {
         say("source", "The recipe. See guide \"fluid api\". Omit source and path to run the stored one again.".into());
         say("path", "A recipe file inside the project, instead of source.".into());
@@ -50,7 +71,17 @@ pub fn schema(op: &str, root: &mut Value) {
     }
 }
 pub fn example(op: &str, request: &mut Value) {
+    if op == "fluid.export" {
+        request["asset"] = json!("chimney-film");
+        request["path"] = json!("dist/chimney.png");
+        return;
+    }
     request["id"] = json!("chimney");
+    if op == "fluid.bake" {
+        request["entity"] = json!("chimney-smoke");
+        request["position"] = json!([2, 5.5, 0]);
+        return;
+    }
     if op == "fluid.build" {
         request["source"] = json!("fluid({ cell: 0.04, seconds: 3 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250, velocity: [0, 1.5, 0] })\nwind([0.4, 0, 0])");
         request["moments"] = json!([1, 2, 3]);

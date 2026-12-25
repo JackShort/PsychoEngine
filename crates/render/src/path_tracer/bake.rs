@@ -5,9 +5,11 @@
 //! at a time, like a picture does. See docs/baked-light.md.
 use super::*;
 use art::visual::light;
-use cover::{Cover, Face, SPOTS};
+use cover::{Cover, Face, SPOTS, Texel};
 use finish::Field;
 
+#[path = "bake/again.rs"]
+mod again;
 #[path = "bake/air.rs"]
 mod air;
 #[path = "bake/cover.rs"]
@@ -47,10 +49,14 @@ struct Options {
     /// from 1 the reflection volumes.
     #[serde(skip_serializing_if = "Option::is_none")]
     only: Option<Vec<u32>>,
+    /// Boxes, lowest corner first, where something stood in the last bake
+    /// that is gone. What came the bake sees for itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<[f32; 6]>,
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { samples: 256, bounces: 8, clamp: None, seed: 0, smooth: 4, shared: false, probe_spacing: 1., reflection_edge: 64, only: None }
+        Self { samples: 256, bounces: 8, clamp: None, seed: 0, smooth: 4, shared: false, probe_spacing: 0.5, reflection_edge: 64, only: None, gone: vec![] }
     }
 }
 impl Options {
@@ -72,6 +78,8 @@ struct Part {
     place: u32,
     faces: Vec<Face>,
     size: [u32; 2],
+    /// What keeps the light of the last bake.
+    stays: Option<again::Stays>,
 }
 struct Open {
     part: usize,
@@ -85,12 +93,16 @@ struct Open {
 /// The light of a finished part: `rgb9e5` texels, layer after layer. At place
 /// 0 the probes of the air, a row of `light::PROBE` words for each, and from
 /// 1 the reflection volumes, level after level and face after face.
+#[derive(Clone)]
 pub struct Finished {
     pub place: u32,
     pub size: [u32; 2],
     pub texels: Vec<u32>,
 }
 struct Batch {
+    /// Whether these are to compare the light of the last bake with, and
+    /// their parts are given by their place.
+    look: bool,
     /// The part among the open ones by its number, and the texel in it.
     texels: Vec<(usize, u32)>,
     samples: u32,
@@ -106,6 +118,7 @@ pub(super) struct Bake {
     volumes: Option<BindGroup>,
     run: Run,
     parts: Vec<Part>,
+    again: again::Again,
     /// The next part to open, and texels of all parts and of those done.
     next: usize,
     area: u64,
@@ -133,24 +146,30 @@ impl Bake {
     /// Open parts until a batch is full or all have been handed out.
     fn fill(&mut self) -> Option<(Batch, Vec<[f32; WORDS * 4]>)> {
         let begun = super::super::super::timestamp();
+        let rows = self.again.fill();
+        if !rows.is_empty() {
+            self.finish_ms += super::super::super::timestamp() - begun;
+            let texels = rows.iter().map(|r| (r.0, r.1)).collect();
+            return Some((Batch { look: true, texels, samples: 0, first: 0 }, rows.into_iter().map(|r| r.2).collect()));
+        }
+        self.parts.append(&mut self.again.changed);
         let mut texels = vec![];
         let mut words = vec![];
         loop {
             if self.open.last().is_none_or(|o| o.sent == o.cover.texels.len()) {
                 let Some(part) = self.parts.get(self.next) else { break };
-                let cover = cover::cover(&part.faces, part.size);
-                let field = Field::new(part.size, cover.chart.clone());
+                let mut cover = cover::cover(&part.faces, part.size);
+                let mut field = Field::new(part.size, cover.chart.clone());
+                if let Some(stays) = &part.stays {
+                    stays.open(&mut cover, &mut field, &part.faces);
+                }
                 self.open.push(Open { part: self.next, cover, field, sent: 0, back: 0, lost: 0 });
                 self.next += 1;
             }
             let open = self.open.last_mut().unwrap();
             let room = (BATCH - texels.len()).min(open.cover.texels.len() - open.sent);
             for t in &open.cover.texels[open.sent..open.sent + room] {
-                let mut row = [0f32; WORDS * 4];
-                for (k, (id, [u, v])) in t.spots.iter().enumerate() {
-                    row[k * 3..k * 3 + 3].copy_from_slice(&[f32::from_bits(*id), *u, *v]);
-                }
-                words.push(row);
+                words.push(row(t));
                 texels.push((open.part, t.index));
             }
             open.sent += room;
@@ -159,11 +178,22 @@ impl Bake {
             }
         }
         self.finish_ms += super::super::super::timestamp() - begun;
-        (!texels.is_empty()).then_some((Batch { texels, samples: 0, first: 0 }, words))
+        (!texels.is_empty()).then_some((Batch { look: false, texels, samples: 0, first: 0 }, words))
     }
     /// Take in what a batch found, and finish the parts that have it all.
     fn absorb(&mut self, batch: &Batch, rows: &[[f32; WORDS * 4]]) {
         let begun = super::super::super::timestamp();
+        if batch.look {
+            for (&(place, texel), row) in batch.texels.iter().zip(rows) {
+                self.again.take(place, texel, &row[SPOTS * 3..], batch.samples);
+            }
+            for kept in self.again.settle(if self.options.shared { 2 } else { 4 }) {
+                self.done_area += u64::from(kept.size[0]) * u64::from(kept.size[1]);
+                self.ready.push(kept);
+            }
+            self.finish_ms += super::super::super::timestamp() - begun;
+            return;
+        }
         let mut at = 0;
         for (&(part, texel), row) in batch.texels.iter().zip(rows) {
             while self.open[at].part != part {
@@ -174,8 +204,7 @@ impl Bake {
             let n = sums[3];
             open.back += 1;
             self.texels += 1;
-            // Inside of something, all but a few paths see its back faces.
-            if n < batch.samples as f32 * 0.12 || n < 2. {
+            if inside(n, batch.samples, sums[7]) {
                 open.lost += 1;
                 continue;
             }
@@ -208,6 +237,9 @@ impl Bake {
                 let (packed, n) = Field::pack(value, self.options.shared);
                 (0..n).for_each(|k| words[k * area + i] = packed[k]);
             }
+            if let Some(stays) = &part.stays {
+                stays.close(&mut words, part.size);
+            }
             self.ready.push(Finished { place: part.place, size: part.size, texels: words });
             let texels = open.cover.texels.len();
             let mean = f.bright.iter().zip(&f.chart).filter(|(_, c)| **c != 0).map(|(b, _)| f64::from(*b)).sum::<f64>() / texels.max(1) as f64;
@@ -224,11 +256,14 @@ impl Bake {
     }
     fn status(&self) -> Value {
         let mut out = self.report.clone();
-        let batch = self.batch.as_ref().map_or(0., |b| b.texels.len() as f64 * (f64::from(b.samples) + f64::from(b.first) / b.texels.len() as f64) / f64::from(self.options.samples));
+        let batch = self.batch.as_ref().filter(|b| !b.look).map_or(0., |b| b.texels.len() as f64 * (f64::from(b.samples) + f64::from(b.first) / b.texels.len() as f64) / f64::from(self.options.samples));
         let open: u64 = self.open.iter().map(|o| o.back as u64).sum();
         let batch = batch + self.extras.last().map_or(0., |e| e.share() * e.area() as f64);
         out["progress"] = json!(if self.done { 1. } else { ((self.done_area as f64 + open as f64 + batch) / self.area.max(1) as f64).min(0.999) });
         out["parts"] = json!(self.parts.len());
+        if self.again.asked > 0 {
+            out["kept"] = json!(self.again.kept);
+        }
         out["texels"] = json!(self.texels);
         out["filled"] = json!(self.filled);
         out["noise"] = json!(self.noise[0] / self.noise[1].max(1e-12));
@@ -244,6 +279,21 @@ impl Bake {
         out
     }
 }
+/// Whether a texel lies inside of something: all but `n` of its paths saw
+/// back faces. In a corner where three walls touch more of them slip along
+/// the faces, and find nothing. Such a dark texel would hand its darkness on
+/// to all that is filled beside it, up to where a wall is seen.
+fn inside(n: f32, samples: u32, bright: f32) -> bool {
+    n < 2. || n < samples as f32 * if bright > 0. { 0.12 } else { 0.5 }
+}
+/// The words that a texel starts with.
+fn row(t: &Texel) -> [f32; WORDS * 4] {
+    let mut row = [0f32; WORDS * 4];
+    for (k, (id, [u, v])) in t.spots.iter().enumerate() {
+        row[k * 3..k * 3 + 3].copy_from_slice(&[f32::from_bits(*id), *u, *v]);
+    }
+    row
+}
 impl Part {
     fn area(&self) -> u64 {
         u64::from(self.size[0]) * u64::from(self.size[1])
@@ -252,8 +302,11 @@ impl Part {
 
 impl Renderer {
     /// Start to bake the light of the frame that the last draw committed,
-    /// after `path_arm`. Returns what is baked, as JSON.
-    pub async fn bake_start(&self, game: &Game, options: &str) -> JsResult<String> {
+    /// after `path_arm`. Returns what is baked, as JSON. `known` is light of
+    /// an earlier bake for the same places of the atlas: a part keeps it if a
+    /// sample of its texels shows no other light in this scene.
+    /// Each has a place, a size and texels, like [`Finished`].
+    pub async fn bake_start(&self, game: &Game, options: &str, known: Vec<(u32, [u32; 2], Vec<u32>)>) -> JsResult<String> {
         let options: Options = world::parse_json(options).map_err(err)?;
         options.check().map_err(err)?;
         if self.frames == 0 || self.last_tick != game.tick() || self.frame.settings[2] != 0 {
@@ -268,7 +321,7 @@ impl Renderer {
         *slot = None;
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let oom = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
-        let bake = self.bake_build(options, &game.project).await;
+        let bake = self.bake_build(options, &game.project, known).await;
         let a = oom.pop().await;
         let b = validation.pop().await;
         if let Some(e) = a.or(b) {
@@ -279,7 +332,7 @@ impl Renderer {
         *slot = Some(bake);
         Ok(report)
     }
-    async fn bake_build(&self, options: Options, project: &world::Project) -> JsResult<Bake> {
+    async fn bake_build(&self, options: Options, project: &world::Project, known: Vec<(u32, [u32; 2], Vec<u32>)>) -> JsResult<Bake> {
         let d = &self.device;
         let started = super::super::super::timestamp();
         let volumes = Volumes::gather(&self.native_plugins, &crate::plugin::TraceCtx { device: d, queue: &self.queue }).map_err(err)?;
@@ -290,18 +343,22 @@ impl Renderer {
         let visuals = self.steady.world.visuals.as_ref().unwrap();
         let baked = visuals.baked.as_ref().unwrap();
         let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&self.copy_buffer(&visuals.indices).await?);
-        let parts = parts(&scene, visuals.gathered(), &indices, baked, options.only.as_deref());
+        let mut parts = parts(&scene, visuals.gathered(), &indices, baked);
+        let bounds: BTreeMap<u32, Vec<f32>> = parts.iter().map(|p| (p.place, again::around(p).iter().flat_map(|v| v.to_array()).collect())).collect();
+        parts.retain(|p| options.only.as_ref().is_none_or(|o| o.contains(&p.place)));
         let probes = air::plan(&scene, visuals.gathered(), options.probe_spacing);
         let (reflections, without) = mirror::plan(&project.game.environment.reflection_probes, options.reflection_edge);
         let wanted = |place: u32| options.only.as_ref().is_none_or(|o| o.contains(&place));
         let sums = empty(d, "baked light sums", Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST, BATCH * WORDS * 16);
+        // Only path_air reads the last number of `world`.
+        let reach = probes.map_or(0., |p| p.step.into_iter().fold(0f32, f32::max) * air::REACH);
         let trace = Run {
             size: [0; 4],
             sample: [0, options.bounces, options.seed, scene.total],
             // Lamps are things that a ray can meet once it has scattered.
             places: [scene.flat, 0, 0, 0],
             limits: [options.clamp.unwrap_or(0.), 0., 0., 0.],
-            world: [scene.world[0], scene.world[1], scene.world[2], 0.],
+            world: [scene.world[0], scene.world[1], scene.world[2], reach],
         };
         let mut params = bytemuck::bytes_of(&trace).to_vec();
         params.extend_from_slice(bytemuck::cast_slice(&kernels.table));
@@ -311,12 +368,23 @@ impl Renderer {
             layout: &kernel.get_bind_group_layout(1),
             entries: &[buf(0, &scene.nodes), buf(1, &scene.triangles), buf(2, &scene.mesh), buf(3, &sums), buf(4, &uniform)],
         });
+        let mut known: BTreeMap<u32, Finished> = known.into_iter().map(|(place, size, texels)| (place, Finished { place, size, texels })).collect();
+        let mut changes: Vec<again::Box3> = options.gone.iter().map(|b| [art::Vec3::from_slice(b), art::Vec3::from_slice(&b[3..])]).collect();
+        if !known.is_empty() {
+            changes.extend(parts.iter().filter(|p| !known.contains_key(&p.place)).map(again::around));
+        }
+        for (i, v) in project.game.environment.reflection_probes.iter().enumerate() {
+            let [middle, half] = [v.center, v.half_extents].map(art::Vec3::from);
+            if changes.iter().any(|[lo, hi]| lo.cmple(middle + half).all() && hi.cmpge(middle - half).all()) {
+                known.remove(&(1 + i as u32));
+            }
+        }
         let mut extras: Vec<Box<dyn walk::Extra>> = vec![];
         if let Some(mirror) = &reflections {
             let left: Vec<usize> = (0..mirror.captures.len()).filter(|i| wanted(1 + *i as u32)).collect();
             if !left.is_empty() {
                 let desk = self.bake_desk(&kernels, &scene, &volumes, &uniform, "path_mirror", mirror::WORDS);
-                extras.push(Box::new(mirror::Run::new(mirror.clone(), left, options.samples * 2, desk)));
+                extras.push(Box::new(mirror::Run::new(mirror.clone(), left, options.samples * 2, desk, &mut known)));
             }
         }
         if let Some(probes) = probes.filter(|_| wanted(0)) {
@@ -327,11 +395,14 @@ impl Renderer {
             return Err(err("nothing in this frame has room for baked light"));
         }
         let mut report = scene.report;
+        report["bounds"] = json!(bounds);
         report["air"] = json!(probes);
         report["mirror"] = json!(reflections);
         report["withoutReflections"] = json!(without);
         report["setupMs"] = json!(compiled - started);
+        let area = parts.iter().map(Part::area).sum::<u64>() + extras.iter().map(|e| e.area()).sum::<u64>();
         let layers = if options.shared { 2 } else { 4 };
+        let again = again::Again::new(&mut parts, &mut known, changes, layers);
         let sun = self.bake_sun();
         report["sun"] = json!(sun);
         report["layers"] = json!(layers);
@@ -342,7 +413,8 @@ impl Renderer {
             sums,
             mark: empty(d, "light baker mark", Usage::COPY_SRC, 4),
             run: trace,
-            area: parts.iter().map(Part::area).sum::<u64>() + extras.iter().map(|e| e.area()).sum::<u64>(),
+            area,
+            again,
             extras,
             done_area: 0,
             parts,
@@ -471,13 +543,13 @@ pub(super) fn bake_source(trace: &str) -> String {
     [trace, include_str!("../shaders/path_bake.wgsl")].join("\n")
 }
 /// The triangles of every part with room in the atlas, by its place there.
-fn parts(scene: &Scene, gathered: &[crate::visual::Gathered], indices: &[u32], baked: &crate::baked::Baked, only: Option<&[u32]>) -> Vec<Part> {
+fn parts(scene: &Scene, gathered: &[crate::visual::Gathered], indices: &[u32], baked: &crate::baked::Baked) -> Vec<Part> {
     let mut leaf = vec![u32::MAX; scene.total as usize];
     scene.order.iter().enumerate().for_each(|(i, &id)| leaf[id as usize] = i as u32);
     let mut found = BTreeMap::<u32, Vec<Face>>::new();
     for chunk in scene.models.values().flat_map(|l| &l.chunks) {
         let place = gathered[chunk.placement as usize].place;
-        if place == 0 || chunk.page != 0 || only.is_some_and(|o| !o.contains(&place)) {
+        if place == 0 || chunk.page != 0 {
             continue;
         }
         for t in 0..chunk.triangles {
@@ -500,7 +572,7 @@ fn parts(scene: &Scene, gathered: &[crate::visual::Gathered], indices: &[u32], b
     }
     let part = |(place, faces): (u32, Vec<Face>)| {
         let end = |k: usize| faces.iter().flat_map(|f| &f.uv).map(|p| p[k]).fold(0f32, f32::max).ceil() as u32;
-        Part { place, size: [end(0), end(1)], faces }
+        Part { place, size: [end(0), end(1)], faces, stays: None }
     };
     let mut parts: Vec<Part> = found.into_iter().map(part).collect();
     // Small ones first: a bake that is stopped keeps the parts it finished.

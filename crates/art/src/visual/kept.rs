@@ -37,6 +37,9 @@ pub struct Part {
     pub digest: String,
     /// Texels, without the margin.
     pub size: [u32; 2],
+    /// Its box in the world, lowest corner first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f32; 6]>,
 }
 impl Kept {
     fn words(&self, size: [u32; 2]) -> usize {
@@ -46,7 +49,7 @@ impl Kept {
         if texels.len() != self.words(size) {
             return Err("the light of a part has the wrong size".into());
         }
-        self.blocks.push(Part { digest, size });
+        self.blocks.push(Part { digest, size, bounds: None });
         self.texels.extend_from_slice(texels);
         Ok(())
     }

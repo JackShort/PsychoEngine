@@ -14,7 +14,7 @@ wind([0.4, 0, 0])
 3. Go to `standard` when the draft moves well. Smaller cells give finer curls, not another motion.
 4. Read `notices`. They say when the memory was full, steps were too long or a loop does not close.
 
-Topics: `fluid api` has every function, `fluid smoke`, `fluid fire`, `fluid explosions` and `fluid loops` have a recipe to start from with what to change, `fluid checks` explains the numbers.
+Topics: `fluid api` has every function, `fluid smoke`, `fluid fire`, `fluid explosions` and `fluid loops` have a recipe to start from with what to change, `fluid games` puts the result into a game, `fluid checks` explains the numbers.
 
 The simulation is for authoring. No game holds it, only what is made from it.
 
@@ -106,7 +106,26 @@ turbulence({ strength: 3, scale: 0.2, speed: 2 })
 repeat({ seconds: 2, blend: 0.8 })
 ```
 
-`repeat` runs until the gas stands, records, and leads the last `blend` seconds back to where the piece began, so that the end meets the beginning without a cut. Patterns of turbulence and flicker come round in the same time. `seam` in the answer compares the last frame with the first, beside two frames that follow each other: it should be smaller. A burst cannot loop, as it happens once.
+`repeat` runs until the gas stands, if `warm` is left out, records, and leads the last `blend` seconds back to where the piece began, so that the end meets the beginning without a cut. Patterns of turbulence and flicker come round in the same time. `seam` in the answer compares the last frame with the first, beside two frames that follow each other: it should be smaller. A burst cannot loop, as it happens once.
+
+## games
+
+`fluid.bake` films a simulated fluid and gives the game a sheet of pictures and an emitter that plays them on a particle. The scene lights the smoke, and the fire glows by itself.
+
+    fluid.build  id: "campfire" source: …
+    fluid.bake   id: "campfire" entity: "camp" position: [2, 0, -3]
+
+- With `entity` the effect is in the scene. `position` is where the recipe's origin goes. Without `entity`, put `emitter` from the answer on an entity at `place`, which counts from the recipe's origin.
+- A fire or a plume that stays needs `repeat` in its recipe. An explosion plays once when its emitter enters the scene. To set it off later, author it with `rate: 0` and set the rate above 0 from the game's script. Set it to 0 and up again for the next one.
+- `light` is a lamp as bright as the fire. Put it on an entity of its own at that `place`, as the film lights nothing around it. It is as weak beside the sun as a real fire. Raise its lumens for a scene that should glow at night.
+- The first picture in the answer has two rows: the film as stored, and what was drawn.
+- `sharpFrom` is the distance in metres where a pixel of the film is as large as one of the screen. Nearer than that it is soft.
+- `maxBytes` is what the film may take in the download. A sheet that is too large is halved until it fits. Fewer `frames` with the same `size` give each more pixels: 32 are often enough for smoke, a fast fire wants 64.
+- A film is a picture. It turns with the camera, so do not look at it from straight above, fly through it or let two walls cut it. Bake a `view` from above for a game that looks down.
+- Its side can be mirrored, as the sun decides which side is bright. Text, wind and anything that has to lean one way does not suit a film.
+- After a change to the recipe, bake again.
+
+`pe guide particles` and `pe describe component.Emitter` have the fields of the emitter. `fluid.export` writes the sheet as a PNG with a description for other programs.
 
 ## checks
 

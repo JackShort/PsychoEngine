@@ -2,6 +2,8 @@
 //! numbers: `cargo test -p pe-fluid-studio --features worker --test simulate -- --nocapture`.
 #![cfg(feature = "worker")]
 use pe_fluid_studio::{
+    order::{Camera, Channel, Order, Shot, Word},
+    worker,
     gpu::{
         Gpu,
         solver::{Solver, Stop, Take},
@@ -246,4 +248,38 @@ fn a_loop_ends_where_it_began() {
     assert!(all[last].differs(&all[0]) < typical * 0.1);
     // No frame on the way jumps.
     assert!(step.iter().all(|s| *s < typical * 2.));
+}
+
+/// A film is drawn while a second simulation passes, as its volumes would fill
+/// the disk. That must show the gas of the first one.
+#[test]
+fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
+    let Some((gpu, _turn)) = card() else { return };
+    let folder = std::env::temp_dir().join(format!("fluid-film-{}", std::process::id()));
+    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0., 0.7, 0.]), span: Some([1.6, 1.6]), width: 96, height: 96 };
+    let shots: Vec<Shot> = [8, 24].iter().flat_map(|f| [Channel::Light, Channel::Glow].map(|channel| Shot { frame: *f, channel, camera: camera.clone() })).collect();
+    let film = |name: &str, passing: bool| -> Vec<Vec<f32>> {
+        let here = folder.join(name);
+        std::fs::create_dir_all(&here).unwrap();
+        let order = Order { doc: doc(BLAST), run: here.join("run"), keep: vec![], shots: shots.clone(), passing };
+        std::fs::write(here.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
+        let mut kept = usize::MAX;
+        worker::work(gpu, &here, &mut |w| {
+            if let Word::Done { run, .. } = w {
+                kept = run.kept.len();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kept, if passing { 0 } else { 2 });
+        let read = |i| std::fs::read(here.join(Order::picture(i))).unwrap().chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
+        (0..shots.len()).map(read).collect()
+    };
+    let (kept, passed) = (film("kept", false), film("passed", true));
+    let _ = std::fs::remove_dir_all(&folder);
+    // Equal says no to a number that is none.
+    assert!(kept == passed && kept.iter().all(|p| p.len() == 96 * 96 * 4));
+    let mean = |p: &[f32], k: usize| p.iter().skip(k).step_by(4).sum::<f32>() / 9216.;
+    println!("cover {:.3}, sun {:.3}, sky {:.3}, fire {:.3}", mean(&kept[2], 3), mean(&kept[2], 0), mean(&kept[2], 2), mean(&kept[1], 0));
+    assert!(mean(&kept[2], 3) > 0.05 && mean(&kept[2], 0) > 0. && mean(&kept[1], 0) > 0.05);
 }

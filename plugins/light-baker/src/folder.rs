@@ -17,6 +17,9 @@ pub struct Folder(pub PathBuf);
 pub struct State {
     pub sun: [f32; 4],
     pub layers: u32,
+    /// The box of each part in the world, by its place in the atlas.
+    #[serde(default)]
+    pub bounds: BTreeMap<u32, [f32; 6]>,
     /// Where the probes stand, whose words are the part at place 0.
     #[serde(default)]
     pub air: Option<art::visual::light::Air>,
@@ -59,6 +62,16 @@ impl Folder {
             fs::OpenOptions::new().write(true).open(&path)?.set_len(whole as u64)?;
         }
         Ok(out)
+    }
+    /// Light of the last bake, for the player to compare the scene with.
+    pub fn know<'a>(&self, parts: impl Iterator<Item = (u32, [u32; 2], &'a [u32])>) -> Result<()> {
+        let mut bytes = vec![];
+        for (place, size, texels) in parts {
+            let layers = texels.len() as u32 / (size[0] * size[1]).max(1);
+            bytes.extend([place, size[0], size[1], layers].iter().chain(texels).flat_map(|w| w.to_le_bytes()));
+        }
+        let path = self.0.join("known.bin");
+        fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))
     }
     pub fn close(self) {
         let _ = fs::remove_dir_all(&self.0);

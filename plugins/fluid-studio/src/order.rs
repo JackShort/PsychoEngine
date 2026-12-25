@@ -20,6 +20,10 @@ pub struct Order {
     /// Frames to keep, beside those that the pictures show.
     pub keep: Vec<u32>,
     pub shots: Vec<Shot>,
+    /// Draw frames that are not kept while a second simulation passes them,
+    /// for a film of more frames than there is room for.
+    #[serde(default)]
+    pub passing: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shot {
@@ -28,13 +32,15 @@ pub struct Shot {
     pub camera: Camera,
 }
 impl Order {
-    /// The pixels of a shot, as rows of RGBA bytes.
+    /// The pixels of a shot, as rows of RGBA: bytes, or for a channel of a
+    /// film the numbers themselves as four `f16`.
     pub fn picture(shot: usize) -> String {
         format!("shot-{shot}.rgba")
     }
-    /// Every frame that has to be there, in order.
+    /// Every frame that has to be kept, in order.
     pub fn frames(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = self.shots.iter().map(|s| s.frame).chain(self.keep.iter().copied()).collect();
+        let shown = if self.passing { &[][..] } else { &self.shots };
+        let mut out: Vec<u32> = shown.iter().map(|s| s.frame).chain(self.keep.iter().copied()).collect();
         out.sort_unstable();
         out.dedup();
         out
@@ -69,12 +75,23 @@ pub enum Channel {
     Vorticity,
     Slice,
     /// What a sheet of gas for particles holds, as docs/particle-sheets.md has
-    /// it: red is sunlight from the left that reaches white smoke, green its
-    /// heat, blue light of the sky, and alpha how much it hides. Red and blue
-    /// are stored with the sRGB curve.
+    /// it: red is sunlight from the left that white smoke throws back, green
+    /// its heat, blue light of the sky, and alpha how much it hides. Red and
+    /// blue are stored with the sRGB curve.
     Gas,
+    /// For a film: the same without heat, and red and blue times alpha.
+    Light,
+    /// For a film: the light of its fire alone, with what the smoke throws
+    /// back of it. A black body at 1900 K has the brightness 1.
+    Glow,
 }
-/// Every channel with its name and the unit at the top of its scale. A new
+impl Channel {
+    /// Whether its pictures hold numbers instead of colors.
+    pub fn film(self) -> bool {
+        matches!(self, Self::Light | Self::Glow)
+    }
+}
+/// Every channel to look at with its name and the unit at the top of its scale. A new
 /// kind of picture is one more row here and one more case in `draw.wgsl`.
 pub const CHANNELS: &[(&str, Channel, &str)] = &[
     ("beauty", Channel::Beauty, ""),
@@ -98,6 +115,10 @@ pub struct Camera {
     pub zoom: f32,
     /// What it looks at. None is the middle of everything that is drawn.
     pub at: Option<[f32; 3]>,
+    /// Metres across and up that the picture shows at `at`, from so far away
+    /// that near and distant gas have the same size. Then `zoom` has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<[f32; 2]>,
     pub width: u32,
     pub height: u32,
 }
@@ -136,6 +157,8 @@ pub struct Moment {
     pub fuel: f64,
     /// Corners of the gas that can be seen, to the cell.
     pub visible: Option<Range>,
+    /// The same with gas so thin that only much of it shows, to the brick.
+    pub whole: Option<Range>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

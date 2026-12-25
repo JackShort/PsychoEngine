@@ -1,7 +1,8 @@
 //! `mode: "bake"`: follow the light of a level to its atlas (scene.bake).
 //!
 //! Parts go to a file in the folder that the engine names as soon as they are
-//! finished, so that a bake that was stopped carries on where it was.
+//! finished, so that a bake that was stopped carries on where it was. Light of
+//! the level's last bake may lie there too: see `Renderer::bake_start`.
 use super::{
     ProgressTracker,
     diagnose::wait_on,
@@ -19,6 +20,19 @@ use std::{
 /// Draws before the scene counts as loaded.
 const SETTLE: u32 = 8;
 
+/// Parts as they lie in parts.bin: place, width, height, layers and texels.
+fn read(bytes: &[u8]) -> Vec<(u32, [u32; 2], Vec<u32>)> {
+    let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let mut rest = &words[..];
+    let mut out = vec![];
+    while let Some((&[place, w, h, layers], more)) = rest.split_first_chunk::<4>() {
+        let Some((texels, more)) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(layers as usize)).and_then(|n| more.split_at_checked(n)) else { break };
+        out.push((place, [w, h], texels.to_vec()));
+        rest = more;
+    }
+    out
+}
+
 pub fn handle(session: &mut PreviewSession, req: &Value, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
     let size = |key: &str| req[key].as_u64().map(|v| v as u32).ok_or_else(|| format!("Missing {key}"));
     let status = session.load_scene(req, false, size("width")?, size("height")?, cancelled, progress)?;
@@ -34,9 +48,14 @@ pub fn handle(session: &mut PreviewSession, req: &Value, cancelled: &AtomicBool,
     let folder = Path::new(req["folder"].as_str().ok_or("Missing folder")?);
     let told = |what: &str, e: std::io::Error| format!("Failed to write {what} in {}: {e}", folder.display());
     let mut file = fs::OpenOptions::new().create(true).append(true).open(folder.join("parts.bin")).map_err(|e| told("parts.bin", e))?;
+    let known = match fs::read(folder.join("known.bin")) {
+        Ok(bytes) => read(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(format!("Failed to read known.bin in {}: {e}", folder.display())),
+    };
     let done = (|| {
-        let mut report = parse(&wait_on(r, r.bake_start(&active.game, &req["options"].to_string()))?);
-        let known = json!({"sun": report["sun"], "layers": report["layers"], "air": report["air"], "mirror": report["mirror"]});
+        let mut report = parse(&wait_on(r, r.bake_start(&active.game, &req["options"].to_string(), known))?);
+        let known = json!({"bounds": report["bounds"], "sun": report["sun"], "layers": report["layers"], "air": report["air"], "mirror": report["mirror"]});
         fs::write(folder.join("state.json"), known.to_string()).map_err(|e| told("state.json", e))?;
         loop {
             if cancelled.load(Ordering::Acquire) {

@@ -133,9 +133,12 @@ fn what_moves_takes_the_light_of_the_room_it_is_in() {
         println!("{name}: {shown:.2?} from live probes, from live probes beside baked walls, from baked probes");
         (0..3).for_each(|k| sums[k] += shown[k] / PLACES.len() as f32);
         // How far off baked probes may be does not hang on how good live ones
-        // are. Those reach a shaded corner worst.
-        assert!(shown[2] <= [8., 6., 6., 6.][i], "{name}: {shown:?}");
-        assert!(i != 1 || shown[2] < 0.6 * shown[0], "{name}: {shown:?}");
+        // are.
+        assert!(shown[2] <= [8., 3.5, 3.5, 4.5][i], "{name}: {shown:?}");
+        // Nor may a bake be a step back from them. In the sun it is, by 1.3:
+        // only live probes see the shadow that the ball casts on the floor,
+        // which leaves its underside darker.
+        assert!(shown[2] - shown[0] <= [1.5, 1., 1., 1.][i], "{name}: {shown:?}");
     }
     println!("mean {sums:.2?}");
 }
@@ -172,6 +175,53 @@ fn polished_metal_mirrors_the_room_as_it_is_traced() {
         }
     }
     assert_eq!(baked.steady.transport.summary()["reflections"]["baked"], true);
+}
+#[test]
+fn a_change_traces_only_the_parts_whose_light_it_changes() {
+    let volume = json!({"id": "room", "center": [0., UP + HALF.y, 0.], "halfExtents": HALF.to_array(), "capture": [0.3, UP + 1.3, 0.2]});
+    let mut stage = room_under(json!({"clouds": 0, "fog": 0, "sun": [0.75, 0.55, 0.25], "reflectionProbes": [volume]}));
+    let block = |stage: &mut Stage, id: &str, at: Vec3, size: Vec3| {
+        stage.entity(json!({"id": id, "name": id, "components": {
+            "Transform": {"translation": [at.x, at.y + UP, at.z]},
+            "Visual": {"kind": "box", "size": size.to_array(), "color": "#c8c0b0", "roughness": 0.9},
+        }}));
+    };
+    // Outside, behind the house.
+    block(&mut stage, "shed", vec3(-6.5, 1., 5.), vec3(2., 2., 2.));
+    let (ask, options) = (Ask::default(), json!({"samples": 256}));
+    let (_, _, first, known) = stage.bake_after(&ask, options.clone(), &BTreeMap::new());
+    assert!(first["kept"].is_null());
+    let (_, _, same, _) = stage.bake_after(&ask, options.clone(), &known);
+    println!("nothing changed: {} of {} parts keep their light, {} instead of {} ms", same["kept"], first["parts"], same["traceMs"], first["traceMs"]);
+    block(&mut stage, "crate", vec3(1.2, 0.3, 2.4), vec3(0.6, 0.6, 0.6));
+    let (_, _, some, parts) = stage.bake_after(&ask, options.clone(), &known);
+    println!("a crate more: {} parts keep their light, {} of {} texels are traced, {} ms, {}", some["kept"], some["texels"], first["texels"], some["traceMs"], some["reflections"]);
+    // With other chances, to see how much is noise.
+    let (_, _, _, whole) = stage.bake_after(&ask, json!({"samples": 256, "seed": 9}), &BTreeMap::new());
+    let (_, _, _, twin) = stage.bake_after(&ask, options, &BTreeMap::new());
+    let light = |f: &Finished| -> f64 { f.texels[..f.texels.len() / 4].iter().map(|w| light::unpack(*w)[1] as f64).sum() };
+    let gap = |a: &Finished, b: &Finished| -> f64 {
+        let n = a.texels.len() / 4;
+        a.texels[..n].iter().zip(&b.texels[..n]).map(|(a, b)| f64::from((light::unpack(*a)[1] - light::unpack(*b)[1]).abs())).sum::<f64>() / light(b)
+    };
+    // The worst square of six by six texels, as a share of the light around.
+    let local = |a: &Finished, b: &Finished| -> f32 {
+        let [w, h] = b.size;
+        let mean = |f: &Finished, x: u32, y: u32| (0..36).map(|i| light::unpack(f.texels[((y + i / 6) * w + x + i % 6) as usize])[1]).sum::<f32>() / 36.;
+        let squares = (0..h / 6).flat_map(|y| (0..w / 6).map(move |x| (x * 6, y * 6)));
+        squares.map(|(x, y)| (mean(a, x, y), mean(b, x, y))).filter(|(_, b)| b.is_nan() || *b > 1e-3).map(|(a, b)| (a - b).abs() / b).max_by(f32::total_cmp).unwrap()
+    };
+    for (name, full) in whole.iter().filter(|(k, _)| k.parse::<u32>().is_err()) {
+        let (part, again) = (&parts[name], &twin[name]);
+        let taken = known.get(name).is_some_and(|k| k.texels == part.texels);
+        println!("worst square {:.3}, by chance {:.3}, before {:.3}", local(part, full), local(again, full), known.get(name).map_or(0., |k| local(k, full)));
+        println!("{} {:?}: off by {:.4}, by chance {:.4}, before {:.4}", if taken { "kept  " } else { "traced" }, full.size, gap(part, full), gap(again, full), known.get(name).map_or(0., |k| gap(k, full)));
+        assert!(gap(part, full) < gap(again, full) + 0.03, "{:?}", full.size);
+        assert!(local(part, full) < local(again, full) + 0.15, "{:?}", full.size);
+    }
+    assert_eq!((&same["kept"], &same["texels"]), (&first["parts"], &json!(0)));
+    assert!(some["texels"].as_u64().unwrap() * 2 < first["texels"].as_u64().unwrap());
+    assert!((1..first["parts"].as_u64().unwrap()).contains(&some["kept"].as_u64().unwrap()), "{}", some["kept"]);
 }
 #[test]
 #[ignore = "prints light towards an edge at two sizes of texels"]

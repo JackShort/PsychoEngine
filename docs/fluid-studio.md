@@ -47,9 +47,34 @@ A simulation that takes longer than `waitMs` goes on as a job. The answer then h
 | `channels` | `beauty`, `density`, `temperature`, `fuel`, `velocity`, `vorticity`, `slice` and `gas`. |
 | `what` | `pictures`, `numbers` for every frame, or `recipe`. |
 
-`slice` cuts through the middle and draws the outline of the bricks. `gas` is what a [sheet of particles](particle-sheets.md) reads: red is sunlight from the left that reaches the gas, blue is light of the sky, green is heat, and alpha is how much the gas hides. On the sheet that you get to see, the colors are multiplied by alpha.
+`slice` cuts through the middle and draws the outline of the bricks. `gas` is what a [sheet of particles](particle-sheets.md) reads: red is sunlight from the left that the gas throws back, blue is light of the sky, green is heat, and alpha is how much the gas hides. On the sheet that you get to see, the colors are multiplied by alpha.
 
-`numbers` lists frame, bricks, smoke, hottest, fastest, fuel and `visible`, the corners of the gas that can be seen. A lens that widens with an explosion can be fitted to them.
+`numbers` lists frame, bricks, smoke, hottest, fastest, fuel, `visible`, the corners of the gas that can be seen, and `whole`, those of the bricks that hold any.
+
+## Bake for a game
+
+`fluid.bake` films the stored fluid and saves two things a game can play without the studio: a surface with all pictures of the film, and an emitter that shows it on one particle. The scene lights the smoke and the fire glows, as [particle sheets](particle-sheets.md) describe.
+
+```sh
+pe --session "$SID" fluid.bake --base "$REV" --id campfire --entity camp --position '[2,0,-3]' --key bake-1
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `as` | Name of the surface, `<id>-film` by default. Baking to the same name again replaces it. |
+| `entity`, `position` | Put the emitter on this entity, new or not. `position` is where the recipe's origin goes. |
+| `view` | From where it is filmed, as for `fluid.inspect`. `front` by default. |
+| `frames` | Pictures in the film, 4 to 256. 64 by default, 128 for more than 5 s. |
+| `size` | Edge of the whole sheet: 2048, 1024 or 512. |
+| `maxBytes` | What the surface may add to a download, 3 MiB by default. A sheet that is too large is halved until it fits, and the answer says so. |
+
+The answer has the `emitter`, its `place`, the `size` of the picture in metres, the `sheet` with its grid, frames and pixels, `bytes` in the project and `graphicsBytes` on the graphics card. `sharpFrom` is the distance in metres from which the film is as fine as a screen of 1080 lines. `light` is a lamp as bright as the fire, for fires that stay. The picture shows eight moments as the particle plays them, above what was drawn.
+
+The lens follows from the pictures. It stands level with the place where the gas comes from, leaves out what is too thin to be seen, and widens with an explosion. The film of a recipe with `repeat` loops. Any other plays once.
+
+A film is one picture that turns with the camera. It cannot show the gas from above, from inside or cut by a wall, and its two sides may be swapped, as the sun decides which one is bright.
+
+`fluid.export` writes such a film as `dist/<name>.png` for other programs, with its grid, timing and channels in a JSON file beside it.
 
 ## How it works
 
@@ -73,6 +98,8 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - **Memory.** 100 to 150 MiB for a million cells. The largest run so far held 24,688 bricks, 12.6 million cells, in 1.9 GiB.
 - **Pressure.** On average 0.005 1/s of swelling is left in a plume and 0.02 in an explosion. The worst step of the explosion recipe left 7 % of what it had to take out, others 1 to 3 %.
 - **Smoke.** A puff that only drifts keeps its amount to 0.02 % over 3 s.
+- **Films.** The three recipes baked to sheets of 2048 pixels take 1.8 to 3 MB of a download and 12 MB on the graphics card. A bake simulates the run a second time and took two and a half to eleven minutes. Baking again from the same run, to another name or size, took one.
+- **Films beside the simulation.** Played in a game at the size that they were drawn, smoke differs from the studio's picture by about 1 step of 255 and the flames of a campfire by 3. The first half second of an explosion differs by 8 to 11, most of all at its rim, as one heat for each pixel cannot tell a thin veil of white gas from a thick one of orange.
 - **Rise.** A plume's front rises 1.96 to 2.23 times F^¼ t^¾, depending on where one takes its origin to be. Measured plumes have 2.1 to 2.7, so ours is at their slow end.
 
 ## Limits
@@ -80,9 +107,10 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - Gas only. There are no liquids yet.
 - Sources and colliders are simple shapes. Models cannot be used yet.
 - Pictures approximate how light bounces inside smoke. The path tracer does not draw these volumes yet.
+- A baked film shows one side. There are no directions of movement between its pictures, so with few of them fast flames fade into one another instead of moving.
 - Up close, fast flames show faint stripes along the cells. Smaller cells hide them.
 - `standard` and `high` runs of large scenes take minutes. Begin with `draft`.
 
 ## Tests
 
-`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, and the rise of a plume against measured ones. `tests/e2e/fluid_studio.py` goes through both commands with the real program.
+`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.

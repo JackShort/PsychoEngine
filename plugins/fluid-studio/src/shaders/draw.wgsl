@@ -157,9 +157,24 @@ fn film(x:vec3f)->vec3f{
   }
   color+=left*back.rgb;
   color=film(color);
- }else if channel==7u{
-  // How much of either light reaches the gas that is seen, not how bright a
-  // picture of it is, so the light is divided by what hides the background.
+ }else if channel==9u{
+  var left=1.;var t=span.from_+r.x;
+  for(var n=0;n<1500&&t<span.to;n++){
+   let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
+   if b==0u{t+=brick_end(p,d);continue;}
+   let g=gas_at(p);let thick=dim(g);
+   if thick>1e-4{
+    let clear=exp(-thick*h);
+    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*around_at(p)+glow(g));
+    left*=clear;
+    if left<.003{break;}
+   }
+   t+=1.;
+  }
+  alpha=1.-left;
+ }else if channel==7u||channel==8u{
+  // What the gas throws back of either light, beside the 0.42 of the sun and
+  // the 0.67 of the sky that white gas throws back where a sheet holds 1.
   var left=1.;var t=span.from_+r.x;var hot=0.;
   for(var n=0;n<1500&&t<span.to;n++){
    let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
@@ -168,7 +183,7 @@ fn film(x:vec3f)->vec3f{
    if thick>1e-4{
     let clear=exp(-thick*h);let part=left*(1.-clear);
     let light=around_at(p);
-    color+=part*vec3f(exp(-shade_at(p))+12.566*light.r,0.,light.b);
+    color+=part*vec3f((exp(-shade_at(p))/12.566+light.r)/.42,0.,light.b/.67);
     hot+=part*clamp((g.y-300.)/1700.,0.,1.);
     left*=clear;
     if left<.003{break;}

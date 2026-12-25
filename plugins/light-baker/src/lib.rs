@@ -6,6 +6,7 @@
 //! For authoring only. The tracing runs in the authoring player.
 mod bake;
 mod folder;
+mod worst;
 
 use anyhow::Result;
 use engine::{
@@ -28,9 +29,9 @@ fn commands() -> [CommandDef; 2] {
             domain: "scene",
             grant: "stage",
             effect: "edit",
-            signature: "base level? id? texelsPerMeter?:number margin?:integer maxTriangles?:integer pageEdge?:integer samples?:integer bounces?:integer clamp?:number smooth?:integer shared?:boolean probeSpacing?:number reflectionEdge?:integer seed?:integer again?:boolean background?:boolean distribute?:boolean requestKey",
-            result: "asset level? state revision? parts?:integer texels?:integer probes?:object reflections?:object noise?:number dropped?:number seconds?:number bytes?:object atlas?:object left?:array carried?:integer old?:array",
-            summary: "Follow bounced light, skylight and glowing surfaces of a level with the path tracer, and keep what arrives at its fixed parts. The game samples it and traces nothing. Sun and lamps stay live. Set background for a job with progress; job.cancel stops it and the same request carries on. See guide baked light.",
+            signature: "base level? id? texelsPerMeter?:number margin?:integer maxTriangles?:integer pageEdge?:integer samples?:integer bounces?:integer clamp?:number smooth?:integer shared?:boolean probeSpacing?:number reflectionEdge?:integer seed?:integer again?:boolean compare?:boolean background?:boolean distribute?:boolean requestKey",
+            result: "asset level? state revision? parts?:integer texels?:integer probes?:object reflections?:object noise?:number dropped?:number seconds?:number bytes?:object atlas?:object left?:array notTraced?:array carried?:integer kept?:integer traced?:integer worst?:object previews?:array thumbnails?:array old?:array",
+            summary: "Follow bounced light, skylight and glowing surfaces of a level with the path tracer, and keep what arrives at its fixed parts. The game samples it and traces nothing. Sun and lamps stay live. The answer brings the place that is farthest from the traced picture. Set background for a job with progress; job.cancel stops it and the same request carries on. See guide baked light.",
             handler: Arc::new(|ctx: &AuthorCtx<'_>, a: &Value| bake::bake(ctx.db()?, ctx.session()?, a)),
         },
         CommandDef {
@@ -80,9 +81,10 @@ impl AuthorPlugin for LightBakerPlugin {
         say("clamp", "The brightest one path may be, against single bright specks. Off by default, as it takes away light.");
         say("smooth", "Rounds of the noise filter, 4 by default, 0 for none.");
         say("shared", "Keep one direction of light for all colors of a texel instead of one for each. Half the bytes.");
-        say("probeSpacing", "Meters between the probes that light whatever moves through the level, 1 by default, 0 for none. Farther apart in a level that would need more than 32768.");
+        say("probeSpacing", "Meters between the probes that light whatever moves through the level, 0.5 by default, 0 for none. Farther apart in a level that would need more than 32768.");
         say("reflectionEdge", "Texels along a face of the picture that each reflection volume of the environment gets: 16, 32, 64 (default), 128, 256 or 512. 0 keeps the live ones.");
         say("again", "Bake even though nothing has changed.");
+        say("compare", "Look through the level afterward and answer with the place that is farthest from the traced picture: the game, the traced picture and a map of the difference side by side. True by default.");
         say("background", "Return a job at once: job.wait and job.status show how far it is, job.cancel stops it.");
         say("distribute", "Whether the light may ship with the game, true by default.");
         for (key, low, high) in bake::LIMITS {

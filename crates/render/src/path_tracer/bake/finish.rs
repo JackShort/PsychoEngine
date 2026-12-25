@@ -186,6 +186,17 @@ impl Field {
         let axis = |j: usize| light::pack([0, 1, 2].map(|k| share(if most[k] > 0. { color(k)[j] / most[k] } else { 0. })));
         ([light::pack(most), axis(0), axis(1), axis(2)], 4)
     }
+    /// The light that went into those words.
+    pub fn value(words: &[u32]) -> Value {
+        let most = light::unpack(words[0]);
+        let mut out = [0.; 12];
+        for k in 0..3 {
+            let lean = if words.len() == 2 { art::Vec3::from(light::unpack(words[1])) } else { art::Vec3::from([1, 2, 3].map(|j| light::unpack(words[j])[k])) } * 2. - 1.;
+            out[k] = most[k] * (1. - lean.length()).max(0.);
+            out[3 + k * 3..6 + k * 3].copy_from_slice(&(lean * most[k]).to_array());
+        }
+        out
+    }
     /// What a game makes of those words for a normal. Match baked.wgsl.
     #[cfg(test)]
     pub fn unpack(words: &[u32], n: art::Vec3) -> [f32; 3] {
