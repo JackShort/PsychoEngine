@@ -415,8 +415,8 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let audio=crate::audio::preflight_with_budget(&audio,&files,p.budgets().assets)?;
    if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
-   for page in &index.pages{
-      let name=format!("scenery/{}.mesh",page.name);
+   for page in index.page_names(){
+      let name=format!("scenery/{page}.mesh");
       let page=take(&name)?;
       files.insert(name,page);
    }

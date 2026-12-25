@@ -301,7 +301,7 @@ pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<S
     index.pages.push(page);pages.push(bytes);
  }
  let model_pages=model_pages.into_iter().map(|(id,visuals)|(id,Geometry{visuals,..Default::default()})).collect::<Vec<_>>();
- for(page,bytes)in crate::work::spread(&model_pages,|(_,g)|g.size(),|(id,g)|g.encode(*id,&format!("models-{id}"),*id)){
+ for(page,bytes)in crate::work::spread(&model_pages,|(_,g)|g.size(),|(id,g)|{let(page,bytes)=g.encode(*id,"",*id);(page.by_contents(),bytes)}){
     index.pages.push(page);pages.push(bytes);
  }
  Ok(Package{index,pages,room})

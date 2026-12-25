@@ -285,6 +285,25 @@ fn pages_beyond_the_limit_go_to_the_folder(){
     assert_eq!(left(3),["3/0","3/1","3/2","3/3"]);
     assert_eq!(kept.lock().unwrap().len(),5);
 }
+/// Models with the same contents share the file of a page. Two threads must not write it at once.
+fn one_each(pages:&mut Vec<(PathBuf,Vec<u8>)>){
+    let mut seen=std::collections::HashSet::new();
+    pages.retain(|(at,_)|seen.insert(at.clone()));
+}
+#[test]
+fn a_page_of_several_models_is_written_once()->Result<()>{
+    let dir=std::env::temp_dir().join(format!("engine-shared-pages-{}",std::process::id()));
+    let page=|name:&str|(dir.join(name),name.as_bytes().repeat(1000));
+    let mut pages=vec![page("foundation")];
+    for i in 0..400{pages.push(page(["same","other"][i%2]));}
+    one_each(&mut pages);
+    assert_eq!(pages,["foundation","same","other"].map(page));
+    fresh(&pages)?;
+    for (path,data) in &pages{assert_eq!(&fs::read(path)?,data);}
+    assert_eq!(fs::read_dir(&dir)?.count(),3);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
 /// `level` names the scene among the levels of its project.
 pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
     cook_scope_with(p,level,None,root,dir,kept)
@@ -317,6 +336,7 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
     let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
         .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+    one_each(&mut pages);
     if let Some(kept)=kept{keep(kept,&mut pages,MOST_KEPT);}
     fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){

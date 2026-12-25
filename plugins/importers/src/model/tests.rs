@@ -2128,3 +2128,63 @@ fn pipeline_accepts_lifted_coarse_triangles_and_threshold_settings() {
     .expect("coarseTriangles > 500_000 and threshold > 8192 should be accepted");
     assert_eq!(pkg.report["inputTriangles"], 2);
 }
+
+/// Two models from one file, each a clustered square, in a project of their own.
+fn twins(base: &std::path::Path) -> world::Project {
+    crate::register_host();
+    fs::create_dir(base.join("assets")).unwrap();
+    fs::write(base.join("assets/dense.glb"), dense(96)).unwrap();
+    let mut p = project::template("blank").unwrap();
+    let settings = json!({"visual": true, "triangles": 30_000, "clustered": {"pageKiB": 32}});
+    assets::import(base, &mut p, &json!({"id": "left", "path": "assets/dense.glb", "author": "Test", "license": "Test fixture",
+        "distribute": true, "settings": settings})).unwrap();
+    p.assets.insert("right".into(), p.assets["left"].clone());
+    for (id, x) in [("left", -6.), ("right", 6.)] {
+        p.scene.entities.push(serde_json::from_value(json!({"id": format!("at-{id}"), "name": id,
+            "components": {"Transform": {"translation": [x, 0., 0.]}, "Visual": {"kind": "model", "asset": id}}})).unwrap());
+    }
+    p
+}
+
+#[test]
+fn models_with_the_same_contents_share_the_files_of_their_pages() {
+    let base = std::env::temp_dir().join(format!("engine-twins-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let _workspace = Workspace(base.clone());
+    let mut p = twins(&base);
+    // Without an interface a build needs no player that was made for one.
+    p.ui = Value::Null;
+    let build = |p: &world::Project, name: &str| {
+        let out = base.join(name);
+        let page = include_str!("../../../../web/arcade.html");
+        let files = ["arcade.html", "arcade.mjs", "arcade.css", "runtime.mjs", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt"];
+        let files = files.map(|name| (name.to_owned(), if name == "arcade.html" { page } else { name }.as_bytes().to_vec())).into();
+        let made = engine::pack::export_with(p, &base, &out, files).unwrap();
+        let app = out.join(format!("app-{}", made["build"].as_str().unwrap()));
+        let index: art::scene::Manifest = project::json_file(app.join("scenery.json")).unwrap();
+        let on_disk = fs::read_dir(app.join("scenery")).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "mesh")).count();
+        let sealed: Value = project::json_file(app.join("manifest.json")).unwrap();
+        let named = sealed["files"].as_object().unwrap().keys().filter(|k| k.starts_with("scenery/")).count();
+        assert_eq!((on_disk, named), (index.page_names().len(), index.page_names().len()));
+        for page in &index.pages {
+            art::scene::Geometry::decode(page, &fs::read(app.join(format!("scenery/{}.mesh", page.name))).unwrap()).unwrap();
+        }
+        index
+    };
+    let names = |index: &art::scene::Manifest| index.pages[1..].iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    // Each has pages with numbers of its own, and both lead to the same files.
+    let both = names(&build(&p, "both"));
+    let half = both.len() / 2;
+    assert!(half > 1 && both[..half] == both[half..], "{both:?}");
+    // When one of them goes, the other keeps every page.
+    let mut one = p.clone();
+    one.scene.entities.retain(|e| e.id != "at-left");
+    assert_eq!(names(&build(&one, "one")), both[half..]);
+    // The same when one changes: its own pages are new.
+    fs::write(base.join("assets/dense.glb"), dense(100)).unwrap();
+    assets::import(&base, &mut p, &json!({"id": "left", "path": "assets/dense.glb", "author": "Test", "license": "Test fixture",
+        "distribute": true, "replace": true, "settings": {"visual": true, "triangles": 30_000, "clustered": {"pageKiB": 32}}})).unwrap();
+    let changed = names(&build(&p, "changed"));
+    assert_eq!(changed[changed.len() - half..], both[half..]);
+    assert!(changed[..changed.len() - half].iter().all(|name| !both.contains(name)));
+}

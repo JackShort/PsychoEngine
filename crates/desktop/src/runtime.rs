@@ -1518,6 +1518,15 @@ impl DesktopSwapPlan {
             .filter(|k| k.starts_with("scenery/") && k.ends_with(".mesh"))
             .any(|k| current.sha256(k) != next.sha256(k));
         let scenery_changed = current.sha256("scenery.json") != next.sha256("scenery.json");
+        // A page has its contents for a name, so two models that change places leave all files
+        // as they are, and only the list tells which number stands for which.
+        let geometry_changed = geometry_changed || scenery_changed && {
+            let pages = |bundle: &Bundle| -> Option<Vec<(Value, Value)>> {
+                let list: Value = serde_json::from_str(&bundle.text("scenery.json").ok()?).ok()?;
+                Some(list["pages"].as_array().into_iter().flatten().map(|p| (p["id"].clone(), p["digest"].clone())).collect())
+            };
+            pages(current).is_none_or(|list| pages(next) != Some(list))
+        };
         let sky_changed = current.sha256("world.sky") != next.sha256("world.sky");
         let any_material_changed = virtual_pages_changed
             || current
@@ -4772,6 +4781,34 @@ mod tests {
         let oak = DesktopSwapPlan::between(&p1, &p2, &LiveSwapOptions::default());
         assert_eq!(oak.steps, vec![DesktopSwapStep::ModelSwap { keep_collider: false }]);
         drop((oak1, oak2));
+
+        // Two models that change places have the same files as before. Only the list of pages tells.
+        let placed = |name: &str, build: &str, list: &[u8]| {
+            write_bundle(
+                name,
+                build,
+                Some("spatial"),
+                &[
+                    ("world.json", world_v1.as_bytes()),
+                    ("orders.psbc", b"code-v1"),
+                    ("scenery.json", list),
+                    ("scenery/foundation.mesh", b"mesh-v1"),
+                    ("scenery/aa.mesh", b"mesh-a"),
+                    ("scenery/bb.mesh", b"mesh-b"),
+                    ("interface.pui", b"ui-v1"),
+                ],
+            )
+        };
+        let (before, b_before) = placed("plan-order-1", "b10", br#"{"pages":[{"id":32,"digest":"aa"},{"id":33,"digest":"bb"}]}"#);
+        let (after, b_after) = placed("plan-order-2", "b11", br#"{"pages":[{"id":32,"digest":"bb"},{"id":33,"digest":"aa"}]}"#);
+        let (look, b_look) = placed("plan-order-3", "b12", br#"{"pages":[{"id":32,"digest":"aa"},{"id":33,"digest":"bb"}],"materials":[1]}"#);
+        let order = DesktopSwapPlan::between(&b_before, &b_after, &LiveSwapOptions::default());
+        assert_eq!(order.steps, vec![DesktopSwapStep::ModelSwap { keep_collider: false }]);
+        let order = DesktopSwapPlan::between(&b_before, &b_look, &LiveSwapOptions::default());
+        assert_eq!(order.steps, vec![DesktopSwapStep::MaterialSwap]);
+        for dir in [before, after, look] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         // 3. Combined scene + program + UI + param change plans all four without restart.
         let (d3, b3) = write_bundle(

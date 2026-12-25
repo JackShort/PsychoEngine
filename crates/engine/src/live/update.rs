@@ -631,7 +631,7 @@ pub(super) fn plan_between_with_pose(
             .map(|(k, v)| (k.clone(), v["sha256"].clone()))
             .collect()
     };
-    let same_geometry = geometry(old) == geometry(next);
+    let same_geometry = geometry(old) == geometry(next) && same_pages(old, from_build, next, build);
     if !materials_changed && model_report.flag("compatible") {
         if let Some(changed) = model_report["changed"].as_array()
             && !changed.is_empty()
@@ -920,6 +920,22 @@ fn step_args(base: &Value, key: String) -> Value {
         out["expectedTick"] = t.clone();
     }
     out
+}
+
+/// Whether each number stands for the same page in both builds. A page has its contents for a
+/// name, so two models that change places leave all files as they are, and only the list of
+/// `scenery.json` tells. What can't be read counts as changed.
+fn same_pages(old: &Snapshot, from_build: &str, next: &Snapshot, build: &str) -> bool {
+    const LIST: &str = "scenery.json";
+    let entry = |s: &Snapshot| s.manifest["files"][LIST].clone();
+    if entry(old)["sha256"] == entry(next)["sha256"] {
+        return true;
+    }
+    let pages = |s: &Snapshot, build: &str| {
+        let path = resolve_manifest_file(s, build, LIST).ok()?;
+        art::scene::Manifest::listed(&pack::read_logical(path.parent()?, LIST, Some(&entry(s))).ok()?)
+    };
+    pages(old, from_build).is_some_and(|list| pages(next, build) == Some(list))
 }
 
 fn resolve_manifest_file(snap: &Snapshot, build: &str, name: &str) -> Result<PathBuf> {
@@ -1328,6 +1344,21 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = store::token(&rusqlite::Connection::open_in_memory().unwrap(), tag).unwrap();
+            let dir = std::env::temp_dir().join(id);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn snapshot_for(p: world::Project, build: &str, rev: &str, ui_sha: &str, prog_sha: &str) -> Snapshot {
         Snapshot {
             path: PathBuf::from("/tmp/unused"),
@@ -1683,19 +1714,56 @@ mod tests {
         assert!(mixed.restart_required);
     }
 
+    /// Give a snapshot the `scenery.json` that its manifest names.
+    fn with_scenery(s: &mut Snapshot, dir: &TempDir, scenery: &Value) {
+        s.path = dir.0.join(s.manifest["build"].as_str().unwrap());
+        fs::create_dir_all(&s.path).unwrap();
+        let bytes = serde_json::to_vec(scenery).unwrap();
+        fs::write(s.path.join("scenery.json"), &bytes).unwrap();
+        s.manifest["files"]["scenery.json"] = json!({"sha256": pack::sha(&bytes), "bytes": bytes.len(), "path": "scenery.json"});
+    }
+
+    #[test]
+    fn two_models_that_change_places_are_a_model_swap() {
+        let dir = TempDir::new("live-pages");
+        let p = project::template("blank").unwrap();
+        // The same files in both builds. Only the list says which model has which.
+        let built = |build: &str, pages: [&str; 2], roughness: f32| {
+            let mut s = snapshot_for(p.clone(), build, "r1", "ui-1", "prog-1");
+            for name in ["foundation", "aa", "bb"] {
+                s.manifest["files"][format!("scenery/{name}.mesh")] = json!({"sha256": name, "bytes": 90});
+            }
+            with_scenery(&mut s, &dir, &json!({
+                "pages": [{"id": 0, "digest": "f"}, {"id": 32, "digest": pages[0]}, {"id": 33, "digest": pages[1]}],
+                "materials": [{"roughness": roughness}],
+            }));
+            s
+        };
+        let kinds = |a: &Snapshot, b: &Snapshot| {
+            let plan = plan_between(std::path::Path::new("."), "b1", "b2", a, b, false, None, false).unwrap();
+            plan.steps.iter().map(PlannedStep::kind).collect::<Vec<_>>()
+        };
+        let first = built("b1", ["aa", "bb"], 0.5);
+        assert_eq!(kinds(&first, &built("b2", ["bb", "aa"], 0.5)), ["modelSwap"]);
+        assert_eq!(kinds(&first, &built("b3", ["aa", "bb"], 0.7)), ["materialSwap"]);
+        assert!(kinds(&first, &built("b4", ["aa", "bb"], 0.5)).is_empty());
+    }
+
     #[test]
     fn virtual_texture_page_validation_routing_and_transition_planning() {
+        let dir = TempDir::new("live-textures");
+        let [plain, tiled] = [json!({"materials": []}), json!({"materials": [{"slot": 3}]})];
         let sha_a = "a".repeat(64);
         let sha_b = "b".repeat(64);
         let sha_c = "c".repeat(64);
 
         let p = project::template("blank").unwrap();
         let mut s_512 = snapshot_for(p.clone(), "b1", "r1", "ui-1", "prog-1");
-        s_512.manifest["files"]["scenery.json"] = json!({"sha256": sha_a, "bytes": 100});
+        with_scenery(&mut s_512, &dir, &plain);
         s_512.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
 
         let mut s_4k_v1 = snapshot_for(p.clone(), "b2", "r2", "ui-1", "prog-1");
-        s_4k_v1.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        with_scenery(&mut s_4k_v1, &dir, &tiled);
         s_4k_v1.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
         s_4k_v1.manifest["files"]["materials/3-v0-0-0.mat"] =
             json!({"sha256": sha_a, "bytes": 4096, "path": "app-b2/materials/3-v0-0-0.mat"});
@@ -1736,7 +1804,7 @@ mod tests {
 
         // 2. 4096 v1 -> 4096 v2 modifies slot 3 page -> detects slot collision & cache reset.
         let mut s_4k_v2 = snapshot_for(p.clone(), "b3", "r3", "ui-1", "prog-1");
-        s_4k_v2.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        with_scenery(&mut s_4k_v2, &dir, &tiled);
         s_4k_v2.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
         s_4k_v2.manifest["files"]["materials/3-v0-0-0.mat"] =
             json!({"sha256": sha_c, "bytes": 4096, "path": "app-b3/materials/3-v0-0-0.mat"});
@@ -1806,7 +1874,7 @@ mod tests {
 
         // 4. Malformed virtual-page entry or mismatched build path fails preflight before apply.
         let mut s_corrupt = snapshot_for(p, "b2", "r2", "ui-1", "prog-1");
-        s_corrupt.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        with_scenery(&mut s_corrupt, &dir, &tiled);
         s_corrupt.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
         s_corrupt.manifest["files"]["materials/3-v0-0-0.mat"] =
             json!({"sha256": sha_a, "bytes": 4096, "path": "app-other/../escape.mat"});

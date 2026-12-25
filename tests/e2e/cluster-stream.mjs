@@ -32,7 +32,7 @@ try{
     }).observe({type:'mark',buffered:true})
  })
  const requests=[]
- await page.route(/\/scenery\/(models-\d+|arcade)\.mesh$/,async route=>{
+ await page.route(/\/scenery\/([0-9a-f]{32}|arcade)\.mesh$/,async route=>{
    requests.push(path.basename(route.request().url()))
    if(requests.length<=2)await delay(1200)
    await route.continue()

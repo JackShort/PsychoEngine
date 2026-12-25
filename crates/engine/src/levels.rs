@@ -247,8 +247,8 @@ pub(super) fn collect(
                 }
             }
         }
-        for page in &index.pages {
-            add(format!("{dir_name}scenery/{}.mesh", page.name))?;
+        for page in index.page_names() {
+            add(format!("{dir_name}scenery/{page}.mesh"))?;
         }
     }
     Ok(())
