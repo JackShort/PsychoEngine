@@ -13,6 +13,8 @@ pub(super) const ROWS: usize = 196_608;
 pub(super) struct Records {
     pub rows: Vec<BoxProxy>,
     previous: Vec<BoxProxy>,
+    /// Whether the rows are other ones than those of the last frame.
+    renewed: bool,
     pub fallbacks: usize,
 }
 
@@ -48,7 +50,21 @@ impl Records {
     }
     /// Whether these are other rows than those of the last frame.
     pub fn renewed(&self) -> bool {
-        bytemuck::cast_slice::<_, u8>(&self.rows) != bytemuck::cast_slice::<_, u8>(&self.previous)
+        self.renewed
+    }
+    /// Find that out after `prepare`. When it is known which leaves can differ and the others have
+    /// the planes they had, only the rows of those are compared.
+    pub fn compare(&mut self, dynamic: &[BoxProxy], fresh: Option<&[std::ops::Range<usize>]>) {
+        let same = |a: &BoxProxy, b: &BoxProxy| bytemuck::bytes_of(a) == bytemuck::bytes_of(b);
+        self.renewed = self.rows.len() != self.previous.len()
+            || match fresh {
+                Some(fresh) => fresh.iter().cloned().flatten().any(|at| {
+                    let row = dynamic[at].min[3];
+                    row != 0. && !same(&self.rows[(-row) as usize - 2], &self.previous[(-row) as usize - 2])
+                }),
+                None => bytemuck::cast_slice::<_, u8>(&self.rows) != bytemuck::cast_slice::<_, u8>(&self.previous),
+            };
+        debug_assert!(self.renewed || bytemuck::cast_slice::<_, u8>(&self.rows) == bytemuck::cast_slice::<_, u8>(&self.previous));
     }
     /// The world box can be identical before and after a rotation. Dirty
     /// nearby probes when a plane moves by roughly two centimetres.

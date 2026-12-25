@@ -862,8 +862,11 @@ impl Transport{
     let news=std::mem::take(&mut self.news);
     let follows=news.turn==self.heard.0.wrapping_add(1)&&self.heard.1==actors.len()&&self.seen.len()==raw.len();
     self.heard=(news.turn,actors.len());
-    let mut fresh=news.places.filter(|_|follows&&self.chosen.all&&!renewed&&!self.carried).unwrap_or_else(||vec![0..actors.len()]);
+    let told=news.places.filter(|_|follows&&self.chosen.all&&!renewed&&!self.carried);
+    let known=told.is_some();
+    let mut fresh=told.unwrap_or_else(||vec![0..actors.len()]);
     fresh.push(actors.len()..raw.len());
+    self.rigid.compare(&dynamic,known.then_some(&fresh));
     let moved=self.wake(f,t,lights,&raw,&dynamic,&fresh,changed,relight);
     // As many rows as there will be: a tree has one less than twice its boxes.
     let nodes=self.statics.len()+(2*dynamic.len()).saturating_sub(1);
@@ -1895,7 +1898,7 @@ impl Transport{
  }
  #[test]fn frame_uniform_size_stays_within_webgpu_budget(){
     let bytes=std::mem::size_of::<Frame>();
-    assert_eq!(bytes,38_768);
+    assert_eq!(bytes,38_832);
     assert!(bytes<49_152,"Frame uniform exceeds 49,152 B headroom: {bytes} B");
     assert!(bytes<=65_536,"Frame uniform exceeds 64 KiB WebGPU limit: {bytes} B");
  }

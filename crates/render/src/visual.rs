@@ -2258,8 +2258,7 @@ impl Planner {
             fitting: &fitting,
         };
         // Reports, the path tracer and what the player holds need more than the groups know.
-        // A browser has one thread, and there joining the groups is work for nothing.
-        let alone = cfg!(target_arch = "wasm32") || advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
+        let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
         let mut turns = if alone {
             lists::Turns::alone(self.roots.len())
         } else {

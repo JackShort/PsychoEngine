@@ -1279,10 +1279,12 @@ impl Arcade{
         let (mut frame,rows,_)=self.frame_parts(stage,tick,seed,previous,previous_xr)?;
         frame["actors"]=crate::rules::FrameActors::json(&rows)?;
         frame["contacts"]=json!(self.physics.pending_contacts());
+        frame["state"]=Value::clone(&self.state);
         Ok(frame)
     }
     /// The frame with its actors apart, and how many actors can receive one. The frame holds an
-    /// empty object in their place, and no contacts.
+    /// empty object in their place, and no contacts. A call of the SDK takes the state from the
+    /// game, so for one it is nothing here.
     fn frame_parts<'a>(&'a self,stage:&'a Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,rows::Rows<'a>,usize)>{
         let mut shown=vec![];
         let sdk_managed=stage.plan.is_some();
@@ -1323,7 +1325,7 @@ impl Arcade{
         if !self.subtick.is_empty(){frame["subtick"]=crate::network_view::subtick_json(&self.subtick)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
-        frame["state"]=Value::clone(&self.state);
+        if !sdk_managed{frame["state"]=Value::clone(&self.state);}
         frame["actors"]=json!({});
         // Behaviors read joints too, whatever the world script leaves out.
         let wanted=match &stage.plan{

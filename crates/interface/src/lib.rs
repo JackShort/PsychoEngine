@@ -201,6 +201,8 @@ pub struct Surface {
     last_model_keys: Set<String>,
     /// What it read of `game`, and of its own record.
     last_read_keys: Set<String>,
+    /// The fields of `game.state` among them, if that is a record.
+    last_state_reads: Set<String>,
     last_ui_reads: Set<String>,
     last_vm_input: Option<VmInputKey>,
     last_resolve_input: Option<ResolveInputKey>,
@@ -248,6 +250,7 @@ impl Surface {
             view_cache_valid: false,
             last_model_keys: Set::new(),
             last_read_keys: Set::new(),
+            last_state_reads: Set::new(),
             last_ui_reads: Set::new(),
             last_vm_input: None,
             last_resolve_input: None,
@@ -541,7 +544,22 @@ impl Surface {
     fn reads_game_like(&self, game: &serde_json::Map<String, Value>) -> bool {
         game.len() == self.last_model_keys.len()
             && game.keys().all(|k| self.last_model_keys.contains(k))
-            && self.last_read_keys.iter().all(|k| game.get(k) == self.model.get(k))
+            && self.last_read_keys.iter().all(|k| match (k.as_str(), game.get(k)) {
+                ("state", Some(state)) => self.reads_state_like(state),
+                (_, v) => v == self.model.get(k),
+            })
+    }
+    /// Whether all that the last view read of `game.state` is still the same. It can tell which
+    /// fields there are, too.
+    fn reads_state_like(&self, state: &Value) -> bool {
+        match (self.model.get("state"), state) {
+            (Some(Value::Object(old)), Value::Object(now)) if !self.vm.takes_state_whole() => {
+                old.len() == now.len()
+                    && old.keys().eq(now.keys())
+                    && self.last_state_reads.iter().all(|k| old.get(k) == now.get(k))
+            }
+            (old, now) => old == Some(now),
+        }
     }
     fn can_skip_vm_model(&self, model: &Value, view: &Viewport, vm_input: &VmInputKey) -> bool {
         if !self.view_cache_valid
@@ -605,7 +623,7 @@ impl Surface {
                 "outcome" => {
                     self.model.get("outcome") == Some(&json!(run.state.result))
                 }
-                "state" => self.model.get("state") == Some(&game.state),
+                "state" => self.reads_state_like(&game.state),
                 "hud" => self.model.get("hud") == Some(&game.ui),
                 "camera" => {
                     self.model.get("camera") == Some(&json!(game.camera))
@@ -866,7 +884,7 @@ impl Surface {
         self.view_cache_valid = reply.settled && tracked && !state_mutated;
         self.last_vm_input = Some(vm_input);
         if shown {
-            [self.last_ui_reads, self.last_read_keys] = reply.read;
+            [self.last_ui_reads, self.last_read_keys, self.last_state_reads] = reply.read;
             self.last_model_keys = model_out.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect();
         }
         self.model = model_out;

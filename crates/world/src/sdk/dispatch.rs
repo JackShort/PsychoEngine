@@ -25,7 +25,7 @@ struct Turn<'a>{
     messages:Map<String,Vec<Envelope>>,due:Map<String,Vec<Timer>>,
     /// The keys of the timers that still run, by owner.
     timers:Map<String,Vec<String>>,
-    contacts:Map<String,Vec<Value>>,frozen:Value,free:std::sync::Arc<Map<String,Vec<Handle>>>,
+    contacts:Map<String,Vec<Value>>,frozen:Value,state:crate::Lent<Value>,free:std::sync::Arc<Map<String,Vec<Handle>>>,
     all_visible:world_view::Visible,markers:Map<String,Value>,
     remaining:u32,bytes:usize,
 }
@@ -232,8 +232,10 @@ impl<'a> Turn<'a>{
         // The world script has always seen the whole list. It is one call in a tick.
         f["free"]=json!(free);
         f["tick"]=json!(tick);
+        // A frame without it is for the state that the game has.
+        let state=match f.get_mut("state").map(Value::take){None|Some(Value::Null)=>game.state.clone(),Some(state)=>state.into()};
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
-        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free:std::sync::Arc::new(free),all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
+        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,state,free:std::sync::Arc::new(free),all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
     }
     fn row<'r>(&'r self,store:&'r Storage,owner:&'r str)->Result<Row<'r>>{
         let key=crate::digest(owner.as_bytes());
@@ -242,7 +244,7 @@ impl<'a> Turn<'a>{
             owner,entropy,due:self.due.get(owner).map_or(&[],Vec::as_slice),
             timers:self.timers.get(owner).into_iter().flatten().map(|key|&store.timers[key]).collect(),
             messages:self.messages.get(owner).map_or(&[],Vec::as_slice),results:store.results.get(owner),
-            state:&self.frozen["state"],version:self.plan.config.version,from_version:store.version,streams:&store.streams,bound:None,
+            state:&self.state,version:self.plan.config.version,from_version:store.version,streams:&store.streams,bound:None,
         };
         let Some((id,k))=owner.split_once('/') else{return Ok(row)};
         let inst=store.instance(owner).ok_or("invalid bound behavior")?;
