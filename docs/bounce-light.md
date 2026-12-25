@@ -20,7 +20,9 @@ A point reads the finest grid that covers it and blends into the next over the o
 
 A ray looks for boxes up to 80 m away, and for the ground and everything whose triangles are traced up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
-A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground, and beside an object less than a quarter of the grid's step across. Right beside a red post it would see little else, and would tint the ground for a whole cell.
+A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground.
+
+A probe inside or right beside a small object, such as a person, a post or a shelf, would see little else and would tint a whole cell with it. So its rays start where they leave the box around that object, and the probe holds the light of the room. This holds for solid objects that stand free and are less than half the grid's step across, with everything that touches them sideways. It does not hold for lamps, for hollow or open meshes, or for parts of a wall, since the light behind a wall must stay out.
 
 ## Light from the horizon
 

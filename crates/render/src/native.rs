@@ -747,6 +747,10 @@ impl planar::PlanarRenderer {
     }
 }
 
+#[cfg(test)]
+#[path = "corner_tests.rs"]
+mod corner_tests;
+
 #[cfg(all(test, windows))]
 #[path = "opening_tests.rs"]
 mod opening_tests;

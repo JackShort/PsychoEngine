@@ -137,9 +137,80 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     h.d=max(h.d,far);
     return h;
 }
+// A small thing beside a probe, or around it: a person, a post, a lamp. All that
+// the probe sees would be that thing, yet its light goes to a whole cell. So its
+// rays start where they leave the box around it. Empty where hi is below lo.
+struct Husk{lo:vec3f,hi:vec3f}
+const NO_HUSK=Husk(vec3f(1e9),vec3f(-1e9));
+fn husk_holds(h:Husk,n:OESceneNode)->bool{return all(n.lo.xyz>=h.lo-.001)&&all(n.hi.xyz<=h.hi+.001);}
+// A mesh that is open or hollow, such as a table or a tent: its own light is
+// what the probes in it are for.
+fn hollow(n:OESceneNode)->bool{
+    if !mesh_enabled(MESH_PROBES)||n.reflectance.w>=0.{return false;}
+    // Askew, as straight up it can pass between the triangles of a pole or meet
+    // the surface of what stands on top.
+    let m=mesh_trace(.5*(n.lo.xyz+n.hi.xyz),vec3f(.829,.21,.518),.001,1e4,f.mesh.w,false);
+    return m.t>=1e4||m.front;
+}
+// The thing is smaller than half a cell with all that touches it sideways. One
+// block of a wall is no thing by itself, and past it lies the next room.
+fn husk_around(p:vec3f,step_size:f32)->Husk{
+    var h=NO_HUSK;
+    for(var turn=0u;turn<4u;turn++){
+        let first=turn==0u;
+        let lo=select(h.lo-vec3f(.02,0.,.02),p-.1*step_size,first);
+        let hi=select(h.hi+vec3f(.02,0.,.02),p+.1*step_size,first);
+        var grown=false;
+        var i=0u;
+        loop{
+            if i>=f.counts.y{break;}
+            let a=nodes[i];
+            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=u32(a.lo.w);continue;}
+            i++;
+            // Leaves, the boxes of rigged models and the ground don't count.
+            if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||husk_holds(h,a){continue;}
+            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!hollow(a);
+            if first{
+                if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
+            }else{
+                // A house around it all.
+                if all(a.lo.xyz<h.lo)&&all(a.hi.xyz>h.hi){continue;}
+                // What it stands on, or what stands on it.
+                let both=min(h.hi.y,a.hi.y)-max(h.lo.y,a.lo.y);
+                if both<.5*min(h.hi.y-h.lo.y,a.hi.y-a.lo.y){continue;}
+                if !small{return NO_HUSK;}
+            }
+            h=Husk(min(h.lo,a.lo.xyz),max(h.hi,a.hi.xyz));grown=true;
+        }
+        if !grown{return h;}
+        if any(h.hi.xz-h.lo.xz>vec2f(.5*step_size)){return NO_HUSK;}
+    }
+    return NO_HUSK;
+}
+// How far a ray goes until it has left the husk, or meets a wall in it.
+fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
+    if h.hi.x<h.lo.x{return 0.;}
+    let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+    let a=(h.lo-o)*inv;let b=(h.hi-o)*inv;
+    let c=min(a,b);let e=max(a,b);
+    var way=min(e.x,min(e.y,e.z));
+    if way<=max(0.,max(c.x,max(c.y,c.z))){return 0.;}
+    var i=0u;
+    loop{
+        if i>=f.counts.y{break;}
+        let node=nodes[i];
+        let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
+        let c=min(a,b);let e=max(a,b);
+        let entry=max(c.x,max(c.y,c.z));
+        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=u32(node.lo.w);continue;}
+        if node.hi.w>=.999&&entry>0.&&!husk_holds(h,node){way=max(0.,entry-.01);}
+        i++;
+    }
+    return way;
+}
 // Where the rays of a probe start, and in w zero for a probe that is no use,
 // else one more than the rigged model whose box holds it.
-fn relocate(p:vec3f,step_size:f32)->vec4f{
+fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     var q=p;
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
@@ -149,6 +220,7 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       if a.hi.w>0.&&husk_holds(husk,a){i++;continue;}
        // The box of a bone reaches past the surface that moves with it. The
        // probes in a large one light that surface, so they stay.
        if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
@@ -280,6 +352,7 @@ var<workgroup> probe_sums:array<ProbeSum,64>;
 // this frame or none.
 var<workgroup> probe_starts:array<vec4f,4>;
 var<workgroup> probe_rays:array<u32,4>;
+var<workgroup> probe_husks:array<Husk,4>;
 fn probe_ray(j:u32,total:u32,vertical:f32,azimuth:f32)->vec3f{
     let y=1.-2.*((f32(j)+vertical)/f32(total));
     let t=2.39996323*f32(j)+azimuth;
@@ -323,7 +396,9 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     if lane==0u{
         var rays=0u;
         if probe_thread{
-            probe_starts[group]=relocate(loc,step_size.x);
+            let husk=husk_around(loc,step_size.x);
+            probe_husks[group]=husk;
+            probe_starts[group]=relocate(loc,step_size.x,husk);
             rays=f.trace.y;
             let factor=(entry>>16u)&3u;
             if factor==1u{rays*=4u;}
@@ -339,13 +414,15 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     var sum:ProbeSum;
     for(var j=lane;j<total;j+=PROBE_LANES){
        let ray=probe_ray(j,total,vertical,azimuth);
-       let hit=cast_ray(pos,ray,OBJECT_REACH,GROUND_REACH,model);
-       let c=ray_color(pos,ray,hit,GROUND_REACH);
+       let skip=husk_exit(probe_husks[group],pos,ray);
+       let begin=pos+ray*skip;
+       let hit=cast_ray(begin,ray,OBJECT_REACH,GROUND_REACH,model);
+       let c=ray_color(begin,ray,hit,GROUND_REACH);
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
-       let reach=min(vec3f(hit.d),limit);
+       let reach=min(vec3f(hit.d+skip),limit);
        let depth=select(reach,reach*.2,hit.inside);
-       sum.enclosed+=select(0u,1u,hit.inside);
+       sum.enclosed+=select(0u,1u,hit.inside||(skip>0.&&hit.d<.02));
        let w=probe_weights(ray);
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;

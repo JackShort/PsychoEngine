@@ -296,23 +296,26 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
 ",
         part(trace, "fn box_model(", "fn box_albedo("),
-        part(trace, "fn relocate(", "fn bounce("),
+        part(trace, "fn box_ground(", "\n"),
+        "\n",
+        part(trace, "struct Husk{", "fn bounce("),
         "fn put(k:u32,lo:vec3f,hi:vec3f,p:vec3f,step:f32){
     nodes[0]=OESceneNode(vec4f(lo,1.),vec4f(hi,1.),vec4f(.8,.1,.1,0.));
-    let q=relocate(p,step);
+    let q=relocate(p,step,husk_around(p,step));
     out[4u*k]=q.x;out[4u*k+1u]=q.y;out[4u*k+2u]=q.z;out[4u*k+3u]=q.w;
 }
 @compute @workgroup_size(1) fn main(){
-    put(0u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // a crate on the ground
-    put(1u,vec3f(-1.,3.,-1.),vec3f(1.,5.,1.),vec3f(0.,3.3,0.),20.);     // one that hangs
+    put(0u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,-.23,0.),5.);     // a crate on the ground
+    put(1u,vec3f(-1.,3.,-1.),vec3f(1.,5.,1.),vec3f(0.,3.3,0.),3.9);     // one that hangs
     put(2u,vec3f(-.15,-.3,-9.),vec3f(.15,3.,9.),vec3f(.05,-.23,0.),20.); // a wall
-    put(3u,vec3f(59.,-1.,-1.),vec3f(61.,1.,1.),vec3f(60.,-.8,0.),20.);  // a crate in a hole
-    put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),5.);      // a pillar
-    put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // and for a wide probe
+    put(3u,vec3f(59.,-1.,-1.),vec3f(61.,1.,1.),vec3f(60.,-.8,0.),3.9);  // a crate in a hole
+    put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),3.9);     // a pillar
+    put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // which a wide probe sees past
+    put(6u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // and so does one in a smaller crate
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 24);
+    let out = run(&d, &q, source, &[], 28);
     let near = |k: usize, want: [f32; 4]| {
         assert!(out[4 * k..4 * k + 4].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{k}: {:?}, not {want:?}", &out[4 * k..4 * k + 4]);
     };
@@ -321,7 +324,65 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
     near(2, [0.191, 0.191, 0., 1.]);
     near(3, [60., -1.041, 0., 1.]);
     near(4, [1.041, 1.4, 0., 1.]);
-    assert_eq!(out[23], 0., "a wide probe beside a pillar counts");
+    near(5, [0.6, 1.4, 0., 1.]);
+    near(6, [0., 0.191, 0., 1.]);
+}
+
+/// Rays of a probe pass what is small and stands free. They never pass a part
+/// of a wall, as the light behind it would come into the room.
+#[test]
+fn a_probe_sees_past_a_person_but_not_through_a_wall() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}
+struct Frame{counts:vec4u,mesh:vec4u}
+struct Meeting{t:f32,front:bool}
+const MESH_PROBES=1u;
+var<private> f:Frame;
+var<private> nodes:array<OESceneNode,8>;
+fn mesh_enabled(k:u32)->bool{return false;}
+fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true);}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+",
+        part(trace, "fn box_ground(", "\n"),
+        "\n",
+        part(trace, "struct Husk{", "// Where the rays of a probe start,"),
+        "fn put(lo:vec3f,hi:vec3f,glow:f32){
+    let i=f.counts.y;f.counts.y=i+1u;
+    nodes[i]=OESceneNode(vec4f(lo,f32(i+1u)),vec4f(hi,1.),vec4f(.5,.5,.5,glow));
+}
+// How far a ray along x goes before it looks for anything.
+fn far(k:u32,p:vec3f){out[k]=husk_exit(husk_around(p,1.2),p,vec3f(1.,0.,0.));f.counts.y=0u;}
+fn floor_(){put(vec3f(-9.,-.2,-9.),vec3f(9.,0.,9.),0.);}
+@compute @workgroup_size(1) fn main(){
+    // Legs on the floor and a body on them. The probe is in the body, then beside it.
+    for(var k=0u;k<2u;k++){
+        floor_();put(vec3f(-.2,0.,-.1),vec3f(-.05,.8,.1),0.);put(vec3f(.05,0.,-.1),vec3f(.2,.8,.1),0.);put(vec3f(-.2,.8,-.1),vec3f(.2,1.5,.1),0.);
+        far(k,vec3f(select(0.,-.3,k==1u),1.,0.));
+    }
+    // A lamp.
+    put(vec3f(-.2,0.,-.1),vec3f(.2,1.5,.1),5.);far(2u,vec3f(0.,1.,0.));
+    // One block of a wall, in it and before it.
+    for(var k=3u;k<5u;k++){
+        for(var i=0u;i<4u;i++){put(vec3f(-.2,0.,f32(i)*.5-1.),vec3f(.2,.5,f32(i)*.5-.5),0.);}
+        far(k,vec3f(select(0.,-.3,k==4u),.3,-.2));
+    }
+    // A short piece between two long ones.
+    put(vec3f(-.1,0.,-4.),vec3f(.1,3.,-.2),0.);put(vec3f(-.1,0.,-.2),vec3f(.1,3.,.2),0.);put(vec3f(-.1,0.,.2),vec3f(.1,3.,4.),0.);
+    far(5u,vec3f(-.2,1.,0.));
+    // Somebody with an arm in the wall, all in the box of a house.
+    put(vec3f(-20.),vec3f(20.),0.);put(vec3f(-.2,0.,-.1),vec3f(.2,1.5,.1),0.);put(vec3f(.5,-1.,-9.),vec3f(.7,3.,9.),0.);
+    far(6u,vec3f(0.,1.,0.));
+    // Nothing near.
+    floor_();far(7u,vec3f(0.,1.,0.));
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 8);
+    for (k, (far, want)) in out.iter().zip([0.2, 0.5, 0., 0., 0., 0., 0.2, 0.]).enumerate() {
+        assert!((far - want).abs() < 1e-3, "{k}: {far}, not {want}");
+    }
 }
 
 /// Boxes have no inner side. So those of the ground carry a mark, and a ray that meets one from
