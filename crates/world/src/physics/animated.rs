@@ -948,6 +948,22 @@ fn pose_region(
     ))
 }
 
+/// Whether [`query_bone`] can find this bone while the game runs. `models` keeps what was read.
+pub(crate) fn find_bone(p: &Project, id: &str, bone: &str, models: &mut Bound) -> Result<()> {
+    let visual = p.by_id(id).and_then(|e| e.components.visual.as_ref());
+    let model = match visual.and_then(|v| v.asset.as_deref()) {
+        Some(asset) => load_bound_asset(p, asset, models, &mut 0)?,
+        None => None,
+    };
+    let Some(model) = model else {
+        return Err(format!(
+            "{id} has no model with bones (run plugin.animation.bind on its model, or import or replace it with rebind: true)"
+        ));
+    };
+    let known = hit_region::valid_bone_name(bone) && model.rig.node_index(bone).is_some();
+    if known { Ok(()) } else { Err(format!("the model of {id} has no bone {bone}")) }
+}
+
 /// Shared entry point for `{ type: "bone", actor, bone }` across SDK, world queries, and host tools.
 pub(crate) fn query_bone(
     stage: &Stage,

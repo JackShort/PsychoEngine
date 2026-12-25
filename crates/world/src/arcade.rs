@@ -490,6 +490,8 @@ pub struct Stage{
     pub sound_bank:Result<crate::audio::EventBank>,
     pub npc:Option<crate::npc::Plan>,
     pub weather:crate::climate::Weather,
+    /// Of a camera that names none.
+    pub grade:crate::grading::Grade,
     pub atmosphere:crate::climate::Atmosphere,
     pub day_cycle:f32,
     pub plan:Option<crate::sdk::Plan>,
@@ -550,7 +552,7 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
         let mut bound=Default::default();
-        Self{sound_bank,sequences:crate::cutscene::programs(p),audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,bound)}
+        Self{sound_bank,sequences:crate::cutscene::programs(p),audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),grade:p.game.environment.grade.unwrap_or_default(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,bound)}
     }
     /// The stage of a streamed world after its live cells changed. `frame` has the game and the
     /// scene of now, `source` the assets that both name. All that doesn't depend on the scene or
@@ -2260,6 +2262,7 @@ impl State{
         if !game.native_states.is_empty()&&!locks.has("physics"){
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PostPhysics)?;
         }
+        if !locks.has("camera"){game.aim(stage,tick,&due)}
         game.record_emitter_trails(stage,tick);
         game.advance_bends();
         let (total,active,sleeping,static_b)=game.physics.body_counts();

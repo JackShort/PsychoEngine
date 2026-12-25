@@ -247,8 +247,38 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
             "params": {
                 "fuse.progress": {"interpolation":"linear","keys":[{"frame":0,"value":0.0},{"frame":24,"value":1.0}]}
             }
-        }]
+        }, {
+            // Names for places mean the same in a film, in a page and in a running game.
+            "id": "bound",
+            "range": [24, 48],
+            "startTick": 0,
+            "speed": 0,
+            "muteEvents": true,
+            "follow": "post",
+            "lookAt": "face",
+            "local": true,
+            "focusOn": "face",
+            "focusFrom": "post",
+            "grade": {"stops": 0.5},
+            "tracks": {
+                "eye": [0.4, 0.3, 5],
+                "target": [0.1, 0.2, 0],
+                "aperture": 2,
+                "clearance": 9,
+                "focusOffset": [0, 0.1, 0.2],
+                "focusMix": {"keys":[{"frame":24,"value":0},{"frame":48,"value":1}]},
+                "grade.contrast": {"keys":[{"frame":24,"value":1},{"frame":48,"value":1.5}]}
+            }
+        }],
+        "bindings": {"face": {"entity": "hat", "offset": [0.1, 1.2, 0.3]}}
     });
+    for (id, parent, t) in [
+        ("post", None, json!({"translation":[3,0,-4],"rotation":[0,0.6,0,0.8]})),
+        ("hat", Some("post"), json!({"translation":[0.2,0.5,-2],"rotation":[0.6,0,0,0.8],"scale":[1.5,1.5,1.5]})),
+    ] {
+        let e = json!({"id":id,"name":id,"parent":parent,"components":{"Transform":t}});
+        p.scene.entities.push(serde_json::from_value(e).unwrap());
+    }
     let seq: timeline::Sequence = serde_json::from_value(raw.clone()).unwrap();
     seq.validate(&p).unwrap();
 
@@ -267,6 +297,40 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     assert!((film_cam["fov"].as_f64().unwrap() - f64::from(rt_sample.camera.fov)).abs() < 1e-3);
     assert!((film_cam["params"]["fuse.progress"].as_f64().unwrap() - 0.5).abs() < 1e-5);
     assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
+
+    // The game's own player reads the same shot without what counts in recorded ticks.
+    let mut own = serde_json::to_value(&rt_player.sequence).unwrap();
+    for shot in own["shots"].as_array_mut().unwrap() {
+        shot["speed"] = json!(1);
+    }
+    let mut game = p.clone();
+    game.game.play.as_mut().unwrap().sequences.insert("own".into(), own);
+    let program = &world::cutscene::programs(&game)["own"];
+    let see = world::sequence::aim::Sight {
+        pose: &|_| None,
+        bone: &|_, _| None,
+        shift: Default::default(),
+        ground: Some(p.game.terrain()),
+        grade: Default::default(),
+        trail: None,
+    };
+    for frame in [24, 30, 36, 47] {
+        let film = &director.describe(frame).unwrap()["views"][0]["camera"];
+        let page = rt_player.evaluate(&p, &run, f64::from(frame)).unwrap().camera;
+        let game = program.lens(f64::from(frame), &page, &see);
+        assert!(film["terrainCorrectionMeters"].as_f64().unwrap() > 1.);
+        for lens in [&page, &game] {
+            for (key, at) in [("eye", lens.eye), ("target", lens.target)] {
+                for i in 0..3 {
+                    let wanted = film[key][i].as_f64().unwrap();
+                    assert!((wanted - f64::from(at[i])).abs() < 1e-3, "{key} {at:?} at {frame}, a film has {}", film[key]);
+                }
+            }
+            assert_eq!(json!(lens.grade.unwrap()), film["grade"], "frame {frame}");
+        }
+        let focus = f64::from(game.optics.unwrap().focus_meters);
+        assert!((film["focusMeters"].as_f64().unwrap() - focus).abs() < 2e-3 * focus, "{focus} at {frame}: {}", film["focusMeters"]);
+    }
 }
 #[test]
 fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {

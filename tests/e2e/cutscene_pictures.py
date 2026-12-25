@@ -1,8 +1,9 @@
 """Pictures of a cutscene that a game plays, at fixed ticks and without a window.
 
-Shows the game's camera, the way into the sequence, a hard cut, focus, a skip and the way back. The
-checks find a cut that isn't one and a focus that doesn't move. Whether it looks right is for a
-person to say, so --out keeps the pictures and a clip over the cut.
+Shows the game's camera, the way into the sequence, a hard cut, focus, a camera that goes along with an
+actor, a skip and the way back. The checks find a cut that isn't one, a focus that doesn't move and an
+actor that leaves its place in the picture. Whether it looks right is for a person to say, so --out
+keeps the pictures and a clip over the cut.
 
 Needs the engine and the desktop player, and FFmpeg for the clip. It draws on the graphics card.
 """
@@ -20,7 +21,7 @@ from debug_draw import decode
 
 # Told in tick 10, so frame 0 shows in tick 11 and the cut in tick 71. The next cut only turns, which
 # would smear over the whole picture if it counted as motion.
-CUT, TURN, END = 71, 131, 161
+CUT, TURN, ALONG, END = 71, 131, 161, 221
 SCRIPT = """
 function step(f){
   const out={state:f.state,camera:{eye:[0,5,14],target:[0,1,0],fov:45}}
@@ -37,9 +38,11 @@ INTRO = dict(version=1, fps=[60, 1], shots=[
          tracks=dict(eye=[-2.5, 1.6, 3.5], target=[0, 1.2, -4], fov=40, aperture=1.2, focusMeters=dict(
              keys=[dict(frame=60, value=3.6), dict(frame=80, value=3.6), dict(frame=110, value=13)])),
          actors=dict(mover=dict(tracks=dict(translation=[-1.2, 1, 0])))),
-    dict(id="turn", range=[120, 150], tracks=dict(eye=[-2.5, 1.6, 3.5], target=[-7, 1.4, -2], fov=40, shutter=180))])
+    dict(id="turn", range=[120, 150], tracks=dict(eye=[-2.5, 1.6, 3.5], target=[-7, 1.4, -2], fov=40, shutter=180)),
+    dict(id="along", range=[150, 210], follow="mover", lookAt="mover", focusOn="mover", tracks=dict(eye=[0, .4, 5], fov=40, aperture=1.2),
+         actors=dict(mover=dict(tracks=dict(translation=dict(keys=[dict(frame=150, value=[-4, 1, 0]), dict(frame=210, value=[2, 1, 0])])))))])
 SHOTS = [("game", 5), ("way in", 21), ("before the cut", CUT - 1), ("on the cut", CUT), ("after the cut", CUT + 1),
-         ("focus near", 88), ("focus far", TURN - 3), ("turned", TURN), ("way back", END + 15), ("game again", END + 40)]
+         ("focus near", 88), ("focus far", TURN - 3), ("turned", TURN), ("along", ALONG + 10), ("farther along", END - 10), ("way back", END + 15), ("game again", END + 40)]
 
 
 def box(size, color, at, **more):
@@ -116,6 +119,10 @@ def check(opt, out):
                 still = client("render.capture", **shared, tick=tick, requestKey=f"{name}-{profile}")
                 w, h = size
                 found[name] = sharpness(decode(still["previews"][0]), w * 21 // 100, w * 37 // 100, h // 5, h // 2)
+            along = [decode(client("render.capture", **shared, tick=tick, requestKey=f"along-{tick}-{profile}")["previews"][0])
+                     for tick in (ALONG + 10, END - 10)]
+            middle = [[row[w * 45 // 100:w * 55 // 100] for row in rows[h * 35 // 100:h * 65 // 100]] for rows in along]
+            found["along"] = dict(actor=apart(*middle), scene=apart(*along))
             print(profile, json.dumps(found), flush=True)
     finally:
         client("render.close", requestKey="close")
@@ -125,6 +132,7 @@ def check(opt, out):
             assert found[name]["before"] > 40, (profile, name, found[name])
             assert found[name]["after"] < opt.most, ("the shot before a cut still shows", profile, name, found[name])
         assert found["far"] > found["near"] * 1.25, ("the wall doesn't come into focus", profile, found)
+        assert found["along"]["actor"] < 6 and found["along"]["scene"] > 40, ("the camera doesn't go along", profile, found["along"])
     print("Cutscene pictures passed", out)
 
 
