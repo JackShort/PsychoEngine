@@ -1463,8 +1463,15 @@ fn audit_controls(p: &Project, audit: &mut Audit) -> Value {
                 );
             }
         }
+        // A sequence reads the control that skips it by itself.
+        let skips = |id: &str| {
+            p.scripts.values().any(|src| {
+                let src: String = src.split_whitespace().collect();
+                ['"', '\'', '`'].iter().any(|q| src.contains(&format!("skip:{q}{id}{q}")))
+            })
+        };
         for action_id in &declared_actions {
-            if !script_inputs.is_empty() && !script_inputs.contains(action_id) {
+            if !script_inputs.is_empty() && !script_inputs.contains(action_id) && !skips(action_id) {
                 audit.push(
                     "info",
                     "unused_control_action",
