@@ -189,7 +189,7 @@ pub fn each_scope(
     }
     Ok(())
 }
-pub(super) fn cook(p: &Project, root: &Path, dir: &Path, kept: Option<&project::Pages>) -> Result<()> {
+pub(super) fn cook(p: &Project, root: &Path, dir: &Path, kept: Option<&dyn project::Keep>) -> Result<()> {
     let Some(c) = levels::config(p) else {
         return project::cook_scope(p, None, root, dir, kept);
     };

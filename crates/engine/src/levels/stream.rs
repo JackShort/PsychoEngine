@@ -138,7 +138,7 @@ fn dressed(w: &Arc<World>, c: &levels::Config) -> Result<(Project, stream::Looks
 
 /// Cook the shell, every catalogue page, per-page manifests, and either inline
 /// cell packages or per-page cell bundles (for worlds above `PAGED_MANIFEST_THRESHOLD`).
-pub(super) fn cook(p: &Project, c: &levels::Config, root: &Path, dir: &Path, kept: Option<&project::Pages>) -> Result<()> {
+pub(super) fn cook(p: &Project, c: &levels::Config, root: &Path, dir: &Path, kept: Option<&dyn project::Keep>) -> Result<()> {
     cook_with_threshold(p, c, root, dir, PAGED_MANIFEST_THRESHOLD, kept)
 }
 pub(super) fn cook_with_threshold(
@@ -147,7 +147,7 @@ pub(super) fn cook_with_threshold(
     root: &Path,
     dir: &Path,
     threshold: u64,
-    kept: Option<&project::Pages>,
+    kept: Option<&dyn project::Keep>,
 ) -> Result<()> {
     let w = open(p)?;
     let paged = is_paged(&w, threshold);

@@ -103,7 +103,7 @@ pub(super) fn prepare_with_materials(
         let manifest_bytes = fs::read(project::local(stage_dir, "manifest.json")?)?;
         let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
         ensure!(
-            manifest["schema"] == 1
+            manifest["schema"] == stage::SCHEMA
                 && manifest["kind"] == "native-preview"
                 && manifest["build"] == parent_id,
             "invalid preview stage manifest"

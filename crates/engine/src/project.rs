@@ -39,7 +39,7 @@ pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     Ok(())
 }
 /// An unused name in the folder of `path`, which is made if it doesn't exist.
-fn beside(path:&Path)->Result<PathBuf>{
+pub(crate) fn beside(path:&Path)->Result<PathBuf>{
     if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
     static TEMP_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     Ok(path.with_extension(format!("tmp.{}.{}.{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),TEMP_ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed))))
@@ -259,9 +259,16 @@ pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,
 pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
     cook_for(p,&std::env::current_dir()?,dir)
 }
-/// The pages of geometry that a cook leaves in memory for its caller, by the path of
-/// the file that each would be. A large scene has tens of thousands.
+/// Takes the pages of geometry that a cook made, by the path of the file that each would be.
+/// A large scene has tens of thousands. What it leaves goes to the folder of the cook.
+pub(crate) trait Keep:Sync{
+    fn keep(&self,pages:&mut Vec<(PathBuf,Vec<u8>)>)->Result<()>;
+}
+/// Pages that stay in memory for the caller of the cook.
 pub(crate) type Pages=std::sync::Mutex<BTreeMap<PathBuf,Vec<u8>>>;
+impl Keep for Pages{
+    fn keep(&self,pages:&mut Vec<(PathBuf,Vec<u8>)>)->Result<()>{keep(self,pages,MOST_KEPT);Ok(())}
+}
 /// Bytes of them at most. While one level is cooked, those of the levels before it wait here.
 const MOST_KEPT:usize=1<<30;
 /// Move pages to `kept` until it holds `most` bytes. The rest goes to the folder.
@@ -305,12 +312,12 @@ fn a_page_of_several_models_is_written_once()->Result<()>{
     Ok(())
 }
 /// `level` names the scene among the levels of its project.
-pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
+pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<()>{
     cook_scope_with(p,level,None,root,dir,kept)
 }
 /// `looks` names the last entities of `p`, one bare part each. They bring in
 /// what streamed cells draw and are no placements of their own.
-pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
+pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
     let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
@@ -337,7 +344,7 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
         .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
     one_each(&mut pages);
-    if let Some(kept)=kept{keep(kept,&mut pages,MOST_KEPT);}
+    if let Some(kept)=kept{kept.keep(&mut pages)?;}
     fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
@@ -417,7 +424,7 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     cook_keeping(p,root,dir,None)
 }
-pub(crate) fn cook_keeping(p:&Project,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<Value>{
+pub(crate) fn cook_keeping(p:&Project,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<Value>{
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
     crate::assets::check_sources(root,p)?;

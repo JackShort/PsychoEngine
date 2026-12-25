@@ -20,11 +20,19 @@ use std::{
 };
 
 mod frame;
+mod pages;
 mod stage;
 pub use stage::prune_dir;
 #[cfg(target_os = "macos")]
 pub(crate) use stage::clone_folder;
 mod trial;
+
+/// Make the files that a preview of `p` opens, without a player to open them. Returns their
+/// folder and whether the scene had to be cooked for it.
+pub fn prepare_files(db: &Db, p: &world::Project) -> Result<(PathBuf, bool)> {
+    let stage = stage::prepare_world(db, p, &db.root, stage::LOOSE)?;
+    Ok((stage.dir, stage.cooked))
+}
 
 /// The key under which a preview keeps the cooked files of `p`.
 #[cfg(test)]
@@ -380,6 +388,15 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
     }
 }
 
+/// What a player says about files that are newer than itself. Its own words don't name the reason.
+fn older_player(e: anyhow::Error, backend: Backend) -> anyhow::Error {
+    let said = e.to_string();
+    if backend == Backend::Native && ["Unsupported game manifest", "invalid art header"].iter().any(|s| said.contains(s)) {
+        return e.context("this native player is older than the engine and cannot read its pages of geometry. Build one as new as the engine with ./scripts/native.sh, and check PSYCHOENGINE_PLAYER_BIN if it is set");
+    }
+    e
+}
+
 fn send(
     db: &Db,
     s: &Session,
@@ -507,7 +524,7 @@ fn send(
     }
     result.map_err(|e| match resolved.player_bin.as_deref().filter(|_| e.to_string().starts_with(FAILED)).and_then(crate::desktop::outdated) {
         Some(note) => anyhow::anyhow!("{e} {note}"),
-        None => e,
+        None => older_player(e, resolved.backend),
     })
 }
 
@@ -1604,6 +1621,17 @@ mod tests {
     }
 
     #[test]
+    fn an_older_player_is_named_as_the_reason() {
+        let said = |backend, text: &'static str| format!("{:#}", older_player(anyhow::anyhow!(text), backend));
+        for text in ["Preview failed: Unsupported game manifest", "Preview failed: invalid art header"] {
+            let told = said(Backend::Native, text);
+            assert!(told.contains("PSYCHOENGINE_PLAYER_BIN") && told.contains(text), "{told}");
+        }
+        assert_eq!(said(Backend::Native, "Preview failed: no camera"), "Preview failed: no camera");
+        assert_eq!(said(Backend::Browser, "Preview failed: invalid art header"), "Preview failed: invalid art header");
+    }
+
+    #[test]
     fn stage_prepares_native_preview_without_wasm_or_compression_and_reuses_cook_on_fast_edits()
     -> Result<()> {
         let template = project::template("blank")?;
@@ -1619,7 +1647,7 @@ mod tests {
         assert!(!first.exact_hit);
 
         let manifest: Value = project::json_file(first.dir.join("manifest.json"))?;
-        assert_eq!(manifest["schema"], 1);
+        assert_eq!(manifest["schema"], stage::SCHEMA);
         assert_eq!(manifest["kind"], "native-preview");
         assert_eq!(manifest["build"], first.id);
         assert_eq!(manifest["project"], template.game.id);

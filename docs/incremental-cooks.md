@@ -9,10 +9,13 @@ Everything is in the project's `.engine` folder and can be deleted at any time.
 | Folder | What it holds | Limit |
 | --- | --- | --- |
 | `preview-cache` | Whole cooks. An edit to a script, a light or the camera doesn't need another one, and undoing a change finds the cook from before. | 16 entries and 8 GiB |
+| `preview-pages` | The pages of geometry of all these cooks, each once. A page has its contents for a name. | Counts toward the 8 GiB |
 | `preview-stages` | The files that a preview opened. They share their blocks with the cooks where the disk can. On Windows their folders lead to those of the cook. | 16 entries and 8 GiB |
 | `cook-parts` | The parts of a cook that take long and depend on one model alone | 1 GiB |
 
-What was used longest ago goes first. A cook stays while a preview leads to it.
+What was used longest ago goes first. A cook stays while a preview leads to it. A page goes when no cook and no preview lists it and it is over a day old, so that no other engine's cook that is still running loses one.
+
+The manifest of a preview says which of its files are in `preview-pages`. No link leads there, so whoever deletes a preview or a cook leaves the pages alone. Before a preview is shown, all its pages have to be there with the right size. The contents are checked when the time of a file says that something other than the engine wrote it, and a cook compares every page that it finds with its own. If a page is missing or damaged, the scene is cooked again.
 
 A part is found by a name made from everything that went into it: the model's vertices and triangles, its settings, and the engine's own code for that step. So a part never goes stale, and an engine that prepares models differently makes its own. A file with an error in it is made again. These parts are kept:
 
@@ -32,7 +35,8 @@ The pages of a build stay in memory until they are packed, up to 1 GiB. Beyond t
 Windows takes 0.5 to 1.5 ms for each file that is made or gets a second name, whatever its size and on however many threads. A city has about 20,000 pages, so what counts is how often they get a name:
 
 * A preview makes none for the files of its cook. Its folders are junctions, which lead to the folders of the cook. They need no special rights. Where a disk can't do that, such as a network drive, the files are linked or copied. After a project was moved or copied, the next preview makes the links anew. Removing a preview leaves the files of the cook alone.
-* A cook writes every page once. The pages of a changed scene are mostly new, because the numbers of the pages of one model move those of the next.
+* A cook writes only the pages that no cook before it had. Their name comes from their contents and they don't hold their own number, so a model with more or fewer pages leaves those of all others as they are. Only `scenery.json` has the numbers.
+* A page is written under its own name at once. To write it under another name, wait for the drive and then rename it takes five times as long, 5.7 ms instead of 1.
 * A build for browsers has every page twice, as it is and compressed, and a build for the desktop once. It has a folder of its own with ordinary files, because `verify`, exports and web servers read it by name. This is where most of the time goes when nothing changed.
 
 ## Loading
@@ -66,6 +70,17 @@ A city made by the same recipe (`tests/e2e/large_scene.py --out target/city`: 40
 | Full build when only the camera moved | 189 to 192 s | 25 to 40 s |
 | Full build after one office changed | 141 to 180 s | 33 to 59 s |
 
+The same city on 25 December 2026, with pages that are named by their contents and one folder for those of all previews. "Before" has neither. Both alternated while other programs compiled, which explains the ranges.
+
+| | Before | After |
+| --- | --- | --- |
+| Picture after office 0, 20 or 39 changed, from a cold start | 37 to 63 s, 53 s in the middle | 17 to 32 s, 25 s in the middle |
+| Files that a preview writes for it | 19,700 | 490 |
+| Picture when nothing changed, from a cold start | 7.5 to 12 s | 7 to 12 s |
+| Preparing a picture, nothing kept | 90 to 134 s | 84 to 131 s |
+| Full build after one office changed | 35 to 60 s | 17 to 34 s |
+| Pages that are new in such a build | 490 to 19,700, depending on the office | 490 |
+
 A build for browsers, with compressed copies of the pages, takes 69 to 82 s from nothing and 27 to 54 s when only the camera moved.
 
-What is left scales with the whole scene: pages are assembled and packed again (about 8 s here), because the pages of one model can move those of the next. On Windows writing them takes another 15 to 20 s of the picture after a change. Pages in a few large files would save that, and the players would have to read them there.
+What is left of preparing a changed scene is about 11 s here: 3.5 s for the levels of the changed model and reading those of the others, 2 s for putting the models together one after the other, 1 s for the triangles that rays see and 1 s for writing. Loading the pages and drawing takes another 7 to 11 s.

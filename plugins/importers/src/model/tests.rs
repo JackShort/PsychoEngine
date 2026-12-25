@@ -2188,3 +2188,87 @@ fn models_with_the_same_contents_share_the_files_of_their_pages() {
     assert_eq!(changed[changed.len() - half..], both[half..]);
     assert!(changed[..changed.len() - half].iter().all(|name| !both.contains(name)));
 }
+
+#[test]
+fn previews_share_one_folder_for_their_pages_and_make_lost_ones_again() {
+    use std::{collections::BTreeSet, path::Path, time::{Duration, SystemTime}};
+    let base = std::env::temp_dir().join(format!("engine-page-folder-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let _workspace = Workspace(base.clone());
+    let p = twins(&base);
+    project::write(&base, &p).unwrap();
+    let db = engine::store::Db::open(&base, "ada").unwrap();
+    let state = base.join(".engine");
+    let folder = state.join("preview-pages");
+    let there = || fs::read_dir(&folder).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
+    // What the manifest of the preview lists as shared. Each has to be whole.
+    let show = |p: &world::Project| {
+        let (dir, cooked) = engine::preview::prepare_files(&db, p).unwrap();
+        let manifest: Value = project::json_file(dir.join("manifest.json")).unwrap();
+        assert_eq!((&manifest["schema"], &manifest["pages"]), (&json!(2), &json!("preview-pages")));
+        let index: art::scene::Manifest = project::json_file(dir.join("scenery.json")).unwrap();
+        for page in &index.pages {
+            let file = &manifest["files"][format!("scenery/{}.mesh", page.name)];
+            let at = if file["shared"] == true { &folder } else { &dir.join("scenery") };
+            assert_eq!(file["shared"] == true, page.id >= 32);
+            let data = fs::read(at.join(format!("{}.mesh", page.name))).unwrap();
+            assert_eq!(file["sha256"], engine::pack::sha(&data));
+            art::scene::Geometry::decode(page, &data).unwrap();
+        }
+        (cooked, index.pages.iter().filter(|p| p.id >= 32).map(|p| format!("{}.mesh", p.name)).collect::<BTreeSet<_>>())
+    };
+    let (cooked, both) = show(&p);
+    assert!(cooked && both.len() > 1);
+    assert_eq!(there(), both);
+    assert!(!show(&p).0, "nothing changed");
+
+    // One of the two models goes. No page is new, and the other shows the ones there are.
+    let when = |name: &str| fs::metadata(folder.join(name)).unwrap().created().ok();
+    let made = both.iter().map(|name| when(name)).collect::<Vec<_>>();
+    let mut one = p.clone();
+    one.scene.entities.retain(|e| e.id != "at-left");
+    assert_eq!(show(&one), (true, both.clone()));
+    assert_eq!(both.iter().map(|name| when(name)).collect::<Vec<_>>(), made);
+
+    // Lost and damaged pages lead to a new cook, also when the preview itself is still there.
+    let page = folder.join(both.first().unwrap());
+    let whole = fs::read(&page).unwrap();
+    let turned = whole.iter().map(|b| !b).collect::<Vec<_>>();
+    let harm: [&dyn Fn(); 4] = [
+        &|| fs::remove_file(&page).unwrap(),
+        &|| fs::write(&page, &whole[..40]).unwrap(),
+        &|| fs::write(&page, &turned).unwrap(),
+        &|| fs::remove_dir_all(&folder).unwrap(),
+    ];
+    for harm in harm {
+        harm();
+        assert_eq!(show(&p), (true, both.clone()));
+        assert_eq!(fs::read(&page).unwrap(), whole);
+    }
+
+    // However previews and cooks go, the pages stay.
+    for gone in ["preview-looks", "preview-cache"] {
+        fs::remove_dir_all(state.join(gone)).unwrap();
+        assert_eq!(there(), both);
+        // Only on Windows do the files of a preview lead to those of its cook.
+        assert_eq!(show(&p), (gone == "preview-cache" && cfg!(windows), both.clone()));
+    }
+
+    // Old pages go once no cook lists them, and only then.
+    let age = |dir: &Path| {
+        for file in fs::read_dir(dir).unwrap().flatten() {
+            let time = SystemTime::now() - Duration::from_secs(48 * 3600);
+            fs::File::options().write(true).open(file.path()).unwrap().set_modified(time).unwrap();
+        }
+    };
+    let mut empty = p.clone();
+    empty.scene.entities.retain(|e| !e.id.starts_with("at-"));
+    age(&folder);
+    assert_eq!(show(&empty), (true, BTreeSet::new()));
+    assert_eq!(there(), both, "the cook from before lists them");
+    for gone in ["preview-looks", "preview-cache"] {
+        fs::remove_dir_all(state.join(gone)).unwrap();
+    }
+    show(&empty);
+    assert!(there().is_empty());
+}
