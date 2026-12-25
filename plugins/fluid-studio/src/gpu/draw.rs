@@ -158,9 +158,8 @@ pub struct Painter<'a> {
     sharp: Kernel,
     draw: Kernel,
     /// The tile of bumps, once a picture needs it.
-    bumps: std::cell::OnceCell<Buffer>,
+    bumps: std::cell::OnceCell<Vec<f32>>,
     bodies: Vec<[f32; 4]>,
-    body: Buffer,
 }
 /// A volume on the card with its light worked out.
 pub struct Scene {
@@ -171,6 +170,9 @@ pub struct Scene {
     shade: Buffer,
     around: Buffer,
     bent: Buffer,
+    /// Same for all scenes, but here they come again with a scene that lost work.
+    body: Buffer,
+    bumps: Buffer,
     lamps: Buffer,
     things: Buffer,
     fields: Buffer,
@@ -198,7 +200,6 @@ impl<'a> Painter<'a> {
             sharp: gpu.kernel("sharp", &[look, include_str!("../shaders/sharp.wgsl")].concat(), "sharp", "urrrrrw"),
             draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrwrrr"),
             bumps: std::cell::OnceCell::new(),
-            body: gpu.filled("black bodies", &bodies),
             bodies,
         };
         gpu.check()?;
@@ -280,6 +281,8 @@ impl<'a> Painter<'a> {
             shade: gpu.buffer("shade", (bricks * CELLS * 4) as u64),
             around: gpu.buffer("around", (bricks * 64 * 16) as u64),
             bent: gpu.buffer("bent", if detail.is_some() { (bricks * 64 * 48) as u64 } else { 16 }),
+            body: gpu.filled("black bodies", &self.bodies),
+            bumps: if detail.is_some_and(|d| d.size > 0.) { gpu.filled("bumps", self.bumps.get_or_init(super::noise::bumps)) } else { gpu.buffer("no bumps", 16) },
             lamps: gpu.filled("lamps", &if fires.is_empty() { vec![Lamp::default()] } else { fires }),
             things: gpu.filled("things", &things),
             fields: gpu.filled("fields", &fields),
@@ -288,6 +291,7 @@ impl<'a> Painter<'a> {
             heat: top(1),
         };
         if v.places.is_empty() {
+            gpu.fetch(&[])?;
             return Ok(scene);
         }
         let set = gpu.uniform(&scene.view);
@@ -309,7 +313,7 @@ impl<'a> Painter<'a> {
         let nothing = gpu.buffer("around, before", (bricks * 64 * 16) as u64);
         let spare = gpu.buffer("around, next", 16);
         let mut w = gpu.work();
-        w.run(&self.sun_depth, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, &nothing, &spare, &self.body], [groups[0], groups[1], 2]);
+        w.run(&self.sun_depth, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, &nothing, &spare, &scene.body], [groups[0], groups[1], 2]);
         w.go();
         // Each round adds a bounce. White smoke needs many of them.
         for round in 0..ROUNDS {
@@ -318,7 +322,7 @@ impl<'a> Painter<'a> {
             let set = gpu.uniform(&view);
             let (from, to) = if round % 2 == 0 { (&nothing, &scene.around) } else { (&scene.around, &nothing) };
             let mut w = gpu.work();
-            w.run(&self.gather, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, from, to, &self.body], [groups[0], groups[1], 1]);
+            w.run(&self.gather, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, from, to, &scene.body], [groups[0], groups[1], 1]);
             w.go();
             gpu.fetch(&[])?;
         }
@@ -425,8 +429,6 @@ impl<'a> Painter<'a> {
         view.zenith[3] = scene.heat;
         view.lines[1] = height as f32;
         let image = gpu.buffer("image", u64::from(width) * u64::from(height) * 16);
-        let none = gpu.buffer("no bumps", 16);
-        let bumps = if view.detail[0] > 0. { self.bumps.get_or_init(|| gpu.filled("bumps", &super::noise::bumps())) } else { &none };
         let samples = if channel.film() { FILM_SAMPLES } else { SAMPLES };
         for sample in 0..samples {
             for row in (0..height).step_by(ROWS as usize) {
@@ -435,7 +437,7 @@ impl<'a> Painter<'a> {
                 let mut w = gpu.work();
                 w.run(
                     &self.draw,
-                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &self.body, &scene.lamps, &scene.things, &image, &scene.bent, bumps, &scene.fields],
+                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &scene.body, &scene.lamps, &scene.things, &image, &scene.bent, &scene.bumps, &scene.fields],
                     [width.div_ceil(8), ROWS.min(height - row).div_ceil(8), 1],
                 );
                 w.go();
