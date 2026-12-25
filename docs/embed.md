@@ -141,6 +141,8 @@ player.setSpeed(1)
 await player.sequence({op:'play'})
 ```
 
+A game can play [cutscenes](cutscenes.md) of its own. If the page has a sequence loaded, the page's one has the picture. The game's stays in the state, moves only when the game's ticks do, and shows again after `clear`.
+
 While loaded, the sequence owns the simulation even during a pause or after reaching the end. The worker uses the evaluated camera, lighting, alpha and seconds for each draw. Ordinary gameplay stepping resumes after clearing. Successful worker resets and restores also clear playback.
 
 In a mount, the worker automatically steps a playing sequence once per scheduled draw, using elapsed time multiplied by the host speed. For manual stepping, set `player.setSpeed(0)`, keep the sequence playing, and call `step` with the desired delta. The direct `gameControls(game)` adapter always leaves scheduling to the caller. Use `seek` for exact positioning while paused. Supply either seconds or a frame, never both.

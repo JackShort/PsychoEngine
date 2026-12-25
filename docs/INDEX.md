@@ -55,6 +55,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [scene-queries.md](scene-queries.md) | Synchronous in-tick `c.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, bone/hit-region reads, and scored spots. |
 | [hit-regions.md](hit-regions.md) | Gameplay-accessible animated skeletal hit regions (`PhysicsConfig.hitRegions`, `filter.hitRegions`, `Hit.region`/`Hit.bone`) and direct bone queries. |
 | [camera-collision.md](camera-collision.md) | Runtime presentation-only spring arm (`camera.arm`) with mesh collision avoidance and multi-subject framing. |
+| [cutscenes.md](cutscenes.md) | Start, skip and stop camera sequences from a game's scripts (`game.play.sequences`, `playSequence`, `onSequence`). |
 | [camera-arm.md](camera-arm.md) | Offline camera arm planning and obstruction analysis with `view.arm`. |
 | [qualification.md](qualification.md) | Gameplay isolation, determinism, and replay qualification checks in Psychoscript. |
 

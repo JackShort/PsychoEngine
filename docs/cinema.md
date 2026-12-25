@@ -70,6 +70,8 @@ A multiplayer authority can provide the same film source. Ask `network.recording
 
 ## Time and tracks
 
+A running game can play sequences of the same format as [cutscenes](cutscenes.md).
+
 [Named sound instances](sound-cursors.md) follow the shot's source clock across cuts, seeks, pauses and rate curves. The mixer selects the dominant listener during a dissolve. Use `film.audio` with `view:"cues"` to inspect the scheduled intervals after delivery.
 
 Every interval is half-open in film-global frames. At `fps: [p, q]`, frame `i` covers seconds `i q/p` through `(i+1) q/p`. Its central replay pose is sampled halfway through that interval. Integer keyframe labels denote frame centers. Audio boundaries are `floor(i × 48000 × q / p)`. Subtract the two absolute boundaries for a clip, including at 24000/1001 fps. Rendering faster or slower does not change this clock.
