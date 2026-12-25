@@ -350,6 +350,50 @@ fn behaviors_know_when_in_the_tick_an_action_began() {
 }
 
 #[test]
+fn a_refused_command_or_state_says_what_is_wrong() {
+    let other = "c.query({tag:'other',limit:1}).rows[0].ref";
+    let cases = [
+        ("c.change(c.me,{tint:[1,0,0]});c.change(c.me,{opacity:1,tint:[0,1,0]})", r#"1 "change": conflicting_write unit-01.tint"#),
+        ("c.change(c.me,{light:{intensity:1}});c.write(c.me,'Light',{intensity:2})", r#"1 "write": conflicting_write unit-01.light"#),
+        ("c.write(c.me,'counter',{n:1});c.write(c.me,'counter',{n:2})", r#"1 "write": conflicting_write unit-01.data:counter"#),
+        ("c.change(c.me,{velocity:[1,0,0]})", r#"0 "change": missing write capability for Body"#),
+        ("c.change(c.me,{colour:1})", r#"0 "change": unknown property colour"#),
+        ("c.change(c.me,3)", r#"0 "change": change expects an object"#),
+        ("c.write(c.me,'Visual',{translation:[0,0,0]})", r#"0 "write": Transform.translation cannot be set via Some("Visual")"#),
+        ("c.write(c.me,'Light',3)", r#"0 "write": Light patch must be an object"#),
+        ("c.write(c.me,'none',{n:1})", r#"0 "write": missing write capability for none"#),
+        ("c.write(c.me,'counter',{n:1.5})", r#"0 "write": unit-01.counter.n: expected integer within declared bounds"#),
+        ("c.write(c.me,'counter',{m:{k:1}})", r#"0 "write": unit-01.counter.m: undeclared property"#),
+        ("c.write(c.me,'counter',4)", r#"0 "write": object patch required"#),
+        ("c.add(c.me,'counter',{n:1})", r#"0 "add": unit-01.counter cannot add in its current state"#),
+        ("c.remove(c.me,'Visual')", r#"0 "remove": runtime add/remove is limited to declared data components"#),
+        ("c.remove(c.me,'counter');c.enable(c.me,'counter')", r#"1 "enable": no such binding"#),
+        ("c.enable(c.me,'move','no')", r#"0 "enable": invalid type: string "no", expected a boolean"#),
+        ("c.enable(c.me,'nothing')", r#"0 "enable": no such binding"#),
+        (&format!("c.change({other},{{tint:[1,1,1]}})"), r#"0 "change": no control over unit-02"#),
+        (&format!("c.destroy({other});c.destroy({other})"), "duplicate retirement"),
+        ("c.state.none=1", "unit-01/move.state.none: undeclared property"),
+        ("c.state.n='x'", "unit-01/move.state.n: expected integer within declared bounds"),
+        ("c.state.list=[1,[2]]", "unit-01/move.state.list[1]: expected number within declared bounds"),
+        ("c.state.long='\\n'.repeat(8200)", "binding state exceeds 16 KiB"),
+        ("c.state=null", "fine"),
+        ("c.state=4", "unit-01/move.state: expected object"),
+    ];
+    for (script, says) in cases {
+        let mut p = crowd(3, 0, &format!("return {{onTick(c){{if(c.id==='unit-01'&&c.tick>1){{{script}}}}}}}"));
+        let id = p.scene.entities.iter().position(|e| e.id == "unit-02").unwrap();
+        p.scene.entities[id].tags = vec!["other".into()];
+        p.game.budgets = serde_json::from_value(json!({"target": "web"})).unwrap();
+        let spec = sdk(&mut p).behaviors.get_mut("motion").unwrap();
+        spec.write.extend(["Visual", "Light", "counter"].map(String::from));
+        let more = json!({"type":"object","properties":{"list":{"type":"array","items":{"type":"number"}},"long":{"type":"string","maxLength":100000}}});
+        spec.state.properties.extend(serde_json::from_value::<crate::sdk::Schema>(more).unwrap().properties);
+        let end = same(&p, 3).0.err().unwrap_or("fine".into());
+        assert!(end.ends_with(says), "{script}: {end}");
+    }
+}
+
+#[test]
 fn measurements_list_the_calls_in_their_order() {
     let p = crowd(10, 0, "return {onTick(c){const done=c.profile?.span?.('work');c.state.n=c.query({limit:3}).rows.length}}");
     let play = |threads| {

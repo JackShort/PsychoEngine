@@ -2,7 +2,8 @@
 //! transaction is discarded in full on any error.
 use super::*;
 use crate::{Pos,BodyKind,physics::PhysicsQuery};
-use dispatch::Returned;
+use dispatch::{Command,Returned,lap};
+use schema::Path;
 fn target(c:&Value)->Result<Handle>{
     serde_json::from_value(c["target"].clone()).map_err(|_|"expected a typed entity reference".into())
 }
@@ -11,6 +12,54 @@ fn key(c:&Value)->Result<&str>{
 }
 fn value<T:serde::de::DeserializeOwned>(v:&Value)->Result<T>{
     serde_json::from_value(v.clone()).map_err(|e|e.to_string())
+}
+/// Check the state that a behavior returned and fill in what it left out.
+pub(super) fn check_state(plan:&Plan,stage:&Stage,module:&str,row:&mut Returned)->Result<()>{
+    if row.checked{return Ok(())}
+    let path=Path::Root(&row.owner);
+    row.state=plan.config.behaviors[module].state.take(Path::Field(&path,"state"),row.state.take())?;
+    if !stage.budgets.simulation.is_unconstrained(){
+        let kib=16usize.saturating_mul(stage.budgets.simulation.vm_scale() as usize);
+        if crate::json_longer(&row.state,kib.saturating_mul(1024)){return Err(format!("binding state exceeds {kib} KiB"))}
+    }
+    row.checked=true;
+    Ok(())
+}
+/// The component that a field of an actor belongs to.
+fn component_of(field:&str)->Option<&'static str>{
+    Some(match field{
+        "translation"|"rotation"|"scale"|"snap"=>"Transform",
+        "clip"|"seconds"|"animation"=>"Animation",
+        "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
+        "light"=>"Light","emitter"=>"Emitter",
+        "enabled"|"velocity"|"angularVelocity"|"impulse"|"force"|"torque"|"actions"|"navigate"|"mass"|"inertia"|"inertiaOrientation"|"centerOfMass"|"massProperties"=>"Body",
+        _=>return None,
+    })
+}
+/// Whether an owner may change an actor that it did not make in this tick.
+fn controls(plan:&Plan,stage:&Stage,owner:&str,id:&str)->bool{
+    if owner=="world"{return true}
+    let Some((me,k))=owner.split_once('/')else{return false};
+    id==me||stage.actors[me].bindings[k].controls.contains(id)
+        ||(plan.config.uses_scene_graph()&&stage.hierarchy.is_descendant_of(id,me))
+}
+/// Check the commands that only set fields of an actor, on the thread that made the call. What
+/// they are checked against is the same for all calls of a tick. The others stay as they are, and
+/// so does one that must be refused.
+pub(super) fn prepare(store:&Storage,plan:&Plan,stage:&Stage,module:&str,row:&mut Returned){
+    let spec=plan.config.behaviors.get(module);
+    let may=|component:&str|spec.is_none_or(|m|m.write.contains(component));
+    for command in &mut row.commands{
+        let Command::Other(c)=command else{continue};
+        let write=match c["op"].as_str(){Some("change")=>false,Some("write")=>true,_=>continue};
+        let Some(h)=Ref::of(&c["target"])else{continue};
+        let Some(fields)=c["value"].as_object()else{continue};
+        let allowed=if write{
+            c["key"].as_str().is_some_and(|k|BUILTINS.contains(&k)&&!matches!(k,"Light"|"Emitter")&&may(k)&&fields.keys().all(|f|component_of(f)==Some(k)))
+        }else{fields.keys().all(|f|component_of(f).is_some_and(may))};
+        if !allowed||store.find(h).is_err()||!controls(plan,stage,&row.owner,h.id){continue}
+        if let (Value::String(id),Value::Object(fields))=(c["target"]["id"].take(),c["value"].take()){*command=Command::Set{write,id,fields};}
+    }
 }
 pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Returned])->Result<Set<String>>{
     let mut retired=Set::new();
@@ -21,6 +70,7 @@ pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Returned])->Result<Se
     for row in rows {
         let mut provisional=Set::new();
         for c in &row.commands {
+            let Command::Other(c)=c else{continue};
             match c["op"].as_str(){
                 Some("spawn")=>{provisional.insert(target(c)?);}
                 Some("destroy")=>{
@@ -44,7 +94,9 @@ pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Returned])->Result<Se
 }
 pub(super) struct Changeset<'a>{
     store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,
-    step:&'a mut Step,tick:u32,out:&'a mut Value,writes:Set<(String,String)>,retire:Set<String>,
+    step:&'a mut Step,tick:u32,out:&'a mut Value,
+    /// What has a writer in this tick, except the fields of an actor. Those stand in `out`.
+    writes:Set<(String,String)>,retire:Set<String>,
     seed:u32,
     cache:crate::physics::FrameQueries,poses:crate::physics::animated::PoseCache,
     creators:Map<String,String>,root_births:usize,root_retires:usize,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
@@ -52,16 +104,13 @@ pub(super) struct Changeset<'a>{
 impl<'a> Changeset<'a>{
     pub(super) fn new(store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,step:&'a mut Step,tick:u32,seed:u32,out:&'a mut Value,scene:scene::Reservation)->Result<Self>{
         if !out.is_object(){return Err("world step must return an object".into())}
-        let mut writes=Set::new();
         if let Some(actors)=out.get("actors"){
             for (id,change) in actors.as_object().ok_or("actors must be a map")?{
                 if !store.members.contains_key(id)||stage.actors[id].pool.is_some(){return Err(format!("{id}: pooled actors require live handles"))}
-                for k in change.as_object().ok_or("actor intent must be an object")?.keys(){
-                    writes.insert((id.clone(),k.clone()));
-                }
+                if !change.is_object(){return Err("actor intent must be an object".into())}
             }
         }else{out["actors"]=json!({});}
-        Ok(Self{seed,store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
+        Ok(Self{seed,store,game,nav,plan,stage,step,tick,out,writes:Set::new(),retire:Set::new(),cache:scene.cache,poses:Default::default(),creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
     fn unconstrained(&self)->bool{
         self.stage.budgets.simulation.is_unconstrained()
@@ -77,56 +126,58 @@ impl<'a> Changeset<'a>{
         if self.step.events.len()>=self.cap(512){return Err("SDK event budget exceeded".into())}
         self.step.events.push(Event::new(self.tick,kind,&detail.to_string()));Ok(())
     }
-    fn module(&self,owner:&str)->Option<&Behavior>{
+    fn module(&self,owner:&str)->Option<&'a Behavior>{
         self.store.instance(owner).and_then(|inst|self.plan.config.behaviors.get(&inst.module))
     }
     fn controls(&self,owner:&str,id:&str)->Result<()>{
-        if owner=="world"||self.creators.get(id).is_some_and(|name|name==owner){return Ok(())}
-        let (me,k)=owner.split_once('/').ok_or("invalid owner")?;
-        if id==me||self.stage.actors[me].bindings[k].controls.contains(id)
-            ||(self.plan.config.uses_scene_graph()&&self.stage.hierarchy.is_descendant_of(id,me)){
-            return Ok(())
-        }
+        if self.creators.get(id).is_some_and(|name|name==owner)||controls(self.plan,self.stage,owner,id){return Ok(())}
         Err(format!("no control over {id}"))
     }
-    fn allow(&self,owner:&str,k:&str)->Result<()>{
-        if self.module(owner).is_some_and(|m|!m.write.contains(k)){return Err(format!("missing write capability for {k}"))}
+    fn allow(&self,owner:&str,k:&str)->Result<()>{Self::may(self.module(owner),k)}
+    /// Nothing stands for the world, which may write everything.
+    fn may(spec:Option<&Behavior>,k:&str)->Result<()>{
+        if spec.is_some_and(|m|!m.write.contains(k)){return Err(format!("missing write capability for {k}"))}
+        Ok(())
+    }
+    /// Set fields of an actor that nobody has set in this tick.
+    fn set(&mut self,id:String,fields:serde_json::Map<String,Value>)->Result<()>{
+        use serde_json::map::Entry;
+        if fields.is_empty(){return Ok(())}
+        match self.out["actors"].as_object_mut().ok_or("actors must be a map")?.entry(id){
+            Entry::Vacant(new)=>{new.insert(Value::Object(fields));}
+            Entry::Occupied(mut old)=>for (field,v) in fields{
+                if old.get().get(&field).is_some(){return Err(format!("conflicting_write {}.{field}",old.key()))}
+                old.get_mut()[field]=v;
+            }
+        }
         Ok(())
     }
     fn reserve(&mut self,id:&str,field:&str)->Result<()>{
         if !self.writes.insert((id.into(),field.into())){return Err(format!("conflicting_write {id}.{field}"))}
         Ok(())
     }
-fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<()>{
-        for(k,val) in v.as_object().ok_or("change expects an object")?{
-            let component=match k.as_str(){
-                "translation"|"rotation"|"scale"|"snap"=>"Transform",
-                "clip"|"seconds"|"animation"=>"Animation",
-                "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
-                "light"=>"Light","emitter"=>"Emitter",
-                "enabled"|"velocity"|"angularVelocity"|"impulse"|"force"|"torque"|"actions"|"navigate"|"mass"|"inertia"|"inertiaOrientation"|"centerOfMass"|"massProperties"=>"Body",
-                _=>return Err(format!("unknown property {k}")),
-            };
+    fn change(&mut self,spec:Option<&Behavior>,id:&str,v:Value,required:Option<&str>)->Result<()>{
+        let Value::Object(fields)=v else{return Err("change expects an object".into())};
+        for(k,val) in fields{
+            let component=component_of(&k).ok_or_else(||format!("unknown property {k}"))?;
             if required.is_some_and(|r|r!=component){return Err(format!("{component}.{k} cannot be set via {required:?}"))}
-            self.allow(owner,component)?;
-            self.reserve(id,k)?;
-            self.out["actors"][id][k]=val.clone();
+            Self::may(spec,component)?;
+            self.set(id.into(),[(k,val)].into_iter().collect())?;
         }
         Ok(())
     }
-    fn component(&mut self,owner:&str,id:&str,op:&str,c:&Value)->Result<()>{
+    fn component(&mut self,spec:Option<&Behavior>,id:&str,op:&str,c:&mut Value)->Result<()>{
+        let value=c["value"].take();
         let k=key(c)?;
-        self.allow(owner,k)?;
+        Self::may(spec,k)?;
         if BUILTINS.contains(&k){
             if op!="write"{return Err("runtime add/remove is limited to declared data components".into())}
             if matches!(k,"Light"|"Emitter"){
                 let name=k.to_ascii_lowercase();
-                if !c["value"].is_object(){return Err(format!("{k} patch must be an object"))}
-                self.reserve(id,&name)?;
-                self.out["actors"][id][&name]=c["value"].clone();
-                return Ok(())
+                if !value.is_object(){return Err(format!("{k} patch must be an object"))}
+                return self.set(id.into(),[(name,value)].into_iter().collect())
             }
-            return self.change(owner,id,&c["value"],Some(k))
+            return self.change(spec,id,value,Some(k))
         }
         self.reserve(id,&format!("data:{k}"))?;
         let schema=self.plan.config.components.get(k).ok_or_else(||format!("unknown component {k}"))?;
@@ -135,10 +186,11 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         if op=="remove"{data.remove(k);}else{
             let v=if op=="write"&&schema.kind=="object"{
                 let mut merged=data[k].clone();
-                for(field,v)in c["value"].as_object().ok_or("object patch required")?{merged[field]=v.clone();}
+                let Value::Object(patch)=value else{return Err("object patch required".into())};
+                for(field,v)in patch{merged[field]=v;}
                 merged
-            }else{c["value"].clone()};
-            data.insert(k.into(),schema.value(&format!("{id}.{k}"),&v)?);
+            }else{value};
+            data.insert(k.into(),schema.take(Path::Field(&Path::Root(id),k),v)?);
         }
         Ok(())
     }
@@ -218,7 +270,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         }
         overrides.insert("snap".into(),json!(true));
         self.game.poses.insert(id.into(),pose);
-        self.change("world",id,&change,None)?;
+        self.change(None,id,change,None)?;
         let mut child_handles=vec![];
         if let Some(subtree)=self.plan.pool_subtrees.get(id).cloned(){
             for cid in subtree{
@@ -250,7 +302,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
                 child_change.entry("visible").or_insert(json!(base_pose.visible));
                 child_change.insert("snap".into(),json!(true));
                 self.game.poses.insert(cid.clone(),base_pose);
-                self.change("world",&cid,&Value::Object(child_change),None)?;
+                self.change(None,&cid,Value::Object(child_change),None)?;
                 child_handles.push(child_handle);
             }
         }
@@ -490,10 +542,16 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
         map[key]=result;
         Ok(())
     }
-    fn command(&mut self,owner:&str,c:&Value)->Result<()>{
+    /// Takes from the command what goes into the output.
+    fn command(&mut self,owner:&str,c:&mut Command)->Result<()>{
         self.commands+=1;
         if self.commands>self.cap(2048){return Err("too many SDK commands".into())}
+        let c=match c{
+            Command::Set{id,fields,..}=>return self.set(std::mem::take(id),std::mem::take(fields)),
+            Command::Other(c)=>c,
+        };
         let op=c["op"].as_str().ok_or("expected intent")?;
+        if matches!(op,"change"|"write"|"add"|"remove"|"destroy"|"enable"){return self.effect(owner,c)}
         match op{
             "spawn"=>self.spawn(owner,c),
             "schedule"|"cancel"=>self.timer(owner,c,op=="cancel"),
@@ -518,40 +576,57 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 self.out["finish"]=c["value"].clone();Ok(())
             },
             _=>{
-                let h=target(c)?;self.store.resolve(&h)?;
-                if self.creators.get(&h.id).is_some_and(|creator|creator!=owner){
-                    return Err(format!("only the creating owner can address provisional {}",h.id))
-                }
-                let id=&h.id;
-                self.controls(owner,id)?;
-                match op{
-                    "change"=>self.change(owner,id,&c["value"],None),
-                    "write"|"add"|"remove"=>self.component(owner,id,op,c),
-                    "destroy"=>{
-                        if let Some(root)=self.plan.pool_root_of.get(id){
-                            return Err(format!("destroy pooled subtree via its root {root}"));
-                        }
-                        self.root_retires+=1;
-                        self.retire.insert(id.clone());
-                        if self.stage.hierarchy.enabled{
-                            for (cid,_) in self.stage.hierarchy.descendants(id,None){
-                                if self.store.members.contains_key(&cid){self.retire.insert(cid);}
-                            }
-                        }
-                        Ok(())
-                    },
-                    "enable"=>{
-                        let k=key(c)?;
-                        self.reserve(id,&format!("binding:{k}"))?;
-                        let b=self.store.members.get_mut(id).unwrap().bindings.get_mut(k).ok_or("no such binding")?;
-                        b.enabled=value(&c["value"])?;Ok(())
-                    }
-                    _=>Err(format!("unknown SDK effect {op}"))
-                }
+                self.target(owner,Ref::from(&target(c)?))?;
+                Err(format!("unknown SDK effect {op}"))
             }
         }
     }
-fn update(&mut self,r:&mut Returned,reload:bool)->Result<()>{
+    /// Whether an owner may change the target of its command.
+    fn target(&self,owner:&str,h:Ref)->Result<()>{
+        self.store.find(h)?;
+        if self.creators.get(h.id).is_some_and(|creator|creator!=owner){
+            return Err(format!("only the creating owner can address provisional {}",h.id))
+        }
+        self.controls(owner,h.id)
+    }
+    /// A command that changes one actor.
+    fn effect(&mut self,owner:&str,c:&mut Value)->Result<()>{
+        let spec=self.module(owner);
+        let written=c["target"].take();
+        let owned;
+        let h=if let Some(h)=Ref::of(&written){h}else{
+            owned=serde_json::from_value(written.clone()).map_err(|_|"expected a typed entity reference")?;
+            Ref::from(&owned)
+        };
+        self.target(owner,h)?;
+        let id=h.id;
+        match c["op"].as_str().unwrap_or(""){
+            "change"=>self.change(spec,id,c["value"].take(),None),
+            "destroy"=>{
+                if let Some(root)=self.plan.pool_root_of.get(id){
+                    return Err(format!("destroy pooled subtree via its root {root}"));
+                }
+                self.root_retires+=1;
+                self.retire.insert(id.into());
+                if self.stage.hierarchy.enabled{
+                    for (cid,_) in self.stage.hierarchy.descendants(id,None){
+                        if self.store.members.contains_key(&cid){self.retire.insert(cid);}
+                    }
+                }
+                Ok(())
+            },
+            "enable"=>{
+                let k=key(c)?;
+                self.reserve(id,&format!("binding:{k}"))?;
+                let b=self.store.members.get_mut(id).unwrap().bindings.get_mut(k).ok_or("no such binding")?;
+                b.enabled=value(&c["value"])?;Ok(())
+            }
+            "add"=>self.component(spec,id,"add",c),
+            "remove"=>self.component(spec,id,"remove",c),
+            _=>self.component(spec,id,"write",c),
+        }
+    }
+    fn update(&mut self,r:&mut Returned,reload:bool)->Result<()>{
         if r.streams.len()>32||!r.streams.keys().all(|k|valid_id(k)){return Err("invalid stream name or count".into())}
         if r.owner=="world"{
             if !r.state.is_object(){return Err("world state must be an object".into())}
@@ -560,15 +635,10 @@ fn update(&mut self,r:&mut Returned,reload:bool)->Result<()>{
             self.store.streams=std::mem::take(&mut r.streams);
             self.store.version=self.plan.config.version;
         }else{
-            let unconstrained=self.unconstrained();
-            let scale=self.stage.budgets.simulation.vm_scale() as usize;
             let inst=self.store.instance_mut(&r.owner).ok_or("binding vanished")?;
             let spec=&self.plan.config.behaviors[&inst.module];
-            inst.state=spec.state.value(&format!("{}.state",r.owner),&r.state)?;
-            if !unconstrained{
-                let kib=16usize.saturating_mul(scale);
-                if inst.state.to_string().len()>kib.saturating_mul(1024){return Err(format!("binding state exceeds {kib} KiB"))}
-            }
+            check_state(self.plan,self.stage,&inst.module,r)?;
+            inst.state=r.state.take();
             inst.streams=std::mem::take(&mut r.streams);inst.version=spec.version;
             if !reload{inst.started=true;inst.active=inst.enabled;}
         }
@@ -589,15 +659,18 @@ fn update(&mut self,r:&mut Returned,reload:bool)->Result<()>{
                 return Err(err)
             }
         }
-        for row in rows{
+        lap("commit: states");
+        for mut row in rows{
             if reload&&!row.commands.is_empty(){return Err(format!("{}: reload migration must be pure",row.owner))}
-            for (i,cmd) in row.commands.iter().enumerate(){
+            for (i,cmd) in row.commands.iter_mut().enumerate(){
+                let kept=match cmd{Command::Other(c) if profile.capture=>c.clone(),_=>Value::Null};
                 if let Err(err)=self.command(&row.owner,cmd){
-                    self.rejected(profile,&row.owner,Some((i,cmd)));
-                    return Err(format!("{} command {i} {}: {err}",row.owner,cmd["op"]))
+                    self.rejected(profile,&row.owner,Some((i,&kept)));
+                    return Err(format!("{} command {i} {}: {err}",row.owner,cmd.op()))
                 }
             }
         }
+        lap("commit: commands");
         for id in std::mem::take(&mut self.retire){
             let member=self.store.members.remove(&id).ok_or("retired before destroy")?;
             let prefix=format!("{id}/");

@@ -74,13 +74,29 @@ pub struct Binding{
 #[serde(deny_unknown_fields)]
 pub struct Handle{pub world:String,pub id:String,pub generation:u32}
 
+/// A handle that stays where a script wrote it.
+#[derive(Clone,Copy)]
+struct Ref<'a>{world:&'a str,id:&'a str,generation:u32}
+impl<'a> From<&'a Handle> for Ref<'a>{
+    fn from(h:&'a Handle)->Self{Self{world:&h.world,id:&h.id,generation:h.generation}}
+}
+impl<'a> Ref<'a>{
+    /// Reads the same values as a [`Handle`].
+    fn of(v:&'a Value)->Option<Self>{
+        let fields=v.as_object().filter(|fields|fields.len()==3)?;
+        Some(Self{world:fields.get("world")?.as_str()?,id:fields.get("id")?.as_str()?,generation:fields.get("generation")?.as_u64()?.try_into().ok()?})
+    }
+}
+
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Instance{
     pub module:String,pub version:u32,pub state:Value,pub enabled:bool,
     pub streams:Map<String,u32>,pub started:bool,pub active:bool,pub reload:Option<u32>,
 }
-crate::refill!(Member);
+crate::refill!(Member{handle,components,bindings});
+crate::refill!(Handle{world,id,generation});
+crate::refill!(Instance{module,version,state,enabled,streams,started,active,reload});
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Member{
@@ -435,8 +451,10 @@ impl Plan{
     }
 }
 impl Storage{
-    pub fn resolve(&self,h:&Handle)->Result<&Member>{
-        self.members.get(&h.id).filter(|a|a.handle==*h).ok_or_else(||format!("stale_reference {}#{} in {}",h.id,h.generation,h.world))
+    pub fn resolve(&self,h:&Handle)->Result<&Member>{self.find(h.into())}
+    fn find(&self,h:Ref)->Result<&Member>{
+        self.members.get(h.id).filter(|a|a.handle.generation==h.generation&&a.handle.world==h.world&&a.handle.id==h.id)
+            .ok_or_else(||format!("stale_reference {}#{} in {}",h.id,h.generation,h.world))
     }
     /// Whether every member is an actor of this scene, with its own scripts. A state from a file
     /// has to pass, because a step looks them up without asking.

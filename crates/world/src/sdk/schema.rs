@@ -31,6 +31,18 @@ pub struct Schema {
     #[serde(skip_serializing_if="std::ops::Not::not")]
     pub nullable:bool,
 }
+/// Where a value stands. Only an error writes it out.
+#[derive(Clone,Copy)]
+pub(super) enum Path<'a>{Root(&'a str),Field(&'a Path<'a>,&'a str),Item(&'a Path<'a>,usize)}
+impl std::fmt::Display for Path<'_>{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self{
+            Self::Root(name)=>f.write_str(name),
+            Self::Field(of,name)=>write!(f,"{of}.{name}"),
+            Self::Item(of,i)=>write!(f,"{of}[{i}]"),
+        }
+    }
+}
 impl Schema{
     pub fn definition(&self,path:&str,depth:usize)->Result<()>{
         if depth>12||self.properties.len()>4096||self.choices.len()>4096{return Err(format!("{path}: schema budget exceeded"))}
@@ -56,7 +68,8 @@ impl Schema{
         if let Some(v)=&self.default{self.check(path,&mut v.clone())?;}
         Ok(())
     }
-    pub fn check(&self,path:&str,v:&mut Value)->Result<()>{
+    pub fn check(&self,path:&str,v:&mut Value)->Result<()>{self.check_at(Path::Root(path),v)}
+    fn check_at(&self,path:Path,v:&mut Value)->Result<()>{
         if v.is_null()&&self.nullable{return Ok(())}
         if !self.choices.is_empty()&&!self.choices.contains(v){return Err(format!("{path}: value is not in the declared enum"))}
         let valid=match self.kind.as_str(){
@@ -76,20 +89,21 @@ impl Schema{
                 let Some(a)=v.as_array_mut() else{return Err(format!("{path}: expected array"))};
                 if a.len()>self.max_items.unwrap_or(1024){return Err(format!("{path}: too many items"))}
                 let s=self.items.as_deref().ok_or("array needs item schema")?;
-                for(i,x) in a.iter_mut().enumerate(){s.check(&format!("{path}[{i}]"),x)?}
+                for(i,x) in a.iter_mut().enumerate(){s.check_at(Path::Item(&path,i),x)?}
                 true
             },
             "object"=>{
                 let Some(obj)=v.as_object_mut()else{return Err(format!("{path}: expected object"))};
                 for(k,x) in obj.iter_mut(){
                     let s=self.properties.get(k).ok_or_else(||format!("{path}.{k}: undeclared property"))?;
-                    s.check(&format!("{path}.{k}"),x)?;
+                    s.check_at(Path::Field(&path,k),x)?;
                 }
-                for(k,s)in &self.properties{
+                // All of them are declared, so as many as that are all.
+                if obj.len()<self.properties.len(){for(k,s)in &self.properties{
                     if obj.contains_key(k){continue}
-                    if let Some(mut d)=s.default.clone(){s.check(&format!("{path}.{k}"),&mut d)?;obj.insert(k.clone(),d);}
+                    if let Some(mut d)=s.default.clone(){s.check_at(Path::Field(&path,k),&mut d)?;obj.insert(k.clone(),d);}
                     else if self.required.contains(k){return Err(format!("{path}.{k}: missing required property"))}
-                }
+                }}
                 true
             },
             _=>false
@@ -98,8 +112,12 @@ impl Schema{
         Ok(())
     }
     pub fn value(&self,path:&str,source:&Value)->Result<Value>{
-        let mut v=if source.is_null()&&self.kind=="object"&&!self.nullable{self.default.clone().unwrap_or_else(||json!({}))}else{source.clone()};
-        self.check(path,&mut v)?;
+        self.take(Path::Root(path),source.clone())
+    }
+    /// The same for a value that nobody else needs.
+    pub(super) fn take(&self,path:Path,mut v:Value)->Result<Value>{
+        if v.is_null()&&self.kind=="object"&&!self.nullable{v=self.default.clone().unwrap_or_else(||json!({}))}
+        self.check_at(path,&mut v)?;
         Ok(v)
     }
 }

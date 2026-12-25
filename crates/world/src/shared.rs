@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 mod refill;
 pub use refill::Refill;
+use refill::over;
 
 /// A sorted map that is copied on the first write after a clone. A tick works
 /// on a clone of the whole state, and a world of scenery changes few of its
@@ -69,17 +70,6 @@ impl<V: Refill> DerefMut for Shared<V> {
         }
         Arc::make_mut(&mut self.map)
     }
-}
-/// Copy a map over another one, if that has the same keys.
-fn over<V: Refill>(map: &mut BTreeMap<String, V>, from: &BTreeMap<String, V>) -> bool {
-    map.len() == from.len()
-        && map.iter_mut().zip(from).all(|((key, value), (k, v))| {
-            let same = key == k;
-            if same {
-                value.refill(v);
-            }
-            same
-        })
 }
 impl<V> From<BTreeMap<String, V>> for Shared<V> {
     fn from(map: BTreeMap<String, V>) -> Self {
@@ -217,6 +207,24 @@ mod tests {
                 let mut value = row(a);
                 value.refill(&row(b));
                 assert_eq!(value, row(b));
+            }
+        }
+    }
+    #[test]
+    fn refilled_json_keeps_the_order_of_its_keys() {
+        use serde_json::json;
+        let values = [
+            json!({"a":1,"b":[1,2,{"c":"x"}]}), json!({"b":[1,2,{"c":"longer"}],"a":1}), json!({"a":-0.0,"b":[]}),
+            json!({"a":{"n":1.5}}), json!({}), json!([null,true]), json!([1,2,3,4]), json!("text"), json!(null), json!(7),
+        ];
+        for a in &values {
+            for b in &values {
+                let mut value = a.clone();
+                value.refill(b);
+                assert_eq!(value.to_string(), b.to_string(), "over {a}");
+                let mut map = BTreeMap::from([("k".to_owned(), a.clone())]);
+                map.refill(&BTreeMap::from([("k".to_owned(), b.clone())]));
+                assert_eq!(map["k"].to_string(), b.to_string(), "over {a}");
             }
         }
     }

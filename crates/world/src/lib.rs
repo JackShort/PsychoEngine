@@ -72,6 +72,20 @@ pub(crate) fn json_byte_len(v:&serde_json::Value)->usize{
     let _=serde_json::to_writer(&mut c,v);
     c.0
 }
+/// Whether a value takes more bytes as JSON than `limit`. It is only written out if it might.
+pub(crate) fn json_longer(v:&serde_json::Value,limit:usize)->bool{
+    use serde_json::Value;
+    fn most(v:&Value)->usize{
+        match v{
+            Value::Null|Value::Bool(_)=>5,
+            Value::Number(_)=>32,
+            Value::String(s)=>s.len()*6+2,
+            Value::Array(list)=>2+list.iter().map(|v|most(v)+1).sum::<usize>(),
+            Value::Object(map)=>2+map.iter().map(|(k,v)|k.len()*6+4+most(v)).sum::<usize>(),
+        }
+    }
+    most(v)>limit&&json_byte_len(v)>limit
+}
 pub fn fingerprint<T: serde::Serialize>(v:&T)->String {
     let bytes=serde_json::to_vec(v).expect("serializable state");
     digest(&bytes)

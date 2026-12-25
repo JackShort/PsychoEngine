@@ -125,7 +125,7 @@ pub struct Presentation{
 }
 crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
-crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces);
+crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces,MaterialOverride);
 impl Default for Presentation{
  fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
 }

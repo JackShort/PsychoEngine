@@ -14,9 +14,9 @@ pub(crate) const SDK_CALL_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) 
 
 /// Measures the steps of a dispatch in tests, see `measure_tests.rs`.
 #[cfg(test)]
-use super::tests::measure_tests::lap;
+pub(super) use super::tests::measure_tests::lap;
 #[cfg(not(test))]
-fn lap(_:&'static str){}
+pub(super) fn lap(_:&'static str){}
 
 /// A single read barrier shared by the world and every scheduled behavior.
 struct Turn<'a>{
@@ -36,7 +36,23 @@ pub(super) struct Reply{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Returned{
-    pub owner:String,pub state:Value,pub commands:Vec<Value>,pub streams:Map<String,u32>,
+    pub owner:String,pub state:Value,pub commands:Vec<Command>,pub streams:Map<String,u32>,
+    /// The state has passed its schema.
+    #[serde(skip)]pub checked:bool,
+}
+/// What a script asks for.
+#[derive(Deserialize)]
+#[serde(from="Value")]
+pub(super) enum Command{
+    /// New values for fields of an actor, checked by [`commit::prepare`].
+    Set{write:bool,id:String,fields:serde_json::Map<String,Value>},
+    Other(Value),
+}
+impl From<Value> for Command{fn from(v:Value)->Self{Self::Other(v)}}
+impl Command{
+    /// Its name as JSON.
+    pub fn op(&self)->Value{match self{Self::Set{write,..}=>json!(if *write{"write"}else{"change"}),Self::Other(c)=>c["op"].clone()}}
+    fn spawn(&self)->Option<&Value>{match self{Self::Other(c) if c["op"]=="spawn"=>Some(c),_=>None}}
 }
 type Answer=(Result<Value>,scene::Meter,world_view::ReadReport);
 /// What a call hands to the VM.
@@ -91,7 +107,7 @@ impl Reply{
         let rows=value.get_mut("results").and_then(Value::as_array_mut).into_iter().flatten().map(|row|{
             let state=row.get_mut("state").map(Value::take);
             let commands=row.get_mut("commands").and_then(Value::as_array_mut);
-            (state,commands.into_iter().flatten().map(Value::take).collect::<Vec<_>>())
+            (state,commands.into_iter().flatten().map(|c|Command::Other(c.take())).collect::<Vec<_>>())
         }).collect::<Vec<_>>();
         let mut reply:Self=serde_json::from_value(value)?;
         if let Some(v)=output{reply.output=v}
@@ -375,9 +391,11 @@ impl<'a> Turn<'a>{
             let label=if owners.len()>1{"first owner"}else{"owner"};
             format!("module {module}, script {script}, {mode}, {label} {} ({} rows, budget {budget}): {e}",owners[0],owners.len())
         })?;
-        let output=Reply::read(value).map_err(|e|format!("{module} result: {e}"))?;
+        let mut output=Reply::read(value).map_err(|e|format!("{module} result: {e}"))?;
         lap("read reply");
         self.fits(module,owners,&output)?;
+        // The tools show a refused command as the script made it.
+        if !temp.profile.capture{for row in &mut output.results{commit::prepare(store,self.plan,self.stage,module,row)}}
         self.reserve(&output)?;
         Ok(output)
     }
@@ -386,7 +404,7 @@ impl<'a> Turn<'a>{
     /// The live store and actor view change only in the commit phase.
     fn reserve(&mut self,output:&Reply)->Result<()>{
         for row in &output.results {
-            for cmd in row.commands.iter().filter(|v|v["op"]=="spawn") {
+            for cmd in row.commands.iter().filter_map(Command::spawn) {
                 let pool=cmd["pool"].as_str().ok_or("expected a pool")?;
                 let h:Handle=serde_json::from_value(cmd["target"].clone()).map_err(|_|"invalid spawn reference")?;
                 let available=self.free.get_mut(pool).ok_or_else(||format!("pool_exhausted {pool}"))?;
@@ -416,8 +434,12 @@ impl<'a> Turn<'a>{
         if !turn.early&&answer.as_ref().is_ok_and(|a|a.0.0.is_err()){failed.fetch_min(at,Relaxed);}
         let ((result,meter,reads),timings)=answer.ok()?;
         let costs=clock.map(|_|costs(start-before,time()-start,crate::json_byte_len(&view)+reads.read_bytes,budget,timings,meter));
-        let reply=Reply::read(result.ok()?).ok()?;
+        let mut reply=Reply::read(result.ok()?).ok()?;
         self.fits(module,owners,&reply).ok()?;
+        for row in &mut reply.results{
+            commit::check_state(self.plan,self.stage,module,row).ok()?;
+            commit::prepare(store,self.plan,self.stage,module,row);
+        }
         Some(Ahead{reply,bytes:reads.read_bytes,queries:scene::used().ok()?.0[0]-queries,mesh:turn.mesh.get(),seen,costs})
     }
     fn fits(&self,module:&str,owners:&[String],output:&Reply)->Result<()>{
@@ -467,7 +489,7 @@ impl<'a> Turn<'a>{
         // A script that has no room for another command can use up a free actor without a trace.
         if !self.plan.config.behaviors[module].spawn.is_empty()&&reply.results.iter().any(|row|row.commands.len()>=256){return false}
         let mut used=Map::<&str,usize>::new();
-        reply.results.iter().flat_map(|row|&row.commands).filter(|v|v["op"]=="spawn").all(|cmd|{
+        reply.results.iter().flat_map(|row|&row.commands).filter_map(Command::spawn).all(|cmd|{
             let Some(pool)=cmd["pool"].as_str()else{return false};
             let n=used.entry(pool).or_default();
             *n+=1;
@@ -534,7 +556,7 @@ pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,see
     if !destroyed.is_empty(){
         let (_,finalizers)=pass.invoke(&store,"destroy",&destroyed,rules,temp)?;
         for mut row in finalizers{
-            if row.commands.iter().any(|c|!matches!(c["op"].as_str(),Some("sound"|"event"|"send"|"emit"|"sendUp"|"sendDown"))){return Err("retirement accepts only final events, messages or cues".into())}
+            if row.commands.iter().any(|c|!matches!(c.op().as_str(),Some("sound"|"event"|"send"|"emit"|"sendUp"|"sendDown"))){return Err("retirement accepts only final events, messages or cues".into())}
             let Some(origin)=rows.iter_mut().find(|r|r.owner==row.owner)else{rows.push(row);continue};
             origin.commands.append(&mut row.commands);
         }

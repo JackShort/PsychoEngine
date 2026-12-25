@@ -463,7 +463,11 @@ mod tests{
    serde_json::json!("plain\n\"quoted\"\\slash\u{0007}π🚀"),
    serde_json::json!({"z":[1,2,3],"a":{"nested":[true,false,null,"ok"]}}),
   ];
-  for v in &samples{assert_eq!(crate::json_byte_len(v),v.to_string().len())}
+  for v in &samples{
+   let n=v.to_string().len();
+   assert_eq!(crate::json_byte_len(v),n);
+   assert!(!crate::json_longer(v,n)&&crate::json_longer(v,n-1));
+  }
  }
  #[test] fn what_a_script_may_return_can_go_back_in_and_into_a_save(){
   for sdk in [false,true]{
