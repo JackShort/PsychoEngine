@@ -153,6 +153,13 @@ impl VfxParticlePipelines {
 }
 
 impl ParticlePipelinesHandle for VfxParticlePipelines {
+    fn prepare(&self, device: &Device, look: ParticleLook) {
+        self.dust_pair(device, look);
+        if look.sheets {
+            self.order(device);
+        }
+    }
+
     fn scene_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline {
         &self.dust_pair(device, look).scene
     }
@@ -889,6 +896,7 @@ mod tests {
         let pipelines = host.create_pipelines(&device);
         let rig = Rig::new(&device, &queue);
         for (name, look) in looks() {
+            pipelines.prepare(&device, look);
             let sheet = look.sheets.then(|| world::particles::Sheet {
                 surface: "film".into(),
                 ..Default::default()

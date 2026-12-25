@@ -78,7 +78,6 @@ pub(crate) struct Pipelines {
     formats: &'static [TextureFormat],
 }
 struct Gpu {
-    plain: Pipelines,
     uniform: Buffer,
     layout: w::BindGroupLayout,
     terrain: Option<(Buffer, Buffer, u32)>,
@@ -471,7 +470,7 @@ impl Pipelines {
 }
 
 impl Field {
-    fn create(d: &Device, formats: &'static [TextureFormat]) -> Gpu {
+    fn create(d: &Device) -> Gpu {
         let uniform = d.create_buffer(&w::BufferDescriptor {
             label: Some("far field"),
             size: std::mem::size_of::<Uniform>() as u64,
@@ -486,7 +485,6 @@ impl Field {
             )
         });
         Gpu {
-            plain: Pipelines::new(d, formats, false),
             uniform,
             layout: layout(d),
             terrain: None,
@@ -701,8 +699,9 @@ impl Field {
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera. `frame` holds
     /// the frame and its light, and `lit` also draws the light of its lamps.
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, frame: &w::BindGroup, lit: Option<&Pipelines>) {
-        let Some(g) = &self.gpu else { return };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, frame: &w::BindGroup, plain: Option<&Pipelines>, lit: Option<&Pipelines>) {
+        let (Some(g), Some(plain)) = (&self.gpu, plain) else { return };
         if self.reach == 0. {
             return;
         }
@@ -760,7 +759,7 @@ impl Field {
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
-        let p = lit.filter(|_| f.counts[2] > 0).unwrap_or(&g.plain);
+        let p = lit.filter(|_| f.counts[2] > 0).unwrap_or(plain);
         pass.set_bind_group(0, frame, &[]);
         let layers = [(&p.near, &p.proxy, &p.stand), (&p.horizon, &p.proxy_horizon, &p.stand_horizon)];
         let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
@@ -826,11 +825,13 @@ impl Renderer {
         let release_dist = world.stream.release(size) as f32;
         let far_dist = (far.cells * size) as f32;
         let formats = self.program.signals.formats();
-        match &mut self.cells.gpu {
-            None => self.cells.gpu = Some(Field::create(&self.device, formats)),
-            // A later level brought another attachment.
-            Some(g) if !g.plain.fit(formats) => g.plain = Pipelines::new(&self.device, formats, false),
-            _ => {}
+        // The game opened with them, unless a later level brought another
+        // attachment or an edit made this a streamed world.
+        if !self.program.ground.as_ref().is_some_and(|p| p.fit(formats)) {
+            self.program.ground = Some(Pipelines::new(&self.device, formats, false));
+        }
+        if self.cells.gpu.is_none() {
+            self.cells.gpu = Some(Field::create(&self.device));
         }
         self.cells.lamps |= self.frame.counts[2] > 0;
         let f = &self.frame;

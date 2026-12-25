@@ -46,6 +46,19 @@ pub struct ParticleLook {
     pub detail: bool,
 }
 
+impl ParticleLook {
+    /// What the emitters of a world will ask, before anything of it is loaded. `detail` is for
+    /// programs that know the 1K and 2K maps.
+    pub(crate) fn of(project: &world::Project, detail: bool) -> Self {
+        let any = |f: fn(&world::particles::Config) -> bool| {
+            let emitters = project.scene.entities.iter().filter_map(|e| e.components.emitter.as_ref());
+            emitters.filter_map(|e| e.simulation.as_ref()).any(f)
+        };
+        let sheets = any(|c| c.sheet.is_some());
+        Self { lamps: any(|c| c.scene_light), sheets, detail: detail && sheets }
+    }
+}
+
 /// Borrowed core GPU resources needed to construct particle render bind groups.
 pub struct DustBindCtx<'a> {
     pub uniform: &'a Buffer,
@@ -90,6 +103,9 @@ impl ParticleHeld {
 
 /// Compiled particle compute & render pipelines owned by `pe-vfx`.
 pub trait ParticlePipelinesHandle: w::WasmNotSendSync {
+    /// Create all that a scene of this look draws with. A game opens with those of its first
+    /// scene, and a later one creates its own when it is first drawn.
+    fn prepare(&self, device: &Device, look: ParticleLook);
     fn scene_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline;
     fn layer_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline;
     fn as_any(&self) -> &dyn Any;
@@ -222,10 +238,13 @@ pub(crate) struct ParticlePrograms {
 }
 
 impl ParticlePrograms {
-    pub(crate) fn new(d: &Device) -> Self {
-        Self {
-            inner: particle_host().map(|h| h.create_pipelines(d)),
+    /// The pipelines of every scene, and those for the scene that the game opens with.
+    pub(crate) fn new(d: &Device, look: ParticleLook) -> Self {
+        let inner = particle_host().map(|h| h.create_pipelines(d));
+        if let Some(inner) = &inner {
+            inner.prepare(d, look);
         }
+        Self { inner }
     }
     pub(crate) fn as_handle(&self) -> Option<&dyn ParticlePipelinesHandle> {
         self.inner.as_deref()

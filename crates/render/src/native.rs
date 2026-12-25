@@ -1128,7 +1128,8 @@ mod headless_tests {
                 renderer.cell_data(&pack.to_string()).expect("cell_data");
             }
         }
-        assert!(renderer.program.lit_ground.is_some(), "a world that opens with lamps has them from the first frame");
+        assert!(renderer.program.ground.is_some(), "a streamed world has its ground from the first frame");
+        assert!(renderer.program.lit_ground.is_some(), "and one that opens with lamps their light on it");
         // A lamp that comes later: a picture that nobody follows up waits.
         renderer.program.lit_ground = None;
         look(&mut renderer);
