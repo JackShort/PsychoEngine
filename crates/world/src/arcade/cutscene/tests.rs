@@ -407,6 +407,49 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         assert!(e.contains(why),"{e}");
     }
 }
+#[test]fn a_turn_never_loses_its_length(){
+    let mut p=project(&script("if(f.tick===1)out.sequence={play:'turn',skip:true}"));
+    let turn=|keys:&[[f64;4]],mode:&str,add:Value|{
+        let keys:Vec<_>=keys.iter().enumerate().map(|(i,v)|json!({"frame":i*20,"value":v})).collect();
+        json!({"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,40],"camera":"high",
+            "actors":{"mover":{"tracks":{"rotation":{"interpolation":mode,"keys":keys,"additive":add}}}}}]})
+    };
+    let q=[0.5,-0.5,0.5,0.5];
+    let not=q.map(|v:f64|-v);
+    // The same turn with opposite signs, half a turn either way, and signs that nearly cancel.
+    let rows=[vec![q,not,q],vec![[0.,0.,0.,1.],[0.,1.,0.,0.],[0.,-1.,0.,0.]],vec![[0.,0.,0.,1.],[0.,0.,1e-9,-1.],[0.,1.,0.,1e-9]]];
+    let back=json!([{"weight":0.5,"keys":[{"frame":0,"value":[0,0,0,1]},{"frame":40,"value":[0,0,0,-1]}]},
+        {"weight":1,"keys":[{"frame":0,"value":[0,1,0,0]},{"frame":40,"value":[0,-1,0,0]}]}]);
+    for keys in &rows{for mode in ["hold","linear","cubic"]{for add in [json!([]),back.clone()]{
+        p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(keys,mode,add));
+        p.validate().unwrap();
+        let program=&crate::cutscene::programs(&p)["turn"];
+        for i in 0..=400{
+            let mut w=crate::cutscene::Writes::default();
+            program.write(0,f64::from(i)*0.1,&p.game.play.as_ref().unwrap().params,[0.;3],&mut w);
+            let r=glam::Quat::from_array(w.actors["mover"].rotation.unwrap());
+            assert!((r.length()-1.).abs()<1e-5,"{mode} at {i}: {r:?}");
+        }
+        let mut r=start(&p);
+        for _ in 0..50{
+            r.step().unwrap();
+            for t in [0.,0.3,0.5,1.]{
+                let shown=play(&r).poses["mover"].sample(&play(&r).previous["mover"],t);
+                assert!((glam::Quat::from_array(shown.rotation).length()-1.).abs()<1e-3,"{mode} tick {}",r.state.tick);
+            }
+        }
+    }}}
+    // Two signs of one turn show that turn all the way.
+    p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(&rows[0],"linear",json!([])));
+    let mut w=crate::cutscene::Writes::default();
+    crate::cutscene::programs(&p)["turn"].write(0,10.,&p.game.play.as_ref().unwrap().params,[0.;3],&mut w);
+    assert!(glam::Quat::from_array(w.actors["mover"].rotation.unwrap()).dot(glam::Quat::from_array(q.map(|v|v as f32))).abs()>0.99999);
+    for bad in [[0.;4],[0.,0.,0.,0.5]]{
+        p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(&[q,bad,q],"linear",json!([])));
+        let e=p.validate().unwrap_err();
+        assert!(e.contains("unit quaternion"),"{e}");
+    }
+}
 #[test]fn a_cut_carries_nothing_over(){
     let mut p=project(&script("if(f.tick===1)out.sequence={play:'two'}"));
     p.game.play.as_mut().unwrap().sequences.insert("two".into(),json!({"version":1,"fps":[60,1],"shots":[
