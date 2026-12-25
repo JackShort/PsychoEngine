@@ -248,7 +248,7 @@ impl SkinnedGpu{
     fn bind(&self,d:&Device,joints:&Buffer,[nodes,choices,floors]:[&Buffer;3])->Poses{
         let of=|p|group(d,p,&[buf(4,choices),buf(5,joints),buf(10,nodes),buf(11,&self.rest_nodes),buf(12,&self.bone_ranges),buf(13,&self.node_bones),buf(14,&self.skin_meta)]);
         Poses{roots:of(&self.pose_nodes),walked:of(&self.pose_walked),
-            floors:group(d,&self.pose_floors,&[buf(5,joints),buf(10,nodes),buf(12,&self.bone_ranges),buf(13,&self.node_bones),buf(14,&self.skin_meta),buf(15,floors)])}
+            floors:group(d,&self.pose_floors,&[buf(10,nodes),buf(11,&self.rest_nodes),buf(14,&self.skin_meta),buf(15,floors)])}
     }
     /// Move the roots of `rows` placements with their joints, and the box of
     /// each.
@@ -258,7 +258,7 @@ impl SkinnedGpu{
         pass.dispatch_workgroups(x,y,1);
         pass.set_pipeline(&self.pose_floors);
         pass.set_bind_group(0,&poses.floors,&[]);
-        pass.dispatch_workgroups((rows as u32).div_ceil(64),1,1);
+        pass.dispatch_workgroups(rows as u32,1,1);
     }
     /// Move the other nodes that the walk goes through.
     fn pose_walked(&self,pass:&mut w::ComputePass<'_>,poses:&Poses,walk:&Buffer){

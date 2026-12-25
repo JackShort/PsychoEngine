@@ -523,30 +523,40 @@ fn pose_node(i: u32) {
     }
 }
 
-// Updates each skinned placement's floor bounds from its posed root nodes.
+// Updates each skinned placement's floor bounds from its posed root nodes. A
+// placement can have hundreds of those, so a workgroup shares them out: one
+// thread that goes through all of them keeps the whole card waiting.
+var<workgroup> root_low: array<vec4f, 64>;
+var<workgroup> root_high: array<vec3f, 64>;
 @compute @workgroup_size(64)
-fn pose_skinned_floors(@builtin(global_invocation_id) id: vec3u) {
-    let e = id.x;
-    if e >= arrayLength(&cluster_skin_meta) { return; }
-    let info = cluster_skin_meta[e];
-    if info.x == 0u || info.z == 0u { return; }
+fn pose_skinned_floors(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let info = cluster_skin_meta[min(wg.x, arrayLength(&cluster_skin_meta) - 1u)];
+    let roots = select(info.z, 0u, info.x == 0u || wg.x >= arrayLength(&cluster_skin_meta));
     var lo = vec3f(1e30);
     var hi = vec3f(-1e30);
-    // The roots have every joint of what lies below them.
+    // The roots have every joint of what lies below them. Their errors tell how
+    // far those stretch it. A root without any error has nothing below it.
     var stretch = 0.;
-    for (var r = 0u; r < info.z; r++) {
+    for (var r = lane; r < roots; r += 64u) {
         let node = cluster_nodes[info.y + r];
         lo = min(lo, node.lower.xyz);
         hi = max(hi, node.upper.xyz);
-        for (var k = 0u; k < cluster_bone_ranges[info.y + r].y; k++) {
-            let bone = cluster_node_bones[cluster_bone_ranges[info.y + r].x + k];
-            stretch = max(stretch, matrix_stretch(model_joints[info.x - 1u + bitcast<u32>(bone.min_joint.w)].current));
-        }
+        let error = cluster_rest_nodes[info.y + r].lower.w;
+        if error > 0. { stretch = max(stretch, node.lower.w / error); }
+    }
+    root_low[lane] = vec4f(lo, stretch);
+    root_high[lane] = hi;
+    workgroupBarrier();
+    if lane != 0u { return; }
+    for (var k = 1u; k < 64u; k++) {
+        lo = min(lo, root_low[k].xyz);
+        hi = max(hi, root_high[k]);
+        stretch = max(stretch, root_low[k].w);
     }
     if lo.x <= hi.x {
-        var fl = cluster_floors[e];
-        fl.lower = vec4f(lo, max(stretch, 1e-6));
+        var fl = cluster_floors[wg.x];
+        fl.lower = vec4f(lo, max(stretch * 1.0001, 1e-6));
         fl.upper = vec4f(hi, fl.upper.w);
-        cluster_floors[e] = fl;
+        cluster_floors[wg.x] = fl;
     }
 }

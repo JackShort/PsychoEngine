@@ -845,22 +845,26 @@ fn unpack_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index
     else{compacted[task.y+at]=source[task.x+at];}
   }
 }
-@compute @workgroup_size(64)
-fn copy_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  let start=id.x*COPIED;
-  // The last placement whose range starts no later than the stretch.
+// The last placement whose range starts no later than an index of the output.
+// Most have none and start where the next one does. One thread that went through
+// them in turn would keep the whole card waiting.
+fn owner(at:u32)->u32{
   var e=0u;
   var above=arrayLength(&grants);
   while(above-e>1u){
     let mid=(e+above)/2u;
-    if grants[mid].first<=start{e=mid;}else{above=mid;}
+    if grants[mid].first<=at{e=mid;}else{above=mid;}
   }
-  var g=grants[e];
+  return e;
+}
+@compute @workgroup_size(64)
+fn copy_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let start=id.x*COPIED;
+  var g=grants[owner(start+lane)];
   var end=g.first+room_of(g);
   for(var k=start+lane;k<min(start+COPIED,arrayLength(&compacted));k+=64u){
-    while(k>=end&&e+1u<arrayLength(&grants)){
-      e++;
-      g=grants[e];
+    if k>=end{
+      g=grants[owner(k)];
       end=g.first+room_of(g);
     }
     if k>=end{break;}
