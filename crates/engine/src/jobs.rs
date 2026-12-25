@@ -360,9 +360,32 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
     if changed>0{store::event(&tx,"job.failed",&s.actor,&json!({"job":id,"error":reason}))?;}
     tx.commit()?;Ok(())
 }
+/// Folders of workers that were cut off, by a restart of the computer or a full disk for example.
+/// Such a job starts anew under another lease, so nobody comes back for what they hold. The export
+/// of a large level leaves gigabytes.
+fn abandoned(db:&Db)->Result<Vec<PathBuf>>{
+    let folder=project::local(&db.root,".engine/work")?;
+    let mut leases=db.sql.prepare("select lease from jobs where state='running' and updated>=? and lease is not null")?;
+    let alive=leases.query_map([now()-LEASE],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let Ok(all)=fs::read_dir(folder) else{return Ok(vec![])};
+    Ok(all.flatten().filter(|f|f.file_type().is_ok_and(|t|t.is_dir()))
+        .filter(|f|f.file_name().to_str().is_some_and(|n|n.starts_with("lease_")&&!alive.contains(n)))
+        .map(|f|f.path()).collect())
+}
+/// Every worker clears what others left. One that wakes with the computer renews its lease within
+/// two seconds, so a folder goes only if it is still nobody's after `pause`.
+fn sweep(db:&Db,pause:Duration)->Result<()>{
+    let first=abandoned(db)?;
+    if first.is_empty(){return Ok(())}
+    thread::sleep(pause);
+    for path in abandoned(db)?.iter().filter(|p|first.contains(p)){let _=fs::remove_dir_all(path);}
+    Ok(())
+}
 pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     let db=Db::open(root,actor)?;
     crate::shelf::keep_tiles(&db.root);
+    let (place,who)=(root.to_path_buf(),actor.to_string());
+    let sweeper=thread::spawn(move||{let _=Db::open(&place,&who).and_then(|db|sweep(&db,Duration::from_secs(5)));});
     let s=db.session(actor,sid)?;
     s.require("execute")?;
     let (stop,watch)=mpsc::channel();
@@ -384,6 +407,7 @@ pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     let temp=stage(&db,lease)?;
     if temp.is_dir(){let _=fs::remove_dir_all(temp);}
     let _=fs::remove_file(log(&db,id)?);
+    let _=sweeper.join();
     Ok(())
 }
 /// Where the next worker of a job writes what goes wrong. Without the file the job runs all the same.
@@ -796,6 +820,42 @@ mod tests {
         launch(&db, &s, "job_b")?;
         let lease: Option<String> = db.sql.query_row("select lease from jobs where id='job_b'", [], |r| r.get(0))?;
         assert_ne!(lease.as_deref(), Some("lease_a"));
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_worker_that_was_cut_off_left_is_cleared() -> Result<()> {
+        let dir = TempDir::new("jobs_sweep")?;
+        let db = Db::open(&dir.0, "ada")?;
+        let s = open_session(&db)?;
+        let work = dir.0.join(".engine/work");
+        let job = |id: &str, state: &str, updated: i64, lease: &str| -> Result<()> {
+            db.sql.execute(
+                "insert into jobs(id,session,revision,operation,args,state,created,updated,lease) values(?,?,?,'build.create','{}',?,0,?,?)",
+                params![id, s.id, s.head, state, updated, lease],
+            )?;
+            fs::create_dir_all(work.join(lease).join("app"))?;
+            Ok(fs::write(work.join(lease).join("app/models.mesh"), "half")?)
+        };
+        job("job_cut", "running", 0, "lease_cut")?;
+        job("job_done", "succeeded", now(), "lease_done")?;
+        job("job_busy", "running", now(), "lease_busy")?;
+        job("job_wakes", "running", 0, "lease_wakes")?;
+        // Another worker may have a folder of its own kind here, and a job keeps its log.
+        fs::create_dir_all(work.join("probe_1"))?;
+        fs::write(work.join("job_cut.log"), "")?;
+        let file = project::for_library(project::local(&dir.0, ".engine/journal.sqlite")?);
+        let pulse = thread::spawn(move || -> Result<()> {
+            thread::sleep(Duration::from_millis(200));
+            rusqlite::Connection::open(file)?.execute("update jobs set updated=? where id='job_wakes'", [now()])?;
+            Ok(())
+        });
+        sweep(&db, Duration::from_secs(2))?;
+        pulse.join().unwrap()?;
+        let mut left: Vec<_> = fs::read_dir(&work)?.flatten().map(|f| f.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["job_cut.log", "lease_busy", "lease_wakes", "probe_1"]);
+        sweep(&db, Duration::from_secs(3600))?;
         Ok(())
     }
 
