@@ -138,6 +138,19 @@ pub enum Shape {
     },
 }
 
+/// A shape whose error says what to do about a middle it cannot have.
+fn shape<'de, D: serde::Deserializer<'de>>(source: D) -> std::result::Result<Shape, D::Error> {
+    Shape::deserialize(source).map_err(|e| {
+        let text = e.to_string();
+        if !text.starts_with("unknown field `center`") {
+            return e;
+        }
+        serde::de::Error::custom(format!(
+            "{text}. A box, sphere or capsule has its middle at its entity. To hold one elsewhere, put the Body on a child entity with a translation, or write the box as a convex shape. A cylinder and a cone have a `center`"
+        ))
+    })
+}
+
 impl Default for Shape {
     fn default() -> Self {
         Self::Sphere { radius: 0.5 }
@@ -192,6 +205,7 @@ impl Shape {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Body {
     pub kind: BodyKind,
+    #[serde(deserialize_with = "shape")]
     pub shape: Shape,
     pub enabled: bool,
     pub sensor: bool,

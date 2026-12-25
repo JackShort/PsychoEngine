@@ -2324,3 +2324,18 @@ mod hit_query_tests;
 mod hit_region_tests;
 #[path = "box3d_tests.rs"]
 mod box3d_tests;
+
+#[test]
+fn a_box_with_a_center_says_how_to_move_it() {
+    let read = |shape: serde_json::Value| serde_json::from_value::<Body>(serde_json::json!({"kind":"static","shape":shape}));
+    for shape in [
+        serde_json::json!({"type":"box","halfExtents":[1, 1, 1],"center":[0, 1, 0]}),
+        serde_json::json!({"type":"capsule","radius":1,"halfHeight":1,"center":[0, 1, 0]}),
+    ] {
+        let text = read(shape).unwrap_err().to_string();
+        assert!(text.contains("child entity") && text.contains("convex"), "{text}");
+    }
+    let other = read(serde_json::json!({"type":"box","halfExtent":[1, 1, 1]})).unwrap_err().to_string();
+    assert!(other.contains("halfExtent") && !other.contains("child entity"), "{other}");
+    assert!(read(serde_json::json!({"type":"cylinder","radius":1,"halfHeight":1,"center":[0, 1, 0]})).is_ok());
+}
