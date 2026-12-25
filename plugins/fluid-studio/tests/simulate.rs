@@ -46,6 +46,17 @@ fn play<'a>(gpu: &'a Gpu, source: &str, mut see: impl FnMut(&Solver, i64)) -> Ta
 const PLUME: &str = "fluid({ cell: 0.04, seconds: 1.5 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\nturbulence({ strength: 2, scale: 0.4 })";
 const BLAST: &str = "fluid({ cell: 0.08, seconds: 1 })\nground()\nburst(\"blast\", sphere(0.5).at(0, 0.5, 0), { fuel: 3, heat: 1500, spread: 6, rough: 1 })\nburning({ rate: 5, soot: 1.2, expand: 3 })\nbreakup({ strength: 20, scale: 0.25 })";
 
+/// A driver can refuse a shader that every check of ours accepts. This says so
+/// within seconds, and simulates nothing.
+#[test]
+fn every_pipeline_opens() {
+    let Some((gpu, _turn)) = card() else { return };
+    println!("{} with {}", gpu.name, gpu.backend);
+    let opened = Solver::new(gpu, &doc(PLUME)).map(drop).and(Painter::new(gpu).map(drop));
+    // The pressure's kernels come last in `Solver::new`, after its own check.
+    opened.and(gpu.finish()).unwrap_or_else(|e| panic!("{} with {}: {e}", gpu.name, gpu.backend));
+}
+
 #[test]
 fn the_same_recipe_gives_the_same_volume() {
     let Some((gpu, _turn)) = card() else { return };
