@@ -215,7 +215,7 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires Cargo and Rust (`wasm32-unknown-unknown` target), matching `wasm-bindgen-cli`, and a C/C++ compiler. The checkout is pinned to Rust 1.99.1, `wasm-bindgen-cli` 0.2.130, and Psychoscript 0.10.0. Local browser checks use Node 24.24, Playwright 1.62.1, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires Cargo and Rust (`wasm32-unknown-unknown` target), matching `wasm-bindgen-cli`, and a C/C++ compiler. The checkout is pinned to Rust 1.99.1, `wasm-bindgen-cli` 0.2.130, and [our fork](https://github.com/JackShort/psychoscript/tree/engine) of Psychoscript 0.10.3, by commit in `Cargo.toml`. Local browser checks use Node 24.24, Playwright 1.62.1, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
 rustup target add wasm32-unknown-unknown

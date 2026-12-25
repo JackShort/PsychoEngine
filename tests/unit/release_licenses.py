@@ -384,7 +384,12 @@ class Distribution(unittest.TestCase):
         self.assertTrue(any("native-build" in p["uses"] for p in packages))
         self.assertTrue(any("web-build" in p["uses"] for p in packages))
         for p in packages:
-            self.assertEqual(self.lock[p["name"], p["version"]]["checksum"], p["sourceSha256"])
+            locked = self.lock[p["name"], p["version"]]
+            if p["name"] in release.FORKS:
+                self.assertEqual(release.fork_commit(p["name"], locked["source"]), p["commit"])
+                self.assertIn(p["commit"], p["source"])
+            else:
+                self.assertEqual(locked["checksum"], p["sourceSha256"])
             for rel in p["notices"]:
                 self.assertIn(rel, self.data["files"])
         psy = self.package("psychoscript")
