@@ -87,6 +87,8 @@ impl SheetGpu {
             sheet.mirror,
             sheet.gas,
             sheet.sun_right,
+            sheet.fire_map,
+            sheet.one_sided,
         ];
         let flags: u32 = flags.iter().enumerate().map(|(i, on)| u32::from(*on) << i).sum();
         let motion = (sheet.motion * 65535.).round() as u32;

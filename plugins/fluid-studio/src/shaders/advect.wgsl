@@ -31,7 +31,19 @@ fn trace(b:u32,p:vec3f,own:vec3f,way:f32)->vec3f{
  // would seem to come from where it is, and keep its strength for ever.
  var v=own;
  if kinds[cell(b,vec3i(floor(p-half_way)))]!=AIR{v=speed(b,p-half_way);}
- return p-clamp(k*v,vec3f(-7.),vec3f(7.));
+ return clear_way(b,p,p-clamp(k*v,vec3f(-7.),vec3f(7.)));
+}
+// As far on the way from `p` to `q` as nothing solid stands in between. A wall
+// may be one cell thick, and gas must not come from behind it.
+fn clear_way(b:u32,p:vec3f,q:vec3f)->vec3f{
+ if step.counts.y==0u{return q;}
+ let way=q-p;let n=ceil(2.*max(abs(way.x),max(abs(way.y),abs(way.z))));var last=p;
+ for(var k=1.;k<=n;k+=1.){
+  let s=p+way*(k/n);
+  if kinds[cell(b,vec3i(floor(s)))]>=SOLID{return last;}
+  last=s;
+ }
+ return q;
 }
 struct Mix{value:vec4f,low:vec4f,high:vec4f}
 // Solid cells hold no gas, and must not take any from their neighbors.

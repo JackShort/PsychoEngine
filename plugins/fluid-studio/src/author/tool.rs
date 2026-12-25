@@ -114,6 +114,7 @@ fn ask(db: &Db, place: &Place, order: Order, watch: Watch) -> Result<(Folder, Ru
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
     let folder = Folder(project::local(&db.root, &format!("{KEPT}/order-{}-{stamp}", std::process::id()))?);
     fs::create_dir_all(&folder.0)?;
+    super::models::write(&order.doc, &order.run)?;
     fs::write(folder.0.join(ORDER), serde_json::to_vec(&order)?)?;
     let (run, tops) = hear(&place.player, &folder.0, watch)?;
     Ok((folder, run, tops))

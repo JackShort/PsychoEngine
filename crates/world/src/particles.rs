@@ -222,8 +222,15 @@ pub struct Sheet {
     /// With `gas`: the sun of the film stood to its right. The picture is mirrored to agree with
     /// the scene's sun, so `mirror` has no effect.
     pub sun_right: bool,
+    /// With `gas`: never mirrored, for a film that fits one side of a thing beside it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_sided: bool,
     /// With `gas`: brightness of what is hot (0..1000).
     pub fire: f32,
+    /// With `gas`: the surface's roughness says how bright the fire is at each place, and its
+    /// metallic only which colour it has. A texel of r (0..255) is ((r - 4) / 251)² of `fire`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fire_map: bool,
     /// With `gas`: colour of what is hot, "#RRGGBB". The hottest parts turn white.
     pub fire_color: String,
 }
@@ -249,6 +256,8 @@ impl Default for Sheet {
             gas: false,
             sun_right: false,
             fire: 5.,
+            fire_map: false,
+            one_sided: false,
             fire_color: "#ff7e23".into(),
         }
     }

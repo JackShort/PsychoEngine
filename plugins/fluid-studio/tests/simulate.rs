@@ -373,7 +373,7 @@ fn no_comb_stands_in_the_flow() {
 fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
     let Some((gpu, _turn)) = card() else { return };
     let folder = std::env::temp_dir().join(format!("fluid-film-{}", std::process::id()));
-    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0., 0.7, 0.]), span: Some([1.6, 1.6]), width: 96, height: 96 };
+    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0., 0.7, 0.]), span: Some([1.6, 1.6]), hide: false, right: false, width: 96, height: 96 };
     let shots: Vec<Shot> = [8, 24].iter().flat_map(|f| [Channel::Light, Channel::Glow].map(|channel| Shot { frame: *f, channel, camera: camera.clone() })).collect();
     let film = |name: &str, passing: bool| -> Vec<Vec<f32>> {
         let here = folder.join(name);
@@ -449,7 +449,7 @@ fn pictures(gpu: &Gpu, source: &str, frames: &[u32], channel: Channel) -> Vec<Ve
     let folder = std::env::temp_dir().join(format!("fluid-detail-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let doc = doc(source);
-    let camera = |f: u32| Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([doc.wind[0] * f as f32 / doc.fps, 0., 0.]), span: Some([1.6, 1.6]), width: 128, height: 128 };
+    let camera = |f: u32| Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([doc.wind[0] * f as f32 / doc.fps, 0., 0.]), span: Some([1.6, 1.6]), hide: false, right: false, width: 128, height: 128 };
     let shots: Vec<Shot> = frames.iter().map(|f| Shot { frame: *f, channel, camera: camera(*f) }).collect();
     let order = Order { doc: doc.clone(), run: folder.join("run"), keep: vec![], shots, passing: true };
     std::fs::write(folder.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
@@ -589,7 +589,7 @@ fn the_sun_reaches_as_deep_into_smoke_as_it_should() {
     let Some((gpu, _turn)) = card() else { return };
     const FLAT: &str = "\ndetail({ size: 0.5, depth: 0.001 })";
     let painter = Painter::new(gpu).unwrap();
-    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0.; 3]), span: Some([0.4, 0.4]), width: 32, height: 32 };
+    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0.; 3]), span: Some([0.4, 0.4]), hide: false, right: false, width: 32, height: 32 };
     // The sun of a film stands to the left, above and a little before the smoke.
     let toward = 0.35 / (0.8f32.powi(2) + 0.35f32.powi(2) + 0.5f32.powi(2)).sqrt();
     let right = toward / (1. + toward) / (4. * std::f32::consts::PI * 0.42);
@@ -609,4 +609,29 @@ fn the_sun_reaches_as_deep_into_smoke_as_it_should() {
         println!("density {density}{}: {back:.4} of the sun comes back, {:+.1} % from {right:.4}", if more.is_empty() { "" } else { " with detail" }, (back / right - 1.) * 100.);
         assert!((back / right - 1.).abs() < if density == 12 { 0.03 } else { 0.12 });
     }
+}
+
+/// A film that is never mirrored can be lit from the right as well. A block of
+/// smoke then looks like its own mirror image.
+#[test]
+fn a_film_is_lit_from_the_side_where_its_sun_stands() {
+    let Some((gpu, _turn)) = card() else { return };
+    let painter = Painter::new(gpu).unwrap();
+    let doc = doc("fluid({ cell: 0.05 })\nsource(\"none\", sphere(0.5), { smoke: 1 })\nlook({ density: 6 })");
+    let mut v = Volume { cell: 0.05, turns: [1., 0.], ..Volume::default() };
+    v.places = (0..8).map(|n| [n % 2 - 1, n / 2 % 2 - 1, n / 4 - 1]).collect();
+    v.gas = vec![[f16::ONE, f16::ZERO, f16::ZERO, f16::ZERO]; 8 * 512];
+    v.motion = vec![[f16::ZERO; 4]; v.gas.len()];
+    v.bound();
+    const EDGE: usize = 32;
+    let film = |right| {
+        let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0.; 3]), span: Some([1., 1.]), hide: false, right, width: EDGE as u32, height: EDGE as u32 };
+        let scene = painter.scene(&doc, &v, ([-0.5; 3], [0.5; 3]), Lamps::of(Channel::Light, &camera)).unwrap();
+        painter.numbers(&scene, &camera, Channel::Light).unwrap()
+    };
+    let (left, right) = (film(false), film(true));
+    let apart = |at: &dyn Fn(usize) -> usize| (0..EDGE * EDGE).map(|i| (right[i][0] - left[at(i)][0]).abs()).sum::<f32>() / left.iter().map(|p| p[0]).sum::<f32>();
+    let (mirrored, same) = (apart(&|i| i / EDGE * EDGE + EDGE - 1 - i % EDGE), apart(&|i| i));
+    println!("beside its mirror image {:.2} %, beside itself {:.1} %", mirrored * 100., same * 100.);
+    assert!(mirrored < 0.03 && same > 0.2);
 }

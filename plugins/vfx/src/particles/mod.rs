@@ -1134,6 +1134,49 @@ mod tests {
         }
     }
 
+    /// Fire whose brightness lies in the surface's roughness: a quarter of it at 129.5, and none
+    /// at 4, which is as much as compressed blocks may add to air. Other films do not read it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_read_how_bright_the_fire_is_where_the_film_says_it() {
+        const EDGE: u32 = Studio::EDGE;
+        let Some(mut studio) = Studio::new(Vec3::Z * 10., Vec3::Y) else { return };
+        const SIDE: usize = 64;
+        let colors = [0u8; 4].repeat(SIDE * SIDE);
+        let response: Vec<u8> = (0..SIDE * SIDE).flat_map(|i| [128, 128, [4, 129, 255][i % SIDE * 3 / SIDE], 255]).collect();
+        studio.film(SIDE as u32, [&colors, &response]);
+        for gpu_sim in [false, true] {
+            let row = |fire_map: bool| {
+                let mut config = world::particles::Config { gpu_sim, ..cards(1, 2.4) };
+                let sheet = config.sheet.as_mut().unwrap();
+                (sheet.columns, sheet.rows, sheet.gas, sheet.fire, sheet.fire_map) = (1, 1, true, 0.4, fire_map);
+                let picture = studio.shoot(&[("card", [0.; 3], "#ffffff", &config)], 1);
+                [0.2f32, 0.5, 0.8].map(|x| {
+                    let x = ((0.5 + (x - 0.5) * 0.4) * EDGE as f32) as usize;
+                    picture[(EDGE as usize / 2 * EDGE as usize + x) * 4]
+                })
+            };
+            let ([a, b, c], [none, quarter, all]) = (row(false), row(true));
+            assert!(a > 0.2 && [b, c, all].iter().all(|x| (x - a).abs() < 0.02 * a), "gpu_sim {gpu_sim}: {a} {b} {c} {all}");
+            assert!(none < 0.002 && (quarter / all - 0.25).abs() < 0.01, "gpu_sim {gpu_sim}: {none} {quarter} {all}");
+            // A film whose sun stood on the other side is mirrored, unless it fits one side only.
+            let turned = |one_sided: bool| {
+                let mut config = world::particles::Config { gpu_sim, ..cards(1, 2.4) };
+                let sheet = config.sheet.as_mut().unwrap();
+                (sheet.columns, sheet.rows, sheet.gas, sheet.fire, sheet.fire_map) = (1, 1, true, 0.4, true);
+                (sheet.sun_right, sheet.one_sided) = (true, one_sided);
+                let picture = studio.shoot(&[("card", [0.; 3], "#ffffff", &config)], 1);
+                [0.2f32, 0.8].map(|x| {
+                    let x = ((0.5 + (x - 0.5) * 0.4) * EDGE as f32) as usize;
+                    picture[(EDGE as usize / 2 * EDGE as usize + x) * 4]
+                })
+            };
+            let ([left, right], [low, high]) = (turned(false), turned(true));
+            assert!((left - all).abs() < 0.02 * all && right < 0.002, "gpu_sim {gpu_sim}: {left} {right}");
+            assert!(low < 0.002 && (high - all).abs() < 0.02 * all, "gpu_sim {gpu_sim}: {low} {high}");
+        }
+    }
+
     /// The last of many emitters plays its film like the first, and covers all those behind it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

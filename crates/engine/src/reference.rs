@@ -216,6 +216,8 @@ pub fn component(name:&str)->Result<Value>{
                   "motion":preset(range(0.,1.,"how far a full value of the surface's normal map moves a frame on toward the next while they blend, as a share of the frame: red to the right, green down, 128 for no motion. Fast gas then does not show twice. 0 without such a map"),json!(0.)),
                   "gas":on(false,"Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, the metallic map its heat and alpha how much it hides."),
                   "sunRight":on(false,"With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun."),
+                  "oneSided":on(false,"With gas: never mirrored, for a film that fits one side of a thing beside it, such as smoke from a window."),
+                  "fireMap":on(false,"With gas: the surface's roughness says how bright the fire is at each place, and its metallic only which color it has."),
                   "fire":preset(range(0.,1000.,"with gas: brightness of what is hot"),json!(5.)),"fireColor":preset(color.clone(),json!("#ff7e23"))}});
             let settings=json!({"space":{"type":"string","enum":["local","world"],"default":"local","description":"'world' leaves particles where they were born and turns velocity, spread and volume with the emitter at each birth. 'local' (default) keeps them in world axes and carries live particles along with the emitter."},
                 "capacity":{"type":"integer","minimum":1,"maximum":8192,"description":"particles alive at once. Births beyond it are thinned evenly. Leave room for burst + rate × lifetime."},

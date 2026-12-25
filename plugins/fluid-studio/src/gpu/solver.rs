@@ -12,7 +12,8 @@ use super::{
     noise,
 };
 use crate::{
-    doc::{Body, Doc, ForceKind, Noise, Shape},
+    doc::{Body, Doc, ForceKind, Model, Noise, Shape},
+    mesh::{Field, Solid, Stand},
     order::{Moment, Tally},
     volume::{self, CELLS, EDGE, Table, Volume},
 };
@@ -95,6 +96,30 @@ struct Measure {
     warm: [f32; 4],
 }
 
+/// How far the tatters of a model's layer go, in metres.
+fn ragged(m: &Model, rough: f32, cell: f32) -> f32 {
+    rough * m.layer(cell)
+}
+/// The fields of all models, as `field.wgsl` reads them.
+pub fn packed(fields: &[&Field]) -> Vec<[u32; 4]> {
+    let mut out = vec![[0u32; 4]; 2 * fields.len().max(1)];
+    for (i, f) in fields.iter().enumerate() {
+        let table = out.len() as u32;
+        let (rows, rest) = f.table.as_chunks::<4>();
+        out.extend(rows);
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        out.push(last);
+        let cells = out.len() as u32;
+        out.extend(f.cells.iter().map(|c| c.map(f32::to_bits)));
+        let [x, y, z] = f.low.map(|x| x as u32);
+        out[2 * i] = [x, y, z, table];
+        let [x, y, z] = f.size.map(|x| x as u32);
+        out[2 * i + 1] = [x, y, z, cells];
+    }
+    out
+}
+
 /// Why a simulation cannot go on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stop {
@@ -164,6 +189,21 @@ impl Buffers {
     }
 }
 
+/// A model among the cells, where it stands now.
+struct Standing {
+    /// Which of the things it is.
+    thing: usize,
+    solid: std::sync::Arc<Solid>,
+    /// How far around the surface it has to be known, in cells.
+    band: f32,
+    /// Where and in which pose it was when the field was made.
+    known: Option<([f32; 4], Vec3)>,
+    field: Field,
+    /// Bricks that a source has to have, and the highest speed of its surface.
+    bricks: Vec<[i32; 3]>,
+    fastest: f32,
+}
+
 struct Kernels {
     fresh: Kernel,
     kinds: Kernel,
@@ -191,6 +231,8 @@ pub struct Solver<'a> {
     kernels: Kernels,
     grid: Grid,
     noise: Buffer,
+    models: Vec<Standing>,
+    fields: Buffer,
     b: Buffers,
     /// Bricks that the memory allows, with the two that stand for the outside.
     limit: usize,
@@ -227,18 +269,19 @@ pub struct Solver<'a> {
 impl<'a> Solver<'a> {
     pub fn new(gpu: &'a Gpu, doc: &Doc) -> Res<Self> {
         let common = include_str!("../shaders/common.wgsl");
-        let things = include_str!("../shaders/things.wgsl");
+        // The number of the binding with the models, which each step has.
+        let things = |binding: u32| [include_str!("../shaders/things.wgsl"), &include_str!("../shaders/field.wgsl").replace("FIELDS", &binding.to_string())].concat();
         let tile = include_str!("../shaders/noise.wgsl");
         let of = |name: &str, parts: &[&str], entry: &str, uses: &str| gpu.kernel(name, &(common.to_owned() + &parts.concat()), entry, uses);
         let drift = include_str!("../shaders/advect.wgsl");
         let project = include_str!("../shaders/project.wgsl");
         let kernels = Kernels {
             fresh: of("fresh", &[include_str!("../shaders/fresh.wgsl")], "fresh", "urrrwww"),
-            kinds: of("kinds", &[things, include_str!("../shaders/kinds.wgsl")], "kinds_of", "urrrwr"),
-            matter: of("matter", &[things, tile, include_str!("../shaders/matter.wgsl")], "matter", "urrrrwwwrrr"),
+            kinds: of("kinds", &[&things(6), include_str!("../shaders/kinds.wgsl")], "kinds_of", "urrrwrr"),
+            matter: of("matter", &[&things(11), tile, include_str!("../shaders/matter.wgsl")], "matter", "urrrrwwwrrrr"),
             whirl: of("whirl", &[include_str!("../shaders/whirl.wgsl")], "whirl_of", "urrrrw"),
             forces: of("forces", &[tile, include_str!("../shaders/forces.wgsl")], "forces_of", "urrrrrrwrr"),
-            push: of("push", &[things, include_str!("../shaders/flow.wgsl")], "push", "urrrrwrr"),
+            push: of("push", &[&things(8), include_str!("../shaders/flow.wgsl")], "push", "urrrrwrrr"),
             before: of("before", &[project], "before", "urrrrwrww"),
             after: of("after", &[project], "after", "urrrrwrww"),
             gas_there: of("gas there", &[drift], "gas_there", "urrrrrrwr"),
@@ -260,12 +303,21 @@ impl<'a> Solver<'a> {
         let limit = (memory / per_brick(marked)).min(binding / (CELLS as u64 * 16)).max(8) as usize;
         let room = limit.min(1024);
         let wind = Vec3::from(doc.wind);
+        let mut models = vec![];
+        for (thing, body) in doc.bodies().enumerate() {
+            let Shape::Model(m) = &body.shape else { continue };
+            let solid = m.solid.clone().ok_or_else(|| format!("the model `{}` was not loaded", m.name))?;
+            let band = doc.sources.get(thing).map_or(2., |s| (m.layer(doc.cell) + 2. * ragged(m, s.rough, doc.cell)) / doc.cell + 2.);
+            models.push(Standing { thing, solid, band, known: None, field: Field::default(), bricks: vec![], fastest: 0. });
+        }
         Ok(Self {
             gpu,
             doc: doc.clone(),
             kernels,
             grid: Grid::new(gpu),
             noise: gpu.filled("noise", &noise::tile(doc.seed)),
+            models,
+            fields: gpu.buffer("fields", 16),
             b: Buffers::new(gpu, room, wind, marked),
             limit,
             // The ground is the side of a brick, so it cuts through no cell.
@@ -347,18 +399,23 @@ impl<'a> Solver<'a> {
     fn expected(&self) -> f32 {
         let on = |s: &&crate::doc::Source| self.time + 1. / self.doc.fps >= s.start && s.stop.is_none_or(|t| self.time < t);
         let given = self.doc.sources.iter().filter(on).map(|s| {
-            let out = s.pressure.abs() * s.body.shape.reach() / 3.;
-            let burning = if s.fuel > 0. { s.fuel.min(2.) * self.doc.burning.expand * self.doc.burning.rate * s.body.shape.reach() / 6. } else { 0. };
+            // From a model it only comes out of a layer.
+            let wide = if let Shape::Model(m) = &s.body.shape { m.layer(self.doc.cell) * 3. } else { s.body.shape.reach() };
+            let out = s.pressure.abs() * wide / 3.;
+            let burning = if s.fuel > 0. { s.fuel.min(2.) * self.doc.burning.expand * self.doc.burning.rate * wide / 6. } else { 0. };
             Vec3::from(s.velocity).length() + s.spread.abs() + out + burning + s.body.place(self.time).1.length()
         });
         // The shell of a shock must not jump over cells.
         let end = self.time + 1. / self.doc.fps;
         let runs = |f: &&crate::doc::Force| f.kind == ForceKind::Shock && end >= f.start && (self.time - f.start) * f.speed < f.radius;
         let shocks = self.doc.forces.iter().filter(runs).map(|f| f.speed);
-        given.chain(shocks).fold(self.speed, f32::max).max(Vec3::from(self.doc.wind).length())
+        // A wall that moves must not jump over the gas before it.
+        let walls = self.models.iter().map(|m| if m.thing < self.doc.sources.len() { m.fastest } else { m.fastest * CROSS });
+        given.chain(shocks).chain(walls).fold(self.speed, f32::max).max(Vec3::from(self.doc.wind).length())
     }
 
     fn step(&mut self, dt: f32) -> Result<(), Stop> {
+        self.stand()?;
         let things = self.things(dt);
         self.lay_out(&things, dt)?;
         self.age(dt);
@@ -381,12 +438,12 @@ impl<'a> Solver<'a> {
         };
         let solved = [&set, &b.links, &b.places, &b.solved];
         let mut w = gpu.work();
-        run(&mut w, &k.kinds, &[&b.kinds, &things], count);
+        run(&mut w, &k.kinds, &[&b.kinds, &things, &self.fields], count);
         self.grid.kinds(&mut w, &fine);
-        run(&mut w, &k.matter, &[&b.kinds, &b.gas[0], &b.flow[0], &b.swell, &things, &self.noise, &forces], count);
+        run(&mut w, &k.matter, &[&b.kinds, &b.gas[0], &b.flow[0], &b.swell, &things, &self.noise, &forces, &self.fields], count);
         run(&mut w, &k.whirl, &[&b.flow[0], &b.spare], count);
         run(&mut w, &k.forces, &[&b.gas[0], &b.flow[0], &b.spare, &b.gas[1], &forces, &self.noise], count);
-        run(&mut w, &k.push, &[&b.kinds, &b.flow[0], &b.gas[1], &things], count);
+        run(&mut w, &k.push, &[&b.kinds, &b.flow[0], &b.gas[1], &things, &self.fields], count);
         let mut each: Vec<&Buffer> = solved.to_vec();
         each.extend([&b.kinds, &b.flow[0], &b.swell, &b.pressure, &b.want]);
         w.bricks(&k.before, &each, self.solved);
@@ -501,9 +558,14 @@ impl<'a> Solver<'a> {
             }
         }
         let sources = self.doc.sources.len();
-        for t in &things[..sources] {
+        for (n, t) in things[..sources].iter().enumerate() {
             // Where a source works, there have to be bricks to fill.
-            if t.speed[3] > 0. {
+            if t.speed[3] > 0. && let Some(m) = self.models.iter().find(|m| m.thing == n) {
+                if m.bricks.len() > self.limit {
+                    return Err(Stop::Full { bricks: m.bricks.len(), room: self.limit });
+                }
+                want.extend(&m.bricks);
+            } else if t.speed[3] > 0. {
                 let reach = t.speed[3] + (Vec3::new(t.speed[0], t.speed[1], t.speed[2]) * dt).length();
                 let at = Vec3::new(t.at[0], t.at[1], t.at[2]) - self.origin;
                 let (lo, hi) = (((at - reach) / edge).floor().as_ivec3(), ((at + reach) / edge).floor().as_ivec3());
@@ -668,13 +730,39 @@ impl<'a> Solver<'a> {
         let left = if n.settle > 0. { (-self.time.max(0.) / n.settle).exp() } else { 1. };
         ([n.strength * left, tiles, share, 0.], shifts)
     }
+    /// Work out where the models are among the cells, if they moved.
+    fn stand(&mut self) -> Result<(), Stop> {
+        let mut moved = false;
+        for m in &mut self.models {
+            let Some(body) = self.doc.bodies().nth(m.thing) else { continue };
+            let Shape::Model(shape) = &body.shape else { continue };
+            let (at, speed) = body.place(self.time);
+            let time = if m.solid.mesh.moves() { self.time * shape.pace } else { 0. };
+            let now = (at.extend(time).to_array(), speed);
+            if m.known == Some(now) {
+                continue;
+            }
+            let wall = m.thing >= self.doc.sources.len();
+            let stand = Stand { solid: &m.solid, time, pace: shape.pace, scale: Vec3::from(shape.scale), turn: body.rotation(), at: at - self.origin, speed, cell: self.doc.cell };
+            m.field = Field::new(&stand, m.band, wall)?;
+            m.bricks = if wall { vec![] } else { m.field.within(m.band) };
+            (m.known, m.fastest, moved) = (Some(now), m.field.fastest(), true);
+        }
+        if moved {
+            let fields: Vec<&Field> = self.models.iter().map(|m| &m.field).collect();
+            self.fields = self.gpu.filled("fields", &packed(&fields));
+        }
+        Ok(())
+    }
     fn body(&self, body: &Body) -> Thing {
-        let (kind, size) = match body.shape {
-            Shape::Sphere { radius } => (0., [radius, 0., 0., 0.]),
-            Shape::Box { size: [x, y, z] } => (1., [x, y, z, 0.]),
-            Shape::Capsule { radius, height } => (2., [radius, height, 0., 0.]),
-            Shape::Ring { radius, thick } => (3., [radius, thick, 0., 0.]),
-            Shape::Cone { radius, top, height } => (4., [radius, top, height, 0.]),
+        let (kind, size) = match &body.shape {
+            Shape::Sphere { radius } => (0., [*radius, 0., 0., 0.]),
+            Shape::Box { size: [x, y, z] } => (1., [*x, *y, *z, 0.]),
+            Shape::Capsule { radius, height } => (2., [*radius, *height, 0., 0.]),
+            Shape::Ring { radius, thick } => (3., [*radius, *thick, 0., 0.]),
+            Shape::Cone { radius, top, height } => (4., [*radius, *top, *height, 0.]),
+            // Where its field begins is filled in below.
+            Shape::Model(_) => (5., [0.; 4]),
         };
         let (at, speed) = body.place(self.time);
         Thing { at: at.extend(kind).to_array(), size, turn: body.rotation().conjugate().to_array(), speed: speed.extend(0.).to_array(), ..Thing::default() }
@@ -685,20 +773,29 @@ impl<'a> Solver<'a> {
             let mut t = self.body(&s.body);
             let on = self.time + dt * 0.5 >= s.start && s.stop.is_none_or(|stop| self.time + dt * 0.5 < stop);
             if on {
-                let rough = s.rough * s.body.shape.reach() * 0.5;
-                let speed = Vec3::from_slice(&t.speed);
-                t.speed[3] = s.body.shape.reach() + 2. * rough + 2. * self.doc.cell;
+                let model = if let Shape::Model(m) = &s.body.shape { Some(m) } else { None };
+                let reach = s.body.shape.reach();
+                let rough = model.map_or(s.rough * reach * 0.5, |m| ragged(m, s.rough, self.doc.cell));
+                let layer = model.map_or(0., |m| m.layer(self.doc.cell));
+                let grain = if s.grain > 0. { s.grain } else { reach * 0.3 };
+                // The field of a model has its speed.
+                let speed = if model.is_some() { Vec3::ZERO } else { Vec3::from_slice(&t.speed) };
+                t.size[1] += layer;
+                t.speed[3] = reach + layer + 2. * rough + 2. * self.doc.cell;
                 t.gives = [s.smoke, s.heat, s.fuel, f32::from(u8::from(s.add))];
                 t.push = (Vec3::from(s.velocity) + speed).extend(s.spread).to_array();
                 let ([a, b], share) = self.change(s.flicker, 16 + n as u32);
-                t.more = [s.pressure, rough, 2. * noise::WHIRL as f32 / noise::EDGE as f32 / s.grain, share];
+                t.more = [s.pressure, rough, 2. * noise::WHIRL as f32 / noise::EDGE as f32 / grain, share];
                 (t.shift_a, t.shift_b) = (a, b);
-                let moves = speed != Vec3::ZERO || s.velocity != [0.; 3] || s.spread != 0.;
+                let moves = speed != Vec3::ZERO || self.models.iter().any(|m| m.thing == n && m.fastest > 0.) || s.velocity != [0.; 3] || s.spread != 0.;
                 t.shift_a[3] = f32::from(u8::from(moves));
             }
             out.push(t);
         }
         out.extend(self.doc.colliders.iter().map(|c| self.body(&c.body)));
+        for (i, m) in self.models.iter().enumerate() {
+            out[m.thing].size[0] = 2. * i as f32;
+        }
         out
     }
     fn forces(&self) -> Vec<Push> {

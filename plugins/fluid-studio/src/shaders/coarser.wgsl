@@ -10,7 +10,7 @@ fn child(b:u32,c:vec3i,k:u32)->u32{
 @compute @workgroup_size(8,8,4) fn gather(id:Id){
  let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);
  var sum=0.;
- if kinds[i]==GAS{for(var k=0u;k<8u;k++){sum+=fine[child(b,c,k)];}}
+ if kind_of(kinds[i])==GAS{for(var k=0u;k<8u;k++){sum+=fine[child(b,c,k)];}}
  want[i]=sum*.5;
  pressure[i]=0.;
 }

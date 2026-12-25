@@ -131,7 +131,7 @@ fn film(x:vec3f)->vec3f{
  let sub=fract(vec2f(.5,.5)+f32(s)*vec2f(.754877669,.569840296));
  let uv=(vec2f(f32(id.x),f32(y))+sub)/vec2f(f32(width),f32(height))*2.-1.;
  let d=normalize(view.ahead.xyz+view.right.xyz*uv.x*view.eye.w*view.right.w-view.up.xyz*uv.y*view.eye.w);
- let o=view.eye.xyz;let channel=u32(view.up.w);let h=view.low.w;
+ let o=view.eye.xyz;let code=u32(view.up.w);let channel=code&31u;let h=view.low.w;
  var color=vec3f(0.);var alpha=1.;
  // Bumps are finer than cells.
  let stride=select(1.,.5,view.detail.x>0.);
@@ -178,7 +178,10 @@ fn film(x:vec3f)->vec3f{
   // What the gas throws back of either light, beside the 0.42 of the sun and
   // the 0.67 of the sky that white gas throws back where a sheet holds 1.
   var left=1.;var t=span.from_;var hot=0.;
-  for(var n=0;n<3000&&t<span.to;n++){
+  // What a collider hides from here, if the film is to fit one side of it.
+  var end=span.to;
+  if code>=32u&&t<end{let from_=max(t*h,0.);end=min(end,(from_+meet(o+d*from_,d,(end-t)*h+h))/h);}
+  for(var n=0;n<3000&&t<end;n++){
    let start=oc+d*t;
    if brick_at(vec3i(floor(start/8.)))==0u{t+=brick_end(start,d);continue;}
    let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);

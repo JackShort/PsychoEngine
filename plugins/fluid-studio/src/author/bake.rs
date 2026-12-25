@@ -12,7 +12,7 @@ use super::{
     stored, tool, views, wait_for,
 };
 use crate::{
-    doc::Doc,
+    doc::{Doc, Shape},
     fault::Fault,
     order::{Camera, Channel, Shot},
 };
@@ -47,7 +47,7 @@ pub fn bake(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             // Say what is wrong with the request now, not in the job.
             let base = a.text("base")?;
             let p = store::read(&db.sql, base)?;
-            let made = stored(&p, error::id(a.text("id")?)?)?.run()?;
+            let made = stored(&p, error::id(a.text("id")?)?)?.run(db, &p)?;
             tool::place(db, &made.doc)?;
             Wish::new(&p, a)?;
             jobs::submit(db, s, a, NewJob { operation: OP, revision: base, args: json!({"request":a}), answer: json!({}), check: &|_| Ok(()) })?
@@ -71,6 +71,10 @@ struct Wish {
     entity: Option<String>,
     position: Option<[f32; 3]>,
     light: bool,
+    hide: bool,
+    /// The sun of the film is to the right. A film that is never mirrored has
+    /// it where the game has its own.
+    right: bool,
 }
 impl Wish {
     fn new(p: &Project, a: &Value) -> Result<Self> {
@@ -93,7 +97,9 @@ impl Wish {
         let entity = a.opt("entity").map(|e| error::id(e).map(str::to_owned)).transpose()?;
         let position = a.get("position").map(|v| serde_json::from_value::<[f32; 3]>(v.clone())).transpose()?;
         ensure!(position.is_none() || entity.is_some(), "position needs an entity to put there");
-        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position, light: a.get("light").is_none_or(|v| v != &json!(false)) })
+        let [right, ..] = lens::axes(azimuth, elevation);
+        let right = a.flag("hide") && right.dot(p.game.environment.sun.into()) > 0.;
+        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position, light: a.get("light").is_none_or(|v| v != &json!(false)), hide: a.flag("hide"), right })
     }
 }
 
@@ -106,13 +112,14 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let p = store::read(&db.sql, base)?;
     let id = a.text("id")?;
     let record = stored(&p, id)?;
-    let doc = record.run()?.doc;
+    let doc = record.run(db, &p)?.doc;
     let wish = Wish::new(&p, a)?;
     let place = tool::place(db, &doc)?;
     let run = tool::run(db, &place, &doc, watch)?;
     let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames, wish.ease) else { return empty() };
+    let shown = if wish.hide { json!([plan, wish.azimuth, wish.elevation, "hide", wish.right]) } else { json!([plan, wish.azimuth, wish.elevation]) };
     // Kept beside the run, so that another size or name simulates nothing.
-    let key = blake3::hash(&serde_json::to_vec(&json!([plan, wish.azimuth, wish.elevation]))?).to_hex()[..16].to_owned();
+    let key = blake3::hash(&serde_json::to_vec(&shown)?).to_hex()[..16].to_owned();
     let kept = place.beside(&format!("{key}.film"), || {
         let wide = draw(db, &place, &doc, &plan, &wish, watch)?;
         ensure!(wide.iter().all(Plane::sound), "a drawn picture holds something that is not a number");
@@ -127,13 +134,24 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let (w, h) = (EDGES[0] / film.columns, EDGES[0] / film.rows);
     let planes: Vec<Plane> = kept[head + 1..].chunks_exact((w * h * 12) as usize).map(|b| Plane::read(w, h, b)).collect();
     ensure!(planes.len() == film.frames.len(), "a kept film cannot be read");
-    let baked = Baked::new(&film, &planes, &wish, doc.look.smoke)?;
+    let mut baked = Baked::new(&film, &planes, &wish, doc.look.smoke)?;
+    baked.up = above(&doc, film.lens.at, baked.shine.1);
     let mut told = notices(&doc, &run, &film, &wish);
     if baked.edge < wish.edge {
         told.push(format!("The sheet is {} pixels wide, as a larger one takes more than maxBytes: {}.", baked.edge, wish.bytes));
     }
-    let emitter = emitter(&doc, &film, &baked, &wish.asset);
+    let mut emitter = emitter(&doc, &film, &baked, &wish.asset);
+    if wish.hide {
+        emitter["simulation"]["sheet"]["oneSided"] = json!(true);
+        // It has no room to fade before a wall that stands right behind it.
+        emitter["simulation"]["sheet"]["soft"] = json!(0.05);
+        if wish.right {
+            emitter["simulation"]["sheet"]["sunRight"] = json!(true);
+        }
+    }
     let mut out = report(&doc, &film, &baked, &wish);
+    let stand = stand(&doc, &film, &wish);
+    out["place"] = json!(stand.map(|x| round(f64::from(x))));
     out["id"] = json!(id);
     out["asset"] = json!(wish.asset);
     out["emitter"] = emitter.clone();
@@ -146,14 +164,22 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     for _ in 0..8 {
         let head = store::head(&db.sql, &s.branch)?;
         let request = json!({"base":head,"requestKey":format!("{}:{head}", world::fingerprint(a))});
-        match db.edit(s, OP, &request, |p| save(db, p, &wish, &baked, &film, &about, light.as_ref())) {
+        match db.edit(s, OP, &request, |p| save(db, p, &wish, &baked, &film, stand, &about, light.as_ref())) {
             Ok(edit) => {
                 out["revision"] = edit["revision"].clone();
                 out["bytes"] = edit["details"]["bytes"].clone();
                 match (edit["details"]["lit"].as_bool(), &wish.entity) {
-                    (Some(true), Some(entity)) => out["light"]["entity"] = json!(format!("{entity}-light")),
+                    (Some(true), Some(entity)) => out["light"]["entity"] = json!(lamp_of(entity)),
                     (Some(false), _) => told.push("The effect has no lamp in the scene. One that follows an explosion needs a behavior, and this game has no play.sdk. `light.keys` in the answer say how strong it is when, for a script of your own.".to_owned()),
                     _ => {}
+                }
+                if let Some(other) = edit["details"]["other"].as_str() {
+                    out["light"]["stands"] = json!(other);
+                    let own = out["light"]["entity"].as_str();
+                    told.push(match own {
+                        None => format!("The lamp `{other}` stands where the fire is, so none was added. Delete it and bake again to get one that follows the fire, or keep it: `light` in the answer says how strong this fire is."),
+                        Some(own) => format!("Two lamps stand where the fire is: `{own}` of the bake and `{other}`. Delete one of them. With light: false the bake leaves its own as it is."),
+                    });
                 }
                 if !told.is_empty() {
                     out["notices"] = json!(told);
@@ -185,7 +211,7 @@ fn draw(db: &Db, place: &tool::Place, doc: &Doc, plan: &Plan, wish: &Wish, watch
     for (i, frame) in plan.frames.iter().enumerate() {
         let [wide, tall] = lens.size(i, count);
         let middle = glam::Vec3::from(lens.at) + up * (0.5 - lens.foot) * tall;
-        let camera = Camera { azimuth: wish.azimuth, elevation: wish.elevation, zoom: 1., at: Some(middle.to_array()), span: Some([wide, tall]), width: w, height: h };
+        let camera = Camera { azimuth: wish.azimuth, elevation: wish.elevation, zoom: 1., at: Some(middle.to_array()), span: Some([wide, tall]), hide: wish.hide, right: wish.right, width: w, height: h };
         shots.push(Shot { frame: *frame, channel: Channel::Light, camera: camera.clone() });
         if burns {
             shots.push(Shot { frame: *frame, channel: Channel::Glow, camera });
@@ -219,6 +245,8 @@ struct Baked {
     bytes: usize,
     /// Light of the fire at each moment, in all directions, and its height.
     shine: (Vec<[f32; 3]>, f32),
+    /// How high above the film's place the lamp goes.
+    up: f32,
     /// How far pictures blended from their neighbors are off, in steps of 255:
     /// faded only, and moved too.
     errors: [f32; 2],
@@ -263,7 +291,7 @@ impl Baked {
             if let Some(far) = motion {
                 maps.normal = image::RgbaImage::from_raw(edge, edge, motion::texels(&fields, film.columns, [edge / film.columns, edge / film.rows], edge, far));
             }
-            let mut out = Self { edge, fire, shine: shine.clone(), errors, motion, bytes: 0, maps };
+            let mut out = Self { edge, fire, up: shine.1, shine: shine.clone(), errors, motion, bytes: 0, maps };
             out.bytes = out.encode(0)?.len();
             if out.bytes <= wish.bytes as usize {
                 return Ok(out);
@@ -285,7 +313,8 @@ impl Baked {
 fn maps(sheet: &Sheet) -> Result<Maps> {
     let edge = sheet.edge;
     let image = |data: Vec<u8>| image::RgbaImage::from_raw(edge, edge, data).ok_or_else(|| anyhow::anyhow!("a sheet has the wrong size"));
-    Ok(Maps { color: Some(image(sheet.rgba.clone())?), metallic: Some(image(sheet.heat.iter().flat_map(|h| [*h, *h, *h, 255]).collect())?), ..Maps::default() })
+    let gray = |data: &[u8]| image(data.iter().flat_map(|h| [*h, *h, *h, 255]).collect());
+    Ok(Maps { color: Some(image(sheet.rgba.clone())?), metallic: Some(gray(&sheet.heat)?), roughness: Some(gray(&sheet.bright)?), ..Maps::default() })
 }
 /// The finest level of a surface, as a sheet, and its motion as a picture's texels.
 fn largest(content: &[u8]) -> Result<(Sheet, Vec<u8>)> {
@@ -293,10 +322,11 @@ fn largest(content: &[u8]) -> Result<(Sheet, Vec<u8>)> {
     let best = levels.iter().max_by_key(|l| l.edge).ok_or_else(|| anyhow::anyhow!("the surface is empty"))?;
     let tile = best.decode().map_err(anyhow::Error::msg)?;
     let motion = tile.response.chunks_exact(4).flat_map(|p| [p[0], p[1], 0, 255]).collect();
-    Ok((Sheet { edge: tile.edge, heat: tile.response.chunks_exact(4).map(|p| p[3]).collect(), rgba: tile.color }, motion))
+    let of = |k: usize| tile.response.chunks_exact(4).map(|p| p[k]).collect();
+    Ok((Sheet { edge: tile.edge, heat: of(3), bright: of(2), rgba: tile.color }, motion))
 }
 
-fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about: &Value, lamp: Option<&Value>) -> Result<Value> {
+fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, stand: [f32; 3], about: &Value, lamp: Option<&Value>) -> Result<Value> {
     // Another asset may have the name by now.
     ensure!(p.assets.get(&wish.asset).is_none_or(|a| a.format == "surface"), "`{}` is another asset by now", wish.asset);
     let wanted = json!({"flags":material::ALPHA});
@@ -308,9 +338,9 @@ fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about
     settings["film"] = about.clone();
     let source = json!({"uid":format!("{OP}:{}", about["fluid"].as_str().unwrap_or_default()),"license":"MIT","seller":"this project"});
     surfaces::stage(&db.root, p, &wish.asset, &source, "surface", &content, &settings, &json!({}))?;
-    let mut lit = None;
+    let (mut lit, mut other) = (None, None);
     if let Some(entity) = &wish.entity {
-        let at = wish.position.map(|at| std::array::from_fn::<f32, 3, _>(|k| at[k] + film.lens.at[k]));
+        let at = wish.position.map(|at| std::array::from_fn::<f32, 3, _>(|k| at[k] + stand[k]));
         let emitter = serde_json::from_value(about["emitter"].clone())?;
         if let Some(e) = p.scene.entities.iter_mut().find(|e| e.id == *entity) {
             e.components.emitter = Some(emitter);
@@ -318,17 +348,37 @@ fn save(db: &Db, p: &mut Project, wish: &Wish, baked: &Baked, film: &Film, about
                 e.components.transform.translation = at;
             }
         } else {
-            let at = at.unwrap_or(film.lens.at);
+            let at = at.unwrap_or(stand);
             p.scene.entities.push(serde_json::from_value(json!({"id":entity,"name":entity,"components":{"Transform":{"translation":at},"Emitter":about["emitter"]}}))?);
         }
         if let Some(lamp) = lamp.filter(|_| wish.light) {
             // As high above the emitter as the fire is above the film's place.
-            let from = p.scene.entities.iter().find(|e| e.id == *entity).map_or(film.lens.at, |e| e.components.transform.translation);
-            let at = [from[0], from[1] + baked.shine.1, from[2]];
-            lit = Some(light(p, entity, lamp, at)?);
+            let from = p.scene.entities.iter().find(|e| e.id == *entity).map_or(stand, |e| e.components.transform.translation);
+            // The film may stand before what hides a part of the gas.
+            let at = std::array::from_fn(|k| from[k] + film.lens.at[k] - stand[k] + if k == 1 { baked.up } else { 0. });
+            other = standing(p, entity, at, baked.up - baked.shine.1, film.lens.radius);
+            // A lamp of an earlier bake follows the new one all the same.
+            if other.is_none() || p.scene.entities.iter().any(|e| e.id == lamp_of(entity)) {
+                lit = Some(light(p, entity, lamp, at)?);
+            }
         }
     }
-    Ok(json!({"bytes":content.len(),"lit":lit}))
+    Ok(json!({"bytes":content.len(),"lit":lit,"other":other}))
+}
+
+/// Where the emitter goes. A film that leaves out what colliders hide stands
+/// before them, or the ones in the game would hide the rest too.
+fn stand(doc: &Doc, film: &Film, wish: &Wish) -> [f32; 3] {
+    let at = glam::Vec3::from(film.lens.at);
+    if !wish.hide {
+        return film.lens.at;
+    }
+    let [_, _, ahead] = lens::axes(wish.azimuth, wish.elevation);
+    let toward = (-ahead).reject_from(glam::Vec3::Y).normalize_or_zero();
+    let near = doc.colliders.iter().map(|c| c.body.along(toward).1).fold(at.dot(toward), f32::max);
+    // A camera that looks down sees the top of a wall nearer than the film.
+    let top = doc.colliders.iter().map(|c| c.body.along(glam::Vec3::Y).1).fold(at.y, f32::max);
+    (at + toward * (near - at.dot(toward) + 0.02 + 0.1 * (top - at.y))).to_array()
 }
 
 /// The component that plays the film.
@@ -352,6 +402,7 @@ fn emitter(doc: &Doc, film: &Film, baked: &Baked, asset: &str) -> Value {
     if fire.strength > 0. {
         sheet["fire"] = json!(short(fire.strength));
         sheet["fireColor"] = json!(film::hex(fire.color));
+        sheet["fireMap"] = json!(true);
     } else {
         sheet["fire"] = json!(0);
     }
@@ -388,7 +439,7 @@ fn lamp(film: &Film, baked: &Baked) -> Option<Value> {
         let most = light[0].max(light[1]).max(light[2]);
         (f64::from(most) / 0.0159, film::hex(film::color(light.map(|x| x / most.max(1e-9)))))
     };
-    let (lights, high) = &baked.shine;
+    let lights = &baked.shine.0;
     let mean: [f32; 3] = std::array::from_fn(|k| lights.iter().map(|l| l[k]).sum::<f32>() / lights.len() as f32);
     let course: Vec<(f32, f64, String)> = lights.iter().enumerate().map(|(i, l)| { let (lumens, color) = of(*l); (film.time(i), lumens, color) }).collect();
     let peak = course.iter().map(|c| c.1).fold(0., f64::max);
@@ -398,7 +449,7 @@ fn lamp(film: &Film, baked: &Baked) -> Option<Value> {
     let (lumens, color) = if film.looped { of(mean) } else { course.iter().find(|c| c.1 >= peak).map(|c| (c.1, c.2.clone()))? };
     let reach = (lumens * 0.0159 * 40.).sqrt().clamp(2., 200.);
     let at = film.lens.at;
-    let place = [at[0], at[1] + high, at[2]].map(|x| round(f64::from(x)));
+    let place = [at[0], at[1] + baked.up, at[2]].map(|x| round(f64::from(x)));
     let mut out = json!({"Light":{"color":color,"lumens":round(lumens),"radius":round(reach)},"place":place});
     if !film.looped {
         out["keys"] = keys(&course, peak, film.seconds).into_iter().map(|(at, lumens, color)| json!({"at":round(f64::from(at)),"lumens":round(lumens),"color":color})).collect();
@@ -423,6 +474,36 @@ fn keys(course: &[(f32, f64, String)], peak: f64, seconds: f32) -> Vec<(f32, f64
     }
     out.push(all[all.len() - 1].clone());
     out
+}
+fn lamp_of(effect: &str) -> String {
+    format!("{effect}-light")
+}
+/// How high above the film's place its lamp goes: where the light comes from on
+/// average. Right above burning logs these would shade everything around, so
+/// there it goes as far above them as they reach to a side. In a room, or under
+/// anything else that is higher than the fire, it stays.
+fn above(doc: &Doc, at: [f32; 3], high: f32) -> f32 {
+    use glam::Vec3;
+    let lamp = Vec3::from(at) + Vec3::Y * high;
+    let lift = doc.colliders.iter().filter_map(|c| {
+        let sides = [Vec3::X, Vec3::Z].map(|d| (c.body.along(d), lamp.dot(d)));
+        let side = sides.iter().map(|((a, b), _)| (b - a) * 0.5).fold(f32::MAX, f32::min);
+        let top = c.body.along(Vec3::Y).1;
+        (top <= lamp.y && sides.iter().all(|((a, b), x)| (a..=b).contains(&x))).then_some(top + side - lamp.y)
+    });
+    // Not above the flames of a fire on something wide.
+    high + lift.fold(0., f32::max).min(high)
+}
+/// A lamp that somebody else put where the fire of an effect is, or `lift`
+/// lower, where earlier bakes said that it is.
+fn standing(p: &Project, effect: &str, at: [f32; 3], lift: f32, radius: f32) -> Option<String> {
+    let own = lamp_of(effect);
+    let beside = p.scene.entities.iter().find(|e| e.id == effect).and_then(|e| e.parent.clone());
+    let near = |e: &world::Entity| {
+        let from = glam::Vec3::from(e.components.transform.translation) - glam::Vec3::from(at);
+        from.length().min((from + glam::Vec3::Y * lift).length()) <= (radius * 0.25).max(0.1)
+    };
+    p.scene.entities.iter().find(|e| e.components.light.is_some() && e.id != own && e.parent == beside && near(e)).map(|e| e.id.clone())
 }
 /// Put the lamp beside its effect. One that changes needs a behavior, which the
 /// project gets once. A game without `play.sdk` has none and gets no lamp.
@@ -449,7 +530,7 @@ fn light(p: &mut Project, effect: &str, light: &Value, at: [f32; 3]) -> Result<b
             e.components.driver.get_or_insert_with(Default::default);
         }
     }
-    let id = format!("{effect}-light");
+    let id = lamp_of(effect);
     let mut new: world::Entity = serde_json::from_value(json!({"id":id,"name":id,"components":components}))?;
     new.parent = p.scene.entities.iter().find(|e| e.id == effect).and_then(|e| e.parent.clone());
     match p.scene.entities.iter_mut().find(|e| e.id == id) {
@@ -502,7 +583,17 @@ fn notices(doc: &Doc, run: &crate::order::Run, film: &Film, wish: &Wish) -> Vec<
     let middle = right.dot(film.lens.at.into());
     let sides = run.moments.iter().filter_map(|m| m.visible).map(|b| lens::along(b, right)).fold([0f32; 2], |[l, r], (a, b)| [l.max(middle - a), r.max(b - middle)]);
     if sides[0].max(sides[1]) > 2. * sides[0].min(sides[1]) {
-        told.push(format!("The gas leans {:.1} m to one side, so much of every picture is empty. The film is mirrored to agree with the sun, so it can lean either way in a game. Less wind in the recipe suits a film better.", sides[0].max(sides[1])));
+        let mirrored = if wish.hide { "" } else { " The film is mirrored to agree with the sun, so it can lean either way in a game." };
+        told.push(format!("The gas leans {:.1} m to one side, so much of every picture is empty.{mirrored} Less wind in the recipe suits a film better.", sides[0].max(sides[1])));
+    }
+    let within = |s: &crate::doc::Source, c: &crate::doc::Collider| {
+        let at = glam::Vec3::from(s.body.at);
+        matches!(c.body.shape, Shape::Model(_)) && !matches!(s.body.shape, Shape::Model(_)) && [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].iter().all(|d| { let (a, b) = c.body.along(*d); (a..=b).contains(&at.dot(*d)) })
+    };
+    if wish.hide {
+        told.push(format!("The film leaves out what the colliders hide from its side and stands before them, so it fits views from about there and no others. It is lit from the {}, where the sun of this game stands. Bake again if you move that to the other side.", if wish.right { "right" } else { "left" }));
+    } else if let Some((s, c)) = doc.sources.iter().flat_map(|s| doc.colliders.iter().map(move |c| (s, c))).find(|(s, c)| within(s, c)) {
+        told.push(format!("The source `{}` is inside the model `{}`, and the film shows the gas in there too. If walls hide it, hide: true films only what can be seen from `view`.", s.name, c.name));
     }
     if !film.looped && run.moments.first().is_some_and(|m| m.visible.is_some()) {
         told.push("The recipe does not loop, so the emitter plays it once. repeat({ seconds, blend }) makes a fire or a plume that stays.".to_owned());
@@ -558,9 +649,17 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         return Err(explain(Fault::new("bad_path", "`path` names a picture beneath dist.").fix(format!("path: \"dist/{id}.png\""))));
     };
     let (mut sheet, motion) = largest(&assets::bytes(&db.root, asset)?)?;
+    let mut about = asset.settings["film"].clone();
+    let played = about["emitter"]["simulation"]["sheet"].clone();
+    let number = |key: &str| played[key].as_f64().unwrap_or_default() as f32;
+    let fire = Fire { strength: number("fire"), color: played.opt("fireColor").and_then(film::bytes).unwrap_or(Fire::NONE.color) };
     // One picture holds all: heat goes to green, which says nothing in a game.
-    for (p, h) in sheet.rgba.chunks_exact_mut(4).zip(&sheet.heat) {
-        p[1] = *h;
+    // Where a film has its brightness apart, that is the heat which is as bright.
+    let split = played.flag("fireMap") && fire.strength > 0.;
+    let flames: Vec<film::Rgb> = if split { sheet.heat.iter().zip(&sheet.bright).map(|(h, b)| fire.shown(*h, *b)).collect() } else { vec![] };
+    let green = if split { fire.heats(&flames) } else { sheet.heat };
+    for (p, h) in sheet.rgba.chunks_exact_mut(4).zip(green) {
+        p[1] = h;
     }
     let edge = sheet.edge;
     let png = |texels: Vec<u8>| -> Result<Vec<u8>> {
@@ -569,21 +668,29 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
         Ok(png)
     };
-    let mut about = asset.settings["film"].clone();
     about["channels"] = json!({
-        "red": "sunlight from the left that reaches the smoke, as its square root",
+        "red": format!("sunlight from the {} that reaches the smoke, as its square root", if played.flag("sunRight") { "right" } else { "left" }),
         "green": "heat, 0 to 1, which the emitter shows by fire and fireColor",
         "blue": "light of the sky, as its square root",
         "alpha": "how much it hides, not multiplied into the others",
     });
     let mut all = vec![(path.to_owned(), png(sheet.rgba)?), (format!("{stem}.json"), vec![])];
-    if let Some(reach) = about["emitter"]["simulation"]["sheet"]["motion"].as_f64() {
+    if let Some(reach) = played["motion"].as_f64() {
         all.push((format!("{stem}-motion.png"), png(motion)?));
         about["motion"] = json!({
             "red": "motion to the right on the way to the next frame, 128 for none",
             "green": "motion down, 128 for none",
             "reach": reach,
             "unit": "share of a frame that 127 steps stand for",
+        });
+    }
+    if split {
+        let most = flames.iter().flatten().copied().fold(1e-6f32, f32::max);
+        all.push((format!("{stem}-fire.png"), png(flames.iter().flat_map(|c| { let [r, g, b] = film::color(c.map(|x| x / most)); [r, g, b, 255] }).collect())?));
+        about["fire"] = json!({
+            "red, green, blue": "light of the fire in its own color, as its square root",
+            "full": round(f64::from(most)),
+            "unit": "brightness that 255 stands for, in the light of the engine",
         });
     }
     all[1].1 = serde_json::to_vec_pretty(&about)?;
@@ -603,4 +710,24 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         store::event(sql, OP, &s.actor, &json!({"asset":id,"revision":revision}))?;
         Ok(json!({"asset":id,"revision":revision,"files":files.iter().map(|(name, _, data)| json!({"path":name,"bytes":data.len()})).collect::<Vec<_>>()}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_lamp_stands_clear_of_what_burns_but_stays_in_its_room() {
+        let up = |collider: &str, high: f32| {
+            let source = format!("fluid({{ cell: 0.05 }})\nsource(\"fire\", sphere(0.2), {{ fuel: 1, heat: 1300 }})\n{collider}");
+            above(&crate::recipe::run(&source, &Default::default()).unwrap().doc, [0.; 3], high)
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} and not {b}");
+        near(up("", 0.25), 0.25);
+        // Logs 0.2 m high and 0.6 by 0.8 m wide.
+        near(up("collider(\"logs\", box(0.6, 0.2, 0.8).at(0, 0.1, 0))", 0.25), 0.2 + 0.3);
+        // Beside them, below a roof, and on a floor.
+        near(up("collider(\"logs\", box(0.6, 0.2, 0.8).at(2, 0.1, 0))", 0.25), 0.25);
+        near(up("collider(\"roof\", box(3, 0.2, 3).at(0, 2, 0))", 0.25), 0.25);
+        near(up("collider(\"floor\", box(50, 0.2, 50).at(0, -0.1, 0))", 0.25), 0.5);
+    }
 }

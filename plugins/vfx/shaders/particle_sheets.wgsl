@@ -28,7 +28,7 @@ fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{
     if sheet_flag(s,SHEET_GAS){
         // Turn the lit side of the film to the side of the picture where the sun stands.
         let right=vec3f(f.clip[0][0],f.clip[1][0],f.clip[2][0]);
-        flip=(dot(right,f.sun.xyz)>0.)!=sheet_flag(s,SHEET_SUN_RIGHT);
+        flip=!sheet_flag(s,SHEET_ONE_SIDED)&&(dot(right,f.sun.xyz)>0.)!=sheet_flag(s,SHEET_SUN_RIGHT);
         out.key=a.color.rgb*sunlight()*GAS_SUN;
         out.rgba=vec4f(a.color.rgb*ambient,a.color.w);
     }else{
@@ -46,7 +46,7 @@ fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{
     out.form=vec4f(a.shape.x,a.shape.w,max(config.y,log2(max(.001,span*config.w))-.36),0.);
     return out;
 }
-struct SheetTexel{color:vec4f,heat:f32,motion:vec2f}
+struct SheetTexel{color:vec4f,heat:f32,bright:f32,motion:vec2f}
 fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32)->SheetTexel{
     var color:vec4f;
     var response:vec4f;
@@ -54,7 +54,7 @@ fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32)->SheetTexel{
         color=textureSampleLevel(surface_colors,tile,uv,i32(slot),lod);
         response=textureSampleLevel(surface_responses,tile,uv,i32(slot),lod);
     }
-    return SheetTexel(vec4f(rgb(color.rgb),color.a),response.w,response.xy);
+    return SheetTexel(vec4f(rgb(color.rgb),color.a),response.w,response.z,response.xy);
 }
 // `way` is a way on the frame, in shares of it, right and down.
 fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:f32)->SheetTexel{
@@ -89,7 +89,8 @@ fn sheet_color(v:Billboard)->vec4f{
         let next=select(min(now+1.,last),select(now+1.,0.,now>=last),sheet_flag(s,SHEET_LOOP));
         let on=(1.-part)*way*(sheet_width(s,now)/sheet_width(s,next));
         let other=sheet_picture(s,config,next,width,v.local,on,v.form.z);
-        picture=SheetTexel(mix(picture.color,other.color,part),mix(picture.heat,other.heat,part),vec2f(0.));
+        picture=SheetTexel(mix(picture.color,other.color,part),mix(picture.heat,other.heat,part),
+            mix(picture.bright,other.bright,part),vec2f(0.));
     }
     if !sheet_flag(s,SHEET_GAS){return vec4f(v.rgba.rgb*picture.color.rgb,v.rgba.a*picture.color.a);}
     let cover=picture.color.a;
@@ -97,7 +98,10 @@ fn sheet_color(v:Billboard)->vec4f{
     // Cooler gas is deeper and purer in colour, the hottest nearly white.
     let c=s.fire.rgb;
     let h=picture.heat;
-    let flame=s.fire.w*(c*c*.09*smoothstep(.02,.25,h)+c*.36*smoothstep(.22,.52,h)
+    // The lowest steps are dark, as compressed blocks cannot keep air at exactly nothing.
+    let step=max(0.,(picture.bright*255.-4.)/251.);
+    let bright=select(1.,step*step,sheet_flag(s,SHEET_FIRE_MAP));
+    let flame=bright*s.fire.w*(c*c*.09*smoothstep(.02,.25,h)+c*.36*smoothstep(.22,.52,h)
         +sqrt(c)*.62*smoothstep(.48,.78,h)+mix(sqrt(c),vec3f(1.),.8)*.62*smoothstep(.76,1.,h));
     // Fire shows against a bright scene too, so it hides what is behind it.
     let hide=max(cover,.9*sat(max(flame.r,max(flame.g,flame.b))*1.4));

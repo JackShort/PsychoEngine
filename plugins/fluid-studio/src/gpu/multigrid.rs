@@ -3,7 +3,11 @@
 //! A V-cycle over levels of bricks: 8 bricks of one level share one of the
 //! next, whose cells are twice as large. Open air around the bricks has
 //! pressure 0. A coarse cell is open air if any of its 8 cells is, and solid
-//! only if all are, as McAdams, Sifakis and Teran 2010 do.
+//! only if all are, as McAdams, Sifakis and Teran 2010 do. A coarse cell also
+//! keeps how far each of its sides is open. Without that every wall one cell
+//! thick would be gone on the next level, and the pressure in a closed room
+//! would take several times as many rounds. A wall in the middle of a coarse
+//! cell is still lost there.
 use super::device::{Gpu, Kernel, Work};
 use crate::volume::{CELLS, Table};
 use wgpu::Buffer;
@@ -14,7 +18,8 @@ pub struct Grid {
     gather: Kernel,
     gather_kinds: Kernel,
     spread: Kernel,
-    colors: [Buffer; 2],
+    /// For red and black, on the finest level and on the others.
+    colors: [[Buffer; 2]; 2],
     levels: Vec<Level>,
     /// Levels in use now.
     used: usize,
@@ -66,7 +71,8 @@ impl Level {
             children: gpu.buffer("children", (room * 8 * 4) as u64),
             parents: gpu.buffer("parents", (room * 4) as u64),
         };
-        gpu.queue.write_buffer(&out.kinds, (CELLS * 4) as u64, bytemuck::cast_slice(&[2u32; CELLS]));
+        // Open air has all sides open, the ground none.
+        gpu.queue.write_buffer(&out.kinds, 0, bytemuck::cast_slice(&[[0xffff_ff00u32; CELLS], [2; CELLS]]));
         out
     }
 }
@@ -98,7 +104,7 @@ impl Grid {
             gather: of("gather", include_str!("../shaders/coarser.wgsl"), "gather", "urrrrrww"),
             gather_kinds: of("gather kinds", include_str!("../shaders/coarser_kinds.wgsl"), "gather_kinds", "urrrrrw"),
             spread: of("spread", include_str!("../shaders/finer.wgsl"), "spread", "urrrrrrw"),
-            colors: [0u32, 1].map(|c| gpu.uniform(&[c, 0, 0, 0])),
+            colors: [1u32, 0].map(|first| [0u32, 1].map(|c| gpu.uniform(&[c, first, 0, 0]))),
             levels: vec![],
             used: 0,
             parents: gpu.buffer("parents", 16),
@@ -122,6 +128,7 @@ impl Grid {
             let table = Table::new(places.iter().copied());
             let mut parents = vec![0u32; below.iter().map(|b| b.1 as usize + 1).max().unwrap_or(0)];
             let mut children = vec![0u32; room * 8];
+            children[8..16].fill(1);
             for (p, slot) in &below {
                 let up = table.get(p.map(|x| x >> 1)).unwrap_or(0);
                 let eighth = (p[0] & 1 | (p[1] & 1) << 1 | (p[2] & 1) << 2) as u32;
@@ -161,12 +168,15 @@ impl Grid {
         for l in 0..self.used {
             let v = &self.levels[l];
             let below = if l == 0 { fine.kinds } else { &self.levels[l - 1].kinds };
-            work.bricks(&self.gather_kinds, &[&self.colors[0], &v.links, &v.list, below, &v.children, below, &v.kinds], v.count);
+            work.bricks(&self.gather_kinds, &[self.color(l, 0), &v.links, &v.list, below, &v.children, below, &v.kinds], v.count);
         }
     }
-    fn sweep(&self, work: &mut Work, v: &Fine, first: usize) {
+    fn color(&self, level: usize, color: usize) -> &Buffer {
+        &self.colors[level.min(1)][color]
+    }
+    fn sweep(&self, work: &mut Work, level: usize, v: &Fine, first: usize) {
         for c in [first, 1 - first] {
-            work.bricks(&self.relax, &[&self.colors[c], v.links, v.list, v.kinds, v.pressure, v.want, v.rest], v.count);
+            work.bricks(&self.relax, &[self.color(level, c), v.links, v.list, v.kinds, v.pressure, v.want, v.rest], v.count);
         }
     }
     pub fn cycle(&self, work: &mut Work, fine: &Fine) {
@@ -178,23 +188,23 @@ impl Grid {
         for l in 0..self.used {
             let v = at(l);
             for _ in 0..2 {
-                self.sweep(work, &v, 0);
+                self.sweep(work, l, &v, 0);
             }
-            work.bricks(&self.missing, &[&self.colors[0], v.links, v.list, v.kinds, v.pressure, v.want, v.rest], v.count);
+            work.bricks(&self.missing, &[self.color(l, 0), v.links, v.list, v.kinds, v.pressure, v.want, v.rest], v.count);
             let up = &self.levels[l];
-            work.bricks(&self.gather, &[&self.colors[0], &up.links, &up.list, &up.kinds, &up.children, v.rest, &up.want, &up.pressure], up.count);
+            work.bricks(&self.gather, &[self.color(l, 0), &up.links, &up.list, &up.kinds, &up.children, v.rest, &up.want, &up.pressure], up.count);
         }
         let top = at(self.used);
         for _ in 0..20 {
-            self.sweep(work, &top, 0);
+            self.sweep(work, self.used, &top, 0);
         }
         for l in (0..self.used).rev() {
             let v = at(l);
             let up = &self.levels[l];
             let parents = if l == 0 { &self.parents } else { &self.levels[l - 1].parents };
-            work.bricks(&self.spread, &[&self.colors[0], &up.links, v.list, &up.kinds, parents, &up.pressure, v.kinds, v.pressure], v.count);
+            work.bricks(&self.spread, &[self.color(l, 0), &up.links, v.list, &up.kinds, parents, &up.pressure, v.kinds, v.pressure], v.count);
             for _ in 0..2 {
-                self.sweep(work, &v, 1);
+                self.sweep(work, l, &v, 1);
             }
         }
     }

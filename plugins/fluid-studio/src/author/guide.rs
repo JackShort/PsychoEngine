@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 const TEXT: &str = include_str!("guide.md");
 /// What `guide` lists. The first is the way in.
-pub const TOPICS: &[&str] = &["fluid", "fluid api", "fluid smoke", "fluid fire", "fluid explosions", "fluid loops", "fluid games", "fluid checks"];
+pub const TOPICS: &[&str] = &["fluid", "fluid api", "fluid smoke", "fluid fire", "fluid explosions", "fluid loops", "fluid models", "fluid games", "fluid checks"];
 
 pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     let own = ["smoke", "fire", "flame", "flames", "explosion", "explosions", "steam", "campfire", "chimney", "fireball", "soot", "plume", "volumetric", "gas", "simulation", "simulate"];
@@ -41,6 +41,7 @@ pub fn schema(op: &str, root: &mut Value) {
             say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
             say("light", "false puts no lamp beside the emitter of `entity`.".into());
             say("view", format!("The side it is filmed from: a name ({}) or {{azimuth, elevation}}. From the front at the height of the gas by default.", names.join(", ")));
+            say("hide", "true leaves out the gas that colliders hide from `view`, such as the smoke inside a house, and puts the emitter before them. Such a film fits views from about there.".into());
             say("frames", "Pictures in the film, 64 by default and 128 for more than 5 s. The particle blends each into the next.".into());
             say("ease", "From 1 to 8, for what does not loop. Above 1 the start gets more pictures than the end, 1.5 to 2 for an explosion. The film keeps its true speed. Default 1.".into());
             say("size", "Edge of the whole sheet in pixels at the most, 2048 by default.".into());

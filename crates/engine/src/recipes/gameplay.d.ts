@@ -155,6 +155,10 @@ interface EmitterSheet {
   gas?:boolean,
   /** With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun. */
   sunRight?:boolean,
+  /** With gas: the surface's roughness says how bright the fire is at each place, and metallic only which colour it has. */
+  fireMap?:boolean,
+  /** With gas: never mirrored, for a film that fits one side of a thing beside it, such as smoke from a window. */
+  oneSided?:boolean,
   /** With gas: brightness of what is hot, default 5. */
   fire?:number,
   /** With gas: colour of what is hot, default "#ff7e23". */

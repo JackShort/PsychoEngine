@@ -1,9 +1,13 @@
 //! Pictures of a [`Volume`]: smoke and fire on a plain stage, or what one of
 //! its fields holds. It reads the volume as files keep it and nothing of the
 //! simulator, so a picture never depends on how the volume came about.
-use super::device::{Gpu, Kernel, ROW, Res};
+use super::{
+    device::{Gpu, Kernel, ROW, Res},
+    solver::packed,
+};
 use crate::{
     doc::{Doc, Shape, Stage},
+    mesh::{Field, Stand},
     order::{Camera, Channel, Range},
     volume::{self, CELLS, EDGE, Volume},
 };
@@ -69,17 +73,17 @@ const PLACES: i64 = 1 << 26;
 pub enum Lamps {
     /// As the recipe's look says.
     Stage,
-    /// For sheets of gas: a red sun left of a camera at this azimuth and a
-    /// blue sky, each of strength 1, on smoke as bright as the recipe's but
+    /// For sheets of gas: a red sun left of a camera at this azimuth, or to
+    /// its right, and a blue sky, each of strength 1, on smoke as bright as the recipe's but
     /// without its hue. So one picture tells how much of either reaches the gas.
-    Left(f32),
+    Beside { azimuth: f32, right: bool },
     /// Nothing but its own fire, on smoke of the recipe's color.
     Fire,
 }
 impl Lamps {
     pub fn of(channel: Channel, camera: &Camera) -> Self {
         match channel {
-            Channel::Gas | Channel::Light => Self::Left(camera.azimuth),
+            Channel::Gas | Channel::Light => Self::Beside { azimuth: camera.azimuth, right: camera.right },
             Channel::Glow => Self::Fire,
             _ => Self::Stage,
         }
@@ -169,6 +173,7 @@ pub struct Scene {
     bent: Buffer,
     lamps: Buffer,
     things: Buffer,
+    fields: Buffer,
     view: View,
     /// The top of the scale for each channel.
     tops: [f32; 10],
@@ -179,7 +184,7 @@ impl<'a> Painter<'a> {
     pub fn new(gpu: &'a Gpu) -> Res<Self> {
         let (look, glow) = (include_str!("../shaders/look.wgsl"), include_str!("../shaders/glow.wgsl"));
         let light = [look, include_str!("../shaders/light.wgsl"), glow].concat();
-        let draw = [look, include_str!("../shaders/things.wgsl"), include_str!("../shaders/draw.wgsl"), include_str!("../shaders/fine.wgsl"), glow].concat();
+        let draw = [look, include_str!("../shaders/things.wgsl"), include_str!("../shaders/model.wgsl"), include_str!("../shaders/draw.wgsl"), include_str!("../shaders/fine.wgsl"), glow].concat();
         let skin = [look, include_str!("../shaders/skin.wgsl")].concat();
         let bodies = bodies();
         let out = Self {
@@ -191,7 +196,7 @@ impl<'a> Painter<'a> {
             soften: gpu.kernel("soften", &skin, "soften", "urrrrrwrw"),
             bend: gpu.kernel("bend", &skin, "bend", "urrrrrwrw"),
             sharp: gpu.kernel("sharp", &[look, include_str!("../shaders/sharp.wgsl")].concat(), "sharp", "urrrrrw"),
-            draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrwrr"),
+            draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrwrrr"),
             bumps: std::cell::OnceCell::new(),
             body: gpu.filled("black bodies", &bodies),
             bodies,
@@ -216,11 +221,11 @@ impl<'a> Painter<'a> {
         let bricks = v.places.len().max(1);
         let mut at = light(stage(doc));
         let mut color = doc.look.smoke;
-        if let Lamps::Left(azimuth) = lamps {
+        if let Lamps::Beside { azimuth, right } = lamps {
             // A little above and before the camera, so that the lit side shows.
             let a = azimuth.to_radians();
             let (left, near) = (Vec3::new(a.cos(), 0., a.sin()), Vec3::new(a.sin(), 0., -a.cos()));
-            at = Light { sun: left * 0.8 + near * 0.35 + Vec3::Y * 0.5, sunlight: Vec3::X, zenith: Vec3::Z, horizon: Vec3::Z, fire: 0., back: 0. };
+            at = Light { sun: left * if right { -0.8 } else { 0.8 } + near * 0.35 + Vec3::Y * 0.5, sunlight: Vec3::X, zenith: Vec3::Z, horizon: Vec3::Z, fire: 0., back: 0. };
             // Dark smoke swallows light at every bounce and so keeps deep shade,
             // where white smoke lights up its own.
             color = [color.iter().sum::<f32>() / 3.; 3];
@@ -228,6 +233,7 @@ impl<'a> Painter<'a> {
         if lamps == Lamps::Fire {
             at = Light { sunlight: Vec3::ZERO, zenith: Vec3::ZERO, horizon: Vec3::ZERO, fire: 1., back: 0., ..at };
         }
+        let (things, fields) = things(doc, v)?;
         let edge = v.cell * EDGE as f32;
         let low = Vec3::from(v.origin) + Vec3::from(min.map(|x| x as f32)) * edge;
         let (lo, hi) = (Vec3::from(range.0), Vec3::from(range.1));
@@ -275,7 +281,8 @@ impl<'a> Painter<'a> {
             around: gpu.buffer("around", (bricks * 64 * 16) as u64),
             bent: gpu.buffer("bent", if detail.is_some() { (bricks * 64 * 48) as u64 } else { 16 }),
             lamps: gpu.filled("lamps", &if fires.is_empty() { vec![Lamp::default()] } else { fires }),
-            things: gpu.filled("things", &things(doc, v.time)),
+            things: gpu.filled("things", &things),
+            fields: gpu.filled("fields", &fields),
             view,
             tops: [0., top(0) * round * 0.5, top(1), top(2), fast, turning, top(0), 0., 0., 0.].map(|t: f32| t.max(1e-6)),
             heat: top(1),
@@ -313,7 +320,7 @@ impl<'a> Painter<'a> {
             let mut w = gpu.work();
             w.run(&self.gather, &[&set, &scene.table, &scene.most, &lit, &list, &scene.shade, from, to, &self.body], [groups[0], groups[1], 1]);
             w.go();
-            gpu.finish()?;
+            gpu.fetch(&[])?;
         }
         Ok(scene)
     }
@@ -412,7 +419,7 @@ impl<'a> Painter<'a> {
         }
         view.eye = eye.extend(tall).to_array();
         view.right = right.extend(aspect).to_array();
-        view.up = up.extend(channel as u32 as f32).to_array();
+        view.up = up.extend((channel as u32 + if camera.hide { 32 } else { 0 }) as f32).to_array();
         let most = scene.tops[channel as usize];
         view.ahead = ahead.extend(most).to_array();
         view.zenith[3] = scene.heat;
@@ -428,7 +435,7 @@ impl<'a> Painter<'a> {
                 let mut w = gpu.work();
                 w.run(
                     &self.draw,
-                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &self.body, &scene.lamps, &scene.things, &image, &scene.bent, bumps],
+                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &self.body, &scene.lamps, &scene.things, &image, &scene.bent, bumps, &scene.fields],
                     [width.div_ceil(8), ROWS.min(height - row).div_ceil(8), 1],
                 );
                 w.go();
@@ -469,29 +476,44 @@ fn apart([r, g, b, a]: [f32; 4]) -> [f32; 4] {
     [curve(r), g / a.max(1e-4), curve(b), a]
 }
 /// The colliders, in the simulator's form.
-fn things(doc: &Doc, time: f32) -> Vec<[[f32; 4]; 9]> {
-    let mut out: Vec<[[f32; 4]; 9]> = doc
+type Things = Vec<[[f32; 4]; 9]>;
+fn things(doc: &Doc, v: &Volume) -> Res<(Things, Vec<[u32; 4]>)> {
+    let time = v.time;
+    let mut fields = vec![];
+    let mut out = doc
         .colliders
         .iter()
         .map(|c| {
-            let (kind, size) = match c.body.shape {
-                Shape::Sphere { radius } => (0., [radius, 0., 0., 0.]),
-                Shape::Box { size: [x, y, z] } => (1., [x, y, z, 0.]),
-                Shape::Capsule { radius, height } => (2., [radius, height, 0., 0.]),
-                Shape::Ring { radius, thick } => (3., [radius, thick, 0., 0.]),
-                Shape::Cone { radius, top, height } => (4., [radius, top, height, 0.]),
+            let (kind, size) = match &c.body.shape {
+                Shape::Sphere { radius } => (0., [*radius, 0., 0., 0.]),
+                Shape::Box { size: [x, y, z] } => (1., [*x, *y, *z, 0.]),
+                Shape::Capsule { radius, height } => (2., [*radius, *height, 0., 0.]),
+                Shape::Ring { radius, thick } => (3., [*radius, *thick, 0., 0.]),
+                Shape::Cone { radius, top, height } => (4., [*radius, *top, *height, 0.]),
+                Shape::Model(m) => {
+                    let solid = m.solid.as_ref().ok_or("a model was not loaded")?;
+                    let (at, speed) = c.body.place(time);
+                    let stand = Stand { solid, time: time * m.pace, pace: m.pace, scale: Vec3::from(m.scale), turn: c.body.rotation(), at: at - Vec3::from(v.origin), speed, cell: v.cell };
+                    fields.push(Field::new(&stand, 3., false)?);
+                    // Between cells a wall thinner than they are would have holes.
+                    // The simulator makes it about as thick as this.
+                    let grown = if m.thick() < 2. * v.cell { 0.75 * v.cell } else { 0. };
+                    (5., [2. * (fields.len() - 1) as f32, grown, v.cell, 0.])
+                }
             };
             let mut row = [[0.; 4]; 9];
             row[0] = c.body.place(time).0.extend(kind).to_array();
             row[1] = size;
             row[2] = c.body.rotation().conjugate().to_array();
-            row
+            // Where its cells are counted from.
+            row[3] = Vec3::from(v.origin).extend(0.).to_array();
+            Ok(row)
         })
-        .collect();
+        .collect::<Res<Things>>()?;
     if out.is_empty() {
         out.push([[0.; 4]; 9]);
     }
-    out
+    Ok((out, packed(&fields.iter().collect::<Vec<_>>())))
 }
 impl Picture {
     pub fn png(&self) -> Res<Vec<u8>> {

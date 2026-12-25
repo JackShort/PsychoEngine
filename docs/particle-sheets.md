@@ -34,8 +34,11 @@ A film with its light painted in fits one time of day. With `gas: true` the fram
 | Blue | Light from the sky that reaches it |
 | Alpha | How much it hides |
 | Metallic | Its heat, 0 to 1 |
+| Roughness | With `fireMap`, how bright its fire is |
 
-The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds the lamps nearby. Heat glows by `fire` in `fireColor`: cool gas deep and dark, the hottest nearly white. Film the gas with the sun to its left, or set `sunRight`. The picture is mirrored when the scene's sun stands on the other side.
+The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds the lamps nearby. Heat glows by `fire` in `fireColor`: cool gas deep and dark, the hottest nearly white. Film the gas with the sun to its left, or set `sunRight`. The picture is mirrored when the scene's sun stands on the other side. `oneSided: true` prevents that for a film that fits one side of a thing beside it, such as smoke from a window.
+
+Heat alone makes thin fire dark red, as each brightness has one colour. With `fireMap: true` heat is only the colour, and the roughness map says how much of the brightness is left: a value of 128 is a quarter, as the square of (value - 4) / 251. Thin yellow fire then stays yellow, and embers in the film of a flash keep their shades. It takes no more memory or reads. Without the field nothing reads that map.
 
 `fluid.bake` makes such a film from a [simulated fire or smoke](fluid-studio.md), with an emitter that fits it. To film gas from elsewhere, render the red and blue passes with one lamp each and a white smoke. The channels are read as colour, so store them with the usual sRGB curve.
 

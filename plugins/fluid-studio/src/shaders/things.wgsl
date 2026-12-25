@@ -1,7 +1,7 @@
 // Shapes of sources and colliders, sources first.
 struct Thing{
  at:vec4f,       // middle, kind
- size:vec4f,
+ size:vec4f,     // of a model: where its field begins, and how far a source reaches
  turn:vec4f,     // from the world to the shape
  speed:vec4f,    // of the shape itself; w: how far it reaches at most
  gives:vec4f,    // smoke, heat, fuel; w: each second instead of kept
@@ -17,6 +17,7 @@ fn away(t:Thing,at:vec3f)->f32{
   case 0u:{return length(p)-s.x;}
   case 1u:{let q=abs(p)-s.xyz*.5;return length(max(q,vec3f(0.)))+min(max(q.x,max(q.y,q.z)),0.);}
   case 2u:{return length(p-vec3f(0.,clamp(p.y,-s.y*.5,s.y*.5),0.))-s.x;}
+  case 5u:{return model_away(t,at);}
   case 3u:{return length(vec2f(length(p.xz)-s.x,p.y))-s.y;}
   default:{
    // A cone cut off flat, after the distance to its outline in the plane.

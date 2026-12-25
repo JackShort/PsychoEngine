@@ -6,6 +6,7 @@ use crate::{
         draw::{Lamps, Painter, Scene},
         solver::{Stop, Take},
     },
+    mesh,
     order::{self, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
     volume::Volume,
 };
@@ -14,6 +15,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -37,20 +39,25 @@ fn say(word: &Word) -> Res<()> {
 }
 
 pub fn work(gpu: &Gpu, folder: &Path, say: &mut dyn FnMut(&Word) -> Res<()>) -> Res<()> {
-    let order: Order = serde_json::from_slice(&fs::read(folder.join(ORDER)).map_err(text)?).map_err(text)?;
+    let mut order: Order = serde_json::from_slice(&fs::read(folder.join(ORDER)).map_err(text)?).map_err(text)?;
+    for (_, m) in order.doc.models_mut() {
+        let data = fs::read(order.run.join(mesh::file(&m.file))).map_err(|e| format!("the model `{}` cannot be read: {e}", m.name))?;
+        let mesh = mesh::Mesh::read(&data).ok_or_else(|| format!("the model `{}` is broken", m.name))?;
+        m.solid = Some(Arc::new(mesh::Solid::new(mesh, m.hollow)));
+    }
     let frames = order.frames();
     let known = fs::read(order.run.join(RUN)).ok().and_then(|b| serde_json::from_slice::<Run>(&b).ok());
     let run = match known.filter(|r| ready(r, &order, &frames)) {
         Some(run) => run,
-        None => simulate(gpu, &order, &frames, say)?,
+        None => gpu.whole(|| simulate(gpu, &order, &frames, say))?,
     };
     let range = run.range.unwrap_or(([-0.5, 0., -0.5], [0.5, 1., 0.5]));
-    let mut easel = Easel { painter: Painter::new(gpu)?, order: &order, folder, range, tops: vec![0.; order.shots.len()], done: 0 };
+    let mut easel = Easel { gpu, painter: Painter::new(gpu)?, order: &order, folder, range, tops: vec![0.; order.shots.len()], done: 0 };
     let mut shown: Vec<u32> = order.shots.iter().map(|s| s.frame).filter(|f| *f < end(&run)).collect();
     shown.sort_unstable();
     shown.dedup();
     if order.passing && shown.iter().any(|f| !run.kept.contains(f)) {
-        replay(gpu, &mut easel, &shown, &run, say)?;
+        gpu.whole(|| replay(gpu, &mut easel, &shown, &run, say))?;
     } else {
         for frame in shown.iter().filter(|f| run.kept.contains(f)) {
             let data = fs::read(order.run.join(order::volume(*frame))).map_err(text)?;
@@ -70,6 +77,7 @@ fn ready(run: &Run, order: &Order, frames: &[u32]) -> bool {
 }
 
 struct Easel<'a> {
+    gpu: &'a Gpu,
     painter: Painter<'a>,
     order: &'a Order,
     folder: &'a Path,
@@ -85,14 +93,14 @@ impl Easel<'_> {
             say(&Word::Drawing { done: self.done, of: self.order.shots.len() })?;
             let lamps = Lamps::of(*channel, camera);
             if !lit.iter().any(|l| l.0 == lamps) {
-                lit.push((lamps, self.painter.scene(&self.order.doc, volume, self.range, lamps)?));
+                lit.push((lamps, self.gpu.whole(|| self.painter.scene(&self.order.doc, volume, self.range, lamps))?));
             }
             let Some((_, scene)) = lit.iter().find(|l| l.0 == lamps) else { continue };
             let pixels = if channel.film() {
-                let numbers = self.painter.numbers(scene, camera, *channel)?;
+                let numbers = self.gpu.whole(|| self.painter.numbers(scene, camera, *channel))?;
                 bytemuck::pod_collect_to_vec(&numbers.iter().map(|p| p.map(f16::from_f32)).collect::<Vec<_>>())
             } else {
-                let picture = self.painter.draw(scene, camera, *channel)?;
+                let picture = self.gpu.whole(|| self.painter.draw(scene, camera, *channel))?;
                 self.tops[i] = picture.most;
                 picture.rgba
             };
@@ -105,6 +113,7 @@ impl Easel<'_> {
 /// Simulate once more and draw the frames as they pass.
 fn replay(gpu: &Gpu, easel: &mut Easel, shown: &[u32], run: &Run, say: &mut dyn FnMut(&Word) -> Res<()>) -> Res<()> {
     let doc = &easel.order.doc;
+    easel.done = 0;
     let clock = Instant::now();
     let mut take = Take::new(gpu, doc)?;
     let last = (end(run) - 1).min(doc.frames());

@@ -3,7 +3,7 @@
 //!
 //! For authoring only. Three parts:
 //!
-//! - [`doc`], [`recipe`], [`order`] and [`volume`] are plain data: what a
+//! - [`doc`], [`recipe`], [`order`], [`mesh`] and [`volume`] are plain data: what a
 //!   recipe says, what to do with it, and the smoke that came out as sparse
 //!   bricks. They need nothing of the engine and no graphics card.
 //! - [`gpu`] and [`worker`], behind the feature `worker`, simulate and draw.
@@ -18,6 +18,7 @@
 //! ```
 pub mod doc;
 pub mod fault;
+pub mod mesh;
 pub mod order;
 pub mod recipe;
 pub mod volume;

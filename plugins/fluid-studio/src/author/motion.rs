@@ -1,7 +1,7 @@
 //! How what is seen on one picture of a film moves on to the next. With it a
 //! particle moves both pictures toward each other while it fades one into the
 //! other, so that fast gas does not show twice.
-use super::film::{Fire, Plane, Rgb, Scene, Sheet, screen};
+use super::film::{self, Fire, Plane, Rgb, Scene, Sheet, screen};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Cover, sun, sky and brightness of the fire, as the eye tells them apart.
@@ -187,20 +187,20 @@ impl Blend<'_> {
     fn under_way(&self, [a, b]: [usize; 2], part: f32, shares: [f32; 3], field: Option<&Field>) -> Vec<[u8; 3]> {
         let [w, h] = [self.sheet.edge / self.grid[0], self.sheet.edge / self.grid[1]].map(|x| x as usize);
         let [first, middle, last] = shares;
-        let look = |n: usize, p: [f32; 2]| -> [f32; 4] {
+        let look = |n: usize, p: [f32; 2]| -> [f32; 5] {
             let (x0, y0) = (n % self.grid[0] as usize * w, n / self.grid[0] as usize * h);
             let (x, y) = ((p[0] - 0.5).clamp(0., (w - 1) as f32), (p[1] - 0.5).clamp(0., (h - 1) as f32));
             let (i, j) = (x as usize, y as usize);
             let (u, v) = (x - i as f32, y - j as f32);
-            let mut sum = [0f32; 4];
+            let mut sum = [0f32; 5];
             for (i, j, weight) in [(i, j, (1. - u) * (1. - v)), (i + 1, j, u * (1. - v)), (i, j + 1, (1. - u) * v), (i + 1, j + 1, u * v)] {
                 let at = (y0 + j.min(h - 1)) * self.sheet.edge as usize + x0 + i.min(w - 1);
                 let c = &self.sheet.rgba[4 * at..4 * at + 4];
-                for (s, c) in sum.iter_mut().zip([c[0], c[2], c[3], self.sheet.heat[at]]) {
+                for (s, c) in sum.iter_mut().zip([c[0], c[2], c[3], self.sheet.heat[at], self.sheet.bright[at]]) {
                     *s += weight * f32::from(c) / 255.;
                 }
             }
-            [sum[0] * sum[0], sum[1] * sum[1], sum[2], sum[3]]
+            [sum[0] * sum[0], sum[1] * sum[1], sum[2], sum[3], sum[4]]
         };
         (0..w * h).map(|i| {
             let p = [(i % w) as f32 + 0.5, (i / w) as f32 + 0.5];
@@ -213,8 +213,8 @@ impl Blend<'_> {
                 }
             }
             let (x, y) = (look(a, at), look(b, to));
-            let t: [f32; 4] = std::array::from_fn(|k| x[k] + part * (y[k] - x[k]));
-            screen(Scene::DAY.show(t[0], t[1], t[2], self.fire.glow(t[3]), self.smoke))
+            let t: [f32; 5] = std::array::from_fn(|k| x[k] + part * (y[k] - x[k]));
+            screen(Scene::DAY.show(t[0], t[1], t[2], self.fire.glow(t[3]).map(|x| x * film::share(t[4])), self.smoke))
         }).collect()
     }
     /// How far pictures blended from their two neighbors are from the drawn

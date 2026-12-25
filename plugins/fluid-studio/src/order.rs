@@ -119,6 +119,12 @@ pub struct Camera {
     /// that near and distant gas have the same size. Then `zoom` has no effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<[f32; 2]>,
+    /// For films: leave out the gas that colliders hide from here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
+    /// For films: the sun stands to the right of the camera, not to its left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub right: bool,
     pub width: u32,
     pub height: u32,
 }

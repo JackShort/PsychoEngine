@@ -11,11 +11,13 @@ Needs scripts/native.sh and the engine. Takes a minute or two. Look at the
 pictures too, `--out` keeps them.
 """
 import argparse
+import base64
 import gzip
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import time
 
@@ -28,6 +30,51 @@ fluid({ cell: 0.04, seconds: 1 })
 ground()
 source("fire", sphere(0.2).at(0, 0.2, 0), { fuel: p.fuel, heat: 1300, smoke: 0.2 })
 """
+# A box 60 cm wide with walls of 1 cm, and a window towards -Z.
+HUT = """
+const board = material("board", { color: "#8a6a45" })
+const [w, open] = [0.6, WINDOW]
+const shell = box(w, w, w).at([0, w / 2, 0]).cut(box(w - 0.02, w - 0.02, w - 0.02).at([0, w / 2, 0]))
+part("hut", (open ? shell.cut(box(open, open, 0.2).at([0, w * 0.55, -w / 2])) : shell).paint(board))
+"""
+INSIDE = """
+fluid({ cell: 0.03, seconds: 1 })
+collider("hut", model("hut"))
+source("smoke", sphere(0.1).at(0, 0.2, 0), { smoke: 1, heat: 300 })
+"""
+SWEPT = """
+fluid({ cell: 0.05, seconds: 1 })
+collider("gate", model("gate", { OPTIONS }))
+source("smoke", box(1.4, 0.4, 0.4).at(0, 0.5, 0), { smoke: 1, heat: 0, stop: 0.05 })
+"""
+
+
+def gate():
+    """A post, and a slab that a clip named `open` carries by it in a second."""
+    corners = [(x, y, z) for x in (-.15, .15) for y in (0, .8) for z in (-.15, .15)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    order = [f[k] for f in faces for k in (0, 1, 2, 0, 2, 3)]
+    parts = [struct.pack("<24f", *(x for p in corners for x in p)), struct.pack("<36H", *order),
+             struct.pack("<2f", 0, 1), struct.pack("<6f", -.6, 0, 0, .3, 0, 0)]
+    views, at = [], 0
+    for part in parts:
+        views.append(dict(buffer=0, byteOffset=at, byteLength=len(part)))
+        at += len(part)
+    data = b"".join(parts)
+    return dict(
+        asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0, 1])],
+        nodes=[dict(name="post", mesh=0, translation=[.6, 0, 0]), dict(name="slab", mesh=0, translation=[-.6, 0, 0])],
+        meshes=[dict(primitives=[dict(attributes=dict(POSITION=0), indices=1)])],
+        accessors=[dict(bufferView=0, componentType=5126, count=8, type="VEC3", min=[-.15, 0, -.15], max=[.15, .8, .15]),
+                   dict(bufferView=1, componentType=5123, count=36, type="SCALAR"),
+                   dict(bufferView=2, componentType=5126, count=2, type="SCALAR", min=[0], max=[1]),
+                   dict(bufferView=3, componentType=5126, count=2, type="VEC3")],
+        animations=[dict(name="open", samplers=[dict(input=2, output=3)],
+                         channels=[dict(sampler=0, target=dict(node=1, path="translation"))])],
+        bufferViews=views,
+        buffers=[dict(byteLength=len(data), uri="data:application/octet-stream;base64," + base64.b64encode(data).decode())])
+
+
 LONG = """fluid({ cell: 0.02, seconds: 20 })
 source("smoke", sphere(0.3), { smoke: 1, heat: 300 })
 """
@@ -169,6 +216,21 @@ def main():
         camp = c("scene.query", component="Emitter", fields=["components"])["rows"][0]["components"]
         assert camp["Emitter"]["simulation"]["sheet"]["surface"] == "round-film", camp
 
+        # Whoever has put a lamp there gets no second one.
+        def entities():
+            return {e["id"] for e in c("scene.query", component="Light", limit=100)["rows"]}
+
+        assert film["light"]["entity"] == "camp-light" and entities() == {"camp-light"}
+        by_hand = [5 + film["light"]["place"][0], film["light"]["place"][1], 2 + film["light"]["place"][2]]
+        c("scene.patch", base=head(), requestKey="hand", ops=[
+            dict(op="create", id="hand", components=dict(Transform=dict(translation=by_hand), Light=film["light"]["Light"]))])
+        for light in (True, False):
+            more = {**bake, "as": "hearth"}
+            hearth = whole(c("fluid.bake", base=head(), entity="hearth", position=[5, 0, 2], light=light, requestKey=f"hearth-{light}", **more))
+            assert entities() == {"camp-light", "hand"} and "entity" not in hearth["light"], hearth["light"]
+            assert (hearth["light"].get("stands") == "hand") == light == any("`hand`" in n for n in hearth["notices"]), hearth
+        print("a lamp by hand", next(n for n in whole(c("fluid.bake", base=head(), entity="hearth", requestKey="hearth-3", **more))["notices"] if "`hand`" in n))
+
         def exported(asset, name):
             files = c("fluid.export", asset=asset, path=f"dist/{name}.png", requestKey=f"export-{name}")["files"]
             return [folder / f["path"] for f in files]
@@ -189,8 +251,10 @@ def main():
         print("between two pictures", blend, moves)
         assert blend["motion"] and moves > 0 and blend["moved"] < blend["faded"] * .8, blend
         files = exported("pop-film", "pop")
-        assert [f.name for f in files] == ["pop.png", "pop.json", "pop-motion.png"], files
+        assert [f.name for f in files] == ["pop.png", "pop.json", "pop-motion.png", "pop-fire.png"], files
         assert json.loads(files[1].read_text())["motion"]["reach"] == moves
+        assert json.loads(files[1].read_text())["fire"]["full"] > 0 and spread(files[3]) > 40
+        assert pop["emitter"]["simulation"]["sheet"]["fireMap"]
         light = pop["light"]
         keys, peak = light["keys"], light["Light"]["lumens"]
         print("a lamp", {k: light[k] for k in ("entity", "place")}, [(k["at"], k["lumens"]) for k in keys])
@@ -221,6 +285,51 @@ def main():
         late = lamp([10, 29, 38, 100, 119, 128], "late")
         print("set off by the game", late)
         assert late[10] == late[29] == late[100] == late[119] == 0 and late[38] > peak * .1 and abs(late[128] - late[38]) < peak * .01, late
+
+        # Smoke leaves a hut by its window, and follows the model when it changes.
+        def hut(window, key):
+            return c("model.build", base=head(), id="hut", source=HUT.replace("WINDOW", window), views=[], requestKey=key)
+
+        inside = dict(id="hut-smoke", source=INSIDE, channels=["beauty"], views=["front"], moments=[1], waitMs=250000)
+        print(refused(lambda: c("fluid.build", base=head(), requestKey="no-hut", **inside), "unknown_model"))
+        hut("0", "shut")
+        refused(lambda: c("fluid.build", base=head(), requestKey="hat", **{**inside, "source": INSIDE.replace("model(\"hut\")", "model(\"hat\")")}), "hut")
+        shut = whole(c("fluid.build", base=head(), requestKey="shut-smoke", **inside))
+        assert any("thinner" in n or "one cell thick" in n for n in shut["notices"]), shut["notices"]
+        assert all(abs(x) <= .62 for x in shut["size"]), f"smoke got out of a closed hut: {shut['size']}"
+        hut("0.35", "open")
+        out = whole(c("fluid.inspect", revision=head(), requestKey="open-smoke", **{k: v for k, v in inside.items() if k != "source"}))
+        assert out["digest"] != shut["digest"], out
+        same = whole(c("fluid.build", base=head(), requestKey="same-smoke", **inside))
+        assert same["digest"] == out["digest"], "another simulation the second time"
+        blown = whole(c("fluid.build", base=head(), requestKey="blown", **{
+            **inside, "source": INSIDE.replace("heat: 300", "heat: 300, pressure: 40")}))
+        print("a hut shut and open", shut["size"], blown["size"], shut["notices"])
+        assert blown["size"][2] > .8, blown
+        # What the hut hides stays out of the film, which stands before the hut
+        # and has its light where the sun of the game is.
+        puff = whole(c("fluid.bake", base=head(), id="hut-smoke", size=512, frames=8, hide=True, requestKey="puff"))
+        sheet = puff["emitter"]["simulation"]["sheet"]
+        print("a film of what comes out of the window", puff["place"], sheet)
+        assert sheet["oneSided"] and sheet["sunRight"] and sheet["soft"] < .1 and puff["place"][2] < -.32, puff
+
+        # An imported model with two parts, one of which a clip moves.
+        path = folder / "assets/gate.gltf"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(gate()))
+        whole(c("asset.import", id="gate", path="assets/gate.gltf", author="Test", license="Original generated geometry",
+                distribute=False, settings=dict(visual=True), base=head(), requestKey="gate"))
+
+        def swept(options, key):
+            source = SWEPT.replace("OPTIONS", options)
+            return c("fluid.build", base=head(), id="swept", source=source, channels=["beauty"], views=["front"],
+                     moments=[1], waitMs=250000, requestKey=key)
+
+        print(refused(lambda: swept('clip: "shut"', "clip"), "open"), refused(lambda: swept('parts: ["door"]', "part"), "slab"))
+        ways = [whole(swept(options, f"swept-{i}")) for i, options in enumerate(['', 'clip: "open"', 'clip: "open", parts: ["post"]', 'parts: ["post"]'])]
+        still, moving, *post = [w["digest"] for w in ways]
+        assert still != moving and still not in post, "the clip or the parts change nothing"
+        assert moving not in post
 
         shutil.rmtree(folder / ".engine/fluid")
         again = whole(c("fluid.bake", base=head(), requestKey="again", **{**bake, "as": "again"}))
