@@ -164,11 +164,20 @@ fn line(text: &str) {
     if recent.len() == LINES {
         recent.pop_front();
     }
-    recent.push_back((render::timestamp(), text));
+    let at = render::timestamp();
+    #[cfg(windows)]
+    after::line(at, &text);
+    recent.push_back((at, text));
+}
+fn change(how: impl FnOnce(&mut Facts)) {
+    let mut facts = lock(&FACTS);
+    how(&mut facts);
+    #[cfg(windows)]
+    after::facts(&facts);
 }
 /// A graphics card is chosen, and with it the driver's libraries are there.
 fn card(text: &str) {
-    lock(&FACTS).card = text.into();
+    change(|facts| facts.card = text.into());
     again();
 }
 /// A graphics device has opened. A driver, or a program that draws over games,
@@ -221,8 +230,52 @@ pub fn open() {
 /// nobody who closed a game wants to click a message away.
 pub fn closing() {
     CLOSING.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    after::mark(after::Mark::Closing);
 }
+/// The program has said all it had to say and returns.
+pub fn over() {
+    #[cfg(windows)]
+    {
+        after::mark(after::Mark::Told);
+        after::mark(after::Mark::Closing);
+    }
+}
+/// Have a second process report what this one cannot, on Windows. Only for a
+/// game that somebody plays. See `after`.
+pub fn accompany() {
+    #[cfg(windows)]
+    after::start(crate::console::quiet());
+}
+/// Whether this process is that second one. Then it has done its work.
+pub fn second() -> bool {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
+        if args.next().as_deref() == Some(after::ROLE) {
+            after::wait(args);
+            return true;
+        }
+    }
+    false
+}
+/// The main thread is at work until this is dropped or it says so again.
+pub struct Rest;
+impl Drop for Rest {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        after::busy(false);
+    }
+}
+pub fn busy() {
+    #[cfg(windows)]
+    after::busy(true);
+}
+#[cfg(windows)]
+pub use after::answers;
 fn show(text: &str) {
+    #[cfg(windows)]
+    after::mark(after::Mark::Told);
     if !CLOSING.load(Ordering::SeqCst) {
         #[cfg(windows)]
         fault::release_mouse();
@@ -239,11 +292,12 @@ pub fn game(content: &Path, data: &Path, manifest: &Value) {
 pub fn settings(game: &Value) {
     let text = |value: &Value| value.as_str().unwrap_or_default().trim().to_string();
     let (name, version) = (text(&game["name"]), text(&game["release"]["version"]));
-    let mut facts = lock(&FACTS);
-    if !name.is_empty() {
-        facts.name = name;
-    }
-    facts.version = version;
+    change(|facts| {
+        if !name.is_empty() {
+            facts.name = name;
+        }
+        facts.version = version;
+    });
 }
 fn set(data: &Path, content: Option<&Path>, name: &str, game: String) {
     let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into());
@@ -254,8 +308,7 @@ fn set(data: &Path, content: Option<&Path>, name: &str, game: String) {
     *lock(&HIDDEN) = Hidden::new(&own);
     let mut folder = whole(data).join(FOLDER).to_string_lossy().into_owned();
     folder.push(std::path::MAIN_SEPARATOR);
-    let mut facts = lock(&FACTS);
-    (facts.folder, facts.name, facts.game, facts.version) = (folder, name.into(), game, String::new());
+    change(|facts| (facts.folder, facts.name, facts.game, facts.version) = (folder, name.into(), game, String::new()));
 }
 /// Report a failure that ends the game in order. Returns what to tell the
 /// player. A game that was never found has nothing to report.
@@ -275,21 +328,30 @@ fn told(what: &str, saved: Option<&Path>) -> String {
 /// thread that failed or a drive that does not answer, the game still ends.
 fn save(what: String, calls: Option<Calls>) -> Option<PathBuf> {
     let (done, wait) = std::sync::mpsc::channel();
-    let write = move || _ = done.send(write(&what, calls));
+    let write = move || {
+        let saved = match calls {
+            Some(calls) => write(&what, now(), format_args!("\nStack, innermost call first\n{calls}")),
+            None => write(&what, now(), format_args!("")),
+        };
+        #[cfg(windows)]
+        if saved.is_some() {
+            after::mark(after::Mark::Reported);
+        }
+        _ = done.send(saved);
+    };
     std::thread::Builder::new().name("report".into()).spawn(write).ok()?;
     wait.recv_timeout(PATIENCE).ok()?
 }
-fn write(what: &str, calls: Option<Calls>) -> Option<PathBuf> {
+/// `when` is the time of the failure and how many milliseconds after the start that was.
+fn write(what: &str, when: (Time, f64), rest: fmt::Arguments) -> Option<PathBuf> {
     let what = lock(&HIDDEN).clean(what);
     let folder = PathBuf::from(&lock(&FACTS).folder);
     std::fs::create_dir_all(&folder).ok()?;
     let path = folder.join(format!("{}.txt", Name::now()));
     let mut out = File::create_new(&path).ok()?;
     let kept = (|| {
-        head(&mut out, format_args!("{what}"))?;
-        if let Some(calls) = calls {
-            write!(out, "\nStack, innermost call first\n{calls}")?;
-        }
+        head(&mut out, format_args!("{what}"), when)?;
+        out.write_fmt(rest)?;
         out.flush()
     })();
     if kept.is_err() {
@@ -317,17 +379,19 @@ impl fmt::Display for Calls {
         f.write_str(&lock(&HIDDEN).clean(&self.0.to_string()))
     }
 }
+fn now() -> (Time, f64) {
+    (Time::now(), render::timestamp())
+}
 /// The part of a report that needs nothing from the thread that failed.
 /// It must not allocate.
-fn head(out: &mut impl Write, what: fmt::Arguments) -> io::Result<()> {
+fn head(out: &mut impl Write, what: fmt::Arguments, (time, after): (Time, f64)) -> io::Result<()> {
     let facts = peek(&FACTS);
     let unknown = "unknown";
     let fact = |pick: fn(&Facts) -> &String| facts.as_deref().map_or(unknown, |f| pick(f).as_str());
     let card = fact(|f| &f.card);
-    let now = Time::now();
     write!(out, "{} stopped because of an error.\nThis file was written on this computer and has not been sent to anyone.\n\n", fact(|f| &f.name))?;
     writeln!(out, "What happened: {what}")?;
-    writeln!(out, "Time:          {now} UTC, {:.1} s after the start", render::timestamp() / 1000.)?;
+    writeln!(out, "Time:          {time} UTC, {:.1} s after the start", after / 1000.)?;
     writeln!(out, "Game:          {}", fact(|f| &f.game))?;
     let version = fact(|f| &f.version);
     if !version.is_empty() {
@@ -425,6 +489,7 @@ pub enum Trial {
     Panic,
     Fault,
     Overflow,
+    Abort,
     Device,
 }
 impl Trial {
@@ -433,6 +498,7 @@ impl Trial {
             "panic" => Self::Panic,
             "fault" => Self::Fault,
             "overflow" => Self::Overflow,
+            "abort" => Self::Abort,
             "device" => Self::Device,
             _ => return None,
         })
@@ -453,11 +519,16 @@ impl Trial {
             // fault is what was asked for.
             Self::Fault => unsafe { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u64, 1) },
             Self::Overflow => _ = std::hint::black_box(deeper(0)),
+            // On Windows a fast fail, which no handler in the game sees.
+            Self::Abort => std::process::abort(),
             Self::Device => lose(),
         }
     }
 }
 
+#[cfg(windows)]
+#[path = "crash/after.rs"]
+mod after;
 #[cfg(windows)]
 #[path = "crash/fault.rs"]
 mod fault;

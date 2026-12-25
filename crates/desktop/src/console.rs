@@ -61,12 +61,16 @@ mod host {
             given.iter().filter(|(_, handle)| !handle.is_null()).for_each(|&(which, handle)| _ = SetStdHandle(which, handle));
         }
     }
-    pub fn show(reason: &str) {
+    /// Whether `show` would show nothing.
+    pub fn quiet() -> bool {
         // No standard error is null, or -1 from GetStdHandle. An automated run
         // must end, not wait for a click.
         let handle = std::io::stderr().as_raw_handle();
         let automated = std::env::args_os().any(|a| a == "--script" || a == "--route");
-        if !handle.is_null() && handle as isize != -1 || automated || !seen() {
+        !handle.is_null() && handle as isize != -1 || automated || !seen()
+    }
+    pub fn show(reason: &str) {
+        if quiet() {
             return;
         }
         let wide = |s: &str| s.encode_utf16().filter(|&c| c != 0).chain([0]).collect::<Vec<u16>>();
@@ -77,7 +81,7 @@ mod host {
     }
 }
 #[cfg(windows)]
-pub use host::{open, show};
+pub use host::{open, quiet, show};
 
 /// Write a line for whoever listens. `println!` would end the program when the
 /// reader has gone, and PowerShell closes the pipe of `$v = & game.exe` at once.

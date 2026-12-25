@@ -336,7 +336,7 @@ A new state takes the place of the last, so it does not grow the folder with eve
 
 ## Crash reports
 
-A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
+A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. The game sends nothing: whoever plays decides whether to pass the file on. Windows and macOS can keep crash reports of their own. Whether they send those is set in the system. The five newest reports are kept.
 
 ```text
 Bell Yard stopped because of an error.
@@ -363,7 +363,9 @@ Stack of the main thread, innermost call first
 | A panic in the engine or a plugin | Report | Report | Report |
 | An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack | Report without a stack |
 | A native fault: an access violation, a stack overflow, an exception in a driver | Report | Report and a memory dump, `.dmp` | Only what the system itself keeps |
-| A call to `abort`, mostly in a library that found an error | Report | Report and a memory dump, if the library shares Windows' C runtime. Otherwise nothing | Only what the system itself keeps |
+| A call to `abort`, mostly in a library that found an error | Report | Report and a memory dump, if the library shares Windows' C runtime. Otherwise as in the next row | Only what the system itself keeps |
+| Memory that the system refuses | Report, as an `abort` | Report without a stack, by a second process | Only what the system itself keeps |
+| A fast fail, or an end from outside such as by the Task Manager | Nothing after a forced end | Report without a stack, by a second process | Nothing |
 | A damaged heap, once the system notices it | Report, as an `abort` | Report without a dump | Only what the system itself keeps |
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
@@ -375,6 +377,12 @@ Stack of the main thread, innermost call first
 ```
 
 A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
+
+**The second process on Windows.** Some ends get past every handler in the game. So an exported game with a window starts its own program once more, with `--after-game`. That process only waits for the game to end. If the game neither closed nor left a report, it writes one with the exit code and the last messages, shows the message box and ends. After an end from outside there is no message box, only the file. If the game's main thread had not answered for five seconds or more before, the report says that the game was hanging.
+
+- It is started before the graphics device opens, on a thread of its own. If it cannot start, the game goes on and says so in its messages.
+- It shares a small piece of memory with the game and opens no file or folder of it. After an ordinary end it has gone within milliseconds. After a crash it stays until the message box is closed, as the game does with its own.
+- A game that is closed, signed out of or stopped with Ctrl+C gets no report. Scripted runs, previews and a content folder given on the command line have no second process.
 
 **A lost graphics device.** A driver that restarts, a card that is unplugged or a command that never ends takes the graphics device away. The game opens a new one and goes on from the same tick. A third loss, each within a minute of the one before, ends it with a report. On Direct3D 12 the report and the player's messages give Windows' reason for each loss:
 
@@ -389,13 +397,13 @@ A PDB can only be read on Windows, the file for a Mac on any computer. The dump 
 
 Vulkan and Metal say only that the device is lost.
 
-**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `--crash-test device` needs one: it takes the graphics device away each time the game has one, on Direct3D 12 with `ID3D12Device5::RemoveDevice`. That call ends the devices of this program only and does not restart the driver. `tests/e2e/desktop_crash.py` does the first three on an exported game. On Windows, `CRASH_WINDOW=vulkan,dx12` adds a fault and a lost device on each of these backends, in a window on a desktop nobody sees, where it reads the message box.
+**Trying it.** `--crash-test panic`, `fault`, `overflow` or `abort` makes an exported game fail once it runs. With `--route` it needs no window, and `abort` then leaves nothing on Windows, because no second process runs. `--crash-test device` needs one: it takes the graphics device away each time the game has one, on Direct3D 12 with `ID3D12Device5::RemoveDevice`. That call ends the devices of this program only and does not restart the driver. `tests/e2e/desktop_crash.py` does the first three on an exported game. On Windows, `CRASH_WINDOW=vulkan,dx12` adds a fault, a fast fail and a lost device on each of these backends, in a window on a desktop nobody sees, where it reads the message box.
 
 **When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
 
 **On macOS** the system goes on as usual after the report. It keeps its own crash log of all threads, which the Console app lists under Crash Reports, and shows its own message, which offers to send that log to Apple. A signal that another program sends with `kill` is reported like a fault.
 
-**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some ends come without a chance to react, and leave no report: a fast fail, which is also how a library with a C runtime of its own gives up, an allocation the system refuses, a destroyed stack pointer, and a program that is ended from outside or by a library. For these, Windows' own error reporting may start. Whether it sends anything is set in Windows. The report of a damaged heap names the place that noticed, which is often not the one that did the damage. A fault while the heap is locked leaves the text but no dump.
+**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. A fast fail, which is also how a library with a C runtime of its own gives up, leaves neither a stack nor a dump. Windows' own error reporting may start then, and its event log can name the place. If whoever ends the game ends its second process too, or the computer goes down, nothing is left. The report of a damaged heap names the place that noticed, which is often not the one that did the damage. A fault while the heap is locked leaves the text but no dump.
 
 ## Command line
 
@@ -416,7 +424,7 @@ psychoengine-player [content] [options]
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
   --crash-test KIND    Fail on purpose once the game runs: panic, fault,
-                       overflow or device. See Crash reports.
+                       overflow, abort or device. See Crash reports.
   --version            Print the engine version.
 ```
 

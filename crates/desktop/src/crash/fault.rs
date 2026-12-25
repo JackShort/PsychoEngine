@@ -12,7 +12,7 @@
 //! or a library gives up. `watch` has a handler for each of these. What still
 //! leaves no report is an end without any exception, and a fast fail, which no
 //! handler sees.
-use super::{FACTS, Name, PATIENCE, TAKEN, head, peek, tidy, told};
+use super::{FACTS, Name, PATIENCE, TAKEN, head, peek, now, tidy, told};
 use std::{
     fmt,
     fs::File,
@@ -297,7 +297,7 @@ unsafe fn report(fault: &EXCEPTION_POINTERS, dump: Option<Writer>) {
     if let Some(file) = &text {
         let mut out = file;
         let kept = (|| {
-            head(&mut out, format_args!("{what}"))?;
+            head(&mut out, format_args!("{what}"), now())?;
             let main = FAILED.load(SeqCst) == MAIN.load(SeqCst);
             write!(out, "\nStack of the {} thread, innermost call first\n", if main { "main" } else { "failed" })?;
             // SAFETY: as above.
@@ -305,6 +305,9 @@ unsafe fn report(fault: &EXCEPTION_POINTERS, dump: Option<Writer>) {
         })()
         .is_ok();
         KEPT.store(kept, SeqCst);
+        if kept {
+            super::after::mark(super::after::Mark::Reported);
+        }
     }
     if (unsafe { *fault.ExceptionRecord }).ExceptionCode as u32 == DAMAGED {
         // All that follows needs the heap. The thread that failed may hold its

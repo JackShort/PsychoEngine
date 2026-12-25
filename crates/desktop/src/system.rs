@@ -182,6 +182,7 @@ unsafe extern "system" fn received(
             WM_QUERYENDSESSION, WM_SYSCOMMAND, WNDPROC,
         },
     };
+    crate::crash::answers();
     // SAFETY: Windows gave this pointer for the window, or it is null, which reads as None.
     let theirs: WNDPROC = unsafe { std::mem::transmute(WINIT.load(Ordering::SeqCst)) };
     let pass = |message, wide, long| match theirs {

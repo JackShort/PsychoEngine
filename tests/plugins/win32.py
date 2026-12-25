@@ -360,15 +360,23 @@ def driven(seconds, plan, *command):
 
 
 def answered(started, seconds):
+    """Also a message box of a process that the program started and that outlives it. `left` are those that stay after the box."""
     with started as run:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end and run.wait(.05) is None:
-            box = next((x for x in windows(run.pid) if x.kind == "#32770"), None)
+        end, family = time.monotonic() + seconds, {run.pid}
+        while time.monotonic() < end:
+            alive, ended = processes(), run.wait(.05) is not None
+            family |= {pid for pid, (_, parent) in alive.items() if parent == run.pid}
+            if ended and not family & alive.keys() - {run.pid}:
+                break
+            box = next((x for pid in family for x in windows(pid) if x.kind == "#32770"), None)
             if box:
                 parts = box.children()
                 out = dict(title=box.text, text=[x.text for x in parts if x.kind == "Static" and x.text], buttons=[x.text for x in parts if x.kind == "Button"])
                 box.close()
-                return dict(out, code=run.wait(10))
+                code, last = run.wait(10), time.monotonic() + 10
+                while (left := sorted(family & processes().keys() - {run.pid})) and time.monotonic() < last:
+                    time.sleep(.05)
+                return dict(out, code=code, left=left)
         return dict(code=run.wait(0), text=None)
 
 

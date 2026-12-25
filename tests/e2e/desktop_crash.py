@@ -3,9 +3,10 @@
 The game fails on purpose with --crash-test: with a panic, an access violation and a stack overflow.
 Each has to leave a report that a person can read, on Windows a dump for the native ones, and nothing
 about who plays or where. The function names come back with scripts/crash_symbols.py. These runs open
-no window and no graphics card. On Windows CRASH_WINDOW=vulkan,dx12 adds two for each of these backends,
+no window and no graphics card. On Windows CRASH_WINDOW=vulkan,dx12 adds three for each of these backends,
 on the graphics card and a desktop nobody sees, and reads the message box: one fails with an access
-violation, the other loses its graphics device each time it has one. PSYCHOENGINE_SOFTWARE_GPU=1 takes
+violation, one ends by a fast fail that only the second process can report, and one loses its graphics
+device each time it has one. PSYCHOENGINE_SOFTWARE_GPU=1 takes
 Windows' own renderer in the card's place, for dx12.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
@@ -112,6 +113,13 @@ def window(exe, folder, name, build, backend, kind):
         assert "Memory dump: "+dump.name in text and stacks(dump.read_bytes()) > 10, (text, dump.stat().st_size)
         assert [said["code"]] == KINDS["fault"][0] and shown.startswith("The game stopped because of an error: access violation"), (said, shown)
         return dict(box=shown, text=check(text, "fault", name, build))
+    if kind == "abort":
+        # The second process wrote this after the end, and has gone.
+        what = "the program or a library gave up at once, or the system had no more memory for it (code 0xc0000409)"
+        assert [said["code"]] == [0xC0000409] and "The game stopped because of an error: "+what in shown and f"What happened: {what}\n" in text, (said, text)
+        assert "--crash-test: Abort" in text and "Stack: none." in text and len(reports(data)) == 1, text
+        assert not said["left"], "the second process stayed"
+        return dict(box=shown, text=text)
     # It got a new device twice, and the third loss ended it in order and without a wait.
     assert said["code"] == 1 and "lost the graphics device three times" in shown and "stopped because of an error" in text, (said, text)
     losses = [float(at) for at in re.findall(r"^ +([\d.]+)  The graphics device is lost: ", text, re.M)]
@@ -138,7 +146,7 @@ if __name__ == "__main__":
         exe = Path(exported["executable"])
         report = headless(exe, p.temp, name, exported["build"])
         for backend in filter(None, os.environ.get("CRASH_WINDOW", "").split(",") if WINDOWS else []):
-            for kind in ("fault", "device"):
+            for kind in ("fault", "abort", "device"):
                 report[f"{kind} on {backend}"] = window(exe, p.temp, name, exported["build"], backend, kind)
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
