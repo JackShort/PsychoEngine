@@ -21,47 +21,47 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
-| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
+| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,624 B |
 | Streamed ground `shade`, own bindings in group 1 | 4 (6 under lamps) | 3 (4) | 1 (4) | 0 | 2 (4) | 11,632 B (44,032 B) |
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
-| Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
-| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
-| Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
+| Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,624 B |
+| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,624 B |
+| Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,624 B |
 | Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
 | Glossy reflections `glossy_trace` | 8 | 3 | 4 | 2 | 3 | 44,032 B |
 | Glossy reflections `glossy_filter` / `glossy_settle` / `glossy_apply` | 4 / 6 / 4 | 0 / 1 / 0 | 0 | 1 / 1 / 0 | 1 | 11,440 B |
 | Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
 | Image formation `compose_lit` (separated SSR + SSGI) | 15 | 3 | 5 | 0 | 3 | 44,032 B |
-| Screen-space GI `ssgi_half` / `ssgi_filter` | 6 / 2 | 1 / 0 | 0 | 1 | 1 | 8,560 B |
-| Temporal super-resolution `temporal` (TSR) | 3 | 1 | 1 | 0 | 1 | 8,560 B |
-| Medium `inject_medium` / `integrate_medium` | 5 / 1 | 3 / 0 | 3 / 0 | 1 | 3 / 1 | 44,032 B / 8,560 B |
-| Contact shadows `contact_half` / `contact_filter` | 3 / 1 | 1 / 0 | 0 | 1 | 1 / 0 | 8,560 B / 0 B |
-| Display transfer `present` | 5 | 1 | 1 | 0 | 1 | 8,560 B |
+| Screen-space GI `ssgi_half` / `ssgi_filter` | 6 / 2 | 1 / 0 | 0 | 1 | 1 | 8,624 B |
+| Temporal super-resolution `temporal` (TSR) | 3 | 1 | 1 | 0 | 1 | 8,624 B |
+| Medium `inject_medium` / `integrate_medium` | 5 / 1 | 3 / 0 | 3 / 0 | 1 | 3 / 1 | 44,032 B / 8,624 B |
+| Contact shadows `contact_half` / `contact_filter` | 3 / 1 | 1 / 0 | 0 | 1 | 1 / 0 | 8,624 B / 0 B |
+| Display transfer `present` | 5 | 1 | 1 | 0 | 1 | 8,624 B |
 | Live diagnostic `live_shaded` | 10 | 4 | 4 | 0 | 5 | 44,032 B |
 | Clouds `cloud_bake_shape` / `detail` / `weather` | 0 | 0 | 0 | 1 | 1 | 16 B |
-| Clouds `cloud_shadow_bake` | 3 | 1 | 0 | 1 | 1 | 8,560 B |
-| Clouds `cloud_sky_bake` | 4 | 1 | 0 | 1 | 1 | 8,560 B |
-| Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 8,560 B |
-| Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 8,560 B |
-| Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 8,560 B |
-| Particle compute `emission/emit_particles` (analytic) | 0 | 0 | 6 | 0 | 1 | 8,560 B |
-| Particle compute `emission/simulate_particles` (stateful GPU sim) | 1 | 0 | 8 | 0 | 2 | 8,560 B |
-| Particle compute `emission/simulate_sub_particles` (sub-emitters) | 0 | 0 | 6 | 0 | 2 | 8,560 B |
-| Particles draw `particles/particle` (Vertex) / `particles/dust` (Fragment) | 1 / 3 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
-| Particle layer `particles/particle_layer` (Vertex) / `particles/dust_layer` (Fragment, 2 attachments) | 1 / 4 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
-| Particle overlay `screen/particle_overlay` (Fragment, 2 attachments) | 5 | 1 | 0 | 0 | 1 | 8,560 B |
-| Particles draw with a `sceneLight` emitter in the scene | 3 / 3 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 8,560 B |
-| Particle order `particle_order/rank` / `merge_far` / `merge_near` / `write_order` (only with a `sheet` emitter, 16 KB workgroup memory) | 0 | 0 | 4 / 2 / 2 / 4 | 0 | 1 / 1 / 0 / 0 | 8,560 B |
-| Particles draw with a `sheet` emitter, on top of either of the above | +0 / +2, +4 with 1K or 2K maps | 0 | +1 / +1 | 0 | +1 / +1 | 8,560 B |
+| Clouds `cloud_shadow_bake` | 3 | 1 | 0 | 1 | 1 | 8,624 B |
+| Clouds `cloud_sky_bake` | 4 | 1 | 0 | 1 | 1 | 8,624 B |
+| Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 8,624 B |
+| Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 8,624 B |
+| Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 8,624 B |
+| Particle compute `emission/emit_particles` (analytic) | 0 | 0 | 6 | 0 | 1 | 8,624 B |
+| Particle compute `emission/simulate_particles` (stateful GPU sim) | 1 | 0 | 8 | 0 | 2 | 8,624 B |
+| Particle compute `emission/simulate_sub_particles` (sub-emitters) | 0 | 0 | 6 | 0 | 2 | 8,624 B |
+| Particles draw `particles/particle` (Vertex) / `particles/dust` (Fragment) | 1 / 3 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,624 B |
+| Particle layer `particles/particle_layer` (Vertex) / `particles/dust_layer` (Fragment, 2 attachments) | 1 / 4 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,624 B |
+| Particle overlay `screen/particle_overlay` (Fragment, 2 attachments) | 5 | 1 | 0 | 0 | 1 | 8,624 B |
+| Particles draw with a `sceneLight` emitter in the scene | 3 / 3 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 8,624 B |
+| Particle order `particle_order/rank` / `merge_far` / `merge_near` / `write_order` (only with a `sheet` emitter, 16 KB workgroup memory) | 0 | 0 | 4 / 2 / 2 / 4 | 0 | 1 / 1 / 0 / 0 | 8,624 B |
+| Particles draw with a `sheet` emitter, on top of either of the above | +0 / +2, +4 with 1K or 2K maps | 0 | +1 / +1 | 0 | +1 / +1 | 8,624 B |
 | XPBD cloth & hair `sim_xpbd` (`xpbd_predict`, `cloth_air`, `predict_cloth`, `solve_distance`, `solve_bend`, `collide_and_finalize`, `solve_hair_chains`) | 0 | 0 | 1–3 | 0 | 1 | 80 B |
 | XPBD small cloths `sim_xpbd` (`xpbd_small_cloths`, 256 invocations per workgroup) | 0 | 0 | 6 | 0 | 0 | 0 B |
-| Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,560 B |
+| Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,624 B |
 | Cluster refinement `pack_cut` (HW compaction + SW queue) | 0 | 0 | 8 | 0 | 0 | 0 B |
-| VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 8,560 B |
-| VisBuffer `vis_raster_payload` | 0 | 0 | 7 | 0 | 1 | 8,560 B |
-| VisBuffer `vis_unpack` | 0 | 0 | 8 | 2 | 1 | 8,560 B |
+| VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 8,624 B |
+| VisBuffer `vis_raster_payload` | 0 | 0 | 7 | 0 | 1 | 8,624 B |
+| VisBuffer `vis_unpack` | 0 | 0 | 8 | 2 | 1 | 8,624 B |
 | Skinned cluster bounds `pose_skinned_nodes` / `pose_skinned_floors` | 0 | 0 | 6 / 3 | 0 | 0 | 0 B |
 
 The model vertex entry points bind 4 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`, `model_words`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures (and zero RTT bindings); and standalone presentation physics/particle compute passes (`emission`, `particles`, `sim_xpbd`) sit in separate passes with zero impact on forward surface limits.
@@ -76,7 +76,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 
 | Binding | Name | Kind | Holds | Size | Also read by |
 |---|---|---|---|---|---|
-| 0 | `f` | uniform | The frame: camera, sun, cascades, clouds, 64 reflection boxes, counts and settings | 8,560 B | every pass |
+| 0 | `f` | uniform | The frame: camera, sun, cascades, clouds, 64 reflection boxes, counts and settings | 8,624 B | every pass |
 | 0, 1, 2 of group 1 (forward) | `scene_color`, `scene_depth`, `scene_filter` | texture, depth texture, sampler | The opaque scene that glass refracts | the internal target | transparent only |
 | 0, 1, 2 of group 1 (image) | `indirect_gbuf`, `ssgi_map`, `veil_map` | `rgba16uint` texture, 2D textures | 64-bit packed forward indirect metadata MRT (separated env specular, DDGI diffuse, weights), filtered half-res SSGI, and the distance and share of what transparent surfaces hide | internal × 8 B, half-res × 8 B, internal × 4 B with a transparent surface in view | `compose_lit` only (`ssgi_half` reads `indirect_gbuf` at `@52`) |
 | 3 | `oe_shadow_compare` | comparison sampler | Sun cascade filter. The same sampler object as 34 | | probes, live |
@@ -102,7 +102,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 44 | `lamp_book` | uniform | Local shadow views: 192 rows of face entries, then 512 views of 80 bytes | 44,032 B | probes, compose, medium, live, `particles/particle` with `sceneLight` |
 | 45 | `light_profiles` | 2D array | Spot light profiles, read by texel loads | 128² (64²) × 4 B a layer | probes, compose, medium, live, `particles/particle` with `sceneLight` |
 | 46 | `lamp_tables` | uniform | The area highlight table and the profile gains, written once | 9,344 B | probes, compose, medium, live, `particles/particle` with `sceneLight` |
-| 47 | `cloud_shadow_map` | 2D texture | Sun-aligned volumetric cloud shadow map (transmittance, base/top alt, optical depth); 1×1 white stand-in when dormant | 256² (128²) × 8 B | probes, compose, medium, live, reference |
+| 47 | `cloud_shadow_map` | 2D texture | Sun-aligned volumetric cloud shadow map (transmittance, base/top alt, optical depth); 1×1 white stand-in when dormant. From the first [soft shadow](models.md) on, their 1024² (512²) map lies left of it in the same texture | 256² (128²) × 8 B | probes, compose, medium, live, reference |
 | 48, 49 | `cloud_color`, `cloud_meta` | 2D textures | Half-res temporally resolved volumetric clouds (radiance + transmittance) and bilateral depth metadata; read via `textureLoad` | half-res × 8 B each | compose, `compose_lit` |
 | 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (`vis_resolve`) or Phase 3 custom-material thin G-buffer (`custom_resolve`; 32 B/sample, lazy, 0 new binding slots) | internal × 16 B each (lazy) | `vis_resolve`, `custom_resolve` |
 | 52, 53 | `rtt_targets`, `rtt_sampler` | 2D array, sampler | Live RenderTarget camera atlas (optical scopes, monitors, mirrors), linked dynamically only when RTT views are active | per project (lazy) | forward shaded passes (`+rtt`) only; 0 non-forward passes |
@@ -118,7 +118,7 @@ Native probe updates and native forward shaders add the hardware ray-query accel
 
 - **`Rgba16Uint` indirect metadata MRT (`indirect.gbuf`):** Forward passes pack separated environment specular, DDGI indirect diffuse, specular weight, diffuse tint, and validity bits into one 64-bit `Rgba16Uint` (8 B/sample) attachment alongside HDR color (8 B) and motion vectors (8 B), admitted by `extensions/scene.rs` whenever total color attachments stay within WebGPU's portable 32-byte-per-sample budget without disabling TBDR Early-Z/HSR. `ssgi_half` traces half-res near-field GI reading `ssgi_gbuf` at `@52` and what the filter made of the last frame at `@50` (6 sampled textures, 1 sampler, 0 storage buffers, 1 storage texture `ssgi_out` at `@51`), `ssgi_filter` bilaterally filters it (2 sampled, 1 storage texture), and `compose_lit` binds `indirect_gbuf` (`@group(1) @binding(0)`) `ssgi_map` (`@group(1) @binding(1)`) and `veil_map` (`@group(1) @binding(2)`) on top of `compose`'s 12 sampled textures (15/16 sampled textures, 3/16 samplers, 5/8 storage buffers, 0 storage textures, 3/12 uniforms).
 - **Live RenderTarget atlas (`@52`/`@53`):** Linked dynamically only when a scene enables live `RenderTarget` views (`forward_with_rtt_stays_within_portable_limits`), taking opaque forward from 13 to 14/16 sampled textures (5 to 6 samplers) and `transparent` / `vis_resolve` from 15 to 16/16 sampled textures (6 to 7 and 5 to 6 samplers), while non-forward passes (`coverage`, `cutout`, `sky`, vertex stages) bind zero RTT slots.
-- **GPU particles (`emission.wgsl` + `particles.wgsl`) & XPBD cloth / hair grooms (`sim_xpbd.wgsl`):** Stateless `emit_particles` binds 5/8 storage buffers and 0 textures; opt-in stateful `simulate_particles` binds 7/8 storage buffers (`sprites`, `stats`, `sim_emitters`, `state_in`, `state_out`, `scene_nodes`, `hydro_records`), 1 depth texture (`depth_map` @8), and 2 uniforms (`f` 8,560 B, `sim_params` 48 B); `simulate_sub_particles` binds 6/8 storage buffers and 0 textures; the shared billboard/ribbon/spark draw pass (`particles.wgsl`) binds 1 storage buffer + 1 sampled texture in vertex and 3 sampled textures in fragment, the veil of transparent surfaces among them (a scene with a `sceneLight` emitter links `particle_lamps.wgsl` into it, and the vertex stage then binds 4 storage buffers, 3 sampled textures and 3 uniforms); and the standalone XPBD cloth / Verlet hair-strand compute kernels (`sim_xpbd.wgsl`) bind 1–3/8 storage buffers, 0 textures, and one 80 B uniform (`params`), or 6/8 storage buffers and no uniform for all small cloths at once (`xpbd_small_cloths`).
+- **GPU particles (`emission.wgsl` + `particles.wgsl`) & XPBD cloth / hair grooms (`sim_xpbd.wgsl`):** Stateless `emit_particles` binds 5/8 storage buffers and 0 textures; opt-in stateful `simulate_particles` binds 7/8 storage buffers (`sprites`, `stats`, `sim_emitters`, `state_in`, `state_out`, `scene_nodes`, `hydro_records`), 1 depth texture (`depth_map` @8), and 2 uniforms (`f` 8,624 B, `sim_params` 48 B); `simulate_sub_particles` binds 6/8 storage buffers and 0 textures; the shared billboard/ribbon/spark draw pass (`particles.wgsl`) binds 1 storage buffer + 1 sampled texture in vertex and 3 sampled textures in fragment, the veil of transparent surfaces among them (a scene with a `sceneLight` emitter links `particle_lamps.wgsl` into it, and the vertex stage then binds 4 storage buffers, 3 sampled textures and 3 uniforms); and the standalone XPBD cloth / Verlet hair-strand compute kernels (`sim_xpbd.wgsl`) bind 1–3/8 storage buffers, 0 textures, and one 80 B uniform (`params`), or 6/8 storage buffers and no uniform for all small cloths at once (`xpbd_small_cloths`).
 - **Volumetric clouds (`shaders/clouds.wgsl`):** Standalone compute passes bind at most 6 sampled textures, 2 samplers, 0 storage buffers, and 2 storage textures.
 
 ## What changed

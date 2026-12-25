@@ -78,6 +78,7 @@ impl Renderer {
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {
+            haze: crate::haze_shadow::HazeShadow::new(self.compact),
             local:local_shadow::Atlas::new_with_edge(d,project,stream.map(|w|&**w),self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),

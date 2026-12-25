@@ -1251,7 +1251,7 @@ fn sorted_at(squared: f32, offset: f32) -> f32 {
 }
 /// One draw of a piece in one list. Most pieces are in several, and sorting
 /// moves the rows, so the instance itself stays in one place.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Pending {
     start: u32,
     count: u32,
@@ -1535,6 +1535,7 @@ struct Stats {
     shadow: usize,
     transparent: usize,
     surface_layers: usize,
+    haze: usize,
     viewmodel_opaque: usize,
     viewmodel_transparent: usize,
     viewmodel_triangles: usize,
@@ -1577,7 +1578,7 @@ impl Stats {
         let Self {
             cut_programs, custom_cuts, programs, hidden, visible, submitted, culled, high,
             triangles, opaque_triangles, transparent_triangles, shadow_triangles, shadow,
-            transparent, surface_layers, viewmodel_opaque, viewmodel_transparent,
+            transparent, surface_layers, haze, viewmodel_opaque, viewmodel_transparent,
             viewmodel_triangles, refractive, bending, frosted, flesh, strand_px, strand_parts,
             strand_triangles, families, skinned, logical_joints, sampled, held, reused,
             shared_palettes, morph_controls, morph_parts, slab_rows, missing_clips,
@@ -1586,7 +1587,7 @@ impl Stats {
         macro_rules! sum { ($($name:ident)*) => { $(self.$name += $name;)* } }
         macro_rules! most { ($($name:ident)*) => { $(self.$name = self.$name.max(*$name);)* } }
         macro_rules! each { ($($name:ident)*) => { $(self.$name.iter_mut().zip($name).for_each(|(a, b)| *a += b);)* } }
-        sum!(custom_cuts hidden visible submitted culled high triangles opaque_triangles transparent_triangles shadow_triangles shadow transparent surface_layers viewmodel_opaque viewmodel_transparent viewmodel_triangles refractive bending frosted strand_parts strand_triangles skinned logical_joints sampled held reused shared_palettes morph_controls morph_parts slab_rows missing_clips omitted_proxies fades layers look ik plants unresolved);
+        sum!(custom_cuts hidden visible submitted culled high triangles opaque_triangles transparent_triangles shadow_triangles shadow transparent surface_layers haze viewmodel_opaque viewmodel_transparent viewmodel_triangles refractive bending frosted strand_parts strand_triangles skinned logical_joints sampled held reused shared_palettes morph_controls morph_parts slab_rows missing_clips omitted_proxies fades layers look ik plants unresolved);
         most!(flesh strand_px plant_error);
         each!(cut_programs programs families);
     }
@@ -1695,6 +1696,9 @@ struct Planner {
     transparent_layers: Vec<crate::render::Layer>,
     /// Layers that are blended into the surfaces they lie on.
     surface_layers: Batch,
+    /// Soft shadows, and where their map stands.
+    haze: Batch,
+    haze_frustum: Option<crate::cascades::Frustum>,
     instances: Vec<Object>,
     /// Every piece in some list this frame, once.
     objects: Vec<Object>,
@@ -2029,6 +2033,8 @@ impl Planner {
             strands: true,
             transparent: Batch { reach: Some(vec![]), ..Default::default() },
             surface_layers: Batch::default(),
+            haze: Batch::default(),
+            haze_frustum: None,
             instances: vec![],
             objects: vec![],
             lists: Default::default(),
@@ -2228,6 +2234,7 @@ impl Planner {
             has_viewmodels: self.has_viewmodels,
             aim: demand::Aim::new(sight.first().clip),
             sun: self.sun_frustums,
+            haze: self.haze_frustum,
             picture: self.picture,
             lamps: self.lamp_reach.as_ref(),
             focus: self.focus,
@@ -2752,9 +2759,10 @@ impl Planner {
                         fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
+                    let haze = now.is_haze(&env, paint.blend, paint.custom[0]);
                     let hits = {
-                        let (near, cascades) = if casts { now.in_shadow(&env, b, reach, false) } else { Default::default() };
-                        rest::Hits { visible: show && now.in_view(reach), near, cascades }
+                        let shadows = if casts { now.casts(&env, b, reach, false, haze) } else { Default::default() };
+                        rest::Hits { visible: show && now.in_view(reach), ..shadows }
                     };
                     if row.is_none() && !hits.any() && !gathers {
                         out.stats.culled += 1;
@@ -2987,6 +2995,7 @@ impl Planner {
                         slab: paint.slab.is_some(),
                         wind: paint.wind,
                         bulges: paint.bulges,
+                        haze,
                         custom_masked: paint.custom_masked,
                         shadow_masked,
                         shadow_master,
@@ -3085,6 +3094,8 @@ impl Planner {
             crate::render::in_turn(&self.transparent.draws, bends)
         };
         self.surface_layers.compile(&self.objects, &mut self.instances, true);
+        self.haze.pending.sort_unstable_by_key(|p| (p.custom_master, p.start));
+        self.haze.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
         // Those of lamps wait until it is known which of them draw.
@@ -4415,6 +4426,14 @@ impl Visuals {
         self.planner.opaque.custom_gbuf_end > 0
     }
     /// The layers that lie on surfaces, the farthest first.
+    pub(crate) fn haze_draws(&self) -> &[Draw] {
+        &self.planner.haze.draws
+    }
+    /// Where the map of soft shadows stands, for the next `update`. Without one, see-through
+    /// pieces that only cast shadows leave grain in the others.
+    pub(crate) fn set_haze(&mut self, frustum: Option<crate::cascades::Frustum>) {
+        self.planner.haze_frustum = frustum;
+    }
     pub(crate) fn surface_layer_draws(&self) -> &[Draw] {
         &self.planner.surface_layers.draws
     }
@@ -4622,6 +4641,7 @@ impl Visuals {
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
         report["partsOnSurfaces"]=json!(s.surface_layers);
+        report["partsSoftShadow"]=json!(s.haze);
         if let Some(b)=self.baked.as_ref().filter(|b|b.light.layers>0) {
             report["bakedLight"]=json!({"shown":p.lit,"arrived":b.ready,"bytes":b.bytes(),"size":b.light.size,"pages":b.light.pages,"layers":b.light.layers,"probes":b.light.air.map_or(0,|a|a.count()),"sun":b.light.sun});
         }

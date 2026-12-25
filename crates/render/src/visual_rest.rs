@@ -97,6 +97,8 @@ pub(super) struct Made {
     pub deferred: bool,
     /// Drawn after everything solid.
     pub clear: bool,
+    /// Gathers in the map of soft shadows.
+    pub haze: bool,
     pub foliage: bool,
     pub strand: bool,
     pub slab: bool,
@@ -128,19 +130,21 @@ pub(super) struct Made {
     pub stamp: u64,
 }
 /// Where a piece is seen this frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Hits {
     pub visible: bool,
     /// By the shadow maps of lamps.
     pub near: bool,
     pub cascades: [bool; crate::cascades::CASCADES],
+    /// By the map of soft shadows.
+    pub haze: bool,
 }
 impl Hits {
     pub fn sun(&self) -> bool {
         self.cascades.contains(&true)
     }
     pub fn any(&self) -> bool {
-        self.visible || self.near || self.sun()
+        self.visible || self.near || self.haze || self.sun()
     }
 }
 /// A piece on its way to the lists of this frame.

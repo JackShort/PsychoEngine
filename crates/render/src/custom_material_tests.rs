@@ -3942,6 +3942,63 @@ fn gpu_the_sun_casts_shadows_on_skin_and_hair() {
     }
 }
 
+/// Two layers of smoke that only cast shadows hang between a wall and the sun. Each takes half of
+/// the light, evenly and without grain, and none from a plate that hangs between the smoke and
+/// the sun. No other shadow map holds them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_smoke_that_only_casts_a_shadow_takes_its_share_of_the_sun() {
+    let smoke = MaterialAsset {
+        blend: BlendMode::Translucent,
+        unlit: true,
+        two_sided: true,
+        surface: Some("var o = oe_surface(p); o.opacity = 0.5 * oe_depth_fade(0.5); return o;".into()),
+        ..Default::default()
+    };
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        BTreeMap::from([("smoke".to_string(), smoke), ("plain".to_string(), MaterialAsset::default())]),
+        BTreeMap::new(),
+        &[
+            ("near", [-0.4, -0.4, 0.4, 0.4], 1.0, "smoke"),
+            ("far", [-0.4, -0.4, 0.4, 0.4], 1.1, "smoke"),
+            ("plate", [-0.15, 0.9, 0.15, 1.2], 2.4, "plain"),
+            ("wall", [-3., -3., 3., 3.], 0.0, "plain"),
+        ],
+    );
+    project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+    for e in &mut project.scene.entities {
+        let Some(v) = &mut e.components.visual else { continue };
+        v.shadow_only = matches!(e.id.as_str(), "near" | "far");
+        v.casts_shadow = e.id != "plate";
+    }
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut renderer = crate::Renderer::open_headless(&game, &manifest_text, false, 64, 64, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+        .expect("open_headless smoke");
+    for _ in 0..4 {
+        let view = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0,0.6,0.8],"strength":3,"jitter":false});
+        assert!(renderer.draw(&game, &view.to_string()).expect("draw"));
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+    let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["shadow","airVisibility"]}"#).unwrap();
+    // Half floats, of which none is negative.
+    let light = |pass: &str, x: usize, y: usize, channel: usize| {
+        let p = &shown.buffers[pass][(y * 64 + x) * 8 + channel * 2..];
+        let h = u16::from_le_bytes([p[0], p[1]]);
+        if h == 0 { 0. } else { (1. + f32::from(h & 1023) / 1024.) * 2f32.powi(i32::from(h >> 10 & 31) - 15) }
+    };
+    let taken = (28..36).map(|x| light("airVisibility", x, 45, 1)).collect::<Vec<_>>();
+    let [open, plate] = [(8, 45), (32, 10)].map(|(x, y)| light("airVisibility", x, y, 1));
+    let map = light("shadow", 32, 45, 0);
+    let [lit, shaded, high] = [(8, 45), (32, 45), (32, 10)]
+        .map(|(x, y)| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, y, 1, 1)).unwrap()[1]);
+    println!("in the picture {lit} in the sun, {shaded} behind the smoke, {high} above it");
+    println!("behind the smoke {taken:?}, beside it {open}, above it {plate}; the maps of solid things say {map}");
+    assert!(taken.iter().all(|t| (t - 0.25).abs() < 0.02), "two halves leave a quarter: {taken:?}");
+    assert!(open > 0.99 && plate > 0.97, "beside the smoke {open}, above it {plate}");
+    assert!(map > 0.99, "the smoke is in no other map: {map}");
+    assert!(shaded < 0.6 * lit && high > 0.9 * lit, "{lit} in the sun, {shaded} behind the smoke, {high} above it");
+}
+
 /// The relief of a normal map bends the light on hair, but not the disk whose samples
 /// ask how much hair the sun has to pass. It once took a sixth of the light from hair
 /// that nothing shades.

@@ -186,6 +186,8 @@ pub(super) struct GbufNeed {
     pub noted: bool,
     /// Gathers a layer that lies on surfaces.
     pub layer: bool,
+    /// Gathers soft shadows.
+    pub haze: bool,
     pub solid_coverage: bool,
     pub coverage_0: bool,
     pub coverage_1: bool,
@@ -198,6 +200,7 @@ impl GbufNeed {
         !(self.gbuf_model
             || self.noted
             || self.layer
+            || self.haze
             || self.solid_coverage
             || self.coverage_0
             || self.coverage_1
@@ -209,6 +212,7 @@ impl GbufNeed {
         self.gbuf_model |= other.gbuf_model;
         self.noted |= other.noted;
         self.layer |= other.layer;
+        self.haze |= other.haze;
         self.solid_coverage |= other.solid_coverage;
         self.coverage_0 |= other.coverage_0;
         self.coverage_1 |= other.coverage_1;
@@ -304,6 +308,22 @@ fn collect_entity_viewmodel_materials(
     }
 }
 
+/// The materials of pieces that only cast shadows. See-through ones gather in the map of soft
+/// shadows, so that their program is there before the first of them shows.
+fn collect_shade_materials(v: &world::Visual, inherited: bool, project: &world::Project, masters: &mut HashSet<String>) {
+    let shade = inherited || v.shadow_only;
+    if shade {
+        for id in v.material.iter().chain(v.materials.values()) {
+            if let Some(r) = resolve(project, id).filter(|r| r.is_programmable()) {
+                masters.insert(r.master_id.to_owned());
+            }
+        }
+    }
+    for child in &v.parts {
+        collect_shade_materials(child, shade, project, masters);
+    }
+}
+
 impl CustomProjectPlan {
     pub fn has_deferred(&self) -> bool {
         self.masters.iter().any(|m| m.need.gbuf.gbuf_model)
@@ -329,6 +349,11 @@ impl CustomProjectPlan {
             if let Some(v) = &entity.components.visual {
                 collect_entity_viewmodel_materials(v, false, project, &mut vm_masters);
             }
+        }
+
+        let mut shade_masters: HashSet<String> = HashSet::new();
+        for v in project.scene.entities.iter().filter_map(|e| e.components.visual.as_ref()) {
+            collect_shade_materials(v, false, project, &mut shade_masters);
         }
 
         let mut masters = Vec::with_capacity(indices.len());
@@ -400,6 +425,7 @@ impl CustomProjectPlan {
                     gbuf_model: any_plain_deferred,
                     noted: any_plain_deferred && any_opaque,
                     layer: mat.on_surface,
+                    haze: any_translucent && (has_surface || compiled.has_mask) && shade_masters.contains(&id),
                     solid_coverage: has_vertex && any_opaque,
                     coverage_0: any_masked,
                     coverage_1: any_masked || has_vertex,
@@ -494,6 +520,7 @@ pub(super) struct GbufMasterPrograms {
     #[cfg(not(target_arch = "wasm32"))]
     noted: OnceLock<Result<crate::notes::Programs, String>>,
     layer: OnceLock<RenderPipeline>,
+    haze: OnceLock<RenderPipeline>,
     shadow_opaque: [OnceLock<RenderPipeline>; 2],
     shadow_cutout: [OnceLock<RenderPipeline>; 2],
     coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 128]>,
@@ -527,6 +554,9 @@ impl GbufMasterPrograms {
     pub fn layer(&self) -> Option<&RenderPipeline> {
         self.layer.get()
     }
+    pub fn haze(&self) -> Option<&RenderPipeline> {
+        self.haze.get()
+    }
     pub fn solid_coverage(&self, mask: usize) -> Option<&RenderPipeline> {
         self.coverage_variants[mask]
             .get()
@@ -548,6 +578,7 @@ impl GbufMasterPrograms {
         usize::from(self.gbuf_model.get().is_some())
             + self.noted_count()
             + usize::from(self.layer.get().is_some())
+            + usize::from(self.haze.get().is_some())
             + usize::from(self.shadow_opaque[0].get().is_some())
             + usize::from(self.shadow_opaque[1].get().is_some())
             + usize::from(self.shadow_cutout[0].get().is_some())
@@ -560,6 +591,7 @@ impl GbufMasterPrograms {
             gbuf_model: self.gbuf_model.get().is_some(),
             noted: self.noted_count() > 0,
             layer: self.layer.get().is_some(),
+            haze: self.haze.get().is_some(),
             solid_coverage: self.solid_coverage(mask).is_some(),
             coverage_0: self.coverage(mask, 0).is_some(),
             coverage_1: self.coverage(mask, 1).is_some(),
@@ -573,6 +605,7 @@ impl GbufMasterPrograms {
             gbuf_model: need.gbuf_model && self.gbuf_model.get().is_none(),
             noted: need.noted && !self.tried_noted(),
             layer: need.layer && self.layer.get().is_none(),
+            haze: need.haze && self.haze.get().is_none(),
             solid_coverage: need.solid_coverage && self.solid_coverage(mask).is_none(),
             coverage_0: need.coverage_0 && self.coverage(mask, 0).is_none(),
             coverage_1: need.coverage_1 && self.coverage(mask, 1).is_none(),
@@ -597,6 +630,9 @@ impl GbufMasterPrograms {
         }
         if let Some(p) = built.layer {
             let _ = self.layer.set(p);
+        }
+        if let Some(p) = built.haze {
+            let _ = self.haze.set(p);
         }
         if built.solid_coverage.is_some() || built.coverage_0.is_some() || built.coverage_1.is_some() {
             let var = self.coverage_variants[built.signals_mask].get_or_init(GbufCoverageVariant::new);
@@ -755,6 +791,9 @@ impl MasterPrograms {
     pub fn layer(&self) -> Option<&RenderPipeline> {
         self.gbuf.as_deref().and_then(GbufMasterPrograms::layer)
     }
+    pub fn haze(&self) -> Option<&RenderPipeline> {
+        self.gbuf.as_deref().and_then(GbufMasterPrograms::haze)
+    }
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.forward.as_deref().and_then(ForwardMasterPrograms::solid)
     }
@@ -870,6 +909,7 @@ struct BuiltGbufPipelines {
     #[cfg(not(target_arch = "wasm32"))]
     noted: Option<Result<crate::notes::Programs, String>>,
     layer: Option<RenderPipeline>,
+    haze: Option<RenderPipeline>,
     solid_coverage: Option<RenderPipeline>,
     coverage_0: Option<RenderPipeline>,
     coverage_1: Option<RenderPipeline>,
@@ -924,6 +964,11 @@ fn build_gbuf_pipelines(
         telemetry.add_record(rec);
         p
     });
+    let haze = need.haze.then(|| {
+        let (p, rec) = raster_timed(d, module, "visual_haze", Some("custom_haze_model"), &[crate::gpu::HDR], false);
+        telemetry.add_record(rec);
+        p
+    });
     let solid_coverage = need.solid_coverage.then(|| {
         let (vs, fs) = if coverage_writes {
             ("visual", "solid_coverage")
@@ -965,6 +1010,7 @@ fn build_gbuf_pipelines(
         #[cfg(not(target_arch = "wasm32"))]
         noted,
         layer,
+        haze,
         solid_coverage,
         coverage_0,
         coverage_1,
@@ -1054,6 +1100,7 @@ impl BuiltGbufMaster {
             #[cfg(not(target_arch = "wasm32"))]
             noted: OnceLock::new(),
             layer: OnceLock::new(),
+            haze: OnceLock::new(),
             shadow_opaque: [OnceLock::new(), OnceLock::new()],
             shadow_cutout: [OnceLock::new(), OnceLock::new()],
             coverage_variants: Box::new(std::array::from_fn(|_| OnceLock::new())),

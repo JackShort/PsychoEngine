@@ -52,6 +52,9 @@ pub struct Frame {
     /// Planet-scale volumetric cloud parameters and sun-aligned shadow projection.
     pub cloud_shell:Vec4,pub cloud_shape:Vec4,pub cloud_detail:Vec4,pub cloud_light:Vec4,
     pub cloud_motion:Vec4,pub cloud_ctrl:[u32;4],pub cloud_shadow_u:Vec4,pub cloud_shadow_v:Vec4,
+    /// Soft shadows of see-through pieces: rows to the share of the map and to the depth, then
+    /// whether it is drawn, its edge and that of the clouds beside it in texels, and the least spread.
+    pub haze_u:Vec4,pub haze_v:Vec4,pub haze_z:Vec4,pub haze_ctrl:Vec4,
     /// Reverse-Z camera clip planes (near, far, 1/near, 1/far) and center ray (dir.xyz, directed).
     pub clip_planes:Vec4,pub camera_dir:Vec4,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.

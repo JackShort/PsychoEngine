@@ -228,12 +228,14 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let tells=matches!(fs,Some("custom_shade"|"custom_bounce"|"custom_lamps"));
  // Layers on surfaces gather colour times opacity, and in alpha what still shows through.
  let gathers=fs==Some("custom_layer_model");
+ // Soft shadows add up what each layer takes and at what depth.
+ let haze=fs==Some("custom_haze_model");
  let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
      // Transparent surfaces also blend their distance into the veil.
-     let blend=slot<2&&(particles||transparent)||slot==2&&transparent||gathers;
+     let blend=slot<2&&(particles||transparent)||slot==2&&transparent||gathers||haze;
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
      // Visibility buffer resolve writes color, motion, and all active signals
@@ -241,7 +243,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // Deferred custom resolve writes color, motion, normals, scatter, and
      // indirect while preserving R32Uint coverage tags (`ColorWrites::empty()`).
      let hides=layer&&slot==1;
-     let writes=if depth_only{false}else if vis_resolve||custom_gbuf||gathers||tells{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve||transparent};
+     let writes=if depth_only{false}else if vis_resolve||custom_gbuf||gathers||tells||haze{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve||transparent};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.
@@ -249,9 +251,10 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      let share=(transparent||layer)&&slot==0||gathers;
      let alpha=w::BlendComponent{src_factor:w::BlendFactor::Zero,dst_factor:w::BlendFactor::OneMinusSrcAlpha,operation:w::BlendOperation::Add};
      // The second target gathers the opacity that things in front hide.
+     let sum=w::BlendComponent{src_factor:w::BlendFactor::One,dst_factor:w::BlendFactor::One,operation:w::BlendOperation::Add};
      let gather=w::BlendComponent{src_factor:w::BlendFactor::OneMinusDst,dst_factor:w::BlendFactor::One,operation:w::BlendOperation::Add};
-     Some(w::ColorTargetState{format,blend:blend.then_some(if hides{w::BlendState{color:gather,alpha:gather}}else if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
-        write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
+     Some(w::ColorTargetState{format,blend:blend.then_some(if haze{w::BlendState{color:sum,alpha:sum}}else if hides{w::BlendState{color:gather,alpha:gather}}else if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
+        write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share&&!haze{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
    vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("visual"){&model}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},

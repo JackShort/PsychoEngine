@@ -1032,7 +1032,7 @@ impl Renderer {
             buf(29, &t.cluster_words),
             tex(45, &r.local.profiles.view),
             buf(46, &r.local.tables),
-            tex(47, r.clouds.shadow_view()),
+            tex(47, r.sky_shadow_view()),
         ]
     }
 

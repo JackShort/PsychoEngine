@@ -135,6 +135,7 @@ mod glass_tests;
 #[cfg(test)]
 mod lamp_shadow_tests;
 mod glossy;
+mod haze_shadow;
 mod nearby;
 mod shadows;
 #[doc(hidden)]

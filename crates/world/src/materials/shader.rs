@@ -53,6 +53,8 @@ pub struct CompiledMasterShader {
     pub surface_dispatch: String,
     pub mask_dispatch: String,
     pub shadow_mask_dispatch: String,
+    /// How much a layer hides, for its soft shadow.
+    pub haze_dispatch: String,
     pub vertex_visual_dispatch: String,
     pub vertex_depth_dispatch: String,
     pub vertex_shadow_dispatch: String,
@@ -61,13 +63,14 @@ pub struct CompiledMasterShader {
 }
 
 impl CompiledMasterShader {
-    /// Injects all 8 custom-material WGSL markers into `main_wgsl`.
+    /// Injects all custom-material WGSL markers into `main_wgsl`.
     pub fn apply_to_main(&self, main_wgsl: &str) -> String {
         main_wgsl
             .replace("/*OE_CUSTOM_MATERIAL_DECLS*/", &self.decls)
             .replace("/*OE_CUSTOM_MATERIAL_SURFACE*/", &self.surface_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_MASK*/", &self.mask_dispatch)
             .replace("/*OE_CUSTOM_SHADOW_MASK*/", &self.shadow_mask_dispatch)
+            .replace("/*OE_CUSTOM_HAZE*/", &self.haze_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", &self.vertex_visual_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
@@ -947,7 +950,7 @@ pub fn compile_master_shader(
     };
 
     // 3. Build /*OE_CUSTOM_MATERIAL_MASK*/ and /*OE_CUSTOM_SHADOW_MASK*/
-    let (mask_dispatch, shadow_mask_dispatch) = if has_mask || has_surface {
+    let (mask_dispatch, shadow_mask_dispatch, haze_dispatch) = if has_mask || has_surface {
         let mask_call = if has_mask {
             "oe_custom_mask(oe_cm_in, oe_unpack_params(v.custom_mat.y))"
         } else {
@@ -997,9 +1000,27 @@ pub fn compile_master_shader(
         if oe_cm_alpha < v.opacity.y {{ discard; }}
     }}"#
         );
-        (mask_d, shadow_d)
+        let haze_d = format!(
+            r#"    let oe_cm_in = MaterialInput(
+        vec3f(1.0),
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(0.0, 1.0, 0.0),
+        opening_place(v.p),
+        v.uv,
+        normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+        0.5,
+        0.0,
+        1.0,
+        alpha,
+        f.eye.w,
+        f.storm.z,
+        vec4f(vec3f(1.0), alpha),
+    );
+    alpha = {mask_call};"#
+        );
+        (mask_d, shadow_d, haze_d)
     } else {
-        (String::new(), String::new())
+        (String::new(), String::new(), String::new())
     };
 
     // 4. Build WPO vertex dispatches (only when `has_vertex`)
@@ -1038,6 +1059,7 @@ pub fn compile_master_shader(
         surface_dispatch,
         mask_dispatch,
         shadow_mask_dispatch,
+        haze_dispatch,
         vertex_visual_dispatch,
         vertex_depth_dispatch,
         vertex_shadow_dispatch,

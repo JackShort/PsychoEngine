@@ -391,7 +391,7 @@ impl RttSlot {
                         buf(44, &r.local.book),
                         tex(45, &r.local.profiles.view),
                         buf(46, &r.local.tables),
-                        tex(47, r.clouds.shadow_view()),
+                        tex(47, r.sky_shadow_view()),
                         tex(48, clouds.hist_view(cloud)),
                         tex(49, clouds.meta_view(cloud)),
                         sample(34, &p.shadow_filter),

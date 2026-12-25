@@ -25,6 +25,8 @@ pub(super) struct Env<'a> {
     pub has_viewmodels: bool,
     pub aim: demand::Aim,
     pub sun: Option<[Frustum; CASCADES]>,
+    /// What the map of soft shadows holds.
+    pub haze: Option<Frustum>,
     /// See `Planner::picture`.
     pub picture: u32,
     pub lamps: Option<&'a Nearby>,
@@ -114,11 +116,25 @@ impl Now<'_> {
         }
         (near, hits)
     }
+    /// Whether a piece that only casts shadows gathers in the map of soft ones, if it is
+    /// see-through and has a `program`. No other shadow map draws it then.
+    pub fn is_haze(&self, env: &Env, blend: bool, program: u32) -> bool {
+        self.shadow_only && blend && program != 0 && env.haze.is_some()
+    }
+    /// Which maps see the shadow of a piece.
+    pub fn casts(&self, env: &Env, b: Bounds, reach: Bounds, still: bool, haze: bool) -> rest::Hits {
+        if haze {
+            let seen = env.haze.is_some_and(|f| f.intersects_aabb(reach.lo, reach.hi, PAD));
+            return rest::Hits { haze: seen, ..Default::default() };
+        }
+        let (near, cascades) = self.in_shadow(env, b, reach, still);
+        rest::Hits { near, cascades, ..Default::default() }
+    }
     /// A piece that was kept, unless nothing sees it.
     pub fn sent(&self, env: &Env, made: rest::Made, bounds: Bounds, reach: Bounds, matrix: Mat4) -> Option<rest::Sent> {
         let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
-        let (near, cascades) = if made.shade > 0. { self.in_shadow(env, bounds, reach, still) } else { Default::default() };
-        let hits = rest::Hits { visible: self.in_view(reach), near, cascades };
+        let shadows = if made.shade > 0. { self.casts(env, bounds, reach, still, made.haze) } else { Default::default() };
+        let hits = rest::Hits { visible: self.in_view(reach), ..shadows };
         (hits.any() || env.gathers).then_some(rest::Sent { made, hits, matrix, old: matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
 }
@@ -177,6 +193,7 @@ pub(super) struct Lists {
     opaque: Vec<Pending>,
     transparent: Vec<Pending>,
     surface_layers: Vec<Pending>,
+    haze: Vec<Pending>,
     viewmodel_opaque: Vec<Pending>,
     viewmodel_transparent: Vec<Pending>,
     shadow: Vec<Pending>,
@@ -224,6 +241,7 @@ struct Places<'l> {
     opaque: &'l mut [Pending],
     transparent: &'l mut [Pending],
     surface_layers: &'l mut [Pending],
+    haze: &'l mut [Pending],
     shadow: &'l mut [Pending],
     sun_static: [&'l mut [Pending]; CASCADES],
     sun_dynamic: [&'l mut [Pending]; CASCADES],
@@ -256,6 +274,7 @@ impl Places<'_> {
         self.opaque.iter_mut().for_each(|p| p.boxed = p.boxed.wrapping_add(boxed));
         moved(self.transparent, &from.transparent[a.transparent..b.transparent]);
         moved(self.surface_layers, &from.surface_layers[a.surface_layers..b.surface_layers]);
+        moved(self.haze, &from.haze[a.haze..b.haze]);
         moved(self.shadow, &from.shadow[a.shadow..b.shadow]);
         for k in 0..CASCADES {
             moved(self.sun_static[k], &from.sun_static[k][a.sun_static[k]..b.sun_static[k]]);
@@ -315,6 +334,7 @@ struct Mark {
     opaque: usize,
     transparent: usize,
     surface_layers: usize,
+    haze: usize,
     shadow: usize,
     sun_static: [usize; CASCADES],
     sun_dynamic: [usize; CASCADES],
@@ -338,6 +358,7 @@ impl Lists {
         swap(&mut self.opaque, &mut p.opaque.pending);
         swap(&mut self.transparent, &mut p.transparent.pending);
         swap(&mut self.surface_layers, &mut p.surface_layers.pending);
+        swap(&mut self.haze, &mut p.haze.pending);
         swap(&mut self.viewmodel_opaque, &mut p.viewmodel_opaque.pending);
         swap(&mut self.viewmodel_transparent, &mut p.viewmodel_transparent.pending);
         swap(&mut self.shadow, &mut p.shadow.pending);
@@ -395,7 +416,7 @@ impl Lists {
         self.objects.clear();
         self.instances.clear();
         for list in [
-            &mut self.opaque, &mut self.transparent, &mut self.surface_layers, &mut self.shadow,
+            &mut self.opaque, &mut self.transparent, &mut self.surface_layers, &mut self.haze, &mut self.shadow,
             &mut self.viewmodel_opaque, &mut self.viewmodel_transparent,
         ] {
             list.clear();
@@ -431,6 +452,7 @@ impl Lists {
             opaque: self.opaque.len(),
             transparent: self.transparent.len(),
             surface_layers: self.surface_layers.len(),
+            haze: self.haze.len(),
             shadow: self.shadow.len(),
             sun_static: self.sun_static.each_ref().map(Vec::len),
             sun_dynamic: self.sun_dynamic.each_ref().map(Vec::len),
@@ -466,6 +488,7 @@ impl Lists {
         grow(&mut self.opaque, &from.opaque, a.opaque, b.opaque);
         grow(&mut self.transparent, &from.transparent, a.transparent, b.transparent);
         grow(&mut self.surface_layers, &from.surface_layers, a.surface_layers, b.surface_layers);
+        grow(&mut self.haze, &from.haze, a.haze, b.haze);
         grow(&mut self.shadow, &from.shadow, a.shadow, b.shadow);
         for k in 0..CASCADES {
             grow(&mut self.sun_static[k], &from.sun_static[k], a.sun_static[k], b.sun_static[k]);
@@ -504,6 +527,7 @@ impl Lists {
         let mut opaque = cut(&mut self.opaque, stretches, |m| m.opaque);
         let mut transparent = cut(&mut self.transparent, stretches, |m| m.transparent);
         let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers);
+        let mut haze = cut(&mut self.haze, stretches, |m| m.haze);
         let mut shadow = cut(&mut self.shadow, stretches, |m| m.shadow);
         let mut k = 0;
         let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k]), k += 1).0);
@@ -526,6 +550,7 @@ impl Lists {
             opaque: opaque.next().unwrap(),
             transparent: transparent.next().unwrap(),
             surface_layers: surface_layers.next().unwrap(),
+            haze: haze.next().unwrap(),
             shadow: shadow.next().unwrap(),
             sun_static: sun_static.each_mut().map(|v| v.next().unwrap()),
             sun_dynamic: sun_dynamic.each_mut().map(|v| v.next().unwrap()),
@@ -873,6 +898,17 @@ impl Lists {
             if made.shade < 1. && (piece_shadow || piece_any_sun) {
                 caster_row += 1;
                 self.objects.push(Object { tint: object.tint.truncate().extend(object.tint.w * made.shade), ..object });
+            }
+            if hits.haze {
+                // What adds up has no order, so the same meshes come together.
+                self.haze.push(Pending {
+                    start,
+                    count,
+                    object: caster_row,
+                    custom_master: object.custom_mat[0],
+                    ..Default::default()
+                });
+                self.stats.haze += 1;
             }
             if hits.visible {
                 let item = Pending {
