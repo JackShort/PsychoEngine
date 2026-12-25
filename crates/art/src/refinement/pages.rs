@@ -130,7 +130,7 @@ impl Budget {
         self.support.spare()
     }
     fn reserve(&mut self, g: &Group, count: usize) -> bool {
-        self.placed_nodes += g.nodes.len() * count;
+        self.placed_nodes += g.places() * count;
         self.indirect += count;
         self.floors += g.floor().min(g.capacity()) * count;
         self.largest = self.largest.max(g.capacity());

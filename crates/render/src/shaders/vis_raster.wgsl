@@ -465,9 +465,9 @@ fn matrix_stretch(m: mat4x4f) -> f32 {
 // error directly from `model_joints` before `refinement.wgsl::assess`.
 @compute @workgroup_size(64)
 fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    // As `visited` in refinement.wgsl.
+    // The list of the CPU, as in refinement.wgsl. These blocks lead it.
     let k = wg.x + wg.y * 65535u;
-    let at = arrayLength(&cluster_nodes) + k / 4u;
+    let at = arrayLength(&cluster_nodes) + (arrayLength(&cluster_nodes) + 63u) / 64u + k / 4u;
     if at >= arrayLength(&cluster_choices) { return; }
     let block = cluster_choices[at][k % 4u];
     let i = block * 64u + lane;

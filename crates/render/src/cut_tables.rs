@@ -12,10 +12,11 @@ const COPY: u64 = 8 << 20;
 const WRITE: u32 = 32_768;
 const NODE: u64 = size_of::<Record>() as u64;
 
-/// The records of one copy of a group whose first lies at `start`.
+/// The records of one copy of a group whose first lies at `start`. Places
+/// without a node fill its last block.
 pub(super) fn records(g: &Group, start: u32, row: u32) -> Vec<Record> {
     let mut link = vec![(u32::MAX, 0u32); g.nodes.len()];
-    let mut out = Vec::with_capacity(g.nodes.len());
+    let mut out = Vec::with_capacity(g.places());
     for (k, n) in g.nodes.iter().enumerate() {
         let (parent, depth) = link[k];
         for j in n.child_range() {
@@ -31,12 +32,15 @@ pub(super) fn records(g: &Group, start: u32, row: u32) -> Vec<Record> {
             tree: [parent, row, extra, depth | (amount << 8)],
         });
     }
+    out.resize(g.places(), Record::default());
     out
 }
 
 /// Buffers with one entry per node.
 pub(super) struct NodeTables {
     pub nodes: Buffer,
+    /// What each block of them hangs from.
+    pub blocks: Buffer,
     pub status: Buffer,
     pub sw_queue: Buffer,
     /// Rest records and joint ranges of skinned copies.
@@ -47,6 +51,7 @@ impl NodeTables {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
         Self {
             nodes: empty(d, "cluster bounds, errors and links", kept, count.max(1) * NODE as usize),
+            blocks: empty(d, "cluster block bounds", kept, count.max(1).div_ceil(BLOCK) * size_of::<walk::Block>()),
             status: empty(d, "cluster cut decisions", kept, walk::choices(count)),
             sw_queue: empty(d, "sw visbuffer cluster queue", B::STORAGE | B::COPY_DST, SW_QUEUE_HEADER + count.max(1) * SW_CLUSTER_BYTES),
             skin: skinned.then(|| {
@@ -79,9 +84,12 @@ impl RowTables {
         }
     }
 }
-/// Write records, and where they are skinned also their rest and joints.
-fn write_nodes(q: &Queue, nodes: &Buffer, skin: Option<[&Buffer; 2]>, first: u32, records: &[Record], bones: Option<&[[u32; 2]]>) {
+/// Write records and their blocks, and where they are skinned also their rest
+/// and joints.
+fn write_nodes(q: &Queue, [nodes, blocks]: [&Buffer; 2], skin: Option<[&Buffer; 2]>, first: u32, records: &[Record], bones: Option<&[[u32; 2]]>) {
     q.write_buffer(nodes, u64::from(first) * NODE, bytemuck::cast_slice(records));
+    let hung = walk::blocks(records, first, bones.is_some());
+    q.write_buffer(blocks, (first as usize / BLOCK * size_of::<walk::Block>()) as u64, bytemuck::cast_slice(&hung));
     if let Some([rest, ranges]) = skin {
         q.write_buffer(rest, u64::from(first) * NODE, bytemuck::cast_slice(records));
         let bones = bones.map_or_else(|| vec![[0; 2]; records.len()], <[_]>::to_vec);
@@ -172,15 +180,18 @@ impl Cuts {
         }
         out
     }
-    /// The records of one copy, and the place of the first among all.
+    /// The records of one copy, without places that have no node, and the place
+    /// of the first among all.
     #[cfg(any(test, feature = "path-tracer"))]
     pub(crate) fn copy(&self, groups: &[Group], element: usize) -> (u32, Vec<Record>) {
         let e = &self.elements[element];
         let own = groups.iter().find(|g| e.nodes[1] > 0 && (g.slot, g.piece) == (e.slot, e.piece));
-        (e.nodes[0], own.map_or(vec![], |g| records(g, e.nodes[0], element as u32)))
+        let mut out = own.map_or(vec![], |g| records(g, e.nodes[0], element as u32));
+        out.truncate(own.map_or(0, |g| g.nodes.len()));
+        (e.nodes[0], out)
     }
     pub(super) fn weigh(&self) -> usize {
-        [&self.nodes, &self.placements, &self.addresses, &self.status, &self.commands, &self.compacted, &self.sw_queue, &self.feedback, &self.floors, &self.grants]
+        [&self.nodes, &self.blocks, &self.placements, &self.addresses, &self.status, &self.commands, &self.compacted, &self.sw_queue, &self.feedback, &self.floors, &self.grants]
             .into_iter()
             .chain(&self.ring)
             .chain(self.again.iter().flat_map(|(indices, draws)| [indices, draws]))
@@ -282,11 +293,11 @@ impl Cuts {
                     (row, first, records(&groups[group], first, row as u32), bones)
                 }
             };
-            write_nodes(q, &self.nodes, self.skinned_gpu.as_ref().map(|s| [&s.rest_nodes, &s.bone_ranges]), first, &records, bones);
+            write_nodes(q, [&self.nodes, &self.blocks], self.skinned_gpu.as_ref().map(|s| [&s.rest_nodes, &s.bone_ranges]), first, &records, bones);
             if let Some(Move { work: Work::Ready(made), .. }) = &self.moving
                 && let Some(next) = &made.nodes
             {
-                write_nodes(q, &next.nodes, next.skin.as_ref().map(|s| [&s[0], &s[1]]), first, &records, bones);
+                write_nodes(q, [&next.nodes, &next.blocks], next.skin.as_ref().map(|s| [&s[0], &s[1]]), first, &records, bones);
             }
             while self.elements.len() <= row {
                 self.elements.push(Element::vacant());
@@ -308,10 +319,12 @@ impl Cuts {
             let mut e = d.create_command_encoder(&Default::default());
             let mut copy = |from: &Buffer, to: &Buffer, unit: u64| e.copy_buffer_to_buffer(from, *done as u64 * unit, to, *done as u64 * unit, count as u64 * unit);
             copy(&self.nodes, &next.nodes, NODE);
+            let (at, size) = ((*done / BLOCK * size_of::<walk::Block>()) as u64, (count.div_ceil(BLOCK) * size_of::<walk::Block>()) as u64);
             if let (Some(s), Some([rest, ranges])) = (&self.skinned_gpu, &next.skin) {
                 copy(&s.rest_nodes, rest, NODE);
                 copy(&s.bone_ranges, ranges, 8);
             }
+            e.copy_buffer_to_buffer(&self.blocks, at, &next.blocks, at, size);
             q.submit([e.finish()]);
             *done += count;
         }
@@ -324,7 +337,7 @@ impl Cuts {
             let e = &self.elements[row];
             if let Some(g) = groups.iter().position(|g| (g.slot, g.piece) == (e.slot, e.piece)) {
                 let bones = self.skinned_gpu.as_ref().and_then(|s| s.spans.get(&g)).map(Vec::as_slice);
-                write_nodes(q, &next.nodes, next.skin.as_ref().map(|s| [&s[0], &s[1]]), to, &records(&groups[g], to, row as u32), bones);
+                write_nodes(q, [&next.nodes, &next.blocks], next.skin.as_ref().map(|s| [&s[0], &s[1]]), to, &records(&groups[g], to, row as u32), bones);
             }
             written += count;
             *done += 1;
@@ -337,9 +350,13 @@ impl Cuts {
         let Work::Ready(made) = m.work else { return };
         let mut e = d.create_command_encoder(&Default::default());
         if let Some(next) = &made.nodes {
+            let (old, new) = (self.places(), m.plan.room.nodes);
             let mut copy = |from: u32, to: u32, count: u64| {
                 if count > 0 {
                     e.copy_buffer_to_buffer(&self.status, u64::from(from) * 16, &next.status, u64::from(to) * 16, count * 16);
+                    // And the states of their blocks.
+                    let [from, to] = [walk::state(old, from as usize), walk::state(new, to as usize)].map(|k| k as u64 * 16);
+                    e.copy_buffer_to_buffer(&self.status, from, &next.status, to, count.div_ceil(BLOCK as u64) * 16);
                 }
             };
             match &m.plan.packed {
@@ -356,7 +373,7 @@ impl Cuts {
         }
         q.submit([e.finish()]);
         if let Some(next) = made.nodes {
-            (self.nodes, self.status, self.sw_queue) = (next.nodes, next.status, next.sw_queue);
+            (self.nodes, self.blocks, self.status, self.sw_queue) = (next.nodes, next.blocks, next.status, next.sw_queue);
             if let (Some(s), Some([rest, ranges])) = (&mut self.skinned_gpu, next.skin) {
                 (s.rest_nodes, s.bone_ranges) = (rest, ranges);
             }
@@ -389,7 +406,7 @@ impl Cuts {
 
 #[cfg(test)]
 #[path = "cut_tables_tests.rs"]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 #[path = "cut_again_tests.rs"]
 mod again_tests;

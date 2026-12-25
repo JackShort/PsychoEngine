@@ -45,7 +45,8 @@ pub(super) struct Casters {
     pub(super) made: u64,
     upload: Vec<Placement>,
     pub(super) walk: walk::Walk,
-    bindings: RefCell<Option<[BindGroup; 5]>>,
+    pub(super) sieve: walk::Sieve,
+    bindings: RefCell<Option<[BindGroup; 6]>>,
     /// Whether this frame draws a cascade from the cut.
     due: bool,
     /// Frames since anything clustered cast into a cascade.
@@ -70,6 +71,7 @@ impl Casters {
             made: 0,
             upload: vec![],
             walk: Default::default(),
+            sieve: walk::Sieve::new(d),
             bindings: RefCell::new(None),
             due: false,
             idle: 0,
@@ -89,7 +91,7 @@ impl Casters {
         self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.feedback.size() == c.feedback.size() && self.compacted.size() as usize / 4 >= Self::wants(c)
     }
     pub(super) fn bytes(&self) -> usize {
-        [&self.status, &self.grants, &self.placements, &self.feedback, &self.compacted].map(|b| b.size() as usize).iter().sum()
+        [&self.status, &self.grants, &self.placements, &self.feedback, &self.compacted].map(|b| b.size() as usize).iter().sum::<usize>() + walk::Sieve::BYTES
     }
     pub(super) fn unbind(&mut self) {
         *self.bindings.get_mut() = None;
@@ -183,7 +185,7 @@ impl Cuts {
             p.control[2] = stretch(cast.matrix).to_bits();
         }
         q.write_buffer(&c.placements, 0, bytemuck::cast_slice(&c.upload));
-        c.walk.plan(c.upload.iter().map(|p| ([p.span[0], p.span[1]], p.control[1] != 0)), places);
+        c.walk.plan(c.upload.iter().map(|p| ([p.span[0], p.span[1]], p.control[1] != 0, false)), places);
         c.walk.write(q, &c.status, places);
     }
     pub fn has_casters(&self) -> bool {
@@ -206,8 +208,9 @@ impl Cuts {
         }
         let p = &self.pipelines;
         let mut cached = c.bindings.borrow_mut();
-        let [assess, judge, rank, allocate, compact] = cached.get_or_insert_with(|| {
+        let [sift, assess, judge, rank, allocate, compact] = cached.get_or_insert_with(|| {
             [
+                c.sieve.bind(d, &p.sift, uniform, [&self.nodes, &self.blocks, &c.placements, &c.status]),
                 group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(14, &self.status)]),
                 group(d, &p.judge, &[buf(1, &self.nodes), buf(4, &c.status)]),
                 group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
@@ -229,18 +232,22 @@ impl Cuts {
             ]
         });
         e.clear_buffer(&c.feedback, 0, None);
+        c.sieve.clear(e, &c.status, self.places());
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("cut casters"), timestamp_writes: time });
-        let nodes = c.walk.groups();
-        for (program, bindings, (x, y)) in [
-            (&p.casters, assess, nodes),
-            (&p.judge, judge, nodes),
-            (&p.rank, rank, (self.elements.len() as u32, 1)),
-            (&p.allocate, allocate, (1, 1)),
-            (&p.compact, compact, nodes),
+        for (program, bindings, groups) in [
+            (&p.sift, sift, Some(c.walk.groups())),
+            (&p.casters, assess, None),
+            (&p.judge, judge, None),
+            (&p.rank, rank, Some((self.elements.len() as u32, 1))),
+            (&p.allocate, allocate, Some((1, 1))),
+            (&p.compact, compact, None),
         ] {
             pass.set_pipeline(program);
             pass.set_bind_group(0, &*bindings, &[]);
-            pass.dispatch_workgroups(x, y, 1);
+            match groups {
+                Some((x, y)) => pass.dispatch_workgroups(x, y, 1),
+                None => pass.dispatch_workgroups_indirect(c.sieve.groups(), 0),
+            }
         }
     }
     /// Draw casters of the cut, each a job and its row in `ids`.

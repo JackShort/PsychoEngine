@@ -314,7 +314,14 @@ impl Node {
         self.children[0] as usize..self.children[0] as usize + self.children[1] as usize
     }
 }
+/// Nodes that the cut goes through at once. Each copy of a group starts a new
+/// block in the node table.
+pub const BLOCK: usize = 64;
 impl Group {
+    /// Places that a copy takes in the node table.
+    pub fn places(&self) -> usize {
+        self.nodes.len().next_multiple_of(BLOCK)
+    }
     pub fn support_indices(&self) -> u32 {
         self.support.iter().fold(0u32, |sum, span| sum.saturating_add(span[1]))
     }

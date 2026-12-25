@@ -1,10 +1,10 @@
 use super::*;
 use art::refinement::{Bone, Node};
 
-pub(super) fn gpu() -> Option<(Device, Queue)> {
+pub(in super::super) fn gpu() -> Option<(Device, Queue)> {
     crate::test_card::open(|adapter| adapter.limits())
 }
-pub(super) fn read<T: Pod>(d: &Device, q: &Queue, b: &Buffer) -> Vec<T> {
+pub(in super::super) fn read<T: Pod>(d: &Device, q: &Queue, b: &Buffer) -> Vec<T> {
     let copy = empty(d, "read", B::MAP_READ | B::COPY_DST, b.size() as usize);
     let mut e = d.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(b, 0, &copy, 0, b.size());

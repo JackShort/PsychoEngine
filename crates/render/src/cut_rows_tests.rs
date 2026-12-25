@@ -171,12 +171,13 @@ fn cells_that_share_a_model_hold_rows_of_their_own_and_pass_them_on() {
 #[test]
 fn a_full_room_leaves_copies_without_rows_and_takes_them_back() {
     let groups = (0..3).map(|i| group(i, 99 + i)).collect::<Vec<_>>();
-    let limits = Limits { placed_nodes: 4_500, ..Limits::PORTABLE };
+    // Each takes two blocks.
+    let limits = Limits { placed_nodes: 5_800, ..Limits::PORTABLE };
     let mut l = open(&groups, limits, 1 << 20);
     let all = (0..60).map(|k| (k, k as usize % 3)).collect::<Vec<_>>();
     let mut now = BTreeMap::new();
     stand(&mut l, &mut now, &all);
-    assert_eq!(l.room.nodes, 4_500);
+    assert_eq!(l.room.nodes, 5_760);
     let held = now.values().filter(|c| c.1.is_some()).count();
     assert!((43..=45).contains(&held), "{held}");
     assert!(!l.possible(now.values().fold(Load::default(), |s, c| s.add(l.load(c.0)))));
@@ -200,7 +201,7 @@ fn a_full_room_leaves_copies_without_rows_and_takes_them_back() {
 #[test]
 fn nodes_move_together_when_only_gaps_are_left() {
     let groups = [group(0, 99), group(1, 399)];
-    let limits = Limits { placed_nodes: 4_096, ..Limits::PORTABLE };
+    let limits = Limits { placed_nodes: 5_120, ..Limits::PORTABLE };
     let mut l = open(&groups, limits, 1 << 20);
     let mut now = BTreeMap::new();
     stand(&mut l, &mut now, &(0..40).map(|k| (k, 0)).collect::<Vec<_>>());

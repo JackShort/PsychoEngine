@@ -1,7 +1,7 @@
 //! A portable indexed-indirect cut. The CPU uploads placements and verified
 //! page offsets only. GPU workgroups decide the cut, compact the selected
 //! triangle indices and populate demand counters for asynchronous streaming.
-use art::{Mat4, Vec3, refinement::{Group,Limits,MAX_APEX}};
+use art::{Mat4, Vec3, refinement::{BLOCK,Group,Limits,MAX_APEX}};
 use crate::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use wgpu::{self as w,Buffer,BufferUsages as B,Device,Queue,BindGroup};
@@ -14,7 +14,7 @@ mod tables;
 #[path="cut_casters.rs"]
 mod casters;
 #[path="cut_walk.rs"]
-mod walk;
+pub(crate) mod walk;
 pub(crate) use casters::{Cast,for_camera};
 
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
@@ -214,16 +214,18 @@ impl SkinnedGpu{
         let mut packed=vec![];
         let mut spans=BTreeMap::new();
         for &i in used.iter().filter(|&&i|!groups[i].bones.is_empty()){
-            spans.insert(i,groups[i].bones.iter().map(|list|{
+            let mut own=groups[i].bones.iter().map(|list|{
                 let start=packed.len() as u32;
                 packed.extend(list.iter().map(|b|NodeBone{
                     min_joint:[b.1[0],b.1[1],b.1[2],f32::from_bits(u32::from(b.0))],
                     max_pad:[b.2[0],b.2[1],b.2[2],0.],
                 }));
                 [start,list.len() as u32]
-            }).collect::<Vec<_>>());
+            }).collect::<Vec<_>>();
+            own.resize(groups[i].places(),[0;2]);
+            spans.insert(i,own);
         }
-        let mut ranges=jobs.rows.iter().flat_map(|j|spans.get(&j.index).cloned().unwrap_or_else(||vec![[0;2];groups[j.index].nodes.len()])).collect::<Vec<_>>();
+        let mut ranges=jobs.rows.iter().flat_map(|j|spans.get(&j.index).cloned().unwrap_or_else(||vec![[0;2];groups[j.index].places()])).collect::<Vec<_>>();
         ranges.resize(records.len(),[0;2]);
         let kept=B::STORAGE|B::COPY_DST|B::COPY_SRC;
         let module=shader(device,"skinned cluster bounds",include_str!("shaders/vis_raster.wgsl"),false);
@@ -240,6 +242,8 @@ impl SkinnedGpu{
     }
 }
 struct Pipelines{
+    /// Which blocks of nodes the others go through.
+    sift:w::ComputePipeline,
     classify:w::ComputePipeline,
     casters:w::ComputePipeline,
     judge:w::ComputePipeline,
@@ -253,6 +257,7 @@ struct Pipelines{
 }
 struct Bindings{
     depth:w::TextureView,
+    sift:BindGroup,
     classify:BindGroup,
     judge:BindGroup,
     /// For the first run and the second.
@@ -397,13 +402,14 @@ pub(crate) struct Cuts{
     again:Option<(Buffer,Buffer)>,
     /// Whether the last run wrote there.
     apart:std::cell::Cell<bool>,
-    nodes:Buffer,placements:Buffer,addresses:Buffer,floors:Buffer,
+    nodes:Buffer,blocks:Buffer,placements:Buffer,addresses:Buffer,floors:Buffer,
     pipelines:Pipelines,
     bindings:RefCell<Vec<Option<Bindings>>>,
     ring:[Buffer;PIPELINE_DEPTH],
     readback:Arc<Mutex<Readback>>,
     upload:Vec<Placement>,
     walk:walk::Walk,
+    sieve:walk::Sieve,
     pub frame:u64,
     /// The pixel limit of the last `prepare`, negative for the profile's.
     pixels:f32,
@@ -445,15 +451,15 @@ fn flatten(groups:&[Group],jobs:&Jobs,limits:Limits)->Result<Flat,String>{
     for (i,placement) in jobs.rows.iter().enumerate(){
         let g=groups.get(placement.index).ok_or("cluster group binding missing")?;
         let start=records.len();
-        let element=Element::new(g,placement.tag,[start as u32,g.nodes.len()as u32]);
+        let element=Element::new(g,placement.tag,[start as u32,g.places()as u32]);
         let capacity=element.capacity as usize;
         sizing.whole+=capacity;
         sizing.floors+=element.least() as usize;
         sizing.largest=sizing.largest.max(capacity);
-        if start+g.nodes.len()>limits.placed_nodes||i>=limits.placed_groups||sizing.floors+sizing.largest>limits.cut_indices{
+        if start+g.places()>limits.placed_nodes||i>=limits.placed_groups||sizing.floors+sizing.largest>limits.cut_indices{
             return Err(format!(
                 "placed clusters exceed indirect budget (nodes {}, groups {}, floor+largest {}; limits {}, {}, {})",
-                start+g.nodes.len(), i+1, sizing.floors+sizing.largest,
+                start+g.places(), i+1, sizing.floors+sizing.largest,
                 limits.placed_nodes, limits.placed_groups, limits.cut_indices
             ))
         }
@@ -529,13 +535,16 @@ impl Cuts{
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
-        let pipelines=Pipelines{classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),judge:cs(device,&module,"judge"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
+        let pipelines=Pipelines{sift:cs(device,&module,"sift"),classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),judge:cs(device,&module,"judge"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
             rank_again:cs(device,&module,"rank_again"),allocate_again:cs(device,&module,"allocate_again"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         // A world whose cells hold every clustered model starts with none.
         let (kept,none)=(B::STORAGE|B::COPY_DST|B::COPY_SRC,(records.is_empty(),[Record::default()],[Floor::default()]));
         let (start,lows)=if none.0{(&none.1[..],&none.2[..])}else{(&records[..],&floor_rows[..])};
         let room=rows::Room{rows:elements.len(),nodes:records.len(),output};
         let nodes=upload(device,"cluster bounds, errors and links",kept,start);
+        let mut hung=elements.iter().flat_map(|e|walk::blocks(&records[e.nodes[0] as usize..][..e.nodes[1] as usize],e.nodes[0],e.skinned)).collect::<Vec<_>>();
+        if none.0{hung.push(Default::default());}
+        let blocks=upload(device,"cluster block bounds",kept,&hung);
         let floors=upload(device,"cluster floors",kept,lows);
         let grants=empty(device,"cluster output grants",kept,lows.len()*GRANT);
         let placements=empty(device,"cluster transforms",B::STORAGE|B::COPY_DST,lows.len()*std::mem::size_of::<Placement>());
@@ -549,10 +558,10 @@ impl Cuts{
         // The camera's, then the casters'.
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,2*feedback.size()as usize));
         let skinned_gpu=SkinnedGpu::new(device,groups,&used,jobs,start);
-        let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0),joints(g)))).collect();
-        let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
+        let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0)[..g.nodes.len()].to_vec(),joints(g)))).collect();
+        let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,blocks,placements,addresses,floors,grants,sw_queue,
             sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
-            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
+            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),sieve:walk::Sieve::new(device),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
     }
@@ -678,7 +687,7 @@ impl Cuts{
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
         // The card also poses the nodes of those that only cast a shadow.
         let places=self.places();
-        self.walk.plan(self.elements.iter().zip(&jobs.rows).map(|(e,j)|(e.nodes,j.instance.is_some()||e.skinned&&j.joint_base!=0)),places);
+        self.walk.plan(self.elements.iter().zip(&jobs.rows).map(|(e,j)|(e.nodes,j.instance.is_some()||e.skinned&&j.joint_base!=0,e.skinned)),places);
         self.walk.write(q,&self.status,places);
         // Skinned elements pose their node and floor bounds on the GPU from
         // `model_joints` via `pose_skinned_nodes` + `pose_skinned_floors` when
@@ -709,7 +718,7 @@ impl Cuts{
     }
 
     /// Nodes that the table has room for.
-    fn places(&self)->usize{self.nodes.size() as usize/std::mem::size_of::<Record>()}
+    pub(crate) fn places(&self)->usize{self.nodes.size() as usize/std::mem::size_of::<Record>()}
     /// Empty the counters before a run. The second run of a frame leaves what the
     /// first asked of the shared output, since the depth pass draws all of that.
     pub fn clear(&self,e:&mut w::CommandEncoder,again:bool){
@@ -717,7 +726,10 @@ impl Cuts{
         if again{
             e.clear_buffer(&self.feedback,0,Some(asked));
             e.clear_buffer(&self.feedback,asked+8,None);
-        }else{e.clear_buffer(&self.feedback,0,None);}
+        }else{
+            e.clear_buffer(&self.feedback,0,None);
+            self.sieve.clear(e,&self.status,self.places());
+        }
         e.clear_buffer(&self.sw_queue,0,Some(16));
     }
     /// `occlusion` marks the second run of a frame. It leaves out what the depth of
@@ -732,6 +744,7 @@ impl Cuts{
         let cached=&mut cache[view];
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
+            let sift=self.sieve.bind(device,&p.sift,uniform,[&self.nodes,&self.blocks,&self.placements,&self.status]);
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
             let judge=group(device,&p.judge,&[buf(1,&self.nodes),buf(4,&self.status)]);
             let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
@@ -745,16 +758,16 @@ impl Cuts{
                 group(device,&sk.pose_nodes,&[buf(5,jbuf),buf(10,&self.nodes),buf(11,&sk.rest_nodes),buf(12,&sk.bone_ranges),buf(13,&sk.node_bones),buf(14,&sk.skin_meta),buf(4,&self.status)]),
                 group(device,&sk.pose_floors,&[buf(10,&self.nodes),buf(14,&sk.skin_meta),buf(15,&self.floors)]),
             )});
-            *cached=Some(Bindings{depth:depth.clone(),classify,judge,rank,allocate,compact,reject,skinned});
+            *cached=Some(Bindings{depth:depth.clone(),sift,classify,judge,rank,allocate,compact,reject,skinned});
         }
         let bindings=cached.as_ref().unwrap();
-        let (gx,gy)=self.walk.groups();
         if !occlusion
             && let (Some(sk),Some((pose_nodes_bg,pose_floors_bg)))=(&self.skinned_gpu,&bindings.skinned)
         {
             pass.set_pipeline(&sk.pose_nodes);
             pass.set_bind_group(0,pose_nodes_bg,&[]);
-            pass.dispatch_workgroups(gx,gy,1);
+            let (x,y)=self.walk.posed();
+            pass.dispatch_workgroups(x,y,1);
             pass.set_pipeline(&sk.pose_floors);
             pass.set_bind_group(0,pose_floors_bg,&[]);
             pass.dispatch_workgroups((self.elements.len() as u32).div_ceil(64),1,1);
@@ -763,13 +776,19 @@ impl Cuts{
             pass.set_pipeline(&p.reject);
             pass.set_bind_group(0,&bindings.reject,&[]);
         }else{
+            // The second run goes through the same blocks.
+            pass.set_pipeline(&p.sift);
+            pass.set_bind_group(0,&bindings.sift,&[]);
+            let (x,y)=self.walk.groups();
+            pass.dispatch_workgroups(x,y,1);
             pass.set_pipeline(&p.classify);
             pass.set_bind_group(0,&bindings.classify,&[]);
         }
-        pass.dispatch_workgroups(gx,gy,1);
+        let walk=self.sieve.groups();
+        pass.dispatch_workgroups_indirect(walk,0);
         pass.set_pipeline(&p.judge);
         pass.set_bind_group(0,&bindings.judge,&[]);
-        pass.dispatch_workgroups(gx,gy,1);
+        pass.dispatch_workgroups_indirect(walk,0);
         let run=usize::from(occlusion);
         self.apart.set(occlusion);
         pass.set_pipeline([&p.rank,&p.rank_again][run]);
@@ -780,7 +799,7 @@ impl Cuts{
         pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0,&bindings.compact[run],&[]);
-        pass.dispatch_workgroups(gx,gy,1);
+        pass.dispatch_workgroups_indirect(walk,0);
     }
 
     pub fn schedule(&self,encoder:&mut w::CommandEncoder){
@@ -1002,19 +1021,20 @@ mod tests{
         let mut jobs=Jobs::default();
         for tag in [2000,2100]{jobs.add(0,tag);}
         let (records,draws,floors,sizing)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
-        assert_eq!(records.len(),6);
+        // Each copy starts a block. Its nodes lead, and nothing else is there.
+        assert_eq!((records.len(),records.iter().filter(|r|r.mesh[2]!=0).count()),(2*BLOCK,6));
         assert_eq!(sizing,Sizing{whole:30,floors:6,largest:15});
         assert_eq!(floors[0].range,[9,3,0,0]);
         assert_eq!(records[0].mesh,[0,9,3,32]);
-        assert_eq!(records[1].mesh,records[4].mesh);
-        assert_eq!(records[3].tree,[u32::MAX,1,0,0]);
-        assert_eq!(records[4].tree,[3,1,0,1]);
-        assert_eq!((draws[1].floor,draws[1].tag,draws[1].nodes),([9,3],2100,[3,3]));
+        assert_eq!(records[1].mesh,records[BLOCK+1].mesh);
+        assert_eq!(records[BLOCK].tree,[u32::MAX,1,0,0]);
+        assert_eq!(records[BLOCK+1].tree,[BLOCK as u32,1,0,1]);
+        assert_eq!((draws[1].floor,draws[1].tag,draws[1].nodes),([9,3],2100,[BLOCK as u32;2]));
         group.support=vec![[12,6]];
         let (rows,_,_,again)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!(again,sizing);
-        assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
-        assert_eq!(rows[4].tree,[3,1,0,1]);
+        assert_eq!(rows[BLOCK].tree,[u32::MAX,1,12,6<<8]);
+        assert_eq!(rows[BLOCK+1].tree,[BLOCK as u32,1,0,1]);
         // The coarsest apex level replaces the roots as the floor, and the
         // cut may choose any level.
         group.apex=vec![art::refinement::Apex{page:0,first:18,count:6,error:0.2},art::refinement::Apex{page:0,first:24,count:3,error:0.5}];
@@ -1054,7 +1074,8 @@ mod tests{
         let group=Group{nodes:vec![root,left,right],roots:1,pixels:1.,bones:vec![vec![l,r],vec![l],vec![r]],..Default::default()};
         let mut jobs=Jobs::default();
         jobs.add(0,7);
-        let (records,elements,_,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
+        let (mut records,elements,_,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
+        records.truncate(3);
         let bones=joints(&group);
         assert_eq!((elements[0].skinned,elements[0].roots,bones.len()),(true,1,4));
         // Joint 1 turns the right leaf up a quarter turn about the origin

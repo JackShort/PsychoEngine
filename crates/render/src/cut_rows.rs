@@ -4,7 +4,7 @@
 //! world borrow the others and hand them back, so the tables only need room
 //! for what stands at the moment, whatever the world could place.
 use super::{Jobs, Limits, Sizing};
-use art::refinement::Group;
+use art::refinement::{BLOCK, Group};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Nodes that may be written in one frame of live play, 2 MiB. Copies past
@@ -36,7 +36,7 @@ pub(crate) struct Load {
 impl Load {
     fn of(g: &Group) -> Self {
         let whole = g.capacity();
-        Self { rows: 1, nodes: g.nodes.len(), whole, floors: g.floor().min(whole) }
+        Self { rows: 1, nodes: g.places(), whole, floors: g.floor().min(whole) }
     }
     pub fn add(self, o: Self) -> Self {
         Self { rows: self.rows + o.rows, nodes: self.nodes + o.nodes, whole: self.whole + o.whole, floors: self.floors + o.floors }
@@ -49,7 +49,7 @@ impl Load {
 #[derive(Clone, Copy, Debug)]
 struct Row {
     group: usize,
-    /// First node and count. No nodes when the row stands empty.
+    /// First place and count, whole blocks. No nodes when the row stands empty.
     span: [u32; 2],
 }
 /// What the tables on the card must follow, in this order.
@@ -156,7 +156,7 @@ impl Ledger {
         self.most = Room {
             rows: limits.placed_groups.max(self.shared.rows),
             // A node also has 16 bytes of the software queue behind a header.
-            nodes: limits.placed_nodes.min(binding / 64 - 1).max(self.shared.nodes),
+            nodes: (limits.placed_nodes.min(binding / 64 - 1) / BLOCK * BLOCK).max(self.shared.nodes),
             output: limits.cut_indices.min(binding / 4).max(room.output),
         };
         self.limit = self.most;

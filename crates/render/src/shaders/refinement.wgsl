@@ -11,7 +11,13 @@ struct Placement {
   control:vec4u, // shared output limit, active bits, max stretch, optional pixel limit
   span:vec4u, // first node, node count, maximum indices in a valid cut, error scale
 }
+// What a node chose. For a block of nodes, whether it stayed in the last walk,
+// the indices that its nodes draw in hardware and those that they draw in
+// software, and where the first lie among those of its placement.
 struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
+// The box around all parents of a block's nodes with their largest error, and
+// their pixel limit. A negative error keeps the block whatever the view.
+struct Block { lower:vec4f, upper:vec4f }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
@@ -55,6 +61,11 @@ struct SwQueue {
 @group(0) @binding(13) var<storage,read_write> sw_queue:SwQueue;
 // What the camera's own cut last chose, while the sun's casters are cut.
 @group(0) @binding(14) var<storage,read> seen:array<Selection>;
+@group(0) @binding(15) var<storage,read> blocks:array<Block>;
+// The choices once more, word by word.
+@group(0) @binding(16) var<storage,read_write> words:array<atomic<u32>>;
+// Workgroups for the blocks that stay, and how many blocks those are.
+@group(0) @binding(17) var<storage,read_write> sieve:array<atomic<u32>,4>;
 
 // Counters before the request keys. The Rust side reads the same layout.
 // 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
@@ -200,21 +211,74 @@ fn sw_bbox_safe(box:Box)->bool{
 fn is_sw_node(flags:u32,reason:u32)->bool{
   return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
 }
-// The node of a lane. Behind the last node the choices hold a list of the
-// blocks of 64 nodes that this cut goes through, see cut_walk.rs. The rest
-// belongs to placements that take no part and chose nothing last time either.
-fn visited(wg:vec3u,lane:u32)->u32{
-  let k=wg.x+wg.y*65535u;
-  let at=arrayLength(&nodes)+k/4u;
-  if at>=arrayLength(&choices){return 0xffffffffu;}
-  let four=choices[at];
-  let block=vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
-  return select(block*64u+lane,0xffffffffu,block==0xffffffffu);
+// Behind the choices of the nodes lie a state for each block of 64 of them, the
+// blocks of the placements that take part and those that the walk goes through,
+// see cut_walk.rs. The rest belongs to placements that take no part and chose
+// nothing last time either.
+const NONE:u32=0xffffffffu;
+// Set on a block that no longer stays. The walk clears what it chose.
+const LEAVES:u32=0x80000000u;
+fn listed_at()->u32{return arrayLength(&nodes)+(arrayLength(&nodes)+63u)/64u;}
+fn taken_at()->u32{return listed_at()+((arrayLength(&nodes)+63u)/64u+3u)/4u;}
+// Whether a node of the block can have an open parent. The test is that of
+// `assess` on the box around all parents, which is never farther away nor
+// smaller, with a hundredth to spare for rounding.
+fn reaches(block:Block,place:Placement)->bool{
+  if block.lower.w<0.{return true;}
+  let around=world_box(PatchNode(block.lower,block.upper,vec4u(0u),vec4u(0u)),place);
+  let box=Box(around.mid,around.extent*1.001+vec3f(.001));
+  let caster=(place.control.y&PLACE_CASTER)!=0u;
+  let inside=intersects(pressed_box(box,place));
+  if !inside&&!caster{return false;}
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
+  let away=distance(box.mid,f.eye.xyz)+length(box.extent);
+  var error=min(1e6,block.lower.w*bitcast<f32>(place.control.z)*f.lens.x*max(1.,away/front)/front);
+  if caster{
+    let apart=beyond(block.lower.w,box,place);
+    error=select(apart,max(error,apart),inside);
+  }
+  return error>=.79*pixel_limit(block.upper.w,place);
 }
+@compute @workgroup_size(64)
+fn sift(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let k=(wg.x+wg.y*65535u)*64u+lane;
+  let all=(arrayLength(&nodes)+63u)/64u;
+  if k>=all{return;}
+  let block=atomicLoad(&words[listed_at()*4u+k]);
+  if block>=all{return;}
+  let node=nodes[block*64u];
+  let place=placements[node.tree.y];
+  let stays=node.mesh.z!=0u&&(place.control.y&PLACE_ACTIVE)!=0u&&reaches(blocks[block],place);
+  let stayed=atomicExchange(&words[(arrayLength(&nodes)+block)*4u],select(0u,1u,stays))!=0u;
+  if !stays&&!stayed{return;}
+  let slot=atomicAdd(&sieve[3],1u);
+  let count=taken_at()*4u;
+  atomicStore(&words[count+4u+slot],block|select(LEAVES,0u,stays));
+  atomicMax(&words[count],slot+1u);
+  atomicMax(&sieve[0],min(slot+1u,65535u));
+  atomicMax(&sieve[1],slot/65535u+1u);
+  atomicMax(&sieve[2],1u);
+}
+// The block of a workgroup, or NONE where the last line runs beyond the list.
+fn walked(wg:vec3u)->u32{
+  let k=wg.x+wg.y*65535u;
+  let at=taken_at();
+  if k>=choices[at].flags{return NONE;}
+  let four=choices[at+1u+k/4u];
+  return vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
+}
+// The node of a lane.
+fn visited(wg:vec3u,lane:u32)->u32{
+  let block=walked(wg);
+  return select((block&~LEAVES)*64u+lane,NONE,block==NONE);
+}
+fn state_of(i:u32)->u32{return arrayLength(&nodes)+i/64u;}
 @compute @workgroup_size(64)
 fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
@@ -260,6 +324,7 @@ fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
 fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
@@ -357,13 +422,37 @@ fn classification(i:u32,flags:u32)->u32{
   if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
   return select(1u,3u,nodes[i].mesh.w==0u);
 }
-// In a pass of its own, since a placement of many nodes has only 64 lanes in
-// the one that adds them up.
+// What each node of a block draws in hardware and in software, then what the
+// ones before it do.
+var<workgroup> sizes:array<vec2u,64>;
 @compute @workgroup_size(64)
 fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
-  if i>=arrayLength(&nodes){return;}
-  choices[i].reason=classification(i,choices[i].flags);
+  let there=i<arrayLength(&nodes)&&nodes[min(i,arrayLength(&nodes)-1u)].mesh.z!=0u;
+  var size=vec2u(0u);
+  if there{
+    let flags=choices[i].flags;
+    let reason=classification(i,flags);
+    choices[i].reason=reason;
+    if reason<=3u{
+      let count=nodes[i].mesh.z;
+      if is_sw_node(flags,reason){size.y=count;}
+      else{size.x=count+select(0u,nodes[i].tree.w>>8u,reason==2u);}
+    }
+  }
+  sizes[lane]=size;
+  workgroupBarrier();
+  if lane==0u{
+    var sum=vec2u(0u);
+    for(var j=0u;j<64u;j++){let next=sizes[j];sizes[j]=sum;sum+=next;}
+    if i<arrayLength(&nodes){
+      let at=state_of(i);
+      choices[at].projected=sum.x;
+      choices[at].reason=sum.y;
+    }
+  }
+  workgroupBarrier();
+  if there{choices[i].destination=select(sizes[lane].x,0u,size.y>0u);}
 }
 // A segmented exclusive scan produces a stable order. Atomic allocation
 // would change triangle order on every frame, affecting derivatives when
@@ -409,27 +498,26 @@ fn rank(draw:u32,lane:u32,again:bool){
     if lane==0u{grants[draw]=Grant(0u,0u,0u,0u,0u,place.span.x,vec2u(0u));}
     return;
   }
-  let block=(place.span.y+63u)/64u;
-  let a=place.span.x+block*lane;
-  let b=min(a+block,place.span.x+place.span.y);
+  // The states of its blocks, shared out among the lanes.
+  let states=state_of(place.span.x);
+  let all=(place.span.y+63u)/64u;
+  let share=(all+63u)/64u;
+  let a=states+min(share*lane,all);
+  let b=min(a+share,states+all);
+  let end=place.span.x+place.span.y;
   var local=0u;
   var sw_local=0u;
   if lane==0u{atomicStore(&absent,0u);}
   workgroupBarrier();
-  for(var i=a;i<b;i++){
-    let flags=choices[i].flags;
-    let reason=choices[i].reason;
-    // Most nodes lie below a closed one and are no roots.
-    if reason!=7u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
-    if reason<=3u{
-      if is_sw_node(flags,reason){
-        choices[i].destination=0u;
-        sw_local+=nodes[i].mesh.z;
-      }else{
-        choices[i].destination=local;
-        local+=nodes[i].mesh.z+select(0u,nodes[i].tree.w>>8u,reason==2u);
-      }
-    }else{choices[i].destination=0u;}
+  // The roots are the first nodes.
+  for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
+    if needs_root(i,choices[i].flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
+  }
+  for(var k=a;k<b;k++){
+    if choices[k].flags!=0u{
+      local+=choices[k].projected;
+      sw_local+=choices[k].reason;
+    }
   }
   offsets[lane]=local;
   sw_offsets[lane]=sw_local;
@@ -535,9 +623,7 @@ fn rank(draw:u32,lane:u32,again:bool){
   }
   let priority=workgroupUniformLoad(&asked);
   if priority!=0u{
-    for(var i=a;i<b;i++){
-      // The roots are the first nodes.
-      if nodes[i].tree.x!=0xffffffffu{break;}
+    for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
       let page=nodes[i].mesh.x;
       if page==0u{continue;}
       let due=priority!=SPARE&&needs_root(i,choices[i].flags);
@@ -546,9 +632,10 @@ fn rank(draw:u32,lane:u32,again:bool){
     }
   }
   workgroupBarrier();
-  for(var i=a;i<b;i++){
-    let reason=choices[i].reason;
-    if reason<=3u&&!is_sw_node(choices[i].flags,reason){choices[i].destination+=offsets[lane];}
+  var at=offsets[lane];
+  for(var k=a;k<b;k++){
+    choices[k].destination=at;
+    if choices[k].flags!=0u{at+=choices[k].projected;}
   }
 }
 
@@ -691,7 +778,8 @@ fn settle(i:u32,lane:u32){
   let draw=node.tree.y;
   let grant=grants[draw];
   let whole=(grant.mode&(APEX|SHED|IDLE))==0u;
-  let offset=grant.first+choices[i].destination;
+  let within=choices[state_of(i)].destination+choices[i].destination;
+  let offset=grant.first+within;
   // A placement drawing its floor copies that range once, from the lane of
   // its first node, in place of every node it selected.
   let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
@@ -732,7 +820,7 @@ fn settle(i:u32,lane:u32){
     let sw=is_sw_node(flags,reason);
     // A root may still be on its way, while a level stands in for all of them.
     if (page.y==0u&&(whole||!root))||(page.y!=0u&&(end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)))||
-        (!sw&&whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
+        (!sw&&whole&&(offset+size>arrayLength(&compacted)||within+size>granted)){
       count(7u,1u);
     }else{
       // Decisions are counted for every placement. Only a placement
@@ -756,7 +844,7 @@ fn settle(i:u32,lane:u32){
           supports[slot]=vec2u(node.tree.z,extra);
           count(10u,size);
           count(22u,1u);
-          if choices[i].destination==0u{count(13u,1u);}
+          if within==0u{count(13u,1u);}
         }
         atomicMax(&tally[8],error);
         atomicMax(&tally[14],level);
