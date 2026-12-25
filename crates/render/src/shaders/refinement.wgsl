@@ -744,7 +744,7 @@ fn settle(i:u32,lane:u32){
           if slot<arrayLength(&sw_queue.items){
             let foliage_bit=select(0u,1u<<24u,(flags&FOLIAGE_DENSE)!=0u);
             let before=select(node.mesh.y/3u,0u,plain);
-            sw_queue.items[slot]=SwCluster(first,node.mesh.z/3u|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
+            sw_queue.items[slot]=SwCluster(first,(node.mesh.z/3u)|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
             count(20u,1u);
             count(21u,node.mesh.z);
           }else{

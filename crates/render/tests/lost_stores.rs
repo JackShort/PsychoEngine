@@ -12,6 +12,10 @@
 //! an array, or pick the vector: `v=select(v,vec3f(x),vec3u(0u,1u,2u)==vec3u(k))`.
 //!
 //! It reads the shaders in files of their own and those written inside Rust.
+//!
+//! In the shaders with a file of their own it also finds operators that a
+//! browser wants parentheses around. The desktop takes `a/3u|b`, and a browser
+//! refuses the whole shader.
 use std::path::{Path, PathBuf};
 
 fn word(c: char) -> bool {
@@ -129,6 +133,88 @@ fn stores(text: &str) -> Vec<usize> {
     lines
 }
 
+/// Whether these operators may stand side by side without parentheses.
+fn mixes(row: &[&str]) -> bool {
+    let shift = |o: &str| matches!(o, "<<" | ">>");
+    let compare = |o: &str| matches!(o, "==" | "!=" | "<" | ">" | "<=" | ">=");
+    let bits = |o: &str| matches!(o, "&" | "|" | "^");
+    if row.iter().any(|o| bits(o)) {
+        return row.iter().all(|o| *o == row[0]);
+    }
+    !(row.contains(&"&&") && row.contains(&"||"))
+        && row.split(|o| matches!(*o, "&&" | "||")).all(|part| {
+            part.iter().filter(|o| compare(o)).count() < 2
+                && part.split(|o| compare(o)).all(|side| side.len() < 2 || !side.iter().any(|o| shift(o)))
+        })
+}
+
+/// The lines of `text` with operators that need parentheses, from 1.
+fn unclear(text: &str) -> Vec<usize> {
+    const TYPES: [&str; 6] = ["array", "ptr", "atomic", "var", "bitcast", "vec"];
+    let mut lines = vec![];
+    // The operators since the last comma or the like, for each open bracket.
+    let mut open: Vec<Vec<&str>> = vec![vec![]];
+    // Whether a value stands before `at`.
+    let mut value = false;
+    for (n, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap();
+        let (mut name, mut at) = ("", 0);
+        while let Some(c) = code[at..].chars().next() {
+            let rest = &code[at..];
+            if word(c) || c == '.' {
+                name = &rest[..rest.find(|c| !word(c) && c != '.').unwrap_or(rest.len())];
+                at += name.len();
+                value = !matches!(name, "return" | "if" | "while" | "switch" | "case" | "else");
+                continue;
+            }
+            let template = c == '<' && (TYPES.iter().any(|t| name.starts_with(t)) || name.starts_with("mat") || name.starts_with("texture_"));
+            let sign = ["<<=", ">>=", "<<", ">>", "&&", "||", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "->", "++", "--"].into_iter().find(|s| rest.starts_with(s)).unwrap_or(&rest[..c.len_utf8()]);
+            if c.is_whitespace() {
+                at += c.len_utf8();
+                continue;
+            }
+            if value && template {
+                let mut deep = 0;
+                at += rest.find(|c| { deep += i32::from(c == '<') - i32::from(c == '>'); deep == 0 }).map_or(rest.len(), |e| e + 1);
+                name = "";
+                continue;
+            }
+            name = "";
+            at += sign.len();
+            let ends = match sign {
+                "(" | "[" => {
+                    open.push(vec![]);
+                    value = false;
+                    continue;
+                }
+                ")" | "]" => {
+                    value = true;
+                    open.pop().unwrap_or_default()
+                }
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "&&" | "||" | "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                    if value {
+                        open.last_mut().unwrap().push(sign);
+                    }
+                    value = false;
+                    continue;
+                }
+                "!" | "~" | "@" => continue,
+                _ => {
+                    value = false;
+                    std::mem::take(open.last_mut().unwrap())
+                }
+            };
+            if open.is_empty() {
+                open.push(vec![]);
+            }
+            if !mixes(&ends) {
+                lines.push(n + 1);
+            }
+        }
+    }
+    lines
+}
+
 fn files(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -142,8 +228,9 @@ fn files(folder: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn no_shader_stores_to_a_component_that_a_driver_loses() {
+/// Where `find` finds something in the shaders of the engine and its plugins, and in Rust if
+/// `inside` says so.
+fn search(find: fn(&str) -> Vec<usize>, inside: bool) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut list = vec![];
     files(&root.join("crates"), &mut list);
@@ -151,13 +238,48 @@ fn no_shader_stores_to_a_component_that_a_driver_loses() {
     let shaders = list.iter().filter(|p| p.extension().is_some_and(|e| e == "wgsl")).count();
     assert!(shaders > 50 && list.len() > 2 * shaders, "only {shaders} shaders among {} files found", list.len());
     let mut found = vec![];
-    for path in list {
+    for path in list.into_iter().filter(|p| inside || p.extension().is_some_and(|e| e == "wgsl")) {
         let text = std::fs::read_to_string(&path).unwrap();
-        for line in stores(&text) {
+        for line in find(&text) {
             found.push(format!("{}:{line}: {}", path.strip_prefix(&root).unwrap().display(), text.lines().nth(line - 1).unwrap().trim()));
         }
     }
+    found
+}
+
+#[test]
+fn no_shader_stores_to_a_component_that_a_driver_loses() {
+    let found = search(stores, true);
     assert!(found.is_empty(), "{} stores to a component through an index that no loop of a fixed length counts; the head of this file says what to write instead:\n{}", found.len(), found.join("\n"));
+}
+
+#[test]
+fn operators_have_the_parentheses_that_a_browser_wants() {
+    let found = search(unclear, false);
+    assert!(found.is_empty(), "a browser refuses these without parentheses:\n{}", found.join("\n"));
+    for refused in [
+        "let a=S(b.z/3u|(c<<10u),d);",
+        "let a=b&c|d;",
+        "let a=b+c<<2u;",
+        "let a=b<<2u<<c;",
+        "if a==b&1u{}",
+        "if a&&b||c{}",
+        "return a<b==c;",
+        "a[i]=(b>>4u\n+c);",
+    ] {
+        assert_eq!(unclear(refused).len(), 1, "{refused}");
+    }
+    for taken in [
+        "let a=(b.z/3u)|(c<<10u)|~d;",
+        "let p=&a[b+1u];*p=-b*-c+d;",
+        "let a=b==c\n  &&(d&1u)!=0u\n  &&e>-1.;",
+        "var<private> a:array<vec4<f32>,2>;let b=a[0]*2.;",
+        "if a+1u<b<<2u&&!c&&d!=e{i++;}",
+        "for(var i=0u;i<n;i+=1u){a|=b+c;}",
+        "fn f(a:ptr<function,u32>)->vec2<u32>{return vec2<u32>(1u)&b;} // a/b|c",
+    ] {
+        assert!(unclear(taken).is_empty(), "{taken}");
+    }
 }
 
 #[test]
