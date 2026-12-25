@@ -115,15 +115,14 @@ fn scene(count: usize, kind: &str, batch: bool) -> Project {
     p
 }
 
-/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, to run it
-/// in WebAssembly as well.
+/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, or the
+/// error that stops it, to run it in WebAssembly as well.
 pub(super) fn keep(name: &str, p: &Project) {
     let Some(out) = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from) else { return };
     let code = cook_rules(&crate::sdk::link(p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
     let digest = crate::parallel::with_threads(16, || {
         let mut run = Run::new(p, &code, 21, 0).unwrap();
-        run.advance(24).unwrap();
-        run.state.digest()
+        run.advance(24).map_or_else(|e| e, |_| run.state.digest())
     });
     for (kind, bytes) in [("json", serde_json::to_vec(p).unwrap()), ("psbc", code), ("digest", digest.into_bytes())] {
         std::fs::write(out.join(format!("{name}.{kind}")), bytes).unwrap();

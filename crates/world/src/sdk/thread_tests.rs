@@ -323,6 +323,9 @@ fn a_call_has_the_same_room_in_every_vm() {
     // than 30, and a large VM takes 160.
     let make = |n: usize| format!("for(let i=0;i<{};i++)n+=[[],[],[],[],[],[],[],[],[]].length;", n * 100);
     let table = |n: usize| format!("const rows=Array.from({{length:{}}},()=>[[],[],[],[],[],[],[],[],[]]); return {{rows,n:rows.length}}", n * 100);
+    // Strings have a limit of their own, twice as high. These make 100 with every array.
+    let words = |n: usize| format!("for(let i=0;i<{};i++)n+=(i+'x,').repeat(100).split(',').length;", n * 10);
+    let names = |n: usize| format!("const rows=Array.from({{length:{}}},(_,i)=>(i+'x,').repeat(100).split(',')); return {{rows,n:rows.length}}", n * 10);
     let mine = "n+=useLibrary(['one','two','three'][i%3]).n;";
     let one = "n+=useLibrary('one').n;";
     for (name, script, libraries, stops) in [
@@ -336,10 +339,17 @@ fn a_call_has_the_same_room_in_every_vm() {
         ("too large a library", mine.into(), [1, 21, 1], Some("library two did not load: ObjectLimitExceeded")),
         ("too large libraries", format!("{one}n+=useLibrary('two').n;"), [18, 18, 0], Some("the libraries of this call hold more than 2 MB")),
         ("too large libraries one by one", format!("if(c.tick<3){{{mine}}}else{{{one}n+=useLibrary('two').n}}"), [18, 18, 1], Some("the libraries of this call hold more than 2 MB")),
+        ("leftover strings", format!("if((c.tick+i)%2){{{}}}else{{{}}}", words(150), words(70)), [0; 3], None),
+        ("strings of others", mine.into(), [35; 3], None),
+        ("strings beside others", format!("if(c.tick<2){{{}}}else{{{mine}}}", words(180)), [38, 30, 25], None),
+        ("too many strings for any call", words(230), [0; 3], Some("handler onTick: StringLimitExceeded")),
+        ("too many strings beside its library", format!("{one}if(c.tick>1){{{}}}", words(200)), [35, 0, 0], Some("handler onTick: StringLimitExceeded")),
+        ("too many strings in a library", mine.into(), [1, 45, 1], Some("library two did not load: StringLimitExceeded")),
     ] {
         let mut p = crowd(9, 0, &format!("return {{onTick(c){{let n=0;const i=Number(c.id.slice(5));{script}c.state.n=n}}}}"));
+        sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 2_000_000;
         for (id, n) in ["one", "two", "three"].into_iter().zip(libraries) {
-            p.scripts.insert(id.into(), table(n));
+            p.scripts.insert(id.into(), if name.contains("strings") { names(n) } else { table(n) });
             sdk(&mut p).libraries.insert(id.into(), id.into());
         }
         let play = |threads: usize, seek: bool| {
@@ -393,6 +403,32 @@ fn measure_full_vms() {
                 println!("ROOM {name} threads {threads}: {:.1} ms a tick, {}", start.elapsed().as_secs_f64() * 1000. / f64::from(ticks), &r.state.digest()[..12]);
             });
         }
+    }
+}
+/// The same for games that go beyond the limits, which must stop with the same words everywhere.
+#[test]
+#[ignore = "takes gigabytes of memory"]
+fn full_vms_stop_with_the_same_error() {
+    let arrays = |n: usize| format!("for(let i=0;i<{n};i++)n+=[[],[],[],[],[],[],[],[],[]].length;");
+    let strings = |n: usize| format!("for(let i=0;i<{n};i++)n+=(i+'x,').repeat(100).split(',').length;");
+    let one = |script: &str| format!("if(c.tick>1&&c.id==='unit-01'){{{script}}}");
+    for (name, script, says) in [
+        ("arrays", one(&arrays(620_000)), "handler onTick: ObjectLimitExceeded"),
+        ("strings", one(&strings(125_000)), "handler onTick: StringLimitExceeded"),
+        ("library", one("n=useLibrary('large').n"), "library large did not load: ObjectLimitExceeded"),
+        ("libraries", one("n=useLibrary('one').n+useLibrary('two').n"), "the libraries of this call hold more than 256 MB"),
+    ] {
+        let mut p = crowd(3, 0, &format!("return {{onTick(c){{let n=0;{script};c.state.n=n}}}}"));
+        sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 100_000_000;
+        for (id, rows) in [("one", 190_000), ("two", 190_000), ("large", 210_000)] {
+            p.scripts.insert(id.into(), format!("const rows=Array.from({{length:{rows}}},()=>[[],[],[],[],[],[],[],[],[]]); return {{rows,n:rows.length}}"));
+            sdk(&mut p).libraries.insert(id.into(), id.into());
+        }
+        measure_tests::keep(&format!("stop-{name}"), &p);
+        let [first, second] = [1, 16].map(|threads| with_threads(threads, || run(&p).advance(24).unwrap_err()));
+        println!("STOP {name}: {first}");
+        assert!(first.contains(says), "{name}: {first}");
+        assert_eq!(first, second, "{name}");
     }
 }
 /// Two libraries that need each other end with an error, and with the same one everywhere.
