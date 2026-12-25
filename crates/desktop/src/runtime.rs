@@ -2059,11 +2059,23 @@ impl Runtime {
         let cache_file = world::levels::stream::cooked::FILE;
         let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
         launch.end("files", render::timestamp());
-        let source = parse(&world);
-        crate::crash::settings(&source["game"]);
-        let virtual_cache_bytes = virtual_cache_limit(&source["game"]["budgets"]);
-        let game = Game::with_navigation(&world, &code, &tiles)?;
+        // Both read the whole world, which takes a tenth of a second or more
+        // each for a large one.
+        let (source, game) = std::thread::scope(|scope| {
+            let source = std::thread::Builder::new()
+                .name("game settings".into())
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    let source = parse(&world);
+                    crate::crash::settings(&source["game"]);
+                    source
+                });
+            let game = Game::with_navigation(&world, &code, &tiles);
+            let source = source.map_err(|e| e.to_string())?.join();
+            Ok::<_, String>((source.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), game?))
+        })?;
         drop(tiles);
+        let virtual_cache_bytes = virtual_cache_limit(&source["game"]["budgets"]);
         let (tx, rx) = channel();
         let mut this = Self {
             window,
@@ -2156,9 +2168,12 @@ impl Runtime {
             {
                 return Err("Level index mismatch".into());
             }
-            for e in this.source["scene"]["entities"].as_array().into_iter().flatten() {
-                if let Some(id) = e["id"].as_str() {
-                    this.level_catalog.insert(id.into(), e.clone());
+            // `select_level` puts back the ones of the level.
+            if let Value::Array(entities) = this.source["scene"]["entities"].take() {
+                for e in entities {
+                    if let Some(id) = e["id"].as_str() {
+                        this.level_catalog.insert(id.into(), e);
+                    }
                 }
             }
             this.level_terrain = this.source["game"]["terrain"].clone();
