@@ -208,7 +208,7 @@ fn held_metal_reflects_the_room_as_metal_in_the_room_does() {
     };
     let (held, placed) = (look(true, json!({})), look(false, json!({})));
     let blind = look(true, json!({"shading":{"meshTracing":false,"glossyPass":false}}));
-    println!("held {:?}, in the room {:?}, held without the traced scene {:?}", sides(&held), sides(&placed), sides(&blind));
+    println!("{}: held {:?}, in the room {:?}, held without the traced scene {:?}", held.report["device"]["backend"], sides(&held), sides(&placed), sides(&blind));
     assert!(contrast(&placed) > 100. && contrast(&blind) < 20., "{} {}", contrast(&placed), contrast(&blind));
     for (a, b) in sides(&held).into_iter().zip(sides(&placed)) {
         assert!((a - b).abs() < 8., "{a} {b}");
