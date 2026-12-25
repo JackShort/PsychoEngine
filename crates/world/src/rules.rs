@@ -853,7 +853,10 @@ impl Rules{
         if let Some(m)=&mut self.machine{m.fresh=false}
         let answer=answer.map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
         mark(5);
-        if clock.is_some(){*sample=Some(ScriptTiming::record(stamps))}
+        if clock.is_some(){
+            let steps=self.machine.as_ref().and_then(|m|m.vm.last_entry_steps()).unwrap_or(0);
+            *sample=Some(ScriptTiming::record(stamps,steps));
+        }
         self.invocations+=1;self.evaluated+=1;
         Ok(answer)
     }

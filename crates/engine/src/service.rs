@@ -157,7 +157,7 @@ impl Service{
                 return crate::materials::validate(None,&a);
             }
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
-                "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
+                "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.3","targets":["webgpu","headless"],
                 "limits":{"callsPerProgram":4096,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":MAX_NETWORK_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),

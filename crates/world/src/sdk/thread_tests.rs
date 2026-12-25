@@ -398,7 +398,7 @@ fn a_call_has_the_same_room_in_every_vm() {
         ("too large libraries one by one", format!("if(c.tick<3){{{mine}}}else{{{one}n+=useLibrary('two').n}}"), [18, 18, 1], Some("the libraries of this call hold more than 2 MB")),
         ("leftover strings", format!("if((c.tick+i)%2){{{}}}else{{{}}}", words(150), words(70)), [0; 3], None),
         ("strings of others", mine.into(), [35; 3], None),
-        ("strings beside others", format!("if(c.tick<2){{{}}}else{{{mine}}}", words(180)), [38, 30, 25], None),
+        ("strings beside others", format!("if(c.tick<2){{{}}}else{{{mine}}}", words(180)), [37, 30, 25], None),
         ("too many strings for any call", words(230), [0; 3], Some("handler onTick: StringLimitExceeded")),
         ("too many strings beside its library", format!("{one}if(c.tick>1){{{}}}", words(200)), [35, 0, 0], Some("handler onTick: StringLimitExceeded")),
         ("too many strings in a library", mine.into(), [1, 45, 1], Some("library two did not load: StringLimitExceeded")),

@@ -87,7 +87,9 @@ pub(super) struct Now<'a> {
     moved: u32,
     pub broken: bool,
     pub rests: bool,
+    /// Whether the traced scene shows some of it, and whether these are the pieces it broke into.
     pub traced_active: bool,
+    pub broken_traced: bool,
 }
 const PAD: f32 = 0.02;
 impl Now<'_> {
@@ -755,40 +757,81 @@ impl Lists {
         } else {
             part.tress = 0.;
         }
-        let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
+        let has_traced = !part.trees.is_empty() && broken.is_none() || (!part.broken_traced.is_empty() && broken.is_some());
         let traced_active = has_traced
             && state.opacity >= 0.9999
             && world.is_finite()
-            && world.determinant().abs() >= 1e-12
+            && world.determinant().abs() >= 1e-12;
+        let broken_traced = traced_active
+            && broken.is_some()
             && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
-        part.told = part.told.filter(|t| rests && t.1 == traced_active);
-        if let Some(slot) = part.traced_slot
-            && (who.driven || who.breaks)
+        // Shared trees have their nodes at rest. As long as a node is
+        // away from there, each tree that holds it steps aside for
+        // others that are placed where their node is.
+        let shares = |kind, clips: bool| {
+            part.trees.iter().any(|t| t.kind == kind && section_mask & t.sections == t.sections)
+                && part.rest_nodes.iter().all(|&(node, rest, moved)| {
+                    moved && !clips || part.pose.world.get(node).is_some_and(|m| m.abs_diff_eq(rest, 1e-4))
+                })
+        };
+        let whole = shares(traced::TreeKind::Whole, true);
+        let settled = whole || shares(traced::TreeKind::Still, false);
+        // An actor can rest while a clip moves its nodes.
+        let (mut still, mut same) = (rests, true);
+        for tree in &mut part.trees {
+            // Pieces that share a tree are traced while all of them show.
+            let active = traced_active
+                && broken.is_none()
+                && section_mask & tree.sections == tree.sections
+                && match tree.kind {
+                    traced::TreeKind::Whole => whole,
+                    traced::TreeKind::Still => settled && !whole,
+                    traced::TreeKind::Own => !whole,
+                    traced::TreeKind::Spare => !settled,
+                };
+            same &= tree.active == active;
+            still &= !active || !part.on_nodes || part.previous[tree.piece] == current[tree.piece].0;
+            tree.active = active;
+        }
+        part.told = part.told.filter(|t| still && same && t.1 == traced_active);
+        // Nodes that move far away follow in every fourth frame. The
+        // rest pose that comes after is told as soon as it is due.
+        let waits = part.on_nodes
+            && same
+            && part.told.is_none()
+            && center.distance(view.eye) - r > TRACED_NODES_NEAR
+            && !(env.traced_sent + who.root as u64).is_multiple_of(4);
+        if !part.trees.is_empty()
+            && !waits
+            && (who.driven || who.breaks || part.on_nodes)
             && part.told.get_or_insert((env.traced_sent, traced_active)).0 >= env.traced_sent
         {
-            self.traced.push(crate::traced::DynamicUpdate {
-                slot,
-                world,
-                tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
-                emission: part.emission * state.emission,
-                active: traced_active,
-            });
+            let tint = traced::instance_tint(part, Vec3::from_array(state.tint));
+            for tree in &part.trees {
+                self.traced.push(crate::traced::DynamicUpdate {
+                    slot: tree.slot,
+                    world: if part.on_nodes && !tree.kind.shared() { current[tree.piece].0 } else { world },
+                    tint,
+                    emission: part.emission * state.emission,
+                    active: tree.active,
+                });
+            }
         }
         if let Some(pieces) = broken
             && !part.broken_traced.is_empty()
         {
             let unchanged = rests
                 && part.broken_told.is_some_and(|(sent, ver, act)| {
-                    sent < env.traced_sent && ver == pieces.version && act == traced_active
+                    sent < env.traced_sent && ver == pieces.version && act == broken_traced
                 });
             if !unchanged {
-                part.broken_told = Some((env.traced_sent, pieces.version, traced_active));
+                part.broken_told = Some((env.traced_sent, pieces.version, broken_traced));
                 let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
                 let em = part.emission * state.emission;
                 for &(joint, slot) in &part.broken_traced {
                     let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
                     let pw = world * jm;
-                    let active = traced_active
+                    let active = broken_traced
                         && jm != Mat4::ZERO
                         && pw.is_finite()
                         && pw.determinant().abs() >= 1e-12;
@@ -817,7 +860,8 @@ impl Lists {
             moved: part.moved,
             broken: broken.is_some(),
             rests,
-            traced_active,
+            traced_active: broken_traced || part.trees.iter().any(|t| t.active),
+            broken_traced,
         }
     }
     /// Put a piece into every list that draws it.
@@ -1331,22 +1375,28 @@ struct Before {
     stamps: (u64, u64, u8, bool),
     reason: crate::shadow_attribution::CasterReasons,
     told: Option<(u64, bool)>,
+    /// Where the notes of its traced trees begin.
+    trees: usize,
 }
 impl Before {
-    fn of(index: usize, part: &Part) -> Self {
+    fn of(index: usize, part: &Part, trees: &mut Vec<bool>) -> Self {
+        let from = trees.len();
+        trees.extend(part.trees.iter().map(|t| t.active));
         Self {
             part: index,
             form: (part.high, part.step, part.tress),
             stamps: (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped),
             reason: part.dynamic_reason,
             told: part.told,
+            trees: from,
         }
     }
-    fn restore(&self, part: &mut Part) {
+    fn restore(&self, part: &mut Part, trees: &[bool]) {
         (part.high, part.step, part.tress) = self.form;
         (part.last_shadow_stamp, part.last_non_lod_stamp, part.dynamic_ttl, part.stamped) = self.stamps;
         part.dynamic_reason = self.reason;
         part.told = self.told;
+        part.trees.iter_mut().zip(&trees[self.trees..]).for_each(|(t, was)| t.active = *was);
     }
 }
 impl Root {
@@ -1374,7 +1424,7 @@ impl Group {
         custom: Option<&CustomMaterials>,
         lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
     ) {
-        let (mut before, mut nows) = (vec![], vec![]);
+        let (mut before, mut trees, mut nows) = (vec![], vec![], vec![]);
         for (root, index) in roots.iter_mut().zip(first..) {
             if root.rigged {
                 self.leave(index, None);
@@ -1394,7 +1444,7 @@ impl Group {
                 self.leave(index, Some(stand));
                 continue;
             }
-            (before.clear(), nows.clear());
+            (before.clear(), trees.clear(), nows.clear());
             let from = [self.lists.ahead.len(), self.lists.traced.len(), self.lists.requests.len(), self.lists.finer.len()];
             let mut who = Who {
                 root: index,
@@ -1419,7 +1469,7 @@ impl Group {
                 part.gone = None;
                 let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
                 let Some(base) = gpu.base else { continue };
-                before.push(Before::of(part_index, part));
+                before.push(Before::of(part_index, part, &mut trees));
                 let mut kept = part.rest.take().expect("asked for above");
                 let world = *parent * part.local;
                 let (bounds, seen) = kept.blow(env.wind, env.bends);
@@ -1433,7 +1483,7 @@ impl Group {
                 nows.push((part_index, world, now));
             }
             if !holds {
-                before.iter().for_each(|b| b.restore(&mut root.parts[b.part]));
+                before.iter().for_each(|b| b.restore(&mut root.parts[b.part], &trees));
                 self.lists.ahead.truncate(from[0]);
                 self.lists.traced.truncate(from[1]);
                 self.lists.requests.truncate(from[2]);

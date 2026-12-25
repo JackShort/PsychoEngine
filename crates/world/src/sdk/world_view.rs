@@ -5,13 +5,18 @@
 use super::*;
 use crate::geometry::PointIndex;
 use crate::physics::Pose;
-use psychoscript::{Args, HostCtx, HostFunction, Val};
+use psychoscript::{Args, HostCtx, HostFunction, HostItemsHooks, Val};
 use std::sync::Arc;
 
 pub(crate) const MAX_VISITS: u32 = u32::MAX / 2;
 const MAX_QUERY_INPUT: usize = usize::MAX / 2;
 const MAX_AGGREGATES: usize = usize::MAX / 2;
 const MAX_COLUMNS: usize = usize::MAX / 2;
+
+/// The names on `Object.prototype` that an actor can have.
+const EVERY_OBJECT_HAS: [&str; 7] = [
+    "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
+];
 
 #[derive(Clone)]
 pub(super) enum ActorMode {
@@ -1500,6 +1505,25 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     return Ok(cx.array(&[]));
                 }
                 str_array_val(cx, &s.world.visible)
+            }
+            "listed" => {
+                let id = cx.text(args.get(1));
+                Ok(Val::bool(s.world.is_world && id.is_some_and(|id| s.world.visible.contains(&id))))
+            }
+            // The object behind `f.actors`. The kit gives its prototype and answers for the names.
+            "actors" => {
+                let [get, set, delete, keys, has] = [2, 3, 4, 5, 6].map(|i| args.get(i));
+                let hooks = HostItemsHooks::new(get).set(set).delete(delete).keys(keys).has(has);
+                let list = cx.host_items_with(args.get(1), hooks).map_err(|e| cx.format_val(e))?;
+                // Every object has these, so nobody would ask for an actor of that name.
+                for id in EVERY_OBJECT_HAS {
+                    if s.world.visible.contains(id) {
+                        charge_read_bytes(s, 512)?;
+                        let v = actor_val(cx, s, id)?;
+                        self::set(cx, list, id, v)?;
+                    }
+                }
+                Ok(list)
             }
             "actor" => {
                 if !s.world.is_world {

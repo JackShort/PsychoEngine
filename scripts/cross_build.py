@@ -22,6 +22,7 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 import release_env
+from release_licenses import FORKS, fork_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = ROOT / "target" / "cross-lab"
@@ -137,7 +138,7 @@ def locked_crates(lock):
     """Read generated Cargo.lock v3/v4 records for the local sparse cache."""
     for block in lock.read_text(encoding="utf-8").split("[[package]]")[1:]:
         fields = dict(re.findall(r'^([a-z_]+) = "([^"\r\n]+)"$', block, re.M))
-        if "source" not in fields:
+        if "source" not in fields or fork_commit(fields["name"], fields["source"]):
             continue
         name, version, checksum = fields["name"], fields["version"], fields.get("checksum", "")
         require(fields["source"] == SOURCE and re.fullmatch(r"[A-Za-z0-9_-]+", name) and
@@ -193,6 +194,30 @@ def seed_cargo(home, roots, packages):
                 break
         if not entry.is_file() or not dst.is_file():
             missing.append(filename)
+    return missing
+
+
+def seed_forks(home, roots, lock):
+    """Copy Cargo's clones of our forks that have the pinned commit."""
+    missing = []
+    for block in lock.read_text(encoding="utf-8").split("[[package]]")[1:]:
+        fields = dict(re.findall(r'^([a-z_]+) = "([^"\r\n]+)"$', block, re.M))
+        name = fields["name"]
+        commit = fork_commit(name, fields.get("source"))
+        if not commit:
+            continue
+        # Cargo names a clone after the repository and a hash of its address.
+        repository = FORKS[name][0].rpartition("/")[2]
+        clones = [p for r in [home / "registry", *roots] for p in sorted((r.parent / "git/db").glob(repository + "-*"))]
+        found = next((p for p in clones if subprocess.run(["git", "--git-dir", str(p), "cat-file", "-e", commit + "^{commit}"],
+                                                         capture_output=True).returncode == 0), None)
+        if not found:
+            missing.append(name + "@" + commit)
+            continue
+        dst = home / "git/db" / found.name
+        if found != dst:
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(found, dst)
     return missing
 
 
@@ -503,6 +528,7 @@ def build(args):
             std["ready"] = True
         env = environment(p)
         missing = seed_cargo(Path(env["CARGO_HOME"]), cache_roots(), locked_crates(ROOT / "Cargo.lock"))
+        missing += seed_forks(Path(env["CARGO_HOME"]), cache_roots(), ROOT / "Cargo.lock")
         require(not missing, "Missing locked dependencies in the existing Cargo registry: " + ", ".join(missing[:12]))
         if args.prepare_only:
             return p

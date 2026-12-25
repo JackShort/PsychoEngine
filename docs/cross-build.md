@@ -26,7 +26,7 @@ python3 -B scripts/cross_build.py \
 
 The child prefers a matching installed target. Otherwise it reads the precise dated `rust-std` archive URL and SHA-256 from the compiler's own rustup manifest. Only `static.rust-lang.org` component URLs matching that release and target are eligible. The downloader verifies the archive before copying regular files out of its target library directory. It does not run an installer. The private sysroot is keyed by compiler commit. Once prepared, a build needs no network.
 
-All Cargo builds use `--locked --offline`. Populate the project registry for the current `Cargo.lock` before using the child. `scripts/with-env` can find a checked-out workspace cache. The child copies the sparse metadata and checksum-verified archives it needs into its own Cargo home. It excludes user configuration and credentials. A missing or modified dependency stops preparation. Changing the lockfile during a build stops delivery.
+All Cargo builds use `--locked --offline`. Populate the project registry for the current `Cargo.lock` before using the child. `scripts/with-env` can find a checked-out workspace cache. The child copies the sparse metadata and checksum-verified archives it needs into its own Cargo home, and the clone of our Psychoscript fork that has the pinned commit. It excludes user configuration and credentials. A missing or modified dependency stops preparation. Changing the lockfile during a build stops delivery.
 
 ## Build a target
 

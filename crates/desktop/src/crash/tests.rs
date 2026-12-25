@@ -13,6 +13,10 @@ fn scratch(name: &str) -> PathBuf {
 fn child() {
     let Ok(how) = std::env::var("PE_CRASH_CHILD") else { return };
     open();
+    #[cfg(windows)]
+    if let Some(how) = how.strip_prefix("after ") {
+        return beside(how);
+    }
     if how == "early" {
         panic!("before the game was read");
     }
@@ -52,6 +56,13 @@ fn child() {
             println!("{}", ended("the device was lost"));
             return;
         }
+        #[cfg(windows)]
+        "abort" | "invalid" | "shared abort" | "shared invalid" | "kept" | "twice" | "past" | "taken" => {
+            // As above.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            fault::give_up(&how);
+            return;
+        }
         // As a library does that finds an error.
         #[cfg(unix)]
         // SAFETY: the end of the program is what was asked for.
@@ -59,6 +70,150 @@ fn child() {
         other => Trial::parse(other).unwrap(),
     };
     trial.run(|| {});
+}
+/// A game with a second process beside it, which ends as `how` says.
+#[cfg(windows)]
+fn beside(how: &str) {
+    use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcess, TerminateProcess};
+    game(Path::new("content"), &crate::storage::data_dir("unused", None), &json!({"project":"bell-yard","build":"b1"}));
+    render::journal::say("said before");
+    let helper = after::begin(true).unwrap();
+    settings(&json!({"name":format!("Bell Yard {how}"),"release":{"version":"1.4.0-beta.2"}}));
+    (0..LINES).for_each(|i| render::journal::say(&format!("said after {i}")));
+    println!("helper {helper}.");
+    busy();
+    if how == "resting" {
+        drop(Rest);
+    }
+    if matches!(how, "hanging" | "dragged") {
+        std::thread::sleep(Duration::from_millis(5300));
+    }
+    if how == "dragged" {
+        after::answers();
+    }
+    // SAFETY: the end of the program is what was asked for.
+    unsafe {
+        match how {
+            "refused" => drop(std::hint::black_box(Vec::<u8>::with_capacity(std::hint::black_box(1 << 46)))),
+            "exit" => ExitProcess(3),
+            "hanging" | "resting" | "dragged" => _ = TerminateProcess(GetCurrentProcess(), 1),
+            "killed" => std::thread::sleep(Duration::from_secs(60)),
+            "twice" | "past" => fault::give_up(how),
+            "closed" => {
+                closing();
+                TerminateProcess(GetCurrentProcess(), 0);
+            }
+            other => Trial::parse(other).unwrap().fail(|| {}),
+        }
+    }
+}
+/// The second process of these games. It takes the place of the player's own start.
+#[cfg(windows)]
+#[test]
+fn second() {
+    if let Some(at) = std::env::args().position(|a| a == "crash::tests::second").filter(|_| std::env::args().count() == 5) {
+        after::wait(std::env::args().skip(at + 2));
+    }
+}
+/// Wait until a process has ended.
+#[cfg(windows)]
+fn gone(id: u32) {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject}};
+    // SAFETY: plain calls. No handle is a process that is gone already.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+        if !process.is_null() {
+            let waited = WaitForSingleObject(process, 10_000);
+            CloseHandle(process);
+            assert_eq!(waited, 0, "the second process stayed");
+        }
+    }
+}
+#[cfg(windows)]
+#[test]
+fn an_end_that_no_handler_sees_is_reported_by_the_second_process() {
+    for (how, code, what) in [
+        ("abort", 0xc000_0409u32, Some("the game stopped itself at once, because it found its memory damaged, got no more of it, or a library gave up (code 0xc0000409)")),
+        ("refused", 0xc000_0409, Some("the game stopped itself at once")),
+        ("exit", 3, Some("the game was ended from outside, such as by the Task Manager, or by a library (code 0x00000003)")),
+        ("resting", 1, Some("the game was ended from outside")),
+        ("dragged", 1, Some("the game was ended from outside")),
+        ("hanging", 1, Some("the game was hanging, its main thread had not answered for 5 s. Then: the game was ended from outside")),
+        ("closed", 0, None),
+        // The game reports these itself.
+        ("fault", 0xc000_0005, Some("access violation writing address 0x8")),
+        ("panic", 101, Some("panicked at ")),
+        ("twice", 0xc000_0374, Some("a damaged heap: ")),
+        ("past", 0xc000_0409, Some("the game stopped itself at once")),
+    ] {
+        let data = scratch(&format!("after {how}")).join("Zoë");
+        let (exit, said) = run(&format!("after {how}"), &data);
+        assert_eq!(exit.map(|c| c as u32), Some(code), "{said}");
+        gone(said.split("helper ").nth(1).and_then(|s| s.split('.').next()).unwrap().parse().unwrap());
+        let texts: Vec<_> = fs::read_dir(data.join(FOLDER)).into_iter().flatten().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).map(|p| fs::read_to_string(p).unwrap()).collect();
+        assert_eq!(texts.len(), usize::from(what.is_some()), "{how}: {texts:?}");
+        if let Some(what) = what {
+            let text = &texts[0];
+            assert!(text.starts_with(&format!("Bell Yard {how} stopped because of an error.")) && text.contains(&format!("What happened: {what}")), "{text}");
+            assert!(text.contains("\nGame:          bell-yard, build b1\nVersion:       1.4.0-beta.2\n") && !text.contains(&*data.to_string_lossy()), "{text}");
+            // The newest messages, in order and none twice.
+            assert!(!text.contains("said before") && text.contains("  said after 0\n") && text.matches("said after").count() == LINES, "{text}");
+            let seconds: f64 = text.split(" UTC, ").nth(1).and_then(|s| s.split(' ').next()).unwrap().parse().unwrap();
+            assert!(if matches!(how, "hanging" | "dragged") { (5.3..20.).contains(&seconds) } else { seconds < 10. }, "{text}");
+        }
+        fs::remove_dir_all(data.parent().unwrap()).unwrap();
+    }
+}
+/// Neither a space nor a letter in the path is a hindrance, and a game that has
+/// ended can be deleted.
+#[cfg(windows)]
+#[test]
+fn the_second_process_leaves_the_games_folder_alone() {
+    let dir = scratch("folder");
+    let home = dir.join("Zoës Spiele \u{65e5}\u{672c} & 100%");
+    fs::create_dir_all(&home).unwrap();
+    let exe = home.join("Bell Yard.exe");
+    fs::hard_link(program(), &exe).unwrap();
+    let game = Command::new(&exe).args(["crash::tests::child", "--exact", "--nocapture"]).env("PE_CRASH_CHILD", "after abort").env("PSYCHOENGINE_PLAYER_DATA", dir.join("data")).current_dir(&home).output().unwrap();
+    let said = String::from_utf8_lossy(&game.stdout).into_owned();
+    gone(said.split("helper ").nth(1).and_then(|s| s.split('.').next()).unwrap().parse().unwrap());
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(fs::read_dir(dir.join("data").join(FOLDER)).unwrap().count(), 1, "{said}");
+    // No report can be written where a file has the folder's name. The second process still ends.
+    fs::create_dir(dir.join("full")).unwrap();
+    fs::write(dir.join("full").join(FOLDER), "").unwrap();
+    let (exit, said) = run("after abort", &dir.join("full"));
+    assert_eq!(exit.map(|c| c as u32), Some(0xc000_0409));
+    gone(said.split("helper ").nth(1).and_then(|s| s.split('.').next()).unwrap().parse().unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+/// Two copies of a game at once, one of which is ended from outside.
+#[cfg(windows)]
+#[test]
+fn two_games_do_not_mix_up_their_reports() {
+    use std::io::{BufRead, BufReader};
+    let dir = scratch("two games");
+    let mut games = ["one", "two"].map(|name| {
+        let mut game = Command::new(program())
+            .args(["crash::tests::child", "--exact", "--nocapture"])
+            .env("PE_CRASH_CHILD", "after killed")
+            .env("PSYCHOENGINE_PLAYER_DATA", dir.join(name))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let helper = BufReader::new(game.stdout.take().unwrap()).lines().map_while(Result::ok).find_map(|l| l.split("helper ").nth(1)?.trim_end_matches('.').parse::<u32>().ok()).unwrap();
+        (game, helper)
+    });
+    let count = |name: &str| fs::read_dir(dir.join(name).join(FOLDER)).map_or(0, |d| d.count());
+    for (i, (game, helper)) in games.iter_mut().enumerate() {
+        assert_eq!((count("one"), count("two")), (i, 0));
+        game.kill().unwrap();
+        game.wait().unwrap();
+        gone(*helper);
+    }
+    assert_eq!((count("one"), count("two")), (1, 1));
+    fs::remove_dir_all(dir).unwrap();
 }
 /// The report of a child that failed, its dump and its exit code.
 fn fail(how: &str) -> (String, Option<Vec<u8>>, Option<i32>, String) {
@@ -84,9 +239,40 @@ fn fail(how: &str) -> (String, Option<Vec<u8>>, Option<i32>, String) {
     println!("{text}");
     (text, dump, code, said)
 }
+/// This program as a game is on Windows: with the player's manifest, which asks
+/// for the segment heap. Children without it have "old " before their kind.
+#[cfg(windows)]
+fn program() -> PathBuf {
+    use std::{os::windows::ffi::OsStrExt, sync::OnceLock};
+    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
+    static MADE: OnceLock<PathBuf> = OnceLock::new();
+    let make = || {
+        let exe = std::env::current_exe().unwrap();
+        let (made, new) = (exe.with_extension("segment.exe"), exe.with_extension(format!("{}.exe", std::process::id())));
+        fs::copy(&exe, &new).unwrap();
+        let wide: Vec<u16> = new.as_os_str().encode_wide().chain([0]).collect();
+        let manifest = include_bytes!("../../player.manifest");
+        // SAFETY: the name ends in NUL, and the length is that of the manifest. Kind 24, ID 1.
+        unsafe {
+            let update = BeginUpdateResourceW(wide.as_ptr(), 0);
+            assert!(!update.is_null() && UpdateResourceW(update, 24 as _, 1 as _, 1033, manifest.as_ptr().cast(), manifest.len() as u32) != 0 && EndUpdateResourceW(update, 0) != 0);
+        }
+        // Another run of these tests may hold the older one.
+        if fs::rename(&new, &made).is_ok() { made } else { new }
+    };
+    MADE.get_or_init(make).clone()
+}
+#[cfg(not(windows))]
+fn program() -> PathBuf {
+    std::env::current_exe().unwrap()
+}
 /// Exit code and output of a child that failed.
 fn run(how: &str, data: &Path) -> (Option<i32>, String) {
-    let run = Command::new(std::env::current_exe().unwrap())
+    let (program, how) = match how.strip_prefix("old ") {
+        Some(how) => (std::env::current_exe().unwrap(), how),
+        None => (program(), how),
+    };
+    let run = Command::new(program)
         .args(["crash::tests::child", "--exact", "--nocapture"])
         .env("PE_CRASH_CHILD", how)
         .env("PSYCHOENGINE_PLAYER_DATA", data)
@@ -209,6 +395,43 @@ fn a_fault_with_the_heap_locked_still_leaves_the_text() {
     complete(&text);
     assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{text}");
     assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005));
+}
+/// Windows ends the program past the filter for faults in all of these.
+#[cfg(windows)]
+#[test]
+fn a_program_that_gives_up_leaves_a_report() {
+    for (how, code, what, dumped) in [
+        ("abort", 0xc000_0409u32, "the program or a library gave up (code 0xc0000409) in ", true),
+        ("invalid", 0xc000_0409, "a library called the C runtime with an invalid argument (code 0xc0000409) in ", true),
+        ("shared abort", 0xc000_0409, "the program or a library gave up (code 0xc0000409) in ", true),
+        ("shared invalid", 0xc000_0409, "a library called the C runtime with an invalid argument (code 0xc0000409) in ", true),
+        ("twice", 0xc000_0374, "a damaged heap: ", false),
+        // The segment heap ends the program over this one, see `after past`.
+        ("old past", 0xc000_0374, "a damaged heap: ", false),
+        ("old twice", 0xc000_0374, "a damaged heap: ", false),
+        ("taken", 0xc000_0005, "access violation writing address 0x8 ", true),
+    ] {
+        let begun = std::time::Instant::now();
+        let (text, dump, exit, said) = fail(how);
+        complete(&text);
+        assert!(text.contains(&format!("What happened: {what}")) && text.matches("+0x").count() > 5, "{text}");
+        assert!(dump.is_some() == dumped && text.contains(if dumped { ".dmp, beside" } else { "none, because the heap is damaged" }), "{text}");
+        assert_eq!(exit.map(|c| c as u32), Some(code), "{said}");
+        assert!(said.contains(&format!("The game stopped because of an error: {}", &what[..14])) && said.contains(SAVED), "{how}: {said}");
+        assert!(begun.elapsed() < PATIENCE, "{how} took {:?}", begun.elapsed());
+        // Where the library called from, not the C runtime.
+        let first = text.lines().find(|l| l.starts_with("What happened")).unwrap();
+        assert!(!first.contains("ucrtbase"), "{first}");
+    }
+}
+#[cfg(windows)]
+#[test]
+fn a_library_that_forgives_invalid_arguments_goes_on() {
+    // Its handler is in place when ours are set again.
+    let data = scratch("kept");
+    let (exit, said) = run("kept", &data);
+    assert_eq!(exit, Some(7), "{said}");
+    assert!(!data.join(FOLDER).exists(), "{said}");
 }
 /// Whoever pauses the threads that hold a lock must not wait for it.
 #[cfg(windows)]

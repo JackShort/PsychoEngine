@@ -8,28 +8,36 @@
 const __engineKit=(()=>{
   let frame,free,pooled,rows,mode,actorsBuilt,cursors,soundParameters,joints,nativePlugins,playing,sequenceEvents
   const places=[]
+  // The engine knows all actors, so this list asks for one when the script does. A property for each
+  // would cost every call half a millisecond per 1,000 actors. To the script it is a plain object: what it
+  // read stays the same value, and names keep their order, with new ones at the end.
   function getActors(){
     if(actorsBuilt)return actorsBuilt
-    const a={}
-    if(!frame.module){
-      const ids=__engineWorld("actorIds")
-      for(let i=0;i<ids.length;i++){
-        const id=ids[i]
-        Object.defineProperty(a,id,{
-          enumerable:true,
-          configurable:true,
-          get(){
-            const v=__engineWorld("actor",id)
-            Object.defineProperty(a,id,{value:v,enumerable:true,writable:true,configurable:true})
-            return v
-          },
-          set(v){
-            Object.defineProperty(a,id,{value:v,enumerable:true,writable:true,configurable:true})
-          }
-        })
-      }
-    }
-    return (actorsBuilt=a)
+    if(frame.module)return (actorsBuilt={})
+    const known=new Map()
+    let ids,changed
+    const all=()=>ids??=__engineWorld("actorIds")
+    const own=()=>changed??=new Set(all())
+    const has=id=>changed?changed.has(id):__engineWorld("listed",id)
+    return (actorsBuilt=__engineWorld("actors",Object.prototype,
+      id=>{
+        if(known.has(id))return known.get(id)
+        if(changed&&!changed.has(id))return
+        const v=__engineWorld("actor",id)
+        known.set(id,v)
+        return v
+      },
+      (id,v)=>{
+        if(!has(id))own().add(id)
+        known.set(id,v)
+      },
+      id=>{
+        if(has(id))own().delete(id)
+        known.delete(id)
+        return true
+      },
+      ()=>changed?[...changed]:all(),
+      has))
   }
   // A behavior gets a free actor of its pools when it spawns one. The whole list would cost every
   // call, and most spawn nothing. A script that reads the list all the same gets what is left, and

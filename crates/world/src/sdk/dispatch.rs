@@ -108,7 +108,7 @@ impl Drop for Tries{
     fn drop(&mut self){for (module,[calls,again]) in &self.count{if again*8>=*calls{self.crew.pause(module)}}}
 }
 fn costs(host:f64,elapsed:f64,bytes:usize,budget:u32,vm:Option<crate::rules::ScriptTiming>,scene:scene::Meter)->Value{
-    json!({"hostPrepareMs":host,"dispatchMs":elapsed,"inputBytes":bytes,"instructionBudget":budget,"vm":vm,"scene":scene})
+    json!({"hostPrepareMs":host,"dispatchMs":elapsed,"inputBytes":bytes,"instructionBudget":budget,"instructions":vm.map(|v|v.steps),"vm":vm,"scene":scene})
 }
 impl Reply{
     /// Deserializing the script's own values would build all of them again,

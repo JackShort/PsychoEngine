@@ -101,7 +101,7 @@ impl Profiler {
             }
             if self.metrics.enabled && elapsed.is_some() {
                 self.metrics.costs(json!({"hostPrepareMs":host,"dispatchMs":elapsed,"vm":timings,"heapGrowthBytes":growth,
-                    "inputBytes":input,"outputBytes":output,"instructionBudget":budget,"commands":stats.commands-before,
+                    "inputBytes":input,"outputBytes":output,"instructionBudget":budget,"instructions":timings.map(|v|v.steps),"commands":stats.commands-before,
                     "heapBeforeBytes":heap[0],"heapAfterBytes":heap[1],
                     "queryVisits":data["visits"],"queryMatches":data["matched"],"scene":scene}));
             }
@@ -168,10 +168,10 @@ impl Profiler {
             distribution["total"] = json!(s.total);
             rows.push(json!({"module":name,"invocations":s.calls,"rows":s.rows,"inputBytes":s.bytes_in,"outputBytes":s.bytes_out,
                 "heapGrowthBytes":s.growth,"commands":s.commands,"queryVisits":s.queries,"queryMatches":s.matched,"scene":s.scene,"rejected":s.rejected,
-                "instructionBudget":s.budget,"instructions":null,"allocations":null,"samples":times.len(),"hostMs":s.host,
+                "instructionBudget":s.budget,"instructions":s.vm.map(|v|v.steps),"allocations":null,"samples":times.len(),"hostMs":s.host,
                 "vmTotals":s.vm,"scriptMs":distribution}))
         }
-        json!({"rows":rows,"window":4096,"coverage":"Totals and max cover the replay. Distributions and windowMax cover the latest 4096 calls per module.","instrumentation":"VM limits are enforced. The pinned VM exposes retained heap growth, not exact instruction or allocation counts."})
+        json!({"rows":rows,"window":4096,"coverage":"Totals and max cover the replay. Distributions and windowMax cover the latest 4096 calls per module.","instrumentation":"VM limits are enforced. instructions counts what the finished calls took of instructionBudget. The VM exposes retained heap growth, not allocation counts."})
     }
     pub fn trace(&self, owner: &str) -> Value {
         json!({"prior":self.before.get(owner),"last":self.last.get(owner)})

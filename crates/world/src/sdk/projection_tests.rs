@@ -108,6 +108,8 @@ fn vm_costs_are_measurements_only() {
     for key in ["enterMs", "marshalMs", "invokeMs", "detachMs", "leaveMs"] {
         assert!(timings[key].as_f64().unwrap() >= 3.);
     }
+    let steps = stats["rows"][0]["instructions"].as_u64().unwrap();
+    assert!(steps > 0 && steps <= stats["rows"][0]["instructionBudget"].as_u64().unwrap());
     let mut live = run(&p);
     live.observe(Some(clock));
     live.instrument(true);
@@ -115,6 +117,8 @@ fn vm_costs_are_measurements_only() {
     let sample = live.profiles().markers().next().unwrap();
     assert!(sample["costs"]["vm"]["invokeMs"].is_number());
     assert!(sample["costs"]["heapBeforeBytes"].is_null());
+    let counted = live.profiles().markers().filter_map(|m| m["costs"]["instructions"].as_u64());
+    assert_eq!(counted.sum::<u64>(), steps, "the count must not depend on what else is measured");
     assert_eq!(r.recording(), live.recording());
 }
 #[test]
@@ -195,6 +199,52 @@ fn actor_ids_validate_and_omission_preserves_old_project_shape() {
     ));
     r.advance(2).unwrap();
     assert_eq!(r.state.play.as_ref().unwrap().poses["b"].translation[0], 9.);
+}
+
+/// The engine answers for the list of actors one by one, and a script must not be able to tell.
+#[test]
+fn the_list_of_actors_passes_for_a_plain_object() {
+    let script = r#"return {step(f){
+        const list=f.actors,ids=Object.keys(list),plain={}
+        if(ids.join()!=="a,b,future"&&ids.join()!=="a,b")throw Error("names "+ids)
+        const b=list.b
+        if(Object.keys(list).join()!==ids.join()||list.b!==b)throw Error("a read changed the list")
+        for(const id of ids)plain[id]=list[id]
+        const told=o=>{
+            const each=[]
+            for(const id in o)each.push(id)
+            return JSON.stringify([Object.keys(o),each,Object.entries(o),{...o},o.toString(),`${o}`,
+                ["a","b","new","7","none","toString"].map(k=>[k in o,Object.hasOwn(o,k),o.hasOwnProperty(k),o.propertyIsEnumerable(k),typeof o[k]])])
+        }
+        const both=(what,change)=>{
+            change(list)
+            change(plain)
+            if(told(list)!==told(plain))throw Error(what+": "+told(list)+" is not "+told(plain))
+        }
+        both("read",o=>o.a)
+        both("add",o=>{o.new=1})
+        both("write",o=>{o.b=2;o.new=[3]})
+        both("remove",o=>{delete o.a;delete o.none})
+        both("put back",o=>{o.a=4})
+        both("number",o=>{o[7]=5})
+        both("remove what came",o=>{delete o.new;delete o[7]})
+        both("assign",o=>Object.assign(o,{none:6,b:undefined}))
+        if(f.actors!==list)throw Error("another list")
+        return {state:{tick:f.tick}}
+    }}"#;
+    let mut r = run(&projected(script, Value::Null, None));
+    r.advance(2).unwrap();
+    let mut p = projected(
+        r#"return {step(f){
+            const a=f.actors
+            if(a.toString.handle.id!=="toString"||!("toString" in a)||!Object.keys(a).includes("toString"))throw Error("hidden by Object")
+            return {state:{y:a.toString.translation[1]}}
+        }}"#,
+        Value::Null,
+        None,
+    );
+    p.scene.entities.iter_mut().find(|e| e.id == "b").unwrap().id = "toString".into();
+    run(&p).advance(2).unwrap();
 }
 
 #[test]

@@ -725,6 +725,10 @@ fn resolve_piece_materials(
     Ok(out)
 }
 
+/// Up to this many metres from the eye the nodes of a model move in the
+/// traced scene in every frame.
+const TRACED_NODES_NEAR: f32 = 48.;
+
 struct Part {
     slot: usize,
     part_key: u32,
@@ -773,8 +777,16 @@ struct Part {
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
     traced: Vec<bool>,
-    /// Slot index in `Visuals::traced.instances` for dynamic TLAS refit.
-    traced_slot: Option<usize>,
+    /// The trees of those pieces, for dynamic TLAS refit.
+    trees: Vec<traced::TracedTree>,
+    /// Of each piece the two shared trees and the one of its node, as numbers
+    /// in `trees`. No such tree has the largest number.
+    cover: Vec<[u16; 3]>,
+    /// The nodes in shared trees, where these have them, and whether clips
+    /// move them.
+    rest_nodes: Vec<(usize, Mat4, bool)>,
+    /// Whether the model has nodes, which place its trees.
+    on_nodes: bool,
     /// Per-joint `(joint_index, traced_slot)` dynamic TLAS slots for `Form::Broken` parts so
     /// standing, falling, and resting building pieces cast real-time traced GI/reflections/shadows.
     broken_traced: Vec<(usize, usize)>,
@@ -815,6 +827,10 @@ impl Part {
     fn keeps(&self, beat: &beat::Beat) -> bool {
         beat.holds && self.held.is_some()
     }
+    /// Whether a tree that the traced scene shows holds a piece.
+    fn covers(&self, i: usize) -> bool {
+        self.cover[i].iter().any(|&t| self.trees.get(usize::from(t)).is_some_and(|t| t.active))
+    }
     /// Forget how it was drawn while it is not. All of this holds until it shows again, once the
     /// traced scene has heard of it, which is what this answers.
     fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) -> bool {
@@ -827,10 +843,11 @@ impl Part {
         self.last_non_lod_stamp = 0;
         self.dynamic_ttl = 0;
         self.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-        if let Some(slot) = self.traced_slot
-            && controlled
-        {
-            updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+        if controlled || self.on_nodes {
+            for tree in &mut self.trees {
+                tree.active = false;
+                updates.push(crate::traced::DynamicUpdate { slot: tree.slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+            }
         }
         if !self.broken_traced.is_empty() {
             self.broken_told = None;
@@ -1137,7 +1154,10 @@ impl Root {
                 step: 0,
                 tress: 0.,
                 traced: vec![],
-                traced_slot: None,
+                trees: vec![],
+                cover: vec![],
+                rest_nodes: vec![],
+                on_nodes: false,
                 broken_traced: vec![],
                 broken_told: None,
                 last_shadow_stamp: 0,
@@ -2700,7 +2720,7 @@ impl Planner {
                             piece.boxes.len()
                         };
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
-                        let covered = now.traced_active && part.traced.get(i).copied().unwrap_or(false);
+                        let covered = part.traced.get(i).copied().unwrap_or(false) && (now.broken_traced || part.covers(i));
                         // Only rays that read boxes need those that follow the ground.
                         let traced_ground = covered && piece.material.vertex_layers.is_some();
                         // The rest size is stable over a clip. Switching the
@@ -3513,7 +3533,7 @@ impl Visuals {
                         }
                     }
                     if part.traced.iter().all(|&f| !f) {
-                        part.traced_slot = None;
+                        part.trees.clear();
                     }
                 }
             }

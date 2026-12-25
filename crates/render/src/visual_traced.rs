@@ -9,7 +9,7 @@ use super::*;
 use crate::traced::{Library, TriangleSurface};
 use art::trace::{
     Bounds, COARSE_FALLBACK_TRIANGLES, Coarse, Cooked, MODEL_TRIANGLES, Triangle, decimate_for_trace,
-    model_triangles, opaque, piece_indices, rigid_piece,
+    Shares, model_triangles, opaque, piece_indices, rigid_piece,
 };
 use std::collections::BTreeMap;
 
@@ -270,7 +270,39 @@ struct TraceCandidate {
     repeat_key: u32,
     world: Mat4,
     score: f32,
+    kind: TreeKind,
 }
+/// What a tree of a part holds. See [`Shares`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TreeKind {
+    /// The pieces of one node, or of a model without nodes.
+    Own,
+    /// Those of all nodes that no clip moves, at rest.
+    Still,
+    /// Those of all nodes, for while every one is at rest.
+    Whole,
+    /// Those of one of these nodes, for while a game poses any of them.
+    Spare,
+}
+impl TreeKind {
+    /// Whether it holds several nodes at rest, and so lies where the model is.
+    pub fn shared(self) -> bool {
+        matches!(self, Self::Still | Self::Whole)
+    }
+}
+/// A tree of a part in the traced scene.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TracedTree {
+    pub kind: TreeKind,
+    /// The slot in `Visuals::traced.instances`, and the first of its pieces.
+    pub slot: usize,
+    pub piece: usize,
+    /// Those of its pieces that a section mask can hide.
+    pub sections: u32,
+    /// Whether rays meet it in this frame.
+    pub active: bool,
+}
+
 
 impl Planner {
     /// Build the model trees of every qualifying rigid opaque part (static,
@@ -281,13 +313,18 @@ impl Planner {
         let mut library = Library::new(budget);
         let mut candidates = Vec::new();
         let mut broken_candidates = Vec::new();
+        let mut moved: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
         for (root_idx, root) in self.roots.iter_mut().enumerate() {
             let direct = root.controller.as_deref() == Some(root.id.as_str());
             let reachable = root.visible || direct || root.breaks;
             for (part_idx, part) in root.parts.iter_mut().enumerate() {
                 let model = &catalog.models[part.slot];
                 part.traced = vec![false; model.pieces.len()];
-                part.traced_slot = None;
+                part.trees.clear();
+                part.cover = vec![[u16::MAX; 3]; model.pieces.len()];
+                part.rest_nodes.clear();
+                part.on_nodes = false;
+                part.told = None;
                 part.broken_traced.clear();
                 part.broken_told = None;
                 if budget == 0 || !reachable || !part.gi || part.finish.color[3] < 1. {
@@ -307,7 +344,9 @@ impl Planner {
                     }
                     continue;
                 }
-                if !model.rig.is_empty() {
+                // The pieces on a node follow it. The first frame says where it is.
+                part.on_nodes = !model.rig.is_empty();
+                if !model.rig.skins.is_empty() || part.on_nodes && part.form == Some(world::visual::Form::Broken) {
                     continue;
                 }
                 let pieces: Vec<bool> = model.pieces.iter().enumerate().map(|(i, p)| traceable(part, i, p)).collect();
@@ -322,44 +361,65 @@ impl Planner {
                     1.0f32.to_bits()
                 };
                 let world = root.fallback * part.local;
-                let mut bounds = Bounds::EMPTY;
-                let mut emissive = part.emission > 0.;
-                for (piece, &on) in model.pieces.iter().zip(&pieces) {
-                    if on {
-                        let b = Bounds {
-                            lo: Vec3::from_array(piece.min),
-                            hi: Vec3::from_array(piece.max),
-                        }
-                        .transform(world);
-                        bounds = bounds.union(b);
-                        if part.imported && Vec3::from_array(piece.material.glow).max_element() > 0. {
-                            emissive = true;
+                let moved = moved.entry(part.slot).or_insert_with(|| model.rig.moved_by_clips(&self.keys));
+                let shares = Shares::new(model, moved, &pieces, part.section_mask);
+                if let Some(shared) = shares.whole.as_ref().or(shares.still.as_ref()) {
+                    let nodes: std::collections::BTreeSet<_> = model.pieces.iter().zip(shared).filter(|(_, on)| **on).filter_map(|(p, _)| p.node).collect();
+                    let rest = model.rig.rest();
+                    part.rest_nodes = nodes.into_iter().map(|n| (n, rest[n], moved[n])).collect();
+                }
+                // Without a controller nothing but a clip poses the model.
+                let spare = shares.spare.into_iter().filter(|_| root.controller.is_some()).map(|p| (TreeKind::Spare, p));
+                let still = shares.still.into_iter().map(|p| (TreeKind::Still, p));
+                let whole = shares.whole.into_iter().map(|p| (TreeKind::Whole, p));
+                for (kind, pieces) in whole.chain(still).chain(shares.own.into_iter().map(|p| (TreeKind::Own, p))).chain(spare) {
+                    let mut bounds = Bounds::EMPTY;
+                    let mut emissive = part.emission > 0.;
+                    for (piece, &on) in model.pieces.iter().zip(&pieces) {
+                        if on {
+                            let b = Bounds {
+                                lo: Vec3::from_array(piece.min),
+                                hi: Vec3::from_array(piece.max),
+                            }
+                            .transform(world);
+                            bounds = bounds.union(b);
+                            if part.imported && Vec3::from_array(piece.material.glow).max_element() > 0. {
+                                emissive = true;
+                            }
                         }
                     }
+                    let area = bounds.area();
+                    let dist = if bounds.valid() { bounds.center().length() } else { 0. };
+                    let mut score = if area.is_finite() && dist.is_finite() {
+                        area / (1.0 + dist * 0.02)
+                    } else {
+                        0.0
+                    };
+                    if emissive {
+                        score *= 4.0;
+                    }
+                    candidates.push(TraceCandidate {
+                        root_idx,
+                        part_idx,
+                        pieces,
+                        repeat_key,
+                        world,
+                        score,
+                        kind,
+                    });
                 }
-                let area = bounds.area();
-                let dist = if bounds.valid() { bounds.center().length() } else { 0. };
-                let mut score = if area.is_finite() && dist.is_finite() {
-                    area / (1.0 + dist * 0.02)
-                } else {
-                    0.0
-                };
-                if emissive {
-                    score *= 4.0;
-                }
-                candidates.push(TraceCandidate {
-                    root_idx,
-                    part_idx,
-                    pieces,
-                    repeat_key,
-                    world,
-                    score,
-                });
             }
         }
         candidates.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
+            // The whole trees take the room that the others leave, then the spare ones.
+            let turn = |kind| match kind {
+                TreeKind::Own | TreeKind::Still => 0,
+                TreeKind::Whole => 1,
+                TreeKind::Spare => 2,
+            };
+            turn(a.kind)
+                .cmp(&turn(b.kind))
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| a.root_idx.cmp(&b.root_idx))
                 .then_with(|| a.part_idx.cmp(&b.part_idx))
         });
@@ -406,20 +466,30 @@ impl Planner {
             });
             let Some(tree) = tree else { continue };
             let tint = instance_tint(part, Vec3::ONE);
-            let active = root.visible
-                && (0..cand.pieces.len().min(32))
-                    .all(|i| !cand.pieces[i] || (part.section_mask & (1u32 << i)) != 0);
+            let sections = cand.pieces.iter().take(32).enumerate().fold(0, |all, (i, on)| all | u32::from(*on) << i);
+            // The first frame says where a node is.
+            let active = root.visible && !part.on_nodes && part.section_mask & sections == sections;
             if let Some(slot) = library.place_instance(
                 tree,
                 cand.world,
                 tint,
                 part.emission,
                 root.tag,
-                root.movable || root.breaks,
+                root.movable || root.breaks || part.on_nodes,
                 active,
             ) {
-                part.traced = cand.pieces;
-                part.traced_slot = Some(slot);
+                let Some(piece) = cand.pieces.iter().position(|on| *on) else { continue };
+                let tree = part.trees.len() as u16;
+                let column = match cand.kind {
+                    TreeKind::Whole => 0,
+                    TreeKind::Still => 1,
+                    TreeKind::Own | TreeKind::Spare => 2,
+                };
+                part.trees.push(TracedTree { kind: cand.kind, slot, piece, sections, active });
+                for (i, _) in cand.pieces.iter().enumerate().filter(|(_, on)| **on) {
+                    part.traced[i] = true;
+                    part.cover[i][column] = tree;
+                }
             }
         }
 
