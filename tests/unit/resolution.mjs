@@ -191,7 +191,7 @@ test('quality relief activates only at scale floor under severe sustained GPU pr
   let frame=0
   const step=(cost,opts)=>{const out=window(r,frame,cost,opts);frame+=32;return out}
   const s1=step(100)
-  assert.deepEqual([s1.kind,s1.reason,s1.to],['scale','gpu far over',.66])
+  assert.deepEqual([s1.kind,s1.reason,s1.to],['scale','gpu far over',.5])
   assert.equal(r.shading,null)
   // Mild over-budget (16 ms > 12 ms, but <= 1.8 * 12 = 21.6 ms) NEVER triggers relief.
   for(let i=0;i<6;i++)assert.equal(step(16),undefined)
@@ -214,7 +214,7 @@ test('quality relief activates only at scale floor under severe sustained GPU pr
     assert.equal(change.label,expected[t][0])
     assert.deepEqual(change.shading,expected[t][1])
     assert.deepEqual(r.shading,expected[t][1])
-    assert.equal(r.scale,.66)
+    assert.equal(r.scale,.5)
   }
   // Already at max tier: further pressure does not emit spurious transitions.
   for(let i=0;i<4;i++)assert.equal(step(50),undefined)
@@ -231,16 +231,16 @@ test('quality relief activates only at scale floor under severe sustained GPU pr
     assert.equal(up.reason,'relief headroom')
     assert.equal(up.fromTier,t)
     assert.equal(up.toTier,t-1)
-    assert.equal(r.scale,.66)
+    assert.equal(r.scale,.5)
   }
   assert.equal(r.relief.tier,0)
   assert.equal(r.shading,null)
-  // Only after relief is fully cleared does scale promote above 0.66.
+  // Only after relief is fully cleared does scale promote above 0.5.
   for(let i=0;i<5;i++)assert.equal(step(5),undefined)
   const scaleUp=step(5)
   assert.equal(scaleUp.kind,'scale')
   assert.equal(scaleUp.reason,'headroom')
-  assert.equal(scaleUp.to,.71)
+  assert.equal(scaleUp.to,.55)
 })
 test('fixed scale, light load, missing timestamps and compact ladder obey invariants',()=>{
   // Fixed scale never activates relief even under 80 ms GPU time.
@@ -305,10 +305,10 @@ test('memory that no scale can fit leaves the scale to the GPU',()=>{
   run(24,3)
   assert.equal(r.scale,1)
   assert.deepEqual([r.report().memory.over,r.report().memory.scaleCanFit],[true,false])
-  run(16,60)
-  assert.equal(r.scale,.66)
+  run(16,100)
+  assert.equal(r.scale,.5)
   assert.ok(r.relief.tier>0)
-  run(90,3)
+  run(120,3)
   assert.equal(r.relief.tier,0)
   assert.equal(r.scale,1)
   assert.ok(r.report().history.every(c=>c.reason!=='memory'))
@@ -322,7 +322,7 @@ test('memory lowers the scale until it fits and stays there on a fast GPU',()=>{
 })
 test('memory near the limit does not flap between fitting and not',()=>{
   const r=new Resolution()
-  for(let i=0;i<200;i++)window(r,i*32,3,held(r,i%2?332:336,115))
+  for(let i=0;i<200;i++)window(r,i*32,3,held(r,i%2?353:357,115))
   assert.equal(r.scale,1)
   assert.equal(r.history.filter(c=>c.reason==='memory').length,0)
 })
