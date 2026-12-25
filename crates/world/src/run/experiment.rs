@@ -48,7 +48,7 @@ impl Edit{
             if let Some(s)=stage.plan.as_ref().and_then(|p|p.config.state_schema.as_ref()){
                 s.check("state",&mut state)?;
             }
-            game.state=state;
+            game.state=state.into();
         }
         if let Some(c)=self.camera{c.validate()?;game.previous_camera=c.clone();game.camera=c;}
         if let Some(w)=self.weather{game.set_weather(stage,w)?;}

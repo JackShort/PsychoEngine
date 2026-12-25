@@ -80,7 +80,7 @@ pub(super) struct Frozen {
     seed: u32,
     pub(super) physics: Physics,
     pub(super) poses: crate::Shared<Presentation>,
-    previous: crate::Shared<Presentation>,
+    previous: crate::Patched<Presentation>,
     pub(super) locals: Map<String, crate::Transform>,
     pub(super) members: crate::Shared<super::Member>,
     pub(super) npc: Option<crate::npc::Storage>,
@@ -132,7 +132,7 @@ impl Scene {
             traffic: 0,
         }
     }
-    pub(super) fn previous_poses(&self) -> &Map<String, Presentation> {
+    pub(super) fn previous_poses(&self) -> &crate::Patched<Presentation> {
         &self.previous
     }
     /// How an actor gets on with its route.

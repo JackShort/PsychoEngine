@@ -781,7 +781,7 @@ fn make_ui_model(p: &Project, run: &Run, phase: &str) -> Value {
     json!({
         "phase": phase,
         "tick": run.state.tick,
-        "state": run.state.play.as_ref().map(|v| &v.state).unwrap_or(&Value::Null),
+        "state": run.state.play.as_ref().map(|v| &*v.state).unwrap_or(&Value::Null),
         "hud": run.state.play.as_ref().map(|v| &v.ui).unwrap_or(&Value::Null),
         "title": p.game.name,
         "description": p.game.description,

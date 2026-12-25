@@ -719,6 +719,8 @@ pub struct EmitterTrail {
     #[serde(default, skip_serializing_if = "is_false")]
     pub held: bool,
 }
+crate::refill!(EmitterTrail { samples, total_births, carry, last_tick, last_rate, last_visible, last_scale, admit_period, peak_tick, held });
+crate::refill!(TrailSample, Scale);
 
 /// Evaluated world-space emission state for a single birth ordinal.
 #[derive(Debug, Clone, Copy, PartialEq)]

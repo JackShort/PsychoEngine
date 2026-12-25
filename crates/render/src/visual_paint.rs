@@ -25,10 +25,10 @@ pub(super) struct Dress {
     wetness_direct: Option<bool>,
     layer_blend: Option<f32>,
     layer_blend_offset: Option<f32>,
-    materials: BTreeMap<String, world::MaterialOverride>,
+    materials: world::visual::MaterialOverrides,
 }
 impl Dress {
-    fn plain(state: &world::Presentation) -> Self {
+    fn of(state: &world::Presentation) -> Self {
         Self {
             tint: state.tint,
             emission: state.emission,
@@ -39,22 +39,15 @@ impl Dress {
             wetness_direct: state.wetness_direct,
             layer_blend: state.layer_blend,
             layer_blend_offset: state.layer_blend_offset,
-            materials: BTreeMap::new(),
+            materials: state.materials.clone(),
         }
     }
     /// Note what the actor wears now. Returns whether it wore the same before.
     pub fn worn(kept: &mut Option<Box<Self>>, state: &world::Presentation) -> bool {
-        let mut now = Self::plain(state);
-        if let Some(kept) = kept {
-            // Overrides are compared where they are, so that nothing is copied.
-            let materials = std::mem::take(&mut kept.materials);
-            let same = **kept == now && materials == state.materials;
-            kept.materials = materials;
-            if same {
-                return true;
-            }
+        let now = Self::of(state);
+        if kept.as_ref().is_some_and(|kept| **kept == now) {
+            return true;
         }
-        now.materials.clone_from(&state.materials);
         *kept = Some(Box::new(now));
         false
     }

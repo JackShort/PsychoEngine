@@ -270,11 +270,14 @@ impl PresentationPreview {
     }
 
     pub(crate) fn lookup(&self, state: &world::State, id: &str, alpha: f32) -> Option<world::Presentation> {
-        let mut pose = state.presentation(id, alpha)?;
+        Some(self.over(id, state.presentation(id, alpha)?))
+    }
+    /// The pose of an actor, moved if the preview moves it.
+    pub(crate) fn over(&self, id: &str, mut pose: world::Presentation) -> world::Presentation {
         if let Some(ov) = self.actors.get(id) {
             ov.apply(&mut pose);
         }
-        Some(pose)
+        pose
     }
 }
 

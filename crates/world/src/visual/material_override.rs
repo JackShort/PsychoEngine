@@ -69,6 +69,12 @@ crate::refill!(MaterialOverride {
 });
 crate::refill!(crate::materials::ParamValue);
 
+/// The overrides of an actor by slot. A tick shares them with the one before until one changes.
+pub type MaterialOverrides = crate::shared::Lent<BTreeMap<String, MaterialOverride>>;
+pub(crate) fn no_overrides(slots: &MaterialOverrides) -> bool {
+    slots.is_empty()
+}
+
 /// Validates a material slot selector key (`"*"`, piece index `"0"`..`"31"`,
 /// or an authored material name like `"hands"` or `"screen"`).
 pub fn valid_material_slot(slot: &str) -> bool {
@@ -446,15 +452,9 @@ pub fn validate_material_overrides(map: &BTreeMap<String, MaterialOverride>) -> 
 }
 
 /// Interpolates every active slot in `current` against its previous-tick entry in `old`.
-pub fn interpolate_material_overrides(
-    current: &BTreeMap<String, MaterialOverride>,
-    old: &BTreeMap<String, MaterialOverride>,
-    alpha: f32,
-) -> BTreeMap<String, MaterialOverride> {
-    if current.is_empty() {
-        return BTreeMap::new();
-    }
-    if alpha >= 1.0 {
+pub fn interpolate_material_overrides(current: &MaterialOverrides, old: &MaterialOverrides, alpha: f32) -> MaterialOverrides {
+    // Most actors keep theirs, and then both are the same value in memory.
+    if alpha >= 1.0 || current.is_empty() || current == old {
         return current.clone();
     }
     current
@@ -466,7 +466,8 @@ pub fn interpolate_material_overrides(
             };
             (slot.clone(), value)
         })
-        .collect()
+        .collect::<BTreeMap<_, _>>()
+        .into()
 }
 
 fn deserialize_patch_field<'de, T, D>(

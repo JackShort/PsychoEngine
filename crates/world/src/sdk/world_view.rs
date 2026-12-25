@@ -243,7 +243,7 @@ fn decorated_animation_json(scene: &scene::Scene, id: &str, pose: &Presentation)
 pub(super) fn actor_markers(
     stage: &Stage,
     poses: &Map<String, Presentation>,
-    previous: &Map<String, Presentation>,
+    previous: &crate::Patched<Presentation>,
     id: &str,
 ) -> Result<Value> {
     if !stage.timelines.has_actor(id) {

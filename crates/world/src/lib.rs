@@ -47,7 +47,7 @@ pub mod light_profile;
 pub mod reflections;
 pub mod grading;
 pub use arcade::*;
-pub use shared::{Lent, Shared};
+pub use shared::{Lent, Patched, Shared};
 pub use progress::*;
 pub mod terrain;
 pub mod terrain_surface;

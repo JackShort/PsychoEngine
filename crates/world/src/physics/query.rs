@@ -271,7 +271,7 @@ pub(super) enum ScanTime<'a> {
     /// and current physics pose (`alpha = 1`).
     Subtick {
         alpha: f64,
-        previous: &'a std::collections::BTreeMap<String, crate::Presentation>,
+        previous: &'a crate::Patched<crate::Presentation>,
     },
 }
 impl ScanTime<'_> {
@@ -335,7 +335,7 @@ impl Physics {
         terrain: &Terrain,
         query: &PhysicsQuery,
         alpha: f64,
-        previous: &std::collections::BTreeMap<String, crate::Presentation>,
+        previous: &crate::Patched<crate::Presentation>,
         hit_regions: Option<&[hit_region::ActorRegions]>,
     ) -> Result<Vec<Hit>> {
         if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {

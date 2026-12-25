@@ -472,7 +472,7 @@ fn play_from(p:&Project,code:&[u8],checked:Option<Run>,route:&Value)->Result<Val
               "state"=>json!(run.state.play.as_ref().map(|g|&g.state)),
               k if k.starts_with("state/")||k.starts_with("ui/")=>{
                  let play=run.state.play.as_ref().context("state assertions need a scripted game")?;
-                 let (base,field)=if k.starts_with("ui/"){(&play.ui,&k[2..])}else{(&play.state,&k[5..])};
+                 let (base,field)=if k.starts_with("ui/"){(&play.ui,&k[2..])}else{(&*play.state,&k[5..])};
                  base.pointer(field).cloned().with_context(||format!("assertion references missing field {k}"))?
               }
               k if k.starts_with("events/")=>json!(run.events.iter().filter(|e|e.kind==&k[7..]).count()),

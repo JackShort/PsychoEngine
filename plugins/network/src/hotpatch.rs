@@ -802,7 +802,7 @@ pub(super) fn apply_prepared_to_run(run: &mut Run, prepared: &PreparedPatch) -> 
                 }
             }
             if !play.state.is_object() {
-                play.state = json!({});
+                play.state = json!({}).into();
             }
             let state_obj = play.state.as_object_mut().unwrap();
             let tuning_slot = state_obj
@@ -819,7 +819,7 @@ pub(super) fn apply_prepared_to_run(run: &mut Run, prepared: &PreparedPatch) -> 
 
         if !patch.tables.is_empty() {
             if !play.state.is_object() {
-                play.state = json!({});
+                play.state = json!({}).into();
             }
             for (k, v) in &patch.tables {
                 if let Some(rest) = k.strip_prefix("actors.")

@@ -124,7 +124,8 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub wetness_direct:Option<bool>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
- #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub materials:BTreeMap<String,MaterialOverride>,
+ /// Shared with the tick before and with what is drawn until it changes.
+ #[serde(default,skip_serializing_if="crate::visual::no_overrides")] pub materials:crate::visual::MaterialOverrides,
  /// Set only in what [`State::presentation`] returns, for a model that has broken.
  #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
@@ -132,16 +133,51 @@ crate::refill!(Presentation{light,emitter,animation,translation,rotation,scale,v
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
 crate::refill!(Light,illumination::Emission,crate::visual::Animation,crate::visual::Pieces);
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:Default::default(),pieces:None}}
+}
+/// What the actors show in one picture. Whoever asks for them in the order of
+/// their ids, which most do, finds each with one comparison instead of a search.
+pub struct Shown<'a>{
+    frame:Option<&'a Arcade>,
+    alpha:f32,
+    rows:Vec<(&'a str,&'a Presentation,&'a Presentation)>,
+    /// The row after the one that was found last. Threads may disturb each other here, which costs them a search.
+    next:std::sync::atomic::AtomicUsize,
+}
+impl Shown<'_>{
+ pub fn get(&self,id:&str)->Option<Presentation>{
+    use std::sync::atomic::Ordering::Relaxed;
+    let guess=self.next.load(Relaxed);
+    let at=if self.rows.get(guess).is_some_and(|r|r.0==id){guess}else{self.rows.binary_search_by(|r|r.0.cmp(id)).ok()?};
+    self.next.store(at+1,Relaxed);
+    let (id,current,previous)=self.rows[at];
+    Some(self.frame?.shown(id,current,previous,self.alpha))
+ }
+}
+impl Arcade{
+ fn shown(&self,id:&str,current:&Presentation,previous:&Presentation,alpha:f32)->Presentation{
+    let alpha=alpha.clamp(0.,1.);
+    let mut pose=current.sample(previous,alpha);
+    pose.visible&=self.physics.pose(id).is_none_or(|b|b.enabled);
+    pose.pieces=self.native_states.pieces(id,alpha);
+    pose
+ }
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
     let frame=self.play.as_ref()?;
     let current=frame.poses.get(id)?;
-    let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
-    pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
-    pose.pieces=frame.native_states.pieces(id,alpha.clamp(0.,1.));
-    Some(pose)
+    Some(frame.shown(id,current,frame.previous.get(id).unwrap_or(current),alpha))
+ }
+ /// The same for all actors of a picture. See [`Shown`].
+ pub fn shown(&self,alpha:f32)->Shown<'_>{
+    let frame=self.play.as_ref();
+    let mut rows=Vec::with_capacity(frame.map_or(0,|f|f.poses.len()));
+    if let Some(f)=frame{
+        let mut previous=f.previous.along();
+        rows.extend(f.poses.iter().map(|(id,current)|(id.as_str(),current,previous(id).unwrap_or(current))));
+    }
+    Shown{frame,alpha,rows,next:Default::default()}
  }
  /// Whether a simulation shows the pieces of this entity's model instead of the whole. See [`crate::visual::Form`].
  pub fn broken(&self,id:&str)->bool{
@@ -586,7 +622,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")] pub locks:Option<Locks>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather:Option<crate::climate::Weather>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather_blend:Option<crate::climate::Transition>,
-    pub state:Value,pub ui:Value,
+    pub state:crate::Lent<Value>,pub ui:Value,
     pub camera:Lens,pub previous_camera:Lens,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
@@ -599,7 +635,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
     pub poses:crate::Shared<Presentation>,
-    pub previous:crate::Shared<Presentation>,
+    pub previous:crate::Patched<Presentation>,
     /// Parent-relative local transforms for Scene Graph child entities (empty in v1).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub locals:BTreeMap<String,Transform>,
@@ -611,7 +647,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
+    #[serde(default,skip_serializing_if="crate::shared::none")]pub emitter_trails:crate::Shared<crate::particles::EmitterTrail>,
     /// Presentation-only births that the trails above leave out. Never serialized, hashed or compared.
     #[serde(skip)]pub emission:crate::particles::Ledger,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
@@ -988,8 +1024,8 @@ impl Arcade{
         let previous_render_targets=render_targets.clone();
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone().into(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state:state.into(),
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:Default::default(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1287,7 +1323,7 @@ impl Arcade{
         if !self.subtick.is_empty(){frame["subtick"]=crate::network_view::subtick_json(&self.subtick)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
-        frame["state"]=self.state.clone();
+        frame["state"]=Value::clone(&self.state);
         frame["actors"]=json!({});
         // Behaviors read joints too, whatever the world script leaves out.
         let wanted=match &stage.plan{
@@ -1316,7 +1352,7 @@ impl Arcade{
     /// so active ragdoll motor springs track the pure animated pose.
     fn animated_ragdoll_bones(&mut self,model:&crate::physics::animated::Model,actor:&str,tick:u32)->Result<Vec<physics::ragdoll::BonePose>>{
         let saved=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()).and_then(|a|a.ragdoll.take());
-        let result=model.bones(&self.poses,tick);
+        let result=model.bones(|id|self.poses.get(id),tick);
         if let Some(r)=saved && let Some(a)=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()){
             a.ragdoll=Some(r);
         }
@@ -1357,7 +1393,7 @@ impl Arcade{
                     if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
                     let started=if let Some(model)=models.get(&link.actor){
                         let now=self.animated_ragdoll_bones(model,&link.actor,tick)?;
-                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
+                        let before=model.bones(|id|self.previous.get(id),tick.saturating_sub(1))?;
                         link.enter(&mut self.physics,&now,&before)
                     }else{
                         let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
@@ -1448,7 +1484,7 @@ impl Arcade{
                 if !unit{return Err(format!("ragdolls.{actor_id}: a ragdoll actor needs unit scale"))}
                 if !link.live(&self.physics)?{
                     let started=if let (Some(now),Some(model))=(animated.as_ref(),models.get(&actor_id)){
-                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
+                        let before=model.bones(|id|self.previous.get(id),tick.saturating_sub(1))?;
                         link.enter(&mut self.physics,now,&before)
                     }else{
                         let velocity=self.physics.pose(&actor_id).map_or([0.;3],|b|b.velocity);
@@ -1972,7 +2008,7 @@ impl State{
         }
         if let Some(state)=changes.state.take(){
             crate::state_size::check_for_budgets("state",&state,64,&stage.budgets)?;
-            game.state=state;
+            game.state=state.into();
         }
         if let Some(value)=changes.progress.take(){step.progress=Some(crate::progress::returned(value,&stage.budgets)?);}
         if let Some(ui)=changes.ui.take(){
@@ -2099,7 +2135,7 @@ impl State{
         }
         game.hits=Value::Object(hits);
         temp.mark(crate::sdk::Cut::Queries);
-        game.previous.clone_from(&game.poses);
+        game.previous.follow(&game.poses);
         game.joint_layers.advance(&locks);
         if game.locks.is_none(){
             for pose in game.poses.values_mut(){pose.advance_animation();}
@@ -2224,6 +2260,28 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn a_picture_shows_every_actor_as_a_search_for_it_does(){
+    let mut run=start("return {step(f){return {actors:{mover:{translation:[f.tick,1,0]}}}}}");
+    run.advance(3).unwrap();
+    let game=run.state.play.as_mut().unwrap();
+    for i in 0..9{
+        let mut p=game.poses["mover"].clone();
+        p.translation[2]=i as f32;
+        p.materials=BTreeMap::from([("*".to_string(),crate::MaterialOverride{opacity:Some(i as f32*0.1),..Default::default()})]).into();
+        game.poses.insert(format!("n{i}"),p.clone());
+        // One of them is new in this tick.
+        if i!=4{p.translation[2]+=1.;game.previous.insert(format!("n{i}"),p);}
+    }
+    let names=["camera","mover","n0","n1","n2","n3","n4","n5","n6","n7","n8","nobody"];
+    for alpha in [0.,0.3,1.]{
+        let shown=run.state.shown(alpha);
+        for id in names.iter().chain(names.iter().rev()).chain(["n3","n3","n7","","n0"].iter()){
+            assert_eq!(shown.get(id),run.state.presentation(id,alpha),"{id} at {alpha}");
+        }
+    }
+    run.state.play=None;
+    assert!(run.state.shown(0.5).get("n1").is_none());
+ }
  #[test]fn a_hierarchy_is_followed_to_its_end(){
     let family=|entities:&[Entity]|{
         let cast=Cast::new(true,entities);
@@ -2299,7 +2357,7 @@ mod tests{
     r.advance(1).unwrap();
     let (old,new)=(before.play.as_ref().unwrap(),r.state.play.as_ref().unwrap());
     // The last tick's poses are the previous ones now, without a copy of either.
-    assert!(std::ptr::eq(&*new.previous,&*old.poses));
+    assert!(new.previous.shares(&old.poses));
     assert_eq!((old.poses["mover"].translation[0],new.poses["mover"].translation[0]),(3.,4.));
     let text=serde_json::to_string(new).unwrap();
     assert_eq!(serde_json::from_str::<Arcade>(&text).unwrap(),*new);

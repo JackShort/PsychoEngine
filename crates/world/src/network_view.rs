@@ -1450,7 +1450,7 @@ pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
 
     if !subtree.state_entries.is_empty() {
         if next_play.state.is_null() {
-            next_play.state = Value::Object(Map::new());
+            next_play.state = Value::Object(Map::new()).into();
         }
         let obj = next_play
             .state
@@ -1774,7 +1774,7 @@ fn push_mesh_intent(state: &mut State, key: &str, intent: Value) -> Result<()> {
         .as_mut()
         .ok_or("mesh intent bridge requires scripted play state")?;
     if play.state.is_null() {
-        play.state = Value::Object(Map::new());
+        play.state = Value::Object(Map::new()).into();
     }
     let obj = play
         .state

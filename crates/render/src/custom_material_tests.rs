@@ -1891,7 +1891,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
         &run.state,
         1.0,
         Some(Presentation {
-            materials: b_mats,
+            materials: b_mats.into(),
             ..Default::default()
         }),
     );
@@ -4615,7 +4615,7 @@ fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
             shown.materials = BTreeMap::from([("*".into(), world::MaterialOverride {
                 params: BTreeMap::from([("tint".into(), color_spec("#00ffff").default)]),
                 ..Default::default()
-            })]);
+            })]).into();
         }
         match frame {
             8 | 32 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),

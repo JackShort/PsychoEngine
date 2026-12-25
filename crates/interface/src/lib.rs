@@ -980,7 +980,7 @@ fn bind_state(model: &mut Value, run: &world::Run) {
     model["tick"] = json!(state.tick);
     model["outcome"] = json!(state.result);
     if let Some(game) = &state.play {
-        model["state"] = game.state.clone();
+        model["state"] = Value::clone(&game.state);
         model["hud"] = game.ui.clone();
         model["camera"] = json!(game.camera);
         if let Some(level) = &game.level {

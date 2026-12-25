@@ -2258,7 +2258,8 @@ impl Planner {
             fitting: &fitting,
         };
         // Reports, the path tracer and what the player holds need more than the groups know.
-        let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
+        // A browser has one thread, and there joining the groups is work for nothing.
+        let alone = cfg!(target_arch = "wasm32") || advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
         let mut turns = if alone {
             lists::Turns::alone(self.roots.len())
         } else {
@@ -3800,9 +3801,8 @@ impl Visuals {
         let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
-        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| {
-            preview.lookup(state, id, alpha)
-        });
+        let shown = state.shown(alpha);
+        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| Some(preview.over(id, shown.get(id)?)));
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
             q.write(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
         }

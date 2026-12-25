@@ -1507,7 +1507,7 @@ impl Timelines {
         &self,
         actors: &[&str],
         poses: &BTreeMap<String, Presentation>,
-        previous: &BTreeMap<String, Presentation>,
+        previous: &crate::Patched<Presentation>,
     ) -> Result<Vec<(String, Value)>> {
         self.check()?;
         let threshold = if cfg!(test) { 4 } else { 16 };

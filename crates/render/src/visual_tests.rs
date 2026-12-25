@@ -4397,11 +4397,11 @@ fn dynamic_substrate_slabs_are_not_dropped_when_morphs_exist() {
                 serde_json::from_value(json!({"morphs":[{"node":"head","target":"smile","weight":0.75}]}))
                     .unwrap(),
             ),
-            materials: face_mats.clone(),
+            materials: face_mats.clone().into(),
             ..Default::default()
         }),
         "armor" => Some(Presentation {
-            materials: armor_mats.clone(),
+            materials: armor_mats.clone().into(),
             ..Default::default()
         }),
         _ => None,

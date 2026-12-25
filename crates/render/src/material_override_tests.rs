@@ -186,7 +186,7 @@ fn planner_extract_applies_independent_piece_overrides_opacity_routing_and_viewm
         },
     );
     let pose = Presentation {
-        materials,
+        materials: materials.into(),
         ..Default::default()
     };
 
@@ -810,7 +810,7 @@ fn gpu_per_piece_overrides_isolate_hands_from_cloth_on_single_actor() {
         },
     );
     let mod_pose = Presentation {
-        materials: mats,
+        materials: mats.into(),
         ..Default::default()
     };
 
@@ -930,7 +930,7 @@ fn gpu_uv_offset_and_scale_shift_texture_sampling() {
             mats.insert("hands".into(), m);
         }
         let pose = Presentation {
-            materials: mats,
+            materials: mats.into(),
             ..Default::default()
         };
         plan.extract(
