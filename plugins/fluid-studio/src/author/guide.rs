@@ -41,6 +41,7 @@ pub fn schema(op: &str, root: &mut Value) {
             say("position", "Where in the scene the recipe's origin goes, for `entity`. The emitter may sit above that, see `place` in the answer.".into());
             say("view", format!("The side it is filmed from: a name ({}) or {{azimuth, elevation}}. From the front at the height of the gas by default.", names.join(", ")));
             say("frames", "Pictures in the film, 64 by default and 128 for more than 5 s. The particle blends each into the next.".into());
+            say("ease", "From 1 to 8, for what does not loop. Above 1 the start gets more pictures than the end, 1.5 to 2 for an explosion. The film keeps its true speed. Default 1.".into());
             say("size", "Edge of the whole sheet in pixels at the most, 2048 by default.".into());
             say("maxBytes", format!("Bytes that the film may add to the game, {} by default. The sheet is made smaller until it fits.", super::bake::BYTES));
             p["size"]["enum"] = json!(super::bake::EDGES);

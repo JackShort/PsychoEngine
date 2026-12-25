@@ -891,6 +891,46 @@ where
     unsafe { out.set_len(out.len() + items.len()) };
 }
 
+/// Map `items` to `Vec<R>` in exact input index order. Every thread that takes part gets a seat of
+/// its own from `seat`, on that thread, and keeps it for all the items that it claims, one at a time.
+pub(crate) fn par_map_seated<T, R, S>(
+    items: &[T],
+    threshold: usize,
+    seat: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+{
+    let workers = worker_count(items.len(), threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let mut out = Vec::with_capacity(items.len());
+        let slots = SyncMutPtr::new(&mut out.spare_capacity_mut()[..items.len()]);
+        let next = AtomicUsize::new(0);
+        pool::global().run_scoped(workers, &|_| {
+            let claim = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|k| *k < items.len());
+            let Some(mut k) = claim() else { return };
+            let mut seat = seat();
+            loop {
+                // SAFETY: Every index is in bounds and claimed once.
+                unsafe { (*slots.add(k)).write(f(&mut seat, &items[k])) };
+                match claim() {
+                    Some(next) => k = next,
+                    None => break,
+                }
+            }
+        });
+        // SAFETY: The caller returns only once every index is claimed and its slot written.
+        unsafe { out.set_len(items.len()) };
+        return out;
+    }
+    let _ = workers;
+    let mut seat = seat();
+    items.iter().map(|item| f(&mut seat, item)).collect()
+}
+
 /// Map `items` to `Vec<R>` in exact input index order. See [`par_extend`].
 pub fn par_map_indexed<T, R, F>(items: &[T], threshold: usize, f: F) -> Vec<R>
 where

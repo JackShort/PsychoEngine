@@ -64,6 +64,7 @@ struct Wish {
     azimuth: f32,
     elevation: f32,
     frames: Option<u32>,
+    ease: f32,
     edge: u32,
     bytes: u32,
     entity: Option<String>,
@@ -83,12 +84,14 @@ impl Wish {
         ensure!(EDGES.contains(&edge), "size must be 512, 1024 or 2048, the edge of the whole sheet in pixels");
         let frames = a.get("frames").map(|_| a.int("frames", 0)).transpose()?;
         ensure!(frames.is_none_or(|n| (4..=256).contains(&n)), "frames must be 4 to 256");
+        let ease = a.get("ease").map_or(Some(1.), Value::as_f64).filter(|e| (1. ..=8.).contains(e));
+        let Some(ease) = ease else { return fault("bad_ease", "`ease` is a number from 1 to 8, as an emitter has it.", json!({"fix":"ease: 1.5"})) };
         let bytes = a.int("maxBytes", BYTES)?;
         ensure!(bytes >= 16 << 10, "maxBytes must be at least 16384");
         let entity = a.opt("entity").map(|e| error::id(e).map(str::to_owned)).transpose()?;
         let position = a.get("position").map(|v| serde_json::from_value::<[f32; 3]>(v.clone())).transpose()?;
         ensure!(position.is_none() || entity.is_some(), "position needs an entity to put there");
-        Ok(Self { asset, azimuth, elevation, frames, edge, bytes, entity, position })
+        Ok(Self { asset, azimuth, elevation, frames, ease: ease as f32, edge, bytes, entity, position })
     }
 }
 
@@ -105,7 +108,7 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let wish = Wish::new(&p, a)?;
     let place = tool::place(db, &doc)?;
     let run = tool::run(db, &place, &doc, watch)?;
-    let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames) else { return empty() };
+    let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames, wish.ease) else { return empty() };
     // Kept beside the run, so that another size or name simulates nothing.
     let key = blake3::hash(&serde_json::to_vec(&json!([plan, wish.azimuth, wish.elevation]))?).to_hex()[..16].to_owned();
     let kept = place.beside(&format!("{key}.film"), || {
@@ -293,6 +296,9 @@ fn emitter(doc: &Doc, film: &Film, fire: &Fire, asset: &str) -> Value {
     if film.frames.len() as u32 != film.columns * film.rows {
         sheet["frames"] = json!(film.frames.len());
     }
+    if film.ease > 1. {
+        sheet["ease"] = json!(short(film.ease));
+    }
     if lens.zoom[0] < 1. {
         sheet["zoom"] = json!(lens.zoom.map(short));
     }
@@ -309,7 +315,8 @@ fn emitter(doc: &Doc, film: &Film, fire: &Fire, asset: &str) -> Value {
     } else {
         // The last picture stays while it fades, the shorter the better.
         sheet["fade"] = json!([0, 0.35]);
-        (film.seconds * 1.15, 1e-4f64)
+        let count = film.frames.len();
+        (film.seconds.min(film.time(count - 1) * count as f32 / (count - 1).max(1) as f32) * 1.15, 1e-4f64)
     };
     json!({
         "kind": "smoke",
@@ -368,6 +375,10 @@ fn notices(doc: &Doc, run: &crate::order::Run, film: &Film, wish: &Wish) -> Vec<
     if let Some(l) = &run.limited {
         told.push(format!("The memory was full at {:.2} s, so the film ends there. See fluid.build.", l.frame as f32 / doc.fps));
     }
+    let (same, fps) = film.twice();
+    if !film.looped && same > 2 {
+        told.push(format!("{same} pictures show the same moment as the one before. fluid({{ fps: {fps} }}) in the recipe gives each its own, or take fewer frames."));
+    }
     // How far it is seen to either side of the particle.
     let [right, ..] = lens::axes(wish.azimuth, wish.elevation);
     let middle = right.dot(film.lens.at.into());
@@ -396,7 +407,7 @@ fn strip(film: &Film, planes: &[Plane], baked: &Baked, doc: &Doc) -> Result<imag
     };
     for i in 0..8.min(count) {
         let n = (i * (count - 1) / 7.min(count - 1).max(1)).min(count - 1);
-        let label = format!("{} s", views::short(film.seconds * n as f32 / count as f32));
+        let label = format!("{} s", views::short(film.time(n)));
         let (w, h) = (baked.edge / film.columns, baked.edge / film.rows);
         let played = picture(w, h, stored.play(film.columns, film.rows, n as u32, &baked.fire, smoke, &Scene::DAY));
         let drawn = picture(planes[n].width, planes[n].height, Scene::DAY.studio(&planes[n], smoke));

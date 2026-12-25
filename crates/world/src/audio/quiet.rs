@@ -8,7 +8,9 @@
 //! estimate has stayed under `SILENCE` for `HOLD`, and longer when its graph
 //! rings longer. It is back in the sample in which the estimate reaches
 //! `SILENCE`. The samples just before are rendered again, so that filters and
-//! ear delays ring as if the voice had never paused.
+//! ear delays ring as if the voice had never paused. When a whole crowd comes
+//! back, the loudest do so at once and the others within the next blocks, so
+//! that no block has to render too much again.
 use super::acoustics::BLOCK;
 
 /// 84 dB below full scale. The estimate is of the greatest amplitude, and
@@ -29,6 +31,11 @@ const PACE: u64 = 8;
 pub(super) const CATCH_UP: u32 = 2048;
 /// Samples that the ears and the low-pass before them remember.
 pub(super) const EARS: u32 = BLOCK;
+/// Samples that may be rendered again in one block for voices that come back,
+/// in a mix that allows this many voices. Half a block for each of them.
+pub(super) fn share(voices: usize) -> u32 {
+    voices.max(64) as u32 * (BLOCK / 2)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
 pub(super) enum Rest {

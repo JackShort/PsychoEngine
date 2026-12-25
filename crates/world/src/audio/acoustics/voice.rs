@@ -383,6 +383,13 @@ impl Renderer {
             path.warm(past, panning, shadow)
         }
     }
+    /// Let the paths to the ears begin in silence, until the ramps of the last `retarget` end.
+    pub fn fade_in(&mut self) {
+        self.direct.fade_in();
+        if let Some(path) = &mut self.bent {
+            path.fade_in()
+        }
+    }
     pub fn frame(&mut self, x: Vec2, bus: Bus, rooms: Option<&mut Rooms>) -> Vec2 {
         let (panning, shadow) = (self.source.panning, &self.scene.shadow);
         let mut out = self.direct.frame(x, panning, shadow);

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize,Ordering::Relaxed};
 use super::*;
 use super::frame::{Bound,Frame,Module,Row};
 use crate::Scratch;
@@ -8,6 +9,8 @@ const SDK_CONTACT_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } el
 const SDK_MARKER_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 16 };
 /// Minimum behavior batch owners before parallelizing read-only row assembly.
 const SDK_ROW_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+/// Minimum calls before they go to several threads.
+pub(crate) const SDK_CALL_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 2 } else { 4 };
 
 /// Measures the steps of a dispatch in tests, see `measure_tests.rs`.
 #[cfg(test)]
@@ -34,6 +37,51 @@ pub(super) struct Reply{
 #[serde(deny_unknown_fields)]
 pub(super) struct Returned{
     pub owner:String,pub state:Value,pub commands:Vec<Value>,pub streams:Map<String,u32>,
+}
+type Answer=(Result<Value>,scene::Meter,world_view::ReadReport);
+/// What a call hands to the VM.
+struct Call<'a>{
+    module:&'a str,mode:&'a str,
+    /// The frame for the tools, if any of them looks.
+    view:&'a Value,frame:&'a Frame<'a>,clock:Option<fn()->f64>,watched:bool,
+}
+/// The answer to a call that ran ahead of its turn.
+struct Ahead{
+    reply:Reply,bytes:usize,queries:usize,
+    /// It read what a route search can change.
+    mesh:bool,
+    seen:Vec<metrics::Seen>,costs:Option<Value>,
+}
+// For tests: how many calls ran ahead of their turn, and how many of them were made again.
+#[cfg(test)]
+std::thread_local!{pub(super) static TRIES:std::cell::Cell<[usize;2]>=const{std::cell::Cell::new([0;2])};}
+/// The calls of a pass that ran ahead, in their order.
+struct Tries{
+    crew:std::sync::Arc<crate::rules::Crew>,
+    paused:Set<String>,
+    made:std::vec::IntoIter<Option<Ahead>>,
+    /// The calls of each module, and how many of them must be made again.
+    count:Map<String,[usize;2]>,
+}
+impl Tries{
+    /// The answer to the next call, if it ran ahead and holds.
+    fn next(&mut self,module:&str,holds:impl FnOnce(&Ahead)->bool)->Option<Ahead>{
+        if self.paused.contains(module){return None}
+        let made=self.made.next()?.filter(holds);
+        let count=self.count.entry(module.into()).or_default();
+        let again=usize::from(made.is_none());
+        count[0]+=1;count[1]+=again;
+        #[cfg(test)]
+        TRIES.with(|t|t.set([t.get()[0]+1,t.get()[1]+again]));
+        made
+    }
+}
+impl Drop for Tries{
+    /// An error costs a VM, and starting one takes as long as many calls.
+    fn drop(&mut self){for (module,[calls,again]) in &self.count{if again*8>=*calls{self.crew.pause(module)}}}
+}
+fn costs(host:f64,elapsed:f64,bytes:usize,budget:u32,vm:Option<crate::rules::ScriptTiming>,scene:scene::Meter)->Value{
+    json!({"hostPrepareMs":host,"dispatchMs":elapsed,"inputBytes":bytes,"instructionBudget":budget,"vm":vm,"scene":scene})
 }
 impl Reply{
     /// Deserializing the script's own values would build all of them again,
@@ -239,31 +287,63 @@ impl<'a> Turn<'a>{
         Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,free}),shared,plugins,mode,rows})
     }
     /// One entry into the VM, with what the script may see of the scene and the world.
-    #[allow(clippy::too_many_arguments)]
-    fn call(&self,module:&str,mode:&str,view:&Value,frame:&Frame<'_>,steps:u32,mut scope:world_view::WorldScope,rules:&mut impl OrderPolicy,temp:&mut Scratch,timings:&mut Option<crate::rules::ScriptTiming>)->Result<(Result<Value>,scene::Meter,world_view::ReadReport)>{
+    fn enter(&self,call:&Call<'_>,steps:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
+        let mut scope=self.scope(call.module);
         scope.byte_budget=self.bytes;
-        scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,scope)?;
+        lap("scope");
+        scene::begin(self.plan.config.behaviors.get(call.module),call.mode,self.plan.config.preserve_f32,scope)?;
         lap("begin");
-        let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
-        let result=temp.profile.metrics.measure(module,view,temp.clock,||rules.call(frame,steps,clock,timings));
+        let mut timings=None;
+        let result=match call.clock.filter(|_|call.watched){
+            Some(now)=>{
+                let (result,saw)=metrics::Metrics::watch(call.module,call.view,now,||rules.call(call.frame,steps,call.clock,&mut timings));
+                seen.push(saw);
+                result
+            }
+            None=>rules.call(call.frame,steps,call.clock,&mut timings),
+        };
         #[cfg(test)]
-        super::tests::measure_tests::vm(*timings);
+        super::tests::measure_tests::vm(timings);
         lap("vm");
         let answer=scene::end(result);
         lap("end");
-        Ok(answer)
+        Ok((answer,timings))
+    }
+    /// Make a call again as often as it stops for a library that this VM has not loaded. Nothing
+    /// of the attempts before counts, so the call does the same in any VM.
+    fn settle(&self,call:&Call<'_>,budget:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
+        let used=scene::used()?;
+        let (before,mut needed)=(seen.len(),vec![]);
+        loop{
+            let mut answer=self.enter(call,budget,rules,seen)?;
+            let Some(name)=rules.missing()else{return Ok(answer)};
+            scene::rewind(&used)?;
+            seen.truncate(before);
+            needed.push(name);
+            if let Err(e)=rules.load(&needed,self.loading_steps()){
+                answer.0.0=Err(e);
+                return Ok(answer)
+            }
+        }
+    }
+    /// What the world script may spend in a step.
+    fn world_budget(&self)->u32{
+        // It grows with the project's budgets, as it does without the SDK.
+        250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale())
+    }
+    /// How many steps a library may take to load. It does not matter which script asks for it, since
+    /// the others find it loaded. The largest budget of the game is allowed, because an endless loop
+    /// may take that long anyway, and some more for games with small budgets.
+    fn loading_steps(&self)->u32{
+        self.plan.config.behaviors.values().map(|b|b.budget).fold(self.world_budget(),u32::max).saturating_add(300_000)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
-        // The world script grows with the project's budgets, as it does without the SDK.
-        let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
-        let budget=self.plan.config.behaviors.get(module).map_or(world_budget,|b|b.budget);
+        let budget=self.plan.config.behaviors.get(module).map_or_else(||self.world_budget(),|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
         let before=time();
         lap("between calls");
-        let world_scope=self.scope(module);
-        lap("scope");
         let frame=self.frame(store,module,owners,mode)?;
         lap("frame");
         let view=if temp.profile.capture||temp.profile.metrics.enabled{frame.json()?}else{Value::Null};
@@ -272,21 +352,10 @@ impl<'a> Turn<'a>{
         let heap=temp.profile.capture.then(||rules.retained());
         let start=time();
         lap("frame for tools");
-        let mut timings=None;
-        let used=scene::used()?;
-        let mut answer=self.call(module,mode,&view,&frame,budget,world_scope,rules,temp,&mut timings)?;
-        // The first call to use a library loads it, and a seek starts a new VM, so the same
-        // call may need more steps in a replay. Only what it needs with its libraries loaded
-        // counts: load them with a call that has steps to spare, then make the call again.
-        // A call with a larger budget than that is not repeated. An endless loop in it already
-        // takes long to stop, and its budget has room for a table.
-        if answer.0.is_err()&&budget<=crate::rules::LOADING_STEPS&&!self.plan.config.libraries.is_empty()&&rules.renew()?{
-            scene::rewind(&used)?;
-            let loaded=self.call(module,mode,&view,&frame,budget.saturating_add(crate::rules::LOADING_STEPS),self.scope(module),rules,temp,&mut timings)?;
-            scene::rewind(&used)?;
-            if loaded.0.is_ok(){answer=self.call(module,mode,&view,&frame,budget,self.scope(module),rules,temp,&mut timings)?;}
-        }
-        let (result,queries,reads)=answer;
+        let mut seen=vec![];
+        let call=Call{module,mode,view:&view,frame:&frame,clock,watched:temp.profile.metrics.enabled};
+        let ((result,queries,reads),timings)=self.settle(&call,budget,rules,&mut seen)?;
+        for saw in seen{temp.profile.metrics.add(saw)}
         self.bytes=self.bytes.saturating_sub(reads.read_bytes);
         let stop=time();
         let total_in_bytes=if view.is_null(){0}else{crate::json_byte_len(&view)}+reads.read_bytes;
@@ -297,8 +366,7 @@ impl<'a> Turn<'a>{
             });
         }
         else if temp.profile.metrics.enabled&&clock.is_some(){
-            temp.profile.metrics.costs(json!({"hostPrepareMs":start-before,"dispatchMs":stop-start,
-                "inputBytes":total_in_bytes,"instructionBudget":budget,"vm":timings,"scene":queries}));
+            temp.profile.metrics.costs(costs(start-before,stop-start,total_in_bytes,budget,timings,queries));
         }
         lap("profile");
         let value=result.map_err(|e|{
@@ -309,13 +377,14 @@ impl<'a> Turn<'a>{
         })?;
         let output=Reply::read(value).map_err(|e|format!("{module} result: {e}"))?;
         lap("read reply");
-        if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
-            return Err(format!("{module}: bad return ownership"))
-        }
-        if output.visits>crate::sdk::world_view::MAX_VISITS||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
-        // Each invocation receives its own copy of the frozen view. Reserve
-        // returned handles from a tick-local list before the next call.
-        // The live store and actor view change only in the commit phase.
+        self.fits(module,owners,&output)?;
+        self.reserve(&output)?;
+        Ok(output)
+    }
+    /// Each invocation receives its own copy of the frozen view. Reserve
+    /// returned handles from a tick-local list before the next call.
+    /// The live store and actor view change only in the commit phase.
+    fn reserve(&mut self,output:&Reply)->Result<()>{
         for row in &output.results {
             for cmd in row.commands.iter().filter(|v|v["op"]=="spawn") {
                 let pool=cmd["pool"].as_str().ok_or("expected a pool")?;
@@ -326,7 +395,84 @@ impl<'a> Turn<'a>{
                 available.remove(index);
             }
         }
-        Ok(output)
+        Ok(())
+    }
+    /// Make a call on this thread's VM ahead of its turn. Nothing comes back if it failed or needs
+    /// its turn, and then the call is made again in order. `failed` is the first call that did.
+    fn attempt(&self,store:&Storage,mode:&str,&(at,module,owners):&(usize,&str,&[String]),hand:&mut crate::rules::Hand,failed:&AtomicUsize,clock:Option<fn()->f64>)->Option<Ahead>{
+        // The tick ends there. Without this, many endless loops would all use up their budgets.
+        if at>failed.load(Relaxed){return None}
+        let budget=self.plan.config.behaviors[module].budget;
+        let time=||clock.map_or(0.,|f|f());
+        let before=time();
+        let frame=self.frame(store,module,owners,mode).ok()?;
+        let view=if clock.is_some(){frame.json().ok()?}else{Value::Null};
+        let start=time();
+        let queries=scene::used().ok()?.0[0];
+        let mut seen=vec![];
+        let call=Call{module,mode,view:&view,frame:&frame,clock,watched:clock.is_some()};
+        let answer=self.settle(&call,budget,hand,&mut seen);
+        let turn=scene::turn().ok()?;
+        if !turn.early&&answer.as_ref().is_ok_and(|a|a.0.0.is_err()){failed.fetch_min(at,Relaxed);}
+        let ((result,meter,reads),timings)=answer.ok()?;
+        let costs=clock.map(|_|costs(start-before,time()-start,crate::json_byte_len(&view)+reads.read_bytes,budget,timings,meter));
+        let reply=Reply::read(result.ok()?).ok()?;
+        self.fits(module,owners,&reply).ok()?;
+        Some(Ahead{reply,bytes:reads.read_bytes,queries:scene::used().ok()?.0[0]-queries,mesh:turn.mesh.get(),seen,costs})
+    }
+    fn fits(&self,module:&str,owners:&[String],output:&Reply)->Result<()>{
+        if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
+            return Err(format!("{module}: bad return ownership"))
+        }
+        if output.visits>crate::sdk::world_view::MAX_VISITS||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
+        Ok(())
+    }
+    /// All calls to behaviors read the state from before the tick, so they can run ahead of their turn
+    /// on several threads. What they did then counts in the order of one thread.
+    fn run_ahead(&self,store:&Storage,mode:&str,calls:&[(&str,&[String])],rules:&mut impl OrderPolicy,temp:&Scratch)->Result<Option<Tries>>{
+        let many=|n|crate::parallel::worker_count(n,SDK_CALL_PARALLEL_THRESHOLD)>1;
+        // A full profile weighs the one VM before and after each call.
+        if temp.profile.capture||!many(calls.len()){return Ok(None)}
+        let Some(crew)=rules.lend()else{return Ok(None)};
+        let paused=crew.paused();
+        let tried=calls.iter().filter(|(name,_)|!paused.contains(*name)).enumerate().map(|(at,(name,owners))|(at,*name,*owners)).collect::<Vec<_>>();
+        let failed=AtomicUsize::new(usize::MAX);
+        let made=if many(tried.len()){
+            let clock=temp.clock.filter(|_|temp.profile.metrics.enabled);
+            let frozen=scene::frozen()?;
+            // Only what comes after this can change what they read.
+            scene::turn()?;
+            crate::parallel::par_map_seated(&tried,SDK_CALL_PARALLEL_THRESHOLD,||(scene::Seat::take(&frozen),crew.hand()),
+                |(_,hand),call|self.attempt(store,mode,call,hand,&failed,clock))
+        }else{vec![]};
+        rules.reclaim()?;
+        Ok(Some(Tries{crew,paused,made:made.into_iter(),count:Map::new()}))
+    }
+    /// Count a call that ran ahead as if it was made now.
+    fn accept(&mut self,module:&str,made:Ahead,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
+        self.remaining=self.remaining.checked_sub(self.plan.config.behaviors[module].budget).ok_or("SDK aggregate instruction reservation exceeded")?;
+        self.bytes=self.bytes.saturating_sub(made.bytes);
+        rules.credit();
+        scene::add_queries(made.queries)?;
+        for saw in made.seen{temp.profile.metrics.add(saw)}
+        if let Some(costs)=made.costs{temp.profile.metrics.costs(costs)}
+        self.reserve(&made.reply)?;
+        Ok(made.reply)
+    }
+    /// Whether a call that ran ahead would do the same in its turn: it got the same free actors, and
+    /// no route search came before it that changed what it read.
+    fn holds(&self,module:&str,made:&Ahead)->bool{
+        if made.mesh&&scene::searched(){return false}
+        let reply=&made.reply;
+        // A script that has no room for another command can use up a free actor without a trace.
+        if !self.plan.config.behaviors[module].spawn.is_empty()&&reply.results.iter().any(|row|row.commands.len()>=256){return false}
+        let mut used=Map::<&str,usize>::new();
+        reply.results.iter().flat_map(|row|&row.commands).filter(|v|v["op"]=="spawn").all(|cmd|{
+            let Some(pool)=cmd["pool"].as_str()else{return false};
+            let n=used.entry(pool).or_default();
+            *n+=1;
+            self.free.get(pool).and_then(|slots|slots.get(*n-1)).is_some_and(|slot|json!(slot)==cmd["target"])
+        })
     }
     fn invoke(&mut self,store:&Storage,mode:&str,targets:&Set<String>,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<(Value,Vec<Returned>)>{
         let mut out=json!({});let mut replies=vec![];
@@ -348,16 +494,31 @@ impl<'a> Turn<'a>{
                 by_module.entry((spec.priority,&b.module)).or_default().push(owner);
             }
         }
-        for ((_,name),owners) in by_module{
-            let size=if self.plan.config.behaviors[name].batch{128}else{1};
-            for group in owners.chunks(size){
-                let result=self.execute(store,mode,name,group,rules,temp)?;
-                if result.output!=json!({}){return Err("behavior cannot replace global step output".into())}
-                replies.extend(result.results);
-            }
+        let mut calls=vec![];
+        for ((_,name),owners) in &by_module{
+            let size=if self.plan.config.behaviors[*name].batch{BATCH}else{1};
+            calls.extend(owners.chunks(size).map(|group|(*name,group)));
+        }
+        let mut tries=self.run_ahead(store,mode,&calls,rules,temp)?;
+        for (name,group) in calls{
+            let made=tries.as_mut().and_then(|t|t.next(name,|made|self.holds(name,made)));
+            let result=match made{
+                Some(made)=>self.accept(name,made,rules,temp)?,
+                None=>self.execute(store,mode,name,group,rules,temp)?,
+            };
+            if result.output!=json!({}){return Err("behavior cannot replace global step output".into())}
+            replies.extend(result.results);
         }
         Ok((out,replies))
     }
+}
+/// The most owners in one call.
+const BATCH:usize=128;
+/// How many calls a tick makes if all behaviors run.
+pub(crate) fn calls(store:&Storage,config:&Config)->usize{
+    let mut owners=Map::<&str,usize>::new();
+    for b in store.members.values().flat_map(|m|m.bindings.values()){*owners.entry(b.module.as_str()).or_default()+=1}
+    owners.iter().map(|(name,n)|if config.behaviors.get(*name).is_some_and(|b|b.batch){n.div_ceil(BATCH)}else{*n}).sum()
 }
 pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,seed:u32,rules:&mut impl OrderPolicy,temp:&mut Scratch,step:&mut Step,reload:bool)->Result<Value>{
     lap("before");

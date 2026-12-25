@@ -201,6 +201,8 @@ pub struct Tally {
     /// thickness 1, and the largest correction of a step.
     pub dropped: f64,
     pub corrected: f32,
+    /// The largest correction of the heat in a step.
+    pub warmed: f32,
     /// Cells times steps, and the time that took in seconds.
     pub work: f64,
     pub seconds: f64,

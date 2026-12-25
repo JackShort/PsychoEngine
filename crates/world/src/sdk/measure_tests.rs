@@ -107,11 +107,23 @@ fn scene(count: usize, kind: &str, batch: bool) -> Project {
     p
 }
 
+/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, to run it
+/// in WebAssembly as well.
+pub(super) fn keep(name: &str, p: &Project) {
+    let Some(out) = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from) else { return };
+    let code = cook_rules(&crate::sdk::link(p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let digest = crate::parallel::with_threads(16, || {
+        let mut run = Run::new(p, &code, 21, 0).unwrap();
+        run.advance(24).unwrap();
+        run.state.digest()
+    });
+    for (kind, bytes) in [("json", serde_json::to_vec(p).unwrap()), ("psbc", code), ("digest", digest.into_bytes())] {
+        std::fs::write(out.join(format!("{name}.{kind}")), bytes).unwrap();
+    }
+}
 /// Every kind of call ends in the same state on any number of threads, one behavior a call or many.
-/// `CALL_OUT` names a folder that gets the games and their digests, to run them in WebAssembly as well.
 #[test]
 fn calls_end_the_same_on_any_number_of_threads() {
-    let out = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from);
     for (kind, _) in KINDS {
         for batch in [false, true] {
             let p = scene(40, kind, batch);
@@ -138,16 +150,7 @@ fn calls_end_the_same_on_any_number_of_threads() {
                     "{kind} batch {batch} on {threads} threads"
                 );
             }
-            if let Some(out) = &out {
-                let name = format!("{kind}-{}", if batch { "batch" } else { "single" });
-                std::fs::write(
-                    out.join(format!("{name}.json")),
-                    serde_json::to_vec(&p).unwrap(),
-                )
-                .unwrap();
-                std::fs::write(out.join(format!("{name}.psbc")), &code).unwrap();
-                std::fs::write(out.join(format!("{name}.digest")), digest).unwrap();
-            }
+            keep(&format!("{kind}-{}", if batch { "batch" } else { "single" }), &p);
         }
     }
 }
@@ -268,6 +271,99 @@ fn measure_script_calls() {
                         );
                     });
                 }
+            }
+        }
+    }
+}
+
+/// What another VM for the same script costs: `VM_PLAIN` is a unit that reads its neighbors, the
+/// other one also uses a library with a table of 2,000 rows.
+#[test]
+#[ignore = "wall-clock measurement"]
+fn measure_vms() {
+    for table in [false, true] {
+        let mut p = scene(200, "neighbors", false);
+        if table {
+            p.scripts.insert("rows".into(), "const rows=Array.from({length:2000},(_,i)=>({id:'row-'+i,at:[i,i*2,i*3],tags:['a','b']})); return {rows}".into());
+            p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().libraries.insert("rows".into(), "rows".into());
+            let s = p.scripts.get_mut("unit").unwrap();
+            *s = s.replace("const at=", "if(useLibrary('rows').rows.length!==2000)throw 1;const at=");
+        }
+        let code = cook_rules(&crate::sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+        let mut starts = vec![];
+        for _ in 0..20 {
+            let at = now();
+            let mut rules = Rules::new(&code).unwrap();
+            let made = now();
+            rules.preflight().unwrap();
+            starts.push([made - at, now() - made]);
+        }
+        let starts = [0, 1].map(|i| median(starts.iter().map(|s| s[i]).collect()));
+        println!("VMS table {table}: code {} bytes, start {:.2} ms, first call {:.2} ms", code.len(), starts[0], starts[1]);
+        for threads in [1, 16] {
+            crate::parallel::with_threads(threads, || {
+                let mut run = Run::new(&p, &code, 21, 0).unwrap();
+                let mut ticks = vec![];
+                for _ in 0..60 {
+                    let at = now();
+                    run.step().unwrap();
+                    ticks.push(now() - at);
+                }
+                println!("  threads {threads}: tick 1 {:.2}, 2 {:.2}, median {:.2} ms, VM {}", ticks[0], ticks[1], median(ticks.clone()),
+                    run.rules.memory_estimate().unwrap()["allocated"]);
+            });
+        }
+    }
+}
+
+/// The memory of all VMs of a game, and what an endless loop does to the tick that has it.
+#[test]
+#[ignore = "wall-clock measurement"]
+fn measure_crews() {
+    for (count, batch) in [(10, false), (10, true), (1000, false), (1000, true)] {
+        let p = scene(count, "neighbors", batch);
+        let code = cook_rules(&crate::sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+        for threads in [1, 16] {
+            crate::parallel::with_threads(threads, || {
+                let mut run = Run::new(&p, &code, 21, 0).unwrap();
+                let at = now();
+                run.warm().unwrap();
+                let warm = now() - at;
+                let mut ticks = vec![];
+                for _ in 0..60 {
+                    let at = now();
+                    run.step().unwrap();
+                    ticks.push(now() - at);
+                }
+                let [vms, bytes] = run.rules.crew_memory();
+                println!("CREW {count} batch {batch} threads {threads}: {vms} VMs, {:.1} MB, warm {warm:.1} ms, tick 1 {:.1}, median {:.1}", bytes as f64 / 1e6, ticks[0], median(ticks.clone()));
+            });
+        }
+    }
+    for budget in [50_000, 300_000, 2_000_000] {
+        for library in [false, true] {
+            for all in [false, true] {
+                let mut p = scene(1000, "empty", false);
+                let who = if all { "true" } else { "c.id==='unit-0500'" };
+                p.scripts.insert("unit".into(), format!("return {{onTick(c){{if(c.tick>5&&{who})while(true){{}}}}}}"));
+                let sdk = p.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+                sdk.behaviors.get_mut("unit").unwrap().budget = budget;
+                if library {
+                    sdk.libraries.insert("rows".into(), "rows".into());
+                    p.scripts.insert("rows".into(), "return {n:1}".into());
+                }
+                let code = cook_rules(&crate::sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+                let ends = [1, 16].map(|threads| {
+                    crate::parallel::with_threads(threads, || {
+                        let mut run = Run::new(&p, &code, 21, 0).unwrap();
+                        run.advance(5).unwrap();
+                        let at = now();
+                        let e = run.step().unwrap_err();
+                        (now() - at, e, run.state.digest())
+                    })
+                });
+                assert_eq!((&ends[0].1, &ends[0].2), (&ends[1].1, &ends[1].2));
+                println!("LOOP budget {budget} library {library} all {all}: 1 thread {:.1} ms, 16 threads {:.1} ms: {}", ends[0].0, ends[1].0, ends[0].1);
             }
         }
     }

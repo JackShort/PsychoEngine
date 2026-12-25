@@ -2175,3 +2175,81 @@ fn a_spot_follows_an_actor_any_number_of_levels_above() {
         assert!(spot.root_actor && spot.chain.len() == n + 1 && spot.chain[0].id == "watcher");
     }
 }
+
+/// Route searches share a budget, and the first one after a wall moved repairs the mesh. So they and
+/// what reads the mesh after them depend on the order of the calls, which run on several threads.
+#[test]
+fn route_searches_and_spots_match_across_thread_counts() {
+    init_hosts();
+    let mut p = fixtures::example();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    let shown = json!({"type":"object","properties":{"seen":{"type":"string","default":""},"n":{"type":"integer","default":0}}});
+    p.game.play = Some(read(json!({
+        "navigation": {"bounds":[-6,-4,6,4],"expansionsPerTick":400,"rebakePerTick":9},
+        "sdk": {"version":1,"behaviors":{
+            "find":{"script":"find","read":["Transform","Body"],"write":["Body"],"state":shown},
+            "look":{"script":"look","read":["Transform","Body"],"state":shown}
+        }}
+    })));
+    let mut entities = vec![
+        json!({"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}}),
+        json!({"id":"wall","name":"Wall","components":{"Transform":{"translation":[0,1,0.6]},
+            "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.2,1,3.4]}}}}),
+    ];
+    for i in 0..10 {
+        entities.push(json!({"id":format!("walker{i}"),"name":"Walker","components":{
+            "Transform":{"translation":[-5.25+i as f64*0.75,0.9,-3.75]},
+            "Driver":{"bindings":{"find":{"module":"find"},"look":{"module":"look"}}},
+            "Body":{"kind":"kinematic","sensor":true,"shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}));
+    }
+    p.scene = read(json!({"schema":1,"scene":p.game.scene,"entities":entities}));
+    p.scripts.insert(
+        p.game.rules.clone(),
+        "return {step(f){if(f.tick%8===0)f.change('wall',{enabled:f.tick%16===0});return {}}}".into(),
+    );
+    // Some of them ask each tick, and they catch it if it fails.
+    p.scripts.insert(
+        "find".into(),
+        r#"return {onTick(c){
+            if((c.tick+Number(c.id.slice(6)))%3)return
+            try{
+                const r=c.scene({type:"route",from:[-4.25,0,3.25],to:[4.25,0,3.25]})
+                c.state.n+=r.expansions
+                c.state.seen=JSON.stringify(r).slice(0,300)
+            }catch(e){c.state.n+=1;c.state.seen=e.message}
+        }}"#
+        .into(),
+    );
+    p.scripts.insert(
+        "look".into(),
+        r#"return {onTick(c){
+            const s=c.scene({type:"spots",actor:c.me,from:{kind:"navGrid",center:[0,0,0],halfExtent:3,spacing:1},criteria:[{kind:"distance",weight:1}]})
+            c.state.n+=s.candidates.length
+            c.state.seen=JSON.stringify(s.candidates.map(x=>x.position)).slice(0,300)
+        }}"#
+        .into(),
+    );
+    let play = |threads: usize| {
+        world::parallel::with_threads(threads, || {
+            let mut r = run(&p);
+            (0..40)
+                .map(|_| {
+                    r.advance(1).unwrap();
+                    let members = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members;
+                    let shown = members.iter().map(|(id, m)| (id, m.bindings.values().map(|b| &b.state).collect::<Vec<_>>())).collect::<Vec<_>>();
+                    (serde_json::to_string(&shown).unwrap(), r.state.digest())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let one = play(1);
+    assert!(one[39].0.contains("expansions") && !one[39].0.contains("turn"), "{}", one[39].0);
+    assert_ne!(one[5].0, one[39].0);
+    for threads in [3, 16] {
+        for (tick, (more, one)) in play(threads).iter().zip(&one).enumerate() {
+            assert_eq!(more, one, "tick {} with {threads} threads", tick + 1);
+        }
+    }
+}

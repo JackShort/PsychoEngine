@@ -12,7 +12,7 @@
  if kinds[i]>=SOLID{gas[i]=vec4f(0.);swell[i]=0.;return;}
  let at=middle(b,c);let dt=step.dt;
  var g=gas[i];var v=flow[i];var grow=0.;
- g.x*=step.more.z;
+ g=vec4f(g.x*step.more.z,g.y*step.more.w,g.zw);
  for(var k=0u;k<step.counts.x;k++){
   let t=things[k];
   if distance(at,t.at.xyz)>t.speed.w{continue;}
@@ -42,7 +42,7 @@
   let u=g.y/2000.;
   g.y=2000.*pow(1./(u*u*u)+3.*step.burn_more.z/2000.*dt,-1./3.);
  }
- g=vec4f(g.x*exp(-step.gas.z*dt),g.y*exp(-step.gas.w*dt),g.z,g.w*exp(-dt/step.burn_more.y));
+ g=vec4f(max(g.x-step.clear.x*dt,0.)*exp(-step.gas.z*dt),g.y*exp(-step.gas.w*dt),g.z,g.w*exp(-dt/step.burn_more.y));
  // A shock is a shell of gas that rushes outward. A force away from one point
  // would do nothing, as the pressure takes all of it away. So the gas swells
  // ahead of the shell and shrinks behind it, as much as such a rush needs.

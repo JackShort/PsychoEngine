@@ -143,6 +143,8 @@ pub(super) struct Sent {
 pub(super) struct Fresh {
     pub index: usize,
     pub leaves: Option<Leaves>,
+    /// Whether its boxes are those that its part holds, see `beat::Held`.
+    pub held: bool,
     pub made: Option<Sent>,
 }
 pub(super) struct Row {

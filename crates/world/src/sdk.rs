@@ -520,7 +520,8 @@ pub fn link(project:&Project,game:&str)->Result<crate::Program>{
     }
     text.push_str("throw new Error('unknown behavior')\n}\nfunction loadGame(){\n");
     text.push_script(&file,game);
-    text.push_str("\n}\nreturn {step:runFrame}\n");
+    let cached=crate::rules::Source::text(&text).contains("__engineLibrary(");
+    text.push_str(if cached{"\n}\nreturn {step:runFrame,library:useLibrary}\n"}else{"\n}\nreturn {step:runFrame}\n"});
     Ok(text)
 }
-pub(crate) use dispatch::dispatch;
+pub(crate) use dispatch::{SDK_CALL_PARALLEL_THRESHOLD, calls, dispatch};

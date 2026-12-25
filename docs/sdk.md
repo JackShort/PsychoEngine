@@ -80,6 +80,7 @@ A game without `game.play.sdk` sets the same view as `game.play.actorView`. The 
 ## Execution contract
 
 - The world entry is `step(f)`. Read `f.tick`, `dt`, `input`, `pressed`, `released`, `uiEvents`, `weather`, `state` and, when the player has stored some, [`progress`](progress.md). Analog actions use normalized values. A returned object can include `actors`, `ui`, `camera`, `views`, `weather`, `sounds`, `rumble`, `events`, `progress` and `finish`. See [controllers and rumble](multi-view.md#rumble) and [split screen](multi-view.md#split-screen). Start with [scene.psy](../examples/programs/lib/scene.psy) for authoring helpers.
+- `subtick` tells the world script and behaviors when in the tick an action began, from 0 to 1, as in `c.subtick?.fire`. It is only there in a tick where the platform measured one. Pass it on as `filter.subtick` of a scene query to test against bodies where they stood at that moment.
 - Entity callbacks include `onSpawn`, `onStart`, `onEnable`, `onDisable`, `onDestroy`, `onTick`, `onBatch`, `onMessage`, `onTimer`, `onContact`, `onTrigger`, `onMarker`, `onDecide` and `onDecideBatch`. Decision cadence can differ from ordinary updates. Contacts come from committed physics. Each context exposes private `state`, `params`, `me` and the tick's inputs.
 - The context `c` is a new object in every call. What a script writes to it is gone afterwards, so keep things in `c.state`. The functions on it are the engine's own and are kept between calls. They can be taken off it, as in `const {change} = c`, or replaced on it for the rest of the call. A property set on one of them, as in `c.change.count = 1`, ends the call with a `TypeError`.
 - Read a component with `c.read(handle, name)` or `c.readMany(handles, name)`. Use `c.query({near:[0,0,0], radius:5, columns:["Transform"], limit:12})` for distance-ordered rows with deterministic ID tie breaks. Query results describe a frozen world. Apply changes through `write`, `add`, `remove`, `change` and `enable`. The host checks declared access, schema and target generation. Give a `radius`, `min` or `max` where many behaviors search: such a query looks only at the actors nearby.
@@ -137,6 +138,18 @@ Declare `spark` as a pool, give its prefab a `Heat` component and a `burn` bindi
 Within the spawning tick only the creating context may address the new generation. It may submit authorized writes, send a message, or retire that generation. Reads still describe the last commit. In that view `valid(child)` is false and `read(child,"Heat")` is null. After commit the ordinary controls and component grants apply, including for the creator.
 
 An entity created and retired in the same tick never enters a committed view. It consumes its generation and reservation, receives no lifecycle callbacks, and leaves no pending deliveries. Duplicate retirement aborts the whole tick. See the [serial and batch checks](../crates/world/src/sdk/lifecycle_tests.rs).
+
+### Calls on several threads
+
+All behavior calls of a tick read the state from before it, so outside the browser the engine makes them on several threads. A game does not notice: its state and its errors are the same on any number of threads and in the browser. The world script is one call and runs before them.
+
+Three things need the order of the calls. The engine makes such a call again in its turn, so write them as you like, but they gain little from more threads:
+
+- `c.spawn`, if an earlier call took the free slot.
+- `route` and `routeCheck` in `c.scene`. Use `navigate` for actors that follow a route.
+- `spots` and navigation reports, after a route search in the same tick.
+
+A batch is one call with up to 128 owners. Batches save the most work, single calls spread better. With a few hundred owners or more and many threads, measure both.
 
 ## Query a committed view
 

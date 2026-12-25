@@ -165,6 +165,8 @@ struct Playing {
     origin: Vec3,
     moved: u64,
     hush: Hush,
+    /// It can be heard again, but louder ones came back first.
+    late: bool,
     /// Greatest amplitude of the source until its next look, and how long it rings.
     peak: (f32, u32),
     /// Where the clock and the controls of a resting voice stand.
@@ -248,16 +250,17 @@ impl Playing {
     /// those of the last sample. `level` is the gain of the bus
     /// and `floor` the amplitude that somebody could hear. `anew` says that
     /// the graph has to be asked again. Apart from the loop over all samples,
-    /// which a browser runs slower the longer it is.
+    /// which a browser runs slower the longer it is. A voice that could be
+    /// heard again only says so, with how loud it is. `rise` brings it back.
     #[inline(never)]
-    fn look(&mut self, at: u64, [before, values, targets]: [&[f32]; 3], level: f32, floor: f32, anew: bool) -> Result<()> {
+    fn look(&mut self, at: u64, [values, targets]: [&[f32]; 2], level: f32, floor: f32, anew: bool) -> Option<(f32, Rest)> {
         let was = self.hush.rest;
         let index = self.index(at);
         match (&self.shot, &mut self.dsp) {
             _ if !anew => (),
             (Some(shot), _) => self.peak.0 = shot.clip.after(shot.travelled),
             (None, Some(dsp)) => self.peak = dsp.estimate(&self.start.plan, index, values, targets),
-            _ => return Ok(()),
+            _ => return None,
         }
         let ((peak, ring), steady) = (self.peak, self.shot.is_some() || self.start.plan.steady);
         let release = if self.release.is_some() { self.gate(self.age(at), at).unwrap_or(0.) } else { 1. };
@@ -270,15 +273,32 @@ impl Playing {
             None => Loudness { heard: level, sent: 0. },
         };
         let rest = self.hush.look(at - self.since, loudness, floor, ring, steady);
-        if rest == was {
-            return Ok(());
+        if rest < was {
+            self.hush.rest = was;
+            return Some((loudness.heard.max(loudness.sent), rest));
         }
-        if was == Rest::Awake {
+        self.late = false;
+        if was == Rest::Awake && rest != was {
             self.stands = at;
             self.recent.clear();
         }
+        None
+    }
+    /// Samples to render again before this voice can go on at `at`.
+    fn behind(&self, at: u64) -> u32 {
+        if self.shot.is_some() || self.hush.rest != Rest::Asleep {
+            return EARS;
+        }
+        // `ring` is the time to fall by 80 dB. When a voice comes back 60 are enough.
+        (self.peak.1.min(CATCH_UP) / 4 * 3 + EARS).min(self.age(at)).min(self.index(at))
+    }
+    /// Come back to `rest` from a deeper one, with filters that already ring.
+    /// `before` are the parameters of the last sample.
+    fn rise(&mut self, at: u64, rest: Rest, before: &[f32]) -> Result<()> {
+        let (was, n) = (self.hush.rest, self.behind(at));
+        self.hush.rest = rest;
         if was == Rest::Asleep {
-            self.rouse(at, before, ring)?
+            self.rouse(at, before, n)?
         }
         if rest == Rest::Awake {
             let first = self.recent.len().saturating_sub(EARS as usize);
@@ -292,12 +312,20 @@ impl Playing {
                     here.apply(*x, &mut self.filter);
                 })
             }
+            // Its sound goes on somewhere in the middle.
+            if std::mem::take(&mut self.late) {
+                if let Some(r) = &mut self.spatial {
+                    r.fade_in()
+                } else {
+                    (self.from, self.turn) = (Location { gain: 0., ..self.position(at) }, at)
+                }
+            }
         }
         Ok(())
     }
     /// Render again what the filters of the graph and the ears still know at
-    /// `at`. The ears take it from `recent`.
-    fn rouse(&mut self, at: u64, params: &[f32], ring: u32) -> Result<()> {
+    /// `at`, `n` samples of it. The ears take it from `recent`.
+    fn rouse(&mut self, at: u64, params: &[f32], n: u32) -> Result<()> {
         let age = self.age(at);
         let ratio = self.spatial.as_ref().map_or(1., |r| r.rate_ahead(0));
         self.recent.clear();
@@ -310,8 +338,6 @@ impl Playing {
             return Ok(());
         }
         let index = self.index(at);
-        // `ring` is the time to fall by 80 dB. When a voice comes back 60 are enough.
-        let n = (ring.min(CATCH_UP) / 4 * 3 + EARS).min(age).min(index);
         let Some(mut dsp) = self.dsp.take() else { return Ok(()) };
         let mut recent = std::mem::take(&mut self.recent);
         let done = dsp.rouse(&self.start.plan, [index, n, age], params, self.start.binding.pitch * ratio, |k, x| {
@@ -321,6 +347,45 @@ impl Playing {
         });
         (self.dsp, self.recent) = (Some(dsp), recent);
         done
+    }
+    /// One sample of a voice that does not rest, in the frame of the listener's
+    /// own room or in `placed`. False when it has nothing to play.
+    #[inline(always)]
+    fn sound(
+        &mut self,
+        at: u64,
+        gate: f32,
+        values: &[f32],
+        rooms: Option<&mut Rooms>,
+        frame: &mut [Vec2; 5],
+        placed: &mut [Vec2; 5],
+    ) -> Result<bool> {
+        let position = self.index(at);
+        let b = &self.start.binding;
+        if let (Some(shot), Some(r)) = (&mut self.shot, &mut self.spatial) {
+            // As the offline mixer reads it: the source position advances
+            // by the pitch and the Doppler ratio of each sample.
+            let ratio = r.rate();
+            let dry = shot.read(shot.travelled, ratio);
+            shot.travelled += shot.step(ratio);
+            placed[b.bus as usize] += r.frame(dry * (b.gain * gate), b.bus, rooms);
+            return Ok(true);
+        }
+        let Some(dsp) = &mut self.dsp else { return Ok(false) };
+        if let Some(r) = &mut self.spatial {
+            let pitch = b.pitch * r.rate();
+            let dry = dsp.frame(&self.start.plan, position, values, pitch, gate)?;
+            placed[b.bus as usize] += r.frame(dry * b.gain, b.bus, rooms);
+            return Ok(true);
+        }
+        let output = dsp.frame(&self.start.plan, position, values, b.pitch, gate)?;
+        let output = if self.start.at.is_some() {
+            self.position(at).apply(output, &mut self.filter)
+        } else {
+            output
+        };
+        frame[self.start.binding.bus as usize] += output * self.start.binding.gain;
+        Ok(true)
     }
     /// One sample of a resting voice.
     #[inline(never)]
@@ -378,6 +443,12 @@ pub struct Stream {
     stirred: bool,
     /// Voices that nobody hears rest. A test compares with a mix without that.
     pub(super) rests: bool,
+    /// Voices of this sample that could be heard again: how loud, which one
+    /// and how far it comes back.
+    back: Vec<(f32, usize, Rest)>,
+    /// How much may still be rendered again for them until `refill`.
+    spare: u32,
+    refill: u64,
     limit: usize,
     pending: VecDeque<(u64, Command)>,
     voices: Vec<Playing>,
@@ -434,6 +505,9 @@ impl Stream {
             values,
             stirred: false,
             rests: true,
+            back: vec![],
+            spare: 0,
+            refill: 0,
             limit: bank.routing.voices,
             pending: VecDeque::new(),
             voices: Vec::with_capacity(bank.routing.voices),
@@ -801,6 +875,7 @@ impl Stream {
             from: to,
             to,
             hush: Hush::default(),
+            late: false,
             peak: (0., 0),
             stands: self.cursor,
             recent: vec![],
@@ -1027,44 +1102,25 @@ impl Stream {
             if look && self.rests {
                 let level = self.gains.at(voice.start.binding.bus) * self.gains.master;
                 let floor = quiet::floor(self.limit);
-                voice.look(at, [&self.before, &self.values, &self.targets], level, floor, due || stirred)?
+                if let Some((level, rest)) = voice.look(at, [&self.values, &self.targets], level, floor, due || stirred) {
+                    self.back.push((level, i, rest));
+                    i += 1;
+                    continue;
+                }
             }
             if (look || resting) && voice.hush.rest != Rest::Awake {
                 voice.idle(at, &self.values, gate, rooms.as_deref_mut())?;
                 i += 1;
                 continue;
             }
-            let b = &voice.start.binding;
-            if let (Some(shot), Some(r)) = (&mut voice.shot, &mut voice.spatial) {
-                // As the offline mixer reads it: the source position advances
-                // by the pitch and the Doppler ratio of each sample.
-                let ratio = r.rate();
-                let dry = shot.read(shot.travelled, ratio);
-                shot.travelled += shot.step(ratio);
-                placed[b.bus as usize] += r.frame(dry * (b.gain * gate), b.bus, rooms.as_deref_mut());
-                i += 1;
-                continue;
-            }
-            let position = age.saturating_add(voice.start.elapsed).min(u32::MAX - 1);
-            let Some(dsp) = &mut voice.dsp else {
-                self.voices.remove(i);
-                continue;
-            };
-            if let Some(r) = &mut voice.spatial {
-                let pitch = b.pitch * r.rate();
-                let dry = dsp.frame(&voice.start.plan, position, &self.values, pitch, gate)?;
-                placed[b.bus as usize] += r.frame(dry * b.gain, b.bus, rooms.as_deref_mut());
-                i += 1;
-                continue;
-            }
-            let output = dsp.frame(&voice.start.plan, position, &self.values, b.pitch, gate)?;
-            let output = if voice.start.at.is_some() {
-                voice.position(at).apply(output, &mut voice.filter)
+            if voice.sound(at, gate, &self.values, rooms.as_deref_mut(), &mut frame, placed)? {
+                i += 1
             } else {
-                output
-            };
-            frame[b.bus as usize] += output * b.gain;
-            i += 1;
+                self.voices.remove(i);
+            }
+        }
+        if !self.back.is_empty() {
+            self.bring_back(edge, rooms, &mut frame, placed)?
         }
         // These counters describe the stream itself, through graph routing
         // gains, before any listener or final device processing.
@@ -1077,6 +1133,45 @@ impl Stream {
         self.clipped += u64::from(stereo.x.abs() > 1.) + u64::from(stereo.y.abs() > 1.);
         self.cursor += 1;
         Ok(frame)
+    }
+
+    /// This sample of the voices in `back`, which could be heard again. The
+    /// loudest come back at once. The others wait for a block with room for
+    /// what they have to render again, and fade in. Clips, whose offline mix
+    /// knows no waiting, and sounds without a place never wait.
+    #[inline(never)]
+    fn bring_back(
+        &mut self,
+        edge: bool,
+        mut rooms: Option<&mut Rooms>,
+        frame: &mut [Vec2; 5],
+        placed: &mut [Vec2; 5],
+    ) -> Result<()> {
+        let at = self.cursor;
+        if at >= self.refill {
+            (self.spare, self.refill) = (quiet::share(self.limit), at + u64::from(BLOCK))
+        }
+        let mut back = std::mem::take(&mut self.back);
+        back.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, i, rest) in back.drain(..) {
+            let voice = &mut self.voices[i];
+            let gate = voice.gate(voice.age(at), at).unwrap_or(0.);
+            let n = voice.behind(at);
+            // A fade needs the ramps of a whole block.
+            if voice.shot.is_none() && voice.start.at.is_some() && (n > self.spare || voice.late && !edge) {
+                voice.late = true;
+            } else {
+                self.spare = self.spare.saturating_sub(n);
+                voice.rise(at, rest, &self.before)?
+            }
+            if voice.hush.rest == Rest::Awake {
+                voice.sound(at, gate, &self.values, rooms.as_deref_mut(), frame, placed)?;
+            } else {
+                voice.idle(at, &self.values, gate, rooms.as_deref_mut())?
+            }
+        }
+        self.back = back;
+        Ok(())
     }
 
     /// Stereo lanes in each frame of `render(_, true)`: five buses, and with
@@ -1416,12 +1511,16 @@ mod tests {
                 json!({"sample":0,"listener":{"eye":[0,1.5,3],"target":[0,1.5,0],"cut":true}}), json!({"sample":0,"cue":"fire","instance":"f","at":[2,1.5,0]}),
                 json!({"sample":48000,"move":"f","at":[9000,1.5,0]})], 4.),
             ("around the threshold", swinging, 4.),
+            ("jump to a crowd", (0..63).map(|i| json!({"sample":0,"cue":cues[i % 3],"instance":format!("v{i}"),"at":at(0., -4. - 3. * i as f32)}))
+                .chain([ear(0, 5000., 0., true), ear(48123, 0., 0., true)]).collect(), 2.),
             ("a valve opens", vec![json!({"sample":0,"cue":"leak"}), json!({"sample":0,"cue":"leak","instance":"b","at":at(3., 0.)}), json!({"sample":50001,"parameter":"open","value":1}),
                 json!({"sample":70000,"parameter":"open","value":0}), json!({"sample":90001,"parameter":"open","value":0.7})], 3.),
         ];
         for (name, rows, seconds) in cases {
             let ([quiet, full], rested) = both(&bank, json!(rows), seconds);
-            let diff = quiet.iter().zip(&full).map(|(a, b)| a - b).collect::<Vec<_>>();
+            // What waited in a crowd is the same once it is back.
+            let from = if name == "jump to a crowd" { 2 * 52000 } else { 0 };
+            let diff = quiet.iter().zip(&full).skip(from).map(|(a, b)| a - b).collect::<Vec<_>>();
             let ([peak, rms], [most, mean]) = (loud(&full), loud(&diff));
             let mut split = Stream::new(&bank);
             split.schedule(&events(json!(rows))).unwrap();
@@ -1439,6 +1538,29 @@ mod tests {
             assert!(rested > 0 && most < peaks && mean < power, "{name}: {rested} at rest, {most} apart at most and {mean} on average");
             println!("{name:<25} mix peak {:6.1} rms {:6.1} dBFS, difference peak {:6.1} rms {:6.1}, voices at rest per look {:.1}", db(peak), db(rms), db(most), db(mean), rested as f32 / (seconds * HZ / 1024.));
         }
+        // Of a crowd the nearest are heard at once, the others within a few blocks.
+        let crowd = |far: usize| {
+            let mut rows = vec![ear(0, 5000., 0., true), ear(48000, 0., 0., true)];
+            rows.extend((0..far).map(|i| json!({"sample":0,"cue":cues[i % 3],"instance":format!("v{i}"),"at":at(0., -4. - 3. * ((i * 37) % 64) as f32)})));
+            rows.sort_by_key(|e| e["sample"].as_u64());
+            let mut s = Stream::new(&bank);
+            s.schedule(&events(json!(rows))).unwrap();
+            s.render(4096, false).unwrap();
+            let mut left = vec![];
+            while s.cursor < 60000 {
+                s.render(1, false).unwrap();
+                if s.cursor % 256 == 1 && s.cursor > 48000 {
+                    left.push(s.voices.iter().filter(|v| v.hush.rest != Rest::Awake).map(|v| v.start.instance.clone()).collect::<Vec<_>>())
+                }
+            }
+            left
+        };
+        assert!(crowd(8)[0].is_empty(), "a few voices never wait");
+        let left = crowd(63);
+        println!("of 63 voices still rest, block by block: {:?}", left.iter().map(Vec::len).take(9).collect::<Vec<_>>());
+        assert!(!left[0].is_empty() && left[8].is_empty(), "{left:?}");
+        // The nearest and the farthest.
+        assert!(!left[0].contains(&"v0".into()) && left[0].contains(&"v19".into()), "{left:?}");
     }
 
     /// `cargo test --release -p world --features compiler --lib -- --ignored --nocapture what_rest_saves`

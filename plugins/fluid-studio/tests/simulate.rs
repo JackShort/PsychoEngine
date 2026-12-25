@@ -161,7 +161,18 @@ fn smoke_that_only_drifts_stays_all_there() {
     let Some((gpu, _turn)) = card() else { return };
     let source = "fluid({ cell: 0.04, seconds: 3 })\nburst(\"puff\", sphere(0.3).at(0, 0.5, 0), { smoke: 1, heat: 120 })\nturbulence({ strength: 3, scale: 0.4 })\ngas({ cool: 0.3 })";
     let mut all = vec![];
-    let t = play(gpu, source, |s, _| all.push(s.volume().unwrap().smoke())).solver.tally;
+    let mut warm = vec![];
+    let t = play(gpu, &source.replace("cool: 0.3", "cool: 0"), |s, _| {
+        let v = s.volume().unwrap();
+        all.push(v.smoke());
+        warm.push(v.gas.iter().map(|g| f64::from(g[1].to_f32())).sum::<f64>());
+    })
+    .solver
+    .tally;
+    let heat = warm[warm.len() - 1] / warm[4] - 1.;
+    println!("heat {:+.3} %", heat * 100.);
+    // Without the correction half as much again came from nothing.
+    assert!(heat.abs() < 0.01, "{heat}");
     // From the frame after the source stops.
     let (first, last) = (all[4], all[all.len() - 1]);
     println!("{first:.5} to {last:.5} m3, {:+.3} %. Dropped {:.6}, largest correction of a step {:.3} %", (last / first - 1.) * 100., t.dropped, t.corrected * 100.);
@@ -248,6 +259,63 @@ fn a_loop_ends_where_it_began() {
     assert!(all[last].differs(&all[0]) < typical * 0.1);
     // No frame on the way jumps.
     assert!(step.iter().all(|s| *s < typical * 2.));
+}
+
+/// Noise from cell to cell once rubbed the edge of smoke off within seconds,
+/// and a strong swirl fed it. What is left of the thickness per litre of smoke
+/// tells how much of it has become haze.
+#[test]
+fn smoke_of_a_blast_stays_solid_when_the_turbulence_has_settled() {
+    let Some((gpu, _turn)) = card() else { return };
+    let haze = |more: &str| {
+        let source = format!(
+            "fluid({{ cell: 0.09, seconds: 3 }})\nground()\nburst(\"blast\", sphere(0.6).at(0, 0.6, 0), {{ fuel: 3, heat: 1600, smoke: 0.5, spread: 8, rough: 1 }})\nburning({{ rate: 5, soot: 1.5, expand: 3 }})\n{more}"
+        );
+        let mut out = 0.;
+        play(gpu, &source, |s, f| {
+            if f == 72 {
+                let v = s.volume().unwrap();
+                let (mut thin, mut all) = (0., 0.);
+                for g in &v.gas {
+                    let g = f64::from(g[0].to_f32());
+                    all += f64::from(u8::from(g > 0.002));
+                    thin += f64::from(u8::from(g > 0.002 && g < 0.04));
+                }
+                out = thin / all;
+            }
+        });
+        out
+    };
+    let stirred = haze("gas({ swirl: 6 })\nturbulence({ strength: 12, scale: 0.8 })\nbreakup({ strength: 14, scale: 0.36 })");
+    let settled = haze("gas({ swirl: 1.5, clear: 0.02 })\nturbulence({ strength: 12, scale: 0.8, settle: 0.4 })\nbreakup({ strength: 14, scale: 0.36, settle: 0.4 })");
+    println!("haze after 3 s: {:.0} % of the cells with smoke stirred for ever, {:.0} % settled", stirred * 100., settled * 100.);
+    assert!(settled < stirred * 0.85);
+}
+
+/// Combs of two cells must not stand in the speed.
+#[test]
+fn no_comb_stands_in_the_flow() {
+    let Some((gpu, _turn)) = card() else { return };
+    let mut comb = 0f64;
+    play(gpu, &PLUME.replace("seconds: 1.5", "seconds: 3").replace("turb", "gas({ swirl: 4 })\nturb"), |s, f| {
+        if f == 72 {
+            let v = s.volume().unwrap();
+            let (mut fast, mut slow) = (0., 0.);
+            for brick in v.motion.as_chunks::<512>().0 {
+                // Upward speed along x, inside a brick.
+                for row in brick.as_chunks::<8>().0 {
+                    let u: Vec<f64> = row.iter().map(|c| f64::from(c[1].to_f32())).collect();
+                    for w in u.windows(5) {
+                        fast += (6. * w[2] - 4. * (w[1] + w[3]) + w[0] + w[4]).powi(2) / 256.;
+                        slow += (w[2] - w.iter().sum::<f64>() / 5.).powi(2);
+                    }
+                }
+            }
+            comb = fast / slow;
+        }
+    });
+    println!("waves of two cells: {:.1} % of what changes over five", comb * 100.);
+    assert!(comb < 0.08, "{comb}");
 }
 
 /// A film is drawn while a second simulation passes, as its volumes would fill

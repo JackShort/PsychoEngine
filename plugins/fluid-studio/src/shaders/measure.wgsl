@@ -6,6 +6,7 @@ struct Measure{
  flow:vec4f,     // highest speed along an axis, sum of squares of what still swells,
                  // rows of the brick that can be seen, 8 bits for x, y and z each,
                  // sum of squares of what swelled before the pressure
+ warm:vec4f,     // heat after drifting and before, cold counting as much as warmth
 }
 @group(0) @binding(4) var<storage,read> kinds:array<u32>;
 @group(0) @binding(5) var<storage,read> gas:array<vec4f>;
@@ -27,13 +28,13 @@ var<workgroup> rows:array<Measure,256>;
  var seen=0.;
  if g.x>bitcast<f32>(step.counts.w)||g.w>.03{seen=f32((1u<<u32(c.x))|(256u<<u32(c.y))|(65536u<<u32(c.z)));}
  let fast=max(abs(v.x),max(abs(v.y),abs(v.z)));
- rows[n]=Measure(vec4f(g.x,abs(g.y),g.z,g.w),vec4f(g.x,earlier[i].x*exp(swell[i]*step.dt),g.z,select(0.,1.,live)),vec4f(fast,left*left,seen,want[i]*want[i]));
+ rows[n]=Measure(vec4f(g.x,abs(g.y),g.z,g.w),vec4f(g.x,earlier[i].x*exp(swell[i]*step.dt),g.z,select(0.,1.,live)),vec4f(fast,left*left,seen,want[i]*want[i]),vec4f(abs(g.y),abs(earlier[i].y)*exp(swell[i]*step.dt),0.,0.));
  workgroupBarrier();
  // Halves in turn: 256 rows become 4 in each of the first invocations.
  for(var size=128u;size>0u;size/=2u){
   if n<size{
    let o=rows[n+size];let m=rows[n];
-   rows[n]=Measure(max(m.most,o.most),m.sums+o.sums,vec4f(max(m.flow.x,o.flow.x),m.flow.y+o.flow.y,f32(u32(m.flow.z)|u32(o.flow.z)),m.flow.w+o.flow.w));
+   rows[n]=Measure(max(m.most,o.most),m.sums+o.sums,vec4f(max(m.flow.x,o.flow.x),m.flow.y+o.flow.y,f32(u32(m.flow.z)|u32(o.flow.z)),m.flow.w+o.flow.w),m.warm+o.warm);
   }
   workgroupBarrier();
  }

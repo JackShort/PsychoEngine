@@ -70,6 +70,13 @@ impl Path {
             self.step[i] = (target.0[i] - self.now[i]) * scale;
         }
     }
+    /// Begin in silence and be at the level of the last `aim` when its ramp ends.
+    pub fn fade_in(&mut self) {
+        if self.left > 0 {
+            self.now[GAIN] = 0.;
+            self.step[GAIN] = self.to[GAIN] / self.left as f32
+        }
+    }
     /// Greatest gain until the next `aim`.
     pub fn loudest(&self) -> f32 {
         self.now[GAIN].max(self.to[GAIN])

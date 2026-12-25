@@ -831,6 +831,62 @@ fn fibre(axis:vec3f,v:vec3f,l:vec3f,pigment:vec3f,f0:f32,rough:f32,thin:f32)->Fi
 // reflected paths fade across the terminator as a surface's cosine would,
 // which also keeps the edge of a shadow map out of the highlight.
 fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
+// The sun that hair at `p` still gets, for each colour. The shadow map says
+// how far behind the first surface the hair lies, and the light fades over
+// that distance. Pale hair passes light on that dark hair swallows. The last
+// number is the share of this in the light. The ordinary shadow holds the rest,
+// where the texels are too wide to measure a lock.
+const HAIR_STOP:f32=150.; // black hair lets 1/e of the light through 1/150 of a metre
+const HAIR_SPREAD:f32=.02; // metres to each side that a point's light comes from
+fn hair_sun(p:vec3f,n:vec3f,dye:vec3f,px:vec2f)->vec4f{
+    // The finest cascade that holds the point, like umbra().
+    var i=SUN_DETAIL;var edge=1.;var next=f.cascade_pitch[0];
+    if f.cascade.w>0u{edge=sun_edge(i,p);}
+    if edge>=.985{
+        for(var k=0u;k<min(f.cascade.x,2u);k++){
+            i=k;edge=sun_edge(k,p);next=f.cascade_pitch[k+1u];
+            if edge<.985{break;}
+        }
+    }
+    if edge>=.985{return vec4f(0.);}
+    let pitch=sun_pitch(i);
+    // The next cascade takes over with the same share.
+    let known=1.-smoothstep(vec2f(.012),vec2f(.03),vec2f(pitch,next));
+    let share=mix(known.x,known.y,smoothstep(.88,.985,edge));
+    if share<=0.{return vec4f(0.);}
+    let q=p+(n*(.68-.44*sat(dot(n,f.sun.xyz)))+f.sun.xyz*.34)*pitch;
+    let clip=sun_clip(i);
+    let c=clip*vec4f(q,1.);
+    let uv=c.xy/max(c.w,.000001)*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||c.z<0.||c.z>1.{return vec4f(0.);}
+    let span=sun_span(i);
+    // Light spreads between the fibres, so what arrives is a mean over a disk. In a small one
+    // the rim of each layer of cards would draw an edge of its own.
+    let count=select(4u,8u,f.settings.x==0u);
+    let reach=max(HAIR_SPREAD,1.5*pitch)/(pitch*sun_side(i));
+    // The slope of the surface and the turn of the pattern, as in sun_soft.
+    let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
+    let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
+    let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
+    let cx=cross(ay,n);let cy=cross(n,ax);let det=dot(ax,cx);
+    var slope=vec2f(0.);
+    if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+    let stop=HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));
+    var through=vec3f(0.);
+    var turn=vec2f(cos(spin),sin(spin));
+    let per=1./f32(count);
+    for(var k=0u;k<count;k++){
+        let o=turn*(disk_reach(k,per)*reach);
+        turn=golden_turn(turn);
+        let rise=clamp(dot(slope,o)*span,-2.*HAIR_SPREAD,2.*HAIR_SPREAD);
+        let behind=(c.z-sun_depth(i,uv+o))*span+rise;
+        // The depth in a texel is only as good as the texel is wide.
+        through+=exp(-stop*max(0.,behind-pitch));
+    }
+    return vec4f(through*per,share);
+}
 // Root to tip direction on the surface. A stored direction comes first. The
 // rest take the world direction of increasing V: dividing by the UV Jacobian
 // keeps root to tip on mirrored islands and back faces, where the bare cross
@@ -2089,7 +2145,12 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        }
        let lit_behind=crossing.x>.002;
        var shades=vec2f(1.);
-       if allow_light{
+       var fade=vec4f(0.);
+       if hair&&allow_light{
+           fade=hair_sun(p,shadow_n,base,s.pos_xy);
+           shades.x=dot(fade.xyz,vec3f(1./3.));
+       }
+       if allow_light&&fade.w<1.{
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
@@ -2234,7 +2295,11 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            // Every light gets its own highlights, shadow and falloff. The share
            // of the layer weight replaces the surface response with the fibre.
            let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
-           let sunlit=sun*shade;
+           let through=mix(vec3f(shades.x),fade.xyz,fade.w)*s.shadow_factor;
+           let sunlit=sun*through;
+           // The surface below the fibres stands in the same light.
+           direct+=diffuse*sun*(through-shade)*lambert*.31831;
+           spec+=sunlit_gloss*sun*(through-shade)*spec_scale;
            let body_lit=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
            // The ring of mirror directions is wide, so the environment lobe that
            // the surface path already gathered stands in for it.

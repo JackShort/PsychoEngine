@@ -17,7 +17,7 @@ struct Span {
     children_ms: f64,
     id: usize,
 }
-struct Scope {
+pub(super) struct Scope {
     now: fn() -> f64,
     stack: Vec<Span>,
     owners: Set<String>,
@@ -27,6 +27,12 @@ struct Scope {
     marks: usize,
     lost: usize,
     overhead: f64,
+}
+/// What `Metrics::watch` saw of a call.
+pub(super) struct Seen {
+    row: Value,
+    scope: Scope,
+    name: String,
 }
 struct Guard;
 impl Drop for Guard {
@@ -157,16 +163,8 @@ impl Metrics {
         }
         self.samples.push_back(row)
     }
-    pub fn measure<T>(
-        &mut self,
-        module: &str,
-        frame: &Value,
-        clock: Option<fn() -> f64>,
-        invoke: impl FnOnce() -> T,
-    ) -> T {
-        let Some(now) = clock.filter(|_| self.enabled) else {
-            return invoke();
-        };
+    /// Watch a call on any thread. `add` takes what was seen.
+    pub(super) fn watch<T>(module: &str, frame: &Value, now: fn() -> f64, invoke: impl FnOnce() -> T) -> (T, Seen) {
         let rows = frame["rows"].as_array().map_or(&[][..], Vec::as_slice);
         let mut owners: Set<String> = rows
             .iter()
@@ -200,18 +198,25 @@ impl Metrics {
         let output = invoke();
         let end = now();
         let s = ACTIVE.with(|state| state.take().unwrap());
+        let name = if module.is_empty() { "world" } else { module };
+        let duration = (end - start).max(0.);
+        let row = json!({"kind":"module","name":name,"module":name,"tick":frame["tick"],"phase":frame["mode"],
+            "rows":rows.len(),"at":start,"value":duration,"unit":"ms","call":0,"id":0,"parent":null,
+            "owner":owner,"shared":shared,"selfMs":(duration-s.children_ms).max(0.),
+            "hostCallbackMs":s.overhead,"callbacks":s.marks});
+        (output, Seen { row, scope: s, name: name.to_owned() })
+    }
+    pub(super) fn add(&mut self, seen: Seen) {
+        let Seen { mut row, scope: s, name } = seen;
         self.dropped += (s.lost + s.stack.len()) as u64;
         self.host_ms += s.overhead;
         self.callbacks += s.marks as u64;
-        let name = if module.is_empty() { "world" } else { module };
         self.calls += 1;
-        let duration = (end - start).max(0.);
-        self.push(json!({"kind":"module","name":name,"module":name,"tick":frame["tick"],"phase":frame["mode"],
-            "rows":rows.len(),"at":start,"value":duration,"unit":"ms","call":self.calls,"id":0,"parent":null,
-            "owner":owner,"shared":shared,"selfMs":(duration-s.children_ms).max(0.),
-            "hostCallbackMs":s.overhead,"callbacks":s.marks}));
+        row["call"] = json!(self.calls);
+        let tick = row["tick"].clone();
+        self.push(row);
         for mut row in s.samples {
-            let key = (name.to_owned(), row["name"].as_str().unwrap().to_owned());
+            let key = (name.clone(), row["name"].as_str().unwrap().to_owned());
             let desc = (
                 row["kind"].as_str().unwrap().to_owned(),
                 row["unit"].as_str().unwrap().to_owned(),
@@ -228,10 +233,9 @@ impl Metrics {
             row["module"] = json!(name);
             row["call"] = json!(self.calls);
             row["shared"] = json!(row["owner"] == "batch");
-            row["tick"] = frame["tick"].clone();
+            row["tick"] = tick.clone();
             self.push(row)
         }
-        output
     }
     pub(super) fn costs(&mut self, costs: Value) {
         if let Some(row) = self
