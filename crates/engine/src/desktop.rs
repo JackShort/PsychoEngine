@@ -185,6 +185,11 @@ const TRACER: &[u8] = b"fn path_trace(";
 /// Begins a line in the code or the shaders of every tool that is for
 /// authoring only, with the tool's name after it: `// pe-authoring-only: NAME`.
 const MARK: &[u8] = b"pe-authoring-only: ";
+/// Whether a compiled player, for the web or the desktop, runs the scripts that this engine compiles.
+/// One without any mark is older than the marks.
+pub fn runs_scripts(player: &[u8]) -> bool {
+    after(player, world::SCRIPT_MARK.as_bytes()).next().is_some()
+}
 /// What a compiled player holds that is for authoring.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Authoring {
@@ -353,6 +358,11 @@ fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Play
     ensure!(field("sha256") == pack::sha(&bytes), "{shown} differs from its build receipt. {}", again());
     let notices = fs::read(path.with_file_name(pack::NATIVE_NOTICES)).with_context(|| format!("missing {} beside {shown}. {}", pack::NATIVE_NOTICES, again()))?;
     ensure!(field("noticesSha256") == pack::sha(&notices), "{} beside {shown} belongs to another build. {}", pack::NATIVE_NOTICES, again());
+    ensure!(
+        runs_scripts(&bytes),
+        "{shown} and this engine were built from different versions, so the player can't run the scripts of a game and the game would not start. Build both from the same source. For the engine run ./scripts/build.sh. For the player: {}",
+        again()
+    );
     let mut warnings = vec![];
     if source_digest(root)?.is_some_and(|now| now != field("sourceSha256")) {
         warnings.push(format!("the {target} player was built before the player's source last changed. {}", again()));

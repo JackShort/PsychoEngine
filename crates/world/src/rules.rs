@@ -212,8 +212,14 @@ fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sd
 
 /// What opening a module gives that another version of the script engine compiled.
 pub const OTHER_ENGINE:&str="the scripts of this game were compiled by another version of the engine. Build the game again with this one";
+/// Which modules this program runs: the id in their header, as text. Every player holds it, so that
+/// the engine finds it in the file of one without starting it. A new version of the script engine
+/// may need a new one. The test `a_player_names_the_modules_it_runs` says which.
+pub const SCRIPT_MARK:&str="pe-script-modules:e10c610b0bf43609";
 /// Whether another version of the script engine compiled this module. No other can run it.
 pub fn from_other_engine(code:&[u8])->bool{
+    // Nothing else in a player would keep the mark in it.
+    std::hint::black_box(SCRIPT_MARK);
     // The version is checked before the rest, so the header is enough.
     CompiledModule::from_bytes(code.get(..24).unwrap_or(code)).is_err_and(|e|["different build","format version"].iter().any(|s|e.message().contains(s)))
 }
@@ -566,6 +572,11 @@ mod tests{
   assert!(cook_rules("return Date.now()").is_err());
   let hung=cook_rules("return { step() { while (true) {} } }").unwrap();
   assert!(Rules::new(&hung).unwrap().frame(&serde_json::json!({})).is_err());
+ }
+ #[test] fn a_player_names_the_modules_it_runs(){
+  let code=cook_rules("return { step(f) { return {}; } }").unwrap();
+  let mark=format!("pe-script-modules:{:016x}",u64::from_le_bytes(code[8..16].try_into().unwrap()));
+  assert_eq!(SCRIPT_MARK,mark,"the script engine is another version. Set SCRIPT_MARK in crates/world/src/rules.rs to {mark}");
  }
  #[test] fn json_byte_len_matches_compact_serialization(){
   let samples=[

@@ -297,6 +297,11 @@ fn emit_by(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions,wri
 pub fn export(p:&Project,dest:&Path)->Result<Value>{
    export_for(p,&std::env::current_dir()?,dest)
 }
+/// Refuse a web player that can't run the scripts that this engine compiles.
+fn runs(player:&[u8])->Result<()>{
+   ensure!(crate::desktop::runs_scripts(player),"the web player in target/client and this engine were built from different versions, so the player can't run the scripts of a game and the game would not start. Build both with ./scripts/build.sh");
+   Ok(())
+}
 pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    let home=root();let web=home.join("web");let client=home.join("target/client");
    ensure!(client.join("player_bg.wasm").is_file(),"missing WebAssembly player, run scripts/wasm.sh web");
@@ -305,6 +310,7 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    for file in ["player.js","player_bg.wasm"]{
       files.insert(file.to_string(),fs::read(client.join(file))?);
    }
+   runs(&files["player_bg.wasm"])?;
    for entry in fs::read_dir(&web)?{
       let e=entry?;let name=e.file_name().to_string_lossy().to_string();
       if name=="network.mjs"||name=="network-render.mjs"{continue}
@@ -1012,6 +1018,16 @@ pub fn serve(dir:&Path,port:u16)->Result<()>{
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_web_player_of_another_version_is_not_packed() {
+        let mark = world::SCRIPT_MARK.as_bytes();
+        let player = |mark: &[u8]| [b"\0asm data ".as_slice(), mark, b" more"].concat();
+        super::runs(&player(mark)).unwrap();
+        for other in [&mark[..mark.len() - 1], b"pe-script-modules:0123456789abcdef".as_slice(), b"".as_slice()] {
+            let told = super::runs(&player(other)).unwrap_err().to_string();
+            assert!(told.contains("different versions") && told.contains("scripts/build.sh"), "{told}");
+        }
+    }
     #[test]
     fn work_on_many_files_keeps_their_order_and_reports_the_first_failure() {
         let items: Vec<usize> = (0..1000).collect();

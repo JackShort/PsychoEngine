@@ -39,6 +39,10 @@ pub(super) fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
     put(0x400, b"code");
     out
 }
+/// One that runs the scripts of this engine.
+fn fitting(subsystem: u16) -> Vec<u8> {
+    [program(X64, subsystem, false).as_slice(), world::SCRIPT_MARK.as_bytes()].concat()
+}
 pub(super) const X64: u16 = 0x8664;
 const WIN: Target = Target { os: Os::Windows, arm: false };
 
@@ -93,7 +97,7 @@ fn a_player_is_known_by_its_header() {
 fn only_a_matching_verified_player_is_packed() {
     let dir = folder();
     let root = &dir.0;
-    let bytes = program(X64, 2, false);
+    let bytes = fitting(2);
     // An installation without scripts, then a checkout.
     let refused = |named: Option<PathBuf>| format!("{:#}", find_in(root, named, Some(WIN)).unwrap_err());
     assert!(refused(None).contains("no windows-x64 player") && refused(None).contains(VERSION));
@@ -128,8 +132,17 @@ fn only_a_matching_verified_player_is_packed() {
     assert!(refused(None).contains("is a windows-arm64 program, not windows-x64"));
     install(root, WIN, &program(X64, 2, true));
     assert!(refused(None).contains("is not a windows-x64 program"));
-    install(root, WIN, &program(X64, 3, false));
+    install(root, WIN, &fitting(3));
     assert!(refused(None).contains("console window"));
+
+    // One that runs the modules of another version of the script engine, and one without any mark.
+    let at = bytes.windows(world::SCRIPT_MARK.len()).position(|w| w == world::SCRIPT_MARK.as_bytes()).unwrap();
+    for change in [world::SCRIPT_MARK.len() - 1, 0] {
+        let mut other = bytes.clone();
+        other[at + change] ^= 1;
+        install(root, WIN, &other);
+        assert!(refused(None).contains("different versions") && refused(None).contains("scripts/build.sh"), "{}", refused(None));
+    }
 
     // A named player answers for the platform it runs on, and only that one.
     install(root, WIN, &bytes);
@@ -144,7 +157,7 @@ fn only_a_matching_verified_player_is_packed() {
 #[test]
 fn the_shader_compiler_travels_with_the_player() {
     let dir = folder();
-    let bytes = program(X64, 2, false);
+    let bytes = fitting(2);
     let at = install(&dir.0, WIN, &bytes);
     fs::write(at.join("dxcompiler.dll"), program(0xaa64, 2, true)).unwrap();
     let find = || find_in(&dir.0, None, Some(WIN));
@@ -162,7 +175,7 @@ fn the_shader_compiler_travels_with_the_player() {
 #[test]
 fn a_changed_source_is_reported() {
     let dir = folder();
-    let at = install(&dir.0, WIN, &program(X64, 2, false));
+    let at = install(&dir.0, WIN, &fitting(2));
     let stale = || find_in(&dir.0, None, Some(WIN)).unwrap().warnings.iter().any(|w| w.contains("source last changed"));
     assert!(!stale(), "an installation has no source to compare");
     fs::create_dir_all(dir.0.join("crates/desktop/src")).unwrap();
@@ -405,7 +418,7 @@ fn only_an_authoring_player_has_its_tools_and_no_game_ships_with_it() {
     // The text to search for is still in the shader.
     assert!(Authoring::of(include_bytes!("../../../render/src/shaders/path_trace.wgsl")).tracer);
     let root = folder();
-    let mut bytes = program(X64, windows::WINDOWED, false);
+    let mut bytes = fitting(windows::WINDOWED);
     let at = install(&root.0, WIN, &bytes);
     assert!(find_in(&root.0, None, Some(WIN)).is_ok());
     let player = at.join(WIN.player());

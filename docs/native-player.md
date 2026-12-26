@@ -84,6 +84,8 @@ The export refuses a player, and gives the command that builds a good one, unles
 - The player and its notices have the SHA-256 in the receipt.
 - On Windows, it is a windowed program, so no console opens beside the game.
 
+The export refuses a player that can't run the scripts this engine compiles, because the game wouldn't start. That happens when only one of the two was rebuilt after the script engine changed. `build.create` refuses such a web player too.
+
 In a checkout, `warnings` also says when the player's source has changed since it was built. The export still works. Build the player again before you ship, or the game may run older engine code than the build was tested with.
 
 ### What is different on Windows

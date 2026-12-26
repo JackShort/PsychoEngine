@@ -82,7 +82,7 @@ Each version of the engine compiles a game's scripts in a form of its own, and n
 - Previews are staged again by themselves, and a preview worker of the older player is replaced. `build.create` makes a new build, and playtests and new runs of a revision just work.
 - An open run, a snapshot or a recording of a revision is played again from its inputs. It goes on if that leads to the same state. If not, or if its scripts were changed while it played, start a new run.
 - An older build can't run in the engine or the desktop player any more. A call that names one says so. Make a new build of the revision with `build.create`. `export.web` still takes the older build, because that has its own web player.
-- The engine and the players must come from the same source. `./scripts/build.sh` builds the engine and the web player, and `./scripts/native.sh` the desktop player.
+- The engine and the players must come from the same source. `./scripts/build.sh` builds the engine and the web player, and `./scripts/native.sh` the desktop player. `build.create` and the exports refuse a player that can't run the scripts of this engine.
 
 Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale` and `playerStale`. Run `./scripts/build.sh` when one of them is true. It builds the engine, the web player and all plugins. The `examples/programs/lib` directory contains reusable Psychoscript functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
 
