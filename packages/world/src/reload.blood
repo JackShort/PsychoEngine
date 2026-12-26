@@ -285,7 +285,6 @@ pub fn Run.swap_scene<M: GameplayModule>(
     }
 
     let next_actors = Vec.with_capacity<SdkActor>(fresh_play.sdk.actors.len())
-    let next_prev = pe_codec.SortedMap.new<Presentation>()
     for i in 0u64..fresh_play.sdk.actors.len() {
         let fresh_a = fresh_play.sdk.actors[i]
         let id = fresh_a.id
@@ -303,21 +302,34 @@ pub fn Run.swap_scene<M: GameplayModule>(
                 m
             }
         }
-        let pose_pres = Presentation {
-            translation: merged.translation
-            rotation: merged.rotation
-            scale: merged.scale
-        }
-        let prev_pres = if pose_mode == .Authored || is_moved {
-            pose_pres
-        } else {
-            match r.state.play.previous.get_view(id) {
-                .Some(p) => Presentation { translation: p.translation, rotation: p.rotation, scale: p.scale }
-                .None => pose_pres
-            }
-        }
-        let _ = next_prev.insert(id.clone(), move prev_pres)
         next_actors.push(move merged)
+    }
+
+    // What moved in the project jumps to its new place, and keeps how it is shown. The rest goes on.
+    let next_poses = pe_codec.SortedMap.new<ActorPose>()
+    let next_prev = pe_codec.SortedMap.new<ActorPose>()
+    for i in 0u64..fresh_play.poses.len() {
+        let id = match fresh_play.poses.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if fresh_play.poses.val_at_view(i) is .Some(fresh_pose) {
+            let is_moved = str_vec_contains(moved.view_of(), id)
+            let pose = fresh_pose.clone_pose()
+            if pose_mode != .Authored {
+                if r.state.play.poses.get_view(id) is .Some(cur) {
+                    pose = cur.clone_pose()
+                    if is_moved { pose.at = fresh_pose.at }
+                }
+            }
+            let prev = if pose_mode == .Authored || is_moved {
+                pose.clone_pose()
+            } else {
+                match r.state.play.previous.get_view(id) {
+                    .Some(p) => p.clone_pose()
+                    .None => pose.clone_pose()
+                }
+            }
+            let _ = next_poses.insert(id.clone(), move pose)
+            let _ = next_prev.insert(id.clone(), move prev)
+        }
     }
 
     // Reconcile parent-local transforms: update moved/new/authored entries, retain live ones.
@@ -344,6 +356,7 @@ pub fn Run.swap_scene<M: GameplayModule>(
     r.state.play.terrain = fresh_play.terrain.clone_terrain()
     r.state.play.water_y = fresh_play.water_y
     r.state.play.sdk.actors = move next_actors
+    r.state.play.poses = move next_poses
     r.state.play.previous = move next_prev
     r.state.play.locals = move next_locals
     r.template = .Some(move effective)
