@@ -12,8 +12,7 @@ import {installPlacing} from './place.mjs'
 import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
-import {execFile} from 'node:child_process'
-import {promisify} from 'node:util'
+import {createEngine} from './engine.mjs'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -21,7 +20,6 @@ import net from 'node:net'
 import {fileURLToPath} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createHash} from 'node:crypto'
-const execFileAsync=promisify(execFile)
 
 function decodePtrSegment(seg){
   return String(seg||'').replace(/~1/g,'/').replace(/~0/g,'~')
@@ -1065,13 +1063,10 @@ async function swapPlugin(a){
 const receipts=new Map()
 let controls=Promise.resolve()
 let liveBuild=build,liveRevision=config.revision||null,studioAttachment=null,lastCapturedFrame=null
+const engine=config.engineBin&&config.session?createEngine({bin:config.engineBin,actor:config.actor,session:config.session}):null
 async function runPe(op,args){
-  if(!config.engineBin||!config.session)throw Error('Live studio broker unavailable')
-  const argv=['--actor',config.actor||'local','--session',config.session,op,JSON.stringify(args)]
-  const {stdout}=await execFileAsync(config.engineBin,argv,{maxBuffer:8*1024*1024})
-  const parsed=JSON.parse(stdout)
-  if(parsed?.ok===false||parsed?.error)throw Error(parsed.message||parsed.error?.message||JSON.stringify(parsed))
-  return parsed
+  if(!engine)throw Error('Live studio broker unavailable')
+  return engine.call(op,args)
 }
 async function ensureStudioAttachment(){
   if(studioAttachment)return studioAttachment

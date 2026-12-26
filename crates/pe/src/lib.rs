@@ -111,6 +111,12 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
     if let [name,at]=raw.as_slice()&&name=="__resident"{
         transport::resident::serve(at.into())?;return Ok(None)
     }
+    #[cfg(any(unix,windows))]
+    if raw.as_slice()==["__stay"]{
+        // Calls that go to a daemon stay with it.
+        let own=env::var_os("ENGINE_SOCKET").is_none();
+        return Ok(Some(own.then(||transport::resident::offer(&Service::local())).flatten().unwrap_or(Value::Null)))
+    }
     #[cfg(unix)]
     if raw.as_slice()==["__pe_activation_guard"]{
         installation::activation_guard()?;

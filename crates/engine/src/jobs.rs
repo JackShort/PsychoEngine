@@ -496,7 +496,8 @@ fn status(db:&Db,s:&Session,id:&str)->Result<Value>{
 /// The state of `job` once it has ended, or after `timeoutMs`.
 pub fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let id=a.text("job")?;
-    let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
+    let start=Instant::now();
+    let deadline=start+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
     loop{
         let result=status(db,s,id)?;
         match result.opt("state"){
@@ -505,7 +506,8 @@ pub fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
             _=>return Ok(result)
         }
         if Instant::now()>=deadline{return Ok(result)}
-        thread::sleep(Duration::from_millis(60));
+        // Look often at first, so that a quick job does not wait.
+        thread::sleep((start.elapsed()/16).clamp(Duration::from_millis(5),Duration::from_millis(60)));
     }
 }
 fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{

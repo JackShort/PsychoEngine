@@ -263,6 +263,45 @@ fn a_process_stays_and_holds_nothing_of_its_caller() {
     wait_until("the copy of the engine before stayed", || place.pipes().len() == 1);
 }
 
+/// The host of a live game makes calls of every kind, and a build of one runs on after its answer.
+#[test]
+fn another_program_finds_it_and_asks_for_anything() {
+    let place = Place::new("offer");
+    let offer = |wish: &str| -> Value {
+        let mut command = place.command("", json!(null));
+        let vars: Vec<_> = command.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        command = Command::new(&place.engine);
+        for (k, v) in vars {
+            match v { Some(v) => command.env(k, v), None => command.env_remove(k) };
+        }
+        let out = command.env("ENGINE_RESIDENT", wish).arg("__stay").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert!(offer("0").is_null() && place.found().is_none());
+    let found = offer("");
+    let first = place.resident();
+    let call = |op: &str, args: Value| -> Value {
+        let mut request = found["request"].clone();
+        let mut args = args;
+        args["session"] = json!(place.session);
+        request.as_object_mut().unwrap().extend(json!({"op":op,"args":args,"actor":"local"}).as_object().unwrap().clone());
+        let mut stream = place.open();
+        writeln!(stream, "{request}").unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).unwrap();
+        serde_json::from_str::<Value>(&answer).unwrap()
+    };
+    let head = call("session.attach", json!({}))["result"]["revision"].clone();
+    assert_eq!(head, place.call("session.attach", json!({}))["revision"]);
+    let moved = call("scene.patch", json!({"base":head,"requestKey":"patch","ops":[{"op":"create","id":"box","name":"Box","components":{"Transform":{}}}]}));
+    assert_eq!(moved["result"]["revision"], place.call("session.attach", json!({}))["revision"], "{moved}");
+    let late = call("scene.patch", json!({"base":head,"requestKey":"late","ops":[{"op":"remove","entity":"box"}]}));
+    assert_eq!(late["error"]["code"], "revision_conflict", "{late}");
+    assert_eq!(offer("")["address"], found["address"]);
+    assert_eq!(place.resident(), first);
+}
+
 #[test]
 fn commands_at_the_same_moment_do_not_disturb_each_other() {
     let place = Place::new("together");

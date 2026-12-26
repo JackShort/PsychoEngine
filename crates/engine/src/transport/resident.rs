@@ -48,6 +48,20 @@ pub fn call(client: &Client, op: &str, args: Value) -> Result<Value> {
     }
     Ok(out)
 }
+/// For a program that makes many calls of any kind, such as the host of a live game: start the
+/// process and say where it listens and what each request brings besides `op`, `args` and `actor`.
+/// None where no process stays. Once it doesn't answer any more, the caller asks for it again.
+pub fn offer(service: &Service) -> Option<Value> {
+    if env::var("ENGINE_RESIDENT").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let at = address()?;
+    stay(&at, &request(service, "capabilities", &json!({}))).ok()?;
+    let mut each = request(service, "", &json!({}));
+    let fields = each.as_object_mut()?;
+    ["op", "args", "actor"].iter().for_each(|k| drop(fields.remove(*k)));
+    Some(json!({"address":at,"request":each}))
+}
 fn request(service: &Service, op: &str, args: &Value) -> Value {
     let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into());
     json!({"api":world::ENGINE_API,"id":"run","schema":&*registry::DIGEST,"op":op,"args":args,"actor":service.actor,
