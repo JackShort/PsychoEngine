@@ -1,0 +1,207 @@
+/// What stands on the ground around the player, for pictures without rays: how high the models
+/// reach in every square metre, with the floors and roofs. A mirror shows the ground or the sky
+/// only along a way that none of them crosses: `passes` in `shaders/trace.wgsl`.
+///
+/// Port of `crates/render/src/lighting/stands.rs`. `Stands.follow` answers with the words to
+/// write into the light list from `STANDS_FIRST` on, behind the heights of the ground.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+/// Squares of a metre along each side, over the near square of the ground.
+pub const STANDS_SIDE: u64  = 128u64
+/// Metres along a square of the wide map, which follows the fine one and holds what is in all of
+/// its squares.
+pub const STANDS_WIDE: u64  = 4u64
+pub const STANDS_CELLS: u64 = STANDS_SIDE * STANDS_SIDE
+/// Both maps, and the height that all others count from.
+pub const STANDS_WORDS: u64 = 2u64 * (STANDS_CELLS + STANDS_CELLS / (STANDS_WIDE * STANDS_WIDE)) + 1u64
+/// Where the map begins in the light list, in words: behind four maps of 129 by 129 heights of
+/// the ground. Match `STANDS` in `trace.wgsl`.
+pub const STANDS_FIRST: u64 = 540868u64
+/// Rows that are looked at in one frame, so that all of them take 16.
+pub const STANDS_ROWS: u64  = 8u64
+
+/// Width from which on a model can be a floor or a roof.
+priv const FLOOR_WIDTH: f32 = 1.5f32
+/// Steps of a metre that heights are rounded up to.
+priv const STEPS: f32       = 64.0f32
+priv const LOWEST: i32      = -32768i32
+priv const HIGHEST: i32     = 32767i32
+
+/// The bounds of a model that keeps its place. Leave out rigs, which move, and leaves, which let
+/// the light through.
+@derive(Copy, Eq, Show)
+pub struct StandBox {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+@derive(Copy, Eq, Show)
+priv struct StandSquare {
+    /// The highest and lowest point of what stands here.
+    top: i32
+    foot: i32
+    /// The lowest top of something wide, which no way down crosses.
+    floor: i32
+    /// The highest top of something wide and flat, which no way up crosses. Something taller can
+    /// be the very model that mirrors the sky.
+    roof: i32
+}
+
+priv const EMPTY_SQUARE: StandSquare = StandSquare { top: LOWEST, foot: HIGHEST, floor: HIGHEST, roof: LOWEST }
+
+@deterministic
+priv fn joined(a: StandSquare, b: StandSquare) -> StandSquare {
+    StandSquare {
+        top: if a.top > b.top { a.top } else { b.top }
+        foot: if a.foot < b.foot { a.foot } else { b.foot }
+        floor: if a.floor < b.floor { a.floor } else { b.floor }
+        roof: if a.roof > b.roof { a.roof } else { b.roof }
+    }
+}
+
+@deterministic
+priv fn height_steps(y: f32, base: f32) -> i32 {
+    pe_math.f32_clamp(std.f32.ceil((y - base) * STEPS), -32768.0f32, 32767.0f32).to_i32()
+}
+
+@deterministic
+priv fn square_of(b: StandBox, base: f32) -> StandSquare {
+    let low = height_steps(b.min[1u64], base)
+    let high = height_steps(b.max[1u64], base)
+    let width = pe_math.f32_min(b.max[0u64] - b.min[0u64], b.max[2u64] - b.min[2u64])
+    let wide = width >= FLOOR_WIDTH
+    let flat = wide && b.max[1u64] - b.min[1u64] <= 0.5f32 * width
+    let s = EMPTY_SQUARE
+    if flat {
+        s.roof = high
+    } else {
+        s.top = high
+        s.foot = low
+    }
+    if wide { s.floor = high }
+    s
+}
+
+/// Two heights in one word, each as 16 bits with a sign.
+@deterministic
+priv fn pair_word(a: i32, b: i32) -> u32 {
+    (((a + 65536i32).to_u32() & 0xffffu32) << 16u32) | ((b + 65536i32).to_u32() & 0xffffu32)
+}
+
+/// The squares from `lo` to `hi`, both in metres of the world.
+@deterministic
+priv fn square_span(lo: f32, hi: f32, middle: f32) -> (u64, u64) {
+    let half = (STANDS_SIDE / 2u64).to_f32()
+    let side = STANDS_SIDE.to_f32()
+    let a = std.f32.floor(pe_math.f32_clamp(lo - middle + half, 0.0f32, side)).to_u64()
+    let b = std.f32.ceil(pe_math.f32_clamp(hi - middle + half, 0.0f32, side)).to_u64()
+    (a, b)
+}
+
+/// Words that changed, and their place counted from `STANDS_FIRST`.
+pub struct StandUpload {
+    pub at: u64
+    pub words: Vec<u32>
+}
+
+pub struct Stands {
+    /// The middle of the map, and the height that others count from.
+    pub origin: [f32; 3]
+    pub words: Vec<u32>
+    row: u64
+    known: bool
+}
+
+pub fn Stands.new() -> Stands {
+    Stands {
+        origin: [0.0f32; 3]
+        words: Vec.filled<u32>(STANDS_WORDS, 0u32)
+        row: 0u64
+        known: false
+    }
+}
+
+/// The next frame looks at every row.
+pub fn Stands.forget(mut s: Stands) {
+    s.known = false
+}
+
+priv fn keep_words(mut s: Stands, at: u64, move now: Vec<u32>, all: bool, mut out: Vec<StandUpload>) {
+    let changed = false
+    for i in 0u64..now.len() {
+        if s.words[at + i] != now[i] {
+            s.words[at + i] = now[i]
+            changed = true
+        }
+    }
+    if changed || all { out.push(StandUpload { at, words: move now }) }
+}
+
+/// Look at the next rows, or at all if the square around the middle is new or the frame wants it.
+/// Answers with the words to upload.
+@deterministic
+pub fn Stands.follow(
+    mut s: Stands,
+    middle_x: f32,
+    middle_z: f32,
+    eye_y: f32,
+    boxes: [StandBox],
+    whole: bool,
+) -> Vec<StandUpload> {
+    // Sixteen bits reach 512 m up and down from here.
+    let level = if s.known && std.f32.abs(eye_y - s.origin[1u64]) < 96.0f32 {
+        s.origin[1u64]
+    } else {
+        std.f32.round(eye_y / 64.0f32) * 64.0f32
+    }
+    let all = whole || !s.known || s.origin != [middle_x, level, middle_z]
+    s.origin = [middle_x, level, middle_z]
+    s.known = true
+    let first = if all { 0u64 } else { s.row }
+    let end = if all { STANDS_SIDE } else { s.row + STANDS_ROWS }
+    s.row = end % STANDS_SIDE
+
+    let squares = Vec.filled<StandSquare>((end - first) * STANDS_SIDE, EMPTY_SQUARE)
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let (z_lo, z_hi) = square_span(b.min[2u64], b.max[2u64], middle_z)
+        let z0 = if z_lo > first { z_lo } else { first }
+        let z1 = if z_hi < end { z_hi } else { end }
+        if z0 >= z1 { continue }
+        let (x0, x1) = square_span(b.min[0u64], b.max[0u64], middle_x)
+        let square = square_of(b, level)
+        for z in z0..z1 {
+            for x in x0..x1 {
+                let k = (z - first) * STANDS_SIDE + x
+                squares[k] = joined(squares[k], square)
+            }
+        }
+    }
+
+    let fine = Vec.with_capacity<u32>(squares.len() * 2u64)
+    for k in 0u64..squares.len() {
+        let q = squares[k]
+        fine.push(pair_word(q.top, q.foot))
+        fine.push(pair_word(q.floor, q.roof))
+    }
+    let across = STANDS_SIDE / STANDS_WIDE
+    let wide = Vec.with_capacity<u32>((end - first) / STANDS_WIDE * across * 2u64)
+    for z in 0u64..(end - first) / STANDS_WIDE {
+        for x in 0u64..across {
+            let q = EMPTY_SQUARE
+            for i in 0u64..STANDS_WIDE * STANDS_WIDE {
+                q = joined(q, squares[(z * STANDS_WIDE + i / STANDS_WIDE) * STANDS_SIDE + x * STANDS_WIDE + i % STANDS_WIDE])
+            }
+            wide.push(pair_word(q.top, q.foot))
+            wide.push(pair_word(q.floor, q.roof))
+        }
+    }
+
+    let out = Vec.new<StandUpload>()
+    keep_words(mut s, 2u64 * first * STANDS_SIDE, move fine, all, mut out)
+    keep_words(mut s, 2u64 * (STANDS_CELLS + first / STANDS_WIDE * across), move wide, all, mut out)
+    keep_words(mut s, STANDS_WORDS - 1u64, [std.f32.to_bits(level)], all, mut out)
+    out
+}

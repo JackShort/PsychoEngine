@@ -1269,6 +1269,13 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 236 real WGSL shaders pa
         assert global_wgsl.contains("const oe_sky_image:u32=16u;")
         assert global_wgsl.contains("const oe_lamps:u32=32u;")
         assert global_wgsl.contains("const oe_lamp_shapes:u32=64u;")
+        assert global_wgsl.contains("const oe_traced:u32=${FWD_ABSENT_TRACED}u;")
+
+        // The shaders find the map of what stands behind the heights of the ground
+        let trace_wgsl = std.sys.Fs.read_text("${render_shaders}/trace.wgsl") catch { _ => { assert false; return } }
+        assert trace_wgsl.contains("const STANDS:u32=${STANDS_FIRST}u;")
+        assert trace_wgsl.contains("const STANDS_WIDE:u32=${STANDS_FIRST + 2u64 * STANDS_CELLS}u;")
+        assert trace_wgsl.contains("const STANDS_BASE:u32=${STANDS_FIRST + STANDS_WORDS - 1u64}u;")
 
         // `585ebc808`: `light.wgsl` and `main.wgsl` gate lamps and area lamp shapes
         let light_wgsl = std.sys.Fs.read_text("${render_shaders}/light.wgsl") catch { _ => { assert false; return } }
@@ -1588,6 +1595,10 @@ test "origin/main 585ebc808: ForwardFeatures lamp/shape specialization, foresee_
     assert dark.with_lamps(true, true).lamps() == (true, true)
     assert dark.union(ForwardFeatures.from_raw_mask(FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)).raw_mask()
         == (FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)
+    // Levels change everything but the profile
+    let compact_ff = ForwardFeatures.classify(ForwardSceneDesc.empty(), true).for_profile(true)
+    assert compact_ff.raw_mask() == FWD_ABSENT_TRACED && compact_ff.report_json().contains("\"tracedModels\":false")
+    assert ForwardFeatures.default().for_profile(false).report_json().contains("\"tracedModels\":true")
 
     // 4. `SurfaceNeeds.of_lamps`, `foresee_surface_lamps`, and `outgrown_surface_shape` (`surfaces_later.rs`)
     let pt_lamp = art.RadianceLight.point(pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 10.0f32, pe_math.Vec3.one(), 800.0f32, 0.0f32)
@@ -2203,4 +2214,80 @@ test "origin/main e8d69d568: a_lamp_wakes_the_same_probes_once_as_twice" {
             assert once.samples[i] == each.samples[i]
         }
     }
+}
+
+/// Top and foot of what stands in a square, its floor and its roof, in metres.
+priv fn stand_heights(s: Stands, k: u64) -> [Option<f32>; 4] {
+    let base = std.f32.from_bits(s.words[STANDS_WORDS - 1u64])
+    let a = s.words[2u64 * k]
+    let b = s.words[2u64 * k + 1u64]
+    let halves: [u32; 4] = [a >> 16u32, a & 0xffffu32, b >> 16u32, b & 0xffffu32]
+    let out: [Option<f32>; 4] = [.None, .None, .None, .None]
+    for i in 0u64..4u64 {
+        if halves[i] != 0x7fffu32 && halves[i] != 0x8000u32 {
+            let v = if halves[i] > 0x7fffu32 { halves[i].to_f32() - 65536.0f32 } else { halves[i].to_f32() }
+            out[i] = .Some(v / 64.0f32 + base)
+        }
+    }
+    out
+}
+
+priv fn stand_box(lo: [f32; 3], hi: [f32; 3]) -> StandBox { StandBox { min: lo, max: hi } }
+
+test "Stands: a square knows what stands there, its lowest floor and its highest roof" {
+    let floor = stand_box([-4.0f32, -0.25f32, -4.0f32], [4.0f32, 0.125f32, 4.0f32])
+    let ball = stand_box([0.2f32, 0.125f32, 0.2f32], [1.4f32, 1.375f32, 1.4f32])
+    let roof = stand_box([-4.0f32, 3.0f32, -4.0f32], [1.0f32, 3.25f32, 4.0f32])
+    let s = Stands.new()
+    assert s.follow(0.0f32, 0.0f32, 1.7f32, [floor, ball, roof], false).len() == 3u64
+    // Nothing new is nothing to upload
+    let sent = 0u64
+    for _i in 0u64..16u64 { sent += s.follow(0.0f32, 0.0f32, 1.7f32, [floor, ball, roof], false).len() }
+    assert sent == 0u64
+
+    let none: [Option<f32>; 4] = [.None, .None, .None, .None]
+    let both: [Option<f32>; 4] = [.Some(1.375f32), .Some(0.125f32), .Some(0.125f32), .Some(3.25f32)]
+    let open: [Option<f32>; 4] = [.Some(1.375f32), .Some(0.125f32), .Some(0.125f32), .Some(0.125f32)]
+    assert stand_heights(s, 65u64 * STANDS_SIDE + 64u64) == both
+    assert stand_heights(s, 65u64 * STANDS_SIDE + 65u64) == open
+    assert stand_heights(s, 64u64 * STANDS_SIDE + 59u64) == none
+    assert stand_heights(s, STANDS_CELLS + 16u64 * 32u64 + 16u64) == both
+
+    // What goes is gone within 16 frames, from the fine map and from the wide one
+    for _i in 0u64..16u64 { sent += s.follow(0.0f32, 0.0f32, 1.7f32, [floor, roof], false).len() }
+    assert sent == 2u64
+
+    // The map moves with the ground's. A tall block is no roof, but a floor.
+    let tower = stand_box([0.0f32, 0.0f32, 0.0f32], [4.0f32, 6.0f32, 4.0f32])
+    assert s.follow(16.0f32, 0.0f32, 1.7f32, [floor, tower], false).len() == 3u64
+    let block: [Option<f32>; 4] = [.Some(6.0f32), .Some(0.0f32), .Some(0.125f32), .Some(0.125f32)]
+    let flat: [Option<f32>; 4] = [.None, .None, .Some(0.125f32), .Some(0.125f32)]
+    assert stand_heights(s, 65u64 * STANDS_SIDE + 49u64) == block
+    assert stand_heights(s, 65u64 * STANDS_SIDE + 45u64) == flat
+    assert stand_heights(s, 65u64 * STANDS_SIDE + 65u64) == none
+}
+
+priv fn next_part(mut seed: u64) -> f32 {
+    seed = (seed * 1664525u64 + 1013904223u64) & 0xffff_ffffu64
+    (seed >> 8u64).to_f32() / 16777216.0f32
+}
+
+test "Stands: a city of 4,000 boxes gives the words that Rust gave" {
+    let seed = 1u64
+    let boxes = Vec.new<StandBox>()
+    for _i in 0u64..4000u64 {
+        let x = next_part(mut seed) * 140.0f32 - 70.0f32
+        let y = next_part(mut seed) * 6.0f32
+        let z = next_part(mut seed) * 140.0f32 - 70.0f32
+        let a = next_part(mut seed) * 4.0f32
+        let b = next_part(mut seed) * 3.0f32
+        let c = next_part(mut seed) * 4.0f32
+        boxes.push(stand_box([x, y, z], [x + a, y + b, z + c]))
+    }
+    let s = Stands.new()
+    let _ = s.follow(3.0f32, -5.0f32, 101.0f32, boxes, false)
+    // FNV-1a over the words, from `lighting/stands.rs` at 0d75acc25
+    let h = 2166136261u64
+    for i in 0u64..s.words.len() { h = ((h ^ s.words[i].to_u64()) * 16777619u64) & 0xffff_ffffu64 }
+    assert h == 3517189616u64
 }

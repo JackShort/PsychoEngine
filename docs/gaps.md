@@ -10,6 +10,18 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 Nothing here stops a game from running today. Items marked *optional* have a workaround or an accepted limit.
 
+## A game does not run on this branch yet
+
+*Large. Seen on 26 December 2026 at `8b40c4a8d` on an M2 Max. The parts have tests, but nothing joins them. The Rust version on `main` stays the reference: same project, same camera, same digests.*
+
+- **Projects.** `session.open` answers for any path, even one that does not exist, with the same blank project: `Project.blank` in `targets/pe/src/cli.blood`. `pe pack <project>` writes a default bundle without the project's scene.
+- **Pictures.** `render.capture` returns its own request and draws nothing. The desktop player takes no project. Its picture is one island in one shader, `METAL_3D_OCEAN_SCENE_WGSL`, with the same hash in every run, and the frame times of its window are constants in `targets/player-desktop/src/main.blood`. The browser player opens a fixed demonstration world. *In work (Claude, Mac, 26 December): the renderer, from a project's data to a lit picture.*
+- **Shaders.** `FullRenderer` links short texts out of the `.blood` files instead of `packages/render/shaders`. The digest of a frame it reads back comes from `synthesize_headless_rgba8`, not from the card. So nothing binds the light list yet, and the heights of the ground and the [map of what stands on it](mesh-tracing.md#where-a-ray-meets-no-model) are not uploaded.
+- **Builds.** `build.create` stays queued, and `export.web` has no handler.
+- **A fresh checkout does not link.** `.gitignore` leaves out the libraries under `ffi/*/vendor`. *In work (Claude, Windows, 26 December).*
+
+To check a fix, open a scene of `tests/fixtures`, capture it, and compare the picture with one from `main`. Then change the scene: the picture has to change with it.
+
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
@@ -22,7 +34,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
 
-- **Smooth metal outdoors on Compact.** It takes [the sky, but not the ground](mesh-tracing.md#where-a-ray-meets-no-model), and it doesn't know about walls. Under a polished ball stands the light of the probes instead of the lawn, 30 to 38 of 255 away from the path tracer, 19 to 21 on Standard. The heights of the ground are in a buffer that Compact binds too. What is missing is whether a floor of models covers them there. *Medium.*
 - **Rough metal outdoors.** From roughness 0.4 on no rays run and the light of the probes stands for the reflection. It shows no horizon: the lower half of such a ball is 23 of 255 away from the path tracer, at roughness 0.6 14. *Medium.*
 - **Glass.** Rays now run only where their reflection counts, and a [thin flat pane](lighting-depth.md#refraction) lights one side for both, which halves it. In the showcase, glass still takes 2.6 ms of the transparent pass at 1440p with ray queries and 3.4 ms with the software walk. *Large.* What is left:
   - **Solids light both faces in full.** Most of the glass time of a solid goes to its far faces. Leaving out their lamps and rays changed the picture by 9.4 percent, and one face for both by 12.4 percent, so neither is an option as it is. A cheaper far face needs its own approximation of what it adds.

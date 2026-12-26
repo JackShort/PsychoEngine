@@ -8,6 +8,7 @@ const oe_local_depth:u32=8u;
 const oe_sky_image:u32=16u;
 const oe_lamps:u32=32u;
 const oe_lamp_shapes:u32=64u;
+const oe_traced:u32=128u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
 // Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
