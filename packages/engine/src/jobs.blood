@@ -1,5 +1,7 @@
-/// Leased background job queue (`jobs.rs`) with admission control, lease renewal,
-/// progress updates, cancellation, build planning, and SHA-256 build seals.
+/// The records of background jobs (`crates/engine/src/jobs.rs`): how many may run at once, which
+/// state follows which, progress, results and errors, and the SHA-256 seals of finished builds.
+///
+/// Nothing here starts a process or asks a clock. Whoever runs the jobs sets `now` and reports.
 namespace engine
 
 pub const MAX_CONCURRENT_ACTOR_JOBS: u64 = 2u64
@@ -23,6 +25,11 @@ pub fn JobState.as_str(s: JobState) -> str {
     }
 }
 
+/// Which state may follow which:
+///
+/// - `Queued`: `Running` (`begin_job`), `Cancelled`
+/// - `Running`: `Succeeded`, `Failed`, `Cancelled`, or `Queued` again (`requeue_job`)
+/// - The other three are ends.
 pub struct JobRecord {
     pub id: str
     pub actor: str
@@ -31,11 +38,21 @@ pub struct JobRecord {
     pub operation: str
     pub args_json: str
     pub state: JobState
+    /// Seconds since 1970, as `JobQueue.now` had them.
     pub created: u64
     pub updated: u64
-    pub lease: Option<str>
-    pub progress_percent: u32
+    /// How often its work was begun and not taken back by a service that ended.
+    pub attempts: u32
+    /// What the running work wrote last, for example `{"phase":"models","done":3,"total":12}`.
+    pub progress_json: Option<str>
+    /// Only of a job that succeeded.
     pub result_json: Option<str>
+    /// Only of a job that failed.
+    pub error_json: Option<str>
+}
+
+priv fn clone_text(t: Option<str>) -> Option<str> {
+    match t { .Some(v) => .Some(v.clone()), .None => .None }
 }
 
 pub fn JobRecord.clone_job(j: JobRecord) -> JobRecord {
@@ -49,12 +66,20 @@ pub fn JobRecord.clone_job(j: JobRecord) -> JobRecord {
         state: j.state
         created: j.created
         updated: j.updated
-        lease: match j.lease { .Some(l) => .Some(l.clone()), .None => .None }
-        progress_percent: j.progress_percent
-        result_json: match j.result_json { .Some(r) => .Some(r.clone()), .None => .None }
+        attempts: j.attempts
+        progress_json: clone_text(j.progress_json)
+        result_json: clone_text(j.result_json)
+        error_json: clone_text(j.error_json)
     }
 }
 
+/// Whether nothing more happens to it.
+pub fn JobRecord.has_ended(j: JobRecord) -> bool {
+    !(j.state is .Queued) && !(j.state is .Running)
+}
+
+/// The answer of `job.status`: the progress until the job succeeds, then its result. A job that
+/// failed has its error and how far it had come.
 pub fn JobRecord.to_json(j: JobRecord) -> str {
     let jb = JsonOut.with_capacity(256u64)
     jb.push_raw("{\"id\":")
@@ -71,10 +96,27 @@ pub fn JobRecord.to_json(j: JobRecord) -> str {
     jb.push_u64(j.created)
     jb.push_raw(",\"updated\":")
     jb.push_u64(j.updated)
-    jb.push_raw(",\"progress\":")
-    jb.push_u64(j.progress_percent.to_u64())
-    jb.push_raw(",\"result\":")
-    match j.result_json { .Some(r) => jb.push_raw(r), .None => jb.push_raw("null") }
+    jb.push_raw(",\"attempts\":")
+    jb.push_u64(j.attempts.to_u64())
+    if j.progress_json is .Some(p) {
+        jb.push_raw(",\"progress\":")
+        jb.push_raw(p)
+    }
+    if j.result_json is .Some(r) {
+        // Scripts read the ID of a build from the job itself.
+        if parse_json_obj(r) is .Ok(fields) {
+            if j_opt_str(fields, "build") is .Some(build) {
+                jb.push_raw(",\"build\":")
+                jb.push_str(build)
+            }
+        }
+        jb.push_raw(",\"result\":")
+        jb.push_raw(r)
+    }
+    if j.error_json is .Some(e) {
+        jb.push_raw(",\"error\":")
+        jb.push_raw(e)
+    }
     jb.push_byte(125u8)
     jb.into_str()
 }
@@ -112,7 +154,7 @@ pub fn SealedBuildSnapshot.clone_snap(s: SealedBuildSnapshot) -> SealedBuildSnap
     }
 }
 
-/// Durable in-memory leased background job queue and build seal registry.
+/// All jobs and all sealed builds that this service knows.
 pub struct JobQueue {
     /// Makes the IDs of this queue differ from those of any other, also from the queue of the same
     /// service before it was started again.
@@ -122,6 +164,9 @@ pub struct JobQueue {
     pub seals: pe_codec.SortedMap<BuildSeal>
     pub sealed_builds: pe_codec.SortedMap<SealedBuildSnapshot>
     pub next_id: u64
+    /// Seconds since 1970. The service sets it.
+    pub now: u64
+    /// Counts sealed builds, so that the newest one is known.
     pub clock: u64
 }
 
@@ -134,6 +179,7 @@ pub fn JobQueue.new(seed: str) -> JobQueue {
         seals: pe_codec.SortedMap.new<BuildSeal>()
         sealed_builds: pe_codec.SortedMap.new<SealedBuildSnapshot>()
         next_id: 1u64
+        now: 0u64
         clock: 1u64
     }
 }
@@ -150,8 +196,7 @@ pub fn JobQueue.active_count_for_actor(q: JobQueue, actor: str) -> u64 {
     let count: u64 = 0u64
     for i in 0u64..q.order.len() {
         if q.jobs.get_view(q.order[i]) is .Some(j) {
-            let active = (j.state is .Queued) || (j.state is .Running)
-            if j.actor == actor && active {
+            if j.actor == actor && !j.has_ended() {
                 count += 1u64
             }
         }
@@ -172,7 +217,6 @@ pub fn JobQueue.enqueue(
     }
     let n = q.next_id
     q.next_id += 1u64
-    q.clock += 1u64
     let jid = job_id_of(q.seed, n)
     let rec = JobRecord {
         id: jid.clone()
@@ -182,70 +226,98 @@ pub fn JobQueue.enqueue(
         operation: operation.clone()
         args_json: args_json.clone()
         state: .Queued
-        created: q.clock
-        updated: q.clock
-        lease: .None
-        progress_percent: 0u32
+        created: q.now
+        updated: q.now
+        attempts: 0u32
+        progress_json: .None
         result_json: .None
+        error_json: .None
     }
     let _ = q.jobs.insert(jid.clone(), rec.clone_job())
     q.order.push(jid)
     .Ok(move rec)
 }
 
-/// Acquires an exclusive worker lease on a queued job (`state: queued -> running`).
-pub fn JobQueue.acquire_lease(mut q: JobQueue, job_id: str) -> Result<str, EngineFault> {
-    let .Some(jv) = q.jobs.get_view(job_id) else {
+/// The job `job_id` if it is in the state `wanted`.
+priv fn JobQueue.job_in(q: JobQueue, job_id: str, wanted: JobState) -> Result<JobRecord, EngineFault> {
+    let .Some(j) = q.jobs.get_view(job_id) else {
         return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
     }
-    let j = jv.clone_job()
-    if !(j.state is .Queued) {
-        return .Err(EngineFault.new("invalid_job_state", "job '${job_id}' is not queued"))
+    if j.state != wanted {
+        return .Err(EngineFault.new("invalid_job_state", "job '${job_id}' is ${j.state.as_str()}, not ${wanted.as_str()}"))
     }
-    q.clock += 1u64
-    let lease = "lease_${short_digest(pe_codec.digest_str("${job_id}:${q.clock}"), 16u64)}"
-    j.state = .Running
-    j.lease = .Some(lease.clone())
-    j.updated = q.clock
-    let _ = q.jobs.insert(job_id.clone(), move j)
-    .Ok(lease)
+    .Ok(j.clone_job())
 }
 
-pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, lease: str, percent: u32) -> Result<(), EngineFault> {
-    let .Some(jv) = q.jobs.get_view(job_id) else {
-        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+priv fn JobQueue.store_job(mut q: JobQueue, move j: JobRecord) -> JobRecord {
+    let changed = move j
+    changed.updated = q.now
+    let _ = q.jobs.insert(changed.id.clone(), changed.clone_job())
+    changed
+}
+
+/// The queued job that has waited longest.
+pub fn JobQueue.next_queued(q: JobQueue) -> Option<str> {
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) {
+            if j.state is .Queued { return .Some(j.id.clone()) }
+        }
     }
-    let j = jv.clone_job()
-    let held = match j.lease { .Some(l) => l == lease, .None => false }
-    if !(j.state is .Running) || !held {
-        return .Err(EngineFault.new("lease_lost", "job cancelled or lease lost"))
-    }
-    q.clock += 1u64
-    j.updated = q.clock
-    j.progress_percent = if percent > 100u32 { 100u32 } else { percent }
-    let _ = q.jobs.insert(job_id.clone(), move j)
+    .None
+}
+
+/// The work on a queued job begins.
+pub fn JobQueue.begin_job(mut q: JobQueue, job_id: str) -> Result<JobRecord, EngineFault> {
+    let j = q.job_in(job_id, .Queued)?
+    j.state = .Running
+    j.attempts += 1u32
+    .Ok(q.store_job(move j))
+}
+
+/// `progress_json` replaces what the job reported before.
+pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, progress_json: str) -> Result<(), EngineFault> {
+    let j = q.job_in(job_id, .Running)?
+    j.progress_json = .Some(progress_json.clone())
+    let _ = q.store_job(move j)
     .Ok(())
 }
 
-/// Only the active lease owner can publish a succeeded job result (`jobs.rs::complete`).
-pub fn JobQueue.complete_job(mut q: JobQueue, job_id: str, lease: str, result_json: str) -> Result<JobRecord, EngineFault> {
-    let .Some(jv) = q.jobs.get_view(job_id) else {
-        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
-    }
-    let j = jv.clone_job()
-    let held = match j.lease { .Some(l) => l == lease, .None => false }
-    if !(j.state is .Running) || !held {
-        return .Err(EngineFault.new("lease_lost", "job cancelled or lease lost"))
-    }
-    q.clock += 1u64
+pub fn JobQueue.complete_job(mut q: JobQueue, job_id: str, result_json: str) -> Result<JobRecord, EngineFault> {
+    let j = q.job_in(job_id, .Running)?
     j.state = .Succeeded
-    j.lease = .None
-    j.updated = q.clock
-    j.progress_percent = 100u32
+    j.progress_json = .None
     j.result_json = .Some(result_json.clone())
-    let out = j.clone_job()
-    let _ = q.jobs.insert(job_id.clone(), move j)
-    .Ok(move out)
+    .Ok(q.store_job(move j))
+}
+
+/// `recovery` says what the caller can do now. The progress stays: it shows how far the work came.
+pub fn JobQueue.fail_job(mut q: JobQueue, job_id: str, fault: EngineFault, recovery: str) -> Result<JobRecord, EngineFault> {
+    let j = q.job_in(job_id, .Running)?
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"operation\":")
+    jb.push_str(j.operation)
+    jb.push_raw(",\"code\":")
+    jb.push_str(fault.code)
+    jb.push_raw(",\"message\":")
+    jb.push_str(fault.message)
+    jb.push_raw(",\"detail\":")
+    jb.push_raw(if fault.detail_json.len() > 0u64 { fault.detail_json } else { "{}" })
+    jb.push_raw(",\"recovery\":")
+    jb.push_str(recovery)
+    jb.push_byte(125u8)
+    j.state = .Failed
+    j.error_json = .Some(jb.into_str())
+    .Ok(q.store_job(move j))
+}
+
+/// Puts a running job back into the queue, at its old place. `counted`: its work broke off by
+/// itself. Without it the service has ended the work, which says nothing about the job.
+pub fn JobQueue.requeue_job(mut q: JobQueue, job_id: str, counted: bool) -> Result<JobRecord, EngineFault> {
+    let j = q.job_in(job_id, .Running)?
+    j.state = .Queued
+    j.progress_json = .None
+    if !counted { j.attempts -= 1u32 }
+    .Ok(q.store_job(move j))
 }
 
 /// Cancels a job that has not ended. One that has ended stays as it is, and the answer says how.
@@ -257,30 +329,15 @@ pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Res
     if j.session_id != session_id {
         return .Err(EngineFault.new("unknown_job", "job '${job_id}' belongs to another session"))
     }
-    if !(j.state is .Queued) && !(j.state is .Running) { return .Ok(move j) }
-    q.clock += 1u64
+    if j.has_ended() { return .Ok(move j) }
     j.state = .Cancelled
-    j.lease = .None
-    j.updated = q.clock
-    let out = j.clone_job()
-    let _ = q.jobs.insert(job_id.clone(), move j)
-    .Ok(move out)
+    .Ok(q.store_job(move j))
 }
 
 pub fn JobQueue.cancel_session_jobs(mut q: JobQueue, session_id: str) {
     for i in 0u64..q.order.len() {
         let jid = q.order[i].clone()
-        if q.jobs.get_view(jid) is .Some(jv) {
-            let active = (jv.state is .Queued) || (jv.state is .Running)
-            if jv.session_id == session_id && active {
-                let next = jv.clone_job()
-                next.state = .Cancelled
-                next.lease = .None
-                q.clock += 1u64
-                next.updated = q.clock
-                let _ = q.jobs.insert(jid, move next)
-            }
-        }
+        let _ = q.cancel_job(session_id, jid)
     }
 }
 
