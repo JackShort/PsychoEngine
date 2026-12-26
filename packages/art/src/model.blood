@@ -1,0 +1,583 @@
+/// A model from a file: its pieces, what each wears, its bones and the textures that came with it.
+///
+/// A file holds what an import made of its source, so nothing here reads other formats. It starts
+/// with `VMD1` and four lengths, then come a description as JSON, the mesh that is always there,
+/// a finer one for a model that is large on the screen, and one packet of tiles for each texture.
+namespace art
+
+pub const NATIVE_MAX_PARTS: u64 = 262144u64
+/// From the lowest to the highest point of a relief map, in metres
+pub const MAX_RELIEF_M: f32 = 0.06375f32
+
+/// What a piece wears. All colours are linear. The maps are numbers of the model's textures.
+pub struct Finish {
+    pub color: [f32; 4] = [1.0f32; 4]
+    pub roughness: f32 = 0.55f32
+    pub metallic: f32 = 0.0f32
+    pub shading: Option<world.Shading> = .None
+    pub glow: [f32; 3] = [0.0f32; 3]
+    pub texture: Option<u32> = .None
+    pub emissive_map: Option<u32> = .None
+    /// Occlusion, height and the direction of brushing of `texture`
+    pub relief_map: Option<u32> = .None
+    /// From the lowest to the highest point of that relief, in metres
+    pub height: f32 = 0.0f32
+    /// A second layer over `texture`, where the mask in the relief map lets it
+    pub layer_map: Option<u32> = .None
+    /// How far hollows fill with it first, and how sharp its edge is
+    pub layer_edge: [f32; 2] = [0.0f32; 2]
+    /// The wrinkles of skin, stretched and compressed
+    pub stretched_map: Option<u32> = .None
+    pub compressed_map: Option<u32> = .None
+    pub emissive_average: Option<[f32; 3]> = .None
+    /// The least opacity that shows, 0 for a surface without holes
+    pub cutoff: f32 = 0.0f32
+    /// Whether one sees through it
+    pub blend: bool = false
+    pub repeat: f32 = 1.0f32
+    pub average: [f32; 3] = [1.0f32; 3]
+    pub wind: Option<VisualWind> = .None
+    pub wetness: f32 = 1.0f32
+    pub load_early: bool = false
+    /// A material of the project
+    pub material_ref: Option<str> = .None
+    /// Where vertex colours are the weights of four layers of a material: their mean colours
+    pub vertex_layers: Option<[[f32; 3]; 4]> = .None
+}
+
+/// Hair as cards that always draw, or as strands that join them up close.
+@derive(Copy, Eq, Show)
+pub enum Tress { Cards, Strands }
+
+/// Where the shapes of a piece are among the displacements of its mesh.
+pub struct MorphSpan {
+    /// First vertex and how many
+    pub vertex: u32
+    pub vertices: u32
+    /// First displacement
+    pub first: u32
+    /// Metres of a full step, for each shape
+    pub scales: Vec<f32>
+    /// For each shape the number of its block, or none if it moves nothing. Empty if each has one.
+    pub blocks: Vec<Option<u32>>
+    /// Where each block ends, if some hold only the vertices that move
+    pub ends: Vec<u32>
+}
+
+priv fn MorphSpan.stored(s: MorphSpan) -> u64 {
+    if s.blocks.is_empty() { return s.scales.len() }
+    let n = 0u64
+    for i in 0u64..s.blocks.len() { if s.blocks[i] is .Some(_) { n += 1u64 } }
+    n
+}
+
+/// How many displacements it takes.
+pub fn MorphSpan.count(s: MorphSpan) -> u64 {
+    if !s.ends.is_empty() { return s.ends[s.ends.len() - 1u64].to_u64() }
+    s.vertices.to_u64() * s.stored()
+}
+
+/// Triangles that wear one finish and hang on one node or skin.
+pub struct Piece {
+    pub first: u32
+    pub count: u32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    /// Boxes that stand for it in bounced light
+    pub boxes: Vec<[[f32; 3]; 2]> = []
+    /// For each box that stands for ground, how far it rises along x and z
+    pub slopes: Vec<Option<[f32; 2]>> = []
+    pub node: Option<u64> = .None
+    pub skin: Option<u64> = .None
+    pub morph: Option<MorphSpan> = .None
+    pub detail_morph: Option<MorphSpan> = .None
+    pub material: Finish = Finish {}
+    /// Of the levels after the finest one, down to the mesh that is always there: none at all, or
+    /// one for each. A level without one wears `material`.
+    pub level_materials: Vec<Option<Finish>> = []
+    pub material_name: Option<str> = .None
+    pub tress: Option<Tress> = .None
+}
+
+/// The finest mesh, for a model at least `threshold` pixels wide.
+pub struct ModelDetail {
+    pub page: u32
+    pub threshold: f32
+    /// First index and count of each piece
+    pub ranges: Vec<[u32; 2]>
+}
+
+/// A coarser level of the finer mesh, which will do below so many pixels.
+pub struct ModelStep {
+    pub below: f32
+    pub ranges: Vec<[u32; 2]>
+}
+
+pub struct Model {
+    pub source: str
+    pub mesh_id: str
+    pub vertex_base: u32
+    pub vertex_count: u32
+    pub detail_vertex_count: u32
+    pub detail: Option<ModelDetail>
+    pub page: Option<u32>
+    pub pieces: Vec<Piece>
+    pub rig: world.Rig
+    /// Puts it upright, a metre high and with its foot at the origin
+    pub correction: Option<pe_math.Mat4>
+    /// Pixels across the hair at which its strands join its cards
+    pub strand_pixels: f32
+    /// From fine to coarse
+    pub steps: Vec<ModelStep>
+}
+
+pub fn Model.none() -> Model {
+    Model {
+        source: "", mesh_id: "", vertex_base: 0u32, vertex_count: 0u32, detail_vertex_count: 0u32, detail: .None, page: .None
+        pieces: [], rig: world.Rig.none(), correction: .None, strand_pixels: 0.0f32, steps: []
+    }
+}
+
+/// Which mesh of a model to draw: the one that is always there, or a level of the finer one.
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Base
+    /// 0 is the finest
+    Fine { step: u64 }
+}
+
+/// The level for a model so many pixels wide. `last` is the one that was drawn before, which stays
+/// until the size is clearly past it. `compact` views change at larger sizes.
+@deterministic
+pub fn Model.level(m: Model, pixels: f32, compact: bool, last: Level) -> Level {
+    let .Some(d) = m.detail else { return .Base }
+    let more = if compact { 1.23f32 } else { 1.0f32 }
+    let was = match last { .Base => m.steps.len(), .Fine { step } => step }
+    if !(pixels >= d.threshold * more * (if last is .Fine { .. } { 0.82f32 } else { 1.0f32 })) { return .Base }
+    for back in 0u64..m.steps.len() {
+        let i = m.steps.len() - 1u64 - back
+        if pixels / more < m.steps[i].below * (if i < was { 1.0f32 } else { 0.82f32 }) { return .Fine { step: i + 1u64 } }
+    }
+    .Fine { step: 0u64 }
+}
+
+/// First index and count of a piece in the mesh of a level.
+pub fn Model.range(m: Model, level: Level, piece: u64) -> [u32; 2] {
+    match level {
+        .Base => [m.pieces[piece].first, m.pieces[piece].count]
+        .Fine { step } => {
+            if step > 0u64 { return m.steps[step - 1u64].ranges[piece] }
+            match m.detail { .Some(d) => d.ranges[piece], .None => [0u32; 2] }
+        }
+    }
+}
+
+/// What a piece wears at a level.
+pub fn Piece.finish(p: Piece, level: Level) -> view Finish {
+    let at = match level { .Base => p.level_materials.len(), .Fine { step } => step }
+    if at == 0u64 || at > p.level_materials.len() { return p.material }
+    match p.level_materials[at - 1u64] { .Some(own) => own, .None => p.material }
+}
+
+/// A model with its meshes and textures.
+pub struct ModelFile {
+    pub model: Model
+    pub stream: VisualStream
+    pub detail: VisualStream
+    /// The tiles of each texture, as `parse_material_stream` reads them
+    pub maps: Vec<Vec<u8>>
+}
+
+priv fn wrong(what: str) -> ArtError { .InvalidData(what.clone()) }
+
+/// Reads and checks a file.
+pub fn ModelFile.read(bytes: [u8]) -> ModelFile fails { ArtError } {
+    if bytes.len() < 20u64 { fail .Truncated("a model without a head") }
+    if !starts_with4(bytes, 86u8, 77u8, 68u8, 49u8) { fail .Unsupported("no model of this version") }
+    let at = 20u64
+    let lengths: [u64; 4] = [read_u32_le(bytes, 4u64).to_u64(), read_u32_le(bytes, 8u64).to_u64(), read_u32_le(bytes, 12u64).to_u64(), read_u32_le(bytes, 16u64).to_u64()]
+    if lengths[3u64] > MAX_LAYERS { fail .LimitExceeded("more textures than fit") }
+    if at + lengths[0u64] + lengths[1u64] + lengths[2u64] > bytes.len() { fail .Truncated("a model that ends too early") }
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes[at..(at + lengths[0u64])])) else { fail wrong("its description is no text") }
+    at += lengths[0u64]
+    let issues = Vec.new<world.Issue>()
+    let model = Model.none()
+    if world.Fields.of_text(text, "model", mut issues) is .Some(f) { model = Model.of_fields(move f, mut issues) }
+    if !issues.is_empty() { fail .InvalidData("${issues[0u64].path} ${issues[0u64].message}") }
+    let stream = VisualStream.read_for(bytes[at..(at + lengths[1u64])], true)?
+    at += lengths[1u64]
+    let detail = VisualStream.read_for(bytes[at..(at + lengths[2u64])], true)?
+    at += lengths[2u64]
+    if model.fault(stream, detail) is .Some(said) { fail wrong(said) }
+    let maps = Vec.with_capacity<Vec<u8>>(lengths[3u64])
+    for _ in 0u64..lengths[3u64] {
+        if at + 4u64 > bytes.len() { fail .Truncated("a model that ends too early") }
+        let long = read_u32_le(bytes, at).to_u64()
+        at += 4u64
+        if at + long > bytes.len() { fail .Truncated("a model that ends too early") }
+        let own = Vec.with_capacity<u8>(long)
+        push_slice(mut own, bytes[at..(at + long)])
+        maps.push(move own)
+        at += long
+    }
+    if at != bytes.len() { fail wrong("more after its last texture") }
+    ModelFile { model: move model, stream: move stream, detail: move detail, maps: move maps }
+}
+
+pub fn ModelFile.write(m: ModelFile) -> Vec<u8> {
+    let text = m.model.to_json()
+    let words: [u8] = text
+    let out = Vec.with_capacity<u8>(20u64 + words.len() + m.stream.byte_len() + m.detail.byte_len())
+    for c in [86u8, 77u8, 68u8, 49u8] { out.push(c) }
+    for n in [words.len(), m.stream.byte_len(), m.detail.byte_len(), m.maps.len()] { push_u32_le(mut out, n.to_u32()) }
+    push_slice(mut out, words)
+    m.stream.write(mut out)
+    m.detail.write(mut out)
+    for i in 0u64..m.maps.len() {
+        push_u32_le(mut out, m.maps[i].len().to_u32())
+        push_slice(mut out, m.maps[i].view_of())
+    }
+    out
+}
+
+/// What keeps a model from being drawn from these meshes.
+priv fn Model.fault(m: Model, base: VisualStream, fine: VisualStream) -> Option<str> {
+    if m.pieces.is_empty() || m.pieces.len() > NATIVE_MAX_PARTS { return .Some("a model without pieces, or with too many") }
+    if m.mesh_id.is_empty() {
+        if m.vertex_base != 0u32 || m.vertex_count != 0u32 || m.detail_vertex_count != 0u32 { return .Some("vertices without the name of their mesh") }
+    } else {
+        if m.mesh_id.len() != 64u64 || m.vertex_count == 0u32 || m.vertex_base.to_u64() + m.vertex_count.to_u64() > base.vertices.len()
+            || !(m.detail is .None) != (m.detail_vertex_count > 0u32) || m.detail_vertex_count.to_u64() != fine.vertices.len()
+        { return .Some("the name of its mesh or the vertices of it are wrong") }
+    }
+    if m.rig.fault(base.keys.view_of()) is .Some(said) { return .Some(said) }
+    for i in 0u64..m.pieces.len() {
+        let p = m.pieces[i]
+        let end = p.first.to_u64() + p.count.to_u64()
+        if p.count == 0u32 || p.count % 3u32 != 0u32 || end > base.indices.len() { return .Some("piece ${i} has no whole triangles") }
+        if (p.node ?? 0u64) >= m.rig.nodes.len() && p.node is .Some(_) { return .Some("piece ${i} hangs on a node that is not there") }
+        if (p.skin ?? 0u64) >= m.rig.skins.len() && p.skin is .Some(_) { return .Some("piece ${i} has a skin that is not there") }
+        if !ordered_box(p.min, p.max) { return .Some("piece ${i} has no size") }
+        if p.boxes.len() > VISUAL_MAX_PROXY_BOXES || !p.slopes.is_empty() && p.slopes.len() != p.boxes.len() { return .Some("piece ${i} has too many boxes, or slopes without one") }
+        for j in 0u64..p.boxes.len() {
+            let b = p.boxes[j]
+            if !ordered_box(b[0u64], b[1u64]) { return .Some("piece ${i} has a box without a size") }
+            if j < p.slopes.len() && p.slopes[j] is .Some(s) {
+                let rise = std.f32.abs(s[0u64]) * (b[1u64][0u64] - b[0u64][0u64]) + std.f32.abs(s[1u64]) * (b[1u64][2u64] - b[0u64][2u64])
+                if !(rise <= (b[1u64][1u64] - b[0u64][1u64]) * 1.0001f32) { return .Some("piece ${i} has a slope that leaves its box") }
+            }
+        }
+        if p.material.fault() is .Some(said) { return .Some("piece ${i}: ${said}") }
+        for j in 0u64..p.level_materials.len() {
+            if p.level_materials[j] is .Some(own) { if own.fault() is .Some(said) { return .Some("piece ${i}: ${said}") } }
+        }
+        if !p.level_materials.is_empty() && (m.detail is .None || p.level_materials.len() != m.steps.len() + 1u64) { return .Some("piece ${i} has materials for other levels than there are") }
+        if (m.detail is .None || p.morph is .None) != (p.detail_morph is .None) { return .Some("piece ${i} has shapes for other meshes than there are") }
+        if m.unfit(p, base, false, p.first.to_u64(), end) { return .Some("piece ${i} has a joint or a shape that is not there") }
+    }
+    let .Some(d) = m.detail else { return if fine.vertices.is_empty() { .None } else { .Some("a finer mesh that nothing names") } }
+    if !(d.threshold >= 1.0f32 && d.threshold <= 1048576.0f32) || !fine.keys.is_empty() || !fine.packed.is_empty() { return .Some("its finer mesh is for no size, or holds curves") }
+    let (next, below) = (0u64, 100000000.0f32)
+    for level in 0u64..(m.steps.len() + 1u64) {
+        let ranges = if level == 0u64 { d.ranges.view_of() } else { m.steps[level - 1u64].ranges.view_of() }
+        if level > 0u64 {
+            let s = m.steps[level - 1u64].below
+            if !(s >= d.threshold && s < below && s <= 8192.0f32) { return .Some("its levels are not from fine to coarse") }
+            below = s
+        }
+        if ranges.len() != m.pieces.len() { return .Some("a level that lacks a piece") }
+        for i in 0u64..ranges.len() {
+            let end = next + ranges[i][1u64].to_u64()
+            if ranges[i][0u64].to_u64() != next || ranges[i][1u64] == 0u32 || ranges[i][1u64] % 3u32 != 0u32 || end > fine.indices.len() { return .Some("piece ${i} has no whole triangles in its finer mesh") }
+            if m.unfit(m.pieces[i], fine, true, next, end) { return .Some("piece ${i} has a joint or a shape that is not there") }
+            next = end
+        }
+    }
+    if next != fine.indices.len() { return .Some("triangles that no piece has") }
+    .None
+}
+
+/// Whether some of the triangles from `start` to `end` mean a joint or a shape that is not there.
+priv fn Model.unfit(m: Model, p: Piece, s: VisualStream, fine: bool, start: u64, end: u64) -> bool {
+    if p.skin is .Some(skin) {
+        let most = m.rig.skins[skin].joints.len()
+        for i in start..end {
+            let v = s.vertices[s.indices[i].to_u64()]
+            for k in 0u64..4u64 { if v.joints[k].to_u64() >= most { return true } }
+        }
+    }
+    let targets = 0u64
+    for i in 0u64..m.rig.morphs.len() { if m.rig.morphs[i].node == (p.node ?? world.MAX_RIG_NODES) { targets = m.rig.morphs[i].targets.len() } }
+    if fine {
+        match p.detail_morph { .Some(x) => x.unfit(targets, s, start, end), .None => false }
+    } else {
+        match p.morph { .Some(x) => x.unfit(targets, s, start, end), .None => false }
+    }
+}
+
+priv fn MorphSpan.unfit(x: MorphSpan, targets: u64, s: VisualStream, start: u64, end: u64) -> bool {
+    let stop = x.vertex.to_u64() + x.vertices.to_u64()
+    if targets == 0u64 || x.scales.len() != targets || !x.blocks.is_empty() && x.blocks.len() != targets || x.vertices == 0u32
+        || stop > s.vertices.len() || x.first.to_u64() + x.count() > s.deltas.len() || !x.ends.is_empty() && x.ends.len() != x.stored()
+    { return true }
+    for i in 0u64..x.scales.len() { if !(x.scales[i] >= 0.00000000000000000001f32 && x.scales[i] <= 10000000000.0f32) { return true } }
+    for i in start..end { if s.indices[i] < x.vertex || s.indices[i].to_u64() >= stop { return true } }
+    false
+}
+
+priv fn ordered_box(lo: [f32; 3], hi: [f32; 3]) -> bool {
+    for k in 0u64..3u64 { if !std.f32.is_finite(lo[k]) || !std.f32.is_finite(hi[k]) || lo[k] > hi[k] { return false } }
+    true
+}
+
+priv fn all_within(v: [f32], most: f32) -> bool {
+    for i in 0u64..v.len() { if !(v[i] >= 0.0f32 && v[i] <= most) { return false } }
+    true
+}
+
+priv fn Finish.fault(f: Finish) -> Option<str> {
+    if !all_within(f.color, 1.0f32) || !all_within(f.average, 1.0f32) || !all_within(f.glow, 4096.0f32) { return .Some("a colour is out of range") }
+    if f.emissive_average is .Some(c) { if !all_within(c, 1.0f32) { return .Some("a colour is out of range") } }
+    if f.vertex_layers is .Some(l) { for i in 0u64..4u64 { if !all_within(l[i], 1.0f32) { return .Some("a colour is out of range") } } }
+    if !all_within([f.roughness, f.metallic, f.cutoff, f.wetness, f.layer_edge[0u64], f.layer_edge[1u64]], 1.0f32) { return .Some("needs numbers from 0 to 1 in its material") }
+    if f.shading is .Some(s) { if !s.valid() { return .Some("its shading is wrong") } }
+    if f.wind is .Some(w) { if !w.valid() { return .Some("its wind is wrong") } }
+    if !std.f32.is_finite(f.repeat) || !(f.height >= 0.0f32 && f.height <= MAX_RELIEF_M) || f.height > 0.0f32 && f.relief_map is .None { return .Some("its relief is wrong") }
+    let bare = f.relief_map is .None || f.texture is .None
+    if bare && !(f.layer_map is .None && f.stretched_map is .None && f.compressed_map is .None) { return .Some("a second layer needs a texture and a relief map") }
+    for slot in [f.texture, f.emissive_map, f.relief_map, f.layer_map, f.stretched_map, f.compressed_map] {
+        if (slot ?? 0u32).to_u64() >= MAX_LAYERS { return .Some("a texture that cannot be there") }
+    }
+    .None
+}
+
+fn Model.of_fields(move f: world.Fields, mut issues: Vec<world.Issue>) -> Model {
+    let m = Model.none()
+    m.source = f.text("source", "")
+    m.mesh_id = f.text("mesh_id", "")
+    m.vertex_base = f.count("vertex_base", 0u32)
+    m.vertex_count = f.count("vertex_count", 0u32)
+    m.detail_vertex_count = f.count("detail_vertex_count", 0u32)
+    if f.object("detail") is .Some(d) {
+        m.detail = .Some(ModelDetail { page: d.count("page", 0u32), threshold: d.number("threshold", 0.0f32), ranges: d.spans("ranges") })
+        d.end([], mut issues)
+    }
+    m.page = maybe_u32(mut f, "page")
+    for g in move f.objects("pieces") { m.pieces.push(Piece.of_fields(move g, mut issues)) }
+    if f.object("rig") is .Some(r) { m.rig = world.Rig.read(move r, mut issues) }
+    m.correction = f.maybe_matrix("correction")
+    m.strand_pixels = f.number("strand_pixels", 0.0f32)
+    for g in move f.objects("steps") {
+        m.steps.push(ModelStep { below: g.number("below", 0.0f32), ranges: g.spans("ranges") })
+        g.end([], mut issues)
+    }
+    f.end([], mut issues)
+    m
+}
+
+priv fn maybe_u32(mut f: world.Fields, name: str) -> Option<u32> {
+    match f.maybe_count(name) { .Some(n) => .Some(n.to_u32()), .None => .None }
+}
+
+priv fn Piece.of_fields(move f: world.Fields, mut issues: Vec<world.Issue>) -> Piece {
+    let p = Piece { first: f.count("first", 0u32), count: f.count("count", 0u32), min: f.triple("min", [0.0f32; 3]), max: f.triple("max", [0.0f32; 3]) }
+    let boxes = f.list("boxes")
+    for i in 0u64..boxes.len() {
+        let corners = [[0.0f32; 3]; 2]
+        if !world.fill_triples(boxes[i], mut corners) { f.issue("boxes[${i}]", "needs 2 places") }
+        p.boxes.push(corners)
+    }
+    p.slopes = f.maybe_pairs("slopes")
+    p.node = f.maybe_count("node")
+    p.skin = f.maybe_count("skin")
+    if f.object("morph") is .Some(s) { p.morph = .Some(MorphSpan.of_fields(move s, mut issues)) }
+    if f.object("detail_morph") is .Some(s) { p.detail_morph = .Some(MorphSpan.of_fields(move s, mut issues)) }
+    if f.object("material") is .Some(s) { p.material = Finish.of_fields(move s, mut issues) }
+    let levels = f.list("level_materials")
+    for i in 0u64..levels.len() {
+        let v = std.mem.replace(mut levels[i], std.json.Value.Null)
+        if v is .Null { p.level_materials.push(.None); continue }
+        if world.Fields.of(move v, "${f.path}.level_materials[${i}]", mut issues) is .Some(s) { p.level_materials.push(.Some(Finish.of_fields(move s, mut issues))) }
+    }
+    p.material_name = f.maybe_text("material_name")
+    if f.has("tress") { p.tress = .Some(if f.choice("tress", ["cards", "strands"], 0u64) == 1u64 { Tress.Strands } else { Tress.Cards }) }
+    f.end([], mut issues)
+    p
+}
+
+priv fn MorphSpan.of_fields(move f: world.Fields, mut issues: Vec<world.Issue>) -> MorphSpan {
+    let s = MorphSpan { vertex: f.count("vertex", 0u32), vertices: f.count("vertices", 0u32), first: f.count("first", 0u32), scales: f.numbers("scales"), blocks: [], ends: [] }
+    for b in f.maybe_counts("blocks") { s.blocks.push(match b { .Some(n) => .Some(n.to_u32()), .None => .None }) }
+    for n in f.counts("ends") { s.ends.push(n.to_u32()) }
+    f.end([], mut issues)
+    s
+}
+
+fn Finish.of_fields(move f: world.Fields, mut issues: Vec<world.Issue>) -> Finish {
+    let m = Finish {}
+    m.color = f.quad("color", m.color)
+    m.roughness = f.number("roughness", m.roughness)
+    m.metallic = f.number("metallic", m.metallic)
+    if f.object("shading") is .Some(s) { m.shading = .Some(world.Shading.read(move s, mut issues)) }
+    m.glow = f.triple("glow", m.glow)
+    m.texture = maybe_u32(mut f, "texture")
+    m.emissive_map = maybe_u32(mut f, "emissiveMap")
+    m.relief_map = maybe_u32(mut f, "reliefMap")
+    m.height = f.number("height", m.height)
+    m.layer_map = maybe_u32(mut f, "layerMap")
+    m.layer_edge = f.pair("layerEdge", m.layer_edge)
+    m.stretched_map = maybe_u32(mut f, "stretchedMap")
+    m.compressed_map = maybe_u32(mut f, "compressedMap")
+    m.emissive_average = f.maybe_triple("emissiveAverage")
+    m.cutoff = f.number("cutoff", m.cutoff)
+    m.blend = f.flag("blend", m.blend)
+    m.repeat = f.number("repeat", m.repeat)
+    m.average = f.triple("average", m.average)
+    if f.object("wind") is .Some(g) {
+        let w = VisualWind.default()
+        w.amplitude = g.number("amplitude", w.amplitude)
+        w.flutter = g.number("flutter", w.flutter)
+        w.frequency = g.number("frequency", w.frequency)
+        m.wind = .Some(w)
+        g.end([], mut issues)
+    }
+    m.wetness = f.number("wetness", m.wetness)
+    m.load_early = f.flag("loadEarly", m.load_early)
+    m.material_ref = f.maybe_text("materialRef")
+    if f.maybe("vertexLayers") is .Some(v) {
+        let layers = [[0.0f32; 3]; 4]
+        if !world.fill_triples(v, mut layers) { f.issue("vertexLayers", "needs 4 colours") }
+        m.vertex_layers = .Some(layers)
+    }
+    f.end([], mut issues)
+    m
+}
+
+// Writing
+
+fn Model.to_json(m: Model) -> str {
+    let o = world.Written.new()
+    o.text("source", m.source)
+    if !m.mesh_id.is_empty() { o.text("mesh_id", m.mesh_id) }
+    for (name, n) in [("vertex_base", m.vertex_base), ("vertex_count", m.vertex_count), ("detail_vertex_count", m.detail_vertex_count)] {
+        if n != 0u32 { o.count(name, n.to_u64()) }
+    }
+    if m.detail is .Some(d) {
+        let p = world.Written.new()
+        p.count("page", d.page.to_u64())
+        p.number("threshold", d.threshold)
+        p.spans("ranges", d.ranges.view_of())
+        o.raw("detail", p.done())
+    }
+    if m.page is .Some(n) { o.count("page", n.to_u64()) }
+    let pieces = Vec.with_capacity<str>(m.pieces.len())
+    for i in 0u64..m.pieces.len() { pieces.push(m.pieces[i].to_json()) }
+    o.list("pieces", pieces.view_of())
+    if !m.rig.is_empty() { o.raw("rig", m.rig.to_json()) }
+    if m.correction is .Some(c) { o.numbers("correction", c.to_cols_array()) }
+    if m.strand_pixels != 0.0f32 { o.number("strand_pixels", m.strand_pixels) }
+    if !m.steps.is_empty() {
+        let steps = Vec.with_capacity<str>(m.steps.len())
+        for i in 0u64..m.steps.len() {
+            let p = world.Written.new()
+            p.number("below", m.steps[i].below)
+            p.spans("ranges", m.steps[i].ranges.view_of())
+            steps.push(p.done())
+        }
+        o.list("steps", steps.view_of())
+    }
+    o.done()
+}
+
+fn Piece.to_json(p: Piece) -> str {
+    let o = world.Written.new()
+    o.count("first", p.first.to_u64())
+    o.count("count", p.count.to_u64())
+    o.numbers("min", p.min)
+    o.numbers("max", p.max)
+    if !p.boxes.is_empty() {
+        let boxes = Vec.with_capacity<str>(p.boxes.len())
+        for i in 0u64..p.boxes.len() { boxes.push("[${world.numbers_text(p.boxes[i][0u64])},${world.numbers_text(p.boxes[i][1u64])}]") }
+        o.list("boxes", boxes.view_of())
+    }
+    if !p.slopes.is_empty() {
+        let slopes = Vec.with_capacity<str>(p.slopes.len())
+        for i in 0u64..p.slopes.len() { slopes.push(match p.slopes[i] { .Some(s) => world.numbers_text(s), .None => "null" }) }
+        o.list("slopes", slopes.view_of())
+    }
+    if p.node is .Some(n) { o.count("node", n) }
+    if p.skin is .Some(n) { o.count("skin", n) }
+    if p.morph is .Some(s) { o.raw("morph", s.to_json()) }
+    if p.detail_morph is .Some(s) { o.raw("detail_morph", s.to_json()) }
+    let worn = p.material.to_json()
+    if worn != (Finish {}).to_json() { o.raw("material", worn) }
+    if !p.level_materials.is_empty() {
+        let own = Vec.with_capacity<str>(p.level_materials.len())
+        for i in 0u64..p.level_materials.len() { own.push(match p.level_materials[i] { .Some(f) => f.to_json(), .None => "null" }) }
+        o.list("level_materials", own.view_of())
+    }
+    if p.material_name is .Some(n) { o.text("material_name", n) }
+    if p.tress is .Some(t) { o.text("tress", match t { .Cards => "cards", .Strands => "strands" }) }
+    o.done()
+}
+
+priv fn MorphSpan.to_json(s: MorphSpan) -> str {
+    let o = world.Written.new()
+    o.count("vertex", s.vertex.to_u64())
+    o.count("vertices", s.vertices.to_u64())
+    o.count("first", s.first.to_u64())
+    o.numbers("scales", s.scales.view_of())
+    if !s.blocks.is_empty() {
+        let blocks = Vec.with_capacity<str>(s.blocks.len())
+        for i in 0u64..s.blocks.len() { blocks.push(match s.blocks[i] { .Some(n) => "${n}", .None => "null" }) }
+        o.list("blocks", blocks.view_of())
+    }
+    if !s.ends.is_empty() {
+        let ends = Vec.with_capacity<str>(s.ends.len())
+        for i in 0u64..s.ends.len() { ends.push("${s.ends[i]}") }
+        o.list("ends", ends.view_of())
+    }
+    o.done()
+}
+
+fn Finish.to_json(f: Finish) -> str {
+    let o = world.Written.new()
+    o.numbers("color", f.color)
+    o.number("roughness", f.roughness)
+    o.number("metallic", f.metallic)
+    if f.shading is .Some(s) { o.raw("shading", s.to_json()) }
+    o.numbers("glow", f.glow)
+    // The first two are always there.
+    let map = |mut to: world.Written, name: str, n: Option<u32>, always: bool| {
+        if n is .Some(x) { to.count(name, x.to_u64()) } else if always { to.raw(name, "null") }
+    }
+    map(mut o, "texture", f.texture, true)
+    map(mut o, "emissiveMap", f.emissive_map, true)
+    map(mut o, "reliefMap", f.relief_map, false)
+    if f.height != 0.0f32 { o.number("height", f.height) }
+    map(mut o, "layerMap", f.layer_map, false)
+    if f.layer_edge != [0.0f32; 2] { o.numbers("layerEdge", f.layer_edge) }
+    map(mut o, "stretchedMap", f.stretched_map, false)
+    map(mut o, "compressedMap", f.compressed_map, false)
+    if f.emissive_average is .Some(c) { o.numbers("emissiveAverage", c) }
+    o.number("cutoff", f.cutoff)
+    o.raw("blend", if f.blend { "true" } else { "false" })
+    o.number("repeat", f.repeat)
+    o.numbers("average", f.average)
+    if f.wind is .Some(w) {
+        let p = world.Written.new()
+        p.number("amplitude", w.amplitude)
+        p.number("flutter", w.flutter)
+        p.number("frequency", w.frequency)
+        o.raw("wind", p.done())
+    }
+    if f.wetness != 1.0f32 { o.number("wetness", f.wetness) }
+    if f.load_early { o.raw("loadEarly", "true") }
+    if f.material_ref is .Some(id) { o.text("materialRef", id) }
+    if f.vertex_layers is .Some(l) {
+        let rows = Vec.with_capacity<str>(4u64)
+        for i in 0u64..4u64 { rows.push(world.numbers_text(l[i])) }
+        o.list("vertexLayers", rows.view_of())
+    }
+    o.done()
+}

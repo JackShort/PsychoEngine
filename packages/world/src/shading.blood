@@ -1,0 +1,387 @@
+/// How a surface answers light: one of eight families, with a coat, fibres and a mask over it.
+///
+/// `Shading.packed` and `Shading.pack_slab` are the words that `main.wgsl` reads.
+namespace world
+
+/// Radius of the iris in texture space, from the centre of the map
+pub const SHADING_IRIS: f32 = 0.16f32
+/// Depth of the iris below the cornea's apex, as a share of the iris radius
+pub const SHADING_IRIS_DEPTH: f32 = 0.45f32
+/// The furthest that a surface may move its vertices, in metres
+pub const MAX_DISPLACEMENT_M: f32 = 0.25f32
+/// Waves per metre of such movement without a number of its own
+pub const DEFAULT_DISPLACEMENT_FREQUENCY: f32 = 4.0f32
+
+/// In the order of their numbers in the shaders
+@derive(Copy, Eq, Show)
+pub enum ShadingFamily {
+    Standard
+    Clearcoat
+    Glass
+    Skin
+    Hair
+    Fabric
+    Foliage
+    /// A cornea over a recessed iris, centred on the material's texture
+    Eye
+}
+
+/// Its number in the shaders.
+@inline
+@deterministic
+pub fn ShadingFamily.index(f: ShadingFamily) -> u64 {
+    match f {
+        .Standard => 0u64
+        .Clearcoat => 1u64
+        .Glass => 2u64
+        .Skin => 3u64
+        .Hair => 4u64
+        .Fabric => 5u64
+        .Foliage => 6u64
+        .Eye => 7u64
+    }
+}
+
+priv fn share(x: f32) -> bool { x >= 0.0f32 && x <= 1.0f32 }
+priv fn shares(c: [f32; 3]) -> bool { share(c[0u64]) && share(c[1u64]) && share(c[2u64]) }
+priv fn held(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+
+/// A clear layer over the surface. What passes it is less by what it reflects.
+@derive(Copy, Eq, Show)
+pub struct CoatSlab {
+    pub weight: f32 = 1.0f32
+    pub roughness: f32 = 0.12f32
+    pub ior: f32 = 1.5f32
+    /// Linear colour of light that passes it, for coloured lacquer
+    pub tint: Option<[f32; 3]> = .None
+    /// How far it follows the relief of the surface: 0 lies smooth over it, 1 as without a number
+    pub normal_scale: Option<f32> = .None
+}
+
+pub fn CoatSlab.default() -> CoatSlab { CoatSlab {} }
+
+@deterministic
+pub fn CoatSlab.valid(c: CoatSlab) -> bool {
+    share(c.weight) && share(c.roughness) && c.ior >= 1.0f32 && c.ior <= 2.5f32
+        && (match c.tint { .Some(t) => shares(t), .None => true })
+        && share(c.normal_scale ?? 1.0f32)
+}
+
+/// Reflectance head on.
+@deterministic
+pub fn CoatSlab.f0(c: CoatSlab) -> f32 {
+    let k = (c.ior - 1.0f32) / (c.ior + 1.0f32)
+    k * k
+}
+
+@deterministic
+pub fn CoatSlab.fresnel(c: CoatSlab, nov: f32) -> f32 {
+    let f0 = c.f0()
+    let om = 1.0f32 - held(nov)
+    let om2 = om * om
+    f0 + (1.0f32 - f0) * (om2 * om2 * om)
+}
+
+/// The share of light, by colour, that reaches what lies under it.
+@deterministic
+pub fn CoatSlab.transmittance(c: CoatSlab, nov: f32) -> [f32; 3] {
+    let w = held(c.weight)
+    let t = held(1.0f32 - w * c.fresnel(nov))
+    let tint = c.tint ?? [1.0f32; 3]
+    [
+        t * (1.0f32 - w + w * held(tint[0u64])),
+        t * (1.0f32 - w + w * held(tint[1u64])),
+        t * (1.0f32 - w + w * held(tint[2u64])),
+    ]
+}
+
+/// Fine fibres on the surface and below a coat: velvet, dust, moss, down.
+@derive(Copy, Eq, Show)
+pub struct SheenSlab {
+    pub weight: f32 = 1.0f32
+    pub roughness: f32 = 0.5f32
+    /// Linear
+    pub color: [f32; 3] = [1.0f32; 3]
+}
+
+pub fn SheenSlab.default() -> SheenSlab { SheenSlab {} }
+
+@deterministic
+pub fn SheenSlab.valid(s: SheenSlab) -> bool { share(s.weight) && share(s.roughness) && shares(s.color) }
+
+/// What decides where the second layer of a material lies.
+@derive(Copy, Eq, Show)
+pub enum BlendMaskMode {
+    /// The mask in the relief map
+    Scalar
+    /// The height in the relief map: hollows fill first
+    Height
+    /// How far a face looks up, for snow, moss or dust
+    Slope
+    HeightSlope
+    /// The red of the vertex colours
+    VertexR
+    /// Broad noise in the world
+    Noise
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlendMask {
+    pub mode: BlendMaskMode = .Scalar
+    /// How sharp its edge is
+    pub contrast: f32 = 0.5f32
+    /// How far up a face has to look, from -1 to 1
+    pub slope_bias: f32 = 0.5f32
+    pub slope_sharpness: f32 = 0.5f32
+    /// Into hollows below 0, onto ridges above it
+    pub height_bias: f32 = 0.0f32
+}
+
+@deterministic
+pub fn BlendMask.valid(m: BlendMask) -> bool {
+    share(m.contrast) && m.slope_bias >= -1.0f32 && m.slope_bias <= 1.0f32
+        && share(m.slope_sharpness) && m.height_bias >= -1.0f32 && m.height_bias <= 1.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shading {
+    pub family: ShadingFamily = .Standard
+    pub weight: f32 = 1.0f32
+    pub roughness: f32 = 0.18f32
+    pub ior: f32 = 1.5f32
+    /// Of an eye: the radius of the iris in texture space
+    pub iris: Option<f32> = .None
+    /// Of an eye: how deep the iris lies, as a share of its radius
+    pub depth: Option<f32> = .None
+    /// Of skin: how strongly it reflects, whatever its depth
+    pub skin_specular: Option<f32> = .None
+    pub coat: Option<CoatSlab> = .None
+    pub sheen: Option<SheenSlab> = .None
+    pub blend_mask: Option<BlendMask> = .None
+    /// How far noise moves the surface out and in, in metres
+    pub displacement_scale: Option<f32> = .None
+    /// Waves of that noise per metre
+    pub displacement_frequency: Option<f32> = .None
+    /// Of the standard family: metal that scatters nothing, as real metal does. Without it a full
+    /// metal keeps 30 percent of the light of a matte surface.
+    pub conductor: Option<bool> = .None
+    /// False keeps it out of every shadow map, for clear glass and the like
+    pub casts_shadow: Option<bool> = .None
+}
+
+pub fn Shading.default() -> Shading { Shading {} }
+
+priv fn in_range(x: Option<f32>, lo: f32, hi: f32) -> bool {
+    match x { .Some(v) => v >= lo && v <= hi, .None => true }
+}
+
+@deterministic
+pub fn Shading.valid(s: Shading) -> bool {
+    share(s.weight) && share(s.roughness) && s.ior >= 1.0f32 && s.ior <= 2.5f32
+        && (s.family == .Eye || s.iris is .None && s.depth is .None)
+        && in_range(s.iris, 0.05f32, 0.5f32) && in_range(s.depth, 0.0f32, 1.0f32)
+        && (s.family == .Skin || s.skin_specular is .None) && in_range(s.skin_specular, 0.0f32, 1.0f32)
+        && (s.family == .Standard || !(s.conductor ?? false))
+        && (match s.coat { .Some(c) => c.valid(), .None => true })
+        && (match s.sheen { .Some(x) => x.valid(), .None => true })
+        && (match s.blend_mask { .Some(m) => m.valid(), .None => true })
+        && in_range(s.displacement_scale, 0.0f32, MAX_DISPLACEMENT_M)
+        && in_range(s.displacement_frequency, 0.5f32, 32.0f32)
+}
+
+/// Whether a clear layer lies over the surface, as on car paint and lacquer.
+@deterministic
+pub fn Shading.coated(s: Shading) -> bool {
+    if s.family == .Clearcoat && s.weight > 0.0f32 { return true }
+    match s.coat { .Some(c) => c.weight > 0.0f32, .None => false }
+}
+
+/// Whether anything of `pack_slab` counts.
+@deterministic
+pub fn Shading.has_slab(s: Shading) -> bool {
+    let coat = match s.coat { .Some(c) => c.weight > 0.0f32, .None => false }
+    let sheen = match s.sheen { .Some(x) => x.weight > 0.0f32, .None => false }
+    coat || sheen || !(s.blend_mask is .None) || (s.displacement_scale ?? 0.0f32) > 0.0f32
+}
+
+priv fn steps(x: f32, most: f32) -> u32 { std.f32.round(held(x) * most).to_u32() }
+priv fn least(x: u32, low: u32) -> u32 { if x < low { low } else { x } }
+
+/// The family with its numbers in 24 bits, above the texture in a word of an object.
+@deterministic
+pub fn Shading.packed(s: Shading) -> u32 {
+    // The standard family has no layer, so one step of its weight marks a conductor. Wind takes
+    // the bits above.
+    if s.family == .Standard { return if s.conductor ?? false { 8u32 } else { 0u32 } }
+    if s.weight <= 0.0f32 { return 0u32 }
+    // An eye is always smooth and holds its iris in those two fields. Skin takes the width of its
+    // reflections from its texture, so that field holds their strength.
+    let (weight, roughness) = match s.family {
+        .Eye => ((s.iris ?? SHADING_IRIS) / 0.5f32, s.depth ?? SHADING_IRIS_DEPTH)
+        .Skin => (s.weight, s.skin_specular ?? 1.0f32)
+        _ => (s.weight, s.roughness)
+    }
+    s.family.index().to_u32()
+        | (least(steps(weight, 127.0f32), 1u32) << 3u32)
+        | (steps(roughness, 127.0f32) << 10u32)
+        | (steps((s.ior - 1.0f32) / 1.5f32, 127.0f32) << 17u32)
+}
+
+priv fn rgb5(c: [f32; 3]) -> u32 {
+    let q = |v: f32| std.f32.round(std.f32.sqrt(held(v)) * 31.0f32).to_u32()
+    q(c[0u64]) | (q(c[1u64]) << 5u32) | (q(c[2u64]) << 10u32)
+}
+
+/// Coat, fibres, mask and movement in four words, all 0 where there is none of them.
+@deterministic
+pub fn Shading.pack_slab(s: Shading) -> [u32; 4] {
+    if !s.has_slab() { return [0u32; 4] }
+    let (coat, tint) = (0u32, rgb5([1.0f32; 3]))
+    if s.coat is .Some(c) && c.weight > 0.0f32 {
+        coat = least(steps(c.weight, 255.0f32), 1u32) | (steps(c.roughness, 255.0f32) << 8u32)
+            | (steps((c.ior - 1.0f32) / 1.5f32, 255.0f32) << 16u32) | (steps(c.normal_scale ?? 1.0f32, 255.0f32) << 24u32)
+        tint = rgb5(c.tint ?? [1.0f32; 3])
+    }
+    let (sheen, color) = (0u32, 0u32)
+    if s.sheen is .Some(x) && x.weight > 0.0f32 {
+        sheen = least(steps(x.weight, 255.0f32), 1u32) | (steps(x.roughness, 255.0f32) << 8u32)
+        color = rgb5(x.color)
+    }
+    let mask = 0u32
+    if s.blend_mask is .Some(m) {
+        let mode = match m.mode { .Scalar => 0u32, .Height => 1u32, .Slope => 2u32, .HeightSlope => 3u32, .VertexR => 4u32, .Noise => 5u32 }
+        mask = mode | (steps(m.contrast, 127.0f32) << 3u32) | (steps((m.slope_bias + 1.0f32) * 0.5f32, 127.0f32) << 10u32)
+            | (steps(m.slope_sharpness, 127.0f32) << 17u32) | (steps((m.height_bias + 1.0f32) * 0.5f32, 127.0f32) << 24u32) | 0x80000000u32
+    }
+    let moves = s.displacement_scale ?? 0.0f32
+    let far = if moves > 0.0f32 { least(steps(moves / MAX_DISPLACEMENT_M, 2047.0f32), 1u32) } else { 0u32 }
+    let often = std.f32.round(pe_math.f32_clamp(s.displacement_frequency ?? DEFAULT_DISPLACEMENT_FREQUENCY, 0.5f32, 32.0f32) * 2.0f32).to_u32() - 1u32
+    [coat, sheen | (tint << 16u32), mask, far | (often << 11u32) | (color << 17u32)]
+}
+
+/// How much light passes glass, seen at a slant.
+@deterministic
+pub fn Shading.transmission(s: Shading) -> f32 {
+    if s.family != .Glass { return 0.0f32 }
+    let k = (s.ior - 1.0f32) / (s.ior + 1.0f32)
+    s.weight * (1.0f32 - k * k) * 0.91f32
+}
+
+/// The share of the light of a sun or lamp that stops at a piece of this linear colour. Coloured
+/// glass takes what the view through it loses head on, see `refraction` in main.wgsl.
+@deterministic
+pub fn Shading.blocked(s: Shading, color: [f32; 3]) -> f32 {
+    let clear = s.transmission()
+    if clear <= 0.0f32 { return 1.0f32 }
+    let depth = 0.18f32 + (0.43f32 - 0.18f32) * s.weight
+    let through = |c: f32| std.f32.pow(pe_math.f32_clamp(c, 0.05f32, 0.995f32), depth)
+    1.0f32 - clear * (0.2126f32 * through(color[0u64]) + 0.7152f32 * through(color[1u64]) + 0.0722f32 * through(color[2u64]))
+}
+
+/// How much of a shadow a piece throws. Glass that lets four fifths of the light through throws
+/// none: that is what clear glass loses at its faces. From there the shadow deepens evenly.
+@deterministic
+pub fn Shading.shade(s: Shading, color: [f32; 3]) -> f32 {
+    pe_math.f32_max(1.0f32 - (1.0f32 - s.blocked(color)) / 0.8f32, 0.0f32)
+}
+
+/// A shading from its fields in a project or a model.
+pub fn Shading.read(move f: Fields, mut issues: Vec<Issue>) -> Shading {
+    f.needs(["family"])
+    let families: [ShadingFamily; 8] = [.Standard, .Clearcoat, .Glass, .Skin, .Hair, .Fabric, .Foliage, .Eye]
+    let names = ["standard", "clearcoat", "glass", "skin", "hair", "fabric", "foliage", "eye"]
+    let s = Shading { family: families[f.choice("family", names, 0u64)] }
+    s.weight = f.within("weight", s.weight, 0.0f32, 1.0f32)
+    s.roughness = f.within("roughness", s.roughness, 0.0f32, 1.0f32)
+    s.ior = f.within("ior", s.ior, 1.0f32, 2.5f32)
+    s.iris = f.maybe_within("iris", 0.05f32, 0.5f32)
+    s.depth = f.maybe_within("depth", 0.0f32, 1.0f32)
+    s.skin_specular = f.maybe_within("skinSpecular", 0.0f32, 1.0f32)
+    if s.family != .Eye {
+        if s.iris is .Some(_) { f.issue("iris", "belongs to an eye") }
+        if s.depth is .Some(_) { f.issue("depth", "belongs to an eye") }
+    }
+    if s.family != .Skin && s.skin_specular is .Some(_) { f.issue("skinSpecular", "belongs to skin") }
+    if f.object("coat") is .Some(g) {
+        let c = CoatSlab {}
+        c.weight = g.within("weight", c.weight, 0.0f32, 1.0f32)
+        c.roughness = g.within("roughness", c.roughness, 0.0f32, 1.0f32)
+        c.ior = g.within("ior", c.ior, 1.0f32, 2.5f32)
+        if g.has("tint") { c.tint = .Some(linear_shares(mut g, "tint")) }
+        c.normal_scale = g.maybe_within("normalScale", 0.0f32, 1.0f32)
+        s.coat = .Some(c)
+        g.end([], mut f.found)
+    }
+    if f.object("sheen") is .Some(g) {
+        let x = SheenSlab {}
+        x.weight = g.within("weight", x.weight, 0.0f32, 1.0f32)
+        x.roughness = g.within("roughness", x.roughness, 0.0f32, 1.0f32)
+        x.color = linear_shares(mut g, "color")
+        s.sheen = .Some(x)
+        g.end([], mut f.found)
+    }
+    if f.object("blendMask") is .Some(g) {
+        let modes: [BlendMaskMode; 6] = [.Scalar, .Height, .Slope, .HeightSlope, .VertexR, .Noise]
+        let m = BlendMask { mode: modes[g.choice("mode", ["scalar", "height", "slope", "heightSlope", "vertexR", "noise"], 0u64)] }
+        m.contrast = g.within("contrast", m.contrast, 0.0f32, 1.0f32)
+        m.slope_bias = g.within("slopeBias", m.slope_bias, -1.0f32, 1.0f32)
+        m.slope_sharpness = g.within("slopeSharpness", m.slope_sharpness, 0.0f32, 1.0f32)
+        m.height_bias = g.within("heightBias", m.height_bias, -1.0f32, 1.0f32)
+        s.blend_mask = .Some(m)
+        g.end([], mut f.found)
+    }
+    s.displacement_scale = f.maybe_within("displacementScale", 0.0f32, MAX_DISPLACEMENT_M)
+    s.displacement_frequency = f.maybe_within("displacementFrequency", 0.5f32, 32.0f32)
+    s.conductor = f.maybe_flag("conductor")
+    if s.conductor is .Some(true) && s.family != .Standard { f.issue("conductor", "belongs to the standard family") }
+    s.casts_shadow = f.maybe_flag("castsShadow")
+    f.end([], mut issues)
+    s
+}
+
+/// Its fields as `Shading.read` takes them.
+pub fn Shading.to_json(s: Shading) -> str {
+    let families = ["standard", "clearcoat", "glass", "skin", "hair", "fabric", "foliage", "eye"]
+    let o = Written.new()
+    o.text("family", families[s.family.index()])
+    o.number("weight", s.weight)
+    o.number("roughness", s.roughness)
+    o.number("ior", s.ior)
+    for (name, x) in [("iris", s.iris), ("depth", s.depth), ("skinSpecular", s.skin_specular)] { if x is .Some(v) { o.number(name, v) } }
+    if s.coat is .Some(c) {
+        let p = Written.new()
+        p.number("weight", c.weight)
+        p.number("roughness", c.roughness)
+        p.number("ior", c.ior)
+        if c.tint is .Some(t) { p.numbers("tint", t) }
+        if c.normal_scale is .Some(x) { p.number("normalScale", x) }
+        o.raw("coat", p.done())
+    }
+    if s.sheen is .Some(c) {
+        let p = Written.new()
+        p.number("weight", c.weight)
+        p.number("roughness", c.roughness)
+        p.numbers("color", c.color)
+        o.raw("sheen", p.done())
+    }
+    if s.blend_mask is .Some(m) {
+        let p = Written.new()
+        p.text("mode", match m.mode { .Scalar => "scalar", .Height => "height", .Slope => "slope", .HeightSlope => "heightSlope", .VertexR => "vertexR", .Noise => "noise" })
+        p.number("contrast", m.contrast)
+        p.number("slopeBias", m.slope_bias)
+        p.number("slopeSharpness", m.slope_sharpness)
+        p.number("heightBias", m.height_bias)
+        o.raw("blendMask", p.done())
+    }
+    for (name, x) in [("displacementScale", s.displacement_scale), ("displacementFrequency", s.displacement_frequency)] { if x is .Some(v) { o.number(name, v) } }
+    for (name, x) in [("conductor", s.conductor), ("castsShadow", s.casts_shadow)] { if x is .Some(v) { o.raw(name, if v { "true" } else { "false" }) } }
+    o.done()
+}
+
+/// A linear colour, white where there is none.
+priv fn linear_shares(mut f: Fields, name: str) -> [f32; 3] {
+    let c = f.triple(name, [1.0f32; 3])
+    if shares(c) { return c }
+    f.issue(name, "needs 3 numbers from 0 to 1")
+    [1.0f32; 3]
+}

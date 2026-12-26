@@ -1,0 +1,476 @@
+/// The nodes, skins and clips of a model from a file, and where they stand at a time.
+///
+/// Time comes from who plays a clip, so a pose never depends on how often one looks or on what was
+/// looked at before.
+namespace world
+
+pub const MAX_RIG_NODES: u64 = 65536u64
+pub const MAX_RIG_CLIPS: u64 = 4096u64
+/// Joints of all skins of a model
+pub const MAX_RIG_JOINTS: u64 = 1048575u64
+pub const MAX_MORPH_TARGETS: u64 = 2048u64
+pub const MAX_MORPH_ROWS: u64 = 1048576u64
+
+/// A value of a curve at a time. Cubic curves have three for each time: the slope that leads in,
+/// the value and the slope that leads out.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct RigKey {
+    pub time: f32
+    pub value: [f32; 4]
+}
+
+/// What of a node a curve moves
+@derive(Copy, Eq, Show)
+pub enum RigPath {
+    Translation
+    Rotation
+    Scale
+    /// Up to four shapes, from the one with this number
+    Weights { first: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RigCurve {
+    Step
+    Linear
+    Cubic
+}
+
+/// One curve of a clip: `count` times from the key `first`.
+@derive(Copy, Eq, Show)
+pub struct RigChannel {
+    pub node: u64
+    pub path: RigPath
+    pub curve: RigCurve
+    pub first: u64
+    pub count: u64
+}
+
+pub struct RigClip {
+    pub name: str
+    /// In seconds
+    pub length: f32
+    pub channels: Vec<RigChannel>
+}
+
+pub struct RigNode {
+    pub name: str
+    /// An earlier node
+    pub parent: Option<u64>
+    pub rest: BoneTrs
+    /// Instead of `rest`, for a node that no curve moves
+    pub matrix: Option<pe_math.Mat4>
+}
+
+pub struct RigSkin {
+    /// The nodes that the numbers in the vertices mean
+    pub joints: Vec<u64>
+    pub inverse: Vec<pe_math.Mat4>
+}
+
+/// A shape that a face or body can take, and how far it does without a clip.
+pub struct MorphTarget {
+    pub name: str
+    pub weight: f32
+    /// How far it stretches or, below 0, compresses the four wrinkle regions of a skin
+    pub wrinkle: [f32; 4]
+}
+
+pub struct MorphRow {
+    pub node: u64
+    pub targets: Vec<MorphTarget>
+}
+
+pub struct Rig {
+    pub nodes: Vec<RigNode>
+    pub skins: Vec<RigSkin>
+    pub clips: Vec<RigClip>
+    /// First word and count of the packed curves of each clip, empty if no clip has any
+    pub packed: Vec<[u32; 2]>
+    /// In the order of their nodes
+    pub morphs: Vec<MorphRow>
+}
+
+pub fn Rig.none() -> Rig { Rig { nodes: [], skins: [], clips: [], packed: [], morphs: [] } }
+
+pub fn Rig.is_empty(r: Rig) -> bool { r.nodes.is_empty() && r.skins.is_empty() && r.clips.is_empty() }
+
+/// The number of a node by its name, if no other has it, or by `#12`.
+pub fn Rig.node(r: Rig, label: str) -> Option<u64> {
+    if label.starts_with("#") {
+        let n: Option<u64> = try std.num.parse_u64(label[1u64..label.len()])
+        if n is .Some(i) { return if i < r.nodes.len() { .Some(i) } else { .None } }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..r.nodes.len() {
+        if r.nodes[i].name != label { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+pub fn Rig.clip(r: Rig, name: str) -> Option<u64> {
+    for i in 0u64..r.clips.len() { if r.clips[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where everything stands, from the origin of the model.
+pub struct RigPose {
+    pub nodes: Vec<pe_math.Mat4>
+    /// The joints of all skins, which move a vertex from where it was modelled
+    pub joints: Vec<pe_math.Mat4>
+    /// The first joint of each skin
+    pub starts: Vec<u64>
+    /// The weights of the shapes, a row for each of `Rig.morphs`
+    pub weights: Vec<Vec<f32>>
+}
+
+/// As it was modelled, or at `seconds` of a clip.
+@deterministic
+pub fn Rig.pose(r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping: bool) -> RigPose {
+    let locals = Vec.with_capacity<BoneTrs>(r.nodes.len())
+    for i in 0u64..r.nodes.len() { locals.push(r.nodes[i].rest) }
+    let weights = Vec.with_capacity<Vec<f32>>(r.morphs.len())
+    for i in 0u64..r.morphs.len() {
+        let row = Vec.with_capacity<f32>(r.morphs[i].targets.len())
+        for j in 0u64..r.morphs[i].targets.len() { row.push(r.morphs[i].targets[j].weight) }
+        weights.push(move row)
+    }
+    if clip is .Some(n) && n < r.clips.len() {
+        let time = r.clips[n].at(seconds, looping)
+        for i in 0u64..r.clips[n].channels.len() {
+            let c = r.clips[n].channels[i]
+            let v = c.sample(keys, time)
+            match c.path {
+                .Translation => { locals[c.node].translation = [v[0u64], v[1u64], v[2u64]] }
+                .Scale => { locals[c.node].scale = [v[0u64], v[1u64], v[2u64]] }
+                .Rotation => { locals[c.node].rotation = v }
+                .Weights { first } => {
+                    for j in 0u64..r.morphs.len() {
+                        if r.morphs[j].node != c.node { continue }
+                        for k in 0u64..4u64 {
+                            let at = first.to_u64() + k
+                            if at < weights[j].len() { weights[j][at] = pe_math.f32_clamp(v[k], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nodes = Vec.with_capacity<pe_math.Mat4>(r.nodes.len())
+    for i in 0u64..r.nodes.len() {
+        let own = r.nodes[i].matrix ?? standing(locals[i])
+        nodes.push(match r.nodes[i].parent { .Some(p) => nodes[p].mul_mat4(own), .None => own })
+    }
+    let (joints, starts) = (Vec.new<pe_math.Mat4>(), Vec.with_capacity<u64>(r.skins.len()))
+    for i in 0u64..r.skins.len() {
+        starts.push(joints.len())
+        for j in 0u64..r.skins[i].joints.len() { joints.push(nodes[r.skins[i].joints[j]].mul_mat4(r.skins[i].inverse[j])) }
+    }
+    RigPose { nodes: move nodes, joints: move joints, starts: move starts, weights: move weights }
+}
+
+/// The matrix of a rotation that is of length 1 already.
+priv fn standing(b: BoneTrs) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(b.scale),
+        pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]),
+        pe_math.Vec3.from_array(b.translation),
+    )
+}
+
+/// The time within a clip.
+@deterministic
+pub fn RigClip.at(c: RigClip, seconds: f32, looping: bool) -> f32 {
+    if !looping || !(c.length > 0.0f32) { return pe_math.f32_clamp(seconds, 0.0f32, c.length) }
+    let rest = seconds % c.length
+    if rest < 0.0f32 { rest + c.length } else { rest }
+}
+
+priv fn RigChannel.stride(c: RigChannel) -> u64 { if c.curve == .Cubic { 3u64 } else { 1u64 } }
+
+/// The value at a time within the clip, from keys that `Rig.fault` found right.
+@deterministic
+pub fn RigChannel.sample(c: RigChannel, keys: [RigKey], time: f32) -> [f32; 4] {
+    let stride = c.stride()
+    let middle = stride / 2u64
+    // The first of its times that is later. All keys of one time are on the same side.
+    let (lo, hi) = (0u64, c.count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[c.first + mid * stride].time <= time { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return keys[c.first + middle].value }
+    let i = c.first + (lo - 1u64) * stride + middle
+    let a = keys[i].value
+    if lo == c.count || c.curve == .Step { return a }
+    let j = i + stride
+    let b = keys[j].value
+    let long = keys[j].time - keys[i].time
+    let f = pe_math.f32_clamp((time - keys[i].time) / long, 0.0f32, 1.0f32)
+    if c.curve == .Cubic {
+        let f2 = f * f
+        let f3 = f2 * f
+        let (out, into) = (keys[i + 1u64].value, keys[j - 1u64].value)
+        let v = [0.0f32; 4]
+        for k in 0u64..4u64 {
+            v[k] = a[k] * (2.0f32 * f3 - 3.0f32 * f2 + 1.0f32) + out[k] * ((f3 - 2.0f32 * f2 + f) * long)
+                + b[k] * (-2.0f32 * f3 + 3.0f32 * f2) + into[k] * ((f3 - f2) * long)
+        }
+        if c.path != .Rotation { return v }
+        let far = std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64] + v[3u64] * v[3u64])
+        let one = 1.0f32 / far
+        if !(far > 0.0f32) || !std.f32.is_finite(one) { return a }
+        return [v[0u64] * one, v[1u64] * one, v[2u64] * one, v[3u64] * one]
+    }
+    if c.path == .Rotation {
+        let q = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64]).slerp(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), f).normalize()
+        return [q.x, q.y, q.z, q.w]
+    }
+    let v = [0.0f32; 4]
+    for k in 0u64..4u64 { v[k] = a[k] * (1.0f32 - f) + b[k] * f }
+    v
+}
+
+priv fn turns(q: [f32; 4]) -> bool {
+    let sum = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    std.f32.abs(sum - 1.0f32) <= 0.0002f32
+}
+
+priv fn settled(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+/// What keeps a rig with these keys from being played.
+pub fn Rig.fault(r: Rig, keys: [RigKey]) -> Option<str> {
+    let joints = 0u64
+    for i in 0u64..r.skins.len() { joints += r.skins[i].joints.len() }
+    if r.nodes.len() > MAX_RIG_NODES || r.skins.len() > MAX_RIG_NODES || r.clips.len() > MAX_RIG_CLIPS || joints > MAX_RIG_JOINTS {
+        return .Some("more nodes, skins, clips or joints than fit")
+    }
+    for i in 0u64..r.nodes.len() {
+        let n = r.nodes[i]
+        let from = n.parent ?? 0u64
+        if n.parent is .Some(_) && from >= i { return .Some("node ${i} comes before its parent") }
+        if !turns(n.rest.rotation) || !settled(standing(n.rest)) || !settled(n.matrix ?? pe_math.Mat4.identity()) {
+            return .Some("node ${i} stands nowhere")
+        }
+    }
+    for i in 0u64..r.skins.len() {
+        let s = r.skins[i]
+        if s.joints.is_empty() || s.joints.len() != s.inverse.len() { return .Some("skin ${i} has not one matrix for each joint") }
+        for j in 0u64..s.joints.len() {
+            if s.joints[j] >= r.nodes.len() || !settled(s.inverse[j]) { return .Some("skin ${i} has a joint that is no node") }
+        }
+    }
+    let (rows, groups) = (0u64, 0u64)
+    for i in 0u64..r.morphs.len() {
+        let m = r.morphs[i]
+        rows += m.targets.len()
+        groups += (m.targets.len() + 3u64) / 4u64
+        let ordered = i == 0u64 || r.morphs[i - 1u64].node < m.node
+        if m.node >= r.nodes.len() || !ordered || m.targets.is_empty() || m.targets.len() > MAX_MORPH_TARGETS { return .Some("shapes of a node that has none") }
+        let names = std.Set.with_capacity<str>(m.targets.len())
+        for j in 0u64..m.targets.len() {
+            let t = m.targets[j]
+            if t.name.is_empty() || t.name.len() > 256u64 || !names.insert(t.name.clone()) || std.f32.abs(t.weight) > VISUAL_MORPH_LIMIT {
+                return .Some("shape ${j} of node ${m.node} has no name of its own or too large a weight")
+            }
+            for k in 0u64..4u64 { if !(std.f32.abs(t.wrinkle[k]) <= 1.0f32) { return .Some("shape ${t.name} wrinkles too far") } }
+        }
+    }
+    if rows > MAX_MORPH_ROWS { return .Some("more shapes than fit") }
+    if !r.packed.is_empty() && r.packed.len() != r.clips.len() { return .Some("packed curves without a clip") }
+    let names = std.Set.with_capacity<str>(r.clips.len())
+    for i in 0u64..r.clips.len() {
+        let c = r.clips[i]
+        if c.name.is_empty() || c.name.len() > VISUAL_MAX_CLIP_NAME || !names.insert(c.name.clone()) { return .Some("clip ${i} has no name of its own") }
+        let bare = c.channels.is_empty() && (r.packed.is_empty() || r.packed[i][1u64] == 0u32)
+        if !(c.length >= 0.0f32 && c.length <= 86400.0f32) || bare || c.channels.len() > r.nodes.len() * 3u64 + groups {
+            return .Some("clip ${c.name} has a wrong length or no curves")
+        }
+        for j in 0u64..c.channels.len() {
+            if !r.plays(c.channels[j], keys, c.length) { return .Some("curve ${j} of the clip ${c.name} is wrong") }
+        }
+    }
+    .None
+}
+
+priv fn Rig.plays(r: Rig, c: RigChannel, keys: [RigKey], length: f32) -> bool {
+    if c.node >= r.nodes.len() || c.count == 0u64 { return false }
+    match c.path {
+        .Weights { first } => {
+            let most = 0u64
+            for i in 0u64..r.morphs.len() { if r.morphs[i].node == c.node { most = r.morphs[i].targets.len() } }
+            if first % 4u32 != 0u32 || first.to_u64() >= most { return false }
+        }
+        _ => { if !(r.nodes[c.node].matrix is .None) { return false } }
+    }
+    let stride = c.stride()
+    if c.first > keys.len() || c.count > (keys.len() - c.first) / stride { return false }
+    let last = -1.0f32
+    for i in 0u64..c.count {
+        let at = c.first + i * stride
+        let key = keys[at + stride / 2u64]
+        if !(key.time >= 0.0f32 && key.time <= length && key.time > last) { return false }
+        last = key.time
+        for j in 0u64..stride { if keys[at + j].time != key.time { return false } }
+        if c.path == .Rotation && !turns(key.value) { return false }
+        if c.path is .Weights { .. } {
+            for k in 0u64..4u64 {
+                if std.f32.abs(key.value[k]) > VISUAL_MORPH_LIMIT { return false }
+                for j in 0u64..stride { if std.f32.abs(keys[at + j].value[k]) > 1000000.0f32 { return false } }
+            }
+        }
+    }
+    true
+}
+
+/// A rig from its fields in a model file.
+pub fn Rig.read(move f: Fields, mut issues: Vec<Issue>) -> Rig {
+    let r = Rig.none()
+    for g in move f.objects("nodes") {
+        let n = RigNode { name: g.text("name", ""), parent: g.maybe_count("parent"), rest: BoneTrs.identity(), matrix: .None }
+        if g.object("rest") is .Some(at) {
+            n.rest.translation = at.triple("translation", n.rest.translation)
+            n.rest.rotation = at.quad("rotation", n.rest.rotation)
+            n.rest.scale = at.triple("scale", n.rest.scale)
+            at.end([], mut f.found)
+        }
+        n.matrix = g.maybe_matrix("matrix")
+        r.nodes.push(move n)
+        g.end([], mut f.found)
+    }
+    for g in move f.objects("skins") {
+        r.skins.push(RigSkin { joints: g.counts("joints"), inverse: g.matrices("inverse") })
+        g.end([], mut f.found)
+    }
+    for g in move f.objects("clips") {
+        let c = RigClip { name: g.text("name", ""), length: g.number("length", 0.0f32), channels: [] }
+        for h in move g.objects("channels") {
+            let curves: [RigCurve; 3] = [.Step, .Linear, .Cubic]
+            let path: RigPath = .Translation
+            if h.member_is_object("path") {
+                if h.object("path") is .Some(w) {
+                    path = .Weights { first: w.count("Weights", 0u32) }
+                    w.end([], mut h.found)
+                }
+            } else {
+                let paths: [RigPath; 3] = [.Translation, .Rotation, .Scale]
+                path = paths[h.choice("path", ["Translation", "Rotation", "Scale"], 0u64)]
+            }
+            c.channels.push(RigChannel {
+                node: h.count("node", 0u32).to_u64()
+                path
+                curve: curves[h.choice("curve", ["Step", "Linear", "Cubic"], 1u64)]
+                first: h.count("first", 0u32).to_u64()
+                count: h.count("count", 0u32).to_u64()
+            })
+            h.end([], mut g.found)
+        }
+        r.clips.push(move c)
+        g.end([], mut f.found)
+    }
+    r.packed = f.spans("packed")
+    // Their nodes are the names of the members, in the order of their digits.
+    let rows = f.members("morphs")
+    for i in 0u64..rows.len() {
+        let path = "${f.path}.morphs.${rows[i].0}"
+        let node: Option<u64> = try std.num.parse_u64(rows[i].0)
+        let row = MorphRow { node: node ?? MAX_RIG_NODES, targets: [] }
+        let one = std.mem.replace(mut rows[i].1, std.json.Value.Null)
+        match move one {
+            .List { items } => {
+                for j in 0u64..items.len() {
+                    let v = std.mem.replace(mut items[j], std.json.Value.Null)
+                    if Fields.of(move v, "${path}[${j}]", mut f.found) is .Some(g) {
+                        row.targets.push(MorphTarget { name: g.text("name", ""), weight: g.number("weight", 0.0f32), wrinkle: g.quad("wrinkle", [0.0f32; 4]) })
+                        g.end([], mut f.found)
+                    }
+                }
+            }
+            _ => f.found.push(Issue { path: path.clone(), message: "needs a list" })
+        }
+        r.morphs.push(move row)
+        let at = r.morphs.len() - 1u64
+        while at > 0u64 && r.morphs[at - 1u64].node > r.morphs[at].node { r.morphs.swap(at, at - 1u64); at -= 1u64 }
+    }
+    f.end(["expressions"], mut issues)
+    r
+}
+
+/// Its fields as `Rig.read` takes them.
+pub fn Rig.to_json(r: Rig) -> str {
+    let o = Written.new()
+    let nodes = Vec.with_capacity<str>(r.nodes.len())
+    for i in 0u64..r.nodes.len() {
+        let n = r.nodes[i]
+        let (p, at) = (Written.new(), Written.new())
+        p.text("name", n.name)
+        match n.parent { .Some(k) => p.count("parent", k), .None => p.raw("parent", "null") }
+        at.numbers("translation", n.rest.translation)
+        at.numbers("rotation", n.rest.rotation)
+        at.numbers("scale", n.rest.scale)
+        p.raw("rest", at.done())
+        if n.matrix is .Some(m) { p.numbers("matrix", m.to_cols_array()) }
+        nodes.push(p.done())
+    }
+    o.list("nodes", nodes.view_of())
+    let skins = Vec.with_capacity<str>(r.skins.len())
+    for i in 0u64..r.skins.len() {
+        let (joints, inverse) = (Vec.new<str>(), Vec.new<str>())
+        for j in 0u64..r.skins[i].joints.len() { joints.push("${r.skins[i].joints[j]}") }
+        for j in 0u64..r.skins[i].inverse.len() { inverse.push(numbers_text(r.skins[i].inverse[j].to_cols_array())) }
+        let p = Written.new()
+        p.list("joints", joints.view_of())
+        p.list("inverse", inverse.view_of())
+        skins.push(p.done())
+    }
+    o.list("skins", skins.view_of())
+    let clips = Vec.with_capacity<str>(r.clips.len())
+    for i in 0u64..r.clips.len() {
+        let channels = Vec.with_capacity<str>(r.clips[i].channels.len())
+        for j in 0u64..r.clips[i].channels.len() {
+            let c = r.clips[i].channels[j]
+            let q = Written.new()
+            q.count("node", c.node)
+            match c.path {
+                .Translation => q.text("path", "Translation")
+                .Rotation => q.text("path", "Rotation")
+                .Scale => q.text("path", "Scale")
+                .Weights { first } => q.raw("path", "{\"Weights\":${first}}")
+            }
+            q.text("curve", match c.curve { .Step => "Step", .Linear => "Linear", .Cubic => "Cubic" })
+            q.count("first", c.first)
+            q.count("count", c.count)
+            channels.push(q.done())
+        }
+        let p = Written.new()
+        p.text("name", r.clips[i].name)
+        p.number("length", r.clips[i].length)
+        p.list("channels", channels.view_of())
+        clips.push(p.done())
+    }
+    o.list("clips", clips.view_of())
+    if !r.packed.is_empty() { o.spans("packed", r.packed.view_of()) }
+    if !r.morphs.is_empty() {
+        let rows = Written.new()
+        for i in 0u64..r.morphs.len() {
+            let targets = Vec.with_capacity<str>(r.morphs[i].targets.len())
+            for j in 0u64..r.morphs[i].targets.len() {
+                let t = r.morphs[i].targets[j]
+                let p = Written.new()
+                p.text("name", t.name)
+                p.number("weight", t.weight)
+                if t.wrinkle != [0.0f32; 4] { p.numbers("wrinkle", t.wrinkle) }
+                targets.push(p.done())
+            }
+            rows.list("${r.morphs[i].node}", targets.view_of())
+        }
+        o.raw("morphs", rows.done())
+    }
+    o.done()
+}

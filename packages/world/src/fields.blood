@@ -192,11 +192,69 @@ pub fn Fields.count(mut f: Fields, name: str, default: u32) -> u32 {
     f.whole(name, default.to_i64(), 0i64, 4294967295i64).to_u32()
 }
 
+pub fn Fields.maybe_count(mut f: Fields, name: str) -> Option<u64> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    if i64_of(v) is .Some(x) && x >= 0i64 && x <= 4294967295i64 { return .Some(x.to_u64()) }
+    f.issue(name, "needs a whole number from 0 to 4294967295")
+    .None
+}
+
+/// A list of whole numbers.
+pub fn Fields.counts(mut f: Fields, name: str) -> Vec<u64> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() {
+        let x = i64_of(items[i]) ?? -1i64
+        if x >= 0i64 && x <= 4294967295i64 { out.push(x.to_u64()) } else { f.issue("${name}[${i}]", "needs a whole number from 0 to 4294967295") }
+    }
+    out
+}
+
+/// The same with some left out as `null`.
+pub fn Fields.maybe_counts(mut f: Fields, name: str) -> Vec<Option<u64>> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<Option<u64>>(items.len())
+    for i in 0u64..items.len() {
+        if items[i] is .Null { out.push(.None); continue }
+        let x = i64_of(items[i]) ?? -1i64
+        if x < 0i64 || x > 4294967295i64 { f.issue("${name}[${i}]", "needs a whole number from 0 to 4294967295") }
+        out.push(.Some(if x < 0i64 { 0u64 } else { x.to_u64() }))
+    }
+    out
+}
+
+/// A list of places with what they hold: a first number and a count each.
+pub fn Fields.spans(mut f: Fields, name: str) -> Vec<[u32; 2]> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<[u32; 2]>(items.len())
+    for i in 0u64..items.len() {
+        let (span, right) = ([0u32; 2], false)
+        if items[i] is .List { items: two } && two.len() == 2u64 {
+            right = true
+            for j in 0u64..2u64 {
+                let x = i64_of(two[j]) ?? -1i64
+                if x >= 0i64 && x <= 4294967295i64 { span[j] = x.to_u32() } else { right = false }
+            }
+        }
+        if !right { f.issue("${name}[${i}]", "needs 2 whole numbers") }
+        out.push(span)
+    }
+    out
+}
+
 pub fn Fields.flag(mut f: Fields, name: str, default: bool) -> bool {
     match f.take(name) {
         .None => default
         .Some(.Bool { value }) => value
         .Some(_) => { f.issue(name, "needs true or false"); default }
+    }
+}
+
+pub fn Fields.maybe_flag(mut f: Fields, name: str) -> Option<bool> {
+    match f.maybe(name) {
+        .None => .None
+        .Some(.Bool { value }) => .Some(value)
+        .Some(_) => { f.issue(name, "needs true or false"); .None }
     }
 }
 
@@ -309,6 +367,33 @@ priv fn fill_numbers(v: std.json.Value, mut out: [f32]) -> bool {
     }
 }
 
+/// As many places as `out` has, each of 3 numbers.
+pub fn fill_triples(v: std.json.Value, mut out: [[f32; 3]]) -> bool {
+    match v {
+        .List { items } => {
+            if items.len() != out.len() { return false }
+            for i in 0u64..items.len() {
+                let one = [0.0f32; 3]
+                if !fill_numbers(items[i], mut one) { return false }
+                out[i] = one
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// A list of numbers of any length.
+pub fn Fields.numbers(mut f: Fields, name: str) -> Vec<f32> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<f32>(items.len())
+    for i in 0u64..items.len() {
+        if f32_of(items[i]) is .None { f.issue("${name}[${i}]", "needs a number") }
+        out.push(f32_of(items[i]) ?? 0.0f32)
+    }
+    out
+}
+
 pub fn Fields.maybe_pair(mut f: Fields, name: str) -> Option<[f32; 2]> {
     let .Some(v) = f.maybe(name) else { return .None }
     let out = [0.0f32, 0.0f32]
@@ -335,6 +420,34 @@ pub fn Fields.quad(mut f: Fields, name: str, default: [f32; 4]) -> [f32; 4] {
     let .Some(v) = f.take(name) else { return default }
     let out = default
     if !fill_numbers(v, mut out) { f.issue(name, "needs 4 numbers") }
+    out
+}
+
+pub fn Fields.maybe_triple(mut f: Fields, name: str) -> Option<[f32; 3]> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let out = [0.0f32; 3]
+    if fill_numbers(v, mut out) { return .Some(out) }
+    f.issue(name, "needs 3 numbers")
+    .None
+}
+
+/// A matrix, column by column.
+pub fn Fields.maybe_matrix(mut f: Fields, name: str) -> Option<pe_math.Mat4> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let out = [0.0f32; 16]
+    if fill_numbers(v, mut out) { return .Some(pe_math.Mat4.from_cols_array(out)) }
+    f.issue(name, "needs 16 numbers")
+    .None
+}
+
+pub fn Fields.matrices(mut f: Fields, name: str) -> Vec<pe_math.Mat4> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<pe_math.Mat4>(items.len())
+    for i in 0u64..items.len() {
+        let m = [0.0f32; 16]
+        if !fill_numbers(items[i], mut m) { f.issue("${name}[${i}]", "needs 16 numbers") }
+        out.push(pe_math.Mat4.from_cols_array(m))
+    }
     out
 }
 
@@ -367,6 +480,31 @@ pub fn Fields.pairs(mut f: Fields, name: str) -> Vec<[f32; 2]> {
         let p = [0.0f32, 0.0f32]
         if !fill_numbers(items[i], mut p) { f.issue("${name}[${i}]", "needs 2 numbers") }
         out.push(p)
+    }
+    out
+}
+
+/// A list of places, 3 numbers each.
+pub fn Fields.triples(mut f: Fields, name: str) -> Vec<[f32; 3]> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<[f32; 3]>(items.len())
+    for i in 0u64..items.len() {
+        let p = [0.0f32; 3]
+        if !fill_numbers(items[i], mut p) { f.issue("${name}[${i}]", "needs 3 numbers") }
+        out.push(p)
+    }
+    out
+}
+
+/// The same with places left out as `null`.
+pub fn Fields.maybe_pairs(mut f: Fields, name: str) -> Vec<Option<[f32; 2]>> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<Option<[f32; 2]>>(items.len())
+    for i in 0u64..items.len() {
+        if items[i] is .Null { out.push(.None); continue }
+        let p = [0.0f32, 0.0f32]
+        if !fill_numbers(items[i], mut p) { f.issue("${name}[${i}]", "needs 2 numbers") }
+        out.push(.Some(p))
     }
     out
 }
@@ -416,4 +554,53 @@ pub fn Fields.color_text(mut f: Fields, name: str, default: str) -> str {
     if color_of(text) is .Some(_) { return text }
     f.issue(name, "needs a colour such as #789741")
     default.clone()
+}
+
+/// An object on its way into JSON text, field by field in the order given.
+pub struct Written { text: str }
+
+pub fn Written.new() -> Written { Written { text: "" } }
+
+/// A field from the JSON text of its value.
+pub fn Written.raw(mut w: Written, name: str, value: str) {
+    w.text = if w.text.is_empty() { "\"${name}\":${value}" } else { "${w.text},\"${name}\":${value}" }
+}
+
+pub fn Written.done(w: Written) -> str { "{${w.text}}" }
+
+pub fn Written.text(mut w: Written, name: str, value: str) {
+    w.raw(name, std.json.encode<std.json.Value>(std.json.Value.Str { value: value.clone() }))
+}
+
+pub fn Written.number(mut w: Written, name: str, value: f32) {
+    let to = JsonBuf.with_capacity(16u64)
+    to.push_f32(value)
+    w.raw(name, to.into_str())
+}
+pub fn Written.count(mut w: Written, name: str, value: u64) { w.raw(name, "${value}") }
+pub fn Written.numbers(mut w: Written, name: str, values: [f32]) { w.raw(name, numbers_text(values)) }
+
+/// A list from the JSON texts of what is in it.
+pub fn Written.list(mut w: Written, name: str, items: [str]) {
+    let all = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() { all.push(items[i].clone()) }
+    w.raw(name, "[${std.text.join(all, ",")}]")
+}
+
+pub fn Written.spans(mut w: Written, name: str, spans: [[u32; 2]]) {
+    let all = Vec.with_capacity<str>(spans.len())
+    for i in 0u64..spans.len() { all.push("[${spans[i][0u64]},${spans[i][1u64]}]") }
+    w.list(name, all.view_of())
+}
+
+/// Numbers as a JSON list.
+pub fn numbers_text(values: [f32]) -> str {
+    let to = JsonBuf.with_capacity(2u64 + values.len() * 12u64)
+    to.push_raw("[")
+    for i in 0u64..values.len() {
+        if i > 0u64 { to.push_raw(",") }
+        to.push_f32(values[i])
+    }
+    to.push_raw("]")
+    to.into_str()
 }

@@ -325,6 +325,9 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
     ], mut issues)
 }
 
+/// How many positions, and how many triangles, a mesh in a scene may have
+priv const MESH_POINTS: u64 = 240000u64
+
 /// The count of parts once a Visual has more than it may have.
 priv const TOO_MANY: u64 = 1000000u64
 
@@ -352,6 +355,7 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     v.material = f.maybe_text("material")
     v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
     v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
+    if f.object("shading") is .Some(s) { v.shading = .Some(Shading.read(move s, mut f.found)) }
     v.wetness = f.maybe_within("wetness", 0.0f32, 1.0f32)
     v.emission = f.within("emission", v.emission, 0.0f32, 128.0f32)
     v.opacity = f.within("opacity", v.opacity, 0.0f32, 1.0f32)
@@ -370,17 +374,57 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
             f.issue("uvMeters", "needs 2 distances from 0.001 to 4096 on a box, plane, cylinder, cone or tube")
         }
     }
+    v.clip = f.maybe_text("clip")
+    if v.clip is .Some(c) { if c.is_empty() || c.len() > VISUAL_MAX_CLIP_NAME { f.issue("clip", "needs a name of 1 to ${VISUAL_MAX_CLIP_NAME} letters") } }
+    v.speed = f.within("speed", v.speed, -32.0f32, 32.0f32)
+    v.looping = f.flag("looping", v.looping)
+    v.mesh = read_mesh(mut f, v.kind == "mesh")
     for part in move f.objects("parts") { v.parts.push(read_visual(move part, depth + 1u64, mut count, mut f.found)) }
     if known && v.kind == "group" && v.parts.is_empty() { f.issue("parts", "a group needs at least one") }
     if v.kind == "group" && v.wetness is .Some(_) { f.issue("wetness", "belongs on geometry, not on a group") }
     if v.kind == "model" && v.asset is .None { f.issue("asset", "a model needs one") }
     if known && v.kind != "model" && v.asset is .Some(_) { f.issue("asset", "belongs on a model") }
+    if known && v.kind != "model" && v.clip is .Some(_) { f.issue("clip", "belongs on a model") }
     f.end([
-        "shading", "shadowOnly", "sortOffset", "viewmodel", "viewmodelShadow", "sectionMask", "form",
-        "materials", "renderTarget", "clip", "speed", "looping",
-        "positions", "indices", "normals", "uv",
+        "shadowOnly", "sortOffset", "viewmodel", "viewmodelShadow", "sectionMask", "form",
+        "materials", "renderTarget",
     ], mut issues)
     v
+}
+
+/// The triangles of a `mesh`; anything else may not have any.
+priv fn read_mesh(mut f: Fields, wanted: bool) -> VisualMesh {
+    if !wanted {
+        for name in ["positions", "indices", "normals", "uv"] {
+            if f.has(name) { let _ = f.take(name); f.issue(name, "belongs on a mesh") }
+        }
+        return VisualMesh.none()
+    }
+    let m = VisualMesh { positions: f.triples("positions"), indices: f.counts("indices").map(|i: u64| i.to_u32()), normals: f.triples("normals"), uv: f.pairs("uv") }
+    let n = m.positions.len()
+    if n < 3u64 || n > MESH_POINTS || !m.positions.all(|p: [f32; 3]| within_reach(p, 4096.0f32)) {
+        f.issue("positions", "needs 3 to ${MESH_POINTS} places within 4096 m")
+        return VisualMesh.none()
+    }
+    let corners = if m.indices.is_empty() { n } else { m.indices.len() }
+    if corners % 3u64 != 0u64 || corners > 3u64 * MESH_POINTS || !m.indices.all(|i: u32| i.to_u64() < n) {
+        f.issue("indices", "needs 3 numbers of positions, counted from 0, for each triangle, and up to ${MESH_POINTS} triangles")
+        return VisualMesh.none()
+    }
+    let long = |p: [f32; 3]| -> bool {
+        let l = p[0u64] * p[0u64] + p[1u64] * p[1u64] + p[2u64] * p[2u64]
+        l >= 0.000000000001f32 && l <= 1000000000000.0f32
+    }
+    if !m.normals.is_empty() && (m.normals.len() != n || !m.normals.all(long)) {
+        f.issue("normals", "needs one for each position, none of them 0, 0, 0")
+        m.normals = []
+    }
+    let near = |p: [f32; 2]| -> bool { std.f32.abs(p[0u64]) <= 1024.0f32 && std.f32.abs(p[1u64]) <= 1024.0f32 }
+    if !m.uv.is_empty() && (m.uv.len() != n || !m.uv.all(near)) {
+        f.issue("uv", "needs one pair from -1024 to 1024 for each position")
+        m.uv = []
+    }
+    m
 }
 
 priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {

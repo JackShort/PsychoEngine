@@ -1217,6 +1217,38 @@ test "a project's texts become typed data, and defaults fill what they leave out
     assert e[2u64].camera is .Some(c) && c.fov == 49.0f32 && c.near_meters is .None
 }
 
+/// One entity that shows what `visual` says.
+priv fn read_visual_of(visual: str) -> Reading {
+    read_test_project("{}", "{}", "", "{\"id\":\"m\",\"name\":\"M\",\"components\":{\"Visual\":{${visual}}}}")
+}
+
+test "a scene can spell out a mesh, and a mistake in it is named" {
+    let face = "\"positions\":[[0,0,0],[1,0,0],[0,1,0]]"
+    let r = read_visual_of("\"kind\":\"mesh\",${face},\"indices\":[0,2,1],\"normals\":[[0,0,-1],[0,0,-1],[0,0,-2]],\"uv\":[[0,0],[1,0],[0,1.5]]")
+    assert complaints(r) == ""
+    let v = match r.project.scene.entities[0u64].visual { .Some(own) => own.clone_visual(), .None => VisualSpec.default() }
+    assert v.mesh.positions[1u64] == [1.0f32, 0.0f32, 0.0f32] && v.mesh.indices == [0u32, 2u32, 1u32] && v.mesh.normals[2u64][2u64] == -2.0f32 && v.mesh.uv[2u64] == [0.0f32, 1.5f32]
+    let twin = v.clone_visual()
+    assert twin.mesh.bytes() == v.mesh.bytes()
+    twin.mesh.uv[0u64][1u64] = -0.0f32
+    assert twin.mesh.bytes() != v.mesh.bytes()
+    assert complaints(read_visual_of("\"kind\":\"mesh\",${face}")) == ""
+
+    let at = "scenes/main: entities.m.components.Visual"
+    let cases = [
+        ("\"kind\":\"mesh\"", "positions: needs 3 to 240000 places within 4096 m"),
+        ("\"kind\":\"mesh\",\"positions\":[[0,0,0],[1,0,0],[0,5000,0]]", "positions: needs 3 to 240000 places within 4096 m"),
+        ("\"kind\":\"mesh\",${face},\"indices\":[1,2,3]", "indices: needs 3 numbers of positions, counted from 0, for each triangle, and up to 240000 triangles"),
+        ("\"kind\":\"mesh\",${face},\"indices\":[0,1]", "indices: needs 3 numbers of positions, counted from 0, for each triangle, and up to 240000 triangles"),
+        ("\"kind\":\"mesh\",${face},\"normals\":[[0,0,0],[0,0,1],[0,0,1]]", "normals: needs one for each position, none of them 0, 0, 0"),
+        ("\"kind\":\"mesh\",${face},\"uv\":[[0,1]]", "uv: needs one pair from -1024 to 1024 for each position"),
+        ("\"kind\":\"box\",${face}", "positions: belongs on a mesh"),
+        ("\"kind\":\"box\",\"clip\":\"walk\"", "clip: belongs on a model"),
+        ("\"kind\":\"model\",\"asset\":\"a\",\"speed\":40", "speed: needs a number from -32.0 to 32.0"),
+    ]
+    for (visual, said) in cases { assert complaints(read_visual_of(visual)) == "${at}.${said}\n" }
+}
+
 test "nothing in a project is left out without a word" {
     // A wrong kind, a slip of the pen, a doubled field, a limit, and what main has and we don't
     let r = read_test_project(
@@ -1249,7 +1281,6 @@ scenes/main: entities.a.transform: unknown field
 scenes/main: entities.b.components.Emitter: this version cannot read it yet
 scenes/main: entities.c.components.Visual.parts[0].roughness: needs a number from 0.0 to 1.0
 scenes/main: entities.c.components.Visual.parts[1].kind: needs one of group, box, plane, sphere, cylinder, cone, capsule, tube, torus, model, mesh
-scenes/main: entities.c.components.Visual.parts[1].clip: this version cannot read it yet
 scenes/main: entities[4]: needs an object
 scenes/main: entities[5].id: is missing
 scenes/main: entities[5].components.Light.radius: is missing

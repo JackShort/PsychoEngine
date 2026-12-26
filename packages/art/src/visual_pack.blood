@@ -68,20 +68,8 @@ pub fn next_multiple_of_u32(n: u32, m: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Animation Key & Binary Helpers for `ModelVertex`, `VisualKey`, `MorphDelta`
+// Animation Key & Binary Helpers for `ModelVertex`, `world.RigKey`, `MorphDelta`
 // ---------------------------------------------------------------------------
-
-@pod
-@repr(C, nopad)
-@derive(Eq, Show)
-pub struct VisualKey {
-    pub time: f32
-    pub value: [f32; 4]
-}
-
-pub fn VisualKey.zeroed() -> VisualKey {
-    VisualKey { time: 0.0f32, value: [0.0f32; 4] }
-}
 
 pub fn ModelVertex.zeroed() -> ModelVertex {
     ModelVertex {
@@ -134,7 +122,7 @@ pub fn read_legacy_model_vertex_le(b: [u8], at: u64) -> ModelVertex {
     }
 }
 
-pub fn push_visual_key_le(mut out: Vec<u8>, k: VisualKey) {
+pub fn push_visual_key_le(mut out: Vec<u8>, k: world.RigKey) {
     push_f32_le(mut out, k.time)
     push_f32_le(mut out, k.value[0u64])
     push_f32_le(mut out, k.value[1u64])
@@ -142,8 +130,8 @@ pub fn push_visual_key_le(mut out: Vec<u8>, k: VisualKey) {
     push_f32_le(mut out, k.value[3u64])
 }
 
-pub fn read_visual_key_le(b: [u8], at: u64) -> VisualKey {
-    VisualKey {
+pub fn read_visual_key_le(b: [u8], at: u64) -> world.RigKey {
+    world.RigKey {
         time: read_f32_le(b, at)
         value: [
             read_f32_le(b, at + 4u64),
@@ -218,6 +206,13 @@ priv fn sign_extend_24(w: u32) -> i32 {
 /// Move vertices onto the power-of-two grid that their groups use (`pack::snap`).
 @deterministic
 pub fn pack_snap(mut vertices: Vec<ModelVertex>) {
+    let most = pack_reach(vertices.view_of())
+    pack_snap_to(mut vertices, most)
+}
+
+/// The largest coordinate of vertices, which decides their grid.
+@deterministic
+pub fn pack_reach(vertices: [ModelVertex]) -> f32 {
     let most: f32 = 0.0f32
     for i in 0u64..vertices.len() {
         let p = vertices[i].pos
@@ -225,6 +220,13 @@ pub fn pack_snap(mut vertices: Vec<ModelVertex>) {
         most = pe_math.f32_max(most, std.f32.abs(p[1u64]))
         most = pe_math.f32_max(most, std.f32.abs(p[2u64]))
     }
+    most
+}
+
+/// Moves vertices onto the grid for coordinates up to `most`, so that levels of one model that go
+/// by the same meet where they join.
+@deterministic
+pub fn pack_snap_to(mut vertices: Vec<ModelVertex>, most: f32) {
     let unit = pack_step(pack_above(most) - PACK_POSITION_BITS)
     for i in 0u64..vertices.len() {
         let v = vertices[i]
@@ -734,7 +736,7 @@ pub fn pack_page_indices(words: [u32], triangles: [u32]) -> Option<Vec<u32>> {
 pub struct VisualStream {
     pub vertices: Vec<ModelVertex>
     pub indices: Vec<u32>
-    pub keys: Vec<VisualKey>
+    pub keys: Vec<world.RigKey>
     pub packed: Vec<u32>
     pub deltas: Vec<MorphDelta>
     pub traced: Vec<u32>
@@ -746,7 +748,7 @@ pub fn VisualStream.new() -> VisualStream {
     VisualStream {
         vertices: Vec.new<ModelVertex>()
         indices: Vec.new<u32>()
-        keys: Vec.new<VisualKey>()
+        keys: Vec.new<world.RigKey>()
         packed: Vec.new<u32>()
         deltas: Vec.new<MorphDelta>()
         traced: Vec.new<u32>()
@@ -760,7 +762,7 @@ pub fn VisualStream.clone_stream(s: VisualStream) -> VisualStream {
     for i in 0u64..s.vertices.len() { vertices.push(s.vertices[i]) }
     let indices = Vec.with_capacity<u32>(s.indices.len())
     for i in 0u64..s.indices.len() { indices.push(s.indices[i]) }
-    let keys = Vec.with_capacity<VisualKey>(s.keys.len())
+    let keys = Vec.with_capacity<world.RigKey>(s.keys.len())
     for i in 0u64..s.keys.len() { keys.push(s.keys[i]) }
     let packed = Vec.with_capacity<u32>(s.packed.len())
     for i in 0u64..s.packed.len() { packed.push(s.packed[i]) }
@@ -1003,7 +1005,7 @@ pub fn VisualStream.packed_for(bytes: [u8], native: bool) -> VisualStream fails 
 
     let keys_need = kcount * VISUAL_KEY_BYTES
     if pos + keys_need > bytes.len() { fail .Truncated("truncated model stream") }
-    let keys = Vec.with_capacity<VisualKey>(kcount)
+    let keys = Vec.with_capacity<world.RigKey>(kcount)
     for i in 0u64..kcount {
         keys.push(read_visual_key_le(bytes, pos + i * VISUAL_KEY_BYTES))
     }
