@@ -2,6 +2,7 @@
 mod baseline;
 mod gather;
 mod look;
+mod more;
 mod pictures;
 #[cfg(test)]
 mod tests;
@@ -38,11 +39,16 @@ pub enum Kind {
     Buried,
     Flicker,
     Hidden,
+    /// A lamp whose light goes nowhere.
+    Dark,
+    Texture,
     Near,
     Built,
+    Collider,
+    Coarse,
 }
 impl Kind {
-    pub const ALL: [Self; 8] = [Self::Moving, Self::Inside, Self::Floats, Self::Buried, Self::Flicker, Self::Hidden, Self::Near, Self::Built];
+    pub const ALL: [Self; 12] = [Self::Moving, Self::Inside, Self::Floats, Self::Buried, Self::Flicker, Self::Hidden, Self::Dark, Self::Texture, Self::Near, Self::Built, Self::Collider, Self::Coarse];
     pub fn name(self) -> &'static str {
         match self {
             Self::Moving => "moving",
@@ -51,9 +57,17 @@ impl Kind {
             Self::Buried => "buried",
             Self::Flicker => "flicker",
             Self::Hidden => "hidden",
+            Self::Dark => "dark",
+            Self::Texture => "texture",
             Self::Near => "near",
             Self::Built => "built",
+            Self::Collider => "collider",
+            Self::Coarse => "coarse",
         }
+    }
+    /// Worth a look, but often meant.
+    fn info(self) -> bool {
+        matches!(self, Self::Built | Self::Near | Self::Collider | Self::Coarse)
     }
     fn find(name: &str) -> Result<Self> {
         let names = || Self::ALL.map(Self::name).join(", ");
@@ -79,7 +93,7 @@ impl Finding {
     fn json(&self) -> Value {
         let round = |x: f64, by: f64| (x * by).round() / by;
         let mut out = json!({
-            "severity": if matches!(self.kind, Kind::Built | Kind::Near) { "info" } else { "warning" },
+            "severity": if self.kind.info() { "info" } else { "warning" },
             "kind": self.kind.name(),
             "target": self.who[0].id,
             "message": self.message,
@@ -121,7 +135,7 @@ pub fn lint(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         Some(run) => moments(&mut scene, run, a)?,
         None => Moments::default(),
     };
-    let (mut found, given_up) = with_world(&p, |world| look(&scene, &moments, &ask, world))?;
+    let (mut found, given_up) = with_world(&p, ask.kinds.contains(&Kind::Collider), |world| look(&scene, &moments, &ask, world))?;
     let mut out = json!({"revision":rev,"things":scene.things.len()});
     // What is fixed in each other is counted and shown when somebody asks.
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -133,7 +147,7 @@ pub fn lint(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     if let Some(name) = a.opt("against") {
         against(db, name, &p, &mut found, &kinds, &mut out)?;
     }
-    out["ok"] = json!(found.iter().all(|f| matches!(f.kind, Kind::Built | Kind::Near)));
+    out["ok"] = json!(found.iter().all(|f| f.kind.info()));
     out["issues"] = json!(found.iter().take(limit).map(Finding::json).collect::<Vec<_>>());
     let mut notes = vec![];
     if found.len() > limit {
@@ -162,7 +176,7 @@ pub fn lint(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 }
 
 /// The terrain and the colliders of a project, to stand on.
-fn with_world<T>(p: &Project, work: impl FnOnce(&World) -> T) -> Result<T> {
+fn with_world<T>(p: &Project, hulls: bool, work: impl FnOnce(&World) -> T) -> Result<T> {
     let terrain = p.game.terrain();
     let space = AuthoredSpace::new(p).map_err(anyhow::Error::msg)?;
     let index = space.physics.query_index();
@@ -176,7 +190,8 @@ fn with_world<T>(p: &Project, work: impl FnOnce(&World) -> T) -> Result<T> {
             index.query(terrain, &ray).is_ok_and(|hits| !hits.is_empty())
         })
     };
-    Ok(work(&World { ground: &ground, floor: &floor }))
+    let hulls = if hulls { more::hulls(p, &space.physics) } else { vec![] };
+    Ok(work(&World { ground: &ground, floor: &floor, hulls }))
 }
 
 fn ask(a: &Value, runs: bool) -> Result<Ask> {
@@ -185,7 +200,7 @@ fn ask(a: &Value, runs: bool) -> Result<Ask> {
             let list = list.as_array().context("`kinds` is a list, such as [\"moving\", \"floats\"]")?;
             list.iter().map(|k| Kind::find(k.as_str().unwrap_or_default())).collect::<Result<_>>()?
         }
-        None => Kind::ALL.into_iter().filter(|k| *k != Kind::Near).collect(),
+        None => Kind::ALL.into_iter().filter(|k| !matches!(k, Kind::Near | Kind::Collider | Kind::Coarse)).collect(),
     };
     let near = match a.get("near") {
         Some(v) => {
@@ -204,7 +219,7 @@ fn ask(a: &Value, runs: bool) -> Result<Ask> {
         let [x, y] = names[..] else { bail!("`allow` is a list of pairs of names, such as [[\"nozzle\", \"forge\"], [\"rope*\", \"*\"]]") };
         allow.push([x.to_owned(), y.to_owned()]);
     }
-    Ok(Ask { kinds, allow, near, most: PAIRS })
+    Ok(Ask { kinds, allow, near, count: a.get("kinds").is_none(), most: PAIRS })
 }
 
 /// Where the run has everything at each of the ticks.

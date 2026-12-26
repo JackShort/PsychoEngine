@@ -160,8 +160,12 @@ The checks of a build look at one model. `scene.lint` looks at everything in a s
 | `floats`, `buried` | A thing hangs just above what is under it and touches nothing, or most of it is under the ground |
 | `flicker` | Two surfaces lie in one plane, look the same way and can be seen from the floor |
 | `hidden` | A thing lies in another as a whole |
+| `dark` | A lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit |
+| `texture` | A picture without coordinates, or pulled to more than eight times its length over a fifth of the surface |
 | `near` | Something passes another thing with a smaller gap than `near` allows |
 | `built` | Fixed things that stand in each other. They are counted, and listed when you ask with `kinds`. |
+| `collider` | How far a collider stands out of what is drawn, or falls short of it. Only when asked for in `kinds`. |
+| `coarse` | A model with less than an eighth of the texels per metre of the solid things beside it. Only when asked for in `kinds`. |
 
 Without a `run` it looks at the scene at rest. With one it looks at `ticks: [from, to, step]` of it. `allow` names pairs that are meant, `pictures: true` draws the worst pairs from outside and cut open, and `limit` says how many findings come back. `save: "monday"` keeps the findings in the project's `.engine` folder, and `against: "monday"` then tells only new and worse ones and counts those that are solved.
 

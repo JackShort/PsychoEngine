@@ -329,6 +329,10 @@ Findings do not block a build. Leave one alone only when you can say why.
 - `buried`: most of it is under the ground.
 - `flicker`: two surfaces lie in one plane, look the same way, and somebody on the floor could see them.
 - `hidden`: a thing lies in another as a whole.
+- `dark`: a lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit.
+- `texture`: a picture without coordinates, or pulled to more than eight times its length over a fifth of the surface.
+
+Two more only answer when you name them in `kinds`, since much of what they say is meant. `collider` tells how far each collider stands out of what is drawn, so that a player bumps into nothing, or falls short of it, so that they walk into the thing. `coarse` names models with less than an eighth of the texels per metre of the solid things beside them.
 
 At rest it needs nothing but the scene. For what moves, start a run, step it through what you want to see (open the door, work the bellows), and pass `run` with `ticks: [from, to, step]`. `near: 5` then also tells where something passes another thing with less than 5 mm between them.
 

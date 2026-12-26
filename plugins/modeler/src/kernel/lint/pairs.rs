@@ -51,6 +51,10 @@ pub fn close(boxes: &[Option<Bounds>], reach: f64) -> Vec<[usize; 2]> {
 
 /// The deepest place where two things are in each other by more than `slack`.
 pub fn cross(a: &Placed, b: &Placed, slack: f64) -> Option<Cross> {
+    crossing(a, b, slack, f64::INFINITY)
+}
+/// The same, but any place that is deeper than `enough` will do.
+pub fn crossing(a: &Placed, b: &Placed, slack: f64, enough: f64) -> Option<Cross> {
     // From b's space to a's.
     let place = a.place.inverse() * b.place;
     let (Some(whole_a), Some(whole_b)) = (a.shape.bounds, b.shape.bounds) else { return None };
@@ -59,32 +63,40 @@ pub fn cross(a: &Placed, b: &Placed, slack: f64) -> Option<Cross> {
     let mine: Vec<_> = a.shape.shells.iter().filter(|s| apart(s.bounds, far) < 0.).collect();
     let theirs: Vec<_> = b.shape.shells.iter().filter(|s| apart(s.bounds, near) < 0.).map(|s| (s, moved(s.bounds, &place))).collect();
     let mut best: Option<Cross> = None;
+    // Whether to go on.
     let mut keep = |depth: f64, at: DVec3, sheet: bool| {
         if best.is_none_or(|b| depth > b.depth) {
             best = Some(Cross { depth, at: a.place.transform_point3(at), sheet });
         }
+        depth <= enough
     };
-    let ask = Ask { slack, enough: f64::INFINITY, thorough: true, skip: None };
-    for s in &mine {
-        for (t, bounds) in &theirs {
-            if apart(s.bounds, *bounds) < 0.
-                && let Some(d) = depth(&s.body, &t.body, &place, &ask)
-            {
-                keep(d.depth, d.at, false);
+    let ask = Ask { slack, enough, thorough: true, skip: None };
+    'all: {
+        for s in &mine {
+            for (t, bounds) in &theirs {
+                if apart(s.bounds, *bounds) < 0.
+                    && let Some(d) = depth(&s.body, &t.body, &place, &ask)
+                    && !keep(d.depth, d.at, false)
+                {
+                    break 'all;
+                }
             }
         }
-    }
-    for (p, d) in sheet(&a.shape, &b.shape, &back, near, whole_b, slack) {
-        keep(d, p, true);
-    }
-    for (p, d) in sheet(&b.shape, &a.shape, &place, far, whole_a, slack) {
-        keep(d, place.transform_point3(p), true);
+        if let Some((p, d)) = sheet(&a.shape, &b.shape, &back, [near, whole_b], slack, enough)
+            && !keep(d, p, true)
+        {
+            break 'all;
+        }
+        if let Some((p, d)) = sheet(&b.shape, &a.shape, &place, [far, whole_a], slack, enough) {
+            keep(d, place.transform_point3(p), true);
+        }
     }
     best
 }
 
-/// The point of the sheets of `of` that is deepest inside `other`.
-fn sheet(of: &Shape, other: &Shape, place: &DAffine3, there: Bounds, whole: Bounds, slack: f64) -> Option<(DVec3, f64)> {
+/// The point of the sheets of `of` that is deepest inside `other`, or the
+/// first that is deeper than `enough`.
+fn sheet(of: &Shape, other: &Shape, place: &DAffine3, [there, whole]: [Bounds; 2], slack: f64, enough: f64) -> Option<(DVec3, f64)> {
     const MOST: usize = 4000;
     if of.sheets.is_empty() || !other.solid() || apart(there, whole) >= 0. {
         return None;
@@ -94,10 +106,15 @@ fn sheet(of: &Shape, other: &Shape, place: &DAffine3, there: Bounds, whole: Boun
         let [a, b, c] = of.sheets.corners(t);
         [a, b, c, (a + b + c) / 3.]
     });
-    points
-        .filter_map(|p| other.inside(place.transform_point3(p)).map(|d| (p, d)))
-        .filter(|(_, d)| *d > slack)
-        .max_by(|a, b| a.1.total_cmp(&b.1))
+    let mut best: Option<(DVec3, f64)> = None;
+    for p in points {
+        let Some(d) = other.inside(place.transform_point3(p)).filter(|d| *d > best.map_or(slack, |b| b.1)) else { continue };
+        best = Some((p, d));
+        if d > enough {
+            break;
+        }
+    }
+    best
 }
 
 /// Whether `a` lies in `b` as a whole, so that nobody ever sees it.

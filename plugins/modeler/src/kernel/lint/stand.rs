@@ -1,7 +1,10 @@
 //! Whether something carries a thing, and how far it is from the ground if
 //! nothing does.
-use super::{Placed, Shape, effort::couples};
-use crate::kernel::check::body::Body;
+use super::{Placed, Rays, Shape, effort::couples};
+use crate::kernel::{
+    check::{body::Body, scene::apart},
+    solid::Bounds,
+};
 use glam::DVec3;
 
 /// Things this close touch, in metres.
@@ -53,7 +56,9 @@ pub fn stand(own: &[&Placed], others: &[&Placed], ground: &dyn Fn(f64, f64) -> O
             return Stand::Held;
         }
     }
-    if own.iter().any(|a| others.iter().any(|b| touches(a, b))) {
+    let Some(whole) = own.iter().filter_map(|p| p.bounds()).reduce(|a, b| Bounds { min: a.min.min(b.min), max: a.max.max(b.max) }) else { return Stand::Held };
+    let close = |reach: f64| others.iter().filter(move |o| o.bounds().is_some_and(|b| apart(b, whole) <= reach));
+    if own.iter().any(|a| close(TOUCH).any(|b| touches(a, b))) {
         return Stand::Held;
     }
     // Look down from the lowest points, then from any.
@@ -61,21 +66,14 @@ pub fn stand(own: &[&Placed], others: &[&Placed], ground: &dyn Fn(f64, f64) -> O
     under.sort_by(|a, b| a.y.total_cmp(&b.y));
     under.truncate((under.len() / 3).max(LOOKS));
     let mut best = least;
+    let column = Bounds { min: DVec3::new(whole.min.x, f64::MIN, whole.min.z), max: whole.max };
+    let below = Rays::new(others.iter().copied().enumerate().filter(|(_, o)| o.bounds().is_some_and(|b| apart(b, column) <= 0.)));
     for &p in under.iter().step_by(under.len().div_ceil(LOOKS)) {
-        for o in others {
-            let back = o.place.inverse();
-            let (from, way) = (back.transform_point3(p), back.transform_vector3(DVec3::NEG_Y));
-            let most = best.map_or(1e4, |b| b.0);
-            for body in bodies(&o.shape) {
-                if let Some(h) = body.ray(from, way, 0., most)
-                    && best.is_none_or(|b| h.distance < b.0)
-                {
-                    best = Some((h.distance, p));
-                }
-            }
+        if let Some((d, _)) = below.first(p, DVec3::NEG_Y, best.map_or(1e4, |b| b.0)) {
+            best = Some((d, p));
         }
     }
-    let beside = own.iter().flat_map(|a| others.iter().filter_map(|b| Some(gap(a, b, NEAR)?.0))).reduce(f64::min);
+    let beside = own.iter().flat_map(|a| close(NEAR).filter_map(|b| Some(gap(a, b, NEAR)?.0)).collect::<Vec<_>>()).reduce(f64::min);
     Stand::Floats { by: best.map(|b| b.0), at: best.map_or(low, |b| b.1), beside }
 }
 fn bodies(s: &Shape) -> impl Iterator<Item = &Body> {

@@ -140,7 +140,7 @@ fn commands() -> [CommandDef; 10] {
             effect: "read",
             signature: "revision? level? run? ticks?:array kinds?:array allow?:array near?:number limit?:integer save? against? pictures?:any",
             result: "ok:boolean revision things:integer counts:object issues:array notes:array left?:array givenUp?:array against?:object saved?:object previews?:array thumbnails?:array",
-            summary: "Find faults of a scene that its pictures hide, on the surfaces that are drawn: things that stand or move into each other and how deep in millimetres, things that float or are buried, faces that flicker, things nobody can see. Looks at the scene at rest, or at the ticks of a run. A baseline tells only what is new. scene.audit does the same for colliders.",
+            summary: "Find faults of a scene that its pictures hide, on the surfaces that are drawn: things that stand or move into each other and how deep in millimetres, things that float or are buried, faces that flicker, things nobody can see, lamps whose light goes nowhere. Looks at the scene at rest, or at the ticks of a run. A baseline tells only what is new. scene.audit does the same for colliders.",
             handler: Arc::new(|ctx, args| {
                 let (db, s) = ctx.active_session()?;
                 super::lint::lint(db, s, args)

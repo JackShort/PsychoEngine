@@ -18,7 +18,7 @@ fn every_crossing_of_a_project() {
     let (root, out) = (PathBuf::from(std::env::var("LINT_PROJECT").unwrap()), PathBuf::from(std::env::var("LINT_OUT").unwrap()));
     let clock = Instant::now();
     let p = engine::project::read(&root).unwrap();
-    let Scene { things, left } = gather(&root, &p, false).unwrap();
+    let Scene { things, left, lamps } = gather(&root, &p, false).unwrap();
     println!("{} things in {:.1} s, left {}", things.len(), clock.elapsed().as_secs_f64(), gather::told(&left));
     let boxes: Vec<_> = things.iter().map(|t| t.placed.bounds()).collect();
     let pairs = close(&boxes, 0.);
@@ -80,9 +80,12 @@ fn every_crossing_of_a_project() {
         println!("STAND {g}: {s:?}");
     }
     let clock = Instant::now();
-    let scene = Scene { things, left: vec![] };
-    let ask = Ask { kinds: Kind::ALL.into(), allow: vec![], near: None, most: PAIRS };
-    let (told, given_up) = super::with_world(&p, |world| look(&scene, &Moments::default(), &ask, world)).unwrap();
+    let scene = Scene { things, lamps, left: vec![] };
+    for (what, s) in scene.things.iter().filter_map(|t| Some((&t.what, t.skin.as_ref()?))).collect::<std::collections::BTreeMap<_, _>>() {
+        println!("SKIN {what} {s:?}");
+    }
+    let ask = Ask { kinds: Kind::ALL.into(), allow: vec![], near: None, count: false, most: PAIRS };
+    let (told, given_up) = super::with_world(&p, true, |world| look(&scene, &Moments::default(), &ask, world)).unwrap();
     println!("looked in {:.1} s, given up {given_up:?}", clock.elapsed().as_secs_f64());
     for f in told.iter().filter(|f| f.kind != Kind::Built) {
         println!("TOLD {} {} at {:.2?}", f.kind.name(), f.message, f.at);
@@ -239,4 +242,78 @@ fn models_over_the_limit_are_named_and_not_measured() {
     // The table's twelve triangles fit, the ball's do not.
     assert_eq!(few.things.len(), 1);
     assert!(few.left[0].0 == "ball" && few.left[0].1.contains("more than the 100"), "{:?}", few.left);
+}
+
+#[test]
+fn a_lamp_whose_light_goes_nowhere_is_told() {
+    let lab = scene(&[TABLE, ("shade", "box", [0.4; 3], [3., 1., 0.], "")]);
+    let light = |id: &str, at: [f64; 3], more: Value| {
+        let mut l = json!({"color":"#fff5e0","radius":3,"lumens":200});
+        l.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"op":"create","id":id,"components":{"Transform":{"translation":at},"Light":l}})
+    };
+    let down = json!({"spot":{"direction":[0, -1, 0],"inner":20,"outer":40}});
+    let ops = json!([
+        light("good", [0., 1.5, 0.], json!({})),
+        light("shut", [3., 0.95, 0.], json!({})),
+        light("lost", [0., 60., 0.], json!({})),
+        // Two centimetres above the table, and the same looking up.
+        light("pressed", [0., 0.82, 0.], down.clone()),
+        light("raised", [0.3, 0.82, 0.], json!({"spot":{"direction":[0, 1, 0],"inner":20,"outer":40},"radius":0.5})),
+        // Without shadows its light passes through everything.
+        light("ghost", [3., 1., 0.], json!({"shadow":"none"})),
+    ]);
+    lab.put("scene.patch", json!({"base":lab.head(),"ops":ops})).unwrap();
+    let out = lint(&lab, json!({}));
+    let mut list: Vec<(&str, &str)> = told(&out, "dark").iter().map(|f| (f["target"].as_str().unwrap(), f["with"].as_str().unwrap_or("-"))).collect();
+    list.sort_unstable();
+    assert_eq!(list, [("lost", "-"), ("pressed", "table"), ("raised", "-"), ("shut", "shade")], "{out}");
+    let shut = told(&out, "dark").into_iter().find(|f| f["target"] == "shut").unwrap();
+    assert!((shut["mm"].as_f64().unwrap() - 150.).abs() < 1., "{shut}");
+}
+
+#[test]
+fn a_collider_is_held_against_what_is_drawn() {
+    let lab = scene(&[TABLE]);
+    let thing = |id: &str, x: f64, size: [f64; 3], half: [f64; 3]| json!({"op":"create","id":id,"components":{
+        "Transform":{"translation":[x, 0.5, 0.]},"Visual":{"kind":"box","size":size,"color":"#808080"},
+        "Body":{"kind":"static","shape":{"type":"box","halfExtents":half}}}});
+    let ops = json!([
+        thing("fits", 5., [1.; 3], [0.5; 3]),
+        // A player bumps into nothing 300 mm beside it, or walks 200 mm into it.
+        thing("wide", 10., [1.; 3], [0.8, 0.5, 0.5]),
+        thing("slim", 15., [1.; 3], [0.3, 0.5, 0.5]),
+        thing("slim_too", 20., [1.; 3], [0.3, 0.5, 0.5]),
+        // One in an entity of its own, half a metre beside the table.
+        json!({"op":"create","id":"alone","components":{"Transform":{"translation":[1.25, 0.4, 0.]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.25, 0.4, 0.5]}}}}),
+    ]);
+    lab.put("scene.patch", json!({"base":lab.head(),"ops":ops})).unwrap();
+    // Much of that is meant, so only somebody who asks is told.
+    assert_eq!(told(&lint(&lab, json!({})), "collider").len(), 0);
+    let out = lint(&lab, json!({"kinds":["collider"]}));
+    let list: Vec<(&str, f64)> = told(&out, "collider").iter().map(|f| (f["target"].as_str().unwrap(), f["mm"].as_f64().unwrap())).collect();
+    let right = [("alone", 500.), ("wide", 300.), ("slim", 200.)];
+    assert!(list.len() == 3 && list.iter().zip(right).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 3.), "{list:?}");
+    // Two equal things are one finding.
+    assert!(told(&out, "collider")[2]["message"].as_str().unwrap().contains("1 more `box`"), "{out}");
+    assert_eq!(out["ok"], true);
+}
+
+#[test]
+fn a_picture_on_a_model_is_measured_in_the_scene() {
+    let lab = Lab::new();
+    let source = r#"part("wall", box(1, 1, 0.1).on([0, 0, 0]), { material: material("brick", "brick") })"#;
+    lab.build(json!({"id":"wall","source":source,"views":[]})).unwrap();
+    let wall = |id: &str, x: f64, scale: [f64; 3]| json!({"op":"create","id":id,"components":{"Transform":{"translation":[x, 0, 0],"scale":scale},"Visual":{"kind":"model","asset":"wall"}}});
+    lab.put("scene.patch", json!({"base":lab.head(),"ops":[wall("one", 0., [1.; 3]), wall("two", 5., [2.; 3])]})).unwrap();
+    let p = lab.project();
+    let things = gather(&lab.project_root(), &p, false).unwrap().things;
+    let fine = things[0].skin.as_ref().unwrap();
+    let maps = lab.put("model.export", json!({"id":"wall","path":"dist/wall.glb"})).unwrap();
+    let told = maps["contents"]["texels"]["middle"].as_f64().unwrap();
+    // The scene and the export measure the same, but for what the asset's own
+    // copy of the picture lost.
+    assert!(fine.bare == 0. && fine.pulled < 0.01, "{fine:?}");
+    let share = fine.texels.unwrap() / told;
+    assert!([1., 0.5, 0.25].iter().any(|s| (share / s - 1.).abs() < 0.02), "{fine:?} {told}");
 }

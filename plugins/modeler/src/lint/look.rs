@@ -1,9 +1,9 @@
 //! What is a fault and what is meant. Geometry alone cannot tell a band that
 //! runs over a door from a gate in its frame, so two fixed things in each
 //! other are only counted. What is told moves, hides, flickers or floats.
-use super::{Finding, Kind, Who, gather::{Scene, Thing}};
+use super::{Finding, Kind, Who, gather::{Scene, Thing}, more};
 use crate::kernel::{
-    lint::{Cross, HEAVY, PAIRS, Placed, Stand, close, cross, flicker, gap, stand, swallowed, weigh},
+    lint::{Cross, HEAVY, Placed, Rays, Stand, close, cross, crossing, flicker, gap, stand, swallowed, weigh},
     solid::Bounds,
 };
 use glam::{DAffine3, DVec3};
@@ -20,6 +20,8 @@ const FLUSH: f64 = 1e-3;
 /// the floor an eye may be, in metres.
 const REACH: f64 = 10.;
 const EYE: f64 = 2.2;
+/// Planes of one pair that are looked at.
+const LOOKED: usize = 4;
 /// A thing higher up than this was put into the air on purpose.
 const AIR: f64 = 0.5;
 
@@ -30,6 +32,9 @@ pub struct Ask {
     pub allow: Vec<[String; 2]>,
     /// Metres that must stay between two things of which one moves.
     pub near: Option<f64>,
+    /// Fixed things in each other are only counted, so that nobody asks how
+    /// deep they are.
+    pub count: bool,
     /// Pairs of triangles for one pair of things.
     pub most: usize,
 }
@@ -39,6 +44,8 @@ pub struct World<'a> {
     pub ground: &'a (dyn Fn(f64, f64) -> Option<f64> + Sync),
     /// Whether something that holds a person lies within a distance below.
     pub floor: &'a dyn Fn(DVec3, f64) -> bool,
+    /// What physics has. Empty when nobody asked for colliders.
+    pub hulls: Vec<super::more::Hull>,
 }
 /// Where everything is at some moments. An empty list is the scene at rest.
 #[derive(Default)]
@@ -52,6 +59,10 @@ fn named(t: &Thing, name: &str) -> bool {
     let fits = |s: &str| name.strip_suffix('*').map_or(s == name, |start| s.starts_with(start));
     fits(&t.id) || fits(&t.group) || fits(&t.what)
 }
+fn is(w: &Who, name: &str) -> bool {
+    let fits = |s: &str| name.strip_suffix('*').map_or(s == name, |start| s.starts_with(start));
+    fits(&w.id) || fits(&w.what)
+}
 fn allowed(ask: &Ask, a: &Thing, b: &Thing) -> bool {
     ask.allow.iter().any(|[x, y]| (named(a, x) && named(b, y)) || (named(a, y) && named(b, x)))
 }
@@ -59,10 +70,10 @@ pub fn give(a: &Thing, b: &Thing) -> f64 {
     let size = |t: &Thing| t.placed.shape.bounds.map_or(0., |b| b.size().max_element());
     (0.01 * size(a).min(size(b))).clamp(GIVE[0], GIVE[1])
 }
-fn who(t: &Thing) -> Who {
+pub fn who(t: &Thing) -> Who {
     Who { id: t.id.clone(), what: t.what.clone(), at: t.placed.place.translation.to_array() }
 }
-fn finding(kind: Kind, who: Vec<Who>, metres: f64, at: DVec3, message: String, hint: &str) -> Finding {
+pub fn finding(kind: Kind, who: Vec<Who>, metres: f64, at: DVec3, message: String, hint: &str) -> Finding {
     Finding { kind, who, mm: metres * 1e3, at: at.to_array(), ticks: None, worst: None, message, hint: hint.into() }
 }
 /// Held by a solver or a script, so that it was not built into anything.
@@ -92,7 +103,7 @@ pub fn look(scene: &Scene, moments: &Moments, ask: &Ask, world: &World) -> (Vec<
     if still || [Kind::Built, Kind::Hidden].into_iter().any(wants) {
         let still = |&[a, b]: &[usize; 2]| apart(a, b) && !(moments.places.contains_key(&a) || moments.places.contains_key(&b));
         let pairs = close(&boxes, 0.).into_iter().filter(still).collect();
-        out.extend(each(things, pairs, ask.most, &mut given_up, |a, b| rest(&things[a], &things[b])));
+        out.extend(each(things, pairs, ask.most, &mut given_up, |a, b| rest(&things[a], &things[b], ask.count)));
     }
     if !still {
         out.extend(motion(things, moments, ask, &apart, &mut given_up));
@@ -103,15 +114,29 @@ pub fn look(scene: &Scene, moments: &Moments, ask: &Ask, world: &World) -> (Vec<
     if wants(Kind::Floats) || wants(Kind::Buried) {
         out.extend(standing(things, world.ground));
     }
+    if wants(Kind::Dark) {
+        out.extend(more::lamps(scene, world.ground).into_iter().filter(|f| f.who.get(1).is_none_or(|b| !ask.allow.iter().any(|[x, y]| is(&f.who[0], x) && is(b, y) || is(&f.who[0], y) && is(b, x)))));
+    }
+    if wants(Kind::Collider) {
+        out.extend(more::colliders(scene, world));
+    }
+    if wants(Kind::Texture) {
+        out.extend(more::pictures(scene));
+    }
+    if wants(Kind::Coarse) {
+        out.extend(more::coarse(scene));
+    }
     out.retain(|f| wants(f.kind));
     out.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.mm.total_cmp(&a.mm)).then_with(|| a.who.iter().map(|w| &w.id).cmp(b.who.iter().map(|w| &w.id))));
     (out, given_up.into_iter().map(|p| p.map(|i| things[i].id.clone())).collect())
 }
 
-fn rest(a: &Thing, b: &Thing) -> Option<Finding> {
-    let c = cross(&a.placed, &b.placed, 1e-4)?;
+fn rest(a: &Thing, b: &Thing, count: bool) -> Option<Finding> {
+    let most = if count && !loose(a) && !loose(b) { give(a, b) } else { f64::INFINITY };
+    let c = crossing(&a.placed, &b.placed, 1e-4, most)?;
     for (a, b) in [(a, b), (b, a)] {
         if !b.clear && !a.moves && swallowed(&a.placed, &b.placed) {
+            let c = cross(&a.placed, &b.placed, 1e-4)?;
             let text = format!("`{}` lies in `{}` as a whole, where nobody sees it.", a.id, b.id);
             return Some(finding(Kind::Hidden, vec![who(a), who(b)], c.depth, c.at, text, "Move it out, or remove it."));
         }
@@ -210,44 +235,46 @@ fn flush(things: &[Thing], boxes: &[Option<Bounds>], most: usize, apart: &(dyn F
     let still = |&[a, b]: &[usize; 2]| apart(a, b) && !things[a].moves && !things[b].moves && !things[a].clear && !things[b].clear;
     let pairs: Vec<_> = close(boxes, 1e-3).into_iter().filter(still).collect();
     let looked: Vec<_> = pairs.into_par_iter().map(|[a, b]| ([a, b], flicker(&things[a].placed, &things[b].placed, most))).collect();
-    let mut out = vec![];
+    let rays = Rays::new(things.iter().enumerate().filter(|(_, t)| !t.clear).map(|(i, t)| (i, &t.placed)));
+    let mut found = vec![];
     for (pair, planes) in looked {
-        let Ok(mut planes) = planes else {
-            given_up.insert(pair);
-            continue;
-        };
-        planes.retain(|f| f.area > FLUSH && seen(things, f.at + f.normal * 1e-3, f.normal, world));
-        let Some(largest) = planes.iter().max_by(|x, y| x.area.total_cmp(&y.area)) else { continue };
-        let area = planes.iter().map(|f| f.area).sum::<f64>() * 1e4;
+        match planes {
+            // The largest ones say enough.
+            Ok(mut p) => {
+                p.retain(|f| f.area > FLUSH);
+                p.sort_by(|x, y| y.area.total_cmp(&x.area));
+                p.truncate(LOOKED);
+                found.push((pair, p));
+            }
+            Err(_) => drop(given_up.insert(pair)),
+        }
+    }
+    let with_eyes: Vec<_> = found.into_par_iter().map(|(pair, p)| (pair, p.into_iter().map(|f| (f, eyes(&rays, f.at + f.normal * 1e-3, f.normal))).collect::<Vec<_>>())).collect();
+    let mut out = vec![];
+    for (pair, mut planes) in with_eyes {
+        // The ground hides what is under it.
+        let there = |e: &DVec3| !(world.ground)(e.x, e.z).is_some_and(|h| e.y < h) && (world.floor)(*e, EYE);
+        planes.retain(|(_, eyes)| eyes.iter().any(there));
+        let Some((largest, _)) = planes.first() else { continue };
+        let area = planes.iter().map(|f| f.0.area).sum::<f64>() * 1e4;
         let [a, b] = pair.map(|i| &things[i]);
         let text = format!("{area:.0} cm\u{b2} of `{}` and `{}` lie in one plane and flicker.", a.id, b.id);
         out.push(Finding { mm: area, ..finding(Kind::Flicker, vec![who(a), who(b)], 0., largest.at, text, "Move one of them by a few millimetres.") });
     }
     out
 }
-/// Whether somebody who stands on something could see a face from the front.
-fn seen(things: &[Thing], from: DVec3, normal: DVec3, world: &World) -> bool {
+/// Where an eye would see a face from the front, if somebody could be there:
+/// straight ahead, and around at two slopes.
+fn eyes(rays: &Rays, from: DVec3, normal: DVec3) -> Vec<DVec3> {
     let (u, v) = normal.any_orthonormal_pair();
-    let free = |way: DVec3| {
-        let hits = things.iter().filter(|t| !t.clear).filter_map(|t| {
-            let back = t.placed.place.inverse();
-            let (p, d) = (back.transform_point3(from), back.transform_vector3(way));
-            let shape = &t.placed.shape;
-            shape.shells.iter().map(|s| &s.body).chain([&shape.sheets]).filter_map(|b| b.ray(p, d, 0., REACH)).map(|h| h.distance).reduce(f64::min)
-        });
-        hits.fold(REACH, f64::min)
-    };
-    // Straight ahead, and around at two slopes.
     let ways = [0.5_f64, 1.1].into_iter().flat_map(|lean| (0..8).map(move |k| (lean, f64::from(k) * std::f64::consts::FRAC_PI_4)));
-    ways.chain([(0., 0.)]).any(|(lean, turn)| {
-        let way = normal * lean.cos() + (u * turn.cos() + v * turn.sin()) * lean.sin();
-        let free = free(way);
-        [0.5, 1., 2., 4., 8.].into_iter().filter(|d| *d < free).any(|d| {
-            let eye = from + way * d;
-            // The ground hides what is under it.
-            !(world.ground)(eye.x, eye.z).is_some_and(|h| eye.y < h) && (world.floor)(eye, EYE)
+    ways.chain([(0., 0.)])
+        .flat_map(|(lean, turn)| {
+            let way = normal * lean.cos() + (u * turn.cos() + v * turn.sin()) * lean.sin();
+            let free = rays.first(from, way, REACH).map_or(REACH, |f| f.0);
+            [0.5, 1., 2., 4., 8.].into_iter().filter(move |d| *d < free).map(move |d| from + way * d)
         })
-    })
+        .collect()
 }
 
 fn standing(things: &[Thing], ground: &(dyn Fn(f64, f64) -> Option<f64> + Sync)) -> Vec<Finding> {

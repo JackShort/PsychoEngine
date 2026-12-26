@@ -1,17 +1,19 @@
 //! A project's scene as shapes in places, the way the game draws it.
 use crate::kernel::{
-    lint::{Placed, Shape, TRIANGLES},
+    lint::{Placed, Shape, TRIANGLES, grain},
     solid::{Solid, Surface, SurfaceKind},
 };
 use crate::place::past;
 use anyhow::{Context, Result, anyhow, ensure};
 use engine::assets;
-use glam::{DAffine3, DMat3, DMat4, DQuat, DVec3, Mat4};
+use art::visual::Imported;
+use glam::{DAffine3, DMat3, DMat4, DQuat, DVec2, DVec3, Mat4};
 use pe_importers::model::pipeline::prep;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Arc};
-use world::{BodyKind, Entity, Project, Visual, visual::{Form, placement}};
+use super::more::PULLED;
+use world::{BodyKind, Entity, Project, Visual, illumination::Shadow, visual::{Form, placement}};
 
 pub struct Thing {
     pub id: String,
@@ -30,10 +32,33 @@ pub struct Thing {
     /// What its shape was stretched by.
     pub size: DMat3,
     pub placed: Placed,
+    /// It throws shadows.
+    pub shades: bool,
+    /// It has bones, so that it rarely stands as it was modeled.
+    pub skinned: bool,
+    /// How the pictures lie on a model.
+    pub skin: Option<Arc<Skin>>,
+}
+/// Of the surface that has a picture, all but the first as shares of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Skin {
+    /// Texels for a metre of the model: half of it has more.
+    pub texels: Option<f64>,
+    /// Without texture coordinates.
+    pub bare: f64,
+    /// Pulled into streaks.
+    pub pulled: f64,
+}
+pub struct Bulb {
+    pub who: super::Who,
+    /// Where a spot looks and half its angle in radians.
+    pub beam: Option<(DVec3, f64)>,
+    pub radius: f64,
 }
 #[derive(Default)]
 pub struct Scene {
     pub things: Vec<Thing>,
+    pub lamps: Vec<Bulb>,
     /// What was not measured, and why.
     pub left: Vec<(String, String)>,
 }
@@ -55,8 +80,14 @@ pub fn within(root: &Path, p: &Project, hidden: bool, most: usize) -> Result<Sce
     let mut out = Scene::default();
     let mut list = vec![];
     for e in &p.scene.entities {
-        let Some(v) = &e.components.visual else { continue };
         let later = !hidden && e.components.driver.as_ref().is_some_and(|d| d.hidden);
+        if let Some(l) = e.components.light.as_ref().filter(|l| !later && l.lumens > 0. && l.shadow != Some(Shadow::None)) {
+            let (place, _) = split(placement::Anchor::new(p, e).map_err(|e| anyhow!(e))?.fallback);
+            let beam = l.spot.as_ref().map(|s| (place.transform_vector3(DVec3::from(s.direction.map(f64::from))).normalize_or(DVec3::NEG_Z), f64::from(s.outer).to_radians()));
+            let who = super::Who { id: e.id.clone(), what: "light".into(), at: place.translation.to_array() };
+            out.lamps.push(Bulb { who, beam, radius: f64::from(l.radius) });
+        }
+        let Some(v) = &e.components.visual else { continue };
         if !v.visible || v.viewmodel || v.opacity <= 0. || later {
             continue;
         }
@@ -69,7 +100,7 @@ pub fn within(root: &Path, p: &Project, hidden: bool, most: usize) -> Result<Sce
         list.push((e, place, hold, Want { visual: v, size: DMat3::from_cols_array(&near), key }));
     }
     let wants: BTreeMap<&str, &Want> = list.iter().map(|(_, _, _, w)| (w.key.as_str(), w)).collect();
-    let sets = models(root, p, wants.values().map(|w| w.visual), most)?;
+    let (sets, skins) = models(root, p, wants.values().map(|w| w.visual), most)?;
     // The small ones first, so that the limit leaves out as few as it can.
     let mut order: Vec<(usize, &str)> = wants.iter().map(|(key, w)| (count(w.visual, &sets), *key)).collect();
     order.sort_unstable();
@@ -104,6 +135,10 @@ pub fn within(root: &Path, p: &Project, hidden: bool, most: usize) -> Result<Sce
                 anchor: hold.clone(),
                 size: want.size,
                 placed: Placed { shape: shape.clone(), place: *place },
+                shades: want.visual.casts_shadow,
+                skinned: want.visual.asset.as_ref().is_some_and(|a| skins.get(a).is_some_and(|s| s.1)),
+                // One of the project's materials brings its own pictures.
+                skin: want.visual.asset.as_ref().filter(|_| want.visual.material.is_none() && want.visual.materials.is_empty()).and_then(|a| skins.get(a)?.0.clone()),
             }),
             Ok(_) => {}
             Err(why) => out.left.push((e.id.clone(), why.clone())),
@@ -134,7 +169,7 @@ fn digests<'a>(p: &'a Project, v: &Visual) -> Vec<&'a str> {
 
 /// Every model once, in its own metres. A surface names its piece as material.
 type Models = BTreeMap<String, Result<Vec<Solid>, String>>;
-fn models<'a>(root: &Path, p: &Project, visuals: impl Iterator<Item = &'a Visual>, most: usize) -> Result<Models> {
+fn models<'a>(root: &Path, p: &Project, visuals: impl Iterator<Item = &'a Visual>, most: usize) -> Result<(Models, Skins)> {
     let mut list = vec![];
     visuals.for_each(|v| all(v, &mut list));
     let ids: BTreeSet<&String> = list.iter().filter_map(|v| v.asset.as_ref()).collect();
@@ -143,25 +178,71 @@ fn models<'a>(root: &Path, p: &Project, visuals: impl Iterator<Item = &'a Visual
     let mut order: Vec<(usize, &String)> = ids.into_iter().map(|id| (p.assets.get(id).map_or(0, |a| a.bytes), id)).collect();
     order.sort_unstable();
     let mut out = Models::new();
+    let mut skins = Skins::new();
     let mut sum = 0;
     for some in order.chunks(8) {
-        let read: Models = some
+        let read: Vec<(String, Result<(Vec<Solid>, SkinOf), String>)> = some
             .par_iter()
             .map(|(_, id)| {
                 let read = || -> Result<_> {
                     ensure!(sum <= most, "the models before it have more than {most} triangles, which is all that fits in one look");
                     let asset = p.assets.get(*id).with_context(|| format!("`{id}` is no asset"))?;
-                    let model = prep::imported(asset, &assets::bytes(root, asset)?)?;
-                    Ok(crate::mesh::solids(&model)?)
+                    let bytes = assets::bytes(root, asset)?;
+                    let model = prep::imported(asset, &bytes)?;
+                    let textured = model.model.pieces.iter().any(|p| p.material.texture.is_some());
+                    let edges = if textured { prep::Textures::edges(asset, &bytes)? } else { vec![] };
+                    let bones = model.model.pieces.iter().any(|p| p.skin.is_some());
+                    Ok((crate::mesh::solids(&model)?, (textured.then(|| Arc::new(skin(&model, &edges))), bones)))
                 };
                 ((*id).clone(), read().map_err(|e| format!("{e:#}")))
             })
             .collect();
-        sum += read.values().flatten().flatten().map(|s| s.triangles.len()).sum::<usize>();
-        out.extend(read);
+        for (id, made) in read {
+            let made = made.map(|(solids, skin)| {
+                sum += solids.iter().map(|s| s.triangles.len()).sum::<usize>();
+                skins.insert(id.clone(), skin);
+                solids
+            });
+            out.insert(id, made);
+        }
     }
-    Ok(out)
+    Ok((out, skins))
 }
+/// How the pictures lie on a model's finest level.
+fn skin(model: &Imported, edges: &[u32]) -> Skin {
+    let (mut all, mut bare, mut pulled) = (0., 0., 0.);
+    let mut dense: Vec<(f64, f64)> = vec![];
+    for (k, piece) in model.model.pieces.iter().enumerate() {
+        let Some(&edge) = piece.material.texture.and_then(|t| edges.get(t as usize)) else { continue };
+        let (stream, list) = crate::mesh::piece(model, 0, k);
+        let corner = |i: u32| &stream.vertices[i as usize];
+        let none = list.iter().all(|&i| corner(i).uv == [0.; 2]);
+        for t in list.as_chunks::<3>().0 {
+            let at = t.map(|i| DVec3::from(corner(i).pos.map(f64::from)));
+            let uv = t.map(|i| DVec2::from(corner(i).uv.map(f64::from)));
+            let Some(g) = grain(at, uv, [f64::from(edge); 2]) else { continue };
+            all += g.area;
+            if none {
+                bare += g.area;
+            } else if g.span > 1. {
+                // Many models take a whole face from one texel of a palette.
+                dense.push((g.texels, g.area));
+                pulled += if g.pulled > PULLED && g.span > 8. { g.area } else { 0. };
+            }
+        }
+    }
+    dense.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = dense.iter().map(|d| d.1).sum::<f64>() / 2.;
+    let mut sum = 0.;
+    let middle = dense.iter().find(|d| {
+        sum += d.1;
+        sum >= half
+    });
+    Skin { texels: middle.map(|d| d.0), bare: bare / f64::max(all, 1e-12), pulled: pulled / f64::max(all, 1e-12) }
+}
+/// How the pictures of each asset lie, and whether it has bones.
+type SkinOf = (Option<Arc<Skin>>, bool);
+type Skins = BTreeMap<String, SkinOf>;
 
 /// How many triangles a visual has.
 fn count(v: &Visual, models: &Models) -> usize {

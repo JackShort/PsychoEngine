@@ -3,7 +3,7 @@ use crate::kernel::{
     check::fixtures::{block, pipe, rod},
     solid::Solid,
 };
-use glam::{DAffine3, DQuat, DVec3};
+use glam::{DAffine3, DQuat, DVec2, DVec3};
 use std::sync::Arc;
 
 fn put(solid: Solid, place: DAffine3) -> Placed {
@@ -189,4 +189,17 @@ fn a_shell_keeps_only_its_own_surfaces() {
     assert_eq!((shape.shells.len(), wall.surfaces.len()), (100, 600));
     let one = super::shape::part(&wall, &[0, 1, 2]);
     assert!(one.surfaces.len() <= 3 && one.owner.iter().all(|&o| (o as usize) < one.surfaces.len()));
+}
+
+#[test]
+fn a_picture_that_is_pulled_is_measured_in_both_directions() {
+    let at = [DVec3::ZERO, DVec3::new(2., 0., 0.), DVec3::new(0., 0., -1.)];
+    let on = |u: f64, v: f64| grain(at, [DVec2::ZERO, DVec2::new(u, 0.), DVec2::new(0., v)], [512.; 2]).unwrap();
+    // Two metres on a whole picture, one on half of it: 256 texels a metre.
+    let even = on(1., 0.5);
+    assert!((even.texels - 256.).abs() < 1e-6 && (even.pulled - 1.).abs() < 1e-9 && (even.area - 1.).abs() < 1e-12, "{even:?}");
+    let long = on(1., 0.05);
+    assert!((long.pulled - 10.).abs() < 1e-6 && long.span > 500., "{long:?}");
+    assert!(on(1., 0.).pulled.is_infinite());
+    assert!(grain([DVec3::ZERO; 3], [DVec2::ZERO; 3], [512.; 2]).is_none());
 }
