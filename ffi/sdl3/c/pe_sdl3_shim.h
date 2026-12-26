@@ -211,6 +211,8 @@ int32_t  pe_sdl_window_set_icon_rgba(uint64_t win_id, const uint8_t *rgba, size_
 void     pe_sdl_window_minimize(uint64_t win_id);
 
 /* Event Pump & System Termination */
+/* After PE_SDL_EV_TERMINATING save, exit the program, and fetch no more events: on Windows the system
+ * waits for that. */
 uint32_t pe_sdl_poll_events(PeSdlEvent *out, size_t out_cap, int32_t wait_ms);
 uint32_t pe_sdl_is_system_ending(void);
 void     pe_sdl_set_screensaver(uint32_t enabled);
