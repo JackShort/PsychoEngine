@@ -160,9 +160,13 @@ pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>)
     b.buoyancy = f.number("buoyancy", b.buoyancy)
     b.surface = f.maybe_text("surface")
     b.frame = f.maybe_text("frame")
-    b.triangle_sections = read_sections(mut f)
+    b.part_surfaces = read_part_surfaces(mut f)
+    b.surfaces = f.texts("surfaces")
+    b.triangle_surfaces = read_small_numbers(mut f, "triangleSurfaces")
+    b.triangle_sections = read_small_numbers(mut f, "triangleSections")
     b.separate_sections = f.flag("separateSections", false)
-    f.end(["partSurfaces", "surfaces", "triangleSurfaces", "uvs"], mut issues)
+    b.uvs = f.pairs("uvs")
+    f.end([], mut issues)
     // What could not be read has no value to check
     if issues.len() > before { return .None }
     if b.check_around() is .Err(why) {
@@ -256,13 +260,27 @@ priv fn read_round_place(mut f: Fields) -> ([f32; 3], [f32; 3]) {
     (center, axis)
 }
 
-/// The number of a section for each triangle. The first one that is wrong is the issue.
-priv fn read_sections(mut f: Fields) -> Vec<u16> {
-    let numbers = f.counts("triangleSections")
+/// A text or null for each part of a compound.
+priv fn read_part_surfaces(mut f: Fields) -> Vec<Option<str>> {
+    let items = f.list("partSurfaces")
+    let out = Vec.with_capacity<Option<str>>(items.len())
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Str { value } => out.push(.Some(value.clone()))
+            .Null => out.push(.None)
+            _ => f.issue("partSurfaces[${i}]", "needs a text or null")
+        }
+    }
+    out
+}
+
+/// A small number for each triangle. The first one that is wrong is the issue.
+priv fn read_small_numbers(mut f: Fields, name: str) -> Vec<u16> {
+    let numbers = f.counts(name)
     let out = Vec.with_capacity<u16>(numbers.len())
     for i in 0u64..numbers.len() {
         if numbers[i] > 65535u64 {
-            f.issue("triangleSections[${i}]", "needs a whole number from 0 to 65535")
+            f.issue("${name}[${i}]", "needs a whole number from 0 to 65535")
             break
         }
         out.push(numbers[i].to_u16())

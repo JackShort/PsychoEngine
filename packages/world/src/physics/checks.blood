@@ -114,6 +114,57 @@ pub fn CharacterMove.validate(m: CharacterMove) -> Result<(), str> {
     .Err("Expected a finite one-tick move, stepHeight and snapDistance 0–2 m, maxSlopeDegrees 0–89 and maxSlides 1–8")
 }
 
+/// The names of its surfaces, and what a mesh says about its faces and corners.
+fn Body.check_surfaces(b: Body) -> Result<(), str> {
+    if b.surface is .Some(s) {
+        if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
+    }
+    if !b.part_surfaces.is_empty() {
+        let .Compound { parts } = b.shape else { return .Err("Body partSurfaces requires a compound shape") }
+        if b.part_surfaces.len() != parts.len() {
+            return .Err("Body partSurfaces length (${b.part_surfaces.len()}) must match compound parts (${parts.len()})")
+        }
+        for i in 0u64..parts.len() {
+            if b.part_surfaces[i] is .Some(s) {
+                if !valid_surface(s) { return .Err("Invalid compound partSurfaces[${i}] identifier \"${s}\"") }
+            }
+        }
+    }
+    let named = b.surfaces.len()
+    let painted = b.triangle_surfaces.len()
+    let cut = b.triangle_sections.len()
+    let placed = b.uvs.len()
+    if named == 0u64 && painted == 0u64 && cut == 0u64 && placed == 0u64 && !b.separate_sections { return .Ok(()) }
+    let .Mesh { vertices, triangles } = b.shape else {
+        return .Err("Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape")
+    }
+    if named >= NO_SURFACE.to_u64() { return .Err("Mesh surfaces palette may contain at most 65534 entries") }
+    for i in 0u64..named {
+        if !valid_surface(b.surfaces[i]) { return .Err("Invalid mesh surfaces[${i}] identifier \"${b.surfaces[i]}\"") }
+    }
+    if named > 0u64 && painted == 0u64 { return .Err("Mesh surfaces palette requires triangleSurfaces matching triangles") }
+    if painted > 0u64 && painted != triangles.len() {
+        return .Err("Mesh triangleSurfaces length (${painted}) must match triangles (${triangles.len()})")
+    }
+    for i in 0u64..painted {
+        let n = b.triangle_surfaces[i]
+        if n != NO_SURFACE && n.to_u64() >= named {
+            return .Err("Mesh triangleSurfaces[${i}] index ${n} outside surfaces palette (${named})")
+        }
+    }
+    if cut > 0u64 && cut != triangles.len() {
+        return .Err("Mesh triangleSections length (${cut}) must match triangles (${triangles.len()})")
+    }
+    if placed > 0u64 && placed != vertices.len() {
+        return .Err("Mesh uvs length (${placed}) must match vertices (${vertices.len()})")
+    }
+    for i in 0u64..placed {
+        let fits = physics_within(b.uvs[i][0u64], -10000.0f32, 10000.0f32) && physics_within(b.uvs[i][1u64], -10000.0f32, 10000.0f32)
+        if !fits { return .Err("Mesh uvs must contain finite coordinates within ±10000") }
+    }
+    .Ok(())
+}
+
 /// All of a body but its shape.
 fn Body.check_around(b: Body) -> Result<(), str> {
     if !(b.inertia is .None) || !(b.inertia_orientation is .None) || !at_rest(b.center_of_mass) {
@@ -123,18 +174,7 @@ fn Body.check_around(b: Body) -> Result<(), str> {
     if b.shape is .Mesh { .. } && b.kind is .Dynamic {
         return .Err("Mesh collision shapes require a static or kinematic body")
     }
-    if b.surface is .Some(s) {
-        if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
-    }
-    if b.separate_sections || !b.triangle_sections.is_empty() {
-        let .Mesh { triangles, .. } = b.shape else {
-            return .Err("Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape")
-        }
-        let count = b.triangle_sections.len()
-        if count > 0u64 && count != triangles.len() {
-            return .Err("Mesh triangleSections length (${count}) must match triangles (${triangles.len()})")
-        }
-    }
+    b.check_surfaces()?
     if b.layer == 0u32
         || !physics_within(b.mass, 0.001f32, 1.0e6f32)
         || !physics_within(b.friction, 0.0f32, 8.0f32)
