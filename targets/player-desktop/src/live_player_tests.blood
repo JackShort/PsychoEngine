@@ -1,0 +1,106 @@
+/// The player under a service, with both ends of the connection in this process.
+namespace pe_player_desktop
+
+/// The end of the service.
+priv struct FarEnd {
+    raw: i32
+}
+
+/// A player that has dialled, and the service that took the call.
+priv fn connected(token: str) -> Option<(LiveLink, FarEnd)> needs { std.sys.Net } {
+    let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32, v6_only: .None }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), lopts) catch { _ => return .None }
+    let port = std.sys.Net.local_port(door) catch { _ => 0u16 }
+    let dialled = LiveLink.dial(LiveDoor { port, token: token.clone() })
+    let came = -1i32
+    if dialled is .Some(_) {
+        let taken = try std.sys.Net.accept_nonblocking(door)
+        came = match move taken { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1i32 }
+    }
+    std.sys.Net.close_quiet(move door)
+    let .Some(link) = move dialled else { return .None }
+    if came < 0i32 {
+        link.hang_up()
+        return .None
+    }
+    .Some((move link, FarEnd { raw: came }))
+}
+
+priv fn FarEnd.says(f: FarEnd, text: str) needs { std.sys.Net, std.test.Asserts } {
+    let tx = std.bytes.Bytes.with_capacity(text.len())
+    tx.push_str(text)
+    let fd = std.os.from_raw(f.raw)
+    let gone = try std.sys.Net.send_from(fd, tx, 0u64)
+    let _ = std.os.into_raw(move fd)
+    assert gone is .Ok(n) && n == text.len()
+}
+
+/// The next line from the player, which is served meanwhile. Empty after five seconds.
+priv fn FarEnd.hears(f: FarEnd, mut link: LiveLink, mut game: pe_project.LiveGame) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < 5000000000u64 {
+        link.serve(mut game)
+        let fd = std.os.from_raw(f.raw)
+        let _ = try std.sys.Net.recv_upto(fd, mut got, 65536u64)
+        let _ = std.os.into_raw(move fd)
+        if line_end(got.view_of(), 0u64) is .Some(_) { return std.text.from_utf8_lossy(got.view_of()) }
+    }
+    ""
+}
+
+priv fn FarEnd.leaves(f: FarEnd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(f.raw))
+}
+
+/// The message that starts the first game.
+priv fn start_line() -> str needs { std.sys.Fs, std.test.Asserts } {
+    let jb = world.JsonBuf.with_capacity(8192u64)
+    jb.push_raw("{\"id\":\"s\",\"op\":\"start\",\"files\":{")
+    let first = true
+    for name in ["game.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let text = std.sys.Fs.read_text("tests/fixtures/first-game/${name}") catch { _ => "" }
+        assert !text.is_empty()
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(name)
+        jb.push_str(text)
+    }
+    jb.push_raw("}}\n")
+    jb.into_str()
+}
+
+test "a player under a service gives the token, answers and ends with the connection" {
+    provide { std.sys.SystemFs, std.sys.Net.Live } {
+        let .Some((link, service)) = connected("secret \"1\"") else { assert false; return }
+        let game = pe_project.LiveGame.new()
+        assert service.hears(mut link, mut game) == "{\"token\":\"secret \\\"1\\\"\"}\n"
+
+        // A line may come in parts, and more than one at once
+        let start = start_line()
+        let half = start.len() / 2u64
+        service.says(start[0u64..half])
+        link.serve(mut game)
+        assert !game.has_started() && link.is_open()
+        service.says(start[half..start.len()])
+        let ready = service.hears(mut link, mut game)
+        assert ready.starts_with("{\"id\":\"s\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":0,")
+        assert game.turn(100000000u64) == 6u32
+        service.says("{\"id\":\"1\",\"op\":\"look\"}\n{\"id\":\"2\",\"op\":\"look\"}\n")
+        let twice = service.hears(mut link, mut game)
+        assert twice.starts_with("{\"id\":\"1\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":6,")
+
+        service.leaves()
+        let began = std.perf.now_ns()
+        while link.is_open() && std.perf.now_ns() - began < 5000000000u64 { link.serve(mut game) }
+        assert !link.is_open()
+    }
+}
+
+test "a player does not start without a port and a token" {
+    assert LiveDoor.of_line("{\"port\":4178,\"token\":\"abc\"}") is .Some(door) && door.port == 4178u16 && door.token == "abc"
+    for line in ["", "4178", "{\"port\":4178}", "{\"port\":4178,\"token\":\"\"}", "{\"port\":0,\"token\":\"abc\"}",
+        "{\"port\":65536,\"token\":\"abc\"}", "{\"port\":\"4178\",\"token\":\"abc\"}"] {
+        assert LiveDoor.of_line(line) is .None
+    }
+}
