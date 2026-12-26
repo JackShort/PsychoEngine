@@ -1,0 +1,140 @@
+/// The triangles of a picture that rays meet, behind the rows of the boxes on the card: which
+/// models have them, how many rows they take, and what changes from picture to picture.
+///
+/// `traced.blood` lays out the rows and `traced_parts.blood` chooses the parts. The boxes of a
+/// model whose triangles show are marked, so that a ray does not meet both.
+///
+/// Port of `Traced` in `crates/render/src/lighting.rs` and of the parts of `visual_lists.rs` and
+/// `stream.rs` that fill it.
+namespace pe_render
+
+/// How far rays go for reflections in metres, the roughness where they begin to fade and where they
+/// end, and the nodes that one may visit.
+pub const TRACED_REACH: pe_math.Vec4 = pe_math.Vec4 { x: 48.0f32, y: 0.2f32, z: 0.42f32, w: 1024.0f32 }
+/// Nodes that the ray of a probe may visit, and one towards a lamp
+pub const TRACED_VISITS: u32 = 4096u32
+pub const TRACED_LAMP_VISITS: u32 = 128u32
+/// The roughness from which reflections come from the pass at half the size
+pub const GLOSSY_FROM: f32 = 0.08f32
+
+pub struct TracedScene {
+    pub mesh: TraceMesh
+    /// Rows on the card, and room for them
+    pub rows: u64
+    pub capacity: u64
+    /// How each placed model is traced, and where that was last told
+    parts: Vec<TracedPart>
+    told: Vec<Placed>
+    /// Whether the last picture had them, and whether they are others than then
+    active: bool = false
+    dirty: bool = false
+    /// Pictures in which only places changed
+    pub refits: u64 = 0u64
+}
+
+/// No rays meet triangles on small devices.
+pub fn TracedScene.none() -> TracedScene { TracedScene { mesh: TraceMesh.empty(), rows: 0u64, capacity: 0u64, parts: [], told: [] } }
+
+/// What rays read of a mesh without parts of its own.
+priv fn source_of(mesh: art.PrimitiveMesh, first: u32) -> art.RaySource {
+    let around = BoxSpan.nothing()
+    for i in 0u64..mesh.indices.len() { around = around.with(pe_math.Vec3.from_array(mesh.vertices[mesh.indices[i].to_u64()].pos)) }
+    let piece = art.RayPiece.new(first, mesh.indices.len().to_u32())
+    piece.min = around.lo.to_array()
+    piece.max = around.hi.to_array()
+    art.RaySource { pieces: [piece], rest: [], moved: [], rigged: false, skinned: false }
+}
+
+/// What rays read of a look.
+priv fn finish_of(look: Look) -> art.RayFinish {
+    let f = art.RayFinish.plain()
+    f.color = [look.color.x, look.color.y, look.color.z, look.opacity]
+    f.metallic = look.metallic
+    f.repeat = look.repeat
+    f.average = look.mean.to_array()
+    f.cutoff = look.cutoff
+    f.blend = look.opacity < 1.0f32
+    f.wind = !(art.VisualWind.unpack(look.coat << 8u32) is .None)
+    f
+}
+
+/// The glow of a look as a multiple of its colour.
+priv fn glow_of(look: Look) -> f32 { art.ray_emission(look.glow, look.color) }
+
+priv fn traced_part(p: Placed) -> TracePart {
+    let f = finish_of(p.look)
+    TracePart {
+        slot: p.mesh.to_u64(), imported: false, local: pe_math.Mat4.identity(), gi: p.bounces && !f.wind, section_mask: 0xffff_ffffu32
+        finish: f, emission: glow_of(p.look), override_layer: if p.look.texture == NO_TEXTURE { .None } else { .Some(p.look.texture) }
+        covers: [.None], broken: false
+    }
+}
+
+/// The triangles of the ground's scenery and of `models`.
+pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
+    let (stream, sources) = (art.VisualStream.new(), Vec.new<art.RaySource>())
+    for i in 0u64..models.meshes.len() {
+        let mesh = models.meshes[i]
+        sources.push(source_of(mesh, stream.indices.len().to_u32()))
+        let first = stream.vertices.len().to_u32()
+        for v in 0u64..mesh.vertices.len() { stream.vertices.push(mesh.vertices[v]) }
+        for k in 0u64..mesh.indices.len() { stream.indices.push(mesh.indices[k] + first) }
+    }
+    let roots = Vec.with_capacity<TraceRoot>(models.placed.len())
+    for i in 0u64..models.placed.len() {
+        let p = models.placed[i]
+        roots.push(TraceRoot { tag: p.tag, visible: true, movable: true, breaks: false, controlled: false, direct: false, place: p.place, parts: [traced_part(p)] })
+    }
+    let cooked = art.RayCooked.none()
+    let (visuals, found) = trace_parts(roots.view_of(), sources.view_of(), cooked, stream, art.RAY_MODEL_ROWS)
+    let fixed = scenery_library(scenery, cooked, art.RAY_SCENERY_ROWS)
+    let mesh = assemble_trace([fixed, visuals], BOX_ROWS.to_u32())
+    let parts = Vec.with_capacity<TracedPart>(found.len())
+    for i in 0u64..found.len() { if (try found[i].pop()) is .Ok(one) { parts.push(move one) } }
+    TracedScene { rows: mesh.rows.len(), capacity: mesh.rows.len(), mesh: move mesh, parts: move parts, told: [models.placed[i] for i in 0u64..models.placed.len()] }
+}
+
+/// The rows for the card, which this gives away.
+pub fn TracedScene.take_rows(mut t: TracedScene) -> Vec<art.RayRow> { std.mem.take(mut t.mesh.rows) }
+
+/// Whether the triangles of the placed model `i` stand for its boxes.
+pub fn TracedScene.covers(t: TracedScene, i: u64) -> bool { i < t.parts.len() && t.parts[i].covers(0u64) }
+
+/// Takes over what moved or changed its look, and sends the card the tree of all places again.
+pub fn TracedScene.follow(mut t: TracedScene, mut d: pe_gpu_abi.GpuDevice, rows: pe_gpu_abi.Buffer, placed: [Placed]) fails { pe_gpu_abi.AbiError } {
+    if t.rows == 0u64 { return }
+    let updates = Vec.new<TraceUpdate>()
+    for i in 0u64..std.num.min(placed.len(), t.told.len()) {
+        if t.parts[i].trees.is_empty() || (placed[i].place == t.told[i].place && same_glow(placed[i].look, t.told[i].look)) { continue }
+        t.told[i] = placed[i]
+        let part = traced_part(placed[i])
+        let stands = placed[i].look.opacity >= 0.9999f32 && std.num.max(std.f32.abs(determinant_of(placed[i].place)), 1e-12f32) != 1e-12f32
+        for k in 0u64..t.parts[i].trees.len() {
+            t.parts[i].trees[k].active = stands
+            updates.push(TraceUpdate { slot: t.parts[i].trees[k].slot, world: placed[i].place, tint: part.tint(pe_math.Vec3.one()), emission: part.emission, active: stands })
+        }
+    }
+    if updates.is_empty() || !t.mesh.refit_instances(BOX_ROWS.to_u32(), updates.view_of()) { return }
+    let tree = t.mesh.tree_rows()
+    d.queue_write_buffer(rows, (BOX_ROWS * art.BOX_PROXY_BYTES).to_u32(), std.pod.slice_to_bytes<art.RayRow>(tree))?
+    t.refits += 1u64
+}
+
+/// Enters what the shaders need to walk the rows. Answers whether every probe sees something else
+/// than before, because they came, went or were replaced.
+pub fn TracedScene.enter(mut t: TracedScene, mut f: FrameBlock, on: bool) -> bool {
+    let trace = on && t.mesh.tree > 0u32
+    let changed = trace != t.active || t.dirty
+    t.active = trace
+    t.dirty = false
+    f.words(OFF_FRAME_MESH, [BOX_ROWS.to_u32(), if trace { t.mesh.tree } else { 0u32 }, if trace { TRACE_FOR_PROBES | TRACE_FOR_REFLECTIONS | TRACE_FOR_LAMPS } else { 0u32 }, if on { TRACED_VISITS } else { 0u32 }])
+    f.row(OFF_FRAME_MESH_REACH, if on { TRACED_REACH } else { pe_math.Vec4.zero() })
+    changed
+}
+
+priv fn same_glow(a: Look, b: Look) -> bool {
+    a.color == b.color && a.opacity == b.opacity && a.glow == b.glow && a.metallic == b.metallic && a.mean == b.mean
+}
+
+/// The volume of the unit cube at a place.
+priv fn determinant_of(m: pe_math.Mat4) -> f32 { m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate())) }

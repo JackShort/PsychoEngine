@@ -1,0 +1,62 @@
+/// The triangles of a picture that rays meet.
+namespace pe_render
+
+priv fn placed_box(at: pe_math.Vec3, look: Look) -> Placed {
+    Placed { mesh: 0u32, tag: 2000u32, look, place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.identity(), at) }
+}
+
+priv fn boxed_models(placed: [Placed]) -> Models {
+    let models = Models.none()
+    if (try art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))) is .Ok(mesh) { models.meshes.push(move mesh) }
+    for i in 0u64..placed.len() { models.placed.push(placed[i]) }
+    models
+}
+
+test "rays meet solid models, and glass keeps its boxes" {
+    let solid = Look { color: pe_math.Vec3.new(0.5f32, 0.25f32, 0.125f32) }
+    let glass = Look { opacity: 0.5f32 }
+    let glows = Look { color: pe_math.Vec3.new(0.5f32, 0.25f32, 0.125f32), glow: pe_math.Vec3.new(2.0f32, 1.0f32, 0.5f32) }
+    let models = boxed_models([placed_box(pe_math.Vec3.zero(), solid), placed_box(pe_math.Vec3.new(4.0f32, 0.0f32, 0.0f32), glass), placed_box(pe_math.Vec3.new(8.0f32, 0.0f32, 0.0f32), glows)])
+    let t = TracedScene.new(art.Geometry.new(), models)
+    assert t.covers(0u64) && !t.covers(1u64) && t.covers(2u64) && !t.covers(3u64)
+    // Two places share the triangles of one mesh.
+    std.test.assert_eq("triangles", t.mesh.triangles, models.meshes[0u64].indices.len() / 3u64)
+    assert t.mesh.shapes.len() == 1u64 && t.mesh.placed.len() == 2u64
+    // What glows has the first turn. Its light is a multiple of its colour.
+    std.test.assert_eq("glow", t.mesh.placed[0u64].emission, 4.0f32)
+    std.test.assert_eq("no glow", t.mesh.placed[1u64].emission, 0.0f32)
+    let rows = t.take_rows()
+    assert rows.len() == t.rows && t.capacity == t.rows && t.rows > 12u64
+    // The boxes of what has triangles are marked, so that no ray meets both.
+    let boxes = LightBoxes.new()
+    boxes.begin()
+    let shape = LightShape.of(models.meshes[0u64])
+    for i in 0u64..3u64 { boxes.put(models.placed[i], shape, t.covers(i)) }
+    assert boxes.boxes[0u64].max[3u64] < 0.0f32 && boxes.boxes[1u64].max[3u64] >= 0.0f32 && boxes.boxes[2u64].max[3u64] == -3.0f32
+}
+
+test "a model that moves sends its place alone, and only once" {
+    let models = boxed_models([placed_box(pe_math.Vec3.zero(), Look {}), placed_box(pe_math.Vec3.new(4.0f32, 0.0f32, 0.0f32), Look {})])
+    let t = TracedScene.new(art.Geometry.new(), models)
+    let d = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let all = d.create_buffer("rows", gpu.BufferDesc { size: (BOX_ROWS + t.rows) * 48u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) })?
+    let sent = d.stream.payload.len()
+    t.follow(mut d, all, models.placed.view_of())?
+    assert d.stream.payload.len() == sent && t.refits == 0u64
+    models.placed[1u64].place = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.identity(), pe_math.Vec3.new(6.0f32, 0.0f32, 0.0f32))
+    t.follow(mut d, all, models.placed.view_of())?
+    let more = d.stream.payload.len() - sent
+    assert more > 0u64 && more <= t.mesh.tree_capacity.to_u64() * 48u64 + 64u64 && t.refits == 1u64
+    t.follow(mut d, all, models.placed.view_of())?
+    assert d.stream.payload.len() == sent + more && t.refits == 1u64
+}
+
+test "rays that begin or end to meet triangles restart the probes" {
+    let t = TracedScene.new(art.Geometry.new(), boxed_models([placed_box(pe_math.Vec3.zero(), Look {})]))
+    let f = FrameBlock.new()
+    assert t.enter(mut f, true) && !t.enter(mut f, true)
+    assert f.read_word(OFF_FRAME_MESH) == BOX_ROWS.to_u32() && f.read_word(OFF_FRAME_MESH + 4u64) == t.mesh.tree && f.read_word(OFF_FRAME_MESH + 8u64) == 7u32
+    assert t.enter(mut f, false) && f.read_word(OFF_FRAME_MESH + 4u64) == 0u32 && !t.enter(mut f, false)
+    let none = TracedScene.none()
+    assert !none.enter(mut f, true) && f.read_word(OFF_FRAME_MESH + 8u64) == 0u32
+}

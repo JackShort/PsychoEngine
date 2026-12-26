@@ -66,6 +66,8 @@ pub struct BounceAsk {
     pub focus: pe_math.Vec3
     /// Everything starts anew: the camera jumped, or the light is another one
     pub fresh: bool = false
+    /// The triangles that rays meet are others than before
+    pub others: bool = false
     /// Rays of a probe for a picture of a film, which depends on no picture before it
     pub film: u32 = 0u32
 }
@@ -73,12 +75,12 @@ pub struct BounceAsk {
 /// `terrain` with `ground` is what rays meet below, `still` are the boxes of what never moves, and
 /// `cells` is the list of the lamps' cells, behind which the ground lies.
 pub fn BouncedLight.new(
-    mut k: Keeper, cells: pe_gpu_abi.Buffer, terrain: world.Terrain, ground: ReliefGround, move volumes: Vec<world.ReflectionProbe>, still: [art.BoxProxy], tier: QualityTier, most_layers: u32,
+    mut k: Keeper, cells: pe_gpu_abi.Buffer, terrain: world.Terrain, ground: ReliefGround, move volumes: Vec<world.ReflectionProbe>, still: [art.BoxProxy], tier: QualityTier, most_layers: u32, traced: [u8],
 ) -> BouncedLight fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let compact = tier.is_compact()
     let grids = ProbeGrids.new(compact)
     let turns = VolumeTurns.new(move volumes, tier, most_layers)
-    let card = Bounce.new(mut k, grids.count().to_u32(), turns.side, turns.layers(), [])?
+    let card = Bounce.new(mut k, grids.count().to_u32(), turns.side, turns.layers(), traced)?
     let (relief, samples) = Relief.new(terrain, ground)
     k.dev.queue_write_buffer(cells, FLOOR_WORDS_OFFSET * 4u32, float_bytes(samples.view_of()).view_of())?
     let (statics, all) = (Vec.new<art.BoxProxy>(), Vec.new<art.BoxProxy>())
@@ -148,6 +150,8 @@ pub fn BouncedLight.follow(
     }
     t.chosen.follow(t.raw.view_of(), focus, (BOX_ROWS - t.statics.len() + 1u64) / 2u64)
     t.chosen.pick(mut t.dynamic, t.raw.view_of())
+    // Other triangles change what every probe sees.
+    let changed = fresh || ask.others
     let relight = !same_lamps(t.lamps.view_of(), lamps)
     let lit = if relight { t.lit_volumes(lamps) } else { Option<[u32; 2]>.None }
     // A box names its owner until the planes take that place.
@@ -179,7 +183,7 @@ pub fn BouncedLight.follow(
     if !told { news.push(art.RowRange { from: 0u64, to: count }) }
     news.push(art.RowRange { from: count, to: t.raw.len() })
     t.planes.compare(t.dynamic.view_of(), if told { .Some(news.view_of()) } else { .None })
-    let moved = t.wake(f, terrain, lamps, news.view_of(), fresh, relight, begins)
+    let moved = t.wake(f, terrain, lamps, news.view_of(), changed, relight, begins)
 
     let nodes = t.statics.len() + std.u64.saturating_sub(2u64 * t.dynamic.len(), 1u64)
     let written = t.tree.follow(mut t.nodes, t.statics.view_of(), renewed, t.dynamic.view_of(), t.planes.rows.len(), t.owners.view_of())
@@ -201,18 +205,17 @@ pub fn BouncedLight.follow(
         let bright = [t.hot[i].truncate().extend(pe_math.f32_min(t.hot[i].w + 6.0f32, 13.0f32)) for i in 0u64..t.hot.len()]
         t.grids.schedule(frame, rays, film, bright.view_of())
     }
-    f.words(OFF_FRAME_TRACE, [t.grids.list.len().to_u32(), rays, t.card.count, if fresh { 1u32 } else { 0u32 }])
+    f.words(OFF_FRAME_TRACE, [t.grids.list.len().to_u32(), rays, t.card.count, if changed { 1u32 } else { 0u32 }])
     t.card.ask(mut k.dev, t.grids.list.view_of())?
 
     let other = t.volumes.follow(focus.sub(t.origin))
     let (texels, first_layer) = t.volumes.turn(other, VolumeNews {
-        changed: fresh, lit, stirred: moved || t.grids.woken > 0u32, film, frame, rests: bounce == 3u32 || (bounce == 2u32 && !begins)
+        changed, lit, stirred: moved || t.grids.woken > 0u32, film, frame, rests: bounce == 3u32 || (bounce == 2u32 && !begins)
     })
     t.texels = texels
     t.volumes.enter(mut f, first_layer, t.origin)
     enter_spots(mut f, lamps)
     f.word(OFF_FRAME_COUNTS + 4u64, nodes.to_u32())
-    f.words(OFF_FRAME_MESH, [BOX_ROWS.to_u32(), 0u32, 0u32, f.read_word(OFF_FRAME_MESH + 12u64)])
     t.lamps.clear()
     for i in 0u64..lamps.len() { t.lamps.push(lamps[i]) }
 }

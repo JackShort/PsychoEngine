@@ -32,6 +32,8 @@ pub struct Picture {
     pub volumes: Vec<world.ReflectionProbe> = Vec.new<world.ReflectionProbe>()
     /// 0 for bounced light, 1 without what it sends on, 2 to hold it, 3 without any
     pub bounce: u32 = 0u32
+    /// Whether rays meet the triangles of models, and not only their boxes. Never on small devices.
+    pub traces: bool = true
     /// Decides how fine the shadow maps are
     pub tier: QualityTier = QualityTier.Standard
 }
@@ -167,6 +169,19 @@ struct Light {
     /// The models' boxes, and what each of their meshes is made of for them
     boxes: LightBoxes
     shapes: Vec<LightShape>
+    /// The triangles that rays meet instead
+    traced: TracedScene
+}
+
+/// The boxes of what keeps its place. Those of entities in `covered`, in order, have triangles.
+priv fn still_boxes(still: [art.BoxProxy], covered: [u32]) -> Vec<art.BoxProxy> {
+    let out = Vec.with_capacity<art.BoxProxy>(still.len())
+    for i in 0u64..still.len() {
+        let b = still[i]
+        if b.min[3u64] >= 0.0f32 && holds_sorted(covered, b.min[3u64].to_u32()) { b.max[3] = -1.0f32 - b.max[3] }
+        out.push(b)
+    }
+    out
 }
 
 fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
@@ -178,10 +193,12 @@ fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, ShaderError,
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
     let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, true)?
     let sun = SunShadows.new(mut k, p.tier.sun_shadow())?
-    let bounced = BouncedLight.new(mut k, lamps.cells, p.terrain, p.ground(), p.volumes.clone(), p.still.view_of(), p.tier, MOST_LAYERS)?
+    let traced = if p.traces && !p.tier.is_compact() { TracedScene.new(p.scenery, p.models) } else { TracedScene.none() }
+    let rows = traced.take_rows()
+    let bounced = BouncedLight.new(mut k, lamps.cells, p.terrain, p.ground(), p.volumes.clone(), still_boxes(p.still.view_of(), traced.mesh.covered.view_of()).view_of(), p.tier, MOST_LAYERS, std.pod.vec_as_bytes<art.RayRow>(rows))?
     Light {
         lamps: move lamps, sun: move sun, sky, bounced: move bounced
-        boxes: LightBoxes.new(), shapes: [LightShape.of(p.models.meshes[i]) for i in 0u64..p.models.meshes.len()]
+        boxes: LightBoxes.new(), shapes: [LightShape.of(p.models.meshes[i]) for i in 0u64..p.models.meshes.len()], traced: move traced
     }
 }
 
@@ -378,11 +395,14 @@ fn look_from_sun(mut k: Keeper, mut sun: SunShadows, mut f: FrameBlock, p: Pictu
 /// Finds the boxes of the models, wakes the probes that see something else than before, and enters
 /// both into the frame of a picture. It comes after the lamps.
 fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
+    let traces = p.traces && !p.tier.is_compact()
+    light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())?
+    let others = light.traced.enter(mut f, traces)
     light.boxes.begin()
-    for i in 0u64..p.models.placed.len() { light.boxes.put(p.models.placed[i], light.shapes[p.models.placed[i].mesh.to_u64()]) }
+    for i in 0u64..p.models.placed.len() { light.boxes.put(p.models.placed[i], light.shapes[p.models.placed[i].mesh.to_u64()], traces && light.traced.covers(i)) }
     light.boxes.settle()
     let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
-    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh }, p.terrain, p.ground(), light.boxes, [], rows.view_of())?
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh, others }, p.terrain, p.ground(), light.boxes, [], rows.view_of())?
 }
 
 /// Sorts the lamps of a picture into cells, decides their shadow maps, and enters
@@ -392,8 +412,9 @@ fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, p: Pi
     lamps.assign(mut k, rows.view_of(), p.lens.target)?
     lamps.enter(mut f)
     let compact = p.tier.is_compact()
+    let traces = p.traces && !compact
     let soft = if compact { 0u32 } else { SHADE_LOCAL_SOFT }
-    f.words(OFF_FRAME_SHADING, [SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft, 0u32, 0u32, if compact { 192u32 } else { 256u32 }])
+    f.words(OFF_FRAME_SHADING, [SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft | (if traces { SHADE_MESH_TRACING } else { 0u32 }), 0u32, if traces { TRACED_LAMP_VISITS } else { 0u32 }, if compact { 192u32 } else { 256u32 }])
     // Everything stands still and is drawn into every map, so the plan need not know what it is.
     lamps.shadows.plan.plan(rows.view_of(), lamp_camera(p.lens, p.lens.sight()), [], [], LampFrame { hold: false })
     lamps.shadows.prepare(mut k, mut f, lamps.cells)?

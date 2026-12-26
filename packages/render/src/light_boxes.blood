@@ -181,12 +181,15 @@ priv struct BoxDress {
     tag: u32
     /// Thin leaves let light through
     leafy: bool
+    /// Rays meet the triangles instead
+    covered: bool
 }
 
 priv fn LightBoxes.leaf(mut l: LightBoxes, b: BoxSpan, dress: BoxDress, own: BoxSpan, stance: Option<BoxStance>, ground: bool) {
     let (half, middle) = (b.hi.sub(b.lo).scale(0.5f32).max(pe_math.Vec3.splat(BOX_LEAST)), b.middle())
     let proxy = art.BoxProxy.bounds(middle.sub(half), middle.add(half), dress.color, dress.tag, dress.power)
     if ground { proxy = proxy.ground() }
+    if dress.covered { proxy.max[3] = -1.0f32 - proxy.max[3] }
     if dress.leafy { proxy = proxy.leaves() }
     if stance is .Some(s) {
         if s.planes(own, middle, mut proxy) is .Some(row) { l.planes.push(PlaneRow { index: l.boxes.len(), row }) }
@@ -195,14 +198,15 @@ priv fn LightBoxes.leaf(mut l: LightBoxes, b: BoxSpan, dress: BoxDress, own: Box
 }
 
 /// Adds a model: as one box, or as several while there is room for them.
-pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape) {
+/// `covered` says that rays meet its triangles, so that they pass its boxes.
+pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: bool) {
     let around = shape.rest.moved(p.place)
     if !p.bounces || p.look.opacity <= 0.45f32 || around.radius() <= BOX_LEAST { return }
     let glow = p.look.glow
     let power = glow.max_element()
     let color = if power > 0.02f32 { glow.div(pe_math.Vec3.splat(power)) } else { p.look.color.mul(shape.paint).mul(p.look.mean).scale(1.0f32 - p.look.metallic * 0.25f32) }
     let dress = BoxDress {
-        color: color.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power, tag: p.tag, leafy: p.look.coat & 7u32 == FOLIAGE_FAMILY
+        color: color.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power, tag: p.tag, leafy: p.look.coat & 7u32 == FOLIAGE_FAMILY, covered
     }
     // What sways has no planes that would fit it.
     let rigid = p.look.opacity >= 1.0f32 && art.VisualWind.unpack(p.look.coat << 8u32) is .None
