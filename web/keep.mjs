@@ -1,0 +1,87 @@
+// Files of the game that the browser keeps from one build to the next. Every build has a folder
+// of its own, so after an update the browser's own cache knows none of its addresses. This store
+// knows the files by their contents. One store belongs to the folder that holds the builds.
+const prefix='game files ',month=30*24*3600*1000
+const local=host=>/^(.*\.)?localhost$|^127\.|^\[::1\]$/.test(host)
+
+// `wanted` is what the page around the game asks for. Without a word from it, a game on this
+// computer keeps nothing: it loads as fast without, and each change in an editor is a new build.
+export async function openKept(wanted,base,store=globalThis.caches,storage=globalThis.navigator?.storage){
+  const folder=new URL('../',base)
+  if(wanted===false||wanted!==true&&local(folder.hostname)||!store||!storage?.estimate)return null
+  const name=prefix+folder.pathname
+  let late
+  try{
+    // A browser with a broken profile may never answer.
+    const known=await Promise.race([store.has(name),new Promise((_,no)=>{late=setTimeout(no,1000)})])
+    return new Kept(store,storage,name,known?await store.open(name):null)
+  }catch{return null}
+  finally{clearTimeout(late)}
+}
+export class Kept{
+  constructor(store,storage,name,cache){
+    this.store=store;this.storage=storage;this.name=name;this.cache=cache
+    this.old=cache // Null in a first visit, so that nothing is asked for in vain.
+    this.fresh=new Map();this.writing=null;this.closed=false;this.sizes=null;this.misses=0;this.room=0;this.copied=0;this.last=0
+  }
+  // The stored answer of the host, or undefined.
+  async read(sum){
+    try{return await this.old?.match('/'+sum,{ignoreVary:true})}catch{}
+  }
+  drop(sum){this.old?.delete('/'+sum).catch(()=>{})}
+  // The game loaded and checked this file. It is copied later.
+  add(sum,url){if(!this.closed)this.fresh.set(sum,url)}
+  // Called once a frame. A copy takes about 0.7 ms of this thread, so there is one every 8 ms.
+  // `manifest` says which files are still of use.
+  write(manifest){
+    if(this.closed||this.writing||this.sizes&&!this.fresh.size)return
+    this.writing=this.copy(manifest).catch(()=>{this.closed=true;this.fresh.clear()}).finally(()=>{this.writing=null})
+  }
+  async copy(manifest){
+    this.cache??=await this.store.open(this.name)
+    if(!this.sizes){this.sizes=sizes(manifest.files);await this.clear(manifest.build)}
+    const now=performance.now(),most=Math.min(16,Math.max(1,(now-this.last)/8))
+    this.last=now
+    for(let i=0;i<most&&this.fresh.size;i++){
+      if(this.copied++%64===0){
+        const {usage,quota}=await this.storage.estimate()
+        // The rest is for saves, and for whatever else the site keeps.
+        this.room=quota/4-usage
+      }
+      const [[sum,url]]=this.fresh
+      this.fresh.delete(sum)
+      // The browser has it from the start. Nothing is sent again, and a host that
+      // forbids to store its files is obeyed.
+      const answer=await fetch(url,{cache:'only-if-cached',mode:'same-origin'}).catch(()=>null)
+      if(!answer?.ok){
+        if(++this.misses===3)throw Error('The browser does not cache this game')
+        continue
+      }
+      this.misses=0
+      this.room-=this.sizes.get(sum)??0
+      if(this.room<0)throw Error('No room')
+      await this.cache.put('/'+sum,answer)
+    }
+  }
+  async clear(build){
+    const last=await this.cache.match('/last').then(answer=>answer?.json()).catch(()=>null)
+    if(last?.build!==build)for(const {url} of await this.cache.keys())
+      if(!this.sizes.has(new URL(url).pathname.slice(1)))await this.cache.delete(url)
+    await this.cache.put('/last',new Response(JSON.stringify({build,at:Date.now()})))
+    // Some hosts give every upload another folder. Its store would stay for good.
+    for(const name of await this.store.keys()){
+      if(!name.startsWith(prefix)||name===this.name)continue
+      const {at=0}=await this.store.open(name).then(cache=>cache.match('/last')).then(answer=>answer?.json()).catch(()=>null)??{}
+      if(Date.now()-at>month)await this.store.delete(name)
+    }
+  }
+}
+// Contents and size of every file of a build, packed ones too.
+export function sizes(files){
+  const all=new Map()
+  for(const {sha256,bytes,brotli} of Object.values(files)){
+    all.set(sha256,bytes)
+    if(brotli)all.set(brotli.sha256,brotli.bytes)
+  }
+  return all
+}

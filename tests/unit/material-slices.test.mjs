@@ -21,7 +21,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     now:()=>slow?clock+=100:clock,
     reading:[],activeLoads:0,activePages:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
-    decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
+    kept:null,decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
       requests:()=>Uint32Array.from(ctx.scenery.pages,r=>r.id),

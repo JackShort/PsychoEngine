@@ -265,7 +265,7 @@ export function mount(container, options = {}) {
     observer = new ResizeObserver(() => { if (!closed && !manual) resize() })
     observer.observe(container)
     const surface = canvas.transferControlToOffscreen()
-    worker.postMessage({op: 'init', build, canvas: surface, quality, ...size, scale}, [surface])
+    worker.postMessage({op: 'init', build, canvas: surface, quality, ...size, scale, keep: options.keep}, [surface])
   }
 
   start().catch(fail)
