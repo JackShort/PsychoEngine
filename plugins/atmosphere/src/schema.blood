@@ -202,187 +202,6 @@ pub struct LightningAnchorMeta {
 // (1:1 Port of `crates/world/src/climate/{light.rs, clouds.rs, climate.rs}`)
 // ============================================================================
 
-@derive(Copy, Eq)
-pub struct Optics {
-    pub planet_radius_m: f32
-    pub top_m: f32
-    pub sea_level_m: f32
-    pub molecular_height_m: f32
-    pub aerosol_height_m: f32
-    pub aerosol_depth: f32
-    pub aerosol_g: f32
-    pub aerosol_albedo: f32
-    pub ozone: f32
-    pub ground_albedo: [f32; 3]
-    pub solar_rgb: [f32; 3]
-    pub moon_rgb: [f32; 3]
-    pub moon_direction: Option<[f32; 3]>
-    pub moon_lux: f32
-    pub night_gain: f32
-    pub dark_exposure_stops: f32
-    pub fog_height_m: f32
-    pub orbit_period_s: f32
-    pub orbit_axis: [f32; 3]
-}
-
-pub fn Optics.default() -> Optics {
-    Optics {
-        planet_radius_m: 6_371_000.0f32
-        top_m: 100_000.0f32
-        sea_level_m: 0.0f32
-        molecular_height_m: 8_000.0f32
-        aerosol_height_m: 1_200.0f32
-        aerosol_depth: 0.082f32
-        aerosol_g: 0.76f32
-        aerosol_albedo: 0.91f32
-        ozone: 1.0f32
-        ground_albedo: [0.17f32, 0.19f32, 0.14f32]
-        solar_rgb: [1.0f32, 0.98f32, 0.95f32]
-        moon_rgb: [0.66f32, 0.79f32, 1.0f32]
-        moon_direction: .None
-        moon_lux: 0.25f32
-        night_gain: 18_000.0f32
-        dark_exposure_stops: 2.65f32
-        fog_height_m: 14.0f32
-        orbit_period_s: 0.0f32
-        orbit_axis: [0.0f32, 0.0f32, 1.0f32]
-    }
-}
-
-pub fn valid_direction(d: [f32; 3]) -> bool {
-    let ok = valid_range(d[0u64], -5.0f32, 5.0f32)
-        && valid_range(d[1u64], -5.0f32, 5.0f32)
-        && valid_range(d[2u64], -5.0f32, 5.0f32)
-    if !ok { return false }
-    let v = pe_math.Vec3.from_array(d)
-    v.length_squared() >= 1.0e-8f32
-}
-
-pub fn Optics.validate(o: Optics) fails { AtmosphereError } {
-    if !valid_range(o.planet_radius_m, 1_000_000.0f32, 100_000_000.0f32) { fail atmo_err("atmosphere.optics.planetRadiusM must be 1000000..100000000") }
-    if !valid_range(o.top_m, 45_000.0f32, 200_000.0f32) { fail atmo_err("atmosphere.optics.topM must be 45000..200000") }
-    if !valid_range(o.sea_level_m, -90_000.0f32, 90_000.0f32) { fail atmo_err("atmosphere.optics.seaLevelM must be -90000..90000") }
-    if !valid_range(o.molecular_height_m, 1000.0f32, 20000.0f32) { fail atmo_err("atmosphere.optics.molecularHeightM must be 1000..20000") }
-    if !valid_range(o.aerosol_height_m, 100.0f32, 10000.0f32) { fail atmo_err("atmosphere.optics.aerosolHeightM must be 100..10000") }
-    if !valid_range(o.aerosol_depth, 0.0f32, 2.0f32) { fail atmo_err("atmosphere.optics.aerosolDepth must be 0..2") }
-    if !valid_range(o.aerosol_g, -0.8f32, 0.93f32) { fail atmo_err("atmosphere.optics.aerosolG must be -0.8..0.93") }
-    if !valid_range(o.aerosol_albedo, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.optics.aerosolAlbedo must be 0..1") }
-    if !valid_range(o.ozone, 0.0f32, 4.0f32) { fail atmo_err("atmosphere.optics.ozone must be 0..4") }
-    if !valid_range(o.moon_lux, 0.0f32, 5.0f32) { fail atmo_err("atmosphere.optics.moonLux must be 0..5") }
-    if !valid_range(o.night_gain, 1.0f32, 50000.0f32) { fail atmo_err("atmosphere.optics.nightGain must be 1..50000") }
-    if !valid_range(o.dark_exposure_stops, 0.0f32, 8.0f32) { fail atmo_err("atmosphere.optics.darkExposureStops must be 0..8") }
-    if !valid_range(o.fog_height_m, 0.2f32, 4000.0f32) { fail atmo_err("atmosphere.optics.fogHeightM must be 0.2..4000") }
-    if !valid_vec3(o.ground_albedo, 0.0f32, 0.95f32) { fail atmo_err("atmosphere.optics.groundAlbedo values must be 0..0.95") }
-    if !valid_vec3(o.solar_rgb, 0.0f32, 4.0f32) || !valid_vec3(o.moon_rgb, 0.0f32, 4.0f32) {
-        fail atmo_err("atmosphere.optics source RGB values must be 0..4")
-    }
-    let period_ok = o.orbit_period_s == 0.0f32 || valid_range(o.orbit_period_s, 10.0f32, 10_000_000.0f32)
-    let moon_ok = match o.moon_direction {
-        .Some(d) => valid_direction(d)
-        .None => true
-    }
-    if !period_ok || !valid_direction(o.orbit_axis) || !moon_ok {
-        fail atmo_err("atmosphere.optics needs nonzero directions and orbitPeriodS 0 (static) or 10..10000000")
-    }
-}
-
-@inline
-pub fn Optics.observer(o: Optics, y: f32) -> f32 {
-    pe_math.f32_clamp(y - o.sea_level_m, 0.0f32, o.top_m - 0.5f32)
-}
-
-@derive(Copy, Eq, Show)
-pub struct CloudShadows {
-    pub strength: f32
-    pub reach: f32
-}
-
-pub fn CloudShadows.default() -> CloudShadows {
-    CloudShadows { strength: 0.72f32, reach: 2400.0f32 }
-}
-
-pub fn CloudShadows.validate(s: CloudShadows) fails { AtmosphereError } {
-    if !valid_range(s.strength, 0.0f32, 1.0f32) {
-        fail atmo_err("atmosphere.clouds.shadows.strength must be 0..1")
-    }
-    if !valid_range(s.reach, 128.0f32, 64_000.0f32) {
-        fail atmo_err("atmosphere.clouds.shadows.reach must be 128..64000")
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub struct Clouds {
-    pub enabled: Option<bool>
-    pub base_altitude: f32
-    pub thickness: f32
-    pub planet_radius: Option<f32>
-    pub coverage: Option<f32>
-    pub cloud_type: f32
-    pub density: f32
-    pub detail: f32
-    pub erosion: f32
-    pub curl: f32
-    pub anvil: f32
-    pub cirrus: f32
-    pub cirrus_altitude: f32
-    pub multi_scatter: f32
-    pub silver_lining: f32
-    pub wind: [f32; 2]
-    pub evolution: f32
-    pub seed: u32
-    pub shadows: CloudShadows
-}
-
-pub fn Clouds.default() -> Clouds {
-    Clouds {
-        enabled: .None
-        base_altitude: 1500.0f32
-        thickness: 2800.0f32
-        planet_radius: .None
-        coverage: .None
-        cloud_type: 0.5f32
-        density: 1.0f32
-        detail: 0.38f32
-        erosion: 0.35f32
-        curl: 0.35f32
-        anvil: 0.25f32
-        cirrus: 0.0f32
-        cirrus_altitude: 9500.0f32
-        multi_scatter: 1.0f32
-        silver_lining: 0.85f32
-        wind: [14.0f32, -6.0f32]
-        evolution: 0.25f32
-        seed: 42u32
-        shadows: CloudShadows.default()
-    }
-}
-
-pub fn Clouds.validate(c: Clouds) fails { AtmosphereError } {
-    if !valid_range(c.base_altitude, 50.0f32, 30_000.0f32) { fail atmo_err("atmosphere.clouds.baseAltitude must be 50..30000") }
-    if !valid_range(c.thickness, 100.0f32, 25_000.0f32) { fail atmo_err("atmosphere.clouds.thickness must be 100..25000") }
-    if !valid_range(c.cloud_type, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.clouds.cloudType must be 0..1") }
-    if !valid_range(c.density, 0.0f32, 4.0f32) { fail atmo_err("atmosphere.clouds.density must be 0..4") }
-    if !valid_range(c.detail, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.clouds.detail must be 0..1") }
-    if !valid_range(c.erosion, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.clouds.erosion must be 0..1") }
-    if !valid_range(c.curl, 0.0f32, 2.0f32) { fail atmo_err("atmosphere.clouds.curl must be 0..2") }
-    if !valid_range(c.anvil, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.clouds.anvil must be 0..1") }
-    if !valid_range(c.cirrus, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.clouds.cirrus must be 0..1") }
-    if !valid_range(c.cirrus_altitude, 1000.0f32, 40_000.0f32) { fail atmo_err("atmosphere.clouds.cirrusAltitude must be 1000..40000") }
-    if !valid_range(c.multi_scatter, 0.0f32, 2.0f32) { fail atmo_err("atmosphere.clouds.multiScatter must be 0..2") }
-    if !valid_range(c.silver_lining, 0.0f32, 2.0f32) { fail atmo_err("atmosphere.clouds.silverLining must be 0..2") }
-    if !valid_range(c.evolution, 0.0f32, 10.0f32) { fail atmo_err("atmosphere.clouds.evolution must be 0..10") }
-    if c.planet_radius is .Some(r) && !valid_range(r, 20_000.0f32, 100_000_000.0f32) {
-        fail atmo_err("atmosphere.clouds.planetRadius must be 20000..100000000")
-    }
-    if c.coverage is .Some(cov) && !valid_range(cov, 0.0f32, 1.0f32) {
-        fail atmo_err("atmosphere.clouds.coverage must be 0..1")
-    }
-    if !valid_range(c.wind[0u64], -100.0f32, 100.0f32) || !valid_range(c.wind[1u64], -100.0f32, 100.0f32) {
-        fail atmo_err("atmosphere.clouds.wind components must be -100..100")
-    }
-    c.shadows.validate()?
-}
-
 @derive(Copy, Eq, Show)
 pub struct ResolvedClouds {
     pub active: bool
@@ -407,45 +226,7 @@ pub struct ResolvedClouds {
     pub wind: [f32; 2]
     pub evolution: f32
     pub seed: u32
-    pub shadows: CloudShadows
-}
-
-@derive(Copy, Eq, Show)
-pub struct Weather {
-    pub fog: f32
-    pub rain: f32
-    pub snow: f32
-    pub clouds: f32
-    pub wind: f32
-    pub lightning: f32
-    pub sun: [f32; 3]
-    pub sun_strength: f32
-    pub exposure: f32
-    pub wetness: Option<f32>
-    pub snow_cover: Option<f32>
-    pub cloud_type: Option<f32>
-    pub cloud_density: Option<f32>
-    pub cirrus: Option<f32>
-}
-
-pub fn Weather.default() -> Weather {
-    // Matches `world::Environment::default()` -> `Weather::from(&Environment::default())`
-    Weather {
-        fog: 0.7f32
-        rain: 0.0f32
-        snow: 0.0f32
-        clouds: 0.45f32
-        wind: 1.0f32
-        lightning: 0.0f32
-        sun: [-0.64f32, 0.59f32, -0.49f32]
-        sun_strength: 3.6f32
-        exposure: 1.05f32
-        wetness: .None
-        snow_cover: .None
-        cloud_type: .None
-        cloud_density: .None
-        cirrus: .None
-    }
+    pub shadows: world.CloudShadows
 }
 
 @derive(Copy, Eq)
@@ -453,8 +234,8 @@ pub struct SkyEnvironment {
     pub has_authored_sky: bool
     pub day_cycle: f32
     pub drawn_light: bool
-    pub optics: Option<Optics>
-    pub clouds: Option<Clouds>
+    pub optics: Option<world.AtmosphereOptics>
+    pub clouds: Option<world.Clouds>
 }
 
 pub fn SkyEnvironment.default() -> SkyEnvironment {
@@ -467,24 +248,15 @@ pub fn SkyEnvironment.default() -> SkyEnvironment {
     }
 }
 
-@derive(Copy, Eq, Show)
-pub enum Medium {
-    Cloud
-    Mist
-}
-
-@derive(Eq, Show)
-pub struct ParticipatingVolume {
-    pub id: str
-    pub kind: Medium
-    pub center: [f32; 3]
-    pub radii: [f32; 3]
-    pub density: f32
-    pub scale: f32
-    pub erosion: f32
-    pub seed: u32
-    pub velocity: [f32; 3]
-    pub albedo: [f32; 3]
+/// What a level says about its sky.
+pub fn SkyEnvironment.of(e: world.Environment) -> SkyEnvironment {
+    let s = SkyEnvironment { has_authored_sky: e.sky is .Some(_), day_cycle: e.day_cycle, drawn_light: false, optics: .None, clouds: .None }
+    if e.atmosphere is .Some(a) {
+        s.drawn_light = a.drawn_light
+        s.optics = a.optics
+        s.clouds = a.clouds
+    }
+    s
 }
 
 // ============================================================================
@@ -726,8 +498,8 @@ pub struct AtmosphereConfig {
     pub effects: u32
     pub flash_gain: f32
     pub layers: u32
-    pub optics: Option<Optics>
-    pub sky_clouds: Option<Clouds>
+    pub optics: Option<world.AtmosphereOptics>
+    pub sky_clouds: Option<world.Clouds>
     pub global: Option<GlobalRegionConfig>
     pub regions: Vec<RegionConfig>
     pub clouds: Vec<CloudConfig>
@@ -901,7 +673,7 @@ pub fn AtmosphereEntityView.new(id: str, translation: [f32; 3], rotation: [f32; 
 /// Project view passed during declarative initialization / validation / authoring.
 pub struct AtmosphereProjectView {
     pub plugin_config_raw: Option<str>
-    pub baseline_weather: Weather
+    pub baseline_weather: world.Weather
     pub sky_env: SkyEnvironment
     pub entities: Vec<AtmosphereEntityView>
 }
@@ -909,7 +681,7 @@ pub struct AtmosphereProjectView {
 pub fn AtmosphereProjectView.default() -> AtmosphereProjectView {
     AtmosphereProjectView {
         plugin_config_raw: .None
-        baseline_weather: Weather.default()
+        baseline_weather: world.Weather.default()
         sky_env: SkyEnvironment.default()
         entities: Vec.new<AtmosphereEntityView>()
     }
@@ -1201,8 +973,8 @@ pub fn AtmosphereConfig.validate(cfg: AtmosphereConfig) fails { AtmosphereError 
     if cfg.effects > EFFECT_ALL { fail atmo_err("atmosphere.effects must be within [0, 63]") }
     if !valid_range(cfg.flash_gain, 0.0f32, 1.0f32) { fail atmo_err("atmosphere.flashGain must be within [0, 1]") }
     if cfg.layers < 1u32 || cfg.layers > 2u32 { fail atmo_err("atmosphere.layers must be 1 or 2") }
-    if cfg.optics is .Some(o) { o.validate()? }
-    if cfg.sky_clouds is .Some(c) { c.validate()? }
+    if cfg.optics is .Some(o) { if o.fault() is .Some(why) { fail atmo_err(why) } }
+    if cfg.sky_clouds is .Some(c) { if c.fault() is .Some(why) { fail atmo_err(why) } }
     if cfg.global is .Some(g) { g.validate()? }
     if cfg.regions.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 local regions") }
     if cfg.clouds.len() > CAP { fail atmo_err("atmosphere supports at most 1000000 cloud banks") }
@@ -1552,7 +1324,7 @@ pub fn PrecipConfig.from_json(v: std.json.Value) -> PrecipConfig fails { Atmosph
     }
 }
 
-pub fn Optics.from_json(v: std.json.Value) -> Optics fails { AtmosphereError } {
+pub fn optics_from_json(v: std.json.Value) -> world.AtmosphereOptics fails { AtmosphereError } {
     let allowed: [str; 19] = [
         "planetRadiusM", "topM", "seaLevelM", "molecularHeightM", "aerosolHeightM",
         "aerosolDepth", "aerosolG", "aerosolAlbedo", "ozone", "groundAlbedo",
@@ -1560,8 +1332,8 @@ pub fn Optics.from_json(v: std.json.Value) -> Optics fails { AtmosphereError } {
         "darkExposureStops", "fogHeightM", "orbitPeriodS", "orbitAxis",
     ]
     reject_unknown_keys(v, allowed, "Optics")?
-    let d = Optics.default()
-    Optics {
+    let d = world.AtmosphereOptics.default()
+    world.AtmosphereOptics {
         planet_radius_m: read_f32_or(v, "planetRadiusM", d.planet_radius_m)?
         top_m: read_f32_or(v, "topM", d.top_m)?
         sea_level_m: read_f32_or(v, "seaLevelM", d.sea_level_m)?
@@ -1584,7 +1356,7 @@ pub fn Optics.from_json(v: std.json.Value) -> Optics fails { AtmosphereError } {
     }
 }
 
-pub fn Optics.to_json(o: Optics) -> std.json.Value {
+pub fn optics_to_json(o: world.AtmosphereOptics) -> std.json.Value {
     let m = JObj.new()
     m.put("planetRadiusM", jf32(o.planet_radius_m))
     m.put("topM", jf32(o.top_m))
@@ -1608,14 +1380,14 @@ pub fn Optics.to_json(o: Optics) -> std.json.Value {
     m.build()
 }
 
-pub fn Clouds.from_json(v: std.json.Value) -> Clouds fails { AtmosphereError } {
+pub fn clouds_from_json(v: std.json.Value) -> world.Clouds fails { AtmosphereError } {
     let allowed: [str; 19] = [
         "enabled", "baseAltitude", "thickness", "planetRadius", "coverage",
         "cloudType", "density", "detail", "erosion", "curl", "anvil", "cirrus",
         "cirrusAltitude", "multiScatter", "silverLining", "wind", "evolution", "seed", "shadows",
     ]
     reject_unknown_keys(v, allowed, "Clouds")?
-    let d = Clouds.default()
+    let d = world.Clouds.default()
     let enabled: Option<bool> = match jget(v, "enabled") {
         .Some(ev) => if ev.is_null() { .None } else {
             let .Some(b) = ev.as_bool() else { fail atmo_err("expected bool for enabled") }
@@ -1627,14 +1399,14 @@ pub fn Clouds.from_json(v: std.json.Value) -> Clouds fails { AtmosphereError } {
         .Some(sv) => {
             let sallow: [str; 2] = ["strength", "reach"]
             reject_unknown_keys(sv, sallow, "CloudShadows")?
-            CloudShadows {
+            world.CloudShadows {
                 strength: read_f32_or(sv, "strength", d.shadows.strength)?
                 reach: read_f32_or(sv, "reach", d.shadows.reach)?
             }
         }
         .None => d.shadows
     }
-    Clouds {
+    world.Clouds {
         enabled
         base_altitude: read_f32_or(v, "baseAltitude", d.base_altitude)?
         thickness: read_f32_or(v, "thickness", d.thickness)?
@@ -1657,7 +1429,7 @@ pub fn Clouds.from_json(v: std.json.Value) -> Clouds fails { AtmosphereError } {
     }
 }
 
-pub fn Clouds.to_json(c: Clouds) -> std.json.Value {
+pub fn clouds_to_json(c: world.Clouds) -> std.json.Value {
     let m = JObj.new()
     if c.enabled is .Some(b) { m.put("enabled", jbool(b)) }
     m.put("baseAltitude", jf32(c.base_altitude))
@@ -1874,12 +1646,12 @@ pub fn AtmosphereConfig.from_json(v: std.json.Value) -> AtmosphereConfig fails {
         }
         .None => .None
     }
-    let optics: Option<Optics> = match jget(v, "optics") {
-        .Some(ov) => if ov.is_null() { .None } else { .Some(Optics.from_json(ov)?) }
+    let optics: Option<world.AtmosphereOptics> = match jget(v, "optics") {
+        .Some(ov) => if ov.is_null() { .None } else { .Some(optics_from_json(ov)?) }
         .None => .None
     }
-    let sky_clouds: Option<Clouds> = match jget(v, "skyClouds") {
-        .Some(cv) => if cv.is_null() { .None } else { .Some(Clouds.from_json(cv)?) }
+    let sky_clouds: Option<world.Clouds> = match jget(v, "skyClouds") {
+        .Some(cv) => if cv.is_null() { .None } else { .Some(clouds_from_json(cv)?) }
         .None => .None
     }
     let global: Option<GlobalRegionConfig> = match jget(v, "global") {

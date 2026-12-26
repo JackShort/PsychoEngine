@@ -1,0 +1,321 @@
+/// The air of a level: what the sky is made of, clouds over the whole planet, banks of fog, and
+/// the weather, which play changes.
+///
+/// Port of `crates/world/src/climate.rs`, `climate/clouds.rs` and `climate/light.rs`. The light
+/// that follows from it is worked out in `pe_atmosphere`.
+namespace world
+
+/// Banks of fog that a picture has room for, and that a level may have.
+pub const MAX_VOLUMES: u64 = 64u64
+pub const MAX_SCENE_VOLUMES: u64 = 4096u64
+
+/// What the sky is made of. Angles aside, lengths are in metres.
+@derive(Copy, Eq)
+pub struct AtmosphereOptics {
+    pub planet_radius_m: f32 = 6371000.0f32
+    pub top_m: f32 = 100000.0f32
+    pub sea_level_m: f32 = 0.0f32
+    pub molecular_height_m: f32 = 8000.0f32
+    pub aerosol_height_m: f32 = 1200.0f32
+    pub aerosol_depth: f32 = 0.082f32
+    pub aerosol_g: f32 = 0.76f32
+    pub aerosol_albedo: f32 = 0.91f32
+    pub ozone: f32 = 1.0f32
+    pub ground_albedo: [f32; 3] = [0.17f32, 0.19f32, 0.14f32]
+    pub solar_rgb: [f32; 3] = [1.0f32, 0.98f32, 0.95f32]
+    pub moon_rgb: [f32; 3] = [0.66f32, 0.79f32, 1.0f32]
+    /// `.None` puts the moon opposite the sun
+    pub moon_direction: Option<[f32; 3]> = .None
+    pub moon_lux: f32 = 0.25f32
+    pub night_gain: f32 = 18000.0f32
+    pub dark_exposure_stops: f32 = 2.65f32
+    pub fog_height_m: f32 = 14.0f32
+    /// 0 for a moon that stands still
+    pub orbit_period_s: f32 = 0.0f32
+    pub orbit_axis: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+}
+
+pub fn AtmosphereOptics.default() -> AtmosphereOptics { AtmosphereOptics {} }
+
+@deterministic
+priv fn inside(v: f32, lo: f32, hi: f32) -> bool { std.f32.is_finite(v) && v >= lo && v <= hi }
+
+@deterministic
+priv fn all_inside(v: [f32; 3], lo: f32, hi: f32) -> bool { inside(v[0u64], lo, hi) && inside(v[1u64], lo, hi) && inside(v[2u64], lo, hi) }
+
+/// The first of these numbers that lies outside its limits, in words.
+priv fn first_outside(path: str, numbers: [(str, f32, f32, f32)]) -> Option<str> {
+    for i in 0u64..numbers.len() {
+        let (name, v, lo, hi) = numbers[i]
+        if !inside(v, lo, hi) { return .Some("${path}.${name} must be ${lo}..${hi}") }
+    }
+    .None
+}
+
+@deterministic
+pub fn valid_direction(d: [f32; 3]) -> bool {
+    all_inside(d, -5.0f32, 5.0f32) && pe_math.Vec3.from_array(d).length_squared() >= 1.0e-8f32
+}
+
+/// What is wrong with them, if anything is.
+pub fn AtmosphereOptics.fault(o: AtmosphereOptics) -> Option<str> {
+    let off = first_outside("atmosphere.optics", [
+        ("planetRadiusM", o.planet_radius_m, 1000000.0f32, 100000000.0f32), ("topM", o.top_m, 45000.0f32, 200000.0f32)
+        ("seaLevelM", o.sea_level_m, -90000.0f32, 90000.0f32), ("molecularHeightM", o.molecular_height_m, 1000.0f32, 20000.0f32)
+        ("aerosolHeightM", o.aerosol_height_m, 100.0f32, 10000.0f32), ("aerosolDepth", o.aerosol_depth, 0.0f32, 2.0f32)
+        ("aerosolG", o.aerosol_g, -0.8f32, 0.93f32), ("aerosolAlbedo", o.aerosol_albedo, 0.0f32, 1.0f32), ("ozone", o.ozone, 0.0f32, 4.0f32)
+        ("moonLux", o.moon_lux, 0.0f32, 5.0f32), ("nightGain", o.night_gain, 1.0f32, 50000.0f32)
+        ("darkExposureStops", o.dark_exposure_stops, 0.0f32, 8.0f32), ("fogHeightM", o.fog_height_m, 0.2f32, 4000.0f32)
+    ])
+    if off is .Some(_) { return off }
+    if !all_inside(o.ground_albedo, 0.0f32, 0.95f32) { return .Some("atmosphere.optics.groundAlbedo values must be 0..0.95") }
+    if !all_inside(o.solar_rgb, 0.0f32, 4.0f32) || !all_inside(o.moon_rgb, 0.0f32, 4.0f32) { return .Some("atmosphere.optics source RGB values must be 0..4") }
+    let period = o.orbit_period_s == 0.0f32 || inside(o.orbit_period_s, 10.0f32, 10000000.0f32)
+    let moon = if o.moon_direction is .Some(d) { valid_direction(d) } else { true }
+    if !period || !valid_direction(o.orbit_axis) || !moon {
+        return .Some("atmosphere.optics needs nonzero directions and orbitPeriodS 0 (static) or 10..10000000")
+    }
+    .None
+}
+
+/// The height of an eye above the sea, inside the atmosphere.
+@inline
+pub fn AtmosphereOptics.observer(o: AtmosphereOptics, y: f32) -> f32 {
+    pe_math.f32_clamp(y - o.sea_level_m, 0.0f32, o.top_m - 0.5f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CloudShadows {
+    pub strength: f32 = 0.72f32
+    /// Metres from the middle of the map to its edge
+    pub reach: f32 = 2400.0f32
+}
+
+pub fn CloudShadows.default() -> CloudShadows { CloudShadows {} }
+
+/// Clouds over the whole planet. Without them a sky that is worked out gets these, wherever the
+/// weather has cover.
+@derive(Copy, Eq, Show)
+pub struct Clouds {
+    /// `.None` shows them where the sky is worked out and there is any cover
+    pub enabled: Option<bool> = .None
+    pub base_altitude: f32 = 1500.0f32
+    pub thickness: f32 = 2800.0f32
+    pub planet_radius: Option<f32> = .None
+    /// `.None` leaves it to the weather
+    pub coverage: Option<f32> = .None
+    /// From 0 for layers over heaps to 1 for storm clouds
+    pub cloud_type: f32 = 0.5f32
+    pub density: f32 = 1.0f32
+    pub detail: f32 = 0.38f32
+    pub erosion: f32 = 0.35f32
+    pub curl: f32 = 0.35f32
+    pub anvil: f32 = 0.25f32
+    pub cirrus: f32 = 0.0f32
+    pub cirrus_altitude: f32 = 9500.0f32
+    pub multi_scatter: f32 = 1.0f32
+    pub silver_lining: f32 = 0.85f32
+    pub wind: [f32; 2] = [14.0f32, -6.0f32]
+    pub evolution: f32 = 0.25f32
+    pub seed: u32 = 42u32
+    pub shadows: CloudShadows = CloudShadows { strength: 0.72f32, reach: 2400.0f32 }
+}
+
+pub fn Clouds.default() -> Clouds { Clouds {} }
+
+/// What is wrong with them, if anything is.
+pub fn Clouds.fault(c: Clouds) -> Option<str> {
+    let off = first_outside("atmosphere.clouds", [
+        ("baseAltitude", c.base_altitude, 50.0f32, 30000.0f32), ("thickness", c.thickness, 100.0f32, 25000.0f32), ("cloudType", c.cloud_type, 0.0f32, 1.0f32)
+        ("density", c.density, 0.0f32, 4.0f32), ("detail", c.detail, 0.0f32, 1.0f32), ("erosion", c.erosion, 0.0f32, 1.0f32), ("curl", c.curl, 0.0f32, 2.0f32)
+        ("anvil", c.anvil, 0.0f32, 1.0f32), ("cirrus", c.cirrus, 0.0f32, 1.0f32), ("cirrusAltitude", c.cirrus_altitude, 1000.0f32, 40000.0f32)
+        ("multiScatter", c.multi_scatter, 0.0f32, 2.0f32), ("silverLining", c.silver_lining, 0.0f32, 2.0f32), ("evolution", c.evolution, 0.0f32, 10.0f32)
+        ("planetRadius", c.planet_radius ?? 6371000.0f32, 20000.0f32, 100000000.0f32), ("coverage", c.coverage ?? 0.0f32, 0.0f32, 1.0f32)
+        ("shadows.strength", c.shadows.strength, 0.0f32, 1.0f32), ("shadows.reach", c.shadows.reach, 128.0f32, 64000.0f32)
+    ])
+    if off is .Some(_) { return off }
+    if !inside(c.wind[0u64], -100.0f32, 100.0f32) || !inside(c.wind[1u64], -100.0f32, 100.0f32) { return .Some("atmosphere.clouds.wind components must be -100..100") }
+    .None
+}
+
+/// A bank of fog or a cloud that one can fly into: a ball of noise, pulled to three lengths.
+@derive(Eq, Show)
+pub struct AirVolume {
+    pub id: str = ""
+    /// Mist lies flat, clouds billow
+    pub mist: bool = false
+    /// Middle and half axes
+    pub center: [f32; 3] = [0.0f32, 28.0f32, 0.0f32]
+    pub radii: [f32; 3] = [18.0f32, 8.0f32, 12.0f32]
+    /// Most of the light that a metre takes away
+    pub density: f32 = 0.65f32
+    pub scale: f32 = 6.0f32
+    pub erosion: f32 = 0.42f32
+    pub seed: u32 = 1u32
+    pub velocity: [f32; 3] = [0.0f32; 3]
+    /// The colour that it scatters, linear
+    pub albedo: [f32; 3] = [0.991f32, 0.991f32, 1.0f32]
+}
+
+/// What a scene says about its air.
+pub struct Atmosphere {
+    pub optics: Option<AtmosphereOptics> = .None
+    pub clouds: Option<Clouds> = .None
+    pub volumes: Vec<AirVolume> = Vec.new<AirVolume>()
+    pub snow: f32 = 0.0f32
+    pub lightning: f32 = 0.0f32
+    pub wetness: Option<f32> = .None
+    pub snow_cover: Option<f32> = .None
+    /// Whether fog hides things from those that look for them in play
+    pub sight: bool = false
+    /// Light from the clouds that are drawn, not from the cover of the weather
+    pub drawn_light: bool = false
+}
+
+pub fn Atmosphere.clone_air(a: Atmosphere) -> Atmosphere {
+    let volumes = Vec.with_capacity<AirVolume>(a.volumes.len())
+    for i in 0u64..a.volumes.len() { volumes.push(AirVolume { id: a.volumes[i].id.clone(), ..a.volumes[i] }) }
+    Atmosphere {
+        optics: a.optics, clouds: a.clouds, volumes: move volumes, snow: a.snow, lightning: a.lightning, wetness: a.wetness
+        snow_cover: a.snow_cover, sight: a.sight, drawn_light: a.drawn_light
+    }
+}
+
+/// The weather of a tick. A level begins with that of its environment.
+@derive(Copy, Eq, Show)
+pub struct Weather {
+    pub fog: f32 = 0.7f32
+    pub rain: f32 = 0.0f32
+    pub snow: f32 = 0.0f32
+    pub clouds: f32 = 0.45f32
+    pub wind: f32 = 1.0f32
+    pub lightning: f32 = 0.0f32
+    pub sun: [f32; 3] = [-0.64f32, 0.59f32, -0.49f32]
+    pub sun_strength: f32 = 3.6f32
+    pub exposure: f32 = 1.05f32
+    pub wetness: Option<f32> = .None
+    pub snow_cover: Option<f32> = .None
+    pub cloud_type: Option<f32> = .None
+    pub cloud_density: Option<f32> = .None
+    pub cirrus: Option<f32> = .None
+}
+
+pub fn Weather.default() -> Weather { Weather {} }
+
+pub fn Environment.weather(e: Environment) -> Weather {
+    let w = Weather { fog: e.fog, rain: e.rain, clouds: e.clouds, wind: e.wind, sun: e.sun, sun_strength: e.sun_strength, exposure: e.exposure }
+    if e.atmosphere is .Some(a) {
+        if a.clouds is .Some(c) { w.clouds = c.coverage ?? e.clouds }
+        w.snow = a.snow
+        w.lightning = a.lightning
+        w.wetness = a.wetness
+        w.snow_cover = a.snow_cover
+    }
+    w
+}
+
+priv fn read_optics(move f: Fields, mut issues: Vec<Issue>) -> AtmosphereOptics {
+    let d = AtmosphereOptics {}
+    let o = AtmosphereOptics {
+        planet_radius_m: f.within("planetRadiusM", d.planet_radius_m, 1000000.0f32, 100000000.0f32)
+        top_m: f.within("topM", d.top_m, 45000.0f32, 200000.0f32)
+        sea_level_m: f.within("seaLevelM", d.sea_level_m, -90000.0f32, 90000.0f32)
+        molecular_height_m: f.within("molecularHeightM", d.molecular_height_m, 1000.0f32, 20000.0f32)
+        aerosol_height_m: f.within("aerosolHeightM", d.aerosol_height_m, 100.0f32, 10000.0f32)
+        aerosol_depth: f.within("aerosolDepth", d.aerosol_depth, 0.0f32, 2.0f32)
+        aerosol_g: f.within("aerosolG", d.aerosol_g, -0.8f32, 0.93f32)
+        aerosol_albedo: f.within("aerosolAlbedo", d.aerosol_albedo, 0.0f32, 1.0f32)
+        ozone: f.within("ozone", d.ozone, 0.0f32, 4.0f32)
+        ground_albedo: f.triple("groundAlbedo", d.ground_albedo)
+        solar_rgb: f.triple("solarRgb", d.solar_rgb)
+        moon_rgb: f.triple("moonRgb", d.moon_rgb)
+        moon_direction: f.maybe_triple("moonDirection")
+        moon_lux: f.within("moonLux", d.moon_lux, 0.0f32, 5.0f32)
+        night_gain: f.within("nightGain", d.night_gain, 1.0f32, 50000.0f32)
+        dark_exposure_stops: f.within("darkExposureStops", d.dark_exposure_stops, 0.0f32, 8.0f32)
+        fog_height_m: f.within("fogHeightM", d.fog_height_m, 0.2f32, 4000.0f32)
+        orbit_period_s: f.number("orbitPeriodS", d.orbit_period_s)
+        orbit_axis: f.triple("orbitAxis", d.orbit_axis)
+    }
+    if !all_inside(o.ground_albedo, 0.0f32, 0.95f32) { f.issue("groundAlbedo", "needs numbers from 0 to 0.95") }
+    if !all_inside(o.solar_rgb, 0.0f32, 4.0f32) { f.issue("solarRgb", "needs numbers from 0 to 4") }
+    if !all_inside(o.moon_rgb, 0.0f32, 4.0f32) { f.issue("moonRgb", "needs numbers from 0 to 4") }
+    let direction = "needs a direction with numbers from -5 to 5"
+    if o.moon_direction is .Some(d) { if !valid_direction(d) { f.issue("moonDirection", direction) } }
+    if !valid_direction(o.orbit_axis) { f.issue("orbitAxis", direction) }
+    if o.orbit_period_s != 0.0f32 && !inside(o.orbit_period_s, 10.0f32, 10000000.0f32) { f.issue("orbitPeriodS", "needs 0 or a number from 10 to 10000000") }
+    f.end([], mut issues)
+    o
+}
+
+priv fn read_clouds(move f: Fields, mut issues: Vec<Issue>) -> Clouds {
+    let d = Clouds {}
+    let c = Clouds {
+        enabled: f.maybe_flag("enabled")
+        base_altitude: f.within("baseAltitude", d.base_altitude, 50.0f32, 30000.0f32)
+        thickness: f.within("thickness", d.thickness, 100.0f32, 25000.0f32)
+        planet_radius: f.maybe_within("planetRadius", 20000.0f32, 100000000.0f32)
+        coverage: f.maybe_within("coverage", 0.0f32, 1.0f32)
+        cloud_type: f.within("cloudType", d.cloud_type, 0.0f32, 1.0f32)
+        density: f.within("density", d.density, 0.0f32, 4.0f32)
+        detail: f.within("detail", d.detail, 0.0f32, 1.0f32)
+        erosion: f.within("erosion", d.erosion, 0.0f32, 1.0f32)
+        curl: f.within("curl", d.curl, 0.0f32, 2.0f32)
+        anvil: f.within("anvil", d.anvil, 0.0f32, 1.0f32)
+        cirrus: f.within("cirrus", d.cirrus, 0.0f32, 1.0f32)
+        cirrus_altitude: f.within("cirrusAltitude", d.cirrus_altitude, 1000.0f32, 40000.0f32)
+        multi_scatter: f.within("multiScatter", d.multi_scatter, 0.0f32, 2.0f32)
+        silver_lining: f.within("silverLining", d.silver_lining, 0.0f32, 2.0f32)
+        wind: f.pair("wind", d.wind)
+        evolution: f.within("evolution", d.evolution, 0.0f32, 10.0f32)
+        seed: f.count("seed", d.seed)
+    }
+    if !inside(c.wind[0u64], -100.0f32, 100.0f32) || !inside(c.wind[1u64], -100.0f32, 100.0f32) { f.issue("wind", "needs numbers from -100 to 100") }
+    if f.object("shadows") is .Some(s) {
+        c.shadows = CloudShadows { strength: s.within("strength", d.shadows.strength, 0.0f32, 1.0f32), reach: s.within("reach", d.shadows.reach, 128.0f32, 64000.0f32) }
+        s.end([], mut f.found)
+    }
+    f.end([], mut issues)
+    c
+}
+
+priv fn read_volume(move f: Fields, mut issues: Vec<Issue>) -> AirVolume {
+    let d = AirVolume {}
+    let v = AirVolume {
+        id: f.text("id", "")
+        mist: f.choice("kind", ["cloud", "mist"], 0u64) == 1u64
+        center: f.triple("center", d.center)
+        radii: f.triple("radii", d.radii)
+        density: f.within("density", d.density, 0.0f32, 4.0f32)
+        scale: f.within("scale", d.scale, 0.25f32, 512.0f32)
+        erosion: f.within("erosion", d.erosion, 0.0f32, 1.0f32)
+        seed: f.count("seed", d.seed)
+        velocity: f.triple("velocity", d.velocity)
+        albedo: f.triple("albedo", d.albedo)
+    }
+    if !all_inside(v.center, -100000.0f32, 100000.0f32) { f.issue("center", "needs numbers from -100000 to 100000") }
+    if !all_inside(v.radii, 0.1f32, 2000.0f32) { f.issue("radii", "needs numbers from 0.1 to 2000") }
+    if !all_inside(v.velocity, -80.0f32, 80.0f32) { f.issue("velocity", "needs numbers from -80 to 80") }
+    if !all_inside(v.albedo, 0.0f32, 1.0f32) { f.issue("albedo", "needs numbers from 0 to 1") }
+    f.end([], mut issues)
+    v
+}
+
+fn read_atmosphere(move f: Fields, mut issues: Vec<Issue>) -> Atmosphere {
+    let a = Atmosphere {
+        snow: f.within("snow", 0.0f32, 0.0f32, 1.0f32), lightning: f.within("lightning", 0.0f32, 0.0f32, 1.0f32)
+        wetness: f.maybe_within("wetness", 0.0f32, 1.0f32), snow_cover: f.maybe_within("snowCover", 0.0f32, 1.0f32)
+        sight: f.flag("sight", false), drawn_light: f.flag("drawnLight", false)
+    }
+    if f.object("optics") is .Some(o) { a.optics = .Some(read_optics(move o, mut f.found)) }
+    if f.object("clouds") is .Some(c) { a.clouds = .Some(read_clouds(move c, mut f.found)) }
+    let names = std.Set.with_capacity<str>(16u64)
+    for part in move f.objects("volumes") {
+        let v = read_volume(move part, mut f.found)
+        if v.id.is_empty() || !names.insert(v.id.clone()) { f.issue("volumes", "each needs an id of its own") }
+        a.volumes.push(move v)
+    }
+    if a.volumes.len() > MAX_SCENE_VOLUMES { f.issue("volumes", "at most ${MAX_SCENE_VOLUMES}") }
+    f.end([], mut issues)
+    a
+}

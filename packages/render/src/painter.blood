@@ -1,8 +1,8 @@
 /// Draws one picture after the other with the renderer's own shaders, and keeps what the next one
 /// needs: programs, buffers, shadow maps, light that gathers over time, and the last picture.
 ///
-/// One pass draws the depth of everything, then its surfaces where that depth is met, and the sky
-/// behind them. Later ones add what the screen itself shows of light nearby, join light and air,
+/// One pass draws the depth of everything, another its surfaces where that depth is met, and the
+/// sky behind them. In between, fog is worked out in front of that depth. Later ones add what the screen itself shows of light nearby, join light and air,
 /// put the picture together with those before it, and turn it into what a screen shows.
 ///
 /// Port of `Renderer`, `Targets` and `SteadyBindings` in `crates/render/src/render.rs`.
@@ -44,8 +44,8 @@ pub struct Painter {
     shown: [u32; 2]
     smooth: AntiAliasing
     signals: Signals
-    /// The frame of the last picture
-    last: FrameBlock
+    /// The frame of the last picture, as the shaders read it
+    pub last: FrameBlock
     /// Pictures since the last cut, since the light began, and in all
     settled: u32
     lit: u32
@@ -65,13 +65,21 @@ pub struct Painter {
     solid: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     sky: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    air: SceneAir
+    /// The images that change while the scene runs, as the groups below have them
+    outlook: Outlook
     /// What the rays of bounced light are lit with
     bounce: pe_gpu_abi.BindGroup
+    bounce_reads: Vec<pe_gpu_abi.BindGroupEntry>
     contact: Contact
     near: Option<NearLight>
     /// Reflections of glossy surfaces at half the size
     glossy: Option<(GlossyPrograms, Glossy)>
-    compose: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
+    glossy_reads: Vec<pe_gpu_abi.BindGroupEntry>
+    /// Joins light and air, for each of the pictures that take turns, and what is the same in both
+    compose: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2], pe_gpu_abi.BindGroup)
+    compose_reads: Vec<pe_gpu_abi.BindGroupEntry>
+    samplers: Samplers
     /// Puts pictures together, for each half of the history
     together: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
     alone: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
@@ -101,6 +109,29 @@ priv fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_g
         models.push((program, made, drawing(mut d, made, 0u32, all.view_of())?))
     }
     Surfaces { absent, scenery, scenery_group, models: move models }
+}
+
+/// Binds other images in what surfaces read.
+priv fn Surfaces.bind(mut s: Surfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) fails { pe_gpu_abi.AbiError } {
+    let all = [reads[i] for i in 0u64..reads.len()]
+    k.let_go([s.scenery_group.lease])
+    s.scenery_group = drawing(mut k.dev, s.scenery, 0u32, all.view_of())?
+    crowd.entries(mut all)
+    for i in 0u64..s.models.len() {
+        k.let_go([s.models[i].2.lease])
+        s.models[i].2 = drawing(mut k.dev, s.models[i].1, 0u32, all.view_of())?
+    }
+}
+
+/// The groups that join light and air: in what they read, only the clouds are different.
+priv fn composing(mut d: pe_gpu_abi.GpuDevice, compose: pe_gpu_abi.RenderPipeline, reads: [pe_gpu_abi.BindGroupEntry], o: Outlook) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+    let made = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        let all = o.seen_in(reads)
+        all.append_copy([view(48u32, o.clouds[i]), view(49u32, o.behind[i])])
+        made.push(drawing(mut d, compose, 0u32, all.view_of())?)
+    }
+    [made[0u64], made[1u64]]
 }
 
 /// The program that puts pictures together. Making a finer picture than the input and smoothing
@@ -143,14 +174,21 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
         sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
     ]
-    let surfaces = Surfaces.new(mut k.dev, signals, module, p.absent & ~lamp_features(p.lamps.view_of()), reads.view_of(), crowd)?
+    let surfaces = Surfaces.new(mut k.dev, signals, module, p.absent & ~lamp_features(p.lamps.view_of()) & ~p.air.features(), reads.view_of(), crowd)?
     let casters = ShadowCast.new(mut k, module, light, frame, crowd, [sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
 
-    let bounce = light.bounced.card.group(mut k.dev, [
+    let bounce_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), view(39u32, light.sun.pair), sampler(3u32, samplers.nearer), view(37u32, light.sun.wide), whole(28u32, light.lamps.rows),
         whole(29u32, light.lamps.cells), view(22u32, light.sky), sampler(23u32, samplers.tile), view(33u32, light.lamps.shadows.atlas), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat), sampler(34u32, samplers.nearer),
-    ])?
+    ]
+    let bounce = light.bounced.card.group(mut k.dev, bounce_reads.view_of())?
+    let air = SceneAir.new(mut k, screen, p.tier, [width, height], canvas.depth, FogInputs {
+        frame, sun: light.sun.pair, nearer: samplers.nearer, clouds: blank.flat, nodes: light.bounced.card.rows, lamps: light.lamps.rows, cells: light.lamps.cells
+        atlas: light.lamps.shadows.atlas, book: light.lamps.shadows.book, profiles: light.lamps.shadows.profiles, tables: light.lamps.shadows.tables
+        smooth: samplers.smooth, tile: samplers.tile
+    }, light.sky, blank.flat)?
+    let outlook = air.outlook()
 
     let sky = forward_pipeline(mut k.dev, signals, module, "fullscreen", "sky", .Sky, 0u32, [])?
     let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, frame), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
@@ -181,27 +219,29 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     }
 
     let glossy: Option<(GlossyPrograms, Glossy)> = .None
+    let glossy_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
+        whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, light.bounced.card.probes), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
+        sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(33u32, light.lamps.shadows.atlas), sampler(34u32, samplers.nearer),
+        view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book), view(45u32, light.lamps.shadows.profiles),
+        whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
+    ]
     if signals.kept() is .Some(kept) {
         let programs = GlossyPrograms.new(mut k.dev, kept)?
         let made = Glossy.new(mut k, programs, width, height, GlossyInputs {
             frame, depth: canvas.depth, color: canvas.color, motion: canvas.motion, notes: canvas.more[0u64], separated: indirect, between: samplers.smooth
-        }, [
-            whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, light.bounced.card.probes), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
-            sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(33u32, light.lamps.shadows.atlas), sampler(34u32, samplers.nearer),
-            view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book), view(45u32, light.lamps.shadows.profiles),
-            whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
-        ])?
+        }, glossy_reads.view_of())?
         glossy = .Some((programs, move made))
     }
 
     let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
-    let compose_group = drawing(mut k.dev, compose, 0u32, [
+    let compose_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), view(1u32, canvas.color), view(2u32, canvas.motion), view(3u32, canvas.depth), sampler(4u32, samplers.smooth),
         view(7u32, contact.seen), view(8u32, light.sun.pair), whole(26u32, light.bounced.card.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
-        whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), whole(13u32, light.bounced.card.rows), view(31u32, blank.volume), view(33u32, light.lamps.shadows.atlas),
+        whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), whole(13u32, light.bounced.card.rows), view(31u32, air.grid.seen), view(33u32, light.lamps.shadows.atlas),
         whole(44u32, light.lamps.shadows.book), view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
-        view(48u32, blank.flat), view(49u32, blank.flat), sampler(34u32, samplers.nearer),
-    ])?
+        sampler(34u32, samplers.nearer),
+    ]
+    let compose_groups = composing(mut k.dev, compose, compose_reads.view_of(), outlook)?
     let compose_more = drawing(mut k.dev, compose, 1u32, [view(0u32, indirect), view(1u32, near_seen), view(2u32, blank.flat)])?
 
     let scale = width.to_f32() / shown[0u64].to_f32()
@@ -223,8 +263,8 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
-        coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), bounce, contact, near, glossy: move glossy
-        compose: (compose, [compose_group, compose_more]), together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
+        coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
+        compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
         present: (present, [ends[0u64], ends[1u64]]), pixels: .None, screen, under, veil: blank.flat, particles: []
     }
 }
@@ -238,7 +278,7 @@ priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, glossy: bool) {
 
 /// Puts everything that draws `p` on the device's stream and sends it. Its lens has the size that
 /// the painter was made for, and its ground, models and textures are those that it was made with.
-pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
     let fresh = how.cut || t.settled == 0u32 || !t.smooth.is_temporal() || p.lens.eye.distance(eye) > jump_limit(p.lens.eye.distance(p.lens.target))
     if fresh { t.settled = 0u32 }
@@ -253,31 +293,39 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     let glossy = !(t.glossy is .None) && p.traces
     t.enter_quality(mut f, glossy)
     look_from_sun(mut k, mut t.light.sun, mut f, p, (t.scenery.casts.len() + t.crowd.casts.len()).to_u32(), t.count, fresh)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    t.air.enter(mut k, mut e, mut f, p, t.light.lamps.cells, t.samplers.smooth, t.count, fresh)?
     look_from_lamps(mut k, mut t.light.lamps, mut f, p)?
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     look_around(mut k, mut t.light, mut f, p, relit)?
-    // Lamps of a kind that was not there before need their code.
-    let absent = p.absent & ~lamp_features(p.lamps.view_of())
+    // Lamps of a kind that was not there before need their code, and so do banks of fog.
+    let absent = p.absent & ~lamp_features(p.lamps.view_of()) & ~p.air.features()
     if t.surfaces.absent & ~absent != 0u32 {
         t.surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent & absent, t.reads.view_of(), t.crowd)?
     }
+    t.air.reach(mut k, mut f, p.lamps.view_of())?
+    t.look_out(mut k)?
     k.dev.queue_write_buffer(t.frame, 0u32, f.bytes.view_of())?
 
-    let e = pe_gpu_abi.CommandEncoder.new()
+    t.air.record_sky(mut e, f)
+    t.draw_depth(mut e)
     draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, mut e)
     t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+    t.air.record_air(mut e, f, turn)
     t.forward(mut e)
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
     t.contact.record(mut e)
     if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
+    t.air.record_clouds(mut e, f, turn)
     // Those that bounce look for the ground in the depth of this picture.
     let flies = !t.particles.is_empty()
     if flies { t.particles[0u64].move_all(mut k, mut e)? }
     let apart = t.smooth.is_temporal()
-    let (compose, groups) = t.compose
+    let (compose, joined, joined_more) = t.compose
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
     e.set_render_pipeline(compose)
-    for i in 0u64..2u64 { e.set_bind_group(pe_gpu_abi.PASS_RENDER, i.to_u32(), groups[i], []) }
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
     e.end_render_pass()
@@ -312,16 +360,39 @@ priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, cr
     })
 }
 
-priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
-    let c = t.canvas
-    let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
-    for i in 0u64..c.more.len() { into.push(pe_gpu_abi.PassColor { view: c.more[i].id }) }
-    e.begin_wide_pass("sky and forward", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id }), pe_gpu_abi.PassExtra {})
+/// Binds the images of the sky, the shadow of clouds and the clouds again, if one is another one.
+priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    let o = t.air.outlook()
+    if o == t.outlook { return }
+    t.outlook = o
+    t.air.follow(mut k, o)?
+    t.reads = o.seen_in(t.reads.view_of())
+    t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    k.let_go([t.bounce.lease, t.sky.1.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
+    t.bounce = t.light.bounced.card.group(mut k.dev, o.seen_in(t.bounce_reads.view_of()).view_of())?
+    t.sky.1 = drawing(mut k.dev, t.sky.0, 0u32, [whole(0u32, t.frame), view(22u32, o.background), sampler(23u32, t.samplers.tile)])?
+    t.compose.1 = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), o)?
+    if t.glossy is .Some(both) {
+        let (programs, made) = both
+        t.glossy = .Some((programs, made.lit_by(mut k, programs, o.seen_in(t.glossy_reads.view_of()).view_of())?))
+    }
+}
+
+priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    e.begin_wide_pass("depth prepass", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id }), pe_gpu_abi.PassExtra {})
     let (coverage, coverage_group) = t.coverage
     let (solid, solid_group) = t.solid
     t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
     t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of(), |r: Run| !r.holes)
     if t.pierced is .Some((pierced, pierced_group)) { t.crowd.draw(mut e, pierced, pierced_group, t.crowd.draws.view_of(), |r: Run| r.holes) }
+    e.end_render_pass()
+}
+
+priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    let c = t.canvas
+    let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
+    for i in 0u64..c.more.len() { into.push(pe_gpu_abi.PassColor { view: c.more[i].id }) }
+    e.begin_wide_pass("sky and forward", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
     t.scenery.draw(mut e, t.surfaces.scenery, t.surfaces.scenery_group, t.scenery.runs.view_of())
     for i in 0u64..t.surfaces.models.len() {
         let (program, pipeline, group) = t.surfaces.models[i]
@@ -366,6 +437,7 @@ pub fn Painter.next(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> Re
     let sent = t.draw(mut k, p, how) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
         e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
     }
     .Ok(sent)

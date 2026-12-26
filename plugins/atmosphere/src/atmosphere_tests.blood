@@ -181,7 +181,7 @@ test "weather_field_evaluates_regions_priority_flow_clouds_and_shelter" {
     let proj = AtmosphereProjectView.default()
     let state = AtmosphereState.from_project(proj, cfg)?
     let poses = PoseTable.new()
-    state.step_tick(10u32, Weather.default(), poses)
+    state.step_tick(10u32, world.Weather.default(), poses)
 
     // Inside storm & outside shelter (offset so swirl radius is nonzero)
     let open_sample = pe_plugin.AtmosphereField.sample(state, pe_math.Vec3.new(10.0f32, 10.0f32, 0.0f32), 10.0f32 / 60.0f32)
@@ -222,7 +222,7 @@ test "weather_keeps_its_place_when_the_frame_origin_moves" {
     let orig = AtmosphereState.from_project(proj, cfg)?
     let poses = PoseTable.new()
     for t in 1u32..=7u32 {
-        orig.step_tick(t, Weather.default(), poses)
+        orig.step_tick(t, world.Weather.default(), poses)
     }
 
     // Clone via canonical snapshot -> restore
@@ -282,7 +282,7 @@ test "lightning_strike_emits_dynamic_plugin_lights_and_tracks_previous_lumens" {
     let proj = AtmosphereProjectView.default()
     let state = AtmosphereState.from_project(proj, cfg)?
     let poses = PoseTable.new()
-    let w = Weather.default()
+    let w = world.Weather.default()
 
     // Before start_tick (tick 4): 0 active lights
     for t in 1u32..=4u32 { state.step_tick(t, w, poses) }
@@ -333,7 +333,7 @@ test "snapshot_restore_is_bit_exact_and_replays_deterministically" {
     let proj = AtmosphereProjectView.default()
     let a = AtmosphereState.from_project(proj, cfg)?
     let poses = PoseTable.new()
-    let w = Weather.default()
+    let w = world.Weather.default()
 
     for t in 1u32..=10u32 { a.step_tick(t, w, poses) }
     let snap10 = pe_plugin.PluginState.snapshot(a)
@@ -399,7 +399,7 @@ test "psychoscript_commands_queries_attachments_transitions_and_carry" {
 
     // Step 12 ticks: anchor moves region 1 to ship+offset and transition completes
     for t in 1u32..=12u32 {
-        state.step_tick(t, Weather.default(), poses)
+        state.step_tick(t, world.Weather.default(), poses)
     }
     let reg_q = state.query_json("inspect", std.json.Value.parse("{\"id\":1}")?)?
     let center_v = jget(reg_q, "center") ?? jnull()
@@ -485,7 +485,7 @@ test "lifted_caps_many_regions_clouds_surfaces_strikes_and_large_grid" {
     assert state.group_cap[CLOUD] >= 12u64
 
     let poses = PoseTable.new()
-    state.step_tick(2u32, Weather.default(), poses)
+    state.step_tick(2u32, world.Weather.default(), poses)
     assert state.resolution[0u64] == 10u32 && state.resolution[1u64] == 8u32 && state.resolution[2u64] == 8u32
     assert state.climate_grid_words().len() == 12u64 + 640u64 * 8u64
 
@@ -504,8 +504,8 @@ test "lifted_caps_many_regions_clouds_surfaces_strikes_and_large_grid" {
 // ============================================================================
 
 test "physical_sky_ephemeris_luts_sh_and_sim_pool_bit_exact_parity" {
-    let o = Optics.default()
-    let w = Weather.default()
+    let o = world.AtmosphereOptics.default()
+    let w = world.Weather.default()
     w.clouds = 0.65f32
     w.rain = 0.25f32
     w.fog = 0.15f32
@@ -541,7 +541,7 @@ test "physical_sky_ephemeris_luts_sh_and_sim_pool_bit_exact_parity" {
         day_cycle: 1.0f32
         drawn_light: false
         optics: .Some(o)
-        clouds: .Some(Clouds.default())
+        clouds: .Some(world.Clouds.default())
     }
     let solver = SkySolver.new(.Compact)
     let ill = solver.illuminate(env, w, pe_math.Vec3.new(0.0f32, 120.0f32, 0.0f32), 18.5f32, false)
@@ -661,10 +661,10 @@ test "render_plugin_lifecycle_all_10_storm_passes_clouds_dormancy_and_growth" {
 
     // Active harbour + volumetric clouds encodes all 10 storm passes + cloud noise/shadow/sky/raymarch passes!
     let cfg = make_preset_strike_cfg("harbour")
-    cfg.sky_clouds = .Some(Clouds.default())
+    cfg.sky_clouds = .Some(world.Clouds.default())
     let proj = AtmosphereProjectView.default()
     let state = AtmosphereState.from_project(proj, cfg)?
-    state.step_tick(7u32, Weather.default(), PoseTable.new())
+    state.step_tick(7u32, world.Weather.default(), PoseTable.new())
 
     dev.begin_frame()
     pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, state, frame)?
@@ -687,7 +687,7 @@ test "render_plugin_lifecycle_all_10_storm_passes_clouds_dormancy_and_growth" {
         let c = CloudConfig.default(); c.id = i; big_cfg.clouds.push(move c)
     }
     let big_state = AtmosphereState.from_project(proj, big_cfg)?
-    big_state.step_tick(1u32, Weather.default(), PoseTable.new())
+    big_state.step_tick(1u32, world.Weather.default(), PoseTable.new())
     dev.begin_frame()
     pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big_state, frame)?
     assert inst.cloud_atlas_slots >= 12u32
@@ -764,7 +764,7 @@ test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
 test "rust_f51dca77f_differential_parity_sim_field_lights_sky_sh_clouds" {
     let poses = PoseTable.new()
     let proj = AtmosphereProjectView.default()
-    let w = Weather.default()
+    let w = world.Weather.default()
 
     // --- A. Harbour 20-tick simulation + strike 42: BIT-EXACT Rust `f51dca77f` BLAKE3 snapshot! ---
     let h_state = AtmosphereState.from_project(proj, make_preset_strike_cfg("harbour"))?
@@ -807,8 +807,8 @@ test "rust_f51dca77f_differential_parity_sim_field_lights_sky_sh_clouds" {
     assert approx(gs.lanes[5u64], 0.8771338f32, 1.0e-5f32)
 
     // --- C. Physical Sky Ephemeris, Air Transmittance, SkyLookup Multi-Scatter, SH & Clouds vs Rust ---
-    let o = Optics.default()
-    let sw = Weather.default()
+    let o = world.AtmosphereOptics.default()
+    let sw = world.Weather.default()
     sw.clouds = 0.65f32
     sw.rain = 0.25f32
     sw.fog = 0.15f32
@@ -843,7 +843,7 @@ test "rust_f51dca77f_differential_parity_sim_field_lights_sky_sh_clouds" {
 
     let env = SkyEnvironment {
         has_authored_sky: false, day_cycle: 1.0f32, drawn_light: false,
-        optics: .Some(o), clouds: .Some(Clouds.default()),
+        optics: .Some(o), clouds: .Some(world.Clouds.default()),
     }
     let rc = ResolvedClouds.resolve(env, sw)
     assert rc.active && rc.shadow_active && !rc.cirrus_active
@@ -874,7 +874,7 @@ test "verify_pbt_snapshot_restore_and_negative_zero_invariance" {
         cfg.regions.push(move r)
         let proj = AtmosphereProjectView.default()
         let state = AtmosphereState.from_project(proj, cfg) catch { AtmosphereError { .. } => return false }
-        state.step_tick(tick, Weather.default(), PoseTable.new())
+        state.step_tick(tick, world.Weather.default(), PoseTable.new())
 
         let snap1 = pe_plugin.PluginState.snapshot(state)
         let d1 = pe_plugin.PluginState.digest(state)
@@ -890,7 +890,7 @@ test "verify_pbt_floating_origin_shift_additivity_and_field_invariance" {
     let base_cfg = make_preset_strike_cfg("mountain")
     let proj = AtmosphereProjectView.default()
     let base_state = AtmosphereState.from_project(proj, base_cfg)?
-    base_state.step_tick(7u32, Weather.default(), PoseTable.new())
+    base_state.step_tick(7u32, world.Weather.default(), PoseTable.new())
     let base_snap = pe_plugin.PluginState.snapshot(base_state)
 
     verify.property(seed: 77421u64, trials: 48u64) { mut t =>
@@ -935,7 +935,7 @@ test "verify_pbt_weather_field_bounds_and_shelter_monotonicity" {
     base_cfg.surfaces.push(move sf)
     let proj = AtmosphereProjectView.default()
     let st = AtmosphereState.from_project(proj, base_cfg)?
-    st.step_tick(5u32, Weather.default(), PoseTable.new())
+    st.step_tick(5u32, world.Weather.default(), PoseTable.new())
 
     verify.property(seed: 13579u64, trials: 128u64) { mut t =>
         let px = t.int_span(-120i64, 120i64).to_f32()
@@ -1014,7 +1014,7 @@ test "all_remaining_queries_sample_batch_branch_budget_cloud_surface_events_cont
     let proj = AtmosphereProjectView.default()
     let state = AtmosphereState.from_project(proj, cfg)?
     let poses = PoseTable.new()
-    for t in 1u32..=7u32 { state.step_tick(t, Weather.default(), poses) }
+    for t in 1u32..=7u32 { state.step_tick(t, world.Weather.default(), poses) }
 
     // sampleBatch (4 points at once)
     let sb = state.query_json("sampleBatch", std.json.Value.parse("{\"points\":[[-240,40,0],[0,2,0],[12,1.5,-8],[0,36,0]]}")?)?

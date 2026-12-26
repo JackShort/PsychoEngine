@@ -1,0 +1,201 @@
+/// The air of a scene between its pictures: banks of fog with shafts of light, clouds and their
+/// shadow, the sky that a project brings, decals on the ground and grass that gives way.
+///
+/// `SceneAir.enter` fills what the shaders read of it in the frame. The painter records its passes
+/// in between its own, and binds `Outlook` again whenever one of its images is another one.
+///
+/// Port of the calls in `Renderer::draw` and `record_view` of `crates/render/src/render.rs`.
+namespace pe_render
+
+/// What a picture shows of its air and on its ground.
+pub struct PictureAir {
+    pub weather: FogWeather = FogWeather {}
+    /// Where they were when the level opened
+    pub volumes: Vec<FogVolume> = Vec.new<FogVolume>()
+    /// `.None` for a sky without them
+    pub clouds: Option<PlanetClouds> = .None
+    /// The sky that the project brings, in place of the one that is worked out
+    pub own: Option<OwnSky> = .None
+    /// `pe_atmosphere.ambient_gain` of the weather
+    pub ambient_gain: f32 = 1.0f32
+    pub decals: Vec<SceneDecal> = Vec.new<SceneDecal>()
+    /// What play left on the ground, whom it sticks to, and the time in ticks that it fades by
+    pub marks: Vec<GameDecal> = Vec.new<GameDecal>()
+    pub bearers: Vec<DecalBearer> = Vec.new<DecalBearer>()
+    pub tick: f32 = 0.0f32
+    pub bends: Vec<BendSample> = Vec.new<BendSample>()
+}
+
+/// The air of a level when it opens, without the clouds, which `pe_atmosphere.ResolvedClouds` works
+/// out. The picture of its sky is for whoever can read files to install.
+pub fn PictureAir.of(e: world.Environment) -> PictureAir {
+    let w = e.weather()
+    let air = PictureAir { weather: FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }, ambient_gain: 1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow }
+    if e.sky is .Some(s) { air.own = .Some(OwnSky { tint: art.linear(art.to_rgb(s.tint)), brightness: s.brightness, ambient: s.ambient, yaw: s.yaw }) }
+    if e.atmosphere is .Some(a) {
+        for i in 0u64..a.volumes.len() {
+            let v = a.volumes[i]
+            air.volumes.push(FogVolume { center: v.center, radii: v.radii, density: v.density, scale: v.scale, erosion: v.erosion, seed: v.seed, velocity: v.velocity, albedo: v.albedo, mist: v.mist })
+        }
+    }
+    air
+}
+
+/// The parts of the forward shader that this air needs, as `FWD_ABSENT_…`.
+fn PictureAir.features(a: PictureAir) -> u32 {
+    (if a.volumes.is_empty() { 0u32 } else { FWD_ABSENT_AIR_CELLS }) | (if a.own is .Some(_) { FWD_ABSENT_SKY_IMAGE } else { 0u32 })
+}
+
+/// Images that several programs read, and that change while a scene runs.
+@derive(Copy, Eq)
+struct Outlook {
+    /// What surfaces mirror, and what the sky itself shows
+    sky: pe_gpu_abi.ImageView
+    background: pe_gpu_abi.ImageView
+    /// The shadow of clouds and smoke
+    shade: pe_gpu_abi.ImageView
+    /// Light and distance of the clouds, for the two pictures that take turns
+    clouds: [pe_gpu_abi.ImageView; 2]
+    behind: [pe_gpu_abi.ImageView; 2]
+}
+
+/// The same entries with the images of `o` at 22 and 47, where every program has them.
+fn Outlook.seen_in(o: Outlook, entries: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(entries.len())
+    for i in 0u64..entries.len() {
+        out.push(if entries[i].binding == 22u32 { view(22u32, o.sky) } else if entries[i].binding == 47u32 { view(47u32, o.shade) } else { entries[i] })
+    }
+    out
+}
+
+/// Clouds on the card. They are made when some show for the first time.
+struct SkyClouds {
+    programs: CloudPrograms
+    view: CloudView
+}
+
+struct SceneAir {
+    pyramid_programs: PyramidPrograms
+    pyramid: DepthPyramid
+    programs: FogPrograms
+    grid: FogGrid
+    groups: FogGroups
+    /// What lights the fog. The shadow in it is that of the last `Outlook`.
+    inputs: FogInputs
+    haze: HazeShadow
+    store: CloudStore
+    /// At most one
+    clouds: Vec<SkyClouds>
+    /// The sky of the project, at most one
+    own: Vec<SkyPicture>
+    decals: GroundDecals
+    bends: FoliageBends
+    /// The sky that was worked out, and an image of nothing
+    clear: pe_gpu_abi.ImageView
+    blank: pe_gpu_abi.ImageView
+    size: [u32; 2]
+    depth: pe_gpu_abi.ImageView
+}
+
+fn SceneAir.new(
+    mut k: Keeper, screen: pe_gpu_abi.ShaderModule, tier: QualityTier, size: [u32; 2], depth: pe_gpu_abi.ImageView, inputs: FogInputs, clear: pe_gpu_abi.ImageView, blank: pe_gpu_abi.ImageView,
+) -> SceneAir fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let visibility = k.dev.create_shader_module("visibility", visibility_text()?)?
+    let pyramid_programs = PyramidPrograms.new(mut k.dev, visibility)?
+    let pyramid = DepthPyramid.new(mut k, pyramid_programs, size[0u64], size[1u64], depth)?
+    let programs = FogPrograms.new(mut k.dev, screen)?
+    let grid = FogGrid.new(mut k, tier.froxels())?
+    let groups = grid.bind(mut k, programs, inputs, pyramid.coarse)?
+    let compact = tier.is_compact()
+    SceneAir {
+        pyramid_programs, pyramid: move pyramid, programs, grid: move grid, groups: move groups, inputs, haze: HazeShadow.new(compact)
+        store: CloudStore.new(compact), clouds: [], own: [], decals: GroundDecals.new(compact), bends: FoliageBends.new(), clear, blank, size, depth
+    }
+}
+
+/// What everything reads now.
+fn SceneAir.outlook(a: SceneAir) -> Outlook {
+    let own = !a.own.is_empty()
+    let sky = if own { a.own[0u64].seen } else { a.clear }
+    let shade = a.blank
+    if a.store.images is .Some(i) { shade = i.shadow.1 }
+    if a.haze.seen() is .Some(both) { shade = both }
+    let (clouds, behind) = ([a.blank; 2], [a.blank; 2])
+    if !a.clouds.is_empty() {
+        clouds = a.clouds[0u64].view.history
+        behind = a.clouds[0u64].view.meta
+    }
+    Outlook {
+        sky: a.store.seen_sky() ?? sky, background: if own { a.own[0u64].background() } else { a.clear }
+        shade, clouds, behind
+    }
+}
+
+/// The sky, the air and what lies on the ground, before the lamps of the frame are known. `count`
+/// counts the pictures. What the clouds need before the picture goes into `e`.
+fn SceneAir.enter(
+    mut a: SceneAir, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, mut f: FrameBlock, p: Picture, cells: pe_gpu_abi.Buffer, smooth: pe_gpu_abi.Sampler, count: u32, fresh: bool,
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let air = p.air
+    if air.own is .Some(own) {
+        if a.own.is_empty() { a.own.push(SkyPicture.new(mut k, false, p.tier.is_compact())?) }
+        f.show_sky(a.own[0u64], own, air.ambient_gain)
+    }
+    f.fill_air(air.weather, air.volumes)
+    let shown = false
+    if air.clouds is .Some(c) {
+        f.fill_clouds(c, p.lens.target, p.sky.sun.truncate(), count, false, a.store.side)
+        shown = c.active
+        if shown {
+            let of = CloudInputs { frame: a.inputs.frame, clear: a.clear, tile: a.inputs.tile }
+            let first = a.clouds.is_empty()
+            if first { a.clouds.push(SkyClouds { programs: CloudPrograms.new(mut k.dev)?, view: CloudView.new(mut k, a.size[0u64], a.size[1u64])? }) }
+            let _ = a.store.wake(mut k, mut e, a.clouds[0u64].programs, of, c.seed, c.sky_coupled)?
+            if first { a.clouds[0u64].bind(mut k, a.store, of, a.depth, smooth)? }
+        }
+    }
+    if !shown { let _ = a.store.rest() }
+    a.bends.load_still(mut f, air.bends, fresh)
+    let focus = [p.lens.target.x, p.lens.target.z]
+    if a.decals.update(true, !p.tier.is_compact(), focus, air.decals, air.marks, air.bearers, air.tick) { a.decals.write(mut k, cells)? }
+    if a.decals.link([]) { a.decals.write_links(mut k, cells)? }
+    a.decals.enter(mut f)
+}
+
+priv fn SkyClouds.bind(mut c: SkyClouds, mut k: Keeper, store: CloudStore, of: CloudInputs, depth: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler) fails { pe_gpu_abi.AbiError } {
+    c.view.bind(mut k, c.programs, store, of, depth, smooth)?
+}
+
+/// How far the grid of fog reaches. It goes by the lamps and the sun of the frame, so this comes
+/// after them.
+fn SceneAir.reach(mut a: SceneAir, mut k: Keeper, mut f: FrameBlock, lamps: [Lamp]) fails { KeepError, pe_gpu_abi.AbiError } {
+    f.light_air([lamps[i].light for i in 0u64..lamps.len()])
+    // Nothing draws into the map of the smoke yet.
+    let _ = a.haze.prepare(mut k, mut f, .None, false, if a.store.images is .Some(_) { a.store.side } else { 1u32 })?
+    f.reach_air(a.grid.size[2u64])
+}
+
+/// Binds the shadow that is thrown now.
+fn SceneAir.follow(mut a: SceneAir, mut k: Keeper, o: Outlook) fails { KeepError, pe_gpu_abi.AbiError } {
+    if o.shade == a.inputs.clouds { return }
+    a.inputs.clouds = o.shade
+    a.groups.let_go(mut k)
+    a.groups = a.grid.bind(mut k, a.programs, a.inputs, a.pyramid.coarse)?
+}
+
+/// The shadow and the sky of the clouds, before anything reads them.
+fn SceneAir.record_sky(a: SceneAir, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock) {
+    if !a.clouds.is_empty() { a.store.record(mut e, a.clouds[0u64].programs, f) }
+}
+
+/// What is hidden behind the depth of this picture, and the fog in front of it.
+fn SceneAir.record_air(a: SceneAir, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64) {
+    a.pyramid.record_fine(mut e, a.pyramid_programs, "depth pyramid")
+    a.pyramid.record_coarse(mut e, a.pyramid_programs, "coarse depth pyramid")
+    if f.has_air() { a.grid.record(mut e, a.programs, a.groups, turn, true) }
+}
+
+/// The clouds themselves, once the depth of the picture is done.
+fn SceneAir.record_clouds(a: SceneAir, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64) {
+    if !a.clouds.is_empty() && frame_word_at(f, OFF_FRAME_CLOUD_SHELL + 80u64) != 0u32 { a.clouds[0u64].view.record(mut e, a.clouds[0u64].programs, turn) }
+}

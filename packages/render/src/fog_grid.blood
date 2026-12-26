@@ -259,6 +259,8 @@ pub struct FogGrid {
     scatter: [pe_gpu_abi.ImageView; 2]
     /// Cells across, up and away from the eye
     pub size: [u32; 3]
+    /// The depth of a picture with nothing in it
+    open: pe_gpu_abi.ImageView
 }
 
 /// `size` is what `QualityTier.froxels` gives.
@@ -270,10 +272,13 @@ pub fn FogGrid.new(mut k: Keeper, size: [u32; 3]) -> FogGrid fails { KeepError, 
     let (_, a) = k.seen(.Rest, "froxel scatter A", cells, pe_gpu_abi.VIEW_3D)?
     let (_, b) = k.seen(.Rest, "froxel scatter B", cells, pe_gpu_abi.VIEW_3D)?
     let (_, seen) = k.seen(.Rest, "local volumetric lighting", cells, pe_gpu_abi.VIEW_3D)?
-    FogGrid { seen, scatter: [a, b], size }
+    let nothing = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED }
+    let (_, open) = k.seen(.Rest, "nothing in front of the air", nothing, pe_gpu_abi.VIEW_2D)?
+    FogGrid { seen, scatter: [a, b], size, open }
 }
 
 /// What lights the air.
+@derive(Copy)
 pub struct FogInputs {
     pub frame: pe_gpu_abi.Buffer
     /// The nearest two maps of the sun, and the sampler that compares with them
@@ -315,13 +320,16 @@ pub fn FogGrid.bind(g: FogGrid, mut k: Keeper, p: FogPrograms, of: FogInputs, fa
         ])?)
         groups.push(k.dev.create_bind_group(p.integrate.id, cs, 0u32, [whole(0u32, of.frame), view(30u32, g.seen), view(32u32, g.scatter[i])])?)
     }
-    let nothing = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED }
-    let (_, open) = k.seen(.Rest, "nothing in front of the air", nothing, pe_gpu_abi.VIEW_2D)?
     FogGroups {
         inject: [groups[0u64], groups[2u64]]
         integrate: [groups[1u64], groups[3u64]]
-        behind: [k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, open)])?, k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, farthest)])?]
+        behind: [k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, g.open)])?, k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, farthest)])?]
     }
+}
+
+/// Gives them back, for others in their place.
+pub fn FogGroups.let_go(g: FogGroups, mut k: Keeper) {
+    for i in 0u64..2u64 { k.let_go([g.inject[i].lease, g.integrate[i].lease, g.behind[i].lease]) }
 }
 
 /// Only for a frame that `has_air`. `turn` changes between 0 and 1 from picture to picture.

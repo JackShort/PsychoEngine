@@ -39,9 +39,9 @@ pub struct AtmosphereState {
     pub travel_len: u32
     pub travel: Vec<[f32; 4]>
     pub light_count: u32
-    pub baseline_weather: Weather
-    pub optics: Option<Optics>
-    pub sky_clouds: Option<Clouds>
+    pub baseline_weather: world.Weather
+    pub optics: Option<world.AtmosphereOptics>
+    pub sky_clouds: Option<world.Clouds>
     /// Cumulative floating-origin frame displacement in metres (gusts evaluate in authored space).
     pub frame: [f32; 3]
 
@@ -84,7 +84,7 @@ pub fn AtmosphereState.default() -> AtmosphereState {
         travel_len: 0u32
         travel: Vec.filled<[f32; 4]>(TRAVEL_ROWS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
         light_count: 0u32
-        baseline_weather: Weather.default()
+        baseline_weather: world.Weather.default()
         optics: .None
         sky_clouds: .None
         frame: [0.0f32, 0.0f32, 0.0f32]
@@ -241,7 +241,7 @@ pub fn AtmosphereState.sync_packet_header(mut s: AtmosphereState, tick: u32) {
 pub fn AtmosphereState.step_tick(
     mut s: AtmosphereState,
     tick: u32,
-    stage_weather: Weather,
+    stage_weather: world.Weather,
     poses: PoseTable,
 ) {
     s.tick = tick
@@ -604,12 +604,12 @@ pub impl pe_plugin.PluginState for AtmosphereState {
         snap_push_opt_f32(mut out, w.cirrus)
 
         let optics_json: Option<str> = match s.optics {
-            .Some(o) => .Some(jencode_canonical(o.to_json()))
+            .Some(o) => .Some(jencode_canonical(optics_to_json(o)))
             .None => .None
         }
         snap_push_opt_str(mut out, optics_json)
         let sky_clouds_json: Option<str> = match s.sky_clouds {
-            .Some(c) => .Some(jencode_canonical(c.to_json()))
+            .Some(c) => .Some(jencode_canonical(clouds_to_json(c)))
             .None => .None
         }
         snap_push_opt_str(mut out, sky_clouds_json)
@@ -731,18 +731,18 @@ pub impl pe_plugin.PluginState for AtmosphereState {
         let cloud_type = r.take_opt_f32(bytes)?
         let cloud_density = r.take_opt_f32(bytes)?
         let cirrus = r.take_opt_f32(bytes)?
-        next.baseline_weather = Weather {
+        next.baseline_weather = world.Weather {
             fog, rain, snow, clouds, wind, lightning, sun, sun_strength, exposure,
             wetness, snow_cover, cloud_type, cloud_density, cirrus,
         }
         if r.take_opt_str(bytes)? is .Some(os) {
             let ov = parse_json_str(os) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optics JSON" } }
-            let op = Optics.from_json(ov) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optics fields" } }
+            let op = optics_from_json(ov) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optics fields" } }
             next.optics = .Some(op)
         }
         if r.take_opt_str(bytes)? is .Some(cs) {
             let cv = parse_json_str(cs) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid skyClouds JSON" } }
-            let cl = Clouds.from_json(cv) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid skyClouds fields" } }
+            let cl = clouds_from_json(cv) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid skyClouds fields" } }
             next.sky_clouds = .Some(cl)
         }
         if r.pos != bytes.len() {
