@@ -101,13 +101,15 @@ struct Camera{
     xr_hands:Option<crate::presentation_preview::XrHandsPreview>,
     /// Optional per-frame overrides for scene `RenderTarget` secondary cameras.
     render_targets:std::collections::BTreeMap<String,world::RenderTargetState>,
+    /// Objects that a hand holds in the editor, for this picture alone.
+    held:Vec<crate::visual::placed::HeldPose>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,settle:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,settle:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),held:vec![],
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -2407,7 +2409,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
+      if let Some(v)=&mut r.world.visuals{v.hold(&game.project,&r.world.manifest,&camera.held);v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
       if self.steady.follow_baked_reflections(){
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
           self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());

@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path = "visual_rest.rs"]
 mod rest;
+#[path = "visual_placed.rs"]
+pub(crate) mod placed;
 #[path = "visual_boxes.rs"]
 pub(crate) mod boxes;
 #[path = "visual_fill.rs"]
@@ -998,15 +1000,18 @@ struct Root {
     broken: bool,
     /// Last evaluated root parent matrix, used for bone-attached and local-space decals.
     last_parent: Mat4,
+    /// Where a hand holds it in the editor.
+    hand: Option<Box<Mat4>>,
+    /// Whether a hand or a live change has moved it since the scene was made.
+    placed: bool,
 }
 impl Root {
-    fn new(p: &Project, index: usize) -> Result<Self, String> {
-        let entity = &p.scene.entities[index];
+    fn new(p: &Project, entity: &world::Entity, tag: u32) -> Result<Self, String> {
         let placement::Anchor{controller,relative,fallback,visible}=placement::Anchor::new(p,entity)?;
         let movable = controller.is_some() && movable(entity, |id| p.by_id(id));
         Ok(Self {
             id: entity.id.clone(),
-            tag: 2000 + index as u32,
+            tag,
             controller,
             movable,
             relative,
@@ -1021,7 +1026,17 @@ impl Root {
             breaks: false,
             broken: false,
             last_parent: fallback,
+            hand: None,
+            placed: false,
         })
+    }
+    /// The actor of an entity with all of its parts.
+    fn of(p: &Project, entity: &world::Entity, tag: u32, manifest: &Manifest, rtt_slots: &BTreeMap<&str, u32>,
+        slots: &mut dyn FnMut(&Visual) -> Option<u32>) -> Result<Self, String> {
+        let mut root = Self::new(p, entity, tag)?;
+        let v = entity.components.visual.as_ref().ok_or("an actor without a look")?;
+        root.attach(v, p, manifest, rtt_slots, slots, Mat4::IDENTITY, 1., true, false, true, 0., true, false, false, true, None, "Visual")?;
+        Ok(root)
     }
     #[allow(clippy::too_many_arguments)]
     fn attach(
@@ -1695,6 +1710,8 @@ struct Planner {
     origin: Vec3,
     roots: Vec<Root>,
     names: names::Names,
+    /// What a hand holds in the editor.
+    grasp: Vec<placed::Held>,
     ready: ready::Ready,
     beats: beat::Beats,
     models: Vec<SourceModel>,
@@ -1840,28 +1857,8 @@ impl Planner {
             .map(|(slot, e)| (e.id.as_str(), slot as u32))
             .collect();
         for (i, e) in p.scene.entities.iter().enumerate() {
-            if let Some(v) = &e.components.visual {
-                let mut root = Root::new(p, i)?;
-                root.attach(
-                    v,
-                    p,
-                    manifest,
-                    &rtt_slots,
-                    &mut |_| slots.next().copied(),
-                    Mat4::IDENTITY,
-                    1.,
-                    true,
-                    false,
-                    true,
-                    0.,
-                    true,
-                    false,
-                    false,
-                    true,
-                    None,
-                    "Visual",
-                )?;
-                roots.push(root);
+            if e.components.visual.is_some() {
+                roots.push(Root::of(p, e, 2000 + i as u32, manifest, &rtt_slots, &mut |_| slots.next().copied())?);
             }
         }
         if slots.next().is_some() {
@@ -2040,6 +2037,7 @@ impl Planner {
             origin: Vec3::ZERO,
             roots,
             names: Default::default(),
+            grasp: vec![],
             ready,
             beats: Default::default(),
             models,
@@ -2282,13 +2280,14 @@ impl Planner {
             let absent = root.absent(&stand);
             root.hidden = absent;
             let ready::Stand { state, parent, driven } = stand;
+            let wanders = root.wanders();
             let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
             if absent {
                 self.stats.hidden += 1;
                 root.look = None;
                 for part in &mut root.parts {
-                    part.withdraw(root.controller.is_some(), self.traced_sent, &mut self.traced_updates);
+                    part.withdraw(wanders, self.traced_sent, &mut self.traced_updates);
                 }
                 if audit {
                     self.marks
@@ -2319,7 +2318,7 @@ impl Planner {
                     if part.form == Some(Form::Broken) && !advancing {
                         self.ahead.ask(part.slot, parent * part.local, sight);
                     }
-                    part.withdraw(root.controller.is_some() || root.breaks, self.traced_sent, &mut self.traced_updates);
+                    part.withdraw(wanders || root.breaks, self.traced_sent, &mut self.traced_updates);
                     continue;
                 }
                 part.gone = None;
@@ -2621,7 +2620,7 @@ impl Planner {
                 let part_rigged = !model.rig.is_empty() && broken.is_none();
                 let part_dynamic = if part_rigged {
                     true
-                } else if root.controller.is_some() && any_sun {
+                } else if wanders && any_sun {
                     use std::hash::Hasher;
                     let (non_lod_stamp, stamp) = if part.stamped && (part.high,part.step) == last_high {
                         (part.last_non_lod_stamp, part.last_shadow_stamp)
@@ -2735,7 +2734,7 @@ impl Planner {
                     && !(self.traced_sent + root_index as u64).is_multiple_of(4);
                 if !part.trees.is_empty()
                     && !waits
-                    && (root.controller.is_some() || root.breaks || part.on_nodes)
+                    && (wanders || root.breaks || part.on_nodes)
                     && part.told.get_or_insert((self.traced_sent, part_traced_active)).0 >= self.traced_sent
                 {
                     let tint = traced::instance_tint(part, Vec3::from_array(state.tint));
@@ -3500,7 +3499,7 @@ impl Planner {
                             }
                             let gust = u64::from(self.wind.to_bits()) << 32 | u64::from(self.wind_clock.to_bits());
                             let turns = part_rigged || broken.is_some() || morph != 0 || has_pres_sim || has_wpo;
-                            let can = turns || root.controller.is_some();
+                            let can = turns || wanders;
                             let caster = crate::shadows::Caster {
                                 center: reach.center(),
                                 radius,
@@ -4996,7 +4995,7 @@ impl Visuals {
             .draws
             .iter()
             .chain(&self.planner.transparent.draws)
-            .map(|entry| (entry.indices.clone(), entry.instances.clone(), entry.custom_master))
+            .flat_map(|entry| self.planner.own(entry.instances.clone()).into_iter().map(|run| (entry.indices.clone(), run, entry.custom_master)))
     }
     pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>) {
         p.set_vertex_buffer(0, self.instance_ids.slice(..));

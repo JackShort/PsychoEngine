@@ -63,14 +63,18 @@ pub(super) struct Stand {
 }
 impl Root {
     pub(super) fn stand(&self, seconds: f32, lookup: &mut impl FnMut(&str) -> Option<Presentation>) -> Stand {
-        match self.controller.as_deref().and_then(lookup) {
+        let mut stand = match self.controller.as_deref().and_then(lookup) {
             Some(state) => Stand { parent: placement::driven(&state, self.relative), state, driven: true },
             None => Stand {
                 parent: self.fallback,
                 state: Presentation { visible: self.visible, seconds, ..Default::default() },
                 driven: false,
             },
+        };
+        if let Some(held) = &self.hand {
+            stand.parent = **held;
         }
+        stand
     }
     /// Whether its own controls decide how it moves, not those of a parent.
     pub(super) fn direct(&self) -> bool {

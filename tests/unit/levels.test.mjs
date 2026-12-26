@@ -41,7 +41,7 @@ const enc = new TextEncoder()
 // A changed model in a running game brings only its own file. The others come out of what is loaded.
 {
   const source=readFileSync(new URL('../../tools/live/swap.mjs',import.meta.url),'utf8')
-  const code=source.slice(source.indexOf('  const readBase='),source.indexOf('  asset=function'))
+  const from=source.indexOf('  const readBase='),code=source.slice(from,source.indexOf('\n  asset=',from))
   const asked=[],read=async(candidate,name)=>{asked.push(name);return new Uint8Array(candidate.files[name].bytes).fill(9)}
   const scenery={pages:[{bytes:1,parts:[{name:'foundation-aa',bytes:3},{name:'foundation-cc',bytes:2}]}]}
   const readBase=new Function('scenery','base','read',code+';return readBase')(scenery,new Uint8Array([0,1,1,1,2,2]),read)

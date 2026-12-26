@@ -617,6 +617,55 @@ impl Renderer {
         self.replace_scene_inner(game, expected_tick, &manifest_text, &base, &coarse, &sky)
             .await
     }
+
+    /// Follow a change of the scene that only moved or painted objects. Meshes, textures, light
+    /// and what the picture remembers stay as they are. Without an answer nothing was done, and
+    /// the change takes `replaceScene`.
+    #[wasm_bindgen(js_name=rearrangeScene)]
+    pub fn rearrange_scene(&mut self, game: &Game, expected_tick: u32) -> JsResult<Option<String>> {
+        let started = crate::timestamp();
+        if self.film.is_some() {
+            return Err(err("A film capture is in progress"));
+        }
+        if game.tick() != expected_tick {
+            return Err(err("Scene replacement tick mismatch"));
+        }
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let Some(change) = &game.rearranged else { return Ok(None) };
+        let project = &game.project;
+        let moved = || change.moved.iter().filter_map(|id| project.by_id(id)).map(|e| &e.components);
+        if world::levels::config(project).is_some() || change.shares(project)
+            || moved().any(|c| c.render_target.is_some() || c.emitter.is_some())
+        {
+            return Ok(None);
+        }
+        let ids = change.changed.union(&change.moved).cloned().collect();
+        let steady = &mut *self.steady;
+        if let Some(visuals) = &mut steady.world.visuals
+            && !visuals.rearrange(project, &steady.world.manifest, &ids).map_err(err)?
+        {
+            return Ok(None);
+        }
+        if moved().any(|c| c.decal.is_some()) {
+            steady.decals = crate::decals::Decals::new(project, self.compact);
+        }
+        if moved().any(|c| c.bend_volume.is_some()) {
+            steady.bends = crate::bends::authored(project);
+        }
+        steady.world.model_generation = steady.world.model_generation.saturating_add(1);
+        let generation = steady.world.model_generation;
+        *self.reference.borrow_mut() = None;
+        self.invalidate_live_inspector();
+        Ok(Some(json!({
+            "tick": expected_tick,
+            "modelGeneration": generation,
+            "entities": project.scene.entities.len(),
+            "rearranged": ids.len(),
+            "swapMs": elapsed_ms(started),
+        }).to_string()))
+    }
 }
 
 impl Renderer {
