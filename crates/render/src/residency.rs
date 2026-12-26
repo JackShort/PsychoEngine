@@ -145,6 +145,14 @@ pub struct Demand{
     pub needed:Vec<u64>,
 }
 impl Demand{
+    /// An imminent replacement can take space from idle pages, but must
+    /// leave the other replacements ready. Never used for a real draw.
+    pub fn hold(&mut self,pages:&BTreeSet<u32>){
+        if let Some(&last)=pages.last()&&last as usize>=self.needed.len(){
+            self.needed.resize(last as usize+1,0);
+        }
+        for &page in pages{self.needed[page as usize]=self.seen;}
+    }
     fn last(&self,page:u32)->u64{self.needed.get(page as usize).copied().unwrap_or(0)}
 }
 
@@ -405,6 +413,16 @@ impl Residency{
             room.indices+=e.index[1] as usize;
         }
         room.bytes=self.limit.saturating_add(spare).saturating_sub(self.used);
+        room
+    }
+    /// Of the room available to a draw, exclude idle pages already
+    /// staged for breaking models. A draw can still reclaim those.
+    pub fn staging(&self,mut room:Room,demand:&Demand,pages:&BTreeSet<u32>)->Room{
+        for &p in pages{
+            if let Some(e)=self.entries.get(&p)&&self.evictable(p,e,demand){
+                room.take([e.vertex[1],e.index[1]]);
+            }
+        }
         room
     }
     /// Room that nothing holds.
@@ -832,6 +850,25 @@ mod tests{
         assert_eq!((room.vertices,room.indices),(18,10));
     }
 
+    #[test]
+    fn replacements_reuse_idle_space_without_displacing_each_other_or_blocking_draws(){
+        let page=[10,30];let bytes=10*40+30*4;
+        let mut r=Residency::new(2*bytes,40,&[(10,30);6]);
+        r.set_limit(Some(3*bytes));
+        let first=demand(1,&[]);
+        for p in 32..35{r.admit(p,10,30,1,&first).unwrap();}
+        let mut d=demand(80,&[(32,80)]);
+        let ahead=BTreeSet::from([33,35,36]);
+        assert!(!r.free().holds(page));
+        let staging=r.staging(r.vacancy(&d),&d,&ahead);
+        d.hold(&ahead);
+        assert_eq!(staging,r.vacancy(&d));
+        assert!(staging.holds(page));
+        assert_eq!(r.admit(35,10,30,80,&d).unwrap().evicted,[34]);
+        d.seen=200;d.needed[32]=200;d.hold(&ahead);
+        assert!(r.admit(36,10,30,200,&d).is_none());
+        assert_eq!(r.admit(37,10,30,200,&demand(200,&[(32,200)])).unwrap().evicted,[33]);
+    }
     #[test]
     fn pages_that_are_only_handy_never_push_each_other_out(){
         // Room for three of six equal pages. A view needs the first.

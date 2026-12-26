@@ -3840,7 +3840,7 @@ impl Visuals {
     ) -> Result<bool, String> {
         let clusters=self.cuts.as_ref().is_some_and(|c|c.pages.contains(&id));
         if clusters||self.planner.pages.owns(id){
-            let demand=self.need();
+            let mut demand=self.need();
             if clusters{
                 if self.cuts.as_ref().is_some_and(|c|c.offsets[id as usize][1]!=0){return Err("duplicate cluster page".into())}
                 self.page_nodes.verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
@@ -3852,7 +3852,10 @@ impl Visuals {
             let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
             // The clock that `need` reads, where the page is as good as wanted.
             let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
-            let spare=self.spare(id);
+            let handy=self.spare(id);
+            let staging=handy&&self.planner.ahead.pages.contains(&id);
+            if staging{demand.hold(&self.planner.ahead.pages);}
+            let spare=handy&&!staging;
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
@@ -4573,9 +4576,13 @@ impl Visuals {
         }
     }
     /// The pool, and the room that missing hierarchy pages may take in it now:
-    /// all of it, and what is free as it is.
-    pub fn vacancy(&self)->Option<(&crate::residency::Residency,[crate::residency::Room;2])>{
-        self.residency.as_ref().map(|r|(r,[r.vacancy(&self.need()),r.free()]))
+    /// all for draws, idle for visible breakables, free for speculation.
+    pub fn vacancy(&self)->Option<(&crate::residency::Residency,[crate::residency::Room;3])>{
+        let r=self.residency.as_ref()?;
+        let need=self.need();
+        let all=r.vacancy(&need);
+        let staged=r.staging(all,&need,&self.planner.ahead.pages);
+        Some((r,[all,staged,r.free()]))
     }
     /// Whether a page is known to be only handy, and nothing that a view waits for.
     fn spare(&self,page:u32)->bool{

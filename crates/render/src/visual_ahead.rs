@@ -18,7 +18,7 @@ pub(super) struct Ahead {
     /// By the slot of a model of pieces.
     meshes: BTreeMap<usize, Vec<Mesh>>,
     /// Pages that would be drawn from if the models in view broke now. They
-    /// come while there is free room, after all that is drawn already.
+    /// may reuse idle pages after all that is drawn already.
     pub(super) pages: BTreeSet<u32>,
 }
 impl Ahead {

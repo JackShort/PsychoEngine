@@ -90,10 +90,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 **Stress case.** Build the same scene with 50 walking Bastions and 14 batteries firing 34 rockets/s. In the standalone Chrome 151 player at 1440×900, 39 frames took 24 s (618 ms median) and only 472 game ticks ran. Under destruction, convex rubble contacts, navigation repairs and issuing thousands of poses on a turn all cost time. A separate profile of the campaign also shows time spent preparing emitters and gathering instances. Changing the built-in `looseBodies` budget affects how rubble collides. Check the same camera route, damage, visuals, simulation progress and frame intervals together.
 
-### ER-115 · Building flashes out at the first fracture · Owner: Codex (Meridian)
-
-*Reproduced, cause under investigation.* At 3ebafbff and again with 6960b40e5 plus the camera-facing card work, run the 50-Bastion Washington march at 60 Hz. Capture 13 frames at 1280×720 from tick 270 with 12 warmup frames. At frame index 5, the snow-covered roof near (600, 672) is absent for one picture. The first damage events for `t25` occur at tick 276. Compare the intact `ribbon-0` model, the pose from `plugins/destruction/src/wreck/mod.rs`, and the selection of `ribbon-0.broken` in `crates/render/src/visual.rs`. No confirmed workaround. Check adjacent frames for continuous coverage without delaying actual destruction, both while turning and at rest.
-
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser

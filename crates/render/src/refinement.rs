@@ -1422,24 +1422,33 @@ impl crate::stream::Resources{
         let mut seen=BTreeSet::new();
         // The pages wanted most share the room there is. The others wait until
         // the cut lets a resident page go, instead of being fetched and refused.
-        // Those that would only be handy take what is free without that.
+        // A visible breakable can replace idle pages before the first
+        // frame of a hit. Other speculative detail uses only free runs.
         // Pages outside the pool always have room.
         let mut pool=self.visuals.as_ref().and_then(|v|v.vacancy());
-        let mut add=|id,spare:bool|if !self.resident.contains(&id)&&seen.insert(id){
-            if let Some((r,[vacancy,free]))=&mut pool&&let Some(&size)=r.sizes.get(&id){
-                if if spare{!free.holds(size)||!r.open(size)}else{!vacancy.holds(size)}{return}
+        enum Priority{Draw,Replacement,Spare}
+        use Priority::*;
+        let mut add=|id,priority|if !self.resident.contains(&id)&&seen.insert(id){
+            if let Some((r,[vacancy,staged,free]))=&mut pool&&let Some(&size)=r.sizes.get(&id){
+                let fits=match priority{
+                    Draw=>vacancy.holds(size),
+                    Replacement=>staged.holds(size),
+                    Spare=>free.holds(size)&&r.open(size),
+                };
+                if !fits{return}
                 vacancy.take(size);
+                staged.take(size);
                 free.take(size);
             }
             out.push(id)
         };
-        for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id,false)}
-        for id in models{add(id,false)}
-        for &id in &self.requests{add(id,false)}
-        for &(_,id) in requested.iter().filter(|v|v.0>SPARE){add(id,false)}
-        for id in later{add(id,false)}
-        for id in handy{add(id,true)}
-        for &(_,id) in requested.iter().filter(|v|v.0==SPARE){add(id,true)}
+        for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id,Draw)}
+        for id in models{add(id,Draw)}
+        for &id in &self.requests{add(id,Draw)}
+        for &(_,id) in requested.iter().filter(|v|v.0>SPARE){add(id,Draw)}
+        for id in later{add(id,Draw)}
+        for id in handy{add(id,Replacement)}
+        for &(_,id) in requested.iter().filter(|v|v.0==SPARE){add(id,Spare)}
         out
     }
 }
