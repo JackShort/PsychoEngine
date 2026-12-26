@@ -1,6 +1,6 @@
 //! `model.build`: recipe in, model asset and pictures out.
 use super::{
-    Made, cache, changes, both, dress, explain, game, graft, images::Images, levels, make, millis, open, own_piece, pictures, place,
+    Made, cache, changes, both, dress, explain, game, graft, images::Images, levels, make, millis, open, own_piece, pictures, place, progress::Progress,
     record::{FIELD, Kept, MAX_RECORD, MAX_SOURCE, Record},
     reference, shared, shelf, stash::Stash, stored, stored_at,
 };
@@ -191,6 +191,7 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
     let grade = a.opt("quality").or(before.as_ref().map(|r| r.quality.as_str())).unwrap_or("standard").to_owned();
     let level = quality(&grade)?;
 
+    let progress = Progress::start(id);
     let (kitchen, stash) = (cache(db, s), Stash::of(&db.root));
     let mut kept = before.as_ref().map(|r| r.kept.clone()).unwrap_or_default();
     let mut notices = vec![];
@@ -202,7 +203,7 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
         restore(db, id, (&text, &params, &library.books), request, &mut kept, &mut images, &mut notices)?;
     }
     let mut made =
-        make(&text, &params, &kept, &library.books, &only, grade == "draft", &kitchen, &mut images).map_err(|e| library.explain(e))?;
+        progress.step("shapes", || make(&text, &params, &kept, &library.books, &only, grade == "draft", &kitchen, &mut images)).map_err(|e| library.explain(e))?;
     if let Some(old) = before.as_ref().filter(|_| given) {
         notices.extend(forgotten(&old.params, &params, &made.own.params));
     }
@@ -235,13 +236,13 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
             let clock = Instant::now();
             let ((report, check_ms), facts) =
                 both(
-                    || (check::check_with(&bare, &doc, &mut open(&kitchen.seen)), millis(clock)),
+                    || (progress.step("checks", || check::check_with(&bare, &doc, &mut open(&kitchen.seen))), millis(clock)),
                     || full.then(|| {
                         let mut fits = open(&kitchen.fits);
                         // A new session, or a program that runs one command,
                         // knows only what the asset remembers.
                         fits.recall(before.iter().flat_map(Record::fitted));
-                        let facts = glb::metadata_with(&bare, &mut fits);
+                        let facts = progress.step("colliders", || glb::metadata_with(&bare, &mut fits));
                         ((facts, glb::marks(&bare), fits.reused()), millis(clock))
                     }),
                 );
@@ -251,7 +252,7 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
         || {
             let clock = Instant::now();
             let drawn = full || views || a.get("reference").is_some();
-            (if drawn { dress(&kitchen, &mut made, fine, level.texture) } else { Ok(()) }, millis(clock))
+            (if drawn { progress.step("textures", || dress(&kitchen, &mut made, fine, level.texture)) } else { Ok(()) }, millis(clock))
         },
     );
     let extra: usize = made.painted.iter().map(added).sum();
@@ -328,11 +329,11 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
     let ((sheet, picture_ms), (raw, import_ms)) = both(
         || {
             let clock = Instant::now();
-            ((!shots.is_empty()).then(|| pictures::draw(model, &shots, &report.findings, &passes)), millis(clock))
+            ((!shots.is_empty()).then(|| progress.step("pictures", || pictures::draw(model, &shots, &report.findings, &passes))), millis(clock))
         },
         || {
             let clock = Instant::now();
-            (full.then(|| cook(project, id, &made, &record, facts, &level, &stash)), millis(clock))
+            (full.then(|| progress.step("the engine's copy and its levels", || cook(project, id, &made, &record, facts, &level, &stash))), millis(clock))
         },
     );
 

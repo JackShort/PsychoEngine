@@ -71,6 +71,8 @@ mod pictures;
 #[cfg(feature = "author")]
 mod place;
 #[cfg(feature = "author")]
+mod progress;
+#[cfg(feature = "author")]
 mod raw;
 #[cfg(feature = "author")]
 mod record;
