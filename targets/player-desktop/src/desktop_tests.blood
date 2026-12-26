@@ -345,8 +345,9 @@ test "a picture of a project has every shape once and says what it lacks" {
 
 /// The file of a model of four upright squares, 1 m wide and beside each other: one that hangs on a
 /// node 2 m up, one that a joint holds there, one of glass and one that does not show. From 200
-/// pixels on it has twice the triangles.
-priv fn squares_model() -> Vec<u8> {
+/// pixels on it has twice the triangles. With `maps` the first is no longer green by its colour: it
+/// wears the first of them, and the third lies over it where the second, its relief, has a mask.
+priv fn squares_model(move maps: Vec<Vec<u8>>) -> Vec<u8> {
     let (base, fine) = (art.VisualStream.new(), art.VisualStream.new())
     let m = art.Model.none()
     m.source = "model"
@@ -368,6 +369,12 @@ priv fn squares_model() -> Vec<u8> {
         piece.material.blend = k == 2u32
         if k == 0u32 { piece.node = .Some(0u64); piece.boxes = [[piece.min, piece.max]] }
         if k == 1u32 { piece.skin = .Some(0u64) }
+        if k == 0u32 && !maps.is_empty() {
+            piece.material.color = [1.0f32; 4]
+            piece.material.texture = .Some(0u32)
+            piece.material.relief_map = .Some(1u32)
+            piece.material.layer_map = .Some(2u32)
+        }
         m.pieces.push(move piece)
     }
     m.detail = .Some(art.ModelDetail { page: 0u32, threshold: 200.0f32, ranges: move ranges })
@@ -375,7 +382,7 @@ priv fn squares_model() -> Vec<u8> {
     up.translation = [0.0f32, 2.0f32, 0.0f32]
     m.rig.nodes = [world.RigNode { name: "top", parent: .None, rest: up, matrix: .None }]
     m.rig.skins = [world.RigSkin { joints: [0u64], inverse: [pe_math.Mat4.identity()] }]
-    art.ModelFile { model: move m, stream: move base, detail: move fine, maps: [] }.write()
+    art.ModelFile { model: move m, stream: move base, detail: move fine, maps: move maps }.write()
 }
 
 /// The camera looks at those squares from `far` metres in front of them.
@@ -401,7 +408,7 @@ priv fn squares_picture(library: pe_render.Library, far: f32) -> (pe_render.Pict
 
 test "a model from a file stands in a picture at the level for its size" {
     let (library, textures) = (pe_render.Library.none(), pe_render.Textures.none())
-    let whole = library.add("squares", squares_model().view_of(), mut textures) catch { e => { assert "${e}" == ""; return } }
+    let whole = library.add("squares", squares_model([]).view_of(), mut textures) catch { e => { assert "${e}" == ""; return } }
     assert whole
     assert textures.all.is_empty()
     let (near, lacks) = squares_picture(library, 6.0f32)
@@ -422,12 +429,31 @@ test "a model from a file stands in a picture at the level for its size" {
     assert none.models.placed.is_empty() && missing.len() == 1u64 && missing[0u64].message == "this model could not be read"
 }
 
+test "a piece with a relief gets the program that reads it, unless it wears something else" {
+    let maps = covered_maps() catch { e => { assert "${e}" == ""; return } }
+    let (library, textures) = (pe_render.Library.none(), pe_render.Textures.none())
+    let _ = library.add("squares", squares_model(move maps).view_of(), mut textures) catch { e => { assert "${e}" == ""; return } }
+    assert textures.all.len() == 3u64 && textures.all[0u64].layer.relief == .Some(1u32) && textures.all[0u64].layer.layer == .Some(2u32)
+    let (picture, lacks) = squares_picture(library, 6.0f32)
+    assert lacks.is_empty()
+    assert picture.models.placed[0u64].look.program == .Deep && picture.models.placed[1u64].look.program == .Plain
+}
+
 /// The file of a surface: red above, blue below, without relief, dull and no metal.
-priv fn two_colors(slot: u32, flags: u32) -> Vec<u8> fails { art.ArtError } {
+priv fn two_colors(slot: u32, flags: u32) -> Vec<u8> fails { art.ArtError } { halves(slot, flags, [200u8, 20u8, 20u8], [20u8, 20u8, 200u8])? }
+
+/// Red and blue, a relief whose mask lets everything through, and green.
+priv fn covered_maps() -> Vec<Vec<u8>> fails { art.ArtError } {
+    let out = Vec.new<Vec<u8>>()
+    out.push(two_colors(0u32, 32u32)?)
+    for c in [[255u8, 255u8, 255u8], [20u8, 200u8, 20u8]] { out.push(halves(0u32, 32u32, c, c)?) }
+    out
+}
+
+priv fn halves(slot: u32, flags: u32, above: [u8; 3], below: [u8; 3]) -> Vec<u8> fails { art.ArtError } {
     let (rgb, response, extra) = (Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
     for i in 0u64..4096u64 {
-        let up = i < 2048u64
-        rgb.push(if up { 200u8 } else { 20u8 }); rgb.push(20u8); rgb.push(if up { 20u8 } else { 200u8 })
+        for c in if i < 2048u64 { above } else { below } { rgb.push(c) }
         response.push(128u8); response.push(128u8); response.push(200u8)
         extra.push(255u8); extra.push(0u8)
     }
@@ -471,10 +497,13 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
         }
         assert picture.textures.all.len() == 2u64 && picture.textures.all[0u64].mean.x > 0.25f32 && picture.textures.all[0u64].mean.y < 0.02f32
         let made = b.view_scene(picture, 1073741824u64)
-        // Squares from a file: green on a node, red on a joint, and one that nobody sees.
-        let library = pe_render.Library.none()
-        let _ = library.add("squares", squares_model().view_of(), mut picture.textures)?
+        // Squares from a file: one on a node that is green by the layer over it, red on a joint, and one
+        // that nobody sees.
+        let (library, own) = (pe_render.Library.none(), pe_render.Textures.none())
+        own.format = b.texture_format()
+        let _ = library.add("squares", squares_model(covered_maps()?).view_of(), mut own)?
         let (squares, _) = squares_picture(library, 6.0f32)
+        squares.textures = move own
         match b.view_scene(squares, 1073741824u64) {
             .Err(why) => assert why == "drawn"
             .Ok(seen) => {

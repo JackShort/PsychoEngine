@@ -125,7 +125,7 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     if v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
-                .Some(m) => c.model(p, m, v, here, tag, path)
+                .Some(m) => c.model(p, m, library.reliefs.view_of(), v, here, tag, path)
                 .None => c.lacks("${path}.asset", "this model could not be read")
             }
         } else {
@@ -170,7 +170,7 @@ fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir
             n
         }
     }
-    let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], p.surface_of(v))
+    let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], [], p.surface_of(v))
     c.models.placed.push(Placed {
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
@@ -189,7 +189,8 @@ priv struct Worn {
 }
 
 /// `own` is the finish of the piece itself and `slots` says where the textures are that it means.
-priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], surface: Option<world.SurfaceSlot>) -> Worn {
+/// `reliefs` are the slots of textures with a relief.
+priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reliefs: [u32], surface: Option<world.SurfaceSlot>) -> Worn {
     let imported = v.kind == "model"
     let worn = |n: Option<u32>| -> u32 { match n { .Some(i) => if i.to_u64() < slots.len() { slots[i.to_u64()] } else { NO_TEXTURE }, .None => NO_TEXTURE } }
     let tint = art.linear(art.to_rgb(v.color))
@@ -225,7 +226,9 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], surf
     if shading.family == .Foliage { look.shading = look.shading & 0x3ffffu32 }
     if own.wind is .Some(w) { if shading.family == .Foliage || shading.family == .Standard { look.shading = look.shading | w.pack() } }
     if shading.has_slab() { look.slab = .Some(shading.pack_slab()) }
-    look.program = SurfaceProgram.of_coated(shading.family.index().to_u32(), false, shading.coated())
+    let deep = false
+    for i in 0u64..reliefs.len() { if reliefs[i] == look.texture { deep = true } }
+    look.program = SurfaceProgram.of_coated(shading.family.index().to_u32(), deep, shading.coated())
     look.holes = look.cutoff != 0.0f32
     look.blend = own.blend
     look.transmission = shading.transmission()
@@ -236,7 +239,7 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], surf
 }
 
 /// A model from a file, at the level for its size in the picture.
-fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, reliefs: [u32], v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     let model = m.file.model
     let place = at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
@@ -254,15 +257,14 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.Vis
     let mesh = c.mesh_of(m, v.asset ?? "", level)
     let pieces = c.pieces_of(m, v.asset ?? "")
     let (joints, skinned) = (c.models.joints.len(), false)
-    let (plain, strands) = (false, false)
+    let strands = false
     let surface = p.surface_of(v)
     for i in 0u64..model.pieces.len() {
         let piece = model.pieces[i]
         if piece.tress is .Some(t) { if t == .Strands { strands = strands || wide >= model.strand_pixels; continue } }
         let own = piece.finish(level)
-        let worn = dress(v, at, own, m.slots.view_of(), surface)
+        let worn = dress(v, at, own, m.slots.view_of(), reliefs, surface)
         if worn.look.opacity <= 0.0f32 || worn.look.cutoff > 1.0f32 { continue }
-        if !(own.relief_map is .None) { plain = true }
         worn.look.holes = worn.look.holes || m.bulks[i].holes
         // How much light leaves let through and where a skin has its limbs is not known there yet.
         let bounces = at.bounces && !worn.look.holes && piece.skin is .None
@@ -277,7 +279,6 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.Vis
         c.models.placed.push(one)
     }
     if skinned { c.models.joints.append_copy(pose.joints) }
-    if plain { c.lacks("${path}.asset", "its relief maps are not drawn yet") }
     if strands { c.lacks("${path}.asset", "its strands of hair are not drawn yet") }
 }
 
