@@ -1,0 +1,107 @@
+/// A running game without a player around it: the clock and the messages are made by hand.
+namespace pe_project
+
+/// The message that starts the first game, after `from` has become `to` in one of its files.
+fn first_game_message(file: str, from: str, to: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let jb = world.JsonBuf.with_capacity(8192u64)
+    jb.push_raw("{\"id\":\"s\",\"op\":\"start\",\"files\":{")
+    let first = true
+    for name in ["game.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let text = std.sys.Fs.read_text("tests/fixtures/first-game/${name}") catch { _ => "" }
+        assert !text.is_empty()
+        if name == file {
+            assert text.contains(from)
+            text = text.replace(from, to)
+        }
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(name)
+        jb.push_str(text)
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// How the Rust version has the first game at a tick, as a player tells it.
+priv fn stands_at(tick: u32) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let text = std.sys.Fs.read_text("tests/fixtures/first-game.states/state-${tick}.json") catch { _ => "" }
+    assert !text.is_empty()
+    "{\"state\":\"running\",\"tick\":${tick},\"limit\":600,\"seed\":1,\"digest\":\"${pe_codec.digest_str(text)}\"}"
+}
+
+priv const LOOK: str = "{\"id\":\"l\",\"op\":\"look\"}"
+
+/// Ten milliseconds, which are six tenths of a tick.
+priv const TEN_MS: u64 = 10000000u64
+
+test "a game by the clock has the states of the Rust version" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert g.answer(first_game_message("", "", "")) == "{\"id\":\"s\",\"ok\":true,\"result\":${stands_at(0u32)}}"
+        let tick = 0u32
+        for turn in 1u64..501u64 {
+            tick += g.turn(TEN_MS)
+            // Nothing gets lost between two ticks
+            assert tick.to_u64() == turn * 6u64 / 10u64
+            let kept = tick == 1u32 || tick == 2u32 || tick == 60u32 || tick == 300u32
+            if kept { assert g.answer(LOOK) == "{\"id\":\"l\",\"ok\":true,\"result\":${stands_at(tick)}}" }
+        }
+        assert tick == 300u32
+    }
+}
+
+test "a game says when its next tick is due" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert !g.has_started() && g.next_tick_ns() == 1000000000u64
+        assert g.answer(first_game_message("", "", "")).contains("\"ok\":true") && g.has_started()
+        assert g.next_tick_ns() == 16666667u64
+        assert g.turn(16666666u64) == 0u32 && g.next_tick_ns() == 1u64
+        assert g.turn(1u64) == 1u32 && g.next_tick_ns() == 16666667u64
+    }
+}
+
+test "after a pause a game does not hurry, and it stops at its end" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert g.turn(TEN_MS) == 0u32
+        assert g.answer(first_game_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 20")).contains("\"tick\":0,\"limit\":20,")
+        // An hour counts as 0.24 seconds
+        assert g.turn(3600000000000u64) == 14u32
+        assert g.answer(LOOK).contains("{\"state\":\"running\",\"tick\":14,")
+        assert g.turn(3600000000000u64) == 6u32
+        assert g.turn(3600000000000u64) == 0u32
+        assert g.answer(LOOK).contains("{\"state\":\"ended\",\"tick\":20,")
+    }
+}
+
+test "a project that cannot be played gives every reason with its place" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        let half = first_game_message("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":")
+        let broken = half.replace("\\\"tickLimit\\\": 600", "\\\"tickLimit\\\": 0")
+        let answer = g.answer(broken)
+        assert answer.starts_with("{\"id\":\"s\",\"ok\":false,\"error\":{\"code\":\"project_not_playable\",")
+        assert answer.contains("{\"path\":\"game.tickLimit\",\"message\":")
+        assert answer.contains("{\"path\":\"scripts/game\",\"message\":\"this version can only play a script that gives its state back as it is\"}")
+        // No game came of it, and another try is free to start one
+        assert g.turn(TEN_MS) == 0u32 && g.answer(LOOK).contains("\"code\":\"not_started\"")
+        assert g.answer(first_game_message("", "", "")).contains("\"ok\":true")
+        assert g.answer(first_game_message("", "", "")).contains("\"code\":\"already_started\"")
+    }
+}
+
+test "a message that cannot be followed is answered" {
+    let g = LiveGame.new()
+    for (message, answer) in [
+        ("{", "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"bad_message\","),
+        ("[]", "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"unknown_message\","),
+        ("{\"id\":\"1\",\"op\":\"dance\"}", "{\"id\":\"1\",\"ok\":false,\"error\":{\"code\":\"unknown_message\","),
+        ("{\"id\":\"2\",\"op\":\"start\"}", "{\"id\":\"2\",\"ok\":false,\"error\":{\"code\":\"bad_message\","),
+        ("{\"id\":\"3\",\"op\":\"start\",\"files\":{\"../game.json\":\"{}\"}}", "{\"id\":\"3\",\"ok\":false,\"error\":{\"code\":\"bad_message\","),
+        ("{\"id\":\"4\",\"op\":\"start\",\"files\":{},\"seed\":-1}", "{\"id\":\"4\",\"ok\":false,\"error\":{\"code\":\"bad_message\","),
+        ("{\"id\":\"5\",\"op\":\"start\",\"files\":{}}", "{\"id\":\"5\",\"ok\":false,\"error\":{\"code\":\"project_not_playable\","),
+    ] {
+        assert g.answer(message).starts_with(answer)
+    }
+}

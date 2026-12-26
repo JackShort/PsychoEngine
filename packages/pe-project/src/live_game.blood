@@ -1,0 +1,194 @@
+/// A game that runs by the clock and is asked and told things from outside while it does. Messages go
+/// in and out as texts, and whoever carries them also says how much time has passed: nothing here
+/// waits, reads or draws. So every player can hold one, and a test needs no second process.
+///
+/// A message is one JSON object, and each gets one answer with the same `id`:
+///
+/// ```
+/// {"id":"1","op":"start","files":{"game.json":"...","scenes/main.scene.json":"..."},"seed":7}
+/// {"id":"1","ok":true,"result":{"state":"running","tick":0,"limit":600,"seed":7,"digest":"..."}}
+/// {"id":"2","op":"look"}
+/// ```
+///
+/// `files` are the texts of a revision, so a change can be played that no file holds yet. Without
+/// `seed` it is the project's own.
+namespace pe_project
+
+/// How many ticks a second has, as in `main`.
+priv const TICKS_A_SECOND: u64 = 60u64
+
+/// A second in nanoseconds.
+priv const SECOND_NS: u64 = 1000000000u64
+
+/// The most time that counts at once, as in `main`. After a pause a game goes on from where it was
+/// and does not hurry after the clock.
+priv const MOST_PASSED_NS: u64 = 240000000u64
+
+pub struct LiveGame {
+    /// None until a project was started
+    run: Option<world.Run<world.StillModule>>
+    /// Time that has not become a tick yet, in sixtieths of a nanosecond, so nothing is ever rounded
+    carry: u64
+    /// Why a tick failed. The game stands still from then on
+    fault: str
+}
+
+/// Why a message was not followed.
+priv struct Refusal {
+    code: str
+    message: str
+    issues: Vec<world.Issue>
+}
+
+priv fn refusal(code: str, message: str) -> Refusal {
+    Refusal { code: code.clone(), message: message.clone(), issues: Vec.new<world.Issue>() }
+}
+
+/// One without a project yet.
+pub fn LiveGame.new() -> LiveGame {
+    LiveGame { run: .None, carry: 0u64, fault: "" }
+}
+
+/// Lets the time that has passed go by in the game. Gives how many ticks that were.
+pub fn LiveGame.turn(mut g: LiveGame, passed_ns: u64) -> u32 {
+    let .Some(run) = g.run.take() else { return 0u32 }
+    let before = run.state.tick
+    if g.fault.is_empty() && run.state.result is .None {
+        g.carry += std.num.min<u64>(passed_ns, MOST_PASSED_NS) * TICKS_A_SECOND
+        let ticks = g.carry / SECOND_NS
+        g.carry -= ticks * SECOND_NS
+        if run.step_n(ticks.to_u32()) is .Err(why) { g.fault = why.clone() }
+    }
+    let gone = run.state.tick - before
+    g.run = .Some(move run)
+    gone
+}
+
+pub fn LiveGame.has_started(g: LiveGame) -> bool { g.run is .Some(_) }
+
+/// How long it is until the next tick, for whoever waits meanwhile. A second if none will come.
+pub fn LiveGame.next_tick_ns(g: LiveGame) -> u64 {
+    let .Some(run) = g.run else { return SECOND_NS }
+    if !g.fault.is_empty() || run.state.result is .Some(_) { return SECOND_NS }
+    (SECOND_NS - g.carry + TICKS_A_SECOND - 1u64) / TICKS_A_SECOND
+}
+
+/// Follows a message and gives the answer to it. Also what cannot be followed gets one.
+pub fn LiveGame.answer(mut g: LiveGame, message: str) -> str {
+    let m = std.json.Value.parse(message) catch {
+        _ => return refused_json("", refusal("bad_message", "a message needs to be a JSON object"))
+    }
+    let id = text_in(m, "id")
+    let op = text_in(m, "op")
+    let done: Result<str, Refusal> = if op == "start" {
+        g.start(m)
+    } else if op == "look" {
+        g.look()
+    } else {
+        .Err(refusal("unknown_message", "this player does not know '${op}'"))
+    }
+    match done {
+        .Ok(result) => {
+            let jb = world.JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"id\":")
+            jb.push_str(id)
+            jb.push_raw(",\"ok\":true,\"result\":")
+            jb.push_raw(result)
+            jb.push_byte(125u8)
+            jb.into_str()
+        }
+        .Err(no) => refused_json(id, no)
+    }
+}
+
+/// Starts the project of a message. One that cannot be played gives all its reasons with their places.
+priv fn LiveGame.start(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusal> {
+    if g.run is .Some(_) { return .Err(refusal("already_started", "this player has a game already")) }
+    let files = files_in(m)?
+    let seed = seed_in(m)?
+    match move start_game(game_project(files), seed) {
+        .Ok(run) => {
+            g.run = .Some(move run)
+            g.look()
+        }
+        .Err(stops) => .Err(Refusal {
+            code: "project_not_playable"
+            message: "This version cannot play the project"
+            issues: move stops
+        })
+    }
+}
+
+/// How the game stands. The digest is the one that `run.inspect` gives at the same tick.
+priv fn LiveGame.look(g: LiveGame) -> Result<str, Refusal> {
+    let .Some(run) = g.run else { return .Err(refusal("not_started", "this player has no game yet")) }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"state\":")
+    jb.push_str(if !g.fault.is_empty() { "failed" } else if run.state.result is .None { "running" } else { "ended" })
+    if !g.fault.is_empty() {
+        jb.push_raw(",\"why\":")
+        jb.push_str(g.fault)
+    }
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(run.state.tick)
+    jb.push_raw(",\"limit\":")
+    jb.push_u32(run.state.limit)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(run.state.seed)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// The project in a message.
+priv fn files_in(m: std.json.Value) -> Result<ProjectFiles, Refusal> {
+    let .Some(.Object { keys, values }) = m.get_view("files") else {
+        return .Err(refusal("bad_message", "files needs an object with a text for each path"))
+    }
+    let files = pe_codec.SortedMap.with_capacity<ProjectFile>(keys.len())
+    for i in 0u64..keys.len() {
+        let .Str { value } = values[i] else { return .Err(refusal("bad_message", "files needs a text for '${keys[i]}'")) }
+        if id_in(keys[i]) is .None { return .Err(refusal("bad_message", "'${keys[i]}' is no file of a project")) }
+        let _ = files.insert(keys[i].clone(), ProjectFile { text: value.clone(), read: .None })
+    }
+    .Ok(ProjectFiles { files: move files, removed: pe_codec.SortedMap.new<str>() })
+}
+
+priv fn seed_in(m: std.json.Value) -> Result<Option<u32>, Refusal> {
+    match m.get_view("seed") {
+        .None => .Ok(.None)
+        .Some(.Number { value }) => {
+            let n = std.num.parse_u64(value.text) catch { _ => 4294967296u64 }
+            if n > 4294967295u64 { return .Err(refusal("bad_message", "seed needs a whole number from 0 to 4294967295")) }
+            .Ok(.Some(n.to_u32()))
+        }
+        .Some(_) => .Err(refusal("bad_message", "seed needs a whole number from 0 to 4294967295"))
+    }
+}
+
+/// The text of a field, or an empty one.
+priv fn text_in(m: std.json.Value, key: str) -> str {
+    match m.get_view(key) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn refused_json(id: str, no: Refusal) -> str {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(id)
+    jb.push_raw(",\"ok\":false,\"error\":{\"code\":")
+    jb.push_str(no.code)
+    jb.push_raw(",\"message\":")
+    jb.push_str(no.message)
+    jb.push_raw(",\"issues\":[")
+    for i in 0u64..no.issues.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"path\":")
+        jb.push_str(no.issues[i].path)
+        jb.push_raw(",\"message\":")
+        jb.push_str(no.issues[i].message)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}}")
+    jb.into_str()
+}
