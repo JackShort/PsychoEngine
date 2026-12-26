@@ -62,6 +62,31 @@ curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content
 
 A start that failed is not kept, so the same request with the same `requestKey` tries again.
 
+### Changing a running game
+
+Open a game with `controls: true` and attach to it with `access: "control"`. `runtime.apply` then sends it another revision, without a build. The game takes all of it between two ticks, or nothing, and goes on.
+
+```sh
+pe runtime.preflight '{"session":"...","fromRevision":"...","revision":"..."}'
+pe runtime.apply '{"session":"...","attachment":"...","revision":"...","fromRevision":"...","requestKey":"raise-crate"}'
+```
+
+- `runtime.preflight` tells the same without a game: what would change, what speaks against it, and what only counts from the next start.
+- What the revision moved jumps to its new place and stands still there. Everything else goes on where the game has it.
+- `poseMode: "authored"` takes all places from the project. `"bakeSettled"` leaves everything where it came to rest, and `bakedOps` holds the operations for `scene.patch` that write that down.
+- `kept` names what differs and has no effect yet: the seed, the length of the game, the state it starts with, the camera of the scene, and whether an object that is there already is seen.
+- `rollback` holds the arguments of a `runtime.apply` that goes back to the old revision. Time does not go back with it.
+- With `fromRevision` or `expectedTick` the change only counts if the game is still there.
+- After `live_no_answer`, send the same request with the same `requestKey` again. It tells what the game said, and changes nothing twice.
+
+| Code | Why the game was left as it was |
+| --- | --- |
+| `incompatible_live_update` | The change cannot be taken over. The detail has the places, and `restartRequired` tells whether a new start would take it |
+| `live_revision_changed`, `live_tick_passed` | The game runs another revision, or is at another tick |
+| `live_game_over` | The game has come to its end |
+| `runtime_read_only` | The game was opened, or the attachment made, only to look |
+| `live_change_on_its_way` | The same request was sent before, and the game has not answered yet |
+
 ## A process that stays
 
 A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.

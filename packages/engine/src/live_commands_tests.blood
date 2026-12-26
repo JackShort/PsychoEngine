@@ -86,7 +86,7 @@ test "a game is opened once for a key, looked at and closed" {
 
         // What this version cannot do is said, never left out
         assert ask_service(mut svc, "runtime.query", sid, "${more},\"parts\":[\"camera\"]").contains("Leave out 'parts'")
-        assert ask_service(mut svc, "runtime.open", sid, ",\"controls\":true,\"requestKey\":\"c\"").contains("Leave out 'controls'")
+        assert ask_service(mut svc, "runtime.open", sid, ",\"visible\":true,\"requestKey\":\"c\"").contains("Leave out 'visible'")
         assert ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"access\":\"control\",\"requestKey\":\"d\"").starts_with("runtime_read_only\n")
 
         assert ask_service(mut svc, "runtime.detach", sid, "${more},\"requestKey\":\"e\"").contains("\"detached\":true")
@@ -198,5 +198,131 @@ test "in a batch nothing waits for a game" {
         svc.live.games.has_host = true
         assert ask_service(mut svc, "runtime.open", sid, ",\"requestKey\":\"a\"").starts_with("cannot_wait\n")
         assert (svc.live.games.asked is .None) && svc.live.games.games.is_empty()
+    }
+}
+
+/// Opens a game that may be changed, and gives its ID and an attachment that may change it.
+priv fn open_to_change(mut svc: EngineService, sid: str) -> (str, str) needs { std.test.Asserts } {
+    svc.live.games.has_host = true
+    svc.live.games.may_wait = true
+    svc.live.games.asked = .None
+    let more = ",\"controls\":true,\"requestKey\":\"open\""
+    assert ask_service(mut svc, "runtime.open", sid, more).starts_with("live_waits\n")
+    let .Some(number) = svc.live.games.asked else { return ("", "") }
+    let .Some(id) = svc.live.games.next_start() else { return ("", "") }
+    svc.live.games.hear(id, GAME_RUNS)
+    assert ask_with_answer(mut svc, "runtime.open", sid, more, number).contains("\"controls\":true")
+    let watch = ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"access\":\"control\",\"requestKey\":\"watch\"")
+    assert part_of(watch, "access") == "control"
+    (id, part_of(watch, "attachment"))
+}
+
+/// The next revision of the session's branch, in which the crate stands somewhere else.
+priv fn moved_crate(mut svc: EngineService, sid: str, base: str, y: str) -> str needs { std.test.Asserts } {
+    let edit = "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[0,${y},0]}]"
+    let to = part_of(ask_service(mut svc, "scene.patch", sid, ",\"base\":\"${base}\",\"ops\":${edit},\"requestKey\":\"to-${y}\""), "revision")
+    assert !to.is_empty() && to != base
+    to
+}
+
+/// What a player says that has taken a change.
+priv fn player_takes(from: str, to: str) -> str {
+    "{\"id\":\"ID\",\"ok\":true,\"result\":{\"fromRevision\":\"${from}\",\"revision\":\"${to}\",\"tick\":7,\"unchanged\":false,\"steps\":[],\"kept\":[],\"bakedOps\":[]}}"
+}
+
+test "a revision is sent to a running game, and the answer holds what undoes it" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let (id, watch) = open_to_change(mut svc, sid)
+        let from = svc.live.games.games[0u64].revision.clone()
+        let to = moved_crate(mut svc, sid, from, "9")
+        svc.live.games.games[0u64].outbox.clear()
+
+        let more = ",\"attachment\":\"${watch}\",\"revision\":\"${to}\",\"expectedTick\":7,\"requestKey\":\"change\""
+        let told = ask_when_told(mut svc, "runtime.apply", sid, more, id, player_takes(from, to))
+        assert svc.live.games.games[0u64].outbox.len() == 1u64
+        let message = svc.live.games.games[0u64].outbox[0u64]
+        assert message.contains("\"op\":\"change\",\"from\":\"${from}\",\"to\":\"${to}\",\"pose\":\"preserve\",\"tick\":7,\"files\":{")
+        assert parse_json_obj(message) is .Ok(_)
+        assert part_of(told, "instance") == id && part_of(told, "revision") == to
+        assert told.contains("\"rollback\":{\"attachment\":\"${watch}\",\"fromRevision\":\"${to}\",\"revision\":\"${from}\",\"poseMode\":\"preserve\"}")
+        assert part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"requestKey\":\"see\""), "revision") == to
+
+        // The same key again changes nothing twice
+        assert ask_service(mut svc, "runtime.apply", sid, more) == told
+        assert svc.live.games.games[0u64].outbox.len() == 1u64
+        assert ask_service(mut svc, "runtime.apply", sid, more.replace(":7,", ":8,")).starts_with("request_key_mismatch\n")
+    }
+}
+
+test "a change that comes through late still counts" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let (id, watch) = open_to_change(mut svc, sid)
+        let from = svc.live.games.games[0u64].revision.clone()
+        let to = moved_crate(mut svc, sid, from, "9")
+        svc.live.games.asked = .None
+        let more = ",\"attachment\":\"${watch}\",\"requestKey\":\"change\""
+        assert ask_service(mut svc, "runtime.apply", sid, more).starts_with("live_waits\n")
+        let .Some(number) = svc.live.games.asked else { assert false; return }
+        svc.live.games.expire(std.perf.now_ns() + LIVE_ANSWER_S * 1_000_000_000u64)
+        assert ask_with_answer(mut svc, "runtime.apply", sid, more, number).starts_with("live_no_answer\n")
+        assert ask_service(mut svc, "runtime.apply", sid, more).starts_with("live_change_on_its_way\n")
+
+        svc.live.games.hear(id, player_takes(from, to).replace("ID", "${number}"))
+        assert svc.live.games.games[0u64].revision == to
+        assert part_of(ask_service(mut svc, "runtime.apply", sid, more), "revision") == to
+    }
+}
+
+test "a refused change has the reasons, and the same request may try again" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let (id, watch) = open_to_change(mut svc, sid)
+        let from = svc.live.games.games[0u64].revision.clone()
+        let to = moved_crate(mut svc, sid, from, "9")
+        let more = ",\"attachment\":\"${watch}\",\"requestKey\":\"change\""
+        let no = "{\"id\":\"ID\",\"ok\":false,\"error\":{\"code\":\"incompatible_live_update\",\"message\":\"No\",\"needsRestart\":true,\"issues\":[{\"path\":\"game.id\",\"message\":\"another game needs a new start\"}]}}"
+        let told = ask_when_told(mut svc, "runtime.apply", sid, more, id, no)
+        assert told.starts_with("incompatible_live_update\nThe running game was left as it is. A new start takes the change:\ngame.id: another game needs a new start\n")
+        assert told.ends_with("{\"compatible\":false,\"restartRequired\":true,\"issues\":[{\"path\":\"game.id\",\"message\":\"another game needs a new start\"}]}")
+        assert svc.live.games.games[0u64].revision == from
+        assert part_of(ask_when_told(mut svc, "runtime.apply", sid, more, id, player_takes(from, to)), "revision") == to
+
+        // The end of a game leaves nothing on its way
+        svc.live.games.asked = .None
+        let last = more.replace("change", "last")
+        assert ask_service(mut svc, "runtime.apply", sid, last).starts_with("live_waits\n")
+        svc.live.games.end_game(id, EngineFault.new("live_ended", "It ended"))
+        assert ask_service(mut svc, "runtime.apply", sid, last).starts_with("live_ended\n")
+    }
+}
+
+test "only a game that was opened for it can be changed" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let shut = open_game_now(mut svc, sid, "a")
+        assert ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${shut}\",\"access\":\"control\",\"requestKey\":\"b\"").starts_with("runtime_read_only\n")
+        let (id, watch) = open_to_change(mut svc, sid)
+        let looks = part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"requestKey\":\"c\""), "attachment")
+        assert ask_service(mut svc, "runtime.apply", sid, ",\"attachment\":\"${looks}\",\"requestKey\":\"d\"").starts_with("runtime_read_only\n")
+        assert ask_service(mut svc, "runtime.apply", sid, ",\"attachment\":\"${watch}\",\"poseMode\":\"sideways\",\"requestKey\":\"e\"").contains("preserve, authored or bakeSettled")
+        assert ask_service(mut svc, "runtime.apply", sid, ",\"attachment\":\"${watch}\",\"params\":{},\"requestKey\":\"f\"").contains("Leave out 'params'")
+    }
+}
+
+test "runtime.preflight tells what a change would do, without a game" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let from = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        let same = ask_service(mut svc, "runtime.preflight", sid, ",\"fromRevision\":\"${from}\"")
+        assert same.contains("\"compatible\":true,\"restartRequired\":false,\"steps\":[],\"issues\":[],\"kept\":[]}")
+        let to = moved_crate(mut svc, sid, from, "9")
+        let told = ask_service(mut svc, "runtime.preflight", sid, ",\"fromRevision\":\"${from}\",\"revision\":\"${to}\"")
+        assert told.contains("\"compatible\":true,") && told.contains("\"changedEntities\":[\"crate\"]")
+        // Only building the world shows that a body is too far away
+        let far = moved_crate(mut svc, sid, to, "200000")
+        let no = ask_service(mut svc, "runtime.preflight", sid, ",\"fromRevision\":\"${to}\",\"revision\":\"${far}\"")
+        assert no.contains("\"compatible\":false,\"restartRequired\":false,") && no.contains("\"issues\":[{\"path\":\"game\",")
     }
 }

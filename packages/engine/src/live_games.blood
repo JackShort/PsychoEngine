@@ -19,6 +19,9 @@ pub const LIVE_ANSWER_S: u64 = 30u64
 /// How long a game runs that nobody asks for anything.
 pub const LIVE_IDLE_S: u64 = 1800u64
 
+/// How many changes are kept whose request keys still count.
+priv const KEPT_CHANGES: u64 = 64u64
+
 /// How many ended games are kept, so that whoever asks for one hears why it ended.
 priv const KEPT_ENDED_GAMES: u64 = 16u64
 
@@ -41,8 +44,11 @@ pub struct LiveGameRecord {
     pub id: str
     /// The session that opened it.
     pub session: str
+    /// What it plays, as its player last said.
     pub revision: str
     pub state: LiveState
+    /// Whether it may be changed while it runs.
+    pub controls: bool
     /// Why it ended.
     pub why: Option<EngineFault>
     /// Of its process, 0 before there is one.
@@ -75,8 +81,23 @@ pub struct LiveAttachment {
     pub game: str
     pub session: str
     pub open: bool
+    /// Whether it may change the game.
+    pub controls: bool
     key: str
     request: str
+}
+
+/// A change that was sent to a game. One that the game refused is forgotten, so that the same request
+/// may try again.
+struct LiveChange {
+    /// Of the question that it went out with.
+    number: u64
+    game: str
+    attachment: str
+    key: str
+    request: str
+    /// What the player said to it, also if nobody waited for that any more.
+    said: Option<str>
 }
 
 pub struct LiveGames {
@@ -88,6 +109,7 @@ pub struct LiveGames {
     pub given: Option<u64>
     pub games: Vec<LiveGameRecord>
     pub attachments: Vec<LiveAttachment>
+    changes: Vec<LiveChange>
     priv questions: Vec<LiveQuestion>
     priv next: u64
 }
@@ -100,6 +122,7 @@ pub fn LiveGames.new() -> LiveGames {
         given: .None
         games: Vec.new<LiveGameRecord>()
         attachments: Vec.new<LiveAttachment>()
+        changes: Vec.new<LiveChange>()
         questions: Vec.new<LiveQuestion>()
         next: 1u64
     }
@@ -134,7 +157,7 @@ priv fn live_id(kind: str, seed: str, number: u64) -> str {
 }
 
 /// Takes in a game that has to be started with this message. Returns its place.
-fn LiveGames.add_game(mut l: LiveGames, seed: str, session: str, revision: str, key: str, request: str, move message: str, now_ns: u64) -> u64 {
+fn LiveGames.add_game(mut l: LiveGames, seed: str, session: str, revision: str, controls: bool, key: str, request: str, move message: str, now_ns: u64) -> u64 {
     l.drop_old_games()
     let outbox = Vec.new<str>()
     outbox.push(move message)
@@ -144,6 +167,7 @@ fn LiveGames.add_game(mut l: LiveGames, seed: str, session: str, revision: str, 
         session: session.clone()
         revision: revision.clone()
         state: .Starting
+        controls
         why: .None
         pid: 0u32
         outbox: move outbox
@@ -166,6 +190,48 @@ priv fn LiveGames.drop_old_games(mut l: LiveGames) {
         while i < l.attachments.len() {
             if l.attachments[i].game == id { let _ = l.attachments.remove(i) catch { _ => return } } else { i += 1u64 }
         }
+        l.drop_changes(id, true)
+    }
+}
+
+/// Forgets the changes of a game that nobody has answered, or all of them.
+priv fn LiveGames.drop_changes(mut l: LiveGames, game: str, all: bool) {
+    let i = 0u64
+    while i < l.changes.len() {
+        if l.changes[i].game == game && (all || (l.changes[i].said is .None)) {
+            let _ = l.changes.remove(i) catch { _ => return }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Keeps a change that has just been sent with this question.
+fn LiveGames.add_change(mut l: LiveGames, number: u64, game: str, attachment: str, key: str, request: str) {
+    if l.changes.len() >= KEPT_CHANGES { let _ = l.changes.remove(0u64) catch { _ => return } }
+    l.changes.push(LiveChange {
+        number
+        game: game.clone()
+        attachment: attachment.clone()
+        key: key.clone()
+        request: request.clone()
+        said: .None
+    })
+}
+
+/// The answer to a change counts even if whoever sent it has gone: the game has changed.
+priv fn LiveGames.note_change(mut l: LiveGames, at: u64, to: str, said: Option<str>) {
+    for i in 0u64..l.changes.len() {
+        if l.changes[i].game != l.games[at].id || "${l.changes[i].number}" != to { continue }
+        let .Some(text) = said else {
+            let _ = l.changes.remove(i) catch { _ => return }
+            return
+        }
+        if parse_json_obj(text) is .Ok(v) {
+            if j_opt_str(v, "revision") is .Some(revision) { l.games[at].revision = revision.clone() }
+        }
+        l.changes[i].said = .Some(text.clone())
+        return
     }
 }
 
@@ -242,6 +308,7 @@ pub fn LiveGames.end_game(mut l: LiveGames, id: str, why: EngineFault) {
     l.games[at].state = .Ended
     l.games[at].why = .Some(why.clone_fault())
     l.games[at].outbox.clear()
+    l.drop_changes(id, false)
     for i in 0u64..l.questions.len() {
         if l.questions[i].game == id && (l.questions[i].said is .None) && (l.questions[i].fault is .None) {
             l.questions[i].fault = .Some(why.clone_fault())
@@ -269,6 +336,7 @@ pub fn LiveGames.hear(mut l: LiveGames, id: str, line: str) {
         }
         l.games[at].state = .Running
     }
+    l.note_change(at, to, said)
     for i in 0u64..l.questions.len() {
         let meant = l.questions[i].game == id && (if to == START_ID { l.questions[i].start } else { "${l.questions[i].number}" == to })
         // One whose time was up has got its answer already
@@ -296,7 +364,18 @@ priv fn fault_of_player(answer: std.json.Value) -> EngineFault {
         }
     }
     if code == "project_not_playable" && !stops.is_empty() { return not_playable(stops) }
+    if code == "incompatible_live_update" { return change_refused(stops, j_opt_bool(error, "needsRestart", false)) }
     EngineFault.new(code, match j_opt_str(error, "message") { .Some(m) => m, .None => "The player refused without a reason" })
+}
+
+/// As `main` says it, with the reasons.
+fn change_refused(stops: Vec<world.Issue>, needs_restart: bool) -> EngineFault {
+    let way = if needs_restart { "A new start takes the change:" } else { "This version cannot play the change:" }
+    EngineFault.with_detail(
+        "incompatible_live_update",
+        with_reasons("The running game was left as it is. ${way}", stops),
+        "{\"compatible\":false,\"restartRequired\":${if needs_restart { "true" } else { "false" }},\"issues\":${pe_project.issues_json(stops)}}",
+    )
 }
 
 /// Gives up on what has taken too long.
