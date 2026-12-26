@@ -1,0 +1,69 @@
+/// Named sounds in the run of a project: in its log and its state, after a refused tick, a way back and an edit.
+namespace world
+
+priv fn sounding_project() -> Project {
+    let game = r#"{"schema":1,"id":"t","name":"T","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{"audio":"#
+    let texts = ProjectTexts.new("${game}${sounding_audio()}}}")
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[{"id":"eye","name":"Camera","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}}]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let file = |settings: str| "{\"digest\":\"d\",\"format\":\"wav\",\"source\":\"assets/data/d.wav\",\"license\":\"MIT\",\"bytes\":5,\"settings\":${settings}}"
+    let _ = texts.assets.insert("line", file(LINE_SETTINGS))
+    let _ = texts.assets.insert("river", file(RIVER_SETTINGS))
+    let r = read_project(texts)
+    assert r.issues.is_empty()
+    r.project
+}
+
+test "a run counts its named sounds in the state and tells them in the log" {
+    let project = sounding_project()
+    let .Ok(run) = Run.start(project, "", StillModule.new(), 119u32) else { assert false; return }
+    assert !run.snapshot_json().contains("\"sounds\"")
+    for tick in 1u32..15u32 {
+        sounding_orders(tick, mut run.state.play.effects)
+        assert run.step() is .Ok(_)
+    }
+    let log = ""
+    for i in 0u64..run.events.len() {
+        let e = run.events[i]
+        if e.kind == "audio" && (e.tick == 1u32 || e.tick == 3u32 || e.tick == 7u32 || e.tick == 12u32) { log = "${log}${e.tick} ${e.detail}\n" }
+    }
+    std.test.assert_eq("log", log, wanted_log())
+    // They stand where they stand on `main`.
+    let state = run.snapshot_json()
+    assert state.contains(r#""play":{"sounds":{"serial":5,"voices":{"Z":{"instance":"Z","cue":"beep","generation":4,"revision":1,"tick":14,"sourceSample":12800,"#)
+    assert state.contains(r#""status":"ended","frozen":false,"gain":1.0}}},"state":{}"#)
+
+    // A tick that is refused changes nothing, and the next one still knows the sounds of the project.
+    let before = run.digest()
+    run.state.play.effects.order(r#"{"instance":"Z","action":"stop"}"#)
+    run.state.play.effects.order(r#"{"instance":"nobody","action":"stop"}"#)
+    let .Err(why) = run.step() else { assert false; return }
+    assert why == "unknown sound instance nobody"
+    run.state.play.effects = StepEffects.new()
+    assert run.digest() == before
+    run.state.play.effects.order(r#"{"instance":"new","cue":"hum"}"#)
+    assert run.step() is .Ok(_)
+    assert run.state.play.named_sounds.cursors().len() == 5u64
+
+    // An edit lets them go on. What starts afterwards is as long as the project says now.
+    let next = project.clone_project()
+    if next.game.play is .Some(play) {
+        let edited = play.clone_play()
+        edited.audio_json = r#"{"cues":{"hum":{"file":"line"}}}"#
+        next.game.play = .Some(move edited)
+    }
+    assert run.swap_scene(next, .Preserve) is .Ok(_)
+    run.state.play.effects.order(r#"{"instance":"later","cue":"hum"}"#)
+    assert run.step() is .Ok(_)
+    let frames = ""
+    let rows = run.state.play.named_sounds.cursors()
+    for i in 0u64..rows.len() { frames = "${frames}${rows[i].instance} ${rows[i].frames} ${rows[i].tick}, " }
+    std.test.assert_eq("lengths", frames, "Z 24000 16, ann 22050 16, b 22050 16, c 24000 16, later 22050 16, new 5000 16, ")
+
+    // Back at the start there are none, and one can start again.
+    assert run.seek(0u32) is .Ok(_)
+    assert run.state.play.named_sounds.is_empty()
+    run.state.play.effects.order(r#"{"instance":"new","cue":"hum"}"#)
+    assert run.step() is .Ok(_)
+    assert run.state.play.named_sounds.cursors().len() == 1u64
+}

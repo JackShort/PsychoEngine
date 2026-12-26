@@ -17,10 +17,12 @@ pub struct SoundCall {
     pub at: Option<[f32; 3]>
     /// How far away it can be heard, in metres.
     pub range: Option<f32>
+    /// The order as the script wrote it, in JSON. Then nothing else counts but this.
+    given: Option<str>
 }
 
 pub fn SoundCall.new(cue: str) -> SoundCall {
-    SoundCall { cue: cue.clone(), pitch: .None, gain: .None, at: .None, range: .None }
+    SoundCall { cue: cue.clone(), pitch: .None, gain: .None, at: .None, range: .None, given: .None }
 }
 
 /// The text of a sound in the log. (`main` keeps the order in which the script wrote the fields.)
@@ -81,11 +83,108 @@ pub fn StepEffects.new() -> StepEffects {
     StepEffects { sounds: Vec.new<SoundCall>(), signals: Vec.new<ScriptSignal>(), told: 0u64 }
 }
 
+/// A sound just as a script has written it: the name of a cue, or an object with `cue`. With `instance` it is
+/// an order for a named sound (`sound_transport.blood`).
+pub fn StepEffects.order(mut e: StepEffects, data: str) {
+    let call = SoundCall.new("")
+    call.given = .Some(data.clone())
+    e.sounds.push(move call)
+}
+
+priv fn clone_given(text: Option<str>) -> Option<str> { match text { .Some(t) => .Some(t.clone()), .None => .None } }
+
+/// Samples of a tick at 48000 in a second. The log counts the start of a sound within its tick in them.
+priv const TICK_SAMPLES: f64 = 800.0f64
+
+/// The members of an order in the order of the script
+priv struct GivenSound { rows: Vec<(str, std.json.Value)> }
+
+priv fn GivenSound.read(text: str) -> Result<GivenSound, str> {
+    let data = match json_parse(text) { .Ok(v) => move v, .Err(_) => return .Err("invalid sound cue") }
+    let rows = Vec.new<(str, std.json.Value)>()
+    let is_right = true
+    match move data {
+        .Str { value } => rows.push(("cue", std.json.Value.Str { value: move value }))
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() { rows.push((keys[i].clone(), std.mem.replace(mut values[i], std.json.Value.Null))) }
+        }
+        _ => { is_right = false }
+    }
+    if !is_right { return .Err("expected sound command") }
+    let g = GivenSound { rows: move rows }
+    if g.has("cursor") || g.text()?.len() > MAX_SOUND_TEXT { return .Err("invalid sound cue") }
+    .Ok(move g)
+}
+
+priv fn GivenSound.has(g: GivenSound, name: str) -> bool {
+    for i in 0u64..g.rows.len() { if g.rows[i].0 == name { return true } }
+    false
+}
+
+priv fn GivenSound.value(g: GivenSound) -> std.json.Value { json_object(g.rows) }
+
+priv fn GivenSound.text(g: GivenSound) -> Result<str, str> {
+    let bad = Vec.new<Issue>()
+    let jb = JsonBuf.with_capacity(128u64)
+    push_value(mut jb, g.value(), "sound", mut bad)
+    if !bad.is_empty() { return .Err("invalid sound cue") }
+    .Ok(jb.into_str())
+}
+
+/// Takes a number out. The last member goes to its place, and so the text is the one of `main`. What is no whole
+/// number is -1.
+priv fn GivenSound.take_count(mut g: GivenSound, name: str) -> Option<f64> {
+    let last = g.rows.len()
+    for i in 0u64..g.rows.len() {
+        if g.rows[i].0 != name { continue }
+        let n = g.rows[i].1.as_f64() ?? -1.0f64
+        last -= 1u64
+        g.rows.swap(i, last)
+        g.rows.truncate(last)
+        return .Some(if n == std.f64.floor(n) { n } else { -1.0f64 })
+    }
+    .None
+}
+
+/// How many samples after the start of its tick it begins
+priv fn GivenSound.take_start(mut g: GivenSound, tick: u32) -> Result<u64, str> {
+    let base = tick.to_f64() * TICK_SAMPLES
+    if g.take_count("sample") is .Some(n) {
+        if g.has("offsetSamples") { return .Err("choose sample or offsetSamples") }
+        if !(n >= base && n <= base + 1440000.0f64) { return .Err("sample must be within 30 seconds of this tick") }
+        if n >= base + TICK_SAMPLES { return .Err("this version cannot play a sound in a later tick yet") }
+        return .Ok((n - base).to_u64())
+    }
+    let n = g.take_count("offsetSamples") ?? 0.0f64
+    if !(n >= 0.0f64 && n < TICK_SAMPLES) { return .Err("offsetSamples must be an integer in 0..799") }
+    .Ok(n.to_u64())
+}
+
+/// Carries out an order as a script wrote it, and gives what the log says about it.
+priv fn carry_out_order(text: str, tick: u32, sources: SoundSources, mut named: SoundTransport) -> Result<str, str> {
+    let order = GivenSound.read(text)?
+    let start = order.take_start(tick)?
+    for name in ["event", "parameter", "stop", "move", "velocity", "spatial"] {
+        if order.has(name) { return .Err("this version cannot play a sound with ${name} yet") }
+    }
+    if order.has("instance") {
+        if start != 0u64 { return .Err("tracked cursor commands use whole ticks") }
+        return named.command(sources, tick, order.value())
+    }
+    let is_cue = false
+    for i in 0u64..order.rows.len() {
+        if order.rows[i].0 == "cue" && order.rows[i].1.as_str() is .Some(cue) { is_cue = valid_id(cue) }
+    }
+    if !is_cue { return .Err("invalid sound cue") }
+    if start != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(start))) }
+    order.text()
+}
+
 pub fn StepEffects.clone_effects(e: StepEffects) -> StepEffects {
     let out = StepEffects.new()
     for i in 0u64..e.sounds.len() {
         let s = e.sounds[i]
-        out.sounds.push(SoundCall { cue: s.cue.clone(), pitch: s.pitch, gain: s.gain, at: s.at, range: s.range })
+        out.sounds.push(SoundCall { cue: s.cue.clone(), pitch: s.pitch, gain: s.gain, at: s.at, range: s.range, given: clone_given(s.given) })
     }
     for i in 0u64..e.signals.len() {
         out.signals.push(ScriptSignal { kind: e.signals[i].kind.clone(), detail_json: e.signals[i].detail_json.clone() })
@@ -97,14 +196,22 @@ pub fn StepEffects.clone_effects(e: StepEffects) -> StepEffects {
 /// The next tick may have as many sounds as this one.
 pub fn StepEffects.end_tick(mut e: StepEffects) { e.told = 0u64 }
 
-/// Writes what has gathered into the log, the sounds first. An error stops the whole tick.
-pub fn StepEffects.tell(mut e: StepEffects, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+/// Writes what has gathered into the log, the sounds first, and carries out what it says about named sounds. An
+/// error stops the whole tick.
+pub fn StepEffects.tell(
+    mut e: StepEffects, tick: u32, sources: SoundSources, mut named: SoundTransport, mut events: Vec<SimEvent>,
+) -> Result<(), str> {
     for i in 0u64..e.sounds.len() {
-        if !e.sounds[i].is_valid() { return .Err("invalid sound cue") }
+        if e.sounds[i].given is .None && !e.sounds[i].is_valid() { return .Err("invalid sound cue") }
     }
     e.told += e.sounds.len()
     if e.told > MAX_SOUNDS_PER_TICK { return .Err("over 32 scheduled sounds in one tick") }
     for i in 0u64..e.sounds.len() {
+        if e.sounds[i].given is .Some(text) {
+            let news = carry_out_order(text, tick, sources, mut named)?
+            events.push(SimEvent.new(tick, "audio", news))
+            continue
+        }
         let packet = e.sounds[i].packet()
         if packet.len() > MAX_SOUND_TEXT { return .Err("invalid sound cue") }
         events.push(SimEvent.new(tick, "audio", packet))
