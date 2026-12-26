@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-110. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-111. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -87,6 +87,12 @@ Use the same interpolation fraction for effects and the camera, as the network p
   - *Check:* a pane with `family: "glass"` before a dark and before a pale wall, live and with `pathTrace`, both with the default `warmup`.
 - **Faint grain behind deeply tinted glass.** Tinted glass covers a share of the texels of a shadow map (`even_dots` in `crates/render/src/shaders/main.wgsl`). `sun_soft` in `light.wgsl` turns them into an even shade with 8 search taps and 12 comparisons, whose pattern turns from pixel to pixel and frame to frame. What a pixel misses, the filter over time would settle, but it keeps next to no history of glass (`out.motion` of `fn transparent` in `main.wgsl` marks it with .93). Clear panes cast no shadow and are not affected. A seat behind panes of colour (0.25, 0.3, 0.3) in a low sun stands out by 1.3% from pixel to pixel while the car is at rest, and by 0.4% while it drives. It takes an enlarged picture to see it. Since 25 December the panes show less light of their own, so the same grain is a larger share: 0.74% instead of 0.62% behind the panes with a lamp. More history for glass would settle it. *Check:* `the_sun_and_a_lamp_reach_the_seat_of_a_closed_car` in `crates/render/src/glass_tests.rs` measures the same with a lamp. *Small, optional.*
 - **Hills past 128 m.** The ground past the detailed sheet has a point every 8 m at first and every 64 m at the end, so a car on `form:"hills"` can sink or float by up to the relief there. This ground is made at export, so finer rings would have to be made while playing. [Mesh terrain](terrain.md) draws the ground that bodies stand on. *Medium, optional: use mesh terrain for large hills.*
+
+### ER-110 · Local CLI picks an incompatible Chromium ahead of the installed browser · Owner: Codex (Meridian)
+
+*Blocks browser play on this Mac.* On 3ebafbff and 18e64e398, `scripts/with-env` sets `CHROMIUM` from the Playwright cache even for `pe`. With Chrome for Testing 147.0.7727.15 cached and the engine's locked Chromium installed, run `pe browser status` with no browser variables set. It reports 147 as explicit. Open Washington in the F1 editor after ER-108. The first indirect dispatch in `cut casters` fails with `ImmediateAddressSpace feature is not enabled` and an invalid command buffer.
+
+A separate WebGPU test with one empty compute shader, workgroup size 1 and indirect counts [1,1,1] fails the same way on that build at both 256 and 2,016 layers. Direct dispatch passes. On Chrome 150.0.7871.130 both pass. Setting `CHROMIUM` to that browser allowed Washington to load and play. Have the CLI use its managed browser by default. Verify the locked browser in Washington and preserve explicit overrides.
 
 ## Streaming and materials
 
