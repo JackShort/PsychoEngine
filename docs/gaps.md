@@ -237,8 +237,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Editing in a live game
 
-- **A change that needs a whole build takes many seconds to show in a large scene.** *Large.* In a city of 12 offices, places and colours [show before their build is finished](live.md#a-change-shows-before-its-build-is-finished): a moved box after 4.0 s, against 13.1 s before, and 0.36 s in a small scene. Everything else still waits for its build: another shape, script, model or number of objects. Of the 4 s, about half goes into loading the whole scene into the page again, although only places differ. *In work (Claude, Windows, 26 December): the page keeps the scene that it has.*
-- **The object itself doesn't follow the mouse.** *Medium.* While a hand pulls or places something, only an outline moves. The renderer would need a pose or a model for a while that isn't in the project. *In work (Claude, Windows, 26 December).*
+- **A change that needs a whole build takes long to show in a large scene.** *Large.* Places and colours [show before their build is finished](live.md#a-change-shows-before-its-build-is-finished), in a city of 12 offices after 1.6 and 1.2 s and in a small scene after 0.2 s. Another shape, script, model or number of objects still waits for its build: 12.5 s in that city and 1.1 s in the small scene. So do a copied object, a deleted one and one that was placed from the list. The next step would be drafts for added and removed objects whose model the scene already has, which also takes a renderer that can add an actor for good.
+- **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
 
