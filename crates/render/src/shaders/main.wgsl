@@ -2034,7 +2034,7 @@ fn charlie_brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32)->f32{
 // (`finish_surface_lighting`) and deferred custom-material resolve
 // (`custom_resolve`). Keeping all material-table, tile-cache, instance, and
 // RTT reads outside `shade_lit_surface` guarantees `custom_resolve` binds
-// strictly 4 storage buffers (5 with `+rays`), 9 sampled textures, 3 samplers,
+// strictly 4 storage buffers (5 with `+rays`), 13 sampled textures, 3 samplers,
 // and 3 uniforms.
 struct LitInput{
    pos_xy:vec2f, pos_w:f32,
