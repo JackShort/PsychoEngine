@@ -2156,6 +2156,8 @@ pub fn wreck_solid_body(w: Wreck, def: WreckDef) -> Option<BodyDef> {
     bd.shape = .Mesh { vertices: move vertices, triangles: move kept_tris }
     bd.triangle_sections = move kept_secs
     bd.group = def.seed | 1u32
+    bd.linear_damping = 0.0f32
+    bd.angular_damping = 0.0f32
     bd.friction = t.matter.friction
     bd.restitution = t.matter.restitution * 0.5f32
     .Some(move bd)
@@ -2168,7 +2170,7 @@ pub fn wreck_lump_shape(def: WreckDef, g: LumpGroup) -> PhysShape {
         let shrinks = [0.05f32, 0.08f32]
         for si in 0u64..2u64 {
             let shrink = shrinks[si]
-            let parts = Vec.with_capacity<PhysShape>(g.parts.len())
+            let parts = Vec.with_capacity<world.Shape>(g.parts.len())
             let nv: u64 = 0u64
             let nt: u64 = 0u64
             let fits = true
@@ -2197,11 +2199,12 @@ pub fn wreck_lump_shape(def: WreckDef, g: LumpGroup) -> PhysShape {
                 }
                 let ts = Vec.with_capacity<[u16; 3]>(p.triangles.len())
                 for ti in 0u64..p.triangles.len() { ts.push(p.triangles[ti]) }
-                parts.push(PhysShape.Convex { vertices: move vs, triangles: move ts })
+                parts.push(world.Shape.Convex { vertices: move vs, triangles: move ts })
             }
-            if fits {
-                return PhysShape.Compound { parts: move parts }
-            }
+            if !fits { continue }
+            // Pieces that were cut unevenly can still overlap, and the physics refuses that.
+            let whole: world.Shape = .Compound { parts: move parts }
+            if whole.validate() is .Ok(_) { return PhysShape.of_scene(whole) }
         }
     }
     let pts = Vec.new<[f32; 3]>()
@@ -2762,6 +2765,7 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
     }
     let solid: u64 = 0u64
     let changed = Vec.new<str>()
+    let fresh = Vec.new<NewLump>()
     for i in 0u64..lkeys.len() {
         if w.live.get_view(lkeys[i]) is .Some(wk) {
             for gi in 0u64..wk.groups.len() {
@@ -2791,10 +2795,8 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
                 g.solid = false
                 if solid > 0u64 { solid -= 1u64 }
             }
-            if !g.solid && !there && solid < most {
-                let at = base.after(g.at)
-                let body_def = wreck_lump_body(def, g)
-                WreckBodies.put_lump(mut bodies, id, name, move body_def, at, g.speed, g.spin)?
+            let enters = !g.solid && !there && solid < most
+            if enters {
                 g.solid = true
                 solid += 1u64
             }
@@ -2804,7 +2806,12 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
             let is_out = std.f32.sqrt(dx * dx + dy * dy + dz * dz) >= def.table.pitch * 0.8f32
             if !g.free && g.age >= WRECK_CLEAR_TICKS && (!g.thrown || g.age >= WRECK_THROWN_TICKS || is_out) {
                 g.free = true
-                if g.solid { WreckBodies.free_lump(mut bodies, name)? }
+                if g.solid && !enters { WreckBodies.free_lump(mut bodies, name)? }
+            }
+            if enters {
+                fresh.push(NewLump {
+                    owner: id.clone(), id: move name, body: wreck_lump_body(def, g), at: base.after(g.at), speed: g.speed, spin: g.spin
+                })
             }
             wk.groups[gi] = move g
         }
@@ -2813,6 +2820,7 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
         wk.reshape = false
         let _ = w.live.insert(id, move wk)
     }
+    WreckBodies.put_lumps(mut bodies, move fresh)?
     for i in 0u64..changed.len() {
         let id = changed[i].clone()
         let .Some(def) = models.defs.get_view(id) else { continue }
