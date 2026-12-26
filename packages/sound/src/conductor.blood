@@ -1,0 +1,624 @@
+/// Decides what plays and when: the cues of the log at their ticks, beds and music, who has to give way
+/// when too much plays, and what steps back for speech (`crates/desktop/src/audio/mixer.rs` on `main`).
+/// It lives on the game's side. It hears from the mix how far that is, and writes orders for it. So its
+/// tests need no device, and a jump or a pause never touches what is being mixed.
+///
+/// Not in it yet: the sound graphs of a project, and the sounds that a game starts, stops and moves by
+/// name. A cue with a graph counts as dropped.
+namespace sound
+
+@derive(Copy, Eq, Show)
+pub enum SoundPhase {
+    Menu
+    Playing
+    Replay
+    Paused
+    /// The run is over and its result stands there.
+    Over
+}
+
+/// What the player has set
+@derive(Copy)
+pub struct SoundPrefs {
+    pub on: bool
+    pub volume: f64
+    /// The level of each bus, in the order of `Bus.index`
+    pub levels: [f64; 5]
+}
+
+pub fn SoundPrefs.new() -> SoundPrefs { SoundPrefs { on: true, volume: 0.76f64, levels: [1.0f64; 5] } }
+
+/// What the last picture says about the sound
+@derive(Copy)
+pub struct SoundScene {
+    pub ear: Option<Ear>
+    /// What a cutscene does with the buses and, last, with all of them
+    pub gains: [f64; 6]
+    pub tension: f64
+}
+
+pub fn SoundScene.new() -> SoundScene { SoundScene { ear: .None, gains: [1.0f64; 6], tension: 0.0f64 } }
+
+/// One event of the log
+pub struct SoundNews {
+    pub tick: i64
+    pub kind: str
+    pub detail: str
+}
+
+/// A recording that the mixer has, by its place there
+@derive(Copy)
+pub struct Recording {
+    pub clip: u64
+    pub rate: f64
+    pub frames: u64
+}
+
+priv fn Recording.seconds(r: Recording) -> f64 { r.frames.to_f64() / r.rate }
+
+/// A voice as the game's side knows it
+@derive(Copy)
+pub struct Playing {
+    pub id: u64
+    pub bus: Bus
+    pub level: f64
+    pub priority: f64
+    pub at: Option<[f64; 3]>
+    pub range: f64
+    pub looping: bool
+    /// One step of a piece of music
+    pub score: bool
+    ending: bool
+}
+
+priv fn Playing.new(bus: Bus, level: f64) -> Playing {
+    Playing { id: 0u64, bus, level, priority: 0.0f64, at: .None, range: 20.0f64, looping: false, score: false, ending: false }
+}
+
+/// A sound that was given to the mix
+pub struct Played {
+    pub cue: str
+    pub bus: Bus
+    /// When it is heard, in the seconds of the mix
+    pub time: f64
+    pub tick: i64
+    pub gain: f64
+    pub pitch: f64
+    pub priority: f64
+    pub recorded: bool
+}
+
+/// A caption as JSON, a text or one for each language, and how many milliseconds it stays. An empty one takes the last away.
+pub struct SoundCaption {
+    pub json: str
+    pub ms: f64
+}
+
+@derive(Copy)
+pub struct SoundCounts {
+    pub scheduled: u64
+    pub dropped: u64
+    pub events: u64
+    pub late: u64
+    pub duplicates: u64
+    /// Voices that gave way to a more important one
+    pub stolen: u64
+}
+
+/// A bed that gets louder with the tension
+@derive(Copy)
+priv struct Swell {
+    voice: u64
+    level: f64
+    rise: f64
+}
+
+/// How many of the last sounds are kept for those who look
+priv const KEPT: u64 = 48u64
+
+pub struct Conductor {
+    plan: SoundPlan
+    prefs: SoundPrefs
+    rate: f64
+    /// The frame that the mix had reached, and the one that it reaches next without waiting for the device
+    frame: u64
+    soon: u64
+    pub orders: Orders
+    pub voices: Vec<Playing>
+    next_id: u64
+    phase: SoundPhase
+    tick: u32
+    pub running: bool
+    /// False while the device rests.
+    live: bool
+    ear: Option<Ear>
+    gains: [f64; 6]
+    tension: f64
+    swells: Vec<Swell>
+    /// The piece of music that plays by the beat. Empty if there is none.
+    score: str
+    step: f64
+    beat: u64
+    next: f64
+    ticks: Ticks
+    /// The last events, so that none is heard twice. The oldest gives its place away.
+    seen: Vec<str>
+    oldest: u64
+    /// When each event of the plan last set off its sound
+    heard: Vec<Option<i64>>
+    /// The recordings of the plan that are there
+    recordings: Vec<Option<Recording>>
+    pub captions: Vec<SoundCaption>
+    /// The named sound that the last caption came with. Empty if there is none.
+    captioned: str
+    pub counts: SoundCounts
+    pub history: Vec<Played>
+}
+
+pub fn Conductor.new(move plan: SoundPlan, prefs: SoundPrefs, rate: f64) -> Conductor {
+    let heard = Vec.with_capacity<Option<i64>>(plan.events.len())
+    for _ in 0u64..plan.events.len() { heard.push(.None) }
+    let recordings = Vec.with_capacity<Option<Recording>>(plan.files.len())
+    for _ in 0u64..plan.files.len() { recordings.push(.None) }
+    let c = Conductor {
+        plan: move plan, prefs, rate, frame: 0u64, soon: 0u64, orders: Orders.new(), voices: Vec.new<Playing>(), next_id: 1u64
+        phase: .Menu, tick: 0u32, running: false, live: true, ear: .None, gains: [1.0f64; 6], tension: 0.0f64
+        swells: Vec.new<Swell>(), score: "", step: 0.0f64, beat: 0u64, next: 0.0f64, ticks: Ticks.new()
+        seen: Vec.new<str>(), oldest: 0u64, heard: move heard, recordings: move recordings
+        captions: Vec.new<SoundCaption>(), captioned: ""
+        counts: SoundCounts { scheduled: 0u64, dropped: 0u64, events: 0u64, late: 0u64, duplicates: 0u64, stolen: 0u64 }
+        history: Vec.new<Played>()
+    }
+    c.levels()
+    c
+}
+
+/// Hears from the mix: the frame that it has reached, the one that it reaches next without waiting for
+/// the device, and the voices that have ended. Comes before every other call of a turn.
+pub fn Conductor.look(mut c: Conductor, frame: u64, soon: u64, ended: [u64]) {
+    c.frame = frame
+    c.soon = soon
+    let kept = 0u64
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        let over = false
+        for k in 0u64..ended.len() { if ended[k] == v.id { over = true } }
+        if over { continue }
+        c.voices[kept] = v
+        kept += 1u64
+    }
+    c.voices.truncate(kept)
+}
+
+priv fn Conductor.now(c: Conductor) -> f64 { c.frame.to_f64() / c.rate }
+
+priv fn Conductor.usable(c: Conductor) -> bool { c.prefs.on && c.live }
+
+priv fn Conductor.in_play(c: Conductor) -> bool { c.phase == .Playing || c.phase == .Replay }
+
+/// What the player has set, and on top of that what a cutscene does with the mix
+priv fn Conductor.levels(mut c: Conductor) {
+    let at = c.frame
+    let all = if c.prefs.on { within(c.prefs.volume, 0.0f64, 1.0f64) * c.gains[5u64] } else { 0.0f64 }
+    c.orders.approach(.Master, all, at, 0.022f32)
+    let buses: [Bus; 5] = [.Music, .Ambient, .Effects, .Dialogue, .Ui]
+    for i in 0u64..5u64 {
+        let level = within(c.prefs.levels[i], 0.0f64, 1.0f64) * c.gains[i]
+        c.orders.approach(Knob.Level { bus: buses[i] }, level, at, 0.04f32)
+    }
+}
+
+/// Takes over the gains of the picture.
+priv fn Conductor.take_gains(mut c: Conductor, gains: [f64; 6]) {
+    let changed = false
+    for i in 0u64..6u64 {
+        let gain = within(gains[i], 0.0f64, 4.0f64)
+        if gain != c.gains[i] {
+            c.gains[i] = gain
+            changed = true
+        }
+    }
+    if changed { c.levels() }
+}
+
+pub fn Conductor.set_prefs(mut c: Conductor, prefs: SoundPrefs) {
+    c.prefs = prefs
+    c.levels()
+    if !prefs.on {
+        c.stop(false)
+    } else if c.in_play() && c.live && !c.running {
+        c.start_lasting()
+    }
+}
+
+/// A recording is there now. The music and the ambience begin again if they waited for it.
+pub fn Conductor.file_ready(mut c: Conductor, file: u64, recording: Recording) {
+    if file >= c.recordings.len() || recording.frames == 0u64 { return }
+    c.recordings[file] = .Some(recording)
+    let waited = c.plan.music.file == .Some(file)
+    for i in 0u64..c.plan.ambient.len() { if c.plan.ambient[i].file == .Some(file) { waited = true } }
+    if waited && c.running { c.start_lasting() }
+}
+
+priv fn Conductor.recording(c: Conductor, file: Option<u64>) -> Option<Recording> {
+    let .Some(i) = file else { return .None }
+    c.recordings[i]
+}
+
+/// The game shows another scene: a menu, a run, a pause.
+pub fn Conductor.scene(mut c: Conductor, phase: SoundPhase, tick: u32) {
+    c.phase = phase
+    c.tick = tick
+    if phase == .Menu || tick == 0u32 {
+        c.forget()
+        c.take_gains([1.0f64; 6])
+    }
+    c.stop(phase == .Over)
+    if c.in_play() && c.usable() { c.start_lasting() }
+}
+
+/// The window went away: silence, and the clock stands still.
+pub fn Conductor.suspend(mut c: Conductor) {
+    c.stop(false)
+    c.live = false
+}
+
+/// The player is back. Beds and music go on where the clock of the game is.
+pub fn Conductor.resume(mut c: Conductor) {
+    c.live = true
+    if !c.running && c.in_play() && c.prefs.on { c.start_lasting() }
+}
+
+/// What the game does from here is new, even where it has been before.
+priv fn Conductor.forget(mut c: Conductor) {
+    c.seen.clear()
+    c.oldest = 0u64
+    for i in 0u64..c.heard.len() { c.heard[i] = .None }
+}
+
+/// Ends what plays. With `keep_tail` only what would go on forever ends, and the rest rings out.
+priv fn Conductor.stop(mut c: Conductor, keep_tail: bool) {
+    // Its sounds end now, not after what is already mixed.
+    if c.running { c.orders.push(.Cut) }
+    c.running = false
+    c.ticks.reset()
+    if !keep_tail {
+        let at = c.frame
+        c.orders.cancel(.Duck, at)
+        c.orders.approach(.Duck, 1.0f64, at, 0.09f32)
+    }
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.bus != .Ui && (!keep_tail || v.looping || v.score) { c.release(i) }
+    }
+}
+
+/// Fades out the voice at a place of the list.
+priv fn Conductor.release(mut c: Conductor, i: u64) {
+    if c.voices[i].ending { return }
+    c.voices[i].ending = true
+    let id = c.voices[i].id
+    c.orders.push(Order.End { voice: id, at: 0u64 })
+}
+
+/// Moves a voice to where it is heard now.
+priv fn Conductor.locate(mut c: Conductor, v: Playing, smooth: f32) {
+    let p = heard_from(v.at, c.ear, v.range)
+    let at = c.frame
+    c.orders.approach(Knob.Gain { voice: v.id }, v.level * p.gain, at, smooth)
+    if v.at is .Some(_) {
+        c.orders.approach(Knob.Pan { voice: v.id }, p.pan, at, smooth)
+        c.orders.approach(Knob.Cutoff { voice: v.id }, std.f64.min(p.cutoff, c.rate * 0.48f64), at, smooth)
+    }
+}
+
+/// Opens a voice. When too many play, the least important one gives way if it is less important than
+/// this one. Its sources follow with `orders.add`.
+priv fn Conductor.open(mut c: Conductor, wanted: Playing) -> bool {
+    let limit = c.plan.voices
+    if c.voices.len() >= limit {
+        // Those that fade out may stay a little longer, but not without end.
+        if c.voices.len() >= limit + 8u64 {
+            c.counts.dropped += 1u64
+            return false
+        }
+        let full = 0u64
+        let weakest: Option<u64> = .None
+        for i in 0u64..c.voices.len() {
+            let v = c.voices[i]
+            if v.ending { continue }
+            full += 1u64
+            if v.priority >= wanted.priority { continue }
+            let weaker = match weakest { .Some(k) => v.priority < c.voices[k].priority, .None => true }
+            if weaker { weakest = .Some(i) }
+        }
+        if full >= limit {
+            let .Some(k) = weakest else {
+                c.counts.dropped += 1u64
+                return false
+            }
+            c.release(k)
+            c.counts.stolen += 1u64
+        }
+    }
+    let v = wanted
+    v.id = c.next_id
+    c.next_id += 1u64
+    if v.at is .Some(_) {
+        let p = heard_from(v.at, c.ear, v.range)
+        let voice = Voice.at_place(v.id, v.bus, p.pan.to_f32(), std.f64.min(p.cutoff, c.rate * 0.48f64).to_f32())
+        c.orders.begin(move voice)
+    } else {
+        let voice = Voice.new(v.id, v.bus)
+        c.orders.begin(move voice)
+    }
+    c.voices.push(v)
+    c.locate(v, if v.looping { 0.19f32 } else { 0.001f32 })
+    true
+}
+
+/// Gives the voice that was opened last a recording. One that lasts joins the clock of the game, any
+/// other starts at its beginning.
+priv fn Conductor.add_recording(mut c: Conductor, r: Recording, time: f64, pitch: f64, looping: bool) {
+    let s = Source.new(Origin.Recorded { clip: r.clip }, frame_at(time, c.rate))
+    if looping {
+        let passed = c.tick.to_f64() / 60.0f64 * pitch
+        s.position = std.f64.rem_euclid(passed, r.seconds()) * r.rate
+    }
+    s.pitch = pitch
+    s.looping = looping
+    s.follows = looping
+    c.orders.add(move s)
+}
+
+/// Lets music and ambience step back from `from` to `to`.
+priv fn Conductor.duck(mut c: Conductor, from: f64, to: f64) {
+    let at = frame_at(from, c.rate)
+    c.orders.cancel(.Duck, at)
+    c.orders.approach(.Duck, 0.34f64, at, 0.036f32)
+    c.orders.approach(.Duck, 1.0f64, frame_at(to, c.rate), 0.285f32)
+}
+
+/// Starts the ambience and the music, or starts them again.
+priv fn Conductor.start_lasting(mut c: Conductor) {
+    for i in 0u64..c.voices.len() { if c.voices[i].looping || c.voices[i].score { c.release(i) } }
+    let t = c.now() + 0.009f64
+    let seconds = c.tick.to_f64() / 60.0f64
+    c.running = true
+    c.swells.clear()
+    // Louder or quieter with the next picture, whatever the tension was
+    c.tension = -1.0f64
+    let count = c.plan.ambient.len()
+    for i in 0u64..(count + 1u64) {
+        let music = i == count
+        let file = if music { c.plan.music.file } else { c.plan.ambient[i].file }
+        let clip = c.recording(file)
+        let parts = if music { Vec.new<Bed>() } else { texture(c.plan.ambient[i].preset) }
+        if clip is .None && parts.is_empty() { continue }
+        let level = if music { c.plan.music.gain } else { c.plan.ambient[i].gain }
+        let pitch = if music { c.plan.music.pitch } else { c.plan.ambient[i].pitch }
+        let rise = if music { c.plan.music.rise } else { c.plan.ambient[i].rise }
+        let wanted = Playing.new(if music { .Music } else { .Ambient }, level)
+        wanted.priority = 5.0f64
+        wanted.looping = true
+        if !c.open(wanted) { continue }
+        if clip is .Some(r) {
+            c.add_recording(r, t, pitch, true)
+        } else {
+            for k in 0u64..parts.len() {
+                let s = Source.of_bed(parts[k], k, t, seconds, c.rate)
+                c.orders.add(move s)
+            }
+        }
+        c.swells.push(Swell { voice: c.next_id - 1u64, level, rise })
+    }
+    c.score = ""
+    if c.recording(c.plan.music.file) is .Some(_) { return }
+    let .Some(piece) = score(c.plan.music.preset) else { return }
+    c.score = c.plan.music.preset.clone()
+    c.step = 30.0f64 / within(c.plan.bpm ?? piece.bpm, 10.0f64, 600.0f64)
+    c.beat = std.f64.ceil(seconds / c.step).to_u64()
+    c.next = t + c.beat.to_f64() * c.step - seconds
+}
+
+/// The state of the game at `tick` and what happened since the last one. It reaches the mix as one, so
+/// that no sound meets the listener of an earlier state. With `jumped` the game went there by a load, a
+/// seek or a new run: what happened before is not heard again.
+pub fn Conductor.state(mut c: Conductor, tick: u32, scene: SoundScene, news: [SoundNews], jumped: bool) {
+    if jumped {
+        c.orders.push(.Cut)
+        c.forget()
+        c.ticks.reset()
+    }
+    c.follow(tick, scene)
+    if !jumped { c.happen(tick.to_i64(), news) }
+}
+
+/// Follows the listener and the tension, and plays the next steps of the music.
+priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene) {
+    c.tick = tick
+    c.ear = scene.ear
+    c.take_gains(scene.gains)
+    if !c.running || !c.live { return }
+    let t = c.now()
+    let tension = within(scene.tension, 0.0f64, 1.0f64)
+    if tension != c.tension {
+        let at = c.frame
+        for i in 0u64..c.swells.len() {
+            let s = c.swells[i]
+            c.orders.approach(Knob.Gain { voice: s.voice }, s.level * (1.0f64 + tension * s.rise), at, 0.31f32)
+        }
+        c.tension = tension
+    }
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.at is .Some(_) && !v.ending { c.locate(v, 0.038f32) }
+    }
+    if c.score.len() == 0u64 { return }
+    if c.next < t - 0.11f64 {
+        c.next = t + 0.011f64
+        c.counts.late += 1u64
+    }
+    while c.next < t + 0.16f64 {
+        let layers = score_step(c.score, c.beat, tension, c.plan.transpose)
+        if !layers.is_empty() {
+            let wanted = Playing.new(.Music, c.plan.music.gain)
+            wanted.score = true
+            if c.open(wanted) { c.add_layers(layers.view_of(), std.f64.max(t + 0.003f64, c.next), 1.0f64) }
+        }
+        c.beat += 1u64
+        c.next += c.step
+    }
+}
+
+/// Gives the voice that was opened last its tones.
+priv fn Conductor.add_layers(mut c: Conductor, layers: [Layer], time: f64, pitch: f64) {
+    for i in 0u64..layers.len() {
+        let s = Source.of_layer(layers[i], time, pitch, c.rate, c.counts.scheduled)
+        c.orders.add(move s)
+    }
+}
+
+/// Whether this event was here before. If not, it is remembered.
+priv fn Conductor.knows(mut c: Conductor, event: str) -> bool {
+    for i in 0u64..c.seen.len() { if c.seen[i] == event { return true } }
+    let most = if c.plan.voices * 16u64 > 768u64 { c.plan.voices * 16u64 } else { 768u64 }
+    if c.seen.len() < most {
+        c.seen.push(event.clone())
+    } else {
+        c.seen[c.oldest] = event.clone()
+        c.oldest = (c.oldest + 1u64) % most
+    }
+    false
+}
+
+/// Plays the cues of a batch of events at their own ticks.
+priv fn Conductor.happen(mut c: Conductor, tick: i64, news: [SoundNews]) {
+    let now = c.now()
+    if c.live {
+        let first: Option<i64> = .None
+        for i in 0u64..news.len() {
+            let sooner = match first { .Some(t) => news[i].tick < t, .None => true }
+            if sooner { first = .Some(news[i].tick) }
+        }
+        let soon = c.soon.to_f64() / c.rate
+        c.ticks.batch(tick, first, soon)
+    }
+    for i in 0u64..news.len() {
+        let kind = news[i].kind.clone()
+        let when = news[i].tick
+        let mapped = c.plan.event(kind)
+        if kind != "audio" && mapped is .None { continue }
+        c.counts.events += 1u64
+        if c.knows("${when}/${i}/${kind}/${news[i].detail}") {
+            c.counts.duplicates += 1u64
+            continue
+        }
+        let ask = SoundAsk.new("")
+        if kind == "audio" {
+            let .Some(read) = SoundAsk.read(news[i].detail) else {
+                c.counts.dropped += 1u64
+                continue
+            }
+            ask = move read
+        } else if mapped is .Some(k) {
+            ask = c.plan.events[k].ask.copied()
+        }
+        if mapped is .Some(k) && c.plan.events[k].pause is .Some(pause) {
+            if c.heard[k] is .Some(last) && when >= last && (when - last).to_f64() < pause { continue }
+            c.heard[k] = .Some(when)
+        }
+        if ask.shape.control { continue }
+        if !is_sound_name(ask.cue) {
+            c.counts.dropped += 1u64
+            continue
+        }
+        if ask.shape.named {
+            c.caption_of_named(ask)
+            continue
+        }
+        let behind = (when - tick).to_f64() / 60.0f64
+        if behind < -0.2f64 {
+            c.counts.late += 1u64
+            continue
+        }
+        c.play_at(ask, .Some(when), now + within(0.026f64 + behind, 0.003f64, 0.26f64))
+    }
+}
+
+/// A named sound has its caption for as long as it speaks.
+priv fn Conductor.caption_of_named(mut c: Conductor, ask: SoundAsk) {
+    if ask.action == "play" {
+        c.caption(ask.cue, ask.instance)
+    } else if ask.action == "stop" && ask.instance.len() > 0u64 && c.captioned == ask.instance {
+        c.captioned = ""
+        c.captions.push(SoundCaption { json: "\"\"", ms: 0.0f64 })
+    }
+}
+
+/// Shows the caption of a cue, if it has one. `instance` is the name of a sound that can be stopped.
+priv fn Conductor.caption(mut c: Conductor, cue: str, instance: str) {
+    let .Some(i) = c.plan.find(cue) else { return }
+    if c.plan.cues[i].caption.len() == 0u64 { return }
+    c.captions.push(SoundCaption { json: c.plan.cues[i].caption.clone(), ms: c.plan.cues[i].shape.caption_ms })
+    c.captioned = instance.clone()
+}
+
+/// Plays a cue by its name now, as an interface does.
+pub fn Conductor.play(mut c: Conductor, cue: str) { c.play_at(SoundAsk.new(cue), .None, 0.0f64) }
+
+/// `tick` is the one of the event, and `when` the time that it would have without a clock of the ticks.
+priv fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f64) {
+    c.caption(ask.cue, "")
+    if !c.usable() { return }
+    if c.plan.is_graph(ask.cue) {
+        c.counts.dropped += 1u64
+        return
+    }
+    let known = c.plan.find(ask.cue)
+    let file: Option<u64> = match known { .Some(i) => c.plan.cues[i].shape.file, .None => .None }
+    let clip = c.recording(file)
+    let layers = if clip is .Some(_) { Vec.new<Layer>() } else { c.plan.tones(ask.cue) }
+    let a = ask.shape
+    if (clip is .None && layers.is_empty()) || a.offset is .None {
+        c.counts.dropped += 1u64
+        return
+    }
+    let own_bus: Option<Bus> = match known { .Some(i) => c.plan.cues[i].shape.bus, .None => .None }
+    let bus: Bus = a.bus ?? (own_bus ?? Bus.Effects)
+    let own_gain = match known { .Some(i) => c.plan.cues[i].shape.gain, .None => 1.0f64 }
+    let own_pitch = match known { .Some(i) => c.plan.cues[i].shape.pitch, .None => 1.0f64 }
+    let own_range = match known { .Some(i) => c.plan.cues[i].shape.range, .None => 20.0f64 }
+    let own_priority: Option<f64> = match known { .Some(i) => c.plan.cues[i].shape.priority, .None => .None }
+    let ducks = match known { .Some(i) => c.plan.cues[i].shape.ducks, .None => false }
+    let usual = if bus == .Dialogue { 3.0f64 } else if bus == .Ui { 2.0f64 } else { 1.0f64 }
+    let gain = within(a.gain * own_gain, 0.0f64, 3.0f64)
+    let pitch = within(a.pitch * own_pitch, 0.22f64, 4.0f64)
+
+    let sooner = c.now() + 0.002f64
+    let wait = (a.offset ?? 0u64).to_f64() / 48000.0f64
+    let t = std.f64.max(sooner, when + wait)
+    if tick is .Some(n) {
+        let soon = c.soon.to_f64() / c.rate
+        if c.ticks.time(n, soon, true) is .Some(start) {
+            t = std.f64.round(std.f64.max(sooner, start + wait) * 48000.0f64) / 48000.0f64
+        }
+    }
+    let wanted = Playing.new(bus, gain)
+    wanted.at = a.at
+    wanted.range = within(a.range ?? own_range, 0.1f64, 1000000.0f64)
+    wanted.priority = within(a.priority ?? (own_priority ?? usual), 0.0f64, 5.0f64)
+    if !c.open(wanted) { return }
+    if clip is .Some(r) { c.add_recording(r, t, pitch, false) } else { c.add_layers(layers.view_of(), t, pitch) }
+    if bus == .Dialogue || ducks {
+        c.duck(t, t + (match clip { .Some(r) => r.seconds() / pitch, .None => 0.69f64 }))
+    }
+    c.counts.scheduled += 1u64
+    if c.history.len() >= KEPT {
+        for i in 1u64..c.history.len() { c.history.swap(i - 1u64, i) }
+        c.history.truncate(c.history.len() - 1u64)
+    }
+    c.history.push(Played {
+        cue: ask.cue.clone(), bus, time: t, tick: tick ?? c.tick.to_i64(), gain, pitch, priority: wanted.priority, recorded: clip is .Some(_)
+    })
+}

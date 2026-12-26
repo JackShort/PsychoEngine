@@ -1,0 +1,332 @@
+/// What a project says about its sounds (`play.audio`): its cues, the events that set them off, what
+/// plays all the time and how many sounds there are at once. And what one sound of the log asks for.
+/// Both are JSON, and what they leave out has the values of `main` (`crates/desktop/src/audio/mixer.rs`).
+namespace sound
+
+/// Voices at once, however many a project wants.
+pub const MAX_VOICES: u64 = 4096u64
+/// More layers of one cue are not heard.
+priv const MAX_LAYERS: u64 = 64u64
+
+priv fn sound_part(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(inner) => inner.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn sound_number(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(inner) => inner.as_f64(), .None => .None }
+}
+
+priv fn sound_text(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(inner) => inner.as_str(), .None => .None }
+}
+
+/// Whether something is there that means yes.
+priv fn sound_says(v: std.json.Value, key: str) -> bool {
+    match sound_part(v, key) {
+        .Null => false
+        .Bool { value } => value
+        .Str { value } => value.len() > 0u64
+        .Number { .. } => (sound_number(v, key) ?? 0.0f64) != 0.0f64
+        _ => true
+    }
+}
+
+priv fn sound_bus(v: std.json.Value) -> Option<Bus> {
+    let .Some(name) = sound_text(v, "bus") else { return .None }
+    Bus.named(name)
+}
+
+priv fn sound_place(v: std.json.Value) -> Option<[f64; 3]> {
+    let list = sound_part(v, "at")
+    if list is .List { items } {
+        if items.len() != 3u64 { return .None }
+        let out: [f64; 3] = [0.0f64; 3]
+        for i in 0u64..3u64 {
+            match items[i].as_f64() {
+                .Some(x) => { out[i] = x }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// The name of a cue or of a recording: up to 96 letters, digits, `_`, `.` and `-`, the first a letter or a digit.
+pub fn is_sound_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() > 96u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let plain = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !plain && (i == 0u64 || (c != 95u8 && c != 46u8 && c != 45u8)) { return false }
+    }
+    true
+}
+
+/// The numbers of a cue
+@derive(Copy)
+pub struct CueShape {
+    pub bus: Option<Bus>
+    pub gain: f64
+    pub pitch: f64
+    /// The metres at which it has half its strength
+    pub range: f64
+    pub priority: Option<f64>
+    /// Music and ambience step back for it, as they do for speech.
+    pub ducks: bool
+    /// Its recording, by its place in `SoundPlan.files`
+    pub file: Option<u64>
+    /// How long its caption stays, in milliseconds
+    pub caption_ms: f64
+    graph: bool
+}
+
+pub struct Cue {
+    pub name: str
+    pub shape: CueShape
+    preset: str
+    /// Its own layers, if it has any. An empty list is one, too.
+    own: bool
+    layers: Vec<Layer>
+    /// Its caption as JSON: a text, or one for each language. Empty if there is none.
+    pub caption: str
+}
+
+/// Something that plays all the time: a recording, or a bed or a piece of music by its name.
+pub struct Lasting {
+    pub file: Option<u64>
+    pub preset: str
+    pub gain: f64
+    pub pitch: f64
+    /// How much louder it gets with full tension
+    pub rise: f64
+}
+
+/// An event of the game that sets off a sound
+pub struct EventSound {
+    pub kind: str
+    pub ask: SoundAsk
+    /// Ticks that have to pass before it does so again
+    pub pause: Option<f64>
+}
+
+pub struct SoundPlan {
+    pub cues: Vec<Cue>
+    pub events: Vec<EventSound>
+    pub ambient: Vec<Lasting>
+    pub music: Lasting
+    pub bpm: Option<f64>
+    /// Semitones that a piece of music is moved by
+    pub transpose: f64
+    /// The names of the recordings
+    pub files: Vec<str>
+    /// How many voices there may be at once
+    pub voices: u64
+    graphs: Vec<str>
+}
+
+/// The numbers of what a script or an event asks for
+@derive(Copy)
+pub struct AskShape {
+    pub bus: Option<Bus>
+    pub gain: f64
+    pub pitch: f64
+    pub at: Option<[f64; 3]>
+    pub range: Option<f64>
+    pub priority: Option<f64>
+    /// How many samples of 48,000 a second it waits in its tick, or nothing if that is no part of a tick
+    pub offset: Option<u64>
+    /// It turns something of the sound graphs instead of playing a cue.
+    pub control: bool
+    /// It belongs to a sound that the game starts, stops and moves by name.
+    pub named: bool
+}
+
+/// One sound as it stands in the log of a tick (`packages/world/src/sounds.blood`)
+pub struct SoundAsk {
+    pub cue: str
+    pub shape: AskShape
+    /// What happens to a named sound, and its name
+    pub action: str
+    pub instance: str
+}
+
+pub fn SoundAsk.new(cue: str) -> SoundAsk {
+    SoundAsk {
+        cue: cue.clone()
+        shape: AskShape {
+            bus: .None, gain: 1.0f64, pitch: 1.0f64, at: .None, range: .None, priority: .None, offset: .Some(0u64), control: false, named: false
+        }
+        action: "", instance: ""
+    }
+}
+
+pub fn SoundAsk.copied(a: SoundAsk) -> SoundAsk {
+    SoundAsk { cue: a.cue.clone(), shape: a.shape, action: a.action.clone(), instance: a.instance.clone() }
+}
+
+/// Nothing if the text is no JSON.
+pub fn SoundAsk.read(text: str) -> Option<SoundAsk> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(ask_of(v))
+}
+
+priv fn ask_of(v: std.json.Value) -> SoundAsk {
+    let cursor = sound_part(v, "cursor")
+    let late = sound_part(v, "offsetSamples")
+    let wait: Option<u64> = if late is .Null { .Some(0u64) } else { late.as_u64() }
+    let offset: Option<u64> = if wait is .Some(n) && n < 800u64 { .Some(n) } else { .None }
+    SoundAsk {
+        cue: sound_text(v, "cue") ?? ""
+        shape: AskShape {
+            bus: sound_bus(v), gain: sound_number(v, "gain") ?? 1.0f64, pitch: sound_number(v, "pitch") ?? 1.0f64
+            at: sound_place(v), range: sound_number(v, "range"), priority: sound_number(v, "priority"), offset
+            control: sound_says(v, "parameter") || sound_says(v, "stop") || sound_says(v, "move")
+            named: sound_says(v, "cursor")
+        }
+        action: sound_text(v, "action") ?? ""
+        instance: sound_text(cursor, "instance") ?? ""
+    }
+}
+
+/// A single name stands for a cue, a bed or a piece of music.
+priv fn preset_of(v: std.json.Value) -> Option<str> {
+    if v is .Str { .. } { return v.as_str() }
+    sound_text(v, "preset")
+}
+
+priv fn layer_of(v: std.json.Value) -> Layer {
+    let hz = sound_number(v, "hz") ?? 440.0f64
+    Layer {
+        wave: Wave.named(sound_text(v, "wave") ?? "sine"), hz, end: sound_number(v, "end") ?? hz
+        duration: sound_number(v, "duration") ?? 0.2f64, gain: sound_number(v, "gain") ?? 0.13f64
+        start: sound_number(v, "start") ?? 0.0f64, attack: sound_number(v, "attack") ?? 0.005f64
+        pan: sound_number(v, "pan") ?? 0.0f64, q: sound_number(v, "q") ?? 1.0f64
+    }
+}
+
+/// The place of a recording in the list. A new one gets the next place.
+priv fn SoundPlan.file_of(mut p: SoundPlan, v: std.json.Value) -> Option<u64> {
+    let .Some(name) = sound_text(v, "file") else { return .None }
+    if !is_sound_name(name) { return .None }
+    for i in 0u64..p.files.len() { if p.files[i] == name { return .Some(i) } }
+    p.files.push(name.clone())
+    .Some(p.files.len() - 1u64)
+}
+
+priv fn SoundPlan.lasting_of(mut p: SoundPlan, v: std.json.Value) -> Lasting {
+    let preset = preset_of(v) ?? ""
+    let rise = if preset == "crowd" { 1.6f64 } else { 0.38f64 }
+    Lasting {
+        file: p.file_of(v), preset
+        gain: within(sound_number(v, "gain") ?? 1.0f64, 0.0f64, 2.0f64)
+        pitch: within(sound_number(v, "pitch") ?? 1.0f64, 0.4f64, 2.0f64)
+        rise: within(sound_number(v, "rise") ?? rise, -1.0f64, 3.0f64)
+    }
+}
+
+priv fn SoundPlan.cue_of(mut p: SoundPlan, name: str, v: std.json.Value) -> Cue {
+    let layers = Vec.new<Layer>()
+    let own = false
+    let list = sound_part(v, "layers")
+    if list is .List { items } {
+        own = true
+        for i in 0u64..items.len() {
+            if items[i].is_object() && layers.len() < MAX_LAYERS { layers.push(layer_of(items[i])) }
+        }
+    }
+    let said = sound_part(v, "caption")
+    let caption = match said {
+        .Object { .. } => std.json.encode<std.json.Value>(said)
+        .Str { value } => if value.len() > 0u64 { std.json.encode<std.json.Value>(said) } else { "" }
+        _ => ""
+    }
+    Cue {
+        name: name.clone()
+        shape: CueShape {
+            bus: sound_bus(v), gain: sound_number(v, "gain") ?? 1.0f64, pitch: sound_number(v, "pitch") ?? 1.0f64
+            range: sound_number(v, "range") ?? 20.0f64, priority: sound_number(v, "priority")
+            ducks: match sound_part(v, "duck") { .Bool { value } => value, _ => false }
+            file: p.file_of(v), caption_ms: sound_number(v, "captionMs") ?? 2000.0f64
+            graph: sound_text(v, "graph") is .Some(_)
+        }
+        preset: preset_of(v) ?? name.clone(), own, layers: move layers, caption
+    }
+}
+
+/// A project without sounds of its own. The named cues play there, too.
+pub fn SoundPlan.new() -> SoundPlan {
+    SoundPlan {
+        cues: Vec.new<Cue>(), events: Vec.new<EventSound>(), ambient: Vec.new<Lasting>()
+        music: Lasting { file: .None, preset: "", gain: 1.0f64, pitch: 1.0f64, rise: 0.38f64 }
+        bpm: .None, transpose: 0.0f64, files: Vec.new<str>(), voices: 44u64, graphs: Vec.new<str>()
+    }
+}
+
+/// Reads `play.audio`.
+pub fn SoundPlan.read(text: str) -> Result<SoundPlan, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("play.audio must be valid JSON") }
+    let p = SoundPlan.new()
+    // The recordings of the music and the ambience come first: they are missed most.
+    let music = sound_part(v, "music")
+    p.music = p.lasting_of(music)
+    p.bpm = sound_number(music, "bpm")
+    p.transpose = within(sound_number(music, "transpose") ?? 0.0f64, -24.0f64, 24.0f64)
+    let ambient = sound_part(v, "ambient")
+    if ambient is .List { items } {
+        for i in 0u64..items.len() {
+            let one = p.lasting_of(items[i])
+            p.ambient.push(move one)
+        }
+    } else {
+        let one = p.lasting_of(ambient)
+        p.ambient.push(move one)
+    }
+    let cues = sound_part(v, "cues")
+    if cues is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let one = p.cue_of(keys[i], values[i])
+            p.cues.push(move one)
+        }
+    }
+    let events = sound_part(v, "events")
+    if events is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            p.events.push(EventSound { kind: keys[i].clone(), ask: ask_of(values[i]), pause: sound_number(values[i], "minTicks") })
+        }
+    }
+    let graphs = sound_part(v, "graphs")
+    if graphs is .Object { keys, .. } { for i in 0u64..keys.len() { p.graphs.push(keys[i].clone()) } }
+    let limits = sound_part(v, "voiceLimits")
+    p.voices = within(sound_number(limits, "active") ?? 44.0f64, 1.0f64, MAX_VOICES.to_f64()).to_u64()
+    .Ok(move p)
+}
+
+pub fn SoundPlan.find(p: SoundPlan, name: str) -> Option<u64> {
+    for i in 0u64..p.cues.len() { if p.cues[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The place of what an event of this kind sets off
+pub fn SoundPlan.event(p: SoundPlan, kind: str) -> Option<u64> {
+    for i in 0u64..p.events.len() { if p.events[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+/// Whether a sound graph plays this cue. In a project without graphs none does.
+pub fn SoundPlan.is_graph(p: SoundPlan, name: str) -> bool {
+    if p.graphs.is_empty() { return false }
+    if p.find(name) is .Some(i) && p.cues[i].shape.graph { return true }
+    for i in 0u64..p.graphs.len() { if p.graphs[i] == name { return true } }
+    false
+}
+
+/// The tones of a cue. A name that the project does not know can be one of the named cues.
+pub fn SoundPlan.tones(p: SoundPlan, name: str) -> Vec<Layer> {
+    let .Some(i) = p.find(name) else { return preset(name) }
+    if !p.cues[i].own { return preset(p.cues[i].preset) }
+    let out = Vec.with_capacity<Layer>(p.cues[i].layers.len())
+    for k in 0u64..p.cues[i].layers.len() { out.push(p.cues[i].layers[k]) }
+    out
+}
