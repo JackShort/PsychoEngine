@@ -123,13 +123,20 @@ impl Writer {
         }
         Ok(())
     }
+    /// It has gone without a word, so it panicked.
+    fn why(&mut self) -> anyhow::Error {
+        self.failed = true;
+        let panic = self.thread.take().and_then(|thread| thread.join().err());
+        let text = panic.as_ref().and_then(|p| p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied()));
+        anyhow::anyhow!("the film writer stopped: {}", text.unwrap_or("no reason given"))
+    }
     /// Take in what it has told so far, without waiting. Returns the frames that are done.
     pub fn news(&mut self) -> Result<usize> {
         loop {
             match self.told.try_recv() {
                 Ok(told) => self.hear(told)?,
                 Err(mpsc::TryRecvError::Empty) => return Ok(self.done.frames),
-                Err(mpsc::TryRecvError::Disconnected) => bail!("the film writer stopped"),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(self.why()),
             }
         }
     }
@@ -139,7 +146,7 @@ impl Writer {
             match self.told.recv_timeout(Duration::from_millis(500)) {
                 Ok(told) => self.hear(told)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the film writer stopped"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.why()),
             }
             check(self.done.frames)?;
         }
@@ -256,6 +263,17 @@ mod tests {
         let work = progress::Frame::open(&dir, "plan", 2);
         assert!(work.staged_pass("depth") && !work.staged_pass("beauty"));
         records::check(&dir, "depth.bin", &work.row["files"]["depth.bin"]).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_panic_of_the_writer_reaches_the_error_of_the_film() {
+        let dir = folder("panic");
+        let make: Make = Box::new(|frame, _, _, _| panic!("row {frame} is missing"));
+        let mut writer = Writer::new(&dir, "plan", [24, 1], make).unwrap();
+        let error = draw(&mut writer, &dir, 5).unwrap_err();
+        assert!(writer.failed && error.to_string() == "the film writer stopped: row 5 is missing", "{error:#}");
+        drop(writer);
+        assert!(!dir.join(records::frame_path(5)).exists());
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
