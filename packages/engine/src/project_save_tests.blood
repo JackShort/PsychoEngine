@@ -1,0 +1,227 @@
+/// Saving a project into its files, with the database that remembers it.
+namespace engine
+
+const SAVED_DIR: str = "/tmp/pe-engine-test-project-save"
+const TOUR: str = "routes/tour.json"
+const START_SCENE: str = "scenes/main.scene.json"
+const TOUR_ONE: str = "{\"op\":\"route.set\",\"id\":\"tour\",\"route\":{\"laps\":1}}"
+const TOUR_TWO: str = "{\"op\":\"route.set\",\"id\":\"tour\",\"route\":{\"laps\":2}}"
+const NO_DOOR: str = "{\"op\":\"script.remove\",\"id\":\"door\"}"
+
+/// The project of `checkout_project` in a folder of its own.
+fn saved_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let from = checkout_project("saved-${name}")
+    let root = "${SAVED_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all(SAVED_DIR)).is_ok()
+    assert (try std.sys.Fs.rename(from, root)).is_ok()
+    root
+}
+
+/// A new revision on `main` after these operations, or without a change, and its ID.
+fn next_revision(mut db: SqliteProjectStore, ops: str) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
+    let head = db.store.branch_head("main")?
+    let p = db.store.read_revision(head)?
+    if !ops.is_empty() { patched(mut p, "[${ops}]")? }
+    let rev = db.commit_tree(sess, head, .None, p, "a change to save")?
+    .Ok(rev.id.clone())
+}
+
+fn set_lamp(note: str) -> str { "{\"op\":\"script.set\",\"id\":\"lamp\",\"source\":\"${script(note)}\"}" }
+
+fn text_on_disk(root: str, path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${root}/${path}") catch { _ => "(none)" }
+}
+
+fn laps_on_disk(root: str, laps: u64) -> bool needs { std.sys.Fs } { text_on_disk(root, TOUR).contains("\"laps\": ${laps}") }
+
+/// The program ends in the save of `revision`, after it has written `done`.
+fn cut_save(db: SqliteProjectStore, root: str, revision: str, done: [str]) -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let texts = db.revision_texts(revision)?
+    db.begin_checkout(revision, texts.digests())?
+    assert (try std.sys.Fs.make_dir_all("${root}/routes")).is_ok()
+    for i in 0u64..done.len() { write_text(root, done[i], file_text_of(texts, done[i])) }
+    db.close()
+    .Ok(())
+}
+
+/// Opens the project again and expects that it has nothing to say.
+fn opens_quietly(root: str, revision: str) -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let db = open_checkout(root)?
+    for i in 0u64..db.notices.len() { std.test.assert_eq("notice", db.notices[i].code, "") }
+    assert db.unfinished is .None && db.store.checkout_revision == revision
+    assert db.store.branch_head("main")? == revision
+    db.close()
+    .Ok(())
+}
+
+test "a saved change is no change from outside for the next start" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_quietly()) }
+}
+
+fn saves_quietly() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("quiet")
+    let db = open_checkout(root)?
+    let rev = next_revision(mut db, "${TOUR_ONE},${NO_DOOR}")?
+    let saved = save_revision_files(mut db, rev)?
+    std.test.assert_eq("written", listed(saved.written), "${TOUR};game.lock;")
+    std.test.assert_eq("removed", listed(saved.removed), "${DOOR};")
+    assert laps_on_disk(root, 1u64) && text_on_disk(root, DOOR) == "(none)"
+
+    // The same again writes nothing. A revision without another file is still noted
+    assert save_revision_files(mut db, rev)?.written.is_empty()
+    let later = next_revision(mut db, "")?
+    assert save_revision_files(mut db, later)?.written.is_empty()
+    db.close()
+    opens_quietly(root, later)
+}
+
+test "a file that changed outside stops a save, and nothing is announced" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(stops_before_writing()) }
+}
+
+fn stops_before_writing() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("outside")
+    let db = open_checkout(root)?
+    let rev = next_revision(mut db, TOUR_ONE)?
+    write_text(root, DOOR, script("theirs"))
+    refused(save_revision_files(mut db, rev), "disk_conflict", DOOR)
+    // And a file that is new
+    write_text(root, DOOR, script("old"))
+    write_text(root, LAMP, script("theirs"))
+    refused(save_revision_files(mut db, rev), "disk_conflict", LAMP)
+    assert text_on_disk(root, TOUR) == "(none)" && db.unfinished is .None
+    assert (try std.sys.Fs.remove("${root}/${LAMP}")).is_ok()
+    let _ = save_revision_files(mut db, rev)?
+    db.close()
+    opens_quietly(root, rev)
+}
+
+fn refused(outcome: Result<FilesSaved, EngineFault>, code: str, path: str) needs { std.test.Asserts } {
+    match outcome {
+        .Ok(_) => std.test.assert_eq("saved", "", code)
+        .Err(f) => {
+            std.test.assert_eq("code", f.code, code)
+            std.test.assert_eq("details", f.detail_json, "{\"paths\":[\"${path}\"]}")
+        }
+    }
+}
+
+/// Another program holds the scene for the first three seconds.
+priv layer HeldStartSceneFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe().ends_with("main.scene.json") && std.sys.Clock.now() < 3000000000u64 {
+            fail std.sys.io(std.sys.IoKind.Denied, to.display_safe())
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "a save stopped by a held file goes on with a newer revision" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
+        provide { HeldStartSceneFs } { ended_well(goes_on_with_a_newer_one()) }
+    }
+}
+
+fn goes_on_with_a_newer_one() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("held")
+    let db = open_checkout(root)?
+    let first = next_revision(mut db, "${TOUR_ONE},{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"Held\"}")?
+    refused(save_revision_files(mut db, first), "file_in_use", START_SCENE)
+    assert laps_on_disk(root, 1u64) && !text_on_disk(root, START_SCENE).contains("Held")
+    // The file that is written already changes once more, so the disk holds neither what the last
+    // whole save left nor what this one wants
+    let second = next_revision(mut db, TOUR_TWO)?
+    let _ = save_revision_files(mut db, second)?
+    assert laps_on_disk(root, 2u64) && text_on_disk(root, START_SCENE).contains("Held")
+    db.close()
+    opens_quietly(root, second)
+}
+
+test "a newer revision can be saved after a save that an earlier run left" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(saves_a_newer_one_after_a_crash()) }
+}
+
+fn saves_a_newer_one_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("newer")
+    let first = open_checkout(root)?
+    let lamp = set_lamp("lamp")
+    let rev = next_revision(mut first, "${TOUR_ONE},${lamp}")?
+    cut_save(first, root, rev, [TOUR])?
+
+    // Somebody goes on editing. One of the files changes again, the other one gets another text
+    let db = open_checkout(root)?
+    assert db.unfinished is .Some(_)
+    let newer_lamp = set_lamp("newer lamp")
+    let newer = next_revision(mut db, "${TOUR_TWO},${newer_lamp}")?
+    let _ = save_revision_files(mut db, newer)?
+    assert laps_on_disk(root, 2u64) && text_on_disk(root, LAMP) == script("newer lamp")
+    db.close()
+    opens_quietly(root, newer)
+}
+
+test "a save that an earlier run left goes on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(goes_on_after_a_crash()) }
+}
+
+fn goes_on_after_a_crash() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("crash")
+    let first = open_checkout(root)?
+    let lamp = set_lamp("lamp")
+    let rev = next_revision(mut first, "${TOUR_ONE},${lamp},${NO_DOOR}")?
+    cut_save(first, root, rev, [TOUR])?
+
+    let db = open_checkout(root)?
+    assert db.unfinished is .Some(_)
+    // Somebody adds a file of their own meanwhile. It stays, and the next start takes it
+    write_text(root, "scripts/theirs.venom", script("theirs"))
+    let saved = finish_unfinished_save(mut db)?
+    std.test.assert_eq("written", listed(saved.written), "${LAMP};game.lock;")
+    std.test.assert_eq("removed", listed(saved.removed), "${DOOR};")
+    assert db.unfinished is .None && db.notices.is_empty()
+    assert text_on_disk(root, "scripts/theirs.venom") == script("theirs")
+    assert finish_unfinished_save(mut db)?.written.is_empty()
+    db.close()
+    let last = open_checkout(root)?
+    assert last.notices.len() == 1u64 && last.notices[0u64].code == "files_imported"
+    last.close()
+    .Ok(())
+}
+
+test "a save that stopped before `game.lock` still writes it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(writes_the_lock_at_last()) }
+}
+
+fn writes_the_lock_at_last() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("lock")
+    let first = open_checkout(root)?
+    let rev = next_revision(mut first, set_lamp("lamp"))?
+    let old = text_on_disk(root, "game.lock")
+    cut_save(first, root, rev, [LAMP])?
+    let db = open_checkout(root)?
+    std.test.assert_eq("written", listed(save_revision_files(mut db, rev)?.written), "game.lock;")
+    assert text_on_disk(root, "game.lock") != old
+    db.close()
+    opens_quietly(root, rev)
+}
+
+test "the lock of another version stays until something changes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } { ended_well(leaves_the_lock_alone()) }
+}
+
+fn leaves_the_lock_alone() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("other-lock")
+    let other = "{\"schema\":1,\"engine\":\"another\"}\n"
+    write_text(root, "game.lock", other)
+    let db = open_checkout(root)?
+    let head = db.store.branch_head("main")?
+    assert save_revision_files(mut db, head)?.written.is_empty()
+    assert text_on_disk(root, "game.lock") == other
+    let rev = next_revision(mut db, TOUR_ONE)?
+    std.test.assert_eq("written", listed(save_revision_files(mut db, rev)?.written), "${TOUR};game.lock;")
+    assert text_on_disk(root, "game.lock").contains(ENGINE_VERSION)
+    db.close()
+    opens_quietly(root, rev)
+}
