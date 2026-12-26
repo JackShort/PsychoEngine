@@ -1,11 +1,10 @@
-/// The open project as a game: started for `run.start`, checked for `qa.check`, counted for
-/// `profile.triage`. It comes from its files. A stored revision does not hold all of a game yet, so
-/// one that is not in the files cannot be played, and that is an error.
+/// A revision of the project as a game: started for `run.start`, checked for `qa.check`, counted for
+/// `profile.triage`. It comes from the texts that the history keeps, so a change can be played before
+/// it is saved into the files, and an old revision as well.
 namespace engine
 
-/// What the files of the open project say, and the revision that they are.
+/// What the files of a revision say as a game.
 pub struct PlayedProject {
-    pub revision: str
     pub reading: world.Reading
 }
 
@@ -40,14 +39,6 @@ pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.
     }
 }
 
-/// Hands over the files of the open project. They have to be what the newest revision of `main` holds,
-/// so whoever opens the project calls this when no notice says that files differ, and again after a save into them.
-pub fn EngineService.play_files(mut svc: EngineService, move reading: world.Reading) -> Result<(), EngineFault> {
-    let revision = svc.store.branch_head("main")?
-    svc.played = .Some(PlayedProject { revision, reading: move reading })
-    .Ok(())
-}
-
 /// Whether a script does nothing but give its state back. `world.StillModule` does the same.
 /// Comments and the space around a line do not count.
 fn keeps_its_state(script: str) -> bool {
@@ -66,21 +57,15 @@ fn keeps_its_state(script: str) -> bool {
     false
 }
 
-/// The files of the open project, if they are what the revision holds.
-priv fn EngineService.played_at(svc: EngineService, revision: str) -> Result<(), EngineFault> {
-    let .Some(p) = svc.played else {
-        return .Err(EngineFault.new("no_project_files", "There is nothing to play: this service has no files that belong to the open project. Open its folder, and look for a notice about files that differ."))
-    }
-    if p.revision != revision {
-        return .Err(EngineFault.new("revision_not_playable", "Revision '${revision}' cannot be played. This version plays a project from its files, and those are revision '${p.revision}'."))
-    }
-    .Ok(())
+/// The game of a revision, with everything that this version cannot read of it.
+priv fn EngineService.played_at(svc: EngineService, revision: str) -> Result<PlayedProject, EngineFault> {
+    let p = svc.store.read_revision(revision)?
+    .Ok(PlayedProject { reading: pe_project.game_project(p.files) })
 }
 
 /// Starts the project of a revision for a command, or fails with every reason.
 fn EngineService.start_project(svc: EngineService, revision: str, seed: Option<u32>) -> Result<world.Run<world.StillModule>, EngineFault> {
-    svc.played_at(revision)?
-    let .Some(p) = svc.played else { return .Err(EngineFault.new("no_project_files", "There is nothing to play.")) }
+    let p = svc.played_at(revision)?
     match p.start(seed) {
         .Ok(run) => .Ok(move run)
         .Err(stops) => .Err(not_playable(stops))
@@ -116,44 +101,42 @@ pub const CHECKED_TICKS: u32 = 60u32
 /// with paths or sounds fails here. Other scripts and the code of the interface are not looked at,
 /// and a project with those gets a warning for each, so it never passes in full.
 fn EngineService.check_project(svc: EngineService, revision: str) -> Result<str, EngineFault> {
-    svc.played_at(revision)?
+    let p = svc.played_at(revision)?
     // By severity, kind, place and message, as `main` sorts them. Each only once.
     let faults = pe_codec.SortedMap.new<str>()
     let ticks = 0u32
     let digest = ""
-    if svc.played is .Some(p) {
-        match p.start(.None) {
-            .Ok(started) => {
-                let run = move started
-                if run.step_n(CHECKED_TICKS) is .Err(why) {
-                    add_fault(mut faults, "error", "script_fault", "tick ${run.state.tick + 1u32}", why, "Repair what this tick does. Every run stops here.")
-                }
-                ticks = run.state.tick
-                digest = run.digest()
+    match p.start(.None) {
+        .Ok(started) => {
+            let run = move started
+            if run.step_n(CHECKED_TICKS) is .Err(why) {
+                add_fault(mut faults, "error", "script_fault", "tick ${run.state.tick + 1u32}", why, "Repair what this tick does. Every run stops here.")
             }
-            .Err(stops) => {
-                for i in 0u64..stops.len() {
-                    add_fault(
-                        mut faults, "error", "schema_validation", stops[i].path, stops[i].message,
-                        "Repair the value. If this version cannot read it yet, the project cannot be played with it.",
-                    )
-                }
+            ticks = run.state.tick
+            digest = run.digest()
+        }
+        .Err(stops) => {
+            for i in 0u64..stops.len() {
+                add_fault(
+                    mut faults, "error", "schema_validation", stops[i].path, stops[i].message,
+                    "Repair the value. If this version cannot read it yet, the project cannot be played with it.",
+                )
             }
         }
-        let scripts = p.reading.project.scripts.keys_view()
-        for i in 0u64..scripts.len() {
-            if scripts[i] == p.reading.project.game.rules { continue }
-            add_fault(
-                mut faults, "warning", "script_unchecked", "scripts/${scripts[i]}", "this version did not check this script",
-                "A mistake in it shows only when the game uses it.",
-            )
-        }
-        if !p.reading.project.ui.is_empty() {
-            add_fault(
-                mut faults, "warning", "interface_unchecked", "ui", "this version did not check the interface",
-                "Look at its screens in the running game.",
-            )
-        }
+    }
+    let scripts = p.reading.project.scripts.keys_view()
+    for i in 0u64..scripts.len() {
+        if scripts[i] == p.reading.project.game.rules { continue }
+        add_fault(
+            mut faults, "warning", "script_unchecked", "scripts/${scripts[i]}", "this version did not check this script",
+            "A mistake in it shows only when the game uses it.",
+        )
+    }
+    if !p.reading.project.ui.is_empty() {
+        add_fault(
+            mut faults, "warning", "interface_unchecked", "ui", "this version did not check the interface",
+            "Look at its screens in the running game.",
+        )
     }
 
     let kinds = pe_codec.SortedMap.new<u64>()
