@@ -76,3 +76,40 @@ test "what the device refuses is not counted" {
     std.test.assert_eq("refused", refused, 2u32)
     std.test.assert_eq("counted", k.bytes, [0u64, 0u64, 512u64, 16u64])
 }
+
+test "a full pool has nothing left, and the others keep their room" {
+    let k = Keeper.within(64u32, 64u32, PoolLimits { own: [1024u64, 2048u64, 512u64, 4096u64], sum: std.u64.MAX, card: 8192u64 })
+    let first = k.buffer(.Textures, "first", 1000u64, gpu.BUF_UNIFORM)?
+    std.test.assert_eq("textures", k.left(.Textures), 24u64)
+    // A picture needs this one, so it is made although the pool is full.
+    let second = k.buffer(.Textures, "second", 100u64, gpu.BUF_UNIFORM)?
+    std.test.assert_eq("full", k.left(.Textures), 0u64)
+    std.test.assert_eq("shadows", k.left(.Shadows), 512u64)
+    std.test.assert_eq("rest", k.left(.Rest), 4096u64)
+    k.release_buffer(.Textures, second)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("free again", k.left(.Textures), 24u64)
+    // What the card cannot hold is refused, and not counted.
+    let said = ""
+    let _ = k.buffer(.Shadows, "large", 8000u64, gpu.BUF_UNIFORM) catch {
+        KeepError.Full { label, wanted, left } => { said = "${label} ${wanted} ${left}"; first }
+        _ => first
+    }
+    std.test.assert_eq("refused", said, "large 8000 7192")
+    std.test.assert_eq("bytes", k.bytes, [1000u64, 0u64, 0u64, 0u64])
+}
+
+test "a sum leaves less when any pool grows" {
+    let k = Keeper.within(64u32, 64u32, PoolLimits { own: [0u64, 2048u64, 2048u64, 3000u64], sum: 3000u64, card: std.u64.MAX })
+    let _ = k.buffer(.Textures, "base textures", 1000u64, gpu.BUF_UNIFORM)?
+    std.test.assert_eq("textures", k.left(.Textures), 0u64)
+    std.test.assert_eq("geometry", k.left(.Geometry), 2000u64)
+    std.test.assert_eq("rest", k.left(.Rest), 2000u64)
+}
+
+test "one limit for everything together" {
+    let k = Keeper.new(64u32, 64u32, 1024u64)
+    let _ = k.buffer(.Textures, "most of it", 1000u64, gpu.BUF_UNIFORM)?
+    let pools: [Pool; 4] = [.Textures, .Geometry, .Shadows, .Rest]
+    for pool in pools { std.test.assert_eq("left", k.left(pool), 24u64) }
+}
