@@ -1,0 +1,239 @@
+/// Callers that wait for a job, over real connections of this process with itself. The job is moved by
+/// hand, so that nothing here depends on how fast a process is.
+namespace pe
+
+/// A service without its loop, with one session and one job that runs.
+priv struct WaitingRoom {
+    svc: engine.EngineService
+    mcp: engine.McpServer
+    bundle: StockPluginBundle
+    reg: PluginRegistrationSummary
+    opts: DaemonOptions
+    poller: std.sys.Poller
+    slots: engine.ConnectionSlots
+    session: str
+    job: str
+}
+
+/// Both ends of a connection. `mine` is the end of the caller.
+priv struct Visitor {
+    c: DaemonClient
+    mine: i32
+}
+
+priv fn waiting_room() -> Option<WaitingRoom> needs { std.sys.Poll } {
+    let svc = engine.EngineService.local("/projects/waits", engine.Project.blank("waits", "Waits"))
+    let filter = PluginFilter.all_compiled()
+    let reg = match register_stock_plugins(mut svc.plugins, filter) { .Ok(r) => move r, .Err(_) => return .None }
+    svc.jobs.has_worker = true
+    let session = match svc.call("session.open", "{}") { .Ok(t) => text_in(t, "session"), .Err(_) => return .None }
+    let job = match svc.call("build.create", "{\"session\":\"${session}\",\"requestKey\":\"one\"}") { .Ok(t) => text_in(t, "id"), .Err(_) => return .None }
+    if svc.jobs.begin_job(job) is .Err(_) { return .None }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    .Some(WaitingRoom {
+        svc: move svc
+        mcp: engine.McpServer.new([], .None)
+        bundle: StockPluginBundle.new(filter)
+        reg: move reg
+        opts: options_for("", .None)
+        poller: move poller
+        slots: engine.ConnectionSlots.new(8u64)
+        session
+        job
+    })
+}
+
+priv fn visitor(mut r: WaitingRoom, kind: DaemonClientKind, token: u64) -> Option<Visitor> needs { std.sys.Net, std.sys.Poll } {
+    let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32, v6_only: .None }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), lopts) catch { _ => return .None }
+    let port = std.sys.Net.local_port(door) catch { _ => 0u16 }
+    let dialled = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)
+    let mine: i32 = match move dialled { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1i32 }
+    if mine < 0i32 {
+        std.sys.Net.close_quiet(move door)
+        return .None
+    }
+    let came = try std.sys.Net.accept(door)
+    let theirs: i32 = match move came { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1i32 }
+    std.sys.Net.close_quiet(move door)
+    if theirs < 0i32 { return .None }
+    let my_fd = std.os.from_raw(mine)
+    let _ = try std.sys.Net.set_nonblocking(my_fd, true)
+    let _ = std.os.into_raw(move my_fd)
+    let _ = r.slots.try_acquire()
+    let _ = try std.sys.Poll.register(mut r.poller, theirs, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    .Some(Visitor {
+        c: DaemonClient {
+            token
+            fd_raw: theirs
+            kind
+            rx: std.bytes.Bytes.with_capacity(256u64)
+            tx: std.bytes.Bytes.with_capacity(256u64)
+            tx_off: 0u64
+            close_after_tx: kind is .Http
+            closed: false
+        }
+        mine
+    })
+}
+
+/// What the service does when something has come, or with `has_waited` when a wait is over. Returns
+/// how many requests it has answered.
+priv fn attend(mut r: WaitingRoom, mut v: Visitor, has_waited: bool) -> u64
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+    if has_waited { v.c.waiting = .None }
+    let (count, _) = answer_client(
+        mut r.poller, mut v.c, mut r.slots, has_waited, r.opts, .Some(4178u16), WEB_TEST_TOKEN,
+        mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
+    )
+    count
+}
+
+/// The next answer that comes to the caller, or nothing after five seconds.
+priv fn heard(v: Visitor) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.with_capacity(4096u64)
+    let began = std.perf.now_ns()
+    while got.len() == 0u64 && std.perf.now_ns() - began < 5_000_000_000u64 {
+        if raw_fd_recv(v.mine, mut got, 65536u64) is .Err(_) { std.sys.Clock.sleep(std.time.millis(1i64)) }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// A request about the job. `time` is `timeoutMs` as it stands in the JSON, or nothing.
+priv fn request(r: WaitingRoom, id: str, op: str, time: str) -> str {
+    let more = if time.len() > 0u64 { ",\"timeoutMs\":${time}" } else { "" }
+    engine.encode_daemon_request_envelope(id, r.svc.actor, op, "{\"session\":\"${r.session}\",\"job\":\"${r.job}\"${more}}")
+}
+
+priv fn says_line(mut v: Visitor, line: str) {
+    v.c.rx.push_str(line)
+    v.c.rx.push_byte(10u8)
+}
+
+test "who waits for a job gets its end, and nobody else is held up" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
+        let .Some(b) = visitor(mut r, .Unix, 2u64) else { assert false; return }
+        let .Some(c) = visitor(mut r, .Unix, 3u64) else { assert false; return }
+
+        // The second line of the same caller waits behind the first.
+        says_line(mut a, request(r, "a1", "job.wait", ""))
+        says_line(mut a, request(r, "a2", "job.status", ""))
+        // As `pe --socket FILE job.wait '{...}'` sends it.
+        let typed = "{\"session\":\"${r.session}\",\"job\":\"${r.job}\",\"timeoutMs\":60000}"
+        let argv = engine.JsonOut.with_capacity(256u64)
+        argv.push_raw("{\"argv\":")
+        argv.push_str_list(["job.wait", typed])
+        argv.push_byte(125u8)
+        says_line(mut b, engine.encode_daemon_request_envelope("b1", r.svc.actor, engine.DAEMON_CLI_OP, argv.into_str()))
+        says_line(mut c, request(r, "c1", "job.status", ""))
+        assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
+        assert attend(mut r, mut c, false) == 1u64
+        assert heard(c).contains("\"state\":\"running\"")
+        let now = std.perf.now_ns()
+        assert !a.c.has_waited_enough(r.svc.jobs, now) && !b.c.has_waited_enough(r.svc.jobs, now)
+        // Something more comes from one that waits. It is still not its turn.
+        assert attend(mut r, mut a, false) == 0u64
+
+        assert r.svc.jobs.complete_job(r.job, "{\"build\":\"b1\"}") is .Ok(_)
+        assert a.c.has_waited_enough(r.svc.jobs, now) && b.c.has_waited_enough(r.svc.jobs, now)
+        assert attend(mut r, mut a, true) == 2u64 && attend(mut r, mut b, true) == 1u64
+        let both = heard(a)
+        let told = both.trim().split("\n")
+        assert told.len() == 2u64
+        assert told[0u64].contains("\"id\":\"a1\"") && told[0u64].contains("\"build\":\"b1\"")
+        assert told[1u64].contains("\"id\":\"a2\"") && told[1u64].contains("\"state\":\"succeeded\"")
+        assert heard(b).contains("\"build\":\"b1\"")
+
+        // Now nobody has to wait any more.
+        says_line(mut c, request(r, "c2", "job.wait", ""))
+        assert attend(mut r, mut c, false) == 1u64
+        leave(mut r, mut a)
+        leave(mut r, mut b)
+        leave(mut r, mut c)
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+priv fn leave(mut r: WaitingRoom, mut v: Visitor) needs { std.sys.Net, std.sys.Poll } {
+    close_and_deregister_client(mut r.poller, mut v.c, mut r.slots)
+    raw_fd_close_quiet(v.mine)
+    v.mine = -1i32
+}
+
+test "a wait ends with its time or its caller" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
+        let .Some(b) = visitor(mut r, .Unix, 2u64) else { assert false; return }
+        let before = std.perf.now_ns()
+        says_line(mut a, request(r, "a1", "job.wait", "100"))
+        says_line(mut b, request(r, "b1", "job.wait", "99999999"))
+        assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
+        assert !a.c.has_waited_enough(r.svc.jobs, before + 99_000_000u64)
+        assert a.c.has_waited_enough(r.svc.jobs, std.perf.now_ns() + 100_000_000u64)
+        assert attend(mut r, mut a, true) == 1u64
+        assert heard(a).contains("\"state\":\"running\"")
+        // An hour is the most.
+        assert !b.c.has_waited_enough(r.svc.jobs, before + 3_599_000_000_000u64)
+        assert b.c.has_waited_enough(r.svc.jobs, std.perf.now_ns() + 3_600_000_000_000u64)
+
+        // One that hangs up is answered at once and is gone, so its connection wakes nobody again.
+        b.c.gone = true
+        assert b.c.has_waited_enough(r.svc.jobs, before)
+        assert attend(mut r, mut b, true) == 1u64 && b.c.closed
+        assert r.slots.active == 1u64
+        leave(mut r, mut a)
+        leave(mut r, mut b)
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+test "the service sleeps no longer than the shortest wait" {
+    let one = DaemonClient {
+        token: 1u64
+        fd_raw: -1i32
+        kind: .Unix
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+        tx_off: 0u64
+        close_after_tx: false
+        closed: false
+    }
+    let all = Vec.new<DaemonClient>()
+    all.push(move one)
+    assert sleep_before_next_wait_ends(all.view_of(), IDLE_WAIT_NS) == IDLE_WAIT_NS
+    all[0u64].waiting = .Some(JobWait { job_id: "job_a", until_ns: std.perf.now_ns() + 50_000_000u64 })
+    let nap = sleep_before_next_wait_ends(all.view_of(), IDLE_WAIT_NS)
+    assert nap <= 50_000_000u64 && nap > 0u64
+    all[0u64].waiting = .Some(JobWait { job_id: "job_a", until_ns: 0u64 })
+    assert sleep_before_next_wait_ends(all.view_of(), IDLE_WAIT_NS) == 0u64
+}
+
+test "a wait over HTTP needs the token, and a wrong one is answered at once" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let body = request(r, "h1", "job.wait", "")
+        let head = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:4178\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+        let .Some(a) = visitor(mut r, .Http, 1u64) else { assert false; return }
+        a.c.rx.push_str("${head}\r\n${body}")
+        assert attend(mut r, mut a, false) == 1u64
+        assert heard(a).starts_with("HTTP/1.1 403 Forbidden\r\n")
+        leave(mut r, mut a)
+
+        let .Some(b) = visitor(mut r, .Http, 2u64) else { assert false; return }
+        b.c.rx.push_str("${head}Authorization: Bearer ${WEB_TEST_TOKEN}\r\n\r\n${body}")
+        assert attend(mut r, mut b, false) == 0u64 && !b.c.closed
+        assert r.svc.jobs.complete_job(r.job, "{\"build\":\"b1\"}") is .Ok(_)
+        assert attend(mut r, mut b, true) == 1u64
+        let told = heard(b)
+        assert told.starts_with("HTTP/1.1 200 OK\r\n") && told.contains("\"build\":\"b1\"")
+        leave(mut r, mut b)
+
+        // A job that nobody knows, and a time that is no number
+        assert job_wait_of(r.svc, engine.encode_daemon_request_envelope("x", r.svc.actor, "job.wait", "{\"session\":\"${r.session}\",\"job\":\"job_none\"}")) is .None
+        assert job_wait_of(r.svc, request(r, "x", "job.wait", "\"soon\"")) is .None
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}

@@ -288,7 +288,7 @@ export function createStudioBroker({
     const job=await runPe('build.create',{revision,requestKey:nextKey('build')})
     const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
     if(waited.state!=='succeeded'){
-      const err=new Error(waited.result?.error?.message||'Dev build failed')
+      const err=new Error(waited.error?.message||'Dev build failed')
       err.details=waited
       throw err
     }
@@ -304,7 +304,7 @@ export function createStudioBroker({
         const job=await runPe('build.create',{revision:last.revision,requestKey:nextKey('behind')})
         do built=await runPe('job.wait',{job:job.id,timeoutMs:120000})
         while(built.state==='queued'||built.state==='running')
-      }catch(e){built={state:'failed',result:{error:{message:String(e?.message||e)}}}}
+      }catch(e){built={state:'failed',error:{message:String(e?.message||e)}}}
       // A finished build has taken its place meanwhile.
       if(!unsure.includes(last)||built.state==='cancelled')continue
       if(built.state==='succeeded'&&built.result.build===last.build){
@@ -312,7 +312,7 @@ export function createStudioBroker({
         sure={build:last.build,revision:last.revision}
         continue
       }
-      const why=built.state==='succeeded'?null:built.result?.error?.message||'Dev build failed'
+      const why=built.state==='succeeded'?null:built.error?.message||'Dev build failed'
       await exclusive(()=>takeBackUnbuilt(last,why)).catch(e=>tell({error:String(e?.message||e)}))
     }
     behind=false

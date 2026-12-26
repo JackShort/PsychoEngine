@@ -30,6 +30,9 @@ priv struct DaemonClient {
     pub tx_off: u64
     pub close_after_tx: bool
     pub closed: bool
+    /// It has hung up, or at least sends nothing more.
+    pub gone: bool = false
+    pub waiting: Option<JobWait> = .None
 }
 
 pub struct DaemonOptions {
@@ -813,7 +816,7 @@ needs {
         if shutdown_requested {
             let pending_tx = false
             for i in 0u64..clients.len() {
-                if !clients[i].closed && clients[i].tx_off < clients[i].tx.len() {
+                if !clients[i].closed && (clients[i].tx_off < clients[i].tx.len() || clients[i].waiting is .Some(_)) {
                     pending_tx = true
                     break
                 }
@@ -824,7 +827,7 @@ needs {
             shutdown_drain_ticks += 1u64
         }
 
-        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { jobs.may_sleep_ns() }
+        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { sleep_before_next_wait_ends(clients.view_of(), jobs.may_sleep_ns()) }
         let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
             std.sys.IoError { .. } => 0u64
         }
@@ -944,109 +947,42 @@ needs {
                 }
                 if clients[ci].closed { continue }
 
-                match clients[ci].kind {
-                    .Unix => {
-                        // Process every complete newline-delimited JSON line in rx
-                        loop {
-                            let line_opt = match engine.decode_framed_line(clients[ci].rx.view_of()) {
-                                .Ok(x) => x
-                                .Err(f) => {
-                                    let err_env = f.to_envelope_json("transport")
-                                    clients[ci].tx.push_str("${err_env}\n")
-                                    clients[ci].rx.clear()
-                                    break
-                                }
-                            }
-                            let .Some((line, consumed)) = line_opt else { break }
-                            let rem = clients[ci].rx.len() - consumed
-                            if rem == 0u64 {
-                                clients[ci].rx.clear()
-                            } else {
-                                let tail = std.bytes.Bytes.with_capacity(rem)
-                                tail.push_bytes(clients[ci].rx.view_of()[consumed..clients[ci].rx.len()])
-                                clients[ci].rx = move tail
-                            }
-                            requests_served += 1u64
-                            unix_requests += 1u64
-                            let (reply_opt, stop) = dispatch_daemon_message(
-                                line, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
-                                sqlite_db, requests_served, slots.active,
-                            )
-                            if reply_opt is .Some(rep) {
-                                clients[ci].tx.push_str(rep)
-                                clients[ci].tx.push_byte(10u8)
-                            }
-                            if stop {
-                                shutdown_requested = true
-                                clients[ci].close_after_tx = true
-                            }
-                            if opts.once {
-                                shutdown_requested = true
-                                clients[ci].close_after_tx = true
-                            }
-                        }
-                        if clients[ci].tx_off < clients[ci].tx.len() {
-                            flush_client_tx(mut poller, mut clients[ci], mut slots)
-                        }
-                        if !clients[ci].closed && eof && clients[ci].tx_off >= clients[ci].tx.len() {
-                            close_and_deregister_client(mut poller, mut clients[ci], mut slots)
-                        }
-                    }
-                    .Http => {
-                        match engine.try_parse_complete_http_request(clients[ci].rx.view_of()) {
-                            .Ok(.Some(http_req)) => {
-                                clients[ci].rx.clear()
-                                requests_served += 1u64
-                                http_requests += 1u64
-                                let (wire, stop) = dispatch_http_request(
-                                    http_req, opts, actual_http_port, web_token, mut svc, mut mcp, bundle, reg_summary,
-                                    sqlite_db, requests_served, slots.active,
-                                )
-                                clients[ci].tx = move wire
-                                clients[ci].tx_off = 0u64
-                                clients[ci].close_after_tx = true
-                                if stop || opts.once { shutdown_requested = true }
-                                flush_client_tx(mut poller, mut clients[ci], mut slots)
-                            }
-                            .Ok(.None) => {
-                                if eof {
-                                    close_and_deregister_client(mut poller, mut clients[ci], mut slots)
-                                }
-                            }
-                            .Err(f) => {
-                                let resp = engine.http_text_response(400u32, "Bad Request", "text/plain", f.message)
-                                clients[ci].tx = engine.encode_http_binary_response(resp, false)
-                                clients[ci].tx_off = 0u64
-                                clients[ci].close_after_tx = true
-                                flush_client_tx(mut poller, mut clients[ci], mut slots)
-                            }
-                        }
-                    }
-                }
+                if eof { clients[ci].gone = true }
+                let (count, ends) = answer_client(
+                    mut poller, mut clients[ci], mut slots, false, opts, actual_http_port, web_token,
+                    mut svc, mut mcp, bundle, reg_summary, sqlite_db, requests_served,
+                )
+                requests_served += count
+                match clients[ci].kind { .Unix => { unix_requests += count }, .Http => { http_requests += count } }
+                if ends { shutdown_requested = true }
             }
         }
 
         // After the requests, so that a job begins in the same round in which it was asked for.
         if !shutdown_requested { jobs.turn(mut svc, sqlite_db) }
 
+        // Whoever has waited long enough. A service that ends lets nobody wait.
+        let now_ns = std.perf.now_ns()
+        for ci in 0u64..clients.len() {
+            if clients[ci].closed || (clients[ci].waiting is .None) { continue }
+            if !shutdown_requested && !clients[ci].has_waited_enough(svc.jobs, now_ns) { continue }
+            clients[ci].waiting = .None
+            let (count, ends) = answer_client(
+                mut poller, mut clients[ci], mut slots, true, opts, actual_http_port, web_token,
+                mut svc, mut mcp, bundle, reg_summary, sqlite_db, requests_served,
+            )
+            requests_served += count
+            match clients[ci].kind { .Unix => { unix_requests += count }, .Http => { http_requests += count } }
+            if ends { shutdown_requested = true }
+        }
+
         // Compact closed clients occasionally
         if clients.len() > 32u64 {
-            let live = Vec.with_capacity<DaemonClient>(clients.len())
-            for ci in 0u64..clients.len() {
-                if !clients[ci].closed {
-                    live.push(DaemonClient {
-                        token: clients[ci].token
-                        fd_raw: clients[ci].fd_raw
-                        kind: clients[ci].kind
-                        rx: clients[ci].rx.clone()
-                        tx: clients[ci].tx.clone()
-                        tx_off: clients[ci].tx_off
-                        close_after_tx: clients[ci].close_after_tx
-                        closed: false
-                    })
-                }
+            let ci: u64 = 0u64
+            while ci < clients.len() {
+                // The last one takes its place, so `ci` stays.
+                if clients[ci].closed { let _ = try clients.swap_remove(ci) } else { ci += 1u64 }
             }
-            clients = move live
         }
     }
 
