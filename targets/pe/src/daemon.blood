@@ -367,14 +367,29 @@ priv fn fault_envelope(actor: str, id_json: str, schema: str, op_name: str, f: e
 }
 
 /// Saves what a request has changed. Its answer must be this error if there is one: a request that
-/// is not on the disk has not succeeded.
+/// is not on the disk has not succeeded. Jobs come second, as they refer to sessions and revisions.
 priv fn save_changes(
     sqlite_db: Option<engine.SqliteProjectStore>,
-    svc: engine.EngineService,
+    mut svc: engine.EngineService,
 ) -> Option<engine.EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    match sqlite_db {
-        .Some(db) => match db.sync_from_external(svc.store) { .Ok(_) => .None, .Err(f) => .Some(f) }
-        .None => .None
+    let .Some(db) = sqlite_db else { return .None }
+    if db.sync_from_external(svc.store) is .Err(f) { return .Some(f) }
+    match db.save_jobs(mut svc.jobs) { .Ok(_) => .None, .Err(f) => .Some(f) }
+}
+
+/// Opens the database of the project and goes on with what the service before had saved there.
+priv fn open_project_database(
+    folder: str,
+    mut svc: engine.EngineService,
+) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = engine.SqliteProjectStore.open(folder, .None, svc.actor, .Full)?
+    svc.store = db.store.clone_store()
+    match db.load_jobs(mut svc.jobs) {
+        .Ok(_) => .Ok(move db)
+        .Err(f) => {
+            db.close()
+            .Err(f)
+        }
     }
 }
 
@@ -398,7 +413,7 @@ priv fn dispatch_daemon_message(
     // 1. Direct JSON-RPC 2.0 MCP message (single request or batch array)
     if trimmed.starts_with("[") || trimmed.contains("\"jsonrpc\"") {
         let reply = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), trimmed)
-        if save_changes(sqlite_db, svc) is .Some(f) {
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
             return (.Some(engine.mcp_fault_reply(trimmed, f)), false)
         }
         return (reply, false)
@@ -432,7 +447,7 @@ priv fn dispatch_daemon_message(
             .Err(_) => Vec.new<str>()
         }
         let (code, j_opt, t_opt) = execute_resident_cli_op(mut svc, bundle, reg_summary, argv.view_of())
-        if save_changes(sqlite_db, svc) is .Some(f) {
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
             return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
         }
         let jb = engine.JsonOut.with_capacity(512u64)
@@ -457,7 +472,7 @@ priv fn dispatch_daemon_message(
     // Plugin command via daemon envelope
     if svc.plugins.commands.contains(op_name) {
         let pres = svc.call_plugin<StockPluginBundle>(bundle, op_name, args_json)
-        if save_changes(sqlite_db, svc) is .Some(f) {
+        if save_changes(sqlite_db, mut svc) is .Some(f) {
             return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
         }
         let jb = engine.JsonOut.with_capacity(256u64)
@@ -479,7 +494,7 @@ priv fn dispatch_daemon_message(
 
     // Built-in engine service op
     let reply = engine.handle_daemon_envelope(mut svc, trimmed)
-    if save_changes(sqlite_db, svc) is .Some(f) {
+    if save_changes(sqlite_db, mut svc) is .Some(f) {
         return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
     }
     (.Some(reply), false)
@@ -559,7 +574,7 @@ priv fn dispatch_http_request(
             .Some(r) => r
             .None => "{\"ok\":true,\"notification\":true}"
         }
-        let unsaved = save_changes(sqlite_db, svc)
+        let unsaved = save_changes(sqlite_db, mut svc)
         if unsaved is .Some(f) { reply = engine.mcp_fault_reply(req.body, f) }
         let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", reply)
         return (engine.encode_http_binary_response(resp, head_only), false)
@@ -705,11 +720,7 @@ needs {
 
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
-        .Some(pdir) => {
-            let db = engine.SqliteProjectStore.open(pdir, .None, svc.actor, .Full)?
-            svc.store = db.store.clone_store()
-            .Some(move db)
-        }
+        .Some(pdir) => .Some(open_project_database(pdir, mut svc)?)
         .None => .None
     }
 
@@ -1040,7 +1051,7 @@ needs {
     cleanup_unix_daemon_files(opts.socket_path)
 
     let has_wal = false
-    let unsaved = save_changes(sqlite_db, svc)
+    let unsaved = save_changes(sqlite_db, mut svc)
     if sqlite_db is .Some(db) {
         has_wal = true
         let _ = db.wal_checkpoint()
