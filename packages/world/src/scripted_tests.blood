@@ -138,11 +138,22 @@ priv fn yard_step(mut s: YardState, mut f: pe.Frame) {
     if t == 200u32 { f.finish(true, "done") }
 }
 
-struct Yard {}
+/// Version 2 is what comes into the running game.
+struct Yard { version: u32 = 1u32 }
 impl ToyScripts<YardState, YardMotion> for Yard {
-    fn root(_k: Yard) -> pe.WorldHooks<YardState> { pe.WorldHooks.of<YardState>({ => YardState {} }, yard_step) }
-    fn motion(_k: Yard) -> pe.Hooks<YardMotion, Choice> {
+    fn root(k: Yard) -> pe.WorldHooks<YardState> {
+        let h = pe.WorldHooks.of<YardState>({ => YardState {} }, yard_step)
+        if k.version == 2u32 { h.on_reload = .Some({ mut s: YardState, mut _f: pe.Frame => s.touches += 10i64 }) }
+        h
+    }
+    fn motion(k: Yard) -> pe.Hooks<YardMotion, Choice> {
         let h = pe.Hooks.none<YardMotion, Choice>()
+        if k.version == 2u32 {
+            h.migrate = .Some({ move old: std.json.Value, _from: u32 =>
+                YardMotion { hits: count_in(old, "hits").to_i64() + 100i64, rest: count_in(old, "rest").to_i64() }
+            })
+            h.on_reload = .Some({ mut o: pe.Own<YardMotion, Choice>, mut _f: pe.Frame => o.state.rest = 3i64 })
+        }
         h.on_contact = .Some({ mut o: pe.Own<YardMotion, Choice>, mut f: pe.Frame, move c: pe.Contact =>
             if c.phase == pe.PHASE_BEGIN {
                 o.state.hits += 1i64
@@ -155,7 +166,7 @@ impl ToyScripts<YardState, YardMotion> for Yard {
         })
         h.on_tick = .Some({ mut o: pe.Own<YardMotion, Choice>, mut f: pe.Frame =>
             let me = f.me()
-            f.write(me, "counter", Counter { n: o.state.hits })
+            f.write(me, "counter", Counter { n: o.state.hits + o.state.rest })
             if f.id() == "crate" && f.tick % 60u32 == 10u32 { f.set_velocity(me, [0.0f32, 4.0f32, 0.0f32]) }
             if f.tick % 30u32 == 0u32 {
                 let b = f.body(me)
@@ -168,9 +179,15 @@ impl ToyScripts<YardState, YardMotion> for Yard {
     }
 }
 
-priv fn yard_game(change: (str, str)) -> Project {
-    let texts = ProjectTexts.new(YARD_GAME.replace(change.0, change.1))
-    let _ = texts.scenes.insert("main", YARD_SCENE.clone())
+priv fn yard_game(change: (str, str)) -> Project { yard_of(YARD_GAME.replace(change.0, change.1), YARD_SCENE) }
+/// The game with the second version of its scripts
+priv fn changed_game() -> str {
+    YARD_GAME.replace("\"sdk\":{\"version\":1", "\"sdk\":{\"version\":2").replace("\"motion\":{\"script\"", "\"motion\":{\"version\":2,\"script\"")
+}
+
+priv fn yard_of(game: str, scene: str) -> Project {
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene.clone())
     let _ = texts.scripts.insert("game", "")
     let _ = texts.scripts.insert("motion", "")
     let r = read_project(texts)
@@ -273,6 +290,77 @@ test "a branch of a game with scripts plays by itself" {
     // And the branch goes back to its own start.
     assert b.seek(2u32) is .Ok(two) && two == YARD_DIGESTS[2u64].1
     assert digest_at(mut r, 120u32) == YARD_DIGESTS[15u64].1
+}
+
+// --- Changed scripts
+
+/// The digests of the same game whose scripts were changed after tick 95
+priv const CHANGED_DIGESTS: [(u32, str); 11] = [
+    (100u32, "ca89ffff6c78629c7429210e45bdf7bbeaa6766f45fa6cbb08547d2f2d2ee6dc")
+    (110u32, "c0b04892ec03d9d6afa9e015cb001f402bfc9d83a2ff446f74f0353bd60dc25b")
+    (120u32, "0607a87445722329e73eda6c0fba0ff03a261ab0f9ec7d1f21e0dd6a02531de3")
+    (130u32, "dacd0de3b23ed9f508474b0ce1e121311151ce2a06b1f14b6abd41ecf752bb78")
+    (140u32, "d8ce7b97cba80a84383fc4aae3d678b3f8cbe09b731ed24717839497a0551650")
+    (150u32, "0afcc4feb5313c442f007a8a16c73f19b2aa6350225f84a70631c06927bfa012")
+    (160u32, "3571967becc8b9803bf05edf6696d4ab1abcc1d2ad14c6abcd60e10d6e8e448b")
+    (170u32, "eb9342404293ec09222816396aa47c55375bbf18aff2b73da5eb86cb5bfdd9b7")
+    (180u32, "6fe00c657bbb98cb325e910cb03ce7a8bacc0194bf1ea9b5bf723bf947f6b738")
+    (190u32, "66f0ab41f658f8e394f493990e714882af4d640b59d1571794c42695f0ae7b81")
+    (200u32, "014360b093cad337443ca38fd6e397b4fc6ca39139a6cce761ebfcb7ac6a7706")
+]
+priv const BEFORE_CHANGE: str = "bd1a476f6d854ce038e2ee1d153426a3353d90bb33a05105409aec09a469e952"
+priv const AFTER_CHANGE: str = "ef9e9255ffe351345f7909464b44d1c3e6deb44e8e4b75e65b7a86c4d93a820f"
+
+priv fn change_yard(
+    mut r: Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>>, project: Project, version: u32,
+) -> str {
+    match r.reload_scripts(project, "changed", toy<Yard, YardState, YardMotion>(Yard { version }), yard_drivers(), "r1", "r2") {
+        .Ok(_) => ""
+        .Err(why) => why
+    }
+}
+
+test "changed scripts go on with the game as in the Rust engine" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    let old = r.save_snapshot()
+    std.test.assert_eq("the change", change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32), "")
+    assert digest_at(mut r, 95u32) == AFTER_CHANGE
+    for i in 0u64..CHANGED_DIGESTS.len() {
+        std.test.assert_eq("tick ${CHANGED_DIGESTS[i].0}", digest_at(mut r, CHANGED_DIGESTS[i].0), CHANGED_DIGESTS[i].1)
+    }
+    let kept = r.saved_recording()
+    assert kept.epochs.len() == 1u64 && kept.epochs[0].tick == 95u32
+    assert kept.epochs[0].before == BEFORE_CHANGE && kept.epochs[0].after == AFTER_CHANGE
+    assert kept.epochs[0].source != kept.epochs[0].target && kept.epochs[0].target == r.simulation
+    assert r.count_events("module.reloaded") == 1u64
+
+    // Back to the change, and no further, since the old scripts are gone.
+    assert r.seek(100u32) is .Ok(near) && near == CHANGED_DIGESTS[0u64].1
+    assert r.seek(95u32) is .Ok(first) && first == AFTER_CHANGE
+    assert r.seek(94u32) is .Err(why) && why.contains("changed at tick 95")
+    assert r.restore_snapshot(old) is .Err(_)
+    assert digest_at(mut r, 95u32) == AFTER_CHANGE
+    let b = match r.fork_scripted(95u32, toy<Yard, YardState, YardMotion>(Yard { version: 2u32 })) {
+        .Ok(x) => move x
+        .Err(why) => fail script_fault(why)
+    }
+    assert digest_at(mut b, 130u32) == CHANGED_DIGESTS[3u64].1
+    assert b.seek(100u32) is .Ok(again) && again == CHANGED_DIGESTS[0u64].1
+}
+
+test "a change that does not fit leaves the game alone" {
+    let r = yard_run()?
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    let moved = YARD_SCENE.replace("[0,0.25,0]", "[0,0.5,0]")
+    assert change_yard(mut r, yard_of(changed_game(), moved), 2u32).contains("restart_required")
+    assert change_yard(mut r, yard_of(YARD_GAME.replace("\"counter\":{\"type\"", "\"other\":{\"type\""), YARD_SCENE), 1u32) != ""
+    assert digest_at(mut r, 95u32) == BEFORE_CHANGE
+    assert change_yard(mut r, yard_of(changed_game(), YARD_SCENE), 2u32) == ""
+    // An older version of the states
+    assert change_yard(mut r, yard_of(YARD_GAME, YARD_SCENE), 1u32).contains("version regression")
+    assert digest_at(mut r, 100u32) == CHANGED_DIGESTS[0u64].1
+    assert r.saved_recording().epochs.len() == 1u64
 }
 
 // --- A tick that fails after its scripts are done

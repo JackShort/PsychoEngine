@@ -169,7 +169,7 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 
 **A branch** needs the library once more: `Run.fork_scripted(tick, program)` takes the same scripts, loaded again. `Run.fork` refuses a game with scripts and says so. `Run.close_scripts` lets go of them.
 
-**Changed scripts** in a running game are not connected yet: `Run.swap_scene` refuses.
+**Changed scripts** come into a running game with `Run.reload_scripts(project, source, program, drivers, from, to)`. States, digests and the event `module.reloaded` are those of `main`, and the recording gets its epoch. What the world is made of must stay the same, else the answer starts with `restart_required`. After an error the old scripts go on. Unlike `main`, a run cannot go back to a tick before the change, since the old library is gone. `Run.swap_scene` still refuses a game with scripts.
 
 ## 7. Known differences from `main`
 

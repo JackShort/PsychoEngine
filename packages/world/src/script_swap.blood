@@ -1,0 +1,144 @@
+/// Other scripts for a game that goes on (`crates/world/src/run/reload.rs::Run::reload`).
+namespace world
+
+/// What a change needs, found before anything of the run is touched
+priv struct SwapReady {
+    plan: ScriptPlan
+    cast: ScriptCast
+    /// The world as the project has it now
+    fresh: Arcade
+}
+
+/// Lets a game go on with changed scripts after its last tick. `program` has them, `project` and `drivers` are
+/// what belongs to them. The states stay, or go through `migrate` if their version has changed, and then
+/// `onReload` runs. `from` and `to` name the two versions in the recording.
+///
+/// Bodies, places, the terrain and which actor has which behaviors must be the same, or the answer starts with
+/// `restart_required`. After an error the old scripts go on as if nothing had happened. After a change they
+/// are gone, so the run cannot go back to a tick before it.
+pub fn Run.reload_scripts<G: pe.Program, S: PluginSet + PluginServices + std.Storable>(
+    mut r: Run<StillModule, Scripted<G, S>>, project: Project, script_source: str, move program: G,
+    drivers: pe_codec.SortedMap<str>, from: str, to: str,
+) -> Result<(), str> {
+    let scripts = move program
+    let ready = match r.swap_ready<G, S>(project, drivers) {
+        .Ok(x) => move x
+        .Err(why) => {
+            scripts.close()
+            return .Err(why)
+        }
+    }
+    let SwapReady { plan, cast, fresh } = move ready
+    let before = r.digest()
+    let at = PluginTick.at(r.state.tick, r.state.seed, r.state.play.water_y)
+    at.weather = fresh.weather
+    let weather = weather_json(project.game.environment.weather())
+    let seat = r.state.player
+    let why = r.plugins.scripts[0u64].swap<G, S>(
+        mut r.plugins.linked, mut r.state.play, at, seat, move plan, move scripts, move weather,
+    )
+    if why is .Some(e) { return .Err(e) }
+
+    let ScriptCast { data, births, receives, watched, .. } = move cast
+    r.plugins.scripts[0u64].data = move data
+    r.plugins.scripts[0u64].births = move births
+    r.plugins.scripts[0u64].receives = move receives
+    r.plugins.scripts[0u64].watched = move watched
+    r.plugins.scripts[0u64].drivers = drivers.clone_map()
+    r.state.play.weather = fresh.weather
+    r.state.play.sound_sources = fresh.sound_sources.clone_sources()
+    r.state.play.progress.most = fresh.progress.most
+    r.template = .Some(project.clone_project())
+    let source: [u8] = script_source
+    r.script_code = source.to_owned()
+
+    // Nothing from before fits the scripts that are there now.
+    r.cache.clear()
+    r.horizon = r.state.tick
+    r.write_down()?
+    let was = r.simulation.clone()
+    r.simulation = scripts_identity(project, script_source)
+    let epoch = RecordingEpoch {
+        tick: r.state.tick, from: from.clone(), to: to.clone(), source: move was, target: r.simulation.clone()
+        before: move before, after: r.digest(), kind: .None, pose_mode: .None
+    }
+    let told = JsonBuf.with_capacity(512u64)
+    push_epoch(mut told, epoch)
+    r.events.push(SimEvent.new(r.state.tick, "module.reloaded", told.into_str()))
+    r.epochs.push(move epoch)
+    r.base = .Some(r.save_snapshot())
+    .Ok(())
+}
+
+/// Which game with which scripts a recording belongs to
+fn scripts_identity(project: Project, script_source: str) -> str {
+    let play = match project.game.play { .Some(p) => p.sdk_json ?? "", .None => "" }
+    pe_codec.digest_str("${project.game.id} ${pe_codec.digest_str(script_source)} ${pe_codec.digest_str(play)}")
+}
+
+priv fn Run.swap_ready<G: pe.Program, S: PluginSet + PluginServices + std.Storable>(
+    mut r: Run<StillModule, Scripted<G, S>>, project: Project, drivers: pe_codec.SortedMap<str>,
+) -> Result<SwapReady, str> {
+    if r.plugins.scripts.is_empty() { return .Err("restart_required: only a game with scripts can change them") }
+    if r.epochs.len() >= 4096u64 { return .Err("at most 4096 code epochs per run") }
+    if opening_fault(project) is .Some(why) { return .Err(why) }
+    let same = match r.template { .Some(old) => same_ground(old, project), .None => false }
+    if !same { return .Err("restart_required: changed physical or binding topology") }
+    let issues: Vec<Issue> = []
+    let made = script_plan(project, project.game.terrain_or_default(), PluginSet.methods(r.plugins.linked[0u64]), drivers, mut issues)
+    let .Some(plan) = move made else { return .Err(all_reasons(issues)) }
+    if !issues.is_empty() { return .Err(all_reasons(issues)) }
+    let fresh = Arcade.from_project(project)?
+    let cast = script_cast(plan, driver_texts(project, plan, drivers), fresh)?
+    r.plugins.scripts[0u64].stand_at(r.state.tick)?
+    r.write_down()?
+    .Ok(SwapReady { plan: move plan, cast: move cast, fresh: move fresh })
+}
+
+/// The scripts themselves. The answer is why the old ones go on, if they do.
+priv fn ScriptGame.swap<G: pe.Program, S: PluginSet + PluginServices + std.Storable>(
+    mut g: ScriptGame<G>, mut linked: Vec<S>, mut a: Arcade, at: PluginTick, seat: u8, move plan: ScriptPlan, move program: G, move weather: str,
+) -> Option<str> {
+    let old_weather = std.mem.replace(mut g.weather, weather)
+    g.look(mut a, seat)
+    let world = g.lend(mut linked, mut a, at)
+    let (back, why) = g.run.reload<G, TickWorld<S>>(move plan, move program, move world, mut g.seen)
+    g.take_home(move back, mut linked, mut a)
+    g.fresh = true
+    if why is .Some(_) {
+        g.weather = move old_weather
+        return why
+    }
+    // What was kept lies in the library that is gone.
+    g.kept = .None
+    g.written = .None
+    .None
+}
+
+/// Whether all is the same that a running game has made its world of (`reload.rs::topology`)
+priv fn same_ground(old: Project, new: Project) -> bool {
+    let a = old.game
+    let b = new.game
+    if a.id != b.id || a.scene != b.scene || a.tick_limit != b.tick_limit { return false }
+    if !a.terrain_or_default().same(b.terrain_or_default()) || a.environment.water_y != b.environment.water_y { return false }
+    if !eq_str_map(a.plugin_configs, b.plugin_configs) { return false }
+    let .Some(p) = a.play else { return false }
+    let .Some(q) = b.play else { return false }
+    if p.physics != q.physics || p.levels != q.levels { return false }
+    let first = lasting_places(old)
+    let second = lasting_places(new)
+    if first.len() != second.len() { return false }
+    for i in 0u64..first.len() {
+        let e = old.scene.entities[first[i]]
+        let f = new.scene.entities[second[i]]
+        if e.id != f.id || !option_str_eq(e.parent, f.parent) || !transform_exact_eq(e.transform, f.transform) { return false }
+        let same = match (e.body, f.body) { (.Some(x), .Some(y)) => eq_body(x, y), (.None, .None) => true, _ => false }
+        if !same { return false }
+    }
+    true
+}
+
+/// The entities whose place a change of the scripts cannot touch
+priv fn lasting_places(project: Project) -> Vec<u64> {
+    [i for i in 0u64..project.scene.entities.len() if project.scene.entities[i].has_pose()]
+}
