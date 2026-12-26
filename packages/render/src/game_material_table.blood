@@ -1,0 +1,634 @@
+/// The parameters of a game's own materials on the graphics card: one storage buffer of rows of four
+/// numbers, binding 16, that grows with what a frame shows.
+///
+/// Row 0 belongs to the material of the ground. The sixteen rows behind it stay zero, for materials
+/// without parameters. No master has more rows, so nothing reads past them. Then come the rows of
+/// the project's materials, equal ones once, and behind some room those with values of single actors.
+///
+/// Port of `crates/render/src/materials/custom.rs`.
+namespace pe_render
+
+/// Where a material without parameters points, or one that found no room.
+pub const ZERO_PARAM_ROW: u32 = 1u32
+/// The first row that is handed out.
+pub const FIRST_PARAM_ROW: u32 = 17u32
+priv const PARAM_ROW_BYTES: u64 = 16u64
+priv const NO_SET: u32 = 0xffff_ffffu32
+
+/// Bits of the third word of a piece's `custom_mat`.
+pub const GAME_MATERIAL_TWO_SIDED: u32 = 1u32
+pub const GAME_MATERIAL_MASKED: u32 = 2u32
+/// It brings its own light.
+pub const GAME_MATERIAL_UNLIT: u32 = 4u32
+pub const GAME_MATERIAL_SEE_THROUGH: u32 = 8u32
+pub const GAME_MATERIAL_MOVES: u32 = 16u32
+/// A layer on solid surfaces, blended into them before they are lit.
+pub const GAME_MATERIAL_ON_SURFACE: u32 = 32u32
+/// It shifts what lies behind it, so the picture is copied right before it draws.
+pub const GAME_MATERIAL_BENDS_SCENE: u32 = 64u32
+
+/// Values that a game sets on a material by its ID, those of this tick and of the one before.
+pub struct MaterialMoves {
+    pub current: pe_codec.SortedMap<pe_codec.SortedMap<world.MaterialValue>> = pe_codec.SortedMap.new<pe_codec.SortedMap<world.MaterialValue>>()
+    pub previous: pe_codec.SortedMap<pe_codec.SortedMap<world.MaterialValue>> = pe_codec.SortedMap.new<pe_codec.SortedMap<world.MaterialValue>>()
+    /// How far the picture is from the tick before to this one
+    pub alpha: f32 = 1.0f32
+}
+
+/// What a project says of one material, and where it lies in this frame.
+@derive(Copy)
+priv struct TableEntry {
+    /// Number of its master, from 1
+    master: u32
+    /// The entry of its master
+    parent: u32
+    flags: u32
+    displacement: f32
+    has_surface: bool
+    /// Its first row in `starts` and `shown`, and its first value in `values`
+    row: u32
+    value: u32
+    /// Its first row on the card, zero until it has one
+    base: u32
+    /// Of all that a piece takes from here
+    stamp: u64
+}
+
+/// A number as the card reads it, a layer or a decimal fraction.
+@repr(C)
+@pod
+@derive(Copy)
+priv struct CardNumber { bits: u32 }
+
+priv fn CardNumber.of(v: f32) -> CardNumber { CardNumber { bits: std.f32.to_bits(v) } }
+
+/// Rows that are equal, found by their hash: chains of entries in buckets.
+priv struct RowFinder {
+    heads: Vec<u32>
+    next: Vec<u32>
+    hashes: Vec<u64>
+}
+
+priv fn RowFinder.new() -> RowFinder { RowFinder { heads: Vec.filled<u32>(256u64, NO_SET), next: [], hashes: [] } }
+
+priv fn RowFinder.clear(mut f: RowFinder) {
+    for i in 0u64..f.heads.len() { f.heads[i] = NO_SET }
+    f.next.clear()
+    f.hashes.clear()
+}
+
+priv fn RowFinder.link(mut f: RowFinder, at: u32) {
+    let b = f.hashes[at.to_u64()] & (f.heads.len() - 1u64)
+    f.next[at.to_u64()] = f.heads[b]
+    f.heads[b] = at
+}
+
+/// Enters `at`, which is the next entry or one that `remove` took out.
+priv fn RowFinder.put(mut f: RowFinder, at: u32, hash: u64) {
+    if at.to_u64() == f.next.len() {
+        f.next.push(NO_SET)
+        f.hashes.push(hash)
+    } else {
+        f.hashes[at.to_u64()] = hash
+    }
+    f.link(at)
+}
+
+/// Makes room for one entry more. `known` says which of them are in use.
+priv fn RowFinder.widen(mut f: RowFinder, known: |u32| -> bool) {
+    if f.next.len() < f.heads.len() { return }
+    f.heads = Vec.filled<u32>(f.heads.len() * 2u64, NO_SET)
+    for i in 0u32..f.next.len().to_u32() { if known(i) { f.link(i) } }
+}
+
+priv fn RowFinder.remove(mut f: RowFinder, at: u32) {
+    let b = f.hashes[at.to_u64()] & (f.heads.len() - 1u64)
+    if f.heads[b] == at {
+        f.heads[b] = f.next[at.to_u64()]
+        return
+    }
+    let i = f.heads[b]
+    while i != NO_SET {
+        let n = f.next[i.to_u64()]
+        if n == at {
+            f.next[i.to_u64()] = f.next[at.to_u64()]
+            return
+        }
+        i = n
+    }
+}
+
+priv fn hash_rows(rows: [f32]) -> u64 {
+    let h = 0xcbf29ce484222325u64 ^ rows.len()
+    for i in 0u64..rows.len() {
+        h = (h ^ std.f32.to_bits(rows[i]).to_u64()).wrapping_mul(0x9e3779b97f4a7c15u64)
+        h = h ^ (h >> 29u64)
+    }
+    h ^ (h >> 32u64)
+}
+
+/// Whether the rows of `a` from row `at` on are those of `b`.
+priv fn same_rows(a: [CardNumber], at: u64, b: [f32]) -> bool {
+    for i in 0u64..b.len() { if a[at * 4u64 + i].bits != std.f32.to_bits(b[i]) { return false } }
+    true
+}
+
+/// Rows with the values that an actor lays over those of a material. A set of them stays where it is
+/// for as long as something shows it, so all that was made from it stays true as well.
+priv struct RowSets {
+    /// Where they begin in the table, with some room behind those of the materials. Zero before the first frame.
+    from: u64
+    rows: Vec<CardNumber>
+    sets: Vec<RowSet>
+    finder: RowFinder
+    /// The set whose first row this is
+    starts: Vec<u32>
+    /// The sets that nothing shows any more, by the number of their rows
+    free: Vec<Vec<u32>>
+    frame: u64
+    /// Every use of a set has a number of its own.
+    serial: u64
+}
+
+@derive(Copy)
+priv struct RowSet {
+    start: u32
+    count: u32
+    known: bool
+    serial: u64
+    /// The last frame that asked for it
+    seen: u64
+}
+
+priv fn RowSets.new() -> RowSets {
+    RowSets { from: 0u64, rows: [], sets: [], finder: RowFinder.new(), starts: [], free: [Vec.new<u32>() for _ in 0u64..=world.MAX_MATERIAL_PARAMS], frame: 0u64, serial: 0u64 }
+}
+
+priv fn RowSets.clear(mut s: RowSets) {
+    s.from = 0u64
+    s.rows.clear()
+    s.sets.clear()
+    s.finder.clear()
+    s.starts.clear()
+    for i in 0u64..s.free.len() { s.free[i].clear() }
+}
+
+/// Starts a frame in which those of the materials take the rows before `end`.
+priv fn RowSets.begin(mut s: RowSets, end: u64) {
+    if end > s.from {
+        s.clear()
+        s.from = (end + end / 4u64 + 255u64) / 256u64 * 256u64
+    }
+    s.frame += 1u64
+    for i in 0u64..s.sets.len() {
+        // The frame before the last can have been the last to show it.
+        if s.sets[i].known && s.sets[i].seen + 2u64 < s.frame {
+            s.sets[i].known = false
+            s.sets[i].serial = 0u64
+            s.free[s.sets[i].count.to_u64()].push(i.to_u32())
+            s.finder.remove(i.to_u32())
+        }
+    }
+}
+
+priv fn RowSets.take(mut s: RowSets, rows: [f32], limit: u64) -> Option<u32> {
+    let count = rows.len() / 4u64
+    let hash = hash_rows(rows)
+    let at = s.finder.heads[hash & (s.finder.heads.len() - 1u64)]
+    while at != NO_SET {
+        let i = at.to_u64()
+        if s.finder.hashes[i] == hash && s.sets[i].count.to_u64() == count && same_rows(s.rows.view_of(), s.sets[i].start.to_u64() - s.from, rows) {
+            s.sets[i].seen = s.frame
+            return .Some(s.sets[i].start)
+        }
+        at = s.finder.next[i]
+    }
+    s.serial += 1u64
+    let i = s.free[count].pop() catch { NotFound => NO_SET }
+    if i != NO_SET {
+        let first = s.sets[i.to_u64()].start.to_u64() - s.from
+        for r in 0u64..rows.len() { s.rows[first * 4u64 + r] = CardNumber.of(rows[r]) }
+    } else {
+        let start = s.from + s.starts.len()
+        if start + count > limit { return .None }
+        i = s.sets.len().to_u32()
+        for r in 0u64..rows.len() { s.rows.push(CardNumber.of(rows[r])) }
+        for r in 0u64..count { s.starts.push(if r == 0u64 { i } else { NO_SET }) }
+        s.sets.push(RowSet { start: start.to_u32(), count: count.to_u32(), known: false, serial: 0u64, seen: 0u64 })
+    }
+    s.sets[i.to_u64()].known = true
+    s.sets[i.to_u64()].serial = s.serial
+    s.sets[i.to_u64()].seen = s.frame
+    s.finder.put(i, hash)
+    let sets = s.sets.view_of()
+    s.finder.widen(|k| sets[k.to_u64()].known)
+    .Some(s.sets[i.to_u64()].start)
+}
+
+/// What tells later whether the rows of an actor still hold what they hold today.
+@derive(Copy, Eq, Show)
+pub struct OwnRows {
+    pub set: u32
+    pub serial: u64
+}
+
+pub struct GameMaterialTable {
+    /// Whether the project has a material with code. Without one nothing of this is needed.
+    pub enabled: bool
+    /// Zero, or the number of the master with a surface of its own that the ground wears
+    pub terrain_master: u32
+    pub buffer: pe_gpu_abi.Buffer
+    /// Goes up when any material differs from what it was in the last frame.
+    pub epoch: u64
+    /// The IDs of all masters with code and of their instances, sorted, and what is known of each
+    ids: Vec<str>
+    entries: Vec<TableEntry>
+    /// Of each master by its number less one
+    layouts: Vec<world.ParamLayout>
+    bends: Vec<bool>
+    values: Vec<world.MaterialValue>
+    /// The rows of every entry as the project has them, and as this frame does
+    starts: Vec<f32>
+    shown: Vec<f32>
+    /// The entry of the ground's material
+    ground: u32
+    /// The order in which they get their rows
+    order: Vec<u32>
+    /// The rows in use
+    data: Vec<CardNumber>
+    finder: RowFinder
+    /// First row and number of rows of each entry of `finder`
+    packed: Vec<[u32; 2]>
+    /// Rows that the card can bind
+    limit: u64
+    /// The parameters of the project's materials don't all fit on this card.
+    crowded: bool
+    /// The entries have never been stamped.
+    fresh: bool
+    own: RowSets
+    scratch: Vec<f32>
+}
+
+/// The flags of a material, except for what its code does.
+pub fn game_material_flags(m: world.MasterMaterial, r: world.ResolvedMaterial) -> u32 {
+    (if r.two_sided { GAME_MATERIAL_TWO_SIDED } else { 0u32 }) | (if r.blend == .Masked { GAME_MATERIAL_MASKED } else { 0u32 })
+        | (if r.unlit { GAME_MATERIAL_UNLIT } else { 0u32 }) | (if r.blend == .Translucent { GAME_MATERIAL_SEE_THROUGH } else { 0u32 })
+        | (if m.vertex is .Some(_) { GAME_MATERIAL_MOVES } else { 0u32 }) | (if m.on_surface { GAME_MATERIAL_ON_SURFACE } else { 0u32 })
+}
+
+/// `limit` is what the card can bind as one storage buffer, in bytes. `ground` names the material of the ground.
+pub fn GameMaterialTable.new(mut k: Keeper, l: world.MaterialLibrary, ground: str, limit: u64) -> GameMaterialTable fails { KeepError, pe_gpu_abi.AbiError } {
+    let buffer = k.buffer(.Rest, "custom material params", world.MAX_MATERIAL_ROWS * PARAM_ROW_BYTES, gpu.BUF_STORAGE)?
+    let t = GameMaterialTable {
+        enabled: false, terrain_master: 0u32, buffer, epoch: 0u64, ids: [], entries: [], layouts: [], bends: [], values: [], starts: [], shown: []
+        ground: NO_SET, order: [], data: Vec.filled<CardNumber>(FIRST_PARAM_ROW.to_u64() * 4u64, CardNumber { bits: 0u32 }), finder: RowFinder.new(), packed: []
+        limit: std.num.min(limit / PARAM_ROW_BYTES, 0xffff_ffffu64), crowded: false, fresh: true, own: RowSets.new(), scratch: []
+    }
+    t.refresh(l, ground)
+    t
+}
+
+/// Takes over the materials of a project, with the same buffer.
+pub fn GameMaterialTable.refresh(mut t: GameMaterialTable, l: world.MaterialLibrary, ground: str) {
+    t.enabled = l.programmed()
+    t.ids.clear()
+    t.entries.clear()
+    t.layouts.clear()
+    t.bends.clear()
+    t.values.clear()
+    t.starts.clear()
+    let numbers = Vec.filled<u32>(l.masters.len(), 0u32)
+    for i in 0u64..l.masters.len() {
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        if !m.programmed() { continue }
+        t.layouts.push(world.layout_params(m.params))
+        t.bends.push(l.bends_scene(m))
+        numbers[i] = t.layouts.len().to_u32()
+    }
+    // Masters and instances in one order of IDs
+    let a = 0u64
+    let b = 0u64
+    while a < l.masters.len() || b < l.instances.len() {
+        let master = b >= l.instances.len()
+        if a < l.masters.len() && b < l.instances.len() {
+            master = !(pe_codec.cmp_str_bytes(l.instances.keys_view()[b], l.masters.keys_view()[a]) is .Less)
+        }
+        let id = if master { l.masters.keys_view()[a].clone() } else { l.instances.keys_view()[b].clone() }
+        if master { a += 1u64 } else { b += 1u64 }
+        if !master && l.masters.contains(id) { continue }
+        let .Some(r) = l.resolve(id) else { continue }
+        let number = numbers[r.master]
+        if number == 0u32 { continue }
+        let .Some(m) = l.masters.val_at_view(r.master) else { continue }
+        t.entries.push(TableEntry {
+            master: number, parent: NO_SET
+            flags: game_material_flags(m, r) | (if t.bends[number.to_u64() - 1u64] { GAME_MATERIAL_BENDS_SCENE } else { 0u32 })
+            displacement: std.num.max(r.max_displacement ?? 0.0f32, 0.0f32), has_surface: m.surface is .Some(_)
+            row: (t.starts.len() / 4u64).to_u32(), value: t.values.len().to_u32(), base: 0u32, stamp: 0u64
+        })
+        t.layouts[number.to_u64() - 1u64].pack(r.params.view_of(), |_| world.NO_SURFACE_LAYER, mut t.starts)
+        for v in r.params { t.values.push(v.canonical()) }
+        t.ids.push(move id)
+    }
+    for i in 0u64..l.masters.len() {
+        if numbers[i] == 0u32 { continue }
+        let .Some(own) = t.place(l.masters.keys_view()[i]) else { continue }
+        for e in 0u64..t.entries.len() { if t.entries[e].master == numbers[i] { t.entries[e].parent = own } }
+    }
+    for i in 0u64..t.starts.len() { if t.starts[i] == 0.0f32 { t.starts[i] = 0.0f32 } }
+    t.shown = t.starts.clone()
+    t.ground = t.place(ground) ?? NO_SET
+    t.terrain_master = t.master_of_ground()
+    t.order = t.ordered([])
+    t.own.clear()
+    t.crowded = false
+    t.fresh = true
+    t.epoch += 1u64
+    t.empty()
+}
+
+priv fn GameMaterialTable.master_of_ground(t: GameMaterialTable) -> u32 {
+    if t.ground == NO_SET { return 0u32 }
+    let e = t.entries[t.ground.to_u64()]
+    if e.has_surface { e.master } else { 0u32 }
+}
+
+/// The place of a material among those with code.
+pub fn GameMaterialTable.place(t: GameMaterialTable, id: str) -> Option<u32> {
+    let lo = 0u64
+    let hi = t.ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(t.ids[mid], id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(mid.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// The material of the ground comes first, then those that `used` names, each after its master, then
+/// all masters, so that an instance without room can take its master's rows, then the instances.
+priv fn GameMaterialTable.ordered(t: GameMaterialTable, used: [str]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(t.entries.len())
+    let seen = Vec.filled<bool>(t.entries.len(), false)
+    let named = Vec.filled<bool>(t.entries.len(), false)
+    for i in 0u64..used.len() { if t.place(used[i]) is .Some(e) { named[e.to_u64()] = true } }
+    if t.ground != NO_SET {
+        next_entry(mut out, mut seen, t.entries[t.ground.to_u64()].parent)
+        next_entry(mut out, mut seen, t.ground)
+    }
+    for i in 0u64..named.len() { if named[i] { next_entry(mut out, mut seen, t.entries[i].parent) } }
+    for i in 0u64..named.len() { if named[i] { next_entry(mut out, mut seen, i.to_u32()) } }
+    for i in 0u64..named.len() { if t.entries[i].parent == i.to_u32() { next_entry(mut out, mut seen, i.to_u32()) } }
+    for i in 0u64..named.len() { next_entry(mut out, mut seen, i.to_u32()) }
+    out
+}
+
+priv fn next_entry(mut out: Vec<u32>, mut seen: Vec<bool>, e: u32) {
+    if e == NO_SET || seen[e.to_u64()] { return }
+    seen[e.to_u64()] = true
+    out.push(e)
+}
+
+/// Down to the row of the ground and the empty ones.
+priv fn GameMaterialTable.empty(mut t: GameMaterialTable) {
+    t.data.truncate(FIRST_PARAM_ROW.to_u64() * 4u64)
+    for i in 0u64..t.data.len() { t.data[i] = CardNumber { bits: 0u32 } }
+    t.finder.clear()
+    t.packed.clear()
+}
+
+/// The first row of a copy of these rows on the card. None if it has no room.
+priv fn GameMaterialTable.keep_rows(mut t: GameMaterialTable, from_: u64, count: u64) -> Option<u32> {
+    if count == 0u64 { return .Some(ZERO_PARAM_ROW) }
+    let rows = t.shown.view_of()[from_ * 4u64..(from_ + count) * 4u64]
+    let hash = hash_rows(rows)
+    let at = t.finder.heads[hash & (t.finder.heads.len() - 1u64)]
+    while at != NO_SET {
+        let i = at.to_u64()
+        if t.finder.hashes[i] == hash && t.packed[i][1u64].to_u64() == count && same_rows(t.data.view_of(), t.packed[i][0u64].to_u64(), rows) { return .Some(t.packed[i][0u64]) }
+        at = t.finder.next[i]
+    }
+    let end = t.data.len() / 4u64
+    if end + count > t.limit { return .None }
+    let base = end.to_u32()
+    for i in 0u64..rows.len() { t.data.push(CardNumber.of(rows[i])) }
+    t.finder.put(t.packed.len().to_u32(), hash)
+    t.packed.push([base, count.to_u32()])
+    t.finder.widen(|_| true)
+    .Some(base)
+}
+
+/// Gives every material its rows, from an empty table. Whether all of them found room.
+priv fn GameMaterialTable.fill(mut t: GameMaterialTable, moves: MaterialMoves, layer_of: |str| -> u32) -> bool {
+    t.empty()
+    for i in 0u64..t.entries.len() { t.entries[i].base = 0u32 }
+    for i in 0u64..t.starts.len() { t.shown[i] = t.starts[i] }
+    let fits = true
+    for o in 0u64..t.order.len() {
+        let at = t.order[o].to_u64()
+        let e = t.entries[at]
+        let layout = e.master.to_u64() - 1u64
+        let now_ = moves.current.get_view(t.ids[at])
+        let before = moves.previous.get_view(t.ids[at])
+        let moved = now_ is .Some(_) || before is .Some(_)
+        for i in 0u64..t.layouts[layout].entries.len() {
+            let kind = t.layouts[layout].entries[i].kind
+            if !moved {
+                if kind == .Surface { t.layouts[layout].entries[i].write(t.values[e.value.to_u64() + i], layer_of, e.row.to_u64(), mut t.shown) }
+                continue
+            }
+            let v = moved_value(t.values[e.value.to_u64() + i], now_, before, t.layouts[layout].entries[i].name, kind, moves.alpha)
+            t.layouts[layout].entries[i].write(v, layer_of, e.row.to_u64(), mut t.shown)
+        }
+        let base = ZERO_PARAM_ROW
+        match t.keep_rows(e.row.to_u64(), t.layouts[layout].rows.to_u64()) {
+            .Some(b) => { base = b }
+            .None => {
+                fits = false
+                let parent = if e.parent == NO_SET { 0u32 } else { t.entries[e.parent.to_u64()].base }
+                if parent >= FIRST_PARAM_ROW { base = parent }
+            }
+        }
+        t.entries[at].base = base
+    }
+    fits
+}
+
+priv fn value_named(m: Option<view pe_codec.SortedMap<world.MaterialValue>>, name: str, other: world.MaterialValue) -> world.MaterialValue {
+    if m is .Some(all) { if all.get_view(name) is .Some(v) { return v.to_owned() } }
+    other.clone()
+}
+
+/// A parameter of a material that the game moves.
+priv fn moved_value(
+    own: world.MaterialValue, now_: Option<view pe_codec.SortedMap<world.MaterialValue>>, before: Option<view pe_codec.SortedMap<world.MaterialValue>>,
+    name: str, kind: world.MaterialKind, alpha: f32,
+) -> world.MaterialValue {
+    let new = value_named(now_, name, own)
+    if std.num.clamp(alpha, 0.0f32, 1.0f32) >= 1.0f32 { return new.canonical() }
+    world.MaterialValue.interpolate(value_named(before, name, own), new, kind, alpha)
+}
+
+/// Starts a frame. `layer_of` gives the layer of a surface, or `NO_SURFACE_LAYER`. `used` names the
+/// materials that the scene shows, which only matters on a card that cannot hold all of them.
+pub fn GameMaterialTable.begin_frame(mut t: GameMaterialTable, moves: MaterialMoves, used: [str], layer_of: |str| -> u32) {
+    t.terrain_master = 0u32
+    if t.crowded { t.order = t.order_of_use(moves, used) }
+    let fits = t.fill(moves, layer_of)
+    if !fits && !t.crowded {
+        // Now it matters which of them come first.
+        t.crowded = true
+        t.order = t.order_of_use(moves, used)
+        let _ = t.fill(moves, layer_of)
+    }
+    t.stamp_all()
+    t.own.begin(t.data.len() / 4u64)
+    if t.ground == NO_SET { return }
+    let e = t.entries[t.ground.to_u64()]
+    t.data[0u64] = CardNumber { bits: e.master }
+    t.data[1u64] = CardNumber { bits: e.base }
+    t.data[2u64] = CardNumber { bits: e.flags }
+    t.terrain_master = t.master_of_ground()
+}
+
+priv fn GameMaterialTable.order_of_use(t: GameMaterialTable, moves: MaterialMoves, used: [str]) -> Vec<u32> {
+    let all: Vec<str> = []
+    for i in 0u64..used.len() { all.push(used[i].clone()) }
+    for id in moves.current.keys_view() { all.push(id.clone()) }
+    for id in moves.previous.keys_view() { all.push(id.clone()) }
+    t.ordered(all.view_of())
+}
+
+priv const FNV_START: u64 = 0xcbf29ce484222325u64
+priv const FNV_STEP: u64 = 0x100000001b3u64
+
+priv fn GameMaterialTable.stamp_all(mut t: GameMaterialTable) {
+    let same = !t.fresh || t.entries.is_empty()
+    t.fresh = false
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        let h = t.slot_hash(e.master, e.base)
+        for v in [e.base, e.flags, std.f32.to_bits(e.displacement)] { h = (h ^ v.to_u64()).wrapping_mul(FNV_STEP) }
+        if h != e.stamp { same = false }
+        t.entries[i].stamp = h
+    }
+    if !same { t.epoch += 1u64 }
+}
+
+/// Of all that a piece with this material takes from the table, without values of its own.
+pub fn GameMaterialTable.stamp(t: GameMaterialTable, id: str) -> Option<u64> {
+    match t.place(id) { .Some(e) => .Some(t.entries[e.to_u64()].stamp), .None => .None }
+}
+
+/// The rows of an actor that begin at `base`. None for those of a material, which its stamp speaks for.
+pub fn GameMaterialTable.own_rows(t: GameMaterialTable, base: u32) -> Option<OwnRows> {
+    if t.own.from == 0u64 || base.to_u64() < t.own.from { return .None }
+    let at = base.to_u64() - t.own.from
+    if at >= t.own.starts.len() || t.own.starts[at] == NO_SET { return .None }
+    let set = t.own.starts[at]
+    .Some(OwnRows { set, serial: t.own.sets[set.to_u64()].serial })
+}
+
+/// Whether they still hold the same. Whoever shows them has to ask in every frame, or others get them.
+pub fn GameMaterialTable.keeps(mut t: GameMaterialTable, own: OwnRows) -> bool {
+    let at = own.set.to_u64()
+    if at >= t.own.sets.len() || t.own.sets[at].serial != own.serial { return false }
+    t.own.sets[at].seen = t.own.frame
+    true
+}
+
+/// The words of a piece with this material: the number of its master, its first row, its flags, and
+/// the bits of the metres that its code moves vertices by. `own` holds values of the actor itself.
+pub fn GameMaterialTable.slot(mut t: GameMaterialTable, id: str, own: Option<pe_codec.SortedMap<world.MaterialValue>>, layer_of: |str| -> u32) -> Option<[u32; 4]> {
+    let place = t.place(id)?
+    .Some(t.slot_at(place, own, layer_of))
+}
+
+/// The same for a material whose place is known.
+pub fn GameMaterialTable.slot_at(mut t: GameMaterialTable, place: u32, own: Option<pe_codec.SortedMap<world.MaterialValue>>, layer_of: |str| -> u32) -> [u32; 4] {
+    let e = t.entries[place.to_u64()]
+    let base = e.base
+    if own is .Some(values) {
+        if values.len() > 0u64 { base = t.rows_over(e, values, layer_of) ?? base }
+    }
+    [e.master, base, e.flags, std.f32.to_bits(e.displacement)]
+}
+
+/// The rows of a material with some values of an actor laid over them. None if none of them is a
+/// parameter of the master, or if the table is full.
+priv fn GameMaterialTable.rows_over(mut t: GameMaterialTable, e: TableEntry, values: pe_codec.SortedMap<world.MaterialValue>, layer_of: |str| -> u32) -> Option<u32> {
+    let layout = e.master.to_u64() - 1u64
+    let any = false
+    t.scratch.clear()
+    for r in 0u64..t.layouts[layout].rows.to_u64() * 4u64 { t.scratch.push(t.shown[e.row.to_u64() * 4u64 + r]) }
+    for i in 0u64..t.layouts[layout].entries.len() {
+        if values.get_view(t.layouts[layout].entries[i].name) is .Some(v) {
+            any = true
+            t.layouts[layout].entries[i].write(v, layer_of, 0u64, mut t.scratch)
+        }
+    }
+    if !any { return .None }
+    t.own.take(t.scratch.view_of(), t.limit)
+}
+
+/// The bits of a number of the table, by its row and lane.
+pub fn GameMaterialTable.bits_at(t: GameMaterialTable, row: u64, lane: u64) -> Option<u32> {
+    if t.own.from > 0u64 && row >= t.own.from {
+        let k = (row - t.own.from) * 4u64 + lane
+        return if k < t.own.rows.len() { .Some(t.own.rows[k].bits) } else { .None }
+    }
+    let k = row * 4u64 + lane
+    if k < t.data.len() { .Some(t.data[k].bits) } else { .None }
+}
+
+/// Appends the layers of the surfaces that a piece's code samples. They are on screen wherever it is.
+pub fn GameMaterialTable.surfaces(t: GameMaterialTable, master: u32, base: u32, mut out: Vec<u32>) {
+    if master == 0u32 || master.to_u64() > t.layouts.len() || base < FIRST_PARAM_ROW { return }
+    let layout = master.to_u64() - 1u64
+    for i in 0u64..t.layouts[layout].entries.len() {
+        if t.layouts[layout].entries[i].kind != .Surface { continue }
+        let .Some(layer) = t.bits_at(base.to_u64() + t.layouts[layout].entries[i].row.to_u64(), t.layouts[layout].entries[i].lane.to_u64()) else { continue }
+        if layer < world.NO_SURFACE_LAYER { out.push(layer) }
+    }
+}
+
+/// Of the rows that a piece reads. Shadows that were drawn with other ones are out of date.
+pub fn GameMaterialTable.slot_hash(t: GameMaterialTable, master: u32, base: u32) -> u64 {
+    let rows = if master == 0u32 || master.to_u64() > t.layouts.len() { 0u64 } else { t.layouts[master.to_u64() - 1u64].rows.to_u64() }
+    if rows == 0u64 || base < FIRST_PARAM_ROW { return master.to_u64() }
+    let h = FNV_START ^ master.to_u64()
+    for i in base.to_u64()..base.to_u64() + rows {
+        for k in 0u64..4u64 { h = (h ^ (t.bits_at(i, k) ?? return h).to_u64()).wrapping_mul(FNV_STEP) }
+    }
+    h
+}
+
+/// Whether the surface of a master shifts what lies behind it.
+pub fn GameMaterialTable.bends_scene(t: GameMaterialTable, master: u32) -> bool {
+    master > 0u32 && master.to_u64() <= t.bends.len() && t.bends[master.to_u64() - 1u64]
+}
+
+/// How many rows a frame has of the materials themselves.
+pub fn GameMaterialTable.rows(t: GameMaterialTable) -> u64 { t.data.len() / 4u64 }
+
+/// Sends the rows in use. True when they needed a larger buffer: then every group that holds the old
+/// one must be made again.
+pub fn GameMaterialTable.upload(mut t: GameMaterialTable, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.enabled { return false }
+    let bytes = (if t.own.rows.is_empty() { t.data.len() } else { t.own.from * 4u64 + t.own.rows.len() }) * 4u64
+    let grows = bytes > t.buffer.size
+    if grows {
+        // Twice the room, so that a battle that builds up does this a few times and not in every frame
+        let wide = 1u64
+        while wide < bytes { wide *= 2u64 }
+        let made = k.buffer(.Rest, "custom material params", std.num.min(wide, t.limit * PARAM_ROW_BYTES), gpu.BUF_STORAGE)?
+        k.release_buffer(.Rest, t.buffer)
+        t.buffer = made
+    }
+    k.dev.queue_write_buffer(t.buffer, 0u32, std.pod.vec_as_bytes(t.data))?
+    if !t.own.rows.is_empty() { k.dev.queue_write_buffer(t.buffer, (t.own.from * PARAM_ROW_BYTES).to_u32(), std.pod.vec_as_bytes(t.own.rows))? }
+    grows
+}

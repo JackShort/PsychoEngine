@@ -1,0 +1,202 @@
+/// Tests of the rows that a game's materials get on the card. The digests come from runs of
+/// `crates/render/src/materials/custom.rs` at commit 01d63e8e with the same materials and script.
+namespace pe_render
+
+/// A material of every sort: a layer, one with holes, one whose code moves vertices, one that brings
+/// its own light and bends the scene, one without code, and one with all three pieces of code.
+priv const SMALL_FUNCTIONS: [(str, str); 4] = [
+    ("ramp", "{\"params\": [{\"name\": \"x\", \"type\": \"f32\"}, {\"name\": \"lo\", \"type\": \"f32\"}], \"returns\": \"f32\", \"body\": \"return clamp((x - lo) * 2.0, 0.0, 1.0);\"}"),
+    ("speck", "{\"params\": [{\"name\": \"at\", \"type\": \"vec2f\"}, {\"name\": \"layer\", \"type\": \"u32\"}], \"returns\": \"f32\", \"body\": \"var sum = 0.0;\\n// oe:repeat 3 i\\nsum += oe_noise2(at * f32(i + 1u));\\n// oe:end\\nreturn ramp(sum, 0.4) * oe_sample(layer, at).alpha; /* oe_bend_scene ramp */\", \"description\": \"Dots of three sizes\"}"),
+    ("sway", "{\"params\": [{\"name\": \"t\", \"type\": \"f32\"}], \"returns\": \"vec3f\", \"body\": \"return vec3f(ramp(sin(t), 0.1), 0.0, 0.0);\"}"),
+    ("unused", "{\"returns\": \"bool\", \"body\": \"return true;\"}"),
+]
+
+priv const SMALL_MASTERS: [(str, str); 6] = [
+    ("dust", "{\"blend\": \"translucent\", \"onSurface\": true, \"functions\": [\"speck\", \"ramp\", \"speck\"], \"params\": {\"amount\": {\"kind\": \"scalar\", \"default\": 0.35, \"min\": 0, \"max\": 1}, \"tint\": {\"kind\": \"color\", \"default\": \"#8a7f6b\"}, \"grain\": {\"kind\": \"surface\", \"default\": \"sand\"}, \"wind\": {\"kind\": \"vec2\", \"default\": [1, -0.25]}}, \"surface\": \"var o = oe_surface(p);\\no.base = params.tint;\\no.opacity = speck(p.uv * 3.0 + params.wind, params.grain) * params.amount;\\nreturn o;\"}"),
+    ("fence", "{\"blend\": \"masked\", \"twoSided\": true, \"color\": \"#31343a\", \"roughness\": 0.7, \"metallic\": 0.9, \"params\": {\"gap\": {\"kind\": \"scalar\", \"default\": 0.4}}, \"mask\": \"let cell = abs(fract(p.uv * 4.0) - vec2f(0.5));\\nreturn step(params.gap * 0.5, max(cell.x, cell.y));\"}"),
+    ("flag", "{\"baseSurface\": \"sand\", \"functions\": [\"sway\", \"speck\"], \"maxDisplacementMeters\": 0.5, \"vertex\": \"var o = oe_vertex(v);\\no.offset = sway(v.seconds + v.uv.x);\\nreturn o;\"}"),
+    ("glow", "{\"blend\": \"translucent\", \"unlit\": true, \"emission\": 2.5, \"shading\": {\"family\": \"clearcoat\", \"weight\": 0.5, \"coat\": {\"weight\": 0.4, \"tint\": [1, 0.5, 0.25]}}, \"params\": {\"a_row\": {\"kind\": \"vec4\", \"default\": [1, 2, 3, 4]}, \"b_way\": {\"kind\": \"vec3\", \"default\": [0, 1, 0]}, \"c_none\": {\"kind\": \"surface\", \"default\": \"\"}, \"d_size\": {\"kind\": \"scalar\", \"default\": 0.1, \"min\": -1, \"max\": 4}}, \"surface\": \"var o = oe_surface(p);\\r\\n  // oe:repeat 2 i\\r\\no.emission += params.a_row.xyz * f32(i);\\r\\n // oe:repeat 2 k\\no.emission.x += f32(i * k);\\n// oe:end\\n// oe:end\\noe_bend_scene(vec2f(0.1, 0.0));\\no.opacity = oe_depth_fade(params.d_size);\\nreturn o;\\n\"}"),
+    ("plain", "{\"color\": \"#ff8000\", \"roughness\": 0.25, \"description\": \"No code\"}"),
+    ("tile", "{\"functions\": [\"ramp\"], \"params\": {\"slot\": {\"kind\": \"surface\", \"default\": \"brick\"}}, \"surface\": \"let s = oe_triplanar(params.slot, p.position, p.normal, 0.5, 4.0);\\nvar o = oe_surface(p);\\no.base = s.base * ramp(p.uv.x, 0.0);\\no.normal_tangent = oe_bump_height(s.alpha, p.uv, 0.3);\\nreturn o;\", \"mask\": \"return ramp(p.uv.y, 0.2);\", \"vertex\": \"var o = oe_vertex(v);\\no.offset = v.normal * 0.02;\\nreturn o;\"}"),
+]
+
+priv const SMALL_INSTANCES: [(str, str); 3] = [
+    ("dust-thick", "{\"parent\": \"dust\", \"params\": {\"amount\": 0.9, \"tint\": [0.5, 0.25, 2], \"grain\": \"\"}}"),
+    ("fence-red", "{\"parent\": \"fence\", \"color\": \"#aa2010\", \"cutoff\": 0.25, \"twoSided\": false}"),
+    ("glow-solid", "{\"parent\": \"glow\", \"blend\": \"masked\", \"unlit\": false, \"emission\": 0, \"shading\": {\"family\": \"skin\", \"skinSpecular\": 0.3}, \"maxDisplacementMeters\": 1.5, \"params\": {\"d_size\": -1, \"b_way\": [-0.0, 2.5, 1000.0]}}"),
+]
+
+fn small_materials() -> world.MaterialLibrary needs { std.test.Asserts } {
+    let texts = |all: [(str, str)]| {
+        let out = pe_codec.SortedMap.new<str>()
+        for i in 0u64..all.len() { let _ = out.insert(all[i].0.clone(), all[i].1.clone()) }
+        out
+    }
+    materials_of(texts(SMALL_FUNCTIONS), texts(SMALL_MASTERS), texts(SMALL_INSTANCES))
+}
+
+priv fn materials_of(functions: pe_codec.SortedMap<str>, masters: pe_codec.SortedMap<str>, instances: pe_codec.SortedMap<str>) -> world.MaterialLibrary needs { std.test.Asserts } {
+    let issues: Vec<world.Issue> = []
+    let l = world.MaterialLibrary.from_texts(functions, masters, instances, mut issues)
+    for i in issues { let _ = dbg("${i.path}: ${i.message}") }
+    assert issues.is_empty()
+    l
+}
+
+/// A layer for every name, without a table of surfaces.
+priv fn some_layer(id: str) -> u32 {
+    let b: [u8] = id
+    let a = 7u32
+    for i in 0u64..b.len() { a = (a * 31u32 + b[i].to_u32()) % world.NO_SURFACE_LAYER }
+    a
+}
+
+priv fn table_of(l: world.MaterialLibrary, ground: str, rows: u64) -> GameMaterialTable fails { KeepError, pe_gpu_abi.AbiError } {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    GameMaterialTable.new(mut k, l, ground, rows * 16u64)?
+}
+
+fn short_digest(b: [u8]) -> str {
+    let d = pe_codec.digest_bytes(b)
+    let hex = std.bytes.Bytes.new()
+    for k in 0u64..8u64 { hex.push_hex(d[k].to_u64(), 2u64, .Lower) }
+    hex.into_str_lossy()
+}
+
+priv fn value_after(kind: world.MaterialKind, n: u64, x: f32) -> world.MaterialValue {
+    match kind {
+        .Scalar => .Scalar(x - 0.5f32)
+        .Vec2 => .Vec2([x, -0.0f32])
+        .Vec3 => .Vec3([x, 1.0f32, 2.0f32])
+        .Vec4 => .Vec4([x, 1.0f32, 2.0f32, 3.0f32])
+        .Color => if n % 2u64 == 0u64 { .Text("#40ff10") } else { .Vec3([x, 0.5f32, 0.0f32]) }
+        .Surface => if n % 2u64 == 0u64 { .Text("other") } else { .Text("") }
+    }
+}
+
+priv fn slot_text(s: Option<[u32; 4]>) -> str { match s { .Some(w) => "Some([${w[0u64]}, ${w[1u64]}, ${w[2u64]}, ${w[3u64]}])", .None => "None" } }
+priv fn stamp_text(s: Option<u64>) -> str { match s { .Some(w) => "Some(${w})", .None => "None" } }
+
+/// Twelve frames in which materials move, actors lay values of their own over them and let go of
+/// them, and the project is read again: all that the table answers, as text.
+priv fn table_story(l: world.MaterialLibrary, ground: str, used: [str], limit: u64) -> str fails { KeepError, pe_gpu_abi.AbiError } {
+    let t = table_of(l, ground, limit)?
+    let out = ""
+    let ids: Vec<str> = [a.clone() for a in l.masters.keys_view()]
+    for a in l.instances.keys_view() { ids.push(a.clone()) }
+    let kept: Vec<OwnRows> = []
+    let moves = MaterialMoves {}
+    for frame in 0u32..12u32 {
+        moves.previous = moves.current.clone()
+        moves.current = pe_codec.SortedMap.new<pe_codec.SortedMap<world.MaterialValue>>()
+        if frame >= 3u32 && frame < 9u32 {
+            for n in 0u64..ids.len() {
+                if n % 3u64 != frame.to_u64() % 3u64 { continue }
+                let .Some(r) = l.resolve(ids[n]) else { continue }
+                let .Some(m) = l.masters.val_at_view(r.master) else { continue }
+                let set = pe_codec.SortedMap.new<world.MaterialValue>()
+                for i in 0u64..m.params.len() {
+                    if (i + frame.to_u64()) % 2u64 == 0u64 { continue }
+                    let .Some(p) = m.params.val_at_view(i) else { continue }
+                    let x = (n * 7u64 + i * 3u64 + frame.to_u64()).to_f32() * 0.125f32
+                    let _ = set.insert(m.params.keys_view()[i].clone(), value_after(p.kind, n, x))
+                }
+                let _ = moves.current.insert(ids[n].clone(), move set)
+            }
+        }
+        moves.alpha = [1.0f32, 0.25f32, 0.7f32][(frame % 3u32).to_u64()]
+        t.begin_frame(moves, used, |s| some_layer(s))
+        let bits = Vec.new<u8>()
+        for r in 0u64..t.rows() { for c in 0u64..4u64 { bits.push_u32_le(t.bits_at(r, c) ?? 0u32) } }
+        out.push("frame ${frame} rows ${t.rows()} ${short_digest(bits.view_of())} epoch ${t.epoch} ground ${t.terrain_master}\n")
+        for own in kept { out.push("${t.keeps(own)} ") }
+        out.push("\n")
+        for n in 0u64..ids.len() {
+            let .Some(r) = l.resolve(ids[n]) else { continue }
+            let .Some(m) = l.masters.val_at_view(r.master) else { continue }
+            out.push(" ${ids[n]} ${slot_text(t.slot(ids[n], .None, |s| some_layer(s)))} ${stamp_text(t.stamp(ids[n]))}\n")
+            if (n + frame.to_u64()) % 4u64 != 0u64 || frame > 9u32 { continue }
+            let own = pe_codec.SortedMap.new<world.MaterialValue>()
+            let _ = own.insert("nothing", .Scalar(1.0f32))
+            for i in 0u64..m.params.len() {
+                if (n + i) % 2u64 == 0u64 { continue }
+                let .Some(p) = m.params.val_at_view(i) else { continue }
+                let _ = own.insert(m.params.keys_view()[i].clone(), match p.kind {
+                    .Scalar => .Scalar((frame / 4u32).to_f32())
+                    .Surface => .Text("own")
+                    .Color => .Text("#010203")
+                    _ => .Vec2([-0.0f32, frame.to_f32()])
+                })
+            }
+            let .Some(s) = t.slot(ids[n], .Some(own), |s| some_layer(s)) else { continue }
+            let rows = t.own_rows(s[1u64])
+            if rows is .Some(r) { if kept.len() < 6u64 { kept.push(r) } }
+            let seen: Vec<u32> = []
+            t.surfaces(s[0u64], s[1u64], mut seen)
+            let list = ""
+            for i in 0u64..seen.len() { list.push("${if i > 0u64 { ", " } else { "" }}${seen[i]}") }
+            let own_text = match rows { .Some(r) => "Some((${r.set}, ${r.serial}))", .None => "None" }
+            out.push("  own [${s[0u64]}, ${s[1u64]}, ${s[2u64]}, ${s[3u64]}] ${own_text} ${t.slot_hash(s[0u64], s[1u64])} [${list}]\n")
+        }
+        if frame == 6u32 { t.refresh(l, ground) }
+    }
+    out
+}
+
+test "rows, words and stamps of twelve frames are those of the Rust build" {
+    let l = small_materials()
+    let used: Vec<str> = ["glow-solid", "glow-solid"]
+    let roomy = table_story(l, "dust-thick", used.view_of(), 8388608u64)?
+    assert roomy.starts_with("frame 0 rows ")
+    assert pe_codec.digest_str(roomy) == "491feb64b1edfdf68259118d7b9c8fdaa7770fcee8c929ab1bef69f9ea7edd8c"
+    // With 24 rows only some of the materials get their own.
+    assert pe_codec.digest_str(table_story(l, "dust-thick", used.view_of(), 24u64)?) == "2e0c346bd82f783caa5c6db9de1996a6253ab9fce5fe29ab8b9f64fe22b6c91c"
+}
+
+/// `rows` materials of one master, each with a number of its own.
+priv fn many_of(rows: u32) -> world.MaterialLibrary needs { std.test.Asserts } {
+    let instances = pe_codec.SortedMap.new<str>()
+    for i in 0u32..rows { let _ = instances.insert("a_unused_${1000u32 + i}", "{\"parent\": \"m_prop\", \"params\": {\"v\": ${100u32 + i}}}") }
+    let _ = instances.insert("z_active_hero", "{\"parent\": \"m_prop\", \"params\": {\"v\": 0.3125}}")
+    let masters = pe_codec.SortedMap.new<str>()
+    for (id, v) in [("m_ground", 7u32), ("m_prop", 42u32)] {
+        let _ = masters.insert(id.clone(), "{\"params\": {\"v\": {\"kind\": \"scalar\", \"default\": ${v}}}, \"surface\": \"var o = oe_surface(p); o.roughness = params.v; return o;\"}")
+    }
+    materials_of(pe_codec.SortedMap.new<str>(), masters, instances)
+}
+
+priv fn number_at(t: GameMaterialTable, row: u32) -> f32 { std.f32.from_bits(t.bits_at(row.to_u64(), 0u64) ?? 0u32) }
+
+priv fn first_row(mut t: GameMaterialTable, id: str) -> u32 { match t.slot(id, .None, |_| 0u32) { .Some(s) => s[1u64], .None => 0u32 } }
+
+test "materials without room take the rows of their master, and never the row of the ground" {
+    let l = many_of(2500u32)
+    let t = table_of(l, "", world.MAX_MATERIAL_ROWS)?
+    t.begin_frame(MaterialMoves {}, ["z_active_hero"], |_| world.NO_SURFACE_LAYER)
+    assert t.rows() == world.MAX_MATERIAL_ROWS
+    assert number_at(t, first_row(mut t, "z_active_hero")) == 0.3125f32
+    let master = first_row(mut t, "m_prop")
+    assert number_at(t, master) == 42.0f32
+    assert first_row(mut t, "a_unused_3499") == master
+    assert number_at(t, first_row(mut t, "a_unused_1000")) == 100.0f32
+    for id in ["m_ground", "a_unused_1000", "a_unused_2000", "a_unused_3000", "z_active_hero"] { assert first_row(mut t, id) >= FIRST_PARAM_ROW }
+    for row in 0u64..FIRST_PARAM_ROW.to_u64() { for k in 0u64..4u64 { assert t.bits_at(row, k) == .Some(0u32) } }
+    // One that nothing shows finds no room, however early its name comes.
+    t.begin_frame(MaterialMoves {}, ["a_unused_3499"], |_| world.NO_SURFACE_LAYER)
+    assert number_at(t, first_row(mut t, "a_unused_3499")) == 2599.0f32
+    assert first_row(mut t, "z_active_hero") == first_row(mut t, "m_prop")
+}
+
+test "equal rows are kept once, and a material without parameters reads the empty ones" {
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("m", "{\"params\": {\"v\": {\"kind\": \"vec4\", \"default\": [0.25, 0.5, 0.75, 1]}, \"w\": {\"kind\": \"vec4\", \"default\": [1, 2, 3, 4]}}, \"surface\": \"var o = oe_surface(p); o.base = params.v.xyz * params.w.x; return o;\"}")
+    let _ = masters.insert("none", "{\"surface\": \"return oe_surface(p);\"}")
+    let instances = pe_codec.SortedMap.new<str>()
+    for i in 0u32..500u32 { let _ = instances.insert("same_${i}", "{\"parent\": \"m\"}") }
+    let l = materials_of(pe_codec.SortedMap.new<str>(), masters, instances)
+    let t = table_of(l, "", 3000u64)?
+    t.begin_frame(MaterialMoves {}, [], |_| 0u32)
+    assert t.rows() == FIRST_PARAM_ROW.to_u64() + 2u64
+    for i in 0u32..500u32 { assert first_row(mut t, "same_${i}") == FIRST_PARAM_ROW }
+    assert first_row(mut t, "none") == ZERO_PARAM_ROW
+}
