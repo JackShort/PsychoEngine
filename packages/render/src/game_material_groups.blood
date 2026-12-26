@@ -1,0 +1,250 @@
+/// What the programs of a game's materials read, as one group for each program in use, and the draws
+/// that need no pass of their own.
+///
+/// Port of the parts about custom materials in `SteadyBindings` and `custom_refract_groups` of
+/// `crates/render/src/render.rs`.
+namespace pe_render
+
+@derive(Eq, Show)
+pub enum MaterialGroupError {
+    /// A program reads this binding, and the caller gave nothing for it.
+    Missing { binding: u32, reader: str }
+}
+
+/// The bindings of group 0 that a program reads.
+fn MaterialPass.bindings(p: MaterialPass, r: world.MasterReads, e: MaterialEnv) -> Vec<u32> {
+    // The vertex stage of a model
+    let model: [u32; 4] = [14u32, 15u32, 26u32, 60u32]
+    let out: Vec<u32> = [0u32]
+    let surfaces = true
+    let params = r.vertex_params
+    match p {
+        .Solid => { surfaces = false }
+        .ShadowNear => { surfaces = false }
+        .ShadowFar => { surfaces = false }
+        .Note => { surfaces = false }
+        .NoteLate => { surfaces = false }
+        _ => {}
+    }
+    if p != .Ground { for b in model { out.push(b) } }
+    if !surfaces {
+        if p == .Solid && e.signals.feedback { for b in [29u32, 42u32] { out.push(b) } }
+    } else if p.slot() >= FIRST_LIT {
+        params = r.surface_params || (p != .Ground && r.vertex_params)
+        for b in [3u32, 6u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 22u32, 23u32, 28u32, 29u32, 32u32, 33u32, 34u32, 37u32, 39u32, 44u32, 45u32, 46u32, 47u32] { out.push(b) }
+        if e.pictures { for b in [52u32, 53u32] { out.push(b) } }
+        if e.signals.baked {
+            if p == .LitPlain || p == .LitDeep || p == .LitLiving || p == .LitHair { for b in [61u32, 62u32] { out.push(b) } }
+            out.push(63u32)
+        }
+        if e.rays { for b in [58u32, 59u32] { out.push(b) } }
+    } else {
+        for b in [9u32, 10u32, 12u32] { out.push(b) }
+        if p == .Model || p == .Layer || p == .Fill || p == .FillPlain {
+            for b in [8u32, 11u32, 29u32] { out.push(b) }
+            params = r.surface_params || r.vertex_params
+        } else {
+            if p == .Holes && e.signals.feedback { out.push(29u32) }
+            if r.mask_surfaces { out.push(11u32) }
+            params = r.vertex_params || r.mask_params
+        }
+    }
+    if surfaces && e.detail { for b in [35u32, 36u32] { out.push(b) } }
+    if surfaces && e.signals.feedback { for b in [40u32, 41u32, 42u32, 43u32] { out.push(b) } }
+    if params { out.push(16u32) }
+    out
+}
+
+/// Of all that a caller has to give, the entries with these bindings.
+fn entries_for(reads: [pe_gpu_abi.BindGroupEntry], bindings: [u32], reader: str) -> Vec<pe_gpu_abi.BindGroupEntry> fails { MaterialGroupError } {
+    let out: Vec<pe_gpu_abi.BindGroupEntry> = []
+    for i in 0u64..bindings.len() {
+        let found = false
+        for k in 0u64..reads.len() {
+            if reads[k].binding != bindings[i] { continue }
+            out.push(reads[k])
+            found = true
+            break
+        }
+        if !found { fail .Missing { binding: bindings[i], reader: reader.clone() } }
+    }
+    out
+}
+
+/// Which frame block a set of groups reads, and so which passes it is for.
+@derive(Copy, Eq, Show)
+pub enum MaterialScope {
+    /// That of the picture, which also has the first two maps of the sun
+    Scene
+    /// That of what the player holds
+    Held
+    /// That of any other shadow map
+    Shadows
+}
+
+priv fn MaterialScope.has(s: MaterialScope, p: MaterialPass) -> bool {
+    match s {
+        .Scene => p != .Held
+        .Held => p == .Held || p == .Model || p == .Solid || p == .Holes || p == .Tags || p == .LitPlain || p == .LitDeep || p == .LitLiving || p == .LitHair
+        .Shadows => p == .ShadowNear || p == .HolesNear
+    }
+}
+
+/// The groups of all masters that read one frame block.
+pub struct MaterialGroups {
+    scope: MaterialScope
+    /// By the number of the master less one, then by the slot of the pass
+    made: Vec<Vec<Option<pe_gpu_abi.BindGroup>>>
+    /// Those of the scene behind see-through surfaces, for `Blend`, `BlendUnlit` and `Held`
+    behind: Vec<[Option<pe_gpu_abi.BindGroup>; 3]>
+    generation: u64
+}
+
+pub fn MaterialGroups.new(scope: MaterialScope) -> MaterialGroups { MaterialGroups { scope, made: [], behind: [], generation: 0u64 } }
+
+/// Whether they were made for the programs in use.
+pub fn MaterialGroups.fit(g: MaterialGroups, p: MaterialPrograms) -> bool { g.generation == p.generation && g.made.len() == p.active.len() }
+
+priv fn MaterialGroups.empty(mut g: MaterialGroups, mut k: Keeper) {
+    let leases = Vec.new<gpu.ResourceId>()
+    for i in 0u64..g.made.len() { for j in 0u64..g.made[i].len() { if g.made[i][j] is .Some(one) { leases.push(one.lease) } } }
+    for i in 0u64..g.behind.len() { for j in 0u64..3u64 { if g.behind[i][j] is .Some(one) { leases.push(one.lease) } } }
+    k.let_go(leases.view_of())
+    g.made.clear()
+    g.behind.clear()
+}
+
+/// Makes them anew, when the programs have changed or anything that they read. `reads` holds an entry
+/// for every binding that a program can ask for, `scene` the entries 0 to 2 of the scene behind
+/// see-through surfaces: its picture, its depth (one texel for what the player holds) and a sampler
+/// between texels and levels. Groups for shadows need no scene.
+pub fn MaterialGroups.make(
+    mut g: MaterialGroups, mut k: Keeper, p: MaterialPrograms, reads: [pe_gpu_abi.BindGroupEntry], scene: [pe_gpu_abi.BindGroupEntry],
+) fails { MaterialGroupError, pe_gpu_abi.AbiError } {
+    g.empty(mut k)
+    g.generation = p.generation
+    for i in 0u64..p.active.len() {
+        let number = p.active[i].plan.number
+        let own = p.active[i].plan.shader.reads
+        let row = Vec.filled<Option<pe_gpu_abi.BindGroup>>(PASSES.len(), .None)
+        let behind: [Option<pe_gpu_abi.BindGroup>; 3] = [.None, .None, .None]
+        for pass in PASSES {
+            if !g.scope.has(pass) { continue }
+            let .Some(program) = p.program(number, pass) else { continue }
+            let entries = entries_for(reads, pass.bindings(own, p.env).view_of(), p.active[i].plan.shader.id)?
+            row[pass.slot()] = .Some(k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?)
+            if pass == .Blend || pass == .BlendUnlit || pass == .Held {
+                behind[pass.slot() - 18u64] = .Some(k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, scene)?)
+            }
+        }
+        g.made.push(move row)
+        g.behind.push(behind)
+    }
+}
+
+pub fn MaterialGroups.group(g: MaterialGroups, master: u32, pass: MaterialPass) -> Option<pe_gpu_abi.BindGroup> {
+    if master == 0u32 || master.to_u64() > g.made.len() { return .None }
+    g.made[master.to_u64() - 1u64][pass.slot()]
+}
+
+/// Sets the program of a master and what it reads. False if it has none, and then nothing is set.
+pub fn MaterialGroups.bind(g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, p: MaterialPrograms, master: u32, pass: MaterialPass) -> bool {
+    let .Some(program) = p.program(master, pass) else { return false }
+    let .Some(group) = g.group(master, pass) else { return false }
+    let see_through = pass == .Blend || pass == .BlendUnlit || pass == .Held
+    let behind: Option<pe_gpu_abi.BindGroup> = if see_through { g.behind[master.to_u64() - 1u64][pass.slot() - 18u64] } else { .None }
+    if see_through && behind is .None { return false }
+    e.set_render_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    if behind is .Some(b) { e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, b, []) }
+    true
+}
+
+/// Draws the ranges that are not in the thin G-buffer, in the pass that lights surfaces. A master
+/// without the program for its kind takes the plain one. `pieces` draws all of a range.
+pub fn MaterialGroups.draw_lit(g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, p: MaterialPrograms, ranges: [MaterialRange], pieces: |mut pe_gpu_abi.CommandEncoder, u64| -> ()) {
+    for i in 0u64..ranges.len() {
+        if ranges[i].deferred { continue }
+        if g.bind(mut e, p, ranges[i].master, ranges[i].lit_pass()) || g.bind(mut e, p, ranges[i].master, .LitPlain) { pieces(mut e, i) }
+    }
+}
+
+/// Draws single pieces one after the other, each with the program of its master, which it leaves in
+/// place for the next one. Pieces whose master lacks the program are left out.
+pub fn MaterialGroups.draw_each(
+    g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, p: MaterialPrograms, masters: [u32], pass: MaterialPass, pieces: |mut pe_gpu_abi.CommandEncoder, u64| -> (),
+) {
+    let set = 0u32
+    for i in 0u64..masters.len() {
+        if masters[i] != set {
+            if !g.bind(mut e, p, masters[i], pass) { continue }
+            set = masters[i]
+        }
+        pieces(mut e, i)
+    }
+}
+
+/// Whether a range takes notes in a frame that does.
+pub fn MaterialGroups.notes(g: MaterialGroups, p: MaterialPrograms, r: MaterialRange) -> bool {
+    r.may_note() && p.program(r.master, .Note) is .Some(_) && g.group(r.master, .Note) is .Some(_)
+}
+
+/// Draws what draws once into the depth, with a note per pixel. It comes after everything else in the
+/// depth, so that no note is left where that is in front. With `late`, it adds what the first depth
+/// of the frame shows to be in sight after all. `pieces` draws all of a range that belongs here.
+pub fn MaterialGroups.record_notes(
+    g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, n: SurfaceNotes, p: MaterialPrograms, ranges: [MaterialRange], late: bool
+    pieces: |mut pe_gpu_abi.CommandEncoder, u64| -> (),
+) {
+    n.begin(mut e, late)
+    for i in 0u64..ranges.len() {
+        if !g.notes(p, ranges[i]) { continue }
+        if g.bind(mut e, p, ranges[i].master, if late { .NoteLate } else { .Note }) { pieces(mut e, i) }
+    }
+    e.end_render_pass()
+}
+
+/// The masters of these ranges that take notes, each once, as `SurfaceNotes.fit` and
+/// `SurfaceNotes.fill` want them. Ranges of the same master have to stand together.
+pub fn MaterialGroups.noted(g: MaterialGroups, p: MaterialPrograms, ranges: [MaterialRange]) -> Vec<NotedMaster> {
+    let out: Vec<NotedMaster> = []
+    let last = 0u32
+    for i in 0u64..ranges.len() {
+        let master = ranges[i].master
+        if master == last || !g.notes(p, ranges[i]) { continue }
+        let (Some(a), Some(b)) = (p.program(master, .Fill), p.program(master, .FillPlain)) else { continue }
+        let (Some(c), Some(d)) = (g.group(master, .Fill), g.group(master, .FillPlain)) else { continue }
+        last = master
+        out.push(NotedMaster { master, fill: [a, b], groups: [c, d] })
+    }
+    out
+}
+
+/// Writes the surfaces of all ranges into the thin G-buffer, over the finished depth. With `noting`,
+/// `SurfaceNotes.fill` has given some of them already. `pieces` draws all of a range.
+pub fn MaterialGroups.record_surfaces(
+    g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, t: ThinSurfaces, depth: pe_gpu_abi.ImageView, p: MaterialPrograms, ranges: [MaterialRange], noting: bool
+    pieces: |mut pe_gpu_abi.CommandEncoder, u64| -> (),
+) {
+    let any = false
+    for i in 0u64..ranges.len() { if ranges[i].deferred && !(noting && g.notes(p, ranges[i])) { any = true } }
+    if ranges.is_empty() || (noting && !any) { return }
+    e.begin_wide_pass("custom material gbuffer", t.colors(noting), .Some(pe_gpu_abi.PassDepth { view: depth.id, load: pe_gpu_abi.LOAD_KEEP, read_only: true }), pe_gpu_abi.PassExtra {})
+    for i in 0u64..ranges.len() {
+        if !ranges[i].deferred || (noting && g.notes(p, ranges[i])) { continue }
+        if g.bind(mut e, p, ranges[i].master, .Model) { pieces(mut e, i) }
+    }
+    e.end_render_pass()
+}
+
+/// Gathers the layers that lie on those surfaces. Later ones cover earlier ones, so the farthest come
+/// first. `masters` has the master of each piece, and `pieces` draws one.
+pub fn MaterialGroups.record_layers(
+    g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, t: ThinSurfaces, depth: pe_gpu_abi.ImageView, p: MaterialPrograms, masters: [u32]
+    pieces: |mut pe_gpu_abi.CommandEncoder, u64| -> (),
+) {
+    if !t.layered { return }
+    e.begin_wide_pass("layers on surfaces", t.layer_colors().view_of(), .Some(pe_gpu_abi.PassDepth { view: depth.id, load: pe_gpu_abi.LOAD_KEEP, read_only: true }), pe_gpu_abi.PassExtra {})
+    g.draw_each(mut e, p, masters, .Layer, pieces)
+    e.end_render_pass()
+}

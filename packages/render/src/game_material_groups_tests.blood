@@ -1,0 +1,70 @@
+/// Tests of what the programs of a game's materials read. The card makes each layout from the code
+/// that a stage reaches, so a group has to hold exactly that.
+namespace pe_render
+
+/// The bindings of group 0 that these stages reach, in order.
+priv fn bindings_reached(text: str, stages: [str]) -> Vec<u32> needs { std.test.Asserts } {
+    let out: Vec<u32> = []
+    let made = WgslOutline.of(text)
+    assert !(made is .None)
+    let .Some(o) = made else { return out }
+    let (reached, open) = (Vec.filled<bool>(o.functions.len(), false), Vec.new<u32>())
+    for i in 0u64..stages.len() { if o.function(stages[i]) is .Some(at) { open.push(at) } else if !stages[i].is_empty() { assert false } }
+    let words = pe_codec.SortedMap.new<bool>()
+    while open.len() > 0u64 {
+        let i = (open.pop() catch { NotFound => 0u32 }).to_u64()
+        if reached[i] { continue }
+        reached[i] = true
+        for u in o.functions[i].uses { open.push(u) }
+        let b: [u8] = o.code
+        for part in [o.functions[i].body, o.functions[i].takes] {
+            let at = part.at
+            while at < part.end {
+                if !is_word_byte(b[at]) { at += 1u64; continue }
+                let end = at
+                while end < part.end && is_word_byte(b[end]) { end += 1u64 }
+                let _ = words.insert(o.code[at..end].clone(), true)
+                at = end
+            }
+        }
+    }
+    let rest = o.code.clone()
+    let mark = "@group(0) @binding("
+    while place(rest, mark) is .Some(at) {
+        rest = rest[at + mark.len..rest.len].clone()
+        let shut = place(rest, ")") ?? 0u64
+        let number = std.num.parse_u32(rest[0u64..shut]) ?? 9999u32
+        let (name_ends, var) = (place(rest, ":") ?? 0u64, place(rest, "var") ?? 0u64)
+        let name = std.text.trim(rest[var + 3u64..name_ends])
+        if name.starts_with("<") { name = std.text.trim(name[(place(name, ">") ?? 0u64) + 1u64..name.len]) }
+        if words.contains(name) { out.push(number) }
+    }
+    out.sort_by(|a: u32, b: u32| a.cmp(b))
+    out
+}
+
+test "a program's group holds what its code reads, and nothing else" {
+    let l = small_materials()
+    let baked = Signals { baked: true, feedback: true }
+    for env in [
+        MaterialEnv {}, MaterialEnv { signals: Signals { feedback: true } }, MaterialEnv { detail: true, pictures: true }, MaterialEnv { rays: true }
+        MaterialEnv { signals: baked, detail: true, pictures: true, rays: true }
+    ] {
+        let hosts = MaterialHosts.new(ForwardText { detail: env.detail, tiles: env.signals.feedback, pictures: env.pictures }, env.signals, .None)?
+        for i in 0u64..l.masters.len() {
+            if l.master_number(i) == 0u32 { continue }
+            let m = l.shader_of(l.masters.keys_view()[i])?
+            let (thin, lit) = (hosts.thin_text(m)?, hosts.lit_text(m, env.rays)?)
+            let noted = noted_text(thin, env.signals.feedback)?
+            for pass in PASSES {
+                let (vertex, fragment) = pass.stages(env.signals)
+                let text = if pass.slot() >= FIRST_LIT { lit } else if pass.need() == NEED_NOTES { noted } else { thin }
+                let given = pass.bindings(m.reads, env)
+                given.sort_by(|a: u32, b: u32| a.cmp(b))
+                let reached = bindings_reached(text, [vertex, fragment])
+                if given != reached { let _ = dbg("${m.id} ${pass} ${env.signals.mask()} given ${given} reached ${reached}") }
+                assert given == reached && given[0] == 0u32
+            }
+        }
+    }
+}
