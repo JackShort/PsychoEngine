@@ -1,0 +1,132 @@
+/// What the cut and the pieces hand to a pass is drawn as often as they say.
+namespace pe.ffi.wgpu
+
+/// A pass that counts for each row of an instance how many triangles are drawn with it. Every
+/// triangle covers the whole picture of 16 pixels.
+struct TriangleCount { pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, seen: pe_gpu_abi.Buffer, onto: pe_gpu_abi.ImageView }
+
+/// The row stands at the start of each instance of `stride` bytes.
+fn CutRig.counter(mut r: CutRig, rows: u64, stride: u32) -> TriangleCount fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let code = "@group(0) @binding(0) var<storage, read_write> seen: array<atomic<u32>>;\nstruct Out { @builtin(position) at: vec4f, @location(0) @interpolate(flat) row: u32 }\n@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) row: u32) -> Out {\n  let k = (i & 1023u) % 3u;\n  return Out(vec4f(f32(k & 1u) * 4. - 1., f32(k >> 1u) * 4. - 1., 0., 1.), row);\n}\n@fragment fn fs(in: Out) -> @location(0) vec4f { atomicAdd(&seen[in.row], 1u); return vec4f(1.); }"
+    let module = r.k.dev.create_shader_module("count triangles", code)?
+    let pipeline = r.k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "count triangles", vertex: module, vertex_entry: "vs", fragment: .Some(module), fragment_entry: "fs", targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R32FLOAT }]
+        buffers: [pe_gpu_abi.VertexLayout { stride, step: pe_gpu_abi.STEP_INSTANCE, attributes: [pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_UINT32, offset: 0u32, location: 0u32 }] }]
+    })?
+    let seen = r.k.buffer(.Rest, "triangles", rows * 4u64, STORED)?
+    let (_, onto) = r.k.seen(.Rest, "onto", pe_gpu_abi.ImageDesc { width: 4u32, height: 4u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT }, pe_gpu_abi.VIEW_2D)?
+    TriangleCount { pipeline, group: r.k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, seen)])?, seen, onto }
+}
+
+fn TriangleCount.begin(t: TriangleCount, mut e: pe_gpu_abi.CommandEncoder) {
+    e.begin_wide_pass("count triangles", [pe_gpu_abi.PassColor { view: t.onto.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(t.pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.group, [])
+}
+
+fn TriangleCount.told(t: TriangleCount, mut r: CutRig) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let all = r.read([t.seen])?
+    [n / 16u32 for n in all[0u64]]
+}
+
+test "placements are drawn with their own instance, first, late and into shadows" {
+    provide { WgpuRaw } {
+        let .Some(s) = SheetRig.of([sheet_away(0.0f32, 4.0f32), sheet_away(1.5f32, 5.0f32), sheet_away(40.0f32, 4.0f32)], [], SHEET_LEVEL, 0u32)? else { return }
+        defer { WgpuRaw.context_destroy(s.r.ctx) }
+        let before = { x: f32, _: f32 => if x < 0.55f32 { 0.035f32 } else { 0.0f32 } }
+        let behind = { x: f32, _: f32 => if x < 0.45f32 { 0.035f32 } else { 0.0f32 } }
+        let seen = s.look(false, before, behind)?
+        assert !seen.late[0u64].is_empty() && seen.first[2u64].is_empty()
+        // The rows of the instances name 5, 6 and 7, and have more after that.
+        let instances = s.r.words("instances", [5u32, 99u32, 6u32, 99u32, 7u32, 99u32], gpu.BUF_VERTEX)?
+        let count = s.r.counter(16u64, 8u32)?
+        let style = pe_render.CutStyle { master: 1u32, deferred: true }
+        // As a picture goes: a run, its draws, the other run, and what came late.
+        let from = pe_render.CutSources { uniform: s.uniform, indices: s.source }
+        let first = pe_render.CutDepth { depth: s.r.tiles(256u32, before)?, wide: s.r.tiles(32u32, before)? }
+        let second = pe_render.CutDepth { depth: s.r.tiles(256u32, behind)?, wide: s.r.tiles(32u32, behind)? }
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.clear_buffer(count.seen, 0u32, 0u32)
+        s.cuts.by_clumps(true)
+        for again in ([false, true]) {
+            s.cuts.clear(mut e, again)
+            e.begin_compute_pass("cut")
+            s.cuts.encode(mut s.r.k, mut e, from, if again { second } else { first }, again, 0u64)?
+            e.end_compute_pass()
+            count.begin(mut e)
+            if again { s.cuts.draw_late(mut e, instances, 8u32, style) } else {
+                s.cuts.draw(mut e, instances, 8u32, .Some(style))
+                s.cuts.draw(mut e, instances, 8u32, .Some(pe_render.CutStyle {}))
+            }
+            e.end_render_pass()
+        }
+        s.r.run(e)?
+        let told = count.told(mut s.r)?
+        for row in 0u64..16u64 {
+            let k = std.u64.saturating_sub(row, 5u64)
+            let wanted = if row >= 5u64 && row < 8u64 { seen.first[k].len() + seen.late[k].len() } else { 0u64 }
+            std.test.assert_eq("row $row", told[row], wanted.to_u32())
+        }
+        // Casters are whole levels wherever they stand, each with a number of its own.
+        let casts: Vec<pe_render.CutCast> = [pe_render.CutCast { job: k, drawn: true, matrix: s.places[k], wind: false } for k in 0u64..3u64]
+        s.cuts.cast(mut s.r.k, casts)?
+        let ids = s.r.words("ids", [3u32, 4u32, 9u32], gpu.BUF_VERTEX)?
+        let single = s.r.counter(16u64, 4u32)?
+        let next = pe_gpu_abi.CommandEncoder.new()
+        s.cuts.encode_casters(mut s.r.k, mut next, pe_render.CutSources { uniform: s.uniform, indices: s.source }, .None)?
+        next.clear_buffer(single.seen, 0u32, 0u32)
+        single.begin(mut next)
+        s.cuts.draw_casters(mut next, ids, [pe_render.CastDraw { job: 0u64, instance: 2u32 }, pe_render.CastDraw { job: 2u64, instance: 1u32 }])
+        next.end_render_pass()
+        s.r.run(next)?
+        let .Some(own) = s.cuts.caster_tables() else { assert false; return }
+        let draws = s.r.read([own.commands])?
+        let cast = single.told(mut s.r)?
+        assert draws[0u64][0u64] > 0u32 && cast[9u64] == draws[0u64][0u64] / 3u32 && cast[4u64] == draws[0u64][10u64] / 3u32
+        assert cast[3u64] == 0u32
+    }
+}
+
+test "pieces in sight are drawn with their rows" {
+    let (draws, boxes) = boxes_all_over()
+    assert boxes.len() == 2960u64
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let b = pe_render.Behind.new(mut r.k)?
+        let z = pe_render.CutDepth { depth: r.squares(128u32, 96u32, 1u32, 0u32)?, wide: r.squares(16u32, 12u32, 8u32, 0u32)? }
+        let eye = pe_math.Vec3.zero()
+        let f = frame_bytes(plain_clip(eye), eye, 1024.0f32, 512.0f32)
+        f.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(1024.0f32, 768.0f32, 0.0f32, 0.0f32))
+        let uniform = r.k.filled(.Rest, "frame", gpu.BUF_UNIFORM, f.bytes.view_of())?
+        let indices = r.words("indices", [i % 3u32 for i in 0u32..200_000u32], gpu.BUF_INDEX)?
+        // It pays from the first look on.
+        b.hear(0u64, Vec.filled<u8>(16u64, 127u8).view_of())
+        b.prepare(mut r.k, draws, boxes, true)?
+        assert b.culls()
+        let count = r.counter(3000u64, 4u32)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        b.clear(mut e)
+        for late in ([false, true]) {
+            e.begin_compute_pass("pieces")
+            b.encode(mut r.k, mut e, uniform, z, late)?
+            e.end_compute_pass()
+        }
+        e.clear_buffer(count.seen, 0u32, 0u32)
+        count.begin(mut e)
+        e.set_index_buffer(indices, .U32, 0u32, 0u32)
+        // Draws 10 to 19 only.
+        b.draw(mut e, 10u64, 20u64, .Seen)
+        e.end_render_pass()
+        r.run(e)?
+        let .Some((lists, rows)) = b.listed(.Seen) else { assert false; return }
+        let read = r.read([lists, rows])?
+        let wanted: Vec<u32> = Vec.filled<u32>(3000u64, 0u32)
+        for i in 10u64..20u64 {
+            let at = (draws[i].first_instance - 7u32).to_u64()
+            for k in at..at + read[0u64][i * 5u64 + 1u64].to_u64() { wanted[read[1u64][k].to_u64()] = draws[i].indices / 3u32 }
+        }
+        assert count.told(mut r)? == wanted
+        assert wanted.any({ n: u32 => n > 0u32 })
+    }
+}
