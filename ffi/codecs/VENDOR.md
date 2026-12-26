@@ -16,3 +16,5 @@ All 4 native codecs in `pe.ffi.codecs` are live with zero unvendored stubs:
 - `vendor/ufbx/ufbx.h`: `a8f1be40a76b3340a9ba3af4d9a8f28526cc48f7f7d93138cc3422499f8c2f04`
 - `vendor/ufbx/ufbx.c`: `27e1d257c801ec420732f575c86b276f41bef2530adf233d0148af4509731114`
 - `vendor/miniaudio/miniaudio.h`: `6b2029714f8634c4d7c70cc042f45074e0565766113fc064f20cd27c986be9c9`
+
+`scripts/native_libraries.py` builds the meshoptimizer library from these sources into `vendor/<platform>/lib`, for macOS, Linux and Windows. A library for one platform is built on a computer of that kind.
