@@ -69,6 +69,13 @@ priv fn hull_ask(shape: Shape, at: [f32; 3], way: [f32; 3]) -> PhysicsQuery {
     .Sweep { shape: shape.clone_shape(), translation: at, rotation: IDENTITY_QUAT, displacement: way, filter: f }
 }
 
+/// A ray of 9 metres straight down
+priv fn hull_ray(from: [f32; 3]) -> PhysicsQuery {
+    let f = QueryFilter.default()
+    f.terrain = false
+    .Ray { origin: from, direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32, filter: f }
+}
+
 test "solids that are open, turned inside out or dented are refused" {
     let one = [1.0f32, 1.0f32, 1.0f32]
     let here = [0.0f32, 0.0f32, 0.0f32]
@@ -187,20 +194,23 @@ test "rays and sweeps meet solids where they are" {
     let w = hull_space()
     let both = hull_pair(hull_block(one, [-1.0f32, 0.0f32, 0.0f32]), hull_block(one, [1.0f32, 0.0f32, 0.0f32]))
     assert w.insert("both", hull_body(both, .Static, 1.0f32), here, IDENTITY_QUAT) is .Ok(_)
-    let point: Shape = .Sphere { radius: 0.0f32 }
     // A ray along the seam goes in between the two parts
     let from: [f32; 3] = [0.0f32, 5.0f32, 0.0f32]
     let down: [f32; 3] = [0.0f32, -9.0f32, 0.0f32]
-    for shape in [point.clone_shape(), .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }, hull_block([0.5f32, 0.5f32, 0.5f32], here)] {
-        let half = if shape is .Sphere { .. } { 0.0f32 } else { 0.5f32 }
-        let .Ok(hits) = w.query(Terrain.default(), hull_ask(shape, from, down)) else { assert false; return }
+    let looks: [(PhysicsQuery, f32); 3] = [
+        (hull_ray(from), 0.0f32), (hull_ask(.Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }, from, down), 0.5f32),
+        (hull_ask(hull_block([0.5f32, 0.5f32, 0.5f32], here), from, down), 0.5f32),
+    ]
+    for i in 0u64..3u64 {
+        let half = looks[i].1
+        let .Ok(hits) = w.query(Terrain.default(), looks[i].0) else { assert false; return }
         assert hits.len() == 1u64
         assert std.f32.abs(hits[0u64].distance - (4.0f32 - half)) < 1.0e-5f32
         assert std.f32.abs(hits[0u64].normal[1u64] - 1.0f32) < 1.0e-6f32
         assert hits[0u64].part is .Some(_)
     }
     // Beside it there is nothing
-    let .Ok(none) = w.query(Terrain.default(), hull_ask(point, [2.1f32, 5.0f32, 0.0f32], down)) else { assert false; return }
+    let .Ok(none) = w.query(Terrain.default(), hull_ray([2.1f32, 5.0f32, 0.0f32])) else { assert false; return }
     assert none.is_empty()
 }
 
