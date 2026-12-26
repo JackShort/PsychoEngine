@@ -21,7 +21,7 @@ priv fn ended(attempts: u32, out: str, exit: std.sys.Exit, err: str) -> JobEnd {
 }
 
 /// `done JSON`, `again` or `CODE|MESSAGE|DETAIL|RECOVERY`.
-priv fn told(end: JobEnd) -> str {
+priv fn what_ended(end: JobEnd) -> str {
     match end {
         .Done { result_json } => "done ${result_json}"
         .Again => "again"
@@ -31,27 +31,27 @@ priv fn told(end: JobEnd) -> str {
 
 test "a result counts only from a process that ended well" {
     let out = "{\"progress\":{}}\n{\"result\":{\"build\":\"b1\"}}\n"
-    assert told(ended(1u32, out, .Code { code: 0u8 }, "a warning")) == "done {\"build\":\"b1\"}"
-    assert told(ended(1u32, out, .Code { code: 3u8 }, "")) == "again"
-    assert told(ended(1u32, out, .Signal { number: 11u8 }, "")) == "again"
-    assert told(ended(1u32, out, .Unknown, "")) == "again"
-    assert told(ended(2u32, out, .Code { code: 3u8 }, "")).starts_with("worker_crashed|")
+    assert what_ended(ended(1u32, out, .Code { code: 0u8 }, "a warning")) == "done {\"build\":\"b1\"}"
+    assert what_ended(ended(1u32, out, .Code { code: 3u8 }, "")) == "again"
+    assert what_ended(ended(1u32, out, .Signal { number: 11u8 }, "")) == "again"
+    assert what_ended(ended(1u32, out, .Unknown, "")) == "again"
+    assert what_ended(ended(2u32, out, .Code { code: 3u8 }, "")).starts_with("worker_crashed|")
 }
 
 test "what a process says is wrong is not tried again" {
     let out = "{\"error\":{\"code\":\"rights\",\"message\":\"Not allowed\",\"recovery\":\"Take it out\"}}\n"
     let exits: [std.sys.Exit; 3] = [.Code { code: 0u8 }, .Code { code: 1u8 }, .Signal { number: 9u8 }]
     for i in 0u64..3u64 {
-        assert told(ended(1u32, out, exits[i], "")) == "rights|Not allowed|{}|Take it out"
+        assert what_ended(ended(1u32, out, exits[i], "")) == "rights|Not allowed|{}|Take it out"
     }
 }
 
 test "a wrong line fails at once, half a line counts as a crash" {
-    let wrong = told(ended(1u32, "hello\n", .Signal { number: 9u8 }, ""))
+    let wrong = what_ended(ended(1u32, "hello\n", .Signal { number: 9u8 }, ""))
     assert wrong.starts_with("worker_output|The process of this job wrote a line that says neither progress, result nor error: hello|")
     assert wrong.contains("{\"exit\":\"signal 9\",\"log\":\".engine/work/job_a.log\"}")
-    assert told(ended(1u32, "{\"result\":{}}\n{\"result\":{}}\n", .Code { code: 0u8 }, "")).starts_with("worker_output|")
-    assert told(ended(1u32, "{\"progress\":{}}\n{\"resu", .Signal { number: 11u8 }, "")) == "again"
+    assert what_ended(ended(1u32, "{\"result\":{}}\n{\"result\":{}}\n", .Code { code: 0u8 }, "")).starts_with("worker_output|")
+    assert what_ended(ended(1u32, "{\"progress\":{}}\n{\"resu", .Signal { number: 11u8 }, "")) == "again"
 }
 
 test "a job whose worker crashes twice fails with the reason" {
@@ -79,7 +79,7 @@ test "a job whose worker crashes twice fails with the reason" {
 }
 
 test "a crash without a word says so" {
-    assert told(ended(2u32, "", .Signal { number: 11u8 }, " \n")).contains("signal 11. It wrote nothing about the reason.|")
+    assert what_ended(ended(2u32, "", .Signal { number: 11u8 }, " \n")).contains("signal 11. It wrote nothing about the reason.|")
 }
 
 test "of the error stream the end is kept" {
@@ -174,6 +174,28 @@ test "a work folder goes only when nothing in it has changed for a day" {
             .Err(_) => assert false
         }
         assert !(std.sys.Fs.exists(folder) catch { _ => true })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "the log of a failed job goes after a week, and nothing else with it" {
+    provide { std.sys.SystemFs } {
+        let root = "${JOB_END_DIR}/old-logs"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert sweep_old_job_logs(root, 4102444800u64) == 0u64
+        let id = "job_00112233445566778899aabbccddeeff"
+        let failed: JobEnd = .Failed { fault: EngineFault.new("a", "b"), recovery: "" }
+        assert keep_job_log(root, id, failed, log_of("it broke\n")) is .Ok(_)
+        let path = "${root}/${job_log_path(id)}"
+        let notes = "${root}/.engine/work/job_notes.log"
+        assert (try std.sys.Fs.write(notes, std.bytes.of_str("mine"))).is_ok()
+        let made = changed_at(path)
+        assert made > 0u64
+        assert sweep_old_job_logs(root, made + JOB_LOG_KEPT_SECONDS - 60u64) == 0u64
+        assert (std.sys.Fs.exists(path) catch { _ => false })
+        assert sweep_old_job_logs(root, made + JOB_LOG_KEPT_SECONDS + 60u64) == 1u64
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert (std.sys.Fs.exists(notes) catch { _ => false })
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
