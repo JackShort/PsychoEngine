@@ -5,7 +5,7 @@ description: Build, inspect and render PsychoEngine WebGPU games using the pe CL
 
 # PsychoEngine
 
-Run `pe doctor` to locate the player and verify the installation. In a built source checkout use `./pe`. Run `pe guide`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. Prefer the public operations. The engine handles packaging, the browser and GPU readback.
+Run `pe doctor` to locate the player and verify the installation. In a built source checkout use `./pe`. Run `pe guide`, `pe search "water"`, `pe describe scene.patch` or `pe schema.describe Camera` to discover the installed version. `--text` prints a guide as plain text instead of JSON. Prefer the public operations. The engine handles packaging, the browser and GPU readback.
 
 ## Start or reconnect
 

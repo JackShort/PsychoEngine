@@ -14,6 +14,7 @@ const HELP:&str=r#"PsychoEngine · agent-first game engine for Rust, WebGPU and 
 
   pe guide psychoengine                Learn the agent workflow and preview API
   pe guide [topic]                    Start with a short workflow
+  pe guide model --text               Print the text of a guide instead of JSON
   pe search "find a blocked banner"   Find commands
   pe describe scene.patch             Inspect a JSON schema
   pe project.create --path /work/game --template blank --key create-1
@@ -355,6 +356,12 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
             if op=="export"&&let Some(profile)=data.get("deliveryProfile"){result["deliveryProfile"]=profile.clone();}
             result["path"]=json!(folder);
             Ok(Some(result))
+        }
+        "guide" if parsed.text=>{
+            let guide=client.call(op,data)?;
+            // A command's description has no text of its own.
+            let Some(text)=guide["guide"].as_str()else{return Ok(Some(guide))};
+            let _=writeln!(io::stdout(),"{text}");Ok(None)
         }
         #[cfg(any(unix,windows))]
         _=>Ok(Some(transport::resident::call(&client,op,data)?)),

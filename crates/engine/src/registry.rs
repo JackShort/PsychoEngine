@@ -656,6 +656,8 @@ pub struct CliRun {
     pub data: Value,
     pub domains: Vec<String>,
     pub output: bool,
+    /// Print the text of a guide instead of JSON.
+    pub text: bool,
     pub scope: Option<PathBuf>,
     pub actor: Option<String>,
     pub socket: Option<PathBuf>,
@@ -789,6 +791,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
     let mut data = json!({});
     let mut domains = vec![];
     let mut output = true;
+    let mut text_only = false;
     let mut scope = None;
     let mut actor = None;
     let mut socket = None;
@@ -799,6 +802,10 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
             "-h" | "--help" | "help" => return Ok(CliAction::Help),
             "--version" | "-V" => return Ok(CliAction::Version),
             "--json" => continue,
+            "--text" if op == "guide" => {
+                text_only = true;
+                continue;
+            }
             "--pretty" => {
                 *pretty = true;
                 continue;
@@ -866,6 +873,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
         data,
         domains,
         output,
+        text: text_only,
         scope,
         actor,
         socket,
