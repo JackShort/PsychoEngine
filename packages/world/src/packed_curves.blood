@@ -1,0 +1,303 @@
+/// Clips as even samples of a few bits each. A clip is cut into segments of `PACKED_SEGMENT` steps, and
+/// a segment holds its last sample too, so any time reads one segment. In it every moving track has a
+/// start, a width and a bit count, and all tracks of one sample lie side by side.
+///
+/// Hits and ragdolls read these poses, so a time has to give the same bits everywhere: the reader only
+/// uses exact shifts and arithmetic in a written order.
+///
+/// One clip is a block of words: steps, still tracks at rest | other still tracks << 16, rotations |
+/// vectors << 16, weight groups, then the tracks in that order, the start of every segment, the
+/// segments, and one empty word for reads across the end.
+namespace world
+
+/// Steps in one segment
+pub const PACKED_SEGMENT: u64 = 16u64
+/// The most bits that one component of a sample takes
+pub const PACKED_MOST_BITS: u32 = 20u32
+priv const MOST_STEPS: u64 = 1u64 << 23u64
+
+const PACKED_HEAD: u64 = 4u64
+/// Words of a still, vector and weight track before the segments
+const STILL_WORDS: u64 = 5u64
+const VECTOR_WORDS: u64 = 7u64
+const WEIGHT_WORDS: u64 = 9u64
+/// Half words that describe a track of 3 and of 4 components in a segment
+const NARROW_HALVES: u64 = 5u64
+const WIDE_HALVES: u64 = 7u64
+
+/// What a track moves, as one number.
+@deterministic
+fn track_id(node: u64, path: RigPath) -> u32 {
+    let code = match path { .Translation => 0u32, .Rotation => 1u32, .Scale => 2u32, .Weights { first } => 3u32 + first / 4u32 }
+    node.to_u32() | (code << 16u32)
+}
+
+@deterministic
+fn track_path(id: u32) -> RigPath {
+    match id >> 16u32 { 0u32 => .Translation, 1u32 => .Rotation, 2u32 => .Scale, n => .Weights { first: (n - 3u32) * 4u32 } }
+}
+
+fn track_node(id: u32) -> u64 { (id & 0xffffu32).to_u64() }
+
+/// Widths from 1 down to about 2^-16 in steps of at most 6 percent
+@inline(always)
+@deterministic
+fn packed_width(code: u32) -> f32 {
+    (17u32 + (code & 15u32)).to_f32() * std.f32.from_bits((127u32 - 5u32 - (code >> 4u32)) << 23u32)
+}
+
+/// One step of a component with that many bits, as a share of the width
+@inline(always)
+@deterministic
+fn step_share(count: u32) -> f32 { if count == 0u32 { 0.0f32 } else { 1.0f32 / ((1u32 << count) - 1u32).to_f32() } }
+
+@inline(always)
+priv fn half_word(words: [u32], i: u64) -> u32 { (words[i >> 1u64] >> ((i & 1u64).to_u32() * 16u32)) & 0xffffu32 }
+
+/// A track that holds still for a segment has no bits. At the end of the last segment there may be no
+/// second word to read either.
+@inline(always)
+@deterministic
+priv fn bits_at(words: [u32], at: u64, count: u32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    let i = at >> 5u64
+    let pair = words[i].to_u64() | (words[i + 1u64].to_u64() << 32u64)
+    ((pair >> (at & 31u64)) & ((1u64 << count.to_u64()) - 1u64)).to_u32()
+}
+
+/// Blends two rotations whose component `drop` was left out. It is never negative. The straight blend
+/// runs unevenly, and the cubic term evens it out to within 0.0001 radians for rotations of up to 60
+/// degrees between samples.
+@inline(always)
+@deterministic
+fn packed_turn(x: [f32; 3], y: [f32; 3], drop: u32, share: f32) -> [f32; 4] {
+    let xw = std.f32.sqrt(pe_math.f32_max(1.0f32 - (x[0u64] * x[0u64] + x[1u64] * x[1u64] + x[2u64] * x[2u64]), 0.0f32))
+    let yw = std.f32.sqrt(pe_math.f32_max(1.0f32 - (y[0u64] * y[0u64] + y[1u64] * y[1u64] + y[2u64] * y[2u64]), 0.0f32))
+    let dot = x[0u64] * y[0u64] + x[1u64] * y[1u64] + x[2u64] * y[2u64] + xw * yw
+    let sign = if dot < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let u = 1.0f32 - dot * sign
+    let f = share + u * (0.6666667f32 + 0.2f32 * u) * share * (share - 0.5f32) * (share - 1.0f32)
+    let (a, b) = (1.0f32 - f, f * sign)
+    let v = [x[0u64] * a + y[0u64] * b, x[1u64] * a + y[1u64] * b, x[2u64] * a + y[2u64] * b, xw * a + yw * b]
+    let n = 1.0f32 / std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64] + v[3u64] * v[3u64])
+    for i in 0u64..4u64 { v[i] = v[i] * n }
+    match drop {
+        0u32 => [v[3u64], v[0u64], v[1u64], v[2u64]]
+        1u32 => [v[0u64], v[3u64], v[1u64], v[2u64]]
+        2u32 => [v[0u64], v[1u64], v[3u64], v[2u64]]
+        _ => v
+    }
+}
+
+/// How a track is written in one segment. One of 3 components leaves the last ones at 0.
+@derive(Copy)
+priv struct TrackRange {
+    start: [f32; 4] = [0.0f32; 4]
+    step: [f32; 4] = [0.0f32; 4]
+    bits: u32 = 0u32
+}
+
+/// `at` is the first half word of the track, `lo` and `span` tell where its components lie at all.
+@inline(always)
+@deterministic
+priv fn narrow_range(heads: [u32], at: u64, lo: [f32; 3], span: [f32; 3]) -> TrackRange {
+    let (two, last) = (half_word(heads, at + 3u64), half_word(heads, at + 4u64))
+    let t = TrackRange { bits: (last >> 8u32) & 31u32 }
+    let share = step_share(t.bits)
+    let codes = [two & 255u32, two >> 8u32, last & 255u32]
+    for i in 0u64..3u64 {
+        t.start[i] = lo[i] + span[i] * (half_word(heads, at + i).to_f32() * (1.0f32 / 65535.0f32))
+        t.step[i] = span[i] * packed_width(codes[i]) * share
+    }
+    t
+}
+
+@inline(always)
+@deterministic
+priv fn wide_range(heads: [u32], at: u64, lo: [f32; 4], span: [f32; 4]) -> TrackRange {
+    let t = TrackRange { bits: half_word(heads, at + 6u64) & 31u32 }
+    let share = step_share(t.bits)
+    for i in 0u64..4u64 {
+        let code = (half_word(heads, at + 4u64 + i / 2u64) >> ((i & 1u64).to_u32() * 8u32)) & 255u32
+        t.start[i] = lo[i] + span[i] * (half_word(heads, at + i).to_f32() * (1.0f32 / 65535.0f32))
+        t.step[i] = span[i] * packed_width(code) * share
+    }
+    t
+}
+
+@inline(always)
+@deterministic
+priv fn TrackRange.three(t: TrackRange, data: [u32], at: u64) -> [f32; 3] {
+    let n = t.bits.to_u64()
+    [
+        t.start[0u64] + t.step[0u64] * bits_at(data, at, t.bits).to_f32(), t.start[1u64] + t.step[1u64] * bits_at(data, at + n, t.bits).to_f32()
+        t.start[2u64] + t.step[2u64] * bits_at(data, at + 2u64 * n, t.bits).to_f32()
+    ]
+}
+
+@inline(always)
+@deterministic
+priv fn TrackRange.fourth(t: TrackRange, data: [u32], at: u64) -> f32 { t.start[3u64] + t.step[3u64] * bits_at(data, at + 3u64 * t.bits.to_u64(), t.bits).to_f32() }
+
+@inline(always)
+priv fn three_reals(words: [u32], at: u64) -> [f32; 3] { [std.f32.from_bits(words[at]), std.f32.from_bits(words[at + 1u64]), std.f32.from_bits(words[at + 2u64])] }
+
+@inline(always)
+priv fn four_reals(words: [u32], at: u64) -> [f32; 4] {
+    [std.f32.from_bits(words[at]), std.f32.from_bits(words[at + 1u64]), std.f32.from_bits(words[at + 2u64]), std.f32.from_bits(words[at + 3u64])]
+}
+
+/// Where the parts of a block begin, found from its first words. Each ends where the next one begins.
+@derive(Copy)
+struct PackedBlock {
+    steps: u64
+    still: u64
+    rotations: u64
+    vectors: u64
+    weights: u64
+    starts: u64
+    /// Behind the last start
+    segments: u64
+}
+
+priv fn low_half(v: u32) -> u64 { (v & 0xffffu32).to_u64() }
+priv fn high_half(v: u32) -> u64 { (v >> 16u32).to_u64() }
+
+@deterministic
+fn PackedBlock.open(words: [u32]) -> Option<PackedBlock> {
+    if words.len() < PACKED_HEAD { return .None }
+    let b = PackedBlock { steps: words[0u64].to_u64(), still: PACKED_HEAD + low_half(words[1u64]), rotations: 0u64, vectors: 0u64, weights: 0u64, starts: 0u64, segments: 0u64 }
+    b.rotations = b.still + high_half(words[1u64]) * STILL_WORDS
+    b.vectors = b.rotations + low_half(words[2u64])
+    b.weights = b.vectors + high_half(words[2u64]) * VECTOR_WORDS
+    b.starts = b.weights + low_half(words[3u64]) * WEIGHT_WORDS
+    b.segments = b.starts + (b.steps + PACKED_SEGMENT - 1u64) / PACKED_SEGMENT
+    if b.segments > words.len() { .None } else { .Some(b) }
+}
+
+fn PackedBlock.narrow(b: PackedBlock) -> u64 { b.vectors - b.rotations + (b.weights - b.vectors) / VECTOR_WORDS }
+fn PackedBlock.wide(b: PackedBlock) -> u64 { (b.starts - b.weights) / WEIGHT_WORDS }
+
+/// How many words describe the tracks of a segment
+fn PackedBlock.heads(b: PackedBlock) -> u64 { (b.narrow() * NARROW_HALVES + b.wide() * WIDE_HALVES + 1u64) / 2u64 }
+
+/// Whether a track of it is somewhere else than at rest.
+fn PackedBlock.leaves_rest(b: PackedBlock) -> bool { b.starts > b.still }
+
+/// The numbers of what its tracks move, from the one at `from` on.
+fn PackedBlock.ids(b: PackedBlock, words: [u32], from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (first, end, size) in [
+        (PACKED_HEAD, b.still, 1u64), (b.still, b.rotations, STILL_WORDS), (b.rotations, b.vectors, 1u64), (b.vectors, b.weights, VECTOR_WORDS)
+        (b.weights, b.starts, WEIGHT_WORDS)
+    ] {
+        let at = first
+        while at < end {
+            if at >= from { out.push(words[at]) }
+            at += size
+        }
+    }
+    out
+}
+
+/// Lays every track at `time` over a pose that stands at rest.
+@deterministic
+fn RigPose.unpack(mut p: RigPose, r: Rig, words: [u32], length: f32, time: f32) {
+    let .Some(b) = PackedBlock.open(words) else { return }
+    let at = b.still
+    while at < b.rotations {
+        p.put(r, track_node(words[at]), track_path(words[at]), four_reals(words, at + 1u64))
+        at += STILL_WORDS
+    }
+    if b.steps == 0u64 { return }
+    let long = b.steps.to_f32()
+    let place = pe_math.f32_clamp(time * (long / length), 0.0f32, long)
+    let step = std.num.min(place.to_u64(), b.steps - 1u64)
+    let f = place - step.to_f32()
+    let segment = words[words[b.starts + step / PACKED_SEGMENT].to_u64()..]
+    let sample = segment[0u64].to_u64()
+    let heads = segment[1u64..1u64 + b.heads()]
+    let data = segment[1u64 + b.heads()..]
+    // Where the sample before and the one behind that time go on, and the next track
+    let (x, head) = (step % PACKED_SEGMENT * sample, 0u64)
+    for i in b.rotations..b.vectors {
+        let t = narrow_range(heads, head, [-1.0f32; 3], [2.0f32; 3])
+        let drop = half_word(heads, head + NARROW_HALVES - 1u64) >> 13u32
+        p.locals[track_node(words[i])].rotation = packed_turn(t.three(data, x), t.three(data, x + sample), drop, f)
+        x += 3u64 * t.bits.to_u64()
+        head += NARROW_HALVES
+    }
+    at = b.vectors
+    while at < b.weights {
+        let t = narrow_range(heads, head, three_reals(words, at + 1u64), three_reals(words, at + 4u64))
+        let (one, two) = (t.three(data, x), t.three(data, x + sample))
+        for k in 0u64..3u64 { one[k] = one[k] + (two[k] - one[k]) * f }
+        let node = track_node(words[at])
+        if words[at] >> 16u32 == 0u32 { p.locals[node].translation = one } else { p.locals[node].scale = one }
+        x += 3u64 * t.bits.to_u64()
+        head += NARROW_HALVES
+        at += VECTOR_WORDS
+    }
+    while at < b.starts {
+        let t = wide_range(heads, head, four_reals(words, at + 1u64), four_reals(words, at + 5u64))
+        let (one, two) = (t.three(data, x), t.three(data, x + sample))
+        let (four, last) = (t.fourth(data, x), t.fourth(data, x + sample))
+        for k in 0u64..3u64 { one[k] = one[k] + (two[k] - one[k]) * f }
+        p.put(r, track_node(words[at]), track_path(words[at]), [one[0u64], one[1u64], one[2u64], four + (last - four) * f])
+        x += 4u64 * t.bits.to_u64()
+        head += WIDE_HALVES
+        at += WEIGHT_WORDS
+    }
+}
+
+/// What the tracks of a block from a file move, or none if it is damaged. A sound one is never read
+/// beyond its end.
+fn packed_targets(words: [u32], length: f32) -> Option<Vec<u32>> {
+    let .Some(b) = PackedBlock.open(words) else { return .None }
+    let moving = b.starts > b.rotations
+    if words[3u64] >> 16u32 != 0u32 || moving != (b.steps > 0u64) || b.steps > MOST_STEPS || (moving && !(length > 0.0f32)) { return .None }
+    let within = |from: u64, count: u64, most: f32| -> bool {
+        for i in from..from + count { if !(std.f32.abs(std.f32.from_bits(words[i])) <= most) { return false } }
+        true
+    }
+    let any = std.f32.MAX / 4.0f32
+    let at = b.still
+    while at < b.rotations {
+        let kind = words[at] >> 16u32
+        if !within(at + 1u64, 4u64, if kind >= 3u32 { VISUAL_MORPH_LIMIT } else { any }) || (kind == 1u32 && !turns(four_reals(words, at + 1u64))) { return .None }
+        at += STILL_WORDS
+    }
+    for i in b.rotations..b.vectors { if words[i] >> 16u32 != 1u32 { return .None } }
+    at = b.vectors
+    while at < b.weights {
+        let kind = words[at] >> 16u32
+        if (kind != 0u32 && kind != 2u32) || !within(at + 1u64, 6u64, any) { return .None }
+        at += VECTOR_WORDS
+    }
+    while at < b.starts {
+        if words[at] >> 16u32 < 3u32 || !within(at + 1u64, 8u64, 2.0f32 * VISUAL_MORPH_LIMIT) { return .None }
+        at += WEIGHT_WORDS
+    }
+    let (narrow, wide, long) = (b.narrow(), b.wide(), b.heads())
+    let next = b.segments
+    for i in 0u64..b.segments - b.starts {
+        let samples = std.num.min(b.steps - i * PACKED_SEGMENT, PACKED_SEGMENT) + 1u64
+        if words[b.starts + i].to_u64() != next || next + 1u64 + long > words.len() { return .None }
+        let heads = words[next + 1u64..next + 1u64 + long]
+        let sum = 0u64
+        for t in 0u64..narrow {
+            let count = (half_word(heads, t * NARROW_HALVES + NARROW_HALVES - 1u64) >> 8u32) & 31u32
+            if count > PACKED_MOST_BITS { return .None }
+            sum += count.to_u64() * 3u64
+        }
+        for t in 0u64..wide {
+            let count = half_word(heads, narrow * NARROW_HALVES + t * WIDE_HALVES + WIDE_HALVES - 1u64)
+            if count > PACKED_MOST_BITS { return .None }
+            sum += count.to_u64() * 4u64
+        }
+        if words[next].to_u64() != sum { return .None }
+        next += 1u64 + long + (sum * samples + 31u64) / 32u64
+    }
+    if words.len() != next + 1u64 { return .None }
+    .Some(b.ids(words, 0u64))
+}

@@ -1,0 +1,192 @@
+/// Writes the blocks that `packed_curves.blood` reads.
+namespace world
+
+/// The smallest width that covers `need`
+@deterministic
+fn packed_width_code(need: f32) -> u32 {
+    let e = 0u32
+    while e < 15u32 && !(need > std.f32.from_bits((126u32 - e) << 23u32)) { e += 1u32 }
+    let steps = std.f32.ceil(need * std.f32.from_bits((127u32 + 5u32 + e) << 23u32))
+    (e << 4u32) | (pe_math.f32_clamp(steps, 17.0f32, 32.0f32).to_u32() - 17u32)
+}
+
+/// One moving track, sampled at every step
+pub struct MovingTrack {
+    pub node: u64
+    pub path: RigPath
+    pub samples: Vec<[f32; 4]>
+    lo: [f32; 4]
+    span: [f32; 4]
+}
+
+@deterministic
+pub fn MovingTrack.new(node: u64, path: RigPath, move samples: Vec<[f32; 4]>) -> MovingTrack {
+    let t = MovingTrack { node, path, samples: move samples, lo: [-1.0f32; 4], span: [2.0f32; 4] }
+    if path != .Rotation {
+        for i in 0u64..4u64 {
+            let (low, high) = reach_of(t.samples, i)
+            t.lo[i] = low
+            t.span[i] = high - low
+        }
+    }
+    t
+}
+
+priv fn MovingTrack.size(t: MovingTrack) -> u64 { if t.path is .Weights { .. } { 4u64 } else { 3u64 } }
+
+priv fn MovingTrack.kind(t: MovingTrack) -> u32 { match t.path { .Rotation => 0u32, .Translation => 1u32, .Scale => 1u32, .Weights { .. } => 2u32 } }
+
+@deterministic
+priv fn reach_of(values: [[f32; 4]], i: u64) -> (f32, f32) {
+    let (low, high) = (std.f32.MAX, -std.f32.MAX)
+    for v in values {
+        low = pe_math.f32_min(low, v[i])
+        high = pe_math.f32_max(high, v[i])
+    }
+    (low, high)
+}
+
+/// A track in one segment, and what a reader will get at its samples
+pub struct QuantizedTrack {
+    pub values: Vec<[f32; 4]>
+    bits: u32
+    drop: u32
+    start: [u32; 4]
+    width: [u32; 4]
+    codes: Vec<[u32; 4]>
+}
+
+/// The samples `from..end` with `bits` bits in a component
+@deterministic
+pub fn MovingTrack.quantize(t: MovingTrack, from: u64, end: u64, bits: u32) -> QuantizedTrack {
+    let values: Vec<[f32; 4]> = []
+    let drop = 0u64
+    if t.path == .Rotation {
+        // Leave out the component that stays furthest from zero.
+        let least = [std.f32.MAX; 4]
+        for k in from..end { for i in 0u64..4u64 { least[i] = pe_math.f32_min(least[i], std.f32.abs(t.samples[k][i])) } }
+        for i in 1u64..4u64 { if least[i] > least[drop] { drop = i } }
+        for k in from..end {
+            let q = t.samples[k]
+            let sign = if q[drop] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            let (left, n) = ([0.0f32; 4], 0u64)
+            for i in 0u64..4u64 { if i != drop { left[n] = q[i] * sign; n += 1u64 } }
+            values.push(left)
+        }
+    } else {
+        for k in from..end { values.push(t.samples[k]) }
+    }
+    let top = ((1u32 << bits) - 1u32).to_f32()
+    let out = QuantizedTrack { values: [], bits, drop: drop.to_u32(), start: [0u32; 4], width: [0u32; 4], codes: Vec.filled<[u32; 4]>(values.len(), [0u32; 4]) }
+    for _ in 0u64..values.len() { out.values.push([0.0f32; 4]) }
+    for i in 0u64..t.size() {
+        let (low, high) = reach_of(values, i)
+        let span = t.span[i]
+        if span > 0.0f32 {
+            let share = |v: f32| -> f32 { (v - t.lo[i]) / span * 65535.0f32 }
+            let at = if bits == 0u32 { std.f32.round(share((low + high) * 0.5f32)) } else { std.f32.floor(share(low)) }
+            out.start[i] = pe_math.f32_clamp(at, 0.0f32, 65535.0f32).to_u32()
+        }
+        let start = t.lo[i] + span * (out.start[i].to_f32() * (1.0f32 / 65535.0f32))
+        if span > 0.0f32 { out.width[i] = packed_width_code((high - start) / span) }
+        let step = span * packed_width(out.width[i]) * step_share(bits)
+        for k in 0u64..values.len() {
+            if step > 0.0f32 { out.codes[k][i] = pe_math.f32_clamp(std.f32.round((values[k][i] - start) / step), 0.0f32, top).to_u32() }
+            out.values[k][i] = start + step * out.codes[k][i].to_f32()
+        }
+    }
+    if t.path == .Rotation {
+        for k in 0u64..out.values.len() {
+            let q = [out.values[k][0u64], out.values[k][1u64], out.values[k][2u64]]
+            out.values[k] = packed_turn(q, q, out.drop, 0.0f32)
+        }
+    }
+    out
+}
+
+/// A clip on its way into a block
+pub struct PackedDraft {
+    pub steps: u64
+    /// Still tracks that equal the rest pose. They are kept, because a layer treats a missing track
+    /// differently from one at rest.
+    pub rest: Vec<(u64, RigPath)>
+    pub still: Vec<(u64, RigPath, [f32; 4])>
+    /// Rotations first, then vectors, then weights. See `sort`.
+    pub moving: Vec<MovingTrack>
+}
+
+pub fn PackedDraft.new(steps: u64) -> PackedDraft { PackedDraft { steps, rest: [], still: [], moving: [] } }
+
+pub fn PackedDraft.sort(mut d: PackedDraft) {
+    // Of one node, moves come before turns, these before scales, and those before the shapes in their order.
+    d.moving.sort_by({ a: MovingTrack, b: MovingTrack =>
+        let (x, y) = ((a.kind().to_u64() << 48u64) | (a.node << 16u64) | track_rank(a.path), (b.kind().to_u64() << 48u64) | (b.node << 16u64) | track_rank(b.path))
+        x.cmp(y)
+    })
+}
+
+priv fn track_rank(p: RigPath) -> u64 { (track_id(0u64, p) >> 16u32).to_u64() }
+
+pub fn PackedDraft.segments(d: PackedDraft) -> u64 { if d.moving.is_empty() { 0u64 } else { (d.steps + PACKED_SEGMENT - 1u64) / PACKED_SEGMENT } }
+
+/// The first sample of segment `i` and the end of its samples, with the one that it shares with the next
+pub fn PackedDraft.range(d: PackedDraft, i: u64) -> (u64, u64) { (i * PACKED_SEGMENT, std.num.min((i + 1u64) * PACKED_SEGMENT, d.steps) + 1u64) }
+
+/// The block. `counts` holds the bits of every moving track for each segment in turn.
+@deterministic
+pub fn PackedDraft.write(d: PackedDraft, counts: [u32]) -> Vec<u32> {
+    let kinds = [0u32; 3]
+    for m in d.moving { kinds[m.kind().to_u64()] += 1u32 }
+    let out: Vec<u32> = [if d.moving.is_empty() { 0u32 } else { d.steps.to_u32() }, d.rest.len().to_u32() | (d.still.len().to_u32() << 16u32), kinds[0u64] | (kinds[1u64] << 16u32), kinds[2u64]]
+    for (node, path) in d.rest { out.push(track_id(node, path)) }
+    for (node, path, v) in d.still {
+        out.push(track_id(node, path))
+        for x in v { out.push(x.to_bits()) }
+    }
+    for m in d.moving {
+        out.push(track_id(m.node, m.path))
+        if m.path == .Rotation { continue }
+        for i in 0u64..m.size() { out.push(m.lo[i].to_bits()) }
+        for i in 0u64..m.size() { out.push(m.span[i].to_bits()) }
+    }
+    let starts = out.len()
+    for _ in 0u64..d.segments() { out.push(0u32) }
+    for i in 0u64..d.segments() {
+        out[starts + i] = out.len().to_u32()
+        let (from, end) = d.range(i)
+        let tracks: Vec<QuantizedTrack> = []
+        let (halves, sum): (Vec<u32>, u32) = ([], 0u32)
+        for k in 0u64..d.moving.len() {
+            let (m, bits): (view MovingTrack, u32) = (d.moving[k], counts[i * d.moving.len() + k])
+            let q = m.quantize(from, end, bits)
+            sum += m.size().to_u32() * bits
+            for n in 0u64..m.size() { halves.push(q.start[n]) }
+            halves.push(q.width[0u64] | (q.width[1u64] << 8u32))
+            if m.size() == 3u64 { halves.push(q.width[2u64] | (bits << 8u32) | (q.drop << 13u32)) } else {
+                halves.push(q.width[2u64] | (q.width[3u64] << 8u32))
+                halves.push(bits)
+            }
+            tracks.push(move q)
+        }
+        out.push(sum)
+        if halves.len() % 2u64 == 1u64 { halves.push(0u32) }
+        for k in 0u64..halves.len() / 2u64 { out.push(halves[2u64 * k] | (halves[2u64 * k + 1u64] << 16u32)) }
+        let (word, used) = (0u64, 0u32)
+        for k in 0u64..end - from {
+            for n in 0u64..tracks.len() {
+                for c in 0u64..d.moving[n].size() {
+                    word |= tracks[n].codes[k][c].to_u64() << used.to_u64()
+                    used += tracks[n].bits
+                    if used >= 32u32 {
+                        out.push((word & 0xffffffffu64).to_u32())
+                        word >>= 32u64
+                        used -= 32u32
+                    }
+                }
+            }
+        }
+        if used > 0u32 { out.push((word & 0xffffffffu64).to_u32()) }
+    }
+    out.push(0u32)
+    out
+}

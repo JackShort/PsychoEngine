@@ -193,11 +193,8 @@ fn no_size(m: pe_math.Mat4) -> bool {
     m.x_axis == z && m.y_axis == z && m.z_axis == z && m.w_axis == z
 }
 
-/// A model that actors can play: what its pieces need, and the curves of its clips.
-pub struct PoseModel {
-    pub shapes: Vec<PoseShape>
-    pub keys: Vec<world.RigKey>
-}
+/// What the pieces of a model need that actors can play.
+pub struct PoseModel { pub shapes: Vec<PoseShape> }
 
 /// The time within a clip that an actor sees after so many seconds, or 0 without a clip.
 priv fn clip_time(r: world.Rig, clip: Option<u64>, seconds: f32, speed: f32, looping: bool) -> f32 {
@@ -220,9 +217,9 @@ priv struct PoseSample {
 
 priv fn PoseSample.none(model: u32) -> PoseSample { PoseSample { model, clip: .None, time: 0.0f32, pose: world.RigPose.none(), stamps: [], turn: 0u64 } }
 
-priv fn PoseSample.fill(mut s: PoseSample, r: world.Rig, keys: [world.RigKey]) {
+priv fn PoseSample.fill(mut s: PoseSample, r: world.Rig, tracks: world.RigTracks) {
     // The time lies within the clip already.
-    s.pose.turn_to(r, keys, s.clip, s.time, false)
+    s.pose.turn_to(r, tracks, s.clip, s.time, false)
     s.stamps.clear()
     for k in 0u64..s.pose.starts.len() {
         let end = if k + 1u64 < s.pose.starts.len() { s.pose.starts[k + 1u64] } else { s.pose.joints.len() }
@@ -491,7 +488,7 @@ priv fn PosedPart.playing(p: PosedPart, r: world.Rig, driven: bool, wish: Option
 /// Poses everyone for a picture and finds their boxes. `seconds` is the time of those that the world does
 /// not know. After a `cut` nothing was anywhere else in the last picture. This has to come before
 /// `ActorStates.heard`, and then `InstanceLists.prepare_posed` finds out whose joints the picture needs.
-pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], states: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32, cut: bool) {
+pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], tracks: world.RigTracks, states: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32, cut: bool) {
     p.turn += 1u64
     p.stirred.clear()
     p.changed.clear()
@@ -519,7 +516,7 @@ pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseMode
     p.parts = move parts
     for i in 0u64..p.parts.len() { if p.parts[i].need != .Nothing { p.settle(i, cut) } }
     for row in states.stirred { p.woken[row.to_u64()] = false }
-    p.fill(models, poses)
+    p.fill(models, tracks)
     p.place(poses)
 }
 
@@ -596,14 +593,14 @@ priv fn PiecePoses.settle(mut p: PiecePoses, i: u64, cut: bool) {
 }
 
 /// Poses the samples that are new.
-priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel]) {
+priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], tracks: world.RigTracks) {
     p.made = p.work.len().to_u32()
     while p.bench.len() < p.work.len() { p.bench.push(PoseSample.none(0u32)) }
     for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }
     std.sync.SimPool.par_chunks_mut<PoseSample>(mut p.bench.slice_mut(0u64, p.work.len()), 2u64, |_: u64, mut some: [PoseSample]| {
         for i in 0u64..some.len() {
             let m = some[i].model.to_u64()
-            some[i].fill(models[m].model.rig, poses[m].keys)
+            some[i].fill(models[m].model.rig, tracks)
         }
     })
     for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }

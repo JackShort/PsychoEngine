@@ -314,6 +314,7 @@ priv struct LitScene {
     p: world.Project
     models: Vec<ShownModel>
     stream: art.VisualStream
+    tracks: world.RigTracks
     poses: Vec<PoseModel>
     shapes: Vec<BounceModel>
     shown: Vec<ShownActor>
@@ -348,6 +349,7 @@ priv fn lit_stage(move p: world.Project, move files: Vec<art.Model>, move g: art
     let draws: Vec<DrawModel> = []
     let poses: Vec<PoseModel> = []
     let rays: Vec<art.RaySource> = []
+    let tracks = g.take_tracks()
     let glass = cast.glass(models)
     for i in 0u64..models.len() {
         let m: view art.Model = models[i].model
@@ -358,8 +360,8 @@ priv fn lit_stage(move p: world.Project, move files: Vec<art.Model>, move g: art
         let d = DrawModel.of_model(m, Vec.filled<bool>(m.pieces.len(), false))
         let _ = d.place(m, g, ranges, 0u32, glass[i], .None)
         draws.push(move d)
-        poses.push(PoseModel { shapes: [PoseShape.of(m.pieces[k], m, g) for k in 0u64..m.pieces.len()], keys: g.keys.clone() })
-        rays.push(models[i].ray_source(g.keys))
+        poses.push(PoseModel { shapes: [PoseShape.of(m.pieces[k], m, g) for k in 0u64..m.pieces.len()] })
+        rays.push(models[i].ray_source(tracks))
     }
     let (library, found) = trace_parts(cast.ray_roots(), rays, art.RayCooked.none(), g, art.RAY_MODEL_ROWS)
     let states = ActorStates.new(cast.controllers)
@@ -369,7 +371,7 @@ priv fn lit_stage(move p: world.Project, move files: Vec<art.Model>, move g: art
     let SceneCast { actors, shown, .. } = move cast
     let lists = InstanceLists.new(move draws, move actors)
     lists.frame.sight = ListSight.of(ListView { eye: pe_math.vec3(0.0f32, 0.0f32, 10.0f32), clip: pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.05f32)), px: 700.0f32 })
-    LitScene { p: move p, models: move models, stream: move g, poses: move poses, shapes: move shapes, shown: move shown, lists: move lists, states: move states, posed: move posed, light: move light, library: move library }
+    LitScene { p: move p, models: move models, stream: move g, tracks: move tracks, poses: move poses, shapes: move shapes, shown: move shown, lists: move lists, states: move states, posed: move posed, light: move light, library: move library }
 }
 
 /// Goes on by a picture.
@@ -382,7 +384,7 @@ priv fn LitScene.go(mut s: LitScene, before: [LitPose], now: [LitPose], f: u32) 
         s.states.rows[k].sections = now[i].sections
         if f == 0u32 || before[i].sections != now[i].sections { s.states.stir(k) }
     }
-    s.posed.make(s.models, s.poses, s.states, map, map, (f / 2u32).to_f32() * 0.1f32, f == 0u32 || f == 20u32)
+    s.posed.make(s.models, s.poses, s.tracks, s.states, map, map, (f / 2u32).to_f32() * 0.1f32, f == 0u32 || f == 20u32)
     s.lists.frame.reset = f == 0u32 || f == 20u32
     s.lists.frame.wind = if f < 10u32 { 0.0f32 } else { 0.5f32 + (f / 6u32).to_f32() * 0.25f32 + (f % 6u32).to_f32() * 0.001f32 }
     s.lists.prepare_posed(s.states.rows, s.poses, mut s.posed)
@@ -522,7 +524,7 @@ priv fn crowd_view() -> ListView {
 priv fn LitScene.crowd_picture(mut s: LitScene, before: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32, cut: bool) {
     s.states.tick(before, now)
     s.states.blend(1.0f32)
-    s.posed.make(s.models, s.poses, s.states, before, now, seconds, cut)
+    s.posed.make(s.models, s.poses, s.tracks, s.states, before, now, seconds, cut)
     s.lists.frame.reset = cut
     s.lists.prepare_posed(s.states.rows, s.poses, mut s.posed)
     s.light.follow(s.lists, s.shown, s.shapes, s.poses, s.states, s.posed)
@@ -632,8 +634,9 @@ test "the measures of pieces are what they were" {
     let g = art.VisualStream.new()
     let models = lit_models(mut g)
     let d = LitSum {}
+    let tracks = g.take_tracks()
     for m in models {
-        for b in m.rig.moved_by_clips(g.keys) { d.word(if b { 1u32 } else { 0u32 }) }
+        for b in m.rig.moved_by_clips(tracks) { d.word(if b { 1u32 } else { 0u32 }) }
         let shapes = BounceModel.of(m)
         shapes.place(m, g, own_ranges(m))
         for p in shapes.pieces {

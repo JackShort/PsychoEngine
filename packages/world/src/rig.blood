@@ -21,6 +21,13 @@ pub struct RigKey {
     pub value: [f32; 4]
 }
 
+/// What the curves of clips are read from: keys as they were made, and the blocks of `packed_curves.blood`.
+/// The models of an exported scene have theirs together.
+pub struct RigTracks {
+    pub exact: Vec<RigKey> = Vec.new<RigKey>()
+    pub packed: Vec<u32> = Vec.new<u32>()
+}
+
 /// What of a node a curve moves
 @derive(Copy, Eq, Show)
 pub enum RigPath {
@@ -134,15 +141,15 @@ pub fn RigPose.none() -> RigPose { RigPose { nodes: [], joints: [], starts: [], 
 
 /// As it was modelled, or at `seconds` of a clip.
 @deterministic
-pub fn Rig.pose(r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping: bool) -> RigPose {
+pub fn Rig.pose(r: Rig, tracks: RigTracks, clip: Option<u64>, seconds: f32, looping: bool) -> RigPose {
     let pose = RigPose.none()
-    pose.turn_to(r, keys, clip, seconds, looping)
+    pose.turn_to(r, tracks, clip, seconds, looping)
     pose
 }
 
 /// The same in the room that a pose has already.
 @deterministic
-pub fn RigPose.turn_to(mut p: RigPose, r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping: bool) {
+pub fn RigPose.turn_to(mut p: RigPose, r: Rig, tracks: RigTracks, clip: Option<u64>, seconds: f32, looping: bool) {
     p.locals.clear()
     for i in 0u64..r.nodes.len() { p.locals.push(r.nodes[i].rest) }
     p.weights.truncate(r.morphs.len())
@@ -155,22 +162,9 @@ pub fn RigPose.turn_to(mut p: RigPose, r: Rig, keys: [RigKey], clip: Option<u64>
         let time = r.clips[n].at(seconds, looping)
         for i in 0u64..r.clips[n].channels.len() {
             let c = r.clips[n].channels[i]
-            let v = c.sample(keys, time)
-            match c.path {
-                .Translation => { p.locals[c.node].translation = [v[0u64], v[1u64], v[2u64]] }
-                .Scale => { p.locals[c.node].scale = [v[0u64], v[1u64], v[2u64]] }
-                .Rotation => { p.locals[c.node].rotation = v }
-                .Weights { first } => {
-                    for j in 0u64..r.morphs.len() {
-                        if r.morphs[j].node != c.node { continue }
-                        for k in 0u64..4u64 {
-                            let at = first.to_u64() + k
-                            if at < p.weights[j].len() { p.weights[j][at] = pe_math.f32_clamp(v[k], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
-                        }
-                    }
-                }
-            }
+            p.put(r, c.node, c.path, c.sample(tracks, time))
         }
+        if r.block(n) is .Some(b) { p.unpack(r, tracks.packed[b[0u64]..b[1u64]], r.clips[n].length, time) }
     }
     p.nodes.clear()
     for i in 0u64..r.nodes.len() {
@@ -189,6 +183,42 @@ pub fn RigPose.turn_to(mut p: RigPose, r: Rig, keys: [RigKey], clip: Option<u64>
     }
 }
 
+@inline(always)
+@deterministic
+fn RigPose.put(mut p: RigPose, r: Rig, node: u64, path: RigPath, v: [f32; 4]) {
+    match path {
+        .Translation => { p.locals[node].translation = [v[0u64], v[1u64], v[2u64]] }
+        .Scale => { p.locals[node].scale = [v[0u64], v[1u64], v[2u64]] }
+        .Rotation => { p.locals[node].rotation = v }
+        .Weights { first } => {
+            for j in 0u64..r.morphs.len() {
+                if r.morphs[j].node != node { continue }
+                for k in 0u64..4u64 {
+                    let at = first.to_u64() + k
+                    if at < p.weights[j].len() { p.weights[j][at] = pe_math.f32_clamp(v[k], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
+                }
+            }
+        }
+    }
+}
+
+/// The first word and the end of the block of a clip, if any of its curves are packed.
+fn Rig.block(r: Rig, clip: u64) -> Option<[u64; 2]> {
+    if clip >= r.packed.len() || r.packed[clip][1u64] == 0u32 { return .None }
+    let first = r.packed[clip][0u64].to_u64()
+    .Some([first, first + r.packed[clip][1u64].to_u64()])
+}
+
+/// How many curves a clip has, packed or not.
+pub fn Rig.track_count(r: Rig, clip: u64, tracks: RigTracks) -> u64 {
+    let count = r.clips[clip].channels.len()
+    if r.block(clip) is .Some(at) {
+        let words = tracks.packed[at[0u64]..at[1u64]]
+        if PackedBlock.open(words) is .Some(b) { count += b.ids(words, 0u64).len() }
+    }
+    count
+}
+
 /// Where the nodes stand without any clip.
 pub fn Rig.at_rest(r: Rig) -> Vec<pe_math.Mat4> {
     let out = Vec.with_capacity<pe_math.Mat4>(r.nodes.len())
@@ -201,10 +231,10 @@ pub fn Rig.at_rest(r: Rig) -> Vec<pe_math.Mat4> {
 
 /// The nodes that a clip takes away from there, with all below them. A game can still pose the others by
 /// name. The tangents of a cubic curve can lead away from equal keys.
-pub fn Rig.moved_by_clips(r: Rig, keys: [RigKey]) -> Vec<bool> {
+pub fn Rig.moved_by_clips(r: Rig, tracks: RigTracks) -> Vec<bool> {
     let out = Vec.filled<bool>(r.nodes.len(), false)
-    for clip in r.clips {
-        for c in clip.channels {
+    for n in 0u64..r.clips.len() {
+        for c in r.clips[n].channels {
             let rest = [0.0f32; 4]
             let own: view BoneTrs = r.nodes[c.node].rest
             match c.path {
@@ -219,12 +249,18 @@ pub fn Rig.moved_by_clips(r: Rig, keys: [RigKey]) -> Vec<bool> {
                 let (near, turned) = (true, c.path == .Rotation)
                 for k in 0u64..4u64 {
                     // Both signs are the same rotation.
-                    near = near && std.f32.abs(keys[i].value[k] - rest[k]) <= 1e-5f32
-                    turned = turned && std.f32.abs(keys[i].value[k] + rest[k]) <= 1e-5f32
+                    near = near && std.f32.abs(tracks.exact[i].value[k] - rest[k]) <= 1e-5f32
+                    turned = turned && std.f32.abs(tracks.exact[i].value[k] + rest[k]) <= 1e-5f32
                 }
                 stays = near || turned
             }
             if !stays { out[c.node] = true }
+        }
+        if r.block(n) is .Some(at) {
+            let words = tracks.packed[at[0u64]..at[1u64]]
+            let .Some(b) = PackedBlock.open(words) else { continue }
+            // The tracks before these stand at rest.
+            for id in b.ids(words, b.still) { if id >> 16u32 < 3u32 { out[track_node(id)] = true } }
         }
     }
     for i in 0u64..out.len() { if r.nodes[i].parent is .Some(p) { if out[p] { out[i] = true } } }
@@ -250,9 +286,10 @@ pub fn RigClip.at(c: RigClip, seconds: f32, looping: bool) -> f32 {
 
 priv fn RigChannel.stride(c: RigChannel) -> u64 { if c.curve == .Cubic { 3u64 } else { 1u64 } }
 
-/// The value at a time within the clip, from keys that `Rig.fault` found right.
+/// The value at a time within the clip, from curves that `Rig.fault` found right.
 @deterministic
-pub fn RigChannel.sample(c: RigChannel, keys: [RigKey], time: f32) -> [f32; 4] {
+pub fn RigChannel.sample(c: RigChannel, tracks: RigTracks, time: f32) -> [f32; 4] {
+    let keys: view Vec<RigKey> = tracks.exact
     let stride = c.stride()
     let middle = stride / 2u64
     // The first of its times that is later. All keys of one time are on the same side.
@@ -293,7 +330,7 @@ pub fn RigChannel.sample(c: RigChannel, keys: [RigKey], time: f32) -> [f32; 4] {
     v
 }
 
-priv fn turns(q: [f32; 4]) -> bool {
+fn turns(q: [f32; 4]) -> bool {
     let sum = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
     std.f32.abs(sum - 1.0f32) <= 0.0002f32
 }
@@ -302,8 +339,8 @@ priv fn settled(m: pe_math.Mat4) -> bool {
     m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
 }
 
-/// What keeps a rig with these keys from being played.
-pub fn Rig.fault(r: Rig, keys: [RigKey]) -> Option<str> {
+/// What keeps a rig with these curves from being played. `packed` are the words of its packed ones.
+pub fn Rig.fault(r: Rig, keys: [RigKey], packed: [u32]) -> Option<str> {
     let joints = 0u64
     for i in 0u64..r.skins.len() { joints += r.skins[i].joints.len() }
     if r.nodes.len() > MAX_RIG_NODES || r.skins.len() > MAX_RIG_NODES || r.clips.len() > MAX_RIG_CLIPS || joints > MAX_RIG_JOINTS {
@@ -346,27 +383,38 @@ pub fn Rig.fault(r: Rig, keys: [RigKey]) -> Option<str> {
     for i in 0u64..r.clips.len() {
         let c = r.clips[i]
         if c.name.is_empty() || c.name.len() > VISUAL_MAX_CLIP_NAME || !names.insert(c.name.clone()) { return .Some("clip ${i} has no name of its own") }
-        let bare = c.channels.is_empty() && (r.packed.is_empty() || r.packed[i][1u64] == 0u32)
-        if !(c.length >= 0.0f32 && c.length <= 86400.0f32) || bare || c.channels.len() > r.nodes.len() * 3u64 + groups {
+        let moved: Vec<u32> = []
+        if r.block(i) is .Some(at) {
+            if at[1u64] > packed.len() { return .Some("the packed curves of the clip ${c.name} are not there") }
+            let .Some(ids) = packed_targets(packed[at[0u64]..at[1u64]], c.length) else { return .Some("the packed curves of the clip ${c.name} are damaged") }
+            for id in ids { if !r.moves(track_node(id), track_path(id)) { return .Some("a packed curve of the clip ${c.name} moves nothing") } }
+            moved = move ids
+        }
+        let count = c.channels.len() + moved.len()
+        if !(c.length >= 0.0f32 && c.length <= 86400.0f32) || count == 0u64 || count > r.nodes.len() * 3u64 + groups {
             return .Some("clip ${c.name} has a wrong length or no curves")
         }
         for j in 0u64..c.channels.len() {
             if !r.plays(c.channels[j], keys, c.length) { return .Some("curve ${j} of the clip ${c.name} is wrong") }
+            moved.push(track_id(c.channels[j].node, c.channels[j].path))
         }
+        moved.sort()
+        for j in 1u64..moved.len() { if moved[j] == moved[j - 1u64] { return .Some("two curves of the clip ${c.name} move the same") } }
     }
     .None
 }
 
+/// Whether a curve can move this.
+priv fn Rig.moves(r: Rig, node: u64, path: RigPath) -> bool {
+    if node >= r.nodes.len() { return false }
+    let .Weights { first } = path else { return r.nodes[node].matrix is .None }
+    let most = 0u64
+    for i in 0u64..r.morphs.len() { if r.morphs[i].node == node { most = r.morphs[i].targets.len() } }
+    first % 4u32 == 0u32 && first.to_u64() < most
+}
+
 priv fn Rig.plays(r: Rig, c: RigChannel, keys: [RigKey], length: f32) -> bool {
-    if c.node >= r.nodes.len() || c.count == 0u64 { return false }
-    match c.path {
-        .Weights { first } => {
-            let most = 0u64
-            for i in 0u64..r.morphs.len() { if r.morphs[i].node == c.node { most = r.morphs[i].targets.len() } }
-            if first % 4u32 != 0u32 || first.to_u64() >= most { return false }
-        }
-        _ => { if !(r.nodes[c.node].matrix is .None) { return false } }
-    }
+    if c.count == 0u64 || !r.moves(c.node, c.path) { return false }
     let stride = c.stride()
     if c.first > keys.len() || c.count > (keys.len() - c.first) / stride { return false }
     let last = -1.0f32

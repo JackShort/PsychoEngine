@@ -1,0 +1,212 @@
+/// Packed clips against commit 01d63e8e, whose own tests have the same digests.
+namespace world
+
+priv fn figure_node(parent: Option<u64>, y: f32) -> RigNode {
+    let n = RigNode { name: "", parent, rest: BoneTrs.identity(), matrix: .None }
+    n.rest.translation = [0.0f32, y, 0.0f32]
+    n
+}
+
+/// A parabola needs no function of the platform to build.
+priv fn swing(t: f32) -> f32 { (t - 0.6f32) * (t - 0.6f32) * 2.0f32 - 0.4f32 }
+priv fn turned(x: f32, y: f32) -> [f32; 4] { pe_math.Quat.from_xyzw(x, y, 0.1f32, 1.0f32).normalize().to_array() }
+
+priv fn has_track(kept: [u64], n: u64) -> bool {
+    for k in kept { if k == n { return true } }
+    false
+}
+
+/// A chain with turning, moving, scaling and still tracks, and five weights. `kept` tells which of its
+/// eight tracks it has.
+priv fn figure(kept: [u64]) -> (Rig, RigTracks) {
+    let r = Rig.none()
+    r.nodes.push(figure_node(.None, 1.0f32))
+    r.nodes.push(figure_node(.Some(0u64), 0.5f32))
+    r.nodes.push(figure_node(.Some(1u64), 0.4f32))
+    r.morphs.push(MorphRow { node: 2u64, targets: [MorphTarget { name: "shape$i", weight: 0.25f32, wrinkle: [0.0f32; 4] } for i in 0u32..5u32] })
+    let clip = RigClip { name: "move", length: 40.0f32 / 30.0f32, channels: [] }
+    let tracks = RigTracks {}
+    let all: [(u64, RigPath, u64); 8] = [
+        (0u64, .Translation, 41u64), (0u64, .Rotation, 41u64), (1u64, .Rotation, 41u64), (1u64, .Translation, 1u64), (2u64, .Rotation, 1u64)
+        (2u64, .Scale, 41u64), (2u64, .Weights { first: 0u32 }, 41u64), (2u64, .Weights { first: 4u32 }, 1u64)
+    ]
+    for n in 0u64..8u64 {
+        let (node, path, count) = all[n]
+        if has_track(kept, n) { clip.channels.push(RigChannel { node, path, curve: .Linear, first: tracks.exact.len(), count }) }
+        for k in 0u64..count {
+            let t = k.to_f32() / 30.0f32
+            let value: [f32; 4] = match n {
+                0u64 => [swing(t), 1.0f32 + t * 0.1f32, 0.0f32, 0.0f32]
+                1u64 => turned(swing(t), 0.3f32)
+                2u64 => turned(0.2f32, 0.7f32 - swing(t))
+                3u64 => [0.0f32, 0.5f32, 0.0f32, 0.0f32]
+                4u64 => turned(0.5f32, 0.0f32)
+                5u64 => [1.0f32 + t * 0.2f32, 1.0f32, 1.0f32, 0.0f32]
+                6u64 => [t * 0.7f32, 0.0f32, 1.0f32 - t * 0.5f32, 0.25f32]
+                _ => [0.25f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            tracks.exact.push(RigKey { time: t, value })
+        }
+    }
+    r.clips.push(move clip)
+    (move r, move tracks)
+}
+
+priv const WHOLE: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+
+/// The same clip as a block, with these bits for every moving track of each segment in turn. A single key
+/// becomes a still track.
+priv fn packed_figure(kept: [u64], counts: [u32]) -> (Rig, RigTracks) {
+    let (r, tracks) = figure(kept)
+    let draft = PackedDraft.new(40u64)
+    for c in r.clips[0u64].channels {
+        let own = tracks.exact[c.first..c.first + c.count]
+        if own.len() > 1u64 { draft.moving.push(MovingTrack.new(c.node, c.path, [k.value for k in own])); continue }
+        let (v, n) = (own[0u64].value, r.nodes[c.node].rest)
+        let rest = match c.path {
+            .Translation => v == [n.translation[0u64], n.translation[1u64], n.translation[2u64], 0.0f32]
+            .Weights { first } => first == 4u32 && v == [0.25f32, 0.0f32, 0.0f32, 0.0f32]
+            _ => false
+        }
+        if rest { draft.rest.push((c.node, c.path)) } else { draft.still.push((c.node, c.path, v)) }
+    }
+    draft.sort()
+    let words = draft.write([counts[i % counts.len()] for i in 0u64..draft.moving.len() * draft.segments()])
+    r.clips[0u64].channels.clear()
+    r.packed = [[0u32, words.len().to_u32()]]
+    (move r, RigTracks { packed: move words })
+}
+
+test "packed tracks follow the keys, and more bits follow them closer" {
+    let (r, tracks) = figure(WHOLE)
+    assert r.fault(tracks.exact, tracks.packed) is .None && r.track_count(0u64, tracks) == 8u64
+    let last = 0.0f32
+    for count in [6u32, 10u32, 14u32, 18u32] {
+        let (small, packed) = packed_figure(WHOLE, [count])
+        assert small.fault(packed.exact, packed.packed) is .None && small.track_count(0u64, packed) == 8u64
+        let (a, b, most) = (RigPose.none(), RigPose.none(), 0.0f32)
+        for k in 0u32..161u32 {
+            let t = k.to_f32() / 120.0f32
+            a.turn_to(r, tracks, .Some(0u64), t, false)
+            b.turn_to(small, packed, .Some(0u64), t, false)
+            for n in 0u64..3u64 {
+                let (x, y) = (a.nodes[n].to_cols_array(), b.nodes[n].to_cols_array())
+                for i in 0u64..16u64 { most = std.f32.max(most, std.f32.abs(x[i] - y[i])) }
+            }
+            for i in 0u64..5u64 { most = std.f32.max(most, std.f32.abs(a.weights[0u64][i] - b.weights[0u64][i])) }
+        }
+        assert last == 0.0f32 || most < last * 0.3f32
+        last = most
+    }
+    assert last < 0.00002f32
+}
+
+// Every track may hold still in the last segment, which then has no samples, and samples may end exactly
+// at a word with a still track behind them.
+test "a clip may end in tracks without bits" {
+    let moving = 5u64
+    for bits in 0u32..9u32 {
+        // The first track of the last segment has `bits`, the others none.
+        let counts = Vec.filled<u32>(moving * 3u64, 8u32)
+        for i in moving * 2u64..moving * 3u64 { counts[i] = 0u32 }
+        counts[moving * 2u64] = bits
+        let (small, packed) = packed_figure(WHOLE, counts)
+        assert small.fault(packed.exact, packed.packed) is .None
+        for k in 0u32..161u32 {
+            let p = small.pose(packed, .Some(0u64), k.to_f32() / 120.0f32, false)
+            for m in p.nodes { for x in m.to_cols_array() { assert std.f32.is_finite(x) } }
+        }
+    }
+}
+
+priv fn put_real(mut to: Vec<u8>, x: f32) { for i in 0u32..4u32 { to.push(((x.to_bits() >> (i * 8u32)) & 255u32).to_u8()) } }
+
+test "a packed pose has fixed bits on any number of threads" {
+    let (small, packed) = packed_figure(WHOLE, [11u32])
+    let bytes: Vec<u8> = []
+    for w in packed.packed { put_real(mut bytes, std.f32.from_bits(w)) }
+    assert pe_codec.digest(bytes)[0u64..16u64] == "9398da4addd1c2b7"
+    let sum = |poses: [RigPose]| -> str {
+        let out: Vec<u8> = []
+        for p in poses {
+            for m in p.nodes { for x in m.to_cols_array() { put_real(mut out, x) } }
+            for x in p.weights[0u64] { put_real(mut out, x) }
+        }
+        pe_codec.digest(out)[0u64..16u64].clone()
+    }
+    let (alone, many): (Vec<RigPose>, Vec<RigPose>) = ([RigPose.none() for _ in 0u32..64u32], [RigPose.none() for _ in 0u32..64u32])
+    for k in 0u64..64u64 { alone[k].turn_to(small, packed, .Some(0u64), k.to_f32() * 0.021f32, false) }
+    std.sync.SimPool.par_chunks_mut<RigPose>(mut many.slice_mut(0u64, 64u64), 3u64, |first: u64, mut some: [RigPose]| {
+        for i in 0u64..some.len() { some[i].turn_to(small, packed, .Some(0u64), (first * 3u64 + i).to_f32() * 0.021f32, false) }
+    })
+    assert sum(alone) == "5bcbe12140213524"
+    assert sum(many) == "5bcbe12140213524"
+}
+
+test "a rig knows which nodes its packed clips move" {
+    let cases: [(Vec<u64>, [bool; 3]); 5] = [
+        ([0u64], [true, true, true]), ([2u64], [false, true, true]), ([3u64, 5u64], [false, false, true])
+        // One key away from rest poses the node as well. Weights do not.
+        ([4u64], [false, false, true]), ([3u64, 6u64, 7u64], [false, false, false])
+    ]
+    for (kept, moved) in cases {
+        let (r, tracks) = figure(kept)
+        assert r.moved_by_clips(tracks) == moved
+        let (small, packed) = packed_figure(kept, [11u32])
+        assert small.moved_by_clips(packed) == moved
+    }
+}
+
+test "a damaged block is refused" {
+    let (small, tracks) = packed_figure(WHOLE, [9u32])
+    let words = tracks.packed.clone()
+    let refused = |r: Rig, w: [u32]| -> bool { !(r.fault([], w) is .None) }
+    assert !refused(small, words)
+    assert refused(small, words[0u64..words.len() - 1u64])
+    // Every word of the head matters.
+    for i in 0u64..4u64 {
+        for flip in [1u32, 1u32 << 16u32, 1u32 << 31u32] {
+            let bad = words.clone()
+            bad[i] = bad[i] ^ flip
+            assert refused(small, bad)
+        }
+    }
+    let .Some(b) = PackedBlock.open(words) else { assert false; return }
+    let bad = words.clone()
+    bad[words[b.starts].to_u64()] += 1u32
+    assert refused(small, bad)
+    bad = words.clone()
+    bad[words[b.starts].to_u64()] -= 1u32
+    assert refused(small, bad)
+    let twice = words.clone()
+    twice[4u64] = words[5u64]
+    assert refused(small, twice)
+    small.packed = [[0u32, words.len().to_u32() + 1u32]]
+    assert refused(small, words)
+    small.packed = [[std.u32.MAX, std.u32.MAX]]
+    assert refused(small, words)
+}
+
+test "widths cover what they must" {
+    for k in 1u32..4000u32 {
+        let need = k.to_f32() / 4000.0f32
+        let got = packed_width(packed_width_code(need))
+        assert got >= need && got <= std.f32.max(need * 1.07f32, 0.00002f32)
+    }
+    assert packed_width(packed_width_code(1.0f32)) == 1.0f32
+    assert packed_width(packed_width_code(0.0f32)) < 0.00002f32
+}
+
+test "the blend of packed rotations turns at an even speed" {
+    for degrees in [5.0f32, 30.0f32, 60.0f32] {
+        let half = degrees * pe_math.PI_F32 / 360.0f32
+        let end = pe_math.Quat.from_rotation_x(2.0f32 * half)
+        for k in 0u32..21u32 {
+            let f = k.to_f32() / 20.0f32
+            let v = packed_turn([0.0f32; 3], [end.x, end.y, end.z], 3u32, f)
+            let want = pe_math.Quat.from_rotation_x(2.0f32 * half * f)
+            assert std.f32.abs(v[0u64] - want.x) < 0.00002f32 && std.f32.abs(v[3u64] - want.w) < 0.00002f32
+            assert v[1u64] == 0.0f32 && v[2u64] == 0.0f32
+        }
+    }
+}
