@@ -1,0 +1,61 @@
+/// Bounced light in a whole picture, on the real card.
+namespace pe.ffi.wgpu
+
+/// How much redder than green the picture is where `at` lies in it.
+priv fn redness(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> f32 {
+    let c = lens.sight().clip.mul_vec4(at.extend(1.0f32))
+    let x = ((c.x / c.w * 0.5f32 + 0.5f32) * lens.width.to_f32()).to_u64()
+    let y = ((0.5f32 - c.y / c.w * 0.5f32) * lens.height.to_f32()).to_u64()
+    let (red, green) = (0u32, 0u32)
+    // A few pixels around it, since each is dithered.
+    for j in 0u64..5u64 {
+        for i in 0u64..5u64 {
+            let p = pixels[(y + j - 2u64) * lens.width.to_u64() + x + i - 2u64]
+            red += p & 255u32
+            green += p >> 8u32 & 255u32
+        }
+    }
+    red.to_f32() / std.num.max(green, 1u32).to_f32()
+}
+
+test "a red wall in the sun colours the floor beside it" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x9a9a9au32, art.MAT_ROCK))
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        let size: [f32; 3] = [0.4f32, 4.0f32, 8.0f32]
+        let mesh = art.build_primitive(art.VisualSpec.new("box", size)) catch { _ => { assert false; return } }
+        let models = pe_render.Models.none()
+        models.meshes.push(move mesh)
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32, look: pe_render.Look { color: pe_math.Vec3.new(0.8f32, 0.03f32, 0.03f32), roughness: 0.9f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(size), pe_math.Quat.identity(), pe_math.Vec3.new(-3.0f32, 2.0f32, 0.0f32))
+        })
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(3.0f32, 9.0f32, 14.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 512u32, height: 256u32 }
+        let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.new(0.6f32, 0.8f32, 0.0f32)), scenery: move scenery, models: move models, absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+        }
+        let (beside, far) = (pe_math.Vec3.new(-1.9f32, 0.0f32, 1.0f32), pe_math.Vec3.new(6.0f32, 0.0f32, 1.0f32))
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            p.tier = tier
+            p.bounce = 0u32
+            let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            let lit = drawn(ctx, mut k, mut painter, p, 40u32, false)
+            let open = redness(lit, lens, far)
+            assert redness(lit, lens, beside) > open * 1.1f32
+            // The light lies in the world. Another view finds it there at once.
+            let cut = drawn(ctx, mut k, mut painter, p, 1u32, true)
+            assert std.f32.abs(redness(cut, lens, beside) - redness(lit, lens, beside)) < 0.03f32
+            // Without it only the wall itself is red.
+            p.bounce = 3u32
+            let plain = drawn(ctx, mut k, mut painter, p, 24u32, false)
+            assert redness(plain, lens, beside) < open * 1.03f32
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}

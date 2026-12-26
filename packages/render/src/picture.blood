@@ -23,9 +23,24 @@ pub struct Picture {
     pub textures: Textures = Textures.none()
     /// Features that the scene lacks, as `FWD_ABSENT_…`. Their code is left out of the shader.
     pub absent: u32
+    /// The shape of the ground, which light bounces off, and whether it has surfaces of its own
+    pub terrain: world.Terrain = world.Terrain.default()
+    pub painted: bool = false
+    /// Boxes of scenery that keeps its place
+    pub still: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
+    /// Places with reflections of their own
+    pub volumes: Vec<world.ReflectionProbe> = Vec.new<world.ReflectionProbe>()
+    /// 0 for bounced light, 1 without what it sends on, 2 to hold it, 3 without any
+    pub bounce: u32 = 0u32
     /// Decides how fine the shadow maps are
     pub tier: QualityTier = QualityTier.Standard
 }
+
+/// What the ground is made of, beside its shape.
+fn Picture.ground(p: Picture) -> ReliefGround { ReliefGround { water_y: p.now.weather.w, painted: p.painted } }
+
+/// Layers that one image can have on every desktop card
+priv const MOST_LAYERS: u32 = 2048u32
 
 /// The number of the request that carries the finished picture, in rows of `gpu.RowLayout`.
 pub const PICTURE_READBACK: u32 = 1u32
@@ -58,11 +73,8 @@ struct Samplers {
 
 /// What stands in for a feature that a picture does not have.
 struct Blank {
-    probes: pe_gpu_abi.Buffer
-    nodes: pe_gpu_abi.Buffer
     flat: pe_gpu_abi.ImageView
     layers: pe_gpu_abi.ImageView
-    cubes: pe_gpu_abi.ImageView
     volume: pe_gpu_abi.ImageView
     numbers: pe_gpu_abi.ImageView
 }
@@ -71,15 +83,11 @@ fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError } {
     let image = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN }
     let (_, flat) = k.seen(.Rest, "blank", image, pe_gpu_abi.VIEW_2D)?
     let (_, layers) = k.seen(.Rest, "blank layers", image, pe_gpu_abi.VIEW_2D_ARRAY)?
-    let (_, cubes) = k.seen(.Rest, "blank cubes", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, layers: 6u32, format: HDR, usage: SEEN }, pe_gpu_abi.VIEW_CUBE_ARRAY)?
     let (_, volume) = k.seen(.Rest, "blank volume", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN, dimension: pe_gpu_abi.TEX_3D }, pe_gpu_abi.VIEW_3D)?
     let (_, numbers) = k.seen(.Rest, "blank numbers", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16UINT, usage: SEEN }, pe_gpu_abi.VIEW_2D)?
     Blank {
-        probes: k.buffer(.Rest, "blank probes", 64u64, gpu.BUF_STORAGE)?
-        nodes: k.buffer(.Rest, "blank nodes", 48u64, gpu.BUF_STORAGE)?
         flat: flat
         layers: layers
-        cubes: cubes
         volume: volume
         numbers: numbers
     }
@@ -155,19 +163,25 @@ struct Light {
     lamps: LampLight
     sun: SunShadows
     sky: pe_gpu_abi.ImageView
+    bounced: BouncedLight
+    /// The models' boxes, and what each of their meshes is made of for them
+    boxes: LightBoxes
+    shapes: Vec<LightShape>
 }
 
-fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, TableError, pe_gpu_abi.AbiError } {
+fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let (width, height) = (p.sky.table_size[0u64], p.sky.table_size[1u64])
     if p.sky.table.len() != width.to_u64() * height.to_u64() * 8u64 {
         fail TableError { bytes: p.sky.table.len(), width, height }
     }
     let (image, sky) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
+    let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, true)?
+    let sun = SunShadows.new(mut k, p.tier.sun_shadow())?
+    let bounced = BouncedLight.new(mut k, lamps.cells, p.terrain, p.ground(), p.volumes.clone(), p.still.view_of(), p.tier, MOST_LAYERS)?
     Light {
-        lamps: LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, true)?
-        sun: SunShadows.new(mut k, p.tier.sun_shadow())?
-        sky: sky
+        lamps: move lamps, sun: move sun, sky, bounced: move bounced
+        boxes: LightBoxes.new(), shapes: [LightShape.of(p.models.meshes[i]) for i in 0u64..p.models.meshes.len()]
     }
 }
 
@@ -359,6 +373,16 @@ fn look_from_sun(mut k: Keeper, mut sun: SunShadows, mut f: FrameBlock, p: Pictu
     let state = SunState { static_counts: [casts; 5] }
     let nothing = [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
     sun.prepare(mut k, mut f, ShadowBudget.new(.None, .None, compact, 0u64, sun.side), ask, views, state, nothing)?
+}
+
+/// Finds the boxes of the models, wakes the probes that see something else than before, and enters
+/// both into the frame of a picture. It comes after the lamps.
+fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
+    light.boxes.begin()
+    for i in 0u64..p.models.placed.len() { light.boxes.put(p.models.placed[i], light.shapes[p.models.placed[i].mesh.to_u64()]) }
+    light.boxes.settle()
+    let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh }, p.terrain, p.ground(), light.boxes, [], rows.view_of())?
 }
 
 /// Sorts the lamps of a picture into cells, decides their shadow maps, and enters

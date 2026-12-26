@@ -22,6 +22,8 @@ pub struct PainterOptions {
 pub struct Onset {
     /// The view jumps, so nothing of the last picture holds
     pub cut: bool = false
+    /// The light is another one, so what has bounced so far is forgotten
+    pub relight: bool = false
     /// Moves the picture by parts of a pixel, so that several of them make a finer one
     pub jitter: bool = true
     /// Asks for the pixels, as `PICTURE_READBACK`
@@ -62,6 +64,8 @@ pub struct Painter {
     coverage: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     solid: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     sky: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    /// What the rays of bounced light are lit with
+    bounce: pe_gpu_abi.BindGroup
     contact: Contact
     near: Option<NearLight>
     compose: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
@@ -119,14 +123,20 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let module = k.dev.create_shader_module("visual and forward", linked_text(lighting, TextOptions { lighting: true })?)?
     let screen = k.dev.create_shader_module("image formation", linked_text(screen_text(), TextOptions {})?)?
     let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
-        whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, blank.probes), view(8u32, noise), sampler(9u32, samplers.tile),
-        view(10u32, wear.color), view(11u32, wear.response), whole(12u32, wear.table), whole(13u32, blank.nodes), view(22u32, light.sky),
-        sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(32u32, blank.cubes), view(33u32, light.lamps.shadows.atlas),
+        whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, light.bounced.card.probes), view(8u32, noise), sampler(9u32, samplers.tile),
+        view(10u32, wear.color), view(11u32, wear.response), whole(12u32, wear.table), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
+        sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(32u32, light.bounced.card.volumes), view(33u32, light.lamps.shadows.atlas),
         sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
     ]
     let surfaces = Surfaces.new(mut k.dev, signals, module, p.absent & ~lamp_features(p.lamps.view_of()), reads.view_of(), crowd)?
     let casters = ShadowCast.new(mut k, module, light, frame, crowd, [sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
+
+    let bounce = light.bounced.card.group(mut k.dev, [
+        whole(0u32, frame), view(39u32, light.sun.pair), sampler(3u32, samplers.nearer), view(37u32, light.sun.wide), whole(28u32, light.lamps.rows),
+        whole(29u32, light.lamps.cells), view(22u32, light.sky), sampler(23u32, samplers.tile), view(33u32, light.lamps.shadows.atlas), whole(44u32, light.lamps.shadows.book),
+        view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat), sampler(34u32, samplers.nearer),
+    ])?
 
     let sky = forward_pipeline(mut k.dev, signals, module, "fullscreen", "sky", .Sky, 0u32, [])?
     let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, frame), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
@@ -153,8 +163,8 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
     let compose_group = drawing(mut k.dev, compose, 0u32, [
         whole(0u32, frame), view(1u32, canvas.color), view(2u32, canvas.motion), view(3u32, canvas.depth), sampler(4u32, samplers.smooth),
-        view(7u32, contact.seen), view(8u32, light.sun.pair), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
-        whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), whole(13u32, blank.nodes), view(31u32, blank.volume), view(33u32, light.lamps.shadows.atlas),
+        view(7u32, contact.seen), view(8u32, light.sun.pair), whole(26u32, light.bounced.card.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
+        whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), whole(13u32, light.bounced.card.rows), view(31u32, blank.volume), view(33u32, light.lamps.shadows.atlas),
         whole(44u32, light.lamps.shadows.book), view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
         view(48u32, blank.flat), view(49u32, blank.flat), sampler(34u32, samplers.nearer),
     ])?
@@ -178,7 +188,7 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
-        coverage: (coverage, coverage_group), solid: (solid, solid_group), sky: (sky, sky_group), contact, near
+        coverage: (coverage, coverage_group), solid: (solid, solid_group), sky: (sky, sky_group), bounce, contact, near
         compose: (compose, [compose_group, compose_more]), together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
         present: (present, [ends[0u64], ends[1u64]]), pixels: .None
     }
@@ -197,16 +207,19 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
     let fresh = how.cut || t.settled == 0u32 || !t.smooth.is_temporal() || p.lens.eye.distance(eye) > jump_limit(p.lens.eye.distance(p.lens.target))
     if fresh { t.settled = 0u32 }
+    if how.relight { t.lit = 0u32 }
     t.count += 1u32
     let turn = (t.count % 2u32).to_u64()
     let scale = t.drawn[0u64].to_f32() / t.shown[0u64].to_f32()
     let aside = if how.jitter && t.smooth.is_temporal() { place_of(t.settled, scale, t.drawn[0u64], t.drawn[1u64]) } else { pe_math.Vec2.new(0.0f32, 0.0f32) }
-    let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown }, t.last)
+    let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown, bounce: p.bounce }, t.last)
     f.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
     p.textures.color_ground(mut f, p.now.land)
     t.enter_quality(mut f)
     look_from_sun(mut k, mut t.light.sun, mut f, p, (t.scenery.casts.len() + t.crowd.casts.len()).to_u32(), t.count, fresh)?
     look_from_lamps(mut k, mut t.light.lamps, mut f, p)?
+    let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
+    look_around(mut k, mut t.light, mut f, p, relit)?
     // Lamps of a kind that was not there before need their code.
     let absent = p.absent & ~lamp_features(p.lamps.view_of())
     if t.surfaces.absent & ~absent != 0u32 {
@@ -216,6 +229,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
 
     let e = pe_gpu_abi.CommandEncoder.new()
     draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, mut e)
+    t.light.bounced.record(mut k.dev, mut e, t.bounce)?
     t.forward(mut e)
     t.contact.record(mut e)
     if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
