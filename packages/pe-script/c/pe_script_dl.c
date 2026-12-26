@@ -99,8 +99,27 @@ int32_t pe_script_dl_query_abi(uint64_t handle, PeScriptAbiTagC* out_tag) {
     return 0;
 }
 
+static void* find_symbol(uint64_t handle, const char* name) {
+#if defined(_WIN32)
+    return (void*)GetProcAddress((HMODULE)(uintptr_t)handle, name);
+#else
+    return dlsym((void*)(uintptr_t)handle, name);
+#endif
+}
+
+/* A function of the runtime inside the script, by the prefix that it was compiled with. */
+static void* find_runtime(uint64_t handle, const uint8_t* prefix, size_t len, const char* suffix) {
+    char name[96];
+    size_t n = strlen(suffix);
+    if (!prefix || len == 0 || len + n >= sizeof(name)) return NULL;
+    memcpy(name, prefix, len);
+    memcpy(name + len, suffix, n + 1);
+    return find_symbol(handle, name);
+}
+
 int32_t pe_script_dl_invoke(
     uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
     const uint8_t* state_in_ptr, size_t state_in_len,
     const uint8_t* input_ptr, size_t input_len,
     uint8_t* state_out_ptr, size_t state_out_cap,
@@ -109,14 +128,14 @@ int32_t pe_script_dl_invoke(
     if (handle == 0 || !out_res) return -1;
     memset(out_res, 0, sizeof(*out_res));
 
-#if defined(_WIN32)
-    FARPROC raw = GetProcAddress((HMODULE)(uintptr_t)handle, "pe_script_run");
-    pe_script_run_fn_t fn = (pe_script_run_fn_t)(void*)raw;
-#else
-    void* raw = dlsym((void*)(uintptr_t)handle, "pe_script_run");
-    pe_script_run_fn_t fn = (pe_script_run_fn_t)raw;
-#endif
+    pe_script_run_fn_t fn = (pe_script_run_fn_t)find_symbol(handle, "pe_script_run");
     if (!fn) return -2;
+    typedef int32_t (*trap_code_fn_t)(void);
+    typedef const char* (*trap_msg_fn_t)(void);
+    trap_code_fn_t trap_code = (trap_code_fn_t)find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_code");
+    trap_msg_fn_t trap_msg = (trap_msg_fn_t)find_runtime(handle, rt_prefix_ptr, rt_prefix_len, "_last_trap_msg");
+    /* Without them nobody could tell a trap from a result. */
+    if (!trap_code || !trap_msg) return -3;
 
     uint64_t meta[4] = {0, 0, 0, 0};
     uint8_t dummy_in = 0;
@@ -128,6 +147,13 @@ int32_t pe_script_dl_invoke(
     out_res->out_len = (uint32_t)meta[0];
     out_res->fuel_used = meta[1];
     out_res->reserved = meta[2];
+    /* A call that traps comes back with a zero, which is the status of success. */
+    if (trap_code() != 0) {
+        uint64_t len = 0;
+        copy_err_msg(trap_msg(), state_out_ptr, state_out_cap, &len);
+        out_res->status = PE_SCRIPT_STATUS_TRAPPED;
+        out_res->out_len = (uint32_t)len;
+    }
     return 0;
 }
 

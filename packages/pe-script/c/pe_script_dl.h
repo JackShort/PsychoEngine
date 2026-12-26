@@ -53,8 +53,12 @@ int32_t pe_script_dl_query_abi(
     PeScriptAbiTagC* out_tag
 );
 
+/* The status of a call that trapped. Its message is in `state_out`. */
+#define PE_SCRIPT_STATUS_TRAPPED 101
+
 int32_t pe_script_dl_invoke(
     uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
     const uint8_t* state_in_ptr, size_t state_in_len,
     const uint8_t* input_ptr, size_t input_len,
     uint8_t* state_out_ptr, size_t state_out_cap,

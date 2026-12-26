@@ -1,0 +1,50 @@
+/// What the engine learns of a script that goes wrong.
+namespace pe_script
+
+priv fn run_once(id: str, src: str, steps: u64) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, ScriptDlRaw } {
+    let opts = CompileOptions.default("/tmp/pe-script-fault-tests", id, "text.v1")
+    opts.fuel_limit = steps
+    let art = match compile_script(opts, src) {
+        .Ok(a) => move a
+        .Err(.CompilerFailed { exit_code: _, stdout: _, stderr }) => return "refused $stderr"
+        .Err(_) => return "not compiled"
+    }
+    let abi = world.ScriptAbiTag.new(id, "text.v1", world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+    let sess = match ScriptSession.load(abi, art.path, "before") {
+        .Ok(s) => move s
+        .Err(_) => return "not loaded"
+    }
+    defer sess.close()
+    match sess.invoke("{}") {
+        .Ok(o) => "fine ${o.next_state}, counted ${o.fuel_used > 0u64}"
+        .Err(.ScriptError { status, message }) => "error ${status} $message, state ${sess.canonical_state}"
+        .Err(.InvokeFailed { code }) => "not called $code"
+        .Err(_) => "another error"
+    }
+}
+
+// An index past the end, a loop without an end and a wrong name: each one tells what happened, and
+// the process that runs the script goes on.
+test "a script that traps, never ends or does not compile is an error and not an empty result" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        ScriptDlRaw,
+    } {
+        let head = "pub fn run(state: str, input: str) -> Result<str, str> {\n"
+
+        let fine = run_once("fine", "${head}    let n: u64 = 0\n    for i in 0u64..100u64 { n += i }\n    .Ok(\"$$n\")\n}\n", 1_000_000u64)
+        assert fine == "fine 4950, counted true"
+
+        let past = run_once("past", "${head}    let v: Vec<u64> = [1, 2, 3]\n    .Ok(\"$${v[state.len() + 40]}\")\n}\n", 1_000_000u64)
+        assert past.starts_with("error 101 ") && past.contains("index") && past.contains("state before")
+
+        let endless = run_once("endless", "${head}    let n: u64 = 0\n    while n < 10 { if input.len() > 1000 { n += 1 } }\n    .Ok(\"$$n\")\n}\n", 1_000_000u64)
+        assert endless.starts_with("error ") && endless.contains("after 1000000 steps") && endless.contains("state before")
+
+        let wrong = run_once("wrong", "${head}    let n = nowhere(3)\n    .Ok(state.clone())\n}\n", 1_000_000u64)
+        assert wrong.starts_with("refused ") && wrong.contains("entry.blood:2:")
+    }
+}

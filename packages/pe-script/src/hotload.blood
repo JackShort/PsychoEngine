@@ -27,6 +27,7 @@ pub extern service ScriptDlRaw {
     fn query_abi(handle: u64, mut out_tag: PeScriptAbiTagC) -> i32 = "pe_script_dl_query_abi"
     fn invoke(
         handle: u64,
+        rt_prefix: [u8],
         state_in: [u8],
         input: [u8],
         mut state_out: [u8],
@@ -132,6 +133,10 @@ pub fn ScriptSession.rollback(mut s: ScriptSession) {
     s.total_rollbacks += 1u64
 }
 
+/// The status of a call that trapped, for example at an index past the end. The compiler ends such a
+/// call with a zero and a record of the trap, so without a look at the record it passes for success.
+pub const STATUS_TRAPPED: i32 = 101i32
+
 /// Checkpoints live state, invokes `pe_script_run` inside the loaded `cdylib`, commits the new
 /// canonical state on `status == 0`, or rolls back atomically on any non-zero status!
 pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutcome, HotLoadError> needs { ScriptDlRaw } {
@@ -146,8 +151,11 @@ pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutc
     let out_buf = Vec.filled<u8>(out_cap, 0u8)
     let res = PeScriptCallResult { status: -1i32, out_len: 0u32, fuel_used: 0u64, reserved: 0u64 }
 
+    let prefix = artifact_rt_prefix(s.loaded_path)
+    let prefix_b: [u8] = prefix
     let rc = ScriptDlRaw.invoke(
         s.handle,
+        prefix_b,
         state_b,
         input_b,
         mut out_buf.items.slice_mut(0u64, out_cap),
