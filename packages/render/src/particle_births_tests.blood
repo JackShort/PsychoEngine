@@ -1,0 +1,92 @@
+/// Births that both ways of moving particles have to agree on. The cases are those of the tests in
+/// `plugins/vfx/src/particles/emission.rs` at `01d63e8e`.
+namespace pe_render
+
+test "a ribbon may have more than 16 segments" {
+    let config = world.EmitterConfig {
+        capacity: 8u32, lifetime: 2.0f32, velocity: [0.0f32, 2.0f32, 0.0f32], spread: [0.1f32, 0.1f32, 0.1f32], radius: [0.05f32, 0.02f32], opacity: 0.9f32
+        gpu_sim: true, ribbon: .Some(world.Ribbon { enabled: true, width: 0.04f32, segments: 64u32, stretch: 1.0f32 })
+    }
+    assert config.validate() is .Ok(_)
+    let stage = EmitterStage.new([staged_emitter("long", [0.0f32, 1.0f32, 0.0f32], false, 12.0f32, move config)])
+    let f = stage.flights()
+    assert f.flying_count() == 1u64
+    assert f.flying[0u64].row.ribbon_info[0u64] == 64u32
+    assert f.flying[0u64].sprites == 8u32 * 64u32
+    assert f.capacity == 8u32 * 64u32
+}
+
+/// Two pulses of one tick, the second while the actor is hidden.
+priv fn pulse(tick: u32) -> world.EmitterPose {
+    world.EmitterPose {
+        translation: [0.0f32, 0.0f32, 0.0f32], visible: tick < 20u32 || tick >= 40u32
+        setting: .Some(world.EmitterSetting {
+            rate: if tick == 11u32 || tick == 30u32 { 300.0f32 } else { 0.0f32 }, color: world.emitter_color("#ff8844"), scale: world.BirthScale {}
+        })
+    }
+}
+
+/// The same emitter twice: one follows from its births, and the other keeps a state on the card.
+priv fn twins(space: world.EmitterSpace, burst: u32, rate: f32) -> EmitterStage {
+    let config = world.EmitterConfig {
+        space, capacity: 256u32, lifetime: 1.0f32, burst, velocity: [0.0f32; 3], spread: [0.0f32; 3], wind: 0.0f32, radius: [0.25f32, 0.25f32], opacity: 1.0f32
+    }
+    let other = config.clone()
+    other.gpu_sim = true
+    EmitterStage.new([
+        staged_emitter("mover", [0.0f32; 3], true, rate, move config), staged_emitter("twin", [0.0f32; 3], true, rate, move other)
+    ])
+}
+
+test "pulses give both ways of moving the same births at any rate of pictures" {
+    for space in [world.EmitterSpace.World, world.EmitterSpace.Local] {
+        for burst in [0u32, 7u32] {
+            let one = 5u32 + burst
+            for hz in [10.0f64, 24.0f64, 60.0f64, 144.0f64] {
+                let stage = twins(space, burst, 0.0f32)
+                let f = stage.flights()
+                for frame in 0u32..(50.0 * hz / 60.0).to_u32() {
+                    let at = frame.to_f64() * 60.0 / hz + 0.3
+                    stage.advance(at.to_u32(), { tick: u32, _: u64 => pulse(tick) })
+                    let alpha = std.f64.fract(at).to_f32()
+                    stage.look(alpha)
+                    f.prepare(stage.book, stage.poses, FlightMoment { tick: stage.tick, alpha, seconds: (at / 60.0).to_f32() })
+                    let (drawn, live) = (f.analytic_count, f.flying[0u64].births.live.len().to_u32())
+                    let shown = f.emitters[0u64].ribbon_info[3u64] & FLIGHT_ENABLED != 0u32
+                    let tick = stage.tick
+                    // The first picture of a pulse already has its whole burst.
+                    if tick == 11u32 { assert std.num.min(drawn, live) >= burst }
+                    if tick >= 13u32 && tick < 20u32 { assert (drawn, live, shown) == (one, one, true) }
+                    if tick >= 20u32 && tick < 40u32 { assert (drawn, shown) == (0u32, false) }
+                    if tick >= 40u32 { assert (drawn, live, shown) == (2u32 * one, 2u32 * one, true) }
+                }
+                // Both pulses are in flight. What draws them for the first time shows them alike, and
+                // so does what goes on in a game that was played again.
+                let again = twins(space, burst, 0.0f32)
+                again.advance(stage.tick, { tick: u32, _: u64 => pulse(tick) })
+                let _ = f.enter(1u32, false, [0.0f32; 3])
+                f.follow(again.sources, again.book)
+                stage.look(1.0f32)
+                let now = FlightMoment { tick: stage.tick, alpha: 1.0f32, seconds: stage.tick.to_f32() / 60.0f32 }
+                let late = stage.flights()
+                late.prepare(stage.book, stage.poses, now)
+                f.prepare(again.book, again.poses, now)
+                for g in [late.told(), f.told()] { assert g == [2u32 * one, 2u32 * one, 2u32 * one] }
+            }
+            // A scene without a game counts the same from its settings.
+            let still = twins(space, burst, 60.0f32)
+            let none = world.EmitterBook.new([])
+            let f = Flights.new(still.sources, wide_limits())
+            f.follow(still.sources, none)
+            f.prepare(none, [.None, .None], FlightMoment { tick: 11u32, alpha: 1.0f32, seconds: 0.3f32 })
+            assert f.analytic_count == 19u32 + burst
+            assert f.flying[0u64].births.live.len().to_u32() == 19u32 + burst
+        }
+    }
+}
+
+/// Particles that follow from their births, then those with a state, then the births that wait for one.
+priv fn Flights.told(f: Flights) -> [u32; 3] {
+    let b: view Births = f.flying[0u64].births
+    [f.analytic_count, b.live.len().to_u32(), b.waiting.len().to_u32()]
+}

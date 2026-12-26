@@ -1,0 +1,209 @@
+/// A small game with every kind of emitter, which the tests of this package and of the card play. The
+/// same game ran in Rust at `01d63e8e`, and the tests hold the numbers that it gave.
+namespace pe_render
+
+/// A running sum over numbers, to compare many of them with one constant.
+@derive(Copy, Eq, Show)
+pub struct WordSum { pub sum: u64 = 0xcbf29ce484222325u64 }
+
+@overflow(wrap)
+pub fn WordSum.n(mut t: WordSum, w: u32) { t.sum = (t.sum ^ w.to_u64()) * 0x100000001b3u64 }
+pub fn WordSum.long(mut t: WordSum, w: u64) {
+    t.n((w & 0xffff_ffffu64).to_u32())
+    t.n((w >> 32u64).to_u32())
+}
+pub fn WordSum.floats(mut t: WordSum, v: [f32]) { for i in 0u64..v.len() { t.n(v[i].to_bits()) } }
+pub fn WordSum.bytes(mut t: WordSum, b: [u8]) {
+    let i = 0u64
+    while i + 4u64 <= b.len() {
+        t.n(b[i].to_u32() | b[i + 1u64].to_u32() << 8u32 | b[i + 2u64].to_u32() << 16u32 | b[i + 3u64].to_u32() << 24u32)
+        i += 4u64
+    }
+}
+
+/// The emitters of the scene: ID, parent, whether an actor drives it, place, kind, rate, settings.
+priv struct Actor { id: str, parent: str, driven: bool, at: [f32; 3], kind: str, plain: str, rate: f32, text: str }
+
+priv fn show_cast() -> [Actor; 9] {
+    [
+        Actor { id: "smoke", parent: "", driven: true, at: [0.0f32, 1.0f32, 0.0f32], kind: "smoke", plain: "smoke", rate: 60.0f32, text: "{\"capacity\":200,\"lifetime\":1.5,\"wind\":0.25,\"drag\":1,\"spread\":[0.5,0.5,0.5],\"volume\":[0.3,0.2,0.3],\"velocity\":[0,1.5,0],\"sizeSpread\":0.2,\"radius\":[0.2,0.9],\"spin\":0.5,\"opacity\":0.75}" },
+        Actor { id: "wake", parent: "", driven: true, at: [1.0f32, 1.0f32, -1.0f32], kind: "motes", plain: "mist", rate: 60.0f32, text: "{\"space\":\"world\",\"capacity\":300,\"lifetime\":2,\"outward\":3,\"sceneLight\":true,\"volume\":[0.5,0.1,0.5],\"radius\":[0.1,0.4],\"opacity\":0.5,\"seed\":9}" },
+        Actor { id: "blast", parent: "", driven: true, at: [2.0f32, 1.0f32, -2.0f32], kind: "smoke", plain: "dust", rate: 0.0f32, text: "{\"burst\":40,\"capacity\":64,\"lifetime\":0.8,\"outward\":6,\"volume\":[1,1,1],\"radius\":[1,3],\"opacity\":1,\"sheet\":{\"surface\":\"film\",\"columns\":8,\"rows\":4,\"seconds\":1,\"gas\":true,\"motion\":0.4,\"zoom\":[0.5,1.5],\"randomStart\":true}}" },
+        Actor { id: "trail", parent: "smoke", driven: false, at: [0.5f32, 0.25f32, -1.0f32], kind: "embers", plain: "embers", rate: 90.0f32, text: "{\"space\":\"world\",\"capacity\":128,\"lifetime\":1.25,\"acceleration\":[0,-9.8,0],\"velocity\":[0,3,0],\"spread\":[1,1,1],\"collision\":{\"floor\":0.5,\"restitution\":0.4,\"extinguishInWater\":true},\"sheet\":{\"surface\":\"loop\",\"loop\":true,\"fire\":12,\"fireColor\":\"#ff7722\"}}" },
+        Actor { id: "rest", parent: "", driven: false, at: [4.0f32, 0.5f32, 1.0f32], kind: "smoke", plain: "smoke", rate: 20.0f32, text: "{\"capacity\":32,\"lifetime\":2.5,\"start\":0.2,\"velocity\":[0,0.5,0],\"rain\":0.5,\"aspect\":0.5}" },
+        Actor { id: "sparks", parent: "", driven: true, at: [3.0f32, 1.0f32, -3.0f32], kind: "embers", plain: "embers", rate: 60.0f32, text: "{\"capacity\":64,\"lifetime\":1.2,\"velocity\":[10,0,0],\"spread\":[0.5,0.5,0.5],\"acceleration\":[0,-1,0],\"radius\":[0.05,0.04],\"opacity\":1,\"turbulence\":{\"strength\":4,\"frequency\":1,\"scrollSpeed\":0.5},\"collideScene\":{\"enabled\":true,\"friction\":0.2,\"restitution\":0.8},\"subEmitter\":{\"burstCount\":4,\"spread\":1.2,\"speed\":3.5,\"color\":\"#ffdd66\",\"lifetime\":0.6,\"radius\":0.03,\"onCollision\":true}}" },
+        Actor { id: "vortex", parent: "", driven: true, at: [4.0f32, 1.0f32, -4.0f32], kind: "motes", plain: "motes", rate: 30.0f32, text: "{\"space\":\"world\",\"capacity\":48,\"lifetime\":1.5,\"velocity\":[0,2,0],\"spread\":[0.2,0.2,0.2],\"volume\":[0.5,0.1,0.5],\"radius\":[0.05,0.02],\"opacity\":0.9,\"attractor\":{\"center\":[-3,2.5,0.5],\"strength\":10,\"radial\":0.8,\"swirl\":2.5,\"axis\":[0,2,1],\"radius\":12},\"ribbon\":{\"enabled\":true,\"width\":0.05,\"segments\":4,\"stretch\":1.5}}" },
+        Actor { id: "wisps", parent: "sparks", driven: false, at: [0.0f32, 0.5f32, 0.75f32], kind: "smoke", plain: "motes", rate: 40.0f32, text: "{\"gpuSim\":true,\"burst\":20,\"capacity\":32,\"lifetime\":1,\"outward\":2,\"sizeSpread\":0.3,\"volume\":[0.25,0.25,0.25],\"sheet\":{\"surface\":\"film\",\"columns\":4,\"rows\":4,\"frames\":15,\"blend\":true}}" },
+        Actor { id: "ember", parent: "", driven: false, at: [-1.0f32, 2.0f32, 0.5f32], kind: "embers", plain: "mist", rate: 30.0f32, text: "{\"space\":\"world\",\"capacity\":24,\"lifetime\":2,\"acceleration\":[0,-4,0],\"velocity\":[1,1,0],\"spread\":[1,1,1],\"sceneLight\":true,\"collision\":{\"floor\":0.25,\"restitution\":0.5},\"ribbon\":{\"enabled\":true,\"segments\":1,\"width\":0.03}}" },
+    ]
+}
+
+/// A small game that moves five actors with emitters.
+pub struct ParticleShow {
+    pub project: world.Project
+    pub emitters: Vec<world.SceneEmitter>
+    pub sources: Vec<FlightSource>
+    pub book: world.EmitterBook
+    /// Of each driven actor, a tick ago and now
+    before: Vec<world.EmitterPose>
+    now: Vec<world.EmitterPose>
+    actors: Vec<str>
+    pub tick: u32
+    /// The clock of the pictures, in ticks
+    priv at: f64
+    mounts: Vec<world.EmitterMount>
+    /// The poses of the actors in this picture, and of what each source hangs from
+    pub shown: Vec<world.EmitterPose>
+    pub poses: Vec<Option<FlightPose>>
+    /// What the texts of the emitters got wrong
+    pub faults: u64
+}
+
+/// `plain` leaves out how the particles move, so that each kind takes its own formula.
+pub fn ParticleShow.new(plain: bool) -> ParticleShow {
+    let sc = world.SceneData.new("main")
+    let emitters: Vec<world.SceneEmitter> = []
+    let all = show_cast()
+    let faults = 0u64
+    let actors: Vec<str> = []
+    for i in 0u64..all.len() {
+        let c = all[i]
+        let e = world.Entity.new(c.id, c.id)
+        e.transform.translation = c.at
+        if c.parent.len() > 0u64 { e.parent = .Some(c.parent.clone()) }
+        if c.driven { actors.push(c.id.clone()) }
+        let issues: Vec<world.Issue> = []
+        let config = match move world.Fields.of_text(c.text, c.id, mut issues) {
+            .Some(f) => world.read_emitter_config(move f, mut issues)
+            .None => world.EmitterConfig {}
+        }
+        faults += issues.len() + if config.validate() is .Ok(_) { 0u64 } else { 1u64 }
+        let emitter = if plain {
+            world.Emitter { kind: c.plain.clone(), rate: c.rate, color: "#ff8844", simulation: .None }
+        } else {
+            world.Emitter { kind: c.kind.clone(), rate: c.rate, color: "#ff8844", simulation: .Some(move config) }
+        }
+        emitters.push(world.SceneEmitter { entity: sc.entities.len(), emitter: move emitter })
+        sc.entities.push(move e)
+    }
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    let p = world.Project.new(move game, move sc)
+    let driven = { id: str => actors.contains(id) }
+    let sources = flight_sources(p, emitters, driven)
+    let book = world.EmitterBook.new(world.emitter_places(p, emitters, driven))
+    let rest: Vec<world.EmitterPose> = []
+    for i in 0u64..actors.len() {
+        let Some(at) = p.find_entity(actors[i]) else { continue }
+        let m = world.entity_world_matrix(p, p.scene.entities[at])
+        rest.push(world.EmitterPose { translation: [m.w_axis.x, m.w_axis.y, m.w_axis.z] })
+    }
+    let s = ParticleShow {
+        sources: move sources, book: move book, before: rest.clone(), now: move rest, actors: move actors, tick: 0u32, at: 0.3, mounts: [], shown: [], poses: [], faults
+        project: move p, emitters: move emitters
+    }
+    s.record()
+    s
+}
+
+priv fn ParticleShow.actor(s: ParticleShow, id: str) -> Option<u64> {
+    for i in 0u64..s.actors.len() { if s.actors[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn ParticleShow.record(mut s: ParticleShow) {
+    s.mounts.clear()
+    for i in 0u64..s.book.places.len() {
+        let at: Option<u64> = match s.book.places[i].actor { .Some(id) => s.actor(id), .None => .None }
+        s.mounts.push(match at {
+            .Some(k) => world.EmitterMount { pose: .Some(s.now[k]), before: .Some(s.before[k]) }
+            .None => world.EmitterMount {}
+        })
+    }
+    s.book.record(s.tick, s.mounts)
+}
+
+/// Goes back and forth between 0 and `half`.
+priv fn swing(k: u32, half: u32) -> f32 {
+    let at = k % (2u32 * half)
+    (if at > half { at - half } else { half - at }).to_f32()
+}
+
+/// One tick of the game.
+pub fn ParticleShow.step(mut s: ParticleShow) {
+    s.tick += 1u32
+    let t = s.tick
+    let turns: [[f32; 4]; 4] = [[0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.5f32, 0.5f32, 0.5f32, 0.5f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.5f32, -0.5f32, 0.5f32, -0.5f32]]
+    let rates: [f32; 5] = [0.0f32, 30.0f32, 120.0f32, 400.0f32, 60.0f32]
+    let colors: [str; 3] = ["#ff8844", "#44ccff", "#ffffff"]
+    for k in 0u64..s.actors.len() {
+        let i = k.to_u32()
+        s.before[k] = s.now[k]
+        s.now[k] = world.EmitterPose {
+            translation: [
+                swing(t * (i + 2u32) + i * 9u32, 40u32) / 16.0f32 + i.to_f32() - 3.0f32,
+                1.0f32 + swing(t * 3u32 + i * 11u32, 16u32) / 16.0f32,
+                swing(t * 5u32 + i * 7u32, 24u32) / 8.0f32 - i.to_f32(),
+            ]
+            rotation: turns[((t + i * 5u32) / 13u32 % 4u32).to_u64()]
+            scale: [if i == 0u32 { 1.0f32 + (t % 4u32).to_f32() / 4.0f32 } else { 1.0f32 }, 1.0f32, 1.0f32]
+            visible: (t + i * 17u32) % 70u32 < 60u32
+            tint: [1.0f32, 0.5f32 + ((t + i) % 4u32).to_f32() / 4.0f32, 1.0f32]
+            emission: 1.0f32 + ((t + i) % 5u32).to_f32() / 4.0f32
+            opacity: 1.0f32 - ((t + i) % 6u32).to_f32() / 8.0f32
+            setting: .Some(world.EmitterSetting {
+                rate: rates[((t + i * 11u32) / 17u32 % 5u32).to_u64()]
+                color: world.emitter_color(colors[((t + i * 3u32) / 25u32 % 3u32).to_u64()])
+                scale: world.BirthScale { size: 1.0f32 + ((t / 20u32 + i) % 3u32).to_f32() * 0.5f32, speed: 1.0f32 + ((t / 15u32 + i) % 3u32).to_f32() * 0.25f32 }
+            })
+        }
+    }
+    s.record()
+}
+
+/// A picture of the show.
+@derive(Copy, Eq, Show)
+pub struct ShowMoment {
+    pub flight: FlightMoment
+    /// The game that is drawn, and whether the picture starts over
+    pub world: u32
+    pub fresh: bool
+    pub origin: [f32; 3]
+}
+
+/// How far the clock goes to picture `n`, in ticks: a long stop at 70, a pause from 100 on, a leap at 160.
+priv fn show_stride(n: u32) -> f64 {
+    if n == 70u32 { 20.0 } else if n >= 100u32 && n <= 104u32 { 0.0 } else if n == 160u32 { 90.0 } else { 1.2 }
+}
+
+/// Goes on to picture `n`, which follows `n - 1`. At 190 another game goes on from what 180 held.
+pub fn ParticleShow.turn(mut s: ParticleShow, n: u32) -> ShowMoment {
+    s.at += show_stride(n)
+    while s.tick < s.at.to_u32() { s.step() }
+    let (seconds, alpha) = ((s.at / 60.0).to_f32(), std.f64.fract(s.at).to_f32())
+    if n >= 101u32 && n <= 104u32 {
+        seconds = s.tick.to_f32() / 60.0f32
+        alpha = 1.0f32
+    }
+    s.look(alpha)
+    ShowMoment {
+        flight: FlightMoment { tick: s.tick, alpha, seconds, enabled: n < 140u32 || n >= 146u32, offset: 5u32 * (n % 2u32), depth_valid: false }
+        world: if n >= 190u32 { 3u32 } else { 1u32 }, fresh: n == 130u32
+        origin: if n < 90u32 { [0.0f32, 0.0f32, 0.0f32] } else if n < 150u32 { [16.0f32, -2.0f32, 8.0f32] } else { [48.0f32, 0.0f32, -16.0f32] }
+    }
+}
+
+/// The poses of a picture `alpha` of the way through the tick.
+pub fn ParticleShow.look(mut s: ParticleShow, alpha: f32) {
+    s.shown.clear()
+    for k in 0u64..s.now.len() { s.shown.push(s.now[k].between(s.before[k], alpha)) }
+    s.poses.clear()
+    for i in 0u64..s.sources.len() {
+        s.poses.push(s.sources[i].pose(s.pose_of(s.sources[i].id), s.pose_of(s.sources[i].root)))
+    }
+}
+
+/// The pose of an actor in this picture.
+pub fn ParticleShow.pose_of(s: ParticleShow, id: str) -> Option<world.EmitterPose> {
+    if s.actor(id) is .Some(k) { .Some(s.shown[k]) } else { .None }
+}

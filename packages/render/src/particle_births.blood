@@ -1,0 +1,235 @@
+/// The births of an emitter whose particles fly on their own, and the states that they get
+/// (`Births` in `plugins/vfx/src/particles/emission.rs`, `01d63e8e`).
+namespace pe_render
+
+/// How a particle looks at its birth, before its own share of chance.
+@derive(Copy, Eq, Show)
+pub struct Newborn {
+    ordinal: u32
+    /// On the clock that is given to `Flights.prepare`
+    seconds: f64
+    position: pe_math.Vec3
+    rotation: pe_math.Quat
+    color: [f32; 4]
+    scale: world.BirthScale
+}
+
+/// A birth that no recorded step has taken over yet.
+@derive(Copy, Eq, Show)
+pub struct Waiting {
+    slot: u32
+    birth: Newborn
+}
+
+/// Where the births of an emitter are counted.
+@derive(Copy, Eq, Show)
+pub enum Counted {
+    /// Nowhere yet, so there is no count to go on from
+    Nowhere
+    /// The trail of an emitter in the world
+    Trail
+    /// The log of one whose rate has changed
+    Log
+    /// One that carries its particles along at a constant rate
+    Steady { rate: f32 }
+}
+
+/// Schedules births and gives them states.
+///
+/// The states form a ring. All particles of an emitter live equally long, so the next one in the ring
+/// is always the first to be free.
+pub struct Births {
+    /// Births taken so far, counted as `source` counts them
+    taken: Option<u32>
+    source: Counted
+    /// Time of the last picture on the clock of the trails
+    at: f64
+    admitted: u32
+    dropped: u32
+    cursor: u32
+    /// Births on the card's own clock: particles that live, then the latest that got no state
+    live: std.VecDeque<f64>
+    refused: std.VecDeque<f64>
+    /// The next admission while there are more births than places
+    next: f64
+    waiting: Vec<Waiting>
+    /// `EmitterBook.life` of the particles. The next step clears those of an earlier life.
+    life: u32
+    clear: bool
+    /// How long a particle that has a state may live, on the card's own clock
+    until: Option<f64>
+}
+
+pub fn Births.new() -> Births {
+    Births {
+        taken: .None, source: .Nowhere, at: 0.0, admitted: 0u32, dropped: 0u32, cursor: 0u32
+        live: std.VecDeque.new<f64>(), refused: std.VecDeque.new<f64>(), next: 0.0, waiting: [], life: 0u32, clear: false, until: .None
+    }
+}
+
+/// Starts afresh and keeps its memory.
+pub fn Births.restart(mut b: Births) {
+    b.taken = .None
+    b.source = .Nowhere
+    b.at = 0.0
+    b.admitted = 0u32
+    b.dropped = 0u32
+    b.cursor = 0u32
+    b.live.clear()
+    b.refused.clear()
+    b.next = 0.0
+    b.waiting.clear()
+    b.life = 0u32
+    b.clear = false
+    b.until = .None
+}
+
+priv fn copy_times(from: std.VecDeque<f64>, mut to: std.VecDeque<f64>) {
+    to.clear()
+    for i in 0u64..from.len() { if from.get(i) is .Some(t) { to.push_back(t.to_owned()) } }
+}
+
+pub fn Births.take_over(mut b: Births, from: Births) {
+    b.taken = from.taken
+    b.source = from.source
+    b.at = from.at
+    b.admitted = from.admitted
+    b.dropped = from.dropped
+    b.cursor = from.cursor
+    copy_times(from.live, mut b.live)
+    copy_times(from.refused, mut b.refused)
+    b.next = from.next
+    b.waiting.clear()
+    b.waiting.append_copy(from.waiting)
+    b.life = from.life
+    b.clear = from.clear
+    b.until = from.until
+}
+
+/// What the trail counted since the last call. The first call takes up every particle that still
+/// lives, so a loaded game shows what is in the air. The trail counts every tick, so a pulse between
+/// two pictures is not lost.
+pub fn Births.from_trail(mut b: Births, trail: world.EmitterTrail, c: world.EmitterConfig, now: f64, seconds: f64, mut out: Vec<Newborn>) {
+    let end = trail.births_at_or_before(now)
+    let first = match b.taken {
+        // A smaller count than ours is that of a trail that started again with its actor.
+        .Some(last) => if last <= trail.total_births { last } else { end }
+        .None => trail.births_at_or_before(now - c.lifetime.to_f64())
+    }
+    for ordinal in first..end {
+        // `end` is the nearest birth. The last bit of `now` must not cost one.
+        let .Some(s) = trail.evaluate_birth(ordinal, now + 0.000001, c) else { continue }
+        out.push(Newborn {
+            ordinal, seconds: seconds - s.age.to_f64(), position: pe_math.Vec3.from_array(s.position)
+            rotation: pe_math.Quat.from_xyzw(s.rotation[0u64], s.rotation[1u64], s.rotation[2u64], s.rotation[3u64])
+            color: [s.color[0u64], s.color[1u64], s.color[2u64], s.opacity], scale: s.scale
+        })
+    }
+    b.taken = .Some(std.num.max(first, end))
+    b.source = .Trail
+}
+
+/// The moments of a picture: on the clock of the trails, on that of the picture, and that of the
+/// picture before.
+@derive(Copy)
+pub struct Moments {
+    at: f64
+    now: f64
+    last: f64
+}
+
+/// The births of an emitter that carries its particles along, since the last call.
+pub fn Births.from_rate(mut b: Births, log: Option<view world.RateLog>, rate: f32, c: world.EmitterConfig, t: Moments, like: Newborn, mut runs: Vec<world.BirthRun>, mut out: Vec<Newborn>) {
+    let source = match log { .Some(_) => Counted.Log, .None => Counted.Steady { rate } }
+    let count = { at: f64, s: f64 => match log { .Some(l) => l.count(at * 60.0), .None => c.window(rate, s).births } }
+    let life = c.lifetime.to_f64()
+    let end = count(t.at, t.now)
+    // Another source counts afresh up to the last picture. A log goes on with the numbers of the
+    // steady rate before it, and a birth on that very picture may round either way there.
+    let first = match b.taken {
+        .Some(taken) => if b.source == source { taken } else {
+            let n = count(b.at, t.last)
+            if n > taken && n - taken > 1u32 || taken > n && taken - n > 1u32 { n } else { taken }
+        }
+        .None => count(t.at - life, t.now - life)
+    }
+    first = std.num.min(first, end)
+    let push = { run: world.BirthRun, clock: f64, scale: world.BirthScale, mut out: Vec<Newborn> =>
+        for k in 0u32..run.count {
+            out.push(Newborn { ordinal: run.first + k, seconds: t.now - (clock - (run.at + k.to_f64() * run.every)) / 60.0, scale, ..like })
+        }
+    }
+    if log is .Some(l) {
+        l.runs(first, end, mut runs)
+        for i in 0u64..runs.len() { push(runs[i], t.at * 60.0, runs[i].scale, mut out) }
+    } else if c.burst > 0u32 {
+        // Without a game nothing but the settings says when the burst was.
+        world.RateLog.authored(rate, t.now, c).runs(first, end, mut runs)
+        for i in 0u64..runs.len() { push(runs[i], world.RateLog.ticks(t.now), like.scale, mut out) }
+    } else if first < end {
+        let every = 60.0 / rate.to_f64()
+        push(world.BirthRun { first, count: end - first, at: c.start.to_f64() * 60.0 + first.to_f64() * every, every, scale: like.scale }, t.now * 60.0, like.scale, mut out)
+    }
+    b.taken = .Some(end)
+    b.source = source
+}
+
+priv fn drop_gone(mut times: std.VecDeque<f64>, t: f64, life: f64) {
+    // The last hundredth of a life cannot be seen. It makes up for the rounding of the clocks.
+    while times.front() is .Some(born) && born + life * 0.99 <= t { let _ = times.pop_front() }
+}
+
+/// Frees the states of particles that are gone at `t` on the card's clock.
+pub fn Births.expire(mut b: Births, t: f64, life: f64) {
+    drop_gone(mut b.live, t, life)
+    drop_gone(mut b.refused, t, life)
+}
+
+/// Gives a birth at `t` a state, or refuses it. As long as there are enough, every birth gets one.
+/// Beyond that they are thinned evenly and do not come in waves.
+pub fn Births.admit(mut b: Births, birth: Newborn, t: f64, life: f64, capacity: u32) {
+    let gap = life / capacity.to_f64()
+    b.expire(t, life)
+    if b.live.len() + b.refused.len() >= capacity.to_u64() {
+        if b.live.len() >= capacity.to_u64() || t < b.next {
+            b.refuse(t)
+            return
+        }
+        b.next = std.num.max(b.next, t - gap) + gap
+    }
+    b.place(birth, t, life, capacity)
+}
+
+pub fn Births.refuse(mut b: Births, t: f64) {
+    b.refused.push_back(t)
+    b.dropped = b.dropped.wrapping_add(1u32)
+}
+
+pub fn Births.place(mut b: Births, birth: Newborn, t: f64, life: f64, capacity: u32) {
+    b.live.push_back(t)
+    b.until = .Some(match b.until { .Some(u) => std.num.max(u, t + life), .None => t + life })
+    b.waiting.push(Waiting { slot: b.cursor, birth })
+    b.cursor = (b.cursor + 1u32) % capacity
+    b.admitted = b.admitted.wrapping_add(1u32)
+}
+
+/// The last step was recorded, so its births live on the card. One that started afresh cleared all
+/// other states.
+pub fn Births.consumed(mut b: Births, reset: bool) {
+    if reset {
+        b.refused.clear()
+        while b.live.len() > b.waiting.len() { let _ = b.live.pop_front() }
+    }
+    b.waiting.clear()
+    b.clear = false
+}
+
+/// The actor was destroyed, and its particles go with it.
+pub fn Births.end(mut b: Births, life: u32) {
+    b.life = life
+    b.clear = true
+    b.live.clear()
+    b.refused.clear()
+    b.waiting.clear()
+    b.until = .None
+}

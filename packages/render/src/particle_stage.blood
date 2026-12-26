@@ -1,0 +1,88 @@
+/// Emitters whose actors a test moves by hand, tick by tick, in place of a game.
+namespace pe_render
+
+pub struct StagedEmitter {
+    pub id: str
+    pub at: [f32; 3]
+    /// The game moves it
+    pub driven: bool
+    pub emitter: world.Emitter
+}
+
+pub struct EmitterStage {
+    pub sources: Vec<FlightSource>
+    pub book: world.EmitterBook
+    pub tick: u32
+    pub poses: Vec<Option<FlightPose>>
+    /// Of each emitter that the game moves, a tick ago and in this one
+    before: Vec<Option<world.EmitterPose>>
+    now: Vec<Option<world.EmitterPose>>
+}
+
+pub fn staged_emitter(id: str, at: [f32; 3], driven: bool, rate: f32, move config: world.EmitterConfig) -> StagedEmitter {
+    StagedEmitter { id: id.clone(), at, driven, emitter: world.Emitter { kind: "smoke", rate, color: "#ff8844", simulation: .Some(move config) } }
+}
+
+/// The first tick: every actor stands where its emitter says.
+pub fn EmitterStage.new(cast: [StagedEmitter]) -> EmitterStage {
+    let sources: Vec<FlightSource> = []
+    let places: Vec<world.EmitterPlace> = []
+    let now: Vec<Option<world.EmitterPose>> = []
+    for i in 0u64..cast.len() {
+        let c = cast[i]
+        sources.push(FlightSource {
+            id: c.id.clone(), root: c.id.clone(), direct: true, local: pe_math.Mat4.identity(), position: c.at, moves: c.driven, emitter: c.emitter.clone()
+        })
+        now.push(if c.driven { .Some(world.EmitterPose { translation: c.at }) } else { .None })
+        let .Some(config) = c.emitter.simulation else { continue }
+        if !c.driven && config.space == .Local { continue }
+        places.push(world.EmitterPlace {
+            id: c.id.clone(), actor: if c.driven { .Some(c.id.clone()) } else { .None }, direct: c.driven, local: pe_math.Mat4.identity(), position: c.at
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], rate: c.emitter.rate, color: world.emitter_color(c.emitter.color), config: config.clone()
+        })
+    }
+    let s = EmitterStage { sources: move sources, book: world.EmitterBook.new(move places), tick: 0u32, poses: [], before: now.clone(), now: move now }
+    s.record()
+    s.look(1.0f32)
+    s
+}
+
+priv fn EmitterStage.record(mut s: EmitterStage) {
+    let mounts: Vec<world.EmitterMount> = []
+    for i in 0u64..s.sources.len() {
+        if s.book.find(s.sources[i].id) is .Some(_) { mounts.push(world.EmitterMount { pose: s.now[i], before: s.before[i] }) }
+    }
+    s.book.record(s.tick, mounts)
+}
+
+/// Goes on to tick `to`. `pose` tells what the actor of an emitter does in a tick.
+pub fn EmitterStage.advance(mut s: EmitterStage, to: u32, pose: |u32, u64| -> world.EmitterPose) {
+    while s.tick < to {
+        s.tick += 1u32
+        for i in 0u64..s.sources.len() {
+            s.before[i] = s.now[i]
+            if s.now[i] is .Some(_) { s.now[i] = .Some(pose(s.tick, i)) }
+        }
+        s.record()
+    }
+    s.look(1.0f32)
+}
+
+/// The poses of a picture `alpha` of the way through the tick.
+pub fn EmitterStage.look(mut s: EmitterStage, alpha: f32) {
+    s.poses.clear()
+    for i in 0u64..s.sources.len() {
+        let own: Option<world.EmitterPose> = if s.now[i] is .Some(now) && s.before[i] is .Some(before) { .Some(now.between(before, alpha)) } else { .None }
+        s.poses.push(s.sources[i].pose(own, .None))
+    }
+}
+
+/// Limits that no test reaches.
+pub fn wide_limits() -> FlightLimits { FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding: 134217728u64 } }
+
+/// What draws the emitters of the stage, as if it came new to the game.
+pub fn EmitterStage.flights(s: EmitterStage) -> Flights {
+    let f = Flights.new(s.sources, wide_limits())
+    f.follow(s.sources, s.book)
+    f
+}

@@ -1,0 +1,205 @@
+/// What the shaders of the particles read from memory, and the numbers that both sides share
+/// (`plugins/vfx/src/particles/emission.rs`, `01d63e8e`).
+///
+/// A plain particle has no memory of its own: `emission.wgsl` works out its place and look from the
+/// number of its birth. One that flies on its own (turbulence, hits, a ribbon, sparks that it leaves)
+/// keeps a `FlightState`, which `particles.wgsl` moves on from one of two buffers into the other.
+namespace pe_render
+
+/// Bits of `FlightEmitter.ribbon_info[3]`, as in particles.wgsl.
+pub const FLIGHT_ENABLED: u32 = 1u32
+pub const FLIGHT_COLLIDE_SCENE: u32 = 2u32
+pub const FLIGHT_COLLIDE_DEPTH: u32 = 4u32
+pub const FLIGHT_WATER: u32 = 8u32
+pub const FLIGHT_ATTRACTOR_LOCAL: u32 = 16u32
+pub const FLIGHT_SPARK_ON_HIT: u32 = 32u32
+pub const FLIGHT_SPARK_ON_WATER: u32 = 64u32
+pub const FLIGHT_FLOOR: u32 = 128u32
+pub const FLIGHT_CLEAR: u32 = 256u32
+
+/// Marks a state that was filled in here with a birth. `PARTICLE_FLAG_BORN` in the shader.
+pub const PARTICLE_BORN: u32 = 2u32
+/// Added to the kind of a sprite that the lamps and the sun light. `SCENE_LIT` in the shader.
+pub const SPRITE_LIT: u32 = 8u32
+/// The kind of a sprite holds one plus the row of its film above so many bits. `SHEET_SHIFT`.
+pub const FILM_SHIFT: u32 = 4u32
+/// Particles with a film that one workgroup sorts. `STRETCH` in particle_order.wgsl.
+pub const FILM_STRETCH: u32 = 2048u32
+/// Longest step of the flying particles, in seconds. `MAX_STEP` in the shader.
+pub const FLIGHT_STEP: f32 = 0.1f32
+/// Bytes of a sprite, the state of a drawn particle: place and size, colour, shape.
+pub const SPRITE_BYTES: u64 = 48u64
+/// Bytes of the counters, and how many of them count for one frame only.
+pub const FLIGHT_COUNTERS: u64 = 32u64
+pub const FLIGHT_COUNTERS_FRAME: u64 = 24u64
+
+/// A film that the particles of one emitter play. `Sheet` in particle_sheet_table.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct FilmRow {
+    /// Columns, rows, frames, seconds
+    pub cells: [f32; 4]
+    /// Fading in and out, turn, how far a corner is from the middle
+    pub play: [f32; 4]
+    /// Aspect, foot, softness, zoom at birth
+    pub form: [f32; 4]
+    pub fire: [f32; 4]
+    /// One plus the layer of the surface, switches with the motion above them, zoom, ease
+    pub ids: [u32; 4]
+}
+
+pub fn FilmRow.new(sheet: world.FilmSheet, aspect: f32) -> FilmRow {
+    let on: [bool; 8] = [sheet.looped, sheet.random_start, sheet.blend, sheet.mirror, sheet.gas, sheet.sun_right, sheet.fire_map, sheet.one_sided]
+    let flags = 0u32
+    for i in 0u64..8u64 { if on[i] { flags |= 1u32 << i.to_u32() } }
+    let motion = std.f32.round(sheet.motion * 65535.0f32).to_u32()
+    let tall = aspect * 2.0f32 * std.num.max(sheet.foot, 1.0f32 - sheet.foot)
+    let fire = world.emitter_color(sheet.fire_color)
+    FilmRow {
+        cells: [sheet.columns.to_f32(), sheet.rows.to_f32(), sheet.frame_count().to_f32(), sheet.seconds]
+        play: [sheet.fade[0u64], sheet.fade[1u64], sheet.turn, std.f32.hypot(1.0f32, tall)]
+        form: [aspect, sheet.foot, sheet.soft, sheet.zoom[0u64]]
+        fire: [fire[0u64], fire[1u64], fire[2u64], sheet.fire]
+        ids: [0u32, flags | motion << 16u32, sheet.zoom[1u64].to_bits(), sheet.ease.to_bits()]
+    }
+}
+
+/// Up to 64 plain particles of one emitter. `Emitter` in emission.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct BirthBlock {
+    /// The first admitted birth, the end of them, births so far, the first sprite
+    pub indices: [u32; 4]
+    /// Period, slots, seed, kind
+    pub schedule: [u32; 4]
+    /// The first sample and how many, spread of the size, speed away from the axis
+    pub trail: [u32; 4]
+    pub origin: [f32; 4]
+    pub volume: [f32; 4]
+    pub velocity: [f32; 4]
+    pub spread: [f32; 4]
+    pub acceleration: [f32; 4]
+    pub color: [f32; 4]
+    pub size: [f32; 4]
+    pub response: [f32; 4]
+}
+
+/// A moment of an emitter: where it was, how many births it had, and how they looked.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct TrailPoint {
+    /// Place, and the seconds until the picture
+    pub pos_time: [f32; 4]
+    pub rot: [f32; 4]
+    pub color: [f32; 4]
+    /// Births, then size and speed
+    pub counts: [u32; 4]
+}
+
+/// An emitter whose particles fly on their own. `SimEmitter` in particles.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct FlightEmitter {
+    /// First state, capacity, seed, kind
+    pub slot_info: [u32; 4]
+    /// Points of a ribbon, first sprite, first state of the trails, switches
+    pub ribbon_info: [u32; 4]
+    pub origin_life: [f32; 4]
+    pub air: [f32; 4]
+    pub accel_rain: [f32; 4]
+    pub size_spin: [f32; 4]
+    pub turb_floor: [f32; 4]
+    pub collide_cfg: [f32; 4]
+    pub attr_pos: [f32; 4]
+    pub attr_axis: [f32; 4]
+    pub attr_weights: [f32; 4]
+    pub sub_color: [f32; 4]
+    pub sub_cfg: [f32; 4]
+    pub carry: [f32; 4]
+}
+
+/// A particle that flies on its own. `ParticleState` in particles.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct FlightState {
+    pub pos_age: [f32; 4]
+    pub vel_life: [f32; 4]
+    pub color_alpha: [f32; 4]
+    pub meta: [u32; 4]
+    pub prev_pos_size: [f32; 4]
+}
+
+/// One step of all of them.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct FlightStep {
+    /// Seconds of the step, time, whether the depth image fits, share of a tick since the last point
+    pub dt_time: [f32; 4]
+    /// States of emitters, first state of the sparks, how many, whether to start afresh
+    pub counts: [u32; 4]
+    /// First sprite of the sparks, emitters, nothing, points that the ribbons gain
+    pub places: [u32; 4]
+    pub shift: [f32; 4]
+}
+
+pub fn sprite_kind(kind: str, lit: bool) -> u32 {
+    let n = if kind == "motes" { 2u32 } else if kind == "embers" { 3u32 } else { 0u32 }
+    n | if lit { SPRITE_LIT } else { 0u32 }
+}
+
+/// Points of a ribbon that lie before `clock` seconds, one per tick. A clock that reaches a tick up
+/// to rounding has not passed its point yet.
+@inline
+priv fn ribbon_points(clock: f64) -> f64 { std.num.max(std.f64.ceil(clock * 60.0 - 0.02), 0.0) }
+
+/// Three draws in [-1, 1). `noise3_id` in emission.wgsl.
+priv fn birth_noise(seed: u32) -> pe_math.Vec3 {
+    let draw = { n: u32 => (world.mix(seed.wrapping_add(n)) >> 8u32).to_f32() * (2.0f32 / 16777216.0f32) - 1.0f32 }
+    pe_math.vec3(draw(0u32), draw(1u32), draw(2u32))
+}
+
+/// Where in the birth volume a particle starts, as shares of its half extents, and its velocity away
+/// from the upright axis. `birth_draw` in emission.wgsl.
+priv fn birth_draw(n: pe_math.Vec3, outward: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    if outward == 0.0f32 { return (n, pe_math.Vec3.zero()) }
+    let (sin, cos) = (near_sin(n.x * pe_math.PI_F32), near_cos(n.x * pe_math.PI_F32))
+    let r = std.f32.sqrt(0.5f32 + 0.5f32 * n.z)
+    (pe_math.vec3(cos * r, n.y, sin * r), pe_math.vec3(cos, 0.0f32, sin).scale(outward))
+}
+
+/// A step that joins sorted stretches: the size of the block that it works on, and how far apart its
+/// pairs lie. A gap of 0 finishes the block within its stretches.
+@derive(Copy, Eq, Show)
+pub struct FilmMerge {
+    pub block: u32
+    pub gap: u32
+}
+
+/// The steps that join sorted stretches into one of at least `count` entries, in order.
+pub fn film_merges(count: u32) -> Vec<FilmMerge> {
+    let steps: Vec<FilmMerge> = []
+    let block = FILM_STRETCH
+    while block < count {
+        block = if block > 0x7fff_ffffu32 { 0xffff_ffffu32 } else { block * 2u32 }
+        let gap = block / 2u32
+        while gap >= FILM_STRETCH {
+            steps.push(FilmMerge { block, gap })
+            gap /= 2u32
+        }
+        steps.push(FilmMerge { block, gap: 0u32 })
+    }
+    steps
+}
+
+/// The sine that is nearest to the true one. Rust calls the system's library, which gives the same
+/// for 99 angles in 100 and a neighbour for the last; `std.f32.sin` differs from it more often.
+priv fn near_sin(x: f32) -> f32 { std.f64.sin(x.to_f64()).to_f32() }
+
+/// The cosine for `near_sin`.
+priv fn near_cos(x: f32) -> f32 { std.f64.cos(x.to_f64()).to_f32() }

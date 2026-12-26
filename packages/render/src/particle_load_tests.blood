@@ -1,0 +1,54 @@
+/// How much work the particles of a large scene are for the processor.
+namespace pe_render
+
+/// A city under fire: `bursts` emitters that wait for a blast, and as many steady ones, in one game.
+priv fn many_emitters(bursts: u64, steady: u64) -> (Vec<FlightSource>, Vec<world.EmitterPlace>) {
+    let sources: Vec<FlightSource> = []
+    let places: Vec<world.EmitterPlace> = []
+    for i in 0u64..bursts + steady {
+        let burst = i < bursts
+        let config = if burst {
+            world.EmitterConfig { burst: 40u32, capacity: 64u32, lifetime: 1.5f32, space: .World, sheet: .Some(world.FilmSheet {}) }
+        } else {
+            world.EmitterConfig { capacity: 96u32, lifetime: 2.0f32, space: .World }
+        }
+        let place = [(i % 64u64).to_f32() * 4.0f32, 1.0f32, (i / 64u64).to_f32() * 4.0f32]
+        let emitter = world.Emitter { kind: "smoke", rate: if burst { 0.0f32 } else { 40.0f32 }, color: "#ff8844", simulation: .Some(config.clone()) }
+        sources.push(FlightSource { id: "e$i", root: "e$i", direct: true, local: pe_math.Mat4.identity(), position: place, moves: true, emitter: move emitter })
+        places.push(world.EmitterPlace {
+            id: "e$i", actor: .Some("e$i"), direct: true, local: pe_math.Mat4.identity(), position: place, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            rate: if burst { 0.0f32 } else { 40.0f32 }, color: [1.0f32, 0.5f32, 0.25f32], config: move config
+        })
+    }
+    (sources, places)
+}
+
+test "a frame of many emitters asks for no memory" {
+    let (sources, places) = many_emitters(2304u64, 1536u64)
+    let book = world.EmitterBook.new(move places)
+    let limits = FlightLimits { slots: 262144u32, per_emitter: 65536u32, binding: 1u64 << 30u64 }
+    let f = Flights.new(sources, limits)
+    f.follow(sources, book)
+    let still = world.EmitterPose { translation: [0.0f32, 0.0f32, 0.0f32] }
+    let mounts = Vec.filled<world.EmitterMount>(sources.len(), world.EmitterMount { pose: .Some(still), before: .Some(still) })
+    let poses = Vec.filled<Option<FlightPose>>(sources.len(), .None)
+    let asked = 0u64
+    for n in 0u32..240u32 {
+        for i in 0u64..sources.len() {
+            let pose = world.EmitterPose { translation: sources[i].position }
+            let rate = if i < 2304u64 { if (n + i.to_u32() * 7u32) % 97u32 < 3u32 { 60.0f32 } else { 0.0f32 } } else { 40.0f32 }
+            pose.setting = .Some(world.EmitterSetting { rate, color: [1.0f32, 0.5f32, 0.25f32], scale: world.BirthScale {} })
+            mounts[i] = world.EmitterMount { pose: .Some(pose), before: .Some(pose) }
+            poses[i] = .Some(FlightPose { pose, direct: true })
+        }
+        book.record(n, mounts)
+        let _ = f.enter(1u32, false, [0.0f32; 3])
+        let before = std.perf.heap_allocs()
+        f.prepare(book, poses, FlightMoment { tick: n, alpha: 0.5f32, seconds: (n.to_f32() + 0.5f32) / 60.0f32 })
+        // The lists have found their size after two seconds, the longest that a particle lives here.
+        if n >= 120u32 { asked += std.perf.heap_allocs() - before }
+    }
+    assert asked == 0u64
+    assert f.count > 100000u32 && f.count <= 262144u32
+    assert f.blocks.len() > 4000u64
+}
