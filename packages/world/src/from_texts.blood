@@ -25,8 +25,8 @@ pub fn ProjectTexts.new(game: str) -> ProjectTexts {
 pub struct Reading {
     pub project: Project
     pub issues: Vec<Issue>
-    /// `game.play` as it stands in the file. Empty without one.
-    pub play: str
+    /// `game.play.physics` as it stands in the file. Empty without one.
+    pub physics: str
     /// `components.Body` of each entity as it stands in the scene, by ID.
     pub bodies: pe_codec.SortedMap<str>
 }
@@ -39,13 +39,13 @@ pub fn Project.from_texts(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
 
 pub fn read_project(texts: ProjectTexts) -> Reading {
     let issues = Vec.new<Issue>()
-    let play = ""
+    let physics = ""
     let bodies = pe_codec.SortedMap.new<str>()
     let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
-        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, play: "", bodies: move bodies }
+        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, physics: "", bodies: move bodies }
     }
-    let g = read_game(move f, mut play, mut issues)
+    let g = read_game(move f, mut physics, mut issues)
     let scene = match texts.scenes.get_view(g.scene) {
         .Some(text) => {
             let path = "scenes/${g.scene}"
@@ -74,7 +74,7 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
         let e = project.scene.entities[i]
         if e.visual is .Some(v) { check_materials(v, project.assets, "${list}.${e.id}.components.Visual", mut issues) }
     }
-    Reading { project: move project, issues: move issues, play: move play, bodies: move bodies }
+    Reading { project: move project, issues: move issues, physics: move physics, bodies: move bodies }
 }
 
 priv fn read_assets(texts: pe_codec.SortedMap<str>, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
@@ -122,7 +122,7 @@ priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, path: 
     for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, "${path}.parts[${i}]", mut issues) }
 }
 
-priv fn read_game(move f: Fields, mut play: str, mut issues: Vec<Issue>) -> Game {
+priv fn read_game(move f: Fields, mut physics: str, mut issues: Vec<Issue>) -> Game {
     f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "rules", "environment"])
     let g = Game.default(f.text("id", ""), f.text("name", ""))
     g.schema = f.count("schema", ENGINE_API)
@@ -139,10 +139,7 @@ priv fn read_game(move f: Fields, mut play: str, mut issues: Vec<Issue>) -> Game
     g.plugin_configs = f.raw_texts("pluginConfigs")
     if f.object("environment") is .Some(e) { g.environment = read_environment(move e, mut f.found) }
     if f.object("terrain") is .Some(t) { g.terrain = .Some(read_terrain(move t, mut f.found)) }
-    if f.maybe("play") is .Some(v) {
-        play = std.json.encode<std.json.Value>(v)
-        f.issue("play", "this version cannot read it yet")
-    }
+    if f.object("play") is .Some(p) { g.play = .Some(read_play(move p, mut physics, mut f.found)) }
     // What an export says about the game. No part of a run
     let _ = f.take("release")
     // From before the battle mode went. An empty list, or the project belongs to it

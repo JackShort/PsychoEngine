@@ -1,0 +1,98 @@
+/// What a project says about the running game (`game.play`).
+namespace world
+
+/// A flat, empty project whose `game.play` is the given text.
+priv fn read_playing(play: str) -> Reading {
+    let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{},\"play\":${play}}"
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", "")
+    read_project(game, scenes, scripts, "")
+}
+
+/// What is wrong with it, one line each.
+priv fn faults(play: str) -> str {
+    let r = read_playing(play)
+    let out = ""
+    for i in 0u64..r.issues.len() { out = "${out}${r.issues[i].path}: ${r.issues[i].message}\n" }
+    out
+}
+
+priv fn start_state(play: str) -> str {
+    let r = read_playing(play)
+    match r.project.game.play { .Some(p) => p.state_json.clone(), .None => "no play" }
+}
+
+test "the start state is written as main writes it" {
+    // The order of the file, not of the alphabet
+    assert start_state("{\"state\":{\"b\":1.50,\"a\":1e3}}") == "{\"b\":1.5,\"a\":1000.0}"
+    assert start_state("{ \"state\" : { \"list\" : [ true , null , \"a\\u00e9\\n\\\"\" , { } , [ ] ] } }")
+        == "{\"list\":[true,null,\"a\u{e9}\\n\\\"\",{},[]]}"
+    assert start_state("{}") == "{}" && start_state("{\"state\":null}") == "{}"
+    assert start_state("null") == "no play"
+
+    // Measured with the Rust version, all but the first two
+    let numbers: [(str, str); 12] = [
+        ("0", "0"), ("-7", "-7"), ("1.50", "1.5"), ("1E2", "100.0"), ("-0", "-0.0"),
+        ("1e15", "1000000000000000.0"), ("1e16", "1e+16"), ("1.5e16", "1.5e+16"),
+        ("1e-5", "0.00001"), ("1e-6", "1e-6"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "1.8446744073709552e+19"),
+    ]
+    for (written, wanted) in numbers {
+        assert start_state("{\"state\":{\"n\":${written}}}") == "{\"n\":${wanted}}"
+    }
+}
+
+test "a start state that cannot be kept is an issue" {
+    assert faults("{\"state\":[1]}") == "game.play.state: needs an object\n"
+    assert faults("{\"state\":{\"far\":[0,1e999]}}") == "game.play.state.far[1]: is a number that is too large\n"
+    assert faults("{\"state\":{\"a\":{\"n\":1,\"n\":2}}}") == "game.play.state.a.n: is there twice\n"
+    assert faults("7") == "game.play: needs an object\n"
+}
+
+test "controls pass only if they want no input" {
+    assert faults("{\"controls\":null}") == ""
+    assert faults("{\"controls\":{\"move\":false,\"actions\":[]}}") == ""
+    assert faults("{\"controls\":{\"move\":false,\"look\":false,\"cursor\":\"visible\",\"axes\":[]}}") == ""
+
+    // Without a word on `move` the player walks
+    let walks = "game.play.controls.move: needs to be false, since this version has no input yet\n"
+    assert faults("{\"controls\":{}}") == walks
+    assert faults("{\"controls\":{\"move\":true}}") == walks
+    assert faults("{\"controls\":{\"move\":false,\"look\":true,\"cursor\":\"captured\",\"actions\":[{\"id\":\"use\"}],\"jump\":1}}")
+        == "game.play.controls.look: needs to be false, since this version has no input yet
+game.play.controls.cursor: this version can only show it
+game.play.controls.actions: this version cannot read it yet
+game.play.controls.jump: unknown field
+"
+}
+
+test "what a running game cannot have yet is an issue" {
+    // Nothing is asked for
+    assert faults("{\"state\":{\"n\":0},\"ui\":{},\"audio\":null,\"params\":{},\"physics\":{},\"sdk\":null}") == ""
+    // An empty SDK is still one
+    assert faults("{\"ui\":{\"title\":\"T\"},\"audio\":{\"cues\":{}},\"sdk\":{},\"levels\":{\"version\":1},\"gravity\":1}")
+        == "game.play.levels: this version cannot read it yet
+game.play.sdk: this version cannot read it yet
+game.play.ui: this version cannot read it yet
+game.play.audio: this version cannot read it yet
+game.play.gravity: unknown field
+"
+    let r = read_playing("{\"physics\":{\"substeps\":2}}")
+    assert r.issues.len() == 1u64 && r.issues[0u64].path == "game.play.physics"
+    assert r.physics == "{\"substeps\":2}"
+}
+
+test "a changed start state is a changed game" {
+    let a = Game.default("t", "T")
+    a.play = .Some(Play { state_json: "{\"n\":0}" })
+    let b = a.clone_game()
+    assert b.play == a.play
+    b.play = .Some(Play { state_json: "{\"n\":1}" })
+    let empty = SceneData.new("main")
+    let old = Project.new(move a, empty.clone_scene())
+    let new = Project.new(move b, move empty)
+    assert Rearranged.between(old, new) is .None
+}
