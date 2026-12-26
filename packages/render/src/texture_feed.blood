@@ -1,0 +1,556 @@
+/// Brings the maps of a game's surfaces to the card while it runs, and those of a single picture before
+/// it is drawn.
+///
+/// Before each picture `Painter.load_textures` takes what the readers of `art.PackFiles` have finished,
+/// places as much of it as the time of a picture allows, and asks for what the last picture showed
+/// largest. What is seen goes before what is not, the maps that every surface has before the finer ones,
+/// and a file that cannot be had is not asked for again: its surface keeps the maps that it has.
+/// `Painter.load_finest` places all of them, for a picture that waits for its textures.
+///
+/// Port of `Startup`, `queue_materials`, `follow_goals`, `pick`, `load_material`, `collect`, `upload` and
+/// `stream` in `crates/desktop/src/runtime.rs`, as far as they are about maps.
+namespace pe_render
+
+/// Nobody plays behind a loading screen, so a frame uploads for this long there, in nanoseconds.
+const LOADING_UPLOADS: u64 = 12_000_000u64
+/// Reads at once there, and the bytes of texels that they may hold
+const LOADING_READS: u64 = 4u64
+const LOADING_BYTES: u64 = 256u64 << 20u64
+/// Maps that a running game reads at once. It uploads for `PLAY_UPLOADS`.
+const PLAY_READS: u64 = 3u64
+
+/// A map that has not been asked for yet.
+@derive(Copy, Eq, Show)
+struct MapWish {
+    slot: u32
+    /// Texels along a side that the surface should get
+    edge: u32
+    /// The same of the file. It is larger where the pool has no room for its finest level.
+    file: u32
+    /// Finer than what every surface has
+    extra: bool
+    flags: u32 = 0u32
+    early: bool = false
+}
+
+/// A map that a reader is at.
+@derive(Copy)
+priv struct MapRead { ticket: art.PackTicket, slot: u32, edge: u32, extra: bool }
+
+/// A map that is ready for the card. `packet` is empty once the store has it.
+priv struct MapReady { slot: u32, edge: u32, blocks: bool, begun: bool, packet: Vec<u8> }
+
+/// Something that could not be loaded, for whoever keeps a log.
+@derive(Eq, Show)
+pub struct TextureNotice {
+    pub what: str
+    pub why: str
+}
+
+pub struct TextureFeed {
+    /// Before the names of the files of a level
+    prefix: str
+    /// For a small device, which reads no finer maps
+    compact: bool
+    layers: Vec<art.MaterialLayer>
+    /// Of a project the finer maps themselves, by slot
+    held: Vec<(u32, Vec<u8>)>
+    wishes: Vec<MapWish>
+    reading: Vec<MapRead>
+    ready: Vec<MapReady>
+    /// Slots whose finer maps are on their way, and those whose finer maps cannot be had
+    jobs: Vec<bool>
+    failed: Vec<bool>
+    /// The picture whose sizes ranked the surfaces last
+    ranked: u32 = 0u32
+    /// What a loading screen waits for, at most one
+    pub barrier: Vec<LoadingBarrier>
+    pub notices: Vec<TextureNotice>
+}
+
+/// The maps of a level of a game, with the names that its files have after `prefix`. `store` says which
+/// of them are there already.
+pub fn TextureFeed.new(layers: [art.MaterialLayer], prefix: str, store: TextureStore, move barrier: Vec<LoadingBarrier>) -> TextureFeed {
+    let f = TextureFeed {
+        prefix: prefix.clone(), compact: store.edge < TEXTURE_EDGE, layers: [layers[i].clone() for i in 0u64..layers.len()], held: [], wishes: [], reading: [], ready: []
+        jobs: Vec.filled<bool>(art.MAX_LAYERS, false), failed: Vec.filled<bool>(art.MAX_LAYERS, false), barrier, notices: []
+    }
+    f.queue(store.held_all().view_of())
+    f
+}
+
+/// The same for a project, whose files are here already. Readers only prepare them.
+pub fn TextureFeed.of(t: Textures, store: TextureStore) -> TextureFeed {
+    let layers = [t.all[i].layer.clone() for i in 0u64..t.all.len()]
+    let f = TextureFeed.new(layers.view_of(), "", store, [])
+    // What every surface has came to the card with the textures.
+    f.wishes = [w for w in f.wishes if w.extra]
+    for i in 0u64..t.all.len() { if t.all[i].finer is .Some(file) { f.held.push((t.all[i].layer.slot, file.clone())) } }
+    f
+}
+
+/// Texels along a side of the maps that every surface has
+priv fn TextureFeed.base(f: TextureFeed) -> u32 { if f.compact { 256u32 } else { TEXTURE_EDGE } }
+
+/// Wishes for all that is missing. `held` is the edge that each slot has.
+fn TextureFeed.queue(mut f: TextureFeed, held: [u32]) {
+    f.wishes.clear()
+    for i in 0u64..art.MAX_LAYERS { f.jobs[i] = false; f.failed[i] = false }
+    for i in 0u64..f.barrier.len() { f.barrier[i].queue(f.layers.view_of(), f.compact, held) }
+    let base = f.base()
+    for l in f.layers {
+        if held_edge(held, l.slot.to_u64()) < base { f.wishes.push(MapWish { slot: l.slot, edge: base, file: base, extra: false, flags: l.flags, early: l.load_early }) }
+    }
+    if f.compact { return }
+    // Of equal wishes the earlier one goes first, so a map of colour comes before the relief over it.
+    let relief = Vec.filled<bool>(art.MAX_LAYERS, false)
+    for l in f.layers { if l.relief is .Some(n) { if n.to_u64() < art.MAX_LAYERS { relief[n.to_u64()] = true } } }
+    for last in ([false, true]) {
+        for l in f.layers {
+            let edge = l.detail_edge ?? 0u32
+            if relief[l.slot.to_u64()] != last || edge == 0u32 || held_edge(held, l.slot.to_u64()) >= edge { continue }
+            f.wishes.push(MapWish { slot: l.slot, edge, file: edge, extra: true, flags: l.flags, early: l.load_early })
+        }
+    }
+}
+
+/// Where the pool has room for everything each finer map is wished for once, and this does nothing.
+/// Otherwise `goals` says what each slot should load now, or 0, and the wishes follow: a slot can lose
+/// its place and ask again later.
+fn TextureFeed.follow(mut f: TextureFeed, goals: [u32], held: [u32]) {
+    if goals.is_empty() { return }
+    for i in 0u64..f.barrier.len() { f.barrier[i].settle(goals, held) }
+    let (kept, known) = (Vec.with_capacity<MapWish>(f.wishes.len()), Vec.filled<bool>(art.MAX_LAYERS, false))
+    for w in f.wishes {
+        let edge = if w.extra { held_edge(goals, w.slot.to_u64()) } else { w.edge }
+        if edge == 0u32 { continue }
+        kept.push(MapWish { edge, ..w })
+        if w.extra { known[w.slot.to_u64()] = true }
+    }
+    for l in f.layers {
+        let .Some(file) = l.detail_edge else { continue }
+        let edge = held_edge(goals, l.slot.to_u64())
+        if edge != 0u32 && !f.jobs[l.slot.to_u64()] && !f.failed[l.slot.to_u64()] && !known[l.slot.to_u64()] { kept.push(MapWish { slot: l.slot, edge, file, extra: true, flags: l.flags, early: l.load_early }) }
+    }
+    f.wishes = kept
+}
+
+/// The wish that comes next, by how much of the screen each slot covers. `more` allows a finer map,
+/// `reading` says that one is being read, and `bases` are the slots whose base maps are on their way: a
+/// finer map comes after those, so that they never replace it.
+fn next_wish(wishes: [MapWish], covers: [f32], more: bool, reading: bool, bases: [u32]) -> Option<u64> {
+    let seen = |slot: u32| -> f32 { if slot.to_u64() < covers.len() { covers[slot.to_u64()] } else { 0.0f32 } }
+    // Slots whose base maps are not asked for yet
+    let blocked = Vec.filled<bool>(art.MAX_LAYERS, false)
+    for i in 0u64..wishes.len() { if !wishes[i].extra { blocked[wishes[i].slot.to_u64()] = true } }
+    let (best, tier, score, tie): (Option<u64>, i32, f32, i32) = (.None, -1i32, -1.0f32, -1i32)
+    let waits = false
+    for i in 0u64..wishes.len() {
+        let w = wishes[i]
+        if w.extra && (w.early || seen(w.slot) > 0.0f32) && !blocked[w.slot.to_u64()] { waits = true }
+        if w.extra {
+            let own = !more || blocked[w.slot.to_u64()]
+            for b in 0u64..bases.len() { own = own || bases[b] == w.slot }
+            if own { continue }
+        }
+        // What a game wants early counts as filling the screen until its model is drawn.
+        let covered = if w.early { 1.0f32 } else { seen(w.slot) }
+        let shared = w.flags & art.MAT_FLAG_MODEL == 0u32
+        let area = if shared { pe_math.f32_max(covered, PLAN_SHARED) } else { covered }
+        let own_tier = if w.extra { if covered > 0.0f32 { 2i32 } else { 0i32 } } else if area > 0.0f32 { 3i32 } else { 1i32 }
+        let kind = if w.early { 3i32 } else if !shared { 0i32 } else if w.flags & (FEED_FUR | FEED_ARMOUR) != 0u32 { 2i32 } else if w.flags & FEED_LEAVES != 0u32 { 1i32 } else { 0i32 }
+        if own_tier > tier || own_tier == tier && (area > score || area == score && kind > tie) {
+            best = .Some(i)
+            tier = own_tier
+            score = area
+            tie = kind
+        }
+    }
+    // A finer map waits for an idle queue, which base maps that nobody sees must not refill. One of
+    // those may still use the time that another finer map takes to read.
+    if !more && !reading && tier < 2i32 && waits { return .None }
+    best
+}
+
+priv const FEED_LEAVES: u32 = 2u32
+priv const FEED_FUR: u32 = 8u32
+priv const FEED_ARMOUR: u32 = 16u32
+
+/// The wish that a loading screen waits for next. All base maps come before the finer ones.
+fn next_early(wishes: [MapWish], more: bool) -> Option<u64> {
+    for i in 0u64..wishes.len() { if wishes[i].early && (!wishes[i].extra || more) { return .Some(i) } }
+    .None
+}
+
+/// The same with `active` reads running, whose maps and those that wait for their upload have `edges`.
+fn early_read(wishes: [MapWish], active: u64, edges: [u32]) -> Option<u64> {
+    if active >= LOADING_READS { return .None }
+    // Two maps of plain texels with all their levels
+    let bytes = |edge: u32| -> u64 { edge.to_u64() * edge.to_u64() * 32u64 / 3u64 }
+    let (more, sum) = (true, 0u64)
+    for i in 0u64..edges.len() { more = more && edges[i] > TEXTURE_EDGE; sum += bytes(edges[i]) }
+    let .Some(i) = next_early(wishes, more) else { return .None }
+    if edges.is_empty() || sum + bytes(wishes[i].edge) <= LOADING_BYTES { .Some(i) } else { .None }
+}
+
+/// Asks a reader for the map of a wish.
+priv fn TextureFeed.ask(mut f: TextureFeed, mut files: art.PackFiles, at: u64, format: art.BlockFormat) {
+    let w = f.wishes[at]
+    let _ = f.wishes.remove(at) ?? w
+    if w.extra { f.jobs[w.slot.to_u64()] = true }
+    let work = art.PackWork.Map { format, edge: if w.edge < w.file { .Some(w.edge) } else { .None } }
+    let name = art.material_file(f.prefix, w.slot, w.file)
+    let own: Option<Vec<u8>> = .None
+    if w.extra { for i in 0u64..f.held.len() { if f.held[i].0 == w.slot { own = .Some(f.held[i].1.clone()) } } }
+    let ticket = match move own { .Some(file) => files.ask_held(.Maps, name, move file, work), .None => files.ask(.Maps, name, work) }
+    f.reading.push(MapRead { ticket, slot: w.slot, edge: w.edge, extra: w.extra })
+}
+
+/// Takes what the readers have finished.
+priv fn TextureFeed.collect(mut f: TextureFeed, mut s: TextureStore, mut files: art.PackFiles) {
+    let got: Vec<art.PackArrival> = []
+    if files.take(.Maps, std.u64.MAX, mut got) == 0u64 { return }
+    for a in move got {
+        let known: Option<u64> = .None
+        for i in 0u64..f.reading.len() { if f.reading[i].ticket == a.ticket { known = .Some(i) } }
+        let .Some(at) = known else { continue }
+        let one = f.reading[at]
+        let _ = f.reading.remove(at) ?? one
+        let art.PackArrival { ticket: _, name: _, bytes, file: _ } = move a
+        match move bytes {
+            .Ok(packet) => {
+                let blocks = packet.len() > 4u64 && packet[2u64] == 66u8
+                f.ready.push(MapReady { slot: one.slot, edge: one.edge, blocks, begun: false, packet: move packet })
+            }
+            .Err(why) => {
+                if one.extra {
+                    f.jobs[one.slot.to_u64()] = false
+                    f.failed[one.slot.to_u64()] = true
+                    s.give_up(one.slot)
+                }
+                f.lacks(one.slot, one.edge, if one.extra { "Extra material detail unavailable. Keeping the resident maps." } else { "Using base material detail." }, why)
+            }
+        }
+    }
+}
+
+priv fn TextureFeed.lacks(mut f: TextureFeed, slot: u32, edge: u32, what: str, why: str) {
+    for i in 0u64..f.barrier.len() { f.barrier[i].unavailable(slot, edge) }
+    f.notices.push(TextureNotice { what: what.clone(), why: why.clone() })
+}
+
+/// Hands the oldest finished map, or its next rows, to the store. Says whether there was one.
+priv fn TextureFeed.upload(mut f: TextureFeed, mut s: TextureStore, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if f.ready.is_empty() { return false }
+    let one = try { f.ready.remove(0u64)? } catch { _ => return false }
+    let (slot, edge) = (one.slot, one.edge)
+    let more = f.place(mut s, mut k, mut one) catch {
+        TextureError.Unfit { .. } => {
+            if edge > TEXTURE_EDGE {
+                f.jobs[slot.to_u64()] = false
+                f.failed[slot.to_u64()] = true
+                s.give_up(slot)
+            }
+            f.lacks(slot, edge, "Detail unavailable. Keeping distant scenery.", "the map in slot ${slot} is broken, or of another format than the arrays")
+            return true
+        }
+        TextureError.Slots { .. } => return true
+        e => fail e
+    }
+    if !more {
+        if edge > TEXTURE_EDGE { f.jobs[slot.to_u64()] = false }
+        return true
+    }
+    // The store takes the rows of one map at a time.
+    let others = false
+    for r in f.ready { others = others || r.edge > TEXTURE_EDGE }
+    let _ = try { f.ready.insert(if others { 0u64 } else { f.ready.len() }, move one)? } catch { _ => {} }
+    true
+}
+
+/// Whether rows of it are left for another time.
+priv fn TextureFeed.place(f: TextureFeed, mut s: TextureStore, mut k: Keeper, mut one: MapReady) -> bool fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
+    if one.edge <= TEXTURE_EDGE {
+        s.install(mut k, one.slot, one.packet.view_of())?
+        return false
+    }
+    if !one.begun {
+        one.begun = true
+        if !s.offer(mut k, one.slot, one.edge, std.mem.take(mut one.packet))? { return false }
+    } else if s.uploading() != .Some(one.slot) {
+        // The pool has changed its size meanwhile, and the slot asks again if it still wants them.
+        return false
+    }
+    s.step(mut k, TEXTURE_SLICE)?
+}
+
+/// Whether the map that is next in line only has to be copied.
+priv fn TextureFeed.copies(f: TextureFeed) -> bool { !f.ready.is_empty() && f.ready[0u64].blocks }
+
+/// One frame of loading. `covers` says how much of the screen each slot covers, and `others` how many
+/// other files are being read.
+fn TextureFeed.stream(mut f: TextureFeed, mut s: TextureStore, mut k: Keeper, mut files: art.PackFiles, covers: [f32], others: u64) fails { KeepError, pe_gpu_abi.AbiError } {
+    f.collect(mut s, mut files)
+    let begun = std.perf.now_ns()
+    if !f.barrier.is_empty() && f.barrier[0u64].waiting() {
+        // Bandwidth and memory go to what the screen waits for.
+        loop {
+            let more = f.upload(mut s, mut k)?
+            f.start_early(s, mut files)
+            if !more || std.perf.now_ns() - begun >= LOADING_UPLOADS { return }
+            f.collect(mut s, mut files)
+        }
+    }
+    f.follow(s.goals().view_of(), s.held_all().view_of())
+    // One upload a frame, and more while the next is only a copy.
+    while f.upload(mut s, mut k)? && std.perf.now_ns() - begun < PLAY_UPLOADS && f.copies() {}
+    // Without blocks a pair of 2048 texels takes 42.7 MiB. Then one map starts a frame, and a finer one
+    // waits until nothing else is on its way. In blocks it takes a quarter, so only the reads are counted.
+    let blocks = s.format.compressed()
+    let (reads, staged) = (if blocks { PLAY_READS } else { 2u64 }, f.ready.len())
+    while !f.wishes.is_empty() && f.reading.len() < reads && staged < reads {
+        let (finer, bases) = (0u64, Vec.new<u32>())
+        for r in f.reading { if r.edge > TEXTURE_EDGE { finer += 1u64 } else { bases.push(r.slot) } }
+        for r in f.ready { if r.edge <= TEXTURE_EDGE { bases.push(r.slot) } }
+        // Two at a time, and the third read stays free for base maps.
+        let more = if blocks { finer < 2u64 } else { f.reading.len() + others == 0u64 && f.ready.is_empty() }
+        let .Some(at) = next_wish(f.wishes.view_of(), covers, more, finer > 0u64, bases.view_of()) else { break }
+        f.ask(mut files, at, s.format)
+        if !blocks { break }
+    }
+}
+
+/// Starts the next reads that a loading screen waits for.
+priv fn TextureFeed.start_early(mut f: TextureFeed, s: TextureStore, mut files: art.PackFiles) {
+    f.follow(s.goals().view_of(), s.held_all().view_of())
+    loop {
+        let edges = [r.edge for r in f.reading]
+        for r in f.ready { edges.push(r.edge) }
+        let .Some(at) = early_read(f.wishes.view_of(), f.reading.len(), edges.view_of()) else { return }
+        f.ask(mut files, at, s.format)
+    }
+}
+
+/// Whether a base map is missing that the picture may show. Tiles of larger maps wait for those.
+pub fn TextureFeed.awaits_base(f: TextureFeed, covers: [f32]) -> bool {
+    for w in f.wishes {
+        if !w.extra && (w.early || w.flags & art.MAT_FLAG_MODEL == 0u32 || w.slot.to_u64() < covers.len() && covers[w.slot.to_u64()] > 0.0f32) { return true }
+    }
+    false
+}
+
+/// Whether nothing is wished for, read or placed at the moment.
+pub fn TextureFeed.idle(f: TextureFeed) -> bool { f.wishes.is_empty() && f.reading.is_empty() && f.ready.is_empty() }
+
+/// Drops what is on its way, before another level gets a feed of its own.
+pub fn TextureFeed.leave(mut f: TextureFeed, mut files: art.PackFiles) {
+    for r in f.reading { let _ = files.withdraw(r.ticket) }
+    f.reading.clear()
+    f.ready.clear()
+    f.wishes.clear()
+}
+
+// ---------------------------------------------------------------------------
+// The loading screen
+// ---------------------------------------------------------------------------
+
+/// What a loading screen waits for: that the surfaces which a game wants early have their finest maps,
+/// every row of them. It ends after its time in any case, and never comes back.
+pub struct LoadingBarrier {
+    /// The slots that are missing, and the edge that each needs
+    pending: Vec<(u32, u32)>
+    ready: u64 = 0u64
+    failed: u64 = 0u64
+    timeout_ms: f64
+    first: Option<f64> = .None
+    pub elapsed_ms: f64 = 0.0f64
+    done: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoadingReport {
+    pub ready: u64
+    pub total: u64
+    pub failed: u64
+    pub elapsed_ms: f64
+    pub timed_out: bool
+}
+
+/// It ends after 12 seconds, or after what a game says between a tenth of a second and a minute.
+pub fn LoadingBarrier.new(timeout_ms: Option<f64>) -> LoadingBarrier {
+    let t = timeout_ms ?? 12000.0f64
+    LoadingBarrier { pending: [], timeout_ms: if t < 100.0f64 { 100.0f64 } else if t > 60000.0f64 { 60000.0f64 } else { t } }
+}
+
+/// Counts anew, as when the card is another one. The time goes on.
+pub fn LoadingBarrier.queue(mut b: LoadingBarrier, layers: [art.MaterialLayer], compact: bool, held: [u32]) {
+    if b.done { return }
+    b.pending.clear()
+    for i in 0u64..layers.len() {
+        if layers[i].load_early { b.pending.push((layers[i].slot, if compact { 256u32 } else { std.num.max(layers[i].detail_edge ?? 0u32, TEXTURE_EDGE) })) }
+    }
+    b.ready = 0u64
+    b.failed = 0u64
+    b.update(held)
+}
+
+/// Counts what there will be before there is a card, which alone can say that nothing is missing.
+pub fn LoadingBarrier.expect(mut b: LoadingBarrier, layers: [art.MaterialLayer], compact: bool) {
+    if b.done { return }
+    b.queue(layers, compact, [])
+    b.done = false
+}
+
+priv fn LoadingBarrier.update(mut b: LoadingBarrier, held: [u32]) {
+    let left = [p for p in b.pending if held_edge(held, p.0.to_u64()) < p.1]
+    b.ready += b.pending.len() - left.len()
+    b.pending = left
+    b.done = b.pending.is_empty() || b.elapsed_ms >= b.timeout_ms
+}
+
+/// A picture of the loading screen was shown at `now`, in milliseconds of any clock.
+pub fn LoadingBarrier.presented(mut b: LoadingBarrier, now: f64, held: [u32]) {
+    let first = b.first ?? now
+    b.first = .Some(first)
+    b.elapsed_ms = now - first
+    b.update(held)
+}
+
+/// In a small pool a surface is ready once it has all that it may have.
+fn LoadingBarrier.settle(mut b: LoadingBarrier, goals: [u32], held: [u32]) {
+    if b.done || goals.is_empty() { return }
+    for i in 0u64..b.pending.len() {
+        let (slot, edge) = b.pending[i]
+        if edge > TEXTURE_EDGE && held_edge(held, slot.to_u64()) >= TEXTURE_EDGE && held_edge(goals, slot.to_u64()) == 0u32 { b.pending[i] = (slot, TEXTURE_EDGE) }
+    }
+    b.update(held)
+}
+
+/// A file cannot be had. A surface whose base map is missing may still get its finer one.
+fn LoadingBarrier.unavailable(mut b: LoadingBarrier, slot: u32, edge: u32) {
+    if b.done { return }
+    let left = [p for p in b.pending if p != (slot, edge)]
+    b.failed += b.pending.len() - left.len()
+    b.pending = left
+}
+
+pub fn LoadingBarrier.waiting(b: LoadingBarrier) -> bool { !b.done }
+
+pub fn LoadingBarrier.report(b: LoadingBarrier) -> LoadingReport {
+    LoadingReport { ready: b.ready, total: b.ready + b.failed + b.pending.len(), failed: b.failed, elapsed_ms: b.elapsed_ms, timed_out: b.done && !b.pending.is_empty() }
+}
+
+// ---------------------------------------------------------------------------
+// The painter
+// ---------------------------------------------------------------------------
+
+/// How much of the last picture each surface covers. A film counts a quarter of it at least: a burst may
+/// start in any picture, and its film has to be there for the first one.
+pub fn Painter.texture_demand(t: Painter) -> Vec<f32> {
+    let out = if t.scene.is_empty() { Vec.filled<f32>(art.MAX_LAYERS, 0.0f32) } else { t.scene[0u64].lists.demand.scores.clone() }
+    if t.particles.is_empty() { return out }
+    for film in t.particles[0u64].flights.films {
+        let slot = film.ids[0u64].to_u64()
+        if slot > 0u64 && slot <= out.len() { out[slot - 1u64] = pe_math.f32_max(out[slot - 1u64], 0.25f32) }
+    }
+    out
+}
+
+/// Loads maps for as long as a picture may take, and never waits for a file. Call it before each
+/// `draw`. `others` is how many other files the game reads at the moment.
+pub fn Painter.load_textures(mut t: Painter, mut k: Keeper, mut feed: TextureFeed, mut files: art.PackFiles, others: u64) fails { KeepError, pe_gpu_abi.AbiError } {
+    let covers = t.texture_demand()
+    // Each picture ranks the surfaces once.
+    if feed.ranked != t.count {
+        feed.ranked = t.count
+        t.wear.rank(covers.view_of())
+    }
+    feed.stream(mut t.wear, mut k, mut files, covers.view_of(), others)?
+}
+
+/// How much of a picture the models cover that it was made with.
+priv fn Picture.texture_demand(p: Picture) -> Vec<f32> {
+    let sight = p.lens.sight()
+    let eyes = ListSight.of(ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact: p.tier.is_compact() })
+    let asks: Vec<TextureAsk> = []
+    let over: Vec<[Option<u32>; 2]> = Vec.filled<[Option<u32>; 2]>(art.MAX_LAYERS, [.None, .None])
+    for i in 0u64..p.textures.all.len() { over[p.textures.all[i].layer.slot.to_u64()] = [p.textures.all[i].layer.relief, p.textures.all[i].layer.layer] }
+    for i in 0u64..p.models.placed.len() {
+        let one = p.models.placed[i]
+        let slot = |n: u32| -> Option<u32> { if n < NO_TEXTURE { .Some(n) } else { .None } }
+        let (color, glow) = (slot(one.look.texture), slot(one.look.glow_map))
+        if color is .None && glow is .None { continue }
+        let rest = one.box_of(p.models.meshes[one.mesh.to_u64()])
+        let bounds = rest.moved(one.place)
+        if one.joints != 0u32 { bounds = bounds.grown(bounds.radius()) }
+        eyes.ask(0u64, mut asks, bounds, one.look.opacity, color, glow, false)
+        if color is .Some(n) { for more in over[n.to_u64()] { eyes.ask(0u64, mut asks, bounds, one.look.opacity, more, .None, false) } }
+    }
+    let d = TextureDemand.new()
+    d.settle(asks.view_of())
+    d.scores
+}
+
+/// Bytes that `Painter.load_finest` puts on the stream before it lets the caller send it
+priv const FINEST_BATCH: u64 = 64u64 << 20u64
+/// Maps that it prepares at once
+priv const FINEST_MAPS: u64 = 8u64
+
+/// The next finer maps of `p` that have room, largest on the screen first, for a picture that waits for
+/// them. Says whether more are missing: send the stream and call again, or the stream gets as large as
+/// all maps together. `Painter.wear.is_calm()` says the same later on.
+pub fn Painter.load_finest(mut t: Painter, mut k: Keeper, p: Picture) -> Result<bool, str> {
+    if !t.wear.has_finer() { return .Ok(false) }
+    let covers = if t.wear.is_whole() { Vec.new<f32>() } else { p.texture_demand() }
+    t.wear.rank(covers.view_of())
+    let next = t.wear.wanted(p.textures, covers.view_of())
+    // Each core makes the blocks of one map.
+    let made = Vec.with_capacity<Result<Vec<u8>, str>>(next.len())
+    for _ in 0u64..next.len() { made.push(.Err("")) }
+    let format = t.wear.format
+    std.sync.SimPool.par_chunks_mut<Result<Vec<u8>, str>>(mut made.items.slice_mut(0u64, next.len()), 1u64, |i: u64, mut slot: [Result<Vec<u8>, str>]| {
+        slot[0u64] = art.pack_prepare(p.textures.all[next[i].0].finer_file(), .Map { format, edge: .Some(next[i].1) })
+    })
+    let begun = k.dev.stream.payload.len()
+    for i in 0u64..next.len() {
+        let slot = p.textures.all[next[i].0].layer.slot
+        let packet = match std.mem.replace(mut made[i], .Err("")) {
+            .Ok(b) => move b
+            .Err(why) => return .Err("the finer maps in slot ${slot} cannot be read: ${why}")
+        }
+        t.wear.place(mut k, slot, move packet) catch {
+            TextureError.Unfit { slot: at } => return .Err("the texture in slot ${at} is broken, or of another format than the arrays")
+            TextureError.Slots { count, most } => return .Err("the scene needs ${count} textures, and this card can have ${most}")
+            KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+            KeepError.Format { label, format: f } => return .Err("${label} has the format ${f}, whose size nobody entered")
+            e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+        }
+        // Where the card has less room than the pool, the plan asks for less from now on. Otherwise it
+        // would ask for the same for ever.
+        if t.wear.held(slot) < next[i].1 && t.wear.plan.target[slot.to_u64()] == next[i].1 { t.wear.give_up(slot) }
+        if k.dev.stream.payload.len() - begun >= FINEST_BATCH { break }
+    }
+    if next.is_empty() {
+        // What is still wanted has no file here.
+        let goals = t.wear.goals()
+        for slot in 0u32..t.wear.count { if t.wear.lacks(slot, goals.view_of()) > 0u32 { t.wear.give_up(slot) } }
+    }
+    .Ok(!t.wear.is_calm())
+}
+
+/// Which of the textures should get finer maps now, and at which edge: as many as are made at once.
+priv fn TextureStore.wanted(s: TextureStore, of: Textures, covers: [f32]) -> Vec<(u64, u32)> {
+    let goals = s.goals()
+    let all: Vec<(u64, u32)> = []
+    for i in 0u64..of.all.len() {
+        let edge = s.lacks(of.all[i].layer.slot, goals.view_of())
+        if edge > 0u32 && !(of.all[i].finer is .None) { all.push((i, edge)) }
+    }
+    let worth = |i: u64| -> f32 {
+        let slot = of.all[i].layer.slot.to_u64()
+        if slot < covers.len() { covers[slot] } else { 0.0f32 }
+    }
+    all.sort_by(|a: (u64, u32), b: (u64, u32)| if worth(a.0) > worth(b.0) { std.Ordering.Less } else if worth(a.0) < worth(b.0) { std.Ordering.Greater } else { a.0.cmp(b.0) })
+    all.truncate(FINEST_MAPS)
+    all
+}

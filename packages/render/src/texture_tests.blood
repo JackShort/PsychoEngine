@@ -279,3 +279,180 @@ test "a card with less room than the pool gets fewer finer maps and no failure" 
     assert [s.held(i) for i in 0u32..4u32] == [512u32, 1024u32, 1024u32, 512u32]
     assert k.left(.Textures) == 0u64
 }
+
+// ---------------------------------------------------------------------------
+// What is loaded next. The numbers are those of the tests in `crates/desktop/src/runtime.rs`.
+// ---------------------------------------------------------------------------
+
+/// Slot 0 is shared, 1 and 2 are of models that a game wants early, and 2 has nothing finer.
+priv fn early_layers() -> Vec<art.MaterialLayer> {
+    let out: Vec<art.MaterialLayer> = []
+    for (slot, edge) in [(0u32, 2048u32), (1u32, 2048u32), (2u32, 0u32)] {
+        let one = art.MaterialLayer.default_slot(slot, "", if slot == 0u32 { 0u32 } else { art.MAT_FLAG_MODEL })
+        one.detail_edge = if edge > 0u32 { .Some(edge) } else { .None }
+        one.load_early = slot > 0u32
+        out.push(move one)
+    }
+    out
+}
+
+priv fn barrier_of(held: [u32], compact: bool) -> LoadingBarrier {
+    let b = LoadingBarrier.new(.None)
+    b.queue(early_layers().view_of(), compact, held)
+    b
+}
+
+priv fn told(b: LoadingBarrier) -> LoadingReport { b.report() }
+
+priv fn report_of(ready: u64, total: u64, failed: u64, elapsed_ms: f64, timed_out: bool) -> LoadingReport { LoadingReport { ready, total, failed, elapsed_ms, timed_out } }
+
+priv fn map_wish(slot: u32, edge: u32, flags: u32, early: bool) -> MapWish { MapWish { slot, edge, file: edge, extra: edge > 512u32, flags, early } }
+
+test "a loading screen waits only for early surfaces that lack something" {
+    let layers = early_layers()
+    let b = LoadingBarrier.new(.None)
+    b.queue(layers.view_of()[0u64..1u64], false, [64u32])
+    assert !b.waiting() && told(b) == report_of(0u64, 0u64, 0u64, 0.0f64, false)
+    // It is counted before there is a card, even when nothing is early.
+    let early = LoadingBarrier.new(.None)
+    early.expect(layers.view_of()[1u64..2u64], false)
+    assert told(early).ready == 0u64 && told(early).total == 1u64
+    early.expect([], false)
+    assert early.waiting()
+    early.queue([], false, [])
+    assert !early.waiting()
+    let small = barrier_of([64u32, 256u32, 256u32], true)
+    assert !small.waiting() && told(small).ready == 2u64 && told(small).total == 2u64
+    // A later level brings no loading screen back.
+    small.queue(layers.view_of(), false, [64u32; 3])
+    assert !small.waiting()
+}
+
+test "a loading screen waits for the last row and counts a surface once" {
+    let b = barrier_of([64u32, 64u32, 512u32], false)
+    assert told(b).ready == 1u64 && told(b).total == 2u64
+    b.presented(52000.0f64, [64u32, 512u32, 512u32])
+    assert b.waiting() && b.elapsed_ms == 0.0f64
+    b.presented(52110.0f64, [64u32, 512u32, 512u32])
+    assert b.waiting()
+    b.presented(52430.0f64, [64u32, 2048u32, 512u32])
+    assert !b.waiting() && told(b) == report_of(2u64, 2u64, 0u64, 430.0f64, false)
+}
+
+test "a loading screen accepts what a small pool leaves" {
+    let b = barrier_of([64u32; 3], false)
+    b.settle([], [64u32, 512u32, 512u32])
+    b.presented(100.0f64, [64u32, 512u32, 512u32])
+    assert b.waiting()
+    b.settle([0u32, 1024u32, 0u32], [64u32, 512u32, 512u32])
+    assert b.waiting()
+    b.settle([0u32; 3], [64u32, 1024u32, 512u32])
+    assert !b.waiting() && told(b).failed == 0u64
+}
+
+test "a loading screen gives up a file that cannot be had and ends after its time" {
+    let b = barrier_of([64u32; 3], false)
+    b.unavailable(1u32, 512u32)
+    b.presented(100.0f64, [64u32, 64u32, 512u32])
+    assert b.waiting() && told(b).failed == 0u64
+    b.unavailable(1u32, 2048u32)
+    b.presented(160.0f64, [64u32, 64u32, 512u32])
+    assert !b.waiting() && told(b) == report_of(1u64, 2u64, 1u64, 60.0f64, false)
+
+    let limits: [(Option<f64>, f64); 4] = [(.None, 12000.0f64), (.Some(-2.0f64), 100.0f64), (.Some(98765.0f64), 60000.0f64), (.Some(333.0f64), 333.0f64)]
+    for (option, limit) in limits {
+        let late = LoadingBarrier.new(option)
+        late.queue(early_layers().view_of(), true, [64u32; 3])
+        late.presented(50000.0f64, [64u32, 256u32, 64u32])
+        assert told(late).ready == 1u64 && told(late).total == 2u64
+        // The card is replaced, and the time goes on.
+        late.queue(early_layers().view_of(), true, [64u32; 3])
+        late.presented(50000.0f64 + limit - 1.0f64, [64u32; 3])
+        assert late.waiting()
+        late.presented(50000.0f64 + limit, [64u32; 3])
+        assert !late.waiting() && told(late) == report_of(0u64, 2u64, 0u64, limit, true)
+    }
+}
+
+test "a loading screen reads several maps within its memory and base maps first" {
+    let wishes = [map_wish(0u32, 512u32, 0u32, false), map_wish(1u32, 512u32, 0u32, true), map_wish(2u32, 512u32, 0u32, true), map_wish(0u32, 2048u32, 0u32, false), map_wish(1u32, 2048u32, 0u32, true)].to_vec()
+    for slot in 1u32..3u32 {
+        let .Some(at) = next_early(wishes.view_of(), false) else { assert false; return }
+        assert wishes[at].slot == slot
+        let _ = wishes.remove(at)?
+    }
+    assert next_early(wishes.view_of(), false) is .None
+    let .Some(at) = next_early(wishes.view_of(), true) else { assert false; return }
+    assert wishes[at].edge == 2048u32
+    let _ = wishes.remove(at)?
+    assert next_early(wishes.view_of(), true) is .None
+
+    let base = [map_wish(9u32, 512u32, 0u32, false), map_wish(1u32, 512u32, 0u32, true), map_wish(1u32, 1024u32, 0u32, true)]
+    assert early_read(base, 0u64, []) == .Some(1u64)
+    assert early_read(base, 3u64, [512u32; 3]) == .Some(1u64)
+    assert early_read(base, 4u64, [512u32; 4]) is .None
+    // A finer map waits for the last base map, read or not placed yet.
+    let finer = [map_wish(9u32, 512u32, 0u32, false), map_wish(1u32, 1024u32, 0u32, true), map_wish(2u32, 2048u32, 0u32, true)]
+    assert early_read(finer, 0u64, [512u32]) is .None
+    assert early_read(finer, 1u64, [1024u32]) == .Some(1u64)
+    assert early_read(finer[2u64..3u64], 1u64, [1024u32]) == .Some(0u64)
+    assert early_read(finer[2u64..3u64], 1u64, [2048u32]) == .Some(0u64)
+    assert early_read([map_wish(2u32, 4096u32, 0u32, true)], 1u64, [4096u32]) is .None
+    assert early_read([map_wish(2u32, 8192u32, 0u32, true)], 0u64, []) == .Some(0u64)
+    assert early_read(finer[0u64..1u64], 0u64, []) is .None
+}
+
+test "finer maps that are seen go before base maps that are not" {
+    let model = |slot: u32, edge: u32| -> MapWish { map_wish(slot, edge, art.MAT_FLAG_MODEL, false) }
+    let wishes = [model(1u32, 512u32), model(3u32, 1024u32), model(2u32, 2048u32), model(4u32, 1024u32)]
+    let covers = [0.0f32, 0.0f32, 0.4f32, 0.1f32]
+    assert next_wish(wishes, covers, true, false, []) == .Some(2u64)
+    // It waits for an idle queue, which maps that nobody sees must not refill.
+    assert next_wish(wishes, covers, false, false, []) is .None
+    // One may go beside a finer map that is still being read.
+    assert next_wish(wishes, covers, false, true, []) == .Some(0u64)
+    // A base map that is seen need not wait, nor do its own finer maps go first.
+    assert next_wish([model(1u32, 512u32), model(2u32, 2048u32), model(2u32, 512u32)], covers, false, false, []) == .Some(2u64)
+    assert next_wish(wishes, [], false, false, []) == .Some(0u64)
+    assert next_wish(wishes, [], true, false, []) == .Some(0u64)
+    // A finer map waits for the base map of its own slot only.
+    assert next_wish(wishes, covers, true, false, [1u32]) == .Some(2u64)
+    assert next_wish(wishes, covers, true, false, [2u32]) != .Some(2u64)
+}
+
+/// The tile of a surface that is grey everywhere, as its file holds it.
+priv fn grey_tile(slot: u32, edge: u32) -> Vec<u8> fails { art.ArtError } {
+    let n = (edge * edge).to_u64()
+    let grey = art.jpeg_encode_baseline(Vec.filled<u8>(3u64 * n, 128u8).view_of(), edge, edge, 3u8, 95u32)?
+    let extra = std.compress.deflate.deflate_level(Vec.filled<u8>(2u64 * n, 255u8).view_of(), 1u8)
+    art.write_mat1_packet(slot, edge, art.MAT_FLAG_MODEL, grey.view_of(), grey.view_of(), extra.view_of())
+}
+
+test "finer maps of a model's own file load on a reader under the number of their slot" {
+    provide { std.sys.MemFs } {
+        let file = grey_tile(0u32, 64u32)?
+        file.append_copy(grey_tile(0u32, 1024u32)?)
+        let t = Textures.none()
+        let (first, all) = t.add_shared(file.view_of())?
+        assert all && t.all[0u64].layer.detail_edge == .Some(1024u32)
+        // The first tile alone is another file, and so gets another slot.
+        let (second, _) = t.add_shared(grey_tile(0u32, 64u32)?.view_of())?
+        assert first != second && t.all[1u64].finer is .None
+
+        let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+        let store = t.on_card(mut k, .Standard)?
+        assert store.held(first) == 64u32 && !store.is_calm()
+        let feed = TextureFeed.of(t, store)
+        let files = art.PackFiles.new(art.PackManifest.read("/g", "{\"schema\":1,\"build\":\"b\",\"files\":{}}")?)
+        let reader = files.reader(.Maps)
+        for _ in 0..100 {
+            feed.stream(mut store, mut k, mut files, [], 0u64) catch { _ => { assert false } }
+            let _ = reader.step()
+        }
+        std.test.assert_eq("edge", store.held(first), 1024u32)
+        // Smaller maps than usual are all that the file has, so nobody asks for more.
+        assert feed.idle() && feed.notices.is_empty() && store.is_calm()
+        art.PackReader.close(move reader)
+        art.PackFiles.close(move files)
+    }
+}

@@ -141,6 +141,8 @@ pub struct TextureStore {
     known: bool = true
     rebind: bool = false
     changed: bool = false
+    /// Slots whose finer maps cannot be had
+    gone: Vec<bool>
     most: u32
     /// Bytes for tiles and for finer maps
     pub limits: [u64; 2]
@@ -177,7 +179,7 @@ pub fn TextureStore.new(mut k: Keeper, layers: [art.MaterialLayer], format: art.
         format: stored, edge, count, maps: [color, response], seen: [seen, felt]
         table: k.filled(.Rest, "surface residency", gpu.BUF_UNIFORM, Vec.filled<u8>(art.MAX_LAYERS * 16u64, 0u8).view_of())?
         rows: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), base: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), links: move links
-        owners: [empty_places(plan.room[0u64]), empty_places(plan.room[1u64])], pairs: Vec.filled<u32>(art.MAX_LAYERS, 0u32)
+        owners: [empty_places(plan.room[0u64]), empty_places(plan.room[1u64])], pairs: Vec.filled<u32>(art.MAX_LAYERS, 0u32), gone: Vec.filled<bool>(art.MAX_LAYERS, false)
         ranked: !plan.whole, layout: move layout, plan: move plan, most: room.layers / 2u32, limits
     }
 }
@@ -319,6 +321,25 @@ pub fn TextureStore.goals(s: TextureStore) -> Vec<u32> {
     }
     out
 }
+
+/// The edge that a slot should load now, or 0 if it has all that it may have or can get.
+fn TextureStore.lacks(s: TextureStore, slot: u32, goals: [u32]) -> u32 {
+    let i = slot.to_u64()
+    if s.edge != TEXTURE_EDGE || s.gone[i] { return 0u32 }
+    let edge = if s.ranked { held_edge(goals, i) } else { s.plan.target[i] }
+    if edge > s.held(slot) { edge } else { 0u32 }
+}
+
+/// Whether nothing is wanted and nothing is on its way, as ranked last.
+pub fn TextureStore.is_calm(s: TextureStore) -> bool {
+    if !(s.upload is .None) { return false }
+    let goals = s.goals()
+    for slot in 0u32..s.count { if s.lacks(slot, goals.view_of()) > 0u32 { return false } }
+    true
+}
+
+/// The finer maps of the slot cannot be had, and nobody waits for them any more.
+fn TextureStore.give_up(mut s: TextureStore, slot: u32) { s.gone[slot.to_u64()] = true }
 
 /// How many surfaces on the screen show coarser maps than they have.
 pub fn TextureStore.below(s: TextureStore) -> u64 { if s.edge == TEXTURE_EDGE { s.plan.below(s.held_all().view_of()) } else { 0u64 } }

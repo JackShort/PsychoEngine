@@ -20,6 +20,8 @@ pub struct Texture {
     pub shared: bool
     /// What `art.prepare_material` made of its tile
     pub packet: Vec<u8>
+    /// The tile of 1024 or 2048 texels as its file holds it, if there is one
+    pub finer: Option<Vec<u8>> = .None
     /// Its mean colour, linear
     pub mean: pe_math.Vec3
 }
@@ -27,31 +29,34 @@ pub struct Texture {
 pub fn Textures.none() -> Textures { Textures { format: .Rgba8, all: [] } }
 
 /// Adds the texture in the bytes of a surface file, which has to hold the slot and flags that its
-/// asset names. Gives false if the file has finer maps too, which stay behind.
+/// asset names. Gives false if tiles of a larger texture follow, which stay behind.
 pub fn Textures.add(mut t: Textures, file: [u8], own: world.SurfaceSlot) -> bool fails { art.ArtError } {
     let tiles = art.parse_material_stream(file)?
-    let best: Option<art.EncodedMaterialSpan> = .None
-    let all = true
+    let (best, more): (Option<art.EncodedMaterialSpan>, Option<art.EncodedMaterialSpan>) = (.None, .None)
     for i in 0u64..tiles.len() {
         if tiles[i].slot != own.slot || tiles[i].flags != own.flags { fail .InvalidData("the slot or the flags are others than in its asset") }
-        if tiles[i].edge > TEXTURE_EDGE { all = false; continue }
-        let finer = match best { .Some(b) => tiles[i].edge > b.edge, .None => true }
-        if finer { best = .Some(tiles[i]) }
+        let large = tiles[i].edge > TEXTURE_EDGE
+        let finer = match (if large { more } else { best }) { .Some(b) => tiles[i].edge > b.edge, .None => true }
+        if finer { if large { more = .Some(tiles[i]) } else { best = .Some(tiles[i]) } }
     }
     let .Some(tile) = best else { fail .InvalidData("a surface without a texture") }
-    // What follows the tiles are the pages of a larger texture.
-    if tiles[tiles.len() - 1u64].packet_end < file.len() { all = false }
     let packet = art.prepare_material(file[tile.packet_start..tile.packet_end], t.format, .None)?
     let small = art.decode_material_tile(file, tiles[0u64])?
     let layer = art.MaterialLayer.default_slot(own.slot, "", own.flags)
     layer.digest = .Some(pe_codec.digest(file))
-    t.all.push(Texture { layer: move layer, shared: false, packet: move packet, mean: mean_color(small.color.view_of()) })
-    all
+    let finer: Option<Vec<u8>> = .None
+    if more is .Some(m) {
+        layer.detail_edge = .Some(m.edge)
+        finer = .Some(file[m.packet_start..m.packet_end].to_vec())
+    }
+    t.all.push(Texture { layer: move layer, shared: false, packet: move packet, finer: move finer, mean: mean_color(small.color.view_of()) })
+    // What follows the tiles are the pages of a larger texture.
+    tiles[tiles.len() - 1u64].packet_end == file.len()
 }
 
 /// Adds a texture that came with a model, in the first slot that is free, and gives that slot. The
 /// surfaces of the project have to be there already, since theirs are given. Of equal files there
-/// is only one. The second value is false if finer maps stayed behind.
+/// is only one. The second value is false if tiles of a larger texture stayed behind.
 pub fn Textures.add_shared(mut t: Textures, file: [u8]) -> (u32, bool) fails { art.ArtError } {
     let digest = pe_codec.digest(file)
     let taken = Vec.filled<bool>(art.MAX_LAYERS, false)
@@ -70,6 +75,12 @@ pub fn Textures.add_shared(mut t: Textures, file: [u8]) -> (u32, bool) fails { a
     let n = t.all.len() - 1u64
     t.all[n].layer.slot = slot.to_u32()
     t.all[n].shared = true
+    // The number in the file is that of its place in the model.
+    if std.mem.take(mut t.all[n].finer) is .Some(file) {
+        let tile = file
+        for i in 0u64..4u64 { tile[4u64 + i] = (slot.to_u32() >> (8u32 * i.to_u32()) & 255u32).to_u8() }
+        t.all[n].finer = .Some(move tile)
+    }
     (slot.to_u32(), all)
 }
 
@@ -103,6 +114,9 @@ priv fn mean_color(texels: [u8]) -> pe_math.Vec3 {
     let whole = ((if weight == 0u64 { 1u64 } else { weight }) * 65025u64).to_f32()
     pe_math.Vec3.new(sums[0u64].to_f32() / whole, sums[1u64].to_f32() / whole, sums[2u64].to_f32() / whole)
 }
+
+/// The file of its finer maps
+fn Texture.finer_file(t: Texture) -> [u8] { match t.finer { .Some(file) => file.view_of(), .None => [] } }
 
 priv fn rise(lo: f32, hi: f32, x: f32) -> f32 {
     let t = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)

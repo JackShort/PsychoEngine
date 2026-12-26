@@ -72,9 +72,14 @@ pub fn NativeGpuBackend.view_scene(mut b: NativeGpuBackend, picture: pe_render.P
     b.view_within(picture, pe_render.PoolLimits.shared(limit_bytes), StillOptions {})
 }
 
-/// Draws one picture after the last ones and gives its report. Waits while the card has too many before it.
+/// Draws one picture after the last ones and gives its report.
 priv fn next_of(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painter, p: pe_render.Picture, how: pe_render.Onset) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if painter.next(mut k, p, how) is .Err(why) { return .Err("the picture could not be prepared: ${why}") }
+    send_and_wait(ctx, mut k)
+}
+
+/// Sends what the keeper has collected. Waits while the card has too much before it.
+priv fn send_and_wait(ctx: u64, mut k: pe_render.Keeper) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let (status, report) = send_stream(ctx, mut k)
     if status != 0i32 || report.validation_errors != 0u32 {
         return .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
@@ -97,6 +102,14 @@ pub fn NativeGpuBackend.view_within(mut b: NativeGpuBackend, picture: pe_render.
     let painter = match pe_render.Painter.open(mut keeper, picture, pe_render.PainterOptions {}) {
         .Ok(one) => one
         .Err(why) => return .Err("the picture could not be prepared: ${why}")
+    }
+    for _ in 0u64..2u64 * picture.textures.all.len() + 1u64 {
+        let more = match painter.load_finest(mut keeper, picture) {
+            .Ok(yes) => yes
+            .Err(why) => return .Err("the picture could not be prepared: ${why}")
+        }
+        let _ = send_and_wait(ctx, mut keeper)?
+        if !more { break }
     }
     if still.warmup >= LIGHT_WARMUP {
         for i in 0u32..LIGHT_PICTURES {

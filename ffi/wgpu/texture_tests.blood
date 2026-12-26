@@ -233,3 +233,188 @@ test "a surface shows its finer maps from the picture after they arrived" {
         for c in fifth { assert c[1u64] > c[0u64] + 40u32 }
     }
 }
+
+/// The file of a finer map that is green everywhere.
+fn green_file(slot: u32, edge: u32) -> Vec<u8> fails { art.ArtError } { even_file(slot, edge, [16u8, 192u8, 16u8])? }
+
+fn even_file(slot: u32, edge: u32, color: [u8; 3]) -> Vec<u8> fails { art.ArtError } {
+    let n = (edge * edge).to_u64()
+    let (rgb, response, extra) = (Vec.with_capacity<u8>(3u64 * n), Vec.with_capacity<u8>(3u64 * n), Vec.with_capacity<u8>(2u64 * n))
+    for _ in 0u64..n {
+        for c in color { rgb.push(c) }
+        response.push(128u8); response.push(128u8); response.push(200u8)
+        extra.push(255u8); extra.push(0u8)
+    }
+    let seen = art.jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, 95u32)?
+    let maps = art.jpeg_encode_baseline(response.view_of(), edge, edge, 3u8, 95u32)?
+    let packed = std.compress.deflate.deflate_level(extra.view_of(), 1u8)
+    art.write_mat1_packet(slot, edge, art.MAT_FLAG_MODEL, seen.view_of(), maps.view_of(), packed.view_of())
+}
+
+/// Boxes in a row, `gap` metres apart and red as long as they wear what every surface has. The first one
+/// has finer maps of 1024 texels, and the others of 2048.
+fn red_boxes(count: u32, gap: f32) -> pe_render.Picture fails { art.ArtError } {
+    let p = boxes_at([])?
+    p.sky = plain_sky(pe_math.Vec3.new(0.0f32, 0.6f32, 0.8f32))
+    p.lens = pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 1.0f32, 11.0f32), width: 256u32, height: 128u32, ..p.lens }
+    for i in 0u32..count {
+        let at = pe_math.Vec3.new((i.to_f32() - (count - 1u32).to_f32() / 2.0f32) * gap, 0.5f32, 0.0f32)
+        p.models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32 + i, look: pe_render.Look { texture: 70u32 + i, roughness: 1.0f32, metallic: 1.0f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(2.0f32), pe_math.Quat.identity(), at)
+        })
+        let layer = art.MaterialLayer.default_slot(70u32 + i, "", art.MAT_FLAG_MODEL)
+        layer.detail_edge = .Some(if i == 0u32 { 1024u32 } else { 2048u32 })
+        p.textures.all.push(pe_render.Texture { layer: move layer, shared: true, packet: painted_packet(70u32 + i, 512u32, 0x1010c0u32), mean: pe_math.Vec3.splat(0.2f32) })
+    }
+    p
+}
+
+/// Whether the pixel is green, and not red.
+fn is_green(all: Vec<u32>, x: u64, y: u64) -> bool {
+    let c = all[y * 256u64 + x]
+    (c >> 8u32 & 255u32) > (c & 255u32) + 40u32
+}
+
+fn is_red(all: Vec<u32>, x: u64, y: u64) -> bool {
+    let c = all[y * 256u64 + x]
+    (c & 255u32) > (c >> 8u32 & 255u32) + 40u32
+}
+
+/// Draws until nothing is on its way, `least` pictures or more, and gives the last one.
+fn play_on(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painter, p: pe_render.Picture, mut feed: pe_render.TextureFeed, mut files: art.PackFiles, reader: art.PackReader, least: u32) -> Vec<u32> needs { WgpuRaw, std.sys.Fs, std.test.Asserts } {
+    for i in 1u32..=6000u32 {
+        painter.load_textures(mut k, mut feed, mut files, 0u64) catch { _ => { assert false; return [] } }
+        let _ = reader.step()
+        let seen = drawn(ctx, mut k, mut painter, p, 1u32, false)
+        if i >= least && feed.idle() { return move seen }
+    }
+    std.test.assert_eq("everything arrives", "never", "")
+    []
+}
+
+/// The edges that the three boxes have in the end when threads read the files, or what went wrong.
+fn play_beside(ctx: u64, p: pe_render.Picture, mut files: art.PackFiles) -> str needs { WgpuRaw } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Off }) { .Ok(t) => move t, .Err(why) => return why }
+    painter.let_models_move(mut k, p.models) catch { _ => return "the models" }
+    let layers = [p.textures.all[i].layer.clone() for i in 0u64..3u64]
+    let feed = pe_render.TextureFeed.new(layers.view_of(), "", painter.wear, [])
+    for _ in 0..60000 {
+        painter.load_textures(mut k, mut feed, mut files, 0u64) catch { _ => return "the maps" }
+        let sent = match painter.next(mut k, p, pe_render.Onset {}) { .Ok(f) => f, .Err(why) => return why }
+        let report = PeWgpuExecReport.zero()
+        if WgpuRaw.execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report) != 0i32 || report.validation_errors != 0u32 { return "the card" }
+        k.dev.begin_frame()
+        let _ = k.dev.complete_fence(sent)
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+        if feed.idle() { return "${painter.wear.held(70u32)} ${painter.wear.held(71u32)} ${painter.wear.held(72u32)}" }
+    }
+    "never"
+}
+
+/// A game that is played with those files, as long as the card has room and afterwards.
+fn play_boxes(ctx: u64, p0: pe_render.Picture, mut files: art.PackFiles, reader: art.PackReader) needs { WgpuRaw, std.sys.Fs, std.test.Asserts } {
+    let p = p0.clone()
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Off }) { .Ok(t) => move t, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+    painter.let_models_move(mut k, p.models) catch { _ => { assert false; return } }
+    let first = drawn(ctx, mut k, mut painter, p, 1u32, true)
+    for x in [76u64, 128u64, 180u64] { assert is_red(first, x, 58u64) }
+    assert !painter.wear.is_calm()
+    let layers = [p.textures.all[i].layer.clone() for i in 0u64..3u64]
+    let feed = pe_render.TextureFeed.new(layers.view_of(), "", painter.wear, [])
+    let all = play_on(ctx, mut k, mut painter, p, mut feed, mut files, reader, 1u32)
+    assert is_green(all, 76u64, 58u64) && is_green(all, 128u64, 58u64) && is_red(all, 180u64, 58u64)
+    std.test.assert_eq("first", painter.wear.held(70u32), 1024u32)
+    std.test.assert_eq("second", painter.wear.held(71u32), 2048u32)
+    std.test.assert_eq("broken", painter.wear.held(72u32), 512u32)
+    std.test.assert_eq("notices", feed.notices.len(), 1u64)
+    assert feed.notices[0u64].what == "Extra material detail unavailable. Keeping the resident maps."
+    assert painter.wear.is_calm()
+    // Memory gets short, and only one surface can have 1024 texels. From close by, one box is seen alone.
+    assert painter.wear.resize_finer(mut k, pe_render.pair_bytes(painter.wear.format)[0u64]) catch { _ => false }
+    for (x, near, other) in [(-8.0f32, 70u32, 71u32), (0.0f32, 71u32, 70u32)] {
+        p.lens.eye = pe_math.Vec3.new(x, 1.0f32, 5.0f32)
+        p.lens.target = pe_math.Vec3.new(x, 0.5f32, 0.0f32)
+        assert is_green(play_on(ctx, mut k, mut painter, p, mut feed, mut files, reader, 500u32), 128u64, 64u64)
+        std.test.assert_eq("the near one", painter.wear.held(near), 1024u32)
+        std.test.assert_eq("the other one", painter.wear.held(other), 512u32)
+    }
+    // The broken file is not asked for again, however close one looks.
+    p.lens.eye = pe_math.Vec3.new(8.0f32, 1.0f32, 5.0f32)
+    p.lens.target = pe_math.Vec3.new(8.0f32, 0.5f32, 0.0f32)
+    assert is_red(play_on(ctx, mut k, mut painter, p, mut feed, mut files, reader, 500u32), 128u64, 64u64)
+    std.test.assert_eq("notices at the end", feed.notices.len(), 1u64)
+    WgpuRaw.clear_resources(ctx)
+}
+
+test "a running game brings the finer maps of what it shows, and a broken file changes nothing" {
+    provide { WgpuRaw, std.sys.MemFs, std.tasks.PoolTasks } {
+        let ctx = { let .Some(c) = Card.open(FEAT_BC | FEAT_ASTC | FEAT_ETC2) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        std.sys.Fs.make_dir_all("/g/materials")?
+        let list = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+        for (slot, edge) in [(70u32, 1024u32), (71u32, 2048u32), (72u32, 2048u32)] {
+            let name = art.material_file("", slot, edge)
+            let bytes = green_file(slot, edge)?
+            // The last one is cut off, and its list knows no better.
+            if slot == 72u32 { bytes.truncate(bytes.len() / 2u64) }
+            std.sys.Fs.write("/g/${name}", bytes.clone())?
+            if slot > 70u32 { list.push(",") }
+            list.push("\"${name}\":{\"bytes\":${bytes.len()},\"sha256\":\"${pe_codec.sha256(bytes.view_of())}\"}")
+        }
+        list.push("}}")
+        let m = art.PackManifest.read("/g", list)?
+        let p = red_boxes(3u32, 8.0f32)?
+        p.lens.eye.z = 22.0f32
+        let files = art.PackFiles.new(m.clone())
+        let reader = files.reader(.Maps)
+        play_boxes(ctx, p, mut files, reader)
+        art.PackReader.close(move reader)
+        art.PackFiles.close(move files)
+        // In blocks several maps are read at once.
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let format = art.BlockFormat.select(info.features & FEAT_BC != 0u32, info.features & FEAT_ASTC != 0u32, info.features & FEAT_ETC2 != 0u32)
+        p.textures.format = format
+        for i in 0u64..3u64 { p.textures.all[i].packet = art.prepare_material(even_file(70u32 + i.to_u32(), 512u32, [192u8, 16u8, 16u8])?.view_of(), format, .None)? }
+        let beside = art.with_pack_files(move m, art.PackThreads { maps: 4u32, tiles: 2u32 }, |mut files: art.PackFiles| { play_beside(ctx, p, mut files) })
+        std.test.assert_eq("with threads and format ${format.code()}: ${beside}", beside, "1024 2048 512")
+    }
+}
+
+test "a picture that waits for its textures has all finer maps in it" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let p = red_boxes(2u32, 4.0f32)?
+        for i in 0u64..2u64 {
+            let edge = p.textures.all[i].layer.detail_edge ?? 0u32
+            p.textures.all[i].finer = .Some(green_file(70u32 + i.to_u32(), edge)?)
+        }
+        // With room for all of them, and with room for one pair of 1024 texels
+        for short in [false, true] {
+            let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+            let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Off }) { .Ok(t) => move t, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            if short { let _ = painter.wear.resize_finer(mut k, pe_render.pair_bytes(painter.wear.format)[0u64])? }
+            assert !painter.wear.is_calm()
+            let steps = 0u32
+            loop {
+                steps += 1u32
+                assert steps < 9u32
+                let more = match painter.load_finest(mut k, p) { .Ok(m) => m, .Err(why) => { std.test.assert_eq("maps", why, ""); return } }
+                send(ctx, mut k.dev)
+                if !more { break }
+            }
+            assert painter.wear.is_calm()
+            let seen = drawn(ctx, mut k, mut painter, p, 1u32, true)
+            let (left, right) = (is_green(seen, 98u64, 64u64), is_green(seen, 158u64, 64u64))
+            if short { assert left != right && (is_red(seen, 98u64, 64u64) || is_red(seen, 158u64, 64u64)) } else { assert left && right }
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}
