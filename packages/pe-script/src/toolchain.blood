@@ -1,0 +1,55 @@
+/// Where the compiler of the scripts is, and how it is called.
+namespace pe_script
+
+/// The folder in `~/.blood/toolchains` with the Venom that this engine needs, as in
+/// `scripts/venom.pin`. `scripts/get-venom.sh` installs it.
+pub const VENOM_TOOLCHAIN: str = "venom-v7"
+
+/// A variable of the system. An empty one counts as none.
+priv fn told_variable(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
+}
+
+/// The folder of the user, or an empty text. A shell on Windows may set `HOME` to a place of its own.
+priv fn home_folder() -> str needs { std.sys.Env } {
+    let home = told_variable("HOME") ?? ""
+    if std.os.target() is .Windows { told_variable("USERPROFILE") ?? home } else { home }
+}
+
+/// The compiler and its library: `VENOM_BIN` and `BLOOD_STD_STORE` if they are set, else those of
+/// [[VENOM_TOOLCHAIN]].
+pub fn venom_toolchain() -> (str, str) needs { std.sys.Env } {
+    let (bin, store) = toolchain_in(std.os.target(), home_folder())
+    (told_variable("VENOM_BIN") ?? bin, told_variable("BLOOD_STD_STORE") ?? store)
+}
+
+fn toolchain_in(os: std.os.Os, home: str) -> (str, str) {
+    let folder = "${home}/.blood/toolchains/$VENOM_TOOLCHAIN"
+    let ending = if os is .Windows { ".exe" } else { "" }
+    ("${folder}/venom${ending}", "${folder}/std-store")
+}
+
+/// The paths that the caller chose, or those of [[venom_toolchain]] where it chose none.
+priv fn chosen_toolchain(bin: str, store: str) -> (str, str) needs { std.sys.Env } {
+    let (own_bin, own_store) = venom_toolchain()
+    (if bin.len() > 0u64 { bin.clone() } else { own_bin }, if store.len() > 0u64 { store.clone() } else { own_store })
+}
+
+/// A call of the compiler that gets its arguments from the caller. It finds its library through a variable,
+/// which only this child has.
+pub fn compiler_command(bin: str, store: str) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(bin)
+    if store.len() > 0u64 { c.env = .Some(variables_with(std.sys.Env.snapshot(), "BLOOD_STD_STORE", store)) }
+    c
+}
+
+/// All variables with one of them set, as a child wants them. What is no text stays out.
+fn variables_with(move all: std.sys.EnvMap, name: str, value: str) -> Vec<str> {
+    let out: Vec<str> = ["${name}=${value}"]
+    for e in all.unset(name).entries_bytes() {
+        let key = e.key.to_str() catch { _ => continue }
+        let old = e.value.to_str() catch { _ => continue }
+        out.push("${key}=${old}")
+    }
+    out
+}
