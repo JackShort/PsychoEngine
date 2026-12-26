@@ -1,0 +1,335 @@
+/// The runner with small real processes, on each system with its own shell. No test needs longer than
+/// it has to: they all look again and again until the job has ended, for at most 20 seconds.
+namespace engine
+
+const JOB_RUNNER_DIR: str = "/tmp/pe-engine-test-job-runner"
+
+/// The same work for both shells.
+priv struct Script {
+    posix: str
+    windows: str
+}
+
+/// Writes `lines` and ends with `code`.
+priv fn says(lines: [str], code: u64) -> Script {
+    let posix = ""
+    let windows = ""
+    for i in 0u64..lines.len() {
+        posix = "${posix}echo '${lines[i]}'; "
+        windows = "${windows}echo ${lines[i]}& "
+    }
+    Script { posix: "${posix}exit ${code}", windows: "${windows}exit ${code}" }
+}
+
+/// Does nothing for half a minute.
+priv fn sleeps() -> Script {
+    Script { posix: "sleep 30", windows: "ping -n 31 127.0.0.1 >nul" }
+}
+
+/// Starts a process of its own that adds a line to `ticks.txt` about every second, then goes on with
+/// `then`.
+priv fn leaves_a_child(then: Script) -> Script {
+    Script {
+        posix: "(while :; do echo x >> ticks.txt; sleep 1; done) & ${then.posix}"
+        windows: "start /b cmd /q /d /c \"for /l %i in (1,1,60) do (echo x>>ticks.txt& ping -n 2 127.0.0.1 >nul)\"& ${then.windows}"
+    }
+}
+
+priv fn work_root(name: str) -> str needs { std.sys.Fs } {
+    let root = "${JOB_RUNNER_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all(root)
+    root
+}
+
+priv fn start_of(script: Script, folder: str, input: str, limit_s: Option<u64>) -> Result<JobStart, EngineFault> needs { std.sys.Env } {
+    let command = std.sys.shell_command(if std.os.target() is .Windows { script.windows } else { script.posix })
+    std.sys.in_dir(mut command, folder)
+    .Ok(JobStart { command: move command, input_json: input.clone(), limit_s })
+}
+
+/// One round as the service does it. Each job runs `script` in the folder of the project.
+priv fn one_round(mut r: JobRunner, mut q: JobQueue, script: Script, limit_s: Option<u64>)
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let done = r.look(mut q)
+    for i in 0u64..done.len() { r.settle(mut q, done[i].job_id, .Ok(done[i].result_json.clone())) }
+    while r.next_start(q) is .Some(id) { r.start(mut q, .None, id, start_of(script, r.root, "{}", limit_s)) }
+    std.sys.Clock.sleep(std.time.millis(5i64))
+}
+
+/// Rounds until all jobs have ended and nothing is left over.
+priv fn work_off(mut r: JobRunner, mut q: JobQueue, script: Script)
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < 20000000000u64 {
+        one_round(mut r, mut q, script, .None)
+        if !r.is_busy() && r.next_start(q) is .None { return }
+    }
+}
+
+priv fn build_job(mut q: JobQueue, actor: str) -> str {
+    match q.enqueue(actor, "s_1", "r_0", "build.create", "{}") { .Ok(j) => j.id.clone(), .Err(f) => f.code.clone() }
+}
+
+priv fn how_it_stands(q: JobQueue, id: str) -> str {
+    match q.jobs.get_view(id) { .Some(j) => j.to_json(), .None => "missing" }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => true }
+}
+
+priv fn length_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return 0u64 }
+    st.len
+}
+
+/// Whether the process that writes `ticks.txt` is gone. It writes about every second.
+priv fn has_stopped(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // One that was just ended may have written a last line.
+    std.sys.Clock.sleep(std.time.millis(200i64))
+    let before = length_of("${root}/ticks.txt")
+    std.sys.Clock.sleep(std.time.millis(2500i64))
+    length_of("${root}/ticks.txt") == before
+}
+
+test "a job gets its input, and its result is kept" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("result")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let id = build_job(mut q, "ada")
+        let folder = r.folder_of(id)
+        // What a start before had left
+        assert (try std.sys.Fs.make_dir_all("${folder}/old")).is_ok()
+        // The process writes what it finds in its folder.
+        let shows = Script { posix: "cat input.json", windows: "type input.json" }
+        let input = "{\"progress\":{\"done\":1}}\n{\"result\":{\"build\":\"b1\"}}\n"
+        r.start(mut q, .None, id, start_of(shows, folder, input, .None))
+        assert r.is_busy() && !is_there("${folder}/old")
+        work_off(mut r, mut q, shows)
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"succeeded\"") && told.contains("\"attempts\":1,\"build\":\"b1\",\"result\":{\"build\":\"b1\"}}")
+        assert !is_there(folder) && !is_there("${root}/${job_log_path(id)}")
+        r.stop_all(mut q)
+    }
+}
+
+test "the job runs until the service has taken the result over" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("settle")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let id = build_job(mut q, "ada")
+        r.start(mut q, .None, id, start_of(says(["{\"result\":{\"build\":\"b1\"}}"], 0u64), root, "{}", .None))
+        let began = std.perf.now_ns()
+        let done = Vec.new<JobDone>()
+        while done.is_empty() && std.perf.now_ns() - began < 20000000000u64 {
+            done = r.look(mut q)
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        assert done.len() == 1u64 && done[0u64].job_id == id && done[0u64].result_json == "{\"build\":\"b1\"}"
+        assert is_there("${done[0u64].folder}/input.json")
+        assert how_it_stands(q, id).contains("\"state\":\"running\"")
+        r.settle(mut q, id, .Err(EngineFault.new("seal_conflict", "It is another build")))
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"failed\"") && told.contains("\"code\":\"seal_conflict\"")
+        assert !is_there(r.folder_of(id))
+        r.stop_all(mut q)
+    }
+}
+
+test "an error of the process is the error of the job, without a second start" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("error")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let id = build_job(mut q, "ada")
+        work_off(mut r, mut q, says(["{\"error\":{\"code\":\"rights\",\"message\":\"Not allowed\"}}"], 1u64))
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"failed\"") && told.contains("\"attempts\":1")
+        assert told.contains("\"code\":\"rights\",\"message\":\"Not allowed\"")
+        assert !is_there(r.folder_of(id))
+        r.stop_all(mut q)
+    }
+}
+
+test "a process that crashes is started twice" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("crash")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let id = build_job(mut q, "ada")
+        // It even claims a result. That counts only from a process that ends well.
+        let crash = Script {
+            posix: "echo x >> starts.txt; echo '{\"result\":{}}'; echo 'index out of bounds' >&2; exit 3"
+            windows: "echo x>>starts.txt& echo {\"result\":{}}& echo index out of bounds 1>&2& exit 3"
+        }
+        work_off(mut r, mut q, crash)
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"failed\"") && told.contains("\"attempts\":2") && told.contains("\"code\":\"worker_crashed\"")
+        assert told.contains("exit code 3") && told.contains("index out of bounds")
+        let starts = std.sys.Fs.read_text("${root}/starts.txt") catch { _ => "" }
+        assert starts.split("x").len() == 3u64
+        assert is_there("${root}/${job_log_path(id)}") && !is_there(r.folder_of(id))
+        r.stop_all(mut q)
+    }
+}
+
+/// Starts a job, cancels it or waits for its end, and says whether everything that it started is gone.
+priv fn nobody_stays(name: str, script: Script, by_cancelling: bool) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let root = work_root(name)
+    let q = JobQueue.new("a")
+    let r = JobRunner.new(root)
+    let id = build_job(mut q, "ada")
+    let began = std.perf.now_ns()
+    // Until the process of the process is at work
+    while length_of("${root}/ticks.txt") == 0u64 && std.perf.now_ns() - began < 20000000000u64 {
+        one_round(mut r, mut q, script, .None)
+    }
+    let was_there = length_of("${root}/ticks.txt") > 0u64
+    if by_cancelling {
+        let _ = q.cancel_job("s_1", id)
+        let _ = r.look(mut q)
+    } else {
+        work_off(mut r, mut q, script)
+    }
+    let ended = r.running.is_empty()
+    let gone = has_stopped(root)
+    work_off(mut r, mut q, script)
+    let clean = !is_there(r.folder_of(id))
+    r.stop_all(mut q)
+    was_there && ended && gone && clean
+}
+
+test "a cancelled job leaves nobody behind, also not what its process has started" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        assert nobody_stays("cancel", leaves_a_child(sleeps()), true)
+    }
+}
+
+test "a job that has ended leaves nobody behind" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        // Its child keeps the output open, and the job ends all the same. It waits a moment, so that
+        // the child has begun.
+        let pause = Script { posix: "sleep 2; ", windows: "ping -n 3 127.0.0.1 >nul& " }
+        let result = says(["{\"result\":{}}"], 0u64)
+        let then = Script { posix: "${pause.posix}${result.posix}", windows: "${pause.windows}${result.windows}" }
+        assert nobody_stays("left", leaves_a_child(then), false)
+    }
+}
+
+test "ten megabytes of complaints leave the last 64 KiB" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("flood")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let id = build_job(mut q, "ada")
+        let flood = Script {
+            posix: "head -c 10485760 /dev/zero | tr '\\0' a >&2; echo '{\"error\":{\"code\":\"loud\",\"message\":\"Enough\"}}'"
+            windows: "powershell -NoProfile -Command \"[Console]::Error.Write('a' * 10485760)\"& echo {\"error\":{\"code\":\"loud\",\"message\":\"Enough\"}}"
+        }
+        work_off(mut r, mut q, flood)
+        // The process came to its last line, so nothing held it up.
+        assert how_it_stands(q, id).contains("\"code\":\"loud\"")
+        assert length_of("${root}/${job_log_path(id)}") == JOB_LOG_LIMIT
+        r.stop_all(mut q)
+    }
+}
+
+test "two jobs run at once, the third waits its turn" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("three")
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(root)
+        let first = build_job(mut q, "ada")
+        let second = build_job(mut q, "ada")
+        let third = build_job(mut q, "ben")
+        one_round(mut r, mut q, sleeps(), .None)
+        assert how_it_stands(q, first).contains("\"running\"") && how_it_stands(q, second).contains("\"running\"")
+        assert how_it_stands(q, third).contains("\"queued\"")
+        assert q.cancel_job("s_1", first) is .Ok(_)
+        one_round(mut r, mut q, sleeps(), .None)
+        assert how_it_stands(q, third).contains("\"running\"") && r.running.len() == 2u64
+        // All stop with the service, and those that ran have lost no attempt.
+        r.stop_all(mut q)
+        assert how_it_stands(q, second).contains("\"state\":\"queued\"") && how_it_stands(q, second).contains("\"attempts\":0")
+        assert how_it_stands(q, third).contains("\"state\":\"queued\"")
+        assert how_it_stands(q, first).contains("\"state\":\"cancelled\"")
+    }
+}
+
+test "a job with a limit is stopped after it" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(work_root("limit"))
+        let id = build_job(mut q, "ada")
+        q.now = 1000u64
+        one_round(mut r, mut q, sleeps(), .Some(60u64))
+        q.now = 1059u64
+        one_round(mut r, mut q, sleeps(), .Some(60u64))
+        assert how_it_stands(q, id).contains("\"state\":\"running\"")
+        q.now = 1060u64
+        one_round(mut r, mut q, sleeps(), .Some(60u64))
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"failed\"") && told.contains("\"attempts\":1") && told.contains("stopped after 60 seconds")
+        r.stop_all(mut q)
+    }
+}
+
+test "a process that talks nonsense is stopped at once" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(work_root("nonsense"))
+        let id = build_job(mut q, "ada")
+        // It would sleep for half a minute, longer than `work_off` looks.
+        let script = Script { posix: "echo hello; ${sleeps().posix}", windows: "echo hello& ${sleeps().windows}" }
+        work_off(mut r, mut q, script)
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"failed\"") && told.contains("\"code\":\"worker_output\"") && told.contains("hello")
+        r.stop_all(mut q)
+    }
+}
+
+test "a program that is not there is named" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(work_root("missing"))
+        let id = build_job(mut q, "ada")
+        let nowhere = JobStart { command: std.sys.command("/no/such/program"), input_json: "{}", limit_s: .None }
+        r.start(mut q, .None, id, .Ok(move nowhere))
+        let told = how_it_stands(q, id)
+        assert told.contains("\"code\":\"worker_start\"") && told.contains("/no/such/program")
+        assert !r.is_busy() && !is_there(r.folder_of(id))
+        // Neither can one that nobody knows how to start
+        let other = build_job(mut q, "ada")
+        r.start(mut q, .None, other, .Err(EngineFault.new("unknown_operation", "Nobody makes films here")))
+        assert how_it_stands(q, other).contains("\"code\":\"unknown_operation\"")
+        r.stop_all(mut q)
+    }
+}
+
+test "an attempt is on the disk before its process starts" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        job_test(saves_the_attempt_first())
+    }
+}
+
+fn saves_the_attempt_first() -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("runner-attempt")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (_, id) = new_job(mut svc)?
+    save_all(db, mut svc)?
+    let open: Option<SqliteProjectStore> = .Some(move db)
+    let r = JobRunner.new(root)
+    r.start(mut svc.jobs, open, id, start_of(sleeps(), root, "{}", .None))
+    r.stop_all(mut svc.jobs)
+    // The service dies here: what `stop_all` did is not saved, only what `start` did.
+    if open is .Some(d) { d.close() }
+    let (again, next) = started(root, "b", 200u64)?
+    assert how_it_stands(next.jobs, id).contains("\"state\":\"queued\"") && how_it_stands(next.jobs, id).contains("\"attempts\":1")
+    again.close()
+    .Ok(())
+}
