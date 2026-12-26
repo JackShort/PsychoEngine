@@ -86,6 +86,7 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
                 .Ok(started) => {
                     let run = move started
                     run.is_game = true
+                    run.simulation = scripts_identity(project, script_source)
                     .Ok(move run)
                 }
                 .Err(why) => .Err([Issue { path: "game", message: why }])
@@ -169,7 +170,7 @@ priv fn get_ready<S: PluginSet>(project: Project, like: S, seed: u32, drivers: p
     .Ok(GetReady { set: move set, play: move play, plan: move plan, texts: move texts })
 }
 
-priv fn driver_texts(project: Project, plan: ScriptPlan, drivers: pe_codec.SortedMap<str>) -> Vec<str> {
+fn driver_texts(project: Project, plan: ScriptPlan, drivers: pe_codec.SortedMap<str>) -> Vec<str> {
     let texts: Vec<str> = []
     for a in plan.actors {
         let text = match project.find_entity(a.id) { .Some(i) => driver_text(project.scene.entities[i], drivers), .None => "" }
@@ -187,7 +188,7 @@ priv fn driver_text(e: Entity, drivers: pe_codec.SortedMap<str>) -> str {
     "{\"hidden\":${d.hidden}${receive}${data}}"
 }
 
-priv fn script_plan(
+fn script_plan(
     project: Project, terrain: Terrain, methods: Vec<PluginMethods>, drivers: pe_codec.SortedMap<str>, mut issues: Vec<Issue>,
 ) -> Option<ScriptPlan> {
     let text = match project.game.play { .Some(p) => match p.sdk_json { .Some(t) => t.clone(), .None => "" }, .None => "" }
@@ -258,13 +259,18 @@ priv fn script_plan(
     }
 }
 
-/// Starts the scripts, and puts the actors that wait in a pool out of the world.
-priv fn script_game<G: pe.Program, S: PluginSet>(
-    project: Project, move program: G, set: S, move plan: ScriptPlan, texts: Vec<str>, seed: u32,
-    move drivers: pe_codec.SortedMap<str>, move play: Arcade,
-) -> Result<(ScriptGame<G>, Arcade), str> {
-    let world = move play
-    let seen = ScriptSeen.of(plan)
+/// What the world keeps for each actor of the scripts
+struct ScriptCast {
+    actors: Vec<u32>
+    numbers: Vec<u32>
+    data: Vec<str>
+    births: Vec<Option<ScriptBirth>>
+    receives: Vec<u32>
+    watched: Vec<u32>
+}
+
+/// `world` is one that was just made of the project. `texts` has the `Driver` of every actor.
+fn script_cast(plan: ScriptPlan, texts: Vec<str>, world: Arcade) -> Result<ScriptCast, str> {
     let actors: Vec<u32> = []
     let numbers = Vec.filled<u32>(world.sdk.actors.len(), pe.NONE)
     let data: Vec<str> = []
@@ -295,10 +301,23 @@ priv fn script_game<G: pe.Program, S: PluginSet>(
         let moves = has_body && world.physics.entries[entry].body.kind is .Dynamic
         let mass: Option<MassProperties> = if moves { .Some(MassProperties.of(world.physics.entries[entry].body)) } else { .None }
         births.push(.Some(ScriptBirth { pose: move pose, mass }))
-        world.put_away(who.index.to_u64(), id)?
     }
     let watched: Vec<u32> = []
     for b in plan.bindings { for other in b.watch { if !watched.contains(other) { watched.push(other) } } }
+    .Ok(ScriptCast { actors: move actors, numbers: move numbers, data: move data, births: move births, receives: move receives, watched: move watched })
+}
+
+/// Starts the scripts, and puts the actors that wait in a pool out of the world.
+priv fn script_game<G: pe.Program, S: PluginSet>(
+    project: Project, move program: G, set: S, move plan: ScriptPlan, texts: Vec<str>, seed: u32,
+    move drivers: pe_codec.SortedMap<str>, move play: Arcade,
+) -> Result<(ScriptGame<G>, Arcade), str> {
+    let world = move play
+    let seen = ScriptSeen.of(plan)
+    let ScriptCast { actors, numbers, data, births, receives, watched } = script_cast(plan, texts, world)?
+    for n in 0u64..actors.len() {
+        if births[n] is .Some(_) { world.put_away(actors[n].to_u64(), plan.actors[n].id.clone())? }
+    }
     let methods: Vec<ScriptMethod> = []
     for p in PluginSet.methods(set) { for m in p.methods { methods.push(ScriptMethod { plugin: p.plugin.clone(), name: m.name.clone(), command: m.command }) } }
     // Without a state of the project the world script starts with its own.
@@ -332,7 +351,7 @@ priv fn Arcade.put_away(mut a: Arcade, actor: u64, id: str) -> Result<(), str> {
 }
 
 /// The weather with the names of `main`
-priv fn weather_json(w: Weather) -> str {
+fn weather_json(w: Weather) -> str {
     let jb = JsonBuf.with_capacity(256u64)
     let numbers: [(str, f32); 6] = [("fog", w.fog), ("rain", w.rain), ("snow", w.snow), ("clouds", w.clouds), ("wind", w.wind), ("lightning", w.lightning)]
     jb.push_byte(123u8)
@@ -373,23 +392,31 @@ priv fn ScriptGame.play<G: pe.Program, S: PluginSet + PluginServices + std.Stora
     g.keep()?
     g.look(mut a, seat)
     g.seen.tick = at.tick
-    let world: TickWorld<S> = TickWorld {
+    let world = g.lend(mut linked, mut a, at)
+    let (back, result) = g.run.step<G, TickWorld<S>>(move world, mut g.seen)
+    // Everything goes home first, whatever came of it.
+    g.take_home(move back, mut linked, mut a)
+    match move result {
+        .Ok(changes) => g.carry_out(mut a, changes, at.tick, mut events)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Hands what the scripts may ask to whoever answers them
+fn ScriptGame.lend<G, S: std.Storable>(mut g: ScriptGame<G>, mut linked: Vec<S>, mut a: Arcade, at: PluginTick) -> TickWorld<S> {
+    TickWorld {
         physics: std.mem.replace(mut a.physics, Physics.default()), terrain: std.mem.replace(mut a.terrain, Terrain.default())
         poses: std.mem.replace(mut a.poses, Poses.new()), set: std.mem.replace(mut linked, Vec.new<S>()), at
         data: std.mem.replace(mut g.data, Vec.new<str>()), index: .None
     }
-    let (back, result) = g.run.step<G, TickWorld<S>>(move world, mut g.seen)
-    // Everything goes home first, whatever came of it.
-    let TickWorld { physics, terrain, poses, set, data, .. } = move back
+}
+fn ScriptGame.take_home<G, S>(mut g: ScriptGame<G>, move world: TickWorld<S>, mut linked: Vec<S>, mut a: Arcade) {
+    let TickWorld { physics, terrain, poses, set, data, .. } = move world
     a.physics = move physics
     a.terrain = move terrain
     a.poses = move poses
     linked = move set
     g.data = move data
-    match move result {
-        .Ok(changes) => g.carry_out(mut a, changes, at.tick, mut events)
-        .Err(why) => .Err(why)
-    }
 }
 
 /// Keeps the states for the case that the next tick fails. That is a copy of them in every tick, which
@@ -401,7 +428,7 @@ priv fn ScriptGame.keep<G: pe.Program>(mut g: ScriptGame<G>) -> Result<(), str> 
 }
 
 /// Makes sure that the scripts are where a tick left them. If the one after it failed, they go back.
-priv fn ScriptGame.stand_at<G: pe.Program>(mut g: ScriptGame<G>, tick: u32) -> Result<(), str> {
+fn ScriptGame.stand_at<G: pe.Program>(mut g: ScriptGame<G>, tick: u32) -> Result<(), str> {
     if g.seen.tick == tick { return .Ok(()) }
     if g.seen.tick != tick + 1u32 { return .Err("the scripts are at tick ${g.seen.tick} and not at tick ${tick}") }
     let .Some(kept) = g.kept else { return .Err("the scripts kept nothing of tick ${tick}") }
@@ -436,7 +463,7 @@ priv fn ScriptGame.check_receiving<G>(g: ScriptGame<G>) -> Result<(), str> {
 }
 
 /// Writes down for the scripts what the last tick left, and what the player does in this one.
-priv fn ScriptGame.look<G>(mut g: ScriptGame<G>, mut a: Arcade, seat: u8) {
+fn ScriptGame.look<G>(mut g: ScriptGame<G>, mut a: Arcade, seat: u8) {
     g.seen.seat = seat.to_u32()
     let all = g.fresh || a.poses.reordered()
     g.fresh = false
