@@ -1,0 +1,115 @@
+namespace pe_modeler
+
+priv fn is_near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "live editor hand tools, multi-select, snapping, undo/redo, catalog & concurrent builds" {
+    // 1. Scene setup with parent/child hierarchy + multi-select topmost (`4e701882d`, `6cff9681d`)
+    let sc = HandScene.new(HandGround.flat(0.0))
+    sc.add(HandEntity.box_entity("crate_a", "Crate A", .None, DVec3.new(0.0, 0.5, 0.0), DVec3.new(0.5, 0.5, 0.5)))
+    sc.add(HandEntity.box_entity("lid_a", "Lid A", .Some("crate_a"), DVec3.new(0.0, 0.6, 0.0), DVec3.new(0.4, 0.1, 0.4)))
+    sc.add(HandEntity.box_entity("crate_b", "Crate B", .None, DVec3.new(4.0, 0.5, 0.0), DVec3.new(0.5, 0.5, 0.5)))
+    let sel_with_child: [str; 3] = ["crate_a", "lid_a", "crate_b"]
+    let tops = sc.topmost(sel_with_child)
+    assert tops.len() == 2u64 && tops[0u64] == "crate_a" && tops[1u64] == "crate_b"
+
+    // 2. Multi-select move, rotate around shared pivot, local vs world scale (`4e701882d`, `6cff9681d`)
+    let sess = HandEditSession.new(move sc)
+    let two_sel: [str; 2] = ["crate_a", "crate_b"]
+    sess.select(two_sel)
+    assert sess.commit_transform(HandEditOp {
+        kind: .Move, by_vec: DVec3.new(1.0, 0.0, 0.0), by_quat: pe_math.DQuat.identity(),
+        pivot: DVec3.ZERO, follow_ground: false,
+    }, "Move pair")
+    let .Some(pa) = sess.scene.world("crate_a") else { assert false; return }
+    let .Some(pb) = sess.scene.world("crate_b") else { assert false; return }
+    assert is_near(pa.pos.x, 1.0, 1.0e-6) && is_near(pb.pos.x, 5.0, 1.0e-6)
+
+    let .Some(mid) = sess.scene.middle(two_sel) else { assert false; return }
+    let q90 = hand_from_euler_deg([0.0, 90.0, 0.0])
+    assert sess.commit_transform(HandEditOp {
+        kind: .Turn, by_vec: DVec3.ZERO, by_quat: q90, pivot: mid, follow_ground: false,
+    }, "Rotate pair 90")
+    let .Some(pa_rot) = sess.scene.world("crate_a") else { assert false; return }
+    assert is_near(pa_rot.pos.x, 3.0, 1.0e-5) && is_near(pa_rot.pos.z, 2.0, 1.0e-5)
+
+    assert sess.commit_transform(HandEditOp {
+        kind: .Scale, by_vec: DVec3.new(2.0, 2.0, 2.0), by_quat: pe_math.DQuat.identity(),
+        pivot: mid, follow_ground: false,
+    }, "Scale pair 2x")
+    let .Some(ea_s) = sess.scene.entities.get_view("crate_a") else { assert false; return }
+    assert is_near(ea_s.scale.x, 2.0, 1.0e-6)
+
+    // 3. Copy/duplicate (unique IDs + remapped child parent), recursive delete & atomic undo/redo (`72b1efa90`)
+    let one_sel: [str; 1] = ["crate_a"]
+    sess.select(one_sel)
+    let copies = sess.duplicate_selection(DVec3.new(0.0, 0.0, 2.0))
+    assert copies.len() == 1u64 && copies[0u64] != "crate_a"
+    let copy_tree = sess.scene.tree(copies[0u64])
+    assert copy_tree.len() == 2u64
+    let deleted = sess.delete_selection()
+    assert deleted == 2u64
+    assert sess.undo() is .Some(_)
+    assert sess.scene.entities.get_view(copies[0u64]) is .Some(_)
+    assert sess.redo() is .Some(_)
+    assert sess.scene.entities.get_view(copies[0u64]) is .None
+
+    // 4. Grid, edge, collision-stop & ground-settle snapping (`e96e573b5`)
+    assert is_near(hand_snap_grid(1.37, 0.5), 1.5, 1.0e-9)
+    let boxes: [SnapBox; 1] = [SnapBox {
+        id: "wall", aabb: HandAabb { lo: DVec3.new(2.0, 0.0, -1.0), hi: DVec3.new(3.0, 2.0, 1.0) }
+    }]
+    let moving = HandAabb { lo: DVec3.new(0.95, 0.0, -0.5), hi: DVec3.new(1.95, 1.0, 0.5) }
+    let snap_axes: [u32; 1] = [0u32]
+    let edge_res = hand_snap_edges(moving, boxes, snap_axes, 0.15, 2.0)
+    assert is_near(edge_res.offset.x, 0.05, 1.0e-6) && edge_res.guides.len() >= 1u64
+    let .Some((stop_dx, hit_id)) = hand_snap_until(HandAabb { lo: DVec3.new(0.0, 0.0, -0.5), hi: DVec3.new(1.0, 1.0, 0.5) }, boxes, 0u32, 1.0) else { assert false; return }
+    assert is_near(stop_dx, 1.0, 1.0e-6) && hit_id == "wall"
+    let .Some((drop_dy, _)) = hand_settle_on_ground(HandAabb { lo: DVec3.new(0.0, 2.5, 0.0), hi: DVec3.new(1.0, 3.5, 1.0) }, boxes, .Some(0.0)) else { assert false; return }
+    assert is_near(drop_dy, -2.5, 1.0e-6)
+
+    // 5. Catalog model/prefab placement with slope alignment & 15 deg turns (`1681a03e0`)
+    let cat = CatalogEntry {
+        id: "bench_01", kind: .Model,
+        bounds: HandAabb { lo: DVec3.new(-0.8, -0.4, -0.3), hi: DVec3.new(0.8, 0.4, 0.3) },
+        default_rotation: pe_math.DQuat.identity(), default_scale: DVec3.ONE,
+    }
+    let placed_id = sess.place_catalog_item(cat, DVec3.new(10.0, 0.0, 10.0), DVec3.new(0.0, 1.0, 0.0), 15.0, true)
+    assert sess.scene.entities.get_view(placed_id) is .Some(_)
+
+    // 6. Concurrent build coalescing (`cb6cbb8eb`), hand+agent reconciliation (`103d6708b`), & param reload (`16cabe6cf`)
+    let bq = ConcurrentBuildQueue.new(1u64)
+    assert bq.enqueue(2u64) == .Some(2u64)
+    assert bq.enqueue(3u64) is .None
+    assert bq.enqueue(4u64) is .None
+    assert bq.finish_build(2u64) == .Some(4u64)
+    assert bq.finish_build(4u64) is .None
+
+    let targets: [str; 1] = ["crate_a"]
+    let hand_fields: [str; 1] = ["translation"]
+    let agent_clean: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .ChangedOtherComponent, field: "material", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_clean) is .CleanMerge { .. }
+
+    let agent_clash: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .ChangedTransformField, field: "translation", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_clash) is .OvertakenMerge { .. }
+
+    let agent_del: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .RemovedEntity, field: "", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_del) is .Refused { .. }
+
+    let pr_state = LiveParamReloadState.new()
+    let p1: [(str, f64); 2] = [("gravity", 9.81), ("speed", 4.0)]
+    assert pr_state.sync(1u64, p1, false)
+    assert !pr_state.sync(1u64, p1, false)
+    let p2: [(str, f64); 2] = [("gravity", 9.81), ("speed", 6.5)]
+    assert pr_state.sync(2u64, p2, false)
+    assert pr_state.loaded_revision == 2u64 && pr_state.reload_count == 2u32
+}
+
+// ============================================================================
+// 8. Origin/Main Parity Suite (Commits 2cede5a51..231d4d729)
+// ============================================================================
