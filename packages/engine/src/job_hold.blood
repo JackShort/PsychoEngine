@@ -1,0 +1,64 @@
+/// Only one service at a time works on the jobs of a project. Any other one that has the project open
+/// looks at them in the database, and takes over when the first has gone.
+///
+/// It is the lock on `.engine/jobs.lock` that says who works. The system gives it back when a process
+/// ends, however that happens. So there is no sign of life to write, no clock to trust, and after a
+/// crash the next service can begin at once.
+namespace engine
+
+pub struct JobHold {
+    /// The open file, or -1.
+    raw: i32
+    /// Whether the jobs are the work of this service. Also true for a queue without a project.
+    pub ours: bool
+    /// What `PRAGMA data_version` gave last. It changes when somebody else has written.
+    version: str
+}
+
+/// For a queue that nobody else can know.
+pub fn JobHold.alone() -> JobHold { JobHold { raw: -1i32, ours: true, version: "" } }
+
+/// Tries to become the service that works on the jobs of the project at `root`, without waiting.
+pub fn JobHold.take(root: str) -> JobHold needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("${root}/.engine/jobs.lock", std.sys.OpenHow.ReadWriteCreateNoFollow) catch { _ => return JobHold.alone() }
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => JobHold { raw: std.os.into_raw(move fd), ours: true, version: "" }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            // Where files cannot be locked at all, a single service must still be able to work.
+            JobHold { raw: -1i32, ours: !(e.kind is .WouldBlock), version: "" }
+        }
+    }
+}
+
+/// Lets another service work on the jobs. What this one knows about them must be saved before.
+pub fn JobHold.give_back(mut h: JobHold) needs { std.sys.Fs } {
+    if h.raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(h.raw)) }
+    h.raw = -1i32
+    h.ours = false
+}
+
+fn job_elsewhere() -> EngineFault {
+    EngineFault.new("project_in_use", "Another service works on the jobs of this project. Send this to that one, or end it: then this one takes over within a second or two")
+}
+
+/// For a service that does not work on the jobs: takes them over if nobody does any more, or reads
+/// what has changed about them. Says whether they are now its own.
+pub fn SqliteProjectStore.watch_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<bool, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if q.hold.ours { return .Ok(true) }
+    let version = run_sql(db.handle, "PRAGMA data_version;")?
+    let hold = JobHold.take(db.root)
+    if !hold.ours && version == q.hold.version { return .Ok(false) }
+    hold.version = version
+    q.hold = move hold
+    q.forget_jobs()
+    match db.load_jobs(mut q) {
+        .Ok(_) => .Ok(q.hold.ours)
+        .Err(f) => {
+            // Nothing is known now, so nothing may be begun. The next look tries again.
+            q.hold.give_back()
+            q.hold.version = ""
+            .Err(f)
+        }
+    }
+}
