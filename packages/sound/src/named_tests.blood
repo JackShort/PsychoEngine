@@ -1,0 +1,144 @@
+/// Sounds that a game starts, stops and moves by name. The rows, counts and samples come from `main`'s own
+/// mixer, which got the same named sounds at the same ticks.
+namespace sound
+
+/// A named sound that began at tick `began` in frame `from` of its recording, as the world counts it at `tick`
+priv fn named_row(name: str, cue: str, count: [u32; 2], tick: u32, began: u32, from: f64, speed: f64, looping: bool, gain: f64) -> NamedSound {
+    let speech = cue == "talk"
+    let hz = if speech { 24000u32 } else { 48000u32 }
+    let frames = if speech { 36000.0f64 } else { 9600.0f64 }
+    let at = from + (tick - began).to_f64() / 60.0f64 * speed * hz.to_f64()
+    let playing = true
+    if looping {
+        at = std.f64.rem_euclid(at, frames)
+    } else if at >= frames {
+        at = frames
+        playing = false
+    }
+    let whole = std.f64.floor(at)
+    NamedSound {
+        name: name.clone(), cue: cue.clone()
+        state: NamedState {
+            playing, generation: count[0u64], revision: count[1u64], tick, sample: whole.to_u64(), fraction: at - whole
+            source_rate: hz, frames: frames.to_u64(), speed, looping, gain, at: .None, bus: .None
+        }
+    }
+}
+
+priv fn named_at(t: u32) -> Vec<NamedSound> {
+    let rows = Vec.new<NamedSound>()
+    if t >= 8u32 { rows.push(named_row("a-low", "step", [3u32, 1u32], t, 8u32, 100.0f64, 1.0f64, true, 1.0f64)) }
+    if t >= 3u32 {
+        // It goes on elsewhere and faster at tick 30, and rests from tick 47 on.
+        let v = if t < 30u32 {
+            named_row("ann", "talk", [1u32, 1u32], t, 3u32, 6000.0f64, 1.0f64, false, 1.0f64)
+        } else {
+            named_row("ann", "talk", [1u32, 2u32], t, 30u32, 30000.5f64, 1.25f64, false, 1.0f64)
+        }
+        if t >= 47u32 { v.state.playing = false }
+        rows.push(move v)
+    }
+    if t >= 40u32 && t < 43u32 { rows.push(named_row("gone", "gone", [5u32, 1u32], t, 40u32, 0.0f64, 1.0f64, true, 1.0f64)) }
+    if t >= 5u32 {
+        // Slower at tick 20. At tick 45 it is elsewhere although nobody said so.
+        let from = if t >= 45u32 { 3000.0f64 } else { 0.0f64 }
+        let v = if t < 20u32 {
+            named_row("hum", "hum", [2u32, 1u32], t, 5u32, 0.0f64, 1.5f64, true, 1.25f64)
+        } else {
+            named_row("hum", "hum", [2u32, 2u32], t, 20u32, from, 0.5f64, true, 1.25f64)
+        }
+        v.state.at = .Some([4.0f64, 1.0f64, -6.0f64])
+        rows.push(move v)
+    }
+    if t >= 12u32 {
+        let v = named_row("mid", "hum", [4u32, 1u32], t, 12u32, 0.0f64, 2.0f64, true, 0.5f64)
+        v.state.bus = .Some(.Ui)
+        if t >= 25u32 { v.state.playing = false }
+        rows.push(move v)
+    }
+    rows
+}
+
+/// Who has which voice, in the order of the names, and who waits
+priv fn SoundStage.named(s: SoundStage) -> str {
+    let out = ""
+    let names: [str; 5] = ["a-low", "ann", "gone", "hum", "mid"]
+    for name in names {
+        for i in 0u64..s.c.followers.len() { if s.c.followers[i].name == name { out = "${out}${name} ${s.c.followers[i].voice} " } }
+        for i in 0u64..s.c.waiting.len() { if s.c.waiting[i].name == name { out = "${out}${name} waits " } }
+    }
+    out
+}
+
+test "a game starts, moves and stops sounds by name" {
+    let s = stage("{\"cues\":{\"talk\":{\"file\":\"line\",\"gain\":0.8,\"bus\":\"dialogue\"},\"hum\":{\"file\":\"loop\",\"gain\":0.5,\"range\":8},\"step\":{\"file\":\"loop\",\"priority\":0.2,\"gain\":0.3},\"gone\":{\"file\":\"none\"}},\"music\":{\"preset\":\"groove\",\"bpm\":120,\"gain\":0.7},\"voiceLimits\":{\"tracked\":3,\"active\":12}}")
+    let speech = Vec.with_capacity<f32>(36000u64)
+    for i in 0u64..36000u64 { speech.push(((i * 37u64) % 200u64).to_f32() / 400.0f32 - 0.25f32) }
+    s.m.clips.push(Clip { channels: 1u64, rate: 24000.0f64, frames: 36000u64, data: move speech })
+    let noise = Vec.with_capacity<f32>(19200u64)
+    for i in 0u64..19200u64 { noise.push(((i * 7u64) % 1000u64).to_f32() / 2000.0f32 - 0.25f32) }
+    s.m.clips.push(Clip { channels: 2u64, rate: 48000.0f64, frames: 9600u64, data: move noise })
+    s.c.file_ready(0u64, Recording { clip: 0u64, rate: 24000.0f64, frames: 36000u64 })
+    s.c.file_ready(1u64, Recording { clip: 1u64, rate: 48000.0f64, frames: 9600u64 })
+    let none = Vec.new<SoundNews>()
+    let who = ""
+    s.scene(.Playing, 0u32, 300u64)
+    for t in 1u32..71u32 {
+        if t == 50u32 {
+            s.scene(.Paused, 49u32, 1000u64)
+            assert s.c.followers.is_empty()
+            s.scene(.Playing, 49u32, 0u64)
+        }
+        s.look()
+        s.c.set_named(named_at(t))
+        s.c.state(t, seen_from(t.to_f64() * 0.1f64), none.view_of(), t == 60u32)
+        s.hear(800u64)
+        if t == 4u32 || t == 11u32 || t == 13u32 || t == 26u32 || t == 33u32 || t == 41u32 || t == 44u32 || t == 45u32 || t == 60u32 {
+            who = "${who}${t}: ${s.named()}\n"
+        }
+    }
+    let early = "4: ann 2 \n11: a-low 5 ann 2 hum 3 \n13: a-low waits ann 2 hum 3 mid 6 \n26: a-low 9 ann 2 hum 7 \n33: a-low 9 ann 10 hum 7 \n"
+    std.test.assert_eq("who plays", who, "${early}41: a-low waits ann 10 hum 7 \n44: a-low 12 hum 7 \n45: a-low 12 hum 13 \n60: a-low 15 hum 14 \n")
+    let first = "talk bus 3 at 1920 tick 3 gain 800 pitch 1000 priority 30 file\nhum bus 2 at 3584 tick 5 gain 625 pitch 1500 priority 10 file\nstep bus 2 at 6016 tick 8 gain 300 pitch 1000 priority 2 file\nhum bus 4 at 9216 tick 12 gain 250 pitch 2000 priority 20 file\n"
+    let then = "hum bus 2 at 15616 tick 20 gain 625 pitch 500 priority 10 file\nstep bus 2 at 19584 tick 25 gain 300 pitch 1000 priority 2 file\ntalk bus 3 at 23552 tick 30 gain 800 pitch 1250 priority 30 file\nstep bus 2 at 33152 tick 42 gain 300 pitch 1000 priority 2 file\n"
+    let last = "hum bus 2 at 35584 tick 45 gain 625 pitch 500 priority 10 file\nhum bus 2 at 40576 tick 50 gain 625 pitch 500 priority 10 file\nstep bus 2 at 40576 tick 50 gain 300 pitch 1000 priority 2 file\n"
+    std.test.assert_eq("sounds", s.rows(), "${first}${then}${last}")
+    std.test.assert_eq("counts", s.counted(), "11 0 0 0 0 0")
+    std.test.assert_eq("voices", s.left(), "+14+15+16+17")
+    assert s.c.counts.parked == 2u64 && s.c.counts.returned == 2u64 && s.c.counts.realigned == 1u64
+    let at: [u64; 16] = [
+        6001u64, 9001u64, 14001u64, 18003u64, 24001u64, 34001u64, 42003u64, 50003u64, 60001u64, 68003u64, 73001u64, 76001u64
+        82001u64, 92003u64, 104001u64, 112003u64
+    ]
+    let heard: [f32; 16] = [
+        0.119754955f32, 0.088993676f32, 0.16499761f32, 0.014501095f32, -0.03314428f32, 0.19880097f32, 0.01529833f32, 0.06704018f32
+        0.16230957f32, 0.009981078f32, 0.07411241f32, -0.0567581f32, 0.008059687f32, -0.03757469f32, -0.16537125f32, 0.08363118f32
+    ]
+    compare("named", s.out.view_of(), at, heard, 1e-3f32)
+    energy("named", s.out.view_of(), 0u64, 2u64, 651.6034861651254f64)
+    energy("named", s.out.view_of(), 1u64, 2u64, 663.5496917383911f64)
+
+    // At the end of a run they stop at once, and only the music rings out.
+    s.scene(.Over, 70u32, 4800u64)
+    std.test.assert_eq("voices at the end", s.left(), "-16-17")
+    let end: [u64; 2] = [116002u64, 120002u64]
+    let fading: [f32; 2] = [-0.033240214f32, 0.0021914877f32]
+    compare("end", s.out.view_of(), end, fading, 1e-3f32)
+}
+
+test "a named sound that the game no longer names ends" {
+    let s = stage("{\"cues\":{\"hum\":{\"file\":\"loop\",\"duck\":true}}}")
+    s.m.clips.push(Clip { channels: 1u64, rate: 48000.0f64, frames: 9600u64, data: Vec.filled<f32>(9600u64, 0.25f32) })
+    s.c.file_ready(0u64, Recording { clip: 0u64, rate: 48000.0f64, frames: 9600u64 })
+    s.scene(.Playing, 1u32, 0u64)
+    let none = Vec.new<SoundNews>()
+    let rows = Vec.new<NamedSound>()
+    rows.push(named_row("hum", "hum", [1u32, 1u32], 2u32, 2u32, 0.0f64, 1.0f64, true, 1.0f64))
+    s.c.set_named(move rows)
+    s.step(2u32, SoundScene.new(), none.view_of())
+    assert s.c.followers.len() == 1u64 && s.m.voice_count() == 1u64 && s.m.peak > 0.1f32
+    s.step(3u32, SoundScene.new(), none.view_of())
+    assert s.c.followers.is_empty() && s.c.voices.is_empty() && s.m.voice_count() == 0u64
+    s.step(4u32, SoundScene.new(), none.view_of())
+    assert s.m.peak < 1e-6f32
+}
