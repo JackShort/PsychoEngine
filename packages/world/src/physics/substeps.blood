@@ -1,0 +1,350 @@
+/// The second way to compute a tick, as `step_substep` in `crates/world/src/physics/constraints.rs`.
+/// It looks for pairs and touching points before every substep. The first way (`solve_tick` in
+/// `solver.blood`) does so once, along the way of the whole tick, and works out the ways of decks and
+/// lifts beforehand. It cannot do that for a deck that forces push, so a tick goes this way when
+/// somebody rides on one.
+namespace world
+
+/// A group of bodies during a substep.
+priv struct SubstepIsland {
+    range: IslandRange
+    sc: SmallIslandScratch
+    assemblies: Vec<JointAssembly>
+    out: SmallBatchOut
+}
+
+/// Threads share the groups if all of them have this many points and rows of joints.
+priv const SHARED_WEIGHT: u64 = 128u64
+
+/// Where all bodies are now, by their index. Empty if nobody rides.
+@deterministic
+priv fn ridden_states(bodies: [Rigid]) -> Vec<FrameState> {
+    let out = Vec.new<FrameState>()
+    let ridden = false
+    for i in 0u64..bodies.len() {
+        if bodies[i].frame is .Some(_) { ridden = true; break }
+    }
+    if !ridden { return out }
+    for i in 0u64..bodies.len() {
+        out.push(FrameState { p: bodies[i].p, q: bodies[i].q, v: bodies[i].v, w: bodies[i].w })
+    }
+    out
+}
+
+/// Gravity, forces and still water for the length of a substep.
+@deterministic
+priv fn kick_substep(entries: [BodyEntry], rules: TickRules, terrain: Terrain, mut bodies: [Rigid]) -> Result<(), str> {
+    let frames = ridden_states(bodies)
+    for i in 0u64..bodies.len() {
+        if bodies[i].frame is .Some(fi) {
+            bodies[i].kick_in_frame(entries, frames[fi], rules.gravity, rules.h)?
+        } else {
+            bodies[i].kick_free_in(entries, rules.gravity, terrain, rules.water_y, rules.h)?
+        }
+    }
+    .Ok(())
+}
+
+/// Moves all bodies by a substep: first what others ride on, then the riders with it.
+@deterministic
+priv fn drift_substep(entries: [BodyEntry], rules: TickRules, mut bodies: [Rigid]) -> Result<(), str> {
+    let from = ridden_states(bodies)
+    for i in 0u64..bodies.len() {
+        if bodies[i].frame is .None || !bodies[i].is_dynamic() { bodies[i].drift_free(entries, rules.h)? }
+    }
+    if from.is_empty() { return .Ok(()) }
+    let to = ridden_states(bodies)
+    for i in 0u64..bodies.len() {
+        let .Some(fi) = bodies[i].frame else { continue }
+        bodies[i].drift_in_frame(entries, FrameStep { from: from[fi], to: to[fi] }, rules.h)?
+    }
+    .Ok(())
+}
+
+/// The part of a substep before the bodies of a group move.
+@deterministic
+priv fn begin_island(
+    mut g: SubstepIsland,
+    bodies: [Rigid],
+    joints: [Joint],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    all: Islands,
+    impulses_push: [pe_math.DVec3],
+    impulses_twist: [pe_math.DVec3],
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    rules: TickRules,
+    first: bool,
+) {
+    prepare_small_island(
+        mut g.sc, g.range, bodies, links, patches, touches, cached_manifolds,
+        all.slot.view_of(), all.island_bodies.view_of(), all.island_touches.view_of(), all.island_links.view_of(),
+        impulses_push, impulses_twist, hertz, damping_ratio, contact_speed, rules.h,
+    )
+    g.assemblies = divide_small_joints(g.sc)
+    start_small_solve(mut g.sc, mut g.assemblies, joints, links, rules.h, rules.tick_dt, first)
+    solve_small_bias(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.bias_iters, rules.joint_passes)
+}
+
+/// The part of a substep after all bodies have moved. What it finds out is in `g.out`.
+@deterministic
+priv fn end_island(
+    mut g: SubstepIsland,
+    entries: [BodyEntry],
+    bodies: [Rigid],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    island_touches: [u32],
+    rules: TickRules,
+) {
+    for i in 0u64..g.sc.moving.len() {
+        let b = g.sc.moving[i].global.to_u64()
+        g.sc.moving[i].dp = bodies[b].p.sub(g.sc.moving[i].p0)
+        g.sc.moving[i].q = bodies[b].q
+        g.sc.moving[i].up = bodies[b].up
+        // A sleeper that the group lies on stays as unmovable as before
+        if g.sc.moving[i].dynamic || !bodies[b].is_dynamic() {
+            g.sc.moving[i].v = bodies[b].v
+            g.sc.moving[i].w = bodies[b].w
+            g.sc.moving[i].inv_inertia = bodies[b].inverse
+            if !bodies[b].sleeping { g.sc.moving[i].woken = true }
+        }
+    }
+    for c in 0u64..g.sc.contacts.len() {
+        let p = g.sc.contacts[c].pair
+        g.sc.contacts[c].refresh_jacobians_at(g.sc.moving.view_of(), p.a.to_u64(), p.b.to_u64())
+    }
+    relax_small_island(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.joint_passes)
+    keep_small_joints(mut g.sc, g.assemblies)
+    export_small_contacts(g.sc, g.range, entries, bodies, touches, cached_manifolds, island_touches, mut g.out)
+}
+
+/// The speeds that the solve gave to the bodies of a group.
+@deterministic
+priv fn take_speeds(g: SubstepIsland, mut bodies: [Rigid]) {
+    for i in 0u64..(g.range.b_hi - g.range.b_lo) {
+        let sb = g.sc.moving[i]
+        let b = sb.global.to_u64()
+        bodies[b].v = sb.v
+        bodies[b].w = sb.w
+        if sb.woken { bodies[b].wake() }
+    }
+}
+
+/// Adds what a substep saw to what the tick has seen. Both are in the order of the pairs.
+@deterministic
+priv fn add_seen(seen: [ObsRec], more: [ObsRec]) -> Vec<ObsRec> {
+    let out = Vec.with_capacity<ObsRec>(seen.len() + more.len())
+    let k = 0u64
+    for i in 0u64..seen.len() {
+        let o = seen[i]
+        while k < more.len() && (more[k].pair.a < o.pair.a || (more[k].pair.a == o.pair.a && more[k].pair.b < o.pair.b)) {
+            out.push(more[k])
+            k += 1u64
+        }
+        if k < more.len() && more[k].pair.a == o.pair.a && more[k].pair.b == o.pair.b {
+            o.deepen(more[k])
+            k += 1u64
+        }
+        out.push(o)
+    }
+    while k < more.len() {
+        out.push(more[k])
+        k += 1u64
+    }
+    out
+}
+
+/// Moves the bodies through a tick, substep by substep. False if the tick has to start over with more
+/// bodies. Until then only copies have changed, so it may stop in any substep.
+fn solve_substeps(
+    mut w: Physics,
+    rules: TickRules,
+    terrain: Terrain,
+    is_partial: bool,
+    links: [LinkItem],
+    excluded: [BodyPair],
+    mut bodies: Vec<Rigid>,
+    mut impulses_push: Vec<pe_math.DVec3>,
+    mut impulses_twist: Vec<pe_math.DVec3>,
+    mut peak_push: Vec<f64>,
+    mut peak_twist: Vec<f64>,
+    mut finds: TickFinds,
+) -> Result<bool, str> {
+    let nb_all = bodies.len()
+    let n_links = links.len()
+    let threads = std.sync.SimPool.configured_threads()
+    let hertz = w.config.contact_hertz.to_f64()
+    let damping_ratio = w.config.contact_damping_ratio.to_f64()
+    let contact_speed = w.config.contact_speed.to_f64()
+    // Contacts begin a substep with the forces of the one before
+    let cache = Vec.new<CachedManifold>()
+    if is_partial {
+        for k in 0u64..w.sleep_groups.active_manifolds.len() {
+            cache.push(w.contact_impulses[w.sleep_groups.active_manifolds[k].to_u64()].clone_manifold())
+        }
+    } else {
+        for k in 0u64..w.contact_impulses.len() { cache.push(w.contact_impulses[k].clone_manifold()) }
+    }
+    let nothing: [u32; 0] = []
+
+    for s in 0u64..rules.substeps {
+        kick_substep(w.entries.view_of(), rules, terrain, mut bodies.slice_mut(0u64, nb_all))?
+        for i in 0u64..nb_all {
+            bodies[i].has_support = false
+            bodies[i].supported_up = false
+        }
+
+        let candidates = Vec.new<BodyPair>()
+        if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, false, rules.spec, mut candidates)? {
+            return .Ok(false)
+        }
+        let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, false, rules.spec, candidates.view_of())
+        let Touches { touches, unseen, has_resting_support, pending_sensors: _, pending_kinematic: _ } = collect_touches(
+            w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(), cache.view_of(), nothing, false, false,
+        )
+        wake_sleepers(
+            w.entries.view_of(), w.config.joints.view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
+            patches.view_of(), touches.view_of(), has_resting_support.view_of(),
+        )
+        let all = build_islands(
+            links, bodies.view_of(), patches.view_of(), touches.view_of(),
+            mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
+        )
+        let n_islands = all.islands.len()
+        let next = keep_dormant(
+            mut bodies.slice_mut(0u64, nb_all), patches.view_of(), touches.view_of(), cache.view_of(),
+            mut all.islands.slice_mut(0u64, n_islands), all.island_touches.view_of(), mut unseen,
+        )
+
+        let groups = Vec.new<SubstepIsland>()
+        let weight = 0u64
+        for k in 0u64..n_islands {
+            let range = all.islands[k]
+            if range.dormant { continue }
+            for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
+            weight += 9u64 * (range.l_hi - range.l_lo)
+            groups.push(SubstepIsland {
+                range: range, sc: SmallIslandScratch.new(), assemblies: Vec.new<JointAssembly>(), out: SmallBatchOut.new(),
+            })
+        }
+        let ng = groups.len()
+        let shared = threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
+
+        if shared {
+            let b_ro = bodies.view_of()
+            let p_ro = patches.view_of()
+            let t_ro = touches.view_of()
+            let c_ro = cache.view_of()
+            let push_ro = impulses_push.view_of()
+            let twist_ro = impulses_twist.view_of()
+            let j_ro = w.config.joints.view_of()
+            let gs = groups.slice_mut(0u64, ng)
+            std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
+                begin_island(
+                    mut chunk[0u64], b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
+                    hertz, damping_ratio, contact_speed, rules, s == 0u64,
+                )
+            })
+        } else {
+            for k in 0u64..ng {
+                begin_island(
+                    mut groups[k], bodies.view_of(), w.config.joints.view_of(), links, patches.view_of(), touches.view_of(),
+                    cache.view_of(), all, impulses_push.view_of(), impulses_twist.view_of(),
+                    hertz, damping_ratio, contact_speed, rules, s == 0u64,
+                )
+            }
+        }
+        for k in 0u64..ng { take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all)) }
+
+        drift_substep(w.entries.view_of(), rules, mut bodies.slice_mut(0u64, nb_all))?
+
+        if shared {
+            let e_ro = w.entries.view_of()
+            let b_ro = bodies.view_of()
+            let t_ro = touches.view_of()
+            let c_ro = cache.view_of()
+            let it_ro = all.island_touches.view_of()
+            let gs = groups.slice_mut(0u64, ng)
+            std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
+                end_island(mut chunk[0u64], e_ro, b_ro, t_ro, c_ro, it_ro, rules)
+            })
+        } else {
+            for k in 0u64..ng {
+                end_island(
+                    mut groups[k], w.entries.view_of(), bodies.view_of(), touches.view_of(), cache.view_of(),
+                    all.island_touches.view_of(), rules,
+                )
+            }
+        }
+
+        let marks = Vec.new<SupportMark>()
+        for k in 0u64..ng {
+            take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all))
+            for i in 0u64..groups[k].sc.joint_states.len() {
+                let st = groups[k].sc.joint_states[i]
+                let li = st.joint_index.to_u64()
+                impulses_push[li] = st.push
+                impulses_twist[li] = st.twist
+                if st.peak_push > peak_push[li] { peak_push[li] = st.peak_push }
+                if st.peak_twist > peak_twist[li] { peak_twist[li] = st.peak_twist }
+            }
+            for i in 0u64..groups[k].out.obs_outs.len() { unseen.push(groups[k].out.obs_outs[i].1) }
+            for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone_manifold()) }
+            for i in 0u64..groups[k].out.dyn_supports.len() {
+                let m = groups[k].out.dyn_supports[i]
+                bodies[m.body_g.to_u64()].mark_support(m.sup_g.to_u64(), m.y)
+            }
+            for i in 0u64..groups[k].out.shared_supports.len() { marks.push(groups[k].out.shared_supports[i]) }
+        }
+        sort_supports(mut marks)
+        for i in 0u64..marks.len() {
+            let b = marks[i].body_g.to_u64()
+            let up = bodies[b].up
+            bodies[b].mark_support(marks[i].sup_g.to_u64(), marks[i].n.dot(up))
+        }
+
+        let more = merge_seen(mut unseen)
+        finds.seen = add_seen(finds.seen.view_of(), more.view_of())
+        sort_manifolds(mut next)
+        cache = move next
+        finds.patches = move patches
+    }
+
+    // What sensors and led bodies touch only after the last substep
+    let near = Vec.new<BodyPair>()
+    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, false, PHYS_MARGIN, mut near)? {
+        return .Ok(false)
+    }
+    let pairs = Vec.new<BodyPair>()
+    for k in 0u64..near.len() {
+        let p = near[k]
+        let sensor = bodies[p.a].sensor || bodies[p.b].sensor
+        if sensor || (!bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic()) { pairs.push(p) }
+    }
+    let last = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, false, PHYS_MARGIN, pairs.view_of())
+    let unseen = Vec.new<ObsRec>()
+    for k in 0u64..last.len() {
+        let p = last[k].pair
+        let .Some((c, feat)) = last[k].patch.deepest_feature() else { continue }
+        if c.gap > PHYS_MARGIN { continue }
+        let sensor = bodies[p.a].sensor || bodies[p.b].sensor
+        let (vn, vt) = relative_speeds(bodies[p.a], bodies[p.b], c)
+        unseen.push(ObsRec { pair: p, contact: c, feature: feat, sensor: sensor, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
+        if sensor { continue }
+        for pi in 0u64..last[k].patch.count {
+            let pc = last[k].patch.data[pi]
+            if pc.gap > PHYS_MARGIN { continue }
+            bodies[p.a].mark_support(p.b, pc.n.dot(bodies[p.a].up))
+            bodies[p.b].mark_support(p.a, pc.n.neg().dot(bodies[p.b].up))
+        }
+    }
+    let more = merge_seen(mut unseen)
+    finds.seen = add_seen(finds.seen.view_of(), more.view_of())
+    finds.next_manifolds = move cache
+    .Ok(true)
+}
