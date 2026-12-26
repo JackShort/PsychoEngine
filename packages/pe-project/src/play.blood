@@ -1,0 +1,70 @@
+/// The step from the files of a project to the project that is played and drawn.
+namespace pe_project
+
+/// A project as far as this version can play it, and everything that it cannot. Only the scene that
+/// the game starts with and the `.venom` scripts take part. The rest stays in the texts.
+pub fn game_project(p: ProjectFiles) -> world.Reading {
+    let r = world.read_project(world.ProjectTexts {
+        game: p.text("game.json")
+        scenes: p.start_scene()
+        scripts: p.texts_in("scripts", ".venom")
+        assets: p.texts_in("assets", ".asset.json")
+        ui: p.interface_text()
+    })
+    let rules = "scripts/${r.project.game.rules}"
+    if !p.files.contains("${rules}.venom") && p.files.contains("${rules}.psy") {
+        r.issues.push(world.Issue {
+            path: "game.rules"
+            message: "this version runs .venom scripts, and there is only '${rules}.psy'"
+        })
+    }
+    let scene = "scenes/${r.project.game.scene}.scene.json"
+    if !p.files.contains(scene) && p.same_but_for_case(scene) is .Some(other) {
+        r.issues.push(world.Issue { path: "game.scene", message: "the file is written '${other}'" })
+    }
+    move r
+}
+
+/// The text of a file, or an empty one.
+priv fn ProjectFiles.text(p: ProjectFiles, path: str) -> str {
+    match p.files.get_view(path) { .Some(file) => file.text.clone(), .None => "" }
+}
+
+/// The scene that the game starts with, by its ID. The others may be large, and nobody would look at
+/// them.
+priv fn ProjectFiles.start_scene(p: ProjectFiles) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    let .Ok(game) = p.json("game.json") else { return move out }
+    if game.get_view("scene") is .Some(.Str { value }) {
+        if p.files.get_view("scenes/${value}.scene.json") is .Some(file) {
+            let _ = out.insert(value.clone(), file.text.clone())
+        }
+    }
+    move out
+}
+
+/// The texts of a folder's files with this ending, by their ID.
+priv fn ProjectFiles.texts_in(p: ProjectFiles, folder: str, ending: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..p.files.len() {
+        let .Some(path) = p.files.key_at(i) else { continue }
+        let .Some(file) = p.files.val_at_view(i) else { continue }
+        if !path.starts_with("${folder}/") || !path.ends_with(ending) { continue }
+        if id_in(path) is .Some(id) { let _ = out.insert(id.clone(), file.text.clone()) }
+    }
+    move out
+}
+
+/// The interface as one JSON text: its config with the code as `jsx` and the style as `css`, as
+/// `main` joins them. Empty without one.
+priv fn ProjectFiles.interface_text(p: ProjectFiles) -> str {
+    let .Ok(config) = p.json("ui/config.json") else { return "" }
+    let .Object { keys, values } = move config else { return "" }
+    let all = std.json.object()
+    for i in 0u64..keys.len() {
+        if keys[i] != "jsx" && keys[i] != "css" { all.push(keys[i], values[i]) }
+    }
+    all.push("jsx", std.json.Value.Str { value: p.text("ui/game.jsx") })
+    all.push("css", std.json.Value.Str { value: p.text("ui/game.css") })
+    std.json.encode<std.json.Value>(all.finish())
+}
