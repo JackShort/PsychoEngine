@@ -1,0 +1,97 @@
+/// How recorded numbers are spelled. The checksum of a recording covers the JSON text of every input,
+/// and a script writes 1.0 where a browser writes 1, so a recording must not depend on the difference.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub enum NumberSpelling {
+    /// `1` stays `1` and `1.50` becomes `1.5`.
+    AsRead,
+    /// Whole numbers lose their decimal point.
+    Portable,
+    /// Whole numbers get one, also in lists but not in objects. Older players wrote controls so.
+    Decimal,
+}
+
+/// The text without spaces, with whole numbers as `1`. Nothing if it is no JSON.
+pub fn portable_json(text: str) -> Option<str> { respelled(text, .Portable) }
+
+/// The text without spaces. Nothing if it is no JSON.
+pub fn compact_json(text: str) -> Option<str> { respelled(text, .AsRead) }
+
+priv fn respelled(text: str, how: NumberSpelling) -> Option<str> {
+    let read = respell_whole(text, how) catch { _ => return .None }
+    read
+}
+
+priv fn respell_whole(text: str, how: NumberSpelling) -> Option<str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let out = JsonBuf.with_capacity(all.len() + 16u64)
+    push_respelled(mut out, c, how)?
+    c.skip_value()?
+    if c.at_end() { .Some(out.into_str()) } else { .None }
+}
+
+/// Adds the value at the cursor.
+pub fn push_respelled(mut out: JsonBuf, value: std.json.Cursor, how: NumberSpelling) fails { std.json.Bad } {
+    let c = value
+    match c.kind()? {
+        .Object => {
+            // What lies in an object of its own never was a control.
+            let inner: NumberSpelling = if how == .Decimal { .AsRead } else { how }
+            out.push_raw("{")
+            let first = true
+            while c.next_field()? is .Some(f) {
+                if !first { out.push_raw(",") }
+                first = false
+                out.push_key(member_name(f)?)
+                push_respelled(mut out, f.value, inner)?
+            }
+            out.push_raw("}")
+        }
+        .Array => {
+            out.push_raw("[")
+            let first = true
+            while c.next_elem()? is .Some(e) {
+                if !first { out.push_raw(",") }
+                first = false
+                push_respelled(mut out, e, how)?
+            }
+            out.push_raw("]")
+        }
+        .Str => out.push_str(c.as_str()?)
+        .Number => push_number(mut out, c, how)?
+        .Bool => out.push_bool(c.as_bool()?)
+        .Null => out.push_raw("null")
+    }
+}
+
+/// The name of a member as text. Most have no escapes in them.
+pub fn member_name(f: std.json.Field) -> str fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(f.key_raw)
+    if !raw.contains("\\") { return raw }
+    let quoted = "\"${raw}\""
+    let all: [u8] = quoted
+    std.json.Cursor.new(all).as_str()?
+}
+
+priv fn push_number(mut out: JsonBuf, c: std.json.Cursor, how: NumberSpelling) fails { std.json.Bad } {
+    let read = number_text(std.text.from_utf8_lossy(c.raw()?))
+    let .Some(text) = read else {
+        fail std.json.Bad { at: c.offset(), expected: "a number that fits", found: std.json.Token.Number }
+    }
+    let pointed = text.contains(".") || text.contains("e")
+    if how == .AsRead || pointed == (how == .Decimal) {
+        out.push_raw(text)
+        return
+    }
+    let x = c.as_f64()?
+    if how == .Decimal {
+        out.push_f64(x)
+    } else if std.f64.floor(x) == x && std.f64.abs(x) <= 9_007_199_254_740_991.0f64 {
+        out.push_i64(x.to_i64())
+    } else {
+        // It has a fraction, or is too large for a browser to be exact about.
+        out.push_raw(text)
+    }
+}

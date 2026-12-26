@@ -1,0 +1,395 @@
+/// The text of a recording: the inputs of a run, what the run was made from, and a checksum over all
+/// of it. A save, a replay and a report of an error keep this text, so it has to be to the byte what
+/// `main` writes (`crates/world/src/run.rs`, `run/tape.rs`, `run/numbers.rs`).
+namespace world
+
+/// A change of the game while it ran. A recording names the revisions and never holds their code.
+pub struct RecordingEpoch {
+    pub tick: u32
+    pub from: str
+    pub to: str
+    pub source: str
+    pub target: str
+    pub before: str
+    pub after: str
+    pub kind: Option<str>
+    pub pose_mode: Option<PoseMode>
+}
+
+pub struct SavedRecording {
+    pub epochs: Vec<RecordingEpoch>
+    pub version: u32
+    pub simulation: str
+    pub seed: u32
+    pub seat: u8
+    pub inputs: Vec<Command>
+    pub ticks: u32
+    pub digest: str
+    /// The digest of what a player sees at the last tick. Older recordings lack it.
+    pub seen: str
+    pub integrity: str
+}
+
+/// Writes one input. One that is null is left out.
+pub fn push_command(mut out: JsonBuf, c: Command) {
+    out.push_raw("{\"action\":")
+    out.push_str(c.action.name())
+    out.push_raw(",\"seat\":")
+    out.push_u8(c.seat)
+    if !c.input_json.is_empty() && c.input_json != "null" {
+        out.push_raw(",\"input\":")
+        match compact_json(c.input_json) {
+            .Some(text) => out.push_raw(text)
+            .None => out.push_raw(c.input_json)
+        }
+    }
+    out.push_raw(",\"id\":")
+    out.push_str(c.id)
+    out.push_raw(",\"tick\":")
+    out.push_u32(c.tick)
+    out.push_raw("}")
+}
+
+priv fn push_epoch(mut out: JsonBuf, e: RecordingEpoch) {
+    out.push_raw("{\"tick\":")
+    out.push_u32(e.tick)
+    out.push_raw(",\"from\":")
+    out.push_str(e.from)
+    out.push_raw(",\"to\":")
+    out.push_str(e.to)
+    out.push_raw(",\"source\":")
+    out.push_str(e.source)
+    out.push_raw(",\"target\":")
+    out.push_str(e.target)
+    out.push_raw(",\"before\":")
+    out.push_str(e.before)
+    out.push_raw(",\"after\":")
+    out.push_str(e.after)
+    if e.kind is .Some(kind) {
+        out.push_raw(",\"kind\":")
+        out.push_str(kind)
+    }
+    if e.pose_mode is .Some(mode) {
+        out.push_raw(",\"pose_mode\":")
+        out.push_str(pose_mode_name(mode))
+    }
+    out.push_raw("}")
+}
+
+priv fn pose_mode_name(mode: PoseMode) -> str {
+    match mode {
+        .Preserve => "preserve"
+        .Authored => "authored"
+        .BakeSettled => "bakeSettled"
+    }
+}
+
+/// Everything up to the first input.
+priv fn SavedRecording.push_head(r: SavedRecording, mut out: JsonBuf) {
+    out.push_raw("{")
+    if !r.epochs.is_empty() {
+        out.push_raw("\"epochs\":[")
+        for i in 0u64..r.epochs.len() {
+            if i > 0u64 { out.push_raw(",") }
+            push_epoch(mut out, r.epochs[i])
+        }
+        out.push_raw("],")
+    }
+    out.push_raw("\"version\":")
+    out.push_u32(r.version)
+    out.push_raw(",\"simulation\":")
+    out.push_str(r.simulation)
+    out.push_raw(",\"seed\":")
+    out.push_u32(r.seed)
+    out.push_raw(",\"seat\":")
+    out.push_u8(r.seat)
+    out.push_raw(",\"inputs\":[")
+}
+
+priv fn SavedRecording.text_with(r: SavedRecording, integrity: str) -> str {
+    let out = JsonBuf.with_capacity(512u64 + r.inputs.len() * 128u64)
+    r.push_head(mut out)
+    for i in 0u64..r.inputs.len() {
+        if i > 0u64 { out.push_raw(",") }
+        push_command(mut out, r.inputs[i])
+    }
+    out.push_raw("],\"ticks\":")
+    out.push_u32(r.ticks)
+    out.push_raw(",\"digest\":")
+    out.push_str(r.digest)
+    if !r.seen.is_empty() {
+        out.push_raw(",\"seen\":")
+        out.push_str(r.seen)
+    }
+    out.push_raw(",\"integrity\":")
+    out.push_str(integrity)
+    out.push_raw("}")
+    out.into_str()
+}
+
+pub fn SavedRecording.text(r: SavedRecording) -> str { r.text_with(r.integrity) }
+
+/// The checksum that belongs to what the recording holds now.
+pub fn SavedRecording.checksum(r: SavedRecording) -> str { pe_codec.digest_str(r.text_with("")) }
+
+pub fn SavedRecording.seal(mut r: SavedRecording) {
+    let sum = r.checksum()
+    r.integrity = move sum
+}
+
+/// Whether nothing was changed since it was recorded.
+pub fn SavedRecording.is_intact(r: SavedRecording) -> bool { r.checksum() == r.integrity }
+
+/// What names a run at `tick`, whatever it does after that: the game, its version, the seed and all
+/// inputs until then.
+pub fn SavedRecording.played(r: SavedRecording, tick: u32) -> str {
+    let out = JsonBuf.with_capacity(512u64 + r.inputs.len() * 128u64)
+    r.push_head(mut out)
+    let first = true
+    for i in 0u64..r.inputs.len() {
+        if r.inputs[i].tick <= tick {
+            if !first { out.push_raw(",") }
+            first = false
+            push_command(mut out, r.inputs[i])
+        }
+    }
+    out.blake3_hex()
+}
+
+/// Joins parts of one run, up to the first that does not go on from the last. A journal keeps such
+/// parts. None of them has a digest of the whole state, so the whole has none either.
+pub fn joined_recording(parts: [SavedRecording]) -> Option<SavedRecording> {
+    if parts.is_empty() { return .None }
+    let all = parts[0u64].clone()
+    for i in 1u64..parts.len() {
+        if !parts[i].goes_on_from(all) { break }
+        all.ticks = parts[i].ticks
+        for k in 0u64..parts[i].inputs.len() { all.inputs.push(parts[i].inputs[k].clone_cmd()) }
+    }
+    all.digest = ""
+    all.seal()
+    .Some(move all)
+}
+
+priv fn SavedRecording.goes_on_from(next: SavedRecording, all: SavedRecording) -> bool {
+    if next.version != all.version || next.seed != all.seed || next.seat != all.seat { return false }
+    if next.simulation != all.simulation || next.ticks <= all.ticks { return false }
+    if next.epochs.len() != all.epochs.len() { return false }
+    for i in 0u64..next.epochs.len() {
+        let a = JsonBuf.with_capacity(256u64)
+        let b = JsonBuf.with_capacity(256u64)
+        push_epoch(mut a, next.epochs[i])
+        push_epoch(mut b, all.epochs[i])
+        if a.into_str() != b.into_str() { return false }
+    }
+    for i in 0u64..next.inputs.len() {
+        if next.inputs[i].tick <= all.ticks { return false }
+    }
+    true
+}
+
+/// Whether two inputs differ at most in how their numbers are spelled.
+pub fn same_command(a: Command, b: Command) -> bool {
+    if a.seat != b.seat || a.tick != b.tick || a.id != b.id { return false }
+    let (x, y) = (portable_json(a.input_json) ?? "null", portable_json(b.input_json) ?? "null")
+    x == y
+}
+
+/// Undoes what a JSON tool did to the numbers of an older recording. Players used to write
+/// parameters with a decimal point, and some wrote the controls that way too. A spelling counts only
+/// if it gives the checksum that was recorded.
+pub fn SavedRecording.as_written(r: SavedRecording) -> SavedRecording {
+    let same = r.clone()
+    if same.is_intact() { return same }
+    for i in 0u64..3u64 {
+        let tried = r.clone()
+        for k in 0u64..tried.inputs.len() {
+            let older = with_points(r.inputs[k].input_json, i != 1u64, i != 2u64)
+            tried.inputs[k].input_json = move older
+        }
+        if tried.is_intact() { return tried }
+    }
+    same
+}
+
+/// The input with decimal points in its controls, its parameters or both.
+priv fn with_points(input: str, controls: bool, params: bool) -> str {
+    let read = pointed(input, controls, params) catch { _ => return input.clone() }
+    read
+}
+
+priv fn pointed(input: str, controls: bool, params: bool) -> str fails { std.json.Bad } {
+    let all: [u8] = input
+    let c = std.json.Cursor.new(all)
+    if !(c.kind()? is .Object) { return input.clone() }
+    let out = JsonBuf.with_capacity(all.len() + 64u64)
+    out.push_raw("{")
+    let first = true
+    while c.next_field()? is .Some(f) {
+        if !first { out.push_raw(",") }
+        first = false
+        let name = member_name(f)?
+        out.push_key(name)
+        let list = f.value.kind()? is .Array
+        if name == "params" && params && (f.value.kind()? is .Object) {
+            push_pointed_members(mut out, f.value)?
+        } else {
+            let other = name == "params" || name == "uiEvents" || name == "triggers" || name == "xr" || name == "v" || name == "seats"
+            let kept = other || !controls || (name == "voters" && list)
+            push_respelled(mut out, f.value, if kept { NumberSpelling.AsRead } else { NumberSpelling.Decimal })?
+        }
+    }
+    out.push_raw("}")
+    out.into_str()
+}
+
+priv fn push_pointed_members(mut out: JsonBuf, value: std.json.Cursor) fails { std.json.Bad } {
+    let c = value
+    out.push_raw("{")
+    let first = true
+    while c.next_field()? is .Some(f) {
+        if !first { out.push_raw(",") }
+        first = false
+        out.push_key(member_name(f)?)
+        push_respelled(mut out, f.value, .Decimal)?
+    }
+    out.push_raw("}")
+}
+
+/// Reads a recording. It only says whether the text is one: `is_intact` and the run itself say
+/// whether it can be trusted.
+pub fn read_recording(text: str) -> Result<SavedRecording, str> {
+    let read = recording_of(text) catch { _ => return .Err("no recording: its text is no whole JSON, or a field has another type") }
+    read
+}
+
+priv fn recording_of(text: str) -> Result<SavedRecording, str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let r = SavedRecording {
+        epochs: Vec.new<RecordingEpoch>(), version: 0u32, simulation: "", seed: 0u32, seat: 0u8
+        inputs: Vec.new<Command>(), ticks: 0u32, digest: "", seen: "", integrity: ""
+    }
+    // One bit for each field that every recording has.
+    let met = 0u32
+    while c.next_field()? is .Some(f) {
+        let name = member_name(f)?
+        if name == "version" { r.version = whole(f.value, "version", std.u32.MAX.to_u64())?.to_u32(); met |= 1u32 }
+        else if name == "simulation" { r.simulation = f.value.as_str()?; met |= 2u32 }
+        else if name == "seed" { r.seed = whole(f.value, "seed", std.u32.MAX.to_u64())?.to_u32(); met |= 4u32 }
+        else if name == "seat" { r.seat = whole(f.value, "seat", 255u64)?.to_u8(); met |= 8u32 }
+        else if name == "ticks" { r.ticks = whole(f.value, "ticks", std.u32.MAX.to_u64())?.to_u32(); met |= 16u32 }
+        else if name == "digest" { r.digest = f.value.as_str()?; met |= 32u32 }
+        else if name == "integrity" { r.integrity = f.value.as_str()?; met |= 64u32 }
+        else if name == "inputs" {
+            let list = commands_of(f.value)?
+            match list { .Ok(rows) => { r.inputs = move rows }, .Err(why) => return .Err(why) }
+            met |= 128u32
+        }
+        else if name == "seen" { r.seen = f.value.as_str()? }
+        else if name == "epochs" {
+            let list = epochs_of(f.value)?
+            match list { .Ok(rows) => { r.epochs = move rows }, .Err(why) => return .Err(why) }
+        }
+        else { return .Err("unknown field `${name}` in a recording") }
+    }
+    if !c.at_end() { return .Err("no recording: something follows its text") }
+    if met != 255u32 {
+        let names: [str; 8] = ["version", "simulation", "seed", "seat", "ticks", "digest", "integrity", "inputs"]
+        for i in 0u32..8u32 {
+            if (met >> i) & 1u32 == 0u32 { return .Err("missing field `${names[i.to_u64()]}` in a recording") }
+        }
+    }
+    .Ok(move r)
+}
+
+/// A whole number up to `most`. A larger one counts as another type.
+priv fn whole(c: std.json.Cursor, name: str, most: u64) -> u64 fails { std.json.Bad } {
+    let n = c.as_u64()?
+    if n > most { fail std.json.Bad { at: c.offset(), expected: "${name} up to ${most}", found: std.json.Token.Number } }
+    n
+}
+
+priv fn commands_of(value: std.json.Cursor) -> Result<Vec<Command>, str> fails { std.json.Bad } {
+    let out = Vec.new<Command>()
+    let c = value
+    while c.next_elem()? is .Some(row) {
+        let one = command_of(row)?
+        match one { .Ok(command) => out.push(move command), .Err(why) => return .Err(why) }
+    }
+    .Ok(move out)
+}
+
+/// Fields of inputs that no longer exist. Every input had some of them, so they tell a recording of
+/// an older engine, which could not play here even without them.
+priv const REMOVED_INPUT_FIELDS: [str; 7] = ["groups", "controlledSeats", "target", "point", "facing", "entity", "append"]
+
+priv fn command_of(row: std.json.Cursor) -> Result<Command, str> fails { std.json.Bad } {
+    let c = row
+    let out = Command { action: .Input, seat: 0u8, input_json: "null", id: "", tick: 0u32 }
+    while c.next_field()? is .Some(f) {
+        let name = member_name(f)?
+        if name == "action" {
+            let action = f.value.as_str()?
+            if action != "input" { return .Err("unknown action `${action}` in a recording, expected `input`") }
+        }
+        else if name == "seat" { out.seat = whole(f.value, "seat", 255u64)?.to_u8() }
+        else if name == "input" {
+            let text = JsonBuf.with_capacity(64u64)
+            push_respelled(mut text, f.value, .AsRead)?
+            out.input_json = text.into_str()
+        }
+        else if name == "id" { out.id = f.value.as_str()? }
+        else if name == "tick" { out.tick = whole(f.value, "tick", std.u32.MAX.to_u64())?.to_u32() }
+        else {
+            for i in 0u64..REMOVED_INPUT_FIELDS.len() {
+                if name == REMOVED_INPUT_FIELDS[i] {
+                    return .Err("incompatible_recording: an older engine version made it, with command fields that no longer exist. Record it again with this version")
+                }
+            }
+            return .Err("unknown field `${name}` in an input of a recording")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn epochs_of(value: std.json.Cursor) -> Result<Vec<RecordingEpoch>, str> fails { std.json.Bad } {
+    let out = Vec.new<RecordingEpoch>()
+    let c = value
+    while c.next_elem()? is .Some(row) {
+        let one = epoch_of(row)?
+        match one { .Ok(epoch) => out.push(move epoch), .Err(why) => return .Err(why) }
+    }
+    .Ok(move out)
+}
+
+priv fn epoch_of(row: std.json.Cursor) -> Result<RecordingEpoch, str> fails { std.json.Bad } {
+    let c = row
+    let e = RecordingEpoch {
+        tick: 0u32, from: "", to: "", source: "", target: "", before: "", after: "", kind: .None, pose_mode: .None
+    }
+    let met = 0u32
+    while c.next_field()? is .Some(f) {
+        let name = member_name(f)?
+        if name == "tick" { e.tick = whole(f.value, "tick", std.u32.MAX.to_u64())?.to_u32(); met |= 1u32 }
+        else if name == "from" { e.from = f.value.as_str()?; met |= 2u32 }
+        else if name == "to" { e.to = f.value.as_str()?; met |= 4u32 }
+        else if name == "source" { e.source = f.value.as_str()?; met |= 8u32 }
+        else if name == "target" { e.target = f.value.as_str()?; met |= 16u32 }
+        else if name == "before" { e.before = f.value.as_str()?; met |= 32u32 }
+        else if name == "after" { e.after = f.value.as_str()?; met |= 64u32 }
+        else if name == "kind" { if !(f.value.kind()? is .Null) { e.kind = .Some(f.value.as_str()?) } }
+        else if name == "pose_mode" {
+            if !(f.value.kind()? is .Null) {
+                let mode = f.value.as_str()?
+                if mode == "preserve" { e.pose_mode = .Some(.Preserve) }
+                else if mode == "authored" { e.pose_mode = .Some(.Authored) }
+                else if mode == "bakeSettled" { e.pose_mode = .Some(.BakeSettled) }
+                else { return .Err("unknown pose_mode `${mode}` in a recording") }
+            }
+        }
+        else { return .Err("unknown field `${name}` in an epoch of a recording") }
+    }
+    if met != 127u32 { return .Err("an epoch of a recording lacks a field") }
+    .Ok(move e)
+}
