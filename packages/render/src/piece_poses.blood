@@ -1,10 +1,12 @@
 /// Where pieces are that something else than their actor moves: the nodes of a model, the joints of a
-/// skin, or blend shapes. For each picture this fills the table of joints, the rows of shapes and the
-/// `PosedPiece`s that `InstanceLists.prepare` takes.
+/// skin, or blend shapes. `make` finds the poses of a picture and the boxes of all pieces, which say what
+/// is in view, and `InstanceLists.prepare_posed` then fills the table of joints and the rows of shapes
+/// with those that something sees.
 ///
-/// Actors that play the same clip at the same time share a pose and its joints. Clips that fade,
-/// layers, limbs that reach for something, the pieces of broken models and simulations are not among
-/// these, and neither is posing those less often that are far away.
+/// Actors that play the same clip at the same time share a pose and its joints, and parts without a clip
+/// cost nothing until their actor moves. A crowd in the distance is posed in turns, as
+/// `crates/render/src/visual_beat.rs` does it. Clips that fade, layers, limbs that reach for something, the
+/// pieces of broken models and simulations are not among these.
 namespace pe_render
 
 /// A joint in this picture and in the last. The shader has the same.
@@ -204,74 +206,171 @@ priv fn clip_time(r: world.Rig, clip: Option<u64>, seconds: f32, speed: f32, loo
     r.clips[n].at(start + seconds * speed, looping)
 }
 
-/// A pose of a model in one picture.
+/// A pose of a model at one moment of a clip. It stays while anybody shows it, and its room serves the next.
 priv struct PoseSample {
     model: u32
     clip: Option<u64>
     time: f32
     pose: world.RigPose
+    /// The joints of each skin as one number, see `pose_number`
+    stamps: Vec<u64>
+    /// The last picture that wanted it
+    turn: u64
 }
 
-/// Whether two samples of the same model show the same moment of the same clip.
-priv fn PoseSample.same_time(a: PoseSample, b: PoseSample) -> bool { a.clip == b.clip && std.f32.to_bits(a.time) == std.f32.to_bits(b.time) }
+priv fn PoseSample.none(model: u32) -> PoseSample { PoseSample { model, clip: .None, time: 0.0f32, pose: world.RigPose.none(), stamps: [], turn: 0u64 } }
+
+priv fn PoseSample.fill(mut s: PoseSample, r: world.Rig, keys: [world.RigKey]) {
+    // The time lies within the clip already.
+    s.pose.turn_to(r, keys, s.clip, s.time, false)
+    s.stamps.clear()
+    for k in 0u64..s.pose.starts.len() {
+        let end = if k + 1u64 < s.pose.starts.len() { s.pose.starts[k + 1u64] } else { s.pose.joints.len() }
+        s.stamps.push(pose_number(s.pose.joints[s.pose.starts[k]..end]))
+    }
+}
+
+/// What a part needs in a picture.
+@derive(Copy, Eq)
+priv enum PoseNeed {
+    Nothing
+    /// It shows the pose that it has
+    Kept
+    /// The pose of `clip_now` at `time`
+    Anew
+}
 
 /// A part whose pieces are posed, with what its actor says.
+@derive(Copy)
 priv struct PosedPart {
     model: u32
     /// Its first row among the posed pieces
     first: u32
+    /// Which of `beats` it follows
+    beat: u32
     local: pe_math.Mat4
     relative: pe_math.Mat4
     fallback: pe_math.Mat4
     state: Option<u32>
     direct: bool
     visible: bool
+    roams: bool
+    shown: bool
+    broken: Option<bool>
     primary: bool
     clip: Option<u64>
     speed: f32
     looping: bool
-    /// The rows of layered shading of its pieces, close up and from afar, as their paints have them
-    slabs: Vec<[u32; 2]>
-    /// Its pose in the last picture, if it had one, and where its actor stood then
-    last: Option<u32>
-    stood: pe_math.Mat4
+    /// Its work, in joints that play one clip
+    load: u32
+    /// Whether it may keep a pose for a few pictures
+    lasts: bool
+    /// Whether nothing but the state of its actor can change it
+    still: bool
+    /// The pose that it shows, and the one of the last picture if that was another
+    sample: Option<u32> = .None
+    before: Option<u32> = .None
+    /// Where it stands, and where it stood when its boxes were made if the next pictures may go by these
+    stood: pe_math.Mat4 = pe_math.Mat4.identity()
+    held: Option<pe_math.Mat4> = .None
+    drift: Option<PoseDrift> = .None
+    /// Whether it stays as it is until the state of its actor changes
+    rests: bool = false
+    /// Found out for this picture, `moved` being whether its boxes are elsewhere than in the last
+    need: PoseNeed = .Nothing
+    clip_now: Option<u64> = .None
+    time: f32 = 0.0f32
+    moved: bool = false
+}
+
+/// How often an actor is posed.
+@derive(Copy)
+priv struct PoseBeat {
+    /// Which of all actors it is
+    actor: u32
+    /// Its work and its size on the screen in the last picture that had it
+    load: u32 = 0u32
+    px: f32 = std.f32.MAX
+    /// It is posed once in so many pictures, and what that was a picture ago
+    every: u32 = 1u32
+    was: u32 = 1u32
+    /// For how many pictures it has kept its pose
+    since: u32 = 0u32
+    holds: bool = false
+}
+
+/// The work that a picture always does, in joints that play one clip
+priv const POSE_BUDGET: u32 = 8000u32
+/// The most pictures that a pose lasts
+priv const POSE_LONGEST: f32 = 4.0f32
+/// The most that a limb may lag behind, in pixels, the gentlest limit first
+priv const POSE_LAGS: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+/// How fast a limb moves against its body when somebody walks, in body sizes a second
+priv const POSE_STRIDE: f32 = 0.7f32
+/// Parts that one task looks at, and those that one puts in place
+priv const LOOKED_PER_TASK: u64 = 128u64
+priv const PLACED_PER_TASK: u64 = 32u64
+
+priv fn PoseBeat.pictures(b: PoseBeat, lag: f32, step: f32) -> u32 {
+    if b.load == 0u32 { return 1u32 }
+    1u32 + pe_math.f32_min(lag / (POSE_STRIDE * pe_math.f32_max(b.px, 1.0f32) * step), POSE_LONGEST - 1.0f32).to_u32()
+}
+
+/// The rows of some parts as a task made them.
+priv struct PlaceTask {
+    from: u64
+    to: u64
+    rows: Vec<PosedPiece>
 }
 
 pub struct PiecePoses {
+    /// The joints of what the picture shows
     pub joints: Vec<JointRow>
     /// The rows of shapes. In the table they follow the room for layered shading, `slab_room` rows, and
     /// the displacements begin after `room` rows.
     pub shapes: Vec<[u32; 4]>
     pub slab_room: u64
     pub room: u64
-    /// For `InstanceLists.prepare`
-    pub pieces: Vec<PosedPiece>
+    /// Poses everyone for every picture, as a film needs it
+    pub every_picture: bool = false
+    /// The parts that kept their pose in this picture, and how many poses it took to show the others
+    pub kept: u32 = 0u32
+    pub made: u32 = 0u32
     /// The parts that are not posed or placed as they were in the last picture, by their numbers. All parts
     /// of an actor with posed pieces have one, counted through all of these actors.
     pub stirred: Vec<u32>
+    pieces: Vec<PosedPiece>
     parts: Vec<PosedPart>
-    /// Which sample each part shows in this picture
-    wants: Vec<Option<u32>>
+    beats: Vec<PoseBeat>
+    budget: u32 = POSE_BUDGET
+    picture: u32 = 0u32
+    clock: f32 = 0.0f32
+    turn: u64 = 0u64
+    /// Of each row of the states whether it has changed
+    woken: Vec<bool>
+    /// The parts whose rows are out of date
+    changed: Vec<u32>
+    tasks: Vec<PlaceTask>
     samples: Vec<PoseSample>
-    old: Vec<PoseSample>
+    /// Samples of each model that nobody shows, and its pose without a clip
+    spare: Vec<Vec<u32>>
+    rests: Vec<Option<u32>>
+    /// The samples to be posed, and where they wait for it
+    work: Vec<u32>
+    bench: Vec<PoseSample>
     known: std.Map<(u64, u32), u32>
+    older: std.Map<(u64, u32), u32>
+    /// Where the joints of a sample, and of the one before it, are in `joints`
     palettes: std.Map<(u32, u32), u32>
-}
-
-priv fn slabs_of(paints: [PiecePaint], count: u64) -> Vec<[u32; 2]> {
-    [[paints[n].slab, paints[paints.len() - count + n].slab] for n in 0u64..count]
-}
-
-/// Tells that a part has been painted anew.
-pub fn PiecePoses.repaint(mut p: PiecePoses, first: u32, paints: [PiecePaint]) {
-    for i in 0u64..p.parts.len() { if p.parts[i].first == first { p.parts[i].slabs = slabs_of(paints, p.parts[i].slabs.len()) } }
 }
 
 /// `poses` has one for each of `models`.
 pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) -> PiecePoses {
     let p = PiecePoses {
-        joints: [], shapes: [], slab_room: 0u64, room: 0u64, pieces: Vec.filled<PosedPiece>(c.posed.to_u64(), PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} })
-        stirred: [], parts: [], wants: [], samples: [], old: [], known: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
+        joints: [], shapes: [], slab_room: 0u64, room: 0u64, stirred: [], pieces: Vec.filled<PosedPiece>(c.posed.to_u64(), PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} })
+        parts: [], beats: [], woken: Vec.filled<bool>(c.controllers.len(), false), changed: [], tasks: [], samples: [], spare: [Vec.new<u32>() for _ in 0u64..models.len()]
+        rests: Vec.filled<Option<u32>>(models.len(), .None), work: [], bench: []
+        known: std.Map.new<(u64, u32), u32>(), older: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
     }
     // An actor that is painted anew wears its old rows until the new ones are there.
     let most = 0u64
@@ -279,21 +378,31 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         let a: view SceneActor = c.actors[i]
         let at = a.posed ?? 0u32
         let worn = 0u64
+        if !(a.posed is .None) { p.beats.push(PoseBeat { actor: i.to_u32() }) }
         for k in 0u64..a.parts.len() {
             worn += a.parts[k].paints.len() * 2u64
             if a.posed is .None { continue }
             let shown: view ShownPart = c.shown[i].parts[k]
-            let model = a.parts[k].model
-            let m: view PoseModel = poses[model.to_u64()]
+            let part: view ActorPart = a.parts[k]
+            let m: view PoseModel = poses[part.model.to_u64()]
+            let own: view art.Model = models[part.model.to_u64()].model
             for n in 0u64..m.shapes.len() {
                 // Each level of its detail has rows of its own.
                 if m.shapes[n].span is .Some(s) { p.room += 2u64 * (1u64 + s.scales.len()) }
             }
+            let joints = 0u64
+            for s in own.rig.skins { joints += s.joints.len() }
+            // The wind goes on while a pose is kept.
+            let lasts = !own.rig.is_empty() && !part.held
+            for n in 0u64..own.pieces.len() { if !(own.pieces[n].material.wind is .None) { lasts = false } }
             p.parts.push(PosedPart {
-                model, first: at, local: a.parts[k].local, relative: a.relative, fallback: a.fallback, state: a.state, direct: a.direct, visible: a.visible
-                primary: shown.primary, clip: shown.clip, speed: shown.speed, looping: shown.looping, slabs: slabs_of(a.parts[k].paints, m.shapes.len()), last: .None, stood: pe_math.Mat4.identity()
+                model: part.model, first: at, beat: (p.beats.len() - 1u64).to_u32(), local: part.local, relative: a.relative, fallback: a.fallback, state: a.state
+                direct: a.direct, visible: a.visible, roams: a.roams, shown: part.shown, broken: part.broken, primary: shown.primary, clip: shown.clip, speed: shown.speed
+                looping: shown.looping, load: ((own.rig.nodes.len() + joints) / 2u64).to_u32(), lasts
+                still: shown.clip is .None && (a.state is .None || own.rig.clips.is_empty() || !a.direct)
             })
-            at += models[model.to_u64()].model.pieces.len().to_u32()
+            for n in at.to_u64()..at.to_u64() + own.pieces.len() { p.pieces[n].part = p.parts.len().to_u32() }
+            at += own.pieces.len().to_u32()
         }
         p.slab_room += worn
         most = std.num.max(most, worn)
@@ -303,6 +412,289 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
     p
 }
 
+/// Decides for every actor whether it keeps its pose in the picture at `seconds`.
+///
+/// To pose a character and to fit the boxes that stand for it in bounced light costs the same at any size.
+/// Up to a budget everyone is posed for every picture. Beyond it, those whose limbs would move less than a
+/// pixel meanwhile keep their pose for a few pictures, the smallest first and longest. They take turns, so
+/// that every picture has as much to do. Nothing is kept across a cut or while time stands still.
+fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
+    p.picture = std.u32.wrapping_add(p.picture, 1u32)
+    let step = seconds - p.clock
+    p.clock = seconds
+    let load = 0u32
+    for b in p.beats { load += b.load }
+    if all || !(step > 0.0f32 && step < 0.1f32) || load <= p.budget {
+        for i in 0u64..p.beats.len() {
+            p.beats[i].was = p.beats[i].every
+            p.beats[i].every = 1u32
+            p.beats[i].since = 0u32
+            p.beats[i].holds = false
+        }
+        return
+    }
+    let lag = POSE_LAGS[3u64]
+    for limit in POSE_LAGS {
+        let work = 0u32
+        for b in p.beats { work += b.load / b.pictures(limit, step) }
+        if work <= p.budget { lag = limit; break }
+    }
+    for i in 0u64..p.beats.len() {
+        let b = p.beats[i]
+        b.was = b.every
+        b.every = b.pictures(lag, step)
+        // Neighbours in the list are posed in different pictures.
+        b.holds = std.u32.wrapping_add(p.picture, b.actor) % b.every != 0u32 && b.since + 1u32 < b.every
+        b.since = if b.holds { b.since + 1u32 } else { 0u32 }
+        p.beats[i] = b
+    }
+}
+
+/// Room for one more pose, which this picture is going to fill.
+priv fn PiecePoses.claim(mut p: PiecePoses, model: u32, clip: Option<u64>, time: f32) -> u32 {
+    let k = p.spare[model.to_u64()].pop() ?? p.samples.len().to_u32()
+    if k.to_u64() == p.samples.len() { p.samples.push(PoseSample.none(model)) }
+    p.samples[k.to_u64()].clip = clip
+    p.samples[k.to_u64()].time = time
+    p.samples[k.to_u64()].turn = p.turn
+    p.work.push(k)
+    k
+}
+
+/// The sample of a model at a moment of a clip. Equal ones are made once.
+priv fn PiecePoses.sample(mut p: PiecePoses, model: u32, clip: Option<u64>, time: f32) -> u32 {
+    let .Some(n) = clip else {
+        // This one stays for good.
+        if p.rests[model.to_u64()] is .Some(k) { return k }
+        let k = p.claim(model, .None, 0.0f32)
+        p.samples[k.to_u64()].turn = std.u64.MAX
+        p.rests[model.to_u64()] = .Some(k)
+        return k
+    }
+    let key = ((model.to_u64() << 32u64) | n, std.f32.to_bits(time))
+    if p.known.lookup(key) is .Some(k) { return k }
+    // A clip that stands still shows what it did in the last picture.
+    let k = match p.older.lookup(key) { .Some(old) => old, .None => p.claim(model, clip, time) }
+    p.samples[k.to_u64()].turn = p.turn
+    p.known.insert(key, k)
+    k
+}
+
+/// Which clip a part shows: the one that its actor plays, or its own.
+priv fn PosedPart.playing(p: PosedPart, r: world.Rig, driven: bool, wish: Option<str>) -> Option<u64> {
+    if p.direct && !r.clips.is_empty() {
+        if wish is .Some(name) { return match r.clip(name) { .Some(n) => .Some(n), .None => p.clip } }
+    }
+    if p.direct && driven && p.primary { .None } else { p.clip }
+}
+
+/// Poses everyone for a picture and finds their boxes. `seconds` is the time of those that the world does
+/// not know. After a `cut` nothing was anywhere else in the last picture. This has to come before
+/// `ActorStates.heard`, and then `InstanceLists.prepare_posed` finds out whose joints the picture needs.
+pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], states: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32, cut: bool) {
+    p.turn += 1u64
+    p.stirred.clear()
+    p.changed.clear()
+    p.work.clear()
+    p.kept = 0u32
+    std.mem.swap(mut p.known, mut p.older)
+    p.known.clear()
+    for m in 0u64..p.spare.len() { p.spare[m].clear() }
+    // Those of the last picture are what this one moves away from.
+    for k in 0u64..p.samples.len() { if p.samples[k].turn < p.turn - 1u64 { p.spare[p.samples[k].model.to_u64()].push(k.to_u32()) } }
+    p.plan(seconds, cut || p.every_picture)
+    for row in states.stirred { p.woken[row.to_u64()] = true }
+    let parts = std.mem.take(mut p.parts)
+    let own: view PiecePoses = p
+    std.sync.SimPool.par_chunks_mut<PosedPart>(mut parts.slice_mut(0u64, parts.len()), LOOKED_PER_TASK, |_: u64, mut some: [PosedPart]| {
+        for i in 0u64..some.len() {
+            some[i].need = .Nothing
+            if some[i].rests {
+                let .Some(k) = some[i].state else { continue }
+                if !own.woken[k.to_u64()] { continue }
+            }
+            some[i].look(own.beats[some[i].beat.to_u64()], models[some[i].model.to_u64()].model.rig, states, previous, now, seconds)
+        }
+    })
+    p.parts = move parts
+    for i in 0u64..p.parts.len() { if p.parts[i].need != .Nothing { p.settle(i, cut) } }
+    for row in states.stirred { p.woken[row.to_u64()] = false }
+    p.fill(models, poses)
+    p.place(poses)
+}
+
+/// Finds out where a part stands and which pose it needs.
+priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32) {
+    let (driven, shows, broken, parent) = (false, part.visible, false, part.fallback)
+    if part.state is .Some(k) {
+        let s: view ActorState = states.rows[k.to_u64()]
+        if s.known {
+            driven = true
+            shows = s.visible && (part.direct || part.visible) && s.opacity > 0.0f32
+            broken = !(s.pieces is .None)
+            if shows { parent = pe_math.Mat4.from_scale_rotation_translation(s.scale, s.rotation.normalize(), s.translation).mul_mat4(part.relative) }
+        }
+    }
+    let stands = part.shown && (match part.broken { .None => true, .Some(form) => form == broken })
+    if !shows || !stands || (part.roams && !driven) {
+        part.sample = .None
+        part.before = .None
+        part.held = .None
+        part.drift = .None
+        part.rests = true
+        return
+    }
+    let place = parent.mul_mat4(part.local)
+    // What the pictures would have kept in which it rested.
+    if part.rests { part.held = if !(part.sample is .None) && part.lasts && beat.was > 1u32 { .Some(part.stood) } else { .None } }
+    let drift: Option<PoseDrift> = .None
+    let boxes = false
+    if beat.holds && !(part.held is .None) {
+        part.need = .Kept
+        if part.held is .Some(from) {
+            if from == place { boxes = true } else {
+                drift = PoseDrift.between(from, place)
+                boxes = !(drift is .None)
+            }
+        }
+    } else {
+        part.need = .Anew
+        part.clip_now = part.clip
+        let time = seconds
+        if driven {
+            let row = (part.state ?? 0u32).to_u64()
+            time = states.seconds(row, previous, now)
+            if now.val_at_view(states.places[row].to_u64()) is .Some(pose) { part.clip_now = part.playing(r, true, pose.clip) }
+        }
+        part.time = clip_time(r, part.clip_now, time, part.speed, part.looping)
+    }
+    if !boxes { part.held = if beat.every > 1u32 && part.lasts { .Some(place) } else { .None } }
+    part.moved = place != part.stood || drift != part.drift
+    part.stood = place
+    part.drift = drift
+}
+
+/// Gives a part its pose, and tells what has changed about it.
+priv fn PiecePoses.settle(mut p: PiecePoses, i: u64, cut: bool) {
+    let old = p.parts[i].sample
+    let now = old
+    let before: Option<u32> = .None
+    if p.parts[i].need == .Kept {
+        p.kept += 1u32
+        if old is .Some(k) { if p.samples[k.to_u64()].turn < p.turn { p.samples[k.to_u64()].turn = p.turn } }
+    } else {
+        now = .Some(p.sample(p.parts[i].model, p.parts[i].clip_now, p.parts[i].time))
+        // A pose that has just begun is its own last one, and so is one whose clip stands still.
+        if !cut && old != now { before = old }
+    }
+    let fresh = p.parts[i].moved || old != now
+    if fresh { p.stirred.push(i.to_u32()) }
+    if fresh || before != p.parts[i].before { p.changed.push(i.to_u32()) }
+    p.parts[i].sample = now
+    p.parts[i].before = before
+    p.parts[i].rests = p.parts[i].still && p.parts[i].drift is .None && before is .None
+}
+
+/// Poses the samples that are new.
+priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel]) {
+    p.made = p.work.len().to_u32()
+    while p.bench.len() < p.work.len() { p.bench.push(PoseSample.none(0u32)) }
+    for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }
+    std.sync.SimPool.par_chunks_mut<PoseSample>(mut p.bench.slice_mut(0u64, p.work.len()), 2u64, |_: u64, mut some: [PoseSample]| {
+        for i in 0u64..some.len() {
+            let m = some[i].model.to_u64()
+            some[i].fill(models[m].model.rig, poses[m].keys)
+        }
+    })
+    for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }
+}
+
+/// Brings the rows of all changed parts up to date.
+priv fn PiecePoses.place(mut p: PiecePoses, poses: [PoseModel]) {
+    let count = (p.changed.len() + PLACED_PER_TASK - 1u64) / PLACED_PER_TASK
+    let tasks = std.mem.take(mut p.tasks)
+    while tasks.len() < count { tasks.push(PlaceTask { from: 0u64, to: 0u64, rows: [] }) }
+    for i in 0u64..count {
+        tasks[i].from = i * PLACED_PER_TASK
+        tasks[i].to = std.num.min((i + 1u64) * PLACED_PER_TASK, p.changed.len())
+    }
+    let own: view PiecePoses = p
+    std.sync.SimPool.par_chunks_mut<PlaceTask>(mut tasks.slice_mut(0u64, count), 1u64, |_: u64, mut one: [PlaceTask]| {
+        one[0u64].rows.clear()
+        for i in one[0u64].from..one[0u64].to { one[0u64].put(own, own.changed[i].to_u64(), poses) }
+    })
+    for i in 0u64..count {
+        let row = 0u64
+        for k in tasks[i].from..tasks[i].to {
+            let part: view PosedPart = p.parts[p.changed[k].to_u64()]
+            let first = part.first.to_u64()
+            for n in 0u64..poses[part.model.to_u64()].shapes.len() { p.pieces[first + n] = tasks[i].rows[row]; row += 1u64 }
+        }
+    }
+    p.tasks = move tasks
+}
+
+/// Which shapes take a piece away from where it was modelled, now or in the last picture.
+priv fn stirring_shapes(s: art.MorphSpan, now: [f32], old: [f32], wrinkle: u32) -> u32 {
+    let word = 0u32
+    for t in 0u64..now.len() {
+        if now[t] == 0.0f32 && old[t] == 0.0f32 { continue }
+        let (first, end) = shape_block(s, t)
+        // Wrinkles need their row even where no vertex moves.
+        if first == end && wrinkle == 0u32 { continue }
+        word |= if now[t] != 0.0f32 { SHAPES_NOW } else { SHAPES_BEFORE }
+    }
+    word
+}
+
+/// Enters the pieces of a part.
+priv fn PlaceTask.put(mut t: PlaceTask, p: PiecePoses, i: u64, poses: [PoseModel]) {
+    let part: view PosedPart = p.parts[i]
+    let m: view PoseModel = poses[part.model.to_u64()]
+    let now: view PoseSample = p.samples[(part.sample ?? 0u32).to_u64()]
+    let before: view PoseSample = p.samples[(part.before ?? (part.sample ?? 0u32)).to_u64()]
+    for n in 0u64..m.shapes.len() {
+        let s: view PoseShape = m.shapes[n]
+        let row = PosedPiece { place: part.stood, bounds: PieceBounds {}, drift: part.drift, part: i.to_u32() + 1u32 }
+        if s.skin is .None { if s.node is .Some(at) { row.place = part.stood.mul_mat4(now.pose.nodes[at]) } }
+        let offset = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
+        let stamp = ShadowFold {}
+        if s.weights is .Some(w) {
+            let weights: [f32] = now.pose.weights[w]
+            if part.drift is .None { offset = s.offset(weights) }
+            let wrinkle = s.wrinkle(weights)
+            if s.span is .Some(span) { row.morph = stirring_shapes(span, weights, before.pose.weights[w], wrinkle) }
+            if s.detail is .Some(span) { row.detail_morph = SHAPES_OF_DETAIL | stirring_shapes(span, weights, before.pose.weights[w], wrinkle) }
+            if row.morph != 0u32 { for k in 0u64..weights.len() { stamp.word(std.f32.to_bits(weights[k]).to_u64()) } }
+        }
+        let (start, end) = (0u64, 0u64)
+        if s.skin is .Some(skin) {
+            start = now.pose.starts[skin]
+            end = if skin + 1u64 < now.pose.starts.len() { now.pose.starts[skin + 1u64] } else { now.pose.joints.len() }
+            row.joints = start.to_u32() + 1u32
+            stamp.word(now.stamps[skin])
+        }
+        // Boxes that only move along are those of the picture that made the pose.
+        row.bounds = if part.drift is .None { s.bounds(row.place, now.pose.joints[start..end], offset) } else { p.pieces[part.first.to_u64() + n].bounds }
+        row.pose = stamp.value
+        t.rows.push(row)
+    }
+}
+
+/// The pose of a part in this picture, for one that shows.
+pub fn PiecePoses.pose_of(p: PiecePoses, part: u64) -> Option<view world.RigPose> {
+    let .Some(k) = p.parts[part].sample else { return .None }
+    .Some(p.samples[k.to_u64()].pose)
+}
+
+/// A piece of a part as the lists take it.
+@inline
+fn PiecePoses.row_of(p: PiecePoses, part: u64, piece: u64) -> PosedPiece { p.pieces[p.parts[part].first.to_u64() + piece] }
+
+/// Where a part stood when its boxes were made, if they have only moved along since.
+@inline
+fn PiecePoses.held_at(p: PiecePoses, part: u64) -> Option<pe_math.Mat4> { if p.parts[part].drift is .None { .None } else { p.parts[part].held } }
+
 /// The rows of a piece whose shapes have these weights now and had others in the last picture, as
 /// `refs[3]` holds them, or 0 if nothing moves it. `slab` is what its paint has there.
 fn PiecePoses.shape_rows(mut p: PiecePoses, s: art.MorphSpan, now: [f32], old: [f32], wrinkle: u32, slab: u32) -> u32 {
@@ -310,7 +702,6 @@ fn PiecePoses.shape_rows(mut p: PiecePoses, s: art.MorphSpan, now: [f32], old: [
     for t in 0u64..now.len() {
         if now[t] == 0.0f32 && old[t] == 0.0f32 { continue }
         let (first, end) = shape_block(s, t)
-        // Wrinkles need their row even where no vertex moves.
         if first == end && wrinkle == 0u32 { continue }
         if p.shapes.len() == at { p.shapes.push([s.vertex, 0u32, s.vertices, wrinkle]) }
         if first == end { continue }
@@ -325,135 +716,55 @@ fn PiecePoses.shape_rows(mut p: PiecePoses, s: art.MorphSpan, now: [f32], old: [
     (p.slab_room + at + 1u64).to_u32() << 8u32
 }
 
-/// Which clip a part shows: the one that its actor plays, or its own.
-priv fn PosedPart.playing(p: PosedPart, r: world.Rig, driven: bool, wish: Option<str>) -> Option<u64> {
-    if p.direct && !r.clips.is_empty() {
-        if wish is .Some(name) { return match r.clip(name) { .Some(n) => .Some(n), .None => p.clip } }
-    }
-    if p.direct && driven && p.primary { .None } else { p.clip }
-}
-
-/// Poses everyone for a picture. `seconds` is the time of those that the world does not know. After a
-/// `cut` nothing was anywhere else in the last picture.
-pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], states: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>, seconds: f32, cut: bool) {
-    std.mem.swap(mut p.samples, mut p.old)
-    p.samples.clear()
+/// Begins the tables of a picture.
+fn PiecePoses.open(mut p: PiecePoses) {
     p.joints.clear()
     p.shapes.clear()
-    p.stirred.clear()
-    p.known.clear()
     p.palettes.clear()
-    // Who needs which pose. Equal ones are made once.
-    let wants = std.mem.take(mut p.wants)
-    wants.clear()
-    for i in 0u64..p.parts.len() {
-        let part: view PosedPart = p.parts[i]
-        let state = part.state_in(states)
-        if !part.shows(state) { wants.push(.None); continue }
-        let driven = !(part.state is .None) && state.known
-        let r: view world.Rig = models[part.model.to_u64()].model.rig
-        let clip = part.clip
-        let time = seconds
-        if driven {
-            let row = (part.state ?? 0u32).to_u64()
-            time = states.seconds(row, previous, now)
-            let place = states.places[row].to_u64()
-            if now.val_at_view(place) is .Some(pose) { clip = part.playing(r, true, pose.clip) }
-        }
-        time = clip_time(r, clip, time, part.speed, part.looping)
-        let key = ((part.model.to_u64() << 32u64) | (match clip { .Some(n) => n + 1u64, .None => 0u64 }), std.f32.to_bits(time))
-        if p.known.lookup(key) is .Some(sample) { wants.push(.Some(sample)); continue }
-        let sample = p.samples.len().to_u32()
-        p.known.insert(key, sample)
-        p.samples.push(PoseSample { model: part.model, clip, time, pose: world.RigPose { nodes: [], joints: [], starts: [], weights: [] } })
-        wants.push(.Some(sample))
-    }
-    std.sync.SimPool.par_chunks_mut<PoseSample>(mut p.samples.slice_mut(0u64, p.samples.len()), 1u64, |_: u64, mut one: [PoseSample]| {
-        let m = one[0u64].model.to_u64()
-        // The time lies within the clip already.
-        one[0u64].pose = models[m].model.rig.pose(poses[m].keys, one[0u64].clip, one[0u64].time, false)
-    })
+}
+
+/// Puts the joints and shapes of a piece that the picture draws into the tables. Returns what comes before
+/// the joints of its part there, and the row of its shapes as `refs[3]` holds it.
+fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: PoseAsk) -> (u32, u32) {
+    let i = ask.part.to_u64() - 1u64
+    let model = p.parts[i].model.to_u64()
+    let sample = p.parts[i].sample ?? 0u32
+    // Nothing is known of how one looked that the last picture did not show.
+    let before = if ask.fresh { sample } else { p.parts[i].before ?? sample }
     let samples = std.mem.take(mut p.samples)
-    let old = std.mem.take(mut p.old)
-    for i in 0u64..p.parts.len() {
-        let .Some(sample) = wants[i] else { p.parts[i].last = .None; continue }
-        // A pose that has just begun is its own last one, and so is one whose clip stands still.
-        let last: Option<u32> = .None
-        let stays = false
-        if p.parts[i].last is .Some(k) {
-            stays = samples[sample.to_u64()].same_time(old[k.to_u64()])
-            if !stays && !cut { last = .Some(k) }
-        }
-        let before: view world.RigPose = match last { .Some(k) => old[k.to_u64()].pose, .None => samples[sample.to_u64()].pose }
-        let pair = (sample, last ?? std.u32.MAX)
-        p.parts[i].last = .Some(sample)
-        let stood = p.parts[i].stood
-        p.put(i, poses[p.parts[i].model.to_u64()], samples[sample.to_u64()].pose, before, pair, states)
-        if !stays || stood != p.parts[i].stood { p.stirred.push(i.to_u32()) }
-    }
-    p.wants = move wants
-    p.samples = move samples
-    p.old = move old
-}
-
-/// The pose of a part in this picture, for one that shows.
-pub fn PiecePoses.pose_of(p: PiecePoses, part: u64) -> Option<view world.RigPose> {
-    let .Some(k) = p.wants[part] else { return .None }
-    .Some(p.samples[k.to_u64()].pose)
-}
-
-/// A piece of a part as the lists take it.
-@inline
-fn PiecePoses.row_of(p: PiecePoses, part: u64, piece: u64) -> PosedPiece { p.pieces[p.parts[part].first.to_u64() + piece] }
-
-/// The state of its actor in the picture.
-priv fn PosedPart.state_in(p: PosedPart, states: ActorStates) -> ActorState {
-    if p.state is .Some(k) { if states.rows[k.to_u64()].known { return states.rows[k.to_u64()] } }
-    ActorState { known: false, visible: p.visible }
-}
-
-priv fn PosedPart.shows(p: PosedPart, s: ActorState) -> bool { s.visible && (p.direct || p.visible) && s.opacity > 0.0f32 }
-
-/// Enters the pieces of a part.
-priv fn PiecePoses.put(mut p: PiecePoses, i: u64, m: PoseModel, pose: world.RigPose, before: world.RigPose, pair: (u32, u32), states: ActorStates) {
-    let state = p.parts[i].state_in(states)
-    let parent = p.parts[i].fallback
-    if state.known { parent = pe_math.Mat4.from_scale_rotation_translation(state.scale, state.rotation.normalize(), state.translation).mul_mat4(p.parts[i].relative) }
-    let place = parent.mul_mat4(p.parts[i].local)
-    p.parts[i].stood = place
-    let base = 0u32
-    if !pose.joints.is_empty() {
-        if p.palettes.lookup(pair) is .Some(at) { base = at } else {
+    let now: view world.RigPose = samples[sample.to_u64()].pose
+    let old: view world.RigPose = samples[before.to_u64()].pose
+    let (base, morph) = (0u32, 0u32)
+    if ask.skinned {
+        if p.palettes.lookup((sample, before)) is .Some(at) { base = at } else {
             base = p.joints.len().to_u32()
-            p.palettes.insert(pair, base)
-            for k in 0u64..pose.joints.len() { p.joints.push(JointRow { current: pose.joints[k].to_cols_array(), previous: before.joints[k].to_cols_array() }) }
+            p.palettes.insert((sample, before), base)
+            for k in 0u64..now.joints.len() { p.joints.push(JointRow { current: now.joints[k].to_cols_array(), previous: old.joints[k].to_cols_array() }) }
         }
     }
-    for n in 0u64..m.shapes.len() {
-        let s: view PoseShape = m.shapes[n]
-        let row = PosedPiece { place, bounds: PieceBounds {} }
-        if s.skin is .None { if s.node is .Some(at) { row.place = place.mul_mat4(pose.nodes[at]) } }
-        let offset = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
-        let stamp = ShadowFold {}
-        if s.weights is .Some(w) {
-            let weights: [f32] = pose.weights[w]
-            offset = s.offset(weights)
-            let wrinkle = s.wrinkle(weights)
-            let slabs = p.parts[i].slabs[n]
-            if s.span is .Some(span) { row.morph = p.shape_rows(span, weights, before.weights[w], wrinkle, slabs[1u64]) }
-            if s.detail is .Some(span) { row.detail_morph = p.shape_rows(span, weights, before.weights[w], wrinkle, slabs[0u64]) }
-            if row.morph != 0u32 { for t in 0u64..weights.len() { stamp.word(std.f32.to_bits(weights[t]).to_u64()) } }
-        }
-        if s.skin is .Some(skin) {
-            let start = pose.starts[skin]
-            let end = if skin + 1u64 < pose.starts.len() { pose.starts[skin + 1u64] } else { pose.joints.len() }
-            row.joints = base + start.to_u32() + 1u32
-            row.bounds = s.bounds(row.place, pose.joints[start..end], offset)
-            stamp.word(pose_number(pose.joints[start..end]))
+    if ask.shaped {
+        let s: view PoseShape = poses[model].shapes[ask.piece.to_u64()]
+        let w = s.weights ?? 0u64
+        let wrinkle = s.wrinkle(now.weights[w])
+        if ask.detail {
+            if s.detail is .Some(span) { morph = p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
         } else {
-            row.bounds = s.bounds(row.place, pose.joints[0u64..0u64], offset)
+            if s.span is .Some(span) { morph = p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
         }
-        row.pose = stamp.value
-        p.pieces[p.parts[i].first.to_u64() + n] = row
+    }
+    p.samples = move samples
+    (base, morph)
+}
+
+/// How large a part is on the screen. `None` comes first and says that the picture has its actor.
+fn PiecePoses.hear(mut p: PiecePoses, part: u32, px: Option<f32>) {
+    let own: view PosedPart = p.parts[part.to_u64() - 1u64]
+    let beat = own.beat.to_u64()
+    if px is .Some(size) {
+        p.beats[beat].load += own.load
+        p.beats[beat].px = pe_math.f32_max(p.beats[beat].px, size)
+    } else {
+        p.beats[beat].load = 0u32
+        p.beats[beat].px = 0.0f32
     }
 }

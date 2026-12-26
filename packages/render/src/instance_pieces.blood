@@ -245,6 +245,26 @@ struct PartNow {
     rests: bool
 }
 
+/// A drawn piece whose joints or shapes have to go into the tables, and the rows and clusters that name
+/// them: from which on, and how many.
+@derive(Copy)
+struct PoseAsk {
+    part: u32
+    piece: u32
+    skinned: bool
+    shaped: bool
+    /// Whether it shows its detail
+    detail: bool
+    /// Whether the last picture did not show it
+    fresh: bool
+    slab: u32
+    objects: [u32; 2] = [0u32; 2]
+    placed: [u32; 2] = [0u32; 2]
+}
+
+/// What stands for the row of shapes until it has its place
+priv const SHAPES_PENDING: u32 = 1u32 << 8u32
+
 /// What a group shows in one picture.
 struct ActorLists {
     objects: Vec<ObjectRow>
@@ -271,6 +291,9 @@ struct ActorLists {
     requests: Vec<u32>
     finer: Vec<u32>
     asks: Vec<TextureAsk>
+    pose_asks: Vec<PoseAsk>
+    /// How large each part of `PiecePoses` is on the screen, see `PiecePoses.hear`
+    sizes: Vec<(u32, Option<f32>)>
     has_wind: bool = false
     stats: ListStats = ListStats {}
 }
@@ -282,7 +305,7 @@ fn ActorLists.new() -> ActorLists {
         sun_moving: [Vec.new<ListedPiece>() for _ in 0u64..SUN_CASCADES]
         stills: [Vec.new<SunStill>() for _ in 0u64..CASCADE_DISTANT]
         masks: [], sums: SunState {}, boxes: [], placed: [], ranges: [], cut_casters: [], keys: [], movers: []
-        requests: [], finer: [], asks: []
+        requests: [], finer: [], asks: [], pose_asks: [], sizes: []
     }
 }
 
@@ -311,6 +334,8 @@ priv fn ActorLists.clear(mut l: ActorLists) {
     l.requests.clear()
     l.finer.clear()
     l.asks.clear()
+    l.pose_asks.clear()
+    l.sizes.clear()
     l.has_wind = false
     l.stats = ListStats {}
 }
@@ -320,6 +345,22 @@ pub struct ActorGroup {
     index: u32
     pub actors: Vec<SceneActor>
     lists: ActorLists
+}
+
+/// Puts the joints and shapes that the group draws into the tables, and their places into its rows.
+fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
+    for (part, px) in g.lists.sizes { to.hear(part, px) }
+    for ask in g.lists.pose_asks {
+        let (joints, morph) = to.send(poses, ask)
+        for n in ask.objects[0u64].to_u64()..(ask.objects[0u64] + ask.objects[1u64]).to_u64() {
+            // A row can also belong to a glass part, which has the words of its piece.
+            let refs = g.lists.objects[n].refs
+            if ask.skinned { refs[1u64] = (refs[1u64] & (std.u32.MAX - ROW_JOINT_MASK)) | (((refs[1u64] & ROW_JOINT_MASK) + joints) & ROW_JOINT_MASK) }
+            if ask.shaped { refs[3u64] = (refs[3u64] & 0xffu32) | morph }
+            g.lists.objects[n].refs = refs
+        }
+        if ask.skinned { for n in ask.placed[0u64].to_u64()..(ask.placed[0u64] + ask.placed[1u64]).to_u64() { g.lists.placed[n].joints += joints } }
+    }
 }
 
 fn ActorGroup.fill(mut g: ActorGroup, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece]) {
@@ -361,9 +402,14 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     let who = PieceOwner { group, tag: a.tag, driven: a.wanders(), sort_offset: state.sort_offset }
     let before = l.stats.submitted
     let first = a.posed
+    let told = false
     for k in 0u64..a.parts.len() {
         who.part = k.to_u32()
         let model: view DrawModel = models[a.parts[k].model.to_u64()]
+        if !told && !model.pieces.is_empty() {
+            if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .None)) } }
+            told = true
+        }
         if a.parts[k].stands(state) {
             l.show_part(f, who, mut a.parts[k], model, state, parent, driven, rests, posed, first)
         } else {
@@ -395,12 +441,14 @@ priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, worl
     for i in 0u64..model.pieces.len() {
         let (place, b, travel) = (world, PieceBounds {}, 0.0f32)
         let moves = false
+        let drift: Option<PoseDrift> = .None
         if model.pieces[i].posed {
             if first is .Some(at) {
-                let own = posed[at.to_u64() + i]
+                let own: view PosedPiece = posed[at.to_u64() + i]
                 place = own.place
                 b = own.bounds
                 travel = own.travel
+                drift = own.drift
                 moves = true
             }
         }
@@ -413,6 +461,7 @@ priv fn ActorPart.measure(mut p: ActorPart, f: ListFrame, model: DrawModel, worl
         }
         let swayed = b
         for by in [p.paints[i].displaces, p.paints[i].swells, travel] { if by > 0.0f32 { b = b.grown(by) } }
+        if drift is .Some(d) { b = d.around(b) }
         if sways {
             p.sways = true
             // More than the wind moves a piece that its box in still air does not lead back to.
@@ -565,6 +614,7 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
     while part.pieces.len() < model.pieces.len() { part.pieces.push(PieceState {}) }
     let (bounds, seen) = part.measure(f, model, world, rests, posed, first)
     let now = l.choose(f, who, mut part, model, state, world, rests, driven, bounds, seen)
+    if model.rigged && !model.pieces.is_empty() { if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .Some(now.px))) } } }
     if part.kept {
         let made_for = MadeFor { base }
         if part.high { made_for = MadeFor { base, page: model.loaded, step: part.step } }
@@ -606,13 +656,27 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                 continue
             }
             let pose = 0u64
+            let ask: Option<PoseAsk> = .None
             if model.pieces[i].posed {
                 if first is .Some(at) {
-                    let own = posed[at.to_u64() + i]
+                    let own: view PosedPiece = posed[at.to_u64() + i]
                     sent.joints = own.joints
-                    sent.morph = if part.high && own.detail_morph != 0u32 { own.detail_morph } else { own.morph }
                     sent.simulated = own.simulated
                     pose = own.pose
+                    if own.part == 0u32 {
+                        sent.morph = if part.high && own.detail_morph != 0u32 { own.detail_morph } else { own.morph }
+                    } else {
+                        let detail = part.high && own.detail_morph & SHAPES_OF_DETAIL != 0u32
+                        let shapes = if detail { own.detail_morph } else { own.morph }
+                        let shaped = shapes & (if fresh { SHAPES_NOW } else { SHAPES_NOW | SHAPES_BEFORE }) != 0u32
+                        if shaped { sent.morph = SHAPES_PENDING }
+                        if shaped || own.joints != 0u32 {
+                            ask = .Some(PoseAsk {
+                                part: own.part, piece: i.to_u32(), skinned: own.joints != 0u32, shaped, detail, fresh, slab: paint.slab
+                                objects: [l.objects.len().to_u32(), 0u32], placed: [l.placed.len().to_u32(), 0u32]
+                            })
+                        }
+                    }
                 }
             }
             // A slab takes the row of the shapes, and the shapes name it if there are both.
@@ -620,6 +684,12 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
             let made = part.make(paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, keeps || sent.hits.near || sent.hits.sun != 0u32)
             if !keeps {
                 l.piece(f, who, now, mut part, model, i, made, sent)
+                if ask is .Some(asked) {
+                    let own = asked
+                    own.objects[1u64] = l.objects.len().to_u32() - own.objects[0u64]
+                    own.placed[1u64] = l.placed.len().to_u32() - own.placed[0u64]
+                    l.pose_asks.push(own)
+                }
                 continue
             }
             part.pieces[i].ready = true

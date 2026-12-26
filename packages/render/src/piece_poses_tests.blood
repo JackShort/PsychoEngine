@@ -146,6 +146,16 @@ priv fn pose_digest(turning: world.RigCurve) -> [u64; 5] {
         states.tick(now, now)
         states.blend(1.0f32)
         pp.make(models, poses, states, now, now, f.to_f32() * 0.14f32, f == 0u32 || f == 5u32)
+        // All that shows is in view.
+        pp.open()
+        let sent = Vec.filled<(u32, u32)>(pp.pieces.len(), (0u32, 0u32))
+        for n in 0u64..pp.pieces.len() {
+            let own = pp.pieces[n]
+            if pp.pose_of(own.part.to_u64() - 1u64) is .None { continue }
+            let ask = PoseAsk { part: own.part, piece: (n % 3u64).to_u32(), skinned: own.joints != 0u32, shaped: own.morph != 0u32, detail: false, fresh: false, slab: 0u32 }
+            let (joints, morph) = pp.send(poses, ask)
+            sent[n] = (joints + own.joints, morph)
+        }
         joints += pp.joints.len()
         count += pp.shapes.len()
         for j in pp.joints { tables.reals(j.current); tables.reals(j.previous) }
@@ -171,8 +181,8 @@ priv fn pose_digest(turning: world.RigCurve) -> [u64; 5] {
                 boxes.reals(own.bounds.hi.to_array())
                 let m = own.place.transpose()
                 for r in [m.x_axis, m.y_axis, m.z_axis] { rows.reals(r.to_array()) }
-                rows.word(own.joints)
-                rows.word(if own.morph == 0u32 { 0u32 } else { (own.morph >> 8u32) - pp.slab_room.to_u32() })
+                rows.word(sent[n].0)
+                rows.word(if sent[n].1 == 0u32 { 0u32 } else { (sent[n].1 >> 8u32) - pp.slab_room.to_u32() })
             }
         }
     }
@@ -226,4 +236,49 @@ test "what clusters know of joints widens the box of a skin" {
     shape.include_bones(g)
     // Only the roots count, as they hold what is below them.
     assert shape.bones == [(0u32, PieceBounds { lo: corner(3.0f32), hi: corner(3.5f32) }), (2u32, PieceBounds { lo: corner(0.0f32), hi: corner(1.5f32) })]
+}
+
+test "a box that moves along holds what it held" {
+    let own = PieceBounds { lo: pe_math.vec3(-0.5f32, 0.0f32, -0.3f32), hi: pe_math.vec3(0.7f32, 1.9f32, 0.4f32) }
+    let turned = |by: f32| -> pe_math.Mat4 { pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.from_rotation_y(by), pe_math.Vec3.zero()) }
+    let old = pe_math.Mat4.from_translation(pe_math.vec3(3.0f32, 0.0f32, -9.0f32))
+    let now = pe_math.Mat4.from_translation(pe_math.vec3(3.2f32, 0.1f32, -8.9f32)).mul_mat4(turned(0.03f32))
+    let .Some(d) = PoseDrift.between(old, now) else { assert "it has not turned much" == ""; return }
+    let all = d.around(own.moved(old))
+    for corner in 0u32..8u32 {
+        let at = now.transform_point3(pe_math.vec3(
+            if corner & 1u32 == 0u32 { own.lo.x } else { own.hi.x }, if corner & 2u32 == 0u32 { own.lo.y } else { own.hi.y }, if corner & 4u32 == 0u32 { own.lo.z } else { own.hi.z }
+        ))
+        assert at.max(all.lo) == at && at.min(all.hi) == at
+    }
+    assert PoseDrift.between(old, now.mul_mat4(turned(0.2f32))) is .None
+}
+
+test "nobody keeps a pose while there is room, across a cut, or while time stands still" {
+    let p = bare_poses(0u64)
+    for i in 0u32..60u32 { p.beats.push(PoseBeat { actor: i, load: 60u32, px: if i == 0u32 { 400.0f32 } else { 4.0f32 } }) }
+    let holding = |p: PiecePoses| -> u32 {
+        let n = 0u32
+        for b in p.beats { if b.holds { n += 1u32 } }
+        n
+    }
+    p.plan(1.0f32, false)
+    p.plan(1.01f32, false)
+    assert holding(p) == 0u32
+    p.budget = 1000u32
+    let since = Vec.filled<u32>(60u64, 0u32)
+    for f in 2u32..30u32 {
+        p.plan(1.0f32 + f.to_f32() * 0.016f32, false)
+        // Whoever is near moves in every picture, and each picture has about as much to do.
+        assert !p.beats[0u64].holds
+        if f > 5u32 { assert holding(p) >= 40u32 && holding(p) <= 48u32 }
+        for i in 0u64..60u64 {
+            since[i] = if p.beats[i].holds { since[i] + 1u32 } else { 0u32 }
+            assert since[i] < 4u32
+        }
+    }
+    p.plan(1.6f32, true)
+    assert holding(p) == 0u32
+    p.plan(1.6f32, false)
+    assert holding(p) == 0u32
 }

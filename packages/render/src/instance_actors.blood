@@ -275,12 +275,53 @@ pub struct ActorState {
     pub pieces: Option<u64> = .None
 }
 
+/// How far a part has gone and turned since its boxes were made.
+@derive(Copy, Eq)
+pub struct PoseDrift {
+    by: pe_math.Vec3
+    turn: f32
+    from: pe_math.Vec3
+}
+
+/// Beyond this much of a turn the boxes are fitted again.
+priv const DRIFT_TURN: f32 = 0.05f32
+
+/// Unless it has turned too much.
+fn PoseDrift.between(old: pe_math.Mat4, now: pe_math.Mat4) -> Option<PoseDrift> {
+    let turn = 0.0f32
+    for (a, b) in [(now.x_axis, old.x_axis), (now.y_axis, old.y_axis), (now.z_axis, old.z_axis)] {
+        let d = a.sub(b)
+        turn += d.dot(d)
+    }
+    turn = std.f32.sqrt(turn)
+    let by = now.w_axis.sub(old.w_axis)
+    if !(turn <= DRIFT_TURN) || !by.is_finite() { return .None }
+    .Some(PoseDrift { by: by.truncate(), turn, from: old.w_axis.truncate() })
+}
+
+/// A box that holds what `b` held, wherever the turn has taken it.
+fn PoseDrift.around(d: PoseDrift, b: PieceBounds) -> PieceBounds {
+    let reach = pe_math.Vec3.splat(b.lo.sub(d.from).abs().max(b.hi.sub(d.from).abs()).length() * d.turn)
+    PieceBounds { lo: b.lo.add(d.by).sub(reach), hi: b.hi.add(d.by).add(reach) }
+}
+
+/// Bits of `PosedPiece.morph`: whether some shape moves the piece now, whether one did in the last picture
+/// only, and whether the vertices of its detail have shapes of their own
+const SHAPES_NOW: u32 = 1u32
+const SHAPES_BEFORE: u32 = 2u32
+const SHAPES_OF_DETAIL: u32 = 4u32
+
 /// A piece that something else than its actor moves.
 @derive(Copy)
 pub struct PosedPiece {
     pub place: pe_math.Mat4
-    /// Its box in the world, without the wind.
+    /// Its box in the world, without the wind. With `drift` it is the one of an earlier picture.
     pub bounds: PieceBounds
+    pub drift: Option<PoseDrift> = .None
+    /// The part among those of `PiecePoses`, counted from one. Its joints then begin with the first of its
+    /// part, and `morph` and `detail_morph` say what shapes do. The rows get their places in the tables once
+    /// it is known who is seen. 0 if they have them already.
+    pub part: u32 = 0u32
     /// Metres that its simulation can take it out of that.
     pub travel: f32 = 0.0f32
     /// Its first joint in the table of joints, counted from one, or 0.

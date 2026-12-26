@@ -126,18 +126,30 @@ pub struct RigPose {
     pub starts: Vec<u64>
     /// The weights of the shapes, a row for each of `Rig.morphs`
     pub weights: Vec<Vec<f32>>
+    /// Where each node is on its parent
+    locals: Vec<BoneTrs>
 }
+
+pub fn RigPose.none() -> RigPose { RigPose { nodes: [], joints: [], starts: [], weights: [], locals: [] } }
 
 /// As it was modelled, or at `seconds` of a clip.
 @deterministic
 pub fn Rig.pose(r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping: bool) -> RigPose {
-    let locals = Vec.with_capacity<BoneTrs>(r.nodes.len())
-    for i in 0u64..r.nodes.len() { locals.push(r.nodes[i].rest) }
-    let weights = Vec.with_capacity<Vec<f32>>(r.morphs.len())
+    let pose = RigPose.none()
+    pose.turn_to(r, keys, clip, seconds, looping)
+    pose
+}
+
+/// The same in the room that a pose has already.
+@deterministic
+pub fn RigPose.turn_to(mut p: RigPose, r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping: bool) {
+    p.locals.clear()
+    for i in 0u64..r.nodes.len() { p.locals.push(r.nodes[i].rest) }
+    p.weights.truncate(r.morphs.len())
+    while p.weights.len() < r.morphs.len() { p.weights.push([]) }
     for i in 0u64..r.morphs.len() {
-        let row = Vec.with_capacity<f32>(r.morphs[i].targets.len())
-        for j in 0u64..r.morphs[i].targets.len() { row.push(r.morphs[i].targets[j].weight) }
-        weights.push(move row)
+        p.weights[i].clear()
+        for j in 0u64..r.morphs[i].targets.len() { p.weights[i].push(r.morphs[i].targets[j].weight) }
     }
     if clip is .Some(n) && n < r.clips.len() {
         let time = r.clips[n].at(seconds, looping)
@@ -145,32 +157,36 @@ pub fn Rig.pose(r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping
             let c = r.clips[n].channels[i]
             let v = c.sample(keys, time)
             match c.path {
-                .Translation => { locals[c.node].translation = [v[0u64], v[1u64], v[2u64]] }
-                .Scale => { locals[c.node].scale = [v[0u64], v[1u64], v[2u64]] }
-                .Rotation => { locals[c.node].rotation = v }
+                .Translation => { p.locals[c.node].translation = [v[0u64], v[1u64], v[2u64]] }
+                .Scale => { p.locals[c.node].scale = [v[0u64], v[1u64], v[2u64]] }
+                .Rotation => { p.locals[c.node].rotation = v }
                 .Weights { first } => {
                     for j in 0u64..r.morphs.len() {
                         if r.morphs[j].node != c.node { continue }
                         for k in 0u64..4u64 {
                             let at = first.to_u64() + k
-                            if at < weights[j].len() { weights[j][at] = pe_math.f32_clamp(v[k], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
+                            if at < p.weights[j].len() { p.weights[j][at] = pe_math.f32_clamp(v[k], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
                         }
                     }
                 }
             }
         }
     }
-    let nodes = Vec.with_capacity<pe_math.Mat4>(r.nodes.len())
+    p.nodes.clear()
     for i in 0u64..r.nodes.len() {
-        let own = r.nodes[i].matrix ?? standing(locals[i])
-        nodes.push(match r.nodes[i].parent { .Some(p) => nodes[p].mul_mat4(own), .None => own })
+        let own = r.nodes[i].matrix ?? standing(p.locals[i])
+        let place = match r.nodes[i].parent { .Some(up) => p.nodes[up].mul_mat4(own), .None => own }
+        p.nodes.push(place)
     }
-    let (joints, starts) = (Vec.new<pe_math.Mat4>(), Vec.with_capacity<u64>(r.skins.len()))
+    p.joints.clear()
+    p.starts.clear()
     for i in 0u64..r.skins.len() {
-        starts.push(joints.len())
-        for j in 0u64..r.skins[i].joints.len() { joints.push(nodes[r.skins[i].joints[j]].mul_mat4(r.skins[i].inverse[j])) }
+        p.starts.push(p.joints.len())
+        for j in 0u64..r.skins[i].joints.len() {
+            let joint = p.nodes[r.skins[i].joints[j]].mul_mat4(r.skins[i].inverse[j])
+            p.joints.push(joint)
+        }
     }
-    RigPose { nodes: move nodes, joints: move joints, starts: move starts, weights: move weights }
 }
 
 /// Where the nodes stand without any clip.

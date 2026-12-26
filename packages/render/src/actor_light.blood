@@ -409,6 +409,16 @@ priv fn LitTask.leaf(mut t: LitTask, b: BoxSpan, covers: f32, d: LeafDress, own:
     t.boxes.push(proxy)
 }
 
+/// Moves the boxes from this one on.
+priv fn LitTask.shift(mut t: LitTask, from: u64, by: pe_math.Vec3) {
+    for i in from..t.boxes.len() {
+        for (k, d) in [(0u64, by.x), (1u64, by.y), (2u64, by.z)] {
+            t.boxes[i].min[k] += d
+            t.boxes[i].max[k] += d
+        }
+    }
+}
+
 /// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that.
 priv fn LitTask.piece(
     mut t: LitTask, stand: PieceStand, shape: BouncePiece, m: ModelPiece, paint: PiecePaint, gives: PieceGives, state: ActorState, l: ActorLight, own: LitPart, i: u64, bent: PoseShape
@@ -419,7 +429,8 @@ priv fn LitTask.piece(
     if opacity <= 0.45f32 || paint.cutoff > 1.0f32 { return none }
     let light = gives.under(paint, state)
     if light.coverage <= 0.0f32 || light.sheer { return none }
-    let place = stand.place
+    let (place, world) = (stand.place, stand.world)
+    let along: Option<pe_math.Vec3> = .None
     let solid = shape.rest
     let offset: Option<PieceBounds> = .None
     let moved = false
@@ -429,6 +440,16 @@ priv fn LitTask.piece(
             place = row.place
             solid = BoxSpan { lo: row.bounds.lo, hi: row.bounds.hi }
             moved = true
+            // The boxes of a kept pose only move along. Those of a skin are fitted where the pose was made, but
+            // their colour is the one of this picture.
+            if row.drift is .Some(d) {
+                if shape.skinned {
+                    along = .Some(d.by)
+                    if posed.held_at(n.to_u64()) is .Some(from) { place = from; world = from }
+                } else {
+                    solid = BoxSpan { lo: solid.lo.add(d.by), hi: solid.hi.add(d.by) }
+                }
+            }
             if bent.weights is .Some(w) { if pose is .Some(p) { offset = .Some(bent.offset(p.weights[w])) } }
         }
     }
@@ -452,6 +473,7 @@ priv fn LitTask.piece(
     let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(place, false)) } else { .None }
     if !divides || stand.at + parts > stand.room {
         t.leaf(solid, shape.filled(.None, shape.rest, place, light.coverage), d, shape.rest, stance, false, from)
+        if along is .Some(by) { t.shift(from, by) }
         return (if divides { parts.to_u32() } else { NEVER_SPLIT }, false)
     }
     let shift = offset ?? PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
@@ -462,8 +484,9 @@ priv fn LitTask.piece(
             let joint = p.joints[start + j.joint.to_u64()]
             // One of no size hides what it moves.
             if no_size(joint) { continue }
-            t.leaf(BoxSpan { lo: j.span.lo.add(shift.lo), hi: j.span.hi.add(shift.hi) }.moved(stand.world.mul_mat4(joint)), j.covers * light.coverage, d, j.span, .None, false, from)
+            t.leaf(BoxSpan { lo: j.span.lo.add(shift.lo), hi: j.span.hi.add(shift.hi) }.moved(world.mul_mat4(joint)), j.covers * light.coverage, d, j.span, .None, false, from)
         }
+        if along is .Some(by) { t.shift(from, by) }
         return (parts.to_u32(), true)
     }
     for k in 0u64..parts {
@@ -732,9 +755,19 @@ priv fn ActorLight.boxes_around(l: ActorLight, own: LitPart, world: pe_math.Mat4
     for i in 0u64..pieces.len() {
         let b = PieceBounds {}
         let moves = pieces[i].posed && !(own.posed is .None)
-        if moves { if own.posed is .Some(n) { b = posed.row_of(n.to_u64(), i).bounds } } else { b = pieces[i].rest.moved(world) }
+        let drift: Option<PoseDrift> = .None
+        if moves {
+            if own.posed is .Some(n) {
+                let row = posed.row_of(n.to_u64(), i)
+                b = row.bounds
+                drift = row.drift
+            }
+        } else {
+            b = pieces[i].rest.moved(world)
+        }
         if pieces[i].wind is .Some(w) { b = blown_box(b, w, l.wind) }
         for by in [part.paints[i].displaces, part.paints[i].swells] { if by > 0.0f32 { b = b.grown(by) } }
+        if drift is .Some(d) { b = d.around(b) }
         all.join(b)
     }
     all
