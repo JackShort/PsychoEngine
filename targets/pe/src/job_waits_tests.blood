@@ -232,8 +232,43 @@ test "a wait over HTTP needs the token, and a wrong one is answered at once" {
         leave(mut r, mut b)
 
         // A job that nobody knows, and a time that is no number
-        assert job_wait_of(r.svc, engine.encode_daemon_request_envelope("x", r.svc.actor, "job.wait", "{\"session\":\"${r.session}\",\"job\":\"job_none\"}")) is .None
-        assert job_wait_of(r.svc, job_request(r, "x", "job.wait", "\"soon\"")) is .None
+        assert job_wait_of(r.svc, r.mcp, engine.encode_daemon_request_envelope("x", r.svc.actor, "job.wait", "{\"session\":\"${r.session}\",\"job\":\"job_none\"}")) is .None
+        assert job_wait_of(r.svc, r.mcp, job_request(r, "x", "job.wait", "\"soon\"")) is .None
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+/// `job.wait` as an MCP client calls it, through the tool `call`. `args` are those of the command.
+priv fn mcp_wait(session: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"name\":\"job.wait\",\"session\":\"${session}\",\"args\":${args}}}}"
+}
+
+test "an MCP client waits for a job too" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
+        let .Some(b) = visitor(mut r, .Http, 2u64) else { assert false; return }
+        let body = mcp_wait(r.session, "{\"job\":\"${r.job}\"}")
+        says_line(mut a, body)
+        b.c.rx.push_str("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:4178\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nAuthorization: Bearer ${WEB_TEST_TOKEN}\r\n\r\n${body}")
+        assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
+
+        // What is wrong is answered at once, and so is a tool that this client does not have yet.
+        assert job_wait_of(r.svc, r.mcp, mcp_wait(r.session, "{\"job\":\"job_none\"}")) is .None
+        assert job_wait_of(r.svc, r.mcp, mcp_wait(r.session, "{\"session\":\"${r.session}\",\"job\":\"${r.job}\"}")) is .None
+        assert job_wait_of(r.svc, r.mcp, "[${body}]") is .None
+        let tool = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"job_wait\",\"arguments\":{\"session\":\"${r.session}\",\"job\":\"${r.job}\"}}}"
+        assert job_wait_of(r.svc, r.mcp, tool) is .None
+        assert job_wait_of(r.svc, engine.McpServer.new(["job"], .None), tool) is .Some(_)
+
+        assert r.svc.jobs.complete_job(r.job, "{\"build\":\"b1\"}") is .Ok(_)
+        assert attend(mut r, mut a, true) == 1u64 && attend(mut r, mut b, true) == 1u64
+        let line = heard(a)
+        assert line.contains("\"id\":7") && line.contains("succeeded")
+        let page = heard(b)
+        assert page.starts_with("HTTP/1.1 200 OK\r\n") && page.contains("succeeded")
+        leave(mut r, mut a)
+        leave(mut r, mut b)
         let _ = try std.sys.Poll.close(mut r.poller)
     }
 }
