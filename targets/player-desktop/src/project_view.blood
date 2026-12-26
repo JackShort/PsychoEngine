@@ -59,10 +59,37 @@ priv fn read_textures(root: str, p: world.Project, format: art.BlockFormat, mut 
     out
 }
 
+/// The models of a look and of all its parts.
+priv fn models_in(v: world.VisualSpec, mut names: pe_codec.SortedMap<bool>) {
+    if v.kind == "model" { let _ = names.insert((v.asset ?? "").clone(), true) }
+    for i in 0u64..v.parts.len() { models_in(v.parts[i], mut names) }
+}
+
+/// The models that a project's looks name, from the files of its assets. Their textures join those
+/// of its surfaces.
+priv fn read_models(root: str, p: world.Project, mut textures: pe_render.Textures, mut issues: Vec<world.Issue>) -> pe_render.Library needs { std.sys.Fs } {
+    let out = pe_render.Library.none()
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].visual is .Some(v) { models_in(v, mut names) } }
+    for i in 0u64..names.len() {
+        let name = names.key_at(i) ?? ""
+        let lacks = |message: str| world.Issue { path: "assets/${name}", message: message.clone() }
+        let .Some(a) = p.assets.get_view(name) else { issues.push(lacks("there is no such asset")); continue }
+        if a.format != "model" { issues.push(lacks("a model in the format '${a.format}' has to be imported first, which this version cannot do yet")); continue }
+        let bytes = match move asset_bytes(root, a) {
+            .Ok(b) => move b
+            .Err(why) => { issues.push(lacks(why)); continue }
+        }
+        let all = out.add(name, bytes.view_of(), mut textures) catch { why => { issues.push(lacks("'${a.source}' is no model that this version reads: ${why}")); continue } }
+        if !all { issues.push(lacks("its maps finer than 512 texels are not drawn yet")) }
+    }
+    out
+}
+
 /// The picture of a project before play begins, with everything that it lacks. Its textures are for
-/// whoever can read files to add.
-pub fn project_picture(p: world.Project, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
-    let pe_render.Staged { lens, now, scenery, terrain, models, lamps, issues } = pe_render.Staged.of(p, width, height)
+/// whoever can read files to add, and so are the models in `library`.
+pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
+    let pe_render.Staged { lens, now, scenery, terrain, models, lamps, issues } = pe_render.Staged.of(p, library, width, height)
     let env = p.game.environment
     let weather = pe_atmosphere.Weather.default()
     weather.fog = env.fog
@@ -96,8 +123,12 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     for i in 0u64..read.issues.len() { lines.push("${read.issues[i].path}: ${read.issues[i].message}") }
     if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(lines, "\n")}") }
     let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
-    let (picture, lacks) = project_picture(read.project, cli.width, cli.height)
-    picture.textures = read_textures(root, read.project, card.texture_format(), mut lacks)
+    let missing = Vec.new<world.Issue>()
+    let textures = read_textures(root, read.project, card.texture_format(), mut missing)
+    let library = read_models(root, read.project, mut textures, mut missing)
+    let (picture, lacks) = project_picture(read.project, library, cli.width, cli.height)
+    picture.textures = move textures
+    for i in 0u64..missing.len() { lines.push("${missing[i].path}: ${missing[i].message}") }
     for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
     let made = card.view_scene(picture, 1073741824u64)
     card.close()

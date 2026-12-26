@@ -1,0 +1,118 @@
+/// The models from files that the looks of a project name, ready to stand in a picture.
+///
+/// Port of `Volume` and of the choice of levels in `crates/render/src/visual.rs`.
+namespace pe_render
+
+/// Around both.
+priv fn BoxSpan.joined(a: BoxSpan, b: BoxSpan) -> BoxSpan { BoxSpan { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) } }
+
+/// Whether a picture shows some of a box, or of what is up to `pad` metres around it.
+pub fn Sight.sees(s: Sight, e: BoxSpan, pad: f32) -> bool {
+    let (mid, half) = (e.middle().extend(1.0f32), e.hi.sub(e.lo).scale(0.5f32).add(pe_math.Vec3.splat(pad)))
+    let c = s.clip
+    let row = |i: u64| -> pe_math.Vec4 {
+        match i {
+            0u64 => pe_math.Vec4.new(c.x_axis.x, c.y_axis.x, c.z_axis.x, c.w_axis.x)
+            1u64 => pe_math.Vec4.new(c.x_axis.y, c.y_axis.y, c.z_axis.y, c.w_axis.y)
+            2u64 => pe_math.Vec4.new(c.x_axis.z, c.y_axis.z, c.z_axis.z, c.w_axis.z)
+            _ => pe_math.Vec4.new(c.x_axis.w, c.y_axis.w, c.z_axis.w, c.w_axis.w)
+        }
+    }
+    // The four sides, and what is behind the eye or beyond the far plane.
+    for (axis, way) in [(0u64, 1.0f32), (0u64, -1.0f32), (1u64, 1.0f32), (1u64, -1.0f32), (2u64, 1.0f32), (2u64, -1.0f32)] {
+        let plane = row(3u64).add(row(axis).scale(way))
+        if plane.dot(mid) < -plane.truncate().abs().dot(half) { return false }
+    }
+    true
+}
+
+/// What each piece of a model needs to know of its triangles.
+priv struct Bulk {
+    /// Around those that hang on no skin, over all levels
+    rest: BoxSpan
+    /// Around those that each joint of its skin moves
+    joints: Vec<BoxSpan>
+    /// Whether some of them do not show at all
+    holes: bool
+}
+
+pub struct LibraryModel {
+    pub file: art.ModelFile
+    /// The slot of each of its textures
+    slots: Vec<u32>
+    bulks: Vec<Bulk>
+}
+
+pub struct Library { models: pe_codec.SortedMap<LibraryModel> }
+
+pub fn Library.none() -> Library { Library { models: pe_codec.SortedMap.new<LibraryModel>() } }
+
+/// Adds the model in the bytes of a file, and its textures to those of the picture. Gives false if
+/// some of them have finer maps, which stay behind.
+pub fn Library.add(mut l: Library, name: str, bytes: [u8], mut textures: Textures) -> bool fails { art.ArtError } {
+    let file = art.ModelFile.read(bytes)?
+    let (slots, all) = (Vec.with_capacity<u32>(file.maps.len()), true)
+    for i in 0u64..file.maps.len() {
+        let (slot, whole) = textures.add_shared(file.maps[i].view_of())?
+        slots.push(slot)
+        all = all && whole
+    }
+    // One grid for all of its levels.
+    let most = pe_math.f32_max(art.pack_reach(file.stream.vertices.view_of()), art.pack_reach(file.detail.vertices.view_of()))
+    art.pack_snap_to(mut file.stream.vertices, most)
+    art.pack_snap_to(mut file.detail.vertices, most)
+    let bulks = Vec.with_capacity<Bulk>(file.model.pieces.len())
+    for i in 0u64..file.model.pieces.len() {
+        let p = file.model.pieces[i]
+        let bulk = Bulk { rest: BoxSpan { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }, joints: [], holes: false }
+        if p.skin is .Some(s) { bulk.joints = Vec.filled<BoxSpan>(file.model.rig.skins[s].joints.len(), BoxSpan.nothing()) }
+        bulk.measure(file.stream, file.model.range(.Base, i))
+        if !(file.model.detail is .None) {
+            for step in 0u64..(file.model.steps.len() + 1u64) { bulk.measure(file.detail, file.model.range(.Fine { step }, i)) }
+        }
+        bulks.push(move bulk)
+    }
+    let _ = l.models.insert(name.clone(), LibraryModel { file: move file, slots: move slots, bulks: move bulks })
+    all
+}
+
+priv fn Bulk.measure(mut b: Bulk, s: art.VisualStream, range: [u32; 2]) {
+    let first = range[0u64].to_u64()
+    for i in first..(first + range[1u64].to_u64()) {
+        let v = s.vertices[s.indices[i].to_u64()]
+        if v.color[3u64] < 2u8 { b.holes = true }
+        if b.joints.is_empty() { continue }
+        let at = pe_math.Vec3.from_array(v.pos)
+        for k in 0u64..4u64 {
+            if v.weights[k] == 0u8 { continue }
+            let j = v.joints[k].to_u64()
+            b.joints[j] = b.joints[j].with(at)
+        }
+    }
+}
+
+/// The box around a whole model, from where each of its pieces stands.
+fn LibraryModel.extent(m: LibraryModel, place: pe_math.Mat4, pose: world.RigPose) -> BoxSpan {
+    let all = BoxSpan.nothing()
+    for i in 0u64..m.bulks.len() {
+        let p = m.file.model.pieces[i]
+        let own = BoxSpan.nothing()
+        if p.skin is .Some(s) {
+            for j in 0u64..m.bulks[i].joints.len() {
+                let b = m.bulks[i].joints[j]
+                if b.lo.x <= b.hi.x { own = own.joined(b.moved(place.mul_mat4(pose.joints[pose.starts[s] + j]))) }
+            }
+            if own.lo.x > own.hi.x { own = BoxSpan { lo: place.w_axis.truncate(), hi: place.w_axis.truncate() } }
+        } else {
+            own = m.bulks[i].rest.moved(match p.node { .Some(n) => place.mul_mat4(pose.nodes[n]), .None => place })
+        }
+        all = all.joined(own)
+    }
+    all
+}
+
+/// How many pixels something is wide, a little more the closer one is to its surface.
+fn BoxSpan.pixels(e: BoxSpan, eye: pe_math.Vec3, s: Sight) -> f32 {
+    let r = e.radius()
+    2.0f32 * r * s.pixels / pe_math.f32_max(e.middle().distance(eye) - 0.3f32 * r, 0.05f32)
+}

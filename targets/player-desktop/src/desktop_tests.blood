@@ -310,7 +310,7 @@ priv fn small_scene() -> world.Reading {
 test "a picture of a project has every shape once and says what it lacks" {
     let read = small_scene()
     assert read.issues.is_empty()
-    let (picture, lacks) = project_picture(read.project, 480u32, 270u32)
+    let (picture, lacks) = project_picture(read.project, pe_render.Library.none(), 480u32, 270u32)
     assert lacks.is_empty()
     assert picture.lens.eye == pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32) && picture.lens.fov == 49.0f32
     assert picture.models.meshes.len() == 7u64 && picture.models.placed.len() == 7u64
@@ -330,13 +330,92 @@ test "a picture of a project has every shape once and says what it lacks" {
     let shore = p.game.terrain_or_default()
     shore.water = .Sea
     p.game.terrain = .Some(move shore)
-    let (more, missing) = project_picture(p, 480u32, 270u32)
+    let (more, missing) = project_picture(p, pe_render.Library.none(), 480u32, 270u32)
     assert more.models.meshes.len() == 7u64 && more.models.placed.len() == 8u64
     assert more.models.placed[7u64].mesh == more.models.placed[0u64].mesh && more.models.placed[7u64].tag != more.models.placed[0u64].tag
     let paths = Vec.new<str>()
     for i in 0u64..missing.len() { paths.push(missing[i].path.clone()) }
     assert std.text.join(paths, " ") == "game.terrain.water entities.glass.Visual.opacity"
     assert more.lamps.len() == 1u64 && more.lamps[0u64].id == "glass"
+}
+
+/// The file of a model of four upright squares, 1 m wide and beside each other: one that hangs on a
+/// node 2 m up, one that a joint holds there, one of glass and one that does not show. From 200
+/// pixels on it has twice the triangles.
+priv fn squares_model() -> Vec<u8> {
+    let (base, fine) = (art.VisualStream.new(), art.VisualStream.new())
+    let m = art.Model.none()
+    m.source = "model"
+    let ranges = Vec.new<[u32; 2]>()
+    for k in 0u32..4u32 {
+        let left = k.to_f32() * 1.2f32
+        for (x, y) in [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)] {
+            let v = art.ModelVertex.new(pe_math.Vec3.new(left + x, y, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+            v.color = if k == 3u32 { [255u8, 255u8, 255u8, 0u8] } else { [255u8, 255u8, 255u8, 255u8] }
+            base.vertices.push(v)
+            fine.vertices.push(v)
+        }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { base.indices.push(4u32 * k + i) }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 1u32, 3u32, 1u32, 2u32, 3u32] { fine.indices.push(4u32 * k + i) }
+        ranges.push([12u32 * k, 12u32])
+        let piece = art.Piece { first: 6u32 * k, count: 6u32, min: [left, 0.0f32, 0.0f32], max: [left + 1.0f32, 1.0f32, 0.0f32] }
+        piece.material.roughness = 0.9f32
+        piece.material.color = if k == 1u32 { [1.0f32, 0.0f32, 0.0f32, 1.0f32] } else { [0.0f32, 1.0f32, 0.0f32, 1.0f32] }
+        piece.material.blend = k == 2u32
+        if k == 0u32 { piece.node = .Some(0u64); piece.boxes = [[piece.min, piece.max]] }
+        if k == 1u32 { piece.skin = .Some(0u64) }
+        m.pieces.push(move piece)
+    }
+    m.detail = .Some(art.ModelDetail { page: 0u32, threshold: 200.0f32, ranges: move ranges })
+    let up = world.BoneTrs.identity()
+    up.translation = [0.0f32, 2.0f32, 0.0f32]
+    m.rig.nodes = [world.RigNode { name: "top", parent: .None, rest: up, matrix: .None }]
+    m.rig.skins = [world.RigSkin { joints: [0u64], inverse: [pe_math.Mat4.identity()] }]
+    art.ModelFile { model: move m, stream: move base, detail: move fine, maps: [] }.write()
+}
+
+/// The camera looks at those squares from `far` metres in front of them.
+priv fn squares_picture(library: pe_render.Library, far: f32) -> (pe_render.Picture, Vec<world.Issue>) {
+    let world.Reading { project: p, .. } = small_scene()
+    p.scene.entities.truncate(1u64)
+    let from = p.scene.entities[0u64].clone_entity()
+    from.transform.translation = [2.3f32, 62.0f32, far]
+    from.camera = .Some(world.CameraSpec { target: [2.3f32, 62.0f32, 0.0f32], fov: 49.0f32, near_meters: .None, far_meters: .None })
+    p.scene.entities[0u64] = move from
+    let e = p.scene.entities[0u64].clone_entity()
+    e.id = "squares"
+    e.camera = .None
+    e.transform.translation = [0.0f32, 60.0f32, 0.0f32]
+    e.transform.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("squares")
+    e.visual = .Some(move v)
+    p.scene.entities.push(move e)
+    project_picture(p, library, 480u32, 270u32)
+}
+
+test "a model from a file stands in a picture at the level for its size" {
+    let (library, textures) = (pe_render.Library.none(), pe_render.Textures.none())
+    let whole = library.add("squares", squares_model().view_of(), mut textures) catch { e => { assert "${e}" == ""; return } }
+    assert whole
+    assert textures.all.is_empty()
+    let (near, lacks) = squares_picture(library, 6.0f32)
+    assert lacks.len() == 1u64 && lacks[0u64].path == "entities.squares.Visual.asset" && lacks[0u64].message == "1 of its 4 pieces are see-through, and such are not drawn yet"
+    let all = near.models.placed
+    assert all.len() == 3u64 && near.models.meshes.len() == 1u64 && near.models.meshes[0u64].indices.len() == 48u64
+    assert all[0u64].part == .Some([0u32, 12u32]) && all[1u64].part == .Some([12u32, 12u32]) && all[2u64].part == .Some([36u32, 12u32])
+    // The node carries the first one, and the joint the second one.
+    assert std.f32.abs(all[0u64].place.w_axis.y - all[1u64].place.w_axis.y - 2.0f32) < 0.0001f32 && all[0u64].joints == 0u32 && all[1u64].joints == 1u32
+    assert near.models.joints.len() == 1u64 && near.models.joints[0u64].w_axis.y == 2.0f32
+    assert !all[0u64].look.holes && all[2u64].look.holes
+    assert all[0u64].piece == .Some(0u32) && near.models.pieces.len() == 4u64 && near.models.pieces[0u64].solids.len() == 1u64
+
+    let (far, _) = squares_picture(library, 60.0f32)
+    assert far.models.meshes[0u64].indices.len() == 24u64 && far.models.placed[1u64].part == .Some([6u32, 6u32])
+    // One that nothing in the project holds is named.
+    let (none, missing) = squares_picture(pe_render.Library.none(), 6.0f32)
+    assert none.models.placed.is_empty() && missing.len() == 1u64 && missing[0u64].message == "this model could not be read"
 }
 
 /// The file of a surface: red above, blue below, without relief, dull and no metal.
@@ -378,7 +457,7 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
         let worn = match p.scene.entities[3u64].visual { .Some(v) => v.clone_visual(), .None => world.VisualSpec.default() }
         worn.material = .Some("band")
         p.scene.entities[3u64].visual = .Some(move worn)
-        let (picture, _) = project_picture(p, 480u32, 270u32)
+        let (picture, _) = project_picture(p, pe_render.Library.none(), 480u32, 270u32)
         picture.textures.format = b.texture_format()
         for slot in [3u32, 40u32] {
             let own = world.SurfaceSlot { slot, flags: 32u32 }
@@ -388,6 +467,20 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
         }
         assert picture.textures.all.len() == 2u64 && picture.textures.all[0u64].mean.x > 0.25f32 && picture.textures.all[0u64].mean.y < 0.02f32
         let made = b.view_scene(picture, 1073741824u64)
+        // Squares from a file: green on a node, red on a joint, and one that nobody sees.
+        let library = pe_render.Library.none()
+        let _ = library.add("squares", squares_model().view_of(), mut picture.textures)?
+        let (squares, _) = squares_picture(library, 6.0f32)
+        match b.view_scene(squares, 1073741824u64) {
+            .Err(why) => assert why == "drawn"
+            .Ok(seen) => {
+                // One is 49 pixels wide, and their middle is at 2.3 m.
+                let at = |x: u64| (120u64 * 480u64 + x) * 4u64
+                let (green, red, gone, sky) = (at(155u64), at(213u64), at(328u64), at(400u64))
+                assert seen.rgba[green + 1u64] > seen.rgba[green] + 40u8 && seen.rgba[red] > seen.rgba[red + 1u64] + 40u8
+                assert seen.rgba[gone + 2u64] > seen.rgba[gone] && std.i32.abs(seen.rgba[gone + 2u64].to_i32() - seen.rgba[sky + 2u64].to_i32()) < 12i32
+            }
+        }
         // Without a single model as well.
         picture.models = pe_render.Models.none()
         let bare = b.view_scene(picture, 1073741824u64)

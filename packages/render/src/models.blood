@@ -21,16 +21,24 @@ pub struct Look {
     pub metallic: f32 = 0.0f32
     /// How much rain wets it
     pub wetness: f32 = 1.0f32
-    /// `Shading.packed` with the wind above it
-    pub coat: u32 = 0u32
+    /// `Shading.packed` from bit 8 up, with the wind above it
+    pub shading: u32 = 0u32
+    /// What `Shading.pack_slab` makes of a coat or sheen beyond that
+    pub slab: Option<[u32; 4]> = .None
+    /// The code that lights it
+    pub program: SurfaceProgram = SurfaceProgram.Plain
     pub texture: u32 = NO_TEXTURE
     /// The mean colour of that texture, linear
     pub mean: pe_math.Vec3 = pe_math.Vec3.one()
+    /// The slot of what glows on it
+    pub glow_map: u32 = NO_TEXTURE
     pub repeat: f32 = 1.0f32
     /// Scale and offset of its texture coordinates
     pub uv: pe_math.Vec4 = pe_math.Vec4.new(1.0f32, 1.0f32, 0.0f32, 0.0f32)
     /// The least alpha that shows
     pub cutoff: f32 = 0.0f32
+    /// Whether some of it does not show
+    pub holes: bool = false
     pub decals: bool = true
 }
 
@@ -39,6 +47,12 @@ pub struct Look {
 pub struct Placed {
     /// Which of the meshes
     pub mesh: u32
+    /// First index and count of the part of it that stands here, if not all does
+    pub part: Option<[u32; 2]> = .None
+    /// Which of `Models.pieces` that is, if it comes from a file
+    pub piece: Option<u32> = .None
+    /// One more than the number of its first joint, or 0 without any
+    pub joints: u32 = 0u32
     pub place: pe_math.Mat4
     /// The same for all parts of an object, and never 0
     pub tag: u32
@@ -53,6 +67,10 @@ pub struct Placed {
 pub struct Models {
     pub meshes: Vec<art.PrimitiveMesh>
     pub placed: Vec<Placed>
+    /// Where the joints of skins move their vertices
+    pub joints: Vec<pe_math.Mat4> = Vec.new<pe_math.Mat4>()
+    /// What the pieces of models from files are to bounced light
+    pub pieces: Vec<LightShape> = Vec.new<LightShape>()
 }
 
 pub fn Models.none() -> Models { Models { meshes: [], placed: [] } }
@@ -64,8 +82,9 @@ priv fn push_row(mut out: Vec<u8>, r: pe_math.Vec4) {
     push_word(mut out, std.f32.to_bits(r.w))
 }
 
-/// One object as the shaders read it. `old` is where it stood in the last picture.
-pub fn push_object(mut out: Vec<u8>, p: Placed, old: pe_math.Mat4) {
+/// One object as the shaders read it. `old` is where it stood in the last picture, and `row` one
+/// more than the number of its row among the shapes, which also say where its slab is.
+pub fn push_object(mut out: Vec<u8>, p: Placed, old: pe_math.Mat4, row: u32) {
     for m in [p.place, old] {
         push_row(mut out, pe_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x))
         push_row(mut out, pe_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y))
@@ -74,16 +93,16 @@ pub fn push_object(mut out: Vec<u8>, p: Placed, old: pe_math.Mat4) {
     let look = p.look
     push_row(mut out, look.color.extend(look.opacity))
     push_row(mut out, look.glow.extend(look.cutoff))
-    push_row(mut out, pe_math.Vec4.new(look.roughness, look.metallic, look.repeat, 0.0f32))
+    push_row(mut out, pe_math.Vec4.new(look.roughness, look.metallic, look.repeat, if p.casts { 0.0f32 } else { -1.0f32 }))
     let dry = std.f32.round((1.0f32 - pe_math.f32_clamp(look.wetness, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
     push_word(mut out, (p.tag & 0xffffffu32) | (dry << 24u32))
-    push_word(mut out, 0u32)
-    push_word(mut out, (look.texture & 255u32) | (look.coat << 8u32))
-    push_word(mut out, NO_TEXTURE & 255u32)
+    push_word(mut out, p.joints)
+    push_word(mut out, (look.texture & 255u32) | look.shading)
+    push_word(mut out, (look.glow_map & 255u32) | (row << 8u32))
     push_row(mut out, look.uv)
     push_word(mut out, 0u32)
     push_word(mut out, 0u32)
-    push_word(mut out, ((look.texture >> 8u32) & 15u32) << 16u32 | ((NO_TEXTURE >> 8u32) & 15u32) << 20u32 | (if look.decals { 0u32 } else { OBJ_FLAG_NO_DECALS }))
+    push_word(mut out, ((look.texture >> 8u32) & 15u32) << 16u32 | ((look.glow_map >> 8u32) & 15u32) << 20u32 | (if look.decals { 0u32 } else { OBJ_FLAG_NO_DECALS }))
     push_word(mut out, 0u32)
 }
 
@@ -95,10 +114,37 @@ struct Crowd {
     numbers: pe_gpu_abi.Buffer
     joints: pe_gpu_abi.Buffer
     deltas: pe_gpu_abi.Buffer
-    /// First index, index count, first object and object count of each draw
-    draws: Vec<[u32; 4]>
+    draws: Vec<Run>
     /// The same for what throws a shadow
-    casts: Vec<[u32; 4]>
+    casts: Vec<Run>
+}
+
+/// Objects that one draw shows.
+@derive(Copy)
+struct Run {
+    /// First index and count
+    part: [u32; 2]
+    /// First object and count
+    objects: [u32; 2]
+    program: SurfaceProgram
+    holes: bool
+}
+
+/// What stands in the same place of a shader and of its buffers can be one draw.
+priv fn Placed.same_run(a: Placed, b: Placed) -> bool {
+    a.mesh == b.mesh && a.part == b.part && a.look.program == b.look.program && a.look.holes == b.look.holes
+}
+
+/// The order of the draws: by program, then by part of a mesh. Of the same part those that throw a
+/// shadow come first, so that these are one run too.
+priv fn Placed.before(a: Placed, b: Placed) -> bool {
+    let key = |p: Placed| -> [u32; 6] {
+        let part = p.part ?? [0u32; 2]
+        [p.look.program.index().to_u32(), if p.look.holes { 1u32 } else { 0u32 }, p.mesh, part[0u64], part[1u64], if p.casts { 0u32 } else { 1u32 }]
+    }
+    let (x, y) = (key(a), key(b))
+    for i in 0u64..6u64 { if x[i] != y[i] { return x[i] < y[i] } }
+    false
 }
 
 priv fn push_words(mut out: Vec<u8>, words: [u32]) {
@@ -106,53 +152,72 @@ priv fn push_words(mut out: Vec<u8>, words: [u32]) {
 }
 
 fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.AbiError } {
-    // All meshes are packed as one, which shares groups between small ones.
+    // Stable, so that objects of a run keep the order that they were given in.
+    let order = [i for i in 0u64..m.placed.len()]
+    order.sort_by(|a: u64, b: u64| if m.placed[a].before(m.placed[b]) { std.Ordering.Less } else if m.placed[b].before(m.placed[a]) { std.Ordering.Greater } else { std.Ordering.Equal })
+    // All meshes are packed as one, which shares groups between small ones. Only the parts that
+    // stand somewhere go along.
     let (all, wanted) = (Vec.new<art.ModelVertex>(), Vec.new<u32>())
-    let spans = Vec.new<[u32; 2]>()
+    let (bases, given) = (Vec.with_capacity<u32>(m.meshes.len()), Vec.filled<bool>(m.meshes.len(), false))
+    for i in 0u64..m.placed.len() { given[m.placed[i].mesh.to_u64()] = true }
     for i in 0u64..m.meshes.len() {
-        let mesh = m.meshes[i]
-        let base = all.len().to_u32()
-        spans.push([wanted.len().to_u32(), mesh.indices.len().to_u32()])
+        bases.push(all.len().to_u32())
+        if !given[i] { continue }
         // On the grid of its own size, so that a mesh looks the same beside any other.
-        let vertices = Vec.with_capacity<art.ModelVertex>(mesh.vertices.len())
-        vertices.append_copy(mesh.vertices)
+        let vertices = Vec.with_capacity<art.ModelVertex>(m.meshes[i].vertices.len())
+        vertices.append_copy(m.meshes[i].vertices)
         art.pack_snap(mut vertices)
         all.append_copy(vertices)
-        for j in 0u64..mesh.indices.len() { wanted.push(base + mesh.indices[j]) }
+    }
+    let (objects, numbers, rows) = (Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    let (draws, casts) = (Vec.new<Run>(), Vec.new<Run>())
+    let last: Option<u64> = .None
+    for n in 0u64..order.len() {
+        let one = m.placed[order[n]]
+        let mesh = m.meshes[one.mesh.to_u64()]
+        let part = one.part ?? [0u32, mesh.indices.len().to_u32()]
+        if part[1u64] == 0u32 { continue }
+        let count = (objects.len() / OBJECT_BYTES).to_u32()
+        let follows = match last { .Some(l) => m.placed[l].same_run(one), .None => false }
+        if !follows {
+            let run = Run { part: [wanted.len().to_u32(), part[1u64]], objects: [count, 0u32], program: one.look.program, holes: one.look.holes }
+            for j in part[0u64]..(part[0u64] + part[1u64]) { wanted.push(bases[one.mesh.to_u64()] + mesh.indices[j.to_u64()]) }
+            draws.push(run)
+            if one.casts { casts.push(run) }
+        }
+        last = .Some(order[n])
+        draws[draws.len() - 1u64].objects[1u64] += 1u32
+        if one.casts { casts[casts.len() - 1u64].objects[1u64] += 1u32 }
+        let row = 0u32
+        if one.look.slab is .Some(slab) {
+            // A row of no shapes that names the row with the slab.
+            row = (rows.len() / 16u64).to_u32() + 1u32
+            push_words(mut rows, [0u32, 0u32, 0x80000000u32 | (row + 1u32), 0u32])
+            push_words(mut rows, slab)
+        }
+        push_object(mut objects, one, one.place, row)
+        push_word(mut numbers, count)
     }
     let (words, packed) = art.pack_card(all.view_of(), wanted.view_of())
     let (vertices, indices) = (Vec.with_capacity<u8>(words.len() * 4u64), Vec.with_capacity<u8>(packed.len() * 4u64))
     push_words(mut vertices, words.view_of())
     push_words(mut indices, packed.view_of())
-    // Objects of the same mesh stand together, so that one draw shows them all.
-    let (objects, numbers) = (Vec.new<u8>(), Vec.new<u8>())
-    let (draws, casts) = (Vec.new<[u32; 4]>(), Vec.new<[u32; 4]>())
-    let count: u32 = 0u32
-    for i in 0u64..spans.len() {
-        let (start, length) = (spans[i][0u64], spans[i][1u64])
-        let first = count
-        // First those that throw a shadow, so that these are one run too.
-        for throws in [true, false] {
-            for j in 0u64..m.placed.len() {
-                let one = m.placed[j]
-                if one.mesh.to_u64() != i || one.casts != throws { continue }
-                push_object(mut objects, one, one.place)
-                push_word(mut numbers, count)
-                count += 1u32
-            }
-            if throws && count > first && length > 0u32 { casts.push([start, length, first, count - first]) }
-        }
-        if count > first && length > 0u32 { draws.push([start, length, first, count - first]) }
-    }
-    // The shaders want room for one object, even if there is none.
+    // The shaders want room for one of each, even if there is none.
     if objects.is_empty() { objects = Vec.filled<u8>(OBJECT_BYTES, 0u8) }
+    if rows.is_empty() { rows = Vec.filled<u8>(16u64, 0u8) }
+    // Where a joint is and where it was in the last picture
+    let joints = Vec.with_capacity<u8>(m.joints.len() * 128u64)
+    for i in 0u64..m.joints.len() {
+        for _ in 0u64..2u64 { for x in m.joints[i].to_cols_array() { push_word(mut joints, std.f32.to_bits(x)) } }
+    }
+    if joints.is_empty() { joints = Vec.filled<u8>(128u64, 0u8) }
     Crowd {
         vertices: k.filled(.Geometry, "model vertices", gpu.BUF_STORAGE, vertices.view_of())?
         indices: k.filled(.Geometry, "model indices", gpu.BUF_INDEX, indices.view_of())?
         objects: k.filled(.Geometry, "visual instances", gpu.BUF_STORAGE, objects.view_of())?
         numbers: k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, numbers.view_of())?
-        joints: k.buffer(.Geometry, "no joints", 128u64, gpu.BUF_STORAGE)?
-        deltas: k.buffer(.Geometry, "no blend shapes", 16u64, gpu.BUF_STORAGE)?
+        joints: k.filled(.Geometry, "visual joints", gpu.BUF_STORAGE, joints.view_of())?
+        deltas: k.filled(.Geometry, "blend shapes", gpu.BUF_STORAGE, rows.view_of())?
         draws: move draws
         casts: move casts
     }
@@ -164,6 +229,11 @@ fn crowd_layout() -> Vec<pe_gpu_abi.VertexLayout> {
     out
 }
 
+fn Crowd.has(c: Crowd, what: |Run| -> bool) -> bool {
+    for i in 0u64..c.draws.len() { if what(c.draws[i]) { return true } }
+    false
+}
+
 /// The buffers that every shader of a model fetches from.
 fn Crowd.entries(c: Crowd, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
     to.push(whole(14u32, c.joints))
@@ -172,15 +242,19 @@ fn Crowd.entries(c: Crowd, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
     to.push(whole(60u32, c.vertices))
 }
 
-/// Draws `runs`, which are its `draws` or its `casts`.
-fn Crowd.draw(c: Crowd, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, runs: [[u32; 4]]) {
-    if runs.is_empty() { return }
-    e.set_render_pipeline(pipeline)
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
-    e.set_vertex_buffer(0u32, c.numbers, 0u32, 0u32)
-    e.set_index_buffer(c.indices, .U32, 0u32, 0u32)
+/// Draws those of `runs`, which are its `draws` or its `casts`, that `fit`.
+fn Crowd.draw(c: Crowd, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, runs: [Run], fit: |Run| -> bool) {
+    let bound = false
     for i in 0u64..runs.len() {
         let d = runs[i]
-        e.draw_indexed(d[1u64], d[3u64], d[0u64], 0i32, d[2u64])
+        if !fit(d) { continue }
+        if !bound {
+            e.set_render_pipeline(pipeline)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+            e.set_vertex_buffer(0u32, c.numbers, 0u32, 0u32)
+            e.set_index_buffer(c.indices, .U32, 0u32, 0u32)
+            bound = true
+        }
+        e.draw_indexed(d.part[1u64], d.objects[1u64], d.part[0u64], 0i32, d.objects[0u64])
     }
 }

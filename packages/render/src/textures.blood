@@ -16,7 +16,12 @@ pub struct Textures {
 }
 
 pub struct Texture {
-    pub own: world.SurfaceSlot
+    pub slot: u32
+    /// `art.MAT_FLAG_…`
+    pub flags: u32
+    /// Names the file of a texture that came with a model, which others can share. Empty for a
+    /// surface of the project.
+    pub digest: str
     /// What `art.prepare_material` made of its tile
     pub packet: Vec<u8>
     /// Its mean colour, linear
@@ -42,8 +47,31 @@ pub fn Textures.add(mut t: Textures, file: [u8], own: world.SurfaceSlot) -> bool
     if tiles[tiles.len() - 1u64].packet_end < file.len() { all = false }
     let packet = art.prepare_material(file[tile.packet_start..tile.packet_end], t.format, .None)?
     let small = art.decode_material_tile(file, tiles[0u64])?
-    t.all.push(Texture { own, packet: move packet, mean: mean_color(small.color.view_of()) })
+    t.all.push(Texture { slot: own.slot, flags: own.flags, digest: "", packet: move packet, mean: mean_color(small.color.view_of()) })
     all
+}
+
+/// Adds a texture that came with a model, in the first slot that is free, and gives that slot. The
+/// surfaces of the project have to be there already, since theirs are given. Of equal files there
+/// is only one. The second value is false if finer maps stayed behind.
+pub fn Textures.add_shared(mut t: Textures, file: [u8]) -> (u32, bool) fails { art.ArtError } {
+    let digest = pe_codec.digest(file)
+    let taken = Vec.filled<bool>(art.MAX_LAYERS, false)
+    for i in 0u64..t.all.len() {
+        if t.all[i].digest == digest { return (t.all[i].slot, true) }
+        taken[t.all[i].slot.to_u64()] = true
+    }
+    let slot = 0u64
+    while slot < taken.len() && taken[slot] { slot += 1u64 }
+    if slot == taken.len() { fail .LimitExceeded("more textures than fit") }
+    let tiles = art.parse_material_stream(file)?
+    if tiles.is_empty() { fail .InvalidData("a texture without tiles") }
+    let own = world.SurfaceSlot { slot: tiles[0u64].slot, flags: tiles[0u64].flags }
+    let all = t.add(file, own)?
+    let n = t.all.len() - 1u64
+    t.all[n].slot = slot.to_u32()
+    t.all[n].digest = move digest
+    (slot.to_u32(), all)
 }
 
 /// The mean of texels weighted by their opacity, linear with the square for the curve.
@@ -72,7 +100,7 @@ priv fn rise(lo: f32, hi: f32, x: f32) -> f32 {
 fn Textures.color_ground(t: Textures, mut frame: FrameBlock, land: pe_math.Vec4) {
     let tile = |slot: u32| -> Option<pe_math.Vec3> {
         for i in 0u64..t.all.len() {
-            if t.all[i].own.slot == slot && t.all[i].own.flags & art.MAT_FLAG_MODEL == 0u32 { return .Some(t.all[i].mean) }
+            if t.all[i].slot == slot && t.all[i].digest.is_empty() && t.all[i].flags & art.MAT_FLAG_MODEL == 0u32 { return .Some(t.all[i].mean) }
         }
         .None
     }
@@ -116,9 +144,9 @@ fn Wear.new(mut k: Keeper, t: Textures, blank: pe_gpu_abi.ImageView) -> Wear fai
     let heads = Vec.new<art.PreparedMaterialHeader>()
     for i in 0u64..t.all.len() {
         let packet = t.all[i].packet.view_of()
-        let head = art.prepared_material_header(packet, packet.len()) catch { _ => fail TextureError { slot: t.all[i].own.slot } }
-        if head.format != t.format || head.edge > TEXTURE_EDGE { fail TextureError { slot: head.slot } }
-        if head.slot >= slices { slices = head.slot + 1u32 }
+        let head = art.prepared_material_header(packet, packet.len()) catch { _ => fail TextureError { slot: t.all[i].slot } }
+        if head.format != t.format || head.edge > TEXTURE_EDGE { fail TextureError { slot: t.all[i].slot } }
+        if t.all[i].slot >= slices { slices = t.all[i].slot + 1u32 }
         heads.push(head)
     }
     let (color, response) = (blank, blank)
@@ -141,11 +169,11 @@ fn Wear.new(mut k: Keeper, t: Textures, blank: pe_gpu_abi.ImageView) -> Wear fai
                     let bytes = t.format.bytes(side, side)
                     // The card takes whole blocks, even where a level is smaller than one.
                     let (width, high) = if t.format.compressed() { (if side < 4u32 { 4u32 } else { side }, (side + 3u32) / 4u32) } else { (side, side) }
-                    k.dev.write_image(image, level, [0u32, 0u32, head.slot], [width, width, 1u32], (bytes / high.to_u64()).to_u32(), high, t.all[i].packet.view_of()[at..(at + bytes)])?
+                    k.dev.write_image(image, level, [0u32, 0u32, t.all[i].slot], [width, width, 1u32], (bytes / high.to_u64()).to_u32(), high, t.all[i].packet.view_of()[at..(at + bytes)])?
                     at += bytes
                 }
             }
-            rows[head.slot.to_u64()] = [head.edge.to_f32(), missing.to_f32(), (head.flags & 255u32).to_f32(), TEXTURE_EDGE.to_f32()]
+            rows[t.all[i].slot.to_u64()] = [head.edge.to_f32(), missing.to_f32(), (head.flags & 255u32).to_f32(), TEXTURE_EDGE.to_f32()]
         }
     }
     let table = Vec.with_capacity<u8>(rows.len() * 16u64)

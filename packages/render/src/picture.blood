@@ -193,12 +193,21 @@ fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, ShaderError,
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
     let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, true)?
     let sun = SunShadows.new(mut k, p.tier.sun_shadow())?
+    // A mesh of which only pieces are shown needs no boxes.
+    let shapes = [LightShape { rest: BoxSpan.nothing(), solids: [], paint: pe_math.Vec3.one() } for _ in 0u64..p.models.meshes.len()]
+    let known = Vec.filled<bool>(shapes.len(), false)
+    for i in 0u64..p.models.placed.len() {
+        let n = p.models.placed[i].mesh.to_u64()
+        if known[n] || !(p.models.placed[i].piece is .None) { continue }
+        known[n] = true
+        shapes[n] = LightShape.of(p.models.meshes[n])
+    }
     let traced = if p.traces && !p.tier.is_compact() { TracedScene.new(p.scenery, p.models) } else { TracedScene.none() }
     let rows = traced.take_rows()
     let bounced = BouncedLight.new(mut k, lamps.cells, p.terrain, p.ground(), p.volumes.clone(), still_boxes(p.still.view_of(), traced.mesh.covered.view_of()).view_of(), p.tier, MOST_LAYERS, std.pod.vec_as_bytes<art.RayRow>(rows))?
     Light {
         lamps: move lamps, sun: move sun, sky, bounced: move bounced
-        boxes: LightBoxes.new(), shapes: [LightShape.of(p.models.meshes[i]) for i in 0u64..p.models.meshes.len()], traced: move traced
+        boxes: LightBoxes.new(), shapes: move shapes, traced: move traced
     }
 }
 
@@ -372,7 +381,7 @@ fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Bu
 /// Everything that throws a shadow, into the map that is open.
 fn ShadowCast.draw(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], scenery: Scenery, crowd: Crowd) {
     scenery.draw(mut e, c.scenery[of], groups[0u64], scenery.casts.view_of())
-    crowd.draw(mut e, c.models[of], groups[1u64], crowd.casts.view_of())
+    crowd.draw(mut e, c.models[of], groups[1u64], crowd.casts.view_of(), |_r: Run| true)
 }
 
 /// Decides the maps of the sun and enters them into the frame of a picture, the `count`th.
@@ -399,7 +408,14 @@ fn look_around(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, f
     light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())?
     let others = light.traced.enter(mut f, traces)
     light.boxes.begin()
-    for i in 0u64..p.models.placed.len() { light.boxes.put(p.models.placed[i], light.shapes[p.models.placed[i].mesh.to_u64()], traces && light.traced.covers(i)) }
+    for i in 0u64..p.models.placed.len() {
+        let one = p.models.placed[i]
+        let covered = traces && light.traced.covers(i)
+        match one.piece {
+            .Some(n) => light.boxes.put(one, p.models.pieces[n.to_u64()], covered)
+            .None => light.boxes.put(one, light.shapes[one.mesh.to_u64()], covered)
+        }
+    }
     light.boxes.settle()
     let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
     light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh, others }, p.terrain, p.ground(), light.boxes, [], rows.view_of())?

@@ -34,9 +34,9 @@ pub struct Onset {
 priv struct Surfaces {
     absent: u32
     scenery: pe_gpu_abi.RenderPipeline
-    models: pe_gpu_abi.RenderPipeline
     scenery_group: pe_gpu_abi.BindGroup
-    models_group: pe_gpu_abi.BindGroup
+    /// Of each program that some model needs
+    models: Vec<(SurfaceProgram, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
 }
 
 pub struct Painter {
@@ -60,9 +60,10 @@ pub struct Painter {
     reads: Vec<pe_gpu_abi.BindGroupEntry>
     surfaces: Surfaces
     casters: ShadowCast
-    /// Depth of the ground and of models
+    /// Depth of the ground, of whole models and of those with holes
     coverage: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     solid: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     sky: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     /// What the rays of bounced light are lit with
     bounce: pe_gpu_abi.BindGroup
@@ -84,11 +85,16 @@ priv fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u
 
 priv fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) -> Surfaces fails { pe_gpu_abi.AbiError } {
     let scenery = forward_pipeline(mut d, signals, module, "scenery", "surface", .Surface, absent, scenery_layout())?
-    let models = forward_pipeline(mut d, signals, module, signals.lit_vertex(), "model_surface", .Surface, absent, crowd_layout())?
     let all = [reads[i] for i in 0u64..reads.len()]
     let scenery_group = drawing(mut d, scenery, 0u32, all.view_of())?
     crowd.entries(mut all)
-    Surfaces { absent, scenery, models, scenery_group, models_group: drawing(mut d, models, 0u32, all.view_of())? }
+    let models = Vec.new<(SurfaceProgram, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>()
+    for program in SurfaceProgram.all() {
+        if !crowd.has(|r: Run| r.program == program) { continue }
+        let made = forward_pipeline(mut d, signals, module, signals.lit_vertex(), program.entry_point(), .Surface, absent, crowd_layout())?
+        models.push((program, made, drawing(mut d, made, 0u32, all.view_of())?))
+    }
+    Surfaces { absent, scenery, scenery_group, models: move models }
 }
 
 /// The program that puts pictures together. Making a finer picture than the input and smoothing
@@ -148,6 +154,12 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     crowd.entries(mut solid_entries)
     let solid_group = drawing(mut k.dev, solid, 0u32, solid_entries.view_of())?
+    let pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = .None
+    if crowd.has(|r: Run| r.holes) {
+        let made = forward_pipeline(mut k.dev, signals, module, signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
+        solid_entries.append_copy([sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])
+        pierced = .Some((made, drawing(mut k.dev, made, 0u32, solid_entries.view_of())?))
+    }
 
     let contact = Contact.new(mut k, screen, width, height, [
         whole(0u32, frame), view(2u32, canvas.motion), view(3u32, canvas.depth), view(8u32, light.sun.pair), sampler(34u32, samplers.nearer),
@@ -204,7 +216,7 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
-        coverage: (coverage, coverage_group), solid: (solid, solid_group), sky: (sky, sky_group), bounce, contact, near, glossy: move glossy
+        coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), bounce, contact, near, glossy: move glossy
         compose: (compose, [compose_group, compose_more]), together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
         present: (present, [ends[0u64], ends[1u64]]), pixels: .None
     }
@@ -286,9 +298,13 @@ priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     let (coverage, coverage_group) = t.coverage
     let (solid, solid_group) = t.solid
     t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
-    t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of())
+    t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of(), |r: Run| !r.holes)
+    if t.pierced is .Some((pierced, pierced_group)) { t.crowd.draw(mut e, pierced, pierced_group, t.crowd.draws.view_of(), |r: Run| r.holes) }
     t.scenery.draw(mut e, t.surfaces.scenery, t.surfaces.scenery_group, t.scenery.runs.view_of())
-    t.crowd.draw(mut e, t.surfaces.models, t.surfaces.models_group, t.crowd.draws.view_of())
+    for i in 0u64..t.surfaces.models.len() {
+        let (program, pipeline, group) = t.surfaces.models[i]
+        t.crowd.draw(mut e, pipeline, group, t.crowd.draws.view_of(), |r: Run| r.program == program)
+    }
     let (sky, sky_group) = t.sky
     e.set_render_pipeline(sky)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
