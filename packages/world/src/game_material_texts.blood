@@ -1,0 +1,911 @@
+/// The parts in WGSL from which `game_material_shader.blood` builds the shader of a material that a
+/// game writes itself. They are the same bytes as in the Rust build, comments included, because the
+/// digest of a shader is the key under which its programs are kept.
+namespace world
+
+/// What every such material may call. All names begin with `oe_`, so that none meets one of the
+/// renderer.
+pub const MATERIAL_STDLIB: str = r#"// PsychoEngine Programmable Material Standard Library (pure WGSL, zero globals).
+// All helper symbols are prefixed with `oe_` to avoid colliding with `global.wgsl`
+// or `main.wgsl`. Fragment-only helpers (`oe_bump_height`, `oe_sample`,
+// `oe_triplanar`, `oe_depth_fade`, `oe_bend_scene`) are injected by the host shader wrapper for fragment stages.
+
+struct MaterialInput {
+    base: vec3f,
+    normal: vec3f,
+    geo_normal: vec3f,
+    position: vec3f,
+    uv: vec2f,
+    view_dir: vec3f,
+    roughness: f32,
+    metallic: f32,
+    ao: f32,
+    opacity: f32,
+    seconds: f32,
+    wetness: f32,
+    vertex_color: vec4f,
+}
+
+struct MaterialOutput {
+    base: vec3f,
+    normal_tangent: vec3f,
+    normal_world: vec3f,
+    roughness: f32,
+    metallic: f32,
+    ao: f32,
+    emission: vec3f,
+    opacity: f32,
+    coat_weight: f32,
+    coat_roughness: f32,
+    sheen_weight: f32,
+    sheen_roughness: f32,
+}
+
+struct OETexSample {
+    base: vec3f,
+    alpha: f32,
+    normal_tangent: vec3f,
+    roughness: f32,
+    metallic: f32,
+}
+
+fn oe_surface(p: MaterialInput) -> MaterialOutput {
+    return MaterialOutput(
+        p.base,
+        vec3f(0.0, 0.0, 1.0),
+        vec3f(0.0),
+        p.roughness,
+        p.metallic,
+        p.ao,
+        vec3f(0.0),
+        p.opacity,
+        -1.0,
+        -1.0,
+        -1.0,
+        -1.0,
+    );
+}
+
+fn oe_hash1(x: f32) -> f32 {
+    var p = fract(x * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+fn oe_hash2(p: vec2f) -> f32 {
+    var p3 = fract(vec3f(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn oe_hash22(p: vec2f) -> vec2f {
+    var p3 = fract(vec3f(p.xyx) * vec3f(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn oe_hash3(p: vec3f) -> f32 {
+    var p3 = fract(p * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn oe_hash33(p: vec3f) -> vec3f {
+    var p3 = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+fn oe_noise2(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = oe_hash2(i);
+    let b = oe_hash2(i + vec2f(1.0, 0.0));
+    let c = oe_hash2(i + vec2f(0.0, 1.0));
+    let d = oe_hash2(i + vec2f(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn oe_noise3(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = oe_hash3(i + vec3f(0.0, 0.0, 0.0));
+    let n100 = oe_hash3(i + vec3f(1.0, 0.0, 0.0));
+    let n010 = oe_hash3(i + vec3f(0.0, 1.0, 0.0));
+    let n110 = oe_hash3(i + vec3f(1.0, 1.0, 0.0));
+    let n001 = oe_hash3(i + vec3f(0.0, 0.0, 1.0));
+    let n101 = oe_hash3(i + vec3f(1.0, 0.0, 1.0));
+    let n011 = oe_hash3(i + vec3f(0.0, 1.0, 1.0));
+    let n111 = oe_hash3(i + vec3f(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+// Three noises that know nothing of each other, for little more than the price of one.
+fn oe_noise33(p: vec3f) -> vec3f {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n00 = mix(oe_hash33(i), oe_hash33(i + vec3f(1.0, 0.0, 0.0)), u.x);
+    let n10 = mix(oe_hash33(i + vec3f(0.0, 1.0, 0.0)), oe_hash33(i + vec3f(1.0, 1.0, 0.0)), u.x);
+    let n01 = mix(oe_hash33(i + vec3f(0.0, 0.0, 1.0)), oe_hash33(i + vec3f(1.0, 0.0, 1.0)), u.x);
+    let n11 = mix(oe_hash33(i + vec3f(0.0, 1.0, 1.0)), oe_hash33(i + vec3f(1.0, 1.0, 1.0)), u.x);
+    return mix(mix(n00, n10, u.y), mix(n01, n11, u.y), u.z);
+}
+
+fn oe_fbm2(p: vec2f, octaves: u32) -> f32 {
+    let oct = clamp(octaves, 1u, 8u);
+    let rot = mat2x2f(0.8, 0.6, -0.6, 0.8);
+    var q = p;
+    var amp = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= oct {
+            break;
+        }
+        sum += amp * oe_noise2(q);
+        norm += amp;
+        q = rot * q * 2.02 + vec2f(17.13, 31.71);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn oe_fbm3(p: vec3f, octaves: u32) -> f32 {
+    let oct = clamp(octaves, 1u, 8u);
+    var q = p;
+    var amp = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= oct {
+            break;
+        }
+        sum += amp * oe_noise3(q);
+        norm += amp;
+        q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn oe_fbm33(p: vec3f, octaves: u32) -> vec3f {
+    let oct = clamp(octaves, 1u, 8u);
+    var q = p;
+    var amp = 0.5;
+    var sum = vec3f(0.0);
+    var norm = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= oct {
+            break;
+        }
+        sum += amp * oe_noise33(q);
+        norm += amp;
+        q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn oe_ridged_fbm2(p: vec2f, octaves: u32) -> f32 {
+    let oct = clamp(octaves, 1u, 8u);
+    let rot = mat2x2f(0.8, 0.6, -0.6, 0.8);
+    var q = p;
+    var amp = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= oct {
+            break;
+        }
+        let ridge = 1.0 - abs(oe_noise2(q) * 2.0 - 1.0);
+        sum += amp * (ridge * ridge);
+        norm += amp;
+        q = rot * q * 2.05 + vec2f(23.1, 11.9);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+fn oe_voronoi2(p: vec2f) -> vec3f {
+    let n = floor(p);
+    let f = fract(p);
+    var md = 8.0;
+    var mr = vec2f(0.0);
+    var mg = vec2f(0.0);
+    for (var k = 0u; k < 9u; k += 1u) {
+        let g = vec2f(f32(i32(k % 3u) - 1), f32(i32(k / 3u) - 1));
+        let o = oe_hash22(n + g);
+        let r = g + o - f;
+        let d = dot(r, r);
+        if d < md {
+            md = d;
+            mr = r;
+            mg = g;
+        }
+    }
+    var edge_d = 8.0;
+    for (var k = 0u; k < 9u; k += 1u) {
+        let g = vec2f(f32(i32(k % 3u) - 1), f32(i32(k / 3u) - 1));
+        let o = oe_hash22(n + g);
+        let r = g + o - f;
+        let diff = r - mr;
+        if dot(diff, diff) > 1e-5 {
+            edge_d = min(edge_d, dot(0.5 * (mr + r), normalize(diff)));
+        }
+    }
+    let cell_id = oe_hash2(n + mg);
+    return vec3f(sqrt(max(md, 0.0)), max(edge_d, 0.0), cell_id);
+}
+
+fn oe_voronoi3(p: vec3f) -> vec2f {
+    let n = floor(p);
+    let f = fract(p);
+    var md = 8.0;
+    var mg = vec3f(0.0);
+    for (var k = 0u; k < 27u; k += 1u) {
+        let g = vec3f(
+            f32(i32(k % 3u) - 1),
+            f32(i32((k / 3u) % 3u) - 1),
+            f32(i32(k / 9u) - 1),
+        );
+        let o = oe_hash33(n + g);
+        let r = g + o - f;
+        let d = dot(r, r);
+        if d < md {
+            md = d;
+            mg = g;
+        }
+    }
+    let cell_id = oe_hash3(n + mg);
+    return vec2f(sqrt(max(md, 0.0)), cell_id);
+}
+
+fn oe_checker(uv: vec2f, scale: f32) -> f32 {
+    let c = floor(uv * scale);
+    let s = c.x + c.y;
+    return abs(s - 2.0 * floor(s * 0.5));
+}
+
+fn oe_brick(uv: vec2f, ratio: vec2f, mortar: f32) -> vec3f {
+    let r = max(ratio, vec2f(1e-4));
+    let scaled = uv * r;
+    let row = floor(scaled.y);
+    let stagger = abs(row - 2.0 * floor(row * 0.5)) * 0.5;
+    let cell_uv = vec2f(scaled.x + stagger, scaled.y);
+    let cell = floor(cell_uv);
+    let f = fract(cell_uv);
+    let mx = clamp(mortar * min(1.0, r.x / r.y), 0.0, 0.48);
+    let my = clamp(mortar * min(1.0, r.y / r.x), 0.0, 0.48);
+    let half_m = vec2f(mx, my) * 0.5;
+    let soft = max(vec2f(0.005), half_m * 0.25);
+    let edge = min(f, vec2f(1.0) - f);
+    let mask_xy = smoothstep(half_m - soft, half_m + soft, edge);
+    let brick_mask = select(mask_xy.x * mask_xy.y, 1.0, mortar <= 1e-5);
+    let brick_hash = oe_hash2(cell);
+    return vec3f(brick_mask, row, brick_hash);
+}
+
+fn oe_stripes(x: f32, duty: f32, softness: f32) -> f32 {
+    let d = clamp(duty, 0.0, 1.0);
+    if d <= 0.0 {
+        return 0.0;
+    }
+    if d >= 1.0 {
+        return 1.0;
+    }
+    let dist = abs(fract(x) - 0.5);
+    let half_d = d * 0.5;
+    let s = clamp(softness, 1e-5, 0.5) * 0.5;
+    return 1.0 - smoothstep(max(0.0, half_d - s), min(0.5, half_d + s), dist);
+}
+
+fn oe_blend_normals(a: vec3f, b: vec3f) -> vec3f {
+    let t = normalize(a + vec3f(0.0, 0.0, 1e-6)) + vec3f(0.0, 0.0, 1.0);
+    let u = normalize(b + vec3f(0.0, 0.0, 1e-6)) * vec3f(-1.0, -1.0, 1.0);
+    return normalize(t * dot(t, u) - u * t.z + vec3f(0.0, 0.0, 1e-6));
+}
+
+fn oe_bump_from_grad(dh_du: f32, dh_dv: f32, strength: f32) -> vec3f {
+    let s = clamp(strength, -8.0, 8.0);
+    return normalize(vec3f(-dh_du * s, dh_dv * s, 1.0));
+}
+
+fn oe_fresnel(n: vec3f, v: vec3f, power: f32) -> f32 {
+    let nn = normalize(n + vec3f(0.0, 0.0, 1e-6));
+    let nv = normalize(v + vec3f(0.0, 0.0, 1e-6));
+    let ndv = clamp(dot(nn, nv), 0.0, 1.0);
+    return pow(1.0 - ndv, max(power, 0.01));
+}
+
+fn oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return vec2f(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
+}
+
+fn oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32 {
+    let span = in_hi - in_lo;
+    let safe = select(span, 1e-6, abs(span) < 1e-6);
+    let t = clamp((x - in_lo) / safe, 0.0, 1.0);
+    return mix(out_lo, out_hi, t);
+}
+
+struct VertexInput {
+    position: vec3f,
+    local_position: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    vertex_color: vec4f,
+    object_origin: vec3f,
+    seconds: f32,
+    wind: f32,
+    vertex_index: u32,
+}
+
+struct VertexOutput {
+    offset: vec3f,
+    normal_world: vec3f,
+}
+
+fn oe_vertex(v: VertexInput) -> VertexOutput {
+    return VertexOutput(vec3f(0.0), vec3f(0.0));
+}
+"#
+
+/// The parameters of all materials in a frame. No base points past the end, so nothing is clamped.
+priv const PARAM_TABLE: str = r#"struct OEMaterialParamTable { data: array<vec4f> }
+@group(0) @binding(16) var<storage, read> oe_mat_params: OEMaterialParamTable;
+"#
+
+/// For fragment stages alone: they take slopes.
+priv const BUMP_AND_TRIPLANAR: str = r#"
+fn oe_bump_height(height: f32, uv: vec2f, strength: f32) -> vec3f {
+    let hx = dpdx(height);
+    let hy = dpdy(height);
+    let ds = dpdx(uv);
+    let dt = dpdy(uv);
+    let uv_len2 = dot(ds, ds) + dot(dt, dt);
+    if uv_len2 < 1e-12 {
+        return vec3f(0.0, 0.0, 1.0);
+    }
+    let uv_scale = max(sqrt(uv_len2), 1e-6);
+    let dsn = ds / uv_scale;
+    let dtn = dt / uv_scale;
+    let det_n = dsn.x * dtn.y - dsn.y * dtn.x;
+    let abs_det = abs(det_n);
+    if abs_det < 1e-5 {
+        return vec3f(0.0, 0.0, 1.0);
+    }
+    let inv_det = select(-1.0, 1.0, det_n >= 0.0) / (max(abs_det, 1e-6) * uv_scale);
+    let dh_du = clamp((dtn.y * hx - dsn.y * hy) * inv_det, -64.0, 64.0);
+    let dh_dv = clamp((-dtn.x * hx + dsn.x * hy) * inv_det, -64.0, 64.0);
+    return oe_bump_from_grad(dh_du, dh_dv, strength);
+}
+
+fn oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample {
+    let an = abs(normalize(n + vec3f(0.0, 1e-6, 0.0)));
+    let pw = pow(max(an, vec3f(1e-4)), vec3f(max(1.0, sharpness)));
+    let w = pw / max(pw.x + pw.y + pw.z, 1e-6);
+    let sx = oe_sample(slot, p.zy * scale);
+    let sy = oe_sample(slot, p.xz * scale);
+    let sz = oe_sample(slot, p.xy * scale);
+    let base = sx.base * w.x + sy.base * w.y + sz.base * w.z;
+    let alpha = sx.alpha * w.x + sy.alpha * w.y + sz.alpha * w.z;
+    let roughness = sx.roughness * w.x + sy.roughness * w.y + sz.roughness * w.z;
+    let metallic = sx.metallic * w.x + sy.metallic * w.y + sz.metallic * w.z;
+    let nt = normalize(
+        sx.normal_tangent * w.x + sy.normal_tangent * w.y + sz.normal_tangent * w.z
+            + vec3f(0.0, 0.0, 1e-6),
+    );
+    return OETexSample(base, alpha, nt, roughness, metallic);
+}
+"#
+
+/// Metres along the view axis from the surface to the solid scene behind it. The entry point
+/// `transparent` sets it if the material asks. Any other pass keeps the far value.
+priv const SCENE_GAP: str = r#"   if textureDimensions(scene_depth).x>1u{oe_scene_gap=camera_axial(textureLoad(scene_depth,vec2i(v.pos.xy),0))-1./v.pos.w;}"#
+
+priv const DEPTH_FADE: str = r#"
+var<private> oe_scene_gap: f32 = 1e9;
+fn oe_depth_fade(metres: f32) -> f32 {
+    return clamp(oe_scene_gap / max(metres, 1e-4), 0.0, 1.0);
+}
+var<private> oe_scene_bend: vec2f = vec2f(0.0);
+fn oe_bend_scene(metres: vec2f) {
+    oe_scene_bend = metres;
+}
+"#
+
+/// Hands the shift that the surface asked for to the entry point `transparent`. The far side of a
+/// one-sided surface would shift the same copy of the picture once more, so it does not draw.
+priv const SCENE_BEND: str = r#"   bend=oe_scene_bend;
+   if (v.custom_mat.z&1u)==0u&&dot(facing,f.eye.xyz-v.p)<=0.{discard;}"#
+
+/// Calls the material and `shining`, for programs without the code that lights a surface.
+priv const UNLIT: str = r#"   if !oe_has(oe_lit) {
+        let shown = shown_model(v, facing, px, py, ux, uy, nx, ny);
+        let told = oe_custom_surface(MaterialInput(
+            shown.base, shown.n, facing, opening_place(v.p), shown.uv, shown.V,
+            shown.rough, shown.metal, shown.ao, shown.veil, f.eye.w, shown.wetness, v.albedo,
+        ), oe_unpack_params(v.custom_mat.y));
+        var bend = vec2f(0.0);
+        /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+        // Only the debug views show the normal.
+        var n = shown.n;
+        if f.settings.z != 0u {
+            let nt = normalize(told.normal_tangent + vec3f(0.0, 0.0, 1e-6));
+            if dot(told.normal_world, told.normal_world) > 1e-6 {
+                n = normalize(told.normal_world);
+            } else if dot(nt.xy, nt.xy) > 1e-8 {
+                n = cotangent(n, clamp(nt.xy, vec2f(-0.99), vec2f(0.99)), px, py, ux, uy);
+            }
+            if (v.custom_mat.z & 1u) != 0u {
+                n = select(n, -n, dot(n, shown.V) < 0.0);
+            }
+        }
+        let light = clamp(told.emission, vec3f(0.0), vec3f(64.0)) + clamp(told.base, vec3f(0.0), vec3f(1.0));
+        return shining(v, shown, n, light, sat(told.opacity), sat(told.ao), coverage, bend, ux, uy);
+    }"#
+
+priv const SAMPLE_SURFACE: str = r#"
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
+    if slot < MATERIAL_COUNT && surfaces.layer[slot].x > 0.0 {
+        let s = baked_grad(slot, uv, du, dv);
+        let d = s.detail;
+        let z = sqrt(max(0.035, 1.0 - dot(d, d)));
+        return OETexSample(s.base, s.alpha, vec3f(d.x, d.y, z), s.roughness, s.metal);
+    }
+    return OETexSample(vec3f(1.0), 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
+}
+"#
+
+/// A baked surface has no scene behind it.
+priv const SAMPLE_BAKE: str = r#"
+fn oe_depth_fade(metres: f32) -> f32 {
+    return 1.0;
+}
+fn oe_bend_scene(metres: vec2f) {}
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
+    if slot < bake_layers.x {
+        let dim = vec2f(textureDimensions(bake_rgb, 0));
+        let span = max(length(du * dim), length(dv * dim));
+        let lod = max(0.0, log2(max(1.0, span)));
+        let tex = textureSampleLevel(bake_rgb, bake_sampler, uv, i32(slot), lod);
+        let nrm = textureSampleLevel(bake_orm, bake_sampler, uv, i32(slot), lod);
+        let d = max(vec2f(-1.0), (nrm.xy * 255.0 - 128.0) / 127.0);
+        let z = sqrt(max(0.035, 1.0 - dot(d, d)));
+        return OETexSample(tex.rgb * tex.rgb, tex.a, vec3f(d.x, d.y, z), nrm.z, nrm.w);
+    }
+    return OETexSample(vec3f(1.0), 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
+}
+"#
+
+priv const MOVE_VISUAL: str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(opening_place(o.p), shape.point, disp_n, o.uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
+        let _oe_wpo_out = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params);
+        var _oe_wpo_off = _oe_wpo_out.offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        o.p += _oe_wpo_off;
+        o.pos = f.clip * vec4f(o.p, 1.0);
+        if dot(_oe_wpo_out.normal_world, _oe_wpo_out.normal_world) > 1e-6 {
+            o.n = normalize(_oe_wpo_out.normal_world);
+        }
+        let _oe_wpo_old_in = VertexInput(opening_place(old_p), shape.previous, old_disp_n, o.uv, v.color, opening_place(old[3].xyz), f.view.w, f.weather.x, index);
+        let _oe_wpo_old_out = oe_custom_vertex(_oe_wpo_old_in, _oe_wpo_params);
+        var _oe_wpo_old_off = _oe_wpo_old_out.offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_old_len = length(_oe_wpo_old_off);
+            if _oe_wpo_old_len > _oe_wpo_max { _oe_wpo_old_off *= _oe_wpo_max / _oe_wpo_old_len; }
+        }
+        o.old = f.previous * vec4f(old_p + _oe_wpo_old_off, 1.0);
+    }"#
+
+priv const MOVE_DEPTH: str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(opening_place(p), point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
+        var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        p += _oe_wpo_off;
+    }"#
+
+priv const MOVE_SHADOW: str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(opening_place(swayed), point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
+        var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        swayed += _oe_wpo_off;
+    }"#
+
+priv const DRAW_SURFACE: str = r#"    var oe_cm_id = v.custom_mat.x;
+    var oe_cm_base = v.custom_mat.y;
+    var oe_cm_flags = v.custom_mat.z;
+    if oe_cm_id == 0u && kind == 1u {
+        let oe_cm_hdr = oe_mat_params.data[0];
+        oe_cm_id = bitcast<u32>(oe_cm_hdr.x);
+        oe_cm_base = bitcast<u32>(oe_cm_hdr.y);
+        oe_cm_flags = bitcast<u32>(oe_cm_hdr.z);
+    }
+    if oe_cm_id != 0u {
+        let oe_cm_in = MaterialInput(
+            base,
+            n,
+            normalize(v.n + vec3f(1e-15)),
+            opening_place(v.p),
+            uv,
+            V,
+            rough,
+            metal,
+            ao,
+            veil,
+            f.eye.w,
+            wetness,
+            v.albedo,
+        );
+        let oe_cm_out = oe_custom_surface(oe_cm_in, oe_unpack_params(oe_cm_base));
+        base = clamp(oe_cm_out.base, vec3f(0.0), vec3f(1.0));
+        rough = clamp(oe_cm_out.roughness, 0.04, 1.0);
+        metal = sat(oe_cm_out.metallic);
+        ao = sat(oe_cm_out.ao);
+        custom_emission += clamp(oe_cm_out.emission, vec3f(0.0), vec3f(64.0));
+        custom_alpha = sat(oe_cm_out.opacity);
+        if dot(oe_cm_out.normal_world, oe_cm_out.normal_world) > 1e-6 {
+            n = normalize(oe_cm_out.normal_world);
+        } else {
+            let oe_cm_nt = normalize(oe_cm_out.normal_tangent + vec3f(0.0, 0.0, 1e-6));
+            if dot(oe_cm_nt.xy, oe_cm_nt.xy) > 1e-8 {
+                n = cotangent(n, clamp(oe_cm_nt.xy, vec2f(-0.99), vec2f(0.99)), dx, dy, ds, dt);
+            }
+        }
+        if oe_cm_out.coat_weight >= 0.0 {
+            custom_coat.x = sat(oe_cm_out.coat_weight);
+        }
+        if oe_cm_out.coat_roughness >= 0.0 {
+            custom_coat.y = sat(oe_cm_out.coat_roughness);
+        }
+        if oe_cm_out.sheen_weight >= 0.0 {
+            custom_sheen.x = sat(oe_cm_out.sheen_weight);
+        }
+        if oe_cm_out.sheen_roughness >= 0.0 {
+            custom_sheen.y = sat(oe_cm_out.sheen_roughness);
+        }
+        if (oe_cm_flags & 4u) != 0u {
+            custom_unlit = true;
+            custom_emission += base;
+            base = vec3f(0.0);
+            rough = 1.0;
+            metal = 0.0;
+        }
+        if (oe_cm_flags & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
+    }"#
+
+/// For a material that only cuts or moves
+priv const DRAW_PLAIN: str = r#"    if v.custom_mat.x != 0u {
+        if (v.custom_mat.z & 4u) != 0u {
+            custom_unlit = true;
+            custom_emission += base;
+            base = vec3f(0.0);
+            rough = 1.0;
+            metal = 0.0;
+        }
+        if (v.custom_mat.z & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
+    }"#
+
+/// What stands before and after the call that gives the opacity, in the test for coverage
+priv const CUT_BEFORE: str = r#"       if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {
+           let oe_cm_gn = normalize(v.n + vec3f(1e-15));
+           let oe_cm_v = normalize(f.eye.xyz - v.p + vec3f(1e-15));
+           let oe_cm_in = MaterialInput(
+               v.albedo.rgb,
+               oe_cm_gn,
+               oe_cm_gn,
+               opening_place(v.p),
+               v.uv,
+               oe_cm_v,
+               1.0 - f32(v.props.x & 255u) / 255.0,
+               f32(v.props.y & 255u) / 255.0,
+               1.0,
+               coverage,
+               f.eye.w,
+               f.storm.z * v.data.z,
+               v.albedo,
+           );
+           let oe_cm_alpha = "#
+
+priv const CUT_AFTER: str = r#";
+           if oe_cm_alpha < v.dye.w { discard; }
+       }"#
+
+/// The same in the maps of shadows
+priv const CUT_SHADOW_BEFORE: str = r#"    if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {
+        let oe_cm_in = MaterialInput(
+            vec3f(1.0),
+            vec3f(0.0, 1.0, 0.0),
+            vec3f(0.0, 1.0, 0.0),
+            opening_place(v.p),
+            v.uv,
+            normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+            0.5,
+            0.0,
+            1.0,
+            coverage,
+            f.eye.w,
+            f.storm.z,
+            vec4f(1.0),
+        );
+        let oe_cm_alpha = "#
+
+priv const CUT_SHADOW_AFTER: str = r#";
+        if oe_cm_alpha < v.opacity.y { discard; }
+    }"#
+
+/// The same for the soft shadow of a layer
+priv const HAZE_BEFORE: str = r#"    let oe_cm_in = MaterialInput(
+        vec3f(1.0),
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(0.0, 1.0, 0.0),
+        opening_place(v.p),
+        v.uv,
+        normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+        0.5,
+        0.0,
+        1.0,
+        alpha,
+        f.eye.w,
+        f.storm.z,
+        vec4f(vec3f(1.0), alpha),
+    );
+    alpha = "#
+
+priv const HAZE_AFTER: str = r#";"#
+
+/// The same three for all materials of a project in one shader, around the cases of a `switch`
+priv const ALL_SURFACE_BEFORE: str = r#"    var oe_cm_id = v.custom_mat.x;
+    var oe_cm_base = v.custom_mat.y;
+    var oe_cm_flags = v.custom_mat.z;
+    if oe_cm_id == 0u && kind == 1u {
+        let oe_cm_hdr = oe_mat_params.data[0];
+        oe_cm_id = bitcast<u32>(oe_cm_hdr.x);
+        oe_cm_base = bitcast<u32>(oe_cm_hdr.y);
+        oe_cm_flags = bitcast<u32>(oe_cm_hdr.z);
+    }
+    if oe_cm_id != 0u {
+        let oe_cm_in = MaterialInput(
+            base,
+            n,
+            normalize(v.n + vec3f(1e-15)),
+            opening_place(v.p),
+            uv,
+            V,
+            rough,
+            metal,
+            ao,
+            veil,
+            f.eye.w,
+            wetness,
+            v.albedo,
+        );
+        var oe_cm_out = oe_surface(oe_cm_in);
+        var oe_cm_wrote = false;
+        switch oe_cm_id {
+"#
+
+priv const ALL_SURFACE_AFTER: str = r#"            default: {}
+        }
+        if oe_cm_wrote {
+            base = clamp(oe_cm_out.base, vec3f(0.0), vec3f(1.0));
+            rough = clamp(oe_cm_out.roughness, 0.04, 1.0);
+            metal = sat(oe_cm_out.metallic);
+            ao = sat(oe_cm_out.ao);
+            custom_emission += clamp(oe_cm_out.emission, vec3f(0.0), vec3f(64.0));
+            custom_alpha = sat(oe_cm_out.opacity);
+            if dot(oe_cm_out.normal_world, oe_cm_out.normal_world) > 1e-6 {
+                n = normalize(oe_cm_out.normal_world);
+            } else {
+                let oe_cm_nt = normalize(oe_cm_out.normal_tangent + vec3f(0.0, 0.0, 1e-6));
+                if dot(oe_cm_nt.xy, oe_cm_nt.xy) > 1e-8 {
+                    n = cotangent(n, clamp(oe_cm_nt.xy, vec2f(-0.99), vec2f(0.99)), dx, dy, ds, dt);
+                }
+            }
+            if oe_cm_out.coat_weight >= 0.0 {
+                custom_coat.x = sat(oe_cm_out.coat_weight);
+            }
+            if oe_cm_out.coat_roughness >= 0.0 {
+                custom_coat.y = sat(oe_cm_out.coat_roughness);
+            }
+            if oe_cm_out.sheen_weight >= 0.0 {
+                custom_sheen.x = sat(oe_cm_out.sheen_weight);
+            }
+            if oe_cm_out.sheen_roughness >= 0.0 {
+                custom_sheen.y = sat(oe_cm_out.sheen_roughness);
+            }
+            if (oe_cm_flags & 4u) != 0u {
+                custom_unlit = true;
+                custom_emission += base;
+                base = vec3f(0.0);
+                rough = 1.0;
+                metal = 0.0;
+            }
+        }
+        if (oe_cm_flags & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
+    }"#
+
+priv const ALL_CUT_BEFORE: str = r#"       if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {
+           let oe_cm_gn = normalize(v.n + vec3f(1e-15));
+           let oe_cm_v = normalize(f.eye.xyz - v.p + vec3f(1e-15));
+           let oe_cm_in = MaterialInput(
+               v.albedo.rgb,
+               oe_cm_gn,
+               oe_cm_gn,
+               opening_place(v.p),
+               v.uv,
+               oe_cm_v,
+               1.0 - f32(v.props.x & 255u) / 255.0,
+               f32(v.props.y & 255u) / 255.0,
+               1.0,
+               coverage,
+               f.eye.w,
+               f.storm.z * v.data.z,
+               v.albedo,
+           );
+           var oe_cm_alpha = coverage;
+           switch v.custom_mat.x {
+"#
+
+priv const ALL_CUT_AFTER: str = r#"               default: {}
+           }
+           if oe_cm_alpha < v.dye.w { discard; }
+       }"#
+
+priv const ALL_SHADOW_BEFORE: str = r#"    if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {
+        let oe_cm_in = MaterialInput(
+            vec3f(1.0),
+            vec3f(0.0, 1.0, 0.0),
+            vec3f(0.0, 1.0, 0.0),
+            opening_place(v.p),
+            v.uv,
+            normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+            0.5,
+            0.0,
+            1.0,
+            coverage,
+            f.eye.w,
+            f.storm.z,
+            vec4f(1.0),
+        );
+        var oe_cm_alpha = coverage;
+        switch v.custom_mat.x {
+"#
+
+priv const ALL_SHADOW_AFTER: str = r#"            default: {}
+        }
+        if oe_cm_alpha < v.opacity.y { discard; }
+    }"#
+
+/// A shader of its own that paints a material into textures
+priv const BAKE_HEAD: str = r#"struct OEBakeUniform {
+    tile_scale: f32,
+    seconds: f32,
+    wetness: f32,
+    param_base: u32,
+    base_color: vec4f,
+    pbr: vec4f,
+}
+
+struct OEMaterialParamTable {
+    data: array<vec4f, 2048>,
+}
+
+@group(0) @binding(0) var<uniform> bake: OEBakeUniform;
+@group(0) @binding(1) var<uniform> oe_mat_params: OEMaterialParamTable;
+@group(0) @binding(2) var bake_rgb: texture_2d_array<f32>;
+@group(0) @binding(3) var bake_orm: texture_2d_array<f32>;
+@group(0) @binding(4) var bake_sampler: sampler;
+@group(0) @binding(5) var<uniform> bake_layers: vec4u;
+
+"#
+
+priv const BAKE_BEFORE: str = r#"
+struct OEBakeVert {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+struct OEBakeOut {
+    @location(0) color_alpha: vec4f,
+    @location(1) normal_orm: vec4f,
+    @location(2) emission_ao: vec4f,
+}
+
+@vertex fn vs_bake(@builtin(vertex_index) vid: u32) -> OEBakeVert {
+    let uv = vec2f(f32((vid << 1u) & 2u), f32(vid & 2u));
+    return OEBakeVert(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
+}
+
+@fragment fn fs_bake(v: OEBakeVert) -> OEBakeOut {
+    let uv = v.uv * max(bake.tile_scale, 1e-4);
+    var base = bake.base_color.rgb;
+    var rough = clamp(bake.pbr.x, 0.04, 1.0);
+    var metal = clamp(bake.pbr.y, 0.0, 1.0);
+    var opacity = clamp(bake.pbr.z, 0.0, 1.0);
+    var base_nt = vec3f(0.0, 0.0, 1.0);
+    if bake.pbr.w >= 0.0 && bake.pbr.w < f32(bake_layers.x) {
+        let bs = oe_sample(u32(bake.pbr.w), uv);
+        base *= bs.base;
+        rough = clamp(rough * bs.roughness, 0.04, 1.0);
+        metal = clamp(metal * bs.metallic, 0.0, 1.0);
+        opacity *= bs.alpha;
+        base_nt = bs.normal_tangent;
+    }
+    let p = MaterialInput(
+        base,
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(uv.x, 0.0, uv.y),
+        uv,
+        vec3f(0.0, 1.0, 0.0),
+        rough,
+        metal,
+        1.0,
+        opacity,
+        bake.seconds,
+        bake.wetness,
+        vec4f(1.0),
+    );
+    let params = oe_unpack_params_1(bake.param_base);
+"#
+
+priv const BAKE_AFTER: str = r#"    var nt = oe_blend_normals(base_nt, normalize(o.normal_tangent + vec3f(0.0, 0.0, 1e-6)));
+    if dot(o.normal_world, o.normal_world) > 1e-6 {
+        let nw = normalize(o.normal_world);
+        nt = normalize(vec3f(nw.x, -nw.z, max(nw.y, 0.05)));
+    }
+    let base_rgb = sqrt(clamp(o.base, vec3f(0.0), vec3f(1.0)));
+    let out_alpha = clamp(o.opacity, 0.0, 1.0);
+    let out_rough = clamp(o.roughness, 0.04, 1.0);
+    let out_metal = clamp(o.metallic, 0.0, 1.0);
+    let out_ao = clamp(o.ao, 0.0, 1.0);
+    let out_em = max(o.emission, vec3f(0.0));
+    return OEBakeOut(
+        vec4f(base_rgb, out_alpha),
+        vec4f(0.5 + 0.5 * clamp(nt.xy, vec2f(-1.0), vec2f(1.0)), out_rough, out_metal),
+        vec4f(out_em, out_ao),
+    );
+}
+"#

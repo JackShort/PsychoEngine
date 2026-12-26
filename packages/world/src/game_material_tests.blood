@@ -1,0 +1,463 @@
+/// Tests of a game's own materials: their values, what an instance comes to, what is refused and
+/// with which words, and the code and rows that go to the graphics card. The digests, rows and
+/// messages come from the Rust build of commit 01d63e8e.
+namespace world
+
+priv fn texts_of(mut f: Fields, name: str, path: str, mut issues: Vec<Issue>) -> Vec<(str, Fields)> {
+    let out: Vec<(str, Fields)> = []
+    for (id, v) in move f.members(name) {
+        if Fields.of(move v, "${path}.${id}", mut issues) is .Some(own) { out.push((move id, move own)) }
+    }
+    out
+}
+
+/// A library from one text with the members `functions`, `masters` and `instances`.
+priv fn library_of(text: str) -> MaterialLibrary needs { std.test.Asserts } {
+    let issues: Vec<Issue> = []
+    let l = MaterialLibrary {}
+    if Fields.of_text(text, "", mut issues) is .Some(f) {
+        for (id, own) in move texts_of(mut f, "functions", "materialFunctions", mut issues) { let _ = l.functions.insert(move id, read_material_function(move own, mut issues)) }
+        for (id, own) in move texts_of(mut f, "masters", "materials", mut issues) { let _ = l.masters.insert(move id, read_master_material(move own, mut issues)) }
+        for (id, own) in move texts_of(mut f, "instances", "materialInstances", mut issues) { let _ = l.instances.insert(move id, read_material_instance(move own, mut issues)) }
+        f.end([], mut issues)
+    }
+    for i in issues { let _ = dbg("${i.path}: ${i.message}") }
+    assert issues.is_empty()
+    l
+}
+
+/// Why a library is refused, or nothing.
+priv fn refused_with(l: MaterialLibrary) -> str {
+    match (try l.check(["moss", "stone"])) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+priv fn takes(v: MaterialValue, kind: MaterialKind) -> bool { (try v.check_as(kind, .None, .None)) is .Ok(_) }
+
+/// Every mark of the renderer's shaders, each behind its name.
+priv fn all_marks() -> str {
+    let out = ""
+    for m in ["MATERIAL_DECLS", "MATERIAL_SURFACE", "MATERIAL_MASK", "SHADOW_MASK", "HAZE", "MATERIAL_VERTEX_VISUAL", "MATERIAL_VERTEX_DEPTH", "MATERIAL_VERTEX_SHADOW", "MATERIAL_COAT", "MATERIAL_SCENE_GAP", "MATERIAL_UNLIT", "MATERIAL_SCENE_BEND"] {
+        out.push("${m}:/*OE_CUSTOM_${m}*/\n")
+    }
+    out
+}
+
+test "a value has no zero below zero, and a colour may be a text or numbers" {
+    let minus = -0.0f32
+    assert MaterialValue.Scalar(minus).canonical() is .Scalar(v) && std.f32.to_bits(v) == 0u32
+    assert MaterialValue.Vec4([minus, 1.0f32, minus, 2.0f32]).canonical() is .Vec4(v) && std.f32.to_bits(v[0u64]) == 0u32 && std.f32.to_bits(v[2u64]) == 0u32
+    let orange: MaterialValue = .Text("#ff8000")
+    assert orange.linear_rgb() == (match parse_hex_color_linear("#ff8000") { .Ok(c) => .Some(c), .Err(_) => .None })
+    assert takes(orange, .Color)
+    assert takes(.Vec3([0.0f32, 1.0f32, 64.0f32]), .Color)
+    assert !takes(.Vec3([0.0f32, -0.1f32, 1.0f32]), .Color)
+    assert !takes(.Vec3([65.0f32, 0.0f32, 0.0f32]), .Color)
+    assert !takes(.Text("#fff"), .Color)
+    assert takes(.Text(""), .Surface)
+    assert takes(.Text("brick_wall"), .Surface)
+    assert !takes(.Text("bad space"), .Surface)
+    assert !takes(.Scalar(0.0f32 / 0.0f32), .Scalar)
+    assert !takes(.Scalar(2.0e6f32), .Scalar)
+    assert (try MaterialValue.Scalar(5.0f32).check_as(.Scalar, .Some(0.0f32), .Some(4.0f32))) is .Err(_)
+}
+
+test "numbers change evenly between two ticks, surfaces and misfits at once" {
+    assert MaterialValue.interpolate(.Scalar(1.0f32), .Scalar(3.0f32), .Scalar, 0.25f32) == .Scalar(1.5f32)
+    assert MaterialValue.interpolate(.Vec2([0.0f32, 4.0f32]), .Vec2([2.0f32, 0.0f32]), .Vec2, 0.5f32) == .Vec2([1.0f32, 2.0f32])
+    assert MaterialValue.interpolate(.Text("#000000"), .Text("#ffffff"), .Color, 0.5f32) == .Vec3([0.5f32, 0.5f32, 0.5f32])
+    assert MaterialValue.interpolate(.Text("tex_a"), .Text("tex_b"), .Surface, 0.25f32) == .Text("tex_b")
+    assert MaterialValue.interpolate(.Scalar(1.0f32), .Vec2([2.0f32, 3.0f32]), .Vec2, 0.5f32) == .Vec2([2.0f32, 3.0f32])
+    assert MaterialValue.interpolate(.Scalar(-0.0f32), .Scalar(-0.0f32), .Scalar, 0.5f32) is .Scalar(v) && std.f32.to_bits(v) == 0u32
+    assert MaterialValue.interpolate_untyped(.Text("#000000"), .Vec3([1.0f32, 1.0f32, 1.0f32]), 0.5f32) == .Vec3([0.5f32, 0.5f32, 0.5f32])
+    assert MaterialValue.interpolate_untyped(.Text("tex_a"), .Text("tex_b"), 0.5f32) == .Text("tex_b")
+    assert MaterialValue.interpolate_untyped(.Scalar(0.0f32), .Scalar(1.0f32), 0.5f32) == .Scalar(0.5f32)
+}
+
+priv const RUIN: str = "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}"
+
+test "an instance keeps what it does not say from its master" {
+    let l = library_of(RUIN)
+    assert refused_with(l) == ""
+    let .Some(m) = l.resolve("ruin_stone") else { assert false; return }
+    assert m.blend == .Masked && m.cutoff == 0.5f32 && m.two_sided && m.instance is .None
+    // The parameters come in the order of their names.
+    assert m.params[0u64] == .Text("moss") && m.params[1u64] == .Scalar(0.25f32)
+    let .Some(i) = l.resolve("wet_ruin_stone") else { assert false; return }
+    assert i.master == m.master && i.instance == .Some(0u64)
+    assert i.cutoff == 0.35f32 && i.wetness == .Some(0.85f32) && i.roughness == .Some(0.8f32)
+    assert i.params[1u64] == .Scalar(0.9f32)
+    assert l.surfaces() == ["moss", "stone"]
+    assert l.surfaces_of("wet_ruin_stone") == ["moss", "stone"]
+    assert l.resolve("stone") is .None
+}
+
+test "what a material moves its vertices by comes from the instance first" {
+    let l = library_of("{\"masters\":{\"flag\":{\"vertex\":\"return oe_vertex(v);\",\"maxDisplacementMeters\":1.25}},\"instances\":{\"more\":{\"parent\":\"flag\",\"maxDisplacementMeters\":2.5},\"same\":{\"parent\":\"flag\"}}}")
+    assert refused_with(l) == ""
+    let .Some(m) = l.masters.val_at_view(0u64) else { assert false; return }
+    assert m.programmed() && !m.has_fragment()
+    for (id, most) in [("flag", 1.25f32), ("more", 2.5f32), ("same", 1.25f32)] {
+        let .Some(r) = l.resolve(id) else { assert false; return }
+        assert r.max_displacement == .Some(most)
+    }
+    // An instance brings no code.
+    let issues: Vec<Issue> = []
+    if Fields.of_text("{\"parent\":\"flag\",\"vertex\":\"return oe_vertex(v);\"}", "materialInstances.bad", mut issues) is .Some(f) {
+        let _ = read_material_instance(move f, mut issues)
+    }
+    assert issues.len() == 1u64
+}
+
+/// What the checks are asked, and what they answer: nothing where the library is fine.
+priv const REFUSALS: [(str, str, str); 64] = [
+    ("a layer on surfaces", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}}}",
+        ""),
+    ("an instance of one", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}},\"instances\":{\"slush_dark\":{\"parent\":\"slush\"}}}",
+        ""),
+    ("a solid layer", "{\"masters\":{\"slush\":{\"blend\":\"opaque\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}}}",
+        "materials.slush: onSurface needs blend \"translucent\""),
+    ("a cut layer", "{\"masters\":{\"slush\":{\"blend\":\"masked\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}}}",
+        "materials.slush: onSurface needs blend \"translucent\""),
+    ("a layer without code", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true}}}",
+        "materials.slush: onSurface needs a surface hook that gives its opacity"),
+    ("an unlit layer", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\",\"unlit\":true}}}",
+        "materials.slush: onSurface takes the light of the surface under it, so it cannot be unlit"),
+    ("a layer with a shading", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\",\"shading\":{\"family\":\"clearcoat\"}}}}",
+        "materials.slush: onSurface takes the shading of the surface under it, so it cannot have its own"),
+    ("a solid instance of a layer", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}},\"instances\":{\"slush_dark\":{\"parent\":\"slush\",\"blend\":\"opaque\"}}}",
+        "materialInstances.slush_dark: its parent \"slush\" lies on surfaces (onSurface), so blend, unlit and shading cannot change"),
+    ("an unlit instance of a layer", "{\"masters\":{\"slush\":{\"blend\":\"translucent\",\"onSurface\":true,\"surface\":\"var o = oe_surface(p); o.opacity = 0.5; return o;\"}},\"instances\":{\"slush_dark\":{\"parent\":\"slush\",\"unlit\":true}}}",
+        "materialInstances.slush_dark: its parent \"slush\" lies on surfaces (onSurface), so blend, unlit and shading cannot change"),
+    ("a master and its instance", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        ""),
+    ("a master with the ID of a surface", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}},\"stone\":{}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.stone: ID collides with an existing surface asset"),
+    ("an instance with the ID of its master", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}},\"ruin_stone\":{\"parent\":\"ruin_stone\"}}}",
+        "materials.ruin_stone: ID collides with an existing materialInstance"),
+    ("an instance with the ID of a surface", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}},\"moss\":{\"parent\":\"ruin_stone\"}}}",
+        "materialInstances.moss: ID collides with an existing surface asset"),
+    ("an orphan", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}},\"orphan\":{\"parent\":\"nonexistent\"}}}",
+        "materialInstances.orphan: references missing parent material \"nonexistent\""),
+    ("an instance of an instance", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}},\"third\":{\"parent\":\"wet_ruin_stone\"}}}",
+        "materialInstances.third: references missing parent material \"wet_ruin_stone\""),
+    ("a reserved word", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"return\":{\"kind\":\"scalar\",\"default\":0}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.params.return: invalid WGSL parameter identifier"),
+    ("an attribute in the code", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}},\"surface\":\"@group(0) @binding(0) var x: f32;\"}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.surface requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("a value of the wrong kind", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":[1,2]}}}}",
+        "materialInstances.wet_ruin_stone.params.moss_amount: material parameter value does not match kind Scalar"),
+    ("a value above the most", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":1.25}}}}",
+        "materialInstances.wet_ruin_stone.params.moss_amount: material parameter value 1.25 exceeds max 1"),
+    ("a parameter that the master lacks", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"heat\":1}}}}",
+        "materialInstances.wet_ruin_stone.params.heat: unknown parameter not declared on parent \"ruin_stone\""),
+    ("a surface that is not there", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"detail_surf\":\"mud\"}}}}",
+        "materialInstances.wet_ruin_stone.params.detail_surf: surface \"mud\" must reference an imported surface asset"),
+    ("a start value of the wrong kind", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"tint\":{\"kind\":\"color\",\"default\":0.5}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.params.tint: material parameter value does not match kind Color"),
+    ("a start value below the least", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"heat\":{\"kind\":\"scalar\",\"default\":-3.5,\"min\":-1}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.params.heat: material parameter value -3.5 is below min -1"),
+    ("least above most", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"heat\":{\"kind\":\"scalar\",\"default\":0,\"min\":2,\"max\":1}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.params.heat: min (2) exceeds max (1)"),
+    ("limits on a colour", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"tint\":{\"kind\":\"color\",\"default\":\"#ffffff\",\"min\":0}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materialInstances.wet_ruin_stone.params.moss_amount: unknown parameter not declared on parent \"ruin_stone\""),
+    ("a colour that is none", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"tint\":{\"kind\":\"color\",\"default\":\"#fff\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.ruin_stone.params.tint: color parameter \"#fff\" must be #RRGGBB or [r, g, b] in [0, 64]"),
+    ("a function twice", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\",\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        ""),
+    ("a function with the name of an own one", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"},\"oe_noise2\":{\"returns\":\"f32\",\"body\":\"return 0.0;\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        ""),
+    ("functions that call each other", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"},\"aa\":{\"returns\":\"f32\",\"body\":\"return bb();\"},\"bb\":{\"returns\":\"f32\",\"body\":\"return aa();\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        ""),
+    ("a bad ID", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}},\"_mud\":{}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials._mud: invalid material ID"),
+    ("an ID with a space", "{\"functions\":{\"pulse_wave\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}},\"masters\":{\"ruin_stone\":{\"blend\":\"masked\",\"twoSided\":true,\"baseSurface\":\"stone\",\"roughness\":0.8,\"functions\":[\"pulse_wave\"],\"params\":{\"moss_amount\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1},\"detail_surf\":{\"kind\":\"surface\",\"default\":\"moss\"}}},\"wet mud\":{}},\"instances\":{\"wet_ruin_stone\":{\"parent\":\"ruin_stone\",\"wetness\":0.85,\"cutoff\":0.35,\"params\":{\"moss_amount\":0.9}}}}",
+        "materials.wet mud: invalid material ID"),
+    ("a function that starts with a digit", "{\"functions\":{\"123bad\":{\"params\":[],\"returns\":\"f32\",\"body\":\"return 0.0;\"}}}",
+        "materialFunctions.123bad: invalid WGSL function identifier"),
+    ("a function named as a word of WGSL", "{\"functions\":{\"for\":{\"params\":[],\"returns\":\"f32\",\"body\":\"return 0.0;\"}}}",
+        "materialFunctions.for: invalid WGSL function identifier"),
+    ("a parameter twice", "{\"functions\":{\"dup_param\":{\"params\":[{\"name\":\"x\",\"type\":\"f32\"},{\"name\":\"x\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return x;\"}}}",
+        "materialFunctions.dup_param: duplicate parameter name \"x\""),
+    ("a function without a body", "{\"functions\":{\"empty_body\":{\"params\":[],\"returns\":\"f32\",\"body\":\"\"}}}",
+        "materialFunctions.empty_body.body requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("an attribute in a function", "{\"functions\":{\"at_body\":{\"params\":[],\"returns\":\"f32\",\"body\":\"@builtin(position) return 0.0;\"}}}",
+        "materialFunctions.at_body.body requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("letters beyond ASCII", "{\"functions\":{\"unicode_body\":{\"params\":[],\"returns\":\"f32\",\"body\":\"// π\\nreturn 3.14;\"}}}",
+        "materialFunctions.unicode_body.body requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("a tab in a body", "{\"functions\":{\"tab_body\":{\"params\":[],\"returns\":\"f32\",\"body\":\"\\treturn 3.14;\\r\\n\"}}}",
+        ""),
+    ("a bell in a body", "{\"functions\":{\"bell_body\":{\"params\":[],\"returns\":\"f32\",\"body\":\"return 3.14;\\u0007\"}}}",
+        ""),
+    ("a function with a word as parameter", "{\"functions\":{\"word_param\":{\"params\":[{\"name\":\"while\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.0;\"}}}",
+        "materialFunctions.word_param: invalid WGSL parameter name \"while\""),
+    ("a master's cutoff", "{\"masters\":{\"bad\":{\"cutoff\":1.5}}}",
+        "materials.bad: cutoff must be finite in [0, 1]"),
+    ("a master's roughness", "{\"masters\":{\"bad\":{\"roughness\":-0.1}}}",
+        "materials.bad: roughness must be finite in [0, 1]"),
+    ("a master's metallic", "{\"masters\":{\"bad\":{\"metallic\":1.1}}}",
+        "materials.bad: metallic must be finite in [0, 1]"),
+    ("a master's opacity", "{\"masters\":{\"bad\":{\"opacity\":2}}}",
+        "materials.bad: opacity must be finite in [0, 1]"),
+    ("a master's wetness", "{\"masters\":{\"bad\":{\"wetness\":-0.01}}}",
+        "materials.bad: wetness must be finite in [0, 1]"),
+    ("a master's emission", "{\"masters\":{\"bad\":{\"emission\":100001}}}",
+        "materials.bad: emission must be finite in [0, 100000]"),
+    ("a master's small repeat", "{\"masters\":{\"bad\":{\"repeat\":0.0001}}}",
+        "materials.bad: repeat must be finite in [0.001, 65536]"),
+    ("a master's large repeat", "{\"masters\":{\"bad\":{\"repeat\":70000}}}",
+        "materials.bad: repeat must be finite in [0.001, 65536]"),
+    ("a master's colour", "{\"masters\":{\"bad\":{\"color\":\"red\"}}}",
+        "materials.bad: color \"red\" must be #RRGGBB"),
+    ("a master's shading", "{\"masters\":{\"bad\":{\"shading\":{\"family\":\"skin\",\"ior\":0.5}}}}",
+        "materials.bad: invalid shading configuration"),
+    ("a master's missing surface", "{\"masters\":{\"bad\":{\"baseSurface\":\"missing_surf\"}}}",
+        "materials.bad: baseSurface \"missing_surf\" must reference an imported surface asset"),
+    ("a master's missing function", "{\"masters\":{\"bad\":{\"functions\":[\"missing_fn\"]}}}",
+        "materials.bad: references unknown materialFunction \"missing_fn\""),
+    ("a master's displacement below zero", "{\"masters\":{\"bad\":{\"maxDisplacementMeters\":-0.01}}}",
+        "materials.bad: maxDisplacementMeters must be finite in [0, 1000]"),
+    ("a master's displacement above all", "{\"masters\":{\"bad\":{\"maxDisplacementMeters\":1000.01}}}",
+        "materials.bad: maxDisplacementMeters must be finite in [0, 1000]"),
+    ("a master's largest displacement", "{\"masters\":{\"bad\":{\"maxDisplacementMeters\":64}}}",
+        ""),
+    ("a master's empty vertex code", "{\"masters\":{\"bad\":{\"vertex\":\"\"}}}",
+        "materials.bad.vertex requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("a master's attribute in vertex code", "{\"masters\":{\"bad\":{\"vertex\":\"@vertex fn bad() {}\"}}}",
+        "materials.bad.vertex requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("a master's letters beyond ASCII in vertex code", "{\"masters\":{\"bad\":{\"vertex\":\"// π\\nreturn oe_vertex(v);\"}}}",
+        "materials.bad.vertex requires a nonempty ASCII WGSL body up to 262144 bytes, without '@' attributes"),
+    ("an instance's cutoff", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"cutoff\":-1}}}",
+        "materialInstances.own: cutoff must be finite in [0, 1]"),
+    ("an instance's displacement", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"maxDisplacementMeters\":-10}}}",
+        "materialInstances.own: maxDisplacementMeters must be finite in [0, 1000]"),
+    ("an instance's roughness", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"roughness\":7}}}",
+        "materialInstances.own: roughness must be finite in [0, 1]"),
+    ("an instance's shading", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"shading\":{\"family\":\"skin\",\"ior\":9}}}}",
+        "materialInstances.own: invalid shading configuration"),
+    ("an instance's colour", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"color\":\"#12345\"}}}",
+        "materialInstances.own: color \"#12345\" must be #RRGGBB"),
+    ("an instance's surface", "{\"masters\":{\"flag\":{}},\"instances\":{\"own\":{\"parent\":\"flag\",\"baseSurface\":\"mud\"}}}",
+        "materialInstances.own: baseSurface \"mud\" must reference an imported surface asset"),
+]
+
+test "a library that cannot be drawn is refused with the reason" {
+    for (name, text, message) in REFUSALS {
+        let said = refused_with(library_of(text))
+        if said != message { let _ = dbg("${name}: ${said}") }
+        assert said == message
+    }
+}
+
+test "a library has room for so many of each" {
+    let l = MaterialLibrary {}
+    for i in 0u64..70u64 {
+        let _ = l.masters.insert("prog_${i + 10u64}", MasterMaterial { surface: .Some("return oe_surface(p);") })
+    }
+    assert refused_with(l) == ""
+    assert l.master_number(69u64) == 70u32
+    for i in 0u64..=MAX_MATERIAL_FUNCTIONS { let _ = l.functions.insert("fn_${i}", MaterialFunction { returns: .F32, body: "return 1.0;" }) }
+    assert refused_with(l) != ""
+
+    let long = MaterialLibrary {}
+    let _ = long.functions.insert("huge", MaterialFunction { returns: .F32, body: std.text.repeat(" ", MAX_MATERIAL_CODE + 1u64) })
+    assert refused_with(long) != ""
+
+    let ids = MaterialLibrary {}
+    let _ = ids.masters.insert(std.text.repeat("m", 97u64), MasterMaterial {})
+    assert refused_with(ids).ends_with(": invalid material ID")
+
+    let wide = MaterialLibrary {}
+    let heavy = MasterMaterial {}
+    for i in 0u64..MAX_MATERIAL_PARAMS { let _ = heavy.params.insert("v_${i}", MaterialParam { kind: .Vec4, initial: .Vec4([0.0f32; 4]) }) }
+    let _ = wide.masters.insert("heavy", heavy)
+    // One master with 16 rows and 127 instances fill the table.
+    for i in 0u64..127u64 { let _ = wide.instances.insert("inst_${i}", MaterialInstance { parent: "heavy" }) }
+    assert refused_with(wide) == ""
+    let _ = wide.instances.insert("last", MaterialInstance { parent: "heavy" })
+    assert refused_with(wide) != ""
+    if wide.masters.get_view("heavy") is .Some(_) {
+        let more = MasterMaterial {}
+        for i in 0u64..=MAX_MATERIAL_PARAMS { let _ = more.params.insert("p_${i}", MaterialParam { kind: .Scalar, initial: .Scalar(0.0f32) }) }
+        let big = MaterialLibrary {}
+        let _ = big.masters.insert("big", more)
+        assert refused_with(big) == "materials.big: at most 16 parameters (got 17)"
+    }
+}
+
+test "parameters fill their rows in the order of their names and never span two" {
+    let l = library_of("{\"masters\":{\"m\":{\"params\":{\"a_scalar\":{\"kind\":\"scalar\",\"default\":1.5},\"b_vec3\":{\"kind\":\"vec3\",\"default\":[2,3,4]},\"c_vec2\":{\"kind\":\"vec2\",\"default\":[5,6]},\"d_surface\":{\"kind\":\"surface\",\"default\":\"brick_tex\"},\"e_color\":{\"kind\":\"color\",\"default\":\"#ff8000\"},\"f_vec4\":{\"kind\":\"vec4\",\"default\":[7,8,9,10]}}}}}")
+    let .Some(m) = l.masters.val_at_view(0u64) else { assert false; return }
+    let layout = layout_params(m.params)
+    assert layout.rows == 4u32
+    let places = [("a_scalar", 0u32, 0u32), ("b_vec3", 0u32, 1u32), ("c_vec2", 1u32, 0u32), ("d_surface", 1u32, 2u32), ("e_color", 2u32, 0u32), ("f_vec4", 3u32, 0u32)]
+    for i in 0u64..6u64 {
+        let (name, row, lane) = places[i]
+        assert layout.entries[i].name == name && layout.entries[i].row == row && layout.entries[i].lane == lane
+    }
+    let .Some(r) = l.resolve("m") else { assert false; return }
+    // Rows go behind those that are there.
+    let rows = Vec.filled<f32>(4u64, 9.0f32)
+    layout.pack(r.params.view_of(), |id| if id == "brick_tex" { 17u32 } else { 2016u32 }, mut rows)
+    assert rows.len() == 20u64
+    assert rows.view_of()[4u64..10u64] == [1.5f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    assert std.f32.to_bits(rows[10u64]) == 17u32
+    assert MaterialValue.Text("#ff8000").linear_rgb() == .Some([rows[12u64], rows[13u64], rows[14u64]])
+    assert rows.view_of()[16u64..20u64] == [7.0f32, 8.0f32, 9.0f32, 10.0f32]
+    r.params[3u64] = .Text("")
+    rows.clear()
+    layout.pack(r.params.view_of(), |_| 5u32, mut rows)
+    assert std.f32.to_bits(rows[6u64]) == NO_SURFACE_LAYER
+}
+
+test "a repeat is written out in blocks" {
+    let once = expand_repeats("var s = 0.0;\n// oe:repeat 3 i\ns += f32(i);\n// oe:end\nreturn s;") catch { _ => "" }
+    assert once.contains("{ const i: u32 = 0u;\ns += f32(i);\n}")
+    assert once.contains("{ const i: u32 = 2u;\ns += f32(i);\n}")
+    assert !once.contains("// oe:repeat")
+    let twice = expand_repeats("var s = 0.0;\n// oe:repeat 2 i\n// oe:repeat 2 j\ns += f32(i + j);\n// oe:end\n// oe:end") catch { _ => "" }
+    assert times_in(twice, "const i: u32") == 2u32 && times_in(twice, "const j: u32") == 4u32
+    assert (try expand_repeats("// oe:repeat 65 i\n// oe:end")) is .Ok(_)
+    for bad in [
+        "// oe:repeat 2 a\n// oe:repeat 2 b\n// oe:repeat 2 c\n// oe:end\n// oe:end\n// oe:end", "// oe:repeat 0 i\n// oe:end", "// oe:repeat 1025 i\n// oe:end",
+        "// oe:repeat 2 i\nx += 1.0;", "// oe:end", "// oe:repeat 2 i\n// oe:repeat 2 i\n// oe:end\n// oe:end", "// oe:repeat 2 for\n// oe:end", "// oe:repeat 2 i j\n// oe:end",
+    ] {
+        assert (try expand_repeats(bad)) is .Err(_)
+    }
+}
+
+priv fn times_in(text: str, part: str) -> u32 {
+    let n = 0u32
+    for i in 0u64..text.len { if text[i..text.len].starts_with(part) { n += 1u32 } }
+    n
+}
+
+priv const SMALL: str = "{\"functions\":{\"ramp\":{\"params\":[{\"name\":\"x\",\"type\":\"f32\"},{\"name\":\"lo\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return clamp((x - lo) * 2.0, 0.0, 1.0);\"},\"speck\":{\"params\":[{\"name\":\"at\",\"type\":\"vec2f\"},{\"name\":\"layer\",\"type\":\"u32\"}],\"returns\":\"f32\",\"body\":\"var sum = 0.0;\\n// oe:repeat 3 i\\nsum += oe_noise2(at * f32(i + 1u));\\n// oe:end\\nreturn ramp(sum, 0.4) * oe_sample(layer, at).alpha; /* oe_bend_scene ramp */\",\"description\":\"Dots of three sizes\"},\"sway\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"vec3f\",\"body\":\"return vec3f(ramp(sin(t), 0.1), 0.0, 0.0);\"},\"unused\":{\"returns\":\"bool\",\"body\":\"return true;\"}},\"masters\":{\"dust\":{\"blend\":\"translucent\",\"onSurface\":true,\"functions\":[\"speck\",\"ramp\",\"speck\"],\"params\":{\"amount\":{\"kind\":\"scalar\",\"default\":0.35,\"min\":0,\"max\":1},\"tint\":{\"kind\":\"color\",\"default\":\"#8a7f6b\"},\"grain\":{\"kind\":\"surface\",\"default\":\"sand\"},\"wind\":{\"kind\":\"vec2\",\"default\":[1,-0.25]}},\"surface\":\"var o = oe_surface(p);\\no.base = params.tint;\\no.opacity = speck(p.uv * 3.0 + params.wind, params.grain) * params.amount;\\nreturn o;\"},\"fence\":{\"blend\":\"masked\",\"twoSided\":true,\"color\":\"#31343a\",\"roughness\":0.7,\"metallic\":0.9,\"params\":{\"gap\":{\"kind\":\"scalar\",\"default\":0.4}},\"mask\":\"let cell = abs(fract(p.uv * 4.0) - vec2f(0.5));\\nreturn step(params.gap * 0.5, max(cell.x, cell.y));\"},\"flag\":{\"baseSurface\":\"sand\",\"functions\":[\"sway\",\"speck\"],\"maxDisplacementMeters\":0.5,\"vertex\":\"var o = oe_vertex(v);\\no.offset = sway(v.seconds + v.uv.x);\\nreturn o;\"},\"glow\":{\"blend\":\"translucent\",\"unlit\":true,\"emission\":2.5,\"shading\":{\"family\":\"clearcoat\",\"weight\":0.5,\"coat\":{\"weight\":0.4,\"tint\":[1,0.5,0.25]}},\"params\":{\"a_row\":{\"kind\":\"vec4\",\"default\":[1,2,3,4]},\"b_way\":{\"kind\":\"vec3\",\"default\":[0,1,0]},\"c_none\":{\"kind\":\"surface\",\"default\":\"\"},\"d_size\":{\"kind\":\"scalar\",\"default\":0.1,\"min\":-1,\"max\":4}},\"surface\":\"var o = oe_surface(p);\\r\\n  // oe:repeat 2 i\\r\\no.emission += params.a_row.xyz * f32(i);\\r\\n // oe:repeat 2 k\\no.emission.x += f32(i * k);\\n// oe:end\\n// oe:end\\noe_bend_scene(vec2f(0.1, 0.0));\\no.opacity = oe_depth_fade(params.d_size);\\nreturn o;\\n\"},\"plain\":{\"color\":\"#ff8000\",\"roughness\":0.25,\"description\":\"No code\"},\"tile\":{\"functions\":[\"ramp\"],\"params\":{\"slot\":{\"kind\":\"surface\",\"default\":\"brick\"}},\"surface\":\"let s = oe_triplanar(params.slot, p.position, p.normal, 0.5, 4.0);\\nvar o = oe_surface(p);\\no.base = s.base * ramp(p.uv.x, 0.0);\\no.normal_tangent = oe_bump_height(s.alpha, p.uv, 0.3);\\nreturn o;\",\"mask\":\"return ramp(p.uv.y, 0.2);\",\"vertex\":\"var o = oe_vertex(v);\\no.offset = v.normal * 0.02;\\nreturn o;\"}},\"instances\":{\"dust-thick\":{\"parent\":\"dust\",\"params\":{\"amount\":0.9,\"tint\":[0.5,0.25,2],\"grain\":\"\"}},\"fence-red\":{\"parent\":\"fence\",\"color\":\"#aa2010\",\"cutoff\":0.25,\"twoSided\":false},\"glow-solid\":{\"parent\":\"glow\",\"blend\":\"masked\",\"unlit\":false,\"emission\":0,\"shading\":{\"family\":\"skin\",\"skinSpecular\":0.3},\"maxDisplacementMeters\":1.5,\"params\":{\"d_size\":-1,\"b_way\":[-0.0,2.5,1000.0]}}}}"
+
+test "the code of every material is that of the Rust build" {
+    let l = library_of(SMALL)
+    assert (try l.check(["brick", "sand"])) is .Ok(_)
+    let marks = all_marks()
+    let i = 0u64
+    for (id, digest) in [
+        ("dust", "4db4001faf38f0ab8bc724786d249290b8faf63be7f3352357e89f4c248de508"),
+        ("fence", "d9f6a05d19046007dc6cecc9be4883fdd11f3dc702d78629a952be5ef8dcf2c9"),
+        ("flag", "8db8a7c0b26b6a12f326a3ee0c539fc1c2acd2d3b72ccb1822bd7194c3ec8107"),
+        ("glow", "44eeda1b26c48ce19492e312862a8a33ed892b0b018ba0c4a21f9cdfdf7b3705"),
+        ("tile", "5aa728504b8d0896ac0109652bd125210b5885a5fa1a4c01eac64e9d0501c94f"),
+    ] {
+        i += 1u64
+        let m = l.shader_of(id) catch { _ => { assert false; return } }
+        let out = pe_codec.digest_str(m.apply(marks))
+        assert out == digest
+    }
+    assert pe_codec.digest_str(l.apply_all(marks)) == "8aaf8e99e240ac691a424952c3781bbe478620ec29e5658161702bf6ca3f6ff5"
+    // Read with an empty number of masters, a shader keeps its marks.
+    assert (MaterialLibrary {}).apply_all(marks) == marks
+}
+
+test "the key of a master's code and what its stages read are those of the Rust build" {
+    let l = library_of(SMALL)
+    for (id, key, reads) in [
+        ("dust", "3d389650dbc6143c3636164bf6880fd40aca1c69e84179c58edc07583cb6b5ce", MasterReads { vertex_params: false, surface_params: true, mask_params: true, mask_surfaces: true, scene_depth: false }),
+        ("fence", "4a1bb579faa27bfdc74b8237b674cbb4ae91cce29cc73c28b8b2cda5d284e5d1", MasterReads { vertex_params: false, surface_params: false, mask_params: true, mask_surfaces: false, scene_depth: false }),
+        ("flag", "62462f9695ce01689b1410eae9bbc900b70e8ac10451af06e8cab6a060204975", MasterReads { vertex_params: false, surface_params: false, mask_params: false, mask_surfaces: false, scene_depth: false }),
+        ("glow", "7e876e4d4ee5173c0def4ee65d190a50080504112554663047d4029e25e7c9f6", MasterReads { vertex_params: false, surface_params: true, mask_params: true, mask_surfaces: false, scene_depth: true }),
+        ("tile", "c02852430afe84b960629ba32dc287439c4df4a790de0e6ff90fd32d6cf5cace", MasterReads { vertex_params: true, surface_params: true, mask_params: true, mask_surfaces: false, scene_depth: false }),
+    ] {
+        let m = l.shader_of(id) catch { _ => { assert false; return } }
+        let hex = std.bytes.Bytes.new()
+        for b in m.fingerprint { hex.push_hex(b.to_u64(), 2u64, .Lower) }
+        assert hex.into_str_lossy() == key
+        assert m.reads == reads
+    }
+}
+
+test "the shader that bakes a material is that of the Rust build" {
+    let l = library_of(SMALL)
+    for (id, digest) in [
+        ("dust", "66a8b73810143e27f9b0198cf215fa041dce816e6f88bd669b38d526fe49ae68"),
+        ("fence", "e6282bf51bf3313e19bb6443ebd579ef4c0bf75aae7855eaef876aaf3c61f520"),
+        ("flag", "2b3d82c94c1f012c7f3d3d0c6373b304132e7979c04814cc5ce97069b0e12567"),
+        ("glow", "000cd286993f10e70b386ad9d080fbe3d70861c08826333244cb47a393475917"),
+        ("plain", "e6a3e883f2461bd04072db1708af854acc5d664f2393a8eae7b929c8d668968a"),
+        ("tile", "29746de75e237b00166592962f2b58c952728acef19745736add0dc68fb4b9f2"),
+        ("dust-thick", "66a8b73810143e27f9b0198cf215fa041dce816e6f88bd669b38d526fe49ae68"),
+        ("fence-red", "e6282bf51bf3313e19bb6443ebd579ef4c0bf75aae7855eaef876aaf3c61f520"),
+        ("glow-solid", "000cd286993f10e70b386ad9d080fbe3d70861c08826333244cb47a393475917"),
+    ] {
+        assert pe_codec.digest_str(l.bake_text(id) catch { _ => "" }) == digest
+    }
+}
+
+test "the rows of a material have the bits of the Rust build" {
+    let l = library_of(SMALL)
+    for (id, bits) in [
+        ("dust", "1051931443 75 0 0 1050014546 1048444672 1043614692 0 1065353216 3196059648 0 0 "),
+        ("fence", "1053609165 0 0 0 "),
+        ("glow", "1065353216 1073741824 1077936128 1082130432 0 1065353216 0 2016 1036831949 0 0 0 "),
+        ("tile", "794 0 0 0 "),
+        ("dust-thick", "1063675494 2016 0 0 1056964608 1048576000 1073741824 0 1065353216 3196059648 0 0 "),
+        ("fence-red", "1053609165 0 0 0 "),
+        ("glow-solid", "1065353216 1073741824 1077936128 1082130432 2147483648 1075838976 1148846080 2016 3212836864 0 0 0 "),
+    ] {
+        let .Some(r) = l.resolve(id) else { assert false; return }
+        let .Some(m) = l.masters.val_at_view(r.master) else { assert false; return }
+        let rows: Vec<f32> = []
+        layout_params(m.params).pack(r.params.view_of(), |s| if s == "sand" { 75u32 } else { 794u32 }, mut rows)
+        let said = ""
+        for x in rows { said.push("${std.f32.to_bits(x)} ") }
+        assert said == bits
+    }
+}
+
+priv fn key_of(text: str) -> [u8; 32] needs { std.test.Asserts } {
+    let l = library_of(text)
+    let .Some(m) = l.masters.get_view("zzz") else { assert false; return [0u8; 32] }
+    l.fingerprint(m) ?? [0u8; 32]
+}
+
+test "only the code of a master changes its key" {
+    let text = "{\"functions\":{\"pure_wave\":{\"params\":[{\"name\":\"x\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return sin(x);\",\"description\":\"initial description\"},\"unrelated_fn\":{\"returns\":\"f32\",\"body\":\"return 1.0;\"}},\"masters\":{\"plain\":{},\"zzz\":{\"blend\":\"opaque\",\"cutoff\":0.5,\"params\":{\"amp\":{\"kind\":\"scalar\",\"default\":0.25,\"min\":0,\"max\":1,\"description\":\"amp\"}},\"functions\":[\"pure_wave\"],\"surface\":\"return oe_surface(p);\",\"vertex\":\"var o = oe_vertex(v);\\no.offset = vec3f(0.0, pure_wave(v.seconds) * params.amp, 0.0);\\nreturn o;\"}}}"
+    let key = key_of(text)
+    assert key != [0u8; 32]
+    // Other numbers, another master before it, other functions and texts leave it.
+    for (from_, to) in [
+        ("\"masters\":{", "\"masters\":{\"aaa\":{\"surface\":\"return oe_surface(p);\"},"),
+        ("\"blend\":\"opaque\",\"cutoff\":0.5", "\"blend\":\"translucent\",\"twoSided\":true,\"unlit\":true,\"maxDisplacementMeters\":3,\"baseSurface\":\"some_surf\",\"cutoff\":0.2"),
+        ("\"default\":0.25,\"min\":0,\"max\":1,\"description\":\"amp\"", "\"default\":0.8,\"min\":-1,\"max\":2,\"description\":\"changed\""),
+        ("initial description", "changed"),
+        ("return 1.0;", "return 2.0;"),
+    ] {
+        assert text.contains(from_)
+        assert key_of(std.text.replace(text, from_, to)) == key
+    }
+    // Code, parameters and the functions that it calls change it.
+    for (from_, to) in [
+        ("pure_wave(v.seconds) * params.amp", "params.amp"),
+        ("\"surface\":\"return oe_surface(p);\"", "\"surface\":\"var o = oe_surface(p); o.roughness = 0.2; return o;\""),
+        ("\"surface\":\"return oe_surface(p);\"", "\"surface\":\"return oe_surface(p);\",\"mask\":\"return 0.5;\""),
+        ("return sin(x);", "return cos(x);"),
+        ("\"params\":{\"amp\"", "\"params\":{\"freq\":{\"kind\":\"scalar\",\"default\":1},\"amp\""),
+    ] {
+        assert text.contains(from_)
+        assert key_of(std.text.replace(text, from_, to)) != key
+    }
+}
+
+test "a shader holds one master and only the functions that it reaches" {
+    let l = library_of("{\"functions\":{\"unused_fn\":{\"returns\":\"f32\",\"body\":\"return 0.5;\"},\"used_fn\":{\"params\":[{\"name\":\"t\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return 0.5 + 0.5 * sin(t);\"}}}")
+    for i in 0u64..70u64 {
+        let m = MasterMaterial { surface: .Some(if i == 69u64 { "var o = oe_surface(p); o.base = vec3f(used_fn(p.seconds) * params.gain); return o;" } else { "var o = oe_surface(p); o.base = vec3f(params.gain * ${i}.0); return o;" }) }
+        let _ = m.params.insert("gain", MaterialParam { kind: .Scalar, initial: .Scalar(0.1f32), min: .Some(0.0f32), max: .Some(2.0f32) })
+        if i == 69u64 { m.functions.push("used_fn") }
+        let _ = l.masters.insert("master_${i + 10u64}", m)
+    }
+    assert refused_with(l) == ""
+    for i in 0u64..70u64 {
+        let m = l.shader_of("master_${i + 10u64}") catch { _ => { assert false; return } }
+        for text in [m.decls.clone(), m.surface.clone(), m.mask.clone(), m.shadow_mask.clone()] { assert !text.contains("switch ") }
+        assert m.decls.contains("struct OEParams ") && m.decls.contains("fn oe_unpack_params(") && m.decls.contains("fn oe_custom_surface(")
+        assert !m.decls.contains("OEParams_") && !m.decls.contains("fn unused_fn(")
+        assert m.decls.contains("fn used_fn(") == (i == 69u64)
+    }
+}

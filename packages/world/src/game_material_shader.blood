@@ -1,0 +1,605 @@
+/// The code and the numbers that the renderer needs of a material that a game writes itself: where
+/// each parameter lies in its rows, the rows themselves, and the parts of WGSL that go into the
+/// marks of the renderer's shaders. The texts are the same bytes as those of the Rust build.
+///
+/// Port of `crates/world/src/materials/shader.rs` without its check of the code, which needs a parser.
+namespace world
+
+/// Rows that the materials of a project may take together, and the table that a bake reads. What
+/// actors change at run time comes on top: the renderer's own table grows with it.
+pub const MAX_MATERIAL_ROWS: u64 = 2048u64
+pub const MAX_MATERIAL_FUNCTIONS: u64 = 1024u64
+/// Rounds of one `oe:repeat`
+pub const MAX_REPEATS: u32 = 1024u32
+priv const MAX_REPEAT_DEPTH: u64 = 2u64
+priv const MAX_EXPANDED: u64 = 2097152u64
+/// The layer of a parameter that names no surface
+pub const NO_SURFACE_LAYER: u32 = 2016u32
+
+// ---------------------------------------------------------------------------
+// Rows of parameters
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ParamPlace {
+    pub name: str
+    pub kind: MaterialKind
+    pub row: u32
+    pub lane: u32
+}
+
+/// Where the parameters of a master lie. The entries are in the order of the names.
+@derive(Eq, Show)
+pub struct ParamLayout {
+    pub rows: u32 = 0u32
+    pub entries: Vec<ParamPlace> = Vec.new<ParamPlace>()
+}
+
+/// Fills rows of four numbers in the order of the names. A parameter never spans two rows.
+pub fn layout_params(params: pe_codec.SortedMap<MaterialParam>) -> ParamLayout {
+    let out = ParamLayout {}
+    let lane = 4u32
+    for i in 0u64..params.len() {
+        let .Some(p) = params.val_at_view(i) else { continue }
+        let width = p.kind.width()
+        if lane + width > 4u32 {
+            out.rows += 1u32
+            lane = 0u32
+        }
+        out.entries.push(ParamPlace { name: params.keys_view()[i].clone(), kind: p.kind, row: out.rows - 1u32, lane })
+        lane += width
+    }
+    out
+}
+
+/// Appends the rows of one material, four numbers each. `values` has one for each entry of the layout, and a value of
+/// the wrong kind leaves zeros. `layer_of` gives the layer of a surface.
+pub fn ParamLayout.pack(l: ParamLayout, values: [MaterialValue], layer_of: |str| -> u32, mut rows: Vec<f32>) {
+    let first = rows.len() / 4u64
+    for _ in 0u32..l.rows * 4u32 { rows.push(0.0f32) }
+    for i in 0u64..l.entries.len() {
+        if i < values.len() {
+            l.entries[i].write(values[i], layer_of, first, mut rows)
+        } else if l.entries[i].kind == .Surface {
+            rows[(first + l.entries[i].row.to_u64()) * 4u64 + l.entries[i].lane.to_u64()] = std.f32.from_bits(NO_SURFACE_LAYER)
+        }
+    }
+}
+
+/// Writes one parameter into the rows that begin at row `first`, over what they held of it.
+pub fn ParamPlace.write(p: ParamPlace, value: MaterialValue, layer_of: |str| -> u32, first: u64, mut rows: Vec<f32>) {
+    let at = (first + p.row.to_u64()) * 4u64 + p.lane.to_u64()
+    if p.kind == .Surface {
+        let layer = match value { .Text(s) => if s.len > 0u64 { layer_of(s) } else { NO_SURFACE_LAYER }, _ => NO_SURFACE_LAYER }
+        rows[at] = std.f32.from_bits(layer)
+        return
+    }
+    for k in 0u64..p.kind.width().to_u64() { rows[at + k] = 0.0f32 }
+    match (p.kind, value) {
+        (.Scalar, .Scalar(v)) => { rows[at] = v }
+        (.Vec2, .Vec2(v)) => { for k in 0u64..2u64 { rows[at + k] = v[k] } }
+        (.Vec3, .Vec3(v)) => { for k in 0u64..3u64 { rows[at + k] = v[k] } }
+        (.Vec4, .Vec4(v)) => { for k in 0u64..4u64 { rows[at + k] = v[k] } }
+        (.Color, _) => {
+            if value.linear_rgb() is .Some(c) { for k in 0u64..3u64 { rows[at + k] = c[k] } }
+        }
+        _ => {}
+    }
+}
+
+/// The number of a programmed master in the renderer's tables, from 1 in the order of the IDs. Zero for any other.
+pub fn MaterialLibrary.master_number(l: MaterialLibrary, place: u64) -> u32 {
+    let n = 0u32
+    for i in 0u64..std.num.min(place + 1u64, l.masters.len()) {
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        if m.programmed() {
+            n += 1u32
+            if i == place { return n }
+        }
+    }
+    0u32
+}
+
+/// Whether any material needs a program of its own.
+pub fn MaterialLibrary.programmed(l: MaterialLibrary) -> bool {
+    for i in 0u64..l.masters.len() { if l.masters.val_at_view(i) is .Some(m) { if m.programmed() { return true } } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Code
+// ---------------------------------------------------------------------------
+
+priv struct OpenRepeat {
+    count: u32
+    name: str
+    body: str
+}
+
+/// White space, as the parts of a line are told apart
+priv fn is_blank(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
+
+priv fn count_of(word: str) -> u32 {
+    let b: [u8] = word
+    let start = if b.len() > 0u64 && b[0u64] == 43u8 { 1u64 } else { 0u64 }
+    if start == b.len() { return 0u32 }
+    let n = 0u64
+    for i in start..b.len() {
+        if !is_digit(b[i]) { return 0u32 }
+        n = n * 10u64 + (b[i] - 48u8).to_u64()
+        if n > MAX_REPEATS.to_u64() { return 0u32 }
+    }
+    n.to_u32()
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < b.len() {
+        while i < b.len() && is_blank(b[i]) { i += 1u64 }
+        let start = i
+        while i < b.len() && !is_blank(b[i]) { i += 1u64 }
+        if i > start { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+/// Writes the lines between `// oe:repeat N name` and `// oe:end` N times, each in a block that has
+/// its number as `name`. Two such blocks may lie in each other.
+pub fn expand_repeats(code: str) -> str fails { MaterialError } {
+    let b: [u8] = code
+    let out = std.text.with_capacity(code.len + 1u64)
+    let open: Vec<OpenRepeat> = []
+    let at = 0u64
+    while at < b.len() {
+        let stop = at
+        while stop < b.len() && b[stop] != 10u8 { stop += 1u64 }
+        let next = stop + 1u64
+        // A line may end in a carriage return, if a line feed follows it.
+        if stop < b.len() && stop > at && b[stop - 1u64] == 13u8 { stop -= 1u64 }
+        let start = at
+        at = next
+        let from_ = start
+        let to = stop
+        while from_ < to && is_blank(b[from_]) { from_ += 1u64 }
+        while to > from_ && is_blank(b[to - 1u64]) { to -= 1u64 }
+        let bare = code[from_..to]
+        if bare == "// oe:repeat" || bare.starts_with("// oe:repeat ") {
+            open.push(read_repeat(bare[12u64..bare.len], open)?)
+        } else if bare == "// oe:end" || bare.starts_with("// oe:end ") {
+            if bare != "// oe:end" { fail .Wrong { message: "malformed // oe:end directive" } }
+            let done = open.pop() catch { NotFound => fail .Wrong { message: "unexpected // oe:end without matching // oe:repeat" } }
+            for i in 0u32..done.count {
+                let piece = "{ const ${done.name}: u32 = ${i}u;\n${done.body}}\n"
+                let size = if open.is_empty() { out.len } else { open[open.len() - 1u64].body.len }
+                if size + piece.len > MAX_EXPANDED { fail .Wrong { message: "expanded oe:repeat shader exceeds ${MAX_EXPANDED} bytes" } }
+                if open.is_empty() { out.push(piece) } else { open[open.len() - 1u64].body.push(piece) }
+            }
+        } else if open.is_empty() {
+            out.push(code[start..stop])
+            out.push("\n")
+        } else {
+            let last = open.len() - 1u64
+            open[last].body.push(code[start..stop])
+            open[last].body.push("\n")
+        }
+    }
+    if !open.is_empty() { fail .Wrong { message: "unterminated // oe:repeat block (missing // oe:end)" } }
+    out
+}
+
+priv fn read_repeat(rest: str, open: Vec<OpenRepeat>) -> OpenRepeat fails { MaterialError } {
+    let words = words_of(rest)
+    let count = if words.len() > 0u64 { count_of(words[0u64]) } else { 0u32 }
+    if count == 0u32 { fail .Wrong { message: "oe:repeat count must be an integer in 1..=${MAX_REPEATS}" } }
+    if words.len() < 2u64 || !valid_wgsl_name(words[1u64]) { fail .Wrong { message: "oe:repeat requires a valid WGSL identifier" } }
+    if words.len() > 2u64 { fail .Wrong { message: "malformed oe:repeat directive: unexpected extra tokens" } }
+    if open.len() >= MAX_REPEAT_DEPTH { fail .Wrong { message: "oe:repeat nesting exceeds maximum depth of ${MAX_REPEAT_DEPTH}" } }
+    for o in open {
+        if o.name == words[1u64] { fail .Wrong { message: "nested oe:repeat variable ${in_quotes(words[1u64])} shadows an outer repeat variable" } }
+    }
+    OpenRepeat { count, name: words[1u64].clone(), body: "" }
+}
+
+/// Every name in a piece of WGSL outside its comments, sorted, each once.
+priv fn names_in(code: str) -> Vec<str> {
+    let b: [u8] = code
+    let n = b.len()
+    let out: Vec<str> = []
+    let i = 0u64
+    let deep = 0u64
+    while i < n {
+        let pair = i + 1u64 < n
+        if deep > 0u64 {
+            if pair && b[i] == 47u8 && b[i + 1u64] == 42u8 { deep += 1u64; i += 2u64 }
+            else if pair && b[i] == 42u8 && b[i + 1u64] == 47u8 { deep -= 1u64; i += 2u64 }
+            else { i += 1u64 }
+        } else if pair && b[i] == 47u8 && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 { i += 1u64 }
+        } else if pair && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+            deep = 1u64
+            i += 2u64
+        } else if in_name(b[i]) && !is_digit(b[i]) {
+            let start = i
+            while i < n && in_name(b[i]) { i += 1u64 }
+            add_id(mut out, code[start..i].clone())
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// The functions that `roots` reach, each after those that it calls.
+priv fn MaterialLibrary.function_order(l: MaterialLibrary, roots: Vec<str>) -> Vec<str> fails { MaterialError } {
+    let out: Vec<str> = []
+    // 1 while its callees are being placed, 2 when it is placed itself
+    let state = Vec.filled<u8>(l.functions.len(), 0u8)
+    for r in roots { l.place_function(r, mut state, mut out)? }
+    out
+}
+
+priv fn MaterialLibrary.place_function(l: MaterialLibrary, name: str, mut state: Vec<u8>, mut out: Vec<str>) fails { MaterialError } {
+    let .Some(at) = place_in(l.functions, name) else { fail .Wrong { message: "unknown materialFunction ${in_quotes(name)}" } }
+    if state[at] == 2u8 { return }
+    if state[at] == 1u8 { fail .Wrong { message: "recursion cycle detected involving materialFunction ${in_quotes(name)}" } }
+    let .Some(f) = l.functions.val_at_view(at) else { return }
+    state[at] = 1u8
+    for called in names_in(f.body) {
+        if f.has_param(called) || !l.functions.contains(called) { continue }
+        l.place_function(called, mut state, mut out)?
+    }
+    state[at] = 2u8
+    out.push(name.clone())
+}
+
+fn MaterialFunction.has_param(f: MaterialFunction, name: str) -> bool {
+    for i in 0u64..f.params.len() { if f.params[i].name == name { return true } }
+    false
+}
+
+/// The functions that a master names, sorted, each once.
+priv fn roots_of(m: MasterMaterial) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in m.functions { add_id(mut out, f) }
+    out
+}
+
+/// Whether `code`, or a function that it reaches, uses one of `names`. `within` limits the search to
+/// the functions that a shader holds.
+priv fn MaterialLibrary.reaches(l: MaterialLibrary, code: str, within: Option<Vec<str>>, names: [str]) -> bool {
+    let seen = Vec.filled<bool>(l.functions.len(), false)
+    let open = names_in(code)
+    while !open.is_empty() {
+        let name = open.pop() catch { NotFound => return false }
+        for i in 0u64..names.len() { if names[i] == name { return true } }
+        if within is .Some(held) { if !held.contains(name) { continue } }
+        let .Some(at) = place_in(l.functions, name) else { continue }
+        if seen[at] { continue }
+        seen[at] = true
+        let .Some(f) = l.functions.val_at_view(at) else { continue }
+        for called in names_in(f.body) { if !f.has_param(called) { open.push(called.clone()) } }
+    }
+    false
+}
+
+/// The key of a master's shader: the functions that it reaches, its layout and its code. Numbers,
+/// blending and other materials don't change it. None if it brings no code.
+pub fn MaterialLibrary.fingerprint(l: MaterialLibrary, m: MasterMaterial) -> Option<[u8; 32]> {
+    if !m.programmed() { return .None }
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("oe-master-shader-v2")
+    let order = l.function_order(roots_of(m)) catch { _ => roots_of(m) }
+    h.update_u32_le(order.len().to_u32())
+    for name in order {
+        h.update_str("fn:")
+        h.update_u32_le(name.len.to_u32())
+        h.update_str(name)
+        let .Some(f) = l.functions.get_view(name) else {
+            h.update([0u8])
+            continue
+        }
+        h.update([1u8])
+        h.update_u32_le(f.params.len().to_u32())
+        for i in 0u64..f.params.len() {
+            h.update_u32_le(f.params[i].name.len.to_u32())
+            h.update_str(f.params[i].name)
+            h.update_str(f.params[i].kind.wgsl())
+            h.update_str(";")
+        }
+        h.update_str(f.returns.wgsl())
+        h.update_u32_le(f.body.len.to_u32())
+        h.update_str(f.body)
+    }
+    let layout = layout_params(m.params)
+    h.update_u32_le(layout.rows)
+    h.update_u32_le(layout.entries.len().to_u32())
+    for i in 0u64..layout.entries.len() {
+        let kind = layout.entries[i].kind
+        let tag = match kind { .Scalar => 1u8, .Vec2 => 2u8, .Vec3 => 3u8, .Vec4 => 4u8, .Color => 5u8, .Surface => 6u8 }
+        h.update_u32_le(layout.entries[i].name.len.to_u32())
+        h.update_str(layout.entries[i].name)
+        h.update([tag])
+        h.update_u32_le(layout.entries[i].row)
+        h.update_u32_le(layout.entries[i].lane)
+        h.update_u32_le(kind.width())
+    }
+    put_hook(mut h, "surface:", m.surface)
+    put_hook(mut h, "mask:", m.mask)
+    put_hook(mut h, "vertex:", m.vertex)
+    .Some(h.finish_bytes())
+}
+
+priv fn put_hook(mut h: pe_codec.Blake3Hasher, tag: str, code: Option<str>) {
+    h.update_str(tag)
+    match code {
+        .Some(c) => {
+            h.update([1u8])
+            h.update_u32_le(c.len.to_u32())
+            h.update_str(c)
+        }
+        .None => h.update([0u8])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One master in a shader of its own
+// ---------------------------------------------------------------------------
+
+/// What the entry points of a master's shader read beside what those of any surface do, so that
+/// their groups can be made to fit.
+@derive(Copy, Eq, Show)
+pub struct MasterReads {
+    /// The vertex stages read the parameters, binding 16.
+    pub vertex_params: bool = false
+    /// The lit surface reads them.
+    pub surface_params: bool = false
+    /// The test for coverage reads them.
+    pub mask_params: bool = false
+    /// The test for coverage samples surfaces, so it also reads binding 11.
+    pub mask_surfaces: bool = false
+    /// The surface asks how far the solid scene behind it is.
+    pub scene_depth: bool = false
+}
+
+/// The code of one master for each mark of the renderer's shaders.
+pub struct MasterShader {
+    pub id: str
+    pub fingerprint: [u8; 32]
+    pub has_surface: bool
+    pub has_mask: bool
+    pub has_vertex: bool
+    pub reads: MasterReads
+    pub decls: str
+    pub surface: str
+    pub mask: str
+    pub shadow_mask: str
+    /// How much a layer hides, for its soft shadow
+    pub haze: str
+    pub vertex_visual: str
+    pub vertex_depth: str
+    pub vertex_shadow: str
+    pub scene_gap: str
+    pub scene_bend: str
+    /// The short way through `transparent` for a surface that brings its own light
+    pub unlit: str
+}
+
+/// The shader with this master at its marks. Those that a shader lacks are none of its business.
+pub fn MasterShader.apply(m: MasterShader, shader: str) -> str {
+    let text = std.text.replace(shader, "/*OE_CUSTOM_MATERIAL_DECLS*/", m.decls)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SURFACE*/", m.surface)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_MASK*/", m.mask)
+    text = std.text.replace(text, "/*OE_CUSTOM_SHADOW_MASK*/", m.shadow_mask)
+    text = std.text.replace(text, "/*OE_CUSTOM_HAZE*/", m.haze)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", m.vertex_visual)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", m.vertex_depth)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", m.vertex_shadow)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", m.scene_gap)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_UNLIT*/", m.unlit)
+    // Comes last, because the way for unlit surfaces holds this mark too.
+    std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", m.scene_bend)
+}
+
+priv fn MaterialKind.wgsl(k: MaterialKind) -> str {
+    match k { .Scalar => "f32", .Vec2 => "vec2f", .Vec3 => "vec3f", .Color => "vec3f", .Vec4 => "vec4f", .Surface => "u32" }
+}
+
+/// The struct of a master's parameters and the function that reads it from its rows.
+priv fn push_params(mut out: str, name: str, reader: str, layout: ParamLayout) {
+    if layout.entries.is_empty() {
+        out.push("struct ${name} { _unused: u32 }\n")
+        out.push("fn ${reader}(base: u32) -> ${name} {\n    let _b = base;\n    return ${name}(0u);\n}\n")
+        return
+    }
+    out.push("struct ${name} {\n")
+    for i in 0u64..layout.entries.len() { out.push("    ${layout.entries[i].name}: ${layout.entries[i].kind.wgsl()},\n") }
+    out.push("}\n")
+    out.push("fn ${reader}(base: u32) -> ${name} {\n")
+    for r in 0u32..layout.rows { out.push("    let oe_r${r} = oe_mat_params.data[base + ${r}u];\n") }
+    out.push("    return ${name}(\n")
+    for i in 0u64..layout.entries.len() {
+        let kind = layout.entries[i].kind
+        let lane = layout.entries[i].lane.to_u64()
+        let row = layout.entries[i].row
+        if kind == .Vec4 {
+            out.push("        oe_r${row},\n")
+        } else {
+            let part = "xyzw"[lane..lane + kind.width().to_u64()]
+            out.push(if kind == .Surface { "        bitcast<u32>(oe_r${row}.${part}),\n" } else { "        oe_r${row}.${part},\n" })
+        }
+    }
+    out.push("    );\n}\n")
+}
+
+priv fn push_function(mut out: str, name: str, f: MaterialFunction, body: str) {
+    out.push("fn ${name}(")
+    for i in 0u64..f.params.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${f.params[i].name}: ${f.params[i].kind.wgsl()}")
+    }
+    out.push(") -> ${f.returns.wgsl()} {\n${body}\n}\n")
+}
+
+priv fn expanded(code: Option<str>) -> Option<str> fails { MaterialError } {
+    match code { .Some(c) => .Some(expand_repeats(c)?), .None => .None }
+}
+
+/// The code of one programmed master.
+pub fn MaterialLibrary.shader_of(l: MaterialLibrary, id: str) -> MasterShader fails { MaterialError } {
+    let .Some(m) = l.masters.get_view(id) else { fail .Wrong { message: "unknown material ${in_quotes(id)}" } }
+    if !m.programmed() { fail .Wrong { message: "material ${in_quotes(id)} is not programmable" } }
+    for f in m.functions {
+        if !l.functions.contains(f) { fail .Wrong { message: "material ${in_quotes(id)}: references unknown materialFunction ${in_quotes(f)}" } }
+    }
+    let fingerprint = l.fingerprint(m) ?? [0u8; 32]
+    let surface = expanded(m.surface)?
+    let mask = expanded(m.mask)?
+    let vertex = expanded(m.vertex)?
+    // A master that only moves vertices gets the functions that its vertex code reaches. The others
+    // may sample surfaces, and its shader has no code for that.
+    let roots = roots_of(m)
+    if !m.has_fragment() {
+        let used = names_in(vertex ?? "")
+        roots = [r.clone() for r in roots if used.contains(r)]
+    }
+    let order = l.function_order(roots)?
+    let layout = layout_params(m.params)
+
+    let decls = std.text.with_capacity(MATERIAL_STDLIB.len + 16384u64)
+    decls.push(PARAM_TABLE)
+    decls.push(MATERIAL_STDLIB)
+    decls.push("\n")
+    if m.has_fragment() {
+        decls.push(DEPTH_FADE)
+        decls.push(SAMPLE_SURFACE)
+        decls.push(BUMP_AND_TRIPLANAR)
+    }
+    for name in order {
+        let .Some(f) = l.functions.get_view(name) else { continue }
+        push_function(mut decls, name, f, expand_repeats(f.body)?)
+    }
+    push_params(mut decls, "OEParams", "oe_unpack_params", layout)
+    if surface is .Some(c) { decls.push("fn oe_custom_surface(p: MaterialInput, params: OEParams) -> MaterialOutput {\n${c}\n}\n") }
+    if mask is .Some(c) { decls.push("fn oe_custom_mask(p: MaterialInput, params: OEParams) -> f32 {\n${c}\n}\n") }
+    if vertex is .Some(c) { decls.push("fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput {\n${c}\n}\n") }
+
+    let cuts = m.has_fragment()
+    let call = if mask is .Some(_) { "oe_custom_mask(oe_cm_in, oe_unpack_params(v.custom_mat.y))" }
+        else { "oe_custom_surface(oe_cm_in, oe_unpack_params(v.custom_mat.y)).opacity" }
+    let has_vertex = vertex is .Some(_)
+    let tested = if mask is .Some(_) { m.mask.clone() } else { m.surface.clone() }
+    let held: Option<Vec<str>> = .Some(move order)
+    let reads = MasterReads {
+        vertex_params: has_vertex && layout.rows > 0u32
+        surface_params: surface is .Some(_)
+        mask_params: cuts && layout.rows > 0u32
+        mask_surfaces: match tested { .Some(c) => l.reaches(c, held, ["oe_sample", "oe_sample_grad", "oe_triplanar"]), .None => false }
+        scene_depth: match m.surface { .Some(c) => l.reaches(c, held, ["oe_depth_fade"]), .None => false }
+    }
+    MasterShader {
+        id: id.clone(), fingerprint, has_surface: surface is .Some(_), has_mask: mask is .Some(_), has_vertex, reads
+        decls: move decls
+        surface: if surface is .Some(_) { DRAW_SURFACE } else { DRAW_PLAIN }
+        mask: if cuts { "${CUT_BEFORE}${call}${CUT_AFTER}" } else { "" }
+        shadow_mask: if cuts { "${CUT_SHADOW_BEFORE}${call}${CUT_SHADOW_AFTER}" } else { "" }
+        haze: if cuts { "${HAZE_BEFORE}${call}${HAZE_AFTER}" } else { "" }
+        vertex_visual: if has_vertex { MOVE_VISUAL } else { "" }
+        vertex_depth: if has_vertex { MOVE_DEPTH } else { "" }
+        vertex_shadow: if has_vertex { MOVE_SHADOW } else { "" }
+        scene_gap: if reads.scene_depth { SCENE_GAP } else { "" }
+        scene_bend: if l.bends_scene(m) { SCENE_BEND } else { "" }
+        unlit: if surface is .Some(_) { UNLIT } else { "" }
+    }
+}
+
+/// Whether the surface of a see-through master shifts what lies behind it.
+pub fn MaterialLibrary.bends_scene(l: MaterialLibrary, m: MasterMaterial) -> bool {
+    if m.blend != .Translucent { return false }
+    match m.surface { .Some(c) => l.reaches(c, .None, ["oe_bend_scene"]), .None => false }
+}
+
+// ---------------------------------------------------------------------------
+// All masters in one shader, and a shader that bakes one
+// ---------------------------------------------------------------------------
+
+/// The code, or as it stands if its repeats are broken: then the shader's compiler tells why.
+priv fn expanded_or_same(code: str) -> str { expand_repeats(code) catch { _ => code.clone() } }
+
+/// The shader with every programmed master in it, told apart by their numbers. Unchanged without any.
+pub fn MaterialLibrary.apply_all(l: MaterialLibrary, shader: str) -> str {
+    if !l.programmed() { return shader.clone() }
+    let decls = std.text.with_capacity(MATERIAL_STDLIB.len + 65536u64)
+    decls.push(PARAM_TABLE)
+    decls.push(MATERIAL_STDLIB)
+    decls.push("\n")
+    decls.push(DEPTH_FADE)
+    decls.push(SAMPLE_SURFACE)
+    decls.push(BUMP_AND_TRIPLANAR)
+    let all: Vec<str> = [k.clone() for k in l.functions.keys_view()]
+    for name in l.function_order(all) catch { _ => all.clone() } {
+        let .Some(f) = l.functions.get_view(name) else { continue }
+        push_function(mut decls, name, f, expanded_or_same(f.body))
+    }
+    let surfaces = ""
+    let masks = ""
+    let number = 0u32
+    for i in 0u64..l.masters.len() {
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        if !m.programmed() { continue }
+        number += 1u32
+        push_params(mut decls, "OEParams_${number}", "oe_unpack_params_${number}", layout_params(m.params))
+        if m.surface is .Some(c) {
+            decls.push("fn oe_custom_surface_${number}(p: MaterialInput, params: OEParams_${number}) -> MaterialOutput {\n${expanded_or_same(c.clone())}\n}\n")
+            surfaces.push("            case ${number}u: {\n                oe_cm_out = oe_custom_surface_${number}(oe_cm_in, oe_unpack_params_${number}(oe_cm_base));\n                oe_cm_wrote = true;\n            }\n")
+        }
+        if m.mask is .Some(c) {
+            decls.push("fn oe_custom_mask_${number}(p: MaterialInput, params: OEParams_${number}) -> f32 {\n${expanded_or_same(c.clone())}\n}\n")
+            masks.push("            case ${number}u: { oe_cm_alpha = oe_custom_mask_${number}(oe_cm_in, oe_unpack_params_${number}(v.custom_mat.y)); }\n")
+        } else if m.surface is .Some(_) {
+            masks.push("            case ${number}u: { oe_cm_alpha = oe_custom_surface_${number}(oe_cm_in, oe_unpack_params_${number}(v.custom_mat.y)).opacity; }\n")
+        }
+    }
+    let surface = if surfaces.len > 0u64 { "${ALL_SURFACE_BEFORE}${surfaces}${ALL_SURFACE_AFTER}" } else { DRAW_PLAIN }
+    let text = std.text.replace(shader, "/*OE_CUSTOM_MATERIAL_DECLS*/", decls)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SURFACE*/", surface)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_MASK*/", "${ALL_CUT_BEFORE}${masks}${ALL_CUT_AFTER}")
+    text = std.text.replace(text, "/*OE_CUSTOM_SHADOW_MASK*/", "${ALL_SHADOW_BEFORE}${masks}${ALL_SHADOW_AFTER}")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", "")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", SCENE_GAP)
+    text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_UNLIT*/", "")
+    std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", SCENE_BEND)
+}
+
+/// A shader that paints a material, a master or an instance, over a square of its texture space:
+/// colour and opacity, normal, roughness and metal, and light and occlusion.
+pub fn MaterialLibrary.bake_text(l: MaterialLibrary, id: str) -> str fails { MaterialError } {
+    let .Some(r) = l.resolve(id) else { fail .Wrong { message: "unknown material ${in_quotes(id)}" } }
+    let .Some(m) = l.masters.val_at_view(r.master) else { fail .Wrong { message: "unknown material ${in_quotes(id)}" } }
+    // In the order in which the material names them
+    let order = l.function_order([f.clone() for f in m.functions])?
+    let out = "diagnostic(off, derivative_uniformity);\n\n"
+    out.push(BAKE_HEAD)
+    out.push(MATERIAL_STDLIB)
+    out.push("\n")
+    out.push(SAMPLE_BAKE)
+    out.push(BUMP_AND_TRIPLANAR)
+    out.push("\n")
+    for name in order {
+        let .Some(f) = l.functions.get_view(name) else { continue }
+        push_function(mut out, name, f, expand_repeats(f.body)?)
+    }
+    push_params(mut out, "OEParams_1", "oe_unpack_params_1", layout_params(m.params))
+    if m.surface is .Some(c) { out.push("fn oe_custom_surface_1(p: MaterialInput, params: OEParams_1) -> MaterialOutput {\n${expand_repeats(c)?}\n}\n") }
+    if m.mask is .Some(c) { out.push("fn oe_custom_mask_1(p: MaterialInput, params: OEParams_1) -> f32 {\n${expand_repeats(c)?}\n}\n") }
+    out.push(BAKE_BEFORE)
+    out.push(if m.surface is .Some(_) { "    var o = oe_custom_surface_1(p, params);\n" } else { "    var o = oe_surface(p);\n" })
+    if m.mask is .Some(_) { out.push("    o.opacity = clamp(oe_custom_mask_1(p, params), 0.0, 1.0);\n") }
+    out.push(BAKE_AFTER)
+    out
+}
