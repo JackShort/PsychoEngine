@@ -1,0 +1,276 @@
+/// One sound of a game while it plays. A voice has one or more sources: the tones of a cue, or a
+/// recording. Its level and its place can change while it plays.
+namespace sound
+
+/// A recording in memory at its own rate. `data` holds its frames one after the other.
+pub struct Clip {
+    pub channels: u64
+    pub rate: f64
+    pub frames: u64
+    pub data: Vec<f32>
+}
+
+@derive(Copy)
+pub enum Origin {
+    Tone { wave: Wave }
+    /// A recording, by its place in the mixer's list.
+    Recorded { clip: u64 }
+}
+
+/// Rises in a line to its peak and then decays.
+@derive(Copy)
+pub struct Envelope {
+    pub attack: f64
+    pub peak: f32
+    pub decay: f64
+}
+
+pub struct Source {
+    pub origin: Origin
+    /// The first frame, and the frame after the last.
+    pub start: u64
+    pub stop: Option<u64>
+    /// Where a recording is, in its own frames, and how fast it goes.
+    pub position: f64
+    pub pitch: f64
+    pub looping: bool
+    /// A sweep from one frequency to another that takes `sweep` seconds.
+    pub hz: [f32; 2]
+    pub sweep: f64
+    pub q: f32
+    pub envelope: Option<Envelope>
+    pub level: f32
+    /// How fast the frequency wanders, and how far.
+    pub wobble: Option<[f32; 2]>
+    pub pan: f32
+    /// It belongs to a place in time, as music does. When it comes late, its beginning is skipped.
+    pub follows: bool
+    /// Where a noise begins in the mixer's noise.
+    pub noise_at: u64
+    phase: f32
+    filter: pe_audio.Biquad
+    done: bool
+}
+
+pub fn Source.new(origin: Origin, start: u64) -> Source {
+    Source {
+        origin, start, stop: .None, position: 0.0f64, pitch: 1.0f64, looping: false
+        hz: [440.0f32, 440.0f32], sweep: 0.0f64, q: 1.0f32, envelope: .None, level: 1.0f32, wobble: .None, pan: 0.0f32
+        follows: false, noise_at: 0u64, phase: 0.0f32, filter: silent_filter(), done: false
+    }
+}
+
+/// The source for one layer of a cue that begins at `time`. `salt` lets two noises differ.
+pub fn Source.of_layer(a: Layer, time: f64, pitch: f64, rate: f64, salt: u64) -> Source {
+    let length = std.f64.clamp(a.duration, 0.018f64, 300.0f64)
+    let limit = std.f64.min(rate * 0.48f64, 16400.0f64)
+    let hz = std.f64.clamp(a.hz * pitch, 19.0f64, limit)
+    let end = std.f64.clamp(a.end * pitch, 19.0f64, limit)
+    let attack = std.f64.clamp(a.attack, 0.001f64, length * 0.88f64)
+    let from = time + std.f64.clamp(a.start, 0.0f64, 5.0f64)
+    let s = Source.new(Origin.Tone { wave: a.wave }, frame_at(from, rate))
+    if a.wave == .Noise {
+        s.noise_at = noise_place(salt.to_f64() * 0.193f64 + hz * 0.013f64, rate)
+        s.q = std.f64.clamp(a.q, 0.12f64, 12.0f64).to_f32()
+    }
+    s.hz = [hz.to_f32(), end.to_f32()]
+    s.sweep = length * 0.81f64
+    s.envelope = .Some(Envelope { attack, peak: std.f64.clamp(a.gain, 0.0f64, 1.0f64).to_f32(), decay: (length - attack) / 5.7f64 })
+    s.pan = std.f64.clamp(a.pan, -1.0f64, 1.0f64).to_f32()
+    s.stop = .Some(frame_at(from + length + 0.024f64, rate))
+    s
+}
+
+/// The source for layer `i` of a bed. `clock` is the time of the game, so a bed goes on where it was.
+pub fn Source.of_bed(b: Bed, i: u64, time: f64, clock: f64, rate: f64) -> Source {
+    let s = Source.new(Origin.Tone { wave: b.wave }, frame_at(time, rate))
+    if b.wave == .Noise {
+        s.noise_at = noise_place(0.53f64 * i.to_f64() + clock, rate)
+        s.q = 0.841f32
+    }
+    s.hz = [b.hz.to_f32(), b.hz.to_f32()]
+    s.level = b.gain.to_f32()
+    s.wobble = .Some([b.speed.to_f32(), b.depth.to_f32()])
+    s.pan = b.pan.to_f32()
+    s
+}
+
+/// The frame of a time in seconds.
+pub fn frame_at(seconds: f64, rate: f64) -> u64 { std.f64.round(std.f64.max(seconds, 0.0f64) * rate).to_u64() }
+
+/// How long the mixer's noise is before it comes again.
+pub fn noise_frames(rate: f64) -> u64 { std.f64.floor(3.77f64 * rate).to_u64() }
+
+priv fn noise_place(seconds: f64, rate: f64) -> u64 {
+    let whole = noise_frames(rate).to_f64() / rate
+    let turns = std.f64.floor(seconds / whole)
+    let at = ((seconds - turns * whole) * rate).to_u64()
+    if at < noise_frames(rate) { at } else { 0u64 }
+}
+
+pub struct Voice {
+    pub id: u64
+    pub bus: Bus
+    pub gain: Param
+    /// Whether it stands somewhere. If not, the next two are not used.
+    pub placed: bool
+    pub pan: Param
+    pub cutoff: Param
+    filter: pe_audio.Biquad
+    pub sources: Vec<Source>
+}
+
+/// A voice that is heard everywhere alike. It is silent until its gain is turned.
+pub fn Voice.new(id: u64, bus: Bus) -> Voice {
+    Voice {
+        id, bus, gain: Param.new(0.0f32), placed: false, pan: Param.new(0.0f32), cutoff: Param.new(20000.0f32)
+        filter: silent_filter(), sources: Vec.new<Source>()
+    }
+}
+
+/// A voice at a place, from -1 on the left to 1 on the right, that lets only what is below `cutoff` through.
+pub fn Voice.at_place(id: u64, bus: Bus, pan: f32, cutoff: f32) -> Voice {
+    let v = Voice.new(id, bus)
+    v.placed = true
+    v.pan = Param.new(pan)
+    v.cutoff = Param.new(cutoff)
+    v
+}
+
+priv fn wave_at(wave: Wave, phase: f32) -> f32 {
+    match wave {
+        .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(std.f32.fract(phase + 0.25f32) - 0.5f32)
+        .Sawtooth => 2.0f32 * std.f32.fract(phase + 0.5f32) - 1.0f32
+        .Square => if phase < 0.5f32 { 1.0f32 } else { -1.0f32 }
+        .Sine => std.f32.sin(phase * 2.0f32 * PI)
+        .Noise => 0.0f32
+    }
+}
+
+/// Skips what a source missed by coming late. One that belongs to no place in time starts whole.
+fn Source.catch_up(mut s: Source, late: u64, now: u64, clips: [Clip], rate: f64) {
+    if s.follows {
+        if s.origin is .Recorded { clip } && now > s.start {
+            s.position += (now - s.start).to_f64() / rate * s.pitch * clips[clip].rate
+        }
+        return
+    }
+    s.start += late
+    if s.stop is .Some(stop) { s.stop = .Some(stop + late) }
+}
+
+/// A sample of a recording between its frames `j` and `k`.
+@inline
+priv fn Clip.between(c: Clip, j: u64, k: u64, t: f32, channel: u64) -> f32 {
+    let a = c.data[j * c.channels + channel]
+    a + t * (c.data[k * c.channels + channel] - a)
+}
+
+/// Adds the part of a source from frame `start` on to two lists.
+fn Source.play(mut s: Source, clips: [Clip], noise: [f32], rate: f64, start: u64, mut left: [f32], mut right: [f32]) {
+    let count = left.len()
+    if s.done || s.start >= start + count { return }
+    let slides = s.sweep > 0.0f64 && s.hz[0u64] != s.hz[1u64]
+    for i in 0u64..count {
+        let frame = start + i
+        if frame < s.start { continue }
+        if s.stop is .Some(stop) && frame >= stop {
+            s.done = true
+            return
+        }
+        let age = (frame - s.start).to_f64() / rate
+        let l = 0.0f32
+        let r = 0.0f32
+        match s.origin {
+            .Recorded { clip } => {
+                let frames = clips[clip].frames
+                if s.position >= frames.to_f64() {
+                    if !s.looping || frames == 0u64 {
+                        s.done = true
+                        return
+                    }
+                    while s.position >= frames.to_f64() { s.position -= frames.to_f64() }
+                }
+                let j = s.position.to_u64()
+                let t = (s.position - j.to_f64()).to_f32()
+                let k = if j + 1u64 < frames { j + 1u64 } else if s.looping { 0u64 } else { j }
+                l = clips[clip].between(j, k, t, 0u64)
+                r = if clips[clip].channels == 1u64 { l } else { clips[clip].between(j, k, t, 1u64) }
+                s.position += s.pitch * clips[clip].rate / rate
+            }
+            .Tone { wave } => {
+                let hz = s.hz[0u64]
+                if slides {
+                    let u = std.f64.min(age / s.sweep, 1.0f64).to_f32()
+                    hz *= std.f32.pow(s.hz[1u64] / s.hz[0u64], u)
+                }
+                if s.wobble is .Some(w) {
+                    hz += s.hz[0u64] * w[1u64] * std.f32.sin(age.to_f32() * w[0u64] * 2.0f32 * PI)
+                }
+                if wave == .Noise {
+                    if i % 16u64 == 0u64 || frame == s.start { tune_band(mut s.filter, hz, s.q, rate.to_f32()) }
+                    l = s.filter.tick([noise[s.noise_at].to_f64(), 0.0f64])[0u64].to_f32()
+                    s.noise_at += 1u64
+                    if s.noise_at == noise.len() { s.noise_at = 0u64 }
+                } else {
+                    l = wave_at(wave, s.phase)
+                    s.phase = std.f32.fract(s.phase + hz / rate.to_f32())
+                }
+                r = l
+            }
+        }
+        let level = s.level
+        if s.envelope is .Some(e) {
+            let share = if age < e.attack { age / e.attack } else { std.f64.exp(-(age - e.attack) / e.decay) }
+            level *= e.peak * share.to_f32()
+        }
+        l *= level
+        r *= level
+        if s.pan != 0.0f32 {
+            let (x, y) = panned(l, r, s.pan)
+            l = x
+            r = y
+        }
+        left[i] = left[i] + l
+        right[i] = right[i] + r
+    }
+}
+
+/// Adds the part of a voice from frame `start` on to the two lists of its bus. The other two lists are
+/// for its own use.
+fn Voice.play(mut v: Voice, clips: [Clip], noise: [f32], rate: f64, start: u64, mut own_left: [f32], mut own_right: [f32], mut left: [f32], mut right: [f32]) {
+    let count = left.len()
+    for i in 0u64..count {
+        own_left[i] = 0.0f32
+        own_right[i] = 0.0f32
+    }
+    for k in 0u64..v.sources.len() {
+        v.sources[k].play(clips, noise, rate, start, mut own_left, mut own_right)
+    }
+    // Its own order stays the same, since sums of samples depend on it.
+    let kept = 0u64
+    for k in 0u64..v.sources.len() {
+        if !v.sources[k].done {
+            if kept != k { v.sources.swap(kept, k) }
+            kept += 1u64
+        }
+    }
+    v.sources.truncate(kept)
+    let hz = rate.to_f32()
+    for i in 0u64..count {
+        let frame = start + i
+        let gain = v.gain.tick(frame, hz)
+        let l = own_left[i] * gain
+        let r = own_right[i] * gain
+        if v.placed {
+            let cutoff = v.cutoff.tick(frame, hz)
+            if i % 16u64 == 0u64 { tune_low(mut v.filter, cutoff, hz) }
+            let dull = v.filter.tick([l.to_f64(), r.to_f64()])
+            let (x, y) = panned(dull[0u64].to_f32(), dull[1u64].to_f32(), v.pan.tick(frame, hz))
+            l = x
+            r = y
+        }
+        left[i] = left[i] + l
+        right[i] = right[i] + r
+    }
+}

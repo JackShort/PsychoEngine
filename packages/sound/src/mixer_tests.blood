@@ -1,0 +1,267 @@
+/// The mixer, with samples that `main` gave for the same sounds.
+namespace sound
+
+fn mixer(rate: f64, reverb: f32) -> Mixer {
+    let m = Mixer.new(rate, reverb)
+    m.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+    m
+}
+
+fn play_on(mut m: Mixer, mut out: Vec<f32>, frames: u64, channels: u64) {
+    let left = frames
+    while left > 0u64 {
+        let part = if left < 480u64 { left } else { 480u64 }
+        let block = Vec.filled<f32>(part * channels, 0.0f32)
+        m.render(mut block.items.slice_mut(0u64, part * channels), channels)
+        for i in 0u64..block.len() { out.push(block[i]) }
+        left -= part
+    }
+}
+
+/// The voice of a cue.
+fn cue_voice(mut v: Voice, name: str, time: f64, pitch: f64, rate: f64, salt: u64) {
+    let layers = preset(name)
+    for i in 0u64..layers.len() { v.sources.push(Source.of_layer(layers[i], time, pitch, rate, salt)) }
+}
+
+fn compare(name: str, out: [f32], at: [u64], wanted: [f32], room: f32) needs { std.test.Asserts } {
+    for i in 0u64..at.len() { near("${name} at ${at[i]}", out[at[i]], wanted[i], room) }
+}
+
+/// The sum of the squares of one channel. It covers the samples that no list names.
+fn energy(name: str, out: [f32], channel: u64, channels: u64, wanted: f64) needs { std.test.Asserts } {
+    let sum = 0.0f64
+    let i = channel
+    while i < out.len() {
+        sum += out[i].to_f64() * out[i].to_f64()
+        i += channels
+    }
+    if std.f64.abs(sum - wanted) > wanted * 1e-4f64 { std.test.assert_eq("energy of ${name} ${channel}", "${sum}", "${wanted}") }
+}
+
+fn places() -> [u64; 8] { [960u64, 2001u64, 3000u64, 3001u64, 10000u64, 16001u64, 24000u64, 47999u64] }
+
+test "a cue sounds as it did in the version before" {
+    let m = mixer(48000.0f64, 0.3f32)
+    let v = Voice.new(1u64, .Effects)
+    cue_voice(mut v, "zap", 0.01f64, 1.0f64, 48000.0f64, 0u64)
+    m.start(move v)
+    m.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Approach { level: 0.8f32, seconds: 0.001f32 })
+    let out = Vec.new<f32>()
+    play_on(mut m, mut out, 24000u64, 2u64)
+    let wanted: [f32; 8] = [0.0f32, 0.17601955f32, 0.104305066f32, 0.104305066f32, -0.01960109f32, -0.0081087155f32, -0.008299597f32, 0.0027221623f32]
+    let at = places()
+    compare("zap", out.view_of(), at, wanted, 1e-4f32)
+    energy("zap", out.view_of(), 0u64, 2u64, 31.024396364895782f64)
+    energy("zap", out.view_of(), 1u64, 2u64, 30.876815791996883f64)
+    near("loudest", m.loudest, 0.45629978f32, 1e-4f32)
+    let ended = m.take_ended()
+    assert ended.len() == 1u64 && ended[0u64] == 1u64 && m.voice_count() == 0u64 && m.take_ended().is_empty()
+}
+
+test "a sound at a place moves with its knobs" {
+    let m = mixer(48000.0f64, 0.0f32)
+    m.exact = true
+    let v = Voice.at_place(1u64, .Ambient, -0.5f32, 3000.0f32)
+    cue_voice(mut v, "boom", 0.01f64, 1.2f64, 48000.0f64, 3u64)
+    m.start(move v)
+    m.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 0.7f32 })
+    m.turn(Knob.Pan { voice: 1u64 }, 4000u64, Turn.Line { level: 0.5f32, end: 10000u64 })
+    m.turn(Knob.Level { bus: .Ambient }, 9000u64, Turn.Approach { level: 0.25f32, seconds: 0.01f32 })
+    // Nobody has this voice.
+    m.turn(Knob.Gain { voice: 2u64 }, 0u64, Turn.Set { level: 9.0f32 })
+    let out = Vec.new<f32>()
+    play_on(mut m, mut out, 24000u64, 2u64)
+    let wanted: [f32; 8] = [0.0f32, 0.18672502f32, -0.24086413f32, -0.09976918f32, -0.0066983434f32, 0.04744357f32, 0.005877034f32, -0.008668456f32]
+    let at = places()
+    compare("boom", out.view_of(), at, wanted, 1e-4f32)
+    energy("boom", out.view_of(), 0u64, 2u64, 582.0299286058079f64)
+    energy("boom", out.view_of(), 1u64, 2u64, 181.09431960061494f64)
+}
+
+test "music goes on where it should be and steps back, and a late cue starts whole" {
+    let m = mixer(48000.0f64, 0.0f32)
+    m.exact = true
+    let data = Vec.with_capacity<f32>(2000u64)
+    for i in 0u64..1000u64 {
+        data.push(i.to_f32() / 1000.0f32)
+        data.push(((i * 37u64) % 1000u64).to_f32() / -1000.0f32)
+    }
+    m.clips.push(Clip { channels: 2u64, rate: 44100.0f64, frames: 1000u64, data: move data })
+    let out = Vec.new<f32>()
+    play_on(mut m, mut out, 1024u64, 2u64)
+    let music = Source.new(Origin.Recorded { clip: 0u64 }, 100u64)
+    music.position = 10.0f64
+    music.pitch = 1.3f64
+    music.looping = true
+    music.follows = true
+    let v = Voice.new(7u64, .Music)
+    v.sources.push(move music)
+    m.start(move v)
+    m.turn(Knob.Gain { voice: 7u64 }, 0u64, Turn.Set { level: 0.5f32 })
+    let speech = Source.new(Origin.Recorded { clip: 0u64 }, 600u64)
+    speech.pitch = 0.5f64
+    let w = Voice.new(8u64, .Dialogue)
+    w.sources.push(move speech)
+    m.start(move w)
+    m.turn(Knob.Gain { voice: 8u64 }, 0u64, Turn.Set { level: 1.0f32 })
+    m.turn(.Duck, 2000u64, Turn.Approach { level: 0.34f32, seconds: 0.036f32 })
+    m.release(7u64, 5500u64)
+    assert m.late == 2u64
+    play_on(mut m, mut out, 22976u64, 2u64)
+    let wanted: [f32; 8] = [0.0f32, 0.0f32, 0.559725f32, -0.209825f32, 0.1967362f32, -0.0048436243f32, 0.0f32, 0.0f32]
+    let at = places()
+    compare("clip", out.view_of(), at, wanted, 1e-4f32)
+    energy("clip", out.view_of(), 0u64, 2u64, 1367.2764019749673f64)
+    energy("clip", out.view_of(), 1u64, 2u64, 1406.14134708387f64)
+    let ended = m.take_ended()
+    assert ended.len() == 2u64 && ended[0u64] == 8u64 && ended[1u64] == 7u64
+}
+
+test "a bed fills a room, on a device with one channel and another rate" {
+    let m = mixer(44100.0f64, 0.0f32)
+    m.exact = true
+    let v = Voice.new(1u64, .Effects)
+    let beds = texture("hum")
+    for i in 0u64..beds.len() { v.sources.push(Source.of_bed(beds[i], i, 0.01f64, 2.5f64, 44100.0f64)) }
+    m.start(move v)
+    m.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 1.0f32 })
+    let impulse = Vec.filled<f32>(4u64 * 2000u64, 0.0f32)
+    impulse[4u64 * 600u64] = 0.5f32
+    impulse[4u64 * 700u64 + 1u64] = 0.25f32
+    impulse[4u64 * 800u64 + 2u64] = -0.5f32
+    impulse[4u64 * 1999u64 + 3u64] = 1.0f32
+    m.enter_zone(zone_room(44100.0f64, impulse.view_of()))
+    m.turn(.Zone, 0u64, Turn.Set { level: 0.5f32 })
+    let out = Vec.new<f32>()
+    play_on(mut m, mut out, 12000u64, 1u64)
+    let at: [u64; 8] = [440u64, 441u64, 500u64, 1000u64, 1500u64, 3000u64, 7000u64, 11999u64]
+    let wanted: [f32; 8] = [0.0f32, -0.0004903289f32, 0.06643529f32, 0.027280796f32, 0.11216311f32, 0.0051535657f32, -0.043650784f32, -0.22446543f32]
+    compare("hum", out.view_of(), at, wanted, 1e-4f32)
+    energy("hum", out.view_of(), 0u64, 1u64, 89.50952634260221f64)
+}
+
+test "the size of the pieces that a device asks for changes no sample" {
+    let lists = Vec.new<Vec<f32>>()
+    let sizes: [u64; 3] = [1u64, 128u64, 441u64]
+    for s in 0u64..3u64 {
+        let m = mixer(48000.0f64, 0.3f32)
+        let v = Voice.new(1u64, .Effects)
+        cue_voice(mut v, "knock", 0.0f64, 1.0f64, 48000.0f64, 0u64)
+        m.start(move v)
+        m.turn(Knob.Gain { voice: 1u64 }, 0u64, Turn.Set { level: 1.0f32 })
+        let out = Vec.new<f32>()
+        while out.len() < 2u64 * 3000u64 {
+            let block = Vec.filled<f32>(2u64 * sizes[s], 0.0f32)
+            m.render(mut block.items.slice_mut(0u64, 2u64 * sizes[s]), 2u64)
+            for i in 0u64..block.len() { out.push(block[i]) }
+        }
+        lists.push(move out)
+    }
+    for i in 0u64..6000u64 { assert lists[0u64][i] == lists[1u64][i] && lists[0u64][i] == lists[2u64][i] }
+}
+
+/// The sums of all values of layers. `weight` lets the place of a layer count too.
+fn add_layers(mut sums: Vec<f64>, layers: [Layer], weight: f64) {
+    for i in 0u64..layers.len() {
+        let a = layers[i]
+        let row: [f64; 8] = [a.hz, a.end, a.duration, a.gain, a.start, a.attack, a.pan, a.q]
+        for k in 0u64..8u64 { sums[k] = sums[k] + row[k] * weight }
+    }
+}
+
+fn same_sums(name: str, sums: [f64], wanted: [f64]) needs { std.test.Asserts } {
+    for k in 0u64..8u64 {
+        if std.f64.abs(sums[k] - wanted[k]) > 1e-6f64 * (1.0f64 + std.f64.abs(wanted[k])) {
+            std.test.assert_eq("${name} ${k}", "${sums[k]}", "${wanted[k]}")
+        }
+    }
+}
+
+test "every cue has the tones of the version before" {
+    let names: [str; 30] = [
+        "zap", "burst", "impact", "boom", "boost", "charge", "shield", "warning", "beep", "ping", "pickup", "chime", "bell", "score", "win",
+        "lose", "bounce", "swish", "rim", "squeak", "step", "breath", "heartbeat", "creak", "door", "knock", "click", "rumble", "whoosh", "rustle",
+    ]
+    let sums = Vec.filled<f64>(8u64, 0.0f64)
+    let count = 0u64
+    for i in 0u64..30u64 {
+        let layers = preset(names[i])
+        count += layers.len()
+        add_layers(mut sums, layers.view_of(), (i + 1u64).to_f64())
+    }
+    assert count == 106u64 && preset("no such cue").is_empty()
+    same_sums("cues", sums.view_of(), [1874558.4644837594f64, 1403201.1455012674f64, 1065.912f64, 310.05378f64, 145.703f64, 62.038f64, -8.4f64, 1800.39f64])
+}
+
+test "every piece of music has the notes of the version before" {
+    let names: [str; 4] = ["pulse", "groove", "cinematic", "tension"]
+    let counts: [u64; 8] = [304u64, 352u64, 320u64, 368u64, 112u64, 144u64, 56u64, 88u64]
+    let wanted: [[f64; 8]; 8] = [
+        [403078.14693639165f64, 293521.2238046156f64, 230.64f64, 30.568f64, 1.632f64, 9.032f64, -12.384f64, 300.8f64],
+        [672038.1469363912f64, 481553.2238046156f64, 238.024f64, 39.9856f64, 1.632f64, 9.192f64, -12.384f64, 346.8f64],
+        [424245.15001395135f64, 311664.35669451545f64, 234.344f64, 35.288f64, 2.992f64, 9.096f64, -13.648f64, 316.4f64],
+        [693205.1500139515f64, 499696.3566945152f64, 241.728f64, 44.7056f64, 3.824f64, 9.256f64, -13.648f64, 362.4f64],
+        [77060.68474358959f64, 76996.86385299294f64, 327.2f64, 6.04f64, 0.816f64, 35.88f64, -13.336f64, 112.0f64],
+        [83348.68474358959f64, 79156.86385299294f64, 342.24f64, 13.096f64, 0.816f64, 36.008f64, -13.336f64, 143.2f64],
+        [18557.99732956499f64, 18546.629075119687f64, 223.6f64, 2.08f64, 0.816f64, 35.404f64, -5.42f64, 56.0f64],
+        [24845.99732956499f64, 20706.629075119683f64, 238.64f64, 9.136f64, 0.816f64, 35.532f64, -5.42f64, 87.2f64],
+    ]
+    for row in 0u64..8u64 {
+        let tension = if row % 2u64 == 0u64 { 0.0f64 } else { 0.9f64 }
+        let sums = Vec.filled<f64>(8u64, 0.0f64)
+        let count = 0u64
+        for beat in 0u64..64u64 {
+            let layers = score_step(names[row / 2u64], beat, tension, 2.0f64)
+            count += layers.len()
+            add_layers(mut sums, layers.view_of(), 1.0f64)
+        }
+        assert count == counts[row]
+        let line = wanted[row]
+        same_sums(names[row / 2u64], sums.view_of(), line)
+    }
+    assert score_step("no such piece", 0u64, 0.0f64, 0.0f64).is_empty()
+}
+
+/// The mix as the thread of the sound runs it. The program stops here if it asks for memory.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn mix_in_place(mut m: Mixer, mut out: [f32], times: u64) {
+    for _ in 0u64..times { m.render(mut out, 2u64) }
+}
+
+test "the mix asks for no memory" {
+    let m = mixer(48000.0f64, 0.3f32)
+    let impulse = Vec.filled<f32>(4u64 * 5000u64, 0.0f32)
+    for i in 0u64..impulse.len() { if i % 97u64 == 0u64 { impulse[i] = 0.05f32 } }
+    m.enter_zone(zone_room(48000.0f64, impulse.view_of()))
+    m.turn(.Zone, 0u64, Turn.Set { level: 0.5f32 })
+    let data = Vec.with_capacity<f32>(1000u64)
+    for i in 0u64..1000u64 { data.push(i.to_f32() / 1000.0f32 - 0.5f32) }
+    m.clips.push(Clip { channels: 1u64, rate: 44100.0f64, frames: 1000u64, data: move data })
+    // Cues that end on the way, one of them at a place, a bed that is released, and a loop
+    let names: [str; 6] = ["zap", "boom", "knock", "bell", "step", "win"]
+    for i in 0u64..6u64 {
+        let v = if i == 1u64 { Voice.at_place(i, .Effects, -0.3f32, 2500.0f32) } else { Voice.new(i, .Ui) }
+        cue_voice(mut v, names[i], i.to_f64() * 0.02f64, 1.0f64, 48000.0f64, i)
+        m.start(move v)
+        m.turn(Knob.Gain { voice: i }, 0u64, Turn.Set { level: 0.5f32 })
+    }
+    m.turn(Knob.Pan { voice: 1u64 }, 2000u64, Turn.Line { level: 0.5f32, end: 9000u64 })
+    let bed = Voice.new(6u64, .Ambient)
+    let beds = texture("hum")
+    for i in 0u64..beds.len() { bed.sources.push(Source.of_bed(beds[i], i, 0.0f64, 0.0f64, 48000.0f64)) }
+    m.start(move bed)
+    m.turn(Knob.Gain { voice: 6u64 }, 0u64, Turn.Set { level: 0.5f32 })
+    m.release(6u64, 20000u64)
+    let song = Source.new(Origin.Recorded { clip: 0u64 }, 0u64)
+    song.looping = true
+    let music = Voice.new(7u64, .Music)
+    music.sources.push(move song)
+    m.start(move music)
+    m.turn(Knob.Gain { voice: 7u64 }, 0u64, Turn.Set { level: 0.5f32 })
+    m.turn(.Duck, 5000u64, Turn.Approach { level: 0.34f32, seconds: 0.036f32 })
+    let out = Vec.filled<f32>(2u64 * 480u64, 0.0f32)
+    // Four seconds, so that the rooms ring and all but the music has ended
+    mix_in_place(mut m, mut out.items.slice_mut(0u64, 960u64), 400u64)
+    assert m.voice_count() == 1u64 && m.take_ended().len() == 7u64 && m.loudest > 0.1f32
+}
