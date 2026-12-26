@@ -18,6 +18,17 @@ pub struct WreckTouch {
     pub closing_speed: f32
 }
 
+/// A lump that gets a body in this tick
+pub struct NewLump {
+    /// The entity that it came off
+    pub owner: str
+    pub id: str
+    pub body: BodyDef
+    pub at: Motion
+    pub speed: [f32; 3]
+    pub spin: [f32; 3]
+}
+
 /// The bodies. A change that fails has an effect on nothing else, since the tick is given up then.
 pub trait WreckBodies {
     /// The gravity
@@ -36,9 +47,9 @@ pub trait WreckBodies {
     /// is not among them.
     fn in_box(b: Self, half: [f32; 3], at: Motion, layer: u32, mask: u32, ignore: str) -> Vec<str>
 
-    fn put_lump(
-        mut b: Self, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
-    ) -> Result<(), str>
+    /// All at once: a collapse makes a hundred in one tick, and the bodies of the game stand in one row
+    /// that has to make room for them.
+    fn put_lumps(mut b: Self, move lumps: Vec<NewLump>) -> Result<(), str>
     fn take_lumps(mut b: Self, ids: [str]) -> Result<(), str>
 
     /// From now on it touches the model that it came off, too.
@@ -82,9 +93,21 @@ impl WreckStands for world.Poses {
     }
 }
 
-/// The body as the physics of a game takes it. That one has no solids of several parts yet, so a lump
-/// can't have a body there.
-priv fn body_in_game(move d: BodyDef) -> Result<world.Body, str> {
+priv fn PhysShape.in_game(move s: PhysShape) -> world.Shape {
+    match move s {
+        .Box { half_extents } => .Box { half_extents }
+        .Mesh { vertices, triangles } => .Mesh { vertices: move vertices, triangles: move triangles }
+        .Convex { vertices, triangles } => .Convex { vertices: move vertices, triangles: move triangles }
+        .Compound { parts } => {
+            let all = Vec.with_capacity<world.Shape>(parts.len())
+            for part in move parts { all.push(PhysShape.in_game(move part)) }
+            .Compound { parts: move all }
+        }
+    }
+}
+
+/// The body as the physics of a game takes it
+priv fn body_in_game(move d: BodyDef) -> world.Body {
     let out = world.Body.default()
     out.kind = match d.kind { .Static => .Static, .Kinematic => .Kinematic, .Dynamic => .Dynamic }
     out.mass = d.mass
@@ -99,12 +122,8 @@ priv fn body_in_game(move d: BodyDef) -> Result<world.Body, str> {
     out.center_of_mass = d.center_of_mass
     out.surface = match d.surface { .Some(name) => .Some(name.clone()), .None => .None }
     let shape = move d.shape
-    out.shape = match shape {
-        .Box { half_extents } => .Box { half_extents }
-        .Mesh { vertices, triangles } => .Mesh { vertices: move vertices, triangles: move triangles }
-        .Convex { .. } | .Compound { .. } => return .Err("the physics has no convex solids yet")
-    }
-    .Ok(move out)
+    out.shape = PhysShape.in_game(move shape)
+    out
 }
 
 impl WreckBodies for world.Physics {
@@ -156,13 +175,16 @@ impl WreckBodies for world.Physics {
         out
     }
 
-    fn put_lump(
-        mut b: world.Physics, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
-    ) -> Result<(), str> {
-        let given = body_in_game(move body)?
-        given.velocity = speed
-        given.angular_velocity = spin
-        b.insert_piece(owner, id, given, at.t, at.q)
+    fn put_lumps(mut b: world.Physics, move lumps: Vec<NewLump>) -> Result<(), str> {
+        let all = Vec.with_capacity<world.Piece>(lumps.len())
+        for lump in move lumps {
+            let NewLump { owner, id, body, at, speed, spin } = move lump
+            let given = body_in_game(move body)
+            given.velocity = speed
+            given.angular_velocity = spin
+            all.push(world.Piece { owner: move owner, id: move id, body: move given, translation: at.t, rotation: at.q })
+        }
+        b.insert_pieces(all.view_of())
     }
 
     fn take_lumps(mut b: world.Physics, ids: [str]) -> Result<(), str> { b.remove_pieces(ids) }
@@ -175,7 +197,7 @@ impl WreckBodies for world.Physics {
 
     fn leave_remains(mut b: world.Physics, id: str, move body: Option<BodyDef>, at: Motion) -> Result<(), str> {
         let given: Option<world.Body> = match move body {
-            .Some(d) => .Some(body_in_game(move d)?)
+            .Some(d) => .Some(body_in_game(move d))
             .None => .None
         }
         // A model that a joint holds keeps its body.
@@ -219,7 +241,7 @@ impl WreckStands for SmallScene {
     }
 }
 
-priv fn PhysShape.of_scene(own: world.Shape) -> PhysShape {
+fn PhysShape.of_scene(own: world.Shape) -> PhysShape {
     match own {
         .Sphere { radius } => .Box { half_extents: [radius, radius, radius] }
         .Box { half_extents } => .Box { half_extents }
@@ -283,10 +305,11 @@ impl WreckBodies for PhysicsWorld {
         out
     }
 
-    fn put_lump(
-        mut b: PhysicsWorld, owner: str, id: str, move body: BodyDef, at: Motion, speed: [f32; 3], spin: [f32; 3],
-    ) -> Result<(), str> {
-        b.insert_piece(owner, id, move body, at.t, at.q, speed, spin)
+    fn put_lumps(mut b: PhysicsWorld, move lumps: Vec<NewLump>) -> Result<(), str> {
+        for lump in move lumps {
+            let NewLump { owner, id, body, at, speed, spin } = move lump
+            b.insert_piece(owner, id, move body, at.t, at.q, speed, spin)
+        }
         .Ok(())
     }
 
