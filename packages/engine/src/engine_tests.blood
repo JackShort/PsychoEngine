@@ -628,20 +628,17 @@ test "headless_runner_counterfactual_sweep_preview_and_diagnostics" {
     assert host.change("s1", "run.input", ask("\"id\":\"m61\",\"tick\":61")) is .Ok(_)
     assert host.change("s1", "run.step", ask("\"ticks\":88")) is .Ok(_)
 
-    // Counterfactual sweep with 2 variants at tick 88: continue winning vs reverse away!
-    let v_win = SweepVariantSpec { name: "continue_win", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: Vec.new<world.Command>() }
-    let esc_cmds = Vec.new<world.Command>()
-    esc_cmds.push(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}"))
-    let v_esc = SweepVariantSpec { name: "escape_left", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: move esc_cmds }
-    let specs = Vec.new<SweepVariantSpec>()
-    specs.push(move v_win)
-    specs.push(move v_esc)
-
-    let sweep = match host.run_sweep("s1", rid, specs.view_of()) { .Ok(r) => move r, .Err(_) => { assert false; return } }
-    assert sweep.variants.len() == 2u64
-    assert sweep.variants[0u64].won
-    assert !sweep.variants[1u64].won
-    assert sweep.variants[0u64].digest != sweep.variants[1u64].digest
+    // One variant goes on and wins, the other one turns around
+    let variants = "{\"name\":\"on\"},{\"name\":\"away\",\"inputs\":[{\"id\":\"esc\",\"tick\":89,\"input\":{\"moveX\":-1}}]}"
+    let sweep = match host.change("s1", "run.sweep", ask("\"ticks\":72,\"probes\":[{\"field\":\"/tick\"}],\"variants\":[${variants}]")) {
+        .Ok(r) => object_value(r)
+        .Err(f) => { std.test.assert_eq("sweep", f.message, ""); return }
+    }
+    let winner = |at: u64| -> str {
+        match value_under(sweep, "/variants/${at}/outcome/winner") { .Some(v) => std.json.encode<std.json.Value>(v), .None => "" }
+    }
+    assert winner(0u64) == "0" && winner(1u64) != "0"
+    assert value_under(sweep, "/count") is .Some(n) && n.as_u64() == .Some(2u64)
 
     // Preview worker CLI protocol matching targets/player-desktop/src/preview_worker.blood
     let preq = PreviewRequest {

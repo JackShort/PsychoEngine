@@ -1,0 +1,325 @@
+/// What a run is asked again and again while it plays (`crates/engine/src/runner/observe.rs`): probes,
+/// which read one value of the game, and filters, which wait for an event or for a value.
+///
+/// A probe is `{name?, entity?, field, reduce?, test?, value?}`. `field` leads to the value, for example
+/// `/translation/1` of an entity, or `/state/score`, `/camera/fov` and `/contacts` of the game. A filter
+/// is `{kind?, entity?, fields?}` for an event, or `{condition}` with a probe that has a test.
+namespace engine
+
+pub struct Probe {
+    pub name: str
+    pub entity: Option<str>
+    pub field: str
+    pub reduce: str
+    pub test: str
+    pub value: std.json.Value
+}
+
+pub enum Sample {
+    Measured { value: std.json.Value }
+    /// No such actor is in the game now.
+    AbsentEntity
+    MissingField
+}
+
+fn bad_request(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+/// A misspelled member would be left out without a word, and then the answer means something else.
+fn refuse_unknown(v: std.json.Value, known: [str], what: str) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = v else { return .Err(bad_request("${what} needs an object")) }
+    for i in 0u64..keys.len() {
+        let found = false
+        for k in 0u64..known.len() { if known[k] == keys[i] { found = true } }
+        if !found { return .Err(bad_request("${what} has an unknown member: ${keys[i]}")) }
+    }
+    .Ok(())
+}
+
+fn number_value(x: f64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f64_shortest(x) } } }
+
+/// The value that a path such as `/a/0/b` leads to. `~1` stands for `/` in a name and `~0` for `~`.
+fn value_under(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .Some(v.clone()) }
+    let bytes: [u8] = path
+    if bytes[0u64] != 47u8 { return .None }
+    let end = 1u64
+    while end < bytes.len() && bytes[end] != 47u8 { end += 1u64 }
+    let part = path[1u64..end]
+    let name = part.replace("~1", "/").replace("~0", "~")
+    let below = path[end..path.len()]
+    if v.is_array() {
+        let at = std.num.parse_u64(name) catch { _ => return .None }
+        // A list has one name for each place
+        if "${at}" != name { return .None }
+        let .Some(item) = v.at_view(at) else { return .None }
+        return value_under(item, below)
+    }
+    let .Some(member) = v.get_view(name) else { return .None }
+    value_under(member, below)
+}
+
+// ---------------------------------------------------------------------------
+// Probes
+// ---------------------------------------------------------------------------
+
+fn Probe.read_from(v: std.json.Value) -> Result<Probe, EngineFault> {
+    refuse_unknown(v, ["name", "entity", "field", "reduce", "test", "value"], "a probe")?
+    let field = j_opt_str(v, "field") ?? ""
+    if !field.starts_with("/") { return .Err(bad_request("field needs a path, for example /translation/0 or /state/score")) }
+    let entity = j_opt_str(v, "entity")
+    if entity is .Some(id) && !world.valid_id(id) { return .Err(bad_request("invalid entity")) }
+    let reduce = j_opt_str(v, "reduce") ?? ""
+    if !reduce.is_empty() && reduce != "length" && reduce != "magnitude" && reduce != "sum" { return .Err(bad_request("reduce needs length, magnitude or sum")) }
+    let value = match v.get_view("value") { .Some(given) => given.to_owned(), .None => std.json.Value.Null }
+    let test = j_opt_str(v, "test") ?? ""
+    match test {
+        "" | "eq" | "ne" | "present" | "missing" | "absent" => {}
+        "gt" | "ge" | "lt" | "le" => if !value.is_number() { return .Err(bad_request("test ${test} needs a number as value")) }
+        _ => return .Err(bad_request("test needs eq, ne, present, missing, absent, gt, ge, lt or le"))
+    }
+    .Ok(Probe { name: j_opt_str(v, "name") ?? "", entity, field, reduce, test, value: move value })
+}
+
+/// The probes of a request, each with a name of its own
+fn read_probes(args: std.json.Value) -> Result<Vec<Probe>, EngineFault> {
+    let .Some(.List { items }) = args.get_view("probes") else { return .Err(bad_request("probes needs a list with at least one probe")) }
+    let out = Vec.new<Probe>()
+    for i in 0u64..items.len() {
+        let p = Probe.read_from(items[i])?
+        if p.name.is_empty() { p.name = "p${i}" }
+        for k in 0u64..out.len() { if out[k].name == p.name { return .Err(bad_request("two probes have the name ${p.name}")) } }
+        out.push(move p)
+    }
+    if out.len() == 0u64 { return .Err(bad_request("probes needs a list with at least one probe")) }
+    .Ok(move out)
+}
+
+/// What probes have read of one tick, so that several of the same actor make its text only once
+struct Seen {
+    tick: Option<u32>
+    parts: pe_codec.SortedMap<std.json.Value>
+}
+
+fn Seen.new() -> Seen { Seen { tick: .None, parts: pe_codec.SortedMap.new<std.json.Value>() } }
+
+/// A part of the game as JSON. Null if there is none under this name.
+priv fn part_of_game<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, name: str) -> std.json.Value {
+    let play = run.state.play
+    let text = match name {
+        "state" => run.module.snapshot_state_json()
+        "ui" => play.ui_json.clone()
+        "hits" => play.hits_json.clone()
+        "outcome" => run.state.outcome_json()
+        "camera" => play.camera_json()
+        "contacts" => play.contacts_json()
+        "input" => play.controls_json()
+        "tick" => "${run.state.tick}"
+        "weather" => {
+            let (wind, rain) = (pe_codec.fmt_f32_shortest(play.weather.wind), pe_codec.fmt_f32_shortest(play.weather.rain))
+            "{\"wind\":${wind},\"rain\":${rain}}"
+        }
+        "gravity" => {
+            let jb = JsonOut.with_capacity(48u64)
+            jb.push_f32_3(play.physics.config.gravity)
+            jb.into_str()
+        }
+        _ => run.snapshot_json()
+    }
+    std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+}
+
+priv fn names_a_part(name: str) -> bool {
+    match name {
+        "state" | "ui" | "hits" | "outcome" | "camera" | "contacts" | "input" | "tick" | "weather" | "gravity" => true
+        _ => false
+    }
+}
+
+/// An actor that is in the game now, with its body and what the SDK holds of it
+priv fn actor_now<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, id: str) -> Option<std.json.Value> {
+    let play = run.state.play
+    let member: Option<u64> = .None
+    if play.sdk_on {
+        let .Some(at) = play.sdk.find_actor(id) else { return .None }
+        if !play.sdk.actors[at].active { return .None }
+        member = .Some(at)
+    }
+    actor_value(play, id, member)
+}
+
+fn Seen.read<M: world.GameplayModule>(mut s: Seen, run: world.Run<M, world.NoPlugins>, p: Probe) -> Result<Sample, EngineFault> {
+    let now = run.state.tick
+    let known = match s.tick { .Some(tick) => tick == now, .None => false }
+    if !known {
+        s.parts.clear()
+        s.tick = .Some(now)
+    }
+    let found: Option<std.json.Value> = .None
+    if p.entity is .Some(id) {
+        // No part of the game has a name that starts like this
+        let key = "@${id}"
+        if !s.parts.contains(key) {
+            let .Some(actor) = actor_now(run, id) else { return .Ok(.AbsentEntity) }
+            let _ = s.parts.insert(key.clone(), move actor)
+        }
+        if s.parts.get_view(key) is .Some(actor) { found = value_under(actor, p.field) }
+    } else {
+        let bytes: [u8] = p.field
+        let end = 1u64
+        while end < bytes.len() && bytes[end] != 47u8 { end += 1u64 }
+        let first = p.field[1u64..end]
+        let is_part = names_a_part(first)
+        let key = if is_part { first.clone() } else { "" }
+        if !s.parts.contains(key) { let _ = s.parts.insert(key.clone(), part_of_game(run, key)) }
+        let rest = if is_part { p.field[end..p.field.len()] } else { p.field.clone() }
+        if s.parts.get_view(key) is .Some(part) { found = value_under(part, rest) }
+    }
+    let .Some(value) = found else { return .Ok(.MissingField) }
+    if p.reduce.is_empty() { return .Ok(.Measured { value: move value }) }
+    .Ok(.Measured { value: reduced(value, p.reduce)? })
+}
+
+priv fn reduced(v: std.json.Value, how: str) -> Result<std.json.Value, EngineFault> {
+    if how == "length" {
+        match v {
+            .Str { value } => {
+                let count = 0u64
+                let bytes: [u8] = value
+                // The bytes after the first one of a character do not count
+                for i in 0u64..bytes.len() { if (bytes[i] & 192u8) != 128u8 { count += 1u64 } }
+                return .Ok(number_value(count.to_f64()))
+            }
+            .List { items } => return .Ok(number_value(items.len().to_f64()))
+            .Object { keys, .. } => return .Ok(number_value(keys.len().to_f64()))
+            _ => return .Err(bad_request("length needs a list, an object or a text"))
+        }
+    }
+    let .List { items } = v else { return .Err(bad_request("${how} needs a list of numbers")) }
+    let sum = 0.0
+    for i in 0u64..items.len() {
+        let .Some(x) = items[i].as_f64() else { return .Err(bad_request("${how} needs a list of numbers")) }
+        sum += if how == "magnitude" { x * x } else { x }
+    }
+    if !std.f64.is_finite(sum) { return .Err(bad_request("${how} is no finite number")) }
+    .Ok(number_value(if how == "magnitude" { std.f64.sqrt(sum) } else { sum }))
+}
+
+fn Sample.to_json(s: Sample) -> str {
+    match s {
+        .Measured { value } => {
+            let text = std.json.encode<std.json.Value>(value)
+            "{\"status\":\"measured\",\"value\":${text}}"
+        }
+        .AbsentEntity => "{\"status\":\"absent_entity\"}"
+        .MissingField => "{\"status\":\"missing_field\"}"
+    }
+}
+
+fn Sample.number(s: Sample) -> Option<f64> {
+    match s { .Measured { value } => value.as_f64(), _ => .None }
+}
+
+/// Whether a sample passes the test of its probe. Without a test none does.
+fn Probe.matches(p: Probe, s: Sample) -> bool {
+    match p.test {
+        "" => return false
+        "present" => return s is .Measured { .. }
+        "missing" => return s is .MissingField
+        "absent" => return s is .AbsentEntity
+        _ => {}
+    }
+    let .Measured { value } = s else { return false }
+    if p.test == "eq" { return same_json(value, p.value) }
+    if p.test == "ne" { return !same_json(value, p.value) }
+    let .Some(x) = value.as_f64() else { return false }
+    let .Some(y) = p.value.as_f64() else { return false }
+    match p.test { "gt" => x > y, "ge" => x >= y, "lt" => x < y, _ => x <= y }
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+pub struct Filter {
+    /// If it is there, it stands alone.
+    pub condition: Option<Probe>
+    pub kind: Option<str>
+    pub entity: Option<str>
+    /// Paths into the event and the values that have to be there
+    pub paths: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+/// What a filter found, and the number of the event, or 0 for a value
+struct Match { sequence: u64, row: str }
+
+fn Filter.read_from(args: std.json.Value) -> Result<Filter, EngineFault> {
+    let .Some(given) = args.get_view("filter") else { return .Err(bad_request("filter needs an object")) }
+    let v = given.to_owned()
+    refuse_unknown(v, ["kind", "entity", "fields", "condition"], "a filter")?
+    let out = Filter {
+        condition: .None
+        kind: j_opt_str(v, "kind")
+        entity: j_opt_str(v, "entity")
+        paths: Vec.new<str>()
+        values: Vec.new<std.json.Value>()
+    }
+    if v.get_view("fields") is .Some(fields) {
+        let .Object { keys, values } = fields else { return .Err(bad_request("fields needs an object with paths, for example {\"/data/id\":\"door\"}")) }
+        for i in 0u64..keys.len() {
+            if !keys[i].starts_with("/") { return .Err(bad_request("fields needs an object with paths, for example {\"/data/id\":\"door\"}")) }
+            out.paths.push(keys[i].clone())
+            out.values.push(values[i].clone())
+        }
+    }
+    if v.get_view("condition") is .Some(condition) {
+        if out.kind is .Some(_) || out.entity is .Some(_) || !out.paths.is_empty() {
+            return .Err(bad_request("a condition looks at the game and not at events, so it stands alone"))
+        }
+        let probe = Probe.read_from(condition)?
+        if probe.test.is_empty() { return .Err(bad_request("a condition needs a test")) }
+        out.condition = .Some(move probe)
+    }
+    .Ok(move out)
+}
+
+/// Whether the detail of an event is about an entity
+priv fn is_about(data: std.json.Value, id: str) -> bool {
+    if data is .List { items } {
+        for i in 0u64..items.len() { if items[i] is .Str { value } && value == id { return true } }
+        return false
+    }
+    for name in ["entity", "id", "actor", "source", "target", "handle", "owner"] {
+        let .Some(who) = data.get_view(name) else { continue }
+        // A handle has the ID inside
+        let named = match who { .Str { value } => value.clone(), _ => j_opt_str(who, "id") ?? "" }
+        if named == id || named.starts_with("${id}/") { return true }
+    }
+    false
+}
+
+/// The first event from this place on that fits
+fn Filter.find_event<M: world.GameplayModule>(f: Filter, run: world.Run<M, world.NoPlugins>, after: u64) -> Option<Match> {
+    for i in after..std.num.max(after, run.events.len()) {
+        if f.kind is .Some(kind) && kind != run.events[i].kind { continue }
+        let row = object_value(event_json(run.events[i], i + 1u64))
+        let detail = run.events[i].detail.clone()
+        let data = std.json.Value.parse(detail) catch { _ => text_value(detail) }
+        if f.entity is .Some(id) && !is_about(data, id) { continue }
+        set_member(mut row, "data", move data)
+        let fits = true
+        for k in 0u64..f.paths.len() {
+            match value_under(row, f.paths[k]) { .Some(found) => if !same_json(found, f.values[k]) { fits = false }, .None => { fits = false } }
+        }
+        if fits { return .Some(Match { sequence: i + 1u64, row: std.json.encode<std.json.Value>(row) }) }
+    }
+    .None
+}
+
+/// Looks at the tick that the run is at.
+fn Filter.check<M: world.GameplayModule>(f: Filter, mut seen: Seen, run: world.Run<M, world.NoPlugins>, after: u64) -> Result<Option<Match>, EngineFault> {
+    let .Some(probe) = f.condition else { return .Ok(f.find_event(run, after)) }
+    let sample = seen.read(run, probe)?
+    if !probe.matches(sample) { return .Ok(.None) }
+    .Ok(.Some(Match { sequence: 0u64, row: "{\"tick\":${run.state.tick},\"sample\":${sample.to_json()},\"source\":\"committed state\"}" }))
+}
