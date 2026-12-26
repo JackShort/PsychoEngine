@@ -1,0 +1,510 @@
+/// The text of the breakable models in a saved state, byte for byte as the Rust engine writes it,
+/// so that both agree on the digest of a tick. The keys stand in the order of the fields.
+///
+/// There are two forms. The short one is `[live, log]` and holds `f32` numbers at their own shortest
+/// text. The long one adds fields, unions and caches, and there every number was made an `f64` first.
+namespace pe_destruction
+
+pub struct StateText {
+    pub bytes: std.bytes.Bytes
+    /// Whether a number is written as the `f64` of the same value.
+    pub wide: bool
+    /// Whether the list or object just began, so that no comma goes before what follows.
+    pub fresh: bool
+}
+
+pub fn StateText.new(wide: bool) -> StateText {
+    StateText { bytes: std.bytes.Bytes.with_capacity(4096u64), wide, fresh: true }
+}
+
+pub fn StateText.open(mut t: StateText, bracket: u8) {
+    t.bytes.push_byte(bracket)
+    t.fresh = true
+}
+
+pub fn StateText.close(mut t: StateText, bracket: u8) {
+    t.bytes.push_byte(bracket)
+    t.fresh = false
+}
+
+/// Goes before each entry of a list.
+pub fn StateText.item(mut t: StateText) {
+    if !t.fresh { t.bytes.push_byte(44u8) }
+    t.fresh = false
+}
+
+pub fn StateText.word(mut t: StateText, s: str) {
+    std.json.push_str_with(mut t.bytes, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn StateText.key(mut t: StateText, name: str) {
+    t.item()
+    t.word(name)
+    t.bytes.push_byte(58u8)
+}
+
+/// The number of a piece as a key.
+pub fn StateText.part_key(mut t: StateText, part: u32) {
+    t.item()
+    t.bytes.push_byte(34u8)
+    t.bytes.push_u64(part.to_u64())
+    t.bytes.push_str("\":")
+}
+
+pub fn StateText.count(mut t: StateText, n: u32) { t.bytes.push_u64(n.to_u64()) }
+
+pub fn StateText.flag(mut t: StateText, b: bool) { t.bytes.push_str(if b { "true" } else { "false" }) }
+
+pub fn StateText.number(mut t: StateText, x: f32) {
+    let text: [u8; 24] = [0u8; 24]
+    let n = 0u64
+    if t.wide {
+        std.json.put_f64(mut text, mut n, x.to_f64())
+    } else {
+        std.json.put_f32(mut text, mut n, x)
+    }
+    t.bytes.push_bytes(text[0u64..n])
+}
+
+pub fn StateText.numbers(mut t: StateText, xs: [f32]) {
+    t.open(91u8)
+    for i in 0u64..xs.len() {
+        t.item()
+        t.number(xs[i])
+    }
+    t.close(93u8)
+}
+
+pub fn StateText.counts(mut t: StateText, xs: [u32]) {
+    t.open(91u8)
+    for i in 0u64..xs.len() {
+        t.item()
+        t.count(xs[i])
+    }
+    t.close(93u8)
+}
+
+pub fn StateText.key_count(mut t: StateText, name: str, n: u32) {
+    t.key(name)
+    t.count(n)
+}
+
+pub fn StateText.key_flag(mut t: StateText, name: str, b: bool) {
+    t.key(name)
+    t.flag(b)
+}
+
+pub fn StateText.key_number(mut t: StateText, name: str, x: f32) {
+    t.key(name)
+    t.number(x)
+}
+
+pub fn StateText.key_word(mut t: StateText, name: str, s: str) {
+    t.key(name)
+    t.word(s)
+}
+
+pub fn StateText.key_triple(mut t: StateText, name: str, v: [f32; 3]) {
+    t.key(name)
+    t.triple(v)
+}
+
+pub fn StateText.triple(mut t: StateText, v: [f32; 3]) { t.numbers(v[0u64..3u64]) }
+
+pub fn StateText.motion(mut t: StateText, m: Motion) {
+    t.open(123u8)
+    t.key_triple("t", m.t)
+    t.key("q")
+    let q = m.q
+    t.numbers(q[0u64..4u64])
+    t.close(125u8)
+}
+
+pub fn StateText.key_motion(mut t: StateText, name: str, m: Motion) {
+    t.key(name)
+    t.motion(m)
+}
+
+priv fn is_zero_triple(v: [f32; 3]) -> bool { v[0u64] == 0.0f32 && v[1u64] == 0.0f32 && v[2u64] == 0.0f32 }
+
+priv fn put_place(mut t: StateText, p: Place) {
+    match p {
+        .Stands => t.word("stands")
+        .Loose => t.word("loose")
+        .Rests => t.word("rests")
+        .Gone => t.word("gone")
+        .Crumbles { left } => {
+            t.open(123u8)
+            t.key_count("crumbles", left)
+            t.close(125u8)
+        }
+    }
+}
+
+priv fn put_group(mut t: StateText, g: LumpGroup) {
+    t.open(123u8)
+    t.key_count("id", g.id)
+    t.key("parts")
+    t.counts(g.parts.view_of())
+    t.key_triple("pivot", g.pivot)
+    t.key_motion("at", g.at)
+    t.key_motion("was", g.was)
+    t.key_motion("mark", g.mark)
+    t.key_triple("speed", g.speed)
+    t.key_triple("spin", g.spin)
+    t.key_flag("solid", g.solid)
+    t.key_flag("free", g.free)
+    if g.thrown { t.key_flag("thrown", true) }
+    if g.submerged { t.key_flag("submerged", true) }
+    t.key_count("age", g.age)
+    t.key_count("quiet", g.quiet)
+    t.close(125u8)
+}
+
+priv fn put_wreck(mut t: StateText, wk: Wreck) {
+    t.open(123u8)
+    t.key("worn")
+    t.numbers(wk.worn.view_of())
+    t.key("place")
+    t.open(91u8)
+    for i in 0u64..wk.place.len() {
+        t.item()
+        put_place(mut t, wk.place[i])
+    }
+    t.close(93u8)
+    t.key("cut")
+    t.counts(wk.cut.view_of())
+    t.key("lies")
+    t.open(123u8)
+    for i in 0u64..wk.lies.len() {
+        t.part_key(wk.lies[i].part)
+        t.motion(wk.lies[i].motion)
+    }
+    t.close(125u8)
+    t.key("groups")
+    t.open(91u8)
+    for i in 0u64..wk.groups.len() {
+        t.item()
+        put_group(mut t, wk.groups[i])
+    }
+    t.close(93u8)
+    t.key("heaps")
+    t.open(91u8)
+    for i in 0u64..wk.heaps.len() {
+        t.item()
+        t.open(123u8)
+        t.key_number("shows", wk.heaps[i].shows)
+        t.key_number("showed", wk.heaps[i].showed)
+        t.key_number("holds", wk.heaps[i].holds)
+        t.close(125u8)
+    }
+    t.close(93u8)
+    t.key_count("next", wk.next)
+    t.key_count("version", wk.version)
+    t.key_flag("broken", wk.broken)
+    t.key_flag("falling", wk.falling)
+    t.key_flag("unsure", wk.unsure)
+    t.key_flag("reshape", wk.reshape)
+    if wk.holes.len() > 0u64 {
+        t.key("holes")
+        t.open(91u8)
+        for i in 0u64..wk.holes.len() {
+            t.item()
+            t.open(91u8)
+            t.item()
+            t.triple(wk.holes[i].center)
+            t.item()
+            t.number(wk.holes[i].reach)
+            t.close(93u8)
+        }
+        t.close(93u8)
+    }
+    if wk.anchors.len() > 0u64 {
+        t.key("anchors")
+        t.open(123u8)
+        for i in 0u64..wk.anchors.len() {
+            t.part_key(wk.anchors[i].part)
+            t.flag(wk.anchors[i].value)
+        }
+        t.close(125u8)
+    }
+    if wk.rest_age.len() > 0u64 {
+        t.key("rest_age")
+        t.open(123u8)
+        for i in 0u64..wk.rest_age.len() {
+            t.part_key(wk.rest_age[i].part)
+            t.count(wk.rest_age[i].value)
+        }
+        t.close(125u8)
+    }
+    t.key_count("cause", wk.cause)
+    t.close(125u8)
+}
+
+priv fn put_live(mut t: StateText, live: pe_codec.SortedMap<Wreck>) {
+    t.open(123u8)
+    let keys = live.keys_cloned()
+    for i in 0u64..keys.len() {
+        if live.get_view(keys[i]) is .Some(wk) {
+            t.key(keys[i])
+            put_wreck(mut t, wk)
+        }
+    }
+    t.close(125u8)
+}
+
+priv fn put_log(mut t: StateText, log: BreakLog) {
+    t.open(123u8)
+    t.key("rows")
+    t.open(91u8)
+    for i in 0u64..log.rows.len() {
+        let e = log.rows[i]
+        t.item()
+        t.open(123u8)
+        t.key_count("sequence", e.sequence)
+        t.key_count("tick", e.tick)
+        t.key_word("target", e.target)
+        t.key_word("kind", e.kind.as_str())
+        t.key_triple("point", e.point)
+        t.key_number("size", e.size)
+        t.key_number("volume", e.volume)
+        t.key_number("speed", e.speed)
+        t.key_count("cause", e.cause)
+        if e.material != 0u16 { t.key_count("material", e.material.to_u32()) }
+        if e.floor != 0.0f32 { t.key_number("floor", e.floor) }
+        if !is_zero_triple(e.color) { t.key_triple("color", e.color) }
+        if !is_zero_triple(e.dir) { t.key_triple("dir", e.dir) }
+        if e.water { t.key_flag("water", true) }
+        t.close(125u8)
+    }
+    t.close(93u8)
+    t.key_count("sequence", log.sequence)
+    t.close(125u8)
+}
+
+priv fn put_field(mut t: StateText, f: WreckField) {
+    t.open(123u8)
+    t.key_word("shape", f.shape.as_str())
+    t.key_word("mode", f.mode.as_str())
+    t.key_word("falloff", f.falloff.as_str())
+    t.key_triple("point", f.point)
+    if f.to is .Some(to) { t.key_triple("to", to) }
+    t.key_triple("extent", f.extent)
+    t.key_number("amount", f.amount)
+    if f.impulse is .Some(n) { t.key_number("impulse", n) }
+    if f.direction is .Some(d) { t.key_triple("direction", d) }
+    t.key_count("cause", f.cause)
+    t.key_count("delay", f.delay)
+    t.key_count("duration", f.duration)
+    t.close(125u8)
+}
+
+priv fn put_frame(mut t: StateText, f: CacheFrame) {
+    t.open(123u8)
+    t.key_count("tick", f.tick)
+    t.key_flag("broken", f.broken)
+    if f.moved.len() > 0u64 {
+        t.key("moved")
+        t.open(91u8)
+        for i in 0u64..f.moved.len() {
+            t.item()
+            t.open(91u8)
+            t.item()
+            t.count(f.moved[i].part)
+            t.item()
+            t.motion(f.moved[i].motion)
+            t.close(93u8)
+        }
+        t.close(93u8)
+    }
+    if f.crumbling.len() > 0u64 {
+        t.key("crumbling")
+        t.open(91u8)
+        for i in 0u64..f.crumbling.len() {
+            t.item()
+            t.open(91u8)
+            t.item()
+            t.count(f.crumbling[i].part)
+            t.item()
+            t.count(f.crumbling[i].left)
+            t.item()
+            t.motion(f.crumbling[i].motion)
+            t.close(93u8)
+        }
+        t.close(93u8)
+    }
+    if f.gone.len() > 0u64 {
+        t.key("gone")
+        t.counts(f.gone.view_of())
+    }
+    if f.heaps.len() > 0u64 {
+        t.key("heaps")
+        t.open(91u8)
+        for i in 0u64..f.heaps.len() {
+            t.item()
+            t.open(91u8)
+            t.item()
+            t.count(f.heaps[i].mound)
+            t.item()
+            t.number(f.heaps[i].height)
+            t.close(93u8)
+        }
+        t.close(93u8)
+    }
+    t.close(125u8)
+}
+
+priv fn put_track(mut t: StateText, tr: CacheTrack) {
+    t.open(123u8)
+    t.key_count("version", tr.version.to_u32())
+    t.key_count("parts", tr.parts)
+    t.key_count("mounds", tr.mounds)
+    t.key_count("length", tr.length)
+    t.key("frames")
+    t.open(91u8)
+    for i in 0u64..tr.frames.len() {
+        t.item()
+        put_frame(mut t, tr.frames[i])
+    }
+    t.close(93u8)
+    if tr.events.len() > 0u64 {
+        t.key("events")
+        t.open(91u8)
+        for i in 0u64..tr.events.len() {
+            let e = tr.events[i]
+            t.item()
+            t.open(123u8)
+            t.key_count("tick", e.tick)
+            t.key_word("kind", e.kind.as_str())
+            t.key_triple("point", e.point)
+            t.key_number("size", e.size)
+            t.key_number("volume", e.volume)
+            t.key_number("speed", e.speed)
+            t.key_count("cause", e.cause)
+            if e.material != 0u16 { t.key_count("material", e.material.to_u32()) }
+            if !is_zero_triple(e.color) { t.key_triple("color", e.color) }
+            if !is_zero_triple(e.dir) { t.key_triple("dir", e.dir) }
+            if e.water { t.key_flag("water", true) }
+            t.close(125u8)
+        }
+        t.close(93u8)
+    }
+    t.close(125u8)
+}
+
+/// What the long form has beyond the models and the log.
+priv fn put_rest(mut t: StateText, w: Wrecks) {
+    t.key("fields")
+    t.open(91u8)
+    for i in 0u64..w.fields.len() {
+        let sf = w.fields[i]
+        t.item()
+        t.open(123u8)
+        t.key_count("id", sf.id)
+        if sf.target is .Some(target) { t.key_word("target", target) }
+        t.key_count("start", sf.start)
+        t.key_count("end", sf.end)
+        t.key("field")
+        put_field(mut t, sf.field)
+        t.close(125u8)
+    }
+    t.close(93u8)
+    t.key_count("nextField", w.next_field)
+    t.key("unions")
+    if w.unions_dirty {
+        t.open(123u8)
+        let ukeys = w.unions.keys_cloned()
+        for i in 0u64..ukeys.len() {
+            if w.unions.get_view(ukeys[i]) is .Some(members) {
+                t.key(ukeys[i])
+                t.open(91u8)
+                for j in 0u64..members.len() {
+                    t.item()
+                    t.word(members[j])
+                }
+                t.close(93u8)
+            }
+        }
+        t.close(125u8)
+    } else {
+        t.bytes.push_str("null")
+    }
+    t.key("caches")
+    t.open(123u8)
+    let ckeys = w.caches.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if w.caches.get_view(ckeys[i]) is .Some(tr) {
+            t.key(ckeys[i])
+            put_track(mut t, tr)
+        }
+    }
+    t.close(125u8)
+    t.key("recorders")
+    t.open(123u8)
+    let rkeys = w.recorders.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        if w.recorders.get_view(rkeys[i]) is .Some(rec) {
+            t.key(rkeys[i])
+            t.open(123u8)
+            t.key_word("name", rec.name)
+            t.key_count("startTick", rec.start_tick)
+            t.key_count("lastLogSeq", rec.last_log_seq)
+            t.key("lastVersion")
+            if rec.last_version is .Some(v) { t.count(v) } else { t.bytes.push_str("null") }
+            t.key_flag("wasMoving", rec.was_moving)
+            t.key("track")
+            put_track(mut t, rec.track)
+            t.close(125u8)
+        }
+    }
+    t.close(125u8)
+    t.key("playbacks")
+    t.open(123u8)
+    let pkeys = w.playbacks.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        if w.playbacks.get_view(pkeys[i]) is .Some(pb) {
+            t.key(pkeys[i])
+            t.open(123u8)
+            t.key_word("name", pb.name)
+            t.key_number("prevTickF", pb.prev_tick_f)
+            t.key_number("tickF", pb.tick_f)
+            t.key_number("rate", pb.rate)
+            t.key_flag("looping", pb.looping)
+            t.key_flag("paused", pb.paused)
+            t.key_flag("emitEvents", pb.emit_events)
+            if pb.last_emitted is .Some(n) { t.key_count("lastEmitted", n) }
+            t.key_count("version", pb.version)
+            t.close(125u8)
+        }
+    }
+    t.close(125u8)
+}
+
+pub fn Wrecks.save_bytes(w: Wrecks) -> Vec<u8> {
+    let short = w.fields.len() == 0u64
+        && w.next_field == 0u32
+        && !w.unions_dirty
+        && w.caches.len() == 0u64
+        && w.recorders.len() == 0u64
+        && w.playbacks.len() == 0u64
+    let t = StateText.new(!short)
+    if short {
+        t.open(91u8)
+        t.item()
+        put_live(mut t, w.live)
+        t.item()
+        put_log(mut t, w.log)
+        t.close(93u8)
+    } else {
+        t.open(123u8)
+        t.key_count("v", 2u32)
+        t.key("live")
+        put_live(mut t, w.live)
+        t.key("log")
+        put_log(mut t, w.log)
+        put_rest(mut t, w)
+        t.close(125u8)
+    }
+    let StateText { bytes, .. } = move t
+    bytes.into_vec()
+}

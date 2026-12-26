@@ -25,6 +25,8 @@ pub struct DestructionState {
     pub collections: pe_codec.SortedMap<CollectionRuntime>
     /// Authoritative node ownership bindings keyed by sorted entity ID.
     pub nodes: pe_codec.SortedMap<NodeComponent>
+    /// The tables of the breakable models, which no tick changes.
+    pub models: WreckModels
     /// Breakable models runtime (single-entity + Cluster Unions + cache tracks).
     pub wrecks: Wrecks
     /// Derived 128-byte WebGPU debris source packets (rebuilt on `post_physics` and `restore`).
@@ -44,6 +46,7 @@ pub fn DestructionState.default() -> DestructionState {
         config: DestructionConfig.default()
         collections: pe_codec.SortedMap.new<CollectionRuntime>()
         nodes: pe_codec.SortedMap.new<NodeComponent>()
+        models: WreckModels.new()
         wrecks: Wrecks.new()
         debris_packets: Vec.new<DebrisPacket>()
         physics: PhysicsWorld.new()
@@ -87,6 +90,7 @@ pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
         config: s.config.duplicate()
         collections: move cols
         nodes: move nds
+        models: s.models.duplicate()
         wrecks: s.wrecks.duplicate()
         debris_packets: move pkts
         physics: move phys
@@ -96,7 +100,7 @@ pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
 }
 
 pub fn DestructionState.is_dormant(s: DestructionState) -> bool {
-    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.wrecks.defs.len() == 0u64 && s.debris_packets.len() == 0u64
+    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.models.defs.len() == 0u64 && s.debris_packets.len() == 0u64
 }
 
 pub fn DestructionState.from_config(cfg: DestructionConfig) -> DestructionState fails { DestructionError } {
@@ -144,7 +148,7 @@ pub fn DestructionState.add_node(mut s: DestructionState, id: str, move node: No
 pub fn DestructionState.rebuild_derived(mut s: DestructionState) {
     let cap0 = s.config.max_debris_packets.to_u64()
     let cap = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
-    let wsrcs = s.wrecks.debris_sources()
+    let wsrcs = s.wrecks.debris_sources(s.models)
     s.debris_packets = rebuild_debris_packets(
         s.collections,
         wsrcs.view_of(),
@@ -1026,7 +1030,7 @@ pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fail
         | (bytes[7u64].to_u32() << 24u32)
     if ver != SNAPSHOT_VERSION_WRECKS {
         s.restore_assemblies(bytes)?
-        s.wrecks.clear()
+        s.wrecks.clear(s.models)
         return
     }
     if bytes.len() < 12u64 { fail destr_err("truncated pe-destruction v3 snapshot") }
@@ -1040,8 +1044,8 @@ pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fail
     let tail_len = bytes.len() - (12u64 + own_len)
     let tail = Vec.with_capacity<u8>(tail_len)
     for i in 0u64..tail_len { tail.push(bytes[12u64 + own_len + i]) }
-    let next_wrecks = s.wrecks.duplicate()
-    next_wrecks.load_bytes(tail.view_of())?
+    let next_wrecks = Wrecks.new()
+    next_wrecks.load_bytes(s.models, tail.view_of())?
     s.restore_assemblies(own.view_of())?
     s.wrecks = move next_wrecks
     s.rebuild_derived()
@@ -1353,7 +1357,7 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
     if method == "emission" { return query_emission_json(rt_opt, args) }
     if method == "bursts" { return query_bursts_json(rt_opt) }
     if method == "landings" { return query_landings_json(rt_opt, args) }
-    match wreck_query(s.wrecks, method, args, s.physics) {
+    match wreck_query(s.wrecks, s.models, method, args, s.physics) {
         .Some(v) => v
         .None => fail destr_err("unknown destruction query destruction.$method")
     }
@@ -1388,7 +1392,7 @@ pub fn DestructionState.script_command(mut s: DestructionState, method: str, arg
         }
         return reply.to_json()
     }
-    match wreck_command(mut s.wrecks, method, args, mut s.physics, tick) {
+    match wreck_command(mut s.wrecks, s.models, method, args, mut s.physics, tick) {
         .Some(v) => v
         .None => fail destr_err("unknown destruction command destruction.$method")
     }
@@ -1490,7 +1494,7 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
                 let _ = state.collections.insert(id, move rt)
             }
         }
-        state.wrecks.before(mut state.physics, ctx.tick, state.config.loose_bodies.to_u64())
+        state.wrecks.before(state.models, mut state.physics, ctx.tick, state.config.loose_bodies.to_u64())
     }
 
     fn post_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
@@ -1521,11 +1525,11 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
         }
 
         let water = if couple_ocean { state.water_sample } else { WaterHeightSample.none() }
-        state.wrecks.after_with_config(mut state.physics, ctx.tick, ctx.dt, min_floor, water)
+        state.wrecks.after_with_config(state.models, mut state.physics, ctx.tick, ctx.dt, min_floor, water)
 
         let cap0 = state.config.max_debris_packets.to_u64()
         let max_packets = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
-        let wsrcs = state.wrecks.debris_sources()
+        let wsrcs = state.wrecks.debris_sources(state.models)
         match publish_debris(
             mut state.collections,
             wsrcs.view_of(),
@@ -1555,7 +1559,7 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
                 let _ = next.nodes.insert(id.clone(), nd.duplicate())
             }
         }
-        next.wrecks.carry_from(prev.wrecks, info.carried_entities.view_of())
+        next.wrecks.carry_from(next.models, prev.wrecks, prev.models, info.carried_entities.view_of())
         next.rebuild_derived()
     }
 }
