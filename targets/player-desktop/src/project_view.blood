@@ -1,0 +1,70 @@
+/// A picture of a project from its folder: `player-desktop --project FOLDER --screenshot FILE`.
+namespace pe_player_desktop
+
+/// The texts of a project's folder, and what could not be read.
+priv fn read_folder(root: str) -> world.Reading needs { std.sys.Fs } {
+    let (scenes, scripts) = (texts_in("${root}/scenes", ".scene.json"), texts_in("${root}/scripts", ".venom"))
+    world.read_project(text_or("${root}/game.json", ""), scenes, scripts, text_or("${root}/ui/config.json", ""))
+}
+
+priv fn text_or(path: str, without: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => without.clone() }
+}
+
+/// The texts of a folder by name without its ending. No folder is an empty one.
+priv fn texts_in(folder: str, ending: str) -> pe_codec.SortedMap<str> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<str>()
+    let found = std.sys.Fs.list(folder) catch { _ => return out }
+    for i in 0u64..found.len() {
+        let name: [u8] = found[i].name
+        if !found[i].name.ends_with(ending) { continue }
+        let id = std.text.from_utf8_lossy(name[0u64..(name.len() - ending.len())])
+        let _ = out.insert(id, text_or("${folder}/${found[i].name}", ""))
+    }
+    out
+}
+
+/// The picture of a project before play begins, with everything that it lacks.
+pub fn project_picture(p: world.Project, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
+    let pe_render.Staged { lens, now, scenery, models, lamps, issues } = pe_render.Staged.of(p, width, height)
+    if !lamps.is_empty() { issues.push(world.Issue { path: "entities", message: "their lamps are not drawn yet" }) }
+    let env = p.game.environment
+    let weather = pe_atmosphere.Weather.default()
+    weather.fog = env.fog
+    weather.rain = env.rain
+    weather.clouds = env.clouds
+    weather.wind = env.wind
+    weather.sun = env.sun
+    weather.sun_strength = env.sun_strength
+    weather.exposure = env.exposure
+    let sky = pe_atmosphere.SkyEnvironment.default()
+    sky.day_cycle = env.day_cycle
+    let picture = pe_render.Picture {
+        lens
+        sky: sky_light(sky, weather, lens.eye, 0.0f32)
+        now
+        scenery: move scenery
+        models: move models
+        absent: pe_render.FWD_ABSENT_ALL
+    }
+    (move picture, move issues)
+}
+
+/// Draws the project of the command line and writes the picture. Gives one line per thing that is
+/// missing in it.
+pub fn draw_project(root: str, to: str, cli: DesktopCli) -> Result<Vec<str>, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let read = read_folder(root)
+    let lines = Vec.new<str>()
+    for i in 0u64..read.issues.len() { lines.push("${read.issues[i].path}: ${read.issues[i].message}") }
+    if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(lines, "\n")}") }
+    let (picture, lacks) = project_picture(read.project, cli.width, cli.height)
+    for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
+    let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
+    let made = card.view_scene(picture, 1073741824u64)
+    card.close()
+    let seen = made?
+    let png = encode_rgba8_png(seen.width, seen.height, seen.rgba.view_of())?
+    std.sys.Fs.write(to, png) catch { _ => return .Err("'${to}' could not be written") }
+    .Ok(move lines)
+}

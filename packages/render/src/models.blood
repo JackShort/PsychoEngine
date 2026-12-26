@@ -41,6 +41,8 @@ pub struct Placed {
     /// The same for all parts of an object, and never 0
     pub tag: u32
     pub look: Look
+    /// Whether it throws a shadow
+    pub casts: bool = true
 }
 
 /// What a picture shows besides the ground.
@@ -91,6 +93,8 @@ struct Crowd {
     deltas: pe_gpu_abi.Buffer
     /// First index, index count, first object and object count of each draw
     draws: Vec<[u32; 4]>
+    /// The same for what throws a shadow
+    casts: Vec<[u32; 4]>
 }
 
 priv fn push_words(mut out: Vec<u8>, words: [u32]) {
@@ -118,18 +122,26 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
     push_words(mut indices, packed.view_of())
     // Objects of the same mesh stand together, so that one draw shows them all.
     let (objects, numbers) = (Vec.new<u8>(), Vec.new<u8>())
-    let draws = Vec.new<[u32; 4]>()
+    let (draws, casts) = (Vec.new<[u32; 4]>(), Vec.new<[u32; 4]>())
     let count: u32 = 0u32
     for i in 0u64..spans.len() {
+        let (start, length) = (spans[i][0u64], spans[i][1u64])
         let first = count
-        for j in 0u64..m.placed.len() {
-            if m.placed[j].mesh.to_u64() != i { continue }
-            push_object(mut objects, m.placed[j], m.placed[j].place)
-            push_word(mut numbers, count)
-            count += 1u32
+        // First those that throw a shadow, so that these are one run too.
+        for throws in [true, false] {
+            for j in 0u64..m.placed.len() {
+                let one = m.placed[j]
+                if one.mesh.to_u64() != i || one.casts != throws { continue }
+                push_object(mut objects, one, one.place)
+                push_word(mut numbers, count)
+                count += 1u32
+            }
+            if throws && count > first && length > 0u32 { casts.push([start, length, first, count - first]) }
         }
-        if count > first && spans[i][1u64] > 0u32 { draws.push([spans[i][0u64], spans[i][1u64], first, count - first]) }
+        if count > first && length > 0u32 { draws.push([start, length, first, count - first]) }
     }
+    // The shaders want room for one object, even if there is none.
+    if objects.is_empty() { objects = Vec.filled<u8>(OBJECT_BYTES, 0u8) }
     Crowd {
         vertices: k.filled(.Geometry, "model vertices", gpu.BUF_STORAGE, vertices.view_of())?
         indices: k.filled(.Geometry, "model indices", gpu.BUF_INDEX, indices.view_of())?
@@ -138,6 +150,7 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
         joints: k.buffer(.Geometry, "no joints", 128u64, gpu.BUF_STORAGE)?
         deltas: k.buffer(.Geometry, "no blend shapes", 16u64, gpu.BUF_STORAGE)?
         draws: move draws
+        casts: move casts
     }
 }
 
@@ -155,14 +168,15 @@ fn Crowd.entries(c: Crowd, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
     to.push(whole(60u32, c.vertices))
 }
 
-fn Crowd.draw(c: Crowd, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
-    if c.draws.is_empty() { return }
+/// Draws `runs`, which are its `draws` or its `casts`.
+fn Crowd.draw(c: Crowd, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, runs: [[u32; 4]]) {
+    if runs.is_empty() { return }
     e.set_render_pipeline(pipeline)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
     e.set_vertex_buffer(0u32, c.numbers, 0u32, 0u32)
     e.set_index_buffer(c.indices, .U32, 0u32, 0u32)
-    for i in 0u64..c.draws.len() {
-        let d = c.draws[i]
+    for i in 0u64..runs.len() {
+        let d = runs[i]
         e.draw_indexed(d[1u64], d[3u64], d[0u64], 0i32, d[2u64])
     }
 }

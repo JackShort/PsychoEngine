@@ -1,0 +1,156 @@
+/// A project as a picture shows it before play begins: its opening camera, ground, looks and lamps.
+///
+/// What a project asks for and no shader of this version draws yet is an issue with its path, so
+/// a picture that lacks something says so.
+namespace pe_render
+
+/// Where a camera sees from and to without limits of its own, in metres.
+pub const NEAR_METERS: f32 = 0.07f32
+pub const FAR_METERS: f32 = 490.0f32
+/// The first tag of an object. Lower ones belong to the ground and what grows on it.
+priv const FIRST_TAG: u32 = 2000u32
+
+pub struct Staged {
+    pub lens: Lens
+    pub now: Conditions
+    pub scenery: art.Geometry
+    pub models: Models
+    pub lamps: Vec<art.RadianceLight>
+    pub issues: Vec<world.Issue>
+}
+
+/// The looks of a project while they become models: every shape once, whoever has it.
+priv struct Casting {
+    models: Models
+    known: pe_codec.SortedMap<u32>
+    issues: Vec<world.Issue>
+}
+
+/// What a part takes over from those that it belongs to.
+@derive(Copy)
+priv struct Heir {
+    place: pe_math.Mat4
+    opacity: f32
+    casts: bool
+    decals: bool
+}
+
+pub fn Staged.of(p: world.Project, width: u32, height: u32) -> Staged {
+    let c = Casting { models: Models.none(), known: pe_codec.SortedMap.new<u32>(), issues: Vec.new<world.Issue>() }
+    let t = p.game.terrain_or_default()
+    let env = p.game.environment
+    c.undrawn_places(t, env)
+    let lens = Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32), target: pe_math.Vec3.zero(), near: NEAR_METERS, far: FAR_METERS, width, height }
+    let (seen, lamps) = (false, Vec.new<art.RadianceLight>())
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let path = "entities.${e.id}"
+        if e.camera is .Some(camera) && !seen {
+            seen = true
+            lens.eye = pe_math.Vec3.from_array(p.position(e))
+            lens.target = pe_math.Vec3.from_array(camera.target)
+            lens.fov = camera.fov
+            if camera.near_meters is .Some(near) { lens.near = near }
+            if camera.far_meters is .Some(far) { lens.far = far }
+        }
+        if e.light is .Some(light) { lamps.push(art.RadianceLight.of_light(light, world.entity_world_matrix(p, e))) }
+        if e.visual is .Some(v) && v.visible {
+            let whole = Heir { place: world.entity_world_matrix(p, e), opacity: 1.0f32, casts: true, decals: true }
+            c.part(v, whole, FIRST_TAG + i.to_u32(), "${path}.Visual")
+        }
+    }
+    if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
+    let Casting { models, issues, .. } = move c
+    Staged {
+        lens
+        now: Conditions {
+            exposure: env.exposure
+            display: world.Grade.default().compile().params
+            weather: pe_math.Vec4.new(env.wind, env.clouds, env.rain, env.water_y)
+            fog: env.fog
+            land: art.linear(t.turf).extend(0.0f32)
+            trail: art.linear(t.trail).extend(if t.form == .Void { 1.0f32 } else { 0.0f32 })
+            lake: art.linear(t.water_color).extend(match t.water { .Dry => 0.0f32, .River => 1.0f32, .Sea => 2.0f32 })
+        }
+        scenery: art.landscape_ground(t, env.water_y, false)
+        models: move models
+        lamps: move lamps
+        issues: move issues
+    }
+}
+
+fn Casting.lacks(mut c: Casting, path: str, message: str) {
+    c.issues.push(world.Issue { path: path.clone(), message: message.clone() })
+}
+
+/// What ground and weather ask for beyond a dry ground on a clear day.
+fn Casting.undrawn_places(mut c: Casting, t: world.Terrain, env: world.Environment) {
+    let yet = "is not drawn yet"
+    if t.water != .Dry { c.lacks("game.terrain.water", yet) }
+    if env.vegetation > 0.0f32 && t.form != .Void { c.lacks("game.environment.vegetation", yet) }
+    if env.fog > 0.0f32 { c.lacks("game.environment.fog", yet) }
+    if env.clouds > 0.0f32 { c.lacks("game.environment.clouds", yet) }
+    if env.rain > 0.0f32 { c.lacks("game.environment.rain", yet) }
+    if env.sky is .Some(_) { c.lacks("game.environment.sky", yet) }
+}
+
+/// One part of a look and those that belong to it.
+fn Casting.part(mut c: Casting, v: world.VisualSpec, from: Heir, tag: u32, path: str) {
+    let here = Heir {
+        place: from.place.mul_mat4(visual_local_matrix(v))
+        opacity: from.opacity * v.opacity
+        casts: from.casts && v.casts_shadow
+        decals: from.decals && v.receives_decals
+    }
+    if v.kind == "model" {
+        c.lacks("${path}.asset", "a model from a file is not drawn yet")
+    } else if v.kind != "group" && here.opacity > 0.0f32 {
+        if here.opacity < 1.0f32 { c.lacks("${path}.opacity", "what one can see through is not drawn yet") } else { c.shape(v, here, tag, path) }
+    }
+    for i in 0u64..v.parts.len() {
+        // A hidden part hides what belongs to it.
+        if v.parts[i].visible { c.part(v.parts[i], here, tag, "${path}.parts.${i}") }
+    }
+}
+
+fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+    // Everything that the builder of shapes reads. The size counts too, since a bevel has one width.
+    let name = "${v.kind} ${v.size[0u64]} ${v.size[1u64]} ${v.size[2u64]} ${v.segments} ${v.tube} ${v.bevel}"
+    if v.uv_meters is .Some(m) { name = "${name} ${m[0u64]} ${m[1u64]}" }
+    let mesh = match c.known.get_cloned(name) {
+        .Some(n) => n
+        .None => {
+            let spec = art.VisualSpec.new(v.kind, v.size)
+            spec.segments = v.segments
+            spec.tube = v.tube
+            spec.bevel = v.bevel
+            spec.uv_meters = v.uv_meters
+            let made = art.build_primitive(spec) catch {
+                _ => {
+                    c.lacks("${path}.kind", "no shape could be built from it")
+                    return
+                }
+            }
+            c.models.meshes.push(move made)
+            let n = (c.models.meshes.len() - 1u64).to_u32()
+            let _ = c.known.insert(name, n)
+            n
+        }
+    }
+    let color = art.linear(art.to_rgb(v.color))
+    c.models.placed.push(Placed {
+        mesh
+        place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
+        tag
+        casts: at.casts
+        look: Look {
+            color
+            glow: color.scale(v.emission)
+            roughness: pe_math.f32_clamp(v.roughness, 0.0f32, 1.0f32)
+            metallic: pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32)
+            wetness: match v.wetness { .Some(w) => w, .None => 1.0f32 }
+            repeat: v.repeat
+            decals: at.decals
+        }
+    })
+}
