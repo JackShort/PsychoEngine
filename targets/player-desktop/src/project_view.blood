@@ -1,4 +1,5 @@
-/// A picture of a project from its folder: `player-desktop --project FOLDER --screenshot FILE`.
+/// A picture of a project from its folder, for the window that plays it (`play_project.blood`) and for
+/// `player-desktop --project FOLDER --screenshot FILE`.
 namespace pe_player_desktop
 
 /// The texts of a project's folder, and what could not be read.
@@ -130,25 +131,40 @@ pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32,
     (move picture, move issues)
 }
 
+/// The opening picture of a project for a card, with the memory that it may take and one line for each
+/// thing that is missing in it.
+fn opening_picture(root: str, p: world.Project, card: NativeGpuBackend, width: u32, height: u32) -> (pe_render.Picture, pe_render.PoolLimits, Vec<str>)
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let missing = Vec.new<world.Issue>()
+    let textures = read_textures(root, p, card.texture_format(), mut missing)
+    let library = read_models(root, p, mut textures, mut missing)
+    let (picture, lacks) = project_picture(p, library, width, height)
+    picture.textures = move textures
+    picture.air.sky = read_sky(root, p, mut missing)
+    let (choice, limits) = card.level(p)
+    picture.tier = choice.tier
+    let lines = issue_lines(missing)
+    let more = issue_lines(lacks)
+    for i in 0u64..more.len() { lines.push(more[i].clone()) }
+    (move picture, limits, move lines)
+}
+
+fn issue_lines(issues: Vec<world.Issue>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(issues.len())
+    for i in 0u64..issues.len() { out.push("${issues[i].path}: ${issues[i].message}") }
+    out
+}
+
 /// Draws the project of the command line and writes the picture. Gives one line per thing that is
 /// missing in it.
 pub fn draw_project(root: str, to: str, cli: DesktopCli) -> Result<Vec<str>, str>
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let read = read_folder(root)
-    let lines = Vec.new<str>()
-    for i in 0u64..read.issues.len() { lines.push("${read.issues[i].path}: ${read.issues[i].message}") }
+    let lines = issue_lines(read.issues)
     if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(lines, "\n")}") }
     let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
-    let missing = Vec.new<world.Issue>()
-    let textures = read_textures(root, read.project, card.texture_format(), mut missing)
-    let library = read_models(root, read.project, mut textures, mut missing)
-    let (picture, lacks) = project_picture(read.project, library, cli.width, cli.height)
-    picture.textures = move textures
-    picture.air.sky = read_sky(root, read.project, mut missing)
-    for i in 0u64..missing.len() { lines.push("${missing[i].path}: ${missing[i].message}") }
-    for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
-    let (choice, limits) = card.level(read.project)
-    picture.tier = choice.tier
+    let (picture, limits, lacks) = opening_picture(root, read.project, card, cli.width, cli.height)
+    for i in 0u64..lacks.len() { lines.push(lacks[i].clone()) }
     let air = pe_render.FirstAir.of(read.project, card.largest_binding(), picture.tier.is_compact())
     let made = card.view_within(picture, limits, StillOptions {}, move air)
     card.close()

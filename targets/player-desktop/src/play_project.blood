@@ -1,0 +1,239 @@
+/// Plays a project from its folder in a window: `player-desktop FOLDER`.
+///
+/// Each turn of the loop takes what came from the window and the devices, plays the ticks that are due
+/// with it, lets them be heard, and draws. The game follows the clock and not the pictures: the ticks go
+/// on while the window is minimized or has no image, and only the drawing is left out.
+///
+/// A project that this version cannot play still shows how it begins. The title of the window says why
+/// it stands still, and the terminal has all the reasons.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// The key that ends a player without a menu, unless the game uses it: Escape
+priv const LEAVE_SCANCODE: i64 = 41i64
+
+/// What a window is called, with the first reason why its game stands still.
+fn play_title(name: str, stops: [str]) -> str {
+    let own = if name.is_empty() { "PsychoEngine" } else { name.clone() }
+    if stops.is_empty() { return own }
+    let more = if stops.len() == 1u64 { "" } else { ", and ${stops.len() - 1u64} more" }
+    "${own} - not playable: ${stops[0u64]}${more}"
+}
+
+/// The controls that the project asks for
+fn controls_of(p: world.Project) -> world.ControlPlan {
+    match p.game.play { .Some(play) => play.controls.clone_plan(), .None => world.ControlPlan.none() }
+}
+
+/// What the project sounds like, from `play.audio` of its `game.json`. Without it nothing is heard.
+fn sounds_of_game(game: str) -> sound.SoundPlan {
+    let v = std.json.Value.parse(game) catch { _ => return sound.SoundPlan.new() }
+    let .Some(play) = v.get_view("play") else { return sound.SoundPlan.new() }
+    let .Some(audio) = play.get_view("audio") else { return sound.SoundPlan.new() }
+    match move sound.SoundPlan.read(std.json.encode<std.json.Value>(audio)) { .Ok(plan) => move plan, .Err(_) => sound.SoundPlan.new() }
+}
+
+/// Where the camera of the game listens. The volume of a cutscene and the tension of the music come
+/// with what scripts say about them, which no script does here yet.
+fn heard_from(g: pe_project.LiveGame) -> sound.SoundScene {
+    let .Some(a) = g.arcade() else { return sound.SoundScene.new() }
+    let wide = |v: [f32; 3]| -> [f64; 3] { [v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64()] }
+    let ear = sound.Ear.new(wide(a.camera.eye), wide(a.camera.target))
+    ear.roll = a.camera.roll.to_f64()
+    let scene = sound.SoundScene.new()
+    scene.ear = .Some(ear)
+    scene
+}
+
+/// What the log of the game has that was not told yet
+struct LogReader {
+    /// Entries that were told
+    told: u64
+}
+
+fn LogReader.news(mut r: LogReader, events: [world.SimEvent]) -> Vec<sound.SoundNews> {
+    let out = Vec.new<sound.SoundNews>()
+    for i in r.told..events.len() {
+        out.push(sound.SoundNews { tick: events[i].tick.to_i64(), kind: events[i].kind.clone(), detail: events[i].detail.clone() })
+    }
+    r.told = events.len()
+    out
+}
+
+/// A game with its sound
+struct PlayedGame {
+    name: str
+    game: pe_project.LiveGame
+    log: LogReader
+    /// What the sound was told last
+    phase: sound.SoundPhase
+}
+
+/// Whether time goes by in the game
+fn PlayedGame.phase_now(p: PlayedGame) -> sound.SoundPhase {
+    if !p.game.has_started() { return .Menu }
+    if p.game.is_running() { return .Playing }
+    if p.game.why_stopped().is_empty() { .Over } else { .Paused }
+}
+
+/// Lets the sound know that a game begins here.
+fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !p.game.has_started() { return }
+    // What the log has already is not heard.
+    let _ = p.log.news(p.game.events())
+    speaker.tick(p.game.tick(), heard_from(p.game), [], true)
+    p.tell_phase(mut speaker)
+}
+
+priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let now = p.phase_now()
+    if now == p.phase { return }
+    p.phase = now
+    speaker.phase(now, p.game.tick())
+}
+
+/// Plays the ticks that are due after `passed_ns`, with what the player does, and lets each be heard.
+/// Gives how many there were.
+fn PlayedGame.go_on(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, mut speaker: SoundOutput) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    let due = p.game.pass(passed_ns)
+    if due == 0u32 { return 0u32 }
+    let offer = devices.offer(true, false, false)
+    let played = 0u32
+    while played < due && p.game.step_with(offer, played == 0u32) {
+        played += 1u32
+        let news = p.log.news(p.game.events())
+        // Once the world counts the sounds that a game starts by name, `set_named` goes before this.
+        speaker.tick(p.game.tick(), heard_from(p.game), news.view_of(), false)
+    }
+    // Without a tick the presses wait for the next one.
+    if played > 0u32 { devices.input.commit() }
+    p.tell_phase(mut speaker)
+    played
+}
+
+/// How long a frame may take on this screen, in milliseconds
+fn frame_target_ms(refresh_hz: f32) -> f64 {
+    if refresh_hz >= 10.0f32 && refresh_hz <= 1000.0f32 { 1000.0f64 / refresh_hz.to_f64() } else { 1000.0f64 / 60.0f64 }
+}
+
+/// Whether the system or the player wants the window gone
+fn closes_player(ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE
+}
+
+/// Plays the project in `root` until its window is closed. Gives how many pictures there were.
+pub fn play_project(root: str, cli: DesktopCli) -> Result<u32, str>
+needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let read = read_folder(root)
+    if read.project.scene.entities.is_empty() {
+        return .Err("there is no scene to play in '${root}'\n${std.text.join(issue_lines(read.issues), "\n")}")
+    }
+    let name = read.project.game.name.clone()
+
+    // First what cannot be played, so that the window opens with its last title.
+    let game = pe_project.LiveGame.new()
+    let stops = match move game.start_read(read, .None) { .Ok(_) => Vec.new<str>(), .Err(why) => issue_lines(why) }
+    if !stops.is_empty() { std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(stops, "\n")}") }
+
+    let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
+        return .Err("the window system does not answer: ${pe.ffi.sdl3.why_sdl_failed()}")
+    }
+    defer { sdl.close() }
+    let window = GameWindow.open(play_title(name, stops.view_of()), cli.window_size)?
+    defer { window.close() }
+    window.request(cli.window_mode, std.perf.now_ns())
+    let backend = NativeGpuBackend.open_surface(window.surface, cli.graphics_memory_mib)?
+    defer { backend.close() }
+
+    let size = picture_size(window.seen)
+    let (picture, limits, lacks) = opening_picture(root, read.project, backend, size[0u64], size[1u64])
+    if !lacks.is_empty() { std.sys.Stdio.eprintln("player-desktop: missing in the picture:\n${std.text.join(lacks, "\n")}") }
+    let shown = GamePicture.open(backend, move picture, limits)?
+
+    let ver = pe.ffi.sdl3.linked_version()
+    let _ = try std.sys.Stdio.write_out(
+        "player-desktop: '${name}' with SDL3 ${ver.major}.${ver.minor}.${ver.micro} and ${backend.gpu_backend} (\"${backend.gpu_adapter}\") ${backend.width}x${backend.height}\n",
+    )
+
+    let devices = DeviceInput.new(controls_of(read.project), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
+    let played = PlayedGame { name: name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu }
+    let speaker = SoundOutput.open(.Device, sounds_of_game(text_or("${root}/game.json", "")), sound.SoundPrefs.new())
+    played.begin(mut speaker)
+    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut played, mut speaker)
+    // The sound ends before SDL does, whatever became of the game.
+    SoundOutput.close(move speaker)
+    done
+}
+
+/// The loop itself
+priv fn play_until_closed(
+    max_frames: u32,
+    mut window: GameWindow,
+    mut backend: NativeGpuBackend,
+    mut shown: GamePicture,
+    mut devices: DeviceInput,
+    mut played: PlayedGame,
+    mut speaker: SoundOutput,
+) -> Result<u32, str> needs { std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
+    let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
+    let times = FrameTimesTracker.new()
+    let clock = FrameClock.start(std.perf.now_ns())
+    let last = std.perf.now_ns()
+    let drawn = true
+    let turns: u32 = 0u32
+    let pictures: u32 = 0u32
+    let running = true
+    let mode_error = ""
+    let fault_told = false
+    while running {
+        turns += 1u32
+        // The screen sets the pace of a frame that is drawn. Without one nobody would.
+        let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, if drawn { 0i32 } else { WINDOW_HIDDEN_WAIT_MS })
+        let now = std.perf.now_ns()
+        clock.mark(CPU_EVENT_WAIT, now)
+        for i in 0u64..count.to_u64() {
+            let ev = events[i]
+            speaker.hear(ev)
+            if closes_player(ev) { running = false }
+            let own = devices.is_bound(ev)
+            if !own && window.takes(ev, now) { continue }
+            devices.hear(ev, window.seen, played.game.is_running(), false)
+            if !own && ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_a == LEAVE_SCANCODE { running = false }
+        }
+        if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 { break }
+        window.look(now)
+        if window.modes.error != mode_error {
+            mode_error = window.modes.error.clone()
+            if !mode_error.is_empty() { std.sys.Stdio.eprintln("player-desktop: ${mode_error}") }
+        }
+        // As in `main`, nothing is heard of a window that nobody sees.
+        if window.is_hidden() { speaker.pause() } else { speaker.resume() }
+        speaker.tend(now)
+        let _ = devices.read_pads(!played.game.is_running())
+        clock.mark(CPU_EVENTS, std.perf.now_ns())
+
+        let _ = played.go_on(now - last, mut devices, mut speaker)
+        last = now
+        if !fault_told && !played.game.why_stopped().is_empty() {
+            fault_told = true
+            let why = "stopped at tick ${played.game.tick()}: ${played.game.why_stopped()}"
+            std.sys.Stdio.eprintln("player-desktop: '${played.name}' ${why}")
+            window.set_title("${played.name} - ${why}")
+        }
+        clock.mark(CPU_UPDATE, std.perf.now_ns())
+
+        drawn = if window.is_hidden() { false } else { shown.show(mut backend, window.seen, mut clock)? }
+        if drawn {
+            pictures += 1u32
+            times.record_measured(pictures, frame_target_ms(window.seen.refresh_hz), clock)
+        }
+        // A turn without a picture is no frame, and a pause no long one.
+        clock = FrameClock.start(std.perf.now_ns())
+        if max_frames > 0u32 && turns >= max_frames { break }
+    }
+    let _ = try std.sys.Stdio.write_out(
+        "windowed_frames=${pictures} tick=${played.game.tick()} digest=${played.game.digest()} sound=${speaker.state} frame_times=${times.report_json()}\n",
+    )
+    .Ok(pictures)
+}

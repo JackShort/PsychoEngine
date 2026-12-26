@@ -1,0 +1,152 @@
+/// Playing a project, without a window, a card or a device for sound.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+test "a word that is no flag is the project to play" {
+    let cli = parse_cli(["games/first", "--size", "960x540", "--max-frames", "9"])
+    assert cli.play == .Some("games/first") && cli.window_size == (960u32, 540u32) && cli.max_frames == 9u32 && cli.mistake is .None
+    // The value of a flag is none
+    assert parse_cli(["--window-mode", "borderless", "--project", "a", "--screenshot", "b.png"]).play is .None
+    assert parse_cli(["", "--headless"]).play is .None
+    assert parse_cli(["one", "two"]).mistake == .Some("one project at a time, and 'two' is a second one")
+}
+
+test "the title says why a game stands still" {
+    assert play_title("Bell Yard", []) == "Bell Yard"
+    assert play_title("", []) == "PsychoEngine"
+    assert play_title("Bell Yard", ["scripts/game: too much"]) == "Bell Yard - not playable: scripts/game: too much"
+    assert play_title("Bell Yard", ["a: b", "c: d", "e: f"]) == "Bell Yard - not playable: a: b, and 2 more"
+}
+
+test "a picture is made anew once the window keeps its size" {
+    let w = SizeWatch.of([1280u32, 720u32])
+    assert !w.is_due([1280u32, 720u32], 1000000000u64)
+    // While somebody drags a corner
+    assert !w.is_due([1300u32, 720u32], 1000000000u64)
+    assert !w.is_due([1300u32, 720u32], 1200000000u64)
+    assert !w.is_due([1400u32, 800u32], 1249000000u64)
+    assert !w.is_due([1400u32, 800u32], 1498000000u64)
+    assert w.is_due([1400u32, 800u32], 1499000000u64)
+    assert !w.is_due([1400u32, 800u32], 9000000000u64)
+    // Minimized, and back in the same size
+    assert !w.is_due([0u32, 0u32], 9500000000u64) && !w.is_due([1400u32, 800u32], 9900000000u64)
+    // Back to the size of the picture before the wait is over
+    assert !w.is_due([800u32, 600u32], 10000000000u64) && !w.is_due([1400u32, 800u32], 10100000000u64) && !w.is_due([1400u32, 800u32], 20000000000u64)
+}
+
+test "a picture is never too small to draw" {
+    let seen = unseen_window()
+    assert picture_size(seen) == [64u32, 64u32]
+    seen.pixel_w = 1920u32
+    seen.pixel_h = 40u32
+    assert picture_size(seen) == [1920u32, 64u32]
+}
+
+test "a screen says how long a frame may take" {
+    assert frame_target_ms(100.0f32) == 10.0f64 && frame_target_ms(0.0f32) == 1000.0f64 / 60.0f64
+    assert frame_target_ms(5000.0f32) == 1000.0f64 / 60.0f64
+}
+
+test "a frame is measured from its start to its last word" {
+    let c = FrameClock.start(1000000u64)
+    c.mark(CPU_EVENT_WAIT, 1500000u64)
+    c.mark(CPU_UPDATE, 3500000u64)
+    c.mark(CPU_PRESENT, 11500000u64)
+    // A part that comes twice
+    c.mark(CPU_UPDATE, 12500000u64)
+    let times = FrameTimesTracker.new()
+    times.record_measured(1u32, 10.0f64, c)
+    let told = times.report_json()
+    assert told.contains("{\"frames\":1,\"ms\":11.500,\"partsMs\":{\"eventWait\":0.500,\"events\":null,\"update\":3.000,")
+    // Nobody measured the card, so nothing is said about it
+    assert told.contains("\"present\":8.000,") && told.contains("\"unexplainedMs\":0.000,") && told.contains("\"gpu\":null,\"longCount\":0}")
+}
+
+test "a long play keeps only its last frames" {
+    let times = FrameTimesTracker.new()
+    for i in 0u64..1025u64 {
+        let c = FrameClock.start(0u64)
+        // Only the very first one is long
+        c.mark(CPU_ENCODE, if i == 0u64 { 90000000u64 } else { 1000000u64 })
+        times.record_measured(i.to_u32() + 1u32, 10.0f64, c)
+        if i == 1023u64 { assert times.report_json().contains("\"longCount\":1}") }
+    }
+    assert times.seen == 1025u64 && times.records.len() == 1024u64 && times.report_json().contains("\"longCount\":0}")
+}
+
+/// The first game, started as a player starts it
+priv fn first_played() -> PlayedGame needs { std.sys.Fs, std.test.Asserts } {
+    let read = read_folder("tests/fixtures/first-game")
+    let game = pe_project.LiveGame.new()
+    assert game.start_read(read, .None) is .Ok(_)
+    PlayedGame { name: read.project.game.name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu }
+}
+
+priv fn silent_speaker() -> SoundOutput needs { pe.ffi.sdl3.Sdl3Raw } { SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new()) }
+
+test "a project from its folder has the digest of a game out of a message" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let p = first_played()
+        let speaker = silent_speaker()
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        p.begin(mut speaker)
+        assert p.phase == .Playing && p.log.told == p.game.events().len()
+        // Six turns of ten milliseconds are 3.6 ticks
+        let played = 0u32
+        for _ in 0u64..6u64 { played += p.go_on(10000000u64, mut devices, mut speaker) }
+        assert played == 3u32 && p.game.tick() == 3u32
+        while p.game.tick() < 60u32 { let _ = p.go_on(16666667u64, mut devices, mut speaker) }
+        let known = std.sys.Fs.read_text("tests/fixtures/first-game.states/state-60.json") catch { _ => "" }
+        assert !known.is_empty() && p.game.digest() == pe_codec.digest_str(known)
+        SoundOutput.close(move speaker)
+    }
+}
+
+test "a key reaches the next tick, and one that comes and goes between two ticks as well" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let p = first_played()
+        let speaker = silent_speaker()
+        let devices = devices_of("{\"actions\":[{\"id\":\"use\",\"key\":\"KeyE\"}]}")
+        p.begin(mut speaker)
+        let axis = |p: PlayedGame, name: str| -> f32 { match p.game.arcade() { .Some(a) => a.controls.axis(name), .None => 9.0f32 } }
+        // E, down and up before any tick is due
+        devices.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 8i64), seen_window(), true, false)
+        devices.hear(key_event(pe.ffi.sdl3.EV_KEY_UP, 8i64), seen_window(), true, false)
+        assert p.go_on(1000000u64, mut devices, mut speaker) == 0u32
+        assert p.go_on(16000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 1.0f32
+        assert p.go_on(17000000u64, mut devices, mut speaker) == 1u32 && axis(p, "use") == 0.0f32
+        // W stays down over a turn with several ticks
+        devices.hear(key_event(pe.ffi.sdl3.EV_KEY_DOWN, 26i64), seen_window(), true, false)
+        assert p.go_on(50000000u64, mut devices, mut speaker) == 3u32 && axis(p, "moveY") == 1.0f32
+        SoundOutput.close(move speaker)
+    }
+}
+
+test "a game that has ended is told to the sound once and stands still" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let read = read_folder("tests/fixtures/first-game")
+        read.project.game.tick_limit = 5u32
+        let game = pe_project.LiveGame.new()
+        assert game.start_read(read, .None) is .Ok(_)
+        let p = PlayedGame { name: "", game: move game, log: LogReader { told: 0u64 }, phase: .Menu }
+        let speaker = silent_speaker()
+        let devices = DeviceInput.new(world.ControlPlan.none(), true)
+        p.begin(mut speaker)
+        assert p.go_on(200000000u64, mut devices, mut speaker) == 5u32 && p.phase == .Over
+        assert p.go_on(200000000u64, mut devices, mut speaker) == 0u32 && p.game.tick() == 5u32
+        SoundOutput.close(move speaker)
+    }
+}
+
+test "the sounds of a game come from its file, and news are told once" {
+    assert sounds_of_game("").cues.is_empty() && sounds_of_game("{\"play\":{}}").cues.is_empty()
+    let plan = sounds_of_game("{\"play\":{\"audio\":{\"cues\":{\"hit\":{\"preset\":\"beep\"}},\"events\":{\"goal\":\"hit\"}}}}")
+    assert plan.cues.len() == 1u64 && plan.cues[0u64].name == "hit" && plan.events.len() == 1u64
+
+    let log = LogReader { told: 1u64 }
+    let events = [world.SimEvent.new(0u32, "match.started", ""), world.SimEvent.new(7u32, "goal", "left")]
+    let news = log.news(events)
+    assert news.len() == 1u64 && news[0u64].tick == 7i64 && news[0u64].kind == "goal" && news[0u64].detail == "left"
+    assert log.news(events).is_empty()
+}
