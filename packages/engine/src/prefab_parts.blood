@@ -1,0 +1,348 @@
+/// Prefabs with children. Such a prefab is a tree under `tree`: every node makes one entity, and a node
+/// can be another prefab. A copy notes for each part, by its path such as `lamp/bulb`, which entity it
+/// is, what the prefab gave it and what it has of its own.
+namespace engine
+
+priv const DEEPEST_PREFAB: u64 = 64u64
+priv const MOST_PARTS: u64 = 65536u64
+priv const NODE_FIELDS: [str; 9] = ["name", "prefab", "at", "rotation", "scale", "tags", "components", "overrides", "children"]
+
+/// One entity that a prefab makes.
+struct PrefabPart {
+    /// Empty for the first one, which has no parent in the prefab.
+    path: str
+    parent: Option<str>
+    name: str
+    tags: Vec<str>
+    components: std.json.Value
+}
+
+/// All parts of a prefab, each behind its parent.
+struct PrefabParts {
+    parts: Vec<PrefabPart>
+    places: std.Map<str, u64>
+}
+
+priv fn no_parts() -> PrefabParts {
+    PrefabParts { parts: Vec.new<PrefabPart>(), places: std.Map.new<str, u64>() }
+}
+
+priv fn PrefabParts.add(mut all: PrefabParts, move part: PrefabPart) {
+    all.places.insert(part.path.clone(), all.parts.len())
+    all.parts.push(move part)
+}
+
+fn PrefabParts.has(all: PrefabParts, path: str) -> bool { all.places.contains(path) }
+
+fn is_tree(prefabs: std.json.Value, key: str) -> bool {
+    match prefabs.get_view(key) { .Some(pattern) => pattern.get_view("tree") is .Some(_), .None => false }
+}
+
+priv fn prefab_fault(what: str) -> EngineFault { EngineFault.new("invalid_request", what) }
+
+/// What a prefab makes, with everything from the prefabs in it.
+fn parts_of(prefabs: std.json.Value, key: str) -> Result<PrefabParts, EngineFault> {
+    let all = no_parts()
+    let outer = Vec.new<str>()
+    outer.push(key.clone())
+    lay_prefab(prefabs, key, "", .None, key, 0u64, mut outer, mut all)?
+    for i in 0u64..all.parts.len() {
+        if all.parts[i].parent is .Some(above) && all.places.lookup(above) is .Some(at) {
+            if !same_json(scale_of(all.parts[at].components), numbers_value([1.0f32, 1.0f32, 1.0f32])) {
+                return .Err(prefab_fault("prefab '${key}': '${above}' has children, so its scale needs to be [1,1,1]"))
+            }
+        }
+    }
+    .Ok(move all)
+}
+
+priv fn scale_of(components: std.json.Value) -> std.json.Value {
+    let .Some(place) = components.get_view("Transform") else { return std.json.Value.Null }
+    match place.get_view("scale") { .Some(scale) => scale.to_owned(), .None => std.json.Value.Null }
+}
+
+/// Lays out the prefab `key` at `path`. `outer` names the prefabs that it is in, and itself last.
+priv fn lay_prefab(
+    prefabs: std.json.Value, key: str, path: str, parent: Option<str>, name: str, depth: u64, mut outer: Vec<str>, mut all: PrefabParts,
+) -> Result<(), EngineFault> {
+    let .Some(pattern) = prefabs.get_view(key) else { return .Err(EngineFault.new("not_found", "unknown prefab '${key}'")) }
+    if pattern.get_view("tree") is .Some(tree) {
+        return lay_node(prefabs, tree, path, parent, name, depth, mut outer, mut all)
+    }
+    if !pattern.is_object() { return .Err(EngineFault.new("bad_json", "prefab '${key}' needs an object")) }
+    let components = pattern.to_owned()
+    settle_place(mut components)?
+    all.add(PrefabPart { path: path.clone(), parent: parent.clone(), name: name.clone(), tags: Vec.new<str>(), components: move components })
+    .Ok(())
+}
+
+priv fn lay_node(
+    prefabs: std.json.Value, node: std.json.Value, path: str, parent: Option<str>, name: str, depth: u64, mut outer: Vec<str>, mut all: PrefabParts,
+) -> Result<(), EngineFault> {
+    let first = outer[0u64].clone()
+    if depth > DEEPEST_PREFAB { return .Err(prefab_fault("prefab '${first}' has more than ${DEEPEST_PREFAB} levels")) }
+    let start = all.parts.len()
+    if start >= MOST_PARTS { return .Err(prefab_fault("prefab '${first}' has more than ${MOST_PARTS} parts")) }
+    let own = match node.get_view("components") {
+        .None | .Some(.Null) => empty_object()
+        .Some(found) if found.is_object() => found.to_owned()
+        _ => return .Err(prefab_fault("components in prefab '${first}' needs an object"))
+    }
+    let tags = texts_of(node, "tags")?
+    if j_opt_str(node, "prefab") is .Some(inner) {
+        if outer.contains(inner) { return .Err(prefab_fault("prefab '${inner}' would be in itself, a cycle")) }
+        if outer.len() > DEEPEST_PREFAB { return .Err(prefab_fault("prefab '${first}' has more than ${DEEPEST_PREFAB} prefabs in each other")) }
+        let count = outer.len()
+        outer.push(inner.clone())
+        lay_prefab(prefabs, inner, path, parent, name, depth, mut outer, mut all)?
+        outer.truncate(count)
+        if j_opt_str(node, "name") is .Some(told) { all.parts[start].name = move told }
+        lay_components(mut all.parts[start].components, own)?
+        place_as(mut all.parts[start].components, node)?
+        add_tags(mut all.parts[start].tags, tags)
+    } else {
+        place_as(mut own, node)?
+        all.add(PrefabPart {
+            path: path.clone()
+            parent: parent.clone()
+            name: j_opt_str(node, "name") ?? name
+            tags: move tags
+            components: move own
+        })
+    }
+    if node.get_view("children") is .Some(children) {
+        let names = member_names(children)
+        pe_codec.sort_strings(mut names)
+        for i in 0u64..names.len() {
+            let .Some(child) = children.get_view(names[i]) else { continue }
+            let below = path_below(path, check_id(names[i])?)
+            if all.places.lookup(below) is .Some(there) {
+                // The prefab at this node has a child of that name already. This one says what is different
+                let apart = no_parts()
+                lay_node(prefabs, child, below, .Some(path.clone()), names[i], depth + 1u64, mut outer, mut apart)?
+                all.lay_over(there, move apart, j_opt_str(child, "name") is .Some(_))?
+            } else {
+                lay_node(prefabs, child, below, .Some(path.clone()), names[i], depth + 1u64, mut outer, mut all)?
+            }
+        }
+    }
+    if node.get_view("overrides") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let at = match all.places.lookup(path_below(path, keys[i])) {
+                .Some(at) => at
+                .None if keys[i] == "root" => start
+                .None => return .Err(prefab_fault("prefab '${first}' has overrides for '${keys[i]}', and no such part"))
+            }
+            lay_own_values(mut all.parts[at].components, values[i])?
+        }
+    }
+    .Ok(())
+}
+
+/// Lays the parts of a child over those that are there: the first one over the part at `there`, and any
+/// other in place of the one with its path.
+priv fn PrefabParts.lay_over(mut all: PrefabParts, there: u64, move over: PrefabParts, has_name: bool) -> Result<(), EngineFault> {
+    let PrefabParts { parts, places: _ } = move over
+    let is_first = true
+    for part in move parts {
+        if is_first {
+            is_first = false
+            lay_components(mut all.parts[there].components, part.components)?
+            add_tags(mut all.parts[there].tags, part.tags)
+            if has_name { all.parts[there].name = part.name.clone() }
+        } else if all.places.lookup(part.path) is .Some(at) {
+            all.parts[at] = move part
+        } else {
+            all.add(move part)
+        }
+    }
+    .Ok(())
+}
+
+priv fn path_below(path: str, name: str) -> str {
+    if path.is_empty() { return name.clone() }
+    if name.is_empty() { path.clone() } else { "${path}/${name}" }
+}
+
+fn add_tags(mut tags: Vec<str>, more: Vec<str>) {
+    for i in 0u64..more.len() { if !tags.contains(more[i]) { tags.push(more[i].clone()) } }
+}
+
+/// Each component as a whole, and those of the game one by one. A place that says nothing stays out.
+priv fn lay_components(mut v: std.json.Value, over: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = over else { return .Ok(()) }
+    for i in 0u64..keys.len() {
+        if values[i].is_null() { continue }
+        if keys[i] == "Transform" {
+            let place = empty_object()
+            set_member(mut place, "Transform", values[i].clone())
+            settle_place(mut place)?
+            let nothing = empty_object()
+            settle_place(mut nothing)?
+            if !same_json(place, nothing) { overlay_json(mut v, place) }
+        } else if keys[i] == "Custom" && values[i] is .Object { keys: names, values: own } {
+            let all = take_object(mut v, "Custom") ?? empty_object()
+            for k in 0u64..names.len() { set_member(mut all, names[k], own[k].clone()) }
+            set_member(mut v, "Custom", move all)
+        } else {
+            set_member(mut v, keys[i], values[i].clone())
+        }
+    }
+    .Ok(())
+}
+
+/// Lays what a part has of its own over its components. `null` takes something away, and `at`,
+/// `rotation` and `scale` are short for its place.
+priv fn lay_own_values(mut components: std.json.Value, patch: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = patch else { return .Err(prefab_fault("an override needs an object")) }
+    for i in 0u64..keys.len() {
+        if keys[i] == "at" || keys[i] == "rotation" || keys[i] == "scale" { continue }
+        lay_member(mut components, keys[i], values[i])
+    }
+    place_as(mut components, patch)
+}
+
+priv fn lay_member(mut v: std.json.Value, key: str, value: std.json.Value) {
+    if value.is_null() {
+        let _ = drop_member(mut v, key)
+        return
+    }
+    let goes_on = match v.get_view(key) { .Some(old) => old.is_object() && value.is_object(), .None => false }
+    if goes_on && value is .Object { keys, values } {
+        let inner = take_object(mut v, key) ?? empty_object()
+        for i in 0u64..keys.len() { lay_member(mut inner, keys[i], values[i]) }
+        set_member(mut v, key, move inner)
+    } else {
+        set_member(mut v, key, value.clone())
+    }
+}
+
+/// The same for an entity, which also has a name and tags.
+fn lay_own_part(mut entity: std.json.Value, patch: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = patch else { return .Err(prefab_fault("an override needs an object")) }
+    let own = empty_object()
+    for i in 0u64..keys.len() {
+        if keys[i] == "name" {
+            set_member(mut entity, "name", text_value(j_req_str(patch, "name")?))
+        } else if keys[i] == "tags" {
+            let tags = texts_of(patch, "tags")?
+            set_member(mut entity, "tags", texts_value(tags.view_of()))
+        } else if keys[i] == "components" {
+            let .Object { keys: names, values: parts } = values[i] else { return .Err(prefab_fault("components of an override needs an object")) }
+            for k in 0u64..names.len() { set_member(mut own, names[k], parts[k].clone()) }
+        } else {
+            set_member(mut own, keys[i], values[i].clone())
+        }
+    }
+    let components = take_object(mut entity, "components") ?? empty_object()
+    lay_own_values(mut components, own)?
+    set_member(mut entity, "components", move components)
+    .Ok(())
+}
+
+/// Refuses what no version knows, so that a wrong name is not a part that silently has nothing.
+fn check_tree(node: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = node else { return .Err(prefab_fault("each part of a prefab needs an object")) }
+    for i in 0u64..keys.len() {
+        let known = false
+        for k in 0u64..NODE_FIELDS.len() { if NODE_FIELDS[k] == keys[i] { known = true } }
+        if !known { return .Err(prefab_fault("a part of a prefab has no field '${keys[i]}'")) }
+        if values[i].is_null() { continue }
+        if keys[i] == "name" || keys[i] == "prefab" {
+            let _ = j_req_str(node, keys[i])?
+        } else if keys[i] == "overrides" {
+            let .Object { values: patches, .. } = values[i] else { return .Err(prefab_fault("overrides needs an object")) }
+            for k in 0u64..patches.len() {
+                for other in ["name", "tags", "components"] {
+                    if patches[k].get_view(other) is .Some(_) { return .Err(prefab_fault("overrides in a prefab name components, not '${other}'")) }
+                }
+            }
+        } else if keys[i] == "children" {
+            let .Object { values: children, .. } = values[i] else { return .Err(prefab_fault("children needs an object")) }
+            for k in 0u64..children.len() { check_tree(children[k])? }
+        }
+    }
+    .Ok(())
+}
+
+/// Whether each part has a place that an entity can have.
+fn PrefabParts.check_places(all: PrefabParts, key: str) -> Result<(), EngineFault> {
+    for i in 0u64..all.parts.len() {
+        let .Some(place) = all.parts[i].components.get_view("Transform") else { continue }
+        let s = j_opt_f32_3(place, "scale", [1.0f32, 1.0f32, 1.0f32])
+        let r = j_opt_f32_4(place, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let length = r[0u64] * r[0u64] + r[1u64] * r[1u64] + r[2u64] * r[2u64] + r[3u64] * r[3u64]
+        if s[0u64] > 0.0f32 && s[1u64] > 0.0f32 && s[2u64] > 0.0f32 && length > 0.999f32 && length < 1.001f32 { continue }
+        return .Err(prefab_fault("prefab '${key}': '${all.parts[i].path}' needs a scale above 0 and a rotation of length 1"))
+    }
+    .Ok(())
+}
+
+/// Whether a node has the prefab `key` somewhere in it.
+fn holds_prefab(node: std.json.Value, key: str) -> bool {
+    if j_opt_str(node, "prefab") is .Some(name) && name == key { return true }
+    if node.get_view("children") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() { if holds_prefab(values[i], key) { return true } }
+    }
+    false
+}
+
+/// `key` and every prefab that has it in it, also over others.
+fn prefabs_with(prefabs: std.json.Value, key: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    found.push(key.clone())
+    let .Object { keys, values } = prefabs else { return move found }
+    let next = 0u64
+    while next < found.len() {
+        let inner = found[next].clone()
+        for i in 0u64..keys.len() {
+            let .Some(tree) = values[i].get_view("tree") else { continue }
+            if !found.contains(keys[i]) && holds_prefab(tree, inner) { found.push(keys[i].clone()) }
+        }
+        next += 1u64
+    }
+    move found
+}
+
+/// An entity and everything below it as the tree of a prefab.
+fn Edit.captured_tree(e: Edit, from: str) -> Result<std.json.Value, EngineFault> {
+    // The first child of each entity, and the next one of the same parent. The length stands for none
+    let none = e.entities.len()
+    let first = Vec.with_capacity<u64>(none)
+    let next = Vec.with_capacity<u64>(none)
+    for _ in 0u64..none {
+        first.push(none)
+        next.push(none)
+    }
+    for back in 0u64..none {
+        let i = none - 1u64 - back
+        let .Some(parent) = j_opt_str(e.entities[i], "parent") else { continue }
+        let .Some(at) = e.places.lookup(parent) else { continue }
+        next[i] = first[at]
+        first[at] = i
+    }
+    e.captured_node(e.place(from)?, first.view_of(), next.view_of(), 0u64)
+}
+
+priv fn Edit.captured_node(e: Edit, at: u64, first: [u64], next: [u64], depth: u64) -> Result<std.json.Value, EngineFault> {
+    let entity = e.entities[at].clone()
+    let id = id_of(entity)
+    if depth > DEEPEST_PREFAB { return .Err(prefab_fault("'${id}' is more than ${DEEPEST_PREFAB} levels down")) }
+    let node = empty_object()
+    set_member(mut node, "name", text_value(j_opt_str(entity, "name") ?? id))
+    let tags = texts_of(entity, "tags")?
+    if !tags.is_empty() { set_member(mut node, "tags", texts_value(tags.view_of())) }
+    set_member(mut node, "components", take_object(mut entity, "components") ?? empty_object())
+    let children = empty_object()
+    let child = first[at]
+    while child < e.entities.len() {
+        let child_id = id_of(e.entities[child])
+        let name = j_opt_str(e.entities[child], "name") ?? child_id
+        if !world.valid_id(name) || children.get_view(name) is .Some(_) { name = child_id.clone() }
+        if children.get_view(name) is .Some(_) { return .Err(prefab_fault("two children of '${id}' have the name '${name}'")) }
+        set_member(mut children, name, e.captured_node(child, first, next, depth + 1u64)?)
+        child = next[child]
+    }
+    if children.len() > 0u64 { set_member(mut node, "children", move children) }
+    .Ok(move node)
+}
