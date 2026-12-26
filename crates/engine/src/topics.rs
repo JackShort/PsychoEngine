@@ -82,7 +82,7 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.sheet","Name an imported surface in simulation.sheet.surface.","component.Emitter"),
  ("emitter.bounds","Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.","component.Emitter"),
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
- ("decal.capacity","Scenes may author any number of decals; the renderer culls to the nearest 256 active GPU decals per frame.","component.Decal"),
+ ("decal.capacity","A scene may have any number of decals, and a script may keep 2048 more at once. A frame draws at most 4096. The scene's come first, those nearest to the camera when there are more, and then as many of the newest from script as still fit.","component.Decal"),
  ("bendVolume.bounds","Give each size axis 0.05–16 metres, rotation a unit quaternion, edge 0.01–4 metres, strength 0–1, flex 0.01–1 and easeIn and easeOut 0–10 seconds.","component.BendVolume"),
  ("bendVolume.capacity","A level holds at most 4096 foliage bend volumes, authored and scripted together, and the 64 most important ones are drawn. Remove one, or move one from script with bends.set.","component.BendVolume"),
  ("clearing.bounds","Give areas 1 to 32 rectangles with a size of 0.05–1000 metres and a center within ±1000 metres of the entity.","component.Clearing"),
@@ -219,4 +219,29 @@ pub fn describe(name:&str)->Result<Value>{
         return Ok(row)
     }
     registry::get(name).map(|c|c.describe())
+}
+
+#[cfg(test)]
+mod tests{
+    /// Texts for authors state limits that are constants somewhere else.
+    #[test]
+    fn texts_state_the_limits_of_the_code(){
+        let decals=include_str!("../../render/src/decals.rs").split_once("pub const MAX: usize = ").unwrap().1.split_once(';').unwrap().0.parse().unwrap();
+        let (own,volumes,seats)=(world::MAX_RUNTIME_DECALS,world::MAX_SCENE_BENDS,crate::service::MAX_NETWORK_SEATS);
+        let comma=|n:usize|if n<1000{n.to_string()}else{format!("{},{:03}",n/1000,n%1000)};
+        let (rules,skill)=(include_str!("topics.rs"),include_str!("../skills/psychoengine/SKILL.md"));
+        let network=include_str!("../../../plugins/network/src/author.rs");
+        for (text,said) in [
+            (rules,format!("a script may keep {own} more at once. A frame draws at most {decals}.")),
+            (skill,format!("{} from script and {} drawn in all",comma(own),comma(decals))),
+            (rules,format!("at most {volumes} foliage bend volumes, authored and scripted together, and the {} most",world::MAX_BENDS)),
+            (skill,format!("{} per level and {} drawn",comma(volumes),world::MAX_BENDS)),
+            (include_str!("recipes/gameplay.d.ts"),format!("At most {volumes} at once, {} of them drawn",world::MAX_BENDS)),
+            (network,format!("sealed build for up to {seats} seats")),
+            (network,format!("multiplayer listener for up to {seats} seats")),
+            (include_str!("../../../docs/delivery.md"),format!("A build holds {} unique ones. **A browser holds {}**",comma(art::material::MAX_LAYERS),art::material::BROWSER_LAYERS)),
+        ]{
+            assert!(text.contains(&said),"no text says \"{said}\"");
+        }
+    }
 }
