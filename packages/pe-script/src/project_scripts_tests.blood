@@ -1,0 +1,95 @@
+/// A project whose scripts drive its objects, from its texts to a running game (`project_scripts.blood`).
+namespace pe_script
+
+priv const LIFT_GAME: str = r#"{"schema":1,"id":"lift","name":"Lift","scene":"main","seed":3,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"},"play":{"state":{"ticks":0},"controls":{"move":false},"sdk":{"version":1,"behaviors":{"climb":{"script":"climb","read":["Transform"],"write":["Transform"],"params":{"type":"object","properties":{"speed":{"type":"number","default":1}}}}}}}}"#
+
+priv const LIFT_SCENE: str = r#"{"schema":1,"scene":"main","entities":[
+{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+{"id":"cabin","name":"cabin","components":{"Transform":{"translation":[0,1,0]},"Driver":{"bindings":{"go":{"module":"climb","params":{"speed":2}}}}}}
+]}"#
+
+priv const LIFT_RULES: str = r#"@derive(std.Json)
+pub struct State { ticks: i64 = 0i64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.ticks += 1i64
+    if s.ticks == 20i64 { f.event("bell", s) }
+}
+"#
+
+priv const LIFT_CLIMB: str = r#"@derive(std.Json)
+pub struct State { ticks: u32 = 0u32 }
+@derive(std.Json)
+pub struct Params { speed: f32 }
+
+pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    me.state.ticks += 1u32
+    let id = f.me()
+    let at = f.pose(id).translation
+    f.set_translation(id, [at[0], at[1] + me.params.speed * f.dt, at[2]])
+}
+"#
+
+priv fn lift_project(climb: str) -> world.Project needs { std.r#test.Asserts } {
+    let texts = world.ProjectTexts.new(LIFT_GAME)
+    let _ = texts.scenes.insert("main", LIFT_SCENE.clone())
+    let _ = texts.scripts.insert("game", LIFT_RULES.clone())
+    let _ = texts.scripts.insert("climb", climb.clone())
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+priv fn lift_told(issues: Vec<world.Issue>) -> str {
+    let out = Vec.new<str>()
+    for i in 0u64..issues.len() { out.push("${issues[i].path}: ${issues[i].message}") }
+    std.text.join(out, "\n")
+}
+
+test "a project starts with its scripts, and a behavior moves the object that the scene gives it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let p = lift_project(LIFT_CLIMB)
+        assert has_scripts(p)
+        match start_with_scripts<world.NoPlugins>(p, world.NoPlugins {}, .None, options("lift").cache_dir) {
+            .Err(issues) => assert lift_told(issues) == ""
+            .Ok(started) => {
+                let run = move started
+                assert run.state.seed == 3u32
+                assert (match run.step_n(30u32) { .Ok(_) => "", .Err(why) => why }) == ""
+                let y = match run.state.play.poses.get_view("cabin") { .Some(pose) => pose.at.translation[1u64], .None => 0.0f32 }
+                // Two metres a second for half a second
+                assert std.f32.abs(y - 2.0f32) < 0.001f32
+                let rang = false
+                for i in 0u64..run.events.len() { if run.events[i].kind == "game.bell" && run.events[i].tick == 20u32 { rang = true } }
+                assert rang
+                run.close_scripts()
+            }
+        }
+    }
+}
+
+test "a mistake in a script is an issue with its file and line" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let p = lift_project(LIFT_CLIMB.replace("me.params.speed", "me.params.spead"))
+        match load_project_scripts(p, options("lift").cache_dir) {
+            .Ok(library) => {
+                let made = move library
+                made.close()
+                assert "a script with a mistake" == "is loaded"
+            }
+            .Err(issues) => {
+                let told = lift_told(issues)
+                assert told.contains("scripts/climb.venom:10: ") && told.contains("spead")
+            }
+        }
+    }
+}
+
+test "what the compiler says becomes issues" {
+    let told = |said: str| -> str { lift_told(script_issues(said)) }
+    assert told("game.venom:2: a script may not use `dbg`\ndoor.venom: this form is needed: pub fn on_tick(mut f: pe.Frame)")
+        == "scripts/game.venom:2: a script may not use `dbg`\nscripts/door.venom: this form is needed: pub fn on_tick(mut f: pe.Frame)"
+    assert told("rejected unbound_name: tik (step) at big-game.venom:5:11 (expr 3)\n  hint: like units.venom:1\n\n")
+        == "scripts/big-game.venom:5: rejected unbound_name: tik (step) at big-game.venom:5:11 (expr 3)\n  hint: like units.venom:1"
+    assert told("cannot start the Venom compiler") == "scripts: cannot start the Venom compiler" && told("") == ""
+}

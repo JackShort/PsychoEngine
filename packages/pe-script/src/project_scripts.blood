@@ -1,0 +1,94 @@
+/// From a project that was read to a game that runs with its scripts. Whoever plays projects takes this step,
+/// so mistakes in scripts are told in the same words everywhere.
+namespace pe_script
+
+/// Whether a project has scripts of the form that this package compiles. `game.play.sdk` is what says so.
+pub fn has_scripts(p: world.Project) -> bool { p.game.play is .Some(play) && play.sdk_json is .Some(_) }
+
+/// All scripts of a project, for the compiler
+pub fn GameScripts.of_project(p: world.Project) -> Result<GameScripts, str> {
+    let settings = match p.game.play {
+        .Some(play) => match play.sdk_json { .Some(text) => text.clone(), .None => "{\"version\":1}" }
+        .None => "{\"version\":1}"
+    }
+    let config = world.ScriptConfig.parse(settings)?
+    config.main = p.game.rules.clone()
+    let files = Vec.with_capacity<GameFile>(p.scripts.len())
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(name) && p.scripts.val_at_view(i) is .Some(text) {
+            files.push(GameFile { name: name.to_owned(), text: text.to_owned() })
+        }
+    }
+    .Ok(GameScripts.of(config, files))
+}
+
+/// Compiles the scripts of a project, or finds them in the `cache` folder, and loads them. The first time
+/// takes seconds. After that no compiler is needed until a script changes.
+pub fn load_project_scripts(p: world.Project, cache: str) -> Result<GameLibrary, Vec<world.Issue>> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scripts = match GameScripts.of_project(p) {
+        .Ok(all) => move all
+        .Err(why) => { return .Err([world.Issue { path: "game.play.sdk", message: why }]) }
+    }
+    let made = match compile_game(CompileOptions.default(cache, p.game.id, ""), scripts) {
+        .Ok(library) => move library
+        .Err(said) => { return .Err(script_issues(said)) }
+    }
+    match GameLibrary.load(made.path) {
+        .Ok(library) => .Ok(move library)
+        .Err(why) => .Err([world.Issue { path: "scripts", message: why }])
+    }
+}
+
+/// Starts a project with its scripts in a build with plugins, or says everything that keeps it from starting.
+/// `like` is any set of plugins of the build. Without a seed it is the project's own.
+pub fn start_with_scripts<S: world.PluginSet + world.PluginServices + std.Storable>(
+    p: world.Project, like: S, seed: Option<u32>, cache: str,
+) -> Result<world.Run<world.StillModule, world.Scripted<GameLibrary, S>>, Vec<world.Issue>> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let library = match move load_project_scripts(p, cache) {
+        .Ok(loaded) => move loaded
+        .Err(issues) => { return .Err(move issues) }
+    }
+    let source = match p.scripts.get_view(p.game.rules) { .Some(text) => text.to_owned(), .None => "" }
+    let from = match seed { .Some(s) => s, .None => p.game.seed }
+    world.Run.start_scripted<GameLibrary, S>(p, source, move library, like, from, p.drivers())
+}
+
+/// What [[compile_game]] said, one issue for each mistake. The lines below a mistake begin with a space and
+/// explain it, so they stay with it.
+fn script_issues(said: str) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    let lines = said.split("\n")
+    for i in 0u64..lines.len() {
+        let text = lines[i].trim().clone()
+        if text.is_empty() { continue }
+        if lines[i].starts_with(" ") && out.len() > 0u64 {
+            let last = out.len() - 1u64
+            let longer = "${out[last].message}\n  ${text}"
+            out[last].message = move longer
+            continue
+        }
+        let (path, message) = script_place(text)
+        out.push(world.Issue { path: move path, message: move message })
+    }
+    out
+}
+
+/// `door.venom:5: why` or `why at door.venom:5:11` as the place in the project and the reason
+priv fn script_place(text: str) -> (str, str) {
+    let parts = text.split(".venom:")
+    if parts.len() < 2u64 { return ("scripts", text.clone()) }
+    let words = parts[0u64].split(" ")
+    let name = words[words.len() - 1u64].clone()
+    if name.is_empty() { return ("scripts", text.clone()) }
+    let all: [u8] = text
+    let start = parts[0u64].len() + 7u64
+    let end = start
+    while end < all.len() && all[end] >= 48u8 && all[end] <= 57u8 { end += 1u64 }
+    let line = std.text.from_utf8_lossy(all[start..end])
+    let path = if line.is_empty() { "scripts/${name}.venom" } else { "scripts/${name}.venom:${line}" }
+    // A place in the middle of a sentence stays there.
+    if words.len() > 1u64 { return (path, text.clone()) }
+    if end < all.len() && all[end] == 58u8 { end += 1u64 }
+    let why = std.text.from_utf8_lossy(all[end..all.len()])
+    (path, why.trim().clone())
+}
