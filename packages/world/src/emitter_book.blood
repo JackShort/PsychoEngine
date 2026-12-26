@@ -1,0 +1,405 @@
+/// The emitters of a running game, tick by tick: where they are, what their actors make of them, and
+/// the births that follow (`record_emitter_trails` and `EmitterSpec` in `crates/world/src/arcade.rs`,
+/// `Ledger` in `crates/world/src/particles.rs`, `01d63e8e`).
+namespace world
+
+/// What a game sets on an emitter while it runs.
+@derive(Copy, Eq, Show)
+pub struct EmitterSetting {
+    pub rate: f32
+    /// Linear
+    pub color: [f32; 3]
+    pub scale: BirthScale = BirthScale {}
+}
+
+/// The pose of an actor, as far as an emitter on it goes along.
+@derive(Copy, Eq, Show)
+pub struct EmitterPose {
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub visible: bool = true
+    pub tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub emission: f32 = 1.0f32
+    pub opacity: f32 = 1.0f32
+    pub setting: Option<EmitterSetting> = .None
+}
+
+/// The pose `t` of the way from `old` to `p`. What rests keeps its exact pose.
+pub fn EmitterPose.between(p: EmitterPose, old: EmitterPose, t: f32) -> EmitterPose {
+    if t >= 1.0f32 || p.visible != old.visible { return p }
+    let mix = { a: [f32; 3], b: [f32; 3] => if a == b { b } else { blend3(a, b, t) } }
+    let turn = p.rotation
+    if old.rotation != p.rotation {
+        let (a, b) = (old.rotation, p.rotation)
+        let q = turn_along(pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64]), pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
+        turn = [q.x, q.y, q.z, q.w]
+    }
+    EmitterPose {
+        translation: mix(old.translation, p.translation), rotation: turn, scale: mix(old.scale, p.scale)
+        tint: mix(old.tint, p.tint), emission: old.emission + (p.emission - old.emission) * t
+        opacity: old.opacity + (p.opacity - old.opacity) * t, ..p
+    }
+}
+
+/// The turn `t` of the way from `a` to `b` at an even pace, to the last bit as in Rust. `Quat.slerp`
+/// takes the straight line for larger angles, and another arc cosine.
+priv fn turn_along(a: pe_math.Quat, end: pe_math.Quat, t: f32) -> pe_math.Quat {
+    let signed = a.dot(end)
+    let (dot, b) = if signed < 0.0f32 { (-signed, turned_over(end)) } else { (signed, end) }
+    if dot > 1.0f32 - 0.00000011920929f32 { return turn_between(a, b, t) }
+    let x = dot
+    let rest = pe_math.f32_max(1.0f32 - x, 0.0f32)
+    let theta = (((((((-0.0012624911f32 * x + 0.00667009f32) * x - 0.017088126f32) * x + 0.03089188f32) * x
+        - 0.050174303f32) * x + 0.08897899f32) * x - 0.2145988f32) * x + 1.5707963f32) * std.f32.sqrt(rest)
+    let s = pe_math.libm_sin_f32(theta * (1.0f32 - t))
+    let u = pe_math.libm_sin_f32(theta * t)
+    let k = 1.0f32 / pe_math.libm_sin_f32(theta)
+    pe_math.Quat.from_xyzw((a.x * s + b.x * u) * k, (a.y * s + b.y * u) * k, (a.z * s + b.z * u) * k, (a.w * s + b.w * u) * k)
+}
+
+pub fn EmitterPose.matrix(p: EmitterPose) -> pe_math.Mat4 {
+    let r = p.rotation
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(p.scale), pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]), pe_math.Vec3.from_array(p.translation),
+    )
+}
+
+/// `matrix`, for a rotation that nobody made one long.
+priv fn EmitterPose.level_matrix(p: EmitterPose) -> pe_math.Mat4 {
+    let r = p.rotation
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(p.scale), pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).normalize(), pe_math.Vec3.from_array(p.translation),
+    )
+}
+
+/// An emitter of a scene, with the place of its entity in `Project.scene.entities`.
+@derive(Eq, Show)
+pub struct SceneEmitter {
+    pub entity: u64
+    pub emitter: Emitter
+}
+
+/// The square of each byte's share, which stands for a linear colour. White for no colour at all.
+pub fn emitter_color(text: str) -> [f32; 3] {
+    let raw: [u8] = text
+    let at = 0u64
+    while at < raw.len() && raw[at] == 35u8 { at += 1u64 }
+    let hex = 0u64
+    let fine = at < raw.len() && raw.len() - at <= 8u64
+    if fine {
+        for i in at..raw.len() {
+            let c = raw[i]
+            let d = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { 16u8 }
+            if d > 15u8 { fine = false; break }
+            hex = hex * 16u64 + d.to_u64()
+        }
+    }
+    let n = if fine { hex.to_u32() } else { 0xffffffu32 }
+    let part = { by: u32 => ((n >> by) & 0xffu32).to_f32() / 255.0f32 }
+    let (r, g, b) = (part(16u32), part(8u32), part(0u32))
+    [r * r, g * g, b * b]
+}
+
+/// The inverse of a matrix, with its sums in the order of glam's.
+pub fn mat4_undone(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let (a, b, c, d) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let f0 = (c.z * d.w - d.z * c.w, b.z * d.w - d.z * b.w, b.z * c.w - c.z * b.w)
+    let f1 = (c.y * d.w - d.y * c.w, b.y * d.w - d.y * b.w, b.y * c.w - c.y * b.w)
+    let f2 = (c.y * d.z - d.y * c.z, b.y * d.z - d.y * b.z, b.y * c.z - c.y * b.z)
+    let f3 = (c.x * d.w - d.x * c.w, b.x * d.w - d.x * b.w, b.x * c.w - c.x * b.w)
+    let f4 = (c.x * d.z - d.x * c.z, b.x * d.z - d.x * b.z, b.x * c.z - c.x * b.z)
+    let f5 = (c.x * d.y - d.x * c.y, b.x * d.y - d.x * b.y, b.x * c.y - c.x * b.y)
+    // One row of cofactors: the first uses the second column of the matrix, the rest its first.
+    let row = { x: pe_math.Vec3, y: pe_math.Vec3, p: (f32, f32, f32), q: (f32, f32, f32), r: (f32, f32, f32) =>
+        [
+            y.x * p.0 - y.y * q.0 + y.z * r.0, x.x * p.0 - x.y * q.0 + x.z * r.0,
+            x.x * p.1 - x.y * q.1 + x.z * r.1, x.x * p.2 - x.y * q.2 + x.z * r.2,
+        ]
+    }
+    let i0 = row(pe_math.vec3(a.y, a.z, a.w), pe_math.vec3(b.y, b.z, b.w), f0, f1, f2)
+    let i1 = row(pe_math.vec3(a.x, a.z, a.w), pe_math.vec3(b.x, b.z, b.w), f0, f3, f4)
+    let i2 = row(pe_math.vec3(a.x, a.y, a.w), pe_math.vec3(b.x, b.y, b.w), f1, f3, f5)
+    let i3 = row(pe_math.vec3(a.x, a.y, a.z), pe_math.vec3(b.x, b.y, b.z), f2, f4, f5)
+    let x = pe_math.vec4(i0[0u64], -i0[1u64], i0[2u64], -i0[3u64])
+    let y = pe_math.vec4(-i1[0u64], i1[1u64], -i1[2u64], i1[3u64])
+    let z = pe_math.vec4(i2[0u64], -i2[1u64], i2[2u64], -i2[3u64])
+    let w = pe_math.vec4(-i3[0u64], i3[1u64], -i3[2u64], i3[3u64])
+    let r = 1.0f32 / (a.x * x.x + a.y * y.x + a.z * z.x + a.w * w.x)
+    pe_math.Mat4.from_cols(x.scale(r), y.scale(r), z.scale(r), w.scale(r))
+}
+
+/// A matrix without its sizes, as a place and a turn.
+priv fn place_and_turn(m: pe_math.Mat4) -> ([f32; 3], [f32; 4]) {
+    let or_axis = { v: pe_math.Vec4, axis: pe_math.Vec3 => {
+        let long = 1.0f32 / v.truncate().length()
+        if std.f32.is_finite(long) && long > 0.0f32 { v.truncate().scale(long) } else { axis }
+    } }
+    let x = or_axis(m.x_axis, pe_math.Vec3.unit_x())
+    let y = or_axis(m.y_axis, pe_math.Vec3.unit_y())
+    let z = or_axis(m.z_axis, pe_math.Vec3.unit_z())
+    ([m.w_axis.x, m.w_axis.y, m.w_axis.z], level(turn_of(x, y, z)))
+}
+
+/// The turn that leads to three axes, by the largest of its four parts.
+priv fn turn_of(x: pe_math.Vec3, y: pe_math.Vec3, z: pe_math.Vec3) -> [f32; 4] {
+    if z.z <= 0.0f32 {
+        let dif = y.y - x.x
+        let rest = 1.0f32 - z.z
+        if dif <= 0.0f32 {
+            let four = rest - dif
+            let k = 0.5f32 / std.f32.sqrt(four)
+            return [four * k, (x.y + y.x) * k, (x.z + z.x) * k, (y.z - z.y) * k]
+        }
+        let four = rest + dif
+        let k = 0.5f32 / std.f32.sqrt(four)
+        return [(x.y + y.x) * k, four * k, (y.z + z.y) * k, (z.x - x.z) * k]
+    }
+    let sum = y.y + x.x
+    let rest = 1.0f32 + z.z
+    if sum <= 0.0f32 {
+        let four = rest - sum
+        let k = 0.5f32 / std.f32.sqrt(four)
+        return [(x.z + z.x) * k, (y.z + z.y) * k, four * k, (x.y - y.x) * k]
+    }
+    let four = rest + sum
+    let k = 0.5f32 / std.f32.sqrt(four)
+    [(y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, four * k]
+}
+
+/// An emitter of a running game and what it stands on.
+@derive(Eq, Show)
+pub struct EmitterPlace {
+    pub id: str
+    /// The nearest actor up the tree, itself included
+    pub actor: Option<str>
+    /// It is that actor itself
+    pub direct: bool
+    /// From that actor to the emitter
+    pub local: pe_math.Mat4
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub rate: f32
+    pub color: [f32; 3]
+    pub config: EmitterConfig
+}
+
+/// The emitters whose births a game has to follow. `acts` says which entities it can move. One that
+/// carries its particles along and stands on none of these keeps its rate, so it needs no record.
+pub fn emitter_places(p: Project, emitters: [SceneEmitter], acts: |str| -> bool) -> Vec<EmitterPlace> {
+    let out: Vec<EmitterPlace> = []
+    for i in 0u64..emitters.len() {
+        let e = p.scene.entities[emitters[i].entity]
+        let source = emitters[i].emitter
+        let .Some(config) = source.simulation else { continue }
+        let world_m = entity_world_matrix(p, e)
+        let (position, rotation) = place_and_turn(world_m)
+        let place = EmitterPlace {
+            id: e.id.clone(), actor: .None, direct: false, local: pe_math.Mat4.identity(), position, rotation
+            rate: source.rate, color: emitter_color(source.color), config: config.clone()
+        }
+        if acts(e.id) {
+            place.actor = .Some(e.id.clone())
+            place.direct = true
+        } else {
+            let up: Option<u64> = match e.parent { .Some(id) => p.find_entity(id), .None => .None }
+            // No way up is longer than the scene, unless it is a loop.
+            for _ in 0u64..p.scene.entities.len() {
+                let .Some(at) = up else { break }
+                let above = p.scene.entities[at]
+                if acts(above.id) {
+                    place.actor = .Some(above.id.clone())
+                    place.local = mat4_undone(entity_world_matrix(p, above)).mul_mat4(world_m)
+                    break
+                }
+                up = match above.parent { .Some(id) => p.find_entity(id), .None => .None }
+            }
+        }
+        if place.config.space == .Local && place.actor is .None { continue }
+        out.push(move place)
+    }
+    out
+}
+
+/// What the actor of an emitter does in a tick.
+@derive(Copy, Eq, Show)
+pub struct EmitterMount {
+    /// Its pose, if it has one
+    pub pose: Option<EmitterPose> = .None
+    pub before: Option<EmitterPose> = .None
+    /// It is part of the game. Always true for an emitter without an actor.
+    pub member: bool = true
+    /// Physics did not switch its body off.
+    pub enabled: bool = true
+}
+
+/// What the emitter does in one tick. An actor that is gone leaves it where its trail ends.
+pub fn EmitterPlace.tick(p: EmitterPlace, mount: EmitterMount, trail: EmitterTrail) -> EmitterTick {
+    let still = EmitterTick {
+        position: p.position, rotation: p.rotation, before: p.position, before_rotation: p.rotation
+        rate: p.rate, scale: BirthScale {}, color: p.color, opacity: p.config.opacity, visible: true
+    }
+    if p.actor is .None { return still }
+    let pose = match mount.pose {
+        .Some(pose) if mount.member => pose
+        _ => {
+            let n = trail.samples.len()
+            let (at, turn) = if n > 0u64 { (trail.samples[n - 1u64].position, trail.samples[n - 1u64].rotation) } else { (p.position, p.rotation) }
+            return EmitterTick { position: at, rotation: turn, before: at, before_rotation: turn, rate: 0.0f32, visible: false, ..still }
+        }
+    }
+    let old = mount.before ?? pose
+    let ((position, rotation), (before, before_rotation)) = if p.direct {
+        ((pose.translation, pose.rotation), (old.translation, old.rotation))
+    } else {
+        (place_and_turn(pose.level_matrix().mul_mat4(p.local)), place_and_turn(old.level_matrix().mul_mat4(p.local)))
+    }
+    let (rate, scale, base) = match pose.setting {
+        .Some(s) if p.direct => (s.rate, s.scale, s.color)
+        _ => (p.rate, BirthScale {}, p.color)
+    }
+    EmitterTick {
+        position, rotation, before, before_rotation, rate, scale
+        color: [
+            base[0u64] * pose.tint[0u64] * pose.emission, base[1u64] * pose.tint[1u64] * pose.emission,
+            base[2u64] * pose.tint[2u64] * pose.emission,
+        ]
+        opacity: std.num.clamp(p.config.opacity * pose.opacity, 0.0f32, 1.0f32), visible: pose.visible && mount.enabled
+    }
+}
+
+/// Births that the renderer has to know beyond the state of the game.
+priv struct BirthLine {
+    /// Of an emitter in the world. Part of the game's state, and stops while its actor is hidden.
+    trail: EmitterTrail
+    /// Births of an emitter that carries its particles, once its rate has changed
+    logged: bool
+    rates: RateLog
+    /// What `trail` would be without hiding, once that differs
+    parted: bool
+    shown: EmitterTrail
+    /// How often the actor was destroyed. Particles do not outlive it.
+    life: u32
+    gone: bool
+}
+
+/// The births of all emitters of a running game. All but `game_trail` is there for the picture alone:
+/// it follows from the ticks and belongs into no digest.
+pub struct EmitterBook {
+    pub places: Vec<EmitterPlace>
+    priv lines: Vec<BirthLine>
+    /// The last tick recorded, `.None` for a state that was just decoded
+    priv seen: Option<u32>
+}
+
+pub fn EmitterBook.new(move places: Vec<EmitterPlace>) -> EmitterBook {
+    let lines = Vec.with_capacity<BirthLine>(places.len())
+    for _ in 0u64..places.len() { lines.push(BirthLine { trail: EmitterTrail {}, logged: false, rates: RateLog {}, parted: false, shown: EmitterTrail {}, life: 0u32, gone: false }) }
+    EmitterBook { places: move places, lines: move lines, seen: .None }
+}
+
+/// Goes on with the emitters of another scene. Those with the same ID keep their births.
+pub fn EmitterBook.change(mut b: EmitterBook, move places: Vec<EmitterPlace>) {
+    let fresh = EmitterBook.new(move places)
+    let known = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..b.places.len() { known.insert(b.places[i].id.clone(), i) }
+    for i in 0u64..fresh.places.len() {
+        if known.get_view(fresh.places[i].id) is .Some(at) { std.mem.swap(mut fresh.lines[i], mut b.lines[at]) }
+    }
+    fresh.seen = b.seen
+    b = move fresh
+}
+
+/// The births of an emitter in the world, as the renderer should draw them. A hidden emitter carries
+/// on out of sight there.
+pub fn EmitterBook.trail(b: EmitterBook, at: u64) -> Option<view EmitterTrail> {
+    if b.places[at].config.space == .Local { return .None }
+    if b.lines[at].parted { .Some(b.lines[at].shown) } else { .Some(b.lines[at].trail) }
+}
+
+/// The same births as the game counts them.
+pub fn EmitterBook.game_trail(b: EmitterBook, at: u64) -> view EmitterTrail { b.lines[at].trail }
+
+pub fn EmitterBook.rates(b: EmitterBook, at: u64) -> Option<view RateLog> {
+    if b.lines[at].logged { .Some(b.lines[at].rates) } else { .None }
+}
+
+pub fn EmitterBook.life(b: EmitterBook, at: u64) -> u32 { b.lines[at].life }
+
+/// Records one tick. `mounts` holds one entry for each of `places`.
+pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount]) {
+    assert mounts.len() == b.places.len()
+    let n = b.places.len()
+    if n > 0u64 {
+        let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places, b.seen)
+        std.sync.SimPool.par_chunks_mut<BirthLine>(mut b.lines.slice_mut(0u64, n), 64u64, |part: u64, mut lines: [BirthLine]| {
+            for i in 0u64..lines.len() {
+                let at = part * 64u64 + i
+                if places[at].config.space == .Local {
+                    lines[i].follow_rate(places[at], seen, tick, mounts[at])
+                } else {
+                    lines[i].follow_trail(places[at], tick, mounts[at])
+                }
+            }
+        })
+    }
+    b.seen = .Some(tick)
+}
+
+priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mount: EmitterMount) {
+    let now = p.tick(mount, l.trail)
+    // The game's trail stops while its actor is hidden. A hidden emitter keeps emitting, and a
+    // destroyed one takes its particles along, so the picture follows a copy from the first tick
+    // that differs.
+    let emitting = !l.trail.samples.is_empty() && l.trail.samples[0u64].births < l.trail.total_births
+    let differs = if mount.member { !now.visible && now.rate > 0.0f32 } else { emitting }
+    if !l.parted && differs {
+        l.parted = true
+        l.shown = l.trail.clone_trail()
+        l.gone = false
+    }
+    l.trail.record(tick, now, p.config)
+    if !l.parted { return }
+    if mount.member {
+        l.shown.record(tick, EmitterTick { visible: true, ..now }, p.config)
+        l.gone = false
+    } else if !l.gone {
+        l.shown.samples.clear()
+        l.gone = true
+        l.life += 1u32
+    }
+}
+
+priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u32>, tick: u32, mount: EmitterMount) {
+    let c: view EmitterConfig = p.config
+    let (rate, scale) = (p.rate, BirthScale {})
+    if p.direct && mount.pose is .Some(pose) && pose.setting is .Some(s) {
+        rate = s.rate
+        scale = s.scale
+    }
+    // A tick that does not follow the last one is a new level's first.
+    if c.burst > 0u32 && seen is .Some(last) && tick > plus(last, 1u32) {
+        l.logged = false
+    }
+    if !l.logged {
+        if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 { return }
+        // An actor waiting in its pool has not started. An emitter that enters later starts a pulse.
+        // A decoded state does not say when the pulse began, and its burst is over.
+        let before = if !mount.member && tick == 0u32 { 0.0f32 }
+            else if seen is .Some(_) && tick > 0u32 && c.burst > 0u32 { 0.0f32 }
+            else if mount.member && seen is .None && tick > 0u32 && c.burst > 0u32 { rate }
+            else { p.rate }
+        l.logged = true
+        l.rates = RateLog.steady(before, tick, c)
+        l.life = 0u32
+        l.gone = tick == 0u32 && !mount.member
+    }
+    if mount.member {
+        l.rates.record(tick, rate, scale, c)
+        l.gone = false
+    } else if !l.gone {
+        l.rates.retire(tick)
+        l.gone = true
+        l.life += 1u32
+    }
+}

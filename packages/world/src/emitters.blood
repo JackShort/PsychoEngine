@@ -1,0 +1,451 @@
+/// What an entity's `Emitter` component says: how many particles are born, how they fly, what they
+/// look like, and what is out of range (`crates/world/src/particles.rs`, `01d63e8e`).
+///
+/// Nothing in here changes while a game runs. When the particles are born is in
+/// `emitter_births.blood`.
+namespace world
+
+/// The most particles that one emitter may have without a budget of its own.
+pub const EMITTER_MAX_SOURCE: u32 = 8192u32
+pub const EMITTER_MAX_CAPACITY: u32 = 32768u32
+/// Metres. A sheet of a large explosion or a dust storm fills most of a view.
+pub const EMITTER_MAX_RADIUS: f32 = 200.0f32
+/// Births per second. A pulse of one tick at this rate throws 333 particles, and an emitter that
+/// never rests counts its births in 32 bits for over two days.
+pub const EMITTER_MAX_RATE: f32 = 20000.0f32
+
+/// Where particles live after birth.
+@derive(Copy, Eq, Show)
+pub enum EmitterSpace {
+    /// They follow the emitter.
+    Local
+    /// They stay where they were born.
+    World
+}
+
+/// Swirling acceleration that neither gathers nor spreads particles.
+@derive(Copy, Eq, Show)
+pub struct Turbulence {
+    /// Highest acceleration in m/s² (0 to 100)
+    pub strength: f32 = 2.0f32
+    /// Cycles per metre (0.01 to 20)
+    pub frequency: f32 = 0.75f32
+    /// How fast the pattern moves, in m/s (0 to 50)
+    pub scroll_speed: f32 = 0.6f32
+}
+
+/// Particles bounce off the boxes of the scene, or off what the depth buffer shows.
+@derive(Copy, Eq, Show)
+pub struct SceneCollision {
+    pub enabled: bool = true
+    /// Share of the speed along the surface that is lost
+    pub friction: f32 = 0.25f32
+    /// Share of the speed into the surface that comes back
+    pub restitution: f32 = 0.45f32
+    /// Also ask the depth buffer
+    pub depth_buffer: bool = true
+    /// Radius of the collision as a multiple of the sprite's (0.1 to 4)
+    pub radius_scale: f32 = 1.0f32
+}
+
+/// A point that pulls particles in, pushes them away or turns them around itself.
+@derive(Copy, Eq, Show)
+pub struct Attractor {
+    /// Metres in the world, or from the emitter with `local`
+    pub center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// m/s² (-200 to 200); above 0 pulls
+    pub strength: f32 = 5.0f32
+    /// Weight of the pull (-10 to 10)
+    pub radial: f32 = 1.0f32
+    /// Weight of the turn around `axis` (-10 to 10)
+    pub swirl: f32 = 0.0f32
+    pub axis: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    /// Metres it reaches (0 fades with distance and never ends)
+    pub radius: f32 = 12.0f32
+    pub local: bool = true
+}
+
+/// One segment is a spark stretched along its flight. Two or more are a trail.
+@derive(Copy, Eq, Show)
+pub struct Ribbon {
+    pub enabled: bool = true
+    /// Half the width in metres (0 takes the particle's radius; up to 4)
+    pub width: f32 = 0.0f32
+    /// 1 to 256
+    pub segments: u32 = 1u32
+    /// How far speed stretches a spark (0 to 10)
+    pub stretch: f32 = 1.0f32
+}
+
+/// The particles that come out where another one hits something.
+@derive(Eq, Show)
+pub struct SubEmitter {
+    /// Particles per impact (1 to 4096)
+    pub burst_count: u32 = 4u32
+    /// Random speed in any direction, in m/s (0 to 50)
+    pub spread: f32 = 1.5f32
+    /// Speed along the way that the particle bounced, in m/s (0 to 100)
+    pub speed: f32 = 3.0f32
+    pub color: str = "#ffd27d"
+    /// Seconds (0.05 to 10)
+    pub lifetime: f32 = 0.6f32
+    /// Metres at birth (0.002 to 4)
+    pub radius: f32 = 0.03f32
+    pub on_collision: bool = true
+    pub on_water: bool = true
+}
+
+/// Frames of a film on one surface, played by every particle from its own birth.
+@derive(Eq, Show)
+pub struct FilmSheet {
+    /// Asset ID of the surface with the frames, in rows from the top left
+    pub surface: str = ""
+    /// Frames across and down (1 to 32)
+    pub columns: u32 = 8u32
+    pub rows: u32 = 8u32
+    /// Frames in use (0 = every cell)
+    pub frames: u32 = 0u32
+    /// Seconds one run takes (0 = the particle's lifetime; 0 to 600)
+    pub seconds: f32 = 0.0f32
+    /// How much the film slows down toward its end, as an exponent: 1 is even, 2 starts at twice
+    /// the pace and comes to rest (1 to 8). Not with `looped`.
+    pub ease: f32 = 1.0f32
+    /// Start over at the end instead of holding the last frame
+    pub looped: bool = false
+    /// Begin each particle at a random frame
+    pub random_start: bool = false
+    /// Blend each frame into the next
+    pub blend: bool = true
+    /// Mirror a random half of the particles left to right
+    pub mirror: bool = false
+    /// Greatest random turn at birth, either way, in radians (0 to π)
+    pub turn: f32 = 0.0f32
+    /// Where on the frame the particle sits, from its lower edge (0) to its upper one (1)
+    pub foot: f32 = 0.5f32
+    /// Metres over which the picture fades into geometry behind it (0 = by its size; 0 to 100)
+    pub soft: f32 = 0.0f32
+    /// Shares of the lifetime spent fading in and out
+    pub fade: [f32; 2] = [0.0f32, 0.2f32]
+    /// Width of the first frame as a share of `radius`, and the exponent with which it grows to
+    /// all of it, for a film shot through a lens that pulls back. `[1, 1]` for any other.
+    pub zoom: [f32; 2] = [1.0f32, 1.0f32]
+    /// How far a full value of the surface's normal map moves a frame on toward the next while
+    /// they blend, as a share of the frame's width and height (0 = the map says nothing; 0 to 1)
+    pub motion: f32 = 0.0f32
+    /// Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from
+    /// the sky, metallic its heat and alpha how much it hides.
+    pub gas: bool = false
+    /// With `gas`: the sun of the film stood to its right. The picture is mirrored to agree with
+    /// the scene's sun, so `mirror` has no effect.
+    pub sun_right: bool = false
+    /// With `gas`: never mirrored, for a film that fits one side of a thing beside it
+    pub one_sided: bool = false
+    /// With `gas`: brightness of what is hot (0 to 1000)
+    pub fire: f32 = 5.0f32
+    /// With `gas`: the surface's roughness says how bright the fire is at each place, and its
+    /// metallic only which colour it has. A texel of r (0 to 255) is ((r - 4) / 251)² of `fire`.
+    pub fire_map: bool = false
+    /// With `gas`: colour of what is hot. The hottest parts turn white.
+    pub fire_color: str = "#ff7e23"
+}
+
+/// A height that particles bounce off, and whether water puts them out.
+@derive(Copy, Eq, Show)
+pub struct FloorCollision {
+    pub floor: Option<f32> = .None
+    pub restitution: f32 = 0.0f32
+    pub extinguish_in_water: bool = false
+}
+
+/// How the particles of an emitter are born and fly. Without one, an emitter is weather: a cloud of
+/// sprites around it that the renderer moves by itself.
+@derive(Eq, Show)
+pub struct EmitterConfig {
+    pub space: EmitterSpace = .Local
+    pub capacity: u32 = 256u32
+    /// Particles born at once when a pulse starts, on top of the rate (0 to `capacity`)
+    pub burst: u32 = 0u32
+    pub lifetime: f32 = 3.0f32
+    pub start: f32 = 0.0f32
+    pub seed: u32 = 1u32
+    pub velocity: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
+    pub spread: [f32; 3] = [0.6f32, 0.5f32, 0.6f32]
+    pub volume: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Speed at birth away from the emitter's upright axis, in m/s. Births then fill a disc of
+    /// `volume` evenly by direction, not a box, so that a burst leaves as a ring.
+    pub outward: f32 = 0.0f32
+    pub acceleration: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub drag: f32 = 0.0f32
+    pub wind: f32 = 0.5f32
+    pub rain: f32 = 0.0f32
+    pub radius: [f32; 2] = [0.04f32, 0.01f32]
+    /// How far a particle's size may lie from `radius`, either way, as a share of it (0 to 0.95)
+    pub size_spread: f32 = 0.0f32
+    pub opacity: f32 = 0.9f32
+    pub spin: f32 = 0.3f32
+    pub aspect: f32 = 1.0f32
+    pub collision: Option<FloorCollision> = .None
+    /// Light every sprite of this emitter, trails and collision bursts included, with the scene's
+    /// sun, sky and lamps instead of its kind's own brightness
+    pub scene_light: bool = false
+    /// Play a film on every particle instead of the look of the emitter's kind
+    pub sheet: Option<FilmSheet> = .None
+    /// Move the particles step by step on the card, even if nothing below asks for it
+    pub gpu_sim: bool = false
+    pub turbulence: Option<Turbulence> = .None
+    pub collide_scene: Option<SceneCollision> = .None
+    pub attractor: Option<Attractor> = .None
+    pub ribbon: Option<Ribbon> = .None
+    pub sub_emitter: Option<SubEmitter> = .None
+}
+
+/// The `Emitter` component of an entity.
+@derive(Eq, Show)
+pub struct Emitter {
+    pub kind: str
+    /// Births per second
+    pub rate: f32
+    pub color: str
+    pub simulation: Option<EmitterConfig> = .None
+}
+
+/// Frames in use, at least one.
+pub fn FilmSheet.frame_count(s: FilmSheet) -> u32 {
+    if s.frames == 0u32 { s.columns * s.rows } else { s.frames }
+}
+
+@inline priv fn holds(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+
+@inline priv fn hold3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    holds(v[0u64], lo, hi) && holds(v[1u64], lo, hi) && holds(v[2u64], lo, hi)
+}
+
+priv fn FilmSheet.validate(s: FilmSheet) -> Result<(), str> {
+    if s.surface.len() == 0u64 { return .Err("sheet.surface must name a surface asset that holds the frames") }
+    if s.columns < 1u32 || s.columns > 32u32 || s.rows < 1u32 || s.rows > 32u32 || s.frames > s.columns * s.rows {
+        return .Err("sheet requires columns and rows 1..32 and frames 0..columns × rows (got ${s.columns} × ${s.rows} and ${s.frames})")
+    }
+    if !holds(s.seconds, 0.0f32, 600.0f32) || !holds(s.ease, 1.0f32, 8.0f32) || !holds(s.turn, 0.0f32, pe_math.PI_F32)
+        || !holds(s.foot, 0.0f32, 1.0f32) || !holds(s.soft, 0.0f32, 100.0f32)
+        || !holds(s.fade[0u64], 0.0f32, 1.0f32) || !holds(s.fade[1u64], 0.0f32, 1.0f32) || s.fade[0u64] + s.fade[1u64] > 1.0f32
+    {
+        return .Err("sheet requires seconds 0..600, ease 1..8, turn 0..π, foot 0..1, soft 0..100 and two fade shares that add up to 1 at most")
+    }
+    if !holds(s.zoom[0u64], 0.01f32, 1.0f32) || !holds(s.zoom[1u64], 0.05f32, 8.0f32) || !holds(s.motion, 0.0f32, 1.0f32)
+        || !holds(s.fire, 0.0f32, 1000.0f32) || !valid_color(s.fire_color)
+    {
+        return .Err("sheet requires zoom [0.01..1, 0.05..8], motion 0..1, fire 0..1000 and a #RRGGBB fireColor")
+    }
+    .Ok(())
+}
+
+/// Whether the particles keep a state on the card that moves on from frame to frame. The place of
+/// all others follows from their birth and the time alone.
+pub fn EmitterConfig.uses_gpu_sim(c: EmitterConfig) -> bool {
+    if c.gpu_sim { return true }
+    if c.turbulence is .Some(t) && t.strength > 0.0f32 { return true }
+    if c.collide_scene is .Some(s) && s.enabled { return true }
+    if c.attractor is .Some(a) && std.f32.abs(a.strength) > 0.0f32 { return true }
+    if c.ribbon is .Some(r) && r.enabled { return true }
+    if c.sub_emitter is .Some(s) && s.burst_count > 0u32 && (s.on_collision || s.on_water) { return true }
+    false
+}
+
+pub fn EmitterConfig.validate(c: EmitterConfig) -> Result<(), str> { c.validate_within(EMITTER_MAX_SOURCE) }
+
+/// What is wrong with it, for a game whose emitters may have up to `most` particles each.
+pub fn EmitterConfig.validate_within(c: EmitterConfig, most: u32) -> Result<(), str> {
+    if c.capacity < 1u32 || c.capacity > most || !holds(c.lifetime, 0.01f32, 3600.0f32) || !holds(c.start, 0.0f32, 86400.0f32) {
+        return .Err("capacity must be 1..$most (got ${c.capacity}), lifetime 0.01..3600 s and start 0..86400 s")
+    }
+    if c.burst > c.capacity {
+        return .Err("burst must be 0..capacity (got ${c.burst} with capacity ${c.capacity}). Raise capacity to at least burst + rate × lifetime")
+    }
+    if !hold3(c.velocity, -100.0f32, 100.0f32) || !hold3(c.spread, 0.0f32, 100.0f32) || !hold3(c.volume, 0.0f32, 200.0f32)
+        || !holds(c.outward, -200.0f32, 200.0f32) || !hold3(c.acceleration, -100.0f32, 100.0f32) || !holds(c.drag, 0.0f32, 20.0f32)
+        || !holds(c.wind, -10.0f32, 10.0f32) || !holds(c.rain, 0.0f32, 1.0f32)
+    {
+        return .Err("Check emitter volume, outward speed, force or environmental response")
+    }
+    let sized = holds(c.radius[0u64], 0.0f32, EMITTER_MAX_RADIUS) && holds(c.radius[1u64], 0.0f32, EMITTER_MAX_RADIUS)
+        && !(c.radius[0u64] == 0.0f32 && c.radius[1u64] == 0.0f32)
+    if !sized || !holds(c.size_spread, 0.0f32, 0.95f32) || !holds(c.opacity, 0.0f32, 1.0f32)
+        || !holds(c.spin, -100.0f32, 100.0f32) || !holds(c.aspect, 0.02f32, 4.0f32)
+    {
+        return .Err("Emitter requires a start or end radius above 0 and up to 200 m, sizeSpread 0..0.95, opacity 0..1, spin -100..100 and aspect 0.02..4")
+    }
+    if c.collision is .Some(hit) {
+        let floored = hit.floor is .Some(_)
+        let fits = match hit.floor { .Some(y) => holds(y, -2000.0f32, 2000.0f32), .None => hit.extinguish_in_water }
+        if !fits || !holds(hit.restitution, 0.0f32, 1.0f32) {
+            return .Err("Specify a floor height or extinguishInWater, and restitution 0..1")
+        }
+        if floored && c.acceleration[1u64] > -0.001f32 {
+            return .Err("Floor collisions require downward acceleration of at least 0.001 m/s²")
+        }
+    }
+    if c.turbulence is .Some(t) && (!holds(t.strength, 0.0f32, 100.0f32) || !holds(t.frequency, 0.01f32, 20.0f32) || !holds(t.scroll_speed, 0.0f32, 50.0f32)) {
+        return .Err("turbulence requires strength 0..100, frequency 0.01..20 and scrollSpeed 0..50")
+    }
+    if c.collide_scene is .Some(s) && (!holds(s.friction, 0.0f32, 1.0f32) || !holds(s.restitution, 0.0f32, 1.0f32) || !holds(s.radius_scale, 0.1f32, 4.0f32)) {
+        return .Err("collideScene requires friction 0..1, restitution 0..1 and radiusScale 0.1..4")
+    }
+    if c.attractor is .Some(a) {
+        let long = a.axis[0u64] * a.axis[0u64] + a.axis[1u64] * a.axis[1u64] + a.axis[2u64] * a.axis[2u64]
+        if !hold3(a.center, -2000.0f32, 2000.0f32) || !holds(a.strength, -200.0f32, 200.0f32) || !holds(a.radial, -10.0f32, 10.0f32)
+            || !holds(a.swirl, -10.0f32, 10.0f32) || !hold3(a.axis, -100.0f32, 100.0f32) || !(std.f32.is_finite(long) && long > 0.000001f32)
+            || !holds(a.radius, 0.0f32, 500.0f32)
+        {
+            return .Err("attractor requires finite center, non-zero axis, strength -200..200, radial/swirl -10..10 and radius 0..500")
+        }
+    }
+    if c.sheet is .Some(s) {
+        if s.validate() is .Err(why) { return .Err(why.clone()) }
+        if c.ribbon is .Some(r) && r.enabled { return .Err("An emitter draws a sheet or a ribbon, not both") }
+    }
+    if c.ribbon is .Some(r) && (!holds(r.width, 0.0f32, 4.0f32) || r.segments < 1u32 || r.segments > 256u32 || !holds(r.stretch, 0.0f32, 10.0f32)) {
+        return .Err("ribbon requires width 0..4, segments 1..256 and stretch 0..10")
+    }
+    if c.sub_emitter is .Some(s) && (s.burst_count < 1u32 || s.burst_count > 4096u32 || !holds(s.spread, 0.0f32, 50.0f32)
+        || !holds(s.speed, 0.0f32, 100.0f32) || !valid_color(s.color) || !holds(s.lifetime, 0.05f32, 10.0f32) || !holds(s.radius, 0.002f32, 4.0f32))
+    {
+        return .Err("subEmitter requires burstCount 1..4096, spread 0..50, speed 0..100, #RRGGBB color, lifetime 0.05..10 and radius 0.002..4")
+    }
+    .Ok(())
+}
+
+/// An `Emitter` component. What `simulation` asks for is checked against `most` particles.
+pub fn read_emitter(move f: Fields, most: u32, mut issues: Vec<Issue>) -> Emitter {
+    f.needs(["kind", "rate", "color"])
+    let e = Emitter { kind: f.text("kind", ""), rate: f.number("rate", 0.0f32), color: f.text("color", "#ffffff") }
+    if !(e.rate >= 0.0f32 && e.rate <= EMITTER_MAX_RATE) { f.issue("rate", "needs a number from 0 to 20000") }
+    if !valid_color(e.color) { f.issue("color", "needs a colour like \"#1a2b3c\"") }
+    if f.object("simulation") is .Some(s) {
+        let before = f.found.len()
+        let c = read_emitter_config(move s, mut f.found)
+        // A value of the wrong kind has been named already.
+        if f.found.len() == before && c.validate_within(most) is .Err(why) { f.issue("simulation", why) }
+        e.simulation = .Some(move c)
+    }
+    f.end([], mut issues)
+    e
+}
+
+pub fn read_emitter_config(move f: Fields, mut issues: Vec<Issue>) -> EmitterConfig {
+    let c = EmitterConfig {}
+    let spaces: [EmitterSpace; 2] = [.Local, .World]
+    c.space = spaces[f.choice("space", ["local", "world"], 0u64)]
+    c.capacity = f.count("capacity", c.capacity)
+    c.burst = f.count("burst", c.burst)
+    c.lifetime = f.number("lifetime", c.lifetime)
+    c.start = f.number("start", c.start)
+    c.seed = f.count("seed", c.seed)
+    c.velocity = f.triple("velocity", c.velocity)
+    c.spread = f.triple("spread", c.spread)
+    c.volume = f.triple("volume", c.volume)
+    c.outward = f.number("outward", c.outward)
+    c.acceleration = f.triple("acceleration", c.acceleration)
+    c.drag = f.number("drag", c.drag)
+    c.wind = f.number("wind", c.wind)
+    c.rain = f.number("rain", c.rain)
+    c.radius = f.pair("radius", c.radius)
+    c.size_spread = f.number("sizeSpread", c.size_spread)
+    c.opacity = f.number("opacity", c.opacity)
+    c.spin = f.number("spin", c.spin)
+    c.aspect = f.number("aspect", c.aspect)
+    c.scene_light = f.flag("sceneLight", c.scene_light)
+    c.gpu_sim = f.flag("gpuSim", c.gpu_sim)
+    if f.object("collision") is .Some(s) {
+        c.collision = .Some(FloorCollision {
+            floor: s.maybe_number("floor")
+            restitution: s.number("restitution", 0.0f32)
+            extinguish_in_water: s.flag("extinguishInWater", false)
+        })
+        s.end([], mut f.found)
+    }
+    if f.object("sheet") is .Some(s) {
+        c.sheet = .Some(read_sheet(mut s))
+        s.end([], mut f.found)
+    }
+    if f.object("turbulence") is .Some(s) {
+        let t = Turbulence {}
+        t.strength = s.number("strength", t.strength)
+        t.frequency = s.number("frequency", t.frequency)
+        t.scroll_speed = s.number("scrollSpeed", t.scroll_speed)
+        c.turbulence = .Some(t)
+        s.end([], mut f.found)
+    }
+    if f.object("collideScene") is .Some(s) {
+        let t = SceneCollision {}
+        t.enabled = s.flag("enabled", t.enabled)
+        t.friction = s.number("friction", t.friction)
+        t.restitution = s.number("restitution", t.restitution)
+        t.depth_buffer = s.flag("depthBuffer", t.depth_buffer)
+        t.radius_scale = s.number("radiusScale", t.radius_scale)
+        c.collide_scene = .Some(t)
+        s.end([], mut f.found)
+    }
+    if f.object("attractor") is .Some(s) {
+        let a = Attractor {}
+        a.center = s.triple("center", a.center)
+        a.strength = s.number("strength", a.strength)
+        a.radial = s.number("radial", a.radial)
+        a.swirl = s.number("swirl", a.swirl)
+        a.axis = s.triple("axis", a.axis)
+        a.radius = s.number("radius", a.radius)
+        a.local = s.flag("local", a.local)
+        c.attractor = .Some(a)
+        s.end([], mut f.found)
+    }
+    if f.object("ribbon") is .Some(s) {
+        let r = Ribbon {}
+        r.enabled = s.flag("enabled", r.enabled)
+        r.width = s.number("width", r.width)
+        r.segments = s.count("segments", r.segments)
+        r.stretch = s.number("stretch", r.stretch)
+        c.ribbon = .Some(r)
+        s.end([], mut f.found)
+    }
+    if f.object("subEmitter") is .Some(s) {
+        let b = SubEmitter {}
+        b.burst_count = s.count("burstCount", b.burst_count)
+        b.spread = s.number("spread", b.spread)
+        b.speed = s.number("speed", b.speed)
+        b.color = s.text("color", b.color)
+        b.lifetime = s.number("lifetime", b.lifetime)
+        b.radius = s.number("radius", b.radius)
+        b.on_collision = s.flag("onCollision", b.on_collision)
+        b.on_water = s.flag("onWater", b.on_water)
+        c.sub_emitter = .Some(move b)
+        s.end([], mut f.found)
+    }
+    f.end([], mut issues)
+    c
+}
+
+priv fn read_sheet(mut s: Fields) -> FilmSheet {
+    let t = FilmSheet {}
+    t.surface = s.text("surface", t.surface)
+    t.columns = s.count("columns", t.columns)
+    t.rows = s.count("rows", t.rows)
+    t.frames = s.count("frames", t.frames)
+    t.seconds = s.number("seconds", t.seconds)
+    t.ease = s.number("ease", t.ease)
+    t.looped = s.flag("loop", t.looped)
+    t.random_start = s.flag("randomStart", t.random_start)
+    t.blend = s.flag("blend", t.blend)
+    t.mirror = s.flag("mirror", t.mirror)
+    t.turn = s.number("turn", t.turn)
+    t.foot = s.number("foot", t.foot)
+    t.soft = s.number("soft", t.soft)
+    t.fade = s.pair("fade", t.fade)
+    t.zoom = s.pair("zoom", t.zoom)
+    t.motion = s.number("motion", t.motion)
+    t.gas = s.flag("gas", t.gas)
+    t.sun_right = s.flag("sunRight", t.sun_right)
+    t.one_sided = s.flag("oneSided", t.one_sided)
+    t.fire = s.number("fire", t.fire)
+    t.fire_map = s.flag("fireMap", t.fire_map)
+    t.fire_color = s.text("fireColor", t.fire_color)
+    t
+}

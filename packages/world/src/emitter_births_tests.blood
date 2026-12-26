@@ -1,0 +1,518 @@
+/// The births of emitters, tick by tick, against `crates/world/src/particles.rs` and
+/// `crates/world/src/arcade.rs` at `01d63e8e`.
+namespace world
+
+/// A running sum over numbers, to compare many of them with one constant.
+@derive(Copy, Eq, Show)
+priv struct Digest { sum: u64 = 0xcbf29ce484222325u64 }
+
+@overflow(wrap)
+priv fn Digest.n(mut d: Digest, w: u32) { d.sum = (d.sum ^ w.to_u64()) * 0x100000001b3u64 }
+priv fn Digest.r(mut d: Digest, v: f32) { d.n(v.to_bits()) }
+priv fn Digest.d(mut d: Digest, v: f64) {
+    let b = v.to_bits()
+    d.n((b & 0xffff_ffffu64).to_u32())
+    d.n((b >> 32u64).to_u32())
+}
+priv fn Digest.all(mut d: Digest, v: [f32]) { for i in 0u64..v.len() { d.r(v[i]) } }
+priv fn Digest.window(mut d: Digest, w: BirthWindow) {
+    d.n(w.period)
+    d.n(w.slots)
+    d.n(w.first)
+    d.n(w.active)
+    d.n(w.requested)
+    d.n(w.births)
+    d.n(w.admitted)
+    d.n(w.dropped)
+}
+
+priv const COLORS: [str; 3] = ["#ff8844", "#44ccff", "#ffffff"]
+priv const LEVEL: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+/// Any settings that matter to births.
+priv fn any_config(mut d: pe_math.Dice, space: EmitterSpace) -> EmitterConfig {
+    let sizes: [u32; 4] = [7u32, 64u32, 256u32, 900u32]
+    let capacity = sizes[(d.next_u32() % 4u32).to_u64()]
+    let burst = if d.unit() < 0.5f32 { d.next_u32() % (capacity + 1u32) } else { 0u32 }
+    let lifetime = d.f(0.05f32, 3.0f32)
+    let start = if d.unit() < 0.3f32 { d.f(0.0f32, 0.5f32) } else { 0.0f32 }
+    let opacity = d.f(0.1f32, 1.0f32)
+    EmitterConfig { space, capacity, burst, lifetime, start, opacity }
+}
+
+priv fn placed(id: str, t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> Entity {
+    let e = Entity.new(id, id)
+    e.transform.translation = t
+    e.transform.rotation = r
+    e.transform.scale = s
+    e
+}
+
+test "births, places and poses are those of Rust to the last bit" {
+    let d = pe_math.Dice.new(77u32)
+    let sc = SceneData.new("main")
+    let one: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    sc.entities.push(placed("base", [3.0f32, 0.5f32, -2.0f32], [0.5f32, 0.5f32, 0.5f32, 0.5f32], [1.5f32, 0.5f32, 2.0f32]))
+    let arm = placed("arm", [0.25f32, 1.0f32, 0.5f32], [0.36f32, 0.48f32, 0.0f32, 0.8f32], [0.75f32, 1.25f32, 1.0f32])
+    arm.parent = .Some("base")
+    sc.entities.push(move arm)
+    let emitters: Vec<SceneEmitter> = []
+    for i in 0u32..24u32 {
+        let config = any_config(mut d, if i % 2u32 == 0u32 { .World } else { .Local })
+        let rate = if d.unit() < 0.2f32 { 0.0f32 } else { d.f(0.5f32, 300.0f32) }
+        let color = COLORS[(d.next_u32() % 3u32).to_u64()].clone()
+        let e = placed("e$i", [i.to_f32() * 0.5f32, 0.1f32, 0.2f32], [0.0f32, 0.6f32, 0.0f32, -0.8f32], [1.0f32, 2.0f32, 1.0f32])
+        if i % 4u32 < 2u32 { e.parent = .Some("arm") }
+        emitters.push(SceneEmitter { entity: sc.entities.len(), emitter: Emitter { kind: "smoke", rate, color: move color, simulation: .Some(move config) } })
+        sc.entities.push(move e)
+    }
+    let still = { space: EmitterSpace => Emitter { kind: "smoke", rate: 40.0f32, color: "#808080", simulation: .Some(EmitterConfig { space }) } }
+    emitters.push(SceneEmitter { entity: sc.entities.len(), emitter: still(.World) })
+    sc.entities.push(placed("chimney", [7.0f32, 2.0f32, 9.0f32], [0.6f32, 0.0f32, 0.8f32, 0.0f32], one))
+    emitters.push(SceneEmitter { entity: sc.entities.len(), emitter: still(.Local) })
+    sc.entities.push(placed("lone", [7.0f32, 2.0f32, 9.0f32], [0.6f32, 0.0f32, 0.8f32, 0.0f32], one))
+    let game = Game.default("t", "T")
+    game.terrain = .Some(Terrain.default())
+    let p = Project.new(move game, move sc)
+    // The base moves, and so does every emitter that stands on its own.
+    let book = EmitterBook.new(emitter_places(p, emitters, { id: str => id == "base" || (id[0u64..1u64] == "e" && p.find_entity(id) is .Some(at) && p.scene.entities[at].parent is .None) }))
+    let n = book.places.len()
+
+    let s = Digest {}
+    for i in 0u64..n {
+        let e = book.places[i]
+        s.all(e.position)
+        s.all(e.rotation)
+        s.all(e.local.to_cols_array())
+        s.r(e.rate)
+        s.all(e.color)
+        s.n(if e.direct { 1u32 } else { 0u32 })
+        s.n(if e.actor is .Some(_) { 1u32 } else { 0u32 })
+    }
+    std.test.assert_eq("places", (n, s.sum), (25u64, 0x6b847265715fb5c8u64))
+
+    let s2 = Digest {}
+    for i in 0u64..n {
+        for _ in 0u32..50u32 {
+            let rate = d.f(0.0f32, 400.0f32)
+            let w = book.places[i].config.window(rate, d.f(0.0f32, 6.0f32).to_f64())
+            s2.window(w)
+            s2.r(w.phase)
+        }
+    }
+    std.test.assert_eq("windows", s2.sum, 0x8deffc39108128a1u64)
+
+    let sums: Vec<Digest> = [Digest {} for _ in 0u64..n]
+    let poses: Vec<(EmitterPose, bool, bool)> = [(EmitterPose {}, true, true) for _ in 0u64..n]
+    let between = Digest {}
+    let runs: Vec<BirthRun> = []
+    let mounts: Vec<EmitterMount> = []
+    let before: Vec<EmitterPose> = [EmitterPose {} for _ in 0u64..n]
+    for tick in 0u32..331u32 {
+        if tick > 150u32 && tick < 200u32 { continue }
+        mounts.clear()
+        for i in 0u64..n {
+            let prev = poses[i].0
+            let now = prev
+            if d.unit() < 0.6f32 {
+                now.translation[0u64] += d.f(-0.2f32, 0.5f32)
+                now.translation[1u64] += d.f(-0.1f32, 0.1f32)
+                now.translation[2u64] += d.f(-0.3f32, 0.3f32)
+            }
+            if d.unit() < 0.1f32 {
+                let (a, b, c, e) = (d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32), d.f(-1.0f32, 1.0f32))
+                let q = pe_math.Quat.from_xyzw(a, b, c, e).normalize()
+                now.rotation = [q.x, q.y, q.z, q.w]
+            }
+            if d.unit() < 0.03f32 {
+                now.translation = [d.f(-50.0f32, 50.0f32), 0.0f32, 0.0f32]
+                prev = now
+            }
+            if d.unit() < 0.08f32 {
+                let rate = if d.unit() < 0.3f32 { 0.0f32 } else { d.f(0.0f32, 400.0f32) }
+                let color = emitter_color(COLORS[(d.next_u32() % 3u32).to_u64()])
+                let size = if d.unit() < 0.5f32 { 1.0f32 } else { d.f(0.1f32, 4.0f32) }
+                let speed = if d.unit() < 0.5f32 { 1.0f32 } else { d.f(0.0f32, 4.0f32) }
+                now.setting = .Some(EmitterSetting { rate, color, scale: BirthScale { size, speed } })
+            }
+            if d.unit() < 0.03f32 { now.visible = !now.visible }
+            if d.unit() < 0.02f32 { poses[i].1 = !poses[i].1 }
+            if d.unit() < 0.02f32 { poses[i].2 = !poses[i].2 }
+            if d.unit() < 0.05f32 {
+                now.tint = [d.f(0.0f32, 2.0f32), d.f(0.0f32, 2.0f32), d.f(0.0f32, 2.0f32)]
+                now.emission = d.f(0.0f32, 3.0f32)
+                now.opacity = d.unit()
+            }
+            poses[i].0 = now
+            before[i] = prev
+            let has = book.places[i].actor is .Some(_)
+            if !has { poses[i] = (now, true, true) }
+            mounts.push(EmitterMount {
+                pose: if has { Option.Some(now) } else { Option.None }, before: if has { Option.Some(prev) } else { Option.None }
+                member: poses[i].1, enabled: poses[i].2
+            })
+        }
+        book.record(tick, mounts)
+        let alpha = d.unit()
+        let now = trail_seconds(tick, alpha)
+        for i in 0u64..n {
+            let c: view EmitterConfig = book.places[i].config
+            sums[i].n(book.life(i))
+            let shown = poses[i].0.between(before[i], alpha)
+            between.all(shown.translation)
+            between.all(shown.rotation)
+            between.all(shown.scale)
+            between.all(shown.tint)
+            between.r(shown.emission)
+            between.r(shown.opacity)
+            if book.trail(i) is .Some(trail) {
+                let game = book.game_trail(i)
+                sums[i].n(trail.samples.len().to_u32())
+                sums[i].n(trail.total_births)
+                sums[i].r(trail.carry)
+                sums[i].n(game.samples.len().to_u32())
+                sums[i].n(game.total_births)
+                sums[i].r(game.carry)
+                let w = trail.window(now, c)
+                if tick % 7u32 == 0u32 {
+                    for k in 0u32..16u32 {
+                        let birth = w.births - std.num.min(w.requested, w.births) + k * w.requested / 16u32
+                        if trail.evaluate_birth(birth, now, c) is .Some(b) {
+                            sums[i].r(b.age)
+                            sums[i].all(b.position)
+                            sums[i].all(b.rotation)
+                            sums[i].all(b.color)
+                            sums[i].r(b.opacity)
+                            sums[i].r(b.scale.size)
+                            sums[i].r(b.scale.speed)
+                        }
+                    }
+                }
+                sums[i].window(w)
+            } else if book.rates(i) is .Some(log) {
+                let at = now * 60.0
+                let w = log.window(at, c)
+                log.runs(w.births - w.requested, w.births, mut runs)
+                for k in 0u64..runs.len() {
+                    sums[i].n(runs[k].first)
+                    sums[i].n(runs[k].count)
+                    sums[i].d(runs[k].at)
+                    sums[i].d(runs[k].every)
+                    sums[i].r(runs[k].scale.size)
+                    sums[i].r(runs[k].scale.speed)
+                }
+                sums[i].window(w)
+            } else {
+                sums[i].n(9u32)
+            }
+        }
+    }
+    std.test.assert_eq("between", between.sum, 0x02c7f64e7e2928cbu64)
+    let expected: [(str, u64); 25] = [
+        ("e0", 0x440f65471883d2abu64),
+        ("e1", 0x3f80e4552ae21cc9u64),
+        ("e2", 0x2dc93422379ffb75u64),
+        ("e3", 0xd6848994998bf228u64),
+        ("e4", 0xe8f231afcde153f3u64),
+        ("e5", 0x0361b28bc9f01967u64),
+        ("e6", 0x5e26f8d982ebd115u64),
+        ("e7", 0x8d99a17426365aa8u64),
+        ("e8", 0xceca9afee21dec93u64),
+        ("e9", 0xb2c015aa67ff9a00u64),
+        ("e10", 0x676f3e6f230c19c4u64),
+        ("e11", 0xf029889fe9631fe8u64),
+        ("e12", 0x6070f3e5a11b798du64),
+        ("e13", 0x73c373fa922af53du64),
+        ("e14", 0x1f573421a59243cbu64),
+        ("e15", 0xac4028c5907a6012u64),
+        ("e16", 0x7afeb499550cfe89u64),
+        ("e17", 0x4b2bcf880fb81892u64),
+        ("e18", 0x8bcc16dcfd97af6au64),
+        ("e19", 0x1f2f1f2447a2b5a9u64),
+        ("e20", 0xb47397f3786af28du64),
+        ("e21", 0xd626153951307e8cu64),
+        ("e22", 0x29cc4f3e175f34c7u64),
+        ("e23", 0x149a17a4bec0a0c1u64),
+        ("chimney", 0x7ac777ab5ac6307cu64),
+    ]
+    let all = Digest {}
+    let births = 0u32
+    for i in 0u64..n {
+        std.test.assert_eq("births of ${book.places[i].id}", sums[i].sum, expected[i].1)
+        all.n((sums[i].sum & 0xffff_ffffu64).to_u32())
+        all.n((sums[i].sum >> 32u64).to_u32())
+        births += book.game_trail(i).total_births
+    }
+    std.test.assert_eq("all", (all.sum, births), (0x44b7b49715bd45deu64, 1494u32))
+}
+
+/// One tick of an emitter that moved from `x - step` to `x`.
+priv fn moved(x: f32, from: f32, rate: f32) -> EmitterTick {
+    EmitterTick {
+        position: [x, 0.0f32, 0.0f32], rotation: LEVEL, before: [from, 0.0f32, 0.0f32], before_rotation: LEVEL, rate
+        scale: BirthScale {}, color: [1.0f32, 1.0f32, 1.0f32], opacity: 1.0f32, visible: true
+    }
+}
+
+/// The births that are alive and have a slot, with where they took place.
+priv fn alive(t: EmitterTrail, now: f64, c: EmitterConfig) -> Vec<(u32, BirthSample)> {
+    let w = t.window(now, c)
+    let out: Vec<(u32, BirthSample)> = []
+    for n in w.first..w.admitted {
+        let birth = n / w.slots * w.period + n % w.slots * w.period / w.slots
+        if t.evaluate_birth(birth, now, c) is .Some(b) { out.push((birth, b)) }
+    }
+    out
+}
+
+test "admission is bounded and can be turned around" {
+    let rates: [f32; 10] = [0.0f32, 0.3f32, 1.0f32, 6.78f32, 43.0f32, 100.0f32, 499.99f32, 500.0f32, 7919.0f32, EMITTER_MAX_RATE]
+    let capacities: [u32; 7] = [1u32, 7u32, 43u32, 64u32, 213u32, 8192u32, EMITTER_MAX_CAPACITY]
+    let lives: [f32; 5] = [0.01f32, 0.3f32, 1.0f32, 3.0f32, 30.0f32]
+    let times: [f64; 9] = [0.0, 0.625, 0.7, 1.0, 3.625, 5.0, 100.0, 1800.0, 86400.0]
+    for r in 0u64..10u64 {
+        for k in 0u64..7u64 {
+            for l in 0u64..5u64 {
+                let c = EmitterConfig { lifetime: lives[l], capacity: capacities[k], start: 0.625f32 }
+                for t in 0u64..9u64 {
+                    let w = c.window(rates[r], times[t])
+                    assert w.active <= c.capacity && w.active <= w.requested
+                    assert w.dropped + w.admitted == w.births
+                    // The number of a birth from the number of its slot, as the card finds it in 32 bits.
+                    let birth = { n: u32 =>
+                        let (k, whole, rest) = (n % w.slots, w.period / w.slots, w.period % w.slots)
+                        (n / w.slots * w.period).wrapping_add(k * whole + k * rest / w.slots)
+                    }
+                    if w.active > 0u32 {
+                        assert birth(w.first) >= w.births - w.requested
+                        assert birth(w.admitted - 1u32) < w.births
+                    }
+                    if w.first > 0u32 { assert birth(w.first - 1u32) < w.births - w.requested }
+                    assert birth(w.admitted) >= w.births
+                }
+            }
+        }
+    }
+    let c = EmitterConfig { lifetime: 2.0f32, capacity: 64u32 }
+    let w = c.window(100.0f32, 4.0)
+    assert w.active == 64u32 && w.requested == 200u32 && w.births == 401u32 && w.admitted == 129u32 && w.dropped == 272u32
+}
+
+test "particles stay on their way when the emitter turns, stops and leaves" {
+    let c = EmitterConfig { space: .World, capacity: 256u32, lifetime: 2.0f32 }
+    let at = { t: u32 =>
+        let k = t.to_f32()
+        if t <= 30u32 { [k, 0.0f32, 0.0f32] } else if t <= 60u32 { [30.0f32, 0.0f32, 30.0f32 - k] } else { [30.0f32 + (k - 60.0f32) * 5.0f32, 0.0f32, -30.0f32] }
+    }
+    let trail = EmitterTrail {}
+    let early: Vec<(u32, BirthSample)> = []
+    let left = 1u64
+    for t in 0u32..186u32 {
+        let from = at(if t > 0u32 { t - 1u32 } else { 0u32 })
+        trail.record(t, EmitterTick { position: at(t), before: from, ..moved(0.0f32, 0.0f32, if t <= 60u32 { 60.0f32 } else { 0.0f32 }) }, c)
+        let live = alive(trail, trail_seconds(t, 1.0f32), c)
+        if t == 60u32 {
+            assert live.len() == 60u64
+            for i in 0u64..live.len() {
+                let p = live[i].1.position
+                if live[i].0 < 30u32 {
+                    assert p[0u64] > 0.0f32 && p[0u64] < 30.0f32 && std.f32.abs(p[2u64]) < 0.00001f32
+                } else {
+                    assert std.f32.abs(p[0u64] - 30.0f32) < 0.00001f32 && p[2u64] < 0.0f32 && p[2u64] > -30.0f32
+                }
+            }
+            early = live.clone()
+        } else if t == 90u32 {
+            assert live.len() == 60u64
+            for i in 0u64..live.len() {
+                assert live[i].0 == early[i].0 && live[i].1.position == early[i].1.position
+                assert std.f32.abs(live[i].1.age - early[i].1.age - 0.5f32) < 0.0001f32
+            }
+        } else if t == 150u32 {
+            assert live.len() == 30u64
+            for i in 0u64..live.len() { assert live[i].0 >= 30u32 && std.f32.abs(live[i].1.position[0u64] - 30.0f32) < 0.00001f32 }
+        }
+        left = live.len()
+    }
+    assert left == 0u64
+}
+
+test "a trail is bounded, breaks at a jump and fades out without new births" {
+    let long = EmitterConfig { space: .World, capacity: 64u32, lifetime: 30.0f32 }
+    let trail = EmitterTrail {}
+    trail.record(0u32, moved(0.0f32, 0.0f32, 100.0f32), long)
+    for t in 1u32..3001u32 {
+        let rate = if t % 3u32 == 0u32 { 0.0f32 } else if t % 3u32 == 1u32 { 500.0f32 } else { 120.0f32 }
+        trail.record(t, moved(t.to_f32() * 0.1f32, (t - 1u32).to_f32() * 0.1f32, rate), long)
+        assert trail.samples.len() <= MAX_TRAIL_SAMPLES
+        assert trail.window(trail_seconds(t, 1.0f32), long).active <= long.capacity
+    }
+
+    let c = EmitterConfig { space: .World, capacity: 256u32, lifetime: 2.0f32 }
+    let snap = EmitterTrail {}
+    snap.record(0u32, moved(0.0f32, 0.0f32, 60.0f32), c)
+    for t in 1u32..6u32 { snap.record(t, moved(t.to_f32(), (t - 1u32).to_f32(), 60.0f32), c) }
+    snap.record(6u32, moved(500.0f32, 500.0f32, 60.0f32), c)
+    let live = alive(snap, trail_seconds(6u32, 1.0f32), c)
+    assert live.len() == 6u64
+    for i in 0u64..6u64 { assert live[i].1.position[0u64] <= 5.0f32 || live[i].1.position[0u64] >= 499.9f32 }
+
+    let few = EmitterConfig { space: .World, capacity: 64u32, lifetime: 2.0f32 }
+    let full = EmitterTrail {}
+    full.record(0u32, moved(0.0f32, 0.0f32, 100.0f32), few)
+    for t in 1u32..121u32 { full.record(t, moved(t.to_f32(), (t - 1u32).to_f32(), 100.0f32), few) }
+    let before = alive(full, trail_seconds(120u32, 1.0f32), few)
+    assert before.len() == 64u64
+    for t in 121u32..201u32 {
+        full.record(t, moved(t.to_f32(), (t - 1u32).to_f32(), 0.0f32), few)
+        let left = alive(full, trail_seconds(t, 1.0f32), few)
+        let k = 0u64
+        for i in 0u64..left.len() {
+            while k < before.len() && before[k].0 != left[i].0 { k += 1u64 }
+            assert k < before.len()
+        }
+    }
+}
+
+test "a log of rates counts every pulse and stays bounded" {
+    // Five births every 40 ticks, from idle.
+    let c = EmitterConfig { lifetime: 0.5f32, capacity: 64u32 }
+    let log = RateLog.steady(0.0f32, 1u32, c)
+    for tick in 1u32..131u32 { log.record(tick, if tick % 40u32 == 0u32 { 300.0f32 } else { 0.0f32 }, BirthScale {}, c) }
+    assert log.count(79.0) == 5u32 && log.count(80.0) == 10u32 && log.count(119.0) == 10u32 && log.count(120.0) == 15u32
+    let runs: Vec<BirthRun> = []
+    log.runs(10u32, 15u32, mut runs)
+    assert runs.len() == 1u64 && runs[0u64].first == 10u32 && runs[0u64].count == 5u32
+    assert std.f64.abs(runs[0u64].at - 119.1) < 0.000001 && std.f64.abs(runs[0u64].every - 0.2) < 0.000001
+    let w = log.window(125.0, c)
+    assert (w.births, w.requested, w.active) == (15u32, 5u32, 5u32)
+
+    // Up to its first change it agrees with the steady window that it takes over from.
+    let cases: [(f32, f32); 3] = [(7.3f32, 0.0f32), (60.0f32, 0.4f32), (490.0f32, 0.0f32)]
+    for i in 0u64..3u64 {
+        let c = EmitterConfig { start: cases[i].1, lifetime: 1.3f32, capacity: 100u32 }
+        let log = RateLog.steady(cases[i].0, 90u32, c)
+        log.record(90u32, 0.0f32, BirthScale {}, c)
+        let ticks: [f64; 3] = [40.0, 63.25, 89.0]
+        for k in 0u64..3u64 {
+            let (a, b) = (c.window(cases[i].0, (ticks[k] + 1.0) / 60.0), log.window(ticks[k], c))
+            assert a.births == b.births && a.requested == b.requested
+        }
+        assert log.window(300.0, c).requested == 0u32
+    }
+
+    // Rates that change every tick keep every birth.
+    let c = EmitterConfig { lifetime: 30.0f32 }
+    let log = RateLog.steady(0.0f32, 1u32, c)
+    let total = 0.5
+    for tick in 1u32..3001u32 {
+        log.record(tick, (tick % 7u32).to_f32() * 60.0f32, BirthScale {}, c)
+        total += (tick % 7u32).to_f64()
+        assert log.steps.len() <= MAX_RATE_STEPS
+        assert log.count(tick.to_f64()) == total.to_u32()
+    }
+}
+
+test "a burst is born whole and once per pulse" {
+    // Pulses every other tick, for the longest lifetime.
+    let c = EmitterConfig { burst: 3u32, lifetime: 30.0f32, capacity: 8192u32 }
+    let log = RateLog.steady(0.0f32, 1u32, c)
+    let trail = EmitterTrail {}
+    let runs: Vec<BirthRun> = []
+    for tick in 0u32..3001u32 {
+        let rate = if tick % 2u32 == 1u32 { 60.0f32 } else { 0.0f32 }
+        trail.record(tick, moved(0.0f32, 0.0f32, rate), c)
+        assert trail.samples.len() <= MAX_TRAIL_SAMPLES
+        if tick > 0u32 {
+            log.record(tick, rate, BirthScale {}, c)
+            log.runs(0u32, 0x7fff_ffffu32, mut runs)
+            assert runs.len() <= MAX_RATE_STEPS
+            for i in 1u64..runs.len() { assert runs[i - 1u64].first + runs[i - 1u64].count == runs[i].first }
+        }
+    }
+    assert log.count(3000.0) == 6000u32 && trail.total_births == 6000u32
+
+    // Without a game the settings alone say the same, and too many births keep one selection.
+    let c = EmitterConfig { burst: 30u32, start: 0.5f32, lifetime: 1.0f32, capacity: 40u32 }
+    assert c.window(20.0f32, 0.49).requested == 0u32 && c.window(20.0f32, 0.5).requested == 31u32
+    assert c.window(20.0f32, 0.75).requested == 36u32 && c.window(20.0f32, 1.5).requested == 20u32
+    assert c.window(20.0f32, 1.2).period == 50u32 && c.window(20.0f32, 1.3).period == 50u32 && c.window(20.0f32, 1.4).period == 50u32
+    assert c.window(0.0f32, 1.0).births == 0u32
+
+    // One that starts with the scene keeps its burst for a lifetime.
+    let c = EmitterConfig { space: .World, capacity: 64u32, burst: 40u32, lifetime: 1.0f32 }
+    let trail = EmitterTrail {}
+    for tick in 0u32..71u32 {
+        trail.record(tick, moved(0.0f32, 0.0f32, 0.5f32), c)
+        let live = trail.window(tick.to_f64() / 60.0, c).active
+        if tick != 60u32 { assert if tick >= 1u32 && tick < 60u32 { live == 40u32 || live == 41u32 } else { live <= 1u32 } }
+    }
+}
+
+test "a book follows hiding, pulses and size as a game sets them" {
+    let spaces: [EmitterSpace; 2] = [.World, .Local]
+    for s in 0u64..2u64 {
+        let c = EmitterConfig { space: spaces[s], burst: 20u32, lifetime: 0.5f32, capacity: 64u32 }
+        let place = { rate: f32, config: EmitterConfig =>
+            let config = config.clone()
+            let list: Vec<EmitterPlace> = []
+            list.push(EmitterPlace {
+                id: "mover", actor: .Some("mover"), direct: true, local: pe_math.Mat4.identity()
+                position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate, color: [1.0f32, 1.0f32, 1.0f32], config: move config
+            })
+            list
+        }
+        let step = { rate: f32, visible: bool, scale: BirthScale => 
+            let list: Vec<EmitterMount> = []
+            list.push(EmitterMount { pose: .Some(EmitterPose { visible, setting: .Some(EmitterSetting { rate, color: [1.0f32, 1.0f32, 1.0f32], scale }) }) })
+            list
+        }
+        let births = { b: EmitterBook, at: f64 =>
+            if b.rates(0u64) is .Some(log) { log.count(at * 60.0) }
+            else if b.trail(0u64) is .Some(trail) { trail.births_at_or_before(at) }
+            else { 0u32 }
+        }
+        // The rate rises at 10, changes at 12, falls at 16 and rises again at 40. In the second case
+        // the scene starts with the rate set, which bursts at once.
+        for late in 0u64..2u64 {
+            let start = if late == 1u64 { 4u32 } else { 0u32 }
+            let book = EmitterBook.new(place(if start > 0u32 { 60.0f32 } else { 0.0f32 }, c))
+            let before = 0u32
+            for t in 0u32..45u32 {
+                let rate = if t < start { 60.0f32 } else if t < 10u32 { 0.0f32 } else if t < 12u32 { 60.0f32 } else if t < 16u32 { 120.0f32 } else if t < 40u32 { 0.0f32 } else { 60.0f32 }
+                book.record(t, step(rate, true, BirthScale {}))
+                if t == 9u32 {
+                    before = births(book, 9.0 / 60.0)
+                    assert if start == 0u32 { before == 0u32 } else { before >= 22u32 && before <= 26u32 }
+                }
+                // Every one of them at the first moment of the tick, whatever frame looks first.
+                if t == 10u32 { std.test.assert_eq("a pulse", births(book, 9.0 / 60.0) - before, 20u32) }
+                if t == 39u32 { std.test.assert_eq("its rate", births(book, 39.0 / 60.0) - before, 30u32) }
+                if t == 44u32 { std.test.assert_eq("the next pulse", births(book, 39.0 / 60.0) - before, 50u32) }
+            }
+        }
+        // Hiding is no pulse. Showing and starting in one tick is.
+        let book = EmitterBook.new(place(0.0f32, c))
+        for t in 0u32..46u32 {
+            book.record(t, step(if t < 5u32 { 0.0f32 } else { 60.0f32 }, t >= 5u32 && (t < 20u32 || t >= 30u32), BirthScale {}))
+        }
+        std.test.assert_eq("shown", births(book, 45.0 / 60.0), 61u32)
+        if spaces[s] == .World { std.test.assert_eq("counted", book.game_trail(0u64).total_births, 51u32) }
+
+        // Size and speed belong to the births after a change.
+        let c = EmitterConfig { space: spaces[s], burst: 8u32, lifetime: 1.0f32, capacity: 200u32 }
+        let book = EmitterBook.new(place(0.0f32, c))
+        let big = BirthScale { size: 4.0f32, speed: 2.0f32 }
+        for t in 0u32..41u32 { book.record(t, step(if t < 10u32 { 0.0f32 } else { 60.0f32 }, true, if t < 30u32 { BirthScale {} } else { big })) }
+        let end = births(book, 40.0 / 60.0)
+        let grown = 0u32
+        if book.rates(0u64) is .Some(log) {
+            let runs: Vec<BirthRun> = []
+            log.runs(0u32, end, mut runs)
+            for i in 0u64..runs.len() { if runs[i].scale == big { grown += runs[i].count } }
+        } else if book.trail(0u64) is .Some(trail) {
+            for n in 0u32..end { if trail.evaluate_birth(n, 40.0 / 60.0, c) is .Some(b) && b.scale == big { grown += 1u32 } }
+        }
+        std.test.assert_eq("grown", grown, 11u32)
+    }
+}

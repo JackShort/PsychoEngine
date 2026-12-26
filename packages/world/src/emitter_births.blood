@@ -1,0 +1,596 @@
+/// When the particles of an emitter are born (`crates/world/src/particles.rs`, `01d63e8e`).
+///
+/// Only counts cross from the game to the card. The place and look of a particle follow from the
+/// number of its birth and the time, so no frame has to remember one: a steady emitter needs its
+/// rate alone, one whose rate changed a `RateLog`, one that leaves its particles in the world an
+/// `EmitterTrail`.
+namespace world
+
+pub const MAX_TRAIL_SAMPLES: u64 = 4096u64
+/// Most steps that a `RateLog` keeps. Each takes at most two samples of a trail on the card.
+pub const MAX_RATE_STEPS: u64 = MAX_TRAIL_SAMPLES / 2u64
+
+priv const TICKS: f64 = 60.0
+
+/// The particles that are alive, and which of them get a slot.
+@derive(Copy, Eq, Show)
+pub struct BirthWindow {
+    /// So many births share `slots`
+    pub period: u32
+    pub slots: u32
+    /// The first of the admitted births that is alive, and how many follow
+    pub first: u32
+    pub active: u32
+    /// How many would be alive without a limit
+    pub requested: u32
+    pub births: u32
+    pub admitted: u32
+    pub dropped: u32
+    /// Share of the way from the last birth to the next one
+    pub phase: f32
+}
+
+/// How many of the first `n` births get one of the `slots` that `period` births share.
+@inline
+priv fn admitted_of(n: u32, slots: u32, period: u32) -> u32 {
+    let rest = (n % period).to_u64() * slots.to_u64()
+    let p = period.to_u64()
+    n / period * slots + ((rest + p - 1u64) / p).to_u32()
+}
+
+@inline
+priv fn less(a: u32, b: u32) -> u32 { if a > b { a - b } else { 0u32 } }
+
+@inline
+priv fn plus(a: u32, b: u32) -> u32 { if a > 0xffff_ffffu32 - b { 0xffff_ffffu32 } else { a + b } }
+
+/// Live births `first..end`, thinned evenly over `period` once they exceed `capacity`. `period` is
+/// the one held since demand last did.
+priv fn BirthWindow.thinned(first: u32, end: u32, held: u32, capacity: u32) -> BirthWindow {
+    let requested = less(end, first)
+    let period = if requested <= capacity && held <= capacity { 1u32 } else { std.num.max(std.num.max(held, requested), 1u32) }
+    let slots = std.num.max(std.num.min(capacity, period), 1u32)
+    let (from, admitted) = (admitted_of(first, slots, period), admitted_of(end, slots, period))
+    BirthWindow {
+        period, slots, first: from, active: less(admitted, from), requested, births: end, admitted
+        dropped: less(end, admitted), phase: 0.0f32
+    }
+}
+
+/// The admission of an emitter that has had one rate since its start. The age of a particle is
+/// strictly less than its lifetime, also at the very moment of a birth.
+pub fn EmitterConfig.window(c: EmitterConfig, rate: f32, seconds: f64) -> BirthWindow {
+    if c.burst > 0u32 {
+        let at = RateLog.ticks(seconds)
+        return RateLog.authored(rate, seconds, c).window(at, c)
+    }
+    let age = seconds - c.start.to_f64()
+    let r = rate.to_f64()
+    let life = c.lifetime.to_f64()
+    let period = std.num.max(std.f64.ceil(r * life), 1.0).to_u32()
+    let slots = std.num.min(c.capacity, period)
+    let ticks = { s: f64 => if s < 0.0 || r <= 0.0 { 0u32 } else { std.f64.floor(s * r).to_u32() + 1u32 } }
+    let births = ticks(age)
+    let expired = ticks(age - life)
+    let first = admitted_of(expired, slots, period)
+    let end = admitted_of(births, slots, period)
+    BirthWindow {
+        period, slots, first, active: end - first, requested: births - expired, births, admitted: end
+        dropped: births - end, phase: std.f64.fract(std.num.max(age, 0.0) * r).to_f32()
+    }
+}
+
+/// The time to show, in seconds, for a picture `alpha` of the way from the tick before to `tick`.
+/// It stands still at `tick / HZ` when the game is paused (`alpha` 1).
+pub fn trail_seconds(tick: u32, alpha: f32) -> f64 {
+    let a = std.num.clamp(alpha, 0.0f32, 1.0f32).to_f64()
+    if tick == 0u32 { 0.0 } else { ((tick - 1u32).to_f64() + a) / TICKS }
+}
+
+/// How much larger and faster than authored an emitter's particles are, fixed at their birth.
+@derive(Copy, Eq, Show)
+pub struct BirthScale {
+    /// Multiplies the radius and the spawn volume
+    pub size: f32 = 1.0f32
+    /// Multiplies the launch velocity and its spread
+    pub speed: f32 = 1.0f32
+}
+
+@inline
+pub fn BirthScale.is_authored(s: BirthScale) -> bool { s.size == 1.0f32 && s.speed == 1.0f32 }
+
+// ---------------------------------------------------------------------------
+// Emitters that leave their particles in the world
+// ---------------------------------------------------------------------------
+
+/// Where such an emitter was at a tick, how many births it had, and how they looked.
+@derive(Copy, Eq, Show)
+pub struct TrailSample {
+    pub tick: u32
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub births: u32
+    pub color: [f32; 3]
+    pub opacity: f32
+    /// Of the births since the sample before
+    pub scale: BirthScale
+}
+
+/// The recent past of an emitter in the world, bounded in length. The same ticks give the same
+/// trail, after a pause and in a replay too.
+@derive(Eq, Show)
+pub struct EmitterTrail {
+    pub samples: Vec<TrailSample> = Vec.new<TrailSample>()
+    pub total_births: u32 = 0u32
+    pub carry: f32 = 0.0f32
+    pub last_tick: u32 = 0u32
+    pub last_rate: f32 = 0.0f32
+    pub last_visible: bool = false
+    pub last_scale: BirthScale = BirthScale {}
+    pub admit_period: u32 = 0u32
+    pub peak_tick: u32 = 0u32
+    /// Hidden with its rate above 0. Showing it again does not start a pulse. Kept for emitters
+    /// with a `burst` only.
+    pub held: bool = false
+}
+
+pub fn EmitterTrail.clone_trail(t: EmitterTrail) -> EmitterTrail {
+    let samples = Vec.with_capacity<TrailSample>(t.samples.len())
+    samples.append_copy(t.samples)
+    EmitterTrail {
+        samples: move samples, total_births: t.total_births, carry: t.carry, last_tick: t.last_tick
+        last_rate: t.last_rate, last_visible: t.last_visible, last_scale: t.last_scale
+        admit_period: t.admit_period, peak_tick: t.peak_tick, held: t.held
+    }
+}
+
+/// What an emitter does in one tick.
+@derive(Copy, Eq, Show)
+pub struct EmitterTick {
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    /// The same a tick ago
+    pub before: [f32; 3]
+    pub before_rotation: [f32; 4]
+    pub rate: f32
+    pub scale: BirthScale
+    pub color: [f32; 3]
+    pub opacity: f32
+    pub visible: bool
+}
+
+/// A particle at its birth.
+@derive(Copy, Eq, Show)
+pub struct BirthSample {
+    pub age: f32
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub color: [f32; 3]
+    pub opacity: f32
+    pub scale: BirthScale
+}
+
+priv fn level(r: [f32; 4]) -> [f32; 4] {
+    let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
+    if !q.is_finite() || !(q.length_squared() > 0.00000001f32) { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let n = q.normalize()
+    [n.x, n.y, n.z, n.w]
+}
+
+/// Whether `b` lies close to the way from `a` to `c`.
+priv fn on_the_way(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let va = pe_math.Vec3.from_array(a)
+    let vb = pe_math.Vec3.from_array(b)
+    let ac = pe_math.Vec3.from_array(c).sub(va)
+    let long = ac.length_squared()
+    if long <= 0.00000001f32 { return vb.sub(va).length_squared() <= 0.000001f32 }
+    let t = std.num.clamp(vb.sub(va).dot(ac) / long, 0.0f32, 1.0f32)
+    vb.sub(va.add(ac.scale(t))).length_squared() <= 0.0001f32
+}
+
+/// `a * (1 - t) + b * t`, which gives other last bits than `Vec3.lerp`.
+@inline
+priv fn blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let s = 1.0f32 - t
+    [a[0u64] * s + b[0u64] * t, a[1u64] * s + b[1u64] * t, a[2u64] * s + b[2u64] * t]
+}
+
+@inline
+priv fn when(s: TrailSample) -> f64 { s.tick.to_f64() / TICKS }
+
+pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, config: EmitterConfig) {
+    let rate = if now.visible && std.f32.is_finite(now.rate) { std.num.clamp(now.rate, 0.0f32, EMITTER_MAX_RATE) } else { 0.0f32 }
+    let opacity = if std.f32.is_finite(now.opacity) { std.num.clamp(now.opacity, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let here = TrailSample { tick, position: now.position, rotation: level(now.rotation), births: 0u32, color: now.color, opacity, scale: now.scale }
+    let before = TrailSample { position: now.before, rotation: level(now.before_rotation), ..here }
+
+    // A new trail starts at tick 0, and wherever the ticks do not follow each other.
+    if t.samples.is_empty() || tick <= t.last_tick || tick > plus(t.last_tick, 1u32) {
+        t.samples.clear()
+        t.carry = 0.0f32
+        t.admit_period = 0u32
+        t.peak_tick = 0u32
+        if tick == 0u32 {
+            t.total_births = 0u32
+            t.last_tick = 0u32
+            t.last_rate = rate
+            t.last_visible = now.visible
+            t.samples.push(here)
+            return
+        }
+        t.last_tick = tick - 1u32
+        // An emitter that enters with its rate set starts a pulse.
+        t.last_rate = if config.burst > 0u32 { 0.0f32 } else { rate }
+        t.held = false
+        t.last_visible = now.visible
+        t.samples.push(TrailSample { tick: tick - 1u32, births: t.total_births, ..before })
+    }
+
+    let t_prev = t.last_tick.to_f64() / TICKS
+    let t_cur = tick.to_f64() / TICKS
+    let prev_births = t.total_births
+
+    // A jump breaks the trail, so that no birth lies between its two ends.
+    let last = t.samples[t.samples.len() - 1u64]
+    let jump = pe_math.Vec3.from_array(now.before).sub(pe_math.Vec3.from_array(last.position))
+    if jump.length_squared() > 0.000001f32 { t.samples.push(TrailSample { tick: t.last_tick, births: prev_births, ..before }) }
+
+    let start = config.start.to_f64()
+    let pulse = config.burst > 0u32 && rate > 0.0f32 && t_cur > start && !((t.last_rate > 0.0f32 || t.held) && t_prev > start)
+    if pulse {
+        // Two samples at one moment, so the whole burst is born then and there.
+        t.samples.push(TrailSample { tick: t.last_tick, births: prev_births, ..before })
+        t.total_births = plus(prev_births, config.burst)
+        t.samples.push(TrailSample { tick: t.last_tick, births: t.total_births, ..before })
+    }
+    if rate > 0.0f32 {
+        let added = if t_prev >= start { rate.to_f64() * less(tick, t.last_tick).to_f64() / TICKS }
+            else if t_cur > start { rate.to_f64() * (t_cur - start) }
+            else { 0.0 }
+        if added > 0.0 {
+            let sum = t.carry.to_f64() + added
+            let whole = std.f64.floor(sum).to_u32()
+            let rest = (sum - whole.to_f64()).to_f32()
+            if rest >= 1.0f32 {
+                whole = plus(whole, 1u32)
+                rest = 0.0f32
+            }
+            t.carry = rest
+            t.total_births = plus(t.total_births, whole)
+        }
+    } else {
+        t.carry = 0.0f32
+    }
+
+    let sample = TrailSample { births: t.total_births, ..here }
+    let life = std.f64.ceil(config.lifetime.to_f64() * TICKS).to_u32()
+    let most = (MAX_TRAIL_SAMPLES - 4u64).to_u32()
+    let stride = std.num.max((life + 4u32 + most - 1u32) / most, 1u32)
+    let changed = pulse || std.f32.abs(rate - t.last_rate) > 0.001f32 || now.visible != t.last_visible || now.scale != t.last_scale
+    let n = t.samples.len()
+    let still = n >= 2u64 && t.samples[n - 2u64].births == t.total_births && t.samples[n - 1u64].births == t.total_births
+    let joins = !still && stride > 1u32 && !changed && n >= 2u64
+        && t.samples[n - 1u64].births > t.samples[n - 2u64].births
+        && t.total_births > t.samples[n - 1u64].births
+        && less(tick, t.samples[n - 2u64].tick) <= stride
+        && on_the_way(t.samples[n - 2u64].position, t.samples[n - 1u64].position, now.position)
+    if still || joins { t.samples[n - 1u64] = sample } else { t.samples.push(sample) }
+
+    // A sample is of no use once the one after it is older than any live particle. Until then all of
+    // them count, a burst on the first tick included.
+    let keep = plus(life, 2u32)
+    if tick >= keep {
+        let gone = 0u64
+        while gone + 1u64 < t.samples.len() && t.samples[gone + 1u64].tick <= tick - keep { gone += 1u64 }
+        if gone > 0u64 { t.samples.drop_front(gone) }
+    }
+    while t.samples.len() > MAX_TRAIL_SAMPLES { t.thin(config.burst > 0u32) }
+
+    // The same births stay while an emitter that was over its capacity fades out.
+    let (first, end) = t.live_birth_range(t_cur, config)
+    let requested = less(end, first)
+    if requested == 0u32 {
+        t.admit_period = 0u32
+        t.peak_tick = 0u32
+    } else if requested > config.capacity {
+        // The most that this pulse can reach, so the selection does not shift while it grows.
+        let reach = std.f64.ceil(rate.to_f64() * config.lifetime.to_f64()).to_u32()
+        if config.burst > 0u32 {
+            let live = less(tick, life)
+            for i in 1u64..t.samples.len() {
+                let (a, b) = (t.samples[i - 1u64], t.samples[i])
+                if a.tick == b.tick && a.tick >= live { reach += b.births - a.births }
+            }
+        }
+        t.admit_period = std.num.max(t.admit_period, std.num.max(requested, reach))
+        t.peak_tick = tick
+    } else if t.admit_period > 0u32 && less(tick, t.peak_tick) > life {
+        t.admit_period = 0u32
+        t.peak_tick = 0u32
+    }
+
+    t.last_tick = tick
+    t.last_rate = rate
+    t.last_visible = now.visible
+    t.last_scale = now.scale
+    t.held = config.burst > 0u32 && !now.visible && now.rate > 0.0f32
+}
+
+/// Takes out the sample whose neighbours lie closest in time. Losing either end of a burst would
+/// spread its births over the ticks around it.
+priv fn EmitterTrail.thin(mut t: EmitterTrail, bursts: bool) {
+    let best = 1u64
+    let shortest = 0xffff_ffffu32
+    if t.samples.len() > 2u64 {
+        for i in 1u64..t.samples.len() - 2u64 {
+            let (a, b, c) = (t.samples[i - 1u64], t.samples[i], t.samples[i + 1u64])
+            if bursts && (a.tick == b.tick && a.births < b.births || b.tick == c.tick && b.births < c.births) { continue }
+            let span = less(c.tick, a.tick)
+            if span < shortest {
+                shortest = span
+                best = i
+            }
+        }
+    }
+    let _ = t.samples.try_remove(best)
+}
+
+/// Births up to `at`, that moment included.
+pub fn EmitterTrail.births_at_or_before(t: EmitterTrail, at: f64) -> u32 {
+    let n = t.samples.len()
+    if n == 0u64 { return 0u32 }
+    if at < when(t.samples[0u64]) { return t.samples[0u64].births }
+    if at >= when(t.samples[n - 1u64]) { return t.samples[n - 1u64].births }
+    let (lo, hi) = (0u64, n - 1u64)
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) >> 1u64
+        if when(t.samples[mid]) <= at { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (t.samples[lo], t.samples[hi])
+    let more = less(b.births, a.births)
+    if more == 0u32 { return a.births }
+    let long = when(b) - when(a)
+    if long <= 0.0 { return b.births }
+    let u = std.num.clamp((at - when(a)) / long, 0.0, 1.0)
+    a.births + std.num.clamp(std.f64.floor(u * more.to_f64() + 0.5), 0.0, more.to_f64()).to_u32()
+}
+
+/// The births `first..end` that are alive at `now`.
+pub fn EmitterTrail.live_birth_range(t: EmitterTrail, now: f64, config: EmitterConfig) -> (u32, u32) {
+    if t.samples.len() < 2u64 { return (0u32, 0u32) }
+    let end = t.births_at_or_before(now)
+    let expired = t.births_at_or_before(now - config.lifetime.to_f64())
+    (std.num.min(std.num.max(expired, t.samples[0u64].births), end), end)
+}
+
+/// The admission at `now`, as `emission.wgsl` reads it.
+pub fn EmitterTrail.window(t: EmitterTrail, now: f64, config: EmitterConfig) -> BirthWindow {
+    let (first, end) = t.live_birth_range(now, config)
+    BirthWindow.thinned(first, end, t.admit_period, config.capacity)
+}
+
+/// Where and how a birth took place and how old it is at `now`, found as `emission.wgsl` finds it.
+pub fn EmitterTrail.evaluate_birth(t: EmitterTrail, birth: u32, now: f64, config: EmitterConfig) -> Option<BirthSample> {
+    if t.samples.len() < 2u64 { return .None }
+    let (lo, hi) = (0u64, t.samples.len() - 1u64)
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) >> 1u64
+        if t.samples[mid].births <= birth { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (t.samples[lo], t.samples[hi])
+    if birth < a.births || birth >= b.births { return .None }
+    let part = (((birth - a.births).to_f64() + 0.5) / (b.births - a.births).to_f64()).to_f32()
+    let born = when(a) + (when(b) - when(a)) * part.to_f64()
+    let age = (now - born).to_f32()
+    if age < 0.0f32 || age >= config.lifetime { return .None }
+    let r = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64])
+    let s = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64])
+    let q = turn_between(r, if r.dot(s) < 0.0f32 { turned_over(s) } else { s }, part)
+    .Some(BirthSample {
+        age, position: blend3(a.position, b.position, part), rotation: level([q.x, q.y, q.z, q.w])
+        color: blend3(a.color, b.color, part), opacity: a.opacity + (b.opacity - a.opacity) * part, scale: b.scale
+    })
+}
+
+@inline
+priv fn turned_over(q: pe_math.Quat) -> pe_math.Quat { pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w) }
+
+/// The turn `t` of the way from `a` to `b`, along the straight line between them.
+priv fn turn_between(a: pe_math.Quat, b: pe_math.Quat, t: f32) -> pe_math.Quat {
+    let w = if a.dot(b) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let s = 1.0f32 - t
+    pe_math.Quat.from_xyzw(
+        a.x * s + b.x * w * t, a.y * s + b.y * w * t, a.z * s + b.z * w * t, a.w * s + b.w * w * t,
+    ).normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Emitters that carry their particles along
+// ---------------------------------------------------------------------------
+
+/// A stretch of constant emission. Times are in ticks on the clock of `trail_seconds`.
+@derive(Copy, Eq, Show)
+priv struct RateStep {
+    since: f64
+    /// Births at `since`, all together. Number `n` is born when this passes `n + 1`.
+    births: f64
+    /// Births per tick
+    rate: f64
+    /// Births at `since` itself, already part of `births`
+    burst: u32
+    scale: BirthScale
+}
+
+/// Evenly spaced births `first..first + count`, the first one at tick `at`.
+@derive(Copy, Eq, Show)
+pub struct BirthRun {
+    pub first: u32
+    pub count: u32
+    pub at: f64
+    /// Ticks between births, 0 for a burst
+    pub every: f64
+    pub scale: BirthScale
+}
+
+/// Births of an emitter whose rate has changed. A steady one needs none, because
+/// `EmitterConfig.window` follows from its rate and the time alone.
+@derive(Eq, Show)
+pub struct RateLog {
+    priv steps: Vec<RateStep> = Vec.new<RateStep>()
+    /// Births before the first step
+    priv base: u32 = 0u32
+    /// Thinning period while over capacity, and the last tick that was. See `EmitterTrail`.
+    priv period: u32 = 0u32
+    priv peak: u32 = 0u32
+}
+
+/// A pulse of exactly n births must not lose one to rounding.
+@inline
+priv fn whole_births(births: f64) -> u32 { std.f64.floor(births + 0.000000001).to_u32() }
+
+/// An emitter that ran at `rate` until `tick`, with the same birth times and numbers as
+/// `EmitterConfig.window`. The clock given to that runs one tick ahead of the trails'.
+pub fn RateLog.steady(rate: f32, tick: u32, c: EmitterConfig) -> RateLog { RateLog.running(rate, tick.to_f64() - 1.0, c) }
+
+/// An emitter in a scene that no game runs, at the time given to `EmitterConfig.window`.
+pub fn RateLog.authored(rate: f32, seconds: f64, c: EmitterConfig) -> RateLog {
+    let at = RateLog.ticks(seconds)
+    let log = RateLog.running(rate, at, c)
+    log.settle(at, c)
+    log
+}
+
+/// The log's time in ticks for the clock given to `EmitterConfig.window`.
+@inline
+pub fn RateLog.ticks(seconds: f64) -> f64 { seconds * TICKS - 1.0 }
+
+priv fn RateLog.running(rate: f32, at: f64, c: EmitterConfig) -> RateLog {
+    let start = c.start.to_f64() * TICKS - 1.0
+    let log = RateLog {}
+    if rate > 0.0f32 && start <= at {
+        let demand = std.f32.ceil(rate * c.lifetime).to_u32()
+        log.steps.push(RateStep { since: start, births: 1.0 + c.burst.to_f64(), rate: rate.to_f64() / TICKS, burst: c.burst, scale: BirthScale {} })
+        if demand > c.capacity {
+            log.period = demand
+            log.peak = (at + 1.0).to_u32()
+        }
+    } else {
+        // Starting halfway rounds a pulse to the nearest whole count.
+        log.steps.push(RateStep { since: std.num.max(at, start), births: 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} })
+    }
+    log
+}
+
+/// The emitter ran at `per_second` and `scale` during `tick`.
+pub fn RateLog.record(mut l: RateLog, tick: u32, per_second: f32, scale: BirthScale, c: EmitterConfig) {
+    let rate = per_second.to_f64() / TICKS
+    let now = tick.to_f64()
+    let n = l.steps.len()
+    if n > 0u64 && (l.steps[n - 1u64].rate != rate || rate > 0.0 && l.steps[n - 1u64].scale != scale) {
+        let last = l.steps[n - 1u64]
+        // The first step waits for `start`, so it can lie ahead of this tick.
+        if last.since >= now - 1.0 {
+            let burst = if rate > 0.0 { c.burst } else { 0u32 }
+            l.steps[n - 1u64] = RateStep { births: last.births + (burst.to_f64() - last.burst.to_f64()), rate, burst, scale, ..last }
+        } else {
+            let burst = if last.rate == 0.0 { c.burst } else { 0u32 }
+            let births = last.births + (now - 1.0 - last.since) * last.rate + burst.to_f64()
+            l.steps.push(RateStep { since: now - 1.0, births, rate, burst, scale })
+        }
+    }
+    // Keep a lifetime, and at least the second that a slow frame can span.
+    let life = c.lifetime.to_f64() * TICKS
+    let keep = now - std.num.max(life, TICKS) - 2.0
+    let gone = 0u64
+    while l.steps.len() - gone > 1u64 && l.steps[gone + 1u64].since <= keep { gone += 1u64 }
+    if gone > 0u64 {
+        l.steps.drop_front(gone)
+        // Its burst, if any, is over as well.
+        l.steps[0u64].burst = 0u32
+        l.base = whole_births(l.steps[0u64].births)
+    }
+    while l.steps.len() > 2u64 && l.steps.len() + l.bursts() > MAX_RATE_STEPS { l.join() }
+    l.settle(now, c)
+}
+
+/// A burst is a run of its own, so it counts as a step.
+priv fn RateLog.bursts(l: RateLog) -> u64 {
+    let n = 0u64
+    for i in 0u64..l.steps.len() { if l.steps[i].burst > 0u32 { n += 1u64 } }
+    n
+}
+
+/// Joins the two shortest neighbours, bursts last. Counts at every step that remains stay exact.
+priv fn RateLog.join(mut l: RateLog) {
+    let best = 1u64
+    let span = { i: u64 => l.steps[i + 1u64].since - l.steps[i - 1u64].since }
+    for i in 2u64..l.steps.len() - 1u64 {
+        let (a, b) = (l.steps[i].burst > 0u32, l.steps[best].burst > 0u32)
+        if if a == b { span(i) < span(best) } else { !a } { best = i }
+    }
+    let (next, joined) = (l.steps[best + 1u64], l.steps[best - 1u64])
+    l.steps[best - 1u64].rate = (next.births - next.burst.to_f64() - joined.births) / (next.since - joined.since)
+    let _ = l.steps.try_remove(best)
+}
+
+/// Holds the thinning period while demand at tick `now` exceeds capacity, and for a lifetime after.
+priv fn RateLog.settle(mut l: RateLog, now: f64, c: EmitterConfig) {
+    let tick = std.num.max(now, 0.0).to_u32()
+    let n = l.steps.len()
+    let rate = if n > 0u64 { l.steps[n - 1u64].rate } else { 0.0 }
+    let life = c.lifetime.to_f64() * TICKS
+    let demand = less(l.count(now), l.count(now - life))
+    if demand > c.capacity {
+        let most = std.f64.ceil(rate * life).to_u32()
+        for i in 0u64..n { if l.steps[i].since > now - life { most += l.steps[i].burst } }
+        l.period = std.num.max(std.num.max(l.period, demand), most)
+        l.peak = tick
+    } else if demand == 0u32 || less(tick, l.peak).to_f64() > life {
+        l.period = 0u32
+    }
+}
+
+/// The actor is gone, and its particles with it.
+pub fn RateLog.retire(mut l: RateLog, tick: u32) {
+    let at = tick.to_f64()
+    l.base = l.count(at)
+    l.period = 0u32
+    l.steps.clear()
+    l.steps.push(RateStep { since: at, births: l.base.to_f64() + 0.5, rate: 0.0, burst: 0u32, scale: BirthScale {} })
+}
+
+/// Births up to and including tick `at`.
+pub fn RateLog.count(l: RateLog, at: f64) -> u32 {
+    // The first step that lies ahead.
+    let (lo, hi) = (0u64, l.steps.len())
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        if l.steps[mid].since <= at { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return l.base }
+    let s = l.steps[lo - 1u64]
+    let n = whole_births(s.births + (at - s.since) * s.rate)
+    // Read a step's end where the next one starts, so both agree to the last bit.
+    if lo < l.steps.len() { std.num.min(n, whole_births(l.steps[lo].births) - l.steps[lo].burst) } else { n }
+}
+
+/// Gives the births `first..end` in order, as evenly spaced runs.
+pub fn RateLog.runs(l: RateLog, first: u32, end: u32, mut out: Vec<BirthRun>) {
+    out.clear()
+    for i in 0u64..l.steps.len() {
+        let s = l.steps[i]
+        let start = if i == 0u64 { l.base } else { whole_births(s.births) - s.burst }
+        let to = if i + 1u64 < l.steps.len() { whole_births(l.steps[i + 1u64].births) - l.steps[i + 1u64].burst } else { end }
+        let (a, b) = (std.num.max(start, first), std.num.min(start + s.burst, end))
+        if a < b { out.push(BirthRun { first: a, count: b - a, at: s.since, every: 0.0, scale: s.scale }) }
+        let (c, d) = (std.num.max(start + s.burst, first), std.num.min(to, end))
+        if c < d && s.rate > 0.0 {
+            out.push(BirthRun { first: c, count: d - c, at: s.since + (c.to_f64() + 1.0 - s.births) / s.rate, every: 1.0 / s.rate, scale: s.scale })
+        }
+    }
+}
+
+pub fn RateLog.window(l: RateLog, at: f64, c: EmitterConfig) -> BirthWindow {
+    let expired = l.count(at - c.lifetime.to_f64() * TICKS)
+    BirthWindow.thinned(expired, l.count(at), l.period, c.capacity)
+}

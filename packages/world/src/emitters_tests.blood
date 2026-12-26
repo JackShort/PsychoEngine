@@ -1,0 +1,83 @@
+/// What an `Emitter` component may say (`crates/world/src/particles.rs`, `01d63e8e`).
+namespace world
+
+/// The settings in a text, with what is wrong with the text itself.
+priv fn config_of(text: str) -> (EmitterConfig, u64) {
+    let issues: Vec<Issue> = []
+    let .Some(f) = Fields.of_text(text, "simulation", mut issues) else { return (EmitterConfig {}, 1u64) }
+    let c = read_emitter_config(move f, mut issues)
+    (move c, issues.len())
+}
+
+test "settings are read, and what they leave out keeps its default" {
+    let (none, n) = config_of("{}")
+    assert n == 0u64 && none == EmitterConfig {} && !none.uses_gpu_sim() && none.validate() is .Ok(_)
+
+    let (c, n) = config_of("{\"capacity\":512,\"lifetime\":2.5,\"acceleration\":[0,-9.81,0],\"sceneLight\":true,\"gpuSim\":true,\"turbulence\":{\"strength\":4,\"frequency\":1.2,\"scrollSpeed\":1.5},\"collideScene\":{\"enabled\":true,\"friction\":0.3,\"restitution\":0.65,\"depthBuffer\":true,\"radiusScale\":1.2},\"attractor\":{\"center\":[0,2,0],\"strength\":12,\"radial\":1,\"swirl\":2.5,\"axis\":[0,1,0],\"radius\":15,\"local\":true},\"ribbon\":{\"enabled\":true,\"width\":0.04,\"segments\":6,\"stretch\":1.5},\"subEmitter\":{\"burstCount\":6,\"spread\":2,\"speed\":4.5,\"color\":\"#ffaa44\",\"lifetime\":0.5,\"radius\":0.02,\"onCollision\":true,\"onWater\":true}}")
+    std.test.assert_eq("issues", n, 0u64)
+    assert c.uses_gpu_sim() && c.validate() is .Ok(_)
+    assert c.capacity == 512u32 && c.lifetime == 2.5f32 && c.acceleration[1u64] == -9.81f32 && c.scene_light
+    let .Some(t) = c.turbulence else { assert false; return }
+    assert t.strength == 4.0f32 && t.frequency == 1.2f32 && t.scroll_speed == 1.5f32
+    let .Some(s) = c.collide_scene else { assert false; return }
+    assert s.enabled && s.friction == 0.3f32 && s.restitution == 0.65f32 && s.depth_buffer && s.radius_scale == 1.2f32
+    let .Some(a) = c.attractor else { assert false; return }
+    assert a.center[1u64] == 2.0f32 && a.strength == 12.0f32 && a.swirl == 2.5f32 && a.radius == 15.0f32 && a.local
+    let .Some(r) = c.ribbon else { assert false; return }
+    assert r.enabled && r.width == 0.04f32 && r.segments == 6u32 && r.stretch == 1.5f32
+    let .Some(e) = c.sub_emitter else { assert false; return }
+    assert e.burst_count == 6u32 && e.speed == 4.5f32 && e.color == "#ffaa44" && e.on_collision && e.on_water
+
+    let (c, n) = config_of("{\"sheet\":{\"surface\":\"film\",\"loop\":true,\"sunRight\":true},\"space\":\"world\"}")
+    std.test.assert_eq("issues of a sheet", n, 0u64)
+    let .Some(s) = c.sheet else { assert false; return }
+    assert s.looped && s.sun_right && s.columns == 8u32 && c.space == .World
+}
+
+test "settings outside their limits are refused" {
+    let bad: [str; 12] = [
+        "{\"turbulence\":{\"strength\":-1}}", "{\"turbulence\":{\"frequency\":0}}", "{\"collideScene\":{\"restitution\":1.5}}",
+        "{\"collideScene\":{\"friction\":-0.1}}", "{\"attractor\":{\"axis\":[0,0,0]}}", "{\"attractor\":{\"strength\":500}}",
+        "{\"ribbon\":{\"segments\":0}}", "{\"ribbon\":{\"segments\":257}}", "{\"subEmitter\":{\"burstCount\":0}}",
+        "{\"subEmitter\":{\"burstCount\":4097}}", "{\"subEmitter\":{\"color\":\"not-a-color\"}}", "{\"subEmitter\":{\"lifetime\":0.01}}",
+    ]
+    for i in 0u64..bad.len() {
+        let (c, n) = config_of(bad[i])
+        std.test.assert_eq("issues of ${bad[i]}", n, 0u64)
+        assert c.validate() is .Err(_)
+    }
+    assert EmitterConfig { capacity: 0u32 }.validate() is .Err(_)
+    let hit = FloorCollision { floor: .Some(0.0f32) }
+    assert EmitterConfig { collision: .Some(hit) }.validate() is .Err(_)
+    assert EmitterConfig { collision: .Some(hit), acceleration: [0.0f32, -9.8f32, 0.0f32] }.validate() is .Ok(_)
+    assert EmitterConfig { size_spread: 1.0f32 }.validate() is .Err(_)
+    assert EmitterConfig { outward: 60.0f32 }.validate() is .Ok(_)
+    assert EmitterConfig { outward: 201.0f32 }.validate() is .Err(_)
+    assert EmitterConfig { burst: 41u32, capacity: 40u32 }.validate() is .Err(_)
+    assert EmitterConfig { capacity: 8193u32 }.validate() is .Err(_)
+    assert EmitterConfig { capacity: 8193u32 }.validate_within(65536u32) is .Ok(_)
+}
+
+test "a sheet is checked" {
+    let good = { => FilmSheet { surface: "film" } }
+    let of = { move s: FilmSheet => EmitterConfig { sheet: .Some(move s), radius: [20.0f32, 34.0f32] }.validate() is .Ok(_) }
+    assert of(good()) && of(FilmSheet { frames: 64u32, ..good() }) && of(FilmSheet { zoom: [0.36f32, 0.42f32], ..good() })
+    assert good().frame_count() == 64u32 && FilmSheet { frames: 9u32, ..good() }.frame_count() == 9u32
+    assert !of(FilmSheet { surface: "", ..good() }) && !of(FilmSheet { columns: 0u32, ..good() }) && !of(FilmSheet { rows: 33u32, ..good() })
+    assert !of(FilmSheet { frames: 65u32, ..good() }) && !of(FilmSheet { seconds: -1.0f32, ..good() }) && !of(FilmSheet { ease: 0.5f32, ..good() })
+    assert !of(FilmSheet { turn: 4.0f32, ..good() }) && !of(FilmSheet { foot: std.f32.NAN, ..good() }) && !of(FilmSheet { fade: [0.6f32, 0.5f32], ..good() })
+    assert !of(FilmSheet { zoom: [0.0f32, 1.0f32], ..good() }) && !of(FilmSheet { motion: 1.5f32, ..good() }) && !of(FilmSheet { fire_color: "orange", ..good() })
+    assert EmitterConfig { sheet: .Some(good()), ribbon: .Some(Ribbon {}) }.validate() is .Err(_)
+}
+
+test "a component names what is wrong with it" {
+    let issues: Vec<Issue> = []
+    let .Some(f) = Fields.of_text("{\"kind\":\"smoke\",\"rate\":12.5,\"color\":\"#ff8844\",\"simulation\":{\"capacity\":9000}}", "Emitter", mut issues) else { assert false; return }
+    let e = read_emitter(move f, 8192u32, mut issues)
+    assert e.kind == "smoke" && e.rate == 12.5f32 && e.color == "#ff8844"
+    assert issues.len() == 1u64 && issues[0u64].path == "Emitter.simulation"
+    issues.clear()
+    let .Some(f) = Fields.of_text("{\"kind\":\"smoke\",\"rate\":30000,\"color\":\"red\",\"speed\":1}", "Emitter", mut issues) else { assert false; return }
+    let e = read_emitter(move f, 8192u32, mut issues)
+    assert e.simulation is .None && issues.len() == 3u64
+}
