@@ -1,0 +1,85 @@
+/// Which entities a level has (`level_plan.blood`). `main` gave the same answers for these projects.
+namespace world
+
+priv const YARD_AND_CAVE: str = r#"[
+    {"id":"lamp","name":"lamp"},
+    {"id":"yard-eye","name":"yard-eye","components":{"Camera":{"target":[0,0,0],"fov":50}}},
+    {"id":"hut","name":"hut","tags":["cellar"]},
+    {"id":"door","name":"door","parent":"hut"},
+    {"id":"knob","name":"knob","parent":"door"},
+    {"id":"eye","name":"eye","components":{"Camera":{"target":[0,0,0],"fov":50}}},
+    {"id":"hero","name":"hero"},
+    {"id":"hat","name":"hat","parent":"hero"},
+    {"id":"well","name":"well"},
+    {"id":"rope","name":"rope","parent":"well"},
+    {"id":"cave-eye","name":"cave-eye","components":{"Camera":{"target":[0,0,0],"fov":50}}}
+]"#
+
+priv fn levelled(levels: str) -> Project {
+    let play = if levels == "" { "{}" } else { "{\"levels\":${levels}}" }
+    let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":${play}}"
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":${YARD_AND_CAVE}}")
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", "")
+    let Reading { project, .. } = read_project(game, scenes, scripts, "")
+    project
+}
+
+priv fn listed(p: Project, places: Result<Vec<u64>, str>) -> str {
+    match places {
+        .Ok(found) => {
+            let out = ""
+            for i in 0u64..found.len() {
+                let id = p.scene.entities[found[i]].id
+                out = if i == 0u64 { id.clone() } else { "${out} ${id}" }
+            }
+            out
+        }
+        .Err(e) => "ERR ${e}"
+    }
+}
+
+test "the level that begins has its own entities and the shared ones" {
+    let caves = "{\"tags\":[\"cellar\"],\"roots\":[\"well\",\"cave-eye\"]}"
+    let most = "{\"tags\":[\"cellar\"],\"roots\":[\"well\",\"cave-eye\",\"yard-eye\"]}"
+    let all = "{\"tags\":[\"cellar\"],\"roots\":[\"well\",\"cave-eye\",\"yard-eye\",\"eye\"]}"
+    let shared = "\"shared\":[\"eye\",\"hero\"]"
+    let head = "\"version\":1,\"initial\":\"yard\""
+    let label = "ERR levels needs version 1, one to 4096 named scenes and an existing initial ID"
+    let cases: [(str, str); 11] = [
+        ("{${head},\"scenes\":{\"yard\":{},\"cave\":${caves}},${shared}}", "yard-eye lamp eye hero hat"),
+        // The camera that the level names, or a shared one if it has none
+        ("{${head},\"scenes\":{\"yard\":{\"camera\":\"eye\"},\"cave\":${caves}},${shared}}", "eye lamp yard-eye hero hat"),
+        ("{${head},\"scenes\":{\"yard\":{\"roots\":[\"lamp\"]},\"cave\":${most}},${shared}}", "eye lamp hero hat"),
+        ("{${head},\"scenes\":{\"yard\":{\"roots\":[\"lamp\"]},\"cave\":${all}},\"shared\":[\"hero\"]}",
+            "ERR yard: missing opening Camera in the level or shared roots"),
+        ("{\"version\":1,\"initial\":\"attic\",\"scenes\":{\"yard\":{}}}", label),
+        ("{${head},\"scenes\":{}}", label),
+        ("{\"version\":2,\"initial\":\"yard\",\"scenes\":{\"yard\":{}}}", label),
+        ("{${head},\"scenes\":{\"yard\":{}},\"shared\":[\"hat\"]}", "ERR hat is not a scene root"),
+        ("{${head},\"scenes\":{\"yard\":{}},\"shared\":[\"ghost\"]}", "ERR ghost is not a scene root"),
+        ("{${head},\"scenes\":{\"yard\":{\"roots\":[\"hut\"]},\"cave\":${caves}}}",
+            "ERR hut belongs to more than one scene. Declare shared roots only in shared"),
+        ("", "lamp yard-eye hut door knob eye hero hat well rope cave-eye"),
+    ]
+    for (levels, wanted) in cases {
+        let p = levelled(levels)
+        std.test.assert_eq(listed(p, p.opening_entities()), wanted, levels)
+    }
+}
+
+test "another level has what is named for it" {
+    let p = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{},\"cave\":{\"tags\":[\"cellar\"],\"roots\":[\"well\",\"cave-eye\"]}},\"shared\":[\"eye\",\"hero\"]}")
+    let .Some(play) = p.game.play else { assert false; return }
+    let .Some(plan) = play.levels else { assert false; return }
+    assert listed(p, p.level_entities(plan, "cave")) == "cave-eye hut door knob eye hero hat well rope"
+    assert listed(p, p.level_entities(plan, "attic")) == "ERR unknown level attic"
+    assert play.clone_play() == play
+}
+
+test "the levels of a streamed world are refused" {
+    // Where an entity belongs depends on its place there
+    let p = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{}},\"cells\":{\"size\":64,\"stream\":{\"assign\":true}}}")
+    assert listed(p, p.opening_entities()) == "ERR this version cannot tell yet which entities a level of a streamed world has"
+}
