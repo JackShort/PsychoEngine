@@ -1,0 +1,245 @@
+/// A project while commands change it. They change the values of its files and nothing else, so
+/// whatever this version does not know stays where it is.
+namespace engine
+
+/// The game and its scene stay read between the commands, everything else goes straight into the
+/// files. An error in between leaves this half changed: throw it away then.
+pub struct Edit {
+    files: pe_project.ProjectFiles
+    game: std.json.Value
+    /// Without its entities. They have the list below.
+    scene: std.json.Value
+    scene_id: str
+    entities: Vec<std.json.Value>
+    /// Where in the list the entity with an ID stands.
+    places: std.Map<str, u64>
+    /// Whether a copy of a prefab with children is in the scene.
+    has_trees: bool
+}
+
+/// An error of the files as the engine tells it.
+fn file_fault(f: pe_project.Fault) -> EngineFault {
+    let jb = JsonOut.with_capacity(64u64)
+    jb.push_raw("{\"paths\":")
+    jb.push_str_list([f.path.clone()])
+    jb.push_raw("}")
+    EngineFault.with_detail(f.code, "${f.path} ${f.message}", jb.into_str())
+}
+
+fn file_value(files: pe_project.ProjectFiles, path: str) -> Result<std.json.Value, EngineFault> {
+    match files.json(path) { .Ok(v) => .Ok(move v), .Err(f) => .Err(file_fault(f)) }
+}
+
+pub fn Edit.open(move files: pe_project.ProjectFiles) -> Result<Edit, EngineFault> {
+    let game = file_value(files, "game.json")?
+    let scene_id = check_id(j_req_str(game, "scene")?)?
+    let path = scene_path(scene_id)
+    let scene = file_value(files, path)?
+    let entities = Vec.new<std.json.Value>()
+    match move take_member(mut scene, "entities") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() { entities.push(std.mem.replace(mut items[i], std.json.Value.Null)) }
+        }
+        _ => return .Err(EngineFault.new("bad_json", "${path} needs a list of entities"))
+    }
+    for i in 0u64..entities.len() {
+        if !entities[i].is_object() { return .Err(EngineFault.new("bad_json", "${path} needs an object as entity ${i}")) }
+    }
+    let has_trees = false
+    if scene.get_view("instances") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() { if values[i].get_view("originals") is .Some(_) { has_trees = true } }
+    }
+    let e = Edit {
+        files: move files
+        game: move game
+        scene: move scene
+        scene_id: move scene_id
+        entities: move entities
+        places: std.Map.new<str, u64>()
+        has_trees
+    }
+    e.find_places()
+    .Ok(move e)
+}
+
+/// The files with every change in them.
+pub fn Edit.close(move e: Edit) -> Result<pe_project.ProjectFiles, EngineFault> {
+    let Edit { files, game, scene, scene_id, entities, places: _, has_trees: _ } = move e
+    set_member(mut scene, "entities", list_value(move entities))
+    if files.set_json("game.json", game) is .Err(f) { return .Err(file_fault(f)) }
+    if files.set_json(scene_path(scene_id), scene) is .Err(f) { return .Err(file_fault(f)) }
+    .Ok(move files)
+}
+
+/// Whether a command has named another scene to start with.
+fn Edit.has_other_scene(e: Edit) -> bool {
+    match e.game.get_view("scene") { .Some(.Str { value }) => value != e.scene_id, _ => true }
+}
+
+fn scene_path(id: str) -> str { "scenes/${id}.scene.json" }
+
+/// The ID of an entity's value, or an empty text.
+fn id_of(entity: std.json.Value) -> str { j_opt_str(entity, "id") ?? "" }
+
+fn Edit.find_places(mut e: Edit) {
+    e.places = std.Map.with_capacity<str, u64>(e.entities.len())
+    for i in 0u64..e.entities.len() { e.places.insert(id_of(e.entities[i]), i) }
+}
+
+fn Edit.has(e: Edit, id: str) -> bool { e.places.contains(id) }
+
+fn Edit.place(e: Edit, id: str) -> Result<u64, EngineFault> {
+    match e.places.lookup(id) {
+        .Some(at) => .Ok(at)
+        .None => .Err(EngineFault.new("not_found", "unknown entity '${id}'"))
+    }
+}
+
+/// How many entities the game lets its scene have.
+fn Edit.entity_limit(e: Edit) -> Option<u64> {
+    let .Some(all) = e.game.get_view("budgets") else { return .None }
+    let .Some(world) = all.get_view("world") else { return .None }
+    let .Some(limit) = world.get_view("entities") else { return .None }
+    limit.as_u64()
+}
+
+fn Edit.add(mut e: Edit, move entity: std.json.Value) -> Result<(), EngineFault> {
+    let id = check_id(id_of(entity))?
+    if e.has(id) { return .Err(EngineFault.new("entity_exists", "entity already exists: ${id}")) }
+    if e.entity_limit() is .Some(limit) {
+        if e.entities.len() >= limit { return .Err(EngineFault.new("entity_budget", "game.budgets.world allows ${limit} entities")) }
+    }
+    e.places.insert(move id, e.entities.len())
+    e.entities.push(move entity)
+    .Ok(())
+}
+
+/// Takes these entities out of the scene, with what the scene notes about them as copies of a prefab.
+fn Edit.drop_entities(mut e: Edit, gone: std.Set<str>) -> Result<(), EngineFault> {
+    let all = std.mem.replace(mut e.entities, Vec.new<std.json.Value>())
+    for i in 0u64..all.len() {
+        if !gone.contains(id_of(all[i])) { e.entities.push(std.mem.replace(mut all[i], std.json.Value.Null)) }
+    }
+    e.find_places()
+    e.forget_copies(gone)
+}
+
+/// A named table of the scene: `prefabs`, `recipes` or `instances`.
+fn Edit.take_table(mut e: Edit, name: str) -> Result<std.json.Value, EngineFault> {
+    match move take_object(mut e.scene, name) {
+        .Some(table) => .Ok(move table)
+        .None => .Err(EngineFault.new("bad_json", "${scene_path(e.scene_id)}: ${name} needs an object"))
+    }
+}
+
+/// Gives a table back. An empty one is only written where there was one.
+fn Edit.put_table(mut e: Edit, name: str, move table: std.json.Value) {
+    if table.len() > 0u64 || e.scene.get_view(name) is .Some(_) { set_member(mut e.scene, name, move table) }
+}
+
+/// An object from text that this program made.
+fn object_value(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => empty_object() } }
+
+priv const PLACED: str = "{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}"
+
+/// Every entity has a place, with all three parts and their numbers as the engine writes them.
+fn settle_place(mut components: std.json.Value) -> Result<(), EngineFault> {
+    let .Some(place) = take_object(mut components, "Transform") else {
+        return .Err(EngineFault.new("invalid_request", "Transform needs an object"))
+    }
+    let out = object_value(PLACED)
+    overlay_json(mut out, place)
+    for part in [("translation", 3u64), ("rotation", 4u64), ("scale", 3u64)] {
+        let numbers = numbers_of(out, part.0, part.1)?
+        set_member(mut out, part.0, move numbers)
+    }
+    if components.get_view("Transform") is .None {
+        // First of all, as the engine writes it
+        let rest = std.mem.replace(mut components, empty_object())
+        set_member(mut components, "Transform", move out)
+        overlay_json(mut components, rest)
+    } else {
+        set_member(mut components, "Transform", move out)
+    }
+    .Ok(())
+}
+
+/// Moves, turns or scales as a command says it: `at`, `rotation` and `scale`.
+fn place_as(mut components: std.json.Value, op: std.json.Value) -> Result<(), EngineFault> {
+    settle_place(mut components)?
+    let place = take_object(mut components, "Transform") ?? empty_object()
+    for part in [("at", "translation", 3u64), ("rotation", "rotation", 4u64), ("scale", "scale", 3u64)] {
+        if op.get_view(part.0) is .None | .Some(.Null) { continue }
+        let numbers = numbers_of(op, part.0, part.2)?
+        set_member(mut place, part.1, move numbers)
+    }
+    set_member(mut components, "Transform", move place)
+    .Ok(())
+}
+
+/// A new entity from a command, with `components` as what it has without being told.
+fn entity_from(op: std.json.Value, move components: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let id = check_id(j_req_str(op, "id")?)?
+    match op.get_view("components") {
+        .None | .Some(.Null) => {}
+        .Some(own) if own.is_object() => overlay_json(mut components, own)
+        _ => return .Err(EngineFault.new("invalid_request", "components needs an object"))
+    }
+    place_as(mut components, op)?
+    let tags = texts_of(op, "tags")?
+    let out = empty_object()
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "name", text_value(j_opt_str(op, "name") ?? id))
+    if j_opt_str(op, "parent") is .Some(parent) { set_member(mut out, "parent", text_value(parent)) }
+    set_member(mut out, "tags", texts_value(tags.view_of()))
+    set_member(mut out, "components", move components)
+    .Ok(move out)
+}
+
+/// `set`, `component.set` and `component.remove`.
+fn Edit.change_component(mut e: Edit, op: std.json.Value, what: str) -> Result<(), EngineFault> {
+    let id = entity_named(op)?
+    let at = e.place(id)?
+    let name = j_req_str(op, "component")?
+    let .Some(components) = take_object(mut e.entities[at], "components") else {
+        return .Err(EngineFault.new("bad_json", "entity '${id}' needs an object as its components"))
+    }
+    // A name with a dot is a component of the game itself
+    if name.contains(".") {
+        let .Some(own) = take_object(mut components, "Custom") else {
+            return .Err(EngineFault.new("bad_json", "entity '${id}' needs an object as its Custom components"))
+        }
+        change_member(mut own, name, op, what)?
+        if own.len() == 0u64 { let _ = drop_member(mut components, "Custom") } else { set_member(mut components, "Custom", move own) }
+    } else {
+        if name == "Transform" && what == "component.remove" { return .Err(EngineFault.new("invalid_request", "every entity needs its Transform")) }
+        change_member(mut components, name, op, what)?
+        if name == "Transform" { settle_place(mut components)? }
+    }
+    set_member(mut e.entities[at], "components", move components)
+    e.note_own_change(id)
+}
+
+priv fn change_member(mut all: std.json.Value, name: str, op: std.json.Value, what: str) -> Result<(), EngineFault> {
+    let missing = EngineFault.new("not_found", "the entity has no component '${name}'")
+    if what == "component.remove" { return if drop_member(mut all, name) { .Ok(()) } else { .Err(move missing) } }
+    let .Some(value) = op.get_view("value") else { return .Err(EngineFault.new("invalid_request", "missing value")) }
+    if what == "component.set" {
+        set_member(mut all, name, value.to_owned())
+        return .Ok(())
+    }
+    let names = path_names(j_req_str(op, "field")?)?
+    let .Some(component) = take_member(mut all, name) else { return .Err(move missing) }
+    assign_json(mut component, names.view_of(), value.to_owned())?
+    set_member(mut all, name, move component)
+    .Ok(())
+}
+
+/// The entity that a command is about. `id` says the same where there is no other ID.
+fn entity_named(op: std.json.Value) -> Result<str, EngineFault> { named(op, "entity", "id") }
+
+fn named(op: std.json.Value, first: str, second: str) -> Result<str, EngineFault> {
+    if j_opt_str(op, first) is .Some(id) { return check_id(id) }
+    if j_opt_str(op, second) is .Some(id) { return check_id(id) }
+    .Err(EngineFault.new("invalid_request", "missing ${first}"))
+}
