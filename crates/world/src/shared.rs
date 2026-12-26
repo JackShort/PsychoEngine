@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, btree_map};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
+mod blocks;
 mod refill;
+pub use blocks::Blocks;
 pub use refill::Refill;
 use refill::over;
 
