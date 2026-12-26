@@ -9,6 +9,10 @@ priv const IDLE_WAIT_NS: u64 = 250_000_000u64
 /// How long after a save that failed without a request it is tried again. It can take long to fail.
 priv const SAVE_AGAIN_S: u64 = 5u64
 
+/// How long it is tried to move a finished build to its place. Nobody waits meanwhile but who wants
+/// this build.
+priv const PUBLISH_WITHIN_NS: u64 = 10_000_000_000u64
+
 priv const LOG_SWEEP_S: u64 = 86400u64
 
 /// The program that works on jobs. It is called with `args`, then `__job` and the folder of the job,
@@ -18,8 +22,17 @@ pub struct JobWorker {
     pub args: Vec<str>
 }
 
+/// A build that is made but not at its place yet. Its job still runs.
+priv struct Publishing {
+    job_id: str
+    build: engine.MadeBuild
+    result_json: str
+    until_ns: u64
+}
+
 priv struct ServiceJobs {
     runner: engine.JobRunner
+    publishing: Vec<Publishing>
     worker: Option<JobWorker>
     root: str
     save_at: u64
@@ -54,12 +67,12 @@ fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> Servic
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
     }
-    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64, looked_at: 0u64, sweep_at: 0u64 }
+    ServiceJobs { runner: engine.JobRunner.new(root), publishing: Vec.new<Publishing>(), worker: move worker, root, save_at: 0u64, looked_at: 0u64, sweep_at: 0u64 }
 }
 
 /// How long the service may sleep without keeping a job waiting.
 fn ServiceJobs.may_sleep_ns(w: ServiceJobs) -> u64 {
-    if w.runner.is_busy() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
+    if w.runner.is_busy() || !w.publishing.is_empty() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
 }
 
 /// One look at all jobs. It never waits for one.
@@ -78,14 +91,24 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     }
     let done = w.runner.look(mut svc.jobs)
     for i in 0u64..done.len() {
-        w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
+        match made_build(svc.jobs, done[i]) {
+            .Ok(.Some(build)) => w.publishing.push(Publishing {
+                job_id: done[i].job_id.clone()
+                build: move build
+                result_json: done[i].result_json.clone()
+                until_ns: std.perf.now_ns() + PUBLISH_WITHIN_NS
+            })
+            .Ok(.None) => w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
+            .Err(f) => w.runner.settle(mut svc.jobs, done[i].job_id, .Err(f))
+        }
     }
+    w.publish(mut svc.jobs)
     // A job starts only once it is saved with its session. Otherwise it would fail for a disk that is
     // full for a moment.
     if !w.save(mut svc, db) { return }
     if w.worker is .Some(worker) {
         while w.runner.next_start(svc.jobs) is .Some(id) {
-            let start = start_of_job(svc.jobs, worker, w.root, id)
+            let start = start_of_job(svc, worker, w.root, id)
             w.runner.start(mut svc.jobs, db, id, move start)
         }
     }
@@ -104,8 +127,42 @@ needs { pe.ffi.sqlite.SqliteRaw } {
     saved
 }
 
-priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault> {
-    let .Some(job) = q.jobs.get_view(job_id) else {
+/// The build that a job has made, or none if it was no job for a build.
+priv fn made_build(q: engine.JobQueue, done: engine.JobDone) -> Result<Option<engine.MadeBuild>, engine.EngineFault> needs { std.sys.Fs } {
+    let .Some(job) = q.jobs.get_view(done.job_id) else { return .Ok(.None) }
+    if job.operation != "build.create" { return .Ok(.None) }
+    let build = engine.MadeBuild.read(done.folder, job.revision, done.result_json)?
+    .Ok(.Some(move build))
+}
+
+/// Moves finished builds to their place. What cannot be moved now is tried again at the next turn.
+priv fn ServiceJobs.publish(mut w: ServiceJobs, mut q: engine.JobQueue) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < w.publishing.len() {
+        // Cancelled meanwhile: `settle` clears its folder away and leaves the job as it is.
+        let wanted = match q.jobs.get_view(w.publishing[i].job_id) { .Some(j) => j.state is .Running, .None => false }
+        let end: Result<str, engine.EngineFault> = .Err(engine.EngineFault.new("cancelled", "nobody wants this build any more"))
+        if wanted {
+            match w.publishing[i].build.publish(w.root, mut q) {
+                .Ok(true) => { end = .Ok(w.publishing[i].result_json.clone()) }
+                .Ok(false) => {
+                    if std.perf.now_ns() < w.publishing[i].until_ns {
+                        i += 1u64
+                        continue
+                    }
+                    end = .Err(engine.EngineFault.new("build_held", "The finished build could not be moved into .engine/builds. Some program holds a file of it open, or may not write there"))
+                }
+                .Err(f) => { end = .Err(f) }
+            }
+        }
+        // The last one takes its place, so `i` stays.
+        let one = w.publishing.swap_remove(i) catch { _ => return }
+        w.runner.settle(mut q, one.job_id, end)
+    }
+}
+
+priv fn start_of_job(svc: engine.EngineService, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault> {
+    let .Some(job) = svc.jobs.jobs.get_view(job_id) else {
         return .Err(engine.EngineFault.new("unknown_job", "unknown job '${job_id}'"))
     }
     let command = std.sys.command(worker.program)
@@ -122,12 +179,31 @@ priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: s
     input.push_str(job.revision)
     input.push_raw(",\"request\":")
     input.push_raw(job.args_json)
+    // As the text that it is, so that every number stays as it was saved.
+    input.push_raw(",\"project\":")
+    input.push_str(svc.store.revision_text(job.revision)?)
     input.push_byte(125u8)
     .Ok(engine.JobStart { command: move command, input_json: input.into_str(), limit_s: .None })
 }
 
 /// The service ends. Its jobs wait for the next one, which `save_changes` must tell the database.
 fn ServiceJobs.end(move w: ServiceJobs, mut svc: engine.EngineService) needs { std.sys.Process, std.sys.Fs } {
-    let ServiceJobs { runner, worker: _, root: _, save_at: _, looked_at: _, sweep_at: _ } = move w
+    let ServiceJobs { runner, publishing, worker: _, root: _, save_at: _, looked_at: _, sweep_at: _ } = move w
+    for i in 0u64..publishing.len() {
+        let _ = svc.jobs.requeue_job(publishing[i].job_id, false)
+    }
     runner.stop_all(mut svc.jobs)
+}
+
+/// `runtime.draft` compares with the manifest of a build that is made. The service has it in memory
+/// only once somebody asks for a draft, so this reads the builds that a request names. For one that
+/// cannot be read the command itself says so.
+fn read_named_builds(project_dir: Option<str>, request: str, mut svc: engine.EngineService) needs { std.sys.Fs } {
+    let .Some(root) = project_dir else { return }
+    if !request.contains("runtime.draft") { return }
+    let ids = svc.jobs.list_builds_ids()
+    for i in 0u64..ids.len() {
+        if svc.jobs.sealed_builds.contains(ids[i]) || !request.contains(ids[i]) { continue }
+        let _ = svc.jobs.read_sealed_build(svc.store, root, ids[i])
+    }
 }
