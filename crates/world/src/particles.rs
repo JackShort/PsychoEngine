@@ -1930,6 +1930,48 @@ mod tests {
     }
 
     #[test]
+    fn mixed_emitter_batches_keep_the_same_gameplay_and_display_histories() {
+        let emitter = |space| json!({"kind":"smoke","color":"#ffffff","rate":60,
+            "simulation":Config { space, ..Default::default() }});
+        let extras = (0..96).map(|i| {
+            let space = if i % 5 == 0 { Space::Local } else { Space::World };
+            json!({"id":format!("smoke-{i:02}"),"name":"Smoke","components":{"Driver":{},"Emitter":emitter(space)}})
+        }).collect();
+        let run = world_trail_run("return {step(){return {}}}", emitter(Space::World), extras);
+        let stage = run.nav.stage.as_deref().unwrap();
+        let mut game = run.state.play.unwrap();
+        for tick in 1..=4 {
+            game.previous.follow(&game.poses);
+            for i in 0..96 {
+                let id = format!("smoke-{i:02}");
+                if tick >= 3 && i % 11 == 2 {
+                    game.poses.remove(&id);
+                    continue;
+                }
+                let pose = game.poses.get_mut(&id).unwrap();
+                pose.translation[0] = tick as f32;
+                if tick == 2 {
+                    pose.visible = i % 7 != 1;
+                    if i % 5 == 0 {
+                        pose.emitter.as_mut().unwrap().rate = 120.;
+                    }
+                }
+            }
+            let mut parallel = game.clone();
+            crate::parallel::with_threads(1, || game.record_emitter_trails(stage, tick));
+            crate::parallel::with_threads(4, || parallel.record_emitter_trails(stage, tick));
+            assert_eq!(parallel.emitter_trails, game.emitter_trails);
+            // Ledger intentionally ignores its histories for PartialEq.
+            assert_eq!(serde_json::to_vec(&parallel.emission).unwrap(), serde_json::to_vec(&game.emission).unwrap());
+        }
+        assert!(game.emission.rates("smoke-00").is_some());
+        assert_eq!(game.emitter_trails["smoke-01"].total_births, 1);
+        assert_eq!(game.emitter_trail("smoke-01").unwrap().total_births, 4);
+        assert_eq!(game.emitter_trails["smoke-02"].total_births, 2);
+        assert_eq!(game.emission.life("smoke-02"), 1);
+    }
+
+    #[test]
     fn world_space_child_mount_records_parent_motion() {
         let config = Config {
             space: Space::World,
