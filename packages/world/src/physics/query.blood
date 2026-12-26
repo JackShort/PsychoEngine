@@ -115,6 +115,13 @@ priv fn Asked.meets(a: Asked, e: BodyEntry, place: u64) -> Option<Found> {
     match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
 }
 
+/// Whether the solid meets a body, without saying where.
+priv fn Asked.touches(a: Asked, e: BodyEntry, place: u64) -> bool {
+    if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return false }
+    if (e.body.layer & a.mask) == 0u32 || (e.body.mask & a.layer) == 0u32 || (e.body.sensor && !a.sensors) { return false }
+    a.space.intersects(e.bounds()) && e.cast(a.shape, a.built, a.p, a.q, a.travel, false, .Any, true) is .Some(_)
+}
+
 priv fn Asked.meets_ground(a: Asked, w: Physics, terrain: Terrain) -> Option<Found> {
     if !a.ground || a.layer == 0u32 || (a.mask & w.config.terrain_layer) == 0u32 { return .None }
     match surface_cast_linear(a.shape, a.built, a.p, a.q, a.travel, terrain, a.keep) {
@@ -131,7 +138,7 @@ priv fn ask(shape: Shape, move built: Built, translation: [f32; 3], rotation: [f
     .Ok(Asked.new(shape, move built, vec3_d(translation), quat_d(rotation), travel))
 }
 
-priv fn ask_ray(origin: [f32; 3], direction: [f32; 3], distance: f32) -> Result<Asked, str> {
+fn ask_ray(origin: [f32; 3], direction: [f32; 3], distance: f32) -> Result<Asked, str> {
     if !bounded3(direction, MAX_POSITION) || !physics_within(distance, 0.0f32, MAX_POSITION) {
         return .Err("Ray requires a finite direction and nonnegative distance up to 100 km")
     }
@@ -281,6 +288,24 @@ pub fn Physics.query_index_with(w: Physics, include: |BodyEntry| -> bool) -> Que
     x
 }
 
+/// Of the enabled bodies those at `places`, and with `fixed` every fixed one too.
+fn Physics.query_index_of(w: Physics, places: [u32], fixed: bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    x.trees = true
+    if fixed {
+        x.fixed_kept = w.fixed_bvh_valid
+        if !w.fixed_bvh_valid { x.fixed = build_fixed_query_bvh(w.entries.view_of()) }
+    }
+    let items = Vec.with_capacity<QueryBvhItem>(places.len())
+    for place in places {
+        let e = w.entries[place.to_u64()]
+        if !e.pose.enabled || (fixed && (e.body.kind is .Static) && (e.target is .None)) { continue }
+        items.push(QueryBvhItem { bounds: e.bounds(), entry_idx: place })
+    }
+    x.rest = QueryBvh.build(move items)
+    x
+}
+
 priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> bool) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..w.entries.len() {
@@ -292,7 +317,7 @@ priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> boo
     QueryBvh.build(move items)
 }
 
-priv fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
+fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
     shape_bounds(e.body.shape, e.built, vec3_d(e.pose.translation), quat_d(e.pose.rotation))
 }
 
@@ -334,7 +359,7 @@ priv fn QueryIndex.next_near(x: QueryIndex, w: Physics, space: Bounds, mut n: Ne
 }
 
 /// All that a question finds, in order.
-priv fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Vec<Found> {
+fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Vec<Found> {
     let out = Vec.new<Found>()
     let near = Near.new()
     while x.next_near(w, a.space, mut near) is .Some(i) {
@@ -350,7 +375,12 @@ priv fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -
 
 /// The first one of what `find` finds.
 fn QueryIndex.first(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked) -> Option<Found> {
-    let best = a.meets_ground(w, terrain)
+    x.first_body(w, a, a.meets_ground(w, terrain))
+}
+
+/// The first body of a question, or `other` if nothing comes before that.
+fn QueryIndex.first_body(x: QueryIndex, w: Physics, a: Asked, other: Option<Found>) -> Option<Found> {
+    let best = other
     let near = Near.new()
     while x.next_near(w, a.space, mut near) is .Some(i) {
         if a.meets(w.entries[i], i) is .Some(f) {
@@ -457,6 +487,15 @@ pub fn QueryIndex.touches(x: QueryIndex, w: Physics, shape: Shape, at: [f32; 3],
         if e.cast(a.shape, a.built, a.p, a.q, a.travel, false, .Any, true) is .Some(_) { return .Ok(true) }
     }
     .Ok(false)
+}
+
+/// Whether a question finds any body. It stops at the first one and never asks the ground.
+fn QueryIndex.meets_any(x: QueryIndex, w: Physics, a: Asked) -> bool {
+    let near = Near.new()
+    while x.next_near(w, a.space, mut near) is .Some(i) {
+        if a.touches(w.entries[i], i) { return true }
+    }
+    false
 }
 
 /// Where the vertical line through a place meets a face of a mesh or the top of a part of a compound.

@@ -1,0 +1,181 @@
+/// The walking mesh and its agents on the ground and among the bodies of a world.
+namespace world
+
+test "a mesh lies on the hills of a level" {
+    let t = Terrain.default()
+    t.form = .Hills
+    t.relief = 1.5f32
+    t.wavelength = 24.0f32
+    let c = pe_walk.WalkConfig.new([-10.0f32, -10.0f32, 10.0f32, 10.0f32], 0.5f32)
+    let m = pe_walk.NavMesh.bake(c, t, -5.0f32, Physics.default())?
+    let l = m.layer_view("walk")?
+    let lo = 1.0e9f32
+    let hi = -1.0e9f32
+    for s in l.spans {
+        let y = t.height(s.at[0u64], s.at[2u64])
+        lo = pe_math.f32_min(lo, y)
+        hi = pe_math.f32_max(hi, y)
+        assert s.at[1u64] >= y - 0.0001f32 && s.at[1u64] < y + 0.1f32
+    }
+    assert l.spans.len() > 1000u64 && hi - lo > 0.3f32
+}
+
+priv const FACES: [[u16; 3]; 12] = [
+    [0u16, 4u16, 6u16], [0u16, 6u16, 2u16], [1u16, 3u16, 7u16], [1u16, 7u16, 5u16], [0u16, 1u16, 5u16], [0u16, 5u16, 4u16],
+    [2u16, 6u16, 7u16], [2u16, 7u16, 3u16], [0u16, 2u16, 3u16], [0u16, 3u16, 1u16], [4u16, 5u16, 7u16], [4u16, 7u16, 6u16],
+]
+
+priv fn corners(lo: [f32; 3], hi: [f32; 3]) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    for c in 0u32..8u32 {
+        out.push([
+            if (c & 1u32) == 0u32 { lo[0u64] } else { hi[0u64] },
+            if (c & 2u32) == 0u32 { lo[1u64] } else { hi[1u64] },
+            if (c & 4u32) == 0u32 { lo[2u64] } else { hi[2u64] },
+        ])
+    }
+    out
+}
+
+/// A wall of twenty stones without some of them
+priv fn stone_wall(gone: [u64]) -> Body {
+    let b = Body.default()
+    b.kind = .Static
+    for i in 0u64..20u64 {
+        let lost = false
+        for g in gone { if g == i { lost = true } }
+        if lost { continue }
+        let z = i.to_f32() - 10.0f32
+        assert b.add_solid(i.to_u16(), corners([-0.4f32, -1.0f32, z], [0.4f32, 1.0f32, z + 1.0f32]), FACES) is .Ok(_)
+    }
+    b
+}
+
+/// The place and the neighbours of every floor, column by column
+priv fn floors(m: pe_walk.NavMesh) -> Vec<str> fails { pe_walk.NavError } {
+    let l = m.layer_view("walk")?
+    let out = Vec.new<str>()
+    for c in 0u64..l.columns.len() {
+        for id in l.columns[c] {
+            let s = l.spans[id.to_u64()]
+            out.push("${c} ${s.at[0u64]} ${s.at[1u64]} ${s.at[2u64]} ${s.support} ${s.edges.len()}")
+        }
+    }
+    out
+}
+
+test "a wall that loses a stone lets people through, and little of the mesh is made again" {
+    let t = Terrain.flat(0.0f32)
+    let w = Physics.default()
+    assert w.insert("wall", stone_wall([]), [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let c = pe_walk.WalkConfig.new([-6.0f32, -14.0f32, 6.0f32, 14.0f32], 0.5f32)
+    let k = pe_walk.MeshKeeper.new(pe_walk.NavMesh.bake(c, t, -2.0f32, w)?)
+    let water = pe_walk.NavWaterSource.from_terrain(t, -2.0f32)
+    let across = pe_walk.RouteRequest.from_point("walk", [-3.0f32, 0.0f32, -5.25f32], [3.0f32, 0.0f32, -5.25f32])
+    let long = k.mesh.route(t, w, across, 20000u64)?
+    let tick = 0u32
+    let gone = Vec.new<u64>()
+    let before = 0u64
+    for i in [4u64, 5u64, 17u64] {
+        gone.push(i)
+        let all: Vec<Remains> = [Remains { entity: "wall", body: .Some(stone_wall(gone)), translation: [0.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT }]
+        assert w.replace_own_solids(move all) is .Ok(_)
+        for _ in 0u32..100u32 {
+            tick += 1u32
+            k.step(t, w, water, tick)?
+        }
+        assert !k.repair.busy() && floors(k.mesh)? == floors(pe_walk.NavMesh.bake(c, t, -2.0f32, w)?)?
+        let work = k.repair.columns_rebuilt - before
+        assert work >= 1u64 && work <= 90u64
+        before = k.repair.columns_rebuilt
+    }
+    let short = k.mesh.route(t, w, across, 20000u64)?
+    assert short.reachable == .Some(true) && short.cost_m is .Some(now) && long.cost_m is .Some(was) && now + 3.0f32 < was
+}
+
+/// Bodies of every shape, some of which turn, are off or only feel
+priv fn bodies_of_all_kinds() -> Physics {
+    let w = Physics.default()
+    let put = |mut w: Physics, id: str, move shape: Shape, at: [f32; 3], angle: f32| {
+        let b = Body.default()
+        b.kind = .Kinematic
+        b.shape = move shape
+        b.sensor = id == "ghost"
+        b.enabled = id != "off"
+        if id == "other" { b.layer = 4u32 }
+        let turn = pe_math.Quat.from_rotation_y(angle)
+        assert w.insert(id, b, at, turn.to_array()) is .Ok(_)
+    }
+    let half = [0.8f32, 0.7f32, 0.5f32]
+    put(mut w, "ball", .Sphere { radius: 0.6f32 }, [2.0f32, 0.6f32, 1.0f32], 0.0f32)
+    put(mut w, "box", .Box { half_extents: half }, [-2.0f32, 0.7f32, 1.5f32], 0.4f32)
+    put(mut w, "ghost", .Box { half_extents: half }, [0.0f32, 0.7f32, 0.0f32], 0.0f32)
+    put(mut w, "off", .Box { half_extents: half }, [0.0f32, 0.7f32, 0.3f32], 0.0f32)
+    put(mut w, "other", .Box { half_extents: half }, [0.0f32, 0.7f32, -0.3f32], 0.0f32)
+    put(mut w, "post", .Capsule { radius: 0.3f32, half_height: 0.6f32 }, [0.5f32, 0.9f32, -2.0f32], 0.0f32)
+    let left = corners([-0.5f32, -0.5f32, -0.5f32], [0.5f32, 0.5f32, 0.5f32])
+    let right = corners([0.5f32, -0.5f32, -0.5f32], [1.5f32, 1.0f32, 0.5f32])
+    let faces = FACES.to_vec()
+    let parts: Vec<Shape> = [.Convex { vertices: move left, triangles: faces.clone() }, .Convex { vertices: move right, triangles: move faces }]
+    put(mut w, "steps", .Compound { parts: move parts }, [-1.0f32, 0.5f32, -2.5f32], 0.9f32)
+    assert w.insert("wall", stone_wall([9u64, 12u64]), [3.5f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    w
+}
+
+priv fn told(w: Physics, t: Terrain, q: PhysicsQuery) -> Vec<Hit> {
+    match w.query(t, q) { .Ok(hits) => move hits, .Err(_) => { assert false; [] } }
+}
+
+test "the world answers a walker as it answers a script" {
+    let w = bodies_of_all_kinds()
+    let t = Terrain.flat(0.0f32)
+    let every = Vec.new<u32>()
+    for i in 0u64..w.entries.len() { every.push(i.to_u32()) }
+    let x = pe_walk.WalkQuestions.index<Physics>(w, every)
+    let f = pe_walk.NavQueryFilter.default()
+    f.terrain = true
+    f.limit = 9u64
+    f.mask = 1u32
+    let same = |hits: [Hit], got: [pe_walk.BodyHit]| {
+        assert hits.len() == got.len()
+        for i in 0u64..hits.len() {
+            let id = if got[i].place == pe_walk.NO_PLACE { GROUND_ID.clone() } else { w.entries[got[i].place.to_u64()].id.clone() }
+            assert hits[i].id == id && hits[i].point == got[i].point && hits[i].normal == got[i].normal
+            assert hits[i].distance == got[i].distance && hits[i].penetration == got[i].penetration
+        }
+    }
+    let round = pe_walk.Round { radius: 0.35f32, half_height: 0.5f32 }
+    let met = 0u64
+    let clear = 0u64
+    let out = Vec.new<pe_walk.BodyHit>()
+    for i in 0u32..400u32 {
+        // Ways all over the place, some of no length
+        let at = |salt: u32| -> f32 { ((i * 7919u32 + salt * 104729u32) % 1000u32).to_f32() * 0.01f32 - 5.0f32 }
+        let from = [at(1u32), 0.86f32 + std.f32.abs(at(2u32)) * 0.1f32, at(3u32)]
+        let way = if i % 5u32 == 0u32 { [0.0f32; 3] } else { [at(4u32) * 0.5f32, 0.0f32, at(5u32) * 0.5f32] }
+        f.ignore = if i % 3u32 == 0u32 { i % w.entries.len().to_u32() } else { pe_walk.NO_PLACE }
+        let filter = QueryFilter.default()
+        filter.layer = f.layer
+        filter.mask = f.mask
+        if f.ignore != pe_walk.NO_PLACE { filter.ignore = .Some(w.entries[f.ignore.to_u64()].id.clone()) }
+        let down: PhysicsQuery = .Ray { origin: [from[0u64], 4.0f32, from[2u64]], direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32, filter: filter.clone_filter() }
+        w.ray(x, t, [from[0u64], 4.0f32, from[2u64]], [0.0f32, -1.0f32, 0.0f32], 9.0f32, f, mut out)
+        same(told(w, t, down), out)
+
+        filter.terrain = false
+        filter.limit = 1u64
+        let shape: Shape = .Capsule { radius: round.radius, half_height: round.half_height }
+        let sweep: PhysicsQuery = if way == [0.0f32; 3] {
+            .Overlap { shape: move shape, translation: from, rotation: IDENTITY_QUAT, filter: move filter }
+        } else {
+            .Sweep { shape: move shape, translation: from, rotation: IDENTITY_QUAT, displacement: way, filter: move filter }
+        }
+        let first = pe_walk.WalkQuestions.sweep<Physics>(w, x, round, from, way, f)
+        out.clear()
+        if first is .Some(h) { out.push(h) }
+        same(told(w, t, sweep), out)
+        assert pe_walk.WalkQuestions.touches<Physics>(w, x, round, from, way, f) == (first is .Some(_))
+        if first is .Some(_) { met += 1u64 } else { clear += 1u64 }
+    }
+    assert met > 100u64 && clear > 100u64
+}
