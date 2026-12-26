@@ -1,0 +1,24 @@
+/// Which commands a session has as tools of its own.
+namespace engine
+
+test "a session loads domains, sees their schemas and gives them back" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let sid = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\"]}") { .Ok(t) => value_in(t, "session"), .Err(_) => "" }
+    let list = read_with(mut svc, sid, "toolset.list", "")
+    assert list.contains("\"loaded\":[],\"missing\":[]")
+    let first = read_with(mut svc, sid, "toolset.schemas", ",\"limit\":100")
+    assert first.contains("\"name\":\"session.open\"") && !first.contains("\"name\":\"workspace.sync\"")
+
+    let ask = ",\"domains\":[\"workspace\"],\"requestKey\":\"a\""
+    let loaded = read_with(mut svc, sid, "toolset.load", ask)
+    assert loaded.contains("\"loaded\":[\"workspace\"]") && loaded.contains("\"added\":[\"workspace\"],\"removed\":[]")
+    // Of the four commands only the status is for somebody who reads
+    assert loaded.contains("{\"domain\":\"workspace\",\"count\":4,\"permitted\":1,\"loaded\":true}")
+    assert read_with(mut svc, sid, "toolset.load", ask) == loaded
+    let more = read_with(mut svc, sid, "toolset.schemas", ",\"limit\":100")
+    assert more.contains("\"mcp\":\"workspace_sync\",\"permitted\":false") && more.contains("\"mcp\":\"workspace_status\",\"permitted\":true")
+
+    assert read_with(mut svc, sid, "toolset.refresh", ",\"requestKey\":\"b\"").contains("\"loaded\":[\"workspace\"]")
+    assert read_with(mut svc, sid, "toolset.unload", ",\"domains\":[\"workspace\"],\"requestKey\":\"c\"").contains("\"removed\":[\"workspace\"]")
+    assert read_with(mut svc, sid, "toolset.load", ",\"domains\":[\"none\"],\"requestKey\":\"d\"").starts_with("unknown_domain\n")
+}
