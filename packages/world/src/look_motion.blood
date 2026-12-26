@@ -1,0 +1,136 @@
+/// Looking around with a mouse or a finger (`crates/render/src/input/look.rs`): a speed for a free
+/// pointer and for fingers, and a way for a mouse that the game holds, if it asks for `lookDelta`.
+///
+/// Not compiled yet.
+namespace world
+
+/// How a movement reached the player
+@derive(Copy, Eq, Show)
+pub enum LookMotion {
+    Touch
+    /// Across the screen
+    Pointer
+    /// While the game holds the mouse
+    Captured
+}
+
+/// How far a held mouse has moved, in its own counts. A tick gets it once. What comes while a frame is
+/// under way waits for the next one.
+struct LookWay {
+    pending: [f64; 2]
+    /// Parts of a count that were too small to tell
+    rest: [f64; 2]
+    /// What the last sample offered, and the rest that it leaves
+    sent: Option<LookSent>
+}
+
+@derive(Copy)
+priv struct LookSent {
+    counts: [f64; 2]
+    rest: [f64; 2]
+}
+
+fn LookWay.none() -> LookWay { LookWay { pending: [0.0; 2], rest: [0.0; 2], sent: .None } }
+
+fn LookWay.add(mut w: LookWay, dx: f64, dy: f64, plan: ControlPlan) {
+    let x = w.pending[0u64] + dx * plan.sensitivity
+    let y = w.pending[1u64] + (if plan.invert_y { dy } else { -dy }) * plan.sensitivity
+    if std.f64.is_finite(x) { w.pending[0u64] = x }
+    if std.f64.is_finite(y) { w.pending[1u64] = y }
+}
+
+/// Puts `lookDX` and `lookDY` into `once`, in thousandths up to one.
+fn LookWay.sample(mut w: LookWay, mut once: pe_codec.SortedMap<f64>) {
+    w.sent = .None
+    if w.pending[0u64] == 0.0 && w.pending[1u64] == 0.0 { return }
+    let names: [str; 2] = ["lookDX", "lookDY"]
+    let rest: [f64; 2] = [0.0; 2]
+    for i in 0u64..2u64 {
+        let total = w.pending[i] + w.rest[i]
+        // Half a count goes away from zero and leaves the other half behind with its sign turned. That
+        // is not rounded again before this direction moves.
+        let whole = if w.pending[i] == 0.0 { 0.0 } else { std.f64.round(total) }
+        rest[i] = total - whole
+        if whole != 0.0 { let _ = once.insert(names[i].clone(), control_level(whole / 1000.0)) }
+    }
+    w.sent = .Some(LookSent { counts: w.pending, rest })
+}
+
+/// All of it is used up, even if it was more than a tick can turn. Otherwise a quick flick had a tail.
+fn LookWay.commit(mut w: LookWay) {
+    let .Some(sent) = w.sent else { return }
+    w.sent = .None
+    for i in 0u64..2u64 { w.pending[i] = w.pending[i] - sent.counts[i] }
+    w.rest = sent.rest
+}
+
+/// How fast to look. A free pointer turns `lookX` and `lookY` for one frame. A held one uses up to one
+/// level in a tick and keeps the others.
+struct LookSpeed {
+    level: [f64; 2]
+    sent: Option<LookSent>
+}
+
+fn LookSpeed.none() -> LookSpeed { LookSpeed { level: [0.0; 2], sent: .None } }
+
+fn LookSpeed.add(mut s: LookSpeed, dx: f64, dy: f64, touch: bool, held: bool, plan: ControlPlan) {
+    let factor = (if touch { 0.059 } else { 0.034 }) * plan.sensitivity
+    let most = if held { 4.0 } else { 1.0 }
+    let x = s.level[0u64] + dx * factor
+    let y = s.level[1u64] + dy * factor * (if plan.invert_y { 1.0 } else { -1.0 })
+    if std.f64.is_finite(x) { s.level[0u64] = std.num.clamp(x, -most, most) }
+    if std.f64.is_finite(y) { s.level[1u64] = std.num.clamp(y, -most, most) }
+}
+
+fn LookSpeed.moved(s: LookSpeed) -> bool { s.level[0u64] != 0.0 || s.level[1u64] != 0.0 }
+
+/// Puts the share of the next tick into `once`, on top of what `held` says.
+fn LookSpeed.sample(mut s: LookSpeed, held: pe_codec.SortedMap<f64>, mut once: pe_codec.SortedMap<f64>) {
+    let names: [str; 2] = ["lookX", "lookY"]
+    let share: [f64; 2] = [control_level(s.level[0u64]), control_level(s.level[1u64])]
+    for i in 0u64..2u64 {
+        if share[i] == 0.0 { continue }
+        let sum = control_level((held.get_cloned(names[i]) ?? 0.0) + share[i])
+        let _ = once.insert(names[i].clone(), rounded_level(sum))
+    }
+    s.sent = .Some(LookSent { counts: share, rest: [0.0; 2] })
+}
+
+fn LookSpeed.commit(mut s: LookSpeed) {
+    let .Some(sent) = s.sent else { return }
+    s.sent = .None
+    for i in 0u64..2u64 { s.level[i] = s.level[i] - sent.counts[i] }
+}
+
+/// A finger, known by its screen and its number there
+@derive(Copy)
+priv struct TouchFinger {
+    screen: i64
+    id: i64
+    at: [f64; 2]
+}
+
+/// The fingers on the screens. Each turns the view from where it was itself.
+pub struct TouchFingers { fingers: Vec<TouchFinger> }
+
+pub fn TouchFingers.none() -> TouchFingers { TouchFingers { fingers: Vec.new<TouchFinger>() } }
+
+pub fn TouchFingers.land(mut t: TouchFingers, screen: i64, id: i64, at: [f64; 2]) {
+    t.lift(screen, id)
+    t.fingers.push(TouchFinger { screen, id, at })
+}
+
+/// How far it has moved. One that was down already when the input began anew has to land again.
+pub fn TouchFingers.slide(mut t: TouchFingers, screen: i64, id: i64, at: [f64; 2]) -> Option<[f64; 2]> {
+    for i in 0u64..t.fingers.len() {
+        let f = t.fingers[i]
+        if f.screen != screen || f.id != id { continue }
+        t.fingers[i].at = at
+        return .Some([at[0u64] - f.at[0u64], at[1u64] - f.at[1u64]])
+    }
+    .None
+}
+
+pub fn TouchFingers.lift(mut t: TouchFingers, screen: i64, id: i64) {
+    t.fingers.retain(|f: TouchFinger| -> bool { f.screen != screen || f.id != id })
+}

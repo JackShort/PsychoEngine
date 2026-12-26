@@ -1,0 +1,312 @@
+/// Controllers and the seats that share a screen (`crates/render/src/input/pads.rs`). Rumble and the
+/// names on the buttons are not here yet.
+///
+/// Not compiled yet.
+namespace world
+
+/// So many can share a screen, the one with the keyboard among them
+pub const LOCAL_SEATS: u32 = 4u32
+/// The buttons that every controller has, in the order of browsers
+pub const PAD_BUTTONS: u64 = 16u64
+/// Start, which stops a game that runs
+priv const PAD_START: u64 = 9u64
+
+/// Takes the dead zone out of a stick and stretches what is left to the whole way.
+pub fn stick_beyond(x: f64, y: f64, deadzone: f64) -> (f64, f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(deadzone) || deadzone >= 1.0 { return (0.0, 0.0) }
+    let dead = std.num.max(deadzone, 0.0)
+    let length = std.f64.hypot(x, y)
+    if !std.f64.is_finite(length) || length <= dead { return (0.0, 0.0) }
+    let k = control_level((length - dead) / (1.0 - dead)) / length
+    (x * k, y * k)
+}
+
+/// What a controller says. Sticks count to the right and down.
+@derive(Eq, Show)
+pub struct Pad {
+    /// A number that it keeps while it is there
+    pub index: u32
+    pub name: str
+    /// How far each is pressed, from 0 to 1
+    pub buttons: [f64; 16]
+    /// The left stick, then the right one
+    pub axes: [f64; 4]
+}
+
+fn Pad.is_down(p: Pad, button: u64, trigger: f64) -> bool { p.buttons[button] > 0.0 && p.buttons[button] >= trigger }
+
+/// What a button is for the interface of a game
+priv fn pad_menu_key(button: u64, menu: bool) -> str {
+    match button {
+        0u64 => "Accept"
+        1u64 => "Back"
+        2u64 => "Grab"
+        4u64 => "TabPrevious"
+        5u64 => "TabNext"
+        9u64 => if menu { "Accept" } else { "Back" }
+        12u64 => "DPadUp"
+        13u64 => "DPadDown"
+        14u64 => "DPadLeft"
+        15u64 => "DPadRight"
+        _ => ""
+    }
+}
+
+/// A controller that is there. What it holds when it arrives, or when a menu opens or closes, counts
+/// only after it was let go once.
+priv struct PadSlot {
+    index: u32
+    name: str
+    seat: Option<u32>
+    /// It was seen without a button held, so that the next one can join.
+    armed: bool
+    awake: bool
+    menu: bool
+    pressed: [bool; 16]
+    blocked: [bool; 16]
+    /// Whether each stick has rested since
+    rested: [bool; 2]
+}
+
+priv fn PadSlot.source(s: PadSlot, button: u64) -> str { "pad${s.index}.${button}" }
+
+priv fn PadSlot.sleep(mut s: PadSlot) {
+    s.awake = false
+    s.pressed = [false; 16]
+    s.blocked = [false; 16]
+    s.rested = [false; 2]
+}
+
+/// Lets go of everything it holds.
+priv fn PadSlot.detach(mut s: PadSlot, mut queue: ActionQueue) {
+    for i in 0u64..PAD_BUTTONS { if s.pressed[i] { queue.release(s.source(i)) } }
+    s.sleep()
+}
+
+/// Takes in what a controller at a seat says. Answers whether somebody did something with it.
+priv fn PadSlot.read(mut s: PadSlot, pad: Pad, plan: ControlPlan, menu: bool, seat: u32, mut queue: ActionQueue, mut levels: pe_codec.SortedMap<f64>, mut keys: Vec<str>) -> bool {
+    if !s.awake || s.menu != menu {
+        s.detach(mut queue)
+        s.awake = true
+        s.menu = menu
+        for i in 0u64..PAD_BUTTONS { s.blocked[i] = pad.is_down(i, plan.trigger) }
+    }
+    let used = false
+    for i in 0u64..PAD_BUTTONS {
+        let down = pad.is_down(i, plan.trigger)
+        if !down { s.blocked[i] = false }
+        if s.blocked[i] || down == s.pressed[i] { continue }
+        s.pressed[i] = down
+        if !down {
+            queue.release(s.source(i))
+            continue
+        }
+        used = true
+        let bound: Option<u64> = .None
+        for b in 0u64..plan.bindings.len() {
+            if bound is .None && plan.bindings[b].button == .Some(i.to_u32()) { bound = .Some(b) }
+        }
+        if !menu && bound is .Some(b) {
+            queue.hold(s.source(i), plan.bindings[b].press(seat), Modifiers.none())
+        } else if menu || i == PAD_START {
+            let key = pad_menu_key(i, menu)
+            if !key.is_empty() { keys.push(move key) }
+        }
+    }
+    if menu { return used }
+    for stick in 0u64..2u64 {
+        let walks = stick == 0u64
+        if !(if walks { plan.walks } else { plan.looks }) { continue }
+        let (x, y) = stick_beyond(pad.axes[stick * 2u64], pad.axes[stick * 2u64 + 1u64], if walks { plan.move_deadzone } else { plan.look_deadzone })
+        let rests = x == 0.0 && y == 0.0
+        if rests { s.rested[stick] = true }
+        if rests || !s.rested[stick] { continue }
+        used = true
+        let name = if walks { "move" } else { "look" }
+        let of_seat = seat_suffix(seat)
+        raise_level(mut levels, "${name}X${of_seat}", x)
+        raise_level(mut levels, "${name}Y${of_seat}", if !walks && plan.invert_y { y } else { -y })
+    }
+    used
+}
+
+/// A seat that waits for the controller that had it
+priv struct KeptSeat {
+    seat: u32
+    name: str
+}
+
+/// Every controller. With one seat they all play the same part, so a second one or an exchange needs no
+/// menu. With several, each takes a seat with its first press and keeps it, also while it is unplugged:
+/// only another one that presses while no seat is free takes it. Two with the same name are not told
+/// apart, and the first to return gets the seat that was left first.
+pub struct PadHub {
+    seats: u32
+    /// By their index
+    slots: Vec<PadSlot>
+    /// Those that somebody plays with. With one seat it is the one that did something last, unless a key
+    /// or the mouse did.
+    in_use: Vec<u32>
+    /// The longest wait first
+    kept: Vec<KeptSeat>
+}
+
+pub fn PadHub.new() -> PadHub {
+    PadHub { seats: 1u32, slots: Vec.new<PadSlot>(), in_use: Vec.new<u32>(), kept: Vec.new<KeptSeat>() }
+}
+
+/// Another game, or another number of players.
+fn PadHub.set_seats(mut h: PadHub, players: u32, mut queue: ActionQueue) {
+    let seats = std.num.clamp(players, 1u32, LOCAL_SEATS)
+    if seats == h.seats { return }
+    h.seats = seats
+    h.in_use.clear()
+    h.kept.clear()
+    for i in 0u64..h.slots.len() {
+        h.slots[i].detach(mut queue)
+        h.slots[i].seat = if seats == 1u32 { .Some(0u32) } else { .None }
+    }
+}
+
+/// The seats where somebody plays: that of the keyboard, and each that a controller has taken.
+pub fn PadHub.taken_seats(h: PadHub) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for seat in 0u32..h.seats { if seat == 0u32 || h.is_taken(seat) { out.push(seat) } }
+    out
+}
+
+/// Where a controller sits. None if it has no seat or is not there.
+pub fn PadHub.seat_of(h: PadHub, index: u32) -> Option<u32> {
+    match h.slot_of(index) { .Some(at) => h.slots[at].seat, .None => .None }
+}
+
+/// Forgets what is held. Who sits where outlives a pause.
+fn PadHub.rest(mut h: PadHub) { for i in 0u64..h.slots.len() { h.slots[i].sleep() } }
+
+priv fn PadHub.is_taken(h: PadHub, seat: u32) -> bool {
+    for i in 0u64..h.slots.len() { if h.slots[i].seat == .Some(seat) { return true } }
+    false
+}
+
+priv fn PadHub.slot_of(h: PadHub, index: u32) -> Option<u64> {
+    for i in 0u64..h.slots.len() { if h.slots[i].index == index { return .Some(i) } }
+    .None
+}
+
+/// A key or the mouse is in use now.
+fn PadHub.set_aside(mut h: PadHub) { if h.seats == 1u32 { h.in_use.clear() } }
+
+priv fn PadHub.uses(mut h: PadHub, index: u32) {
+    h.set_aside()
+    for i in 0u64..h.in_use.len() { if h.in_use[i] == index { return } }
+    h.in_use.push(index)
+}
+
+priv fn PadHub.take_seat(mut h: PadHub, at: u64, seat: u32) {
+    h.slots[at].seat = .Some(seat)
+    h.slots[at].sleep()
+    h.uses(h.slots[at].index)
+}
+
+/// Adds a controller. One that comes back has its seat again without a press.
+priv fn PadHub.connect(mut h: PadHub, pad: Pad) {
+    let at = h.slots.len()
+    h.slots.push(PadSlot {
+        index: pad.index, name: pad.name.clone(), seat: if h.seats == 1u32 { .Some(0u32) } else { .None }, armed: false,
+        awake: false, menu: false, pressed: [false; 16], blocked: [false; 16], rested: [false; 2],
+    })
+    for i in 0u64..h.kept.len() {
+        if h.kept[i].name != pad.name || h.is_taken(h.kept[i].seat) { continue }
+        let mine = h.kept.remove(i) catch { _ => return }
+        h.take_seat(at, mine.seat)
+        break
+    }
+    while at > 0u64 && h.slots[at - 1u64].index > pad.index {
+        h.slots.swap(at - 1u64, at)
+        at -= 1u64
+    }
+}
+
+/// Who a seat is kept for
+priv fn PadHub.waits_for(h: PadHub, seat: u32) -> Option<str> {
+    for i in 0u64..h.kept.len() { if h.kept[i].seat == seat { return .Some(h.kept[i].name.clone()) } }
+    .None
+}
+
+/// Gives a controller a seat: its own first, then a free one, and then one that is kept for another. The
+/// seat of the keyboard is the last that it would share.
+priv fn PadHub.claim(mut h: PadHub, at: u64) {
+    // Its own, a free one, any
+    let found: [Option<u32>; 3] = [Option<u32>.None; 3]
+    for k in 1u32..h.seats + 1u32 {
+        let seat = k % h.seats
+        if h.is_taken(seat) { continue }
+        let kind = match h.waits_for(seat) {
+            .Some(name) => if name == h.slots[at].name { 0u64 } else { 2u64 }
+            .None => 1u64
+        }
+        if found[kind] is .None { found[kind] = .Some(seat) }
+    }
+    for kind in 0u64..3u64 {
+        let .Some(seat) = found[kind] else { continue }
+        h.kept.retain(|k: KeptSeat| -> bool { k.seat != seat })
+        h.take_seat(at, seat)
+        return
+    }
+}
+
+/// A controller is gone. It lets go of what it held, and its seat waits for it. Answers whether somebody
+/// played with it, because then the game had better stop.
+pub fn PadHub.drop_pad(mut h: PadHub, index: u32, mut queue: ActionQueue) -> bool {
+    let used = false
+    for i in 0u64..h.in_use.len() { if h.in_use[i] == index { used = true } }
+    h.in_use.retain(|i: u32| -> bool { i != index })
+    let .Some(at) = h.slot_of(index) else { return used }
+    h.slots[at].detach(mut queue)
+    let gone = h.slots.remove(at) catch { _ => return used }
+    let .Some(seat) = gone.seat else { return used }
+    if h.seats == 1u32 { return used }
+    for i in 0u64..h.kept.len() {
+        if h.kept[i].seat != seat { continue }
+        h.kept[i].name = gone.name.clone()
+        return used
+    }
+    h.kept.push(KeptSeat { seat, name: gone.name.clone() })
+    used
+}
+
+/// Takes in what all controllers say: sticks raise `levels`, and what is for a menu goes into `keys`.
+/// One that is not in the list counts as let go. Whether it is gone for good, `drop_pad` has to say,
+/// since the list is also empty while another window has the keyboard.
+fn PadHub.read(mut h: PadHub, pads: [Pad], plan: ControlPlan, menu: bool, mut queue: ActionQueue, mut levels: pe_codec.SortedMap<f64>, mut keys: Vec<str>) {
+    for p in 0u64..pads.len() {
+        let pad: view Pad = pads[p]
+        if h.slot_of(pad.index) is .Some(at) {
+            if h.slots[at].name != pad.name { let _ = h.drop_pad(pad.index, mut queue) }
+        }
+        if h.slot_of(pad.index) is .None { h.connect(pad) }
+        let .Some(at) = h.slot_of(pad.index) else { continue }
+        if h.slots[at].seat is .None {
+            // A button that is held while it is plugged in must not join.
+            let any = false
+            for i in 0u64..PAD_BUTTONS { if pad.is_down(i, plan.trigger) { any = true } }
+            if !any {
+                h.slots[at].armed = true
+            } else if h.slots[at].armed {
+                h.slots[at].armed = false
+                h.claim(at)
+            }
+        }
+        let .Some(seat) = h.slots[at].seat else { continue }
+        if h.slots[at].read(pad, plan, menu, seat, mut queue, mut levels, mut keys) { h.uses(pad.index) }
+    }
+    let in_use = h.in_use.clone()
+    let i = 0u64
+    while i < h.slots.len() {
+        let index = h.slots[i].index
+        let there = false
+        for p in 0u64..pads.len() { if pads[p].index == index { there = true } }
+        if there { i += 1u64 } else { let _ = h.drop_pad(index, mut queue) }
+    }
+    h.in_use = move in_use
+}

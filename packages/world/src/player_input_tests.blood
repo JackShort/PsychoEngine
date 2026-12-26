@@ -1,0 +1,172 @@
+/// From keys, the mouse and fingers to the controls of a tick. The rows are those of `main`
+/// (`crates/render/src/input.rs` and `input/keys.rs`).
+///
+/// Not compiled yet.
+namespace world
+
+priv const IN_PLAY: InputMoment = InputMoment { playing: true, menu: false, focused: true, locked: false }
+
+fn input_of(controls: str) -> PlayerInput {
+    match move ControlPlan.of_text(controls) {
+        .Ok(plan) => PlayerInput.new(move plan)
+        .Err(_) => PlayerInput.new(ControlPlan.none())
+    }
+}
+
+/// What the next tick gets, which uses it
+fn tick_line(mut p: PlayerInput) -> str {
+    let offer = p.offer(IN_PLAY)
+    p.commit()
+    levels_line(offer.held)
+}
+
+priv fn press_key(mut p: PlayerInput, code: str) { p.key_down(code, p.held_with(Modifiers.none())) }
+priv fn click(mut p: PlayerInput, button: u32) { p.button_down(button, p.held_with(Modifiers.none())) }
+
+test "either side holds an action, and Shift lets a player walk" {
+    for name in ["Control", "Shift", "Alt", "Meta"] {
+        let p = input_of("{\"actions\":[{\"id\":\"held\",\"key\":\"${name}\"}]}")
+        assert p.is_bound("${name}Left", Modifiers.none()) && p.is_bound("${name}Right", Modifiers.none())
+        press_key(mut p, "${name}Left")
+        press_key(mut p, "${name}Right")
+        std.test.assert_eq("${name} both", tick_line(mut p), "held 1000")
+        p.key_up("${name}Left")
+        std.test.assert_eq("${name} right", tick_line(mut p), "held 1000")
+        if name == "Shift" {
+            press_key(mut p, "KeyW")
+            std.test.assert_eq("sprint", tick_line(mut p), "held 1000 moveY 1000")
+            p.key_up("KeyW")
+        }
+        p.key_up("${name}Right")
+        std.test.assert_eq("${name} up", tick_line(mut p), "-")
+        // The window loses the keyboard, and nobody tells of the key that comes up.
+        press_key(mut p, "${name}Right")
+        p.reset()
+        std.test.assert_eq("${name} away", tick_line(mut p), "-")
+        assert p.held_with(Modifiers.none()) == Modifiers.none()
+    }
+}
+
+test "keys with others held mean what is closest, and let go what they pressed" {
+    let p = input_of(r#"{"actions":[{"id":"plain","key":"KeyK"},{"id":"copy","key":"Control+KeyK"},{"id":"paste","key":"Control+ShiftRight+KeyK"},{"id":"toggle","key":"Meta+KeyJ"}]}"#)
+    assert p.is_bound("ControlRight", Modifiers.none())
+    press_key(mut p, "ControlRight")
+    press_key(mut p, "ShiftRight")
+    press_key(mut p, "KeyK")
+    std.test.assert_eq("three keys", tick_line(mut p), "paste 1000")
+    p.key_up("ShiftRight")
+    std.test.assert_eq("without Shift", tick_line(mut p), "-")
+    p.key_up("KeyK")
+    press_key(mut p, "KeyK")
+    std.test.assert_eq("two keys", tick_line(mut p), "copy 1000")
+    p.key_up("KeyK")
+    p.key_up("ControlRight")
+    press_key(mut p, "MetaLeft")
+    assert !p.is_bound("KeyK", p.held_with(Modifiers.none()))
+    press_key(mut p, "KeyJ")
+    std.test.assert_eq("Command", tick_line(mut p), "toggle 1000")
+    // A Mac may say nothing of the letter that comes up while Command is held.
+    p.key_up("MetaLeft")
+    std.test.assert_eq("Command up", tick_line(mut p), "-")
+    press_key(mut p, "KeyK")
+    press_key(mut p, "ControlLeft")
+    p.key_up("KeyK")
+    std.test.assert_eq("a tap", tick_line(mut p), "plain 1000")
+    std.test.assert_eq("no more", tick_line(mut p), "-")
+}
+
+test "a click with a key held is another control" {
+    let p = input_of(r#"{"actions":[{"id":"primary","key":null,"mouse":0},{"id":"alternate","key":"Option+Mouse0"},{"id":"special","key":"Shift+AltRight+Mouse0"},{"id":"side","key":"AltLeft+Mouse3"}]}"#)
+    click(mut p, 0u32)
+    std.test.assert_eq("alone", tick_line(mut p), "primary 1000")
+    press_key(mut p, "AltLeft")
+    click(mut p, 3u32)
+    std.test.assert_eq("side", tick_line(mut p), "primary 1000 side 1000")
+    p.key_up("AltLeft")
+    p.button_up(0u32)
+    std.test.assert_eq("both let go", tick_line(mut p), "-")
+    p.button_up(3u32)
+    press_key(mut p, "ShiftLeft")
+    press_key(mut p, "AltRight")
+    click(mut p, 0u32)
+    std.test.assert_eq("two held", tick_line(mut p), "special 1000")
+    p.key_up("AltRight")
+    std.test.assert_eq("one let go", tick_line(mut p), "-")
+    p.button_up(0u32)
+    p.key_up("ShiftLeft")
+    // The key came up before the click arrived.
+    press_key(mut p, "AltLeft")
+    let at_press = p.held_with(Modifiers.none())
+    p.key_up("AltLeft")
+    p.button_down(0u32, at_press)
+    std.test.assert_eq("late", tick_line(mut p), "alternate 1000")
+    std.test.assert_eq("late, over", tick_line(mut p), "-")
+    // An event says that Alt is held, though nobody saw which one.
+    p.button_down(0u32, Modifiers.flags(false, false, true, false))
+    std.test.assert_eq("some Alt", tick_line(mut p), "alternate 1000")
+    std.test.assert_eq("it stays", tick_line(mut p), "alternate 1000")
+}
+
+test "the free mouse, a finger and the held mouse turn the view" {
+    let p = input_of(r#"{"look":true}"#)
+    p.look(10.0, 0.0, .Pointer, false)
+    std.test.assert_eq("free", tick_line(mut p), "lookX 340")
+    std.test.assert_eq("for one frame", tick_line(mut p), "-")
+
+    p.fingers.land(1i64, 7i64, [100.0, 100.0])
+    p.fingers.land(1i64, 8i64, [400.0, 100.0])
+    if p.fingers.slide(1i64, 7i64, [103.0, 100.0]) is .Some(way) { p.look(way[0u64], way[1u64], .Touch, false) }
+    if p.fingers.slide(1i64, 8i64, [402.0, 100.0]) is .Some(way) { p.look(way[0u64], way[1u64], .Touch, false) }
+    std.test.assert_eq("two fingers", tick_line(mut p), "lookX 295")
+    assert p.fingers.slide(2i64, 7i64, [0.0, 0.0]) is .None
+    p.fingers.lift(1i64, 7i64)
+    assert p.fingers.slide(1i64, 7i64, [150.0, 100.0]) is .None
+    p.reset()
+    assert p.fingers.slide(1i64, 8i64, [450.0, 100.0]) is .None
+
+    let held = InputMoment { locked: true, ..IN_PLAY }
+    p.look(50.0, 0.0, .Captured, true)
+    std.test.assert_eq("held", levels_line(p.offer(held).once), "lookX 1000")
+    p.commit()
+    std.test.assert_eq("what was left", levels_line(p.offer(held).once), "lookX 700")
+    // Letting go of the mouse forgets the rest.
+    let _ = p.offer(IN_PLAY)
+    std.test.assert_eq("let go", levels_line(p.offer(held).once), "-")
+
+    let far = input_of(r#"{"look":true,"lookDelta":true}"#)
+    far.look(50.0, -20.0, .Captured, true)
+    std.test.assert_eq("its way", levels_line(far.offer(held).once), "lookDX 50 lookDY 20")
+    far.commit()
+    far.look(10.0, 0.0, .Touch, true)
+    std.test.assert_eq("a finger beside it", levels_line(far.offer(held).once), "lookX 590")
+
+    let still = input_of("{}")
+    still.look(10.0, 0.0, .Pointer, false)
+    std.test.assert_eq("a game that does not look", tick_line(mut still), "-")
+}
+
+test "nothing reaches the game through a menu or from a window without the keyboard" {
+    let p = input_of(r#"{"actions":[{"id":"fire","key":"Space"}]}"#)
+    press_key(mut p, "Space")
+    std.test.assert_eq("menu", levels_line(p.offer(InputMoment { menu: true, ..IN_PLAY }).held), "-")
+    std.test.assert_eq("away", levels_line(p.offer(InputMoment { focused: false, ..IN_PLAY }).held), "-")
+    std.test.assert_eq("back", tick_line(mut p), "fire 1000")
+}
+
+test "the world takes an offer as it is, and what is for one tick only in the first" {
+    let held = pe_codec.SortedMap.new<f64>()
+    let _ = held.insert("fire", 1.0)
+    let _ = held.insert("lookX", -0.333)
+    let once = pe_codec.SortedMap.new<f64>()
+    let _ = once.insert("lookX", 0.5)
+    let _ = once.insert("lookDY", -0.08)
+    let offer = InputOffer { held: move held, once: move once }
+    let c = ControlsState.default()
+    assert c.apply(offer.text(true)) is .Ok(_)
+    assert c.axis("fire") == 1.0f32 && c.axis("lookX") == 0.5f32 && c.axis("lookDY") == -0.08f32
+    assert c.apply(offer.text(false)) is .Ok(_)
+    assert c.axis("fire") == 1.0f32 && c.axis("lookX") == -0.333f32 && !c.is_held("lookDY")
+    let nothing = InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
+    assert c.apply(nothing.text(true)) is .Ok(_)
+    assert !c.is_held("fire")
+}

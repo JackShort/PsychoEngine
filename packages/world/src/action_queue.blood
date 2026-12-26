@@ -1,0 +1,171 @@
+/// Presses and releases on their way into the ticks of a game (`crates/render/src/input/queue.rs`). A
+/// short tap must not vanish between two ticks, so every change of a control waits until one has used it.
+///
+/// Not compiled yet.
+namespace world
+
+/// So many changes of one control can wait
+priv const MOST_WAITING: u64 = 24u64
+
+/// What one key, button or finger does to a control
+@derive(Eq, Show)
+struct Press {
+    /// The name that the script knows
+    id: str
+    /// 1, or -1 for the backwards half of an axis
+    sign: f64
+    is_action: bool
+}
+
+fn Press.clone_press(p: Press) -> Press { Press { id: p.id.clone(), sign: p.sign, is_action: p.is_action } }
+
+/// The same key means a control of its own at each seat.
+fn Binding.press(b: Binding, seat: u32) -> Press {
+    Press { id: "${b.id}${seat_suffix(seat)}", sign: if b.backwards { -1.0 } else { 1.0 }, is_action: b.is_action }
+}
+
+/// What the names of a seat end with. The first one has them as they are.
+fn seat_suffix(seat: u32) -> str { if seat == 0u32 { "" } else { "P${seat + 1u32}" } }
+
+/// A number that a control can have
+fn control_level(v: f64) -> f64 { if std.f64.is_finite(v) { std.num.clamp(v, -1.0, 1.0) } else { 0.0 } }
+
+/// In thousandths, as a tick takes it. Halves go up, and there is no negative zero.
+fn rounded_level(v: f64) -> f64 {
+    let floor = std.f64.floor(v * 1000.0)
+    let r = (if v * 1000.0 - floor >= 0.5 { floor + 1.0 } else { floor }) / 1000.0
+    if std.f64.is_finite(r) && r != 0.0 { r } else { 0.0 }
+}
+
+/// Of several devices on one control the one counts that is moved furthest.
+fn raise_level(mut levels: pe_codec.SortedMap<f64>, name: str, value: f64) {
+    if std.f64.abs(value) > std.f64.abs(levels.get_cloned(name) ?? 0.0) { let _ = levels.insert(name.clone(), value) }
+}
+
+/// Something that is held down now
+priv struct HeldSource {
+    /// `keySpace`, `mouse0`, `pad3.12`
+    source: str
+    press: Press
+    required: Modifiers
+}
+
+priv struct WaitingControl {
+    id: str
+    /// What it comes to with everything that holds it
+    value: f64
+    /// What the last tick was given
+    confirmed: f64
+    levels: Vec<f64>
+    /// What the last sample offered, until a tick takes it
+    offered: Option<f64>
+}
+
+pub struct ActionQueue {
+    sources: Vec<HeldSource>
+    controls: Vec<WaitingControl>
+    /// Changes that had no room any more
+    pub dropped: u32
+}
+
+pub fn ActionQueue.new() -> ActionQueue {
+    ActionQueue { sources: Vec.new<HeldSource>(), controls: Vec.new<WaitingControl>(), dropped: 0u32 }
+}
+
+/// Everything is let go, and nothing waits any more.
+pub fn ActionQueue.clear(mut q: ActionQueue) {
+    q.sources.clear()
+    q.controls.clear()
+}
+
+priv fn ActionQueue.place_of(q: ActionQueue, source: str) -> Option<u64> {
+    for i in 0u64..q.sources.len() { if q.sources[i].source == source { return .Some(i) } }
+    .None
+}
+
+/// A source goes down. While it is, it says nothing new.
+fn ActionQueue.hold(mut q: ActionQueue, source: str, move press: Press, required: Modifiers) {
+    if q.place_of(source) is .Some(_) { return }
+    let id = press.id.clone()
+    let is_action = press.is_action
+    q.sources.push(HeldSource { source: source.clone(), press: move press, required })
+    q.settle(id, is_action)
+}
+
+/// A source comes up. It gives back exactly what it had pressed: by now its key could mean another control.
+fn ActionQueue.release(mut q: ActionQueue, source: str) {
+    let .Some(at) = q.place_of(source) else { return }
+    let gone = q.sources.remove(at) catch { _ => return }
+    q.settle(gone.press.id, gone.press.is_action)
+}
+
+/// A key came up that others needed held.
+fn ActionQueue.release_needing(mut q: ActionQueue, released: Modifiers, held: Modifiers) {
+    let i = 0u64
+    while i < q.sources.len() {
+        if q.sources[i].required.lost(released, held) {
+            let source = q.sources[i].source.clone()
+            q.release(source)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Queues the new level of a control if it has one.
+priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool) {
+    let sum = 0.0
+    for i in 0u64..q.sources.len() { if q.sources[i].press.id == id { sum += q.sources[i].press.sign } }
+    let value = control_level(sum)
+    let at = q.controls.len()
+    for i in 0u64..q.controls.len() { if q.controls[i].id == id { at = i } }
+    if at == q.controls.len() {
+        q.controls.push(WaitingControl { id: id.clone(), value: 0.0, confirmed: 0.0, levels: Vec.new<f64>(), offered: .None })
+    }
+    if q.controls[at].value == value { return }
+    q.controls[at].value = value
+    // Who turns round at once wants no tick of standing in between.
+    let n = q.controls[at].levels.len()
+    if !is_action && n > 0u64 {
+        let prior = if n >= 2u64 { q.controls[at].levels[n - 2u64] } else { q.controls[at].confirmed }
+        if value * prior < 0.0 && q.controls[at].levels[n - 1u64] == 0.0 { q.controls[at].levels.truncate(n - 1u64) }
+    }
+    if q.controls[at].levels.len() >= MOST_WAITING {
+        // A press and its release, so that nothing stays held. The first one was offered already.
+        for _ in 0u32..2u32 { let _ = q.controls[at].levels.remove(1u64) catch { _ => return } }
+        q.dropped += 2u32
+    }
+    q.controls[at].levels.push(value)
+}
+
+/// What the next tick gets, with the `levels` of sticks and the like. The same again until `commit`.
+fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe_codec.SortedMap<f64> {
+    let sums = levels.clone_map()
+    for i in 0u64..q.controls.len() {
+        let waits = !q.controls[i].levels.is_empty()
+        let v = if waits { q.controls[i].levels[0u64] } else { q.controls[i].value }
+        q.controls[i].offered = if waits { .Some(v) } else { .None }
+        let id = q.controls[i].id.clone()
+        let sum = control_level((sums.get_cloned(id) ?? 0.0) + v)
+        let _ = sums.insert(move id, sum)
+    }
+    let out = pe_codec.SortedMap.new<f64>()
+    for i in 0u64..sums.len() {
+        let .Some(name) = sums.key_at(i) else { continue }
+        let v = rounded_level(control_level(sums.get_cloned(name) ?? 0.0))
+        if v != 0.0 { let _ = out.insert(name.clone(), v) }
+    }
+    out
+}
+
+/// A tick has used the last sample.
+fn ActionQueue.commit(mut q: ActionQueue) {
+    for i in 0u64..q.controls.len() {
+        let .Some(v) = q.controls[i].offered else { continue }
+        q.controls[i].offered = .None
+        q.controls[i].confirmed = v
+        if !q.controls[i].levels.is_empty() && q.controls[i].levels[0u64] == v {
+            let _ = q.controls[i].levels.remove(0u64) catch { _ => return }
+        }
+    }
+}

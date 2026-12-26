@@ -1,0 +1,195 @@
+/// All rules between the devices of a player and the controls of a tick (`crates/render/src/input.rs`).
+/// The game sees only named controls. Whoever has the window tells here what the devices do, takes an
+/// `offer` for the next tick, and calls `commit` once a tick has used it.
+///
+/// `main` also sends the seats that may vote and the part of a tick in which a key went down. This
+/// version cannot read either in an input yet, and an input with one would be refused as a whole.
+///
+/// Not compiled yet.
+namespace world
+
+/// What goes on while an input is taken
+@derive(Copy, Eq, Show)
+pub struct InputMoment {
+    /// The game runs
+    pub playing: bool
+    /// Something lies over it that has the controls
+    pub menu: bool
+    /// Its window has the keyboard
+    pub focused: bool
+    /// It holds the mouse
+    pub locked: bool
+}
+
+/// What the next ticks get
+pub struct InputOffer {
+    /// For every tick until the next offer
+    pub held: pe_codec.SortedMap<f64>
+    /// In place of it for the first of them only
+    pub once: pe_codec.SortedMap<f64>
+}
+
+/// The input of a tick as JSON. The `first` one also gets what only it may have.
+pub fn InputOffer.text(o: InputOffer, first: bool) -> str {
+    let all = o.held.clone_map()
+    if first {
+        for i in 0u64..o.once.len() {
+            let .Some(name) = o.once.key_at(i) else { continue }
+            let _ = all.insert(name.clone(), o.once.get_cloned(name) ?? 0.0)
+        }
+    }
+    let jb = JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    for i in 0u64..all.len() {
+        let .Some(name) = all.key_at(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(name)
+        jb.push_f64(all.get_cloned(name) ?? 0.0)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct PlayerInput {
+    pub plan: ControlPlan
+    keys: KeyMap
+    pub queue: ActionQueue
+    pub hub: PadHub
+    pub fingers: TouchFingers
+    modifiers: Modifiers
+    speed: LookSpeed
+    way: LookWay
+    /// Of the sticks, from the last look at them
+    levels: pe_codec.SortedMap<f64>
+}
+
+pub fn PlayerInput.new(move plan: ControlPlan) -> PlayerInput {
+    let p = PlayerInput {
+        keys: KeyMap.of(plan.bindings)
+        plan: move plan
+        queue: ActionQueue.new()
+        hub: PadHub.new()
+        fingers: TouchFingers.none()
+        modifiers: Modifiers.none()
+        speed: LookSpeed.none()
+        way: LookWay.none()
+        levels: pe_codec.SortedMap.new<f64>()
+    }
+    p.hub.set_seats(p.plan.players, mut p.queue)
+    p
+}
+
+/// Takes other controls, as after a change of the game.
+pub fn PlayerInput.bind(mut p: PlayerInput, move plan: ControlPlan) {
+    p.keys = KeyMap.of(plan.bindings)
+    p.plan = move plan
+    p.hub.set_seats(p.plan.players, mut p.queue)
+    p.reset()
+}
+
+/// Lets go of everything, as when the window loses the keyboard: nobody tells it of keys that come up.
+pub fn PlayerInput.reset(mut p: PlayerInput) {
+    p.queue.clear()
+    p.modifiers = Modifiers.none()
+    p.fingers = TouchFingers.none()
+    p.speed = LookSpeed.none()
+    p.way = LookWay.none()
+    p.hub.rest()
+}
+
+/// What is held, by the keys that were seen and by what an event says.
+pub fn PlayerInput.held_with(p: PlayerInput, flags: Modifiers) -> Modifiers { p.modifiers.union(flags) }
+
+/// Whether a key means something in this game while others are held.
+pub fn PlayerInput.is_bound(p: PlayerInput, code: str, held: Modifiers) -> bool {
+    if p.keys.key(code, held) is .Some(_) { return true }
+    match Modifiers.code(code) { .Some(m) => p.keys.used.overlaps(m), .None => false }
+}
+
+pub fn PlayerInput.key_down(mut p: PlayerInput, code: str, held: Modifiers) {
+    p.hub.set_aside()
+    if Modifiers.code(code) is .Some(m) { p.modifiers = p.modifiers.union(m) }
+    if p.keys.key(code, held) is .Some(hit) { p.queue.hold("key${code}", p.plan.bindings[hit.binding].press(0u32), hit.required) }
+}
+
+pub fn PlayerInput.key_up(mut p: PlayerInput, code: str) {
+    p.queue.release("key${code}")
+    if Modifiers.code(code) is .Some(m) {
+        p.modifiers = p.modifiers.without(m)
+        p.queue.release_needing(m, p.modifiers)
+    }
+}
+
+/// A button of the mouse, counted as browsers do: left, middle, right, back, forward
+pub fn PlayerInput.button_down(mut p: PlayerInput, button: u32, held: Modifiers) {
+    p.hub.set_aside()
+    let source = "mouse${button}"
+    if p.keys.mouse(button, held) is .Some(hit) {
+        p.queue.hold(source, p.plan.bindings[hit.binding].press(0u32), hit.required)
+        // What it needs could have come up before the click arrives here.
+        if hit.required.lost(held.physical(), p.modifiers) { p.queue.release(source) }
+        return
+    }
+    for i in 0u64..p.plan.bindings.len() {
+        if p.plan.bindings[i].mouse != .Some(button) { continue }
+        p.queue.hold(source, p.plan.bindings[i].press(0u32), Modifiers.none())
+        return
+    }
+}
+
+pub fn PlayerInput.button_up(mut p: PlayerInput, button: u32) { p.queue.release("mouse${button}") }
+
+/// The mouse or a finger moved, in pixels of a page, or in its own counts while the game holds it.
+pub fn PlayerInput.look(mut p: PlayerInput, dx: f64, dy: f64, motion: LookMotion, locked: bool) {
+    if !p.plan.looks { return }
+    // A free mouse also moves when somebody bumps into the table.
+    if motion != .Pointer { p.hub.set_aside() }
+    if motion == .Captured && p.plan.look_delta {
+        p.way.add(dx, dy, p.plan)
+    } else {
+        p.speed.add(dx, dy, motion == .Touch, locked, p.plan)
+    }
+}
+
+/// Reads the controllers. Answers what they say to a menu, or to a game that is to stop: `Accept`,
+/// `Back`, `DPadUp` and so on.
+pub fn PlayerInput.read_pads(mut p: PlayerInput, pads: [Pad], menu: bool) -> Vec<str> {
+    let keys = Vec.new<str>()
+    p.levels = pe_codec.SortedMap.new<f64>()
+    p.hub.read(pads, p.plan, menu, mut p.queue, mut p.levels, mut keys)
+    keys
+}
+
+/// The controls for the next tick. The same again until `commit`.
+pub fn PlayerInput.offer(mut p: PlayerInput, now: InputMoment) -> InputOffer {
+    let levels = std.mem.replace(mut p.levels, pe_codec.SortedMap.new<f64>())
+    if !now.locked && p.speed.moved() {
+        let _ = levels.insert("lookX", p.speed.level[0u64])
+        let _ = levels.insert("lookY", p.speed.level[1u64])
+    }
+    let held = if now.menu || !now.focused { pe_codec.SortedMap.new<f64>() } else { p.queue.sample(levels) }
+    let once = pe_codec.SortedMap.new<f64>()
+    if now.locked && now.playing && !now.menu {
+        p.way.sample(mut once)
+        if p.speed.moved() { p.speed.sample(held, mut once) }
+    } else {
+        p.way = LookWay.none()
+        p.speed = LookSpeed.none()
+    }
+    InputOffer { held: move held, once: move once }
+}
+
+/// A tick has used the last offer, whether or not its picture is shown.
+pub fn PlayerInput.commit(mut p: PlayerInput) {
+    p.queue.commit()
+    p.speed.commit()
+    p.way.commit()
+}
+
+/// The plan of controls as `game.play.controls` has them, for a player without a project
+pub fn ControlPlan.of_text(text: str) -> Result<ControlPlan, Vec<Issue>> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(text, "controls", mut issues) else { return .Err(move issues) }
+    let plan = read_controls(move f, mut issues)
+    if issues.is_empty() { .Ok(move plan) } else { .Err(move issues) }
+}
