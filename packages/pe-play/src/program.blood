@@ -177,8 +177,7 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
     let streams: Vec<Vec<Stream>> = [std.mem.take(mut w.streams)]
     let f = Frame.open(move l, move streams)
     let before = std.fuel.consumed()
-    let r = std.fuel.run_metered<bool>(l.call.steps, || -> bool { run_world(mut state, mut f, h); true })
-    if r is .Err(_) { f.blame(out_of_steps(l.call.steps)) }
+    if !run_world_for(mut state, mut f, h, l.call.steps) { f.blame(out_of_steps(l.call.steps)) }
     f.note_cost(std.fuel.consumed() - before)
     w.state = .Some(move state)
     if f.streams.len() > 0u64 { w.streams = std.mem.take(mut f.streams[0]) }
@@ -186,6 +185,12 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
     let why = f.trouble()
     if why.len() > 0u64 { return refuse(l, why) }
     hand_over(f)
+}
+
+/// Run it with a limit. The answer is whether it ended by itself.
+priv fn run_world_for<S: std.Storable>(mut s: S, mut f: Frame, h: WorldHooks<S>, steps: u64) -> bool {
+    let r = std.fuel.run_metered<bool>(steps, || -> bool { run_world(mut s, mut f, h); true })
+    r is .Ok(_)
 }
 
 priv fn World.make<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
@@ -214,9 +219,45 @@ priv fn read_state<S: std.Json>(text: str, moving: bool, from: u32, migrate: Opt
             .Err(e) => { return .Err(e.format()) }
         }
     }
-    match try std.json.decode<S>(text) {
-        .Ok(s) => .Ok(move s)
+    let read = try std.json.decode<S>(text)
+    match move read {
+        .Ok(s) => {
+            if moving {
+                let old = std.json.Value.parse(text) catch { _ => return .Ok(move s) }
+                let new = std.json.Value.parse(std.json.encode(s)) catch { _ => return .Ok(move s) }
+                let gone = lost_field(old, new)
+                if gone.len() > 0u64 {
+                    let why = "${gone}: the changed script has no such field, and no migrate that drops it"
+                    return .Err(why)
+                }
+            }
+            .Ok(move s)
+        }
         .Err(e) => .Err(e.format())
+    }
+}
+
+/// The path of a field that a value has and its successor does not, or an empty text.
+priv fn lost_field(old: std.json.Value, new: std.json.Value) -> str {
+    match old {
+        .Object { keys, values } => {
+            if !new.is_object() { return "" }
+            for i in 0u64..keys.len() {
+                let .Some(n) = new.get_view(keys[i]) else { return ".${keys[i]}" }
+                let inner = lost_field(values[i], n.to_owned())
+                if inner.len() > 0u64 { return ".${keys[i]}${inner}" }
+            }
+            ""
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(n) = new.at_view(i) else { return "" }
+                let inner = lost_field(items[i], n.to_owned())
+                if inner.len() > 0u64 { return "[${i}]${inner}" }
+            }
+            ""
+        }
+        _ => ""
     }
 }
 
@@ -347,8 +388,7 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
     let before = std.fuel.consumed()
     while from < n {
         let to = std.num.min(from + size, n)
-        let r = std.fuel.run_metered<bool>(l.call.steps, || -> bool { run_owners(mut own, from, to, mut f, h); true })
-        if r is .Err(_) { f.blame(out_of_steps(l.call.steps)) }
+        if !run_owners_for(mut own, from, to, mut f, h, l.call.steps) { f.blame(out_of_steps(l.call.steps)) }
         if f.fault.len() > 0u64 { break }
         from = to
     }
@@ -361,6 +401,11 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
     c.sites = std.mem.take(mut f.sites)
     if f.fault.len() > 0u64 { return refuse(l, "\n${from}\n${f.fault}") }
     hand_over(f)
+}
+
+priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>, from: u64, to: u64, mut f: Frame, h: Hooks<S, P>, steps: u64) -> bool {
+    let r = std.fuel.run_metered<bool>(steps, || -> bool { run_owners(mut own, from, to, mut f, h); true })
+    r is .Ok(_)
 }
 
 priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS == 0u32 || f.l.call.hooks & hook != 0u32 }
@@ -533,4 +578,18 @@ pub fn tell_about(l: Lent, behaviors: [str]) -> i64 {
     out.push_str("]")
     let take = l.take
     if take(l.desk, [], out.view_of()) { 1i64 } else { -1i64 }
+}
+
+/// Hooks for a world script that only has a start and a step.
+pub fn WorldHooks.of<S>(start: fn() -> S, step: fn(mut S, mut Frame) -> ()) -> WorldHooks<S> {
+    WorldHooks { start, step, on_timer: .None, on_message: .None, on_sequence: .None, on_reload: .None, migrate: .None }
+}
+
+/// A behavior that does nothing yet.
+pub fn Hooks.none<S, P>() -> Hooks<S, P> {
+    Hooks {
+        on_spawn: .None, on_start: .None, on_enable: .None, on_disable: .None, on_destroy: .None, on_tick: .None, on_batch: .None, on_message: .None
+        on_timer: .None, on_contact: .None, on_trigger: .None, on_marker: .None, on_sequence: .None, on_decide: .None, on_decide_batch: .None
+        on_reload: .None, migrate: .None
+    }
 }

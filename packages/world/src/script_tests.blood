@@ -1,0 +1,159 @@
+/// Games of a few lines that run on the stage. They hold what scripts can rely on. The numbers and texts
+/// are those of the Rust engine, commit 01d63e8e, for the same scripts.
+namespace world
+
+@derive(std.Json)
+struct NoSettings {}
+
+/// Two actors `a` and `b` with a counter and the behavior `motion`, and `c`, which waits in the pool `copy`.
+fn toy_plan(change: fn(mut ScriptConfig) -> ()) -> ScriptPlan fails { ScriptFault } {
+    let config = toy_config()?
+    change(mut config)
+    let actors: Vec<ScriptActor> = []
+    for id in ["a", "b", "c"] {
+        let a = ScriptActor.of(id)
+        a.name = "actor ${id}"
+        if id == "c" { a.pool = "copy" } else { a.tags = ["blue"] }
+        let _ = a.components.insert("counter", json_object([]))
+        let _ = a.bindings.insert("move", ScriptBinding.of("motion"))
+        actors.push(move a)
+    }
+    match ScriptPlan.new("arena", move config, actors, toy_limits()) {
+        .Ok(p) => move p
+        .Err(e) => fail script_fault(e)
+    }
+}
+fn toy_limits() -> ResolvedSimulationBudgets { ResolvedSimulationBudgets { sdk_slots: UNLIMITED_COUNT, receiving_actors: UNLIMITED_COUNT, actor_changes: UNLIMITED_COUNT } }
+fn toy_config() -> ScriptConfig fails { ScriptFault } {
+    let text = "{\"version\":1,\"components\":{\"counter\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"default\":0,\"maximum\":100}}}},\"events\":{\"ping\":{\"type\":\"number\"}},\"behaviors\":{\"motion\":{\"script\":\"motion\",\"read\":[\"Transform\",\"counter\"],\"write\":[\"counter\",\"Transform\"],\"subscribe\":[\"ping\"],\"spawn\":[\"copy\"]}}}"
+    match ScriptConfig.parse(text) {
+        .Ok(c) => move c
+        .Err(e) => fail script_fault(e)
+    }
+}
+fn as_it_is(mut _c: ScriptConfig) {}
+
+/// The scripts of a game with one behavior.
+trait ToyScripts<W, S> {
+    fn root(k: Self) -> pe.WorldHooks<W>
+    fn motion(k: Self) -> pe.Hooks<S, NoSettings>
+}
+struct Toy<K, W, S> {
+    scripts: K
+    root: pe.World<W>
+    motion: pe.Cast<S, NoSettings>
+}
+impl<K: ToyScripts<W, S>, W: std.Json + std.Storable, S: std.Json + std.Storable> pe.Game for Toy<K, W, S> {
+    fn enter(mut g: Toy<K, W, S>, move l: pe.Lent) -> i64 {
+        let hooks = g.scripts.motion()
+        if l.call.mode == pe.MODE_ABOUT {
+            let one = hooks.about("motion")
+            return pe.tell_about(l, [one])
+        }
+        let root = g.scripts.root()
+        if l.call.module == 0u32 { g.root.enter(move l, root) } else { g.motion.enter(move l, hooks) }
+    }
+}
+fn toy<K: ToyScripts<W, S>, W, S>(move scripts: K) -> pe.BuiltIn<Toy<K, W, S>> {
+    pe.BuiltIn.new<Toy<K, W, S>>(Toy { scripts, root: pe.World.new<W>(), motion: pe.Cast.new<S, NoSettings>() })
+}
+
+// --- Birth and life
+
+@derive(std.Json)
+struct BirthState {
+    probe: str = ""
+    h: pe.Id = pe.Id { index: 4294967295u32, generation: 0u32 }
+    height: f64 = -1.0
+    stale: bool = false
+    fresh: pe.Id = pe.Id { index: 4294967295u32, generation: 0u32 }
+}
+@derive(std.Json)
+struct Counter { n: i64 }
+@derive(std.Json)
+struct CounterPatch { counter: Counter }
+@derive(std.Json)
+struct Place { translation: [f32; 3] }
+@derive(std.Json)
+struct Ground { height: f64 }
+@derive(std.Json)
+struct GroundQuestion { type: str, point: [f32; 2] }
+@derive(std.Json)
+struct Motion { starts: i64 = 0i64, n: i64 = 0i64 }
+
+fn birth_step(mut s: BirthState, mut f: pe.Frame) {
+    if f.tick == 1u32 {
+        let q = pe.Query {}
+        q.tag = .Some("blue")
+        q.near = .Some([0.0f32, 0.0f32, 0.0f32])
+        q.limit = 1u32
+        let found = f.query(q)
+        s.probe = f.name(found.rows[0].id)
+        s.h = f.spawn_with("copy", Place { translation: [2.0f32, 0.0f32, 0.0f32] }, CounterPatch { counter: Counter { n: 3i64 } })
+        f.send_to(s.h, "move", "ping", 8.0f64)
+        f.schedule("discard", 2u32, pe.nothing())
+        f.cancel("discard")
+        f.request("ground", GroundQuestion { type: "terrain", point: [0.0f32, 0.0f32] })
+    }
+    if f.tick == 2u32 { if f.result<Ground>("ground") is .Some(g) { s.height = g.height } }
+    if f.tick == 4u32 { f.destroy(s.h) }
+    if f.tick == 5u32 {
+        s.stale = !f.valid(s.h)
+        s.fresh = f.spawn("copy")
+    }
+}
+struct Birth {}
+impl ToyScripts<BirthState, Motion> for Birth {
+    fn root(_k: Birth) -> pe.WorldHooks<BirthState> { pe.WorldHooks.of<BirthState>({ => BirthState {} }, birth_step) }
+    fn motion(_k: Birth) -> pe.Hooks<Motion, NoSettings> { birth_hooks() }
+}
+fn birth_hooks() -> pe.Hooks<Motion, NoSettings> {
+    let h = pe.Hooks.none<Motion, NoSettings>()
+    h.on_start = .Some({ mut o: pe.Own<Motion, NoSettings>, mut f: pe.Frame =>
+        o.state.starts += 1i64
+        f.schedule_every("remind", 1u32, 2u32, pe.nothing())
+    })
+    h.on_message = .Some({ mut o: pe.Own<Motion, NoSettings>, mut f: pe.Frame, move e: pe.Message =>
+        o.state.n += (f.data<f64>(e.data) ?? 0.0).to_i64()
+    })
+    h.on_timer = .Some({ mut o: pe.Own<Motion, NoSettings>, mut _f: pe.Frame, move _t: pe.Timer => o.state.n += 1i64 })
+    h.on_tick = .Some({ mut o: pe.Own<Motion, NoSettings>, mut f: pe.Frame =>
+        let me = f.me()
+        f.write(me, "counter", Counter { n: o.state.n })
+    })
+    h.on_destroy = .Some({ mut _o: pe.Own<Motion, NoSettings>, mut f: pe.Frame =>
+        let id = f.id()
+        f.event("retired", Retired { id })
+    })
+    h
+}
+@derive(std.Json)
+struct Retired { id: str }
+
+fn stage_of<G: pe.Game + std.Clone + std.Storable>(move plan: ScriptPlan, move game: pe.BuiltIn<G>) -> ScriptStage<pe.BuiltIn<G>> fails { ScriptFault } {
+    match ScriptStage.start<pe.BuiltIn<G>>(move plan, move game, 21u32) {
+        .Ok(s) => move s
+        .Err(e) => fail script_fault(e)
+    }
+}
+/// Fail the test if something went wrong.
+fn fine(why: Option<str>) fails { ScriptFault } { if why is .Some(e) { fail script_fault(e) } }
+fn state<P: pe.Program + std.Storable>(mut s: ScriptStage<P>, owner: str) -> str fails { ScriptFault } {
+    let .Some(o) = s.run.plan.owner_named(owner) else { fail script_fault("no owner ${owner}") }
+    match s.run.state_of(o) {
+        .Ok(t) => t.0.clone()
+        .Err(e) => fail script_fault(e)
+    }
+}
+
+test "scripts bring an actor into the world and take it out" {
+    let game = toy<Birth, BirthState, Motion>(Birth {})
+    let s = stage_of(toy_plan(as_it_is)?, move game)?
+    fine(s.advance(3u32))?
+    let c = s.run.plan.names.get_cloned("c") ?? 0u32
+    assert s.run.store.components[c.to_u64()].get_cloned("counter") == .Some("{\"n\":9}")
+    assert s.run.store.components[0].get_cloned("counter") == .Some("{\"n\":1}")
+    fine(s.advance(5u32))?
+    assert state(mut s, "world")? == "{\"probe\":\"a\",\"h\":{\"index\":2,\"generation\":1},\"height\":0.0,\"stale\":true,\"fresh\":{\"index\":2,\"generation\":2}}"
+    assert state(mut s, "c/move")? == "{\"starts\":1,\"n\":1}"
+}

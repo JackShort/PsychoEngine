@@ -1,0 +1,255 @@
+/// A world that is just large enough for scripts: actors that move by their velocity, a flat ground and one
+/// plugin that counts. Tests and measurements use it, and it shows what a world has to do for its scripts.
+namespace world
+
+/// Ticks between two states that the stage can go back to.
+pub const STAGE_KEEPS: u32 = 60u32
+
+/// What answers the scripts.
+pub struct StageWorld {
+    /// The height of the ground.
+    pub ground: f32
+    /// What the plugin `counter` has counted.
+    pub count: i64
+    /// The types of the requests so far.
+    pub asked: Vec<str>
+}
+
+pub fn StageWorld.new() -> StageWorld { StageWorld { ground: 0.0f32, count: 0i64, asked: [] } }
+
+/// The methods of the plugin of the stage.
+pub fn stage_methods() -> Vec<ScriptMethod> {
+    [ScriptMethod { plugin: "counter", name: "value", command: false }, ScriptMethod { plugin: "counter", name: "rows", command: false }
+        , ScriptMethod { plugin: "counter", name: "add", command: true }]
+}
+
+/// A row of the answer of `counter.rows`.
+@derive(Copy, Eq, Show, std.Pod)
+@repr(C)
+pub struct CounterRow { pub number: u32, pub square: u32 }
+
+impl ScriptWorld for StageWorld {
+    fn component(mut _w: StageWorld, plan: ScriptPlan, actor: u32, name: str) -> str {
+        let a = plan.actors[actor.to_u64()]
+        if name == "Visual" { "{\"visible\":${a.visible},\"clip\":null}" } else if name == "Driver" { "{\"data\":{\"pool\":${std.json.encode(a.pool)}}}" } else { "" }
+    }
+    fn scene(mut w: StageWorld, _plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let kind = text_in(query, "type")
+        if kind == "terrain" { return .Ok("{\"height\":${std.json.encode(w.ground)},\"normal\":[0,1,0]}") }
+        .Err("scene query: unknown variant `${kind}`")
+    }
+    fn cast(mut w: StageWorld, _plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+        let hits: Vec<pe.RayHit> = []
+        if row.flags & pe.CAST_TERRAIN == 0u32 || row.direction[1] >= 0.0f32 { return .Ok(hits) }
+        let far = (w.ground - row.origin[1]) / row.direction[1]
+        if far < 0.0f32 || far > row.distance { return .Ok(hits) }
+        names.push("ground")
+        hits.push(pe.RayHit {
+            actor: pe.NONE, generation: 0u32, flags: 0u32, triangle: pe.NONE
+            point: [row.origin[0] + row.direction[0] * far, w.ground, row.origin[2] + row.direction[2] * far], distance: far
+            normal: [0.0f32, 1.0f32, 0.0f32], fraction: far / row.distance, penetration: 0.0f32, part: pe.NONE, section: pe.NONE
+            surface: 1u32, uv: [0.0f32, 0.0f32], hit_region: 0u32, bone: 0u32
+        })
+        .Ok(hits)
+    }
+    fn plugin_query(mut w: StageWorld, _plugin: str, method: str, _args: str) -> Result<str, str> {
+        if method == "value" { .Ok("{\"value\":${w.count}}") } else { .Err("unknown method ${method}") }
+    }
+    fn plugin_rows(mut _w: StageWorld, _plugin: str, method: str, args: str) -> Result<(u32, Vec<u8>), str> {
+        if method != "rows" { return .Err("unknown method ${method}") }
+        let n = if json_parse(args) is .Ok(v) { count_in(v, "count") } else { 0u32 }
+        let rows: Vec<CounterRow> = [CounterRow { number: i, square: i * i } for i in 0u32..n]
+        .Ok((8u32, std.pod.slice_to_bytes(rows.view_of())))
+    }
+    fn plugin_command(mut w: StageWorld, _plugin: str, method: str, args: str) -> Result<str, str> {
+        if method != "add" { return .Err("unknown method ${method}") }
+        let .Ok(v) = json_parse(args) else { return .Err("no arguments") }
+        w.count += count_in(v, "by").to_i64()
+        .Ok("{\"value\":${w.count}}")
+    }
+    fn request(mut w: StageWorld, _plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let kind = text_in(query, "type")
+        w.asked.push(kind.clone())
+        if kind == "terrain" { .Ok("{\"height\":${std.json.encode(w.ground)}}") } else { .Err("unknown query ${kind}") }
+    }
+    fn sequence_fault(_w: StageWorld, order: std.json.Value) -> str { if order.is_object() { "" } else { "sequence: no order" } }
+}
+
+/// The world as it was, to go back to.
+struct StageKept {
+    tick: u32
+    scripts: ScriptKept
+    poses: Vec<pe.Pose>
+    bodies: Vec<pe.Body>
+    looks: Vec<pe.Look>
+    count: i64
+}
+
+pub struct ScriptStage<P> {
+    pub run: ScriptRun<P>
+    pub seen: ScriptSeen
+    pub world: StageWorld
+    pub log: Vec<SimEvent>
+    /// What the scripts wanted in the last tick.
+    pub last: ScriptChanges
+    pub dead: bool
+    kept: Option<StageKept>
+    /// What came from outside in every tick since the last kept state.
+    inputs: Vec<StageInput>
+}
+
+/// What a tick gets from outside.
+pub struct StageInput {
+    pub controls: Vec<SeenControl>
+    pub contacts: Vec<SeenContact>
+    pub values: Vec<SeenValue>
+    pub markers: Vec<SeenRow>
+}
+pub fn StageInput.none() -> StageInput { StageInput { controls: [], contacts: [], values: [], markers: [] } }
+
+pub fn ScriptStage.start<P: pe.Program + std.Storable>(move plan: ScriptPlan, move program: P, seed: u32) -> Result<ScriptStage<P>, str> {
+    let seen = ScriptSeen.of(plan)
+    match ScriptRun.start<P>(move plan, move program, seed, stage_methods()) {
+        .Ok(started) => {
+            let run = move started
+            run.term("ground")
+            .Ok(ScriptStage {
+                run, seen, world: StageWorld.new(), log: [], last: ScriptChanges { rows: [], data: std.bytes.Bytes.new(), log: [] }, dead: false, kept: .None, inputs: []
+            })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn ScriptStage.tick<P: std.Storable>(s: ScriptStage<P>) -> u32 { s.seen.tick }
+
+/// Go on by one tick. If the scripts fail, the world is as it was before, and the answer is why.
+pub fn ScriptStage.step<P: pe.Program + std.Storable>(mut s: ScriptStage<P>) -> Option<str> { s.step_with(StageInput.none()) }
+
+pub fn ScriptStage.step_with<P: pe.Program + std.Storable>(mut s: ScriptStage<P>, move input: StageInput) -> Option<str> {
+    if s.kept is .None || s.inputs.len() >= STAGE_KEEPS.to_u64() { if s.keep() is .Some(e) { return .Some(e) } }
+    s.inputs.push(move input)
+    let before = s.seen.tick
+    let why = s.go()
+    let .Some(e) = why else {
+        for x in s.last.log { s.log.push(SimEvent.new(x.tick, x.kind, x.detail)) }
+        for r in s.last.rows { if r.op == pe.OP_EVENT { s.log.push(SimEvent.new(s.seen.tick, "game.${s.last.text(r.key)}", s.last.text(r.data))) } }
+        return .None
+    }
+    let text = "tick ${before + 1u32}: ${e}"
+    let _ = s.inputs.pop() catch { _ => return .Some(text) }
+    if s.back() is .Some(worse) { return .Some("${text}, and going back failed: ${worse}") }
+    .Some(text)
+}
+
+pub fn ScriptStage.advance<P: pe.Program + std.Storable>(mut s: ScriptStage<P>, ticks: u32) -> Option<str> {
+    for _ in 0u32..ticks { if s.step() is .Some(e) { return .Some(e) } }
+    .None
+}
+
+priv fn ScriptStage.keep<P: pe.Program + std.Storable>(mut s: ScriptStage<P>) -> Option<str> {
+    let old = std.mem.replace(mut s.kept, .None)
+    if move old is .Some(k) { s.run.forget(k.scripts) }
+    match s.run.keep() {
+        .Ok(scripts) => {
+            s.kept = .Some(StageKept { tick: s.seen.tick, scripts, poses: s.seen.poses.clone(), bodies: s.seen.bodies.clone(), looks: s.seen.looks.clone(), count: s.world.count })
+            s.inputs.clear()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Return to the last kept state, and run the ticks since then again.
+priv fn ScriptStage.back<P: pe.Program + std.Storable>(mut s: ScriptStage<P>) -> Option<str> {
+    let .Some(k) = s.kept else { return .Some("nothing was kept") }
+    if !s.run.back(k.scripts) { return .Some("the scripts did not keep their states") }
+    s.seen.tick = k.tick
+    s.seen.poses = k.poses.clone()
+    s.seen.bodies = k.bodies.clone()
+    s.seen.looks = k.looks.clone()
+    s.seen.contacts = []
+    s.seen.stirs = Vec.filled<bool>(s.seen.poses.len(), true)
+    s.world.count = k.count
+    let inputs = std.mem.take(mut s.inputs)
+    for i in move inputs {
+        s.inputs.push(move i)
+        if s.go() is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+/// One tick with the last input.
+priv fn ScriptStage.go<P: pe.Program + std.Storable>(mut s: ScriptStage<P>) -> Option<str> {
+    let at = s.inputs.len() - 1u64
+    let input = std.mem.replace(mut s.inputs[at], StageInput.none())
+    s.seen.tick += 1u32
+    s.seen.controls = std.mem.take(mut input.controls)
+    s.seen.contacts = std.mem.take(mut input.contacts)
+    s.seen.values = std.mem.take(mut input.values)
+    s.seen.markers = std.mem.take(mut input.markers)
+    let world = std.mem.replace(mut s.world, StageWorld.new())
+    let (back, result) = s.run.step<P, StageWorld>(move world, mut s.seen)
+    s.world = move back
+    s.inputs[at] = StageInput {
+        controls: std.mem.take(mut s.seen.controls), contacts: std.mem.take(mut s.seen.contacts), values: std.mem.take(mut s.seen.values), markers: std.mem.take(mut s.seen.markers)
+    }
+    match move result {
+        .Ok(changes) => {
+            s.carry_out(changes)
+            s.last = move changes
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Do what the scripts want, and let everything move for a tick.
+priv fn ScriptStage.carry_out<P: std.Storable>(mut s: ScriptStage<P>, c: ScriptChanges) {
+    for i in 0u64..s.seen.stirs.len() { s.seen.stirs[i] = false }
+    for r in c.rows {
+        let i = r.target.index.to_u64()
+        if r.op == pe.OP_SPAWN {
+            s.seen.poses[i] = s.run.plan.actors[i].pose
+            s.seen.stirs[i] = true
+            continue
+        }
+        if r.op != pe.OP_SET { continue }
+        let v = [r.at[0], r.at[1], r.at[2]]
+        if r.field == pe.FIELD_TRANSLATION { s.seen.stirs[i] = s.seen.stirs[i] || s.seen.poses[i].translation != v; s.seen.poses[i].translation = v }
+        if r.field == pe.FIELD_ROTATION { s.seen.stirs[i] = s.seen.stirs[i] || s.seen.poses[i].rotation != r.at; s.seen.poses[i].rotation = r.at }
+        if r.field == pe.FIELD_SCALE { s.seen.stirs[i] = s.seen.stirs[i] || s.seen.poses[i].scale != v; s.seen.poses[i].scale = v }
+        if r.field == pe.FIELD_VELOCITY { s.seen.bodies[i].velocity = v }
+        if r.field == pe.FIELD_ANGULAR_VELOCITY { s.seen.bodies[i].angular_velocity = v }
+        if r.field == pe.FIELD_ENABLED { s.seen.bodies[i].enabled = r.at[0] != 0.0f32 }
+        if r.field == pe.FIELD_VISIBLE { s.seen.looks[i].visible = r.at[0] != 0.0f32 }
+        if r.field == pe.FIELD_OPACITY { s.seen.looks[i].opacity = r.at[0] }
+        if r.field == pe.FIELD_TINT { s.seen.looks[i].tint = v }
+    }
+    for i in 0u64..s.seen.bodies.len() {
+        let b = s.seen.bodies[i]
+        if s.seen.parts[i] & pe.ACTOR_BODY == 0u32 || !b.enabled || !s.run.plan.actors[i].dynamic || b.velocity == [0.0f32, 0.0f32, 0.0f32] { continue }
+        for k in 0u64..3u64 { s.seen.poses[i].translation[k] += b.velocity[k] / 60.0f32 }
+        s.seen.stirs[i] = true
+    }
+}
+
+/// Go on with changed scripts.
+pub fn ScriptStage.reload<P: pe.Program + std.Storable>(mut s: ScriptStage<P>, move plan: ScriptPlan, move program: P) -> Option<str> {
+    let world = std.mem.replace(mut s.world, StageWorld.new())
+    let (back, why) = s.run.reload<P, StageWorld>(move plan, move program, move world, mut s.seen)
+    s.world = move back
+    // The changed scripts have kept nothing yet.
+    if why is .None { s.kept = .None }
+    why
+}
+
+/// Everything that lasts as one text, for comparing.
+pub fn ScriptStage.digest<P: pe.Program + std.Storable>(mut s: ScriptStage<P>) -> str {
+    let saved = match s.run.save() {
+        .Ok(t) => move t
+        .Err(e) => "no save: ${e}"
+    }
+    let poses = std.json.encode([p.translation for p in s.seen.poses])
+    pe_codec.digest_str("${s.seen.tick} ${saved} ${poses} ${s.world.count}")
+}
