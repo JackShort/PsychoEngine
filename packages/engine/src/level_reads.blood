@@ -91,11 +91,11 @@ priv fn LevelMap.give(mut map: LevelMap, p: Project, places: pe_codec.SortedMap<
     .Ok(())
 }
 
-priv fn LevelMap.has(map: LevelMap, id: str, level: str) -> bool {
+fn LevelMap.has(map: LevelMap, id: str, level: str) -> bool {
     match map.owners.get_view(id) { .Some(owner) => owner == level || owner == "", .None => false }
 }
 
-priv fn LevelMap.definition(map: LevelMap, level: str) -> Result<std.json.Value, EngineFault> {
+fn LevelMap.definition(map: LevelMap, level: str) -> Result<std.json.Value, EngineFault> {
     if map.config.get_view("scenes") is .Some(scenes) && scenes.get_view(level) is .Some(found) { return .Ok(found.to_owned()) }
     .Err(EngineFault.new("not_found", "there is no level '${level}'"))
 }
@@ -222,16 +222,39 @@ priv fn level_folder(level: str) -> str {
 
 /// The form of the ground of a level, which is that of the game if it has none of its own.
 priv fn ground_form(p: Project, level: std.json.Value) -> Result<str, EngineFault> {
+    .Ok(form_name(ground_of(p, level)?))
+}
+
+fn form_name(ground: world.Terrain) -> str {
+    match ground.form { .Flat => "flat", .Hills => "hills", .Island => "island", .Valley => "valley", .Void => "void" }
+}
+
+/// The ground of a level, which is that of the game if it has none of its own.
+fn ground_of(p: Project, level: std.json.Value) -> Result<world.Terrain, EngineFault> {
     let game = file_value(p.files, "game.json")?
     let found = match level.get_view("terrain") {
         .Some(own) if !own.is_null() => own.to_owned()
         _ => match game.get_view("terrain") { .Some(own) => own.to_owned(), .None => std.json.Value.Null }
     }
-    if found.is_null() { return .Ok("valley") }
+    if found.is_null() { return .Ok(world.Terrain.valley()) }
     match move world.Terrain.from_text(std.json.encode<std.json.Value>(found)) {
-        .Ok(ground) => .Ok(match ground.form { .Flat => "flat", .Hills => "hills", .Island => "island", .Valley => "valley", .Void => "void" })
+        .Ok(ground) => .Ok(move ground)
         .Err(issues) => .Err(level_fault("${issues[0u64].path} ${issues[0u64].message}"))
     }
+}
+
+/// The level that a reading looks at: the one that it names, else the first. None if the whole scene
+/// is there at once.
+fn asked_level(p: Project, args: std.json.Value) -> Result<Option<(LevelMap, str)>, EngineFault> {
+    let told = j_opt_str(args, "level")
+    let .Some(map) = levels_of(p)? else {
+        if told is .Some(_) { return .Err(level_fault("this game has no levels")) }
+        return .Ok(.None)
+    }
+    refuse_streams(map)?
+    let level = told ?? map.initial.clone()
+    let _ = map.definition(level)?
+    .Ok(.Some((move map, move level)))
 }
 
 /// `level.members`: the entities of one level, page by page.
