@@ -893,6 +893,7 @@ impl Transport{
     let models=owners(&dynamic);
     let had=[self.nodes.len(),self.nodes.len()+self.rigid.rows.len()];
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
+    let slots=!film&&self.chosen.all&&self.rigid.retain_slots(&self.last,&self.seen,raw,&mut dynamic,plane_offset,plane_slice);
     // Boxes that are the same as in the last frame are not looked at again.
     let news=std::mem::take(&mut self.news);
     let follows=news.turn==self.heard.0.wrapping_add(1)&&self.heard.1==actors.len()&&self.seen.len()==raw.len();
@@ -909,7 +910,7 @@ impl Transport{
             q.write_buffer(&self.cluster_words,(stands::FIRST+at)as u64*4,bytemuck::cast_slice(&words));
         }
     }
-    self.rigid.compare(&dynamic,known.then_some(&fresh));
+    self.rigid.compare(&dynamic,(known&&slots).then_some(&fresh));
     let moved=self.wake(f,t,lights,raw,&dynamic,&fresh,changed,relight);
     // As many rows as there will be: a tree has one less than twice its boxes.
     let nodes=self.statics.len()+(2*dynamic.len()).saturating_sub(1);

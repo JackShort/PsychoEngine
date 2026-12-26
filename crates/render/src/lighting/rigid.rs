@@ -48,6 +48,61 @@ impl Records {
         }
         self.fallbacks = source.len() - self.rows.len();
     }
+    /// A plane's row number is part of its BVH leaf. Removing one early plane
+    /// would otherwise invalidate every later leaf, often forcing a full cut.
+    /// Reuse the previous slots where possible and put new planes in the holes.
+    /// Returns whether comparing just the known changed places is still safe.
+    pub fn retain_slots(
+        &mut self,
+        last: &[BoxProxy],
+        seen: &[BoxProxy],
+        raw: &[BoxProxy],
+        dynamic: &mut [BoxProxy],
+        offset: usize,
+        source: &[(usize, BoxProxy)],
+    ) -> bool {
+        // Only use a complete one-to-one packing. In particular, never trust
+        // the author tags in raw/seen as plane references.
+        if self.fallbacks != 0 || last.is_empty() || last.len() != seen.len() {
+            return false;
+        }
+        let aligned = last.len() == dynamic.len();
+        let mut old = seen.iter().zip(last).filter(|(_, b)| b.min[3] != 0.).peekable();
+        let mut taken = vec![false; self.rows.len()];
+        let mut pending = Vec::new();
+        for (packed, &(index, row)) in source.iter().enumerate() {
+            let i = offset + index;
+            let tag = if aligned {
+                last[i].min[3]
+            } else {
+                // When boxes came or went, match ordered owner runs. This is
+                // just a placement hint. Unordered runs can miss, never alias.
+                let owner = raw[i].min[3];
+                while old.peek().is_some_and(|(b, _)| b.min[3] < owner) {
+                    old.next();
+                }
+                old.next_if(|(b, _)| b.min[3] == owner).map_or(0., |(_, b)| b.min[3])
+            };
+            let Some(slot) = ((-tag) as usize).checked_sub(2).filter(|&k| k < taken.len()) else {
+                pending.push(packed);
+                continue;
+            };
+            debug_assert!(!taken[slot]);
+            taken[slot] = true;
+            if slot != packed {
+                dynamic[i].min[3] = tag;
+                self.rows[slot] = row;
+            }
+        }
+        let kept = aligned && pending.is_empty();
+        let holes = taken.iter().enumerate().filter_map(|(k, used)| (!used).then_some(k));
+        for (packed, slot) in pending.into_iter().zip(holes) {
+            let (index, row) = source[packed];
+            dynamic[offset + index].min[3] = -((slot + 2) as f32);
+            self.rows[slot] = row;
+        }
+        kept
+    }
     /// Whether these are other rows than those of the last frame.
     pub fn renewed(&self) -> bool {
         self.renewed
@@ -172,5 +227,64 @@ mod tests {
         let a = input;
         side.prepare(1, &mut input, 0, &[(1, rotated)]);
         assert!(side.changed(&a[1], &input[1]));
+    }
+
+    #[test]
+    fn losing_an_early_plane_only_moves_the_last_plane_into_its_hole() {
+        let raw = [BoxProxy::default(); 512];
+        let mut source: Vec<_> = (0..raw.len()).map(|i| (i, plane())).collect();
+        let mut side = Records::default();
+        let mut last = raw;
+        side.prepare(0, &mut last, 0, &source);
+        source.remove(3);
+        let mut now = raw;
+        side.prepare(0, &mut now, 0, &source);
+        assert!(!side.retain_slots(&last, &raw, &raw, &mut now, 0, &source));
+        assert_eq!(now[3].min[3], 0.);
+        assert_eq!(now[511].min[3], last[3].min[3]);
+        for i in 4..511 {
+            assert_eq!(now[i].min[3], last[i].min[3]);
+        }
+        // On the next frame only the leaf in the relocated slot turns.
+        source.last_mut().unwrap().1.max[3] += 1.;
+        last = now;
+        side.prepare(0, &mut now, 0, &source);
+        assert!(side.retain_slots(&last, &raw, &raw, &mut now, 0, &source));
+        side.compare(&now, Some(&[511..512]));
+        assert!(side.renewed() && side.changed(&last[511], &now[511]));
+    }
+
+    #[test]
+    fn packed_planes_stay_attached_across_owner_and_box_changes() {
+        let mut side = Records::default();
+        let mut tree = art::trace::boxes::BoxTree::default();
+        let (mut last, mut seen, mut nodes) = (vec![], vec![], vec![]);
+        for frame in 0..24 {
+            let mut raw = vec![BoxProxy::default()];
+            let mut source = vec![];
+            for i in (1..160).filter(|i| (i + frame) % 27 != 0) {
+                let lo = Vec3::splat(i as f32);
+                let owner = if frame % 4 == 0 { 160 - i } else { i / 3 };
+                if (i + frame) % 5 != 0 {
+                    let mut row = plane();
+                    row.min[3] = i as f32;
+                    source.push((raw.len() - 1, row));
+                }
+                raw.push(BoxProxy::bounds(lo, lo + Vec3::ONE, Vec3::ONE, owner, 0.));
+            }
+            let mut now = raw.clone();
+            side.prepare(0, &mut now, 1, &source);
+            side.retain_slots(&last, &seen, &raw, &mut now, 1, &source);
+            tree.follow(&mut nodes, &[], false, &now, side.rows.len(), &[]);
+            let mut used = vec![false; source.len()];
+            for b in nodes.iter().filter(|b| b.max[3] >= 2.) {
+                let slot = b.max[3] as usize - 2;
+                assert!(!std::mem::replace(&mut used[slot], true));
+                assert_eq!(side.rows[slot].min[3], b.min[0]);
+                assert_ne!((b.min[0] as u32 + frame) % 5, 0);
+            }
+            assert!(used.into_iter().all(|v| v));
+            (last, seen) = (now, raw);
+        }
     }
 }
