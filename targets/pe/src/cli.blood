@@ -806,6 +806,18 @@ priv fn has_flag(args: [str], flag: str) -> bool {
     false
 }
 
+/// The project of `pe build --custom PROJECT`: the first word that is no flag and no flag's value.
+fn custom_build_folder(args: [str]) -> Option<str> {
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i]
+        if !word.starts_with("-") { return .Some(word.clone()) }
+        let takes_value = word == "--target" || word == "--output" || word == "--project" || word == "--plugins" || word == "--add-plugin"
+        i += if takes_value { 2u64 } else { 1u64 }
+    }
+    .None
+}
+
 priv fn resolve_home_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("ENGINE_HOME") is .Some(h) {
         if h.len() > 0u64 { return h }
@@ -1204,7 +1216,10 @@ needs {
             .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
         }
         let out_dir = match extract_flag_value(args.view_of(), "output") { .Some(o) => o, .None => "" }
-        let proj_dir = extract_flag_value(args.view_of(), "project")
+        let proj_dir = match extract_flag_value(args.view_of(), "project") {
+            .Some(dir) => Option<str>.Some(dir)
+            .None => custom_build_folder(args.view_of())
+        }
         let sel: PluginSelection = if has_flag(args.view_of(), "--no-plugins") {
             .None
         } else if has_flag(args.view_of(), "--all-plugins") {
@@ -1249,8 +1264,9 @@ needs {
             compile: has_flag(args.view_of(), "--compile")
             release: has_flag(args.view_of(), "--release")
             force: has_flag(args.view_of(), "--force")
+            engine_root: home.clone()
         }
-        return match execute_custom_build(req) {
+        return match run_custom_build(req) {
             .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
             .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
         }
