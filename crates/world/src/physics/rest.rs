@@ -159,6 +159,31 @@ impl State {
         }
         &mut self.data
     }
+    /// A joint that is new or holds its bodies in another way, by its place, with
+    /// all that a change of it concerns. Only the groups at its ends wake.
+    pub(super) fn link(&mut self, joint: usize) -> &mut Snapshot {
+        if let (Some(groups), Some(Joint { a, b, .. })) = (&mut self.groups, self.data.config.joints.get(joint)) {
+            if groups.link(joint as u32, [a, b]) {
+                groups.asked = true;
+            } else {
+                self.forget();
+            }
+        }
+        self.data.broad.invalidate();
+        &mut self.data
+    }
+    /// Take a joint out. Only the groups at its ends wake.
+    pub(super) fn unlink(&mut self, joint: usize) -> (Joint, &mut Snapshot) {
+        self.link(joint);
+        if let Some(groups) = &mut self.groups {
+            groups.unlink(joint as u32);
+        }
+        let data = &mut self.data;
+        if joint < data.joint_impulses.len() {
+            data.joint_impulses.remove(joint);
+        }
+        (data.config.joints.remove(joint), data)
+    }
     /// Whether some bodies may be left out of this tick. Other ground or water
     /// under them ends that.
     pub(super) fn resume(&mut self, terrain: &Terrain, water_y: f32, field: bool) -> bool {

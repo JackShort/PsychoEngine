@@ -208,7 +208,6 @@ struct Layout {
     /// The bodies of each group and the static ones that its joints and frames
     /// refer to.
     bodies: Lists,
-    joints: Lists,
     /// Candidate pairs of each group, which count toward the limit.
     pairs: Vec<u32>,
     /// Groups that rest only as long as the whole world does. A rider is placed
@@ -255,6 +254,8 @@ impl Resting {
 #[derive(Clone, Debug)]
 pub(in crate::physics) struct Groups {
     layout: Arc<Layout>,
+    /// The joints of each group when the groups were found.
+    links: Arc<Lists>,
     /// The groups that take part.
     awake: Vec<bool>,
     /// Those of them whose bodies are not listed yet.
@@ -262,6 +263,7 @@ pub(in crate::physics) struct Groups {
     /// The bodies that take part, as marks and as an ordered list.
     within: Vec<bool>,
     pub(super) bodies: Vec<u32>,
+    /// The joints that take part. Some may be disabled.
     pub(super) joints: Vec<u32>,
     /// A body that can move for every contact event of the world.
     owners: Vec<u32>,
@@ -377,7 +379,7 @@ impl Groups {
             let new = group[first(layout, g)];
             let anchors = layout.bodies.of(g).iter().filter(|&&b| layout.group[b as usize] == NONE);
             members.extend(anchors.map(|&b| (new, b)));
-            joints.extend(layout.joints.of(g).iter().map(|&j| (new, j)));
+            joints.extend(old.into_iter().flat_map(|old| old.links.of(g)).map(|&j| (new, j)));
             pairs[new as usize] += layout.pairs[g];
             loose.extend(layout.loose.contains(&(g as u32)).then_some(new));
         }
@@ -401,6 +403,7 @@ impl Groups {
         loose.dedup();
         let woken = (0u32..).zip(&awake).filter(|(_, a)| **a).map(|(g, _)| g).collect::<Vec<_>>();
         let mut found = Self {
+            links: Arc::new(Lists::new(awake.len(), &joints)),
             within: vec![false; count],
             bodies: vec![],
             joints: vec![],
@@ -419,7 +422,6 @@ impl Groups {
             layout: Arc::new(Layout {
                 ids: old.map_or_else(|| Arc::new(Ids::new(view.world.keys())), |old| old.layout.ids.clone()),
                 bodies: Lists::new(awake.len(), &members),
-                joints: Lists::new(awake.len(), &joints),
                 group,
                 pairs,
                 loose,
@@ -534,6 +536,28 @@ impl Groups {
     /// Let a body take part, whatever it is.
     pub(in crate::physics) fn need_body(&mut self, id: &str) {
         self.changes.needed.insert(id.to_owned());
+    }
+    /// Let a joint and both its bodies take part, because it is new or holds
+    /// them in another way. Their groups stay awake until the groups are found
+    /// anew, and the joint is known then. False when neither body has a group.
+    pub(in crate::physics) fn link(&mut self, joint: u32, ends: [&str; 2]) -> bool {
+        let known = ends.map(|id| self.touch(id));
+        for (id, _) in ends.into_iter().zip(known).filter(|(_, known)| !known) {
+            self.need_body(id);
+        }
+        self.joints.push(joint);
+        self.stale = true;
+        known.contains(&true)
+    }
+    /// A joint goes, so later ones have the number before theirs.
+    pub(in crate::physics) fn unlink(&mut self, joint: u32) {
+        self.links = Arc::new(self.links.renumbered(|j| match j.cmp(&joint) {
+            std::cmp::Ordering::Less => j,
+            std::cmp::Ordering::Equal => NONE,
+            std::cmp::Ordering::Greater => j - 1,
+        }, std::iter::empty()));
+        self.joints.retain(|&j| j != joint);
+        self.joints.iter_mut().filter(|j| **j > joint).for_each(|j| *j -= 1);
     }
     /// Let every group take part that a static body may touch.
     fn disturb(&mut self, bounds: Bounds) {
@@ -688,7 +712,6 @@ impl Groups {
             ids: Arc::new(ids),
             group,
             bodies: old.bodies.renumbered(place, mobile.iter().map(|&b| Some(b))),
-            joints: old.joints.renumbered(|j| j, mobile.iter().map(|_| None)),
             pairs,
             loose: old.loose.clone(),
             trees,
@@ -696,6 +719,7 @@ impl Groups {
             ccd,
         });
         if !mobile.is_empty() {
+            self.links = Arc::new(self.links.renumbered(|j| j, mobile.iter().map(|_| None)));
             self.unsettle();
         }
     }
@@ -722,10 +746,11 @@ impl Groups {
                     self.bodies.push(b);
                 }
             }
-            self.joints.extend_from_slice(layout.joints.of(g as usize));
+            self.joints.extend_from_slice(self.links.of(g as usize));
         }
         self.bodies.sort_unstable();
         self.joints.sort_unstable();
+        self.joints.dedup();
         self.idle_pairs = layout.pairs.iter().zip(&self.awake).filter(|(_, a)| !**a).map(|(p, _)| *p as usize).sum();
     }
     /// Put the lists in order for a tick.
