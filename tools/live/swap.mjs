@@ -127,11 +127,17 @@ export function installModelHooks(){
   const readBase=async candidate=>{
     const names=Object.keys(candidate.files).filter(name=>name.startsWith('scenery/foundation-')).sort()
     // Each large model has a file named by its contents. The game holds those that did not change.
-    const [first]=scenery?.pages??[],have=new Map()
-    let at=first?.bytes
-    for(const {name,bytes} of first?.parts??[]){have.set('scenery/'+name+'.mesh',base.slice(at,at+bytes));at+=bytes}
-    const files=await Promise.all([read(candidate,'scenery/foundation.mesh'),...names.map(name=>have.get(name)??read(candidate,name))])
-    return names.length?new Uint8Array(await new Blob(files).arrayBuffer()):files[0]
+    const [first]=scenery?.pages??[],have=new Map(),old=base
+    let at=first?.bytes,end=0
+    for(const {name,bytes} of first?.parts??[]){have.set('scenery/'+name+'.mesh',old.subarray(at,at+bytes));at+=bytes}
+    if(!names.length)return read(candidate,'scenery/foundation.mesh')
+    names.unshift('scenery/foundation.mesh')
+    const out=new Uint8Array(names.reduce((sum,name)=>sum+candidate.files[name].bytes,0))
+    await Promise.all(names.map(async name=>{
+      const place=out.subarray(end,end+=candidate.files[name].bytes)
+      place.set(have.get(name)??await read(candidate,name))
+    }))
+    return out
   }
   asset=async function(name,module=false,signal){
     if(!active||module||!name.startsWith('materials/')&&!name.startsWith('scenery/'))return original(name,module,signal)

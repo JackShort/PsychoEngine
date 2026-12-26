@@ -562,10 +562,110 @@ pub fn Geometry.decode_for(page: ScenePage, all_bytes: [u8], native: bool) -> Ge
     pos += cbytes
     let visuals_slice = bytes[pos..bytes.len()]
     let visuals = if page.parts.is_empty() {
-        VisualStream.read_for(visuals_slice, native)?
+        VisualStream.packed_for(visuals_slice, native)?
     } else {
         foundation_whole(page, visuals_slice, parts_bytes, native)?
     }
+    visuals.finish(native)?
+    if visuals.blocks() != page.visual_blocks.to_u64()
+        || visuals.vertices.len() != page.visual_vertices.to_u64()
+        || visuals.indices.len() != page.visual_indices.to_u64()
+    {
+        fail .InvalidData("invalid visual geometry counts")
+    }
+    if has_support {
+        for i in 1u64..clusters.len() {
+            let prev = clusters[i - 1u64]
+            let cur = clusters[i]
+            if prev.coarse[0u64].to_u64() + prev.fallback_indices().to_u64() > cur.coarse[0u64].to_u64() {
+                fail .InvalidData("overlapping emergency support range")
+            }
+        }
+    }
+    Geometry {
+        mesh: Mesh {
+            verts: move verts
+            indices: move indices
+            xf: pe_math.Mat4.identity()
+            bone: 0u8
+            tag: 0u32
+            normal_xf: pe_math.Mat3.identity()
+        }
+        clusters: move clusters
+        visuals: move visuals
+    }
+}
+
+/// Owned variant of `Geometry.decode_for` (`crates/art/src/scene.rs::Geometry::decode_for`, `4001eb497`):
+/// releases the raw foundation bytes BEFORE unpacking packed vertex groups so WebAssembly never
+/// holds raw file payloads alongside unpacked vertices.
+pub fn Geometry.decode_for_owned(page: ScenePage, move all_bytes: Vec<u8>, native: bool) -> Geometry fails { ArtError } {
+    let parts_total: u64 = 0u64
+    for i in 0u64..page.parts.len() {
+        parts_total = std.u64.saturating_add(parts_total, page.parts[i].bytes)
+    }
+    if all_bytes.len() < page.bytes || all_bytes.len() - page.bytes != parts_total {
+        fail .InvalidData("invalid geometry page ${page.id}")
+    }
+    let bytes_view = all_bytes.view_of()[0u64..page.bytes]
+    let parts_view = all_bytes.view_of()[page.bytes..all_bytes.len()]
+    if pe_codec.digest(bytes_view) != page.digest {
+        fail .InvalidData("invalid geometry page ${page.id}")
+    }
+    if bytes_view.len() < 20u64 { fail .Truncated("truncated art header") }
+    let magic = read_u32_le(bytes_view, 0u64)
+    let page_num = read_u32_le(bytes_view, 4u64)
+    let vcount = read_u32_le(bytes_view, 8u64)
+    let icount = read_u32_le(bytes_view, 12u64)
+    let ccount = read_u32_le(bytes_view, 16u64)
+    if (page_num != 0u32 && page_num != page.id)
+        || magic != ART1_MAGIC
+        || vcount != page.vertex_count
+        || icount != page.index_count
+        || ccount != page.cluster_count
+    {
+        fail .InvalidData("invalid art header")
+    }
+    let pos: u64 = 20u64
+    let vbytes = vcount.to_u64() * VERTEX_BYTES
+    let ibytes = icount.to_u64() * 4u64
+    let cbytes = ccount.to_u64() * CLUSTER_BYTES
+    if pos + vbytes + ibytes + cbytes > bytes_view.len() {
+        fail .Truncated("truncated geometry payload")
+    }
+    let verts = Vec.with_capacity<Vertex>(vcount.to_u64())
+    for i in 0u64..vcount.to_u64() {
+        verts.push(read_vertex_le(bytes_view, pos + i * VERTEX_BYTES))
+    }
+    pos += vbytes
+    let indices = Vec.with_capacity<u32>(icount.to_u64())
+    for i in 0u64..icount.to_u64() {
+        let idx = read_u32_le(bytes_view, pos + i * 4u64)
+        if idx >= vcount { fail .InvalidData("index out of range") }
+        indices.push(idx)
+    }
+    pos += ibytes
+    let clusters = Vec.with_capacity<Cluster>(ccount.to_u64())
+    let has_support = false
+    for i in 0u64..ccount.to_u64() {
+        let c = read_cluster_le(bytes_view, pos + i * CLUSTER_BYTES)
+        if !c.valid_range(page.id, icount) { fail .InvalidData("invalid cluster range") }
+        for si in 0u64..4u64 {
+            if !std.f32.is_finite(c.sphere[si]) { fail .InvalidData("non-finite cluster sphere") }
+        }
+        if c.support_indices() != 0u32 { has_support = true }
+        clusters.push(c)
+    }
+    pos += cbytes
+    let visuals_slice = bytes_view[pos..bytes_view.len()]
+    let visuals = if page.parts.is_empty() {
+        VisualStream.packed_for(visuals_slice, native)?
+    } else {
+        foundation_whole(page, visuals_slice, parts_view, native)?
+    }
+    // Let go of the raw geometry files BEFORE vertices are unpacked into memory (`4001eb497`).
+    all_bytes = Vec.new<u8>()
+    visuals.finish(native)?
     if visuals.blocks() != page.visual_blocks.to_u64()
         || visuals.vertices.len() != page.visual_vertices.to_u64()
         || visuals.indices.len() != page.visual_indices.to_u64()

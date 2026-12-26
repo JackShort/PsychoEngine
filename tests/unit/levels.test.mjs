@@ -38,6 +38,20 @@ const enc = new TextEncoder()
   await assert.rejects(readFoundation(listed,prefix,async key=>{if(key.includes('-bb'))throw Error('Could not load '+key);return new Uint8Array(1)}),/foundation-bb/)
 }
 
+// The network player has the list of the page alone. A file of another length would move all after it.
+{
+  const source=readFileSync(new URL('../../web/network-render.mjs',import.meta.url),'utf8')
+  const code=source.slice(source.indexOf('async function foundation('),source.indexOf('async function bundle('))
+  const foundation=new Function(code+';return foundation')(),one=new Uint8Array([5])
+  const page={bytes:1,parts:[{name:'foundation-aa',bytes:3},{name:'foundation-bb',bytes:2}]}
+  const lengths={foundation:1,'foundation-aa':3,'foundation-bb':2},of=name=>name.slice('scenery/'.length,-'.mesh'.length)
+  const read=async name=>new Uint8Array(lengths[of(name)]).fill(lengths[of(name)])
+  assert.deepEqual([...await foundation(read,[page])],[1,3,3,3,2,2])
+  assert.equal(await foundation(async()=>one,[{bytes:1}]),one)
+  lengths['foundation-aa']=2
+  await assert.rejects(foundation(read,[page]),/Incomplete file • foundation-aa/)
+}
+
 // A changed model in a running game brings only its own file. The others come out of what is loaded.
 {
   const source=readFileSync(new URL('../../tools/live/swap.mjs',import.meta.url),'utf8')

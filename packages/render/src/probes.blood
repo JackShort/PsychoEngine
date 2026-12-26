@@ -264,6 +264,7 @@ pub struct ProbeField {
     pub rays_per_probe: u32
     pub ray_limit: u32
     pub total_probes: u64
+    pub woken: u64
 }
 
 pub fn ProbeField.new(compact: bool) -> ProbeField {
@@ -293,6 +294,7 @@ pub fn ProbeField.new(compact: bool) -> ProbeField {
         rays_per_probe: if compact { 16u32 } else { 32u32 }
         ray_limit: if compact { 5_958u32 } else { 27_492u32 }
         total_probes: total
+        woken: 0u64
     }
 }
 
@@ -606,4 +608,163 @@ pub fn ProbeWakeHistory.forget(mut h: ProbeWakeHistory) {
 pub fn ProbeWakeHistory.is_clean(h: ProbeWakeHistory) -> bool {
     h.seen_boxes.is_empty() && h.seen_lamps.is_empty() && h.hot_spheres.is_empty()
         && h.drift_accum == 0.0f32 && h.going_count == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Deduplicated Fading-Lamp Probe Waking (`crates/render/src/lighting.rs`, `e8d69d568`)
+// ---------------------------------------------------------------------------
+
+pub const LAMP_BOUNCE: [f32; 3] = [9.0f32, 6.0f32, 20.0f32]
+pub const LAMP_FADE: f32        = 0.25f32
+
+@derive(Copy, Eq, Show)
+pub struct ProbeRadiance {
+    pub pos_radius: [f32; 4]
+    pub color_watts: [f32; 4]
+}
+
+pub fn ProbeRadiance.new(x: f32, y: f32, z: f32, radius: f32, watts: f32) -> ProbeRadiance {
+    ProbeRadiance {
+        pos_radius: [x, y, z, radius]
+        color_watts: [1.0f32, 1.0f32, 1.0f32, watts]
+    }
+}
+
+@deterministic
+priv fn probe_f32_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+/// Checks if two radiance lamps represent the same lamp fading by at most `fade_limit`
+/// (`crates/render/src/lighting.rs::same_light`).
+@deterministic
+pub fn probe_same_light(a: ProbeRadiance, b: ProbeRadiance, fade_limit: f32) -> bool {
+    if a.pos_radius[0u64] != b.pos_radius[0u64]
+        || a.pos_radius[1u64] != b.pos_radius[1u64]
+        || a.pos_radius[2u64] != b.pos_radius[2u64]
+        || a.pos_radius[3u64] != b.pos_radius[3u64]
+    {
+        return false
+    }
+    let wa = a.color_watts[3u64]
+    let wb = b.color_watts[3u64]
+    let hi = pe_math.f32_max(wa, wb)
+    if hi <= 1.0e-6f32 { return true }
+    let rel = probe_f32_abs(wa - wb) / hi
+    rel <= fade_limit
+}
+
+@deterministic
+priv fn probe_lamps_alike(a: ProbeRadiance, b: ProbeRadiance) -> bool {
+    a.pos_radius[0u64] == b.pos_radius[0u64]
+        && a.pos_radius[1u64] == b.pos_radius[1u64]
+        && a.pos_radius[2u64] == b.pos_radius[2u64]
+        && a.pos_radius[3u64] == b.pos_radius[3u64]
+        && a.color_watts[0u64] == b.color_watts[0u64]
+        && a.color_watts[1u64] == b.color_watts[1u64]
+        && a.color_watts[2u64] == b.color_watts[2u64]
+        && a.color_watts[3u64] == b.color_watts[3u64]
+}
+
+/// Collects lamps present only in `old` or only in `now` (`lighting.rs::apart`).
+pub fn probe_lamps_apart(old: [ProbeRadiance], now: [ProbeRadiance]) -> Vec<ProbeRadiance> {
+    let out = Vec.new<ProbeRadiance>()
+    for i in 0u64..old.len() {
+        let matched = false
+        for j in 0u64..now.len() {
+            if probe_lamps_alike(old[i], now[j]) { matched = true; break }
+        }
+        if !matched { out.push(old[i]) }
+    }
+    for i in 0u64..now.len() {
+        let matched = false
+        for j in 0u64..old.len() {
+            if probe_lamps_alike(now[i], old[j]) { matched = true; break }
+        }
+        if !matched { out.push(now[i]) }
+    }
+    out
+}
+
+/// Wakes every probe in `level` within `reach` metres of the AABB `[lo, hi]` down to at most
+/// `samples` accumulated samples (`crates/render/src/lighting/field.rs::Field::wake`).
+pub fn ProbeField.wake(
+    mut pf: ProbeField,
+    level: u64,
+    lo: pe_math.Vec3,
+    hi: pe_math.Vec3,
+    reach: f32,
+    samples: u8,
+) {
+    if level >= 3u64 || !pf.placed { return }
+    let lvl = pf.levels[level]
+    let base = pf.level_offset(level)
+    let first = pf.first[level]
+    let w = lvl.dims[0u64].to_i32()
+    let h = lvl.dims[1u64].to_i32()
+    let d = lvl.dims[2u64].to_i32()
+    let r2 = reach * reach
+    for y in 0i32..h {
+        for z in 0i32..d {
+            for x in 0i32..w {
+                let cell = IVec3.new(first.x + x, first.y + y, first.z + z)
+                let p = lvl.place(cell)
+                let cx = pe_math.f32_clamp(p.x, lo.x, hi.x)
+                let cy = pe_math.f32_clamp(p.y, lo.y, hi.y)
+                let cz = pe_math.f32_clamp(p.z, lo.z, hi.z)
+                let dx = p.x - cx; let dy = p.y - cy; let dz = p.z - cz
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    let slot = base + lvl.slot_of(cell).to_u64()
+                    if pf.samples[slot] > samples {
+                        pf.samples[slot] = samples
+                        pf.woken += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct WokenLampSrc {
+    pos_radius: [f32; 4]
+    least: u8
+}
+
+/// Wakes bounce-light probes around changed lamps, deduplicating `(pos_radius, least_samples)`
+/// so a lamp that fades (present in `lamps` both as-was and as-is) wakes its probes once
+/// (`crates/render/src/lighting.rs::wake_lamps`, `e8d69d568`).
+pub fn wake_lamps(mut pf: ProbeField, lamps: [ProbeRadiance]) {
+    let done = Vec.new<WokenLampSrc>()
+    for i in 0u64..lamps.len() {
+        let lamp = lamps[i]
+        let fades = false
+        for k in 0u64..lamps.len() {
+            if k != i && probe_same_light(lamps[k], lamp, LAMP_FADE) {
+                fades = true
+                break
+            }
+        }
+        let samples = if fades { PROBE_DRIFT } else { PROBE_CHANGED }
+        let src = lamp.pos_radius
+        // A lamp that fades is here as it was and as it is. Its probes wake once.
+        let skip = false
+        for di in 0u64..done.len() {
+            let d = done[di]
+            if d.pos_radius[0u64] == src[0u64]
+                && d.pos_radius[1u64] == src[1u64]
+                && d.pos_radius[2u64] == src[2u64]
+                && d.pos_radius[3u64] == src[3u64]
+                && d.least <= samples
+            {
+                skip = true
+                break
+            }
+        }
+        if skip { continue }
+        done.push(WokenLampSrc { pos_radius: src, least: samples })
+        let p = pe_math.Vec3.new(src[0u64], src[1u64], src[2u64])
+        for k in 0u64..3u64 {
+            pf.wake(k, p, p, src[3u64] + LAMP_BOUNCE[k], samples)
+        }
+    }
 }

@@ -2129,3 +2129,78 @@ test "origin/main 599cf247c: RenderGame swap_scene epoch preservation, levels re
     assert vis_own.traced.refit_instances(vis_own.planner.traced_updates.view_of())
     assert !vis_own.traced.placed[0u64].active
 }
+
+/// Port of `crates/render/src/lighting.rs::a_lamp_wakes_the_same_probes_once_as_twice` (`e8d69d568`).
+test "origin/main e8d69d568: a_lamp_wakes_the_same_probes_once_as_twice" {
+    let once = ProbeField.new(false)
+    let each = ProbeField.new(false)
+    let _ = once.step(pe_math.Vec3.zero(), 0u32)
+    let _ = each.step(pe_math.Vec3.zero(), 0u32)
+    // Rest all probes at PROBE_REST so wakes are measurable
+    let rested = Vec.filled<u8>(once.samples.len(), PROBE_REST)
+
+    let s = |x: f32, light: f32| -> ProbeRadiance {
+        ProbeRadiance.new(x, 1.0f32, 0.0f32, 6.0f32, light)
+    }
+
+    // 6 cases: fade, move, new, out, jump in strength, and all at once (including two at x=0)
+    let c0_old: [ProbeRadiance; 1] = [s(20.0f32, 1.0f32)]
+    let c0_now: [ProbeRadiance; 1] = [s(20.0f32, 0.9f32)]
+    let c1_old: [ProbeRadiance; 1] = [s(20.0f32, 1.0f32)]
+    let c1_now: [ProbeRadiance; 1] = [s(23.0f32, 1.0f32)]
+    let c2_old: [ProbeRadiance; 0] = []
+    let c2_now: [ProbeRadiance; 1] = [s(20.0f32, 1.0f32)]
+    let c3_old: [ProbeRadiance; 1] = [s(20.0f32, 1.0f32)]
+    let c3_now: [ProbeRadiance; 0] = []
+    let c4_old: [ProbeRadiance; 1] = [s(20.0f32, 1.0f32)]
+    let c4_now: [ProbeRadiance; 1] = [s(20.0f32, 0.2f32)]
+    let c5_old: [ProbeRadiance; 4] = [s(20.0f32, 1.0f32), s(-9.0f32, 1.0f32), s(0.0f32, 1.0f32), s(0.0f32, 9.0f32)]
+    let c5_now: [ProbeRadiance; 5] = [s(20.0f32, 0.9f32), s(-5.0f32, 1.0f32), s(0.0f32, 0.9f32), s(0.0f32, 2.0f32), s(40.0f32, 1.0f32)]
+
+    for case_i in 0u32..6u32 {
+        let lamps = if case_i == 0u32 {
+            probe_lamps_apart(c0_old, c0_now)
+        } else if case_i == 1u32 {
+            probe_lamps_apart(c1_old, c1_now)
+        } else if case_i == 2u32 {
+            probe_lamps_apart(c2_old, c2_now)
+        } else if case_i == 3u32 {
+            probe_lamps_apart(c3_old, c3_now)
+        } else if case_i == 4u32 {
+            probe_lamps_apart(c4_old, c4_now)
+        } else {
+            probe_lamps_apart(c5_old, c5_now)
+        }
+        assert !lamps.is_empty()
+        for i in 0u64..rested.len() {
+            once.samples[i] = rested[i]
+            each.samples[i] = rested[i]
+        }
+        once.woken = 0u64
+        each.woken = 0u64
+
+        wake_lamps(mut once, lamps.view_of())
+
+        // Reference un-deduplicated loop must produce identical samples & woken count
+        for i in 0u64..lamps.len() {
+            let lamp = lamps[i]
+            let fades = false
+            for k in 0u64..lamps.len() {
+                if k != i && probe_same_light(lamps[k], lamp, LAMP_FADE) {
+                    fades = true
+                    break
+                }
+            }
+            let src = lamp.pos_radius
+            let p = pe_math.Vec3.new(src[0u64], src[1u64], src[2u64])
+            let target = if fades { PROBE_DRIFT } else { PROBE_CHANGED }
+            for k in 0u64..3u64 {
+                each.wake(k, p, p, src[3u64] + LAMP_BOUNCE[k], target)
+            }
+        }
+        assert once.woken == each.woken && once.woken > 50u64
+        for i in 0u64..once.samples.len() {
+            assert once.samples[i] == each.samples[i]
+        }
+    }
+}
