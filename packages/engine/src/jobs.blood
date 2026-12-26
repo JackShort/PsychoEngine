@@ -182,6 +182,8 @@ pub struct JobQueue {
     /// Jobs whose state, and builds that, the project's database does not have yet. Each once.
     pub unsaved_jobs: Vec<str>
     pub unsaved_builds: Vec<str>
+    /// Whether these jobs are the work of this service, or only shown by it.
+    pub hold: JobHold
 }
 
 /// A service passes a random `seed`, a test a fixed one.
@@ -198,6 +200,7 @@ pub fn JobQueue.new(seed: str) -> JobQueue {
         clock: 1u64
         unsaved_jobs: Vec.new<str>()
         unsaved_builds: Vec.new<str>()
+        hold: JobHold.alone()
     }
 }
 
@@ -229,6 +232,7 @@ pub fn JobQueue.enqueue(
     operation: str,
     args_json: str,
 ) -> Result<JobRecord, EngineFault> {
+    if !q.hold.ours { return .Err(job_elsewhere()) }
     if q.active_count_for_actor(actor) >= MAX_CONCURRENT_ACTOR_JOBS {
         return .Err(EngineFault.new("queue_full", "wait for an existing job before queuing another"))
     }
@@ -267,12 +271,14 @@ priv fn note_once(mut list: Vec<str>, id: str) {
 /// is known already. One that was running lost its process together with the service before: it
 /// waits for its next attempt, at its old place, or has failed if that was the last.
 ///
+/// If another service works on the jobs, it stays as it is.
+///
 /// The jobs of a queue come back in the order in which they were created.
 pub fn JobQueue.restore_job(mut q: JobQueue, j: JobRecord) -> Result<(), EngineFault> {
     if q.jobs.contains(j.id) { return .Ok(()) }
     let _ = q.jobs.insert(j.id.clone(), j.clone_job())
     q.order.push(j.id.clone())
-    if !(j.state is .Running) { return .Ok(()) }
+    if !q.hold.ours || !(j.state is .Running) { return .Ok(()) }
     if j.attempts < MAX_JOB_ATTEMPTS {
         let _ = q.requeue_job(j.id, true)?
         return .Ok(())
@@ -280,6 +286,13 @@ pub fn JobQueue.restore_job(mut q: JobQueue, j: JobRecord) -> Result<(), EngineF
     let fault = EngineFault.new("worker_crashed", "The service ended ${j.attempts} times while it worked on this job, so the job may be the reason.")
     let _ = q.fail_job(j.id, fault, "Look at how the service ended, for example whether the memory was full. Then start the job again")?
     .Ok(())
+}
+
+/// Before all of them are read again. The sealed builds stay, as they never change.
+fn JobQueue.forget_jobs(mut q: JobQueue) {
+    q.jobs = pe_codec.SortedMap.new<JobRecord>()
+    q.order = Vec.new<str>()
+    q.unsaved_jobs = Vec.new<str>()
 }
 
 /// The job `job_id` if it is in the state `wanted`.
@@ -379,6 +392,7 @@ pub fn JobQueue.job_of_session(q: JobQueue, session_id: str, job_id: str) -> Res
 pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Result<JobRecord, EngineFault> {
     let j = q.job_of_session(session_id, job_id)?
     if j.has_ended() { return .Ok(move j) }
+    if !q.hold.ours { return .Err(job_elsewhere()) }
     j.state = .Cancelled
     .Ok(q.store_job(move j))
 }

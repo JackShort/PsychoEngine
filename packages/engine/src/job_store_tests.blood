@@ -173,6 +173,40 @@ fn gives_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.Sql
     .Ok(())
 }
 
+test "the job of a service that crashed goes to the one that was watching" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(takes_over()) }
+}
+
+fn takes_over() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("takes-over")
+    let (db, svc) = started(root, "a", 100u64)?
+    svc.jobs.hold = JobHold.take(root)
+    assert svc.jobs.hold.ours
+    let (_, id) = new_job(mut svc)?
+    let _ = svc.jobs.begin_job(id)?
+    save_all(db, mut svc)?
+
+    let db2 = SqliteProjectStore.open(root, .None, "local", .Full)?
+    let q = JobQueue.new("b")
+    q.now = 200u64
+    q.hold = JobHold.take(root)
+    db2.load_jobs(mut q)?
+    assert !q.hold.ours && q.next_queued() is .None && q.unsaved_jobs.is_empty()
+    assert !db2.watch_jobs(mut q)?
+    assert q.enqueue("ada", "s_1", "r_0", "build.create", "{}") is .Err(EngineFault { code: "project_in_use", .. })
+
+    // The system closes the files of a process that ends.
+    svc.jobs.hold.give_back()
+    db.close()
+    assert db2.watch_jobs(mut q)?
+    assert q.next_queued() == .Some(id)
+    let j = q.begin_job(id)?
+    assert j.attempts == 2u32
+    q.hold.give_back()
+    db2.close()
+    .Ok(())
+}
+
 test "jobs that cannot be saved are tried again" {
     provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(tries_again()) }
 }
