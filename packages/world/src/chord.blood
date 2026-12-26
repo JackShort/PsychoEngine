@@ -1,0 +1,160 @@
+/// What a control can lie on: a key, a button of the mouse, or one of the two while keys like Shift
+/// are held (`crates/world/src/controls/chord.rs`).
+namespace world
+
+priv const HELD_KEYS: [str; 4] = ["Control", "Shift", "Alt", "Meta"]
+
+/// Keys that are held along with others. The low four bits say which of `HELD_KEYS`, no matter on which
+/// side. The next four say that it has to be the left one, and the four after them the right one.
+@derive(Copy, Eq, Show)
+pub struct Modifiers { pub bits: u32 }
+
+/// The one that a code names: `Shift`, `ShiftLeft`, `CtrlRight`, `Option`. None for any other key.
+pub fn Modifiers.code(code: str) -> Option<Modifiers> {
+    let side = 0u32
+    let name = code.clone()
+    if code.ends_with("Left") {
+        side = 4u32
+        name = first_bytes(code, code.len() - 4u64)
+    } else if code.ends_with("Right") {
+        side = 8u32
+        name = first_bytes(code, code.len() - 5u64)
+    }
+    let bit = match name {
+        "Control" | "Ctrl" => 1u32
+        "Shift" => 2u32
+        "Alt" | "Option" => 4u32
+        "Meta" | "Command" | "Cmd" => 8u32
+        _ => return .None
+    }
+    .Some(Modifiers { bits: bit | (bit << side) })
+}
+
+pub fn Modifiers.overlaps(a: Modifiers, b: Modifiers) -> bool { (a.bits & b.bits) != 0u32 }
+
+/// How many keys that is
+pub fn Modifiers.count(m: Modifiers) -> u32 {
+    let n = 0u32
+    for i in 0u32..4u32 { if (m.bits & (1u32 << i)) != 0u32 { n += 1u32 } }
+    n
+}
+
+/// The name of a key together with these, always in the same order: `Control+ShiftLeft+KeyK`
+pub fn Modifiers.with_key(m: Modifiers, key: str) -> str {
+    let out = ""
+    for i in 0u32..4u32 {
+        if (m.bits & (1u32 << i)) == 0u32 { continue }
+        let side = if (m.bits & (16u32 << i)) != 0u32 {
+            "Left"
+        } else if (m.bits & (256u32 << i)) != 0u32 {
+            "Right"
+        } else {
+            ""
+        }
+        let joint = if out.is_empty() { "" } else { "+" }
+        out = "${out}${joint}${HELD_KEYS[i.to_u64()]}${side}"
+    }
+    if out.is_empty() { return key.clone() }
+    if key.is_empty() { return out }
+    "${out}+${key}"
+}
+
+@derive(Eq, Show)
+pub struct Chord {
+    /// What has to be held first
+    pub required: Modifiers
+    /// Under its own name: `KeyK`, `Mouse0`, and `AltLeft` for `OptionLeft`
+    pub key: str
+    /// If the key itself is one that is held along with others
+    pub modifier: Option<Modifiers>
+    pub mouse: Option<u32>
+}
+
+pub fn Chord.clone_chord(c: Chord) -> Chord {
+    Chord { required: c.required, key: c.key.clone(), modifier: c.modifier, mouse: c.mouse }
+}
+
+/// Reads `KeyK`, `Shift+Ctrl+KeyK` or `Option+Mouse0`. None if a control cannot lie there, as on keys
+/// that the browser or the system keep for themselves.
+pub fn Chord.parse(code: str) -> Option<Chord> {
+    let parts = code.split("+")
+    let last = parts.len() - 1u64
+    let required = Modifiers { bits: 0u32 }
+    for i in 0u64..last {
+        let .Some(held) = Modifiers.code(parts[i]) else { return .None }
+        if required.overlaps(held) { return .None }
+        required = Modifiers { bits: required.bits | held.bits }
+    }
+    let key = parts[last].clone()
+    if Modifiers.code(key) is .Some(single) {
+        if required.count() != 0u32 { return .None }
+        return .Some(Chord { required, key: single.with_key(""), modifier: .Some(single), mouse: .None })
+    }
+    if !valid_id(key) || is_kept_key(key) { return .None }
+    let mouse: Option<u32> = .None
+    if key.starts_with("Mouse") {
+        mouse = match key {
+            "Mouse0" => .Some(0u32)
+            "Mouse1" => .Some(1u32)
+            "Mouse2" => .Some(2u32)
+            "Mouse3" => .Some(3u32)
+            "Mouse4" => .Some(4u32)
+            _ => return .None
+        }
+    }
+    .Some(Chord { required, key: move key, modifier: .None, mouse })
+}
+
+pub fn Chord.name(c: Chord) -> str { c.required.with_key(c.key) }
+
+/// What it takes up on the devices. A key that is held along with others takes both of its sides, or
+/// it would depend on the order of the controls whether `Alt` or `AltLeft` gets the left one.
+fn Chord.slots(c: Chord) -> Vec<str> {
+    let out = Vec.new<str>()
+    let code = c.name()
+    if c.required.count() == 0u32 && c.mouse is .Some(button) {
+        out.push("mouse ${button}")
+        return out
+    }
+    out.push("key ")
+    let tokens = code.split("+")
+    for t in 0u64..tokens.len() {
+        let two_sided = false
+        for i in 0u64..4u64 { if HELD_KEYS[i] == tokens[t] { two_sided = true } }
+        let joint = if t == 0u64 { "" } else { "+" }
+        let longer = Vec.with_capacity<str>(out.len() * 2u64)
+        for i in 0u64..out.len() {
+            let so_far = "${out[i]}${joint}${tokens[t]}"
+            if two_sided {
+                longer.push("${so_far}Left")
+                longer.push("${so_far}Right")
+            } else {
+                longer.push(move so_far)
+            }
+        }
+        out = move longer
+    }
+    out
+}
+
+/// Keys that belong to the browser or the system: `Escape`, `Tab`, `F1` and the like. Also everything
+/// that begins like a key to hold and is none, such as `AltGraph` or `ControlMiddle`.
+priv fn is_kept_key(key: str) -> bool {
+    for name in ["Escape", "Tab", "CapsLock", "NumLock", "ContextMenu", "Unidentified"] { if key == name { return true } }
+    for start in ["Control", "Ctrl", "Shift", "Alt", "Option", "Meta", "Command", "Cmd"] { if key.starts_with(start) { return true } }
+    // F and a number that a byte holds
+    let b: [u8] = key
+    if b.len() < 2u64 || b[0u64] != 70u8 { return false }
+    let number = 0u32
+    for i in 1u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        number = number * 10u32 + (b[i] - 48u8).to_u32()
+        if number > 255u32 { return false }
+    }
+    true
+}
+
+priv fn first_bytes(s: str, n: u64) -> str {
+    let b: [u8] = s
+    std.text.from_utf8_lossy(b[0u64..n])
+}
