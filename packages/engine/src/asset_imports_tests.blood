@@ -1,0 +1,173 @@
+/// Files that become assets, read and brought into a project.
+namespace engine
+
+/// What a lamp gives that is brighter towards its sides, with a tilt table to pass over.
+priv const SIDEWAYS: str = "IESNA:LM-63-2002\n[TEST] fixture\nTILT=INCLUDE\n1\n2\n0 90\n1 1\n1 1000 2 4 3 1 2 0.5 1.2 0.1\n1.0 1.0 40\n0 30 60 90\n0 90 180\n100 120 60 0\n100 200 150 0\n100 120 60 0\n"
+
+priv fn near(a: f32, b: f32, most: f32) -> bool { std.f32.abs(a - b) <= most }
+
+test "the light of a lamp is read from its photometry" {
+    let m = match read_ies(SIDEWAYS) { .Ok(v) => move v, .Err(f) => { std.test.assert_eq("error", f.message, ""); return } }
+    assert m.vertical.len() == 4u64 && m.horizontal.len() == 3u64
+    // The factor of 2 applies to every value
+    assert m.intensity(0.0f32, 0.0f32) == 200.0f32 && m.intensity(30.0f32, 90.0f32) == 400.0f32
+    // The other half is the mirror of this one
+    assert m.intensity(30.0f32, 270.0f32) == 400.0f32 && near(m.intensity(30.0f32, 200.0f32), m.intensity(30.0f32, 160.0f32), 0.001f32)
+    assert near(m.intensity(45.0f32, 90.0f32), 350.0f32, 0.001f32) && near(m.intensity(30.0f32, 45.0f32), 320.0f32, 0.001f32)
+    assert m.intensity(120.0f32, 0.0f32) == 0.0f32
+    let round = match read_ies("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert round.intensity(45.0f32, 123.0f32) == 25.0f32
+
+    let bad: [(str, str); 6] = [
+        ("TILT=lamp.tlt\n", "in another file"),
+        ("no lamp\n", "no TILT= line"),
+        ("TILT=NONE\n1 -1 1 3 1 2 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n", "type C"),
+        ("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 90 45\n0\n50 25 0\n", "must ascend"),
+        ("TILT=NONE\n1 -1 1 3 2 1 2 0 0 0\n1 1 10\n0 45 90\n0 45\n50 25 0 50 25 0\n", "must cover"),
+        ("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25\n", "ends early"),
+    ]
+    for i in 0u64..bad.len() {
+        let (text, why) = bad[i]
+        assert (match read_ies(text) { .Ok(_) => "", .Err(f) => f.message.clone() }).contains(why)
+    }
+}
+
+test "a measured profile keeps how the light is spread, and how much there is" {
+    let m = match read_ies(SIDEWAYS) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let p = measured_profile(m)
+    assert p.peak_candela == 400.0f32 && p.texels.len() == 16384u64 && p.channels == 1u64 && !p.projected
+    assert near(p.lumens, 1155.872f32, 0.5f32) && near(p.solid_angle, 2.8901f32, 0.003f32)
+    // The flux and the solid angle tell the same
+    let per_lumen = 1.0f32 / p.solid_angle
+    assert near(per_lumen, p.peak_candela / p.lumens, 0.01f32 * per_lumen)
+    assert p.texels[0u64] == 188u8 && p.texels[30u64 * 128u64 + 32u64] == 242u8 && p.texels[100u64 * 128u64] == 0u8
+}
+
+test "a projected profile is the mean of the picture under each texel" {
+    // White and black squares of 64 pixels
+    let rgba = Vec.with_capacity<u8>(262144u64)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            let w = if (x / 64u64 + y / 64u64) % 2u64 == 0u64 { 255u8 } else { 0u8 }
+            rgba.push(w); rgba.push(w); rgba.push(w); rgba.push(255u8)
+        }
+    }
+    let .Ok(p) = move projected_profile(rgba.view_of(), 256u64, 256u64) else { assert false; return }
+    assert p.projected && p.channels == 1u64
+    assert p.texels[5u64 * 128u64 + 5u64] == 255u8 && p.texels[5u64 * 128u64 + 40u64] == 0u8 && p.texels[40u64 * 128u64 + 40u64] == 255u8
+    let red = Vec.new<u8>()
+    for _i in 0u64..16u64 { red.push(255u8); red.push(0u8); red.push(0u8); red.push(255u8) }
+    let .Ok(small) = move projected_profile(red.view_of(), 4u64, 4u64) else { assert false; return }
+    assert small.channels == 3u64 && small.texels.len() == 49152u64 && small.texels[0u64] == 255u8 && small.texels[1u64] == 0u8
+    assert projected_profile(red.view_of(), 4u64, 5u64) is .Err(_)
+}
+
+/// The report of a file, or what is wrong with it.
+priv fn report_of(name: str, raw: [u8], settings: str) -> str {
+    let ending = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => e, .None => "" }
+    match read_asset_file(name, ending, raw, object_value(settings)) {
+        .Ok(file) => std.json.encode<std.json.Value>(file.report)
+        .Err(f) => "${f.code}\n${f.message}"
+    }
+}
+
+test "recordings, fonts and pictures tell what is in them" {
+    provide { std.sys.SystemFs } {
+        let silence: [[f32; 2]; 240] = [[0.0f32; 2]; 240]
+        let .Ok(wav) = move encode_wav_48k_stereo(silence) else { assert false; return }
+        assert report_of("a.wav", wav.view_of(), "{}") == "{\"rate\":48000,\"seconds\":0.005,\"channels\":2,\"frames\":240}"
+        assert report_of("a.wav", wav.view_of()[0u64..wav.len() - 2u64], "{}").contains("truncated RIFF")
+        assert report_of("a.wav", b"a sound", "{}").contains("truncated WAV header")
+        // Samples of 24 bits
+        wav[34u64] = 24u8
+        assert report_of("a.wav", wav.view_of(), "{}").contains("16-bit PCM")
+
+        let font = std.sys.Fs.read("tests/fixtures/folio.ui/Hack-Regular.ttf") catch { _ => Vec.new<u8>() }
+        std.test.assert_eq("font", report_of("hack.ttf", font.view_of(), "{}"), "{\"kind\":\"font\",\"glyphs\":1573,\"bytes\":${font.len()}}")
+
+        // Two pixels beside each other, of which the right one is not there
+        let png = art.png_encode_rgba([200u8, 100u8, 50u8, 255u8, 0u8, 0u8, 0u8, 0u8], 2u32, 1u32) catch { _ => Vec.new<u8>() }
+        assert report_of("sign.png", png.view_of(), "{\"interface\":true}").starts_with("{\"kind\":\"image\",\"size\":[2,1],")
+        let panel = report_of("sign.png", png.view_of(), "{}")
+        assert panel.starts_with("{\"vertices\":8,\"triangles\":4,\"sphere\":[-0.5,0.5,0") && panel.contains("0.7071")
+        assert report_of("sign.png", b"no picture at all, but long enough to be one", "{}").contains("PNG")
+
+        // What waits for its importer says so, and nobody takes it for a broken file
+        for name in ["car.glb", "car.fbx", "logo.svg"] { assert report_of(name, b"x", "{}").starts_with("not_ported\n") }
+        assert report_of("wall.png", png.view_of(), "{\"kind\":\"surface\"}").starts_with("not_ported\n")
+        assert report_of("song.wav", wav.view_of(), "{\"stream\":true}").starts_with("not_ported\n")
+        assert report_of("notes.txt", b"x", "{}").starts_with("invalid_request\n")
+    }
+}
+
+test "a source is a file beneath the assets of the project" {
+    let good: [(str, str); 3] = [("assets/a.wav", "assets/a.wav"), ("C:\\games\\bell\\assets\\in\\a.wav", "assets/in/a.wav"), ("assets\\a.wav", "assets/a.wav")]
+    for i in 0u64..good.len() {
+        let (told, path) = good[i]
+        assert (match source_in_project("C:\\games\\bell", told) { .Ok(p) => p, .Err(f) => f.message.clone() }) == path
+    }
+    for other in ["a.wav", "assets/data/a.wav", "assets/../a.wav", "C:\\games\\bell-2\\assets\\a.wav", "/etc/a.wav"] {
+        assert source_in_project("C:\\games\\bell", other) is .Err(_)
+    }
+    assert lies_within("C:/a", "C:/") && lies_within("/a/b", "/a") && !lies_within("/ab", "/a") && !lies_within("/a", "/a")
+}
+
+test "a file is imported with its rights, and stays when the file is gone" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(imports_a_lamp())
+    }
+}
+
+fn imports_a_lamp() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("imports")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok()
+    write_text(db.root, "assets/in/lamp.IES", SIDEWAYS)
+    let head = head_of(svc)
+    let lamp = "\"session\":\"${sid}\",\"base\":\"${head}\",\"id\":\"lamp\",\"path\":\"assets/in/lamp.IES\",\"author\":\"Somebody\",\"settings\":{\"kind\":\"profile\"}"
+    let gone = "${lamp},\"license\":\"CC0-1.0\"".replace("lamp.IES", "gone.ies")
+    let whole = "${lamp},\"license\":\"CC0-1.0\",\"distribute\":true"
+
+    assert folder_asks(mut svc, "asset.import", "${lamp},\"requestKey\":\"a\"").contains("license")
+    assert folder_asks(mut svc, "asset.import", "${whole},\"requestKey\":\"a\",\"digest\":\"0\"").starts_with("digest_mismatch\n")
+    assert folder_asks(mut svc, "asset.import", "${whole},\"requestKey\":\"a\",\"rebind\":true").contains("rebind pins the rig")
+    assert folder_asks(mut svc, "asset.import", "${gone},\"requestKey\":\"a\"").starts_with("missing_file\n")
+    let shown = folder_asks(mut svc, "asset.import", "${whole},\"dryRun\":true")
+    let digest = pe_codec.digest_str(SIDEWAYS)
+    assert shown.contains("\"dryRun\":true") && shown.contains("\"peakCandela\":400") && head_of(svc) == head
+    assert text_on_disk(db.root, ".engine/blobs/${digest}") == "(none)"
+
+    let done = folder_asks(mut svc, "asset.import", "${whole},\"requestKey\":\"b\"")
+    let now = head_of(svc)
+    assert value_in(done, "revision") == now && now != head
+    assert done.contains("\"sha256\":\"${pe_codec.sha256_str(SIDEWAYS)}\"") && !done.contains("\"binding\"")
+    let p = svc.store.read_revision(now)?
+    let .Some(asset) = p.assets.get_view("lamp") else { assert false; return .Ok(()) }
+    assert asset.format == "profile" && asset.digest == digest && asset.distribute && asset.settings_json.contains("\"data\":")
+    assert text_on_disk(db.root, ".engine/blobs/${digest}") == SIDEWAYS
+
+    // The same request once more changes nothing, and does not need the file any more
+    assert (try std.sys.Fs.remove("${db.root}/assets/in/lamp.IES")).is_ok()
+    assert folder_asks(mut svc, "asset.import", "${whole},\"requestKey\":\"b\"") == done && head_of(svc) == now
+    assert svc.run("asset.inspect", "{\"session\":\"${sid}\",\"id\":\"lamp\",\"verify\":true}")?.contains("\"sha256\":")
+    end_service(mut svc, db)
+}
+
+test "a recording needs a cue, and only a recording has one" {
+    let p = Project.blank("cues", "Cues")
+    let digest = pe_codec.digest_str("x")
+    let record = "{\"digest\":\"${digest}\",\"format\":\"@F\",\"source\":\"assets/data/${digest}.@F\",\"license\":\"CC0-1.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":1,\"settings\":{@S}}"
+    let rows: [(str, str, str); 6] = [
+        ("wav", "\"cue\":\"ring\"", ""),
+        ("wav", "", "requires a cue event"),
+        ("png", "\"cue\":\"ring\"", "is no audio"),
+        ("png", "\"files\":[\"${digest}.jpg\"]", ""),
+        ("png", "\"files\":[\"${digest}.exe\"]", "settings.files of 'thing'"),
+        ("png", "\"files\":[4]", "settings.files of 'thing'"),
+    ]
+    for i in 0u64..rows.len() {
+        let (format, settings, why) = rows[i]
+        assert p.put_record("assets/thing.asset.json", .Some(record.replace("@F", format).replace("@S", settings))) is .Ok(_)
+        let told = wrong(p.validate())
+        std.test.assert_eq(settings, if why.is_empty() { told } else if told.contains(why) { "" } else { "(${told})" }, "")
+    }
+}

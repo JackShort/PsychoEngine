@@ -1,0 +1,99 @@
+/// `asset.import`: a file beneath `assets/` becomes an asset of the project. The project keeps its bytes
+/// under their digest, so the file itself may change or go away afterwards.
+namespace engine
+
+fn EngineService.import_asset(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "asset.import"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Stage)?
+    if svc.answered_before(op, args, args_json)? is .Some(prev) { return .Ok(prev) }
+    let id = check_id(j_req_str(args, "id")?)?
+    let license = j_req_str(args, "license")?
+    let author = j_req_str(args, "author")?
+    let settings = match args.get_view("settings") {
+        .Some(v) => v.clone()
+        .None => empty_object()
+    }
+    if !(settings is .Object { .. }) { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
+
+    let path = source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
+    let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
+    let .Some((_, ending)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
+    let raw = Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES)?
+    let digest = pe_codec.digest(raw.view_of())
+    if j_opt_str(args, "digest") is .Some(pin) && pin != digest {
+        return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${digest}\"}"))
+    }
+    let file = read_asset_file(name, std.text.ascii_lower_str(ending), raw.view_of(), move settings)?
+
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let next = old.clone_project()
+    let settings_text = std.json.encode<std.json.Value>(file.settings)
+    let asset = import_asset_bytes(mut next, id, file.format, raw.view_of(), author, license, j_opt_bool(args, "distribute", false), settings_text)?
+    let details = empty_object()
+    set_member(mut details, "id", text_value(id))
+    set_member(mut details, "asset", object_value(asset.to_json()))
+    set_member(mut details, "sha256", text_value(pe_codec.sha256(raw.view_of())))
+    set_member(mut details, "report", file.report.clone())
+    set_member(mut details, "importer", std.json.Value.from_u64(1u64))
+    if lost_binding(old, id, asset, j_opt_bool(args, "rebind", false))? is .Some(row) { set_member(mut details, "binding", move row) }
+    let kept = Vec.new<pe_plugin.KeptFile>()
+    kept.push(pe_plugin.KeptFile { digest, format: asset.format.clone(), bytes: move raw })
+    svc.save_with_files(sess, op, args, args_json, base, old, next, kept, details)
+}
+
+/// The answer to a request that has been answered already.
+fn EngineService.answered_before(svc: EngineService, op: str, args: std.json.Value, args_json: str) -> Result<Option<str>, EngineFault> {
+    if j_opt_bool(args, "dryRun", false) { return .Ok(.None) }
+    svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))
+}
+
+/// Saves a change that brings files along. They are stored first, so that no revision ever names one that
+/// is not there.
+fn EngineService.save_with_files(
+    mut svc: EngineService,
+    sess: Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: Project,
+    next: Project,
+    files: Vec<pe_plugin.KeptFile>,
+    details: std.json.Value,
+) -> Result<str, EngineFault> needs { Errands } {
+    next.validate_since(old)?
+    if !j_opt_bool(args, "dryRun", false) {
+        sess.require_grant(.Stage)?
+        if !j_opt_bool(args, "stage", false) { sess.require_grant(.Commit)? }
+        for i in 0u64..files.len() { Errands.keep(svc.store.root_label, files[i])? }
+    }
+    svc.save_edit(sess, op, args, args_json, base, old, next, std.json.encode<std.json.Value>(details), false)
+}
+
+/// The path of a file beneath `assets/`, which may be given with the project's folder before it.
+fn source_in_project(root: str, told: str) -> Result<str, EngineFault> {
+    let path = told.replace("\\", "/")
+    let home = root.replace("\\", "/")
+    let from = if !lies_within(path, home) { 0u64 } else if home.ends_with("/") { home.len() } else { home.len() + 1u64 }
+    let clean = sanitize_rel_path(path[from..path.len()])?
+    if !clean.starts_with("assets/") || clean.starts_with("assets/data/") {
+        return .Err(EngineFault.new("invalid_request", "place local sources beneath assets/ outside the immutable data folder"))
+    }
+    .Ok(clean)
+}
+
+/// What becomes of the bones and clips that the asset before was pinned to. Nothing that this version can
+/// import has any, so there is only the loss to tell.
+priv fn lost_binding(old: Project, id: str, now: AssetRecord, rebind: bool) -> Result<Option<std.json.Value>, EngineFault> {
+    if rebind { return .Err(EngineFault.new("invalid_request", "rebind pins the rig of a model. Leave it out for a ${now.format} asset")) }
+    let .Some(before) = old.assets.get_view(id) else { return .Ok(.None) }
+    if object_value(before.settings_json).get_view("poseBinding") is .None { return .Ok(.None) }
+    let row = empty_object()
+    set_member(mut row, "asset", text_value(id))
+    set_member(mut row, "bound", std.json.Value.Bool { value: false })
+    set_member(mut row, "dropped", std.json.Value.Bool { value: true })
+    set_member(mut row, "message", text_value("The previous asset was pinned by plugin.animation.bind and this one is not"))
+    .Ok(.Some(move row))
+}

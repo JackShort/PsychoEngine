@@ -4,6 +4,8 @@ namespace engine
 pub service Errands {
     /// Find out what a command asks for. The records of the project are the service's own matter.
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer
+    /// A file of the project's folder, if it has no more than `most` bytes.
+    fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault>
     /// Store a file with the project.
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
     /// Write a revision into the files of the project, or go on with that if it did not end.
@@ -24,6 +26,7 @@ pub service Errands {
 /// A host without a folder, which knows only the records of its project.
 pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
+    fn bring(_root: str, _path: str, _most: u64) -> Result<Vec<u8>, EngineFault> { .Err(no_folder()) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
     fn save(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<FilesSaved, EngineFault> { .Err(no_folder()) }
     fn look(_root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> { .Err(no_folder()) }
@@ -51,6 +54,33 @@ pub fn read_project_text(root: str, path: str) -> pe_plugin.Answer needs { std.s
     if stat.len > MAX_TEXT_FILE { return refusal(EngineFault.new("file_too_large", "`$path` is larger than ${MAX_TEXT_FILE / 1048576u64} MiB.")) }
     let text = std.sys.Fs.read_text(full) catch { std.sys.IoError { .. } => return unreadable(path), std.Malformed => return unreadable(path) }
     .Text { text }
+}
+
+/// Whether `path` is beneath the folder `home`, both with `/` or `\` between their parts.
+fn lies_within(path: str, home: str) -> bool {
+    let p: [u8] = path
+    let h: [u8] = home
+    if h.is_empty() || p.len() <= h.len() || !std.bytes.starts_with(p, h) { return false }
+    let (last, next) = (h[h.len() - 1u64], p[h.len()])
+    last == 47u8 || last == 92u8 || next == 47u8 || next == 92u8
+}
+
+/// The bytes of a file in the project's folder. A link that leads out of it is not followed.
+pub fn read_project_file(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let asked = resolve_project_path(root, path)?
+    let failed = || EngineFault.new("io_error", "`$path` cannot be read.")
+    if !(std.sys.Fs.exists(asked) catch { std.sys.IoError { .. } => return .Err(failed()) }) {
+        return .Err(EngineFault.new("missing_file", "There is no `$path` in the project's folder."))
+    }
+    // Both as they are on the disk, and in full, without which Windows opens no long path
+    let home = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    let full = std.sys.Fs.resolve(asked) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    if !lies_within(full, home) { return .Err(EngineFault.new("invalid_request", "`$path` leads out of the project's folder.")) }
+    let stat = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    if !(stat.kind is std.sys.FileKind.File) { return .Err(EngineFault.new("invalid_request", "`$path` is no regular file.")) }
+    if stat.len > most { return .Err(EngineFault.new("file_too_large", "`$path` is larger than ${most / 1048576u64} MiB.")) }
+    let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    .Ok(move bytes)
 }
 
 priv fn unreadable(path: str) -> pe_plugin.Answer { refusal(EngineFault.new("io_error", "`$path` cannot be read as text.")) }
@@ -109,6 +139,7 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
             }
         }
     }
+    fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> { read_project_file(root, path, most) }
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault> { keep_stored(root, file) }
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault> {
         // The files must never be ahead of the history
