@@ -1,0 +1,392 @@
+namespace pe_render
+
+priv fn drawn_maybe(mut s: u32, lo: f32, hi: f32) -> Option<f32> { if dice(mut s) % 2u32 == 0u32 { .Some(drawn_between(mut s, lo, hi)) } else { .None } }
+
+priv fn drawn_slot(mut s: u32) -> Option<u32> { if dice(mut s) % 3u32 == 0u32 { .Some(dice(mut s) % 2016u32) } else { .None } }
+
+priv fn drawn_paint(mut s: u32) -> DecalPaint {
+    let color = art.linear(dice(mut s) & 0xff_ffffu32)
+    let opacity = drawn_between(mut s, -0.1f32, 1.2f32)
+    let disc = dice(mut s) % 2u32 == 0u32
+    let edge = drawn_between(mut s, 0.0f32, 1.0f32)
+    let roughness = drawn_maybe(mut s, 0.0f32, 1.0f32)
+    let metallic = drawn_maybe(mut s, 0.0f32, 1.0f32)
+    let normal = drawn_between(mut s, 0.0f32, 2.0f32)
+    let emission = drawn_maybe(mut s, 0.0f32, 3.0f32) ?? 0.0f32
+    let texture = drawn_slot(mut s)
+    let emissive = drawn_slot(mut s)
+    DecalPaint { color, opacity, disc, edge, roughness, metallic, normal, emission, texture, emissive }
+}
+
+priv fn drawn_vector(mut s: u32, lo: f32, hi: f32) -> pe_math.Vec3 { pe_math.Vec3.from_array(drawn_three(mut s, lo, hi)) }
+
+fn drawn_turn(mut s: u32) -> pe_math.Quat {
+    let v = drawn_three(mut s, -1.0f32, 1.0f32)
+    pe_math.Quat { x: v[0u64], y: v[1u64], z: v[2u64], w: drawn_between(mut s, -1.0f32, 1.0f32) }
+}
+
+priv fn drawn_place(mut s: u32, spread: f32) -> pe_math.Mat4 {
+    let scale = drawn_vector(mut s, 0.5f32, 2.0f32)
+    let turn = drawn_turn(mut s).normalize()
+    pe_math.Mat4.from_scale_rotation_translation(scale, turn, drawn_vector(mut s, -spread, spread))
+}
+
+/// Where an entity stands and how much of it shows.
+priv fn drawn_pose(mut s: u32, spread: f32, hidden: u32) -> (pe_math.Mat4, f32) {
+    let place = drawn_place(mut s, spread)
+    let visible = dice(mut s) % hidden != 0u32
+    let opacity = drawn_between(mut s, 0.1f32, 1.3f32)
+    (place, if visible { pe_math.f32_clamp(opacity, 0.0f32, 1.0f32) } else { 0.0f32 })
+}
+
+priv fn mix_bytes(mut h: WordHash, bytes: [u8]) {
+    h.mix((bytes.len() / 4u64).to_u32())
+    for i in 0u64..bytes.len() / 4u64 {
+        let at = i * 4u64
+        h.mix(bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32))
+    }
+}
+
+test "decals fill the rows and columns as in the Rust renderer" {
+    let s = 0x5eed_0decu32
+    let all = WordHash {}
+    let f = FrameBlock.new()
+    let same = 0u64
+    for case in 0u32..80u32 {
+        let h = WordHash {}
+        let g = GroundDecals.new(dice(mut s) % 2u32 == 0u32)
+        let spread = [20.0f32, 90.0f32, 700.0f32][(dice(mut s) % 3u32).to_u64()]
+        let count = if case == 7u32 { 4300u32 } else { dice(mut s) % 60u32 }
+        let placed = if case % 20u32 == 11u32 { 4200u32 } else { dice(mut s) % 300u32 }
+        let scene = Vec.new<SceneDecal>()
+        for _ in 0u32..count {
+            let paint = drawn_paint(mut s)
+            let size = drawn_vector(mut s, 0.2f32, 40.0f32)
+            let (model, seen) = drawn_pose(mut s, spread, 8u32)
+            scene.push(SceneDecal { paint, size, model, seen })
+        }
+        let bearers = Vec.new<DecalBearer>()
+        for i in 0u32..8u32 {
+            let scale = drawn_vector(mut s, 0.5f32, 2.0f32)
+            let turn = drawn_turn(mut s).normalize().normalize()
+            let place = pe_math.Mat4.from_scale_rotation_translation(scale, turn, drawn_vector(mut s, -spread, spread))
+            let visible = dice(mut s) % 4u32 != 0u32
+            let opacity = pe_math.f32_min(drawn_between(mut s, 0.1f32, 1.3f32), 1.0f32)
+            let tag = dice(mut s) % 3u32 * 1000u32
+            let mesh_world = drawn_place(mut s, spread)
+            let bone = drawn_place(mut s, spread)
+            let delta = drawn_place(mut s, spread)
+            let drawn = DrawnBearer { tag, mesh_world, bone_world: .Some(bone), bone_delta: .Some(delta), visible: dice(mut s) % 4u32 != 0u32 }
+            bearers.push(DecalBearer {
+                posed: if i < 4u32 { .Some((place, if visible { opacity } else { 0.0f32 })) } else { .None }
+                drawn: if i % 2u32 == 0u32 { .Some(drawn) } else { .None }
+            })
+        }
+        let marks = Vec.new<GameDecal>()
+        for i in 0u32..placed {
+            let paint = drawn_paint(mut s)
+            let translation = drawn_vector(mut s, -spread, spread)
+            let rotation = if dice(mut s) % 16u32 == 0u32 { pe_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 } } else { drawn_turn(mut s) }
+            let size = drawn_vector(mut s, 0.2f32, 40.0f32)
+            let born = dice(mut s) % 100u32
+            let life: Option<u32> = if dice(mut s) % 2u32 == 0u32 { .Some(dice(mut s) % 200u32) } else { .None }
+            let fade: Option<u32> = if dice(mut s) % 2u32 == 0u32 { .Some(dice(mut s) % 50u32) } else { .None }
+            let serial = (dice(mut s) % 1000u32) * 5000u32 + i
+            let bearer: Option<u32> = if dice(mut s) % 3u32 == 0u32 { .Some(dice(mut s) % 9u32) } else { .None }
+            let sticks = bearer is .Some(_)
+            let bone = dice(mut s) % 2u32 == 0u32 && sticks
+            let target_only = dice(mut s) % 2u32 == 0u32 && sticks
+            let local_space = dice(mut s) % 2u32 == 0u32 && sticks
+            marks.push(GameDecal { paint, translation, rotation, size, born, life, fade, serial, bearer, bone, target_only, local_space })
+        }
+        let eye = drawn_vector(mut s, -10.0f32, 10.0f32).add(pe_math.vec3(0.0f32, 12.0f32, 0.0f32))
+        let a = drawn_between(mut s, -1.0f32, 1.0f32)
+        let clip = drawn_clip(eye, a, drawn_between(mut s, 0.0f32, 0.5f32), 1.6f32, 0.1f32, 500.0f32)
+        let x = drawn_between(mut s, -spread, spread) * 0.2f32
+        let focus = [x, drawn_between(mut s, -spread, spread) * 0.2f32]
+        for _ in 0u64..4u64 {
+            let enabled = dice(mut s) % 8u32 != 0u32
+            let maps = dice(mut s) % 4u32 != 0u32
+            if dice(mut s) % 2u32 == 0u32 { focus[0u64] += drawn_between(mut s, -6.0f32, 6.0f32) }
+            let tick = if dice(mut s) % 2u32 == 0u32 { 120.0f32 } else { drawn_between(mut s, 0.0f32, 300.0f32) }
+            let fresh = g.update(enabled, maps, focus, scene, marks, bearers, tick)
+            h.mix(if fresh { 1u32 } else { 0u32 })
+            if !fresh { same += 1u64 }
+            g.enter(mut f)
+            h.mix_frame(f, OFF_FRAME_DECAL, 16u64)
+            mix_bytes(mut h, std.pod.vec_as_bytes(g.columns.words))
+            mix_bytes(mut h, std.pod.vec_as_bytes(g.rows))
+            let scores = Vec.filled(2016u64, 0.0f32)
+            g.demand(clip, mut scores)
+            for v in scores { h.mix(std.f32.to_bits(v)) }
+            for v in [g.active, g.culled, g.textured, g.placed, g.columns.largest, g.columns.overflow] { h.mix(v.to_u32()) }
+            h.mix(if g.sticks() { 1u32 } else { 0u32 })
+        }
+        all.mix_wide(h.of)
+    }
+    // From Rust at commit 01d63e8e: every row, every word of the grid and the rows of the frame.
+    assert same == 18u64
+    assert all.of == 14492978237448269668u64
+}
+
+priv fn flat_paint(color: u32) -> DecalPaint { DecalPaint { color: art.linear(color) } }
+
+priv fn scene_decal(at: [f32; 3], size: [f32; 3], paint: DecalPaint) -> SceneDecal {
+    SceneDecal { paint, size: pe_math.Vec3.from_array(size), model: pe_math.Mat4.from_translation(pe_math.Vec3.from_array(at)) }
+}
+
+priv fn mark_at(serial: u32, x: f32, z: f32, size: f32) -> GameDecal {
+    GameDecal { paint: flat_paint(0xff_0000u32), translation: pe_math.vec3(x, 0.0f32, z), size: pe_math.vec3(size, 1.0f32, size), born: serial, serial }
+}
+
+/// The list that the shader reads at a place. Match `decals()` in `main.wgsl`.
+priv fn listed_at(g: GroundDecals, x: f32, z: f32) -> Vec<u64> {
+    let c = g.columns
+    let first = c.grids[0u64]
+    let level = if std.f32.abs(x - first.x) < first.w && std.f32.abs(z - first.y) < first.w { 0u64 } else { 1u64 }
+    let o = c.grids[level]
+    let word = c.words[level * COLUMNS + column_at(z, o.y, o.z, o.w) * ACROSS + column_at(x, o.x, o.z, o.w)].of
+    let start = (word >> LENGTH_BITS).to_u64()
+    [c.words[i].of.to_u64() for i in start..start + (word & LIST_LIMIT).to_u64()]
+}
+
+priv fn lists(g: GroundDecals, x: f32, z: f32, index: u64) -> bool { listed_at(g, x, z).contains(index) }
+
+/// The box test of the shader.
+priv fn inside_box(g: GroundDecals, index: u64, p: pe_math.Vec3) -> bool {
+    let r = g.rows[index]
+    for row in [r.across, r.along, r.ahead] { if std.f32.abs(pe_math.Vec4.from_array(row).dot(p.extend(1.0f32))) > 1.0f32 { return false } }
+    r.tint[3u64] > 0.0f32
+}
+
+priv fn update_plain(mut g: GroundDecals, x: f32, z: f32, scene: [SceneDecal], marks: [GameDecal], tick: f32) -> bool {
+    g.update(true, true, [x, z], scene, marks, [], tick)
+}
+
+test "a row turns the box into a unit cube and columns list all decals that reach them" {
+    let disc = flat_paint(0x00_ff00u32)
+    disc.disc = true
+    disc.opacity = 0.5f32
+    disc.roughness = .Some(0.2f32)
+    let scene = [
+        scene_decal([10.0f32, 0.0f32, -4.0f32], [2.0f32, 1.0f32, 4.0f32], flat_paint(0xff_0000u32))
+        scene_decal([150.0f32, 0.0f32, 0.0f32], [6.0f32, 2.0f32, 6.0f32], disc)
+    ]
+    let g = GroundDecals.new(false)
+    assert update_plain(mut g, 0.0f32, 0.0f32, scene, [], 0.0f32) && g.active == 2u64
+    let f = FrameBlock.new()
+    g.enter(mut f)
+    for i in 0u64..4u64 { assert frame_word_at(f, OFF_FRAME_DECAL + i * 4u64) == [2u32, DECALS_AT.to_u32(), DECAL_ROWS_AT.to_u32(), 2u32][i] }
+    // Half the box is 1 x 0.5 x 2 m around the entity.
+    assert inside_box(g, 0u64, pe_math.vec3(10.9f32, 0.4f32, -5.9f32)) && !inside_box(g, 0u64, pe_math.vec3(11.1f32, 0.0f32, -4.0f32))
+    assert !inside_box(g, 0u64, pe_math.vec3(10.0f32, 0.6f32, -4.0f32))
+    assert lists(g, 10.5f32, -4.0f32, 0u64) && !lists(g, 30.0f32, 30.0f32, 0u64)
+    // One beyond the fine level is found in the wide one.
+    assert lists(g, 151.0f32, 1.0f32, 1u64) && !lists(g, 10.5f32, -4.0f32, 1u64)
+    assert g.rows.len() == 2u64 && std.pod.vec_as_bytes(g.rows).len() == 2u64 * ROW * 4u64
+    assert g.rows[1u64].shape == std.f32.to_bits(1.0f32) && g.rows[1u64].tint[3u64] == 0.5f32 && g.rows[1u64].roughness == 0.2f32
+    assert g.rows[0u64].roughness == -1.0f32
+}
+
+test "a frame like the last writes nothing, and a hidden decal leaves the lists" {
+    let shown = scene_decal([0.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 2.0f32], flat_paint(0xff_ffffu32))
+    let hidden = shown
+    hidden.seen = 0.0f32
+    let g = GroundDecals.new(false)
+    assert update_plain(mut g, 0.0f32, 0.0f32, [shown], [], 0.0f32)
+    assert !update_plain(mut g, 0.4f32, 0.4f32, [shown], [], 0.0f32)
+    assert update_plain(mut g, 40.0f32, 0.0f32, [shown], [], 0.0f32)
+    assert g.update(false, true, [40.0f32, 0.0f32], [shown], [], [], 0.0f32)
+    let f = FrameBlock.new()
+    g.enter(mut f)
+    assert g.active == 0u64 && frame_word_at(f, OFF_FRAME_DECAL + 12u64) == 0u32
+    assert listed_at(g, 0.0f32, 0.0f32).is_empty() && !inside_box(g, 0u64, pe_math.Vec3.zero())
+    assert update_plain(mut g, 40.0f32, 0.0f32, [hidden], [], 0.0f32) && g.active == 0u64
+    assert update_plain(mut g, 40.0f32, 0.0f32, [shown], [], 0.0f32) && g.active == 1u64
+    assert inside_box(g, 0u64, pe_math.vec3(0.9f32, 0.4f32, -0.9f32))
+}
+
+test "a crowded spot lists all decals in order" {
+    let scene = [scene_decal([1.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32], flat_paint(0x80_8080u32)) for _ in 0u32..300u32]
+    let marks = [mark_at(i, 1.0f32, 1.0f32, 1.0f32) for i in 0u32..700u32]
+    let g = GroundDecals.new(false)
+    let _ = update_plain(mut g, 0.0f32, 0.0f32, scene, marks, 800.0f32)
+    let list = listed_at(g, 1.0f32, 1.0f32)
+    assert list.len() == 1000u64 && g.columns.overflow == 0u64 && g.columns.largest == 1000u64
+    for i in 0u64..1000u64 { assert list[i] == i }
+}
+
+test "a full column keeps the scene and the newest marks" {
+    let marks = [mark_at(i, 1.0f32, 1.0f32, 1.0f32) for i in 0u32..60u32]
+    let scene = [scene_decal([1.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32], flat_paint(0x80_8080u32)) for _ in 0u32..40u32]
+    let g = GroundDecals.new(true)
+    let _ = update_plain(mut g, 0.0f32, 0.0f32, scene[0u64..5u64], marks, 100.0f32)
+    // Five of the scene, then the newest 27 of the 60.
+    let list = listed_at(g, 1.0f32, 1.0f32)
+    assert list.len() == 32u64 && g.columns.overflow == 33u64
+    for i in 0u64..32u64 { assert list[i] == (if i < 5u64 { i } else { i + 33u64 }) }
+    // More of the scene than fits: the first, and no marks.
+    let _ = update_plain(mut g, 0.0f32, 0.0f32, scene, marks, 100.0f32)
+    let full = listed_at(g, 1.0f32, 1.0f32)
+    assert full.len() == 32u64
+    for i in 0u64..32u64 { assert full[i] == i }
+}
+
+test "a full pool and a full buffer drop the oldest marks" {
+    let scene = [scene_decal([0.0f32, 0.0f32, 0.0f32], [64.0f32, 1.0f32, 64.0f32], flat_paint(0x80_8080u32))]
+    let marks = [mark_at(i, 0.0f32, 0.0f32, 64.0f32) for i in 0u32..400u32]
+    let g = GroundDecals.new(false)
+    let _ = update_plain(mut g, 0.0f32, 0.0f32, scene, marks, 500.0f32)
+    let list = listed_at(g, 1.0f32, 1.0f32)
+    assert g.columns.words.len() <= COLUMN_WORDS && g.columns.overflow > 0u64
+    assert list.len() > 200u64 && list[0u64] == 0u64 && list[list.len() - 1u64] == 400u64
+    for i in 2u64..list.len() { assert list[i] == list[i - 1u64] + 1u64 }
+    // More marks than rows: the newest are packed.
+    let many = [mark_at(i, (i % 100u32).to_f32(), 0.0f32, 1.0f32) for i in 0u32..DECAL_ROWS.to_u32() + 50u32]
+    let _ = update_plain(mut g, 0.0f32, 0.0f32, scene, many, 9000.0f32)
+    assert g.active == DECAL_ROWS && g.culled == 51u64 && g.spheres[1u64].x == 51.0f32
+}
+
+test "a place finds the boxes over it at any turn and distance" {
+    let s = 7u32
+    let marks = Vec.new<GameDecal>()
+    for i in 0u32..500u32 {
+        let m = mark_at(i, drawn_between(mut s, -700.0f32, 700.0f32), drawn_between(mut s, -700.0f32, 700.0f32), 1.0f32)
+        m.rotation = pe_math.Quat.from_rotation_y(drawn_between(mut s, 0.0f32, 6.0f32)).mul_quat(pe_math.Quat.from_rotation_x(drawn_between(mut s, -0.4f32, 0.4f32)))
+        let wide = drawn_between(mut s, 0.5f32, 30.0f32)
+        let high = drawn_between(mut s, 0.5f32, 6.0f32)
+        m.size = pe_math.vec3(wide, high, drawn_between(mut s, 0.5f32, 30.0f32))
+        marks.push(m)
+    }
+    let g = GroundDecals.new(false)
+    let _ = update_plain(mut g, 37.0f32, -61.0f32, [], marks, 1.0f32)
+    for i in 0u64..marks.len() {
+        let m = marks[i]
+        for _ in 0u64..20u64 {
+            let local = m.size.scale(0.5f32).mul(drawn_vector(mut s, -0.99f32, 0.99f32))
+            let at = m.translation.add(m.rotation.mul_vec3(local))
+            assert inside_box(g, i, at) && lists(g, at.x, at.z, i)
+        }
+    }
+    assert g.columns.overflow == 0u64
+}
+
+test "of too many decals the nearest to the focus stay" {
+    let count = DECAL_ROWS + 4u64
+    let far = (count - 1u64).to_f32() * 2.0f32
+    let scene = [scene_decal([i.to_f32() * 2.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32], flat_paint(0x80_8080u32)) for i in 0u64..count]
+    let g = GroundDecals.new(false)
+    assert g.update(true, false, [far, 0.0f32], scene, [], [], 0.0f32)
+    assert g.active == DECAL_ROWS && g.culled == 4u64 && g.rows.len() == DECAL_ROWS
+    // In the order of the scene, without the four farthest.
+    assert g.spheres[0u64].x == 8.0f32 && g.spheres[DECAL_ROWS - 1u64].x == far
+}
+
+test "a decal names the slots of its surfaces, and without maps paints its colour" {
+    let both = flat_paint(0xff_ffffu32)
+    both.texture = .Some(4u32)
+    both.emissive = .Some(9u32)
+    both.emission = 3.0f32
+    both.normal = 0.5f32
+    both.metallic = .Some(1.0f32)
+    let scene = [scene_decal([0.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 2.0f32], p) for p in [both, flat_paint(0xff_ffffu32)]]
+    let g = GroundDecals.new(false)
+    assert update_plain(mut g, 0.0f32, 0.0f32, scene, [], 0.0f32)
+    let r = g.rows[0u64]
+    assert r.texture == 5.0f32 && r.glow == 10.0f32 && r.emission == 3.0f32 && r.normal == 0.5f32 && r.metallic == 1.0f32
+    let plain = g.rows[1u64]
+    assert plain.texture == 0.0f32 && plain.glow == 0.0f32 && plain.emission == 0.0f32 && plain.normal == 0.0f32 && plain.metallic == -1.0f32
+    assert g.active == 2u64 && g.textured == 1u64
+    assert g.update(true, false, [0.0f32, 0.0f32], scene, [], [], 0.0f32) && g.rows[0u64].texture == 0.0f32 && g.textured == 0u64
+}
+
+test "the shaders read rows and links where they are written" {
+    for shader in [WGSL_MAIN, WGSL_CUSTOM_GBUF] {
+        for text in ["const DECAL_ROW_WORDS=${ROW}u;", "const DECAL_ROWS=${DECAL_ROWS}u;", "const DECAL_SIDE=${ACROSS}u;", "const DECAL_COUNT_BITS=${LENGTH_BITS}u;"] {
+            assert place(shader, text) is .Some(_)
+        }
+    }
+    assert place(WGSL_MAIN, "DECAL_ROWS*DECAL_ROW_WORDS+2u*slot") is .Some(_)
+}
+
+test "links of materials follow the rows and are new when they change" {
+    let g = GroundDecals.new(false)
+    let links = Vec.filled(art.MAX_LAYERS, [0u32, 0u32])
+    links[3u64] = [8u32 | (40u32 << 16u32), 12u32 | (7u32 << 16u32)]
+    assert g.link(links) && g.links.len() == LINK_WORDS && g.links[6u64].of == links[3u64][0u64] && g.links[7u64].of == links[3u64][1u64]
+    assert DECAL_LINKS_AT + LINK_WORDS + LAMP_OVERFLOW_WORDS == FLOOR_WORDS_OFFSET.to_u64()
+    assert !g.link(links)
+    links[3u64] = [0u32, 0u32]
+    assert g.link(links) && !g.link([])
+}
+
+priv fn standing(x: f32, y: f32, z: f32) -> pe_math.Mat4 { pe_math.Mat4.from_translation(pe_math.vec3(x, y, z)) }
+
+test "a mark fades, follows its actor and asks for its surfaces" {
+    let m = mark_at(0u32, 1.0f32, 0.0f32, 2.0f32)
+    m.paint.disc = true
+    m.paint.emission = 2.0f32
+    m.paint.texture = .Some(4u32)
+    m.paint.emissive = .Some(9u32)
+    m.bearer = .Some(0u32)
+    m.born = 10u32
+    m.life = .Some(10u32)
+    m.fade = .Some(4u32)
+    let at = |x: f32, seen: f32| -> DecalBearer { DecalBearer { posed: .Some((standing(x, 0.0f32, -5.0f32), seen)) } }
+    let g = GroundDecals.new(false)
+    let focus = [0.0f32, 0.0f32]
+    // Four of its ticks are left, as many as it fades over.
+    assert g.update(true, true, focus, [], [m], [at(3.0f32, 1.0f32)], 16.0f32)
+    assert g.active == 1u64 && g.placed == 1u64 && g.textured == 1u64
+    assert inside_box(g, 0u64, pe_math.vec3(4.5f32, 0.0f32, -5.0f32)) && !inside_box(g, 0u64, pe_math.vec3(1.0f32, 0.0f32, 0.0f32))
+    let scores = Vec.filled(art.MAX_LAYERS, 0.0f32)
+    g.demand(drawn_clip(pe_math.vec3(4.0f32, 0.0f32, 5.0f32), 0.0f32, 0.0f32, 1.0f32, 0.1f32, 100.0f32), mut scores)
+    assert scores[4u64] > 0.0f32 && scores[9u64] == scores[4u64] && scores[5u64] == 0.0f32
+    assert g.update(true, true, focus, [], [m], [at(3.0f32, 1.0f32)], 18.0f32) && g.rows[0u64].tint[3u64] == 0.5f32
+    assert g.update(true, true, focus, [], [m], [at(3.0f32, 1.0f32)], 19.0f32) && g.rows[0u64].tint[3u64] == 0.25f32
+    assert g.update(true, true, focus, [], [m], [at(-10.0f32, 1.0f32)], 16.0f32)
+    assert inside_box(g, 0u64, pe_math.vec3(-9.0f32, 0.0f32, -5.0f32)) && !inside_box(g, 0u64, pe_math.vec3(4.0f32, 0.0f32, -5.0f32))
+    assert g.update(true, true, focus, [], [m], [at(-10.0f32, 0.0f32)], 16.0f32) && g.active == 0u64
+}
+
+test "a list names decals past the first 256" {
+    let scene = [scene_decal([120.0f32, 0.0f32, 120.0f32], [1.0f32, 1.0f32, 1.0f32], flat_paint(0x80_8080u32)) for _ in 0u32..256u32]
+    let marks = [mark_at(i, if i == 44u32 { 4.0f32 } else { -120.0f32 }, if i == 44u32 { 4.0f32 } else { -120.0f32 }, 2.0f32) for i in 0u32..60u32]
+    let g = GroundDecals.new(false)
+    assert update_plain(mut g, 0.0f32, 0.0f32, scene, marks, 1.0f32) && g.rows.len() == 316u64
+    let list = listed_at(g, 4.0f32, 4.0f32)
+    assert list.len() == 1u64 && list[0u64] == 300u64 && inside_box(g, 300u64, pe_math.vec3(4.0f32, 0.0f32, 4.0f32))
+}
+
+test "a mark sticks to a bone or lies in the space of the mesh, and names its actor" {
+    // The first follows a bone. The second stays with the mesh at rest, and is found where the
+    // actor stands.
+    let scorch = mark_at(0u32, 0.0f32, 0.0f32, 0.6f32)
+    scorch.translation = pe_math.vec3(0.0f32, 0.1f32, 0.0f32)
+    scorch.paint.disc = true
+    scorch.bearer = .Some(0u32)
+    scorch.bone = true
+    scorch.target_only = true
+    let cut = mark_at(1u32, 0.0f32, 0.0f32, 0.4f32)
+    cut.translation = pe_math.vec3(0.0f32, 1.2f32, 0.0f32)
+    cut.bearer = .Some(1u32)
+    cut.local_space = true
+    let actor = DrawnBearer { tag: 2042u32, mesh_world: standing(8.0f32, 0.0f32, -4.0f32) }
+    let boned = actor
+    boned.bone_world = .Some(standing(8.0f32, 1.5f32, -4.0f32))
+    boned.bone_delta = boned.bone_world
+    let g = GroundDecals.new(false)
+    let bearers = [DecalBearer { drawn: .Some(boned) }, DecalBearer { drawn: .Some(actor) }]
+    assert g.update(true, true, [8.0f32, -4.0f32], [], [scorch, cut], bearers, 1.0f32) && g.active == 2u64
+    assert inside_box(g, 0u64, pe_math.vec3(8.0f32, 1.6f32, -4.0f32)) && !inside_box(g, 0u64, pe_math.vec3(0.0f32, 0.1f32, 0.0f32))
+    assert g.rows[0u64].shape == (SHAPE_PACKED | SHAPE_DISC | (2042u32 << 2u32)) && g.rows[1u64].shape == (SHAPE_PACKED | SHAPE_LOCAL | (2042u32 << 2u32))
+    assert inside_box(g, 1u64, pe_math.vec3(0.0f32, 1.2f32, 0.0f32)) && !inside_box(g, 1u64, pe_math.vec3(8.0f32, 1.2f32, -4.0f32))
+    assert lists(g, 8.0f32, -4.0f32, 1u64) && g.sticks()
+    // An actor that is posed and not drawn gives its own tag. Without a tag nothing is painted.
+    let posed = DecalBearer { tag: 2003u32, posed: .Some((standing(8.0f32, 0.0f32, -4.0f32), 1.0f32)) }
+    let nameless = posed
+    nameless.tag = 0u32
+    assert g.update(true, true, [8.0f32, -4.0f32], [], [cut], [nameless, posed], 1.0f32) && g.active == 1u64
+    assert g.rows[0u64].shape == (SHAPE_PACKED | SHAPE_LOCAL | (2003u32 << 2u32))
+    assert g.update(true, true, [8.0f32, -4.0f32], [], [cut], [posed, nameless], 1.0f32) && g.active == 0u64
+}

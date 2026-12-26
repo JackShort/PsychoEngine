@@ -1,0 +1,620 @@
+/// Projected decals: boxes that paint every lit surface inside them along their own -Y, such as
+/// burns and tracks on the ground. One that names a surface paints its colour, opacity, normal,
+/// roughness and metalness too, and glows with an emissive one.
+///
+/// The shaders find them in a grid of columns around the focus of the camera. Every column lists
+/// the decals whose footprint reaches it, and all lists share one pool, so a crowded spot takes
+/// what it needs. Grid, rows and the links of the materials follow the light clusters in the same
+/// buffer, so no pipeline needs another binding.
+///
+/// The names of actors, bones and surfaces are the caller's business: a decal comes with the slot
+/// of its surface and with where its actor stands. Match `decals()` in `main.wgsl`.
+///
+/// Port of `crates/render/src/decals.rs`.
+namespace pe_render
+
+/// Rows for the decals of the scene and of the running game together.
+pub const DECAL_ROWS: u64 = 4096u64
+/// Words of a row
+priv const ROW: u64 = 24u64
+/// Columns along each side of a level.
+priv const ACROSS: u64 = 64u64
+priv const COLUMNS: u64 = ACROSS * ACROSS
+/// Columns of 4 m to 128 m from the focus, and of 16 m to 512 m.
+priv const COLUMN_SIZES: [f32; 2] = [4.0f32, 16.0f32]
+priv const ALL_COLUMNS: u64 = 2u64 * COLUMNS
+/// The head of a column holds where its list starts and, in this many low bits, its length.
+priv const LENGTH_BITS: u32 = 12u32
+/// Decals that one column can list. The compact profile stops early, which bounds the loop in its
+/// forward pass.
+priv const LIST_LIMIT: u32 = 4095u32
+priv const COMPACT_LIST_LIMIT: u32 = 32u32
+/// Entries that all lists share.
+priv const LIST_POOL: u64 = 65536u64
+priv const COLUMN_WORDS: u64 = ALL_COLUMNS + LIST_POOL
+/// First word of the columns, of the rows and of the links in the buffer of the light clusters.
+pub const DECALS_AT: u64      = CLUSTER_WORDS
+pub const DECAL_ROWS_AT: u64  = DECALS_AT + COLUMN_WORDS
+pub const DECAL_LINKS_AT: u64 = DECAL_ROWS_AT + DECAL_ROWS * ROW
+/// Two words for each slot of a material.
+priv const LINK_WORDS: u64 = art.MAX_LAYERS * 2u64
+
+/// How a decal paints.
+@derive(Copy)
+pub struct DecalPaint {
+    /// Linear
+    pub color: pe_math.Vec3
+    pub opacity: f32 = 1.0f32
+    /// A disc in place of a box
+    pub disc: bool = false
+    /// Share of the half width over which it fades out
+    pub edge: f32 = 0.1f32
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    /// Strength of the normals of its surface
+    pub normal: f32 = 1.0f32
+    pub emission: f32 = 0.0f32
+    /// Slot of its surface
+    pub texture: Option<u32> = .None
+    /// Slot of the surface it glows with
+    pub emissive: Option<u32> = .None
+}
+
+/// A decal of the scene.
+@derive(Copy)
+pub struct SceneDecal {
+    pub paint: DecalPaint
+    pub size: pe_math.Vec3
+    /// Its entity in the world
+    pub model: pe_math.Mat4
+    /// Opacity of its entity from 0 to 1, 0 for a hidden one
+    pub seen: f32 = 1.0f32
+}
+
+/// A decal that the running game placed.
+@derive(Copy)
+pub struct GameDecal {
+    pub paint: DecalPaint
+    pub translation: pe_math.Vec3
+    pub rotation: pe_math.Quat = pe_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    pub size: pe_math.Vec3
+    pub born: u32 = 0u32
+    /// Ticks it lasts
+    pub life: Option<u32> = .None
+    /// Ticks at the end of its life over which it fades
+    pub fade: Option<u32> = .None
+    /// A higher one paints over a lower one
+    pub serial: u32 = 0u32
+    /// Its place among the bearers, for one that sticks to an actor
+    pub bearer: Option<u32> = .None
+    /// Whether it sticks to a bone of the actor
+    pub bone: bool = false
+    /// Whether it paints its actor only
+    pub target_only: bool = false
+    /// Whether it lies in the space of the mesh before the bones move it
+    pub local_space: bool = false
+}
+
+/// The actor, and the bone of it, that decals stick to.
+@derive(Copy)
+pub struct DecalBearer {
+    /// Tag that the pieces of the actor carry into the shaders, 0 for none
+    pub tag: u32 = 0u32
+    /// Where the game has it, and its opacity from 0 to 1, 0 for a hidden one
+    pub posed: Option<(pe_math.Mat4, f32)> = .None
+    /// How it is drawn
+    pub drawn: Option<DrawnBearer> = .None
+}
+
+@derive(Copy)
+pub struct DrawnBearer {
+    pub tag: u32
+    pub mesh_world: pe_math.Mat4
+    pub bone_world: Option<pe_math.Mat4> = .None
+    /// From the mesh at rest to the bone in the world
+    pub bone_delta: Option<pe_math.Mat4> = .None
+    pub visible: bool = true
+}
+
+/// Centre and half extents across the ground of a box, for one that shows.
+@derive(Copy)
+priv struct Footprint { at: pe_math.Vec4, shown: bool }
+
+priv fn footprint(m: pe_math.Mat4) -> pe_math.Vec4 {
+    pe_math.vec4(
+        m.w_axis.x, m.w_axis.z,
+        std.f32.abs(m.x_axis.x) + std.f32.abs(m.y_axis.x) + std.f32.abs(m.z_axis.x),
+        std.f32.abs(m.x_axis.z) + std.f32.abs(m.y_axis.z) + std.f32.abs(m.z_axis.z),
+    )
+}
+
+/// Origin x and z, width of a column and half extent of each level.
+priv fn column_grids(focus: [f32; 2]) -> [pe_math.Vec4; 2] {
+    let g = [pe_math.Vec4.zero(); 2]
+    for i in 0u64..2u64 {
+        let cell = COLUMN_SIZES[i]
+        g[i] = pe_math.vec4(std.f32.round(focus[0u64] / cell) * cell, std.f32.round(focus[1u64] / cell) * cell, cell, cell * ACROSS.to_f32() / 2.0f32)
+    }
+    g
+}
+
+/// The column at `p`, or the nearest at the edge.
+@inline
+priv fn column_at(p: f32, origin: f32, cell: f32, half: f32) -> u64 {
+    pe_math.f32_clamp(std.f32.floor((p - origin + half) / cell), 0.0f32, ACROSS.to_f32() - 1.0f32).to_u64()
+}
+
+/// Whether the finer level, `reach` around `fine`, holds the whole column.
+@inline
+priv fn column_hidden(i: u64, origin: f32, cell: f32, half: f32, fine: f32, reach: f32) -> bool {
+    let start = origin - half + i.to_f32() * cell
+    i > 0u64 && i < ACROSS - 1u64 && start >= fine - reach && start + cell <= fine + reach
+}
+
+/// Calls `each` with every column that lists a footprint. The widest level takes what lies outside
+/// it into its edge columns. A column that the finer level covers is never read, so it stays empty.
+priv fn each_column(grids: [pe_math.Vec4; 2], at: pe_math.Vec4, each: |u64| -> ()) {
+    for level in 0u64..2u64 {
+        let g = grids[level]
+        if level == 0u64 && (std.f32.abs(at.x - g.x) - at.z >= g.w || std.f32.abs(at.y - g.y) - at.w >= g.w) { continue }
+        let (a, b) = (column_at(at.x - at.z, g.x, g.z, g.w), column_at(at.x + at.z, g.x, g.z, g.w))
+        let (c, d) = (column_at(at.y - at.w, g.y, g.z, g.w), column_at(at.y + at.w, g.y, g.z, g.w))
+        let fine = grids[0u64]
+        for row in c..d + 1u64 {
+            let within = level > 0u64 && column_hidden(row, g.y, g.z, g.w, fine.y, fine.w)
+            for column in a..b + 1u64 {
+                if within && column_hidden(column, g.x, g.z, g.w, fine.x, fine.w) { continue }
+                each(level * COLUMNS + row * ACROSS + column)
+            }
+        }
+    }
+}
+
+/// A word of the columns or the links.
+@repr(C, nopad)
+@pod
+pub struct CellWord { pub of: u32 }
+
+/// A decal as the shaders read it. A surface is its slot plus one, zero for none. Roughness and
+/// metalness are -1 when unset.
+@repr(C, nopad)
+@pod
+pub struct DecalRow {
+    /// Rows of the matrix from the world to the box
+    pub across: [f32; 4]
+    pub along: [f32; 4]
+    pub ahead: [f32; 4]
+    /// Colour and opacity
+    pub tint: [f32; 4]
+    pub shape: u32
+    pub edge: f32
+    pub roughness: f32
+    pub texture: f32
+    pub glow: f32
+    pub emission: f32
+    pub normal: f32
+    pub metallic: f32
+}
+
+/// The columns around the focus and the decals that each one lists.
+pub struct PaintColumns {
+    pub grids: [pe_math.Vec4; 2]
+    /// Heads of the columns, then the lists end to end
+    pub words: Vec<CellWord>
+    pub largest: u64
+    /// Entries left out because a column or the pool was full
+    pub overflow: u64
+    kept: Vec<bool>
+    /// For each column: entries of the scene that fit, the oldest marks to skip, and where the
+    /// next entry goes. While they are counted, the first two hold all entries.
+    scene: Vec<u32>
+    skip: Vec<u32>
+    next: Vec<u32>
+}
+
+pub fn PaintColumns.new() -> PaintColumns {
+    PaintColumns {
+        grids: column_grids([0.0f32, 0.0f32]), words: Vec.filled(ALL_COLUMNS, CellWord { of: 0u32 }), largest: 0u64, overflow: 0u64
+        kept: Vec.new(), scene: Vec.filled(ALL_COLUMNS, 0u32), skip: Vec.filled(ALL_COLUMNS, 0u32), next: Vec.filled(ALL_COLUMNS, 0u32)
+    }
+}
+
+/// Whether the entries of a footprint still fit the pool. Keeps it if so.
+priv fn PaintColumns.keep(mut c: PaintColumns, prints: Vec<Footprint>, i: u64, mut used: u64) {
+    if !prints[i].shown { return }
+    let n = 0u64
+    each_column(c.grids, prints[i].at, { _: u64 => n += 1u64 })
+    if used + n > LIST_POOL {
+        c.overflow += n
+        return
+    }
+    used += n
+    c.kept[i] = true
+}
+
+/// Lists every footprint in order. The first `fixed` belong to the scene. When a column or the
+/// pool runs out, those stay and of the others the oldest go first, so that a new mark always
+/// shows.
+priv fn PaintColumns.build(mut c: PaintColumns, focus: [f32; 2], prints: Vec<Footprint>, fixed: u64, limit: u32) {
+    c.grids = column_grids(focus)
+    c.overflow = 0u64
+    c.kept.clear()
+    for _ in 0u64..prints.len() { c.kept.push(false) }
+    let used = 0u64
+    let scene = std.num.min(fixed, prints.len())
+    for i in 0u64..scene { c.keep(prints, i, mut used) }
+    for i in scene..prints.len() { c.keep(prints, prints.len() - 1u64 - (i - scene), mut used) }
+    for k in 0u64..ALL_COLUMNS {
+        c.scene[k] = 0u32
+        c.skip[k] = 0u32
+    }
+    for i in 0u64..prints.len() {
+        if !c.kept[i] { continue }
+        let grids = c.grids
+        if i < fixed {
+            each_column(grids, prints[i].at, { k: u64 => c.scene[k] += 1u32 })
+        } else {
+            each_column(grids, prints[i].at, { k: u64 => c.skip[k] += 1u32 })
+        }
+    }
+    c.words.clear()
+    let start = ALL_COLUMNS.to_u32()
+    c.largest = 0u64
+    for k in 0u64..ALL_COLUMNS {
+        let total = c.scene[k] + c.skip[k]
+        let n = std.num.min(total, limit)
+        c.words.push(CellWord { of: (start << LENGTH_BITS) | n })
+        c.next[k] = start
+        start += n
+        c.largest = std.num.max(c.largest, n.to_u64())
+        c.overflow += (total - n).to_u64()
+        c.scene[k] = std.num.min(c.scene[k], limit)
+        c.skip[k] = std.num.min(total - n, c.skip[k])
+    }
+    for _ in c.words.len()..start.to_u64() { c.words.push(CellWord { of: 0u32 }) }
+    for i in 0u64..prints.len() {
+        if !c.kept[i] { continue }
+        let ours = i < fixed
+        let grids = c.grids
+        each_column(grids, prints[i].at, { k: u64 =>
+            let free = if ours { c.scene[k] } else { c.skip[k] }
+            // One of the scene goes in while there is room, a mark once the oldest are skipped.
+            if free > 0u32 { if ours { c.scene[k] = free - 1u32 } else { c.skip[k] = free - 1u32 } }
+            if ours == (free > 0u32) {
+                c.words[c.next[k].to_u64()] = CellWord { of: i.to_u32() }
+                c.next[k] += 1u32
+            }
+        })
+    }
+}
+
+/// The inverse of a matrix, step by step as the matrices of the Rust renderer work it out.
+pub fn box_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let (x, y, z, w) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let c00 = z.z * w.w - w.z * z.w
+    let c02 = y.z * w.w - w.z * y.w
+    let c03 = y.z * z.w - z.z * y.w
+    let c04 = z.y * w.w - w.y * z.w
+    let c06 = y.y * w.w - w.y * y.w
+    let c07 = y.y * z.w - z.y * y.w
+    let c08 = z.y * w.z - w.y * z.z
+    let c10 = y.y * w.z - w.y * y.z
+    let c11 = y.y * z.z - z.y * y.z
+    let c12 = z.x * w.w - w.x * z.w
+    let c14 = y.x * w.w - w.x * y.w
+    let c15 = y.x * z.w - z.x * y.w
+    let c16 = z.x * w.z - w.x * z.z
+    let c18 = y.x * w.z - w.x * y.z
+    let c19 = y.x * z.z - z.x * y.z
+    let c20 = z.x * w.y - w.x * z.y
+    let c22 = y.x * w.y - w.x * y.y
+    let c23 = y.x * z.y - z.x * y.y
+    let f0 = pe_math.vec4(c00, c00, c02, c03)
+    let f1 = pe_math.vec4(c04, c04, c06, c07)
+    let f2 = pe_math.vec4(c08, c08, c10, c11)
+    let f3 = pe_math.vec4(c12, c12, c14, c15)
+    let f4 = pe_math.vec4(c16, c16, c18, c19)
+    let f5 = pe_math.vec4(c20, c20, c22, c23)
+    let v0 = pe_math.vec4(y.x, x.x, x.x, x.x)
+    let v1 = pe_math.vec4(y.y, x.y, x.y, x.y)
+    let v2 = pe_math.vec4(y.z, x.z, x.z, x.z)
+    let v3 = pe_math.vec4(y.w, x.w, x.w, x.w)
+    let a = pe_math.vec4(1.0f32, -1.0f32, 1.0f32, -1.0f32)
+    let b = pe_math.vec4(-1.0f32, 1.0f32, -1.0f32, 1.0f32)
+    let i0 = v1.mul(f0).sub(v2.mul(f1)).add(v3.mul(f2)).mul(a)
+    let i1 = v0.mul(f0).sub(v2.mul(f3)).add(v3.mul(f4)).mul(b)
+    let i2 = v0.mul(f1).sub(v1.mul(f3)).add(v3.mul(f5)).mul(a)
+    let i3 = v0.mul(f2).sub(v1.mul(f4)).add(v2.mul(f5)).mul(b)
+    let d = x.mul(pe_math.vec4(i0.x, i1.x, i2.x, i3.x))
+    let share = 1.0f32 / (d.x + d.y + d.z + d.w)
+    pe_math.Mat4.from_cols(i0.scale(share), i1.scale(share), i2.scale(share), i3.scale(share))
+}
+
+priv fn steady(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+/// Whether the word of the shape holds a tag. Without it the word is the number 0 for a box and 1
+/// for a disc.
+priv const SHAPE_PACKED: u32 = 0x8000_0000u32
+priv const SHAPE_DISC: u32   = 1u32
+priv const SHAPE_LOCAL: u32  = 2u32
+
+priv fn shape_word(disc: bool, local_space: bool, tag: u32) -> u32 {
+    if tag == 0u32 && !local_space { return std.f32.to_bits(if disc { 1.0f32 } else { 0.0f32 }) }
+    SHAPE_PACKED | ((tag & 0x00ff_ffffu32) << 2u32) | (if local_space { SHAPE_LOCAL } else { 0u32 }) | (if disc { SHAPE_DISC } else { 0u32 })
+}
+
+/// What one decal comes to: the box it projects in, the box that finds it, and its opacity.
+priv struct Projected { box: pe_math.Mat4, found: pe_math.Mat4, opacity: f32, tag: u32 }
+
+priv fn hidden_box(local: pe_math.Mat4, tag: u32) -> Projected { Projected { box: local, found: local, opacity: 0.0f32, tag } }
+
+/// Where a decal that sticks to an actor stands.
+priv fn stuck(d: GameDecal, local: pe_math.Mat4, b: DecalBearer) -> Projected {
+    let opacity = 0.0f32
+    if b.posed is .Some(p) { opacity = p.1 } else if b.drawn is .Some(_) { opacity = 1.0f32 }
+    if b.drawn is .Some(a) { if !a.visible { opacity = 0.0f32 } }
+    let wants = d.target_only || d.local_space
+    let tag = if !wants { 0u32 } else if b.drawn is .Some(a) { a.tag } else { b.tag }
+    let to: Option<pe_math.Mat4> = .None
+    if d.bone {
+        if b.drawn is .Some(a) { to = if d.local_space { a.bone_delta } else { a.bone_world } }
+    } else if d.local_space {
+        if b.drawn is .Some(a) { to = .Some(a.mesh_world) } else if b.posed is .Some(p) { to = .Some(p.0) }
+    } else if b.posed is .Some(p) {
+        to = .Some(p.0)
+    } else if b.drawn is .Some(a) {
+        to = .Some(a.mesh_world)
+    }
+    let .Some(m) = to else { return hidden_box(local, tag) }
+    if wants && tag == 0u32 { return hidden_box(local, tag) }
+    let moved = m.mul_mat4(local)
+    // In the space of the mesh the box stays with the mesh at rest, and only the search follows.
+    Projected { box: if d.local_space { local } else { moved }, found: moved, opacity, tag }
+}
+
+/// Share of its opacity that a mark has left.
+priv fn mark_left(d: GameDecal, tick: f32) -> f32 {
+    let .Some(life) = d.life else { return 1.0f32 }
+    let end = std.num.min(d.born.to_u64() + life.to_u64(), 0xffff_ffffu64).to_u32().to_f32()
+    if d.fade is .Some(ticks) {
+        if ticks > 0u32 { return pe_math.f32_clamp((end - tick) / ticks.to_f32(), 0.0f32, 1.0f32) }
+    }
+    if tick < end { 1.0f32 } else { 0.0f32 }
+}
+
+/// The decals of a frame as the shaders read them.
+pub struct GroundDecals {
+    pub columns: PaintColumns
+    pub rows: Vec<DecalRow>
+    /// Middle and radius of every box, radius 0 for one that does not show
+    pub spheres: Vec<pe_math.Vec4>
+    prints: Vec<Footprint>
+    /// Those of the frame at work, which change place with the ones above when they differ
+    new_rows: Vec<DecalRow>
+    new_spheres: Vec<pe_math.Vec4>
+    new_prints: Vec<Footprint>
+    order: Vec<u64>
+    limit: u32
+    enabled: bool
+    built: bool
+    fixed: u64
+    /// Decals that show
+    pub active: u64
+    /// Decals left out for want of rows
+    pub culled: u64
+    /// Of those that show, the ones that paint with a surface
+    pub textured: u64
+    /// Rows of the running game
+    pub placed: u64
+    links: Vec<CellWord>
+}
+
+pub fn GroundDecals.new(compact: bool) -> GroundDecals {
+    GroundDecals {
+        columns: PaintColumns.new(), rows: Vec.new(), spheres: Vec.new(), prints: Vec.new(), new_rows: Vec.new(), new_spheres: Vec.new()
+        new_prints: Vec.new(), order: Vec.new(), limit: if compact { COMPACT_LIST_LIMIT } else { LIST_LIMIT }, enabled: false, built: false
+        fixed: 0u64, active: 0u64, culled: 0u64, textured: 0u64, placed: 0u64, links: Vec.new()
+    }
+}
+
+/// Packs one row. `maps` off paints the colour alone.
+priv fn GroundDecals.pack(mut g: GroundDecals, paint: DecalPaint, at: Projected, shown: bool, shape: u32, inverse: pe_math.Mat4, maps: bool) {
+    let rows = inverse.transpose()
+    let texture = 0.0f32
+    let glow = 0.0f32
+    if maps {
+        if paint.texture is .Some(s) { texture = (s + 1u32).to_f32() }
+        if paint.emissive is .Some(s) { glow = (s + 1u32).to_f32() }
+    }
+    g.new_rows.push(DecalRow {
+        across: rows.x_axis.to_array(), along: rows.y_axis.to_array(), ahead: rows.z_axis.to_array()
+        tint: paint.color.extend(if shown { at.opacity } else { 0.0f32 }).to_array(), shape, edge: paint.edge, roughness: paint.roughness ?? -1.0f32
+        texture, glow, emission: paint.emission, normal: if texture > 0.0f32 { paint.normal } else { 0.0f32 }, metallic: paint.metallic ?? -1.0f32
+    })
+    // Half the diagonal of the box bounds it at any turn.
+    let m = at.found
+    let radius = std.f32.sqrt(m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared())
+    g.new_spheres.push(m.w_axis.truncate().extend(if shown { radius } else { 0.0f32 }))
+    g.new_prints.push(Footprint { at: footprint(m), shown })
+    if shown {
+        g.active += 1u64
+        if texture > 0.0f32 { g.textured += 1u64 }
+    }
+}
+
+priv fn scene_box(d: SceneDecal) -> Projected {
+    let m = d.model.mul_mat4(pe_math.Mat4.from_scale(d.size.scale(0.5f32)))
+    Projected { box: m, found: m, opacity: d.seen * d.paint.opacity, tag: 0u32 }
+}
+
+/// Orders numbers as their total order has it, below 2^32.
+fn rank_of(v: f32) -> u64 {
+    let b = std.f32.to_bits(v)
+    (if b >> 31u32 == 1u32 { b ^ 0xffff_ffffu32 } else { b | 0x8000_0000u32 }).to_u64()
+}
+
+priv fn alike_rows(a: Vec<pe_math.Vec4>, b: Vec<pe_math.Vec4>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i].x != b[i].x || a[i].y != b[i].y || a[i].z != b[i].z || a[i].w != b[i].w { return false } }
+    true
+}
+
+priv fn alike_prints(a: Vec<Footprint>, b: Vec<Footprint>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].shown != b[i].shown { return false }
+        let (p, q) = (a[i].at, b[i].at)
+        if a[i].shown && (p.x != q.x || p.y != q.y || p.z != q.z || p.w != q.w) { return false }
+    }
+    true
+}
+
+/// Packs the decals of the scene and of the game where they are shown at `tick`. Returns whether
+/// `write` has something new to write. With `maps` off a decal paints its colour alone.
+pub fn GroundDecals.update(
+    mut g: GroundDecals, enabled: bool, maps: bool, focus: [f32; 2], scene: [SceneDecal], marks: [GameDecal], bearers: [DecalBearer], tick: f32,
+) -> bool {
+    g.new_rows.clear()
+    g.new_spheres.clear()
+    g.new_prints.clear()
+    g.active = 0u64
+    g.culled = 0u64
+    g.textured = 0u64
+    // Of too many, the nearest to the focus stay, in the order of the scene.
+    let crowded = scene.len() > DECAL_ROWS
+    g.order.clear()
+    if crowded {
+        for i in 0u64..scene.len() {
+            let b = scene_box(scene[i])
+            if !(enabled && b.opacity > 0.0f32 && steady(box_inverse(b.box))) { continue }
+            let (x, z) = (b.box.w_axis.x - focus[0u64], b.box.w_axis.z - focus[1u64])
+            g.order.push((rank_of(x * x + z * z) << 32u64) | i)
+        }
+        if g.order.len() > DECAL_ROWS {
+            g.culled = g.order.len() - DECAL_ROWS
+            g.order.sort_unstable()
+            g.order.truncate(DECAL_ROWS)
+        }
+        for i in 0u64..g.order.len() { g.order[i] = g.order[i] & 0xffff_ffffu64 }
+        g.order.sort_unstable()
+    }
+    let fixed = if crowded { g.order.len() } else { scene.len() }
+    for k in 0u64..fixed {
+        let d = scene[if crowded { g.order[k] } else { k }]
+        let b = scene_box(d)
+        let inverse = box_inverse(b.box)
+        g.pack(d.paint, b, enabled && b.opacity > 0.0f32 && steady(inverse), shape_word(d.paint.disc, false, 0u32), inverse, maps)
+    }
+    g.order.clear()
+    for i in 0u64..marks.len() { g.order.push((marks[i].serial.to_u64() << 32u64) | i) }
+    g.order.sort_unstable()
+    // Of too many marks the newest stay.
+    let room = DECAL_ROWS - fixed
+    let first = if g.order.len() > room { g.order.len() - room } else { 0u64 }
+    g.culled += first
+    g.placed = g.order.len() - first
+    for k in first..g.order.len() {
+        let d = marks[g.order[k] & 0xffff_ffffu64]
+        let turn = if d.rotation.is_finite() && d.rotation.length_squared() > 0.00000001f32 { d.rotation.normalize() } else { pe_math.Quat.identity() }
+        let local = pe_math.Mat4.from_scale_rotation_translation(d.size.scale(0.5f32), turn, d.translation)
+        let b = Projected { box: local, found: local, opacity: 1.0f32, tag: 0u32 }
+        if d.bearer is .Some(i) { b = if i.to_u64() < bearers.len() { stuck(d, local, bearers[i.to_u64()]) } else { hidden_box(local, 0u32) } }
+        b.opacity = pe_math.f32_clamp(d.paint.opacity, 0.0f32, 1.0f32) * mark_left(d, tick) * b.opacity
+        let inverse = box_inverse(b.box)
+        let shown = enabled && b.opacity > 0.0f32 && steady(inverse) && steady(b.found)
+        g.pack(d.paint, b, shown, shape_word(d.paint.disc, d.local_space, b.tag), inverse, maps)
+    }
+    let grids = column_grids(focus)
+    let settled = alike_grids(grids, g.columns.grids)
+    if g.built && enabled == g.enabled && settled && std.slice.eq<u8>(std.pod.vec_as_bytes(g.new_rows), std.pod.vec_as_bytes(g.rows)) && alike_rows(g.new_spheres, g.spheres) {
+        return false
+    }
+    if !settled || fixed != g.fixed || !alike_prints(g.new_prints, g.prints) { g.columns.build(focus, g.new_prints, fixed, g.limit) }
+    std.mem.swap(mut g.rows, mut g.new_rows)
+    std.mem.swap(mut g.spheres, mut g.new_spheres)
+    std.mem.swap(mut g.prints, mut g.new_prints)
+    g.built = true
+    g.fixed = fixed
+    g.enabled = enabled
+    true
+}
+
+priv fn alike_grids(a: [pe_math.Vec4; 2], b: [pe_math.Vec4; 2]) -> bool {
+    a[0u64].x == b[0u64].x && a[0u64].y == b[0u64].y && a[1u64].x == b[1u64].x && a[1u64].y == b[1u64].y
+}
+
+/// Whether a decal that shows lies in the space of an actor.
+pub fn GroundDecals.sticks(g: GroundDecals) -> bool {
+    if !g.enabled { return false }
+    for r in g.rows { if r.shape & SHAPE_PACKED != 0u32 && r.shape & SHAPE_LOCAL != 0u32 && r.tint[3u64] > 0.0f32 { return true } }
+    false
+}
+
+/// Tells the shaders where the columns and the rows are.
+pub fn GroundDecals.enter(g: GroundDecals, mut f: FrameBlock) {
+    let rows = if g.enabled && g.active > 0u64 { g.spheres.len() } else { 0u64 }
+    f.words(OFF_FRAME_DECAL, [2u32, DECALS_AT.to_u32(), DECAL_ROWS_AT.to_u32(), rows.to_u32()])
+    for i in 0u64..3u64 { f.row(OFF_FRAME_DECAL_GRID + i * 16u64, g.columns.grids[std.num.min(i, 1u64)]) }
+}
+
+/// Writes the columns and rows in use behind the light clusters.
+pub fn GroundDecals.write(g: GroundDecals, mut k: Keeper, cells: pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError } {
+    k.dev.queue_write_buffer(cells, (DECALS_AT * 4u64).to_u32(), std.pod.vec_as_bytes(g.columns.words))?
+    if !g.rows.is_empty() { k.dev.queue_write_buffer(cells, (DECAL_ROWS_AT * 4u64).to_u32(), std.pod.vec_as_bytes(g.rows))? }
+}
+
+/// Takes the links from materials to their relief maps, and tells whether they are new. New
+/// decals have none, so those of a new buffer are always written once.
+pub fn GroundDecals.link(mut g: GroundDecals, links: [[u32; 2]]) -> bool {
+    let fresh = g.links.is_empty()
+    if fresh { for _ in 0u64..LINK_WORDS { g.links.push(CellWord { of: 0u32 }) } }
+    for i in 0u64..art.MAX_LAYERS {
+        let l = if i < links.len() { links[i] } else { [0u32, 0u32] }
+        if g.links[2u64 * i].of == l[0u64] && g.links[2u64 * i + 1u64].of == l[1u64] { continue }
+        g.links[2u64 * i] = CellWord { of: l[0u64] }
+        g.links[2u64 * i + 1u64] = CellWord { of: l[1u64] }
+        fresh = true
+    }
+    fresh
+}
+
+pub fn GroundDecals.write_links(g: GroundDecals, mut k: Keeper, cells: pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError } {
+    k.dev.queue_write_buffer(cells, (DECAL_LINKS_AT * 4u64).to_u32(), std.pod.vec_as_bytes(g.links))?
+}
+
+/// Share of the view that `radius` around `middle` covers, from depth `near` to `far`.
+priv fn covered_share(middle: f32, radius: f32, near: f32, far: f32) -> f32 {
+    let (lo, hi) = (middle - radius, middle + radius)
+    let a = lo / (if lo < 0.0f32 { near } else { far })
+    let b = hi / (if hi > 0.0f32 { near } else { far })
+    pe_math.f32_max(pe_math.f32_min(b, 1.0f32) - pe_math.f32_max(a, -1.0f32), 0.0f32) * 0.5f32
+}
+
+/// Adds how much of the view the decals fill to the scores of the surfaces they paint with, so
+/// that those come in sharp enough.
+pub fn GroundDecals.demand(g: GroundDecals, clip: pe_math.Mat4, mut scores: [f32]) {
+    if !g.enabled || g.active == 0u64 { return }
+    let rows = clip.transpose()
+    let (across, up, deep) = (rows.x_axis.truncate().abs(), rows.y_axis.truncate().abs(), rows.w_axis.truncate().abs())
+    for i in 0u64..g.spheres.len() {
+        let s = g.spheres[i]
+        if s.w <= 0.0f32 { continue }
+        let r = g.rows[i]
+        if r.tint[3u64] <= 0.0f32 { continue }
+        let texture = r.texture.to_u64()
+        let glow = if r.emission > 0.0f32 { r.glow.to_u64() } else { 0u64 }
+        if texture == 0u64 && glow == 0u64 { continue }
+        let h = pe_math.Vec3.splat(s.w)
+        let v = clip.mul_vec4(s.truncate().extend(1.0f32))
+        let depth = deep.dot(h)
+        let far = v.w + depth
+        if far <= 0.00001f32 { continue }
+        let near = pe_math.f32_max(v.w - depth, 0.00001f32)
+        let area = covered_share(v.x, across.dot(h), near, far) * covered_share(v.y, up.dot(h), near, far) * pe_math.f32_min(r.tint[3u64], 1.0f32)
+        if !std.f32.is_finite(area) || area <= 0.0f32 { continue }
+        if texture > 0u64 && texture <= scores.len() { scores[texture - 1u64] = pe_math.f32_min(scores[texture - 1u64] + area, 1.0f32) }
+        if glow > 0u64 && glow != texture && glow <= scores.len() { scores[glow - 1u64] = pe_math.f32_min(scores[glow - 1u64] + area, 1.0f32) }
+    }
+}
