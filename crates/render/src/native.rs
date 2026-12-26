@@ -1497,6 +1497,44 @@ mod headless_tests {
         assert!(renderer.program.lighting == module && !renderer.steady.rtt.has_targets());
     }
 
+    /// Skin alone never compiles the program of hair. A level with hair waits
+    /// for it, even when the thread for the others has long finished.
+    #[test]
+    fn a_game_compiles_the_program_of_hair_for_a_level_that_has_some() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        renderer.possible = later::possible(&game.project, true);
+        assert!(renderer.possible.has(Kind::Living) && !renderer.possible.has(Kind::Hair));
+        // A thread that made everything it was asked for.
+        let held = renderer.program.held();
+        let living = Kinds::one(Kind::Living);
+        renderer.possible = held.union(living);
+        renderer.later = later::Later::start(&renderer.device, &renderer.program, living, Kinds::default());
+        let start = std::time::Instant::now();
+        let look = |renderer: &mut Renderer| {
+            assert!(start.elapsed().as_secs() < 240, "the pipelines never came");
+            assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+        };
+        let level = |family: &str| {
+            let mut next: Manifest = world::parse_json(&manifest).unwrap();
+            next.visuals.models[0].pieces[0].material.shading = Some(serde_json::from_value(json!({"family": family})).unwrap());
+            next
+        };
+        let waits = renderer.expect(&level("skin"), &game.project, false);
+        while renderer.compiling(waits) {
+            look(&mut renderer);
+        }
+        assert!(renderer.program.held().has(Kind::Living) && !renderer.possible.has(Kind::Hair));
+        let waits = renderer.expect(&level("hair"), &game.project, false);
+        assert!(renderer.compiling(waits), "the level would begin without a picture");
+        while renderer.compiling(waits) {
+            look(&mut renderer);
+        }
+        assert!(renderer.program.held().has(Kind::Hair));
+    }
+
     /// A frame that needs a pipeline waits for the one in progress and its own,
     /// not for all that the thread was to compile first.
     #[test]
