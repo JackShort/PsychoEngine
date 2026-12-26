@@ -286,10 +286,9 @@ impl Take {
             "take does not cover the cut or exceeds the world limit"
         );
         if let Some(r) = &pinned {
-            ensure!(
-                r.simulation == run.simulation && r.version == world::ENGINE_API,
-                "incompatible take and build"
-            );
+            // Each version of the engine gives a run another identity. The end of the take says
+            // whether the recording plays the same here.
+            ensure!(r.version == world::ENGINE_API && r.epochs.is_empty(), "incompatible take and build");
         } else {
             ensure!(
                 route.int("ticks", ticks)? >= ticks,
@@ -443,10 +442,14 @@ impl Take {
         ledger.append(part);
         run.state.invariant().map_err(anyhow::Error::msg)?;
         let recording = run.recording();
-        ensure!(
-            order.pinned.is_none_or(|expected| *expected == recording),
-            "recording integrity or state mismatch"
-        );
+        if let Some(expected) = order.pinned.filter(|r| r.simulation != recording.simulation) {
+            ensure!(
+                expected.digest == recording.digest || (!expected.seen.is_empty() && expected.seen == recording.seen),
+                "incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film"
+            );
+        } else {
+            ensure!(order.pinned.is_none_or(|expected| *expected == recording), "recording integrity or state mismatch");
+        }
         let raw = ledger.events.iter()
             .map(|(tick, kind, detail)| world::Event::new(*tick, kind, detail))
             .collect::<Vec<_>>();

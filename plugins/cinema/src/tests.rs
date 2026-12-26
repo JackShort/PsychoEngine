@@ -407,6 +407,30 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     assert!(moved && wider);
 }
 #[test]
+fn a_recording_of_another_version_of_the_engine_films_if_it_ends_the_same() {
+    let p = project::template("blank").unwrap();
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    run.advance(120).unwrap();
+    let seq: timeline::Sequence = serde_json::from_value(json!({
+        "version": 1, "title": "Old", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+        "shots": [{"id": "a", "range": [0, 24], "tracks": {"eye": [0, 3, 8], "target": [0, 1, 0]}}]
+    }))
+    .unwrap();
+    let now = run.recording();
+    let film = |r: &world::Recording| clock::Take::record(&p, &code, &seq, &p, &json!({"recording": r}), None, None);
+    // Its scripts had another form, so its identity and its seal differ.
+    let old = world::Recording { simulation: "0".repeat(64), integrity: "1".repeat(64), ..now.clone() };
+    // The film goes on with a recording of this version.
+    assert_eq!(film(&old).unwrap().recording, now);
+    let other = world::Recording { digest: "2".repeat(64), seen: String::new(), ..old };
+    let told = film(&other).err().unwrap().to_string();
+    assert!(told.contains("another version of the engine") && told.contains("Record it again"), "{told}");
+    // One of this version still has to agree in everything.
+    let changed = world::Recording { integrity: "1".repeat(64), ..now };
+    assert!(film(&changed).err().unwrap().to_string().contains("recording integrity"));
+}
+#[test]
 fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {
     let sample_eye_y = |p: &world::Project, x: f64, y: f64, look: f64| -> f64 {
         let code = world::cook_rules(&engine::kit::program(p).unwrap()).unwrap();
