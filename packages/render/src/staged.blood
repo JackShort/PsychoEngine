@@ -125,11 +125,11 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     if v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
-                .Some(m) => c.model(p, m, library.reliefs.view_of(), v, here, tag, path)
+                .Some(m) => c.model(m, library.reliefs.view_of(), library.surface_of(p, v), v, here, tag, path)
                 .None => c.lacks("${path}.asset", "this model could not be read")
             }
         } else {
-            c.shape(p, v, here, tag, path)
+            c.shape(library.surface_of(p, v), v, here, tag, path)
         }
     }
     for i in 0u64..v.parts.len() {
@@ -138,7 +138,7 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     }
 }
 
-fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.shape(mut c: Casting, surface: Option<WornSurface>, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     // Everything that the builder of shapes reads. The size counts too, since a bevel has one width.
     let name = "${v.kind} ${v.size[0u64]} ${v.size[1u64]} ${v.size[2u64]} ${v.segments} ${v.tube} ${v.bevel}"
     if v.kind == "mesh" { name = "mesh ${pe_codec.digest(v.mesh.bytes())}" }
@@ -170,7 +170,7 @@ fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir
             n
         }
     }
-    let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], [], p.surface_of(v))
+    let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], [], surface)
     c.models.placed.push(Placed {
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
@@ -190,7 +190,7 @@ priv struct Worn {
 
 /// `own` is the finish of the piece itself and `slots` says where the textures are that it means.
 /// `reliefs` are the slots of textures with a relief.
-priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reliefs: [u32], surface: Option<world.SurfaceSlot>) -> Worn {
+priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reliefs: [u32], surface: Option<WornSurface>) -> Worn {
     let imported = v.kind == "model"
     let worn = |n: Option<u32>| -> u32 { match n { .Some(i) => if i.to_u64() < slots.len() { slots[i.to_u64()] } else { NO_TEXTURE }, .None => NO_TEXTURE } }
     let tint = art.linear(art.to_rgb(v.color))
@@ -204,6 +204,7 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reli
         wetness: v.wetness ?? own.wetness
         texture: worn(own.texture)
         mean: pe_math.Vec3.from_array(own.average)
+        glow_mean: pe_math.Vec3.from_array(own.emissive_average ?? [1.0f32; 3])
         glow_map: worn(own.emissive_map)
         cutoff: own.cutoff
         repeat: if imported { v.repeat * own.repeat } else { v.repeat }
@@ -211,10 +212,11 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reli
     }
     if surface is .Some(s) {
         // Its texture says how rough it is and what is metal.
-        look.texture = s.slot
+        look.texture = s.own.slot
+        look.mean = s.mean
         look.roughness = 1.0f32
         look.metallic = 1.0f32
-        look.cutoff = if s.flags & art.MAT_FLAG_ALPHA == 0u32 { 0.0f32 } else if s.flags & art.MAT_FLAG_CUTOUT != 0u32 { art.mat_cutoff(s.flags) } else { 0.4f32 }
+        look.cutoff = if s.own.flags & art.MAT_FLAG_ALPHA == 0u32 { 0.0f32 } else if s.own.flags & art.MAT_FLAG_CUTOUT != 0u32 { art.mat_cutoff(s.own.flags) } else { 0.4f32 }
     }
     // The opacity of a finish with holes counts against its threshold and does not fade the rest.
     if imported {
@@ -239,7 +241,7 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reli
 }
 
 /// A model from a file, at the level for its size in the picture.
-fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, reliefs: [u32], v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.model(mut c: Casting, m: LibraryModel, reliefs: [u32], surface: Option<WornSurface>, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     let model = m.file.model
     let place = at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
@@ -258,7 +260,6 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, reliefs: [u3
     let pieces = c.pieces_of(m, v.asset ?? "")
     let (joints, skinned) = (c.models.joints.len(), false)
     let strands = false
-    let surface = p.surface_of(v)
     for i in 0u64..model.pieces.len() {
         let piece = model.pieces[i]
         if piece.tress is .Some(t) { if t == .Strands { strands = strands || wide >= model.strand_pixels; continue } }
