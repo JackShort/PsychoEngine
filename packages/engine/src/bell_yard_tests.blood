@@ -1,0 +1,138 @@
+/// The second game (`tests/fixtures/bell-yard`): a throw, a bell and a ball that comes back. Its
+/// script cannot run yet, so the test does in its place what the script does in every tick, with the
+/// same functions that a script gets. Everything after that is the engine's: the ball flies, hits
+/// the bell in tick 90, and the text and the digest of the state are those of `main`.
+///
+/// `tests/fixtures/bell-yard.states` holds the state after 1, 41, 91 and 130 ticks as `main` writes
+/// it for the route `ring`, without the block `sdk`: `game.json` was changed for that in one place,
+/// `play.sdk` was taken out.
+namespace engine
+
+priv const BELL_YARD: str = "tests/fixtures/bell-yard"
+
+priv const BELL_DIGESTS: [(u32, str); 15] = [
+    (0u32, "d2f0149b4ff33091649cca0273282905431a5adb09c58b7c8623d54a9f390521"),
+    (1u32, "997a2b4c68ae6bb65d963fb7454685751427530cd5521efda0dec527b6432bb4"),
+    (2u32, "1c2e68a0970aa8e795856c0aafa73478f400de762e2eb638097264875874a798"),
+    (3u32, "1826c08692905176de588d3adc56434d7378d2e6a82a38be0eecf745cffea5f2"),
+    (41u32, "1bb89710ad50c559d3dd80f4312fd84bf6d5126fb42de7b0292e642b85299ea9"),
+    (42u32, "8e3c7eebe143b92ff4e19cb148b9234375ba57a16dcdc72257c5a1673cb6da30"),
+    (43u32, "18709267b57fcb2ea9e1e157ad19f25cfdceb8e19709d661682b989ba72c6e09"),
+    (60u32, "bbde06a1a172fbe62e77b466bc126223dda632fd6aeddc5b321468d9da784cb5"),
+    (90u32, "b043e93ee6c1a643552268b3578ac6eb8545b73bca29ae2006942eb36d086b37"),
+    (91u32, "6442efdc83c71a837d79c0e012f6bfb8895bcedc3545e57e9bccc05c01865f9d"),
+    (92u32, "530c2f3be70a4d30334967c918b8a9a6d93c7a8bdcad178a30a4dec63c25e58e"),
+    (124u32, "fb8db4fa34cdc219728facc56126d7fc630dfc80f2373f3d7f53b8a0ae26b7be"),
+    (125u32, "cddbd265cee35c51bdbfc9083cf976561452797c854de9529d8778555ca63299"),
+    (126u32, "b59cada1c0927922e043ef44a51c51d55853226d1ae852894be6bd1c3a9c1f59"),
+    (130u32, "8b34dd0a33324efc4372628a674029972d72bdf5106c447ed4887e80b8bea5ca"),
+]
+
+/// The state of the game's script.
+priv struct BellScript {
+    attempts: u32
+    rung: u32
+    air: u32
+    charge: u32
+    hit: bool
+}
+
+/// One call of `step` in `scripts/game`.
+priv fn BellScript.step(mut s: BellScript, mut run: world.Run<world.StillModule>) {
+    let tick = run.state.tick + 1u32
+    let ball: Option<world.ActorChange> = .None
+    if s.air == 0u32 {
+        // The route holds the button for the first forty ticks
+        if tick <= 40u32 {
+            s.charge += 1u32
+        } else if s.charge > 0u32 {
+            let power = 4.0 + s.charge.to_f64() * 0.12
+            let thrown = world.ActorChange.none()
+            thrown.translation = .Some([0.0f32, 1.4f32, 5.0f32])
+            thrown.velocity = .Some([0.0f32, (power * 0.62).to_f32(), (-power).to_f32()])
+            thrown.angular_velocity = .Some([-6.0f32, 0.0f32, 1.5f32])
+            ball = .Some(move thrown)
+            s.attempts += 1u32
+            s.air = 1u32
+            s.charge = 0u32
+            s.hit = false
+            run.state.play.effects.sounds.push(world.SoundCall.new("throw"))
+        }
+    } else {
+        s.air += 1u32
+        for i in 0u64..run.state.play.physics.events.len() {
+            let c = run.state.play.physics.events[i]
+            if !(c.phase is .Begin) || (c.a != "ball" && c.b != "ball") { continue }
+            let bell = c.a == "bell" || c.b == "bell"
+            if bell && !s.hit {
+                s.hit = true
+                s.rung += 1u32
+                run.state.play.effects.sounds.push(world.SoundCall.new("bell"))
+                run.state.play.effects.signals.push(world.ScriptSignal {
+                    kind: "rung", detail_json: "{\"after\":${s.air}}"
+                })
+            } else {
+                run.state.play.effects.sounds.push(world.SoundCall.new("bounce"))
+            }
+        }
+        if s.air > 90u32 {
+            let back = world.ActorChange.none()
+            back.translation = .Some([0.0f32, 0.38f32, 5.0f32])
+            back.velocity = .Some([0.0f32, 0.0f32, 0.0f32])
+            back.angular_velocity = .Some([0.0f32, 0.0f32, 0.0f32])
+            ball = .Some(move back)
+            s.air = 0u32
+        }
+    }
+    match move ball {
+        .Some(change) => {
+            let .Some(actor) = run.state.play.sdk.find_actor("ball") else { assert false; return }
+            assert run.state.play.wish_actor(actor, move change) is .Ok(_)
+        }
+        .None => {}
+    }
+    let hit = if s.hit { "true" } else { "false" }
+    run.module.state_json = "{\"attempts\":${s.attempts},\"rung\":${s.rung},\"air\":${s.air},\"charge\":${s.charge},\"hit\":${hit}}"
+    run.state.play.ui_json = "{\"rung\":${s.rung},\"attempts\":${s.attempts}}"
+}
+
+test "the ball of bell-yard flies, rings and bounces as on main" {
+    provide { std.sys.SystemFs } {
+        let .Some(r) = read_world_project(BELL_YARD) else { assert false; return }
+        let .Ok(run) = world.Run.start(r.project, "", world.StillModule.new(), r.project.game.seed) else { assert false; return }
+        assert run.input(world.Command.input("press-0", 1u32, 0u8, "{\"throw\":1}")) is .Ok(_)
+        assert run.input(world.Command.input("press-1", 41u32, 0u8, "{}")) is .Ok(_)
+
+        let script = BellScript { attempts: 0u32, rung: 0u32, air: 0u32, charge: 0u32, hit: false }
+        for tick in 0u32..131u32 {
+            if tick > 0u32 {
+                script.step(mut run)
+                std.test.assert_eq(run.step() is .Ok(_), true, "tick ${tick}")
+            }
+            if tick == 1u32 || tick == 41u32 || tick == 91u32 || tick == 130u32 {
+                let kept = std.sys.Fs.read_text("${BELL_YARD}.states/state-${tick}.json") catch { _ => "" }
+                std.test.assert_eq(world.first_difference(kept, run.snapshot_json()), "", "tick ${tick}")
+            }
+            for (at, digest) in BELL_DIGESTS {
+                if at == tick { std.test.assert_eq(run.digest(), digest, "tick ${tick}") }
+            }
+        }
+
+        let log = ""
+        for i in 0u64..run.events.len() {
+            let e = run.events[i]
+            if e.tick > 0u32 { log = "${log}${e.tick} ${e.kind} ${e.detail}\n" }
+        }
+        assert log == r#"1 contact.begin ["ball","floor"]
+41 audio {"cue":"throw"}
+41 contact.end ["ball","floor"]
+90 contact.begin ["ball","bell"]
+91 audio {"cue":"bell"}
+91 game.rung {"after":51}
+91 contact.end ["ball","bell"]
+124 contact.begin ["ball","floor"]
+125 audio {"cue":"bounce"}
+125 contact.end ["ball","floor"]
+"#
+    }
+}

@@ -1,0 +1,289 @@
+/// What the scripts of a tick want changed: the engine's side of it, with plain values
+/// (`crates/world/src/arcade.rs::Change`, `Arcade::apply`). Everything is collected while the
+/// scripts run. The tick carries it out at once, after the clocks of the animations and before the
+/// physics, or stops with nothing changed.
+namespace world
+
+priv const MAX_CLIP_NAME: u64 = 512u64
+priv const MAX_SORT_OFFSET: f32 = 10000.0f32
+
+/// All fields that one actor gets in a tick. They belong together: whether it jumps (`snap`) decides
+/// how its new place reaches the body, so nothing is carried out field by field. What is left out
+/// stays. Where a field is an option in an option, the inner `.None` gives it back to the material
+/// or, for `frame`, lets the body ride no longer.
+pub struct ActorChange {
+    pub translation: Option<[f32; 3]>
+    pub rotation: Option<[f32; 4]>
+    pub scale: Option<[f32; 3]>
+    /// It is at its new place at once, and no picture shows it on the way.
+    pub snap: bool
+    pub visible: Option<bool>
+    pub section_mask: Option<u32>
+    pub tint: Option<[f32; 3]>
+    pub emission: Option<f32>
+    pub opacity: Option<f32>
+    pub sort_offset: Option<f32>
+    pub roughness: Option<Option<f32>>
+    pub metallic: Option<Option<f32>>
+    pub wetness: Option<Option<f32>>
+    pub wetness_direct: Option<Option<bool>>
+    pub layer_blend: Option<Option<f32>>
+    pub layer_blend_offset: Option<Option<f32>>
+    /// An empty name ends the clip.
+    pub clip: Option<str>
+    pub seconds: Option<f32>
+    /// The body that this one rides on.
+    pub frame: Option<Option<str>>
+    pub enabled: Option<bool>
+    pub velocity: Option<[f32; 3]>
+    pub angular_velocity: Option<[f32; 3]>
+    pub impulse: Option<[f32; 3]>
+    pub force: Option<[f32; 3]>
+    pub torque: Option<[f32; 3]>
+}
+
+pub fn ActorChange.none() -> ActorChange {
+    ActorChange {
+        translation: .None, rotation: .None, scale: .None, snap: false
+        visible: .None, section_mask: .None, tint: .None, emission: .None, opacity: .None, sort_offset: .None
+        roughness: .None, metallic: .None, wetness: .None, wetness_direct: .None
+        layer_blend: .None, layer_blend_offset: .None
+        clip: .None, seconds: .None, frame: .None, enabled: .None
+        velocity: .None, angular_velocity: .None, impulse: .None, force: .None, torque: .None
+    }
+}
+
+/// Puts the fields of a later change over this one. The last value of a field counts.
+pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
+    if later.translation is .Some(v) { c.translation = .Some(v) }
+    if later.rotation is .Some(v) { c.rotation = .Some(v) }
+    if later.scale is .Some(v) { c.scale = .Some(v) }
+    if later.snap { c.snap = true }
+    if later.visible is .Some(v) { c.visible = .Some(v) }
+    if later.section_mask is .Some(v) { c.section_mask = .Some(v) }
+    if later.tint is .Some(v) { c.tint = .Some(v) }
+    if later.emission is .Some(v) { c.emission = .Some(v) }
+    if later.opacity is .Some(v) { c.opacity = .Some(v) }
+    if later.sort_offset is .Some(v) { c.sort_offset = .Some(v) }
+    if later.roughness is .Some(v) { c.roughness = .Some(v) }
+    if later.metallic is .Some(v) { c.metallic = .Some(v) }
+    if later.wetness is .Some(v) { c.wetness = .Some(v) }
+    if later.wetness_direct is .Some(v) { c.wetness_direct = .Some(v) }
+    if later.layer_blend is .Some(v) { c.layer_blend = .Some(v) }
+    if later.layer_blend_offset is .Some(v) { c.layer_blend_offset = .Some(v) }
+    if later.clip is .Some(v) { c.clip = .Some(v.clone()) }
+    if later.seconds is .Some(v) { c.seconds = .Some(v) }
+    if later.frame is .Some(v) { c.frame = .Some(clone_opt_text(v)) }
+    if later.enabled is .Some(v) { c.enabled = .Some(v) }
+    if later.velocity is .Some(v) { c.velocity = .Some(v) }
+    if later.angular_velocity is .Some(v) { c.angular_velocity = .Some(v) }
+    if later.impulse is .Some(v) { c.impulse = .Some(v) }
+    if later.force is .Some(v) { c.force = .Some(v) }
+    if later.torque is .Some(v) { c.torque = .Some(v) }
+}
+
+priv fn clone_opt_text(t: Option<str>) -> Option<str> {
+    match t { .Some(v) => .Some(v.clone()), .None => .None }
+}
+
+pub fn ActorChange.clone_change(c: ActorChange) -> ActorChange {
+    ActorChange {
+        translation: c.translation, rotation: c.rotation, scale: c.scale, snap: c.snap
+        visible: c.visible, section_mask: c.section_mask, tint: c.tint, emission: c.emission, opacity: c.opacity
+        sort_offset: c.sort_offset, roughness: c.roughness, metallic: c.metallic, wetness: c.wetness
+        wetness_direct: c.wetness_direct, layer_blend: c.layer_blend, layer_blend_offset: c.layer_blend_offset
+        clip: clone_opt_text(c.clip), seconds: c.seconds
+        frame: match c.frame { .Some(f) => .Some(clone_opt_text(f)), .None => .None }
+        enabled: c.enabled, velocity: c.velocity, angular_velocity: c.angular_velocity
+        impulse: c.impulse, force: c.force, torque: c.torque
+    }
+}
+
+/// The changes that the scripts of the running tick asked for.
+pub struct TickWishes {
+    /// By the place of the actor in `sdk.actors`, each actor once.
+    priv actors: Vec<u64>
+    priv changes: Vec<ActorChange>
+    priv places: std.Map<u64, u64>
+    priv camera: Option<Lens>
+}
+
+pub fn TickWishes.new() -> TickWishes {
+    TickWishes {
+        actors: Vec.new<u64>()
+        changes: Vec.new<ActorChange>()
+        places: std.Map.new<u64, u64>()
+        camera: .None
+    }
+}
+
+pub fn TickWishes.clone_wishes(w: TickWishes) -> TickWishes {
+    let out = TickWishes.new()
+    out.camera = w.camera
+    for i in 0u64..w.actors.len() { out.add(w.actors[i], w.changes[i].clone_change()) }
+    out
+}
+
+/// How many actors change.
+pub fn TickWishes.actor_count(w: TickWishes) -> u64 { w.actors.len() }
+
+priv fn TickWishes.add(mut w: TickWishes, actor: u64, move change: ActorChange) {
+    if w.places.lookup(actor) is .Some(at) {
+        w.changes[at].take_over(move change)
+        return
+    }
+    let _ = w.places.insert(actor, w.actors.len())
+    w.actors.push(actor)
+    w.changes.push(move change)
+}
+
+/// Asks for a change of the actor at this place of `sdk.actors`. More changes of it in the same tick
+/// are one, and the last value of a field counts.
+pub fn Arcade.wish_actor(mut a: Arcade, actor: u64, move change: ActorChange) -> Result<(), str> {
+    if actor >= a.sdk.actors.len() { return .Err("there is no actor ${actor}") }
+    a.wishes.add(actor, move change)
+    .Ok(())
+}
+
+/// Asks for a camera. The last one of a tick counts. It stays until a script asks for another one.
+pub fn Arcade.wish_camera(mut a: Arcade, lens: Lens) -> Result<(), str> {
+    if !lens.is_valid() {
+        return .Err("camera requires distinct eye and target, FOV 5\u{2013}155 degrees and finite roll/focus")
+    }
+    a.wishes.camera = .Some(lens)
+    .Ok(())
+}
+
+/// The camera of the last tick becomes the previous one, and the one that was asked for the new one.
+fn Arcade.carry_out_camera(mut a: Arcade) {
+    a.previous_camera = a.camera
+    a.camera.cut = false
+    if a.wishes.camera is .Some(lens) { a.camera = lens }
+}
+
+/// Carries out the changes of all actors in the order of their names, whoever asked first. So a
+/// run does not depend on which script ran first.
+fn Arcade.carry_out_actors(mut a: Arcade) -> Result<(), str> {
+    let wishes = std.mem.replace(mut a.wishes, TickWishes.new())
+    let order = Vec.with_capacity<u64>(wishes.actors.len())
+    let names = Vec.with_capacity<str>(wishes.actors.len())
+    for i in 0u64..wishes.actors.len() {
+        order.push(i)
+        names.push(a.sdk.actors[wishes.actors[i]].id.clone())
+    }
+    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(names[x], names[y]) })
+    for k in 0u64..order.len() {
+        let i = order[k]
+        if a.change_actor(wishes.actors[i], wishes.changes[i]) is .Err(why) {
+            return .Err("actors.${names[i]}: ${why}")
+        }
+    }
+    .Ok(())
+}
+
+/// One actor: first how it looks, then its body.
+priv fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), str> {
+    let id = a.sdk.actors[actor].id.clone()
+    let now: Option<ActorPose> = match a.poses.get_view(id) { .Some(p) => .Some(p.clone_pose()), .None => .None }
+    let .Some(pose) = move now else { return .Err("unknown driver ${id}") }
+    pose.change(c)?
+    let at = pose.at
+    let visible = pose.visible
+    let jumped: Option<ActorPose> = if c.snap { .Some(pose.clone_pose()) } else { .None }
+    let _ = a.poses.insert(id.clone(), move pose)
+
+    // The scripts read places from here
+    a.sdk.actors[actor].translation = at.translation
+    a.sdk.actors[actor].rotation = at.rotation
+    a.sdk.actors[actor].scale = at.scale
+    a.sdk.actors[actor].visible = visible
+
+    if c.frame is .Some(f) { a.physics.apply(id, .Frame { frame: clone_opt_text(f) })? }
+    let (has_body, place) = a.physics.find_body(id)
+    if has_body && (!(c.translation is .None) || !(c.rotation is .None)) {
+        if a.physics.entries[place].body.kind is .Kinematic && !c.snap {
+            a.physics.apply(id, .KinematicTarget { translation: at.translation, rotation: at.rotation })?
+        } else {
+            // A body that only turns stays where it is
+            let to = if c.translation is .None { a.physics.entries[place].pose.translation } else { at.translation }
+            a.physics.apply(id, .Teleport { translation: to, rotation: at.rotation })?
+        }
+    }
+    if c.enabled is .Some(on) { a.physics.apply(id, .Enabled { enabled: on })? }
+    if c.velocity is .Some(v) { a.physics.apply(id, .Velocity { v: v })? }
+    if c.angular_velocity is .Some(v) { a.physics.apply(id, .AngularVelocity { w: v })? }
+    if c.impulse is .Some(v) { a.physics.apply(id, .Impulse { v: v })? }
+    if c.force is .Some(v) { a.physics.apply(id, .Force { v: v })? }
+    if c.torque is .Some(v) { a.physics.apply(id, .Torque { w: v })? }
+    if jumped is .Some(p) { let _ = a.previous.insert(id.clone(), p.clone_pose()) }
+    .Ok(())
+}
+
+/// How it looks after a change. Nothing of a wrong one is taken by whoever drops the pose then.
+fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
+    if c.rotation is .Some(r) {
+        let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
+        if !q.is_finite() || q.length_squared() < 0.000001f32 { return .Err("degenerate quaternion") }
+        let unit = q.normalize()
+        p.at.rotation = [unit.x, unit.y, unit.z, unit.w]
+    }
+    if c.translation is .Some(v) { p.at.translation = v }
+    if c.scale is .Some(v) { p.at.scale = v }
+    if c.tint is .Some(v) { p.tint = v }
+    if c.layer_blend is .Some(.Some(_)) && c.layer_blend_offset is .Some(.Some(_)) {
+        return .Err("cannot set both layerBlend and layerBlendOffset in the same change")
+    }
+    if c.sort_offset is .Some(v) { p.sort_offset = v }
+    if c.roughness is .Some(v) { p.roughness = v }
+    if c.metallic is .Some(v) { p.metallic = v }
+    if c.wetness is .Some(v) { p.wetness = v }
+    if c.wetness_direct is .Some(v) { p.wetness_direct = v }
+    // One of the two at most
+    if c.layer_blend is .Some(v) {
+        p.layer_blend = v
+        if !(v is .None) { p.layer_blend_offset = .None }
+    }
+    if c.layer_blend_offset is .Some(v) {
+        p.layer_blend_offset = v
+        if !(v is .None) { p.layer_blend = .None }
+    }
+    if c.clip is .Some(name) {
+        let same = match p.clip { .Some(now) => now == name, .None => name.is_empty() }
+        // The clip that already runs goes on, a new one begins at its start
+        if !same {
+            p.clip = if name.is_empty() { .None } else { .Some(name.clone()) }
+            p.seconds = 0.0f32
+        }
+    }
+    if c.seconds is .Some(v) { p.seconds = v }
+    if c.visible is .Some(v) { p.visible = v }
+    if c.section_mask is .Some(v) { p.section_mask = v }
+    if c.emission is .Some(v) { p.emission = v }
+    if c.opacity is .Some(v) { p.opacity = v }
+    if !p.is_valid() { return .Err("invalid dynamic transform, material or animation value") }
+    .Ok(())
+}
+
+priv fn within3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    for i in 0u64..3u64 { if !(v[i] >= lo && v[i] <= hi) { return false } }
+    true
+}
+
+priv fn share(v: Option<f32>) -> bool {
+    match v { .Some(x) => x >= 0.0f32 && x <= 1.0f32, .None => true }
+}
+
+priv fn ActorPose.is_valid(p: ActorPose) -> bool {
+    let r = p.at.rotation
+    let long = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).length_squared()
+    let clip_fits = match p.clip { .Some(c) => c.len() <= MAX_CLIP_NAME, .None => true }
+    let offset_fits = match p.layer_blend_offset { .Some(x) => x >= -1.0f32 && x <= 1.0f32, .None => true }
+    within3(p.at.translation, -100000.0f32, 100000.0f32) && within3(p.at.scale, 0.0001f32, 1000.0f32)
+        && within3(p.tint, 0.0f32, 64.0f32)
+        && p.emission >= 0.0f32 && p.emission <= 10000.0f32
+        && p.opacity >= 0.0f32 && p.opacity <= 1.0f32
+        && p.seconds >= 0.0f32 && p.seconds <= 1000000.0f32
+        && p.sort_offset >= -MAX_SORT_OFFSET && p.sort_offset <= MAX_SORT_OFFSET
+        && share(p.roughness) && share(p.metallic) && share(p.wetness) && share(p.layer_blend) && offset_fits
+        && long >= 0.999f32 && long <= 1.001f32 && clip_fits
+}
