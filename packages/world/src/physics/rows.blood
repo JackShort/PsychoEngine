@@ -80,6 +80,9 @@ fn BodyIndices.place_of(s: BodyIndices, body: BodyRef) -> Option<u64> {
     .Some(s.places[i].to_u64())
 }
 
+/// The ground among the bodies that a ray meets. No body has this number.
+pub fn BodyRef.ground() -> BodyRef { BodyRef { index: GONE, generation: GONE } }
+
 /// The number of a body, found by its name.
 pub fn Physics.body_ref(w: Physics, id: str) -> Option<BodyRef> {
     let (found, place) = w.find_body(id)
@@ -150,4 +153,63 @@ pub fn Physics.apply_rows(mut w: Physics, rows: [BodyRow]) -> Result<(), str> {
         }
     }
     .Ok(())
+}
+
+/// Makes the changes in the order of the list. One that is refused leaves its body as it was and does
+/// not stop the others. Tells how many were refused.
+pub fn Physics.apply_rows_each(mut w: Physics, rows: [BodyRow]) -> u32 {
+    let refused = 0u32
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let done = match w.indices.place_of(r.body) {
+            .Some(place) => {
+                let taken = w.change(place, r.change, r.vector, r.rotation) is .Ok(_)
+                if taken { w.touch(place, false) }
+                taken
+            }
+            .None => false
+        }
+        if !done { refused += 1u32 }
+    }
+    refused
+}
+
+/// Where one body is to walk in the next tick. The fields are those of `CharacterMove`.
+@derive(Copy, Eq, Show)
+pub struct WalkRow {
+    pub body: BodyRef
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub max_slides: u32
+    pub carry: bool
+}
+
+/// Lets many bodies walk, as `BodyAction.MoveAndSlide` does for one. A row that is refused does not stop
+/// the others. Tells how many were refused.
+///
+/// The bodies move in the next tick, each from where all of them are now. So the order of the rows does
+/// not matter, unless a body has two of them: then the last one counts. After the tick `body_at` has the
+/// new place, `pose.grounded` and the whole report in `pose.movement`.
+pub fn Physics.walk_rows_each(mut w: Physics, rows: [WalkRow]) -> u32 {
+    let refused = 0u32
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let taken = false
+        if w.indices.place_of(r.body) is .Some(place) {
+            let request = CharacterMove.default()
+            request.displacement = r.displacement
+            request.step_height = r.step_height
+            request.snap_distance = r.snap_distance
+            request.max_slope_degrees = r.max_slope_degrees
+            // A number that is too large for the field is out of its limits, too
+            request.max_slides = if r.max_slides > 255u32 { 255u8 } else { r.max_slides.to_u8() }
+            request.carry = r.carry
+            taken = w.entries[place].walk(request) is .Ok(_)
+            if taken { w.touch(place, false) }
+        }
+        if !taken { refused += 1u32 }
+    }
+    refused
 }

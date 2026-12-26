@@ -489,7 +489,7 @@ priv fn test_scan_candidate(
     ignore_id: Option<str>,
     ignore_extra: Option<str>,
     use_target: bool,
-    mut best: Option<Hit>,
+    mut best: Option<Found>,
 ) {
     if ei == ignore_idx { return }
     if !entries[ei].pose.enabled { return }
@@ -511,12 +511,12 @@ priv fn test_scan_candidate(
         entries[ei].cast(shape, p, q, d, use_target, .Against, false)
     }
     if found is .Some(ch) {
-        let h = entries[ei].hit_of(ch, travel_len)
+        let h = Found.new(ei, ch, travel_len)
         let take = match best {
             .None => true
-            .Some(old) => hit_before(h, old)
+            .Some(old) => h.before(old, entries)
         }
-        if take { best = .Some(move h) }
+        if take { best = .Some(h) }
     }
 }
 
@@ -537,7 +537,7 @@ priv fn scan_bvh_tree(
     ignore_id: Option<str>,
     ignore_extra: Option<str>,
     use_target: bool,
-    mut best: Option<Hit>,
+    mut best: Option<Found>,
 ) {
     if bvh.nodes.is_empty() { return }
     let stack: [u32; 64] = [0u32; 64]
@@ -602,7 +602,7 @@ pub fn physics_scan_first_indexed(
     let d_zero = dvec3_is_zero(d)
     let travel_len = d.length()
     let sweep_b = shape_swept_bounds(shape, .None, p, q, d, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
-    let best: Option<Hit> = .None
+    let best: Option<Found> = .None
 
     // Check terrain first
     if filter_terrain && !(terrain.form is .Void) && (terrain_layer & filter_mask) != 0u32 {
@@ -610,7 +610,7 @@ pub fn physics_scan_first_indexed(
         if !skip_g {
             let keep: CastKeep = if d_zero { .Deep } else { .Against }
             if surface_cast_linear(shape, p, q, d, terrain, keep) is .Some(ch) {
-                best = .Some(ground_hit(terrain_surface, ch, travel_len))
+                best = .Some(Found.new(GROUND_PLACE, ch, travel_len))
             }
         }
     }
@@ -636,7 +636,10 @@ pub fn physics_scan_first_indexed(
             )
         }
     }
-    best
+    match best {
+        .Some(f) => .Some(f.hit(entries, terrain_surface))
+        .None => .None
+    }
 }
 
 /// Scans `Physics` for the closest solid hit along `d` from `(shape, p, q)`.
