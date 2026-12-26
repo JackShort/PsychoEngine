@@ -1,0 +1,183 @@
+namespace pe_render
+
+// The numbers of the first two tests come from running commit 01d63e8e of the Rust version on the
+// same files, images and scenes.
+
+/// A file in the LM-63-2002 layout: 0–90° vertical, 0–180° horizontal, brighter towards C90 than C0,
+/// with a tilt table to skip.
+priv const BATWING: str = "IESNA:LM-63-2002\n[TEST] fixture\n[MANUFAC] engine\nTILT=INCLUDE\n1\n2\n0 90\n1 1\n1 1000 2 4 3 1 2 0.5 1.2 0.1\n1.0 1.0 40\n0 30 60 90\n0 90 180\n100 120 60 0\n100 200 150 0\n100 120 60 0\n"
+
+@overflow(wrap)
+priv fn byte_sum(bytes: [u8]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001b3u64 }
+    h
+}
+
+test "rasters of photometry have the bytes of the Rust version" {
+    let files = [
+        BATWING,
+        "TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n",
+        "TILT=NONE\n1 -1 1.5 4 3 1 2 0 0 0\n1 1 10\n0 20 75 130\n0 30 90\n5 9 3 1 4 8 2.5 1 1 7 2 0\n",
+        "TILT=NONE\n1 -1 1 3 3 1 2 0 0 0\n1 1 10\n10 45 180\n90 200 270\n50,25,3\n 9 8 7\n6 5 4.25\n",
+        "TILT=NONE\n1 -1 1 2 5 1 2 0 0 0\n1 1 10\n0 90\n0 90 180 270 360\n9 8 7 6 5 4 3 2 9 8\n",
+    ]
+    let seen = ""
+    for file in files {
+        let ies = Ies.read(file)?
+        let p = LightProfile.measured(ies)
+        seen.push("${byte_sum(p.texels)} ${std.f32.to_bits(p.solid_angle)} ${std.f32.to_bits(ies.lumens())}\n")
+    }
+    // Printed by commit 01d63e8e: the sum of the bytes, the solid angle and the lumens.
+    assert seen == "16382623834386579097 1077475177 1150319590\n11138185091567380005 1074931372 1122259553\n11996879210296994025 1080011343 1111289331\n12488494242470365775 1076322938 1124251113\n411569121527466891 1081059363 1107741703\n"
+}
+
+test "rasters of images have the bytes of the Rust version" {
+    let sizes: [(u64, u64); 5] = [(200u64, 90u64), (37u64, 300u64), (4u64, 4u64), (1u64, 1u64), (128u64, 128u64)]
+    let seen = ""
+    for (w, h) in sizes {
+        let r = TestRng { seed: (w * 1000u64 + h).to_u32() }
+        let (many, grey): (Vec<u8>, Vec<u8>) = ([], [])
+        for _ in 0u64..w * h * 4u64 { many.push((r.next() >> 9u32).to_u8()) }
+        for _ in 0u64..w * h {
+            let v = (r.next() >> 9u32).to_u8()
+            grey.append_copy([v, v, v, 255u8])
+        }
+        let (a, b) = (LightProfile.pictured(many, w, h)?, LightProfile.pictured(grey, w, h)?)
+        seen.push("${a.channels} ${b.channels} ${byte_sum(a.texels)} ${byte_sum(b.texels)}\n")
+    }
+    // Printed by commit 01d63e8e: channels and sums of the bytes, in colour and in grey.
+    assert seen == "3 1 76338287578039151 13952253324615154440\n3 1 5281093025736915568 16471640260030653431\n3 1 14226561713360243493 4095487917181489957\n3 1 10103185171326853925 3041076969691357989\n3 1 5222665174914488327 3140232010942782135\n"
+}
+
+priv fn white_settings() -> str {
+    let data = std.enc.base64_str(Vec.filled<u8>(PROFILE_SIDE * PROFILE_SIDE, 255u8), .Standard)
+    "{\"profile\":{\"mapping\":\"projected\",\"size\":128,\"channels\":1,\"solidAngle\":0.0,\"data\":\"$data\"}}"
+}
+
+priv fn profile_asset(format: str, settings: str) -> world.Asset {
+    world.Asset { digest: "0", format: format.clone(), source: "", license: "test", author: "test", distribute: false, bytes: 1u64, settings: settings.clone(), surface: .None }
+}
+
+priv fn two_digits(i: u32) -> str { if i < 10u32 { "a0$i" } else { "a$i" } }
+
+test "the profiles that a scene keeps are those of the Rust version" {
+    let (r, white) = (TestRng { seed: 99u32 }, white_settings())
+    let all: Vec<u8> = []
+    for round in 0u64..60u64 {
+        let assets = pe_codec.SortedMap.new<world.Asset>()
+        for i in 0u32..20u32 {
+            if r.one(8u32) == 0u32 { continue }
+            let format = if r.one(8u32) == 0u32 { "glb" } else { "profile" }
+            let _ = assets.insert(two_digits(i), profile_asset(format, if r.one(8u32) == 0u32 { "{\"profile\":{\"mapping\":\"projected\"}}" } else { white }))
+        }
+        let uses: Vec<ProfileUse> = []
+        for _ in 0u32..r.one(60u32) {
+            let lumens = r.one(4u32).to_f32() * 100.0f32
+            uses.push(ProfileUse { asset: two_digits(r.one(20u32)), lumens, radius: 6.0f32 })
+        }
+        for name in profiles_needed(assets, uses, 1u64 + round % 9u64).names {
+            let raw: [u8] = name
+            for b in raw { all.push(b) }
+        }
+        all.push(7u8)
+    }
+    // Printed by commit 01d63e8e.
+    assert byte_sum(all) == 11533284723149054765u64
+}
+
+test "a photometric file of type C unfolds its symmetry" {
+    let ies = Ies.read(BATWING)?
+    assert ies.vertical.len() == 4u64 && ies.horizontal.len() == 3u64
+    // The multiplier of 2 applies to every value.
+    assert ies.intensity(0.0f32, 0.0f32) == 200.0f32 && ies.intensity(30.0f32, 90.0f32) == 400.0f32
+    // Two halves: 270° mirrors 90°, 200° mirrors 160°.
+    assert ies.intensity(30.0f32, 270.0f32) == 400.0f32
+    assert std.f32.abs(ies.intensity(30.0f32, 200.0f32) - ies.intensity(30.0f32, 160.0f32)) < 1.0e-3f32
+    // Linear between angles, and nothing beyond 90° from the axis.
+    assert std.f32.abs(ies.intensity(45.0f32, 90.0f32) - 350.0f32) < 1.0e-3f32
+    assert std.f32.abs(ies.intensity(30.0f32, 45.0f32) - 320.0f32) < 1.0e-3f32
+    assert ies.intensity(120.0f32, 0.0f32) == 0.0f32
+    // One that is the same all around needs one horizontal angle.
+    assert Ies.read("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n")?.intensity(45.0f32, 123.0f32) == 25.0f32
+    let bad = [
+        "TILT=lamp.tlt\n", "TILT=NONE\n1 -1 1 3 1 2 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n",
+        "TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 90 45\n0\n50 25 0\n",
+        "TILT=NONE\n1 -1 1 3 2 1 2 0 0 0\n1 1 10\n0 45 90\n0 45\n50 25 0 50 25 0\n",
+        "TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25\n", "no such line\n",
+    ]
+    for file in bad {
+        let read = true
+        let _ = Ies.read(file) catch { ProfileError { .. } => {
+            read = false
+            Ies { vertical: [], horizontal: [], candela: [] }
+        } }
+        assert !read
+    }
+}
+
+test "a raster of photometry keeps the distribution and its flux" {
+    let ies = Ies.read(BATWING)?
+    let p = LightProfile.measured(ies)
+    assert p.sound() && !p.projected && p.channels == 1u64
+    // Every texel holds the file's intensity at its middle to the nearest step: within 1.5 percent
+    // above a tenth of the peak, where a step is 2.3 percent.
+    for j in 0u64..PROFILE_SIDE {
+        for i in 0u64..PROFILE_SIDE {
+            let want = ies.intensity((j.to_f32() + 0.5f32) * 180.0f32 / 128.0f32, (i.to_f32() + 0.5f32) * 360.0f32 / 128.0f32) / 400.0f32
+            let code = p.texels[j * PROFILE_SIDE + i]
+            assert code == linear_to_srgb(want) && (want < 0.1f32 || std.f32.abs(srgb_to_linear(code) / want - 1.0f32) < 0.015f32)
+        }
+    }
+    // The peak over the file's flux, per lumen
+    let part = 1.0f32 / p.solid_angle
+    assert std.f32.abs(part - 400.0f32 / ies.lumens()) < 0.01f32 * part
+    let back = LightProfile.from_settings("{\"profile\":{\"mapping\":\"photometric\",\"size\":128,\"channels\":1,\"solidAngle\":${p.solid_angle},\"data\":\"${std.enc.base64_str(p.texels, .Standard)}\"}}")?
+    assert back.texels == p.texels && back.solid_angle == p.solid_angle && !back.projected
+}
+
+test "a projected raster averages the image into its square" {
+    // A 256-pixel checker of 4 × 4 squares, white and black.
+    let rgba: Vec<u8> = []
+    for k in 0u64..256u64 * 256u64 {
+        let w = if (k % 256u64 / 64u64 + k / 256u64 / 64u64) % 2u64 == 0u64 { 255u8 } else { 0u8 }
+        rgba.append_copy([w, w, w, 255u8])
+    }
+    let p = LightProfile.pictured(rgba, 256u64, 256u64)?
+    assert p.projected && p.channels == 1u64
+    assert p.texels[5u64 * 128u64 + 5u64] == 255u8 && p.texels[5u64 * 128u64 + 40u64] == 0u8 && p.texels[40u64 * 128u64 + 40u64] == 255u8
+    let red: Vec<u8> = []
+    for _ in 0u32..16u32 { red.append_copy([255u8, 0u8, 0u8, 255u8]) }
+    let tinted = LightProfile.pictured(red, 4u64, 4u64)?
+    assert tinted.channels == 3u64 && tinted.texels[0u64] == 255u8 && tinted.texels[1u64] == 0u8
+    let small: Vec<u8> = []
+    tinted.push_rgba(mut small, 64u32)
+    assert small[0u64] == 255u8 && small[1u64] == 0u8 && small[2u64] == 0u8 && small[3u64] == 255u8
+    let refused = false
+    let _ = LightProfile.pictured(rgba, 256u64, 257u64) catch { ProfileError { .. } => {
+        refused = true
+        move tinted
+    } }
+    assert refused
+}
+
+test "a scene may use 256 profiles, and those that shine most stay" {
+    let white = white_settings()
+    let assets = pe_codec.SortedMap.new<world.Asset>()
+    let uses: Vec<ProfileUse> = []
+    let most = 256u64
+    for i in 0u64..most + 4u64 {
+        let name = if i < 10u64 { "a_00$i" } else if i < 100u64 { "a_0$i" } else { "a_$i" }
+        let _ = assets.insert(name.clone(), profile_asset("profile", white))
+        uses.push(ProfileUse { asset: move name, lumens: if i < 10u64 { 0.0f32 } else { 50.0f32 }, radius: 6.0f32 })
+    }
+    // One with a late name that five bright spots use
+    let _ = assets.insert("z_hero_spot", profile_asset("profile", white))
+    for _ in 0u32..5u32 { uses.push(ProfileUse { asset: "z_hero_spot", lumens: 4000.0f32, radius: 18.0f32 }) }
+    let set = profiles_needed(assets, uses, most)
+    assert set.names.len() == most && set.slot("z_hero_spot") == .Some(ProfileSlot { layer: 255u32, projected: true })
+    // All ten dark ones shine nowhere, so five of them go first.
+    let dropped = 0u32
+    for i in 0u32..10u32 { if set.slot("a_00$i") is .None { dropped += 1u32 } }
+    assert dropped == 5u32
+}
