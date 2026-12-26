@@ -1,0 +1,629 @@
+/// The digests here come from runs of `crates/render/src/lighting.rs` at commit 01d63e8e on the
+/// same input.
+namespace pe_render
+
+test "shaders share the probe lanes and trace uses" {
+    assert WGSL_PROBES.contains("const PROBE_LANES=${PROBE_RAY_LANES}u;")
+    // Groups of lanes must not straddle a workgroup of 64 threads.
+    assert 64u32 % PROBE_RAY_LANES == 0u32 && WGSL_PROBES.contains("@compute @workgroup_size(64) fn update_probes")
+    assert WGSL_TRACE_WALK.contains("const MESH_PROBES=${TRACE_FOR_PROBES}u;")
+    assert WGSL_TRACE_WALK.contains("const MESH_REFLECTIONS=${TRACE_FOR_REFLECTIONS}u;")
+    assert WGSL_TRACE_WALK.contains("const MESH_LAMPS=${TRACE_FOR_LAMPS}u;")
+}
+
+priv fn grey_box(lo: f32, tag: u32, power: f32) -> art.BoxProxy {
+    art.BoxProxy.bounds(pe_math.Vec3.splat(lo), pe_math.Vec3.splat(lo + 1.0f32), pe_math.Vec3.splat(0.5f32), tag, power)
+}
+
+test "covered proxies stay occluders and keep their glow" {
+    // Traced probe rays skip a leaf whose glow is negative and decode the
+    // glow as max(w,-1-w). Lamp visibility reads the bounds alone.
+    let boxes = [grey_box(0.0f32, 7u32, 2.5f32), grey_box(2.0f32, 7u32, 0.0f32), grey_box(4.0f32, 9u32, 1.5f32)]
+    cover_boxes(mut boxes[..], [7u32])
+    let out: Vec<art.BoxProxy> = []
+    art.flatten_boxes(mut out, boxes, 0u64)
+    let leaves: Vec<art.BoxProxy> = [n for n in out if n.max[3] != 0.0f32]
+    assert leaves.len() == 3u64
+    for v in [(0.0f32, true, 2.5f32), (2.0f32, true, 0.0f32), (4.0f32, false, 1.5f32)] {
+        let found = 0u64
+        for n in leaves {
+            assert n.max[3] == 1.0f32 && n.max[0] == n.min[0] + 1.0f32
+            if n.min[0] != v.0 { continue }
+            found += 1u64
+            let w = n.albedo[3]
+            assert (w < 0.0f32) == v.1
+            assert pe_math.f32_max(w, -1.0f32 - w) == v.2
+        }
+        assert found == 1u64
+    }
+    // Covered leaves are grouped under a single covered interior subtree so traced rays skip them in one jump.
+    let inner = 0u64
+    for n in out { if n.max[3] == 0.0f32 && n.albedo[3] < 0.0f32 { inner += 1u64 } }
+    assert inner == 1u64
+}
+
+/// A half float of a number that one can hold.
+priv fn to_half(v: f32) -> u32 {
+    let b = std.f32.to_bits(v)
+    let sign = (b >> 16u32) & 0x8000u32
+    let exp = ((b >> 23u32) & 0xffu32).to_i32() - 127i32 + 15i32
+    if exp <= 0i32 { return sign }
+    if exp >= 31i32 { return sign | 0x7c00u32 }
+    sign | (exp.to_u32() << 10u32) | ((b & 0x007f_ffffu32) >> 13u32)
+}
+
+priv fn half_pair(a: f32, b: f32) -> u32 { (to_half(b) << 16u32) | to_half(a) }
+
+
+test "probe inspection preserves all coefficients and meta" {
+    let card: Vec<u8> = []
+    for i in 0u32..2u32 {
+        let base = i.to_f32() * 10.0f32
+        let words = [
+            std.f32.to_bits(100.25f32 + base), std.f32.to_bits(-4.5f32 + base), std.f32.to_bits(-88.75f32 - base),
+            // Traced seven and eight frames ago, before the count wrapped.
+            1u32 | ((48u32 + i) << 1u32) | ((507u32 - i) << 11u32) | ([1023u32, 0xffff_fe00u32][i.to_u64()] << 20u32),
+            half_pair(0.5f32 + base, 1.0f32 + base), half_pair(1.5f32 + base, -0.25f32),
+            half_pair(0.25f32, -0.5f32), half_pair(0.75f32, 0.125f32),
+            half_pair(-0.125f32, 0.375f32), half_pair(0.625f32, -0.75f32),
+            half_pair(2.0f32, 3.0f32), half_pair(4.0f32, 5.0f32),
+            half_pair(6.0f32, 7.0f32), half_pair(4.0f32, 9.0f32),
+            half_pair(16.0f32, 25.0f32), half_pair(36.0f32, 49.0f32),
+        ]
+        for w in words { push_word(mut card, w) }
+    }
+    let expanded = unpack_probes(card, 512u32 + 2u32)
+    assert expanded.len() == 72u64
+    for i in 0u64..2u64 {
+        let base = i.to_f32() * 10.0f32
+        let expected: Vec<f32> = [
+            0.5f32 + base, 1.0f32 + base, 1.5f32 + base, 1.0f32,
+            0.25f32, -0.5f32, 0.75f32, [1023.0f32, -512.0f32][i] / 2047.0f32,
+            -0.125f32, 0.375f32, 0.625f32, 0.0f32,
+            -0.25f32, 0.125f32, -0.75f32, 0.0f32,
+            100.25f32 + base, -4.5f32 + base, -88.75f32 - base, 1.0f32,
+            2.0f32, 3.0f32, 4.0f32, 7.0f32 + i.to_f32(),
+            5.0f32, 6.0f32, 7.0f32, 48.0f32 + i.to_f32(),
+            4.0f32, 9.0f32, 16.0f32, 0.0f32, 25.0f32, 36.0f32, 49.0f32, 0.0f32,
+        ]
+        assert expanded.view_of()[36u64 * i..36u64 * i + 36u64] == expected.view_of()
+    }
+}
+
+/// Grids that have come to rest around `at`.
+priv fn rested_at(at: pe_math.Vec3) -> ProbeGrids {
+    let f = ProbeGrids.new(false)
+    let _ = run_grids(mut f, at, 0u32, 1200u32)
+    f.follow(at)
+    f
+}
+
+test "many large boxes wake at least what each one does" {
+    let sun = pe_math.vec3(0.4f32, 0.8f32, 0.3f32).normalize()
+    let each = rested_at(pe_math.Vec3.unit_y())
+    let all = rested_at(pe_math.Vec3.unit_y())
+    let rest = all.samples.clone()
+    for n in [1u64, 20u64, 100u64] {
+        each.samples = rest.clone()
+        all.samples = rest.clone()
+        let boxes: Vec<BoxSpan> = []
+        for i in 0u64..n {
+            let turn = i.to_f32() * 2.4f32
+            let r = 3.0f32 + i.to_f32() * 0.11f32
+            let c = pe_math.vec3(std.f32.cos(turn) * r, 1.0f32, std.f32.sin(turn) * r)
+            let half = pe_math.vec3(1.0f32, 1.0f32, 2.2f32)
+            boxes.push(BoxSpan { lo: c.sub(half), hi: c.add(half) })
+        }
+        for b in boxes { wake_box_probes(mut each, [b], BOX_PLACED, sun, |_x: f32, _z: f32| -> f32 { 0.0f32 }) }
+        wake_box_probes(mut all, boxes, BOX_PLACED, sun, |_x: f32, _z: f32| -> f32 { 0.0f32 })
+        assert each.awake() > 0u64 && all.awake() >= each.awake()
+        for i in 0u64..rest.len() { assert all.samples[i] <= each.samples[i] }
+        assert n != 1u64 || all.samples == each.samples
+    }
+}
+
+test "a box that stops settles fast and a slow one never stops" {
+    let going = GoingBoxes.new()
+    let ends: Vec<u32> = []
+    going.step(mut ends, [2u32, 5u32], |k: u32| -> Option<u32> { .Some(k) })
+    assert ends.is_empty()
+    // Box 5 takes a step that counts in every third frame, box 2 none.
+    for i in 1u32..30u32 {
+        ends.clear()
+        if i % 3u32 == 0u32 { going.step(mut ends, [5u32], |k: u32| -> Option<u32> { .Some(k) }) }
+        else { going.step(mut ends, [], |k: u32| -> Option<u32> { .Some(k) }) }
+        if i == GOING_STOP.to_u32() { assert ends.len() == 1u64 && ends[0] == 2u32 } else { assert ends.is_empty() }
+    }
+    // A box that went is forgotten, and one behind it keeps its count.
+    let others = GoingBoxes.new()
+    others.step(mut ends, [2u32, 5u32], |k: u32| -> Option<u32> { .Some(k) })
+    others.step(mut ends, [], |k: u32| -> Option<u32> { if k == 2u32 { .None } else { .Some(k - 1u32) } })
+    assert ends.is_empty()
+    for _ in 0u32..10u32 { others.step(mut ends, [], |k: u32| -> Option<u32> { .Some(k) }) }
+    assert ends.len() == 1u64 && ends[0] == 4u32
+}
+
+priv fn plain_lamp(x: f32, watts: f32) -> art.RadianceLight {
+    art.RadianceLight { pos_radius: [x, 1.0f32, 0.0f32, 6.0f32], color_watts: [1.0f32, 1.0f32, 1.0f32, watts], direction: [0.0f32; 4], cone: [0.0f32; 4] }
+}
+
+/// What differs between two lists of lamps for bounced light.
+priv fn lamps_changed(old: [art.RadianceLight], now: [art.RadianceLight]) -> LampMatch {
+    let m = LampMatch.new()
+    m.follow(old, now, bounce_alike)
+    m
+}
+
+priv fn least_samples(f: ProbeGrids) -> u8 {
+    let least = 255u8
+    for n in f.samples { least = std.num.min(least, n) }
+    least
+}
+
+test "a moved lamp wakes both places and a new order none" {
+    let old = [plain_lamp(-20.0f32, 1.0f32), plain_lamp(40.0f32, 1.0f32)]
+    let m = lamps_changed(old, [plain_lamp(20.0f32, 1.0f32), plain_lamp(40.0f32, 1.0f32)])
+    assert m.was.len() == 2u64 && m.was[0] is .None && m.was[1] == .Some(1u64)
+    assert m.changed.len() == 2u64 && m.changed[0].pos_radius[0] == -20.0f32 && m.changed[1].pos_radius[0] == 20.0f32
+    assert lamps_changed(old, [old[1], old[0]]).changed.is_empty()
+    // A flicker below three percent is not worth new rays.
+    let dim = [plain_lamp(-20.0f32, 0.98f32), old[1]]
+    assert lamps_changed(old, dim).changed.is_empty()
+    let exact = LampMatch.new()
+    exact.follow(old, dim, |a: art.RadianceLight, b: art.RadianceLight| -> bool { a.pos_radius == b.pos_radius && a.color_watts == b.color_watts })
+    assert exact.changed.len() == 2u64
+    let field = rested_at(pe_math.Vec3.zero())
+    let rest = field.samples.clone()
+    assert field.awake() == 0u64
+    wake_lamp_probes(mut field, m.changed)
+    assert field.awake() > 50u64 && field.awake() < field.count() / 3u64
+    // Where the lamp only fades a little the probes go on from what they have.
+    field.samples = move rest
+    let one = [plain_lamp(20.0f32, 1.0f32)]
+    wake_lamp_probes(mut field, lamps_changed(one, [plain_lamp(20.0f32, 0.9f32)]).changed)
+    assert field.awake() > 50u64 && least_samples(field) >= SAMPLES_DRIFT
+    wake_lamp_probes(mut field, lamps_changed(one, []).changed)
+    assert least_samples(field) == SAMPLES_CHANGED
+}
+
+test "a lamp wakes the same probes once as twice" {
+    let once = rested_at(pe_math.Vec3.zero())
+    let each = rested_at(pe_math.Vec3.zero())
+    let rest = once.samples.clone()
+    // It fades, moves, is new, goes out, and jumps in strength. Then all at once, two of them in one place.
+    let one: Vec<art.RadianceLight> = [plain_lamp(20.0f32, 1.0f32)]
+    let none: Vec<art.RadianceLight> = []
+    let cases: Vec<(Vec<art.RadianceLight>, Vec<art.RadianceLight>)> = [
+        (one.clone(), [plain_lamp(20.0f32, 0.9f32)]), (one.clone(), [plain_lamp(23.0f32, 1.0f32)]), (none.clone(), one.clone()),
+        (one.clone(), none.clone()), (one.clone(), [plain_lamp(20.0f32, 0.2f32)]),
+        (
+            [plain_lamp(20.0f32, 1.0f32), plain_lamp(-9.0f32, 1.0f32), plain_lamp(0.0f32, 1.0f32), plain_lamp(0.0f32, 9.0f32)],
+            [plain_lamp(20.0f32, 0.9f32), plain_lamp(-5.0f32, 1.0f32), plain_lamp(0.0f32, 0.9f32), plain_lamp(0.0f32, 2.0f32), plain_lamp(40.0f32, 1.0f32)],
+        ),
+    ]
+    for c in cases {
+        let lamps = lamps_changed(c.0, c.1).changed
+        assert !lamps.is_empty()
+        once.samples = rest.clone()
+        each.samples = rest.clone()
+        once.woken = 0u32
+        each.woken = 0u32
+        wake_lamp_probes(mut once, lamps)
+        for i in 0u64..lamps.len() {
+            let fades = false
+            for k in 0u64..lamps.len() { if k != i && same_lamp_light(lamps[k], lamps[i], LAMP_FADE_PART) { fades = true } }
+            let p = pe_math.Vec4.from_array(lamps[i].pos_radius)
+            for k in 0u64..3u64 {
+                each.wake(k, p.truncate(), p.truncate(), p.w + LAMP_BOUNCE_METRES[k], if fades { SAMPLES_DRIFT } else { SAMPLES_CHANGED })
+            }
+        }
+        assert once.samples == each.samples && once.woken == each.woken && once.woken > 50u32
+    }
+}
+
+/// The sky after some frames of a clock that moves the sun by six degrees in 20 seconds,
+/// under clouds that take its colour.
+priv fn clock_sky(frame: u32) -> FrameBlock {
+    let seconds = frame.to_f32() / 60.0f32
+    let f = FrameBlock.new()
+    let turn = 0.005f32 * seconds
+    f.row(OFF_FRAME_SUN, pe_math.vec4(0.88f32 * std.f32.cos(turn), 0.47f32, 0.88f32 * std.f32.sin(turn), 3.0f32))
+    for i in 0u64..9u64 { f.row(OFF_FRAME_SKY_DIFFUSE + 16u64 * i, pe_math.Vec4.splat(0.39f32 + 0.0001f32 * seconds)) }
+    f
+}
+
+/// The samples to restart at for the light of this frame.
+priv fn drift_of(mut seen: ProbeDrift, f: FrameBlock) -> Option<u8> {
+    let now: Vec<Watched> = []
+    watched_light(mut now, f)
+    seen.check(now)
+}
+
+test "a clock that moves the sky never throws the light away" {
+    let last = clock_sky(0u32)
+    let seen = ProbeDrift.new()
+    assert drift_of(mut seen, last) == .Some(SAMPLES_CHANGED)
+    let woken = 0u32
+    for i in 1u32..1200u32 {
+        let f = clock_sky(i)
+        assert f.bytes != last.bytes && !light_jumped(f, last)
+        if drift_of(mut seen, f) is .Some(n) {
+            assert n == SAMPLES_DRIFT
+            woken += 1u32
+        }
+        last = move f
+    }
+    assert woken > 20u32
+    // Another sky at once still counts, and so does another sun.
+    let other = clock_sky(1199u32)
+    for i in 0u64..9u64 { other.row(OFF_FRAME_SKY_DIFFUSE + 16u64 * i, pe_math.Vec4.splat(0.2f32)) }
+    assert drift_of(mut seen, other) == .Some(SAMPLES_CHANGED)
+    other.row(OFF_FRAME_SUN, pe_math.vec4(0.47f32, 0.88f32, 0.0f32, 3.0f32))
+    assert light_jumped(other, last)
+}
+
+/// Whether two lists of boxes are the same bit for bit.
+priv fn same_boxes(a: [art.BoxProxy], b: [art.BoxProxy]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if !art.same_row(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn prioritized(boxes: [art.BoxProxy], focus: pe_math.Vec3, limit: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let keys: Vec<u64> = []
+    prioritize_boxes(mut out, mut keys, boxes, focus, limit)
+    out
+}
+
+test "boxes that are left out change no light" {
+    // A street of small things, more than the rows can hold.
+    let all: Vec<art.BoxProxy> = []
+    for i in 0u32..600u32 {
+        let p = pe_math.vec3(i.to_f32() * 0.5f32, 0.0f32, 0.0f32)
+        all.push(art.BoxProxy.bounds(p, more_by(p, 0.4f32), pe_math.Vec3.one(), i + 1u32, 0.0f32))
+    }
+    let chosen = ChosenBoxes.new()
+    let picked: Vec<art.BoxProxy> = []
+    chosen.follow(all, pe_math.Vec3.zero(), 200u64)
+    chosen.keep()
+    chosen.pick(mut picked, all)
+    assert picked.len() == 200u64
+    assert chosen.both(3u64) == .Some((3u64, 3u64)) && !chosen.any(599u64)
+    // A short way keeps the choice, and a longer one takes the boxes that are near now.
+    let before = chosen.kept.clone()
+    chosen.follow(all, pe_math.vec3(3.0f32, 0.0f32, 0.0f32), 200u64)
+    assert chosen.kept == before
+    chosen.follow(all, pe_math.vec3(75.0f32, 0.0f32, 0.0f32), 200u64)
+    let .Some(places) = chosen.both(150u64) else { assert false; return }
+    chosen.pick(mut picked, all)
+    assert places.1 < places.0 && picked[places.1].min == all[150].min
+    // A picture of a film chooses as if it were the first.
+    let kept = chosen.kept.clone()
+    let near = pe_math.vec3(78.0f32, 0.0f32, 0.0f32)
+    chosen.follow(all, near, 200u64)
+    assert chosen.kept == kept
+    chosen.forget()
+    chosen.follow(all, near, 200u64)
+    assert chosen.kept == prioritized(all, near, 200u64)
+    assert chosen.kept != kept
+    assert chosen.any(0u64) && chosen.place(0u64) is .None && chosen.both(0u64) is .None
+    // All of them fit again.
+    chosen.keep()
+    chosen.follow(all, pe_math.Vec3.zero(), 600u64)
+    chosen.pick(mut picked, all)
+    assert chosen.all && picked.len() == 600u64 && chosen.place(599u64) == .Some(599u64)
+}
+
+priv fn lit_box(x: f32, power: f32) -> art.BoxProxy {
+    art.BoxProxy.bounds(pe_math.vec3(x, 0.0f32, 0.0f32), pe_math.vec3(x + 1.0f32, 1.0f32, 1.0f32), pe_math.Vec3.one(), 1u32, power)
+}
+
+test "a glowing box is chosen before a dark one" {
+    // Of the same size, and the dark one is nearer.
+    let covered = lit_box(9.0f32, 80.0f32)
+    covered.max[3] = -1.0f32 - covered.max[3]
+    for bright in [lit_box(9.0f32, 80.0f32), covered] {
+        let one = prioritized([lit_box(6.0f32, 0.0f32), bright], pe_math.Vec3.zero(), 1u64)
+        assert one.len() == 1u64 && one[0] == 1u32
+    }
+    let dark = prioritized([lit_box(6.0f32, 0.0f32), lit_box(9.0f32, 0.0f32)], pe_math.Vec3.zero(), 1u64)
+    assert dark.len() == 1u64 && dark[0] == 0u32
+}
+
+test "boxes between two that come or go stay" {
+    let all: Vec<art.BoxProxy> = []
+    for i in 0u32..400u32 {
+        all.push(art.BoxProxy.bounds(pe_math.Vec3.splat(i.to_f32()), pe_math.Vec3.splat(i.to_f32() + 1.0f32), pe_math.Vec3.one(), i + 1u32, 0.0f32))
+    }
+    let out: Vec<art.BoxProxy> = []
+    // One goes at the front and another comes at the end.
+    boxes_came_or_went(mut out, all.view_of()[..399u64], all.view_of()[1u64..])
+    assert out.len() == 2u64 && out[0].min[0] == 399.0f32 && out[1].min[0] == 0.0f32
+    // Two of a kind count twice.
+    let twice = [all[0], all[0]]
+    boxes_came_or_went(mut out, twice, all.view_of()[..1u64])
+    assert out.len() == 1u64
+    boxes_came_or_went(mut out, all.view_of()[..1u64], twice)
+    assert out.len() == 1u64
+    boxes_came_or_went(mut out, all, all)
+    assert out.is_empty()
+}
+
+test "foliage keeps opacity and emission" {
+    let leaf = art.BoxProxy.bounds(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Vec3.one(), 8u32, 0.37f32)
+    leaf.albedo[3] = -0.23f32
+    let nodes: Vec<art.BoxProxy> = []
+    art.flatten_boxes(mut nodes, [leaf], 0u64)
+    assert nodes[0].max[3] == 0.23f32 && nodes[0].albedo[3] == 0.37f32
+}
+
+test "two trees in one list lead on to their own ends" {
+    let d = pe_math.Dice.new(2u32)
+    let boxes: Vec<art.BoxProxy> = []
+    for i in 1u32..101u32 {
+        let p = pe_math.vec3(d.f(-10.0f32, 10.0f32), d.f(-2.0f32, 2.0f32), d.f(-8.0f32, 8.0f32))
+        boxes.push(art.BoxProxy.bounds(p, more_by(p, 1.0f32), pe_math.Vec3.one(), i, 0.0f32))
+    }
+    let out: Vec<art.BoxProxy> = []
+    art.flatten_boxes(mut out, boxes.view_of()[..50u64], 0u64)
+    art.flatten_boxes(mut out, boxes.view_of()[50u64..], 0u64)
+    assert out.len() == 198u64
+    assert out[0].min[3] == 99.0f32
+    assert out[99].min[3] == 198.0f32
+    for i in 0u64..out.len() { assert out[i].min[3].to_u64() > i && out[i].min[3].to_u64() <= out.len() }
+}
+
+test "the budget of moving boxes never starves actors and prioritizes by solid angle" {
+    // At 32,768 static proxies, moving actors keep >8,000 slots; even at the most
+    // boxes of a manifest (262,144) or extreme extra box
+    // counts, `LEAST_DYNAMIC_BOXES` is always reserved for moving actors.
+    assert dynamic_box_budget(32_768u64, 0u64) >= 8_192u64
+    assert dynamic_box_budget(262_144u64, 0u64) == LEAST_DYNAMIC_BOXES
+    assert dynamic_box_budget(262_144u64, 50_000u64) == LEAST_DYNAMIC_BOXES
+    assert MOST_STATIC_BOXES == 96_256u64
+    let boxes: Vec<art.BoxProxy> = []
+    for i in 0u32..100u32 {
+        // Far tiny boxes at indices 0..90, large close boxes at 90..100.
+        let far = i < 90u32
+        let p = pe_math.vec3(if far { 500.0f32 + i.to_f32() * 5.0f32 } else { (i - 90u32).to_f32() }, 0.0f32, 0.0f32)
+        let half = if far { 0.2f32 } else { 4.0f32 }
+        boxes.push(art.BoxProxy.bounds(less_by(p, half), more_by(p, half), pe_math.Vec3.one(), i, 0.0f32))
+    }
+    let expected: Vec<u32> = [i for i in 90u32..100u32]
+    assert prioritized(boxes, pe_math.Vec3.zero(), 10u64) == expected
+}
+
+/// Fold what the grids are into `k`, and take them back to `rest`.
+priv fn fold_woken(k: u64, mut f: ProbeGrids, rest: Vec<u8>) -> u64 {
+    let all = grid_fold(k, f.woken.to_u64())
+    for v in f.samples { all = all.rotate_left(5u64) ^ v.to_u64() }
+    f.samples = rest.clone()
+    f.woken = 0u32
+    all
+}
+
+priv fn some_lamp(mut rng: pe_math.Dice) -> art.RadianceLight {
+    let pos_radius = [rng.f(-30.0f32, 30.0f32), rng.f(0.0f32, 5.0f32), rng.f(-30.0f32, 30.0f32), rng.f(0.5f32, 9.0f32)]
+    let color_watts = [rng.unit(), rng.unit(), rng.unit(), 0.0f32]
+    if rng.next_u32() % 9u32 != 0u32 { color_watts[3] = rng.f(0.5f32, 40.0f32) }
+    let direction = [rng.f(-1.0f32, 1.0f32), rng.f(-1.0f32, 1.0f32), 0.0f32, 0.0f32]
+    let mode = rng.next_u32().to_f32()
+    direction[3] = mode - std.f32.floor(mode * 0.5f32) * 2.0f32
+    art.RadianceLight { pos_radius, color_watts, direction, cone: [rng.unit(), rng.unit(), 0.0f32, 0.0f32] }
+}
+
+priv fn insert_at<T>(mut list: Vec<T>, at: u64, move v: T) {
+    let i = list.len()
+    list.push(move v)
+    while i > at {
+        list.swap(i, i - 1u64)
+        i -= 1u64
+    }
+}
+
+/// Lamps that come, go, move and flicker. Answers with what they wake after every 50 frames.
+priv fn changing_lamps() -> Vec<u64> {
+    let rng = pe_math.Dice.new(23u32)
+    let f = rested_at(pe_math.Vec3.unit_y())
+    let rest = f.samples.clone()
+    let out: Vec<u64> = []
+    let all = 0u64
+    let old: Vec<art.RadianceLight> = []
+    let m = LampMatch.new()
+    for round in 0u64..200u64 {
+        let now = old.clone()
+        for _ in 0u64..one_of(mut rng, 4u64) {
+            let l = some_lamp(mut rng)
+            insert_at(mut now, one_of(mut rng, now.len() + 1u64), l)
+        }
+        if now.len() > 12u64 { for _ in 0u64..one_of(mut rng, 4u64) { let _ = now.try_remove(one_of(mut rng, now.len())) } }
+        if !now.is_empty() {
+            let a = one_of(mut rng, now.len())
+            now[a].color_watts[3] *= rng.f(0.7f32, 1.3f32)
+            let b = one_of(mut rng, now.len())
+            now[b].pos_radius[0] += rng.f(-0.07f32, 0.07f32)
+            let c = one_of(mut rng, now.len())
+            now[c].cone[1] += rng.f(-0.015f32, 0.015f32)
+            let twin = now[one_of(mut rng, now.len())]
+            if round % 13u64 == 5u64 { now.push(twin) }
+            if round % 9u64 == 4u64 { now.reverse() }
+        }
+        if round % 7u64 == 3u64 {
+            m.follow(old, now, |a: art.RadianceLight, b: art.RadianceLight| -> bool {
+                a.pos_radius == b.pos_radius && a.color_watts == b.color_watts && a.direction == b.direction && a.cone == b.cone
+            })
+        } else {
+            m.follow(old, now, bounce_alike)
+        }
+        for l in m.changed {
+            for part in [l.pos_radius, l.color_watts, l.direction, l.cone] { for v in part { all = grid_fold(all, std.f32.to_bits(v).to_u64()) } }
+        }
+        for v in m.was { all = grid_fold(all, if v is .Some(k) { k + 1u64 } else { 0u64 }) }
+        wake_lamp_probes(mut f, m.changed)
+        all = fold_woken(all, mut f, rest)
+        old = move now
+        if round % 50u64 == 49u64 { out.push(all) }
+    }
+    out
+}
+
+/// Boxes that wake what is around them, then steps, choices and changes of lists of boxes, all
+/// from one series of numbers.
+priv fn changing_boxes() -> Vec<u64> {
+    let rng = pe_math.Dice.new(29u32)
+    let f = rested_at(pe_math.Vec3.unit_y())
+    let rest = f.samples.clone()
+    let out: Vec<u64> = []
+    let all = 0u64
+    for round in 0u64..160u64 {
+        let spans: Vec<BoxSpan> = []
+        for _ in 0u64..[0u64, 1u64, 3u64, 12u64, 40u64][round % 5u64] {
+            let b = some_box(mut rng, 40.0f32, 0u32)
+            let by = [0.2f32, 1.0f32, 1.0f32, 4.0f32][one_of(mut rng, 4u64)]
+            let (lo, hi) = (xyz_of(b.min), xyz_of(b.max))
+            let c = lo.add(hi).scale(0.5f32)
+            let r = hi.sub(lo).scale(0.5f32).scale(by)
+            spans.push(BoxSpan { lo: c.sub(r), hi: c.add(r) })
+        }
+        let sun = pe_math.vec3(rng.f(-1.0f32, 1.0f32), rng.f(-0.2f32, 1.0f32), rng.f(-1.0f32, 1.0f32)).normalize()
+        wake_box_probes(mut f, spans, if round % 2u64 == 0u64 { BOX_PLACED } else { BOX_MOVING }, sun, |x: f32, z: f32| -> f32 { x * 0.02f32 - z * 0.03f32 })
+        all = fold_woken(all, mut f, rest)
+        if round % 40u64 == 39u64 { out.push(all) }
+    }
+    out.push(stepping_boxes(mut rng))
+    let list: Vec<art.BoxProxy> = []
+    for i in 0u32..900u32 { list.push(some_box(mut rng, 60.0f32, i % 50u32 + 1u32)) }
+    out.push(chosen_boxes(mut rng, mut list))
+    out.push(replaced_boxes(mut rng, mut list))
+    all = 0u64
+    for i in 0u64..200u64 { for k in 0u64..10u64 { all = grid_fold(all, dynamic_box_budget(i * 601u64, k * 1111u64)) } }
+    out.push(all)
+    let bytes: Vec<u8> = []
+    for _ in 0u64..4096u64 { push_word(mut bytes, rng.next_u32()) }
+    all = 0u64
+    for v in unpack_probes(bytes, 70_000u32) { all = grid_fold(all, std.f32.to_bits(v).to_u64()) }
+    for i in 0u32..65536u32 { all = grid_fold(all, std.f32.to_bits(half_to_float(i)).to_u64()) }
+    out.push(all)
+    out
+}
+
+priv fn stepping_boxes(mut rng: pe_math.Dice) -> u64 {
+    let all = 0u64
+    let going = GoingBoxes.new()
+    let ends: Vec<u32> = []
+    for round in 0u64..400u64 {
+        let steps: Vec<u32> = []
+        for i in 0u32..40u32 { if one_of(mut rng, 9u64) == 0u64 { steps.push(i) } }
+        let gone = one_of(mut rng, 160u64).to_u32()
+        ends.clear()
+        going.step(mut ends, steps, |k: u32| -> Option<u32> { if k == gone { .None } else if k > gone { .Some(k - 1u32) } else { .Some(k) } })
+        for v in ends { all = grid_fold(all, v.to_u64() + round) }
+    }
+    all
+}
+
+priv fn chosen_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 {
+    let all = 0u64
+    let chosen = ChosenBoxes.new()
+    let picked: Vec<art.BoxProxy> = []
+    for round in 0u64..200u64 {
+        let n = if round % 50u64 > 40u64 { 250u64 } else { 900u64 - round }
+        if round == 77u64 { chosen.forget() }
+        for i in 0u64..list.len() { if one_of(mut rng, 30u64) == 0u64 { list[i].max[3] = -1.0f32 - list[i].max[3] } }
+        let part = list.view_of()[..n]
+        chosen.follow(part, pe_math.vec3(round.to_f32() * 0.9f32 - 80.0f32, 1.0f32, 5.0f32), 300u64)
+        chosen.pick(mut picked, part)
+        all = fold_rows(grid_fold(all, if chosen.all { 1u64 } else { 0u64 }), picked)
+        for k in 0u64..129u64 {
+            all = grid_fold(all, if chosen.both(7u64 * k) is .Some(v) { 1000u64 * v.0 + v.1 } else { 0u64 })
+            all = grid_fold(all, if chosen.any(7u64 * k) { 1u64 } else { 0u64 })
+        }
+        chosen.keep()
+    }
+    all
+}
+
+priv fn replaced_boxes(mut rng: pe_math.Dice, mut list: Vec<art.BoxProxy>) -> u64 {
+    let all = 0u64
+    let gone: Vec<art.BoxProxy> = []
+    let owners: Vec<art.BoxModel> = []
+    for round in 0u32..100u32 {
+        let now = list.clone()
+        for _ in 0u64..one_of(mut rng, 30u64) { let _ = now.try_remove(one_of(mut rng, now.len())) }
+        for _ in 0u64..one_of(mut rng, 30u64) {
+            let at = one_of(mut rng, now.len())
+            let twin = now[one_of(mut rng, now.len())]
+            insert_at(mut now, at, twin)
+        }
+        for _ in 0u64..one_of(mut rng, 9u64) {
+            let at = one_of(mut rng, now.len())
+            now[at] = some_box(mut rng, 60.0f32, 7u32)
+        }
+        now.truncate(900u64)
+        boxes_came_or_went(mut gone, list, now)
+        all = fold_rows(all, gone)
+        box_owners(mut owners, now)
+        for o in owners { all = grid_fold(grid_fold(all, o.key.to_u64()), o.boxes.to_u64()) }
+        let covered = now.clone()
+        let tags: Vec<u32> = [round % 50u32, 7u32, 31u32, 60u32]
+        tags.sort()
+        cover_boxes(mut covered[..], tags)
+        all = fold_rows(all, covered)
+        list = move now
+    }
+    all
+}
+
+/// Frames in which three numbers of the sky change at a time.
+priv fn changing_sky() -> (u64, u32) {
+    let rng = pe_math.Dice.new(37u32)
+    let f = FrameBlock.new()
+    for i in 0u64..GLOBAL_FRAME_BYTES / 4u64 { f.float(4u64 * i, rng.f(-2.0f32, 2.0f32)) }
+    let places = [
+        OFF_FRAME_SUN, OFF_FRAME_WEATHER, OFF_FRAME_SKY, OFF_FRAME_ZENITH, OFF_FRAME_DIRECT, OFF_FRAME_CLOUD_SHAPE, OFF_FRAME_ORIGIN,
+        OFF_FRAME_AIR, OFF_FRAME_STORM, OFF_FRAME_CLOUD_MOTION,
+    ]
+    let all = 0u64
+    let jumps = 0u32
+    let now: Vec<Watched> = []
+    for round in 0u64..600u64 {
+        let last = FrameBlock { bytes: f.bytes.clone() }
+        for _ in 0u64..3u64 {
+            let place = places[one_of(mut rng, 10u64)]
+            let at = place + 4u64 * one_of(mut rng, 4u64)
+            if round % 3u64 == 0u64 { at = OFF_FRAME_AIR + 4u64 * one_of(mut rng, 1024u64) }
+            f.float(at, f.read_float(at) + rng.f(-0.03f32, 0.03f32))
+        }
+        if round % 10u64 == 0u64 { f.words(OFF_FRAME_CLOUD_CTRL, [rng.next_u32() % 3u32, rng.next_u32() % 4u32, 0u32, rng.next_u32() % 4u32]) }
+        watched_light(mut now, f)
+        for v in now { all = grid_fold(grid_fold(all, std.f32.to_bits(v.now).to_u64()), std.f32.to_bits(v.least).to_u64()) }
+        let jump = light_jumped(f, last)
+        if jump { jumps += 1u32 }
+        all = grid_fold(all, if jump { 1u64 } else { 0u64 })
+        let t = cloud_travel(f)
+        all = grid_fold(grid_fold(all, std.f32.to_bits(t.x).to_u64()), std.f32.to_bits(t.y).to_u64())
+    }
+    (all, jumps)
+}
+
+test "lamps that change wake what they wake in the other engine" {
+    let expected: Vec<u64> = [14129519308687724514u64, 3485974473239288073u64, 1754490970931182264u64, 11782035878376017605u64]
+    assert changing_lamps() == expected
+}
+
+test "boxes that change wake and choose what they do in the other engine" {
+    let expected: Vec<u64> = [
+        // What they wake
+        7747326367030316714u64, 10194041862555451078u64, 7591383151010419761u64, 17812388290992790445u64,
+        // Those that stop, are chosen, and come or go
+        7783229801578247586u64, 394629600537495797u64, 17029342437474812252u64,
+        // The budget, and unpacked probes
+        5739193690198375632u64, 15340050144506662029u64,
+    ]
+    assert changing_boxes() == expected
+}
+
+test "a sky that changes counts as in the other engine" {
+    assert changing_sky() == (16482895886863746292u64, 212u32)
+}

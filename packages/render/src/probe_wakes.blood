@@ -1,0 +1,581 @@
+/// What wakes the probes of bounced light: lamps, boxes, the sky and the clouds that are other
+/// ones than in the last frame. Also which boxes are traced when there are more than rows.
+///
+/// Port of the free functions in `crates/render/src/lighting.rs`.
+namespace pe_render
+
+// Probes as they lie on the card
+
+/// Four 16-byte vectors (64 B = one cache line). See Probe in light.wgsl.
+/// Position has whole floats, irradiance and visibility half ones.
+pub const PROBE_RECORD_BYTES: u64 = 64u64
+/// Floats of a probe once it is unpacked.
+pub const PROBE_RECORD_FLOATS: u64 = 36u64
+/// Threads that share one probe's rays in update_probes (probes.wgsl).
+pub const PROBE_RAY_LANES: u32 = 16u32
+/// Uses of the traced geometry in the frame's `mesh`.
+pub const TRACE_FOR_PROBES: u32 = 1u32
+pub const TRACE_FOR_REFLECTIONS: u32 = 2u32
+pub const TRACE_FOR_LAMPS: u32 = 4u32
+
+/// A half float as it is read back. What is no number keeps its bits.
+@inline
+@overflow(wrap)
+pub fn half_to_float(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u32) << 16u32
+    let exp = (bits >> 10u32) & 0x1fu32
+    let mant = bits & 0x03ffu32
+    if exp == 31u32 { return std.f32.from_bits(sign | 0x7f80_0000u32 | (mant << 13u32)) }
+    if exp != 0u32 { return std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32)) }
+    if mant == 0u32 { return std.f32.from_bits(sign) }
+    let shift = mant.leading_zeros() - 21u32
+    std.f32.from_bits(sign | ((127u32 - 14u32 - shift) << 23u32) | (((mant << (shift + 1u32)) & 0x03ffu32) << 13u32))
+}
+
+@inline
+priv fn word_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+/// Nine vectors for every record. `now` is the frame that drew last. A record keeps the frame it
+/// was traced in, of which its age comes.
+@overflow(wrap)
+pub fn unpack_probes(bytes: [u8], now: u32) -> Vec<f32> {
+    let count = bytes.len() / PROBE_RECORD_BYTES
+    let out = Vec.with_capacity<f32>(count * PROBE_RECORD_FLOATS)
+    for i in 0u64..count {
+        let words = [0u32; 16]
+        for k in 0u64..16u64 { words[k] = word_at(bytes, i * PROBE_RECORD_BYTES + 4u64 * k) }
+        // Halves of the words from the fifth on.
+        let h = [0.0f32; 24]
+        for k in 0u64..12u64 {
+            h[2u64 * k] = half_to_float(words[k + 4u64] & 0xffffu32)
+            h[2u64 * k + 1u64] = half_to_float(words[k + 4u64] >> 16u32)
+        }
+        let meta = words[3]
+        let valid = (meta & 1u32).to_f32()
+        let rays = ((meta >> 1u32) & 0x3ffu32).to_f32()
+        let age = ((now - (meta >> 11u32)) & 0x1ffu32).to_f32()
+        let balance = (meta.to_i32() >> 20i32).to_f32() / 2047.0f32
+        let record = [
+            h[0], h[1], h[2], 1.0f32,
+            h[4], h[5], h[6], balance,
+            h[8], h[9], h[10], 0.0f32,
+            h[3], h[7], h[11], 0.0f32,
+            std.f32.from_bits(words[0]), std.f32.from_bits(words[1]), std.f32.from_bits(words[2]), valid,
+            h[12], h[13], h[14], age,
+            h[15], h[16], h[17], rays,
+            h[18], h[19], h[20], 0.0f32,
+            h[21], h[22], h[23], 0.0f32,
+        ]
+        for v in record { out.push(v) }
+    }
+    out
+}
+
+// Lamps
+
+/// Whether two lamps shine from one place the same way, up to a part of their light.
+pub fn same_lamp_light(a: art.RadianceLight, b: art.RadianceLight, part: f32) -> bool {
+    if far_apart(a.pos_radius, b.pos_radius) >= 0.0025f32 { return false }
+    let c = pe_math.Vec4.from_array(a.color_watts).truncate().scale(a.color_watts[3])
+    let d = pe_math.Vec4.from_array(b.color_watts).truncate().scale(b.color_watts[3])
+    c.sub(d).abs().max_element() <= part * pe_math.f32_max(c.max_element(), d.max_element())
+        && far_apart(a.direction, b.direction) < 1.0e-4f32
+        && far_apart(a.cone, b.cone) < 1.0e-4f32
+}
+
+/// The square of the distance between two of a lamp's rows.
+@inline
+priv fn far_apart(a: [f32; 4], b: [f32; 4]) -> f32 { pe_math.Vec4.from_array(a).sub(pe_math.Vec4.from_array(b)).length_squared() }
+
+/// Whether nobody would see bounced light change from one lamp to the other.
+pub fn bounce_alike(a: art.RadianceLight, b: art.RadianceLight) -> bool { same_lamp_light(a, b, 0.03f32) }
+
+/// Two lists of lamps beside each other. Kept for the room they have.
+pub struct LampMatch {
+    /// Lamps that only one of the two has: those that went, then those that came. Lamps
+    /// without light are none.
+    pub changed: Vec<art.RadianceLight> = Vec.new<art.RadianceLight>()
+    /// For each lamp of the new list the one of the old list that it is the same as.
+    pub was: Vec<Option<u64>> = Vec.new<Option<u64>>()
+    left: Vec<bool> = Vec.new<bool>()
+}
+
+pub fn LampMatch.new() -> LampMatch { LampMatch {} }
+
+/// A list in another order has the same lamps.
+pub fn LampMatch.follow(mut m: LampMatch, old: [art.RadianceLight], now: [art.RadianceLight], same: |art.RadianceLight, art.RadianceLight| -> bool) {
+    m.changed.clear()
+    m.was.clear()
+    m.left.clear()
+    for _ in 0u64..old.len() { m.left.push(true) }
+    // Lamps that came or went shift all those behind them by as much.
+    let offset = 0i64
+    for i in 0u64..now.len() {
+        let near = i.to_i64() + offset
+        let found: Option<u64> = .None
+        if near >= 0i64 && near.to_u64() < old.len() && same(old[near.to_u64()], now[i]) {
+            found = .Some(near.to_u64())
+        } else {
+            for k in 0u64..old.len() {
+                if same(old[k], now[i]) {
+                    found = .Some(k)
+                    break
+                }
+            }
+        }
+        if found is .Some(k) {
+            offset = k.to_i64() - i.to_i64()
+            m.left[k] = false
+        }
+        m.was.push(found)
+    }
+    for k in 0u64..old.len() { if m.left[k] && old[k].color_watts[3] != 0.0f32 { m.changed.push(old[k]) } }
+    for i in 0u64..now.len() { if m.was[i] is .None && now[i].color_watts[3] != 0.0f32 { m.changed.push(now[i]) } }
+}
+
+/// Metres past a lamp's own reach where its bounced light still matters, per level.
+pub const LAMP_BOUNCE_METRES: [f32; 3] = [9.0f32, 6.0f32, 20.0f32]
+/// The most that a lamp in one place may change for the probes to follow without starting again.
+/// So few rays as a restart takes would show more than such a step.
+pub const LAMP_FADE_PART: f32 = 0.25f32
+
+/// Restart the probes that these lamps reach.
+pub fn wake_lamp_probes(mut grids: ProbeGrids, lamps: [art.RadianceLight]) {
+    let done: Vec<(pe_math.Vec4, u8)> = []
+    for i in 0u64..lamps.len() {
+        let fades = for k in 0u64..lamps.len() {
+            if k != i && same_lamp_light(lamps[k], lamps[i], LAMP_FADE_PART) { break true }
+        } else { false }
+        let samples = if fades { SAMPLES_DRIFT } else { SAMPLES_CHANGED }
+        let source = pe_math.Vec4.from_array(lamps[i].pos_radius)
+        // A lamp that fades is here as it was and as it is. Its probes wake once.
+        let again = false
+        for v in done { if v.0 == source && v.1 <= samples { again = true } }
+        if again { continue }
+        done.push((source, samples))
+        let p = source.truncate()
+        for k in 0u64..3u64 { grids.wake(k, p, p, source.w + LAMP_BOUNCE_METRES[k], samples) }
+    }
+}
+
+// Boxes
+
+/// Samples that probes go back to beside a box and farther off, when it comes,
+/// goes, jumps or stops, and while it moves.
+pub const BOX_PLACED: [u8; 2] = [SAMPLES_NEAR, SAMPLES_AROUND]
+pub const BOX_MOVING: [u8; 2] = [SAMPLES_BESIDE, SAMPLES_PASSING]
+/// Wide wakes of one grid in a frame above which they become one.
+priv const WAKE_REGIONS: u64 = 8u64
+/// More boxes than this that come and go at once are a change of scene.
+pub const BOX_CROWD: u64 = 200u64
+/// Frames of extra rays around a lamp that went out.
+pub const LAMP_GLOW_FRAMES: u32 = 30u32
+
+@derive(Copy, Eq, Show)
+pub struct BoxSpan {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+}
+
+@derive(Copy)
+priv struct WakeRegion {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    margin: f32
+}
+
+/// Wide wakes that wait until all are known, per level.
+priv struct WakeRegions { levels: [Vec<WakeRegion>; 3] }
+
+priv fn WakeRegions.add(mut r: WakeRegions, grids: ProbeGrids, k: u64, lo: pe_math.Vec3, hi: pe_math.Vec3, margin: f32) {
+    if grids.reaches(k, lo, hi, margin) { r.levels[k].push(WakeRegion { lo, hi, margin }) }
+}
+
+/// Restart the probes near boxes that came, went or moved. A person changes
+/// the light within a step. A large object also changes what a room or a
+/// street receives, and the ground its shadow falls on. Many of those wake
+/// nearly every probe around them, so then one region around them all does.
+/// `samples` is `BOX_PLACED` or `BOX_MOVING`, `sun` points to the sun, and `floor` answers with
+/// the height of the ground at x and z.
+pub fn wake_box_probes(mut grids: ProbeGrids, boxes: [BoxSpan], samples: [u8; 2], sun: pe_math.Vec3, floor: |f32, f32| -> f32) {
+    let regions = WakeRegions { levels: [[], [], []] }
+    for v in boxes {
+        let (lo, hi) = (v.lo, v.hi)
+        let half = hi.sub(lo).length() * 0.5f32
+        for k in 0u64..3u64 {
+            if half >= [0.4f32, 0.0f32, 2.0f32][k] { grids.wake(k, lo, hi, grids.levels[k].step.x, samples[0]) }
+        }
+        if half < 1.2f32 { continue }
+        regions.add(grids, 1u64, lo, hi, 12.0f32)
+        regions.add(grids, 0u64, lo, hi, 4.0f32 * half + 10.0f32)
+        if half > 4.0f32 { regions.add(grids, 2u64, lo, hi, 2.0f32 * half + grids.levels[2].step.x) }
+        if !(sun.y > 0.05f32) { continue }
+        let c = lo.add(hi).scale(0.5f32)
+        let length = pe_math.f32_clamp((c.y - floor(c.x, c.z)) / sun.y, 0.0f32, 60.0f32)
+        let steps = pe_math.f32_min(std.f32.ceil(length / pe_math.f32_max(half, 2.0f32)), 8.0f32)
+        for i in 1u32..steps.to_u32() + 1u32 {
+            let p = c.sub(sun.scale(length).scale(i.to_f32()).div(pe_math.Vec3.splat(steps)))
+            for k in 0u64..2u64 { regions.add(grids, k, p, p, half + grids.levels[k].step.x) }
+        }
+    }
+    for k in 0u64..3u64 {
+        let list = regions.levels[k].view_of()
+        if list.len() <= WAKE_REGIONS {
+            for v in list { grids.wake(k, v.lo, v.hi, v.margin, samples[1]) }
+            continue
+        }
+        let lo = less_by(list[0].lo, list[0].margin)
+        let hi = more_by(list[0].hi, list[0].margin)
+        for v in list {
+            lo = lo.min(less_by(v.lo, v.margin))
+            hi = hi.max(more_by(v.hi, v.margin))
+        }
+        grids.wake(k, lo, hi, 0.0f32, samples[1])
+    }
+}
+
+@derive(Copy)
+priv struct GoingBox {
+    at: u32
+    still: u8
+}
+
+/// Boxes on the move, with the frames since their last step.
+pub struct GoingBoxes {
+    list: Vec<GoingBox> = Vec.new<GoingBox>()
+    before: Vec<GoingBox> = Vec.new<GoingBox>()
+}
+
+/// Frames without a step after which a box has stopped. A slow one does
+/// not take a step that counts in every frame.
+pub const GOING_STOP: u8 = 8u8
+
+pub fn GoingBoxes.new() -> GoingBoxes { GoingBoxes {} }
+
+/// `steps` are the boxes that moved a short way, in order. `now` gives a
+/// box's index in this frame, if it is still there and did not jump.
+/// Adds those that stopped to `stopped`.
+pub fn GoingBoxes.step(mut g: GoingBoxes, mut stopped: Vec<u32>, steps: [u32], now: |u32| -> Option<u32>) {
+    std.mem.swap(mut g.before, mut g.list)
+    g.list.clear()
+    for at in steps { g.list.push(GoingBox { at, still: 0u8 }) }
+    for v in g.before {
+        if now(v.at) is .Some(at) {
+            if holds_sorted(steps, at) { continue }
+            if v.still + 1u8 >= GOING_STOP { stopped.push(at) } else { g.list.push(GoingBox { at, still: v.still + 1u8 }) }
+        }
+    }
+}
+
+/// Whether a list in rising order has this number.
+priv fn holds_sorted(list: [u32], v: u32) -> bool {
+    let (from, to) = (0u64, list.len())
+    while from < to {
+        let mid = (from + to) / 2u64
+        if list[mid] < v { from = mid + 1u64 } else { to = mid }
+    }
+    from < list.len() && list[from] == v
+}
+
+/// Boxes whose entity the traced rows replace get a negative
+/// emission, which traced probe rays skip. Lamp visibility reads them all.
+/// `covered` holds the tags of those entities in rising order.
+pub fn cover_boxes(mut boxes: [art.BoxProxy], covered: [u32]) {
+    if covered.is_empty() { return }
+    for p in mut boxes {
+        if p.min[3] >= 0.0f32 && holds_sorted(covered, p.min[3].to_u32()) { p.max[3] = -1.0f32 - p.max[3] }
+    }
+}
+
+/// The owners of boxes, which are the runs of the same tag.
+pub fn box_owners(mut out: Vec<art.BoxModel>, boxes: [art.BoxProxy]) {
+    out.clear()
+    let start = 0u64
+    for i in 0u64..boxes.len() {
+        if i + 1u64 < boxes.len() && boxes[i].min[3] == boxes[i + 1u64].min[3] { continue }
+        out.push(art.BoxModel { key: boxes[start].min[3].to_i32().to_u32(), boxes: (i + 1u64 - start).to_u32() })
+        start = i + 1u64
+    }
+}
+
+/// Finds a box among others by all of its bits.
+priv struct BoxCounts {
+    /// One more than the place of a box, or zero, by its mark
+    slots: Vec<u32>
+    /// How many more there are of the box that stands in that slot
+    counts: Vec<u32>
+}
+
+/// The slot that holds a box like `b` of `boxes`, or the free one where it belongs.
+@overflow(wrap)
+priv fn BoxCounts.slot(c: BoxCounts, boxes: [art.BoxProxy], b: art.BoxProxy) -> u64 {
+    let mask = c.slots.len() - 1u64
+    let at = art.row_mark(b) & mask
+    while c.slots[at] != 0u32 && !art.same_row(boxes[(c.slots[at] - 1u32).to_u64()], b) { at = (at + 1u64) & mask }
+    at
+}
+
+/// The boxes that only one of two lists has. Things that come and go at several
+/// places of a list leave everything between them as it was.
+pub fn boxes_came_or_went(mut out: Vec<art.BoxProxy>, old: [art.BoxProxy], now: [art.BoxProxy]) {
+    out.clear()
+    if old.is_empty() || now.is_empty() {
+        art.push_rows(mut out, old)
+        art.push_rows(mut out, now)
+        return
+    }
+    let room = 16u64
+    while room < 2u64 * old.len() { room *= 2u64 }
+    let left = BoxCounts { slots: Vec.filled<u32>(room, 0u32), counts: Vec.filled<u32>(room, 0u32) }
+    for i in 0u64..old.len() {
+        let at = left.slot(old, old[i])
+        if left.slots[at] == 0u32 { left.slots[at] = i.to_u32() + 1u32 }
+        left.counts[at] += 1u32
+    }
+    for b in now {
+        let at = left.slot(old, b)
+        if left.counts[at] > 0u32 { left.counts[at] -= 1u32 } else { out.push(b) }
+    }
+    for b in old {
+        let at = left.slot(old, b)
+        if left.counts[at] > 0u32 {
+            left.counts[at] -= 1u32
+            out.push(b)
+        }
+    }
+}
+
+// Which boxes are traced
+
+/// Minimum dynamic box proxies always reserved for moving actors/visuals so
+/// dense static scenery never starves moving-actor bounce light to zero.
+pub const LEAST_DYNAMIC_BOXES: u64 = 2_048u64
+/// Maximum static proxies admitted into the static prefix of the occluder
+/// partition while preserving at least twice `LEAST_DYNAMIC_BOXES` dynamic rows.
+pub const MOST_STATIC_BOXES: u64 = (BOX_ROWS - LEAST_DYNAMIC_BOXES * 2u64) / 2u64
+/// Models stand in the bounce light as several boxes a piece until there are
+/// this many. What is left of the budget takes the others, with one box each.
+pub const SPLIT_BOXES: u64 = 40_960u64
+
+/// The boxes that may move, given the number of static ones and of
+/// extra boxes in a frame. Never drops below `LEAST_DYNAMIC_BOXES`.
+pub fn dynamic_box_budget(static_boxes: u64, extra_boxes: u64) -> u64 {
+    let most = BOX_ROWS - LEAST_DYNAMIC_BOXES * 2u64
+    let static_rows = if static_boxes == 0u64 { 0u64 } else if static_boxes >= most { most } else { std.num.min(2u64 * static_boxes - 1u64, most) }
+    let room = (BOX_ROWS - static_rows + 1u64) / 2u64
+    std.num.max(std.u64.saturating_sub(room, extra_boxes), LEAST_DYNAMIC_BOXES)
+}
+
+/// Select up to `limit` highest-priority box proxies around `focus` by solid
+/// angle (radius / distance) and emission boost, returning kept indices in
+/// ascending original order for deterministic trees and diffing.
+/// `keys` is kept for the room it has.
+pub fn prioritize_boxes(mut out: Vec<u32>, mut keys: Vec<u64>, boxes: [art.BoxProxy], focus: pe_math.Vec3, limit: u64) {
+    out.clear()
+    if limit == 0u64 { return }
+    if boxes.len() <= limit {
+        for i in 0u64..boxes.len() { out.push(i.to_u32()) }
+        return
+    }
+    keys.clear()
+    keys.reserve(boxes.len())
+    for i in 0u64..boxes.len() {
+        // No score is below zero, so their bits are in the same order. The first box goes
+        // before one with the same score.
+        let bits = std.f32.to_bits(box_score(boxes[i], focus))
+        keys.push(((0xffff_ffffu32 - bits).to_u64() << 32u64) | i)
+    }
+    art.select_nth<u64>(mut keys.slice_mut(0u64, keys.len()), limit, |a: u64, b: u64| -> bool { a < b })
+    for v in keys.view_of()[..limit] { out.push((v & 0xffff_ffffu64).to_u32()) }
+    let kept = out.view_of_mut()
+    kept.sort_u32()
+}
+
+priv fn box_score(p: art.BoxProxy, focus: pe_math.Vec3) -> f32 {
+    let (lo, hi) = (xyz_of(p.min), xyz_of(p.max))
+    let half = hi.sub(lo).abs().scale(0.5f32)
+    let outside = focus.sub(lo.add(hi).scale(0.5f32)).abs().sub(half).max(pe_math.Vec3.zero())
+    let radius = pe_math.f32_max(half.length(), 0.05f32)
+    let emit = pe_math.f32_max(pe_math.f32_max(p.max[3], -1.0f32 - p.max[3]), 0.0f32)
+    let score = (radius / (outside.length() + 0.5f32)) * (1.0f32 + pe_math.f32_min(emit, 16.0f32) * 0.25f32)
+    if std.f32.is_finite(score) { score } else { 0.0f32 }
+}
+
+/// A place that a box does not have.
+priv const LEFT_OUT: u32 = 0xffff_ffffu32
+/// Metres that the focus moves before the boxes are ranked again. The rows are
+/// for thousands of boxes, so the ones that would change places are far or tiny.
+priv const RANK_STEP: f32 = 4.0f32
+
+/// The moving boxes that are traced, when there are more of them than rows.
+pub struct ChosenBoxes {
+    /// Whether they all are
+    pub all: bool = false
+    /// The indices of those that are traced, if not all are
+    pub kept: Vec<u32> = Vec.new<u32>()
+    /// Place of each box among the traced ones now and in the frame before,
+    /// `LEFT_OUT` for one left out. Empty if all of them are in.
+    now: Vec<u32> = Vec.new<u32>()
+    before: Vec<u32> = Vec.new<u32>()
+    focus: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    limit: u64 = 0u64
+    keys: Vec<u64> = Vec.new<u64>()
+}
+
+pub fn ChosenBoxes.new() -> ChosenBoxes { ChosenBoxes {} }
+
+pub fn ChosenBoxes.follow(mut c: ChosenBoxes, list: [art.BoxProxy], focus: pe_math.Vec3, limit: u64) {
+    c.all = list.len() <= limit
+    if c.all {
+        c.kept.clear()
+        c.now.clear()
+        return
+    }
+    if c.now.len() == list.len() && c.limit == limit && c.focus.distance(focus) <= RANK_STEP { return }
+    prioritize_boxes(mut c.kept, mut c.keys, list, focus, limit)
+    c.now.clear()
+    c.now.reserve(list.len())
+    for _ in 0u64..list.len() { c.now.push(LEFT_OUT) }
+    for to in 0u64..c.kept.len() { c.now[c.kept[to].to_u64()] = to.to_u32() }
+    c.focus = focus
+    c.limit = limit
+}
+
+/// Fill `out` with the boxes that are traced.
+pub fn ChosenBoxes.pick(c: ChosenBoxes, mut out: Vec<art.BoxProxy>, list: [art.BoxProxy]) {
+    out.clear()
+    if c.all {
+        art.push_rows(mut out, list)
+        return
+    }
+    out.reserve(c.kept.len())
+    for i in c.kept { out.push(list[i.to_u64()]) }
+}
+
+@inline
+priv fn place_in(places: [u32], i: u64) -> Option<u64> {
+    if places.is_empty() { return .Some(i) }
+    if i >= places.len() || places[i] == LEFT_OUT { .None } else { .Some(places[i].to_u64()) }
+}
+
+/// Where a box is among the traced ones.
+@inline
+pub fn ChosenBoxes.place(c: ChosenBoxes, i: u64) -> Option<u64> { place_in(c.now, i) }
+
+/// Its place in the frame before and in this one, if it is traced in both.
+@inline
+pub fn ChosenBoxes.both(c: ChosenBoxes, i: u64) -> Option<(u64, u64)> {
+    if place_in(c.before, i) is .Some(was) { if place_in(c.now, i) is .Some(is_at) { return .Some((was, is_at)) } }
+    .None
+}
+
+/// Whether it is traced in one of them.
+@inline
+pub fn ChosenBoxes.any(c: ChosenBoxes, i: u64) -> bool { place_in(c.now, i) is .Some(_) || place_in(c.before, i) is .Some(_) }
+
+/// Rank the boxes in the next `follow`, however near the last focus was.
+pub fn ChosenBoxes.forget(mut c: ChosenBoxes) { c.now.clear() }
+
+/// The end of a frame.
+pub fn ChosenBoxes.keep(mut c: ChosenBoxes) {
+    c.before.clear()
+    c.before.append_copy(c.now)
+}
+
+// The sky
+
+/// Places in the frame that no other file names.
+pub const OFF_FRAME_CLOUD_SHAPE: u64  = 28128u64
+pub const OFF_FRAME_CLOUD_DETAIL: u64 = 28144u64
+pub const OFF_FRAME_CLOUD_LIGHT: u64  = 28160u64
+pub const OFF_FRAME_CLOUD_MOTION: u64 = 28176u64
+pub const OFF_FRAME_CLOUD_CTRL: u64   = 28192u64
+
+/// Cloud shadows that jump farther than this in a frame lie on other ground.
+pub const CLOUD_LEAP: f32 = 80.0f32
+
+@inline
+pub fn FrameBlock.read_word(f: FrameBlock, at: u64) -> u32 { word_at(f.bytes, at) }
+@inline
+pub fn FrameBlock.read_float(f: FrameBlock, at: u64) -> f32 { std.f32.from_bits(word_at(f.bytes, at)) }
+@inline
+pub fn FrameBlock.read_row(f: FrameBlock, at: u64) -> pe_math.Vec4 {
+    pe_math.vec4(f.read_float(at), f.read_float(at + 4u64), f.read_float(at + 8u64), f.read_float(at + 12u64))
+}
+
+priv fn watch(mut out: Vec<Watched>, values: [f32], least: f32) { for now in values { out.push(Watched { now, least }) } }
+
+/// A hundredth of the strongest of three colours.
+priv fn colour_step(v: pe_math.Vec4) -> f32 { 0.01f32 * pe_math.f32_max(v.truncate().abs().max_element(), 0.02f32) }
+
+/// A hundredth of one value.
+priv fn value_step(v: f32) -> f32 { 0.01f32 * pe_math.f32_max(std.f32.abs(v), 0.02f32) }
+
+/// What lights the whole field, each value with the smallest change that
+/// matters. Colours count relative to themselves, so dusk is as smooth as noon.
+pub fn watched_light(mut out: Vec<Watched>, f: FrameBlock) {
+    out.clear()
+    let sun = f.read_row(OFF_FRAME_SUN)
+    watch(mut out, [sun.x, sun.y, sun.z], 0.002f32)
+    watch(mut out, [sun.w], value_step(sun.w))
+    for at in [OFF_FRAME_DIRECT, OFF_FRAME_ZENITH, OFF_FRAME_LAND] {
+        let c = f.read_row(at)
+        watch(mut out, [c.x, c.y, c.z], colour_step(c))
+    }
+    let weather = f.read_row(OFF_FRAME_WEATHER)
+    watch(mut out, [weather.y, weather.z], 0.01f32)
+    watch(mut out, [weather.w], 0.05f32)
+    let sky = f.read_row(OFF_FRAME_SKY)
+    watch(mut out, [sky.x], 0.1f32)
+    watch(mut out, [sky.y], 0.002f32)
+    watch(mut out, [sky.z], value_step(sky.z))
+    watch(mut out, [sky.w], 0.1f32)
+    watch(mut out, f.read_row(OFF_FRAME_STORM).to_array(), 0.01f32)
+    for i in 0u64..5u64 {
+        let c = f.read_row(OFF_FRAME_GROUND + 16u64 * i)
+        watch(mut out, [c.x, c.y, c.z], colour_step(c))
+    }
+    let step = colour_step(f.read_row(OFF_FRAME_SKY_DIFFUSE))
+    for i in 0u64..9u64 {
+        let c = f.read_row(OFF_FRAME_SKY_DIFFUSE + 16u64 * i)
+        watch(mut out, [c.x, c.y, c.z], step)
+    }
+    watch(mut out, f.read_row(OFF_FRAME_CLOUD_SHAPE).to_array(), 0.01f32)
+    watch(mut out, [f.read_word(OFF_FRAME_CLOUD_CTRL).to_f32(), f.read_word(OFF_FRAME_CLOUD_CTRL + 4u64).to_f32()], 0.1f32)
+    watch(mut out, [f.read_float(OFF_FRAME_CLOUD_LIGHT + 8u64)], 0.01f32)
+}
+
+/// Whether a row of the frame changed by more than `by`, once `less` is taken from its last number.
+priv fn row_jumped(f: FrameBlock, last: FrameBlock, at: u64, by: f32, less: f32) -> bool {
+    let d = f.read_row(at).sub(pe_math.vec4(0.0f32, 0.0f32, 0.0f32, less)).sub(last.read_row(at)).abs()
+    pe_math.f32_max(d.x, pe_math.f32_max(d.y, pe_math.f32_max(d.z, d.w))) > by
+}
+
+/// Whether the light of the whole scene is another one than in the last frame.
+/// A clock changes the sky a little in every frame, which is up to `watched_light`.
+pub fn light_jumped(f: FrameBlock, last: FrameBlock) -> bool {
+    for i in 0u64..GLOBAL_MAX_AIR_CELLS {
+        let at = OFF_FRAME_AIR + 64u64 * i + 28u64
+        if std.f32.abs(f.read_float(at) - last.read_float(at)) > 0.035f32 { return true }
+    }
+    let rise = f.read_float(OFF_FRAME_ORIGIN + 4u64) - last.read_float(OFF_FRAME_ORIGIN + 4u64)
+    let switches = f.read_word(OFF_FRAME_CLOUD_CTRL) != last.read_word(OFF_FRAME_CLOUD_CTRL)
+        || f.read_word(OFF_FRAME_CLOUD_CTRL + 4u64) != last.read_word(OFF_FRAME_CLOUD_CTRL + 4u64)
+        || (f.read_word(OFF_FRAME_CLOUD_CTRL + 12u64) & 2u32) != (last.read_word(OFF_FRAME_CLOUD_CTRL + 12u64) & 2u32)
+    row_jumped(f, last, OFF_FRAME_SUN, 0.012f32, 0.0f32) || row_jumped(f, last, OFF_FRAME_DIRECT, 0.02f32, 0.0f32)
+        || row_jumped(f, last, OFF_FRAME_WEATHER, 0.12f32, rise)
+        || row_jumped(f, last, OFF_FRAME_CLOUD_SHAPE, 0.04f32, 0.0f32) || switches
+        || row_jumped(f, last, OFF_FRAME_SKY, 0.015f32, 0.0f32) || row_jumped(f, last, OFF_FRAME_ZENITH, 0.015f32, 0.0f32)
+}
+
+/// Metres that the wind has carried the clouds, whose shadows then fall elsewhere.
+pub fn cloud_travel(f: FrameBlock) -> pe_math.Vec2 {
+    if f.read_word(OFF_FRAME_CLOUD_CTRL) == 0u32 || f.read_word(OFF_FRAME_CLOUD_CTRL + 4u64) == 0u32 { return pe_math.Vec2.zero() }
+    let (wind, seconds) = (f.read_float(OFF_FRAME_WEATHER), f.read_float(OFF_FRAME_EYE + 12u64))
+    pe_math.vec2(
+        f.read_float(OFF_FRAME_CLOUD_MOTION) * wind * seconds,
+        f.read_float(OFF_FRAME_CLOUD_MOTION + 4u64) * wind * seconds,
+    )
+}
