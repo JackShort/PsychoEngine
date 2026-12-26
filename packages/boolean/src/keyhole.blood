@@ -1,0 +1,128 @@
+// A changed port of `polygon_earclip_keyhole.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Joins a hole to the ring around it by a bridge without width, so that every ring that is left can
+/// be cut ear by ear. A ring whose box shows that no corner of it can carry the bridge is skipped.
+namespace boolean
+
+/// Where the edge to the right of `v` is at the height of `start`, or not a number if it does not
+/// cross it upwards. `on_top` is 1 if `start` is the top of its hole and -1 if it is the bottom.
+@deterministic
+fn EarClip.cross_at(e: EarClip, v: u64, start: DVec2, on_top: i32) -> f64 {
+    let p = e.polygon[v].pos
+    let r = e.polygon[e.polygon[v].right].pos
+    let eps = e.epsilon
+    if std.f64.abs(p.y - start.y) <= eps { return if r.y <= start.y + eps || on_top == 1 { NAN } else { p.x } }
+    if !(p.y < start.y - eps) { return NAN }
+    if r.y > start.y + eps { return p.x + (start.y - p.y) * (r.x - p.x) / (r.y - p.y) }
+    if r.y < start.y - eps || on_top == -1 { NAN } else { r.x }
+}
+
+@deterministic
+fn EarClip.cut_keyhole(mut e: EarClip, hole: Hole) {
+    let start = hole.start
+    let from = e.polygon[start].pos
+    let on_top: i32 = if from.y >= hole.bbox.max.y - e.epsilon { 1 } else if from.y <= hole.bbox.min.y + e.epsilon { -1 } else { 0 }
+    let (connector, ring) = (NOWHERE, NOWHERE)
+    let slack = 2.0 * std.f64.abs(e.epsilon) + 1.0e-9 * (1.0 + std.f64.abs(from.y))
+    let verts: Vec<u64> = []
+    for k in 0..e.outers.len() {
+        let outer = e.outers[k]
+        if outer.bbox.min.y > from.y + slack || outer.bbox.max.y < from.y - slack { continue }
+        if !e.loop_verts(outer.start, mut verts) { continue }
+        for edge in verts {
+            let x = e.cross_at(edge, from, on_top)
+            if std.f64.is_finite(x) && e.inside_edge(start, edge, true) && e.is_closer(edge, connector, DVec2.new(x, from.y)) {
+                connector = edge
+                ring = k
+            }
+        }
+    }
+    if connector == NOWHERE {
+        e.simples.push(start)
+        return
+    }
+    let (bridge, on) = e.find_closer_bridge(start, connector, ring)
+    e.join_polygons(start, bridge)
+    // The corners of the hole are on that ring from here on.
+    e.outers[on].bbox.grow(hole.bbox.min)
+    e.outers[on].bbox.grow(hole.bbox.max)
+}
+
+/// True if `edge`, which is hit at `at`, lies nearer than the edge found before.
+@deterministic
+fn EarClip.is_closer(e: EarClip, edge: u64, before: u64, at: DVec2) -> bool {
+    if before == NOWHERE { return true }
+    let b = e.polygon[before].pos
+    if ccw(at, b, e.polygon[e.polygon[before].right].pos, e.epsilon) == 1 { return true }
+    if b.y < e.polygon[edge].pos.y { e.inside_edge(edge, before, false) } else { !e.inside_edge(before, edge, false) }
+}
+
+/// The corner to join `start` to, and its ring: one end of `edge`, or a corner that points inwards
+/// and lies between the two.
+@deterministic
+fn EarClip.find_closer_bridge(e: EarClip, start: u64, edge: u64, edge_ring: u64) -> (u64, u64) {
+    let from = e.polygon[start].pos
+    let edge_right = e.polygon[edge].right
+    let (tail, head) = (e.polygon[edge].pos, e.polygon[edge_right].pos)
+    let connector = if tail.x < from.x { edge_right } else if head.x < from.x { edge } else if head.y - from.y > from.y - tail.y { edge } else { edge_right }
+    if std.f64.abs(e.polygon[connector].pos.y - from.y) <= e.epsilon { return (connector, edge_ring) }
+    let above: f64 = if e.polygon[connector].pos.y > from.y { 1.0 } else { -1.0 }
+
+    let eps = std.f64.abs(e.epsilon)
+    let slack = 2.0 * eps + 1.0e-9 * (1.0 + std.f64.abs(from.x) + std.f64.abs(from.y))
+    let ring = edge_ring
+    let verts: Vec<u64> = []
+    for k in 0..e.outers.len() {
+        let box = e.outers[k].bbox
+        if box.max.x < from.x - slack || (above > 0.0 && box.max.y < from.y - slack) || (above < 0.0 && box.min.y > from.y + slack) { continue }
+        if is_outside(box, from, e.polygon[connector].pos - from, above, eps) { continue }
+        if !e.loop_verts(e.outers[k].start, mut verts) { continue }
+        for v in verts {
+            let vp = e.polygon[v].pos
+            let cp = e.polygon[connector].pos
+            let inside = above * ccw(from, vp, cp, e.epsilon).to_f64()
+            if vp.x > from.x - e.epsilon && vp.y * above > from.y * above - e.epsilon
+                && (inside > 0.0 || (inside == 0.0 && vp.x < cp.x && vp.y * above < cp.y * above))
+                && e.inside_edge(v, edge, true) && e.is_reflex(v) {
+                connector = v
+                ring = k
+            }
+        }
+    }
+    (connector, ring)
+}
+
+/// True if the whole box is clearly on the outer side of the bridge `v2`. The area that the bridge
+/// spans with a point is linear in the point, so a corner of the box has the largest. The margin
+/// covers the rounding, and very small and very large sizes are left to the exact walk.
+@deterministic
+priv fn is_outside(box: Rect, from: DVec2, v2: DVec2, above: f64, eps: f64) -> bool {
+    let v2_len = std.f64.sqrt(v2.x * v2.x + v2.y * v2.y)
+    let best = -INFINITY
+    let dist = v2_len
+    let corners: [DVec2; 4] = [box.min, DVec2.new(box.max.x, box.min.y), DVec2.new(box.min.x, box.max.y), box.max]
+    for i in 0..4 {
+        let v1 = corners[i] - from
+        best = high(best, above * (v1.x * v2.y - v1.y * v2.x))
+        dist = high(dist, std.f64.sqrt(v1.x * v1.x + v1.y * v1.y))
+    }
+    v2_len >= 1.0e-60 && dist <= 1.0e60 && eps <= 1.0e60 && best < -(dist * eps + 1.0e-9 * dist * v2_len)
+}
+
+/// Doubles both corners and links the two rings into one.
+@deterministic
+fn EarClip.join_polygons(mut e: EarClip, start: u64, connector: u64) {
+    let new_start = e.polygon.len()
+    e.polygon.push(e.polygon[start])
+    let new_connector = e.polygon.len()
+    e.polygon.push(e.polygon[connector])
+    e.polygon[e.polygon[start].right].left = new_start
+    e.polygon[e.polygon[connector].left].right = new_connector
+    e.link(start, connector)
+    e.link(new_connector, new_start)
+    e.clip_if_degenerate(start)
+    e.clip_if_degenerate(new_start)
+    e.clip_if_degenerate(connector)
+    e.clip_if_degenerate(new_connector)
+}

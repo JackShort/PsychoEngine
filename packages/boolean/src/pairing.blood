@@ -1,0 +1,167 @@
+// A changed port of `robust/pairing.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Where more than two triangles meet in an edge, its points are doubled, so that every edge has two
+/// triangles again. Each triangle is paired with the one that it encloses solid with.
+namespace boolean
+
+/// More than two triangles around an edge.
+struct Knot {
+    halves: Vec<Half>
+    /// Pairs across what is empty instead.
+    flip: bool
+}
+
+/// The number of the copy of its point that each corner takes.
+struct Trial {
+    copies: Vec<u32>
+    /// Which knots came apart, and whether all edges have two triangles.
+    parted: Vec<bool>
+    whole: bool
+}
+
+/// The most ways to pair that are tried.
+priv const MOST_TRIALS: u64 = 4
+
+/// The copy that each corner takes, or nothing if no point needs to be doubled or no way works.
+@deterministic
+priv fn plan_copies(points: Vec<Point>, tris: [[u32; 3]]) -> Option<Vec<u32>> {
+    let halves: Vec<Half> = Vec.with_capacity(3 * tris.len)
+    for t in 0..tris.len {
+        for i in 0u64..3 {
+            let (a, b) = (tris[t][i], tris[t][(i + 1) % 3])
+            if a == b { return .None }
+            halves.push(Half.new(a, b, 3 * t + i, tris[t][(i + 2) % 3]))
+        }
+    }
+    halves.sort_unstable()
+    let base: Vec<u64> = Vec.filled(3 * tris.len, NOWHERE)
+    let knots: Vec<Knot> = []
+    let runs = runs_of(halves)
+    for r in 1..runs.len() {
+        let (from, to) = (runs[r - 1], runs[r])
+        if to - from == 2 {
+            let (a, b) = (halves[from], halves[from + 1])
+            if a.is_forward() == b.is_forward() { return .None }
+            base[a.id()] = b.id()
+            base[b.id()] = a.id()
+            continue
+        }
+        if (to - from) % 2 != 0 { return .None }
+        knots.push(Knot { halves: [halves[i] for i in from..to], flip: false })
+    }
+    if knots.is_empty() { return .None }
+    let left = MOST_TRIALS
+    while left > 0 {
+        left -= 1
+        let .Some(trial) = try_pairs(points, tris, base, knots) else { return .None }
+        if !trial.parted.contains(false) { return settle_pairs(points, tris, base, mut knots, left, trial) }
+        let more = false
+        for i in 0..knots.len() {
+            if trial.parted[i] || knots[i].flip { continue }
+            knots[i].flip = true
+            more = true
+        }
+        if !more { return .None }
+    }
+    .None
+}
+
+/// Turns back every flip that was not needed.
+@deterministic
+priv fn settle_pairs(points: Vec<Point>, tris: [[u32; 3]], base: Vec<u64>, mut knots: Vec<Knot>, left: u64, move first: Trial) -> Option<Vec<u32>> {
+    let best: Trial = first
+    let rest = left
+    for i in 0..knots.len() {
+        if !knots[i].flip || rest == 0 { continue }
+        knots[i].flip = false
+        rest -= 1
+        if try_pairs(points, tris, base, knots) is .Some(trial) {
+            if !trial.parted.contains(false) {
+                best = trial.clone()
+                continue
+            }
+        }
+        knots[i].flip = true
+    }
+    if best.whole { .Some(best.copies.clone()) } else { .None }
+}
+
+@deterministic
+priv fn try_pairs(points: Vec<Point>, tris: [[u32; 3]], base: Vec<u64>, knots: Vec<Knot>) -> Option<Trial> {
+    let partner = base.clone()
+    for k in knots { if !k.pair(points, mut partner) { return .None } }
+    let copies = copies_from(tris, partner)
+    let edges: std.Map<(u64, u64), (u32, u32)> = std.Map.new()
+    for h in 0..3 * tris.len {
+        let (key, forward) = copied_edge(tris, copies, h)
+        if key.0 == key.1 { return .None }
+        let (a, b) = edges.get_cloned(key) ?? (0u32, 0u32)
+        edges.insert(key, if forward { (a + 1, b) } else { (a, b + 1) })
+    }
+    let parted: Vec<bool> = [k.is_parted(tris, copies, edges) for k in knots]
+    let whole = true
+    for v in edges.values_view() { if v.0 != 1 || v.1 != 1 { whole = false } }
+    .Some(Trial { copies, parted, whole })
+}
+
+/// The edge that begins at a corner, by its points and their copies, the smaller end first.
+@deterministic
+priv fn copied_edge(tris: [[u32; 3]], copies: Vec<u32>, h: u64) -> ((u64, u64), bool) {
+    let n = next_of(h)
+    let a = (tris[h / 3][h % 3].to_u64() << 32) | copies[h].to_u64()
+    let b = (tris[n / 3][n % 3].to_u64() << 32) | copies[n].to_u64()
+    if a < b { ((a, b), true) } else { ((b, a), false) }
+}
+
+@deterministic
+fn Knot.is_parted(k: Knot, tris: [[u32; 3]], copies: Vec<u32>, edges: std.Map<(u64, u64), (u32, u32)>) -> bool {
+    for h in k.halves {
+        let (a, b) = edges.get_cloned(copied_edge(tris, copies, h.id()).0) ?? (0u32, 0u32)
+        if a != 1 || b != 1 { return false }
+    }
+    true
+}
+
+/// Pairs neighbours around the edge. False if their directions do not take turns.
+@deterministic
+fn Knot.pair(k: Knot, points: Vec<Point>, mut partner: Vec<u64>) -> bool {
+    let .Some(fan) = Fan.around(points, k.halves) else { return false }
+    let n = fan.blades.len()
+    if n != k.halves.len() || fan.groups.len() != n { return false }
+    for i in 0..n {
+        let (a, b) = (fan.blades[i], fan.blades[(i + 1) % n])
+        if a.forward != k.flip { continue }
+        if b.forward == k.flip { return false }
+        partner[a.id] = b.id
+        partner[b.id] = a.id
+    }
+    for h in k.halves { if partner[h.id()] == NOWHERE { return false } }
+    true
+}
+
+/// Corners that are joined across paired edges take the same copy of their point.
+@deterministic
+priv fn copies_from(tris: [[u32; 3]], partner: Vec<u64>) -> Vec<u32> {
+    let n = 3 * tris.len
+    let sets = Sets.new(n)
+    for h in 0..n {
+        let p = partner[h]
+        if p == NOWHERE || p < h { continue }
+        sets.unite(h.to_u32(), next_of(p).to_u32())
+        sets.unite(next_of(h).to_u32(), p.to_u32())
+    }
+    let copy: Vec<u32> = Vec.filled(n, NO_POINT)
+    let next: std.Map<u32, u32> = std.Map.new()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for h in 0..n {
+        let root = sets.find(h.to_u32()).to_u64()
+        if copy[root] == NO_POINT {
+            let id = tris[h / 3][h % 3]
+            copy[root] = next.get_cloned(id) ?? 0u32
+            next.insert(id, copy[root] + 1)
+        }
+        out.push(copy[root])
+    }
+    out
+}

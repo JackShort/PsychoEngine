@@ -1,0 +1,265 @@
+// A changed port of `boolean3_kernels.rs` and `bracket.rs` of manifold-rust 0.19.10 by Lars
+// Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Which point, edge or triangle of one solid lies over which of the other, and where an edge goes
+/// through a triangle. A tie is decided by the normals, as if the first solid were a little larger or
+/// smaller, so that the answers of neighbours always fit together.
+namespace boolean
+
+@inline @deterministic
+priv fn with_sign(keep: bool, x: f64) -> f64 { if keep { x } else { -x } }
+
+/// The y and z at `x` on the line from `l` to `r`, measured from the nearer end.
+@inline @deterministic
+priv fn interpolate(l: DVec3, r: DVec3, x: f64) -> DVec2 {
+    let (from_l, from_r) = (x - l.x, x - r.x)
+    let left = std.f64.abs(from_l) < std.f64.abs(from_r)
+    let d = r - l
+    let share = (if left { from_l } else { from_r }) / d.x
+    if !std.f64.is_finite(share) || !std.f64.is_finite(d.y) || !std.f64.is_finite(d.z) { return DVec2.new(l.y, l.z) }
+    let base = if left { l } else { r }
+    DVec2.new(share * d.y + base.y, share * d.z + base.z)
+}
+
+/// Where two edges cross as seen along z: the point on the first, and the height of the second there.
+@derive(Copy)
+struct Crossing {
+    at: DVec3
+    other: f64
+}
+
+@deterministic
+priv fn intersect_edges(al: DVec3, ar: DVec3, bl: DVec3, br: DVec3) -> Crossing {
+    let (l, r) = (bl.y - al.y, br.y - ar.y)
+    let left = std.f64.abs(l) < std.f64.abs(r)
+    let share = (if left { l } else { r }) / (l - r)
+    if !std.f64.is_finite(share) { share = 0.0 }
+    let (a, b) = if left { (al, bl) } else { (ar, br) }
+    let (ady, bdy) = (ar.y - al.y, br.y - bl.y)
+    let flat = std.f64.abs(ady) < std.f64.abs(bdy)
+    let y = if flat { share * ady + a.y } else { share * bdy + b.y }
+    Crossing { at: DVec3.new(share * (ar.x - al.x) + a.x, y, share * (ar.z - al.z) + a.z), other: share * (br.z - bl.z) + b.z }
+}
+
+/// True if `p` comes before `q`. Where they are equal, `dir` decides.
+@inline @deterministic
+priv fn shadows(p: f64, q: f64, dir: f64) -> bool { if p == q { dir < 0.0 } else { p < q } }
+
+@inline @deterministic
+priv fn as_number(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// Collects the two ends between which something crosses: the first sample, and the first after it that
+/// lies on the other side.
+@derive(Copy)
+struct Bracket {
+    count: u64
+    side: bool
+}
+
+@inline @deterministic
+priv fn no_samples() -> Bracket { Bracket { count: 0, side: false } }
+
+/// The place that a sample belongs in, or 2 if it is not needed.
+@inline @deterministic
+fn Bracket.record(mut b: Bracket, side: bool) -> u64 {
+    if b.count == 0 {
+        b.count = 1
+        b.side = side
+        return 0
+    }
+    if b.count == 1 && b.side != side {
+        b.count = 2
+        return 1
+    }
+    2
+}
+
+/// Does point `a0` of `a` lie over edge `b1` of `b`, seen along y? Gives the direction in which the
+/// edge passes, or 0, and the y and z of the edge there. `forward` says that `a` is the first solid.
+@inline @deterministic
+priv fn shadow01(a0: u64, b1: u64, a: Mesh, b: Mesh, expand: bool, forward: bool) -> (i32, DVec2) {
+    let h = b.edges[b1]
+    let (start, end) = (h.start.to_u64(), h.end.to_u64())
+    let p = a.points[a0]
+    let x = p.x
+    let (sx, ex) = (b.points[start].x, b.points[end].x)
+    let nx = a.vert_normals[a0].x
+    let (snx, enx) = (b.vert_normals[start].x, b.vert_normals[end].x)
+    let s = if forward {
+        as_number(shadows(x, ex, with_sign(expand, nx) - enx)) - as_number(shadows(x, sx, with_sign(expand, nx) - snx))
+    } else {
+        as_number(shadows(sx, x, with_sign(expand, snx) - nx)) - as_number(shadows(ex, x, with_sign(expand, enx) - nx))
+    }
+    if s == 0 { return (0, DVec2.new(NAN, NAN)) }
+    let yz = interpolate(b.points[start], b.points[end], x)
+    let dir = b.face_normals[b1 / 3].y + b.face_normals[h.pair.to_u64() / 3].y
+    let over = if forward { shadows(p.y, yz.x, -dir) } else { shadows(yz.x, p.y, with_sign(expand, dir)) }
+    (if over { s } else { 0 }, yz)
+}
+
+/// Do edge `p1` of `p` and edge `q1` of `q` cross, seen along z, with the one over the other?
+@deterministic
+priv fn kernel11(p1: u64, q1: u64, p: Mesh, q: Mesh, expand: bool) -> (i32, Crossing) {
+    let s: i32 = 0
+    let pair = no_samples()
+    let on_p: [DVec3; 2] = [DVec3.ZERO; 2]
+    let on_q: [DVec3; 2] = [DVec3.ZERO; 2]
+    let (hp, hq) = (p.edges[p1], q.edges[q1])
+    for i in 0..2 {
+        let v = (if i == 0 { hp.start } else { hp.end }).to_u64()
+        let (s01, yz) = shadow01(v, q1, p, q, expand, true)
+        if !std.f64.is_finite(yz.x) { continue }
+        s += if i == 0 { -s01 } else { s01 }
+        let k = pair.record(s01 != 0)
+        if k < 2 {
+            on_p[k] = p.points[v]
+            on_q[k] = DVec3.new(on_p[k].x, yz.x, yz.y)
+        }
+    }
+    for i in 0..2 {
+        let v = (if i == 0 { hq.start } else { hq.end }).to_u64()
+        let (s10, yz) = shadow01(v, p1, q, p, expand, false)
+        if !std.f64.is_finite(yz.x) { continue }
+        s += if i == 0 { -s10 } else { s10 }
+        let k = pair.record(s10 != 0)
+        if k < 2 {
+            on_q[k] = q.points[v]
+            on_p[k] = DVec3.new(on_q[k].x, yz.x, yz.y)
+        }
+    }
+    if s == 0 || pair.count != 2 { return (0, Crossing { at: nan3(), other: NAN }) }
+    let c = intersect_edges(on_p[0], on_p[1], on_q[0], on_q[1])
+    let dir_p = p.face_normals[p1 / 3].z + p.face_normals[hp.pair.to_u64() / 3].z
+    let dir_q = q.face_normals[q1 / 3].z + q.face_normals[hq.pair.to_u64() / 3].z
+    if !shadows(c.at.z, c.other, with_sign(expand, dir_p) - dir_q) { s = 0 }
+    (s, c)
+}
+
+/// The half of the same edge that goes from the lower to the higher point.
+@inline @deterministic
+fn Mesh.forward_half(m: Mesh, e: u64) -> u64 { if m.edges[e].is_forward() { e } else { m.edges[e].pair.to_u64() } }
+
+/// Does point `a0` of `a` lie over triangle `b2` of `b`, seen along z? Gives the direction in which the
+/// triangle faces, or 0, and its height there.
+@deterministic
+priv fn kernel02(a0: u64, b2: u64, a: Mesh, b: Mesh, expand: bool, forward: bool) -> (i32, f64) {
+    let s: i32 = 0
+    let pair = no_samples()
+    let yzz: [DVec3; 2] = [DVec3.ZERO; 2]
+    for i in 0u64..3 {
+        let b1 = 3 * b2 + i
+        let (s01, yz) = shadow01(a0, b.forward_half(b1), a, b, expand, forward)
+        if !std.f64.is_finite(yz.x) { continue }
+        s += if forward == b.edges[b1].is_forward() { -s01 } else { s01 }
+        let k = pair.record(s01 != 0)
+        if k < 2 { yzz[k] = DVec3.new(yz.x, yz.y, yz.y) }
+    }
+    if s == 0 || pair.count != 2 { return (0, NAN) }
+    let p = a.points[a0]
+    let z = interpolate(yzz[0], yzz[1], p.y).y
+    let dir = b.face_normals[b2].z
+    let over = if forward { shadows(p.z, z, -dir) } else { shadows(z, p.z, with_sign(expand, dir)) }
+    (if over { s } else { 0 }, z)
+}
+
+/// Does edge `a1` of `a` go through triangle `b2` of `b`? Gives how often and in which direction, and
+/// where. `forward` says that `a` is the first solid.
+@deterministic
+priv fn kernel12(a1: u64, b2: u64, a: Mesh, b: Mesh, expand: bool, forward: bool) -> (i32, DVec3) {
+    let x: i32 = 0
+    let pair = no_samples()
+    // Two lines whose y and z are swapped: the edge, and what is under it on the triangle.
+    let line: [DVec3; 2] = [DVec3.ZERO; 2]
+    let under: [DVec3; 2] = [DVec3.ZERO; 2]
+    let edge = a.edges[a1]
+    for i in 0..2 {
+        let v = (if i == 0 { edge.start } else { edge.end }).to_u64()
+        let (s, z) = kernel02(v, b2, a, b, expand, forward)
+        if !std.f64.is_finite(z) { continue }
+        x += if (i == 0) == forward { s } else { -s }
+        let k = pair.record(s != 0)
+        if k < 2 {
+            let p = a.points[v]
+            line[k] = DVec3.new(p.x, p.z, p.y)
+            under[k] = DVec3.new(p.x, z, p.y)
+        }
+    }
+    for i in 0u64..3 {
+        let b1 = 3 * b2 + i
+        let half = b.forward_half(b1)
+        let (s, c) = if forward { kernel11(a1, half, a, b, expand) } else { kernel11(half, a1, b, a, expand) }
+        if !std.f64.is_finite(c.at.x) { continue }
+        x -= if b.edges[b1].is_forward() { s } else { -s }
+        let k = pair.record(s != 0)
+        if k < 2 {
+            let (own, other) = if forward { (c.at.z, c.other) } else { (c.other, c.at.z) }
+            line[k] = DVec3.new(c.at.x, own, c.at.y)
+            under[k] = DVec3.new(c.at.x, other, c.at.y)
+        }
+    }
+    if x == 0 || pair.count != 2 { return (0, nan3()) }
+    let c = intersect_edges(line[0], line[1], under[0], under[1])
+    (x, DVec3.new(c.at.x, c.at.z, c.at.y))
+}
+
+/// Where the edges of one solid go through the triangles of the other, sorted by edge and triangle.
+@derive(Copy)
+struct Hit {
+    edge: i32
+    face: i32
+    /// How often the edge goes through, with the direction as its sign.
+    times: i32
+    at: DVec3
+}
+
+@deterministic
+priv fn intersect12(a: Mesh, b: Mesh, expand: bool, forward: bool) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let near: Vec<u32> = []
+    for e in 0..a.edges.len() {
+        let h = a.edges[e]
+        if !h.is_forward() { continue }
+        b.tree.touching(Box3.from_points(a.points[h.start.to_u64()], a.points[h.end.to_u64()]), mut near)
+        // The hits of an edge are few, so each goes right to its place.
+        let first = hits.len()
+        for f in near {
+            let (times, at) = kernel12(e, f.to_u64(), a, b, expand, forward)
+            if !std.f64.is_finite(at.x) { continue }
+            let hit = Hit { edge: e.to_i32(), face: f.to_i32(), times, at }
+            hits.push(hit)
+            let k = hits.len() - 1
+            while k > first && hits[k - 1].face > hit.face {
+                hits[k] = hits[k - 1]
+                k -= 1
+            }
+            hits[k] = hit
+        }
+    }
+    hits
+}
+
+/// How often `b` is wrapped around each point of `a`. Points that are joined by edges without a hit
+/// have the same answer, so only one of each group is looked at.
+@deterministic
+priv fn winding03(a: Mesh, b: Mesh, hits: Vec<Hit>, expand: bool, forward: bool) -> Vec<i32> {
+    let broken: Vec<bool> = Vec.filled(a.edges.len(), false)
+    for h in hits { broken[h.edge.to_u64()] = true }
+    let groups = Sets.new(a.points.len())
+    for e in 0..a.edges.len() {
+        let h = a.edges[e]
+        if h.is_forward() && !broken[e] { groups.unite(h.start.to_u32(), h.end.to_u32()) }
+    }
+    let out: Vec<i32> = Vec.filled(a.points.len(), 0i32)
+    let near: Vec<u32> = []
+    for v in 0..a.points.len() {
+        if groups.find(v.to_u32()).to_u64() != v { continue }
+        let p = a.points[v]
+        b.tree.touching(Box3 { min: DVec3.new(p.x, p.y, -INFINITY), max: DVec3.new(p.x, p.y, INFINITY) }, mut near)
+        for f in near {
+            let (s, z) = kernel02(v, f.to_u64(), a, b, expand, forward)
+            if std.f64.is_finite(z) { out[v] += if forward { s } else { -s } }
+        }
+    }
+    for v in 0..a.points.len() { out[v] = out[groups.find(v.to_u32()).to_u64()] }
+    out
+}

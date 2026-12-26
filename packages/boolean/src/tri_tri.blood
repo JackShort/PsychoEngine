@@ -1,0 +1,349 @@
+// A changed port of `robust/tri_tri.rs`, `robust/section.rs` and `robust/graph_geom.rs` of
+// manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see
+// LICENSE and NOTICE.
+
+/// What two triangles share, without rounding.
+namespace boolean
+
+enum Shared {
+    Nothing
+    Spot(Point)
+    Line(Point, Point)
+    /// The corners of the part of their plane that both cover.
+    Area(Vec<Point>)
+}
+
+/// Where a plane cuts a triangle. 0, 1 and 2 are its corners, and 3, 4 and 5 the edges after them.
+@derive(Copy, std.Eq)
+enum Section { Separate, Coplanar, At(u64), Between(u64, u64) }
+
+/// `a`, `b` and `c` are the sides of the plane on which the corners lie.
+@deterministic
+priv fn section(a: i32, b: i32, c: i32) -> Section {
+    if a == 0 {
+        if b == 0 { return if c == 0 { .Coplanar } else { .Between(0, 1) } }
+        if c == 0 { return .Between(0, 2) }
+        return if b == c { .At(0) } else { .Between(0, 4) }
+    }
+    if b == 0 {
+        if c == 0 { return .Between(1, 2) }
+        return if a == c { .At(1) } else { .Between(1, 5) }
+    }
+    if c == 0 { return if a == b { .At(2) } else { .Between(2, 3) } }
+    if a == b { return if a == c { .Separate } else { .Between(4, 5) } }
+    if a == c { .Between(3, 4) } else { .Between(3, 5) }
+}
+
+@inline @deterministic
+priv fn same3(a: DVec3, b: DVec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// True for a triangle without area.
+@deterministic
+priv fn is_flat(t: [DVec3; 3]) -> bool {
+    let n = cross3(t[1] - t[0], t[2] - t[0])
+    let x = size3(t[0].x, t[1].x, t[2].x)
+    let y = size3(t[0].y, t[1].y, t[2].y)
+    let z = size3(t[0].z, t[1].z, t[2].z)
+    let few = 16.0 * HALF_STEP
+    if std.f64.abs(n.x) > few * y * z || std.f64.abs(n.y) > few * z * x || std.f64.abs(n.z) > few * x * y { return false }
+    is_nothing(exact_normal(Point.of(t[0]), Point.of(t[1]), Point.of(t[2])))
+}
+
+/// What two triangles with area share.
+@deterministic
+priv fn shared_by(a: [DVec3; 3], b: [DVec3; 3]) -> Shared {
+    let cut_b = section(side(a[0], a[1], a[2], b[0]), side(a[0], a[1], a[2], b[1]), side(a[0], a[1], a[2], b[2]))
+    if cut_b == Section.Separate { return .Nothing }
+    if cut_b == Section.Coplanar {
+        return if parted_in_plane(a, b, seen_axis(a)) { .Nothing } else { shared_area(a, b) }
+    }
+    let cut_a = section(side(b[0], b[1], b[2], a[0]), side(b[0], b[1], b[2], a[1]), side(b[0], b[1], b[2], a[2]))
+    if cut_a == Section.Separate || edges_part(a, b) { return .Nothing }
+    shared_line(a, b, cut_a, cut_b)
+}
+
+/// A place on the line in which the planes of two triangles meet: the point where `feature` of one of
+/// them lies on it.
+struct Mark {
+    /// How far along the line it is, as a fraction with a denominator above zero.
+    num: std.bigint.BigInt
+    den: std.bigint.BigInt
+    of_b: bool
+    feature: u64
+}
+
+/// The two triangles in whole numbers, `a` first, with what is needed to order places on their line.
+struct Pair {
+    n: Vec<std.bigint.BigInt>
+    normals: [[std.bigint.BigInt; 3]; 2]
+    dir: [std.bigint.BigInt; 3]
+}
+
+@deterministic
+fn Pair.new(a: [DVec3; 3], b: [DVec3; 3]) -> Pair {
+    let list: Vec<f64> = []
+    for p in a { list.push(p.x); list.push(p.y); list.push(p.z) }
+    for p in b { list.push(p.x); list.push(p.y); list.push(p.z) }
+    let n = whole_steps(list)
+    let normals = [plane_of(n, 0), plane_of(n, 3)]
+    let dir = big_cross(normals[0], normals[1])
+    Pair { n, normals, dir }
+}
+
+@deterministic
+priv fn plane_of(n: Vec<std.bigint.BigInt>, first: u64) -> [std.bigint.BigInt; 3] {
+    let way = { (to: u64) -> [std.bigint.BigInt; 3] =>
+        [n[3 * to].sub(n[3 * first]), n[3 * to + 1].sub(n[3 * first + 1]), n[3 * to + 2].sub(n[3 * first + 2])]
+    }
+    big_cross(way(first + 1), way(first + 2))
+}
+
+/// The product of `v` and corner `i` of the six.
+@deterministic
+fn Pair.along(p: Pair, v: [std.bigint.BigInt; 3], i: u64) -> std.bigint.BigInt {
+    v[0].mul(p.n[3 * i]).add(v[1].mul(p.n[3 * i + 1])).add(v[2].mul(p.n[3 * i + 2]))
+}
+
+@deterministic
+fn Pair.mark(p: Pair, of_b: bool, feature: u64) -> Mark {
+    let first: u64 = if of_b { 3 } else { 0 }
+    if feature < 3 { return Mark { num: p.along(p.dir, first + feature), den: std.bigint.BigInt.one(), of_b, feature } }
+    let other: u64 = if of_b { 0 } else { 1 }
+    let base = p.along(p.normals[other], 3 * other)
+    let (i, j) = (first + feature - 3, first + (feature - 2) % 3)
+    let from = p.along(p.normals[other], i).sub(base)
+    let to = p.along(p.normals[other], j).sub(base)
+    let start = p.along(p.dir, i)
+    let den = from.sub(to)
+    let num = den.mul(start).add(from.mul(p.along(p.dir, j).sub(start)))
+    if den.is_neg() { return Mark { num: num.neg(), den: den.neg(), of_b, feature } }
+    Mark { num, den, of_b, feature }
+}
+
+@deterministic
+fn Mark.order(a: Mark, b: Mark) -> Ordering { std.Ord.cmp(a.num.mul(b.den), b.num.mul(a.den)) }
+
+@deterministic
+fn Mark.point(m: Mark, a: [DVec3; 3], b: [DVec3; 3]) -> Point {
+    let (own, other) = if m.of_b { (b, a) } else { (a, b) }
+    if m.feature < 3 { return Point.of(own[m.feature]) }
+    let i = m.feature - 3
+    let from = Point.of(own[i])
+    // The ends of the edge lie on different sides of the plane, so it cannot miss it.
+    meet_plane(from, Point.of(own[(i + 1) % 3]), Point.of(other[0]), Point.of(other[1]), Point.of(other[2])) ?? from
+}
+
+/// The part of the line of two planes that lies in both triangles.
+@deterministic
+priv fn shared_line(a: [DVec3; 3], b: [DVec3; 3], cut_a: Section, cut_b: Section) -> Shared {
+    if cut_a is .At(i) && cut_b is .At(j) {
+        return if same3(a[i], b[j]) { .Spot(Point.of(a[i])) } else { .Nothing }
+    }
+    let pair = Pair.new(a, b)
+    let (a0, a1) = ends_of(cut_a)
+    let (b0, b1) = ends_of(cut_b)
+    let marks = [pair.mark(false, a0), pair.mark(false, a1), pair.mark(true, b0), pair.mark(true, b1)]
+    let less = { (i: u64, j: u64) -> bool => marks[i].order(marks[j]) == Ordering.Less }
+    let (low_a, high_a) = if less(1, 0) { (1u64, 0u64) } else { (0u64, if less(0, 1) { 1u64 } else { 0u64 }) }
+    let (low_b, high_b) = if less(3, 2) { (3u64, 2u64) } else { (2u64, if less(2, 3) { 3u64 } else { 2u64 }) }
+    let from = if less(low_a, low_b) { low_b } else { low_a }
+    let to = if less(high_b, high_a) { high_b } else { high_a }
+    match marks[from].order(marks[to]) {
+        .Greater => .Nothing
+        .Equal => .Spot(marks[from].point(a, b))
+        .Less => .Line(marks[from].point(a, b), marks[to].point(a, b))
+    }
+}
+
+@deterministic
+priv fn ends_of(s: Section) -> (u64, u64) {
+    match s { .At(i) => (i, i), .Between(i, j) => (i, j), _ => (0, 0) }
+}
+
+/// The axis along which a triangle looks largest.
+@deterministic
+priv fn seen_axis(t: [DVec3; 3]) -> u64 {
+    let n = cross3(t[1] - t[0], t[2] - t[0])
+    let (x, y, z) = (std.f64.abs(n.x), std.f64.abs(n.y), std.f64.abs(n.z))
+    if z >= x && z >= y { 2 } else if y >= x { 1 } else { 0 }
+}
+
+@inline @deterministic
+priv fn seen_from(p: DVec3, axis: u64) -> DVec2 {
+    if axis == 0 { DVec2.new(p.y, p.z) } else if axis == 1 { DVec2.new(p.z, p.x) } else { DVec2.new(p.x, p.y) }
+}
+
+/// True if an edge of one of two triangles in one plane has the other triangle on its far side.
+@deterministic
+priv fn parted_in_plane(a: [DVec3; 3], b: [DVec3; 3], axis: u64) -> bool {
+    let p = [seen_from(a[0], axis), seen_from(a[1], axis), seen_from(a[2], axis)]
+    let q = [seen_from(b[0], axis), seen_from(b[1], axis), seen_from(b[2], axis)]
+    edge_parts(p, q) || edge_parts(q, p)
+}
+
+@deterministic
+priv fn edge_parts(t: [DVec2; 3], other: [DVec2; 3]) -> bool {
+    for i in 0u64..3 {
+        let (a, b) = (t[i], t[(i + 1) % 3])
+        let own = turn(a, b, t[(i + 2) % 3])
+        if own != 0 && turn(a, b, other[0]) == -own && turn(a, b, other[1]) == -own && turn(a, b, other[2]) == -own { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn flat_turn(a: Flat, b: Flat, c: Flat) -> i32 {
+    if rough_turn(a.near, b.near, c.near) is .Some(s) { return s }
+    exact_turn(a, b, c)
+}
+
+/// The part of their plane that two triangles share.
+@deterministic
+priv fn shared_area(a: [DVec3; 3], b: [DVec3; 3]) -> Shared {
+    let own = [Point.of(a[0]), Point.of(a[1]), Point.of(a[2])]
+    let n = exact_normal(own[0], own[1], own[2])
+    let axis = main_axis(n)
+    let clip = seen_left(own, axis)
+    let poly = seen_left([Point.of(b[0]), Point.of(b[1]), Point.of(b[2])], axis)
+    for i in 0u64..3 {
+        if poly.is_empty() { break }
+        poly = cut_left(poly, clip[i], clip[(i + 1) % 3])
+    }
+    let list = [p.lifted(axis, own[0], n) for p in without_extra(poly)]
+    if list.is_empty() { return .Nothing }
+    if list.len() == 1 { return .Spot(list[0].clone()) }
+    if list.len() == 2 { return .Line(list[0].clone(), list[1].clone()) }
+    .Area(list)
+}
+
+/// A triangle seen along an axis, turned over if its corners would go clockwise.
+@deterministic
+priv fn seen_left(t: [Point; 3], axis: u64) -> Vec<Flat> {
+    let out: Vec<Flat> = [p.seen_along(axis) for p in t]
+    if flat_turn(out[0], out[1], out[2]) < 0 { out.swap(1, 2) }
+    out
+}
+
+/// The part of a polygon to the left of the line through `a` and `b`.
+@deterministic
+priv fn cut_left(poly: Vec<Flat>, a: Flat, b: Flat) -> Vec<Flat> {
+    let sides: Vec<i32> = [flat_turn(a, b, p) for p in poly]
+    let out: Vec<Flat> = Vec.with_capacity(poly.len() + 2)
+    for k in 0..poly.len() {
+        let after = (k + 1) % poly.len()
+        if sides[k] * sides[after] < 0 {
+            if meet_line(a, b, poly[k], poly[after]) is .Some(p) { out.push(p) }
+        }
+        if sides[after] >= 0 { out.push(poly[after].clone()) }
+    }
+    out
+}
+
+/// The polygon without doubles and without corners on a straight line.
+@deterministic
+priv fn without_extra(poly: Vec<Flat>) -> Vec<Flat> {
+    let list: Vec<Flat> = []
+    for p in poly {
+        if !list.is_empty() && list[list.len() - 1].same(p) { continue }
+        list.push(p.clone())
+    }
+    while list.len() > 1 && list[0].same(list[list.len() - 1]) { list.truncate(list.len() - 1) }
+    let n = list.len()
+    if n <= 2 { return list }
+    let bent: Vec<u64> = [i for i in 0..n if flat_turn(list[(i + n - 1) % n], list[i], list[(i + 1) % n]) != 0]
+    if bent.is_empty() { return farthest(list) }
+    [list[i].clone() for i in bent]
+}
+
+/// The two ends of points on one line, the first one along the way from the first to the next point.
+@deterministic
+priv fn farthest(list: Vec<Flat>) -> Vec<Flat> {
+    let dir = list[1].from(list[0])
+    // How far a point is along the line, times its denominator and that of the first point.
+    let place = { (i: u64) -> std.bigint.BigInt =>
+        let v = list[i].from(list[0])
+        v.0.mul(dir.0).add(v.1.mul(dir.1))
+    }
+    let (first, last) = (0u64, 0u64)
+    let (least, most) = (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    for i in 1..list.len() {
+        let x = place(i)
+        if x.mul(list[first].w) < least.mul(list[i].w) {
+            first = i
+            least = x.clone()
+        }
+        if x.mul(list[last].w) > most.mul(list[i].w) {
+            last = i
+            most = x.clone()
+        }
+    }
+    if list[first].same(list[last]) { return [list[first].clone()] }
+    [list[first].clone(), list[last].clone()]
+}
+
+/// Which pairs of triangles of one mesh need a cut: not those that only meet in a common edge or
+/// corner. Answers the lines along which they share more, or nothing.
+@deterministic
+priv fn own_contact(a: [DVec3; 3], b: [DVec3; 3]) -> Option<Vec<(Point, Point)>> {
+    let common: Vec<DVec3> = [p for p in a if holds(b, p)]
+    if common.len() == 3 { return .None }
+    if common.len() == 2 {
+        if meets_in_edge(a, b, common[0], common[1]) { return .None }
+    } else if common.len() == 1 {
+        if meets_in_corner(a, b, common[0]) { return .None }
+    }
+    if is_flat(a) || is_flat(b) { return .None }
+    match shared_by(a, b) {
+        .Nothing => .None
+        .Spot(_) => .None
+        .Line(p, q) => {
+            if common.len() >= 2 {
+                let (from, to) = (Point.of(common[0]), Point.of(common[1]))
+                if p.is_between(from, to) && q.is_between(from, to) { return .None }
+            }
+            .Some([(p.clone(), q.clone())])
+        }
+        .Area(list) => .Some([(list[i].clone(), list[(i + 1) % list.len()].clone()) for i in 0..list.len()])
+    }
+}
+
+@inline @deterministic
+priv fn holds(t: [DVec3; 3], p: DVec3) -> bool { same3(t[0], p) || same3(t[1], p) || same3(t[2], p) }
+
+/// True if two triangles with the common corners `p` and `q` share no more than that edge.
+@deterministic
+priv fn meets_in_edge(a: [DVec3; 3], b: [DVec3; 3], p: DVec3, q: DVec3) -> bool {
+    let far = [c for c in b if !holds(a, c)]
+    if far.is_empty() { return false }
+    if side(a[0], a[1], a[2], far[0]) != 0 { return true }
+    let own = [c for c in a if !holds(b, c)]
+    if own.is_empty() { return false }
+    let axis = seen_axis(a)
+    let (from, to) = (seen_from(p, axis), seen_from(q, axis))
+    turn(from, to, seen_from(own[0], axis)) * turn(from, to, seen_from(far[0], axis)) < 0
+}
+
+/// True if two triangles with the common corner `p` certainly share no more than that corner.
+@deterministic
+priv fn meets_in_corner(a: [DVec3; 3], b: [DVec3; 3], p: DVec3) -> bool {
+    let far = [c for c in b if !holds(a, c)]
+    if far.len() != 2 { return false }
+    let first = side(a[0], a[1], a[2], far[0])
+    let second = side(a[0], a[1], a[2], far[1])
+    if first != 0 && first == second { return true }
+    if first != 0 || second != 0 { return false }
+    let own = [c for c in a if !holds(b, c)]
+    if own.len() != 2 { return false }
+    let axis = seen_axis(a)
+    let at = seen_from(p, axis)
+    let (u, v) = (seen_from(own[0], axis), seen_from(own[1], axis))
+    let (x, y) = (seen_from(far[0], axis), seen_from(far[1], axis))
+    ray_parts(at, u, v, x, y) || ray_parts(at, v, u, x, y) || ray_parts(at, x, y, u, v) || ray_parts(at, y, x, u, v)
+}
+
+/// True if the line from `at` through `to` has `own` on one side and both `p` and `q` on the other.
+@deterministic
+priv fn ray_parts(at: DVec2, to: DVec2, own: DVec2, p: DVec2, q: DVec2) -> bool {
+    let s = turn(at, to, own)
+    s != 0 && turn(at, to, p) == -s && turn(at, to, q) == -s
+}

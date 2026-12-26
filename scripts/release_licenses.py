@@ -421,6 +421,7 @@ def load_catalog(root=ROOT):
         "schema",
         "toolchain",
         "vendoredPackages",
+        "portedPackages",
         "stdlibAttributions",
         "ffiLibraries",
         "systemLibraries",
@@ -474,6 +475,7 @@ class Collection:
             "workspace": {},
             "venom": {},
             "vendoredPackages": [],
+            "portedPackages": [],
             "stdlibAttributions": [],
             "ffiLibraries": [],
             "systemLibraries": {},
@@ -659,6 +661,27 @@ def collect(target=None, root=ROOT):
             book.issue("venom-pkg/" + name, "missingText")
         book.data["vendoredPackages"].append(row)
 
+    # Packages of the workspace that follow another project's code and keep its license.
+    for ported in catalog["portedPackages"]:
+        row = dict(ported)
+        pkg = pkgs.get(row["name"])
+        require(
+            pkg is not None and pkg["path"] == row["workspacePath"],
+            "unknown ported package in catalog: " + row["name"],
+        )
+        row["uses"] = [role for role, names in sorted(ws["closures"].items()) if row["name"] in names]
+        own = [safe_read(root, f"{row['workspacePath']}/{name}") for name in ("NOTICE", "LICENSE")]
+        for rel in row["notices"]:
+            require(rel in book.files, "missing ported package notice: " + rel)
+        require(
+            any(book.files[rel] == own[0] + b"\n" + own[1] for rel in row["notices"]),
+            "licenses/ and the NOTICE and LICENSE of the package differ: " + row["name"],
+        )
+        spdx_issue = _check_spdx(row.get("license"))
+        if spdx_issue:
+            book.issue("ported/" + row["name"], spdx_issue)
+        book.data["portedPackages"].append(row)
+
     for attr in catalog["stdlibAttributions"]:
         row = dict(attr)
         for rel in row["notices"]:
@@ -716,7 +739,7 @@ def render_notice_markdown(data):
         "# PsychoEngine Third-Party Notices",
         "",
         f"Native target `{data['target']}` (`{data['targetLabel']}`) and pure-Venom WebGPU player `{WEB}`.",
-        "PsychoEngine, its core packages (`packages/*`), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).",
+        "PsychoEngine, its core packages (`packages/*`, except the ported ones listed below), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).",
         "Each third-party component retains its own license terms and copyright notices.",
         "The [manifest](manifest.json) pins the Venom workspace digest, curated C-FFI manifest, and SHA-256 of every notice file.",
         "Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, external plugins, and imported marketplace assets are outside this inventory.",
@@ -755,6 +778,20 @@ def render_notice_markdown(data):
     for pkg in data["vendoredPackages"]:
         refs = " · ".join(f"[{Path(n).name}]({n})" for n in pkg["notices"])
         lines.append(f"| [`{pkg['name']}`]({pkg['upstream']}) | {', '.join(pkg['uses'])} | {pkg['license']} | {refs} |")
+
+    lines += [
+        "",
+        "## Ported Packages (`packages/*` With Their Own License)",
+        "",
+        "| Package | Changed port of | Uses | License | Notices |",
+        "|---|---|---|---|---|",
+    ]
+    for pkg in data["portedPackages"]:
+        refs = " · ".join(f"[{Path(n).name}]({n})" for n in pkg["notices"])
+        lines.append(
+            f"| `{pkg['workspacePath']}` | [{pkg['original']}]({pkg['source']}) | {', '.join(pkg['uses']) or 'tools'} "
+            f"| {pkg['license']} | {refs} |"
+        )
 
     lines += [
         "",
@@ -802,6 +839,26 @@ def render_notice_markdown(data):
         "",
     ]
     return "\n".join(lines) + "\n"
+
+
+def ported_lines(book, ref, roles):
+    """The plain text entries of the ported packages that a player or tool with one of `roles` holds."""
+    lines = []
+    for pkg in book.data["portedPackages"]:
+        if roles is not None and not set(roles) & set(pkg["uses"]):
+            continue
+        lines += [
+            f"  {pkg['workspacePath']} ({pkg['name']})  ({pkg['license']})  uses: {', '.join(pkg['uses']) or 'tools'}",
+            f"    Changed port of {pkg['original']}",
+            f"    {pkg['source']}",
+            f"    {pkg['upstream']}",
+            f"    {pkg['copyright']}",
+        ]
+        for path in pkg["notices"]:
+            lines.append(f"    [{ref(path)}] licenses/{path}")
+    if not lines:
+        return []
+    return ["", "Ported packages (packages/* with their own license):"] + lines
 
 
 def render_root_notices(book, root=ROOT):
@@ -856,6 +913,8 @@ def render_root_notices(book, root=ROOT):
         ]
         for path in pkg["notices"]:
             lines.append(f"    [{ref(path)}] licenses/{path}")
+
+    lines += ported_lines(book, ref, None)
 
     lines += ["", "Venom Standard Library Upstream Attributions:"]
     for attr in data["stdlibAttributions"]:

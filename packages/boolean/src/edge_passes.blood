@@ -1,0 +1,113 @@
+// A changed port of `edge_op_flag_passes.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// The passes that tidy a mesh. Each first finds all edges that it is about and then changes them one
+/// by one in the order of their numbers.
+namespace boolean
+
+/// Merges the ends of edges that are shorter than epsilon, or up to the tolerance if a new point
+/// merges into an old one. One merge can expose the next, so it goes on until nothing happens.
+@deterministic
+fn Mesh.collapse_short_edges(mut m: Mesh, first_new: i32) {
+    let far = if first_new == 0 { m.epsilon } else { m.tolerance }
+    let around: Vec<u64> = []
+    let found: Vec<u64> = []
+    let more = true
+    while more {
+        found.clear()
+        for i in 0..m.edges.len() {
+            let h = m.edges[i]
+            if h.pair < 0 || h.start < 0 || h.end < 0 { continue }
+            if h.start < first_new && h.end < first_new { continue }
+            let delta = m.points[h.end.to_u64()] - m.points[h.start.to_u64()]
+            let most = if h.end < first_new { far * far } else { m.epsilon * m.epsilon }
+            if dot3(delta, delta) < most { found.push(i) }
+        }
+        more = false
+        for i in found {
+            around.clear()
+            if m.collapse_edge(i, mut around, far, first_new) { more = true }
+        }
+    }
+}
+
+/// Merges the ends of edges whose start touches only two faces, so that it lies inside a straight
+/// border or inside one face.
+@deterministic
+fn Mesh.collapse_colinear_edges(mut m: Mesh, first_new: i32) {
+    if m.refs.is_empty() { return }
+    let around: Vec<u64> = []
+    while true {
+        let found: Vec<u64> = []
+        for i in 0..m.edges.len() {
+            let h = m.edges[i]
+            if h.pair >= 0 && h.start >= 0 && h.start >= first_new && m.touches_two(i) { found.push(i) }
+        }
+        let count: u64 = 0
+        for i in found {
+            around.clear()
+            if m.collapse_edge(i, mut around, -1.0, 0) { count += 1 }
+        }
+        if count == 0 { return }
+    }
+}
+
+/// True if the triangles around the start of half `i` belong to no more than two faces.
+@deterministic
+fn Mesh.touches_two(m: Mesh, i: u64) -> bool {
+    let own = m.refs[i / 3]
+    let at = next_of(m.edges[i].pair.to_u64())
+    let other = m.refs[at / 3]
+    let both = !own.same_face(other)
+    let steps: u64 = 0
+    while at != i {
+        steps += 1
+        if steps > m.edges.len() || m.edges[at].pair < 0 { return false }
+        at = next_of(m.edges[at].pair.to_u64())
+        let here = m.refs[at / 3]
+        if here.same_face(own) || here.same_face(other) { continue }
+        if both { return false }
+        other = here
+        both = true
+    }
+    true
+}
+
+/// Turns the long edges of triangles without area.
+@deterministic
+fn Mesh.swap_degenerates(mut m: Mesh, first_new: i32) {
+    if m.face_normals.is_empty() { return }
+    let found: Vec<i32> = []
+    for i in 0..m.edges.len() {
+        if m.is_long_edge(i, first_new) { found.push(i.to_i32()) }
+    }
+    if found.is_empty() { return }
+    let s = Swaps { seen: Vec.filled(m.edges.len(), -1i32), round: 0, todo: [], around: [] }
+    for i in found {
+        s.round += 1
+        m.swap_edge(i, mut s)
+        while (try s.todo.pop()).ok() is .Some(e) { m.swap_edge(e, mut s) }
+    }
+}
+
+/// True if `i` is the long edge of a triangle without area and its neighbour allows to turn it.
+@deterministic
+fn Mesh.is_long_edge(m: Mesh, i: u64, first_new: i32) -> bool {
+    let h = m.edges[i]
+    if h.pair < 0 { return false }
+    let pair = h.pair.to_u64()
+    if h.start < first_new && h.end < first_new && m.edges[next_of(i)].end < first_new
+        && m.edges[next_of(pair)].end < first_new { return false }
+    let own = m.flat_corners(i)
+    if ccw(own[0], own[1], own[2], m.tolerance) > 0 || !is_first_longest(own[0], own[1], own[2]) { return false }
+    let other = m.flat_corners(pair)
+    ccw(other[0], other[1], other[2], m.tolerance) > 0 || is_first_longest(other[0], other[1], other[2])
+}
+
+/// The corners of the triangle of `e` as seen along its normal, beginning with the start of `e`.
+@inline @deterministic
+fn Mesh.flat_corners(m: Mesh, e: u64) -> [DVec2; 3] {
+    let view = view_along(m.face_normals[e / 3])
+    let t = tri_of(e)
+    [view.of(m.from(t[0])), view.of(m.from(t[1])), view.of(m.from(t[2]))]
+}

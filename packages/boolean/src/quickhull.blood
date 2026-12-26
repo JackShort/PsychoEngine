@@ -1,0 +1,459 @@
+// A changed port of `quickhull.rs` and `quickhull_algo.rs` of manifold-rust 0.19.10 by Lars Brubaker,
+// which follows Manifold by Emmett Lalish and the public domain work of Antti Kuukka at
+// https://github.com/akuukka/quickhull. Apache-2.0: see LICENSE and NOTICE.
+
+/// The convex hull of points. It begins with four of them. Every face keeps the points that lie above
+/// it, and the farthest one replaces all faces that it sees by a fan to itself.
+namespace boolean
+
+/// Points nearer than this to a face count as on it, for a hull of size one.
+priv const HULL_EPSILON: f64 = 0.0000001
+
+@derive(Copy)
+struct Plane {
+    normal: DVec3
+    d: f64
+    /// The square of the normal's length.
+    length2: f64
+}
+
+@deterministic
+priv fn plane_at(normal: DVec3, p: DVec3) -> Plane {
+    Plane { normal, d: dot3(-normal, p), length2: dot3(normal, normal) }
+}
+
+@inline @deterministic
+fn Plane.distance(p: Plane, v: DVec3) -> f64 { dot3(p.normal, v) + p.d }
+
+/// Unit normal of three points, from the third corner. The order of the products decides the last bit.
+@deterministic
+priv fn normal_of(a: DVec3, b: DVec3, c: DVec3) -> DVec3 { unit3(cross3(a - c, b - c)) }
+
+struct HullFace {
+    /// One of its edges, or -1 if the face is not in use.
+    edge: i32
+    plane: Plane
+    /// The points above it, and the farthest of them.
+    above: Vec<u64>
+    far_distance: f64
+    far: u64
+    /// The round in which it was looked at last, and what came out.
+    checked: u64
+    visible: bool
+    queued: bool
+    /// A bit for each edge that borders on a face the new point does not see.
+    border: u32
+}
+
+@deterministic
+priv fn hull_face(edge: i32) -> HullFace {
+    HullFace {
+        edge, plane: Plane { normal: DVec3.ZERO, d: 0.0, length2: 0.0 }, above: [], far_distance: 0.0, far: 0
+        checked: 0, visible: false, queued: false, border: 0
+    }
+}
+
+@derive(Copy)
+struct HullEdge {
+    end: i32
+    pair: i32
+    face: u64
+    next: u64
+}
+
+/// A face to look at, and the edge over which it was reached.
+@derive(Copy)
+struct Visit {
+    face: u64
+    over: i32
+}
+
+struct Hull {
+    epsilon: f64
+    flat: bool
+    points: Vec<DVec3>
+    /// How many points were given. A flat hull adds one.
+    given: u64
+    faces: Vec<HullFace>
+    edges: Vec<HullEdge>
+    free_faces: Vec<u64>
+    free_edges: Vec<u64>
+    queue: std.VecDeque<u64>
+    // Of the round that is on.
+    seen: Vec<u64>
+    border: Vec<u64>
+}
+
+/// The convex hull of `points`. Points in one plane give a hull without thickness.
+@deterministic
+pub fn hull(points: [DVec3]) -> Mesh {
+    if points.is_empty() { return Mesh.new() }
+    let h = Hull {
+        epsilon: 0.0, flat: false, points: [p for p in points], given: points.len(), faces: [], edges: []
+        free_faces: [], free_edges: [], queue: std.VecDeque.new(), seen: [], border: []
+    }
+    h.build()
+    if h.flat { h.points[h.points.len() - 1] = h.points[0] }
+    let m = h.to_mesh()
+    if m.edges.is_empty() { return Mesh.new() }
+    m.measure()
+    m.set_epsilon(-1.0)
+    m.meshes = 1
+    m.refs = [TriRef { mesh: 0, face: -1, flat: t.to_i32() } for t in 0..m.triangles()]
+    m.sort_geometry()
+    m.set_normals_and_coplanar()
+    m
+}
+
+/// The faces in the order of their first edges, with the points that they use.
+@deterministic
+fn Hull.to_mesh(h: Hull) -> Mesh {
+    let m = Mesh.new()
+    let place: Vec<i32> = Vec.filled(h.edges.len(), 0i32)
+    let done: Vec<bool> = Vec.filled(h.faces.len(), false)
+    for e in 0..h.edges.len() {
+        let first = h.edges[e]
+        if first.pair < 0 || h.faces[first.face].edge < 0 || done[first.face] { continue }
+        done[first.face] = true
+        let second = h.edges[first.next]
+        let third = h.edges[second.next]
+        let at = m.edges.len().to_i32()
+        place[e] = at
+        place[first.next] = at + 1
+        place[second.next] = at + 2
+        m.edges.push(Halfedge { start: third.end, end: first.end, pair: first.pair })
+        m.edges.push(Halfedge { start: first.end, end: second.end, pair: second.pair })
+        m.edges.push(Halfedge { start: second.end, end: third.end, pair: third.pair })
+    }
+    let to: Vec<i32> = Vec.filled(h.points.len(), -1i32)
+    for e in m.edges { to[e.start.to_u64()] = 0 }
+    for v in 0..to.len() {
+        if to[v] < 0 { continue }
+        to[v] = m.points.len().to_i32()
+        m.points.push(h.points[v])
+    }
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        let pair = if e.pair >= 0 { place[e.pair.to_u64()] } else { -1 }
+        m.edges[i] = Halfedge { start: to[e.start.to_u64()], end: to[e.end.to_u64()], pair }
+    }
+    m
+}
+
+@deterministic
+fn Hull.build(mut h: Hull) {
+    let extremes = h.extreme_points()
+    let scale: f64 = 0.0
+    for i in 0u64..6 {
+        let p = h.points[extremes[i]]
+        let size = std.f64.abs(if i < 2 { p.x } else if i < 4 { p.y } else { p.z })
+        if size > scale { scale = size }
+    }
+    h.epsilon = HULL_EPSILON * scale
+    h.first_four(extremes)
+    for i in 0u64..4 {
+        if !h.faces[i].above.is_empty() {
+            h.queue.push_back(i)
+            h.faces[i].queued = true
+        }
+    }
+    let round: u64 = 0
+    while h.queue.pop_front() is .Some(top) {
+        round += 1
+        h.faces[top].queued = false
+        if !h.faces[top].above.is_empty() && h.faces[top].edge >= 0 { h.add_point(top, round) }
+    }
+}
+
+/// Adds the farthest point above face `top` to the hull.
+@deterministic
+fn Hull.add_point(mut h: Hull, top: u64, round: u64) {
+    let far = h.faces[top].far
+    h.look_around(top, h.points[far], round)
+    if !h.close_border() {
+        // Rounding broke the ring around the faces that the point sees. It is left out.
+        for i in 0..h.faces[top].above.len() {
+            if h.faces[top].above[i] == far {
+                let _ = (try h.faces[top].above.remove(i)).ok()
+                break
+            }
+        }
+        return
+    }
+    let need = 2 * h.border.len()
+    let edges: Vec<u64> = []
+    let orphans: Vec<Vec<u64>> = []
+    for k in 0..h.seen.len() {
+        let f = h.seen[k]
+        let own = h.edges_of(f)
+        for j in 0u64..3 {
+            if (h.faces[f].border >> j.to_u32()) & 1 != 0 { continue }
+            if edges.len() < need {
+                edges.push(own[j])
+            } else {
+                h.edges[own[j]].pair = -1
+                h.free_edges.push(own[j])
+            }
+        }
+        h.faces[f].edge = -1
+        h.free_faces.push(f)
+        let above: Vec<u64> = []
+        std.mem.swap(mut above, mut h.faces[f].above)
+        if !above.is_empty() { orphans.push(above) }
+    }
+    while edges.len() < need { edges.push(h.new_edge()) }
+    let fresh = h.add_fan(far, edges)
+    for list in orphans {
+        for p in list {
+            if p == far { continue }
+            for f in fresh {
+                if h.give_point(f, p) { break }
+            }
+        }
+    }
+    for f in fresh {
+        if !h.faces[f].above.is_empty() && !h.faces[f].queued {
+            h.queue.push_back(f)
+            h.faces[f].queued = true
+        }
+    }
+}
+
+/// Finds the faces that `p` sees, beginning with `top`, and the edges at their border.
+@deterministic
+fn Hull.look_around(mut h: Hull, top: u64, p: DVec3, round: u64) {
+    h.seen.clear()
+    h.border.clear()
+    let todo: Vec<Visit> = [Visit { face: top, over: -1 }]
+    while (try todo.pop()).ok() is .Some(v) {
+        let f = v.face
+        if h.faces[f].checked == round {
+            if h.faces[f].visible { continue }
+        } else {
+            h.faces[f].checked = round
+            if h.is_face_above(f, p) {
+                h.faces[f].visible = true
+                h.faces[f].border = 0
+                h.seen.push(f)
+                for e in h.edges_of(f) {
+                    let pair = h.edges[e].pair
+                    if pair != v.over { todo.push(Visit { face: h.edges[pair.to_u64()].face, over: e.to_i32() }) }
+                }
+                continue
+            }
+        }
+        h.faces[f].visible = false
+        let over = v.over.to_u64()
+        h.border.push(over)
+        let from = h.edges[over].face
+        let own = h.edges_of(from)
+        let bit: u32 = if own[0] == over { 1 } else if own[1] == over { 2 } else { 4 }
+        h.faces[from].border = h.faces[from].border | bit
+    }
+}
+
+/// Puts the edges of the border in order around it. False if they do not form a ring.
+@deterministic
+fn Hull.close_border(mut h: Hull) -> bool {
+    let n = h.border.len()
+    for i in 1..n {
+        let end = h.edges[h.border[i - 1]].end
+        let found = for j in i..n {
+            if h.edges[h.edges[h.border[j]].pair.to_u64()].end == end {
+                h.border.swap(i, j)
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Joins every edge of the border to the point `far`. `edges` are two free edges for each. Returns the
+/// new faces.
+@deterministic
+fn Hull.add_fan(mut h: Hull, far: u64, edges: Vec<u64>) -> Vec<u64> {
+    let n = h.border.len()
+    let fresh: Vec<u64> = []
+    for i in 0..n {
+        let ab = h.border[i]
+        let (ca, bc) = (edges[2 * i], edges[2 * i + 1])
+        let a = h.edges[h.edges[ab].pair.to_u64()].end
+        let b = h.edges[ab].end
+        let f = h.new_face()
+        fresh.push(f)
+        h.edges[ab].next = bc
+        h.edges[ab].face = f
+        let before = edges[if i > 0 { 2 * i - 1 } else { 2 * n - 1 }]
+        h.edges[ca] = HullEdge { end: a, pair: before.to_i32(), face: f, next: ab }
+        h.edges[bc] = HullEdge { end: far.to_i32(), pair: edges[(2 * i + 2) % (2 * n)].to_i32(), face: f, next: ca }
+        h.faces[f].plane = plane_at(normal_of(h.points[a.to_u64()], h.points[b.to_u64()], h.points[far]), h.points[far])
+        h.faces[f].edge = ab.to_i32()
+    }
+    fresh
+}
+
+@deterministic
+fn Hull.new_face(mut h: Hull) -> u64 {
+    if (try h.free_faces.pop()).ok() is .Some(f) {
+        h.faces[f].far_distance = 0.0
+        h.faces[f].visible = false
+        h.faces[f].queued = false
+        h.faces[f].border = 0
+        return f
+    }
+    h.faces.push(hull_face(-1))
+    h.faces.len() - 1
+}
+
+@deterministic
+fn Hull.new_edge(mut h: Hull) -> u64 {
+    if (try h.free_edges.pop()).ok() is .Some(e) { return e }
+    h.edges.push(HullEdge { end: 0, pair: 0, face: 0, next: 0 })
+    h.edges.len() - 1
+}
+
+@inline @deterministic
+fn Hull.edges_of(h: Hull, face: u64) -> [u64; 3] {
+    let first = h.faces[face].edge.to_u64()
+    let second = h.edges[first].next
+    [first, second, h.edges[second].next]
+}
+
+@deterministic
+fn Hull.is_face_above(h: Hull, face: u64, p: DVec3) -> bool {
+    let e = h.edges_of(face)
+    let corner = { (i: u64) -> DVec3 => h.points[h.edges[e[i]].end.to_u64()] }
+    is_above(corner(0), corner(1), corner(2), p)
+}
+
+/// Lets the face keep the point if that lies above it.
+@deterministic
+fn Hull.give_point(mut h: Hull, face: u64, point: u64) -> bool {
+    let p = h.points[point]
+    let d = h.faces[face].plane.distance(p)
+    if !(d > 0.0 && d * d > h.epsilon * h.epsilon * h.faces[face].plane.length2) || !h.is_face_above(face, p) { return false }
+    h.faces[face].above.push(point)
+    if d > h.faces[face].far_distance {
+        h.faces[face].far_distance = d
+        h.faces[face].far = point
+    }
+    true
+}
+
+/// The points with the largest and the smallest x, y and z.
+@deterministic
+fn Hull.extreme_points(h: Hull) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    let p = h.points[0]
+    let best: [f64; 6] = [p.x, p.x, p.y, p.y, p.z, p.z]
+    for i in 1..h.points.len() {
+        let q = h.points[i]
+        let own: [f64; 3] = [q.x, q.y, q.z]
+        for k in 0u64..3 {
+            if own[k] > best[2 * k] {
+                best[2 * k] = own[k]
+                out[2 * k] = i
+            } else if own[k] < best[2 * k + 1] {
+                best[2 * k + 1] = own[k]
+                out[2 * k + 1] = i
+            }
+        }
+    }
+    out
+}
+
+/// Makes the four faces over the points `a`, `b`, `c` and `d`.
+@deterministic
+fn Hull.set_up(mut h: Hull, a: u64, b: u64, c: u64, d: u64) {
+    let ends: [u64; 12] = [b, c, a, c, d, a, a, d, b, b, d, c]
+    let pairs: [i32; 12] = [6, 9, 3, 2, 11, 7, 0, 5, 10, 1, 8, 4]
+    for i in 0u64..12 {
+        h.edges.push(HullEdge { end: ends[i].to_i32(), pair: pairs[i], face: i / 3, next: next_of(i) })
+    }
+    for i in 0i32..4 { h.faces.push(hull_face(3 * i)) }
+}
+
+@deterministic
+fn Hull.first_four(mut h: Hull, extremes: [u64; 6]) {
+    let n = h.points.len()
+    if n <= 4 {
+        while h.points.len() < 4 { h.points.push(h.points[h.points.len() - 1]) }
+        let plane = plane_at(normal_of(h.points[0], h.points[1], h.points[2]), h.points[0])
+        if plane.distance(h.points[3]) >= 0.0 { h.set_up(1, 0, 2, 3) } else { h.set_up(0, 1, 2, 3) }
+        return
+    }
+    // The two farthest of the extreme points, and the point farthest from the line between them.
+    let least = h.epsilon * h.epsilon
+    let most = least
+    let (a, b) = (0u64, 0u64)
+    for i in 0u64..6 {
+        for j in i + 1..6 {
+            let d = h.points[extremes[i]] - h.points[extremes[j]]
+            if dot3(d, d) > most {
+                most = dot3(d, d)
+                a = extremes[i]
+                b = extremes[j]
+            }
+        }
+    }
+    if most == least {
+        h.set_up(0, 1, 2, 3)
+        return
+    }
+    let along = h.points[b] - h.points[a]
+    let inverse = 1.0 / dot3(along, along)
+    most = least
+    let c = NOWHERE
+    for i in 0..n {
+        let s = h.points[i] - h.points[a]
+        let t = dot3(s, along)
+        let d = dot3(s, s) - t * t * inverse
+        if d > most {
+            most = d
+            c = i
+        }
+    }
+    if c == NOWHERE {
+        let third: u64 = 0
+        while third == a || third == b { third += 1 }
+        let fourth = third + 1
+        while fourth == a || fourth == b { fourth += 1 }
+        h.set_up(a, b, third, fourth)
+        return
+    }
+    h.on_triangle(a, b, c)
+}
+
+/// Goes on from the triangle `a`, `b`, `c` with the point farthest from its plane.
+@deterministic
+fn Hull.on_triangle(mut h: Hull, a: u64, b: u64, c: u64) {
+    let (pa, pb, pc) = (h.points[a], h.points[b], h.points[c])
+    let plane = plane_at(normal_of(pa, pb, pc), pa)
+    let most = h.epsilon
+    let d: u64 = 0
+    for i in 0..h.points.len() {
+        let away = std.f64.abs(plane.distance(h.points[i]))
+        if away > most {
+            most = away
+            d = i
+        }
+    }
+    if most == h.epsilon {
+        // All points lie in one plane. One above it gives the hull a body until it is done.
+        h.flat = true
+        h.points.push(normal_of(pb, pc, pa) + h.points[0])
+        d = h.points.len() - 1
+    }
+    if plane.distance(h.points[d]) >= 0.0 { h.set_up(b, a, c, d) } else { h.set_up(a, b, c, d) }
+    for f in 0u64..4 {
+        let e = h.edges_of(f)
+        let p0 = h.points[h.edges[e[0]].end.to_u64()]
+        h.faces[f].plane = plane_at(normal_of(p0, h.points[h.edges[e[1]].end.to_u64()], h.points[h.edges[e[2]].end.to_u64()]), p0)
+    }
+    for i in 0..h.given {
+        for f in 0u64..4 {
+            if h.give_point(f, i) { break }
+        }
+    }
+}

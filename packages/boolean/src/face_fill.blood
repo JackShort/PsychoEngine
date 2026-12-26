@@ -1,0 +1,124 @@
+// A changed port of `face_op_triangulate.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Turns faces with any number of edges into triangles. Inside a face the triangles find each other,
+/// and across faces the edges keep the partners that they had, because two edges between the same
+/// points could not be told apart later.
+namespace boolean
+
+/// What is written while the faces of a mesh are filled.
+struct Filling {
+    faces: Vec<Halfedge>
+    edges: Vec<Halfedge>
+    normals: Vec<DVec3>
+    refs: Vec<TriRef>
+    /// The half of a triangle that lies on each edge of a face.
+    on: Vec<i32>
+}
+
+/// Fills the faces of `m`. Face `f` has the halves from `starts[f]` to `starts[f + 1]`, and `refs` has
+/// an entry for every half.
+@deterministic
+fn Mesh.fill_faces(mut m: Mesh, starts: Vec<u64>, refs: Vec<TriRef>) {
+    let faces: Vec<Halfedge> = []
+    std.mem.swap(mut faces, mut m.edges)
+    let f = Filling {
+        on: Vec.filled(faces.len(), -1i32), edges: Vec.with_capacity(2 * faces.len()), faces
+        normals: Vec.with_capacity(faces.len()), refs: Vec.with_capacity(faces.len())
+    }
+    for face in 0..starts.len() - 1 {
+        let (from, to) = (starts[face], starts[face + 1])
+        if to == from { continue }
+        let normal = m.face_normals[face]
+        if to - from == 3 {
+            f.write_triangle(from)
+        } else if to - from == 4 {
+            f.write_quad(m.points, from, view_along(normal), m.epsilon)
+        } else {
+            let loops = assemble_loops(f.faces, from, to)
+            let polygons = project_loops(loops, f.faces, m.points, view_along(normal))
+            f.write_filled(triangulate_halfedges(polygons, m.epsilon))
+        }
+        while f.normals.len() < f.edges.len() / 3 {
+            f.normals.push(normal)
+            f.refs.push(refs[from])
+        }
+    }
+    for e in 0..f.faces.len() {
+        let pair = f.faces[e].pair
+        if f.on[e] >= 0 && pair >= 0 { f.edges[f.on[e].to_u64()].pair = f.on[pair.to_u64()] }
+    }
+    let Filling { edges, normals, refs: kept, faces: _, on: _ } = f
+    m.edges = edges
+    m.face_normals = normals
+    m.refs = kept
+}
+
+@deterministic
+fn Filling.write_triangle(mut f: Filling, from: u64) {
+    let e = from.to_i32()
+    if f.faces[from].end == f.faces[from + 2].start {
+        f.write_local([[e, e + 2, e + 1]])
+    } else {
+        f.write_local([[e, e + 1, e + 2]])
+    }
+}
+
+/// Cuts a face of four edges along the shorter diagonal, or along the one that keeps both triangles
+/// the right way round.
+@deterministic
+fn Filling.write_quad(mut f: Filling, points: Vec<DVec3>, from: u64, view: View, epsilon: f64) {
+    let q = assemble_loops(f.faces, from, from + 4)[0]
+    let p: [DVec3; 4] = [DVec3.ZERO; 4]
+    for i in 0u64..4 { p[i] = points[f.faces[q[i].to_u64()].start.to_u64()] }
+    let turns = { (a: u64, b: u64, c: u64) -> bool => ccw(view.of(p[a]), view.of(p[b]), view.of(p[c]), epsilon) >= 0 }
+    let other = false
+    if !(turns(0, 1, 2) && turns(0, 2, 3)) {
+        other = true
+    } else if turns(1, 2, 3) && turns(0, 1, 3) {
+        let (d, g) = (p[0] - p[2], p[1] - p[3])
+        other = dot3(d, d) > dot3(g, g)
+    }
+    if other {
+        f.write_local([[q[1], q[2], q[3]], [q[0], q[1], q[3]]])
+    } else {
+        f.write_local([[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
+    }
+}
+
+/// Writes one or two triangles whose corners are named by the halves that start there.
+@deterministic
+fn Filling.write_local(mut f: Filling, triangles: [[i32; 3]]) {
+    let first = f.edges.len()
+    for t in triangles {
+        for i in 0u64..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3])
+            let pair: i32 = -1
+            for j in 0..3 * triangles.len() {
+                let other = triangles[j / 3]
+                if other[j % 3] == b && other[(j + 1) % 3] == a {
+                    pair = (first + j).to_i32()
+                    break
+                }
+            }
+            if pair < 0 { f.on[a.to_u64()] = f.edges.len().to_i32() }
+            f.edges.push(Halfedge { start: f.faces[a.to_u64()].start, end: f.faces[b.to_u64()].start, pair })
+        }
+    }
+}
+
+@deterministic
+fn Filling.write_filled(mut f: Filling, filled: Filled) {
+    let outline = filled.outline.to_i32()
+    let shift = f.edges.len().to_i32() - outline
+    for i in filled.outline..filled.edges.len() {
+        let h = filled.edges[i]
+        let pair = if h.pair >= outline { shift + h.pair } else { -1 }
+        f.edges.push(Halfedge { start: f.faces[h.start.to_u64()].start, end: f.faces[h.end.to_u64()].start, pair })
+    }
+    // The outline runs backwards, so its halves end where the edges of the face start.
+    for i in 0..filled.outline {
+        let h = filled.edges[i]
+        if h.pair >= 0 { f.on[h.end.to_u64()] = shift + h.pair }
+    }
+}

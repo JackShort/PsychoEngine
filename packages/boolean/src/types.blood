@@ -1,0 +1,204 @@
+// A changed port of `types.rs`, `types_bounds.rs`, `halfedge.rs` and `linalg.rs` of manifold-rust
+// 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// The numbers, points and boxes that every part of the package uses.
+namespace boolean
+
+pub const INFINITY: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000)
+pub const NAN: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000)
+/// The share of a mesh's size within which its numbers count as rounded.
+pub const PRECISION: f64 = 1.0e-12
+/// No vertex, or no place in a list.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The smaller of two numbers. One that is not a number loses.
+@inline @deterministic
+priv fn low(a: f64, b: f64) -> f64 { if a < b || std.f64.is_nan(b) { a } else { b } }
+/// The larger of two numbers. One that is not a number loses.
+@inline @deterministic
+priv fn high(a: f64, b: f64) -> f64 { if a > b || std.f64.is_nan(b) { a } else { b } }
+
+/// A corner of a polygon, and the number that the caller knows it by.
+@derive(Copy)
+pub struct PolyVert {
+    pub pos: DVec2
+    pub idx: i32
+}
+
+@inline @deterministic
+pub fn PolyVert.new(pos: DVec2, idx: i32) -> PolyVert { PolyVert { pos, idx } }
+
+/// A box in the plane. A new one holds nothing.
+@derive(Copy)
+struct Rect {
+    min: DVec2
+    max: DVec2
+}
+
+@inline @deterministic
+fn Rect.new() -> Rect {
+    Rect { min: DVec2.new(INFINITY, INFINITY), max: DVec2.new(-INFINITY, -INFINITY) }
+}
+
+@inline @deterministic
+fn Rect.from_points(a: DVec2, b: DVec2) -> Rect {
+    Rect { min: DVec2.new(low(a.x, b.x), low(a.y, b.y)), max: DVec2.new(high(a.x, b.x), high(a.y, b.y)) }
+}
+
+/// The largest coordinate, without its sign.
+@deterministic
+fn Rect.scale(r: Rect) -> f64 {
+    let x = high(std.f64.abs(r.min.x), std.f64.abs(r.max.x))
+    let y = high(std.f64.abs(r.min.y), std.f64.abs(r.max.y))
+    high(x, y)
+}
+
+@inline @deterministic
+fn Rect.contains(r: Rect, p: DVec2) -> bool {
+    p.x >= r.min.x && p.x <= r.max.x && p.y >= r.min.y && p.y <= r.max.y
+}
+
+@inline @deterministic
+fn Rect.overlaps(r: Rect, other: Rect) -> bool {
+    r.min.x <= other.max.x && r.min.y <= other.max.y && r.max.x >= other.min.x && r.max.y >= other.min.y
+}
+
+@inline @deterministic
+fn Rect.grow(mut r: Rect, p: DVec2) {
+    r.min = DVec2.new(low(r.min.x, p.x), low(r.min.y, p.y))
+    r.max = DVec2.new(high(r.max.x, p.x), high(r.max.y, p.y))
+}
+
+/// A box in space. A new one holds nothing.
+@derive(Copy)
+pub struct Box3 {
+    pub min: DVec3
+    pub max: DVec3
+}
+
+@inline @deterministic
+pub fn Box3.new() -> Box3 { Box3 { min: DVec3.splat(INFINITY), max: DVec3.splat(-INFINITY) } }
+
+@inline @deterministic
+priv fn low3(a: DVec3, b: DVec3) -> DVec3 { DVec3.new(low(a.x, b.x), low(a.y, b.y), low(a.z, b.z)) }
+
+@inline @deterministic
+priv fn high3(a: DVec3, b: DVec3) -> DVec3 { DVec3.new(high(a.x, b.x), high(a.y, b.y), high(a.z, b.z)) }
+
+@inline @deterministic
+pub fn Box3.from_points(a: DVec3, b: DVec3) -> Box3 { Box3 { min: low3(a, b), max: high3(a, b) } }
+
+@inline @deterministic
+pub fn Box3.is_empty(b: Box3) -> bool { b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z }
+
+/// The largest coordinate, without its sign.
+@deterministic
+pub fn Box3.scale(b: Box3) -> f64 {
+    let x = high(std.f64.abs(b.min.x), std.f64.abs(b.max.x))
+    let y = high(std.f64.abs(b.min.y), std.f64.abs(b.max.y))
+    let z = high(std.f64.abs(b.min.z), std.f64.abs(b.max.z))
+    high(high(x, y), z)
+}
+
+@inline @deterministic
+pub fn Box3.grow(mut b: Box3, p: DVec3) {
+    b.min = low3(b.min, p)
+    b.max = high3(b.max, p)
+}
+
+@inline @deterministic
+pub fn Box3.join(b: Box3, other: Box3) -> Box3 { Box3 { min: low3(b.min, other.min), max: high3(b.max, other.max) } }
+
+@inline @deterministic
+pub fn Box3.overlaps(b: Box3, other: Box3) -> bool {
+    b.min.x <= other.max.x && b.min.y <= other.max.y && b.min.z <= other.max.z
+        && b.max.x >= other.min.x && b.max.y >= other.min.y && b.max.z >= other.min.z
+}
+
+@deterministic
+pub fn Box3.is_finite(b: Box3) -> bool { finite3(b.min) && finite3(b.max) }
+
+@inline @deterministic
+priv fn finite3(p: DVec3) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) }
+
+/// Half of an edge: the side of it that belongs to one triangle. The three of triangle `t` are at
+/// `3 * t`, `3 * t + 1` and `3 * t + 2`. -1 stands for none, and all three for a removed one.
+@derive(Copy)
+pub struct Halfedge {
+    pub start: i32
+    pub end: i32
+    /// The other half, in the triangle on the other side.
+    pub pair: i32
+}
+
+pub const GONE: Halfedge = Halfedge { start: -1, end: -1, pair: -1 }
+
+@inline @deterministic
+fn Halfedge.is_forward(h: Halfedge) -> bool { h.start < h.end }
+
+/// The next half in the same triangle.
+@inline @deterministic
+priv fn next_of(e: u64) -> u64 { if e % 3 == 2 { e - 2 } else { e + 1 } }
+
+/// The three halves of the triangle of `e`, beginning with it.
+@inline @deterministic
+priv fn tri_of(e: u64) -> [u64; 3] {
+    let second = next_of(e)
+    [e, second, next_of(second)]
+}
+
+/// Where a triangle comes from.
+@derive(Copy)
+pub struct TriRef {
+    /// The mesh that it was in, by a number that is only good inside one mesh.
+    pub mesh: i32
+    /// The number that the caller gave it.
+    pub face: i32
+    /// The same for all triangles that lie in one plane next to each other.
+    pub flat: i32
+}
+
+@inline @deterministic
+fn TriRef.same_face(a: TriRef, b: TriRef) -> bool { a.mesh == b.mesh && a.flat == b.flat && a.face == b.face }
+
+priv const NO_REF: TriRef = TriRef { mesh: 0, face: 0, flat: 0 }
+
+@derive(Copy, std.Eq)
+pub enum Op { Add, Subtract, Intersect }
+
+/// Why a mesh is empty, if something went wrong.
+@derive(Copy, std.Eq)
+pub enum Status { NoError, NonFiniteVertex, NotManifold, NotClosed, VertexOutOfBounds, InvalidConstruction }
+
+@deterministic
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .NoError => "NoError"
+        .NonFiniteVertex => "NonFiniteVertex"
+        .NotManifold => "NotManifold"
+        .NotClosed => "NotClosed"
+        .InvalidConstruction => "InvalidConstruction"
+        .VertexOutOfBounds => "VertexOutOfBounds"
+    }
+}
+
+@inline @deterministic
+priv fn dot3(a: DVec3, b: DVec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline @deterministic
+priv fn cross3(a: DVec3, b: DVec3) -> DVec3 {
+    DVec3.new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+@inline @deterministic
+priv fn len3(a: DVec3) -> f64 { std.f64.sqrt(dot3(a, a)) }
+
+/// Every coordinate divided by the length, which is not the same as one product with its inverse.
+@inline @deterministic
+priv fn unit3(a: DVec3) -> DVec3 { over3(a, len3(a)) }
+
+@inline @deterministic
+priv fn over3(a: DVec3, by: f64) -> DVec3 { DVec3.new(a.x / by, a.y / by, a.z / by) }
+
+@inline @deterministic
+priv fn nan3() -> DVec3 { DVec3.splat(NAN) }

@@ -1,0 +1,335 @@
+// A changed port of `robust/exact/rational.rs`, `robust/exact/predicates.rs` and
+// `robust/graph_types.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold by Emmett
+// Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Points whose coordinates are fractions, so that lines and planes meet without rounding. The
+/// coordinates of a point share one denominator.
+namespace boolean
+
+/// The point `at / w`, with `w` above zero.
+struct Point {
+    at: [std.bigint.BigInt; 3]
+    w: std.bigint.BigInt
+    /// The nearest rounded point.
+    near: DVec3
+    /// True if `near` is the point itself.
+    exact: bool
+}
+
+/// A point seen along an axis. The other two axes follow in the order x, y, z, x.
+struct Flat {
+    x: std.bigint.BigInt
+    y: std.bigint.BigInt
+    w: std.bigint.BigInt
+    near: DVec2
+}
+
+/// Fractions whose denominator has more bits than this are reduced. Smaller ones cost less to carry
+/// along than to reduce.
+priv const LONG: u64 = 640
+
+@deterministic
+fn Point.of(p: DVec3) -> Point {
+    let step: i32 = 0
+    for x in [p.x, p.y, p.z] {
+        let (whole, power) = parts_of(x)
+        if whole != 0 && power < step { step = power }
+    }
+    let at = [in_steps(p.x, step), in_steps(p.y, step), in_steps(p.z, step)]
+    Point { at, w: std.bigint.BigInt.one().shl((-step).to_u64()), near: p + DVec3.ZERO, exact: true }
+}
+
+/// The point `at / w` for any `w` but zero.
+@deterministic
+fn Point.new(at: [std.bigint.BigInt; 3], w: std.bigint.BigInt) -> Point {
+    let n = shortened([at[0].clone(), at[1].clone(), at[2].clone(), w.clone()])
+    let (x, y, z) = (rounded(n[0], n[3]), rounded(n[1], n[3]), rounded(n[2], n[3]))
+    Point {
+        at: [n[0].clone(), n[1].clone(), n[2].clone()], w: n[3].clone()
+        near: DVec3.new(x.0, y.0, z.0), exact: x.1 && y.1 && z.1
+    }
+}
+
+@deterministic
+fn Flat.new(x: std.bigint.BigInt, y: std.bigint.BigInt, w: std.bigint.BigInt) -> Flat {
+    let n = shortened([x.clone(), y.clone(), w.clone()])
+    Flat { x: n[0].clone(), y: n[1].clone(), w: n[2].clone(), near: DVec2.new(rounded(n[0], n[2]).0, rounded(n[1], n[2]).0) }
+}
+
+/// Numbers in the same proportion, the last of them above zero.
+@deterministic
+priv fn shortened(move list: Vec<std.bigint.BigInt>) -> Vec<std.bigint.BigInt> {
+    let n: Vec<std.bigint.BigInt> = list
+    let last = n.len() - 1
+    if n[last].is_neg() { n = [x.neg() for x in n] }
+    let shift: u64 = 0xffff_ffff
+    for x in n { if !x.is_zero() { shift = std.num.min(shift, low_zeros(x)) } }
+    if shift > 0 { n = [x.shr(shift) for x in n] }
+    if n[last].bit_len() <= LONG { return n }
+    let common = n[last].clone()
+    for i in 0..last { common = common_divisor(common, n[i]) }
+    if common.bit_len() <= 1 { return n }
+    [quotient(x, common) for x in n]
+}
+
+@deterministic
+priv fn quotient(x: std.bigint.BigInt, by: std.bigint.BigInt) -> std.bigint.BigInt {
+    let .Ok(q) = (try x.div(by)) else { return x.clone() }
+    q
+}
+
+/// How many zeros a number ends with.
+@deterministic
+priv fn low_zeros(x: std.bigint.BigInt) -> u64 {
+    let n: u64 = 0
+    while true {
+        let word = x.shr(n).to_u64_wrapping()
+        if word != 0 { return n + word.trailing_zeros() }
+        n += 64
+    }
+    n
+}
+
+@deterministic
+priv fn common_divisor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.abs()
+    let y = b.abs()
+    while !y.is_zero() {
+        let .Ok(rest) = (try x.rem(y)) else { break }
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// The number nearest to `n / d`, for `d` above zero, and whether it is the same. Of two equally near
+/// ones it takes the even one.
+@deterministic
+priv fn rounded(n: std.bigint.BigInt, d: std.bigint.BigInt) -> (f64, bool) {
+    if n.is_zero() { return (0.0, true) }
+    let sign: f64 = if n.is_neg() { -1.0 } else { 1.0 }
+    let size = n.abs()
+    let e = size.bit_len().to_i64() - d.bit_len().to_i64()
+    let reaches = if e >= 0 { size >= d.shl(e.to_u64()) } else { size.shl((-e).to_u64()) >= d }
+    if !reaches { e -= 1 }
+    if e > 1023 { return (sign * INFINITY, false) }
+    let step = if e - 52 > -1074 { e - 52 } else { -1074 }
+    let num = if step >= 0 { size.clone() } else { size.shl((-step).to_u64()) }
+    let den = if step >= 0 { d.shl(step.to_u64()) } else { d.clone() }
+    let .Ok((q, rest)) = (try num.div_rem(den)) else { return (0.0, false) }
+    let m = q.to_u64_wrapping()
+    let twice = rest.shl(1)
+    if twice > den || (twice == den && m & 1 == 1) { m += 1 }
+    if m == 0 { return (sign * 0.0, false) }
+    if (64 - m.leading_zeros()).to_i64() - 1 + step > 1023 { return (sign * INFINITY, false) }
+    (sign * (m.to_f64() * power_of_two(step)), rest.is_zero())
+}
+
+@inline @deterministic
+priv fn power_of_two(e: i64) -> f64 {
+    if e >= -1022 { std.f64.from_bits((e + 1023).to_u64() << 52) } else { std.f64.from_bits(1u64 << (e + 1074).to_u64()) }
+}
+
+@inline @deterministic
+priv fn along3(p: DVec3, k: u64) -> f64 { if k == 0 { p.x } else if k == 1 { p.y } else { p.z } }
+
+@deterministic
+fn Point.same(a: Point, b: Point) -> bool {
+    if a.near.x != b.near.x || a.near.y != b.near.y || a.near.z != b.near.z || a.exact != b.exact { return false }
+    if a.exact { return true }
+    for i in 0u64..3 { if a.at[i].mul(b.w) != b.at[i].mul(a.w) { return false } }
+    true
+}
+
+/// The order of two points along axis `k`.
+@deterministic
+fn Point.order_along(a: Point, b: Point, k: u64) -> Ordering {
+    // Rounding keeps the order, so different rounded numbers decide.
+    let (x, y) = (along3(a.near, k), along3(b.near, k))
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    std.Ord.cmp(a.at[k].mul(b.w), b.at[k].mul(a.w))
+}
+
+@deterministic
+fn Point.order(a: Point, b: Point) -> Ordering {
+    for k in 0u64..3 {
+        let o = a.order_along(b, k)
+        if o != Ordering.Equal { return o }
+    }
+    .Equal
+}
+
+/// The way from `a` to `p`, times the denominators of both.
+@deterministic
+fn Point.from(p: Point, a: Point) -> [std.bigint.BigInt; 3] {
+    [p.at[0].mul(a.w).sub(a.at[0].mul(p.w)), p.at[1].mul(a.w).sub(a.at[1].mul(p.w)), p.at[2].mul(a.w).sub(a.at[2].mul(p.w))]
+}
+
+@deterministic
+priv fn big_cross(a: [std.bigint.BigInt; 3], b: [std.bigint.BigInt; 3]) -> [std.bigint.BigInt; 3] {
+    [a[1].mul(b[2]).sub(a[2].mul(b[1])), a[2].mul(b[0]).sub(a[0].mul(b[2])), a[0].mul(b[1]).sub(a[1].mul(b[0]))]
+}
+
+@deterministic
+priv fn big_dot(a: [std.bigint.BigInt; 3], b: [std.bigint.BigInt; 3]) -> std.bigint.BigInt {
+    a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
+}
+
+/// The normal of a triangle, times something above zero.
+@deterministic
+priv fn exact_normal(a: Point, b: Point, c: Point) -> [std.bigint.BigInt; 3] { big_cross(b.from(a), c.from(a)) }
+
+@deterministic
+priv fn is_nothing(a: [std.bigint.BigInt; 3]) -> bool { a[0].is_zero() && a[1].is_zero() && a[2].is_zero() }
+
+/// The axis along which a triangle with this normal looks largest.
+@deterministic
+priv fn main_axis(n: [std.bigint.BigInt; 3]) -> u64 {
+    let (x, y, z) = (n[0].abs(), n[1].abs(), n[2].abs())
+    if z >= x && z >= y { 2 } else if y >= x { 1 } else { 0 }
+}
+
+/// The side of the triangle `a`, `b`, `c` on which `p` lies.
+@deterministic
+priv fn exact_side(a: Point, b: Point, c: Point, p: Point) -> i32 { big_sign(big_dot(exact_normal(a, b, c), p.from(a))) }
+
+/// True if `p` lies on the way from `a` to `b` or at one of its ends.
+@deterministic
+fn Point.is_between(p: Point, a: Point, b: Point) -> bool {
+    if surely_off(p.near, a.near, b.near) { return false }
+    let (u, d) = (p.from(a), b.from(a))
+    if !is_nothing(big_cross(u, d)) { return false }
+    let along = big_dot(u, d)
+    !along.is_neg() && along.mul(b.w) <= big_dot(d, d).mul(p.w)
+}
+
+/// Where the line through `p` and `q` meets the plane of `a`, `b` and `c`.
+@deterministic
+priv fn meet_plane(p: Point, q: Point, a: Point, b: Point, c: Point) -> Option<Point> {
+    let n = exact_normal(a, b, c)
+    let d = q.from(p)
+    let fall = big_dot(n, d)
+    if fall.is_zero() { return .None }
+    let height = big_dot(n, a.from(p))
+    let whole = a.w.mul(fall)
+    let place = { (i: u64) -> std.bigint.BigInt => p.at[i].mul(whole).add(height.mul(d[i])) }
+    .Some(Point.new([place(0), place(1), place(2)], p.w.mul(whole)))
+}
+
+@deterministic
+fn Point.seen_along(p: Point, axis: u64) -> Flat {
+    let (i, j) = ((axis + 1) % 3, (axis + 2) % 3)
+    Flat { x: p.at[i].clone(), y: p.at[j].clone(), w: p.w.clone(), near: DVec2.new(along3(p.near, i), along3(p.near, j)) }
+}
+
+/// The way from `a` to `p`, times the denominators of both.
+@deterministic
+fn Flat.from(p: Flat, a: Flat) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    (p.x.mul(a.w).sub(a.x.mul(p.w)), p.y.mul(a.w).sub(a.y.mul(p.w)))
+}
+
+@deterministic
+priv fn exact_turn(a: Flat, b: Flat, c: Flat) -> i32 {
+    let (u, v) = (b.from(a), c.from(a))
+    big_sign(u.0.mul(v.1).sub(u.1.mul(v.0)))
+}
+
+@deterministic
+fn Flat.same(a: Flat, b: Flat) -> bool {
+    a.near.x == b.near.x && a.near.y == b.near.y && a.x.mul(b.w) == b.x.mul(a.w) && a.y.mul(b.w) == b.y.mul(a.w)
+}
+
+/// 1 if `p` lies inside the circle through `a`, `b` and `c`, which go counter-clockwise.
+@deterministic
+priv fn exact_in_circle(a: Flat, b: Flat, c: Flat, p: Flat) -> i32 {
+    let row = { (q: Flat) -> [std.bigint.BigInt; 3] =>
+        let (x, y) = q.from(p)
+        let s = q.w.mul(p.w)
+        [x.mul(s), y.mul(s), x.mul(x).add(y.mul(y))]
+    }
+    let (u, v, w) = (row(a), row(b), row(c))
+    let cross = big_cross(v, w)
+    let first = u[2].mul(cross[2])
+    let second = v[2].mul(w[0].mul(u[1]).sub(w[1].mul(u[0])))
+    let third = w[2].mul(u[0].mul(v[1]).sub(u[1].mul(v[0])))
+    big_sign(first.add(second).add(third))
+}
+
+/// Where the line through `a` and `b` meets the one through `c` and `d`.
+@deterministic
+priv fn meet_line(a: Flat, b: Flat, c: Flat, d: Flat) -> Option<Flat> {
+    let (u, v, w) = (b.from(a), d.from(c), c.from(a))
+    let turned = u.0.mul(v.1).sub(u.1.mul(v.0))
+    if turned.is_zero() { return .None }
+    let along = w.0.mul(v.1).sub(w.1.mul(v.0))
+    let whole = c.w.mul(turned)
+    .Some(Flat.new(a.x.mul(whole).add(along.mul(u.0)), a.y.mul(whole).add(along.mul(u.1)), a.w.mul(whole)))
+}
+
+/// The point of the plane through `a` with normal `n` that looks like `p` along `axis`.
+@deterministic
+fn Flat.lifted(p: Flat, axis: u64, a: Point, n: [std.bigint.BigInt; 3]) -> Point {
+    let (i, j) = ((axis + 1) % 3, (axis + 2) % 3)
+    let height = big_dot(n, a.at).mul(p.w).sub(a.w.mul(n[i].mul(p.x).add(n[j].mul(p.y))))
+    let scale = a.w.mul(n[axis])
+    let (x, y) = (p.x.mul(scale), p.y.mul(scale))
+    let at = if axis == 0 { [height, x, y] } else if axis == 1 { [y, height, x] } else { [x, y, height] }
+    Point.new(at, p.w.mul(scale))
+}
+
+/// Points without doubles. A point is known by its place in the list.
+struct Points {
+    list: Vec<Point>
+    /// The first point for each rounded one, and for every point the next one that rounds alike.
+    first: std.Map<(u64, u64, u64), u32>
+    next: Vec<u32>
+}
+
+priv const NO_POINT: u32 = 0xffff_ffff
+
+@deterministic
+fn Points.new() -> Points { Points { list: [], first: std.Map.new(), next: [] } }
+
+/// Minus zero counts as zero.
+@inline @deterministic
+priv fn bits3(p: DVec3) -> (u64, u64, u64) {
+    let q = p + DVec3.ZERO
+    (std.f64.to_bits(q.x), std.f64.to_bits(q.y), std.f64.to_bits(q.z))
+}
+
+@deterministic
+fn Points.add(mut ps: Points, move p: Point) -> u32 {
+    let key = bits3(p.near)
+    let first = ps.first.get_cloned(key) ?? NO_POINT
+    let at = first
+    while at != NO_POINT {
+        if ps.list[at.to_u64()].same(p) { return at }
+        at = ps.next[at.to_u64()]
+    }
+    ps.push(p, key, first)
+}
+
+/// Keeps `p` as it is, with a zero below zero, if nothing is there yet.
+@deterministic
+fn Points.add_vert(mut ps: Points, p: DVec3) -> u32 {
+    let key = bits3(p)
+    let first = ps.first.get_cloned(key) ?? NO_POINT
+    let at = first
+    while at != NO_POINT {
+        if ps.list[at.to_u64()].exact { return at }
+        at = ps.next[at.to_u64()]
+    }
+    let own = Point.of(p)
+    own.near = p
+    ps.push(own, key, first)
+}
+
+@deterministic
+fn Points.push(mut ps: Points, move p: Point, key: (u64, u64, u64), before: u32) -> u32 {
+    let id = ps.list.len().to_u32()
+    ps.list.push(p)
+    ps.next.push(before)
+    ps.first.insert(key, id)
+    id
+}

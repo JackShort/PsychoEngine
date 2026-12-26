@@ -1,0 +1,163 @@
+// A changed port of the radial part of `robust/cells.rs` of manifold-rust 0.19.10 by Lars Brubaker,
+// which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// The triangles around one edge in the order in which they stand around it.
+namespace boolean
+
+/// A triangle at an edge. Sorting brings those of one edge together.
+@derive(Copy, std.Eq, std.Ord)
+struct Half {
+    /// Both ends of the edge, the smaller one first.
+    key: u64
+    /// The number of the triangle, whether it goes from the smaller end to the larger one, and the
+    /// corner that is not on the edge.
+    rest: u64
+}
+
+@inline @deterministic
+fn Half.new(from: u32, to: u32, id: u64, apex: u32) -> Half {
+    let forward: u64 = if from < to { 1 } else { 0 }
+    Half { key: either_way(from.to_u64(), to.to_u64()), rest: (id << 33) | (forward << 32) | apex.to_u64() }
+}
+
+@inline @deterministic
+fn Half.id(h: Half) -> u64 { h.rest >> 33 }
+@inline @deterministic
+fn Half.is_forward(h: Half) -> bool { (h.rest >> 32) & 1 == 1 }
+@inline @deterministic
+fn Half.apex(h: Half) -> u32 { (h.rest & 0xffff_ffff).to_u32() }
+
+/// Where each run of equal keys begins, and the length at the end.
+@deterministic
+priv fn runs_of(list: [Half]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..list.len { if i == 0 || list[i].key != list[i - 1].key { out.push(i) } }
+    out.push(list.len)
+    out
+}
+
+/// A rounded number and how far off it can be.
+@derive(Copy)
+struct Rough {
+    v: f64
+    error: f64
+}
+
+priv const STEP: f64 = 2.220446049250313e-16
+
+@inline @deterministic
+fn Rough.of(v: f64) -> Rough { Rough { v, error: STEP * std.f64.abs(v) } }
+
+@inline @deterministic
+fn Rough.add(a: Rough, b: Rough) -> Rough {
+    let v = a.v + b.v
+    Rough { v, error: a.error + b.error + STEP * std.f64.abs(v) }
+}
+
+@inline @deterministic
+fn Rough.sub(a: Rough, b: Rough) -> Rough { a.add(Rough { v: -b.v, error: b.error }) }
+
+@inline @deterministic
+fn Rough.mul(a: Rough, b: Rough) -> Rough {
+    let v = a.v * b.v
+    Rough { v, error: std.f64.abs(a.v) * b.error + a.error * std.f64.abs(b.v) + a.error * b.error + STEP * std.f64.abs(v) }
+}
+
+/// The sign, or 0 if it is not certain.
+@inline @deterministic
+fn Rough.sign(a: Rough) -> i32 { if std.f64.abs(a.v) > a.error { sign_of(a.v) } else { 0 } }
+
+/// The direction square to the edge and to the triangle over it with corner `a`.
+@deterministic
+priv fn rough_square(from: DVec3, to: DVec3, a: DVec3) -> [Rough; 3] {
+    let way = { (p: DVec3) -> [Rough; 3] =>
+        [Rough.of(p.x).sub(Rough.of(from.x)), Rough.of(p.y).sub(Rough.of(from.y)), Rough.of(p.z).sub(Rough.of(from.z))]
+    }
+    let (w, d) = (way(to), way(a))
+    [w[1].mul(d[2]).sub(w[2].mul(d[1])), w[2].mul(d[0]).sub(w[0].mul(d[2])), w[0].mul(d[1]).sub(w[1].mul(d[0]))]
+}
+
+/// The edge that a fan stands around.
+@derive(Copy)
+struct Axis {
+    from: u64
+    to: u64
+}
+
+@deterministic
+fn Axis.holds(x: Axis, points: Vec<Point>, a: u32) -> bool {
+    for c in rough_square(points[x.from].near, points[x.to].near, points[a.to_u64()].near) { if c.sign() != 0 { return false } }
+    is_nothing(exact_normal(points[x.from], points[x.to], points[a.to_u64()]))
+}
+
+/// 1 if `b` follows `a` within half a turn, -1 if `a` follows `b`.
+@deterministic
+fn Axis.turn(x: Axis, points: Vec<Point>, a: u32, b: u32) -> i32 {
+    let (p, q) = (a.to_u64(), b.to_u64())
+    if rough_side(points[x.from].near, points[x.to].near, points[p].near, points[q].near) is .Some(s) { return s }
+    exact_side(points[x.from], points[x.to], points[p], points[q])
+}
+
+/// For corners in one plane with the edge: 1 if they lie on the same side of it, -1 if not.
+@deterministic
+fn Axis.same_way(x: Axis, points: Vec<Point>, a: u32, b: u32) -> i32 {
+    let (from, to) = (points[x.from].near, points[x.to].near)
+    let u = rough_square(from, to, points[a.to_u64()].near)
+    let v = rough_square(from, to, points[b.to_u64()].near)
+    let sign = u[0].mul(v[0]).add(u[1].mul(v[1])).add(u[2].mul(v[2])).sign()
+    if sign != 0 { return sign }
+    let n = exact_normal(points[x.from], points[x.to], points[a.to_u64()])
+    big_sign(big_dot(n, exact_normal(points[x.from], points[x.to], points[b.to_u64()])))
+}
+
+@derive(Copy)
+struct Blade {
+    id: u64
+    forward: bool
+    apex: u32
+    /// Its place seen from the first one: 0 and 2 for the same and the opposite direction, 1 and 3
+    /// for the half turns between them.
+    quarter: u32
+}
+
+/// The triangles around an edge and the runs of those that lie on each other.
+struct Fan {
+    blades: Vec<Blade>
+    groups: Vec<(u64, u64)>
+}
+
+/// Nothing if fewer than two triangles have an area.
+@deterministic
+fn Fan.around(points: Vec<Point>, raw: [Half]) -> Option<Fan> {
+    if raw.len == 0 { return .None }
+    let axis = Axis { from: raw[0].key >> 32, to: raw[0].key & 0xffff_ffff }
+    let list: Vec<Blade> = []
+    for h in raw {
+        if !axis.holds(points, h.apex()) { list.push(Blade { id: h.id(), forward: h.is_forward(), apex: h.apex(), quarter: 0 }) }
+    }
+    if list.len() < 2 { return .None }
+    let first = list[0].apex
+    for i in 1..list.len() {
+        let apex = list[i].apex
+        if apex == first { continue }
+        let s = axis.turn(points, first, apex)
+        list[i].quarter = if s > 0 { 1 } else if s < 0 { 3 } else if axis.same_way(points, first, apex) > 0 { 0 } else { 2 }
+    }
+    list.sort_by { a, b =>
+        if a.quarter != b.quarter { return if a.quarter < b.quarter { .Less } else { .Greater } }
+        if a.quarter % 2 == 1 && a.apex != b.apex {
+            let s = axis.turn(points, a.apex, b.apex)
+            if s != 0 { return if s > 0 { .Less } else { .Greater } }
+        }
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    let groups: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 1..list.len() + 1 {
+        if i < list.len() && list[i].quarter == list[from].quarter && (list[i].quarter % 2 == 0 || list[i].apex == list[from].apex
+            || axis.turn(points, list[from].apex, list[i].apex) == 0) { continue }
+        groups.push((from, i))
+        from = i
+    }
+    .Some(Fan { blades: list, groups })
+}

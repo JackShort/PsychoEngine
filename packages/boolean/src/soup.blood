@@ -1,0 +1,86 @@
+// A changed port of `robust/soup.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold
+// by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Meshes in which more than two triangles meet in an edge. As long as every edge is used as often
+/// in one direction as in the other, they still enclose something.
+namespace boolean
+
+/// Takes `triangles` as they are, without those that have no area. Answers why it cannot.
+@deterministic
+fn Mesh.take_soup(mut m: Mesh, triangles: Vec<[i32; 3]>) -> Status {
+    let first: std.Map<(u64, u64, u64), u32> = std.Map.new()
+    let weld: Vec<u32> = Vec.with_capacity(m.points.len())
+    for i in 0..m.points.len() {
+        let key = bits3(m.points[i])
+        let id = first.get_cloned(key) ?? i.to_u32()
+        if id.to_u64() == i { first.insert(key, id) }
+        weld.push(id)
+    }
+    let kept: Vec<u64> = []
+    for t in 0..triangles.len() {
+        let (a, b, c) = (triangles[t][0].to_u64(), triangles[t][1].to_u64(), triangles[t][2].to_u64())
+        if weld[a] == weld[b] || weld[b] == weld[c] || weld[c] == weld[a] { continue }
+        if !is_flat([m.points[a], m.points[b], m.points[c]]) { kept.push(t) }
+    }
+    if kept.len() < 4 { return .NotClosed }
+    m.edges = []
+    // Each key holds an edge, then its direction, then the number of the half.
+    let keys: Vec<(u64, u64)> = []
+    for t in kept {
+        for i in 0u64..3 {
+            let (a, b) = (triangles[t][i], triangles[t][(i + 1) % 3])
+            let (u, v) = (weld[a.to_u64()], weld[b.to_u64()])
+            let backward: u64 = if u < v { 0 } else { 1 }
+            keys.push((line_key(u, v), (backward << 32) | m.edges.len()))
+            m.edges.push(Halfedge { start: a, end: b, pair: -1 })
+        }
+    }
+    keys.sort_unstable()
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = from
+        let forward: u64 = 0
+        while to < keys.len() && keys[to].0 == keys[from].0 {
+            if keys[to].1 >> 32 == 0 { forward += 1 }
+            to += 1
+        }
+        if 2 * forward != to - from { return .NotClosed }
+        for i in from..from + forward {
+            let (a, b) = (keys[i].1 & 0xffff_ffff, keys[i + forward].1 & 0xffff_ffff)
+            m.edges[a].pair = b.to_i32()
+            m.edges[b].pair = a.to_i32()
+        }
+        from = to
+    }
+    m.refs = [m.refs[t] for t in kept]
+    m.face_normals = [normal_or_zero(m.from(3 * t), m.from(3 * t + 1), m.from(3 * t + 2)) for t in 0..kept.len()]
+    m.vert_normals = []
+    m.soup = true
+    .NoError
+}
+
+@deterministic
+priv fn normal_or_zero(a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
+    let n = cross3(b - a, c - a)
+    let l = len3(n)
+    if l > 0.0 { over3(n, l) } else { DVec3.ZERO }
+}
+
+/// True if two triangles share more than a common edge or corner.
+@deterministic
+fn Mesh.meets_itself(m: Mesh) -> bool {
+    let tris = m.corner_points()
+    if tris.len() < 2 { return false }
+    let boxes: Vec<Box3> = [box_of(t) for t in tris]
+    let members: Vec<u64> = [i for i in 0..tris.len() if !is_flat(tris[i])]
+    let grove = Grove.new(boxes, members)
+    for i in members {
+        for j in grove.near(boxes[i]) {
+            if j <= i { continue }
+            let (a, b) = (tris[i], tris[j])
+            if holds(b, a[0]) && holds(b, a[1]) && holds(b, a[2]) { return true }
+            if own_contact(a, b) is .Some(_) { return true }
+        }
+    }
+    false
+}

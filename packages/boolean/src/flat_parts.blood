@@ -1,0 +1,110 @@
+// A changed port of `boolean_flat_components.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Removes parts without thickness, which are left where two faces lie almost in each other.
+namespace boolean
+
+priv const NONE: u32 = 0xffff_ffff
+
+@inline @deterministic
+priv fn largest(v: DVec3) -> f64 {
+    if std.f64.is_nan(v.x) || std.f64.is_nan(v.y) || std.f64.is_nan(v.z) { return NAN }
+    high(high(std.f64.abs(v.x), std.f64.abs(v.y)), std.f64.abs(v.z))
+}
+
+/// A vector whose largest coordinate is 1 or -1, and what it was divided by. The size is 0 for one that
+/// is zero or not finite.
+@deterministic
+priv fn scaled(v: DVec3) -> (DVec3, f64) {
+    let m = largest(v)
+    if m > 0.0 && std.f64.is_finite(m) { (over3(v, m), m) } else { (DVec3.ZERO, 0.0) }
+}
+
+@deterministic
+priv fn safe_length(v: DVec3) -> f64 {
+    let (u, m) = scaled(v)
+    if m > 0.0 { m * len3(u) } else if largest(v) == 0.0 { 0.0 } else { NAN }
+}
+
+/// Twice the area of triangle `t`, or not a number if a corner is not finite.
+@deterministic
+fn Mesh.doubled_area(m: Mesh, t: u64) -> f64 {
+    let (u, v) = (m.from(3 * t + 1) - m.from(3 * t), m.from(3 * t + 2) - m.from(3 * t))
+    let (e1, m1) = scaled(u)
+    let (e2, m2) = scaled(v)
+    if m1 > 0.0 && m2 > 0.0 { return len3(cross3(e1, e2)) * m1 * m2 }
+    if std.f64.is_finite(largest(u)) && std.f64.is_finite(largest(v)) { 0.0 } else { NAN }
+}
+
+/// The normal of triangle `t`, or zero if it has none.
+@deterministic
+fn Mesh.unit_normal(m: Mesh, t: u64) -> DVec3 {
+    let (e1, m1) = scaled(m.from(3 * t + 1) - m.from(3 * t))
+    let (e2, m2) = scaled(m.from(3 * t + 2) - m.from(3 * t))
+    if !(m1 > 0.0 && m2 > 0.0) { return DVec3.ZERO }
+    let (n, size) = scaled(cross3(e1, e2))
+    if size > 0.0 { unit3(n) } else { DVec3.ZERO }
+}
+
+/// The number of the part that each triangle belongs to, and how many there are.
+@deterministic
+fn Mesh.label_parts(m: Mesh) -> (Vec<u32>, u64) {
+    let part: Vec<u32> = Vec.filled(m.triangles(), NONE)
+    let count: u32 = 0
+    let todo: Vec<u64> = []
+    for seed in 0..part.len() {
+        if part[seed] != NONE || m.edges[3 * seed].pair < 0 { continue }
+        part[seed] = count
+        todo.push(seed)
+        while (try todo.pop()).ok() is .Some(t) {
+            for i in 0u64..3 {
+                let pair = m.edges[3 * t + i].pair
+                if pair >= 0 && part[pair.to_u64() / 3] == NONE {
+                    part[pair.to_u64() / 3] = count
+                    todo.push(pair.to_u64() / 3)
+                }
+            }
+        }
+        count += 1
+    }
+    (part, count.to_u64())
+}
+
+/// Removes every part whose points all lie in the plane of its largest triangle: old ones, below
+/// `first_new`, within epsilon and new ones within the tolerance.
+@deterministic
+fn Mesh.remove_flat_components(mut m: Mesh, first_new: i32) {
+    let (part, count) = m.label_parts()
+    let size: Vec<f64> = Vec.filled(count, -1.0)
+    let best: Vec<u32> = Vec.filled(count, NONE)
+    for t in 0..part.len() {
+        if part[t] == NONE { continue }
+        let c = part[t].to_u64()
+        let area = m.doubled_area(t)
+        if area > size[c] {
+            size[c] = area
+            best[c] = t.to_u32()
+        }
+    }
+    let flat: Vec<bool> = [b != NONE for b in best]
+    let normals: Vec<DVec3> = [if b == NONE { DVec3.ZERO } else { m.unit_normal(b.to_u64()) } for b in best]
+    for t in 0..part.len() {
+        if part[t] == NONE || !flat[part[t].to_u64()] { continue }
+        let c = part[t].to_u64()
+        let origin = m.from(3 * best[c].to_u64())
+        for i in 0u64..3 {
+            let v = m.edges[3 * t + i].start
+            let d = m.points[v.to_u64()] - origin
+            let away = if normals[c] == DVec3.ZERO { safe_length(d) } else { std.f64.abs(dot3(d, normals[c])) }
+            let most = if first_new == 0 || v < first_new { m.epsilon } else { m.tolerance }
+            if !(away <= most) {
+                flat[c] = false
+                break
+            }
+        }
+    }
+    for t in 0..part.len() {
+        if part[t] == NONE || !flat[part[t].to_u64()] { continue }
+        for i in 0u64..3 { m.edges[3 * t + i] = GONE }
+    }
+}

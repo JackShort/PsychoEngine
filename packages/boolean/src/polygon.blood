@@ -1,0 +1,223 @@
+// A changed port of `polygon.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Fills polygons with triangles. A convex polygon is cut into a strip. Any other loses its ears one
+/// by one, the cheapest first, after every hole is joined to the ring around it.
+namespace boolean
+
+/// The corners of the triangles that fill `polygons`, in the numbers that their corners have.
+/// Rings that go counter-clockwise are filled, rings that go clockwise are holes in them. Corners
+/// closer than `epsilon` to a line count as on it, and a negative one asks for a value that fits the
+/// size of the polygons. `convex` allows the strip for polygons that are all convex.
+@deterministic
+pub fn triangulate_idx(polygons: [Vec<PolyVert>], epsilon: f64, convex: bool) -> Vec<[i32; 3]> {
+    let some = for p in polygons {
+        if !p.is_empty() { break true }
+    } else { false }
+    if !some { return [] }
+    if convex && is_convex(polygons, epsilon) { return triangulate_convex(polygons) }
+    let clip = EarClip.new(polygons, epsilon)
+    clip.triangulate()
+    clip.triangles
+}
+
+/// Triangles as halves of edges that know each other. The outline comes first, up to `outline`, and
+/// runs backwards, so that every edge of a triangle has another half.
+struct Filled {
+    edges: Vec<Halfedge>
+    outline: u64
+    /// The number of the lowest corner.
+    base: i32
+    /// The newest half without a partner that starts at each corner, and the one before each half.
+    newest: Vec<i32>
+    older: Vec<i32>
+}
+
+@inline @deterministic
+fn Filled.triangles(f: Filled) -> u64 { (f.edges.len() - f.outline) / 3 }
+
+/// Fills `polygons` as `triangulate_idx` does without the strip for convex ones. The numbers of the
+/// corners must lie close together.
+@deterministic
+priv fn triangulate_halfedges(polygons: [Vec<PolyVert>], epsilon: f64) -> Filled {
+    let triangles = triangulate_idx(polygons, epsilon, false)
+    let base: i32 = 0x7fff_ffff
+    let top: i32 = -1
+    for poly in polygons {
+        for v in poly {
+            if v.idx < base { base = v.idx }
+            if v.idx > top { top = v.idx }
+        }
+    }
+    let f = Filled {
+        edges: Vec.with_capacity(6 * triangles.len()), outline: 0, base
+        newest: Vec.filled((top - base + 1).to_u64(), -1i32), older: Vec.with_capacity(6 * triangles.len())
+    }
+    for poly in polygons {
+        for i in 0..poly.len() { f.add(poly[if i + 1 < poly.len() { i + 1 } else { 0 }].idx, poly[i].idx) }
+    }
+    f.outline = f.edges.len()
+    for t in triangles {
+        f.add(t[0], t[1])
+        f.add(t[1], t[2])
+        f.add(t[2], t[0])
+    }
+    f
+}
+
+/// Adds the half from `start` to `end`. Its partner is the newest one that goes the other way and has
+/// none yet.
+@deterministic
+fn Filled.add(mut f: Filled, start: i32, end: i32) {
+    let me = f.edges.len().to_i32()
+    let from = (end - f.base).to_u64()
+    let after: i32 = -1
+    let at = f.newest[from]
+    while at >= 0 && f.edges[at.to_u64()].end != start {
+        after = at
+        at = f.older[at.to_u64()]
+    }
+    f.edges.push(Halfedge { start, end, pair: at })
+    f.older.push(-1)
+    if at >= 0 {
+        f.edges[at.to_u64()].pair = me
+        let rest = f.older[at.to_u64()]
+        if after >= 0 { f.older[after.to_u64()] = rest } else { f.newest[from] = rest }
+    } else {
+        f.older[me.to_u64()] = f.newest[(start - f.base).to_u64()]
+        f.newest[(start - f.base).to_u64()] = me
+    }
+}
+
+/// 1 if the three points turn counter-clockwise, -1 if clockwise, 0 if they are on one line within
+/// `tol`.
+@deterministic
+pub fn ccw(p0: DVec2, p1: DVec2, p2: DVec2, tol: f64) -> i32 {
+    let v1 = p1 - p0
+    let v2 = p2 - p0
+    let area = v1.x * v2.y - v1.y * v2.x
+    let base2 = high(v1.x * v1.x + v1.y * v1.y, v2.x * v2.x + v2.y * v2.y)
+    if area * area * 4.0 <= base2 * tol * tol { 0 } else if area > 0.0 { 1 } else { -1 }
+}
+
+@inline @deterministic
+priv fn det2(a: DVec2, b: DVec2) -> f64 { a.x * b.y - a.y * b.x }
+
+@inline @deterministic
+priv fn dot2(a: DVec2, b: DVec2) -> f64 { a.x * b.x + a.y * b.y }
+
+/// Zero for a vector without a direction.
+@inline @deterministic
+priv fn safe_normalize2(v: DVec2) -> DVec2 {
+    let len = std.f64.sqrt(v.x * v.x + v.y * v.y)
+    if len == 0.0 || !std.f64.is_finite(len) { DVec2.ZERO } else { DVec2.new(v.x / len, v.y / len) }
+}
+
+@deterministic
+priv fn is_convex(polygons: [Vec<PolyVert>], epsilon: f64) -> bool {
+    for poly in polygons {
+        if poly.is_empty() { continue }
+        let n = poly.len()
+        let first_edge = poly[0].pos - poly[n - 1].pos
+        let last_edge = safe_normalize2(first_edge)
+        for v in 0..n {
+            let edge = if v + 1 < n { poly[v + 1].pos - poly[v].pos } else { first_edge }
+            let det = det2(last_edge, edge)
+            if det <= 0.0 || (std.f64.abs(det) < epsilon && dot2(last_edge, edge) < 0.0) { return false }
+            last_edge = safe_normalize2(edge)
+        }
+    }
+    true
+}
+
+/// A strip that takes its next corner from one side and the other in turn.
+@deterministic
+priv fn triangulate_convex(polygons: [Vec<PolyVert>]) -> Vec<[i32; 3]> {
+    let out: Vec<[i32; 3]> = []
+    for poly in polygons {
+        if poly.is_empty() { continue }
+        let i: u64 = 0
+        let k = poly.len() - 1
+        let right = true
+        while i + 1 < k {
+            let j = if right { i + 1 } else { k - 1 }
+            out.push([poly[i].idx, poly[j].idx, poly[k].idx])
+            if right { i = j } else { k = j }
+            right = !right
+        }
+    }
+    out
+}
+
+// A tree over points that are sorted by x and by y in turn. The middle of each part is its node.
+
+priv const LEAF: u64 = 8
+
+@deterministic
+priv fn build_tree(mut points: Vec<PolyVert>) {
+    if points.len() <= LEAF { return }
+    let n = points.len()
+    let part: [PolyVert] = points.slice_mut(0, n)
+    build_part(mut part, true)
+}
+
+@deterministic
+priv fn build_part(mut points: [PolyVert], by_x: bool) {
+    let n = points.len()
+    if n < 2 { return }
+    if by_x {
+        points.sort_by({ (a: PolyVert, b: PolyVert) -> Ordering => order(a.pos.x, b.pos.x) })
+    } else {
+        points.sort_by({ (a: PolyVert, b: PolyVert) -> Ordering => order(a.pos.y, b.pos.y) })
+    }
+    let mid = n / 2
+    build_part(mut points[0..mid], !by_x)
+    build_part(mut points[mid + 1..n], !by_x)
+}
+
+/// The order of two numbers. One that is not a number is equal to every other.
+@inline @deterministic
+priv fn order(a: f64, b: f64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+@derive(Copy)
+struct Part {
+    room: Rect
+    start: u64
+    len: u64
+    by_x: bool
+}
+
+/// Writes the `idx` of every point inside `r` into `out`.
+@deterministic
+priv fn query_tree(points: Vec<PolyVert>, r: Rect, mut stack: Vec<Part>, mut out: Vec<i32>) {
+    out.clear()
+    stack.clear()
+    let all = Rect { min: DVec2.new(-INFINITY, -INFINITY), max: DVec2.new(INFINITY, INFINITY) }
+    stack.push(Part { room: all, start: 0, len: points.len(), by_x: true })
+    while (try stack.pop()).ok() is .Some(part) {
+        if part.len <= LEAF {
+            for i in part.start..part.start + part.len {
+                if r.contains(points[i].pos) { out.push(points[i].idx) }
+            }
+            continue
+        }
+        let mid = part.len / 2
+        let middle = points[part.start + mid]
+        let left = part.room
+        let right = part.room
+        if part.by_x {
+            left.max.x = middle.pos.x
+            right.min.x = middle.pos.x
+        } else {
+            left.max.y = middle.pos.y
+            right.min.y = middle.pos.y
+        }
+        if r.contains(middle.pos) { out.push(middle.idx) }
+        if left.overlaps(r) { stack.push(Part { room: left, start: part.start, len: mid, by_x: !part.by_x }) }
+        if right.overlaps(r) {
+            stack.push(Part { room: right, start: part.start + mid + 1, len: part.len - mid - 1, by_x: !part.by_x })
+        }
+    }
+}

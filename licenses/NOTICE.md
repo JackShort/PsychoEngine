@@ -1,14 +1,14 @@
 # PsychoEngine Third-Party Notices
 
 Native target `aarch64-apple-darwin` (`macos-arm64`) and pure-Venom WebGPU player `wasm32-unknown-unknown`.
-PsychoEngine, its core packages (`packages/*`), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).
+PsychoEngine, its core packages (`packages/*`, except the ported ones listed below), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).
 Each third-party component retains its own license terms and copyright notices.
 The [manifest](manifest.json) pins the Venom workspace digest, curated C-FFI manifest, and SHA-256 of every notice file.
 Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, external plugins, and imported marketplace assets are outside this inventory.
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 56 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
+- **Venom Workspace (`workspace.blood`):** 57 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
 - **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 28 packages (10 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
 - **Desktop Player (`player-desktop`):** 34 packages (10 core, 15 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
 - **Native CLI & MCP Daemon (`pe`):** 40 packages (12 core, 22 plugins, vendored `pkg/{abi,gpu}`, 3 isolated `ffi/*` shims + `pe-script` dynamic loader).
@@ -30,6 +30,12 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [`objc`](https://github.com/anomalyco/blood/tree/main/pkg/objc) | desktop | MIT | [LICENSE](venom/LICENSE) |
 | [`regex`](https://github.com/anomalyco/blood/tree/main/pkg/regex) | workspace-test | MIT AND Unicode-3.0 | [LICENSE](venom/LICENSE) · [UNICODE-LICENSE.txt](venom/UNICODE-LICENSE.txt) |
 | [`verify`](https://github.com/anomalyco/blood/tree/main/pkg/verify) | workspace-test | MIT | [LICENSE](venom/LICENSE) |
+
+## Ported Packages (`packages/*` With Their Own License)
+
+| Package | Changed port of | Uses | License | Notices |
+|---|---|---|---|---|
+| `packages/boolean` | [manifold-rust 0.19.10, a port of Manifold](https://github.com/larsbrubaker/manifold-rust) | tools | Apache-2.0 | [boolean-apache-2.0.txt](ported/boolean-apache-2.0.txt) |
 
 ### Venom Standard Library Upstream Attributions
 

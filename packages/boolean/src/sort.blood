@@ -1,0 +1,105 @@
+// A changed port of `sort.rs` and `reindex.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Brings points and triangles into an order in which neighbours are near each other, drops the ones
+/// that were removed, and builds the tree of boxes over the triangles.
+namespace boolean
+
+/// The code of what is to be dropped.
+priv const NO_CODE: u32 = 0xffff_ffff
+
+/// Puts two zeros after each of the lowest ten bits.
+@inline @overflow(wrap) @deterministic
+priv fn spread_bits(x: u32) -> u32 {
+    let v = 0xff00_00ff & (x * 0x0001_0001)
+    v = 0x0f00_f00f & (v * 0x0000_0101)
+    v = 0xc30c_30c3 & (v * 0x0000_0011)
+    0x4924_9249 & (v * 0x0000_0005)
+}
+
+/// The place of a number between the ends of the box in steps of a 1024th. A box without extent
+/// answers the first or the last.
+@inline @deterministic
+priv fn step_of(x: f64, from: f64, size: f64) -> u32 {
+    spread_bits(high(low(1024.0 * ((x - from) / size), 1023.0), 0.0).to_u32())
+}
+
+@inline @deterministic
+priv fn code_of(p: DVec3, b: Box3) -> u32 {
+    let size = b.max - b.min
+    step_of(p.x, b.min.x, size.x) * 4 + step_of(p.y, b.min.y, size.y) * 2 + step_of(p.z, b.min.z, size.z)
+}
+
+/// The places of the codes in rising order, without what is to be dropped. Equal ones keep their order.
+@deterministic
+priv fn places(codes: [u32]) -> Vec<u32> {
+    let keys: Vec<u64> = Vec.with_capacity(codes.len())
+    for i in 0..codes.len() {
+        if codes[i] != NO_CODE { keys.push((codes[i].to_u64() << 32) | i) }
+    }
+    keys.sort_unstable()
+    [(k & 0xffff_ffff).to_u32() for k in keys]
+}
+
+@deterministic
+fn Mesh.sort_geometry(mut m: Mesh) {
+    if m.edges.is_empty() {
+        m.tree = Tree.none()
+        return
+    }
+    m.sort_points()
+    let codes: Vec<u32> = Vec.with_capacity(m.triangles())
+    let boxes: Vec<Box3> = Vec.with_capacity(m.triangles())
+    for t in 0..m.triangles() {
+        let b = Box3.new()
+        if m.edges[3 * t].pair < 0 {
+            codes.push(NO_CODE)
+            boxes.push(b)
+            continue
+        }
+        let sum = DVec3.ZERO
+        for i in 0u64..3 {
+            let p = m.from(3 * t + i)
+            sum = sum + p
+            b.grow(p)
+        }
+        codes.push(code_of(over3(sum, 3.0), m.bounds))
+        boxes.push(b)
+    }
+    let order = places(codes)
+    m.gather_faces(order)
+    m.tree = Tree.new([boxes[i.to_u64()] for i in order], [codes[i.to_u64()] for i in order])
+}
+
+@deterministic
+fn Mesh.sort_points(mut m: Mesh) {
+    let codes: Vec<u32> = [if std.f64.is_nan(p.x) { NO_CODE } else { code_of(p, m.bounds) } for p in m.points]
+    let order = places(codes)
+    let to: Vec<i32> = Vec.filled(codes.len(), -1i32)
+    for i in 0..order.len() { to[order[i].to_u64()] = i.to_i32() }
+    for i in 0..m.edges.len() {
+        let h = m.edges[i]
+        if h.start >= 0 { m.edges[i] = Halfedge { start: to[h.start.to_u64()], end: to[h.end.to_u64()], pair: h.pair } }
+    }
+    if m.vert_normals.len() == m.points.len() { m.vert_normals = [m.vert_normals[i.to_u64()] for i in order] }
+    m.points = [m.points[i.to_u64()] for i in order]
+}
+
+/// Keeps the triangles that `order` names, in that order.
+@deterministic
+fn Mesh.gather_faces(mut m: Mesh, order: Vec<u32>) {
+    let n = m.triangles()
+    if m.refs.len() == n { m.refs = [m.refs[t.to_u64()] for t in order] }
+    if m.face_normals.len() == n { m.face_normals = [m.face_normals[t.to_u64()] for t in order] }
+    let to: Vec<i32> = Vec.filled(n, -1i32)
+    for i in 0..order.len() { to[order[i].to_u64()] = i.to_i32() }
+    let edges: Vec<Halfedge> = Vec.with_capacity(3 * order.len())
+    for t in order {
+        for i in 0u64..3 {
+            let h = m.edges[3 * t.to_u64() + i]
+            if h.pair >= 0 { h.pair = 3 * to[(h.pair / 3).to_u64()] + h.pair % 3 }
+            edges.push(h)
+        }
+    }
+    m.edges = edges
+}

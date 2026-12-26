@@ -1,0 +1,347 @@
+// A changed port of `boolean_result.rs`, `boolean_result_assemble.rs` and `output_ranges.rs` of
+// manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see
+// LICENSE and NOTICE.
+
+/// Builds the solid that is left of two, from what is known about how they cut each other. Every
+/// triangle that keeps an edge becomes a face with any number of edges, and those are filled at the end.
+namespace boolean
+
+/// How often each point or hit of an input is there in the result, with the direction as its sign, and
+/// the first of its points there.
+struct Kept {
+    count: Vec<i32>
+    first: Vec<i32>
+}
+
+/// Lays out the points of `times` from `end` on. `include` adds one to each count.
+@deterministic
+priv fn lay_out(times: [i32], mut end: i32, include: bool, positive: bool) -> Kept {
+    let k = Kept { count: Vec.with_capacity(times.len()), first: Vec.with_capacity(times.len()) }
+    let base: i32 = if include { 1 } else { 0 }
+    for t in times {
+        let n = base + (if positive { t } else { -t })
+        k.count.push(n)
+        k.first.push(end)
+        end += size_of(n)
+    }
+    k
+}
+
+@inline @deterministic
+priv fn size_of(n: i32) -> i32 { if n < 0 { -n } else { n } }
+
+/// A point on an edge of the result, and whether a piece of the edge starts or ends there.
+@derive(Copy)
+struct EdgePos {
+    /// The place along the edge.
+    pos: f64
+    vert: i32
+    /// The number of the hit, for points in the same place.
+    hit: i32
+    starts: bool
+}
+
+@deterministic
+priv fn in_order(a: EdgePos, b: EdgePos) -> Ordering {
+    let o = order(a.pos, b.pos)
+    if o != Ordering.Equal { return o }
+    if a.hit < b.hit { Ordering.Less } else if a.hit > b.hit { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// The points on each edge. `run(g)` are those of one.
+struct Cuts {
+    keys: Vec<u64>
+    list: Vec<EdgePos>
+    /// The entries sorted by key. Equal keys keep their order.
+    sorted: Vec<(u64, u32)>
+}
+
+@deterministic
+fn Cuts.new() -> Cuts { Cuts { keys: [], list: [], sorted: [] } }
+
+@inline @deterministic
+fn Cuts.push(mut c: Cuts, key: u64, p: EdgePos) {
+    c.keys.push(key)
+    c.list.push(p)
+}
+
+@deterministic
+fn Cuts.sort(mut c: Cuts) {
+    c.sorted = [(c.keys[i], i.to_u32()) for i in 0..c.keys.len()]
+    c.sorted.sort_unstable()
+}
+
+/// Writes the points whose key is that of entry `from` into `out`. Returns where the next key begins.
+@deterministic
+fn Cuts.run(c: Cuts, from: u64, mut out: Vec<EdgePos>) -> u64 {
+    out.clear()
+    let at = from
+    while at < c.sorted.len() && c.sorted[at].0 == c.sorted[from].0 {
+        out.push(c.list[c.sorted[at].1.to_u64()])
+        at += 1
+    }
+    at
+}
+
+/// The result while its edges are put together.
+struct Assembly {
+    points: Vec<DVec3>
+    edges: Vec<Halfedge>
+    refs: Vec<TriRef>
+    /// Where the edges of each face begin.
+    starts: Vec<u64>
+    /// The next free place of each face.
+    next: Vec<u64>
+    /// The face of the result for each triangle of the first solid and then of the second.
+    face: Vec<u32>
+    normals: Vec<DVec3>
+}
+
+/// One of the two solids in its part of the assembly.
+@derive(Copy)
+struct Side {
+    /// 0 for the first solid and 1 for the second.
+    number: i32
+    /// The number of the first of its triangles in `Assembly.face`.
+    faces: u64
+}
+
+/// Adds an edge with its two halves, on the triangles `left` and `right` of the inputs.
+@deterministic
+fn Assembly.add(mut a: Assembly, start: i32, end: i32, left: TriRef, right: TriRef, left_face: u32, right_face: u32) {
+    let (l, r) = (left_face.to_u64(), right_face.to_u64())
+    let forward = a.next[l]
+    a.next[l] += 1
+    let backward = a.next[r]
+    a.next[r] += 1
+    a.edges[forward] = Halfedge { start, end, pair: backward.to_i32() }
+    a.refs[forward] = left
+    a.edges[backward] = Halfedge { start: end, end: start, pair: forward.to_i32() }
+    a.refs[backward] = right
+}
+
+@inline @deterministic
+priv fn ref_of(side: i32, face: u64) -> TriRef { TriRef { mesh: side, face: face.to_i32(), flat: -1 } }
+
+@deterministic
+priv fn boolean_result(p: Mesh, q: Mesh, op: Op, pq: Vec<Hit>, qp: Vec<Hit>, wp: Vec<i32>, wq: Vec<i32>) -> Mesh {
+    let both = op == Op.Intersect
+    let end: i32 = 0
+    let kp = lay_out(wp, mut end, !both, both)
+    let kq = lay_out(wq, mut end, op == Op.Add, both)
+    let retained = end
+    let kpq = lay_out([h.times for h in pq], mut end, false, both)
+    let kqp = lay_out([h.times for h in qp], mut end, false, both)
+    if end == 0 { return Mesh.new() }
+
+    let points: Vec<DVec3> = Vec.with_capacity(end.to_u64())
+    for v in 0..p.points.len() { push_times(mut points, p.points[v], kp.count[v]) }
+    for v in 0..q.points.len() { push_times(mut points, q.points[v], kq.count[v]) }
+    for i in 0..pq.len() { push_times(mut points, pq[i].at, kpq.count[i]) }
+    for i in 0..qp.len() { push_times(mut points, qp[i].at, kqp.count[i]) }
+
+    let (on_p, on_q, fresh) = (Cuts.new(), Cuts.new(), Cuts.new())
+    add_new_edge_verts(mut on_p, mut fresh, pq, kpq, p, true, 0)
+    add_new_edge_verts(mut on_q, mut fresh, qp, kqp, q, false, pq.len().to_i32())
+    on_p.sort()
+    on_q.sort()
+    fresh.sort()
+
+    let a = size_output(p, q, kp, kq, pq, kpq, qp, kqp, op == Op.Subtract)
+    a.points = points
+    let (first, second) = (Side { number: 0, faces: 0 }, Side { number: 1, faces: p.triangles() })
+    let whole_p = a.append_partial_edges(on_p, p, kp, first)
+    let whole_q = a.append_partial_edges(on_q, q, kq, second)
+    a.append_new_edges(fresh, second.faces)
+    a.append_whole_edges(p, whole_p, kp, first)
+    a.append_whole_edges(q, whole_q, kq, second)
+
+    let m = Mesh.new()
+    m.epsilon = high(p.epsilon, q.epsilon)
+    m.tolerance = high(p.tolerance, q.tolerance)
+    let Assembly { points: all, edges, refs, starts, next: _, face: _, normals } = a
+    m.points = all
+    m.edges = edges
+    m.face_normals = normals
+    m.fill_faces(starts, refs)
+    m.reorder_halfedges()
+    for t in 0..m.refs.len() {
+        let r = m.refs[t]
+        if r.mesh == 0 {
+            m.refs[t] = p.refs[r.face.to_u64()]
+        } else {
+            m.refs[t] = q.refs[r.face.to_u64()]
+            m.refs[t].mesh += p.meshes
+        }
+    }
+    m.meshes = p.meshes + q.meshes
+    m.simplify_topology(retained)
+    m.remove_flat_components(retained)
+    m.drop_loose_points()
+    m.measure()
+    m.sort_geometry()
+    if m.is_strict() { m } else { Mesh.failed(Status.NotManifold) }
+}
+
+@inline @deterministic
+priv fn push_times(mut points: Vec<DVec3>, p: DVec3, times: i32) {
+    for _ in 0..size_of(times) { points.push(p) }
+}
+
+/// Every hit is a point on an edge of one solid, and on the two new edges between the face it goes
+/// through and the faces beside the edge. The key of a new edge is the triangle of the first solid and
+/// that of the second.
+@deterministic
+priv fn add_new_edge_verts(mut on: Cuts, mut fresh: Cuts, hits: Vec<Hit>, kept: Kept, m: Mesh, forward: bool, shift: i32) {
+    for i in 0..hits.len() {
+        let (h, n) = (hits[i], kept.count[i])
+        let right = key_of(m.edges[h.edge.to_u64()].pair / 3, h.face, forward)
+        let left = key_of(h.edge / 3, h.face, forward)
+        let at = EdgePos { pos: 0.0, vert: kept.first[i], hit: i.to_i32() + shift, starts: n < 0 }
+        for j in 0..size_of(n) { on.push(h.edge.to_u64(), EdgePos { vert: at.vert + j, ..at }) }
+        for j in 0..size_of(n) { fresh.push(right, EdgePos { vert: at.vert + j, starts: (n < 0) != !forward, ..at }) }
+        for j in 0..size_of(n) { fresh.push(left, EdgePos { vert: at.vert + j, starts: (n < 0) != forward, ..at }) }
+    }
+}
+
+@inline @deterministic
+priv fn key_of(own: i32, other: i32, forward: bool) -> u64 {
+    if forward { (own.to_u64() << 32) | other.to_u64() } else { (other.to_u64() << 32) | own.to_u64() }
+}
+
+/// Counts the edges of each face and makes room for them. A triangle that keeps none has no face.
+@deterministic
+priv fn size_output(
+    p: Mesh, q: Mesh, kp: Kept, kq: Kept, pq: Vec<Hit>, kpq: Kept, qp: Vec<Hit>, kqp: Kept, turn: bool
+) -> Assembly {
+    let np = p.triangles()
+    let sides: Vec<i32> = Vec.filled(np + q.triangles(), 0i32)
+    for e in 0..p.edges.len() { sides[e / 3] += size_of(kp.count[p.edges[e].start.to_u64()]) }
+    for e in 0..q.edges.len() { sides[np + e / 3] += size_of(kq.count[q.edges[e].start.to_u64()]) }
+    for i in 0..pq.len() {
+        let (h, n) = (pq[i], size_of(kpq.count[i]))
+        sides[np + h.face.to_u64()] += n
+        sides[h.edge.to_u64() / 3] += n
+        sides[p.edges[h.edge.to_u64()].pair.to_u64() / 3] += n
+    }
+    for i in 0..qp.len() {
+        let (h, n) = (qp[i], size_of(kqp.count[i]))
+        sides[h.face.to_u64()] += n
+        sides[np + h.edge.to_u64() / 3] += n
+        sides[np + q.edges[h.edge.to_u64()].pair.to_u64() / 3] += n
+    }
+    let a = Assembly { points: [], edges: [], refs: [], starts: [0], next: [], face: Vec.with_capacity(sides.len()), normals: [] }
+    let total: u64 = 0
+    for t in 0..sides.len() {
+        a.face.push(a.normals.len().to_u32())
+        if sides[t] <= 0 { continue }
+        total += sides[t].to_u64()
+        a.starts.push(total)
+        a.normals.push(if t < np { p.face_normals[t] } else if turn { -q.face_normals[t - np] } else { q.face_normals[t - np] })
+    }
+    a.next = [s for s in a.starts]
+    a.edges = Vec.filled(total, GONE)
+    a.refs = Vec.filled(total, ref_of(0, 0))
+    a
+}
+
+/// Puts the starts in front, by swaps from both ends, and sorts each half along the edge. The first of
+/// one half goes with the first of the other.
+@deterministic
+priv fn pair_positions(mut run: Vec<EdgePos>) -> u64 {
+    let n = run.len() / 2
+    // A piece of an edge that starts and does not end would leave a hole.
+    assert run.len() % 2 == 0
+    let (first, last) = (0u64, run.len())
+    while true {
+        while first != last && run[first].starts { first += 1 }
+        if first == last { break }
+        last -= 1
+        while first != last && !run[last].starts { last -= 1 }
+        if first == last { break }
+        run.swap(first, last)
+        first += 1
+    }
+    let starts: [EdgePos] = run.slice_mut(0, n)
+    starts.sort_by(in_order)
+    let ends: [EdgePos] = run.slice_mut(n, 2 * n)
+    ends.sort_by(in_order)
+    n
+}
+
+/// Adds what is left of the edges that go through the other solid. Returns which halves were not cut.
+@deterministic
+fn Assembly.append_partial_edges(mut a: Assembly, cuts: Cuts, m: Mesh, kept: Kept, side: Side) -> Vec<bool> {
+    let whole: Vec<bool> = Vec.filled(m.edges.len(), true)
+    let run: Vec<EdgePos> = []
+    let g: u64 = 0
+    while g < cuts.sorted.len() {
+        let e = cuts.sorted[g].0
+        g = cuts.run(g, mut run)
+        // The hits come by number, so that the points in one place have a fixed order.
+        run.sort_by(in_order)
+        let h = m.edges[e]
+        whole[e] = false
+        whole[h.pair.to_u64()] = false
+        let along = m.points[h.end.to_u64()] - m.points[h.start.to_u64()]
+        for i in 0..run.len() { run[i].pos = dot3(a.points[run[i].vert.to_u64()], along) }
+        for i in 0..2 {
+            let v = (if i == 0 { h.start } else { h.end }).to_u64()
+            let n = kept.count[v]
+            if n == 0 { continue }
+            let pos = dot3(a.points[kept.first[v].to_u64()], along)
+            for j in 0..size_of(n) {
+                run.push(EdgePos { pos, vert: kept.first[v] + j, hit: 0x7fff_ffff, starts: (n > 0) == (i == 0) })
+            }
+        }
+        let (left, right) = (e / 3, h.pair.to_u64() / 3)
+        let n = pair_positions(mut run)
+        for i in 0..n {
+            a.add(run[i].vert, run[i + n].vert, ref_of(side.number, left), ref_of(side.number, right)
+                a.face[side.faces + left], a.face[side.faces + right])
+        }
+    }
+    whole
+}
+
+/// Adds the edges along which a face of one solid meets a face of the other.
+@deterministic
+fn Assembly.append_new_edges(mut a: Assembly, cuts: Cuts, second: u64) {
+    let run: Vec<EdgePos> = []
+    let g: u64 = 0
+    while g < cuts.sorted.len() {
+        let key = cuts.sorted[g].0
+        g = cuts.run(g, mut run)
+        run.sort_by(in_order)
+        let b = Box3.new()
+        for e in run { b.grow(a.points[e.vert.to_u64()]) }
+        let size = b.max - b.min
+        for i in 0..run.len() {
+            let p = a.points[run[i].vert.to_u64()]
+            run[i].pos = if size.x > size.y && size.x > size.z { p.x } else if size.y > size.z { p.y } else { p.z }
+        }
+        let (left, right) = (key >> 32, key & 0xffff_ffff)
+        let n = pair_positions(mut run)
+        for i in 0..n {
+            a.add(run[i].vert, run[i + n].vert, ref_of(0, left), ref_of(1, right), a.face[left], a.face[second + right])
+        }
+    }
+}
+
+/// Adds the edges that the other solid does not cut and that are not inside or outside it as a whole.
+@deterministic
+fn Assembly.append_whole_edges(mut a: Assembly, m: Mesh, whole: Vec<bool>, kept: Kept, side: Side) {
+    for e in 0..m.edges.len() {
+        let h = m.edges[e]
+        if !whole[e] || !h.is_forward() { continue }
+        let n = kept.count[h.start.to_u64()]
+        if n == 0 { continue }
+        let (start, end) = (kept.first[h.start.to_u64()], kept.first[h.end.to_u64()])
+        if n < 0 { std.mem.swap(mut start, mut end) }
+        let (left, right) = (e / 3, h.pair.to_u64() / 3)
+        for i in 0..size_of(n) {
+            a.add(start + i, end + i, ref_of(side.number, left), ref_of(side.number, right)
+                a.face[side.faces + left], a.face[side.faces + right])
+        }
+    }
+}

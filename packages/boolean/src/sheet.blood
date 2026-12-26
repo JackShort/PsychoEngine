@@ -1,0 +1,189 @@
+// A changed port of `robust/arrangement.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Splits one triangle along the lines and at the points in which others touch it.
+namespace boolean
+
+/// A triangle seen along the axis from which it looks largest, with the points that lie in it.
+struct Sheet {
+    normal: [std.bigint.BigInt; 3]
+    axis: u64
+    /// The points by their places in the common list, the three corners first.
+    ids: Vec<u32>
+    place: std.Map<u32, u64>
+    flats: Vec<Flat>
+    /// The points as seen from the first corner, rounded, and whether they are the points themselves.
+    near: Vec<DVec2>
+    exact: Vec<bool>
+}
+
+@deterministic
+fn Sheet.new(points: Points, corners: [u32; 3]) -> Sheet {
+    let normal = exact_normal(points.list[corners[0].to_u64()], points.list[corners[1].to_u64()], points.list[corners[2].to_u64()])
+    let axis = main_axis(normal)
+    let s = Sheet { normal, axis, ids: [], place: std.Map.new(), flats: [], near: [], exact: [] }
+    for c in corners { let _ = s.add(points, c) }
+    s
+}
+
+@deterministic
+fn Sheet.add(mut s: Sheet, points: Points, id: u32) -> u64 {
+    if s.place.get_cloned(id) is .Some(i) { return i }
+    let i = s.ids.len()
+    let own = points.list[id.to_u64()].seen_along(s.axis)
+    if i == 0 {
+        s.near.push(DVec2.new(0.0, 0.0))
+        s.exact.push(true)
+    } else {
+        let way = own.from(s.flats[0])
+        let w = own.w.mul(s.flats[0].w)
+        let (x, y) = (rounded(way.0, w), rounded(way.1, w))
+        s.near.push(DVec2.new(x.0, y.0))
+        s.exact.push(x.1 && y.1)
+    }
+    s.place.insert(id, i)
+    s.ids.push(id)
+    s.flats.push(own)
+    i
+}
+
+@deterministic
+fn Sheet.turn(s: Sheet, i: u64, j: u64, k: u64) -> i32 {
+    if rough_turn(s.near[i], s.near[j], s.near[k]) is .Some(t) { return t }
+    exact_turn(s.flats[i], s.flats[j], s.flats[k])
+}
+
+/// A box around the line from `i` to `j` with room for rounding.
+@deterministic
+fn Sheet.box_of(s: Sheet, i: u64, j: u64) -> Rect {
+    let r = Rect.from_points(s.near[i], s.near[j])
+    let room = { (x: f64) -> f64 => std.f64.abs(x) * 1.0e-15 + LEAST_NORMAL }
+    r.min = DVec2.new(r.min.x - room(r.min.x), r.min.y - room(r.min.y))
+    r.max = DVec2.new(r.max.x + room(r.max.x), r.max.y + room(r.max.y))
+    r
+}
+
+/// The points in which `lines` cross each other between their ends, added to `points`.
+@deterministic
+fn crossings_of(mut points: Points, corners: [u32; 3], lines: [(u32, u32)]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if lines.len < 2 { return out }
+    let s = Sheet.new(points, corners)
+    let ends: Vec<(u64, u64)> = Vec.with_capacity(lines.len)
+    for l in lines {
+        let from = s.add(points, l.0)
+        ends.push((from, s.add(points, l.1)))
+    }
+    let boxes: Vec<Rect> = [s.box_of(e.0, e.1) for e in ends]
+    for pair in touching_pairs(boxes) {
+        let ((a, b), (c, d)) = (ends[pair.0], ends[pair.1])
+        if s.turn(a, b, c) * s.turn(a, b, d) >= 0 || s.turn(c, d, a) * s.turn(c, d, b) >= 0 { continue }
+        let .Some(flat) = meet_line(s.flats[a], s.flats[b], s.flats[c], s.flats[d]) else { continue }
+        out.push(points.add(flat.lifted(s.axis, points.list[corners[0].to_u64()], s.normal)))
+    }
+    out
+}
+
+/// The pairs of boxes that touch, in the order of their numbers.
+@deterministic
+fn touching_pairs(boxes: [Rect]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if boxes.len <= 64 {
+        for i in 0..boxes.len {
+            for j in i + 1..boxes.len { if boxes[i].overlaps(boxes[j]) { out.push((i, j)) } }
+        }
+        return out
+    }
+    let order: Vec<u64> = [i for i in 0..boxes.len]
+    order.sort_by { a, b => f64_order(boxes[a].min.x, boxes[b].min.x) }
+    let keys: Vec<u64> = []
+    let active: Vec<u64> = []
+    for i in order {
+        active = [k for k in active if boxes[k].max.x >= boxes[i].min.x]
+        for k in active { if boxes[k].overlaps(boxes[i]) { keys.push(either_way(k, i)) } }
+        active.push(i)
+    }
+    keys.sort_unstable()
+    [(k >> 32, k & 0xffff_ffff) for k in keys]
+}
+
+@inline @deterministic
+priv fn f64_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The triangles into which a sheet falls, by places in the common list, and all points in it.
+struct Split {
+    ids: Vec<u32>
+    tris: Vec<[u32; 3]>
+}
+
+@deterministic
+fn split_sheet(points: Points, corners: [u32; 3], lines: [(u32, u32)], spots: [u32]) -> Split {
+    let s = Sheet.new(points, corners)
+    let ends: Vec<(u64, u64)> = Vec.with_capacity(lines.len)
+    for l in lines {
+        let from = s.add(points, l.0)
+        ends.push((from, s.add(points, l.1)))
+    }
+    for id in spots { let _ = s.add(points, id) }
+    let edges = s.edges_along(ends)
+    let n = s.ids.len()
+    let (i, j) = ((s.axis + 1) % 3, (s.axis + 2) % 3)
+    let order: Vec<u64> = [k for k in 0..n]
+    order.sort_by { a, b =>
+        let (p, q) = (s.ids[a].to_u64(), s.ids[b].to_u64())
+        let o = points.list[p].order_along(points.list[q], i)
+        if o == Ordering.Equal { points.list[p].order_along(points.list[q], j) } else { o }
+    }
+    let rank: Vec<u32> = Vec.filled(n, 0u32)
+    for r in 0..n { rank[order[r]] = r.to_u32() }
+    let turned = s.normal[s.axis].is_neg()
+    let ids = s.ids.clone()
+    let out: Vec<[u32; 3]> = []
+    for t in triangulate_flat(s.flats.clone(), s.near.clone(), s.exact.clone(), rank, edges) {
+        out.push(if turned { [ids[t[0]], ids[t[2]], ids[t[1]]] } else { [ids[t[0]], ids[t[1]], ids[t[2]]] })
+    }
+    Split { ids, tris: out }
+}
+
+/// The lines cut at every point that lies on them, without doubles, in the order of their ends.
+@deterministic
+fn Sheet.edges_along(s: Sheet, lines: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let by_x: Vec<u64> = [i for i in 0..s.ids.len()]
+    by_x.sort_by { a, b => f64_order(s.near[a].x, s.near[b].x) }
+    let keys: Vec<u64> = []
+    for l in lines {
+        let on = s.points_on(l.0, l.1, by_x)
+        for i in 1..on.len() { keys.push(either_way(on[i - 1], on[i])) }
+    }
+    keys.sort_unstable()
+    let out: Vec<(u64, u64)> = []
+    for i in 0..keys.len() {
+        if i == 0 || keys[i] != keys[i - 1] { out.push((keys[i] >> 32, keys[i] & 0xffff_ffff)) }
+    }
+    out
+}
+
+/// The points on the line from `a` to `b` in their order along it.
+@deterministic
+fn Sheet.points_on(s: Sheet, a: u64, b: u64, by_x: [u64]) -> Vec<u64> {
+    let r = s.box_of(a, b)
+    let (from, to) = (0u64, by_x.len)
+    while from < to {
+        let mid = (from + to) / 2
+        if s.near[by_x[mid]].x < r.min.x { from = mid + 1 } else { to = mid }
+    }
+    let v = s.flats[b].from(s.flats[a])
+    let whole = v.0.mul(v.0).add(v.1.mul(v.1))
+    let places: Vec<(std.bigint.BigInt, u64)> = []
+    for k in from..by_x.len {
+        let i = by_x[k]
+        if s.near[i].x > r.max.x { break }
+        if !r.contains(s.near[i]) || (rough_turn(s.near[a], s.near[b], s.near[i]) is .Some(_)) { continue }
+        let u = s.flats[i].from(s.flats[a])
+        if u.0.mul(v.1) != u.1.mul(v.0) { continue }
+        let along = u.0.mul(v.0).add(u.1.mul(v.1))
+        if !along.is_neg() && along.mul(s.flats[b].w) <= whole.mul(s.flats[i].w) { places.push((along, i)) }
+    }
+    places.sort_by { p, q => std.Ord.cmp(p.0.mul(s.flats[q.1].w), q.0.mul(s.flats[p.1].w)) }
+    [p.1 for p in places]
+}

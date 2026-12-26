@@ -1,0 +1,261 @@
+// A changed port of `robust/cdt.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold
+// by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Splits a triangle at points inside of it, so that given lines become edges and no circle around a
+/// piece holds a corner of its neighbour. Of two diagonals that are equally good, the one whose ends
+/// come first from left to right wins, so the pieces do not depend on the order of the points.
+namespace boolean
+
+/// A piece. Edge `i` goes from corner `i` to the next one.
+@derive(Copy)
+struct Facet {
+    v: [u64; 3]
+    /// The piece on the other side of each edge, or -1.
+    beside: [i32; 3]
+    /// True for edges that must stay.
+    fixed: [bool; 3]
+    alive: bool
+}
+
+/// Where a point lies in a piece.
+@derive(Copy, std.Eq)
+enum Spot { Outside, Inside, OnEdge(u64), OnCorner }
+
+struct Cdt {
+    points: Vec<Flat>
+    /// The points as seen from the first one, rounded, and whether they are the points themselves.
+    near: Vec<DVec2>
+    exact: Vec<bool>
+    facets: Vec<Facet>
+    suspects: Vec<u64>
+    /// A piece at each point.
+    some: Vec<u64>
+    /// The place of each point from left to right.
+    rank: Vec<u32>
+}
+
+/// The pieces of the triangle of the first three points. The others lie in it, and `lines` are pairs
+/// of points without another point between them.
+@deterministic
+fn triangulate_flat(move points: Vec<Flat>, move near: Vec<DVec2>, move exact: Vec<bool>, move rank: Vec<u32>, lines: [(u64, u64)]) -> Vec<[u64; 3]> {
+    let n = points.len()
+    let c = Cdt { points, near, exact, facets: [], suspects: [], some: Vec.filled(n, 0u64), rank }
+    let v: [u64; 3] = if exact_turn(c.points[0], c.points[1], c.points[2]) < 0 { [0, 2, 1] } else { [0, 1, 2] }
+    c.facets.push(Facet { v, beside: [-1, -1, -1], fixed: [false, false, false], alive: true })
+    for p in 3..n {
+        let first = c.facets.len()
+        c.insert_point(p)
+        c.settle(first)
+    }
+    for l in lines {
+        let first = c.facets.len()
+        c.insert_line(l.0, l.1)
+        c.settle(first)
+    }
+    [f.v for f in c.facets if f.alive]
+}
+
+@deterministic
+fn Cdt.turn(c: Cdt, i: u64, j: u64, k: u64) -> i32 {
+    let (a, b, d) = (c.near[i], c.near[j], c.near[k])
+    if c.exact[i] && c.exact[j] && c.exact[k] {
+        if sure_turn(a, b, d) is .Some(s) { return s }
+    }
+    if rough_turn(a, b, d) is .Some(s) { return s }
+    exact_turn(c.points[i], c.points[j], c.points[k])
+}
+
+/// 1 if `p` lies inside the circle around a piece.
+@deterministic
+fn Cdt.in_circle(c: Cdt, t: [u64; 3], p: u64) -> i32 {
+    let (i, j, k) = (t[0], t[1], t[2])
+    if c.exact[i] && c.exact[j] && c.exact[k] && c.exact[p] {
+        if sure_in_circle(c.near[i], c.near[j], c.near[k], c.near[p]) is .Some(s) { return s }
+    }
+    if rough_in_circle(c.near[i], c.near[j], c.near[k], c.near[p]) is .Some(s) { return s }
+    exact_in_circle(c.points[i], c.points[j], c.points[k], c.points[p])
+}
+
+/// Which of two diagonals wins, by the ranks of its ends.
+@deterministic
+fn Cdt.diagonal(c: Cdt, u: u64, v: u64) -> u64 {
+    let (a, b) = (c.rank[u].to_u64(), c.rank[v].to_u64())
+    if a < b { (a << 32) | b } else { (b << 32) | a }
+}
+
+@deterministic
+fn Cdt.spot(c: Cdt, p: u64, v: [u64; 3]) -> Spot {
+    let (a, b, d) = (c.turn(v[0], v[1], p), c.turn(v[1], v[2], p), c.turn(v[2], v[0], p))
+    if a < 0 || b < 0 || d < 0 { return .Outside }
+    if a != 0 && b != 0 && d != 0 { return .Inside }
+    if b != 0 && d != 0 { return .OnEdge(0) }
+    if a != 0 && d != 0 { return .OnEdge(1) }
+    if a != 0 && b != 0 { return .OnEdge(2) }
+    if a == 0 && b == 0 && d == 0 { .Outside } else { .OnCorner }
+}
+
+@deterministic
+fn Cdt.add_facet(mut c: Cdt, v: [u64; 3], beside: [i32; 3], fixed: [bool; 3]) {
+    c.facets.push(Facet { v, beside, fixed, alive: true })
+}
+
+@deterministic
+fn Cdt.record(mut c: Cdt, t: u64) {
+    for v in c.facets[t].v { c.some[v] = t }
+}
+
+/// The edge of piece `t` behind which `other` lies.
+@deterministic
+fn Cdt.edge_to(c: Cdt, t: u64, other: u64) -> u64 {
+    let beside = c.facets[t].beside
+    if beside[0] == other.to_i32() { 0 } else if beside[1] == other.to_i32() { 1 } else { 2 }
+}
+
+/// Tells the piece behind edge `e` of `t` that `new` takes the place of `t`.
+@deterministic
+fn Cdt.rewire(mut c: Cdt, t: u64, e: u64, new: u64) {
+    let n = c.facets[t].beside[e]
+    if n < 0 { return }
+    let back = c.edge_to(n.to_u64(), t)
+    c.facets[n.to_u64()].beside[back] = new.to_i32()
+}
+
+@deterministic
+fn Cdt.insert_point(mut c: Cdt, p: u64) {
+    let (t, spot) = c.locate(p)
+    if spot is .Inside { c.split_inside(t, p) }
+    if spot is .OnEdge(e) { c.split_edge(t, e, p) }
+}
+
+/// Walks from the newest piece towards the point. If that leads nowhere, it looks at all of them.
+@deterministic
+fn Cdt.locate(c: Cdt, p: u64) -> (u64, Spot) {
+    let at = c.facets.len() - 1
+    while !c.facets[at].alive { at -= 1 }
+    for _ in 0..4 * c.facets.len() + 16 {
+        let v = c.facets[at].v
+        let spot = c.spot(p, v)
+        if spot != Spot.Outside { return (at, spot) }
+        let next: i32 = -1
+        for e in 0u64..3 {
+            if next < 0 && c.turn(v[e], v[(e + 1) % 3], p) < 0 { next = c.facets[at].beside[e] }
+        }
+        if next < 0 { break }
+        at = next.to_u64()
+    }
+    for i in 0..c.facets.len() {
+        if !c.facets[i].alive { continue }
+        let spot = c.spot(p, c.facets[i].v)
+        if spot != Spot.Outside { return (i, spot) }
+    }
+    (at, .Outside)
+}
+
+@deterministic
+fn Cdt.split_inside(mut c: Cdt, t: u64, p: u64) {
+    let old = c.facets[t]
+    let base = c.facets.len()
+    for k in 0u64..3 {
+        let (next, prev) = (base + (k + 1) % 3, base + (k + 2) % 3)
+        c.add_facet([old.v[k], old.v[(k + 1) % 3], p], [old.beside[k], next.to_i32(), prev.to_i32()], [old.fixed[k], false, false])
+    }
+    for k in 0u64..3 {
+        c.rewire(t, k, base + k)
+        c.record(base + k)
+    }
+    c.facets[t].alive = false
+}
+
+@deterministic
+fn Cdt.split_edge(mut c: Cdt, t: u64, e: u64, p: u64) {
+    let n = c.facets[t].beside[e]
+    c.split_side(t, e, p)
+    if n < 0 { return }
+    c.split_side(n.to_u64(), c.edge_to(n.to_u64(), t), p)
+    c.join_halves()
+}
+
+@deterministic
+fn Cdt.split_side(mut c: Cdt, t: u64, e: u64, p: u64) {
+    let old = c.facets[t]
+    let (f, g) = ((e + 1) % 3, (e + 2) % 3)
+    let first = c.facets.len()
+    c.add_facet([old.v[e], p, old.v[g]], [old.beside[e], first.to_i32() + 1, old.beside[g]], [old.fixed[e], false, old.fixed[g]])
+    c.add_facet([p, old.v[f], old.v[g]], [old.beside[e], old.beside[f], first.to_i32()], [old.fixed[e], old.fixed[f], false])
+    c.rewire(t, f, first + 1)
+    c.rewire(t, g, first)
+    c.record(first)
+    c.record(first + 1)
+    c.facets[t].alive = false
+}
+
+/// After both sides of an edge were split, the four halves still name the old pieces across it.
+@deterministic
+fn Cdt.join_halves(mut c: Cdt) {
+    let open: Vec<(u64, u64)> = []
+    for i in c.facets.len() - 4..c.facets.len() {
+        for e in 0u64..3 {
+            let n = c.facets[i].beside[e]
+            if n >= 0 && !c.facets[n.to_u64()].alive { open.push((i, e)) }
+        }
+    }
+    for i in 0..open.len() {
+        for j in i + 1..open.len() {
+            let ((s, e), (t, f)) = (open[i], open[j])
+            let (a, b) = (c.facets[s].v, c.facets[t].v)
+            if a[e] == b[(f + 1) % 3] && a[(e + 1) % 3] == b[f] {
+                c.facets[s].beside[e] = t.to_i32()
+                c.facets[t].beside[f] = s.to_i32()
+            }
+        }
+    }
+}
+
+/// Turns diagonals until every piece from `first` on fits with its neighbours.
+@deterministic
+fn Cdt.settle(mut c: Cdt, first: u64) {
+    for t in first..c.facets.len() { c.suspects.push(t) }
+    while (try c.suspects.pop()).ok() is .Some(t) {
+        if !c.facets[t].alive { continue }
+        for e in 0u64..3 {
+            if !c.try_flip(t, e) { continue }
+            c.suspects.push(c.facets.len() - 2)
+            c.suspects.push(c.facets.len() - 1)
+            break
+        }
+    }
+}
+
+@deterministic
+fn Cdt.try_flip(mut c: Cdt, t: u64, e: u64) -> bool {
+    let own = c.facets[t]
+    if own.fixed[e] || own.beside[e] < 0 { return false }
+    let n = own.beside[e].to_u64()
+    let back = c.edge_to(n, t)
+    let (a, b, d) = (own.v[e], own.v[(e + 1) % 3], own.v[(e + 2) % 3])
+    let far = c.facets[n].v[(back + 2) % 3]
+    let inside = c.in_circle(own.v, far)
+    if inside < 0 || (inside == 0 && c.diagonal(d, far) >= c.diagonal(a, b)) { return false }
+    if c.turn(a, far, d) <= 0 || c.turn(far, b, d) <= 0 { return false }
+    c.flip(t, e, n, back)
+    true
+}
+
+@deterministic
+fn Cdt.flip(mut c: Cdt, t: u64, e: u64, n: u64, back: u64) {
+    let (own, other) = (c.facets[t], c.facets[n])
+    let (f, g) = ((e + 1) % 3, (e + 2) % 3)
+    let (h, i) = ((back + 1) % 3, (back + 2) % 3)
+    let (a, b, d, far) = (own.v[e], own.v[f], own.v[g], other.v[i])
+    let first = c.facets.len()
+    c.add_facet([a, far, d], [other.beside[h], first.to_i32() + 1, own.beside[g]], [other.fixed[h], false, own.fixed[g]])
+    c.add_facet([far, b, d], [other.beside[i], own.beside[f], first.to_i32()], [other.fixed[i], own.fixed[f], false])
+    c.rewire(t, f, first + 1)
+    c.rewire(t, g, first)
+    c.rewire(n, h, first)
+    c.rewire(n, i, first + 1)
+    c.record(first)
+    c.record(first + 1)
+    c.facets[t].alive = false
+    c.facets[n].alive = false
+}

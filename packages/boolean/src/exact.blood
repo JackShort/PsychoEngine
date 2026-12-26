@@ -1,0 +1,215 @@
+// A changed port of `robust/exact/filtered.rs`, `robust/exact/approx.rs` and `robust/exact/intpred.rs`
+// of manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see
+// LICENSE and NOTICE.
+
+/// On which side of a line or a plane a point lies, without rounding. The answer is a sign: 1, 0 or
+/// -1. Most of them come out of rounded numbers whose error is known, and the rest out of whole ones.
+namespace boolean
+
+/// The shares of the sum of all products that rounding can reach at most, from J. R. Shewchuk's
+/// "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates", 1997.
+priv const SIDE_BOUND: f64 = 7.771561172376103e-16
+priv const TURN_BOUND: f64 = 3.330669073875472e-16
+priv const LEAST_NORMAL: f64 = 2.2250738585072014e-308
+/// Half the step between 1 and the next number.
+priv const HALF_STEP: f64 = 1.1102230246251565e-16
+
+/// The side of the triangle `a`, `b`, `c` on which `p` lies: 1 where its corners go counter-clockwise.
+@deterministic
+priv fn side(a: DVec3, b: DVec3, c: DVec3, p: DVec3) -> i32 {
+    if side_near(a, b, c, p) is .Some(s) { return s }
+    // Walls along the axes are common, and need no large numbers.
+    if (a.x == b.x && a.x == c.x && a.x == p.x) || (a.y == b.y && a.y == c.y && a.y == p.y) || (a.z == b.z && a.z == c.z && a.z == p.z) { return 0 }
+    side_whole(a, b, c, p)
+}
+
+/// The same, or nothing if rounding could have turned the answer.
+@deterministic
+priv fn side_near(a: DVec3, b: DVec3, c: DVec3, p: DVec3) -> Option<i32> {
+    let (u, v, w) = (b - a, c - a, p - a)
+    let (yz, zy) = (v.y * w.z, v.z * w.y)
+    let (zx, xz) = (v.z * w.x, v.x * w.z)
+    let (xy, yx) = (v.x * w.y, v.y * w.x)
+    let det = u.x * (yz - zy) + u.y * (zx - xz) + u.z * (xy - yx)
+    let all = (std.f64.abs(yz) + std.f64.abs(zy)) * std.f64.abs(u.x)
+        + (std.f64.abs(zx) + std.f64.abs(xz)) * std.f64.abs(u.y)
+        + (std.f64.abs(xy) + std.f64.abs(yx)) * std.f64.abs(u.z)
+    if all >= LEAST_NORMAL && std.f64.is_finite(all) && std.f64.abs(det) > SIDE_BOUND * all { return .Some(sign_of(det)) }
+    .None
+}
+
+/// True if `p` lies above the triangle `a`, `b`, `c`, on the side from which its corners go
+/// counter-clockwise. A point in the plane is not above it.
+@deterministic
+priv fn is_above(a: DVec3, b: DVec3, c: DVec3, p: DVec3) -> bool { side(a, b, c, p) > 0 }
+
+@inline @deterministic
+priv fn sign_of(x: f64) -> i32 { if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 } }
+
+/// All coordinates are counted in the smallest step that one of them needs.
+@deterministic
+priv fn side_whole(a: DVec3, b: DVec3, c: DVec3, p: DVec3) -> i32 {
+    let n = whole_steps([a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, p.x, p.y, p.z])
+    let from_a = { (i: u64) -> std.bigint.BigInt => n[i].sub(n[i % 3]) }
+    let minor = { (i: u64, j: u64) -> std.bigint.BigInt =>
+        from_a(6 + i).mul(from_a(9 + j)).sub(from_a(6 + j).mul(from_a(9 + i)))
+    }
+    let det = from_a(3).mul(minor(1, 2)).add(from_a(4).mul(minor(2, 0))).add(from_a(5).mul(minor(0, 1)))
+    big_sign(det)
+}
+
+/// Which way a path in the plane turns from `a` over `b` to `c`: 1 to the left.
+@deterministic
+priv fn turn(a: DVec2, b: DVec2, c: DVec2) -> i32 {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    let det = left - right
+    let all = std.f64.abs(left) + std.f64.abs(right)
+    if all >= LEAST_NORMAL && std.f64.is_finite(all) && std.f64.abs(det) > TURN_BOUND * all { return sign_of(det) }
+    if (a.x == b.x && a.x == c.x) || (a.y == b.y && a.y == c.y) { return 0 }
+    let n = whole_steps([a.x, a.y, b.x, b.y, c.x, c.y])
+    big_sign(n[2].sub(n[0]).mul(n[5].sub(n[1])).sub(n[3].sub(n[1]).mul(n[4].sub(n[0]))))
+}
+
+/// Every number as a whole one, counted in the smallest step that one of them needs.
+@deterministic
+priv fn whole_steps(list: [f64]) -> Vec<std.bigint.BigInt> {
+    let step: i32 = 4096
+    for x in list {
+        let (whole, power) = parts_of(x)
+        if whole != 0 && power < step { step = power }
+    }
+    [in_steps(x, step) for x in list]
+}
+
+/// A number as a whole one times a power of two. The whole one is odd or zero.
+@deterministic
+priv fn parts_of(x: f64) -> (i64, i32) {
+    let bits = std.f64.to_bits(x)
+    let raw = ((bits >> 52) & 0x7ff).to_i32()
+    let whole = (bits & 0x000f_ffff_ffff_ffff).to_i64()
+    if raw > 0 { whole += 0x0010_0000_0000_0000 }
+    if whole == 0 { return (0, 0) }
+    let power = (if raw > 0 { raw } else { 1 }) - 1075
+    let zeros = whole.to_u64().trailing_zeros().to_i32()
+    whole = whole >> zeros.to_i64()
+    (if bits >> 63 == 1 { -whole } else { whole }, power + zeros)
+}
+
+@deterministic
+priv fn in_steps(x: f64, step: i32) -> std.bigint.BigInt {
+    let (whole, power) = parts_of(x)
+    if whole == 0 { return std.bigint.BigInt.zero() }
+    std.bigint.BigInt.from_i64(whole).shl((power - step).to_u64())
+}
+
+@inline @deterministic
+priv fn big_sign(x: std.bigint.BigInt) -> i32 { if x.is_pos() { 1 } else if x.is_neg() { -1 } else { 0 } }
+
+// The next ones take numbers that are rounded themselves, so their bounds count the size of the
+// coordinates and not only that of the products.
+
+/// The sign of `det` if its error of up to `bound` cannot turn it.
+@inline @deterministic
+priv fn certain(det: f64, bound: f64) -> Option<i32> {
+    if !std.f64.is_finite(det) || !std.f64.is_finite(bound) || bound < LEAST_NORMAL { return .None }
+    if det > bound { .Some(1) } else if det < -bound { .Some(-1) } else { .None }
+}
+
+@inline @deterministic
+priv fn size3(a: f64, b: f64, c: f64) -> f64 { std.f64.abs(a) + std.f64.abs(b) + std.f64.abs(c) }
+
+@deterministic
+priv fn rough_turn(a: DVec2, b: DVec2, c: DVec2) -> Option<i32> {
+    let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    certain(det, 16.0 * HALF_STEP * size3(a.x, b.x, c.x) * size3(a.y, b.y, c.y))
+}
+
+/// For points that are not rounded.
+@deterministic
+priv fn sure_turn(a: DVec2, b: DVec2, c: DVec2) -> Option<i32> {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    certain(left - right, 8.0 * HALF_STEP * (std.f64.abs(left) + std.f64.abs(right)))
+}
+
+@deterministic
+priv fn rough_side(a: DVec3, b: DVec3, c: DVec3, p: DVec3) -> Option<i32> {
+    let (u, v, w) = (b - a, c - a, p - a)
+    let det = (u.y * v.z - u.z * v.y) * w.x + (u.z * v.x - u.x * v.z) * w.y + (u.x * v.y - u.y * v.x) * w.z
+    let x = size3(a.x, b.x, c.x) + std.f64.abs(p.x)
+    let y = size3(a.y, b.y, c.y) + std.f64.abs(p.y)
+    let z = size3(a.z, b.z, c.z) + std.f64.abs(p.z)
+    certain(det, 32.0 * HALF_STEP * (y * z * x))
+}
+
+/// 1 if `p` lies inside the circle through `a`, `b` and `c`, which go counter-clockwise.
+@deterministic
+priv fn rough_in_circle(a: DVec2, b: DVec2, c: DVec2, p: DVec2) -> Option<i32> {
+    let (u, v, w) = (a - p, b - p, c - p)
+    let det = (u.x * u.x + u.y * u.y) * (v.x * w.y - w.x * v.y)
+        + (v.x * v.x + v.y * v.y) * (w.x * u.y - u.x * w.y)
+        + (w.x * w.x + w.y * w.y) * (u.x * v.y - v.x * u.y)
+    let x = high(high(std.f64.abs(a.x), std.f64.abs(b.x)), std.f64.abs(c.x)) + std.f64.abs(p.x)
+    let y = high(high(std.f64.abs(a.y), std.f64.abs(b.y)), std.f64.abs(c.y)) + std.f64.abs(p.y)
+    certain(det, 64.0 * HALF_STEP * (x * x + y * y) * x * y)
+}
+
+/// The same for points that are not rounded.
+@deterministic
+priv fn sure_in_circle(a: DVec2, b: DVec2, c: DVec2, p: DVec2) -> Option<i32> {
+    let (u, v, w) = (a - p, b - p, c - p)
+    let (vw, wv) = (v.x * w.y, w.x * v.y)
+    let (wu, uw) = (w.x * u.y, u.x * w.y)
+    let (uv, vu) = (u.x * v.y, v.x * u.y)
+    let (uu, vv, ww) = (u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y, w.x * w.x + w.y * w.y)
+    let all = (std.f64.abs(vw) + std.f64.abs(wv)) * uu + (std.f64.abs(wu) + std.f64.abs(uw)) * vv + (std.f64.abs(uv) + std.f64.abs(vu)) * ww
+    certain(uu * (vw - wv) + vv * (wu - uw) + ww * (uv - vu), 16.0 * HALF_STEP * all)
+}
+
+/// True if `p` is certainly not on the way from `a` to `b`.
+@deterministic
+priv fn surely_off(p: DVec3, a: DVec3, b: DVec3) -> bool {
+    let (u, d) = (p - a, b - a)
+    let (x, y, z) = (size3(p.x, a.x, b.x), size3(p.y, a.y, b.y), size3(p.z, a.z, b.z))
+    let c = cross3(u, d)
+    let few = 16.0 * HALF_STEP
+    if std.f64.abs(c.x) > few * y * z || std.f64.abs(c.y) > few * z * x || std.f64.abs(c.z) > few * x * y { return true }
+    let along = dot3(u, d)
+    let error = few * (x * x + y * y + z * z)
+    along < -error || along > dot3(d, d) + 2.0 * error
+}
+
+/// True if one of the nine directions across an edge of each triangle certainly parts the two.
+@deterministic
+priv fn edges_part(a: [DVec3; 3], b: [DVec3; 3]) -> bool {
+    let most = DVec3.ZERO
+    for i in 0u64..3 {
+        most = high3(most, high3(abs3(a[i]), abs3(b[i])))
+    }
+    for i in 0u64..3 {
+        let (p, q) = (a[i], a[(i + 1) % 3])
+        for j in 0u64..3 {
+            let (r, s) = (b[j], b[(j + 1) % 3])
+            let axis = cross3(q - p, s - r)
+            let (m, n) = (abs3(q) + abs3(p), abs3(s) + abs3(r))
+            let size = DVec3.new(m.y * n.z + m.z * n.y, m.z * n.x + m.x * n.z, m.x * n.y + m.y * n.x)
+            let bound = 64.0 * HALF_STEP * (size.x * (2.0 * most.x) + size.y * (2.0 * most.y) + size.z * (2.0 * most.z))
+            if !std.f64.is_finite(bound) { continue }
+            let (low_a, high_a) = extent(a, axis)
+            let (low_b, high_b) = extent(b, axis)
+            if low_a > high_b + bound || low_b > high_a + bound { return true }
+        }
+    }
+    false
+}
+
+@inline @deterministic
+priv fn abs3(p: DVec3) -> DVec3 { DVec3.new(std.f64.abs(p.x), std.f64.abs(p.y), std.f64.abs(p.z)) }
+
+/// The least and the greatest place of the corners along `axis`.
+@deterministic
+priv fn extent(t: [DVec3; 3], axis: DVec3) -> (f64, f64) {
+    let (x, y, z) = (dot3(axis, t[0]), dot3(axis, t[1]), dot3(axis, t[2]))
+    (low(low(x, y), z), high(high(x, y), z))
+}

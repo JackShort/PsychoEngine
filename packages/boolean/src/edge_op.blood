@@ -1,0 +1,462 @@
+// A changed port of `edge_op.rs` and `edge_op_orbits.rs` of manifold-rust 0.19.10 by Lars Brubaker,
+// which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Changes of a mesh edge by edge: merging the two ends of an edge, turning an edge inside its two
+/// triangles, and taking points and edges apart that are there more than once.
+namespace boolean
+
+/// True if the edge from the first to the second corner is longer than the other two.
+@deterministic
+priv fn is_first_longest(a: DVec2, b: DVec2, c: DVec2) -> bool {
+    let (u, v, w) = (b - a, c - b, a - c)
+    let long = dot2(u, u)
+    long > dot2(v, v) && long > dot2(w, w)
+}
+
+@inline @deterministic
+fn Mesh.pair_up(mut m: Mesh, a: u64, b: u64) {
+    m.edges[a].pair = b.to_i32()
+    m.edges[b].pair = a.to_i32()
+}
+
+/// Gives the halves around the end of `from` the point `vert` instead, up to but without `to`.
+@deterministic
+fn Mesh.update_vert(mut m: Mesh, vert: i32, from: u64, to: u64) {
+    let at = from
+    while at != to {
+        m.edges[at].end = vert
+        let next = next_of(at)
+        m.edges[next].start = vert
+        at = m.edges[next].pair.to_u64()
+    }
+}
+
+/// Where merging would join an edge to itself, both its ends are doubled instead and the mesh is put
+/// together the other way across it.
+@deterministic
+fn Mesh.form_loop(mut m: Mesh, at: u64, end: u64) {
+    let start_vert = m.points.len().to_i32()
+    m.points.push(m.from(at))
+    m.points.push(m.points[m.edges[at].end.to_u64()])
+    let old_match = m.edges[at].pair.to_u64()
+    let new_match = m.edges[end].pair.to_u64()
+    m.update_vert(start_vert, old_match, new_match)
+    m.update_vert(start_vert + 1, end, at)
+    m.pair_up(at, new_match)
+    m.pair_up(end, old_match)
+    m.remove_if_folded(end)
+}
+
+/// Takes a triangle out and joins its neighbours over the second and the third edge.
+@deterministic
+fn Mesh.collapse_tri(mut m: Mesh, tri: [u64; 3]) {
+    if m.edges[tri[1]].pair == -1 { return }
+    m.pair_up(m.edges[tri[1]].pair.to_u64(), m.edges[tri[2]].pair.to_u64())
+    for e in tri { m.edges[e] = GONE }
+}
+
+/// Takes out two triangles that lie folded on each other at `edge`.
+@deterministic
+fn Mesh.remove_if_folded(mut m: Mesh, edge: u64) {
+    if m.edges[edge].pair < 0 { return }
+    let a = tri_of(edge)
+    let b = tri_of(m.edges[edge].pair.to_u64())
+    if m.edges[a[1]].pair == -1 || m.edges[a[1]].end != m.edges[b[1]].end { return }
+    let first = m.edges[a[1]].pair == b[2].to_i32()
+    let second = m.edges[a[2]].pair == b[1].to_i32()
+    if first && second {
+        for e in a { m.forget_start(e) }
+    } else if first {
+        m.forget_start(a[1])
+    } else if second {
+        m.forget_start(b[1])
+    } else {
+        return
+    }
+    let (a1, a2) = (m.edges[a[1]].pair.to_u64(), m.edges[a[2]].pair.to_u64())
+    let (b1, b2) = (m.edges[b[1]].pair.to_u64(), m.edges[b[2]].pair.to_u64())
+    m.pair_up(a1, b2)
+    m.pair_up(a2, b1)
+    for e in a { m.edges[e] = GONE }
+    for e in b { m.edges[e] = GONE }
+}
+
+/// Makes the point where `e` starts not a number, so that sorting drops it.
+@inline @deterministic
+fn Mesh.forget_start(mut m: Mesh, e: u64) {
+    let v = m.edges[e].start
+    if v >= 0 { m.points[v.to_u64()] = nan3() }
+}
+
+/// Merges the start of `edge` into its end. Does nothing and returns false where a triangle would
+/// turn over or the shape would change. `tol` is how far a point may move, epsilon if negative, and
+/// points below `first_new` never move further than epsilon. `around` is empty room for a list.
+@deterministic
+fn Mesh.collapse_edge(mut m: Mesh, edge: u64, mut around: Vec<u64>, tol: f64, first_new: i32) -> bool {
+    let gone = m.edges[edge]
+    if gone.pair < 0 { return false }
+    let far = if tol < 0.0 { m.epsilon } else { tol }
+    let paired = gone.pair.to_u64()
+    let a = tri_of(edge)
+    let b = tri_of(paired)
+    let to = m.points[gone.end.to_u64()]
+    let from = m.points[gone.start.to_u64()]
+    let delta = to - from
+    let most = if gone.end < first_new { far * far } else { m.epsilon * m.epsilon }
+    if m.edges[b[1]].pair < 0 { return false }
+    let start = m.edges[b[1]].pair.to_u64()
+    if !(dot3(delta, delta) < most) && !m.may_collapse(edge, start, from, to, far) { return false }
+
+    // The halves that leave the point that stays.
+    let at = m.edges[a[1]].pair.to_u64()
+    while at != b[2] {
+        at = next_of(at)
+        around.push(at)
+        if m.edges[at].pair < 0 { break }
+        at = m.edges[at].pair.to_u64()
+    }
+
+    m.points[gone.start.to_u64()] = nan3()
+    m.collapse_tri(b)
+    at = start
+    while at != a[2] {
+        at = next_of(at)
+        let vert = m.edges[at].end
+        if m.edges[at].pair < 0 { break }
+        let next = m.edges[at].pair.to_u64()
+        // An edge to a point that the other end already has an edge to would be there twice.
+        for k in 0..around.len() {
+            if vert == m.edges[around[k]].end {
+                m.form_loop(around[k], at)
+                start = next
+                around.truncate(k)
+                break
+            }
+        }
+        at = next
+    }
+    m.update_vert(gone.end, start, a[2])
+    m.collapse_tri(a)
+    m.remove_if_folded(start)
+    true
+}
+
+/// True if no triangle around the start of `edge` turns over when that point goes `to` the other end,
+/// and no border between two faces bends. `start` is the first half to look at.
+@deterministic
+fn Mesh.may_collapse(m: Mesh, edge: u64, start: u64, from: DVec3, to: DVec3, far: f64) -> bool {
+    let paired = m.edges[edge].pair.to_u64()
+    let side = m.refs[paired / 3]
+    let last = m.points[m.edges[next_of(paired)].end.to_u64()]
+    let at = start
+    while at != paired {
+        at = next_of(at)
+        let next = m.points[m.edges[at].end.to_u64()]
+        let t = at / 3
+        let here = m.refs[t]
+        let view = view_along(m.face_normals[t])
+        if !here.same_face(side) {
+            let old = side
+            side = m.refs[edge / 3]
+            if !here.same_face(side) { return false }
+            // Between two faces, and at a sharp fold, the point may only move along the border.
+            let border = here.mesh != old.mesh || here.face != old.face
+                || dot3(m.face_normals[paired / 3], m.face_normals[t]) < -0.5
+            if border && ccw(view.of(last), view.of(from), view.of(to), far) != 0 { return false }
+        }
+        if ccw(view.of(next), view.of(last), view.of(to), m.epsilon) < 0 { return false }
+        last = next
+        if m.edges[at].pair < 0 { break }
+        at = m.edges[at].pair.to_u64()
+    }
+    true
+}
+
+/// What the turning of edges remembers.
+struct Swaps {
+    /// The last round in which each half was turned.
+    seen: Vec<i32>
+    round: i32
+    todo: Vec<i32>
+    around: Vec<u64>
+}
+
+/// Turns the long edge of a triangle without area, and writes down the edges to look at after it.
+@deterministic
+fn Mesh.swap_edge(mut m: Mesh, e: i32, mut s: Swaps) {
+    if e < 0 { return }
+    let edge = e.to_u64()
+    if m.edges[edge].pair < 0 { return }
+    let pair = m.edges[edge].pair.to_u64()
+    if s.seen[edge] == s.round && s.seen[pair] == s.round { return }
+    let a = tri_of(edge)
+    let b = tri_of(pair)
+    let p: [DVec3; 4] = [m.from(a[0]), m.from(a[1]), m.from(a[2]), m.from(b[2])]
+    let own = view_along(m.face_normals[edge / 3])
+    let flat: [DVec2; 3] = [own.of(p[0]), own.of(p[1]), own.of(p[2])]
+    if ccw(flat[0], flat[1], flat[2], m.tolerance) > 0 || !is_first_longest(flat[0], flat[1], flat[2]) { return }
+    // From here on as the neighbour sees it.
+    let view = view_along(m.face_normals[pair / 3])
+    let v: [DVec2; 4] = [view.of(p[0]), view.of(p[1]), view.of(p[2]), view.of(p[3])]
+    if ccw(v[1], v[0], v[3], m.tolerance) <= 0 {
+        if !is_first_longest(v[1], v[0], v[3]) { return }
+        // Both triangles have no area and share their long edge.
+        m.turn_edge(a, b)
+        let short = v[3] - v[2]
+        if dot2(short, short) < m.tolerance * m.tolerance {
+            // The mesh changes under the edges that were seen, so they count as new.
+            s.round += 1
+            m.collapse_edge(a[2], mut s.around, -1.0, 0)
+            s.around.clear()
+        } else {
+            s.seen[edge] = s.round
+            s.seen[pair] = s.round
+            for next in [b[1], b[0], a[1], a[0]] { s.todo.push(next.to_i32()) }
+        }
+    } else if ccw(v[0], v[3], v[2], m.tolerance) <= 0 || ccw(v[1], v[2], v[3], m.tolerance) <= 0 {
+        // Turning it would fold a triangle over.
+        return
+    } else {
+        m.turn_edge(a, b)
+        s.seen[edge] = s.round
+        s.seen[pair] = s.round
+        s.todo.push(m.edges[b[0]].pair)
+        s.todo.push(m.edges[a[1]].pair)
+    }
+}
+
+/// Lets the edge between two triangles join their other two corners.
+@deterministic
+fn Mesh.turn_edge(mut m: Mesh, a: [u64; 3], b: [u64; 3]) {
+    let (v0, v1) = (m.edges[a[2]].start, m.edges[b[2]].start)
+    m.edges[a[0]].start = v1
+    m.edges[a[2]].end = v1
+    m.edges[b[0]].start = v0
+    m.edges[b[2]].end = v0
+    let beyond_b = m.edges[b[2]].pair.to_u64()
+    let beyond_a = m.edges[a[2]].pair.to_u64()
+    m.pair_up(a[0], beyond_b)
+    m.pair_up(b[0], beyond_a)
+    m.pair_up(a[2], b[2])
+    m.face_normals[a[0] / 3] = m.face_normals[b[0] / 3]
+    if !m.refs.is_empty() { m.refs[a[0] / 3] = m.refs[b[0] / 3] }
+    // If there was an edge between these corners already, the points are doubled.
+    let end = m.edges[b[1]].end
+    let at = m.edges[b[0]].pair
+    while at != a[1].to_i32() {
+        let next = next_of(at.to_u64())
+        if m.edges[next].end == end {
+            m.form_loop(a[2], next)
+            m.remove_if_folded(a[2])
+            return
+        }
+        at = m.edges[next].pair
+    }
+}
+
+/// Gives every fan of triangles a point of its own where more than one meet in a point.
+@deterministic
+fn Mesh.split_pinched_verts(mut m: Mesh) {
+    let n = m.edges.len()
+    let known: Vec<bool> = Vec.filled(m.points.len(), false)
+    let done: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if done[i] || m.edges[i].start < 0 { continue }
+        let vert = m.edges[i].start.to_u64()
+        // Points that are added here have a single fan.
+        let again = vert < known.len() && known[vert]
+        let own = m.edges[i].start
+        if again {
+            own = m.points.len().to_i32()
+            m.points.push(m.points[vert])
+        } else if vert < known.len() {
+            known[vert] = true
+        }
+        let at = i
+        while m.edges[at].pair >= 0 {
+            at = next_of(m.edges[at].pair.to_u64())
+            done[at] = true
+            if again {
+                m.edges[at].start = own
+                if m.edges[at].pair >= 0 { m.edges[m.edges[at].pair.to_u64()].end = own }
+            }
+            if at == i { break }
+        }
+    }
+}
+
+/// Takes apart edges that are there twice, until there are none.
+@deterministic
+fn Mesh.dedupe_edges(mut m: Mesh) {
+    for _ in 0..m.edges.len() {
+        let twice = m.duplicates()
+        if twice.is_empty() { return }
+        for e in twice {
+            // Taking one apart can settle a later one.
+            if m.is_duplicate(e) { m.dedupe_edge(e) }
+        }
+    }
+}
+
+/// The halves that leave a point to an end that another half with a lower number has too.
+@deterministic
+fn Mesh.duplicates(m: Mesh) -> Vec<u64> {
+    let n = m.edges.len()
+    let done: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<u64> = []
+    let fan: Vec<u64> = []
+    // For each end the fan that saw it last and the lowest half to it.
+    let least: Vec<(u64, u64)> = Vec.filled(m.points.len(), (NOWHERE, 0u64))
+    for i in 0..n {
+        if done[i] || m.edges[i].start < 0 || m.edges[i].end < 0 { continue }
+        fan.clear()
+        let some = false
+        let at = i
+        while true {
+            done[at] = true
+            fan.push(at)
+            let h = m.edges[at]
+            if h.start >= 0 && h.end >= 0 {
+                let end = h.end.to_u64()
+                if least[end].0 != i {
+                    least[end] = (i, at)
+                } else {
+                    some = true
+                    if at < least[end].1 { least[end].1 = at }
+                }
+            }
+            if h.pair < 0 { break }
+            at = next_of(h.pair.to_u64())
+            if at == i || fan.len() > n { break }
+        }
+        if !some { continue }
+        for e in fan {
+            if m.edges[e].end < 0 { continue }
+            let low = least[m.edges[e].end.to_u64()]
+            if low.0 == i && low.1 != e { out.push(e) }
+        }
+    }
+    out
+}
+
+/// True if another half from the start of `edge` still ends where it ends.
+@deterministic
+fn Mesh.is_duplicate(m: Mesh, edge: u64) -> bool {
+    let h = m.edges[edge]
+    if h.start < 0 || h.end < 0 { return false }
+    let at = edge
+    for _ in 0..m.edges.len() + 1 {
+        if m.edges[at].pair < 0 { return false }
+        at = next_of(m.edges[at].pair.to_u64())
+        if at == edge { return false }
+        if m.edges[at].end == h.end { return true }
+    }
+    false
+}
+
+/// Takes one edge apart that is there twice, by doubling its end.
+@deterministic
+fn Mesh.dedupe_edge(mut m: Mesh, edge: u64) {
+    let (start, end) = (m.edges[edge].start, m.edges[edge].end)
+    if m.edges[edge].pair < 0 || m.edges[next_of(edge)].pair < 0 { return }
+    let at = m.edges[next_of(edge)].pair.to_u64()
+    while at != edge {
+        if m.edges[at].start == start {
+            at = m.part_fan(edge, at, end)
+            break
+        }
+        if m.edges[next_of(at)].pair < 0 { break }
+        at = m.edges[next_of(at)].pair.to_u64()
+    }
+    if at == edge { m.double_start(next_of(edge), end) }
+
+    // The start may be left with two fans too.
+    if m.edges[edge].pair < 0 { return }
+    let pair = m.edges[edge].pair.to_u64()
+    if m.edges[next_of(pair)].pair < 0 { return }
+    at = m.edges[next_of(pair)].pair.to_u64()
+    while at != pair {
+        if m.edges[at].start == end { return }
+        if m.edges[next_of(at)].pair < 0 { return }
+        at = m.edges[next_of(at)].pair.to_u64()
+    }
+    m.double_start(next_of(pair), end)
+}
+
+/// Parts the fan around `end` between two edges to the same point. The gap is closed by two triangles
+/// without area between the old and the new point. Returns the half behind `twin`.
+@deterministic
+fn Mesh.part_fan(mut m: Mesh, edge: u64, twin: u64, end: i32) -> u64 {
+    let fresh = m.points.len().to_i32()
+    m.points.push(m.points[end.to_u64()])
+    if m.edges[next_of(twin)].pair < 0 { return twin }
+    let at = m.edges[next_of(twin)].pair.to_u64()
+    let opposite = m.edges[next_of(edge)].pair.to_u64()
+    m.update_vert(fresh, at, opposite)
+    let first = m.edges.len()
+    m.add_flat(at, end, fresh)
+    m.add_flat(opposite, fresh, end)
+    m.pair_up(first + 3, first)
+    at
+}
+
+/// Adds a triangle from `a` to `b` and the start of the half `beside`, between that half and its
+/// partner.
+@deterministic
+fn Mesh.add_flat(mut m: Mesh, beside: u64, a: i32, b: i32) {
+    let e = m.edges.len()
+    let outside = m.edges[beside].start
+    let beyond = m.edges[beside].pair.to_u64()
+    m.edges.push(Halfedge { start: a, end: b, pair: -1 })
+    m.edges.push(Halfedge { start: b, end: outside, pair: -1 })
+    m.edges.push(Halfedge { start: outside, end: a, pair: -1 })
+    m.pair_up(e + 2, beyond)
+    m.pair_up(e + 1, beside)
+    if !m.refs.is_empty() { m.refs.push(m.refs[beside / 3]) }
+    if !m.face_normals.is_empty() { m.face_normals.push(m.face_normals[beside / 3]) }
+}
+
+/// Gives the fan of the half `e` a copy of the point `of` as its start.
+@deterministic
+fn Mesh.double_start(mut m: Mesh, e: u64, of: i32) {
+    let fresh = m.points.len().to_i32()
+    m.points.push(m.points[of.to_u64()])
+    let at = e
+    while true {
+        m.edges[at].start = fresh
+        if m.edges[at].pair < 0 { return }
+        let pair = m.edges[at].pair.to_u64()
+        m.edges[pair].end = fresh
+        at = next_of(pair)
+        if at == e { return }
+    }
+}
+
+@deterministic
+fn Mesh.cleanup_topology(mut m: Mesh) {
+    if m.edges.is_empty() { return }
+    m.split_pinched_verts()
+    m.dedupe_edges()
+}
+
+/// Merges the ends of short edges and of edges inside a straight border, and turns the long edges of
+/// triangles without area. Points below `first_new` were there before and stay where they are.
+@deterministic
+fn Mesh.simplify_topology(mut m: Mesh, first_new: i32) {
+    if m.edges.is_empty() { return }
+    m.cleanup_topology()
+    m.collapse_short_edges(first_new)
+    m.collapse_colinear_edges(first_new)
+    m.swap_degenerates(first_new)
+    m.calculate_vert_normals()
+}
+
+/// The same without the straight borders.
+@deterministic
+fn Mesh.remove_degenerates(mut m: Mesh, first_new: i32) {
+    if m.edges.is_empty() { return }
+    m.cleanup_topology()
+    m.collapse_short_edges(first_new)
+    m.swap_degenerates(first_new)
+    m.calculate_vert_normals()
+}

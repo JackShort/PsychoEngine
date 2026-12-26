@@ -1,0 +1,118 @@
+// A changed port of `robust/ray_shoot.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// How often a mesh goes around a point, by counting what a ray from the point runs through.
+namespace boolean
+
+/// The directions to try. Each is also tried backwards.
+priv const WAYS: [[i32; 3]; 12] = [
+    [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1], [1, 2, 3], [3, 1, 7], [5, 11, 2], [7, 3, 13], [2, 9, 5], [11, 4, 1]
+    [3, 17, 8], [13, 6, 5]
+]
+
+/// Triangles as rounded and as exact points, with their boxes.
+struct Shell {
+    tris: Vec<[DVec3; 3]>
+    exact: Vec<[Point; 3]>
+    boxes: Vec<Box3>
+}
+
+@deterministic
+fn Shell.new(tris: Vec<[DVec3; 3]>) -> Shell {
+    let exact: Vec<[Point; 3]> = [[Point.of(t[0]), Point.of(t[1]), Point.of(t[2])] for t in tris]
+    Shell { tris: tris.clone(), exact, boxes: [box_of(t) for t in tris] }
+}
+
+/// The point between the corners of a triangle.
+@deterministic
+priv fn middle_of(a: Point, b: Point, c: Point) -> Point {
+    let (bc, ac, ab) = (b.w.mul(c.w), a.w.mul(c.w), a.w.mul(b.w))
+    let place = { (i: u64) -> std.bigint.BigInt => a.at[i].mul(bc).add(b.at[i].mul(ac)).add(c.at[i].mul(ab)) }
+    Point.new([place(0), place(1), place(2)], ab.mul(c.w).mul(std.bigint.BigInt.from_i64(3)))
+}
+
+/// A ray and the room that rounding needs around it.
+struct Ray {
+    from: Point
+    /// A second point on the ray.
+    to: Point
+    way: DVec3
+    room: f64
+}
+
+@deterministic
+fn Ray.new(from: Point, way: [i32; 3]) -> Ray {
+    let step = { (i: u64) -> std.bigint.BigInt => from.at[i].add(from.w.mul(std.bigint.BigInt.from_i64(way[i].to_i64()))) }
+    let dir = DVec3.new(way[0].to_f64(), way[1].to_f64(), way[2].to_f64())
+    let size = high(high(std.f64.abs(from.near.x), std.f64.abs(from.near.y)), std.f64.abs(from.near.z))
+    let to = Point { at: [step(0), step(1), step(2)], w: from.w.clone(), near: from.near + dir, exact: false }
+    Ray { from: from.clone(), to, way: dir, room: 1.0e-6 * (1.0 + size) }
+}
+
+/// False if the ray certainly misses a box.
+@deterministic
+fn Ray.may_hit(r: Ray, b: Box3) -> bool {
+    let (first, last) = (-INFINITY, INFINITY)
+    for k in 0u64..3 {
+        let (min, max) = (along3(b.min, k) - r.room, along3(b.max, k) + r.room)
+        let (d, p) = (along3(r.way, k), along3(r.from.near, k))
+        if d == 0.0 {
+            if p < min || p > max { return false }
+            continue
+        }
+        let (s, t) = ((min - p) / d, (max - p) / d)
+        first = high(first, if s > t { t } else { s })
+        last = low(last, if s > t { s } else { t })
+    }
+    first <= last + r.room && last >= -r.room
+}
+
+@inline @deterministic
+priv fn opposed(a: Option<i32>, b: Option<i32>) -> bool { (a ?? 0) * (b ?? 0) < 0 }
+
+/// What one triangle adds to the count: 1 if the ray leaves through its front, -1 through its back.
+/// Nothing if the ray touches its border. `outward` tells on which side of a triangle the ray starts
+/// if it begins in its plane.
+@deterministic
+fn Ray.count(r: Ray, t: [DVec3; 3], exact: [Point; 3], outward: [std.bigint.BigInt; 3]) -> Option<i32> {
+    let (p, q) = (r.from.near, r.to.near)
+    let (ab, bc, ca) = (rough_side(p, q, t[0], t[1]), rough_side(p, q, t[1], t[2]), rough_side(p, q, t[2], t[0]))
+    if opposed(ab, bc) || opposed(bc, ca) || opposed(ab, ca) { return .Some(0) }
+    let x = if ab is .Some(s) { s } else { exact_side(r.from, r.to, exact[0], exact[1]) }
+    let y = if bc is .Some(s) { s } else { exact_side(r.from, r.to, exact[1], exact[2]) }
+    let z = if ca is .Some(s) { s } else { exact_side(r.from, r.to, exact[2], exact[0]) }
+    if x * y < 0 || y * z < 0 || x * z < 0 { return .Some(0) }
+    if x == 0 || y == 0 || z == 0 { return .None }
+    let height = if rough_side(t[0], t[1], t[2], p) is .Some(s) { s } else { exact_side(exact[0], exact[1], exact[2], r.from) }
+    if height == 0 {
+        let s = big_sign(big_dot(exact_normal(exact[0], exact[1], exact[2]), outward))
+        return .Some(if s == -x { x } else { 0 })
+    }
+    .Some(if height == -x { x } else { 0 })
+}
+
+/// How often `shell` goes around a place just off `point` in the direction `outward`. Nothing if
+/// every ray touches a border.
+@deterministic
+fn Shell.winding(shell: Shell, point: Point, outward: [std.bigint.BigInt; 3]) -> Option<i32> {
+    for k in 0u64..24 {
+        let w = WAYS[k / 2]
+        let way: [i32; 3] = if k % 2 == 0 { w } else { [-w[0], -w[1], -w[2]] }
+        let along = { (i: u64) -> std.bigint.BigInt => outward[i].mul(std.bigint.BigInt.from_i64(way[i].to_i64())) }
+        if !along(0).add(along(1)).add(along(2)).is_pos() { continue }
+        let ray = Ray.new(point, way)
+        if shell.count(ray, outward) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+@deterministic
+fn Shell.count(shell: Shell, ray: Ray, outward: [std.bigint.BigInt; 3]) -> Option<i32> {
+    let sum: i32 = 0
+    for i in 0..shell.tris.len() {
+        if !ray.may_hit(shell.boxes[i]) { continue }
+        let .Some(n) = ray.count(shell.tris[i], shell.exact[i], outward) else { return .None }
+        sum += n
+    }
+    .Some(sum)
+}

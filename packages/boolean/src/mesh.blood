@@ -1,0 +1,200 @@
+// A changed port of `impl_mesh.rs`, `halfedge.rs`, `orbit.rs` and `strict.rs` of manifold-rust 0.19.10
+// by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// A closed mesh of triangles whose halves of edges know each other.
+namespace boolean
+
+pub struct Mesh {
+    pub bounds: Box3
+    /// How far a point may be off by rounding alone.
+    pub epsilon: f64
+    /// How far a point may be off after everything that was done to the mesh.
+    pub tolerance: f64
+    pub status: Status
+    pub points: Vec<DVec3>
+    pub edges: Vec<Halfedge>
+    pub vert_normals: Vec<DVec3>
+    pub face_normals: Vec<DVec3>
+    pub refs: Vec<TriRef>
+    /// Every number that `TriRef.mesh` can have here is below this one.
+    pub meshes: i32
+    pub tree: Tree
+    /// True if more than two triangles may meet in an edge. Such a mesh has no tree.
+    pub soup: bool
+}
+
+@deterministic
+pub fn Mesh.new() -> Mesh {
+    Mesh {
+        bounds: Box3.new(), epsilon: -1.0, tolerance: -1.0, status: Status.NoError, points: [], edges: []
+        vert_normals: [], face_normals: [], refs: [], meshes: 0, tree: Tree.none(), soup: false
+    }
+}
+
+/// A mesh without triangles that says why.
+@deterministic
+fn Mesh.failed(status: Status) -> Mesh {
+    let m = Mesh.new()
+    m.status = status
+    m
+}
+
+@inline @deterministic
+pub fn Mesh.triangles(m: Mesh) -> u64 { m.edges.len() / 3 }
+
+@inline @deterministic
+pub fn Mesh.is_empty(m: Mesh) -> bool { m.edges.len() < 3 }
+
+/// The point at which half `e` starts.
+@inline @deterministic
+fn Mesh.from(m: Mesh, e: u64) -> DVec3 { m.points[m.edges[e].start.to_u64()] }
+
+@deterministic
+fn Mesh.measure(mut m: Mesh) {
+    let b = Box3.new()
+    for p in m.points {
+        if !std.f64.is_nan(p.x) { b.grow(p) }
+    }
+    m.bounds = b
+    if !b.is_finite() {
+        let (epsilon, tolerance) = (m.epsilon, m.tolerance)
+        m = Mesh.new()
+        m.epsilon = epsilon
+        m.tolerance = tolerance
+    }
+}
+
+/// Fits the epsilon to the size of the mesh, with `least` as its smallest value.
+@deterministic
+fn Mesh.set_epsilon(mut m: Mesh, least: f64) {
+    m.epsilon = high(least, PRECISION * m.bounds.scale())
+    if !std.f64.is_finite(m.epsilon) { m.epsilon = -1.0 }
+    m.tolerance = high(m.tolerance, m.epsilon)
+}
+
+/// Finds the other half of every edge. Two triangles that lie on each other with opposite sides are
+/// both removed, so that the rest pairs without them.
+@deterministic
+fn Mesh.create_halfedges(mut m: Mesh, triangles: [[i32; 3]]) {
+    m.edges.clear()
+    let keys: Vec<(u64, u32)> = Vec.with_capacity(3 * triangles.len())
+    for t in triangles {
+        for i in 0u64..3 {
+            let (a, b) = (t[i], t[if i == 2 { 0 } else { i + 1 }])
+            let forward: u64 = if a < b { 1 } else { 0 }
+            let (less, more) = if a < b { (a, b) } else { (b, a) }
+            keys.push(((forward << 63) | (less.to_u64() << 32) | more.to_u64(), m.edges.len().to_u32()))
+            m.edges.push(Halfedge { start: a, end: b, pair: -1 })
+        }
+    }
+    // The backward halves come first and the forward ones after them, both in the same order of edges.
+    // The number of the half is part of the key, so equal edges keep their order.
+    keys.sort_unstable()
+    let ids: Vec<u64> = [k.1.to_u64() for k in keys]
+    m.drop_opposed(mut ids)
+    let half = m.edges.len() / 2
+    for i in 0..half {
+        let (a, b) = (ids[i], ids[i + half])
+        if m.edges[a].pair == REMOVED {
+            m.edges[a] = GONE
+            m.edges[b] = GONE
+        } else {
+            m.edges[a].pair = b.to_i32()
+            m.edges[b].pair = a.to_i32()
+        }
+    }
+}
+
+priv const REMOVED: i32 = -2
+
+/// Marks the edges that two opposed triangles share and moves each next to its partner in `ids`.
+@deterministic
+fn Mesh.drop_opposed(mut m: Mesh, mut ids: Vec<u64>) {
+    let half = m.edges.len() / 2
+    let first: u64 = 0
+    for i in 0..half {
+        let a = ids[i]
+        let ha = m.edges[a]
+        for k in first + half..2 * half {
+            let b = ids[k]
+            let hb = m.edges[b]
+            if ha.start != hb.end || ha.end != hb.start { break }
+            if hb.pair != REMOVED && m.edges[next_of(a)].end == m.edges[next_of(b)].end {
+                m.edges[a].pair = REMOVED
+                m.edges[b].pair = REMOVED
+                if i + half != k { ids.swap(k, i + half) }
+                break
+            }
+        }
+        if i + 1 < half {
+            let after = m.edges[ids[i + 1]]
+            if after.start != ha.start || after.end != ha.end { first = i + 1 }
+        }
+    }
+}
+
+/// Points that no triangle uses become not a number, and sorting drops them.
+@deterministic
+fn Mesh.drop_loose_points(mut m: Mesh) {
+    let used: Vec<bool> = Vec.filled(m.points.len(), false)
+    for h in m.edges {
+        if h.start >= 0 { used[h.start.to_u64()] = true }
+    }
+    for i in 0..used.len() {
+        if !used[i] { m.points[i] = nan3() }
+    }
+}
+
+/// True if every half agrees with its triangle and with its other half.
+@deterministic
+fn Mesh.is_consistent(m: Mesh) -> bool {
+    let n = m.edges.len()
+    if n % 3 != 0 { return false }
+    let points = m.points.len().to_i32()
+    for i in 0..n {
+        let h = m.edges[i]
+        if h.start == -1 && h.end == -1 && h.pair == -1 { continue }
+        if h.start < 0 || h.start >= points || h.end < 0 || h.end >= points || h.start == h.end { return false }
+        if h.end != m.edges[next_of(i)].start || h.pair < 0 || h.pair.to_u64() >= n { return false }
+        let other = m.edges[h.pair.to_u64()]
+        if other.pair != i.to_i32() || h.start != other.end || h.end != other.start { return false }
+    }
+    true
+}
+
+/// True if besides that no edge is there twice and the triangles around every point form one fan.
+@deterministic
+fn Mesh.is_strict(m: Mesh) -> bool {
+    if !m.is_consistent() { return false }
+    let keys: Vec<u64> = Vec.with_capacity(m.edges.len())
+    // One half that starts at each point, and how many do.
+    let some: Vec<u32> = Vec.filled(m.points.len(), 0u32)
+    let count: Vec<u32> = Vec.filled(m.points.len(), 0u32)
+    for i in 0..m.edges.len() {
+        let h = m.edges[i]
+        if h.start < 0 { continue }
+        keys.push((h.start.to_u64() << 32) | h.end.to_u64())
+        some[h.start.to_u64()] = i.to_u32()
+        count[h.start.to_u64()] += 1
+    }
+    keys.sort_unstable()
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1] { return false }
+    }
+    for v in 0..count.len() {
+        if count[v] > 0 && m.fan(some[v].to_u64()) != count[v] { return false }
+    }
+    true
+}
+
+/// The number of triangles on the way around the start of half `e`. The mesh must be consistent.
+@deterministic
+fn Mesh.fan(m: Mesh, e: u64) -> u32 {
+    let at = next_of(m.edges[e].pair.to_u64())
+    let n: u32 = 1
+    while at != e {
+        at = next_of(m.edges[at].pair.to_u64())
+        n += 1
+    }
+    n
+}

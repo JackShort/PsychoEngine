@@ -1,0 +1,120 @@
+/// The triangles of random polygons, compared with those of the original by their number and digest.
+namespace boolean
+
+/// `n` corners around a centre, at distances between `least` and `most`.
+@deterministic
+priv fn star(mut d: Dice, n: u64, x: f64, y: f64, least: f64, most: f64, turned: bool) -> Vec<DVec2> {
+    let out: Vec<DVec2> = []
+    for at in 0..n {
+        let i = if turned { n - 1 - at } else { at }
+        let k = i * 4 / n
+        let t = (i * 4 - k * n).to_f64() / n.to_f64()
+        let c = (1.0 - t * t) / (1.0 + t * t)
+        let s = 2.0 * t / (1.0 + t * t)
+        let way = if k == 0 { DVec2.new(c, s) } else if k == 1 { DVec2.new(-s, c) } else if k == 2 { DVec2.new(-c, -s) } else { DVec2.new(s, -c) }
+        let radius = least + (most - least) * d.unit()
+        out.push(DVec2.new(x + way.x * radius, y + way.y * radius))
+    }
+    out
+}
+
+/// Kind 0 has corners on a small grid, many of them equal. Kind 1 is a star, 2 is convex and 3 is a
+/// large star with stars as holes, sometimes with a second one beside it.
+@deterministic
+priv fn polygons(mut d: Dice, kind: u64) -> Vec<Vec<DVec2>> {
+    let out: Vec<Vec<DVec2>> = []
+    if kind == 0 {
+        for _ in 0..1 + d.below(4) {
+            let n = d.below(9)
+            let ring: Vec<DVec2> = []
+            for _ in 0..n {
+                let x = d.below(5).to_f64()
+                let y = d.below(5).to_f64()
+                ring.push(DVec2.new(x, y))
+            }
+            out.push(move ring)
+        }
+    } else if kind == 1 {
+        let n = 3 + d.below(60)
+        out.push(star(mut d, n, 0.0, 0.0, 0.5, 2.0, false))
+    } else if kind == 2 {
+        let n = 3 + d.below(40)
+        out.push(star(mut d, n, 1.0, 2.0, 1.0, 1.0, false))
+    } else {
+        let n = 4 + d.below(40)
+        out.push(star(mut d, n, 0.0, 0.0, 9.0, 12.0, false))
+        for i in 0..5 {
+            for j in 0..5 {
+                if d.below(3) != 0 { continue }
+                let m = 3 + d.below(12)
+                let least = 0.2 + 0.3 * d.unit()
+                out.push(star(mut d, m, i.to_f64() * 2.0 - 4.0, j.to_f64() * 2.0 - 4.0, least, 0.9, true))
+            }
+        }
+        if d.below(2) == 0 {
+            out.push(star(mut d, 12, 40.0, 1.0, 3.0, 4.0, false))
+            out.push(star(mut d, 7, 40.0, 1.0, 1.0, 2.0, true))
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn numbered(rings: Vec<Vec<DVec2>>) -> Vec<Vec<PolyVert>> {
+    let id: i32 = 0
+    let out: Vec<Vec<PolyVert>> = []
+    for ring in rings {
+        let one: Vec<PolyVert> = []
+        for p in ring {
+            one.push(PolyVert.new(p, id))
+            id += 1
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// The number of triangles of all polygons of a kind, and the digest of their corners.
+@deterministic
+priv fn filled(kind: u64, epsilon: f64, convex: bool) -> (u64, u64) {
+    let d = Dice { state: kind * 100 + 7 }
+    let digest = DIGEST
+    let count: u64 = 0
+    let rounds: u64 = if kind == 0 { 4000 } else { 300 }
+    for _ in 0..rounds {
+        let triangles = triangulate_idx(numbered(polygons(mut d, kind)), epsilon, convex)
+        count += triangles.len()
+        mix(mut digest, triangles.len())
+        for t in triangles {
+            for k in 0..3 { mix(mut digest, t[k].to_u64()) }
+        }
+    }
+    (count, digest)
+}
+
+test "rings with equal corners" {
+    assert filled(0, -1.0, true) == (24531, 0x03a89d30a51ad8cb)
+    assert filled(0, -1.0, false) == (24531, 0x0973b5e873fb3292)
+    assert filled(0, 1e-9, true) == (24533, 0xe4d83d221d192caf)
+    assert filled(0, 1e-9, false) == (24533, 0xe08114fd3b133096)
+    assert filled(0, 0.3, true) == (24365, 0xcf84eafd0962219c)
+    assert filled(0, 0.3, false) == (24365, 0x49979fecc9a396bf)
+}
+
+test "stars" {
+    assert filled(1, -1.0, true) == (8861, 0x5f84663c8a2737ab)
+    assert filled(1, -1.0, false) == (8861, 0x9545b2dfe7a05f93)
+    assert filled(1, 0.3, true) == (8861, 0x43f9456e37f62e52)
+    assert filled(1, 0.3, false) == (8861, 0xe65c09d9c45eb00a)
+}
+
+test "convex rings" {
+    assert filled(2, 1e-9, true) == (6318, 0x09544527fa760f4d)
+    assert filled(2, 1e-9, false) == (6318, 0x214afc73add96050)
+    assert filled(2, 0.3, false) == (6318, 0xc1e6b1b1aea9ea08)
+}
+
+test "rings with holes" {
+    assert filled(3, -1.0, true) == (35537, 0x7d3bd7c3cb54ee45)
+    assert filled(3, 0.3, false) == (35515, 0xcfcdbb354a439075)
+}

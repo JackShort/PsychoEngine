@@ -1,0 +1,153 @@
+// A changed port of `robust/mod.rs`, `robust/assemble.rs`, `robust/provenance.rs` and
+// `manifold_robust.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows Manifold by Emmett
+// Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Combines meshes in exact fractions. It takes any closed mesh, also one that runs through itself or
+/// has several triangles at an edge, and is far slower than the usual way.
+namespace boolean
+
+/// Where the triangles of an operation come from.
+struct Sources {
+    refs: Vec<TriRef>
+    /// Every number that `TriRef.mesh` can have is below this one.
+    meshes: i32
+    /// The first triangle of the second mesh, and whether its triangles are meant to be turned over.
+    second: u64
+    turns: bool
+    epsilon: f64
+    tolerance: f64
+}
+
+@deterministic
+fn Sources.of(meshes: [Mesh], turns: bool) -> Sources {
+    let s = Sources { refs: [], meshes: 0, second: if meshes.len > 1 { meshes[0].triangles() } else { NOWHERE }, turns, epsilon: -1.0, tolerance: -1.0 }
+    for m in meshes {
+        for r in m.refs { s.refs.push(TriRef { mesh: r.mesh + s.meshes, face: r.face, flat: r.flat }) }
+        s.meshes += m.meshes
+        s.epsilon = high(s.epsilon, m.epsilon)
+        s.tolerance = high(s.tolerance, m.tolerance)
+    }
+    s
+}
+
+/// The sources of the pieces. A piece that is turned against the plan counts as one of another mesh,
+/// so that it does not join with pieces that are not.
+@deterministic
+fn Sources.of_pieces(mut s: Sources, pieces: Vec<Piece>) -> Vec<TriRef> {
+    let odd = |p: Piece| -> bool { p.flipped != (s.turns && p.tri >= s.second) }
+    let turned: Vec<i32> = []
+    for p in pieces {
+        let mesh = s.refs[p.tri].mesh
+        if odd(p) && !turned.contains(mesh) { turned.push(mesh) }
+    }
+    turned.sort_unstable()
+    let out: Vec<TriRef> = []
+    for p in pieces {
+        let r = s.refs[p.tri]
+        if odd(p) { for i in 0..turned.len() { if turned[i] == s.refs[p.tri].mesh { r.mesh = s.meshes + i.to_i32() } } }
+        out.push(r)
+    }
+    s.meshes += turned.len().to_i32()
+    out
+}
+
+/// One operation on two meshes.
+@deterministic
+fn Mesh.with_exactly(a: Mesh, b: Mesh, op: Op) -> Mesh {
+    if a.is_empty() { return if op == Op.Add { b.clone() } else { Mesh.new() } }
+    if b.is_empty() { return if op == Op.Intersect { Mesh.new() } else { a.clone() } }
+    if !a.bounds.overlaps(b.bounds) {
+        if op == Op.Intersect { return Mesh.new() }
+        if op == Op.Add && a.is_tidy() && b.is_tidy() { return put_together([a.clone(), b.clone()]) }
+        if op == Op.Subtract && a.is_tidy() {
+            let out = a.clone()
+            out.epsilon = high(out.epsilon, b.epsilon)
+            out.tolerance = high(out.tolerance, b.tolerance)
+            return out
+        }
+    }
+    resolve(a.corner_points(), b.corner_points(), Sources.of([a.clone(), b.clone()], op == Op.Subtract), op)
+}
+
+/// One operation on any number of meshes, from the first to the last.
+@deterministic
+pub fn combine_exactly(op: Op, meshes: [Mesh]) -> Mesh {
+    if meshes.len == 0 { return Mesh.new() }
+    let out = meshes[0].clone()
+    for i in 1..meshes.len { out = out.with_exactly(meshes[i], op) }
+    out
+}
+
+/// What a mesh encloses at least once, for one that runs through itself.
+@deterministic
+pub fn Mesh.untangled(m: Mesh) -> Mesh {
+    if m.is_empty() { return Mesh.new() }
+    resolve(m.corner_points(), [], Sources.of([m.clone()], false), Op.Add)
+}
+
+/// True if nothing needs to be cut apart or turned over.
+@deterministic
+fn Mesh.is_tidy(m: Mesh) -> bool { !m.meets_itself() && Shells.of(m.corner_points()).are_nested() }
+
+@deterministic
+priv fn resolve(p: Vec<[DVec3; 3]>, q: Vec<[DVec3; 3]>, move from: Sources, op: Op) -> Mesh {
+    let g = cut_apart(p, q)
+    let cells = Cells.new(g, p.len())
+    let .Some(windings) = cells.windings(g, [Shell.new(p), Shell.new(q)]) else { return Mesh.failed(Status.InvalidConstruction) }
+    let pieces = cells.skin(g, windings, op)
+    assemble(g.points, pieces, from)
+}
+
+/// Puts meshes into one without looking whether they touch.
+@deterministic
+fn put_together(meshes: [Mesh]) -> Mesh {
+    let points = Points.new()
+    let pieces: Vec<Piece> = []
+    for m in meshes {
+        for t in m.corner_points() {
+            let (a, b) = (points.add_vert(t[0]), points.add_vert(t[1]))
+            pieces.push(Piece { tri: pieces.len(), vi: [a, b, points.add_vert(t[2])], flipped: false })
+        }
+    }
+    let from = Sources.of(meshes, false)
+    assemble(points.list, pieces, from)
+}
+
+@deterministic
+priv fn assemble(points: Vec<Point>, pieces: Vec<Piece>, move from: Sources) -> Mesh {
+    if pieces.is_empty() { return Mesh.new() }
+    let tris: Vec<[u32; 3]> = [p.vi for p in pieces]
+    let plan = plan_copies(points, tris)
+    let number: std.Map<u64, i32> = std.Map.new()
+    let verts: Vec<DVec3> = []
+    let corners: Vec<[i32; 3]> = Vec.with_capacity(tris.len())
+    for t in 0..tris.len() {
+        let c: [i32; 3] = [0, 0, 0]
+        for i in 0u64..3 {
+            let copy: u32 = if plan is .Some(list) { list[3 * t + i] } else { 0 }
+            let key = (tris[t][i].to_u64() << 32) | copy.to_u64()
+            c[i] = number.get_cloned(key) ?? verts.len().to_i32()
+            if c[i].to_u64() == verts.len() {
+                number.insert(key, c[i])
+                verts.push(points[tris[t][i].to_u64()].near)
+            }
+        }
+        corners.push(c)
+    }
+    let sources: Sources = from
+    let refs = sources.of_pieces(pieces)
+    let m = take_pieces(verts, corners, refs, sources.meshes)
+    if m.status != Status.NoError || m.is_empty() { return m }
+    if !m.soup {
+        m.cleanup_topology()
+        m.collapse_short_edges(0)
+        m.collapse_colinear_edges(0)
+        m.calculate_vert_normals()
+        m.drop_loose_points()
+        m.measure()
+        m.sort_geometry()
+    }
+    m.epsilon = high(m.epsilon, sources.epsilon)
+    m.tolerance = high(m.tolerance, sources.tolerance)
+    m
+}

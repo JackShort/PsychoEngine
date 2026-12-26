@@ -1,0 +1,85 @@
+// A changed port of `manifold_meshgl.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Reads triangles from outside.
+namespace boolean
+
+/// The mesh of `triangles`, each of which carries its number from `face` through everything that is
+/// done to it. Reading also merges points that are closer together than rounding. A mesh that is not
+/// closed, or does not fit together, comes back empty with the reason as its status.
+@deterministic
+pub fn Mesh.read(points: [DVec3], triangles: [[u32; 3]], face: [u32]) -> Mesh { read_any(points, triangles, face, false) }
+
+/// The same for triangles of which more than two may meet in an edge. If they do, they are taken as
+/// they are, and only `combine_exactly` and `Mesh.untangled` can work with the result.
+@deterministic
+pub fn Mesh.read_soup(points: [DVec3], triangles: [[u32; 3]], face: [u32]) -> Mesh { read_any(points, triangles, face, true) }
+
+@deterministic
+priv fn read_any(points: [DVec3], triangles: [[u32; 3]], face: [u32], soup: bool) -> Mesh {
+    if points.is_empty() && triangles.is_empty() { return Mesh.new() }
+    if points.len() < 4 || triangles.len() < 4 { return Mesh.failed(if soup { Status.NotClosed } else { Status.NotManifold }) }
+    for p in points {
+        if !finite3(p) { return Mesh.failed(Status.NonFiniteVertex) }
+    }
+    let m = Mesh.new()
+    let corners: Vec<[i32; 3]> = Vec.with_capacity(triangles.len())
+    for t in 0..triangles.len() {
+        let (a, b, c) = (triangles[t][0], triangles[t][1], triangles[t][2])
+        if a.to_u64() >= points.len() || b.to_u64() >= points.len() || c.to_u64() >= points.len() {
+            return Mesh.failed(Status.VertexOutOfBounds)
+        }
+        if a == b || b == c || c == a { continue }
+        corners.push([a.to_i32(), b.to_i32(), c.to_i32()])
+        m.refs.push(TriRef { mesh: 0, face: face[t].to_i32(), flat: t.to_i32() })
+    }
+    m.points = [p for p in points]
+    m.meshes = 1
+    let status = m.connect(corners, soup)
+    if status != Status.NoError { return Mesh.failed(status) }
+    if m.soup { return m }
+    m.set_normals_and_coplanar()
+    m.remove_degenerates(0)
+    m.drop_loose_points()
+    m.sort_geometry()
+    m
+}
+
+/// Finds out how the triangles hang together, and measures them.
+@deterministic
+fn Mesh.connect(mut m: Mesh, corners: Vec<[i32; 3]>, soup: bool) -> Status {
+    m.create_halfedges(corners)
+    if !m.is_consistent() {
+        if !soup { return .NotManifold }
+        let status = m.take_soup(corners)
+        if status != Status.NoError { return status }
+    }
+    m.measure()
+    m.set_epsilon(0.0)
+    .NoError
+}
+
+/// The mesh of pieces whose sources are known. Long edges of triangles without area are not turned:
+/// two pieces that lie on each other would mislead that into moving the surface.
+@deterministic
+priv fn take_pieces(move points: Vec<DVec3>, corners: Vec<[i32; 3]>, refs: Vec<TriRef>, meshes: i32) -> Mesh {
+    if points.len() < 4 || corners.len() < 4 { return Mesh.failed(Status.NotClosed) }
+    for p in points {
+        if !finite3(p) { return Mesh.failed(Status.NonFiniteVertex) }
+    }
+    let m = Mesh.new()
+    m.points = points
+    m.refs = [r for r in refs]
+    m.meshes = meshes
+    let status = m.connect(corners, true)
+    if status != Status.NoError { return Mesh.failed(status) }
+    if m.soup { return m }
+    m.set_normals_and_coplanar()
+    for t in 0..refs.len() { m.refs[t].flat = refs[t].flat }
+    m.cleanup_topology()
+    m.collapse_short_edges(0)
+    m.calculate_vert_normals()
+    m.drop_loose_points()
+    m.sort_geometry()
+    m
+}

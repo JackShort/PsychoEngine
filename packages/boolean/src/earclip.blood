@@ -1,0 +1,382 @@
+// A changed port of `polygon_earclip.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// The cutter of ears. The corners of all polygons are linked into rings. An ear that is cut off
+/// becomes a triangle and its two neighbours get a new price. `keyhole.blood` joins the holes.
+namespace boolean
+
+@derive(Copy)
+struct Vert {
+    mesh_idx: i32
+    /// Counts the prices this corner had. Only the newest entry of the queue counts.
+    version: u32
+    pos: DVec2
+    /// Unit vector to the corner on the right.
+    right_dir: DVec2
+    left: u64
+    right: u64
+}
+
+/// An ear in the queue. The cheapest comes first and the oldest among equals.
+@derive(Copy)
+struct Ear {
+    cost: f64
+    seq: u64
+    idx: u64
+    version: u32
+}
+
+impl std.Eq for Ear {
+    fn eq(a: Self, b: Self) -> bool { a.cost == b.cost && a.seq == b.seq }
+}
+
+// The heap gives its greatest entry, so the cheaper ear is the greater one.
+impl std.Ord for Ear {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if b.cost < a.cost { return Ordering.Less }
+        if b.cost > a.cost { return Ordering.Greater }
+        if b.seq < a.seq { Ordering.Less } else if b.seq > a.seq { Ordering.Greater } else { Ordering.Equal }
+    }
+    fn unordered(v: Self) -> bool { std.f64.is_nan(v.cost) }
+}
+
+/// A hole: its rightmost corner that points inwards, and its box.
+@derive(Copy)
+struct Hole {
+    start: u64
+    bbox: Rect
+}
+
+/// A ring that is filled. Its box grows as holes join it.
+@derive(Copy)
+struct Outer {
+    start: u64
+    bbox: Rect
+}
+
+struct EarClip {
+    polygon: Vec<Vert>
+    holes: Vec<Hole>
+    outers: Vec<Outer>
+    /// One corner of every ring to cut into triangles.
+    simples: Vec<u64>
+    queue: std.BinaryHeap<Ear>
+    seq: u64
+    triangles: Vec<[i32; 3]>
+    bbox: Rect
+    epsilon: f64
+    // The corners of the ring that is cut and the tree over them.
+    ring: Vec<u64>
+    points: Vec<PolyVert>
+    stack: Vec<Part>
+    near: Vec<i32>
+}
+
+@deterministic
+fn EarClip.new(polygons: [Vec<PolyVert>], epsilon: f64) -> EarClip {
+    let e = EarClip {
+        polygon: [], holes: [], outers: [], simples: [], queue: std.BinaryHeap.new(), seq: 0, triangles: []
+        bbox: Rect.new(), epsilon, ring: [], points: [], stack: [], near: []
+    }
+    let starts = e.link_all(polygons)
+    for i in 0..e.polygon.len() { e.clip_if_degenerate(i) }
+    for start in starts { e.find_start(start) }
+    // From right to left, so that a later bridge does not cross an earlier one.
+    let holes: Vec<(f64, Hole)> = [(e.polygon[h.start].pos.x, h) for h in e.holes]
+    holes.sort_by({ (a: (f64, Hole), b: (f64, Hole)) -> Ordering => order(b.0, a.0) })
+    e.holes = [h.1 for h in holes]
+    e
+}
+
+@deterministic
+fn EarClip.triangulate(mut e: EarClip) {
+    for i in 0..e.holes.len() { e.cut_keyhole(e.holes[i]) }
+    for i in 0..e.simples.len() { e.triangulate_poly(e.simples[i]) }
+}
+
+/// Links the corners of each polygon into a ring and gives one corner of each.
+@deterministic
+fn EarClip.link_all(mut e: EarClip, polygons: [Vec<PolyVert>]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    for poly in polygons {
+        if poly.is_empty() { continue }
+        let first = e.polygon.len()
+        starts.push(first)
+        for i in 0..poly.len() {
+            let v = poly[i]
+            e.polygon.push(Vert { mesh_idx: v.idx, version: 0, pos: v.pos, right_dir: DVec2.ZERO, left: NOWHERE, right: NOWHERE })
+            e.bbox.grow(v.pos)
+            if i > 0 { e.link(first + i - 1, first + i) }
+        }
+        e.link(e.polygon.len() - 1, first)
+    }
+    if e.epsilon < 0.0 { e.epsilon = e.bbox.scale() * PRECISION }
+    starts
+}
+
+@inline @deterministic
+fn EarClip.clipped(e: EarClip, v: u64) -> bool { e.polygon[e.polygon[v].right].left != v }
+
+@inline @deterministic
+fn EarClip.link(mut e: EarClip, left: u64, right: u64) {
+    e.polygon[left].right = right
+    e.polygon[right].left = left
+    e.polygon[left].right_dir = safe_normalize2(e.polygon[right].pos - e.polygon[left].pos)
+}
+
+/// Writes the corners of the ring of `first` that are not cut off into `out`. False for a ring that
+/// has less than three.
+@deterministic
+fn EarClip.loop_verts(e: EarClip, first: u64, mut out: Vec<u64>) -> bool {
+    out.clear()
+    let (v, end) = (first, first)
+    while true {
+        if e.clipped(v) {
+            end = e.polygon[e.polygon[v].right].left
+            if !e.clipped(end) {
+                v = end
+                if e.polygon[v].right == e.polygon[v].left { return false }
+                out.push(v)
+            }
+        } else {
+            if e.polygon[v].right == e.polygon[v].left { return false }
+            out.push(v)
+        }
+        v = e.polygon[v].right
+        if v == end { break }
+    }
+    true
+}
+
+@inline @deterministic
+fn EarClip.is_short(e: EarClip, v: u64) -> bool {
+    let edge = e.polygon[e.polygon[v].right].pos - e.polygon[v].pos
+    dot2(edge, edge) * 4.0 < e.epsilon * e.epsilon
+}
+
+@inline @deterministic
+fn EarClip.next(e: EarClip, v: u64, to_left: bool) -> u64 { if to_left { e.polygon[v].left } else { e.polygon[v].right } }
+
+/// True if `v` is on the inner side of the edge from `tail` to its right. Where the two touch, the
+/// walk goes on along both rings, the one of `v` to the left or to the right, until they part.
+@deterministic
+fn EarClip.inside_edge(e: EarClip, v: u64, tail: u64, to_left: bool) -> bool {
+    let p2 = e.epsilon * e.epsilon
+    let next_l = e.polygon[e.polygon[v].left].right
+    let next_r = e.polygon[tail].right
+    let center = tail
+    let last = center
+    let stop = if to_left { e.polygon[v].right } else { e.polygon[v].left }
+    while next_l != next_r && tail != next_r && next_l != stop {
+        let edge_l = e.polygon[next_l].pos - e.polygon[center].pos
+        let l2 = dot2(edge_l, edge_l)
+        if l2 <= p2 {
+            next_l = e.next(next_l, to_left)
+            continue
+        }
+        let edge_r = e.polygon[next_r].pos - e.polygon[center].pos
+        let r2 = dot2(edge_r, edge_r)
+        if r2 <= p2 {
+            next_r = e.polygon[next_r].right
+            continue
+        }
+        let vec_lr = e.polygon[next_r].pos - e.polygon[next_l].pos
+        if dot2(vec_lr, vec_lr) <= p2 {
+            last = center
+            center = next_l
+            next_l = e.next(next_l, to_left)
+            if next_l == next_r { break }
+            next_r = e.polygon[next_r].right
+            continue
+        }
+        let (l, c, r) = (e.polygon[next_l].pos, e.polygon[center].pos, e.polygon[next_r].pos)
+        let convexity = ccw(l, c, r, e.epsilon)
+        if center != last {
+            let before = e.polygon[last].pos
+            convexity += ccw(before, c, l, e.epsilon) + ccw(r, c, before, e.epsilon)
+        }
+        if convexity != 0 { return convexity > 0 }
+        if l2 < r2 {
+            center = next_l
+            next_l = e.next(next_l, to_left)
+        } else {
+            center = next_r
+            next_r = e.polygon[next_r].right
+        }
+        last = center
+    }
+    true
+}
+
+@inline @deterministic
+fn EarClip.is_convex(e: EarClip, v: u64, epsilon: f64) -> bool {
+    ccw(e.polygon[e.polygon[v].left].pos, e.polygon[v].pos, e.polygon[e.polygon[v].right].pos, epsilon) >= 0
+}
+
+@inline @deterministic
+fn EarClip.is_reflex(e: EarClip, v: u64) -> bool {
+    let left = e.polygon[v].left
+    !e.inside_edge(left, e.polygon[left].right, true)
+}
+
+/// Signed distance of the corner `other` from the line through `v` along `unit`. If it is on the
+/// line, one of its neighbours decides.
+@deterministic
+fn EarClip.signed_dist(e: EarClip, v: u64, other: u64, unit: DVec2) -> f64 {
+    let from = e.polygon[v].pos
+    let d = det2(unit, e.polygon[other].pos - from)
+    if std.f64.abs(d) < e.epsilon {
+        let right = det2(unit, e.polygon[e.polygon[other].right].pos - from)
+        if std.f64.abs(right) > e.epsilon { return right }
+        let left = det2(unit, e.polygon[e.polygon[other].left].pos - from)
+        if std.f64.abs(left) > e.epsilon { return left }
+    }
+    d
+}
+
+/// How deep the corner `other` is inside the ear at `v`. `open_side` goes from its left to its right.
+@deterministic
+fn EarClip.cost_of(e: EarClip, v: u64, other: u64, open_side: DVec2) -> f64 {
+    let left = e.polygon[v].left
+    let right = e.polygon[v].right
+    let cost = low(e.signed_dist(v, other, e.polygon[v].right_dir), e.signed_dist(left, other, e.polygon[left].right_dir))
+    low(cost, det2(open_side, e.polygon[other].pos - e.polygon[right].pos))
+}
+
+/// The price of the ear at `v`: how sharp it is, or how deep another corner is in it.
+@deterministic
+fn EarClip.ear_cost(mut e: EarClip, v: u64) -> f64 {
+    let (left, right) = (e.polygon[v].left, e.polygon[v].right)
+    let (at, l, r) = (e.polygon[v].pos, e.polygon[left].pos, e.polygon[right].pos)
+    let eps = e.epsilon
+    let across = l - r
+    let center = (l + r) * 0.5
+    let denom = dot2(across, across)
+    let scale = if denom > 0.0 { 4.0 / denom } else { 0.0 }
+    let radius = std.f64.sqrt(denom) * 0.5
+    let open_side = safe_normalize2(across)
+    let total = dot2(e.polygon[left].right_dir, e.polygon[v].right_dir) - 1.0 - eps
+    // A folded ear goes first.
+    if ccw(at, l, r, eps) == 0 { return total }
+
+    let ear = Rect.from_points(DVec2.new(center.x - radius, center.y - radius), DVec2.new(center.x + radius, center.y + radius))
+    ear.grow(at)
+    ear.min = ear.min - DVec2.splat(eps)
+    ear.max = ear.max + DVec2.splat(eps)
+    let (lid, rid, mid) = (e.polygon[left].mesh_idx, e.polygon[right].mesh_idx, e.polygon[v].mesh_idx)
+    query_tree(e.points, ear, mut e.stack, mut e.near)
+    for i in 0..e.near.len() {
+        let other = e.ring[e.near[i].to_u64()]
+        let id = e.polygon[other].mesh_idx
+        if id == mid || id == lid || id == rid || e.clipped(other) { continue }
+        let cost = e.cost_of(v, other, open_side)
+        if cost < -eps {
+            let diff = e.polygon[other].pos - center
+            cost = -eps - scale * dot2(diff, diff)
+        }
+        if cost > total { total = cost }
+    }
+    total
+}
+
+/// Cuts a corner off its ring and keeps the triangle, unless two of its corners are one vertex.
+@deterministic
+fn EarClip.clip_ear(mut e: EarClip, ear: u64) {
+    let (left, right) = (e.polygon[ear].left, e.polygon[ear].right)
+    e.link(left, right)
+    let (a, b, c) = (e.polygon[left].mesh_idx, e.polygon[ear].mesh_idx, e.polygon[right].mesh_idx)
+    if a != b && b != c && c != a { e.triangles.push([a, b, c]) }
+}
+
+/// Cuts a corner off if its edge is very short or if it folds back on itself, then looks at its
+/// neighbours.
+@deterministic
+fn EarClip.clip_if_degenerate(mut e: EarClip, ear: u64) {
+    if e.clipped(ear) || e.polygon[ear].left == e.polygon[ear].right { return }
+    let l = e.polygon[e.polygon[ear].left].pos
+    let at = e.polygon[ear].pos
+    let r = e.polygon[e.polygon[ear].right].pos
+    if e.is_short(ear) || (ccw(l, at, r, e.epsilon) == 0 && dot2(l - at, r - at) > 0.0) {
+        e.clip_ear(ear)
+        let (left, right) = (e.polygon[ear].left, e.polygon[ear].right)
+        e.clip_if_degenerate(left)
+        e.clip_if_degenerate(right)
+    }
+}
+
+/// Decides if the ring of `first` is a hole or is filled, and picks the corner to start from: the
+/// rightmost one that points inwards.
+@deterministic
+fn EarClip.find_start(mut e: EarClip, first: u64) {
+    let origin = e.polygon[first].pos
+    let start = first
+    let max_x = -INFINITY
+    let bbox = Rect.new()
+    // The sum carries its rounding along.
+    let area: f64 = 0.0
+    let lost: f64 = 0.0
+    let verts: Vec<u64> = []
+    if !e.loop_verts(first, mut verts) { return }
+    for v in verts {
+        let at = e.polygon[v].pos
+        bbox.grow(at)
+        let one = det2(at - origin, e.polygon[e.polygon[v].right].pos - origin)
+        let sum = area + one
+        lost += (area - sum) + one
+        area = sum
+        if at.x > max_x && e.is_reflex(v) {
+            max_x = at.x
+            start = v
+        }
+    }
+    area += lost
+    let size = bbox.max - bbox.min
+    let least = e.epsilon * high(size.x, size.y)
+    if std.f64.is_finite(max_x) && area < -least {
+        e.holes.push(Hole { start, bbox })
+    } else {
+        e.simples.push(start)
+        if area > least { e.outers.push(Outer { start, bbox }) }
+    }
+}
+
+/// Gives a corner its new price in the queue. A corner that points inwards has none.
+@deterministic
+fn EarClip.process_ear(mut e: EarClip, v: u64) {
+    let version = e.polygon[v].version.wrapping_add(1)
+    e.polygon[v].version = version
+    let cost = if e.is_short(v) { -INFINITY } else if e.is_convex(v, 2.0 * e.epsilon) { e.ear_cost(v) } else { return }
+    e.queue.push(Ear { cost, seq: e.seq, idx: v, version })
+    e.seq += 1
+}
+
+/// Cuts the ring of `start` into triangles.
+@deterministic
+fn EarClip.triangulate_poly(mut e: EarClip, start: u64) {
+    let verts: Vec<u64> = []
+    if !e.loop_verts(start, mut verts) { return }
+    e.points = [PolyVert { pos: e.polygon[verts[k]].pos, idx: k.to_i32() } for k in 0..verts.len()]
+    build_tree(mut e.points)
+    e.ring = move verts
+    e.queue.clear()
+    let count = e.ring.len()
+    for i in 0..count { e.process_ear(e.ring[i]) }
+    let last = e.ring[count - 1]
+    let left = count.to_i64() - 2
+    while left > 0 {
+        // If the queue is empty, the corner beside the last ear is taken.
+        let ear = last
+        while e.queue.pop() is .Some(entry) {
+            if entry.version == e.polygon[entry.idx].version {
+                ear = entry.idx
+                break
+            }
+        }
+        e.clip_ear(ear)
+        left -= 1
+        let (l, r) = (e.polygon[ear].left, e.polygon[ear].right)
+        e.process_ear(l)
+        e.process_ear(r)
+        last = r
+    }
+}

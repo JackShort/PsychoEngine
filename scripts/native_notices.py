@@ -104,6 +104,8 @@ def render(book, root=ROOT):
         for path in pkg["notices"]:
             lines.append(f"    [{ref(path)}] licenses/{path}")
 
+    lines += licenses.ported_lines(book, ref, ["native", "desktop"])
+
     lines += ["", "Venom standard library upstream attributions:"]
     for attr in data["stdlibAttributions"]:
         lines += [

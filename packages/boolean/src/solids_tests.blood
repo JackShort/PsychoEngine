@@ -1,0 +1,318 @@
+/// Closed solids for the tests, put together by chance: blocks, prisms, balls and rings of any size and
+/// place, or on a grid, so that their faces often lie in each other.
+namespace boolean
+
+struct Raw {
+    points: Vec<DVec3>
+    triangles: Vec<[u32; 3]>
+    face: Vec<u32>
+}
+
+@deterministic
+fn Raw.quad(mut r: Raw, a: u32, b: u32, c: u32, d: u32, face: u32) {
+    r.triangles.push([a, b, c])
+    r.triangles.push([a, c, d])
+    r.face.push(face)
+    r.face.push(face)
+}
+
+/// Corner `i` of `n` around a circle, from plain divisions, so that every program gets the same bits.
+@deterministic
+priv fn arc(i: u32, n: u32) -> (f64, f64) {
+    let k = i * 4 / n
+    let t = (i * 4 - k * n).to_f64() / n.to_f64()
+    let c = (1.0 - t * t) / (1.0 + t * t)
+    let s = 2.0 * t / (1.0 + t * t)
+    if k == 0 { (c, s) } else if k == 1 { (-s, c) } else if k == 2 { (-c, -s) } else { (s, -c) }
+}
+
+@deterministic
+fn Raw.block(mut r: Raw) {
+    for i in 0u32..8 {
+        let x: f64 = if i & 1 > 0 { 1.0 } else { -1.0 }
+        let y: f64 = if i & 2 > 0 { 1.0 } else { -1.0 }
+        let z: f64 = if i & 4 > 0 { 1.0 } else { -1.0 }
+        r.points.push(DVec3.new(x, y, z))
+    }
+    r.quad(0, 2, 3, 1, 0)
+    r.quad(4, 5, 7, 6, 1)
+    r.quad(0, 1, 5, 4, 2)
+    r.quad(2, 6, 7, 3, 3)
+    r.quad(0, 4, 6, 2, 4)
+    r.quad(1, 3, 7, 5, 5)
+}
+
+@deterministic
+fn Raw.prism(mut r: Raw, n: u32) {
+    for k in 0u32..2 {
+        for i in 0..n {
+            let a = arc(i, n)
+            let z: f64 = if k == 0 { -1.0 } else { 1.0 }
+            r.points.push(DVec3.new(a.0, a.1, z))
+        }
+    }
+    for i in 1..n - 1 {
+        r.triangles.push([0, i + 1, i])
+        r.face.push(0)
+        r.triangles.push([n, n + i, n + i + 1])
+        r.face.push(1)
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        r.quad(i, j, n + j, n + i, 2 + i)
+    }
+}
+
+@deterministic
+fn Raw.ball(mut r: Raw, times: u32) {
+    r.points = [DVec3.X, -DVec3.X, DVec3.Y, -DVec3.Y, DVec3.Z, -DVec3.Z]
+    // Without minus zeros.
+    for i in 0..6 { r.points[i] = r.points[i] + DVec3.ZERO }
+    r.triangles = [[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]]
+    for _ in 0..times {
+        let seen: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+        let finer: Vec<[u32; 3]> = []
+        for i in 0..r.triangles.len() {
+            let t = r.triangles[i]
+            let m: [u32; 3] = [r.middle(mut seen, t[0], t[1]), r.middle(mut seen, t[1], t[2]), r.middle(mut seen, t[2], t[0])]
+            finer.push([t[0], m[0], m[2]])
+            finer.push([m[0], t[1], m[1]])
+            finer.push([m[2], m[1], t[2]])
+            finer.push([m[0], m[1], m[2]])
+        }
+        r.triangles = finer
+    }
+    r.face = [i.to_u32() for i in 0..r.triangles.len()]
+}
+
+@deterministic
+fn Raw.middle(mut r: Raw, mut seen: std.BTreeMap<u64, u32>, a: u32, b: u32) -> u32 {
+    let (from, to) = if a < b { (a, b) } else { (b, a) }
+    let key = (from.to_u64() << 32) | to.to_u64()
+    if seen.get_cloned(key) is .Some(m) { return m }
+    let v = r.points[from.to_u64()] + r.points[to.to_u64()]
+    r.points.push(unit3(v))
+    let m = r.points.len().to_u32() - 1
+    seen.insert(key, m)
+    m
+}
+
+@deterministic
+fn Raw.ring(mut r: Raw, n: u32, m: u32) {
+    for i in 0..n {
+        let a = arc(i, n)
+        for j in 0..m {
+            let b = arc(j, m)
+            let out = 0.7 + 0.3 * b.0
+            r.points.push(DVec3.new(a.0 * out, a.1 * out, 0.3 * b.1))
+        }
+    }
+    for i in 0..n {
+        for j in 0..m {
+            let (k, l) = ((i + 1) % n, (j + 1) % m)
+            r.quad(i * m + j, k * m + j, k * m + l, i * m + l, 0)
+        }
+    }
+}
+
+@deterministic
+priv fn any_solid(mut dice: Dice, snapped: bool, base: u32) -> Raw {
+    let r = Raw { points: [], triangles: [], face: [] }
+    let kinds: u64 = if snapped { 2 } else { 4 }
+    let kind = dice.below(kinds)
+    if kind == 0 {
+        r.block()
+    } else if kind == 1 {
+        r.prism(3 + dice.below(20).to_u32())
+    } else if kind == 2 {
+        r.ball(1 + dice.below(3).to_u32())
+    } else {
+        let n = 3 + dice.below(12).to_u32()
+        r.ring(n, 3 + dice.below(6).to_u32())
+    }
+    if !snapped {
+        let t = dice.unit()
+        let c = (1.0 - t * t) / (1.0 + t * t)
+        let s = 2.0 * t / (1.0 + t * t)
+        let axis = dice.below(3)
+        r.points = [turned(p, axis, c, s) for p in r.points]
+    }
+    let size: [f64; 3] = [0.0; 3]
+    let at: [f64; 3] = [0.0; 3]
+    for k in 0..3 { size[k] = if snapped { (1 + dice.below(4)).to_f64() * 0.5 } else { 0.3 + 1.2 * dice.unit() } }
+    for k in 0..3 { at[k] = if snapped { dice.below(9).to_f64() * 0.5 - 2.0 } else { 3.0 * dice.unit() - 1.5 } }
+    r.points = [DVec3.new(p.x * size[0] + at[0], p.y * size[1] + at[1], p.z * size[2] + at[2]) for p in r.points]
+    r.face = [f + base for f in r.face]
+    r
+}
+
+@deterministic
+priv fn turned(p: DVec3, axis: u64, c: f64, s: f64) -> DVec3 {
+    if axis == 0 { return DVec3.new(p.x, p.y * c - p.z * s, p.y * s + p.z * c) }
+    if axis == 1 { return DVec3.new(p.x * c + p.z * s, p.y, p.z * c - p.x * s) }
+    DVec3.new(p.x * c - p.y * s, p.x * s + p.y * c, p.z)
+}
+
+/// The solids of one operation. Even kinds lie anywhere and odd ones on the grid. The first two are
+/// pairs, the others three to eight.
+@deterministic
+priv fn any_solids(mut dice: Dice, kind: u64) -> Vec<Mesh> {
+    let n = if kind < 2 { 2 } else { 3 + dice.below(6) }
+    let out: Vec<Mesh> = []
+    for i in 0..n {
+        let r = any_solid(mut dice, kind % 2 == 1, i.to_u32() * 10000)
+        out.push(Mesh.read(r.points, r.triangles, r.face))
+    }
+    out
+}
+
+@deterministic
+priv fn mix3(mut h: u64, p: DVec3) {
+    mix(mut h, std.f64.to_bits(p.x))
+    mix(mut h, std.f64.to_bits(p.y))
+    mix(mut h, std.f64.to_bits(p.z))
+}
+
+@overflow(wrap) @deterministic
+priv fn mix_i32(mut h: u64, x: i32) { mix(mut h, x.to_u32().to_u64()) }
+
+/// Adds every number of a mesh to the digest.
+@deterministic
+fn Mesh.mix_into(m: Mesh, mut h: u64) {
+    mix(mut h, m.points.len())
+    mix(mut h, m.edges.len())
+    for p in m.points { mix3(mut h, p) }
+    for e in m.edges {
+        mix_i32(mut h, e.start)
+        mix_i32(mut h, e.end)
+        mix_i32(mut h, e.pair)
+    }
+    for r in m.refs {
+        mix_i32(mut h, r.face)
+        mix_i32(mut h, r.flat)
+    }
+    for p in m.face_normals { mix3(mut h, p) }
+    for p in m.vert_normals { mix3(mut h, p) }
+    mix(mut h, std.f64.to_bits(m.epsilon))
+    mix(mut h, std.f64.to_bits(m.tolerance))
+}
+
+priv fn check_imports(kind: u64, points: u64, digest: u64) {
+    let dice = Dice { state: kind * 100 + 11 }
+    let h = DIGEST
+    let count: u64 = 0
+    for _ in 0..200 {
+        for m in any_solids(mut dice, kind) {
+            assert m.is_strict()
+            count += m.points.len()
+            m.mix_into(mut h)
+        }
+    }
+    assert count == points
+    assert h == digest
+}
+
+/// Combines 200 groups of solids and compares the results, `points` in all.
+priv fn check_combos(kind: u64, op: Op, points: u64, digest: u64) {
+    let shift: u64 = match op { .Add => 0, .Subtract => 1, .Intersect => 2 }
+    let dice = Dice { state: kind * 100 + 21 + shift }
+    let h = DIGEST
+    let count: u64 = 0
+    for _ in 0..200 {
+        let m = combine(op, any_solids(mut dice, kind))
+        assert m.status == Status.NoError
+        count += m.points.len()
+        m.mix_into(mut h)
+    }
+    assert count == points
+    assert h == digest
+}
+
+/// Points for a hull: anywhere in a block, on a grid, on a grid in one plane, or a few on a grid.
+@deterministic
+priv fn any_points(mut dice: Dice, kind: u64) -> Vec<DVec3> {
+    let out: Vec<DVec3> = []
+    let n = if kind == 3 { 1 + dice.below(7) } else { 5 + dice.below(120) }
+    for _ in 0..n {
+        if kind == 0 {
+            let x = dice.unit()
+            let y = dice.unit()
+            out.push(DVec3.new(x, y, dice.unit()))
+        } else {
+            let x = dice.below(6).to_f64() * 0.1
+            let y = dice.below(6).to_f64() * 0.1
+            let z = if kind == 2 { 0.3 * x + 0.1 } else { dice.below(6).to_f64() * 0.1 }
+            out.push(DVec3.new(x, y, z))
+        }
+    }
+    out
+}
+
+priv fn check_hulls(kind: u64, points: u64, digest: u64) {
+    let dice = Dice { state: kind * 100 + 51 }
+    let h = DIGEST
+    let count: u64 = 0
+    for _ in 0..500 {
+        let m = hull(any_points(mut dice, kind))
+        count += m.points.len()
+        m.mix_into(mut h)
+    }
+    assert count == points
+    assert h == digest
+}
+
+/// The same in exact fractions.
+priv fn check_exactly(kind: u64, op: Op, points: u64, digest: u64) {
+    let shift: u64 = match op { .Add => 0, .Subtract => 1, .Intersect => 2 }
+    let dice = Dice { state: kind * 100 + 61 + shift }
+    let h = DIGEST
+    let count: u64 = 0
+    for _ in 0..30 {
+        let m = combine_exactly(op, any_solids(mut dice, kind))
+        count += m.points.len()
+        m.mix_into(mut h)
+    }
+    assert count == points
+    assert h == digest
+}
+
+/// Several solids as one. `odd` turns every second one over, and `weld` joins equal points.
+@deterministic
+priv fn merged(items: Vec<Raw>, odd: bool, weld: bool) -> Raw {
+    let out = Raw { points: [], triangles: [], face: [] }
+    for i in 0..items.len() {
+        let to: Vec<u32> = []
+        for p in items[i].points {
+            let at = out.points.len()
+            if weld { for k in 0..out.points.len() { if k < at && same3(out.points[k], p) { at = k } } }
+            if at == out.points.len() { out.points.push(p) }
+            to.push(at.to_u32())
+        }
+        for t in items[i].triangles {
+            let (a, b, c) = (to[t[0].to_u64()], to[t[1].to_u64()], to[t[2].to_u64()])
+            out.triangles.push(if odd && i % 2 == 1 { [a, c, b] } else { [a, b, c] })
+        }
+        for f in items[i].face { out.face.push(f) }
+    }
+    out
+}
+
+/// Takes solids apart that run through each other as one mesh.
+priv fn check_tangles(kind: u64, way: u64, points: u64, digest: u64) {
+    let dice = Dice { state: kind * 100 + 71 + way }
+    let h = DIGEST
+    let count: u64 = 0
+    for _ in 0..30 {
+        let n = if kind < 2 { 2 } else { 3 + dice.below(6) }
+        let items: Vec<Raw> = []
+        for i in 0..n { items.push(any_solid(mut dice, kind % 2 == 1, i.to_u32() * 10000)) }
+        let r = merged(items, way % 2 == 1, way >= 2)
+        let first = Mesh.read_soup(r.points, r.triangles, r.face).with_shells_turned()
+        first.mix_into(mut h)
+        let m = first.untangled()
+        count += m.points.len()
+        m.mix_into(mut h)
+    }
+    assert count == points
+    assert h == digest
+}

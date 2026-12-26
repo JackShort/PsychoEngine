@@ -1,0 +1,204 @@
+// A changed port of `robust/cells.rs`, `robust/cells_extract.rs` and `region.rs` of manifold-rust
+// 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Finds the cells into which the pieces divide space, counts how often each mesh goes around each
+/// cell, and keeps the walls between what is solid and what is not.
+namespace boolean
+
+/// The two sides of a piece: the one its normal points to, and the other.
+priv const FRONT: u64 = 0
+priv const BACK: u64 = 1
+
+/// Pieces with the same corners.
+@derive(Copy)
+struct Wall {
+    /// The first of them.
+    piece: u64
+    /// How much more often each mesh goes around the back than around the front.
+    steps: [i32; 2]
+}
+
+struct Cells {
+    /// The cell on each side of each piece.
+    of: Vec<i32>
+    count: u64
+    walls: Vec<Wall>
+}
+
+@inline @deterministic
+fn Cells.at(c: Cells, piece: u64, side: u64) -> u64 { c.of[2 * piece + side].to_u64() }
+
+/// The side of a piece that looks along the turn around an edge.
+@inline @deterministic
+priv fn ahead(forward: bool) -> u64 { if forward { FRONT } else { BACK } }
+
+@inline @deterministic
+priv fn node(piece: u64, side: u64) -> u32 { (2 * piece + side).to_u32() }
+
+@deterministic
+fn Cells.new(g: Graph, second: u64) -> Cells {
+    let n = g.pieces.len()
+    let sets = Sets.new(2 * n)
+    let halves: Vec<Half> = Vec.with_capacity(3 * n)
+    for i in 0..n {
+        let vi = g.pieces[i].vi
+        for e in 0u64..3 { halves.push(Half.new(vi[e], vi[(e + 1) % 3], i, vi[(e + 2) % 3])) }
+    }
+    halves.sort_unstable()
+    let runs = runs_of(halves)
+    for r in 1..runs.len() { join_around(mut sets, g.points, halves[runs[r - 1]..runs[r]]) }
+    let of: Vec<i32> = []
+    let count = sets.components(mut of).to_u64()
+    Cells { of, count, walls: walls_of(g, second) }
+}
+
+/// Joins the sides that face each other around one edge.
+@deterministic
+priv fn join_around(mut sets: Sets, points: Vec<Point>, raw: [Half]) {
+    if raw.len < 2 { return }
+    if raw.len == 2 {
+        let (a, b) = (raw[0], raw[1])
+        let near = { (v: u64) -> DVec3 => points[v].near }
+        let s = rough_side(near(a.key >> 32), near(a.key & 0xffff_ffff), near(a.apex().to_u64()), near(b.apex().to_u64()))
+        if s is .Some(_) {
+            let (x, y) = (ahead(a.is_forward()), ahead(b.is_forward()))
+            sets.unite(node(a.id(), x), node(b.id(), 1 - y))
+            sets.unite(node(b.id(), y), node(a.id(), 1 - x))
+            return
+        }
+    }
+    let .Some(fan) = Fan.around(points, raw) else { return }
+    for i in 0..fan.groups.len() {
+        let (from, to) = fan.groups[i]
+        let first = fan.blades[from]
+        let x = ahead(first.forward)
+        for k in from..to {
+            let y = ahead(fan.blades[k].forward)
+            sets.unite(node(first.id, x), node(fan.blades[k].id, y))
+            sets.unite(node(first.id, 1 - x), node(fan.blades[k].id, 1 - y))
+        }
+        if fan.groups.len() < 2 { continue }
+        let next = fan.blades[fan.groups[(i + 1) % fan.groups.len()].0]
+        sets.unite(node(first.id, x), node(next.id, 1 - ahead(next.forward)))
+    }
+}
+
+@deterministic
+priv fn walls_of(g: Graph, second: u64) -> Vec<Wall> {
+    let known: std.Map<(u64, u32), u64> = std.Map.new()
+    let out: Vec<Wall> = []
+    let ways: Vec<bool> = []
+    for i in 0..g.pieces.len() {
+        let v = g.pieces[i].vi
+        let least = std.num.min(v[0], std.num.min(v[1], v[2]))
+        let most = std.num.max(v[0], std.num.max(v[1], v[2]))
+        let mid = if v[0] != least && v[0] != most { v[0] } else if v[1] != least && v[1] != most { v[1] } else { v[2] }
+        let rising = (v[0] == least && v[1] == mid) || (v[1] == least && v[2] == mid) || (v[2] == least && v[0] == mid)
+        let key = ((least.to_u64() << 32) | mid.to_u64(), most)
+        let at = known.get_cloned(key) ?? out.len()
+        if at == out.len() {
+            known.insert(key, at)
+            out.push(Wall { piece: i, steps: [0, 0] })
+            ways.push(rising)
+        }
+        let mesh: u64 = if g.pieces[i].tri < second { 0 } else { 1 }
+        out[at].steps[mesh] += if rising == ways[at] { 1 } else { -1 }
+    }
+    out
+}
+
+/// How often each mesh goes around each cell. Nothing if no ray could tell.
+@deterministic
+fn Cells.windings(c: Cells, g: Graph, meshes: [Shell; 2]) -> Option<Vec<[i32; 2]>> {
+    let beside = c.neighbours()
+    let out: Vec<[i32; 2]> = Vec.filled(c.count, [0i32, 0i32])
+    let known: Vec<bool> = Vec.filled(c.count, false)
+    let first: Vec<u64> = Vec.filled(c.count, NOWHERE)
+    for i in 0..c.of.len() {
+        let cell = c.of[i].to_u64()
+        if first[cell] == NOWHERE { first[cell] = i }
+    }
+    for cell in 0..c.count {
+        if known[cell] || first[cell] == NOWHERE { continue }
+        let found: Option<[i32; 2]> = .None
+        for i in first[cell]..c.of.len() {
+            if c.of[i].to_u64() != cell { continue }
+            found = g.probe(i / 2, i % 2, meshes)
+            if found is .Some(_) { break }
+        }
+        let .Some(w) = found else { return .None }
+        out[cell] = w
+        known[cell] = true
+        let queue: Vec<u64> = [cell]
+        let head: u64 = 0
+        while head < queue.len() {
+            let from = queue[head]
+            head += 1
+            for step in beside[from] {
+                if known[step.to] { continue }
+                out[step.to] = [out[from][0] + step.first, out[from][1] + step.second]
+                known[step.to] = true
+                queue.push(step.to)
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// The way through a wall into the next cell and what it changes.
+@derive(Copy, std.Eq, std.Ord)
+struct Passage {
+    to: u64
+    first: i32
+    second: i32
+}
+
+@deterministic
+fn Cells.neighbours(c: Cells) -> Vec<Vec<Passage>> {
+    let out: Vec<Vec<Passage>> = [[] for _ in 0..c.count]
+    for w in c.walls {
+        let (front, back) = (c.at(w.piece, FRONT), c.at(w.piece, BACK))
+        if front == back { continue }
+        out[front].push(Passage { to: back, first: w.steps[0], second: w.steps[1] })
+        out[back].push(Passage { to: front, first: -w.steps[0], second: -w.steps[1] })
+    }
+    for i in 0..out.len() { out[i].sort_unstable() }
+    out
+}
+
+/// How often both meshes go around the place just off one side of a piece.
+@deterministic
+fn Graph.probe(g: Graph, piece: u64, side: u64, meshes: [Shell; 2]) -> Option<[i32; 2]> {
+    let vi = g.pieces[piece].vi
+    let (i, j, k) = (vi[0].to_u64(), vi[1].to_u64(), vi[2].to_u64())
+    let middle = middle_of(g.points[i], g.points[j], g.points[k])
+    let n = exact_normal(g.points[i], g.points[j], g.points[k])
+    if side == BACK { n = [n[0].neg(), n[1].neg(), n[2].neg()] }
+    let .Some(first) = meshes[0].winding(middle, n) else { return .None }
+    let .Some(second) = meshes[1].winding(middle, n) else { return .None }
+    .Some([first, second])
+}
+
+@inline @deterministic
+priv fn is_solid(op: Op, w: [i32; 2]) -> bool {
+    match op {
+        .Add => w[0] >= 1 || w[1] >= 1
+        .Intersect => w[0] >= 1 && w[1] >= 1
+        .Subtract => w[0] >= 1 && w[1] < 1
+    }
+}
+
+/// The walls between solid and empty cells, turned so that they face the empty one.
+@deterministic
+fn Cells.skin(c: Cells, g: Graph, windings: Vec<[i32; 2]>, op: Op) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for w in c.walls {
+        let (front, back) = (c.at(w.piece, FRONT), c.at(w.piece, BACK))
+        if front == back { continue }
+        let (before, behind) = (is_solid(op, windings[front]), is_solid(op, windings[back]))
+        if before == behind { continue }
+        let p = g.pieces[w.piece]
+        out.push(if before { Piece { tri: p.tri, vi: [p.vi[0], p.vi[2], p.vi[1]], flipped: true } } else { Piece { tri: p.tri, vi: p.vi, flipped: false } })
+    }
+    out
+}

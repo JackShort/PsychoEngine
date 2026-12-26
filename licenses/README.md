@@ -2,6 +2,8 @@
 
 The [MIT license](../LICENSE) covers the original engine, SDK, tools, templates, web host runtime (`web/*.mjs`), and all 22 first-party compiled Venom plugins (`plugins/*`). Copyright (c) 2026 John Osman-Short. Preserve the copyright and permission notice in copies or substantial portions of that software.
 
+`packages/boolean` is not covered by it. It is a changed port of a part of manifold-rust, which is itself a port of Manifold, and keeps their Apache-2.0 license: see its [`NOTICE`](../packages/boolean/NOTICE) and [`LICENSE`](../packages/boolean/LICENSE), and the copy of both in [`ported/`](ported/boolean-apache-2.0.txt). `portedPackages` in `third-party.json` lists such packages.
+
 Your own game code, independent plugins, and imported assets keep their own terms. A license for the engine grants no rights to marketplace content. Check each asset's grant and retain its required credits separately.
 
 ## What to distribute
@@ -31,7 +33,7 @@ PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (
 
 ## Curated manifest and verification
 
-[`third-party.json`](third-party.json) pins every third-party license text under `licenses/venom/`, `licenses/ffi/`, and interface font notices (`hack-font.txt`, `ubuntu-font.txt`) by lowercase SHA-256 and byte length.
+[`third-party.json`](third-party.json) pins every third-party license text under `licenses/venom/`, `licenses/ported/`, `licenses/ffi/`, and interface font notices (`hack-font.txt`, `ubuntu-font.txt`) by lowercase SHA-256 and byte length.
 
 Maintainers can regenerate and verify all notices offline. Only a change to `ffi/wgpu/native/Cargo.lock` needs Cargo, for `scripts/wgpu_notices.py --write`:
 

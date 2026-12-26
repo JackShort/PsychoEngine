@@ -1,0 +1,260 @@
+// A changed port of `robust/intersection_graph.rs` and `robust/graph_self_cut.rs` of manifold-rust
+// 0.19.10 by Lars Brubaker, which follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Cuts the triangles of two meshes along all lines in which they meet each other or themselves, so
+/// that the pieces only meet in whole edges and corners.
+namespace boolean
+
+/// A piece of a triangle.
+@derive(Copy)
+struct Piece {
+    /// The triangle that it is a part of. Those of the second mesh follow those of the first.
+    tri: u64
+    vi: [u32; 3]
+    /// True if it goes the other way around than its triangle.
+    flipped: bool
+}
+
+struct Graph {
+    points: Vec<Point>
+    pieces: Vec<Piece>
+}
+
+/// The triangles of both meshes with what splits them.
+struct Cutter {
+    tris: Vec<[DVec3; 3]>
+    /// The first triangle of the second mesh.
+    second: u64
+    /// False for triangles without area, which are left out.
+    live: Vec<bool>
+    boxes: Vec<Box3>
+    points: Points
+    corners: Vec<[u32; 3]>
+    cuts: Vec<Cut>
+}
+
+@deterministic
+priv fn box_of(t: [DVec3; 3]) -> Box3 {
+    let b = Box3.from_points(t[0], t[1])
+    b.grow(t[2])
+    b
+}
+
+/// A tree over some of the boxes, and which box each leaf is.
+struct Grove {
+    tree: Tree
+    order: Vec<u64>
+}
+
+@deterministic
+fn Grove.new(boxes: [Box3], members: Vec<u64>) -> Grove {
+    let scene = Box3.new()
+    for i in members { scene = scene.join(boxes[i]) }
+    let codes: Vec<u32> = [code_of((boxes[i].min + boxes[i].max) * 0.5, scene) for i in members]
+    let order = places(codes)
+    let leaves: Vec<u64> = [members[k.to_u64()] for k in order]
+    Grove { tree: Tree.new([boxes[i] for i in leaves], [codes[k.to_u64()] for k in order]), order: leaves }
+}
+
+/// The members whose boxes touch `b`, in rising order.
+@deterministic
+fn Grove.near(g: Grove, b: Box3) -> Vec<u64> {
+    let leaves: Vec<u32> = []
+    g.tree.touching(b, mut leaves)
+    let out: Vec<u64> = [g.order[l.to_u64()] for l in leaves]
+    out.sort_unstable()
+    out
+}
+
+/// The pieces of the triangles `p` and `q`.
+@deterministic
+fn cut_apart(p: [[DVec3; 3]], q: [[DVec3; 3]]) -> Graph {
+    let tris: Vec<[DVec3; 3]> = [t for t in p]
+    for t in q { tris.push(t) }
+    let live: Vec<bool> = [!is_flat(t) for t in tris]
+    let boxes: Vec<Box3> = [box_of(t) for t in tris]
+    let points = Points.new()
+    let corners: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+    for t in tris {
+        let (a, b) = (points.add_vert(t[0]), points.add_vert(t[1]))
+        corners.push([a, b, points.add_vert(t[2])])
+    }
+    let cuts: Vec<Cut> = [Cut { points: [], lines: [], crossings: [] } for _ in tris]
+    let c = Cutter { tris, second: p.len, live, boxes, points, corners, cuts }
+    let shared = c.meet_each_other()
+    c.meet_themselves()
+    copy_across(mut c.points, mut c.cuts, shared)
+    for t in 0..c.cuts.len() {
+        if !c.cuts[t].lines.is_empty() { c.cuts[t].crossings = crossings_of(mut c.points, c.corners[t], c.cuts[t].lines) }
+    }
+    c.take_pieces()
+}
+
+@deterministic
+fn Cutter.members(c: Cutter, from: u64, to: u64) -> Vec<u64> { [i for i in from..to if c.live[i]] }
+
+@deterministic
+fn Cutter.add_line(mut c: Cutter, i: u64, j: u64, line: (u32, u32)) {
+    c.cuts[i].lines.push(line)
+    c.cuts[j].lines.push(line)
+}
+
+/// Finds what the first mesh shares with the second. Answers the regions in which two triangles lie
+/// on each other.
+@deterministic
+fn Cutter.meet_each_other(mut c: Cutter) -> Vec<(u64, u64, Vec<u32>)> {
+    let shared: Vec<(u64, u64, Vec<u32>)> = []
+    let grove = Grove.new(c.boxes, c.members(c.second, c.tris.len()))
+    for i in 0..c.second {
+        if !c.live[i] { continue }
+        for j in grove.near(c.boxes[i]) {
+            match shared_by(c.tris[i], c.tris[j]) {
+                .Nothing => {}
+                .Spot(p) => {
+                    let id = c.points.add(p.clone())
+                    c.cuts[i].points.push(id)
+                    c.cuts[j].points.push(id)
+                }
+                .Line(p, q) => {
+                    let from = c.points.add(p.clone())
+                    c.add_line(i, j, (from, c.points.add(q.clone())))
+                }
+                .Area(list) => {
+                    let ids: Vec<u32> = []
+                    for p in list { ids.push(c.points.add(p.clone())) }
+                    for k in 0..ids.len() { c.add_line(i, j, (ids[k], ids[(k + 1) % ids.len()])) }
+                    shared.push((i, j, ids))
+                }
+            }
+        }
+    }
+    shared
+}
+
+/// Finds where a mesh runs through itself.
+@deterministic
+fn Cutter.meet_themselves(mut c: Cutter) {
+    for m in 0u64..2 {
+        let members = if m == 0 { c.members(0, c.second) } else { c.members(c.second, c.tris.len()) }
+        let grove = Grove.new(c.boxes, members)
+        for i in members {
+            for j in grove.near(c.boxes[i]) {
+                if j <= i { continue }
+                let .Some(lines) = own_contact(c.tris[i], c.tris[j]) else { continue }
+                for l in lines {
+                    let from = c.points.add(l.0.clone())
+                    c.add_line(i, j, (from, c.points.add(l.1.clone())))
+                }
+            }
+        }
+    }
+}
+
+/// Points that lie on an edge or a line which more than one triangle has, by the ends of the line.
+struct Splits {
+    place: std.Map<u64, u64>
+    lists: Vec<Vec<u32>>
+}
+
+@deterministic
+fn Splits.add(mut s: Splits, key: u64, id: u32) {
+    let at = s.place.get_cloned(key) ?? s.lists.len()
+    if at == s.lists.len() {
+        s.place.insert(key, at)
+        s.lists.push([])
+    }
+    s.lists[at].push(id)
+}
+
+@deterministic
+fn Splits.take(s: Splits, key: u64, mut out: Vec<u32>) {
+    let .Some(at) = s.place.get_cloned(key) else { return }
+    for id in s.lists[at] { out.push(id) }
+}
+
+@deterministic
+fn Splits.new() -> Splits { Splits { place: std.Map.new(), lists: [] } }
+
+/// Adds those of `ids` that lie between the ends `a` and `b`.
+@deterministic
+fn Splits.find(mut s: Splits, points: Points, ids: Vec<u32>, a: u32, b: u32) {
+    let (from, to) = (points.list[a.to_u64()].near, points.list[b.to_u64()].near)
+    let r = Box3.from_points(from, to)
+    for id in ids {
+        if id == a || id == b { continue }
+        let p = points.list[id.to_u64()].near
+        if !(p.x >= r.min.x && p.y >= r.min.y && p.z >= r.min.z && p.x <= r.max.x && p.y <= r.max.y && p.z <= r.max.z) { continue }
+        if points.list[id.to_u64()].is_between(points.list[a.to_u64()], points.list[b.to_u64()]) { s.add(line_key(a, b), id) }
+    }
+}
+
+@deterministic
+priv fn without_doubles(move ids: Vec<u32>) -> Vec<u32> {
+    let list: Vec<u32> = ids
+    list.sort_unstable()
+    let out: Vec<u32> = Vec.with_capacity(list.len())
+    for id in list { if out.is_empty() || out[out.len() - 1] != id { out.push(id) } }
+    out
+}
+
+/// Splits every triangle, also at points that only its neighbours know of, and numbers the corners of
+/// the pieces in the order in which they appear.
+@deterministic
+fn Cutter.take_pieces(c: Cutter) -> Graph {
+    let edges = [Splits.new(), Splits.new()]
+    let lines = Splits.new()
+    for t in 0..c.cuts.len() {
+        let ids: Vec<u32> = [p for p in c.cuts[t].points]
+        for l in c.cuts[t].lines { ids.push(l.0); ids.push(l.1) }
+        for p in c.cuts[t].crossings { ids.push(p) }
+        if ids.is_empty() { continue }
+        ids = without_doubles(ids)
+        let mesh: u64 = if t < c.second { 0 } else { 1 }
+        for e in 0u64..3 { edges[mesh].find(c.points, ids, c.corners[t][e], c.corners[t][(e + 1) % 3]) }
+        for l in c.cuts[t].lines { lines.find(c.points, ids, l.0, l.1) }
+    }
+    let out = Graph { points: [], pieces: [] }
+    let number: Vec<u32> = Vec.filled(c.points.list.len(), NO_POINT)
+    for t in 0..c.cuts.len() {
+        if !c.live[t] { continue }
+        let k = c.corners[t]
+        let mesh: u64 = if t < c.second { 0 } else { 1 }
+        let extra: Vec<u32> = []
+        for e in 0u64..3 { edges[mesh].take(line_key(k[e], k[(e + 1) % 3]), mut extra) }
+        for l in c.cuts[t].lines { lines.take(line_key(l.0, l.1), mut extra) }
+        if c.cuts[t].points.is_empty() && c.cuts[t].lines.is_empty() && extra.is_empty() {
+            let vi: [u32; 3] = [0, 0, 0]
+            for i in 0u64..3 { vi[i] = out.number(mut number, c.points, k[i], c.tris[t][i]) }
+            out.pieces.push(Piece { tri: t, vi, flipped: false })
+            continue
+        }
+        extra = without_doubles(extra)
+        extra.sort_by { a, b => c.points.list[a.to_u64()].order(c.points.list[b.to_u64()]) }
+        let spots: Vec<u32> = [p for p in c.cuts[t].points]
+        for p in extra { spots.push(p) }
+        for p in c.cuts[t].crossings { spots.push(p) }
+        out.add_split(mut number, c, t, spots)
+    }
+    out
+}
+
+@deterministic
+fn Graph.add_split(mut g: Graph, mut number: Vec<u32>, c: Cutter, t: u64, spots: Vec<u32>) {
+    let s = split_sheet(c.points, c.corners[t], c.cuts[t].lines, spots)
+    for id in s.ids { let _ = g.number(mut number, c.points, id, c.points.list[id.to_u64()].near + DVec3.ZERO) }
+    for v in s.tris {
+        g.pieces.push(Piece { tri: t, vi: [number[v[0].to_u64()], number[v[1].to_u64()], number[v[2].to_u64()]], flipped: false })
+    }
+}
+
+/// The number of a point among the corners of the pieces. A new one is kept as `near` when rounded.
+@deterministic
+fn Graph.number(mut g: Graph, mut number: Vec<u32>, points: Points, id: u32, near: DVec3) -> u32 {
+    let known = number[id.to_u64()]
+    if known != NO_POINT { return known }
+    let own = points.list[id.to_u64()].clone()
+    own.near = near
+    g.points.push(own)
+    number[id.to_u64()] = g.points.len().to_u32() - 1
+    number[id.to_u64()]
+}

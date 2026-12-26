@@ -1,0 +1,146 @@
+// A changed port of `robust/coplanar_clip.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Where two triangles lie on each other, both must fall into the same pieces. So the lines on each
+/// are copied to the other as far as both cover them.
+namespace boolean
+
+/// What splits a triangle: points and lines, by places in the common list.
+struct Cut {
+    points: Vec<u32>
+    lines: Vec<(u32, u32)>
+    /// Where the lines cross each other.
+    crossings: Vec<u32>
+}
+
+/// The part that two triangles share, seen along an axis. Its corners go counter-clockwise.
+struct Region {
+    axis: u64
+    corners: Vec<Flat>
+    bounds: Rect
+}
+
+@deterministic
+fn Region.new(points: Points, polygon: Vec<u32>) -> Region {
+    let axis = main_axis(exact_normal(points.list[polygon[0].to_u64()], points.list[polygon[1].to_u64()], points.list[polygon[2].to_u64()]))
+    let corners: Vec<Flat> = [points.list[i.to_u64()].seen_along(axis) for i in polygon]
+    if exact_turn(corners[0], corners[1], corners[2]) < 0 { corners = [corners[corners.len() - 1 - i].clone() for i in 0..corners.len()] }
+    let bounds = Rect.new()
+    for c in corners { bounds.grow(c.near) }
+    Region { axis, corners, bounds }
+}
+
+/// The part of the line from `a` to `b` inside the region, if it has a length.
+@deterministic
+fn Region.clip(r: Region, a: Point, b: Point) -> Option<(Point, Point)> {
+    let (p, q) = (a.seen_along(r.axis), b.seen_along(r.axis))
+    // Rounding keeps the order, so this only drops lines that are outside.
+    if (p.near.x < r.bounds.min.x && q.near.x < r.bounds.min.x) || (p.near.x > r.bounds.max.x && q.near.x > r.bounds.max.x)
+        || (p.near.y < r.bounds.min.y && q.near.y < r.bounds.min.y) || (p.near.y > r.bounds.max.y && q.near.y > r.bounds.max.y) { return .None }
+    let dir = q.from(p)
+    // The share of the way at which the line enters and leaves, as fractions.
+    let (from, from_of) = (std.bigint.BigInt.zero(), std.bigint.BigInt.one())
+    let (to, to_of) = (std.bigint.BigInt.one(), std.bigint.BigInt.one())
+    let n = r.corners.len()
+    for i in 0..n {
+        let edge = r.corners[(i + 1) % n].from(r.corners[i])
+        let way = p.from(r.corners[i])
+        let height = edge.0.mul(way.1).sub(edge.1.mul(way.0))
+        let rise = edge.0.mul(dir.1).sub(edge.1.mul(dir.0))
+        if rise.is_zero() {
+            if height.is_neg() { return .None }
+            continue
+        }
+        // `way` counts in the corner's denominator and `dir` in that of the line's end.
+        let num = height.mul(q.w)
+        let den = rise.mul(r.corners[i].w)
+        if rise.is_pos() {
+            num = num.neg()
+            if num.mul(from_of) > from.mul(den) {
+                from = num.clone()
+                from_of = den.clone()
+            }
+        } else {
+            den = den.neg()
+            if num.mul(to_of) < to.mul(den) {
+                to = num.clone()
+                to_of = den.clone()
+            }
+        }
+        if from.mul(to_of) >= to.mul(from_of) { return .None }
+    }
+    let way = b.from(a)
+    .Some((a.moved(b, way, from, from_of), a.moved(b, way, to, to_of)))
+}
+
+/// The point at the share `num / den` of the way from `a` to `b`.
+@deterministic
+fn Point.moved(a: Point, b: Point, way: [std.bigint.BigInt; 3], num: std.bigint.BigInt, den: std.bigint.BigInt) -> Point {
+    if num.is_zero() { return a.clone() }
+    if num == den { return b.clone() }
+    let whole = b.w.mul(den)
+    let place = { (i: u64) -> std.bigint.BigInt => a.at[i].mul(whole).add(way[i].mul(num)) }
+    Point.new([place(0), place(1), place(2)], a.w.mul(whole))
+}
+
+@deterministic
+fn Region.contains(r: Region, p: Point) -> bool {
+    let q = p.seen_along(r.axis)
+    let n = r.corners.len()
+    for i in 0..n { if flat_turn(r.corners[i], r.corners[(i + 1) % n], q) < 0 { return false } }
+    true
+}
+
+/// What a triangle has already.
+struct Had {
+    points: std.Set<u32>
+    lines: std.Set<u64>
+}
+
+@deterministic
+priv fn line_key(a: u32, b: u32) -> u64 { either_way(a.to_u64(), b.to_u64()) }
+
+@deterministic
+fn Had.of(c: Cut) -> Had {
+    let out = Had { points: std.Set.new(), lines: std.Set.new() }
+    for p in c.points { out.points.insert(p) }
+    for l in c.lines { out.lines.insert(line_key(l.0, l.1)) }
+    out
+}
+
+/// Copies lines and points across every region that two triangles share. `shared` names the two and
+/// the corners of the region.
+@deterministic
+fn copy_across(mut points: Points, mut cuts: Vec<Cut>, shared: Vec<(u64, u64, Vec<u32>)>) {
+    let had: std.Map<u64, u64> = std.Map.new()
+    let list: Vec<Had> = []
+    for s in shared {
+        let part = Region.new(points, s.2)
+        let (first, second) = (cuts[s.0].clone(), cuts[s.1].clone())
+        for side in 0u64..2 {
+            let to = if side == 0 { s.1 } else { s.0 }
+            let at = had.get_cloned(to) ?? list.len()
+            if at == list.len() {
+                had.insert(to, at)
+                list.push(Had.of(cuts[to]))
+            }
+            copy_cut(mut points, if side == 0 { first } else { second }, mut cuts[to], mut list[at], part)
+        }
+    }
+}
+
+@deterministic
+priv fn copy_cut(mut points: Points, from: Cut, mut to: Cut, mut had: Had, part: Region) {
+    for l in from.lines {
+        let .Some((a, b)) = part.clip(points.list[l.0.to_u64()], points.list[l.1.to_u64()]) else { continue }
+        let p = points.add(a.clone())
+        let q = points.add(b.clone())
+        if !had.lines.insert(line_key(p, q)) { continue }
+        to.lines.push((p, q))
+    }
+    for p in from.points {
+        if had.points.contains(p) || !part.contains(points.list[p.to_u64()]) { continue }
+        let _ = had.points.insert(p)
+        to.points.push(p)
+    }
+}

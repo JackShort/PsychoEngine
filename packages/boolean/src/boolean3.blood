@@ -1,0 +1,154 @@
+// A changed port of `boolean3.rs` and `csg_tree.rs` of manifold-rust 0.19.10 by Lars Brubaker, which
+// follows Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Joins solids, cuts them out of each other, and keeps what they share.
+namespace boolean
+
+/// One operation on two solids.
+@deterministic
+pub fn Mesh.with(p: Mesh, q: Mesh, op: Op) -> Mesh {
+    if p.soup || q.soup { return Mesh.failed(Status.NotManifold) }
+    if p.is_empty() { return if op == Op.Add { q.clone() } else { Mesh.new() } }
+    if q.is_empty() { return if op == Op.Intersect { Mesh.new() } else { p.clone() } }
+    if !p.bounds.overlaps(q.bounds) {
+        if op == Op.Add { return compose([p.clone(), q.clone()]) }
+        if op == Op.Intersect { return Mesh.new() }
+        return boolean_result(p, q, op, [], [], Vec.filled(p.points.len(), 0i32), Vec.filled(q.points.len(), 0i32))
+    }
+    let expand = op == Op.Add
+    let pq = intersect12(p, q, expand, true)
+    let qp = intersect12(q, p, expand, false)
+    let wp = winding03(p, q, pq, expand, true)
+    let wq = winding03(q, p, qp, expand, false)
+    boolean_result(p, q, op, pq, qp, wp, wq)
+}
+
+/// Puts solids that do not touch into one mesh.
+@deterministic
+pub fn compose(meshes: [Mesh]) -> Mesh {
+    if meshes.is_empty() { return Mesh.new() }
+    if meshes.len() == 1 { return meshes[0].clone() }
+    for m in meshes { if m.soup { return put_together(meshes) } }
+    let out = Mesh.new()
+    let triangles: Vec<[i32; 3]> = []
+    let epsilon: f64 = -1.0
+    let tolerance: f64 = -1.0
+    for m in meshes {
+        let (points, first) = (out.points.len().to_i32(), triangles.len().to_i32())
+        for t in 0..m.triangles() {
+            triangles.push([m.edges[3 * t].start + points, m.edges[3 * t + 1].start + points, m.edges[3 * t + 2].start + points])
+        }
+        for r in m.refs { out.refs.push(TriRef { mesh: r.mesh + out.meshes, face: r.face, flat: r.flat + first }) }
+        for p in m.points { out.points.push(p) }
+        for n in m.face_normals { out.face_normals.push(n) }
+        out.meshes += m.meshes
+        epsilon = high(epsilon, m.epsilon)
+        tolerance = high(tolerance, m.tolerance)
+    }
+    out.create_halfedges(triangles)
+    out.measure()
+    out.set_epsilon(-1.0)
+    out.cleanup_topology()
+    out.collapse_short_edges(0)
+    out.calculate_vert_normals()
+    out.sort_geometry()
+    out.set_normals_and_coplanar()
+    out.epsilon = high(out.epsilon, epsilon)
+    out.tolerance = high(out.tolerance, tolerance)
+    out
+}
+
+/// One operation on any number of solids. `Op.Subtract` takes all others from the first.
+@deterministic
+pub fn combine(op: Op, meshes: [Mesh]) -> Mesh {
+    match op {
+        .Add => batch_union([m.clone() for m in meshes])
+        .Intersect => batch_boolean(op, [m.clone() for m in meshes])
+        .Subtract => {
+            if meshes.is_empty() { return Mesh.new() }
+            if meshes.len() == 1 { return meshes[0].clone() }
+            meshes[0].with(batch_union([meshes[i].clone() for i in 1..meshes.len()]), op)
+        }
+    }
+}
+
+/// A solid that waits for its turn. The one with the most points goes first, and the newest among equals.
+struct Waiting {
+    mesh: Mesh
+    serial: u64
+}
+
+/// Takes two solids at a time until one is left. Up to four pairs are taken before their results join
+/// the others.
+@deterministic
+priv fn batch_boolean(op: Op, move meshes: Vec<Mesh>) -> Mesh {
+    if meshes.is_empty() { return Mesh.new() }
+    if meshes.len() == 2 { return meshes[0].with(meshes[1], op) }
+    let heap: Vec<Waiting> = []
+    let serial: u64 = 0
+    for mesh in move meshes {
+        heap.push(Waiting { mesh, serial })
+        serial += 1
+    }
+    while heap.len() > 1 {
+        let results: Vec<Mesh> = []
+        for _ in 0..4 {
+            if heap.len() <= 1 { break }
+            let a = take_largest(mut heap)
+            let b = take_largest(mut heap)
+            results.push(a.with(b, op))
+        }
+        for mesh in move results {
+            heap.push(Waiting { mesh, serial })
+            serial += 1
+        }
+    }
+    take_largest(mut heap)
+}
+
+@deterministic
+priv fn take_largest(mut list: Vec<Waiting>) -> Mesh {
+    let best: u64 = 0
+    for i in 1..list.len() {
+        let (n, most) = (list[i].mesh.points.len(), list[best].mesh.points.len())
+        if n > most || (n == most && list[i].serial > list[best].serial) { best = i }
+    }
+    list.swap(best, list.len() - 1)
+    let .Some(w) = (try list.pop()).ok() else { return Mesh.new() }
+    w.mesh
+}
+
+/// The most solids whose boxes are compared with each other.
+priv const MOST_AT_ONCE: u64 = 1000
+
+/// Solids whose boxes do not touch are put together first, because that costs nothing.
+@deterministic
+priv fn batch_union(move meshes: Vec<Mesh>) -> Mesh {
+    let left: Vec<Mesh> = meshes
+    while left.len() > 1 {
+        let from = if left.len() > MOST_AT_ONCE { left.len() - MOST_AT_ONCE } else { 0 }
+        let sets: Vec<Vec<u64>> = []
+        for i in from..left.len() {
+            let found = for s in 0..sets.len() {
+                if any_overlaps(left, sets[s], left[i].bounds) { continue }
+                sets[s].push(i)
+                break true
+            } else { false }
+            if !found { sets.push([i]) }
+        }
+        let results: Vec<Mesh> = [compose([left[i].clone() for i in set]) for set in sets]
+        left.truncate(from)
+        left.push(batch_boolean(Op.Add, results))
+        left.swap(0, left.len() - 1)
+    }
+    let .Some(all) = (try left.pop()).ok() else { return Mesh.new() }
+    all
+}
+
+@deterministic
+priv fn any_overlaps(meshes: [Mesh], set: [u64], b: Box3) -> bool {
+    for i in set {
+        if b.overlaps(meshes[i].bounds) { return true }
+    }
+    false
+}

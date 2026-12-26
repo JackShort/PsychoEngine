@@ -1,0 +1,147 @@
+// A changed port of `robust/repair.rs` of manifold-rust 0.19.10 by Lars Brubaker, which follows
+// Manifold by Emmett Lalish. Apache-2.0: see LICENSE and NOTICE.
+
+/// Turns over shells that face the wrong way: the outer ones must face out, and what lies in an odd
+/// number of others must face in.
+namespace boolean
+
+/// The most triangles of a shell that are asked for its sides.
+priv const MOST_ASKED: u64 = 16
+
+/// Which way a shell faces, with a place just outside of it.
+struct Facing {
+    /// 1 for out, -1 for in, 0 if unknown.
+    sign: i32
+    place: Point
+    outward: [std.bigint.BigInt; 3]
+}
+
+struct Shells {
+    /// The shell of each triangle.
+    of: Vec<i32>
+    facing: Vec<Facing>
+    /// The other shells that hold each one.
+    holders: Vec<Vec<u64>>
+}
+
+/// The shells of a mesh: triangles that are joined by edges.
+@deterministic
+priv fn shells_of(tris: Vec<[DVec3; 3]>) -> (Vec<i32>, u64) {
+    let number: std.Map<(u64, u64, u64), u32> = std.Map.new()
+    let sets = Sets.new(tris.len())
+    let first: std.Map<u64, u32> = std.Map.new()
+    for t in 0..tris.len() {
+        let v: [u32; 3] = [0, 0, 0]
+        for i in 0u64..3 {
+            let key = bits3(tris[t][i])
+            v[i] = number.get_cloned(key) ?? number.len().to_u32()
+            if v[i].to_u64() == number.len() { number.insert(key, v[i]) }
+        }
+        for i in 0u64..3 {
+            let (a, b) = (v[i], v[(i + 1) % 3])
+            if a == b { continue }
+            let key = line_key(a, b)
+            if first.get_cloned(key) is .Some(other) { sets.unite(other, t.to_u32()) } else { first.insert(key, t.to_u32()) }
+        }
+    }
+    let of: Vec<i32> = []
+    let count = sets.components(mut of).to_u64()
+    (of, count)
+}
+
+@deterministic
+fn Shell.facing(s: Shell) -> Facing {
+    let unknown = Facing { sign: 0, place: Point.of(DVec3.ZERO), outward: Point.of(DVec3.ZERO).at }
+    for i in 0..std.num.min(s.exact.len(), MOST_ASKED) {
+        let t = s.exact[i].clone()
+        let n = exact_normal(t[0], t[1], t[2])
+        if is_nothing(n) { continue }
+        let place = middle_of(t[0], t[1], t[2])
+        let back = [n[0].neg(), n[1].neg(), n[2].neg()]
+        let .Some(out) = s.winding(place, n) else { continue }
+        let .Some(in_) = s.winding(place, back) else { continue }
+        if out == 0 && in_ == 1 { return Facing { sign: 1, place, outward: n } }
+        if out == -1 && in_ == 0 { return Facing { sign: -1, place, outward: back } }
+    }
+    unknown
+}
+
+@deterministic
+fn Shells.of(tris: Vec<[DVec3; 3]>) -> Shells {
+    let (of, count) = shells_of(tris)
+    let members: Vec<Vec<[DVec3; 3]>> = [[] for _ in 0..count]
+    for t in 0..tris.len() { members[of[t].to_u64()].push(tris[t]) }
+    let list: Vec<Shell> = [Shell.new(m) for m in members]
+    let facing: Vec<Facing> = [s.facing() for s in list]
+    let holders: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let held: Vec<u64> = []
+        if facing[i].sign != 0 {
+            for k in 0..count {
+                if k == i { continue }
+                let .Some(w) = list[k].winding(facing[i].place, facing[i].outward) else {
+                    facing[i].sign = 0
+                    held = []
+                    break
+                }
+                if w != 0 { held.push(k) }
+            }
+        }
+        holders.push(held)
+    }
+    Shells { of, facing, holders }
+}
+
+/// The way a shell should face.
+@inline @deterministic
+fn Shells.due(s: Shells, i: u64) -> i32 { if s.holders[i].len() % 2 == 0 { 1 } else { -1 } }
+
+/// True if every shell faces the way it should.
+@deterministic
+fn Shells.are_nested(s: Shells) -> bool {
+    for i in 0..s.facing.len() { if s.facing[i].sign != s.due(i) { return false } }
+    true
+}
+
+/// Whether a shell that faces out must be turned. A cavity may only be meant as a solid of its own,
+/// unless the shell around it is inside out too.
+@deterministic
+fn Shells.must_turn(s: Shells, i: u64) -> bool {
+    let sign = s.facing[i].sign
+    if sign == 0 || sign == s.due(i) { return false }
+    if sign == -1 { return true }
+    for k in s.holders[i] { if s.facing[k].sign == -1 && s.holders[k].len() % 2 == 0 { return true } }
+    false
+}
+
+/// The mesh with every shell facing the way it should.
+@deterministic
+pub fn Mesh.with_shells_turned(m: Mesh) -> Mesh {
+    if m.is_empty() { return m.clone() }
+    let s = Shells.of(m.corner_points())
+    let turn: Vec<bool> = [s.must_turn(i) for i in 0..s.facing.len()]
+    let out = m.clone()
+    if !turn.contains(true) { return out }
+    out.turn_triangles([turn[i.to_u64()] for i in s.of])
+    out
+}
+
+@deterministic
+fn Mesh.turn_triangles(mut m: Mesh, turn: Vec<bool>) {
+    let old = m.edges.clone()
+    // Half `i` of a turned triangle runs back along half `2 - i`.
+    let place = { (e: u64) -> u64 => if turn[e / 3] { e - e % 3 + 2 - e % 3 } else { e } }
+    for e in 0..old.len() {
+        let h = old[e]
+        let pair: i32 = if h.pair < 0 { h.pair } else { place(h.pair.to_u64()).to_i32() }
+        m.edges[place(e)] = if turn[e / 3] { Halfedge { start: h.end, end: h.start, pair } } else { Halfedge { start: h.start, end: h.end, pair } }
+    }
+    if m.soup {
+        for t in 0..m.face_normals.len() { if turn[t] { m.face_normals[t] = -m.face_normals[t] } }
+        m.vert_normals = []
+    } else { m.set_normals_and_coplanar() }
+}
+
+/// The corners of every triangle.
+@deterministic
+fn Mesh.corner_points(m: Mesh) -> Vec<[DVec3; 3]> { [[m.from(3 * t), m.from(3 * t + 1), m.from(3 * t + 2)] for t in 0..m.triangles()] }
