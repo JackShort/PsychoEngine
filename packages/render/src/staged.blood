@@ -123,9 +123,7 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
         bounces: from.bounces && v.gi
     }
     if v.kind != "group" && here.opacity > 0.0f32 {
-        if here.opacity < 0.9999f32 {
-            c.lacks("${path}.opacity", "what one can see through is not drawn yet")
-        } else if v.kind == "model" {
+        if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
                 .Some(m) => c.model(p, m, v, here, tag, path)
                 .None => c.lacks("${path}.asset", "this model could not be read")
@@ -173,7 +171,6 @@ fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir
         }
     }
     let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], p.surface_of(v))
-    if worn.clear { c.lacks("${path}.shading", "what one can see through is not drawn yet"); return }
     c.models.placed.push(Placed {
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
@@ -184,11 +181,10 @@ fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir
     })
 }
 
-/// What a piece wears, whether one sees through it, and whether it throws a shadow.
+/// What a piece wears, and whether it throws a shadow.
 @derive(Copy)
 priv struct Worn {
     look: Look
-    clear: bool
     casts: bool
 }
 
@@ -231,7 +227,12 @@ priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], surf
     if shading.has_slab() { look.slab = .Some(shading.pack_slab()) }
     look.program = SurfaceProgram.of_coated(shading.family.index().to_u32(), false, shading.coated())
     look.holes = look.cutoff != 0.0f32
-    Worn { look, clear: own.blend || look.opacity < 0.9999f32 || shading.transmission() > 0.0f32, casts: at.casts && (shading.casts_shadow ?? true) }
+    look.blend = own.blend
+    look.transmission = shading.transmission()
+    look.weight = shading.weight
+    look.lobe = shading.roughness
+    look.glass = (own.shading ?? world.Shading {}).transmission() > 0.0f32
+    Worn { look, casts: at.casts && (shading.casts_shadow ?? true) }
 }
 
 /// A model from a file, at the level for its size in the picture.
@@ -254,7 +255,7 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.Vis
     let mesh = c.mesh_of(m, v.asset ?? "", level)
     let pieces = c.pieces_of(m, v.asset ?? "")
     let (joints, skinned) = (c.models.joints.len(), false)
-    let (clear, plain, strands) = (0u64, false, false)
+    let (plain, strands) = (false, false)
     let surface = p.surface_of(v)
     for i in 0u64..model.pieces.len() {
         let piece = model.pieces[i]
@@ -262,7 +263,6 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.Vis
         let own = piece.finish(level)
         let worn = dress(v, at, own, m.slots.view_of(), surface)
         if worn.look.opacity <= 0.0f32 || worn.look.cutoff > 1.0f32 { continue }
-        if worn.clear { clear += 1u64; continue }
         if !(own.relief_map is .None) { plain = true }
         worn.look.holes = worn.look.holes || m.bulks[i].holes
         // How much light leaves let through and where a skin has its limbs is not known there yet.
@@ -278,7 +278,6 @@ fn Casting.model(mut c: Casting, p: world.Project, m: LibraryModel, v: world.Vis
         c.models.placed.push(one)
     }
     if skinned { c.models.joints.append_copy(pose.joints) }
-    if clear > 0u64 { c.lacks("${path}.asset", "${clear} of its ${model.pieces.len()} pieces are see-through, and such are not drawn yet") }
     if plain { c.lacks("${path}.asset", "its relief maps are not drawn yet") }
     if strands { c.lacks("${path}.asset", "its strands of hair are not drawn yet") }
 }

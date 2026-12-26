@@ -777,3 +777,83 @@ test "an actor at rest is drawn from what was kept as if it were worked out agai
         }
     }
 }
+
+/// Where a ball lies in a view, and how wide it is there.
+priv fn seen_ball(clip: pe_math.Mat4, ball: pe_math.Vec4) -> pe_math.Vec3 {
+    let p = clip.mul_vec4(ball.truncate().extend(1.0f32))
+    let row = |i: u64| -> f32 { pe_math.vec3(clip.x_axis.to_array()[i], clip.y_axis.to_array()[i], clip.z_axis.to_array()[i]).length() }
+    pe_math.vec3(p.x / p.w, p.y / p.w, ball.w * pe_math.f32_min(row(0u64), row(1u64)) / p.w)
+}
+
+test "see-through surfaces change places only where they lie apart" {
+    let up = pe_math.Vec3.unit_y()
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.9f32, 1.6f32, 0.1f32).mul_mat4(pe_math.Mat4.look_at_rh(pe_math.vec3(0.0f32, 60.0f32, 40.0f32), pe_math.Vec3.zero(), up))
+    let aside = pe_math.Mat4.perspective_infinite_reverse_rh(0.7f32, 1.0f32, 0.1f32).mul_mat4(pe_math.Mat4.look_at_rh(pe_math.vec3(50.0f32, 30.0f32, 0.0f32), pe_math.Vec3.zero(), up))
+    let r = TestRng { seed: 7u32 }
+    let views: [Vec<pe_math.Mat4>; 2] = [[clip], [clip, aside]]
+    for clips in views {
+        let balls = Vec.new<pe_math.Vec4>()
+        for i in 0u32..240u32 {
+            let at = pe_math.vec3(r.span(-40.0f32, 40.0f32), r.span(0.0f32, 4.0f32), r.span(-30.0f32, 30.0f32))
+            balls.push(at.extend(if i % 5u32 == 0u32 { 3.0f32 } else { 1.0f32 }))
+        }
+        // Every fifth bends, three smokes at a time share a draw.
+        let draws = Vec.new<ListDraw>()
+        for i in 0u32..240u32 {
+            let master = if i % 5u32 == 0u32 { 2u32 } else { 1u32 }
+            let n = draws.len()
+            if n > 0u64 && draws[n - 1u64].master == master && draws[n - 1u64].to - draws[n - 1u64].from < 3u32 { draws[n - 1u64].to += 1u32; continue }
+            draws.push(ListDraw { first: 0u32, count: 3u32, from: i, to: i + 1u32, masked: false, master, unlit: false, frosted: false, glass: false, program: 0u32 })
+        }
+        let bends = |d: ListDraw| d.master == 2u32
+        let sorted = glass_layers(draws.view_of(), balls.view_of(), clips.view_of(), bends)
+        let (layer, turn) = (Vec.filled<u64>(240u64, 999u64), Vec.filled<u64>(240u64, 0u64))
+        let order = 0u64
+        for l in 0u64..sorted.len() {
+            for run in sorted[l].runs {
+                assert run.from >= draws[run.draw].from && run.to <= draws[run.draw].to
+                for i in run.from..run.to {
+                    assert layer[i.to_u64()] == 999u64
+                    layer[i.to_u64()] = l
+                    turn[i.to_u64()] = order
+                    order += 1u64
+                }
+            }
+        }
+        assert order == 240u64
+        // The outlines themselves count, not the cells that they cover.
+        let inside = |v: pe_math.Vec3| -> bool { std.f32.abs(v.x) < 1.0f32 && std.f32.abs(v.y) < 1.0f32 }
+        for c in clips {
+            let seen = [seen_ball(c, balls[i]) for i in 0u64..240u64]
+            for late in 0u64..240u64 {
+                for early in 0u64..late {
+                    let (a, b) = (seen[early], seen[late])
+                    let (x, y, near) = (a.x - b.x, a.y - b.y, a.z + b.z)
+                    if !inside(a) || !inside(b) || x * x + y * y >= near * near { continue }
+                    assert turn[early] < turn[late]
+                    // What a bending one can show has to be in its copy.
+                    assert late % 5u64 != 0u64 || layer[early] < layer[late]
+                }
+            }
+            // Each copy holds twice the ball, as far as that lies in the picture.
+            let i = 0u64
+            while i < 240u64 {
+                let .Some(part) = sorted[layer[i]].area.texels([2560u32, 1440u32]) else { assert false; return }
+                assert part[0u64] + part[2u64] <= 2560u32 && part[1u64] + part[3u64] <= 1440u32
+                for k in 0u32..200u32 {
+                    let (angle, high) = (k.to_f32() * 2.4f32, 1.0f32 - k.to_f32() / 100.0f32)
+                    let side = std.f32.sqrt(pe_math.f32_max(1.0f32 - high * high, 0.0f32))
+                    let on = balls[i].truncate().add(pe_math.vec3(std.f32.cos(angle) * side, high, std.f32.sin(angle) * side).scale(balls[i].w * 2.0f32))
+                    let p = c.mul_vec4(on.extend(1.0f32))
+                    let (x, y) = ((p.x / p.w * 0.5f32 + 0.5f32) * 2560.0f32, (0.5f32 - p.y / p.w * 0.5f32) * 1440.0f32)
+                    if p.w <= 0.0f32 || x < 0.0f32 || y < 0.0f32 || x >= 2560.0f32 || y >= 1440.0f32 { continue }
+                    assert x >= part[0u64].to_f32() && y >= part[1u64].to_f32() && x <= (part[0u64] + part[2u64]).to_f32() && y <= (part[1u64] + part[3u64]).to_f32()
+                }
+                i += 5u64
+            }
+        }
+        assert sorted.len() * 2u64 < glass_in_turn(draws.view_of(), bends).len()
+    }
+    // Whatever reaches the eye covers all of the picture.
+    assert ball_cells(clip, pe_math.vec4(0.0f32, 60.0f32, 40.0f32, 1.0f32), [64u64, 36u64]) == BallCells { across: [0u64, 64u64], up: [0u64, 36u64] }
+}

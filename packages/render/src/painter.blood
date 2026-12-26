@@ -88,9 +88,12 @@ pub struct Painter {
     finish: Finish
     pixels: Option<pe_gpu_abi.Buffer>
     screen: pe_gpu_abi.ShaderModule
-    /// What the layer of particles reads, and the smoke in front of them, of which there is none yet
+    /// What the layer of particles reads, and how much see-through surfaces hide of each pixel
     under: LayerReads
     veil: pe_gpu_abi.ImageView
+    glass: GlassPass
+    /// What light and air are joined with besides that: light held apart, and light from near by
+    beside: [pe_gpu_abi.ImageView; 2]
     /// At most one. `bring` makes it.
     pub particles: Vec<SceneParticles>
     /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
@@ -263,13 +266,33 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
         ])?)
     }
     let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [finish.bloom.half, finish.bloom.quarter], exposure }
-    Painter {
+    let out = Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, wear: move wear, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
         compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        finish: move finish, pixels: .None, screen, under, veil: blank.flat, particles: [], scene: []
+        finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], particles: [], scene: []
     }
+    // Only lists know the order in which see-through pieces draw.
+    if any_clear(p.models.placed) { out.let_models_move(mut k, p.models)? }
+    out
+}
+
+priv fn any_clear(placed: [Placed]) -> bool {
+    for i in 0u64..placed.len() { if placed[i].look.clear() { return true } }
+    false
+}
+
+/// Draws what one can see through, over the solid scene.
+priv fn Painter.draw_clear(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, absent: u32) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || !t.scene[0u64].shows_clear() { t.glass.rest(mut e); return }
+    if t.glass.prepare(mut k, mut t.scene[0u64], t.module, t.screen, t.canvas, t.drawn, absent, t.reads.view_of(), t.samplers)? {
+        if t.glass.veil is .Some((_, seen)) { t.veil = seen }
+        k.let_go([t.compose.2.lease])
+        t.compose.2 = drawing(mut k.dev, t.compose.0, 1u32, [view(0u32, t.beside[0u64]), view(1u32, t.beside[1u64]), view(2u32, t.veil)])?
+        t.rebind_particles(mut k)?
+    }
+    t.glass.record(mut e, t.scene[0u64], t.canvas)
 }
 
 /// Light and occlusion that hang on the size of the picture and on what the painter can do.
@@ -354,6 +377,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     t.forward(mut e)
     if t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
+    t.draw_clear(mut k, mut e, absent)?
     t.contact.record(mut e)
     if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
     t.air.record_clouds(mut e, f, turn)
@@ -419,13 +443,14 @@ priv fn Painter.sun_state(t: Painter) -> SunState {
 }
 
 /// Binds the images of the sky, the shadow of clouds and the clouds again, if one is another one.
-priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let o = t.air.outlook()
     if o == t.outlook { return }
     t.outlook = o
     t.air.follow(mut k, o)?
     t.reads = o.seen_in(t.reads.view_of())
     t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    t.rebind_particles(mut k)?
     if !t.scene.is_empty() { t.scene[0u64].unbind(mut k) }
     k.let_go([t.bounce.lease, t.sky.1.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
     t.bounce = t.light.bounced.card.group(mut k.dev, o.seen_in(t.bounce_reads.view_of()).view_of())?

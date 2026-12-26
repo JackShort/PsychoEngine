@@ -73,3 +73,65 @@ test "a box that moves takes its shadow along, and what nobody sees is not drawn
         }
     }
 }
+
+/// The red, green and blue of the pixel where `at` lies in the picture.
+fn rgb_at(all: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> [i32; 3] {
+    let c = lens.sight().clip.mul_vec4(at.extend(1.0f32))
+    let x = ((c.x / c.w * 0.5f32 + 0.5f32) * lens.width.to_f32()).to_u64()
+    let y = ((0.5f32 - c.y / c.w * 0.5f32) * lens.height.to_f32()).to_u64()
+    let p = all[y * lens.width.to_u64() + x]
+    [(p & 255u32).to_i32(), (p >> 8u32 & 255u32).to_i32(), (p >> 16u32 & 255u32).to_i32()]
+}
+
+/// A red box, with the shapes of these looks in front of it: a box of two metres at `at`.
+priv const CLEAR_EYE: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 2.0f32, z: 12.0f32 }
+
+fn behind_clear(ctx: u64, wears: [(pe_math.Vec3, pe_render.Look)]) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } fails { art.ArtError } {
+    let p = boxes_at([pe_math.Vec3.new(0.0f32, 1.0f32, -3.0f32)])?
+    p.lens = pe_render.Lens { eye: CLEAR_EYE, target: pe_math.Vec3.unit_y(), ..p.lens }
+    p.sky = plain_sky(pe_math.Vec3.new(0.36f32, 0.48f32, 0.8f32))
+    for i in 0u64..wears.len() {
+        let (at, look) = wears[i]
+        p.models.placed.push(pe_render.Placed { place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(2.0f32), pe_math.Quat.identity(), at), tag: 3000u32 + i.to_u32(), look, casts: false, ..p.models.placed[0u64] })
+    }
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return [] } }
+    let seen = drawn(ctx, mut k, mut painter, p, 16u32, false)
+    WgpuRaw.clear_resources(ctx)
+    seen
+}
+
+test "one sees through smoke and glass, in the order in which they stand" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let shading = world.Shading { family: .Glass, roughness: 0.0f32 }
+        let glass = pe_render.Look {
+            roughness: 0.05f32, shading: shading.packed() << 8u32, program: pe_render.SurfaceProgram.of_coated(shading.family.index().to_u32(), false, false)
+            transmission: shading.transmission(), weight: shading.weight, lobe: shading.roughness, glass: true
+        }
+        let blue = pe_render.Look { color: pe_math.Vec3.new(0.02f32, 0.05f32, 0.8f32), roughness: 0.9f32, opacity: 0.5f32 }
+        let green = pe_render.Look { color: pe_math.Vec3.new(0.02f32, 0.7f32, 0.05f32), roughness: 0.9f32, opacity: 0.5f32 }
+        let (near, far) = (pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32), pe_math.Vec3.new(0.0f32, 1.3f32, 0.0f32))
+        let lens = pe_render.Lens { eye: CLEAR_EYE, target: pe_math.Vec3.unit_y(), ..boxes_at([])?.lens }
+        let front = pe_math.Vec3.new(0.3f32, 1.4f32, 4.0f32)
+        let (bare, smoke) = (behind_clear(ctx, [])?, behind_clear(ctx, [(near, blue)])?)
+        let solid = behind_clear(ctx, [(near, pe_render.Look { opacity: 1.0f32, ..blue })])?
+        // Half of the smoke, and half of the red box behind it.
+        let (a, b, c) = (rgb_at(bare, lens, front), rgb_at(smoke, lens, front), rgb_at(solid, lens, front))
+        assert a[0u64] > c[0u64] + 40i32 && c[2u64] > a[2u64] + 40i32
+        assert b[0u64] > c[0u64] + 15i32 && b[0u64] < a[0u64] - 15i32 && b[2u64] > a[2u64] + 15i32 && b[2u64] < c[2u64] - 15i32
+        // The nearer one shows most, whoever comes first in the list.
+        let (over, turned) = (behind_clear(ctx, [(near, blue), (far, green)])?, behind_clear(ctx, [(near, green), (far, blue)])?)
+        let (x, y) = (rgb_at(over, lens, front), rgb_at(turned, lens, front))
+        assert x[2u64] > y[2u64] + 15i32 && y[1u64] > x[1u64] + 15i32
+        std.test.assert_eq("in another order of the list", unlike(over, behind_clear(ctx, [(far, green), (near, blue)])?, 3u32), 0u64)
+        // Glass lets the red through and bends it. It shows the smoke behind it too.
+        let clear = behind_clear(ctx, [(near, glass)])?
+        let d = rgb_at(clear, lens, front)
+        assert d[0u64] > c[0u64] + 25i32 && d[0u64] > d[2u64] + 15i32
+        assert unlike(bare, clear, 12u32) > 1000u64
+        let both = rgb_at(behind_clear(ctx, [(near, glass), (far, green)])?, lens, front)
+        assert both[1u64] > d[1u64] + 15i32
+    }
+}

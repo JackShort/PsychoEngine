@@ -42,6 +42,8 @@ pub struct SceneModels {
     /// At most one. None after a buffer or an image that it binds has become another one.
     groups: Vec<ModelGroups>
     lit: Vec<LitPieces>
+    /// Those that light what one can see through, see `glass_pass.blood`
+    clear: [Option<ClearProgram>; 2] = [.None; 2]
     /// Whether wind moves the plants of the ground in a map of the sun
     wind: [bool; 5] = [false; 5]
     /// What draws clustered pieces. At most one, and `Painter.cut_models` makes it.
@@ -114,8 +116,18 @@ pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails {
         if count == 0u32 { continue }
         let rest = one.box_of(m.meshes[one.mesh.to_u64()])
         let apart = one.joints != 0u32 || row != 0u32
-        models.push(DrawModel.of([ModelPiece { first, count, rest, skinned: one.joints != 0u32, posed: apart, low_alpha: one.look.holes && one.look.cutoff == 0.0f32 }]))
+        let piece = ModelPiece { first, count, rest, skinned: one.joints != 0u32, posed: apart, low_alpha: one.look.holes && one.look.cutoff == 0.0f32 }
+        let glass = Vec.new<GlassPart>()
+        if t.crowd.glazed[i] > 0u32 {
+            let made: view GlassShape = t.crowd.glass[t.crowd.glazed[i].to_u64() - 1u64]
+            piece.depth = made.depth
+            piece.panes = made.panes
+            piece.parts = [0u32, made.parts.len().to_u32()]
+            glass.append_copy(made.parts)
+        }
+        models.push(DrawModel { glass: move glass, ..DrawModel.of([piece]) })
         let paint = PiecePaint.of_look(one.look)
+        paint.seen = match one.piece { .Some(n) => m.pieces[n.to_u64()].paint, .None => t.light.shapes[one.mesh.to_u64()].paint }
         paint.program = one.look.program.index().to_u32()
         paint.glow_map = one.look.glow_map
         let part = ActorPart.new(models.len().to_u32() - 1u32, pe_math.Mat4.identity(), [paint])
@@ -162,6 +174,7 @@ fn SceneModels.unbind(mut m: SceneModels, mut k: Keeper) {
         if m.lit[i].group is .Some(g) { k.let_go([g.lease]) }
         m.lit[i].group = .None
     }
+    for i in 0u64..2u64 { if m.clear[i] is .Some(c) { m.clear[i] = .Some(c.unbound(mut k, true)) } }
     for i in 0u64..m.cuts.len() { m.cuts[i].cut.unbind(mut k) }
     for i in 0u64..m.wear.len() { m.wear[i].unbind() }
 }

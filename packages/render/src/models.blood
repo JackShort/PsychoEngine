@@ -40,7 +40,22 @@ pub struct Look {
     /// Whether some of it does not show
     pub holes: bool = false
     pub decals: bool = true
+    /// Whether it blends with what is behind it
+    pub blend: bool = false
+    /// The share of the light that passes, how strong its glass is, and how rough: see `world.Shading`
+    pub transmission: f32 = 0.0f32
+    pub weight: f32 = 0.0f32
+    pub lobe: f32 = 0.0f32
+    /// Whether it was glass when its model was made, which then knows how deep it is. What a scene turns
+    /// into glass goes by its box.
+    pub glass: bool = false
 }
+
+/// Whether one sees through it, holes aside.
+pub fn Look.clear(l: Look) -> bool { l.blend || l.opacity < 0.9999f32 || l.transmission > 0.0f32 }
+
+/// 0 for what is solid, 1 for what one sees through, and 2 for glass.
+priv fn Look.sort(l: Look) -> u32 { if l.transmission > 0.0f32 { 2u32 } else if l.clear() { 1u32 } else { 0u32 } }
 
 /// A mesh at a place.
 @derive(Copy)
@@ -117,8 +132,13 @@ struct Crowd {
     draws: Vec<Run>
     /// The same for what throws a shadow
     casts: Vec<Run>
-    /// Of each of `Models.placed`, first index and count, and the row that `push_object` got
+    /// Of each of `Models.placed`, first index and count, and the row that `push_object` got. What one
+    /// can see through is in no draw: `Painter.let_models_move` takes it into lists.
     stands: Vec<[u32; 3]>
+    /// What the triangles of glass tell about it, and which of these each of `Models.placed` has,
+    /// counted from one, or 0
+    glass: Vec<GlassShape>
+    glazed: Vec<u32>
 }
 
 /// Objects that one draw shows.
@@ -134,18 +154,18 @@ struct Run {
 
 /// What stands in the same place of a shader and of its buffers can be one draw.
 priv fn Placed.same_run(a: Placed, b: Placed) -> bool {
-    a.mesh == b.mesh && a.part == b.part && a.look.program == b.look.program && a.look.holes == b.look.holes
+    a.mesh == b.mesh && a.part == b.part && a.look.program == b.look.program && a.look.holes == b.look.holes && a.look.sort() == b.look.sort()
 }
 
 /// The order of the draws: by program, then by part of a mesh. Of the same part those that throw a
 /// shadow come first, so that these are one run too.
 priv fn Placed.before(a: Placed, b: Placed) -> bool {
-    let key = |p: Placed| -> [u32; 6] {
+    let key = |p: Placed| -> [u32; 7] {
         let part = p.part ?? [0u32; 2]
-        [p.look.program.index().to_u32(), if p.look.holes { 1u32 } else { 0u32 }, p.mesh, part[0u64], part[1u64], if p.casts { 0u32 } else { 1u32 }]
+        [p.look.sort(), p.look.program.index().to_u32(), if p.look.holes { 1u32 } else { 0u32 }, p.mesh, part[0u64], part[1u64], if p.casts { 0u32 } else { 1u32 }]
     }
     let (x, y) = (key(a), key(b))
-    for i in 0u64..6u64 { if x[i] != y[i] { return x[i] < y[i] } }
+    for i in 0u64..7u64 { if x[i] != y[i] { return x[i] < y[i] } }
     false
 }
 
@@ -174,7 +194,9 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
     let (objects, numbers, rows) = (Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
     let (draws, casts) = (Vec.new<Run>(), Vec.new<Run>())
     let stands = Vec.filled<[u32; 3]>(m.placed.len(), [0u32; 3])
+    let (glass, glazed) = (Vec.new<GlassShape>(), Vec.filled<u32>(m.placed.len(), 0u32))
     let last: Option<u64> = .None
+    let shown = [0u32, 0u32]
     for n in 0u64..order.len() {
         let one = m.placed[order[n]]
         let mesh = m.meshes[one.mesh.to_u64()]
@@ -182,15 +204,29 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
         if part[1u64] == 0u32 { continue }
         let count = (objects.len() / OBJECT_BYTES).to_u32()
         let follows = match last { .Some(l) => m.placed[l].same_run(one), .None => false }
+        let sort = one.look.sort()
         if !follows {
-            let run = Run { part: [wanted.len().to_u32(), part[1u64]], objects: [count, 0u32], program: one.look.program, holes: one.look.holes }
-            for j in part[0u64]..(part[0u64] + part[1u64]) { wanted.push(bases[one.mesh.to_u64()] + mesh.indices[j.to_u64()]) }
-            draws.push(run)
-            if one.casts { casts.push(run) }
+            shown = [wanted.len().to_u32(), part[1u64]]
+            let own = [mesh.indices[j.to_u64()] for j in part[0u64]..(part[0u64] + part[1u64])]
+            if sort == 2u32 {
+                let made = GlassShape.measure(mesh.vertices.view_of(), own.view_of())
+                own = made.indices
+                made.indices = []
+                if !one.look.glass { made.depth = .None }
+                for j in 0u64..made.parts.len() { made.parts[j].first += shown[0u64] }
+                glass.push(move made)
+            }
+            for j in 0u64..own.len() { wanted.push(bases[one.mesh.to_u64()] + own[j]) }
+            let run = Run { part: shown, objects: [count, 0u32], program: one.look.program, holes: one.look.holes }
+            if sort == 0u32 { draws.push(run) }
+            if sort == 0u32 && one.casts { casts.push(run) }
         }
         last = .Some(order[n])
-        draws[draws.len() - 1u64].objects[1u64] += 1u32
-        if one.casts { casts[casts.len() - 1u64].objects[1u64] += 1u32 }
+        if sort == 2u32 { glazed[order[n]] = glass.len().to_u32() }
+        if sort == 0u32 {
+            draws[draws.len() - 1u64].objects[1u64] += 1u32
+            if one.casts { casts[casts.len() - 1u64].objects[1u64] += 1u32 }
+        }
         let row = 0u32
         if one.look.slab is .Some(slab) {
             // A row of no shapes that names the row with the slab.
@@ -200,7 +236,6 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
         }
         push_object(mut objects, one, one.place, row)
         push_word(mut numbers, count)
-        let shown = draws[draws.len() - 1u64].part
         stands[order[n]] = [shown[0u64], shown[1u64], row]
     }
     let (words, packed) = art.pack_card(all.view_of(), wanted.view_of())
@@ -226,6 +261,8 @@ fn Crowd.new(mut k: Keeper, m: Models) -> Crowd fails { KeepError, pe_gpu_abi.Ab
         draws: move draws
         casts: move casts
         stands: move stands
+        glass: move glass
+        glazed: move glazed
     }
 }
 

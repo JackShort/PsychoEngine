@@ -1,0 +1,162 @@
+/// In which passes see-through surfaces draw, and how much of the picture each pass needs a copy of.
+/// Surfaces come from back to front. One that bends what lies behind it needs a copy with the smoke and
+/// the glass that were drawn so far, so it begins a new layer.
+///
+/// Port of `in_turn` and `layers` in `crates/render/src/render/opaque.rs`.
+namespace pe_render
+
+/// The part of the picture that a layer needs a copy of: corners in shares of its width and height.
+@derive(Copy, Eq, Show)
+pub enum GlassArea {
+    Nothing
+    Part([f32; 4])
+    Whole
+}
+
+fn GlassArea.join(a: GlassArea, b: GlassArea) -> GlassArea {
+    if a == .Nothing { return b }
+    if b == .Nothing { return a }
+    if a is .Part(p) {
+        if b is .Part(q) { return .Part([pe_math.f32_min(p[0u64], q[0u64]), pe_math.f32_min(p[1u64], q[1u64]), pe_math.f32_max(p[2u64], q[2u64]), pe_math.f32_max(p[3u64], q[3u64])]) }
+    }
+    .Whole
+}
+
+/// Corner and size in texels of a picture of this size, with a border for the filter.
+pub fn GlassArea.texels(a: GlassArea, size: [u32; 2]) -> Option<[u32; 4]> {
+    match a {
+        .Nothing => .None
+        .Whole => .Some([0u32, 0u32, size[0u64], size[1u64]])
+        .Part(p) => {
+            let at = |v: f32, n: u32| (pe_math.f32_clamp(v, 0.0f32, 1.0f32) * n.to_f32()).to_u32()
+            let (x, y) = (at(p[0u64], size[0u64]).saturating_sub(2u32), at(p[1u64], size[1u64]).saturating_sub(2u32))
+            let (right, bottom) = (std.num.min(at(p[2u64], size[0u64]) + 3u32, size[0u64]), std.num.min(at(p[3u64], size[1u64]) + 3u32, size[1u64]))
+            if right > x && bottom > y { .Some([x, y, right - x, bottom - y]) } else { .None }
+        }
+    }
+}
+
+/// Rows of the instances of a draw, from the first up to the second.
+@derive(Copy, Eq, Show)
+pub struct GlassRun {
+    pub draw: u64
+    pub from: u32
+    pub to: u32
+}
+
+/// Surfaces that one pass draws over one copy of the picture.
+pub struct GlassLayer {
+    /// In the order in which they draw
+    pub runs: Vec<GlassRun> = Vec.new<GlassRun>()
+    /// Whether one of them is rough glass, which reads the blurred levels of the copy
+    pub frosted: bool = false
+    /// What they read of the copy
+    pub area: GlassArea = .Nothing
+}
+
+priv fn GlassLayer.add(mut l: GlassLayer, draw: u64, at: u32, frosted: bool) {
+    l.frosted = l.frosted || frosted
+    let n = l.runs.len()
+    if n > 0u64 && l.runs[n - 1u64].draw == draw && l.runs[n - 1u64].to == at { l.runs[n - 1u64].to += 1u32 } else { l.runs.push(GlassRun { draw, from: at, to: at + 1u32 }) }
+}
+
+/// All of them in their order, with a new layer before each that bends what lies behind it.
+pub fn glass_in_turn(draws: [ListDraw], bends: |ListDraw| -> bool) -> Vec<GlassLayer> {
+    let out: Vec<GlassLayer> = [GlassLayer {}]
+    for k in 0u64..draws.len() {
+        let d = draws[k]
+        let bent = bends(d)
+        for at in d.from..d.to {
+            if bent && !out[out.len() - 1u64].runs.is_empty() { out.push(GlassLayer {}) }
+            let last = out.len() - 1u64
+            out[last].add(k, at, d.frosted)
+            if bent || d.glass { out[last].area = .Whole }
+        }
+    }
+    out
+}
+
+priv const LAYER_GRID: [u64; 2] = [64u64, 36u64]
+priv const OUTLINE_GRID: [u64; 2] = [512u64, 512u64]
+
+/// The same picture with fewer copies. Surfaces that lie apart in every view can change places, so one
+/// that bends the scene only has to wait for those behind it that it can show. `reach` is the centre and
+/// radius of every instance in turn, and a surface shows nothing farther from its outline than that
+/// radius.
+pub fn glass_layers(draws: [ListDraw], reach: [pe_math.Vec4], clips: [pe_math.Mat4], bends: |ListDraw| -> bool) -> Vec<GlassLayer> {
+    let cells = LAYER_GRID[0u64] * LAYER_GRID[1u64]
+    // One more than the layer of what was drawn last at each place of each view, or 0
+    let taken = Vec.filled<u32>(cells * clips.len(), 0u32)
+    let out: Vec<GlassLayer> = [GlassLayer {}]
+    let next = 0u64
+    for k in 0u64..draws.len() {
+        let d = draws[k]
+        let bent = bends(d)
+        for at in d.from..d.to {
+            let ball = reach[next]
+            next += 1u64
+            let wide = ball.truncate().extend(ball.w * 2.0f32)
+            let highest = 0u32
+            for v in 0u64..clips.len() {
+                let c = ball_cells(clips[v], if bent { wide } else { ball }, LAYER_GRID)
+                for y in c.up[0u64]..c.up[1u64] {
+                    for x in c.across[0u64]..c.across[1u64] { highest = std.num.max(highest, taken[v * cells + y * LAYER_GRID[0u64] + x]) }
+                }
+            }
+            let layer = if bent { highest.to_u64() } else { highest.saturating_sub(1u32).to_u64() }
+            if layer == out.len() { out.push(GlassLayer {}) }
+            out[layer].add(k, at, d.frosted)
+            if d.glass {
+                out[layer].area = .Whole
+            } else if bent {
+                for v in 0u64..clips.len() { out[layer].area = out[layer].area.join(ball_outline(clips[v], wide)) }
+            }
+            for v in 0u64..clips.len() {
+                let c = ball_cells(clips[v], ball, LAYER_GRID)
+                for y in c.up[0u64]..c.up[1u64] {
+                    for x in c.across[0u64]..c.across[1u64] { taken[v * cells + y * LAYER_GRID[0u64] + x] = layer.to_u32() + 1u32 }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where a ball can lie in the picture.
+priv fn ball_outline(clip: pe_math.Mat4, ball: pe_math.Vec4) -> GlassArea {
+    let c = ball_cells(clip, ball, OUTLINE_GRID)
+    let (x, y) = (c.across, c.up)
+    if x[0u64] >= x[1u64] || y[0u64] >= y[1u64] { return .Nothing }
+    // Rows count upwards in clip space and downwards in the picture.
+    let (w, h) = (OUTLINE_GRID[0u64].to_f32(), OUTLINE_GRID[1u64].to_f32())
+    .Part([x[0u64].to_f32() / w, 1.0f32 - y[1u64].to_f32() / h, x[1u64].to_f32() / w, 1.0f32 - y[0u64].to_f32() / h])
+}
+
+/// Cells of a grid over the picture, from the first up to the second.
+@derive(Copy, Eq, Show)
+pub struct BallCells {
+    pub across: [u64; 2]
+    pub up: [u64; 2]
+}
+
+/// The cells that a ball can cover.
+pub fn ball_cells(clip: pe_math.Mat4, ball: pe_math.Vec4, grid: [u64; 2]) -> BallCells {
+    let at = clip.mul_vec4(ball.truncate().extend(1.0f32))
+    let row = |i: u64| -> pe_math.Vec3 { pe_math.vec3(clip.x_axis.to_array()[i], clip.y_axis.to_array()[i], clip.z_axis.to_array()[i]) }
+    let spread = ball.w * row(3u64).length()
+    let out: [[u64; 2]; 2] = [[0u64, grid[0u64]], [0u64, grid[1u64]]]
+    // All of it where the ball reaches the plane of the eye.
+    if at.w - spread <= 0.0001f32 { return BallCells { across: out[0u64], up: out[1u64] } }
+    let (far, near) = (at.w - spread, at.w + spread)
+    for axis in 0u64..2u64 {
+        let n = grid[axis].to_f32()
+        let across = ball.w * row(axis).length()
+        let (lo, hi) = (at.to_array()[axis] - across, at.to_array()[axis] + across)
+        // Half a cell more for what the jitter moves
+        let cell = |v: f32| pe_math.f32_clamp((v * 0.5f32 + 0.5f32) * n, -1.0f32, n + 1.0f32)
+        let first = pe_math.f32_clamp(std.f32.floor(cell(pe_math.f32_min(lo / far, lo / near)) - 0.5f32), 0.0f32, n)
+        let end = pe_math.f32_clamp(std.f32.ceil(cell(pe_math.f32_max(hi / far, hi / near)) + 0.5f32), first, n)
+        out[axis] = [first.to_u64(), end.to_u64()]
+    }
+    BallCells { across: out[0u64], up: out[1u64] }
+}

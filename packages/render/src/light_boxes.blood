@@ -198,12 +198,14 @@ priv struct BoxDress {
     leafy: bool
     /// Rays meet the triangles instead
     covered: bool
+    /// The share of the light that stops at it
+    stops: f32
 }
 
 priv fn LightBoxes.leaf(mut l: LightBoxes, b: BoxSpan, dress: BoxDress, own: BoxSpan, stance: Option<BoxStance>, ground: bool) {
     let (half, middle) = (b.hi.sub(b.lo).scale(0.5f32).max(pe_math.Vec3.splat(BOX_LEAST)), b.middle())
     let proxy = art.BoxProxy.bounds(middle.sub(half), middle.add(half), dress.color, dress.tag, dress.power)
-    if ground { proxy = proxy.ground() }
+    if dress.stops < 1.0f32 { proxy.albedo[3] = -dress.stops } else if ground { proxy = proxy.ground() }
     if dress.covered { proxy.max[3] = -1.0f32 - proxy.max[3] }
     if dress.leafy { proxy = proxy.leaves() }
     if stance is .Some(s) {
@@ -220,11 +222,14 @@ pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: 
     let glow = p.look.glow
     let power = glow.max_element()
     let color = if power > 0.02f32 { glow.div(pe_math.Vec3.splat(power)) } else { p.look.color.mul(shape.paint).mul(p.look.mean).scale(1.0f32 - p.look.metallic * 0.25f32) }
+    // Glass counts for the light that stops at it.
+    let stops = PiecePaint { transmission: p.look.transmission, weight: p.look.weight, seen: shape.paint, mean: p.look.mean }.blocked(p.look.color)
+    if stops <= 0.0f32 { return }
     let dress = BoxDress {
-        color: color.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power, tag: p.tag, leafy: (p.look.shading >> 8u32) & 7u32 == FOLIAGE_FAMILY, covered
+        color: color.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power, tag: p.tag, leafy: (p.look.shading >> 8u32) & 7u32 == FOLIAGE_FAMILY, covered, stops
     }
     // What sways has no planes that would fit it.
-    let rigid = p.look.opacity >= 1.0f32 && art.VisualWind.unpack(p.look.shading) is .None
+    let rigid = p.look.opacity >= 1.0f32 && !p.look.blend && stops >= 1.0f32 && art.VisualWind.unpack(p.look.shading) is .None
     let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(p.place, false)) } else { .None }
     let parts = shape.solids.len()
     if parts == 0u64 || around.radius() <= 0.4f32 || l.boxes.len() + parts > SPLIT_BOXES {
