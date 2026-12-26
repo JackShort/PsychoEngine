@@ -1,0 +1,32 @@
+/// Callers that wait for a running game, while the service goes on with everything else.
+///
+/// Like one that waits for a job (`job_waits.blood`), such a caller has its request kept unread. But
+/// only the command itself knows whether there is a game to ask, so it is run first. If it leaves a
+/// question, its reply is thrown away, and it is run once more when the game has answered.
+namespace pe
+
+/// Before a request is run. `given` is the question that it left the last time.
+priv fn before_request(mut svc: engine.EngineService, text: str, given: Option<u64>) {
+    svc.live.games.may_wait = !text.trim().starts_with("[")
+    svc.live.games.given = given
+    svc.live.games.asked = .None
+}
+
+/// After it: the question that it left, for which it has to wait. `given` is done with in any case.
+priv fn question_left(mut svc: engine.EngineService, given: Option<u64>) -> Option<u64> {
+    let asked = svc.live.games.asked
+    svc.live.games.may_wait = false
+    svc.live.games.given = .None
+    svc.live.games.asked = .None
+    if given is .Some(number) { svc.live.games.forget(number) }
+    asked
+}
+
+/// Whether it waits for anything at all.
+fn DaemonClient.is_waiting(c: DaemonClient) -> bool { (c.waiting is .Some(_)) || (c.game_wait is .Some(_)) }
+
+/// Whether it waits no longer: there is an answer, the time is up, or it has hung up.
+fn DaemonClient.may_go_on(c: DaemonClient, svc: engine.EngineService, now_ns: u64) -> bool {
+    if c.game_wait is .Some(number) { return c.gone || svc.live.games.has_answer(number) }
+    c.has_waited_enough(svc.jobs, now_ns)
+}

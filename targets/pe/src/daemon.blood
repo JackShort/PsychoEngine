@@ -33,6 +33,8 @@ priv struct DaemonClient {
     /// It has hung up, or at least sends nothing more.
     pub gone: bool = false
     pub waiting: Option<JobWait> = .None
+    /// The question to a running game that it waits for.
+    pub game_wait: Option<u64> = .None
 }
 
 pub struct DaemonOptions {
@@ -46,6 +48,8 @@ pub struct DaemonOptions {
     pub quiet: bool
     /// Who works on background jobs. Without one `build.create` says that nobody does.
     pub job_worker: Option<JobWorker> = .None
+    /// What plays instead of the desktop player that `engine.discover_native_player_bin` finds.
+    pub live_player: Option<JobWorker> = .None
 }
 
 pub struct DaemonRunReport {
@@ -819,12 +823,13 @@ needs {
     let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
     // Between here and `jobs.end` nothing may leave this function.
     let jobs = ServiceJobs.new(mut svc, opts)
+    let games = LiveHost.new(mut svc, opts)
 
     loop {
         if shutdown_requested {
             let pending_tx = false
             for i in 0u64..clients.len() {
-                if !clients[i].closed && (clients[i].tx_off < clients[i].tx.len() || clients[i].waiting is .Some(_)) {
+                if !clients[i].closed && (clients[i].tx_off < clients[i].tx.len() || clients[i].is_waiting()) {
                     pending_tx = true
                     break
                 }
@@ -835,7 +840,8 @@ needs {
             shutdown_drain_ticks += 1u64
         }
 
-        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { sleep_before_next_wait_ends(clients.view_of(), jobs.may_sleep_ns()) }
+        let nap = games.may_sleep_ns(svc, std.perf.now_ns(), jobs.may_sleep_ns())
+        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { sleep_before_next_wait_ends(clients.view_of(), nap) }
         let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
             std.sys.IoError { .. } => 0u64
         }
@@ -968,12 +974,18 @@ needs {
 
         // After the requests, so that a job begins in the same round in which it was asked for.
         if !shutdown_requested { jobs.turn(mut svc, sqlite_db) }
+        if shutdown_requested { games.stop(mut svc, mut poller) } else { games.turn(mut svc, mut poller, std.perf.now_ns()) }
 
         // Whoever has waited long enough. A service that ends lets nobody wait.
         let now_ns = std.perf.now_ns()
         for ci in 0u64..clients.len() {
-            if clients[ci].closed || (clients[ci].waiting is .None) { continue }
-            if !shutdown_requested && !clients[ci].has_waited_enough(svc.jobs, now_ns) { continue }
+            if clients[ci].closed {
+                // Nobody hears the answer to what it had asked a game
+                if clients[ci].game_wait is .Some(number) { svc.live.games.forget(number) }
+                clients[ci].game_wait = .None
+            }
+            if clients[ci].closed || !clients[ci].is_waiting() { continue }
+            if !shutdown_requested && !clients[ci].may_go_on(svc, now_ns) { continue }
             clients[ci].waiting = .None
             let (count, ends) = answer_client(
                 mut poller, mut clients[ci], mut slots, true, opts, actual_http_port, web_token,
@@ -993,6 +1005,9 @@ needs {
             }
         }
     }
+
+    games.stop(mut svc, mut poller)
+    games.end(mut poller)
 
     // Graceful cleanup: close all clients, listeners, poller, unlink socket+pid, checkpoint SQLite WAL!
     for ci in 0u64..clients.len() {
