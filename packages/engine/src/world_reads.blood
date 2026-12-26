@@ -1,0 +1,160 @@
+/// What a project says about its world without starting it: the ground, the water, the animations,
+/// the particles and the models that actors wear.
+namespace engine
+
+priv const WORLD_READS: [str; 4] = ["terrain.sample", "particles.inspect", "animation.inspect", "plugin.animation.inspect"]
+
+fn is_world_read(op: str) -> bool {
+    for i in 0u64..WORLD_READS.len() { if WORLD_READS[i] == op { return true } }
+    false
+}
+
+/// The answer to one of `WORLD_READS`.
+fn read_world(p: Project, revision: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    if op == "plugin.animation.inspect" { return list_poses(p, revision, args) }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(revision))
+    if op == "terrain.sample" {
+        sample_ground(p, args, mut out)?
+    } else if op == "particles.inspect" {
+        inspect_particles(p, args, mut out)?
+    } else {
+        inspect_animations(p, args, mut out)?
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+// ---------------------------------------------------------------------------
+// `terrain.sample`
+// ---------------------------------------------------------------------------
+
+priv fn metres(x: f32) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(x) } } }
+
+/// Height, slope and water at places seen from above. Where somebody can walk needs a map of ways,
+/// which this version does not make yet, so `missing` names what is not told.
+priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
+    let game = file_value(p.files, "game.json")?
+    if game.get_view("pluginConfigs") is .Some(all) && all.get_view("ocean") is .Some(own) && !own.is_null() {
+        return .Err(EngineFault.new("not_ported", "This version cannot tell the height of the water of pluginConfigs.ocean yet"))
+    }
+    let level = empty_object()
+    if asked_level(p, args)? is .Some((map, name)) { level = map.definition(name)? }
+    let ground = ground_of(p, level)?
+    let usual = world.Environment.default().water_y.to_f64()
+    let around = match level.get_view("environment") {
+        .Some(own) if own.is_object() => own.to_owned()
+        _ => match game.get_view("environment") { .Some(own) => own.to_owned(), .None => empty_object() }
+    }
+    let water_y = j_opt_f64(around, "waterY", usual).to_f32()
+    let radius = j_opt_f64(args, "radius", 0.38)
+    let tick = j_opt_u64(args, "tick", 0u64)?
+    let .Some(.List { items }) = args.get_view("points") else { return .Err(EngineFault.new("invalid_request", "points needs a list of [x, z]")) }
+    if items.is_empty() || items.len() > 4096u64 || !(radius >= 0.0 && radius <= 500.0) {
+        return .Err(EngineFault.new("invalid_request", "terrain.sample needs 1 to 4096 points and a radius from 0 to 500 m"))
+    }
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..items.len() {
+        let place = match items[i] { .List { items: pair } if pair.len() == 2u64 => (pair[0u64].as_f64() ?? std.f64.NAN, pair[1u64].as_f64() ?? std.f64.NAN), _ => (std.f64.NAN, std.f64.NAN) }
+        let (x, z) = (place.0.to_f32(), place.1.to_f32())
+        if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return .Err(EngineFault.new("invalid_request", "points[${i}] needs two numbers, [x, z]")) }
+        let y = ground.height(x, z)
+        let n = ground.normal(x, z)
+        let wet = ground.water_at(x, z)
+        let row = empty_object()
+        set_member(mut row, "at", numbers_value([x, z]))
+        set_member(mut row, "height", metres(y))
+        set_member(mut row, "normal", numbers_value([n.x, n.y, n.z]))
+        set_member(mut row, "grade", metres(std.f32.sqrt(n.x * n.x + n.z * n.z) / n.y))
+        set_member(mut row, "waterDepth", metres(if wet && water_y > y { water_y - y } else { 0.0f32 }))
+        set_member(mut row, "waterLevel", if wet { metres(water_y) } else { std.json.Value.Null })
+        set_member(mut row, "onPath", std.json.Value.Bool { value: ground.road(x, z) < 1.0f32 })
+        rows.push(move row)
+    }
+    set_member(mut out, "form", text_value(form_name(ground)))
+    set_member(mut out, "water", text_value(match ground.water { .Dry => "dry", .Sea => "sea", .River => "river" }))
+    set_member(mut out, "hydrology", std.json.Value.Bool { value: false })
+    set_member(mut out, "tick", std.json.Value.from_u64(tick))
+    set_member(mut out, "samples", list_value(move rows))
+    set_member(mut out, "missing", texts_value(["terrainClearance", "walkable"]))
+    set_member(mut out, "radius", std.json.Value.from_f64(radius))
+    set_member(mut out, "units", text_value("m"))
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `plugin.animation.inspect`
+// ---------------------------------------------------------------------------
+
+/// What a model has pinned of its bones and clips for the simulation, under `poseBinding`.
+priv fn pose_of(name: str, model: AssetRecord) -> Result<std.json.Value, EngineFault> {
+    let row = empty_object()
+    set_member(mut row, "asset", text_value(name))
+    set_member(mut row, "assetKey", std.json.Value.from_u64(pe_plugin.entity_key(name).to_u64()))
+    set_member(mut row, "sourceDigest", text_value(model.digest))
+    let settings = object_value(model.settings_json)
+    let .Some(pin) = settings.get_view("poseBinding") else {
+        set_member(mut row, "bound", std.json.Value.Bool { value: false })
+        return .Ok(move row)
+    }
+    let mesh = j_req_str(pin, "meshId")?
+    let bytes = pe_codec.hex_decode(mesh) catch { _ => Vec.new<u8>() }
+    if bytes.len() != 32u64 || pe_codec.hex_encode(bytes.view_of()) != mesh { return .Err(EngineFault.new("invalid_request", "the pinned meshId of '${name}' is no BLAKE3 digest in small letters")) }
+    let words = Vec.new<std.json.Value>()
+    for i in 0u64..8u64 {
+        let word = 0u64
+        for k in 0u64..4u64 { word = word * 256u64 + bytes[i * 4u64 + 3u64 - k].to_u64() }
+        words.push(std.json.Value.from_u64(word))
+    }
+    let size = 0u64
+    for part in ["rig", "keys", "packed"] { size += (j_opt_str(pin, part) ?? "").len() }
+    set_member(mut row, "bound", std.json.Value.Bool { value: true })
+    set_member(mut row, "meshId", text_value(mesh))
+    set_member(mut row, "meshWords", list_value(move words))
+    set_member(mut row, "rigId", match pin.get_view("rigId") { .Some(id) => id.to_owned(), .None => std.json.Value.Null })
+    set_member(mut row, "encodedBytes", std.json.Value.from_u64(size))
+    set_member(mut row, "packed", std.json.Value.Bool { value: !(j_opt_str(pin, "packed") ?? "").is_empty() })
+    set_member(mut row, "stale", std.json.Value.Bool { value: (j_opt_str(pin, "sourceDigest") ?? "") != model.digest })
+    .Ok(move row)
+}
+
+priv fn add_poses(p: Project, args: std.json.Value, entity: str, look: std.json.Value, path: str, mut rows: Vec<str>) -> Result<(), EngineFault> {
+    if j_opt_str(look, "asset") is .Some(asset) && (j_opt_str(args, "asset") ?? asset) == asset && (j_opt_str(args, "part") ?? path) == path {
+        let .Some(model) = p.assets.get_view(asset) else { return .Err(EngineFault.new("not_found", "'${entity}' wears the asset '${asset}', which is not there")) }
+        let row = pose_of(asset, model)?
+        set_member(mut row, "entity", text_value(entity))
+        set_member(mut row, "entityKey", std.json.Value.from_u64(pe_plugin.entity_key(entity).to_u64()))
+        set_member(mut row, "part", text_value(path))
+        set_member(mut row, "partKey", std.json.Value.from_u64(pe_plugin.entity_key(path).to_u64()))
+        set_member(mut row, "clip", match look.get_view("clip") { .Some(clip) => clip.to_owned(), .None => std.json.Value.Null })
+        rows.push(std.json.encode<std.json.Value>(row))
+    }
+    if look.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() { add_poses(p, args, entity, items[i], "${path}.parts.${i}", mut rows)? }
+    }
+    .Ok(())
+}
+
+priv fn list_poses(p: Project, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let scope = asked_level(p, args)?
+    let only = j_opt_str(args, "entity")
+    let rows = Vec.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if (only ?? e.id.clone()) != e.id { continue }
+        if scope is .Some((map, level)) && !map.has(e.id, level) { continue }
+        if e.components.get_view("Visual") is .Some(look) { add_poses(p, args, e.id, parse_json_obj(look)?, "Visual", mut rows)? }
+    }
+    let bind = "${revision}:poses"
+    for field in ["level", "entity", "asset", "part"] {
+        let told = j_opt_str(args, field) ?? ""
+        bind = "${bind}:${told}"
+    }
+    let page = paginate_rows(rows.view_of(), bind, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    let out = parse_json_obj(page.to_json())?
+    set_member(mut out, "revision", text_value(revision))
+    if j_opt_str(args, "asset") is .Some(name) {
+        let .Some(model) = p.assets.get_view(name) else { return .Err(EngineFault.new("not_found", "there is no asset '${name}'")) }
+        set_member(mut out, "binding", pose_of(name, model)?)
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}

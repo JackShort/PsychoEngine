@@ -1,0 +1,120 @@
+/// What a project tells about its world without being started.
+namespace engine
+
+priv const SWING_DOOR: str = r##"{"parameters":{"speed":{"type":"float"},"push":{"type":"trigger"}},"entry":"shut","states":{"shut":{"clip":"shut"},"swing":{"blend":"swings","looping":false}},"blends":{"swings":{"kind":"1d","parameter":"speed","children":[{"clip":"slow","at":0},{"clip":"fast","at":2}]}},"transitions":[{"from":"*","to":"swing","when":[{"parameter":"push"}],"mode":"inertialize"},{"from":"swing","to":"shut","exit":1}],"events":{"fast":[{"name":"creak","time":0.2}]}}"##
+
+priv fn checked_graph(text: str) -> str {
+    let v = std.json.Value.parse(text) catch { _ => return "the test has bad JSON" }
+    match check_graph(v) { .Ok(clips) => std.text.join(clips, " "), .Err(f) => f.message.clone() }
+}
+
+test "an animation graph is checked, and tells the clips that it plays" {
+    assert checked_graph(SWING_DOOR) == "fast shut slow"
+    let wrong: [(str, str, str); 9] = [
+        ("\"entry\":\"shut\"", "\"entry\":\"open\"", "'open', which is no state"),
+        ("\"to\":\"shut\"", "\"to\":\"open\"", "leads from 'swing' to 'open'"),
+        ("\"exit\":1", "\"blend\":1", "a condition or an exit time"),
+        ("{\"parameter\":\"push\"}", "{\"parameter\":\"speed\"}", "a condition on 'speed' needs op"),
+        ("\"parameter\":\"speed\",\"ch", "\"parameter\":\"push\",\"ch", "'push', which is no float"),
+        ("\"at\":2", "\"at\":0", "rising numbers"),
+        ("\"events\":{\"fast\"", "\"events\":{\"none\"", "no state plays this clip"),
+        ("{\"clip\":\"shut\"}", "{\"clip\":\"shut\",\"blend\":\"swings\"}", "either a clip or a blend"),
+        ("\"mode\":\"inertialize\"", "\"mode\":\"jump\"", "mode is blend or inertialize"),
+    ]
+    for i in 0u64..wrong.len() {
+        let (old, new, why) = wrong[i]
+        let told = checked_graph(SWING_DOOR.replace(old, new))
+        std.test.assert_eq(why, if told.contains(why) { "" } else { told }, "")
+    }
+}
+
+test "animation graphs are shown, and compared with the clips of a model" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, "{\"op\":\"animation.set\",\"id\":\"door\",\"value\":${SWING_DOOR}}")
+        let told = read_with(mut svc, sid, "animation.inspect", ",\"id\":\"door\"")
+        assert told.contains("\"transitions\":2,\"inertializeTransitions\":1,\"clips\":[\"fast\",\"shut\",\"slow\"]")
+        assert told.contains("\"state\":\"shut\",\"clip\":\"shut\",\"blend\":null") && told.contains("\"entry\":true,\"to\":[\"swing\"]")
+        assert told.contains("\"verdict\":\"ok\",\"preview\":false,\"model\":null")
+        assert read_with(mut svc, sid, "animation.inspect", ",\"id\":\"gate\"").starts_with("not_found\n")
+        assert read_with(mut svc, sid, "animation.inspect", ",\"value\":{\"entry\":\"a\"}").contains("1 to 512 states")
+        assert edit_with(mut svc, sid, "animation.set", ",\"id\":\"gate\",\"value\":{\"entry\":\"a\"},\"requestKey\":\"a\"").contains("1 to 512 states")
+
+        let digest = pe_codec.digest_str("a door")
+        let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
+        let file = "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":6,\"settings\":{\"motion\":{\"shut\":{\"seconds\":1.5},\"slow\":{\"seconds\":2}}}}"
+        assert p.put_record("assets/door.asset.json", .Some(file)) is .Ok(_)
+        let .Ok(args) = parse_json_obj("{\"model\":\"door\"}") else { assert false; return }
+        let compared = match read_world(p, "r", "animation.inspect", args) { .Ok(answer) => answer, .Err(f) => f.message.clone() }
+        assert compared.contains("\"compatible\":false,\"missing\":[\"fast\"]") && compared.contains("\"verdict\":\"missing_clips\"") && compared.contains("\"seconds\":1.5")
+    }
+}
+
+priv fn births_of(simulation: str, rate: f64, seconds: f64) -> Births {
+    births_at(object_value(simulation), rate, seconds)
+}
+
+test "the births of an emitter are thinned evenly above its limit" {
+    let full = births_of("{\"lifetime\":2,\"capacity\":64}", 100.0, 4.0)
+    assert full.active == 64u64 && full.requested == 200u64 && full.births == 401u64 && full.admitted == 129u64
+    let burst = "{\"lifetime\":2,\"capacity\":64,\"burst\":10}"
+    let early = births_of(burst, 1.0, 1.0)
+    assert early.active == 12u64 && early.births == 12u64 && early.admitted == 12u64
+    let late = births_of(burst, 1.0, 3.0)
+    assert late.active == 2u64 && late.births == 14u64
+    assert births_of(burst, 0.0, 3.0).births == 0u64
+}
+
+test "emitters are checked, and their particles counted" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let emitter = |simulation: str| "{\"op\":\"create\",\"id\":\"fire\",\"components\":{\"Emitter\":{\"kind\":\"embers\",\"rate\":100,\"color\":\"#ffd27d\",\"simulation\":${simulation}}}}"
+        for bad in ["{\"capacity\":0}", "{\"burst\":300}", "{\"radius\":[0,0]}", "{\"colour\":1}", "{\"collision\":{\"floor\":0}}", "{\"sheet\":{\"surface\":\"film\"}}", "{\"attractor\":{\"axis\":[0,0,0]}}"] {
+            let op = emitter(bad)
+            assert edit_with(mut svc, sid, "scene.patch", ",\"requestKey\":\"bad\",\"ops\":[${op}]").starts_with("validation_failed\n")
+        }
+        assert changed_with(mut svc, sid, emitter("{\"lifetime\":2,\"capacity\":64,\"turbulence\":{}}"))
+        let told = read_with(mut svc, sid, "particles.inspect", ",\"seconds\":4")
+        assert told.contains("\"capacity\":64,\"active\":64,\"drops\":272,\"sources\":[{\"id\":\"fire\",\"kind\":\"embers\",\"space\":\"local\"")
+        assert told.contains("\"peakDemand\":200,\"active\":64,\"liveDemand\":200,\"liveDeficit\":136,\"births\":401,\"admitted\":129,\"drops\":272") && told.contains("\"gpuSim\":true")
+        assert read_with(mut svc, sid, "particles.inspect", ",\"seconds\":-1").contains("from 0 to 86400")
+    }
+}
+
+test "the ground is measured at places, in each level" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, r##"{"op":"game.set","field":"terrain","value":{"form":"flat","water":"sea","elevation":-2,"paths":[{"points":[[0,0],[10,0]],"width":2}]}}"##)
+        let told = read_with(mut svc, sid, "terrain.sample", ",\"points\":[[5,0.5],[0,50]]")
+        assert told.contains("\"at\":[5.0,0.5],\"height\":-2.0,\"normal\":[0.0,1.0,0.0],\"grade\":0.0,\"waterDepth\":1.4,\"waterLevel\":-0.6,\"onPath\":true")
+        assert told.contains("\"at\":[0.0,50.0]") && told.contains("\"onPath\":false")
+        assert told.contains("\"form\":\"flat\",\"water\":\"sea\"") && told.contains("\"missing\":[\"terrainClearance\",\"walkable\"]")
+        assert read_with(mut svc, sid, "terrain.sample", ",\"points\":[]").contains("1 to 4096 points")
+        assert read_with(mut svc, sid, "terrain.sample", ",\"points\":[[1,\"a\"]]").contains("points[0] needs two numbers")
+        assert read_with(mut svc, sid, "terrain.sample", ",\"level\":\"cellar\",\"points\":[[0,0]]").contains("has no levels")
+        assert changed_with(mut svc, sid, HOUSE)
+        assert read_with(mut svc, sid, "terrain.sample", ",\"level\":\"cellar\",\"points\":[[0,0]]").contains("\"form\":\"void\",\"water\":\"dry\"")
+        assert read_with(mut svc, sid, "terrain.sample", ",\"level\":\"attic\",\"points\":[[0,0]]").starts_with("not_found\n")
+        assert changed_with(mut svc, sid, "{\"op\":\"game.set\",\"field\":\"pluginConfigs\",\"value\":{\"ocean\":{}}}")
+        assert read_with(mut svc, sid, "terrain.sample", ",\"points\":[[0,0]]").starts_with("not_ported\n")
+    }
+}
+
+test "the models of the scene tell what is pinned of their bones" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
+        let digest = pe_codec.digest_str("a knight")
+        let mesh = "0100000002000000030000000400000005000000060000000700000008000000"
+        let pin = "{\"meshId\":\"${mesh}\",\"rigId\":\"r\",\"sourceDigest\":\"older\",\"rig\":\"abcd\",\"keys\":\"ab\"}"
+        let file = "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":8,\"settings\":{\"poseBinding\":${pin}}}"
+        assert p.put_record("assets/knight.asset.json", .Some(file)) is .Ok(_)
+        let ops = r##"[{"op":"create","id":"guard","components":{"Visual":{"asset":"knight","clip":"idle","parts":[{"kind":"box"},{"asset":"knight"}]}}}]"##
+        assert run_ops(mut p.files, ops) == ""
+        let .Ok(changed) = move Project.of_files(p.files) else { assert false; return }
+        let .Ok(args) = parse_json_obj("{\"asset\":\"knight\"}") else { assert false; return }
+        let told = match read_world(changed, "r", "plugin.animation.inspect", args) { .Ok(answer) => answer, .Err(f) => f.message.clone() }
+        assert told.contains("\"bound\":true,\"meshId\":\"${mesh}\",\"meshWords\":[1,2,3,4,5,6,7,8],\"rigId\":\"r\",\"encodedBytes\":6,\"packed\":false,\"stale\":true")
+        assert told.contains("\"part\":\"Visual\"") && told.contains("\"part\":\"Visual.parts.1\"") && told.contains("\"total\":2")
+    }
+}
