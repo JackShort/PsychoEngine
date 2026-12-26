@@ -792,7 +792,7 @@ test "verify_pbt_pack_content_dedup_and_zip_tar_roundtrip" {
 // ---------------------------------------------------------------------------
 
 test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
         let root = "/tmp/pe-engine-test-sqlite-wal"
         let _ = try std.sys.Fs.remove_tree(root)
         defer { let _ = try std.sys.Fs.remove_tree(root) }
@@ -839,7 +839,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
 
         // Simulate aborted/rolled-back write transaction (crash before COMMIT) -> DB stays 100% consistent!
         let abort_sql = "PRAGMA foreign_keys=ON;\nBEGIN IMMEDIATE;\nINSERT INTO events(sequence,kind,who,data,created) VALUES(9999,'crash.uncommitted','alice','{}',9999);\nROLLBACK;\n"
-        assert sqlite3_exec_script(db.sqlite_bin, db.db_path, abort_sql) is .Ok(_)
+        assert pe.ffi.sqlite.run(db.handle, abort_sql) is .Ok(_)
 
         // Verify live WAL status + integrity_check + explicit WAL checkpoint
         let st_before = match db.status() { .Ok(s) => move s, .Err(_) => { assert false; return } }
@@ -851,6 +851,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
         assert st_before.receipts_count == 1u64
         let chk = match db.wal_checkpoint() { .Ok(c) => c, .Err(_) => { assert false; return } }
         assert chk.busy == 0u64
+        db.close()
 
         // Reopen completely fresh SqliteProjectStore from disk -> verify crash recovery & BLAKE3 tree integrity!
         let reopened = match SqliteProjectStore.open(root, .None, "alice", .Normal) {
@@ -872,6 +873,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
             if reopened.store.events[i].kind == "crash.uncommitted" { has_crash_ev = true }
         }
         assert !has_crash_ev
+        reopened.close()
     }
 }
 
