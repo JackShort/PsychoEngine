@@ -441,7 +441,7 @@ const FAMILIES: &[(PluginId, &[&str])] = &[
     ("importers", &["fab", "models"]),
     // The rest of this family belongs to the engine.
     ("light-baker", &["scene.bake", "scene.bakes"]),
-    ("modeler", &["model"]),
+    ("modeler", &["model", "scene.lint"]),
     ("navigation", &["navigation"]),
     ("network", &["network"]),
     ("npc", &["npc"]),
