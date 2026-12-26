@@ -1,0 +1,321 @@
+/// Whole pieces of models that stand behind others are not drawn.
+///
+/// A frame draws the depth of the pieces that the depth of the last frame lets through. It tests
+/// the others against what that gave and adds those that came into sight, so no piece is missing
+/// for a frame: the picture is the one that drawing every piece gives. Clustered models do the
+/// same per cluster in the cut.
+///
+/// Port of `crates/render/src/behind.rs`.
+namespace pe_render
+
+/// Hidden triangles from which a view leaves them out, and under which it goes back to drawing
+/// everything. The depth has to be kept and read between two passes, which cost an M3 Max as much
+/// as drawing 0.7 million triangles.
+priv const BEHIND_WORTH: [u32; 2] = [800_000u32, 500_000u32]
+/// A view that draws everything counts what it could leave out this often.
+priv const BEHIND_LOOK_EVERY: u64 = 16u64
+/// Counts in a row that say it does not pay before a view stops. A camera cut hides nothing for
+/// one frame, as it has no last frame to go by.
+priv const BEHIND_PATIENCE: u32 = 8u32
+priv const BEHIND_ARGS: u64 = 20u64
+priv const BEHIND_LISTS: u64 = 3u64
+
+/// Which of the opaque pieces in view a pass draws. A pass that draws every one takes the draws of
+/// the planner and has no need of this.
+@derive(Copy, Eq, Show)
+pub enum PieceShare {
+    /// Those that the last frame's depth lets through
+    First
+    /// Those that only this frame's depth lets through
+    Late
+    /// Every one that is not behind others
+    Seen
+}
+
+@inline
+priv fn PieceShare.list(s: PieceShare) -> u64 { match s { .First => 0u64, .Late => 1u64, .Seen => 2u64 } }
+
+/// One draw of whole pieces, an instance each.
+@derive(Copy, Eq, Show)
+pub struct PieceDraw { pub first_index: u32, pub indices: u32, pub first_instance: u32, pub instances: u32 }
+
+/// What a piece can cover, the draw it is in and the first piece of that draw, which `prepare`
+/// fills in.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct PieceBox {
+    pub lo: [f32; 3] = [0.0f32; 3]
+    draw: u32 = 0u32
+    pub hi: [f32; 3] = [0.0f32; 3]
+    first: u32 = 0u32
+}
+
+pub fn PieceBox.new(lo: pe_math.Vec3, hi: pe_math.Vec3) -> PieceBox { PieceBox { lo: [lo.x, lo.y, lo.z], hi: [hi.x, hi.y, hi.z] } }
+
+@pod
+@repr(C, nopad)
+priv struct PieceArgs { indices: u32, instances: u32, first_index: u32, base: u32, first_instance: u32 }
+
+priv struct BehindPrograms {
+    first: pe_gpu_abi.ComputePipeline
+    late: pe_gpu_abi.ComputePipeline
+    scan: pe_gpu_abi.ComputePipeline
+    pack: pe_gpu_abi.ComputePipeline
+}
+
+priv struct BehindBuffers {
+    pieces: pe_gpu_abi.Buffer
+    marks: pe_gpu_abi.Buffer
+    draws: [pe_gpu_abi.Buffer; 3]
+    rows: [pe_gpu_abi.Buffer; 3]
+}
+
+@derive(Copy)
+priv struct BehindGroups {
+    depth: gpu.ResourceId
+    tests: [pe_gpu_abi.BindGroup; 2]
+    scan: [pe_gpu_abi.BindGroup; 3]
+    pack: [pe_gpu_abi.BindGroup; 3]
+}
+
+@derive(Copy, Eq, Show)
+priv enum BehindMode {
+    Off
+    /// Counts what stands behind others, and draws everything
+    Look
+    On
+}
+
+/// Whether leaving out hidden pieces pays, by how many triangles it spares.
+@derive(Copy, Eq, Show)
+struct BehindPays { on: bool = false, doubts: u32 = 0u32 }
+
+fn BehindPays.hear(mut p: BehindPays, triangles: u32) {
+    if triangles >= BEHIND_WORTH[if p.on { 1u64 } else { 0u64 }] {
+        p.on = true
+        p.doubts = 0u32
+    } else if p.on {
+        p.doubts += 1u32
+        p.on = p.doubts < BEHIND_PATIENCE
+    }
+}
+
+pub struct Behind {
+    programs: BehindPrograms
+    buffers: Option<BehindBuffers>
+    lists: [pe_gpu_abi.Buffer; 3]
+    tally: pe_gpu_abi.Buffer
+    ring: [pe_gpu_abi.Buffer; 3]
+    bound: Option<BehindGroups>
+    leases: Vec<gpu.ResourceId>
+    busy: [bool; 3] = [false; 3]
+    /// Hidden triangles by the last frame's depth, then hidden pieces and triangles and pieces
+    /// drawn late by this frame's
+    latest: [u32; 4] = [0u32; 4]
+    fresh: bool = false
+    /// Where the rows of each draw begin, in bytes
+    starts: Vec<u32> = []
+    pieces: Vec<PieceBox> = []
+    args: Vec<PieceArgs> = []
+    mode: BehindMode = .Off
+    pays: BehindPays = BehindPays {}
+    frame: u64 = 0u64
+}
+
+pub struct BehindReport { pub active: bool, pub pieces: u32, pub triangles: u32, pub late: u32, pub last_depth: u32 }
+
+pub fn Behind.new(mut k: Keeper) -> Behind fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let module = k.dev.create_shader_module("visibility", linked_text(WGSL_VISIBILITY, TextOptions {})?)?
+    let programs = BehindPrograms {
+        first: k.dev.create_compute_pipeline(0u32, module, "piece_first", false)?
+        late: k.dev.create_compute_pipeline(0u32, module, "piece_late", false)?
+        scan: k.dev.create_compute_pipeline(0u32, module, "piece_scan", false)?
+        pack: k.dev.create_compute_pipeline(0u32, module, "piece_pack", false)?
+    }
+    let lists = [k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?]
+    let ring = [k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?]
+    Behind { programs, buffers: .None, lists, tally: k.buffer(.Geometry, "hidden pieces", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, ring, bound: .None, leases: [] }
+}
+
+priv fn BehindBuffers.new(mut k: Keeper, pieces: u64, draws: u64) -> BehindBuffers fails { KeepError, pe_gpu_abi.AbiError } {
+    let to_draw = gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC
+    let to_read = gpu.BUF_STORAGE | gpu.BUF_VERTEX | gpu.BUF_COPY_SRC
+    BehindBuffers {
+        pieces: k.buffer(.Geometry, "pieces to test", pieces * 32u64, gpu.BUF_STORAGE)?
+        marks: k.buffer(.Geometry, "marks of pieces", pieces * 8u64, gpu.BUF_STORAGE)?
+        draws: [k.buffer(.Geometry, "draws of pieces in sight", draws * BEHIND_ARGS, to_draw)?, k.buffer(.Geometry, "draws of pieces in sight", draws * BEHIND_ARGS, to_draw)?, k.buffer(.Geometry, "draws of pieces in sight", draws * BEHIND_ARGS, to_draw)?]
+        rows: [k.buffer(.Geometry, "rows of pieces in sight", pieces * 4u64, to_read)?, k.buffer(.Geometry, "rows of pieces in sight", pieces * 4u64, to_read)?, k.buffer(.Geometry, "rows of pieces in sight", pieces * 4u64, to_read)?]
+    }
+}
+
+priv fn BehindBuffers.give_back(b: BehindBuffers, mut k: Keeper) {
+    for one in ([b.pieces, b.marks, b.draws[0u64], b.draws[1u64], b.draws[2u64], b.rows[0u64], b.rows[1u64], b.rows[2u64]]) { k.release_buffer(.Geometry, one) }
+}
+
+/// `least`, doubled until it holds `n`
+priv fn rounded(least: u64, n: u64) -> u64 {
+    let room = least
+    while room < n { room *= 2u64 }
+    room
+}
+
+/// Forgets the views that the groups hold. Call it before the depth of the picture goes.
+pub fn Behind.unbind(mut b: Behind, mut k: Keeper) {
+    k.let_go(b.leases)
+    b.leases.clear()
+    b.bound = .None
+}
+
+pub fn Behind.give_back(mut b: Behind, mut k: Keeper) {
+    b.unbind(mut k)
+    if b.buffers is .Some(own) { own.give_back(mut k) }
+    b.buffers = .None
+    for one in ([b.lists[0u64], b.lists[1u64], b.lists[2u64], b.ring[0u64], b.ring[1u64], b.ring[2u64], b.tally]) { k.release_buffer(.Geometry, one) }
+}
+
+/// Takes the opaque pieces of this frame. `boxes` holds one entry for each instance of `draws`, in
+/// their order.
+pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [PieceBox], allowed: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    b.frame += 1u64
+    b.mode = .Off
+    let triangles = 0u64
+    for d in draws { triangles += d.indices.to_u64() / 3u64 * d.instances.to_u64() }
+    if !allowed || triangles < BEHIND_WORTH[0u64].to_u64() || draws.is_empty() { return }
+    if b.fresh {
+        b.fresh = false
+        b.pays.hear(b.latest[if b.pays.on { 2u64 } else { 0u64 }])
+    }
+    if b.pays.on { b.mode = .On } else if b.frame % BEHIND_LOOK_EVERY == 0u64 { b.mode = .Look } else { return }
+    let row = draws[0u64].first_instance
+    b.pieces.clear()
+    b.pieces.reserve(boxes.len())
+    b.args.clear()
+    b.starts.clear()
+    for i in 0u64..draws.len() {
+        let d = draws[i]
+        let first = d.first_instance - row
+        b.args.push(PieceArgs { indices: d.indices, instances: 0u32, first_index: d.first_index, base: 0u32, first_instance: 0u32 })
+        b.starts.push(first * 4u32)
+        for n in first..first + d.instances {
+            let from = boxes[n.to_u64()]
+            b.pieces.push(PieceBox { lo: from.lo, draw: i.to_u32(), hi: from.hi, first })
+        }
+    }
+    let count = b.pieces.len()
+    let fits = false
+    if b.buffers is .Some(own) { fits = own.pieces.size >= count * 32u64 && own.draws[0u64].size >= draws.len() * BEHIND_ARGS }
+    if !fits {
+        let next = BehindBuffers.new(mut k, rounded(256u64, count), rounded(64u64, draws.len()))?
+        b.unbind(mut k)
+        if b.buffers is .Some(own) { own.give_back(mut k) }
+        b.buffers = .Some(next)
+    }
+    let .Some(own) = b.buffers else { return }
+    k.dev.queue_write_buffer(own.pieces, 0u32, std.pod.vec_as_bytes<PieceBox>(b.pieces))?
+    for list in own.draws { k.dev.queue_write_buffer(list, 0u32, std.pod.vec_as_bytes<PieceArgs>(b.args))? }
+    for i in 0u64..BEHIND_LISTS {
+        let words = Vec.with_capacity<u8>(16u64)
+        for w in ([count.to_u32(), row, i.to_u32() + 1u32, 0u32]) { words.push_u32_le(w) }
+        k.dev.queue_write_buffer(b.lists[i], 0u32, words.view_of())?
+    }
+}
+
+/// Whether this frame tests its pieces at all.
+@inline
+pub fn Behind.looks(b: Behind) -> bool { b.mode != .Off }
+
+/// Whether this frame leaves out what stands behind others.
+@inline
+pub fn Behind.culls(b: Behind) -> bool { b.mode == .On }
+
+pub fn Behind.clear(b: Behind, mut e: pe_gpu_abi.CommandEncoder) { if b.looks() { e.clear_buffer(b.tally, 0u32, 0u32) } }
+
+priv fn Behind.bind(mut b: Behind, mut k: Keeper, uniform: pe_gpu_abi.Buffer, z: CutDepth) -> Option<BehindGroups> fails { pe_gpu_abi.AbiError } {
+    if b.bound is .Some(there) { if there.depth == z.depth.lease { return .Some(there) } }
+    let .Some(own) = b.buffers else { return .None }
+    b.unbind(mut k)
+    let p = b.programs
+    let leases = std.mem.take(mut b.leases)
+    let tests = [whole(0u32, uniform), view(5u32, z.depth), whole(8u32, own.pieces), whole(9u32, own.marks), whole(10u32, own.draws[0u64]), whole(12u32, b.lists[0u64]), view(13u32, z.wide), whole(14u32, b.tally)]
+    let scan: Vec<pe_gpu_abi.BindGroup> = []
+    let pack: Vec<pe_gpu_abi.BindGroup> = []
+    let first = bind_cut(mut k.dev, mut leases, p.first, tests)?
+    let late = bind_cut(mut k.dev, mut leases, p.late, tests)?
+    for i in 0u64..BEHIND_LISTS {
+        scan.push(bind_cut(mut k.dev, mut leases, p.scan, [whole(9u32, own.marks), whole(12u32, b.lists[i])])?)
+        pack.push(bind_cut(mut k.dev, mut leases, p.pack, [whole(8u32, own.pieces), whole(9u32, own.marks), whole(10u32, own.draws[i]), whole(11u32, own.rows[i]), whole(12u32, b.lists[i])])?)
+    }
+    b.leases = move leases
+    let made = BehindGroups { depth: z.depth.lease, tests: [first, late], scan: [scan[0u64], scan[1u64], scan[2u64]], pack: [pack[0u64], pack[1u64], pack[2u64]] }
+    b.bound = .Some(made)
+    .Some(made)
+}
+
+/// Tests the pieces inside a compute pass of the caller against the depth in 8 and 64 pixel tiles
+/// of the last frame, or with `late` those of this one.
+pub fn Behind.encode(mut b: Behind, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, uniform: pe_gpu_abi.Buffer, z: CutDepth, late: bool) fails { pe_gpu_abi.AbiError } {
+    if !b.looks() { return }
+    let .Some(own) = b.bind(mut k, uniform, z)? else { return }
+    let groups = ((b.pieces.len() + 63u64) / 64u64).to_u32()
+    run_program(mut e, if late { b.programs.late } else { b.programs.first }, own.tests[if late { 1u64 } else { 0u64 }])
+    e.dispatch_workgroups(groups, 1u32, 1u32)
+    if !b.culls() { return }
+    for list in 0u64..BEHIND_LISTS {
+        // The first run fills the first list, the late one the two others.
+        if (list == 0u64) == late { continue }
+        run_program(mut e, b.programs.scan, own.scan[list])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        run_program(mut e, b.programs.pack, own.pack[list])
+        e.dispatch_workgroups(groups, 1u32, 1u32)
+    }
+}
+
+/// Asks for what this frame counted, as one of the requests `request` to `request + 2`. At most
+/// three are under way, and none of them holds up a frame. Hand the 16 bytes of the answer to
+/// `hear`.
+pub fn Behind.schedule(mut b: Behind, mut e: pe_gpu_abi.CommandEncoder, request: u32) -> Option<u32> {
+    if !b.looks() { return .None }
+    for slot in 0u64..BEHIND_LISTS {
+        if b.busy[slot] { continue }
+        b.busy[slot] = true
+        e.copy_buffer_to_buffer(b.tally, 0u32, b.ring[slot], 0u32, 16u32)
+        e.read_later(request + slot.to_u32(), b.ring[slot], 0u32, 16u32)
+        return .Some(request + slot.to_u32())
+    }
+    .None
+}
+
+/// Takes the answer to the question `slot`, 0 to 2, or nothing where the card failed to give one.
+pub fn Behind.hear(mut b: Behind, slot: u64, answer: [u8]) {
+    b.busy[slot] = false
+    if answer.len() < 16u64 { return }
+    for i in 0u64..4u64 { b.latest[i] = word_of(answer, i) }
+    b.fresh = true
+}
+
+/// Draws a share of the draws `from` to `end` of those that `prepare` took. The caller has bound
+/// the index buffer.
+pub fn Behind.draw(b: Behind, mut e: pe_gpu_abi.CommandEncoder, from: u64, end: u64, share: PieceShare) {
+    let .Some(own) = b.buffers else { return }
+    let list = share.list()
+    for i in from..end {
+        e.set_vertex_buffer(0u32, own.rows[list], b.starts[i], 0u32)
+        e.draw_indexed_indirect(own.draws[list], (i * BEHIND_ARGS).to_u32())
+    }
+}
+
+/// The draws and the rows of a share as the card holds them, for tests.
+pub fn Behind.listed(b: Behind, share: PieceShare) -> Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> {
+    let .Some(own) = b.buffers else { return .None }
+    .Some((own.draws[share.list()], own.rows[share.list()]))
+}
+
+pub fn Behind.report(b: Behind) -> BehindReport {
+    let on = b.culls()
+    BehindReport { active: on, pieces: if on { b.latest[1u64] } else { 0u32 }, triangles: if on { b.latest[2u64] } else { 0u32 }, late: if on { b.latest[3u64] } else { 0u32 }, last_depth: b.latest[0u64] }
+}
+
+/// The last counts that the card gave: hidden triangles by the last frame's depth, then hidden
+/// pieces and triangles and pieces drawn late by the frame's own.
+pub fn Behind.latest_counts(b: Behind) -> str { "${b.latest[0u64]} ${b.latest[1u64]} ${b.latest[2u64]} ${b.latest[3u64]}" }

@@ -1,0 +1,111 @@
+/// Whole pieces behind others on the real card.
+///
+/// Numbers from Rust are those of `crates/render/src/behind.rs` at `01d63e8e`, for the same
+/// pieces, cameras and depths.
+namespace pe.ffi.wgpu
+
+struct PieceDice { seed: u32 = 7u32 }
+
+fn PieceDice.roll(mut d: PieceDice, n: u32) -> f32 {
+    d.seed = next_dice(d.seed)
+    ((d.seed >> 8u32) % n).to_f32()
+}
+
+/// 40 draws of 25 to 124 boxes each, all over the view.
+fn boxes_all_over() -> (Vec<pe_render.PieceDraw>, Vec<pe_render.PieceBox>) {
+    let dice = PieceDice {}
+    let draws: Vec<pe_render.PieceDraw> = []
+    let boxes: Vec<pe_render.PieceBox> = []
+    let at = 7u32
+    for i in 0u32..40u32 {
+        let n = 25u32 + i * 37u32 % 100u32
+        draws.push(pe_render.PieceDraw { first_index: i * 5000u32, indices: 1200u32 + i * 90u32, first_instance: at, instances: n })
+        at += n
+        for _ in 0u32..n {
+            let x = dice.roll(200u32) * 0.25f32 - 25.0f32
+            let y = dice.roll(100u32) * 0.25f32 - 12.5f32
+            let z = -4.0f32 - dice.roll(400u32) * 0.25f32
+            let half = 0.125f32 + dice.roll(16u32) * 0.125f32
+            boxes.push(pe_render.PieceBox.new(pe_math.vec3(x - half, y - half, z - half), pe_math.vec3(x + half, y + half, z + half)))
+        }
+    }
+    (draws, boxes)
+}
+
+fn plain_clip(eye: pe_math.Vec3) -> pe_math.Mat4 {
+    pe_math.Mat4.from_cols(pe_math.vec4(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -1.0f32), pe_math.vec4(-eye.x, -eye.y, 0.0625f32, eye.z))
+}
+
+/// Squares of 32 tiles that stand at 10 m, at 40 m and nowhere, `step` tiles to a texel.
+fn CutRig.squares(mut r: CutRig, x: u32, y: u32, step: u32, shift: u32) -> pe_gpu_abi.ImageView fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let depths = [0.0625f32 / 10.0f32, 0.0625f32 / 40.0f32, 0.0f32]
+    let texels: Vec<f32> = [depths[(((i % x * step + shift) / 32u32 + i / x * step / 32u32) % 3u32).to_u64()] for i in 0u32..x * y]
+    let (image, seen) = r.k.seen(.Rest, "tiles", pe_gpu_abi.ImageDesc { width: x, height: y, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    r.k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [x, y, 1u32], x * 4u32, y, float_bytes(texels).view_of())?
+    seen
+}
+
+test "pieces behind others are left out as by the Rust renderer" {
+    let (draws, boxes) = boxes_all_over()
+    assert draws.len() == 40u64 && boxes.len() == 2960u64
+    // The frame, whether pieces are left out, the four counts, and for each share how many pieces it
+    // draws and one number over its draws and rows.
+    let wanted = [
+        "frame 16 false 1011900 0 0 0"
+        "frame 17 true 994770 983 951980 43 1934 13000583387314099245 43 15315946900357219085 1977 5270080255553618077"
+        "frame 18 true 984380 973 942220 43 1944 16496170358998233928 43 16458099569792720090 1987 8931806920720722811"
+        "frame 20 true 1009670 998 963590 45 1917 18348050253947112356 45 5762130254848139702 1962 2669996401362475939"
+        "frame 24 true 978140 965 934310 45 1950 16673228628236181035 45 16356069708684610672 1995 16978349359344294276"
+        "frame 28 true 984380 973 942220 43 1944 16496170358998233928 43 16458099569792720090 1987 8931806920720722811"
+        "frame 32 true 994770 983 951980 43 1934 13000583387314099245 43 15315946900357219085 1977 5270080255553618077"
+        "frame 36 true 1011900 1002 968400 42 1916 13042770328891071605 42 2137038154568778583 1958 18331419112506057039"
+    ]
+    let told = 0u64
+    provide { WgpuRaw } {
+        let .Some(r) = CutRig.open() else { return }
+        defer { WgpuRaw.context_destroy(r.ctx) }
+        let b = pe_render.Behind.new(mut r.k)?
+        let first = pe_render.CutDepth { depth: r.squares(128u32, 96u32, 1u32, 0u32)?, wide: r.squares(16u32, 12u32, 8u32, 0u32)? }
+        let second = pe_render.CutDepth { depth: r.squares(128u32, 96u32, 1u32, 8u32)?, wide: r.squares(16u32, 12u32, 8u32, 8u32)? }
+        let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        for frame in 1u32..37u32 {
+            let eye = pe_math.vec3((frame % 5u32).to_f32() * 0.25f32, 0.0f32, 0.0f32)
+            let f = frame_bytes(plain_clip(eye), eye, 1024.0f32, 512.0f32)
+            f.matrix(pe_render.OFF_FRAME_PREVIOUS, plain_clip(pe_math.vec3(eye.x - 0.25f32, 0.0f32, 0.0f32)))
+            f.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(1024.0f32, 768.0f32, 0.0f32, 0.0f32))
+            r.k.dev.queue_write_buffer(uniform, 0u32, f.bytes.view_of())?
+            b.prepare(mut r.k, draws, boxes, frame != 30u32)?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            b.clear(mut e)
+            for late in ([false, true]) {
+                if late && !b.culls() { continue }
+                e.begin_compute_pass("pieces")
+                b.encode(mut r.k, mut e, uniform, if late { second } else { first }, late)?
+                e.end_compute_pass()
+            }
+            let asked = b.schedule(mut e, 1u32)
+            r.run(e)?
+            if asked is .Some(request) { b.hear((request - 1u32).to_u64(), r.answer_bytes(request, 16u64)) }
+            if !b.looks() || frame % 4u32 != 0u32 && frame > 18u32 { continue }
+            let line = "frame $frame ${b.culls()} ${b.latest_counts()}"
+            if b.culls() {
+                for share in ([pe_render.PieceShare.First, pe_render.PieceShare.Late, pe_render.PieceShare.Seen]) {
+                    let .Some((lists, rows)) = b.listed(share) else { assert false; return }
+                    let read = r.read([lists, rows])?
+                    let all = read[0u64].view_of()[0u64..draws.len() * 5u64].to_vec()
+                    let n = 0u32
+                    for i in 0u64..draws.len() {
+                        let at = (draws[i].first_instance - 7u32).to_u64()
+                        let count = read[0u64][i * 5u64 + 1u64]
+                        n += count
+                        for k in at..at + count.to_u64() { all.push(read[1u64][k]) }
+                    }
+                    line = "$line $n ${digest_of(all)}"
+                }
+            }
+            std.test.assert_eq("frame $frame", line, wanted[told])
+            told += 1u64
+        }
+        assert told == 8u64
+    }
+}
