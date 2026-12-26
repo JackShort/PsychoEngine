@@ -355,6 +355,13 @@ pub fn Arcade.apply_input_json(mut a: Arcade, input_json: str) -> Result<(), str
     .Ok(())
 }
 
+/// Where an actor stands in `sdk.actors`. The poses know the names of all in order. Only a world that
+/// a test puts together by hand has actors that they do not know.
+priv fn Arcade.actor_index(a: Arcade, id: str) -> Option<u64> {
+    if a.poses.actor_count() != a.sdk.actors.len() { return a.sdk.find_actor(id) }
+    match a.poses.id_of(id) { .Some(who) => .Some(who.index.to_u64()), .None => .None }
+}
+
 priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView {
     WorldView {
         world_id: a.sdk.world_id.clone()
@@ -369,7 +376,7 @@ priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView
 }
 
 priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
-    if a.sdk.find_actor(id) is .Some(ai) {
+    if a.actor_index(id) is .Some(ai) {
         a.sdk.actors[ai].translation = tr
         let rot = a.sdk.actors[ai].rotation
         let _ = a.physics.apply(id, .Teleport { translation: tr, rotation: rot })
@@ -391,7 +398,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
         match intents[ii] {
             .Spawn { target, translation, .. } => {
                 a.sdk_on = true
-                if a.sdk.find_actor(target.id) is .Some(ai) {
+                if a.actor_index(target.id) is .Some(ai) {
                     a.sdk.actors[ai].active = true
                     a.sdk.actors[ai].visible = true
                     a.sdk.actors[ai].generation += 1u32
@@ -417,7 +424,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
             }
             .Destroy { target, .. } => {
                 a.sdk_on = true
-                if a.sdk.find_actor(target.id) is .Some(ai) {
+                if a.actor_index(target.id) is .Some(ai) {
                     if a.sdk.actors[ai].active {
                         let nb = a.sdk.actors[ai].bindings.len()
                         for bi in 0u64..nb {
@@ -441,7 +448,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
             }
             .WriteComponent { target, key, value_json, .. } => {
                 a.sdk_on = true
-                if a.sdk.find_actor(target.id) is .Some(ai) {
+                if a.actor_index(target.id) is .Some(ai) {
                     let _ = a.sdk.actors[ai].components.insert(key.clone(), value_json.clone())
                 }
             }
@@ -456,7 +463,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
             }
             .SendMessage { from_actor, target, binding, name, data_json } => {
                 a.sdk_on = true
-                let from_gen: u32 = match a.sdk.find_actor(from_actor) {
+                let from_gen: u32 = match a.actor_index(from_actor) {
                     .Some(fi) => a.sdk.actors[fi].generation
                     .None => 0u32
                 }
@@ -638,7 +645,7 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
                 module.on_world_message(mut ctx, ev)?
                 budget = ctx.budget
                 arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)?
-            } else if a.sdk.find_actor(msg.to_actor) is .Some(ai) {
+            } else if a.actor_index(msg.to_actor) is .Some(ai) {
                 if a.sdk.actors[ai].active {
                     let nb = a.sdk.actors[ai].bindings.len()
                     for bi in 0u64..nb {
@@ -741,7 +748,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
             if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
                 return .Err(e.message())
             }
-        } else if a.sdk.find_actor(t.owner_actor) is .Some(ai) {
+        } else if a.actor_index(t.owner_actor) is .Some(ai) {
             if a.sdk.actors[ai].active {
                 let nb = a.sdk.actors[ai].bindings.len()
                 for bi in 0u64..nb {
@@ -774,7 +781,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         let sides_self: [str; 2] = [ce.a.clone(), ce.b.clone()]
         let sides_other: [str; 2] = [ce.b.clone(), ce.a.clone()]
         for si in 0u64..2u64 {
-            if a.sdk.find_actor(sides_self[si]) is .Some(ai) {
+            if a.actor_index(sides_self[si]) is .Some(ai) {
                 if !a.sdk.actors[ai].active { continue }
                 let nb = a.sdk.actors[ai].bindings.len()
                 for bi in 0u64..nb {
@@ -853,15 +860,16 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         if !(pe.body.kind is .Static) && physics_at_edge(pe.pose.translation) {
             a.telemetry.bodies_at_edge.push(pe.id.clone())
         }
-        if !(pe.body.kind is .Static) && pe.pose.enabled {
-            if a.sdk.find_actor(pe.id) is .Some(ai) {
-                a.sdk.actors[ai].translation = pe.pose.translation
-                a.sdk.actors[ai].rotation = pe.pose.rotation
-            }
-        }
     }
 
     a.poses.follow(a.physics)
+    for i in 0u64..a.physics.entries.len() {
+        let body = a.physics.entries[i]
+        if body.body.kind is .Static || !body.pose.enabled { continue }
+        let .Some(ai) = a.poses.actor_of_body(i) else { continue }
+        a.sdk.actors[ai].translation = body.pose.translation
+        a.sdk.actors[ai].rotation = body.pose.rotation
+    }
     arcade_tell_contacts(a, tick, mut events)
 
     PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
