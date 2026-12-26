@@ -1,0 +1,76 @@
+/// Jobs of the service over a restart: asked for as a client does, saved and read as the service does.
+namespace pe
+
+const SERVICE_JOBS_DIR: str = "/tmp/pe-test-service-jobs"
+
+/// Sends commands one after another to a service that has just started on `root`, and ends it. In an
+/// argument, `@s` stands for the session that the first command opened. Returns the answers.
+priv fn one_service(root: str, seed: str, commands: [(str, str)]) -> Vec<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+    let told = Vec.new<str>()
+    let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
+    svc.jobs.seed = seed.clone()
+    svc.jobs.has_worker = true
+    let filter = PluginFilter.all_compiled()
+    let reg = match register_stock_plugins(mut svc.plugins, filter) { .Ok(r) => move r, .Err(_) => return move told }
+    let bundle = StockPluginBundle.new(filter)
+    let mcp = engine.McpServer.new([], .None)
+    let opts = DaemonOptions {
+        socket_path: .None
+        http_port: .Some(0u16)
+        serve_dir: "no-such-folder"
+        repo_root: "no-such-folder"
+        project_dir: .Some(root.clone())
+        once: false
+        self_test: false
+        quiet: true
+    }
+    let db: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc) {
+        .Ok(d) => .Some(move d)
+        .Err(f) => { told.push(f.message.clone()); return move told }
+    }
+    let session = ""
+    for i in 0u64..commands.len() {
+        let (op, args) = commands[i]
+        let line = engine.encode_daemon_request_envelope("${i}", svc.actor, op, args.replace("@s", session))
+        let (reply, _) = dispatch_daemon_message(line, opts, .None, mut svc, mut mcp, bundle, reg, db, 1u64, 1u64)
+        let answer = match reply { .Some(r) => r, .None => "nothing" }
+        if op == "session.open" { session = told_text(answer, "session") }
+        told.push(answer)
+    }
+    if db is .Some(d) { d.close() }
+    told
+}
+
+/// A text from the `result` of an answer.
+priv fn told_text(answer: str, key: str) -> str {
+    let .Ok(all) = engine.parse_json_obj(answer) else { return "" }
+    let .Some(result) = all.get_view("result") else { return "" }
+    match engine.j_opt_str(result, key) { .Some(t) => t, .None => "" }
+}
+
+test "a queued build outlives the service that took it" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${SERVICE_JOBS_DIR}/queued"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
+
+        let build = "{\"session\":\"@s\",\"requestKey\":\"one\"}"
+        let first = one_service(root, "a", [("session.open", "{}"), ("build.create", build)])
+        assert first.len() == 2u64
+        let session = told_text(first[0u64], "session")
+        let id = told_text(first[1u64], "id")
+        assert id.starts_with("job_") && told_text(first[1u64], "state") == "queued"
+
+        let same = "{\"session\":\"${session}\",\"requestKey\":\"one\"}"
+        let ask = "{\"session\":\"${session}\",\"job\":\"${id}\"}"
+        let next = one_service(root, "b", [("job.status", ask), ("build.create", same), ("job.list", "{\"session\":\"${session}\"}")])
+        assert next.len() == 3u64
+        assert told_text(next[0u64], "id") == id && told_text(next[0u64], "state") == "queued"
+        // The same request again is the same job, not a second one.
+        assert told_text(next[1u64], "id") == id
+        assert next[2u64].split("\"operation\":\"build.create\"").len() == 2u64
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
