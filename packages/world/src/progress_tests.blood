@@ -1,0 +1,50 @@
+/// Which progress a run takes and which one a game may return, with the sentences of `main`.
+namespace world
+
+fn purse(change: str) -> str { "{\"format\":1,\"serial\":4,\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":30}}}${change}}" }
+
+fn progress_refusal(text: str) -> str { match check_progress(text) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+fn why_not_returned(text: str, most: u64) -> str { match returned_progress(text, most) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+test "a document of progress comes back as it was" {
+    let first = check_progress(purse(""))
+    assert first is .Ok(d) && d.serial == 4u64 && !d.resumed && d.sections.len() == 1u64 && d.sections[0u64].data == "{\"coins\":30}"
+    assert first is .Ok(same) && same.text() == purse("")
+    let later = check_progress(purse(",\"resumed\":true"))
+    assert later is .Ok(d) && d.resumed && d.text() == purse(",\"resumed\":true")
+    // No section at all is a document too.
+    assert check_progress("{\"format\":1,\"serial\":0,\"sections\":{}}") is .Ok(none) && none.sections.is_empty()
+}
+
+test "a document that does not fit is named" {
+    std.test.assert_eq("format", progress_refusal("{\"format\":2,\"at\":\"elsewhere\"}"), "progress format 2 needs a newer version of the engine")
+    std.test.assert_eq("no format", progress_refusal("{\"format\":null,\"serial\":1,\"sections\":{}}"), "progress needs format 1")
+    std.test.assert_eq("serial", progress_refusal("{\"format\":1,\"serial\":-1,\"sections\":{}}"), "progress needs a serial")
+    std.test.assert_eq("field", progress_refusal(purse(",\"seat\":1")), "unknown progress field \"seat\"")
+    std.test.assert_eq("resumed", progress_refusal(purse(",\"resumed\":1")), "progress.resumed must be true or false")
+    std.test.assert_eq("list", progress_refusal("{\"format\":1,\"serial\":1,\"sections\":[]}"), "progress needs sections as an object")
+    std.test.assert_eq("nothing", progress_refusal("7"), "progress must be an object")
+    let part = |inner: str| -> str { progress_refusal("{\"format\":1,\"serial\":1,\"sections\":{${inner}}}") }
+    std.test.assert_eq("name", part("\"../x\":{\"version\":1,\"data\":{}}"), "progress section \"../x\" needs a name of up to 64 letters, digits, '.', '_' or '-'")
+    let shape = "progress section \"a\" must be {version, data} with a whole version from 1 and an object as data"
+    std.test.assert_eq("version", part("\"a\":{\"version\":0,\"data\":{}}"), shape)
+    std.test.assert_eq("text", part("\"a\":{\"version\":\"1\",\"data\":{}}"), shape)
+    std.test.assert_eq("data", part("\"a\":{\"version\":1,\"data\":[]}"), shape)
+    std.test.assert_eq("more", part("\"a\":{\"version\":1,\"data\":{},\"by\":2}"), shape)
+    std.test.assert_eq("size", part("\"a\":{\"version\":1,\"data\":{\"x\":\"${std.text.repeat("y", 1_048_576u64)}\"}}"), "progress is larger than 1 MiB")
+}
+
+test "a game returns its sections and nothing else" {
+    let given = returned_progress("{\"sections\":{\"purse\":{\"version\":2,\"data\":{\"coins\":1}},\"map\":{\"version\":1,\"data\":{}}}}", 65_536u64)
+    assert given is .Ok(s) && s.len() == 2u64 && s[0u64].name == "purse" && s[0u64].version == 2u64 && s[1u64].name == "map"
+    std.test.assert_eq("bare", why_not_returned("{\"purse\":{}}", 65_536u64), "progress must be {sections}")
+    std.test.assert_eq("two", why_not_returned("{\"sections\":{},\"serial\":1}", 65_536u64), "progress must be {sections}")
+    std.test.assert_eq("none", why_not_returned("{}", 65_536u64), "progress must be {sections}")
+    let large = "{\"sections\":{\"a\":{\"version\":1,\"data\":{\"x\":\"${std.text.repeat("y", 65_536u64)}\"}}}}"
+    std.test.assert_eq("large", why_not_returned(large, 65_536u64), "progress may take 64 KiB and is 65 KiB")
+    assert returned_progress(large, 131_072u64) is .Ok(_)
+    let rows = Vec.new<str>()
+    for i in 0u64..257u64 { rows.push("\"s${i}\":{\"version\":1,\"data\":{}}") }
+    std.test.assert_eq("many", why_not_returned("{\"sections\":{${std.text.join(rows, ",")}}}", 65_536u64), "progress has 257 sections, at most 256 are kept")
+}
