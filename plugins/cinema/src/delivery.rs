@@ -4,14 +4,16 @@ use super::*;
 use engine::clip::{ClipSpec, encode_clip};
 
 pub(super) fn encode(db: &Db, id: &str, plan: &Plan, a: &Value) -> Result<Value> {
-    encode_checked(db, id, plan, a, || Ok(()))
+    encode_checked(db, id, plan, a, &mut || Ok(()), || Ok(()))
 }
 
+/// `watch` hears twice a second that the encoder still works. An error from it stops it.
 pub(super) fn encode_checked(
     db: &Db,
     id: &str,
     plan: &Plan,
     a: &Value,
+    watch: &mut dyn FnMut() -> Result<()>,
     active: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let s = &plan.settings;
@@ -60,7 +62,7 @@ pub(super) fn encode_checked(
         fps: plan.sequence.fps,
         audio_samples: s.has("wav").then_some(samples),
     };
-    let mut report = encode_clip(db, &spec, &dest, &mut |_| Ok(()), active)?;
+    let mut report = encode_clip(db, &spec, &dest, &mut |_| watch(), active)?;
     report["sourceSize"] = json!([s.width, s.height]);
     report["downsampled"] = json!(reduced);
     report["plan"] = json!(id);

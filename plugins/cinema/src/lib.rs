@@ -127,12 +127,14 @@ pub fn run_detailed(
     let p = plan::read(db, id)?;
     let mut out = render::execute_detailed(db, id, &p, &mut progress)?;
     if delivery.is_object() {
-        progress(&json!({"phase":"deliver","plan":id,"completed":p.settings.frames.len(),"total":p.settings.frames.len()}))?;
+        let frames = p.settings.frames.len();
+        let progress = std::cell::RefCell::new(progress);
+        let tell = |phase: &str| (progress.borrow_mut())(&json!({"phase":phase,"plan":id,"completed":frames,"total":frames}));
+        tell("deliver")?;
         direct::attach(db, id, &p, &mut out)?;
         if delivery["format"] != "png" {
-            let movie = delivery::encode_checked(db, id, &p, delivery, || {
-                progress(&json!({"phase":"publish","plan":id,"completed":p.settings.frames.len(),"total":p.settings.frames.len()}))
-            })?;
+            // A cancelled job stops its encoder.
+            let movie = delivery::encode_checked(db, id, &p, delivery, &mut || tell("deliver"), || tell("publish"))?;
             out["videoPath"] = json!(project::local(&db.root, movie.text("path")?)?);
             if p.settings.has("wav") {
                 out["audioPath"] = json!(project::local(&db.root, &format!("{}/mix.wav", plan::root(id)))?);
