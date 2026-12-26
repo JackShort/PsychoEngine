@@ -1,0 +1,33 @@
+/// The memory of pictures on a real card. Without one there is nothing to test.
+namespace pe_player_desktop
+
+test "the memory of a picture is free when the card has finished it" {
+    provide { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        if !b.has_wgpu_native { return }
+        let ctx = b.wgpu_ctx
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 20u64)
+        let from = k.buffer(.Rest, "from", 4096u64, gpu.BUF_COPY_SRC)?
+        // More pictures than a device follows at once, each with a buffer of its own
+        for _ in 0u64..200u64 {
+            let own = k.buffer(.Geometry, "of this picture", 4096u64, gpu.BUF_STORAGE)?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.copy_buffer_to_buffer(from, 0u32, own, 0u32, 4096u32)
+            k.release_buffer(.Geometry, own)
+            let _ = k.submit(e)?
+            let (status, report) = send_stream(ctx, mut k)
+            assert status == 0i32 && report.validation_errors == 0u32
+            // Far ahead of the card a player waits for it.
+            if k.in_flight() > 32u64 {
+                assert pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32) == 0i32
+                hear_from_card(ctx, mut k)
+                std.test.assert_eq("after the wait", k.in_flight(), 0u64)
+            }
+        }
+        assert pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32) == 0i32
+        hear_from_card(ctx, mut k)
+        std.test.assert_eq("only the first is left", k.on_card(), 4096u64)
+        std.test.assert_eq("nothing waits", k.dev.leases.retired_count(), 0u64)
+    }
+}
