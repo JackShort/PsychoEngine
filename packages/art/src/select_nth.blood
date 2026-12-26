@@ -1,0 +1,212 @@
+/// Puts the item of one place where a full sort would put it, with those before it to the left.
+///
+/// The order of the rest is part of the result: trees of boxes are cut by it, and another order
+/// is another tree. So this takes every step that `select_nth_unstable_by` of Rust 1.99 takes
+/// for items of at most 96 bytes.
+namespace art
+
+/// Fewer items than this are sorted by insertion.
+priv const SELECT_SMALL: u64 = 16u64
+/// From here on a pivot is the middle of middles.
+priv const SELECT_MANY: u64 = 64u64
+
+/// `less` has to be a strict weak order.
+pub fn select_nth<T: Copy>(mut v: [T], index: u64, less: |T, T| -> bool) requires index < v.len() {
+    let n = v.len()
+    if index == n - 1u64 {
+        v.swap(last_most<T>(v, less), index)
+    } else if index == 0u64 {
+        v.swap(first_least<T>(v, less), index)
+    } else {
+        select_within<T>(mut v, index, less)
+    }
+}
+
+@overflow(wrap)
+priv fn select_within<T: Copy>(mut v: [T], index: u64, less: |T, T| -> bool) {
+    let lo = 0u64
+    let hi = v.len()
+    // The pivot to the left of the window, which nothing in it is less than.
+    let before: Option<u64> = .None
+    let turns = 16u32
+    while true {
+        if hi - lo <= SELECT_SMALL {
+            insertion_sort<T>(mut v[lo..hi], less)
+            return
+        }
+        if turns == 0u32 {
+            select_by_ninthers<T>(mut v[lo..hi], index - lo, less)
+            return
+        }
+        turns -= 1u32
+        let at = lo + choose_pivot<T>(v[lo..hi], less)
+        if before is .Some(p) {
+            if !less(v[p], v[at]) {
+                // The pivot is among the least here. Those that equal it go to the left.
+                let mid = lo + partition_at<T>(mut v[lo..hi], at - lo, |a: T, b: T| -> bool { !less(b, a) }) + 1u64
+                if mid > index { return }
+                lo = mid
+                before = .None
+                continue
+            }
+        }
+        let mid = lo + partition_at<T>(mut v[lo..hi], at - lo, less)
+        if mid < index {
+            lo = mid + 1u64
+            before = .Some(mid)
+        } else if mid > index {
+            hi = mid
+        } else {
+            return
+        }
+    }
+}
+
+/// The first of the least items.
+priv fn first_least<T: Copy>(v: [T], less: |T, T| -> bool) -> u64 {
+    let at = 0u64
+    for i in 1u64..v.len() { if less(v[i], v[at]) { at = i } }
+    at
+}
+
+/// The first of the greatest items.
+priv fn last_most<T: Copy>(v: [T], less: |T, T| -> bool) -> u64 {
+    let at = 0u64
+    for i in 1u64..v.len() { if less(v[at], v[i]) { at = i } }
+    at
+}
+
+@overflow(wrap)
+priv fn insertion_sort<T: Copy>(mut v: [T], less: |T, T| -> bool) {
+    for i in 1u64..v.len() {
+        if !less(v[i], v[i - 1u64]) { continue }
+        let item: T = v[i]
+        let to = i
+        while true {
+            v[to] = v[to - 1u64]
+            to -= 1u64
+            if to == 0u64 || !less(item, v[to - 1u64]) { break }
+        }
+        v[to] = item
+    }
+}
+
+@overflow(wrap)
+priv fn choose_pivot<T: Copy>(v: [T], less: |T, T| -> bool) -> u64 {
+    let part = v.len() / 8u64
+    if v.len() < SELECT_MANY {
+        middle_of<T>(v, 0u64, part * 4u64, part * 7u64, less)
+    } else {
+        middle_of_parts<T>(v, 0u64, part * 4u64, part * 7u64, part, less)
+    }
+}
+
+@overflow(wrap)
+priv fn middle_of_parts<T: Copy>(v: [T], a: u64, b: u64, c: u64, n: u64, less: |T, T| -> bool) -> u64 {
+    if n * 8u64 < SELECT_MANY { return middle_of<T>(v, a, b, c, less) }
+    let part = n / 8u64
+    let x = middle_of_parts<T>(v, a, a + part * 4u64, a + part * 7u64, part, less)
+    let y = middle_of_parts<T>(v, b, b + part * 4u64, b + part * 7u64, part, less)
+    let z = middle_of_parts<T>(v, c, c + part * 4u64, c + part * 7u64, part, less)
+    middle_of<T>(v, x, y, z, less)
+}
+
+priv fn middle_of<T: Copy>(v: [T], a: u64, b: u64, c: u64, less: |T, T| -> bool) -> u64 {
+    let x = less(v[a], v[b])
+    let y = less(v[a], v[c])
+    if x != y { return a }
+    if less(v[b], v[c]) != x { c } else { b }
+}
+
+/// Moves the items that are less than that at `pivot` in front of it, and answers with its place.
+@overflow(wrap)
+priv fn partition_at<T: Copy>(mut v: [T], pivot: u64, less: |T, T| -> bool) -> u64 {
+    v.swap(0u64, pivot)
+    let n = v.len()
+    if n < 2u64 { return 0u64 }
+    let key: T = v[0u64]
+    // One item is held outside, so that every step moves two and none waits for the comparison.
+    let held: T = v[1u64]
+    let gap = 1u64
+    let left = 1u64
+    for right in 2u64..n {
+        let item: T = v[right]
+        v[gap] = v[left]
+        v[left] = item
+        gap = right
+        if less(item, key) { left += 1u64 }
+    }
+    v[gap] = v[left]
+    v[left] = held
+    if less(held, key) { left += 1u64 }
+    v.swap(0u64, left - 1u64)
+    left - 1u64
+}
+
+/// The way that never takes long, for an order that keeps giving bad pivots.
+@overflow(wrap)
+priv fn select_by_ninthers<T: Copy>(mut v: [T], index: u64, less: |T, T| -> bool) {
+    let lo = 0u64
+    let hi = v.len()
+    while true {
+        if hi - lo <= SELECT_SMALL {
+            insertion_sort<T>(mut v[lo..hi], less)
+            return
+        }
+        if index == hi - 1u64 {
+            v.swap(lo + last_most<T>(v[lo..hi], less), index)
+            return
+        }
+        if index == lo {
+            v.swap(lo + first_least<T>(v[lo..hi], less), index)
+            return
+        }
+        let at = lo + partition_by_ninthers<T>(mut v[lo..hi], less)
+        if at == index { return }
+        if at > index { hi = at } else { lo = at + 1u64 }
+    }
+}
+
+@overflow(wrap)
+priv fn partition_by_ninthers<T: Copy>(mut v: [T], less: |T, T| -> bool) -> u64 {
+    let n = v.len()
+    let part = if n <= 1024u64 { n / 12u64 } else if n <= 131_072u64 { n / 64u64 } else { n / 1024u64 }
+    let pivot = part / 2u64
+    let lo = n / 2u64 - pivot
+    let hi = part + lo
+    let gap = (n - 9u64 * part) / 4u64
+    let a = lo - 4u64 * part - gap
+    let b = hi + gap
+    for i in lo..hi {
+        ninther<T>(mut v, [a, i - part, b, a + 1u64, i, b + 1u64, a + 2u64, i + part, b + 2u64], less)
+        a += 3u64
+        b += 3u64
+    }
+    select_by_ninthers<T>(mut v[lo..lo + part], pivot, less)
+    partition_at<T>(mut v, lo + pivot, less)
+}
+
+/// Swaps two of the items at these nine places so that the fifth has their middle.
+priv fn ninther<T: Copy>(mut v: [T], at: [u64; 9], less: |T, T| -> bool) {
+    let b = middle_place<T>(v, at[0], at[1], at[2], less)
+    let h = middle_place<T>(v, at[6], at[7], at[8], less)
+    let (d, e, f) = (at[3], at[4], at[5])
+    if less(v[h], v[b]) { std.mem.swap(mut b, mut h) }
+    if less(v[f], v[d]) { std.mem.swap(mut d, mut f) }
+    if less(v[e], v[d]) {
+    } else if less(v[f], v[e]) {
+        d = f
+    } else {
+        if less(v[e], v[b]) { v.swap(e, b) } else if less(v[h], v[e]) { v.swap(e, h) }
+        return
+    }
+    if less(v[d], v[b]) { d = b } else if less(v[h], v[d]) { d = h }
+    v.swap(d, e)
+}
+
+priv fn middle_place<T: Copy>(v: [T], a: u64, b: u64, c: u64, less: |T, T| -> bool) -> u64 {
+    let (x, z) = if less(v[c], v[a]) { (c, a) } else { (a, c) }
+    if less(v[z], v[b]) { return z }
+    if less(v[b], v[x]) { return x }
+    b
+}
