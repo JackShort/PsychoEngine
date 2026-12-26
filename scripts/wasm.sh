@@ -79,7 +79,7 @@ Workspace {
 }
 EOF
 cp -R "$ROOT/pkg" "$STAGE/pkg"
-for p in pe-math pe-codec pe-gpu-abi pe-plugin test-plugin unwrap art world interface render; do
+for p in pe-math pe-codec pe-gpu-abi pe-plugin pe-walk test-plugin unwrap art world interface render; do
   cp -R "$ROOT/packages/$p" "$STAGE/packages/$p"
 done
 for pl in ocean atmosphere vfx cloth fluids vegetation audio character-animation vehicles destruction crowds navigation npc ui network; do

@@ -52,6 +52,7 @@ SOURCES = (
     "packages/pe-gpu-abi",
     "packages/pe-math",
     "packages/pe-plugin",
+    "packages/pe-walk",
     "packages/render",
     "packages/test-plugin",
     "packages/world",
