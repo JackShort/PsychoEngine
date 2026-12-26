@@ -15,6 +15,15 @@ pub enum JobState {
     Cancelled
 }
 
+/// The state with this name.
+pub fn JobState.of_name(name: str) -> Option<JobState> {
+    let all: [JobState; 5] = [.Queued, .Running, .Succeeded, .Failed, .Cancelled]
+    for i in 0u64..5u64 {
+        if all[i].as_str() == name { return .Some(all[i]) }
+    }
+    .None
+}
+
 pub fn JobState.as_str(s: JobState) -> str {
     match s {
         .Queued => "queued"
@@ -170,6 +179,9 @@ pub struct JobQueue {
     pub now: u64
     /// Counts sealed builds, so that the newest one is known.
     pub clock: u64
+    /// Jobs whose state, and builds that, the project's database does not have yet. Each once.
+    pub unsaved_jobs: Vec<str>
+    pub unsaved_builds: Vec<str>
 }
 
 /// A service passes a random `seed`, a test a fixed one.
@@ -184,6 +196,8 @@ pub fn JobQueue.new(seed: str) -> JobQueue {
         has_worker: false
         now: 0u64
         clock: 1u64
+        unsaved_jobs: Vec.new<str>()
+        unsaved_builds: Vec.new<str>()
     }
 }
 
@@ -237,8 +251,35 @@ pub fn JobQueue.enqueue(
         error_json: .None
     }
     let _ = q.jobs.insert(jid.clone(), rec.clone_job())
+    note_once(mut q.unsaved_jobs, jid)
     q.order.push(jid)
     .Ok(move rec)
+}
+
+priv fn note_once(mut list: Vec<str>, id: str) {
+    for i in 0u64..list.len() {
+        if list[i] == id { return }
+    }
+    list.push(id.clone())
+}
+
+/// Takes back a job that the database had when the service started, with nothing done about it if it
+/// is known already. One that was running lost its process together with the service before: it
+/// waits for its next attempt, at its old place, or has failed if that was the last.
+///
+/// The jobs of a queue come back in the order in which they were created.
+pub fn JobQueue.restore_job(mut q: JobQueue, j: JobRecord) -> Result<(), EngineFault> {
+    if q.jobs.contains(j.id) { return .Ok(()) }
+    let _ = q.jobs.insert(j.id.clone(), j.clone_job())
+    q.order.push(j.id.clone())
+    if !(j.state is .Running) { return .Ok(()) }
+    if j.attempts < MAX_JOB_ATTEMPTS {
+        let _ = q.requeue_job(j.id, true)?
+        return .Ok(())
+    }
+    let fault = EngineFault.new("worker_crashed", "The service ended ${j.attempts} times while it worked on this job, so the job may be the reason.")
+    let _ = q.fail_job(j.id, fault, "Look at how the service ended, for example whether the memory was full. Then start the job again")?
+    .Ok(())
 }
 
 /// The job `job_id` if it is in the state `wanted`.
@@ -255,6 +296,7 @@ priv fn JobQueue.job_in(q: JobQueue, job_id: str, wanted: JobState) -> Result<Jo
 priv fn JobQueue.store_job(mut q: JobQueue, move j: JobRecord) -> JobRecord {
     let changed = move j
     changed.updated = q.now
+    note_once(mut q.unsaved_jobs, changed.id)
     let _ = q.jobs.insert(changed.id.clone(), changed.clone_job())
     changed
 }
@@ -281,7 +323,9 @@ pub fn JobQueue.begin_job(mut q: JobQueue, job_id: str) -> Result<JobRecord, Eng
 pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, progress_json: str) -> Result<(), EngineFault> {
     let j = q.job_in(job_id, .Running)?
     j.progress_json = .Some(progress_json.clone())
-    let _ = q.store_job(move j)
+    j.updated = q.now
+    // Not saved by itself. After a restart the work begins anew, so nobody would read it.
+    let _ = q.jobs.insert(j.id.clone(), j.clone_job())
     .Ok(())
 }
 
@@ -359,6 +403,7 @@ pub fn JobQueue.pin_build_seal(mut q: JobQueue, build_id: str, revision: str, ma
         manifest_sha256: manifest_sha256.clone()
         result_json: result_json.clone()
     })
+    note_once(mut q.unsaved_builds, build_id)
     .Ok(())
 }
 

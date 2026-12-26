@@ -1,0 +1,107 @@
+/// Background jobs and sealed builds in the database of the project, in the tables `jobs`, `builds`
+/// and `build_seals`. So a service that is started again goes on with what the one before had taken.
+///
+/// They are written directly and not with the changes of the `ProjectStore`, which does not know
+/// them. The count of saves stays: two programs that each write jobs of their own overwrite nothing.
+///
+/// The table has no column for how often a job was begun. Its `args` hold that beside the request:
+/// `{"attempts":1,"progress":{...},"request":{...}}`. `progress` is there only for a job that failed or was
+/// cancelled, and says how far it had come. `result` is the result or, of a failed job, the error.
+namespace engine
+
+/// Saves all jobs and builds that have changed since the last call, in one transaction. After an
+/// error none of them is saved, and the next call tries them all again.
+///
+/// The sessions and revisions of the jobs must be saved before, as the tables refer to them.
+pub fn SqliteProjectStore.save_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    if q.unsaved_jobs.is_empty() && q.unsaved_builds.is_empty() { return .Ok(()) }
+    let sql = std.bytes.Bytes.with_capacity(1024u64)
+    sql.push_str("BEGIN IMMEDIATE;\n")
+    for i in 0u64..q.unsaved_jobs.len() {
+        if q.jobs.get_view(q.unsaved_jobs[i]) is .Some(j) { sql.push_str(job_row_sql(j)?) }
+    }
+    for i in 0u64..q.unsaved_builds.len() {
+        if q.seals.get_view(q.unsaved_builds[i]) is .Some(b) {
+            sql.push_str("INSERT OR IGNORE INTO build_seals(id,manifest_sha256,inputs,result) VALUES(${sql_text(b.build_id)},${sql_text(b.manifest_sha256)},'{}',${sql_text(b.result_json)});\n")
+            sql.push_str("INSERT OR IGNORE INTO builds(id,revision,path,created) VALUES(${sql_text(b.build_id)},${sql_text(b.revision)},${sql_text(".engine/builds/${b.build_id}")},${q.now});\n")
+        }
+    }
+    sql.push_str("COMMIT;\n")
+    match pe.ffi.sqlite.run(db.handle, sql.into_str_lossy()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(EngineFault.new("not_saved", "The jobs are not saved: ${e.message}. They are still in memory, and the next request tries again."))
+    }
+    q.unsaved_jobs = Vec.new<str>()
+    q.unsaved_builds = Vec.new<str>()
+    .Ok(())
+}
+
+/// A row keeps its place when it changes, so the order of the rows is that of the queue.
+priv fn job_row_sql(j: JobRecord) -> Result<str, EngineFault> {
+    let request = parse_json_obj(j.args_json)?
+    let args = JsonOut.with_capacity(256u64)
+    args.push_raw("{\"attempts\":")
+    args.push_u64(j.attempts.to_u64())
+    if j.has_ended() && j.progress_json is .Some(p) {
+        args.push_raw(",\"progress\":")
+        args.push_raw(p)
+    }
+    args.push_raw(",\"request\":")
+    args.push_raw(std.json.encode<std.json.Value>(request))
+    args.push_byte(125u8)
+    let outcome = if j.state is .Failed { clone_text(j.error_json) } else { clone_text(j.result_json) }
+    .Ok("INSERT INTO jobs(id,session,revision,operation,args,state,created,updated,result) VALUES(${sql_text(j.id)},${sql_text(j.session_id)},${sql_text(j.revision)},${sql_text(j.operation)},${sql_text(args.into_str())},${sql_text(j.state.as_str())},${j.created},${j.updated},${sql_opt_text(outcome)}) ON CONFLICT(id) DO UPDATE SET args=excluded.args, state=excluded.state, updated=excluded.updated, result=excluded.result;\n")
+}
+
+/// Reads all jobs and builds into the queue of a service that starts. `q.now` must be set. What
+/// `JobQueue.restore_job` changes about a job is saved with the next `save_jobs`.
+pub fn SqliteProjectStore.load_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let query = "BEGIN;\nSELECT 'J', hex(j.id), hex(s.actor), hex(j.session), hex(j.revision), hex(j.operation), hex(j.args), hex(j.state), j.created, j.updated, CASE WHEN j.result IS NULL THEN '-' ELSE hex(j.result) END FROM jobs j JOIN sessions s ON s.id=j.session ORDER BY j.rowid;\nSELECT 'S', hex(b.id), hex(b.revision), hex(x.manifest_sha256), hex(x.result) FROM builds b JOIN build_seals x ON x.id=b.id ORDER BY b.rowid;\nCOMMIT;\n"
+    let lines = parse_nonempty_lines(run_sql(db.handle, query)?)
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols[0u64] == "J" && cols.len() == 11u64 {
+            q.restore_job(job_of_row(cols)?)?
+        } else if cols[0u64] == "S" && cols.len() == 5u64 {
+            let id = hex_decode_str(cols[1u64])?
+            // The same build may belong to several revisions. The first one names it.
+            if q.seals.contains(id) { continue }
+            let _ = q.seals.insert(id.clone(), BuildSeal {
+                build_id: id
+                revision: hex_decode_str(cols[2u64])?
+                manifest_sha256: hex_decode_str(cols[3u64])?
+                result_json: hex_decode_str(cols[4u64])?
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn job_of_row(cols: Vec<str>) -> Result<JobRecord, EngineFault> {
+    let id = hex_decode_str(cols[1u64])?
+    let state_name = hex_decode_str(cols[7u64])?
+    let .Some(state) = JobState.of_name(state_name) else {
+        return .Err(EngineFault.new("store_corrupt", "Job '${id}' in .engine/venom.sqlite has the unknown state '${state_name}'"))
+    }
+    let damaged = EngineFault.new("store_corrupt", "The arguments of job '${id}' in .engine/venom.sqlite cannot be read")
+    let args = match parse_json_obj(hex_decode_str(cols[6u64])?) { .Ok(v) => move v, .Err(_) => return .Err(damaged) }
+    let .Some(request) = j_field_json(args, "request") else { return .Err(damaged) }
+    let .Ok(attempts) = j_opt_u64(args, "attempts", 0u64) else { return .Err(damaged) }
+    if attempts > 1000u64 { return .Err(damaged) }
+    let outcome = decode_opt_hex_str(cols[10u64])?
+    .Ok(JobRecord {
+        id
+        actor: hex_decode_str(cols[2u64])?
+        session_id: hex_decode_str(cols[3u64])?
+        revision: hex_decode_str(cols[4u64])?
+        operation: hex_decode_str(cols[5u64])?
+        args_json: request
+        state
+        created: parse_u64_or(cols[8u64], 0u64)
+        updated: parse_u64_or(cols[9u64], 0u64)
+        attempts: attempts.to_u32()
+        progress_json: j_field_json(args, "progress")
+        result_json: if state is .Failed { .None } else { clone_text(outcome) }
+        error_json: if state is .Failed { clone_text(outcome) } else { .None }
+    })
+}
