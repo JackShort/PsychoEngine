@@ -1,0 +1,63 @@
+/// `run.reload` and `run.intervene`, asked as a client asks them. The game is the first one: a box
+/// falls onto a floor. The runs themselves are tested in `packages/world/src/run_turns_tests.blood`.
+namespace engine
+
+test "a run goes on in another revision and names the one of its tick" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let first = part_of(ask_run(mut svc, "run.inspect", sid, id, "", ""), "revision")
+        let second = moved_crate(mut svc, sid, first, "9")
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":30")
+        let told = ask_run(mut svc, "run.reload", sid, id, "b", ",\"expectedTick\":30,\"revision\":\"${second}\"")
+        assert part_of(told, "revision") == second && told_at(told, "/tick") == "30"
+        assert told_at(told, "/patches/0/from") == "\"${first}\"" && told_at(told, "/patches/0/to") == "\"${second}\""
+        assert told_at(told, "/patches/0/after") == told_at(told, "/digest")
+        assert ask_run(mut svc, "run.events", sid, id, "", ",\"kind\":\"scene.swapped\"").contains("\"total\":1")
+        let moved = ask_run(mut svc, "play.actors", sid, id, "", ",\"id\":\"crate\"")
+        assert moved.contains("\"translation\":[0,9,0]") || moved.contains("\"translation\":[0.0,9.0,0.0]")
+
+        // Before the change the run plays the first revision
+        assert part_of(ask_run(mut svc, "run.seek", sid, id, "c", ",\"tick\":29"), "revision") == first
+        assert part_of(ask_run(mut svc, "run.seek", sid, id, "d", ",\"tick\":30"), "revision") == second
+        assert part_of(ask_run(mut svc, "run.fork", sid, id, "e", ",\"tick\":10"), "revision") == first
+        assert part_of(ask_run(mut svc, "run.fork", sid, id, "f", ",\"tick\":30"), "revision") == second
+        assert told_at(ask_run(mut svc, "run.recording", sid, id, "", ""), "/patches/0/tick") == "30"
+    }
+}
+
+test "a revision that does not fit leaves the run as it was" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":60")
+        let first = part_of(ask_run(mut svc, "run.inspect", sid, id, "", ""), "revision")
+        assert ask_run(mut svc, "run.reload", sid, id, "b", ",\"revision\":\"rev_nowhere\"").contains("rev_nowhere")
+        assert ask_run(mut svc, "run.reload", sid, id, "c", "").starts_with("invalid_request")
+        assert ask_run(mut svc, "run.reload", sid, id, "d", ",\"expectedTick\":59,\"revision\":\"${first}\"").starts_with("tick_conflict")
+        assert ask_run(mut svc, "run.reload", sid, id, "e", ",\"revision\":\"${first}\",\"poseMode\":\"sideways\"").starts_with("invalid_request")
+        // The revision that it plays already is no change
+        let same = ask_run(mut svc, "run.reload", sid, id, "f", ",\"revision\":\"${first}\"")
+        assert told_at(same, "/patches") == "[]" && part_of(same, "digest") == pe_codec.digest_str(kept_state(60u32))
+    }
+}
+
+test "an experiment takes an intervention, and the run that it came from does not" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":60")
+        let up = ",\"changes\":{\"gravity\":[0,5,0]}"
+        let refused = ask_run(mut svc, "run.intervene", sid, id, "b", up)
+        assert refused.starts_with("fork_required") && refused.contains("{\"tick\":60}")
+        let trial = part_of(ask_run(mut svc, "run.fork", sid, id, "c", ",\"tick\":60,\"experiment\":true"), "run")
+        let told = ask_run(mut svc, "run.intervene", sid, trial, "d", up)
+        assert told_at(told, "/interventions") == "1" && told_at(told, "/intervention/tick") == "60"
+        assert part_of(told, "digest") != pe_codec.digest_str(kept_state(60u32))
+        assert ask_run(mut svc, "run.intervene", sid, trial, "e", ",\"changes\":{}").starts_with("sim_error")
+        assert ask_run(mut svc, "run.intervene", sid, trial, "f", "").starts_with("invalid_request")
+
+        let listed = ask_run(mut svc, "run.interventions", sid, trial, "", "")
+        assert told_at(listed, "/total") == "1" && told_at(listed, "/experiment") == "true"
+        assert told_at(listed, "/rows/0/after") == told_at(told, "/digest") && listed.contains("\"changes\":{\"gravity\":[0,5,0]}")
+        assert told_at(ask_run(mut svc, "run.interventions", sid, id, "", ""), "/total") == "0"
+        assert part_of(ask_run(mut svc, "run.inspect", sid, id, "", ""), "digest") == pe_codec.digest_str(kept_state(60u32))
+    }
+}

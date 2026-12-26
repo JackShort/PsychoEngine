@@ -1,0 +1,140 @@
+/// What somebody may change in a running game to see what comes of it (`Run.intervene`,
+/// `crates/world/src/run/experiment.rs`), read from JSON with the names of `main`.
+namespace world
+
+/// Carries out the changes. If one is wrong, `play` and `rules` are good for nothing any more.
+fn try_out<M: GameplayModule>(mut play: Arcade, mut rules: M, changes: str) -> Result<(), str> {
+    let issues = Vec.new<Issue>()
+    let gravity: Option<[f32; 3]> = .None
+    let state = ""
+    let camera = ""
+    let weather = ""
+    let actors = pe_codec.SortedMap.new<str>()
+    if Fields.of_text(changes, "changes", mut issues) is .Some(open) {
+        let f = move open
+        gravity = f.maybe_triple("gravity")
+        state = f.raw_text("state")
+        camera = f.raw_text("camera")
+        weather = f.raw_text("weather")
+        actors = f.raw_texts("actors")
+        f.end(["freeze", "components"], mut issues)
+    }
+    let wind = play.weather
+    if !weather.is_empty() { wind = weather_from(weather, wind, mut issues) }
+    let wanted = Vec.new<ActorChange>()
+    for i in 0u64..actors.len() {
+        let .Some(id) = actors.key_at(i) else { continue }
+        let .Some(text) = actors.val_at_view(i) else { continue }
+        wanted.push(actor_change_from(text, "changes.actors.${id}", mut issues))
+    }
+    if issues.len() > 0u64 { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+
+    if gravity is .Some(g) {
+        if play.physics.set_gravity(g) is .Err(why) { return .Err("changes.gravity: ${why}") }
+    }
+    if !state.is_empty() {
+        if rules.restore_state_json(state) is .Err(e) { return .Err("changes.state: ${e.message()}") }
+    }
+    if !camera.is_empty() {
+        let lens = Lens.from_json(camera)?
+        play.previous_camera = lens
+        play.camera = lens
+    }
+    play.weather = wind
+    for i in 0u64..actors.len() {
+        let .Some(id) = actors.key_at(i) else { continue }
+        let place: u64 = match play.sdk.find_actor(id) { .Some(at) => at, .None => play.sdk.actors.len() }
+        if place >= play.sdk.actors.len() || !play.sdk.actors[place].active { return .Err("changes.actors.${id}: there is no such actor in the running game") }
+        play.wish_actor(place, wanted[i].clone_change())?
+    }
+    play.carry_out_actors()
+}
+
+/// Another gravity from the next tick on. It wakes every body, since what rests now may not rest then.
+pub fn Physics.set_gravity(mut w: Physics, gravity: [f32; 3]) -> Result<(), str> {
+    let was = w.config.gravity
+    w.config.gravity = gravity
+    if w.config.check_ranges() is .Err(why) {
+        w.config.gravity = was
+        return .Err(why)
+    }
+    for i in 0u64..w.entries.len() { if w.entries[i].body.kind is .Dynamic { w.touch(i, true) } }
+    .Ok(())
+}
+
+priv fn weather_from(text: str, was: TickWeather, mut issues: Vec<Issue>) -> TickWeather {
+    let out = was
+    if Fields.of_text(text, "changes.weather", mut issues) is .Some(open) {
+        let f = move open
+        out.wind = f.within("wind", was.wind, -340.0f32, 340.0f32)
+        out.rain = f.within("rain", was.rain, 0.0f32, 1.0f32)
+        f.end([
+            "fog", "snow", "clouds", "lightning", "sun", "sunStrength", "exposure", "wetness", "snowCover", "cloudType",
+            "cloudDensity", "autoSurface",
+        ], mut issues)
+    }
+    out
+}
+
+/// A number that may be given back to the material with `null`
+priv fn given_number(mut f: Fields, name: str) -> Option<Option<f32>> {
+    if !f.has(name) { return .None }
+    .Some(f.maybe_number(name))
+}
+
+/// Three parts of light, or a colour such as `#789741`
+priv fn given_tint(mut f: Fields) -> Option<[f32; 3]> {
+    let .Some(v) = f.maybe("tint") else { return .None }
+    let out = [0.0f32; 3]
+    if fill_numbers(v, mut out) { return .Some(out) }
+    if v is .Str { value } {
+        if color_of(value) is .Some(color) {
+            for i in 0u64..3u64 {
+                let part = ((color >> (16u32 - 8u32 * i.to_u32())) & 255u32).to_f32() / 255.0f32
+                out[i] = part * part
+            }
+            return .Some(out)
+        }
+    }
+    f.issue("tint", "needs 3 numbers or a colour such as #789741")
+    .None
+}
+
+/// An actor that somebody changes is at its new place at once.
+priv fn actor_change_from(text: str, path: str, mut issues: Vec<Issue>) -> ActorChange {
+    let c = ActorChange.none()
+    c.snap = true
+    if Fields.of_text(text, path, mut issues) is .Some(open) {
+        let f = move open
+        let _ = f.maybe_flag("snap")
+        c.translation = f.maybe_triple("translation")
+        c.rotation = f.maybe_quad("rotation")
+        c.scale = f.maybe_triple("scale")
+        c.visible = f.maybe_flag("visible")
+        c.section_mask = match f.maybe_count_to("sectionMask", 4294967295u64) { .Some(n) => .Some(n.to_u32()), .None => .None }
+        c.tint = given_tint(mut f)
+        c.emission = f.maybe_number("emission")
+        c.opacity = f.maybe_number("opacity")
+        c.sort_offset = f.maybe_number("sortOffset")
+        c.roughness = given_number(mut f, "roughness")
+        c.metallic = given_number(mut f, "metallic")
+        c.wetness = given_number(mut f, "wetness")
+        if f.has("wetnessDirect") { c.wetness_direct = .Some(f.maybe_flag("wetnessDirect")) }
+        c.layer_blend = given_number(mut f, "layerBlend")
+        c.layer_blend_offset = given_number(mut f, "layerBlendOffset")
+        c.clip = f.maybe_text("clip")
+        c.seconds = f.maybe_number("seconds")
+        if f.has("frame") { c.frame = .Some(f.maybe_text("frame")) }
+        c.enabled = f.maybe_flag("enabled")
+        c.velocity = f.maybe_triple("velocity")
+        c.angular_velocity = f.maybe_triple("angularVelocity")
+        c.impulse = f.maybe_triple("impulse")
+        c.force = f.maybe_triple("force")
+        c.torque = f.maybe_triple("torque")
+        f.end([
+            "navigate", "light", "emitter", "animation", "materials", "mass", "inertia", "inertiaOrientation", "centerOfMass",
+            "massProperties", "actions",
+        ], mut issues)
+    }
+    c
+}

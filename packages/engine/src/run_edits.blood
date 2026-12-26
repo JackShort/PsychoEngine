@@ -1,0 +1,85 @@
+/// Changing the game of a run while it goes on: `run.reload` gives it another revision of the project,
+/// and `run.intervene` changes a few things for a try (`crates/engine/src/runner.rs`). The run itself
+/// remembers both (`packages/world/src/run_turns.blood`), so it can go back and forth past them.
+namespace engine
+
+/// The revision that a run plays at a tick. `known` is the one that it had when it was last asked.
+fn revision_at<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, tick: u32, known: str) -> str {
+    let last = known.clone()
+    for i in 0u64..run.turns.len() {
+        let t = run.turns[i]
+        if t.to.is_empty() { continue }
+        if t.tick > tick { return t.from.clone() }
+        last = t.to.clone()
+    }
+    last
+}
+
+/// The revisions that a run has changed to
+fn patches_json<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>) -> str {
+    let rows = Vec.new<str>()
+    for i in 0u64..run.turns.len() {
+        let t = run.turns[i]
+        if t.to.is_empty() { continue }
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"tick\":"); jb.push_u64(t.tick.to_u64())
+        jb.push_raw(",\"from\":"); jb.push_str(t.from)
+        jb.push_raw(",\"to\":"); jb.push_str(t.to)
+        jb.push_raw(",\"before\":"); jb.push_str(t.before)
+        jb.push_raw(",\"after\":"); jb.push_str(t.after)
+        jb.push_byte(125u8)
+        rows.push(jb.into_str())
+    }
+    json_rows(rows.view_of())
+}
+
+priv fn intervention_json(t: world.RunTurn<world.NoPlugins>) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"tick\":"); jb.push_u64(t.tick.to_u64())
+    jb.push_raw(",\"changes\":"); jb.push_raw(t.changes)
+    jb.push_raw(",\"before\":"); jb.push_str(t.before)
+    jb.push_raw(",\"after\":"); jb.push_str(t.after)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// `run.interventions`
+fn list_interventions<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let rows = Vec.new<str>()
+    for i in 0u64..mr.run.turns.len() { if mr.run.turns[i].to.is_empty() { rows.push(intervention_json(mr.run.turns[i])) } }
+    let page = paginate_rows(rows.view_of(), rows_of_run(mr.id, mr.version, "run.interventions", args), j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick},\"experiment\":${mr.experiment}"))
+}
+
+/// `run.reload`: the run goes on in another revision, as a running game does. Gives what there is to
+/// add to the answer.
+fn reload_run<M: world.GameplayModule>(mut mr: ManagedRun<M>, next: PlayedProject, args: std.json.Value) -> Result<str, EngineFault> {
+    let revision = j_req_str(args, "revision")?
+    let mode = pose_mode_in(args)?
+    let .Some(runs) = mr.run.template() else { return .Err(EngineFault.new("restart_required", "this run was not made from a project")) }
+    let change = pe_project.SceneChange.between(runs, next.reading, mode)
+    if !change.stops.is_empty() {
+        return .Err(EngineFault.with_detail(
+            if change.needs_restart { "restart_required" } else { "project_not_playable" },
+            with_reasons("The run cannot go on with this revision and stays as it was:", change.stops),
+            "{\"issues\":${pe_project.issues_json(change.stops)}}",
+        ))
+    }
+    if revision != mr.revision || !change.is_empty {
+        let from = mr.revision.clone()
+        if mr.run.change_project(next.reading.project, mode, from, revision) is .Err(why) {
+            return .Err(EngineFault.new("migration_rejected", "The run stays as it was: ${why}"))
+        }
+    }
+    .Ok(",\"steps\":${change.steps_json()},\"kept\":${pe_project.issues_json(change.kept)}")
+}
+
+/// `run.intervene`. Only an experiment takes it, since it is no part of how the game was played.
+fn intervene_in<M: world.GameplayModule>(mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    if !mr.experiment {
+        return .Err(EngineFault.with_detail("fork_required", "Use run.fork with experiment true. This run is unchanged", "{\"tick\":${mr.run.state.tick}}"))
+    }
+    let .Some(changes) = j_field_json(args, "changes") else { return .Err(bad_request("changes needs an object, such as {\"gravity\":[0,-1.62,0]}")) }
+    if mr.run.intervene(changes) is .Err(why) { return .Err(EngineFault.new("sim_error", why)) }
+    .Ok(",\"intervention\":${intervention_json(mr.run.turns[mr.run.turns.len() - 1u64])}")
+}

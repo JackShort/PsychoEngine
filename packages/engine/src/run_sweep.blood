@@ -14,7 +14,12 @@ priv struct Variant {
     from: u32
     keep: bool
     inputs: Vec<world.Command>
+    /// What is changed on the way: at which tick, and the changes as JSON
+    edits: Vec<(u32, str)>
 }
+
+/// So many interventions one variant can have.
+priv const MAX_VARIANT_EDITS: u64 = 64u64
 
 priv fn command_from(v: std.json.Value) -> Result<world.Command, EngineFault> {
     refuse_unknown(v, ["id", "tick", "seat", "input", "action"], "an input of a variant")?
@@ -30,9 +35,6 @@ priv fn variant_from<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.
     let given = j_opt_str(v, "name") ?? ""
     let name = if given.is_empty() { "v${place}" } else { given }
     if name.len() > 96u64 { return .Err(bad_request("the name of a variant has at most 96 bytes")) }
-    if v.get_view("interventions") is .Some(.List { items }) && items.len() > 0u64 {
-        return .Err(EngineFault.new("not_ported", "variant ${name}: this version cannot intervene in a run yet"))
-    }
     let tick = tick_of(v, "tick", tick_of(args, "tick", mr.run.state.tick)?)?
     if tick > mr.run.horizon { return .Err(bad_request("variant ${name}: tick ${tick} is past the last played tick ${mr.run.horizon}")) }
     let ticks = tick_of(v, "ticks", tick_of(args, "ticks", 0u32)?)?
@@ -47,8 +49,27 @@ priv fn variant_from<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.
         let .List { items } = list else { return .Err(bad_request("variant ${name}: inputs needs a list")) }
         for i in 0u64..items.len() { inputs.push(command_from(items[i])?) }
     }
+    let edits = Vec.new<(u32, str)>()
+    if v.get_view("interventions") is .Some(list) {
+        let .List { items } = list else { return .Err(bad_request("variant ${name}: interventions needs a list")) }
+        if items.len() > MAX_VARIANT_EDITS { return .Err(bad_request("variant ${name}: at most ${MAX_VARIANT_EDITS} interventions")) }
+        let before = tick
+        for i in 0u64..items.len() {
+            refuse_unknown(items[i], ["tick", "changes"], "an intervention of a variant")?
+            let at = tick_of(items[i], "tick", tick)?
+            if at < before || at > end { return .Err(bad_request("variant ${name}: order the interventions by their tick, from ${tick} to ${end}")) }
+            let .Some(changes) = j_field_json(items[i], "changes") else { return .Err(bad_request("variant ${name}: an intervention needs changes")) }
+            edits.push((at, changes))
+            before = at
+        }
+    }
+    if seed is .Some(_) {
+        for i in 0u64..mr.run.turns.len() {
+            if mr.run.turns[i].tick <= tick { return .Err(bad_request("variant ${name}: this run was changed at tick ${mr.run.turns[i].tick}, which another seed cannot repeat. Start a run of the revision instead")) }
+        }
+    }
     let keep = j_opt_bool(v, "keepInputs", j_opt_bool(args, "keepInputs", false))
-    .Ok(Variant { name, seed, tick, end, from, keep, inputs: move inputs })
+    .Ok(Variant { name, seed, tick, end, from, keep, inputs: move inputs, edits: move edits })
 }
 
 /// What came of a variant. The report lacks its last brace, so that the name of a kept run fits in.
@@ -61,6 +82,7 @@ priv fn play_variant<M: world.GameplayModule>(mr: ManagedRun<M>, v: Variant, pla
     let run = mr.run.at_start()?
     // From here on it is a run of its own, that nobody has played yet
     run.horizon = 0u32
+    run.forget_turns_after(v.tick)
     if v.seed is .Some(seed) {
         run.initial.seed = seed
         run.state.seed = seed
@@ -68,10 +90,17 @@ priv fn play_variant<M: world.GameplayModule>(mr: ManagedRun<M>, v: Variant, pla
     if !v.keep { run.inputs.cut(v.tick) }
     let sampler = Sampler.new(move probes, v.from, every, 0u64, 0u64)
     let status = "completed"
+    let known = run.turns.len()
+    let done = 0u64
     while true {
         let tick = run.state.tick
         if tick == v.tick {
             for i in 0u64..v.inputs.len() { let _ = run.input(v.inputs[i].clone_cmd())? }
+        }
+        while (run.state.result is .None) && done < v.edits.len() && v.edits[done].0 == tick {
+            let changes = v.edits[done].1.clone()
+            run.intervene(changes)?
+            done += 1u64
         }
         if sampler.look(run) is .Err(f) { return .Err(f.message) }
         if tick >= v.end { break }
@@ -89,6 +118,13 @@ priv fn play_variant<M: world.GameplayModule>(mr: ManagedRun<M>, v: Variant, pla
     jb.push_raw(",\"from\":${v.from},\"to\":${run.state.tick},\"every\":${every},\"samples\":${sampler.count},\"lastSample\":")
     jb.push_raw(sampler.last_tick())
     jb.push_raw(",\"summary\":"); jb.push_raw(sampler.summary())
+    let edits = Vec.new<str>()
+    for i in known..run.turns.len() {
+        let t = run.turns[i]
+        edits.push("{\"tick\":${t.tick},\"before\":\"${t.before}\",\"after\":\"${t.after}\"}")
+    }
+    jb.push_raw(",\"interventions\":"); jb.push_raw(json_rows(edits.view_of()))
+    jb.push_raw(",\"skipped\":"); jb.push_u64(v.edits.len() - done)
     jb.push_raw(",\"events\":"); jb.push_u64(run.events.len())
     .Ok(Outcome { report: jb.into_str(), run: move run })
 }
@@ -128,7 +164,7 @@ fn RunnerHost.sweep<M: world.GameplayModule>(mut host: RunnerHost<M>, mr: Manage
                 let (id, _) = host.take_in(ManagedRun {
                     id: ""
                     session_id: mr.session_id.clone()
-                    revision: mr.revision.clone()
+                    revision: revision_at(mr.run, v.tick, mr.revision)
                     origin: .Some(mr.id.clone())
                     experiment: true
                     run: move run
