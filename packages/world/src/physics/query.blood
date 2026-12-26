@@ -1,0 +1,362 @@
+/// Rays, sweeps and overlap search (`crates/world/src/physics/query.rs`, `query_index.rs` of `main`).
+/// Rules, sentences and the order of the hits are those of `main`.
+namespace world
+
+pub struct QueryFilter {
+    /// The bits of whoever asks. A body is found if its `mask` has one of them.
+    pub layer: u32
+    /// Which layers are looked for.
+    pub mask: u32
+    /// The name of one body to leave out, or `GROUND_ID`.
+    pub ignore: Option<str>
+    pub sensors: bool
+    pub terrain: bool
+    pub limit: u64
+}
+
+pub fn QueryFilter.default() -> QueryFilter {
+    QueryFilter {
+        layer: 0xffffffffu32
+        mask: 0xffffffffu32
+        ignore: .None
+        sensors: false
+        terrain: true
+        limit: 64u64
+    }
+}
+
+pub fn QueryFilter.clone_filter(f: QueryFilter) -> QueryFilter {
+    QueryFilter {
+        layer: f.layer
+        mask: f.mask
+        ignore: match f.ignore { .Some(id) => .Some(id.clone()), .None => .None }
+        sensors: f.sensors
+        terrain: f.terrain
+        limit: f.limit
+    }
+}
+
+pub fn QueryFilter.admits(f: QueryFilter, id: str, body: Body) -> bool {
+    if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
+    if body.sensor && !f.sensors { return false }
+    if f.ignore is .Some(left_out) { if left_out == id { return false } }
+    true
+}
+
+pub enum PhysicsQuery {
+    Ray { origin: [f32; 3], direction: [f32; 3], distance: f32, filter: QueryFilter }
+    /// A solid that moves on a straight way without turning.
+    Sweep { shape: Shape, translation: [f32; 3], rotation: [f32; 4], displacement: [f32; 3], filter: QueryFilter }
+    Overlap { shape: Shape, translation: [f32; 3], rotation: [f32; 4], filter: QueryFilter }
+}
+
+/// A question after its checks: which solid goes from where along which way.
+priv struct Asked {
+    shape: Shape
+    p: pe_math.DVec3
+    q: pe_math.DQuat
+    travel: pe_math.DVec3
+}
+
+priv fn ask(shape: Shape, translation: [f32; 3], rotation: [f32; 4], travel: pe_math.DVec3) -> Result<Asked, str> {
+    check_transform(translation, rotation)?
+    if shape is .Mesh { .. } {
+        return .Err("Sweep and overlap require a convex shape or a compound of convex solids, cylinders and cones")
+    }
+    .Ok(Asked { shape: shape.clone_shape(), p: vec3_d(translation), q: quat_d(rotation), travel: travel })
+}
+
+priv fn PhysicsQuery.check(x: PhysicsQuery) -> Result<Asked, str> {
+    match x {
+        .Ray { origin, direction, distance, .. } => {
+            if !bounded3(direction, MAX_POSITION) || !physics_within(distance, 0.0f32, MAX_POSITION) {
+                return .Err("Ray requires a finite direction and nonnegative distance up to 100 km")
+            }
+            let .Some(unit) = dvec3_try_normalize(vec3_d(direction)) else { return .Err("Ray direction must be nonzero") }
+            ask(.Sphere { radius: 0.0f32 }, origin, IDENTITY_QUAT, unit.scale(distance.to_f64()))
+        }
+        .Sweep { shape, translation, rotation, displacement, .. } => {
+            shape.validate()?
+            if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
+            ask(shape, translation, rotation, vec3_d(displacement))
+        }
+        .Overlap { shape, translation, rotation, .. } => {
+            shape.validate()?
+            ask(shape, translation, rotation, pe_math.DVec3.zero())
+        }
+    }
+}
+
+priv fn Physics.check_filter(w: Physics, f: QueryFilter) -> Result<(), str> {
+    let most = w.max_bodies() + 1u64
+    let fits = f.limit >= 1u64 && f.limit <= most
+    if f.ignore is .Some(id) { if id != GROUND_ID && !valid_id(id) { fits = false } }
+    if fits { return .Ok(()) }
+    .Err("Expected a valid ignore ID and hit limit 1–${most}")
+}
+
+/// `length` is that of the whole way.
+priv fn hit_from_cast(id: str, sensor: bool, surface: Option<str>, cast: CastHit, length: f64) -> Hit {
+    let feature = cast.feature
+    Hit {
+        id: id.clone()
+        sensor: sensor
+        // On what was hit. While a solid is inside, that is not where the two meet in the middle
+        point: arr_f32(cast.contact.on_b())
+        normal: arr_f32(cast.contact.n)
+        distance: zero_f32((length * cast.fraction).to_f32())
+        fraction: zero_f32(cast.fraction.to_f32())
+        penetration: cast.depth()
+        surface: match surface { .Some(s) => .Some(s.clone()), .None => .None }
+        triangle: if feature.triangle == 0xffffffffu32 { .None } else { .Some(feature.triangle) }
+        part: if feature.part == 0xffffffffu32 { .None } else { .Some(feature.part.to_u16()) }
+    }
+}
+
+fn BodyEntry.hit_of(e: BodyEntry, cast: CastHit, length: f64) -> Hit {
+    hit_from_cast(e.id, e.body.sensor, e.body.surface, cast, length)
+}
+
+fn ground_hit(surface: Option<str>, cast: CastHit, length: f64) -> Hit {
+    hit_from_cast(GROUND_ID, false, surface, cast, length)
+}
+
+/// The nearer hit comes first, then the deeper one, then the name.
+fn hit_before(a: Hit, b: Hit) -> bool {
+    if a.distance != b.distance { return a.distance < b.distance }
+    if a.penetration != b.penetration { return a.penetration > b.penetration }
+    pe_codec.cmp_str_bytes(a.id, b.id) is .Less
+}
+
+/// Which bodies are near what, for many questions between two ticks. It holds no view into the
+/// world, so it is handed the world again each time. The world must not change in between.
+pub struct QueryIndex {
+    /// Without them every body is looked at, which costs less for a single question.
+    trees: bool
+    /// Whether the world's own trees hold, which it keeps from tick to tick.
+    fixed_kept: bool
+    resting_kept: bool
+    fixed: QueryBvh
+    resting: QueryBvh
+    rest: QueryBvh
+    bodies: u64
+}
+
+priv fn QueryIndex.none(w: Physics) -> QueryIndex {
+    QueryIndex {
+        trees: false, fixed_kept: false, resting_kept: false
+        fixed: QueryBvh.empty(), resting: QueryBvh.empty(), rest: QueryBvh.empty()
+        bodies: w.entries.len()
+    }
+}
+
+pub fn Physics.query_index(w: Physics) -> QueryIndex {
+    let bodies = w.entries.view_of()
+    QueryIndex {
+        trees: true, fixed_kept: w.fixed_bvh_valid, resting_kept: w.resting_bvh_valid
+        fixed: if w.fixed_bvh_valid { QueryBvh.empty() } else { build_fixed_query_bvh(bodies) }
+        resting: if w.resting_bvh_valid { QueryBvh.empty() } else { build_resting_query_bvh(bodies) }
+        rest: build_moving_query_bvh(bodies)
+        bodies: w.entries.len()
+    }
+}
+
+/// Of the enabled bodies only those that `include` picks, for example what stands still. A filter
+/// still leaves out sensors and other layers.
+pub fn Physics.query_index_where(w: Physics, include: |BodyEntry| -> bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    x.trees = true
+    x.rest = w.tree_of(false, include)
+    x
+}
+
+/// Every fixed body, and of the others what `include` picks. The tree over the fixed ones is that
+/// of the world, so in a town this costs far less than `query_index_where`.
+pub fn Physics.query_index_with(w: Physics, include: |BodyEntry| -> bool) -> QueryIndex {
+    let x = QueryIndex.none(w)
+    x.trees = true
+    x.fixed_kept = w.fixed_bvh_valid
+    if !w.fixed_bvh_valid { x.fixed = build_fixed_query_bvh(w.entries.view_of()) }
+    x.rest = w.tree_of(true, include)
+    x
+}
+
+priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> bool) -> QueryBvh {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..w.entries.len() {
+        if !w.entries[i].pose.enabled { continue }
+        if no_static && (w.entries[i].body.kind is .Static) && (w.entries[i].target is .None) { continue }
+        if !include(w.entries[i]) { continue }
+        items.push(QueryBvhItem { bounds: w.entries[i].bounds(), entry_idx: i.to_u32() })
+    }
+    QueryBvh.build(move items)
+}
+
+priv fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
+    shape_bounds(e.body.shape, e.mesh_tree, vec3_d(e.pose.translation), quat_d(e.pose.rotation))
+}
+
+/// Notices a world in which bodies came, left or rose since. A moved body it cannot notice.
+priv fn QueryIndex.check(x: QueryIndex, w: Physics) -> Result<(), str> {
+    let same = x.bodies == w.entries.len() && (!x.fixed_kept || w.fixed_bvh_valid) && (!x.resting_kept || w.resting_bvh_valid)
+    if same { .Ok(()) } else { .Err("The world changed after its index for queries was made") }
+}
+
+/// The numbers of the bodies whose boxes may meet a region, each once.
+priv fn QueryIndex.near(x: QueryIndex, w: Physics, region: Bounds) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !x.trees {
+        for i in 0u64..w.entries.len() { out.push(i) }
+        return out
+    }
+    if x.fixed_kept { w.fixed_bvh.collect(region, mut out) } else { x.fixed.collect(region, mut out) }
+    if x.resting_kept { w.resting_bvh.collect(region, mut out) } else { x.resting.collect(region, mut out) }
+    x.rest.collect(region, mut out)
+    out
+}
+
+priv fn QueryIndex.answer(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked, filter: QueryFilter) -> Vec<Hit> {
+    let none = pe_math.DVec3.zero()
+    let length = a.travel.length()
+    let region = shape_swept_bounds(a.shape, .None, a.p, a.q, a.travel, none, none).grow(CAST_EPS)
+    let hits = Vec.new<Hit>()
+    for i in move x.near(w, region) {
+        let e = w.entries[i]
+        if !e.pose.enabled || !filter.admits(e.id, e.body) || !region.intersects(e.bounds()) { continue }
+        let found = if length == 0.0 {
+            e.overlap(a.shape, a.p, a.q, false, .Any)
+        } else {
+            e.cast(a.shape, a.p, a.q, a.travel, false, .Any, false)
+        }
+        if found is .Some(c) { hits.push(e.hit_of(c, length)) }
+    }
+    let on_ground = filter.terrain && filter.layer != 0u32 && (filter.mask & w.config.terrain_layer) != 0u32
+    if filter.ignore is .Some(id) { if id == GROUND_ID { on_ground = false } }
+    if on_ground {
+        if surface_cast_linear(a.shape, a.p, a.q, a.travel, terrain, .Any) is .Some(c) {
+            hits.push(ground_hit(w.config.terrain_surface, c, length))
+        }
+    }
+    hits.sort_by(|m: Hit, n: Hit| -> Ordering { if hit_before(m, n) { .Less } else if hit_before(n, m) { .Greater } else { .Equal } })
+    hits.truncate(filter.limit)
+    hits
+}
+
+priv fn PhysicsQuery.filter(x: PhysicsQuery) -> QueryFilter {
+    match x {
+        .Ray { filter, .. } => filter.clone_filter()
+        .Sweep { filter, .. } => filter.clone_filter()
+        .Overlap { filter, .. } => filter.clone_filter()
+    }
+}
+
+/// The nearest hit with each body and with the ground, where bodies are now.
+pub fn Physics.query(w: Physics, terrain: Terrain, query: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    QueryIndex.none(w).query(w, terrain, query)
+}
+
+/// The same answer as that of `Physics.query`.
+pub fn QueryIndex.query(x: QueryIndex, w: Physics, terrain: Terrain, query: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    x.check(w)?
+    let a = query.check()?
+    let filter = query.filter()
+    w.check_filter(filter)?
+    .Ok(x.answer(w, terrain, a, filter))
+}
+
+/// Whether an upright sphere or capsule touches any body on a straight way, or where it is if there
+/// is no way. It stops at the first one and never asks the ground.
+pub fn QueryIndex.touches(x: QueryIndex, w: Physics, shape: Shape, at: [f32; 3], displacement: [f32; 3], filter: QueryFilter) -> Result<bool, str> {
+    x.check(w)?
+    let round = match shape { .Sphere { .. } => true, .Capsule { .. } => true, _ => false }
+    if !round { return .Err("only a sphere or a capsule in a 3D world can be asked for a touch") }
+    shape.validate()?
+    check_transform(at, IDENTITY_QUAT)?
+    if !bounded3(displacement, MAX_POSITION) { return .Err("Invalid sweep displacement") }
+    let none = pe_math.DVec3.zero()
+    let p = vec3_d(at)
+    let q = pe_math.DQuat.identity()
+    let travel = vec3_d(displacement)
+    let region = shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
+    for i in move x.near(w, region) {
+        let e = w.entries[i]
+        if !e.pose.enabled || !filter.admits(e.id, e.body) || !region.intersects(e.bounds()) { continue }
+        if e.cast(shape, p, q, travel, false, .Any, true) is .Some(_) { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+/// Where the vertical line through a place meets a face of a mesh.
+@derive(Copy, Eq, Show)
+pub struct VerticalFace {
+    /// The place of the body in `Physics.entries`.
+    pub entry: u64
+    pub point: [f32; 3]
+    /// It points up, whichever way the triangle faces.
+    pub normal: [f32; 3]
+}
+
+/// Every face of a mesh above or below a place, body by body in the order of their names. A ray
+/// tells only the nearest one of each body.
+pub fn QueryIndex.vertical_faces(x: QueryIndex, w: Physics, px: f32, pz: f32, filter: QueryFilter) -> Result<Vec<VerticalFace>, str> {
+    x.check(w)?
+    let out = Vec.new<VerticalFace>()
+    let low = 1.0e308
+    let high = -1.0e308
+    let reach = |b: QueryBvh| -> (f64, f64) {
+        if b.is_empty() { (1.0e308f64, -1.0e308f64) } else { (b.nodes[0u64].bounds.min.y, b.nodes[0u64].bounds.max.y) }
+    }
+    let spans: [(f64, f64); 3] = [
+        if x.fixed_kept { reach(w.fixed_bvh) } else { reach(x.fixed) },
+        if x.resting_kept { reach(w.resting_bvh) } else { reach(x.resting) },
+        reach(x.rest),
+    ]
+    for k in 0u64..3u64 {
+        let (lo, hi) = spans[k]
+        low = pe_math.f64_min(low, lo)
+        high = pe_math.f64_max(high, hi)
+    }
+    if low > high { return .Ok(move out) }
+    let line = Bounds {
+        min: pe_math.DVec3.new(px.to_f64(), low, pz.to_f64())
+        max: pe_math.DVec3.new(px.to_f64(), high, pz.to_f64())
+    }.grow(CAST_EPS)
+    let near = x.near(w, line)
+    near.sort_by(|m: u64, n: u64| -> Ordering { if m < n { .Less } else if m > n { .Greater } else { .Equal } })
+    for i in move near {
+        if filter.admits(w.entries[i].id, w.entries[i].body) { w.entries[i].faces_on(line, i, mut out) }
+    }
+    .Ok(move out)
+}
+
+priv fn BodyEntry.faces_on(e: BodyEntry, line: Bounds, entry: u64, mut out: Vec<VerticalFace>) {
+    let .Mesh { vertices, triangles } = e.body.shape else { return }
+    let .Some(tree) = e.mesh_tree else { return }
+    let p = vec3_d(e.pose.translation)
+    let q = quat_d(e.pose.rotation)
+    let into = q.conjugate()
+    let found = Vec.new<u64>()
+    tree.collect_overlapping(line.transform(into, into.mul_vec3(p).neg()).grow(CAST_EPS), mut found)
+    let at = line.min.add(line.max).scale(0.5)
+    for index in move found {
+        let t = triangles[index]
+        let a = p.add(q.mul_vec3(vec3_d(vertices[t[0u64].to_u64()])))
+        let b = p.add(q.mul_vec3(vec3_d(vertices[t[1u64].to_u64()])))
+        let c = p.add(q.mul_vec3(vec3_d(vertices[t[2u64].to_u64()])))
+        if !Bounds.point(a).with_pt(b).with_pt(c).intersects(line) { continue }
+        let u = b.sub(a)
+        let v = c.sub(a)
+        let n = u.cross(v)
+        if std.f64.abs(n.y) < 1.0e-14 { continue }
+        let k = at.sub(a).cross(v).y / n.y
+        let m = u.cross(at.sub(a)).y / n.y
+        if k >= -PHYS_EPS && m >= -PHYS_EPS && k + m <= 1.0 + PHYS_EPS {
+            let y = a.add(u.scale(k)).add(v.scale(m)).y
+            out.push(VerticalFace {
+                entry: entry
+                point: arr_f32(pe_math.DVec3.new(at.x, y, at.z))
+                normal: arr_f32(n.scale(dvec3_signum(n.y)).normalize())
+            })
+        }
+    }
+}

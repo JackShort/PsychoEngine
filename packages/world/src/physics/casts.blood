@@ -1,0 +1,433 @@
+/// Where a solid on a straight way, without turning, first meets a shape or the ground: rays, sweeps
+/// and the steps of walking bodies (`crates/world/src/physics/geometry.rs`, `surface.rs` of `main`).
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct CastHit {
+    pub fraction: f64
+    pub contact: Contact
+    pub feature: Feature
+}
+
+/// Which hits count for whoever asks. What does not count hides no later hit on the same mesh or
+/// ground.
+@derive(Copy, Eq, Show)
+pub enum CastKeep {
+    Any
+    /// Not what the solid leaves or slides along from the start.
+    Against
+    /// Only what it is inside of.
+    Deep
+}
+
+/// How deep the solid is inside, as a hit tells it.
+@deterministic
+fn CastHit.depth(h: CastHit) -> f32 {
+    zero_f32(pe_math.f64_max(-h.contact.gap, 0.0).to_f32())
+}
+
+/// `main` asks this about the finished hit, so in single precision.
+@deterministic
+fn CastKeep.takes(k: CastKeep, h: CastHit, travel: pe_math.DVec3) -> bool {
+    match k {
+        .Any => true
+        .Against => h.fraction.to_f32() > 0.0f32 || travel.dot(vec3_d(arr_f32(h.contact.n))) < -1.0e-9
+        .Deep => h.depth() > 0.00001f32
+    }
+}
+
+/// The ground under one point of a solid, `r` around the point.
+@deterministic
+priv fn ground_at(t: Terrain, flat: bool, pt: pe_math.DVec3, r: f64) -> Contact {
+    let h = t.elevation.to_f64()
+    let n = pe_math.DVec3.unit_y()
+    if !flat {
+        let x = pt.x.to_f32()
+        let z = pt.z.to_f32()
+        h = t.height(x, z).to_f64()
+        n = t.normal(x, z).as_dvec3().normalize()
+    }
+    let gap = (pt.y - h) * n.y - r
+    Contact { p: pt.sub(n.scale(r + gap * 0.5)), n: n, gap: gap }
+}
+
+/// The point of a solid that is deepest in the ground or closest to it. The points are those of
+/// `surface_contacts`, and of two equal ones the first counts.
+@deterministic
+pub fn surface_closest(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain) -> Contact {
+    let best = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
+    let flat = t.is_flat_plane()
+    match shape {
+        .Sphere { radius } => { best = ground_at(t, flat, p, radius.to_f64()) }
+        .Capsule { radius, half_height } => {
+            let v = q.mul_vec3(pe_math.DVec3.unit_y()).scale(half_height.to_f64())
+            let pts: [pe_math.DVec3; 3] = [p.sub(v), p.add(v), p]
+            let count = if !flat && v.x * v.x + v.z * v.z > 0.01 { 3u64 } else { 2u64 }
+            for k in 0u64..count {
+                let c = ground_at(t, flat, pts[k], radius.to_f64())
+                if c.gap < best.gap { best = c }
+            }
+        }
+        .Box { half_extents } => {
+            let h = vec3_d(half_extents)
+            for i in 0u64..8u64 {
+                let corner = pe_math.DVec3 {
+                    x: if (i & 1u64) == 0u64 { h.x } else { -h.x }
+                    y: if (i & 2u64) == 0u64 { h.y } else { -h.y }
+                    z: if (i & 4u64) == 0u64 { h.z } else { -h.z }
+                }
+                let c = ground_at(t, flat, p.add(q.mul_vec3(corner)), 0.0)
+                if c.gap < best.gap { best = c }
+            }
+            if !flat {
+                // The middles of the lower faces notice what rises between the corners
+                let axes: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+                for i in 0u64..3u64 {
+                    let axis = q.mul_vec3(axes[i])
+                    let face = axis.scale(dvec3_signum(axis.y) * dvec3_get(h, i))
+                    let c = ground_at(t, flat, p.sub(face), 0.0)
+                    if c.gap < best.gap { best = c }
+                }
+            }
+        }
+        .Mesh { .. } => {}
+    }
+    best
+}
+
+/// Where a solid first meets the ground. Hills are searched in steps of 10 cm along the ground, and
+/// the first step that goes below them is halved until it is exact.
+@deterministic
+pub fn surface_cast_linear(
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    travel: pe_math.DVec3,
+    t: Terrain,
+    keep: CastKeep,
+) -> Option<CastHit> {
+    if t.form is .Void { return .None }
+    let none = pe_math.DVec3.zero()
+    if shape_swept_bounds(shape, .None, p, q, travel, none, none).min.y > t.max_height_bound() + CAST_EPS { return .None }
+    let flat = t.is_flat_plane()
+    let initial = surface_closest(shape, p, q, t)
+    let thresh: f64 = CAST_EPS
+    if initial.gap <= thresh {
+        let start = CastHit { fraction: 0.0, contact: initial, feature: Feature.none() }
+        if keep.takes(start, travel) { return .Some(start) }
+        // What leaves the ground or slides along it can still run into the next slope
+        if flat { return .None }
+        thresh = pe_math.f64_min(initial.gap, 0.0) - 0.00006
+    }
+    if flat {
+        let dy = travel.y
+        if dy >= 0.0 || initial.gap + dy > CAST_EPS { return .None }
+        let fraction = pe_math.f64_min(initial.gap / (-dy), 1.0)
+        let hit = CastHit { fraction: fraction, contact: surface_closest(shape, p.add(travel.scale(fraction)), q, t), feature: Feature.none() }
+        return if keep.takes(hit, travel) { .Some(hit) } else { .None }
+    }
+    let level = std.f64.sqrt(travel.x * travel.x + travel.z * travel.z)
+    let raw_steps = std.f64.ceil(level / 0.10)
+    let steps: u64 = if raw_steps < 1.0 { 1u64 } else if raw_steps > 16384.0 { 16384u64 } else { raw_steps.to_u64() }
+    let lo: f64 = 0.0
+    for i in 1u64..(steps + 1u64) {
+        let end = i.to_f64() / steps.to_f64()
+        let hi = end
+        let contact = surface_closest(shape, p.add(travel.scale(hi)), q, t)
+        if contact.gap <= thresh {
+            for _ in 0u64..28u64 {
+                let mid = (hi + lo) * 0.5
+                let c = surface_closest(shape, p.add(travel.scale(mid)), q, t)
+                if c.gap <= thresh {
+                    hi = mid
+                    contact = c
+                } else {
+                    lo = mid
+                }
+            }
+            let hit = CastHit { fraction: hi, contact: contact, feature: Feature.none() }
+            if keep.takes(hit, travel) { return .Some(hit) }
+            thresh = pe_math.f64_min(contact.gap, 0.0) - 0.00006
+        } else if contact.gap > CAST_EPS {
+            thresh = CAST_EPS
+        }
+        lo = end
+    }
+    .None
+}
+
+/// The normal of a ray that enters a box on an edge. Every face at the edge is equally close there,
+/// but a ray cannot come in through one that it runs along. So the last face plane that it passes on
+/// its way in counts.
+@deterministic
+priv fn entry_face(from: pe_math.DVec3, travel: pe_math.DVec3, half_extents: [f32; 3], pb: pe_math.DVec3, qb: pe_math.DQuat, n: pe_math.DVec3) -> pe_math.DVec3 {
+    let least = PHYS_EPS * travel.length()
+    let into = qb.conjugate()
+    if n.dot(travel) < -least && dvec3_max_elem(into.mul_vec3(n).abs()) > 1.0 - PHYS_EPS { return n }
+    let way = into.mul_vec3(travel)
+    let start = into.mul_vec3(from.sub(pb))
+    let last = -1.0e308
+    let face = n
+    let axes: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+    for i in 0u64..3u64 {
+        let rate = dvec3_get(way, i)
+        if std.f64.abs(rate) <= least { continue }
+        let side = -dvec3_signum(rate)
+        let enter = (dvec3_get(start, i) * side - half_extents[i].to_f64()) / std.f64.abs(rate)
+        if enter > last {
+            last = enter
+            face = qb.mul_vec3(axes[i].scale(side))
+        }
+    }
+    face
+}
+
+/// Conservative advancement between a linearly translating primitive `a` and static primitive `b`.
+@deterministic
+pub fn cast_prim_linear(
+    shape_a: Shape, pa: pe_math.DVec3, qa: pe_math.DQuat, travel_a: pe_math.DVec3,
+    shape_b: Shape, pb: pe_math.DVec3, qb: pe_math.DQuat,
+) -> Option<CastHit> {
+    let prim_b = shape_primitive(shape_b, pb, qb)
+    let frac: f64 = 0.0
+    for _ in 0u64..48u64 {
+        let prim_a = shape_primitive(shape_a, pa.add(travel_a.scale(frac)), qa)
+        let c = prim_separation(prim_a, prim_b)
+        if c.gap <= CAST_EPS {
+            if frac > 0.0 {
+                match shape_a {
+                    .Sphere { radius } => {
+                        if radius == 0.0f32 {
+                            if shape_b is .Box { half_extents } { c.n = entry_face(pa, travel_a, half_extents, pb, qb, c.n) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(CastHit { fraction: frac, contact: c, feature: Feature.none() })
+        }
+        let approach = -c.n.dot(travel_a)
+        if approach < PHYS_EPS { return .None }
+        let next = frac + c.gap / approach
+        if next > 1.0 + PHYS_EPS { return .None }
+        frac = pe_math.f64_min(next, 1.0)
+    }
+    .None
+}
+
+/// Conservative advancement between a linearly translating primitive `a` and a fixed world triangle.
+@deterministic
+pub fn cast_prim_triangle_linear(
+    shape_a: Shape,
+    pa: pe_math.DVec3,
+    qa: pe_math.DQuat,
+    travel_a: pe_math.DVec3,
+    tri_world: [pe_math.DVec3; 3],
+) -> Option<CastHit> {
+    let prim_b = Prim.Poly { p: .Tri { verts: tri_world } }
+    let frac: f64 = 0.0
+    for _ in 0u64..48u64 {
+        let prim_a = shape_primitive(shape_a, pa.add(travel_a.scale(frac)), qa)
+        let c = prim_separation(prim_a, prim_b)
+        if c.gap <= CAST_EPS {
+            if frac > 0.0 && c.n.dot(travel_a) > 0.0 {
+                c.n = c.n.neg()
+            }
+            return .Some(CastHit { fraction: frac, contact: c, feature: Feature.none() })
+        }
+        let approach = -c.n.dot(travel_a)
+        if approach < PHYS_EPS { return .None }
+        let next = frac + c.gap / approach
+        if next > 1.0 + PHYS_EPS { return .None }
+        frac = pe_math.f64_min(next, 1.0)
+    }
+    .None
+}
+
+@deterministic
+priv fn cast_hit_better(hit: CastHit, best: Option<CastHit>) -> bool {
+    match best {
+        .None => true
+        .Some(old) => hit.fraction < old.fraction
+            || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
+    }
+}
+
+/// The first fraction from 0 to 1 at which a segment is inside a box.
+@deterministic
+priv fn first_inside(origin: pe_math.DVec3, travel: pe_math.DVec3, lo: pe_math.DVec3, hi: pe_math.DVec3) -> Option<f64> {
+    let enter = 0.0
+    let exit = 1.0
+    for i in 0u64..3u64 {
+        let o = dvec3_get(origin, i)
+        let d = dvec3_get(travel, i)
+        if d == 0.0 {
+            if o < dvec3_get(lo, i) || o > dvec3_get(hi, i) { return .None }
+            continue
+        }
+        // No reciprocal: that of a tiny number is infinite
+        let a = (dvec3_get(lo, i) - o) / d
+        let b = (dvec3_get(hi, i) - o) / d
+        enter = pe_math.f64_max(enter, pe_math.f64_min(a, b))
+        exit = pe_math.f64_min(exit, pe_math.f64_max(a, b))
+        if enter > exit { return .None }
+    }
+    .Some(enter)
+}
+
+/// Where a solid first meets a mesh that stands still. Only the parts of the tree that its box
+/// crosses on the way, and before the best hit so far, are looked at. So a long ray over a large
+/// mesh costs little. With `first` any triangle that it meets will do.
+@deterministic
+fn cast_onto_mesh(
+    shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    vertices: [[f32; 3]], triangles: [[u16; 3]], tree: MeshTree, mp: pe_math.DVec3, mq: pe_math.DQuat,
+    keep: CastKeep, first: bool,
+) -> Option<CastHit> {
+    if tree.nodes.is_empty() { return .None }
+    let none = pe_math.DVec3.zero()
+    let filter = shape_swept_bounds(shape, .None, p, q, travel, none, none).grow(CAST_EPS)
+    let into = mq.conjugate()
+    let origin = into.mul_vec3(mp).neg()
+    let local = filter.transform(into, origin).grow(CAST_EPS)
+    let start = shape_bounds(shape, .None, p, q).transform(into, origin)
+    let way = into.mul_vec3(travel)
+    // Far above rounding at any place that the world accepts, and above CAST_EPS
+    let pad = 1.0e-6 + 1.0e-12 * (dvec3_max_elem(start.min.abs()) + dvec3_max_elem(start.max.abs()) + dvec3_max_elem(way.abs()))
+    let half = start.max.sub(start.min).scale(0.5).add(pe_math.DVec3.new(pad, pad, pad))
+    let center = start.min.add(start.max).scale(0.5)
+
+    let best: Option<CastHit> = .None
+    let reached = 1.0e308
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let at = stack[top].to_u64()
+        let node = tree.nodes[at]
+        if !node.bounds.intersects(local) { continue }
+        let .Some(since) = first_inside(center, way, node.bounds.min.sub(half), node.bounds.max.add(half)) else { continue }
+        if since > reached { continue }
+        if node.count == 0u32 {
+            // The first child comes off the stack first, so the triangles keep their order
+            stack[top] = node.first
+            stack[top + 1u64] = (at + 1u64).to_u32()
+            top += 2u64
+            continue
+        }
+        let from = node.first.to_u64()
+        for k in from..(from + node.count.to_u64()) {
+            let index = tree.order[k].to_u64()
+            let t = triangles[index]
+            let a = mp.add(mq.mul_vec3(vec3_d(vertices[t[0u64].to_u64()])))
+            let b = mp.add(mq.mul_vec3(vec3_d(vertices[t[1u64].to_u64()])))
+            let c = mp.add(mq.mul_vec3(vec3_d(vertices[t[2u64].to_u64()])))
+            if !Bounds.point(a).with_pt(b).with_pt(c).intersects(filter) { continue }
+            if cast_prim_triangle_linear(shape, p, q, travel, [a, b, c]) is .Some(found) {
+                let hit = found
+                hit.feature = hit.feature.with_triangle(index)
+                if !keep.takes(hit, travel) { continue }
+                if first { return .Some(hit) }
+                if cast_hit_better(hit, best) {
+                    best = .Some(hit)
+                    reached = hit.fraction
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Cast a linearly translating primitive against a stationary triangle mesh via its `MeshTree`.
+@deterministic
+pub fn cast_fixed_mesh(
+    shape_a: Shape,
+    pa: pe_math.DVec3,
+    qa: pe_math.DQuat,
+    travel_a: pe_math.DVec3,
+    mesh_verts: [[f32; 3]],
+    mesh_tris: [[u16; 3]],
+    tree: MeshTree,
+    mp: pe_math.DVec3,
+    mq: pe_math.DQuat,
+    flip: bool,
+) -> Option<CastHit> {
+    let .Some(found) = cast_onto_mesh(shape_a, pa, qa, travel_a, mesh_verts, mesh_tris, tree, mp, mq, .Any, false) else {
+        return .None
+    }
+    let hit = found
+    if flip {
+        hit.contact = hit.contact.flipped()
+        hit.feature = Feature.none().with_triangle_a(hit.feature.triangle.to_u64())
+    }
+    .Some(hit)
+}
+
+/// Cast a linearly translating primitive against a translating kinematic mesh in the mesh's
+/// relative frame.
+/// When `flip == true`, reverses the pair direction (mesh moving against primitive).
+@deterministic
+pub fn cast_translating_mesh(
+    shape_a: Shape,
+    pa: pe_math.DVec3,
+    qa: pe_math.DQuat,
+    travel_a: pe_math.DVec3,
+    mesh_verts: [[f32; 3]],
+    mesh_tris: [[u16; 3]],
+    tree: MeshTree,
+    mp: pe_math.DVec3,
+    mq: pe_math.DQuat,
+    travel_mesh: pe_math.DVec3,
+    flip: bool,
+) -> Option<CastHit> {
+    if dvec3_is_zero(travel_mesh) {
+        return cast_fixed_mesh(shape_a, pa, qa, travel_a, mesh_verts, mesh_tris, tree, mp, mq, flip)
+    }
+    let rel_travel = travel_a.sub(travel_mesh)
+    match cast_fixed_mesh(shape_a, pa, qa, rel_travel, mesh_verts, mesh_tris, tree, mp, mq, flip) {
+        .Some(hit) => {
+            let h = hit
+            h.contact.p = h.contact.p.add(travel_mesh.scale(h.fraction))
+            .Some(h)
+        }
+        .None => .None
+    }
+}
+
+/// Where a body stands: now, or with `led` where this tick takes a led one.
+fn BodyEntry.stand(e: BodyEntry, led: bool) -> (pe_math.DVec3, pe_math.DQuat) {
+    let p = vec3_d(e.pose.translation)
+    let q = quat_d(e.pose.rotation)
+    if !led || !(e.body.kind is .Kinematic) { return (p, q) }
+    if e.target is .Some((to, facing)) { return (vec3_d(to), quat_d(facing)) }
+    let spin = vec3_d(e.pose.angular_velocity)
+    let dt = 1.0 / HZ.to_f64()
+    if !dvec3_is_zero(spin) { q = dquat_from_scaled_axis(spin.scale(dt)).mul_quat(q).normalize() }
+    (p.add(vec3_d(e.pose.velocity).scale(dt)), q)
+}
+
+/// Where a solid on its way first meets a body. A solid without a way is `overlap` instead.
+fn BodyEntry.cast(
+    e: BodyEntry, shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep, first: bool,
+) -> Option<CastHit> {
+    let (bp, bq) = e.stand(led)
+    match e.body.shape {
+        .Mesh { vertices, triangles } => match e.mesh_tree {
+            .Some(tree) => cast_onto_mesh(shape, p, q, travel, vertices.view_of(), triangles.view_of(), tree, bp, bq, keep, first)
+            .None => .None
+        }
+        _ => match cast_prim_linear(shape, p, q, travel, e.body.shape, bp, bq) {
+            .Some(hit) => if keep.takes(hit, travel) { .Some(hit) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+/// How deep a solid is inside a body, or that it touches it.
+fn BodyEntry.overlap(e: BodyEntry, shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, led: bool, keep: CastKeep) -> Option<CastHit> {
+    let (bp, bq) = e.stand(led)
+    let patch = pair_contacts(shape, .None, p, q, e.body.shape, e.mesh_tree, bp, bq, CAST_EPS)
+    let .Some((contact, feature)) = patch.deepest_feature() else { return .None }
+    let hit = CastHit { fraction: 0.0, contact: contact, feature: feature }
+    if keep.takes(hit, pe_math.DVec3.zero()) { .Some(hit) } else { .None }
+}

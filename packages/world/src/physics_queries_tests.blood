@@ -1,0 +1,154 @@
+/// Which questions to the bodies are refused, and small ones whose answers are plain to see. The
+/// scenes `rays` and `rays-hills` (`packages/engine/src/physics_scenes_tests.blood`) compare the
+/// numbers with `main`.
+namespace world
+
+/// A block of one metre around a height of 5, and beside it a level sheet at 2 metres.
+priv fn world_to_ask() -> Physics {
+    let w = Physics.default()
+    let block = Body.default()
+    block.kind = .Static
+    block.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    let _ = w.insert("block", block, [0.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT)
+    let corners = Vec.new<[f32; 3]>()
+    corners.push([-1.0f32, 0.0f32, -1.0f32])
+    corners.push([1.0f32, 0.0f32, -1.0f32])
+    corners.push([1.0f32, 0.0f32, 1.0f32])
+    corners.push([-1.0f32, 0.0f32, 1.0f32])
+    let faces = Vec.new<[u16; 3]>()
+    faces.push([0u16, 2u16, 1u16])
+    // This one faces down
+    faces.push([0u16, 2u16, 3u16])
+    let sheet = Body.default()
+    sheet.kind = .Kinematic
+    sheet.shape = .Mesh { vertices: move corners, triangles: move faces }
+    let _ = w.insert("sheet", sheet, [4.0f32, 2.0f32, 0.0f32], IDENTITY_QUAT)
+    w
+}
+
+priv fn bodies_only() -> QueryFilter {
+    let f = QueryFilter.default()
+    f.terrain = false
+    f
+}
+
+priv fn ray_down(x: f32, z: f32, distance: f32) -> PhysicsQuery {
+    .Ray { origin: [x, 10.0f32, z], direction: [0.0f32, -2.0f32, 0.0f32], distance: distance, filter: bodies_only() }
+}
+
+/// The IDs of what is hit, or the refusal.
+priv fn asked_told(w: Physics, query: PhysicsQuery) -> str {
+    match w.query(Terrain.default(), query) {
+        .Err(why) => why
+        .Ok(hits) => {
+            let out = ""
+            for i in 0u64..hits.len() { out = "${out}${hits[i].id} " }
+            out
+        }
+    }
+}
+
+test "a ray tells where it meets a body" {
+    let w = world_to_ask()
+    assert w.entries.len() == 2u64
+    let .Ok(hits) = w.query(Terrain.default(), ray_down(0.25f32, 0.0f32, 20.0f32)) else { assert false; return }
+    assert hits.len() == 1u64
+    assert hits[0u64].id == "block"
+    assert hits[0u64].distance == 4.5f32
+    assert hits[0u64].point == [0.25f32, 5.5f32, 0.0f32]
+    assert hits[0u64].normal == [0.0f32, 1.0f32, 0.0f32]
+    assert asked_told(w, ray_down(0.25f32, 0.0f32, 4.0f32)) == ""
+    // Both sides of a mesh
+    assert asked_told(w, ray_down(4.5f32, 0.25f32, 20.0f32)) == "sheet "
+    assert asked_told(w, ray_down(4.25f32, 0.5f32, 20.0f32)) == "sheet "
+    assert hits_json(hits).starts_with("[{\"id\":\"block\",\"sensor\":false,\"point\":[0.25,5.5,")
+}
+
+test "questions that main refuses are refused with its sentence" {
+    let w = world_to_ask()
+    let at = [0.0f32, 5.0f32, 0.0f32]
+    let none = [0.0f32, 0.0f32, 0.0f32]
+    assert asked_told(w, .Ray { origin: at, direction: none, distance: 1.0f32, filter: bodies_only() }) == "Ray direction must be nonzero"
+    assert asked_told(w, ray_down(0.0f32, 0.0f32, -1.0f32)) == "Ray requires a finite direction and nonnegative distance up to 100 km"
+    let ball: Shape = .Sphere { radius: 0.5f32 }
+    assert asked_told(w, .Sweep { shape: ball.clone_shape(), translation: at, rotation: IDENTITY_QUAT, displacement: [0.0f32, 200000.0f32, 0.0f32], filter: bodies_only() }) == "Invalid sweep displacement"
+    let sheet = w.entries[1u64].body.shape.clone_shape()
+    assert asked_told(w, .Overlap { shape: sheet.clone_shape(), translation: at, rotation: IDENTITY_QUAT, filter: bodies_only() }) == "Sweep and overlap require a convex shape or a compound of convex solids, cylinders and cones"
+    let f = bodies_only()
+    f.limit = 0u64
+    let most = w.max_bodies() + 1u64
+    assert asked_told(w, .Overlap { shape: ball.clone_shape(), translation: at, rotation: IDENTITY_QUAT, filter: f.clone_filter() }) == "Expected a valid ignore ID and hit limit 1–${most}"
+}
+
+test "a filter leaves out what it does not ask for" {
+    let w = world_to_ask()
+    let ball: Shape = .Sphere { radius: 6.0f32 }
+    let told = |f: QueryFilter| -> str {
+        asked_told(w, .Overlap { shape: ball.clone_shape(), translation: [2.0f32, 4.0f32, 0.0f32], rotation: IDENTITY_QUAT, filter: f.clone_filter() })
+    }
+    // The deeper one first
+    assert told(bodies_only()) == "block sheet "
+    let f = bodies_only()
+    f.ignore = .Some("block")
+    assert told(f) == "sheet "
+    f.mask = 0u32
+    assert told(f) == ""
+    let g = bodies_only()
+    g.limit = 1u64
+    assert told(g) == "block "
+}
+
+priv fn touch_told(index: QueryIndex, w: Physics, shape: Shape, at: [f32; 3], displacement: [f32; 3]) -> str {
+    match index.touches(w, shape, at, displacement, bodies_only()) {
+        .Ok(yes) => if yes { "true" } else { "false" }
+        .Err(why) => why
+    }
+}
+
+test "an index answers for the world that it was made of" {
+    let w = world_to_ask()
+    let index = w.query_index()
+    let ball: Shape = .Sphere { radius: 0.5f32 }
+    let high = [0.0f32, 10.0f32, 0.0f32]
+    assert touch_told(index, w, ball, high, [0.0f32, -3.0f32, 0.0f32]) == "false"
+    assert touch_told(index, w, ball, high, [0.0f32, -5.0f32, 0.0f32]) == "true"
+    assert touch_told(index, w, ball, [0.0f32, 5.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) == "true"
+    assert touch_told(index, w, ball, [4.0f32, 2.25f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) == "true"
+    let cube: Shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    assert touch_told(index, w, cube, high, high) == "only a sphere or a capsule in a 3D world can be asked for a touch"
+    let nobody = w.query_index_where(|e: BodyEntry| -> bool { e.id == "sheet" })
+    assert touch_told(nobody, w, ball, high, [0.0f32, -5.0f32, 0.0f32]) == "false"
+
+    let _ = w.insert("another", Body.default(), [0.0f32, 8.0f32, 0.0f32], IDENTITY_QUAT)
+    assert index.query(w, Terrain.default(), ray_down(0.0f32, 0.0f32, 20.0f32)) is .Err(_)
+}
+
+test "a vertical line meets the faces of meshes, and their normals point up" {
+    let w = world_to_ask()
+    let index = w.query_index()
+    let .Ok(one) = index.vertical_faces(w, 4.5f32, 0.25f32, bodies_only()) else { assert false; return }
+    let .Ok(other) = index.vertical_faces(w, 4.25f32, 0.5f32, bodies_only()) else { assert false; return }
+    let .Ok(beside) = index.vertical_faces(w, 0.0f32, 0.0f32, bodies_only()) else { assert false; return }
+    assert one.len() == 1u64 && other.len() == 1u64
+    assert one[0u64].point == [4.5f32, 2.0f32, 0.25f32]
+    assert one[0u64].normal == [0.0f32, 1.0f32, 0.0f32] && other[0u64].normal == [0.0f32, 1.0f32, 0.0f32]
+    assert w.entries[one[0u64].entry].id == "sheet"
+    assert beside.is_empty()
+}
+
+/// What the reader says to one question.
+priv fn question_read(text: str) -> str {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => return "no JSON" }
+    let found = Vec.new<Issue>()
+    let query = PhysicsQuery.from_json(move v, "q", mut found)
+    if !found.is_empty() { return "${found[0u64].path} ${found[0u64].message}" }
+    if query is .None { "nothing" } else { "ok" }
+}
+
+test "questions of a script are read with the names of main" {
+    assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0],\"distance\":5}") == "ok"
+    assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0]}") == "q.distance is missing"
+    assert question_read("{\"type\":\"overlap\",\"shape\":{\"type\":\"sphere\",\"radius\":1},\"translation\":[0,1,0],\"filter\":{\"limit\":3,\"terrain\":false}}") == "ok"
+    assert question_read("{\"type\":\"overlap\",\"shape\":{\"type\":\"sphere\",\"radius\":1},\"translation\":[0,1,0],\"distance\":3}") == "q.distance unknown field"
+    assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0],\"distance\":5,\"filter\":{\"hitRegions\":true}}") == "q.filter.hitRegions this version cannot read it yet"
+}

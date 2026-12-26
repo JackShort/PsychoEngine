@@ -327,3 +327,55 @@ priv fn read_mass(mut f: Fields) -> MassProperties {
         keep: keeps[f.choice("keep", ["velocity", "momentum"], 0u64)]
     }
 }
+
+/// A question to the bodies and the ground, as a script puts it. None if anything is wrong with it.
+pub fn PhysicsQuery.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<PhysicsQuery> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    f.needs(["type"])
+    let which = f.choice("type", ["ray", "sweep", "overlap"], 0u64)
+    if f.found.len() > 0u64 {
+        f.leave(mut issues)
+        return .None
+    }
+    if which == 0u64 { f.needs(["origin", "direction", "distance"]) } else { f.needs(["shape", "translation"]) }
+    if which == 1u64 { f.needs(["displacement"]) }
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let filter = QueryFilter.default()
+    if f.object("filter") is .Some(part) { filter = read_filter(move part, mut f.found) }
+    let shape: Shape = .Sphere { radius: 0.5f32 }
+    if which > 0u64 {
+        if f.take("shape") is .Some(s) {
+            if Shape.from_json(move s, "${f.path}.shape", mut f.found) is .Some(solid) { shape = move solid }
+        }
+    }
+    let query: PhysicsQuery = match which {
+        0u64 => .Ray {
+            origin: f.triple("origin", none), direction: f.triple("direction", none), distance: f.number("distance", 0.0f32)
+            filter: move filter
+        }
+        1u64 => .Sweep {
+            shape: move shape, translation: f.triple("translation", none), rotation: f.quad("rotation", IDENTITY_QUAT)
+            displacement: f.triple("displacement", none), filter: move filter
+        }
+        _ => .Overlap {
+            shape: move shape, translation: f.triple("translation", none), rotation: f.quad("rotation", IDENTITY_QUAT)
+            filter: move filter
+        }
+    }
+    f.end([], mut issues)
+    if issues.len() > before { .None } else { .Some(move query) }
+}
+
+priv fn read_filter(move f: Fields, mut issues: Vec<Issue>) -> QueryFilter {
+    let q = QueryFilter.default()
+    q.layer = f.count("layer", q.layer)
+    q.mask = f.count("mask", q.mask)
+    q.ignore = f.maybe_text("ignore")
+    q.sensors = f.flag("sensors", q.sensors)
+    q.terrain = f.flag("terrain", q.terrain)
+    q.limit = f.whole("limit", 64i64, 0i64, 4294967295i64).to_u64()
+    if f.flag("hitRegions", false) { f.issue("hitRegions", "this version cannot read it yet") }
+    f.end(["subtick"], mut issues)
+    q
+}
