@@ -36,7 +36,7 @@ priv const TEN_MS: u64 = 10000000u64
 
 test "a game by the clock has the states of the Rust version" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert g.answer(first_game_message("", "", "")) == "{\"id\":\"s\",\"ok\":true,\"result\":${stands_at(0u32)}}"
         let tick = 0u32
         for turn in 1u64..501u64 {
@@ -52,7 +52,7 @@ test "a game by the clock has the states of the Rust version" {
 
 test "a game says when its next tick is due" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert !g.has_started() && g.next_tick_ns() == 1000000000u64
         assert g.answer(first_game_message("", "", "")).contains("\"ok\":true") && g.has_started()
         assert g.next_tick_ns() == 16666667u64
@@ -63,7 +63,7 @@ test "a game says when its next tick is due" {
 
 test "after a pause a game does not hurry, and it stops at its end" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert g.turn(TEN_MS) == 0u32
         assert g.answer(first_game_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 20")).contains("\"tick\":0,\"limit\":20,")
         // An hour counts as 0.24 seconds
@@ -77,7 +77,7 @@ test "after a pause a game does not hurry, and it stops at its end" {
 
 test "a project that cannot be played gives every reason with its place" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         let half = first_game_message("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":")
         let broken = half.replace("\\\"tickLimit\\\": 600", "\\\"tickLimit\\\": 0")
         let answer = g.answer(broken)
@@ -92,7 +92,7 @@ test "a project that cannot be played gives every reason with its place" {
 }
 
 test "a message that cannot be followed is answered" {
-    let g = LiveGame.new()
+    let g = LiveGame.new(world.NoPlugins {})
     for (message, answer) in [
         ("{", "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"bad_message\","),
         ("[]", "{\"id\":\"\",\"ok\":false,\"error\":{\"code\":\"unknown_message\","),
@@ -112,14 +112,14 @@ priv fn change_message(file: str, from: str, to: str, more: str) -> str needs { 
 }
 
 /// The first game under the name `a`, after so many ticks.
-priv fn game_after(ticks: u32) -> LiveGame needs { std.sys.Fs, std.test.Asserts } {
-    let g = LiveGame.new()
+priv fn game_after(ticks: u32) -> LiveGame<world.NoPlugins> needs { std.sys.Fs, std.test.Asserts } {
+    let g = LiveGame.new(world.NoPlugins {})
     assert g.answer(first_game_message("", "", "").replace("\"op\":\"start\",", "\"op\":\"start\",\"revision\":\"a\",")).contains("\"ok\":true")
     go_on(mut g, ticks)
     g
 }
 
-priv fn go_on(mut g: LiveGame, ticks: u32) needs { std.test.Asserts } {
+priv fn go_on(mut g: LiveGame<world.NoPlugins>, ticks: u32) needs { std.test.Asserts } {
     let gone = 0u32
     while gone < ticks {
         let nap = g.next_tick_ns()
@@ -129,7 +129,7 @@ priv fn go_on(mut g: LiveGame, ticks: u32) needs { std.test.Asserts } {
 }
 
 /// Where the crate is and how fast.
-priv fn crate_of(g: LiveGame) -> ([f32; 3], [f32; 3]) needs { std.test.Asserts } {
+priv fn crate_of(g: LiveGame<world.NoPlugins>) -> ([f32; 3], [f32; 3]) needs { std.test.Asserts } {
     if g.run is .Some(run) {
         if run.state.play.physics.pose("crate") is .Some(p) { return (p.translation, p.velocity) }
     }
@@ -150,7 +150,7 @@ test "a moved body jumps in the running game and falls from there" {
         assert g.answer(LOOK).contains("{\"state\":\"running\",\"tick\":100,")
 
         // From there it does what it does in a game that starts so
-        let fresh = LiveGame.new()
+        let fresh = LiveGame.new(world.NoPlugins {})
         assert fresh.answer(first_game_message("scenes/main.scene.json", "            4,", "            9,")).contains("\"ok\":true")
         go_on(mut g, 30u32)
         go_on(mut fresh, 30u32)
@@ -225,7 +225,7 @@ test "a refused change leaves the game as it was" {
 
 test "a game that has ended takes no change" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert g.answer(change_message("", "", "", "")).contains("\"code\":\"not_started\"")
         assert g.answer(first_game_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 5").replace("\"op\":\"start\",", "\"op\":\"start\",\"revision\":\"a\",")).contains("\"ok\":true")
         go_on(mut g, 5u32)
@@ -255,7 +255,7 @@ priv fn offer_of(held: [(str, f64)], once: [(str, f64)]) -> world.InputOffer {
 
 test "a project that was read already starts like one out of a message" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert !g.is_running() && g.tick() == 0u32 && g.digest() == "" && g.events().len() == 0u64 && g.arcade() is .None
         assert g.pass(TEN_MS) == 0u32 && !g.step()
         assert g.start_read(first_game_read(""), .None) is .Ok(_)
@@ -272,7 +272,7 @@ test "a project that was read already starts like one out of a message" {
 
 test "a project with another script says why it cannot be played" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         match move g.start_read(first_game_read("pub fn other() {}"), .None) {
             .Ok(_) => { assert false }
             .Err(stops) => { assert stops.len() == 1u64 && stops[0u64].path == "scripts/game" }
@@ -283,10 +283,10 @@ test "a project with another script says why it cannot be played" {
 
 test "a tick is only told of a change, and what counts once only the first gets" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert g.start_read(first_game_read(""), .None) is .Ok(_)
-        let told = |g: LiveGame| -> u64 { if g.run is .Some(run) { run.inputs.commands.len() } else { 99u64 } }
-        let axis = |g: LiveGame, name: str| -> f32 { if g.run is .Some(run) { run.state.play.controls.axis(name) } else { 9.0f32 } }
+        let told = |g: LiveGame<world.NoPlugins>| -> u64 { if g.run is .Some(run) { run.inputs.commands.len() } else { 99u64 } }
+        let axis = |g: LiveGame<world.NoPlugins>, name: str| -> f32 { if g.run is .Some(run) { run.state.play.controls.axis(name) } else { 9.0f32 } }
         // Nothing is held, and the game knows
         assert g.step_with(offer_of([], []), true) && told(g) == 0u64
         // A press of one frame that has three ticks
@@ -308,7 +308,7 @@ test "a tick is only told of a change, and what counts once only the first gets"
 
 test "a player that counts the ticks itself has the same clock" {
     provide { std.sys.SystemFs } {
-        let g = LiveGame.new()
+        let g = LiveGame.new(world.NoPlugins {})
         assert g.start_read(first_game_read(""), .None) is .Ok(_)
         assert g.pass(TEN_MS) == 0u32 && g.alpha() == 0.6f32 && g.pass(TEN_MS) == 1u32
         assert g.alpha() > 0.199f32 && g.alpha() < 0.201f32

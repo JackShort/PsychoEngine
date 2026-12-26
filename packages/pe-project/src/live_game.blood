@@ -29,9 +29,12 @@ priv const SECOND_NS: u64 = 1000000000u64
 /// and does not hurry after the clock.
 priv const MOST_PASSED_NS: u64 = 240000000u64
 
-pub struct LiveGame {
+/// `S` is the set of the plugins that its build has linked (`packages/world/src/plugin_contract.blood`).
+pub struct LiveGame<S> {
+    /// Says only which set it is. Every start makes its own.
+    like: S
     /// None until a project was started
-    run: Option<world.Run<world.StillModule, world.NoPlugins>>
+    run: Option<world.Run<world.StillModule, S>>
     /// The name of what runs, as whoever started or changed it calls it
     revision: str
     /// Time that has not become a tick yet, in sixtieths of a nanosecond, so nothing is ever rounded
@@ -61,18 +64,18 @@ priv fn refusal(code: str, message: str) -> Refusal {
     Refusal { code: code.clone(), message: message.clone(), issues: Vec.new<world.Issue>(), needs_restart: false }
 }
 
-/// One without a project yet.
-pub fn LiveGame.new() -> LiveGame {
+/// One without a project yet. `like` is any set of the build, and `world.NoPlugins {}` in one without plugins.
+pub fn LiveGame.new<S: world.PluginSet>(move like: S) -> LiveGame<S> {
     LiveGame {
-        run: .None, revision: "", carry: 0u64, fault: "", told: "", unstarted: Vec.new<world.SimEvent>(), goal: 0u32, goal_digest: ""
+        like: move like, run: .None, revision: "", carry: 0u64, fault: "", told: "", unstarted: Vec.new<world.SimEvent>(), goal: 0u32, goal_digest: ""
     }
 }
 
 /// Starts a project that was read already, for a player that has its files. Without a seed it is the
 /// project's own. One that cannot be played gives all its reasons with their places.
-pub fn LiveGame.start_read(mut g: LiveGame, r: world.Reading, seed: Option<u32>) -> Result<(), Vec<world.Issue>> {
+pub fn LiveGame.start_read<S: world.PluginSet>(mut g: LiveGame<S>, r: world.Reading, seed: Option<u32>) -> Result<(), Vec<world.Issue>> {
     if g.run is .Some(_) { return .Err([world.Issue { path: "game", message: "this player has a game already" }]) }
-    match move start_game(r, seed) {
+    match move start_game(r, seed, g.like) {
         .Ok(run) => {
             g.run = .Some(move run)
             .Ok(())
@@ -81,8 +84,19 @@ pub fn LiveGame.start_read(mut g: LiveGame, r: world.Reading, seed: Option<u32>)
     }
 }
 
+/// Lets go of the game, for another start. The build keeps its plugins, and they start anew with it.
+pub fn LiveGame.forget<S: world.PluginSet>(mut g: LiveGame<S>) {
+    g.run = .None
+    g.revision = ""
+    g.carry = 0u64
+    g.fault = ""
+    g.told = ""
+    g.goal = 0u32
+    g.goal_digest = ""
+}
+
 /// Lets the time that has passed go by in the game. Gives how many ticks that were.
-pub fn LiveGame.turn(mut g: LiveGame, passed_ns: u64) -> u32 {
+pub fn LiveGame.turn<S: world.PluginSet>(mut g: LiveGame<S>, passed_ns: u64) -> u32 {
     let due = g.pass(passed_ns)
     let gone = 0u32
     while gone < due && g.step() { gone += 1u32 }
@@ -91,7 +105,7 @@ pub fn LiveGame.turn(mut g: LiveGame, passed_ns: u64) -> u32 {
 
 /// Notes the time that has passed. Gives how many ticks are due, for a player that plays each of them
 /// itself with [[LiveGame.step]] or [[LiveGame.step_with]].
-pub fn LiveGame.pass(mut g: LiveGame, passed_ns: u64) -> u32 {
+pub fn LiveGame.pass<S: world.PluginSet>(mut g: LiveGame<S>, passed_ns: u64) -> u32 {
     if !g.is_running() || g.goal > 0u32 { return 0u32 }
     g.carry += std.num.min<u64>(passed_ns, MOST_PASSED_NS) * TICKS_A_SECOND
     let ticks = g.carry / SECOND_NS
@@ -100,12 +114,12 @@ pub fn LiveGame.pass(mut g: LiveGame, passed_ns: u64) -> u32 {
 }
 
 /// Plays one tick in which everything stays held as it is. False if the game stands still.
-pub fn LiveGame.step(mut g: LiveGame) -> bool { g.one_tick("") }
+pub fn LiveGame.step<S: world.PluginSet>(mut g: LiveGame<S>) -> bool { g.one_tick("") }
 
 /// Plays one tick with what the player does. `first` is whether it is the first since the offer was
 /// made: only that one gets what counts once. As in `main`, a tick is only told of a change, so the
 /// same play gives the same digest.
-pub fn LiveGame.step_with(mut g: LiveGame, offer: world.InputOffer, first: bool) -> bool {
+pub fn LiveGame.step_with<S: world.PluginSet>(mut g: LiveGame<S>, offer: world.InputOffer, first: bool) -> bool {
     let held = held_in(offer, first)
     if held == g.told { return g.one_tick("") }
     let played = g.one_tick(offer.text(first))
@@ -132,7 +146,7 @@ priv fn held_in(offer: world.InputOffer, first: bool) -> str {
 }
 
 /// `controls` is empty for a tick that is told nothing.
-priv fn LiveGame.one_tick(mut g: LiveGame, controls: str) -> bool {
+priv fn LiveGame.one_tick<S: world.PluginSet>(mut g: LiveGame<S>, controls: str) -> bool {
     if !g.is_running() { return false }
     let .Some(run) = g.run.take() else { return false }
     let before = run.state.tick
@@ -149,25 +163,25 @@ priv fn LiveGame.one_tick(mut g: LiveGame, controls: str) -> bool {
 }
 
 /// Whether time still changes something: the game was started, has not ended, and no tick failed.
-pub fn LiveGame.is_running(g: LiveGame) -> bool {
+pub fn LiveGame.is_running<S: world.PluginSet>(g: LiveGame<S>) -> bool {
     let .Some(run) = g.run else { return false }
     g.fault.is_empty() && run.state.result is .None
 }
 
 /// Why a tick failed, or nothing.
-pub fn LiveGame.why_stopped(g: LiveGame) -> str { g.fault.clone() }
+pub fn LiveGame.why_stopped<S: world.PluginSet>(g: LiveGame<S>) -> str { g.fault.clone() }
 
 /// The part of a tick that has passed since the last one, for a picture between two ticks. All of it
 /// if the game stands still, so that its last state is seen.
-pub fn LiveGame.alpha(g: LiveGame) -> f32 {
+pub fn LiveGame.alpha<S: world.PluginSet>(g: LiveGame<S>) -> f32 {
     if g.is_running() { (g.carry.to_f64() / SECOND_NS.to_f64()).to_f32() } else { 1.0f32 }
 }
 
 /// The tick that was played last
-pub fn LiveGame.tick(g: LiveGame) -> u32 { match g.run { .Some(run) => run.state.tick, .None => 0u32 } }
+pub fn LiveGame.tick<S: world.PluginSet>(g: LiveGame<S>) -> u32 { match g.run { .Some(run) => run.state.tick, .None => 0u32 } }
 
 /// The world as the last tick left it, to draw and to hear it.
-pub fn LiveGame.arcade(g: LiveGame) -> Option<view world.Arcade> {
+pub fn LiveGame.arcade<S: world.PluginSet>(g: LiveGame<S>) -> Option<view world.Arcade> {
     match g.run {
         .Some(run) => Option<view world.Arcade>.Some(run.state.play)
         .None => Option<view world.Arcade>.None
@@ -175,24 +189,24 @@ pub fn LiveGame.arcade(g: LiveGame) -> Option<view world.Arcade> {
 }
 
 /// The log of all that has happened, the oldest first. It only grows.
-pub fn LiveGame.events(g: LiveGame) -> [world.SimEvent] {
+pub fn LiveGame.events<S: world.PluginSet>(g: LiveGame<S>) -> [world.SimEvent] {
     match g.run { .Some(run) => run.events.view_of(), .None => g.unstarted.view_of() }
 }
 
 /// The digest of the state, the same as `run.inspect` gives at this tick, or nothing.
-pub fn LiveGame.digest(g: LiveGame) -> str { match g.run { .Some(run) => run.digest(), .None => "" } }
+pub fn LiveGame.digest<S: world.PluginSet>(g: LiveGame<S>) -> str { match g.run { .Some(run) => run.digest(), .None => "" } }
 
-pub fn LiveGame.has_started(g: LiveGame) -> bool { g.run is .Some(_) }
+pub fn LiveGame.has_started<S: world.PluginSet>(g: LiveGame<S>) -> bool { g.run is .Some(_) }
 
 /// How long it is until the next tick, for whoever waits meanwhile. A second if none will come.
-pub fn LiveGame.next_tick_ns(g: LiveGame) -> u64 {
+pub fn LiveGame.next_tick_ns<S: world.PluginSet>(g: LiveGame<S>) -> u64 {
     let .Some(run) = g.run else { return SECOND_NS }
     if !g.fault.is_empty() || run.state.result is .Some(_) { return SECOND_NS }
     (SECOND_NS - g.carry + TICKS_A_SECOND - 1u64) / TICKS_A_SECOND
 }
 
 /// Follows a message and gives the answer to it. Also what cannot be followed gets one.
-pub fn LiveGame.answer(mut g: LiveGame, message: str) -> str {
+pub fn LiveGame.answer<S: world.PluginSet>(mut g: LiveGame<S>, message: str) -> str {
     let m = std.json.Value.parse(message) catch {
         _ => return refused_json("", refusal("bad_message", "a message needs to be a JSON object"))
     }
@@ -222,7 +236,7 @@ pub fn LiveGame.answer(mut g: LiveGame, message: str) -> str {
 }
 
 /// Starts the project of a message. One that cannot be played gives all its reasons with their places.
-priv fn LiveGame.start(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusal> {
+priv fn LiveGame.start<S: world.PluginSet>(mut g: LiveGame<S>, m: std.json.Value) -> Result<str, Refusal> {
     if g.run is .Some(_) { return .Err(refusal("already_started", "this player has a game already")) }
     let files = files_in(m)?
     let seed = whole_in(m, "seed")?
@@ -241,7 +255,7 @@ priv fn LiveGame.start(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusa
 }
 
 /// Goes on with another state of the project.
-priv fn LiveGame.change(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusal> {
+priv fn LiveGame.change<S: world.PluginSet>(mut g: LiveGame<S>, m: std.json.Value) -> Result<str, Refusal> {
     let .Some(run) = g.run.take() else { return .Err(refusal("not_started", "this player has no game yet")) }
     let stands = !g.fault.is_empty() || (run.state.result is .Some(_))
     let done = change_run(mut run, m, g.revision, stands)
@@ -251,7 +265,7 @@ priv fn LiveGame.change(mut g: LiveGame, m: std.json.Value) -> Result<str, Refus
 }
 
 /// Leaves the run as it is unless it succeeds: `swap_scene` builds the new world beside the old one.
-priv fn change_run(mut run: world.Run<world.StillModule, world.NoPlugins>, m: std.json.Value, revision: str, stands: bool) -> Result<str, Refusal> {
+priv fn change_run<S: world.PluginSet>(mut run: world.Run<world.StillModule, S>, m: std.json.Value, revision: str, stands: bool) -> Result<str, Refusal> {
     let from = text_in(m, "from")
     if from != revision {
         return .Err(refusal("live_revision_changed", "The game runs '${revision}' and not '${from}'. Look at what has changed, and send the change again from there"))
@@ -268,7 +282,7 @@ priv fn change_run(mut run: world.Run<world.StillModule, world.NoPlugins>, m: st
     }
     let .Some(before) = run.template() else { return .Err(refusal("not_started", "this game knows no project")) }
     let next = game_project(files_in(m)?)
-    let change = SceneChange.between(before, next, mode)
+    let change = SceneChange.between(before, next, mode, run.plugins)
     if !change.stops.is_empty() { return .Err(not_taken(change.stops, change.needs_restart)) }
     let baked = "[]"
     if !change.is_empty {
@@ -329,7 +343,7 @@ priv fn ops_text(ops: Vec<world.SettledPoseOp>) -> str {
 }
 
 /// How the game stands. The digest is the one that `run.inspect` gives at the same tick.
-priv fn LiveGame.look(g: LiveGame) -> Result<str, Refusal> {
+priv fn LiveGame.look<S: world.PluginSet>(g: LiveGame<S>) -> Result<str, Refusal> {
     let .Some(run) = g.run else { return .Err(refusal("not_started", "this player has no game yet")) }
     let jb = world.JsonBuf.with_capacity(256u64)
     jb.push_raw("{\"state\":")

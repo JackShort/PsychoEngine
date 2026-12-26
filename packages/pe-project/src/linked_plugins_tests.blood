@@ -1,0 +1,132 @@
+/// A running game in a build with a plugin.
+namespace pe_project
+
+/// The set of a build with one plugin. It counts the ticks from the number that the project gives it, and
+/// pushes the crate in the third one.
+priv struct TickCounter { count: u32 }
+
+priv fn no_number(path: str) -> Vec<world.Issue> { [world.Issue { path: path.clone(), message: "the counter needs a number to start from" }] }
+
+impl world.PluginSet for TickCounter {
+    fn start(_like: TickCounter, project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<TickCounter, Vec<world.Issue>> {
+        let config = match project.game.plugin_configs.get_view("counter") { .Some(text) => text.to_owned(), .None => "null" }
+        let from = std.num.parse_u64(config) catch { _ => return .Err(no_number("game.pluginConfigs.counter")) }
+        .Ok(TickCounter { count: from.to_u32() })
+    }
+
+    fn duplicate(s: TickCounter) -> TickCounter { TickCounter { count: s.count } }
+
+    fn run(
+        mut s: TickCounter, phase: pe_plugin.SimPhase, at: world.PluginTick, _terrain: world.Terrain,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) -> Result<(), str> {
+        if !(phase is .PrePhysics) { return .Ok(()) }
+        s.count += 1u32
+        if at.tick == 3u32 { physics.apply("crate", .Velocity { v: [1.0f32, 0.0f32, 0.0f32] })? }
+        .Ok(())
+    }
+
+    fn refresh(mut _s: TickCounter, _terrain: world.Terrain, _physics: world.Physics, _poses: world.Poses) -> Result<(), str> { .Ok(()) }
+
+    fn step_physics(_s: TickCounter, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: TickCounter) -> pe_plugin.PluginStateStore {
+        let text = "${s.count}"
+        let bytes: [u8] = text
+        let own = Vec.with_capacity<u8>(bytes.len())
+        for i in 0u64..bytes.len() { own.push(bytes[i]) }
+        let out = pe_plugin.PluginStateStore.new()
+        out.put_bytes("counter", move own)
+        out
+    }
+
+    fn query(
+        _s: TickCounter, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+
+    fn query_rows(
+        _s: TickCounter, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut _s: TickCounter, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        mut _physics: world.Physics, mut _poses: world.Poses,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+}
+
+priv const LIMIT_OF_FIRST: str = "\"tickLimit\": 600,"
+
+/// The message that starts the first game with a number for the counter.
+priv fn counted_message(from: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    first_game_message("game.json", LIMIT_OF_FIRST, "${LIMIT_OF_FIRST}\"pluginConfigs\":{\"counter\":${from}},")
+        .replace("\"op\":\"start\",", "\"op\":\"start\",\"revision\":\"a\",")
+}
+
+/// The message that gives the running game another number.
+priv fn counted_change(from: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    counted_message(from).replace("\"op\":\"start\",\"revision\":\"a\",", "\"op\":\"change\",\"from\":\"a\",\"to\":\"b\",")
+}
+
+priv fn counted_game() -> LiveGame<TickCounter> needs { std.sys.Fs, std.test.Asserts } {
+    let g = LiveGame.new(TickCounter { count: 0u32 })
+    assert g.answer(counted_message("5")).contains("\"ok\":true")
+    g
+}
+
+priv fn count_of(g: LiveGame<TickCounter>) -> u32 { match g.run { .Some(run) => run.plugins.count, .None => 0u32 } }
+
+/// How far the crate has been pushed
+priv fn pushed(g: LiveGame<TickCounter>) -> f32 {
+    let .Some(run) = g.run else { return 0.0f32 }
+    match run.state.play.physics.pose("crate") { .Some(p) => p.translation[0u64], .None => 0.0f32 }
+}
+
+test "a game runs the plugins that its build has, and goes on with them from a recording" {
+    provide { std.sys.SystemFs } {
+        let g = counted_game()
+        assert count_of(g) == 5u32
+        for _ in 0u32..10u32 { assert g.step() }
+        assert count_of(g) == 15u32 && pushed(g) > 0.05f32
+        let again = counted_game()
+        assert again.reopen(g.record()) is .Ok(_)
+        assert again.catch_up(20u32) == Result<bool, str>.Ok(true)
+        assert again.digest() == g.digest() && count_of(again) == 15u32 && pushed(again) == pushed(g)
+    }
+}
+
+test "a build says which plugins it cannot start" {
+    provide { std.sys.SystemFs } {
+        let without = LiveGame.new(world.NoPlugins {})
+        assert without.answer(counted_message("5")).contains("\"code\":\"project_not_playable\"")
+        let g = LiveGame.new(TickCounter { count: 0u32 })
+        assert g.answer(counted_message("true")).contains("{\"path\":\"game.pluginConfigs.counter\",\"message\":\"the counter needs a number to start from\"}")
+        assert !g.has_started()
+    }
+}
+
+test "a change keeps the states of the plugins, or is not taken if one could not start with it" {
+    provide { std.sys.SystemFs } {
+        let g = counted_game()
+        for _ in 0u32..10u32 { assert g.step() }
+        let refused = g.answer(counted_change("true"))
+        assert refused.contains("\"code\":\"incompatible_live_update\"") && refused.contains("\"needsRestart\":false")
+        assert refused.contains("\"path\":\"game.pluginConfigs.counter\"") && count_of(g) == 15u32
+        assert g.answer(counted_change("70")).contains("\"ok\":true") && count_of(g) == 15u32
+        assert g.step() && count_of(g) == 16u32
+    }
+}
+
+test "a game that is let go starts anew with its plugins" {
+    provide { std.sys.SystemFs } {
+        let g = counted_game()
+        for _ in 0u32..4u32 { assert g.step() }
+        g.forget()
+        assert !g.has_started() && g.tick() == 0u32 && !g.step()
+        assert g.answer(counted_message("8")).contains("\"ok\":true") && count_of(g) == 8u32
+        assert g.step() && count_of(g) == 9u32 && g.tick() == 1u32
+    }
+}

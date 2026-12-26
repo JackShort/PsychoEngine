@@ -30,7 +30,7 @@ fn sounds_of_game(p: world.Project) -> sound.SoundPlan {
 
 /// Where the camera of the game listens. The volume of a cutscene and the tension of the music come
 /// with what scripts say about them, which no script does here yet.
-fn heard_from(g: pe_project.LiveGame) -> sound.SoundScene {
+fn heard_from<S: world.PluginSet>(g: pe_project.LiveGame<S>) -> sound.SoundScene {
     let .Some(a) = g.arcade() else { return sound.SoundScene.new() }
     let wide = |v: [f32; 3]| -> [f64; 3] { [v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64()] }
     let ear = sound.Ear.new(wide(a.camera.eye), wide(a.camera.target))
@@ -56,9 +56,9 @@ fn LogReader.news(mut r: LogReader, events: [world.SimEvent]) -> Vec<sound.Sound
 }
 
 /// A game with its sound
-struct PlayedGame {
+struct PlayedGame<S> {
     name: str
-    game: pe_project.LiveGame
+    game: pe_project.LiveGame<S>
     log: LogReader
     /// What the sound was told last
     phase: sound.SoundPhase
@@ -67,7 +67,7 @@ struct PlayedGame {
 }
 
 /// What the sound has to know of it
-fn PlayedGame.phase_now(p: PlayedGame) -> sound.SoundPhase {
+fn PlayedGame.phase_now<S: world.PluginSet>(p: PlayedGame<S>) -> sound.SoundPhase {
     if !p.game.has_started() { return .Menu }
     if p.is_playing() { return .Playing }
     if p.paused { return .Paused }
@@ -75,7 +75,7 @@ fn PlayedGame.phase_now(p: PlayedGame) -> sound.SoundPhase {
 }
 
 /// Lets the sound know that a game begins here.
-fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+fn PlayedGame.begin<S: world.PluginSet>(mut p: PlayedGame<S>, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     if !p.game.has_started() { return }
     // What the log has already is not heard.
     let _ = p.log.news(p.game.events())
@@ -85,12 +85,12 @@ fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.
 
 /// Lets the last tick be heard. The sounds that the game has started by name come first: those that are
 /// not told before a tick end with it.
-priv fn PlayedGame.sound_tick(p: PlayedGame, mut speaker: SoundOutput, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+priv fn PlayedGame.sound_tick<S: world.PluginSet>(p: PlayedGame<S>, mut speaker: SoundOutput, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
     if p.game.arcade() is .Some(a) { speaker.set_named(named_sounds(a.named_sounds)) }
     speaker.tick(p.game.tick(), heard_from(p.game), news, jumped)
 }
 
-priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+priv fn PlayedGame.tell_phase<S: world.PluginSet>(mut p: PlayedGame<S>, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     let now = p.phase_now()
     if now == p.phase { return }
     p.phase = now
@@ -106,7 +106,7 @@ struct PlayedTurn {
 
 /// Notes that `passed_ns` have gone by. The ticks that are due are played with [[PlayedGame.play_tick]].
 /// `locked` is whether the game has the mouse.
-fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, locked: bool) -> PlayedTurn {
+fn PlayedGame.begin_turn<S: world.PluginSet>(mut p: PlayedGame<S>, passed_ns: u64, mut devices: DeviceInput, locked: bool) -> PlayedTurn {
     let due = if p.is_playing() { p.game.pass(passed_ns) } else { 0u32 }
     let offer = if due > 0u32 {
         devices.offer(true, false, locked)
@@ -117,7 +117,7 @@ fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceI
 }
 
 /// Plays the next tick of a turn and lets it be heard. False if none is left.
-fn PlayedGame.play_tick(mut p: PlayedGame, mut t: PlayedTurn, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+fn PlayedGame.play_tick<S: world.PluginSet>(mut p: PlayedGame<S>, mut t: PlayedTurn, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
     if t.played == t.due || !p.game.step_with(t.offer, t.played == 0u32) { return false }
     t.played += 1u32
     let news = p.log.news(p.game.events())
@@ -126,7 +126,7 @@ fn PlayedGame.play_tick(mut p: PlayedGame, mut t: PlayedTurn, mut speaker: Sound
 }
 
 /// Ends a turn. Without a tick the presses wait for the next one.
-fn PlayedGame.end_turn(mut p: PlayedGame, t: PlayedTurn, mut devices: DeviceInput, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+fn PlayedGame.end_turn<S: world.PluginSet>(mut p: PlayedGame<S>, t: PlayedTurn, mut devices: DeviceInput, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     if t.played > 0u32 { devices.input.commit() }
     p.tell_phase(mut speaker)
 }
@@ -141,8 +141,9 @@ fn closes_player(ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
     ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE
 }
 
-/// Plays the project in `root` until its window is closed. Gives how many pictures there were.
-pub fn play_project(root: str, cli: DesktopCli) -> Result<u32, str>
+/// Plays the project in `root` until its window is closed. Gives how many pictures there were. `like` is
+/// any set of the plugins that the player was built with, see `pe_project.start_game`.
+pub fn play_project<S: world.PluginSet>(root: str, cli: DesktopCli, move like: S) -> Result<u32, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let read = read_folder(root)
     if read.project.scene.entities.is_empty() {
@@ -151,7 +152,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, 
     let name = read.project.game.name.clone()
 
     // First what cannot be played, so that the window opens with its last title.
-    let game = pe_project.LiveGame.new()
+    let game = pe_project.LiveGame.new(move like)
     let stops = match move game.start_read(read, .None) { .Ok(_) => Vec.new<str>(), .Err(why) => issue_lines(why) }
     if stops.len() > 0u64 { std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(stops, "\n")}") }
 
@@ -203,7 +204,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, 
                 } else {
                     kept.turned_back()
                 }
-                game = pe_project.LiveGame.new()
+                game.forget()
                 if game.start_read(read, .None) is .Err(why) { return .Err(std.text.join(issue_lines(why), "\n")) }
             }
         }
@@ -239,7 +240,7 @@ struct PlayCount {
 }
 
 /// What the window is called now
-fn PlayCount.title(c: PlayCount, played: PlayedGame) -> str { if c.fault.is_empty() { played.title() } else { "${played.name} - ${c.fault}" } }
+fn PlayCount.title<S: world.PluginSet>(c: PlayCount, played: PlayedGame<S>) -> str { if c.fault.is_empty() { played.title() } else { "${played.name} - ${c.fault}" } }
 
 enum PlayEnd {
     Closed
@@ -248,7 +249,7 @@ enum PlayEnd {
 }
 
 /// Plays until the window is closed. A card that is lost is opened again.
-priv fn play_over_losses(
+priv fn play_over_losses<S: world.PluginSet>(
     root: str,
     p: world.Project,
     cli: DesktopCli,
@@ -257,7 +258,7 @@ priv fn play_over_losses(
     mut shown: GamePicture,
     mut devices: DeviceInput,
     mut hold: MouseHold,
-    mut played: PlayedGame,
+    mut played: PlayedGame<S>,
     mut kept: KeptGame,
     mut speaker: SoundOutput,
 ) -> Result<u32, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
@@ -294,7 +295,7 @@ priv fn play_over_losses(
 }
 
 /// Takes what came from the window, or waits up to `wait_ms` for something. False if the player is to end.
-fn hear_window(wait_ms: i32, locked: bool, mut window: GameWindow, mut devices: DeviceInput, mut played: PlayedGame, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+fn hear_window<S: world.PluginSet>(wait_ms: i32, locked: bool, mut window: GameWindow, mut devices: DeviceInput, mut played: PlayedGame<S>, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
     let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
     let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, wait_ms)
     let now = std.perf.now_ns()
@@ -310,7 +311,7 @@ fn hear_window(wait_ms: i32, locked: bool, mut window: GameWindow, mut devices: 
 }
 
 /// The loop itself, with one card
-priv fn play_until_closed(
+priv fn play_until_closed<S: world.PluginSet>(
     max_frames: u32,
     mut count: PlayCount,
     mut window: GameWindow,
@@ -318,7 +319,7 @@ priv fn play_until_closed(
     mut shown: GamePicture,
     mut devices: DeviceInput,
     mut hold: MouseHold,
-    mut played: PlayedGame,
+    mut played: PlayedGame<S>,
     mut kept: KeptGame,
     mut speaker: SoundOutput,
 ) -> Result<PlayEnd, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
