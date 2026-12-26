@@ -7,7 +7,7 @@
 /// - Concurrent Unix-socket + HTTP/1.1 client multiplexing in one non-blocking `Poll` reactor
 /// - Framed daemon envelopes (`api: 1`), direct JSON-RPC 2.0 MCP calls, CLI forwarding (`daemon.cli`),
 ///   live `/api/status`, `/api/mcp`, `/api/rpc`, `/api/shutdown`, and binary `.wasm`/`.js`/`.mjs` serving
-/// - Optional live SQLite WAL persistence (`engine.SqliteProjectStore`) synced on mutations & checkpointed on shutdown.
+/// - `engine.SqliteProjectStore`: every request that changes the project is on the disk before its answer.
 namespace pe
 
 priv const POLL_TOKEN_UNIX_LISTENER: u64 = 1u64
@@ -209,6 +209,8 @@ priv fn build_daemon_status_json(
             jb.push_str(db.journal_mode)
             jb.push_raw(",\"dbPath\":")
             jb.push_str(db.db_path)
+            jb.push_raw(",\"notices\":")
+            jb.push_raw(db.notices_json())
         }
         .None => jb.push_bool(false)
     }
@@ -322,6 +324,34 @@ priv fn execute_resident_cli_op(
     }
 }
 
+priv fn fault_envelope(actor: str, id_json: str, schema: str, op_name: str, f: engine.EngineFault) -> str {
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"schema\":")
+    jb.push_str(schema)
+    jb.push_raw(",\"error\":")
+    jb.push_raw(f.to_envelope_json(op_name))
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Saves what a request has changed. Its answer must be this error if there is one: a request that
+/// is not on the disk has not succeeded.
+priv fn save_changes(
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    svc: engine.EngineService,
+) -> Option<engine.EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    match sqlite_db {
+        .Some(db) => match db.sync_from_external(svc.store) { .Ok(_) => .None, .Err(f) => .Some(f) }
+        .None => .None
+    }
+}
+
 /// Handles one framed Unix-socket or `/api/rpc` request against the resident daemon.
 /// Returns `(response_json_opt, should_shutdown)`.
 priv fn dispatch_daemon_message(
@@ -335,15 +365,15 @@ priv fn dispatch_daemon_message(
     sqlite_db: Option<engine.SqliteProjectStore>,
     requests_served: u64,
     active_conns: u64,
-) -> (Option<str>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (Option<str>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     let trimmed = raw_line.trim()
     if trimmed.len() == 0u64 { return (.None, false) }
 
     // 1. Direct JSON-RPC 2.0 MCP message (single request or batch array)
     if trimmed.starts_with("[") || trimmed.contains("\"jsonrpc\"") {
         let reply = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), trimmed)
-        if sqlite_db is .Some(db) {
-            let _ = db.sync_from_external(svc.store)
+        if save_changes(sqlite_db, svc) is .Some(f) {
+            return (.Some(engine.mcp_fault_reply(trimmed, f)), false)
         }
         return (reply, false)
     }
@@ -376,6 +406,9 @@ priv fn dispatch_daemon_message(
             .Err(_) => Vec.new<str>()
         }
         let (code, j_opt, t_opt) = execute_resident_cli_op(mut svc, bundle, reg_summary, argv.view_of())
+        if save_changes(sqlite_db, svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
         let jb = engine.JsonOut.with_capacity(512u64)
         jb.push_raw("{\"api\":")
         jb.push_u64(engine.ENGINE_API.to_u64())
@@ -392,15 +425,15 @@ priv fn dispatch_daemon_message(
         jb.push_raw(",\"text\":")
         match t_opt { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
         jb.push_raw("}}")
-        if sqlite_db is .Some(db) {
-            let _ = db.sync_from_external(svc.store)
-        }
         return (.Some(jb.into_str()), false)
     }
 
     // Plugin command via daemon envelope
     if svc.plugins.commands.contains(op_name) {
         let pres = svc.call_plugin<StockPluginBundle>(bundle, op_name, args_json)
+        if save_changes(sqlite_db, svc) is .Some(f) {
+            return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
+        }
         let jb = engine.JsonOut.with_capacity(256u64)
         jb.push_raw("{\"api\":")
         jb.push_u64(engine.ENGINE_API.to_u64())
@@ -420,8 +453,8 @@ priv fn dispatch_daemon_message(
 
     // Built-in engine service op
     let reply = engine.handle_daemon_envelope(mut svc, trimmed)
-    if sqlite_db is .Some(db) {
-        let _ = db.sync_from_external(svc.store)
+    if save_changes(sqlite_db, svc) is .Some(f) {
+        return (.Some(fault_envelope(svc.actor, id_json, schema, op_name, f)), false)
     }
     (.Some(reply), false)
 }
@@ -461,7 +494,7 @@ priv fn dispatch_http_request(
     sqlite_db: Option<engine.SqliteProjectStore>,
     requests_served: u64,
     active_conns: u64,
-) -> (std.bytes.Bytes, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (std.bytes.Bytes, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     let head_only = req.method == "HEAD"
     let clean_path = engine.strip_http_query(req.path)
 
@@ -481,9 +514,8 @@ priv fn dispatch_http_request(
             .Some(r) => r
             .None => "{\"ok\":true,\"notification\":true}"
         }
-        if sqlite_db is .Some(db) {
-            let _ = db.sync_from_external(svc.store)
-        }
+        let unsaved = save_changes(sqlite_db, svc)
+        if unsaved is .Some(f) { reply = engine.mcp_fault_reply(req.body, f) }
         let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", reply)
         return (engine.encode_http_binary_response(resp, head_only), false)
     }
@@ -616,7 +648,10 @@ pub fn run_resident_daemon(
     bundle: StockPluginBundle,
     reg_summary: PluginRegistrationSummary,
 ) -> Result<DaemonRunReport, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    pe.ffi.sqlite.SqliteRaw,
+} {
     if (opts.socket_path is .None) && (opts.http_port is .None) {
         return .Err(engine.EngineFault.new("invalid_request", "specify --socket <path> and/or --http <port>"))
     }
@@ -624,7 +659,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, st
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
         .Some(pdir) => {
-            let db = engine.SqliteProjectStore.open(pdir, .None, svc.actor, .Normal)?
+            let db = engine.SqliteProjectStore.open(pdir, .None, svc.actor, .Full)?
             svc.store = db.store.clone_store()
             .Some(move db)
         }
@@ -957,11 +992,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, st
     cleanup_unix_daemon_files(opts.socket_path)
 
     let has_wal = false
+    let unsaved = save_changes(sqlite_db, svc)
     if sqlite_db is .Some(db) {
         has_wal = true
-        let _ = db.sync_from_external(svc.store)
         let _ = db.wal_checkpoint()
+        db.close()
     }
+    if unsaved is .Some(f) { return .Err(f) }
 
     .Ok(DaemonRunReport {
         socket_path: match opts.socket_path { .Some(s) => .Some(s.clone()), .None => .None }

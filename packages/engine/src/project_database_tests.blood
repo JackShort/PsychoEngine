@@ -1,0 +1,228 @@
+/// The database beside the project's files: what happens when something else has changed either.
+namespace engine
+
+const DB_TEST_DIR: str = "/tmp/pe-engine-test-project-db"
+
+fn new_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${DB_TEST_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+    assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
+    assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
+    root
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+fn get(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+fn opened(root: str) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    SqliteProjectStore.open(root, .None, "alice", .Full)
+}
+
+/// So that the body of a test can hand on an error with `?`.
+fn passed(outcome: Result<(), EngineFault>) needs { std.test.Asserts } {
+    match outcome {
+        .Ok(_) => assert true
+        .Err(f) => std.test.assert_eq("error", "${f.code}: ${f.message}", "")
+    }
+}
+
+fn add_entity(mut db: SqliteProjectStore, name: str) -> Result<Revision, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
+    let head = db.store.branch_head("main")?
+    let next = db.store.read_revision(head)?
+    next.scene.entities.push(EntityDoc.new(name, name))
+    db.commit_tree(sess, head, .None, next, "add ${name}")
+}
+
+test "a project keeps the history of the Rust version as it is" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(keeps_the_rust_history()) }
+}
+
+fn keeps_the_rust_history() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("rust")
+    let journal = "${root}/.engine/journal.sqlite"
+    put(journal, "SQLite format 3 CREATE TABLE revisions(")
+    let db = opened(root)?
+    assert db.db_path == "${root}/.engine/venom.sqlite"
+    assert db.notices.is_empty()
+    assert add_entity(mut db, "tower") is .Ok(_)
+    db.close()
+    assert get(journal) == "SQLite format 3 CREATE TABLE revisions("
+    assert !(std.sys.Fs.exists("${journal}-wal") catch { _ => true })
+    assert !(std.sys.Fs.exists("${journal}-shm") catch { _ => true })
+    .Ok(())
+}
+
+test "work goes on after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(goes_on_after_a_restart()) }
+}
+
+fn goes_on_after_a_restart() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("restart")
+    let db = opened(root)?
+    let first = db.store.branch_head("main")?
+    let made = add_entity(mut db, "tower")?
+    db.close()
+    let again = opened(root)?
+    // What was missing is still missing, not an empty name.
+    match again.store.branches.get_view("main") { .Some(b) => assert b.owner is .None, .None => assert false }
+    match again.store.revisions.get_view(first) { .Some(r) => assert r.parent is .None, .None => assert false }
+    let next = add_entity(mut again, "gate")?
+    match next.parent { .Some(p) => assert p == made.id, .None => assert false }
+    assert next.merged is .None
+    again.close()
+    .Ok(())
+}
+
+test "a history that an earlier build of this version opened is named" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(names_an_opened_history()) }
+}
+
+fn names_an_opened_history() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let files: [str; 2] = ["journal.sqlite", "journal.sqlite-wal"]
+    for i in 0u64..files.len() {
+        let root = new_project("opened-${i}")
+        put("${root}/.engine/journal.sqlite", "SQLite format 3")
+        // Past the first part that is read, and across the edge to the second.
+        let long = Vec.filled<u8>(1048570u64, 32u8)
+        let mark: [u8] = "CREATE TABLE branch_stacks("
+        long.push_bytes(mark)
+        assert (try std.sys.Fs.write("${root}/.engine/${files[i]}", move long)).is_ok()
+        let db = opened(root)?
+        assert db.notices.len() == 1u64
+        assert db.notices[0u64].code == "rust_history_opened"
+        db.close()
+    }
+    .Ok(())
+}
+
+test "files that changed outside become a revision" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(takes_changed_files()) }
+}
+
+fn takes_changed_files() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("changed")
+    let db = opened(root)?
+    let first = db.store.branch_head("main")?
+    db.close()
+
+    // Nothing has changed.
+    let same = opened(root)?
+    assert same.notices.is_empty()
+    assert same.store.branch_head("main") == .Ok(first.clone())
+    same.close()
+
+    put("${root}/scripts/door.venom", "pub fn run(s: str, _i: str) -> Result<str, str> { .Ok(s) }")
+    let next = opened(root)?
+    assert next.notices.len() == 1u64
+    assert next.notices[0u64].code == "files_imported"
+    assert next.notices[0u64].paths.len() == 1u64
+    assert next.notices[0u64].paths[0u64] == "scripts/door.venom"
+    let head = next.store.branch_head("main")?
+    assert head != first
+    let taken = next.store.read_revision(head)?
+    assert taken.scripts.contains("door")
+    next.close()
+
+    // It is saved, and the next start finds nothing new.
+    let last = opened(root)?
+    assert last.notices.is_empty()
+    assert last.store.branch_head("main") == .Ok(head)
+    last.close()
+    .Ok(())
+}
+
+test "a changed file that this version does not read is named too" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(names_an_unread_file()) }
+}
+
+fn names_an_unread_file() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("unread")
+    let db = opened(root)?
+    let first = db.store.branch_head("main")?
+    db.close()
+    put("${root}/scripts/old.psy", "return 1")
+    let next = opened(root)?
+    assert next.notices.len() == 1u64
+    assert next.notices[0u64].paths[0u64] == "scripts/old.psy"
+    assert next.store.branch_head("main") == .Ok(first)
+    next.close()
+    .Ok(())
+}
+
+test "changes on both sides are named and neither is overwritten" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(names_both_sides()) }
+}
+
+fn names_both_sides() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("both")
+    let db = opened(root)?
+    assert add_entity(mut db, "tower") is .Ok(_)
+    let mine = db.store.branch_head("main")?
+    db.close()
+    put("${root}/scripts/door.venom", "// theirs")
+    // At every start, until somebody decides.
+    for _ in 0u64..2u64 {
+        let next = opened(root)?
+        assert next.notices.len() == 1u64
+        assert next.notices[0u64].code == "files_differ"
+        assert next.store.branch_head("main") == .Ok(mine.clone())
+        next.close()
+    }
+    assert get("${root}/scripts/door.venom") == "// theirs"
+    .Ok(())
+}
+
+test "a second program cannot overwrite what the first has saved" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(refuses_the_second_program()) }
+}
+
+fn refuses_the_second_program() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("two")
+    let first = opened(root)?
+    // One that only looks does not count.
+    let looks = opened(root)?
+    assert looks.sync_store() is .Ok(())
+    looks.close()
+    assert add_entity(mut first, "before") is .Ok(_)
+
+    let second = opened(root)?
+    assert add_entity(mut second, "second") is .Ok(_)
+    let saved = second.store.branch_head("main")?
+    for _ in 0u64..2u64 {
+        match add_entity(mut first, "first") {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "project_in_use"
+        }
+    }
+    first.close()
+    second.close()
+    let last = opened(root)?
+    assert last.store.branch_head("main") == .Ok(saved)
+    last.close()
+    .Ok(())
+}
+
+test "a database of a newer version is refused and stays as it is" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { passed(refuses_a_newer_database()) }
+}
+
+fn refuses_a_newer_database() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = new_project("newer")
+    let db = opened(root)?
+    assert pe.ffi.sqlite.run(db.handle, "PRAGMA user_version=99;") is .Ok(_)
+    db.close()
+    for _ in 0u64..2u64 {
+        match SqliteProjectStore.open(root, .None, "alice", .Full) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "newer_project"
+        }
+    }
+    .Ok(())
+}

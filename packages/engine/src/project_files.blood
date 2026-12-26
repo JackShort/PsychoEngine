@@ -1,0 +1,116 @@
+/// What a project looks like on the disk: which of its files have changed since they were read, and
+/// whether its Rust history was opened by an earlier build of this version.
+namespace engine
+
+/// Something that whoever opens a project should know.
+pub struct StoreNotice {
+    pub code: str
+    pub message: str
+    pub paths: Vec<str>
+}
+
+priv const SINGLE_FILES: [str; 5] = ["game.json", "game.lock", "ui/game.jsx", "ui/game.css", "ui/config.json"]
+
+/// The same files as the Rust version watches (`crates/engine/src/source.rs`), and `.venom` scripts.
+priv const FILE_KINDS: [(str, str); 10] = [
+    ("scenes", ".scene.json"), ("kits", ".json"), ("scripts", ".psy"), ("scripts", ".venom"), ("routes", ".json"),
+    ("documents", ".json"), ("assets", ".asset.json"), ("material-functions", ".json"), ("materials", ".json"),
+    ("material-instances", ".json"),
+]
+
+/// Path and digest of every file of a project. The digest is of the bytes on the disk, so a change
+/// in a value that the reader drops is seen too.
+pub fn project_file_digests(root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..SINGLE_FILES.len() {
+        let rel = SINGLE_FILES[i]
+        let there = std.sys.Fs.exists("${root}/${rel}") catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "cannot look for '${rel}' of the project"))
+        }
+        if there {
+            let _ = out.insert(rel.clone(), file_digest(root, rel)?)
+        }
+    }
+    for i in 0u64..FILE_KINDS.len() {
+        let dir = FILE_KINDS[i].0
+        let suffix = FILE_KINDS[i].1
+        let full = "${root}/${dir}"
+        let there = std.sys.Fs.exists(full) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "cannot look for '${dir}' of the project"))
+        }
+        if !there { continue }
+        let entries = std.sys.Fs.list(full) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to list '${full}'"))
+        }
+        for j in 0u64..entries.len() {
+            if !(entries[j].kind is .File) || !entries[j].name.ends_with(suffix) { continue }
+            let rel = "${dir}/${entries[j].name}"
+            let digest = file_digest(root, rel)?
+            let _ = out.insert(rel, digest)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn file_digest(root: str, rel: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("${root}/${rel}") catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to read '${rel}' of the project"))
+    }
+    .Ok(pe_codec.digest(raw.view_of()))
+}
+
+/// Paths that are new, gone or different.
+pub fn changed_files(before: pe_codec.SortedMap<str>, after: pe_codec.SortedMap<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..after.len() {
+        if after.key_at(i) is .Some(path) && after.val_at_view(i) is .Some(digest) {
+            let same = match before.get_view(path) { .Some(old) => old == digest, .None => false }
+            if !same { out.push(path.to_owned()) }
+        }
+    }
+    for i in 0u64..before.len() {
+        if before.key_at(i) is .Some(path) {
+            if !after.contains(path) { out.push(path.to_owned()) }
+        }
+    }
+    out
+}
+
+/// This table is only in a database that this version has opened.
+priv const OWN_TABLE: str = "CREATE TABLE branch_stacks("
+
+/// Builds of this version before `venom.sqlite` wrote into the history of the Rust version, which
+/// refuses their data. This only looks for their table in the bytes, since opening a database can
+/// change it.
+pub fn rust_history_notice(root: str) -> Option<StoreNotice> needs { std.sys.Fs } {
+    let path = "${root}/.engine/journal.sqlite"
+    if !file_holds(path, OWN_TABLE) && !file_holds("${path}-wal", OWN_TABLE) { return .None }
+    let paths = Vec.new<str>()
+    paths.push(".engine/journal.sqlite")
+    .Some(StoreNotice {
+        code: "rust_history_opened"
+        message: "`${path}` was opened by an earlier build of this version. The Rust version may refuse it. Nothing in it was changed now. The files of the project are complete."
+        paths: move paths
+    })
+}
+
+/// A file that cannot be read does not hold it: a project without a history is the usual case. The
+/// file can be gigabytes, so it is read in parts that overlap.
+priv fn file_holds(path: str, wanted: str) -> bool needs { std.sys.Fs } {
+    let needle: [u8] = wanted
+    let part: u64 = 1048576u64
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return false }
+    let buf = std.bytes.Bytes.with_capacity(part)
+    let at: u64 = 0u64
+    let found = false
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, part, mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n < needle.len() { break }
+        if std.bytes.find(buf.view_of(), 0u64, n, needle) < n { found = true; break }
+        if n < part { break }
+        at += part - needle.len() + 1u64
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    found
+}
