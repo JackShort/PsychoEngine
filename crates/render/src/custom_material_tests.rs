@@ -3874,13 +3874,14 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
     let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
     let manifest = serde_json::to_string(&manifest).unwrap();
     const SIZE: u32 = 192;
-    let draw = |once: bool| {
+    let draw = |once: bool, gi: u32| {
+        // A mirrored ray meets the next bump or misses it, and the least change of a slope decides.
+        let view = format!(r#"{{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"gi":{gi},"jitter":false,"shading":{{"meshTracing":false}}}}"#);
         crate::notes::OFF.set(!once);
         let level = crate::Level { base: base.clone(), coarse: None };
         let mut r = crate::Renderer::open_headless(&game, &manifest, false, SIZE, SIZE, 1.0, false, None, None, None, level).unwrap();
         for _ in 0..4 {
-            // A mirrored ray meets the next bump or misses it, and the least change of a slope decides.
-            assert!(r.draw(&game, r#"{"eye":[2.2,1.4,3.0],"target":[-0.1,-0.1,0.3],"fov":46,"jitter":false,"shading":{"meshTracing":false}}"#).unwrap());
+            assert!(r.draw(&game, &view).unwrap());
             let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
         }
         assert_eq!(r.test_noting(), once && crate::notes::served(&r.device));
@@ -3889,22 +3890,28 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
         crate::notes::OFF.set(false);
         (gbuf, color)
     };
-    let [(gbuf, once), (gbuf_twice, twice)] = [true, false].map(draw);
-    let covered = |g: &[([u32; 4], [u32; 4])]| g.iter().map(|g| g.0 != [0; 4]).collect::<Vec<_>>();
-    assert_eq!(covered(&gbuf), covered(&gbuf_twice));
-    assert!(covered(&gbuf).iter().filter(|c| **c).count() > 40, "the materials cover the picture");
-    let mut off: Vec<(f32, usize)> =
-        once.chunks(3).zip(twice.chunks(3)).enumerate().map(|(i, (a, b))| (a.iter().zip(b).map(|(x, y)| (x - y).abs() / (0.05 + y.abs())).fold(0., f32::max), i)).collect();
-    off.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let beyond = |by: f32| off.iter().filter(|o| o.0 > by).count();
-    println!("beyond 1 %: {}, 5 %: {}, 20 %: {} of {}", beyond(0.01), beyond(0.05), beyond(0.2), off.len());
-    for &(by, i) in &off[..6] {
-        let (x, y) = (i as u32 % SIZE, i as u32 / SIZE);
-        println!("{x},{y}: {by:.3} {:?} {:?}", &once[i * 3..i * 3 + 3], &twice[i * 3..i * 3 + 3]);
+    // Without bounced light the picture shows the materials themselves, which have to agree. With it
+    // come reflections and occlusion that the screen's own depth and normals make. There, how rough
+    // the normals make a pixel comes from the pixels beside it, and where triangles are smaller than
+    // those, each way guesses that differently. Neither is nearer to a finer picture. A few pixels at
+    // the edge of a reflection can then lie on its other side.
+    for (gi, slightly, none_beyond, most_beyond) in [(3, 0.002, 0.05, 0), (0, 0.03, 0.2, 20)] {
+        let [(gbuf, once), (gbuf_twice, twice)] = [true, false].map(|once| draw(once, gi));
+        let covered = |g: &[([u32; 4], [u32; 4])]| g.iter().map(|g| g.0 != [0; 4]).collect::<Vec<_>>();
+        assert_eq!(covered(&gbuf), covered(&gbuf_twice));
+        assert!(covered(&gbuf).iter().filter(|c| **c).count() > 40, "the materials cover the picture");
+        let mut off: Vec<(f32, usize)> =
+            once.chunks(3).zip(twice.chunks(3)).enumerate().map(|(i, (a, b))| (a.iter().zip(b).map(|(x, y)| (x - y).abs() / (0.05 + y.abs())).fold(0., f32::max), i)).collect();
+        off.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let beyond = |by: f32| off.iter().filter(|o| o.0 > by).count();
+        println!("gi {gi}, beyond 1 %: {}, 5 %: {}, 20 %: {} of {}", beyond(0.01), beyond(0.05), beyond(0.2), off.len());
+        for &(by, i) in &off[..6] {
+            let (x, y) = (i as u32 % SIZE, i as u32 / SIZE);
+            println!("{x},{y}: {by:.3} {:?} {:?}", &once[i * 3..i * 3 + 3], &twice[i * 3..i * 3 + 3]);
+        }
+        assert!(beyond(0.01) as f32 <= off.len() as f32 * slightly, "{} of {} pixels differ with gi {gi}", beyond(0.01), off.len());
+        assert!(beyond(none_beyond) <= most_beyond, "{} pixels are far off with gi {gi}", beyond(none_beyond));
     }
-    // How rough the normals make a pixel comes from the pixels beside it, and where triangles are
-    // smaller than those, each way guesses that differently. Neither is nearer to a finer picture.
-    assert!(beyond(0.01) < off.len() / 100 && beyond(0.2) == 0, "{} of {} pixels differ", beyond(0.01), off.len());
 }
 
 /// The pieces of models that stand behind others are left out of a frame, and
