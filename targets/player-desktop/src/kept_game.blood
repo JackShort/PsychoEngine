@@ -1,0 +1,120 @@
+/// What a game that is played from its folder keeps on this computer: its progress, and the run that an
+/// error has ended. With the next start the game goes on from there, once more if that fails as well, and
+/// then no longer (`recovery.blood`).
+///
+/// A game has no menu here yet, so nobody saves or opens a slot by hand.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+pub struct KeptGame {
+    data: str
+    build: str
+    /// A run for a test keeps nothing, unless it names a folder.
+    on: bool
+    pub only: OnlyCopy
+    saves: Saves
+    progress: ProgressKeeper
+    /// The tick from which this run goes on
+    resumed: Option<u64>
+    /// What was noted of the recovery before
+    notes: Option<RecoveryNotes>
+    failed: bool
+}
+
+/// `game` is the project's ID and `simulation` the version of its rules.
+pub fn KeptGame.new(data: str, game: str, simulation: str, move only: OnlyCopy, on: bool) -> KeptGame {
+    let build = "venom-${world.ENGINE_API}"
+    KeptGame {
+        data: data.clone()
+        on
+        only: move only
+        saves: Saves.new(game, build, simulation, SaveFolder.new(data))
+        progress: ProgressKeeper.new(Progress.new(game, build, SaveFolder.new(data)))
+        resumed: .None
+        notes: .None
+        failed: false
+        build: move build
+    }
+}
+
+/// Lets a game that has just started go on from what an error left behind. False if there is nothing, or
+/// nothing that this version can read. [[LiveGame.catch_up]] follows, and then `begin`, `turned_back` or
+/// `misfits`.
+pub fn KeptGame.take_up(mut k: KeptGame, mut game: pe_project.LiveGame) -> bool needs { std.sys.Fs } {
+    if !k.on { return false }
+    let .Some(left) = k.saves.recovery() else { return false }
+    if !left.continues { return false }
+    if game.reopen(left.item.played.record) is .Err(_) {
+        k.saves.refuse("recovery", left.item)
+        return false
+    }
+    k.notes = k.saves.recovery_taken()
+    k.resumed = .Some(left.item.played.tick)
+    true
+}
+
+/// Somebody did not wait for it. That was no try, and it stays for another time.
+pub fn KeptGame.turned_back(mut k: KeptGame) needs { std.sys.Fs } {
+    if k.notes is .Some(before) { k.saves.recovery_left(before) }
+    k.notes = .None
+    k.resumed = .None
+}
+
+/// This version of the game does not come out where the recording did.
+pub fn KeptGame.misfits(mut k: KeptGame) needs { std.sys.Fs } {
+    if k.saves.open("recovery") is .Some(item) { k.saves.refuse("recovery", item) }
+    k.notes = .None
+    k.resumed = .None
+}
+
+/// The game is played from here on. It gets its progress. `now` is a clock in milliseconds. Answers why
+/// the progress could not be read.
+pub fn KeptGame.begin(mut k: KeptGame, mut game: pe_project.LiveGame, now: u64) -> Option<str> needs { std.sys.Fs } {
+    if !k.on { return .None }
+    let document = k.progress.start(k.resumed is .Some(_), false, now)
+    hand_over(mut game, document)
+}
+
+/// After the ticks of a turn: stores what the game wants to have stored, and gives it what another copy
+/// has stored since.
+pub fn KeptGame.turn(mut k: KeptGame, mut game: pe_project.LiveGame, now: u64) -> Option<str> needs { std.sys.Fs } {
+    if !k.on { return .None }
+    let newer = match move game.take_progress() {
+        .Some(write) => k.progress.take(move write, now)
+        .None => k.progress.tick(now)
+    }
+    hand_over(mut game, newer)
+}
+
+priv fn hand_over(mut game: pe_project.LiveGame, document: Option<world.ProgressDocument>) -> Option<str> {
+    let .Some(d) = document else { return .None }
+    match game.offer_progress(d) {
+        .Ok(_) => .None
+        .Err(why) => .Some("Your progress could not be read. ${why}")
+    }
+}
+
+/// An error ends the run. What was played stays for the next start. Answers why it does not.
+pub fn KeptGame.fail(mut k: KeptGame, game: pe_project.LiveGame, why: str) -> Option<str> needs { std.sys.Fs } {
+    if !k.on || k.failed { return .None }
+    k.failed = true
+    let _ = keep_last_error(k.data, why, k.build)
+    // Nothing was played, and an earlier error may have left something.
+    if game.tick() == 0u32 { return .None }
+    match k.saves.keep_recovery(PlayedSave.of(game.tick().to_u64(), game.record()), k.resumed) {
+        .Ok(kept) => if kept.place is .Some(_) { .None } else { .Some("the disk does not take what was played") }
+        .Err(reason) => .Some(reason.clone())
+    }
+}
+
+/// The player ends. `returned` says that it was still on the way to what an error left behind.
+pub fn KeptGame.close(mut k: KeptGame, mut game: pe_project.LiveGame, returned: bool, now: u64) needs { std.sys.Fs } {
+    if k.on {
+        let _ = k.turn(mut game, now)
+        let _ = k.progress.flush(now)
+        let played = game.tick().to_u64() > (k.resumed ?? 0u64)
+        if !k.failed { k.saves.closed(played, returned) }
+    }
+    k.only.give_back()
+}

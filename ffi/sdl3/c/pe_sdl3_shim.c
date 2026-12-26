@@ -515,6 +515,16 @@ int32_t pe_sdl_window_set_icon_rgba(uint64_t win_id, const uint8_t *rgba, size_t
     return ok ? 0 : -2;
 }
 
+void pe_sdl_window_front(uint64_t win_id) {
+    PeWinSlot *s = win_slot(win_id);
+    if (!s) return;
+    if (SDL_GetWindowFlags(s->win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(s->win);
+    SDL_RaiseWindow(s->win);
+#if !defined(_WIN32)
+    SDL_FlashWindow(s->win, SDL_FLASH_BRIEFLY); /* Windows does that by itself. */
+#endif
+}
+
 void pe_sdl_window_minimize(uint64_t win_id) {
     PeWinSlot *s = win_slot(win_id);
     if (s) SDL_MinimizeWindow(s->win);
@@ -1137,4 +1147,5 @@ void pe_sdl_audio_close(uint64_t handle) {
 void pe_sdl_win_attach_console(void) {}
 uint32_t pe_sdl_win_station_visible(void) { return 1u; }
 void pe_sdl_win_black_backdrop(uint64_t hwnd) { (void)hwnd; }
+void pe_sdl_let_front(void) {}
 #endif

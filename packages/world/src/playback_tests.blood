@@ -1,0 +1,64 @@
+/// A run goes on from its recording as if it had never stopped.
+///
+/// Not compiled yet.
+namespace world
+
+priv fn playback_run(seed: u32) -> Result<Run<StillModule, NoPlugins>, str> {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    Run.new(SimState.new(move arc, seed, 600u32, 0u8), StillModule.new(), "playback")
+}
+
+/// Ten ticks with two inputs and progress
+priv fn play_ten(mut run: Run<StillModule, NoPlugins>) needs { std.test.Asserts } {
+    assert run.offer_progress(ProgressDocument { serial: 3u64, sections: Vec.new<ProgressSection>(), resumed: false }) is .Ok(_)
+    assert run.input(Command.input("a", 2u32, 0u8, "{\"right\":0.5}")) is .Ok(_)
+    assert run.input(Command.input("b", 7u32, 0u8, "{\"right\":0,\"up\":1}")) is .Ok(_)
+    assert run.step_n(10u32) is .Ok(10u32)
+}
+
+priv fn why_not_played(mut run: Run<StillModule, NoPlugins>, r: SavedRecording) -> str {
+    match run.play_recording(r) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+test "a run goes on from its recording" {
+    let .Ok(first) = playback_run(1u32) else { assert false; return }
+    play_ten(mut first)
+    let text = first.saved_recording().text()
+    let read = recording(text)
+    assert read.is_intact() && read.ticks == 10u32 && read.inputs.len() == 3u64 && read.digest == first.digest()
+
+    let .Ok(second) = playback_run(1u32) else { assert false; return }
+    std.test.assert_eq("a new run takes it", why_not_played(mut second, read), "")
+    // A document that waits comes after the recording, not into it.
+    assert second.offer_progress(ProgressDocument { serial: 4u64, sections: Vec.new<ProgressSection>(), resumed: true }) is .Ok(_)
+    assert second.step_n(10u32) is .Ok(10u32)
+    std.test.assert_eq("the same state", second.digest(), first.digest())
+    std.test.assert_eq("the same recording", second.saved_recording().text(), text)
+    assert second.state.play.controls.axis("up") == 1.0f32
+    assert second.step() is .Ok(_)
+    assert second.inputs.commands.len() == 4u64 && second.inputs.commands[3u64].id == "progress-11-0"
+}
+
+test "a recording that does not fit leaves the run as it is" {
+    let .Ok(first) = playback_run(1u32) else { assert false; return }
+    play_ten(mut first)
+    let read = first.saved_recording()
+    let .Ok(other_seed) = playback_run(2u32) else { assert false; return }
+    std.test.assert_eq("another seed", why_not_played(mut other_seed, read), "incompatible_recording")
+    let .Ok(run) = playback_run(1u32) else { assert false; return }
+    let changed = read.clone()
+    changed.inputs[0u64].tick = 1u32
+    changed.ticks = 9u32
+    std.test.assert_eq("a changed one", why_not_played(mut run, changed), "this recording is damaged")
+    changed.inputs[1u64].tick = 12u32
+    changed.seal()
+    std.test.assert_eq("an input after the end", why_not_played(mut run, changed), "incompatible_recording")
+    let newer = read.clone()
+    newer.inputs[1u64].input_json = "{\"params\":{}}"
+    newer.seal()
+    assert why_not_played(mut run, newer).starts_with(OTHER_VERSION)
+    assert run.inputs.commands.len() == 0u64 && run.horizon == 0u32
+    std.test.assert_eq("the right one", why_not_played(mut run, read), "")
+    assert run.step() is .Ok(_)
+    std.test.assert_eq("a run that has begun", why_not_played(mut run, read), "a recording needs a run that has not begun")
+}

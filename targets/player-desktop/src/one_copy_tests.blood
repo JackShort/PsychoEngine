@@ -1,0 +1,34 @@
+/// Two copies of a game in one folder.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+test "a second copy shows the first or takes its place" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let data = fresh_saves("one-copy")
+        assert (try std.sys.Fs.make_dir_all(data)).is_ok()
+        // Left behind by a copy that nobody answered
+        assert (try std.sys.Fs.write("${data}/show.request", std.bytes.of_str(""))).is_ok()
+        let second_asked = false
+        let .First { only } = look_at_copy(data, mut second_asked, 1000u64) else { assert false; return }
+        assert only.raw >= 0i32 && !only.asked(1000u64 + COPY_LOOK_NS)
+
+        // The first one hangs, and the second waits.
+        assert look_at_copy(data, mut second_asked, 0u64) is .Waits
+        assert second_asked && look_at_copy(data, mut second_asked, 0u64) is .Waits
+        // It looks only now and then, and answers once.
+        assert !only.asked(1001u64 + COPY_LOOK_NS)
+        assert only.asked(1000u64 + 2u64 * COPY_LOOK_NS) && !only.asked(1000u64 + 3u64 * COPY_LOOK_NS)
+        assert look_at_copy(data, mut second_asked, 0u64) is .Shown
+
+        // It closes and does not look any more.
+        let third_asked = false
+        assert look_at_copy(data, mut third_asked, 0u64) is .Waits
+        only.give_back()
+        assert !only.asked(9_000_000_000u64)
+        let .First { only: next } = look_at_copy(data, mut third_asked, 0u64) else { assert false; return }
+        assert !next.asked(COPY_LOOK_NS)
+        next.give_back()
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}

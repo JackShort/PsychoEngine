@@ -1,0 +1,69 @@
+/// A game that is kept and goes on at another time. What is kept is its recording, so the way there is
+/// played again, as fast as it goes.
+///
+/// Not compiled yet.
+namespace pe_project
+
+/// All that was played, for [[LiveGame.reopen]]. Empty without a game.
+pub fn LiveGame.record(g: LiveGame) -> str { match g.run { .Some(run) => run.saved_recording().text(), .None => "" } }
+
+/// The version of the rules that recordings of this game belong to
+pub fn LiveGame.simulation(g: LiveGame) -> str { match g.run { .Some(run) => run.simulation.clone(), .None => "" } }
+
+/// Lets a game that has just started go on from a recording. [[LiveGame.catch_up]] plays the way there,
+/// and until then no time goes by. If this is refused, the game is as it was.
+pub fn LiveGame.reopen(mut g: LiveGame, record: str) -> Result<(), str> {
+    let recording = world.read_recording(record)?
+    let .Some(run) = g.run.take() else { return .Err("this player has no game yet") }
+    let begun = run.play_recording(recording)
+    g.run = .Some(move run)
+    begun?
+    g.goal = recording.ticks
+    g.goal_digest = recording.digest.clone()
+    .Ok(())
+}
+
+/// Plays at most `ticks` of the way. True once the game is where it was. If it comes out somewhere else
+/// this version cannot go on from there, and the game needs a new start.
+pub fn LiveGame.catch_up(mut g: LiveGame, ticks: u32) -> Result<bool, str> {
+    if g.goal == 0u32 { return .Ok(true) }
+    let .Some(run) = g.run.take() else { return .Err("this player has no game yet") }
+    let why = ""
+    let left = ticks
+    while left > 0u32 && run.state.tick < g.goal && (run.state.result is .None) && why.is_empty() {
+        if run.step() is .Err(reason) { why = reason.clone() }
+        left -= 1u32
+    }
+    let there = run.state.tick == g.goal
+    if why.is_empty() && !there && !(run.state.result is .None) { why = "the game ends at tick ${run.state.tick} and not at ${g.goal}" }
+    if there && run.digest() != g.goal_digest { why = "the game comes out in another state at tick ${g.goal}" }
+    // A picture has seen none of the ticks on the way here.
+    if there { run.state.play.poses.jumped() }
+    g.run = .Some(move run)
+    if !why.is_empty() { return .Err("${world.OTHER_VERSION}: ${why}") }
+    if there {
+        g.goal = 0u32
+        // Whoever played it held other keys, so the next tick says anew what is held.
+        g.told = "?"
+    }
+    .Ok(there)
+}
+
+/// How much of the way was played, from 0 to 1
+pub fn LiveGame.caught_up(g: LiveGame) -> f64 { if g.goal == 0u32 { 1.0 } else { g.tick().to_f64() / g.goal.to_f64() } }
+
+/// Hands stored progress to the game, which reads it in its next tick.
+pub fn LiveGame.offer_progress(mut g: LiveGame, document: world.ProgressDocument) -> Result<(), str> {
+    let .Some(run) = g.run.take() else { return .Err("this player has no game yet") }
+    let taken = run.offer_progress(document)
+    g.run = .Some(move run)
+    taken
+}
+
+/// What the game wants to have stored since the last call
+pub fn LiveGame.take_progress(mut g: LiveGame) -> Option<world.ProgressWrite> {
+    let .Some(run) = g.run.take() else { return .None }
+    let write = run.take_progress()
+    g.run = .Some(move run)
+    write
+}
