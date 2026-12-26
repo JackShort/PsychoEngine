@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-111. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-114. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -87,6 +87,18 @@ Use the same interpolation fraction for effects and the camera, as the network p
   - *Check:* a pane with `family: "glass"` before a dark and before a pale wall, live and with `pathTrace`, both with the default `warmup`.
 - **Faint grain behind deeply tinted glass.** Tinted glass covers a share of the texels of a shadow map (`even_dots` in `crates/render/src/shaders/main.wgsl`). `sun_soft` in `light.wgsl` turns them into an even shade with 8 search taps and 12 comparisons, whose pattern turns from pixel to pixel and frame to frame. What a pixel misses, the filter over time would settle, but it keeps next to no history of glass (`out.motion` of `fn transparent` in `main.wgsl` marks it with .93). Clear panes cast no shadow and are not affected. A seat behind panes of colour (0.25, 0.3, 0.3) in a low sun stands out by 1.3% from pixel to pixel while the car is at rest, and by 0.4% while it drives. It takes an enlarged picture to see it. Since 25 December the panes show less light of their own, so the same grain is a larger share: 0.74% instead of 0.62% behind the panes with a lamp. More history for glass would settle it. *Check:* `the_sun_and_a_lamp_reach_the_seat_of_a_closed_car` in `crates/render/src/glass_tests.rs` measures the same with a lamp. *Small, optional.*
 - **Hills past 128 m.** The ground past the detailed sheet has a point every 8 m at first and every 64 m at the end, so a car on `form:"hills"` can sink or float by up to the relief there. This ground is made at export, so finer rings would have to be made while playing. [Mesh terrain](terrain.md) draws the ground that bodies stand on. *Medium, optional: use mesh terrain for large hills.*
+
+### ER-111 · Live HUD swap rejects a valid 69 MiB interface · Owner: Codex (Meridian)
+
+*Blocking HUD iteration.* On 3ebafbff with the layer fix, change the field of view and the tactical pause label in Meridian’s Washington, then run `runtime.preflight` and `runtime.apply`. Preflight permits the pair. The program swaps, the interface reports `Unsealed UI data`, and the host rolls the program back. Verified rollback on Chrome 151 at 28.7 s of game time. The same 32 MiB cutoff in `tools/live/host.mjs` at e7d6162f rejects files the browser packer allows up to 128 MiB (`crates/interface/src/package.rs`). Check size and content separately, keep the seal check, and test both directions without losing game state. Until then load a fresh build for HUD changes.
+
+### ER-112 · Interactive native play cannot take a live build · Owner: Codex (Meridian)
+
+*Blocking fast desktop iteration.* At e7d6162f the desktop player can accept a replacement sealed build from a `--script` step, but scripted sessions deliberately ignore the keyboard and pointer (`crates/desktop/src/lib.rs`). An interactive game cannot use `Shell::live_swap`. Try a normal launch and change the HUD or camera. Today the browser editor supports this, but the first Washington battle runs at about 7 fps there. Provide an opt-in way to deliver a sealed replacement to the desktop player while it continues to take input. Check a compatible swap, a rejected change, rollback, and a normal launch with no watching.
+
+### ER-113 · Washington’s browser frame takes 147 ms · Owner: Codex (Meridian)
+
+*Investigating.* On 3ebafbff with the layer fix, run the full first battle in Chrome 151 through `runtime.open` (1440×900, standard, editable). Follow Start, Begin Invasion, Washington DC, Invade. A single local instance measured 178 frame intervals averaging 147 ms. `runtime.window` reports 129 ms in the worker, including 73 ms in advance, 36 ms in instances, and 18 ms on the GPU measured independently. Inspect `web/runtime.mjs`, world tick costs and the renderer’s instance preparation. Compare the same scene and view in an uninstrumented player and on desktop before assigning causes. Use the desktop player in the meantime. Preserve content, play speed, timing and detail in the comparison.
 
 ### ER-110 · Local CLI picks an incompatible Chromium ahead of the installed browser · Owner: Codex (Meridian)
 
