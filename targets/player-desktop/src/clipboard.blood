@@ -1,0 +1,40 @@
+/// The clipboard of the system, for text that the interface of a game copies, cuts and pastes.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// More bytes than this are nothing that somebody wrote for a field.
+priv const MOST_COPIED: u64 = 4194304u64
+
+/// The last place up to `at` where a character begins
+fn character_start(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0u64 && bytes[i] & 192u8 == 128u8 { i -= 1u64 }
+    i
+}
+
+/// The text that was copied last. Empty if there is none, or something else than text.
+pub fn read_clipboard() -> str needs { pe.ffi.sdl3.Sdl3Raw } {
+    let first: [u8; 1] = [0u8; 1]
+    let long = pe.ffi.sdl3.Sdl3Raw.clipboard_read(mut first)
+    if long == 0u64 { return "" }
+    let room = std.num.min<u64>(long, MOST_COPIED + 1u64)
+    let bytes = Vec.filled<u8>(room, 0u8)
+    // Somebody may have copied another text since.
+    let there = std.num.min<u64>(pe.ffi.sdl3.Sdl3Raw.clipboard_read(mut bytes.items.slice_mut(0u64, room)), room)
+    let end = if there > MOST_COPIED { character_start(bytes.view_of(), MOST_COPIED) } else { there }
+    std.text.from_utf8_lossy(bytes[0u64..end])
+}
+
+/// Answers whether the system took it.
+pub fn write_clipboard(text: str) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    let bytes = std.bytes.of_str(text)
+    let end = if bytes.len() > MOST_COPIED { character_start(bytes, MOST_COPIED) } else { bytes.len() }
+    pe.ffi.sdl3.Sdl3Raw.clipboard_write(bytes[0u64..end]) == 0i32
+}
+
+/// What a command of the interface wants to have copied, see `Surface.take_commands`.
+pub fn copied_text(command: std.json.Value) -> Option<str> {
+    if interface.j_get_str(command, "kind") != .Some("platform") || interface.j_get_str(command, "name") != .Some("clipboard") { return .None }
+    interface.j_get_str(interface.j_get(command, "data"), "text")
+}

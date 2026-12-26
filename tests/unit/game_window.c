@@ -66,6 +66,47 @@ static uint64_t hidden(uint32_t w, uint32_t h, uint32_t flags) {
     return pe_sdl_window_create(w, h, (const uint8_t *)"window", 6, PE_SDL_WIN_HIDDEN | PE_SDL_WIN_RESIZABLE | flags);
 }
 
+/* The window has no keyboard here, so nothing is taken from anybody. SDL only notes what it is to do. */
+static void mouse_and_typing(uint64_t win) {
+    int count = 0;
+    SDL_Window **all = SDL_GetWindows(&count);
+    SDL_Window *own = count == 1 ? all[0] : NULL;
+    SDL_free(all);
+    EXPECT(pe_sdl_window_set_cursor_mode(win, PE_SDL_CURSOR_CAPTURED) == 0 && SDL_GetWindowRelativeMouseMode(own), "the mouse is not held");
+    EXPECT(pe_sdl_window_set_cursor_mode(win, PE_SDL_CURSOR_HIDDEN) == 0, "the mouse is not hidden");
+    EXPECT(!SDL_GetWindowRelativeMouseMode(own) && !SDL_GetWindowMouseGrab(own) && !SDL_CursorVisible(), "a hidden mouse is held, or can be seen");
+    EXPECT(pe_sdl_window_set_cursor_mode(win, PE_SDL_CURSOR_CAPTURED) == 0 && pe_sdl_window_set_cursor_mode(win, PE_SDL_CURSOR_VISIBLE) == 0
+           && !SDL_GetWindowRelativeMouseMode(own) && !SDL_GetWindowMouseGrab(own) && SDL_CursorVisible(), "the mouse is not free again");
+    EXPECT(pe_sdl_window_set_cursor_mode(win, 7u) == -1 && pe_sdl_window_set_cursor_mode(99u, PE_SDL_CURSOR_VISIBLE) == -1, "a mode or a window that is not there");
+
+    EXPECT(!SDL_TextInputActive(own), "somebody writes from the start");
+    EXPECT(pe_sdl_window_set_ime(win, 1u) == 0 && SDL_TextInputActive(own), "nobody can write");
+    EXPECT(pe_sdl_window_set_ime(win, 0u) == 0 && !SDL_TextInputActive(own), "writing does not end");
+}
+
+/* With SDL's driver that has no desktop, so that the clipboard of this computer stays as it is. */
+static void clipboard(void) {
+    uint8_t out[64];
+    EXPECT(pe_sdl_clipboard_write((const uint8_t *)"a", 1) == -1 && pe_sdl_clipboard_read(out, sizeof out) == 0u, "a clipboard without SDL");
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    if (pe_sdl_init(PE_SDL_INIT_VIDEO) != 0 || strcmp(SDL_GetCurrentVideoDriver(), "dummy")) {
+        EXPECT(false, "SDL does not start without a desktop");
+        return;
+    }
+    EXPECT(pe_sdl_clipboard_read(out, sizeof out) == 0u, "there is something before anybody copied");
+    const char said[] = "Gr\xC3\xBC\xC3\x9F" "e\0, two\nlines";
+    const char *kept = "Gr\xC3\xBC\xC3\x9F" "e, two\nlines";
+    size_t n = strlen(kept);
+    EXPECT(pe_sdl_clipboard_write((const uint8_t *)said, sizeof said - 1u) == 0, "nothing is copied");
+    EXPECT(pe_sdl_clipboard_read(NULL, 0) == n, "the length alone");
+    memset(out, '#', sizeof out);
+    EXPECT(pe_sdl_clipboard_read(out, sizeof out) == n && !memcmp(out, kept, n) && out[n] == '#', "another text comes back");
+    memset(out, '#', sizeof out);
+    EXPECT(pe_sdl_clipboard_read(out, 4u) == n && !memcmp(out, kept, 4u) && out[4] == '#', "more than there is room for");
+    EXPECT(pe_sdl_clipboard_write(NULL, 0) == 0 && pe_sdl_clipboard_read(out, sizeof out) == 0u, "an empty text");
+    pe_sdl_quit();
+}
+
 int main(void) {
     char text[400];
     EXPECT(hidden(320, 240, 0) == 0u, "a window before SDL was started");
@@ -114,6 +155,7 @@ int main(void) {
         EXPECT(text[0] != '\0', "no reason why the screen cannot be had");
     }
 
+    mouse_and_typing(win);
     texts();
 
     uint64_t more[8];
@@ -123,5 +165,6 @@ int main(void) {
     EXPECT(strstr(text, "8 windows"), "a ninth window is refused because of: %s", text);
     pe_sdl_quit();
     EXPECT(pe_sdl_was_initialized() == 0u, "SDL still runs");
+    clipboard();
     return wrong != 0;
 }

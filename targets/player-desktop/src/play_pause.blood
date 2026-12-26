@@ -1,0 +1,70 @@
+/// A game that waits for its player.
+///
+/// It stops when somebody presses Escape or Start, when the window loses the keyboard while the game has
+/// the mouse, when nobody can see the window, and when the controller that was played with is gone. A
+/// click, a touch, Enter or a button of a controller goes on. Until a game brings its own menu, the title
+/// of the window says so.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// Escape, which no game can use for a control (`packages/world/src/chord.blood`)
+priv const LEAVE_SCANCODE: i64 = 41i64
+/// Enter, and the one of the number pad
+priv const GO_ON_SCANCODES: [i64; 2] = [40i64, 88i64]
+
+fn is_leave_key(ev: pe.ffi.sdl3.PeSdlEvent) -> bool { ev.kind == pe.ffi.sdl3.EV_KEY_DOWN && ev.id_a == LEAVE_SCANCODE }
+
+priv fn ends_pause(ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN { return ev.id_b == 0i64 && (ev.id_a == GO_ON_SCANCODES[0u64] || ev.id_a == GO_ON_SCANCODES[1u64]) }
+    ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_FINGER_DOWN
+}
+
+/// Whether time goes by in the game
+fn PlayedGame.is_playing(p: PlayedGame) -> bool { p.game.is_running() && !p.paused }
+
+/// False if there was nothing to stop.
+fn PlayedGame.pause(mut p: PlayedGame, mut devices: DeviceInput) -> bool {
+    if !p.is_playing() { return false }
+    p.paused = true
+    devices.let_go()
+    true
+}
+
+/// Whether the event is a key that the game itself uses, so that the window leaves it alone
+fn PlayedGame.owns(p: PlayedGame, ev: pe.ffi.sdl3.PeSdlEvent, devices: DeviceInput) -> bool { p.is_playing() && devices.is_bound(ev) }
+
+/// Takes in an event that was none for the window. True if the player leaves. `locked` is whether the
+/// game has the mouse.
+fn PlayedGame.hear(mut p: PlayedGame, ev: pe.ffi.sdl3.PeSdlEvent, mut devices: DeviceInput, seen: pe.ffi.sdl3.PeSdlWindowState, locked: bool) -> bool {
+    if is_leave_key(ev) {
+        // The first Escape stops the game and the next one leaves. One that is held repeats itself and
+        // must not do both.
+        return ev.id_b == 0i64 && !p.pause(mut devices)
+    }
+    if p.paused && ends_pause(ev) {
+        // It says nothing else, so that nobody shoots with it.
+        p.paused = false
+        return false
+    }
+    if locked && ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST { let _ = p.pause(mut devices) }
+    devices.hear(ev, seen, p.is_playing(), locked)
+    false
+}
+
+/// What the controllers said, see [[DeviceInput.read_pads]].
+fn PlayedGame.hear_pads(mut p: PlayedGame, news: PadNews, mut devices: DeviceInput) {
+    if news.lost && p.pause(mut devices) { return }
+    for i in 0u64..news.keys.len() {
+        if p.paused {
+            if news.keys[i] == "Accept" || news.keys[i] == "Back" { p.paused = false }
+        } else if news.keys[i] == "Back" {
+            let _ = p.pause(mut devices)
+        }
+    }
+}
+
+fn PlayedGame.title(p: PlayedGame) -> str {
+    let own = play_title(p.name, [])
+    if p.paused { "${own} - paused: a click or Enter goes on, Escape closes" } else { own }
+}
