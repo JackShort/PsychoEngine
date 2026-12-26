@@ -174,7 +174,7 @@ priv fn lit_models(mut g: art.VisualStream) -> Vec<art.Model> {
 
 priv const LIT_KINDS: [str; 9] = ["box", "sphere", "crate", "crate", "man", "man", "house", "house", "group"]
 
-priv fn LitDice.look(mut r: LitDice, entity: str, path: str, depth: u32, mut more: SceneMore) -> world.VisualSpec {
+priv fn LitDice.look(mut r: LitDice, depth: u32) -> world.VisualSpec {
     let v = world.VisualSpec.default()
     let kind = LIT_KINDS[r.one(9u32).to_u64()].clone()
     v.kind = kind.clone()
@@ -193,10 +193,10 @@ priv fn LitDice.look(mut r: LitDice, entity: str, path: str, depth: u32, mut mor
     v.gi = r.one(6u32) != 0u32
     v.visible = r.one(10u32) != 0u32
     if r.one(4u32) == 0u32 { v.material = .Some(match r.one(3u32) { 0u32 => "rock", 1u32 => "leaf", _ => "paint" }) }
-    if r.one(6u32) == 0u32 { more.say(entity, path, PartMore { sections: r.next() }) }
+    if r.one(6u32) == 0u32 { v.section_mask = r.next() }
     if depth < 2u32 {
         let n = r.one(3u32)
-        for i in 0u32..n { v.parts.push(r.look(entity, "${path}.parts.${i}", depth + 1u32, mut more)) }
+        for _ in 0u32..n { v.parts.push(r.look(depth + 1u32)) }
     }
     v
 }
@@ -210,7 +210,7 @@ priv fn lit_number(id: str) -> u64 {
     n
 }
 
-priv fn lit_project(count: u32, seed: u32, mut more: SceneMore) -> world.Project {
+priv fn lit_project(count: u32, seed: u32) -> world.Project {
     let r = LitDice { state: seed }
     let scene = world.SceneData.new("main")
     for i in 0u32..count {
@@ -227,8 +227,8 @@ priv fn lit_project(count: u32, seed: u32, mut more: SceneMore) -> world.Project
             body.kind = if kind == 1u32 { .Static } else { .Dynamic }
             e.body = .Some(move body)
         }
-        if kind == 3u32 { more.drive(e.id) }
-        if r.one(8u32) != 0u32 { e.visual = .Some(r.look(e.id, "Visual", 0u32, mut more)) }
+        if kind == 3u32 { e.driver = .Some(world.Driver {}) }
+        if r.one(8u32) != 0u32 { e.visual = .Some(r.look(0u32)) }
         scene.entities.push(move e)
     }
     let game = world.Game.default("t", "T")
@@ -327,12 +327,10 @@ priv struct LitScene {
 priv fn lit_scene(count: u32, seed: u32) -> LitScene {
     let g = art.VisualStream.new()
     let files = lit_models(mut g)
-    let more = SceneMore.none()
-    let p = lit_project(count, seed, mut more)
-    lit_stage(move p, more, move files, move g)
+    lit_stage(lit_project(count, seed), move files, move g)
 }
 
-priv fn lit_stage(move p: world.Project, more: SceneMore, move files: Vec<art.Model>, move g: art.VisualStream) -> LitScene {
+priv fn lit_stage(move p: world.Project, move files: Vec<art.Model>, move g: art.VisualStream) -> LitScene {
     let models: Vec<ShownModel> = []
     for m in move files {
         let means = Vec.filled<pe_math.Vec3>(m.pieces.len(), pe_math.Vec3.one())
@@ -342,7 +340,7 @@ priv fn lit_stage(move p: world.Project, more: SceneMore, move files: Vec<art.Mo
         let name = v.asset ?? v.kind.clone()
         match models.find_index(|m| m.model.source == name) { .Some(i) => .Some(i.to_u32()), .None => .None }
     }
-    let cast = match SceneCast.of(p, more, models, lit_book(), which) {
+    let cast = match SceneCast.of(p, models, lit_book(), which) {
         .Ok(c) => c
         .Err(why) => { assert why == ""; SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 } }
     }
@@ -444,7 +442,6 @@ priv fn lit_crowd(count: u32, clips: bool) -> LitScene {
     let g = art.VisualStream.new()
     let files = lit_models(mut g)
     if !clips { for i in 0u64..files.len() { files[i].rig.clips.clear() } }
-    let more = SceneMore.none()
     let scene = world.SceneData.new("main")
     let look = |asset: str, plays: bool| -> world.VisualSpec {
         let v = world.VisualSpec.default()
@@ -464,13 +461,13 @@ priv fn lit_crowd(count: u32, clips: bool) -> LitScene {
             v.parts.push(move child)
         }
         e.transform.translation = [(i % 10u32).to_f32() * 3.0f32 - 12.0f32, 0.0f32, -60.0f32 - (i / 10u32).to_f32() * 5.0f32]
-        if i % 9u32 != 8u32 { more.drive(e.id) }
+        if i % 9u32 != 8u32 { e.driver = .Some(world.Driver {}) }
         e.visual = .Some(move v)
         scene.entities.push(move e)
     }
     let game = world.Game.default("t", "T")
     game.terrain = .Some(world.Terrain.default())
-    lit_stage(world.Project.new(move game, move scene), more, move files, move g)
+    lit_stage(world.Project.new(move game, move scene), move files, move g)
 }
 
 /// Where a walker of that crowd is. Some turn, a few of them fast, some stand, and each hides now and then.
@@ -675,6 +672,8 @@ priv fn lit_alone(asset: str, broken: Option<str>) -> world.Project {
         let part = world.VisualSpec.default()
         part.kind = "model"
         part.asset = .Some(name.clone())
+        part.form = .Some(.Broken)
+        v.form = .Some(.Whole)
         v.parts.push(move part)
     }
     e.visual = .Some(move v)
@@ -705,10 +704,7 @@ test "rays meet a house until it breaks, and then the pieces that are still ther
     rubble.pieces.push(move two)
     for i in 0u32..2u32 { rubble.rig.nodes.push(lit_node("piece$i", .None, [0.0f32; 3])) }
     rubble.rig.skins.push(world.RigSkin { joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()] })
-    let more = SceneMore.none()
-    more.say("e000", "Visual", PartMore { broken: .Some(false) })
-    more.say("e000", "Visual.parts.0", PartMore { broken: .Some(true) })
-    let s = lit_stage(lit_alone("house", .Some("house.broken")), more, [house, rubble], move g)
+    let s = lit_stage(lit_alone("house", .Some("house.broken")), [house, rubble], move g)
     let mesh = assemble_trace([s.library], 0u32)
     let shown = |m: TraceMesh| -> Vec<f32> { [p.world.w_axis.y for p in m.placed if p.active] }
     assert mesh.placed.len() == 3u64 && shown(mesh) == [0.0f32]
@@ -739,7 +735,7 @@ test "boxes take the colour of the level that shows and go with the mesh of thei
     m.pieces[0u64].material.color = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
     m.pieces[0u64].level_materials.push(.Some(art.Finish { color: [0.0f32, 1.0f32, 0.0f32, 1.0f32] }))
     m.detail = .Some(art.ModelDetail { page: 8u32, threshold: 100.0f32, ranges: [[0u32, 3u32]] })
-    let s = lit_stage(lit_alone("tree", .None), SceneMore.none(), [m], move g)
+    let s = lit_stage(lit_alone("tree", .None), [m], move g)
     s.go([LIT_HOME], [LIT_HOME], 0u32)
     let colour = |l: ActorLight| -> [bool; 2] { [l.boxes.boxes[0u64].albedo[0u64] > 0.5f32, l.boxes.boxes[0u64].albedo[1u64] > 0.5f32] }
     assert s.light.boxes.boxes.len() == 1u64 && colour(s.light) == [false, true]

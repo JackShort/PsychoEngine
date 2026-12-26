@@ -1270,6 +1270,94 @@ test "a scene can spell out a mesh, and a mistake in it is named" {
     for (visual, said) in cases { assert complaints(read_visual_of(visual)) == "${at}.${said}\n" }
 }
 
+test "a look says what only casts shadows, what a player holds, which pieces show and what each slot wears" {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{}}")
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.assets.insert("rock", "{\"digest\":\"d\",\"format\":\"surface\",\"source\":\"r\",\"license\":\"MIT\",\"settings\":{\"slot\":3}}")
+    let house = "{\"kind\":\"model\",\"asset\":\"house\",\"form\":\"whole\",\"materials\":{\"wall\":\"rock\",\"0\":\"rock\"},\"sectionMask\":4294967294,\"parts\":[{\"kind\":\"model\",\"asset\":\"rubble\",\"form\":\"broken\"},{\"kind\":\"box\",\"shadowOnly\":true},{\"kind\":\"plane\",\"sortOffset\":-2.5,\"renderTarget\":\"eye\"}]}"
+    let gun = "{\"viewmodel\":true,\"parts\":[{\"kind\":\"box\",\"viewmodelShadow\":true}]}"
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"components\":{\"Driver\":{\"data\":{\"hp\":3},\"hidden\":true,\"receive\":false},\"Visual\":${house}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Driver\":{\"data\":null},\"Visual\":${gun}}},{\"id\":\"eye\",\"name\":\"Eye\",\"components\":{\"RenderTarget\":{}}}]}")
+    let r = read_project(texts)
+    assert complaints(r) == ""
+    let e = r.project.scene.entities
+    assert e[0u64].driver == .Some(Driver { data: "{\"hp\":3}", hidden: true, receive: .Some(false) })
+    assert e[1u64].driver == .Some(Driver {}) && e[2u64].driver is .None
+    let .Some(v) = e[0u64].visual else { assert false; return }
+    assert v.form == .Some(.Whole) && v.section_mask == 0xfffffffeu32 && v.breaks() && v.materials.keys_view() == ["0", "wall"]
+    assert !v.parts[1u64].breaks() && v.parts[1u64].shadow_only && v.parts[1u64].section_mask == std.u32.MAX
+    assert v.parts[2u64].sort_offset == -2.5f32 && v.parts[2u64].render_target == .Some("eye")
+    let .Some(held) = e[1u64].visual else { assert false; return }
+    assert held.viewmodel && !held.parts[0u64].viewmodel && held.parts[0u64].viewmodel_shadow
+
+    // A copy is the same, and each of these fields counts.
+    assert v.clone_visual() == v
+    assert Rearranged.between(r.project, r.project.clone_project()) == .Some(Rearranged.empty())
+    for change in 0u32..9u32 {
+        let p = r.project.clone_project()
+        let w = v.clone_visual()
+        match change {
+            0u32 => { w.shadow_only = true }
+            1u32 => { w.sort_offset = 1.0f32 }
+            2u32 => { w.viewmodel = true }
+            3u32 => { w.viewmodel_shadow = true }
+            4u32 => { w.section_mask = 1u32 }
+            5u32 => { w.form = .None }
+            6u32 => { let _ = w.materials.insert("0", "moss") }
+            7u32 => { w.render_target = .Some("eye") }
+            _ => { w.parts[0u64].form = .None }
+        }
+        assert w != v
+        p.scene.entities[0u64].visual = .Some(move w)
+        assert Rearranged.between(r.project, p) is .None
+    }
+    let p = r.project.clone_project()
+    p.scene.entities[1u64].driver = .None
+    assert Rearranged.between(r.project, p) is .None
+
+    let at = "scenes/main: entities.m.components.Visual"
+    let cases = [
+        ("\"kind\":\"box\",\"shadowOnly\":true,\"castsShadow\":false", "shadowOnly: needs castsShadow"),
+        ("\"viewmodel\":true,\"parts\":[{\"kind\":\"box\",\"shadowOnly\":true}]", "parts[0].shadowOnly: cannot be part of a viewmodel, which has viewmodelShadow"),
+        ("\"kind\":\"box\",\"viewmodelShadow\":true", "viewmodelShadow: needs viewmodel here or on a group above"),
+        ("\"kind\":\"box\",\"sortOffset\":10001", "sortOffset: needs a number from -10000.0 to 10000.0"),
+        ("\"kind\":\"box\",\"form\":\"broken\"", "form: only a model can be broken"),
+        ("\"kind\":\"box\",\"form\":\"gone\"", "form: needs whole or broken"),
+        ("\"kind\":\"box\",\"materials\":{\"*\":\"bell\"}", "materials.*: there is no surface and no material 'bell'"),
+        ("\"kind\":\"box\",\"materials\":{\"*\":3}", "materials.*: needs a text"),
+        ("\"renderTarget\":\"m\",\"parts\":[{\"kind\":\"box\"}]", "renderTarget: belongs on geometry, not on a group
+${at}.renderTarget: there is no entity 'm' with a RenderTarget"),
+    ]
+    for (visual, said) in cases { assert complaints(read_visual_of(visual)) == "${at}.${said}\n" }
+}
+
+test "what a script lays over a slot blends its numbers from tick to tick" {
+    let was = MaterialOverride.default()
+    was.layer_blend_offset = .Some(-0.5f32)
+    was.uv_offset = .Some([0.0f32, 1.0f32])
+    let _ = was.params.insert("glow", .Scalar(1.0f32))
+    let _ = was.params.insert("tint", .Text("#ffffff"))
+    let now = MaterialOverride.default()
+    now.layer_blend_offset = .Some(0.5f32)
+    now.uv_offset = .Some([-0.0f32, 3.0f32])
+    now.opacity = .Some(0.25f32)
+    now.render_target = .Some("eye")
+    let _ = now.params.insert("glow", .Scalar(3.0f32))
+    let _ = now.params.insert("tint", .Vec3([0.0f32, 0.5f32, 1.0f32]))
+    let _ = now.params.insert("new", .Vec2([1.0f32, 2.0f32]))
+    let half = was.interpolate(now, 0.5f32)
+    let wanted = MaterialOverride.default()
+    wanted.layer_blend_offset = .Some(0.0f32)
+    wanted.uv_offset = .Some([0.0f32, 2.0f32])
+    wanted.opacity = .Some(0.25f32)
+    wanted.render_target = .Some("eye")
+    let _ = wanted.params.insert("glow", .Scalar(2.0f32))
+    let _ = wanted.params.insert("tint", .Vec3([0.5f32, 0.75f32, 1.0f32]))
+    let _ = wanted.params.insert("new", .Vec2([1.0f32, 2.0f32]))
+    assert half == wanted && half != now
+    assert half.uv_offset is .Some(at) && at[0u64].to_bits() == 0u32
+    assert was.interpolate(now, 1.0f32) == now
+}
+
 test "a scene keeps its emitters in the order of its entities" {
     let r = read_test_project("{}", "{}", "",
         "{\"id\":\"a\",\"name\":\"A\",\"components\":{\"Emitter\":{\"kind\":\"smoke\",\"rate\":9,\"color\":\"#77736c\"}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{}},{\"id\":\"c\",\"name\":\"C\",\"components\":{\"Emitter\":{\"kind\":\"embers\",\"rate\":70,\"color\":\"#7ce2f6\",\"simulation\":{\"capacity\":256,\"space\":\"world\"}}}}",

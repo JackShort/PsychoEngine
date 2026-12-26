@@ -34,7 +34,7 @@ priv fn SceneSum.text(mut d: SceneSum, t: str) {
     d.word(999u32)
 }
 
-priv fn SceneDice.look(mut r: SceneDice, entity: str, path: str, depth: u32, mut more: SceneMore) -> world.VisualSpec {
+priv fn SceneDice.look(mut r: SceneDice, depth: u32) -> world.VisualSpec {
     let v = world.VisualSpec.default()
     v.kind = match r.one(6u32) { 0u32 => "group", 1u32 => "box", 2u32 => "sphere", 5u32 => "box", _ => "model" }
     if v.kind == "model" { v.asset = .Some("car") }
@@ -55,24 +55,23 @@ priv fn SceneDice.look(mut r: SceneDice, entity: str, path: str, depth: u32, mut
     v.visible = r.one(6u32) != 0u32
     if r.one(4u32) == 0u32 { v.material = .Some(r.material()) }
     if r.one(3u32) == 0u32 {
-        let m = PartMore { shadow_only: r.one(4u32) == 0u32 }
-        m.sort_offset = r.span(-2.0f32, 2.0f32)
-        m.held = r.one(4u32) == 0u32
-        m.held_shadow = r.one(2u32) == 0u32
-        m.sections = r.next()
-        m.broken = match r.one(4u32) { 1u32 => .Some(false), 2u32 => .Some(true), _ => .None }
-        for slot in ["*", "hull", "1", "rim"] { if r.one(4u32) == 0u32 { m.materials.push((slot.clone(), r.material())) } }
-        if r.one(5u32) == 0u32 { m.screen = .Some("e0") }
-        more.say(entity, path, move m)
+        v.shadow_only = r.one(4u32) == 0u32
+        v.sort_offset = r.span(-2.0f32, 2.0f32)
+        v.viewmodel = r.one(4u32) == 0u32
+        v.viewmodel_shadow = r.one(2u32) == 0u32
+        v.section_mask = r.next()
+        v.form = match r.one(4u32) { 1u32 => .Some(.Whole), 2u32 => .Some(.Broken), _ => .None }
+        for slot in ["*", "hull", "1", "rim"] { if r.one(4u32) == 0u32 { let _ = v.materials.insert(slot.clone(), r.material()) } }
+        if r.one(5u32) == 0u32 { v.render_target = .Some("e0") }
     }
     if depth < 3u32 {
         let n = r.one(3u32)
-        for i in 0u32..n { v.parts.push(r.look(entity, "${path}.parts.${i}", depth + 1u32, mut more)) }
+        for _ in 0u32..n { v.parts.push(r.look(depth + 1u32)) }
     }
     v
 }
 
-priv fn scene_of_chance(mut more: SceneMore) -> world.Project {
+priv fn scene_of_chance() -> world.Project {
     let r = SceneDice { state: 11u32 }
     let scene = world.SceneData.new("main")
     for i in 0u32..300u32 {
@@ -87,8 +86,8 @@ priv fn scene_of_chance(mut more: SceneMore) -> world.Project {
             body.kind = match kind { 1u32 => .Static, 2u32 => .Dynamic, _ => .Kinematic }
             e.body = .Some(move body)
         }
-        if kind == 4u32 { more.drive(e.id) }
-        if r.one(4u32) != 0u32 { e.visual = .Some(r.look(e.id, "Visual", 0u32, mut more)) }
+        if kind == 4u32 { e.driver = .Some(world.Driver {}) }
+        if r.one(4u32) != 0u32 { e.visual = .Some(r.look(0u32)) }
         scene.entities.push(move e)
     }
     let game = world.Game.default("t", "T")
@@ -141,18 +140,17 @@ priv fn chance_book() -> MaterialBook {
 
 priv fn chance_slot(v: world.VisualSpec) -> Option<u32> { .Some(if v.kind == "box" { 0u32 } else if v.kind == "sphere" { 1u32 } else { 2u32 }) }
 
-priv fn chance_cast(p: world.Project, more: SceneMore, models: [ShownModel]) -> SceneCast {
-    match SceneCast.of(p, more, models, chance_book(), chance_slot) {
+priv fn chance_cast(p: world.Project, models: [ShownModel]) -> SceneCast {
+    match SceneCast.of(p, models, chance_book(), chance_slot) {
         .Ok(c) => c
         .Err(why) => { assert why == ""; SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 } }
     }
 }
 
 test "the actors of a scene of chance are what they were" {
-    let more = SceneMore.none()
-    let p = scene_of_chance(mut more)
+    let p = scene_of_chance()
     let models = chance_models()
-    let c = chance_cast(p, more, models)
+    let c = chance_cast(p, models)
     let sums = [SceneSum {}, SceneSum {}, SceneSum {}]
     let (parts, moving) = (0u32, 0u32)
     for i in 0u64..c.actors.len() {
@@ -249,23 +247,21 @@ priv fn chain_of(n: u32) -> world.Project {
 test "a part moves only with something above it, however deep it lies" {
     for n in [3u32, 40u32, 4096u32] {
         let p = chain_of(n)
-        let more = SceneMore.none()
         let up = Upward.of(p)
-        assert !up.movable(p, more, n.to_u64() - 1u64)
+        assert !up.movable(p, n.to_u64() - 1u64)
         let still = world.Body.default()
         still.kind = .Static
         p.scene.entities[0u64].body = .Some(move still)
-        assert !up.movable(p, more, n.to_u64() - 1u64)
-        more.drive("n0")
-        assert up.movable(p, more, n.to_u64() - 1u64)
+        assert !up.movable(p, n.to_u64() - 1u64)
+        p.scene.entities[0u64].driver = .Some(world.Driver {})
+        assert up.movable(p, n.to_u64() - 1u64)
     }
 }
 
 test "a loop of parents, one that is missing and a place that is no number are told" {
-    let more = SceneMore.none()
     let why = |p: world.Project| -> str {
         let up = Upward.of(p)
-        match up.anchor(p, more, 2u64) { .Ok(_) => "", .Err(e) => e }
+        match up.anchor(p, 2u64) { .Ok(_) => "", .Err(e) => e }
     }
     let p = chain_of(3u32)
     assert why(p) == ""

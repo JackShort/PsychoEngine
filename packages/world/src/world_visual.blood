@@ -890,6 +890,8 @@ pub fn blend_ragdoll_pose(anim: [BoneTrs], phys: [BoneTrs], weights: [f32]) -> V
 // Material Overrides, Pieces & Placement (`material_override.rs`, `pieces.rs`, `placement.rs`)
 // ---------------------------------------------------------------------------
 
+/// What a script lays over one slot of an actor. What it leaves out stays as the material has it.
+@derive(Eq)
 pub struct MaterialOverride {
     pub tint: Option<[f32; 3]>
     pub emission: Option<f32>
@@ -900,6 +902,8 @@ pub struct MaterialOverride {
     pub wetness: Option<f32>
     pub wetness_direct: Option<bool>
     pub layer_blend: Option<f32>
+    /// What goes onto the blend that the material has, in the place of one of its own
+    pub layer_blend_offset: Option<f32> = .None
     pub uv_offset: Option<[f32; 2]>
     pub uv_scale: Option<[f32; 2]>
     pub coat_weight: Option<f32>
@@ -907,6 +911,8 @@ pub struct MaterialOverride {
     pub sheen_weight: Option<f32>
     pub sheen_roughness: Option<f32>
     pub render_target: Option<str>
+    /// Values for the parameters of a material that the project writes itself, by their names
+    pub params: pe_codec.SortedMap<MaterialValue> = pe_codec.SortedMap.new<MaterialValue>()
 }
 
 pub fn MaterialOverride.default() -> MaterialOverride {
@@ -951,26 +957,38 @@ pub fn parse_hex_color_linear(s: str) -> Result<[f32; 3], str> {
 
 priv fn lerp_opt_f32(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
     match (a, b) {
-        (.Some(x), .Some(y)) => .Some(x + (y - x) * t)
-        (_, cur) => cur
+        (.Some(x), .Some(y)) => .Some(no_minus(x + (y - x) * t))
+        (_, .Some(y)) => .Some(no_minus(y))
+        _ => .None
     }
+}
+
+priv fn lerp_opt_vec2(a: Option<[f32; 2]>, b: Option<[f32; 2]>, t: f32) -> Option<[f32; 2]> {
+    let .Some(y) = b else { return .None }
+    let x = a ?? y
+    for i in 0u64..2u64 { y[i] = if a is .None { no_minus(y[i]) } else { no_minus(x[i] + (y[i] - x[i]) * t) } }
+    .Some(y)
 }
 
 priv fn lerp_opt_vec3(a: Option<[f32; 3]>, b: Option<[f32; 3]>, t: f32) -> Option<[f32; 3]> {
-    match (a, b) {
-        (.Some(x), .Some(y)) => .Some([
-            x[0u64] + (y[0u64] - x[0u64]) * t,
-            x[1u64] + (y[1u64] - x[1u64]) * t,
-            x[2u64] + (y[2u64] - x[2u64]) * t,
-        ])
-        (_, cur) => cur
-    }
+    let .Some(y) = b else { return .None }
+    let x = a ?? y
+    for i in 0u64..3u64 { y[i] = if a is .None { no_minus(y[i]) } else { no_minus(x[i] + (y[i] - x[i]) * t) } }
+    .Some(y)
 }
 
-/// Interpolates numeric override fields across tick `alpha`, snapping discrete fields (`material_override.rs`).
+/// What a script laid over a slot, `alpha` of the way from one tick to the next. What is no number
+/// changes at once.
 @deterministic
 pub fn MaterialOverride.interpolate(old: MaterialOverride, cur: MaterialOverride, alpha: f32) -> MaterialOverride {
-    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    if alpha >= 1.0f32 { return cur.clone() }
+    let t = std.f32.max(alpha, 0.0f32)
+    let params = pe_codec.SortedMap.new<MaterialValue>()
+    for i in 0u64..cur.params.len() {
+        let name: view str = cur.params.keys_view()[i]
+        let .Some(now) = cur.params.val_at_view(i) else { continue }
+        let _ = params.insert(name.to_owned(), match old.params.get_view(name) { .Some(was) => was.interpolate_untyped(now, t), .None => now.canonical() })
+    }
     MaterialOverride {
         tint: lerp_opt_vec3(old.tint, cur.tint, t)
         emission: lerp_opt_f32(old.emission, cur.emission, t)
@@ -981,26 +999,24 @@ pub fn MaterialOverride.interpolate(old: MaterialOverride, cur: MaterialOverride
         wetness: lerp_opt_f32(old.wetness, cur.wetness, t)
         wetness_direct: cur.wetness_direct
         layer_blend: lerp_opt_f32(old.layer_blend, cur.layer_blend, t)
-        uv_offset: match (old.uv_offset, cur.uv_offset) {
-            (.Some(a), .Some(b)) => .Some([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
-            (_, c) => c
-        }
-        uv_scale: match (old.uv_scale, cur.uv_scale) {
-            (.Some(a), .Some(b)) => .Some([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
-            (_, c) => c
-        }
+        layer_blend_offset: lerp_opt_f32(old.layer_blend_offset, cur.layer_blend_offset, t)
+        uv_offset: lerp_opt_vec2(old.uv_offset, cur.uv_offset, t)
+        uv_scale: lerp_opt_vec2(old.uv_scale, cur.uv_scale, t)
         coat_weight: lerp_opt_f32(old.coat_weight, cur.coat_weight, t)
         coat_roughness: lerp_opt_f32(old.coat_roughness, cur.coat_roughness, t)
         sheen_weight: lerp_opt_f32(old.sheen_weight, cur.sheen_weight, t)
         sheen_roughness: lerp_opt_f32(old.sheen_roughness, cur.sheen_roughness, t)
-        render_target: match cur.render_target { .Some(s) => .Some(s.clone()), .None => .None }
+        render_target: cur.render_target.clone()
+        params: move params
     }
 }
 
 @derive(Copy, Eq, Show)
 pub enum PieceForm {
+    /// Shown until the first piece comes off
     Whole
-    Part
+    /// Shown from then on. Its model has a joint for each piece.
+    Broken
 }
 
 @derive(Copy, Eq, Show)
@@ -1014,7 +1030,7 @@ pub fn PiecesState.shows(broken: bool, form: Option<PieceForm>) -> bool {
     match form {
         .None => true
         .Some(.Whole) => !broken
-        .Some(.Part) => broken
+        .Some(.Broken) => broken
     }
 }
 

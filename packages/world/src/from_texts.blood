@@ -109,7 +109,11 @@ priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: 
     let list = "scenes/${project.game.scene}: entities"
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
-        if e.visual is .Some(v) { check_materials(v, project.assets, library, "${list}.${e.id}.components.Visual", mut issues) }
+        if e.visual is .Some(v) {
+            let path = "${list}.${e.id}.components.Visual"
+            check_materials(v, project.assets, library, path, mut issues)
+            project.check_screens(v, path, mut issues)
+        }
     }
     check_lights(project, list, mut issues)
 }
@@ -171,14 +175,30 @@ priv fn check_lights(p: Project, list: str, mut issues: Vec<Issue>) {
     }
 }
 
-/// Whether every part wears a surface or a material that the project has.
+/// Whether every part whose surface shows the picture of a camera names one that makes such pictures.
+priv fn Project.check_screens(p: Project, v: VisualSpec, path: str, mut issues: Vec<Issue>) {
+    if v.render_target is .Some(id) {
+        let there = match p.find_entity(id) { .Some(at) => p.scene.entities[at].has_render_target, .None => false }
+        if !there { issues.push(Issue { path: "${path}.renderTarget", message: "there is no entity '${id}' with a RenderTarget" }) }
+    }
+    for i in 0u64..v.parts.len() { p.check_screens(v.parts[i], "${path}.parts[${i}]", mut issues) }
+}
+
+/// Whether every part wears surfaces or materials that the project has.
 priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, library: MaterialLibrary, path: str, mut issues: Vec<Issue>) {
     if v.material is .Some(id) {
-        // What is wrong with a surface was said where it was read.
-        let worn = library.masters.contains(id) || library.instances.contains(id) || (match assets.get_view(id) { .Some(a) => a.format == "surface", .None => false })
-        if !worn { issues.push(Issue { path: "${path}.material", message: "there is no surface and no material '${id}'" }) }
+        if !library.has_look(assets, id) { issues.push(Issue { path: "${path}.material", message: "there is no surface and no material '${id}'" }) }
+    }
+    for i in 0u64..v.materials.len() {
+        let id = v.materials.val_at_view(i) ?? ""
+        if !library.has_look(assets, id) { issues.push(Issue { path: "${path}.materials.${v.materials.keys_view()[i]}", message: "there is no surface and no material '${id}'" }) }
     }
     for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, library, "${path}.parts[${i}]", mut issues) }
+}
+
+priv fn MaterialLibrary.has_look(l: MaterialLibrary, assets: pe_codec.SortedMap<Asset>, id: str) -> bool {
+    if l.masters.contains(id) || l.instances.contains(id) { return true }
+    match assets.get_view(id) { .Some(a) => a.format == "surface", .None => false }
 }
 
 priv fn read_game(move f: Fields, mut physics: str, mut issues: Vec<Issue>) -> Game {
@@ -429,8 +449,9 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
     }
     if c.object("Visual") is .Some(v) {
         let parts = 0u64
-        e.visual = .Some(read_visual(move v, 0u64, mut parts, mut c.found))
+        e.visual = .Some(read_visual(move v, 0u64, false, mut parts, mut c.found))
     }
+    if c.object("Driver") is .Some(d) { e.driver = .Some(read_driver(move d, mut c.found)) }
     if c.object("Light") is .Some(l) { e.light = .Some(read_light(move l, mut c.found)) }
     if c.object("Camera") is .Some(v) { e.camera = .Some(read_camera(move v, mut c.found)) }
     if c.maybe("Body") is .Some(v) {
@@ -449,8 +470,14 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
     e.has_bend_volume = c.has("BendVolume")
     c.end([
         "Prop", "Clearing", "RenderTarget", "Decal", "BendVolume",
-        "Driver", "Ragdoll", "Collider", "Policy", "Spot", "Visibility", "visibility",
+        "Ragdoll", "Collider", "Policy", "Spot", "Visibility", "visibility",
     ], mut issues)
+}
+
+priv fn read_driver(move f: Fields, mut issues: Vec<Issue>) -> Driver {
+    let d = Driver { data: f.raw_text("data"), hidden: f.flag("hidden", false), receive: f.maybe_flag("receive") }
+    f.end(["pool", "components", "bindings", "visibility", "componentVisibility"], mut issues)
+    d
 }
 
 /// Whether the object in a field, which nobody has taken yet, holds this word.
@@ -467,10 +494,17 @@ priv fn Fields.names_in(f: Fields, name: str, member: str, word: str) -> bool {
 /// How many positions, and how many triangles, a mesh in a scene may have
 priv const MESH_POINTS: u64 = 240000u64
 
+/// The furthest that see-through pieces may be sorted from where they are, in metres
+priv const MAX_SORT_OFFSET: f32 = 10000.0f32
+
+/// How many slots of a part may have a material of their own
+priv const MAX_SLOTS: u64 = 256u64
+
 /// The count of parts once a Visual has more than it may have.
 priv const TOO_MANY: u64 = 1000000u64
 
-priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<Issue>) -> VisualSpec {
+/// `held` tells whether it is part of something that the player holds.
+priv fn read_visual(move f: Fields, depth: u64, held: bool, mut count: u64, mut issues: Vec<Issue>) -> VisualSpec {
     let v = VisualSpec.default()
     count += 1u64
     if depth > 16u64 || count > 2048u64 {
@@ -492,6 +526,10 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     v.size = f.sizes("size", v.size)
     v.color = f.color_text(if f.has("tint") { "tint" } else { "color" }, v.color)
     v.material = f.maybe_text("material")
+    v.materials = f.named_texts("materials")
+    if v.materials.len() > MAX_SLOTS { f.issue("materials", "holds up to ${MAX_SLOTS} slots") }
+    for slot in v.materials.keys_view() { if !valid_material_slot(slot) { f.issue("materials", "has a slot without a proper name, ${std.json.encode(slot)}") } }
+    v.render_target = f.maybe_text("renderTarget")
     v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
     v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
     if f.object("shading") is .Some(s) { v.shading = .Some(Shading.read(move s, mut f.found)) }
@@ -499,6 +537,18 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     v.emission = f.within("emission", v.emission, 0.0f32, 128.0f32)
     v.opacity = f.within("opacity", v.opacity, 0.0f32, 1.0f32)
     v.casts_shadow = f.flag("castsShadow", v.casts_shadow)
+    v.shadow_only = f.flag("shadowOnly", v.shadow_only)
+    v.viewmodel = f.flag("viewmodel", v.viewmodel)
+    v.viewmodel_shadow = f.flag("viewmodelShadow", v.viewmodel_shadow)
+    let in_hand = held || v.viewmodel
+    if v.shadow_only && !v.casts_shadow { f.issue("shadowOnly", "needs castsShadow") }
+    if v.shadow_only && in_hand { f.issue("shadowOnly", "cannot be part of a viewmodel, which has viewmodelShadow") }
+    if v.viewmodel_shadow && !in_hand { f.issue("viewmodelShadow", "needs viewmodel here or on a group above") }
+    v.sort_offset = f.within("sortOffset", v.sort_offset, -MAX_SORT_OFFSET, MAX_SORT_OFFSET)
+    v.section_mask = f.count("sectionMask", v.section_mask)
+    if f.maybe_text("form") is .Some(form) {
+        if form == "whole" { v.form = .Some(.Whole) } else if form == "broken" { v.form = .Some(.Broken) } else { f.issue("form", "needs whole or broken") }
+    }
     v.receives_decals = f.flag("receivesDecals", v.receives_decals)
     v.gi = f.flag("gi", v.gi)
     v.visible = f.flag("visible", v.visible)
@@ -518,16 +568,19 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     v.speed = f.within("speed", v.speed, -32.0f32, 32.0f32)
     v.looping = f.flag("looping", v.looping)
     v.mesh = read_mesh(mut f, v.kind == "mesh")
-    for part in move f.objects("parts") { v.parts.push(read_visual(move part, depth + 1u64, mut count, mut f.found)) }
+    for part in move f.objects("parts") { v.parts.push(read_visual(move part, depth + 1u64, in_hand, mut count, mut f.found)) }
     if known && v.kind == "group" && v.parts.is_empty() { f.issue("parts", "a group needs at least one") }
-    if v.kind == "group" && v.wetness is .Some(_) { f.issue("wetness", "belongs on geometry, not on a group") }
+    if v.kind == "group" {
+        for (name, there) in [
+            ("material", !(v.material is .None)), ("materials", !v.materials.is_empty()), ("shading", !(v.shading is .None))
+            ("wetness", !(v.wetness is .None)), ("renderTarget", !(v.render_target is .None))
+        ] { if there { f.issue(name, "belongs on geometry, not on a group") } }
+    }
+    if v.form == .Some(.Broken) && known && v.kind != "model" { f.issue("form", "only a model can be broken") }
     if v.kind == "model" && v.asset is .None { f.issue("asset", "a model needs one") }
     if known && v.kind != "model" && v.asset is .Some(_) { f.issue("asset", "belongs on a model") }
     if known && v.kind != "model" && v.clip is .Some(_) { f.issue("clip", "belongs on a model") }
-    f.end([
-        "shadowOnly", "sortOffset", "viewmodel", "viewmodelShadow", "sectionMask", "form",
-        "materials", "renderTarget",
-    ], mut issues)
+    f.end([], mut issues)
     v
 }
 

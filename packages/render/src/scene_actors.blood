@@ -9,62 +9,6 @@ namespace pe_render
 /// The tag of the first actor. Lower ones belong to the ground and what grows on it.
 priv const ACTOR_TAGS: u32 = 2000u32
 
-/// What a part says beyond the fields of `world.VisualSpec`.
-pub struct PartMore {
-    pub shadow_only: bool = false
-    /// Metres to add to the distance by which its see-through pieces are sorted
-    pub sort_offset: f32 = 0.0f32
-    /// Whether the player holds it, and whether it casts a shadow all the same
-    pub held: bool = false
-    pub held_shadow: bool = false
-    pub sections: u32 = std.u32.MAX
-    /// Of a model that can break: whether this is it whole or broken. The parts below follow it.
-    pub broken: Option<bool> = .None
-    /// The materials of single slots: `*` for every piece, the number of a piece, or the name that its
-    /// material has in the file
-    pub materials: Vec<(str, str)> = Vec.new<(str, str)>()
-    /// The camera in the game whose picture it shows
-    pub screen: Option<str> = .None
-}
-
-/// The same without what stands for something else.
-@derive(Copy)
-priv struct PartSays {
-    shadow_only: bool = false
-    sort_offset: f32 = 0.0f32
-    held: bool = false
-    held_shadow: bool = false
-    sections: u32 = std.u32.MAX
-    broken: Option<bool> = .None
-}
-
-priv fn PartMore.says(m: PartMore) -> PartSays {
-    PartSays { shadow_only: m.shadow_only, sort_offset: m.sort_offset, held: m.held, held_shadow: m.held_shadow, sections: m.sections, broken: m.broken }
-}
-
-/// What a scene says beyond the fields of `world.Project`.
-pub struct SceneMore {
-    parts: Vec<PartMore>
-    at: std.Map<str, u32>
-    drivers: std.Map<str, bool>
-}
-
-pub fn SceneMore.none() -> SceneMore { SceneMore { parts: [], at: std.Map.new<str, u32>(), drivers: std.Map.new<str, bool>() } }
-
-/// `path` is `Visual` or, for parts, `Visual.parts.0.parts.2`.
-pub fn SceneMore.say(mut m: SceneMore, entity: str, path: str, move more: PartMore) {
-    m.at.insert("${entity} ${path}", m.parts.len().to_u32())
-    m.parts.push(move more)
-}
-
-/// The entity has a `Driver`, which moves it.
-pub fn SceneMore.drive(mut m: SceneMore, entity: str) { m.drivers.insert(entity.clone(), true) }
-
-priv fn SceneMore.find(m: SceneMore, entity: str, path: str) -> Option<u32> {
-    if m.parts.is_empty() { return .None }
-    m.at.lookup("${entity} ${path}")
-}
-
 /// A material of the project as far as a paint needs it, and its program if it has one.
 @derive(Copy)
 pub struct KnownMaterial {
@@ -194,14 +138,6 @@ priv fn finite_place(m: pe_math.Mat4) -> bool {
     m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
 }
 
-/// Whether a look or a part of it is a model that can break.
-priv fn SceneMore.breaks(m: SceneMore, entity: str, v: world.VisualSpec, path: str) -> bool {
-    if m.parts.is_empty() { return false }
-    if m.find(entity, path) is .Some(at) { if m.parts[at.to_u64()].broken == .Some(true) { return true } }
-    for i in 0u64..v.parts.len() { if m.breaks(entity, v.parts[i], "${path}.parts.${i}") { return true } }
-    false
-}
-
 /// The way from one entity up to its root.
 struct Upward {
     ids: std.Map<str, u32>
@@ -217,7 +153,7 @@ fn Upward.of(p: world.Project) -> Upward {
     u
 }
 
-fn Upward.anchor(mut u: Upward, p: world.Project, more: SceneMore, entity: u64) -> Result<ActorAnchor, str> {
+fn Upward.anchor(mut u: Upward, p: world.Project, entity: u64) -> Result<ActorAnchor, str> {
     let relative = pe_math.Mat4.identity()
     let controller: Option<u32> = .None
     let above = Vec.new<pe_math.Mat4>()
@@ -227,8 +163,8 @@ fn Upward.anchor(mut u: Upward, p: world.Project, more: SceneMore, entity: u64) 
     while true {
         let e: view world.Entity = p.scene.entities[at]
         if controller is .None {
-            let breaks = match e.visual { .Some(v) => more.breaks(e.id, v, "Visual"), .None => false }
-            if more.drivers.lookup(e.id) is .Some(_) || !(e.body is .None) || breaks { controller = .Some(at.to_u32()) }
+            let breaks = match e.visual { .Some(v) => v.breaks(), .None => false }
+            if !(e.driver is .None) || !(e.body is .None) || breaks { controller = .Some(at.to_u32()) }
         }
         let t = e.transform
         let pos = t.translation
@@ -253,11 +189,11 @@ fn Upward.anchor(mut u: Upward, p: world.Project, more: SceneMore, entity: u64) 
 }
 
 /// Whether anything from an entity up to its root moves it. Without a loop, which `anchor` refuses.
-fn Upward.movable(u: Upward, p: world.Project, more: SceneMore, entity: u64) -> bool {
+fn Upward.movable(u: Upward, p: world.Project, entity: u64) -> bool {
     let at = entity
     while true {
         let e: view world.Entity = p.scene.entities[at]
-        if more.drivers.lookup(e.id) is .Some(_) { return true }
+        if !(e.driver is .None) { return true }
         if e.body is .Some(b) { if b.kind != .Static { return true } }
         let .Some(parent) = e.parent else { return false }
         let .Some(next) = u.ids.lookup(parent) else { return false }
@@ -281,23 +217,18 @@ priv struct PartFrom {
     broken: Option<bool> = .None
 }
 
+priv fn world.VisualSpec.slot_material(v: world.VisualSpec, slot: str) -> Option<str> {
+    if v.materials.get_view(slot) is .Some(id) { .Some(id.to_owned()) } else { .None }
+}
+
 /// What a piece is painted from: the material that the part names for its slot, or the one of the whole
 /// part, or the one that the piece itself asks for. What a part names has to exist.
-priv fn MaterialBook.piece_from(b: MaterialBook, v: world.VisualSpec, more: SceneMore, own: Option<u32>, i: u64, piece: art.Piece) -> Result<PieceFrom, str> {
+priv fn MaterialBook.piece_from(b: MaterialBook, v: world.VisualSpec, i: u64, piece: art.Piece) -> Result<PieceFrom, str> {
     let id: Option<str> = .None
-    if own is .Some(at) {
-        let m: view PartMore = more.parts[at.to_u64()]
-        let number = "${i}"
-        for turn in 0u64..3u64 {
-            for k in 0u64..m.materials.len() {
-                let fits = match turn {
-                    0u64 => m.materials[k].0 == "*"
-                    1u64 => m.materials[k].0 == number
-                    _ => (match piece.material_name { .Some(n) => m.materials[k].0 == n, .None => false })
-                }
-                if fits { id = .Some(m.materials[k].1.clone()) }
-            }
-        }
+    if !v.materials.is_empty() {
+        if piece.material_name is .Some(name) { id = v.slot_material(name) }
+        if id is .None { id = v.slot_material("$i") }
+        if id is .None { id = v.slot_material("*") }
     }
     let (for_slot, strict) = (!(id is .None), !(id is .None) || !(v.material is .None))
     if id is .None { id = v.material.clone() }
@@ -353,23 +284,23 @@ fn piece_poses(p: art.Piece) -> bool { !(p.node is .None) || !(p.skin is .None) 
 
 /// All actors of a scene. `which` finds the model that a part shows, which has to be there for each
 /// that is no `group`.
-pub fn SceneCast.of(p: world.Project, more: SceneMore, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>) -> Result<SceneCast, str> {
+pub fn SceneCast.of(p: world.Project, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>) -> Result<SceneCast, str> {
     let up = Upward.of(p)
     let c = SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 }
     let moved_by: Vec<Option<u32>> = []
     for i in 0u64..p.scene.entities.len() {
         let e: view world.Entity = p.scene.entities[i]
         let .Some(v) = e.visual else { continue }
-        let anchor = up.anchor(p, more, i)?
+        let anchor = up.anchor(p, i)?
         let direct = anchor.controller == .Some(i.to_u32())
         let actor = SceneActor {
             tag: ACTOR_TAGS + i.to_u32(), parts: [], relative: anchor.relative, fallback: anchor.fallback, visible: v.visible, direct
         }
         let shown = ShownActor {
-            id: e.id.clone(), entity: i.to_u32(), movable: !(anchor.controller is .None) && up.movable(p, more, i), breaks: more.breaks(e.id, v, "Visual")
+            id: e.id.clone(), entity: i.to_u32(), movable: !(anchor.controller is .None) && up.movable(p, i), breaks: v.breaks()
             parts: []
         }
-        c.attach(v, more, models, book, which, PartFrom {}, "Visual", mut actor, mut shown)?
+        c.attach(v, models, book, which, PartFrom {}, "Visual", mut actor, mut shown)?
         let rows = 0u32
         let poses = false
         for k in 0u64..actor.parts.len() {
@@ -409,21 +340,18 @@ priv fn SceneCast.name_controllers(mut c: SceneCast, p: world.Project, moved_by:
     }
 }
 
-priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, more: SceneMore, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>, from: PartFrom, path: str, mut actor: SceneActor, mut shown: ShownActor) -> Result<(), str> {
+priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, models: [ShownModel], book: MaterialBook, which: |world.VisualSpec| -> Option<u32>, from: PartFrom, path: str, mut actor: SceneActor, mut shown: ShownActor) -> Result<(), str> {
     let primary = path == "Visual"
-    let own = more.find(shown.id, path)
-    let m = PartSays {}
-    if own is .Some(at) { m = more.parts[at.to_u64()].says() }
     let here = PartFrom {
         place: from.place.mul_mat4(placing(v.translation, v.rotation, v.scale))
         alpha: if primary || v.visible { from.alpha * v.opacity } else { 0.0f32 }
         casts: from.casts && v.casts_shadow
-        shadow_only: from.shadow_only || m.shadow_only
+        shadow_only: from.shadow_only || v.shadow_only
         decals: from.decals && v.receives_decals
-        sort_offset: from.sort_offset + m.sort_offset
-        held: from.held || m.held
-        held_shadow: from.held_shadow || m.held_shadow
-        broken: if m.broken is .None { from.broken } else { m.broken }
+        sort_offset: from.sort_offset + v.sort_offset
+        held: from.held || v.viewmodel
+        held_shadow: from.held_shadow || v.viewmodel_shadow
+        broken: match v.form { .Some(form) => .Some(form == .Broken), .None => from.broken }
     }
     here.gi = from.gi && v.gi && !here.shadow_only
     if v.kind != "group" {
@@ -442,18 +370,16 @@ priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, more: SceneMore,
             }
         }
         let worn = Vec.with_capacity<PieceFrom>(model.model.pieces.len())
-        for i in 0u64..model.model.pieces.len() { worn.push(book.piece_from(v, more, own, i, model.model.pieces[i])?) }
+        for i in 0u64..model.model.pieces.len() { worn.push(book.piece_from(v, i, model.model.pieces[i])?) }
         let clip: Option<u64> = .None
         if v.clip is .Some(name) {
             clip = model.model.rig.clip(name)
             if clip is .None { return .Err("missing visual clip") }
         }
         let screen: Option<u32> = .None
-        if own is .Some(at) {
-            if more.parts[at.to_u64()].screen is .Some(id) {
-                screen = book.screen(id)
-                if screen is .None { return .Err("missing renderTarget ${id}") }
-            }
+        if v.render_target is .Some(id) {
+            screen = book.screen(id)
+            if screen is .None { return .Err("missing renderTarget ${id}") }
         }
         let part = ShownPart {
             path: path.clone(), gi: here.gi && !here.held, primary, clip, speed: v.speed, looping: v.looping
@@ -467,12 +393,12 @@ priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, more: SceneMore,
         piece.decals = here.decals
         piece.sort_offset = here.sort_offset
         piece.held = here.held
-        piece.sections = m.sections
+        piece.sections = v.section_mask
         piece.broken = here.broken
         actor.parts.push(move piece)
         shown.parts.push(move part)
     }
-    for i in 0u64..v.parts.len() { c.attach(v.parts[i], more, models, book, which, here, "${path}.parts.${i}", mut actor, mut shown)? }
+    for i in 0u64..v.parts.len() { c.attach(v.parts[i], models, book, which, here, "${path}.parts.${i}", mut actor, mut shown)? }
     .Ok(())
 }
 

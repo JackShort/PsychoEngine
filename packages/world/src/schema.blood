@@ -298,6 +298,7 @@ fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
 }
 
 /// How an entity looks (`crates/world/src/visual.rs::Visual`): one shape, a model, or a group of parts.
+@derive(Eq)
 pub struct VisualSpec {
     pub kind: str
     pub asset: Option<str>
@@ -306,8 +307,13 @@ pub struct VisualSpec {
     pub scale: [f32; 3]
     pub size: [f32; 3]
     pub color: str
-    /// A surface of the project that it wears
+    /// A surface or a material of the project that it wears
     pub material: Option<str>
+    /// The same for single slots: `*` for every piece, the number of a piece, or the name that its
+    /// material has in the file of the model
+    pub materials: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    /// The camera in the game whose picture it shows
+    pub render_target: Option<str> = .None
     pub roughness: f32
     pub metallic: f32
     /// How its surface answers light. Without one its material decides.
@@ -317,9 +323,22 @@ pub struct VisualSpec {
     pub emission: f32
     pub opacity: f32
     pub casts_shadow: bool
+    /// Casts shadows without being seen itself, neither in a view nor in bounced light. So do its parts.
+    pub shadow_only: bool = false
     pub receives_decals: bool
+    /// Metres to add to the distance by which its see-through pieces are sorted. Below 0 they go over
+    /// things that stand nearer. It adds up through the parts.
+    pub sort_offset: f32 = 0.0f32
     pub gi: bool
     pub visible: bool
+    /// Whether the player holds it, with its parts. Then it has a lens and a depth of its own, so that
+    /// it never goes into a wall, and casts a shadow only if the second says so.
+    pub viewmodel: bool = false
+    pub viewmodel_shadow: bool = false
+    /// Which pieces of its model show, a bit for each
+    pub section_mask: u32 = std.u32.MAX
+    /// Of a model that can break: the state that this part shows. Without one it always shows.
+    pub form: Option<PieceForm> = .None
     pub segments: u32
     pub tube: f32
     pub bevel: f32
@@ -404,7 +423,9 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
         scale: v.scale
         size: v.size
         color: v.color.clone()
-        material: match v.material { .Some(m) => .Some(m.clone()), .None => .None }
+        material: v.material.clone()
+        materials: clone_str_map(v.materials)
+        render_target: v.render_target.clone()
         roughness: v.roughness
         metallic: v.metallic
         shading: v.shading
@@ -412,9 +433,15 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
         emission: v.emission
         opacity: v.opacity
         casts_shadow: v.casts_shadow
+        shadow_only: v.shadow_only
         receives_decals: v.receives_decals
+        sort_offset: v.sort_offset
         gi: v.gi
         visible: v.visible
+        viewmodel: v.viewmodel
+        viewmodel_shadow: v.viewmodel_shadow
+        section_mask: v.section_mask
+        form: v.form
         segments: v.segments
         tube: v.tube
         bevel: v.bevel
@@ -426,6 +453,13 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
         mesh: v.mesh.clone()
         parts: move parts
     }
+}
+
+/// Whether any part of it waits for its model to break.
+pub fn VisualSpec.breaks(v: VisualSpec) -> bool {
+    if v.form == .Some(.Broken) { return true }
+    for i in 0u64..v.parts.len() { if v.parts[i].breaks() { return true } }
+    false
 }
 
 /// What a camera looks at and how wide, in degrees. Without distances it sees from 0.07 to 490 m.
@@ -516,6 +550,20 @@ pub fn LightSpec.clone_light(l: LightSpec) -> LightSpec {
     }
 }
 
+/// Makes an entity one that the game moves, so that it has a pose and what hangs on it follows.
+@derive(Eq)
+pub struct Driver {
+    /// What this entity alone tells the game, as JSON text. Empty without any
+    pub data: str = ""
+    /// Whether it starts out of sight
+    pub hidden: bool = false
+    /// Whether the script of the game is shown it in each tick. Without one it is unless its body stands
+    /// still.
+    pub receive: Option<bool> = .None
+}
+
+pub fn Driver.clone_driver(d: Driver) -> Driver { Driver { data: d.data.clone(), hidden: d.hidden, receive: d.receive } }
+
 pub struct Entity {
     pub id: str
     pub name: str
@@ -523,6 +571,7 @@ pub struct Entity {
     pub tags: Vec<str>
     pub transform: Transform
     pub body: Option<Body>
+    pub driver: Option<Driver> = .None
     pub visual: Option<VisualSpec>
     pub light: Option<LightSpec>
     pub camera: Option<CameraSpec>
@@ -572,6 +621,7 @@ pub fn Entity.clone_entity(e: Entity) -> Entity {
         tags: move tags
         transform: e.transform
         body: match e.body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        driver: match e.driver { .Some(d) => .Some(d.clone_driver()), .None => .None }
         visual: match e.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
         light: match e.light { .Some(l) => .Some(l.clone_light()), .None => .None }
         camera: e.camera
