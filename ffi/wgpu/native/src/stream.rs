@@ -114,6 +114,9 @@ find!(render_pipeline, Render, w::RenderPipeline);
 find!(compute_pipeline, Compute, w::ComputePipeline);
 find!(queries, Queries, w::QuerySet);
 
+/// Beside the usage of an image: views may also take it in the other of the two formats that
+/// differ only in sRGB. `TEX_OTHER_GAMMA` in `packages/pe-gpu-abi/src/wide.blood`.
+const OTHER_GAMMA: u32 = 1 << 31;
 const RENDER: u32 = 0;
 
 /// The command list that grows while a stream is read.
@@ -499,15 +502,17 @@ impl Run<'_> {
         let c = self.c;
         let window = c.window.lock().unwrap().format;
         let made = c.checked(|| {
+            let own = codes::format(format, window)?;
+            let other = [if own != own.remove_srgb_suffix() { own.remove_srgb_suffix() } else { own.add_srgb_suffix() }];
             Some(c.device.create_texture(&w::TextureDescriptor {
                 label: label(name),
                 size: w::Extent3d { width: size[0], height: size[1], depth_or_array_layers: size[2].max(1) },
                 mip_level_count: mips.max(1),
                 sample_count: samples.max(1),
                 dimension: [w::TextureDimension::D1, w::TextureDimension::D2, w::TextureDimension::D3].get(dimension as usize).copied()?,
-                format: codes::format(format, window)?,
-                usage: w::TextureUsages::from_bits_retain(usage),
-                view_formats: &[],
+                format: own,
+                usage: w::TextureUsages::from_bits_retain(usage & !OTHER_GAMMA),
+                view_formats: if usage & OTHER_GAMMA != 0 { &other } else { &[] },
                 texture_binding_view_dimension: None,
             }))
         });

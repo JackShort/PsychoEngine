@@ -1,0 +1,38 @@
+/// The images and passes for the surfaces of a game's own materials.
+namespace pe_render
+
+test "light passes read a part of what shading reads" {
+    let main = forward_text(ForwardText {})?
+    for i in 0u64..3u64 { assert main.contains("@fragment fn ${light_pass_name(i)}(q:Quad)") }
+    // The sun's shadow alone fits a byte. The others tell three bytes of colour and their exponent.
+    assert light_pass_formats(0u64).len() == 1u64 && light_pass_formats(0u64)[0u64] == pe_gpu_abi.FMT_R8UNORM
+    let words = light_pass_formats(1u64).len() + light_pass_formats(2u64).len()
+    std.test.assert_eq("words", words, 5u64)
+    for i in 0u64..3u64 {
+        // All of them read the frame, the two images and the layers over them.
+        for b in [0u32, 50u32, 51u32, 54u32, 55u32] { assert light_pass_reads(i, b) }
+        // None reads its own words through the view that shading has, but the lamps read those before.
+        assert light_pass_reads(i, 57u32) == (i == 2u64)
+    }
+}
+
+test "notes tell objects and materials apart as far as their bits go" {
+    assert notes_fit(4_000_000u64, 511u32) && !notes_fit(4_000_000u64, 512u32) && !notes_fit(4_194_303u64, 1u32)
+    let shader = WGSL_NOTES
+    assert shader.contains("${NOTE_OBJECT_BITS}u")
+    std.test.assert_eq("plain", NOTE_PLAIN, 1u32 << (31u32 - NOTE_OBJECT_BITS))
+}
+
+test "surfaces of game materials take room for layers only if there are any" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 28u64)
+    let module = k.dev.create_shader_module("none", "@fragment fn none() {}")?
+    let plain = ThinSurfaces.new(mut k, Signals {}, module, 0u32, [64u32, 32u32], false, [])?
+    std.test.assert_eq("plain", plain.bytes(), 2048u64 * 53u64)
+    assert plain.serves([64u32, 32u32], false) && !plain.serves([64u32, 32u32], true) && !plain.serves([32u32, 64u32], false)
+    let layered = ThinSurfaces.new(mut k, Signals {}, module, 0u32, [64u32, 32u32], true, [])?
+    std.test.assert_eq("layered", layered.bytes(), 2048u64 * 73u64)
+    assert layered.serves([64u32, 32u32], true) && layered.serves([64u32, 32u32], false)
+    // At first nothing lies on a surface, so all of it shows.
+    for c in layered.layer_colors() { assert c.clear[3u64] == 1.0f32 && c.load == pe_gpu_abi.LOAD_CLEAR }
+    assert layered.colors(true)[0u64].load == pe_gpu_abi.LOAD_KEEP && layered.colors(false)[1u64].load == pe_gpu_abi.LOAD_CLEAR
+}

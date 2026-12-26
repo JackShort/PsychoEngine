@@ -560,10 +560,12 @@ export function createGpuDriver(device, options = {}) {
     const color = () => ({ r: f(), g: f(), b: f(), a: f() })
     switch (op) {
       case OP.WIDE_TEXTURE: {
-        const id = u()
+        const id = u(), extent = size(), mipLevelCount = u() || 1, sampleCount = u() || 1, own = format(u()), usage = u()
+        // The highest bit: views may also take it with or without sRGB, whichever its format is not.
+        const other = own.endsWith('-srgb') ? own.slice(0, -5) : `${own}-srgb`
         resources.set(id, device.createTexture({
-          size: size(), mipLevelCount: u() || 1, sampleCount: u() || 1, format: format(u()), usage: u(),
-          dimension: name(W.dimension, u()), label: text(),
+          size: extent, mipLevelCount, sampleCount, format: own, usage: usage & 0x7fffffff,
+          viewFormats: usage >>> 31 ? [other] : [], dimension: name(W.dimension, u()), label: text(),
         }))
         return
       }
