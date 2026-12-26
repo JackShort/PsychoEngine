@@ -1068,6 +1068,15 @@ needs { std.sys.Unix, std.sys.Net } {
     }
 }
 
+/// Hands the service a message that gets no answer. If it does not arrive, the next one that gets an
+/// answer says so.
+priv fn unix_socket_tell(sock_path: str, message: str) needs { std.sys.Unix, std.sys.Net } {
+    let .Ok(framed) = engine.encode_framed_line(message) else { return }
+    let fd = std.sys.Unix.connect(sock_path) catch { _ => return }
+    let _ = try std.sys.Net.send(fd, framed.view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
 /// Forwards a `pe --socket <sock> <cmd>` invocation to a live resident Unix-socket daemon.
 pub fn forward_cli_over_socket(
     sock_path: str,
@@ -1119,6 +1128,10 @@ pub fn forward_cli_over_socket(
                 }
                 let trimmed = line.trim()
                 if trimmed.len() == 0u64 { continue }
+                if !engine.mcp_gets_answer(trimmed) {
+                    unix_socket_tell(sock_path, trimmed)
+                    continue
+                }
                 match unix_socket_exchange(sock_path, trimmed) {
                     .Ok(reply) => {
                         let _ = try std.sys.Stdio.write_out("${reply}\n")
