@@ -636,6 +636,8 @@ pub struct BodyEntry {
     pub controller: Option<CharacterMove>
     pub frame_motion: Option<([f32; 3], [f32; 3])>
     pub lift: Option<f32>
+    /// The entity that this body came off, see `pieces.blood`
+    pub owner: Option<str>
 }
 
 pub struct Physics {
@@ -652,6 +654,8 @@ pub struct Physics {
     pub pair_limit: Option<u64>
     /// Whether a body with `ccd` ever came in. It spares every other world the search for one.
     holds_ccd: bool
+    /// How often the own body of an entity was replaced
+    shape_versions: pe_codec.SortedMap<u64>
     indices: BodyIndices
     pub fixed_bvh: QueryBvh
     pub fixed_bvh_valid: bool
@@ -681,6 +685,7 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         body_limit: .None
         pair_limit: .None
         holds_ccd: false
+        shape_versions: pe_codec.SortedMap.new<u64>()
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
@@ -709,6 +714,7 @@ pub fn Physics.default() -> Physics {
         body_limit: .None
         pair_limit: .None
         holds_ccd: false
+        shape_versions: pe_codec.SortedMap.new<u64>()
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
@@ -862,31 +868,36 @@ pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
     (false, lo)
 }
 
-pub fn Physics.insert(
-    mut w: Physics,
-    id: str,
-    body_in: Body,
-    translation: [f32; 3],
-    rotation: [f32; 4],
+/// Whether a body may come in. `others` more come with it, and the one at `besides` leaves.
+fn Physics.check_new(
+    w: Physics, id: str, body: Body, translation: [f32; 3], rotation: [f32; 4], others: u64, besides: u64,
 ) -> Result<(), str> {
     let limit = w.max_bodies()
-    let (found, idx) = w.find_body(id)
-    if !valid_id(id) || found || w.entries.len() >= limit {
+    let (found, _) = w.find_body(id)
+    if !valid_id(id) || found || w.entries.len() + others >= limit {
         return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
     }
     check_transform(translation, rotation)?
-    body_in.validate()?
-    if body_in.ccd || w.holds_ccd {
-        // Whichever of the two comes last is refused, so their order does not matter
-        let ccd = body_in.ccd
-        let felt = body_in.feels_contacts()
-        for i in 0u64..w.entries.len() {
-            if w.entries[i].body.ccd { ccd = true }
-            if w.entries[i].body.feels_contacts() { felt = true }
-        }
-        if ccd && felt { return .Err("Body ${id}: ${CCD_LATER}") }
-        w.holds_ccd = true
+    body.validate()?
+    w.check_ccd_of(id, body, besides)
+}
+
+/// Whichever of two bodies comes last is refused, so their order does not matter.
+fn Physics.check_ccd_of(w: Physics, id: str, body: Body, besides: u64) -> Result<(), str> {
+    if !body.ccd && !w.holds_ccd { return .Ok(()) }
+    let ccd = body.ccd
+    let felt = body.feels_contacts()
+    for i in 0u64..w.entries.len() {
+        if i == besides { continue }
+        if w.entries[i].body.ccd { ccd = true }
+        if w.entries[i].body.feels_contacts() { felt = true }
     }
+    if ccd && felt { return .Err("Body ${id}: ${CCD_LATER}") }
+    .Ok(())
+}
+
+/// A body that has just come in, after its checks.
+fn body_entry(id: str, body_in: Body, translation: [f32; 3], rotation: [f32; 4], index: u32) -> BodyEntry {
     let body = body_in.clone_body()
     body.canonicalize()
     let moments = compute_inertia(body)
@@ -906,9 +917,9 @@ pub fn Physics.insert(
         frame: match body.frame { .Some(f) => .Some(f.clone()), .None => .None }
         movement: .None
     }
-    let entry = BodyEntry {
+    BodyEntry {
         id: id.clone()
-        index: w.indices.take(idx)
+        index: index
         body: move body
         moments: moments
         mesh_tree: move tree
@@ -920,21 +931,39 @@ pub fn Physics.insert(
         controller: .None
         frame_motion: .None
         lift: .None
+        owner: .None
     }
-    let n = w.entries.len()
-    w.entries.push(move entry)
-    let j = n
+}
+
+/// Bodies came, left or changed their shape, so nothing holds that counts them by their places.
+fn Physics.forget_places(mut w: Physics) {
+    w.fixed_bvh_valid = false
+    w.resting_bvh_valid = false
+    w.static_broad_valid = false
+    w.joint_body_cache_valid = false
+    w.forget_sleep_groups()
+}
+
+pub fn Physics.insert(
+    mut w: Physics,
+    id: str,
+    body: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> Result<(), str> {
+    w.check_new(id, body, translation, rotation, 0u64, NO_PLACE)?
+    if body.ccd { w.holds_ccd = true }
+    let (_, idx) = w.find_body(id)
+    let index = w.indices.take(idx)
+    let j = w.entries.len()
+    w.entries.push(body_entry(id, body, translation, rotation, index))
     while j > idx {
         w.entries.swap(j - 1u64, j)
         let other = w.entries[j].index
         w.indices.moved(other, j)
         j -= 1u64
     }
-    w.fixed_bvh_valid = false
-    w.resting_bvh_valid = false
-    w.static_broad_valid = false
-    w.joint_body_cache_valid = false
-    w.forget_sleep_groups()
+    w.forget_places()
     .Ok(())
 }
 
@@ -1559,7 +1588,26 @@ pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
         }
         jb.push_byte(125u8)
     }
-    jb.push_raw("},\"events\":[")
+    jb.push_byte(125u8)
+    let first = true
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].owner is .Some(owner) {
+            jb.push_raw(if first { ",\"pieceOwners\":{" } else { "," })
+            first = false
+            jb.push_str(w.entries[i].id)
+            jb.push_byte(58u8)
+            jb.push_str(owner)
+        }
+    }
+    if !first { jb.push_byte(125u8) }
+    for i in 0u64..w.shape_versions.len() {
+        jb.push_raw(if i == 0u64 { ",\"shapeVersions\":{" } else { "," })
+        if w.shape_versions.key_at(i) is .Some(id) { jb.push_str(id) }
+        jb.push_byte(58u8)
+        if w.shape_versions.val_at_view(i) is .Some(n) { jb.push_u64(n) }
+    }
+    if !w.shape_versions.is_empty() { jb.push_byte(125u8) }
+    jb.push_raw(",\"events\":[")
     for i in 0u64..w.events.len() {
         if i > 0u64 { jb.push_byte(44u8) }
         push_contact_event_json(mut jb, w.events[i])
@@ -1652,7 +1700,12 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
             frame_motion: e.frame_motion
             moments: e.moments
             mesh_tree: move tree
+            owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
         })
+    }
+    let versions = pe_codec.SortedMap.with_capacity<u64>(w.shape_versions.len())
+    for i in 0u64..w.shape_versions.len() {
+        if w.shape_versions.key_at(i) is .Some(id) { let _ = versions.insert(id.clone(), w.shape_version(id)) }
     }
     let events = Vec.with_capacity<ContactEvent>(w.events.len())
     for i in 0u64..w.events.len() { events.push(w.events[i].clone_event()) }
@@ -1684,6 +1737,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
         body_limit: w.body_limit
         pair_limit: w.pair_limit
         holds_ccd: w.holds_ccd
+        shape_versions: move versions
         indices: w.indices.duplicate()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false

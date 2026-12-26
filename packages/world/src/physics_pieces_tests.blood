@@ -1,0 +1,169 @@
+/// What breaks off an entity becomes a body, and what is left of it gets another shape. Whole worlds
+/// are compared with `main` in `packages/engine/src/physics_scenes_tests.blood`.
+namespace world
+
+priv const NO_TILT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+priv fn slab() -> Body {
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = .Box { half_extents: [5.0f32, 0.5f32, 5.0f32] }
+    b
+}
+
+priv fn stone() -> Body {
+    let b = Body.default()
+    b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    b.mass = 100.0f32
+    b
+}
+
+priv fn piece_at(id: str, x: f32) -> Piece {
+    Piece { owner: "house".clone(), id: id.clone(), body: stone(), translation: [x, 20.0f32, 0.0f32], rotation: NO_TILT }
+}
+
+priv fn owner_text(w: Physics, id: str) -> str {
+    match w.piece_owner(id) { .Some(owner) => move owner, .None => "nobody".clone() }
+}
+
+test "pieces come and go, and what lay on them falls" {
+    let w = Physics.default()
+    assert w.insert("house", slab(), [0.0f32, 10.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    assert w.insert_piece("house", "house.loose1", stone(), [0.0f32, 11.1f32, 0.0f32], NO_TILT) is .Ok(_)
+    assert w.insert_piece("house", "house", stone(), [0.0f32, 0.0f32, 0.0f32], NO_TILT) is .Err(_)
+    assert owner_text(w, "house.loose1") == "house" && owner_text(w, "house") == "nobody"
+    let ground = Terrain.default()
+    for _ in 0u32..180u32 { assert w.step(ground, -100.0f32) is .Ok(_) }
+    let .Some(rests) = w.pose("house.loose1") else { assert false; return }
+    assert std.f32.abs(rests.translation[1u64] - 11.0f32) < 0.05f32 && rests.sleeping
+    assert w.clone_physics().snapshot_json() == w.snapshot_json()
+
+    let nowhere = [0.0f32, 0.0f32, 0.0f32]
+    assert w.replace_own("house", .None, nowhere, NO_TILT) is .Ok(true)
+    for _ in 0u32..30u32 { assert w.step(ground, -100.0f32) is .Ok(_) }
+    let .Some(falls) = w.pose("house.loose1") else { assert false; return }
+    assert falls.translation[1u64] < 10.5f32
+    let own: Option<Body> = .Some(slab())
+    assert w.replace_own("house", own, [0.0f32, 10.0f32, 0.0f32], NO_TILT) is .Ok(true)
+    assert owner_text(w, "house") == "house"
+    assert w.return_own("house", own, [0.0f32, 10.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    assert owner_text(w, "house") == "nobody" && w.shape_version("house") == 3u64
+    let all: [str; 1] = ["house.loose1"]
+    assert w.remove_pieces(all) is .Ok(_)
+    assert w.remove_pieces(all) is .Err(_)
+    assert w.body("house") is .Some(_) && w.len() == 1u64
+}
+
+test "many pieces at one go are the same as one after the other" {
+    let names: [str; 6] = ["zz", "house.b", "a", "house.a", "m", "b"]
+    let at_once = Physics.default()
+    let in_turn = Physics.default()
+    for id in ["house", "c", "n"] {
+        assert at_once.insert(id, slab(), [0.0f32, 0.0f32, 40.0f32], NO_TILT) is .Ok(_)
+        assert in_turn.insert(id, slab(), [0.0f32, 0.0f32, 40.0f32], NO_TILT) is .Ok(_)
+    }
+    let .Some(before) = at_once.body_ref("n") else { assert false; return }
+    let pieces = Vec.new<Piece>()
+    for i in 0u64..6u64 {
+        let p = piece_at(names[i], i.to_f32() * 2.0f32)
+        assert in_turn.insert_piece(p.owner, p.id, p.body, p.translation, p.rotation) is .Ok(_)
+        pieces.push(move p)
+    }
+    assert at_once.insert_pieces(pieces.view_of()) is .Ok(_)
+    assert at_once.snapshot_json() == in_turn.snapshot_json()
+    assert at_once.body_ref("n") == .Some(before)
+    for i in 0u64..at_once.entries.len() {
+        let .Some(body) = at_once.body_ref(at_once.entries[i].id) else { assert false; return }
+        let .Some(e) = at_once.body_at(body) else { assert false; return }
+        assert e.id == at_once.entries[i].id
+        assert in_turn.body_ref(at_once.entries[i].id) == .Some(body)
+    }
+    // Take out some from the front, the middle and the end
+    let gone: [str; 3] = ["zz", "a", "house.b"]
+    assert at_once.remove_pieces(gone) is .Ok(_)
+    assert at_once.len() == 6u64 && at_once.body_ref("a") is .None
+    for i in 0u64..at_once.entries.len() {
+        let .Some(body) = at_once.body_ref(at_once.entries[i].id) else { assert false; return }
+        let .Some(e) = at_once.body_at(body) else { assert false; return }
+        assert e.id == at_once.entries[i].id
+    }
+}
+
+test "one wrong piece keeps all of them out" {
+    let w = Physics.default()
+    assert w.insert("house", slab(), [0.0f32, 0.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    let before = w.snapshot_json()
+    // Twice the same name, a name that is taken, no owner, no place
+    for wrong in 0u64..4u64 {
+        let pieces = Vec.new<Piece>()
+        pieces.push(piece_at("one", 0.0f32))
+        let last = piece_at("two", 3.0f32)
+        if wrong == 0u64 { last.id = "one".clone() }
+        if wrong == 1u64 { last.id = "house".clone(); last.owner = "barn".clone() }
+        if wrong == 2u64 { last.owner = "".clone() }
+        if wrong == 3u64 { last.translation[0u64] = 1.0e9f32 }
+        pieces.push(move last)
+        assert w.insert_pieces(pieces.view_of()) is .Err(_)
+        assert w.snapshot_json() == before
+    }
+    let ids: [str; 1] = ["house"]
+    assert w.remove_pieces(ids) is .Err(_)
+    let far: Option<Body> = .Some(slab())
+    assert w.replace_own("house", far, [1.0e9f32, 0.0f32, 0.0f32], NO_TILT) is .Err(_)
+    assert w.snapshot_json() == before
+}
+
+test "a body that gets another shape keeps its number, and a joint keeps it from changing" {
+    let w = Physics.default()
+    assert w.insert("wall", slab(), [0.0f32, 0.5f32, 0.0f32], NO_TILT) is .Ok(_)
+    assert w.insert("lamp", stone(), [0.0f32, 3.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    let .Some(number) = w.body_ref("wall") else { assert false; return }
+    let low = slab()
+    low.shape = .Box { half_extents: [5.0f32, 0.2f32, 5.0f32] }
+    let broken: Option<Body> = .Some(move low)
+    let at = [0.0f32, 0.2f32, 0.0f32]
+    assert w.replace_own("wall", broken, at, NO_TILT) is .Ok(true)
+    let .Some(e) = w.body_at(number) else { assert false; return }
+    assert e.id == "wall" && e.pose.translation == at
+    let rope = Joint.default("lamp", "wall")
+    rope.kind = .Rope { length: 4.0f32 }
+    assert w.add_joint(move rope) is .Ok(_)
+    let before = w.snapshot_json()
+    assert w.replace_own("wall", .None, at, NO_TILT) is .Ok(false)
+    assert w.snapshot_json() == before
+    assert w.shape_version("wall") == 1u64
+}
+
+test "who stood on a piece, rode it or touched it lets go of it" {
+    let w = Physics.default()
+    assert w.insert("house", slab(), [0.0f32, -10.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    let raft = slab()
+    raft.kind = .Kinematic
+    assert w.insert_piece("house", "raft", raft, [0.0f32, 5.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    assert w.insert("crate", stone(), [2.0f32, 6.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    let rider = stone()
+    rider.frame = .Some("raft")
+    assert w.insert("rider", rider, [-2.0f32, 6.0f32, 0.0f32], NO_TILT) is .Ok(_)
+    let walker = Body.default()
+    walker.kind = .Kinematic
+    walker.shape = .Capsule { radius: 0.3f32, half_height: 0.5f32 }
+    assert w.insert("walker", walker, [0.0f32, 6.31f32, 0.0f32], NO_TILT) is .Ok(_)
+    let ground = Terrain.default()
+    for _ in 0u32..5u32 {
+        assert w.apply("walker", .MoveAndSlide { request: CharacterMove.default() }) is .Ok(_)
+        assert w.step(ground, -100.0f32) is .Ok(_)
+    }
+    let .Some(stood) = w.pose("walker") else { assert false; return }
+    assert stood.support == .Some("raft") && !w.events.is_empty()
+    let ids: [str; 1] = ["raft"]
+    assert w.remove_pieces(ids) is .Ok(_)
+    let .Some(walks) = w.pose("walker") else { assert false; return }
+    assert walks.support is .None && !walks.grounded
+    let .Some(done) = walks.movement else { assert false; return }
+    assert done.support is .None && done.hits.is_empty()
+    let .Some(rides) = w.pose("rider") else { assert false; return }
+    assert rides.frame is .None
+    for i in 0u64..w.events.len() { assert w.events[i].a != "raft" && w.events[i].b != "raft" }
+    for i in 0u64..w.contact_impulses.len() { assert w.contact_impulses[i].a != "raft" && w.contact_impulses[i].b != "raft" }
+    assert w.step(ground, -100.0f32) is .Ok(_)
+}

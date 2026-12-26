@@ -12,7 +12,7 @@
 /// | `joints-edited` | joints that change while the game runs |
 /// | `actions` | a cylinder. `actions-boxes` is the same without it |
 /// | `fast` | `ccd` |
-/// | `removed` | bodies that leave |
+/// | `removed` | a cylinder. `removed-round` is the same without it |
 /// | `saved` | reading a state back |
 /// | `side-view` | the plane of x and y |
 /// | `wheels` | wheels |
@@ -22,11 +22,12 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 29] = [
+priv const PLAYED_SCENES: [str; 31] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
     "actions-boxes", "changes", "mass",
     "rays", "rays-hills",
+    "removed-round", "pieces",
     "walks", "walks-decks", "walks-hills", "walks-crowd",
     "hills", "water-dry", "water-dug", "water-sleep",
     "water-fault", "water-load", "water-lying", "water-falls",
@@ -44,6 +45,25 @@ priv struct SceneStep {
 priv enum SceneAct {
     OnBody { id: str, action: world.BodyAction }
     WaterLevel { y: f32 }
+    ComesIn { piece: ScenePlaced }
+    /// These bodies leave
+    Leave { ids: Vec<str> }
+    /// Another body in the place of an entity's own one, or none. With `back` it is its own again.
+    Own { id: str, body: Option<world.Body>, at: [f32; 3], turn: [f32; 4], back: bool }
+}
+
+/// A body of a scene. One with an owner came off that entity.
+priv struct ScenePlaced {
+    id: str
+    owner: str
+    body: world.Body
+    at: [f32; 3]
+    turn: [f32; 4]
+}
+
+priv fn ScenePlaced.put(b: ScenePlaced, mut w: world.Physics) -> Result<(), str> {
+    if b.owner.is_empty() { return w.insert(b.id, b.body, b.at, b.turn) }
+    w.insert_piece(b.owner, b.id, b.body, b.at, b.turn)
 }
 
 /// The least x and z of an area and its largest.
@@ -163,6 +183,16 @@ priv fn read_scene_field(mut f: world.Fields) -> SceneField {
     }
 }
 
+priv fn read_scene_body(mut part: world.Fields, scene: str, mut issues: Vec<world.Issue>) -> Option<ScenePlaced> {
+    let id = part.text("id", "")
+    let owner = part.text("owner", "")
+    let at = part.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+    let turn = part.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let .Some(v) = part.take("body") else { return .None }
+    let .Some(body) = world.Body.from_json(move v, "${scene}.${id}.body", mut issues) else { return .None }
+    .Some(ScenePlaced { id: move id, owner: move owner, body: move body, at: at, turn: turn })
+}
+
 priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<PhysicsScene> needs { std.sys.Fs } {
     let text = read_scene_text("${name}.json")
     let .Some(f) = world.Fields.of_text(text, name, mut issues) else { return .None }
@@ -185,13 +215,8 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
     let water_y = f.number("waterLevel", 0.0f32)
 
     for part in move f.objects("bodies") {
-        let id = part.text("id", "")
-        let at = part.triple("translation", [0.0f32, 0.0f32, 0.0f32])
-        let turn = part.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
-        if part.take("body") is .Some(v) {
-            if world.Body.from_json(move v, "${name}.${id}.body", mut issues) is .Some(b) {
-                if w.insert(id, b, at, turn) is .Err(why) { part.issue("body", why) }
-            }
+        if read_scene_body(mut part, name, mut issues) is .Some(b) {
+            if b.put(mut w) is .Err(why) { part.issue("body", why) }
         }
         part.end([], mut issues)
     }
@@ -218,6 +243,23 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
                         steps.push(SceneStep { from: from, to: to, act: .OnBody { id: move id, action: move action } })
                     }
                 }
+            } else if op == "insert" {
+                if act.object("placed") is .Some(placed) {
+                    if read_scene_body(mut placed, name, mut issues) is .Some(b) {
+                        steps.push(SceneStep { from: from, to: to, act: .ComesIn { piece: move b } })
+                    }
+                    placed.end([], mut issues)
+                }
+            } else if op == "remove" {
+                steps.push(SceneStep { from: from, to: to, act: .Leave { ids: act.texts("ids") } })
+            } else if op == "own" {
+                let id = act.text("id", "")
+                let body: Option<world.Body> = .None
+                if act.take("body") is .Some(v) { body = world.Body.from_json(move v, "${name}.steps.${id}", mut issues) }
+                let at = act.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+                let turn = act.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                let back = act.flag("back", false)
+                steps.push(SceneStep { from: from, to: to, act: .Own { id: move id, body: move body, at: at, turn: turn, back: back } })
             } else {
                 act.issue("op", "this version cannot do '${op}' yet")
             }
@@ -253,9 +295,22 @@ priv fn play_scene_tick(
 ) -> str {
     for i in 0u64..steps.len() {
         if tick < steps[i].from || tick > steps[i].to { continue }
-        if steps[i].act is .OnBody { id, action } {
-            if w.apply(id, action) is .Err(why) { return "tick ${tick}, ${id}: ${why}" }
+        let done: Result<(), str> = match steps[i].act {
+            .OnBody { id, action } => w.apply(id, action)
+            .WaterLevel { .. } => .Ok(())
+            .ComesIn { piece } => piece.put(mut w)
+            .Leave { ids } => w.remove_pieces(ids.view_of())
+            .Own { id, body, at, turn, back } => if back {
+                w.return_own(id, body, at, turn)
+            } else {
+                match w.replace_own(id, body, at, turn) {
+                    .Ok(true) => .Ok(())
+                    .Ok(false) => .Err("a joint holds ${id}")
+                    .Err(why) => .Err(why)
+                }
+            }
         }
+        if done is .Err(why) { return "tick ${tick}: ${why}" }
     }
     let done = match field {
         .Some(water) => w.step_at_with_water(terrain, water_y, tick, water)

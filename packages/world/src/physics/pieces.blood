@@ -1,0 +1,263 @@
+/// Bodies that belong to an entity without being one: what broke off it, and the shape of what is left
+/// (`crates/world/src/physics/pieces.rs` and `stream.rs` of `main`). A plugin puts them in and takes
+/// them away while the game runs. They collide, get hit and rest like any other body.
+namespace world
+
+/// A body that came off `owner`.
+pub struct Piece {
+    pub owner: str
+    pub id: str
+    pub body: Body
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// The entity that a body came off. One whose own body was replaced owns itself.
+pub fn Physics.piece_owner(w: Physics, id: str) -> Option<str> {
+    let (known, at) = w.find_body(id)
+    if !known { return .None }
+    match w.entries[at].owner { .Some(owner) => .Some(owner.clone()), .None => .None }
+}
+
+/// 0 until `replace_own` or `return_own` changes the entity's shape, then one more each time.
+pub fn Physics.shape_version(w: Physics, id: str) -> u64 {
+    match w.shape_versions.get_view(id) { .Some(n) => n, .None => 0u64 }
+}
+
+pub fn Physics.insert_piece(
+    mut w: Physics, owner: str, id: str, body: Body, translation: [f32; 3], rotation: [f32; 4],
+) -> Result<(), str> {
+    check_owner(owner, id)?
+    w.insert(id, body, translation, rotation)?
+    let (_, at) = w.find_body(id)
+    w.entries[at].owner = .Some(owner.clone())
+    .Ok(())
+}
+
+priv fn check_owner(owner: str, id: str) -> Result<(), str> {
+    if !valid_id(owner) || owner == id { return .Err("${id}: a piece needs another entity as its owner") }
+    .Ok(())
+}
+
+/// All of them or, with an error, none. The bodies that are there make room only once.
+pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str> {
+    if pieces.is_empty() { return .Ok(()) }
+    let old = w.entries.len()
+    let limit = w.max_bodies()
+    let ccd = false
+    let felt = false
+    for i in 0u64..pieces.len() {
+        check_owner(pieces[i].owner, pieces[i].id)?
+        w.check_new(pieces[i].id, pieces[i].body, pieces[i].translation, pieces[i].rotation, i, NO_PLACE)?
+        if pieces[i].body.ccd { ccd = true }
+        if pieces[i].body.feels_contacts() { felt = true }
+        if ccd && felt { return .Err("Body ${pieces[i].id}: ${CCD_LATER}") }
+    }
+    // In the order of the names, as the bodies stand
+    let order = Vec.with_capacity<u64>(pieces.len())
+    for i in 0u64..pieces.len() { order.push(i) }
+    order.sort_by(|m: u64, n: u64| -> Ordering { pe_codec.cmp_str_bytes(pieces[m].id, pieces[n].id) })
+    for k in 1u64..order.len() {
+        let id = pieces[order[k]].id
+        if id == pieces[order[k - 1u64]].id { return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"") }
+    }
+    let places = Vec.with_capacity<u64>(order.len())
+    for k in 0u64..order.len() {
+        let (_, at) = w.find_body(pieces[order[k]].id)
+        places.push(at + k)
+    }
+    if ccd { w.holds_ccd = true }
+
+    // Where each body goes: first those that are there, then the new ones in the order of their names
+    let goes = Vec.with_capacity<u64>(old + order.len())
+    let before = 0u64
+    for i in 0u64..old {
+        while before < places.len() && places[before] <= i + before { before += 1u64 }
+        goes.push(i + before)
+    }
+    // Numbers go by the list, as if the pieces came one after the other
+    let numbers = Vec.with_capacity<u32>(pieces.len())
+    for _ in 0u64..pieces.len() { numbers.push(w.indices.take(0u64)) }
+    for k in 0u64..order.len() {
+        let p = pieces[order[k]]
+        let index = numbers[order[k]]
+        let entry = body_entry(p.id, p.body, p.translation, p.rotation, index)
+        entry.owner = .Some(p.owner.clone())
+        w.entries.push(move entry)
+        goes.push(places[k])
+    }
+    for i in 0u64..goes.len() {
+        while goes[i] != i {
+            let to = goes[i]
+            w.entries.swap(i, to)
+            goes.swap(i, to)
+        }
+    }
+    for i in places[0u64]..w.entries.len() {
+        let index = w.entries[i].index
+        w.indices.moved(index, i)
+    }
+    w.forget_places()
+    .Ok(())
+}
+
+/// All of them or, with an error, none. What rested on them falls.
+pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
+    if ids.is_empty() { return .Ok(()) }
+    let gone = w.no_marks()
+    for i in 0u64..ids.len() {
+        let (known, at) = w.find_body(ids[i])
+        let piece = false
+        if known { piece = w.entries[at].owner is .Some(_) }
+        if !piece { return .Err("${ids[i]} is no piece") }
+        gone[at] = true
+    }
+    for i in 0u64..w.config.joints.len() {
+        let j = w.config.joints[i]
+        if w.is_marked(gone.view_of(), j.a) { return .Err("${j.a}: a jointed body cannot leave a streamed region") }
+        if w.is_marked(gone.view_of(), j.b) { return .Err("${j.b}: a jointed body cannot leave a streamed region") }
+    }
+    w.leave(gone.view_of())
+    .Ok(())
+}
+
+/// Another body in the place of the entity's own one, or none, until `return_own`. False if a joint
+/// holds the entity: then nothing changes. The new body has the number (`BodyRef`) of the old one.
+pub fn Physics.replace_own(
+    mut w: Physics, entity: str, body: Option<Body>, translation: [f32; 3], rotation: [f32; 4],
+) -> Result<bool, str> {
+    for i in 0u64..w.config.joints.len() {
+        if w.config.joints[i].a == entity || w.config.joints[i].b == entity { return .Ok(false) }
+    }
+    if body is .Some(b) { b.validate()? }
+    if !valid_id(entity) { return .Err("\"${entity}\" is no body of its own") }
+    let (known, at) = w.find_body(entity)
+    let gone = w.no_marks()
+    if known { gone[at] = true }
+    match body {
+        .Some(b) => {
+            check_transform(translation, rotation)?
+            let count = if known { w.entries.len() } else { w.entries.len() + 1u64 }
+            let limit = w.max_bodies()
+            if count > limit { return .Err("Expected at most ${limit} bodies, not ${count}") }
+            w.check_ccd_of(entity, b, if known { at } else { NO_PLACE })?
+            if known {
+                w.let_go(gone.view_of())
+                let index = w.entries[at].index
+                w.entries[at] = body_entry(entity, b, translation, rotation, index)
+                if b.ccd { w.holds_ccd = true }
+                w.forget_places()
+            } else {
+                w.insert(entity, b, translation, rotation)?
+            }
+            w.entries[at].owner = .Some(entity.clone())
+        }
+        .None => { if known { w.leave(gone.view_of()) } }
+    }
+    let version = w.shape_version(entity) + 1u64
+    let _ = w.shape_versions.insert(entity.clone(), version)
+    .Ok(true)
+}
+
+/// Undoes `replace_own` with the body that the entity had.
+pub fn Physics.return_own(
+    mut w: Physics, entity: str, body: Option<Body>, translation: [f32; 3], rotation: [f32; 4],
+) -> Result<(), str> {
+    if w.replace_own(entity, body, translation, rotation)? {
+        let (known, at) = w.find_body(entity)
+        if known { w.entries[at].owner = .None }
+    }
+    .Ok(())
+}
+
+/// One mark for each place in `entries`, all false.
+priv fn Physics.no_marks(w: Physics) -> Vec<bool> {
+    let marks = Vec.with_capacity<bool>(w.entries.len())
+    for _ in 0u64..w.entries.len() { marks.push(false) }
+    marks
+}
+
+priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
+    let (known, at) = w.find_body(id)
+    known && marks[at]
+}
+
+/// Takes the marked bodies out.
+priv fn Physics.leave(mut w: Physics, gone: [bool]) {
+    w.let_go(gone)
+    let kept = 0u64
+    for i in 0u64..gone.len() {
+        let index = w.entries[i].index
+        if gone[i] {
+            w.indices.release(index)
+            continue
+        }
+        if kept != i {
+            w.entries.swap(kept, i)
+            w.indices.moved(index, kept)
+        }
+        kept += 1u64
+    }
+    w.entries.truncate(kept)
+    w.forget_places()
+}
+
+/// Drops every contact and every result of the last tick that names a marked body.
+priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
+    let stay = Vec.with_capacity<bool>(w.events.len())
+    for i in 0u64..w.events.len() { stay.push(!w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b)) }
+    keep_marked(mut w.events, stay.view_of())
+    stay.clear()
+    for i in 0u64..w.contact_impulses.len() {
+        stay.push(!w.is_marked(gone, w.contact_impulses[i].a) && !w.is_marked(gone, w.contact_impulses[i].b))
+    }
+    keep_marked(mut w.contact_impulses, stay.view_of())
+
+    for i in 0u64..gone.len() {
+        if gone[i] { continue }
+        let stood = false
+        if w.entries[i].pose.support is .Some(id) { stood = w.is_marked(gone, id) }
+        if stood {
+            w.entries[i].pose.support = .None
+            w.entries[i].pose.grounded = false
+        }
+        let rode = false
+        if w.entries[i].pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
+        if rode { w.entries[i].pose.frame = .None }
+        let next: Option<Movement> = .None
+        if w.entries[i].pose.movement is .Some(m) { next = w.movement_without(gone, m) }
+        if next is .Some(_) { w.entries[i].pose.movement = move next }
+    }
+}
+
+/// The report of a walk without the marked bodies. None if it names none of them.
+priv fn Physics.movement_without(w: Physics, gone: [bool], m: Movement) -> Option<Movement> {
+    let stood = false
+    if m.support is .Some(id) { stood = w.is_marked(gone, id) }
+    let changed = stood
+    let stay = Vec.with_capacity<bool>(m.hits.len())
+    for i in 0u64..m.hits.len() {
+        let stays = !w.is_marked(gone, m.hits[i].id)
+        if !stays { changed = true }
+        stay.push(stays)
+    }
+    if !changed { return .None }
+    let out = m.clone_movement()
+    keep_marked(mut out.hits, stay.view_of())
+    if stood {
+        out.support = .None
+        out.grounded = false
+    }
+    .Some(move out)
+}
+
+/// Keeps what `stay` says, in its order.
+priv fn keep_marked<T>(mut list: Vec<T>, stay: [bool]) {
+    let kept = 0u64
+    for i in 0u64..stay.len() {
+        if !stay[i] { continue }
+        if kept != i { list.swap(kept, i) }
+        kept += 1u64
+    }
+    list.truncate(kept)
+}
