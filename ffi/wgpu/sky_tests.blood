@@ -1,0 +1,122 @@
+/// The sky of a project on the real card, with what the Rust renderer made of the same file at
+/// commit 01d63e8e.
+namespace pe.ffi.wgpu
+
+/// The file of a sky whose levels hold waves of colour. Levels that `widest` leaves out hold
+/// nothing that could be read.
+priv fn waves_of_sky(widest: u32) -> Vec<u8> fails { art.ArtError } {
+    let file = Vec.new<u8>()
+    for b in [68u8, 77u8, 69u8, 50u8] { file.push(b) }
+    for i in 0u32..27u32 { push_number(mut file, std.f32.to_bits((i * 7u32 % 27u32).to_f32() * 0.0625f32 - 0.5f32)) }
+    for i in 0u64..art.SKY_LUT_BYTES { file.push(((i * 31u64) % 251u64).to_u8()) }
+    for i in 0u32..7u32 {
+        let n = 2048u32 >> i
+        if n > widest { push_number(mut file, 1u32); file.push(7u8); continue }
+        let pixels = Vec.with_capacity<u8>((n * n / 2u32 * 3u32).to_u64())
+        for y in 0u32..n / 2u32 {
+            for x in 0u32..n {
+                // Triangles, so that no sine decides what the file holds.
+                let fold = |v: u32, wide: u32| -> u32 { let t = v % (2u32 * wide); (if t < wide { t } else { 2u32 * wide - 1u32 - t }) * 255u32 / wide }
+                pixels.push(fold(x * 2048u32 / n, 256u32).to_u8())
+                pixels.push(fold(y * 2048u32 / n + 40u32 * i, 128u32).to_u8())
+                pixels.push((fold((x + y) * 2048u32 / n, 512u32) / 2u32 + 64u32).to_u8())
+            }
+        }
+        let packed = art.jpeg_encode_baseline(pixels.view_of(), n, n / 2u32, 3u8, 85u32)?
+        push_number(mut file, packed.len().to_u32())
+        for b in packed { file.push(b) }
+    }
+    file
+}
+
+priv fn push_number(mut out: Vec<u8>, v: u32) { for i in 0u32..4u32 { out.push((v >> (i * 8u32) & 0xffu32).to_u8()) } }
+
+test "a sky of the project shows the levels of the Rust renderer" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 512u64 << 20u64)
+        let sky = pe_render.SkyPicture.new(mut k, true, true)?
+        let file = waves_of_sky(1024u32)?
+        sky.install(mut k, file.view_of())?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        for i in 0u32..6u32 {
+            let level = k.dev.create_image_view(sky.image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, mip: i, mips: 1u32 })?
+            ask_texels(mut k, mut e, 1u32 + i, level, 1024u32 >> i, 512u32 >> i, 0u32)?
+        }
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        // Means of the levels, from the Rust renderer at commit 01d63e8e. Its JPEG decoder rounds some
+        // colours to the next step of 255, so the texels are not the same to the bit.
+        let expected: [[f32; 4]; 6] = [
+            [0.4961159f32, 0.49412265f32, 0.49857152f32, 1.0f32], [0.49619082f32, 0.4941289f32, 0.4980968f32, 1.0f32]
+            [0.4963647f32, 0.4942493f32, 0.4980756f32, 1.0f32], [0.49668545f32, 0.4943283f32, 0.4985754f32, 0.49011377f32]
+            [0.49628523f32, 0.4939568f32, 0.49708948f32, 1.0f32], [0.4978554f32, 0.4939032f32, 0.50061274f32, 1.0f32]
+        ]
+        for i in 0u64..6u64 {
+            let size = (524288u32 >> (i.to_u32() * 2u32)).to_u64()
+            let texels = floats(answer(ctx, 1u32 + i.to_u32(), size * 4u64))
+            let got = mean_of(texels, 0u64, size)
+            for j in 0u64..4u64 { assert alike(got[j], expected[i][j]) }
+            // The level of 128 texels carries the table of the reflection.
+            if i == 3u64 { for j in 0u64..size { assert std.f32.abs(texels[j * 4u64 + 3u64] * 255.0f32 - ((j * 31u64) % 251u64).to_f32()) < 0.01f32 } }
+        }
+    }
+}
+
+/// Reads one texel of each of 32 slices of 64 rows.
+priv const LOOK_AT_ROWS: str = """
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f, 32>;
+@compute @workgroup_size(32) fn look(@builtin(local_invocation_index) i: u32) { out[i] = textureLoad(image, vec2u(i * 131u, i * 64u + i), 0); }
+"""
+
+test "a finer sky appears once its last row is there" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 512u64 << 20u64)
+        let sky = pe_render.SkyPicture.new(mut k, true, false)?
+        let file = waves_of_sky(2048u32)?
+        sky.install(mut k, file.view_of())?
+        let before = k.total()
+        let packet = Vec.with_capacity<u8>(art.BACKDROP_DECODED)
+        for b in [68u8, 77u8, 80u8, 49u8] { packet.push(b) }
+        let digest = pe_codec.digest_bytes(file.view_of())
+        for i in 0u64..32u64 { packet.push(digest[i]) }
+        for y in 0u32..2048u32 { for x in 0u32..4096u32 { for v in [x & 255u32, y & 255u32, (x + y) >> 5u32, 255u32] { packet.push((v & 255u32).to_u8()) } } }
+        sky.refine(mut k, move packet)?
+        assert k.total() - before == art.BACKDROP_HEIGHT * art.BACKDROP_ROW
+        for i in 0u32..32u32 {
+            assert sky.background().id == sky.seen.id
+            assert sky.add_rows(mut k)? == (i == 31u32)
+        }
+        assert sky.background().id != sky.seen.id && !sky.add_rows(mut k)?
+        let program = k.dev.create_compute_pipeline(0u32, k.dev.create_shader_module("look", LOOK_AT_ROWS)?, "look", false)?
+        let out = k.dev.create_buffer("texels", gpu.BufferDesc { size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+        let back = k.dev.create_buffer("answer", gpu.BufferDesc { size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        let image = pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky.background().id, offset: 0u32, size: 0u32 }
+        let group = k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [image, whole(1u32, out)])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("look")
+        e.set_compute_pipeline(program)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        e.copy_buffer_to_buffer(out, 0u32, back, 0u32, 512u32)
+        e.read_later(1u32, back, 0u32, 512u32)
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let seen = floats(answer(ctx, 1u32, 128u64))
+        for i in 0u32..32u32 {
+            let (x, y) = (i * 131u32, i * 65u32)
+            let wanted = [x & 255u32, y & 255u32, ((x + y) >> 5u32) & 255u32, 255u32]
+            for j in 0u64..4u64 { assert std.f32.abs(seen[i.to_u64() * 4u64 + j] * 255.0f32 - wanted[j].to_f32()) < 0.01f32 }
+        }
+        // Another sky takes the finer picture of the old one away.
+        sky.install(mut k, file.view_of())?
+        assert sky.background().id == sky.seen.id
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.total() == before
+    }
+}

@@ -1,0 +1,156 @@
+/// The sky that a project brings as a picture, in place of the one that is worked out. Its levels
+/// are blurred for rougher and rougher reflections, the smallest carries the table of the
+/// reflection in its fourth channel, and nine bands hold the light that falls on dull surfaces. A
+/// finer picture that only the sky itself shows can follow later, some rows a frame.
+///
+/// Port of `crates/render/src/dome.rs` and `dome/background.rs`. The sky that is worked out is
+/// `pe_atmosphere.SkySolver`, and the sky with clouds in it belongs to `CloudStore`.
+namespace pe_render
+
+@derive(Eq, Show)
+pub enum SkyPictureError {
+    /// The scene has no picture for its sky
+    Undeclared
+    /// A level does not have its size
+    Size { wanted: u32, width: u32, height: u32 }
+    /// A level has no colours
+    Gray { width: u32 }
+    /// The finer picture is not for the sky that is shown, or came too early
+    Stranger { what: str }
+}
+
+/// What a scene says about its own sky.
+@derive(Copy)
+pub struct OwnSky {
+    /// `art.linear` of the colour
+    pub tint: pe_math.Vec3
+    pub brightness: f32
+    pub ambient: f32
+    /// Radians around the upright axis
+    pub yaw: f32
+}
+
+/// A finer picture on its way to the card.
+priv struct SkyDetail {
+    /// None while nothing is on its way
+    image: Option<pe_gpu_abi.Image>
+    packet: Vec<u8>
+    /// Rows that are there
+    next: u32
+}
+
+pub struct SkyPicture {
+    pub image: pe_gpu_abi.Image
+    /// For everything that the sky lights
+    pub seen: pe_gpu_abi.ImageView
+    pub width: u32
+    /// Whether the scene has a picture at all, and not one colour
+    pub panorama: bool
+    /// Whether the picture is there
+    pub ready: bool
+    /// Whether it has the bands and the table of the reflection
+    pub filtered: bool
+    pub diffuse: [pe_math.Vec4; 9]
+    hash: [u8; 32]
+    coming: SkyDetail
+    detail: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>
+}
+
+/// Rows of the finer picture that go to the card at once.
+priv const SKY_ROWS: u32 = 64u32
+
+/// For a scene that names its sky. `panorama` says that it has a picture for it.
+pub fn SkyPicture.new(mut k: Keeper, panorama: bool, compact: bool) -> SkyPicture fails { KeepError, pe_gpu_abi.AbiError } {
+    let width = if !panorama { 2u32 } else if compact { 1024u32 } else { 2048u32 }
+    // Down to a width of 32 texels.
+    let mips = if !panorama { 1u32 } else if compact { 6u32 } else { 7u32 }
+    let (image, seen) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height: width / 2u32, mips, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    SkyPicture { image, seen, width, panorama, ready: false, filtered: false, diffuse: [pe_math.Vec4.zero(); 9], hash: [0u8; 32], coming: SkyDetail { image: .None, packet: Vec.new(), next: 0u32 }, detail: .None }
+}
+
+/// Shows the sky of `file`, which the cooker writes. A file with a fault leaves the sky as it was.
+pub fn SkyPicture.install(mut s: SkyPicture, mut k: Keeper, file: [u8]) fails { SkyPictureError, art.ArtError, pe_gpu_abi.AbiError } {
+    let data = art.read_sky(file)?
+    if !s.panorama { fail .Undeclared }
+    // All levels are read before the first one is written. Those wider than the image are left out.
+    let levels = Vec.new<(u32, u32, Vec<u8>)>()
+    for i in 0u32..art.SKY_LEVELS.to_u32() {
+        let n = art.SKY_TOP.to_u32() >> i
+        if n > s.width { continue }
+        let packet = data.levels[i.to_u64()]
+        let bytes = file[packet.start..packet.end]
+        let head = art.jpeg_probe(bytes)?
+        if head.width != n || head.height != n / 2u32 { fail .Size { wanted: n, width: head.width, height: head.height } }
+        if head.components != 3u8 { fail .Gray { width: n } }
+        let pixels = art.jpeg_decode(bytes, .Rgba, false)?.pixels
+        if n.to_u64() == art.SKY_LUT_WIDTH {
+            if data.brdf is .Some(table) {
+                for j in 0u64..art.SKY_LUT_BYTES { pixels[j * 4u64 + 3u64] = file[table.start + j] }
+            }
+        }
+        levels.push((levels.len().to_u32(), n, move pixels))
+    }
+    for i in 0u64..levels.len() {
+        let (mip, n) = (levels[i].0, levels[i].1)
+        k.dev.write_image(s.image, mip, [0u32, 0u32, 0u32], [n, n / 2u32, 1u32], n * 4u32, n / 2u32, levels[i].2.view_of())?
+    }
+    s.diffuse = data.bands
+    s.filtered = data.brdf is .Some(_)
+    s.ready = true
+    s.hash = pe_codec.digest_bytes(file)
+    // The finer picture belongs to the sky before.
+    if s.coming.image is .Some(image) { k.release(.Textures, image) }
+    s.coming = SkyDetail { image: .None, packet: Vec.new(), next: 0u32 }
+    if s.detail is .Some(d) { k.release(.Textures, d.0); k.let_go([d.1.lease]) }
+    s.detail = .None
+}
+
+/// What the sky itself shows. After `add_rows` said so, its group has to be made again.
+pub fn SkyPicture.background(s: SkyPicture) -> pe_gpu_abi.ImageView { if s.detail is .Some(d) { d.1 } else { s.seen } }
+
+/// Starts with the finer picture of the sky that is shown, from `art.decode_backdrop`. Until its
+/// last row is there the sky stays as it is.
+pub fn SkyPicture.refine(mut s: SkyPicture, mut k: Keeper, move packet: Vec<u8>) fails { SkyPictureError, KeepError, pe_gpu_abi.AbiError } {
+    if !s.ready || s.width.to_u64() != art.SKY_TOP { fail .Stranger { what: "a finer sky needs the whole sky first" } }
+    if packet.len() != art.BACKDROP_DECODED { fail .Stranger { what: "a finer sky has another size" } }
+    let head = packet.view_of()[0u64..art.BACKDROP_HEADER]
+    let ours = head[0u64] == 68u8 && head[1u64] == 77u8 && head[2u64] == 80u8 && head[3u64] == 49u8
+    for i in 0u64..32u64 { if head[4u64 + i] != s.hash[i] { ours = false } }
+    if !ours { fail .Stranger { what: "a finer sky belongs to another sky" } }
+    if s.detail is .Some(_) { return }
+    if s.coming.image is .Some(_) { fail .Stranger { what: "a finer sky is on its way already" } }
+    let desc = pe_gpu_abi.ImageDesc { width: art.BACKDROP_WIDTH.to_u32(), height: art.BACKDROP_HEIGHT.to_u32(), format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    let image = k.image(.Textures, "environment background", desc)?
+    s.coming = SkyDetail { image: .Some(image), packet: move packet, next: 0u32 }
+}
+
+/// Sends some rows of the finer picture. Returns true once all are there: `background` is another
+/// view from then on.
+pub fn SkyPicture.add_rows(mut s: SkyPicture, mut k: Keeper) -> bool fails { pe_gpu_abi.AbiError } {
+    let .Some(image) = s.coming.image else { return false }
+    let (width, height, next) = (art.BACKDROP_WIDTH.to_u32(), art.BACKDROP_HEIGHT.to_u32(), s.coming.next)
+    let rows = std.num.min(SKY_ROWS, height - next)
+    let start = art.BACKDROP_HEADER + next.to_u64() * art.BACKDROP_ROW
+    k.dev.write_image(image, 0u32, [0u32, next, 0u32], [width, rows, 1u32], width * 4u32, rows, s.coming.packet.view_of()[start..(start + rows.to_u64() * art.BACKDROP_ROW)])?
+    s.coming.next = next + rows
+    if next + rows < height { return false }
+    s.detail = .Some((image, k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?))
+    s.coming = SkyDetail { image: .None, packet: Vec.new(), next: 0u32 }
+    true
+}
+
+/// The mean light from above, which the air and the moon's brightness go by.
+pub fn SkyPicture.ambient(s: SkyPicture, own: OwnSky) -> pe_math.Vec3 {
+    let tint = own.tint.scale(own.brightness).scale(own.ambient)
+    if s.filtered { s.diffuse[0u64].truncate().mul(tint) } else { tint }
+}
+
+/// Puts the sky into the frame, after `still_frame` wrote the light of the sun. `ambient_gain` is
+/// `pe_atmosphere.ambient_gain` of the weather.
+pub fn FrameBlock.show_sky(mut f: FrameBlock, s: SkyPicture, own: OwnSky, ambient_gain: f32) {
+    f.row(OFF_FRAME_SKY, pe_math.vec4(if s.ready { 2.0f32 } else { 1.0f32 }, own.yaw / pe_math.TAU_F32, own.ambient * ambient_gain, if s.filtered { 1.0f32 } else { 0.0f32 }))
+    f.row(OFF_FRAME_ZENITH, own.tint.scale(own.brightness).extend(1.0f32))
+    for i in 0u64..9u64 { f.row(OFF_FRAME_SKY_DIFFUSE + i * 16u64, s.diffuse[i]) }
+    let bright = s.ambient(own).dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32))
+    f.float(OFF_FRAME_DIRECT + 12u64, pe_math.f32_clamp(bright * 4.0f32, 0.0f32, 1.25f32) * ambient_gain)
+}
