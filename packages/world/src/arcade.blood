@@ -88,6 +88,8 @@ pub struct Arcade {
     pub controls: ControlsState
     /// The sounds and events that the scripts of the running tick asked for.
     pub effects: StepEffects
+    /// What they want changed about actors and the camera (`Arcade.wish_actor`, `.wish_camera`).
+    pub wishes: TickWishes
     pub params: ParamStore
     pub plugins: WorldPlugins
     pub telemetry: BudgetTelemetry
@@ -118,6 +120,7 @@ pub fn Arcade.bare(
         ui_json: "{}"
         controls: ControlsState.default()
         effects: StepEffects.new()
+        wishes: TickWishes.new()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: BudgetTelemetry.default()
@@ -152,7 +155,8 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         locals: clone_transform_map(a.locals)
         ui_json: a.ui_json.clone()
         controls: a.controls.clone_controls()
-        effects: StepEffects.new()
+        effects: a.effects.clone_effects()
+        wishes: a.wishes.clone_wishes()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: a.telemetry.clone_telemetry()
@@ -603,8 +607,7 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
     .Ok(())
 }
 
-/// The poses of the last tick become the previous ones. The new ones are one tick older, and what
-/// has a body, a static one too, is where its body is now.
+/// The poses of the last tick become the previous ones, and the clocks of all clips go on.
 priv fn arcade_advance_poses(mut a: Arcade) {
     let last = std.mem.replace(mut a.poses, pe_codec.SortedMap.new<ActorPose>())
     for i in 0u64..last.len() {
@@ -612,19 +615,46 @@ priv fn arcade_advance_poses(mut a: Arcade) {
         if last.val_at_view(i) is .Some(v) {
             let pose = v.clone_pose()
             pose.seconds = advance_seconds(pose.seconds, 1.0f32)
-            if a.physics.pose(id) is .Some(body) {
-                pose.at.translation = body.translation
-                pose.at.rotation = body.rotation
-            }
             let _ = a.poses.insert(move id, move pose)
         }
     }
     a.previous = move last
 }
 
+/// What has a body, a static one too, is where its body is now.
+priv fn arcade_follow_bodies(mut a: Arcade) {
+    for i in 0u64..a.physics.entries.len() {
+        let id = a.physics.entries[i].id.clone()
+        let now: Option<ActorPose> = match a.poses.get_view(id) { .Some(p) => .Some(p.clone_pose()), .None => .None }
+        let .Some(pose) = move now else { continue }
+        pose.at.translation = a.physics.entries[i].pose.translation
+        pose.at.rotation = a.physics.entries[i].pose.rotation
+        let _ = a.poses.insert(move id, move pose)
+    }
+}
+
+/// Every contact that began or ended in this tick.
+priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
+    for i in 0u64..a.physics.events.len() {
+        let c = a.physics.events[i]
+        let kind = match c.phase {
+            .Begin => if c.sensor { "trigger.begin" } else { "contact.begin" }
+            .End => if c.sensor { "trigger.end" } else { "contact.end" }
+            .Stay => continue
+        }
+        let jb = JsonBuf.with_capacity(64u64)
+        jb.push_byte(91u8)
+        jb.push_str(c.a)
+        jb.push_byte(44u8)
+        jb.push_str(c.b)
+        jb.push_byte(93u8)
+        events.push(SimEvent.new(tick, kind, jb.into_str()))
+    }
+}
+
 /// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
-/// (timers -> inbox -> behavior `onTick` -> game `step` -> `Physics.step_at` -> sensor `onTrigger`
-/// -> batched `onBatch` -> inbox flush -> canonical `state_json` sync).
+/// (timers -> inbox -> `onTrigger` of the sensors of the tick before -> behavior `onTick` -> game
+/// `step` -> changes of actors -> `Physics.step_at` -> batched `onBatch` -> inbox flush).
 pub fn Arcade.step_tick<M: GameplayModule>(
     mut a: Arcade,
     mut module: M,
@@ -698,6 +728,32 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
+    // Sensors tell what they felt in the tick before (`onTrigger`). The list is a part of the state, so
+    // a run that goes back hears the same again.
+    let phys_ev_n = a.physics.events.len()
+    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
+    for i in 0u64..phys_ev_n {
+        ce_list.push(a.physics.events[i].clone_event())
+    }
+    for ci in 0u64..ce_list.len() {
+        let ce = ce_list[ci]
+        if !ce.sensor { continue }
+        let sides_self: [str; 2] = [ce.a.clone(), ce.b.clone()]
+        let sides_other: [str; 2] = [ce.b.clone(), ce.a.clone()]
+        for si in 0u64..2u64 {
+            if a.sdk.find_actor(sides_self[si]) is .Some(ai) {
+                if !a.sdk.actors[ai].active { continue }
+                let nb = a.sdk.actors[ai].bindings.len()
+                for bi in 0u64..nb {
+                    let hit = TriggerHit { other_id: sides_other[si].clone(), phase: ce.phase }
+                    if arcade_run_behavior_trigger(mut a, mut module, tick, seat, seed, ai, bi, hit, mut budget, mut events, mut finish_out) is .Err(e) {
+                        return .Err(e.message())
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Behavior `onTick` hooks on active non-batch actors.
     let na = a.sdk.actors.len()
     for ai in 0u64..na {
@@ -737,11 +793,14 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
-    a.previous_camera = a.camera
-    a.camera.cut = false
+    a.carry_out_camera()
 
     // What the scripts want heard and told stands in the log before anything the physics does.
     a.effects.tell(tick, mut events)?
+
+    // The clocks go first, so a clip that begins in this tick stands at its start.
+    arcade_advance_poses(mut a)
+    a.carry_out_actors()?
 
     // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
     a.telemetry.bodies_at_edge.clear()
@@ -756,7 +815,7 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         if !(pe.body.kind is .Static) && physics_at_edge(pe.pose.translation) {
             a.telemetry.bodies_at_edge.push(pe.id.clone())
         }
-        if pe.body.kind is .Dynamic && pe.pose.enabled {
+        if !(pe.body.kind is .Static) && pe.pose.enabled {
             if a.sdk.find_actor(pe.id) is .Some(ai) {
                 a.sdk.actors[ai].translation = pe.pose.translation
                 a.sdk.actors[ai].rotation = pe.pose.rotation
@@ -764,34 +823,10 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         }
     }
 
-    arcade_advance_poses(mut a)
+    arcade_follow_bodies(mut a)
+    arcade_tell_contacts(a, tick, mut events)
 
-    // 7. Dispatch sensor `ContactEvent`s to `onTrigger`.
-    let phys_ev_n = a.physics.events.len()
-    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
-    for i in 0u64..phys_ev_n {
-        ce_list.push(a.physics.events[i].clone_event())
-    }
-    for ci in 0u64..ce_list.len() {
-        let ce = ce_list[ci]
-        if !ce.sensor { continue }
-        let sides_self: [str; 2] = [ce.a.clone(), ce.b.clone()]
-        let sides_other: [str; 2] = [ce.b.clone(), ce.a.clone()]
-        for si in 0u64..2u64 {
-            if a.sdk.find_actor(sides_self[si]) is .Some(ai) {
-                if !a.sdk.actors[ai].active { continue }
-                let nb = a.sdk.actors[ai].bindings.len()
-                for bi in 0u64..nb {
-                    let hit = TriggerHit { other_id: sides_other[si].clone(), phase: ce.phase }
-                    if arcade_run_behavior_trigger(mut a, mut module, tick, seat, seed, ai, bi, hit, mut budget, mut events, mut finish_out) is .Err(e) {
-                        return .Err(e.message())
-                    }
-                }
-            }
-        }
-    }
-
-    // 8. Dispatch batched behaviors (`onBatch`, e.g. `pads`).
+    // 7. Dispatch batched behaviors (`onBatch`, e.g. `pads`).
     let nb_def = a.sdk.behaviors.len()
     for bdi in 0u64..nb_def {
         if !a.sdk.behaviors[bdi].batch { continue }
@@ -833,7 +868,7 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         }
     }
 
-    // 9. Flush messages emitted by `onBatch` (e.g. "weight" -> world) so next tick sees them.
+    // 8. Flush messages emitted by `onBatch` (e.g. "weight" -> world) so next tick sees them.
     if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
         return .Err(e.message())
     }
