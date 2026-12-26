@@ -1,0 +1,602 @@
+/// A model as a few solid boxes, for the rays of bounced light.
+///
+/// An arch or a room divided like this keeps its openings, so light still passes through them. The
+/// boxes are in the model's own space: its parts can move without being divided again.
+///
+/// Port of `crates/art/src/visual/proxy.rs`, whose boxes it gives bit for bit.
+namespace art
+
+/// Cells along the longest side, or half as many where a mesh fills too many
+priv const SOLID_CELLS: u64 = 16u64
+priv const SOLID_MOST_CELLS: u64 = 640u64
+/// Metres of ground below the surface of mesh terrain that count as solid
+priv const SOLID_SKIN: f32 = 1.5f32
+/// The most boxes of one piece
+pub const SOLID_MOST: u64 = 24u64
+/// Cuts of a long thin piece, see `solid_sections`
+priv const SOLID_CUTS: u64 = 8u64
+
+/// One box of a piece.
+@derive(Copy, Eq, Show)
+pub struct SolidBox {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    /// How far it rises along x and z, if it is the ground, below which there is no light
+    pub slope: Option<[f32; 2]>
+}
+
+/// What a box stands for.
+@derive(Copy, Eq, Show)
+pub struct Solid {
+    /// Its corners while it is upright
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    /// What slants it, if its top and bottom follow a slope
+    pub slant: Option<pe_math.Mat4>
+    pub ground: bool
+}
+
+pub fn SolidBox.solid(b: SolidBox) -> Solid {
+    let .Some(slope) = b.slope else { return Solid { lo: b.lo, hi: b.hi, slant: .None, ground: false } }
+    let (x, z) = (slope[0u64], slope[1u64])
+    if x == 0.0f32 && z == 0.0f32 { return Solid { lo: b.lo, hi: b.hi, slant: .None, ground: true } }
+    let (d, middle) = (b.hi.sub(b.lo), b.lo.add(b.hi).scale(0.5f32))
+    let half = pe_math.f32_max((d.y - std.f32.abs(x) * d.x - std.f32.abs(z) * d.z) * 0.5f32, 0.0f32)
+    let slant = pe_math.Mat4.identity()
+    slant.x_axis.y = x
+    slant.z_axis.y = z
+    slant.w_axis.y = -x * middle.x - z * middle.z
+    Solid { lo: pe_math.Vec3.new(b.lo.x, middle.y - half, b.lo.z), hi: pe_math.Vec3.new(b.hi.x, middle.y + half, b.hi.z), slant: .Some(slant), ground: true }
+}
+
+priv fn solid_infinity() -> f32 { std.f32.from_bits(0x7f80_0000u32) }
+
+@derive(Copy)
+priv struct SolidCell {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+}
+
+priv fn no_cell() -> SolidCell { SolidCell { lo: pe_math.Vec3.splat(solid_infinity()), hi: pe_math.Vec3.splat(-solid_infinity()) } }
+priv fn SolidCell.active(c: SolidCell) -> bool { c.lo.x <= c.hi.x }
+priv fn SolidCell.union(c: SolidCell, b: SolidCell) -> SolidCell { SolidCell { lo: c.lo.min(b.lo), hi: c.hi.max(b.hi) } }
+
+/// Puts the box of what a triangle has in each cell to `cells`, and those cells with the height
+/// where the triangle begins in them to `hits`.
+///
+/// The axes of the cells are in the bounds of the loops. The other axes that can part a triangle
+/// from a cell are its normal, and its edges crossed with the axes of the grid.
+priv fn solid_raster(mut cells: [SolidCell], dims: [u64; 3], p: [pe_math.Vec3; 3], mut hits: Vec<(u64, f32)>) {
+    let (a, b, c) = (p[0u64], p[1u64], p[2u64])
+    let (lo, hi) = (a.min(b).min(c), a.max(b).max(c))
+    let cell = |v: f32, i: u64| -> u64 { std.num.min(std.f32.floor(v).to_u64(), dims[i] - 1u64) }
+    let axes: [pe_math.Vec3; 10] = [pe_math.Vec3.zero(); 10]
+    axes[0u64] = b.sub(a).cross(c.sub(a))
+    let edges = [b.sub(a), c.sub(b), a.sub(c)]
+    for i in 0u64..3u64 {
+        axes[1u64 + i * 3u64] = edges[i].cross(pe_math.Vec3.unit_x())
+        axes[2u64 + i * 3u64] = edges[i].cross(pe_math.Vec3.unit_y())
+        axes[3u64 + i * 3u64] = edges[i].cross(pe_math.Vec3.unit_z())
+    }
+    let (least, most): ([f32; 10], [f32; 10]) = ([0.0f32; 10], [0.0f32; 10])
+    for i in 0u64..10u64 {
+        let n = axes[i]
+        let (p, q, r) = (n.dot(a), n.dot(b), n.dot(c))
+        let size = n.abs()
+        let radius = (size.x + size.y + size.z) * 0.5f32 + 0.00001f32
+        least[i] = pe_math.f32_min(pe_math.f32_min(p, q), r) - radius
+        most[i] = pe_math.f32_max(pe_math.f32_max(p, q), r) + radius
+    }
+    for z in cell(lo.z, 2u64)..cell(hi.z, 2u64) + 1u64 {
+        for y in cell(lo.y, 1u64)..cell(hi.y, 1u64) + 1u64 {
+            for x in cell(lo.x, 0u64)..cell(hi.x, 0u64) + 1u64 {
+                let origin = pe_math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+                let middle = origin.add(pe_math.Vec3.splat(0.5f32))
+                let meets = true
+                for i in 0u64..10u64 {
+                    let d = axes[i].dot(middle)
+                    if !(d >= least[i] && d <= most[i]) {
+                        meets = false
+                        break
+                    }
+                }
+                if !meets { continue }
+                let at = x + dims[0u64] * (y + dims[1u64] * z)
+                hits.push((at, pe_math.f32_max(lo.y, origin.y)))
+                cells[at] = cells[at].union(SolidCell { lo: lo.max(origin), hi: hi.min(origin.add(pe_math.Vec3.one())) })
+            }
+        }
+    }
+}
+
+/// Sums over points of the ground, from which the plane through them follows.
+@derive(Copy)
+priv struct SolidPlane { sums: [f64; 10] }
+
+priv fn no_plane() -> SolidPlane { SolidPlane { sums: [0.0; 10] } }
+
+priv fn SolidPlane.with(plane: SolidPlane, p: pe_math.Vec3) -> SolidPlane {
+    let (x, y, z) = (p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    let parts: [f64; 10] = [1.0, x, y, z, x * x, x * z, z * z, x * y, z * y, y * y]
+    let out = plane
+    for i in 0u64..10u64 { out.sums[i] += parts[i] }
+    out
+}
+
+/// How far the plane rises along x and z, and the mean square of what the points are off it.
+priv fn SolidPlane.fit(plane: SolidPlane) -> ([f32; 2], f32) {
+    let s = plane.sums
+    let n = s[0u64]
+    let (x, y, z) = (s[1u64] / n, s[2u64] / n, s[3u64] / n)
+    let (xx, xz, zz) = (s[4u64] / n - x * x, s[5u64] / n - x * z, s[6u64] / n - z * z)
+    let (xy, zy, yy) = (s[7u64] / n - x * y, s[8u64] / n - z * y, s[9u64] / n - y * y)
+    let det = xx * zz - xz * xz
+    // Points in a row have no plane.
+    if det <= 1e-4 * (xx + zz) * (xx + zz) { return ([0.0f32; 2], std.num.max(yy, 0.0).to_f32()) }
+    let (a, b) = ((xy * zz - zy * xz) / det, (zy * xx - xy * xz) / det)
+    ([a.to_f32(), b.to_f32()], std.num.max(yy - a * xy - b * zy, 0.0).to_f32())
+}
+
+/// Where a box holds nothing but one surface of the ground: the plane through it, and the metres
+/// below that are solid.
+@derive(Copy)
+priv struct SolidSlab {
+    plane: SolidPlane
+    deep: f32
+}
+
+/// A box on the way to a join, with the area of the ground it stands for and that area times the
+/// ground's height and its square.
+@derive(Copy)
+priv struct SolidPart {
+    cell: SolidCell
+    ground: pe_math.Vec3
+    slab: Option<SolidSlab>
+}
+
+priv fn SolidPart.join(p: SolidPart, other: SolidPart) -> SolidPart {
+    let slab: Option<SolidSlab> = .None
+    if p.slab is .Some(a) {
+        if other.slab is .Some(b) {
+            let sum = a
+            for i in 0u64..10u64 { sum.plane.sums[i] += b.plane.sums[i] }
+            sum.deep = pe_math.f32_min(a.deep, b.deep)
+            slab = .Some(sum)
+        }
+    }
+    SolidPart { cell: p.cell.union(other.cell), ground: p.ground.add(other.ground), slab }
+}
+
+/// What it takes away from the light: the volume it fills, some of its surface for flat boxes, how
+/// deep it buries ground, and what it covers that is no ground.
+priv fn SolidPart.cost(p: SolidPart, thin: f32, open: f32) -> f32 {
+    let d = p.cell.hi.sub(p.cell.lo)
+    if p.slab is .Some(slab) {
+        let (slope, off) = slab.plane.fit()
+        // The top lies this far above the plane, the lowest points about twice as far below.
+        let over = std.f32.sqrt(off)
+        let (base, high) = (d.x * d.z, 3.0f32 * over + slab.deep)
+        let top = base * pe_math.Vec3.new(slope[0u64], 1.0f32, slope[1u64]).length()
+        return base * high + thin * (top + (d.x + d.z) * high) + p.ground.x * (off + over * over)
+            + open * pe_math.f32_max(base - p.ground.x, 0.0f32)
+    }
+    let top = p.cell.hi.y
+    let buried = p.ground.dot(pe_math.Vec3.new(top * top, -2.0f32 * top, 1.0f32))
+    d.x * d.y * d.z
+        + thin * (d.x * d.y + d.y * d.z + d.z * d.x)
+        + pe_math.f32_max(buried, 0.0f32)
+        + open * pe_math.f32_max(d.x * d.z - p.ground.x, 0.0f32)
+}
+
+/// The part whose box together with part `i` costs the least more, and how much.
+priv fn solid_nearest(parts: [SolidPart], costs: [f32], i: u64, thin: f32, open: f32) -> (f32, u64) {
+    let best = (solid_infinity(), i)
+    for j in 0u64..parts.len() {
+        if j == i { continue }
+        let adds = parts[i].join(parts[j]).cost(thin, open) - costs[i] - costs[j]
+        if adds < best.0 { best = (adds, j) }
+    }
+    best
+}
+
+/// Joins boxes until they fit the budget, always the pair whose common box costs the least more.
+/// Past that, only joins that cost next to nothing go on, so a wall stays as thin as it is and an
+/// opening stays open.
+///
+/// Answers with the parts, each with the places in `parts` that it joins.
+priv fn solid_join(move parts: Vec<SolidPart>, whole: SolidCell, ground: bool) -> (Vec<SolidPart>, Vec<Vec<u64>>) {
+    let extent = whole.hi.sub(whole.lo)
+    // Ground that a box adds where there is none counts as four metres deep, so it doesn't put a
+    // lid on a cave or fill a room.
+    let (thin, open) = (extent.max_element() * 0.02f32, if ground { 16.0f32 } else { 0.0f32 })
+    let most = SolidPart { cell: whole, ground: pe_math.Vec3.zero(), slab: .None }.cost(thin, open)
+    let slack = most * 0.004f32
+    let costs = [parts[i].cost(thin, open) for i in 0u64..parts.len()]
+    let sources = Vec.with_capacity<Vec<u64>>(parts.len())
+    for i in 0u64..parts.len() { sources.push([i]) }
+    let best = [solid_nearest(parts.view_of(), costs.view_of(), i, thin, open) for i in 0u64..parts.len()]
+    while parts.len() > 1u64 {
+        let first = 0u64
+        for k in 1u64..parts.len() { if best[k].0 < best[first].0 { first = k } }
+        let (adds, second) = best[first]
+        if parts.len() <= SOLID_MOST && adds > slack { break }
+        let (i, j) = (std.num.min(first, second), std.num.max(first, second))
+        parts[i] = parts[i].join(parts[j])
+        costs[i] = parts[i].cost(thin, open)
+        let last = parts.len() - 1u64
+        let more = std.mem.take(mut sources[j])
+        if j != last {
+            parts[j] = parts[last]
+            costs[j] = costs[last]
+            best[j] = best[last]
+            sources[j] = std.mem.take(mut sources[last])
+        }
+        parts.truncate(last)
+        costs.truncate(last)
+        best.truncate(last)
+        sources.truncate(last)
+        sources[i].append_copy(more)
+        for k in 0u64..parts.len() {
+            if k == i || best[k].1 == i || best[k].1 == j {
+                best[k] = solid_nearest(parts.view_of(), costs.view_of(), k, thin, open)
+                continue
+            }
+            if best[k].1 == last { best[k] = (best[k].0, j) }
+            let adds = parts[k].join(parts[i]).cost(thin, open) - costs[k] - costs[i]
+            if adds < best[k].0 { best[k] = (adds, i) }
+        }
+    }
+    // Boxes that together save nearly nothing aren't worth their nodes.
+    if !ground {
+        let sum = 0.0f32
+        for i in 0u64..costs.len() { sum += costs[i] }
+        if parts.len() == 1u64 || sum > most * 0.9f32 { parts.clear() }
+    }
+    (move parts, move sources)
+}
+
+/// The boxes of a mesh between `lo` and `hi`. None if they would save nothing over the one around
+/// it all. `ground` is mesh terrain, which is solid below its surface. A mesh that `morphs` is not
+/// cut along its length.
+pub fn solid_boxes(vertices: [ModelVertex], indices: [u32], lo: pe_math.Vec3, hi: pe_math.Vec3, ground: bool, morphs: bool) -> Vec<SolidBox> {
+    let extent = hi.sub(lo)
+    let largest = extent.max_element()
+    let out = Vec.new<SolidBox>()
+    if indices.len() < 6u64 || largest < 1e-7f32 { return out }
+    for res in [SOLID_CELLS, SOLID_CELLS / 2u64] {
+        let (cells, points) = solid_cells(vertices, indices, lo, hi, res, ground)
+        if cells.len() > SOLID_MOST_CELLS { continue }
+        let (parts, sources) = solid_join(move cells, SolidCell { lo, hi }, ground)
+        for i in 0u64..parts.len() { out.push(solid_slanted(parts[i], sources[i].view_of(), points.view_of())) }
+        break
+    }
+    if out.is_empty() && std.f32.is_finite(largest) && !morphs { return solid_sections(lo, hi, vertices, indices) }
+    out
+}
+
+/// The box of a part. One that is a slab of ground follows it. Its top lies a little above the
+/// middle of the ground there: with the whole of it below, most of the ground would be buried
+/// and dark.
+priv fn solid_slanted(part: SolidPart, sources: [u64], points: [Vec<pe_math.Vec3>]) -> SolidBox {
+    let (lo, hi) = (part.cell.lo, part.cell.hi)
+    let .Some(slab) = part.slab else { return SolidBox { lo, hi, slope: .None } }
+    let (slope, _) = slab.plane.fit()
+    let d = hi.sub(lo)
+    // Nearly level ground does without the planes, which take room of their own.
+    if std.f32.abs(slope[0u64]) * d.x + std.f32.abs(slope[1u64]) * d.z < 0.1f32 { slope = [0.0f32; 2] }
+    let middle = lo.add(hi).scale(0.5f32)
+    let heights = Vec.new<f32>()
+    for source in sources {
+        if source >= points.len() { continue }
+        for i in 0u64..points[source].len() {
+            let p = points[source][i]
+            heights.push(p.y - slope[0u64] * (p.x - middle.x) - slope[1u64] * (p.z - middle.z))
+        }
+    }
+    let count = heights.len().to_f32()
+    let (sum, low, high) = (0.0f32, 3.40282347e38f32, -3.40282347e38f32)
+    for i in 0u64..heights.len() {
+        sum += heights[i]
+        low = pe_math.f32_min(low, heights[i])
+        high = pe_math.f32_max(high, heights[i])
+    }
+    let mean = sum / count
+    let squares = 0.0f32
+    for i in 0u64..heights.len() { squares += (heights[i] - mean) * (heights[i] - mean) }
+    let off = std.f32.sqrt(squares / count)
+    let half = (std.f32.abs(slope[0u64]) * d.x + std.f32.abs(slope[1u64]) * d.z) * 0.5f32
+    lo.y = low - slab.deep - half
+    hi.y = pe_math.f32_min(high, mean + off) + half
+    SolidBox { lo, hi, slope: .Some(slope) }
+}
+
+/// The ground in a cell: its lowest surface and whether that faces up, which of 4 by 4 points seen
+/// from above it covers, its height at those, and whether the cell holds more than one surface.
+@derive(Copy)
+priv struct SolidFoot {
+    low: f32 = 3.40282347e38f32
+    up: bool = false
+    covers: u32 = 0u32
+    heights: [f32; 16]
+    mixed: bool = false
+}
+
+@derive(Copy)
+priv struct SolidGrid {
+    dims: [u64; 3]
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    limit: pe_math.Vec3
+    size: pe_math.Vec3
+}
+
+/// A point of the grid in the model. What lies on its last border is on the mesh's own.
+priv fn SolidGrid.back(g: SolidGrid, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let q = g.lo.add(g.size.mul(p)).max(g.lo).min(g.hi)
+    pe_math.Vec3.new(
+        if p.x == g.limit.x { g.hi.x } else { q.x },
+        if p.y == g.limit.y { g.hi.y } else { q.y },
+        if p.z == g.limit.z { g.hi.z } else { q.z },
+    )
+}
+
+priv fn solid_point(v: ModelVertex) -> pe_math.Vec3 { pe_math.Vec3.from_array(v.pos) }
+
+/// Enters the ground of one triangle at a cell. `p` are its corners in the grid.
+priv fn SolidFoot.enter(mut f: SolidFoot, g: SolidGrid, at: u64, foot: f32, normal: i32, p: [pe_math.Vec3; 3]) {
+    if foot < f.low {
+        f.low = foot
+        f.up = normal > 0i32
+    }
+    if normal <= 0i32 { f.mixed = true }
+    let level = at / g.dims[0u64] % g.dims[1u64]
+    let (x, z) = ((at % g.dims[0u64]).to_f32(), (at / g.dims[0u64] / g.dims[1u64]).to_f32())
+    let up = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64]))
+    let across: [[f32; 2]; 3] = [[p[0u64].x - x, p[0u64].z - z], [p[1u64].x - x, p[1u64].z - z], [p[2u64].x - x, p[2u64].z - z]]
+    for k in 0u64..16u64 {
+        let (px, pz) = (((k % 4u64).to_f32() + 0.5f32) / 4.0f32, ((k / 4u64).to_f32() + 0.5f32) / 4.0f32)
+        let (left, right) = (true, true)
+        for i in 0u64..3u64 {
+            let (a, b) = (across[i], across[(i + 1u64) % 3u64])
+            let side = (b[0u64] - a[0u64]) * (pz - a[1u64]) - (b[1u64] - a[1u64]) * (px - a[0u64])
+            left = left && side >= 0.0f32
+            right = right && side <= 0.0f32
+        }
+        if !left && !right { continue }
+        f.covers |= 1u32 << k.to_u32()
+        let off = (up.x * (px - across[0u64][0u64]) + up.z * (pz - across[0u64][1u64])) / up.y
+        let y = p[0u64].y - off
+        // Where a slope passes through the cells above each other, one has the point.
+        if y >= level.to_f32() && (y < level.to_f32() + 1.0f32 || level + 1u64 == g.dims[1u64]) {
+            if std.f32.abs(y - f.heights[k]) * g.size.y > 0.5f32 { f.mixed = true }
+            f.heights[k] = y
+        }
+    }
+}
+
+/// The cells of a grid over a mesh that hold some of it, each as the box of its triangles'
+/// extents. Below `ground` is solid down to the next surface. A column of ground that is one
+/// surface is one part, and brings points of it.
+priv fn solid_cells(vertices: [ModelVertex], indices: [u32], lo: pe_math.Vec3, hi: pe_math.Vec3, res: u64, ground: bool) -> (Vec<SolidPart>, Vec<Vec<pe_math.Vec3>>) {
+    let extent = hi.sub(lo)
+    let along = |n: f32| -> u64 { std.num.clamp(std.f32.ceil(n / extent.max_element() * res.to_f32()).to_u64(), 1u64, res) }
+    let dims = [along(extent.x), along(extent.y), along(extent.z)]
+    let limit = pe_math.Vec3.new(dims[0u64].to_f32(), dims[1u64].to_f32(), dims[2u64].to_f32())
+    let size = extent.div(limit)
+    let g = SolidGrid { dims, lo, hi, limit, size }
+    let inv = pe_math.Vec3.one().div(size.max(pe_math.Vec3.splat(1e-12f32)))
+    // A floor and the wall beside it often share a cell. Each axis that triangles face has cells
+    // of its own, so both stay flat.
+    let layer = dims[0u64] * dims[1u64] * dims[2u64]
+    let cells = Vec.filled<SolidCell>(layer * 3u64, no_cell())
+    let feet = Vec.filled<SolidFoot>(if ground { layer } else { 0u64 }, SolidFoot { heights: [std.f32.from_bits(0x7fc0_0000u32); 16] })
+    let hits = Vec.new<(u64, f32)>()
+    for t in 0u64..indices.len() / 3u64 {
+        let v = [vertices[indices[t * 3u64 + i].to_u64()] for i in 0u64..3u64]
+        // A reciprocal can place a maximum just outside the last cell. The grid's border is kept
+        // exactly in both directions, also for flat faces and axes without width.
+        let points: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+        for i in 0u64..3u64 {
+            let p = solid_point(v[i])
+            let q = p.sub(lo).mul(inv).max(pe_math.Vec3.zero()).min(limit)
+            points[i] = pe_math.Vec3.new(
+                if p.x == hi.x && extent.x > 0.0f32 { limit.x } else { q.x },
+                if p.y == hi.y && extent.y > 0.0f32 { limit.y } else { q.y },
+                if p.z == hi.z && extent.z > 0.0f32 { limit.z } else { q.z },
+            )
+        }
+        let a = solid_point(v[0u64])
+        let facing = solid_point(v[1u64]).sub(a).cross(solid_point(v[2u64]).sub(a)).abs()
+        // Slopes up to 45 degrees count as floor. Ground is a mountain's flank too, up to about 70
+        // degrees: as walls its boxes would be steps with light between them.
+        let rise = if ground { 2.75f32 } else { 1.0f32 }
+        let axis = if facing.y * rise >= pe_math.f32_max(facing.x, facing.z) { 0u64 } else if facing.x >= facing.z { 1u64 } else { 2u64 }
+        hits.clear()
+        solid_raster(mut cells[axis * layer..(axis + 1u64) * layer], dims, points, mut hits)
+        if !ground || axis != 0u64 { continue }
+        let normal = v[0u64].normal[1u64].to_i32() + v[1u64].normal[1u64].to_i32() + v[2u64].normal[1u64].to_i32()
+        for i in 0u64..hits.len() {
+            let (at, foot) = hits[i]
+            feet[at].enter(g, at, foot, normal, points)
+        }
+    }
+    let (out, layers, places) = (Vec.new<SolidPart>(), Vec.new<u64>(), Vec.new<u64>())
+    for i in 0u64..cells.len() {
+        if !cells[i].active() { continue }
+        let b = SolidCell { lo: g.back(cells[i].lo), hi: g.back(cells[i].hi) }
+        let open = pe_math.Vec3.zero()
+        if i < feet.len() && feet[i].up {
+            let (d, y) = (b.hi.sub(b.lo), (b.hi.y + b.lo.y) * 0.5f32)
+            let share = std.u32.popcount(feet[i].covers)
+            // A narrow lip around a hole would close it.
+            if share < 3u32 { continue }
+            open = pe_math.Vec3.new(1.0f32, y, y * y).scale(pe_math.f32_min(size.x * size.z * share.to_f32() / 16.0f32, d.x * d.z))
+            // The next surface of the column below, such as a cave's ceiling.
+            let floor = -3.40282347e38f32
+            let step = i / dims[0u64] % dims[1u64]
+            while step > 0u64 {
+                step -= 1u64
+                let c = cells[i % dims[0u64] + dims[0u64] * (step + dims[1u64] * (i / dims[0u64] / dims[1u64]))]
+                if c.active() {
+                    floor = g.back(c.hi).y
+                    break
+                }
+            }
+            b.lo.y = pe_math.f32_min(pe_math.f32_max(b.lo.y - SOLID_SKIN, floor), b.lo.y)
+        }
+        out.push(SolidPart { cell: b, ground: open, slab: .None })
+        layers.push(i / layer)
+        places.push(i)
+    }
+    if ground { return solid_columns(out.view_of(), places.view_of(), feet.view_of(), g) }
+    // The top of a wall lies within the cells of its sides. On its own it would be joined into a
+    // sheet that juts out over the room.
+    let k = 0u64
+    while k < out.len() {
+        if solid_covered(out.view_of(), layers.view_of(), k) {
+            let last = out.len() - 1u64
+            out[k] = out[last]
+            layers[k] = layers[last]
+            out.truncate(last)
+            layers.truncate(last)
+        } else { k += 1u64 }
+    }
+    (out, Vec.new<Vec<pe_math.Vec3>>())
+}
+
+/// Whether three quarters of a cell lie in cells of the other axes.
+priv fn solid_covered(parts: [SolidPart], layers: [u64], k: u64) -> bool {
+    let cell = parts[k].cell
+    let size = cell.hi.sub(cell.lo)
+    let covered = 0u32
+    for at in 0u64..64u64 {
+        let place = pe_math.Vec3.new((at % 4u64).to_f32(), (at / 4u64 % 4u64).to_f32(), (at / 16u64).to_f32()).add(pe_math.Vec3.splat(0.5f32))
+        let p = cell.lo.add(size.mul(place).scale(0.25f32))
+        for i in 0u64..parts.len() {
+            if layers[i] == layers[k] { continue }
+            let c = parts[i].cell
+            if p.x >= c.lo.x && p.y >= c.lo.y && p.z >= c.lo.z && p.x <= c.hi.x && p.y <= c.hi.y && p.z <= c.hi.z {
+                covered += 1u32
+                break
+            }
+        }
+    }
+    covered >= 48u32
+}
+
+/// Joins the cells above each other through which one surface of the ground passes, and finds its
+/// points. Answers with those of every part too, which are none for the others.
+priv fn solid_columns(parts: [SolidPart], places: [u64], feet: [SolidFoot], g: SolidGrid) -> (Vec<SolidPart>, Vec<Vec<pe_math.Vec3>>) {
+    // Column by column, from the bottom up
+    let key = |place: u64| -> u64 { ((place % g.dims[0u64]) * g.dims[2u64] + place / g.dims[0u64] / g.dims[1u64]) * g.dims[1u64] + place / g.dims[0u64] % g.dims[1u64] }
+    let order = [k for k in 0u64..parts.len() if places[k] < feet.len() && parts[k].ground.x > 0.0f32 && !feet[places[k]].mixed]
+    order.sort_by({ a: u64, b: u64 => key(places[a]).cmp(key(places[b])) })
+    let gone = Vec.filled<bool>(parts.len(), false)
+    let (joined, points) = (Vec.new<SolidPart>(), Vec.new<Vec<pe_math.Vec3>>())
+    let start = 0u64
+    while start < order.len() {
+        let end = start + 1u64
+        while end < order.len() {
+            let (below, above) = (key(places[order[end - 1u64]]), key(places[order[end]]))
+            if below + 1u64 != above || below / g.dims[1u64] != above / g.dims[1u64] { break }
+            end += 1u64
+        }
+        let run = order.view_of()[start..end]
+        start = end
+        let (plane, own) = (no_plane(), Vec.new<pe_math.Vec3>())
+        for k in run {
+            let (x, z) = (places[k] % g.dims[0u64], places[k] / g.dims[0u64] / g.dims[1u64])
+            for i in 0u64..16u64 {
+                let y = feet[places[k]].heights[i]
+                if y != y { continue }
+                let (px, pz) = (((i % 4u64).to_f32() + 0.5f32) / 4.0f32, ((i / 4u64).to_f32() + 0.5f32) / 4.0f32)
+                let p = g.lo.add(g.size.mul(pe_math.Vec3.new(x.to_f32() + px, y, z.to_f32() + pz)))
+                plane = plane.with(p)
+                own.push(p)
+            }
+        }
+        // More points than places for them belong to surfaces above each other, as in a cave.
+        if own.len() < 3u64 || own.len() > 16u64 { continue }
+        let part = parts[run[0u64]]
+        for i in 1u64..run.len() { part = part.join(parts[run[i]]) }
+        let lowest = 3.40282347e38f32
+        for i in 0u64..own.len() { lowest = pe_math.f32_min(lowest, own[i].y) }
+        part.slab = .Some(SolidSlab { plane, deep: pe_math.f32_clamp(lowest - part.cell.lo.y, 0.1f32, SOLID_SKIN) })
+        // Cells above each other both count the points that a slope has in one of them.
+        let d = part.cell.hi.sub(part.cell.lo)
+        let share = pe_math.f32_min(own.len().to_f32() / 16.0f32, 1.0f32) * d.x * d.z
+        part.ground = part.ground.scale(share / part.ground.x)
+        for k in run { gone[k] = true }
+        joined.push(part)
+        points.push(own)
+    }
+    for i in 0u64..parts.len() { if !gone[i] { joined.push(parts[i]) } }
+    (joined, points)
+}
+
+priv fn along_axis(v: pe_math.Vec3, axis: u64) -> f32 { v.to_array()[axis] }
+
+priv fn at_axis(v: pe_math.Vec3, axis: u64, x: f32) -> pe_math.Vec3 {
+    let out = v.to_array()
+    out[axis] = x
+    pe_math.Vec3.from_array(out)
+}
+
+/// A thin, curved part can occupy every cell of its grid although rays can pass through most of
+/// its box. Its real cross sections are measured, and the division is kept only if it removes much
+/// empty space.
+priv fn solid_sections(lo: pe_math.Vec3, hi: pe_math.Vec3, vertices: [ModelVertex], indices: [u32]) -> Vec<SolidBox> {
+    let d = hi.sub(lo)
+    let axis = if d.x >= d.y && d.x >= d.z { 0u64 } else if d.y >= d.z { 1u64 } else { 2u64 }
+    let extent = along_axis(d, axis)
+    let short = [along_axis(d, (axis + 1u64) % 3u64), along_axis(d, (axis + 2u64) % 3u64)]
+    if pe_math.f32_max(short[0u64], short[1u64]) > 0.5f32 * extent || pe_math.f32_min(short[0u64], short[1u64]) > 0.25f32 * extent { return [] }
+    let cuts: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        cuts[i] = if i == 0u64 { along_axis(lo, axis) } else if i == SOLID_CUTS { along_axis(hi, axis) }
+            else { pe_math.f32_clamp(along_axis(lo, axis) + extent * (i.to_f32() / SOLID_CUTS.to_f32()), along_axis(lo, axis), along_axis(hi, axis)) }
+    }
+    // How many cuts lie before `x`, or at it too
+    let before = |x: f32, also: bool| -> u64 {
+        let n = 0u64
+        while n < 9u64 && (cuts[n] < x || (also && cuts[n] == x)) { n += 1u64 }
+        n
+    }
+    let bins: [SolidCell; 8] = [no_cell(); 8]
+    for t in 0u64..indices.len() / 3u64 {
+        let points = [solid_point(vertices[indices[t * 3u64 + i].to_u64()]).max(lo).min(hi) for i in 0u64..3u64]
+        for i in 0u64..3u64 {
+            let p = points[i]
+            let k = std.num.min(before(along_axis(p, axis), true) - 1u64, SOLID_CUTS - 1u64)
+            bins[k] = bins[k].union(SolidCell { lo: p, hi: p })
+            let q = points[(i + 1u64) % 3u64]
+            let (a, b) = if along_axis(p, axis) < along_axis(q, axis) { (p, q) } else { (q, p) }
+            let (start, stop) = (along_axis(a, axis), along_axis(b, axis))
+            if start == stop { continue }
+            // The extremes of a triangle between two cuts are its corners there, and where its
+            // edges cross them.
+            for j in std.num.max(before(start, false), 1u64)..std.num.min(before(stop, true), SOLID_CUTS) {
+                let x = cuts[j]
+                let at = if x == start { a } else if x == stop { b } else { a.lerp(b, (x - start) / (stop - start)).max(lo).min(hi) }
+                at = at_axis(at, axis, x)
+                bins[j - 1u64] = bins[j - 1u64].union(SolidCell { lo: at, hi: at })
+                bins[j] = bins[j].union(SolidCell { lo: at, hi: at })
+            }
+        }
+    }
+    // With the least width this compares the projected areas of flat ribbons, and leaves even
+    // boards and beams whole.
+    let weight = |d: pe_math.Vec3| -> f32 {
+        let v = pe_math.Vec3.new(d.x / extent, d.y / extent, d.z / extent).max(pe_math.Vec3.splat(0.002f32))
+        v.x * v.y * v.z
+    }
+    let volume = 0.0f32
+    let out = Vec.new<SolidBox>()
+    for i in 0u64..SOLID_CUTS {
+        if !bins[i].active() { continue }
+        volume += weight(bins[i].hi.sub(bins[i].lo))
+        out.push(SolidBox { lo: bins[i].lo, hi: bins[i].hi, slope: .None })
+    }
+    if volume >= 0.55f32 * weight(d) || out.len() < 2u64 { return [] }
+    out
+}

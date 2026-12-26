@@ -1,0 +1,186 @@
+/// The boxes of some meshes, against digests of those that `crates/art/src/visual/proxy.rs` gives
+/// them.
+namespace art
+
+fn boxes_told(name: str, vertices: [ModelVertex], indices: [u32], ground: bool) -> str {
+    let lo = pe_math.Vec3.splat(3.40282347e38f32)
+    let hi = pe_math.Vec3.splat(-3.40282347e38f32)
+    for i in indices {
+        let p = pe_math.Vec3.from_array(vertices[i.to_u64()].pos)
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let boxes = solid_boxes(vertices, indices, lo, hi, ground, false)
+    let out = Vec.new<u8>()
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        for x in [b.lo.x, b.lo.y, b.lo.z, b.hi.x, b.hi.y, b.hi.z] { push_f32_le(mut out, x) }
+        if b.slope is .Some(s) {
+            out.push(1u8)
+            push_f32_le(mut out, s[0u64])
+            push_f32_le(mut out, s[1u64])
+        } else { out.push(0u8) }
+    }
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..out.len() { h = std.u64.wrapping_mul(h ^ out[i].to_u64(), 0x100_0000_01b3u64) }
+    "${name} ${boxes.len()} ${h}\n"
+}
+
+test "models get the same solid boxes as before" {
+    let all = ""
+    let shapes: [(str, [f32; 3], u32, f32); 4] = [("torus", [2.0f32, 0.6f32, 2.0f32], 24u32, 0.12f32), ("torus", [1.0f32; 3], 48u32, 0.2f32), ("tube", [2.0f32, 3.0f32, 2.0f32], 24u32, 0.1f32), ("tube", [1.0f32, 0.3f32, 1.0f32], 12u32, 0.3f32)]
+    for i in 0u64..4u64 {
+        let (kind, size, segments, tube) = shapes[i]
+        let spec = VisualSpec.new(kind, size)
+        spec.segments = segments
+        spec.tube = tube
+        let made = build_primitive(spec) catch { _ => { assert false; return } }
+        // The sine of the system that made the digests differs in the last bit.
+        for k in 0u64..made.vertices.len() {
+            for a in 0u64..3u64 { made.vertices[k].pos[a] = std.f32.round(made.vertices[k].pos[a] * 4096.0f32) / 4096.0f32 }
+        }
+        all = "${all}${boxes_told("${kind}-${segments}", made.vertices, made.indices, false)}"
+    }
+    for n in [40u32, 300u32, 2000u32] {
+        for ground in [false, true] {
+            let d = pe_math.Dice.new(n * 7u32 + 1u32)
+            let vertices = Vec.new<ModelVertex>()
+            let indices = Vec.new<u32>()
+            for i in 0u32..n {
+                let p: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+                for k in 0u64..3u64 {
+                    let x = d.f(-8.0f32, 8.0f32)
+                    let y = d.f(-3.0f32, 3.0f32)
+                    let z = d.f(-5.0f32, 5.0f32)
+                    p[k] = pe_math.Vec3.new(x, y, z)
+                }
+                let (a, u, v) = (p[0u64], p[1u64].scale(0.12f32), p[2u64].scale(0.12f32))
+                let up: i8 = if i % 3u32 == 0u32 { -127i8 } else { 127i8 }
+                for q in [a, a.add(u), a.add(v)] {
+                    indices.push(vertices.len().to_u32())
+                    vertices.push(ModelVertex { pos: q.to_array(), normal: [0i8, up, 0i8, 0i8], color: [0u8; 4], joints: [0u16; 4], uv: [0.0f32; 2], weights: [0u8; 4], tangent: [0i8; 4] })
+                }
+            }
+            all = "${all}${boxes_told("soup-${n}-${ground}", vertices, indices, ground)}"
+        }
+    }
+    let hills: [(str, f32, f32, f32); 3] = [("roll", 0.01f32, 0.02f32, 0.3f32), ("flank", 0.002f32, 0.001f32, 1.6f32), ("level", 0.0f32, 0.0f32, 0.0005f32)]
+    for h in 0u64..3u64 {
+        let (name, a, b, c) = hills[h]
+        let vertices = Vec.new<ModelVertex>()
+        let indices = Vec.new<u32>()
+        for j in 0u32..33u32 {
+            for i in 0u32..33u32 {
+                let (x, z) = (i.to_f32() * 2.0f32 - 20.0f32, j.to_f32() * 2.0f32 - 30.0f32)
+                vertices.push(ModelVertex { pos: [x, a * x * x - b * z * x + c * z, z], normal: [0i8, 127i8, 0i8, 0i8], color: [0u8; 4], joints: [0u16; 4], uv: [0.0f32; 2], weights: [0u8; 4], tangent: [0i8; 4] })
+            }
+        }
+        for j in 0u32..32u32 {
+            for i in 0u32..32u32 {
+                let k = j * 33u32 + i
+                for v in [k, k + 33u32, k + 1u32, k + 1u32, k + 33u32, k + 34u32] { indices.push(v) }
+            }
+        }
+        all = "${all}${boxes_told(name, vertices, indices, true)}"
+        all = "${all}${boxes_told("${name}-shell", vertices, indices, false)}"
+    }
+    std.test.assert_eq("boxes", all, "torus-24 0 14695981039346656037\ntorus-48 24 17110724441074507198\ntube-24 16 15439839288462169611\ntube-12 22 16185018130270585349\nsoup-40-false 24 15095843616355103082\nsoup-40-true 15 974824355154426368\nsoup-300-false 24 15239032236885598581\nsoup-300-true 24 1506853455764965837\nsoup-2000-false 0 14695981039346656037\nsoup-2000-true 14 8324871919934682000\nroll 12 4093653339844165322\nroll-shell 24 3047047175964163932\nflank 5 16732753692978484887\nflank-shell 18 13193602478613168635\nlevel 18 14855704844143674626\nlevel-shell 0 14695981039346656037\n")
+}
+
+/// Appends a rectangle.
+priv fn solid_quad(mut vertices: Vec<ModelVertex>, mut indices: Vec<u32>, p: [[f32; 3]; 4], up: bool) {
+    let k = vertices.len().to_u32()
+    for i in 0u64..4u64 {
+        vertices.push(ModelVertex { pos: p[i], normal: [if up { 0i8 } else { 127i8 }, if up { 127i8 } else { 0i8 }, 0i8, 0i8], color: [0u8; 4], joints: [0u16; 4], uv: [0.0f32; 2], weights: [0u8; 4], tangent: [0i8; 4] })
+    }
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { indices.push(k + i) }
+}
+
+priv fn solid_at(boxes: [SolidBox], x: f32, y: f32, z: f32) -> bool {
+    for b in boxes {
+        if b.lo.x <= x && x <= b.hi.x && b.lo.y <= y && y <= b.hi.y && b.lo.z <= z && z <= b.hi.z { return true }
+    }
+    false
+}
+
+test "walls of a room stay as thin as they are" {
+    // Four walls 35 cm thick without an underside
+    let (vertices, indices) = (Vec.new<ModelVertex>(), Vec.new<u32>())
+    let corners: [[f32; 2]; 4] = [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [1.0f32, 1.0f32], [-1.0f32, 1.0f32]]
+    let at = |c: [f32; 2], r: f32, y: f32| -> [f32; 3] { [c[0u64] * r, y, c[1u64] * r] }
+    for i in 0u64..4u64 {
+        let (a, b) = (corners[i], corners[(i + 1u64) % 4u64])
+        solid_quad(mut vertices, mut indices, [at(a, 3.65f32, -4.0f32), at(b, 3.65f32, -4.0f32), at(b, 3.65f32, 0.8f32), at(a, 3.65f32, 0.8f32)], false)
+        solid_quad(mut vertices, mut indices, [at(b, 4.0f32, -4.0f32), at(a, 4.0f32, -4.0f32), at(a, 4.0f32, 0.8f32), at(b, 4.0f32, 0.8f32)], false)
+        solid_quad(mut vertices, mut indices, [at(a, 3.65f32, 0.8f32), at(b, 3.65f32, 0.8f32), at(b, 4.0f32, 0.8f32), at(a, 4.0f32, 0.8f32)], false)
+    }
+    let boxes = solid_boxes(vertices, indices, pe_math.Vec3.splat(-4.0f32), pe_math.Vec3.new(4.0f32, 0.8f32, 4.0f32), false, false)
+    assert boxes.len() >= 4u64 && boxes.len() <= 8u64
+    for k in 0u32..15u32 {
+        let t = (k.to_f32() - 7.0f32) * 0.5f32
+        for y in [-3.9f32, -2.0f32, 0.7f32, 0.8f32] {
+            assert solid_at(boxes, t, y, 3.8f32) && solid_at(boxes, -3.8f32, y, t)
+            assert !solid_at(boxes, t * 0.95f32, y, 3.45f32) && !solid_at(boxes, -3.45f32, y, t * 0.95f32)
+        }
+    }
+}
+
+test "a cave right below the ground stays open to light" {
+    let (vertices, indices) = (Vec.new<ModelVertex>(), Vec.new<u32>())
+    let floor = |r: f32, y: f32| -> [[f32; 3]; 4] { [[-r, y, -r], [-r, y, r], [r, y, r], [r, y, -r]] }
+    solid_quad(mut vertices, mut indices, floor(32.0f32, 0.5f32), true)
+    solid_quad(mut vertices, mut indices, floor(8.0f32, -4.5f32), true)
+    let boxes = solid_boxes(vertices, indices, pe_math.Vec3.new(-32.0f32, -5.0f32, -32.0f32), pe_math.Vec3.new(32.0f32, 1.0f32, 32.0f32), true, false)
+    for x in [-6.0f32, 0.0f32, 6.0f32] {
+        assert !solid_at(boxes, x, -2.0f32, x) && !solid_at(boxes, x, -4.0f32, -x)
+        assert solid_at(boxes, x, -5.0f32, x) && solid_at(boxes, x, 0.0f32, x)
+    }
+    // Level ground is marked as ground too.
+    let level = false
+    for i in 0u64..boxes.len() {
+        let s = boxes[i].solid()
+        if s.ground && s.slant is .None { level = true }
+    }
+    assert level
+}
+
+test "boxes of a hillside follow its slope" {
+    let (vertices, indices) = (Vec.new<ModelVertex>(), Vec.new<u32>())
+    let height = |x: f32, z: f32| -> f32 { 1.4f32 * x + 2.0f32 * std.f32.cos(z * 0.07f32 + 1.0f32) }
+    let (lo, hi) = (pe_math.Vec3.splat(3.40282347e38f32), pe_math.Vec3.splat(-3.40282347e38f32))
+    for j in 0u32..33u32 {
+        for i in 0u32..33u32 {
+            let (x, z) = (i.to_f32() * 2.0f32, j.to_f32() * 2.0f32)
+            let p = pe_math.Vec3.new(x, height(x, z), z)
+            lo = lo.min(p)
+            hi = hi.max(p)
+            vertices.push(ModelVertex { pos: p.to_array(), normal: [0i8, 127i8, 0i8, 0i8], color: [0u8; 4], joints: [0u16; 4], uv: [0.0f32; 2], weights: [0u8; 4], tangent: [0i8; 4] })
+        }
+    }
+    for j in 0u32..32u32 {
+        for i in 0u32..32u32 {
+            let k = j * 33u32 + i
+            for v in [k, k + 33u32, k + 1u32, k + 1u32, k + 33u32, k + 34u32] { indices.push(v) }
+        }
+    }
+    let boxes = solid_boxes(vertices, indices, lo, hi, true, false)
+    assert !boxes.is_empty() && boxes.len() <= SOLID_MOST
+    let solids = [boxes[i].solid() for i in 0u64..boxes.len()]
+    let (off, least, most) = (0.0f32, 0.0f32, 0.0f32)
+    for j in 0u32..64u32 {
+        for i in 0u32..64u32 {
+            let (x, z) = (i.to_f32() + 0.5f32, j.to_f32() + 0.5f32)
+            let top = -3.40282347e38f32
+            for k in 0u64..solids.len() {
+                let s = solids[k]
+                if s.lo.x > x || x > s.hi.x || s.lo.z > z || z > s.hi.z { continue }
+                if s.slant is .Some(m) { top = pe_math.f32_max(top, m.transform_point3(pe_math.Vec3.new(x, s.hi.y, z)).y) }
+            }
+            let d = top - height(x, z)
+            off += std.f32.abs(d) / 4096.0f32
+            least = pe_math.f32_min(least, d)
+            most = pe_math.f32_max(most, d)
+        }
+    }
+    assert off < 0.9f32 && least > -2.0f32 && most < 3.0f32
+}
