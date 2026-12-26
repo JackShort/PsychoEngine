@@ -1,0 +1,330 @@
+/// The paint of a piece against commit 01d63e8e: 40,000 pieces of chance, each with a finish, a part,
+/// a material, slots that a script laid over and an actor. The digests come from a run of that commit.
+namespace pe_render
+
+priv struct PaintDice { state: u32 }
+@overflow(wrap)
+priv fn PaintDice.next(mut r: PaintDice) -> u32 {
+    r.state = r.state * 1664525u32 + 1013904223u32
+    r.state >> 8u32
+}
+priv fn PaintDice.unit(mut r: PaintDice) -> f32 { (r.next() >> 8u32).to_f32() / 65536.0f32 }
+priv fn PaintDice.span(mut r: PaintDice, a: f32, b: f32) -> f32 { a + (b - a) * r.unit() }
+priv fn PaintDice.one(mut r: PaintDice, n: u32) -> u32 { (r.next() >> 4u32) % n }
+priv fn PaintDice.three(mut r: PaintDice) -> [f32; 3] {
+    let x = r.unit()
+    let y = r.unit()
+    let z = r.unit()
+    [x, y, z]
+}
+priv fn PaintDice.may(mut r: PaintDice, n: u32) -> Option<f32> { if r.one(n) == 0u32 { .Some(r.unit()) } else { .None } }
+priv fn PaintDice.may3(mut r: PaintDice, n: u32) -> Option<[f32; 3]> { if r.one(n) == 0u32 { .Some(r.three()) } else { .None } }
+priv fn PaintDice.or(mut r: PaintDice, plain: f32) -> f32 { if r.one(2u32) == 0u32 { plain } else { r.unit() } }
+priv fn PaintDice.slot(mut r: PaintDice, n: u32) -> Option<u32> { if r.one(n) == 0u32 { .Some(r.one(40u32)) } else { .None } }
+priv fn PaintDice.says(mut r: PaintDice, n: u32) -> Option<bool> { match r.one(n) { 1u32 => .Some(false), 2u32 => .Some(true), _ => .None } }
+
+priv fn PaintDice.shading(mut r: PaintDice) -> world.Shading {
+    let all: [world.ShadingFamily; 8] = [.Standard, .Clearcoat, .Glass, .Skin, .Hair, .Fabric, .Foliage, .Eye]
+    let s = world.Shading { family: all[r.one(8u32).to_u64()] }
+    s.weight = if r.one(5u32) == 0u32 { 0.0f32 } else { r.unit() }
+    s.roughness = r.unit()
+    s.ior = if r.one(2u32) == 0u32 { 1.5f32 } else { r.span(1.0f32, 2.5f32) }
+    if r.one(3u32) == 0u32 {
+        let c = world.CoatSlab {}
+        c.weight = if r.one(4u32) == 0u32 { 0.0f32 } else { r.unit() }
+        c.roughness = r.unit()
+        c.ior = if r.one(2u32) == 0u32 { 1.5f32 } else { r.span(1.0f32, 2.5f32) }
+        c.tint = r.may3(3u32)
+        c.normal_scale = r.may(3u32)
+        s.coat = .Some(c)
+    }
+    if r.one(3u32) == 0u32 {
+        let c = world.SheenSlab {}
+        c.weight = if r.one(4u32) == 0u32 { 0.0f32 } else { r.unit() }
+        c.roughness = r.unit()
+        c.color = r.may3(2u32) ?? [1.0f32; 3]
+        s.sheen = .Some(c)
+    }
+    if r.one(5u32) == 0u32 {
+        let modes: [world.BlendMaskMode; 6] = [.Scalar, .Height, .Slope, .HeightSlope, .VertexR, .Noise]
+        let m = world.BlendMask { mode: modes[r.one(6u32).to_u64()] }
+        m.contrast = r.unit()
+        m.slope_bias = r.span(-1.0f32, 1.0f32)
+        m.slope_sharpness = r.unit()
+        m.height_bias = r.span(-1.0f32, 1.0f32)
+        s.blend_mask = .Some(m)
+    }
+    if r.one(4u32) == 0u32 { s.displacement_scale = .Some(r.span(0.0f32, 0.25f32)) }
+    if r.one(4u32) == 0u32 { s.displacement_frequency = .Some(r.span(0.5f32, 32.0f32)) }
+    if r.one(4u32) == 0u32 { s.conductor = .Some(true) }
+    s.casts_shadow = r.says(4u32)
+    s
+}
+priv fn PaintDice.may_shading(mut r: PaintDice, n: u32) -> Option<world.Shading> { if r.one(n) == 0u32 { .Some(r.shading()) } else { .None } }
+
+priv fn PaintDice.finish(mut r: PaintDice) -> art.Finish {
+    let f = art.Finish {}
+    let c = r.three()
+    f.color = [c[0u64], c[1u64], c[2u64], r.or(1.0f32)]
+    f.roughness = r.unit()
+    f.metallic = r.or(0.0f32)
+    f.shading = r.may_shading(2u32)
+    f.glow = r.may3(2u32) ?? [0.0f32; 3]
+    f.texture = r.slot(2u32)
+    f.emissive_map = r.slot(3u32)
+    f.emissive_average = r.may3(3u32)
+    f.cutoff = r.or(0.0f32)
+    f.blend = r.one(4u32) == 0u32
+    f.repeat = if r.one(2u32) == 0u32 { 1.0f32 } else { r.span(0.5f32, 3.0f32) }
+    f.average = r.may3(2u32) ?? [1.0f32; 3]
+    if r.one(3u32) == 0u32 {
+        let amplitude = r.span(0.01f32, 2.0f32)
+        let flutter = r.span(0.0f32, 0.5f32)
+        f.wind = .Some(art.VisualWind { amplitude, flutter, frequency: r.span(0.5f32, 4.0f32) })
+    }
+    f.wetness = r.or(1.0f32)
+    f
+}
+priv fn PaintDice.surface(mut r: PaintDice, n: u32) -> Option<SurfaceLook> {
+    if r.one(n) != 0u32 { return .None }
+    let slot = r.one(40u32)
+    let average = r.three()
+    .Some(SurfaceLook { slot, average, cutoff: r.or(0.0f32) })
+}
+priv fn PaintDice.over(mut r: PaintDice) -> SlotWear {
+    let o = SlotWear {}
+    o.tint = r.may3(3u32)
+    o.emission = r.may(3u32)
+    o.emission_color = r.may3(4u32)
+    o.opacity = r.may(3u32)
+    o.roughness = r.may(3u32)
+    o.metallic = r.may(3u32)
+    o.wetness = r.may(3u32)
+    o.wetness_direct = r.says(5u32)
+    match r.one(4u32) {
+        1u32 => { o.layer_blend = .Some(r.unit()) }
+        2u32 => { o.layer_offset = .Some(r.span(-1.0f32, 1.0f32)) }
+        _ => {}
+    }
+    if r.one(3u32) == 0u32 { let a = r.span(-3.0f32, 3.0f32); o.uv_offset = .Some([a, r.span(-3.0f32, 3.0f32)]) }
+    if r.one(3u32) == 0u32 { let a = r.span(-3.0f32, 3.0f32); o.uv_scale = .Some([a, r.span(-3.0f32, 3.0f32)]) }
+    if r.one(5u32) == 0u32 {
+        // One of the five names belongs to no camera.
+        let camera = r.one(5u32)
+        o.screen = .Some(if camera < 4u32 { camera } else { UNKNOWN_SCREEN })
+    }
+    o.coat_weight = r.may(4u32)
+    o.coat_roughness = r.may(4u32)
+    o.sheen_weight = r.may(4u32)
+    o.sheen_roughness = r.may(4u32)
+    o
+}
+
+priv struct PaintSums { sums: [u64; 26], at: u64 }
+@overflow(wrap)
+priv fn PaintSums.put(mut s: PaintSums, words: [u32]) {
+    for w in words { s.sums[s.at] = (s.sums[s.at] ^ w.to_u64()) * 0x100000001b3u64 }
+    s.at += 1u64
+}
+priv fn paint_word(v: f32) -> u32 { std.f32.to_bits(v) }
+priv fn paint_words(v: pe_math.Vec3) -> [u32; 3] { [paint_word(v.x), paint_word(v.y), paint_word(v.z)] }
+priv fn slot_or(v: Option<u32>) -> u32 { v ?? 9999u32 }
+priv fn paint_bit(v: bool) -> u32 { if v { 1u32 } else { 0u32 } }
+
+priv fn paint_tables() -> PaintTables {
+    let t = PaintTables.new()
+    for i in 0u32..48u32 {
+        let layer = art.MaterialLayer.default_slot(i, "", (if i % 7u32 == 0u32 { art.MAT_FLAG_LEAVES } else { 0u32 }) | (if i % 4u32 == 0u32 { art.MAT_FLAG_LIGHTMAP } else { 0u32 }))
+        layer.coverage = .Some((i * 37u32 % 100u32).to_f32() / 100.0f32)
+        if i % 5u32 == 0u32 { layer.relief = .Some(i + 1u32) }
+        if i % 6u32 == 0u32 { layer.layer = .Some(i + 2u32) }
+        t.take(layer)
+    }
+    t
+}
+
+/// The digest of each group of fields over 20,000 pieces.
+priv fn paint_sums(seed: u32) -> [u64; 26] {
+    let (r, tables, slabs) = (PaintDice { state: seed }, paint_tables(), SlabRows.new())
+    let sums = PaintSums { sums: [0xcbf2_9ce4_8422_2325u64; 26], at: 0u64 }
+    let slots = [i for i in 0u32..48u32]
+    for _ in 0u32..20000u32 {
+        let imported = r.one(2u32) == 1u32
+        let c = r.three()
+        let part = PartFinish { color: [c[0u64], c[1u64], c[2u64], r.or(1.0f32)], imported }
+        part.roughness = r.or(0.55f32)
+        part.metallic = r.or(0.0f32)
+        part.wetness = r.may(3u32)
+        part.repeat = if r.one(2u32) == 0u32 { 1.0f32 } else { r.span(0.5f32, 3.0f32) }
+        part.emission = r.or(0.0f32)
+        part.shading = r.may_shading(3u32)
+        part.surface = r.surface(4u32)
+        if r.one(5u32) == 0u32 { part.screen = .Some(r.one(4u32)) }
+        let piece = art.Piece { first: 0u32, count: 0u32, min: [0.0f32; 3], max: [0.0f32; 3], material: r.finish(), material_name: .Some("hull") }
+        if r.one(2u32) != 0u32 {
+            piece.level_materials.push(.Some(r.finish()))
+            piece.level_materials.push(.None)
+            piece.level_materials.push(.Some(r.finish()))
+        }
+        let high = r.one(2u32) == 0u32
+        let step = r.one(3u32).to_u64()
+        let ask = PaintAsk { part, slots: slots.clone() }
+        ask.strands = r.one(6u32) == 0u32
+        if r.one(2u32) == 0u32 { ask.vertex_mean = pe_math.Vec3.from_array(r.three()) }
+        if r.one(2u32) != 0u32 {
+            let m = PieceMaterial {}
+            m.programmable = r.one(2u32) == 0u32
+            m.master = r.one(3u32)
+            m.flags = r.one(128u32)
+            m.has_vertex = r.one(2u32) == 0u32
+            m.max_displacement = r.unit()
+            m.blend = match r.one(4u32) { 1u32 => .Some(PieceBlend.Opaque), 2u32 => .Some(PieceBlend.Masked), 3u32 => .Some(PieceBlend.Translucent), _ => .None }
+            m.cutoff = r.or(0.0f32)
+            m.surface = r.surface(3u32)
+            m.for_slot = r.one(2u32) == 0u32
+            m.color = r.may3(2u32)
+            m.roughness = r.may(2u32)
+            m.metallic = r.may(2u32)
+            m.opacity = r.may(2u32)
+            m.emission = r.may(2u32)
+            m.wetness = r.may(2u32)
+            m.repeat = r.may(2u32)
+            m.shading = r.may_shading(2u32)
+            ask.material = .Some(m)
+        }
+        let worn = WornSlots {}
+        for key in ["*", "2", "hull", "1"] { if r.one(3u32) == 0u32 { worn.put(key, r.over()) } }
+        ask.over = worn.at(2u64, piece.material_name)
+        let state = ActorState {}
+        state.tint = pe_math.vec3(r.span(0.0f32, 1.5f32), 0.0f32, 0.0f32)
+        state.tint.y = r.span(0.0f32, 1.5f32)
+        state.tint.z = r.span(0.0f32, 1.5f32)
+        state.emission = r.span(0.0f32, 2.0f32)
+        state.opacity = r.or(1.0f32)
+        state.wear.roughness = r.may(3u32)
+        state.wear.metallic = r.may(3u32)
+        state.wear.wetness = r.may(3u32)
+        state.wear.wetness_direct = r.says(5u32)
+        match r.one(4u32) {
+            1u32 => { state.wear.layer_blend = .Some(r.unit()) }
+            2u32 => { state.wear.layer_offset = .Some(r.span(-1.0f32, 1.0f32)) }
+            _ => {}
+        }
+        let level: art.Level = if high { .Fine { step } } else { .Base }
+        let (o, gives) = paint_piece(ask, piece.finish(level), piece.material, tables, mut slabs)
+        let color = o.tinted(state.tint)
+        let (opacity, wear, bounce) = (o.fades(state.opacity), o.worn(state.wear), gives.under(o, state))
+        let share = |over: Option<f32>, own: f32| -> f32 { match over { .Some(v) => pe_math.f32_clamp(v, 0.0f32, 1.0f32), .None => own } }
+        sums.at = 0u64
+        sums.put([paint_bit(opacity <= 0.0f32 || o.cutoff > 1.0f32)])
+        sums.put(paint_words(color))
+        sums.put([paint_word(opacity)])
+        sums.put(paint_words(o.shines(color, state)))
+        sums.put([paint_word(o.cutoff)])
+        sums.put([paint_word(share(wear.roughness, o.roughness))])
+        sums.put([paint_word(share(wear.metallic, o.metallic))])
+        sums.put([paint_word(share(wear.wetness, o.wetness))])
+        sums.put([paint_word(o.repeat)])
+        sums.put([paint_word(o.uv[0u64]), paint_word(o.uv[1u64]), paint_word(o.uv[2u64]), paint_word(o.uv[3u64])])
+        sums.put([wear.flags()])
+        sums.put([paint_bit(o.blend)])
+        sums.put([slot_or(o.texture), paint_bit(o.screen), slot_or(o.emissive), o.glow_map, slot_or(o.relief), slot_or(o.second)])
+        sums.put(o.custom)
+        sums.put([paint_bit(o.bulges), paint_bit(o.custom_masked), paint_bit(o.masked_blend)])
+        sums.put([o.family, paint_word(o.weight), paint_word(o.lobe)])
+        sums.put([o.bits, paint_bit(o.wind)])
+        sums.put(if o.slab == 0u32 { [7u32; 4] } else { slabs.rows[((o.slab >> 8u32) - 1u32).to_u64() + 1u64] })
+        sums.put([o.program])
+        sums.put([paint_bit(o.deferred)])
+        sums.put([paint_word(o.transmission), paint_bit(o.shadowless)])
+        // Both come from powers, whose last bit is the machine's own.
+        sums.put([std.f32.round(o.shade(color) * 65536.0f32).to_u32()])
+        sums.put([std.f32.round(bounce.coverage * 65536.0f32).to_u32()])
+        sums.put([paint_word(bounce.power)])
+        sums.put([paint_word(bounce.albedo[0u64]), paint_word(bounce.albedo[1u64]), paint_word(bounce.albedo[2u64])])
+        sums.put([paint_bit(bounce.sheer), paint_bit(bounce.leafy)])
+    }
+    sums.sums
+}
+
+/// What each group of fields came to, for the seeds 5 and 6
+priv const PAINT_DIGESTS: [(str, u64, u64); 26] = [
+    ("unseen", 0x134bfd4c9e87aa45u64, 0x20bb3d93ab943b51u64)
+    ("color", 0x04c455850cecbebdu64, 0xca08550aaf06edd2u64)
+    ("opacity", 0x981e68292249150au64, 0xdf576949fd1ebc3fu64)
+    ("glow", 0xf8a36954007d774eu64, 0x008ab09cb15e92ffu64)
+    ("cutoff", 0xe3c6f2fa072f4271u64, 0x488a42f6e6670e34u64)
+    ("roughness", 0x6da277b8a58179c8u64, 0x0c02c8647ee48575u64)
+    ("metallic", 0xf4b567c92de81ba5u64, 0xe446a5523b6033a5u64)
+    ("wetness", 0xae59427f6b5a2ba5u64, 0x2f714b359bf094a5u64)
+    ("repeat", 0xec68ae8e9b66fb68u64, 0x6978e2168bea1272u64)
+    ("uv", 0x9d77311bd9256725u64, 0x220c2e68a8c77fa5u64)
+    ("flags", 0xeacd411c8c145d26u64, 0xe1cf7c60caa69224u64)
+    ("blend", 0xa8ce038cd8b91ab4u64, 0x22b7c583e4255cd1u64)
+    ("maps", 0x4679202aaddef9e4u64, 0x9aab208c31023c4bu64)
+    ("custom", 0x0df3a19594a8ac79u64, 0x08f33163ee472e51u64)
+    ("says", 0xd9ad3e71a199553au64, 0x887a7025602e994bu64)
+    ("shading", 0xf9188d0036941139u64, 0xc8b7fe722e682247u64)
+    ("bits", 0x02405677a4e88c05u64, 0x7ead84aecacee1d2u64)
+    ("slab", 0x356761e477aae802u64, 0x152a22222e4e0e95u64)
+    ("program", 0xf2acc22a00af0b0au64, 0x9e9de3bb04ae724cu64)
+    ("deferred", 0x87bf845afa3c2bacu64, 0xa4a0f4be7966779eu64)
+    ("clear", 0x2cb8971a918b21deu64, 0xf7589117496cdfe7u64)
+    ("shade", 0x3dc27abb8b6c5de3u64, 0x01e70a5a5e17a55du64)
+    ("coverage", 0x3f7c9a0e86999f77u64, 0xb5b02a3f2bd42a20u64)
+    ("power", 0x229e37a4c84f5b11u64, 0x6e36c99661c5257du64)
+    ("albedo", 0x62767908d528b530u64, 0x2714f36ff6def192u64)
+    ("leafy", 0x49bdd54bd0363e13u64, 0x540562abcde1cb88u64)
+]
+
+test "pieces of chance look as they did, field by field" {
+    let (a, b) = (paint_sums(5u32), paint_sums(6u32))
+    let differs: Vec<str> = []
+    for i in 0u64..26u64 {
+        let (name, first, second) = PAINT_DIGESTS[i]
+        if a[i] != first || b[i] != second { differs.push(name.clone()) }
+    }
+    assert differs == Vec.new<str>()
+}
+
+priv fn paint_of(own: art.Finish, part: PartFinish) -> PiecePaint {
+    let (tables, slabs) = (PaintTables.new(), SlabRows.new())
+    paint_piece(PaintAsk { part }, own, own, tables, mut slabs).0
+}
+
+test "the threshold of a cutout and the fading of its actor are apart" {
+    let own = art.Finish { cutoff: 0.3f32, color: [1.0f32, 1.0f32, 1.0f32, 0.5f32] }
+    let p = paint_of(own, PartFinish { imported: true })
+    assert p.cutoff == 0.6f32
+    assert p.fades(1.0f32) == 1.0f32
+    assert p.fades(0.75f32) == 0.75f32
+    own.cutoff = 0.7f32
+    // Nothing of it can show.
+    assert paint_of(own, PartFinish { imported: true }).cutoff > 1.0f32
+}
+
+test "a part can lay another shading over that of a pane" {
+    let own = art.Finish { shading: .Some(world.Shading { family: .Glass }) }
+    let family = |over: Option<world.Shading>| -> u32 { paint_of(own, PartFinish { imported: true, shading: over }).family }
+    assert family(.None) == world.ShadingFamily.Glass.index().to_u32()
+    assert family(.Some(world.Shading { family: .Clearcoat, roughness: 0.2f32 })) == world.ShadingFamily.Clearcoat.index().to_u32()
+    assert family(.Some(world.Shading {})) == world.ShadingFamily.Standard.index().to_u32()
+}
+
+test "equal layered shading shares a row, and one that nobody wears is given to the next" {
+    let coat = |weight: f32| -> world.Shading { world.Shading { coat: .Some(world.CoatSlab { weight }) } }
+    let r = SlabRows.new()
+    let a = r.row(coat(0.5f32))
+    assert r.row(world.Shading {}) == 0u32
+    assert r.row(coat(0.5f32)) == a
+    let b = r.row(coat(0.25f32))
+    assert b != a
+    assert r.rows.len() == 4u64
+    // The first row has no shapes and names the second, counted from one.
+    assert r.rows[((a >> 8u32) - 1u32).to_u64()] == [0u32, 0u32, 0x8000_0002u32, 0u32]
+    r.leave([PiecePaint { slab: a }])
+    assert r.row(coat(0.75f32)) != a
+    r.leave([PiecePaint { slab: a }, PiecePaint {}])
+    assert r.row(coat(1.0f32)) == a
+    assert r.rows.len() == 6u64
+}

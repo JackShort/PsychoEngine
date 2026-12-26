@@ -591,8 +591,8 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
             let hair = model.pieces[i].hair
             if hair == .Strands && part.strands <= 0.0f32 { continue }
             let paint = part.paints[part.wears(i, model.pieces.len())]
-            let keeps = part.kept && !paint.bulges
-            let opacity = state.opacity * paint.opacity
+            let keeps = part.kept && !paint.bulges && paint.slab == 0u32
+            let opacity = paint.fades(state.opacity)
             if opacity <= 0.0f32 || paint.cutoff > 1.0f32 {
                 if keeps {
                     part.pieces[i].ready = true
@@ -600,7 +600,7 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                 }
                 continue
             }
-            let color = paint.tint.mul(state.tint).mul(paint.color)
+            let color = paint.tinted(state.tint)
             // The one comparison of the compact profile would show the dots of a part shadow, so glass
             // casts a full one or none.
             let shade = paint.shade(color)
@@ -619,11 +619,13 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                 if first is .Some(at) {
                     let own = posed[at.to_u64() + i]
                     sent.joints = own.joints
-                    sent.morph = own.morph
+                    sent.morph = if part.high && own.detail_morph != 0u32 { own.detail_morph } else { own.morph }
                     sent.simulated = own.simulated
                     pose = own.pose
                 }
             }
+            // A slab takes the row of the shapes, and the shapes name it if there are both.
+            if sent.morph == 0u32 { sent.morph = paint.slab }
             let made = part.make(paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, keeps || sent.hits.near || sent.hits.sun != 0u32)
             if !keeps {
                 l.piece(f, who, now, mut part, model, i, made, sent)
@@ -668,7 +670,7 @@ priv fn ActorPart.make(part: ActorPart, paint: PiecePaint, f: ListFrame, who: Pi
     let strand = piece.hair == .Strands
     // A strand has no test of its own. The slot tells the shader what it is and how far it has faded in.
     let cutoff = if strand { -pe_math.f32_clamp(part.strands, 0.015625f32, 1.0f32) } else { paint.cutoff }
-    let glow = paint.tint.mul(state.tint).mul(paint.glow).add(color.scale(paint.power)).scale(state.emission)
+    let glow = paint.shines(color, state)
     let depth = 0.0f32
     let pane: Option<GlassPane> = .None
     // The near side of a thin pane can draw both, since they get the same light. A picture on the glass
@@ -695,7 +697,7 @@ priv fn ActorPart.make(part: ActorPart, paint: PiecePaint, f: ListFrame, who: Pi
     let words = slot_words(paint.texture ?? NO_TEXTURE, paint.glow_map, paint.bits, sent.morph, paint.custom[2u64])
     let custom = paint.custom
     custom[2u64] = words[2u64] | (if part.decals { 0u32 } else { ROW_NO_DECALS }) | (if piece.one_joint { ROW_ONE_JOINT } else { 0u32 })
-    let wear = state.wear
+    let wear = paint.worn(state.wear)
     let rows = place_rows(place)
     // An opaque model below zero casts no shadow. Glass adds its depth in metres, for refraction: a
     // quarter per metre keeps the blend flag readable on either side of one half.
@@ -721,6 +723,7 @@ priv fn ActorPart.make(part: ActorPart, paint: PiecePaint, f: ListFrame, who: Pi
         h.half_word(row.refs[2u64])
         h.half_word((custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32)
         if now.broken { h.word(state.pieces ?? 0u64) } else if pose != 0u64 { h.word(pose) }
+        if paint.slab != 0u32 { h.half_word(paint.slab) }
         h.float(opacity * shade)
         h.float(cutoff)
         h.float(repeat)

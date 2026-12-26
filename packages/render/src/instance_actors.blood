@@ -103,6 +103,20 @@ fn DrawModel.stays(m: DrawModel) -> bool {
     true
 }
 
+/// What a script laid over one slot of a model's materials, as far as it counts together with what the
+/// actor says in a picture. The rest of it is in the paint already.
+@derive(Copy)
+pub struct SlotLaid {
+    pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub opacity: f32 = 1.0f32
+    /// Factor for its light
+    pub strength: f32 = 1.0f32
+    /// Whether that light has a colour of its own, which no tint changes. `glow` then holds both.
+    pub own_light: bool = false
+    /// Beats what the actor wears.
+    pub wear: ActorWear = ActorWear {}
+}
+
 /// How a piece looks, from its material and its part. What the actor adds changes from picture to
 /// picture and is laid over it then.
 @derive(Copy)
@@ -110,7 +124,10 @@ pub struct PiecePaint {
     /// Linear, of the part and of the material
     pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
     pub color: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    /// That of the part, and those of a material of the project and of the piece itself
     pub opacity: f32 = 1.0f32
+    pub thins: [f32; 2] = [1.0f32, 1.0f32]
+    pub laid: Option<SlotLaid> = .None
     /// Light of the material, and how much of its colour the part gives off
     pub glow: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
     pub power: f32 = 0.0f32
@@ -153,14 +170,18 @@ pub struct PiecePaint {
     /// Which of the `PIECE_PROGRAMS` shades it, and whether its material may write the thin buffer
     pub program: u32 = 0u32
     pub deferred: bool = false
-    /// Light that passes, and how much of a piece shows its own colour then
+    /// The row of its layered shading as `refs[3]` holds it, see `SlabRows`, or 0
+    pub slab: u32 = 0u32
+    /// Light that passes. Its colour goes by the mean colour of the vertices and of the texture too.
     pub transmission: f32 = 0.0f32
     pub seen: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub mean: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
     /// Whether it is told to cast no shadow
     pub shadowless: bool = false
 }
 
-/// The paint of a plain look, as a picture has it that stands alone.
+/// The paint of a plain look, as a picture has it that stands alone. Of its layered shading only the
+/// family is in there, since the rest needs a row of its own.
 pub fn PiecePaint.of_look(l: Look) -> PiecePaint {
     let texture: Option<u32> = if l.texture == NO_TEXTURE { .None } else { .Some(l.texture) }
     PiecePaint {
@@ -169,20 +190,65 @@ pub fn PiecePaint.of_look(l: Look) -> PiecePaint {
     }
 }
 
+/// Of a piece with this colour: the share of the light that stops at it.
+fn PiecePaint.blocked(p: PiecePaint, color: pe_math.Vec3) -> f32 {
+    if p.transmission <= 0.0f32 { return 1.0f32 }
+    let depth = 0.18f32 + (0.43f32 - 0.18f32) * p.weight
+    let c = color.mul(p.seen).mul(p.mean)
+    let r = std.f32.pow(pe_math.f32_clamp(c.x, 0.05f32, 0.995f32), depth)
+    let g = std.f32.pow(pe_math.f32_clamp(c.y, 0.05f32, 0.995f32), depth)
+    let b = std.f32.pow(pe_math.f32_clamp(c.z, 0.05f32, 0.995f32), depth)
+    1.0f32 - p.transmission * (0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+}
+
 /// How much of a shadow a piece casts. Glass that lets four fifths of the light through casts none:
 /// that is what clear glass loses at its faces, and a faint tint. From there the shadow deepens evenly.
 fn PiecePaint.shade(p: PiecePaint, color: pe_math.Vec3) -> f32 {
     if p.shadowless { return 0.0f32 }
-    let blocked = 1.0f32
-    if p.transmission > 0.0f32 {
-        let depth = 0.18f32 + (0.43f32 - 0.18f32) * p.weight
-        let c = color.mul(p.seen)
-        let r = std.f32.pow(pe_math.f32_clamp(c.x, 0.05f32, 0.995f32), depth)
-        let g = std.f32.pow(pe_math.f32_clamp(c.y, 0.05f32, 0.995f32), depth)
-        let b = std.f32.pow(pe_math.f32_clamp(c.z, 0.05f32, 0.995f32), depth)
-        blocked = 1.0f32 - p.transmission * (0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+    pe_math.f32_max(1.0f32 - (1.0f32 - p.blocked(color)) / 0.8f32, 0.0f32)
+}
+
+/// Its opacity under an actor with this one.
+@inline
+fn PiecePaint.fades(p: PiecePaint, actor: f32) -> f32 {
+    let own = actor * p.opacity * p.thins[0u64] * p.thins[1u64]
+    match p.laid { .Some(laid) => own * laid.opacity, .None => own }
+}
+
+/// Its colour under an actor with this tint.
+@inline
+fn PiecePaint.tinted(p: PiecePaint, actor: pe_math.Vec3) -> pe_math.Vec3 {
+    let own = p.tint.mul(actor).mul(p.color)
+    match p.laid { .Some(laid) => own.mul(laid.tint), .None => own }
+}
+
+/// The light that it gives off, without that of its glow map. `color` is the one of `tinted`.
+@inline
+fn PiecePaint.shines(p: PiecePaint, color: pe_math.Vec3, state: ActorState) -> pe_math.Vec3 {
+    let tint = p.tint.mul(state.tint)
+    let .Some(laid) = p.laid else { return tint.mul(p.glow).add(color.scale(p.power)).scale(state.emission) }
+    if laid.own_light { return p.glow.scale(state.emission) }
+    tint.mul(laid.tint).mul(p.glow).add(color.scale(p.power)).scale(state.emission).scale(laid.strength)
+}
+
+/// What a piece wears: what a script laid over its slot, and where that says nothing, what the actor
+/// wears. Wetness on a slot counts as it is, unless somebody says that rain decides.
+@inline
+fn PiecePaint.worn(p: PiecePaint, actor: ActorWear) -> ActorWear {
+    let .Some(laid) = p.laid else { return actor }
+    let own = laid.wear
+    let direct = own.wetness_direct
+    if direct is .None { direct = actor.wetness_direct }
+    if direct is .None { if own.wetness is .Some(_) { direct = .Some(true) } }
+    let layered = !(own.layer_blend is .None && own.layer_offset is .None)
+    ActorWear {
+        roughness: if own.roughness is .None { actor.roughness } else { own.roughness }
+        metallic: if own.metallic is .None { actor.metallic } else { own.metallic }
+        wetness: if own.wetness is .None { actor.wetness } else { own.wetness }
+        wetness_direct: direct
+        layer_blend: if layered { own.layer_blend } else { actor.layer_blend }
+        layer_offset: if !layered { actor.layer_offset } else if own.layer_blend is .None { own.layer_offset } else { .None }
     }
-    pe_math.f32_max(1.0f32 - (1.0f32 - blocked) / 0.8f32, 0.0f32)
 }
 
 /// Where an actor is in a picture and what is laid over its looks. The caller blends two ticks.
@@ -221,6 +287,8 @@ pub struct PosedPiece {
     pub joints: u32 = 0u32
     /// Its row in the table of blend shapes, as `refs[3]` holds it, or 0.
     pub morph: u32 = 0u32
+    /// The same for the vertices of its detail, if these have rows of their own.
+    pub detail_morph: u32 = 0u32
     /// Whether that row is one of the simulation.
     pub simulated: bool = false
     /// Its joints and shapes as one number, see `pose_number`.

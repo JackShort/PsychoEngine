@@ -1,0 +1,551 @@
+/// How a piece looks wherever it stands: its colours, maps and flags, put together from its material,
+/// its part and what a script lays over its slot.
+///
+/// What an actor wears as a whole changes from picture to picture and stays in `ActorState`. A paint
+/// is made once and again only when its part, its material or a slot changes.
+///
+/// A material that a game writes itself has a program and rows of values, which its own table knows.
+/// They come in as a `ProgramRow`. Blend shapes and wrinkles are not part of a paint.
+namespace pe_render
+
+/// A texture of the project with what a paint takes from it.
+@derive(Copy)
+pub struct SurfaceLook {
+    pub slot: u32
+    pub average: [f32; 3] = [1.0f32; 3]
+    /// The least alpha that shows, 0 without holes
+    pub cutoff: f32 = 0.0f32
+}
+
+pub fn SurfaceLook.of(slot: u32, flags: u32, average: Option<[f32; 3]>) -> SurfaceLook {
+    let cutoff = if flags & art.MAT_FLAG_ALPHA == 0u32 { 0.0f32 } else if flags & art.MAT_FLAG_CUTOUT != 0u32 { art.mat_cutoff(flags) } else { 0.4f32 }
+    SurfaceLook { slot, average: average ?? [1.0f32; 3], cutoff }
+}
+
+/// How a material covers what is behind it.
+@derive(Copy, Eq, Show)
+pub enum PieceBlend { Opaque, Masked, Translucent }
+
+/// The program of a material: its number, the first of its rows, its flags and how far it moves
+/// vertices, as the shaders read them. `params` is all of its values as one number.
+@derive(Copy, Eq, Show)
+pub struct ProgramRow {
+    pub custom: [u32; 4]
+    pub params: u64 = 0u64
+}
+
+/// The first of the rows that hold nothing, for a program without rows of its own.
+pub const PROGRAM_ZERO_ROW: u32 = 1u32
+/// Flags of a program that a paint asks for: that it cuts holes, and that it moves its vertices.
+pub const PROGRAM_CUTS: u32 = 2u32
+pub const PROGRAM_MOVES: u32 = 16u32
+
+/// What a material of the project says about a piece. What it leaves out stays as the piece has it.
+@derive(Copy)
+pub struct PieceMaterial {
+    /// Whether it has a program, and then which that is, or 0 if none could be made.
+    pub programmable: bool = false
+    pub master: u32 = 0u32
+    pub flags: u32 = 0u32
+    /// Whether that moves vertices, and how far at most, in metres
+    pub has_vertex: bool = false
+    pub max_displacement: f32 = 0.0f32
+    pub blend: Option<PieceBlend> = .None
+    pub cutoff: f32 = 0.0f32
+    pub surface: Option<SurfaceLook> = .None
+    /// Whether the part names it for this slot, and not for all of its pieces
+    pub for_slot: bool = false
+    /// Linear
+    pub color: Option<[f32; 3]> = .None
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    pub opacity: Option<f32> = .None
+    pub emission: Option<f32> = .None
+    pub wetness: Option<f32> = .None
+    pub repeat: Option<f32> = .None
+    pub shading: Option<world.Shading> = .None
+}
+
+/// Its program as long as no table has rows for it.
+pub fn PieceMaterial.bare_program(m: PieceMaterial) -> Option<ProgramRow> {
+    if !m.programmable || m.master == 0u32 { return .None }
+    .Some(ProgramRow { custom: [m.master, PROGRAM_ZERO_ROW, m.flags, std.f32.to_bits(m.max_displacement)] })
+}
+
+/// Whether it is drawn by a program that blends with what lies behind it. Its opacity is known only per
+/// pixel, and what its vertices carry need not be a colour, so it neither stops bounced light nor
+/// returns any.
+fn PieceMaterial.sheer(m: PieceMaterial) -> bool { m.programmable && m.blend == .Some(PieceBlend.Translucent) }
+
+/// In a slot that names a camera which is not there. It hides the camera that a wider slot names.
+pub const UNKNOWN_SCREEN: u32 = std.u32.MAX
+
+/// What a script lays over one slot of an actor's materials.
+@derive(Copy)
+pub struct SlotWear {
+    /// Linear
+    pub tint: Option<[f32; 3]> = .None
+    pub emission: Option<f32> = .None
+    pub emission_color: Option<[f32; 3]> = .None
+    pub opacity: Option<f32> = .None
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    pub wetness: Option<f32> = .None
+    pub wetness_direct: Option<bool> = .None
+    pub layer_blend: Option<f32> = .None
+    pub layer_offset: Option<f32> = .None
+    pub uv_offset: Option<[f32; 2]> = .None
+    pub uv_scale: Option<[f32; 2]> = .None
+    /// The number of a camera's picture, or `UNKNOWN_SCREEN`
+    pub screen: Option<u32> = .None
+    pub coat_weight: Option<f32> = .None
+    pub coat_roughness: Option<f32> = .None
+    pub sheen_weight: Option<f32> = .None
+    pub sheen_roughness: Option<f32> = .None
+}
+
+/// `screen` finds the number of a camera's picture. The world has no `layer_offset` yet.
+pub fn SlotWear.of(o: world.MaterialOverride, screen: |str| -> Option<u32>) -> SlotWear {
+    SlotWear {
+        tint: o.tint, emission: o.emission, emission_color: o.emission_color, opacity: o.opacity, roughness: o.roughness, metallic: o.metallic
+        wetness: o.wetness, wetness_direct: o.wetness_direct, layer_blend: o.layer_blend, uv_offset: o.uv_offset, uv_scale: o.uv_scale
+        screen: match o.render_target { .Some(id) => .Some(screen(id) ?? UNKNOWN_SCREEN), .None => .None }
+        coat_weight: o.coat_weight, coat_roughness: o.coat_roughness, sheen_weight: o.sheen_weight, sheen_roughness: o.sheen_roughness
+    }
+}
+
+/// Lays another over it. What that leaves out stays.
+pub fn SlotWear.merge(mut w: SlotWear, o: SlotWear) {
+    if o.tint is .Some(_) { w.tint = o.tint }
+    if o.emission is .Some(_) { w.emission = o.emission }
+    if o.emission_color is .Some(_) { w.emission_color = o.emission_color }
+    if o.opacity is .Some(_) { w.opacity = o.opacity }
+    if o.roughness is .Some(_) { w.roughness = o.roughness }
+    if o.metallic is .Some(_) { w.metallic = o.metallic }
+    if o.wetness is .Some(_) { w.wetness = o.wetness }
+    if o.wetness_direct is .Some(_) { w.wetness_direct = o.wetness_direct }
+    if o.layer_blend is .Some(_) {
+        w.layer_blend = o.layer_blend
+        w.layer_offset = .None
+    }
+    if o.layer_offset is .Some(_) {
+        w.layer_offset = o.layer_offset
+        w.layer_blend = .None
+    }
+    if o.uv_offset is .Some(_) { w.uv_offset = o.uv_offset }
+    if o.uv_scale is .Some(_) { w.uv_scale = o.uv_scale }
+    if o.screen is .Some(_) { w.screen = o.screen }
+    if o.coat_weight is .Some(_) { w.coat_weight = o.coat_weight }
+    if o.coat_roughness is .Some(_) { w.coat_roughness = o.coat_roughness }
+    if o.sheen_weight is .Some(_) { w.sheen_weight = o.sheen_weight }
+    if o.sheen_roughness is .Some(_) { w.sheen_roughness = o.sheen_roughness }
+}
+
+/// All that a script lays over the slots of one actor. A slot is `*` for every piece, the number of a
+/// piece, or the name of a material in the model.
+pub struct WornSlots {
+    names: Vec<str> = Vec.new<str>()
+    rows: Vec<SlotWear> = Vec.new<SlotWear>()
+}
+
+pub fn WornSlots.put(mut s: WornSlots, slot: str, wear: SlotWear) {
+    for i in 0u64..s.names.len() {
+        if s.names[i] == slot { s.rows[i] = wear; return }
+    }
+    s.names.push(slot.clone())
+    s.rows.push(wear)
+}
+
+pub fn WornSlots.is_empty(s: WornSlots) -> bool { s.names.is_empty() }
+
+/// What a piece wears of it: what counts for all, then what its number has, then what its name has.
+pub fn WornSlots.at(s: WornSlots, piece: u64, name: Option<str>) -> Option<SlotWear> {
+    if s.names.is_empty() { return .None }
+    let number = "${piece}"
+    let out: Option<SlotWear> = .None
+    for turn in 0u64..3u64 {
+        for i in 0u64..s.names.len() {
+            let fits = match turn { 0u64 => s.names[i] == "*", 1u64 => s.names[i] == number, _ => (match name { .Some(n) => s.names[i] == n, .None => false }) }
+            if !fits { continue }
+            let all = out ?? SlotWear {}
+            all.merge(s.rows[i])
+            out = .Some(all)
+        }
+    }
+    out
+}
+
+/// The part of an actor as its paints see it.
+@derive(Copy)
+pub struct PartFinish {
+    /// Linear, with the opacity of the part and of those that it belongs to
+    pub color: [f32; 4] = [1.0f32; 4]
+    pub roughness: f32 = 0.55f32
+    pub metallic: f32 = 0.0f32
+    pub wetness: Option<f32> = .None
+    pub repeat: f32 = 1.0f32
+    pub emission: f32 = 0.0f32
+    pub shading: Option<world.Shading> = .None
+    /// Whether its model comes from a file and brings its own materials
+    pub imported: bool = false
+    /// The texture that it wears on all of its pieces
+    pub surface: Option<SurfaceLook> = .None
+    /// The number of a camera's picture that it shows
+    pub screen: Option<u32> = .None
+}
+
+/// `opacity` is that of the part and of all above it.
+pub fn PartFinish.of(v: world.VisualSpec, opacity: f32, surface: Option<SurfaceLook>, screen: Option<u32>) -> PartFinish {
+    let c = art.linear(art.to_rgb(v.color))
+    PartFinish {
+        color: [c.x, c.y, c.z, opacity], roughness: v.roughness, metallic: v.metallic, wetness: v.wetness, repeat: v.repeat
+        emission: v.emission, shading: v.shading, imported: v.kind == "model", surface, screen
+    }
+}
+
+/// What is known of each texture, by its slot.
+pub struct PaintTables {
+    coverage: Vec<f32>
+    leaves: Vec<bool>
+    lightmapped: Vec<bool>
+    relief: Vec<Option<u32>>
+    second: Vec<Option<u32>>
+}
+
+pub fn PaintTables.new() -> PaintTables {
+    let n = art.MAX_LAYERS
+    PaintTables {
+        coverage: Vec.filled<f32>(n, 1.0f32), leaves: Vec.filled<bool>(n, false), lightmapped: Vec.filled<bool>(n, false)
+        relief: Vec.filled<Option<u32>>(n, .None), second: Vec.filled<Option<u32>>(n, .None)
+    }
+}
+
+/// Enters a texture. Those that belong to it have to be there as well.
+pub fn PaintTables.take(mut t: PaintTables, layer: art.MaterialLayer) {
+    let i = layer.slot.to_u64()
+    if i >= t.coverage.len() { return }
+    t.coverage[i] = layer.coverage ?? 1.0f32
+    t.leaves[i] = layer.flags & art.MAT_FLAG_LEAVES != 0u32
+    t.lightmapped[i] = layer.flags & art.MAT_FLAG_LIGHTMAP != 0u32
+    t.relief[i] = layer.relief
+    t.second[i] = layer.layer
+}
+
+/// Enters what the finishes of a model say about its textures. `slots` tells where these are.
+pub fn PaintTables.take_finish(mut t: PaintTables, own: art.Finish, slots: [u32]) {
+    let at = |n: Option<u32>| -> Option<u32> { slot_of(slots, n) }
+    let .Some(texture) = at(own.texture) else { return }
+    if texture.to_u64() >= t.coverage.len() { return }
+    if at(own.relief_map) is .Some(r) { t.relief[texture.to_u64()] = .Some(r) }
+    if at(own.layer_map) is .Some(l) { t.second[texture.to_u64()] = .Some(l) }
+}
+
+/// Where the texture of a model lies.
+priv fn slot_of(slots: [u32], n: Option<u32>) -> Option<u32> {
+    match n { .Some(i) => if i.to_u64() < slots.len() && slots[i.to_u64()] != NO_TEXTURE { .Some(slots[i.to_u64()]) } else { .None }, .None => .None }
+}
+
+/// The rows of layered shading: coats of their own, fibres, masks and movement. They come first in the
+/// table that the rows of blend shapes follow in, so that they stay where they are. Equal ones share
+/// theirs. One that no paint wears any more is given to the next that needs one.
+pub struct SlabRows {
+    pub rows: Vec<[u32; 4]>
+    known: std.Map<(u64, u64), u32>
+    /// How many paints wear each pair of rows, and those that none does
+    worn: Vec<u32>
+    free: Vec<u32>
+}
+
+pub fn SlabRows.new() -> SlabRows { SlabRows { rows: [], known: std.Map.new<(u64, u64), u32>(), worn: [], free: [] } }
+
+priv fn slab_key(w: [u32; 4]) -> (u64, u64) {
+    (w[0u64].to_u64() | (w[1u64].to_u64() << 32u64), w[2u64].to_u64() | (w[3u64].to_u64() << 32u64))
+}
+
+/// The row for this shading as `refs[3]` holds it, or 0 if it has nothing of the kind. The paint that
+/// asks wears it until `leave`.
+pub fn SlabRows.row(mut r: SlabRows, shading: world.Shading) -> u32 {
+    if !shading.has_slab() { return 0u32 }
+    let words = shading.pack_slab()
+    let key = slab_key(words)
+    if r.known.lookup(key) is .Some(pair) {
+        r.worn[pair.to_u64()] += 1u32
+        return (pair * 2u32 + 1u32) << 8u32
+    }
+    let pair = r.worn.len().to_u32()
+    if r.free.is_empty() {
+        r.rows.push([0u32; 4])
+        r.rows.push([0u32; 4])
+        r.worn.push(0u32)
+    } else {
+        pair = r.free[r.free.len() - 1u64]
+        r.free.truncate(r.free.len() - 1u64)
+    }
+    // A row of no shapes that names the row with the slab, both counted from one.
+    r.rows[pair.to_u64() * 2u64] = [0u32, 0u32, 0x8000_0000u32 | (pair * 2u32 + 2u32), 0u32]
+    r.rows[pair.to_u64() * 2u64 + 1u64] = words
+    r.worn[pair.to_u64()] = 1u32
+    r.known.insert(key, pair)
+    (pair * 2u32 + 1u32) << 8u32
+}
+
+/// These paints are worn no longer.
+pub fn SlabRows.leave(mut r: SlabRows, paints: [PiecePaint]) {
+    for i in 0u64..paints.len() {
+        if paints[i].slab == 0u32 { continue }
+        let pair = (((paints[i].slab >> 8u32) - 1u32) / 2u32).to_u64()
+        r.worn[pair] -= 1u32
+        if r.worn[pair] != 0u32 { continue }
+        let _ = r.known.remove(slab_key(r.rows[pair * 2u64 + 1u64]))
+        r.free.push(pair.to_u32())
+    }
+}
+
+/// Whether a shading has something that the thin buffer has no room for: fibres or a coat with a
+/// colour, a coat that bends light in another way or lies smooth over relief, or a mask.
+@deterministic
+pub fn needs_solid_pass(s: world.Shading) -> bool {
+    let bends = |ior: f32| std.f32.abs(ior - 1.5f32) > 0.001f32
+    let colored = |c: [f32; 3]| c[0u64] < 0.999f32 || c[1u64] < 0.999f32 || c[2u64] < 0.999f32
+    if !(s.blend_mask is .None) { return true }
+    if s.family == .Clearcoat && s.weight > 0.0f32 && bends(s.ior) { return true }
+    if s.coat is .Some(c) && c.weight > 0.0f32 {
+        if bends(c.ior) || (c.normal_scale ?? 1.0f32) < 0.999f32 { return true }
+        if c.tint is .Some(t) { if colored(t) { return true } }
+    }
+    if s.sheen is .Some(x) && x.weight > 0.0f32 { return colored(x.color) }
+    false
+}
+
+priv fn a_share(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+priv fn maybe_share(x: Option<f32>) -> Option<f32> { match x { .Some(v) => .Some(a_share(v)), .None => .None } }
+
+priv fn lay_coat(mut s: world.Shading, over: SlotWear) {
+    let (weight, roughness) = (maybe_share(over.coat_weight), maybe_share(over.coat_roughness))
+    if s.coat is .Some(own) {
+        let coat = own
+        coat.weight = weight ?? coat.weight
+        coat.roughness = roughness ?? coat.roughness
+        s.coat = .Some(coat)
+    } else if s.family == .Clearcoat {
+        s.weight = weight ?? s.weight
+        s.roughness = roughness ?? s.roughness
+    } else if weight is .Some(w) && w > 0.0f32 {
+        s.coat = .Some(world.CoatSlab { weight: w, roughness: roughness ?? 0.12f32 })
+    }
+}
+
+priv fn lay_sheen(mut s: world.Shading, over: SlotWear) {
+    let (weight, roughness) = (maybe_share(over.sheen_weight), maybe_share(over.sheen_roughness))
+    if s.sheen is .Some(own) {
+        let sheen = own
+        sheen.weight = weight ?? sheen.weight
+        sheen.roughness = roughness ?? sheen.roughness
+        s.sheen = .Some(sheen)
+    } else if weight is .Some(w) && w > 0.0f32 {
+        s.sheen = .Some(world.SheenSlab { weight: w, roughness: roughness ?? 0.5f32 })
+    }
+}
+
+/// What bounced light and the traced scene take from a piece beyond its paint.
+@derive(Copy)
+pub struct PieceGives {
+    /// The mean of its glow map, linear
+    pub glow_mean: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    /// How much of it its texture leaves
+    pub covers: f32 = 1.0f32
+    /// How much of its colour the part gives off, whatever its material says
+    pub emission: f32 = 0.0f32
+    pub sheer: bool = false
+    /// Whether its thin leaves let light through
+    pub leafy: bool = false
+}
+
+/// How a piece counts in bounced light under what its actor says.
+@derive(Copy, Eq, Show)
+pub struct PieceBounce {
+    /// How much of it is there
+    pub coverage: f32
+    /// What it gives off, and the colour of that or of what it reflects
+    pub power: f32
+    pub albedo: [f32; 3]
+    pub sheer: bool
+    pub leafy: bool
+}
+
+pub fn PieceGives.under(g: PieceGives, paint: PiecePaint, state: ActorState) -> PieceBounce {
+    let color = paint.tinted(state.tint)
+    let seen = color.mul(paint.seen).mul(paint.mean)
+    let emitted = if paint.screen {
+        let own = color.scale(g.emission).scale(state.emission)
+        match paint.laid { .Some(laid) => own.scale(laid.strength), .None => own }
+    } else {
+        paint.shines(color, state).mul(g.glow_mean)
+    }
+    let power = emitted.max_element()
+    let metallic = match paint.worn(state.wear).metallic { .Some(m) => a_share(m), .None => paint.metallic }
+    let albedo = if power > 0.02f32 { emitted.div(pe_math.Vec3.splat(power)) } else { seen.scale(1.0f32 - metallic * 0.25f32) }
+    PieceBounce { coverage: g.covers * paint.blocked(color), power, albedo: albedo.to_array(), sheer: g.sheer && power <= 0.02f32, leafy: g.leafy }
+}
+
+/// All that a paint is made from.
+pub struct PaintAsk {
+    pub part: PartFinish
+    /// What the piece itself wears at its level, and where the textures of its model are. A shape has
+    /// none of this.
+    pub slots: Vec<u32> = Vec.new<u32>()
+    pub material: Option<PieceMaterial> = .None
+    /// The rows that the table of a game's materials has for it
+    pub program: Option<ProgramRow> = .None
+    pub over: Option<SlotWear> = .None
+    /// The mean colour of its vertices, linear
+    pub vertex_mean: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    /// Whether it is hair as strands
+    pub strands: bool = false
+}
+
+/// The paint of a piece. `own` is its finish at the level that it is for, and `rest` the one that it
+/// has close up, whose movement widens its box at every level.
+pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: PaintTables, mut slabs: SlabRows) -> (PiecePaint, PieceGives) {
+    let part = ask.part
+    let slots: [u32] = ask.slots
+    let imported = part.imported
+    let (texture, average) = (slot_of(slots, own.texture), own.average)
+    let (cutoff, blend, color) = (own.cutoff, own.blend, own.color)
+    let (roughness, metallic, wetness) = (own.roughness, own.metallic, own.wetness)
+    if !imported {
+        texture = .None
+        average = [1.0f32; 3]
+        cutoff = 0.0f32
+        blend = false
+        color = part.color
+        roughness = part.roughness
+        metallic = part.metallic
+        wetness = part.wetness ?? 1.0f32
+    }
+    if part.surface is .Some(s) {
+        texture = .Some(s.slot)
+        average = s.average
+        cutoff = s.cutoff
+        // The texture says how rough it is and what is metal.
+        roughness = 1.0f32
+        metallic = 1.0f32
+    }
+    let (mat_color, mat_opacity) = (pe_math.Vec3.one(), 1.0f32)
+    let (mat_emission, mat_repeat, mat_shading): (Option<f32>, Option<f32>, Option<world.Shading>) = (.None, .None, .None)
+    let masked = false
+    if ask.material is .Some(m) {
+        if m.surface is .Some(s) {
+            texture = .Some(s.slot)
+            average = s.average
+            roughness = 1.0f32
+            metallic = 1.0f32
+            if s.cutoff > 0.0f32 { cutoff = s.cutoff }
+        } else if m.for_slot && part.surface is .Some(_) {
+            texture = .None
+            cutoff = 0.0f32
+        }
+        if m.color is .Some(c) {
+            if imported { color = [c[0u64], c[1u64], c[2u64], color[3u64]] } else { mat_color = pe_math.Vec3.from_array(c) }
+        }
+        // What a part says itself counts, and its usual value says nothing.
+        if m.roughness is .Some(r) { if imported || std.f32.abs(part.roughness - 0.55f32) < 0.000001f32 { roughness = a_share(r) } }
+        if m.metallic is .Some(x) { if imported || part.metallic == 0.0f32 { metallic = a_share(x) } }
+        if m.wetness is .Some(w) { if part.wetness is .None { wetness = a_share(w) } }
+        if m.opacity is .Some(o) { mat_opacity = a_share(o) }
+        if part.emission == 0.0f32 { mat_emission = m.emission }
+        if std.f32.abs(part.repeat - 1.0f32) < 0.000001f32 { mat_repeat = m.repeat }
+        mat_shading = m.shading
+        if m.blend is .Some(kind) {
+            blend = kind == .Translucent
+            if kind == .Masked { cutoff = pe_math.f32_max(m.cutoff, 0.001f32) }
+            if kind == .Translucent { cutoff = 0.0f32 }
+            masked = kind == .Masked
+        }
+    }
+    if part.wetness is .Some(w) { wetness = w }
+    let over = ask.over ?? SlotWear {}
+    let program: Option<ProgramRow> = .None
+    if ask.material is .Some(m) {
+        if m.programmable { program = if ask.program is .None { m.bare_program() } else { ask.program } }
+    }
+    let row = program ?? ProgramRow { custom: [0u32; 4] }
+    let says = |bit: u32| row.custom[0u64] != 0u32 && row.custom[2u64] & bit != 0u32
+    let screen = if over.screen is .None || over.screen == .Some(UNKNOWN_SCREEN) { part.screen } else { over.screen }
+    let shading = part.shading ?? mat_shading ?? own.shading ?? world.Shading {}
+    if !imported { shading = part.shading ?? mat_shading ?? world.Shading {} }
+    lay_coat(mut shading, over)
+    lay_sheen(mut shading, over)
+    // The threshold counts for the alpha of material, vertex and texture together. The fading of an
+    // actor stays apart from it and even.
+    let mask = imported && cutoff > 0.0f32 && !blend
+    if mask && !masked { cutoff = cutoff / pe_math.f32_max(color[3u64], 0.00000001f32) }
+    let emission = mat_emission ?? part.emission
+    let glow = if imported { pe_math.Vec3.from_array(own.glow) } else { pe_math.Vec3.zero() }
+    let (own_light, power) = (false, emission)
+    if over.emission_color is .Some(c) {
+        glow = pe_math.Vec3.from_array(c).scale(over.emission ?? 1.0f32)
+        own_light = true
+    } else if screen is .Some(_) {
+        glow = pe_math.Vec3.splat(if emission > 0.0f32 { emission } else { 1.0f32 })
+        power = 0.0f32
+    }
+    let laid: Option<SlotLaid> = if ask.over is .None { .None } else {
+        .Some(SlotLaid {
+            tint: pe_math.Vec3.from_array(over.tint ?? [1.0f32; 3]), opacity: over.opacity ?? 1.0f32, strength: over.emission ?? 1.0f32, own_light
+            wear: ActorWear {
+                roughness: over.roughness, metallic: over.metallic, wetness: over.wetness, wetness_direct: over.wetness_direct
+                layer_blend: over.layer_blend, layer_offset: over.layer_offset
+            }
+        })
+    }
+    let look_up = |table: [Option<u32>]| -> Option<u32> { match texture { .Some(t) => if t.to_u64() < table.len() { table[t.to_u64()] } else { .None }, .None => .None } }
+    let (relief, second) = (look_up(tables.relief), look_up(tables.second))
+    // A strand has no holes: how far it has faded in stands where its threshold would be.
+    let holes = (!ask.strands && cutoff > 0.0f32) || blend
+    let known = match texture { .Some(t) => t.to_u64() < tables.coverage.len(), .None => false }
+    let at = (texture ?? 0u32).to_u64()
+    let covers = if holes && known { tables.coverage[at] } else { 1.0f32 }
+    let leafy = shading.family == .Foliage || (known && tables.leaves[at])
+    let bits = shading.packed() << 8u32
+    // Leaves have no use for the bits of roughness and depth, and wind takes their place.
+    if shading.family == .Foliage { bits = bits & 0x0003_ffffu32 }
+    let wind = false
+    if imported && (shading.family == .Standard || shading.family == .Foliage) {
+        if own.wind is .Some(w) {
+            wind = true
+            bits = bits | w.pack()
+        }
+    }
+    let emissive: Option<u32> = if imported { slot_of(slots, own.emissive_map) } else { .None }
+    let lightmapped = match emissive { .Some(m) => m.to_u64() < tables.lightmapped.len() && tables.lightmapped[m.to_u64()], .None => false }
+    // A material with a program has a shader of its own, which can hold a coat.
+    let shaded = SurfaceProgram.of_coated(shading.family.index().to_u32(), !(relief is .None), row.custom[0u64] == 0u32 && shading.coated())
+    let deferred = row.custom[0u64] != 0u32 && shaded == .Plain && !needs_solid_pass(shading) && !lightmapped && screen is .None && second is .None
+        && !(shading.family == .Glass && shading.weight > 0.0f32)
+    let moved = part.shading ?? (if imported { rest.shading ?? world.Shading {} } else { world.Shading {} })
+    let (scale, offset) = (over.uv_scale ?? [1.0f32; 2], over.uv_offset ?? [0.0f32; 2])
+    let paint = PiecePaint {
+        tint: pe_math.vec3(part.color[0u64], part.color[1u64], part.color[2u64])
+        color: if imported { pe_math.vec3(color[0u64], color[1u64], color[2u64]) } else { mat_color }
+        opacity: part.color[3u64]
+        thins: [mat_opacity, if imported && !mask { color[3u64] } else { 1.0f32 }]
+        laid, glow, power, cutoff, roughness, metallic, wetness
+        repeat: mat_repeat ?? (part.repeat * (if imported { own.repeat } else { 1.0f32 }))
+        uv: [scale[0u64], scale[1u64], offset[0u64], offset[1u64]]
+        blend, texture, screen: !(screen is .None), emissive
+        glow_map: match screen { .Some(s) => NO_TEXTURE + 1u32 + s, .None => emissive ?? NO_TEXTURE }
+        relief, second, custom: row.custom, params: row.params
+        bulges: says(PROGRAM_MOVES), custom_masked: says(PROGRAM_CUTS), masked_blend: masked
+        displaces: pe_math.f32_max(moved.displacement_scale ?? 0.0f32, 0.0f32)
+        swells: match ask.material { .Some(m) => if m.has_vertex { pe_math.f32_max(m.max_displacement, 0.0f32) } else { 0.0f32 }, .None => 0.0f32 }
+        family: shading.family.index().to_u32(), weight: shading.weight, lobe: shading.roughness, bits, wind, program: shaded.index().to_u32(), deferred
+        slab: slabs.row(shading), transmission: shading.transmission(), seen: ask.vertex_mean, mean: pe_math.Vec3.from_array(average)
+        shadowless: shading.casts_shadow == .Some(false)
+    }
+    let gives = PieceGives {
+        glow_mean: pe_math.Vec3.from_array(if imported { own.emissive_average ?? [1.0f32; 3] } else { [1.0f32; 3] })
+        covers, emission: part.emission, sheer: match ask.material { .Some(m) => m.sheer(), .None => false }, leafy
+    }
+    (paint, gives)
+}
