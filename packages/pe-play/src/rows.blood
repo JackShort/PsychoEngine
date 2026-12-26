@@ -419,13 +419,25 @@ pub const ASK_ROWS: u32 = 5u32
 /// The rest of an answer that did not fit, or the text of an error.
 pub const ASK_REST: u32 = 6u32
 
+/// A byte of a text. A frame lends its texts as rows of these. With plain bytes the compiler would have to
+/// assume that a call which may write to the frame keeps the text of its argument in there, and would refuse
+/// a text that is put together right in the call.
+@derive(Copy, Eq, Show, std.Pod)
+@repr(C)
+pub struct Letter { pub byte: u8 }
+
+pub fn put_letters(mut out: Vec<Letter>, text: [u8]) { for b in text { out.push(Letter { byte: b }) } }
+pub fn spell(letters: [Letter]) -> str { std.pod.with_slice_bytes<Letter, str>(letters, { b => std.text.from_utf8_lossy(b) }) }
+@inline
+pub fn reads(letters: [Letter], text: [u8]) -> bool { letters.len() == text.len() && std.pod.with_slice_bytes<Letter, bool>(letters, { b => b == text }) }
+
 /// Everything that the engine lends for one call. It must not outlive the call.
 @derive(Copy)
 pub struct Lent {
     pub call: CallRow
     /// The size of this struct and of the rows, so two builds that disagree find out.
     pub shape: u64
-    pub texts: [u8]
+    pub texts: [Letter]
     pub words: [Span]
     /// A hash table of the words: the number of a word and 1, or 0.
     pub index: [u32]
@@ -451,7 +463,7 @@ pub struct Lent {
     /// Where the scripts are: the place of the owner in `owners` and the hook, or 0 for a step. A script that
     /// stops halfway cannot say it any more.
     pub now: [u32]
-    pub data: [u8]
+    pub data: [Letter]
     /// Where the engine's side of the call is, for the two functions below.
     pub desk: u64
     pub ask: fn(u64, u32, [u8], mut [u8]) -> i64
@@ -462,9 +474,9 @@ pub struct Lent {
 /// puts those in its place. Hooks take a frame that they may write to, and the compiler asks that whatever such
 /// a frame holds comes from a list that may be written.
 pub struct Blank {
-    texts: Vec<u8>, words: Vec<Span>, index: Vec<u32>, holders: Vec<u32>, actors: Vec<ActorRow>, poses: Vec<Pose>, bodies: Vec<Body>
+    texts: Vec<Letter>, words: Vec<Span>, index: Vec<u32>, holders: Vec<u32>, actors: Vec<ActorRow>, poses: Vec<Pose>, bodies: Vec<Body>
     looks: Vec<Look>, links: Vec<u32>, order: Vec<u32>, owners: Vec<OwnerRow>, due: Vec<Timer>, messages: Vec<Message>, contacts: Vec<Contact>
-    values: Vec<ValueRow>, notes: Vec<ValueRow>, controls: Vec<ControlRow>, pools: Vec<PoolRow>, methods: Vec<MethodRow>, now: Vec<u32>, data: Vec<u8>
+    values: Vec<ValueRow>, notes: Vec<ValueRow>, controls: Vec<ControlRow>, pools: Vec<PoolRow>, methods: Vec<MethodRow>, now: Vec<u32>, data: Vec<Letter>
 }
 pub fn Blank.new() -> Blank {
     Blank {

@@ -1,0 +1,154 @@
+/// Two small games from `tests/fixtures/games`, played on the stage of `world`. `outpost` has one world script
+/// in several files and works with a plugin. `relay` has behaviors that talk to each other.
+namespace pe_script
+
+struct Fixture { settings: str, files: Vec<GameFile> }
+
+fn fixture(name: str) -> Result<Fixture, str> needs { std.sys.Fs } {
+    let folder = "tests/fixtures/games/${name}"
+    let read = Fixture { settings: "", files: [] }
+    let list = match try std.sys.Fs.list(folder) {
+        .Ok(l) => [e.name.clone() for e in l]
+        .Err(_) => { return .Err("${folder}: no such folder") }
+    }
+    list.sort()
+    for file in list {
+        let .Some(bytes) = (try std.sys.Fs.read("${folder}/${file}")).ok() else { return .Err("${file}: cannot be read") }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if file == "sdk.json" { read.settings = move text } else if file.ends_with(".venom") {
+            read.files.push(GameFile { name: file.replace(".venom", ""), text: move text })
+        }
+    }
+    .Ok(move read)
+}
+
+fn play(game: str, actors: Vec<world.ScriptActor>) -> Result<world.ScriptStage<GameLibrary>, str> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let read = fixture(game)?
+    stage(game, read.settings, read.files, actors)
+}
+
+fn control(name: str, value: f32, pressed: bool) -> world.SeenControl {
+    world.SeenControl { name: name.clone(), seat: 0u32, value, subtick: 0.0f32, flags: if pressed { pe.CONTROL_HELD | pe.CONTROL_PRESSED } else { pe.CONTROL_HELD } }
+}
+/// What the last tick wanted, one line for each command, without where actors go.
+fn wishes(s: world.ScriptStage<GameLibrary>) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in s.last.rows {
+        let who = if r.target.index == pe.NONE { "" } else { s.run.plan.actors[r.target.index.to_u64()].id }
+        if r.op == pe.OP_PUT { out.push_str("${s.seen.tick} ${pe.put_name(r.field)} ${s.last.text(r.data)}\n") } else if r.op == pe.OP_SET {
+            if r.field == pe.FIELD_TRANSLATION || r.field == pe.FIELD_ROTATION { continue }
+            out.push_str("${s.seen.tick} ${who}.${pe.field_name(r.field)} ${r.at[0]} ${r.at[1]} ${r.at[2]}\n")
+        } else { out.push_str("${s.seen.tick} ${pe.op_name(r.op)} ${who} ${s.last.text(r.key)} ${s.last.text(r.data)}\n") }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// The whole world in a few lines.
+fn picture(mut s: world.ScriptStage<GameLibrary>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.run.plan.actors.len() {
+        let t = s.seen.poses[i].translation
+        out.push_str("${s.run.plan.actors[i].id} at ${t[0]} ${t[1]} ${t[2]}${if s.seen.looks[i].visible { "" } else { ", unseen" }}\n")
+    }
+    for e in s.log { out.push_str("${e.tick} ${e.kind} ${e.detail}\n") }
+    match s.run.save() {
+        .Ok(t) => out.push_str("${t}\n")
+        .Err(e) => out.push_str("${e}\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Compare with what the folder of the game expects. If it differs, the text is left in the cache.
+fn expect(game: str, text: str) needs { std.r#test.Asserts, std.sys.Env, std.sys.Fs } {
+    let want = (try std.sys.Fs.read_text("tests/fixtures/games/${game}/expected.txt")).ok() ?? ""
+    if want == text { return }
+    let place = "${std.sys.Env.var("PE_SCRIPT_TEST_CACHE") ?? "/tmp/pe-script-test-games"}/${game}.txt"
+    let _ = try std.sys.Fs.write(place, std.bytes.of_str(text))
+    assert "tests/fixtures/games/${game}/expected.txt" == place
+}
+
+fn outpost() -> Vec<world.ScriptActor> {
+    let out: Vec<world.ScriptActor> = []
+    for i in 0u32..6u32 {
+        let a = world.ScriptActor.of("crew-${i}")
+        a.body = true
+        a.visible = false
+        out.push(move a)
+    }
+    out
+}
+
+/// What the player does in a tick of the outpost: hire three, point at a place, then watch.
+fn play_outpost(tick: u32) -> world.StageInput {
+    let input = world.StageInput.none()
+    if tick == 1u32 { input.values = [world.SeenValue { area: pe.VALUE_PROGRESS, key: "", data: "{\"sections\":{\"outpost\":{\"best\":15}}}" }] }
+    if tick >= 2u32 && tick <= 4u32 { input.values = [world.SeenValue { area: pe.VALUE_UI_EVENTS, key: "", data: "[{\"id\":\"hire\"}]" }] }
+    if tick == 5u32 { input.controls = [control("pointer_x", 0.1f32, false), control("pointer_y", 0.2f32, false), control("select", 1.0f32, true)] }
+    if tick > 60u32 { input.controls = [control("east", 1.0f32, false)] }
+    input
+}
+
+test "a game with one script in several files works with a plugin, a ray and the interface" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match play("outpost", outpost()) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                let told = std.bytes.Bytes.new()
+                for tick in 1u32..131u32 {
+                    fine(s.step_with(play_outpost(tick)))
+                    if tick <= 6u32 || tick == 120u32 || tick == 130u32 { told.push_str(wishes(s)) }
+                }
+                told.push_str(picture(mut s))
+                expect("outpost", std.text.from_utf8_lossy(told.view_of()))
+                assert s.world.count == 15i64
+                s.run.close()
+            }
+        }
+    }
+}
+
+fn relay() -> Vec<world.ScriptActor> {
+    let out: Vec<world.ScriptActor> = []
+    for id in ["starter", "gate", "runner-1", "runner-2", "runner-3", "flag-a", "flag-b"] {
+        let a = world.ScriptActor.of(id)
+        if id.starts_with("runner") {
+            a.pool = "runner"
+            a.tags = ["runner"]
+            a.body = true
+            let _ = a.components.insert("health", std.json.Value.Null)
+            let _ = a.bindings.insert("run", world.ScriptBinding.of("runner"))
+        } else if id.starts_with("flag") { let _ = a.bindings.insert("wave", world.ScriptBinding.of("flags")) } else {
+            let _ = a.bindings.insert("work", world.ScriptBinding.of(id))
+        }
+        out.push(move a)
+    }
+    out
+}
+/// The actors stand in the order of their names: two flags, the gate, three runners.
+fn through_the_gate(runner: u32) -> world.SeenContact {
+    world.SeenContact {
+        a: 2u32, b: runner, other_a: pe.NONE, other_b: pe.NONE, phase: pe.PHASE_BEGIN, sensor: true, point: [0.0f32, 0.0f32, 0.0f32], normal: [1.0f32, 0.0f32, 0.0f32]
+        penetration: 0.0f32, impulse: 0.0f32, tangent_impulse: 0.0f32, closing_speed: 6.0f32, tangent_speed: 0.0f32, layer_a: 1u32, layer_b: 1u32
+        part_a: pe.NONE, part_b: pe.NONE, surface_a: 0u32, surface_b: 0u32
+    }
+}
+
+test "a game of behaviors that spawn, touch, talk, wait and go home" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match play("relay", relay()) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                let told = std.bytes.Bytes.new()
+                for tick in 1u32..61u32 {
+                    let input = world.StageInput.none()
+                    if tick == 20u32 || tick == 30u32 || tick == 40u32 { input.contacts = [through_the_gate(tick / 10u32 + 1u32)] }
+                    fine(s.step_with(move input))
+                    told.push_str(wishes(s))
+                }
+                told.push_str(picture(mut s))
+                expect("relay", std.text.from_utf8_lossy(told.view_of()))
+                s.run.close()
+            }
+        }
+    }
+}

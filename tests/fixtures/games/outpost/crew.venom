@@ -1,0 +1,64 @@
+/// The people of the outpost. Their actors are there from the start and wait unseen until they are hired.
+
+pub const SIZE: u32 = 6u32
+const SPEED: f32 = 6.0f32
+
+@derive(std.Json)
+pub struct Member {
+    pub who: pe.Id
+    /// Its place in the group around the goal.
+    pub place: [f32; 2]
+    pub hired: bool = false
+    pub resting: bool = true
+}
+
+@derive(std.Json)
+pub struct Arrived {
+    pub count: u32 = 0u32
+    /// How far all of them walked in this tick.
+    pub way: f64 = 0.0
+}
+
+pub fn Member.new(who: pe.Id, i: u32) -> Member {
+    Member { who, place: [(i % 3u32).to_f32() * 2.0f32 - 2.0f32, (i / 3u32).to_f32() * 2.0f32] }
+}
+
+/// The next one that is free comes out of the hut, at a door that chance picks.
+pub fn hire(mut crew: Vec<Member>, mut f: pe.Frame) {
+    let at = crew.find_index { m => !m.hired } ?? crew.len()
+    if at == crew.len() { return }
+    let door = if f.draw_from("door") < 0.5 { -3.0f32 } else { 3.0f32 }
+    crew[at].hired = true
+    crew[at].resting = false
+    let who = crew[at].who
+    f.set_translation(who, [door, 0.0f32, -4.0f32])
+    f.set_snap(who, true)
+    f.set_visible(who, true)
+    f.set_enabled(who, true)
+}
+
+/// Everybody goes on toward the goal.
+pub fn walk(mut crew: Vec<Member>, goal: [f32; 3], mut f: pe.Frame) -> Arrived {
+    let out = Arrived {}
+    for i in 0u64..crew.len() {
+        if !crew[i].hired { continue }
+        let who = crew[i].who
+        // One who was hired in this tick stands at the door only in the next one.
+        if !f.look(who).visible { continue }
+        let at = f.pose(who).translation
+        let to = [goal[0] + crew[i].place[0], 0.0f32, goal[2] + crew[i].place[1]]
+        let way = [to[0] - at[0], 0.0f32, to[2] - at[2]]
+        let far = math.length(way)
+        if far < 0.05f32 {
+            if !crew[i].resting { out.count += 1u32 }
+            crew[i].resting = true
+            continue
+        }
+        crew[i].resting = false
+        let go = std.num.min(far, SPEED * f.dt)
+        out.way += go.to_f64()
+        f.set_translation(who, [at[0] + way[0] / far * go, 0.0f32, at[2] + way[2] / far * go])
+        f.set_rotation(who, math.facing(way))
+    }
+    out
+}

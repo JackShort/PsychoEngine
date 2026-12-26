@@ -1,0 +1,52 @@
+/// An outpost on a flat moon. The player hires a crew, points at a place on the ground, and the crew walks
+/// there. Everything happens in the step of the world script. The other files are its parts.
+/// The plugin `counter` keeps the ore, so the game asks it, and hears its answer one tick later.
+
+@derive(std.Json)
+pub struct State {
+    pub eye: camera.Eye = camera.Eye {}
+    pub crew: Vec<crew.Member> = []
+    pub goal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// How many orders went to the plugin. Each one needs a key of its own.
+    pub orders: u32 = 0u32
+    pub ore: i64 = 0i64
+    /// The ore of the best game so far. It comes from the progress of the player.
+    pub best: i64 = 0i64
+    pub walked: f64 = 0.0
+}
+
+@derive(std.Json)
+struct Click { id: str }
+@derive(std.Json)
+struct Amount { by: u32 }
+@derive(std.Json)
+struct Total { value: i64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if s.crew.len() == 0u64 { for i in 0u32..crew.SIZE { s.crew.push(crew.Member.new(f.ref("crew-${i}"), i)) } }
+    if f.progress<hud.Saved>() is .Some(p) { s.best = std.num.max(s.best, p.sections.outpost.best) }
+    s.eye.steer(f)
+    if f.pressed("select") {
+        if s.eye.point_at(mut f) is .Some(spot) {
+            s.goal = spot
+            f.sound("order", hud.Loud { gain: 0.5f32, at: spot })
+        }
+    }
+    for c in f.ui_events<Click>() { if c.id == "hire" { crew.hire(mut s.crew, mut f) } }
+
+    // The answer to the order of the tick before.
+    if f.result<Total>("ore-${s.orders}") is .Some(t) { s.ore = t.value }
+    let arrived = crew.walk(mut s.crew, s.goal, mut f)
+    if arrived.count > 0u32 {
+        s.orders += 1u32
+        let counter = f.plugin("counter")
+        counter.call(mut f, "ore-${s.orders}", "add", Amount { by: arrived.count * 5u32 })
+        f.event("arrived", arrived)
+    }
+    s.walked += arrived.way
+    s.best = std.num.max(s.best, s.ore)
+
+    s.eye.show(mut f)
+    hud.show(s, mut f)
+    if s.ore >= 40i64 { f.finish(true, "the store is full") }
+}
