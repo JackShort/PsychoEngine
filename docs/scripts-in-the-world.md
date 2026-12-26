@@ -40,7 +40,7 @@ The scripts see the world from before the tick, with the input of the tick.
 | `parts[i]` | `pe.ACTOR_BODY`, `ACTOR_LIGHT`, `ACTOR_EMITTER` | what the actor has now |
 | `stirs[i]` | `dispatch.rs::stirs` | body enabled, awake and with a speed, or pose other than one tick before. Only read for bindings with `watch` |
 | `contacts: Vec<SeenContact>` | `physics.pending_contacts()` | in the order of the physics. `normal` from `b` toward `a`. `a`/`b` are `pe.NONE` for a body that is no actor, and `other_a`/`other_b` the `run.term` of its name. So are `part_a` … `surface_b` |
-| `controls: Vec<SeenControl>` | `controls.blood` | one row for a name (and seat). `flags`: `CONTROL_HELD`, `_PRESSED`, `_RELEASED`, `_TIMED` (then `subtick` counts) |
+| `controls: Vec<SeenControl>` | `controls.blood` | `controls.rows(seat)`: one row for a name (and seat). `flags`: `CONTROL_HELD`, `_PRESSED`, `_RELEASED`, `_TIMED` (then `subtick` counts) |
 | `values: Vec<SeenValue>` | see below | JSON, only for what is there in this tick |
 | `markers: Vec<SeenRow>` | clips | those of an actor stand together |
 | `people: Vec<SeenRow>`, `deciding: Vec<u32>` | `frame.npc.agents[id]` | one row for a person |
@@ -122,7 +122,7 @@ The place of a part of another actor is seen from that one, as in `main`. `fligh
 
 | Area | To |
 | --- | --- |
-| `PUT_CAMERA` | read as a `Lens` (`eye`, `target`, `fov`, optional `roll`, `cut`, `focus` and what else `main` has: `up`, `nearMeters`, `farMeters`, `viewmodelFov` …; unknown names are an error), then `wish_camera`. **Needed: a reader of `Lens` from JSON**, `lens.blood` only writes it |
+| `PUT_CAMERA` | `Lens.from_json(text)`, then `wish_camera`. It takes `eye`, `target`, `fov`, `roll`, `cut` and `focus`. What else `main` has (`up`, `nearMeters`, `viewmodelFov` …) is an error, since nothing draws it yet |
 | `PUT_UI` | `ui_json`. `main` refuses the tick here with `ui must be an object` and, with limits, `ui must be an object up to 32 KiB` (times `vm_scale()`) |
 | `PUT_PROGRESS` | `wish_progress(text)` |
 | the others | not there yet, see 5 |
@@ -171,7 +171,3 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 - Contacts reach the scripts in the tick after they happened, as in `main`.
 - Changes of a part of another actor arrive as rows. The branch does not carry them out (`Arcade.change_actor` writes the world pose). It should refuse them or write `locals`.
 - `play.sdk.actorView`, `preserveF32` and `stateSchema` are accepted and change nothing: rows are read in place, numbers have types, and the state is a type of the script.
-
-## 8. Still missing beside it
-
-- `Lens.from_json(text) -> Result<Lens, str>` in `lens.blood`, see 4.

@@ -4,6 +4,10 @@ namespace world
 
 /// More axes than this in one input are a mistake.
 priv const MAX_AXES: u64 = 48u64
+/// More controls than this whose place in the tick is told in one input are a mistake.
+priv const MAX_TIMED: u64 = 32u64
+/// The seats of a game are 0 to 253.
+priv const VOTING_SEATS: u64 = 254u64
 
 /// The controls of a tick. The world knows them in thousandths, so nothing about them is missing in
 /// the text of the state, and a replay gives the scripts the same numbers.
@@ -18,6 +22,11 @@ pub struct ControlsState {
     priv held: pe_codec.SortedMap<i64>
     /// The same in the tick before.
     priv before: pe_codec.SortedMap<i64>
+    /// Where in this tick a control went down, in thousandths of the tick. Most are not told.
+    priv timed: pe_codec.SortedMap<i64> = pe_codec.SortedMap.new<i64>()
+    /// The seats that may vote from this tick on, if the host of a room said so in it. Only a sequence
+    /// that players can skip asks for them.
+    pub voters: Option<Vec<u32>> = .None
 }
 
 pub fn ControlsState.default() -> ControlsState {
@@ -41,6 +50,8 @@ pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
         released_record: c.released_record
         held: c.held.clone_map()
         before: c.before.clone_map()
+        timed: c.timed.clone_map()
+        voters: match c.voters { .Some(seats) => .Some(seats.clone()), .None => .None }
     }
 }
 
@@ -61,9 +72,41 @@ pub fn ControlsState.released(c: ControlsState, name: str) -> bool {
     !c.held.contains(name) && c.before.contains(name)
 }
 
+/// When in this tick it went down, from 0 to 1, if the input tells it.
+pub fn ControlsState.moment(c: ControlsState, name: str) -> Option<f32> {
+    match c.timed.get_cloned(name) { .Some(x) => .Some((x.to_f64() / 1000.0).to_f32()), .None => .None }
+}
+
+/// All that scripts see of the controls: a row for each that is held, was held or has a moment, in the
+/// order of their names.
+pub fn ControlsState.rows(c: ControlsState, seat: u32) -> Vec<SeenControl> {
+    let out = Vec.with_capacity<SeenControl>(c.held.len())
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.held.len() { if c.held.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    for i in 0u64..c.before.len() { if c.before.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    for i in 0u64..c.timed.len() { if c.timed.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    for i in 0u64..names.len() {
+        let .Some(key) = names.key_at(i) else { continue }
+        let name = key.to_owned()
+        let row = SeenControl { name: "", seat, value: c.axis(name), subtick: 0.0f32, flags: 0u32 }
+        if c.is_held(name) { row.flags |= pe.CONTROL_HELD }
+        if c.pressed(name) { row.flags |= pe.CONTROL_PRESSED }
+        if c.released(name) { row.flags |= pe.CONTROL_RELEASED }
+        if c.moment(name) is .Some(at) {
+            row.subtick = at
+            row.flags |= pe.CONTROL_TIMED
+        }
+        row.name = move name
+        out.push(move row)
+    }
+    out
+}
+
 /// A new tick. Until an input says otherwise, what was held stays so.
 fn ControlsState.begin_tick(mut c: ControlsState) {
     c.before = c.held.clone_map()
+    c.timed = pe_codec.SortedMap.new<i64>()
+    c.voters = .None
     c.sync()
 }
 
@@ -75,6 +118,12 @@ fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<Option<s
         c.held = input.held.clone_map()
         c.sync()
     }
+    for i in 0u64..input.timed.len() {
+        let .Some(name) = input.timed.key_at(i) else { continue }
+        let _ = c.timed.remove(name)
+        let _ = c.timed.insert(name.to_owned(), input.timed.get_cloned(name) ?? 0i64)
+    }
+    if input.voters is .Some(seats) { c.voters = .Some(seats.clone()) }
     .Ok(match input.progress { .Some(text) => .Some(text.clone()), .None => .None })
 }
 
@@ -86,14 +135,23 @@ priv fn ControlsState.sync(mut c: ControlsState) {
     c.released_record = c.released("record")
 }
 
-/// The part of the state's text.
+/// The part of the state's text: `"controls"` and, if a moment is told in this tick, `"subtick"`.
 fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
+    jb.push_raw("\"controls\":")
+    push_thousandths(mut jb, c.held)
+    if c.timed.len() > 0u64 {
+        jb.push_raw(",\"subtick\":")
+        push_thousandths(mut jb, c.timed)
+    }
+}
+
+priv fn push_thousandths(mut jb: JsonBuf, m: pe_codec.SortedMap<i64>) {
     jb.push_byte(123u8)
-    for i in 0u64..c.held.len() {
-        let .Some(name) = c.held.key_at(i) else { continue }
+    for i in 0u64..m.len() {
+        let .Some(name) = m.key_at(i) else { continue }
         if i > 0u64 { jb.push_byte(44u8) }
         jb.push_key(name)
-        jb.push_i64(c.held.get_cloned(name) ?? 0i64)
+        jb.push_i64(m.get_cloned(name) ?? 0i64)
     }
     jb.push_byte(125u8)
 }
@@ -106,12 +164,18 @@ struct InputRecord {
     says_controls: bool
     /// A checked document, as JSON
     progress: Option<str>
+    /// Where in the tick controls went down, in thousandths
+    timed: pe_codec.SortedMap<i64>
+    /// Sorted, each seat once
+    voters: Option<Vec<u32>>
 }
 
 fn read_input(input_json: str) -> Result<InputRecord, str> {
     let v = std.json.Value.parse(input_json) catch { std.json.Bad { .. } => return .Err("invalid input JSON") }
     let held = pe_codec.SortedMap.new<i64>()
     let progress: Option<str> = .None
+    let timed = pe_codec.SortedMap.new<i64>()
+    let voters: Option<Vec<u32>> = .None
     let axes = 0u64
     let says_controls = true
     match v {
@@ -132,7 +196,16 @@ fn read_input(input_json: str) -> Result<InputRecord, str> {
                     progress = .Some(move text)
                     continue
                 }
+                // As with progress: who votes says nothing about the controls
+                if keys[i] == "voters" && values[i] is .List { .. } {
+                    voters = .Some(read_voters(values[i])?)
+                    continue
+                }
                 axes += 1u64
+                if keys[i] == "subtick" {
+                    timed = read_timed(values[i])?
+                    continue
+                }
                 let x = match values[i] {
                     .Number { value } => std.num.parse_f64(value.text) catch {
                         std.Malformed => return .Err("input action must be a number")
@@ -151,13 +224,48 @@ fn read_input(input_json: str) -> Result<InputRecord, str> {
         }
         _ => return .Err("input needs a record of normalized axes")
     }
-    .Ok(InputRecord { held: move held, says_controls, progress: move progress })
+    .Ok(InputRecord { held: move held, says_controls, progress: move progress, timed: move timed, voters: move voters })
+}
+
+/// `{"throw":0.25}`: the part of the tick after which a control went down.
+priv fn read_timed(v: std.json.Value) -> Result<pe_codec.SortedMap<i64>, str> {
+    let out = pe_codec.SortedMap.new<i64>()
+    match v {
+        .Object { keys, values } => {
+            if keys.len() > MAX_TIMED { return .Err("at most 32 subtick action timestamps per tick") }
+            for i in 0u64..keys.len() {
+                let x = match values[i] {
+                    .Number { value } => std.num.parse_f64(value.text) catch { _ => -1.0 }
+                    _ => -1.0
+                }
+                if !(x >= 0.0 && x <= 1.0) { return .Err("subtick action fraction must be a finite number in 0..1") }
+                if !valid_id(keys[i]) { return .Err("invalid subtick action ID ${std.json.encode(keys[i])}") }
+                let _ = out.remove(keys[i])
+                let _ = out.insert(keys[i].clone(), std.f64.round(x * 1000.0).to_i64())
+            }
+        }
+        _ => return .Err("subtick must be an object mapping action IDs to 0..1")
+    }
+    .Ok(move out)
+}
+
+priv fn read_voters(v: std.json.Value) -> Result<Vec<u32>, str> {
+    let there = Vec.filled<bool>(VOTING_SEATS, false)
+    if v is .List { items } {
+        if items.len() > VOTING_SEATS { return .Err("voters must be a list of seats") }
+        for i in 0u64..items.len() {
+            let seat = i64_of(items[i]) ?? -1i64
+            if seat < 0i64 || seat >= VOTING_SEATS.to_i64() { return .Err("voters must be a list of seats") }
+            there[seat.to_u64()] = true
+        }
+    }
+    .Ok([i.to_u32() for i in 0u64..VOTING_SEATS if there[i]])
 }
 
 /// What else `main` takes in an input: events of the interface, parameters, a headset, the seats of
 /// a network game. As an axis such a name would only be wrong.
 priv fn not_an_axis(name: str) -> bool {
-    let names: [str; 7] = ["uiEvents", "params", "triggers", "xr", "subtick", "v", "seats"]
-    for i in 0u64..7u64 { if names[i] == name { return true } }
+    let names: [str; 6] = ["uiEvents", "params", "triggers", "xr", "v", "seats"]
+    for i in 0u64..6u64 { if names[i] == name { return true } }
     false
 }

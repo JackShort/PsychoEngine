@@ -117,3 +117,83 @@ test "the names of the first game follow the others" {
     // The copy keeps its own
     assert copy.axis("moveX") == 1.0f32 && copy.record
 }
+
+test "an input tells when in the tick a key went down" {
+    let .Ok(run) = keys_run() else { assert false; return }
+    let inputs: [(str, u32, str); 4] = [
+        ("a", 1u32, "{\"throw\":1,\"subtick\":{\"throw\":0.25}}")
+        ("b", 2u32, "{\"throw\":1,\"use\":1,\"subtick\":{\"use\":0.6667,\"aim\":0}}")
+        // Two in one tick: the moments of both count
+        ("c", 2u32, "{\"throw\":1,\"use\":1,\"subtick\":{\"aim\":1}}")
+        // It is about controls, so what it does not name rests
+        ("d", 4u32, "{\"subtick\":{}}")
+    ]
+    for (id, tick, input) in inputs {
+        let .Ok(_) = run.input(Command.input(id, tick, 0u8, input)) else { assert false; return }
+    }
+    let wanted: [str; 4] = [
+        "\"controls\":{\"throw\":1000},\"subtick\":{\"throw\":250},\"physics\":"
+        "\"controls\":{\"throw\":1000,\"use\":1000},\"subtick\":{\"aim\":1000,\"use\":667},\"physics\":"
+        "\"controls\":{\"throw\":1000,\"use\":1000},\"physics\":"
+        "\"controls\":{},\"physics\":"
+    ]
+    for text in wanted {
+        let .Ok(_) = run.step() else { assert false; return }
+        assert run.snapshot_json().contains(text)
+    }
+}
+
+test "scripts get a row for each control that is held, was held or has a moment" {
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply("{\"use\":1,\"aim\":0.5}") is .Ok(_)
+    c.begin_tick()
+    assert c.apply("{\"throw\":-0.25,\"aim\":0.5,\"subtick\":{\"throw\":0.75,\"look\":0.5}}") is .Ok(_)
+    let rows = c.rows(3u32)
+    assert rows.len() == 4u64
+    let names: [str; 4] = ["aim", "look", "throw", "use"]
+    let values: [f32; 4] = [0.5f32, 0.0f32, -0.25f32, 0.0f32]
+    let moments: [f32; 4] = [0.0f32, 0.5f32, 0.75f32, 0.0f32]
+    let flags: [u32; 4] = [pe.CONTROL_HELD, pe.CONTROL_TIMED, pe.CONTROL_HELD | pe.CONTROL_PRESSED | pe.CONTROL_TIMED, pe.CONTROL_RELEASED]
+    for i in 0u64..4u64 {
+        assert rows[i].name == names[i] && rows[i].seat == 3u32
+        assert rows[i].value == values[i] && rows[i].subtick == moments[i] && rows[i].flags == flags[i]
+    }
+    c.begin_tick()
+    assert c.moment("throw") is .None
+}
+
+test "the seats that may vote leave the controls as they are" {
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply("{\"use\":1}") is .Ok(_)
+    assert c.voters is .None
+    assert c.apply("{\"voters\":[2,0,2]}") is .Ok(_)
+    assert c.is_held("use")
+    let .Some(seats) = c.voters else { assert false; return }
+    assert seats == [0u32, 2u32]
+    // A number is an axis like any other
+    assert c.apply("{\"voters\":1}") is .Ok(_)
+    assert c.axis("voters") == 1.0f32 && !c.is_held("use")
+    c.begin_tick()
+    assert c.voters is .None
+}
+
+test "wrong moments and wrong seats are refused" {
+    let many = "\"k0\":0"
+    for i in 1u32..33u32 { many = "${many},\"k${i}\":0" }
+    let wrong: [(str, str); 7] = [
+        ("{\"subtick\":0.5}", "subtick must be an object mapping action IDs to 0..1")
+        ("{\"subtick\":{\"use\":1.5}}", "subtick action fraction must be a finite number in 0..1")
+        ("{\"subtick\":{\"use\":true}}", "subtick action fraction must be a finite number in 0..1")
+        ("{\"subtick\":{\"no key\":0}}", "invalid subtick action ID \"no key\"")
+        ("{\"subtick\":{${many}}}", "at most 32 subtick action timestamps per tick")
+        ("{\"voters\":[254]}", "voters must be a list of seats")
+        ("{\"voters\":[0.5]}", "voters must be a list of seats")
+    ]
+    for (input, message) in wrong {
+        let c = ControlsState.default()
+        let .Err(e) = c.apply(input) else { assert false; return }
+        assert e == message
+    }
+}
