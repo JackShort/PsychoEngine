@@ -1,0 +1,327 @@
+/// Of a level only the clumps in sight are drawn, and none in sight is missing.
+///
+/// Port of the tests on the card in `crates/render/src/cut_clumps_tests.rs`.
+namespace pe.ffi.wgpu
+
+const SHEET_LEVEL: u32 = 2u32
+const SHEET_ROOT: u32 = 1u32
+/// Where the words of the level start
+const SHEET_AT: u64 = 1000u64
+const SHEET_SIDE: u64 = 6u64
+const SHEET_TRIANGLES: u32 = 2304u32
+/// The mark of a grant whose level is drawn by clumps
+const BY_CLUMPS: u32 = 0x100000u32
+
+/// 64 small triangles to a cell of a grid that lies across the view, and a joint for each cell.
+fn sheet_field() -> Vec<art.ModelVertex> {
+    let vertices: Vec<art.ModelVertex> = []
+    for cell in 0u64..SHEET_SIDE * SHEET_SIDE {
+        let x = (cell % SHEET_SIDE).to_f32() / 6.0f32 * 2.0f32 - 1.0f32
+        let y = (cell / SHEET_SIDE).to_f32() / 6.0f32 * 2.0f32 - 1.0f32
+        for t in 0u32..64u32 {
+            for d in ([[0.02f32, 0.02f32], [0.3f32, 0.02f32], [0.02f32, 0.3f32]]) {
+                let v = art.ModelVertex.new(pe_math.vec3(x + d[0u64] * (t + 1u32).to_f32() / 64.0f32, y + d[1u64], 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+                v.joints[0u64] = cell.to_u16()
+                v.weights = [255u8, 0u8, 0u8, 0u8]
+                vertices.push(v)
+            }
+        }
+    }
+    vertices
+}
+
+struct SheetRig {
+    r: CutRig
+    cuts: pe_render.Cuts
+    source: pe_gpu_abi.Buffer
+    uniform: pe_gpu_abi.Buffer
+    vertices: Vec<art.ModelVertex>
+    indices: Vec<u32>
+    /// A placement each, by where it stands
+    places: Vec<pe_math.Mat4>
+    joints: Vec<pe_math.Mat4>
+    closed: u32
+}
+
+struct SheetSeen {
+    /// Per placement the triangles of the first draw and of the late one
+    first: Vec<Vec<u32>>
+    late: Vec<Vec<u32>>
+    modes: Vec<u32>
+    feedback: Vec<u32>
+}
+
+/// The level lies in this page, or with 0 in the foundation, and `closed` of its indices are of
+/// triangles whose backs never show.
+fn SheetRig.of(move places: Vec<pe_math.Mat4>, move joints: Vec<pe_math.Mat4>, page: u32, closed: u32) -> Option<SheetRig> needs { WgpuRaw, std.test.Asserts } fails { pe_render.CutRefused, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(r) = CutRig.open() else { return .None }
+    let vertices = sheet_field()
+    let count = vertices.len().to_u32()
+    assert count == SHEET_TRIANGLES * 3u32
+    let indices: Vec<u32> = [i for i in 0u32..count]
+    let lo = [-1.0f32, -1.0f32, 0.0f32]
+    let hi = [1.4f32, 1.4f32, 0.0f32]
+    // Behind the words of the page lie the plain indices of the foundation.
+    let runs = 9u64
+    let plain = SHEET_AT + SHEET_TRIANGLES.to_u64()
+    let bones: Vec<Vec<art.ClusterBone>> = []
+    if !joints.is_empty() { bones.push([art.ClusterBone { joint: j.to_u16(), min: lo, max: hi } for j in 0u64..SHEET_SIDE * SHEET_SIDE]) }
+    let level = plain_level(page, if page == 0u32 { plain.to_u32() } else { 0u32 }, count, 0.000001f32)
+    level.closed = closed
+    let groups = [art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32, nodes: [plain_node(lo, hi, 9.0f32, [SHEET_ROOT, 0u32, count], [0u32, 0u32])]
+        apex: [level, plain_level(0u32, 6u32, 30u32, 50.0f32)], bones: move bones
+    }]
+    let jobs = pe_render.CutJobs {}
+    for _ in places { let _ = jobs.add(0u64, 0u32) }
+    let none: [u64; 0] = []
+    let .Some(cuts) = pe_render.Cuts.new(mut r.k, groups, jobs, none, pe_render.CutSetup { budget: 1u64 << 20u64, binding: 1u64 << 30u64 })? else { return .None }
+    let words: Vec<u32> = [i for i in 0u32..plain.to_u32() + count]
+    // The corner tells which triangle it is of.
+    for k in 0u64..runs { words[SHEET_AT - 1u64 - k] = k.to_u32() }
+    for t in 0u32..SHEET_TRIANGLES {
+        let c = t % 256u32 * 3u32
+        words[SHEET_AT + t.to_u64()] = c | (c + 1u32) << 10u32 | (c + 2u32) << 20u32
+    }
+    for i in 0u32..count { words[plain + i.to_u64()] = i / 768u32 << 10u32 | i % 768u32 }
+    let source = r.words("source", words, gpu.BUF_STORAGE)?
+    if page == 0u32 {
+        let all: Vec<u32> = Vec.filled<u32>(plain, 0u32)
+        all.append_copy(indices)
+        cuts.found_clumps(mut r.k, vertices, all)?
+    } else {
+        cuts.tell_clumps(mut r.k, page, vertices, indices)?
+        cuts.install(mut r.k, page, SHEET_AT.to_u32(), SHEET_TRIANGLES)?
+    }
+    cuts.install(mut r.k, SHEET_ROOT, 0u32, SHEET_TRIANGLES)?
+    // The room for clumps comes with the first frame.
+    cuts.keep_first(mut r.k, true)?
+    let uniform = r.k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    .Some(SheetRig { r: move r, cuts: move cuts, source, uniform, vertices: move vertices, indices: move indices, places: move places, joints: move joints, closed })
+}
+
+fn sheet_clip() -> pe_math.Mat4 { pe_math.Mat4.perspective_infinite_reverse_rh(1.5707964f32, 1.0f32, 0.07f32) }
+
+/// Draws a frame. `before` and `behind` are the depth of the last frame and of the first draws of
+/// this one, by where on the screen. After a `cut` the last depth says nothing.
+fn SheetRig.look(mut s: SheetRig, cut: bool, before: |f32, f32| -> f32, behind: |f32, f32| -> f32) -> SheetSeen needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let jobs = pe_render.CutJobs {}
+    let skinned = !s.joints.is_empty()
+    for k in 0u64..s.places.len() {
+        let _ = jobs.add(0u64, 0u32)
+        jobs.submit(k, k.to_u32(), s.places[k], pe_render.CutLooks { style: pe_render.CutStyle { master: 1u32, deferred: true }, joint_base: if skinned { 1u32 } else { 0u32 } })
+    }
+    // As the picture before this one.
+    s.cuts.by_clumps(true)
+    s.cuts.prepare(mut s.r.k, jobs, -1.0f32, false, 1.0f32)?
+    s.cuts.keep_first(mut s.r.k, true)?
+    let frame = frame_bytes(sheet_clip(), pe_math.Vec3.zero(), 2048.0f32, 1000.0f32)
+    frame.words(pe_render.OFF_FRAME_SETTINGS, [0u32, if cut { 1u32 } else { 0u32 }, 0u32, 0u32])
+    s.r.k.dev.queue_write_buffer(s.uniform, 0u32, frame.bytes.view_of())?
+    let numbers: Vec<f32> = []
+    for p in s.joints { for _ in 0u32..2u32 { for v in ([p.x_axis, p.y_axis, p.z_axis, p.w_axis]) { for x in ([v.x, v.y, v.z, v.w]) { numbers.push(x) } } } }
+    let from = pe_render.CutSources { uniform: s.uniform, indices: s.source }
+    if skinned { from.joints = .Some(s.r.k.filled(.Rest, "joints", gpu.BUF_STORAGE, float_bytes(numbers).view_of())?) }
+    s.cuts.by_clumps(true)
+    for second in ([false, true]) {
+        let z = if second { pe_render.CutDepth { depth: s.r.tiles(256u32, behind)?, wide: s.r.tiles(32u32, behind)? } } else { pe_render.CutDepth { depth: s.r.tiles(256u32, before)?, wide: s.r.tiles(32u32, before)? } }
+        let e = pe_gpu_abi.CommandEncoder.new()
+        s.cuts.unpack(mut s.r.k, mut e, s.source)?
+        s.cuts.clear(mut e, second)
+        e.begin_compute_pass("cut")
+        s.cuts.encode(mut s.r.k, mut e, from, z, second, 0u64)?
+        e.end_compute_pass()
+        s.r.run(e)?
+    }
+    let all = s.r.read([s.cuts.commands, s.cuts.compacted, s.cuts.grants, s.cuts.feedback])?
+    let n = s.places.len()
+    SheetSeen {
+        first: [sheet_drawn(all[0u64], all[1u64], k) for k in 0u64..n], late: [sheet_drawn(all[0u64], all[1u64], n + k) for k in 0u64..n]
+        modes: [all[2u64][k * 8u64 + 3u64] for k in 0u64..n], feedback: all[3u64].clone()
+    }
+}
+
+/// The triangles of one draw, by the corners that it takes.
+fn sheet_drawn(draws: Vec<u32>, indices: Vec<u32>, at: u64) -> Vec<u32> {
+    let first = draws[at * 5u64 + 2u64].to_u64()
+    let out: Vec<u32> = []
+    for t in 0u64..draws[at * 5u64].to_u64() / 3u64 {
+        let c = indices[first + t * 3u64]
+        // A triangle whose corners do not belong together is none of the level.
+        let whole = indices[first + t * 3u64 + 1u64] == c + 1u32 && indices[first + t * 3u64 + 2u64] == c + 2u32
+        out.push(if whole { (c >> 10u32) * 256u32 + (c & 1023u32) / 3u32 } else { 0xffffffffu32 })
+    }
+    out
+}
+
+/// The triangles of the clumps for which `ask` holds, given the place of each corner of their boxes
+/// on the screen, across and down, and its depth.
+fn SheetRig.wanted(s: SheetRig, place: u64, ask: |[pe_math.Vec3; 8]| -> bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in pe_render.level_clumps(s.vertices, s.indices, !s.joints.is_empty(), s.closed) {
+        let m = s.places[place]
+        if !s.joints.is_empty() {
+            let j = s.joints[c.joint().to_u64()]
+            if j.x_axis.x == 0.0f32 && j.x_axis.y == 0.0f32 && j.x_axis.z == 0.0f32 && j.x_axis.w == 0.0f32 { continue }
+            m = m.mul_mat4(j)
+        }
+        let corners: [pe_math.Vec3; 8] = [pe_math.Vec3.zero(); 8]
+        for k in 0u64..8u64 {
+            let side = { b: u64, half: f32 => if k & b == 0u64 { -half } else { half } }
+            let at = pe_math.vec4(c.mid[0u64] + side(1u64, c.half[0u64]), c.mid[1u64] + side(2u64, c.half[1u64]), c.mid[2u64] + side(4u64, c.half[2u64]), 1.0f32)
+            let p = sheet_clip().mul_mat4(m).mul_vec4(at)
+            corners[k] = pe_math.vec3(p.x / p.w * 0.5f32 + 0.5f32, 0.5f32 - p.y / p.w * 0.5f32, p.z / p.w)
+        }
+        if ask(corners) { for t in c.first()..c.first() + c.count() { out.push(t.to_u32()) } }
+    }
+    out
+}
+
+/// Runs of numbers that follow each other, for what differs to be readable.
+fn number_runs(v: Vec<u32>) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = []
+    for t in v {
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64][1u64] == t { out[n - 1u64][1u64] = t + 1u32 } else { out.push([t, t + 1u32]) }
+    }
+    out
+}
+
+fn same_triangles(a: Vec<u32>, b: Vec<u32>) needs { std.test.Asserts } { std.test.assert_eq("triangles", number_runs(a), number_runs(b)) }
+
+/// Which triangles a list has.
+fn marks_of(v: Vec<u32>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(SHEET_TRIANGLES.to_u64(), false)
+    for t in v { out[t.to_u64()] = true }
+    out
+}
+
+fn is_rising(v: Vec<u32>) -> bool {
+    for i in 1u64..v.len() { if v[i] < v[i - 1u64] { return false } }
+    true
+}
+
+fn sheet_away(x: f32, z: f32) -> pe_math.Mat4 { pe_math.Mat4.from_translation(pe_math.vec3(x, 0.0f32, -z)) }
+
+test "only what the view holds is drawn" {
+    provide { WgpuRaw } {
+        // One in the middle, one that the edge cuts in two, one outside. The level comes as a page
+        // first, and then lies in the foundation as plain indices.
+        for page in ([SHEET_LEVEL, 0u32]) {
+            let .Some(s) = SheetRig.of([sheet_away(0.0f32, 4.0f32), sheet_away(4.0f32, 4.0f32), sheet_away(40.0f32, 4.0f32)], [], page, 0u32)? else { return }
+            defer { WgpuRaw.context_destroy(s.r.ctx) }
+            let seen = s.look(false, { _: f32, _: f32 => 0.0f32 }, { _: f32, _: f32 => 0.0f32 })?
+            same_triangles(seen.first[0u64], s.wanted(0u64, { _: [pe_math.Vec3; 8] => true }))
+            let half = s.wanted(1u64, { c: [pe_math.Vec3; 8] => c.any({ p: pe_math.Vec3 => p.x < 1.0001f32 }) })
+            assert half.len() > 64u64 && half.len() < 64u64 * SHEET_SIDE * SHEET_SIDE - 64u64
+            same_triangles(seen.first[1u64], half)
+            assert seen.first[2u64].is_empty() && seen.late.all({ d: Vec<u32> => d.is_empty() })
+            assert seen.modes[0u64] & pe_render.CUT_APEX != 0u32 && seen.modes[0u64] & BY_CLUMPS != 0u32
+            let all = (seen.first[0u64].len() + seen.first[1u64].len()).to_u32() * 3u32
+            assert seen.feedback[24u64] == all && seen.feedback[25u64] == all && seen.feedback[7u64] == 0u32
+            // The shared output has nothing of them.
+            assert seen.feedback[18u64] == 0u32
+        }
+    }
+}
+
+test "what stood behind the last depth comes late or not at all" {
+    provide { WgpuRaw } {
+        let .Some(s) = SheetRig.of([sheet_away(0.0f32, 4.0f32), sheet_away(1.5f32, 5.0f32)], [], SHEET_LEVEL, 0u32)? else { return }
+        defer { WgpuRaw.context_destroy(s.r.ctx) }
+        // Something near stands left of a line down the screen.
+        let before = { x: f32, _: f32 => if x < 0.55f32 { 0.035f32 } else { 0.0f32 } }
+        let behind = { x: f32, _: f32 => if x < 0.45f32 { 0.035f32 } else { 0.0f32 } }
+        let some = false
+        for cut in ([false, true]) {
+            let seen = s.look(cut, before, behind)?
+            let sum = 0u32
+            for k in 0u64..2u64 {
+                sum += (seen.first[k].len() + seen.late[k].len()).to_u32() * 3u32
+                let first = marks_of(seen.first[k])
+                let late = marks_of(seen.late[k])
+                if cut {
+                    same_triangles(seen.first[k], s.wanted(k, { c: [pe_math.Vec3; 8] => c.any({ p: pe_math.Vec3 => p.x < 1.0f32 }) }))
+                    assert seen.late[k].is_empty()
+                    continue
+                }
+                // Tiles are 1/256 wide, and a box touches more of them than it covers.
+                let clear = { until: f32 => s.wanted(k, { c: [pe_math.Vec3; 8] => c.any({ p: pe_math.Vec3 => p.x > until - 0.002f32 }) }) }
+                let surely_hidden = { until: f32 => s.wanted(k, { c: [pe_math.Vec3; 8] => c.all({ p: pe_math.Vec3 => p.x < until - 0.02f32 }) }) }
+                assert surely_hidden(0.55f32).all({ t: u32 => !first[t.to_u64()] })
+                assert clear(0.55f32).all({ t: u32 => first[t.to_u64()] })
+                // Every one in sight at the end is drawn once, in order.
+                assert clear(0.45f32).all({ t: u32 => first[t.to_u64()] != late[t.to_u64()] })
+                assert surely_hidden(0.45f32).all({ t: u32 => !late[t.to_u64()] })
+                assert is_rising(seen.first[k]) && is_rising(seen.late[k])
+                some = some || !seen.late[k].is_empty()
+            }
+            if !cut { assert seen.feedback[25u64] == sum }
+        }
+        assert some
+    }
+}
+
+test "clumps move with their joints and go with them" {
+    provide { WgpuRaw } {
+        let joints: Vec<pe_math.Mat4> = Vec.filled<pe_math.Mat4>(SHEET_SIDE * SHEET_SIDE, pe_math.Mat4.identity())
+        // One fell out of view, one is gone, one stands beside the others.
+        joints[3u64] = pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, -90.0f32, 0.0f32))
+        joints[8u64] = pe_math.Mat4.from_scale(pe_math.Vec3.zero())
+        joints[20u64] = pe_math.Mat4.from_translation(pe_math.vec3(-3.0f32, 0.0f32, 1.0f32))
+        let .Some(s) = SheetRig.of([sheet_away(0.0f32, 5.0f32)], move joints, SHEET_LEVEL, 0u32)? else { return }
+        defer { WgpuRaw.context_destroy(s.r.ctx) }
+        let seen = s.look(false, { _: f32, _: f32 => 0.0f32 }, { _: f32, _: f32 => 0.0f32 })?
+        let wanted = s.wanted(0u64, { c: [pe_math.Vec3; 8] => c.any({ p: pe_math.Vec3 => p.y < 1.0f32 }) })
+        assert wanted.len() == 64u64 * (SHEET_SIDE * SHEET_SIDE - 2u64)
+        same_triangles(seen.first[0u64], wanted)
+        assert seen.late[0u64].is_empty()
+    }
+}
+
+test "what finds no room draws its floor" {
+    provide { WgpuRaw } {
+        let .Some(s) = SheetRig.of([sheet_away(k.to_f32() * 0.01f32, 4.0f32 + k.to_f32() * 0.1f32) for k in 0u32..40u32], [], SHEET_LEVEL, 0u32)? else { return }
+        defer { WgpuRaw.context_destroy(s.r.ctx) }
+        let _ = s.look(false, { _: f32, _: f32 => 0.0f32 }, { _: f32, _: f32 => 0.0f32 })?
+        let whole = SHEET_TRIANGLES * 3u32
+        // Room for two and a half of them in the first run, and for one more in both.
+        s.cuts.squeeze_clumps(mut s.r.k, whole * 5u32 / 2u32, whole * 7u32 / 2u32)?
+        let seen = s.look(false, { _: f32, _: f32 => 0.0f32 }, { _: f32, _: f32 => 0.0f32 })?
+        let all: Vec<u32> = [t for t in 0u32..SHEET_TRIANGLES]
+        let floor: Vec<u32> = [t for t in 2u32..12u32]
+        for k in 0u64..40u64 {
+            same_triangles(seen.first[k], if k < 2u64 { all.clone() } else { floor.clone() })
+            assert seen.late[k].is_empty()
+        }
+        // So that the next frames ask for less.
+        assert seen.feedback[24u64] == whole * 40u32 && seen.feedback[7u64] == 0u32
+    }
+}
+
+test "what turns a back that never shows is left out" {
+    provide { WgpuRaw } {
+        let half_turn = 3.1415927f32
+        let turns = [0.0f32, half_turn, half_turn / 3.0f32, half_turn / 1.5f32]
+        let shown = [true, false, true, false, false, true, false, true]
+        for round in 0u32..4u32 {
+            let places: Vec<pe_math.Mat4> = [sheet_away(0.0f32, 6.0f32).mul_mat4(pe_math.Mat4.from_rotation_y(t)) for t in turns]
+            for k in 0u64..4u64 { places.push(places[k].mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(1.5f32, 0.5f32, -1.0f32)))) }
+            let (sine, cosine) = std.f32.sin_cos(1.0f32)
+            let roll = pe_math.Mat4.from_cols(pe_math.vec4(cosine, sine, 0.0f32, 0.0f32), pe_math.vec4(-sine, cosine, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 0.0f32, 1.0f32, 0.0f32), pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+            let joints: Vec<pe_math.Mat4> = []
+            if round >= 2u32 { for _ in 0u64..SHEET_SIDE * SHEET_SIDE { joints.push(roll.mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(0.5f32, 0.7f32, 2.0f32)))) } }
+            // Its first half is closed.
+            let half = SHEET_TRIANGLES / 2u32
+            let .Some(s) = SheetRig.of(move places, move joints, if round % 2u32 == 0u32 { 0u32 } else { SHEET_LEVEL }, half * 3u32)? else { return }
+            defer { WgpuRaw.context_destroy(s.r.ctx) }
+            let seen = s.look(false, { _: f32, _: f32 => 0.0f32 }, { _: f32, _: f32 => 0.0f32 })?
+            for k in 0u64..8u64 {
+                let wanted: Vec<u32> = []
+                for t in s.wanted(k, { _: [pe_math.Vec3; 8] => true }) { if shown[k] || t >= half { wanted.push(t) } }
+                same_triangles(seen.first[k], wanted)
+                assert seen.late[k].is_empty()
+            }
+        }
+    }
+}
