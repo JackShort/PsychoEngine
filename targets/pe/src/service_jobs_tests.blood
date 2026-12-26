@@ -39,7 +39,7 @@ needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.
         if op == "session.open" { session = told_text(answer, "session") }
         told.push(answer)
     }
-    if db is .Some(d) { d.close() }
+    if db is .Some(d) { close_project_database(d, mut svc) }
     told
 }
 
@@ -144,9 +144,75 @@ test "a job runs to its end without another request" {
         assert text_of_answer(seen, "revision").len() > 0u64 && seen.contains("\"requestKey\":\"one\"")
 
         jobs.end(mut svc)
-        if db is .Some(d) { d.close() }
+        if db is .Some(d) { close_project_database(d, mut svc) }
         let _ = try std.sys.Fs.remove_tree(root)
     }
+}
+
+/// One service in a test: what `run_resident_daemon` has beside its connections.
+priv fn service_on(root: str, seed: str, now: u64) -> (engine.EngineService, Option<engine.SqliteProjectStore>) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
+    svc.jobs.seed = seed.clone()
+    svc.jobs.now = now
+    let db: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc) { .Ok(d) => .Some(move d), .Err(_) => .None }
+    (move svc, move db)
+}
+
+test "two services on one project build a job once" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${SERVICE_JOBS_DIR}/two"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
+        let opts = options_for(root, .Some(write_worker(
+            root,
+            "echo x >> .engine/starts.txt\nsleep 1\necho '{\"result\":{\"build\":\"b1\"}}'\n",
+            "@echo off\r\necho x>>.engine\\starts.txt\r\nping -n 2 127.0.0.1 >nul\r\necho {\"result\":{\"build\":\"b1\"}}\r\n",
+        )))
+        let (first, first_db) = service_on(root, "a", 100u64)
+        let first_jobs = ServiceJobs.new(mut first, opts)
+        let session = match first.call("session.open", "{}") { .Ok(t) => text_of_answer(t, "session"), .Err(f) => f.message.clone() }
+        let build = "{\"session\":\"${session}\",\"requestKey\":\"one\"}"
+        let id = match first.call("build.create", build) { .Ok(t) => text_of_answer(t, "id"), .Err(f) => f.message.clone() }
+        first_jobs.turn(mut first, first_db)
+        assert first_jobs.may_sleep_ns() == BUSY_WAIT_NS
+
+        // The second one sees the job run and leaves it alone.
+        let (second, second_db) = service_on(root, "b", 101u64)
+        let second_jobs = ServiceJobs.new(mut second, opts)
+        second_jobs.turn(mut second, second_db)
+        let ask = "{\"session\":\"${session}\",\"job\":\"${id}\"}"
+        assert state_of(mut second, ask) == "running" && second_jobs.may_sleep_ns() == IDLE_WAIT_NS
+        let again = "{\"session\":\"${session}\",\"requestKey\":\"two\"}"
+        assert second.call("build.create", again) is .Err(engine.EngineFault { code: "project_in_use", .. })
+        let stop = "{\"session\":\"${session}\",\"job\":\"${id}\",\"requestKey\":\"three\"}"
+        assert second.call("job.cancel", stop) is .Err(engine.EngineFault { code: "project_in_use", .. })
+
+        let began = std.perf.now_ns()
+        while first_jobs.may_sleep_ns() == BUSY_WAIT_NS && std.perf.now_ns() - began < 20_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            first_jobs.turn(mut first, first_db)
+        }
+        second.jobs.now = 102u64
+        second_jobs.turn(mut second, second_db)
+        assert state_of(mut second, ask) == "succeeded" && !second.jobs.hold.ours
+        let starts = std.sys.Fs.read_text("${root}/.engine/starts.txt") catch { _ => "" }
+        assert starts.split("x").len() == 2u64
+
+        // The first one ends, so the second takes over.
+        first_jobs.end(mut first)
+        if first_db is .Some(d) { close_project_database(d, mut first) }
+        second.jobs.now = 103u64
+        second_jobs.turn(mut second, second_db)
+        assert second.jobs.hold.ours && second.call("build.create", again) is .Ok(_)
+        second_jobs.end(mut second)
+        if second_db is .Some(d) { close_project_database(d, mut second) }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+priv fn state_of(mut svc: engine.EngineService, ask: str) -> str {
+    match svc.call("job.status", ask) { .Ok(t) => text_of_answer(t, "state"), .Err(f) => f.message.clone() }
 }
 
 /// A text of a JSON object.

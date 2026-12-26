@@ -21,6 +21,8 @@ priv struct ServiceJobs {
     worker: Option<JobWorker>
     root: str
     save_at: u64
+    /// When it was last looked at what another service does with the jobs.
+    looked_at: u64
 }
 
 /// Tells the jobs the time. Everything that happens until the next call happens at that time.
@@ -38,7 +40,7 @@ fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> Servic
         .None => .None
     }
     svc.jobs.has_worker = worker is .Some(_)
-    if root.len() > 0u64 {
+    if root.len() > 0u64 && svc.jobs.hold.ours {
         let unfinished = Vec.new<str>()
         for i in 0u64..svc.jobs.order.len() {
             if svc.jobs.jobs.get_view(svc.jobs.order[i]) is .Some(j) {
@@ -48,7 +50,7 @@ fn ServiceJobs.new(mut svc: engine.EngineService, opts: DaemonOptions) -> Servic
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
     }
-    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64 }
+    ServiceJobs { runner: engine.JobRunner.new(root), worker: move worker, root, save_at: 0u64, looked_at: 0u64 }
 }
 
 /// How long the service may sleep without keeping a job waiting.
@@ -59,6 +61,13 @@ fn ServiceJobs.may_sleep_ns(w: ServiceJobs) -> u64 {
 /// One look at all jobs. It never waits for one.
 fn ServiceJobs.turn(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>)
 needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if !svc.jobs.hold.ours {
+        // Once a second is enough, as nobody loses anything meanwhile.
+        if svc.jobs.now == w.looked_at { return }
+        w.looked_at = svc.jobs.now
+        let .Some(d) = db else { return }
+        if !(d.watch_jobs(mut svc.jobs) is .Ok(true)) { return }
+    }
     let done = w.runner.look(mut svc.jobs)
     for i in 0u64..done.len() {
         w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
@@ -111,6 +120,6 @@ priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: s
 
 /// The service ends. Its jobs wait for the next one, which `save_changes` must tell the database.
 fn ServiceJobs.end(move w: ServiceJobs, mut svc: engine.EngineService) needs { std.sys.Process, std.sys.Fs } {
-    let ServiceJobs { runner, worker: _, root: _, save_at: _ } = move w
+    let ServiceJobs { runner, worker: _, root: _, save_at: _, looked_at: _ } = move w
     runner.stop_all(mut svc.jobs)
 }
