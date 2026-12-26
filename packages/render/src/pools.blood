@@ -118,24 +118,21 @@ pub fn fit_pool_budgets(asked: RenderBudgets, card: Option<GpuCard>) -> RenderBu
     out
 }
 
-/// Remaining headroom outside the three isolated pools before automatic resolution scaling engages.
+/// The most that everything outside the three pools may take. A compact level, and a project that
+/// names a total, count what the pools hold in the same sum.
 pub fn rest_budget_bytes(limits: RenderBudgets, card: Option<GpuCard>, pools_used: u64) -> u64 {
     let total = limits.gpu_budget_mib.to_u64() * MIB_U64
-    if limits.tier.is_compact() || limits.total_set {
-        return if total > pools_used { total - pools_used } else { 0u64 }
-    }
-    let pools = limits.texture_pool + limits.geometry_budget + limits.shadow_pool
-    match card {
-        .Some(c) => match c.available_bytes() {
-            .Some(b) => {
-                let cap = (b.to_f64() * 0.95).to_u64()
-                if cap > pools { cap - pools } else { 0u64 }
-            }
-            .None => if total > pools_used { total - pools_used } else { 0u64 }
-        }
-        .None => if total > pools_used { total - pools_used } else { 0u64 }
+    if limits.tier.is_compact() || limits.total_set { return over(total, pools_used) }
+    let known: Option<u64> = match card { .Some(c) => c.available_bytes(), .None => .None }
+    match known {
+        // The card has what it has. The room of the pools stays free, however full they are.
+        .Some(b) => over((b.to_f64() * 0.95).to_u64(), limits.texture_pool + limits.geometry_budget + limits.shadow_pool)
+        .None => total
     }
 }
+
+/// What `a` has more than `b`, or nothing
+fn over(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
 
 /// Live VRAM accounting across all isolated renderer pools + frame attachments.
 @derive(Copy, Eq, Show)
