@@ -1,0 +1,382 @@
+/// Commands about prefabs: what a scene keeps as a pattern, and its copies. The scene notes for each
+/// copy what it was made from, so a change of the pattern reaches every copy and leaves alone what
+/// somebody has changed there.
+namespace engine
+
+/// Prefabs with children need the tables `nodes` and `originals` of the scene. They stay in the file,
+/// but no command here can change them yet.
+priv fn has_children_fault(what: str) -> EngineFault {
+    EngineFault.new("not_ported", "${what} is a prefab with children or own values for them, and this version cannot change those yet. Nothing was changed")
+}
+
+/// What a scene has as pattern under this name. One with children has a member `tree`.
+priv fn pattern_of(prefabs: std.json.Value, key: str) -> Result<std.json.Value, EngineFault> {
+    match prefabs.get_view(key) {
+        .Some(found) if found.get_view("tree") is .Some(_) => .Err(has_children_fault("'${key}'"))
+        .Some(found) if found.is_object() => .Ok(found.to_owned())
+        _ => .Err(EngineFault.new("not_found", "unknown prefab '${key}'"))
+    }
+}
+
+/// Whether a prefab with children has `key` somewhere in it.
+priv fn holds_prefab(node: std.json.Value, key: str) -> bool {
+    if j_opt_str(node, "prefab") is .Some(name) && name == key { return true }
+    if node.get_view("children") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() { if holds_prefab(values[i], key) { return true } }
+    }
+    false
+}
+
+priv fn has_parts(copy: std.json.Value, name: str) -> bool {
+    match copy.get_view(name) { .Some(parts) => parts.len() > 0u64, .None => false }
+}
+
+fn Edit.define_prefab(mut e: Edit, key: str, move pattern: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let _ = check_id(key)?
+    if !pattern.is_object() { return .Err(EngineFault.new("invalid_request", "components needs an object")) }
+    if pattern.get_view("tree") is .Some(_) { return .Err(has_children_fault("'${key}'")) }
+    settle_place(mut pattern)?
+    let prefabs = e.take_table("prefabs")?
+    if prefabs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let .Some(tree) = values[i].get_view("tree") else { continue }
+            if keys[i] == key || holds_prefab(tree, key) { return .Err(has_children_fault("'${keys[i]}'")) }
+        }
+    }
+    let table = e.take_table("instances")?
+    let .Object { keys, values } = move table else { return .Err(EngineFault.new("bad_json", "instances needs an object")) }
+    let updated = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        if (j_opt_str(values[i], "prefab") ?? "") != key { continue }
+        if has_parts(values[i], "nodes") || has_parts(values[i], "originals") { return .Err(has_children_fault("'${keys[i]}'")) }
+        let at = e.place(keys[i])?
+        let own = take_object(mut e.entities[at], "components") ?? empty_object()
+        let before = take_object(mut values[i], "original") ?? empty_object()
+        let now = refresh_json(before, own, pattern)
+        settle_place(mut now)?
+        set_member(mut e.entities[at], "components", move now)
+        set_member(mut values[i], "original", pattern.clone())
+        updated.push(keys[i].clone())
+    }
+    let copies = std.json.Value.Object { keys: move keys, values: move values }
+    set_member(mut prefabs, key, move pattern)
+    e.put_table("prefabs", move prefabs)
+    e.put_table("instances", move copies)
+    let out = empty_object()
+    set_member(mut out, "prefab", text_value(key))
+    set_member(mut out, "updated", texts_value(updated.view_of()))
+    .Ok(move out)
+}
+
+/// The names of an object's members.
+fn member_names(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } { for i in 0u64..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// Makes a copy of a prefab, and notes in `copies` what it was made from. A slot of a pool also says
+/// which pool it belongs to.
+priv fn Edit.copy_prefab(
+    mut e: Edit, key: str, pattern: std.json.Value, op: std.json.Value, pooled: bool, mut copies: std.json.Value,
+) -> Result<str, EngineFault> {
+    let entity = entity_from(op, pattern.clone())?
+    if pooled {
+        let components = take_object(mut entity, "components") ?? empty_object()
+        let driver = take_object(mut components, "Driver") ?? empty_object()
+        set_member(mut driver, "pool", text_value(key))
+        set_member(mut components, "Driver", move driver)
+        set_member(mut entity, "components", move components)
+    }
+    let id = id_of(entity)
+    e.add(move entity)?
+    let copy = empty_object()
+    set_member(mut copy, "prefab", text_value(key))
+    set_member(mut copy, "original", pattern.clone())
+    // The search would take long for a pool of thousands, and its entities are all new
+    if pooled { add_member(mut copies, id, move copy) } else { set_member(mut copies, id, move copy) }
+    .Ok(move id)
+}
+
+/// `prefab.define`, `prefab.instantiate`, `prefab.pool`, `prefab.remove` and `prefab.detach`.
+fn Edit.change_prefab(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if what == "prefab.detach" {
+        let id = entity_named(op)?
+        let copies = e.take_table("instances")?
+        if !drop_member(mut copies, id) { return .Err(EngineFault.new("not_found", "'${id}' is no copy of a prefab")) }
+        e.put_table("instances", move copies)
+        return .Ok(op_answer(what))
+    }
+    let key = check_id(j_req_str(op, "prefab")?)?
+    if what == "prefab.define" {
+        if op.get_view("tree") is .Some(tree) && !tree.is_null() { return .Err(has_children_fault("'${key}'")) }
+        let .Some(from) = j_opt_str(op, "entity") else {
+            let .Some(components) = op.get_view("components") else {
+                return .Err(EngineFault.new("invalid_request", "prefab.define needs components or an entity"))
+            }
+            return e.define_prefab(key, components.to_owned())
+        }
+        if j_opt_bool(op, "recursive", false) { return .Err(has_children_fault("'${key}'")) }
+        let at = e.place(from)?
+        let components = match e.entities[at].get_view("components") { .Some(found) => found.to_owned(), .None => empty_object() }
+        return e.define_prefab(key, move components)
+    }
+    let out = empty_object()
+    if what == "prefab.remove" {
+        let prefabs = e.take_table("prefabs")?
+        if !drop_member(mut prefabs, key) { return .Err(EngineFault.new("not_found", "unknown prefab '${key}'")) }
+        e.put_table("prefabs", move prefabs)
+        set_member(mut out, "removed", text_value(key))
+        return .Ok(move out)
+    }
+    set_member(mut out, "prefab", text_value(key))
+    if op.get_view("overrides") is .Some(own) && !own.is_null() { return .Err(has_children_fault("a copy with overrides")) }
+    let prefabs = e.take_table("prefabs")?
+    let pattern = pattern_of(prefabs, key)?
+    e.put_table("prefabs", move prefabs)
+    let copies = e.take_table("instances")?
+    if what == "prefab.instantiate" {
+        let id = e.copy_prefab(key, pattern, op, false, mut copies)?
+        e.put_table("instances", move copies)
+        set_member(mut out, "entity", text_value(id))
+        return .Ok(move out)
+    }
+    let count = j_opt_u64(op, "count", 1u64)?
+    if count == 0u64 || count > 65536u64 { return .Err(EngineFault.new("invalid_request", "count needs to be from 1 to 65536")) }
+    if j_opt_str(op, "parent") is .Some(_) { return .Err(EngineFault.new("invalid_request", "the entities of a pool have no parent")) }
+    let prefix = j_opt_str(op, "prefix") ?? key
+    let slots = Vec.new<str>()
+    let slot = op.clone()
+    for i in 0u64..count {
+        let number = if i < 10u64 { "00${i}" } else if i < 100u64 { "0${i}" } else { "${i}" }
+        set_member(mut slot, "id", text_value("${prefix}--${number}"))
+        slots.push(e.copy_prefab(key, pattern, slot, true, mut copies)?)
+    }
+    e.put_table("instances", move copies)
+    set_member(mut out, "slots", texts_value(slots.view_of()))
+    .Ok(move out)
+}
+
+/// Entities are gone. The scene forgets them as copies, and notes for a copy with children which of
+/// them were taken out, so that a change of the prefab does not bring them back.
+fn Edit.forget_copies(mut e: Edit, gone: std.Set<str>) -> Result<(), EngineFault> {
+    let table = e.take_table("instances")?
+    let .Object { keys, values } = move table else { return .Err(EngineFault.new("bad_json", "instances needs an object")) }
+    let names = Vec.with_capacity<str>(keys.len())
+    let copies = Vec.with_capacity<std.json.Value>(keys.len())
+    for i in 0u64..keys.len() {
+        if gone.contains(keys[i]) { continue }
+        let copy = std.mem.replace(mut values[i], std.json.Value.Null)
+        forget_nodes(mut copy, gone)?
+        names.push(keys[i].clone())
+        copies.push(move copy)
+    }
+    e.put_table("instances", std.json.Value.Object { keys: move names.items, values: move copies.items })
+    .Ok(())
+}
+
+priv fn forget_nodes(mut copy: std.json.Value, gone: std.Set<str>) -> Result<(), EngineFault> {
+    let lost = Vec.new<str>()
+    if copy.get_view("nodes") is .Some(.Object { keys, values }) {
+        for k in 0u64..keys.len() {
+            if values[k] is .Str { value } { if gone.contains(value) { lost.push(keys[k].clone()) } }
+        }
+    }
+    if lost.is_empty() { return .Ok(()) }
+    let nodes = take_object(mut copy, "nodes") ?? empty_object()
+    let own = take_object(mut copy, "overrides") ?? empty_object()
+    let removed = texts_of(copy, "removed")?
+    for k in 0u64..lost.len() {
+        let _ = drop_member(mut nodes, lost[k])
+        let _ = drop_member(mut own, lost[k])
+        if !removed.contains(lost[k]) { removed.push(lost[k].clone()) }
+    }
+    pe_codec.sort_strings(mut removed)
+    put_or_drop(mut copy, "nodes", move nodes)
+    put_or_drop(mut copy, "overrides", move own)
+    set_member(mut copy, "removed", texts_value(removed.view_of()))
+    .Ok(())
+}
+
+/// The engine leaves these out when they are empty.
+fn put_or_drop(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    if value.len() == 0u64 { let _ = drop_member(mut v, key) } else { set_member(mut v, key, move value) }
+}
+
+/// The components of an entity have changed. If it belongs to a copy with children, the scene notes
+/// how it differs now from the prefab.
+fn Edit.note_own_change(mut e: Edit, id: str) -> Result<(), EngineFault> {
+    if !e.has_trees { return .Ok(()) }
+    let copies = e.take_table("instances")?
+    let names = member_names(copies)
+    for i in 0u64..names.len() {
+        let .Some(copy) = copies.get_view(names[i]) else { continue }
+        if !has_parts(copy, "originals") { continue }
+        let path: Option<str> = if names[i] == id { .Some("") } else { .None }
+        if path is .None && copy.get_view("nodes") is .Some(.Object { keys, values }) {
+            for k in 0u64..keys.len() {
+                if values[k] is .Str { value } { if value == id { path = .Some(keys[k].clone()) } }
+            }
+        }
+        let .Some(node) = path else { continue }
+        let changed = e.difference_from(copy, node, id)?
+        let own_copy = take_object(mut copies, names[i]) ?? empty_object()
+        let own = take_object(mut own_copy, "overrides") ?? empty_object()
+        match move changed {
+            .Some(patch) => set_member(mut own, node, move patch)
+            .None => { let _ = drop_member(mut own, node) }
+        }
+        put_or_drop(mut own_copy, "overrides", move own)
+        set_member(mut copies, names[i], move own_copy)
+        break
+    }
+    e.put_table("instances", move copies)
+    .Ok(())
+}
+
+priv fn Edit.difference_from(e: Edit, copy: std.json.Value, node: str, id: str) -> Result<Option<std.json.Value>, EngineFault> {
+    let .Some(originals) = copy.get_view("originals") else { return .Ok(.None) }
+    let .Some(original) = originals.get_view(node) else { return .Ok(.None) }
+    let .Some(before) = original.get_view("components") else { return .Ok(.None) }
+    let .Some(now) = e.entities[e.place(id)?].get_view("components") else { return .Ok(.None) }
+    .Ok(difference_json(before, now))
+}
+
+/// `scatter`: entities of one recipe, spread over a rectangle. Doing it again moves only what nobody
+/// has touched, and does not bring back what somebody took away.
+fn Edit.scatter(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let layer = check_id(j_req_str(op, "recipe")?)?
+    if layer.len() > 60u64 { return .Err(EngineFault.new("invalid_request", "recipe needs at most 60 characters")) }
+    let recipes = e.take_table("recipes")?
+    let old = take_object(mut recipes, layer) ?? empty_object()
+    let kind = j_opt_str(old, "kind") ?? ""
+    if kind == "geometry" || kind == "terrainStack" || kind == "instances" {
+        return .Err(EngineFault.new("invalid_request", "the recipe '${layer}' belongs to the geometry tools"))
+    }
+    let spec = take_object(mut old, "spec") ?? empty_object()
+    for name in ["count", "bounds", "seed", "kind", "prefab", "tint", "scale", "clearRoads", "tags"] {
+        if op.get_view(name) is .Some(value) { set_member(mut spec, name, value.to_owned()) }
+    }
+    if j_opt_bool(spec, "clearRoads", false) {
+        return .Err(EngineFault.new("not_ported", "this version cannot keep roads and water clear yet. Nothing was changed"))
+    }
+    let count = j_opt_u64(spec, "count", 16u64)?
+    if count > 65536u64 { return .Err(EngineFault.new("invalid_request", "count needs to be at most 65536")) }
+    let seed = j_opt_u64(spec, "seed", 42u64)?.to_u32()
+    let _ = numbers_of(spec, "bounds", 4u64)?
+    let b = j_opt_f32_4(spec, "bounds", [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if !(b[2u64] > b[0u64] && b[3u64] > b[1u64]) { return .Err(EngineFault.new("invalid_request", "bounds are [minX,minZ,maxX,maxZ]")) }
+    let sizes = [0.8f32, 1.25f32]
+    if spec.get_view("scale") is .Some(range) {
+        let _ = numbers_of(spec, "scale", 2u64)?
+        if range is .List { items } {
+            for i in 0u64..2u64 { if items[i].as_f64() is .Some(x) { sizes[i] = x.to_f32() } }
+        }
+    }
+    if !(sizes[0u64] > 0.0f32 && sizes[0u64] <= sizes[1u64]) { return .Err(EngineFault.new("invalid_request", "scale is [smallest,largest]")) }
+    let template = empty_object()
+    if j_opt_str(spec, "prefab") is .Some(name) {
+        let prefabs = e.take_table("prefabs")?
+        template = pattern_of(prefabs, name)?
+        e.put_table("prefabs", move prefabs)
+    } else {
+        let prop = empty_object()
+        set_member(mut prop, "kind", text_value(j_opt_str(spec, "kind") ?? "tree"))
+        set_member(mut prop, "tint", text_value(j_opt_str(spec, "tint") ?? "#ffffff"))
+        set_member(mut template, "Prop", move prop)
+    }
+    let tags = texts_of(spec, "tags")?
+    tags.push(layer.clone())
+    let again = j_opt_bool(op, "restoreRemoved", false)
+
+    let before = take_object(mut old, "originals") ?? empty_object()
+    let .Object { keys: old_ids, values: originals } = move before else {
+        return .Err(EngineFault.new("bad_json", "originals of the recipe '${layer}' needs an object"))
+    }
+    let prior = std.Map.with_capacity<str, u64>(old_ids.len())
+    for i in 0u64..old_ids.len() { prior.insert(old_ids[i].clone(), i) }
+    let next = pe_codec.SortedMap.new<std.json.Value>()
+    let suppressed = Vec.new<str>()
+    let updated = 0u64
+    for i in 0u64..count {
+        let id = "${layer}--${i}"
+        let made = scattered(id, "${layer} ${i + 1u64}", tags.view_of(), template, seed, i.to_u32(), b, sizes)?
+        if prior.remove(id) is .Some(nth) {
+            if e.places.lookup(id) is .Some(at) {
+                let now = refresh_json(originals[nth], e.entities[at], made)
+                e.entities[at] = move now
+                updated += 1u64
+            } else if again {
+                e.add(made.clone())?
+            } else {
+                suppressed.push(id.clone())
+            }
+        } else {
+            e.add(made.clone())?
+        }
+        let _ = next.insert(move id, move made)
+    }
+    // The recipe makes fewer now. What nobody has touched goes. The rest stays, and is noted
+    let gone = std.Set.new<str>()
+    let orphans = Vec.new<str>()
+    for i in 0u64..old_ids.len() {
+        if !prior.contains(old_ids[i]) { continue }
+        if e.places.lookup(old_ids[i]) is .Some(at) {
+            if same_json(e.entities[at], originals[i]) {
+                let _ = gone.insert(old_ids[i].clone())
+                continue
+            }
+            orphans.push(old_ids[i].clone())
+        }
+        let _ = next.insert(old_ids[i].clone(), originals[i].clone())
+    }
+    if gone.len() > 0u64 { e.drop_entities(gone)? }
+    pe_codec.sort_strings(mut orphans)
+
+    let report = empty_object()
+    set_member(mut report, "recipe", text_value(layer))
+    set_member(mut report, "requested", std.json.Value.from_u64(count))
+    set_member(mut report, "updated", std.json.Value.from_u64(updated))
+    set_member(mut report, "suppressed", texts_value(suppressed.view_of()))
+    set_member(mut report, "orphans", texts_value(orphans.view_of()))
+    set_member(mut report, "version", std.json.Value.from_u64(1u64))
+    let made = Vec.with_capacity<std.json.Value>(next.len())
+    for i in 0u64..next.len() { if next.val_at_view(i) is .Some(v) { made.push(v.to_owned()) } }
+    set_member(mut old, "spec", move spec)
+    set_member(mut old, "originals", std.json.Value.Object { keys: next.keys_cloned().items, values: move made.items })
+    set_member(mut old, "status", report.clone())
+    set_member(mut recipes, layer, move old)
+    e.put_table("recipes", move recipes)
+    .Ok(move report)
+}
+
+/// One entity of a recipe. The numbers are those of `generate` in `crates/engine/src/author.rs`.
+priv fn scattered(
+    id: str, name: str, tags: [str], template: std.json.Value, seed: u32, number: u32, bounds: [f32; 4], sizes: [f32; 2],
+) -> Result<std.json.Value, EngineFault> {
+    let key = world.mix(seed.wrapping_add(number.wrapping_mul(73856093u32)))
+    let x = bounds[0u64] + drawn(key, 1u32) * (bounds[2u64] - bounds[0u64])
+    let z = bounds[1u64] + drawn(key, 2u32) * (bounds[3u64] - bounds[1u64])
+    let (sine, cosine) = pe_math.libm_sin_cos_f32(drawn(key, 3u32) * pe_math.TAU_F32 * 0.5f32)
+    let size = sizes[0u64] + drawn(key, 4u32) * (sizes[1u64] - sizes[0u64])
+    let place = empty_object()
+    set_member(mut place, "translation", numbers_value([x, 0.0f32, z]))
+    set_member(mut place, "rotation", numbers_value([0.0f32, sine, 0.0f32, cosine]))
+    set_member(mut place, "scale", numbers_value([size, size, size]))
+    let components = template.clone()
+    set_member(mut components, "Transform", move place)
+    settle_place(mut components)?
+    if take_member(mut components, "Prop") is .Some(prop) {
+        if prop.is_object() { set_member(mut prop, "variant", std.json.Value.from_u64((key % 100u32).to_u64())) }
+        set_member(mut components, "Prop", move prop)
+    }
+    let out = empty_object()
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "name", text_value(name))
+    set_member(mut out, "tags", texts_value(tags))
+    set_member(mut out, "components", move components)
+    .Ok(move out)
+}
+
+/// A number from 0 to 1 that depends on nothing but the seed.
+priv fn drawn(key: u32, which: u32) -> f32 { (world.mix(key ^ which) >> 8u32).to_f32() / 16777216.0f32 }

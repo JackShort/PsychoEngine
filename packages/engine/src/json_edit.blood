@@ -1,0 +1,279 @@
+/// Changes JSON values where they stand. What a change does not name keeps its place, its order and
+/// the text of its numbers.
+namespace engine
+
+fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn texts_value(items: [str]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() { out.push(text_value(items[i])) }
+    list_value(move out)
+}
+
+fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    std.json.Value.List { items: move out }
+}
+
+fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+/// Numbers as the files of a project have them: `0.0` and not `0`.
+fn numbers_value(items: [f32]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        out.push(std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(items[i]) } })
+    }
+    list_value(move out)
+}
+
+/// Gives a member of an object a new value, or adds it at the end. `v` must be an object.
+fn set_member(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            let at = keys.len()
+            for i in 0u64..keys.len() { if keys[i] == key { at = i } }
+            if at < keys.len() {
+                values[at] = move value
+            } else {
+                keys.push(key.clone())
+                values.push(move value)
+            }
+            v = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => { v = move other }
+    }
+}
+
+/// Adds a member that the object does not have yet, without looking for it.
+fn add_member(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            keys.push(key.clone())
+            values.push(move value)
+            v = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => { v = move other }
+    }
+}
+
+/// Takes the value of a member and leaves `null` in its place. `set_member` gives it back.
+fn take_member(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { found = .Some(std.mem.replace(mut values[i], std.json.Value.Null)) }
+            }
+            v = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => { v = move other }
+    }
+    move found
+}
+
+/// The same for a member that has to be an object. One that is missing or `null` gives an empty one.
+fn take_object(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if take_member(mut v, key) is .Some(found) {
+        if found.is_object() { return .Some(move found) }
+        if !found.is_null() { return .None }
+    }
+    .Some(empty_object())
+}
+
+/// Removes a member. Says whether it was there.
+fn drop_member(mut v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .None { return false }
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    match move all {
+        .Object { keys, values } => {
+            let names = Vec.with_capacity<str>(keys.len())
+            let out = Vec.with_capacity<std.json.Value>(keys.len())
+            for i in 0u64..keys.len() {
+                if keys[i] == key { continue }
+                names.push(keys[i].clone())
+                out.push(std.mem.replace(mut values[i], std.json.Value.Null))
+            }
+            v = std.json.Value.Object { keys: move names.items, values: move out.items }
+        }
+        other => { v = move other }
+    }
+    true
+}
+
+/// Whether two values mean the same, however their numbers and the order of their members are written.
+fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let .Object { keys: others, .. } = b else { return false }
+            if keys.len() != others.len() { return false }
+            for i in 0u64..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !same_json(values[i], other) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0u64..items.len() { if !same_json(items[i], others[i]) { return false } }
+            true
+        }
+        .Number { value } => {
+            let .Number { value: other } = b else { return false }
+            if value.text == other.text { return true }
+            let x = std.num.parse_f64(value.text) catch { _ => return false }
+            let y = std.num.parse_f64(other.text) catch { _ => return false }
+            x == y
+        }
+        _ => a == b
+    }
+}
+
+/// Lays `patch` over `v`: members of objects one by one, anything else as a whole.
+fn overlay_json(mut v: std.json.Value, patch: std.json.Value) {
+    if v.is_object() && patch is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if take_member(mut v, keys[i]) is .Some(old) {
+                overlay_json(mut old, values[i])
+                set_member(mut v, keys[i], move old)
+            } else {
+                set_member(mut v, keys[i], values[i].clone())
+            }
+        }
+        return
+    }
+    v = patch.clone()
+}
+
+/// `next` with everything that `current` had changed since `base`, removed members too.
+fn refresh_json(base: std.json.Value, current: std.json.Value, next: std.json.Value) -> std.json.Value {
+    if same_json(base, current) { return next.clone() }
+    if !base.is_object() || !next.is_object() { return current.clone() }
+    let .Object { keys, values } = current else { return current.clone() }
+    let out = next.clone()
+    if base is .Object { keys: names, .. } {
+        for i in 0u64..names.len() {
+            if current.get_view(names[i]) is .None { let _ = drop_member(mut out, names[i]) }
+        }
+    }
+    for i in 0u64..keys.len() {
+        let .Some(before) = base.get_view(keys[i]) else {
+            set_member(mut out, keys[i], values[i].clone())
+            continue
+        }
+        if same_json(before, values[i]) { continue }
+        let merged = match next.get_view(keys[i]) {
+            .Some(after) => refresh_json(before, values[i], after)
+            .None => values[i].clone()
+        }
+        set_member(mut out, keys[i], move merged)
+    }
+    out
+}
+
+/// What has to be laid over `base` to get `current`, or none if they are the same. A member that was
+/// removed is `null`.
+fn difference_json(base: std.json.Value, current: std.json.Value) -> Option<std.json.Value> {
+    if same_json(base, current) { return .None }
+    if !base.is_object() || !current.is_object() { return .Some(current.clone()) }
+    let out = empty_object()
+    if current is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let .Some(before) = base.get_view(keys[i]) else {
+                set_member(mut out, keys[i], values[i].clone())
+                continue
+            }
+            if difference_json(before, values[i]) is .Some(part) { set_member(mut out, keys[i], move part) }
+        }
+    }
+    if base is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            if current.get_view(keys[i]) is .None { set_member(mut out, keys[i], std.json.Value.Null) }
+        }
+    }
+    .Some(move out)
+}
+
+/// The names in a path such as `clouds.layers.0.height`.
+fn path_names(path: str) -> Result<Vec<str>, EngineFault> {
+    let names = path.split(".")
+    let good = names.len() <= 10u64
+    for i in 0u64..names.len() { if names[i].is_empty() { good = false } }
+    if !good { return .Err(EngineFault.new("invalid_request", "'${path}' needs to be 1 to 10 names with dots between them")) }
+    .Ok(move names)
+}
+
+/// Sets the value at a path. Everything on the way has to be there, and only the last name may be
+/// new. A number counts the entries of a list from 0.
+fn assign_json(mut v: std.json.Value, names: [str], move value: std.json.Value) -> Result<(), EngineFault> {
+    if names.len() == 0u64 {
+        v = move value
+        return .Ok(())
+    }
+    let name = names[0u64]
+    let rest: [str] = names[1u64..names.len()]
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    let done: Result<(), EngineFault> = .Ok(())
+    match move all {
+        .Object { keys, values } => {
+            let at = keys.len()
+            for i in 0u64..keys.len() { if keys[i] == name { at = i } }
+            if at < keys.len() {
+                done = assign_json(mut values[at], rest, move value)
+            } else if rest.len() == 0u64 {
+                keys.push(name.clone())
+                values.push(move value)
+            } else {
+                done = .Err(EngineFault.new("not_found", "there is no field '${name}'"))
+            }
+            v = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        .List { items } => {
+            let at = std.num.parse_u64(name) catch { _ => items.len() }
+            if at < items.len() {
+                done = assign_json(mut items[at], rest, move value)
+            } else {
+                done = .Err(EngineFault.new("not_found", "a list of ${items.len()} has no entry '${name}'"))
+            }
+            v = std.json.Value.List { items: move items }
+        }
+        other => {
+            v = move other
+            done = .Err(EngineFault.new("invalid_request", "'${name}' needs an object or a list to be in"))
+        }
+    }
+    move done
+}
+
+/// `count` numbers from a member of a command, as an entity has them.
+fn numbers_of(v: std.json.Value, key: str, count: u64) -> Result<std.json.Value, EngineFault> {
+    let out = Vec.with_capacity<f32>(count)
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Number { value } {
+                let x = (std.num.parse_f64(value.text) catch { _ => std.f64.NAN }).to_f32()
+                if std.f32.is_finite(x) { out.push(x) }
+            }
+        }
+        if items.len() == count && out.len() == count { return .Ok(numbers_value(out.view_of())) }
+    }
+    .Err(EngineFault.new("invalid_request", "${key} needs ${count} numbers"))
+}
+
+/// A list of texts from a member, empty where there is none.
+fn texts_of(v: std.json.Value, key: str) -> Result<Vec<str>, EngineFault> {
+    let out = Vec.new<str>()
+    match v.get_view(key) {
+        .None | .Some(.Null) => return .Ok(move out)
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
+            if out.len() == items.len() { return .Ok(move out) }
+        }
+        _ => {}
+    }
+    .Err(EngineFault.new("invalid_request", "${key} needs a list of texts"))
+}
