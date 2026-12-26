@@ -73,6 +73,7 @@ EOF
 
   echo "==> [fast] library of recipes in the program"
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
+  python3 -B "$ROOT/scripts/project_texts.py" --check
 
   echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop)"
   # That test compiles 17 recipes one after another when the cache of scripts is empty.

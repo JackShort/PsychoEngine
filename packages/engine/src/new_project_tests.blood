@@ -1,0 +1,104 @@
+/// `project.create`, asked as a client asks it.
+namespace engine
+
+priv const NEW_DIR: str = "/tmp/pe-engine-test-new-project"
+
+/// An empty folder to make projects in.
+priv fn place_for(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let above = "${NEW_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(above)
+    assert (try std.sys.Fs.make_dir_all(above)).is_ok()
+    above
+}
+
+/// The answer, or the code of the error with its message.
+priv fn create_with(mut svc: EngineService, path: str, more: str) -> str needs { Errands } {
+    match svc.run("project.create", "{\"path\":\"${path}\",\"requestKey\":\"new\"${more}}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}\n${f.message}"
+    }
+}
+
+test "a new project has its files and opens" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(makes_a_project())
+    }
+}
+
+fn makes_a_project() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let above = place_for("first")
+    let root = "${above}/island"
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let answer = create_with(mut svc, root, ",\"id\":\"island\",\"name\":\"An Island\"")
+    let revision = value_in(answer, "revision")
+    assert !revision.is_empty() && value_in(answer, "id") == "island" && value_in(answer, "template") == "blank"
+    assert answer.ends_with("\"entities\":1}")
+
+    let read = read_project_dir(root)?
+    assert read.game.name == "An Island" && read.validate_issues().is_empty()
+    assert text_on_disk(root, "game.lock") != "(none)" && text_on_disk(root, "scripts/game.venom") == NEW_PROJECT_SCRIPT
+    assert keeps_its_state(NEW_PROJECT_SCRIPT)
+
+    // The same request finds what it made, and another one leaves it alone
+    assert create_with(mut svc, root, ",\"id\":\"island\",\"name\":\"An Island\"") == answer
+    assert create_with(mut svc, root, ",\"id\":\"coast\"").starts_with("project_exists\n")
+    opens_quietly(root, revision)
+}
+
+test "a new project goes on where a stopped request has left it" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(goes_on_with_a_project())
+    }
+}
+
+fn goes_on_with_a_project() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let above = place_for("stopped")
+    let root = "${above}/island"
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    // It ended after the history was made, before the first file
+    let args = "{\"path\":\"${root}\",\"requestKey\":\"new\"}"
+    claim_folder(root, pe_codec.digest_str("local\n${request_hash(args)}"))?
+    let db = SqliteProjectStore.open(root, .Some(Project.starting("blank", "Untitled")), "local", .Full)?
+    let revision = db.store.branch_head("main")?
+    db.close()
+    assert text_on_disk(root, "game.json") == "(none)"
+
+    assert value_in(create_with(mut svc, root, ""), "revision") == revision
+    assert read_project_dir(root)?.game.id == "blank"
+    opens_quietly(root, revision)
+}
+
+test "a new project needs a free place, a name and the right to make it" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        let above = place_for("refused")
+        let svc = EngineService.local("none", Project.blank("none", "None"))
+        assert create_with(mut svc, "island", "").starts_with("invalid_request\nThe `path`")
+        assert create_with(mut svc, "${above}/a/b", "").starts_with("invalid_request\nThere is no folder")
+        assert create_with(mut svc, "${above}/a", ",\"name\":\"\"").starts_with("invalid_request\n`name`")
+        assert create_with(mut svc, "${above}/a", ",\"id\":\"../a\"").starts_with("invalid_request\n")
+        assert create_with(mut svc, "${above}/a", ",\"template\":\"island\"").starts_with("invalid_request\nOnly the template")
+        assert !(std.sys.Fs.exists("${above}/a") catch { _ => true })
+
+        write_text(above, "notes.txt", "mine")
+        assert create_with(mut svc, above, "").starts_with("project_exists\n") && text_on_disk(above, "notes.txt") == "mine"
+        svc.allowed_grants = pe_plugin.GrantSet.empty().with(.Read)
+        assert create_with(mut svc, "${above}/a", "").starts_with("capability_denied\n")
+    }
+    provide { Errands.Folderless } {
+        let svc = EngineService.local("none", Project.blank("none", "None"))
+        assert create_with(mut svc, "/projects/island", "").starts_with("no_folder\n")
+    }
+}
+
+test "the texts of a new project are those of the examples" {
+    provide { std.sys.SystemFs } {
+        let kept: [(str, str); 4] = [
+            ("default.venom", NEW_PROJECT_SCRIPT), ("lib/play.jsx", NEW_PROJECT_CONTROLS),
+            ("default.jsx", NEW_PROJECT_VIEW), ("lib/play.css", NEW_PROJECT_STYLE),
+        ]
+        for i in 0u64..kept.len() {
+            let text = std.sys.Fs.read_text("examples/programs/${kept[i].0}") catch { _ => "" }
+            std.test.assert_eq(kept[i].0, text.replace("\r\n", "\n"), kept[i].1)
+        }
+    }
+}
