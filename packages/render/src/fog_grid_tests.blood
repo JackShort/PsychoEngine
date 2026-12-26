@@ -1,0 +1,149 @@
+namespace pe_render
+
+// The same numbers as the test in Rust draws, so that both see the same cases.
+fn dice(mut s: u32) -> u32 {
+    s = s ^ (s << 13u32)
+    s = s ^ (s >> 17u32)
+    s = s ^ (s << 5u32)
+    s
+}
+
+fn drawn_between(mut s: u32, lo: f32, hi: f32) -> f32 { lo + (dice(mut s) % 65536u32).to_f32() / 65536.0f32 * (hi - lo) }
+
+fn drawn_three(mut s: u32, lo: f32, hi: f32) -> [f32; 3] {
+    let x = drawn_between(mut s, lo, hi)
+    let y = drawn_between(mut s, lo, hi)
+    let z = drawn_between(mut s, lo, hi)
+    [x, y, z]
+}
+
+/// FNV-1a over whole words.
+struct WordHash { of: u64 = 0xcbf2_9ce4_8422_2325u64 }
+
+fn WordHash.mix(mut h: WordHash, w: u32) { h.of = (h.of ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64) }
+
+fn WordHash.mix_wide(mut h: WordHash, w: u64) {
+    h.mix((w & 0xffff_ffffu64).to_u32())
+    h.mix((w >> 32u64).to_u32())
+}
+
+fn WordHash.mix_frame(mut h: WordHash, f: FrameBlock, at: u64, words: u64) { for i in 0u64..words { h.mix(frame_word_at(f, at + i * 4u64)) } }
+
+/// A camera that is turned by plain fractions, so that no sine is in it.
+fn drawn_clip(eye: pe_math.Vec3, a: f32, b: f32, wide: f32, near: f32, far: f32) -> pe_math.Mat4 {
+    let (ca, sa) = ((1.0f32 - a * a) / (1.0f32 + a * a), 2.0f32 * a / (1.0f32 + a * a))
+    let (cb, sb) = ((1.0f32 - b * b) / (1.0f32 + b * b), 2.0f32 * b / (1.0f32 + b * b))
+    let side = pe_math.vec3(ca, 0.0f32, sa)
+    let up = pe_math.vec3(sa * sb, cb, -(ca * sb))
+    let back = pe_math.vec3(-(sa * cb), sb, ca * cb)
+    let view = pe_math.Mat4.from_cols(
+        pe_math.vec4(side.x, up.x, back.x, 0.0f32), pe_math.vec4(side.y, up.y, back.y, 0.0f32), pe_math.vec4(side.z, up.z, back.z, 0.0f32),
+        pe_math.vec4(-side.dot(eye), -up.dot(eye), -back.dot(eye), 1.0f32),
+    )
+    let r = near / (far - near)
+    let proj = pe_math.Mat4.from_cols(
+        pe_math.vec4(1.3f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, 1.3f32 * wide, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, r, -1.0f32), pe_math.vec4(0.0f32, 0.0f32, r * far, 0.0f32),
+    )
+    proj.mul_mat4(view)
+}
+
+test "the air fills the frame as in the Rust renderer" {
+    let s = 0x2f6_e2b1u32
+    let all = WordHash {}
+    let (over, used) = (0u32, 0u32)
+    for case in 0u32..400u32 {
+        let counts = [0u64, 1u64, 7u64, 64u64, 65u64, 90u64, 300u64, 3u64]
+        let n = counts[(dice(mut s) % 8u32).to_u64()]
+        let spread = [40.0f32, 300.0f32, 2000.0f32][(dice(mut s) % 3u32).to_u64()]
+        let volumes = Vec.with_capacity<FogVolume>(n)
+        for _ in 0u64..n {
+            let c = drawn_three(mut s, -spread, spread)
+            let radii = drawn_three(mut s, 0.5f32, 60.0f32)
+            let density = drawn_between(mut s, -0.05f32, 1.0f32)
+            let scale = drawn_between(mut s, 1.0f32, 20.0f32)
+            let erosion = drawn_between(mut s, 0.0f32, 1.0f32)
+            let seed = dice(mut s)
+            let velocity = drawn_three(mut s, -2.0f32, 2.0f32)
+            let albedo = drawn_three(mut s, 0.0f32, 1.0f32)
+            volumes.push(FogVolume { center: [c[0u64], c[1u64] * 0.1f32, c[2u64]], radii, density, scale, erosion, seed, velocity, albedo, mist: dice(mut s) % 2u32 == 0u32 })
+        }
+        // Two that matter as much as each other.
+        if n > 70u64 { volumes[69u64] = volumes[3u64] }
+        let weather = AirWeather {}
+        weather.snow = drawn_between(mut s, 0.0f32, 1.0f32)
+        weather.lightning = drawn_between(mut s, 0.0f32, 1.0f32)
+        if dice(mut s) % 2u32 == 0u32 { weather.wetness = .Some(drawn_between(mut s, 0.0f32, 1.0f32)) }
+        if dice(mut s) % 2u32 == 0u32 { weather.snow_cover = .Some(drawn_between(mut s, 0.0f32, 1.0f32)) }
+
+        let f = FrameBlock.new()
+        let origin = pe_math.Vec3.zero()
+        if dice(mut s) % 2u32 != 0u32 {
+            let o = drawn_three(mut s, -8.0f32, 8.0f32)
+            origin = pe_math.vec3(std.f32.floor(o[0u64]) * 512.0f32, std.f32.floor(o[1u64]) * 512.0f32, std.f32.floor(o[2u64]) * 512.0f32)
+        }
+        let eye = pe_math.Vec3.from_array(drawn_three(mut s, -30.0f32, 30.0f32)).add(origin)
+        f.row(OFF_FRAME_ORIGIN, origin.extend(3.0f32))
+        f.row(OFF_FRAME_EYE, eye.extend(drawn_between(mut s, 0.0f32, 100.0f32)))
+        let ta = drawn_between(mut s, -3.0f32, 3.0f32)
+        let tb = drawn_between(mut s, -0.5f32, 0.5f32)
+        let far = drawn_between(mut s, 50.0f32, 4000.0f32)
+        if dice(mut s) % 9u32 != 0u32 { f.matrix(OFF_FRAME_CLIP, drawn_clip(eye, ta, tb, 1.7f32, 0.1f32, far)) }
+        f.row(OFF_FRAME_CLIP_PLANES, pe_math.vec4(0.1f32, far, 0.0f32, 0.0f32))
+        f.row(OFF_FRAME_VIEW, eye.add(pe_math.Vec3.from_array(drawn_three(mut s, -200.0f32, 200.0f32))).extend(0.0f32))
+        f.row(OFF_FRAME_WEATHER, pe_math.vec4(1.0f32, 0.5f32, drawn_between(mut s, 0.0f32, 1.0f32), 0.0f32))
+        let thin = drawn_between(mut s, -0.002f32, 0.004f32)
+        let even = drawn_between(mut s, 0.0f32, 0.0005f32)
+        let clear = dice(mut s) % 3u32 == 0u32
+        f.row(OFF_FRAME_AERIAL, pe_math.vec4(if clear { 0.0f32 } else { thin }, 40.0f32, 0.0f32, if clear { 0.0f32 } else { even }))
+        f.row(OFF_FRAME_SUN, pe_math.vec4(0.0f32, 1.0f32, 0.0f32, pe_math.f32_max(drawn_between(mut s, -1.0f32, 3.0f32), 0.0f32)))
+        f.word(OFF_FRAME_COUNTS + 8u64, dice(mut s) % 2u32)
+        f.word(OFF_FRAME_SETTINGS, dice(mut s) % 2u32)
+        f.word(OFF_FRAME_SETTINGS + 8u64, if dice(mut s) % 20u32 == 0u32 { 1u32 } else { 0u32 })
+        f.float(OFF_FRAME_AUX, if dice(mut s) % 20u32 == 0u32 { -1.0f32 } else { 0.5f32 })
+        f.fill_air(weather, volumes.view_of())
+        let lamps: Vec<art.RadianceLight> = []
+        for _ in 0u32..dice(mut s) % 6u32 {
+            let p = drawn_three(mut s, -300.0f32, 300.0f32)
+            let reach = drawn_between(mut s, 1.0f32, 40.0f32)
+            let scatter = drawn_between(mut s, -1.0f32, 1.0f32)
+            let watts = drawn_between(mut s, -1.0f32, 9.0f32)
+            lamps.push(art.RadianceLight { pos_radius: [p[0u64], p[1u64], p[2u64], reach], color_watts: [1.0f32, 1.0f32, 1.0f32, watts], direction: [0.0f32; 4], cone: [0.0f32, scatter, 0.0f32, 0.0f32] })
+        }
+        f.light_air(lamps.view_of())
+        f.reach_air(4u32)
+
+        let h = WordHash {}
+        h.mix_frame(f, OFF_FRAME_STORM, 4u64)
+        h.mix_frame(f, OFF_FRAME_AIR_COUNTS, 4u64)
+        h.mix_frame(f, OFF_FRAME_AIR, 64u64 * 16u64)
+        h.mix_frame(f, OFF_FRAME_AIR_REACH, 4u64)
+        all.mix_wide(h.of)
+        if n > FOG_VOLUMES { over += 1u32 }
+        if f.has_air() { used += 1u32 }
+    }
+    // From Rust at commit 01d63e8e: storm, air_counts, air and air_reach of all cases.
+    assert all.of == 18348510282868983649u64
+    assert over == 148u32 && used == 318u32
+}
+
+test "of too many volumes those stay that the camera is in or sees large" {
+    let volumes = Vec.new<FogVolume>()
+    // Eighty small ones far off, then a large cloud ahead and mist around the eye.
+    for i in 0u32..80u32 {
+        volumes.push(FogVolume { center: [500.0f32 + i.to_f32() * 10.0f32, 20.0f32, 0.0f32], radii: [2.0f32, 2.0f32, 2.0f32], density: 0.2f32, seed: i })
+    }
+    volumes.push(FogVolume { center: [0.0f32, 4.0f32, -12.0f32], radii: [8.0f32, 6.0f32, 8.0f32], density: 0.8f32, seed: 8001u32 })
+    volumes.push(FogVolume { center: [0.0f32, 2.0f32, 0.0f32], radii: [10.0f32, 5.0f32, 10.0f32], density: 0.5f32, seed: 8002u32, mist: true })
+    let eye = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+    let lens = Lens { eye, target: eye.sub(pe_math.Vec3.unit_z()), fov: 60.0f32, near: 0.1f32, far: 1000.0f32, width: 160u32, height: 90u32 }
+    let f = FrameBlock.new()
+    f.row(OFF_FRAME_EYE, eye.extend(0.0f32))
+    f.matrix(OFF_FRAME_CLIP, lens.sight().clip)
+    f.fill_air(AirWeather {}, volumes.view_of())
+    assert frame_word_at(f, OFF_FRAME_AIR_COUNTS).to_u64() == FOG_VOLUMES
+    let seeds = [frame_word_at(f, OFF_FRAME_AIR + i * 64u64 + 48u64) for i in 0u64..FOG_VOLUMES]
+    // The rest are the nearest, in the order of the list.
+    for i in 0u64..62u64 { assert seeds[i] == i.to_u32() }
+    assert seeds[62u64] == 8001u32 && seeds[63u64] == 8002u32
+}

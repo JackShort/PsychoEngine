@@ -1,0 +1,238 @@
+/// The passes of the air on the real card, with what the Rust renderer's programs gave for the same
+/// frames at commit 01d63e8e.
+namespace pe.ffi.wgpu
+
+/// Copies every texel of an image into a buffer, four numbers each.
+priv const COPY_FLAT: str = """
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3u) {
+  let size = textureDimensions(image);
+  if all(at.xy < size) { out[at.y * size.x + at.x] = textureLoad(image, at.xy, 0); }
+}
+"""
+priv const COPY_DEEP: str = """
+@group(0) @binding(0) var image: texture_3d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) at: vec3u) {
+  let size = textureDimensions(image);
+  if all(at < size) { out[(at.z * size.y + at.y) * size.x + at.x] = textureLoad(image, at, 0); }
+}
+"""
+
+/// Asks for all texels of an image as `request`. `deep` is 0 for a flat one.
+fn ask_texels(mut k: pe_render.Keeper, mut e: pe_gpu_abi.CommandEncoder, request: u32, of: pe_gpu_abi.ImageView, width: u32, height: u32, deep: u32) fails { pe_gpu_abi.AbiError } {
+    let layers = std.num.max(deep, 1u32)
+    let size = (width * height * layers).to_u64() * 16u64
+    let out = k.dev.create_buffer("texels", gpu.BufferDesc { size, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+    let pixels = k.dev.create_buffer("answer", gpu.BufferDesc { size, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+    let module = k.dev.create_shader_module("copy texels", if deep > 0u32 { COPY_DEEP } else { COPY_FLAT })?
+    let program = k.dev.create_compute_pipeline(0u32, module, "main", false)?
+    let image = pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: of.id, offset: 0u32, size: 0u32 }
+    let group = k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [image, whole(1u32, out)])?
+    e.begin_compute_pass("copy texels")
+    e.set_compute_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    let step = if deep > 0u32 { 4u32 } else { 8u32 }
+    e.dispatch_workgroups((width + step - 1u32) / step, (height + step - 1u32) / step, (layers + 3u32) / 4u32)
+    e.end_compute_pass()
+    e.copy_buffer_to_buffer(out, 0u32, pixels, 0u32, size.to_u32())
+    e.read_later(request, pixels, 0u32, size.to_u32())
+}
+
+/// A depth image with a pattern: far away at the top, and boxes before it.
+priv const DEPTH_PATTERN: str = """
+struct Out { @builtin(position) at: vec4f }
+@vertex fn cover(@builtin(vertex_index) i: u32) -> Out {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return Out(vec4f(uv * 2.0 - 1.0, 0.5, 1.0));
+}
+@fragment fn pattern(v: Out) -> @builtin(frag_depth) f32 {
+  let p = vec2u(v.at.xy);
+  let roll = ((p.x * 73u) ^ (p.y * 151u)) & 63u;
+  if p.y < 70u { return select(0.0, 0.0005, roll < 60u && p.x > 100u); }
+  return f32(64u + roll) / 65536.0;
+}
+@fragment fn blocks(v: Out) -> @builtin(frag_depth) f32 {
+  let p = vec2u(v.at.xy) / 8u;
+  return select(1.0, 0.35, ((p.x + p.y * 3u) % 5u) < 2u);
+}
+"""
+
+/// Draws `entry` of the pattern into every one of `views`.
+fn draw_depths(mut k: pe_render.Keeper, mut e: pe_gpu_abi.CommandEncoder, entry: str, views: [pe_gpu_abi.ImageView]) fails { pe_gpu_abi.AbiError } {
+    let module = k.dev.create_shader_module("depth pattern", DEPTH_PATTERN)?
+    let draw = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "depth pattern", vertex: module, vertex_entry: "cover", fragment: .Some(module), fragment_entry: entry.clone()
+        depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS })
+    })?
+    for i in 0u64..views.len() {
+        e.begin_wide_pass("depth pattern", [], .Some(pe_gpu_abi.PassDepth { view: views[i].id }), pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(draw)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+    }
+}
+
+/// The depth that `pattern` draws at a pixel.
+priv fn pattern_at(x: u32, y: u32) -> f32 {
+    let roll = ((x * 73u32) ^ (y * 151u32)) & 63u32
+    if y < 70u32 { return if roll < 60u32 && x > 100u32 { 0.0005f32 } else { 0.0f32 } }
+    (64u32 + roll).to_f32() / 65536.0f32
+}
+
+test "the depth pyramid holds the farthest depth of its tiles" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+        // Neither side is a whole number of tiles.
+        let (width, height) = (333u32, 201u32)
+        let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+        let module = k.dev.create_shader_module("visibility", pe_render.visibility_text()?)?
+        let programs = pe_render.PyramidPrograms.new(mut k.dev, module)?
+        let pyramid = pe_render.DepthPyramid.new(mut k, programs, width, height, depth)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        draw_depths(mut k, mut e, "pattern", [depth])?
+        pyramid.record_fine(mut e, programs, "depth pyramid")
+        pyramid.record_coarse(mut e, programs, "coarse depth pyramid")
+        ask_texels(mut k, mut e, 1u32, pyramid.fine, 42u32, 26u32, 0u32)?
+        ask_texels(mut k, mut e, 2u32, pyramid.coarse, 6u32, 4u32, 0u32)?
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        for step in [(1u32, 8u32, 42u32, 26u32), (2u32, 64u32, 6u32, 4u32)] {
+            let (request, tile, across, down) = step
+            let got = answer(ctx, request, (across * down).to_u64() * 4u64)
+            for y in 0u32..down {
+                for x in 0u32..across {
+                    let least = 1.0f32
+                    for j in 0u32..tile { for i in 0u32..tile {
+                        let (px, py) = (x * tile + i, y * tile + j)
+                        if px < width && py < height { least = pe_math.f32_min(least, pattern_at(px, py)) }
+                    } }
+                    assert std.f32.from_bits(got[(y * across + x).to_u64() * 4u64]) == least
+                }
+            }
+        }
+    }
+}
+
+/// The numbers of texels, as `ask_texels` left them.
+fn floats(words: Vec<u32>) -> Vec<f32> { [std.f32.from_bits(words[i]) for i in 0u64..words.len()] }
+
+/// The mean of each of the four numbers in a slice of `size` texels.
+fn mean_of(texels: Vec<f32>, start: u64, size: u64) -> [f32; 4] {
+    let sum = [0.0f64; 4]
+    for i in start..(start + size) { for j in 0u64..4u64 { sum[j] += texels[i * 4u64 + j].to_f64() } }
+    [(sum[0u64] / size.to_f64()).to_f32(), (sum[1u64] / size.to_f64()).to_f32(), (sum[2u64] / size.to_f64()).to_f32(), (sum[3u64] / size.to_f64()).to_f32()]
+}
+
+/// Whether two numbers are one, but for what the arithmetic of another card may do to them.
+fn alike(a: f32, b: f32) -> bool { std.f32.abs(a - b) <= 2e-3f32 * std.f32.abs(b) + 1e-5f32 }
+
+/// A camera over a plain, with haze, a cloud, two banks of mist and a lamp that lights the air.
+priv fn foggy_frame(seconds: f32, lamps: [art.RadianceLight], light: pe_render.LampLight) -> pe_render.FrameBlock {
+    let eye = pe_math.Vec3.new(0.0f32 + seconds * 2.0f32, 5.0f32, 30.0f32)
+    let lens = pe_render.Lens { eye, target: pe_math.Vec3.new(0.0f32, 4.0f32, 0.0f32), near: 0.1f32, far: 900.0f32, width: 320u32, height: 200u32, seconds }
+    let sun = pe_math.Vec3.new(0.6f32, 0.48f32, -0.64f32)
+    let sky = plain_sky(sun)
+    sky.aerial = pe_math.vec4(0.002f32, 60.0f32, 0.0f32, 0.0004f32)
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    let f = pe_render.still_frame(lens, sky, pe_render.Conditions {
+        exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(3.0f32, 0.2f32, 0.4f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray,
+    })
+    f.matrix(pe_render.OFF_FRAME_SUN_NEAR, pe_render.cascade_matrix(lens.target, sun, 40.0f32, 64u32, 74.0f32))
+    f.matrix(pe_render.OFF_FRAME_SUN_FAR, pe_render.cascade_matrix(lens.target, sun, 148.0f32, 64u32, 74.0f32))
+    light.enter(mut f)
+    f.fill_air(pe_render.AirWeather { lightning: 0.01f32 }, [
+        pe_render.FogVolume { center: [0.0f32, 6.0f32, 0.0f32], radii: [12.0f32, 6.0f32, 9.0f32], density: 0.3f32, scale: 5.0f32, seed: 77u32, velocity: [0.5f32, 0.0f32, 0.0f32] },
+        pe_render.FogVolume { center: [-20.0f32, 1.0f32, 10.0f32], radii: [15.0f32, 3.0f32, 20.0f32], density: 0.08f32, scale: 9.0f32, seed: 5u32, albedo: [0.9f32, 0.95f32, 1.0f32], mist: true },
+        pe_render.FogVolume { center: [30.0f32, 20.0f32, -250.0f32], radii: [60.0f32, 25.0f32, 40.0f32], density: 0.05f32, scale: 14.0f32, seed: 9u32 },
+    ])
+    f.light_air(lamps)
+    f.reach_air(24u32)
+    f
+}
+
+test "fog, shafts and lamps in the air look as in the Rust renderer" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(320u32, 200u32, 512u64 << 20u64)
+        let size: [u32; 3] = [32u32, 20u32, 24u32]
+        let texels = (size[0u64] * size[1u64] * size[2u64]).to_u64()
+        let depth_use = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 320u32, height: 200u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: depth_use }, pe_gpu_abi.VIEW_2D)?
+        let maps = k.image(.Rest, "sun", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: depth_use })?
+        let sun = k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+        let first = k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32 })?
+        let second = k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32 })?
+        let (_, clouds) = k.seen(.Rest, "no clouds", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let nodes = k.buffer(.Rest, "blank nodes", 48u64, gpu.BUF_STORAGE)?
+        let linear = pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR }
+        let smooth = k.dev.create_wide_sampler(linear)?
+        let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR, wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT] })?
+        let nearer = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL })?
+
+        let rows: Vec<art.RadianceLight> = [art.RadianceLight.point(pe_math.vec3(-6.0f32, 3.0f32, 14.0f32), 18.0f32, pe_math.vec3(1.0f32, 0.6f32, 0.3f32), 4000.0f32, 0.8f32)]
+        let lamps: Vec<pe_render.Lamp> = [pe_render.Lamp { id: "post", light: rows[0u64] }]
+        let light = pe_render.LampLight.new(mut k, lamps.view_of(), [], .Standard, false)?
+        light.assign(mut k, rows.view_of(), pe_math.Vec3.zero())?
+
+        let visibility = k.dev.create_shader_module("visibility", pe_render.visibility_text()?)?
+        let tiles = pe_render.PyramidPrograms.new(mut k.dev, visibility)?
+        let pyramid = pe_render.DepthPyramid.new(mut k, tiles, 320u32, 200u32, depth)?
+        let screen = k.dev.create_shader_module("image formation", pe_render.linked_text(pe_render.screen_text(), pe_render.TextOptions {})?)?
+        let programs = pe_render.FogPrograms.new(mut k.dev, screen)?
+        let grid = pe_render.FogGrid.new(mut k, size)?
+        let groups = grid.bind(mut k, programs, pe_render.FogInputs {
+            frame, sun, nearer, clouds, nodes, lamps: light.rows, cells: light.cells, atlas: light.shadows.atlas, book: light.shadows.book
+            profiles: light.shadows.profiles, tables: light.shadows.tables, smooth, tile
+        }, pyramid.coarse)?
+
+        // The first picture has no history and no depth to go by, the second one has both.
+        let one = foggy_frame(1.0f32, rows.view_of(), light)
+        let two = foggy_frame(1.5f32, rows.view_of(), light)
+        carry(mut two, one)
+        for i in 0u64..2u64 {
+            k.dev.queue_write_buffer(frame, 0u32, if i == 0u64 { one.bytes.view_of() } else { two.bytes.view_of() })?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            if i == 0u64 {
+                draw_depths(mut k, mut e, "pattern", [depth])?
+                draw_depths(mut k, mut e, "blocks", [first, second])?
+            }
+            pyramid.record_fine(mut e, tiles, "depth pyramid")
+            pyramid.record_coarse(mut e, tiles, "coarse depth pyramid")
+            grid.record(mut e, programs, groups, 1u64 - i, i == 1u64)
+            ask_texels(mut k, mut e, 1u32 + i.to_u32(), grid.seen, size[0u64], size[1u64], size[2u64])?
+            let _ = k.submit(e)?
+            send(ctx, mut k.dev)
+        }
+        // Means of slices, from the Rust renderer's programs at commit 01d63e8e. On the same card
+        // every texel agrees to the bit.
+        let expected: [(u32, u64, [f32; 4]); 8] = [
+            (0u32, 0u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32]), (0u32, 11u64, [0.003033163f32, 0.0019643547f32, 0.0011654635f32, 1.0f32])
+            (0u32, 17u64, [0.028402101f32, 0.025922302f32, 0.024649879f32, 0.8857528f32]), (0u32, 23u64, [0.049072526f32, 0.0467353f32, 0.04574523f32, 0.8851918f32])
+            (1u32, 5u64, [1.8106773e-6f32, 1.0660849e-6f32, 5.055219e-7f32, 1.0f32]), (1u32, 11u64, [0.002094967f32, 0.001380157f32, 0.0008465601f32, 1.0f32])
+            (1u32, 17u64, [0.029613767f32, 0.026958814f32, 0.02555058f32, 0.87882406f32]), (1u32, 23u64, [0.04939134f32, 0.04689657f32, 0.045774363f32, 0.87809837f32])
+        ]
+        let seen = [floats(answer(ctx, 1u32 + i, texels * 4u64)) for i in 0u32..2u32]
+        for row in expected {
+            let (picture, slice, means) = row
+            let got = mean_of(seen[picture.to_u64()], slice * 640u64, 640u64)
+            for j in 0u64..4u64 { assert alike(got[j], means[j]) }
+        }
+    }
+}
+
+fn word_of(f: pe_render.FrameBlock, at: u64) -> u32 { read_u32_le(f.bytes.view_of(), at) }
+
+/// What a picture takes over from the one before it, as far as the air reads it.
+fn carry(mut f: pe_render.FrameBlock, last: pe_render.FrameBlock) {
+    for i in 0u64..16u64 { f.word(pe_render.OFF_FRAME_PREVIOUS + i * 4u64, word_of(last, pe_render.OFF_FRAME_CLIP + i * 4u64)) }
+    for i in 0u64..3u64 { f.word(pe_render.OFF_FRAME_PREV_EYE + i * 4u64, word_of(last, pe_render.OFF_FRAME_EYE + i * 4u64)) }
+    f.float(pe_render.OFF_FRAME_PREV_EYE + 12u64, word_of(last, pe_render.OFF_FRAME_AIR_COUNTS + 8u64).to_f32())
+    f.word(pe_render.OFF_FRAME_AIR_REACH + 4u64, word_of(last, pe_render.OFF_FRAME_AIR_REACH))
+    f.word(pe_render.OFF_FRAME_SETTINGS + 4u64, 0u32)
+}

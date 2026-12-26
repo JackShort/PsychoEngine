@@ -1,0 +1,339 @@
+/// Fog in volumes, shafts of light in haze, and the light of lamps in both. A grid stands in front
+/// of the camera, finer up close: one pass works out what every cell scatters and mixes it with the
+/// frame before, a second one adds the cells up from the eye outwards.
+///
+/// `FrameBlock.fill_air`, `light_air` and `reach_air` fill what the shaders read of it in the
+/// frame, in this order. `FogGrid` holds the images and records the passes.
+///
+/// Port of `crates/render/src/medium.rs`, and of `Frame::atmosphere` in `lighting.rs`.
+namespace pe_render
+
+/// Volumes that a frame has room for.
+pub const FOG_VOLUMES: u64 = 64u64
+/// Air as near as this counts wherever the camera looks, in metres.
+priv const FOG_NEARBY: f32 = 320.0f32
+priv const FARTHEST: f32 = 3.4028235e38f32
+
+/// A bank of fog or a cloud that a camera can fly into: a ball of noise, pulled to three lengths.
+@derive(Copy, Eq, Show)
+pub struct FogVolume {
+    /// Middle and half axes in metres
+    pub center: [f32; 3] = [0.0f32, 28.0f32, 0.0f32]
+    pub radii: [f32; 3] = [18.0f32, 8.0f32, 12.0f32]
+    /// Most of the light that a metre takes away
+    pub density: f32 = 0.65f32
+    /// Metres from one puff to the next
+    pub scale: f32 = 6.0f32
+    pub erosion: f32 = 0.42f32
+    pub seed: u32 = 1u32
+    /// Metres that the whole moves in a second
+    pub velocity: [f32; 3] = [0.0f32; 3]
+    /// The colour that it scatters, linear
+    pub albedo: [f32; 3] = [0.991f32, 0.991f32, 1.0f32]
+    /// Mist lies flat, clouds billow.
+    pub mist: bool = false
+}
+
+pub fn FogVolume.origin(v: FogVolume, seconds: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(v.center).add(pe_math.Vec3.from_array(v.velocity).scale(seconds))
+}
+
+/// What of the weather lies in the air or on the ground.
+@derive(Copy, Eq, Show)
+pub struct AirWeather {
+    pub snow: f32 = 0.0f32
+    pub lightning: f32 = 0.0f32
+    /// `.None` takes the rain, which is the third number of the frame's weather.
+    pub wetness: Option<f32> = .None
+    /// `.None` takes `snow`.
+    pub snow_cover: Option<f32> = .None
+}
+
+/// The normals of the planes point inwards. `.None` if the frame has no matrix.
+priv fn view_planes(clip: pe_math.Mat4) -> Option<[pe_math.Vec4; 6]> {
+    if clip == pe_math.Mat4.zero() { return .None }
+    let t = clip.transpose()
+    let unit = |p: pe_math.Vec4| -> pe_math.Vec4 {
+        let len = p.truncate().length()
+        if len > 1e-6f32 { p.div(pe_math.Vec4.splat(len)) } else { pe_math.Vec4.zero() }
+    }
+    let w = t.w_axis
+    .Some([
+        unit(w.add(t.x_axis)), unit(w.sub(t.x_axis)), unit(w.add(t.y_axis)), unit(w.sub(t.y_axis)), unit(t.z_axis), unit(w.sub(t.z_axis)),
+    ])
+}
+
+priv fn FrameBlock.matrix_at(f: FrameBlock, at: u64) -> pe_math.Mat4 {
+    pe_math.Mat4.from_cols(f.row_at(at), f.row_at(at + 16u64), f.row_at(at + 32u64), f.row_at(at + 48u64))
+}
+
+priv fn FrameBlock.float_at(f: FrameBlock, at: u64) -> f32 { std.f32.from_bits(frame_word_at(f, at)) }
+
+priv fn FrameBlock.air_cell(mut f: FrameBlock, slot: u64, v: FogVolume, center: pe_math.Vec3, density: f32) {
+    let at = OFF_FRAME_AIR + slot * 64u64
+    f.row(at, center.extend(v.scale))
+    f.row(at + 16u64, pe_math.Vec3.from_array(v.radii).extend(density))
+    f.row(at + 32u64, pe_math.Vec3.from_array(v.albedo).extend(v.erosion))
+    f.words(at + 48u64, [v.seed, if v.mist { 1u32 } else { 0u32 }, 0u32, 0u32])
+}
+
+/// How much a volume matters to a picture: first by `tier`, then by the bits of its score, which
+/// is never negative, then by its place in the list.
+@derive(Copy)
+priv struct RankedFog { at: u64, tier: u32, score: u32 }
+
+priv fn RankedFog.before(a: RankedFog, b: RankedFog) -> bool {
+    if a.tier != b.tier { return a.tier > b.tier }
+    if a.score != b.score { return a.score > b.score }
+    a.at < b.at
+}
+
+/// Moves the entry at `at` down until none below it matters less, so that the first one always
+/// matters least.
+priv fn sink(mut best: [RankedFog; 64], at: u64, count: u64) {
+    let i = at
+    while true {
+        let least = i
+        for child in [2u64 * i + 1u64, 2u64 * i + 2u64] {
+            if child < count && best[least].before(best[child]) { least = child }
+        }
+        if least == i { return }
+        let held = best[i]
+        best[i] = best[least]
+        best[least] = held
+        i = least
+    }
+}
+
+/// The weather and the volumes of the air. The frame has to hold its camera, its rain and the
+/// origin of the world already. `volumes` are where they were when the level opened, and if there
+/// are more than a frame has room for, those that the camera is in or sees large come first.
+pub fn FrameBlock.fill_air(mut f: FrameBlock, weather: AirWeather, volumes: [FogVolume]) {
+    f.row(OFF_FRAME_STORM, pe_math.Vec4.new(
+        weather.snow, weather.lightning, weather.wetness ?? f.float_at(OFF_FRAME_WEATHER + 8u64), weather.snow_cover ?? weather.snow,
+    ))
+    let eye = f.row_at(OFF_FRAME_EYE)
+    let origin = f.row_at(OFF_FRAME_ORIGIN).truncate()
+    let count = volumes.len()
+    if count <= FOG_VOLUMES {
+        for i in 0u64..count { f.air_cell(i, volumes[i], volumes[i].origin(eye.w).add(origin), volumes[i].density) }
+        f.word(OFF_FRAME_AIR_COUNTS, count.to_u32())
+        return
+    }
+    let local = eye.truncate().sub(origin)
+    let planes = view_planes(f.matrix_at(OFF_FRAME_CLIP))
+    let best = [RankedFog { at: 0u64, tier: 0u32, score: 0u32 }; 64]
+    for i in 0u64..count {
+        let one = volumes[i].rank(i, eye.w, local, origin, planes)
+        if i < FOG_VOLUMES {
+            best[i] = one
+            if i + 1u64 == FOG_VOLUMES { for k in 0u64..(FOG_VOLUMES / 2u64) { sink(mut best, FOG_VOLUMES / 2u64 - 1u64 - k, FOG_VOLUMES) } }
+        } else if one.before(best[0u64]) {
+            best[0u64] = one
+            sink(mut best, 0u64, FOG_VOLUMES)
+        }
+    }
+    // They keep the order of the list, so that a cell changes only when a volume comes or goes.
+    let taken = [best[i].at for i in 0u64..FOG_VOLUMES]
+    taken.sort()
+    for slot in 0u64..FOG_VOLUMES {
+        let v = volumes[taken[slot]]
+        f.air_cell(slot, v, v.origin(eye.w).add(origin), pe_math.f32_max(v.density, 0.0f32))
+    }
+    f.word(OFF_FRAME_AIR_COUNTS, FOG_VOLUMES.to_u32())
+}
+
+priv fn FogVolume.rank(v: FogVolume, at: u64, seconds: f32, eye: pe_math.Vec3, origin: pe_math.Vec3, planes: Option<[pe_math.Vec4; 6]>) -> RankedFog {
+    let density = pe_math.f32_max(v.density, 0.0f32)
+    if density <= 0.0f32 { return RankedFog { at, tier: 0u32, score: 0u32 } }
+    let (center, radii) = (v.origin(seconds), pe_math.Vec3.from_array(v.radii))
+    let widest = pe_math.f32_max(radii.max_element(), 0.1f32)
+    let away = eye.sub(center)
+    let inside = away.div(radii.max(pe_math.Vec3.splat(1e-3f32))).length_squared() <= 1.0f32
+    let seen = true
+    if !inside {
+        if planes is .Some(all) {
+            let w = center.add(origin)
+            for p in all { if p.truncate().dot(w) + p.w < -widest { seen = false } }
+        }
+    }
+    let gap = pe_math.f32_max(away.length() - widest, 0.0f32)
+    let score = (widest / (gap + 1.0f32)) * pe_math.f32_min(density * widest, 4.0f32)
+    RankedFog { at, tier: if inside { 3u32 } else if seen { 2u32 } else { 1u32 }, score: std.f32.to_bits(score) }
+}
+
+/// How many lamps light the air, and how near one of them comes to the eye. `lamps` are all that
+/// the frame lights with, where it has them.
+pub fn FrameBlock.light_air(mut f: FrameBlock, lamps: [art.RadianceLight]) {
+    let eye = f.row_at(OFF_FRAME_EYE).truncate()
+    let (count, nearest) = (0u32, FARTHEST)
+    for i in 0u64..lamps.len() {
+        if lamps[i].cone[1u64] <= 0.0f32 || lamps[i].color_watts[3u64] <= 0.0f32 { continue }
+        let at = lamps[i].pos_radius
+        count += 1u32
+        nearest = pe_math.f32_min(nearest, eye.distance(pe_math.vec3(at[0u64], at[1u64], at[2u64])) - at[3u64])
+    }
+    f.word(OFF_FRAME_AIR_COUNTS + 4u64, count)
+    f.float(OFF_FRAME_AIR_REACH + 12u64, nearest)
+}
+
+/// A distance rounded down to one of `parts` steps between powers of two, or up if `parts` is
+/// negative. Never finer than a metre.
+priv fn coarser(d: f32, parts: f32) -> f32 {
+    let step = pe_math.f32_max(std.f32.exp2(std.f32.floor(std.f32.log2(pe_math.f32_max(d, 1.0f32)))) / std.f32.abs(parts), 1.0f32)
+    if parts < 0.0f32 { std.f32.ceil(d / step) * step } else { std.f32.floor(d / step) * step }
+}
+
+/// Where the grid begins and ends, and whether the frame has any use for it. Needs what the two
+/// functions above write, the haze and sun of the sky and the count of lamps in the frame. `slices`
+/// are those of the grid.
+pub fn FrameBlock.reach_air(mut f: FrameBlock, slices: u32) {
+    if f.float_at(OFF_FRAME_AUX) < 0.0f32 || frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) != 0u32 || slices < 2u32 { return }
+    let count = frame_word_at(f, OFF_FRAME_AIR_COUNTS).to_u64()
+    let aerial = f.row_at(OFF_FRAME_AERIAL)
+    let haze = pe_math.f32_clamp((aerial.w + 0.5f32 * aerial.x) * 510.0f32, 0.0f32, 1.0f32)
+    let shafts = haze > 0.01f32 && (f.float_at(OFF_FRAME_SUN + 12u64) > 0.01f32 || frame_word_at(f, OFF_FRAME_COUNTS + 8u64) > 0u32)
+    if count == 0u64 && !shafts { return }
+    let near = if frame_word_at(f, OFF_FRAME_SETTINGS) != 0u32 { 96.0f32 } else { 144.0f32 }
+    let eye = f.row_at(OFF_FRAME_EYE).truncate()
+    let (first, last) = (FARTHEST, 0.0f32)
+    if shafts {
+        // Shafts show where the sun's maps lie, which is about the point the camera looks at, and
+        // around lamps.
+        let ahead = eye.distance(f.row_at(OFF_FRAME_VIEW).truncate()) - near
+        first = if f.float_at(OFF_FRAME_AIR_REACH + 12u64) < near { 0.0f32 } else { pe_math.f32_max(ahead, 0.0f32) }
+        last = near + pe_math.f32_clamp(ahead, 0.0f32, near * 0.5f32) + pe_math.f32_max(ahead - near * 0.5f32, 0.0f32)
+    }
+    let planes = view_planes(f.matrix_at(OFF_FRAME_CLIP))
+    for i in 0u64..count {
+        let center = f.row_at(OFF_FRAME_AIR + i * 64u64).truncate()
+        let radii = f.row_at(OFF_FRAME_AIR + i * 64u64 + 16u64).truncate()
+        let away = eye.sub(center).abs()
+        let gap = away.sub(radii).max(pe_math.Vec3.zero()).length()
+        // A bank far off counts only while the camera sees it, so that it takes nothing from the
+        // others.
+        if gap < FOG_NEARBY || in_view(planes, center, radii) {
+            first = pe_math.f32_min(first, gap)
+            last = pe_math.f32_max(last, away.length() + radii.max_element())
+        }
+    }
+    if last <= 0.0f32 { return }
+    // In steps, because a grid that changes blurs its history.
+    let start = pe_math.f32_min(coarser(first, 8.0f32), 16384.0f32)
+    let far = pe_math.f32_max(f.float_at(OFF_FRAME_CLIP_PLANES + 4u64), FOG_NEARBY)
+    let end = pe_math.f32_clamp(coarser(pe_math.f32_min(last, far), -16.0f32), start + 8.0f32, 32768.0f32)
+    f.float(OFF_FRAME_AIR_REACH, start)
+    f.word(OFF_FRAME_AIR_COUNTS + 8u64, end.to_u32())
+    f.word(OFF_FRAME_AIR_COUNTS + 12u64, 1u32)
+}
+
+priv fn in_view(planes: Option<[pe_math.Vec4; 6]>, center: pe_math.Vec3, radii: pe_math.Vec3) -> bool {
+    let .Some(all) = planes else { return true }
+    for p in all { if p.truncate().dot(center) + p.w < -(p.truncate().abs().dot(radii)) { return false } }
+    true
+}
+
+/// Whether the frame has air to work out, which `reach_air` decides.
+pub fn FrameBlock.has_air(f: FrameBlock) -> bool { frame_word_at(f, OFF_FRAME_AIR_COUNTS + 12u64) != 0u32 }
+
+/// What the passes are made of. It does not hang on the size of the grid.
+@derive(Copy)
+pub struct FogPrograms {
+    inject: pe_gpu_abi.ComputePipeline
+    integrate: pe_gpu_abi.ComputePipeline
+}
+
+/// `screen` is made of `screen_text`.
+pub fn FogPrograms.new(mut d: pe_gpu_abi.GpuDevice, screen: pe_gpu_abi.ShaderModule) -> FogPrograms fails { pe_gpu_abi.AbiError } {
+    FogPrograms {
+        inject: d.create_compute_pipeline(0u32, screen, "inject_medium", false)?
+        integrate: d.create_compute_pipeline(0u32, screen, "integrate_medium", false)?
+    }
+}
+
+pub struct FogGrid {
+    /// The light that comes from every cell up to it, and the share that passes through them all.
+    /// The picture is put together with it, and so are glass and particles.
+    pub seen: pe_gpu_abi.ImageView
+    /// What the cells scatter. The two take turns, so that each can read the other.
+    scatter: [pe_gpu_abi.ImageView; 2]
+    /// Cells across, up and away from the eye
+    pub size: [u32; 3]
+}
+
+/// `size` is what `QualityTier.froxels` gives.
+pub fn FogGrid.new(mut k: Keeper, size: [u32; 3]) -> FogGrid fails { KeepError, pe_gpu_abi.AbiError } {
+    let cells = pe_gpu_abi.ImageDesc {
+        width: size[0u64], height: size[1u64], layers: size[2u64]
+        format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE, dimension: pe_gpu_abi.TEX_3D
+    }
+    let (_, a) = k.seen(.Rest, "froxel scatter A", cells, pe_gpu_abi.VIEW_3D)?
+    let (_, b) = k.seen(.Rest, "froxel scatter B", cells, pe_gpu_abi.VIEW_3D)?
+    let (_, seen) = k.seen(.Rest, "local volumetric lighting", cells, pe_gpu_abi.VIEW_3D)?
+    FogGrid { seen, scatter: [a, b], size }
+}
+
+/// What lights the air.
+pub struct FogInputs {
+    pub frame: pe_gpu_abi.Buffer
+    /// The nearest two maps of the sun, and the sampler that compares with them
+    pub sun: pe_gpu_abi.ImageView
+    pub nearer: pe_gpu_abi.Sampler
+    /// The shadow that clouds throw, or a small image
+    pub clouds: pe_gpu_abi.ImageView
+    /// The tree of boxes for rays, `Transport::acceleration`
+    pub nodes: pe_gpu_abi.Buffer
+    pub lamps: pe_gpu_abi.Buffer
+    /// The words that say which lamps reach a place
+    pub cells: pe_gpu_abi.Buffer
+    pub atlas: pe_gpu_abi.ImageView
+    pub book: pe_gpu_abi.Buffer
+    pub profiles: pe_gpu_abi.ImageView
+    pub tables: pe_gpu_abi.Buffer
+    /// Between texels, up to the edge
+    pub smooth: pe_gpu_abi.Sampler
+    /// Between texels, around the edge
+    pub tile: pe_gpu_abi.Sampler
+}
+
+/// The groups for each of the two frames that take turns, and what hides the air of a frame.
+pub struct FogGroups {
+    inject: [pe_gpu_abi.BindGroup; 2]
+    integrate: [pe_gpu_abi.BindGroup; 2]
+    /// Without a depth to go by, and with it
+    behind: [pe_gpu_abi.BindGroup; 2]
+}
+
+/// `farthest` is `DepthPyramid.coarse` of the picture.
+pub fn FogGrid.bind(g: FogGrid, mut k: Keeper, p: FogPrograms, of: FogInputs, farthest: pe_gpu_abi.ImageView) -> FogGroups fails { KeepError, pe_gpu_abi.AbiError } {
+    let (cs, groups) = (pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, Vec.new<pe_gpu_abi.BindGroup>())
+    for i in 0u64..2u64 {
+        groups.push(k.dev.create_bind_group(p.inject.id, cs, 0u32, [
+            whole(0u32, of.frame), sampler(4u32, of.smooth), view(8u32, of.sun), whole(13u32, of.nodes), sampler(23u32, of.tile),
+            whole(28u32, of.lamps), whole(29u32, of.cells), view(30u32, g.scatter[i]), view(32u32, g.scatter[1u64 - i]), view(33u32, of.atlas),
+            sampler(34u32, of.nearer), whole(44u32, of.book), view(45u32, of.profiles), whole(46u32, of.tables), view(47u32, of.clouds),
+        ])?)
+        groups.push(k.dev.create_bind_group(p.integrate.id, cs, 0u32, [whole(0u32, of.frame), view(30u32, g.seen), view(32u32, g.scatter[i])])?)
+    }
+    let nothing = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED }
+    let (_, open) = k.seen(.Rest, "nothing in front of the air", nothing, pe_gpu_abi.VIEW_2D)?
+    FogGroups {
+        inject: [groups[0u64], groups[2u64]]
+        integrate: [groups[1u64], groups[3u64]]
+        behind: [k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, open)])?, k.dev.create_bind_group(p.inject.id, cs, 1u32, [view(0u32, farthest)])?]
+    }
+}
+
+/// Only for a frame that `has_air`. `turn` changes between 0 and 1 from picture to picture.
+/// `depth_first` says that the pyramid holds the depth of this picture: any other hides air that
+/// this one shows.
+pub fn FogGrid.record(g: FogGrid, mut e: pe_gpu_abi.CommandEncoder, p: FogPrograms, groups: FogGroups, turn: u64, depth_first: bool) {
+    let (x, y, z) = (g.size[0u64], g.size[1u64], g.size[2u64])
+    e.begin_compute_pass("volumetric inject")
+    e.set_compute_pipeline(p.inject)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, groups.inject[turn], [])
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, groups.behind[if depth_first { 1u64 } else { 0u64 }], [])
+    e.dispatch_workgroups((x + 3u32) / 4u32, (y + 3u32) / 4u32, (z + 3u32) / 4u32)
+    e.end_compute_pass()
+    run_over(mut e, "volumetric integrate", p.integrate, groups.integrate[turn], (x + 7u32) / 8u32, (y + 7u32) / 8u32)
+}

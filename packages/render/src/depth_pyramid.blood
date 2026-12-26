@@ -1,0 +1,64 @@
+/// The farthest depth of every 8 by 8 pixels of a picture, and of every 64 by 64. What lies
+/// behind it is hidden, so models, lamps and the air ask it before they work anything out.
+///
+/// Port of the images `hiz` and `wide` in `crates/render/src/render.rs` and of the passes that
+/// fill them.
+namespace pe_render
+
+/// The shader of what is left out of a picture: `depth_mip` and `depth_wide` are in it.
+pub fn visibility_text() -> str fails { ShaderError } { linked_text(WGSL_VISIBILITY, TextOptions {})? }
+
+/// What the passes are made of. It does not hang on the size of the picture.
+@derive(Copy)
+pub struct PyramidPrograms {
+    fine: pe_gpu_abi.ComputePipeline
+    coarse: pe_gpu_abi.ComputePipeline
+}
+
+/// `visibility` is made of `visibility_text`.
+pub fn PyramidPrograms.new(mut d: pe_gpu_abi.GpuDevice, visibility: pe_gpu_abi.ShaderModule) -> PyramidPrograms fails { pe_gpu_abi.AbiError } {
+    PyramidPrograms {
+        fine: d.create_compute_pipeline(0u32, visibility, "depth_mip", false)?
+        coarse: d.create_compute_pipeline(0u32, visibility, "depth_wide", false)?
+    }
+}
+
+/// Both images hold what was recorded last, in the frames after it too.
+pub struct DepthPyramid {
+    /// One texel for 8 by 8 pixels
+    pub fine: pe_gpu_abi.ImageView
+    /// One texel for 64 by 64 pixels
+    pub coarse: pe_gpu_abi.ImageView
+    fine_image: pe_gpu_abi.Image
+    coarse_image: pe_gpu_abi.Image
+    fine_group: pe_gpu_abi.BindGroup
+    coarse_group: pe_gpu_abi.BindGroup
+}
+
+/// `depth` has `width` by `height` pixels, and may be the only thing that a pass writes.
+pub fn DepthPyramid.new(mut k: Keeper, p: PyramidPrograms, width: u32, height: u32, depth: pe_gpu_abi.ImageView) -> DepthPyramid fails { KeepError, pe_gpu_abi.AbiError } {
+    let of = |tile: u32| -> pe_gpu_abi.ImageDesc {
+        pe_gpu_abi.ImageDesc {
+            width: (width + tile - 1u32) / tile, height: (height + tile - 1u32) / tile
+            format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+        }
+    }
+    let (fine_image, fine) = k.seen(.Rest, "visibility depth", of(8u32), pe_gpu_abi.VIEW_2D)?
+    let (coarse_image, coarse) = k.seen(.Rest, "coarse visibility depth", of(64u32), pe_gpu_abi.VIEW_2D)?
+    DepthPyramid {
+        fine, coarse, fine_image, coarse_image
+        fine_group: k.dev.create_bind_group(p.fine.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(6u32, depth), view(7u32, fine)])?
+        coarse_group: k.dev.create_bind_group(p.coarse.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(5u32, fine), view(7u32, coarse)])?
+    }
+}
+
+/// From the depth of a picture. A frame that draws its depth first calls it `"depth pyramid"` and
+/// goes on with `record_coarse`. Any other calls it `"occlusion history"` at the end, for the next.
+pub fn DepthPyramid.record_fine(d: DepthPyramid, mut e: pe_gpu_abi.CommandEncoder, p: PyramidPrograms, name: str) {
+    run_over(mut e, name, p.fine, d.fine_group, (d.fine_image.width + 7u32) / 8u32, (d.fine_image.height + 7u32) / 8u32)
+}
+
+/// From what `record_fine` left, in this frame or in the one before.
+pub fn DepthPyramid.record_coarse(d: DepthPyramid, mut e: pe_gpu_abi.CommandEncoder, p: PyramidPrograms, name: str) {
+    run_over(mut e, name, p.coarse, d.coarse_group, (d.coarse_image.width + 7u32) / 8u32, (d.coarse_image.height + 7u32) / 8u32)
+}
