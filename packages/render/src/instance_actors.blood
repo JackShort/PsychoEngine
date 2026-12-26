@@ -1,0 +1,449 @@
+/// What the lists of a picture are made from: models as pieces with bounds, the actors that show them,
+/// and where the world says that these are.
+///
+/// Whoever reads model files fills `DrawModel`, whoever knows the materials fills `PiecePaint`, and the
+/// running world gives an `ActorState` for each picture. What a skeleton, a blend shape or a
+/// simulation moves comes as a `PosedPiece`. Boxes for bounced light, instances of the traced scene
+/// and the rows of layered shading are made elsewhere and are not among these.
+namespace pe_render
+
+/// Which form of grown hair a piece is. The cards always draw and cast its shadow. Up close the
+/// strands draw over them.
+@derive(Copy, Eq, Show)
+pub enum HairForm { None, Cards, Strands }
+
+/// A piece of a model: what one draw shows.
+@derive(Copy)
+pub struct ModelPiece {
+    /// First index, counted from where the model begins, and index count.
+    pub first: u32
+    pub count: u32
+    /// Its box at rest, in the units of the model.
+    pub rest: PieceBox
+    pub wind: Option<art.VisualWind> = .None
+    /// Whether joints move it.
+    pub skinned: bool = false
+    /// Whether one joint alone carries each triangle.
+    pub one_joint: bool = false
+    /// Whether anything but the actor itself can move it: a node, joints or blend shapes.
+    pub posed: bool = false
+    pub hair: HairForm = .None
+    /// Whether the alpha of a vertex can make a hole.
+    pub low_alpha: bool = false
+    /// Of glass. Without a depth it goes by its box.
+    pub depth: Option<GlassDepth> = .None
+    pub panes: Option<GlassPanes> = .None
+    /// Which of the model's glass parts are its own, from the first to the end.
+    pub parts: [u32; 2] = [0u32; 2]
+}
+
+/// Finer triangles of a model, which are loaded when it is large on the screen.
+pub struct ModelDetail {
+    pub page: u32
+    /// Pixels from which it shows them.
+    pub threshold: f32
+    /// Of every piece, first index and index count.
+    pub ranges: Vec<[u32; 2]>
+}
+
+/// A coarser level of these. It shows below so many pixels.
+pub struct ModelStep {
+    pub below: f32
+    pub ranges: Vec<[u32; 2]>
+}
+
+pub struct DrawModel {
+    pub pieces: Vec<ModelPiece>
+    pub glass: Vec<GlassPart>
+    pub detail: Option<ModelDetail> = .None
+    pub steps: Vec<ModelStep>
+    /// Whether it has a skeleton.
+    pub rigged: bool = false
+    /// Pixels from which hair shows its strands. Zero without any.
+    pub strand_pixels: f32 = 0.0f32
+    /// Where its indices begin. `None` until they are there.
+    pub base: Option<u32> = .None
+    /// Where those of its detail begin, if that is loaded.
+    pub loaded: Option<u32> = .None
+    /// Whether its coarse form is loaded like a detail and can go again.
+    pub leaves: bool = false
+    /// While its cloth or its strands are still being prepared.
+    pub fitting: bool = false
+    pub tying: bool = false
+}
+
+pub fn DrawModel.of(move pieces: Vec<ModelPiece>) -> DrawModel {
+    DrawModel { pieces, glass: [], steps: [], base: .Some(0u32) }
+}
+
+/// The level of its detail at this size on the screen, counted from one, and zero for the finest.
+/// `last` is what it drew before: it stays until the size is clearly past it.
+pub fn DrawModel.step(m: DrawModel, pixels: f32, last: u8) -> u8 {
+    let i = m.steps.len()
+    while i > 0u64 {
+        i -= 1u64
+        if pixels < m.steps[i].below * (if i < last.to_u64() { 1.0f32 } else { 0.82f32 }) { return i.to_u8() + 1u8 }
+    }
+    0u8
+}
+
+/// Where a piece lies on the detail page at one of the levels.
+pub fn DrawModel.range(m: DrawModel, step: u8, piece: u64) -> [u32; 2] {
+    if step == 0u8 {
+        return match m.detail { .Some(d) => d.ranges[piece], .None => [0u32; 2] }
+    }
+    m.steps[step.to_u64() - 1u64].ranges[piece]
+}
+
+/// Whether its pieces lie where their actor is, so that what was found out about one that rests stays
+/// true.
+fn DrawModel.stays(m: DrawModel) -> bool {
+    if m.rigged || m.strand_pixels > 0.0f32 { return false }
+    for p in m.pieces { if p.posed || p.skinned || p.hair != .None { return false } }
+    true
+}
+
+/// How a piece looks, from its material and its part. What the actor adds changes from picture to
+/// picture and is laid over it then.
+@derive(Copy)
+pub struct PiecePaint {
+    /// Linear, of the part and of the material
+    pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub color: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub opacity: f32 = 1.0f32
+    /// Light of the material, and how much of its colour the part gives off
+    pub glow: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub power: f32 = 0.0f32
+    /// The least alpha that shows
+    pub cutoff: f32 = 0.0f32
+    pub roughness: f32 = 0.5f32
+    pub metallic: f32 = 0.0f32
+    pub wetness: f32 = 1.0f32
+    pub repeat: f32 = 1.0f32
+    pub uv: [f32; 4] = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    /// Whether it blends with what is behind it
+    pub blend: bool = false
+    pub texture: Option<u32> = .None
+    /// Lit by the picture of a camera in the game, which `glow_map` then names
+    pub screen: bool = false
+    pub emissive: Option<u32> = .None
+    pub glow_map: u32 = NO_TEXTURE
+    /// Maps that are read where the colour map is
+    pub relief: Option<u32> = .None
+    pub second: Option<u32> = .None
+    /// Of a material program: its number, its row of values, flags, and how far it moves vertices
+    pub custom: [u32; 4] = [0u32; 4]
+    /// All of its values as one number
+    pub params: u64 = 0u64
+    /// Whether it moves its vertices, cuts holes, and does so with the built-in test
+    pub bulges: bool = false
+    pub custom_masked: bool = false
+    pub masked_blend: bool = false
+    /// Metres by which its relief lifts the surface, and by which its program can move it
+    pub displaces: f32 = 0.0f32
+    pub swells: f32 = 0.0f32
+    pub family: u32 = 0u32
+    pub weight: f32 = 0.0f32
+    /// Roughness of the clear layer
+    pub lobe: f32 = 0.0f32
+    /// The shading as the shaders read it, with the wind: bits 8 and up
+    pub bits: u32 = 0u32
+    pub wind: bool = false
+    /// Which of the `PIECE_PROGRAMS` shades it, and whether its material may write the thin buffer
+    pub program: u32 = 0u32
+    pub deferred: bool = false
+    /// Light that passes, and how much of a piece shows its own colour then
+    pub transmission: f32 = 0.0f32
+    pub seen: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    /// Whether it is told to cast no shadow
+    pub shadowless: bool = false
+}
+
+/// The paint of a plain look, as a picture has it that stands alone.
+pub fn PiecePaint.of_look(l: Look) -> PiecePaint {
+    let texture: Option<u32> = if l.texture == NO_TEXTURE { .None } else { .Some(l.texture) }
+    PiecePaint {
+        color: l.color, opacity: l.opacity, glow: l.glow, cutoff: l.cutoff, roughness: l.roughness, metallic: l.metallic
+        wetness: l.wetness, repeat: l.repeat, uv: l.uv.to_array(), texture, family: l.coat & 7u32, bits: l.coat << 8u32
+    }
+}
+
+/// How much of a shadow a piece casts. Glass that lets four fifths of the light through casts none:
+/// that is what clear glass loses at its faces, and a faint tint. From there the shadow deepens evenly.
+fn PiecePaint.shade(p: PiecePaint, color: pe_math.Vec3) -> f32 {
+    if p.shadowless { return 0.0f32 }
+    let blocked = 1.0f32
+    if p.transmission > 0.0f32 {
+        let depth = 0.18f32 + (0.43f32 - 0.18f32) * p.weight
+        let c = color.mul(p.seen)
+        let r = std.f32.pow(pe_math.f32_clamp(c.x, 0.05f32, 0.995f32), depth)
+        let g = std.f32.pow(pe_math.f32_clamp(c.y, 0.05f32, 0.995f32), depth)
+        let b = std.f32.pow(pe_math.f32_clamp(c.z, 0.05f32, 0.995f32), depth)
+        blocked = 1.0f32 - p.transmission * (0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+    }
+    pe_math.f32_max(1.0f32 - (1.0f32 - blocked) / 0.8f32, 0.0f32)
+}
+
+/// Where an actor is in a picture and what is laid over its looks. The caller blends two ticks.
+@derive(Copy)
+pub struct ActorState {
+    /// Whether the world knows it. Without that it stands as its scene has it.
+    pub known: bool = true
+    pub scale: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub rotation: pe_math.Quat = pe_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    pub translation: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub visible: bool = true
+    /// Linear
+    pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    pub emission: f32 = 1.0f32
+    pub opacity: f32 = 1.0f32
+    /// Whether an animation moves it. It then never rests.
+    pub animated: bool = false
+    /// Which of the first 32 pieces of every part show
+    pub sections: u32 = std.u32.MAX
+    /// Metres to add to the distance by which its see-through pieces are sorted
+    pub sort_offset: f32 = 0.0f32
+    pub wear: ActorWear = ActorWear {}
+    /// While it is broken, the version of where its pieces lie
+    pub pieces: Option<u64> = .None
+}
+
+/// A piece that something else than its actor moves.
+@derive(Copy)
+pub struct PosedPiece {
+    pub place: pe_math.Mat4
+    /// Its box in the world, without the wind.
+    pub bounds: PieceBox
+    /// Metres that its simulation can take it out of that.
+    pub travel: f32 = 0.0f32
+    /// Its first joint in the table of joints, counted from one, or 0.
+    pub joints: u32 = 0u32
+    /// Its row in the table of blend shapes, as `refs[3]` holds it, or 0.
+    pub morph: u32 = 0u32
+    /// Whether that row is one of the simulation.
+    pub simulated: bool = false
+    /// Its joints and shapes as one number, see `pose_number`.
+    pub pose: u64 = 0u64
+}
+
+/// One number for all matrices of a skin. A crowd has tens of thousands in a picture. So each column has
+/// a lane of its own, and none waits for another.
+pub fn pose_number(joints: [pe_math.Mat4]) -> u64 {
+    let lanes: [u64; 4] = [0x9e37_79b9_7f4a_7c15u64, 0x3c6e_f372_fe94_f82au64, 0xdaa6_6d2c_7ddf_743fu64, 0x78dd_e6e5_fd29_f054u64]
+    for i in 0u64..joints.len() {
+        let m = joints[i]
+        lanes[0u64] = pose_lane(lanes[0u64], m.x_axis)
+        lanes[1u64] = pose_lane(lanes[1u64], m.y_axis)
+        lanes[2u64] = pose_lane(lanes[2u64], m.z_axis)
+        lanes[3u64] = pose_lane(lanes[3u64], m.w_axis)
+    }
+    let all = ShadowFold {}
+    for k in 0u64..4u64 { all.word(lanes[k]) }
+    all.value
+}
+
+@inline
+priv fn pose_lane(lane: u64, c: pe_math.Vec4) -> u64 {
+    let a = (lane ^ (std.f32.to_bits(c.x).to_u64() | (std.f32.to_bits(c.y).to_u64() << 32u64))).wrapping_mul(0xff51_afd7_ed55_8ccdu64)
+    let b = a ^ (a >> 32u64)
+    let d = (b ^ (std.f32.to_bits(c.z).to_u64() | (std.f32.to_bits(c.w).to_u64() << 32u64))).wrapping_mul(0xff51_afd7_ed55_8ccdu64)
+    d ^ (d >> 32u64)
+}
+
+/// A piece as it is drawn, whether it is in view or not.
+@derive(Copy)
+struct MadePiece {
+    /// With its place as that of the last picture, and glowing steadily.
+    row: ObjectRow
+    /// Where its baked light lies while it stands like this, or 0.
+    light: u32
+    start: u32
+    count: u32
+    program: u32
+    masked: bool
+    deferred: bool
+    /// Drawn after everything solid.
+    clear: bool
+    /// Gathers in the map of soft shadows.
+    haze: bool
+    /// Glass whose thin panes may draw one side for both.
+    flat: bool
+    foliage: bool
+    strand: bool
+    wind: bool
+    bulges: bool
+    custom_masked: bool
+    shadow_masked: bool
+    shadow_master: u32
+    family: u64
+    weight: f32
+    roughness: f32
+    /// How much of a shadow it casts.
+    shade: f32
+    glow_map: u32
+    texture: Option<u32>
+    emissive: Option<u32>
+    relief: Option<u32>
+    second: Option<u32>
+    /// Of all that shapes its shadow, but for the wind and what bends it. `place` also leaves out the
+    /// mesh of its detail level.
+    place: u64
+    stamp: u64
+}
+
+/// What is known of a piece from picture to picture.
+@derive(Copy)
+struct PieceState {
+    place: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Where it was in the last picture that drew it.
+    previous: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Its box in still air, in the wind of this picture, and there with the plants pressed down.
+    still: PieceBox = PieceBox {}
+    bounds: PieceBox = PieceBox {}
+    reach: PieceBox = PieceBox {}
+    glow: GlowWatch = GlowWatch {}
+    stir: Stir = Stir {}
+    /// Of an actor that rests: whether `made` is up to date, and whether the piece shows at all.
+    ready: bool = false
+    shows: bool = false
+}
+
+/// Where the indices of a part begin: those of its model, and those of its detail and which level of
+/// that, if it shows it.
+@derive(Copy, Eq)
+struct MadeFor {
+    base: u32 = 0u32
+    page: Option<u32> = .None
+    step: u8 = 0u8
+}
+
+pub struct ActorPart {
+    /// Which of the models.
+    pub model: u32
+    /// Where it is on its actor.
+    pub local: pe_math.Mat4
+    /// One for each piece of the model. If its coarser levels wear something else, those of all levels one
+    /// after the other. The last are then also those of the model without its detail.
+    pub paints: Vec<PiecePaint>
+    pub shown: bool = true
+    pub casts: bool = true
+    pub shadow_only: bool = false
+    pub decals: bool = true
+    pub sort_offset: f32 = 0.0f32
+    /// What the player holds, which another camera may draw.
+    pub held: bool = false
+    pub sections: u32 = std.u32.MAX
+    /// Of a model that can break: whether this is it whole or broken.
+    pub broken: Option<bool> = .None
+    /// Of each piece its number among those that are drawn as clusters. Empty if none is.
+    pub jobs: Vec<Option<u32>> = Vec.new<Option<u32>>()
+    /// Where its baked light lies, or 0, and where each piece stood when that was made.
+    pub baked: u32 = 0u32
+    pub baked_at: Vec<pe_math.Mat4> = Vec.new<pe_math.Mat4>()
+    pieces: Vec<PieceState> = Vec.new<PieceState>()
+    made: Vec<MadePiece> = Vec.new<MadePiece>()
+    drawn: bool = false
+    /// Whether it shows its detail, and which level of that.
+    high: bool = false
+    step: u8 = 0u8
+    /// How far hair has turned from cards to strands.
+    strands: f32 = 0.0f32
+    /// Whether its glass bends the scene.
+    refracts: bool = false
+    /// All that shapes its shadow as it was in the last picture, with and without its detail, and how
+    /// long it counts as moving after a change.
+    stamp: u64 = 0u64
+    place_stamp: u64 = 0u64
+    stamped: bool = false
+    dynamic_left: u8 = 0u8
+    /// The picture that last had a piece of it among the moving casters of the sun, or 0.
+    moved: u32 = 0u32
+    /// Whether the boxes and `made` are kept, whether wind changes them, and what they were made for.
+    kept: bool = false
+    sways: bool = false
+    bounds: PieceBox = PieceBox {}
+    made_for: MadeFor = MadeFor {}
+}
+
+pub fn ActorPart.new(model: u32, local: pe_math.Mat4, move paints: Vec<PiecePaint>) -> ActorPart {
+    ActorPart { model, local, paints }
+}
+
+/// Which of its paints a piece wears at the level that shows, if the model has `count` pieces.
+@inline
+fn ActorPart.wears(p: ActorPart, i: u64, count: u64) -> u64 {
+    if p.paints.len() <= count { return i }
+    let levels = p.paints.len() / count
+    let level = if p.high { p.step.to_u64() } else { levels - 1u64 }
+    if level < levels { level * count + i } else { i }
+}
+
+/// All that decides how the parts of an actor look, apart from the parts themselves. Equal looks give
+/// equal pieces.
+@derive(Copy, Eq)
+struct ActorLook {
+    parent: pe_math.Mat4
+    tint: pe_math.Vec3
+    emission: f32
+    opacity: f32
+    sections: Option<u32>
+    wear: ActorWear
+    pieces: Option<u64>
+}
+
+pub struct Actor {
+    /// The same for all of its pieces, and never 0. Pictures of tags show it.
+    pub tag: u32
+    pub parts: Vec<ActorPart>
+    /// Which of the states moves it, if the game can.
+    pub state: Option<u32> = .None
+    /// Where it is on what moves it, and where it stands without that.
+    pub relative: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub fallback: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Where its pieces begin in the table of posed ones, if anything but the actor moves them. It has one
+    /// for each piece of each part, also of those that do not show.
+    pub posed: Option<u32> = .None
+    /// Whether its scene shows it. One that `state` moves by itself goes by that.
+    pub visible: bool = true
+    pub direct: bool = true
+    /// Whether it belongs to a cell and can leave it. It then shows only where the world knows it.
+    pub roams: bool = false
+    /// Whether a hand or a live change has moved it since the scene was made.
+    pub placed: bool = false
+    look: Option<ActorLook> = .None
+    /// Whether nothing of it showed in the last picture.
+    hidden: bool = false
+}
+
+pub fn Actor.new(tag: u32, move parts: Vec<ActorPart>) -> Actor { Actor { tag, parts } }
+
+/// Whether it can stand elsewhere than when its scene was made.
+fn Actor.wanders(a: Actor) -> bool { a.placed || a.state is .Some(_) }
+
+/// Forgets how a part was drawn while it is not.
+fn ActorPart.withdraw(mut p: ActorPart) {
+    p.drawn = false
+    p.stamp = 0u64
+    p.place_stamp = 0u64
+    p.dynamic_left = 0u8
+}
+
+/// Whether it shows in this state of the model.
+fn ActorPart.stands(p: ActorPart, state: ActorState) -> bool {
+    let whole = state.pieces is .None
+    p.shown && (match p.broken { .None => true, .Some(broken) => broken != whole })
+}
+
+/// Moves what it remembers after a step of the origin that the world is told from.
+fn Actor.shift(mut a: Actor, by: pe_math.Vec3) {
+    let to = pe_math.Mat4.from_translation(by)
+    for k in 0u64..a.parts.len() {
+        // The step is no move of its own.
+        a.parts[k].stamp = 0u64
+        for i in 0u64..a.parts[k].pieces.len() { a.parts[k].pieces[i].previous = to.mul_mat4(a.parts[k].pieces[i].previous) }
+    }
+    a.look = .None
+}
+
+/// Makes everything of it anew in the next picture, as after a change to its model or its paints.
+pub fn Actor.forget(mut a: Actor) { a.look = .None }

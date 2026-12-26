@@ -1,0 +1,406 @@
+/// From the pieces of a list to the draws of a pass: sorted so that a pass changes its pipeline
+/// rarely, shows the nearest surface first, and draws all copies of a mesh at once.
+namespace pe_render
+
+/// The programs that shade solid pieces: plain, deep (relief maps and eyes), living (skin), hair,
+/// and any other piece under a clear coat.
+pub const PIECE_PROGRAMS: u64 = 5u64
+
+/// Actors of a group have their rows together. A number names the group above these bits and the row
+/// in it below them.
+pub const GROUP_ROW_BITS: u32 = 20u32
+priv const GROUP_ROW_MASK: u32 = (1u32 << GROUP_ROW_BITS) - 1u32
+
+/// One draw of a piece in one list. Most pieces are in several, and sorting moves these, so the row
+/// itself stays in one place.
+@derive(Copy)
+pub struct ListedPiece {
+    pub start: u32 = 0u32
+    pub count: u32 = 0u32
+    pub distance: f32 = 0.0f32
+    /// Its row, see `GROUP_ROW_BITS`.
+    pub object: u32 = 0u32
+    /// Whether it shows a blurred copy of what lies behind it.
+    pub frosted: bool = false
+    pub glass: bool = false
+    /// Which program shades it when it is solid.
+    pub program: u32 = 0u32
+    /// Whether some of it can be missing by its alpha.
+    pub masked: bool = false
+    /// Whether its material program may write the thin buffer.
+    pub deferred: bool = false
+    /// 0 for the built-in programs.
+    pub master: u32 = 0u32
+    /// Whether that material brings its own light.
+    pub unlit: bool = false
+    /// Centre and radius of what it can cover. The radius is negative for a piece that lamps draw
+    /// over their kept depth because it moves.
+    pub reach: pe_math.Vec4 = pe_math.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    /// Half the size of the box around that centre, of a piece that casts.
+    pub half: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    /// Of a solid piece in view, where its box is, numbered like its row.
+    pub boxed: u32 = 0u32
+    /// A closed piece of glass, whose far faces draw before the near ones.
+    pub faces: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct PieceDraw {
+    pub first: u32
+    pub count: u32
+    pub from: u32
+    pub to: u32
+    pub masked: bool
+    pub master: u32
+    pub unlit: bool
+    pub frosted: bool
+    pub glass: bool
+    pub program: u32
+}
+
+/// The draws of a batch that one pipeline of a material program takes.
+@derive(Copy, Eq, Show)
+pub struct MasterRange {
+    pub master: u32
+    pub program: u32
+    pub masked: bool
+    pub deferred: bool
+    /// Draws of whole pieces. Empty when only pieces drawn as clusters look so.
+    pub from: u64 = 0u64
+    pub to: u64 = 0u64
+    /// Whether pieces drawn as clusters look so too.
+    pub cuts: bool = false
+}
+
+pub fn MasterRange.alike(a: MasterRange, b: MasterRange) -> bool {
+    a.master == b.master && a.program == b.program && a.masked == b.masked && a.deferred == b.deferred
+}
+
+/// Copies of one mesh, and which places in the order they take.
+@derive(Copy)
+priv struct MeshRun {
+    kind: u32
+    start: u32
+    /// The nearest of them says where all of them go.
+    near: u32
+    count: u32
+    at: u32 = 0u32
+}
+
+pub struct PieceBatch {
+    pub pending: Vec<ListedPiece>
+    pub draws: Vec<PieceDraw>
+    /// Draws of the built-in programs come first and end here.
+    pub builtin_end: u64 = 0u64
+    /// Where those of each program begin. They end where the next one's begin.
+    pub starts: [u64; 5] = [0u64; 5]
+    /// The others, those that write the thin buffer first.
+    pub ranges: Vec<MasterRange>
+    pub gbuf_end: u64 = 0u64
+    /// Of a batch that lamps draw from, `reach` and `half` of every row from `reach_start` on.
+    priv keeps_reach: bool
+    pub reach: Vec<pe_math.Vec4>
+    pub reach_start: u64 = 0u64
+    halves: Vec<pe_math.Vec3>
+    /// Of the solid pieces in view, `ListedPiece.boxed` of every row.
+    priv keeps_boxes: bool
+    pub boxed: Vec<u32>
+    /// While it compiles.
+    priv keys: Vec<u64>
+    priv run_of: Vec<u32>
+    priv order: Vec<u32>
+    priv runs: Vec<MeshRun>
+    priv ranked: Vec<u32>
+    priv table: Vec<u32>
+}
+
+pub fn PieceBatch.new(keeps_reach: bool, keeps_boxes: bool) -> PieceBatch {
+    PieceBatch {
+        pending: [], draws: [], ranges: [], keeps_reach, reach: [], halves: [], keeps_boxes, boxed: []
+        keys: [], run_of: [], order: [], runs: [], ranked: [], table: []
+    }
+}
+
+pub fn PieceBatch.clear(mut b: PieceBatch) {
+    b.pending.clear()
+    b.forget()
+}
+
+priv fn PieceBatch.forget(mut b: PieceBatch) {
+    b.draws.clear()
+    b.builtin_end = 0u64
+    b.starts = [0u64; 5]
+    b.ranges.clear()
+    b.gbuf_end = 0u64
+}
+
+priv fn zeroed(mut v: Vec<u32>, n: u64) {
+    v.truncate(n)
+    for i in 0u64..v.len() { v[i] = 0u32 }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0u32) }
+}
+
+/// These bits have the order of the numbers.
+@inline
+priv fn ordered_bits(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if bits >> 31u32 != 0u32 { bits ^ 0xffff_ffffu32 } else { bits ^ 0x8000_0000u32 }
+}
+
+/// Built-in programs first, then materials that write the thin buffer, then the others.
+@inline
+priv fn ListedPiece.kind(p: ListedPiece) -> u32 {
+    (if p.master != 0u32 { 1u32 << 29u32 } else { 0u32 })
+        | (if p.deferred { 0u32 } else { 1u32 << 28u32 })
+        | (p.master << 4u32)
+        | (p.program << 1u32)
+        | (if p.masked { 1u32 } else { 0u32 })
+}
+
+/// The row that a number names.
+@inline
+pub fn group_row(groups: [ActorGroup], at: u32) -> ObjectRow {
+    groups[(at >> GROUP_ROW_BITS).to_u64()].lists.objects[(at & GROUP_ROW_MASK).to_u64()]
+}
+
+@inline
+pub fn group_number(group: u32, row: u64) -> u32 { (group << GROUP_ROW_BITS) | row.to_u32() }
+
+/// See-through pieces, strictly from far to near. Only neighbours of one mesh and look are drawn at
+/// once, or the order would be wrong.
+pub fn PieceBatch.compile_clear(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
+    b.forget()
+    b.keys.clear()
+    for i in 0u64..b.pending.len() {
+        b.keys.push(((ordered_bits(b.pending[i].distance) ^ 0xffff_ffffu32).to_u64() << 32u64) | i)
+    }
+    b.keys.sort_u64()
+    if b.keeps_reach { b.reach.clear() }
+    b.reach_start = instances.len()
+    for i in 0u64..b.keys.len() {
+        let item = b.pending[b.keys[i] & 0xffff_ffffu64]
+        let from = instances.len().to_u32()
+        let row = group_row(groups, item.object)
+        let flags = row.custom[2u64]
+        if item.faces {
+            row.custom[2u64] = flags | ROW_FAR_FACES
+            instances.push(row)
+            row.custom[2u64] = flags | ROW_NEAR_FACES
+        }
+        instances.push(row)
+        let to = instances.len().to_u32()
+        if b.keeps_reach { for _ in from..to { b.reach.push(item.reach) } }
+        let n = b.draws.len()
+        if n > 0u64 {
+            let last = b.draws[n - 1u64]
+            if last.first == item.start && last.master == item.master && last.unlit == item.unlit && last.program == item.program {
+                b.draws[n - 1u64].to = to
+                b.draws[n - 1u64].frosted = last.frosted || item.frosted
+                b.draws[n - 1u64].glass = last.glass || item.glass
+                continue
+            }
+        }
+        b.draws.push(PieceDraw {
+            first: item.start, count: item.count, from, to, masked: item.masked, master: item.master
+            unlit: item.unlit, frosted: item.frosted, glass: item.glass, program: item.program
+        })
+    }
+    b.pending.clear()
+    b.builtin_end = b.draws.len()
+    b.starts = [0u64, b.builtin_end, b.builtin_end, b.builtin_end, b.builtin_end]
+}
+
+/// Puts the pending pieces into `order`: by program, material and holes, then the mesh whose nearest
+/// copy is nearest, then its copies from near to far.
+priv fn PieceBatch.arrange(mut b: PieceBatch) {
+    let n = b.pending.len()
+    b.keys.clear()
+    for i in 0u64..n { b.keys.push((ordered_bits(b.pending[i].distance).to_u64() << 32u64) | i) }
+    b.keys.sort_u64()
+    let size = 16u64
+    while size < n * 2u64 { size *= 2u64 }
+    zeroed(mut b.table, size)
+    b.runs.clear()
+    b.run_of.clear()
+    // From near to far, so the first copy of a mesh is its nearest.
+    for i in 0u64..n {
+        let key = b.keys[i]
+        let p = b.pending[key & 0xffff_ffffu64]
+        let kind = p.kind()
+        let slot = ((((kind.to_u64() << 32u64) | p.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & (size - 1u64)
+        loop {
+            let run = b.table[slot]
+            if run == 0u32 {
+                b.runs.push(MeshRun { kind, start: p.start, near: (key >> 32u64).to_u32(), count: 1u32 })
+                b.table[slot] = b.runs.len().to_u32()
+                b.run_of.push(b.runs.len().to_u32() - 1u32)
+                break
+            }
+            let known = (run - 1u32).to_u64()
+            if b.runs[known].kind == kind && b.runs[known].start == p.start {
+                b.runs[known].count += 1u32
+                b.run_of.push(run - 1u32)
+                break
+            }
+            slot = (slot + 1u64) & (size - 1u64)
+        }
+    }
+    b.ranked.clear()
+    for i in 0u64..b.runs.len() { b.ranked.push(i.to_u32()) }
+    let runs = b.runs.view_of()
+    b.ranked.sort_unstable_by({ x: u32, y: u32 =>
+        let (p, q) = (runs[x.to_u64()], runs[y.to_u64()])
+        match p.kind.cmp(q.kind) {
+            .Equal => match p.near.cmp(q.near) {
+                .Equal => p.start.cmp(q.start)
+                other => other
+            }
+            other => other
+        }
+    })
+    let at: u32 = 0u32
+    for i in 0u64..b.ranked.len() {
+        let run = b.ranked[i].to_u64()
+        b.runs[run].at = at
+        at += b.runs[run].count
+    }
+    zeroed(mut b.order, n)
+    for i in 0u64..n {
+        let run = b.run_of[i].to_u64()
+        b.order[b.runs[run].at.to_u64()] = (b.keys[i] & 0xffff_ffffu64).to_u32()
+        b.runs[run].at += 1u32
+    }
+}
+
+/// Solid pieces.
+pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
+    b.forget()
+    b.reach_start = instances.len()
+    if b.keeps_reach {
+        b.reach.clear()
+        b.halves.clear()
+    }
+    if b.keeps_boxes { b.boxed.clear() }
+    b.arrange()
+    let program = 0u64
+    let builtin_done = false
+    let at = 0u64
+    for r in 0u64..b.ranked.len() {
+        let end = at + b.runs[b.ranked[r].to_u64()].count.to_u64()
+        let head = b.pending[b.order[at].to_u64()]
+        if head.master == 0u32 {
+            let own = head.program.to_u64()
+            for p in program + 1u64..own + 1u64 { b.starts[p] = b.draws.len() }
+            program = std.num.max(program, own)
+        } else if !builtin_done {
+            b.builtin_end = b.draws.len()
+            for p in program + 1u64..PIECE_PROGRAMS { b.starts[p] = b.builtin_end }
+            builtin_done = true
+        }
+        let from = instances.len().to_u32()
+        for i in at..end {
+            let item = b.pending[b.order[i].to_u64()]
+            instances.push(group_row(groups, item.object))
+            if b.keeps_reach {
+                b.reach.push(item.reach)
+                b.halves.push(item.half)
+            }
+            if b.keeps_boxes { b.boxed.push(item.boxed) }
+        }
+        at = end
+        let draw = b.draws.len()
+        b.draws.push(PieceDraw {
+            first: head.start, count: head.count, from, to: instances.len().to_u32(), masked: head.masked
+            master: head.master, unlit: false, frosted: false, glass: false, program: head.program
+        })
+        if head.master == 0u32 { continue }
+        let own = MasterRange { master: head.master, program: head.program, masked: head.masked, deferred: head.deferred, from: draw, to: draw + 1u64 }
+        let last = b.ranges.len()
+        if last > 0u64 && b.ranges[last - 1u64].alike(own) && b.ranges[last - 1u64].to == draw {
+            b.ranges[last - 1u64].to = draw + 1u64
+        } else {
+            b.ranges.push(own)
+        }
+    }
+    b.count_deferred()
+    if !builtin_done {
+        b.builtin_end = b.draws.len()
+        for p in program + 1u64..PIECE_PROGRAMS { b.starts[p] = b.builtin_end }
+    }
+    b.pending.clear()
+}
+
+priv fn PieceBatch.count_deferred(mut b: PieceBatch) {
+    b.gbuf_end = 0u64
+    while b.gbuf_end < b.ranges.len() && b.ranges[b.gbuf_end].deferred { b.gbuf_end += 1u64 }
+}
+
+/// Lets pieces that are drawn as clusters share the passes of the whole ones that look alike.
+pub fn PieceBatch.join_cuts(mut b: PieceBatch, mut cuts: Vec<MasterRange>) {
+    for i in 0u64..cuts.len() {
+        let cut = cuts[i]
+        let known = false
+        for k in 0u64..b.ranges.len() {
+            if b.ranges[k].alike(cut) {
+                b.ranges[k].cuts = true
+                known = true
+                break
+            }
+        }
+        if !known { b.ranges.push(cut) }
+    }
+    cuts.clear()
+    b.ranges.sort_by({ x: MasterRange, y: MasterRange =>
+        (range_order(x)).cmp(range_order(y))
+    })
+    b.count_deferred()
+}
+
+priv fn range_order(r: MasterRange) -> u64 {
+    (if r.deferred { 0u64 } else { 1u64 << 63u64 }) | (r.master.to_u64() << 8u64) | (r.program.to_u64() << 1u64) | (if r.masked { 1u64 } else { 0u64 })
+}
+
+/// The runs of a draw's rows, first and end, that touch the space of one lamp face: either those that
+/// move or those that hold still.
+pub fn PieceBatch.near(b: PieceBatch, draw: PieceDraw, volume: LampVolume, moving: bool, mut out: Vec<[u32; 2]>) {
+    let at = draw.from
+    while at < draw.to {
+        while at < draw.to && !b.beside(at, volume, moving) { at += 1u32 }
+        let from = at
+        while at < draw.to && b.beside(at, volume, moving) { at += 1u32 }
+        if at > from { out.push([from, at]) }
+    }
+}
+
+@inline
+priv fn PieceBatch.beside(b: PieceBatch, row: u32, volume: LampVolume, moving: bool) -> bool {
+    let i = row.to_u64() - b.reach_start
+    if i >= b.reach.len() || i >= b.halves.len() { return !moving }
+    let r = b.reach[i]
+    moves_apart(r) == moving && volume.touches(r.truncate(), b.halves[i].add(pe_math.Vec3.splat(0.01f32)))
+}
+
+/// Whether lamps draw it over their kept depth because it moves.
+@inline
+pub fn moves_apart(reach: pe_math.Vec4) -> bool { std.f32.to_bits(reach.w) >> 31u32 != 0u32 }
+
+/// Where the draws of one built-in program lie, or only those with holes or without.
+pub fn PieceBatch.span(b: PieceBatch, program: u64) -> [u64; 2] {
+    [b.starts[program], if program + 1u64 < PIECE_PROGRAMS { b.starts[program + 1u64] } else { b.builtin_end }]
+}
+
+pub fn PieceBatch.span_of(b: PieceBatch, program: u64, masked: bool) -> [u64; 2] {
+    let all = b.span(program)
+    let (from, to) = (all[0u64], all[1u64])
+    let split = from
+    while split < to && !b.draws[split].masked { split += 1u64 }
+    if masked { [split, to] } else { [from, split] }
+}
+
+/// How many triangles its draws take.
+pub fn PieceBatch.triangles(b: PieceBatch) -> u32 {
+    let n = 0u32
+    for d in b.draws { n += d.count / 3u32 * (d.to - d.from) }
+    n
+}
