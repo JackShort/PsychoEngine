@@ -1,14 +1,18 @@
-/// Real persistent SQLite 3 WAL revision store matching `packages/engine/src/storage.sql`
-/// and `crates/engine/src/store.rs` 1:1.
+/// The project's revisions in SQLite, in `<project>/.engine/venom.sqlite`, with the tables of
+/// `packages/engine/src/storage.sql`.
 ///
-/// Uses `std.sys.Process` (`std.sys.spawn_stdin`) to drive the host `sqlite3` engine in batch
-/// transactional mode (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL|FULL; PRAGMA foreign_keys=ON;`)
-/// with 100% hex-encoded TEXT/BLOB literals (`CAST(X'...' AS TEXT)` / `X'...'`) and `hex(...)`
-/// projections for binary-exact, SQL-injection-proof persistence with zero extra C-FFI shims.
+/// The Rust version keeps its own `journal.sqlite` beside it. Neither version opens the other's,
+/// since the stored projects differ. They meet in the project's files only.
+///
+/// SQLite comes with the operating system (`pe.ffi.sqlite`). Scripts hold TEXT and BLOB as
+/// hexadecimal (`CAST(X'...' AS TEXT)`), and queries read them with `hex(...)`, so no value can
+/// be taken for a part of the statement.
 namespace engine
 
-/// Complete `storage.sql` DDL verbatim plus additive `branch_stacks` table for linear undo/redo.
-pub const SQLITE_STORAGE_SCHEMA_SQL: str = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\nCREATE TABLE IF NOT EXISTS trees(\n    digest TEXT PRIMARY KEY, bytes BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS revisions(\n    sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, tree TEXT NOT NULL REFERENCES trees(digest),\n    parent TEXT REFERENCES revisions(id), merged TEXT REFERENCES revisions(id),\n    actor TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branches(\n    name TEXT PRIMARY KEY, head TEXT NOT NULL REFERENCES revisions(id), owner TEXT\n);\nCREATE TABLE IF NOT EXISTS sessions(\n    id TEXT PRIMARY KEY, actor TEXT NOT NULL, branch TEXT NOT NULL REFERENCES branches(name),\n    grants TEXT NOT NULL, opened INTEGER NOT NULL, closed INTEGER\n);\nCREATE TABLE IF NOT EXISTS receipts(\n    actor TEXT NOT NULL, operation TEXT NOT NULL, request_key TEXT NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(actor,operation,request_key)\n);\nCREATE TABLE IF NOT EXISTS events(\n    sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, who TEXT NOT NULL,\n    data TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS checkout(\n    id INTEGER PRIMARY KEY CHECK (id=1), revision TEXT NOT NULL REFERENCES revisions(id), files TEXT NOT NULL,\n    pending_revision TEXT REFERENCES revisions(id), pending_files TEXT\n);\nCREATE TABLE IF NOT EXISTS runs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    data BLOB NOT NULL, stopped INTEGER\n);\nCREATE TABLE IF NOT EXISTS artifacts(\n    id TEXT PRIMARY KEY, digest TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,\n    revision TEXT REFERENCES revisions(id), pinned INTEGER NOT NULL DEFAULT 0, metadata TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS builds(\n    id TEXT NOT NULL, revision TEXT NOT NULL REFERENCES revisions(id), path TEXT NOT NULL, created INTEGER NOT NULL,\n    PRIMARY KEY(id,revision)\n);\nCREATE TABLE IF NOT EXISTS jobs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,\n    created INTEGER NOT NULL, updated INTEGER NOT NULL, lease TEXT, result TEXT\n);\nCREATE TABLE IF NOT EXISTS programs(\n    actor TEXT NOT NULL, task TEXT NOT NULL, input TEXT NOT NULL, context TEXT NOT NULL, result TEXT,\n    PRIMARY KEY(actor,task)\n);\nCREATE TABLE IF NOT EXISTS stages(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), tree TEXT NOT NULL REFERENCES trees(digest),\n    base TEXT NOT NULL REFERENCES revisions(id), merged TEXT REFERENCES revisions(id), created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS program_calls(\n    actor TEXT NOT NULL, task TEXT NOT NULL, ordinal INTEGER NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, PRIMARY KEY(actor,task,ordinal)\n);\nCREATE TABLE IF NOT EXISTS build_seals(\n    id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, inputs TEXT NOT NULL, result TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branch_stacks(\n    branch TEXT PRIMARY KEY REFERENCES branches(name), undo_json TEXT NOT NULL, redo_json TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS preview_players(\n    channel TEXT PRIMARY KEY, player TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS development_checks(\n    game TEXT NOT NULL, build TEXT NOT NULL, PRIMARY KEY(game, build)\n) WITHOUT ROWID;\nCREATE TABLE IF NOT EXISTS development_drafts(\n    id TEXT PRIMARY KEY, revision TEXT NOT NULL, base TEXT NOT NULL, seal TEXT NOT NULL, created INTEGER NOT NULL\n);\nPRAGMA user_version=3;\n"
+/// The tables of `storage.sql`, and three of this version: `branch_stacks` for undo and redo, `saves`
+/// counts the saves, so that a second program notices them, and `disk_files` holds the digests of
+/// the project's files as they were read.
+pub const SQLITE_STORAGE_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS trees(\n    digest TEXT PRIMARY KEY, bytes BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS revisions(\n    sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, tree TEXT NOT NULL REFERENCES trees(digest),\n    parent TEXT REFERENCES revisions(id), merged TEXT REFERENCES revisions(id),\n    actor TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branches(\n    name TEXT PRIMARY KEY, head TEXT NOT NULL REFERENCES revisions(id), owner TEXT\n);\nCREATE TABLE IF NOT EXISTS sessions(\n    id TEXT PRIMARY KEY, actor TEXT NOT NULL, branch TEXT NOT NULL REFERENCES branches(name),\n    grants TEXT NOT NULL, opened INTEGER NOT NULL, closed INTEGER\n);\nCREATE TABLE IF NOT EXISTS receipts(\n    actor TEXT NOT NULL, operation TEXT NOT NULL, request_key TEXT NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(actor,operation,request_key)\n);\nCREATE TABLE IF NOT EXISTS events(\n    sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, who TEXT NOT NULL,\n    data TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS checkout(\n    id INTEGER PRIMARY KEY CHECK (id=1), revision TEXT NOT NULL REFERENCES revisions(id), files TEXT NOT NULL,\n    pending_revision TEXT REFERENCES revisions(id), pending_files TEXT\n);\nCREATE TABLE IF NOT EXISTS runs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    data BLOB NOT NULL, stopped INTEGER\n);\nCREATE TABLE IF NOT EXISTS artifacts(\n    id TEXT PRIMARY KEY, digest TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,\n    revision TEXT REFERENCES revisions(id), pinned INTEGER NOT NULL DEFAULT 0, metadata TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS builds(\n    id TEXT NOT NULL, revision TEXT NOT NULL REFERENCES revisions(id), path TEXT NOT NULL, created INTEGER NOT NULL,\n    PRIMARY KEY(id,revision)\n);\nCREATE TABLE IF NOT EXISTS jobs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,\n    created INTEGER NOT NULL, updated INTEGER NOT NULL, lease TEXT, result TEXT\n);\nCREATE TABLE IF NOT EXISTS programs(\n    actor TEXT NOT NULL, task TEXT NOT NULL, input TEXT NOT NULL, context TEXT NOT NULL, result TEXT,\n    PRIMARY KEY(actor,task)\n);\nCREATE TABLE IF NOT EXISTS stages(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), tree TEXT NOT NULL REFERENCES trees(digest),\n    base TEXT NOT NULL REFERENCES revisions(id), merged TEXT REFERENCES revisions(id), created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS program_calls(\n    actor TEXT NOT NULL, task TEXT NOT NULL, ordinal INTEGER NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, PRIMARY KEY(actor,task,ordinal)\n);\nCREATE TABLE IF NOT EXISTS build_seals(\n    id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, inputs TEXT NOT NULL, result TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branch_stacks(\n    branch TEXT PRIMARY KEY REFERENCES branches(name), undo_json TEXT NOT NULL, redo_json TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS preview_players(\n    channel TEXT PRIMARY KEY, player TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS development_checks(\n    game TEXT NOT NULL, build TEXT NOT NULL, PRIMARY KEY(game, build)\n) WITHOUT ROWID;\nCREATE TABLE IF NOT EXISTS development_drafts(\n    id TEXT PRIMARY KEY, revision TEXT NOT NULL, base TEXT NOT NULL, seal TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS saves(\n    id INTEGER PRIMARY KEY CHECK (id=1), n INTEGER NOT NULL\n);\nINSERT OR IGNORE INTO saves(id,n) VALUES(1,0);\nCREATE TABLE IF NOT EXISTS disk_files(\n    path TEXT PRIMARY KEY, digest TEXT NOT NULL\n);\nPRAGMA user_version=3;\n"
 
 pub const SQLITE_STORE_USER_VERSION: u32 = 3u32
 
@@ -96,66 +100,17 @@ priv fn decode_opt_hex_str(cell: str) -> Result<Option<str>, EngineFault> {
 }
 
 // ---------------------------------------------------------------------------
-// Host `sqlite3` Discovery & Linear-Safe Transactional Stdin Runner
+// One Connection
 // ---------------------------------------------------------------------------
 
-pub fn discover_sqlite3_bin() -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("PE_SQLITE3_BIN") is .Some(custom) {
-        if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
-            return .Ok(custom)
-        }
-    }
-    if std.sys.which("sqlite3", std.sys.WhichMode.AllowScripts) is .Some(found) {
-        return .Ok(found)
-    }
-    let fallbacks: [str; 3] = ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3", "/usr/local/bin/sqlite3"]
-    for i in 0u64..3u64 {
-        if (std.sys.Fs.exists(fallbacks[i]) catch { std.sys.IoError { .. } => false }) {
-            return .Ok(fallbacks[i].clone())
-        }
-    }
-    .Err(EngineFault.new("missing_sqlite3", "sqlite3 binary not found on PATH or standard locations"))
-}
+/// How long a write waits for another program, as in the Rust version.
+priv const SQLITE_WAIT_MS: u32 = 12000u32
 
-/// Runs `sql_script` against `db_path` by piping it into `sqlite3 -bail -batch -list -noheader -separator '|'`.
-pub fn sqlite3_exec_script(
-    sqlite_bin: str,
-    db_path: str,
-    sql_script: str,
-) -> Result<str, EngineFault> needs { std.sys.Process } {
-    let cmd = std.sys.command(sqlite_bin)
-    std.sys.arg(mut cmd, "-bail")
-    std.sys.arg(mut cmd, "-batch")
-    std.sys.arg(mut cmd, "-list")
-    std.sys.arg(mut cmd, "-noheader")
-    std.sys.arg(mut cmd, "-separator")
-    std.sys.arg(mut cmd, "|")
-    std.sys.arg(mut cmd, db_path)
-    std.sys.timeout(mut cmd, 30_000_000_000u64)
-
-    let child = std.sys.spawn_stdin(cmd) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("sqlite_spawn", "failed to spawn sqlite3 at '${sqlite_bin}'"))
+priv fn run_sql(handle: u64, sql: str) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    match pe.ffi.sqlite.run(handle, sql) {
+        .Ok(rows) => .Ok(rows)
+        .Err(e) => .Err(EngineFault.new("sqlite_error", e.message))
     }
-    let payload: [u8] = sql_script
-    let write_failed = (try child.write_all(payload)).is_err()
-    if write_failed {
-        child.abort()
-        return .Err(EngineFault.new("sqlite_io", "failed writing SQL batch to sqlite3 stdin"))
-    }
-    let out = child.close() catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("sqlite_io", "failed waiting for sqlite3"))
-    }
-    match out.status {
-        std.sys.Exit.Code { code } => {
-            if code != 0u8 {
-                let err_msg = out.stderr.trim()
-                let detail = if err_msg.len() > 0u64 { err_msg } else { "sqlite3 exited with code ${code}" }
-                return .Err(EngineFault.new("sqlite_error", detail))
-            }
-        }
-        _ => return .Err(EngineFault.new("sqlite_error", "sqlite3 terminated abnormally"))
-    }
-    .Ok(out.stdout)
 }
 
 priv fn parse_nonempty_lines(raw: str) -> Vec<str> {
@@ -239,15 +194,24 @@ pub fn SqliteStatus.to_json(st: SqliteStatus) -> str {
 pub struct SqliteProjectStore {
     pub root: str
     pub db_path: str
-    pub sqlite_bin: str
+    pub handle: u64
     pub journal_mode: str
     pub sync_mode: SqliteSyncMode
     pub user_version: u32
     pub store: ProjectStore
+    /// What was found on opening: files that changed outside, a history that an earlier build opened.
+    pub notices: Vec<StoreNotice>
 }
 
-priv fn sqlite_preamble(sync_mode: SqliteSyncMode) -> str {
-    ".timeout 12000\nPRAGMA foreign_keys=ON;\nPRAGMA synchronous=${sync_mode.as_pragma()};\n"
+/// Remembers which save this connection has seen last, in a table of the connection itself.
+priv const SEEN_SAVE_SQL: str = "CREATE TEMP TABLE IF NOT EXISTS seen(n INTEGER NOT NULL, mark TEXT NOT NULL);\nDELETE FROM temp.seen;\nINSERT INTO temp.seen SELECT n,'' FROM main.saves;\n"
+
+/// Fails with `NOT NULL constraint failed: saves.n` if another program has saved since then.
+priv const COUNT_SAVE_SQL: str = "UPDATE main.saves SET n=CASE WHEN n=(SELECT seen.n FROM temp.seen) THEN n+1 END;\nUPDATE temp.seen SET n=n+1"
+
+/// Different after every change of a store. Each change adds an event or a receipt, or is a rollback.
+priv fn change_mark(st: ProjectStore) -> str {
+    "${st.next_seq}:${st.next_token}:${st.clock_tick}:${st.events.len()}:${st.receipts.len()}:${st.rollback_count}:${st.checkout_revision}"
 }
 
 priv fn str_list_to_json(items: [str]) -> str {
@@ -439,16 +403,16 @@ priv fn append_full_store_sync_sql(mut sql: std.bytes.Bytes, st: ProjectStore) -
     .Ok(())
 }
 
-/// Loads every persisted table from `<root>/.engine/journal.sqlite` into a verified `ProjectStore`.
+/// Loads every table into a verified `ProjectStore`, all from one moment.
+///
+/// `hex(NULL)` is an empty text, so a missing value is asked for first.
 priv fn load_project_store_from_sqlite(
-    sqlite_bin: str,
-    db_path: str,
+    handle: u64,
     root: str,
-    sync_mode: SqliteSyncMode,
-) -> Result<ProjectStore, EngineFault> needs { std.sys.Process } {
-    let query = "${sqlite_preamble(sync_mode)}SELECT 'T', hex(digest), hex(bytes) FROM trees ORDER BY digest;\nSELECT 'R', sequence, hex(id), hex(tree), coalesce(hex(parent),'-'), coalesce(hex(merged),'-'), hex(actor), hex(message), created FROM revisions ORDER BY sequence ASC;\nSELECT 'B', hex(name), hex(head), coalesce(hex(owner),'-') FROM branches ORDER BY name ASC;\nSELECT 'K', hex(branch), hex(undo_json), hex(redo_json) FROM branch_stacks ORDER BY branch ASC;\nSELECT 'S', hex(id), hex(actor), hex(branch), hex(grants), opened, coalesce(closed, -1) FROM sessions ORDER BY opened ASC, id ASC;\nSELECT 'G', hex(id), hex(session), hex(tree), hex(base), coalesce(hex(merged),'-'), created FROM stages ORDER BY created ASC, id ASC;\nSELECT 'P', hex(actor), hex(operation), hex(request_key), hex(input), hex(result), created FROM receipts ORDER BY created ASC;\nSELECT 'E', sequence, hex(kind), hex(who), hex(data), created FROM events ORDER BY sequence ASC;\nSELECT 'C', hex(revision), hex(files) FROM checkout WHERE id=1;\n"
+) -> Result<ProjectStore, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let query = "BEGIN;\n${SEEN_SAVE_SQL}SELECT 'T', hex(digest), hex(bytes) FROM trees ORDER BY digest;\nSELECT 'R', sequence, hex(id), hex(tree), CASE WHEN parent IS NULL THEN '-' ELSE hex(parent) END, CASE WHEN merged IS NULL THEN '-' ELSE hex(merged) END, hex(actor), hex(message), created FROM revisions ORDER BY sequence ASC;\nSELECT 'B', hex(name), hex(head), CASE WHEN owner IS NULL THEN '-' ELSE hex(owner) END FROM branches ORDER BY name ASC;\nSELECT 'K', hex(branch), hex(undo_json), hex(redo_json) FROM branch_stacks ORDER BY branch ASC;\nSELECT 'S', hex(id), hex(actor), hex(branch), hex(grants), opened, coalesce(closed, -1) FROM sessions ORDER BY opened ASC, id ASC;\nSELECT 'G', hex(id), hex(session), hex(tree), hex(base), CASE WHEN merged IS NULL THEN '-' ELSE hex(merged) END, created FROM stages ORDER BY created ASC, id ASC;\nSELECT 'P', hex(actor), hex(operation), hex(request_key), hex(input), hex(result), created FROM receipts ORDER BY created ASC;\nSELECT 'E', sequence, hex(kind), hex(who), hex(data), created FROM events ORDER BY sequence ASC;\nSELECT 'C', hex(revision), hex(files) FROM checkout WHERE id=1;\nCOMMIT;\n"
 
-    let out = sqlite3_exec_script(sqlite_bin, db_path, query)?
+    let out = run_sql(handle, query)?
     let lines = parse_nonempty_lines(out)
 
     let pieces = PieceStore.new()
@@ -618,45 +582,65 @@ priv fn load_project_store_from_sqlite(
     })
 }
 
-/// Opens or initializes `<root>/.engine/journal.sqlite` in real SQLite WAL mode (`storage.sql`).
+/// Opens `<root>/.engine/venom.sqlite`. A new one starts with the project's files as its first
+/// revision. If the files have changed outside since they were read, they become a new revision,
+/// unless the database holds changes of its own. Then only `notices` names them.
+///
+/// Whoever opens must also `close`.
 pub fn SqliteProjectStore.open(
     root: str,
     initial: Option<Project>,
     actor: str,
     sync_mode: SqliteSyncMode,
-) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let sqlite_bin = discover_sqlite3_bin()?
+) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let eng_dir = "${root}/.engine"
     if (try std.sys.Fs.make_dir_all(eng_dir)).is_err() {
         return .Err(EngineFault.new("io_error", "failed to create '${eng_dir}'"))
     }
-    let db_path = "${eng_dir}/journal.sqlite"
-
-    // Apply storage.sql DDL + WAL pragmas and inspect journal_mode / user_version / checkout presence
-    let init_sql = ".timeout 12000\n${SQLITE_STORAGE_SCHEMA_SQL}PRAGMA synchronous=${sync_mode.as_pragma()};\nSELECT 'M', lower((SELECT journal_mode FROM pragma_journal_mode));\nSELECT 'V', user_version FROM pragma_user_version;\nSELECT 'H', exists(SELECT 1 FROM checkout);\n"
-    let init_out = sqlite3_exec_script(sqlite_bin, db_path, init_sql)?
-    let lines = parse_nonempty_lines(init_out)
-
-    let jmode = "unknown"
-    let uver: u32 = 0u32
-    let has_checkout = false
-    for i in 0u64..lines.len() {
-        let cols = split_pipe_cols(lines[i])
-        if cols.len() >= 2u64 {
-            if cols[0u64] == "M" { jmode = cols[1u64].trim() }
-            else if cols[0u64] == "V" { uver = parse_u64_or(cols[1u64], 0u64).to_u32() }
-            else if cols[0u64] == "H" { has_checkout = cols[1u64].trim() == "1" }
+    let db_path = "${eng_dir}/venom.sqlite"
+    let handle = match pe.ffi.sqlite.open(db_path, SQLITE_WAIT_MS) {
+        .Ok(h) => h
+        .Err(e) => return .Err(EngineFault.new("sqlite_open", "cannot open '${db_path}': ${e.message}"))
+    }
+    match open_with(handle, root, db_path, initial, actor, sync_mode) {
+        .Ok(db) => .Ok(move db)
+        .Err(f) => {
+            let _ = pe.ffi.sqlite.SqliteRaw.close(handle)
+            .Err(f)
         }
     }
+}
+
+priv fn open_with(
+    handle: u64,
+    root: str,
+    db_path: str,
+    initial: Option<Project>,
+    actor: str,
+    sync_mode: SqliteSyncMode,
+) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let found = parse_u64_or(run_sql(handle, "PRAGMA user_version;")?, 0u64)
+    if found > SQLITE_STORE_USER_VERSION.to_u64() {
+        return .Err(EngineFault.new("newer_project", "'${db_path}' was saved by a newer version of the engine"))
+    }
+    let init_out = run_sql(handle, "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=${sync_mode.as_pragma()};\nPRAGMA foreign_keys=ON;\nBEGIN IMMEDIATE;\n${SQLITE_STORAGE_SCHEMA_SQL}${SEEN_SAVE_SQL}SELECT 'H', exists(SELECT 1 FROM checkout);\nCOMMIT;\n")?
+    let lines = parse_nonempty_lines(init_out)
+    let jmode = if lines.len() > 0u64 { lines[0u64].clone() } else { "unknown" }
+    let has_checkout = lines.len() > 1u64 && lines[1u64] == "H|1"
     if jmode != "wal" {
         return .Err(EngineFault.new("sqlite_wal_failed", "expected SQLite WAL mode, got '${jmode}'"))
     }
 
+    let notices = Vec.new<StoreNotice>()
+    if rust_history_notice(root) is .Some(n) { notices.push(n) }
+
+    // Before the files are read. So one that changes meanwhile is noticed the next time.
+    let on_disk = project_file_digests(root)?
     if !has_checkout {
         let proj = match initial {
             .Some(p) => p.clone_project()
             .None => {
-                if (std.sys.Fs.exists("${root}/game.json") catch { std.sys.IoError { .. } => false }) {
+                if on_disk.contains("game.json") {
                     read_project_dir(root)?
                 } else {
                     Project.blank("project", "PsychoEngine Project")
@@ -664,55 +648,163 @@ pub fn SqliteProjectStore.open(
             }
         }
         let mem = ProjectStore.open_in_memory(root, proj, actor)
-        let sql = std.bytes.Bytes.with_capacity(2048u64)
-        sql.push_str(sqlite_preamble(sync_mode))
-        sql.push_str("BEGIN IMMEDIATE;\n")
-        append_full_store_sync_sql(mut sql, mem)?
-        sql.push_str("COMMIT;\n")
-        let _ = sqlite3_exec_script(sqlite_bin, db_path, sql.into_str_lossy())?
+        write_store(handle, mem, .Some(on_disk.clone_map()))?
         return .Ok(SqliteProjectStore {
             root: root.clone()
-            db_path
-            sqlite_bin
+            db_path: db_path.clone()
+            handle
             journal_mode: jmode
             sync_mode
-            user_version: uver
+            user_version: SQLITE_STORE_USER_VERSION
             store: move mem
+            notices: move notices
         })
     }
 
-    let loaded = load_project_store_from_sqlite(sqlite_bin, db_path, root, sync_mode)?
+    let loaded = load_project_store_from_sqlite(handle, root)?
+    // Nothing to save yet. Otherwise a program that only looks would count as one that has saved.
+    let _ = run_sql(handle, "UPDATE temp.seen SET mark=${sql_text(change_mark(loaded))};")?
+    let changed = changed_files(read_disk_files(handle)?, on_disk)
+    if !changed.is_empty() {
+        notices.push(take_changed_files(handle, root, mut loaded, on_disk, changed, actor)?)
+    }
     .Ok(SqliteProjectStore {
         root: root.clone()
-        db_path
-        sqlite_bin
+        db_path: db_path.clone()
+        handle
         journal_mode: jmode
         sync_mode
-        user_version: uver
+        user_version: SQLITE_STORE_USER_VERSION
         store: move loaded
+        notices: move notices
     })
 }
 
-/// Flushes current `ProjectStore` state into SQLite WAL inside a single ACID `BEGIN IMMEDIATE` transaction.
-pub fn SqliteProjectStore.sync_store(mut db: SqliteProjectStore) -> Result<(), EngineFault> needs { std.sys.Process } {
-    let sql = std.bytes.Bytes.with_capacity(2048u64)
-    sql.push_str(sqlite_preamble(db.sync_mode))
-    sql.push_str("BEGIN IMMEDIATE;\n")
-    append_full_store_sync_sql(mut sql, db.store)?
-    sql.push_str("COMMIT;\n")
-    let _ = sqlite3_exec_script(db.sqlite_bin, db.db_path, sql.into_str_lossy())?
-    .Ok(())
+priv fn read_disk_files(handle: u64) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let out = pe_codec.SortedMap.new<str>()
+    let lines = parse_nonempty_lines(run_sql(handle, "SELECT hex(path), digest FROM disk_files ORDER BY path;")?)
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() == 2u64 {
+            let _ = out.insert(hex_decode_str(cols[0u64])?, cols[1u64].clone())
+        }
+    }
+    .Ok(move out)
 }
 
-/// Syncs an external `ProjectStore` (e.g. from `EngineService`) into this SQLite WAL database atomically.
-pub fn SqliteProjectStore.sync_from_external(db: SqliteProjectStore, st: ProjectStore) -> Result<(), EngineFault> needs { std.sys.Process } {
+/// Files that changed outside. Without own changes on `main` they become its next revision, which an
+/// undo takes back. Otherwise one side would be lost, so nothing is taken.
+priv fn take_changed_files(
+    handle: u64,
+    root: str,
+    mut st: ProjectStore,
+    on_disk: pe_codec.SortedMap<str>,
+    changed: Vec<str>,
+    actor: str,
+) -> Result<StoreNotice, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let head = st.branch_head("main")?
+    if head != st.checkout_revision || !on_disk.contains("game.json") {
+        return .Ok(StoreNotice {
+            code: "files_differ"
+            message: "These files of the project have changed outside, but were not read: `.engine/venom.sqlite` holds changes of its own, or `game.json` is missing. The project is open as it was saved there. Nothing was overwritten."
+            paths: changed.clone()
+        })
+    }
+    let next = read_project_dir(root)?
+    let current = st.read_revision(head)?
+    let message = "These files of the project have changed outside and were read again."
+    if next.to_json() == current.to_json() {
+        message = "These files of the project have changed outside, in nothing that this version reads."
+    } else {
+        let sess = Session {
+            id: "import"
+            actor: actor.clone()
+            branch: "main"
+            grants: pe_plugin.GrantSet.all()
+            opened: st.clock_tick
+            active: true
+        }
+        let files = pe_codec.SortedMap.new<str>()
+        let recs = next.source_records()
+        for i in 0u64..recs.len() {
+            if recs.key_at(i) is .Some(k) && recs.val_at_view(i) is .Some(v) {
+                let _ = files.insert(k.to_owned(), pe_codec.digest_str(v))
+            }
+        }
+        let rev = st.commit_tree(sess, head, .None, next, "Imported changed files")?
+        st.checkout_revision = rev.id.clone()
+        st.checkout_files = move files
+    }
+    write_store(handle, st, .Some(on_disk.clone_map()))?
+    .Ok(StoreNotice { code: "files_imported", message, paths: changed.clone() })
+}
+
+/// Saves all of `st` in one transaction, together with the digests of the project's files if they
+/// were read just now. Does nothing if this connection has saved the same state before.
+priv fn write_store(
+    handle: u64,
+    st: ProjectStore,
+    disk_files: Option<pe_codec.SortedMap<str>>,
+) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let mark = change_mark(st)
+    if disk_files is .None {
+        let saved = run_sql(handle, "SELECT mark FROM temp.seen;")?
+        if saved.trim() == mark { return .Ok(()) }
+    }
     let sql = std.bytes.Bytes.with_capacity(2048u64)
-    sql.push_str(sqlite_preamble(db.sync_mode))
-    sql.push_str("BEGIN IMMEDIATE;\n")
+    sql.push_str("BEGIN IMMEDIATE;\n${COUNT_SAVE_SQL}, mark=${sql_text(mark)};\n")
     append_full_store_sync_sql(mut sql, st)?
+    if disk_files is .Some(files) {
+        sql.push_str("DELETE FROM disk_files;\n")
+        for i in 0u64..files.len() {
+            if files.key_at(i) is .Some(path) && files.val_at_view(i) is .Some(digest) {
+                sql.push_str("INSERT INTO disk_files(path,digest) VALUES(${sql_text(path.to_owned())},${sql_text(digest.to_owned())});\n")
+            }
+        }
+    }
     sql.push_str("COMMIT;\n")
-    let _ = sqlite3_exec_script(db.sqlite_bin, db.db_path, sql.into_str_lossy())?
-    .Ok(())
+    match pe.ffi.sqlite.run(handle, sql.into_str_lossy()) {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            if e.message.contains("saves.n") {
+                return .Err(EngineFault.new("project_in_use", "Another program has saved this project since it was opened here. This change is not saved. Open the project again to go on from what is saved."))
+            }
+            .Err(EngineFault.new("not_saved", "The change is not saved: ${e.message}. It is still in memory, and the next request tries again."))
+        }
+    }
+}
+
+/// Saves the current state. After an error it is only in memory.
+pub fn SqliteProjectStore.sync_store(db: SqliteProjectStore) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    write_store(db.handle, db.store, .None)
+}
+
+/// Saves the store of an `EngineService` that this database was opened for.
+pub fn SqliteProjectStore.sync_from_external(db: SqliteProjectStore, st: ProjectStore) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    write_store(db.handle, st, .None)
+}
+
+/// Closes the database. Everything after that is an error.
+pub fn SqliteProjectStore.close(db: SqliteProjectStore) needs { pe.ffi.sqlite.SqliteRaw } {
+    let _ = pe.ffi.sqlite.SqliteRaw.close(db.handle)
+}
+
+/// `[{"code":...,"message":...,"paths":[...]}]`
+pub fn SqliteProjectStore.notices_json(db: SqliteProjectStore) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_byte(91u8)
+    for i in 0u64..db.notices.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"code\":")
+        jb.push_str(db.notices[i].code)
+        jb.push_raw(",\"message\":")
+        jb.push_str(db.notices[i].message)
+        jb.push_raw(",\"paths\":")
+        jb.push_str_list(db.notices[i].paths.view_of())
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
 }
 
 /// Opens a session and persists it durably to SQLite WAL.
@@ -723,13 +815,14 @@ pub fn SqliteProjectStore.open_session(
     from_branch: str,
     requested_grants: pe_plugin.GrantSet,
     allowed_grants: pe_plugin.GrantSet,
-) -> Result<(Session, str), EngineFault> needs { std.sys.Process } {
+) -> Result<(Session, str), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let (sess, info) = db.store.open_session(actor, branch_opt, from_branch, requested_grants, allowed_grants)?
     db.sync_store()?
     .Ok((move sess, info))
 }
 
-/// Commits a validated project revision with compare-and-swap against SQLite WAL.
+/// Commits a revision if the branch is still at `expected_base`. Saving fails if another program has
+/// saved meanwhile, so its revision is never overwritten.
 pub fn SqliteProjectStore.commit_tree(
     mut db: SqliteProjectStore,
     sess: Session,
@@ -737,29 +830,7 @@ pub fn SqliteProjectStore.commit_tree(
     merged: Option<str>,
     next_project: Project,
     message: str,
-) -> Result<Revision, EngineFault> needs { std.sys.Process } {
-    // Verify live on-disk head before advancing in-memory + SQLite atomically
-    let head_q = "${sqlite_preamble(db.sync_mode)}SELECT 'H', hex(head) FROM branches WHERE name=${sql_text(sess.branch)};\n"
-    let head_out = sqlite3_exec_script(db.sqlite_bin, db.db_path, head_q)?
-    let hlines = parse_nonempty_lines(head_out)
-    let disk_head_opt: Option<str> = .None
-    for i in 0u64..hlines.len() {
-        let cols = split_pipe_cols(hlines[i])
-        if cols.len() >= 2u64 && cols[0u64] == "H" {
-            disk_head_opt = .Some(hex_decode_str(cols[1u64])?)
-            break
-        }
-    }
-    let .Some(disk_head) = disk_head_opt else {
-        return .Err(EngineFault.new("unknown_branch", "branch '${sess.branch}' not found in SQLite"))
-    }
-    if disk_head != expected_base {
-        return .Err(EngineFault.with_detail(
-            "revision_conflict",
-            "The target branch advanced on disk",
-            "{\"base\":\"${expected_base}\",\"head\":\"${disk_head}\",\"retry\":\"read_then_rebase\"}",
-        ))
-    }
+) -> Result<Revision, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let rev = db.store.commit_tree(sess, expected_base, merged, next_project, message)?
     db.sync_store()?
     .Ok(move rev)
@@ -772,7 +843,7 @@ pub fn SqliteProjectStore.fork_branch(
     name: str,
     revision_opt: Option<str>,
     shared: bool,
-) -> Result<str, EngineFault> needs { std.sys.Process } {
+) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let out = db.store.fork_branch(sess, name, revision_opt, shared)?
     db.sync_store()?
     .Ok(out)
@@ -784,7 +855,7 @@ pub fn SqliteProjectStore.stage_tree(
     sess: Session,
     expected_base: str,
     next_project: Project,
-) -> Result<StageRecord, EngineFault> needs { std.sys.Process } {
+) -> Result<StageRecord, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let rec = db.store.stage_tree(sess, expected_base, next_project)?
     db.sync_store()?
     .Ok(move rec)
@@ -796,7 +867,7 @@ pub fn SqliteProjectStore.commit_stage(
     sess: Session,
     stage_id: str,
     message: str,
-) -> Result<Revision, EngineFault> needs { std.sys.Process } {
+) -> Result<Revision, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let rev = db.store.commit_stage(sess, stage_id, message)?
     db.sync_store()?
     .Ok(move rev)
@@ -808,21 +879,21 @@ pub fn SqliteProjectStore.merge_branch(
     sess: Session,
     from_branch: str,
     message: str,
-) -> Result<(Revision, str), EngineFault> needs { std.sys.Process } {
+) -> Result<(Revision, str), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let (rev, common) = db.store.merge_branch(sess, from_branch, message)?
     db.sync_store()?
     .Ok((move rev, common))
 }
 
 /// Branch undo persisted atomically to SQLite WAL.
-pub fn SqliteProjectStore.undo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { std.sys.Process } {
+pub fn SqliteProjectStore.undo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let head = db.store.undo(sess)?
     db.sync_store()?
     .Ok(head)
 }
 
 /// Branch redo persisted atomically to SQLite WAL.
-pub fn SqliteProjectStore.redo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { std.sys.Process } {
+pub fn SqliteProjectStore.redo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let head = db.store.redo(sess)?
     db.sync_store()?
     .Ok(head)
@@ -836,14 +907,14 @@ pub fn SqliteProjectStore.save_receipt(
     key: str,
     input_hash: str,
     result_json: str,
-) -> Result<(), EngineFault> needs { std.sys.Process } {
+) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     db.store.save_receipt(actor, op, key, input_hash, result_json)
     db.sync_store()
 }
 
 /// Executes an explicit `PRAGMA wal_checkpoint(TRUNCATE)` for clean shutdown or backup.
-pub fn SqliteProjectStore.wal_checkpoint(db: SqliteProjectStore) -> Result<SqliteWalCheckpoint, EngineFault> needs { std.sys.Process } {
-    let out = sqlite3_exec_script(db.sqlite_bin, db.db_path, ".timeout 12000\nPRAGMA wal_checkpoint(TRUNCATE);\n")?
+pub fn SqliteProjectStore.wal_checkpoint(db: SqliteProjectStore) -> Result<SqliteWalCheckpoint, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let out = run_sql(db.handle, "PRAGMA wal_checkpoint(TRUNCATE);")?
     let lines = parse_nonempty_lines(out)
     if lines.len() == 0u64 {
         return .Ok(SqliteWalCheckpoint { busy: 0u64, log_frames: 0u64, checkpointed_frames: 0u64 })
@@ -856,9 +927,9 @@ pub fn SqliteProjectStore.wal_checkpoint(db: SqliteProjectStore) -> Result<Sqlit
 }
 
 /// Verifies `PRAGMA integrity_check`, `journal_mode`, `user_version`, and row counts live on disk.
-pub fn SqliteProjectStore.status(db: SqliteProjectStore) -> Result<SqliteStatus, EngineFault> needs { std.sys.Process } {
-    let q = ".timeout 12000\nSELECT 'I', integrity_check FROM pragma_integrity_check LIMIT 1;\nSELECT 'M', lower(journal_mode) FROM pragma_journal_mode;\nSELECT 'V', user_version FROM pragma_user_version;\nSELECT 'N', (SELECT count(*) FROM trees), (SELECT count(*) FROM revisions), (SELECT count(*) FROM branches), (SELECT count(*) FROM sessions), (SELECT count(*) FROM receipts), (SELECT count(*) FROM events);\n"
-    let out = sqlite3_exec_script(db.sqlite_bin, db.db_path, q)?
+pub fn SqliteProjectStore.status(db: SqliteProjectStore) -> Result<SqliteStatus, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let q = "SELECT 'I', integrity_check FROM pragma_integrity_check LIMIT 1;\nSELECT 'M', lower(journal_mode) FROM pragma_journal_mode;\nSELECT 'V', user_version FROM pragma_user_version;\nSELECT 'N', (SELECT count(*) FROM trees), (SELECT count(*) FROM revisions), (SELECT count(*) FROM branches), (SELECT count(*) FROM sessions), (SELECT count(*) FROM receipts), (SELECT count(*) FROM events);\n"
+    let out = run_sql(db.handle, q)?
     let lines = parse_nonempty_lines(out)
 
     let ok = false
