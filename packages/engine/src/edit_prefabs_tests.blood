@@ -1,0 +1,140 @@
+/// Prefabs with children, from their definition to a copy that somebody has changed. The first test and
+/// the pool are those of `crates/engine/src/author.rs`.
+namespace engine
+
+priv const LAMP_OP: str = "{\"op\":\"prefab.define\",\"prefab\":\"wallLamp\",\"components\":{\"Light\":{\"color\":\"#ffffff\",\"radius\":4,\"lumens\":100}}}"
+
+/// A door with a lamp from another prefab and boxes with these names and colours.
+priv fn door_op(boxes: [(str, str)]) -> str {
+    let parts = "\"lamp\":{\"prefab\":\"wallLamp\",\"at\":[0,2,0]}"
+    for i in 0u64..boxes.len() {
+        let (name, color) = boxes[i]
+        parts = "${parts},\"${name}\":{\"at\":[0.5,1,0],\"tags\":[\"panel\"],\"components\":{\"Visual\":{\"kind\":\"box\",\"color\":\"${color}\"}}}"
+    }
+    tree_op("door", "{\"tags\":[\"door\"],\"children\":{${parts}}}")
+}
+
+priv fn tree_op(name: str, tree: str) -> str { "{\"op\":\"prefab.define\",\"prefab\":\"${name}\",\"tree\":${tree}}" }
+
+/// Defines a prefab from a tree. Empty if it was done, or what is wrong.
+priv fn define_tree(mut p: pe_project.ProjectFiles, name: str, tree: str) -> str {
+    let op = tree_op(name, tree)
+    run_ops(mut p, "[${op}]")
+}
+
+priv fn note_of(p: pe_project.ProjectFiles, way: str) -> str { value_at(p, "scenes/main.scene.json", "instances/${way}") }
+
+priv fn above_of(p: pe_project.ProjectFiles, id: str) -> str { value_at(p, "scenes/main.scene.json", "entities/${id}/parent") }
+
+test "a changed prefab reaches each part of its copies, and what somebody did there stays" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let door = door_op([("left", "#445566"), ("right", "#445566"), ("badge", "#aaaaaa"), ("plaque", "#bbbbbb")])
+        assert run_ops(mut p, "[${LAMP_OP},${door},{\"op\":\"prefab.instantiate\",\"prefab\":\"door\",\"id\":\"vault\",\"at\":[4,0,-2],\"overrides\":{\"lamp\":{\"Light\":{\"color\":\"#ffaa00\"}}}}]") == ""
+        assert above_of(p, "vault--lamp") == "\"vault\"" && in_scene(p, "vault", "Transform").starts_with("{\"translation\":[4.0,0.0,-2.0]")
+        assert value_at(p, "scenes/main.scene.json", "entities/vault/tags") == "[\"door\"]"
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"vault--left\",\"component\":\"Visual\",\"field\":\"color\",\"value\":\"#112233\"},{\"op\":\"set\",\"entity\":\"vault--plaque\",\"component\":\"Visual\",\"field\":\"color\",\"value\":\"#998877\"},{\"op\":\"remove\",\"entity\":\"vault--right\"}]") == ""
+        assert note_of(p, "vault/overrides/lamp") == "{\"Light\":{\"color\":\"#ffaa00\"}}"
+        assert note_of(p, "vault/overrides/left") == "{\"Visual\":{\"color\":\"#112233\"}}"
+        assert note_of(p, "vault/removed") == "[\"right\"]" && note_of(p, "vault/nodes/right") == ""
+
+        // A prefab in the prefab
+        let lamp = LAMP_OP.replace("100", "250").replace("#ffffff", "#00ff00")
+        assert run_ops(mut p, "[${lamp}]") == ""
+        assert in_scene(p, "vault--lamp", "Light") == "{\"color\":\"#ffaa00\",\"radius\":4,\"lumens\":250}"
+
+        // `badge` and `plaque` are gone, and `sensor` is new
+        let next = door_op([("left", "#778899"), ("right", "#778899"), ("sensor", "#22aa22")]).replace("[0,2,0]", "[0,2.5,0]").replace("[0.5,1,0]", "[0.5,3,0]")
+        assert run_ops(mut p, "[${next}]") == ""
+        assert in_scene(p, "vault--left", "Visual").contains("#112233") && in_scene(p, "vault--left", "Transform").starts_with("{\"translation\":[0.5,3.0,0.0]")
+        assert in_scene(p, "vault--lamp", "Transform").starts_with("{\"translation\":[0.0,2.5,0.0]") && in_scene(p, "vault--lamp", "Light").contains("#ffaa00")
+        assert in_scene(p, "vault", "Transform").starts_with("{\"translation\":[4.0,0.0,-2.0]")
+        assert above_of(p, "vault--sensor") == "\"vault\"" && in_scene(p, "vault--right", "Visual") == ""
+        assert in_scene(p, "vault--badge", "Visual") == "" && in_scene(p, "vault--plaque", "Visual").contains("#998877")
+        assert note_of(p, "vault/nodes/badge") == "" && note_of(p, "vault/nodes/plaque") == ""
+        assert note_of(p, "vault/overrides/plaque") == "" && note_of(p, "vault/removed") == "[\"right\"]"
+    }
+}
+
+test "a prefab that cannot be made is refused" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert define_tree(mut p, "loop", "{\"children\":{\"a\":{\"prefab\":\"loop\"}}}").contains("cycle")
+        assert define_tree(mut p, "b", "{\"children\":{\"leaf\":{}}}") == "" && define_tree(mut p, "a", "{\"children\":{\"b\":{\"prefab\":\"b\"}}}") == ""
+        assert define_tree(mut p, "b", "{\"children\":{\"a\":{\"prefab\":\"a\"}}}").contains("cycle")
+        assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"prefab\":\"nothing\"}}}").contains("unknown prefab 'nothing'")
+        assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"scale\":[2,1,1],\"children\":{\"y\":{}}}}}").contains("its scale needs to be [1,1,1]")
+        assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"scale\":[0,1,1]}}}").contains("a scale above 0")
+        assert define_tree(mut p, "c", "{\"childs\":{}}").contains("has no field 'childs'")
+        assert define_tree(mut p, "c", "{\"overrides\":{\"x\":{\"at\":[0,0,0]}}}").contains("no such part")
+        assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"a\",\"id\":\"one\",\"overrides\":{\"b/no\":{}}}]").contains("has no part 'b/no'")
+
+        // 64 prefabs in each other are allowed, and one more is not
+        let ops = tree_op("p0", "{}")
+        for i in 1u64..65u64 {
+            let next = tree_op("p${i}", "{\"prefab\":\"p${i - 1u64}\"}")
+            ops = "${ops},${next}"
+        }
+        assert run_ops(mut p, "[${ops}]") == ""
+        assert define_tree(mut p, "p65", "{\"prefab\":\"p64\"}").contains("more than 64 prefabs in each other")
+
+        // What is in use stays
+        assert run_ops(mut p, "[{\"op\":\"prefab.remove\",\"prefab\":\"b\"}]").contains("prefab 'a' still has 'b' in it")
+        assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"a\",\"id\":\"one\"},{\"op\":\"prefab.remove\",\"prefab\":\"a\"}]").contains("'one' is still a copy of 'a'")
+    }
+}
+
+test "a family becomes a prefab, and a prefab in a prefab can be changed part by part" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"rig\",\"at\":[3,0,4],\"tags\":[\"prop\"]},{\"op\":\"create\",\"id\":\"rig-head\",\"name\":\"head\",\"parent\":\"rig\",\"at\":[0,1.5,0]},{\"op\":\"create\",\"id\":\"rig-eye\",\"name\":\"left eye\",\"parent\":\"rig-head\"},{\"op\":\"prefab.define\",\"prefab\":\"rig\",\"entity\":\"rig\",\"recursive\":true},{\"op\":\"prefab.instantiate\",\"prefab\":\"rig\",\"id\":\"copy\",\"at\":[-2,0,1]}]") == ""
+        assert above_of(p, "copy--head") == "\"copy\"" && above_of(p, "copy--head--rig-eye") == "\"copy--head\""
+        assert in_scene(p, "copy--head", "Transform").starts_with("{\"translation\":[0.0,1.5,0.0]")
+        assert value_at(p, "scenes/main.scene.json", "entities/copy--head--rig-eye/name") == "\"left eye\""
+
+        // A part of the inner prefab gets another place and one more child
+        let two = "{\"op\":\"prefab.define\",\"prefab\":\"two\",\"tree\":{\"children\":{\"r\":{\"prefab\":\"rig\",\"children\":{\"head\":{\"at\":[0,9,0],\"children\":{\"hat\":{}}}},\"overrides\":{\"head/rig-eye\":{\"at\":[1,0,0]}}}}}}"
+        assert run_ops(mut p, "[${two},{\"op\":\"prefab.instantiate\",\"prefab\":\"two\",\"id\":\"t\"}]") == ""
+        assert in_scene(p, "t--r--head", "Transform").starts_with("{\"translation\":[0.0,9.0,0.0]")
+        assert in_scene(p, "t--r--head--rig-eye", "Transform").starts_with("{\"translation\":[1.0,0.0,0.0]")
+        assert above_of(p, "t--r--head--hat") == "\"t--r--head\"" && value_at(p, "scenes/main.scene.json", "entities/t--r/tags") == "[\"prop\"]"
+
+        // An ID that would be too long ends in a digest instead
+        let long = "a23456789b123456789c123456789d123456789e123456789f123456789g123456789h123456789"
+        assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"two\",\"id\":\"${long}\"}]") == ""
+        let digest = pe_codec.digest_str("[\"${long}\",\"r/head/rig-eye\"]")
+        assert above_of(p, "${long[0u64..72u64]}--n_${digest[0u64..18u64]}") != ""
+    }
+}
+
+test "a pool of doors has every part in each slot" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let door = door_op([("left", "#445566")])
+        assert run_ops(mut p, "[${LAMP_OP},${door},{\"op\":\"prefab.pool\",\"prefab\":\"door\",\"count\":2,\"prefix\":\"dp\"}]") == ""
+        for id in ["dp--000", "dp--001"] {
+            assert in_scene(p, id, "Driver") == "{\"pool\":\"door\"}"
+            assert above_of(p, "${id}--left") == "\"${id}\"" && above_of(p, "${id}--lamp") == "\"${id}\""
+            assert note_of(p, "${id}/overrides") == ""
+        }
+        // The slots stay slots when the door changes
+        let black = door.replace("#445566", "#000000")
+        assert run_ops(mut p, "[${black}]") == ""
+        assert in_scene(p, "dp--001", "Driver") == "{\"pool\":\"door\"}" && in_scene(p, "dp--001--left", "Visual").contains("#000000")
+    }
+}
+
+test "a prefab can get children after its copies were made, and lose them again" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"prefab.define\",\"prefab\":\"door\",\"components\":{}},{\"op\":\"prefab.instantiate\",\"prefab\":\"door\",\"id\":\"d\",\"name\":\"Front door\",\"at\":[1,0,0]}]") == ""
+        let door = door_op([("left", "#445566")])
+        assert run_ops(mut p, "[${LAMP_OP},${door}]") == ""
+        assert above_of(p, "d--left") == "\"d\"" && value_at(p, "scenes/main.scene.json", "entities/d/name") == "\"Front door\""
+        assert in_scene(p, "d", "Transform").starts_with("{\"translation\":[1.0,0.0,0.0]")
+        // Something stands on the lamp, so the lamp stays
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"bird\",\"parent\":\"d--lamp\"},{\"op\":\"prefab.define\",\"prefab\":\"door\",\"components\":{}}]") == ""
+        assert in_scene(p, "d--left", "Transform") == "" && above_of(p, "bird") == "\"d--lamp\"" && above_of(p, "d--lamp") == "\"d\""
+        assert note_of(p, "d/nodes") == "{\"\":\"d\"}"
+    }
+}
