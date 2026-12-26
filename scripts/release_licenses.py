@@ -64,7 +64,7 @@ KNOWN = set(
 # First-party packages allowed to declare or bridge native FFI outside ffi/*.
 PURE_FFI_BRIDGE_PACKAGES = {
     "pe-script": {"c_sources_allowed": True, "allow_ffi_deps": set()},
-    "engine": {"c_sources_allowed": False, "allow_ffi_deps": {"pe-script", "pe.ffi.codecs", "pe.ffi.net-tls"}},
+    "engine": {"c_sources_allowed": False, "allow_ffi_deps": {"pe-script", "pe.ffi.codecs", "pe.ffi.net-tls", "pe.ffi.sqlite"}},
 }
 
 # Repo-tracked generated artifacts owned by the licensing pipeline.
