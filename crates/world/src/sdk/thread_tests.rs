@@ -187,9 +187,12 @@ fn the_last_call_that_asks_for_a_sequence_gets_it() {
     // Some calls are slow, so that they end in another order than they are made in. Fields of
     // actors are checked on the thread of the call, the sequence is not.
     let game = |ask: &str, batch: bool| {
-        let count = if batch { BATCH + 5 } else { 11 };
+        // A release build takes several threads from 4 calls on, others from 2.
+        let batches = if cfg!(debug_assertions) { 2 } else { 4 };
+        let count = if batch { (batches - 1) * BATCH + 5 } else { 11 };
+        let work = 1400 / count;
         let mut p = crowd(count, 0, &format!(
-            "function tick(c){{const i=Number(c.id.slice(5));let n=0;for(let k=0;k<({count}-i)*10;k++)n+=k%3;
+            "function tick(c){{const i=Number(c.id.slice(5));let n=0;for(let k=0;k<({count}-i)*{work};k++)n+=k%3;
                 c.change(c.me,{{translation:[i,n%5,c.tick]}});{ask};c.change(c.me,{{scale:[1,1,2]}})}}
             return {{onTick:tick,onBatch(x,rows){{rows.forEach(tick)}}}}"
         ));
@@ -628,7 +631,7 @@ fn a_refused_command_or_state_says_what_is_wrong() {
         ("c.send({...c.me,generation:7},'ping',1)", "stale_reference unit-01"),
         ("c.enable(c.me,'move',false);c.send(c.me,'ping',1)", r#"1 "send": missing_subscriber unit-01 for ping"#),
         ("c.sendDown('ping',1)", r#"scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2"#),
-        ("for(let i=0;i<200;i++)c.emit('ping',i)", r#"128 "emit": message delivery budget exceeded"#),
+        ("for(let i=0;i<200;i++)c.emit('ping',i)", r#"102 "emit": message delivery budget exceeded"#),
         ("c.schedule('a b',1)", r#"0 "schedule": expected a stable key"#),
         ("c.schedule('a',-1)", r#"0 "schedule": invalid value: integer `-1`, expected u32"#),
         ("c.schedule('a',4e9)", r#"0 "schedule": timer outside allowed duration or data size"#),
@@ -642,7 +645,8 @@ fn a_refused_command_or_state_says_what_is_wrong() {
         ("c.state=4", "unit-01/move.state: expected object"),
     ];
     for (script, says) in cases {
-        let mut p = crowd(3, 0, &format!("return {{onTick(c){{if(c.id==='unit-01'&&c.tick>1){{{script}}}}}}}"));
+        // A release build takes several threads from 4 calls on.
+        let mut p = crowd(4, 0, &format!("return {{onTick(c){{if(c.id==='unit-01'&&c.tick>1){{{script}}}}}}}"));
         let id = p.scene.entities.iter().position(|e| e.id == "unit-02").unwrap();
         p.scene.entities[id].tags = vec!["other".into()];
         p.game.budgets = serde_json::from_value(json!({"target": "web"})).unwrap();
