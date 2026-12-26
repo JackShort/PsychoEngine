@@ -1292,6 +1292,7 @@ impl Renderer {
             && let Some(cg) = &slot.custom_gbuf
         {
             self.record_custom_gbuf(e, cg, &slot.depth.view, Share::All, false);
+            self.record_surface_layers(e, cg, &slot.depth.view);
             self.record_told_light(e, cg, &cg.resolve_groups[probe_idx]);
         }
         let mut veil_drawn = false;
@@ -1427,18 +1428,14 @@ impl Renderer {
             pass.set_bind_group(0, &slot.compose[probe_idx][cloud_idx], &[]);
             pass.set_bind_group(1, &slot.compose_indirect, &[]);
             pass.draw(0..3, 0..1);
-            let sprites = if layer.is_some() { r.fx.marks() } else { r.fx.sprites() };
-            if sprites > 0
+            if layer.is_none()
+                && r.fx.airborne()
                 && let (Some(dust), Some(scene_pipe)) =
                     (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.look(p.detail)))
             {
                 pass.set_pipeline(scene_pipe);
                 pass.set_bind_group(0, &dust.scene, &[]);
-                if layer.is_some() {
-                    pass.draw(0..6, 0..sprites);
-                } else {
-                    r.fx.draw(&mut pass, 0..sprites);
-                }
+                r.fx.draw(&mut pass);
             }
         }
         encode_native_plugins(

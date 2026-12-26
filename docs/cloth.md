@@ -218,7 +218,7 @@ All live cloth and hair of a scene share 256 MiB, or what one buffer of the grap
 | `damping` | 1.8 | Loss of speed per second, 0–20. |
 | `stretchCompliance`, `shearCompliance`, `bendCompliance` | 0.00001, 0.00008, 0.0025 | Zero is rigid. |
 | `friction`, `thickness` | 0.35, 0.004 | Against colliders and the world, 0–1 and 0–0.25 metres. |
-| `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. |
+| `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. A cloth less than 80 pixels wide on the screen takes fewer `iterations`, half as many at 40 pixels, which moves its hem by two pixels at most. Films always take all of them. |
 | `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
 | `colliders` | none | Up to 64 `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
 | `limbs` | true | Whether the limbs of the wearer push the cloth. |

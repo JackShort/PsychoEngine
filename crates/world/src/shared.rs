@@ -20,8 +20,12 @@ use refill::over;
 pub struct Shared<V> {
     map: Arc<BTreeMap<String, V>>,
     /// Where the clones of a map leave it for each other.
-    spare: Arc<Mutex<Option<BTreeMap<String, V>>>>,
+    spare: Arc<Mutex<Vec<BTreeMap<String, V>>>>,
 }
+
+/// How many maps wait at most. A tick can copy one twice, before and after it keeps what was, and
+/// the state that it replaces leaves both.
+const SPARE: usize = 2;
 
 impl<V> Clone for Shared<V> {
     fn clone(&self) -> Self {
@@ -35,9 +39,9 @@ impl<V> Drop for Shared<V> {
             && Arc::strong_count(&self.spare) > 1
             && let Ok(mut spare) = self.spare.lock()
         {
-            let old = spare.replace(std::mem::take(map));
-            drop(spare);
-            drop(old);
+            if spare.len() < SPARE {
+                spare.push(std::mem::take(map));
+            }
         }
     }
 }
@@ -66,7 +70,7 @@ impl<V> Deref for Shared<V> {
 impl<V: Refill> DerefMut for Shared<V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if Arc::strong_count(&self.map) > 1 {
-            let spare = self.spare.lock().ok().and_then(|mut spare| spare.take());
+            let spare = self.spare.lock().ok().and_then(|mut spare| spare.pop());
             if let Some(mut spare) = spare
                 && over(&mut spare, &self.map)
             {
@@ -181,11 +185,15 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lent<T> {
 /// Looks up ascending keys by walking along a sorted map. For most of the keys
 /// of a large map that takes far fewer string comparisons than a search each.
 pub struct Along<'a, V> {
-    rest: std::iter::Peekable<btree_map::Iter<'a, String, V>>,
+    rest: std::iter::Peekable<btree_map::Range<'a, String, V>>,
 }
 impl<'a, V> Along<'a, V> {
     pub fn new(map: &'a BTreeMap<String, V>) -> Self {
-        Self { rest: map.iter().peekable() }
+        Self::from(map, "")
+    }
+    /// For keys that all come at or after this one.
+    pub fn from(map: &'a BTreeMap<String, V>, first: &str) -> Self {
+        Self { rest: map.range::<str, _>((std::ops::Bound::Included(first), std::ops::Bound::Unbounded)).peekable() }
     }
     /// Every call needs a key after the one before.
     pub fn get(&mut self, key: &str) -> Option<&'a V> {
@@ -256,6 +264,28 @@ mod tests {
             places.insert(place(&now));
         }
         assert_eq!(places.len(), 2);
+    }
+    #[test]
+    fn a_wide_map_that_a_tick_copies_twice_needs_no_new_memory() {
+        let mut state: [Shared<Row>; 2] = [map(0..700, 1).into(), Shared::default()];
+        let mut places = std::collections::BTreeSet::new();
+        for tick in 0..20 {
+            let mut next = state[0].clone();
+            next.get_mut("007").unwrap().name = format!("first {tick}");
+            let before = next.clone();
+            next.get_mut("690").unwrap().name = format!("then {tick}");
+            let mut expected = map(0..700, 1);
+            expected.get_mut("007").unwrap().name = format!("first {tick}");
+            if tick > 0 {
+                expected.get_mut("690").unwrap().name = format!("then {}", tick - 1);
+            }
+            assert_eq!(*before, expected);
+            expected.get_mut("690").unwrap().name = format!("then {tick}");
+            assert_eq!(*next, expected);
+            places.extend([place(&next), place(&before)]);
+            state = [next, before];
+        }
+        assert_eq!(places.len(), 4);
     }
     #[test]
     fn a_map_that_somebody_holds_is_never_written_to() {

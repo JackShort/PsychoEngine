@@ -6,6 +6,7 @@
 
 pub mod effects;
 pub mod emission;
+pub(crate) mod gather;
 
 use ::render::{
     gpu::{self, HDR, buf, sample, tex},
@@ -16,6 +17,7 @@ use ::render::{
     rig::View,
     timing::Timer,
 };
+use effects::Effects;
 use glam::Vec3;
 use serde_json::Value;
 use std::any::Any;
@@ -29,6 +31,8 @@ use wgpu::{
 pub const EMISSION_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/emission.wgsl");
 /// Embedded WGSL source of the passes that sort particles that play a sheet.
 pub const PARTICLE_ORDER_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/particle_order.wgsl");
+/// Embedded WGSL source of the passes that leave out the empty places of the emitters.
+pub const PARTICLE_GATHER_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/particle_gather.wgsl");
 /// Embedded WGSL snippet linked into `particles.wgsl` when an emitter has a `sheet`.
 pub const PARTICLE_SHEETS_WGSL: &str = world::wgsl!("../../shaders/particle_sheet_table.wgsl", "../../shaders/particle_sheets.wgsl");
 /// Embedded WGSL source for world-space particle billboards, ribbons, sparks, and ground marks.
@@ -48,7 +52,7 @@ pub fn particle_shader(look: ParticleLook) -> String {
         source = swap(source, none, PARTICLE_LAMPS_WGSL);
     }
     if look.sheets {
-        let card = "fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{return blank;}\n";
+        let card = "fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{return blank;}\n";
         source = swap(source, card, "");
         source = swap(source, "fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}", PARTICLE_SHEETS_WGSL);
         if look.detail {
@@ -104,18 +108,21 @@ pub struct VfxParticlePipelines {
     /// Variants for lamps and sheets, compiled when a scene first needs one.
     looks: [OnceLock<ParticleShaderPair>; 6],
     order: OnceLock<emission::OrderPipelines>,
+    gather: gather::GatherPipelines,
 }
 
 impl VfxParticlePipelines {
     pub fn new(d: &Device) -> Self {
         let fx = gpu::shader(d, "eye and ground particles", PARTICLES_WGSL, false);
         let emission_mod = gpu::shader(d, "particle trajectories", EMISSION_WGSL, false);
+        let gather_mod = gpu::shader(d, "particle gathering", PARTICLE_GATHER_WGSL, false);
         Self {
             simulate: gpu::cs(d, &emission_mod, "emit_particles"),
             simulate_stateful: emission::StatefulPipelines::new(d, &emission_mod),
             dust: ParticleShaderPair::new(d, &fx),
             looks: Default::default(),
             order: OnceLock::new(),
+            gather: gather::GatherPipelines::new(d, &gather_mod),
         }
     }
 
@@ -203,10 +210,6 @@ impl ParticleSystemHandle for VfxParticleSystem {
         &self.effects.buffer
     }
 
-    fn marks(&self) -> u32 {
-        self.effects.marks()
-    }
-
     fn sprites(&self) -> u32 {
         self.effects.sprites()
     }
@@ -223,8 +226,8 @@ impl ParticleSystemHandle for VfxParticleSystem {
         self.effects.simulation.count
     }
 
-    fn sorted(&self) -> std::ops::Range<u32> {
-        self.effects.simulation.sorted()
+    fn arguments(&self) -> &Buffer {
+        &self.effects.drawn.arguments
     }
 
     fn has_sheets(&self) -> bool {
@@ -232,8 +235,7 @@ impl ParticleSystemHandle for VfxParticleSystem {
     }
 
     fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>) {
-        let spare = self.effects.spare.clone();
-        self.effects.simulation.place_sheets(spare, slot);
+        self.effects.simulation.place_sheets(slot);
     }
 
     fn sheet_layers(&self) -> Vec<u32> {
@@ -337,7 +339,7 @@ impl ParticleSystemHandle for VfxParticleSystem {
         };
         let mut list = vec![
             buf(0, ctx.uniform),
-            buf(1, &self.effects.buffer),
+            buf(1, &self.effects.drawn.sprites),
             tex(3, ctx.noise),
             sample(4, ctx.tile_sampler),
             tex(6, ctx.veil),
@@ -448,11 +450,21 @@ impl ParticleSystemHandle for VfxParticleSystem {
         programs: &dyn ParticlePipelinesHandle,
         uniform: &Buffer,
     ) {
-        let programs = programs.as_any().downcast_ref::<VfxParticlePipelines>();
-        if let Some(programs) = programs.filter(|_| self.effects.simulation.has_sheets()) {
-            let (passes, sprites) = (programs.order(device), &self.effects.buffer);
-            self.effects.simulation.record_order(device, encoder, passes, uniform, sprites);
+        let Some(programs) = programs.as_any().downcast_ref::<VfxParticlePipelines>() else { return };
+        let Effects { simulation, buffer, drawn, .. } = &self.effects;
+        let places = self.effects.sprites();
+        if places == 0 {
+            encoder.clear_buffer(&drawn.arguments, 0, None);
+            return;
         }
+        // One pass for all steps. A pass of its own takes the graphics card longer to begin and
+        // to end than most of the steps.
+        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor { label: Some("particle order"), timestamp_writes: None });
+        if simulation.has_sheets() {
+            simulation.record_order(device, &mut pass, programs.order(device), uniform, buffer, drawn);
+        }
+        let [table, ranks] = simulation.sheet_order();
+        drawn.record(device, &mut pass, &programs.gather, [table, ranks, buffer], places);
     }
 }
 
@@ -1029,9 +1041,8 @@ mod tests {
                     });
                     pass.set_pipeline(pipelines.scene_pipeline(device, look));
                     pass.set_bind_group(0, &groups.scene, &[]);
-                    assert!(sys.sorted().len() >= cards, "{} of {cards} cards", sys.sorted().len());
-                    pass.draw(0..6, sys.sorted());
-                    pass.draw(0..6, 0..sys.sprites());
+                    assert!(sys.sprites() as usize >= cards, "{} of {cards} cards", sys.sprites());
+                    pass.draw_indirect(sys.arguments(), 0);
                 }
                 queue.submit([enc.finish()]);
             }

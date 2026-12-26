@@ -712,6 +712,10 @@ impl RenderPluginInstance for CrowdsRenderInstance {
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
     }
 
+    fn stops_particles(&self) -> bool {
+        self.active
+    }
+
     fn encode(
         &mut self,
         stage: RenderStage,

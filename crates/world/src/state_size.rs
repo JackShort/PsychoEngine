@@ -23,6 +23,17 @@ fn length(value: &Value) -> usize {
     serde_json::to_writer(&mut count, value).expect("a value is always JSON");
     count.0
 }
+/// No less than [`length`], and much faster, since it writes out no numbers.
+fn bound(value: &Value) -> usize {
+    let text = |s: &str| 2 + s.len() + 5 * s.bytes().filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\')).count();
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 25,
+        Value::String(s) => text(s),
+        Value::Array(list) => 2 + list.iter().map(|v| 1 + bound(v)).sum::<usize>(),
+        Value::Object(rows) => 2 + rows.iter().map(|(k, v)| 2 + text(k) + bound(v)).sum::<usize>(),
+    }
+}
 /// The `count` entries with the longest JSON, with their sizes.
 fn largest(entries: &Map<String, Value>, count: usize) -> String {
     let mut rows = entries.iter().map(|(k, v)| (length(v), k)).collect::<Vec<_>>();
@@ -49,8 +60,11 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
     let Some(keys) = state.as_object() else {
         return Err(format!("{name} must be an object"));
     };
-    let bytes = length(state);
     let limit = kib.saturating_mul(1024);
+    if bound(state) <= limit {
+        return Ok(());
+    }
+    let bytes = length(state);
     if bytes <= limit {
         return Ok(());
     }
@@ -138,6 +152,18 @@ mod tests {
     fn the_length_is_that_of_the_text() {
         let v = json!({"a\"b\n": [1, -2.5, 1e-9, 0.1, null, true], "ü": {"\u{1}": "tab\t and \\"}, "empty": {}});
         assert_eq!(length(&v), v.to_string().len());
+    }
+    #[test]
+    fn a_state_is_never_longer_than_its_bound() {
+        let numbers = [f64::MAX, f64::MIN_POSITIVE, -f64::EPSILON, -1.2345678901234567e-300, 0.1 + 0.2, -0.0, 1e15];
+        let whole = [json!(u64::MAX), json!(i64::MIN), json!(0), json!(null), json!(false), json!([]), json!({}), json!("")];
+        let text = [json!("a\"b\n\u{1}\u{7f}\\"), json!({"ü\t": {"\"": "é"}, "": [[], {}]})];
+        for v in numbers.map(|x| json!(x)).into_iter().chain(whole).chain(text) {
+            let rows = json!({"one": v, "more": [v, v, v]});
+            for v in [v, rows] {
+                assert!(bound(&v) >= length(&v), "{v}: {} < {}", bound(&v), length(&v));
+            }
+        }
     }
     #[test]
     fn a_refused_sound_config_reports_its_size_and_largest_parts() {

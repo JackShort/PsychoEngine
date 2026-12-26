@@ -104,7 +104,9 @@ interface LightSpot { direction?:Vec3, inner:number, outer:number }
 /** Emitter size in metres. A rect spans local X by Y and emits towards local -Z. */
 type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,height:number}|{kind:"tube",length:number,radius?:number}
 /** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
-type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
+type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null, flicker?:LightFlicker|null }
+/** Unsteady like a fire: `amount` of its lumens (0–1) up and down, `rate` times a second, up to `sway` metres from its place. */
+type LightFlicker = { amount:number, rate:number, sway?:number }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
 /** The rate (particles born per second, 0 to stop), color, size and speed of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch.
  * size (0.01 to 100, default 1) multiplies the radius and spawn volume, and speed (0 to 100, default 1) the launch velocity, spread and outward speed, of the particles born from then on. Both need a simulation. */
@@ -212,7 +214,7 @@ interface EmitterSimulation {
 }
 interface LightSnapshot {
   color:string, radius:number, lumens:number, scattering?:number,
-  spot?:Required<LightSpot>, source?:LightSource, emissive?:string
+  spot?:Required<LightSpot>, source?:LightSource, emissive?:string, flicker?:LightFlicker
 }
 type EmitterSnapshot = Required<EmitterEdit>
 interface TransformSnapshot {
@@ -351,8 +353,27 @@ interface MaterialOverrideSnapshot {
   renderTarget?:string,
   coatWeight?:number, coatRoughness?:number, sheenWeight?:number, sheenRoughness?:number
 }
+/** A way that the engine takes the actor along by itself. */
+interface Flight {
+  /** How long the whole way takes. */
+  seconds:number,
+  /** The four points of a cubic Bézier curve. Without them give a velocity. */
+  curve?:[Vec3,Vec3,Vec3,Vec3], velocity?:Vec3, acceleration?:Vec3,
+  /** Seconds that are already over. */
+  at?:number, hold?:boolean,
+  /** "way": +Z along the way, +Y up. "camera": +Y back along the way, +Z toward the camera. */
+  face?:"way"|"camera",
+  /** Radians a second about its own axes. */
+  spin?:Vec3,
+  /** Metres beside the way, in the frame of face "way". */
+  offset?:Vec3,
+  /** At the end hide the actor, put out its light and stop its emitter. */
+  hide?:boolean
+}
 interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
+  /** `null` ends a flight, `{hold}` stops it for a while. */
+  flight?:Flight|{hold:boolean}|null,
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,

@@ -1,5 +1,5 @@
-// Emitters whose particles play a film. Linked in front of emission.wgsl, particle_order.wgsl
-// and particle_sheets.wgsl. Mirrors `SheetGpu` and `SheetTable` in emission.rs.
+// Emitters whose particles play a film. Linked in front of emission.wgsl, particle_order.wgsl,
+// particle_gather.wgsl and particle_sheets.wgsl. Mirrors `SheetGpu` and `SheetTable` in emission.rs.
 struct Sheet{
     // Columns, rows, frames, seconds of one run (0 for the life of the particle).
     cells:vec4f,
@@ -14,7 +14,7 @@ struct Sheet{
     // width grows, bits of the exponent by which the film slows down.
     ids:vec4u,
 }
-// `head`: first sorted sprite, how many there are, and how many stretches of unsorted ones.
+// `head`: 0, how many particles are sorted, in how many stretches they stand, and the places of all particles.
 struct SheetTable{head:vec4u,at:array<Sheet>}
 @group(0) @binding(9) var<storage,read> sheets:SheetTable;
 // A sprite type holds one plus the row of its sheet above these bits.

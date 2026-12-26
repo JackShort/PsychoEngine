@@ -338,7 +338,7 @@ impl ParticleLayer{
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
             color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
         pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
-        r.fx.draw(&mut pass,r.fx.marks()..r.fx.sprites());
+        r.fx.draw(&mut pass);
     }
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle overlay"),
         color_attachments:&[attach(&history[1-i].view,false),attach(&self.open[i].view,false)],..Default::default()});
@@ -2799,7 +2799,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       if late&&let Some(output)=&self.output{
           // Whatever the scene reads is written by now.
           let lists=self.reel.so_far();
-          self.presentation.submit(||self.queue.submit(lists));
+          self.presentation.submit_scene(||self.queue.submit(lists));
           tex=self.presentation.ask(output,&self.device,&self.config)?;
           display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       }
@@ -3278,10 +3278,7 @@ impl Renderer{
       if ranges.is_empty(){return}
       let filled=noting&&self.record_noted_surfaces(e,cg);
       let ordinary=|range:&&crate::visual::CustomRange|!noting||self.noted(range).is_none();
-      if filled&&!ranges.iter().any(|r|ordinary(&r)){
-          if cg.layered{self.record_surface_layers(e,cg,depth_view);}
-          return;
-      }
+      if filled&&!ranges.iter().any(|r|ordinary(&r)){return}
       let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
           label:Some("custom material gbuffer"),
           timestamp_writes:None,
@@ -3299,8 +3296,6 @@ impl Renderer{
           pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
           m_vis.draw_custom(&mut pass,range,share);
       }
-      drop(pass);
-      if cg.layered{self.record_surface_layers(e,cg,depth_view);}
   }
   /// Draw what draws once into the depth, with a note per pixel. It comes after
   /// everything else in the depth, so that no note is left where that is in front.
@@ -3391,7 +3386,9 @@ impl Renderer{
           pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
       }
   }
-  fn record_surface_layers(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView){
+  /// What lies on the surfaces that `record_custom_gbuf` drew, if anything does.
+  pub(super) fn record_surface_layers(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView){
+      if !cg.layered{return}
       let Some((models,bind))=self.steady.world.visuals.as_ref().zip(self.bind.visuals.as_ref())else{return};
       let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
           label:Some("layers on surfaces"),
@@ -3733,19 +3730,53 @@ impl Renderer{
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     if !first{casters(e,journal);}
     self.unlit=late;
-    if late{0}else{self.record_light(e,i,journal)}
+    if late{return 0}
+    self.record_lamp_shadows(e,journal);
+    self.record_sun(e,journal)|self.record_bounce(e,i,journal)
   }
-  /// The shadow maps and the update of the bounced light. The card can draw the shadows' geometry
-  /// and trace the light while it works on the pixels of the surfaces, which need neither. So they
-  /// come after those, or in front of all views when more than one picture needs them.
-  fn record_light(&self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
+  /// Move the particles of this picture. Those that bounce look for the ground in its depth.
+  fn record_flights(&self,e:&mut w::CommandEncoder,k:usize,journal:&mut Journal){
+    let p=&self.program;let r=&self.steady;let b=&self.bind;let v=&self.targets;
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
+    if r.fx.sim_count()>0{journal.add(Pass::Particles)}
+    r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
+    let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
+    r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
+  }
+  /// The order of the particles after `record_flights`, and what the surfaces keep from each
+  /// other. These need the depth of the opaque scene and nothing that is drawn over it.
+  fn record_besides(&self,e:&mut w::CommandEncoder,journal:&mut Journal){
+    let p=&self.program;let r=&self.steady;let v=&self.targets;
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
+    let compute=|idx|timer.map(|clock|clock.compute(idx));
+    r.fx.record_order(&self.device,e,&p.particles,&r.uniform);
+    self.close(e);
+    if self.film.is_none(){
+        // The filter samples what the trace stored. Separate passes keep
+        // that order explicit and give each its own timer pair.
+        journal.add(Pass::Occlusion);
+        let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
+        dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
+        dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
+    }
+  }
+  /// The shadow maps of lamps.
+  fn record_lamp_shadows(&self,e:&mut w::CommandEncoder,journal:&mut Journal){
+    let r=&self.steady;
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
+    if r.local.busy(){
+        journal.add(Pass::LocalShadows);
+        r.local.record(e,&r.world,&self.program,&self.bind.local,timer);
+    }
+  }
+  /// The shadow maps of the sun.
+  fn record_sun(&self,e:&mut w::CommandEncoder,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
     let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
     let mut encoded=0u32;
     let render=|idx|timer.map(|clock|clock.render(idx));
-    let compute=|idx|timer.map(|clock|clock.compute(idx));
     let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
         if let Some(((v,program),bind))=models{
             let custom=|master:u32,masked:bool|{
@@ -3855,10 +3886,17 @@ impl Renderer{
         journal.add(Pass::DistantShadows);
         r.distant.record(e,geo,p,&b.distant,timer,&far_casts);
     }
-    if r.local.busy(){
-        journal.add(Pass::LocalShadows);
-        r.local.record(e,geo,p,&b.local,timer);
-    }
+    encoded
+  }
+  /// The shadows of clouds and haze and the update of the bounced light, which needs the shadow
+  /// maps of the sun and the lamps. The card can trace it while it works on the pixels of the
+  /// surfaces. So it comes after those, or in front of all views when more than one picture
+  /// needs it.
+  fn record_bounce(&self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
+    let p=&self.program;let r=&self.steady;let b=&self.bind;
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
+    let mut encoded=0u32;
+    let compute=|idx|timer.map(|clock|clock.compute(idx));
     if self.frame.cloud_ctrl[0]!=0&&(self.frame.cloud_ctrl[1]!=0||(self.frame.cloud_ctrl[3]&2)!=0){
         journal.add(Pass::CloudShadow);
         r.clouds.record_shared(e,&p.clouds,&self.frame,&r.dome,timer);
@@ -3887,6 +3925,7 @@ impl Renderer{
   #[allow(clippy::too_many_arguments)]
   fn record(&mut self,e:&mut w::CommandEncoder,i:usize,shown:bool,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
     let unlit=std::mem::take(&mut self.unlit);
+    let (mut sunless,mut moved)=(unlit,false);
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -3952,6 +3991,9 @@ impl Renderer{
         self.record_coverage(&mut pass,false,first,noting);
         drop(pass);
         if noting{self.record_notes(e,Some(first),false,false);}
+        // While the card finds out what else is in sight, it draws no pixels of this view. The
+        // shadow maps of the sun fit in there.
+        if std::mem::take(&mut sunless){encoded|=self.record_sun(e,journal);}
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
@@ -3991,10 +4033,35 @@ impl Renderer{
         // lists together. The depth passes keep their images for this: see `Reel::turn`.
         if parted{self.reel.turn(&self.device,e);}
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
-        if unlit{encoded|=self.record_light(e,i,journal);}
+        // The layers wait for the surfaces, and the card starts passes that draw in order. In front
+        // of the layers, the geometry of the lamps' shadows doesn't wait along.
+        if unlit{
+            self.record_lamp_shadows(e,journal);
+            encoded|=self.record_bounce(e,i,journal);
+        }
+        self.record_surface_layers(e,cg,&v.depth.view);
+        // The card can't draw into a depth that something still reads. The passes of the light on
+        // the surfaces don't, so the particles move beside them. Only what plugins draw is missing.
+        if self.frame.settings[2]==0&&!self.native_plugins.iter().any(|p|p.stops_particles()){
+            self.record_flights(e,k,journal);
+            moved=true;
+        }
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
     }
-    else if unlit{encoded|=self.record_light(e,i,journal);}
+    else if unlit{
+        self.record_lamp_shadows(e,journal);
+        if sunless{encoded|=self.record_sun(e,journal);}
+        encoded|=self.record_bounce(e,i,journal);
+    }
+    // The air needs the lights alone. Here it runs beside the light on the surfaces, and
+    // transparent surfaces get the air of this picture.
+    if self.frame.air_counts[3]!=0{
+        journal.add(Pass::Volume);
+        let [x,y,z]=r.medium.size;
+        dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
+        dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
+    }
+    let mut besides=false;
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
     let light_kept=self.frame.shading[1]&1!=0||glossy.is_some();
@@ -4065,6 +4132,11 @@ impl Renderer{
                     if let Some(first)=m.transparent_layers().first(){Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,first.area,first.frosted);}
                 }
                 if through{
+                // Transparent surfaces only read the depth, so all this runs beside them.
+                if self.frame.settings[2]==0{
+                    if !std::mem::replace(&mut moved,true){self.record_flights(e,k,journal);}
+                    self.record_besides(e,journal);besides=true;
+                }
                 v.veiled.set(true);
                 if !refract{journal.add(Pass::Transparent);}
                 self.record_transparent(e,i,m.transparent_layers(),[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
@@ -4084,28 +4156,10 @@ impl Renderer{
     if !journal.draws_transparent()&&v.veiled.replace(false){
         e.begin_render_pass(&w::RenderPassDescriptor{label:Some("clear transparent veil"),color_attachments:&[attach(&v.veil.view,false)],..Default::default()});
     }
-    if self.frame.air_counts[3]!=0{
-        journal.add(Pass::Volume);
-        let [x,y,z]=r.medium.size;
-        dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
-        dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
-    }
     if !depth_cut&&!hide{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
-        if r.fx.sim_count()>0{journal.add(Pass::Particles)}
-        r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
-        let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
-        r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
-        r.fx.record_order(&self.device,e,&p.particles,&r.uniform);
-        self.close(e);
-        if self.film.is_none(){
-            // The filter samples what the trace stored. Separate passes keep
-            // that order explicit and give each its own timer pair.
-            journal.add(Pass::Occlusion);
-            let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
-            dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
-            dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
-        }
+        if !moved{self.record_flights(e,k,journal);}
+        if !besides{self.record_besides(e,journal);}
         if !r.transport.compact && v.signals.indirect.is_some() && self.frame.settings[3]!=3 {
             let (sx,sy)=(v.ssgi.width.div_ceil(8),v.ssgi.height.div_ceil(8));
             dispatch(e,"screen-space near-field GI",&p.ssgi_half,&v.ssgi_pass[i],sx,sy,None);
@@ -4125,10 +4179,9 @@ impl Renderer{
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             #[cfg(any(test,feature="path-tracer"))]if self.path.shown(){self.path.draw(&mut pass)}
-            let sprites=if layer.is_some(){r.fx.marks()}else{r.fx.sprites()};
-            if sprites>0 && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
+            if layer.is_none() && r.fx.airborne() && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
                 pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);
-                if layer.is_some(){pass.draw(0..6,0..sprites)}else{r.fx.draw(&mut pass,0..sprites)}
+                r.fx.draw(&mut pass);
             }
         }
         #[cfg(any(test,feature="path-tracer"))]let aside=self.path.set_aside(&mut self.native_plugins);

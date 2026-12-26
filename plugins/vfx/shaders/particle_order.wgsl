@@ -1,19 +1,20 @@
 // Particles that play a sheet cover one another, so they are drawn from the farthest to the
 // nearest. `rank` notes how far away those of all emitters are and sorts them in stretches,
 // `merge_far` and `merge_near` join the stretches, however many there are, and `write_order` copies
-// the particles in that order behind the sprites they came from, which the draw then leaves out.
+// the particles in that order to where the draw reads. particle_gather.wgsl puts the others behind them.
 //
 // A bitonic network that puts the smaller of two entries first in every step. So the places past the last
 // particle count as entries that are larger than all others, and a pair that reaches there is
 // already in order.
 struct Simulated{pos:vec4f,color:vec4f,shape:vec4f}
-@group(0) @binding(2) var<storage,read_write> sprites:array<Simulated>;
+@group(0) @binding(2) var<storage,read> sprites:array<Simulated>;
 // Stretches of unsorted sprites: the first, how many, and the place of its first in the count over all.
 @group(0) @binding(10) var<storage,read> runs:array<vec4u>;
 // Distance, farthest first, and the particle's place in that count.
 @group(0) @binding(11) var<storage,read_write> ranks:array<vec2u>;
 // Entries in one merged stretch, and how far apart the two of a pair are.
 @group(0) @binding(12) var<uniform> merge:vec4u;
+@group(0) @binding(13) var<storage,read_write> drawn:array<Simulated>;
 const LANES:u32=256u;
 // Entries that one workgroup holds: 16 KB. A power of two. Mirrors `STRETCH` in emission.rs.
 const STRETCH:u32=2048u;
@@ -95,7 +96,5 @@ fn merge_near(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) g
 fn write_order(@builtin(global_invocation_id) id:vec3u){
     if id.x>=sheets.head.y{return;}
     let entry=ranks[id.x];
-    var out=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
-    if entry.x!=NONE.x{out=sprites[sprite_at(entry.y)];}
-    sprites[sheets.head.x+id.x]=out;
+    if entry.x!=NONE.x{drawn[id.x]=sprites[sprite_at(entry.y)];}
 }

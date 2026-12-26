@@ -4,6 +4,7 @@
 //! `subEmitter`) run a deterministic ping-pong compute pass reading the scene `BoxProxy` BVH and
 //! Reverse-Z depth buffer, writing into the same shared billboard/spark/ribbon sprite buffer.
 use ::render::shared::Shared;
+use super::gather::Drawn;
 use ::render::{gpu, lamps::Mount, timing::Timer};
 use art::*;
 use bytemuck::{Pod, Zeroable};
@@ -187,9 +188,9 @@ struct Sheets {
     rows: Vec<SheetGpu>,
     /// Unsorted sprites: the first, how many, and how many come before them in all runs.
     runs: Vec<[u32; 4]>,
-    /// First of the sorted copies.
-    first: u32,
     count: u32,
+    /// Places of all particles, those that play no sheet too.
+    places: u32,
     /// Sorted copies that fit.
     capacity: u32,
     table: Buffer,
@@ -217,8 +218,8 @@ impl Sheets {
             surfaces,
             rows,
             runs: Vec::new(),
-            first: 0,
             count: 0,
+            places: 0,
             capacity,
         }
     }
@@ -235,10 +236,7 @@ impl Sheets {
         self.count += count;
     }
     fn write(&self, q: &dyn render::post::Mail) {
-        if self.rows.is_empty() {
-            return;
-        }
-        let head = [self.first, self.count, self.runs.len() as u32, 0];
+        let head = [0, self.count, self.runs.len() as u32, self.places];
         q.write_late(&self.table, 0, bytemuck::bytes_of(&head));
         q.write_late(&self.table, 16, bytemuck::cast_slice(&self.rows));
         q.write_late(&self.runs_buf, 0, bytemuck::cast_slice(&self.runs));
@@ -246,14 +244,15 @@ impl Sheets {
     fn bytes(&self) -> u64 {
         [&self.table, &self.runs_buf, &self.ranks, &self.steps].iter().map(|b| b.size()).sum()
     }
-    /// Copy the particles of this frame behind the sprites, from the farthest to the nearest.
+    /// Copy the particles of this frame to the first places of `drawn`, from the farthest to the nearest.
     fn sort(
         &self,
         d: &Device,
-        e: &mut w::CommandEncoder,
+        pass: &mut w::ComputePass<'_>,
         passes: &OrderPipelines,
         uniform: &Buffer,
         sprites: &Buffer,
+        drawn: &Drawn,
     ) {
         use gpu::buf;
         if self.count == 0 {
@@ -261,15 +260,17 @@ impl Sheets {
         }
         let (table, runs, ranks) = (buf(9, &self.table), buf(10, &self.runs_buf), buf(11, &self.ranks));
         let sprites = buf(2, sprites);
-        let mut pass = |name, pipeline: &w::ComputePipeline, inputs: &[w::BindGroupEntry<'_>], groups| {
-            gpu::dispatch(e, name, pipeline, &gpu::group(d, pipeline, inputs), groups, 1, None);
+        let mut run = |pipeline: &w::ComputePipeline, inputs: &[w::BindGroupEntry<'_>], groups| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &gpu::group(d, pipeline, inputs), &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
         };
         let stretches = self.count.div_ceil(STRETCH);
         let inputs = [buf(0, uniform), sprites.clone(), table.clone(), runs.clone(), ranks.clone()];
-        pass("particle order", &passes.rank, &inputs, stretches);
+        run(&passes.rank, &inputs, stretches);
         for (i, [block, gap]) in merges(self.count).into_iter().enumerate() {
             if gap == 0 {
-                pass("particle order, near", &passes.merge_near, &[table.clone(), ranks.clone()], stretches);
+                run(&passes.merge_near, &[table.clone(), ranks.clone()], stretches);
                 continue;
             }
             let step = w::BindGroupEntry {
@@ -282,9 +283,10 @@ impl Sheets {
             };
             let pairs = self.count.next_multiple_of(block) / 2;
             let inputs = [table.clone(), ranks.clone(), step];
-            pass("particle order, far", &passes.merge_far, &inputs, pairs.div_ceil(256));
+            run(&passes.merge_far, &inputs, pairs.div_ceil(256));
         }
-        pass("sorted particles", &passes.write, &[sprites, table, runs, ranks], self.count.div_ceil(256));
+        let inputs = [sprites, table, runs, ranks, buf(13, &drawn.sprites)];
+        run(&passes.write, &inputs, self.count.div_ceil(256));
     }
 }
 
@@ -1076,11 +1078,8 @@ impl Simulation {
     pub fn has_stateful(&self) -> bool {
         self.primary_slots > 0
     }
-    /// Give every sheet the material layer of its surface. `spare` are the sprites behind all
-    /// others in the buffer, where `record_order` writes the sorted ones.
-    pub fn place_sheets(&mut self, spare: std::ops::Range<u32>, slot: &dyn Fn(&str) -> Option<u32>) {
-        self.sheets.first = spare.start;
-        self.sheets.capacity = self.sheets.capacity.min(spare.end - spare.start);
+    /// Give every sheet the material layer of its surface.
+    pub fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>) {
         for (row, surface) in self.sheets.rows.iter_mut().zip(&self.sheets.surfaces) {
             row.ids[0] = slot(surface).map_or(0, |n| n + 1);
         }
@@ -1092,13 +1091,9 @@ impl Simulation {
     pub fn has_sheets(&self) -> bool {
         !self.sheets.rows.is_empty()
     }
-    /// Sprites to reserve behind all others for the sorted copies.
-    pub fn sheet_capacity(&self) -> u32 {
-        self.sheets.capacity
-    }
-    /// The sorted sprites of this frame. The draw takes them first, from back to front.
-    pub fn sorted(&self) -> std::ops::Range<u32> {
-        self.sheets.first..self.sheets.first + self.sheets.count
+    /// The sheets, and the order of the particles that play one.
+    pub(crate) fn sheet_order(&self) -> [&Buffer; 2] {
+        [&self.sheets.table, &self.sheets.ranks]
     }
     pub fn sheet_table(&self) -> &Buffer {
         &self.sheets.table
@@ -1107,12 +1102,13 @@ impl Simulation {
     pub(crate) fn record_order(
         &self,
         d: &Device,
-        e: &mut w::CommandEncoder,
+        pass: &mut w::ComputePass<'_>,
         passes: &OrderPipelines,
         uniform: &Buffer,
         sprites: &Buffer,
+        drawn: &Drawn,
     ) {
-        self.sheets.sort(d, e, passes, uniform, sprites);
+        self.sheets.sort(d, pass, passes, uniform, sprites, drawn);
     }
     pub fn bytes(&self) -> usize {
         (self.blocks.size()
@@ -1711,6 +1707,7 @@ impl Simulation {
             }
         }
         self.count = self.analytic_count.saturating_add(self.stateful_count);
+        self.sheets.places = offset + self.count;
         self.sheets.write(q);
     }
     fn drops(&self) -> u64 {
@@ -2848,14 +2845,17 @@ mod tests {
         }
     }
 
-    /// However many particles play a sheet, over however many emitters, the copies come out from
-    /// the farthest to the nearest, those that do not live come last, and none is lost.
+    /// However many particles play a sheet, over however many emitters, the draw takes them from
+    /// the farthest to the nearest, and then the others in the order of their places. None is lost,
+    /// and no empty place is drawn.
     #[test]
     fn gpu_sheet_order_sorts_any_number_over_any_number_of_emitters() {
         let Some((device, queue)) = gpu() else { return };
         let limit = device.limits().max_storage_buffer_binding_size;
         let link = gpu::shader(&device, "particle order", crate::particles::PARTICLE_ORDER_WGSL, false);
         let passes = OrderPipelines::new(&device, &link);
+        let link = gpu::shader(&device, "particle gathering", crate::particles::PARTICLE_GATHER_WGSL, false);
+        let gather = super::super::gather::GatherPipelines::new(&device, &link);
         let mut frame: render::lighting::Frame = Zeroable::zeroed();
         frame.eye = vec4(3., -2., 5., 1.);
         let uniform = gpu::upload(&device, "frame", Usage::UNIFORM, &[frame]);
@@ -2876,10 +2876,10 @@ mod tests {
             }
             assert_eq!(rows.capacity, count, "{label}");
             let mut sheets = Sheets::new(&device, rows);
-            // A sprite that plays no sheet stands between those of any two emitters.
-            let first = count + emitters;
-            let mut sprites = vec![SpriteOut { pos: [0.; 4], color: [9.; 4], shape: [0.; 4] }; (first + count) as usize];
-            sheets.first = first;
+            // A sprite that plays no sheet stands between those of any two emitters. One in three is there.
+            let places = count + emitters;
+            let mut sprites = vec![SpriteOut { pos: [0.; 4], color: [9.; 4], shape: [0.; 4] }; places as usize];
+            sheets.places = places;
             sheets.begin();
             let mut live = Vec::new();
             for n in 0..emitters {
@@ -2889,20 +2889,30 @@ mod tests {
                     let roll = |k: u32| (world::mix(place * 4 + k) % 4001) as f32 * 0.05 - 100.;
                     let radius = if world::mix(place ^ 77) % 9 == 0 { 0. } else { 1. };
                     let pos = [roll(0), roll(1), roll(2), radius];
-                    sprites[(place + n) as usize] = SpriteOut { pos, color: [1.; 4], shape: [place as f32; 4] };
+                    sprites[(place + n) as usize] = SpriteOut { pos, color: [1.; 4], shape: [16., place as f32, 0., 0.] };
                     if radius > 0. {
                         live.push((Vec3::from_slice(&pos).distance(frame.eye.truncate()), place));
                     }
                 }
             }
             assert_eq!(sheets.count, count, "{label}");
-            let usage = Usage::STORAGE | Usage::COPY_SRC;
-            let buffer = gpu::upload(&device, "sprites", usage, &sprites);
-            let out = gpu::empty(&device, "out", Usage::COPY_DST | Usage::MAP_READ, sprites.len() * 48);
+            let mut others = Vec::new();
+            for n in (0..emitters).step_by(3) {
+                let at = ((n * share + share).min(count) + n) as usize;
+                sprites[at] = SpriteOut { pos: [1.; 4], color: [n as f32 + 1.; 4], shape: [7., 0., 0., 0.] };
+                others.push(sprites[at]);
+            }
+            let buffer = gpu::upload(&device, "sprites", Usage::STORAGE, &sprites);
+            let drawn = Drawn::new(&device, sprites.len());
+            let out = gpu::empty(&device, "out", Usage::COPY_DST | Usage::MAP_READ, sprites.len() * 48 + 16);
             sheets.write(&queue);
             let mut enc = device.create_command_encoder(&Default::default());
-            sheets.sort(&device, &mut enc, &passes, &uniform, &buffer);
-            enc.copy_buffer_to_buffer(&buffer, 0, &out, 0, out.size());
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            sheets.sort(&device, &mut pass, &passes, &uniform, &buffer, &drawn);
+            drawn.record(&device, &mut pass, &gather, [&sheets.table, &sheets.ranks, &buffer], places);
+            drop(pass);
+            enc.copy_buffer_to_buffer(&drawn.arguments, 0, &out, 0, 16);
+            enc.copy_buffer_to_buffer(&drawn.sprites, 0, &out, 16, out.size() - 16);
             queue.submit([enc.finish()]);
             let done = Arc::new(Mutex::new(None));
             let slot = done.clone();
@@ -2913,17 +2923,17 @@ mod tests {
             )
             .unwrap();
             let bytes = out.slice(..).get_mapped_range().unwrap().to_vec();
-            let drawn: Vec<SpriteOut> = bytemuck::pod_collect_to_vec(&bytes);
-            assert!(drawn[..first as usize] == sprites[..first as usize], "{label}: the originals changed");
-            let sorted = &drawn[first as usize..];
+            let arguments: [u32; 4] = bytemuck::pod_read_unaligned(&bytes[..16]);
+            assert_eq!(arguments, [6, (live.len() + others.len()) as u32, 0, 0], "{label}");
+            let sorted: Vec<SpriteOut> = bytemuck::pod_collect_to_vec(&bytes[16..]);
             let far = |s: &SpriteOut| Vec3::from_slice(&s.pos).distance(frame.eye.truncate());
             for (i, pair) in sorted[..live.len()].windows(2).enumerate() {
                 assert!(far(&pair[0]) >= far(&pair[1]) - 1e-3, "{label}: {i} is nearer than the next");
             }
-            let mut places: Vec<u32> = sorted[..live.len()].iter().map(|s| s.shape[0] as u32).collect();
+            let mut places: Vec<u32> = sorted[..live.len()].iter().map(|s| s.shape[1] as u32).collect();
             places.sort_unstable();
             assert!(places.iter().eq(live.iter().map(|(_, place)| place)), "{label}: some are lost or double");
-            assert!(sorted[live.len()..].iter().all(|s| s.pos == [0.; 4]), "{label}: the dead are not last");
+            assert!(sorted[live.len()..][..others.len()] == others[..], "{label}: the others are not in order");
         }
     }
 

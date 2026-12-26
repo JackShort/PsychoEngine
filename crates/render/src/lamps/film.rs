@@ -54,6 +54,7 @@ impl Lamps {
             source: None,
             profile: None,
             emissive: None,
+            flicker: None,
         };
         light.edit(Default::default())?;
         let pose = Mat4::from_translation(Vec3::from_array(*position));

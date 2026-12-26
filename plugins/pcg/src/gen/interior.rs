@@ -935,6 +935,7 @@ impl InteriorBlueprint {
                     source: None,
                     profile: None,
                     emissive: None,
+                    flicker: None,
                 });
                 if comps.visual.is_none() {
                     comps.visual = Some(Visual {

@@ -104,6 +104,9 @@ impl Run {
         self.exchange.offered = Some(document);
         Ok(())
     }
+    pub(crate) fn has_progress_to_hand(&self) -> bool {
+        self.exchange.offered.is_some()
+    }
     /// Before a tick. One that can't be recorded is left out: the game then knows only an older
     /// serial, and no host stores over a newer document with that.
     pub(crate) fn hand_progress(&mut self) {

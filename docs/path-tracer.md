@@ -117,7 +117,7 @@ Measured against 4,096 samples, as relative error over the whole picture:
 `notTraced` names these when a frame has them:
 
 - Volumetric clouds: their shadows are kept and the sky shows their low-resolution image.
-- Water, particles, rain, snow, ground marks, what plugins draw except detailed fluids, and the first-person viewmodel: the real-time renderer lays them over the picture, so they have no reflection and no traced light.
+- Water, particles, rain, snow, what plugins draw except detailed fluids, and the first-person viewmodel: the real-time renderer lays them over the picture, so they have no reflection and no traced light.
 - Distant trees of a streamed world that the real-time renderer draws as [pictures](streaming.md#distant-models) stand as models here, the nearest first, up to six million triangles. `notTraced` counts the ones past that. They are missing.
 - The fluids plugin draws all its regions together. While a region without detail shows, or more than eight with it, the detailed ones too stay with the real-time renderer.
 - A screen derivative in a project's material whose type cannot be read from its code is taken as zero. The material is named.

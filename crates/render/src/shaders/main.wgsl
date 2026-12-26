@@ -1182,6 +1182,7 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 }
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
 const NO_DECALS=16777216u;
+const STRAIGHT_GLASS=67108864u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
@@ -3065,7 +3066,7 @@ fn see_through(v:Varying)->Veiled{
    var blend=alpha;
    // How deep the glass is in metres.
    let extent=glass_extent(v.data.y);
-   let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u;
+   let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&(v.custom_mat.z&STRAIGHT_GLASS)==0u;
    let near=thin||dot(facing,toward)>0.;
    // The light of the far side, and how much of the scene it hides.
    let back=out.color.rgb;

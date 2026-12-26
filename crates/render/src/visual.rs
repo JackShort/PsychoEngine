@@ -91,6 +91,9 @@ pub(crate) const NO_DECALS: u32 = 1 << 24;
 /// Bit of `Object.custom_mat[2]` that says one joint alone carries each
 /// triangle of a skinned piece. Match `ONE_JOINT` in `custom_gbuf.wgsl`.
 pub(crate) const ONE_JOINT: u32 = 1 << 25;
+/// Bit of `Object.custom_mat[2]` for glass that shows the scene behind it straight. Match
+/// `STRAIGHT_GLASS` in `main.wgsl`.
+pub(crate) const STRAIGHT_GLASS: u32 = 1 << 26;
 /// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
 /// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
 /// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
@@ -808,6 +811,8 @@ struct Part {
     held: Option<Box<beat::Held>>,
     /// Whether its cloth and hair move on their own: see `drapes`.
     draped: bool,
+    /// Whether its glass bends the scene.
+    refracts: bool,
     /// What the traced scene was told since the actor came to rest, and the
     /// value of `Planner::traced_sent` then.
     told: Option<(u64, bool)>,
@@ -888,10 +893,16 @@ impl Shown {
 }
 /// How often a piece has lately changed what a lamp sees of it.
 /// Whether cloth or hair so many pixels across moves on its own. A smaller one
-/// takes as long to simulate as any other and moves by a pixel or two. It
+/// takes as long to simulate as any other and moves by a few pixels. It
 /// hangs from its bones until the camera comes closer.
 fn drapes(px: f32, before: bool) -> bool {
-    px >= if before { 12. } else { 16. }
+    px >= if before { 24. } else { 32. }
+}
+/// Whether the glass of a model so many pixels across bends and blurs what is behind it. That
+/// takes a copy of the whole picture and of its blurred levels. The panes of a smaller model
+/// shift it by less than a pixel.
+fn refracts(px: f32, before: bool) -> bool {
+    px >= if before { 48. } else { 64. }
 }
 /// How far limbs, loose pieces and cloth may get in one frame, in metres. Only
 /// the pace at which small shadows of lamps follow them depends on it.
@@ -1170,6 +1181,7 @@ impl Root {
                 paints: Default::default(),
                 held: None,
                 draped: false,
+                refracts: false,
                 told: None,
                 stirs: vec![Stir::default(); model.pieces.len()],
             });
@@ -1821,6 +1833,11 @@ impl Planner {
     /// Work out every actor again in the next frame.
     fn forget(&mut self) {
         self.roots.iter_mut().for_each(|r| (r.look, r.dress) = (None, None));
+    }
+    /// How many actors the last frame had to work out one after the other.
+    #[cfg(test)]
+    fn left(&self) -> usize {
+        self.groups.iter().map(|g| g.left()).sum()
     }
     fn set_origin(&mut self, origin: Vec3) {
         self.pres_sim.set_origin(origin);
@@ -2639,13 +2656,15 @@ impl Planner {
                 let drawn = (part.high, part.step, part.tress);
                 let now = out.choose(&env, &who, part, model, gpu.loaded, &state, world, [bounds, seen], &current, rests, driven);
                 let (view, visible, section_mask) = (now.view, now.visible, now.section_mask);
+                let mut across = 0.;
                 let simulated = simulated && {
                     // The cloth decides, not the pole that it hangs from.
                     let wide = (0..current.len())
                         .filter(|&piece_index| self.pres_sim.has_piece(crate::gpu_sim::SimPieceKey { root_index, part_index, piece_index, high_lod: part.high }))
                         .map(|i| current[i].1.radius())
                         .fold(0., f32::max);
-                    part.draped = self.filming || advancing || drapes(now.px * wide / bounds.radius().max(1e-6), part.draped);
+                    across = now.px * wide / bounds.radius().max(1e-6);
+                    part.draped = self.filming || advancing || drapes(across, part.draped);
                     part.draped
                 };
                 if !advancing && !model.rig.is_empty() {
@@ -2691,7 +2710,7 @@ impl Planner {
                         Some(paint) => paint,
                         None => {
                             made = paint::Paint::of(part, i, piece, &gpu.volume[i], &state, tint, tables, custom.as_deref_mut());
-                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref(), program));
+                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref(), program, made.custom[1]));
                             &made
                         }
                     };
@@ -2704,7 +2723,7 @@ impl Planner {
                     let own = paint.bulges || paint.slab.is_some();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if let Some(row) = &mut row {
-                        row.program = rest::Stamp::of(custom.as_deref(), program);
+                        row.program = rest::Stamp::of(custom.as_deref(), program, paint.custom[1]);
                     }
                     if paint.unseen {
                         if let Some(row) = row {
@@ -2903,6 +2922,9 @@ impl Planner {
                             && self.morphs.rows.len() + 2 <= self.descriptor_limit
                         {
                             let sim_root = sim_root(&self.pres_sim, sim_key, matrix, &part.pose);
+                            if !self.filming {
+                                self.pres_sim.appear(sim_key, across);
+                            }
                             if let Some(desc) = self.pres_sim.submit_piece(
                                 sim_key,
                                 sim_root,

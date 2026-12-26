@@ -28,7 +28,7 @@ pub(super) fn check_state(plan:&Plan,stage:&Stage,module:&str,row:&mut Returned)
 /// The component that a field of an actor belongs to.
 fn component_of(field:&str)->Option<&'static str>{
     Some(match field{
-        "translation"|"rotation"|"scale"|"snap"=>"Transform",
+        "translation"|"rotation"|"scale"|"snap"|"flight"=>"Transform",
         "clip"|"seconds"|"animation"=>"Animation",
         "visible"|"opacity"|"sortOffset"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
         "light"=>"Light","emitter"=>"Emitter",
@@ -352,7 +352,7 @@ impl<'a> Changeset<'a>{
                     }
                 }
                 "at"=>{change.insert("translation".into(),v.clone());}
-                "translation"|"rotation"|"scale"|"visible"|"opacity"|"sortOffset"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"|"clip"|"seconds"=>{
+                "translation"|"rotation"|"scale"|"flight"|"visible"|"opacity"|"sortOffset"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"|"clip"|"seconds"=>{
                     change.insert(k.clone(),v.clone());
                 }
                 "Visual"|"Body"|"Animation"=>{

@@ -1047,7 +1047,7 @@ mod tests {
                     && (r[2] - rgb[2]).abs() < 1e-3
             })
         };
-        assert!(has_color(renderer.steady.custom_materials.data(), green));
+        assert!(has_color(&renderer.steady.custom_materials.data(), green));
 
         // 1. Editing ONLY a MaterialInstance param reuses warm GPU textures, updates uniforms,
         //    and performs ZERO shader recompiles (pipelinesRebuilt == false).
@@ -1073,10 +1073,10 @@ mod tests {
         assert_eq!(reply_param["targetsRebuilt"], false);
         assert_eq!(renderer.resident_materials()[0], 256, "warm texture must stay resident");
         assert!(
-            has_color(renderer.steady.custom_materials.data(), blue),
+            has_color(&renderer.steady.custom_materials.data(), blue),
             "custom material uniform table must reflect updated MaterialInstance param"
         );
-        assert!(!has_color(renderer.steady.custom_materials.data(), green));
+        assert!(!has_color(&renderer.steady.custom_materials.data(), green));
         assert!(renderer.draw(&game2, draw_opts).expect("draw after param edit"));
 
         // 2. Editing Master Material WGSL recompiles ONLY that Master's pipelines

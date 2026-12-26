@@ -1457,8 +1457,12 @@ impl Ledger {
             None => {}
         }
     }
-    /// Follow a world emitter that differs from its `trail` from this tick on. Call it before
-    /// the trail records the tick.
+    /// Whether an emitter has a history of its own here.
+    pub(crate) fn follows(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+    /// Follow a world emitter that differs from its `trail` from this tick on. Give it the trail
+    /// from before the tick.
     pub(crate) fn split(&mut self, id: &str, trail: &EmitterTrail) {
         if !self.entries.contains_key(id) {
             self.entries.insert(

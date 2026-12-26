@@ -75,8 +75,8 @@ impl<V> Patched<V> {
         })
     }
     /// See [`Along`].
-    pub(crate) fn along<'a>(&'a self) -> impl FnMut(&str) -> Option<&'a V> {
-        let (mut map, mut own) = (Along::new(&self.map), Along::new(&self.own));
+    pub(crate) fn along<'a>(&'a self, first: &str) -> impl FnMut(&str) -> Option<&'a V> {
+        let (mut map, mut own) = (Along::from(&self.map, first), Along::from(&self.own, first));
         move |key| own.get(key).or_else(|| map.get(key))
     }
 }
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(old, all.clone().into());
         assert_ne!(old, map(&[("b", 2), ("c", 3), ("e", 5)]).into());
         assert_eq!((old["c"], old.get("d"), old.contains_key("f")), (30, None, true));
-        let mut find = old.along();
+        let mut find = old.along("");
         assert_eq!(["a", "aa", "b", "c", "d", "e", "g"].map(|key| find(key).copied()), [Some(1), None, Some(2), Some(30), None, Some(50), None]);
         drop(find);
         // Files don't show how it is kept.

@@ -59,6 +59,8 @@ The world script sees the selected IDs in `f.actors` and `f.query`. For omitted 
 
 Add `"joints":false` when the script never reads `f.joints`. The engine then neither measures the named joints for it nor hands them over. `f.joints` is empty and `f.joint(id)` returns null. Every ragdoll in a scene has 15 of them, awake or not, so this adds up in a battle with many soldiers. Behaviors still get theirs.
 
+Add `"contacts":false` in the same way when it never reads `f.contacts`. Every body that touches another brings contacts, each piece of rubble too. `onContact` still runs in behaviors.
+
 A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
 
 Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity`, `materials`, `sectionMask` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
@@ -67,7 +69,7 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 
 ### Without the SDK
 
-A game without `game.play.sdk` sets the same view as `game.play.actorView`. The values, the names of the fields, `ids` and `joints` are the ones above. `components` must stay empty, because these actors have none, and a project cannot set both places.
+A game without `game.play.sdk` sets the same view as `game.play.actorView`. The values, the names of the fields, `ids`, `joints` and `contacts` are the ones above. `components` must stay empty, because these actors have none, and a project cannot set both places.
 
 ```json
 {"play": {"actorView": {"fields": ["translation"]}}}
@@ -118,6 +120,35 @@ Set `game.play.sdk.sceneGraph: true` (or `game.play.sdk.version >= 2`) to opt in
 - Behavior contexts expose deterministic read-only tree traversal (`c.parent()`, `c.children()`, `c.ancestors()`, `c.descendants()`, `c.findChild(nameOrTag)`) over the frozen tick view, and behaviors automatically have control over descendants in their own subtree without hardcoded entity IDs.
 - Hierarchy-scoped events bubble up ancestors via `c.sendUp(name, data, options)` and broadcast deterministically down descendants via `c.sendDown(name, data, { maxDepth, tags })`, subject to the same schema and publish/subscribe checks as `c.send` / `c.emit`.
 - Prefab pools backed by nested prefab trees (`prefab.define` with `tree` + `prefab.pool`) reserve multi-entity subtrees; `c.spawn(pool, pose, overrides)` atomically activates the entire hierarchy with per-node overrides and returns the root handle, while `c.destroy()` atomically retires the whole subtree. See [Composable Scene Graph](scene-graph.md) for full details and examples.
+
+### Let an actor fly by itself
+
+A shell, a rocket, a thrown piece of rubble or a spark follows a way that is known when it sets out. Say it once with `flight`, and the engine moves the actor on every tick. The script computes nothing for it, hands nothing over and keeps nothing in its state.
+
+```js
+return {actors:{
+  // Thrown: a velocity in m/s and an acceleration in m/s². It starts where the actor is, or at `translation`.
+  rubble:{snap:true,visible:true,translation:[0,4,0],flight:{velocity:[6,9,2],acceleration:[0,-9.8,0],seconds:1.9,spin:[9,7,5],hide:true}},
+  // Or the four points of a cubic Bézier curve
+  rocket:{snap:true,visible:true,flight:{curve:[from,out,over,mark],seconds:2.4,face:"way",hide:true}},
+  smoke:{snap:true,flight:{curve:[from,out,over,mark],seconds:2.4,face:"way",offset:[0,0,-1.2],hide:true},emitter:{rate:60}}
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `seconds` | How long the whole way takes, 0.001 to 3600. |
+| `curve` or `velocity`, `acceleration` | The way. A curve is run through evenly in its parameter, so its points also set the speed. Actors with a parent fly in the space of that. |
+| `at` | Seconds of the way that are already over. Send the flight again with it to bend a way toward a mark that moves. |
+| `face` | `"way"` points +Z along the way with +Y up. `"camera"` points +Y back along the way and turns +Z toward the camera, for a card with a flame or a streak. Without it the actor keeps its rotation. |
+| `spin` | Radians a second about its own axes. |
+| `offset` | Metres beside the way, in the frame of `face:"way"`. It lets a light and an emitter ride behind a rocket. |
+| `hide` | At the end the actor is hidden, its light goes out and its emitter stops. Particles in the air live on. Otherwise it stays where it arrived. |
+| `hold` | `{flight:{hold:true}}` stops a flight that is under way, `false` lets it go on. |
+
+`flight:null`, a `translation` without a flight, or `navigate` takes the actor off its way. A flight ends by time and knows nothing of what is in between. The script works out when a shell arrives, as it did when it chose the seconds, or casts a ray first. A kinematic body goes along as with `translation`. A dynamic one is refused, because physics moves it.
+
+A battle that moved 40 rockets, each with flame, light and smoke, and 200 pieces of rubble from its script wrote 350 actor changes in every tick. With flights it writes about 10.
 
 ### Spawning in a batch
 

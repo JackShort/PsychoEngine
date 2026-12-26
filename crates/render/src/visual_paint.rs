@@ -67,9 +67,6 @@ pub(super) struct Tables<'a> {
 pub(super) struct Paint {
     /// Nothing of it can be seen at all.
     pub unseen: bool,
-    /// It has a row in the table of custom materials to itself, which it gets
-    /// anew in every frame.
-    loose: bool,
     pub color: Vec3,
     pub opacity: f32,
     pub glow: Vec3,
@@ -270,7 +267,6 @@ impl Paint {
         let lightmapped = from.emissive_map.is_some_and(|m| tables.lightmapped.get(m as usize).copied().unwrap_or(false));
         Self {
             unseen: opacity <= 0. || cutoff > 1.,
-            loose: !over.params.is_empty() && mat.is_some_and(|m| m.programmable),
             color,
             opacity,
             glow,
@@ -371,7 +367,7 @@ impl Paints {
     }
     pub fn keep(&mut self, i: usize, paint: &Paint, stamp: rest::Stamp) {
         if let Some(row) = self.rows.get_mut(i) {
-            *row = (!paint.loose).then_some((*paint, stamp));
+            *row = Some((*paint, stamp));
         }
     }
 }

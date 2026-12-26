@@ -200,6 +200,17 @@ impl Game{
         if !self.run.take_ahead(ahead).map_err(err)?{return Ok(false)}
         self.measured();self.run.observe(None);self.sync_level()?;Ok(true)
     }
+    /// Whether further ticks may follow those. If not, take them all and begin anew.
+    pub fn may_extend(&self,ahead:&world::Ahead)->bool{self.run.may_extend(ahead)}
+    /// Begin the next tick after those.
+    pub fn extend_ahead(&mut self,ahead:&mut world::Ahead)->bool{self.run.extend_ahead(ahead,1)}
+    /// No further ticks follow. Those that nobody took are given up.
+    pub fn end_ahead(&mut self,ahead:world::Ahead){self.run.end_ahead(ahead);self.run.observe(None)}
+    /// `controls` for the tick after `begun`.
+    pub fn controls_after(&mut self,begun:u32,text:&str)->JsResult<u32>{
+        let input:serde_json::Value=serde_json::from_str(text).map_err(err)?;
+        self.run.control_after(begun,input).map_err(err)
+    }
     pub fn keeps_progress(&self)->bool{self.run.keeps_progress()}
 }
 impl Game{

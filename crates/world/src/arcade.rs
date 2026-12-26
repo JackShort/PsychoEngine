@@ -11,6 +11,7 @@ mod bends;
 mod cutscene;
 pub(crate) use cutscene::check_sequence;
 mod decals;
+mod flight;
 mod haptics;
 mod rows;
 #[cfg(test)]
@@ -184,7 +185,7 @@ impl State {
     let frame=self.play.as_ref();
     let mut rows=Vec::with_capacity(frame.map_or(0,|f|f.poses.len()));
     if let Some(f)=frame{
-        let mut previous=f.previous.along();
+        let mut previous=f.previous.along("");
         rows.extend(f.poses.iter().map(|(id,current)|(id.as_str(),current,previous(id).unwrap_or(current))));
     }
     Shown{frame,alpha,rows,next:Default::default()}
@@ -373,6 +374,65 @@ fn decompose_pos_rot(m:glam::Mat4)->([f32;3],[f32;4]){
     let rot=Quat::from_mat3(&glam::Mat3::from_cols(x,y,z));
     let rot=if rot.is_finite()&&rot.length_squared()>1e-8{rot.normalize()}else{Quat::IDENTITY};
     (pos.to_array(),rot.to_array())
+}
+/// The poses of an emitter's actor now and a tick ago, and whether that is there.
+type Mount<'a>=(Option<&'a Presentation>,Option<&'a Presentation>,bool);
+/// Finds that for emitters in the order of their actors. Several can stand on the same one.
+struct Mounts<'a,F>{
+    poses:crate::shared::Along<'a,Presentation>,before:F,
+    members:Option<crate::shared::Along<'a,crate::sdk::Member>>,last:Option<(&'a str,Mount<'a>)>,
+}
+impl<'a,F:FnMut(&str)->Option<&'a Presentation>> Mounts<'a,F>{
+    fn of(&mut self,spec:&'a EmitterSpec)->Mount<'a>{
+        let Some(id)=spec.mount_actor.as_deref() else{return (None,None,true)};
+        match self.last{
+            Some((last,mount)) if last==id=>mount,
+            _=>{
+                let pose=self.poses.get(id);
+                let listed=self.members.as_mut().is_none_or(|m|m.get(id).is_some());
+                let mount=(pose,(self.before)(id),listed&&pose.is_some());
+                self.last=Some((id,mount));
+                mount
+            }
+        }
+    }
+}
+/// What an emitter does in one tick.
+#[derive(Clone,Copy)]
+struct Emitted{pos:[f32;3],rot:[f32;4],prev_pos:[f32;3],prev_rot:[f32;4],rate:f32,scale:crate::particles::Scale,color:[f32;3],opacity:f32,visible:bool}
+impl Emitted{
+    fn of(spec:&EmitterSpec,(pose,prev,member):Mount<'_>,enabled:impl Fn(&str)->bool,trail:&crate::particles::EmitterTrail)->Self{
+        use crate::particles::Scale;
+        let Some(actor)=&spec.mount_actor else{
+            return Self{pos:spec.static_pos,rot:spec.static_rot,prev_pos:spec.static_pos,prev_rot:spec.static_rot,rate:spec.base_rate,scale:Scale::default(),
+                color:spec.base_linear_color,opacity:spec.config.opacity,visible:true}
+        };
+        let Some(pose)=pose.filter(|_|member) else{
+            let (pos,rot)=trail.samples.last().map_or((spec.static_pos,spec.static_rot),|s|(s.position,s.rotation));
+            return Self{pos,rot,prev_pos:pos,prev_rot:rot,rate:0.,scale:Scale::default(),color:spec.base_linear_color,opacity:spec.config.opacity,visible:false}
+        };
+        let prev=prev.unwrap_or(pose);
+        let ((pos,rot),(prev_pos,prev_rot))=if spec.direct{
+            ((pose.translation,pose.rotation),(prev.translation,prev.rotation))
+        }else{
+            let place=|p:&Presentation|decompose_pos_rot(glam::Mat4::from_scale_rotation_translation(
+                Vec3::from_array(p.scale),
+                Quat::from_array(p.rotation).normalize(),
+                Vec3::from_array(p.translation),
+            )*spec.local);
+            (place(pose),place(prev))
+        };
+        let (rate,scale,base)=match &pose.emitter{
+            Some(em) if spec.direct=>(em.rate,Scale{size:em.size,speed:em.speed},hex_to_linear(&em.color)),
+            _=>(spec.base_rate,Scale::default(),spec.base_linear_color),
+        };
+        let color=std::array::from_fn(|i|base[i]*pose.tint[i]*pose.emission);
+        let opacity=(spec.config.opacity*pose.opacity).clamp(0.,1.);
+        Self{pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible:pose.visible&&enabled(actor)}
+    }
+    fn record(&self,trail:&mut crate::particles::EmitterTrail,tick:u32,visible:bool,config:&crate::particles::Config){
+        trail.record(tick,self.pos,self.rot,self.prev_pos,self.prev_rot,self.rate,self.scale,self.color,self.opacity,visible,config)
+    }
 }
 impl EmitterSpec{
     pub(crate) fn list(terrain:&Terrain,cast:&Cast)->Vec<Self>{
@@ -673,6 +733,9 @@ pub struct Arcade{
     /// Parent-relative local transforms for Scene Graph child entities (empty in v1).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub locals:BTreeMap<String,Transform>,
+    /// Actors that a `flight` moves.
+    #[serde(default,skip_serializing_if="crate::shared::none")]
+    pub flights:crate::Shared<flight::Flight>,
     #[serde(default,skip_serializing_if="crate::visual::joints::History::is_empty")]
     pub joint_layers:crate::visual::joints::History,
     /// The sequence that the game plays.
@@ -750,8 +813,17 @@ impl Changes{
     fn from_json(mut data:Value)->Result<Self>{
         // Reading a value from a value builds all of it again, so these two move.
         let [state,ui]=["state","ui"].map(|k|data.get_mut(k).map(Value::take).filter(|v|!v.is_null()));
-        let mut changes:Self=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        // There can be hundreds of actors, and each stands for itself.
+        const MANY:usize=64;
+        let mut actors=match data.get_mut("actors"){
+            Some(Value::Object(rows)) if rows.len()>=MANY=>std::mem::take(rows).into_iter().map(|(id,v)|(id,v,None)).collect::<Vec<_>>(),
+            _=>vec![],
+        };
+        crate::parallel::par_for_each_mut_chunks(&mut actors,MANY,8,|_,rows|for (_,v,change) in rows{*change=Some(serde_json::from_value(v.take()))});
+        let wrong=|e:serde_json::Error|format!("step result: {e}");
+        let mut changes:Self=serde_json::from_value(data).map_err(wrong)?;
         (changes.state,changes.ui)=(state,ui);
+        for (id,_,change) in actors{changes.actors.insert(id,change.unwrap().map_err(wrong)?);}
         Ok(changes)
     }
 }
@@ -804,6 +876,7 @@ pub(super) fn deserialize_nullable<'de,T:Deserialize<'de>,D:serde::Deserializer<
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Change{
     navigate:Option<crate::navigation::walk::Goal>,
+    #[serde(default,deserialize_with="deserialize_nullable")]flight:Option<Option<flight::Order>>,
     light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
     animation:Option<Box<crate::visual::AnimationChange>>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
@@ -1059,7 +1132,7 @@ impl Arcade{
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,cutscene:None,physics,joint_layers:Default::default(),previous:poses.clone().into(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state:state.into(),
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:Default::default(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,flights:Default::default(),emitter_trails:Default::default(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1191,78 +1264,53 @@ impl Arcade{
         });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
-        use crate::particles::Scale;
-        let mut poses=crate::shared::Along::new(&self.poses);
-        let mut before=self.previous.along();
-        let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
-        // Several can stand on the same actor, one after the other.
-        let mut last:(Option<&str>,_)=(None,(None,None,false));
-        for spec in &stage.emitters{
-            let local=spec.config.space==crate::particles::Space::Local;
-            if let Some(id)=spec.mount_actor.as_deref().filter(|id|last.0!=Some(id)){
-                last=(Some(id),(poses.get(id),before(id),members.as_mut().is_none_or(|m|m.get(id).is_some())));
-            }
-            let (pose,prev,listed)=if spec.mount_actor.is_some(){last.1}else{(None,None,true)};
-            let member=spec.mount_actor.is_none()||listed&&pose.is_some();
-            if local{
-                let pose=pose.filter(|_|spec.direct);
-                let (rate,scale)=pose.and_then(|p|p.emitter.as_ref())
-                    .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
-                self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config);
-                continue
-            }
-            let (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
-                if member && let Some(pose)=pose{
-                    let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
-                    let prev=prev.unwrap_or(pose);
-                    let (pos,rot,prev_pos,prev_rot)=if spec.direct{
-                        (pose.translation,pose.rotation,prev.translation,prev.rotation)
-                    }else{
-                        let cur_m=glam::Mat4::from_scale_rotation_translation(
-                            Vec3::from_array(pose.scale),
-                            Quat::from_array(pose.rotation).normalize(),
-                            Vec3::from_array(pose.translation),
-                        )*spec.local;
-                        let prev_m=glam::Mat4::from_scale_rotation_translation(
-                            Vec3::from_array(prev.scale),
-                            Quat::from_array(prev.rotation).normalize(),
-                            Vec3::from_array(prev.translation),
-                        )*spec.local;
-                        let (cp,cr)=decompose_pos_rot(cur_m);
-                        let (pp,pr)=decompose_pos_rot(prev_m);
-                        (cp,cr,pp,pr)
-                    };
-                    let (rate,scale,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
-                        (em.rate,Scale{size:em.size,speed:em.speed},hex_to_linear(&em.color))
-                    }else{
-                        (spec.base_rate,Scale::default(),spec.base_linear_color)
-                    };
-                    let color=[
-                        base_lin[0]*pose.tint[0]*pose.emission,
-                        base_lin[1]*pose.tint[1]*pose.emission,
-                        base_lin[2]*pose.tint[2]*pose.emission,
-                    ];
-                    let opacity=(spec.config.opacity*pose.opacity).clamp(0.,1.);
-                    (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)
-                }else{
-                    let (last_pos,last_rot)=self.emitter_trails.get(&spec.id)
-                        .and_then(|t|t.samples.last())
-                        .map_or((spec.static_pos,spec.static_rot),|s|(s.position,s.rotation));
-                    (last_pos,last_rot,last_pos,last_rot,0.,Scale::default(),spec.base_linear_color,spec.config.opacity,false)
-                }
-            }else{
-                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,Scale::default(),spec.base_linear_color,spec.config.opacity,true)
-            };
+        use crate::particles::{EmitterTrail,Scale,Space};
+        use crate::shared::Along;
+        let world=|spec:&&EmitterSpec|spec.config.space!=Space::Local;
+        // Emitters stand in the order of their actors, which is mostly the one of their own ids too.
+        let mut known=self.emitter_trails.keys().peekable();
+        let new=stage.emitters.iter().filter(world).filter(|spec|{
+            while known.next_if(|id|**id<spec.id).is_some(){}
+            known.next_if(|id|**id==spec.id).is_none()&&!self.emitter_trails.contains_key(&spec.id)
+        }).map(|spec|(spec.id.clone(),EmitterTrail::default())).collect::<Vec<_>>();
+        if !new.is_empty(){self.emitter_trails.extend(new)}
+        let mut trails=self.emitter_trails.iter_mut().map(|(id,trail)|(id,Some(trail))).collect::<Vec<_>>();
+        let mut next=0;
+        let mut jobs=stage.emitters.iter().filter(world).map(|spec|{
+            if trails.get(next).is_none_or(|(id,_)|**id!=spec.id){next=trails.binary_search_by(|(id,_)|(*id).cmp(&spec.id)).unwrap();}
+            next+=1;
+            (spec,trails[next-1].1.take().unwrap(),None)
+        }).collect::<Vec<_>>();
+        let (physics,poses,previous,members,ledger)=(&self.physics,&self.poses,&self.previous,self.sdk.as_ref().map(|s|&s.members),&self.emission);
+        let mounts=|first|Mounts{poses:Along::from(poses,first),before:previous.along(first),members:members.map(|m|Along::from(m,first)),last:None};
+        let record=|spec:&EmitterSpec,mount:Mount<'_>,trail:&mut EmitterTrail|{
+            let now=Emitted::of(spec,mount,|id|physics.pose(id).is_none_or(|b|b.enabled),trail);
             // The trail is gameplay state and stops while its actor is hidden. A hidden emitter
             // keeps emitting, and a destroyed one takes its particles along, so the renderer
             // follows a copy from the first tick that differs.
-            let trail=self.emitter_trails.entry(spec.id.clone()).or_default();
             let emitting=trail.samples.first().is_some_and(|s|s.births<trail.total_births);
-            if member&&!visible&&rate>0.||!member&&emitting{self.emission.split(&spec.id,trail)}
-            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible,&spec.config);
-            self.emission.world(&spec.id,member.then_some(|trail:&mut crate::particles::EmitterTrail|{
-                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,true,&spec.config)
-            }));
+            let differs=mount.2&&!now.visible&&now.rate>0.||!mount.2&&emitting;
+            let follows=ledger.follows(&spec.id);
+            let before=(differs&&!follows).then(||trail.clone());
+            now.record(trail,tick,now.visible,&spec.config);
+            (differs||follows).then_some((before,mount.2.then_some(now)))
+        };
+        crate::parallel::par_for_each_mut_chunks(&mut jobs,64,16,|_,jobs|{
+            let mut mounts=mounts(jobs.iter().find_map(|(spec,..)|spec.mount_actor.as_deref()).unwrap_or(""));
+            for (spec,trail,told) in jobs{*told=record(spec,mounts.of(spec),trail);}
+        });
+        let told=jobs.into_iter().filter_map(|(spec,_,told)|Some((spec,told?))).collect::<Vec<_>>();
+        let mut at=mounts("");
+        let local=stage.emitters.iter().filter(|spec|!world(spec)).map(|spec|{
+            let (pose,_,member)=at.of(spec);
+            let (rate,scale)=pose.filter(|_|spec.direct).and_then(|p|p.emitter.as_ref())
+                .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
+            (spec,member.then_some(rate),scale)
+        }).collect::<Vec<_>>();
+        for (spec,rate,scale) in local{self.emission.local(&spec.id,tick,rate,scale,spec.base_rate,&spec.config)}
+        for (spec,(before,now)) in told{
+            if let Some(trail)=before{self.emission.split(&spec.id,&trail)}
+            self.emission.world(&spec.id,now.map(|now|move |trail:&mut EmitterTrail|now.record(trail,tick,true,&spec.config)));
         }
         self.emission.recorded(tick);
     }
@@ -2029,7 +2077,8 @@ impl State{
         let vm_scale=stage.budgets.simulation.vm_scale();
         let answer=if locks.has("scripts"){drop(rows);Ok(Changes::default())}else if stage.plan.is_some(){
             drop(rows);
-            view["contacts"]=json!(game.physics.pending_contacts());
+            // Behaviors get those of their actors apart from this.
+            if stage.plan.as_ref().and_then(|p|p.config.actor_view.as_ref()).is_none_or(|v|v.contacts()){view["contacts"]=json!(game.physics.pending_contacts());}
             Err(crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?)
         }else{
             let changes=rules.step_with_actors(view,&rows,vm_scale,Changes::from_json)?;
@@ -2214,8 +2263,10 @@ impl State{
             if change.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|q|q.enabled){
                 stage.timelines.require_locomotion(&id)?;
             }
+            game.start_flight(&id,tick,&mut change).map_err(|e|format!("actors.{id}: {e}"))?;
             game.apply_in_stage(stage,&id,change,&mut snapped).map_err(|e|format!("actors.{id}: {e}"))?;
         }
+        game.fly(stage,tick,&locks)?;
         game.propagate_transforms(stage,&snapped)?;
         game.cut_actors(&due);
         if !locks.has("physics"){
@@ -2292,6 +2343,8 @@ impl State{
 }
 #[cfg(test)]
 mod freeze_tests;
+#[cfg(test)]
+mod flight_tests;
 #[cfg(test)]
 mod contact_tests;
 #[cfg(test)]

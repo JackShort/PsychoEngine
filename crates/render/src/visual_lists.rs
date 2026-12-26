@@ -660,6 +660,7 @@ impl Lists {
         } else {
             (env.sight.first(), false, 0.)
         };
+        part.refracts = env.filming || part.viewmodel || refracts(px, part.refracts);
         let last_high=(part.high,part.step);
         // Neither a film's picture nor the boxes that sparks hit on the way to it may
         // follow the form that the picture before it chose.
@@ -956,6 +957,10 @@ impl Lists {
                     moves: who.animated || piece.skin.is_some() || morph != 0,
                 });
             }
+            let glass = made.family == 2 && part.refracts;
+            if made.family == 2 && !glass {
+                object.custom_mat[2] |= STRAIGHT_GLASS;
+            }
             let object_row = self.objects.len() as u32;
             self.objects.push(object);
             // Tinted glass covers a share of the texels of a shadow map.
@@ -981,8 +986,8 @@ impl Lists {
                     count,
                     distance: sorted_at(bc.distance_squared(now.view.eye), part.sort_offset + who.sort_offset),
                     object: object_row,
-                    frosted: made.family == 2 && made.roughness > 0.,
-                    glass: made.family == 2,
+                    frosted: glass && made.roughness > 0.,
+                    glass,
                     program,
                     masked: made.masked,
                     deferred: made.deferred && !lit,
@@ -1027,10 +1032,10 @@ impl Lists {
                     }
                     self.stats.transparent += 1;
                     self.stats.transparent_triangles += count as usize / 3;
-                    self.stats.refractive += usize::from(made.family == 2);
+                    self.stats.refractive += usize::from(glass);
                     let scene = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
                     self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
-                    self.stats.frosted += usize::from(made.family == 2 && made.roughness > 0.);
+                    self.stats.frosted += usize::from(glass && made.roughness > 0.);
                 } else if !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                     used_cluster = true;
                     let master = object.custom_mat[0];
@@ -1429,6 +1434,10 @@ impl Root {
     }
 }
 impl Group {
+    #[cfg(test)]
+    pub fn left(&self) -> usize {
+        self.left.len()
+    }
     fn leave(&mut self, root: usize, stand: Option<ready::Stand>) {
         let now = self.lists.mark(self.rooms.len());
         if self.marks.last() != Some(&now) {

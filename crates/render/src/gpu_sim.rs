@@ -171,6 +171,9 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn hold(&self) -> Held;
     fn epoch(&self) -> u32;
     fn active_draws(&self) -> usize;
+    /// How many pixels a piece takes across, before `submit_piece`. Without it, or in a film, the
+    /// piece counts as near.
+    fn appear(&mut self, key: SimPieceKey, pixels: f32);
     fn submit_piece(
         &mut self,
         key: SimPieceKey,
@@ -416,6 +419,12 @@ impl PresentationSim {
 
     pub fn active_draws(&self) -> usize {
         self.inner.as_ref().map_or(0, |s| s.active_draws())
+    }
+
+    pub fn appear(&mut self, key: SimPieceKey, pixels: f32) {
+        if let Some(s) = &mut self.inner {
+            s.appear(key, pixels);
+        }
     }
 
     pub fn submit_piece(

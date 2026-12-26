@@ -1501,6 +1501,7 @@ fn remove_entity_ids(play: &mut crate::Arcade, ids: Vec<String>) -> Vec<String> 
         play.previous.remove(id);
         play.locals.remove(id);
         play.emitter_trails.remove(id);
+        play.flights.remove(id);
         play.emission.remove(id);
         if play.physics.body(id).is_some() && play.physics.remove(id).is_err() {
             let _ = play.physics.apply(id, crate::BodyAction::Enabled(false));

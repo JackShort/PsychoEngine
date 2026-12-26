@@ -30,8 +30,7 @@ struct Instance{pos:Vec4,color:Vec4,shape:Vec4}
 pub struct Effects{
     pub buffer:Buffer,
     pub simulation:emission::Simulation,
-    /// Sprites behind those of all emitters, for the sorted copies.
-    pub spare:std::ops::Range<u32>,
+    pub(crate) drawn:super::gather::Drawn,
     pub count:u32,
     sources:Vec<Source>,mounts:Vec<Mount>,
     data:Vec<Instance>,
@@ -66,20 +65,16 @@ impl Effects{
         let desired=ambient_demand.saturating_add(weather_headroom).max(floor);
         let simulation=emission::Simulation::new(d,p);
         let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(DEFAULT_CAPACITY);
-        let reserved=(simulation.capacity as usize).saturating_add(simulation.sheet_capacity() as usize);
-        let hw_ambient_max=max_slots.saturating_sub(reserved);
+        let hw_ambient_max=max_slots.saturating_sub(simulation.capacity as usize);
         let capacity=desired.min(budget.slots as usize).min(hw_ambient_max);
         let per_source_limit=(budget.per_emitter as usize).min(capacity);
-        let spare=(capacity+simulation.capacity as usize).min(max_slots);
-        let total_slots=(spare+simulation.sheet_capacity() as usize).max(1).min(max_slots);
+        let total_slots=(capacity+simulation.capacity as usize).max(1).min(max_slots);
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
-        Self{simulation,buffer,spare:spare as u32..total_slots as u32,count:0,sources,mounts,data:Vec::with_capacity(capacity.min(DEFAULT_AMBIENT_FLOOR)),dropped:0,emitted:0,capacity,per_source_limit}
+        Self{simulation,buffer,drawn:super::gather::Drawn::new(d,total_slots),count:0,sources,mounts,data:Vec::with_capacity(capacity.min(DEFAULT_AMBIENT_FLOOR)),dropped:0,emitted:0,capacity,per_source_limit}
     }
-    /// Marks on the ground. They come first in the buffer.
-    pub fn marks(&self)->u32{0}
     pub fn sprites(&self)->u32{self.count+self.simulation.count}
-    pub fn airborne(&self)->bool{self.sprites()>self.marks()}
-    pub fn bytes(&self)->usize{self.buffer.size()as usize+self.simulation.bytes()}
+    pub fn airborne(&self)->bool{self.sprites()>0}
+    pub fn bytes(&self)->usize{(self.buffer.size()+self.drawn.bytes())as usize+self.simulation.bytes()}
     pub fn report(&self,clock:Option<&Timer>)->Value{
         json!({"active":self.count,"budget":self.capacity,"culled":self.emitted-self.data.len()-self.dropped,"drops":self.dropped,
             "sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report(clock)})

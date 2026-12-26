@@ -712,7 +712,7 @@ mod tests{
         id:format!("lamp_{i}"),name:"lamp".into(),parent:None,tags:vec![],
         components:world::Components{
             transform:world::Transform::at((i%40) as f32*20.,6.,(i/40) as f32*20.),
-            light:Some(world::Light{color:"#ffb878".into(),lumens:9000.,radius:27.,spot:None,shadow:None,scattering:None,source:None,profile:None,emissive:emissive.map(Into::into)}),
+            light:Some(world::Light{color:"#ffb878".into(),lumens:9000.,radius:27.,spot:None,shadow:None,scattering:None,source:None,profile:None,emissive:emissive.map(Into::into),flicker:None}),
             ..Default::default()
         },
     };

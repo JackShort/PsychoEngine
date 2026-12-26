@@ -25,6 +25,9 @@ pub struct Projection {
     /// Whether the script gets the readings of the named joints. Every ragdoll brings 15.
     #[serde(skip_serializing_if = "bool::clone")]
     pub joints: bool,
+    /// Whether the script gets the contacts between bodies. Every piece of rubble brings some.
+    #[serde(skip_serializing_if = "bool::clone")]
+    pub contacts: bool,
     /// None selects the entire ordinary receiving set. An explicit [] selects no IDs.
     #[serde(
         default,
@@ -36,7 +39,7 @@ pub struct Projection {
 
 impl Default for Projection {
     fn default() -> Self {
-        Self { fields: Set::new(), components: Set::new(), joints: true, ids: None }
+        Self { fields: Set::new(), components: Set::new(), joints: true, contacts: true, ids: None }
     }
 }
 
@@ -87,6 +90,10 @@ impl ActorView {
     /// Whether the world script gets `f.joints`.
     pub(crate) fn joints(&self) -> bool {
         !matches!(self, Self::Fields(spec) if !spec.joints)
+    }
+    /// Whether the world script gets `f.contacts`.
+    pub(crate) fn contacts(&self) -> bool {
+        !matches!(self, Self::Fields(spec) if !spec.contacts)
     }
 
     /// For a script without the SDK, whose actors have no components.

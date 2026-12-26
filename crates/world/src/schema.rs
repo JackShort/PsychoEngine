@@ -785,6 +785,8 @@ pub struct Light {
     #[serde(default,skip_serializing_if="Option::is_none")] pub profile:Option<crate::illumination::Profile>,
     /// Optional lamp mesh driven by this light.
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
+    /// Unsteady, like a fire.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub flicker:Option<crate::illumination::Flicker>,
 }
 pub const DEFAULT_NEAR_METERS:f32=0.07;
 pub const DEFAULT_FAR_METERS:f32=490.;
@@ -1103,6 +1105,7 @@ impl Project {
                 check(l.spot.as_ref().is_none_or(|s|s.valid()),"light.spot",id,"Use a nonzero local direction and 0 ≤ inner < outer ≤ 89 degrees");
                 if let Some(Err(message))=l.source.as_ref().map(|s|s.check(l.radius,l.spot.is_some())){check(false,"light.source",id,message)}
                 check(l.profile.as_ref().is_none_or(|q|l.spot.is_some()&&q.roll.is_finite()&&q.roll.abs()<=360.&&self.assets.get(&q.asset).is_some_and(|a|a.format=="profile")),"light.profile",id,"A profile needs a spot light, a roll within ±360° and an imported profile asset");
+                check(l.flicker.as_ref().is_none_or(|f|f.valid()),"light.flicker",id,"A flicker needs an amount in 0–1, a rate in 0.1–60 times a second and a sway in 0–10 metres");
                 check(valid_color(&l.color)&&l.radius.is_finite()&&l.radius>0.&&l.lumens.is_finite()&&l.lumens>=0.,"light.range",id,"Invalid light units");
             }
             if let Some(d)=&c.collider{check(d.radius.is_finite()&&d.radius>0.,"collider.radius",id,"Radius must be finite and positive")}

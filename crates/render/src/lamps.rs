@@ -234,7 +234,7 @@ impl Lamps {
                 Some(p) if !p.is_empty() => p.lookup(state, &source.mount.root, alpha),
                 _ => state.presentation(&source.mount.root, alpha),
             };
-            let lamp = if let Some(pose) = pose {
+            let mut lamp = if let Some(pose) = pose {
                 let changed = if source.mount.direct {
                     pose.light.as_ref()
                 } else {
@@ -249,10 +249,18 @@ impl Lamps {
                 if !pose.visible {
                     l.color_watts[3] = 0.;
                 }
-                l
+                (l, light.flicker.clone())
             } else {
-                source.rest
+                (source.rest, source.light.flicker.clone())
             };
+            if let (l, Some(f)) = &mut lamp {
+                let (glow, way) = f.at(&source.id, (f64::from(state.tick) + f64::from(alpha)) / f64::from(world::HZ));
+                l.color_watts[3] *= glow;
+                for i in 0..3 {
+                    l.pos_radius[i] += way[i];
+                }
+            }
+            let lamp = lamp.0;
             self.current.push(lamp);
         }
         self.rows.choose(&mut self.current, eyes, whole);

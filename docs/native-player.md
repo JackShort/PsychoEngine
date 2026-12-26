@@ -267,6 +267,18 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. Covering it while the game loads does not stop the loading: shaders still compile and the menu's materials still upload, and the menu waits. On macOS this also holds for a window that opens behind another one, and only a hidden game that has finished loading may enter App Nap. |
 | Screen and sleep | Windows and macOS do not count a controller as somebody at the computer. The player does it for them, for a game in the foreground: every 30 seconds while a controller is used, during a replay, and during play until nothing was touched for 30 minutes, so that a film inside a game is not cut off. No screen saver starts then either. When the computer goes to sleep the game pauses, and it goes on from the same tick. |
 
+### What runs at the same time
+
+A picture uses several threads, and the graphics card works on the next picture before the last one is finished:
+
+- **The simulation runs ahead.** While a picture is drawn, a thread of its own works out the ticks that the next picture owes, from a copy that shares what they don't change. If a command arrives in between that a tick should have seen, those ticks are worked out again. The recording and the digests are the same as without it.
+- **Models.** The poses, levels of detail and draw lists of the actors are shared out over all cores. What only the main thread may do fills the time it would wait for them: the interface, the particles, the tiles of virtual textures, and sounds and news from the game.
+- **Command lists.** The library turns recorded passes into commands of the graphics card when a list ends, which takes longer than recording them. So a picture is recorded in several lists, and a spare thread encodes each while the next is being recorded. The lists are submitted together and in order.
+- **Pictures overlap on the card.** The card chooses the clusters of the next picture and draws their depth while it still sharpens and grades the last one. The passes that end a picture read a copy of its frame values, so the next picture may already write its own.
+- **Shadows and bounced light** come after the surfaces in the command lists. The card draws the shadows' geometry and traces the light beside the pixels of the surfaces, which need neither.
+
+A renderer plugin sees nothing of this. Its stages run in the documented order, and what it writes with `queue.write_buffer` in `prepare` belongs to the picture it prepares. In the browser everything runs on one thread, in the same order.
+
 ### A game that needs all the time
 
 The ticks that a picture owes are worked out on other threads while the picture before them is drawn. A game whose ticks take longer than they last would owe more of them with each picture, and every picture would come later still. So a picture may begin at most as many ticks as fit into 34 ms, or into the time that everything else in the last picture took if that is longer, and never fewer than two. Beyond that the game runs slower than the clock and the pictures keep coming. `inspect` shows what the ticks take under `metrics.frameTime`.

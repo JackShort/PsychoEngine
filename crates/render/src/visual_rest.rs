@@ -4,7 +4,7 @@
 //!
 //! A kept piece is made again when
 //! - the `Look` of its actor differs from that of the last frame: it moved,
-//!   changed its colour, faded, was hidden or has overrides or an animation,
+//!   changed its colour, faded, was hidden, has other overrides or an animation,
 //! - its part changes to another level of detail, or leaves the traced scene,
 //! - the page of its model has moved in the index buffer,
 //! - the program or a parameter of its material has changed,
@@ -14,7 +14,7 @@ use super::*;
 
 /// All that decides how the parts of an actor look, apart from the parts
 /// themselves. Equal looks give equal pieces.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Look {
     parent: Mat4,
     tag: u32,
@@ -31,11 +31,12 @@ pub(super) struct Look {
     beyond: bool,
     /// Where the pieces of a broken model are.
     pieces: Option<u64>,
+    materials: world::visual::MaterialOverrides,
 }
 impl Look {
-    /// `None` for an actor whose look is more than plain numbers.
+    /// `None` for an actor with an animation.
     pub fn new(root: &Root, state: &world::Presentation, parent: Mat4, driven: bool) -> Option<Self> {
-        (state.materials.is_empty() && state.animation.is_none()).then(|| Self {
+        state.animation.is_none().then(|| Self {
             parent,
             tag: root.tag,
             tint: state.tint,
@@ -50,6 +51,7 @@ impl Look {
             layer_blend_offset: state.layer_blend_offset,
             beyond: root.home.as_ref().is_some_and(|h| h.far),
             pieces: state.pieces.as_ref().map(|p| p.version),
+            materials: state.materials.clone(),
         })
     }
 }
@@ -181,20 +183,22 @@ pub(super) struct Fresh {
     pub made: Option<Sent>,
 }
 /// For a material with a program of its own, the epoch of the materials that it
-/// was last compared in and the stamp of what was made from it.
+/// was last compared in, the stamp of what was made from it, and the rows of the
+/// values that the actor lays over it.
 #[derive(Default)]
-pub(super) struct Stamp(Option<(u64, Option<u64>)>);
+pub(super) struct Stamp(Option<(u64, Option<u64>)>, Option<(u32, u64)>);
 impl Stamp {
-    /// `program`: that of the material, if it has one, by its name.
-    pub fn of(custom: Option<&crate::materials::custom::CustomMaterials>, program: Option<Option<&str>>) -> Self {
-        Self(program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id))))))
+    /// `program`: that of the material, if it has one, by its name. Its values are in the rows from `base` on.
+    pub fn of(custom: Option<&crate::materials::custom::CustomMaterials>, program: Option<Option<&str>>, base: u32) -> Self {
+        let stamp = program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
+        Self(stamp, program.and(custom).and_then(|c| c.own(base)))
     }
     /// Whether the material has not changed since.
     pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
         let Some((epoch, stamp)) = &mut self.0 else { return true };
         let Some(custom) = custom else { return false };
         let before = std::mem::replace(epoch, custom.epoch());
-        before == *epoch || *stamp == id.and_then(|id| custom.stamp(id))
+        self.1.is_none_or(|own| custom.keeps(own)) && (before == *epoch || *stamp == id.and_then(|id| custom.stamp(id)))
     }
 }
 pub(super) struct Row {

@@ -109,7 +109,7 @@ impl<'a> Rows<'a> {
                 handle: game.level_handle(stage, key),
             })
         })
-        .map(|rows| Self(rows, game.physics.pending_contacts()))
+        .map(|rows| Self(rows, if view.is_none_or(ActorView::contacts) { game.physics.pending_contacts() } else { &[] }))
     }
 }
 

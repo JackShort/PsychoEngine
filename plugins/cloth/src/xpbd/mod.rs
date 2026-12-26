@@ -169,6 +169,13 @@ fn cloth_substeps(params: &ClothParams, dt: f32) -> u32 {
     ((params.substeps.clamp(1, 16) as f32 * dt * 60.).round() as u32).max(1)
 }
 
+/// Solver iterations for a cloth that takes so many `pixels` across. A flag that hangs in the
+/// wind is off by 3 % of its length with half of them, and by 9 % with a quarter: two pixels at most.
+fn cloth_iterations(params: &ClothParams, pixels: f32) -> u32 {
+    let all = params.iterations.clamp(1, 16);
+    ((all as f32 * pixels / 80.).ceil() as u32).clamp(1, all)
+}
+
 /// The same for hair, and how many of the setting's substeps one of them stands for.
 fn hair_substeps(params: &HairSimParams, dt: f32) -> (u32, f32) {
     let asked = params.substeps.clamp(1, 12) as f32 * dt * 60.;
@@ -1997,6 +2004,7 @@ impl GpuXpbdRunner {
         shift: Vec3,
         dt: f32,
         reset: bool,
+        pixels: f32,
     ) -> PreparedGpuDispatch {
         let (rx, ry, rz) = affine_rows(root_world);
         let (cx, cy, cz) = affine_rows(Mat4::IDENTITY);
@@ -2026,13 +2034,13 @@ impl GpuXpbdRunner {
 
         let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
         let Some(seat) = att.seat else {
-            return self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time);
+            return self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time, pixels);
         };
         let substeps = if dt > 0. { cloth_substeps(&sim.params, dt).min(32) } else { 0 };
         let sub_dt = dt / substeps.max(1) as f32;
         let mut params = cloth_entry(&sim.params, sub_dt);
         params.counts = [att.bufs.node_count, seat.table, substeps, att.bufs.collider_count];
-        params.strand_cfg[0] = sim.params.iterations.clamp(1, 16);
+        params.strand_cfg[0] = cloth_iterations(&sim.params, pixels);
         let wind = |s| cloth_wind(&sim.params, sim.time + sub_dt * (s + 1) as f32);
         let winds = std::array::from_fn(|s| wind(s).extend(0.).to_array());
         att.entry = SmallClothGpu { params, winds };
@@ -2054,6 +2062,7 @@ impl GpuXpbdRunner {
         params: &ClothParams,
         dt: f32,
         time: f32,
+        pixels: f32,
     ) -> PreparedGpuDispatch {
         if dt <= 0.0 || bufs.node_count == 0 {
             return PreparedGpuDispatch {
@@ -2063,7 +2072,7 @@ impl GpuXpbdRunner {
             };
         }
         let substeps = cloth_substeps(params, dt);
-        let iterations = params.iterations.clamp(1, 16);
+        let iterations = cloth_iterations(params, pixels);
         let sub_dt = dt / substeps as f32;
         let align = self.uniform_align as usize;
         let mut ring = Vec::with_capacity(bufs.params.size() as usize);
@@ -2317,7 +2326,7 @@ impl GpuXpbdRunner {
         dt: f32,
         time: f32,
     ) {
-        let prep = self.prepare_cloth(q, bufs, params, dt, time);
+        let prep = self.prepare_cloth(q, bufs, params, dt, time, f32::MAX);
         self.cloth_passes(bufs, prep, |pipe, offset, groups| {
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
             dispatch_dyn(&mut simulation_pass(&mut enc), pipe, &bufs.bind_group, offset, groups);
@@ -2417,6 +2426,8 @@ struct ClothEntry {
     dominant_bone: Option<(usize, usize)>,
     initialized: bool,
     submitted: bool,
+    /// How wide it is in the picture.
+    pixels: f32,
     last_active_epoch: u32,
     pending_root: Mat4,
     last_root: Mat4,
@@ -3536,6 +3547,7 @@ impl PresentationSim {
             dominant_bone,
             initialized: false,
             submitted: false,
+            pixels: f32::MAX,
             last_active_epoch: 0,
             pending_root: Mat4::IDENTITY,
             last_root: Mat4::IDENTITY,
@@ -4101,6 +4113,7 @@ impl PresentationSim {
                 fine.begin_frame();
             }
             entry.submitted = false;
+            entry.pixels = f32::MAX;
             entry.gpu_prepared = None;
         }
         for entry in &mut self.grooms {
@@ -4170,6 +4183,11 @@ impl PresentationSim {
     /// Register a visible/shadow-casting piece for this frame and return its checked
     /// stream descriptor offsets for `Visuals::deltas`. `cut` drops the picture's history. The
     /// piece moves on through it, unless its actor jumped in the same frame.
+    pub fn appear(&mut self, key: SimPieceKey, pixels: f32) {
+        if let Some(EntryRef::Cloth(i) | EntryRef::Fine(i)) = self.lookup.get(&key) {
+            self.cloth[*i].pixels = pixels;
+        }
+    }
     pub fn submit_piece(
         &mut self,
         key: SimPieceKey,
@@ -4316,6 +4334,7 @@ impl PresentationSim {
                     shift,
                     dt,
                     entry.pending_reset,
+                    entry.pixels,
                 );
                 if !entry.pending_reset {
                     entry.sim.time += dt;
@@ -4672,6 +4691,9 @@ impl PresentationSimHandle for PresentationSim {
         PresentationSim::active_draws(self)
     }
 
+    fn appear(&mut self, key: SimPieceKey, pixels: f32) {
+        PresentationSim::appear(self, key, pixels);
+    }
     fn submit_piece(
         &mut self,
         key: SimPieceKey,
@@ -4780,6 +4802,14 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
+
+    #[test]
+    fn small_cloth_takes_fewer_iterations() {
+        let params = ClothParams { iterations: 12, ..Default::default() };
+        // All of them from 80 pixels on, and in films, which ask for every detail.
+        let counts = [f32::MAX, 300., 80., 40., 20., 3., 0.].map(|px| cloth_iterations(&params, px));
+        assert_eq!(counts, [12, 12, 12, 6, 3, 1, 1]);
+    }
 
     struct NoopWake;
     impl Wake for NoopWake {

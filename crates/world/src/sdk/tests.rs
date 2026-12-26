@@ -643,6 +643,28 @@ fn a_step_reads_joints_by_name_from_the_first_tick() {
 }
 
 #[test]
+fn a_world_script_can_leave_out_the_contacts(){
+    let mut p=build("return {step(f){return {state:{seen:(f.state.seen||0)+f.contacts.length}}}}",
+        "return {defaults:{n:0},onContact(c){c.state.n++}}",false);
+    let body=|kind:&str|json!({"kind":kind,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"terrain":false});
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"box","name":"Box","components":{"Transform":{"translation":[0,1.2,0]},"Body":body("dynamic")}},
+        {"id":"floor","name":"Floor","components":{"Transform":{"translation":[0,0,0]},"Body":body("static")}}
+    ]})).unwrap();
+    let seen=|p:&Project|{
+        let mut r=run(p);
+        r.advance(60).unwrap();
+        let play=r.state.play.as_ref().unwrap();
+        (play.state["seen"].as_u64().unwrap(),play.physics.pending_contacts().len())
+    };
+    let (all,there)=seen(&p);
+    assert!(all>0&&there>0,"{all} {there}");
+    p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().actor_view=serde_json::from_value(json!({"contacts":false})).unwrap();
+    assert_eq!(seen(&p),(0,there));
+}
+
+#[test]
 fn scene_graph_sliding_door_end_to_end_and_replay() {
     let mut p = fixtures::example();
     p.game.terrain = Some(Terrain::default());

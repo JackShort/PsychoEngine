@@ -971,6 +971,15 @@ impl Wrecks {
             w.settle(&mut Scene { id, def, base: *base, terrain, tick, log });
         });
         due.into_iter().for_each(|(.., log)| self.log.append(log));
+        // The state before keeps its models as they were, and copying those that are about to change
+        // takes the most time here.
+        let moving = |(id, w): &(&String, &mut Lent<Wreck>)| {
+            !self.playbacks.contains_key(*id) && (w.reshape || !w.groups.is_empty() || !w.holes.is_empty())
+        };
+        let mut moving: Vec<_> = self.live.iter_mut().filter(moving).map(|(_, w)| w).collect();
+        world::parallel::par_for_each_mut_dynamic(&mut moving, 2, |_, w| {
+            let _: &mut Wreck = w;
+        });
         let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
         let mut changed = vec![];
         for (id, shared) in &mut self.live {

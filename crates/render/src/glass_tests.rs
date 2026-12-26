@@ -284,6 +284,19 @@ fn panes_behind_each_other_multiply_their_tint() {
         assert!(two[c] < one[c] && one[c] < none[c]);
     }
 }
+/// A model of a few pixels shows the scene behind its glass without a copy of the picture.
+#[test]
+fn glass_keeps_its_tint_far_away() {
+    let color = [0.3, 0.5, 0.6];
+    let [near, far] = [2.5, 14.].map(|z| {
+        let [none, one] = [0, 1].map(|n| shoot(window(n, color), [0., 2., z], [0., 2., 0.], json!({}), &format!("tint-{n}-{z}")).at(SIZE[0] / 2, SIZE[1] / 2));
+        [0, 1, 2].map(|c| one[c] / none[c])
+    });
+    println!("near {near:?}, far {far:?}");
+    for c in 0..3 {
+        assert!((far[c] / near[c] - 1.).abs() < 0.08, "channel {c}: {} instead of {}", far[c], near[c]);
+    }
+}
 /// Before a black wall, the sun's and the bounced light on matter are that of
 /// the pane alone. A polished one used to hold some, like a thin coat of paint.
 /// Frosted glass and glass that is only part clear do.

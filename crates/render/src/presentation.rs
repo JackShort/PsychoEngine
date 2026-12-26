@@ -10,6 +10,9 @@ pub(super) struct Presentation {
     pub(super) occluded_frames: u32,
     #[cfg(not(target_arch = "wasm32"))]
     in_flight: InFlight,
+    /// The scene of the frame, if it was handed over ahead of the rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    scene: Option<w::SubmissionIndex>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) handoff: Handoff,
     /// The window gave its image last time, so it can be asked late.
@@ -74,10 +77,19 @@ impl Presentation {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn begin(&mut self, device: &Device, config: &w::SurfaceConfiguration) -> bool {
         let start = std::time::Instant::now();
+        self.scene = None;
         let room = self.in_flight.wait(device, config, Some(std::time::Duration::from_secs(1)));
         self.handoff = Handoff { acquire: Some(since(start)), ..Default::default() };
         // What is wrong with the device, the window says later.
         !matches!(room, Err(w::PollError::Timeout))
+    }
+
+    /// Hand over the scene of a draw that asks late. Scaling and grading it, the graphics card
+    /// already works on the next scene. To have that in time, the next draw but one begins once
+    /// this scene is done, rather than the whole picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn submit_scene(&mut self, submit: impl FnOnce() -> Option<w::SubmissionIndex>) {
+        self.scene = self.submit(submit);
     }
 
     /// Ask for the image of the window after `begin`.
@@ -103,6 +115,7 @@ impl Presentation {
         let frame = self.target(output, device, config);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.scene = None;
             self.handoff = Handoff {
                 acquire: Some(since(start)),
                 offscreen: matches!(
@@ -193,7 +206,7 @@ impl Presentation {
     ) -> JsResult<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(submission) = _submission {
-            self.in_flight.0.push_back(submission);
+            self.in_flight.0.push_back(self.scene.take().unwrap_or(submission));
         } else if !matches!(frame, DisplayFrame::Window(_)) {
             return Err(err("device_lost: offscreen frame submission failed"));
         }
@@ -216,7 +229,8 @@ impl Presentation {
     }
 }
 
-/// Submissions of the frames that the GPU may still be working on.
+/// Submissions of the frames that the GPU may still be working on. For a frame in two parts it
+/// is that of the scene.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct InFlight(std::collections::VecDeque<w::SubmissionIndex>);

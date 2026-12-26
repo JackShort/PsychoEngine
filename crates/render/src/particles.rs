@@ -114,15 +114,14 @@ pub trait ParticlePipelinesHandle: w::WasmNotSendSync {
 /// Live per-level particle emitter + stateful GPU simulation subsystem owned by `pe-vfx`.
 pub trait ParticleSystemHandle: w::WasmNotSendSync {
     fn buffer(&self) -> &Buffer;
-    fn marks(&self) -> u32;
     fn sprites(&self) -> u32;
     fn airborne(&self) -> bool;
     fn count(&self) -> u32;
     fn sim_count(&self) -> u32;
     fn scene_lit(&self) -> bool;
-    /// Particles that play a sheet, sorted from back to front. They stand behind the sprites that
-    /// `sprites` counts, and the draw takes them first.
-    fn sorted(&self) -> std::ops::Range<u32>;
+    /// Of the indirect draw that `record_order` prepares: all particles that are there, those that
+    /// play a sheet from back to front and the others over them.
+    fn arguments(&self) -> &Buffer;
     fn has_sheets(&self) -> bool;
     /// Tell the sheets the material layers of their surfaces.
     fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>);
@@ -191,7 +190,7 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
         read_only: bool,
         advance: bool,
     );
-    /// Sort the particles that play a sheet, after `record_analytic` and `record_stateful`.
+    /// Collect the particles that the draw takes, after `record_analytic` and `record_stateful`.
     fn record_order(
         &self,
         device: &Device,
@@ -289,14 +288,11 @@ impl Effects {
             ParticleLook { lamps: s.scene_lit(), sheets, detail: detail && sheets }
         })
     }
-    /// Draw the airborne particles with the pipeline and inputs already set: those that play a
-    /// sheet from back to front, then the others over them.
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, rest: std::ops::Range<u32>) {
-        let sorted = self.inner.as_ref().map_or(0..0, |s| s.sorted());
-        if !sorted.is_empty() {
-            pass.draw(0..6, sorted);
+    /// Draw the airborne particles with the pipeline and inputs already set.
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(s) = &self.inner {
+            pass.draw_indirect(s.arguments(), 0);
         }
-        pass.draw(0..6, rest);
     }
     pub(crate) fn record_order(
         &self,
@@ -308,12 +304,6 @@ impl Effects {
         if let (Some(s), Some(p)) = (self.inner.as_deref(), programs.as_handle()) {
             s.record_order(d, e, p, uniform);
         }
-    }
-    pub(crate) fn marks(&self) -> u32 {
-        self.inner.as_ref().map_or(0, |s| s.marks())
-    }
-    pub(crate) fn sprites(&self) -> u32 {
-        self.inner.as_ref().map_or(0, |s| s.sprites())
     }
     pub(crate) fn airborne(&self) -> bool {
         self.inner.as_ref().is_some_and(|s| s.airborne())

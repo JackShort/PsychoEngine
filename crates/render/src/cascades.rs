@@ -687,7 +687,7 @@ impl Eye {
     /// Texels per pixel from which on a finer cascade makes no difference, and
     /// from which on it comes back. In between it stays as it was, so that a
     /// camera at rest on the border does not switch.
-    const FINE: [f32; 2] = [0.7, 0.8];
+    const FINE: [f32; 2] = [0.9, 1.];
     pub fn new(proj: Mat4, height: f32, away: f32) -> Self {
         let pixel = 2. / (proj.y_axis.y.abs() * height);
         Self { away, pixel: if proj.w_axis.w == 0. { [0., pixel] } else { [pixel, 0.] } }

@@ -1749,6 +1749,94 @@ fn surface_params_count_toward_the_demand_of_their_layers() {
     assert_eq!(custom.surfaces(master, 0).count(), 0);
 }
 
+/// Cards with values of their own rest like any other actor. Whatever changes, hides or comes back,
+/// each shows its own values, as a planner does that works all of them out anew, and the table keeps its size.
+#[test]
+fn values_of_an_actor_stay_in_their_rows_while_it_rests() {
+    let Some((d, _q)) = crate::test_card::device() else {
+        return;
+    };
+    const CARDS: usize = 40;
+    let mut project = flat_project();
+    let asset = json!({"format": "model", "digest": "cmown", "source": "quad.glb", "license": "fixture"});
+    project.assets.insert("quad".into(), serde_json::from_value(asset).unwrap());
+    project.materials.insert(
+        "film".into(),
+        MaterialAsset {
+            blend: BlendMode::Translucent,
+            params: BTreeMap::from([("fade".into(), scalar_spec(1.0)), ("age".into(), scalar_spec(0.0))]),
+            surface: Some("var o = oe_surface(p); o.opacity = params.fade*params.age; return o;".into()),
+            ..Default::default()
+        },
+    );
+    let mut stream = Stream::default();
+    let quad = push_quad(&mut stream, -0.5, -0.5, 0.5, 0.5, 0.0);
+    let mut manifest = Manifest::default();
+    manifest.visuals.models.push(Model { source: "quad".into(), pieces: vec![quad], ..Default::default() });
+    manifest.visuals.slots = vec![0; CARDS];
+    let entities: Vec<_> = (0..CARDS)
+        .map(|i| json!({"id": format!("c{i}"), "name": "Card", "components": {"Driver": {}, "Visual": {"kind": "model", "asset": "quad", "material": "film"}}}))
+        .collect();
+    project.scene = serde_json::from_value(json!({"schema": 1, "scene": project.game.scene, "entities": entities})).unwrap();
+    // The first three never rest, the next few change or hide now and then, and two each look the same.
+    let age = |i: usize, frame: usize| match i {
+        0..3 => (i * 1000 + frame) as f32,
+        3..10 => (i * 1000 + frame / (i + 3)) as f32,
+        _ => (i / 2) as f32,
+    };
+    let hidden = |i: usize, frame: usize| i % 7 == 5 && frame / 6 % 2 == 1;
+    let state = |id: &str, frame: usize| {
+        let i: usize = id[1..].parse().unwrap();
+        let own = MaterialOverride { params: BTreeMap::from([("age".into(), ParamValue::Scalar(age(i, frame)))]), ..Default::default() };
+        Presentation {
+            translation: [i as f32 * 0.02, 0., 0.],
+            visible: !hidden(i, frame),
+            materials: BTreeMap::from([("*".to_string(), own)]).into(),
+            ..Default::default()
+        }
+    };
+    let none = |_: &str| crate::materials::custom::UNBOUND_SURFACE_SLOT;
+    let mut tables = [CustomMaterials::new(&d, &project), CustomMaterials::new(&d, &project)];
+    let mut plans = [Planner::new(&project, &manifest, &mut stream).unwrap(), Planner::new(&project, &manifest, &mut stream).unwrap()];
+    let start = init_state(&project);
+    let mut size = 0;
+    for frame in 0..120 {
+        // The material itself changes once, and with it what is under the values of the cards.
+        if frame == 70 {
+            project.materials.get_mut("film").unwrap().params.insert("fade".into(), scalar_spec(0.5));
+            tables.iter_mut().for_each(|t| t.refresh(&project));
+        }
+        plans[1].forget();
+        let shown = [0, 1].map(|k| {
+            let (plan, custom) = (&mut plans[k], &mut tables[k]);
+            custom.begin_frame_with(&project, &start, 1.0, none);
+            plan.extract_with_custom(&manifest.visuals, &ortho_camera(), 0.0, frame == 0, false, 4096, None, Some(custom), |id| Some(state(id, frame)));
+            let data = custom.data();
+            let mut rows: Vec<_> = plan.instances.iter().map(|o| (o.current.map(|r| r.to_array().map(f32::to_bits)), data[o.custom_mat[1] as usize])).collect();
+            // Those who cast a shadow come once more.
+            rows.sort_by_key(|r| r.0);
+            rows.dedup();
+            rows
+        });
+        assert_eq!(shown[0], shown[1], "frame {frame}");
+        let fade = if frame < 70 { 1. } else { 0.5 };
+        let mut wanted: Vec<_> = (0..CARDS).filter(|&i| !hidden(i, frame)).map(|i| [age(i, frame), fade]).collect();
+        let mut found: Vec<_> = shown[0].iter().map(|(_, row)| [row[0], row[1]]).collect();
+        wanted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(found, wanted, "frame {frame}");
+        // The rows that nothing shows any more serve others.
+        match frame {
+            60 => size = tables[0].data().len(),
+            61.. => assert!(tables[0].data().len() <= size + 4, "{} rows in frame {frame} after {size}", tables[0].data().len()),
+            _ => {}
+        }
+    }
+    // Those at rest are drawn from what was kept, without the loop that works them out.
+    let changing = |i: usize| i < 10 || i % 7 == 5;
+    assert!(plans[0].left() <= (0..CARDS).filter(|&i| changing(i)).count(), "{}", plans[0].left());
+}
+
 /// 6. 60 Hz named-param update (`State::named_material_params` + per-actor
 /// `MaterialOverride.params`) changes rendered pixel color with ZERO shader recompilation.
 #[test]

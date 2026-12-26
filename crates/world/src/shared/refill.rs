@@ -5,7 +5,7 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 /// Like `Clone::clone_from`, which a derived `Clone` can't do field by field. Afterwards the value
 /// equals the other one. Implement it with [`refill!`](crate::refill), which names every field.
-pub trait Refill: Clone + PartialEq {
+pub trait Refill: Clone + PartialEq + Send + Sync {
     fn refill(&mut self, from: &Self) {
         self.clone_from(from);
     }
@@ -25,19 +25,23 @@ macro_rules! refill {
     ($($name:ty),* $(,)?) => { $(impl $crate::shared::Refill for $name {})* };
 }
 refill!(bool, u8, u16, u32, u64, usize, i32, f32, f64, String);
-impl<T: Copy + PartialEq, const N: usize> Refill for [T; N] {}
-impl<A: Copy + PartialEq, B: Copy + PartialEq> Refill for (A, B) {}
-impl<T: Clone + PartialEq> Refill for Lent<T> {}
-impl<K: Clone + Ord, V: Refill> Refill for BTreeMap<K, V> {
+impl<T: Copy + PartialEq + Send + Sync, const N: usize> Refill for [T; N] {}
+impl<A: Copy + PartialEq + Send + Sync, B: Copy + PartialEq + Send + Sync> Refill for (A, B) {}
+impl<T: Clone + PartialEq + Send + Sync> Refill for Lent<T> {}
+impl<K: Clone + Ord + Send + Sync, V: Refill> Refill for BTreeMap<K, V> {
     fn refill(&mut self, from: &Self) {
         if !over(self, from) {
             self.clone_from(from);
         }
     }
 }
+/// Maps with so many rows are copied by several threads.
+const WIDE: usize = 256;
 /// Copy a map over another one, if that has nearly the same keys.
-pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
+pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
     let few = 8 + from.len() / 4;
+    let wide = crate::parallel::worker_count(from.len(), WIDE) > 1;
+    let mut pairs = Vec::with_capacity(if wide { from.len() } else { 0 });
     let (mut gone, mut new) = (vec![], vec![]);
     let mut have = map.iter_mut().peekable();
     for (k, v) in from {
@@ -45,7 +49,8 @@ pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &B
             match have.peek().map(|(key, _)| (*key).cmp(k)) {
                 Some(Ordering::Less) => gone.extend(have.next().map(|(key, _)| key.clone())),
                 Some(Ordering::Equal) => {
-                    have.next().unwrap().1.refill(v);
+                    let to = have.next().unwrap().1;
+                    if wide { pairs.push((to, v)) } else { to.refill(v) }
                     break;
                 }
                 _ => {
@@ -59,6 +64,7 @@ pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &B
         }
     }
     gone.extend(have.map(|(key, _)| key.clone()));
+    crate::parallel::par_for_each_mut(&mut pairs, WIDE, |_, (to, from)| to.refill(from));
     for key in gone {
         map.remove(&key);
     }

@@ -72,8 +72,6 @@ impl Scratch{
    }
 }
 impl State{
- /// What stands where a state was that somebody took.
- pub(crate) fn nothing()->Self{Self{tick:0,limit:0,seed:0,player:0,result:None,play:None,orders:0}}
  pub fn start(p:&Project,nav:&Navigation,seed:u32,player:u8)->Result<Self>{
     let config=p.game.play.as_ref().ok_or("project requires game.play")?;
     if player!=PLAYER_NONE&&player!=0{return Err("unknown seat".into())}

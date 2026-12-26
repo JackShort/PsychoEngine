@@ -151,7 +151,8 @@ impl<'a> Turn<'a>{
         let build_contact=|c:&crate::physics::ContactEvent|->Vec<(String,Value)>{
             let mut out=Vec::with_capacity(2);
             for(id,other,sign)in [(&c.a,&c.b,1.),(&c.b,&c.a,-1.)]{
-                if let Some(m)=store.members.get(id){
+                // Nobody else is told.
+                if let Some(m)=store.members.get(id).filter(|m|!m.bindings.is_empty()){
                     let mut hit=json!(c);
                     hit["normal"]=json!(c.normal.map(|x|x*sign));
                     hit["me"]=json!(m.handle);

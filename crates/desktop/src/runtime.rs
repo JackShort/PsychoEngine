@@ -1941,7 +1941,7 @@ pub struct Runtime {
     // Simulation pacing.
     last_committed_look: [f64; 2],
     /// The turn of the view that ticks have taken which are not committed yet.
-    begun_look: [f64; 2],
+    begun_looks: std::collections::VecDeque<(u32, [f64; 2])>,
     control_key: Option<String>,
     cut_tick: i64,
     view_cut_tick: i64,
@@ -2128,7 +2128,7 @@ impl Runtime {
             view: None,
             connecting: None,
             opening: None,
-            begun_look: [0., 0.],
+            begun_looks: Default::default(),
             last_committed_look: [0., 0.],
             control_key: None,
             cut_tick: -1,
@@ -3350,18 +3350,18 @@ impl Runtime {
         self.shown_tick = -1;
         self.state(true, None);
     }
-    fn apply_controls(game: &mut Game, key: &mut Option<String>, input: &Map<String, Value>, pulse: Option<&Map<String, Value>>) -> Res<()> {
+    fn apply_controls(game: &mut Game, begun: u32, key: &mut Option<String>, input: &Map<String, Value>, pulse: Option<&Map<String, Value>>) -> Res<()> {
         match pulse {
             Some(pulse) => {
                 let mut merged = input.clone();
                 merged.extend(pulse.clone());
-                game.controls(&Value::Object(merged).to_string())?;
+                game.controls_after(begun, &Value::Object(merged).to_string())?;
                 *key = None;
             }
             None => {
                 let text = Value::Object(input.clone()).to_string();
                 if key.as_deref() != Some(&text) {
-                    game.controls(&text)?;
+                    game.controls_after(begun, &text)?;
                     *key = Some(text);
                 }
             }
@@ -3590,39 +3590,43 @@ impl Runtime {
                 if steps != 0 {
                     self.step_levels(&args, steps)?;
                     passed.here = self.game.tick().saturating_sub(tick_before);
+                    passed.first = (passed.here > 0).then_some(tick_before + 1);
                 }
             } else {
                 let key = &mut self.control_key;
-                passed = self.game.pass(elapsed, clamp(args.elapsed, 0., 0.24) * 1000., args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
+                passed = self.game.pass(elapsed, clamp(args.elapsed, 0., 0.24) * 1000., args.stop_at_tick.unwrap_or(u32::MAX), |game, begun, first| {
                     let (true, Some(input)) = (self.scripted, &args.input) else { return Ok(()) };
                     if first && let Some(pulse) = &args.pulse {
-                        return Self::apply_controls(game, key, input, Some(pulse));
+                        return Self::apply_controls(game, begun, key, input, Some(pulse));
                     }
-                    Self::apply_controls(game, key, input, None)
+                    Self::apply_controls(game, begun, key, input, None)
                 })?;
             }
         }
         // The turn that the state on screen has, and what goes on top of it.
-        let taken = passed.here > 0;
-        self.last_committed_look = match passed.beside + passed.here {
-            0 => self.last_committed_look,
-            1 if taken => pulse_look,
-            1 => self.begun_look,
-            _ => [0., 0.],
-        };
-        if passed.beside + passed.here > 0 {
-            self.begun_look = [0., 0.];
+        if let Some(first) = passed.first {
+            self.begun_looks.push_back((first, pulse_look));
         }
-        if passed.begun && !taken {
-            self.begun_look = pulse_look;
+        // The game may be elsewhere since then.
+        let begun = self.game.begun();
+        self.begun_looks.retain(|(tick, _)| *tick <= begun);
+        if passed.beside + passed.here > 0 {
+            self.last_committed_look = [0., 0.];
+        }
+        while let Some(&(tick, look)) = self.begun_looks.front()
+            && tick <= self.game.tick()
+        {
+            if tick == self.game.tick() {
+                self.last_committed_look = look;
+            }
+            self.begun_looks.pop_front();
         }
         let uncommitted_look = if args.menu || rate == 0. || self.game.ended() {
             self.last_committed_look = [0., 0.];
             [0., 0.]
-        } else if passed.begun || taken {
-            self.begun_look
         } else {
-            [0, 1].map(|i| self.begun_look[i] + pulse_look[i])
+            let waiting = if passed.first.is_some() { [0., 0.] } else { pulse_look };
+            self.begun_looks.iter().fold(waiting, |sum, (_, look)| [sum[0] + look[0], sum[1] + look[1]])
         };
         // A scripted inspection can follow a video preference immediately.
         // Publish the actual renderer state with the first changed frame,

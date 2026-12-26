@@ -170,7 +170,9 @@ impl Run{
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
     self.paused_error=None;self.cross_epoch()?;self.cross_edits()
  }
- pub fn control(&mut self,mut input:Value)->Result<u32>{
+ pub fn control(&mut self,input:Value)->Result<u32>{self.control_after(self.state.tick,input)}
+ /// The same for the tick after `begun`, which `begin_ahead` or `extend_ahead` began last.
+ pub fn control_after(&mut self,begun:u32,mut input:Value)->Result<u32>{
     let parsed=crate::network_view::parse_controls(&input)?;
     let held=parsed.flat;
     // Who plays is only recorded where a vote needs it, see `step`.
@@ -183,11 +185,12 @@ impl Run{
     if self.state.result.is_some(){return Err("match_finished".into())}
     if tick<self.horizon{self.forget_future();}
     let current=self.state.play.as_ref().ok_or("control requires a scripted scene")?;
-    if current.controls==held&&!crate::arcade::xr::input_changes(&current.xr,input.get("xr"))&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
-    let next=tick+1;
+    // What the ticks on their way hold is not known yet.
+    if begun==tick&&current.controls==held&&!crate::arcade::xr::input_changes(&current.xr,input.get("xr"))&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
+    let next=begun+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
     let id=if seq==0{format!("axes-{next}")}else{format!("axes-{next}-{seq}")};
-    self.issue(Command{action:Action::Input,seat:0,id,input,..Default::default()})
+    self.issue(Command{action:Action::Input,seat:0,tick:next,id,input,..Default::default()})
  }
  pub fn set_param(&mut self,name:&str,value:Value)->Result<u32>{
     let stage=self.nav.stage.as_deref().ok_or("set_param requires a scripted scene")?;

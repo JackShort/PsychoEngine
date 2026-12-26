@@ -579,9 +579,6 @@ impl Renderer {
         if f.cloud_ctrl[0] != 0 {
             add("volumetric clouds", "the clouds' shadows and their light on the scene are kept; the sky shows their low-resolution image");
         }
-        if r.fx.marks() > 0 {
-            add("ground marks", "laid over the picture by the real-time renderer");
-        }
         if r.fx.airborne() {
             add("particles", "laid over the picture by the real-time renderer: no reflection, no shadow and no traced light");
         }

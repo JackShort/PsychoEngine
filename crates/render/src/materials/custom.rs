@@ -5,12 +5,14 @@
 //! - Slot 0 reserved exclusively for the terrain ground custom-material header
 //! - The `ZERO_ROWS` after it (`FALLBACK_ZERO_SLOT = 1`) permanently zeroed, for materials without
 //!   parameters. No Master has more rows, so nothing reads past them
-//! - Hash-consed / deduplicated parameter rows across static materials and dynamic
-//!   per-actor overrides, with scene-referenced and terrain materials prioritized first
+//! - Hash-consed / deduplicated parameter rows across static materials, with scene-referenced and
+//!   terrain materials prioritized first
+//! - Behind them the rows of per-actor overrides ([`Own`]), which stay where they are while they are shown
 //! - WPO `maxDisplacementMeters` packed into `custom_mat[3]` and `has_vertex` bit 4 (`16`) in `custom_mat[2]`
 //! - Fast `slot_hash(master_id, param_base)` for shadow-cache invalidation on WPO / masked parameter changes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use wgpu as w;
 use world::materials::{
     BlendMode, MAX_MATERIAL_PARAMS_VEC4, ParamKind, ParamLayout, ParamValue, ResolvedMaterial,
@@ -167,6 +169,85 @@ impl ParamPacker {
     }
 }
 
+/// Rows with the values that an actor lays over those of a material. A set of them stays where it is
+/// for as long as something shows it, so all that was made from it stays true as well.
+#[derive(Default)]
+struct Own {
+    /// Where they begin in the table, with some room behind those of the materials.
+    from: usize,
+    rows: Vec<[f32; 4]>,
+    sets: Vec<Set>,
+    /// The sets that are in use, by what they hold.
+    known: HashMap<Vec<[u32; 4]>, u32, std::hash::BuildHasherDefault<crate::visual::Fold>>,
+    /// All sets, by their first row.
+    starts: HashMap<u32, u32, std::hash::BuildHasherDefault<crate::visual::Fold>>,
+    /// The sets that nothing shows any more, by the number of their rows.
+    free: BTreeMap<usize, Vec<u32>>,
+    frame: u64,
+    /// Every use of a set has a number of its own.
+    serial: u64,
+}
+struct Set {
+    start: u32,
+    key: Vec<[u32; 4]>,
+    serial: u64,
+    /// The last frame that asked for it.
+    seen: AtomicU64,
+}
+impl Own {
+    fn clear(&mut self) {
+        *self = Self { frame: self.frame, serial: self.serial, ..Default::default() };
+    }
+
+    /// Start a frame in which those of the materials take the rows before `end`.
+    fn begin(&mut self, end: usize) {
+        if end > self.from {
+            self.clear();
+            self.from = (end + end / 4).next_multiple_of(256);
+        }
+        self.frame += 1;
+        for (i, set) in self.sets.iter_mut().enumerate() {
+            // The one before the last can have been the last to show it.
+            if !set.key.is_empty() && *set.seen.get_mut() + 2 < self.frame {
+                let key = std::mem::take(&mut set.key);
+                self.free.entry(key.len()).or_default().push(i as u32);
+                self.known.remove(&key);
+                set.serial = 0;
+            }
+        }
+    }
+
+    fn alloc(&mut self, rows: &[[f32; 4]], limit: usize) -> Option<u32> {
+        let key: Vec<[u32; 4]> = rows.iter().map(|r| r.map(f32::to_bits)).collect();
+        if let Some(&i) = self.known.get(&key) {
+            let set = &mut self.sets[i as usize];
+            *set.seen.get_mut() = self.frame;
+            return Some(set.start);
+        }
+        self.serial += 1;
+        let i = if let Some(i) = self.free.get_mut(&rows.len()).and_then(Vec::pop) {
+            i
+        } else {
+            let start = self.from + self.rows.len();
+            if start + rows.len() > limit {
+                return None;
+            }
+            self.rows.extend_from_slice(rows);
+            let i = self.sets.len() as u32;
+            self.starts.insert(start as u32, i);
+            self.sets.push(Set { start: start as u32, key: vec![], serial: 0, seen: AtomicU64::new(0) });
+            i
+        };
+        let set = &mut self.sets[i as usize];
+        let at = set.start as usize - self.from;
+        self.rows[at..at + rows.len()].copy_from_slice(rows);
+        (set.serial, *set.seen.get_mut()) = (self.serial, self.frame);
+        set.key.clone_from(&key);
+        self.known.insert(key, i);
+        Some(set.start)
+    }
+}
+
 fn visit_visual_materials<'a>(
     v: &'a world::Visual,
     project: &'a world::Project,
@@ -270,6 +351,7 @@ pub(crate) struct CustomMaterials {
     /// Row and lane of each surface parameter of the masters that have any.
     surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
     packer: ParamPacker,
+    own: Own,
     /// The parameters of this project's materials don't all fit on this device.
     crowded: bool,
     static_slots: BTreeMap<String, StaticSlot>,
@@ -300,6 +382,7 @@ impl CustomMaterials {
             master_row_counts: BTreeMap::new(),
             surface_lanes: BTreeMap::new(),
             packer: ParamPacker::new((most / ROW_BYTES as u64).min(u32::MAX as u64) as usize),
+            own: Own::default(),
             crowded: false,
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
@@ -358,6 +441,7 @@ impl CustomMaterials {
         }
         self.static_slots.clear();
         self.packer.reset();
+        self.own.clear();
         self.crowded = false;
         self.epoch += 1;
     }
@@ -371,6 +455,26 @@ impl CustomMaterials {
     /// overrides of its own.
     pub fn stamp(&self, id: &str) -> Option<u64> {
         self.static_slots.get(id).map(|s| s.stamp)
+    }
+
+    /// What tells later whether the rows from `param_base` on still hold what they hold now.
+    /// `None` for those of a material, which its [`Self::stamp`] speaks for.
+    pub fn own(&self, param_base: u32) -> Option<(u32, u64)> {
+        let &i = self.own.starts.get(&param_base)?;
+        Some((i, self.own.sets[i as usize].serial))
+    }
+
+    /// Whether they do. Whoever shows them has to ask in every frame, or others get them.
+    pub fn keeps(&self, (i, serial): (u32, u64)) -> bool {
+        let kept = self.own.sets.get(i as usize).filter(|s| s.serial == serial);
+        kept.inspect(|s| s.seen.store(self.own.frame, Relaxed)).is_some()
+    }
+
+    fn row(&self, i: usize) -> Option<&[f32; 4]> {
+        match i.checked_sub(self.own.from) {
+            Some(i) if self.own.from > 0 => self.own.rows.get(i),
+            _ => self.packer.data.get(i),
+        }
     }
 
     /// Empties the table down to `FIRST_SLOT` (slot `0` is reserved for terrain and
@@ -408,6 +512,7 @@ impl CustomMaterials {
             self.fill(project, state, alpha, &surface_slot);
         }
         self.stamp_slots(&before);
+        self.own.begin(self.packer.data.len());
         if !self.enabled {
             return;
         }
@@ -506,17 +611,14 @@ impl CustomMaterials {
     /// matches `master_name`'s parameter layout. Returns `Some(param_base)`
     /// (guaranteed `FIRST_SLOT` or more, never slot 0) if a slice was
     /// allocated or deduplicated, or `None` if no keys matched or the table is full.
-    pub fn alloc_override(
+    fn alloc_override(
         &mut self,
-        master_name: &str,
-        base_values: &BTreeMap<String, ParamValue>,
+        mat_id: &str,
         override_params: &BTreeMap<String, ParamValue>,
         surface_slot: impl Fn(&str) -> u32,
     ) -> Option<u32> {
-        if !self.enabled || override_params.is_empty() {
-            return None;
-        }
-        let layout = self.layouts.get(master_name)?;
+        let slot = self.static_slots.get(mat_id)?;
+        let layout = self.layouts.get(&slot.master_name)?;
         if layout.entries.is_empty() {
             return None;
         }
@@ -530,16 +632,14 @@ impl CustomMaterials {
         if !any_match {
             return None;
         }
-        let mut merged = base_values.clone();
+        let mut merged = slot.evaluated_params.clone();
         for slot in &layout.entries {
             if let Some(val) = override_params.get(&slot.name) {
                 merged.insert(slot.name.clone(), val.clone());
             }
         }
         let rows = pack_instance_params(layout, &merged, surface_slot);
-        let base = self.packer.alloc_rows(&rows)?;
-        debug_assert_ne!(base, 0);
-        Some(base)
+        self.own.alloc(&rows, self.packer.limit)
     }
 
     /// Resolves `custom_mat = [master_id, param_base, flags, max_displacement_m.to_bits()]`
@@ -562,13 +662,7 @@ impl CustomMaterials {
         if let Some(ov) = override_params
             && !ov.is_empty()
         {
-            let master_name = slot.master_name.clone();
-            let base_values = slot.evaluated_params.clone();
-            if let Some(dyn_base) =
-                self.alloc_override(&master_name, &base_values, ov, surface_slot)
-            {
-                param_base = dyn_base;
-            }
+            param_base = self.alloc_override(mat_id, ov, surface_slot).unwrap_or(param_base);
         }
         debug_assert_ne!(param_base, 0);
         Some([master_id, param_base, flags, max_disp_bits])
@@ -582,12 +676,7 @@ impl CustomMaterials {
             .filter(|_| param_base >= FIRST_SLOT)
             .into_iter()
             .flatten()
-            .filter_map(move |&(row, lane)| {
-                self.packer
-                    .data
-                    .get((param_base + row) as usize)
-                    .map(|r| r[lane as usize].to_bits())
-            })
+            .filter_map(move |&(row, lane)| self.row((param_base + row) as usize).map(|r| r[lane as usize].to_bits()))
             .filter(|&slot| slot < UNBOUND_SURFACE_SLOT)
     }
 
@@ -600,9 +689,8 @@ impl CustomMaterials {
         if rows == 0 || base < FIRST_SLOT as usize {
             return u64::from(master_id);
         }
-        let end = (base + rows).min(self.packer.data.len());
         let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(master_id);
-        for row in &self.packer.data[base..end] {
+        for row in (base..base + rows).map_while(|i| self.row(i)) {
             for f in row {
                 h ^= u64::from(f.to_bits());
                 h = h.wrapping_mul(0x100000001b3);
@@ -618,20 +706,27 @@ impl CustomMaterials {
         if !self.enabled {
             return false;
         }
-        let rows: &[u8] = bytemuck::cast_slice(&self.packer.data);
-        let grows = rows.len() as u64 > self.buffer.size();
+        let bytes = match self.own.rows.len() {
+            0 => self.packer.data.len() * ROW_BYTES,
+            n => (self.own.from + n) * ROW_BYTES,
+        };
+        let grows = bytes as u64 > self.buffer.size();
         if grows {
             // Twice the room, so that a battle that builds up does this a few times and not on every frame
-            let bytes = rows.len().next_power_of_two().min(self.packer.limit * ROW_BYTES);
+            let bytes = bytes.next_power_of_two().min(self.packer.limit * ROW_BYTES);
             self.buffer = crate::gpu::empty(device, "custom material params", self.buffer.usage(), bytes);
         }
-        queue.write_buffer(&self.buffer, 0, rows);
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.packer.data));
+        queue.write_buffer(&self.buffer, (self.own.from * ROW_BYTES) as u64, bytemuck::cast_slice(&self.own.rows));
         grows
     }
 
     #[cfg(test)]
-    pub fn data(&self) -> &[[f32; 4]] {
-        &self.packer.data
+    pub fn data(&self) -> Vec<[f32; 4]> {
+        let mut all = self.packer.data.clone();
+        all.resize(self.own.from.max(all.len()), [0.; 4]);
+        all.extend(&self.own.rows);
+        all
     }
 
     #[cfg(test)]

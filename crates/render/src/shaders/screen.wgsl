@@ -307,6 +307,8 @@ fn pack_contact(ao:f32,sun:f32,d:f32)->vec4u{
 fn unpack_contact(bits:u32)->vec3f{
    return vec3f(f32(bits&255u)*(1./255.),f32((bits>>8u)&255u)*(1./255.),unpack2x16float(bits>>16u).x);
 }
+// Metres from the eye up to which surfaces keep light and sky from each other.
+const CONTACT_REACH=112.;
 // Half-resolution ambient occlusion + directional contact shadow prepass
 // (4x fewer pixels than the composition pass that consumes them).
 @compute @workgroup_size(8,8)
@@ -324,7 +326,7 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let p=point(uv,z);
    let d=max(.001,length(p-f.eye.xyz));
    var terms=vec2f(1.);
-   if d<112.{
+   if d<CONTACT_REACH{
       let gn=depth_normal(uv,p);
       terms=vec2f(ambient_occlusion(uv,p,gn,d,z,vec2f(gid.xy)),sun_contact_shadow(uv,p,gn,d,vec2f(gid.xy)));
    }
@@ -340,6 +342,9 @@ fn contact_filter(@builtin(global_invocation_id) gid:vec3u){
    if gid.x>=cdim.x||gid.y>=cdim.y{return;}
    let cmax=vec2i(cdim)-vec2i(1);
    let at=vec2i(gid.xy);
+   // Well behind the last traced texel there is nothing to filter.
+   let own=textureLoad(contact_map,at,0).x;
+   if unpack_contact(own).z>CONTACT_REACH*1.1{textureStore(contact_out,at,vec4u(own));return;}
    var taps:array<vec3f,25>;
    for(var i=0;i<25;i++){
       taps[i]=unpack_contact(textureLoad(contact_map,clamp(at+vec2i(i%5-2,i/5-2),vec2i(0),cmax),0).x);
@@ -1768,6 +1773,20 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
     let last=vec2i(f.screen.xy)-1;
     let spot=at*f.screen.xy;
     let here=clamp(vec2i(spot),vec2i(0),last);
+    // Most places have nothing in front of their particles, and there nothing needs a mean.
+    let size=f.screen.xy;
+    var covered=0.;var clear=1.;
+    for(var k=0;k<4;k++){
+        let corner=(vec2f(here)+vec2f(f32(k&1),f32(k>>1)))/size;
+        let hidden=textureGather(0,vel_tiles,interpolate_color,corner);
+        let through=textureGather(3,bloom,interpolate_color,corner);
+        covered=max(covered,max(max(hidden.x,hidden.y),max(hidden.z,hidden.w)));
+        clear=min(clear,min(min(through.x,through.y),min(through.z,through.w)));
+    }
+    if covered==0.{
+        if 1.-clear<.004{return Overlaid(scene,vec4f(0.));}
+        return Overlaid(vec4f(scene.rgb*layer.w+layer.rgb,scene.w),vec4f(1.));
+    }
     // Means over three by three texels, whose weights reach zero where those change.
     // The one most open texel instead showed as squares when upscaled.
     var weight=0.;var mean=0.;var square=0.;

@@ -250,6 +250,12 @@ impl Arcade {
                 add(&mut sample.position);
             }
         }
+        for (id, flight) in self.flights.iter_mut() {
+            // A child flies in the space of its parent.
+            if !self.locals.contains_key(id) {
+                flight.shift(delta);
+            }
+        }
         if let Some(nav) = &mut self.navigation {
             nav.shift(delta)
         }
@@ -284,6 +290,7 @@ impl Arcade {
             self.previous.remove(id);
             self.locals.remove(id);
             self.emitter_trails.remove(id);
+            self.flights.remove(id);
             self.emission.remove(id);
             if let Some(level) = &mut self.level {
                 level.generations.remove(id);
