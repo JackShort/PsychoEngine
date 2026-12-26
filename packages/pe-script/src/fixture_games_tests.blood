@@ -1,5 +1,6 @@
-/// Two small games from `tests/fixtures/games`, played on the stage of `world`. `outpost` has one world script
-/// in several files and works with a plugin. `relay` has behaviors that talk to each other.
+/// Games from `tests/fixtures/games`, played on the stage of `world`. `outpost` has one world script in several
+/// files and works with a plugin. `relay` has behaviors that talk to each other. `storm` does what the original
+/// engine did with the same game. `catalog` makes every call that the others leave out.
 namespace pe_script
 
 struct Fixture { settings: str, files: Vec<GameFile> }
@@ -37,7 +38,11 @@ fn wishes(s: world.ScriptStage<GameLibrary>) -> str {
         let who = if r.target.index == pe.NONE { "" } else { s.run.plan.actors[r.target.index.to_u64()].id }
         if r.op == pe.OP_PUT { out.push_str("${s.seen.tick} ${pe.put_name(r.field)} ${s.last.text(r.data)}\n") } else if r.op == pe.OP_SET {
             if r.field == pe.FIELD_TRANSLATION || r.field == pe.FIELD_ROTATION { continue }
-            out.push_str("${s.seen.tick} ${who}.${pe.field_name(r.field)} ${r.at[0]} ${r.at[1]} ${r.at[2]}\n")
+            let kind = world.script_field_kind(r.field)
+            let value = if r.flags & pe.ROW_NULL != 0u32 { "as the project says" } else if kind == world.VALUE_JSON { s.last.text(r.data) } else if kind == world.VALUE_BITS { "${r.number}" } else {
+                "${r.at[0]} ${r.at[1]} ${r.at[2]}"
+            }
+            out.push_str("${s.seen.tick} ${who}.${pe.field_name(r.field)} ${value}\n")
         } else { out.push_str("${s.seen.tick} ${pe.op_name(r.op)} ${who} ${s.last.text(r.key)} ${s.last.text(r.data)}\n") }
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -216,6 +221,65 @@ test "a long game with many wishes goes as it did in the original engine" {
                     if tick % 40u32 == 0u32 { roll_call(mut s, mut told) }
                 }
                 expect("storm", std.text.from_utf8_lossy(told.view_of()))
+                s.run.close()
+            }
+        }
+    }
+}
+
+fn catalog() -> Vec<world.ScriptActor> {
+    let a = world.ScriptActor.of("a")
+    a.body = true
+    a.layer = 6u32
+    a.light = true
+    a.tags = ["blue"]
+    let _ = a.components.insert("counter", std.json.Value.Null)
+    let binding = world.ScriptBinding.of("tool")
+    binding.controls = ["b"]
+    let _ = a.bindings.insert("use", move binding)
+    let b = world.ScriptActor.of("b")
+    [move a, move b]
+}
+
+/// What the engine tells of itself, in the first tick.
+fn all_values() -> Vec<world.SeenValue> {
+    let list: [(u32, str, str); 15] = [
+        (pe.VALUE_WEATHER, "", "{\"rain\":0.5}"), (pe.VALUE_LEVEL, "", "{\"scene\":\"valley\"}"), (pe.VALUE_NPC, "", "{\"agents\":{\"a\":1}}")
+        (pe.VALUE_PARAMS, "", "{\"fuse\":0.75}"), (pe.VALUE_TRIGGERS, "", "[{\"name\":\"boom\"}]"), (pe.VALUE_XR, "", "{\"active\":true}")
+        (pe.VALUE_CAMERA, "", "{\"fov\":45}"), (pe.VALUE_JOINTS, "door", "{\"angle\":0.25}"), (pe.VALUE_JOINT_BREAKS, "", "[{\"id\":\"rope\",\"force\":9}]")
+        (pe.VALUE_SEQUENCE, "", "{\"id\":\"intro\",\"at\":1}"), (pe.VALUE_SEQUENCE_EVENTS, "", "{\"kind\":\"cut\"}"), (pe.VALUE_SOUND_PARAMETERS, "wind", "0.5")
+        (pe.VALUE_SOUND_CURSORS, "hum", "{\"sample\":4800}"), (pe.VALUE_HITS, "", "[{\"id\":\"b\"}]"), (pe.VALUE_SEQUENCE_EVENTS, "", "{\"kind\":\"end\"}")
+    ]
+    [world.SeenValue { area: x.0, key: x.1.clone(), data: x.2.clone() } for x in list]
+}
+
+test "a game that makes every call gets every answer, and the world hears every wish" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match play("catalog", catalog()) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                let told = std.bytes.Bytes.new()
+                for tick in 1u32..11u32 {
+                    let input = world.StageInput.none()
+                    if tick == 1u32 {
+                        input.values = all_values()
+                        input.markers = [world.SeenRow { actor: 0u32, data: "{\"name\":\"foot\"}" }]
+                        s.seen.people = [world.SeenRow { actor: 0u32, data: "{\"decide\":true}" }]
+                    }
+                    if tick == 2u32 {
+                        let stop = control("stop", 0.0f32, false)
+                        stop.flags = pe.CONTROL_RELEASED
+                        let east = control("east", 0.5f32, true)
+                        east.seat = 1u32
+                        input.controls = [move stop, move east]
+                    }
+                    fine(s.step_with(move input))
+                    told.push_str(wishes(s))
+                    for x in s.run.told { told.push_str("${tick} told ${x.owner} ${x.kind} ${x.name}\n") }
+                }
+                told.push_str(picture(mut s))
+                expect("catalog", std.text.from_utf8_lossy(told.view_of()))
                 s.run.close()
             }
         }

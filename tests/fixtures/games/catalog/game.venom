@@ -1,0 +1,128 @@
+/// A game that makes the calls no other example makes, each once. The world script reads what the engine
+/// tells, then it answers with everything that a step can set.
+
+@derive(std.Json)
+pub struct State { pub read: i64 = 0i64 }
+
+@derive(std.Json)
+struct Sky { rain: f64 }
+@derive(std.Json)
+struct Place { scene: str }
+@derive(std.Json)
+struct Crowd { agents: std.json.Value }
+@derive(std.Json)
+struct Dials { fuse: f64 }
+@derive(std.Json)
+struct Fired { name: str }
+@derive(std.Json)
+struct Headset { active: bool }
+@derive(std.Json)
+struct Eye { fov: f64 }
+@derive(std.Json)
+struct Hinge { angle: f64 }
+@derive(std.Json)
+struct Broken { id: str, force: f64 }
+@derive(std.Json)
+struct Cursor { sample: i64 }
+@derive(std.Json)
+struct Scene { id: str, at: f64 }
+@derive(std.Json)
+struct Rays { look: Vec<Seen> }
+@derive(std.Json)
+struct Seen { id: str }
+@derive(std.Json)
+struct Note { note: str }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.read += 1i64
+    if f.tick == 1u32 { told(mut f) }
+    if f.tick == 2u32 { controls(mut f) }
+    if f.tick == 3u32 { answers(mut f) }
+    if f.tick == 4u32 { tools(mut f) }
+}
+
+fn say(mut f: pe.Frame, what: str, value: str) { f.event(what, Note { note: value.clone() }) }
+
+/// What the engine tells in a tick.
+fn told(mut f: pe.Frame) {
+    if f.weather<Sky>() is .Some(v) { say(mut f, "weather", "${v.rain}") }
+    if f.level<Place>() is .Some(v) { say(mut f, "level", v.scene) }
+    if f.npc<Crowd>() is .Some(v) { say(mut f, "npc", v.agents.encode()) }
+    if f.params<Dials>() is .Some(v) { say(mut f, "params", "${v.fuse}") }
+    if f.triggers<Vec<Fired>>() is .Some(v) { say(mut f, "triggers", v[0].name) }
+    if f.xr<Headset>() is .Some(v) { say(mut f, "xr", "${v.active}") }
+    if f.camera_was<Eye>() is .Some(v) { say(mut f, "camera", "${v.fov}") }
+    if f.joint<Hinge>("door") is .Some(v) { say(mut f, "joint", "${v.angle}") }
+    if f.joint<Hinge>("nothing") is .Some(_) { say(mut f, "joint", "there is none") }
+    let names = f.joints()
+    say(mut f, "joints", names[0])
+    for b in f.joint_breaks<Broken>() { say(mut f, "broken", b.id) }
+    if f.sequence<Scene>() is .Some(v) { say(mut f, "sequence", v.id) }
+    for n in f.sequence_events() {
+        let text = f.data_text(n.data)
+        say(mut f, "sequence.event", text)
+    }
+    if f.sound_value("wind") is .Some(v) { say(mut f, "sound.value", "${v}") }
+    if f.sound_cursor<Cursor>("hum") is .Some(v) { say(mut f, "sound.cursor", "${v.sample}") }
+    f.event("sound.clock", f.sound_clock())
+    for h in f.hits<Seen>() { say(mut f, "hit", h.id) }
+}
+
+fn controls(mut f: pe.Frame) {
+    let seats = f.seats()
+    say(mut f, "seats", "${seats.len()}")
+    for seat in seats { for name in f.controls(seat) { say(mut f, "control", name) } }
+    let (stop, other) = (f.released("stop"), f.released_of(1u32, "stop"))
+    say(mut f, "released", "${stop} ${other}")
+    let (value, down) = (f.input_of(1u32, "east"), f.pressed_of(1u32, "east"))
+    say(mut f, "seat one", "${value} ${down}")
+    let (noise, count) = (f.noise(), f.count())
+    say(mut f, "noise", "${noise >= 0.0 && noise < 1.0} ${count}")
+    say(mut f, "word", "${f.word("a") != pe.NONE} ${f.word("never heard of") == pe.NONE}")
+    let id = f.ref("a")
+    say(mut f, "label", f.label(id))
+}
+
+@derive(std.Json)
+struct To { to: str }
+@derive(std.Json)
+struct Look { eye: [f64; 3], target: [f64; 3], fov: f64 }
+
+/// Everything that a step can answer.
+fn answers(mut f: pe.Frame) {
+    f.set_section_mask("b", 5u32)
+    f.set_field("b", "frame", "a")
+    f.level_to(To { to: "summit" })
+    f.distant(To { to: "far" })
+    f.set_npc(To { to: "nobody" })
+    f.set_weather(Sky { rain: 0.5 })
+    f.camera(Look { eye: [0.0, 2.0, 0.0], target: [0.0, 0.0, 1.0], fov: 60.0 })
+    f.ui(To { to: "panel" })
+    f.set_params(Dials { fuse: 0.25 })
+    let fired: Vec<str> = ["boom"]
+    f.fire_triggers(fired)
+    f.rumble(To { to: "pad" })
+    let views: Vec<To> = [To { to: "mirror" }]
+    f.views(views)
+    f.render_targets(To { to: "screen" })
+    f.queries(To { to: "look" })
+    f.materials(To { to: "paint" })
+    f.material_params(To { to: "glow" })
+    f.passes(To { to: "fog" })
+    let decals: Vec<To> = [To { to: "scorch" }]
+    f.decals(decals)
+    let bends: Vec<To> = [To { to: "grass" }]
+    f.bends(bends)
+    let debug: Vec<To> = [To { to: "line" }]
+    f.debug(debug)
+    f.set_progress(To { to: "disk" })
+}
+
+fn tools(mut f: pe.Frame) {
+    f.span_begin("think")
+    f.counter("dice", 1.0, "throws")
+    f.gauge("speed", 2.5, "m/s")
+    f.track("choice", 3.0, "")
+    f.span_end("think")
+    say(mut f, "trouble", f.trouble())
+}
