@@ -1,0 +1,446 @@
+/// Numbers from Rust are those of `crates/render/src/residency.rs` at `01d63e8e`.
+namespace pe_render
+
+priv fn asked_pages(seen: u64, needed: [[u32; 2]]) -> PageDemand {
+    let d = PageDemand { seen, needed: Vec.filled<u64>(64u64, 0u64) }
+    for n in needed { d.needed[n[0u64].to_u64()] = n[1u64].to_u64() }
+    d
+}
+
+priv fn all_open() -> [u32; 2] { [std.u32.MAX, std.u32.MAX] }
+
+/// Bytes of a page of 10 vertices and 30 indices.
+priv const SMALL_PAGE: u64 = 520u64
+
+priv fn small_pages(n: u64) -> Vec<[u32; 2]> { Vec.filled<[u32; 2]>(n, [10u32, 30u32]) }
+
+priv fn full_pool(n: u32, budget: u64, frame: u64, d: PageDemand) -> PagePool {
+    let p = PagePool.new(budget, 40u64, small_pages(n.to_u64()).view_of())
+    for page in 32u32..32u32 + n { let _ = p.admit(page, 10u32, 30u32, frame, d) }
+    p
+}
+
+/// The runs among the vertices or the indices, lowest first.
+priv fn page_runs(p: PagePool, of_indices: bool) -> Vec<[u32; 2]> {
+    let out = [if of_indices { p.at(i).index } else { p.at(i).vertex } for i in 0u64..p.count()]
+    out.sort_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) })
+    out
+}
+
+test "free runs join and the lowest that is long enough is used again" {
+    let l = RunList.new(100u32)
+    let a = l.alloc(30u32) ?? 9u32
+    let b = l.alloc(30u32) ?? 9u32
+    let c = l.alloc(30u32) ?? 9u32
+    assert [a, b, c, l.used(), l.largest(), l.end()] == [0u32, 30u32, 60u32, 90u32, 10u32, 90u32]
+    assert l.alloc(11u32).is_none()
+    l.release(b, 30u32)
+    assert l.alloc(20u32) == .Some(30u32)
+    l.release(30u32, 20u32)
+    l.release(a, 30u32)
+    assert l.end() == 90u32
+    l.release(c, 30u32)
+    assert [l.used(), l.largest(), l.end()] == [0u32, 100u32, 0u32]
+    let full = RunList.new(10u32)
+    let _ = full.alloc(10u32)
+    assert full.end() == 10u32
+    assert l.alloc(0u32) == .Some(0u32) && l.alloc(100u32) == .Some(0u32)
+    l.extend(5u32)
+    assert l.capacity == 105u32 && l.alloc(5u32) == .Some(100u32)
+}
+
+test "a budget above the scene keeps every page" {
+    let p = PagePool.new(1u64 << 20u64, 40u64, [[100u32, 300u32], [50u32, 90u32]])
+    assert p.size() == [150u32, 390u32]
+    let d = asked_pages(100u64, [])
+    assert p.admit(40u32, 100u32, 300u32, 1u64, d).is_some()
+    let .Some(a) = p.admit(41u32, 50u32, 90u32, 1u64, d) else { assert false; return }
+    assert a.evicted.is_empty() && p.used() == 150u64 * 40u64 + 390u64 * 4u64
+    assert p.trim(d).is_empty()
+}
+
+test "the page least recently needed leaves, and none that is needed" {
+    // Room for two of four.
+    let p = PagePool.new(2u64 * SMALL_PAGE, 40u64, small_pages(4u64).view_of())
+    let d = asked_pages(0u64, [])
+    assert p.admit(32u32, 10u32, 30u32, 1u64, d).is_some() && p.admit(33u32, 10u32, 30u32, 2u64, d).is_some()
+    // Both are too new to leave, so a third waits.
+    assert p.admit(34u32, 10u32, 30u32, 5u64, asked_pages(5u64, [])).is_none()
+    assert p.used() == 2u64 * SMALL_PAGE
+    // 32 was needed a moment ago, 33 last in frame 3.
+    let .Some(a) = p.admit(34u32, 10u32, 30u32, 20u64, asked_pages(20u64, [[32u32, 19u32], [33u32, 3u32]])) else { assert false; return }
+    assert a.evicted == [33u32] && !p.has(33u32) && p.has(32u32)
+    d = asked_pages(30u64, [[32u32, 23u32], [34u32, 29u32]])
+    assert p.candidates(d).is_empty()
+    assert p.admit(35u32, 10u32, 30u32, 30u64, d).is_none() && !p.vacancy(d).holds([10u32, 30u32])
+    // 33 comes back once nobody needs 32.
+    d = asked_pages(40u64, [[32u32, 31u32], [34u32, 39u32]])
+    assert p.vacancy(d).holds([10u32, 30u32])
+    let .Some(b) = p.admit(33u32, 10u32, 30u32, 40u64, d) else { assert false; return }
+    assert b.evicted == [32u32]
+    let r = p.report(d)
+    assert [r.evictions, r.returns, r.deferred] == [2u64, 1u64, 2u64] && r.evicted_pages == [32u32]
+}
+
+test "a page that is refused pushes nothing out, and a lower ceiling lets go no more than it must" {
+    let p = PagePool.new(2u64 * SMALL_PAGE, 40u64, [[10u32, 30u32], [10u32, 30u32], [40u32, 120u32]])
+    let d = asked_pages(50u64, [])
+    assert p.admit(32u32, 10u32, 30u32, 1u64, d).is_some() && p.admit(33u32, 10u32, 30u32, 1u64, d).is_some()
+    assert p.admit(34u32, 40u32, 120u32, 50u64, d).is_none() && !p.vacancy(d).holds([40u32, 120u32])
+    assert p.count() == 2u64
+    assert p.set_limit(.Some(SMALL_PAGE)) == SMALL_PAGE
+    assert p.trim(d) == [32u32] && p.used() == SMALL_PAGE
+    assert p.set_limit(.None) == 2u64 * SMALL_PAGE
+}
+
+test "scattered room opens one run with the fewest moves" {
+    // Five pages fill the pool. The second and the fourth go, and a page of 20 vertices fits the
+    // budget, but no run of 20 is free.
+    let p = full_pool(5u32, 1u64 << 20u64, 1u64, asked_pages(100u64, []))
+    let busy = asked_pages(100u64, [[32u32, 99u32], [34u32, 99u32], [36u32, 99u32]])
+    let _ = p.set_limit(.Some(3u64 * SMALL_PAGE))
+    assert p.trim(busy) == [33u32, 35u32]
+    let _ = p.set_limit(.None)
+    let .Some(a) = p.admit(40u32, 20u32, 60u32, 100u64, busy) else { assert false; return }
+    // Only the page between the two holes slides.
+    assert a.evicted.is_empty()
+    assert a.moves == [PageMove { page: 34u32, vertex: [20u32, 10u32], index: [60u32, 30u32], vertices: 10u32, indices: 30u32 }]
+    assert [a.vertex, a.index] == [20u32, 60u32]
+    assert page_runs(p, false) == [[0u32, 10u32], [10u32, 10u32], [20u32, 20u32], [40u32, 10u32]]
+    assert p.report(busy).compactions == 1u64
+}
+
+@overflow(wrap)
+priv fn page_dice(mut seed: u32, n: u32) -> u32 {
+    seed = seed * 1664525u32 + 1013904223u32
+    (seed >> 8u32) % n
+}
+
+/// Whether the moves can be copied one after the other: each lands no further back than it was, and
+/// before all that a later one still reads.
+priv fn moves_in_order(before: PagePool, p: PagePool, a: PagePlace) -> bool {
+    for of_indices in [false, true] {
+        let steps: Vec<[u32; 4]> = []
+        for m in a.moves {
+            steps.push(if of_indices { [m.index[0u64], m.index[1u64], m.indices, m.page] } else { [m.vertex[0u64], m.vertex[1u64], m.vertices, m.page] })
+        }
+        steps.sort_by({ a: [u32; 4], b: [u32; 4] => a[1u64].cmp(b[1u64]) })
+        for i in 0u64..steps.len() {
+            let s = steps[i]
+            let .Some(o) = before.entry(s[3u64]) else { return false }
+            let .Some(n) = p.entry(s[3u64]) else { return false }
+            if o.page != n.page || s[1u64] > s[0u64] { return false }
+            let was = if of_indices { o.index } else { o.vertex }
+            let is = if of_indices { n.index } else { n.vertex }
+            if was != [s[0u64], s[2u64]] || is != [s[1u64], s[2u64]] { return false }
+            for k in i + 1u64..steps.len() { if s[1u64] + s[2u64] > steps[k][0u64] { return false } }
+        }
+        let runs = page_runs(p, of_indices)
+        for i in 1u64..runs.len() { if runs[i - 1u64][0u64] + runs[i - 1u64][1u64] > runs[i][0u64] { return false } }
+    }
+    true
+}
+
+/// As much of the pool as `moves_in_order` looks at.
+priv fn PagePool.sketch(p: PagePool) -> PagePool {
+    let out = PagePool.new(0u64, p.stride, [])
+    out.list = p.list.clone()
+    out.places = p.places.clone()
+    out
+}
+
+test "a full pool moves little for each page that comes and goes" {
+    // A tenth of pages of many sizes fit. Each view wants some that are not there, so nearly every
+    // one lands in scattered room.
+    let seed = 7u32
+    let pages: Vec<[u32; 2]> = []
+    let total = 0u64
+    for _ in 0u32..4000u32 {
+        let n = 600u32 + page_dice(mut seed, 900u32)
+        pages.push([n, n * 3u32])
+        total += n.to_u64() * 56u64
+    }
+    let p = PagePool.new(total / 10u64, 44u64, pages.view_of())
+    let d = PageDemand { seen: 0u64, needed: Vec.filled<u64>(4100u64, 0u64) }
+    let installed = 0u64
+    let moved = 0u64
+    let most = 0u64
+    for frame in 1u64..200u64 {
+        d.seen = frame
+        for _ in 0u32..20u32 {
+            let k = page_dice(mut seed, 4000u32)
+            let page = 32u32 + k
+            d.needed[page.to_u64()] = frame
+            if p.has(page) { continue }
+            let size = pages[k.to_u64()]
+            let before = p.moved_bytes
+            let old = p.sketch()
+            let .Some(a) = p.admit(page, size[0u64], size[1u64], frame, d) else { continue }
+            installed += size[0u64].to_u64() * 56u64
+            moved += p.moved_bytes - before
+            most = std.num.max(most, a.moves.len())
+            assert moves_in_order(old, p, a)
+        }
+    }
+    assert p.evictions > 1000u64 && p.compactions > 100u64
+    assert moved < installed * 2u64 && most <= 16u64
+    // It leaves little room free for that.
+    assert p.used() * 100u64 > p.budget * 95u64
+}
+
+priv fn slid(f: PageFit) -> Vec<[u32; 5]> {
+    match f {
+        .Slide(moves) => [[m.page, m.vertex[0u64], m.vertex[1u64], m.index[0u64], m.index[1u64]] for m in moves]
+        .Settled | .Crowded | .Swap(_) => []
+    }
+}
+
+test "a new budget leads the pool to its size" {
+    let p = full_pool(8u32, 8u64 * SMALL_PAGE, 1u64, asked_pages(100u64, []))
+    assert p.fit(all_open()) == .Settled
+    // A budget that still holds the whole scene changes nothing.
+    p.retarget(20u64 * SMALL_PAGE)
+    assert p.fit(all_open()) == .Settled && p.size() == [80u32, 240u32]
+    // Four pages have to stay.
+    let busy = asked_pages(100u64, [[33u32, 99u32], [35u32, 99u32], [37u32, 99u32], [39u32, 99u32]])
+    p.retarget(4u64 * SMALL_PAGE)
+    assert p.fit(all_open()) == .Crowded
+    assert p.trim(busy) == [32u32, 34u32, 36u32, 38u32]
+    // The new pool holds the budget and one page to spare.
+    assert slid(p.fit(all_open())) == [
+        [33u32, 10u32, 0u32, 30u32, 30u32], [35u32, 30u32, 10u32, 90u32, 90u32]
+        [37u32, 50u32, 20u32, 150u32, 150u32], [39u32, 70u32, 30u32, 210u32, 210u32]
+    ]
+    assert slid(p.fit(all_open())) == [
+        [33u32, 0u32, 0u32, 30u32, 0u32], [35u32, 10u32, 10u32, 90u32, 30u32]
+        [37u32, 20u32, 20u32, 150u32, 60u32], [39u32, 30u32, 30u32, 210u32, 90u32]
+    ]
+    assert p.fit(all_open()) == .Swap([50u32, 150u32])
+    p.swapped([50u32, 150u32])
+    assert p.size() == [50u32, 150u32] && p.fit(all_open()) == .Settled
+    assert p.admit(32u32, 10u32, 30u32, 100u64, busy).is_none()
+    // Growing needs no move. What the card can hold keeps the size down.
+    p.retarget(8u64 * SMALL_PAGE)
+    assert p.fit([70u32, std.u32.MAX]) == .Swap([70u32, 210u32])
+    p.swapped([70u32, 210u32])
+    let .Some(a) = p.admit(32u32, 10u32, 30u32, 100u64, busy) else { assert false; return }
+    let less = 70u64 * 40u64 + 210u64 * 4u64
+    assert a.vertex == 40u32 && [p.budget, p.limit] == [less, less]
+    // Nor does it grow when the card has no room.
+    p.retarget(8u64 * SMALL_PAGE)
+    assert p.fit(all_open()) == .Swap([80u32, 240u32])
+    p.stay()
+    assert p.size() == [70u32, 210u32] && p.budget == less && p.fit(all_open()) == .Settled
+    // The ceiling of a diagnostic outlasts a budget above it.
+    let _ = p.set_limit(.Some(2u64 * SMALL_PAGE))
+    p.retarget(6u64 * SMALL_PAGE)
+    assert [p.limit, p.budget] == [2u64 * SMALL_PAGE, 6u64 * SMALL_PAGE] && p.crowd(busy, []) == 0.0f32
+}
+
+/// Four pages of many vertices, then four of many triangles, all of them there.
+priv fn two_kinds(budget: u64) -> PagePool {
+    let pages = [[10u32, 10u32], [10u32, 10u32], [10u32, 10u32], [10u32, 10u32], [2u32, 90u32], [2u32, 90u32], [2u32, 90u32], [2u32, 90u32]]
+    PagePool.new(budget, 40u64, pages)
+}
+
+priv fn fill_two_kinds(mut p: PagePool) {
+    for k in 0u32..8u32 {
+        let size = if k < 4u32 { [10u32, 10u32] } else { [2u32, 90u32] }
+        let _ = p.admit(32u32 + k, size[0u64], size[1u64], 1u64, asked_pages(1u64, []))
+    }
+}
+
+priv fn new_size(mut p: PagePool) -> [u32; 2] {
+    for _ in 0u32..100u32 { if p.fit(all_open()) is .Swap(size) { return size } }
+    [0u32, 0u32]
+}
+
+priv const TWO_KINDS: u64 = 3520u64
+
+test "both halves of a pool follow a smaller budget" {
+    let p = two_kinds(TWO_KINDS)
+    fill_two_kinds(mut p)
+    // The view used the triangles last. The bytes fit without the first four, but 360 indices are
+    // more than the smaller pool has.
+    let late = asked_pages(100u64, [[36u32, 50u32], [37u32, 50u32], [38u32, 50u32], [39u32, 50u32]])
+    p.retarget(TWO_KINDS / 2u64)
+    assert p.trim(late) == [32u32, 33u32, 34u32, 35u32, 36u32]
+    let size = new_size(mut p)
+    assert size == [34u32, 290u32]
+    p.swapped(size)
+    assert p.trim(late).is_empty()
+    // Pages in use stay, and the pool keeps the room they take.
+    p = two_kinds(TWO_KINDS)
+    fill_two_kinds(mut p)
+    let busy = asked_pages(100u64, [[36u32, 99u32], [37u32, 99u32], [38u32, 99u32], [39u32, 99u32]])
+    p.retarget(TWO_KINDS / 2u64)
+    assert p.trim(busy) == [32u32, 33u32, 34u32, 35u32]
+    assert new_size(mut p) == [34u32, 360u32]
+    assert p.crowd(busy, []) > 1.2f32
+}
+
+test "a pool that grows toward few indices takes no vertices that it cannot use" {
+    let quiet = asked_pages(100u64, [])
+    for most in 60u32..241u32 {
+        let p = PagePool.new(SMALL_PAGE, 40u64, small_pages(8u64).view_of())
+        assert p.size() == [20u32, 60u32]
+        assert p.admit(32u32, 10u32, 30u32, 1u64, quiet).is_some()
+        p.retarget(8u64 * SMALL_PAGE)
+        if p.fit([1000u32, most]) is .Swap(new) {
+            assert new[1u64] <= most && new[1u64] + 3u32 > most && new[0u64] * 3u32 <= new[1u64] + 3u32
+            p.swapped(new)
+            assert p.fit([1000u32, most]) == .Settled
+        }
+        // Every page that the indices have room for gets its vertices.
+        for page in 33u32..32u32 + most / 30u32 { assert p.admit(page, 10u32, 30u32, 1u64, quiet).is_some() }
+    }
+}
+
+test "pages in use and pages asked for both crowd the pool" {
+    let p = PagePool.new(400u64, 40u64, [[1u32, 40u32], [1u32, 40u32], [1u32, 40u32], [1u32, 40u32]])
+    for page in 32u32..36u32 { p.tell_size(page, [1u32, 40u32]) }
+    let quiet = asked_pages(100u64, [])
+    assert p.admit(32u32, 1u32, 40u32, 1u64, quiet).is_some() && p.admit(33u32, 1u32, 40u32, 1u64, quiet).is_some()
+    let busy = asked_pages(100u64, [[32u32, 99u32], [33u32, 50u32]])
+    assert p.crowd(busy, []) == 0.5f32
+    assert p.crowd(busy, [34u32, 35u32, 32u32]) == 1.5f32
+}
+
+test "the fuller half of the pool decides" {
+    // 32 to 35 hold many triangles, and a view uses only those.
+    let p = two_kinds(TWO_KINDS / 2u64)
+    for page in 32u32..36u32 { p.tell_size(page, [2u32, 90u32]) }
+    assert p.size() == [34u32, 290u32]
+    let d = asked_pages(100u64, [[32u32, 99u32], [33u32, 99u32], [34u32, 99u32], [35u32, 99u32]])
+    for page in 32u32..35u32 { assert p.admit(page, 2u32, 90u32, 99u64, d).is_some() }
+    // A quarter of the bytes is free, and yet no more triangles fit.
+    assert p.used() * 4u64 == TWO_KINDS / 2u64 * 3u64
+    assert p.free().bytes >= 2u64 * 40u64 + 90u64 * 4u64 && !p.free().holds([2u32, 90u32]) && !p.vacancy(d).holds([2u32, 90u32])
+    assert p.free().holds([10u32, 10u32])
+    assert p.admit(35u32, 2u32, 90u32, 100u64, d).is_none()
+    // The views have to ask for less, which the bytes alone do not say.
+    assert p.crowd(d, []) <= 1.0f32 && p.crowd(d, [35u32]) > 1.2f32
+    let room = p.free()
+    room.take([10u32, 10u32])
+    assert [room.vertices, room.indices] == [18u64, 10u64]
+}
+
+test "pages that are only handy never push each other out" {
+    // Room for three of six. A view needs the first.
+    let p = PagePool.new(2u64 * SMALL_PAGE, 40u64, small_pages(6u64).view_of())
+    assert p.size() == [30u32, 90u32]
+    let _ = p.set_limit(.Some(3u64 * SMALL_PAGE))
+    let loads = 0u32
+    let wasted = 0u32
+    for frame in 1u32..400u32 {
+        if frame == 1u32 { assert p.admit(32u32, 10u32, 30u32, 1u64, asked_pages(1u64, [[32u32, 1u32]])).is_some() }
+        for page in 33u32..38u32 {
+            if p.has(page) || !p.free().holds([10u32, 30u32]) || !p.open([10u32, 30u32]) { continue }
+            loads += 1u32
+            if p.admit_spare(page, 10u32, 30u32, frame.to_u64()) is .Some(a) { assert a.evicted.is_empty() } else { wasted += 1u32 }
+        }
+    }
+    assert [loads, wasted] == [2u32, 0u32] && p.report(asked_pages(400u64, [])).evictions == 0u64
+    // They still give way to one that a view needs.
+    assert p.admit_spare(37u32, 10u32, 30u32, 400u64).is_none()
+    let .Some(a) = p.admit(37u32, 10u32, 30u32, 400u64, asked_pages(400u64, [[32u32, 399u32]])) else { assert false; return }
+    assert a.evicted == [33u32]
+}
+
+test "a page in the way slides when others leave around it" {
+    // Three pages of 10 vertices. 33 is needed. Without the two others two holes of 10 are left.
+    let p = PagePool.new(1u64 << 20u64, 40u64, [[10u32, 3u32], [10u32, 3u32], [10u32, 3u32]])
+    let d = asked_pages(100u64, [[33u32, 95u32]])
+    for page in 32u32..35u32 { assert p.admit(page, 10u32, 3u32, 1u64, d).is_some() }
+    assert p.candidates(d) == [32u32, 34u32]
+    let .Some(a) = p.admit(40u32, 20u32, 3u32, 100u64, d) else { assert false; return }
+    assert a.evicted == [32u32, 34u32]
+    // Its indices stay, for each hole has room for the new ones.
+    assert a.moves == [PageMove { page: 33u32, vertex: [10u32, 0u32], index: [3u32, 3u32], vertices: 10u32, indices: 3u32 }]
+    assert [a.vertex, a.index] == [10u32, 0u32]
+    // With both of them needed nothing can make room.
+    assert p.admit(41u32, 10u32, 3u32, 120u64, asked_pages(120u64, [[33u32, 119u32], [40u32, 119u32]])).is_none()
+    assert p.count() == 2u64
+}
+
+@overflow(wrap)
+priv fn stir(mut h: u64, w: u32) {
+    for k in 0u32..4u32 { h = (h ^ (w >> (k * 8u32) & 255u32).to_u64()) * 0x100000001b3u64 }
+}
+
+priv fn stir_moves(mut h: u64, moves: [PageMove]) {
+    for m in moves {
+        for w in [m.page, m.vertex[0u64], m.vertex[1u64], m.index[0u64], m.index[1u64], m.vertices, m.indices] { stir(mut h, w) }
+    }
+}
+
+/// Pages come and go, and the budget changes on the way. Returns the nanoseconds spent in the pool,
+/// and stirs all that it said into `h` if asked.
+priv fn pages_come_and_go(frames: u64, tell: bool, mut h: u64) -> (PagePool, u64) {
+    let seed = 7u32
+    let pages: Vec<[u32; 2]> = []
+    let total = 0u64
+    for _ in 0u32..4000u32 {
+        let n = 600u32 + page_dice(mut seed, 900u32)
+        let i = n * 3u32 - page_dice(mut seed, 700u32)
+        pages.push([n, i])
+        total += n.to_u64() * 44u64 + i.to_u64() * 4u64
+    }
+    let p = PagePool.new(total / 10u64, 44u64, pages.view_of())
+    for k in 0u32..4000u32 {
+        p.tell_size(32u32 + k, pages[k.to_u64()])
+        if k % 9u32 == 0u32 { p.tell_coarse(32u32 + k) }
+    }
+    let d = PageDemand { seen: 0u64, needed: Vec.filled<u64>(4100u64, 0u64) }
+    let time = 0u64
+    for frame in 1u64..frames {
+        d.seen = frame
+        let start = std.perf.now_ns()
+        if frame % 60u64 == 0u64 { p.retarget(total / [10u64, 14u64, 8u64, 11u64][frame / 60u64 % 4u64]) }
+        let gone = p.trim(d)
+        let fit = p.fit([700_000u32, 1_600_000u32])
+        if fit is .Swap(size) { p.swapped(size) }
+        time += std.perf.now_ns() - start
+        if tell {
+            for page in gone { stir(mut h, page) }
+            match fit {
+                .Settled => stir(mut h, 1u32)
+                .Crowded => stir(mut h, 2u32)
+                .Slide(m) => stir_moves(mut h, m.view_of())
+                .Swap(size) => { stir(mut h, size[0u64]); stir(mut h, size[1u64]) }
+            }
+        }
+        for n in 0u32..20u32 {
+            let k = page_dice(mut seed, 4000u32)
+            let page = 32u32 + k
+            let size = pages[k.to_u64()]
+            let spare = n % 5u32 == 4u32
+            if !spare { d.needed[page.to_u64()] = frame }
+            let begin = std.perf.now_ns()
+            let a = if spare { p.admit_spare(page, size[0u64], size[1u64], frame) } else { p.admit(page, size[0u64], size[1u64], frame, d) }
+            time += std.perf.now_ns() - begin
+            if !tell { continue }
+            if a is .Some(a) {
+                stir(mut h, a.vertex)
+                stir(mut h, a.index)
+                for gone in a.evicted { stir(mut h, gone) }
+                stir_moves(mut h, a.moves.view_of())
+            }
+            if spare { continue }
+            let room = p.vacancy(d)
+            for w in [room.bytes, room.vertices, room.indices] { stir(mut h, w.to_u32()) }
+        }
+        if tell { stir(mut h, std.f32.to_bits(p.crowd(d, [32u32, 40u32, 50u32, 60u32, 4000u32]))) }
+    }
+    (move p, time)
+}
+
+test "pages come, go and slide as in Rust" {
+    let h = 0xcbf29ce484222325u64
+    let (p, _) = pages_come_and_go(600u64, true, mut h)
+    assert h == 0xbaab21558b8583dbu64
+    assert [p.evictions, p.compactions, p.returns, p.deferred, p.resizes] == [8930u64, 964u64, 5541u64, 1819u64, 1u64]
+    assert [p.moved_bytes, p.used, p.peak, p.budget, p.count()] == [341553628u64, 16399668u64, 28112444u64, 16437902u64, 283u64]
+    assert page_budget_within(48u64, [3_000_000_000u64, 7_000_000_001u64], [70_001u64, 200_003u64], [900_000_000u64, 1_300_000_007u64]) == 31937942951u64
+    assert page_budget_within(44u64, [10u64, 10u64], [1u64, 1u64], [20u64, 20u64]) == std.u64.MAX
+}

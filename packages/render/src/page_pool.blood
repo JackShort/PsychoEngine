@@ -1,0 +1,819 @@
+/// Which pages of clustered models lie on the card, and where in the shared buffers.
+///
+/// The foundation and all other models keep the front of the buffers. The pages share what lies
+/// behind, sized by the budget of the quality. A page leaves only when the card has not needed it
+/// for `PAGE_HOLD` frames, the one least recently needed first. Its address has to be cleared
+/// before the next commands are sent, so that no cut can choose it, and a cut that wants it again
+/// asks for it like for any other that is missing.
+///
+/// Port of `crates/render/src/residency.rs`.
+namespace pe_render
+
+/// Frames that a page stays after it was last needed or arrived. That covers the three frames that
+/// an answer of the card may be late, and views that report in turn.
+pub const PAGE_HOLD: u64 = 8u64
+/// How many times its own size a page may push aside, or push out beyond what it needs, before the
+/// other of the two is the better way.
+priv const PAGE_SPREAD: u32 = 4u32
+/// Most pages and bytes that slide in one frame while the pool shrinks.
+priv const PAGE_SLIDES: u64 = 8u64
+priv const PAGE_SLIDE_BYTES: u64 = 8u64 << 20u64
+/// Marks a page that is not there, and one whose size nobody told.
+priv const PAGE_AWAY: u32 = 0xffffffffu32
+
+/// Where a run can be opened, and how many used elements have to slide for it.
+@derive(Copy, Eq, Show)
+pub struct RunOpening {
+    pub cost: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// The free runs of one buffer, in elements, lowest first. No two of them touch.
+@derive(Eq, Show)
+pub struct RunList {
+    runs: Vec<[u32; 2]>
+    pub capacity: u32
+    /// Free elements in all runs
+    left: u32
+}
+
+pub fn RunList.new(capacity: u32) -> RunList {
+    let runs: Vec<[u32; 2]> = []
+    if capacity > 0u32 { runs.push([0u32, capacity]) }
+    RunList { runs: move runs, capacity, left: capacity }
+}
+
+/// Of `capacity` elements, all free but these runs, which come lowest first.
+priv fn RunList.holding(capacity: u32, taken: [[u32; 2]]) -> RunList {
+    let out = RunList { runs: [], capacity, left: 0u32 }
+    let next = 0u32
+    for r in taken {
+        if r[1u64] == 0u32 { continue }
+        if r[0u64] > next { out.runs.push([next, r[0u64] - next]); out.left += r[0u64] - next }
+        next = r[0u64] + r[1u64]
+    }
+    if next < capacity { out.runs.push([next, capacity - next]); out.left += capacity - next }
+    out
+}
+
+/// Take over what the other holds, in the room that is already there.
+priv fn RunList.follow(mut l: RunList, other: RunList) {
+    l.runs.clear()
+    l.runs.append_copy(other.runs)
+    l.capacity = other.capacity
+    l.left = other.left
+}
+
+pub fn RunList.used(l: RunList) -> u32 { l.capacity - l.left }
+
+pub fn RunList.largest(l: RunList) -> u32 {
+    let most = 0u32
+    for r in l.runs { most = std.num.max(most, r[1u64]) }
+    most
+}
+
+/// One past the last used element.
+pub fn RunList.end(l: RunList) -> u32 {
+    if l.runs.len() > 0u64 {
+        let last = l.runs[l.runs.len() - 1u64]
+        if last[0u64] + last[1u64] == l.capacity { return last[0u64] }
+    }
+    l.capacity
+}
+
+/// The stretch from one free run to another that holds `n` free elements between them and the
+/// fewest used ones. A single run that is long enough costs nothing.
+pub fn RunList.opening(l: RunList, n: u32) -> Option<RunOpening> {
+    if n == 0u32 { return .Some(RunOpening { cost: 0u32, from: 0u32, to: 0u32 }) }
+    for r in l.runs { if r[1u64] >= n { return .Some(RunOpening { cost: 0u32, from: r[0u64], to: r[0u64] + r[1u64] }) } }
+    if l.left < n { return .None }
+    let low = 0u64
+    let free = 0u32
+    let best: Option<RunOpening> = .None
+    for r in l.runs {
+        free += r[1u64]
+        while free > n && free - l.runs[low][1u64] >= n { free -= l.runs[low][1u64]; low += 1u64 }
+        if free < n { continue }
+        let from = l.runs[low][0u64]
+        let to = r[0u64] + r[1u64]
+        let cost = to - from - free
+        let better = if best is .Some(b) { cost < b.cost } else { true }
+        if better { best = .Some(RunOpening { cost, from, to }) }
+    }
+    best
+}
+
+/// The place of the first run that starts at `at` or behind.
+@inline @overflow(wrap)
+priv fn RunList.behind(l: RunList, at: u32) -> u64 {
+    let from = 0u64
+    let to = l.runs.len()
+    while from < to {
+        let mid = (from + to) >> 1u64
+        if l.runs[mid][0u64] < at { from = mid + 1u64 } else { to = mid }
+    }
+    from
+}
+
+/// Take `n` elements from the lowest run that is long enough.
+pub fn RunList.alloc(mut l: RunList, n: u32) -> Option<u32> {
+    if n == 0u32 { return .Some(0u32) }
+    for i in 0u64..l.runs.len() {
+        let r = l.runs[i]
+        if r[1u64] < n { continue }
+        if r[1u64] == n { let _ = l.runs.try_remove(i) } else { l.runs[i] = [r[0u64] + n, r[1u64] - n] }
+        l.left -= n
+        return .Some(r[0u64])
+    }
+    .None
+}
+
+pub fn RunList.release(mut l: RunList, start: u32, n: u32) {
+    if n == 0u32 { return }
+    let i = l.behind(start)
+    let before = i > 0u64 && l.runs[i - 1u64][0u64] + l.runs[i - 1u64][1u64] == start
+    let after = i < l.runs.len() && l.runs[i][0u64] == start + n
+    l.left += n
+    if before && after {
+        l.runs[i - 1u64][1u64] += n + l.runs[i][1u64]
+        let _ = l.runs.try_remove(i)
+    } else if before {
+        l.runs[i - 1u64][1u64] += n
+    } else if after {
+        l.runs[i] = [start, n + l.runs[i][1u64]]
+    } else {
+        // `i` is at most the length, so that this cannot miss.
+        l.runs.insert(i, [start, n]) catch { std.NotFound => return }
+    }
+}
+
+/// Add free elements behind the last.
+pub fn RunList.extend(mut l: RunList, more: u32) {
+    let start = l.capacity
+    l.capacity += more
+    l.release(start, more)
+}
+
+/// Make one run from `next` on out of all that begin between `from` and `to`.
+priv fn RunList.unite(mut l: RunList, from: u32, to: u32, next: u32) {
+    let first = l.behind(from)
+    let last = l.behind(to)
+    if first == last { return }
+    l.runs[first] = [next, to - next]
+    let n = l.runs.len()
+    for k in last..n { l.runs[first + 1u64 + k - last] = l.runs[k] }
+    l.runs.truncate(n - (last - first - 1u64))
+}
+
+/// One page on the card.
+@derive(Copy, Eq, Show)
+pub struct PageEntry {
+    pub page: u32
+    /// First and count among the vertices and among the indices
+    pub vertex: [u32; 2]
+    pub index: [u32; 2]
+    pub bytes: u64
+    /// The frame that brought it
+    pub installed: u64
+}
+
+/// What the card last said it needs: the newest frame that it told of and, for each page, the last
+/// frame whose cut needed it.
+@derive(Eq, Show)
+pub struct PageDemand {
+    pub seen: u64 = 0u64
+    pub needed: Vec<u64> = []
+}
+
+@inline
+pub fn PageDemand.last(d: PageDemand, page: u32) -> u64 {
+    let k = page.to_u64()
+    if k < d.needed.len() { d.needed[k] } else { 0u64 }
+}
+
+/// A page that slides toward the front of the buffers: from and to in each.
+@derive(Copy, Eq, Show)
+pub struct PageMove {
+    pub page: u32
+    pub vertex: [u32; 2]
+    pub index: [u32; 2]
+    pub vertices: u32
+    pub indices: u32
+}
+
+/// Where a new page goes.
+@derive(Eq, Show)
+pub struct PagePlace {
+    pub vertex: u32
+    pub index: u32
+    /// Pages that left for it
+    pub evicted: Vec<u32>
+    /// Pages to move, in this order, after the others have left and before the new one is written.
+    pub moves: Vec<PageMove>
+}
+
+/// What the pool needs next to follow a changed budget.
+@derive(Eq, Show)
+pub enum PageFit {
+    Settled
+    /// Pages that the view still needs hold more than the budget. The cut has to ask for less
+    /// before the pool can shrink.
+    Crowded
+    /// Slide these toward the front, in this order.
+    Slide(Vec<PageMove>)
+    /// All pages lie within this many vertices and indices. Make buffers of that size, copy, and
+    /// call `swapped`.
+    Swap([u32; 2])
+}
+
+/// Room for pages. Each takes some of both halves of the pool, and some bytes of the budget.
+/// Whichever runs out first decides: pages with small triangles fill one half while the other
+/// still has room to spare.
+@derive(Copy, Eq, Show)
+pub struct PageRoom {
+    pub bytes: u64
+    pub vertices: u64
+    pub indices: u64
+    stride: u64
+}
+
+@inline
+pub fn PageRoom.holds(r: PageRoom, size: [u32; 2]) -> bool {
+    let v = size[0u64].to_u64()
+    let i = size[1u64].to_u64()
+    v <= r.vertices && i <= r.indices && v * r.stride + i * 4u64 <= r.bytes
+}
+
+@inline
+pub fn PageRoom.take(mut r: PageRoom, size: [u32; 2]) {
+    let v = size[0u64].to_u64()
+    let i = size[1u64].to_u64()
+    r.vertices = std.u64.saturating_sub(r.vertices, v)
+    r.indices = std.u64.saturating_sub(r.indices, i)
+    r.bytes = std.u64.saturating_sub(r.bytes, v * r.stride + i * 4u64)
+}
+
+/// A page that may leave. The least of them goes first: coarse ones after all others, then by when
+/// it was last needed, when it came, and its number.
+@derive(Copy, Eq, Show)
+priv struct PageLeaver {
+    coarse: bool
+    last: u64
+    installed: u64
+    page: u32
+}
+
+@inline
+priv fn PageLeaver.before(a: PageLeaver, b: PageLeaver) -> bool {
+    if a.coarse != b.coarse { return b.coarse }
+    if a.last != b.last { return a.last < b.last }
+    if a.installed != b.installed { return a.installed < b.installed }
+    a.page < b.page
+}
+
+/// Let the one at `at` sink until none below it leaves before it.
+@overflow(wrap)
+priv fn sink_leaver(mut heap: Vec<PageLeaver>, at: u64) {
+    let n = heap.len()
+    let k = at
+    while true {
+        let low = 2u64 * k + 1u64
+        if low >= n { return }
+        if low + 1u64 < n && heap[low + 1u64].before(heap[low]) { low += 1u64 }
+        if !heap[low].before(heap[k]) { return }
+        heap.swap(k, low)
+        k = low
+    }
+}
+
+pub struct PagePool {
+    vertices: RunList
+    indices: RunList
+    /// Bytes of a vertex
+    stride: u64
+    /// Bytes of pages that may lie on the card
+    pub budget: u64
+    /// The ceiling at the moment, at most the budget. A diagnostic may lower it.
+    pub limit: u64
+    /// The pages that are there, in no order
+    list: Vec<PageEntry> = []
+    /// For each page its place in the list
+    places: Vec<u32> = []
+    used: u64 = 0u64
+    peak: u64 = 0u64
+    evictions: u64 = 0u64
+    returns: u64 = 0u64
+    deferred: u64 = 0u64
+    /// Pages that ever left
+    left: Vec<bool> = []
+    last_evicted: Vec<u32> = []
+    compactions: u64 = 0u64
+    moved_bytes: u64 = 0u64
+    /// Vertices and indices of all pages, and of the largest
+    total: [u64; 2]
+    largest: [u64; 2]
+    /// Vertices and indices of each page
+    sizes: Vec<[u32; 2]> = []
+    /// Pages of roots and whole levels. They stand in for all others, so they go last.
+    coarse: Vec<bool> = []
+    /// The budget changed and the pool has not followed
+    resizing: bool = false
+    resizes: u64 = 0u64
+    /// Kept between calls for their memory
+    order: Vec<PageLeaver> = []
+    trial: [RunList; 2]
+}
+
+/// The product of `a` and `b` over `c`, rounded down or up, for products beyond 64 bits.
+@overflow(wrap)
+priv fn scaled_by(a: u64, b: u64, c: u64, up: bool) -> u64 {
+    let wide = std.u64.mul_wide(a, b)
+    let high = wide.hi % c
+    let out = 0u64
+    for k in 0u64..64u64 {
+        let over = high >> 63u64 != 0u64
+        high = high << 1u64 | (wide.lo >> (63u64 - k) & 1u64)
+        out = out << 1u64
+        if over || high >= c { high -= c; out |= 1u64 }
+    }
+    if up && high != 0u64 { out + 1u64 } else { out }
+}
+
+/// `pages` lists the vertices and indices of every page. With a budget above their sum the pool
+/// holds all of them and none ever leaves. Otherwise it has room for the budget and one largest
+/// page, which is what gaps between pages may cost.
+pub fn PagePool.new(budget: u64, stride: u64, pages: [[u32; 2]]) -> PagePool {
+    let total = [0u64; 2]
+    let largest = [0u64; 2]
+    for p in pages {
+        for k in 0u64..2u64 {
+            total[k] += p[k].to_u64()
+            largest[k] = std.num.max(largest[k], p[k].to_u64())
+        }
+    }
+    let out = PagePool {
+        vertices: RunList.new(0u32), indices: RunList.new(0u32), stride, budget, limit: budget, total, largest
+        trial: [RunList.new(0u32), RunList.new(0u32)]
+    }
+    let size = out.capacity(budget)
+    out.vertices = RunList.new(size[0u64])
+    out.indices = RunList.new(size[1u64])
+    out
+}
+
+/// The largest budget whose pool stays within `most` vertices and indices. `total` and `largest`
+/// count those of all pages and of the largest one. Both halves of the pool shrink together: room
+/// for vertices is lost when there is none for the indices of their pages.
+pub fn page_budget_within(stride: u64, total: [u64; 2], largest: [u64; 2], most: [u64; 2]) -> u64 {
+    let all = total[0u64] * stride + total[1u64] * 4u64
+    let out = std.u64.MAX
+    for k in 0u64..2u64 {
+        if total[k] <= most[k] { continue }
+        out = std.num.min(out, scaled_by(std.u64.saturating_sub(most[k], largest[k]), all, total[k], false))
+    }
+    out
+}
+
+/// Vertices and indices of a pool for this budget.
+priv fn PagePool.capacity(p: PagePool, budget: u64) -> [u32; 2] {
+    let all = p.total[0u64] * p.stride + p.total[1u64] * 4u64
+    let out = [p.total[0u64].to_u32(), p.total[1u64].to_u32()]
+    if all <= budget { return out }
+    for k in 0u64..2u64 {
+        out[k] = std.num.min(scaled_by(p.total[k], budget, all, true) + p.largest[k], p.total[k]).to_u32()
+    }
+    out
+}
+
+/// Say how many vertices and indices a page has, for the time while it is not there.
+pub fn PagePool.tell_size(mut p: PagePool, page: u32, size: [u32; 2]) {
+    let k = page.to_u64()
+    while p.sizes.len() <= k { p.sizes.push([0u32, 0u32]) }
+    p.sizes[k] = size
+}
+
+/// Say that a page holds roots or a whole level.
+pub fn PagePool.tell_coarse(mut p: PagePool, page: u32) {
+    let k = page.to_u64()
+    while p.coarse.len() <= k { p.coarse.push(false) }
+    p.coarse[k] = true
+}
+
+@inline
+priv fn PagePool.place_of(p: PagePool, page: u32) -> u32 {
+    let k = page.to_u64()
+    if k < p.places.len() { p.places[k] } else { PAGE_AWAY }
+}
+
+pub fn PagePool.has(p: PagePool, page: u32) -> bool { p.place_of(page) != PAGE_AWAY }
+
+pub fn PagePool.entry(p: PagePool, page: u32) -> Option<PageEntry> {
+    let at = p.place_of(page)
+    if at == PAGE_AWAY { .None } else { .Some(p.list[at.to_u64()]) }
+}
+
+/// How many pages are there, and one of them by its place in the list.
+pub fn PagePool.count(p: PagePool) -> u64 { p.list.len() }
+pub fn PagePool.at(p: PagePool, i: u64) -> PageEntry { p.list[i] }
+
+pub fn PagePool.used(p: PagePool) -> u64 { p.used }
+
+/// Vertices and indices that the pool has room for.
+pub fn PagePool.size(p: PagePool) -> [u32; 2] { [p.vertices.capacity, p.indices.capacity] }
+
+pub fn PagePool.bytes(p: PagePool) -> u64 {
+    p.vertices.capacity.to_u64() * p.stride + p.indices.capacity.to_u64() * 4u64
+}
+
+/// One past the last used vertex and index.
+pub fn PagePool.ends(p: PagePool) -> [u32; 2] { [p.vertices.end(), p.indices.end()] }
+
+/// Follow a new budget. The ceiling changes at once, and `fit` then leads the pool to its new
+/// size. A lower ceiling that a diagnostic set stays.
+pub fn PagePool.retarget(mut p: PagePool, budget: u64) {
+    p.limit = if p.limit == p.budget { budget } else { std.num.min(p.limit, budget) }
+    p.budget = budget
+    p.resizing = p.capacity(budget) != p.size()
+}
+
+/// The next step toward the pool's new size. `most` is what the buffers may hold on this card. The
+/// pages are copied on the card itself, so that a new size never loads anything again.
+pub fn PagePool.fit(mut p: PagePool, most: [u32; 2]) -> PageFit {
+    if !p.resizing { return .Settled }
+    if p.used > p.budget { return .Crowded }
+    let within = page_budget_within(p.stride, p.total, p.largest, [most[0u64].to_u64(), most[1u64].to_u64()])
+    let size = p.capacity(std.num.min(p.budget, within))
+    // Pages can hold more of one kind than the average page does.
+    let want = [
+        std.num.max(std.num.min(size[0u64], most[0u64]), p.vertices.used())
+        std.num.max(std.num.min(size[1u64], most[1u64]), p.indices.used())
+    ]
+    if want == p.size() { p.resizing = false; return .Settled }
+    if p.vertices.end() > want[0u64] { return .Slide(p.slide(false)) }
+    if p.indices.end() > want[1u64] { return .Slide(p.slide(true)) }
+    .Swap(want)
+}
+
+/// The runs that pages take among the vertices or the indices, lowest first.
+priv fn PagePool.taken(p: PagePool, of_indices: bool) -> Vec<[u32; 2]> {
+    let out = [if of_indices { e.index } else { e.vertex } for e in p.list]
+    out.sort_unstable_by({ a: [u32; 2], b: [u32; 2] =>
+        if a[0u64] != b[0u64] { a[0u64].cmp(b[0u64]) } else { a[1u64].cmp(b[1u64]) }
+    })
+    out
+}
+
+/// The pages that have elements in a stretch of one buffer, as start, count and page, lowest first.
+priv fn PagePool.along(p: PagePool, of_indices: bool, from: u32, to: u32) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = []
+    for e in p.list {
+        let run = if of_indices { e.index } else { e.vertex }
+        if run[1u64] > 0u32 && run[0u64] >= from && run[0u64] < to { out.push([run[0u64], run[1u64], e.page]) }
+    }
+    out.sort_unstable_by({ a: [u32; 3], b: [u32; 3] => a[0u64].cmp(b[0u64]) })
+    out
+}
+
+/// Close the lowest gaps between pages in one of the buffers, as far as one frame may go. The two
+/// move apart from one another, so that every step holds: a page lands where the ones before it
+/// have already left.
+priv fn PagePool.slide(mut p: PagePool, of_indices: bool) -> Vec<PageMove> {
+    let next = 0u32
+    let bytes = 0u64
+    let moves: Vec<PageMove> = []
+    for run in p.along(of_indices, 0u32, std.u32.MAX) {
+        if run[0u64] != next {
+            let e = p.list[p.places[run[2u64].to_u64()].to_u64()]
+            if moves.len() > 0u64 && (moves.len() == PAGE_SLIDES || bytes + e.bytes > PAGE_SLIDE_BYTES) { break }
+            moves.push(p.shift(e.page, of_indices, next))
+            bytes += e.bytes
+        }
+        next += run[1u64]
+    }
+    p.moved_bytes += bytes
+    let taken = p.taken(of_indices)
+    if of_indices {
+        p.indices = RunList.holding(p.indices.capacity, taken.view_of())
+    } else {
+        p.vertices = RunList.holding(p.vertices.capacity, taken.view_of())
+    }
+    moves
+}
+
+/// Give a page another place in one of the buffers.
+priv fn PagePool.shift(mut p: PagePool, page: u32, of_indices: bool, to: u32) -> PageMove {
+    let at = p.places[page.to_u64()].to_u64()
+    let e = p.list[at]
+    let m = PageMove {
+        page, vertex: [e.vertex[0u64], e.vertex[0u64]], index: [e.index[0u64], e.index[0u64]]
+        vertices: e.vertex[1u64], indices: e.index[1u64]
+    }
+    if of_indices { m.index[1u64] = to; p.list[at].index[0u64] = to } else { m.vertex[1u64] = to; p.list[at].vertex[0u64] = to }
+    m
+}
+
+/// The buffers have the size that `fit` asked for.
+pub fn PagePool.swapped(mut p: PagePool, size: [u32; 2]) {
+    p.vertices = RunList.holding(size[0u64], p.taken(false).view_of())
+    p.indices = RunList.holding(size[1u64], p.taken(true).view_of())
+    p.resizing = false
+    p.resizes += 1u64
+    p.hold_budget()
+}
+
+/// The card had no room for the new buffers. Keep the old ones until the budget changes again.
+pub fn PagePool.stay(mut p: PagePool) {
+    p.resizing = false
+    p.hold_budget()
+}
+
+/// A pool below the size of its budget counts as that much smaller a budget. Otherwise pages would
+/// load for room that is not there.
+priv fn PagePool.hold_budget(mut p: PagePool) {
+    let size = p.capacity(p.budget)
+    if size[0u64] > p.vertices.capacity || size[1u64] > p.indices.capacity {
+        let bytes = std.num.min(p.bytes(), p.budget)
+        p.budget = bytes
+        p.limit = std.num.min(p.limit, bytes)
+    }
+}
+
+priv fn share_of(n: u64, most: u64) -> f32 { n.to_f32() / std.num.max(most, 1u64).to_f32() }
+
+/// What the views need as a share of the budget: the pages they use and the `missing` ones they
+/// ask for next. The fuller half of the pool counts if that is a larger share. Zero under the
+/// ceiling of a diagnostic, which tests how a pool behaves that is too small.
+pub fn PagePool.crowd(p: PagePool, demand: PageDemand, missing: [u32]) -> f32 {
+    if p.limit != p.budget { return 0.0f32 }
+    let v = 0u64
+    let i = 0u64
+    for e in p.list {
+        if demand.last(e.page) + PAGE_HOLD > demand.seen { v += e.vertex[1u64].to_u64(); i += e.index[1u64].to_u64() }
+    }
+    for page in missing {
+        if p.has(page) || page.to_u64() >= p.sizes.len() { continue }
+        let size = p.sizes[page.to_u64()]
+        v += size[0u64].to_u64()
+        i += size[1u64].to_u64()
+    }
+    // While the pool follows a new budget, what it is going to hold counts.
+    let most = if p.resizing { p.capacity(p.budget) } else { p.size() }
+    let halves = pe_math.f32_max(share_of(v * p.stride + i * 4u64, p.budget), share_of(v, most[0u64].to_u64()))
+    pe_math.f32_max(halves, share_of(i, most[1u64].to_u64()))
+}
+
+/// Set the ceiling. `None` puts the budget back.
+pub fn PagePool.set_limit(mut p: PagePool, bytes: Option<u64>) -> u64 {
+    p.limit = bytes ?? p.budget
+    p.limit
+}
+
+@inline
+priv fn may_leave(e: PageEntry, demand: PageDemand) -> bool {
+    demand.seen >= e.installed + PAGE_HOLD && demand.last(e.page) + PAGE_HOLD <= demand.seen
+}
+
+/// Every page that may leave, in no order.
+priv fn PagePool.rank(mut p: PagePool, demand: PageDemand) {
+    p.order.clear()
+    for e in p.list {
+        if !may_leave(e, demand) { continue }
+        let k = e.page.to_u64()
+        p.order.push(PageLeaver {
+            coarse: k < p.coarse.len() && p.coarse[k], last: demand.last(e.page), installed: e.installed, page: e.page
+        })
+    }
+}
+
+/// The pages that may leave, the next one first.
+pub fn PagePool.candidates(mut p: PagePool, demand: PageDemand) -> Vec<u32> {
+    p.rank(demand)
+    p.order.sort_unstable_by({ a: PageLeaver, b: PageLeaver =>
+        if a.before(b) { .Less } else if b.before(a) { .Greater } else { .Equal }
+    })
+    [v.page for v in p.order]
+}
+
+priv fn PagePool.remove(mut p: PagePool, page: u32) {
+    let at = p.place_of(page)
+    if at == PAGE_AWAY { return }
+    let e = p.list[at.to_u64()]
+    let last = p.list.len() - 1u64
+    if at.to_u64() != last {
+        p.list[at.to_u64()] = p.list[last]
+        p.places[p.list[last].page.to_u64()] = at
+    }
+    p.list.truncate(last)
+    p.places[page.to_u64()] = PAGE_AWAY
+    p.vertices.release(e.vertex[0u64], e.vertex[1u64])
+    p.indices.release(e.index[0u64], e.index[1u64])
+    p.used -= e.bytes
+    p.evictions += 1u64
+    p.left[page.to_u64()] = true
+}
+
+/// Room that nothing holds.
+pub fn PagePool.free(p: PagePool) -> PageRoom {
+    PageRoom {
+        bytes: std.u64.saturating_sub(p.limit, p.used), vertices: p.vertices.left.to_u64(), indices: p.indices.left.to_u64()
+        stride: p.stride
+    }
+}
+
+/// Room for pages that could come, with the room of those that may leave.
+pub fn PagePool.vacancy(p: PagePool, demand: PageDemand) -> PageRoom {
+    let room = p.free()
+    let spare = 0u64
+    for e in p.list {
+        if !may_leave(e, demand) { continue }
+        spare += e.bytes
+        room.vertices += e.vertex[1u64].to_u64()
+        room.indices += e.index[1u64].to_u64()
+    }
+    room.bytes = std.u64.saturating_sub(std.u64.saturating_add(p.limit, spare), p.used)
+    room
+}
+
+/// Whether free runs hold a page of this size after no more than a few others slid.
+pub fn PagePool.open(p: PagePool, size: [u32; 2]) -> bool {
+    let .Some(a) = p.vertices.opening(size[0u64]) else { return false }
+    let .Some(b) = p.indices.opening(size[1u64]) else { return false }
+    a.cost <= std.u32.saturating_mul(size[0u64], PAGE_SPREAD) && b.cost <= std.u32.saturating_mul(size[1u64], PAGE_SPREAD)
+}
+
+/// Find room for a page of `v` vertices and `i` indices. Pages that the card has not needed for a
+/// while leave for it, least recently needed first. `None`, with nothing gone, when it cannot fit
+/// without a needed page leaving.
+pub fn PagePool.admit(mut p: PagePool, page: u32, v: u32, i: u32, frame: u64, demand: PageDemand) -> Option<PagePlace> {
+    p.settle(page, v, i, frame, demand, true)
+}
+
+/// The same for a page that no view needs and that is only handy to have. It takes free room and
+/// never that of another page: two such pages would push each other out for as long as both are
+/// asked for.
+pub fn PagePool.admit_spare(mut p: PagePool, page: u32, v: u32, i: u32, frame: u64) -> Option<PagePlace> {
+    if !p.free().holds([v, i]) || !p.open([v, i]) { p.deferred += 1u64; return .None }
+    p.settle(page, v, i, frame, PageDemand {}, false)
+}
+
+priv fn PagePool.settle(mut p: PagePool, page: u32, v: u32, i: u32, frame: u64, demand: PageDemand, push: bool) -> Option<PagePlace> {
+    if p.has(page) { return .None }
+    let bytes = v.to_u64() * p.stride + i.to_u64() * 4u64
+    // Plan who leaves on a copy first. A page that is refused must leave all others in place.
+    p.trial[0u64].follow(p.vertices)
+    p.trial[1u64].follow(p.indices)
+    let used = p.used
+    // Most pages push out one or two others, so a heap that gives the next one is enough.
+    p.order.clear()
+    let ranked = !push
+    let evicted: Vec<u32> = []
+    let extra = 0u64
+    let scattered = loop {
+        let room: Option<[u32; 2]> = .None
+        if used + bytes <= p.limit {
+            if p.trial[0u64].opening(v) is .Some(a) {
+                if p.trial[1u64].opening(i) is .Some(b) { room = .Some([a.cost, b.cost]) }
+            }
+        }
+        // Room enough, though maybe scattered. Sliding a few pages together opens a run. Where
+        // many would have to slide, more pages that no view needs leave instead, up to a point.
+        if room is .Some(c) {
+            if c[0u64] <= std.u32.saturating_mul(v, PAGE_SPREAD) && c[1u64] <= std.u32.saturating_mul(i, PAGE_SPREAD) {
+                break c[0u64] > 0u32 || c[1u64] > 0u32
+            }
+        }
+        if !ranked {
+            ranked = true
+            p.rank(demand)
+            let k = p.order.len() / 2u64
+            while k > 0u64 { k -= 1u64; sink_leaver(mut p.order, k) }
+        }
+        let none_left = p.order.len() == 0u64
+        if room is .Some(c) {
+            if none_left || extra >= bytes * PAGE_SPREAD.to_u64() { break c[0u64] > 0u32 || c[1u64] > 0u32 }
+            extra += p.list[p.places[p.order[0u64].page.to_u64()].to_u64()].bytes
+        }
+        if none_left { p.deferred += 1u64; return .None }
+        let victim = p.order[0u64].page
+        p.order.swap(0u64, p.order.len() - 1u64)
+        p.order.truncate(p.order.len() - 1u64)
+        sink_leaver(mut p.order, 0u64)
+        let e = p.list[p.places[victim.to_u64()].to_u64()]
+        p.trial[0u64].release(e.vertex[0u64], e.vertex[1u64])
+        p.trial[1u64].release(e.index[0u64], e.index[1u64])
+        used -= e.bytes
+        evicted.push(victim)
+    }
+    for gone in evicted { p.remove(gone) }
+    let moves: Vec<PageMove> = if scattered { p.gather(v, i) } else { [] }
+    let .Some(a) = p.vertices.alloc(v) else { return .None }
+    let .Some(b) = p.indices.alloc(i) else { return .None }
+    let k = page.to_u64()
+    while p.places.len() <= k { p.places.push(PAGE_AWAY); p.left.push(false) }
+    if p.left[k] { p.returns += 1u64 }
+    p.places[k] = p.list.len().to_u32()
+    p.list.push(PageEntry { page, vertex: [a, v], index: [b, i], bytes, installed: frame })
+    p.used += bytes
+    p.peak = std.num.max(p.peak, p.used)
+    p.last_evicted.clear()
+    p.last_evicted.append_copy(evicted)
+    .Some(PagePlace { vertex: a, index: b, evicted: move evicted, moves: move moves })
+}
+
+/// Open a run of `v` vertices and one of `i` indices, where the free room holds them only in
+/// pieces. The pages inside the cheapest stretch slide to its front, and all others stay. None
+/// lands behind where it was. Copy the vertices in the order of where they go and then the indices
+/// in the order of where they go: none is then written over what a later one still reads.
+pub fn PagePool.gather(mut p: PagePool, v: u32, i: u32) -> Vec<PageMove> {
+    let moves: Vec<PageMove> = []
+    for of_indices in [false, true] {
+        let found = if of_indices { p.indices.opening(i) } else { p.vertices.opening(v) }
+        let .Some(o) = found else { continue }
+        if o.cost == 0u32 { continue }
+        let next = o.from
+        for run in p.along(of_indices, o.from, o.to) {
+            let known = false
+            for m in 0u64..moves.len() {
+                if moves[m].page != run[2u64] { continue }
+                // It slid among the vertices, and only its indices follow here.
+                moves[m].index[1u64] = p.shift(run[2u64], true, next).index[1u64]
+                known = true
+                break
+            }
+            if !known { moves.push(p.shift(run[2u64], of_indices, next)) }
+            next += run[1u64]
+        }
+        // The stretch begins and ends with free elements, which lie together behind the pages.
+        if of_indices { p.indices.unite(o.from, o.to, next) } else { p.vertices.unite(o.from, o.to, next) }
+    }
+    for m in moves { p.moved_bytes += p.list[p.places[m.page.to_u64()].to_u64()].bytes }
+    p.compactions += 1u64
+    moves.sort_unstable_by({ a: PageMove, b: PageMove => a.page.cmp(b.page) })
+    moves
+}
+
+priv fn PagePool.fits_ceiling(p: PagePool, most: [u32; 2]) -> bool {
+    p.used <= p.limit && p.vertices.used() <= most[0u64] && p.indices.used() <= most[1u64]
+}
+
+/// Let pages go until the rest fit the ceiling or none may leave any more: when a diagnostic lowers
+/// the ceiling, and when the pool shrinks. Then each half has to fit, or the fuller one would stay
+/// too large.
+pub fn PagePool.trim(mut p: PagePool, demand: PageDemand) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let most = if p.resizing { p.capacity(p.budget) } else { [std.u32.MAX, std.u32.MAX] }
+    if p.fits_ceiling(most) { return out }
+    for page in p.candidates(demand) {
+        if p.fits_ceiling(most) { break }
+        p.remove(page)
+        out.push(page)
+    }
+    out
+}
+
+/// How the pool stands, for the tools.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct PageReport {
+    pub budget: u64
+    pub limit: u64
+    pub pool_bytes: u64
+    pub pool_vertex_bytes: u64
+    pub pool_triangle_bytes: u64
+    pub resident_bytes: u64
+    pub peak_resident_bytes: u64
+    pub resident_pages: u64
+    pub evictable_pages: u64
+    pub protected_pages: u64
+    pub evictions: u64
+    pub returns: u64
+    pub deferred: u64
+    pub evicted_pages: Vec<u32>
+    pub last_evicted: Vec<u32>
+    pub largest_free_vertex_bytes: u64
+    pub largest_free_triangle_bytes: u64
+    pub compactions: u64
+    pub moved_bytes: u64
+    pub resizing: bool
+    pub resizes: u64
+    pub hold: u64
+    pub observed_frame: u64
+}
+
+pub fn PagePool.report(p: PagePool, demand: PageDemand) -> PageReport {
+    let may = 0u64
+    for e in p.list { if may_leave(e, demand) { may += 1u64 } }
+    PageReport {
+        budget: p.budget, limit: p.limit, pool_bytes: p.bytes()
+        pool_vertex_bytes: p.vertices.capacity.to_u64() * p.stride, pool_triangle_bytes: p.indices.capacity.to_u64() * 4u64
+        resident_bytes: p.used, peak_resident_bytes: p.peak, resident_pages: p.list.len()
+        evictable_pages: may, protected_pages: p.list.len() - may
+        evictions: p.evictions, returns: p.returns, deferred: p.deferred
+        evicted_pages: [k.to_u32() for k in 0u64..p.left.len() if p.left[k] && p.places[k] == PAGE_AWAY]
+        last_evicted: p.last_evicted.clone()
+        largest_free_vertex_bytes: p.vertices.largest().to_u64() * p.stride
+        largest_free_triangle_bytes: p.indices.largest().to_u64() * 4u64
+        compactions: p.compactions, moved_bytes: p.moved_bytes, resizing: p.resizing, resizes: p.resizes
+        hold: PAGE_HOLD, observed_frame: demand.seen
+    }
+}
