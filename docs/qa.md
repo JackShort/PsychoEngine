@@ -41,6 +41,8 @@ Some parts are not checked yet. Each of them is a warning, so a project with one
 - `sequence_unchecked`: of a sequence only the clips and sounds are checked.
 - `scene_unchecked`, `controls_unchecked`, `play_unchecked`: a scene that the game does not start with, controls in `ui.presentation`, and `play.params` or `play.triggers`.
 
+Scripts whose world script is `step(mut s: State, mut f: pe.Frame)`, and those of a game with behaviors or libraries, are compiled together, since they use each other. A mistake is `script_compile_error` at `script/ID:LINE`. Older scripts, which turn the text of a state into another one, are compiled one by one.
+
 The walking mesh is not baked yet, so nothing says whether every place can be reached: `play.navigation` is `not_playable_yet`. `progress_never_read` and `level` are missing.
 
 A part that this version cannot play is the error `not_playable_yet`, apart from `schema_validation` for a value that is wrong. `checks.play` has the ticks that were played and the digest of the end. With `includeWarnings: false` the answer lists errors only. The verdict and the counts stay the same.

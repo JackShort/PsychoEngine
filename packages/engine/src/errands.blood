@@ -8,6 +8,8 @@ pub service Errands {
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault>
     /// Compile a script of the game without running it. `.Nothing`, or what the compiler says.
     fn try_script(source: str) -> pe_plugin.Answer
+    /// Compile all scripts of a game together without running them. `game` is its id. `.Nothing`, or what the compiler says.
+    fn try_game(game: str, scripts: pe_script.GameScripts) -> pe_plugin.Answer
     /// Store a file with the project.
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
     /// The one full path of a folder that is there, however it is written.
@@ -37,6 +39,7 @@ pub service Errands {
 pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
     fn try_script(_source: str) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This host has no compiler.")) }
+    fn try_game(_game: str, _scripts: pe_script.GameScripts) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This host has no compiler.")) }
     fn bring(_root: str, _path: str, _most: u64) -> Result<Vec<u8>, EngineFault> { .Err(no_folder()) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
     fn whole_path(_folder: str) -> Result<str, EngineFault> { .Err(no_folder()) }
@@ -189,7 +192,7 @@ priv fn own_library_folder(shelf: str) -> bool needs { std.sys.Fs } {
 }
 
 /// A host with the folder of its project, and with the words for the scripts of `libraries`.
-pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.LibraryScripts } {
+pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.LibraryScripts } {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer {
         match ask {
             .Record { .. } => .Nothing
@@ -209,6 +212,12 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         match script_answer(pe_script.LibraryScripts.call(game_script_language(source), source, "")) {
             .Refused { code, message, details } => .Refused { code: code.clone(), message: message.clone(), details: details.clone() }
             _ => .Nothing
+        }
+    }
+    fn try_game(game: str, scripts: pe_script.GameScripts) -> pe_plugin.Answer {
+        match pe_script.compile_game(pe_script.CompileOptions.default(pe_script.script_cache_folder(), game, ""), scripts) {
+            .Ok(_) => .Nothing
+            .Err(why) => refusal(EngineFault.new(if is_host_trouble(why) { "script_host_error" } else { "script_refused" }, why))
         }
     }
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> { read_project_file(root, path, most) }
@@ -246,6 +255,11 @@ priv fn game_script_language(source: str) -> pe_script.ScriptLibrary {
         entry: if step { "pub fn step(" } else { "pub fn run(" }
         call: ".Ok(input_str.clone())"
     }
+}
+
+/// Whether a game was not compiled because of the host. [[pe_script.compile_game]] says so in these words.
+priv fn is_host_trouble(why: str) -> bool {
+    why.starts_with("cannot start the Venom compiler") || why.starts_with("cannot write the scripts") || why.starts_with("cannot lock ")
 }
 
 priv fn script_answer(done: Result<str, pe_script.LibraryScriptError>) -> pe_plugin.Answer {

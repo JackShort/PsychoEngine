@@ -1,0 +1,76 @@
+/// The two forms of a game's scripts, and what the compiler says about those that are compiled together.
+namespace engine
+
+priv const MAIN_SCRIPT: str = "@derive(std.Json)\npub struct State { n: i64 = 1i64 }\n\npub fn step(mut s: State, mut f: pe.Frame) {\n    s.n = units.twice(s.n)\n}\n"
+priv const DOOR_SCRIPT: str = "pub fn on_tick(mut me: pe.Own<pe.Plain, pe.Plain>, mut f: pe.Frame) { let _ = units.twice(1i64) }\n"
+priv const UNITS_SCRIPT: str = "pub fn twice(n: i64) -> i64 { n * 2i64 }\n"
+
+/// Puts a world script, a behavior and a file for both into a project.
+priv fn put_scripts(mut p: Project, main: str, units: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let game = object_value(p.record("game.json") ?? "")
+    let play = take_member(mut game, "play") ?? empty_object()
+    set_member(mut play, "sdk", object_value("{\"version\":1,\"behaviors\":{\"swing\":{\"script\":\"door\"}}}"))
+    set_member(mut game, "play", move play)
+    p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game)))?
+    p.put_record("scripts/${p.game.rules}.venom", .Some(main.clone()))?
+    p.put_record("scripts/door.venom", .Some(DOOR_SCRIPT.clone()))?
+    p.put_record("scripts/units.venom", .Some(units.clone()))
+}
+
+test "the older form of a script is known by its first function" {
+    for old in [DEFAULT_VENOM_SCRIPT, NEW_PROJECT_SCRIPT, "fn a() {}\npub fn run(\n    state: str,\n    input: str,\n) -> Result<str, str> { .Ok(state) }"] { assert is_lone_script(old) }
+    for new in [MAIN_SCRIPT, DOOR_SCRIPT, UNITS_SCRIPT, "", "// pub fn step(state: str, input: str) -> Result<str, str> {\npub fn step(mut s: State, mut f: pe.Frame) {}"] { assert !is_lone_script(new) }
+}
+
+test "the compiler's answer gives each wrong line of a script once" {
+    let told = |answer: str| -> str {
+        let out = Vec.new<str>()
+        let all = script_faults(answer)
+        for i in 0u64..all.len() { out.push("${all[i].script} ${all[i].line}") }
+        std.text.join(out, ", ")
+    }
+    std.test.assert_eq("lines", told("rejected unbound_name: thrice (step) at game.venom:5:11 (expr 3)\n  hint: like units.venom:1\nrejected x at big-game.venom:12:1\nrejected y at game.venom:5:20"), "game 5, big-game 12")
+    std.test.assert_eq("form", told("door.venom: this form is needed: pub fn on_tick(mut f: pe.Frame)"), "door ")
+    std.test.assert_eq("none", told("the scripts a-b and a_b have the same name in code"), "")
+}
+
+test "scripts that use each other are no mistake, and one out of bounds is" {
+    provide { std.sys.SystemFs } {
+        let p = game_with("", [])
+        assert put_scripts(mut p, MAIN_SCRIPT, UNITS_SCRIPT) is .Ok(_)
+        let before = p.simulation_id()
+        let answer = checked(p, "")
+        assert !answer.contains("script_compile_error")
+        // The world script too, since the project was not played with it
+        for id in [p.game.rules.clone(), "door", "units"] { assert finds(answer, "warning", "script_unchecked", "script/${id}") }
+
+        assert put_scripts(mut p, MAIN_SCRIPT, "pub fn twice(n: i64) -> i64 {\n    std.sys.Fs.read_text(\"x\")\n}") is .Ok(_)
+        assert before != p.simulation_id()
+        let wrong = checked(p, "")
+        assert finds(wrong, "error", "script_compile_error", "script/units") && wrong.contains("Line 2: ")
+    }
+}
+
+test "with a compiler the scripts of a game are compiled together" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(checks_of_scripts_together())
+    }
+}
+
+fn checks_of_scripts_together() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("scripts-together")?
+    let p = svc.store.read_revision(head_of(svc))?
+    put_scripts(mut p, MAIN_SCRIPT, UNITS_SCRIPT)?
+    let sess = svc.store.get_session("local", sid)?
+    let head = head_of(svc)
+    let right = svc.store.commit_tree(sess, head, .None, p, "three scripts")?.id.clone()
+    let answer = folder_asks(mut svc, "qa.check", "\"session\":\"${sid}\",\"revision\":\"${right}\"")
+    std.test.assert_eq("right", if answer.contains("script_compile_error") || answer.contains("script_unchecked") { answer } else { "" }, "")
+
+    put_scripts(mut p, MAIN_SCRIPT.replace("twice", "thrice"), UNITS_SCRIPT)?
+    let wrong = svc.store.commit_tree(sess, right, .None, p, "a wrong name")?.id.clone()
+    let told = folder_asks(mut svc, "qa.check", "\"session\":\"${sid}\",\"revision\":\"${wrong}\"")
+    assert finds(told, "error", "script_compile_error", "script/${p.game.rules}:5") && told.contains("thrice")
+    assert !told.contains("script/units")
+    end_service(mut svc, db)
+}
