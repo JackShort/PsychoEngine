@@ -125,3 +125,113 @@ priv fn read_spring(mut f: Fields) -> Option<Spring> {
     s.end([], mut f.found)
     .Some(v)
 }
+
+/// The `Body` of an entity. None if anything is wrong with it. Whether a world can do its `ccd`
+/// shows only with the other bodies, see `Physics.check_ccd`.
+pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Body> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    let b = Body.default()
+    let kinds: [BodyKind; 3] = [.Static, .Dynamic, .Kinematic]
+    b.kind = kinds[f.choice("kind", ["static", "dynamic", "kinematic"], 1u64)]
+    if f.take("shape") is .Some(s) {
+        if Shape.from_json(move s, "${f.path}.shape", mut f.found) is .Some(shape) { b.shape = move shape }
+    }
+    b.enabled = f.flag("enabled", b.enabled)
+    b.sensor = f.flag("sensor", b.sensor)
+    b.layer = f.count("layer", b.layer)
+    b.mask = f.count("mask", b.mask)
+    b.group = f.count("group", b.group)
+    b.terrain = f.flag("terrain", b.terrain)
+    b.mass = f.number("mass", b.mass)
+    b.inertia = f.maybe_triple("inertia")
+    b.inertia_orientation = f.maybe_quad("inertiaOrientation")
+    b.center_of_mass = f.triple("centerOfMass", b.center_of_mass)
+    b.friction = f.number("friction", b.friction)
+    b.restitution = f.number("restitution", b.restitution)
+    b.gravity_scale = f.number("gravityScale", b.gravity_scale)
+    b.linear_damping = f.number("linearDamping", b.linear_damping)
+    b.angular_damping = f.number("angularDamping", b.angular_damping)
+    b.velocity = f.triple("velocity", b.velocity)
+    b.angular_velocity = f.triple("angularVelocity", b.angular_velocity)
+    b.lock_rotation = f.flag("lockRotation", b.lock_rotation)
+    b.ccd = f.flag("ccd", b.ccd)
+    b.can_sleep = f.flag("canSleep", b.can_sleep)
+    b.buoyancy = f.number("buoyancy", b.buoyancy)
+    b.surface = f.maybe_text("surface")
+    b.frame = f.maybe_text("frame")
+    if f.flag("separateSections", false) { f.issue("separateSections", "this version cannot read it yet") }
+    f.end(["partSurfaces", "surfaces", "triangleSurfaces", "triangleSections", "uvs"], mut issues)
+    // What could not be read has no value to check
+    if issues.len() > before { return .None }
+    if b.check_around() is .Err(why) {
+        issues.push(Issue { path: path.clone(), message: why })
+        return .None
+    }
+    .Some(move b)
+}
+
+pub fn Shape.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Shape> {
+    let before = issues.len()
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    f.needs(["type"])
+    let which = f.choice("type", ["sphere", "box", "capsule", "mesh", "cylinder", "cone", "convex", "compound"], 0u64)
+    if which > 3u64 { f.issue("type", "this version cannot read it yet") }
+    if f.found.len() > 0u64 {
+        f.leave(mut issues)
+        return .None
+    }
+    let shape: Shape = match which {
+        1u64 => {
+            f.needs(["halfExtents"])
+            .Box { half_extents: f.triple("halfExtents", [0.0f32, 0.0f32, 0.0f32]) }
+        }
+        2u64 => {
+            f.needs(["radius", "halfHeight"])
+            .Capsule { radius: f.number("radius", 0.0f32), half_height: f.number("halfHeight", 0.0f32) }
+        }
+        3u64 => {
+            f.needs(["vertices", "triangles"])
+            .Mesh { vertices: f.triples("vertices"), triangles: read_triangles(mut f) }
+        }
+        _ => {
+            f.needs(["radius"])
+            .Sphere { radius: f.number("radius", 0.0f32) }
+        }
+    }
+    if which < 3u64 && f.take("center") is .Some(_) {
+        f.issue("center", "A box, sphere or capsule has its middle at its entity. To hold one elsewhere, put the Body on a child entity with a translation")
+    }
+    f.end([], mut issues)
+    if issues.len() > before { return .None }
+    if shape.validate() is .Err(why) {
+        issues.push(Issue { path: path.clone(), message: why })
+        return .None
+    }
+    .Some(move shape)
+}
+
+/// Three numbers of corners for each triangle. The first one that is wrong is the issue.
+priv fn read_triangles(mut f: Fields) -> Vec<[u16; 3]> {
+    let items = f.list("triangles")
+    let out = Vec.with_capacity<[u16; 3]>(items.len())
+    for i in 0u64..items.len() {
+        let t = [0u16, 0u16, 0u16]
+        let whole = false
+        if items[i] is .List { items: corners } {
+            whole = corners.len() == 3u64
+            if whole {
+                for k in 0u64..3u64 {
+                    let n = i64_of(corners[k]) ?? -1i64
+                    if n >= 0i64 && n <= 65535i64 { t[k] = n.to_u16() } else { whole = false }
+                }
+            }
+        }
+        if !whole {
+            f.issue("triangles[${i}]", "needs 3 whole numbers from 0 to 65535")
+            break
+        }
+        out.push(t)
+    }
+    out
+}
