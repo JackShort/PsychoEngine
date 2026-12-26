@@ -344,9 +344,21 @@ fn abandoned(db:&Db)->Result<Vec<PathBuf>>{
         .filter(|f|f.file_name().to_str().is_some_and(|n|n.starts_with("lease_")&&!alive.contains(n)))
         .map(|f|f.path()).collect())
 }
+/// Working folders of commands that were cut off: films, encoders, previews and the like. Each has
+/// a name of its own from `store::token`, and nothing tells whose it is. But they all write as they
+/// go, so one in which nothing changed for so long has nobody any more.
+fn forgotten(db:&Db,quiet:Duration)->Result<Vec<PathBuf>>{
+    let Ok(all)=fs::read_dir(project::local(&db.root,".engine/work")?) else{return Ok(vec![])};
+    let ours=|n:&str|n.rsplit_once('_').is_some_and(|(kind,id)|kind!="lease"&&id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()));
+    let still=|m:std::io::Result<fs::Metadata>|m.and_then(|m|m.modified()).is_ok_and(|t|t.elapsed().is_ok_and(|age|age>=quiet));
+    Ok(all.flatten().filter(|f|f.file_type().is_ok_and(|t|t.is_dir())&&f.file_name().to_str().is_some_and(ours))
+        .filter(|f|still(f.metadata())&&fs::read_dir(f.path()).is_ok_and(|inside|inside.flatten().all(|f|still(f.metadata()))))
+        .map(|f|f.path()).collect())
+}
 /// Every worker clears what others left. One that wakes with the computer renews its lease within
 /// two seconds, so a folder goes only if it is still nobody's after `pause`.
 fn sweep(db:&Db,pause:Duration)->Result<()>{
+    for path in forgotten(db,Duration::from_secs(24*3600))?{let _=fs::remove_dir_all(path);}
     let first=abandoned(db)?;
     if first.is_empty(){return Ok(())}
     thread::sleep(pause);
@@ -829,6 +841,27 @@ mod tests {
         left.sort();
         assert_eq!(left, ["job_cut.log", "lease_busy", "lease_wakes", "probe_1"]);
         sweep(&db, Duration::from_secs(3600))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_working_folder_goes_once_nothing_in_it_changes() -> Result<()> {
+        let dir = TempDir::new("jobs_forgotten")?;
+        let db = Db::open(&dir.0, "ada")?;
+        let work = dir.0.join(".engine/work");
+        let film = store::token(&db.sql, "cinema")?;
+        for name in [film.as_str(), "trial-stage", "lease_00112233445566778899aabbccddeeff"] {
+            fs::create_dir_all(work.join(name).join("states"))?;
+            fs::write(work.join(name).join("readback.bin"), "half")?;
+        }
+        thread::sleep(Duration::from_millis(1200));
+        let names = |quiet| -> Result<Vec<_>> { Ok(forgotten(&db, quiet)?.iter().map(|p| p.file_name().unwrap().to_owned()).collect()) };
+        assert_eq!(names(Duration::from_secs(1))?, [film.as_str()]);
+        // The folder keeps its time when a file in it is written again.
+        fs::write(work.join(&film).join("readback.bin"), "next")?;
+        assert!(names(Duration::from_secs(1))?.is_empty());
+        sweep(&db, Duration::ZERO)?;
+        assert!(work.join(&film).is_dir());
         Ok(())
     }
 
