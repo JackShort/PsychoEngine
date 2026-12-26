@@ -1,0 +1,538 @@
+namespace pe_render
+
+// The worlds below are made up the same way in Rust, and every number that ends in `DIGEST` comes from
+// running commit 01d63e8e of the Rust renderer on them.
+
+/// The random numbers that both versions share.
+struct TestRng { seed: u32 }
+
+@overflow(wrap)
+fn TestRng.next(mut r: TestRng) -> u32 {
+    r.seed = r.seed * 1664525u32 + 1013904223u32
+    r.seed >> 8u32
+}
+
+fn TestRng.unit(mut r: TestRng) -> f32 { (r.next() >> 8u32).to_f32() / 65536.0f32 }
+
+fn TestRng.span(mut r: TestRng, a: f32, b: f32) -> f32 { a + (b - a) * r.unit() }
+
+fn TestRng.one(mut r: TestRng, n: u32) -> u32 { (r.next() >> 4u32) % n }
+
+fn TestRng.flip(mut r: TestRng) -> bool { r.one(2u32) == 0u32 }
+
+fn TestRng.turn(mut r: TestRng) -> pe_math.Quat {
+    let (x, y, z) = (r.span(-1.0f32, 1.0f32), r.span(-1.0f32, 1.0f32), r.span(-1.0f32, 1.0f32))
+    let w = r.span(0.25f32, 1.0f32)
+    pe_math.Quat.from_array([x, y, z, w]).normalize()
+}
+
+struct TestDigest { sum: u64 = 0xcbf2_9ce4_8422_2325u64 }
+
+@overflow(wrap)
+fn TestDigest.word(mut d: TestDigest, w: u32) { d.sum = (d.sum ^ w.to_u64()) * 0x100000001b3u64 }
+
+fn TestDigest.real(mut d: TestDigest, v: f32) { d.word(std.f32.to_bits(v)) }
+
+fn TestDigest.text(mut d: TestDigest, s: str) {
+    let raw: [u8] = s
+    d.word(raw.len().to_u32())
+    for b in raw { d.word(b.to_u32()) }
+}
+
+/// Without the angle in `cone[2]`. The C library of the platform works it out for Rust, and its last
+/// digit may differ.
+fn TestDigest.lamp(mut d: TestDigest, l: art.RadianceLight) {
+    for v in l.pos_radius { d.real(v) }
+    for v in l.color_watts { d.real(v) }
+    for v in l.direction { d.real(v) }
+    d.real(l.cone[0u64])
+    d.real(l.cone[1u64])
+    d.real(std.f32.floor(l.cone[2u64] / 8.0f32))
+    d.real(l.cone[3u64])
+}
+
+priv fn test_profile_name(i: u32) -> str {
+    if i < 10u32 { "p00$i" } else if i < 100u32 { "p0$i" } else { "p$i" }
+}
+
+fn test_profiles() -> ProfileSet {
+    let out = ProfileSet.none()
+    for i in 0u32..256u32 {
+        out.names.push(test_profile_name(i))
+        out.profiles.push(LightProfile { projected: i % 3u32 == 0u32, channels: 1u64, texels: [] })
+    }
+    out
+}
+
+priv fn test_color(v: u32) -> str {
+    let out = "#"
+    for k in 0u32..6u32 { out.push_byte(std.enc.hex_digit_lower((v >> (20u32 - 4u32 * k) & 15u32).to_u64())) }
+    out
+}
+
+fn test_light(mut r: TestRng) -> LampSpec {
+    let color = test_color(r.next() & 0xff_ffffu32)
+    let lumens = r.span(50.0f32, 9000.0f32)
+    if r.one(12u32) == 0u32 { lumens = 0.0f32 }
+    let radius = r.span(4.0f32, 60.0f32)
+    let light = world.LightSpec { color: move color, lumens, radius, source: .None, shadow: .None, spot: .None, scattering: .None }
+    if r.one(3u32) == 0u32 { light.scattering = .Some(r.span(0.0f32, 2.0f32)) }
+    let spot = r.one(3u32) == 0u32
+    if spot {
+        let (x, y, z) = (r.span(-1.0f32, 1.0f32), r.span(-1.0f32, -0.1f32), r.span(-1.0f32, 1.0f32))
+        // The cosines of these have the same bits on all platforms.
+        let outer = [30.0f32, 33.0f32, 35.0f32, 42.0f32, 45.0f32, 48.0f32, 52.0f32, 55.0f32, 60.0f32, 70.0f32, 80.0f32]
+        let inner = 3.0f32 * r.one(10u32).to_f32()
+        light.spot = .Some(world.SpotSpec { direction: [x, y, z], inner, outer: outer[r.one(11u32).to_u64()] })
+        if r.one(4u32) == 0u32 { light.source = .Some(.Sphere { radius: r.span(0.01f32, 0.5f32) }) }
+    } else {
+        match r.one(5u32) {
+            0u32 => light.source = .Some(.Sphere { radius: r.span(0.01f32, 0.5f32) })
+            1u32 => {
+                let width = r.span(0.1f32, 3.0f32)
+                light.source = .Some(.Rect { width, height: r.span(0.1f32, 3.0f32) })
+            }
+            2u32 => {
+                let length = r.span(0.1f32, 3.0f32)
+                light.source = .Some(.Tube { length, radius: r.span(0.0f32, 0.3f32) })
+            }
+            _ => {}
+        }
+    }
+    match r.one(4u32) {
+        0u32 => {}
+        1u32 => light.shadow = .Some(.Proxy)
+        2u32 => light.shadow = .Some(.Map)
+        _ => light.shadow = .Some(.None)
+    }
+    let out = LampSpec { light: move light }
+    if r.one(3u32) == 0u32 {
+        let amount = r.unit()
+        let rate = r.span(0.1f32, 20.0f32)
+        out.flicker = .Some(LampFlicker { amount, rate, sway: r.unit() })
+    }
+    if spot && r.flip() {
+        let asset = test_profile_name(r.one(256u32))
+        out.profile = .Some(LampShape { asset: move asset, roll: r.span(0.0f32, 360.0f32) })
+    }
+    out
+}
+
+fn test_place(mut r: TestRng, half: f32) -> LampPose {
+    let (x, y, z) = (r.span(-half, half), r.span(0.0f32, 30.0f32), r.span(-half, half))
+    let rotation = r.turn()
+    let s = r.span(0.5f32, 2.0f32)
+    LampPose { translation: pe_math.vec3(x, y, z), rotation, scale: pe_math.vec3(s, r.span(0.5f32, 2.0f32), s) }
+}
+
+fn LampPose.copy_of(p: LampPose) -> LampPose { LampPose { scale: p.scale, rotation: p.rotation, translation: p.translation, visible: p.visible } }
+
+fn test_walls(mut r: TestRng, half: f32) -> Vec<LampWall> {
+    let out: Vec<LampWall> = []
+    for _ in 0u32..r.one(7u32) {
+        let p = test_place(mut r, half)
+        let (a, b, c) = (r.span(0.1f32, 6.0f32), r.span(0.1f32, 6.0f32), r.span(0.1f32, 6.0f32))
+        let size = pe_math.vec3(a, b, c)
+        let lo = size.neg().scale(r.span(0.2f32, 0.8f32))
+        if r.flip() {
+            let v = r.span(-1.0f32, 1.0f32)
+            p.rotation = pe_math.Quat.from_array([0.0f32, v, 0.0f32, std.f32.sqrt(pe_math.f32_max(1.0f32 - v * v, 0.0f32))])
+        }
+        let .Some(w) = LampWall.new(p.matrix(), lo, lo.add(size)) else { continue }
+        let ground = r.span(0.0f32, 4.0f32)
+        out.push(if r.flip() { w.rooted(ground) } else { w })
+    }
+    out
+}
+
+test "tables of what stands around a lamp have the bits of the Rust version" {
+    let (d, r, some, rays) = (TestDigest {}, TestRng { seed: 77u32 }, 0u32, ReachRays.new())
+    for _ in 0u32..400u32 {
+        let walls = test_walls(mut r, 10.0f32)
+        let (x, y, z) = (r.span(-10.0f32, 10.0f32), r.span(0.0f32, 12.0f32), r.span(-10.0f32, 10.0f32))
+        let reach = r.span(2.0f32, 30.0f32)
+        let table: Vec<u32> = []
+        if rays.table(pe_math.vec3(x, y, z), reach, walls, mut table) { some += 1u32 } else { table.push(7u32) }
+        for w in table { d.word(w) }
+    }
+    assert some == 255u32 && d.sum == 0x8f55_f468_03b3_4628u64
+}
+
+test "a flicker has the bits of the Rust version" {
+    let (d, r) = (TestDigest {}, TestRng { seed: 5u32 })
+    for i in 0u32..2000u32 {
+        let amount = r.unit()
+        let rate = r.span(0.1f32, 60.0f32)
+        let f = LampFlicker { amount, rate, sway: r.span(0.0f32, 10.0f32) }
+        let (glow, way) = f.at(flicker_seed("lamp$i"), r.next().to_f64() / 960.0)
+        d.real(glow)
+        d.real(way.x)
+        d.real(way.y)
+        d.real(way.z)
+    }
+    assert d.sum == 0x5fcf_6998_1035_85c3u64
+}
+
+fn note_rows(l: SceneLamps, mut d: TestDigest) {
+    d.word(l.current.len().to_u32())
+    for one in l.current { d.lamp(one) }
+}
+
+fn note_test_names(mut l: SceneLamps, mut d: TestDigest) {
+    d.word(l.note_names().to_u32())
+    for n in l.names {
+        d.text(n.id)
+        d.word(match n.mode { .Proxy => 0u32, .Map => 1u32, .None => 2u32 })
+    }
+}
+
+/// Lamps of a level over some frames, with poses, films and other lights in place of them.
+priv fn scene_digest(count: u32, streamed: bool, frames: u32, seed: u32) -> u64 needs { std.test.Asserts } {
+    let r = TestRng { seed }
+    let (rests, roots): (Vec<LampPose>, Vec<str>) = ([], [])
+    let entities: Vec<LampEntity> = []
+    for i in 0u32..count {
+        let spec = test_light(mut r)
+        spec.emissive = i % 97u32 == 7u32
+        let rest = test_place(mut r, 700.0f32)
+        let direct = r.one(3u32) != 0u32
+        let local = if direct { pe_math.Mat4.identity() } else { test_place(mut r, 3.0f32).matrix() }
+        let root = if direct { "s$i" } else { "r$i" }
+        roots.push(root.clone())
+        entities.push(LampEntity { id: "s$i", root: move root, local, rest: rest.matrix().mul_mat4(local), spec: move spec })
+        rests.push(move rest)
+    }
+    let lamps = SceneLamps.new(move entities, test_profiles(), streamed)
+    let of_root = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..lamps.asked.len() { let _ = of_root.insert(lamps.asked[i].clone(), i) }
+    let d = TestDigest {}
+    let x = -500.0f32
+    for f in 0u32..frames {
+        let poses: Vec<Option<LampPose>> = []
+        for _ in 0u64..lamps.asked.len() { poses.push(.None) }
+        for i in 0u64..rests.len() {
+            let q = r.one(40u32)
+            if q == 0u32 { continue }
+            let p = rests[i].copy_of()
+            let (dx, dz) = (r.span(-0.5f32, 0.5f32), r.span(-0.5f32, 0.5f32))
+            p.translation = pe_math.vec3(p.translation.x + dx, p.translation.y, p.translation.z + dz)
+            p.visible = q != 1u32
+            if q == 2u32 { p.light = .Some(test_light(mut r)) }
+            if of_root.get_view(roots[i]) is .Some(at) { poses[at.to_owned()] = .Some(move p) }
+        }
+        x += if f % 4u32 == 0u32 { 17.0f32 } else { 0.01f32 }
+        let eyes: Vec<pe_math.Vec3> = []
+        eyes.push(pe_math.vec3(x, 20.0f32, 40.0f32))
+        if f % 5u32 > 2u32 { eyes.push(pe_math.vec3(-x, 5.0f32, 3.0f32)) }
+        let at = LampMoment { tick: f * 7u32, alpha: r.unit(), whole: f % 11u32 == 0u32 }
+        if f % 13u32 == 12u32 {
+            let others: Vec<art.RadianceLight> = []
+            for _ in 0u32..1000u32 + f * 3u32 {
+                let spec = test_light(mut r)
+                others.push(lit_at(spec, test_place(mut r, 700.0f32).matrix(), .None))
+            }
+            lamps.override_with(others, eyes)
+        } else {
+            lamps.sample(at, eyes, poses)
+        }
+        note_rows(lamps, mut d)
+        note_test_names(mut lamps, mut d)
+        d.word(lamps.report().1.to_u32())
+        let cues: Vec<LampCue> = []
+        for k in 0u32..r.one(6u32) {
+            if r.flip() {
+                let source = r.one(count + 5u32)
+                cues.push(.Dim { id: "cue$k", source: "s$source", dimmer: r.span(0.0f32, 1.0f32) })
+                continue
+            }
+            let (px, py, pz) = (r.span(-5.0f32, 5.0f32), r.span(-5.0f32, 5.0f32), r.span(-5.0f32, 5.0f32))
+            let camera_relative = r.flip()
+            let (red, green, blue) = (r.unit(), r.unit(), r.unit())
+            let (lumens, radius, scattering) = (r.span(0.0f32, 900.0f32), r.span(1.0f32, 30.0f32), r.span(0.0f32, 4.0f32))
+            let light = CueLight { position: pe_math.vec3(px, py, pz), camera_relative, linear_rgb: [red, green, blue], lumens, radius, scattering }
+            if r.flip() { light.spot = .Some(world.SpotSpec { direction: [0.0f32, -1.0f32, 0.25f32], inner: 10.0f32, outer: 24.0f32 }) }
+            if r.flip() { light.target = .Some(pe_math.vec3(r.span(-9.0f32, 9.0f32), 0.0f32, 3.0f32)) }
+            cues.push(.Add { id: "cue$k", light: move light })
+        }
+        let turned = r.turn()
+        let view = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), turned, pe_math.vec3(r.span(-50.0f32, 50.0f32), -4.0f32, 6.0f32))
+        let shown = true
+        lamps.direct_live(cues, view) catch { _ => shown = false }
+        assert shown
+        note_rows(lamps, mut d)
+        for id in lamps.film_slots([i for i in 0u32..1024u32]) { d.text(id) }
+    }
+    d.sum
+}
+
+test "the lamps of a level have the bits of the Rust version" {
+    assert scene_digest(900u32, false, 40u32, 11u32) == 0x4d90_e84b_325f_da66u64
+    assert scene_digest(1400u32, false, 60u32, 12u32) == 0x19cc_df3c_db49_6e49u64
+    assert scene_digest(700u32, true, 40u32, 13u32) == 0x3274_441b_6a9f_d94bu64
+}
+
+/// A street grid of lamps 20 m apart, `side` along each edge.
+priv fn street(side: u32, change: |u32, mut LampSpec| -> ()) -> SceneLamps {
+    let out: Vec<LampEntity> = []
+    for i in 0u32..side * side {
+        let spec = LampSpec { light: world.LightSpec { color: "#ffb878", lumens: 9000.0f32, radius: 27.0f32, source: .None, shadow: .None, spot: .None, scattering: .None } }
+        change(i, mut spec)
+        out.push(LampEntity { id: "lamp$i", root: "lamp$i", rest: pe_math.Mat4.from_translation(pe_math.vec3((i % side).to_f32() * 20.0f32, 6.0f32, (i / side).to_f32() * 20.0f32)), spec: move spec })
+    }
+    SceneLamps.new(move out, ProfileSet.none(), false)
+}
+
+priv fn plain_street(side: u32) -> SceneLamps { street(side, { _: u32, mut _: LampSpec => {} }) }
+
+/// Row and light of every lamp that has one, by its number.
+priv fn shown_lamps(mut l: SceneLamps, eye: pe_math.Vec3, whole: bool) -> Vec<Option<(u64, f32)>> needs { std.test.Asserts } {
+    l.sample(LampMoment { tick: 0u32, alpha: 0.0f32, whole }, [eye], [])
+    assert l.current.len() <= CLUSTER_MAX_LAMPS
+    let out = Vec.filled<Option<(u64, f32)>>(l.sources.len(), .None)
+    for row in 0u64..l.current.len() { if l.rows.lamp(row) is .Some(i) { out[i] = .Some((row, l.current[row].color_watts[3u64])) } }
+    out
+}
+
+priv fn how_many(seen: Vec<Option<(u64, f32)>>) -> u64 {
+    let n = 0u64
+    for v in seen { if v is .Some(_) { n += 1u64 } }
+    n
+}
+
+test "a level that fits keeps every lamp in its own row" {
+    let l = plain_street(31u32)
+    let seen = shown_lamps(mut l, pe_math.vec3(0.0f32, 60.0f32, 0.0f32), false)
+    assert seen.len() == 961u64 && l.note_names() == 961u64
+    for i in 0u64..961u64 { assert seen[i] == .Some((i, l.sources[i].rest.color_watts[3u64])) }
+}
+
+test "a streamed world leaves rows to the lamps of its cells however many the level has" {
+    for count in [513u64, 600u64, 1024u64] {
+        let rows = LampRows.new(Vec.filled<bool>(count, false), true)
+        assert rows.shared() && rows.count(count) == CLUSTER_MAX_LAMPS / 2u64
+        assert LampCells.new(ProfileSet.none(), rows.count(count)).room == CLUSTER_MAX_LAMPS / 2u64 - LAMP_FILM_ROWS
+    }
+}
+
+test "a level with as many lamps as rows keeps room for a film" {
+    let l = plain_street(32u32)
+    assert how_many(shown_lamps(mut l, pe_math.vec3(320.0f32, 60.0f32, 320.0f32), true)) == CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS
+    let cues: Vec<LampCue> = []
+    for i in 0u64..LAMP_FILM_ROWS { cues.push(.Add { id: "film$i", light: CueLight { position: pe_math.vec3(i.to_f32(), 4.0f32, 0.0f32), linear_rgb: [1.0f32; 3], lumens: 200.0f32, radius: 8.0f32 } }) }
+    l.direct(cues)?
+    assert l.current.len() == CLUSTER_MAX_LAMPS
+}
+
+test "a city shows the lamps that look largest" {
+    // 4,900 lamps over 1.4 km.
+    let l = plain_street(70u32)
+    let eye = pe_math.vec3(700.0f32, 120.0f32, 700.0f32)
+    let seen = shown_lamps(mut l, eye, true)
+    assert how_many(seen) == CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS && l.report().1 == 4900u64 - how_many(seen)
+    let last = 0.0f32
+    for i in 0u64..4900u64 { if seen[i] is .Some(_) { last = pe_math.f32_max(last, lamp_place(l.sources[i].rest).distance(eye)) } }
+    let full = l.sources[0u64].rest.color_watts[3u64]
+    for i in 0u64..4900u64 {
+        let far = lamp_place(l.sources[i].rest).distance(eye)
+        if seen[i] is .Some(v) {
+            // Near ones have all their light and the last has next to none.
+            assert far >= last * 0.8f32 || v.1 == full
+            assert far <= last - 1.0f32 || v.1 < full * 0.05f32
+        } else { assert far >= last - 1.0e-3f32 }
+    }
+    let _ = l.note_names()
+    let named = 0u64
+    for n in l.names { if !n.id.is_empty() { named += 1u64 } }
+    assert named == how_many(seen)
+}
+
+test "crossing a city moves no lamp and pops none" {
+    let l = plain_street(70u32)
+    let before = shown_lamps(mut l, pe_math.vec3(300.0f32, 120.0f32, 700.0f32), false)
+    let full = l.sources[0u64].rest.color_watts[3u64]
+    let changed = 0u32
+    for step in 1u32..400u32 {
+        let seen = shown_lamps(mut l, pe_math.vec3(300.0f32 + step.to_f32() * 2.0f32, 120.0f32, 700.0f32), false)
+        for i in 0u64..4900u64 {
+            let (a, b) = (before[i] ?? (9999u64, 0.0f32), seen[i] ?? (9999u64, 0.0f32))
+            assert std.f32.abs(a.1 - b.1) < full * 0.15f32
+            if a.0 == b.0 { continue }
+            assert a.0 == 9999u64 || b.0 == 9999u64
+            changed += 1u32
+        }
+        before = move seen
+    }
+    assert changed > 200u32
+}
+
+test "a large lamp far away goes before a small one nearby" {
+    let l = street(70u32, { i: u32, mut s: LampSpec => { if i == 4899u32 { s.light.radius = 400.0f32 } } })
+    assert shown_lamps(mut l, pe_math.vec3(0.0f32, 20.0f32, 0.0f32), true)[4899u64] is .Some(_)
+}
+
+test "a dark lamp takes no row" {
+    let l = street(40u32, { i: u32, mut s: LampSpec => { if i % 2u32 == 0u32 { s.light.lumens = 0.0f32 } } })
+    let seen = shown_lamps(mut l, pe_math.vec3(400.0f32, 60.0f32, 400.0f32), true)
+    assert how_many(seen) == 800u64 && l.report().1 == 0u64
+    for i in 0u64..1600u64 { assert seen[i] is .None || i % 2u64 == 1u64 }
+}
+
+test "a lamp that a mesh names never leaves its row" {
+    let l = street(70u32, { i: u32, mut s: LampSpec => { if i == 7u32 { s.emissive = true } } })
+    // It comes first in the list, whatever its place in the project.
+    assert l.sources[0u64].id == "lamp7"
+    for x in [0.0f32, 700.0f32, 1400.0f32] {
+        let seen = shown_lamps(mut l, pe_math.vec3(x, 60.0f32, 1400.0f32), true)
+        assert seen[0u64] is .Some(_)
+        if seen[0u64] is .Some(v) { assert v.0 == 0u64 }
+    }
+}
+
+test "a film dims a shown lamp and passes over a waiting one" {
+    let l = plain_street(70u32)
+    let seen = shown_lamps(mut l, pe_math.vec3(0.0f32, 30.0f32, 0.0f32), true)
+    let .Some(first) = seen[0u64] else { return }
+    l.direct([.Dim { id: "a", source: "lamp0", dimmer: 0.5f32 }, .Dim { id: "b", source: "lamp4899", dimmer: 0.5f32 }])?
+    assert l.current[first.0].color_watts[3u64] == first.1 * 0.5f32
+    assert seen[4899u64] is .None
+}
+
+test "a lamp takes the axis and the place that its asset gives it" {
+    let spec = LampSpec { light: world.LightSpec { color: "#ffaa44", lumens: 200.0f32, radius: 12.0f32, source: .None, shadow: .None, spot: .Some(world.SpotSpec { direction: [0.0f32, 0.0f32, -1.0f32], inner: 10.0f32, outer: 30.0f32 }), scattering: .None } }
+    let e = LampEntity { id: "lamp", root: "hero", local: pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 2.0f32, 0.0f32)), rest: pe_math.Mat4.identity(), spec: move spec }
+    let l = SceneLamps.new([move e], ProfileSet.none(), false)
+    let half = std.f32.sqrt(0.5f32)
+    let pose = LampPose { translation: pe_math.vec3(1.0f32, 2.0f32, 3.0f32), scale: pe_math.Vec3.splat(2.0f32), rotation: pe_math.Quat.from_array([0.0f32, half, 0.0f32, half]) }
+    assert l.asked.len() == 1u64 && l.asked[0u64] == "hero"
+    l.sample(LampMoment { tick: 0u32, alpha: 0.0f32 }, [pe_math.Vec3.zero()], [.Some(move pose)])
+    let lamp = l.current[0u64]
+    assert lamp_place(lamp).distance(pe_math.vec3(1.0f32, 6.0f32, 1.0f32)) < 1.0e-5f32 && lamp.pos_radius[3u64] == 12.0f32
+    assert pe_math.vec3(lamp.direction[0u64], lamp.direction[1u64], lamp.direction[2u64]).distance(pe_math.vec3(-1.0f32, 0.0f32, 0.0f32)) < 1.0e-5f32
+    assert std.f32.abs(lamp.direction[3u64] - std.f32.sqrt(0.75f32)) < 1.0e-5f32 && lamp.direction[3u64] < lamp.cone[0u64]
+}
+
+test "of more lights than the list holds, those stay that look largest" {
+    let l = SceneLamps.new([], ProfileSet.none(), false)
+    let all: Vec<art.RadianceLight> = []
+    // Distant small ones first, then near large ones past the end of the list.
+    for i in 0u64..CLUSTER_MAX_LAMPS + 10u64 { all.push(art.RadianceLight.point(pe_math.vec3(500.0f32 + i.to_f32() * 2.0f32, 2.0f32, 0.0f32), 2.0f32, pe_math.Vec3.one(), 100.0f32, 0.0f32)) }
+    for i in 0u64..10u64 { all.push(art.RadianceLight.point(pe_math.vec3(i.to_f32(), 2.0f32, 0.0f32), 25.0f32, pe_math.Vec3.one(), 500.0f32, 0.0f32)) }
+    l.override_with(all, [pe_math.vec3(4.0f32, 2.0f32, 0.0f32)])
+    assert l.current.len() == CLUSTER_MAX_LAMPS
+    for i in 0u64..10u64 { assert l.current[CLUSTER_MAX_LAMPS - 10u64 + i].pos_radius == [i.to_f32(), 2.0f32, 0.0f32, 25.0f32] }
+}
+
+test "a flicker keeps its mean and never jumps" {
+    let fire = LampFlicker { amount: 0.4f32, rate: 9.0f32, sway: 0.25f32 }
+    let seed = flicker_seed("hearth3")
+    let (sum, least, most, last): (f64, f32, f32, (f32, pe_math.Vec3)) = (0.0, std.f32.MAX, 0.0f32, fire.at(seed, 100.0))
+    for i in 1u32..60001u32 {
+        let now = fire.at(seed, 100.0 + i.to_f64() / 600.0)
+        // A picture later it has barely changed, for any length of the game.
+        assert std.f32.abs(now.0 - last.0) < 0.03f32 && now.1.distance(last.1) < 0.03f32
+        assert now.1.abs().max_element() <= 0.25f32
+        sum += now.0.to_f64()
+        least = pe_math.f32_min(least, now.0)
+        most = pe_math.f32_max(most, now.0)
+        last = now
+    }
+    assert std.f64.abs(sum / 60000.0 - 1.0) < 0.03 && least < 0.65f32 && most > 1.35f32 && least >= 0.6f32 && most <= 1.4f32
+    assert fire.at(seed, 100.0).0 != fire.at(flicker_seed("hearth4"), 100.0).0
+    assert fire.at(seed, 77.7).0 == fire.at(seed, 77.7).0
+}
+
+/// So many lamps in one place, with their rows.
+priv fn film_set(count: u64) -> SceneLamps {
+    let out: Vec<LampEntity> = []
+    for i in 0u64..count {
+        out.push(LampEntity {
+            id: "lamp$i", root: "root", rest: pe_math.Mat4.identity()
+            spec: LampSpec { light: world.LightSpec { color: "#ffffff", lumens: 60.0f32, radius: 2.0f32, source: .None, shadow: .None, spot: .None, scattering: .None } }
+        })
+    }
+    let l = SceneLamps.new(move out, ProfileSet.none(), false)
+    // All of them have their own row, whatever their number.
+    l.rows = LampRows.new([], false)
+    l.sample(LampMoment { tick: 0u32, alpha: 0.0f32 }, [pe_math.Vec3.zero()], [])
+    l
+}
+
+priv fn key_light() -> CueLight {
+    CueLight { position: pe_math.vec3(1.0f32, 2.0f32, 3.0f32), linear_rgb: [0.2f32, 0.6f32, 1.0f32], radius: 8.0f32, lumens: 100.0f32, scattering: 0.5f32 }
+}
+
+priv fn refuses(mut l: SceneLamps, move cue: LampCue) -> bool {
+    l.direct([move cue]) catch { _ => return true }
+    false
+}
+
+test "a dimmer uses no slot and a key light cannot displace the last lamp" {
+    let last = CLUSTER_MAX_LAMPS - 1u64
+    let l = film_set(CLUSTER_MAX_LAMPS)
+    let full = l.current[last].color_watts[3u64]
+    assert refuses(mut l, .Add { id: "key", light: key_light() })
+    assert l.current.len() == CLUSTER_MAX_LAMPS
+    l.direct([.Dim { id: "fade", source: "lamp$last", dimmer: 0.25f32 }])?
+    assert l.current[last].color_watts[3u64] == full * 0.25f32
+    for i in 0u64..last { assert l.current[i].color_watts[3u64] == full }
+    assert l.film_slots([i for i in 0u32..1024u32]).is_empty()
+}
+
+test "an added light is known by the last slot" {
+    let last = CLUSTER_MAX_LAMPS - 1u64
+    let l = film_set(last)
+    l.direct([.Add { id: "key", light: key_light() }])?
+    let named = l.film_slots([last.to_u32()])
+    assert named.len() == 1u64 && named[0u64] == "key"
+    assert l.film_slots([i for i in 0u32..1023u32]).is_empty()
+    let lamp = l.current[last]
+    assert lamp.pos_radius == [1.0f32, 2.0f32, 3.0f32, 8.0f32] && lamp.cone[1u64] == 0.5f32
+    assert lamp.color_watts[0u64] == 0.2f32 && lamp.color_watts[1u64] == 0.6f32 && lamp.color_watts[2u64] == 1.0f32
+}
+
+test "a game places what rides on its camera and goes on without the rest" {
+    let l = film_set(2u64)
+    let full = l.current[0u64].color_watts[3u64]
+    // To the right of a camera that looks along X is Z.
+    let view = pe_math.Mat4.from_cols(pe_math.vec4(0.0f32, 0.0f32, -1.0f32, 0.0f32), pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32), pe_math.vec4(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(-3.0f32, -2.0f32, 1.0f32, 1.0f32))
+    let cone = world.SpotSpec { direction: [0.0f32, 0.0f32, -1.0f32], inner: 10.0f32, outer: 20.0f32 }
+    let (held, lost) = (key_light(), key_light())
+    held.camera_relative = true
+    held.target = .Some(pe_math.vec3(4.0f32, 4.0f32, 9.0f32))
+    held.spot = .Some(cone.clone())
+    // One points at its own place, and one dims a lamp that isn't there.
+    lost.target = .Some(pe_math.vec3(1.0f32, 2.0f32, 3.0f32))
+    lost.spot = .Some(move cone)
+    l.direct_live([.Add { id: "held", light: move held }, .Add { id: "lost", light: move lost }, .Dim { id: "a", source: "lamp1", dimmer: 0.25f32 }, .Dim { id: "b", source: "nothing", dimmer: 0.25f32 }], view)?
+    assert l.current.len() == 3u64
+    let d = l.current[2u64].direction
+    assert lamp_place(l.current[2u64]).distance(pe_math.Vec3.splat(4.0f32)) < 1.0e-5f32
+    assert pe_math.vec3(d[0u64], d[1u64], d[2u64]).distance(pe_math.vec3(0.0f32, 0.0f32, 1.0f32)) < 1.0e-5f32
+    assert l.current[0u64].color_watts[3u64] == full && l.current[1u64].color_watts[3u64] == full * 0.25f32
+    let crowded = film_set(CLUSTER_MAX_LAMPS)
+    crowded.direct_live([.Add { id: "key", light: key_light() }], view)?
+    assert crowded.current.len() == CLUSTER_MAX_LAMPS
+}
+
+test "a film may dim and add many lights, however far away" {
+    let l = film_set(24u64)
+    let full = l.current[0u64].color_watts[3u64]
+    let cues: Vec<LampCue> = []
+    for i in 0u32..20u32 { cues.push(.Dim { id: "dim$i", source: "lamp$i", dimmer: 0.5f32 }) }
+    for i in 0u32..12u32 {
+        cues.push(.Add { id: "add$i", light: CueLight { position: pe_math.vec3(50000.0f32 + i.to_f32(), 25000.0f32, -80000.0f32), linear_rgb: [1.0f32, 0.8f32, 0.6f32], lumens: 300.0f32, radius: 10.0f32 } })
+    }
+    l.direct(cues)?
+    assert l.current.len() == 36u64
+    for i in 0u64..20u64 { assert l.current[i].color_watts[3u64] == full * 0.5f32 }
+    assert l.current[24u64].pos_radius == [50000.0f32, 25000.0f32, -80000.0f32, 10.0f32]
+    // A place without a number, a name twice, and the same lamp twice are refused.
+    let few = film_set(1u64)
+    let bad = key_light()
+    bad.position.x = std.f32.NAN
+    assert refuses(mut few, .Add { id: "nan", light: move bad })
+    let twice = film_set(1u64)
+    let refused = false
+    twice.direct([.Dim { id: "a", source: "lamp0", dimmer: 0.5f32 }, .Dim { id: "b", source: "lamp0", dimmer: 0.5f32 }]) catch { _ => refused = true }
+    assert refused && refuses(mut few, .Dim { id: "c", source: "nothing", dimmer: 1.0f32 })
+}

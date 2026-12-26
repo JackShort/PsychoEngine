@@ -1,0 +1,471 @@
+namespace pe_render
+
+// The town below is made up the same way in Rust, and every number that ends in `DIGEST` comes from
+// running commit 01d63e8e of the Rust renderer on it.
+
+/// A tree that a cell places: a root that may carry the lamp itself, or something under it that does.
+priv struct TownRoot {
+    id: str
+    at: LampPose
+    /// 0 has a driver and 1 a body that stands still
+    kind: u32
+    child: Option<LampPose>
+    spec: LampSpec
+}
+
+priv struct TownCell {
+    cell: world.CellCoord
+    roots: Vec<TownRoot>
+}
+
+priv struct Town {
+    cells: Vec<TownCell>
+    /// The cell and the number in it of every root, by its name
+    homes: pe_codec.SortedMap<(u64, u64)>
+}
+
+priv fn cell_at(x: i32, z: i32) -> world.CellCoord { world.CellCoord.new(x, 0i32, z) }
+
+priv fn name_hash(s: str) -> u32 { flicker_seed(s) >> 4u32 }
+
+priv fn Town.new() -> Town {
+    let t = Town { cells: [], homes: pe_codec.SortedMap.new<(u64, u64)>() }
+    for x in -14i32..31i32 {
+        for z in -5i32..6i32 {
+            let r = TestRng { seed: ((x + 100i32) * 1000i32 + z + 50i32).to_u32().wrapping_mul(7919u32) }
+            for _ in 0u32..8u32 { let _ = r.next() }
+            let c = TownCell { cell: cell_at(x, z), roots: [] }
+            for k in 0u32..r.one(6u32) {
+                let at = test_place(mut r, 16.0f32)
+                at.translation.y *= 0.25f32
+                let kind = r.one(6u32)
+                let child: Option<LampPose> = .None
+                if r.one(4u32) == 0u32 { child = .Some(test_place(mut r, 2.0f32)) }
+                let _ = t.homes.insert("c${x}_${z}_$k", (t.cells.len(), c.roots.len()))
+                c.roots.push(TownRoot { id: "c${x}_${z}_$k", at: move at, kind, child: move child, spec: test_light(mut r) })
+            }
+            t.cells.push(move c)
+        }
+    }
+    t
+}
+
+priv fn Town.cell(t: Town, c: world.CellCoord) -> Option<u64> {
+    if c.x < -14i32 || c.x > 30i32 || c.z < -5i32 || c.z > 5i32 || c.y != 0i32 { return .None }
+    .Some(((c.x + 14i32) * 11i32 + c.z + 5i32).to_u64())
+}
+
+priv fn standing(p: LampPose, up: f32) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(p.scale, p.rotation.normalize(), pe_math.vec3(p.translation.x, p.translation.y + up, p.translation.z))
+}
+
+impl LampCellSource for Town {
+    fn lamps(w: Town, cell: world.CellCoord) -> Option<Vec<PlacedLamp>> {
+        let .Some(at) = w.cell(cell) else { return .None }
+        let out: Vec<PlacedLamp> = []
+        for i in 0u64..w.cells[at].roots.len() {
+            let r = w.cells[at].roots[i]
+            let lamp = PlacedLamp { id: r.id.clone(), root: r.id.clone(), rest: standing(r.at, 0.5f32), still: r.kind != 0u32, spec: r.spec.clone() }
+            if r.kind < 2u32 { lamp.controller = .Some(r.id.clone()) }
+            if r.child is .Some(child) {
+                lamp.id = "${r.id}l"
+                let local = standing(child, 0.0f32)
+                lamp.rest = lamp.rest.mul_mat4(local)
+                lamp.relative = local.mul_mat4(pe_math.Mat4.identity())
+            }
+            out.push(move lamp)
+        }
+        .Some(out)
+    }
+    fn cached(_w: Town, cell: world.CellCoord) -> bool { cell.x % 3i32 != 0i32 }
+    fn home(w: Town, id: str) -> Option<world.CellCoord> {
+        let .Some(found) = w.homes.get_view(id) else { return .None }
+        let (cell, _) = found.to_owned()
+        .Some(w.cells[cell].cell)
+    }
+}
+
+/// The live set around a focus that flies along X.
+priv struct TownStream {
+    live: world.StreamLive
+    focus: f32
+}
+
+priv fn TownStream.step(mut s: TownStream, t: Town, tick: u32) {
+    let at = std.f32.round(s.focus / 32.0f32).to_i32()
+    let (changed, loads) = (0u32, 0u32)
+    let kept: Vec<world.LevelResident> = []
+    for c in s.live.cells {
+        if std.num.max(c.cell.x - at, at - c.cell.x) > 3i32 {
+            s.live.released.push(world.LevelDeparture { cell: c.cell, tick, reason: "away" })
+            changed += 1u32
+        } else { kept.push(c) }
+    }
+    s.live.cells = move kept
+    while s.live.released.len() > 16u64 { let _ = s.live.released.remove(0u64) catch { _ => break } }
+    for d in [0i32, -1i32, 1i32, -2i32, 2i32] {
+        for z in [0i32, -1i32, 1i32] {
+            let c = cell_at(at + d, z)
+            if loads >= 2u32 || t.cell(c) is .None || s.live.is_resident(c) { continue }
+            let i = 0u64
+            while i < s.live.cells.len() && world.cell_cmp(s.live.cells[i].cell, c) == .Less { i += 1u64 }
+            s.live.cells.insert(i, world.LevelResident { cell: c, since: tick }) catch { _ => {} }
+            loads += 1u32
+        }
+    }
+    if changed + loads > 0u32 { s.live.changes += 1u32 }
+    if std.num.max(at - s.live.origin.x, s.live.origin.x - at) > 2i32 {
+        s.live.origin = cell_at(at, 0i32)
+        s.live.rebases += 1u32
+    }
+    s.live.absent.clear()
+    s.live.visitors.clear()
+    for i in 0u64..t.homes.len() {
+        let id = t.homes.keys_view()[i]
+        let .Some(home) = t.homes.val_at_view(i) else { continue }
+        let c = t.cells[home.0].cell
+        let h = name_hash(id) + tick / 40u32
+        if s.live.is_resident(c) {
+            if h % 5u32 == 0u32 { s.live.absent.push(id.clone()) }
+        } else if std.num.max(c.x - at, at - c.x) < 6i32 && h % 7u32 == 0u32 { s.live.visitors.push(id.clone()) }
+    }
+}
+
+priv fn TownStream.pose(s: TownStream, t: Town, id: str, tick: u32) -> Option<LampPose> {
+    let h = name_hash(id)
+    if s.live.absent.contains(id) || h % 11u32 == 0u32 { return .None }
+    let .Some(home) = t.homes.get_view(id) else { return .None }
+    let (cell, i) = home.to_owned()
+    let frame = cell_frame(t.cells[cell].cell, s.live.origin, 32u32)
+    let at = t.cells[cell].roots[i].at.copy_of()
+    let p = at.translation
+    at.translation = pe_math.vec3(p.x + frame.x + (tick % 100u32).to_f32() * 0.0625f32, p.y + frame.y, p.z + frame.z)
+    at.visible = h % 9u32 != 0u32
+    if h % 5u32 == 1u32 {
+        let r = TestRng { seed: h ^ tick / 60u32 }
+        at.light = .Some(test_light(mut r))
+    }
+    .Some(at)
+}
+
+/// Lamps of a town that streams by. Answers with the most lamps, distant ones and tables at once, how
+/// often the frame moved, and the digest.
+priv fn flight_digest(shared: u64, ticks: u32, whole: bool, seed: u32) -> str needs { std.test.Asserts } {
+    let t = Town.new()
+    let lamps = SceneLamps.new([], ProfileSet.none(), true)
+    lamps.cells = LampCells.new(test_profiles(), shared)
+    let s = TownStream { live: world.StreamLive.new(cell_at(0i32, 0i32)), focus: 0.0f32 }
+    s.live.cells.clear()
+    let (d, r) = (TestDigest {}, TestRng { seed })
+    let tick = 1u32
+    let most = [0u64; 3]
+    let tables = ReachTables.new()
+    for f in 0u32..ticks {
+        tick += if f % 97u32 == 96u32 { 100u32 } else { r.one(3u32) }
+        if f % 131u32 == 130u32 { tick -= 30u32 }
+        s.focus = f.to_f32() * 1.25f32
+        s.step(t, tick)
+        let origin = s.live.origin
+        let _ = lamps.cells.enter(1u64)
+        let at = std.f32.round(s.focus / 32.0f32).to_i32()
+        if f > 20u32 && f % 3u32 == 0u32 {
+            let ring: Vec<world.CellCoord> = []
+            for z in -4i32..5i32 { for x in -7i32..8i32 { if t.cell(cell_at(at + x, z)) is .Some(_) { ring.push(cell_at(at + x, z)) } } }
+            for c in ring {
+                if !lamps.cells.learn(t, c) { continue }
+                let w = TestRng { seed: (c.x * 31i32 + c.z * 7i32 + 9000i32).to_u32() }
+                lamps.cells.enclose(c, test_walls(mut w, 16.0f32))
+            }
+            lamps.cells.around(ring, { c: world.CellCoord => std.num.max(c.x - at, at - c.x) < 9i32 })
+        }
+        if f > 20u32 { d.word(if lamps.cells.reach(170.0f32, 40.0f32, whole, f.to_f64() * 16.5) { 1u32 } else { 0u32 }) }
+        let sound = true
+        let shift = lamps.sync(t, LampRegion { world: 1u64, key: "${s.live.changes}-${tick / 40u32}", size: 32u32 }, s.live, tick) catch { _ => {
+            sound = false
+            pe_math.Vec3.zero()
+        } }
+        assert sound
+        d.real(shift.x)
+        d.real(shift.y)
+        d.real(shift.z)
+        let here = s.focus - origin.x.to_f32() * 32.0f32
+        let eyes: Vec<pe_math.Vec3> = []
+        eyes.push(pe_math.vec3(if f % 4u32 == 0u32 { here } else { here + 0.001f32 }, 6.0f32, 2.0f32))
+        if f % 50u32 > 40u32 { eyes.push(pe_math.vec3(here - 60.0f32, 9.0f32, 9.0f32)) }
+        let poses: Vec<Option<LampPose>> = []
+        for id in lamps.asked { poses.push(s.pose(t, id, tick)) }
+        for _ in 0u32..(if f % 10u32 == 9u32 { 3u32 } else { 1u32 }) {
+            lamps.sample(LampMoment { tick, alpha: r.unit(), whole }, eyes, poses)
+            note_rows(lamps, mut d)
+            note_test_names(mut lamps, mut d)
+        }
+        lamps.cells.write_tables(mut tables)
+        for row in tables.rows { d.word(row) }
+        for i in 0u64..tables.written.len() {
+            d.word(tables.written[i])
+            for k in 0u64..REACH_WORDS { d.word(tables.words[i * REACH_WORDS + k]) }
+        }
+        let report = lamps.cells.report()
+        for v in [report.lamps, report.distant, report.enclosed, report.room, report.without_room] { d.word(v.to_u32()) }
+        most = [std.num.max(most[0u64], report.lamps), std.num.max(most[1u64], report.distant), std.num.max(most[2u64], report.enclosed)]
+    }
+    "${most[0u64]} ${most[1u64]} ${most[2u64]} ${s.live.rebases} ${d.sum}"
+}
+
+test "the lamps of a town that streams by have the bits of the Rust version" {
+    std.test.assert_eq("many", flight_digest(10u64, 700u32, false, 21u32), "213 127 85 9 3088316470756193856")
+    std.test.assert_eq("few", flight_digest(960u64, 700u32, false, 22u32), "159 27 18 9 12665923018020500355")
+    std.test.assert_eq("whole", flight_digest(960u64, 300u32, true, 23u32), "151 28 16 4 10780821115978373585")
+}
+
+/// Cells that hold nothing but so many plain lamps each, on ground without anything on it.
+priv struct Posts { count: u32 }
+
+priv fn lamp_post() -> LampSpec {
+    LampSpec { light: world.LightSpec { color: "#ffffff", lumens: 100.0f32, radius: 8.0f32, source: .None, shadow: .Some(.Map), spot: .None, scattering: .None } }
+}
+
+/// The light of one at its brightest.
+priv fn post_light() -> f32 { lit_at(lamp_post(), pe_math.Mat4.identity(), .None).color_watts[3u64] }
+
+impl LampCellSource for Posts {
+    fn lamps(w: Posts, cell: world.CellCoord) -> Option<Vec<PlacedLamp>> {
+        if cell.x < -14i32 || cell.x > 30i32 || cell.z < -4i32 || cell.z > 4i32 { return .None }
+        let r = TestRng { seed: ((cell.x + 50i32) * 100i32 + cell.z + 50i32).to_u32().wrapping_mul(7919u32) }
+        for _ in 0u32..8u32 { let _ = r.next() }
+        let out: Vec<PlacedLamp> = []
+        for k in 0u32..w.count {
+            let id = "p${cell.x}_${cell.z}_$k"
+            let (x, z) = (r.span(-14.0f32, 14.0f32), r.span(-14.0f32, 14.0f32))
+            out.push(PlacedLamp { id: id.clone(), root: move id, rest: pe_math.Mat4.from_translation(pe_math.vec3(x, 3.0f32, z)), spec: lamp_post() })
+        }
+        .Some(out)
+    }
+    fn cached(_w: Posts, _cell: world.CellCoord) -> bool { true }
+    fn home(_w: Posts, _id: str) -> Option<world.CellCoord> { .None }
+}
+
+/// A flight past the lamps of every cell, two thirds of a metre in every tick.
+priv struct Flight {
+    posts: Posts
+    town: Town
+    stream: TownStream
+    tick: u32 = 0u32
+}
+
+/// `opening` cells are live from the start.
+priv fn Flight.new(count: u32) -> Flight {
+    let town = Town.new()
+    town.homes = pe_codec.SortedMap.new<(u64, u64)>()
+    let stream = TownStream { live: world.StreamLive.new(cell_at(0i32, 0i32)), focus: 0.0f32 }
+    for _ in 0u32..10u32 { stream.step(town, 0u32) }
+    Flight { posts: Posts { count }, town: move town, stream: move stream }
+}
+
+priv fn Flight.step(mut f: Flight) {
+    f.tick += 1u32
+    f.stream.focus += 2.0f32 / 3.0f32
+    f.stream.step(f.town, f.tick)
+}
+
+priv fn Flight.eye(f: Flight) -> pe_math.Vec3 { pe_math.vec3(f.stream.focus - f.stream.live.origin.x.to_f32() * 32.0f32, 3.0f32, 0.0f32) }
+
+priv fn flight_lamps() -> SceneLamps { SceneLamps.new([], ProfileSet.none(), true) }
+
+/// Lets the lamps know the cells around the flight, each under a roof. Answers with how far they may
+/// shine.
+priv fn Flight.far(f: Flight, mut lamps: SceneLamps) -> f32 {
+    let _ = lamps.cells.enter(1u64)
+    let at = std.f32.round(f.stream.focus / 32.0f32).to_i32()
+    let ring: Vec<world.CellCoord> = []
+    for z in -4i32..5i32 { for x in -12i32..13i32 { if at + x >= -14i32 && at + x <= 30i32 { ring.push(cell_at(at + x, z)) } } }
+    let roof: Vec<LampWall> = []
+    if LampWall.new(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 40.0f32, 0.0f32)), pe_math.vec3(-16.0f32, -34.0f32, -16.0f32), pe_math.vec3(16.0f32, 0.0f32, 16.0f32)) is .Some(w) { roof.push(w) }
+    for c in ring { if lamps.cells.learn(f.posts, c) { lamps.cells.enclose(c, roof) } }
+    lamps.cells.around(ring, { c: world.CellCoord => std.num.max(c.x - at, at - c.x) <= 12i32 })
+    let metres = 11.0f32 * 32.0f32 + 16.0f32 - std.f32.abs(f.stream.focus - at.to_f32() * 32.0f32)
+    let _ = lamps.cells.reach(metres, 40.0f32, true, 0.0)
+    metres
+}
+
+/// Row, place in the world and light of a lamp.
+@derive(Copy, Eq)
+priv struct Seen {
+    row: u64
+    at: pe_math.Vec3
+    light: f32
+}
+
+priv fn Flight.look(f: Flight, mut lamps: SceneLamps, eye: pe_math.Vec3, whole: bool) -> pe_codec.SortedMap<Seen> needs { std.test.Asserts } {
+    let sound = true
+    let _ = lamps.sync(f.posts, LampRegion { world: 1u64, key: "k${f.stream.live.changes}", size: 32u32 }, f.stream.live, f.tick) catch { _ => {
+        sound = false
+        pe_math.Vec3.zero()
+    } }
+    lamps.sample(LampMoment { tick: f.tick, alpha: 1.0f32, whole }, [eye], [])
+    assert sound && lamps.current.len() <= CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS
+    let _ = lamps.note_names()
+    let out = pe_codec.SortedMap.new<Seen>()
+    for i in 0u64..lamps.current.len() {
+        if lamps.names[i].id.is_empty() { continue }
+        let at = lamp_place(lamps.current[i])
+        at.x += f.stream.live.origin.x.to_f32() * 32.0f32
+        let _ = out.insert(lamps.names[i].id.clone(), Seen { row: i, at, light: lamps.current[i].color_watts[3u64] })
+    }
+    out
+}
+
+priv fn seen_light(all: pe_codec.SortedMap<Seen>, id: str) -> f32 {
+    if all.get_view(id) is .Some(v) { v.light } else { 0.0f32 }
+}
+
+/// The largest change of a lamp's light between two pictures.
+priv fn largest_step(a: pe_codec.SortedMap<Seen>, b: pe_codec.SortedMap<Seen>) -> f32 {
+    let most = 0.0f32
+    for id in a.keys_view() { most = pe_math.f32_max(most, std.f32.abs(seen_light(a, id) - seen_light(b, id))) }
+    for id in b.keys_view() { most = pe_math.f32_max(most, std.f32.abs(seen_light(a, id) - seen_light(b, id))) }
+    most
+}
+
+/// Whether no lamp of both pictures has another row or place.
+priv fn all_stay(a: pe_codec.SortedMap<Seen>, b: pe_codec.SortedMap<Seen>) -> bool {
+    for i in 0u64..a.len() {
+        let .Some(before) = a.val_at_view(i) else { return false }
+        let .Some(now) = b.get_view(a.keys_view()[i]) else { continue }
+        if before.row != now.row || !(before.at.distance(now.at) < 0.01f32) { return false }
+    }
+    true
+}
+
+test "lamps of live cells keep their row and come and go without a jump" {
+    let f = Flight.new(2u32)
+    let (lamps, film) = (flight_lamps(), flight_lamps())
+    let last = f.look(mut lamps, f.eye(), true)
+    let full = post_light()
+    assert last.len() > 10u64
+    for i in 0u64..last.len() { if last.val_at_view(i) is .Some(v) { assert v.light == full } }
+    for tick in 0u32..300u32 {
+        f.step()
+        let now = f.look(mut lamps, f.eye(), true)
+        // A film looks at every other tick or fewer.
+        if tick % 5u32 == 0u32 { assert largest_step(f.look(mut film, f.eye(), true), now) < 1.0e-3f32 }
+        for c in f.stream.live.cells { for k in 0u32..2u32 { assert now.contains("p${c.cell.x}_${c.cell.z}_$k") || c.cell.x < -14i32 } }
+        assert largest_step(last, now) <= full / CELL_HANDOVER.to_f32() * 1.01f32
+        assert all_stay(last, now)
+        last = move now
+    }
+    assert f.stream.live.rebases >= 2u32
+    // A picture of this moment alone shows the same lamps that are not on their way.
+    let still = flight_lamps()
+    assert largest_step(f.look(mut still, f.eye(), true), last) < full / 12.0f32
+}
+
+test "distant lamps rest while the eye moves a little" {
+    let f = Flight.new(40u32)
+    let full = post_light()
+    let lamps = flight_lamps()
+    let _ = f.far(mut lamps)
+    let start = f.eye()
+    let last = f.look(mut lamps, start, false)
+    // A camera that stands still differs in its last digits.
+    let near = f.look(mut lamps, start.scale(1.0f32 + std.f32.EPSILON).add(pe_math.Vec3.splat(1.0e-5f32)), false)
+    assert largest_step(last, near) == 0.0f32 && all_stay(last, near)
+    let changes = 0u32
+    for step in 1u32..401u32 {
+        let eye = start.add(pe_math.vec3(step.to_f32() * 0.02f32, 0.0f32, 0.0f32))
+        let now = f.look(mut lamps, eye, false)
+        let jump = largest_step(last, now)
+        if jump > 0.0f32 { changes += 1u32 }
+        assert jump < full * 0.09f32
+        // A still sees from its own eye, whatever came before.
+        if step % 100u32 == 0u32 {
+            let still = flight_lamps()
+            let _ = f.far(mut still)
+            assert largest_step(f.look(mut still, eye, true), f.look(mut lamps, eye, true)) == 0.0f32
+        }
+        last = move now
+    }
+    assert changes >= 8u32 && changes <= 80u32
+}
+
+test "placed lamps shine past the live cells" {
+    let f = Flight.new(1u32)
+    let full = post_light()
+    let lamps = flight_lamps()
+    let metres = f.far(mut lamps)
+    let last = f.look(mut lamps, f.eye(), true)
+    let distant = 0u64
+    let tables = ReachTables.new()
+    for tick in 0u32..240u32 {
+        f.step()
+        let _ = f.far(mut lamps)
+        let now = f.look(mut lamps, f.eye(), true)
+        let hero = pe_math.vec3(f.stream.focus, 3.0f32, 0.0f32)
+        for i in 0u64..now.len() { if now.val_at_view(i) is .Some(v) { assert v.light == full || v.at.distance(hero) >= 0.8f32 * metres } }
+        assert largest_step(last, now) < full / 35.0f32 && all_stay(last, now)
+        // Shadow maps are for lamps of live cells, and every other one shines from under its roof.
+        lamps.cells.write_tables(mut tables)
+        let maps = 0u64
+        for i in 0u64..lamps.names.len() {
+            if lamps.names[i].id.is_empty() { continue }
+            let mapped = lamps.names[i].mode == .Map
+            if mapped { maps += 1u64 }
+            // One whose cell was just released has both.
+            assert mapped || tables.rows.contains(i.to_u32())
+        }
+        for c in f.stream.live.cells {
+            let of_cell = lamps.cells.row_of("p${c.cell.x}_${c.cell.z}_0")
+            assert of_cell is .Some(_)
+            if of_cell is .Some(row) { assert lamps.names[row].mode == .Map && !tables.rows.contains(row.to_u32()) }
+        }
+        distant = std.num.max(distant, now.len() - maps)
+        // A table is written once.
+        assert tick == 0u32 || tables.written.len() < 12u64
+        lamps.cells.write_tables(mut tables)
+        assert tables.written.is_empty() && tables.words.is_empty()
+        if tick % 40u32 == 0u32 {
+            let film = flight_lamps()
+            let _ = f.far(mut film)
+            assert largest_step(f.look(mut film, f.eye(), true), now) == 0.0f32
+        }
+        last = move now
+    }
+    assert distant > 100u64
+    let report = lamps.cells.report()
+    assert report.lamps == last.len() && report.distant > 100u64 && report.without_room == 0u64
+}
+
+test "a full list of lamps does not dim when a cell arrives" {
+    let f = Flight.new(40u32)
+    let full = post_light()
+    let lamps = flight_lamps()
+    let last = pe_codec.SortedMap.new<Seen>()
+    for tick in 0u32..150u32 {
+        let _ = f.far(mut lamps)
+        let now = f.look(mut lamps, f.eye(), true)
+        let hero = pe_math.vec3(f.stream.focus, 3.0f32, 0.0f32)
+        let end = 0.0f32
+        for i in 0u64..now.len() { if now.val_at_view(i) is .Some(v) { end = pe_math.f32_max(end, v.at.distance(hero)) } }
+        // The flight and the end of the list each move by 40 m in 60 ticks.
+        assert tick == 0u32 || largest_step(last, now) < full * 1.05f32 * 2.0f32 * (40.0f32 / 60.0f32) / (end * CELLS_EDGE)
+        last = move now
+        f.step()
+    }
+}
+
+test "a full list keeps the nearest lamps and dims the last" {
+    let f = Flight.new(130u32)
+    let lamps = flight_lamps()
+    let last = f.look(mut lamps, f.eye(), true)
+    assert last.len() == CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS && lamps.cells.report().without_room > 100u64
+    // Until new cells arrive, what enters and leaves the list is dark.
+    for _ in 0u32..10u32 {
+        f.step()
+        let now = f.look(mut lamps, f.eye(), true)
+        for id in now.keys_view() { assert last.contains(id) || seen_light(now, id) < 0.3f32 }
+        last = move now
+    }
+    let maps = 0u64
+    for n in lamps.names { if n.mode == .Map { maps += 1u64 } }
+    assert maps == last.len()
+}
