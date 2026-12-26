@@ -1,0 +1,62 @@
+/// Which files belong to a project, what they may be called, and what can be wrong with them.
+namespace pe_project
+
+/// The files of a project: those that the Rust version watches (`crates/engine/src/source.rs`), and
+/// `.venom` scripts. Reading, saving and looking for changes from outside all go by these two lists.
+pub const SINGLE_FILES: [str; 5] = ["game.json", "game.lock", "ui/game.jsx", "ui/game.css", "ui/config.json"]
+
+/// The rest of a project's files, by folder and ending. Subfolders do not count.
+pub const FILE_KINDS: [(str, str); 10] = [
+    ("scenes", ".scene.json"), ("kits", ".json"), ("scripts", ".psy"), ("scripts", ".venom"), ("routes", ".json"),
+    ("documents", ".json"), ("assets", ".asset.json"), ("material-functions", ".json"), ("materials", ".json"),
+    ("material-instances", ".json"),
+]
+
+/// Something wrong with a file of a project. `path` is the one inside the project.
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: str
+    pub path: str
+    pub message: str
+}
+
+pub fn Fault.new(code: str, path: str, message: str) -> Fault {
+    Fault { code: code.clone(), path: path.clone(), message: message.clone() }
+}
+
+/// With the reason that the system gave.
+pub fn Fault.of_disk(code: str, path: str, e: std.sys.IoError) -> Fault {
+    Fault.new(code, path, e.kind.message())
+}
+
+/// Adds a fault unless the same one is there. A folder with two kinds of files is looked at twice.
+priv fn note(mut faults: Vec<Fault>, move fault: Fault) {
+    if !faults.contains(fault) { faults.push(move fault) }
+}
+
+/// The ID in a file's path (`main` of `scenes/main.scene.json`), or none if no project has such a
+/// file. The single files have no ID and give an empty one.
+pub fn id_in(path: str) -> Option<str> {
+    for i in 0u64..SINGLE_FILES.len() { if SINGLE_FILES[i] == path { return .Some("") } }
+    for i in 0u64..FILE_KINDS.len() {
+        let start = "${FILE_KINDS[i].0}/"
+        let ending = FILE_KINDS[i].1
+        if !path.starts_with(start) || !path.ends_with(ending) || path.len() < start.len() + ending.len() { continue }
+        let id = path[start.len()..(path.len() - ending.len())].to_owned()
+        if world.valid_id(id) { return .Some(move id) }
+    }
+    .None
+}
+
+/// Names that belong to a device on Windows, whatever follows their first dot. A project is made on
+/// one system and opened on another, so no system may make such a file.
+pub fn is_device_name(id: str) -> bool {
+    let b: [u8] = id
+    let end = 0u64
+    while end < b.len() && b[end] != 46u8 { end += 1u64 }
+    let stem = std.text.ascii_lower_str(id[0u64..end])
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    if stem.len() != 4u64 || !(stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    let last = stem.byte(3u64)
+    last >= 48u8 && last <= 57u8
+}

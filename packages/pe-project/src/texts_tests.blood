@@ -1,0 +1,217 @@
+/// Projects on the disk and back into texts: the six of this repository, one in a folder with
+/// spaces and letters of other languages, and broken ones.
+namespace pe_project
+
+const PROJECTS: [str; 6] = [
+    "tests/fixtures/bell-yard", "tests/fixtures/first-game", "examples/periastron",
+    "examples/after-hours", "examples/low-signal", "examples/witchlight",
+]
+
+const GAME: str = "{\n  \"id\": \"small\",\n  \"scene\": \"main\",\n  \"rules\": \"game\",\n  \"nobodyKnowsThis\": 1.50\n}\n"
+const SCENE: str = "{\n  \"entities\": []\n}\n"
+
+fn put(root: str, path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let full = "${root}/${path}"
+    let folder = std.path.parent(full) catch { _ => root.clone() }
+    assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    assert (try std.sys.Fs.write(full, std.bytes.of_str(text))).is_ok()
+}
+
+fn put_small(root: str) needs { std.sys.Fs, std.test.Asserts } {
+    put(root, "game.json", GAME)
+    put(root, "scenes/main.scene.json", SCENE)
+    put(root, "scripts/game.venom", "// nothing")
+}
+
+/// One line for each fault: its code and its path. Nothing for a project that can be read.
+fn faults_of(root: str) -> str needs { std.sys.Fs } {
+    let .Err(faults) = ProjectFiles.read(root) else { return "" }
+    let out = ""
+    for i in 0u64..faults.len() { out = "${out}${faults[i].code} ${faults[i].path}\n" }
+    out
+}
+
+test "every file of the six projects is read, and none counts as changed" {
+    provide { std.sys.SystemFs } {
+        let files: [u64; 6] = [9u64, 7u64, 23u64, 35u64, 32u64, 29u64]
+        for i in 0u64..PROJECTS.len() {
+            std.test.assert_eq(PROJECTS[i], faults_of(PROJECTS[i]), "")
+            let .Ok(p) = ProjectFiles.read(PROJECTS[i]) else { assert false; return }
+            std.test.assert_eq(PROJECTS[i], p.files.len(), files[i])
+            assert p.changed().is_empty()
+        }
+    }
+}
+
+test "every JSON file of the six projects is written as it was" {
+    provide { std.sys.SystemFs } {
+        let seen = 0u64
+        for i in 0u64..PROJECTS.len() {
+            let .Ok(p) = ProjectFiles.read(PROJECTS[i]) else { assert false; return }
+            for j in 0u64..p.files.len() {
+                let .Some(path) = p.files.key_at(j) else { assert false; return }
+                let .Some(file) = p.files.val_at_view(j) else { assert false; return }
+                if !path.ends_with(".json") && path != "game.lock" { continue }
+                let .Ok(v) = p.json(path) else { assert false; return }
+                // Not `assert_eq`: a scene has up to 750,000 characters
+                if json_text(v)? != file.text { std.test.assert_eq("written otherwise", "${PROJECTS[i]}/${path}", "") }
+                seen += 1u64
+            }
+        }
+        // 114 JSON files and 5 `game.lock`
+        assert seen == 119u64
+    }
+}
+
+test "a folder with spaces and letters of other languages is a project like any other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${std.r#test.TempDir.path(dir)}/Mein Spiel \u{fc} \u{65e5}\u{672c}"
+        put_small(root)
+        put(root, "README.md", "not a part of the project")
+        put(root, "assets/data/0123.model", "neither is this")
+        std.test.assert_eq("faults", faults_of(root), "")
+        let .Ok(p) = ProjectFiles.read(root) else { assert false; return }
+        assert p.files.len() == 3u64
+        assert p.files.get_view("game.json") is .Some(f) && f.text == GAME
+    }
+}
+
+test "a path of more than 260 characters is no trouble" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        for _ in 0u64..6u64 { root = "${root}/a folder whose name alone has fifty characters in it" }
+        assert root.len() > 300u64
+        put_small(root)
+        std.test.assert_eq("faults", faults_of(root), "")
+    }
+}
+
+test "what is wrong with a project is said with its path, all of it at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+
+        assert faults_of("${base}/nowhere").starts_with("not_a_project ")
+        assert (try std.sys.Fs.make_dir_all("${base}/empty")).is_ok()
+        assert faults_of("${base}/empty").starts_with("not_a_project ")
+
+        let root = "${base}/broken"
+        put_small(root)
+        put(root, "ui/game.jsx", "")
+        put(root, "routes/cut.json", "{\n  \"ticks\": ")
+        put(root, "routes/list.json", "[]")
+        put(root, "routes/marked.json", "\u{feff}{}")
+        put(root, "routes/two words.json", "{}")
+        assert (try std.sys.Fs.write("${root}/kits.json", std.bytes.of_str("{}"))).is_ok()
+        let no_text: Vec<u8> = [255u8, 254u8]
+        assert (try std.sys.Fs.write("${root}/scripts/bytes.venom", no_text)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/documents/folder.json")).is_ok()
+        std.test.assert_eq("faults", faults_of(root), "invalid_id routes/two words.json
+not_a_file documents/folder.json
+bad_json routes/cut.json
+bad_json routes/list.json
+byte_order_mark routes/marked.json
+not_text scripts/bytes.venom
+interface_incomplete ui/config.json
+interface_incomplete ui/game.css
+")
+        let .Err(faults) = ProjectFiles.read(root) else { assert false; return }
+        assert faults[2u64].message.contains(" 2:")
+    }
+}
+
+test "a file written in other case is named on every system" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        put(root, "Game.json", GAME)
+        std.test.assert_eq("faults", faults_of(root), "wrong_case game.json\n")
+    }
+}
+
+test "a link is no file of a project" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let root = "${base}/project"
+        put_small(root)
+        put(base, "elsewhere.json", "{}")
+        assert (try std.sys.Fs.make_dir_all("${root}/routes")).is_ok()
+        // Windows lets only some accounts make links
+        if !(try std.sys.Fs.symlink("../../elsewhere.json", "${root}/routes/t.json")).is_ok() { return }
+        std.test.assert_eq("faults", faults_of(root), "linked_file routes/t.json\n")
+    }
+}
+
+/// A project that is not on a disk.
+fn small() -> ProjectFiles {
+    let p = ProjectFiles { files: pe_codec.SortedMap.new<ProjectFile>() }
+    let texts: [(str, str); 3] = [("game.json", GAME), ("scenes/main.scene.json", SCENE), ("scripts/game.venom", "")]
+    for i in 0u64..texts.len() {
+        let _ = p.files.insert(texts[i].0.clone(), ProjectFile {
+            text: texts[i].1.clone()
+            read: .Some(pe_codec.digest_str(texts[i].1))
+        })
+    }
+    p
+}
+
+fn text_at(p: ProjectFiles, path: str) -> str {
+    match p.files.get_view(path) { .Some(f) => f.text.clone(), .None => "" }
+}
+
+test "a new value changes its own line and keeps what nobody knows" {
+    let p = small()
+    let v = std.json.Value.parse(GAME.replace("small", "smaller"))?
+    assert p.set_json("game.json", v) is .Ok(_)
+    std.test.assert_eq("text", text_at(p, "game.json"), GAME.replace("small", "smaller"))
+    assert p.changed().len() == 1u64 && p.changed()[0u64] == "game.json"
+    // And back again
+    assert p.set_json("game.json", std.json.Value.parse(GAME)?) is .Ok(_)
+    assert p.changed().is_empty()
+}
+
+test "the same value leaves a file as somebody wrote it" {
+    let p = small()
+    let by_hand = "{ \"id\":\"small\",\r\n\r\n \"scene\": \"main\" }"
+    assert p.set_text("game.json", by_hand) is .Ok(_)
+    assert p.set_json("game.json", std.json.Value.parse(by_hand)?) is .Ok(_)
+    assert text_at(p, "game.json") == by_hand
+    // Another value gets the lines of the engine, with the line ends that the file had
+    assert p.set_json("game.json", std.json.Value.parse("{\"id\":\"a\\nb\"}")?) is .Ok(_)
+    std.test.assert_eq("text", text_at(p, "game.json"), "{\r\n  \"id\": \"a\\nb\"\r\n}\r\n")
+}
+
+test "a new file needs a name that every system takes" {
+    let p = small()
+    let bad: [(str, str); 9] = [
+        ("scenes/Main.scene.json", "invalid_id"), ("routes/nul.json", "invalid_id"), ("routes/COM1.first.json", "invalid_id"),
+        ("routes/../game.json", "invalid_path"), ("routes/a/b.json", "invalid_path"), ("C:/routes/a.json", "invalid_path"),
+        ("routes/C:x.json", "invalid_path"), ("routes/.json", "invalid_path"), ("notes.txt", "invalid_path"),
+    ]
+    for i in 0u64..bad.len() {
+        let .Err(fault) = p.set_text(bad[i].0, "{}") else { std.test.assert_eq("was taken", bad[i].0, ""); return }
+        std.test.assert_eq(bad[i].0, fault.code, bad[i].1)
+    }
+    assert p.changed().is_empty()
+    for path in ["routes/com.json", "routes/console.json", "routes/com10.json", "routes/t.1.json", "ui/game.css"] {
+        assert p.set_text(path, "{}") is .Ok(_)
+    }
+    assert p.changed().len() == 5u64
+}
+
+test "an ID is what stands between the folder and the ending" {
+    assert id_in("scenes/main.scene.json") is .Some(id) && id == "main"
+    assert id_in("scripts/game.venom") is .Some(script) && script == "game"
+    assert id_in("game.lock") is .Some(none) && none == ""
+    assert id_in("scenes/main.json") is .None
+    assert id_in("assets/main.json") is .None
+    assert id_in("scenes/.scene.json") is .None
+}
