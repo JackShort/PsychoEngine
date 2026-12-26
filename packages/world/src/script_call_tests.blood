@@ -1,0 +1,476 @@
+/// How scripts find their way through a scene, how much they may ask for, and in which order their wishes count.
+/// The numbers and texts are those of the Rust engine, commit 01d63e8e, for the same games.
+namespace world
+
+/// `motion` as the only behavior, with what the project says besides.
+fn graph_plan(more: str, module: str, move actors: Vec<ScriptActor>, limits: ResolvedSimulationBudgets) -> ScriptPlan fails { ScriptFault } {
+    let text = "{\"version\":1${more},\"behaviors\":{\"motion\":{\"script\":\"motion\",\"params\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"integer\",\"default\":0}}}${module}}}}"
+    let config = match ScriptConfig.parse(text) {
+        .Ok(c) => move c
+        .Err(e) => { fail script_fault(e) }
+    }
+    match ScriptPlan.new("arena", move config, actors, limits) {
+        .Ok(p) => move p
+        .Err(e) => fail script_fault(e)
+    }
+}
+/// The limits of a game for the web.
+fn tight() -> ResolvedSimulationBudgets { ResolvedSimulationBudgets { sdk_slots: 512u64, receiving_actors: 512u64, actor_changes: 512u64 } }
+/// An actor below another one, with `motion` if the kind is above 0.
+fn part_of(id: str, name: str, parent: str, tag: str, kind: i64) -> ScriptActor {
+    let a = ScriptActor.of(id)
+    a.name = name.clone()
+    a.parent = parent.clone()
+    if tag.len() > 0u64 { a.tags = [tag.clone()] }
+    if kind > 0i64 {
+        let b = ScriptBinding.of("motion")
+        b.params = json_object([("kind", number_json(kind))])
+        let _ = a.bindings.insert("move", move b)
+    }
+    a
+}
+fn changes<P>(s: ScriptStage<P>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.last.rows {
+        if r.op != pe.OP_SET { continue }
+        let who = s.run.plan.actors[r.target.index.to_u64()].id
+        out.push("${who}.${pe.field_name(r.field)} ${if r.flags & pe.ROW_JSON != 0u32 { s.last.text(r.data) } else { "${r.at[0]} ${r.at[1]} ${r.at[2]}" }}")
+    }
+    out
+}
+
+// --- The scene
+
+@derive(std.Json)
+struct Door { parent: str = "", up: u64 = 0u64, open: bool = false, lamp: str = "", kids: u64 = 0u64, below: u64 = 0u64, by: f32 = 0.0f32 }
+@derive(std.Json)
+struct Opened { open: bool }
+@derive(std.Json)
+struct Slid { offset: f32 }
+@derive(std.Json)
+struct Lamp { color: str, lumens: f32, radius: f32 }
+
+struct SlidingDoor {}
+impl ToyScripts<Nothing, Door> for SlidingDoor {
+    fn root(_k: SlidingDoor) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: SlidingDoor) -> pe.Hooks<Door, Choice> {
+        let h = pe.Hooks.none<Door, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Door, Choice>, mut f: pe.Frame =>
+            let me = f.me()
+            if o.params.kind == 1i64 {
+                if f.parent(me) is .Some(p) { o.state.parent = f.name(p) }
+                o.state.up = f.ancestors(me).len()
+                if f.tick == 1u32 { f.send_up("near", Opened { open: true }, pe.Reach {}) }
+                if f.tick == 5u32 { f.send_up("near", Opened { open: false }, pe.Reach {}) }
+            }
+            if o.params.kind >= 3i64 {
+                let side = if o.params.kind == 3i64 { -1.0f32 } else { 1.0f32 }
+                f.set_translation(me, [side * (0.5f32 + o.state.by), 1.0f32, 0.0f32])
+            }
+        })
+        h.on_message = .Some({ mut o: pe.Own<Door, Choice>, mut f: pe.Frame, move e: pe.Message => door_hears(mut o, mut f, e) })
+        h
+    }
+}
+fn door_hears(mut o: pe.Own<Door, Choice>, mut f: pe.Frame, e: pe.Message) {
+    if f.is(e.name, "slide") {
+        if f.data<Slid>(e.data) is .Some(d) { o.state.by = d.offset }
+        return
+    }
+    let open = if f.data<Opened>(e.data) is .Some(d) { d.open } else { false }
+    let me = f.me()
+    o.state.open = open
+    o.state.kids = f.children(me).len()
+    o.state.below = f.descendants(me, pe.Below {}).len()
+    if f.find_child(me, "lamp") is .Some(lamp) {
+        o.state.lamp = f.name(lamp)
+        f.write(lamp, "Light", Lamp { color: if open { "#00ff88" } else { "#ff4400" }, lumens: if open { 240.0f32 } else { 60.0f32 }, radius: 5.0f32 })
+    }
+    f.send_down("slide", Slid { offset: if open { 1.5f32 } else { 0.0f32 } }, pe.Reach { tags: ["panel"], max_depth: .Some(1u32) })
+}
+
+const DOOR_EVENTS: str = ",\"sceneGraph\":true,\"events\":{\"near\":{\"type\":\"object\",\"properties\":{\"open\":{\"type\":\"boolean\"}}},\"slide\":{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"number\"}}}}"
+const DOOR_RIGHTS: str = ",\"read\":[\"Transform\",\"Light\"],\"write\":[\"Transform\",\"Light\"],\"subscribe\":[\"near\",\"slide\"],\"publish\":[\"near\",\"slide\"]"
+
+test "the parts of an object find each other and talk up and down" {
+    let lamp = part_of("vault--lamp", "lamp", "vault", "lamp", 0i64)
+    lamp.light = true
+    let actors: Vec<ScriptActor> = [
+        part_of("vault", "slidingDoor", "", "door", 2i64), part_of("vault--left", "leftPanel", "vault", "panel", 3i64)
+        part_of("vault--right", "rightPanel", "vault", "panel", 4i64), move lamp, part_of("vault--sensor", "sensor", "vault", "sensor", 1i64)
+    ]
+    let s = stage_of(graph_plan(DOOR_EVENTS, DOOR_RIGHTS, move actors, toy_limits())?, toy<SlidingDoor, Nothing, Door>(SlidingDoor {}))?
+    fine(s.step())
+    assert changes(s) == ["vault--left.translation -0.5 1.0 0.0", "vault--right.translation 0.5 1.0 0.0"]
+    // The door hears of it in the next tick, and its panels one later.
+    fine(s.step())
+    assert changes(s) == [
+        "vault--lamp.light {\"color\":\"#00ff88\",\"lumens\":240.0,\"radius\":5.0}", "vault--left.translation -0.5 1.0 0.0", "vault--right.translation 0.5 1.0 0.0"
+    ]
+    assert state(mut s, "vault/move")? == "{\"parent\":\"\",\"up\":0,\"open\":true,\"lamp\":\"vault--lamp\",\"kids\":4,\"below\":4,\"by\":0.0}"
+    fine(s.step())
+    assert changes(s) == ["vault--left.translation -2.0 1.0 0.0", "vault--right.translation 2.0 1.0 0.0"]
+    assert state(mut s, "vault--sensor/move")? == "{\"parent\":\"vault\",\"up\":1,\"open\":false,\"lamp\":\"\",\"kids\":0,\"below\":0,\"by\":0.0}"
+    fine(s.advance(4u32))
+    assert changes(s) == ["vault--left.translation -0.5 1.0 0.0", "vault--right.translation 0.5 1.0 0.0"]
+    s.run.close()
+}
+
+@derive(std.Json)
+struct Chain { count: u64 = 0u64, near: u64 = 0u64, last: str = "", up: u64 = 0u64, heard: u32 = 0u32 }
+struct LongChain {}
+impl ToyScripts<Nothing, Chain> for LongChain {
+    fn root(_k: LongChain) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: LongChain) -> pe.Hooks<Chain, Choice> {
+        let h = pe.Hooks.none<Chain, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Chain, Choice>, mut f: pe.Frame =>
+            let me = f.me()
+            if o.params.kind == 2i64 { o.state.up = f.ancestors(me).len() } else {
+                let all = f.descendants(me, pe.Below {})
+                o.state.count = all.len()
+                o.state.near = f.descendants(me, pe.Below { max_depth: .Some(32u32) }).len()
+                if all.len() > 0u64 { o.state.last = f.name(all[all.len() - 1u64]) }
+                if f.tick == 1u32 { f.send_down("wave", pe.nothing(), pe.Reach {}) }
+                if f.tick == 3u32 {
+                    let first = f.children(me)[0]
+                    f.destroy(first)
+                }
+            }
+        })
+        h.on_message = .Some({ mut o: pe.Own<Chain, Choice>, mut _f: pe.Frame, move _e: pe.Message => o.state.heard += 1u32 })
+        h
+    }
+}
+
+test "scripts reach every level of their object" {
+    for n in [40u32, 512u32] {
+        let actors: Vec<ScriptActor> = []
+        for i in 0u32..n {
+            let kind = if i == 0u32 { 1i64 } else if i == n - 1u32 { 2i64 } else { 0i64 }
+            actors.push(part_of("n${i}", "Link", if i == 0u32 { "" } else { "n${i - 1u32}" }, "", kind))
+        }
+        let rights = ",\"read\":[\"Transform\"],\"subscribe\":[\"wave\"],\"publish\":[\"wave\"]"
+        let plan = graph_plan(",\"sceneGraph\":true,\"events\":{\"wave\":{\"type\":\"null\"}}", rights, move actors, toy_limits())?
+        let s = stage_of(move plan, toy<LongChain, Nothing, Chain>(LongChain {}))?
+        fine(s.advance(2u32))
+        assert state(mut s, "n0/move")? == "{\"count\":${n - 1u32},\"near\":32,\"last\":\"n${n - 1u32}\",\"up\":0,\"heard\":0}"
+        assert state(mut s, "n${n - 1u32}/move")? == "{\"count\":0,\"near\":0,\"last\":\"\",\"up\":${n - 1u32},\"heard\":1}"
+        // Nothing below a part that went stays behind.
+        fine(s.advance(2u32))
+        let left = 0u32
+        for on in s.run.store.live { if on { left += 1u32 } }
+        assert left == 1u32
+        assert state(mut s, "n0/move")? == "{\"count\":0,\"near\":0,\"last\":\"n${n - 1u32}\",\"up\":0,\"heard\":0}"
+        s.run.close()
+    }
+}
+
+@derive(std.Json)
+struct Tree { door: pe.Id = pe.Id { index: 4294967295u32, generation: 0u32 }, kids: u64 = 0u64, lamp: str = "", panel: bool = false, gone: bool = false, again: u32 = 0u32 }
+@derive(std.Json)
+struct LampParts { lamp: LampPart }
+@derive(std.Json)
+struct LampPart { Light: Lamp }
+struct WholeTree {}
+impl ToyScripts<Tree, Nothing> for WholeTree {
+    fn root(_k: WholeTree) -> pe.WorldHooks<Tree> {
+        pe.WorldHooks.of<Tree>({ => Tree {} }, { mut s: Tree, mut f: pe.Frame =>
+            if f.tick == 1u32 {
+                s.door = f.spawn_with("door", Place { translation: [6.0f32, 0.0f32, 2.0f32] }, LampParts { lamp: LampPart { Light: Lamp { color: "#00ff88", lumens: 180.0f32, radius: 6.0f32 } } })
+            }
+            if f.tick == 2u32 {
+                s.kids = f.children(s.door).len()
+                if f.find_child(s.door, "lamp") is .Some(id) { s.lamp = f.name(id) }
+                s.panel = f.find_child(s.door, "panel") is .Some(_)
+            }
+            if f.tick == 4u32 { f.destroy(s.door) }
+            if f.tick == 5u32 { s.gone = !f.valid(s.door) && !f.valid("door-0--panel") }
+            if f.tick == 6u32 { s.again = f.spawn("door").generation }
+        })
+    }
+    fn motion(_k: WholeTree) -> pe.Hooks<Nothing, Choice> {
+        let h = pe.Hooks.none<Nothing, Choice>()
+        h.on_destroy = .Some({ mut _o: pe.Own<Nothing, Choice>, mut f: pe.Frame =>
+            let id = f.id()
+            f.event("retired", Retired { id })
+        })
+        h
+    }
+}
+
+test "a pooled actor comes and goes with all its parts" {
+    let door = part_of("door-0", "slidingDoor", "", "door", 1i64)
+    door.pool = "door"
+    let lamp = part_of("door-0--lamp", "lamp", "door-0", "lamp", 0i64)
+    lamp.light = true
+    door.nodes = [("lamp", "door-0--lamp"), ("panel", "door-0--panel")]
+    let actors: Vec<ScriptActor> = [move door, part_of("door-0--panel", "panel", "door-0", "panel", 1i64), move lamp]
+    let s = stage_of(graph_plan(",\"sceneGraph\":true", ",\"read\":[\"Transform\"]", move actors, toy_limits())?, toy<WholeTree, Tree, Nothing>(WholeTree {}))?
+    fine(s.step())
+    let shown = changes(s)
+    assert in_a_row([c.clone() for c in shown if c.starts_with("door-0.")]) == "door-0.snap 1.0 0.0 0.0,door-0.translation 6.0 0.0 2.0"
+    assert in_a_row([c.clone() for c in shown if c.starts_with("door-0--lamp")])
+        == "door-0--lamp.snap 1.0 0.0 0.0,door-0--lamp.light {\"color\":\"#00ff88\",\"lumens\":180.0,\"radius\":6.0},door-0--lamp.visible 1.0 0.0 0.0"
+    assert in_a_row([c.clone() for c in shown if c.starts_with("door-0--panel")]) == "door-0--panel.snap 1.0 0.0 0.0,door-0--panel.visible 1.0 0.0 0.0"
+    fine(s.step())
+    assert state(mut s, "world")? == "{\"door\":{\"index\":0,\"generation\":1},\"kids\":2,\"lamp\":\"door-0--lamp\",\"panel\":true,\"gone\":false,\"again\":0}"
+    fine(s.advance(3u32))
+    let retired = ["${e.tick} ${e.detail}" for e in s.log if e.kind == "game.retired"]
+    assert retired == ["4 {\"id\":\"door-0\"}", "4 {\"id\":\"door-0--panel\"}"]
+    fine(s.step())
+    assert state(mut s, "world")? == "{\"door\":{\"index\":0,\"generation\":1},\"kids\":2,\"lamp\":\"door-0--lamp\",\"panel\":true,\"gone\":true,\"again\":2}"
+    // The lamp is again as the project has it.
+    let last = changes(s)
+    assert in_a_row([c.clone() for c in last if c.starts_with("door-0--lamp")]) == "door-0--lamp.snap 1.0 0.0 0.0,door-0--lamp.visible 1.0 0.0 0.0"
+    let born = [s.run.plan.actors[r.target.index.to_u64()].id.clone() for r in s.last.rows if r.op == pe.OP_SPAWN]
+    assert born == ["door-0", "door-0--lamp", "door-0--panel"]
+    s.run.close()
+}
+
+struct NoGraph {}
+impl ToyScripts<Nothing, Motion> for NoGraph {
+    fn root(_k: NoGraph) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: NoGraph) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame =>
+            o.state.n += 1i64
+            let me = f.me()
+            let k = o.params.kind
+            if k == 1i64 { let _ = f.parent(me) }
+            if k == 2i64 { let _ = f.children(me) }
+            if k == 3i64 { let _ = f.ancestors(me) }
+            if k == 4i64 { let _ = f.descendants(me, pe.Below {}) }
+            if k == 5i64 { let _ = f.find_child(me, "b") }
+            if k == 6i64 { f.send_up("ping", 1.0f64, pe.Reach {}) }
+            if k == 7i64 { f.send_down("ping", 1.0f64, pe.Reach {}) }
+        })
+        h
+    }
+}
+
+test "a game without the scene graph is told that it needs it" {
+    for kind in 1i64..8i64 {
+        let s = stage_of(toy_plan(kind)?, toy<NoGraph, Nothing, Motion>(NoGraph {}))?
+        let before = s.digest()
+        let _ = wrong(s.step(), "scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2")
+        assert s.digest() == before
+        s.run.close()
+    }
+}
+
+// --- How much
+
+struct Crowd {}
+impl ToyScripts<Nothing, Motion> for Crowd {
+    fn root(_k: Crowd) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: Crowd) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame =>
+            let k = o.params.kind
+            if k & 1i64 != 0i64 { for i in 0u32..60u32 { f.send_to("u0", "move", "ping", i.to_f64()) } }
+            if k & 2i64 != 0i64 { for i in 0u32..100u32 { f.schedule("t${i}", 5u32, pe.nothing()) } }
+            if k & 4i64 != 0i64 { for i in 0u32..20u32 { f.event("ok", i) } }
+            if k & 8i64 != 0i64 { for i in 0u32..180u32 { f.event("ok", i) } }
+            if k & 16i64 != 0i64 && f.id() == "u0" { for i in 0u32..70u32 { f.request("q${i}", GroundQuestion { type: "terrain", point: [0.0f32, 0.0f32] }) } }
+        })
+        h
+    }
+}
+fn many_plan(kind: i64, limits: ResolvedSimulationBudgets) -> ScriptPlan fails { ScriptFault } {
+    let actors: Vec<ScriptActor> = [part_of("u${i}", "U${i}", "", "", kind) for i in 0u32..12u32]
+    graph_plan(",\"events\":{\"ping\":{\"type\":\"number\"}}", ",\"budget\":200000,\"subscribe\":[\"ping\"],\"publish\":[\"ping\"]", move actors, limits)?
+}
+
+test "games without limits may ask for more than those of the web" {
+    let s = stage_of(many_plan(7i64, toy_limits())?, toy<Crowd, Nothing, Motion>(Crowd {}))?
+    fine(s.step())
+    assert s.run.store.queue.len() == 720u64
+    assert s.run.store.timers.len() == 1200u64
+    assert s.log.len() >= 720u64
+    s.run.close()
+    let q = stage_of(many_plan(16i64, toy_limits())?, toy<Crowd, Nothing, Motion>(Crowd {}))?
+    fine(q.step())
+    assert q.world.asked.len() == 70u64
+    q.run.close()
+    let kinds = [(1i64, "message delivery budget exceeded"), (2i64, "too many live timers"), (8i64, "too many SDK commands"), (16i64, "at most 64 SDK queries per tick")]
+    for (kind, why) in kinds {
+        let t = stage_of(many_plan(kind, tight())?, toy<Crowd, Nothing, Motion>(Crowd {}))?
+        let _ = wrong(t.step(), why)
+        t.run.close()
+    }
+}
+
+// --- In which order
+
+/// The hook that `b` makes an actor in. `a` makes one in its tick.
+fn birth_of(mut f: pe.Frame) {
+    let first = f.id() == "a"
+    let child = f.spawn_at("copy", [if first { 2.0f32 } else { 3.0f32 }, 0.0f32, 0.0f32])
+    f.send_to(child, "move", "ping", if first { 12.0f64 } else { 13.0f64 })
+}
+fn mixed_early(o: pe.Own<Motion, Choice>, mut f: pe.Frame) { if f.id() == "b" && f.tick.to_i64() == mixed_tick(o.params.kind) { birth_of(mut f) } }
+fn mixed_tick(kind: i64) -> i64 { if kind >= 4i64 { 2i64 } else { 1i64 } }
+fn mixed_late(o: pe.Own<Motion, Choice>, mut f: pe.Frame) {
+    if f.tick == 1u32 && f.id() == "b" { f.schedule("later", 1u32, pe.nothing()) }
+    if f.id() == "a" && f.tick.to_i64() == mixed_tick(o.params.kind) { birth_of(mut f) }
+}
+struct Mixed { kind: i64 }
+impl ToyScripts<Nothing, Motion> for Mixed {
+    fn root(k: Mixed) -> pe.WorldHooks<Nothing> {
+        if k.kind == 6i64 {
+            return pe.WorldHooks.of<Nothing>({ => Nothing {} }, { mut _s: Nothing, mut f: pe.Frame =>
+                if f.tick == 1u32 {
+                    f.send_to("b", "move", "ping", 22.0f64)
+                    f.enable("b", "move", false)
+                }
+            })
+        }
+        pe.WorldHooks.of<Nothing>({ => Nothing {} }, { mut _s: Nothing, mut f: pe.Frame => if f.tick == 1u32 { f.send_to("b", "move", "ping", 22.0f64) } })
+    }
+    fn motion(k: Mixed) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => mixed_late(o, mut f) })
+        h.on_batch = .Some({ mut all: Vec<pe.Own<Motion, Choice>>, mut f: pe.Frame =>
+            for i in 0u64..all.len() {
+                f.speak_for(all[i].owner)
+                mixed_late(all[i], mut f)
+            }
+        })
+        h.on_message = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame, move e: pe.Message =>
+            if o.params.kind == 5i64 { mixed_early(o, mut f) }
+            o.state.n = (f.data<f64>(e.data) ?? 0.0).to_i64()
+        })
+        if k.kind == 1i64 { h.on_spawn = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => mixed_early(o, mut f) }) }
+        if k.kind == 2i64 { h.on_start = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => mixed_early(o, mut f) }) }
+        if k.kind == 3i64 { h.on_enable = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => mixed_early(o, mut f) }) }
+        if k.kind == 4i64 { h.on_timer = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame, move _t: pe.Timer => mixed_early(o, mut f) }) }
+        if k.kind == 6i64 { h.on_disable = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => mixed_early(o, mut f) }) }
+        h
+    }
+}
+
+test "actors come from a pool in the order of their makers, whatever hook asks" {
+    for kind in 1i64..7i64 {
+        let ends: Vec<str> = []
+        for batch in [false, true] {
+            let config = toy_config()?
+            config.modules[0].batch = batch
+            let actors = toy_actors(kind)
+            actors.push(toy_actor("d", "copy", kind))
+            let s = stage_of(plan_of(move config, actors)?, toy<Mixed, Nothing, Motion>(Mixed { kind }))?
+            fine(s.advance(mixed_tick(kind).to_u32() + 1u32))
+            assert "${kind} ${state(mut s, "c/move")?} ${state(mut s, "d/move")?}" == "${kind} {\"starts\":0,\"n\":12} {\"starts\":0,\"n\":13}"
+            assert s.seen.poses[2].translation[0] == 2.0f32 && s.seen.poses[3].translation[0] == 3.0f32
+            ends.push(s.digest())
+            s.run.close()
+        }
+        assert ends[0] == ends[1]
+    }
+}
+
+@derive(std.Json)
+struct Skipping { skip: bool }
+struct Sequences {}
+impl ToyScripts<Nothing, Motion> for Sequences {
+    fn root(_k: Sequences) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: Sequences) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut _o: pe.Own<Motion, Choice>, mut f: pe.Frame =>
+            let id = f.id()
+            if f.tick == 1u32 { f.play_sequence("film-${id}", Skipping { skip: true }) }
+            if f.tick == 2u32 { if id == "b" { f.stop_sequence() } else { f.play_sequence("one", pe.Plain {}) } }
+            if f.tick == 3u32 && id == "a" { f.skip_sequence() }
+        })
+        h
+    }
+}
+
+test "the last one who asks for a sequence gets it" {
+    let s = stage_of(toy_plan(0i64)?, toy<Sequences, Nothing, Motion>(Sequences {}))?
+    let want = ["{\"skip\":true,\"play\":\"film-b\"}", "{\"stop\":true}", "{\"skip\":true}"]
+    for w in want {
+        fine(s.step())
+        let asked = [s.last.text(r.data) for r in s.last.rows if r.op == pe.OP_SEQUENCE]
+        assert asked == [w.clone()]
+    }
+    s.run.close()
+}
+
+struct Timing {}
+impl ToyScripts<Nothing, Motion> for Timing {
+    fn root(_k: Timing) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: Timing) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame => o.state.n = if f.subtick("fire") is .Some(at) { (at * 1000.0f32).to_i64() } else { -1i64 } })
+        h
+    }
+}
+
+test "scripts know when in the tick a control went down" {
+    let s = stage_of(toy_plan(0i64)?, toy<Timing, Nothing, Motion>(Timing {}))?
+    let input = StageInput.none()
+    input.controls = [SeenControl { name: "fire", seat: 0u32, value: 1.0f32, subtick: 0.375f32, flags: pe.CONTROL_HELD | pe.CONTROL_PRESSED | pe.CONTROL_TIMED }]
+    fine(s.step_with(move input))
+    assert state(mut s, "a/move")? == "{\"starts\":0,\"n\":375}" && state(mut s, "b/move")? == "{\"starts\":0,\"n\":375}"
+    fine(s.step())
+    assert state(mut s, "b/move")? == "{\"starts\":0,\"n\":-1}"
+    s.run.close()
+}
+
+struct Greedy {}
+impl ToyScripts<Nothing, Motion> for Greedy {
+    fn root(_k: Greedy) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: Greedy) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_tick = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame =>
+            if f.tick > 1u32 || f.id().starts_with("copy") { return }
+            // Those before it have taken theirs, and it sees what is left.
+            let odd = f.id() == "u1" || f.id() == "u3" || f.id() == "u5"
+            if odd { let _ = f.spawn("copy") }
+            let seen = f.free("copy")
+            let _ = f.spawn("copy")
+            o.state.n = (seen * 10u64 + f.free("copy")).to_i64()
+        })
+        h
+    }
+}
+
+test "a script sees the free actors that are left when it is its turn" {
+    let actors: Vec<ScriptActor> = [part_of("u${i}", "U", "", "", 1i64) for i in 0u32..6u32]
+    for i in 0u32..9u32 {
+        let c = part_of("copy${i}", "C", "", "", 1i64)
+        c.pool = "copy"
+        actors.push(move c)
+    }
+    let s = stage_of(graph_plan("", ",\"spawn\":[\"copy\"]", move actors, toy_limits())?, toy<Greedy, Nothing, Motion>(Greedy {}))?
+    fine(s.step())
+    let left: Vec<str> = []
+    for i in 0u32..6u32 { left.push(state(mut s, "u${i}/move")?) }
+    assert left == ["{\"starts\":0,\"n\":${n}}" for n in [98u32, 76u32, 65u32, 43u32, 32u32, 10u32]]
+    s.run.close()
+}
+
+struct SecondFails {}
+impl ToyScripts<Nothing, Motion> for SecondFails {
+    fn root(_k: SecondFails) -> pe.WorldHooks<Nothing> { no_root() }
+    fn motion(_k: SecondFails) -> pe.Hooks<Motion, Choice> {
+        let h = pe.Hooks.none<Motion, Choice>()
+        h.on_spawn = .Some({ mut _o: pe.Own<Motion, Choice>, mut f: pe.Frame => f.schedule("ping", 1u32, pe.nothing()) })
+        h.on_timer = .Some({ mut o: pe.Own<Motion, Choice>, mut f: pe.Frame, move _t: pe.Timer =>
+            if f.id() == "b" { f.blame("second owner") }
+            o.state.starts += 1i64
+        })
+        h.on_batch = .Some({ mut all: Vec<pe.Own<Motion, Choice>>, mut _f: pe.Frame => for i in 0u64..all.len() { all[i].state.n += 1i64 } })
+        h
+    }
+}
+
+test "a fault in a batch names the hook and the instance" {
+    let s = stage_of(batch_plan(0i64, true)?, toy<SecondFails, Nothing, Motion>(SecondFails {}))?
+    fine(s.step())
+    let before = s.digest()
+    let why = wrong(s.step(), "handler onTimer, binding b/move: second owner")
+    assert why.starts_with("tick 2: module motion, script motion, step, first owner a/move (2 rows, budget 50000)")
+    assert s.digest() == before
+    s.run.close()
+}
