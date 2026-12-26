@@ -5,6 +5,8 @@
 //! panics on what a caller passes, as the program above has no Rust to catch it.
 #![allow(clippy::missing_safety_doc)]
 mod broken_off;
+#[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+mod card;
 mod codes;
 mod context;
 #[cfg(windows)]
@@ -256,14 +258,7 @@ pub unsafe extern "C" fn pe_wgpu_context_adapter_info(id: u64, out: *mut Adapter
             w::Backend::Dx12 => 4,
             _ => 0,
         },
-        card_kind: match c.info.device_type {
-            w::DeviceType::DiscreteGpu => 1,
-            // Apple's cards share all memory with the processor.
-            w::DeviceType::IntegratedGpu if c.info.backend == w::Backend::Metal => 2,
-            w::DeviceType::IntegratedGpu => 3,
-            w::DeviceType::Cpu => 4,
-            _ => 0,
-        },
+        card_kind: kind(&c.info),
         vendor_id: c.info.vendor,
         device_id: c.info.device,
         features: c.features,
@@ -295,15 +290,30 @@ pub unsafe extern "C" fn pe_wgpu_context_limits(id: u64, out: *mut Limits) -> i3
     0
 }
 
-/// Memory comes from the system: see metal_vram.blood.
+/// One of `CARD_*` in raw.blood.
+fn kind(info: &w::AdapterInfo) -> u32 {
+    match info.device_type {
+        w::DeviceType::DiscreteGpu => 1,
+        // Apple's cards share all memory with the processor.
+        w::DeviceType::IntegratedGpu if info.backend == w::Backend::Metal => 2,
+        w::DeviceType::IntegratedGpu => 3,
+        w::DeviceType::Cpu => 4,
+        _ => 0,
+    }
+}
+/// What the card has, may give and has given. -3 where the driver does not say,
+/// and on macOS, which is asked in metal_vram.blood.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_context_card_memory(id: u64, out: *mut CardMemory) -> i32 {
-    if context(id).is_none() || out.is_null() {
-        return -1;
-    }
+    let Some(c) = context(id).filter(|_| !out.is_null()) else { return -1 };
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let card = card::read(&c.adapter, kind(&c.info));
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let card = { drop(c); None };
+    let known = card.is_some();
     // SAFETY: the caller's promise.
-    unsafe { put(out, CardMemory::default()) };
-    -3
+    unsafe { put(out, card.unwrap_or_default()) };
+    if known { 0 } else { -3 }
 }
 
 #[unsafe(no_mangle)]
