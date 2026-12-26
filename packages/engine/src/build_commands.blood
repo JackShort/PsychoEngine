@@ -24,7 +24,7 @@ fn EngineService.use_build(mut svc: EngineService, op: str, args_json: str) -> R
     set_member(mut out, "entry", text_value("index.html"))
     set_member(mut out, "compression", text_value("Where a file has `brotli`, send PATH.br with Content-Encoding: br to those who accept it, and where it has `gzipSha256`, PATH.gz with Content-Encoding: gzip. Keep the type of the file and set Vary: Accept-Encoding. Send the file itself to all others."))
     set_member(mut out, "rollback", text_value("Keep the app- folder of the build before. To go back, restore its index.html and its manifest.json together."))
-    warn_about(mut out, found)
+    svc.warn_about(mut out, found)
     .Ok(std.json.encode<std.json.Value>(out))
 }
 
@@ -56,12 +56,23 @@ priv fn published_files(b: CheckedBuild) -> std.json.Value {
     list_value(move rows)
 }
 
-/// Tells whoever wants to give the build away that nobody could play it.
-priv fn warn_about(mut out: std.json.Value, b: CheckedBuild) {
-    if b.manifest.get_view("files") is .Some(.Object { keys: _, values }) {
-        for i in 0u64..values.len() { if j_opt_str(values[i], "type") == .Some("application/wasm") { return } }
+/// Tells whoever wants to give the build away what it is without. The job that made it has said so, but
+/// not of a build from before.
+priv fn EngineService.warn_about(svc: EngineService, mut out: std.json.Value, b: CheckedBuild) {
+    let told = Vec.new<str>()
+    if svc.jobs.seals.get_view(b.build_id) is .Some(seal) {
+        if object_value(seal.result_json).get_view("lacks") is .Some(.List { items }) {
+            for i in 0u64..items.len() { if j_opt_str(items[i], "message") is .Some(why) { told.push(why.clone()) } }
+        }
     }
-    set_member(mut out, "warnings", texts_value(["This build has no player, so a browser shows an empty page. This version of the engine cannot add one yet"]))
+    if told.is_empty() && !has_program(b.manifest) { told.push(NO_PLAYER.clone()) }
+    if !told.is_empty() { set_member(mut out, "warnings", texts_value(told.view_of())) }
+}
+
+priv fn has_program(manifest: std.json.Value) -> bool {
+    let .Some(.Object { keys: _, values }) = manifest.get_view("files") else { return false }
+    for i in 0u64..values.len() { if j_opt_str(values[i], "type") == .Some("application/wasm") { return true } }
+    false
 }
 
 /// `export.web`: a checked copy of a build beneath `dist`, which any file server can offer.
@@ -99,7 +110,7 @@ priv fn EngineService.export_web(mut svc: EngineService, args: std.json.Value, a
     set_member(mut out, "bytes", std.json.Value.from_u64(made.build.bytes))
     set_member(mut out, "deliveryProfile", text_value(profile))
     if limits.max_file_bytes is .Some(most) { set_member(mut out, "maxFileBytes", std.json.Value.from_u64(most)) }
-    warn_about(mut out, made.build)
+    svc.warn_about(mut out, made.build)
     let answer = std.json.encode<std.json.Value>(out)
     svc.store.save_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json), answer)
     .Ok(answer)

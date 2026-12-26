@@ -1,0 +1,91 @@
+/// What a build has beside the texts of its project, and what this version cannot put into it yet.
+namespace engine
+
+pub struct BuildContents {
+    /// By their path in the build. They go into [[pack_project_bundle]] as they are.
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    /// What is wrong with the project. Nothing is built then.
+    pub faults: Vec<world.Issue>
+    /// What the build is without, though nothing is wrong. Whoever gets it has to be told.
+    pub lacks: Vec<world.Issue>
+}
+
+const NO_PLAYER: str = "This build has no player, so a browser shows an empty page. This version of the engine cannot add one yet"
+
+/// Reads what the build of a project needs. `root` is its folder. Nothing is read if one of its files
+/// may not be given to others.
+pub fn read_build_contents(root: str, p: Project) -> Result<BuildContents, EngineFault> needs { std.sys.Fs } {
+    check_distribution_rights(p)?
+    let faults = Vec.new<world.Issue>()
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let recordings = Vec.new<str>()
+    let uncooked = Vec.new<str>()
+    for i in 0u64..p.assets.len() {
+        let .Some(id) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset_users(p, id).is_empty() { continue }
+        if asset.format == "wav" { recordings.push(id.to_owned()) } else { uncooked.push(id.to_owned()) }
+    }
+    let sources = read_asset_sources(root, p, recordings.view_of())
+    for i in 0u64..recordings.len() {
+        let id = recordings[i].clone()
+        match sources.remove(id) {
+            .Some(.Ok(bytes)) => { let _ = files.insert("audio/${id}.wav", move bytes) }
+            .Some(.Err(why)) => faults.push(world.Issue { path: "assets/${id}", message: why.clone() })
+            .None => {}
+        }
+    }
+    let lacks = Vec.new<world.Issue>()
+    lacks.push(world.Issue { path: "player", message: NO_PLAYER.clone() })
+    lacks.push(world.Issue { path: "scenes", message: scene_lack(uncooked.view_of()) })
+    if p.ui_json != "null" {
+        lacks.push(world.Issue { path: "ui", message: "The screens of the interface are missing, with their texts, fonts and pictures. Only its style sheet is there" })
+    }
+    .Ok(BuildContents { files: move files, faults: move faults, lacks: move lacks })
+}
+
+/// An error with everything that is wrong, if anything is.
+pub fn BuildContents.check(c: BuildContents) -> Result<(), EngineFault> {
+    if c.faults.is_empty() { return .Ok(()) }
+    .Err(EngineFault.with_detail(
+        "project_not_buildable",
+        with_reasons("The project cannot be built:", c.faults),
+        "{\"issues\":${pe_project.issues_json(c.faults)}}",
+    ))
+}
+
+/// The bytes of these assets by their ID, or why they cannot be had.
+pub fn read_asset_sources(root: str, p: Project, ids: [str]) -> pe_codec.SortedMap<Result<Vec<u8>, str>> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..ids.len() {
+        let source: Result<Vec<u8>, str> = match p.assets.get_view(ids[i]) {
+            .Some(asset) => read_asset_source(root, asset)
+            .None => .Err("the project has no such asset")
+        }
+        let _ = out.insert(ids[i].clone(), move source)
+    }
+    move out
+}
+
+/// An asset that was imported and not saved into the files of the project yet is there as well.
+priv fn read_asset_source(root: str, asset: AssetRecord) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    match move read_stored(root, asset.digest, asset.format) {
+        .Ok(.Some(bytes)) => {
+            if bytes.len() != asset.bytes { return .Err("its file has ${bytes.len()} bytes, and the asset says ${asset.bytes}") }
+            .Ok(move bytes)
+        }
+        .Ok(.None) => .Err("there is no '${asset.source}' in the project's folder")
+        .Err(f) => .Err(f.message.clone())
+    }
+}
+
+/// Says that the models of a scene are not there, with the first of the assets that the build is without.
+priv fn scene_lack(assets: [str]) -> str {
+    let head = "The models, textures and sky of the scenes are missing, as this version cannot prepare them for a build yet"
+    if assets.len() == 0u64 { return head }
+    let named = Vec.new<str>()
+    for i in 0u64..assets.len() { if i < 5u64 { named.push(assets[i].clone()) } }
+    let more = if assets.len() > 5u64 { " and ${assets.len() - 5u64} more" } else { "" }
+    let names = std.text.join(named, ", ")
+    "${head}. Not in the build: ${names}${more}"
+}

@@ -22,6 +22,24 @@ test "a recording is used wherever the sound of a game names it" {
     assert sound_users(audio, "hall").is_empty() && sound_users(empty_object(), "thud").is_empty()
 }
 
+priv fn wrong_with(root: str, p: Project) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    match read_build_contents(root, p)?.check() { .Ok(_) => .Ok(""), .Err(f) => .Ok("${f.code}: ${f.message}") }
+}
+
+test "a build says what it is without" {
+    provide { std.sys.SystemFs } {
+        let lamp = some_asset("glb", "{}")
+        let p = game_with_entity("", r##""Visual":{"kind":"model","asset":"lamp"}"##, [("assets/lamp.asset.json", lamp), ("assets/spare.asset.json", some_asset("png", "{}"))])
+        let .Ok(found) = read_build_contents("nowhere", p) else { assert false; return }
+        assert found.files.len() == 0u64 && found.faults.is_empty()
+        assert found.lacks[0u64].path == "player" && found.lacks[1u64].message.ends_with("Not in the build: lamp")
+        let .Ok(blank) = read_build_contents("nowhere", Project.blank("blank", "Blank")) else { assert false; return }
+        assert blank.lacks.len() == 3u64 && blank.lacks[2u64].path == "ui" && !blank.lacks[1u64].message.contains("Not in the build")
+        let sources = read_asset_sources("nowhere", p, ["lamp", "nobody"])
+        assert sources.get_view("lamp") is .Some(.Err(_)) && sources.get_view("nobody") is .Some(.Err(_))
+    }
+}
+
 test "a build has the recordings that its game plays" {
     provide { std.sys.SystemFs } { ended_well(finds_recordings()) }
 }
@@ -29,23 +47,23 @@ test "a build has the recordings that its game plays" {
 fn finds_recordings() -> Result<(), EngineFault> needs { std.sys.Fs, std.test.Asserts } {
     let root = "${BUILD_SOUNDS_DIR}/game"
     let p = game_with_thud(root, r##"{"cues":{"gong":{"file":"thud"}}}"##, true)?
-    let sounds = read_build_sounds(root, p)?
-    assert sounds.len() == 1u64
-    let heard = match sounds.get_view("audio/thud.wav") { .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of()), .None => "" }
+    let found = read_build_contents(root, p)?
+    assert found.files.len() == 1u64 && found.check() is .Ok(_)
+    let heard = match found.files.get_view("audio/thud.wav") { .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of()), .None => "" }
     std.test.assert_eq("thud", heard, "a thud")
 
     let silent = game_with_thud(root, "{}", true)?
-    assert read_build_sounds(root, silent)?.len() == 0u64
+    assert read_build_contents(root, silent)?.files.len() == 0u64
 
     // Before, the build took no notice of the rights to a recording that only a cue names
     let kept = game_with_thud(root, r##"{"cues":{"gong":{"file":"thud"}}}"##, false)?
-    assert read_build_sounds(root, kept) is .Err(EngineFault { code: "rights_denied", .. })
+    assert read_build_contents(root, kept) is .Err(EngineFault { code: "rights_denied", .. })
 
     let source = match p.assets.get_view("thud") { .Some(a) => a.source.clone(), .None => "" }
     write_text(root, source, "a thump")
-    assert read_build_sounds(root, p) is .Err(EngineFault { code: "damaged_file", .. })
+    assert wrong_with(root, p)?.contains("does not hold what its name says")
     assert (try std.sys.Fs.remove("${root}/${source}")).is_ok()
-    assert read_build_sounds(root, p) is .Err(EngineFault { code: "missing_file", .. })
+    std.test.assert_eq("missing", wrong_with(root, p)?, "project_not_buildable: The project cannot be built:\nassets/thud: there is no '${source}' in the project's folder")
     let _ = try std.sys.Fs.remove_tree(BUILD_SOUNDS_DIR)
     .Ok(())
 }

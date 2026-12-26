@@ -82,13 +82,13 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 
 ## A build to give away
 
-`build.create` starts a job, and `job.wait` tells its build. Then:
+`build.create` starts a job, and `job.wait` tells its build. `lacks` in the result names what the build is without, each with a `path` and a sentence. `pe pack` answers the same. If a file that the build needs is missing or damaged, nothing is built, and `project_not_buildable` names every such file. Then:
 
 - **`build.verify`** reads every file of the build, also the compressed copies, and compares it with the digest that it was made with.
 - **`export.web`** copies the build to a new folder beneath `dist`, which any file server can offer. Without `build` it takes the newest one of the revision. The folder appears at once and whole, and nothing that is there already is replaced. `deliveryProfile` and `maxFileBytes` refuse a build with a file that is too large for the host (see [delivery](delivery.md)).
 - **`publish.plan`** lists the files with type, digest and size, and tells how to go back to an earlier build. Nothing is uploaded.
 
-The service reads the whole build for each of them, and nobody else gets an answer meanwhile. A build has no player yet, so all that a browser shows is an empty page. `export.web` and `publish.plan` say so in `warnings`.
+The service reads the whole build for each of them, and nobody else gets an answer meanwhile. A build has no player yet, so all that a browser shows is an empty page. The models, textures and sky of its scenes are missing too, and so are the screens of its interface. `export.web` and `publish.plan` say so in `warnings`.
 
 ## Running games
 
