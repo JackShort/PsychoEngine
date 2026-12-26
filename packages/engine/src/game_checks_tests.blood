@@ -1,0 +1,244 @@
+/// `qa.check` on games in which one name leads nowhere. All of them could be played without a word
+/// about it.
+namespace engine
+
+/// The first game with these members in `play`, and with these files.
+priv fn game_with(play: str, files: [(str, str)]) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    let p = changed_game("game.json", "\"play\": {", if play.is_empty() { "\"play\": {" } else { "\"play\": {${play}," })
+    for i in 0u64..files.len() {
+        let (path, text) = files[i]
+        assert p.put_record(path, .Some(text.clone())) is .Ok(_)
+    }
+    move p
+}
+
+/// An asset with this format and these settings
+priv fn some_asset(format: str, settings: str) -> str {
+    let digest = pe_codec.digest_str(format)
+    "{\"digest\":\"${digest}\",\"format\":\"${format}\",\"source\":\"assets/data/${digest}.${format}\",\"license\":\"CC0-1.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":${settings}}"
+}
+
+/// The first game with another entity, which has these components
+priv fn game_with_entity(play: str, components: str, files: [(str, str)]) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    let p = game_with(play, files)
+    let scene = p.record("scenes/main.scene.json") ?? ""
+    let one = "{\"id\":\"guard\",\"name\":\"Guard\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},${components}}}"
+    let v = object_value(scene)
+    let .Some(entities) = take_member(mut v, "entities") else { assert false; return p }
+    let .List { items } = move entities else { assert false; return p }
+    items.push(object_value(one))
+    set_member(mut v, "entities", std.json.Value.List { items: move items })
+    assert p.put_record("scenes/main.scene.json", .Some(std.json.encode<std.json.Value>(v))) is .Ok(_)
+    move p
+}
+
+/// The answer of `qa.check` without a host
+priv fn checked(p: Project, more: str) -> str needs { std.test.Asserts } {
+    let (svc, sid) = service_playing(p)
+    ask_service(mut svc, "qa.check", sid, more)
+}
+
+priv fn finds(answer: str, severity: str, kind: str, target: str) -> bool {
+    answer.contains("\"severity\":\"${severity}\",\"kind\":\"${kind}\",\"target\":\"${target}\"")
+}
+
+/// Each of these findings is there, as `severity kind target`, and nothing else is an error.
+priv fn told(answer: str, wanted: [str]) needs { std.test.Asserts } {
+    let errors = 0u64
+    for i in 0u64..wanted.len() {
+        let parts = wanted[i].split(" ")
+        if parts[0u64] == "error" { errors += 1u64 }
+        std.test.assert_eq(wanted[i], if finds(answer, parts[0u64], parts[1u64], parts[2u64]) { "found" } else { answer }, "found")
+    }
+    if !answer.contains("\"errors\":${errors},") { std.test.assert_eq("errors", answer, "${errors}") }
+}
+
+test "a sound that nobody would hear is an error" {
+    provide { std.sys.SystemFs } {
+        let play = r##""audio":{"cues":{"hit":{"file":"thud"},"gong":{"file":"gone"},"tune":{"graph":"none"},"mystery":{},"soft":"chime"},"ambient":["rain","fog"],"music":{"preset":"polka"},"events":{"goal":"hit","miss":{"cue":"nothing"},"end":"win"}},"sequences":{"intro":{"cues":[{"frame":1,"cue":"gong"},{"frame":2,"cue":"lost"}]}}"##
+        let script = r##"pub fn run(state: str, _input: str) -> Result<str, str> { .Ok("{\"sounds\":[\"hit\",\"bell\",\"absent\"],\"cue\":\"far-${state}\"}") }"##
+        let answer = checked(game_with(play, [("assets/thud.asset.json", some_asset("wav", "{\"cue\":\"thud\"}")), ("scripts/noise.venom", script)]), "")
+        assert part_of(answer, "verdict") == "fail"
+        told(answer, [
+            "error broken_audio_cue_reference play.audio.cues/gong",
+            "error broken_audio_cue_reference play.audio.cues/tune",
+            "error broken_audio_cue_reference play.audio.cues/mystery",
+            "error broken_audio_cue_reference play.audio.ambient[1]",
+            "error broken_audio_cue_reference play.audio.music",
+            "error broken_audio_cue_reference play.audio.events/miss",
+            "error broken_audio_cue_reference play.sequences/intro/cue/lost",
+            "error broken_audio_cue_reference script/noise/cue/absent",
+            "error broken_audio_cue_reference script/noise/cue/far-*",
+            "warning sequence_unchecked play.sequences/intro",
+        ])
+    }
+}
+
+test "every sound that the checks know by name plays" {
+    for i in 0u64..NAMED_CUES.len() { std.test.assert_eq(NAMED_CUES[i], if sound.preset(NAMED_CUES[i]).is_empty() { "silent" } else { "" }, "") }
+}
+
+test "a sound graph is no pass, and its recording has to be there" {
+    provide { std.sys.SystemFs } {
+        let play = r##""audio":{"graphs":{"engine":{"nodes":[{"type":"sample","file":"motor"}]}},"cues":{"drive":{"graph":"engine"}},"soundEvents":{"start":{}}}"##
+        told(checked(game_with(play, []), ""), [
+            "error broken_audio_cue_reference play.audio.graphs/engine",
+            "warning sound_unchecked play.audio.graphs/engine",
+            "warning sound_unchecked play.audio.soundEvents/start",
+        ])
+    }
+}
+
+test "models, clips and graphs that are not there are errors" {
+    provide { std.sys.SystemFs } {
+        let play = r##""animation":{"graphs":{"walk":{"entry":"idle","states":{"idle":{"clip":"Idle"},"run":{"clip":"Run"},"lost":{"clip":"Idle"}},"transitions":[{"from":"*","to":"run","exit":1}]},"bad":{"entry":"none","states":{}}}},"sequences":{"intro":{"shots":[{"actors":{"guard":{"clip":"Wave"}}}]}}"##
+        let visual = r##""Visual":{"kind":"model","asset":"knight","clip":"Jump","animation":{"graph":"swim"}}"##
+        let answer = checked(game_with_entity(play, visual, [("assets/knight.asset.json", some_asset("model", "{\"motion\":{\"Idle\":{\"seconds\":1}}}"))]), "")
+        assert finds(answer, "error", "broken_clip_reference", "entity/guard/Visual.clip")
+        assert finds(answer, "error", "broken_clip_reference", "entity/guard/Visual.animation.graph")
+        assert finds(answer, "error", "broken_clip_reference", "animation.graphs/walk")
+        assert finds(answer, "error", "broken_clip_reference", "animation")
+        assert finds(answer, "error", "broken_clip_reference", "play.sequences/intro/actor/guard")
+        assert finds(answer, "warning", "unreachable_animation_state", "animation.graphs/walk/lost")
+        assert !answer.contains("animation.graphs/walk/run")
+
+        let without = checked(game_with_entity("", visual, []), "")
+        assert finds(without, "error", "broken_asset_reference", "entity/guard/Visual.asset")
+    }
+}
+
+test "scripts, plugins and entities that the play names have to be there" {
+    provide { std.sys.SystemFs } {
+        let play = r##""sdk":{"libraries":{"math":"maths"},"behaviors":{"patrol":{"script":"game","plugins":["npc"]}}},"navigation":{"blockers":["crate","camera","gone"],"links":[{"id":"door","body":"lift"}]},"npc":{"profiles":{"calm":{}},"agents":{"crate":{"profile":"calm"},"ghost":{"profile":"wild"}},"targets":{"moon":{}}},"params":{"speed":1}"##
+        let driver = r##""Driver":{"bindings":{"a":{"module":"patrol","controls":["crate","nobody"]},"b":{"module":"fly"}}}"##
+        let answer = checked(game_with_entity(play, driver, []), "")
+        assert finds(answer, "error", "broken_script_reference", "sdk.libraries/math")
+        assert finds(answer, "error", "broken_plugin_reference", "sdk.behaviors/patrol")
+        for target in ["navigation.blockers/camera", "navigation.blockers/gone", "navigation.links/door", "npc.agents/ghost", "npc.targets/moon", "entity/guard/binding/a"] {
+            assert finds(answer, "error", "broken_entity_reference", target)
+        }
+        assert finds(answer, "error", "broken_behavior_reference", "npc.agents/ghost") && finds(answer, "error", "broken_behavior_reference", "entity/guard/binding/b")
+        assert !answer.contains("navigation.blockers/crate") && !answer.contains("npc.agents/crate")
+        // What this version cannot play is another matter than a mistake
+        assert finds(answer, "error", "not_playable_yet", "game.play.sdk")
+        assert finds(answer, "warning", "play_unchecked", "play.params")
+    }
+}
+
+/// The first game with these actions and axes, and with a script that has this in it
+priv fn game_with_controls(rows: str, script: str) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    let p = changed_game("game.json", "\"actions\": []", rows)
+    assert p.put_record("scripts/play.venom", .Some("pub fn step(state: str, _input: str) -> Result<str, str> { ${script}; .Ok(state) }")) is .Ok(_)
+    move p
+}
+
+test "a control without a key and one that no script reads are told" {
+    provide { std.sys.SystemFs } {
+        let rows = r##""actions":[{"id":"jump","key":"Space"},{"id":"wave","key":"KeyV"},{"id":"idle","key":null,"button":null}]"##
+        let answer = checked(game_with_controls(rows, r##"f.pressed("jump"); f.input("dance"); f.input_of(1u32, "idle")"##), "")
+        told(answer, [
+            "error unmapped_control_action controls/idle+",
+            "warning unmapped_control_action controls/dance",
+            "info unused_control_action controls/wave",
+        ])
+        assert !answer.contains("controls/jump")
+
+        // Nobody can tell how this one reads them
+        assert !checked(game_with_controls(rows, r##"read("jump")"##), "").contains("unused_control_action")
+        let twice = r##""actions":[{"id":"jump","key":"Space"},{"id":"wave","key":"Space"}]"##
+        assert checked(game_with_controls(twice, "()"), "").contains("\"kind\":\"control_binding_error\"")
+    }
+}
+
+/// The first game with this code of an interface, and with this config and style
+priv fn game_with_screen(code: str, config: str, css: str) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    game_with("", [("ui/game.jsx", code), ("ui/config.json", config), ("ui/game.css", css)])
+}
+
+test "buttons that do nothing or cannot be reached are told with their place" {
+    provide { std.sys.SystemFs } {
+        let code = r##"// <button id="old"/>
+function Key(p) { return <button id={p.id} onPress={p.action || p.id}>{p.children}</button> }
+function view(ui) {
+  const text = "<button id='quoted'/>"
+  return <screen id="hud">
+    <Key id="begin"/>
+    <button id="dead">Go</button>
+    <panel>{ui.open && <button id="far" onPress="go" tabIndex={-1}>{"Far"}</button>}</panel>
+    <button id="blank" action="go"/>
+    <button id="icon" action="go" aria-label="Map"/>
+    <button>Nameless</button>
+    {ui.rows.map(row => <button {...row}/>)}
+    <input id="name"/>
+  </screen>
+}
+"##
+        let answer = checked(game_with_screen(code, "{\"version\":1}", ""), "")
+        told(answer, [
+            "error dead_ui_control ui/dead",
+            "error dead_ui_control ui/game.jsx:11:5",
+            "error unfocusable_ui_node ui/far",
+            "warning ui_missing_label ui/blank",
+            "warning interface_unchecked ui",
+        ])
+        assert answer.contains("\"ui\":{\"checked\":8,")
+        for right in ["ui/begin", "ui/icon", "ui/name", "ui/old", "ui/quoted"] { assert !answer.contains(right) }
+    }
+}
+
+test "an interface that cannot be read is an error" {
+    provide { std.sys.SystemFs } {
+        let config = r##"{"version":2,"fonts":{"numbers":"builtin:mono","title":"face"},"images":{"map":"chart"},"presentation":{"openingCamera":"camera","camera":"crate"}}"##
+        told(checked(game_with_screen("function views(ui) { return <screen></panel> }", config, ""), ""), [
+            "error ui_compile_error ui/config.json",
+            "error ui_compile_error ui/game.jsx",
+            "error broken_asset_reference ui.fonts.title",
+            "error broken_asset_reference ui.images.map",
+            "error broken_entity_reference ui.presentation.camera",
+            // The code cannot be read, and it has no `view`
+            "error ui_compile_error ui/game.jsx",
+        ])
+    }
+}
+
+test "a script or scene that nobody looked at is a warning" {
+    provide { std.sys.SystemFs } {
+        let p = game_with("", [("scripts/bad.venom", "std.sys.Fs"), ("scenes/cave.scene.json", "{\"schema\":1,\"scene\":\"cave\",\"entities\":[]}")])
+        let answer = checked(p, "")
+        told(answer, ["error script_compile_error script/bad", "warning scene_unchecked scenes/cave.scene.json"])
+
+        // Nobody gets a better verdict by asking for less
+        let q = game_with("", [("scenes/cave.scene.json", "{\"schema\":1,\"scene\":\"cave\",\"entities\":[]}")])
+        let short = checked(q, ",\"includeWarnings\":false")
+        assert part_of(short, "verdict") == "warn" && short.contains("\"warnings\":1,") && short.contains("\"issues\":[]")
+        assert checked(q, ",\"level\":\"cave\"").starts_with("not_ported\n")
+    }
+}
+
+test "with a folder the check compiles scripts and looks for the files of assets" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(checks_with_a_folder())
+    }
+}
+
+fn checks_with_a_folder() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("checks")?
+    let p = svc.store.read_revision(head_of(svc))?
+    let asset = some_asset("wav", "{\"cue\":\"ring\"}")
+    p.put_record("assets/bell.asset.json", .Some(asset))?
+    p.put_record("scripts/good.venom", .Some("pub fn run(state: str, _input: str) -> Result<str, str> { .Ok(state) }"))?
+    p.put_record("scripts/wrong.venom", .Some("pub fn run(state: str, _input: str) -> Result<str, str> {\n    .Ok(stat)\n}"))?
+    let sess = svc.store.get_session("local", sid)?
+    let head = head_of(svc)
+    let made = svc.store.commit_tree(sess, head, .None, p, "two scripts")?.id.clone()
+
+    let ask = "\"session\":\"${sid}\",\"revision\":\"${made}\""
+    let answer = folder_asks(mut svc, "qa.check", ask)
+    assert finds(answer, "error", "script_compile_error", "script/wrong") && answer.contains("Line 2: ")
+    assert finds(answer, "error", "broken_asset_reference", "asset/bell")
+    assert !answer.contains("script/good")
+
+    keep_stored(db.root, pe_plugin.KeptFile { digest: pe_codec.digest_str("wav"), format: "wav", bytes: std.bytes.of_str("wav") })?
+    assert !folder_asks(mut svc, "qa.check", ask).contains("asset/bell")
+    end_service(mut svc, db)
+}

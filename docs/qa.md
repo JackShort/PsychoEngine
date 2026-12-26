@@ -31,6 +31,20 @@ Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and 
    - Detects interactive nodes lacking handlers (`dead_ui_control`), enabled buttons/controls whose activation produces zero commands, state changes, or screen transitions (`dead_ui_control`), non-focusable interactive nodes (`unfocusable_ui_node`), zero-area/fully-clipped controls (`unfocusable_ui_node`), occluded controls with no reachable hit point (`occluded_ui_node`), and missing accessible labels (`ui_missing_label`).
    - Opens the screens reachable from each phase at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
 
+### What a warning stands for
+
+Some parts are not checked yet. Each of them is a warning, so a project with one never gets `"pass"`:
+
+- `interface_unchecked`: the code of the interface was read and not run. Buttons without a handler, out of reach of the keyboard or without a label are found where the code writes them down. Buttons that a loop or a value makes are not.
+- `script_unchecked`: nobody has compiled the script, because this host has no compiler, or it is no `.venom` script.
+- `sound_unchecked`: a sound graph or sound event. The recordings that a graph names are checked.
+- `sequence_unchecked`: of a sequence only the clips and sounds are checked.
+- `scene_unchecked`, `controls_unchecked`, `play_unchecked`: a scene that the game does not start with, controls in `ui.presentation`, and `play.params` or `play.triggers`.
+
+The walking mesh is not baked yet, so nothing says whether every place can be reached: `play.navigation` is `not_playable_yet`. `progress_never_read` and `level` are missing.
+
+A part that this version cannot play is the error `not_playable_yet`, apart from `schema_validation` for a value that is wrong. `checks.play` has the ticks that were played and the digest of the end. With `includeWarnings: false` the answer lists errors only. The verdict and the counts stay the same.
+
 ### Example
 
 ```sh

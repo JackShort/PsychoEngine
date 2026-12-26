@@ -1,0 +1,260 @@
+/// What can be said about the interface of a game without running it: its settings, its style, and the
+/// elements that its code writes down. Nothing here knows what the code does, so a button that is
+/// made in a loop or gets its action from a value is left alone.
+namespace engine
+
+/// An element in the code of the interface.
+priv struct ViewElement {
+    tag: str
+    /// The code of each property. A text has its quotes, any other value stands in brackets.
+    props: pe_codec.SortedMap<str>
+    /// More properties come from a value.
+    spread: bool
+    /// Nothing stands inside it.
+    empty: bool
+    /// Its file, line and column
+    place: str
+}
+
+/// The elements that a player can use, as `main` has them
+priv const USED_TAGS: [str; 7] = ["button", "input", "textarea", "select", "tab", "checkbox", "slider"]
+/// These do something by themselves
+priv const OWN_USE: [str; 5] = ["input", "textarea", "select", "tab", "tabs"]
+priv const USE_PROPS: [str; 16] = [
+    "action", "onPress", "onInput", "onChange", "onSubmit", "onSelect", "onPointerDown", "onPointerUp", "onDrag", "onDrop", "onDismiss",
+    "onKey", "optionOf", "listOf", "draggable", "dropTarget",
+]
+
+/// Answers with how many elements it found that a player can use.
+fn check_interface(p: Project, mut f: GameFaults) -> u64 {
+    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return 0u64 }
+    let config = object_value(p.ui_json)
+    check_view_settings(p, config, mut f)
+    let css = j_opt_str(config, "css") ?? ""
+    match move sheet_fault(css) {
+        .Some(why) => f.error("ui_compile_error", "ui/game.css", "The style of the interface cannot be read: ${why}", "Fix the CSS with ui.set.")
+        .None => {}
+    }
+    let source = j_opt_str(config, "jsx") ?? ""
+    let used = 0u64
+    match move lowered(source) {
+        .Ok(code) => { used = check_elements(code, mut f) }
+        .Err(why) => f.error("ui_compile_error", "ui/game.jsx", "The code of the interface cannot be read: ${why}", "Fix the JSX with ui.set.")
+    }
+    if !names_word(source, "view") {
+        f.error("ui_compile_error", "ui/game.jsx", "The code has no function view(ui), so there is nothing to show", "Add function view(ui) that returns a <screen>.")
+    }
+    f.warning(
+        "interface_unchecked", "ui", "this version read the code of the interface and did not run it",
+        "Look at its screens in the running game.",
+    )
+    used
+}
+
+priv fn sheet_fault(css: str) -> Option<str> {
+    let _ = interface.Sheet.parse(css) catch { e => return .Some(e.message()) }
+    .None
+}
+
+priv fn lowered(source: str) -> Result<str, str> {
+    let code = interface.jsx_transform(source) catch { e => return .Err(e.message()) }
+    .Ok(code)
+}
+
+priv fn check_view_settings(p: Project, config: std.json.Value, mut f: GameFaults) {
+    let version = match config.get_view("version") { .Some(v) => v.as_u64() ?? 0u64, .None => 1u64 }
+    if version != 1u64 { f.error("ui_compile_error", "ui/config.json", "version needs to be 1", "Write \"version\": 1 into ui/config.json.") }
+    for field in ["openingCamera", "camera"] {
+        let .Some(id) = j_opt_str(value_below(config, ["presentation"]), field) else { continue }
+        f.checked += 1u64
+        if !has_component(p, id, "Camera") {
+            f.error("broken_entity_reference", "ui.presentation.${field}", "UI presentation.${field} references missing or non-Camera entity '${id}'", "Create a Camera entity with that ID or update ui.presentation.")
+        }
+    }
+    let fonts = value_below(config, ["fonts"])
+    if fonts is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let id = values[i].as_str() ?? ""
+            f.checked += 1u64
+            if id != "builtin:mono" && !has_format(p, id, ["ttf", "otf", "glyphs"]) {
+                f.error("broken_asset_reference", "ui.fonts.${keys[i]}", "The interface needs the font '${id}', and no font asset has that ID", "Import the font with asset.import, or use builtin:mono.")
+            }
+        }
+    }
+    let images = value_below(config, ["images"])
+    if images is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let id = values[i].as_str() ?? ""
+            f.checked += 1u64
+            if !has_format(p, id, ["png", "svg"]) {
+                f.error("broken_asset_reference", "ui.images.${keys[i]}", "The interface needs the picture '${id}', and no PNG or SVG asset has that ID", "Import the picture with asset.import.")
+            }
+        }
+    }
+}
+
+priv fn has_format(p: Project, id: str, formats: [str]) -> bool { match p.assets.get_view(id) { .Some(asset) => is_one_of(asset.format, formats), .None => false } }
+
+priv fn check_elements(code: str, mut f: GameFaults) -> u64 {
+    let all = Vec.new<ViewElement>()
+    collect_elements(code, mut all, 0u64)
+    let used = 0u64
+    for i in 0u64..all.len() {
+        let e = all[i]
+        let does = e.spread || is_one_of(e.tag, OWN_USE) || has_any(e.props, USE_PROPS)
+        if !is_one_of(e.tag, USED_TAGS) && !has_any(e.props, ["action", "onPress"]) { continue }
+        used += 1u64
+        let id = match e.props.get_view("id") { .Some(told) => plain_text(told) ?? "", .None => "" }
+        let whose = if id.is_empty() { e.place.clone() } else { id.clone() }
+        // A place begins with the folder already
+        let target = if id.is_empty() { e.place.clone() } else { "ui/${id}" }
+        if !does {
+            f.error("dead_ui_control", target, "Interactive UI node '${whose}' (<${e.tag}>) has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
+        }
+        if !e.spread && !e.props.contains("disabled") && is_out_of_reach(e.props) {
+            f.error("unfocusable_ui_node", target, "Interactive UI node '${whose}' (<${e.tag}>) is not reachable by keyboard/gamepad focus", "Remove the negative tabIndex or focusable={false} so keyboard and gamepad players can reach it.")
+        }
+        if !e.spread && e.empty && !is_one_of(e.tag, ["input", "textarea"]) && !has_any(e.props, ["aria-label", "label"]) {
+            f.warning("ui_missing_label", target, "Interactive UI node '${whose}' (<${e.tag}>) has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
+        }
+    }
+    used
+}
+
+priv fn has_any(props: pe_codec.SortedMap<str>, names: [str]) -> bool {
+    for i in 0u64..names.len() { if props.contains(names[i]) { return true } }
+    false
+}
+
+priv fn is_out_of_reach(props: pe_codec.SortedMap<str>) -> bool {
+    let tab = match props.get_view("tabIndex") { .Some(told) => within_brackets(told).trim().starts_with("-"), .None => false }
+    let never = match props.get_view("focusable") { .Some(told) => within_brackets(told).trim() == "false", .None => false }
+    tab || never
+}
+
+priv fn within_brackets(code: str) -> str {
+    if code.starts_with("(") && code.ends_with(")") { code[1u64..(code.len() - 1u64)].clone() } else { code.clone() }
+}
+
+/// The text that a value is, if it is one and nothing else.
+priv fn plain_text(code: str) -> Option<str> {
+    let inner = within_brackets(code)
+    let bare = inner.trim()
+    let b: [u8] = bare
+    if b.len() < 2u64 || !is_quote(b[0u64]) || after_view_text(b, 0u64) != b.len() { return .None }
+    if b[0u64] == '`' && bare.contains("{") { return .None }
+    .Some(bare[1u64..(b.len() - 1u64)].clone())
+}
+
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '`' }
+
+/// The place behind the text that begins at `from`.
+priv fn after_view_text(b: [u8], from: u64) -> u64 {
+    let i = from + 1u64
+    while i < b.len() {
+        if b[i] == '\\' { i += 2u64; continue }
+        if b[i] == b[from] { return i + 1u64 }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The place behind a text or a comment, or `from` if none begins there.
+priv fn after_quiet(b: [u8], from: u64) -> u64 {
+    if is_quote(b[from]) { return after_view_text(b, from) }
+    if b[from] != '/' || from + 1u64 >= b.len() { return from }
+    let i = from + 2u64
+    if b[from + 1u64] == '/' {
+        while i < b.len() && b[i] != '\n' { i += 1u64 }
+        return i
+    }
+    if b[from + 1u64] == '*' {
+        while i + 1u64 < b.len() && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+        return if i + 2u64 < b.len() { i + 2u64 } else { b.len() }
+    }
+    from
+}
+
+/// The place behind the bracket that closes the one at `from`.
+priv fn after_brackets(b: [u8], from: u64) -> u64 {
+    let deep = 0u64
+    let i = from
+    while i < b.len() {
+        let on = after_quiet(b, i)
+        if on != i { i = on; continue }
+        if b[i] == '(' || b[i] == '[' || b[i] == '{' { deep += 1u64 }
+        if b[i] == ')' || b[i] == ']' || b[i] == '}' {
+            if deep <= 1u64 { return i + 1u64 }
+            deep -= 1u64
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The elements in code that `interface.jsx_transform` has written: each is
+/// `__jsx(tag,{"name":value,...(more)},[children],"file:line:column")`.
+priv fn collect_elements(code: str, mut out: Vec<ViewElement>, deep: u64) {
+    if deep > interface.JSX_MAX_DEPTH { return }
+    let b: [u8] = code
+    let call: [u8] = "__jsx("
+    let at = |i: u64| -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+    let i = 0u64
+    while i < b.len() {
+        let on = after_quiet(b, i)
+        if on != i { i = on; continue }
+        if b[i] != '_' || !std.bytes.starts_with(b[i..b.len()], call) { i += 1u64; continue }
+        let start = i + 6u64
+        let own = at(start) == '"'
+        let end = start
+        if own { end = after_view_text(b, start) } else { while end < b.len() && b[end] != ',' { end += 1u64 } }
+        let props = pe_codec.SortedMap.new<str>()
+        let spread = false
+        i = end + 2u64
+        while at(i) != '}' {
+            if at(i) == ',' { i += 1u64; continue }
+            if at(i) == '.' {
+                let close = after_brackets(b, i + 3u64)
+                spread = true
+                collect_elements(std.text.from_utf8_lossy(b[(i + 3u64)..close]), mut out, deep + 1u64)
+                i = close
+                continue
+            }
+            // Not what the function writes
+            if at(i) != '"' { return }
+            let named = after_view_text(b, i)
+            let name = std.text.from_utf8_lossy(b[(i + 1u64)..(named - 1u64)])
+            let from = named + 1u64
+            let close = if at(from) == '(' { after_brackets(b, from) } else if is_quote(at(from)) { after_view_text(b, from) } else { from + 4u64 }
+            if close > b.len() { return }
+            let value = std.text.from_utf8_lossy(b[from..close])
+            if value.starts_with("(") { collect_elements(within_brackets(value), mut out, deep + 1u64) }
+            let _ = props.insert(name, value)
+            i = close
+        }
+        // Behind `},` are the children, and behind those the place
+        i += 2u64
+        if at(i) != '[' { return }
+        let last = after_brackets(b, i) + 1u64
+        let place = if at(last) == '"' { std.text.from_utf8_lossy(b[(last + 1u64)..(after_view_text(b, last) - 1u64)]) } else { "" }
+        if own {
+            let tag = std.text.from_utf8_lossy(b[(start + 1u64)..(end - 1u64)])
+            out.push(ViewElement { tag, props: move props, spread, empty: at(i + 1u64) == ']', place })
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_name_part(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '-' }
+
+/// Whether a word stands in the code, alone and not as a part of another.
+priv fn names_word(code: str, word: str) -> bool {
+    let b: [u8] = code
+    let w: [u8] = word
+    for i in 0u64..b.len() {
+        let end = i + w.len()
+        if end > b.len() { return false }
+        if b[i] == w[0u64] && std.bytes.starts_with(b[i..b.len()], w) && (i == 0u64 || !is_name_part(b[i - 1u64])) && (end == b.len() || !is_name_part(b[end])) { return true }
+    }
+    false
+}

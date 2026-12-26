@@ -6,6 +6,8 @@ pub service Errands {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer
     /// A file of the project's folder, if it has no more than `most` bytes.
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault>
+    /// Compile a script of the game without running it. `.Nothing`, or what the compiler says.
+    fn try_script(source: str) -> pe_plugin.Answer
     /// Store a file with the project.
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault>
     /// The one full path of a folder that is there, however it is written.
@@ -34,6 +36,7 @@ pub service Errands {
 /// A host without a folder, which knows only the records of its project.
 pub layer Errands.Folderless: Errands {
     fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This project has no folder, so its files cannot be read.")) }
+    fn try_script(_source: str) -> pe_plugin.Answer { refusal(EngineFault.new("no_folder", "This host has no compiler.")) }
     fn bring(_root: str, _path: str, _most: u64) -> Result<Vec<u8>, EngineFault> { .Err(no_folder()) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(EngineFault.new("no_folder", "This project has no folder to store files in.")) }
     fn whole_path(_folder: str) -> Result<str, EngineFault> { .Err(no_folder()) }
@@ -202,6 +205,12 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
             }
         }
     }
+    fn try_script(source: str) -> pe_plugin.Answer {
+        match script_answer(pe_script.LibraryScripts.call(game_script_language(source), source, "")) {
+            .Refused { code, message, details } => .Refused { code: code.clone(), message: message.clone(), details: details.clone() }
+            _ => .Nothing
+        }
+    }
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> { read_project_file(root, path, most) }
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault> { keep_stored(root, file) }
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault> {
@@ -220,6 +229,18 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
     fn library_read(shelf: str, name: str) -> Result<Option<Vec<u8>>, EngineFault> { read_library(shelf, name) }
     fn library_keep(shelf: str, name: str, bytes: Vec<u8>) -> Result<(), EngineFault> { keep_in_library(shelf, name, bytes) }
     fn create(what: NewProject) -> Result<str, EngineFault> { create_in_folder(what) }
+}
+
+/// A script of a game without any words but its own. Its call does not go into the script, so that is
+/// compiled and loaded, and does nothing.
+priv fn game_script_language(source: str) -> pe_script.ScriptLibrary {
+    let step = pe_script.validate_confinement(source) is .Ok(.Step)
+    pe_script.ScriptLibrary {
+        name: "pe_game_script"
+        files: Vec.new<(str, str)>()
+        entry: if step { "pub fn step(" } else { "pub fn run(" }
+        call: ".Ok(input_str.clone())"
+    }
 }
 
 priv fn script_answer(done: Result<str, pe_script.LibraryScriptError>) -> pe_plugin.Answer {

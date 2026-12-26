@@ -1,0 +1,55 @@
+/// Whether a player can use the controls of a game, and whether its scripts read the ones that it has.
+namespace engine
+
+/// What a script asks a frame of the game with the name of a control
+priv const CONTROL_WORDS: [str; 6] = ["input", "pressed", "released", "input_of", "pressed_of", "released_of"]
+
+/// Answers with the number of controls. Those with a wrong value were told when the game was read.
+fn check_controls(plan: world.ControlPlan, p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<ScriptWord>>, mut f: GameFaults) -> u64 {
+    if !member_names(value_below(object_value(p.ui_json), ["presentation", "controls"])).is_empty() {
+        f.warning("controls_unchecked", "ui.presentation.controls", "this version reads only the controls in game.play.controls", "Move them to game.play.controls.")
+    }
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        if b.keys.is_empty() && b.button is .None && b.mouse is .None && b.stick is .None {
+            let name = b.reference()
+            f.error("unmapped_control_action", "controls/${name}", "Control binding '${name}' has no keyboard key, mouse button, gamepad button, or axis mapped", "Assign a key, mouse, or button in play.controls.actions or play.controls.axes.")
+        }
+    }
+    // A game that says nothing of controls may get them from somewhere else
+    if member_names(value_below(game, ["play", "controls"])).is_empty() { return plan.bindings.len() }
+
+    let some_known = false
+    for i in 0u64..said.len() {
+        let .Some(words) = said.val_at_view(i) else { continue }
+        for k in 0u64..words.len() {
+            if words[k].text.is_empty() || !is_one_of(words[k].given_to, CONTROL_WORDS) { continue }
+            if means_a_control(words[k].text, plan) { some_known = true; continue }
+            let name = shown_name(words[k].text)
+            f.warning("unmapped_control_action", "controls/${name}", "Gameplay script reads input '${name}', which is not mapped in declared controls", "Add an entry for this input in play.controls.actions or play.controls.axes.")
+        }
+    }
+    // Without any known one, the scripts read them in a way that nobody sees here
+    if !some_known { return plan.bindings.len() }
+    for i in 0u64..plan.bindings.len() {
+        let id = plan.bindings[i].id.clone()
+        if plan.bindings[i].is_action && !is_said(id, said) {
+            f.info("unused_control_action", "controls/${id}", "Declared control action '${id}' was not directly referenced in scripts", "Verify whether a behavior or the interface uses this action, or remove it if obsolete.")
+        }
+    }
+    plan.bindings.len()
+}
+
+priv fn means_a_control(said: str, plan: world.ControlPlan) -> bool {
+    for i in 0u64..plan.bindings.len() { if may_mean(said, plan.bindings[i].id) { return true } }
+    plan.look_delta && (may_mean(said, "lookDX") || may_mean(said, "lookDY"))
+}
+
+/// Whether any text of a script is this name. It may go to a sequence that it skips, or to a list.
+priv fn is_said(name: str, said: pe_codec.SortedMap<Vec<ScriptWord>>) -> bool {
+    for i in 0u64..said.len() {
+        let .Some(words) = said.val_at_view(i) else { continue }
+        for k in 0u64..words.len() { if may_mean(words[k].text, name) { return true } }
+    }
+    false
+}

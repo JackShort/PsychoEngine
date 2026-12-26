@@ -1,0 +1,149 @@
+/// Whether all that a game wants to be heard can be heard: the sounds of `play.audio`, and those that
+/// events, sequences and scripts name. What makes no sound does so without an error in a game, so
+/// nobody would find out.
+namespace engine
+
+/// The sounds that every game has without a file (`packages/sound/src/layers.blood`).
+priv const NAMED_CUES: [str; 30] = [
+    "zap", "burst", "impact", "boom", "boost", "charge", "shield", "warning", "beep", "ping", "pickup", "chime", "bell", "score", "win",
+    "lose", "bounce", "swish", "rim", "squeak", "step", "breath", "heartbeat", "creak", "door", "knock", "click", "rumble", "whoosh", "rustle",
+]
+
+/// The names that `play.audio` gives to sounds
+priv fn own_cues(audio: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    for section in ["graphs", "cues", "soundEvents"] {
+        let .Some(named) = audio.get_view(section) else { continue }
+        let names = member_names(named)
+        for i in 0u64..names.len() { out.push(names[i].clone()) }
+    }
+    out
+}
+
+/// Whether a name, or one that a script puts together, can be heard.
+priv fn is_heard(said: str, own: Vec<str>) -> bool {
+    for i in 0u64..own.len() { if may_mean(said, own[i]) { return true } }
+    for i in 0u64..NAMED_CUES.len() { if may_mean(said, NAMED_CUES[i]) { return true } }
+    // These play as well, though nobody calls them cues
+    !has_gap(said) && !sound.preset(said).is_empty()
+}
+
+priv fn is_recording(p: Project, id: str) -> bool { match p.assets.get_view(id) { .Some(asset) => asset.format == "wav", .None => false } }
+
+priv fn check_recording(p: Project, own: std.json.Value, place: str, mut f: GameFaults) {
+    let .Some(file) = j_opt_str(own, "file") else { return }
+    f.checked += 1u64
+    if !is_recording(p, file) {
+        f.error("broken_audio_cue_reference", place, "This sound needs the recording '${file}', and no WAV asset has that ID", "Import a WAV file with asset.import, or give the sound a name or tones instead.")
+    }
+}
+
+/// Of the ambience or the music: a text, or an object with `preset` or `file`.
+priv fn check_lasting(p: Project, own: std.json.Value, place: str, music: bool, mut f: GameFaults) {
+    check_recording(p, own, place, mut f)
+    let name = match own.as_str() { .Some(text) => text, .None => j_opt_str(own, "preset") ?? "" }
+    if name.is_empty() { return }
+    let known = if music { sound.score(name) is .Some(_) } else { !sound.texture(name).is_empty() }
+    if !known {
+        f.error("broken_audio_cue_reference", place, "Nothing that plays all the time is called '${name}'", if music { "Use pulse, groove, cinematic or tension, or a WAV asset as `file`." } else { "Use rain, wind, hum or crowd, or a WAV asset as `file`." })
+    }
+}
+
+/// `game` is `game.json`, and `said` has the words of each script by its ID.
+fn check_sounds(p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<ScriptWord>>, mut f: GameFaults) {
+    let audio = value_below(game, ["play", "audio"])
+    let own = own_cues(audio)
+    let declare = "Declare the cue in play.audio.cues, play.audio.graphs or play.audio.soundEvents."
+
+    let cues = value_below(audio, ["cues"])
+    if cues is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let place = "play.audio.cues/${keys[i]}"
+            f.checked += 1u64
+            if !sound.is_sound_name(keys[i]) { f.error("broken_audio_cue_reference", place, "'${keys[i]}' cannot be the name of a sound", "Use up to 96 letters, digits, dots, dashes and underscores.") }
+            check_recording(p, values[i], place, mut f)
+            let graph = j_opt_str(values[i], "graph")
+            if graph is .Some(id) {
+                if value_below(audio, ["graphs"]).get_view(id) is .None {
+                    f.error("broken_audio_cue_reference", place, "Audio cue '${keys[i]}' references missing graph '${id}'", "Author the graph with audio.set or update cue.graph.")
+                }
+            } else if j_opt_str(values[i], "file") is .None && values[i].get_view("layers") is .None {
+                let name = match values[i].as_str() { .Some(text) => text, .None => j_opt_str(values[i], "preset") ?? keys[i].clone() }
+                if sound.preset(name).is_empty() {
+                    f.error("broken_audio_cue_reference", place, "Audio cue '${keys[i]}' makes no sound: it has no file, no graph and no tones, and no named sound is called '${name}'", "Give it a file, a graph, layers, or the preset of a named sound such as chime.")
+                }
+            }
+        }
+    }
+
+    let ambient = value_below(audio, ["ambient"])
+    if ambient is .List { items } {
+        for i in 0u64..items.len() { check_lasting(p, items[i], "play.audio.ambient[${i}]", false, mut f) }
+    } else {
+        check_lasting(p, ambient, "play.audio.ambient", false, mut f)
+    }
+    check_lasting(p, value_below(audio, ["music"]), "play.audio.music", true, mut f)
+
+    let events = value_below(audio, ["events"])
+    if events is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            f.checked += 1u64
+            let name = match values[i].as_str() { .Some(text) => text, .None => j_opt_str(values[i], "cue") ?? "" }
+            if !name.is_empty() && !is_heard(name, own) {
+                f.error("broken_audio_cue_reference", "play.audio.events/${keys[i]}", "Audio event mapping '${keys[i]}' targets undeclared cue '${name}'", declare)
+            }
+        }
+    }
+    check_sound_graphs(p, audio, mut f)
+
+    for i in 0u64..said.len() {
+        let .Some(id) = said.key_at(i) else { continue }
+        let .Some(words) = said.val_at_view(i) else { continue }
+        let named = script_cues(words)
+        for k in 0u64..named.len() {
+            if is_heard(named[k], own) { continue }
+            let name = shown_name(named[k])
+            let message = if has_gap(named[k]) {
+                "Script '${id}' builds the audio cue name '${name}', and no sound of the game matches it"
+            } else {
+                "Script '${id}' triggers audio cue '${name}', which is not declared in play.audio"
+            }
+            f.error("broken_audio_cue_reference", "script/${id}/cue/${name}", message, declare)
+        }
+    }
+
+    let films = value_below(game, ["play", "sequences"])
+    if films is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            f.checked += 1u64
+            let list = value_below(values[i], ["cues"])
+            let .List { items } = list else { continue }
+            for k in 0u64..items.len() {
+                let name = j_opt_str(items[k], "cue") ?? ""
+                if !name.is_empty() && !is_heard(name, own) {
+                    f.error("broken_audio_cue_reference", "play.sequences/${keys[i]}/cue/${name}", "Sequence '${keys[i]}' plays audio cue '${name}', which is not declared in play.audio", declare)
+                }
+            }
+        }
+    }
+}
+
+/// The recordings of the sound graphs. This version cannot say more about them.
+priv fn check_sound_graphs(p: Project, audio: std.json.Value, mut f: GameFaults) {
+    let graphs = value_below(audio, ["graphs"])
+    if graphs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            f.checked += 1u64
+            let place = "play.audio.graphs/${keys[i]}"
+            let nodes = value_below(values[i], ["nodes"])
+            if nodes is .List { items } {
+                for k in 0u64..items.len() { if j_opt_str(items[k], "type") == .Some("sample") { check_recording(p, items[k], place, mut f) } }
+            }
+            f.warning("sound_unchecked", place, "this version cannot play or check sound graphs yet", "Listen to it in the version before, or use a cue with a file or layers.")
+        }
+    }
+    let events = member_names(value_below(audio, ["soundEvents"]))
+    for i in 0u64..events.len() {
+        f.warning("sound_unchecked", "play.audio.soundEvents/${events[i]}", "this version cannot play or check sound events yet", "Use play.audio.events with a cue.")
+    }
+}
