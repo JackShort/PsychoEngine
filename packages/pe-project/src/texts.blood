@@ -1,0 +1,266 @@
+/// A project as the texts of its files. The text is the only truth: what this version does not know
+/// stays in it, and a file that nobody changed keeps every byte.
+namespace pe_project
+
+/// One file of a project.
+pub struct ProjectFile {
+    pub text: str
+    /// Digest of the bytes that were read. None for a file that is not on the disk yet.
+    pub read: Option<str>
+}
+
+/// All files of a project by their path in it, such as `scenes/main.scene.json`.
+pub struct ProjectTexts {
+    pub files: pe_codec.SortedMap<ProjectFile>
+}
+
+priv struct RawFile {
+    bytes: Vec<u8>
+    digest: str
+}
+
+/// What one look at the disk found.
+priv struct Folder {
+    root: str
+    files: pe_codec.SortedMap<RawFile>
+    faults: Vec<Fault>
+}
+
+/// How often a project is read again because somebody wrote into it meanwhile.
+priv const LOOKS: u64 = 4u64
+
+/// Reads a project's folder, or says everything that is wrong with it. Two looks in a row have to
+/// find the same, so files that somebody is writing are never mixed.
+pub fn ProjectTexts.read(root: str) -> Result<ProjectTexts, Vec<Fault>> needs { std.sys.Fs } {
+    // Windows opens long paths only if they are full ones
+    let full = std.sys.Fs.resolve(root) catch {
+        e => {
+            let faults = Vec.new<Fault>()
+            faults.push(Fault.of_disk("not_a_project", root, e))
+            return .Err(move faults)
+        }
+    }
+    let before = Folder.look(full)
+    for _ in 1u64..LOOKS {
+        let after = Folder.look(full)
+        if before.same_files(after) { return texts_of(move after) }
+        before = move after
+    }
+    let faults = Vec.new<Fault>()
+    faults.push(Fault.new("files_changing", root, "something keeps writing into this folder"))
+    .Err(move faults)
+}
+
+priv fn Folder.look(root: str) -> Folder needs { std.sys.Fs } {
+    let f = Folder { root: root.clone(), files: pe_codec.SortedMap.new<RawFile>(), faults: Vec.new<Fault>() }
+    let top = std.sys.Fs.list(root) catch {
+        e => {
+            f.faults.push(Fault.of_disk("not_a_project", root, e))
+            return move f
+        }
+    }
+    if !is_there(top, "game.json", "game.json", false, mut f.faults) {
+        if f.faults.is_empty() { f.faults.push(Fault.new("not_a_project", root, "this folder holds no game.json")) }
+        return move f
+    }
+    let ui = f.list("ui", top)
+    for i in 0u64..SINGLE_FILES.len() {
+        let path = SINGLE_FILES[i]
+        let there = if path.starts_with("ui/") {
+            is_there(ui, path[3u64..path.len()], path, false, mut f.faults)
+        } else {
+            is_there(top, path, path, false, mut f.faults)
+        }
+        if there { f.load(path) }
+    }
+    for i in 0u64..FILE_KINDS.len() {
+        let folder = FILE_KINDS[i].0
+        let ending = FILE_KINDS[i].1
+        let found = f.list(folder, top)
+        for j in 0u64..found.len() {
+            if !found[j].name.ends_with(ending) { continue }
+            let path = "${folder}/${found[j].name}"
+            if !right_kind(found[j].kind, path, false, mut f.faults) { continue }
+            if id_in(path) is .None {
+                note(mut f.faults, Fault.new("invalid_id", path, "its name needs letters, digits, dots, dashes and underscores only"))
+                continue
+            }
+            f.load(path)
+        }
+    }
+    move f
+}
+
+/// The entries of a folder of the project. A folder that is not there has none.
+priv fn Folder.list(mut f: Folder, folder: str, top: [std.sys.DirEntry]) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    if !is_there(top, folder, folder, true, mut f.faults) { return Vec.new<std.sys.DirEntry>() }
+    std.sys.Fs.list("${f.root}/${folder}") catch {
+        e => {
+            note(mut f.faults, Fault.of_disk("file_unreadable", folder, e))
+            Vec.new<std.sys.DirEntry>()
+        }
+    }
+}
+
+priv fn Folder.load(mut f: Folder, path: str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${f.root}/${path}") catch {
+        e => {
+            note(mut f.faults, Fault.of_disk("file_unreadable", path, e))
+            return
+        }
+    }
+    let digest = pe_codec.digest(bytes.view_of())
+    let _ = f.files.insert(path.clone(), RawFile { bytes: move bytes, digest: move digest })
+}
+
+/// Whether `name` is among the entries of a folder, as a plain file or as a folder.
+priv fn is_there(entries: [std.sys.DirEntry], name: str, path: str, folder: bool, mut faults: Vec<Fault>) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].name == name { return right_kind(entries[i].kind, path, folder, mut faults) }
+    }
+    // Windows and most Macs would open it all the same, Linux would not
+    for i in 0u64..entries.len() {
+        if std.text.eq_ignore_ascii_case(entries[i].name, name) {
+            note(mut faults, Fault.new("wrong_case", path, "is written '${entries[i].name}' on the disk"))
+        }
+    }
+    false
+}
+
+priv fn right_kind(kind: std.sys.FileKind, path: str, folder: bool, mut faults: Vec<Fault>) -> bool {
+    match kind {
+        .File if !folder => return true
+        .Dir if folder => return true
+        .Symlink => note(mut faults, Fault.new("linked_file", path, "is a link, and a save would write outside the project"))
+        _ => note(mut faults, Fault.new("not_a_file", path, if folder { "needs to be a folder" } else { "needs to be a file" }))
+    }
+    false
+}
+
+priv fn Folder.same_files(a: Folder, b: Folder) -> bool {
+    if a.files.len() != b.files.len() || a.faults.len() != b.faults.len() { return false }
+    for i in 0u64..a.files.len() {
+        let .Some(path) = a.files.key_at(i) else { return false }
+        let .Some(one) = a.files.val_at_view(i) else { return false }
+        let .Some(other) = b.files.get_view(path) else { return false }
+        if one.digest != other.digest { return false }
+    }
+    true
+}
+
+/// The texts of what was found, if every file can be read as what it is.
+priv fn texts_of(move folder: Folder) -> Result<ProjectTexts, Vec<Fault>> {
+    let Folder { root: _, files, faults } = move folder
+    let out = pe_codec.SortedMap.new<ProjectFile>()
+    for i in 0u64..files.len() {
+        let .Some(path) = files.key_at(i) else { continue }
+        let .Some(raw) = files.val_at_view(i) else { continue }
+        let text = std.text.from_utf8_slice(raw.bytes.view_of()) catch {
+            _ => {
+                faults.push(Fault.new("not_text", path, "is no UTF-8 text"))
+                continue
+            }
+        }
+        check_json(path, text, mut faults)
+        let _ = out.insert(path.to_owned(), ProjectFile { text: move text, read: .Some(raw.digest.clone()) })
+    }
+    let parts: [str; 3] = ["ui/config.json", "ui/game.jsx", "ui/game.css"]
+    let any = false
+    for i in 0u64..parts.len() { if files.contains(parts[i]) { any = true } }
+    for i in 0u64..parts.len() {
+        if any && !files.contains(parts[i]) {
+            faults.push(Fault.new("interface_incomplete", parts[i], "is missing, and the interface needs all three of its files"))
+        }
+    }
+    if faults.is_empty() { .Ok(ProjectTexts { files: move out }) } else { .Err(move faults) }
+}
+
+/// `game.lock` is left out: nothing reads its fields.
+priv fn check_json(path: str, text: str, mut faults: Vec<Fault>) {
+    if !path.ends_with(".json") { return }
+    let b: [u8] = text
+    if b.len() >= 3u64 && b[0u64] == 239u8 && b[1u64] == 187u8 && b[2u64] == 191u8 {
+        faults.push(Fault.new("byte_order_mark", path, "begins with a byte order mark. Save it as UTF-8 without one"))
+        return
+    }
+    match (try std.json.Value.parse(text)) {
+        .Ok(.Object { .. }) => {}
+        .Ok(_) => faults.push(Fault.new("bad_json", path, "needs an object"))
+        .Err(e) => faults.push(Fault.new("bad_json", path, e.format_in(text)))
+    }
+}
+
+/// The value of a JSON file.
+pub fn ProjectTexts.json(p: ProjectTexts, path: str) -> Result<std.json.Value, Fault> {
+    let .Some(file) = p.files.get_view(path) else {
+        return .Err(Fault.new("file_missing", path, "is no file of this project"))
+    }
+    let v = std.json.Value.parse(file.text) catch { e => return .Err(Fault.new("bad_json", path, e.format_in(file.text))) }
+    .Ok(move v)
+}
+
+/// Gives a JSON file a new value, or makes the file. The same value changes nothing, however the
+/// file is written, and a file with the line ends of Windows keeps them.
+pub fn ProjectTexts.set_json(mut p: ProjectTexts, path: str, v: std.json.Value) -> Result<(), Fault> {
+    if !path.ends_with(".json") { return .Err(Fault.new("invalid_path", path, "is no JSON file")) }
+    let windows = false
+    if p.files.get_view(path) is .Some(file) {
+        let old = std.json.Value.parse(file.text) catch { e => return .Err(Fault.new("bad_json", path, e.format_in(file.text))) }
+        if std.json.encode<std.json.Value>(old) == std.json.encode<std.json.Value>(v) { return .Ok(()) }
+        windows = file.text.contains("\r\n")
+    }
+    let text = json_text(v) catch { e => return .Err(Fault.new("bad_json", path, e.format())) }
+    // A line break inside a text is written `\n`, so only those between the lines are met
+    p.set_text(path, if windows { text.replace("\n", "\r\n") } else { move text })
+}
+
+/// Gives a file a new text, or makes the file.
+pub fn ProjectTexts.set_text(mut p: ProjectTexts, path: str, move text: str) -> Result<(), Fault> {
+    let read: Option<str> = .None
+    match p.files.get_view(path) {
+        .Some(file) => { read = file.read.clone() }
+        .None => if p.new_path_fault(path) is .Some(fault) { return .Err(move fault) }
+    }
+    let _ = p.files.insert(path.clone(), ProjectFile { text: move text, read: move read })
+    .Ok(())
+}
+
+/// Why a file must not be made in this project, on any system.
+priv fn ProjectTexts.new_path_fault(p: ProjectTexts, path: str) -> Option<Fault> {
+    let .Some(id) = id_in(path) else { return .Some(Fault.new("invalid_path", path, "is no place for a file of a project")) }
+    if is_device_name(id) { return .Some(Fault.new("invalid_id", path, "'${id}' is the name of a device on Windows")) }
+    if p.same_but_for_case(path) is .Some(other) {
+        return .Some(Fault.new("invalid_id", path, "is the same file as '${other}' on Windows"))
+    }
+    .None
+}
+
+/// The file whose path is this one but for upper and lower case.
+pub fn ProjectTexts.same_but_for_case(p: ProjectTexts, path: str) -> Option<str> {
+    let names = p.files.keys_view()
+    for i in 0u64..names.len() {
+        if names[i] != path && std.text.eq_ignore_ascii_case(names[i], path) { return .Some(names[i].clone()) }
+    }
+    .None
+}
+
+/// The files whose text is not the one on the disk.
+pub fn ProjectTexts.changed(p: ProjectTexts) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..p.files.len() {
+        let .Some(path) = p.files.key_at(i) else { continue }
+        let .Some(file) = p.files.val_at_view(i) else { continue }
+        let same = match file.read { .Some(d) => pe_codec.digest_str(file.text) == d, .None => false }
+        if !same { out.push(path.to_owned()) }
+    }
+    out
+}
+
+/// A value as the files of a project are written: two spaces a level, one value a line, and a line
+/// break at the end. Order and numbers stay as they are in the value.
+pub fn json_text(v: std.json.Value) -> str fails { std.json.Bad } {
+    // The library stops at 64 MiB unless told otherwise. A scene may be larger
+    let text = std.json.format_pretty_with(std.json.encode<std.json.Value>(v), std.json.PrettyOptions { max_output: 4294967296u64 })?
+    text.push("\n")
+    text
+}
