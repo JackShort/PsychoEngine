@@ -299,8 +299,10 @@ pub fn export(p:&Project,dest:&Path)->Result<Value>{
 }
 /// Refuse a web player that can't run the scripts that this engine compiles.
 fn runs(player:&[u8])->Result<()>{
-   ensure!(crate::desktop::runs_scripts(player),"the web player in target/client and this engine were built from different versions, so the player can't run the scripts of a game and the game would not start. Build both with ./scripts/build.sh");
-   Ok(())
+   match crate::desktop::misfit(player){
+      None=>Ok(()),
+      Some(why)=>bail!("the web player in target/client {why}. Build both with ./scripts/build.sh"),
+   }
 }
 pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    let home=root();let web=home.join("web");let client=home.join("target/client");
@@ -1023,9 +1025,10 @@ mod tests {
         let mark = world::SCRIPT_MARK.as_bytes();
         let player = |mark: &[u8]| [b"\0asm data ".as_slice(), mark, b" more"].concat();
         super::runs(&player(mark)).unwrap();
-        for other in [&mark[..mark.len() - 1], b"pe-script-modules:0123456789abcdef".as_slice(), b"".as_slice()] {
+        let none = "before players named the scripts";
+        for (other, says) in [(b"pe-script-modules:0123456789abcdef".as_slice(), "different versions"), (b"".as_slice(), none)] {
             let told = super::runs(&player(other)).unwrap_err().to_string();
-            assert!(told.contains("different versions") && told.contains("scripts/build.sh"), "{told}");
+            assert!(told.contains(says) && told.contains("scripts/build.sh"), "{told}");
         }
     }
     #[test]

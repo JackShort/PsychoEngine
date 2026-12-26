@@ -137,11 +137,11 @@ fn only_a_matching_verified_player_is_packed() {
 
     // One that runs the modules of another version of the script engine, and one without any mark.
     let at = bytes.windows(world::SCRIPT_MARK.len()).position(|w| w == world::SCRIPT_MARK.as_bytes()).unwrap();
-    for change in [world::SCRIPT_MARK.len() - 1, 0] {
+    for (change, says) in [(world::SCRIPT_MARK.len() - 1, "different versions"), (0, "before players named the scripts")] {
         let mut other = bytes.clone();
         other[at + change] ^= 1;
         install(root, WIN, &other);
-        assert!(refused(None).contains("different versions") && refused(None).contains("scripts/build.sh"), "{}", refused(None));
+        assert!(refused(None).contains(says) && refused(None).contains("scripts/build.sh"), "{}", refused(None));
     }
 
     // A named player answers for the platform it runs on, and only that one.
@@ -442,6 +442,12 @@ fn only_an_authoring_player_has_its_tools_and_no_game_ships_with_it() {
     assert_eq!(tracer_in(&root.0, Ok(player.clone())).unwrap(), (player, pack::sha(&bytes)));
     let refused = find_in(&root.0, None, Some(WIN)).unwrap_err().to_string();
     assert!(refused.contains("authoring player"), "{refused}");
+    // One of another version traces no game, and its tools still start.
+    let old = [program(X64, windows::WINDOWED, false).as_slice(), TRACER, b"// pe-authoring-only: kiln\n"].concat();
+    let player = install(&root.0, WIN, &old).join(WIN.player());
+    let refused = tracer_in(&root.0, Ok(player.clone())).unwrap_err().to_string();
+    assert!(refused.contains("before players named the scripts") && refused.contains("scripts/build.sh"), "{refused}");
+    assert!(tool_in(&root.0, Ok(player), "kiln").is_ok());
 
     let empty = folder();
     let missing = tracer_in(&empty.0, local_in(&empty.0, None, None, None)).unwrap_err();
