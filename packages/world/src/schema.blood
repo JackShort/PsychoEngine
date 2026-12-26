@@ -299,6 +299,8 @@ pub struct VisualSpec {
     pub scale: [f32; 3]
     pub size: [f32; 3]
     pub color: str
+    /// A surface of the project that it wears
+    pub material: Option<str>
     pub roughness: f32
     pub metallic: f32
     /// How much rain darkens and smooths it. Without one its material decides.
@@ -326,6 +328,7 @@ pub fn VisualSpec.default() -> VisualSpec {
         scale: [1.0f32, 1.0f32, 1.0f32]
         size: [1.0f32, 1.0f32, 1.0f32]
         color: "#ffffff"
+        material: .None
         roughness: 0.55f32
         metallic: 0.0f32
         wetness: .None
@@ -357,6 +360,7 @@ pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
         scale: v.scale
         size: v.size
         color: v.color.clone()
+        material: match v.material { .Some(m) => .Some(m.clone()), .None => .None }
         roughness: v.roughness
         metallic: v.metallic
         wetness: v.wetness
@@ -599,10 +603,43 @@ pub fn Game.terrain_or_default(g: Game) -> Terrain {
     }
 }
 
+/// Which row of the textures a surface has, and the `MAT_FLAG_…` of `art` that say how it is read.
+@derive(Copy, Eq, Show)
+pub struct SurfaceSlot {
+    pub slot: u32
+    pub flags: u32
+}
+
+/// A file that a project brought in: what it is and where its bytes lie.
+@derive(Eq, Show)
+pub struct Asset {
+    /// BLAKE3 of the bytes
+    pub digest: str
+    pub format: str
+    /// In the project's folder
+    pub source: str
+    pub license: str
+    pub author: str
+    pub distribute: bool
+    pub bytes: u64
+    /// How it was brought in, as JSON text. Empty without any.
+    pub settings: str
+    /// For a surface
+    pub surface: Option<SurfaceSlot>
+}
+
+pub fn Asset.clone_asset(a: Asset) -> Asset {
+    Asset {
+        digest: a.digest.clone(), format: a.format.clone(), source: a.source.clone(), license: a.license.clone(), author: a.author.clone(),
+        distribute: a.distribute, bytes: a.bytes, settings: a.settings.clone(), surface: a.surface,
+    }
+}
+
 pub struct Project {
     pub game: Game
     pub scene: SceneData
     pub scripts: pe_codec.SortedMap<str>
+    pub assets: pe_codec.SortedMap<Asset>
     /// The settings of the interface as their text. Empty without one.
     pub ui: str
 }
@@ -612,17 +649,30 @@ pub fn Project.new(move game: Game, move scene: SceneData) -> Project {
         game: move game
         scene: move scene
         scripts: pe_codec.SortedMap.new<str>()
+        assets: pe_codec.SortedMap.new<Asset>()
         ui: ""
     }
 }
 
 pub fn Project.clone_project(p: Project) -> Project {
+    let assets = pe_codec.SortedMap.new<Asset>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) { let _ = assets.insert(p.assets.keys_view()[i].clone(), a.clone_asset()) }
+    }
     Project {
         game: p.game.clone_game()
         scene: p.scene.clone_scene()
         scripts: clone_str_map(p.scripts)
+        assets: move assets
         ui: p.ui.clone()
     }
+}
+
+/// The surface that a look wears, if the project has it.
+pub fn Project.surface_of(p: Project, v: VisualSpec) -> Option<SurfaceSlot> {
+    let .Some(id) = v.material else { return .None }
+    let .Some(a) = p.assets.get_view(id) else { return .None }
+    a.surface
 }
 
 /// Where an entity stands without the height of the ground below it, as for a camera.

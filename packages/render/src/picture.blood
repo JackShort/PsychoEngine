@@ -20,6 +20,8 @@ pub struct Picture {
     pub lamps: Vec<Lamp> = Vec.new<Lamp>()
     /// The shapes of light that lamps name by their number
     pub profiles: Vec<LightProfile> = Vec.new<LightProfile>()
+    /// What ground and models wear
+    pub textures: Textures = Textures.none()
     /// Features that the scene lacks, as `FWD_ABSENT_…`. Their code is left out of the shader.
     pub absent: u32
     /// Decides how fine the shadow maps are
@@ -220,7 +222,7 @@ priv fn push_run(mut runs: Vec<[u32; 2]>, first: u32, count: u32) {
     }
 }
 
-priv fn push_word(mut out: Vec<u8>, w: u32) {
+fn push_word(mut out: Vec<u8>, w: u32) {
     out.push((w & 255u32).to_u8())
     out.push((w >> 8u32 & 255u32).to_u8())
     out.push((w >> 16u32 & 255u32).to_u8())
@@ -361,20 +363,21 @@ priv fn look_from_lamps(mut k: Keeper, mut lamps: LampLight, mut f: FrameBlock, 
     lamps.enter(mut f)
     let compact = p.tier.is_compact()
     let soft = if compact { 0u32 } else { SHADE_LOCAL_SOFT }
-    f.words(OFF_FRAME_SHADING, [SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | soft, 0u32, 0u32, if compact { 192u32 } else { 256u32 }])
+    f.words(OFF_FRAME_SHADING, [SHADE_LIGHT_CLUSTERS | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES | SHADE_MATERIAL_DEPTH | soft, 0u32, 0u32, if compact { 192u32 } else { 256u32 }])
     // Everything stands still and is drawn into every map, so the plan need not know what it is.
     lamps.shadows.plan.plan(rows.view_of(), lamp_camera(p.lens, p.lens.sight()), [], [], LampFrame { hold: false })
     lamps.shadows.prepare(mut k, mut f, lamps.cells)?
 }
 
 /// Puts everything that draws the picture on the device's stream, and asks for its pixels.
-pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+pub fn draw_picture(mut k: Keeper, p: Picture) fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let samplers = Samplers.new(mut k.dev)?
     let blank = Blank.new(mut k)?
     let light = Light.new(mut k, p)?
     let canvas = Canvas.new(mut k, p.lens.width, p.lens.height)?
     let frame = still_frame(p.lens, p.sky, p.now)
     frame.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
+    p.textures.color_ground(mut frame, p.now.land)
     let scenery = Scenery.new(mut k, p.scenery)?
     let crowd = Crowd.new(mut k, p.models)?
     look_from_sun(mut k, mut light.sun, mut frame, p, (scenery.casts.len() + crowd.casts.len()).to_u32())?
@@ -382,8 +385,7 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     let absent = p.absent & ~lamp_features(p.lamps.view_of())
     let uniform = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, frame.bytes.view_of())?
     let noise = grain(mut k)?
-    // Without a texture in it, every surface shows its plain colour.
-    let surfaces = k.buffer(.Rest, "surface table", 32256u64, gpu.BUF_UNIFORM)?
+    let wear = Wear.new(mut k, p.textures, blank.layers)?
     // Fixed exposure reads nothing from here.
     let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE)?
 
@@ -395,12 +397,12 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
 
     let coverage = forward_pipeline(mut k.dev, forward, "scenery", "coverage", .Depth, absent, scenery_layout())?
     let coverage_group = k.dev.create_bind_group(coverage.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, uniform), sampler(9u32, samplers.tile), view(10u32, blank.layers), whole(12u32, surfaces),
+        whole(0u32, uniform), sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table),
     ])?
     let surface = forward_pipeline(mut k.dev, forward, "scenery", "surface", .Surface, absent, scenery_layout())?
     let lit: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, uniform), sampler(3u32, samplers.nearer), whole(6u32, blank.probes), view(8u32, noise), sampler(9u32, samplers.tile),
-        view(10u32, blank.layers), view(11u32, blank.layers), whole(12u32, surfaces), whole(13u32, blank.nodes), view(22u32, light.sky),
+        view(10u32, wear.color), view(11u32, wear.response), whole(12u32, wear.table), whole(13u32, blank.nodes), view(22u32, light.sky),
         sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(32u32, blank.cubes), view(33u32, light.lamps.shadows.atlas),
         sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
@@ -416,7 +418,7 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
     crowd.entries(mut lit)
     let model_group = k.dev.create_bind_group(model.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lit.view_of())?
 
-    let casters = ShadowCast.new(mut k, forward, light, uniform, crowd, [sampler(9u32, samplers.tile), view(10u32, blank.layers), whole(12u32, surfaces)])?
+    let casters = ShadowCast.new(mut k, forward, light, uniform, crowd, [sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
 
     let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
     let compose_group = k.dev.create_bind_group(compose.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
@@ -471,6 +473,7 @@ pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, T
 pub fn try_picture(mut k: Keeper, p: Picture) -> Result<(), str> {
     draw_picture(mut k, p) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        TextureError { slot } => return .Err("the texture in slot ${slot} is broken, or of another format than the arrays")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
         TableError { bytes, width, height } => return .Err("the table of the sky has ${bytes} bytes, which is not ${width} by ${height}")

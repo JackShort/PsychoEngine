@@ -3,8 +3,13 @@ namespace pe_player_desktop
 
 /// The texts of a project's folder, and what could not be read.
 priv fn read_folder(root: str) -> world.Reading needs { std.sys.Fs } {
-    let (scenes, scripts) = (texts_in("${root}/scenes", ".scene.json"), texts_in("${root}/scripts", ".venom"))
-    world.read_project(text_or("${root}/game.json", ""), scenes, scripts, text_or("${root}/ui/config.json", ""))
+    world.read_project(world.ProjectTexts {
+        game: text_or("${root}/game.json", "")
+        scenes: texts_in("${root}/scenes", ".scene.json")
+        scripts: texts_in("${root}/scripts", ".venom")
+        assets: texts_in("${root}/assets", ".asset.json")
+        ui: text_or("${root}/ui/config.json", "")
+    })
 }
 
 priv fn text_or(path: str, without: str) -> str needs { std.sys.Fs } {
@@ -24,7 +29,38 @@ priv fn texts_in(folder: str, ending: str) -> pe_codec.SortedMap<str> needs { st
     out
 }
 
-/// The picture of a project before play begins, with everything that it lacks.
+/// The bytes of an asset, from the engine's own store or else from the project's folder. Only those
+/// that its record names count.
+priv fn asset_bytes(root: str, a: world.Asset) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${root}/.engine/blobs/${a.digest}") catch {
+        _ => std.sys.Fs.read("${root}/${a.source}") catch { _ => return .Err("'${a.source}' could not be read") }
+    }
+    if bytes.len() != a.bytes || pe_codec.hex_encode(std.hash.blake3(bytes.view_of())) != a.digest {
+        return .Err("'${a.source}' does not hold the bytes that its record names")
+    }
+    .Ok(move bytes)
+}
+
+/// The textures that a project's looks wear, from the files of its assets.
+priv fn read_textures(root: str, p: world.Project, format: art.BlockFormat, mut issues: Vec<world.Issue>) -> pe_render.Textures needs { std.sys.Fs } {
+    let out = pe_render.Textures.none()
+    out.format = format
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        let .Some(own) = a.surface else { continue }
+        let lacks = |message: str| world.Issue { path: "assets/${p.assets.keys_view()[i]}", message: message.clone() }
+        let bytes = match move asset_bytes(root, a) {
+            .Ok(b) => move b
+            .Err(why) => { issues.push(lacks(why)); continue }
+        }
+        let all = out.add(bytes.view_of(), own) catch { _ => { issues.push(lacks("'${a.source}' is no texture that this version reads")); continue } }
+        if !all { issues.push(lacks("its maps finer than 512 texels are not drawn yet")) }
+    }
+    out
+}
+
+/// The picture of a project before play begins, with everything that it lacks. Its textures are for
+/// whoever can read files to add.
 pub fn project_picture(p: world.Project, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
     let pe_render.Staged { lens, now, scenery, models, lamps, issues } = pe_render.Staged.of(p, width, height)
     let env = p.game.environment
@@ -58,9 +94,10 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     let lines = Vec.new<str>()
     for i in 0u64..read.issues.len() { lines.push("${read.issues[i].path}: ${read.issues[i].message}") }
     if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(lines, "\n")}") }
-    let (picture, lacks) = project_picture(read.project, cli.width, cli.height)
-    for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
     let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
+    let (picture, lacks) = project_picture(read.project, cli.width, cli.height)
+    picture.textures = read_textures(root, read.project, card.texture_format(), mut lacks)
+    for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
     let made = card.view_scene(picture, 1073741824u64)
     card.close()
     let seen = made?

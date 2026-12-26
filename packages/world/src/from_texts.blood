@@ -1,7 +1,25 @@
-/// A project from the texts of its files: `game.json`, the scenes, the scripts and the interface.
-/// It opens no files itself. What this version cannot read is an issue with its path, never a
+/// A project from the texts of its files. It opens no files itself. What this version cannot read is an issue with its path, never a
 /// default in its place.
 namespace world
+
+/// The texts of a project's files, those of a folder by name without its ending.
+pub struct ProjectTexts {
+    pub game: str
+    /// `scenes/<name>.scene.json`. Only the one that the game starts with counts, as in `main`.
+    pub scenes: pe_codec.SortedMap<str>
+    pub scripts: pe_codec.SortedMap<str>
+    /// `assets/<name>.asset.json`
+    pub assets: pe_codec.SortedMap<str>
+    /// `ui/config.json`, empty without one
+    pub ui: str
+}
+
+pub fn ProjectTexts.new(game: str) -> ProjectTexts {
+    ProjectTexts {
+        game: game.clone(), scenes: pe_codec.SortedMap.new<str>(), scripts: pe_codec.SortedMap.new<str>(),
+        assets: pe_codec.SortedMap.new<str>(), ui: "",
+    }
+}
 
 /// A project as far as this version understands it, with everything it does not.
 pub struct Reading {
@@ -14,33 +32,21 @@ pub struct Reading {
 }
 
 /// The project, or everything that is wrong with it.
-pub fn Project.from_texts(
-    game: str,
-    scenes: pe_codec.SortedMap<str>,
-    scripts: pe_codec.SortedMap<str>,
-    ui: str,
-) -> Result<Project, Vec<Issue>> {
-    let Reading { project, issues, .. } = read_project(game, scenes, scripts, ui)
+pub fn Project.from_texts(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
+    let Reading { project, issues, .. } = read_project(texts)
     if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
 }
 
-/// `scenes` holds the text of `scenes/<name>.scene.json` by name. Only the one that the game
-/// starts with counts, as in `main`.
-pub fn read_project(
-    game: str,
-    scenes: pe_codec.SortedMap<str>,
-    scripts: pe_codec.SortedMap<str>,
-    ui: str,
-) -> Reading {
+pub fn read_project(texts: ProjectTexts) -> Reading {
     let issues = Vec.new<Issue>()
     let play = ""
     let bodies = pe_codec.SortedMap.new<str>()
-    let .Some(f) = Fields.of_text(game, "game", mut issues) else {
+    let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
         return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, play: "", bodies: move bodies }
     }
     let g = read_game(move f, mut play, mut issues)
-    let scene = match scenes.get_view(g.scene) {
+    let scene = match texts.scenes.get_view(g.scene) {
         .Some(text) => {
             let path = "scenes/${g.scene}"
             match move Fields.of_text(text, path, mut issues) {
@@ -56,13 +62,64 @@ pub fn read_project(
     if g.scene != scene.scene {
         issues.push(Issue { path: "game.scene", message: "names '${g.scene}', but that file holds the scene '${scene.scene}'" })
     }
-    if !scripts.contains(g.rules) {
+    if !texts.scripts.contains(g.rules) {
         issues.push(Issue { path: "game.rules", message: "there is no script '${g.rules}'" })
     }
     let project = Project.new(move g, move scene)
-    project.scripts = clone_str_map(scripts)
-    project.ui = ui.clone()
+    project.scripts = clone_str_map(texts.scripts)
+    project.ui = texts.ui.clone()
+    read_assets(texts.assets, mut project.assets, mut issues)
+    let list = "scenes/${project.game.scene}: entities"
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.visual is .Some(v) { check_materials(v, project.assets, "${list}.${e.id}.components.Visual", mut issues) }
+    }
     Reading { project: move project, issues: move issues, play: move play, bodies: move bodies }
+}
+
+priv fn read_assets(texts: pe_codec.SortedMap<str>, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
+    let slots = std.Map.new<u32, str>()
+    for i in 0u64..texts.len() {
+        let id = texts.keys_view()[i]
+        let .Some(f) = Fields.of_text(texts.val_at_view(i) ?? "", "assets/${id}", mut issues) else { continue }
+        f.needs(["digest", "format", "source", "license"])
+        let a = Asset {
+            digest: f.text("digest", ""), format: f.text("format", ""), source: f.text("source", ""), license: f.text("license", "")
+            author: f.text("author", ""), distribute: f.flag("distribute", false)
+            bytes: f.whole("bytes", 0i64, 0i64, 9007199254740991i64).to_u64()
+            settings: "", surface: .None
+        }
+        a.settings = f.raw_text("settings")
+        if a.format == "surface" && f.of_settings(a.settings) is .Some(own) {
+            if slots.lookup(own.slot) is .Some(other) { f.issue("settings.slot", "is the one of '${other}' too") }
+            slots.insert(own.slot, id.clone())
+            a.surface = .Some(own)
+        }
+        f.end([], mut issues)
+        let _ = assets.insert(id.clone(), move a)
+    }
+}
+
+/// How many surfaces a project may have, `MAX_LAYERS` in `art`.
+pub const MAX_SURFACES: i64 = 2016i64
+
+/// What the settings of a surface say about its textures. Whatever else is in them tells how the
+/// surface was brought in.
+priv fn Fields.of_settings(mut f: Fields, text: str) -> Option<SurfaceSlot> {
+    let .Some(s) = Fields.of_text(text, "${f.path}.settings", mut f.found) else { return .None }
+    s.needs(["slot"])
+    let own = SurfaceSlot { slot: s.whole("slot", 0i64, 0i64, MAX_SURFACES - 1i64).to_u32(), flags: s.whole("flags", 0i64, 0i64, 65535i64).to_u32() }
+    s.leave(mut f.found)
+    .Some(own)
+}
+
+/// Whether every part wears a surface that the project has.
+priv fn check_materials(v: VisualSpec, assets: pe_codec.SortedMap<Asset>, path: str, mut issues: Vec<Issue>) {
+    if v.material is .Some(id) {
+        let worn = match assets.get_view(id) { .Some(a) => a.surface is .Some(_), .None => false }
+        if !worn { issues.push(Issue { path: "${path}.material", message: "there is no surface '${id}', and this version reads no other materials yet" }) }
+    }
+    for i in 0u64..v.parts.len() { check_materials(v.parts[i], assets, "${path}.parts[${i}]", mut issues) }
 }
 
 priv fn read_game(move f: Fields, mut play: str, mut issues: Vec<Issue>) -> Game {
@@ -299,6 +356,7 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     v.scale = f.sizes("scale", v.scale)
     v.size = f.sizes("size", v.size)
     v.color = f.color_text(if f.has("tint") { "tint" } else { "color" }, v.color)
+    v.material = f.maybe_text("material")
     v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
     v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
     v.wetness = f.maybe_within("wetness", 0.0f32, 1.0f32)
@@ -326,7 +384,7 @@ priv fn read_visual(move f: Fields, depth: u64, mut count: u64, mut issues: Vec<
     if known && v.kind != "model" && v.asset is .Some(_) { f.issue("asset", "belongs on a model") }
     f.end([
         "shading", "shadowOnly", "sortOffset", "viewmodel", "viewmodelShadow", "sectionMask", "form",
-        "material", "materials", "renderTarget", "clip", "speed", "looping",
+        "materials", "renderTarget", "clip", "speed", "looping",
         "positions", "indices", "normals", "uv",
     ], mut issues)
     v

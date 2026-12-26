@@ -301,10 +301,10 @@ priv fn small_scene() -> world.Reading {
     all.push(one("pill", "1.6,2.7,6", up, "\"kind\":\"capsule\",\"size\":[0.8,1.8,0.8],\"color\":\"#59a868\",\"roughness\":0.5"))
     // The lamp is part of a group, and the shade that it could have is hidden.
     all.push(one("lamp", "-1.2,2,6.2", up, "\"parts\":[{\"kind\":\"box\",\"translation\":[0,0.5,0],\"size\":[0.6,0.6,0.6],\"color\":\"#ffd890\",\"emission\":2,\"roughness\":0.5},{\"kind\":\"sphere\",\"visible\":false}]"))
-    let (scenes, scripts) = (pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>())
-    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${std.text.join(all, ",")}]}")
-    let _ = scripts.insert("game", "rules")
-    world.read_project(game, scenes, scripts, "")
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${std.text.join(all, ",")}]}")
+    let _ = texts.scripts.insert("game", "rules")
+    world.read_project(texts)
 }
 
 test "a picture of a project has every shape once and says what it lacks" {
@@ -314,7 +314,7 @@ test "a picture of a project has every shape once and says what it lacks" {
     assert lacks.is_empty()
     assert picture.lens.eye == pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32) && picture.lens.fov == 49.0f32
     assert picture.models.meshes.len() == 7u64 && picture.models.placed.len() == 7u64
-    // Two crates share a shape. One of glass, a lamp and a lake can't be drawn yet.
+    // Two crates share a shape. One of glass and a lake can't be drawn yet, but its lamp can.
     let p = move read.project
     let twin = p.scene.entities[1u64].clone_entity()
     twin.id = "twin"
@@ -335,7 +335,23 @@ test "a picture of a project has every shape once and says what it lacks" {
     assert more.models.placed[7u64].mesh == more.models.placed[0u64].mesh && more.models.placed[7u64].tag != more.models.placed[0u64].tag
     let paths = Vec.new<str>()
     for i in 0u64..missing.len() { paths.push(missing[i].path.clone()) }
-    assert std.text.join(paths, " ") == "game.terrain.water entities.glass.Visual.opacity entities"
+    assert std.text.join(paths, " ") == "game.terrain.water entities.glass.Visual.opacity"
+    assert more.lamps.len() == 1u64 && more.lamps[0u64].id == "glass"
+}
+
+/// The file of a surface: red above, blue below, without relief, dull and no metal.
+priv fn two_colors(slot: u32, flags: u32) -> Vec<u8> fails { art.ArtError } {
+    let (rgb, response, extra) = (Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+    for i in 0u64..4096u64 {
+        let up = i < 2048u64
+        rgb.push(if up { 200u8 } else { 20u8 }); rgb.push(20u8); rgb.push(if up { 20u8 } else { 200u8 })
+        response.push(128u8); response.push(128u8); response.push(200u8)
+        extra.push(255u8); extra.push(0u8)
+    }
+    let color = art.jpeg_encode_baseline(rgb.view_of(), 64u32, 64u32, 3u8, 95u32)?
+    let maps = art.jpeg_encode_baseline(response.view_of(), 64u32, 64u32, 3u8, 95u32)?
+    let packed = std.compress.deflate.deflate_level(extra.view_of(), 1u8)
+    art.write_mat1_packet(slot, 64u32, flags, color.view_of(), maps.view_of(), packed.view_of())
 }
 
 test "the renderer's own shaders draw a small scene on the real graphics card" {
@@ -351,7 +367,26 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
     } {
         if std.os.target_os() != 1u8 { return }
         let b = NativeGpuBackend.open_headless(480u32, 270u32, .None)
-        let (picture, _) = project_picture(small_scene().project, 480u32, 270u32)
+        // The drum wears a surface, and one that nobody wears lies in a slot far above.
+        let world.Reading { project: p, .. } = small_scene()
+        for (id, slot) in [("band", 3u32), ("spare", 40u32)] {
+            let _ = p.assets.insert(id.clone(), world.Asset {
+                digest: "", format: "surface", source: "", license: "", author: "", distribute: false, bytes: 0u64, settings: ""
+                surface: .Some(world.SurfaceSlot { slot, flags: 32u32 })
+            })
+        }
+        let worn = match p.scene.entities[3u64].visual { .Some(v) => v.clone_visual(), .None => world.VisualSpec.default() }
+        worn.material = .Some("band")
+        p.scene.entities[3u64].visual = .Some(move worn)
+        let (picture, _) = project_picture(p, 480u32, 270u32)
+        picture.textures.format = b.texture_format()
+        for slot in [3u32, 40u32] {
+            let own = world.SurfaceSlot { slot, flags: 32u32 }
+            assert picture.textures.add(two_colors(slot, 32u32)?.view_of(), own)?
+            // A file for another slot than its asset names is refused.
+            assert (try picture.textures.add(two_colors(slot + 1u32, 32u32)?.view_of(), own)).is_err()
+        }
+        assert picture.textures.all.len() == 2u64 && picture.textures.all[0u64].mean.x > 0.25f32 && picture.textures.all[0u64].mean.y < 0.02f32
         let made = b.view_scene(picture, 1073741824u64)
         // Without a single model as well.
         picture.models = pe_render.Models.none()
@@ -372,9 +407,11 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
                 assert seen.rgba[sky + 2u64] > seen.rgba[sky]
                 assert seen.rgba[grass + 1u64] > seen.rgba[grass] && seen.rgba[grass + 1u64] > seen.rgba[grass + 2u64]
                 assert seen.rgba[path] > seen.rgba[path + 1u64]
-                // The shapes in their colours: a blue drum, a red cone, a green pill and a lamp that glows.
-                let (drum, cone, pill, lamp) = (at(250u64, 95u64), at(318u64, 95u64), at(298u64, 115u64), at(195u64, 128u64))
-                assert seen.rgba[drum + 2u64] > seen.rgba[drum] + 40u8
+                // The shapes in their colours: a drum in those of its surface under its own blue, a red
+                // cone, a green pill and a lamp that glows.
+                let (drum, foot, cone, pill, lamp) = (at(250u64, 80u64), at(250u64, 108u64), at(318u64, 95u64), at(298u64, 115u64), at(195u64, 128u64))
+                assert seen.rgba[drum] > seen.rgba[drum + 2u64] && seen.rgba[drum] > seen.rgba[foot] + 20u8
+                assert seen.rgba[foot + 2u64] > seen.rgba[foot] + 40u8 && seen.rgba[foot + 2u64] > seen.rgba[drum + 2u64] + 40u8
                 assert seen.rgba[cone] > seen.rgba[cone + 1u64] + 60u8
                 assert seen.rgba[pill + 1u64] > seen.rgba[pill] + 30u8 && seen.rgba[pill + 2u64] > seen.rgba[grass + 2u64]
                 assert seen.rgba[lamp] > 230u8 && seen.rgba[lamp + 2u64] > 180u8

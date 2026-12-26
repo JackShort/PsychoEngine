@@ -59,7 +59,7 @@ pub fn Staged.of(p: world.Project, width: u32, height: u32) -> Staged {
         }
         if e.visual is .Some(v) && v.visible {
             let whole = Heir { place: world.entity_world_matrix(p, e), opacity: 1.0f32, casts: true, decals: true }
-            c.part(v, whole, FIRST_TAG + i.to_u32(), "${path}.Visual")
+            c.part(p, v, whole, FIRST_TAG + i.to_u32(), "${path}.Visual")
         }
     }
     if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
@@ -98,7 +98,7 @@ fn Casting.undrawn_places(mut c: Casting, t: world.Terrain, env: world.Environme
 }
 
 /// One part of a look and those that belong to it.
-fn Casting.part(mut c: Casting, v: world.VisualSpec, from: Heir, tag: u32, path: str) {
+fn Casting.part(mut c: Casting, p: world.Project, v: world.VisualSpec, from: Heir, tag: u32, path: str) {
     let here = Heir {
         place: from.place.mul_mat4(visual_local_matrix(v))
         opacity: from.opacity * v.opacity
@@ -108,15 +108,15 @@ fn Casting.part(mut c: Casting, v: world.VisualSpec, from: Heir, tag: u32, path:
     if v.kind == "model" {
         c.lacks("${path}.asset", "a model from a file is not drawn yet")
     } else if v.kind != "group" && here.opacity > 0.0f32 {
-        if here.opacity < 1.0f32 { c.lacks("${path}.opacity", "what one can see through is not drawn yet") } else { c.shape(v, here, tag, path) }
+        if here.opacity < 1.0f32 { c.lacks("${path}.opacity", "what one can see through is not drawn yet") } else { c.shape(p, v, here, tag, path) }
     }
     for i in 0u64..v.parts.len() {
         // A hidden part hides what belongs to it.
-        if v.parts[i].visible { c.part(v.parts[i], here, tag, "${path}.parts.${i}") }
+        if v.parts[i].visible { c.part(p, v.parts[i], here, tag, "${path}.parts.${i}") }
     }
 }
 
-fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.shape(mut c: Casting, p: world.Project, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     // Everything that the builder of shapes reads. The size counts too, since a bevel has one width.
     let name = "${v.kind} ${v.size[0u64]} ${v.size[1u64]} ${v.size[2u64]} ${v.segments} ${v.tube} ${v.bevel}"
     if v.uv_meters is .Some(m) { name = "${name} ${m[0u64]} ${m[1u64]}" }
@@ -141,19 +141,27 @@ fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: 
         }
     }
     let color = art.linear(art.to_rgb(v.color))
+    let look = Look {
+        color
+        glow: color.scale(v.emission)
+        roughness: pe_math.f32_clamp(v.roughness, 0.0f32, 1.0f32)
+        metallic: pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32)
+        wetness: v.wetness ?? 1.0f32
+        repeat: v.repeat
+        decals: at.decals
+    }
+    if p.surface_of(v) is .Some(s) {
+        // Its texture says how rough it is and what is metal.
+        look.texture = s.slot
+        look.roughness = 1.0f32
+        look.metallic = 1.0f32
+        if s.flags & art.MAT_FLAG_ALPHA != 0u32 { c.lacks("${path}.material", "holes in a surface are not drawn yet") }
+    }
     c.models.placed.push(Placed {
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
         tag
         casts: at.casts
-        look: Look {
-            color
-            glow: color.scale(v.emission)
-            roughness: pe_math.f32_clamp(v.roughness, 0.0f32, 1.0f32)
-            metallic: pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32)
-            wetness: match v.wetness { .Some(w) => w, .None => 1.0f32 }
-            repeat: v.repeat
-            decals: at.decals
-        }
+        look
     })
 }

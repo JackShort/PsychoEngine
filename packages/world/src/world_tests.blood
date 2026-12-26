@@ -1159,11 +1159,10 @@ test "origin/main 599cf247c: rearranged it_names_what_moved_with_all_that_hangs_
 /// A project with the given pieces of `game.json` and of its scene in the place of the usual ones.
 priv fn read_test_project(environment: str, terrain: str, more: str, entities: str) -> Reading {
     let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":${environment},\"terrain\":${terrain}${more}}"
-    let scenes = pe_codec.SortedMap.new<str>()
-    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities}]}")
-    let scripts = pe_codec.SortedMap.new<str>()
-    let _ = scripts.insert("game", "")
-    read_project(game, scenes, scripts, "")
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities}]}")
+    let _ = texts.scripts.insert("game", "")
+    read_project(texts)
 }
 
 /// What is wrong with it, one line each.
@@ -1245,15 +1244,33 @@ scenes/main: entities.b.parent: there is no entity 'nobody'
     assert r.bodies.get_view("a") is .Some(body) && body == "{\"mass\":2}"
 
     // Whole files that are not there or no JSON
-    let none = pe_codec.SortedMap.new<str>()
-    assert complaints(read_project("{", none, none, "")) == "game: is no JSON: expected str, found Token.End at byte 1\n"
-    assert complaints(read_project("[]", none, none, "")) == "game: needs an object\n"
+    assert complaints(read_project(ProjectTexts.new("{"))) == "game: is no JSON: expected str, found Token.End at byte 1\n"
+    assert complaints(read_project(ProjectTexts.new("[]"))) == "game: needs an object\n"
     let bare = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{}}"
-    match Project.from_texts(bare, none, none, "") {
+    match Project.from_texts(ProjectTexts.new(bare)) {
         .Ok(_) => assert false
         .Err(why) => {
             assert why.len() == 3u64 && why[0u64].path == "game.terrain"
             assert why[1u64].path == "game.scene" && why[2u64].path == "game.rules"
         }
     }
+
+    // Assets, and who wears them
+    let texts = ProjectTexts.new(bare)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"components\":{\"Visual\":{\"kind\":\"box\",\"material\":\"rock\"}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Visual\":{\"kind\":\"box\",\"material\":\"bell\"}}}]}")
+    let _ = texts.scripts.insert("game", "")
+    let file = |format: str, settings: str| "{\"digest\":\"d\",\"format\":\"${format}\",\"source\":\"assets/data/d.x\",\"license\":\"MIT\",\"bytes\":5,\"settings\":${settings}}"
+    let _ = texts.assets.insert("bell", file("wav", "{}"))
+    let _ = texts.assets.insert("moss", file("surface", "{\"slot\":3}"))
+    let _ = texts.assets.insert("rock", file("surface", "{\"slot\":3,\"flags\":32,\"recipe\":{\"kind\":\"surface\"}}"))
+    let _ = texts.assets.insert("snow", file("surface", "{\"slot\":2016}"))
+    let r = read_project(texts)
+    assert complaints(r) == "game.terrain: is missing, and the valley that takes its place cannot be played yet
+assets/rock.settings.slot: is the one of 'moss' too
+assets/snow.settings.slot: needs a whole number from 0 to 2015
+scenes/main: entities.b.components.Visual.material: there is no surface 'bell', and this version reads no other materials yet
+"
+    let .Some(rock) = r.project.assets.get_view("rock") else { assert false; return }
+    assert rock.surface == .Some(SurfaceSlot { slot: 3u32, flags: 32u32 }) && rock.bytes == 5u64
+    assert rock.settings == "{\"slot\":3,\"flags\":32,\"recipe\":{\"kind\":\"surface\"}}"
 }
