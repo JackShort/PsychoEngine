@@ -1,0 +1,42 @@
+/// Numbers from Rust are those of `crates/render/src/cut_walk.rs` at `01d63e8e`.
+namespace pe_render
+
+priv fn walk_blocks(w: CutWalk) -> Vec<u32> { [w.list[i].block for i in 0u64..w.blocks] }
+
+test "blocks are listed while a row takes part and once after" {
+    let walk = CutWalk {}
+    // The second row starts in the last block of the first.
+    let spans = [[0u32, 100u32], [100u32, 300u32], [400u32, 0u32], [400u32, 60u32]]
+    let frame = { mut w: CutWalk, live: [bool; 4] => {
+        w.plan(4u64, 640u64, { k: u64 => CutPart { nodes: spans[k], live: live[k], posed: 0u32 } })
+        walk_blocks(w)
+    } }
+    let none = [false; 4]
+    assert frame(mut walk, none).is_empty()
+    assert frame(mut walk, [true, false, true, false]) == [0u32, 1u32]
+    assert frame(mut walk, [false, false, false, true]) == [0u32, 1u32, 6u32, 7u32]
+    assert frame(mut walk, [false, true, false, true]) == [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+    assert frame(mut walk, none) == [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+    assert frame(mut walk, none).is_empty()
+    walk.touch(3u64)
+    assert frame(mut walk, none) == [6u32, 7u32]
+}
+
+test "roots that joints move lead the list, and long lists fold into lines" {
+    let walk = CutWalk {}
+    let parts = [
+        CutPart { nodes: [0u32, 128u32], live: true, posed: 0u32 }, CutPart { nodes: [128u32, 128u32], live: true, posed: 5u32 },
+        CutPart { nodes: [256u32, 64u32], live: true, posed: 0u32 },
+    ]
+    walk.plan(3u64, 640u64, { k: u64 => parts[k] })
+    assert walk_blocks(walk) == [2u32, 0u32, 1u32, 3u32, 4u32]
+    assert walk.posed() == [1u32, 1u32] && walk.groups() == [1u32, 1u32]
+    // Places beyond the list name no block.
+    assert walk.list.len() == 10u64
+    for i in 5u64..10u64 { assert walk.list[i].block == CUT_NOTHING }
+    let blocks = WALK_WIDE + 5u64
+    let nodes = (blocks * art.CLUSTER_BLOCK).to_u32()
+    walk.plan(1u64, blocks * art.CLUSTER_BLOCK * 3u64, { _: u64 => CutPart { nodes: [0u32, nodes], live: true, posed: nodes } })
+    assert walk.posed() == [WALK_WIDE.to_u32(), 2u32] && walk.groups() == [((blocks + 63u64) / 64u64).to_u32(), 1u32]
+    for i in 0u64..walk.blocks { assert walk.list[i].block == i.to_u32() }
+}

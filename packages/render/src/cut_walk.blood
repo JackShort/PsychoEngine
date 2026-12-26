@@ -1,0 +1,193 @@
+/// Which nodes a cut visits.
+///
+/// The tables hold those of every placement, however many stand out of view, and a detailed model
+/// has far more nodes than any picture draws. So the passes go through blocks of nodes in two
+/// steps. The processor lists the blocks of the placements that take part, and once more those of
+/// the ones that did last time, which clears what they chose. The card then goes through that list.
+/// It keeps the blocks that hold a root and those with a node that may have an open parent, by a
+/// box around all parents of a block. What lies below a closed node costs a sixty-fourth of a test.
+/// Of a placement that draws a whole level, only the blocks of the roots stay.
+///
+/// All of it lies in the table of choices, behind the last node: a state for each block, the list
+/// of the processor, then the number of blocks that stay and their list. Every pass that needs one
+/// of them has that table bound already.
+///
+/// Port of `crates/render/src/cut_walk.rs`.
+namespace pe_render
+
+/// Workgroups that one dimension of a dispatch may have.
+priv const WALK_WIDE: u64 = 65_535u64
+priv const WALK_ROW: u64 = 16u64
+
+@inline
+priv fn blocks_for(nodes: u64) -> u64 { (std.num.max(nodes, 1u64) + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK }
+
+/// Rows that a list of blocks takes, four to a row.
+@inline
+priv fn list_rows(nodes: u64) -> u64 { (blocks_for(nodes) + 3u64) / 4u64 }
+
+priv fn listed_at(nodes: u64) -> u64 { std.num.max(nodes, 1u64) + blocks_for(nodes) }
+
+/// The row that counts the blocks that stay. Their list follows it.
+priv fn taken_at(nodes: u64) -> u64 { listed_at(nodes) + list_rows(nodes) }
+
+/// Bytes of the table of choices for `nodes` nodes and what lies behind them.
+pub fn cut_choice_bytes(nodes: u64) -> u64 { (taken_at(nodes) + 1u64 + list_rows(nodes)) * WALK_ROW }
+
+/// The row with the state of the block of a node, in a table of `nodes` nodes.
+pub fn cut_state_row(nodes: u64, node: u64) -> u64 { std.num.max(nodes, 1u64) + node / art.CLUSTER_BLOCK }
+
+/// What a block of nodes hangs from, as `Block` in refinement.wgsl.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct CutBlock {
+    /// Corner of the box around the parents, and the largest error of any. A negative one keeps the
+    /// block whatever the view.
+    pub lower: [f32; 4] = [0.0f32; 4]
+    /// The other corner, and the pixel limit. That is negative where joints move the parents, and
+    /// the box of the whole placement counts.
+    pub upper: [f32; 4] = [0.0f32; 4]
+}
+
+/// Adds the blocks of one copy, whose records start at `start`.
+pub fn cut_blocks(records: [CutRecord], start: u32, skinned: bool, mut out: Vec<CutBlock>) {
+    let first = 0u64
+    while first < records.len() {
+        let end = std.num.min(first + art.CLUSTER_BLOCK, records.len())
+        out.push(block_of(records, first, end, start, skinned))
+        first = end
+    }
+}
+
+priv fn block_of(records: [CutRecord], first: u64, end: u64, start: u32, skinned: bool) -> CutBlock {
+    let lo = pe_math.Vec3.splat(CUT_FAR)
+    let hi = pe_math.Vec3.splat(-CUT_FAR)
+    let error = 0.0f32
+    let pixels = CUT_FAR
+    for k in first..end {
+        if records[k].mesh[2u64] == 0u32 { continue }
+        pixels = pe_math.f32_min(pixels, records[k].upper[3u64])
+        let parent = records[k].tree[0u64]
+        // A root has none.
+        if parent < start || (parent - start).to_u64() >= records.len() { return CutBlock { lower: [0.0f32, 0.0f32, 0.0f32, -1.0f32] } }
+        let p = (parent - start).to_u64()
+        lo = low_corner(lo, first_three(records[p].lower))
+        hi = high_corner(hi, first_three(records[p].upper))
+        error = pe_math.f32_max(error, records[p].lower[3u64])
+        pixels = pe_math.f32_min(pixels, records[p].upper[3u64])
+    }
+    if skinned { return CutBlock { lower: [0.0f32, 0.0f32, 0.0f32, error], upper: [0.0f32, 0.0f32, 0.0f32, -pixels] } }
+    CutBlock { lower: with_fourth(lo, error), upper: with_fourth(hi, pixels) }
+}
+
+/// The dispatches that the card writes: that through the blocks that stay, and that which copies
+/// the levels.
+pub struct CutSieve {
+    pub groups: pe_gpu_abi.Buffer
+    pub copies: pe_gpu_abi.Buffer
+}
+
+/// `front` indices stand before the output.
+pub fn CutSieve.new(mut k: Keeper, front: u64) -> CutSieve fails { KeepError, pe_gpu_abi.AbiError } {
+    let usage = gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC
+    let last: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    push_word(mut last, front.to_u32())
+    CutSieve { groups: k.filled(.Geometry, "cluster walk", usage, [0u8; 16])?, copies: k.filled(.Geometry, "cluster level copies", usage, last)? }
+}
+
+pub fn CutSieve.bytes(s: CutSieve) -> u64 { s.groups.size + s.copies.size }
+
+/// Before the blocks are sorted out again. `room` is that of the node table.
+pub fn CutSieve.clear(s: CutSieve, mut e: pe_gpu_abi.CommandEncoder, choices: pe_gpu_abi.Buffer, room: u64) {
+    e.clear_buffer(s.groups, 0u32, 0u32)
+    e.clear_buffer(choices, (taken_at(room) * WALK_ROW).to_u32(), WALK_ROW.to_u32())
+}
+
+pub fn CutSieve.give_back(s: CutSieve, mut k: Keeper) {
+    k.release_buffer(.Geometry, s.groups)
+    k.release_buffer(.Geometry, s.copies)
+}
+
+/// A block in the list for the card.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+priv struct WalkEntry { block: u32 }
+
+/// One placement as the list needs it: its nodes, whether it takes part, and how many roots it has
+/// that joints move.
+@derive(Copy, Eq, Show)
+pub struct CutPart {
+    pub nodes: [u32; 2]
+    pub live: bool
+    pub posed: u32
+}
+
+pub struct CutWalk {
+    /// For each row, whether what its nodes chose is still in the table
+    left: Vec<bool> = []
+    /// Kept for its memory. For each block 0 where the list does not have it, 1 where it does, and
+    /// 2 where it also holds roots that joints move.
+    marks: Vec<u8> = []
+    /// Those with such roots first
+    list: Vec<WalkEntry> = []
+    blocks: u64 = 0u64
+    moved: u64 = 0u64
+}
+
+/// Other nodes lie in this row, where strangers may have left choices.
+pub fn CutWalk.touch(mut w: CutWalk, row: u64) {
+    while w.left.len() <= row { w.left.push(false) }
+    w.left[row] = true
+}
+
+/// Lists the blocks for this frame. `room` is that of the node table.
+pub fn CutWalk.plan(mut w: CutWalk, rows: u64, room: u64, part: |u64| -> CutPart) {
+    let blocks = blocks_for(room)
+    w.marks.clear()
+    w.marks.resize_u8(blocks, 0u8)
+    while w.left.len() < rows { w.left.push(false) }
+    let some_move = false
+    for row in 0u64..rows {
+        let p = part(row)
+        let was = w.left[row]
+        w.left[row] = p.live
+        if !(was || p.live) || p.nodes[1u64] == 0u32 { continue }
+        let from = p.nodes[0u64].to_u64() / art.CLUSTER_BLOCK
+        let to = (p.nodes[0u64].to_u64() + p.nodes[1u64].to_u64() - 1u64) / art.CLUSTER_BLOCK
+        for k in from..to + 1u64 { w.marks[k] = 1u8 }
+        if p.posed == 0u32 { continue }
+        some_move = true
+        for k in from..from + (p.posed.to_u64() + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK { w.marks[k] = 2u8 }
+    }
+    w.list.clear()
+    if some_move { w.gather(2u8) }
+    w.moved = w.list.len()
+    w.gather(1u8)
+    w.blocks = w.list.len()
+    // The last workgroup runs beyond the list.
+    let end = std.num.min((w.blocks + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK * art.CLUSTER_BLOCK, blocks)
+    while w.list.len() < end { w.list.push(WalkEntry { block: CUT_NOTHING }) }
+}
+
+/// Adds the blocks with this mark to the list.
+priv fn CutWalk.gather(mut w: CutWalk, mark: u8) {
+    for k in 0u64..w.marks.len() { if w.marks[k] == mark { w.list.push(WalkEntry { block: k.to_u32() }) } }
+}
+
+/// Hands the list to the passes of this frame.
+pub fn CutWalk.write(w: CutWalk, mut d: pe_gpu_abi.GpuDevice, choices: pe_gpu_abi.Buffer, room: u64) fails { pe_gpu_abi.AbiError } {
+    if w.list.is_empty() { return }
+    d.queue_write_buffer(choices, (listed_at(room) * WALK_ROW).to_u32(), std.pod.vec_as_bytes<WalkEntry>(w.list))?
+}
+
+/// Workgroups that sort out the list, a block for each lane.
+pub fn CutWalk.groups(w: CutWalk) -> [u32; 2] { in_lines((w.blocks + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK) }
+
+/// Workgroups that go through the roots that joints move.
+pub fn CutWalk.posed(w: CutWalk) -> [u32; 2] { in_lines(w.moved) }
+
+/// So many workgroups in lines as long as they may be. The last one can be longer than what is
+/// left.
+priv fn in_lines(n: u64) -> [u32; 2] { [std.num.min(n, WALK_WIDE).to_u32(), ((n + WALK_WIDE - 1u64) / WALK_WIDE).to_u32()] }
