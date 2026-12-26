@@ -63,15 +63,28 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     for i in 0u64..done.len() {
         w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
     }
+    // A job starts only once it is saved with its session. Otherwise it would fail for a disk that is
+    // full for a moment.
+    if !w.save(mut svc, db) { return }
     if w.worker is .Some(worker) {
         while w.runner.next_start(svc.jobs) is .Some(id) {
             let start = start_of_job(svc.jobs, worker, w.root, id)
             w.runner.start(mut svc.jobs, db, id, move start)
         }
     }
-    if svc.jobs.unsaved_jobs.is_empty() || svc.jobs.now < w.save_at { return }
-    // Nobody asked, so nobody gets the error. The next request saves too, and answers with it.
-    if save_changes(db, mut svc) is .Some(_) { w.save_at = svc.jobs.now + SAVE_AGAIN_S }
+    // One that could not start has failed at once.
+    let _ = w.save(mut svc, db)
+}
+
+/// Saves the jobs that have changed. Nobody asked, so nobody gets the error. The next request saves
+/// too, and answers with it.
+priv fn ServiceJobs.save(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>) -> bool
+needs { pe.ffi.sqlite.SqliteRaw } {
+    if svc.jobs.unsaved_jobs.is_empty() { return true }
+    if svc.jobs.now < w.save_at { return false }
+    let saved = save_changes(db, mut svc) is .None
+    if !saved { w.save_at = svc.jobs.now + SAVE_AGAIN_S }
+    saved
 }
 
 priv fn start_of_job(q: engine.JobQueue, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault> {

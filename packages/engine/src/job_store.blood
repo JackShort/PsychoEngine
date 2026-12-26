@@ -1,22 +1,40 @@
 /// Background jobs and sealed builds in the database of the project, in the tables `jobs`, `builds`
 /// and `build_seals`. So a service that is started again goes on with what the one before had taken.
 ///
-/// They are written directly and not with the changes of the `ProjectStore`, which does not know
-/// them. The count of saves stays: two programs that each write jobs of their own overwrite nothing.
+/// The `ProjectStore` does not know them, but `save_service` saves both in one transaction. So a job
+/// is never there without its session, nor the answer to a request without its job. Where only jobs
+/// have changed, the count of saves stays.
 ///
 /// The table has no column for how often a job was begun. Its `args` hold that beside the request:
 /// `{"attempts":1,"progress":{...},"request":{...}}`. `progress` is there only for a job that failed or was
 /// cancelled, and says how far it had come. `result` is the result or, of a failed job, the error.
 namespace engine
 
-/// Saves all jobs and builds that have changed since the last call, in one transaction. After an
-/// error none of them is saved, and the next call tries them all again.
-///
-/// The sessions and revisions of the jobs must be saved before, as the tables refer to them.
+/// Saves what has changed in the store and the jobs of a service since the last call, in one
+/// transaction. After an error none of it is saved, and the next call tries it all again.
+pub fn SqliteProjectStore.save_service(db: SqliteProjectStore, st: ProjectStore, mut q: JobQueue) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    write_store(db.handle, st, false, changed_jobs_sql(q)?)?
+    q.unsaved_jobs = Vec.new<str>()
+    q.unsaved_builds = Vec.new<str>()
+    .Ok(())
+}
+
+/// Saves only the jobs and builds that have changed. Their sessions and revisions must be saved
+/// before, as the tables refer to them.
 pub fn SqliteProjectStore.save_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    if q.unsaved_jobs.is_empty() && q.unsaved_builds.is_empty() { return .Ok(()) }
+    let changes = changed_jobs_sql(q)?
+    if changes.len() == 0u64 { return .Ok(()) }
+    match pe.ffi.sqlite.run(db.handle, "BEGIN IMMEDIATE;\n${changes}COMMIT;\n") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(EngineFault.new("not_saved", "The jobs are not saved: ${e.message}. They are still in memory, and the next request tries again."))
+    }
+    q.unsaved_jobs = Vec.new<str>()
+    q.unsaved_builds = Vec.new<str>()
+    .Ok(())
+}
+
+priv fn changed_jobs_sql(q: JobQueue) -> Result<str, EngineFault> {
     let sql = std.bytes.Bytes.with_capacity(1024u64)
-    sql.push_str("BEGIN IMMEDIATE;\n")
     for i in 0u64..q.unsaved_jobs.len() {
         if q.jobs.get_view(q.unsaved_jobs[i]) is .Some(j) { sql.push_str(job_row_sql(j)?) }
     }
@@ -26,14 +44,7 @@ pub fn SqliteProjectStore.save_jobs(db: SqliteProjectStore, mut q: JobQueue) -> 
             sql.push_str("INSERT OR IGNORE INTO builds(id,revision,path,created) VALUES(${sql_text(b.build_id)},${sql_text(b.revision)},${sql_text(".engine/builds/${b.build_id}")},${q.now});\n")
         }
     }
-    sql.push_str("COMMIT;\n")
-    match pe.ffi.sqlite.run(db.handle, sql.into_str_lossy()) {
-        .Ok(_) => {}
-        .Err(e) => return .Err(EngineFault.new("not_saved", "The jobs are not saved: ${e.message}. They are still in memory, and the next request tries again."))
-    }
-    q.unsaved_jobs = Vec.new<str>()
-    q.unsaved_builds = Vec.new<str>()
-    .Ok(())
+    .Ok(sql.into_str_lossy())
 }
 
 /// A row keeps its place when it changes, so the order of the rows is that of the queue.
