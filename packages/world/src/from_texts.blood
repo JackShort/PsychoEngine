@@ -74,6 +74,7 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
         let e = project.scene.entities[i]
         if e.visual is .Some(v) { check_materials(v, project.assets, "${list}.${e.id}.components.Visual", mut issues) }
     }
+    check_lights(project, list, mut issues)
     Reading { project: move project, issues: move issues, physics: move physics, bodies: move bodies }
 }
 
@@ -111,6 +112,25 @@ priv fn Fields.of_settings(mut f: Fields, text: str) -> Option<SurfaceSlot> {
     let own = SurfaceSlot { slot: s.whole("slot", 0i64, 0i64, MAX_SURFACES - 1i64).to_u32(), flags: s.whole("flags", 0i64, 0i64, 65535i64).to_u32() }
     s.leave(mut f.found)
     .Some(own)
+}
+
+/// Whether what the lights name is there, and no torch glows for two of them.
+priv fn check_lights(p: Project, list: str, mut issues: Vec<Issue>) {
+    let driven = std.Set.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        let path = "${list}.${e.id}.components.Light"
+        if light.emissive is .Some(id) {
+            let torch = match p.find_entity(id) { .Some(at) => p.scene.entities[at].has_torch, .None => false }
+            let first = driven.insert(id.clone())
+            if !first || !torch { issues.push(Issue { path: "${path}.emissive", message: "needs an entity with a torch that no other light drives" }) }
+        }
+        if light.profile is .Some(profile) {
+            let there = match p.assets.get_view(profile.asset) { .Some(a) => a.format == "profile", .None => false }
+            if !there { issues.push(Issue { path: "${path}.profile.asset", message: "there is no profile '${profile.asset}'" }) }
+        }
+    }
 }
 
 /// Whether every part wears a surface that the project has.
@@ -315,6 +335,7 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
     e.plugin_data = c.raw_texts("PluginData")
     e.custom_json = c.raw_texts("Custom")
     e.has_prop = c.has("Prop")
+    e.has_torch = c.names_in("Prop", "kind", "torch")
     e.has_clearing = c.has("Clearing")
     e.has_render_target = c.has("RenderTarget")
     e.has_emitter = c.has("Emitter")
@@ -325,6 +346,17 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
         "Prop", "Clearing", "RenderTarget", "Decal", "BendVolume",
         "Driver", "Ragdoll", "Collider", "Policy", "Spot", "Visibility", "visibility",
     ], mut issues)
+}
+
+/// Whether the object in a field, which nobody has taken yet, holds this word.
+priv fn Fields.names_in(f: Fields, name: str, member: str, word: str) -> bool {
+    for i in 0u64..f.names.len() {
+        if !f.left[i] || f.names[i] != name { continue }
+        if f.values[i] is .Object { keys, values } {
+            for k in 0u64..keys.len() { if keys[k] == member { if values[k] is .Str { value } { return value == word } } }
+        }
+    }
+    false
 }
 
 /// How many positions, and how many triangles, a mesh in a scene may have
@@ -478,7 +510,23 @@ priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
         s.end([], mut f.found)
         if reach >= l.radius { f.issue("radius", "needs to reach past the light's source") }
     }
-    f.end(["profile", "emissive"], mut issues)
+    if f.object("flicker") is .Some(s) {
+        s.needs(["amount", "rate"])
+        l.flicker = .Some(FlickerSpec {
+            amount: s.within("amount", 0.0f32, 0.0f32, 1.0f32)
+            rate: s.within("rate", 1.0f32, 0.1f32, 60.0f32)
+            sway: s.within("sway", 0.0f32, 0.0f32, 10.0f32)
+        })
+        s.end([], mut f.found)
+    }
+    if f.object("profile") is .Some(s) {
+        s.needs(["asset"])
+        l.profile = .Some(ProfileSpec { asset: s.text("asset", ""), roll: s.within("roll", 0.0f32, -360.0f32, 360.0f32) })
+        s.end([], mut f.found)
+        if l.spot is .None { f.issue("profile", "needs a spot, whose light it spreads") }
+    }
+    l.emissive = f.maybe_text("emissive")
+    f.end([], mut issues)
     l
 }
 

@@ -1,0 +1,67 @@
+/// How a light of a project says that it is unsteady, how its light is spread and which torch it
+/// drives. The limits are those of commit 01d63e8e.
+namespace world
+
+/// A lamp that says `light`, beside a torch, a fence and two assets.
+priv fn read_light_of(light: str, more: str) -> Reading {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{}}")
+    let lamp = "{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Light\":{\"color\":\"#ffffff\",\"lumens\":800,\"radius\":8${light}}}}"
+    let props = "{\"id\":\"torch\",\"name\":\"Torch\",\"components\":{\"Prop\":{\"kind\":\"torch\"}}},{\"id\":\"fence\",\"name\":\"Fence\",\"components\":{\"Prop\":{\"kind\":\"fence\"}}}"
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${lamp},${props}${more}]}")
+    let _ = texts.scripts.insert("game", "")
+    for (id, format) in [("batwing", "profile"), ("hull", "glb")] {
+        let _ = texts.assets.insert(id.clone(), "{\"digest\":\"0\",\"format\":\"${format}\",\"source\":\"\",\"license\":\"test\"}")
+    }
+    read_project(texts)
+}
+
+/// What is wrong with the lights, one line each. What this version cannot read of a prop is no matter here.
+priv fn light_faults(light: str, more: str) -> str {
+    let r = read_light_of(light, more)
+    let out = ""
+    for i in 0u64..r.issues.len() {
+        if !std.text.ends_with(r.issues[i].path, ".Prop") { out = "${out}${r.issues[i].path}: ${r.issues[i].message}\n" }
+    }
+    out
+}
+
+priv const SPOT: str = ",\"spot\":{\"inner\":10,\"outer\":40,\"direction\":[0,-1,0]}"
+
+test "a light says how it flickers, how it is spread and what it drives" {
+    let light = "${SPOT},\"flicker\":{\"amount\":0.2,\"rate\":9},\"profile\":{\"asset\":\"batwing\",\"roll\":15},\"emissive\":\"torch\""
+    assert light_faults(light, "") == ""
+    let r = read_light_of(light, "")
+    let .Some(l) = r.project.scene.entities[0u64].light else { assert false; return }
+    let twin = l.clone_light()
+    assert twin.flicker == .Some(FlickerSpec { amount: 0.2f32, rate: 9.0f32 })
+    assert twin.profile == .Some(ProfileSpec { asset: "batwing", roll: 15.0f32 }) && twin.emissive == .Some("torch")
+    assert light_faults("", "") == ""
+}
+
+test "a flicker, a profile and a driven torch have their limits" {
+    let at = "scenes/main: entities.lamp.components.Light"
+    let spread = "${SPOT},\"profile\":"
+    let cases = [
+        (",\"flicker\":{\"amount\":2,\"rate\":2}", "flicker.amount: needs a number from 0.0 to 1.0"),
+        (",\"flicker\":{\"amount\":1,\"rate\":0.05}", "flicker.rate: needs a number from 0.1 to 60.0"),
+        (",\"flicker\":{\"amount\":1,\"rate\":2,\"sway\":11}", "flicker.sway: needs a number from 0.0 to 10.0"),
+        (",\"flicker\":{\"amount\":1}", "flicker.rate: is missing"),
+        (",\"profile\":{\"asset\":\"batwing\"}", "profile: needs a spot, whose light it spreads"),
+        ("${spread}{\"asset\":\"hull\"}", "profile.asset: there is no profile 'hull'"),
+        ("${spread}{\"asset\":\"missing\"}", "profile.asset: there is no profile 'missing'"),
+        ("${spread}{\"asset\":\"batwing\",\"roll\":400}", "profile.roll: needs a number from -360.0 to 360.0"),
+        (",\"emissive\":\"fence\"", "emissive: needs an entity with a torch that no other light drives"),
+        (",\"emissive\":\"nobody\"", "emissive: needs an entity with a torch that no other light drives"),
+    ]
+    for (light, said) in cases { assert light_faults(light, "") == "${at}.${said}\n" }
+    let second = ",{\"id\":\"late\",\"name\":\"Late\",\"components\":{\"Light\":{\"color\":\"#ffffff\",\"lumens\":1,\"radius\":1,\"emissive\":\"torch\"}}}"
+    assert light_faults(",\"emissive\":\"torch\"", second) == "scenes/main: entities.late.components.Light.emissive: needs an entity with a torch that no other light drives\n"
+}
+
+test "a light that flickers in another way is another light" {
+    let old = read_light_of(",\"flicker\":{\"amount\":0.2,\"rate\":9}", "")
+    assert Rearranged.between(old.project, old.project) is .Some(same) && same.changed.is_empty()
+    for other in ["", ",\"flicker\":{\"amount\":0.2,\"rate\":8}", ",\"flicker\":{\"amount\":0.2,\"rate\":9},\"emissive\":\"torch\"", "${SPOT},\"profile\":{\"asset\":\"batwing\"}"] {
+        assert Rearranged.between(old.project, read_light_of(other, "").project) is .None
+    }
+}
