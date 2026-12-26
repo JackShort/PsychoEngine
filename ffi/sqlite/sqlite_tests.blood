@@ -1,0 +1,65 @@
+namespace pe.ffi.sqlite
+
+const TEST_DIR: str = "/tmp/pe-ffi-sqlite-test"
+
+fn fresh(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let dir = "${TEST_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    "${dir}/a b ü.sqlite"
+}
+
+fn opened(path: str) -> u64 needs { SqliteRaw, std.test.Asserts } {
+    match open(path, 1000u32) {
+        .Ok(db) => db
+        .Err(e) => { std.test.assert_eq("opening", e.message, ""); 0u64 }
+    }
+}
+
+test "the result has the layout that the C file checks" {
+    assert std.mem.size_of<PeSqliteResult>() == 16u64
+    assert std.mem.align_of<PeSqliteResult>() == 8u64
+}
+
+test "a script gives its rows as text and a closed database is an error" {
+    provide { std.sys.SystemFs, SqliteRaw } {
+        assert SqliteRaw.version() >= 3024000i32
+        let db = opened(fresh("rows"))
+        assert run(db, "CREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT); -- a note\nINSERT INTO a VALUES(1,'x'),(2,NULL),(3,'ä'); SELECT id,t,'e' FROM a;") == .Ok("1|x|e\n2||e\n3|ä|e\n")
+        assert run(db, "") == .Ok("")
+        assert SqliteRaw.close(db) == STATUS_OK
+        match run(db, "SELECT 1;") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.status == STATUS_BAD_HANDLE
+        }
+        assert SqliteRaw.close(db) == STATUS_BAD_HANDLE
+        // The next database takes the same place, and the old handle does not reach it.
+        let other = opened("${TEST_DIR}/rows/other.sqlite")
+        assert other != db
+        assert run(db, "SELECT 1;") is .Err(_)
+        assert SqliteRaw.close(other) == STATUS_OK
+    }
+}
+
+test "an error or a forgotten commit undoes the whole transaction" {
+    provide { std.sys.SystemFs, SqliteRaw } {
+        let db = opened(fresh("undo"))
+        assert run(db, "CREATE TABLE a(id INTEGER PRIMARY KEY); INSERT INTO a VALUES(1);") == .Ok("")
+        match run(db, "BEGIN IMMEDIATE; INSERT INTO a VALUES(2); INSERT INTO a VALUES(1); INSERT INTO a VALUES(3); COMMIT;") {
+            .Ok(_) => assert false
+            .Err(e) => { assert e.status == STATUS_FAILED; assert e.message == "UNIQUE constraint failed: a.id" }
+        }
+        assert run(db, "BEGIN; INSERT INTO a VALUES(4);") is .Err(_)
+        assert run(db, "SELECT count(*) FROM a;") == .Ok("1\n")
+        assert SqliteRaw.close(db) == STATUS_OK
+    }
+}
+
+test "a folder that is not there is an error" {
+    provide { SqliteRaw } {
+        match open("${TEST_DIR}/not/there.sqlite", 0u32) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "unable to open database file"
+        }
+    }
+}

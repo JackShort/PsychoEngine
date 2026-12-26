@@ -1,0 +1,74 @@
+/// The operating system's SQLite: whole scripts in, text out (`c/pe_sqlite.h`).
+namespace pe.ffi.sqlite
+
+pub const STATUS_OK: i32 = 0i32
+/// SQLite refused the script or the file.
+pub const STATUS_FAILED: i32 = 1i32
+pub const STATUS_BAD_HANDLE: i32 = 2i32
+pub const STATUS_IN_USE: i32 = 3i32
+pub const STATUS_NO_MEMORY: i32 = 4i32
+/// This system has no SQLite, or one from before 3.24.
+pub const STATUS_MISSING: i32 = 5i32
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeSqliteResult {
+    /// Bytes of the rows, or of the error.
+    pub text_len: u64
+    pub status: i32
+    /// SQLite's extended result code, 0 if the error is not from SQLite.
+    pub code: i32
+}
+
+pub extern service SqliteRaw {
+    fn version() -> i32 = "pe_sqlite_version"
+    fn open(path: [u8], wait_ms: u32, mut why: [u8], mut out: PeSqliteResult) -> u64 = "pe_sqlite_open"
+    fn run(handle: u64, sql: [u8], mut out: PeSqliteResult) = "pe_sqlite_run"
+    fn text(handle: u64, mut buf: [u8]) -> u64 = "pe_sqlite_text"
+    fn close(handle: u64) -> i32 = "pe_sqlite_close"
+}
+
+@derive(Eq, Show)
+pub struct SqliteError {
+    pub status: i32
+    pub code: i32
+    pub message: str
+}
+
+/// Opens or creates a database. A write waits up to `wait_ms` for another program. Whoever opens
+/// must also `close`: Windows keeps the file from being moved or deleted until then.
+pub fn open(path: str, wait_ms: u32) -> Result<u64, SqliteError> needs { SqliteRaw } {
+    let bytes: [u8] = path
+    let why: [u8; 512] = [0u8; 512]
+    let res = PeSqliteResult { text_len: 0u64, status: STATUS_OK, code: 0i32 }
+    let handle = SqliteRaw.open(bytes, wait_ms, mut why, mut res)
+    if handle == 0u64 {
+        let message = std.text.from_utf8_lossy(why[0u64..std.num.min(res.text_len, 512u64)])
+        return .Err(SqliteError { status: res.status, code: res.code, message })
+    }
+    .Ok(handle)
+}
+
+/// Runs every statement of `sql` and gives the rows as text: columns joined by `|`, one row per
+/// line, NULL as nothing. Read anything that may hold a `|` or a line break with `hex()`.
+///
+/// The first error ends the script. A transaction that is still open at the end is undone.
+pub fn run(handle: u64, sql: str) -> Result<str, SqliteError> needs { SqliteRaw } {
+    let bytes: [u8] = sql
+    let res = PeSqliteResult { text_len: 0u64, status: STATUS_OK, code: 0i32 }
+    SqliteRaw.run(handle, bytes, mut res)
+    let text = ""
+    if res.text_len > 0u64 {
+        let buf = Vec.filled<u8>(res.text_len, 0u8)
+        let n = SqliteRaw.text(handle, mut buf.items.slice_mut(0u64, res.text_len))
+        text = std.text.from_utf8_lossy(buf.view_of()[0u64..n])
+    }
+    if res.status == STATUS_OK { return .Ok(text) }
+    let message = if res.status == STATUS_BAD_HANDLE {
+        "the database is closed"
+    } else if res.status == STATUS_IN_USE {
+        "another thread is using this database"
+    } else {
+        text
+    }
+    .Err(SqliteError { status: res.status, code: res.code, message })
+}
