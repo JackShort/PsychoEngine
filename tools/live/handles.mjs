@@ -28,6 +28,8 @@ export function installHandles() {
     let at = null, readFor = null, reading = null
     let own = false
     let drag = null, waiting = null, stepping = null
+    // What a move holds on to: the edges of other objects, and a grid of so many metres (0 is none).
+    let edgy = false, grid = 0, lastGrid = 0.5, meeting = []
     let drawn = '', handles = [], choosing = 0
 
     const chosen = () => at ? at.topmost(edit.selected().filter(id => at.rows.has(id))) : []
@@ -87,6 +89,18 @@ export function installHandles() {
     }
     const path = points => points.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('')
 
+    const stroke = (d, color, width) => [node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': width + 2, 'stroke-opacity': 0.6 }),
+      node('path', { d, fill: 'none', stroke: color, 'stroke-width': width })]
+    /** The grid around a place, at its height. */
+    function lines(p, c) {
+      const n = 6, mid = [0, 2].map(i => Math.round(p[i] / grid) * grid)
+      let d = ''
+      for (let k = -n; k <= n; k++) for (const [a, b] of [[[k, -n], [k, n]], [[-n, k], [n, k]]]) {
+        const e = H.edge(...[a, b].map(q => [mid[0] + q[0] * grid, p[1], mid[1] + q[1] * grid]), c.m, c.w, c.h)
+        if (e) d += path(e.map(q => [q[0] + c.x, q[1] + c.y]))
+      }
+      return stroke(d, '#cfe2f7', 0.8)
+    }
     /** The edges of the boxes around objects and what hangs on them. */
     function outline(scene, ids, c) {
       const all = ids.flatMap(id => scene.tree(id))
@@ -107,7 +121,7 @@ export function installHandles() {
         if (drawn) { svg.replaceChildren(); drawn = ''; handles = [] }
         return
       }
-      const sig = JSON.stringify([c, ids, st.gizmoMode, own, readFor, waiting?.n, drag?.sig, stepping?.sig, drag?.handle.name])
+      const sig = JSON.stringify([c, ids, st.gizmoMode, own, grid, readFor, waiting?.n, drag?.sig, stepping?.sig, drag?.handle.name])
       if (sig === drawn) return
       drawn = sig
       handles = []
@@ -123,6 +137,11 @@ export function installHandles() {
       // While objects turn or grow, the handles stay about the point they do it from.
       const origin = drag && kind !== 'move' ? drag.pivot : scene.middle(ids)
       const o = origin && pixel(origin, c)
+      if (kind === 'move' && grid && changing && o) out.push(...lines(scene.world(ids[0]).p, c))
+      for (const m of drag ? meeting : []) {
+        const e = H.edge(m.from, m.to, c.m, c.w, c.h)
+        if (e) out.push(...stroke(path(e.map(p => [p[0] + c.x, p[1] + c.y])), '#4ae2ff', 2.5))
+      }
       if (o) {
         const size = REACH / H.pixels(origin, c.m, c.h), dirs = directions(ids, kind)
         const active = drag?.handle.name
@@ -253,12 +272,75 @@ export function installHandles() {
       const q = dirs.reduce((s, d, i) => H.qmul(H.qaxis(d, by[i] * Math.PI / 180), s), [0, 0, 0, 1])
       return H.change(at, ids, { kind, by: q, pivot })
     }
+    /** The pull `by` along axes of the world, held on to the grid and to edges. */
+    function hold(ids, by, axes, boxes, c) {
+      const p = at.world(ids[0]).p, out = [...by]
+      meeting = []
+      if (grid) for (const i of axes) {
+        // Up and down counts from the ground, as the numbers do.
+        const from = i === 1 ? at.height(p[0], p[2]) ?? 0 : 0
+        out[i] = H.snap(p[i] + by[i] - from, grid) + from - p[i]
+      }
+      if (edgy) {
+        const box = at.around(ids)
+        if (box) {
+          const moved = { lo: H.add(box.lo, by), hi: H.add(box.hi, by) }
+          const m = H.meet(moved, boxes, axes, 10 / H.pixels(H.mul(H.add(moved.lo, moved.hi), 0.5), c.m, c.h))
+          meeting = m.edges
+          for (const e of m.edges) out[e.axis] = by[e.axis] + m.by[e.axis]
+        }
+      }
+      return out
+    }
+    /** The axes of the world that a handle moves along, or none if its own axis is askew. */
+    const worldly = d => d.handle.axis < 0 ? [0, 2] : d.dirs[d.handle.axis] === AXES[d.handle.axis] ? [d.handle.axis] : []
+    /** Set each object down on what is below it. */
+    function toGround() {
+      finishSteps()
+      const ids = chosen()
+      if (!ids.length || waiting) return
+      const boxes = H.others(at, ids), changes = new Map(), on = new Set()
+      let unknown = 0
+      for (const id of ids) {
+        const box = at.around([id]) ?? { lo: at.world(id).p, hi: at.world(id).p }, mid = H.mul(H.add(box.lo, box.hi), 0.5)
+        const s = H.settle(box, boxes, at.height(mid[0], mid[2]))
+        if (!s) { unknown++; continue }
+        for (const [k, v] of H.change(at, [id], { kind: 'move', by: [0, s.by, 0] })) changes.set(k, v)
+        on.add(s.on ?? 'the ground')
+      }
+      if (unknown) notify(`How high the ground is below ${unknown === 1 ? 'one object' : unknown + ' objects'} is not known`, true)
+      const moved = ids.filter(id => changes.has(id) && H.operations(at, new Map([[id, changes.get(id)]])).length)
+      if (!moved.length) { if (!unknown) notify('Everything stands already'); return }
+      commit(new Map(moved.map(id => [id, changes.get(id)])), H.sentence('put', { on: on.size === 1 ? [...on][0] : 'what is below' }, rowsOf(moved)))
+    }
+    /** Move along an axis until the next object is touched. */
+    function toNext(axis, sign) {
+      finishSteps()
+      const ids = chosen(), box = ids.length && at.around(ids)
+      if (!box || waiting) return
+      let u = H.until(box, H.others(at, ids), axis, sign)
+      if (axis === 1 && sign < 0) {
+        const y = at.height((box.lo[0] + box.hi[0]) / 2, (box.lo[2] + box.hi[2]) / 2), d = y === null ? null : box.lo[1] - y
+        if (d > 1e-3 && (!u || d < -u.by)) u = { by: -d, id: 'the ground' }
+      }
+      if (!u) return notify('Nothing stands in this direction')
+      const by = [0, 0, 0]
+      by[axis] = u.by
+      commit(H.change(at, ids, { kind: 'move', by, follow: axis === 1 }), H.sentence('move', by, rowsOf(ids)).replace(/(?=: |$)/, ' up to ' + u.id))
+    }
     const told = (kind, by, ids) => H.sentence(kind, by, rowsOf(ids), ids.length === 1 && own && kind !== 'size')
 
     globalThis.__studioDragGizmo = e => {
       if (!drag) return placing?.move(e) ?? false
-      const by = pulled(drag, e.clientX, e.clientY, e.ctrlKey || e.metaKey)
+      const steps = e.ctrlKey || e.metaKey
+      let by = pulled(drag, e.clientX, e.clientY, steps)
       if (!by) return true
+      meeting = []
+      if (drag.kind === 'move' && !steps && (grid || edgy)) {
+        const axes = worldly(drag)
+        if (axes.length) by = hold(drag.ids, by, axes, edgy ? drag.boxes ??= H.others(at, drag.ids) : [], drag.c)
+        else if (grid) by = by.map(v => H.snap(v, grid))
+      }
       drag.by = by
       drag.sig++
       drag.changes = meaning(drag.ids, drag.kind, by, drag.dirs, drag.pivot)
@@ -270,6 +352,7 @@ export function installHandles() {
       if (!drag) return false
       const d = drag
       drag = null
+      meeting = []
       // With Alt the objects stay and copies of them go where they were pulled.
       if (d.changes && d.kind === 'move' && e?.altKey) copy(d.ids, d.dirs.reduce((s, a, i) => H.add(s, H.mul(a, d.by[i])), [0, 0, 0]))
       else if (d.changes) commit(d.changes, told(d.kind, d.by, d.ids))
@@ -280,6 +363,7 @@ export function installHandles() {
     function cancel() {
       if (!drag && !stepping) return false
       drag = null
+      meeting = []
       clearTimeout(stepping?.timer)
       stepping = null
       render()
@@ -346,12 +430,17 @@ export function installHandles() {
     }
 
     // Arrow keys. Presses that follow each other become one change.
-    function step(axis, amount) {
+    function step(axis, amount, aligned = false) {
       const ids = chosen(), kind = kindOf()
       if (!ids.length || waiting || drag) return
       const s = stepping?.kind === kind ? stepping : { kind, ids, pivot: at.middle(ids), dirs: directions(ids, kind), by: kind === 'size' ? [1, 1, 1] : [0, 0, 0], sig: 0 }
       clearTimeout(s.timer)
       for (let i = 0; i < 3; i++) if (axis < 0 || axis === i) s.by[i] = kind === 'size' ? Math.max(0.01, Number((s.by[i] + amount).toFixed(4))) : Number((s.by[i] + amount).toFixed(4))
+      // On a grid each press goes to its next line, also from a place between two of them.
+      if (aligned && s.dirs[axis] === AXES[axis]) {
+        const p = at.world(ids[0]).p, from = axis === 1 ? at.height(p[0], p[2]) ?? 0 : 0, line = (p[axis] - from + s.by[axis]) / grid
+        s.by[axis] = Number(((amount > 0 ? Math.floor(line + 1e-4) : Math.ceil(line - 1e-4)) * grid + from - p[axis]).toFixed(4))
+      }
       s.sig++
       s.changes = meaning(ids, kind, s.by, s.dirs, s.pivot)
       s.timer = setTimeout(finishSteps, 700)
@@ -435,7 +524,12 @@ export function installHandles() {
     globalThis.__studioHandKey = e => {
       if (!e.ctrlKey && !e.metaKey && placing?.key(e)) return true
       if (e.ctrlKey || e.metaKey) {
-        const c = camera()
+        const c = camera(), arrow = { ArrowRight: 1, ArrowLeft: -1, ArrowUp: 1, ArrowDown: -1, PageUp: 1, PageDown: -1 }[e.code]
+        if (arrow && chosen().length) {
+          const [axis, sign] = e.code.startsWith('Page') ? [1, 1] : onScreen(AXES, e.code === 'ArrowUp' || e.code === 'ArrowDown')
+          toNext(axis, sign * arrow)
+          return true
+        }
         if (e.code === 'KeyD') { duplicate(); return true }
         if (e.code !== 'KeyA' || !c) return false
         globalThis.__studioFrame.take({ x: c.x, y: c.y }, { x: c.x + c.w, y: c.y + c.h }, false)
@@ -448,23 +542,27 @@ export function installHandles() {
         edit.setGizmoMode({ KeyG: 'translate', KeyR: 'rotate', KeyT: 'scale' }[e.code])
         return true
       }
+      if (e.code === 'KeyV') { setEdges(!edgy); return true }
+      if (e.code === 'KeyB') { setGrid(grid ? 0 : lastGrid); return true }
       if (e.code === 'KeyL') { setOwn(!own); return true }
       if (e.code === 'KeyN') { finishSteps(); next(e.shiftKey); return true }
       if (e.code === 'Enter' && stepping) { finishSteps(); return true }
       if (!chosen().length) return false
+      if (e.code === 'End') { toGround(); return true }
       if (e.code === 'Delete' || e.code === 'Backspace') { remove(); return true }
       const kind = kindOf(), dirs = directions(chosen(), kind)
-      const amount = { move: e.altKey ? 0.01 : e.shiftKey ? 1 : 0.1, turn: e.altKey ? 1 : e.shiftKey ? 45 : 15, size: e.altKey ? 0.01 : e.shiftKey ? 0.5 : 0.1 }[kind]
+      const aligned = kind === 'move' && grid > 0 && !e.altKey && !e.shiftKey
+      const amount = aligned ? grid : { move: e.altKey ? 0.01 : e.shiftKey ? 1 : 0.1, turn: e.altKey ? 1 : e.shiftKey ? 45 : 15, size: e.altKey ? 0.01 : e.shiftKey ? 0.5 : 0.1 }[kind]
       const level = { ArrowRight: 1, ArrowLeft: -1 }[e.code], deep = { ArrowUp: 1, ArrowDown: -1 }[e.code], high = { PageUp: 1, PageDown: -1 }[e.code]
       if (level || deep) {
         const [axis, sign] = onScreen(dirs, Boolean(deep)), way = level || deep
         // Left and right turn about the upright axis, up and down tip about the one that runs across the picture.
         if (kind === 'turn') deep ? step(onScreen(dirs, false)[0], -deep * onScreen(dirs, false)[1] * amount) : step(1, way * amount)
-        else step(axis, (kind === 'move' ? sign : 1) * way * amount)
+        else step(axis, (kind === 'move' ? sign : 1) * way * amount, aligned)
         return true
       }
       if (high) {
-        if (kind === 'turn') { const [axis, sign] = onScreen(dirs, true); step(axis, high * sign * amount) } else step(1, high * amount)
+        if (kind === 'turn') { const [axis, sign] = onScreen(dirs, true); step(axis, high * sign * amount) } else step(1, high * amount, aligned)
         return true
       }
       if (kind === 'size' && ['Equal', 'NumpadAdd', 'Minus', 'NumpadSubtract'].includes(e.code)) {
@@ -488,6 +586,23 @@ export function installHandles() {
     ownBtn.dataset.hand = 'own'
     ownBtn.title = 'Move and turn one object along its own axes instead of those of the world.'
     const setOwn = v => { own = v; render() }
+    const groundBtn = mkBtn('To the ground (End)', toGround)
+    groundBtn.dataset.hand = 'ground'
+    groundBtn.title = 'Set each object down on what is below its middle.'
+    const edgeBtn = mkBtn('Edges (V)', () => setEdges(!edgy))
+    edgeBtn.dataset.hand = 'edges'
+    edgeBtn.title = 'While you pull, sides and middles line up with those of other objects.'
+    const setEdges = v => { edgy = v; render(); notify(v ? 'Objects line up with the edges of others' : 'Edges are off') }
+    const gridBox = document.createElement('select')
+    gridBox.dataset.hand = 'grid'
+    gridBox.setAttribute('aria-label', 'Grid (B)')
+    for (const g of [0, 0.1, 0.25, 0.5, 1, 2]) {
+      const o = document.createElement('option')
+      o.value = String(g); o.textContent = g ? `Grid ${g} m (B)` : 'No grid (B)'
+      gridBox.appendChild(o)
+    }
+    const setGrid = v => { grid = v; if (v) lastGrid = v; gridBox.value = String(v); render(); notify(v ? `Objects move on a grid of ${v} m` : 'The grid is off') }
+    gridBox.onchange = () => setGrid(Number(gridBox.value))
     const finder = document.createElement('form')
     const search = document.createElement('input')
     search.type = 'text'
@@ -499,9 +614,9 @@ export function installHandles() {
     const copyBtn = mkBtn('Copy (Ctrl+D)', duplicate), removeBtn = mkBtn('Delete (Del)', remove, 'pill danger')
     copyBtn.dataset.hand = 'copy'; removeBtn.dataset.hand = 'delete'
     copyBtn.title = 'Copies stand beside the objects. Or hold Alt while you pull a handle of Move.'
-    const placing = globalThis.__studioPlacing?.({ H, scene: () => at, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges,
+    const placing = globalThis.__studioPlacing?.({ H, scene: () => at, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges, held: () => ({ grid, edgy }),
       send, choose, above: () => tools.getBoundingClientRect().top, busy: () => Boolean(waiting || !at), settle: finishSteps })
-    tools.append(...modeBtns.map(b => b[1]), ownBtn, ...(placing ? [placing.button] : []), copyBtn, removeBtn, finder)
+    tools.append(...modeBtns.map(b => b[1]), ownBtn, ...(placing ? [placing.button] : []), copyBtn, removeBtn, groundBtn, edgeBtn, gridBox, finder)
     shadow.appendChild(tools)
 
     // The numbers of what is chosen. They stay in place while the rest of the panel is made anew.
@@ -594,7 +709,9 @@ export function installHandles() {
       ownBtn.classList.toggle('on', own)
       ownBtn.setAttribute('aria-pressed', String(own))
       panel.classList.toggle('hidden', !ids.length)
-      copyBtn.disabled = removeBtn.disabled = !ids.length
+      copyBtn.disabled = removeBtn.disabled = groundBtn.disabled = !ids.length
+      edgeBtn.classList.toggle('on', edgy)
+      edgeBtn.setAttribute('aria-pressed', String(edgy))
       if (ids.length) {
         title.textContent = ids.length === 1 ? 'Transform' : `Transform of ${ids.length} objects`
         const e = at.rows.get(ids[0])
@@ -631,7 +748,7 @@ export function installHandles() {
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
       busy: Boolean(waiting || reading || stepping || drag || choosing || running() || placing?.waits()),
-      placing: placing?.state() ?? null,
+      placing: placing?.state() ?? null, grid, edges: edgy, meets: drag ? meeting.map(m => m.id) : [],
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
     /** A line for the history about another change of the same objects. */
     const say = (what, ids, to) => {

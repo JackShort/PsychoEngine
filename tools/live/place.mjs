@@ -1,7 +1,7 @@
 // Development-only: choosing a model or a prefab of the project and putting it where the mouse points.
 // Injected in memory by tools/live/host.mjs. `handles.mjs` calls it once and passes on the pointer and the keys.
 export function installPlacing() {
-  globalThis.__studioPlacing = ({ H, scene, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges, send, choose, above, busy, settle }) => {
+  globalThis.__studioPlacing = ({ H, scene, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges, held, send, choose, above, busy, settle }) => {
     const UP = [0, 1, 0], TURN = 15
     const box = document.createElement('div')
     box.className = 'place hidden'
@@ -96,13 +96,25 @@ export function installPlacing() {
     }
 
     /** Where the object has to stand so that it touches the spot from above: its turn and its point. */
-    function pose({ p, n }) {
+    let rest = null
+    function pose({ p, n, on }) {
       const lean = slope ? H.qbetween(UP, n) : [0, 0, 0, 1], normal = slope ? n : UP
       const q = H.qnorm(H.qmul(H.qmul(lean, H.qaxis(UP, turn * Math.PI / 180)), item.r)), m = H.linear(q, item.s)
       const reach = corners().map(c => H.apply(m, c))
       const low = Math.min(...reach.map(c => H.dot(c, normal)))
-      const at = H.sub(p, H.mul(normal, low))
-      return { p: at, q, corners: reach.map(c => H.add(at, c)) }
+      const stand = H.sub(p, H.mul(normal, low)), { grid, edgy } = held(), at = scene()
+      if (grid) for (const i of [0, 2]) stand[i] = H.snap(stand[i], grid)
+      if (edgy && at) {
+        const around = reach.map(c => H.add(stand, c)), c = camera()
+        const mine = { lo: [0, 1, 2].map(i => Math.min(...around.map(v => v[i]))), hi: [0, 1, 2].map(i => Math.max(...around.map(v => v[i]))) }
+        if (rest?.at !== at) rest = { at, boxes: H.others(at, []) }
+        const m = c && H.meet(mine, rest.boxes, [0, 2], 10 / H.pixels(stand, c.m, c.h))
+        if (m) { stand[0] += m.by[0]; stand[2] += m.by[2] }
+      }
+      // Beside the spot the ground may be higher or lower.
+      const there = on ? null : at?.height(stand[0], stand[2]), here = on ? null : at?.height(p[0], p[2])
+      if (Number.isFinite(there) && Number.isFinite(here)) stand[1] += there - here
+      return { p: stand, q, corners: reach.map(c => H.add(stand, c)) }
     }
     const corners = () => { const { lo, hi } = item.box; return [0, 1, 2, 3, 4, 5, 6, 7].map(i => [i & 1 ? hi[0] : lo[0], i & 2 ? hi[1] : lo[1], i & 4 ? hi[2] : lo[2]]) }
 

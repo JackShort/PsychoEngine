@@ -312,6 +312,48 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       await press('Escape')
     })
 
+    await t.test('objects hold on to a grid, to edges and to the ground',async()=>{
+      const steps=(v,g)=>Math.abs(v/g-Math.round(v/g))<2e-3
+      await press('Escape','Escape')
+      // What was placed before would be in the way of the edges.
+      const extra=(await pe('scene.query',{limit:100},sid)).rows.map(r=>r.id).filter(id=>/^(office-chair|crate|ramp)/.test(id))
+      await pe('scene.patch',{base:(await pe('session.attach',{},sid)).revision,requestKey:key(),ops:extra.map(entity=>({op:'remove',entity}))},sid)
+      await choose('desk-1');await press('g','b')
+      const on=await settled()
+      assert.equal(on.hand.grid,.5)
+      await press('ArrowRight','Enter');await settled()
+      assert.ok(steps((await stands('desk-1')).translation[0],.5),'an arrow key goes to the next line')
+      await pull('all',-60,40)
+      const at=(await stands('desk-1')).translation
+      assert.ok(steps(at[0],.5)&&steps(at[2],.5),'on the grid: '+at)
+      await press('b');assert.equal((await settled()).hand.grid,0)
+
+      // Two desks side by side, 0.04 m apart from being flush at the front.
+      const {revision}=await pe('session.attach',{},sid)
+      const put=(id,translation)=>[['translation',translation],['rotation',[0,0,0,1]],['scale',[1,1,1]]].map(([field,value])=>({op:'set',entity:id,component:'Transform',field,value}))
+      await pe('scene.patch',{base:revision,requestKey:key(),ops:[...put('desk-1',[-1.7,.4,1]),...put('desk-2',[0,.4,1.04]),...put('lamp-1',[.4,2,0])]},sid)
+      // The next change by hand brings the agent's into the picture.
+      await choose('desk-3');await press('PageUp','Enter');await settled()
+      await choose('desk-1');await press('v');assert.equal((await settled()).hand.edges,true)
+      await pull('X',3,0)
+      near((await stands('desk-1')).translation,[-1.6,.4,1],1e-3,'its side meets the other')
+      await pull('Z',-1,1)
+      near((await stands('desk-1')).translation,[-1.6,.4,1.04],1e-3,'flush at the front')
+      await press('v')
+
+      // Up to the next object with the keyboard, and down on what is below.
+      await press('ArrowLeft','ArrowLeft','ArrowLeft','Enter');await settled()
+      await input({type:'down',key:'Control'},{type:'press',key:'ArrowRight'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,[-1.6,.4,1.04],1e-3,'touching again')
+      assert.match((await history())[0],/^Moved Desk 1 \(desk-1\) by 0\.3 m along X up to desk-2$/)
+      await choose('lamp-1');await press('End');await settled()
+      near((await stands('lamp-1')).translation,[.4,.7,0],1e-3,'on its desk')
+      assert.equal((await history())[0],'Set Lamp (lamp-1) down on desk-2')
+      await choose('desk-3');await press('End');await settled()
+      assert.ok(Math.abs((await stands('desk-3')).translation[1]-.4*(await stands('desk-3')).scale[1])<1e-3,'on the ground')
+      assert.match((await history())[0],/^Set Desk 3 \(desk-3\) down on the ground$/)
+    })
+
   }finally{
     if(instance)await pe('runtime.close',{instance,requestKey:key()},sid).catch(()=>{})
     if(sid)await pe('session.close',{requestKey:key()},sid).catch(()=>{})

@@ -177,6 +177,29 @@ test('what is placed gets a free name',()=>{
   assert.equal(H.placed([{id:'a',name:'Tree'},{id:'b',name:'Tree 2'}],[{},{}]),'Placed 2 × Tree: a, b')
 })
 
+test('sides line up with those of an object nearby',()=>{
+  const boxes=[{id:'desk',lo:[2,0,-1],hi:[4,1,1]},{id:'far',lo:[1.05,0,40],hi:[2,1,41]}]
+  const near1=H.meet({lo:[0,0,-.9],hi:[1.9,1,.5]},boxes,[0,2],.15)
+  near(near1.by,[.1,0,-.1])
+  assert.deepEqual(near1.edges.map(e=>[e.axis,e.id]),[[0,'desk'],[2,'desk']])
+  near(near1.edges[0].from,[2,0,-1]);near(near1.edges[0].to,[2,0,1])
+  assert.deepEqual(H.meet({lo:[0,0,-.7],hi:[1.5,1,.3]},boxes,[0,2],.15).edges,[],'none is near enough')
+  // Its middle lines up too.
+  near(H.meet({lo:[0,0,-.55],hi:[1,1,.45]},boxes,[2],.15).by,[0,0,.05])
+})
+
+test('an object goes up to the next one, and down on what is below its middle',()=>{
+  const boxes=[{id:'desk',lo:[2,0,-1],hi:[4,1,1]},{id:'shelf',lo:[6,0,-1],hi:[7,3,1]}],box={lo:[0,2,-.5],hi:[1,3,.5]}
+  assert.deepEqual(H.until(box,boxes,0,1),{by:5,id:'shelf'},'the desk is lower')
+  assert.equal(H.until(box,boxes,0,-1),null)
+  assert.deepEqual(H.settle(box,boxes,0),{by:-2,on:null})
+  assert.deepEqual(H.settle({lo:[2.5,2,-.5],hi:[3.5,3,.5]},boxes,0),{by:-1,on:'desk'})
+  assert.deepEqual(H.settle({lo:[2.5,.8,-.5],hi:[3.5,1.8,.5]},boxes,0),{by:.19999999999999996,on:'desk'},'one that has sunk in comes up')
+  assert.deepEqual(H.settle({lo:[2.5,.1,-.5],hi:[3.5,1.1,.5]},boxes,0),{by:-.1,on:null},'under a desk it stays below')
+  assert.equal(H.settle(box,[],null),null)
+  assert.equal(H.sentence('put',{on:'desk-1'},[{id:'lamp',name:'Lamp'}]),'Set Lamp (lamp) down on desk-1')
+})
+
 test('a pixel, its ray and the place behind it agree',()=>{
   // A camera at [0, 2, 10] that looks along -Z, with depth running backwards as in the renderer.
   const f=1/Math.tan(.4),aspect=16/9,n=.05

@@ -356,6 +356,8 @@ export function handMath() {
     } else if (kind === 'turn') {
       const s = spread(by, '°', 1)
       text = s ? `Turned ${head} by ${s.amount}${s.axis ? ` about ${own ? 'its own ' : ''}${s.axis}` : ''}` : `Turned ${head}`
+    } else if (kind === 'put') {
+      text = `Set ${head} down on ${by.on}`
     } else if (kind === 'set') {
       text = `Set the ${by.field} of ${head} to ${by.to ?? ['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(by.value[i], 3)).join(', ')}${by.unit ?? ''}`
     } else {
@@ -432,8 +434,72 @@ export function handMath() {
     const ids = found.sort((a, b) => a[0] - b[0]).map(f => f[1])
     return at.topmost(ids)
   }
+  /** The boxes in the world of all objects but these and what hangs on them. */
+  const others = (at, ids) => {
+    const mine = new Set(ids.flatMap(at.tree)), out = []
+    for (const e of at.rows.values()) {
+      if (!e.lo || mine.has(e.id)) continue
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]
+      for (const c of at.corners(e.id)) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], c[i]); hi[i] = Math.max(hi[i], c[i]) }
+      out.push({ id: e.id, lo, hi })
+    }
+    return out
+  }
+  /**
+   * How far a box has to go along these axes until one of its sides, or its middle, lines up
+   * with that of a box at most `reach` away. `edges` tell where they meet.
+   */
+  const meet = (box, boxes, axes, tolerance, reach = 3) => {
+    const by = [0, 0, 0], edges = []
+    for (const i of axes) {
+      const [j, k] = [0, 1, 2].filter(a => a !== i), mine = [box.lo[i], box.hi[i], (box.lo[i] + box.hi[i]) / 2]
+      let best = null
+      for (const o of boxes) {
+        if (o.lo[i] > box.hi[i] + reach || o.hi[i] < box.lo[i] - reach) continue
+        const away = Math.max(0, o.lo[j] - box.hi[j], box.lo[j] - o.hi[j], o.lo[k] - box.hi[k], box.lo[k] - o.hi[k])
+        if (away > reach) continue
+        const its = [o.lo[i], o.hi[i], (o.lo[i] + o.hi[i]) / 2]
+        for (const [a, b] of [[0, 0], [0, 1], [1, 0], [1, 1], [2, 2]]) {
+          const d = its[b] - mine[a]
+          // Of two that are as near, the one beside it wins over the one farther off, and a side over the middle.
+          const cost = Math.abs(d) + away * 1e-3 + (a === 2 ? 1e-3 : 0)
+          if (Math.abs(d) <= tolerance && (!best || cost < best.cost)) best = { d, cost, value: its[b], o }
+        }
+      }
+      if (!best) continue
+      by[i] = best.d
+      const line = i === 1 ? 0 : i === 0 ? 2 : 0, rest = [0, 1, 2].find(a => a !== i && a !== line), a = [0, 0, 0], b = [0, 0, 0]
+      a[i] = b[i] = best.value
+      a[line] = Math.min(box.lo[line], best.o.lo[line]); b[line] = Math.max(box.hi[line], best.o.hi[line])
+      a[rest] = b[rest] = rest === 1 ? box.lo[1] : (box.lo[rest] + box.hi[rest]) / 2
+      edges.push({ axis: i, id: best.o.id, from: a, to: b })
+    }
+    return { by, edges }
+  }
+  /** How far a box can go along an axis until it touches the next one, or null. */
+  const until = (box, boxes, axis, sign) => {
+    const [j, k] = [0, 1, 2].filter(a => a !== axis)
+    let best = null
+    for (const o of boxes) {
+      if (o.lo[j] >= box.hi[j] - 1e-3 || o.hi[j] <= box.lo[j] + 1e-3 || o.lo[k] >= box.hi[k] - 1e-3 || o.hi[k] <= box.lo[k] + 1e-3) continue
+      const d = sign > 0 ? o.lo[axis] - box.hi[axis] : box.lo[axis] - o.hi[axis]
+      if (d > 1e-3 && (!best || d < best.d)) best = { d, id: o.id }
+    }
+    return best && { by: sign * best.d, id: best.id }
+  }
+  /**
+   * How far an object has to go up or down to stand on what is below its middle: the ground, or the
+   * highest box whose top isn't above the middle of the object. Null if neither is known.
+   */
+  const settle = (box, boxes, ground) => {
+    const [x, y, z] = mul(add(box.lo, box.hi), 0.5)
+    let top = ground, on = null
+    for (const o of boxes)
+      if (o.lo[0] < x && x < o.hi[0] && o.lo[2] < z && z < o.hi[2] && o.hi[1] <= y && (top === null || o.hi[1] > top + 1e-4)) { top = o.hi[1]; on = o.id }
+    return top === null ? null : { by: top - box.lo[1], on }
+  }
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
-  return { AXES, within, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
+  return { AXES, within, others, meet, until, settle, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
     scene, rowsOf, change, operations, prefabBox, naming, nextName, free, title, placed, copied, deleted, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }
