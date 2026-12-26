@@ -1,0 +1,46 @@
+/// The step from a project that was read to a game that runs. The service and a player both take it,
+/// so a project is refused for the same reasons and in the same words wherever it is started.
+namespace pe_project
+
+/// Starts a project, or says everything that this version cannot play of it. Without a seed it is the
+/// project's own. Compiled scripts do not reach the world yet, so its rules run in a
+/// `world.StillModule`, and any script that does more is a reason to refuse.
+pub fn start_game(r: world.Reading, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
+    let stops = Vec.new<world.Issue>()
+    for i in 0u64..r.issues.len() {
+        let told = r.issues[i]
+        stops.push(world.Issue { path: told.path.clone(), message: told.message.clone() })
+    }
+    let rules = r.project.game.rules.clone()
+    let script = ""
+    if r.project.scripts.get_view(rules) is .Some(text) {
+        script = text.clone()
+        if !keeps_its_state(script) {
+            stops.push(world.Issue {
+                path: "scripts/${rules}"
+                message: "this version can only play a script that gives its state back as it is"
+            })
+        }
+    }
+    if !stops.is_empty() { return .Err(move stops) }
+    let from = match seed { .Some(s) => s, .None => r.project.game.seed }
+    world.Run.start_with(r.project, script, world.StillModule.new(), world.NoPlugins {}, from)
+}
+
+/// Whether a script does nothing but give its state back. `world.StillModule` does the same.
+/// Comments and the space around a line do not count.
+pub fn keeps_its_state(script: str) -> bool {
+    let lines = script.split("\n")
+    let bare = ""
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with("//") || line == "@deterministic" { continue }
+        bare = "${bare}${line}\n"
+    }
+    let dollar = "$"
+    let answer = ".Ok(\"{\\\"state\\\":${dollar}{state}}\")"
+    for name in ["_input", "input"] {
+        if bare == "pub fn step(state: str, ${name}: str) -> Result<str, str> {\n${answer}\n}\n" { return true }
+    }
+    false
+}
