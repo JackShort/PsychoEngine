@@ -1,0 +1,80 @@
+/// Where a sound is heard from: how far left or right, how loud and how dull
+/// (`crates/desktop/src/audio/mixer.rs::spatial` on `main`).
+namespace sound
+
+/// Keeps a number between two others. One that is no number becomes the one nearest to zero.
+fn within(v: f64, low: f64, high: f64) -> f64 {
+    if std.f64.is_finite(v) { std.f64.clamp(v, low, high) } else { std.f64.max(low, std.f64.min(0.0f64, high)) }
+}
+
+/// The camera as the one who listens.
+@derive(Copy)
+pub struct Ear {
+    pub eye: [f64; 3]
+    pub target: [f64; 3]
+    pub up: Option<[f64; 3]>
+    /// In radians
+    pub roll: f64
+}
+
+pub fn Ear.new(eye: [f64; 3], target: [f64; 3]) -> Ear { Ear { eye, target, up: .None, roll: 0.0f64 } }
+
+/// Sounds count from where a level opened, while the middle of a streamed level moves on. `offset` is
+/// the way from there to the middle that the camera counts from.
+pub fn Ear.moved(e: Ear, offset: [f64; 3]) -> Ear {
+    let out = e
+    for i in 0u64..3u64 {
+        out.eye[i] = e.eye[i] + offset[i]
+        out.target[i] = e.target[i] + offset[i]
+    }
+    out
+}
+
+/// How a point is heard.
+@derive(Copy)
+pub struct HeardFrom {
+    /// From -1 on the left to 1 on the right
+    pub pan: f64
+    pub gain: f64
+    /// Only what lies below this frequency is heard.
+    pub cutoff: f64
+}
+
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] }
+
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1u64] * b[2u64] - a[2u64] * b[1u64], a[2u64] * b[0u64] - a[0u64] * b[2u64], a[0u64] * b[1u64] - a[1u64] * b[0u64]]
+}
+
+priv fn away(from: [f64; 3], to: [f64; 3]) -> [f64; 3] { [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]] }
+
+priv fn unit3(v: [f64; 3]) -> [f64; 3] {
+    let read = std.f64.sqrt(dot3(v, v))
+    let length = if read == 0.0f64 { 1.0f64 } else { read }
+    [v[0u64] / length, v[1u64] / length, v[2u64] / length]
+}
+
+/// A sound without a place, or without anyone who listens, is heard as it is. At `range` metres it
+/// has half its strength. From behind it is duller and a little quieter.
+pub fn heard_from(at: Option<[f64; 3]>, ear: Option<Ear>, range: f64) -> HeardFrom {
+    let flat = HeardFrom { pan: 0.0f64, gain: 1.0f64, cutoff: 20000.0f64 }
+    let .Some(p) = at else { return flat }
+    let .Some(e) = ear else { return flat }
+    let d = away(e.eye, p)
+    // The same directions as in the picture, also for a camera that looks straight down
+    let forward = unit3(away(e.eye, e.target))
+    let steep = std.f64.abs(forward[1u64]) > 0.99995f64
+    let pole: [f64; 3] = e.up ?? (if steep { [0.0f64, 0.0f64, -1.0f64] } else { [0.0f64, 1.0f64, 0.0f64] })
+    let right = unit3(cross3(forward, pole))
+    let up = cross3(right, forward)
+    let distance = std.f64.sqrt(dot3(d, d))
+    let near = std.f64.max(distance, 0.001f64)
+    let pan = within(dot3(d, right) / near * std.f64.cos(e.roll) + dot3(d, up) / near * std.f64.sin(e.roll), -0.97f64, 0.97f64)
+    let behind = within(-(dot3(d, forward) / near), 0.0f64, 1.0f64)
+    let far = distance / std.f64.max(range, 0.1f64)
+    let gain = 1.0f64 / (1.0f64 + far * far)
+    HeardFrom {
+        pan, gain: gain * (1.0f64 - 0.14f64 * behind)
+        cutoff: 1300.0f64 + 17400.0f64 * std.f64.sqrt(gain) * (1.0f64 - 0.78f64 * behind)
+    }
+}
