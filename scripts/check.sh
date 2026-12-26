@@ -37,6 +37,11 @@ require_venom() {
 
 run_fast() {
   require_venom
+  name=$(sed -n 's/^name=//p' "$ROOT/scripts/venom.pin")
+  grep -q "VENOM_TOOLCHAIN: str = \"$name\"" "$ROOT/packages/pe-script/src/compile.blood" || {
+    echo "error: scripts/venom.pin and VENOM_TOOLCHAIN in packages/pe-script name different versions" >&2
+    exit 1
+  }
   "$ROOT/scripts/wgpu.sh"
   echo "==> [fast] venom check --all-errors (packages, plugins, ffi, targets)"
   (cd "$ROOT" && "$VENOM_BIN" check --all-errors --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)

@@ -22,7 +22,7 @@ pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str)
         state_schema: state_schema.clone()
         state_type: .None
         fuel_limit: world.DEFAULT_GAMEPLAY_MAX_STEPS
-        venom_version: "venom-v5"
+        venom_version: VENOM_TOOLCHAIN.clone()
     }
 }
 
@@ -172,28 +172,24 @@ pub fn generate_wrapper_source(
     b.into_str_lossy()
 }
 
-/// Resolves compiler path & std store from `opts` with optional `VENOM_BIN` / `BLOOD_STD_STORE` overrides.
-priv fn resolve_toolchain(opts: CompileOptions) -> (str, str) needs { std.sys.Env } {
-    let user_home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
-    let default_bin = if user_home.len() > 0u64 { "${user_home}/.blood/bin/venom" } else { "venom" }
-    let default_store = if user_home.len() > 0u64 { "${user_home}/.blood/toolchains/venom-v5/std-store" } else { "" }
-    let bin = if opts.compiler_bin.len() > 0u64 {
-        opts.compiler_bin.clone()
-    } else {
-        match std.sys.Env.var("VENOM_BIN") {
-            .Some(v) => v
-            .None => default_bin
-        }
+/// The folder in `~/.blood/toolchains` with the Venom that this engine needs, as in
+/// `scripts/venom.pin`. `scripts/get-venom.sh` installs it.
+pub const VENOM_TOOLCHAIN: str = "venom-v6"
+
+/// The compiler and its library: `VENOM_BIN` and `BLOOD_STD_STORE` if they are set, else those of
+/// [[VENOM_TOOLCHAIN]].
+pub fn venom_toolchain() -> (str, str) needs { std.sys.Env } {
+    let set = |name: str| -> Option<str> {
+        match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
     }
-    let store = if opts.std_store.len() > 0u64 {
-        opts.std_store.clone()
-    } else {
-        match std.sys.Env.var("BLOOD_STD_STORE") {
-            .Some(v) => v
-            .None => default_store
-        }
-    }
-    (bin, store)
+    let home = "${std.sys.Env.var("HOME") ?? ""}/.blood/toolchains/$VENOM_TOOLCHAIN"
+    (set("VENOM_BIN") ?? "$home/venom", set("BLOOD_STD_STORE") ?? "$home/std-store")
+}
+
+/// The paths that the caller chose, or those of [[venom_toolchain]] where it chose none.
+priv fn chosen_toolchain(bin: str, store: str) -> (str, str) needs { std.sys.Env } {
+    let (own_bin, own_store) = venom_toolchain()
+    (if bin.len() > 0u64 { bin.clone() } else { own_bin }, if store.len() > 0u64 { store.clone() } else { own_store })
 }
 
 /// Compiles a `.venom` script to a native `cdylib` (`.dylib`/`.so`/`.dll`) using a deterministic
@@ -260,7 +256,7 @@ pub fn compile_script(
     }
 
     // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
-    let (compiler_bin, std_store) = resolve_toolchain(opts)
+    let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let rt_prefix = "pe_scr_${key12}"
     let cmd = if std_store.len() > 0u64 {
         let c = std.sys.command("/usr/bin/env")

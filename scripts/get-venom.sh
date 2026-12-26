@@ -1,0 +1,55 @@
+#!/bin/sh
+# scripts/get-venom.sh: install the Venom named in scripts/venom.pin into ~/.blood/toolchains.
+# scripts/with-env and `pe` use it from then on. Other installed versions stay as they are.
+#
+#   scripts/get-venom.sh                          # fetches the sources from GitHub
+#   VENOM_SRC=~/Documents/venom scripts/get-venom.sh   # reads them from a checkout that has the commit
+#
+# If an installed version has the same compiler, only the library is built, in about a minute.
+# Otherwise the compiler is built from the pinned Blood as well: put `blood` on PATH or set
+# BLOOD_SEED.
+set -eu
+die() { printf 'get-venom.sh: %s\n' "$*" >&2; exit 1; }
+
+here=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
+field() { sed -n "s/^$1=//p" "$here/venom.pin"; }
+name=$(field name) pin=$(field library) want=$(field compiler)
+[ -n "$name" ] && [ -n "$pin" ] && [ -n "$want" ] || die 'scripts/venom.pin is incomplete'
+out=$HOME/.blood/toolchains/$name
+if [ -x "$out/venom" ] && [ -d "$out/std-store" ]; then
+  echo "ok: $out is there already"
+  exit 0
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+src=$work/src
+if [ -n "${VENOM_SRC:-}" ]; then
+  mkdir "$src"
+  git -C "$VENOM_SRC" archive "$pin" | tar -x -C "$src" || die "$VENOM_SRC has no commit $pin"
+else
+  git clone -q "${VENOM_REPO:-https://github.com/JackShort/venom.git}" "$src"
+  git -C "$src" checkout -q "$pin"
+fi
+
+# An installed version whose compiler is the wanted one. venom-v5 was made before versions said so.
+compiler=
+for old in "$HOME"/.blood/toolchains/venom-*; do
+  has=$(cat "$old/compiler" 2>/dev/null || true)
+  if [ "${old##*/}" = venom-v5 ]; then has=b817c0b2; fi
+  if [ -x "$old/venom" ] && [ "$has" = "$want" ]; then compiler=$old/venom; fi
+done
+if [ -n "$compiler" ]; then
+  (cd "$src" && BLOOD_STD_STORE=0 "$compiler" --db "$work/db" build --std-store "$work/std-store")
+  cp "$compiler" "$work/venom"
+else
+  sh "$src/tools/bootstrap-venom.sh" "$work/built"
+  mv "$work/built/bin/venom" "$work/venom"
+  mv "$work/built/std-store" "$work/std-store"
+fi
+
+mkdir -p "$out"
+mv "$work/std-store" "$out/std-store"
+mv "$work/venom" "$out/venom"
+echo "$want" > "$out/compiler"
+echo "ok: $out ($("$out/venom" --version))"

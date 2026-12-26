@@ -5,7 +5,6 @@ Zero Cargo or Rustup dependencies.
 """
 import os
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -29,29 +28,14 @@ MARK = b"pe-authoring-only: "
 
 
 def resolve_venom(env=None):
-    """Return (venom_bin, std_store) paths using durable ~/.blood defaults."""
+    """Return (venom_bin, std_store) paths as in scripts/venom.pin."""
     e = os.environ if env is None else env
     home = Path(e.get("HOME") or e.get("USERPROFILE") or Path.home())
-    venom = e.get("VENOM_BIN", "").strip()
-    if not venom:
-        cand = home / ".blood/bin/venom"
-        if cand.is_file():
-            venom = str(cand)
-        elif which := shutil.which("venom"):
-            venom = which
-        elif Path("/tmp/venom-v4").is_file():
-            venom = "/tmp/venom-v4"
-        else:
-            venom = str(cand)
-    store = e.get("BLOOD_STD_STORE", "").strip()
-    if not store:
-        cand = home / ".blood/toolchains/venom-v4/std-store"
-        if cand.is_dir():
-            store = str(cand)
-        elif Path("/tmp/venom-std-store-v4").is_dir():
-            store = "/tmp/venom-std-store-v4"
-        else:
-            store = str(cand)
+    pin = (Path(__file__).parent / "venom.pin").read_text()
+    name = next(line[5:].strip() for line in pin.splitlines() if line.startswith("name="))
+    chosen = home / ".blood/toolchains" / name
+    venom = e.get("VENOM_BIN", "").strip() or str(chosen / "venom")
+    store = e.get("BLOOD_STD_STORE", "").strip() or str(chosen / "std-store")
     return venom, store
 
 

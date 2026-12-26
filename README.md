@@ -227,7 +227,7 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires the **Venom v4 toolchain** (`~/.blood/bin/venom`, built from `/Users/aster/Documents/venom`; override with `VENOM_BIN` / `BLOOD_STD_STORE`), `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the graphics library of the desktop player, `scripts/wgpu.sh`; browser builds need no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-venom.sh` once to install it (override with `VENOM_BIN` / `BLOOD_STD_STORE`). Also needed are `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the graphics library of the desktop player, `scripts/wgpu.sh`; browser builds need no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
 ./scripts/build.sh              # Build release Venom `pe` CLI + 0-import `player-web` Wasm player

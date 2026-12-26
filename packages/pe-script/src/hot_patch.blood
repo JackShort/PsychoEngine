@@ -8,11 +8,9 @@ namespace pe_script
 
 /// Configuration for compiling a single `@hot_swappable` definition into a patch `.dylib`/`.so`.
 pub struct HotPatchOptions {
-    /// Optional explicit Venom v5 compiler binary path (falls back to `VENOM_BIN`, then
-    /// `$HOME/.blood/toolchains/venom-v5/venom`, then `$HOME/.blood/bin/venom`).
+    /// The compiler, or empty for the one of [[venom_toolchain]].
     pub compiler_bin: str
-    /// Optional explicit `BLOOD_STD_STORE` path (falls back to `BLOOD_STD_STORE` env var, then
-    /// `$HOME/.blood/toolchains/venom-v5/std-store`).
+    /// Its library, or empty for the one of [[venom_toolchain]].
     pub std_store: str
     /// Package or workspace directory containing the edited `.blood`/`.venom` sources.
     pub workspace_dir: str
@@ -206,53 +204,6 @@ pub fn parse_patch_stdout_meta(stdout: str) -> (Option<u64>, Option<u64>) {
     (sig, ms)
 }
 
-/// Resolves Venom v5 binary & std-store path (`opts` -> `VENOM_BIN`/`BLOOD_STD_STORE` ->
-/// `$HOME/.blood/toolchains/venom-v5/{venom,std-store}` -> `$HOME/.blood/bin/venom`).
-priv fn resolve_hot_patch_toolchain(opts: HotPatchOptions) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
-    let home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
-    let v5_bin = if home.len() > 0u64 { "${home}/.blood/toolchains/venom-v5/venom" } else { "" }
-    let v5_store = if home.len() > 0u64 { "${home}/.blood/toolchains/venom-v5/std-store" } else { "" }
-
-    let bin = if opts.compiler_bin.len() > 0u64 {
-        opts.compiler_bin.clone()
-    } else {
-        match std.sys.Env.var("VENOM_BIN") {
-            .Some(v) if v.len() > 0u64 => v
-            _ => {
-                let has_v5 = if v5_bin.len() > 0u64 {
-                    (try std.sys.Fs.exists(v5_bin)).ok() ?? false
-                } else {
-                    false
-                }
-                if has_v5 {
-                    v5_bin
-                } else if home.len() > 0u64 {
-                    "${home}/.blood/bin/venom"
-                } else {
-                    "venom"
-                }
-            }
-        }
-    }
-
-    let store = if opts.std_store.len() > 0u64 {
-        opts.std_store.clone()
-    } else {
-        match std.sys.Env.var("BLOOD_STD_STORE") {
-            .Some(v) if v.len() > 0u64 => v
-            _ => {
-                let has_v5s = if v5_store.len() > 0u64 {
-                    (try std.sys.Fs.exists(v5_store)).ok() ?? false
-                } else {
-                    false
-                }
-                if has_v5s { v5_store } else { "" }
-            }
-        }
-    }
-    (bin, store)
-}
-
 /// Compiles ONLY the single `@hot_swappable` definition `def_fqn` into a native patch
 /// `.dylib`/`.so` via Venom v5 `build --emit patch-dylib --patch-def <fqn>`.
 pub fn compile_def_patch(
@@ -268,7 +219,7 @@ pub fn compile_def_patch(
         return .Err(.Io { msg: "out_dylib_path must not be empty" })
     }
 
-    let (compiler_bin, std_store) = resolve_hot_patch_toolchain(opts)
+    let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
     let cmd = if std_store.len() > 0u64 {
         let c = std.sys.command("/usr/bin/env")
         std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
