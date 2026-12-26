@@ -1,0 +1,378 @@
+/// `game.play.controls`: which key, button or stick gives a game which control
+/// (`crates/world/src/controls.rs::resolve`). The world knows controls by name only (`controls.blood`),
+/// so this is for the player, which reads its devices by it and writes an input for each tick.
+namespace world
+
+/// More seats than this do not share a screen
+priv const MAX_SEATS: i64 = 16i64
+/// What the controls of all seats together may give in a tick
+priv const MAX_PLAN_AXES: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub enum CursorMode { Visible, Hidden, Captured }
+
+/// How far the picture turns ahead of the game when the mouse moves
+@derive(Copy, Eq, Show)
+pub struct LookPreview {
+    pub yaw_rad: f64
+    pub pitch_rad: f64
+    pub max_pitch_deg: f64
+    pub viewmodel: bool
+}
+
+/// One direction of a control. An action has only one.
+@derive(Eq, Show)
+pub struct Binding {
+    /// The name under which the script sees it
+    pub id: str
+    pub backwards: bool
+    pub label: str
+    pub keys: Vec<Chord>
+    /// Of a controller
+    pub button: Option<u32>
+    pub mouse: Option<u32>
+    /// The axis of a controller's sticks: 0 and 1 for walking, 2 and 3 for looking
+    pub stick: Option<u32>
+    pub is_action: bool
+    /// Whether a touch screen shows it
+    pub touch: bool
+}
+
+@derive(Eq, Show)
+pub struct ControlPlan {
+    pub bindings: Vec<Binding>
+    pub walks: bool
+    pub looks: bool
+    /// Whether `lookDX` and `lookDY` tell how far the mouse has moved in a tick
+    pub look_delta: bool
+    pub look_preview: Option<LookPreview>
+    pub cursor: CursorMode
+    pub invert_y: bool
+    pub move_deadzone: f64
+    pub look_deadzone: f64
+    pub sensitivity: f64
+    /// How far a trigger has to be pulled
+    pub trigger: f64
+    /// Those that share a screen. The first has the keyboard and the names as they are. The controls of
+    /// the second are called `fireP2`, and so on.
+    pub players: u32
+}
+
+/// The plan of a game that asks for no controls
+pub fn ControlPlan.none() -> ControlPlan {
+    ControlPlan {
+        bindings: Vec.new<Binding>()
+        walks: false
+        looks: false
+        look_delta: false
+        look_preview: .None
+        cursor: .Visible
+        invert_y: false
+        move_deadzone: 0.17
+        look_deadzone: 0.17
+        sensitivity: 1.0
+        trigger: 0.45
+        players: 1u32
+    }
+}
+
+pub fn ControlPlan.clone_plan(p: ControlPlan) -> ControlPlan {
+    let bindings = Vec.with_capacity<Binding>(p.bindings.len())
+    for i in 0u64..p.bindings.len() { bindings.push(p.bindings[i].clone_binding()) }
+    ControlPlan {
+        bindings: move bindings
+        walks: p.walks
+        looks: p.looks
+        look_delta: p.look_delta
+        look_preview: p.look_preview
+        cursor: p.cursor
+        invert_y: p.invert_y
+        move_deadzone: p.move_deadzone
+        look_deadzone: p.look_deadzone
+        sensitivity: p.sensitivity
+        trigger: p.trigger
+        players: p.players
+    }
+}
+
+pub fn Binding.clone_binding(b: Binding) -> Binding {
+    let keys = Vec.with_capacity<Chord>(b.keys.len())
+    for i in 0u64..b.keys.len() { keys.push(b.keys[i].clone_chord()) }
+    Binding {
+        id: b.id.clone(), backwards: b.backwards, label: b.label.clone(), keys: move keys, button: b.button,
+        mouse: b.mouse, stick: b.stick, is_action: b.is_action, touch: b.touch
+    }
+}
+
+/// The name under which a player can change it, `fire+` or `lift-`
+pub fn Binding.reference(b: Binding) -> str { if b.backwards { "${b.id}-" } else { "${b.id}+" } }
+
+/// The plan so far, and which control has which key
+priv struct Draft {
+    bindings: Vec<Binding>
+    claimed: pe_codec.SortedMap<str>
+    look_delta: bool
+}
+
+/// Controls that say nothing about `move` want it.
+fn read_controls(move f: Fields, mut issues: Vec<Issue>) -> ControlPlan {
+    let p = ControlPlan.none()
+    p.walks = f.flag("move", true)
+    p.looks = f.flag("look", false)
+    p.look_delta = f.flag("lookDelta", false)
+    if p.look_delta && !p.looks { f.issue("lookDelta", "needs `look: true`") }
+    p.look_preview = read_look_preview(mut f)
+    if p.look_preview is .Some(_) && !p.look_delta { f.issue("lookPreview", "needs `lookDelta: true`") }
+    p.cursor = match f.choice("cursor", ["visible", "hidden", "captured"], 0u64) {
+        1u64 => .Hidden
+        2u64 => .Captured
+        _ => .Visible
+    }
+
+    let d = Draft { bindings: Vec.new<Binding>(), claimed: pe_codec.SortedMap.new<str>(), look_delta: p.look_delta }
+    if p.walks {
+        // Who looks around has the arrows for that
+        d.add(fixed("moveY", true, "Back", "KeyS", "ArrowDown", 1u32, p.looks), "move", mut f)
+        d.add(fixed("moveY", false, "Forward", "KeyW", "ArrowUp", 1u32, p.looks), "move", mut f)
+        d.add(fixed("moveX", true, "Left", "KeyA", "ArrowLeft", 0u32, p.looks), "move", mut f)
+        d.add(fixed("moveX", false, "Right", "KeyD", "ArrowRight", 0u32, p.looks), "move", mut f)
+    }
+    if p.looks {
+        d.add(fixed("lookX", true, "Look left", "ArrowLeft", "", 2u32, true), "look", mut f)
+        d.add(fixed("lookX", false, "Look right", "ArrowRight", "", 2u32, true), "look", mut f)
+        d.add(fixed("lookY", true, "Look down", "ArrowDown", "", 3u32, true), "look", mut f)
+        d.add(fixed("lookY", false, "Look up", "ArrowUp", "", 3u32, true), "look", mut f)
+    }
+
+    let axes = f.objects("axes")
+    if axes.len() > 64u64 { f.issue("axes", "needs at most 64 entries") }
+    let at = 0u64
+    for part in move axes {
+        read_axis(move part, "axes[${at}]", mut d, mut f)
+        at += 1u64
+    }
+    let actions = f.objects("actions")
+    if actions.len() > 256u64 { f.issue("actions", "needs at most 256 entries") }
+    at = 0u64
+    for part in move actions {
+        read_action(move part, at, mut d, mut f)
+        at += 1u64
+    }
+
+    p.invert_y = f.flag("invertY", false)
+    let dead = fine_within(mut f, "deadzone", 0.17, 0.0, 0.95)
+    p.move_deadzone = fine_within(mut f, "moveDeadzone", dead, 0.0, 0.95)
+    p.look_deadzone = fine_within(mut f, "lookDeadzone", dead, 0.0, 0.95)
+    p.sensitivity = fine_within(mut f, "sensitivity", 1.0, 0.05, 8.0)
+    p.trigger = fine_within(mut f, "trigger", 0.45, 0.05, 1.0)
+    p.players = f.whole("players", 1i64, 1i64, MAX_SEATS).to_u32()
+    p.bindings = std.mem.replace(mut d.bindings, Vec.new<Binding>())
+    if p.players > 1u32 { check_seats(p, mut f) }
+    f.end([], mut issues)
+    p
+}
+
+/// `true`, or an object with what is to be otherwise
+priv fn read_look_preview(mut f: Fields) -> Option<LookPreview> {
+    let usual = LookPreview { yaw_rad: 1.0, pitch_rad: 1.0, max_pitch_deg: 89.0, viewmodel: true }
+    if !f.member_is_object("lookPreview") {
+        return if f.flag("lookPreview", false) { .Some(usual) } else { .None }
+    }
+    let .Some(o) = f.object("lookPreview") else { return .None }
+    let p = LookPreview {
+        yaw_rad: fine_within(mut o, "yawRad", 1.0, 0.0, 10.0)
+        pitch_rad: fine_within(mut o, "pitchRad", 1.0, 0.0, 10.0)
+        max_pitch_deg: fine_within(mut o, "maxPitchDeg", 89.0, 1.0, 89.9)
+        viewmodel: o.flag("viewmodel", true)
+    }
+    o.end([], mut f.found)
+    .Some(p)
+}
+
+/// One of the controls that every game has under the same name
+priv fn fixed(id: str, backwards: bool, label: str, key: str, arrow: str, stick: u32, only_key: bool) -> Binding {
+    let keys = Vec.new<Chord>()
+    if Chord.parse(key) is .Some(c) { keys.push(c.clone_chord()) }
+    if !only_key && Chord.parse(arrow) is .Some(c) { keys.push(c.clone_chord()) }
+    Binding {
+        id: id.clone(), backwards, label: label.clone(), keys: move keys, button: .None, mouse: .None,
+        stick: .Some(stick), is_action: false, touch: true
+    }
+}
+
+/// Two directions of one control
+priv fn read_axis(move a: Fields, place: str, mut d: Draft, mut f: Fields) {
+    a.needs(["id"])
+    let id = a.text("id", "")
+    let label = a.text("label", id)
+    let labels = maybe_list(mut a, "labels")
+    let buttons = maybe_list(mut a, "buttons")
+    let touch = a.flag("touch", true)
+    for i in 0u64..2u64 {
+        let named = if i == 0u64 { "${label} \u{2212}" } else { "${label} +" }
+        if i < labels.len() && labels[i] is .Str { value } { named = value.clone() }
+        let button: Option<u32> = .None
+        if i < buttons.len() { button = button_number(buttons[i], "buttons[${i}]", 31u64, mut a) }
+        let direction = if i == 0u64 { "negative" } else { "positive" }
+        let keys = Vec.new<Chord>()
+        if a.take(direction) is .Some(v) { keys = read_keys(v, direction, mut a) }
+        d.add(
+            Binding {
+                id: id.clone(), backwards: i == 0u64, label: move named, keys: move keys, button, mouse: .None,
+                stick: .None, is_action: false, touch
+            },
+            place, mut f,
+        )
+    }
+    a.end([], mut f.found)
+}
+
+/// Something that is pressed. The first six have a key and a button without saying so.
+priv fn read_action(move a: Fields, nth: u64, mut d: Draft, mut f: Fields) {
+    let usual_keys: [str; 6] = ["Space", "KeyE", "ShiftLeft", "KeyR", "KeyF", "KeyQ"]
+    let usual_buttons: [u32; 6] = [0u32, 2u32, 1u32, 3u32, 4u32, 5u32]
+    a.needs(["id"])
+    let id = a.text("id", "")
+    let label = a.text("label", id)
+    let keys = Vec.new<Chord>()
+    // `keys` is another word for `key` and counts only without it
+    let other = a.take("keys")
+    if a.take("key") is .Some(v) {
+        keys = read_keys(v, "key", mut a)
+    } else if other is .Some(v) {
+        keys = read_keys(v, "keys", mut a)
+    } else if nth < 6u64 && Chord.parse(usual_keys[nth]) is .Some(c) {
+        keys.push(c.clone_chord())
+    }
+    let button: Option<u32> = if nth < 6u64 { .Some(usual_buttons[nth]) } else { .None }
+    if a.take("button") is .Some(v) { button = button_number(v, "button", 31u64, mut a) }
+    let mouse: Option<u32> = .None
+    if a.take("mouse") is .Some(v) { mouse = button_number(v, "mouse", 4u64, mut a) }
+    let touch = a.flag("touch", true)
+    a.end([], mut f.found)
+    d.add(
+        Binding {
+            id: move id, backwards: false, label: move label, keys: move keys, button, mouse, stick: .None,
+            is_action: true, touch
+        },
+        "actions[${nth}]", mut f,
+    )
+}
+
+/// A key, or up to eight of which each does it. `null` is none.
+priv fn read_keys(v: std.json.Value, name: str, mut f: Fields) -> Vec<Chord> {
+    let out = Vec.new<Chord>()
+    match v {
+        .Null => {}
+        .Str { value } => push_key(value, name, mut out, mut f)
+        .List { items } => {
+            if items.len() > 8u64 { f.issue(name, "needs at most eight keys") }
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => push_key(value, "${name}[${i}]", mut out, mut f)
+                    _ => f.issue("${name}[${i}]", "needs the name of a key")
+                }
+            }
+        }
+        _ => f.issue(name, "needs the name of a key or a list of them")
+    }
+    out
+}
+
+priv fn push_key(code: str, name: str, mut out: Vec<Chord>, mut f: Fields) {
+    match Chord.parse(code) {
+        .Some(c) => {
+            for i in 0u64..out.len() { if out[i] == c { return } }
+            out.push(c.clone_chord())
+        }
+        .None => f.issue(name, "`${code}` is no key that a control can lie on")
+    }
+}
+
+priv fn button_number(v: std.json.Value, name: str, most: u64, mut f: Fields) -> Option<u32> {
+    if v is .Null { return .None }
+    if i64_of(v) is .Some(n) {
+        if n >= 0i64 && n.to_u64() <= most { return .Some(n.to_u32()) }
+    }
+    f.issue(name, "needs a whole number from 0 to ${most}")
+    .None
+}
+
+/// A number that keeps the precision of its text
+priv fn fine_within(mut f: Fields, name: str, default: f64, lo: f64, hi: f64) -> f64 {
+    let .Some(v) = f.take(name) else { return default }
+    if v is .Number { value } {
+        if (try std.num.parse_f64(value.text)) is .Ok(x) {
+            if x >= lo && x <= hi { return x }
+        }
+    }
+    f.issue(name, "needs a number from ${lo} to ${hi}")
+    default
+}
+
+/// A list that may be left out or `null`, and whose members may be too
+priv fn maybe_list(mut f: Fields, name: str) -> Vec<std.json.Value> {
+    if f.has(name) && !f.member_is_null(name) { return f.list(name) }
+    let _ = f.take(name)
+    Vec.new<std.json.Value>()
+}
+
+/// Takes a control into the plan. Two of them cannot lie on the same key.
+priv fn Draft.add(mut d: Draft, move b: Binding, place: str, mut f: Fields) {
+    if !valid_id(b.id) {
+        // One that is missing has been said already
+        if !b.id.is_empty() { f.issue("${place}.id", "`${b.id}` cannot be the name of a control") }
+        return
+    }
+    if b.label.len() > 128u64 { f.issue("${place}.label", "is longer than 128 bytes") }
+    if d.look_delta && (b.id == "lookDX" || b.id == "lookDY") {
+        f.issue("${place}.id", "`${b.id}` belongs to `lookDelta`")
+    }
+    for i in 0u64..d.bindings.len() {
+        if d.bindings[i].id == b.id && d.bindings[i].backwards == b.backwards {
+            // Both directions of an axis would say the same
+            if !b.backwards { f.issue("${place}.id", "there is a control `${b.id}` already") }
+            return
+        }
+    }
+    let slots = Vec.new<str>()
+    for i in 0u64..b.keys.len() {
+        let of_key = b.keys[i].slots()
+        for k in 0u64..of_key.len() { push_once(mut slots, of_key[k]) }
+    }
+    if b.button is .Some(n) { push_once(mut slots, "button ${n}") }
+    if b.mouse is .Some(n) { push_once(mut slots, "mouse ${n}") }
+    for i in 0u64..slots.len() {
+        let owner: Option<str> = d.claimed.get_cloned(slots[i])
+        if owner is .Some(other) {
+            f.issue(place, "${slots[i]} cannot belong to both ${other} and ${b.label}")
+        } else {
+            let _ = d.claimed.insert(slots[i].clone(), b.label.clone())
+        }
+    }
+    d.bindings.push(move b)
+}
+
+priv fn push_once(mut to: Vec<str>, text: str) {
+    for i in 0u64..to.len() { if to[i] == text { return } }
+    to.push(text.clone())
+}
+
+/// All seats travel in the one input of a tick, so no name may mean the control of another seat.
+priv fn check_seats(p: ControlPlan, mut f: Fields) {
+    let names = Vec.new<str>()
+    for i in 0u64..p.bindings.len() { push_once(mut names, p.bindings[i].id) }
+    for seat in 2u32..p.players + 1u32 {
+        for i in 0u64..names.len() {
+            let there = "${names[i]}P${seat}"
+            for k in 0u64..names.len() {
+                if names[k] == there { f.issue("players", "`${there}` is a control and also `${names[i]}` of player ${seat}") }
+            }
+            if !valid_id(there) { f.issue("players", "`${there}` cannot be the name of a control") }
+        }
+    }
+    let of_mouse = if p.look_delta { 2u64 } else { 0u64 }
+    if names.len() * p.players.to_u64() + of_mouse > MAX_PLAN_AXES {
+        f.issue("players", "these controls and players need more than 512 axes")
+    }
+}

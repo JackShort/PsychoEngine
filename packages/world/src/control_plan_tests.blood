@@ -1,0 +1,183 @@
+/// Which key gives which control (`control_plan.blood`). The lines are what `main` makes of the same
+/// controls.
+namespace world
+
+/// What a text says, and what is wrong with it, one line each
+priv fn control_plan_of(controls: str, mut faults: str) -> ControlPlan {
+    let issues = Vec.new<Issue>()
+    let plan = ControlPlan.none()
+    if Fields.of_text(controls, "controls", mut issues) is .Some(f) { plan = read_controls(move f, mut issues) }
+    for i in 0u64..issues.len() { faults = "${faults}${issues[i].path}: ${issues[i].message}\n" }
+    plan
+}
+
+priv fn digit(n: Option<u32>) -> str { match n { .Some(x) => "${x}", .None => "-" } }
+
+/// Reference, label, keys, and then the buttons of a controller and the mouse, and the stick
+priv fn plan_lines(controls: str) -> str {
+    let faults = ""
+    let plan = control_plan_of(controls, mut faults)
+    if !faults.is_empty() { return faults }
+    let out = ""
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        let keys = ""
+        for k in 0u64..b.keys.len() { keys = "${keys}${b.keys[k].name()} " }
+        out = "${out}${b.reference()} | ${b.label} | ${keys}| ${digit(b.button)} ${digit(b.mouse)} ${digit(b.stick)}\n"
+    }
+    out
+}
+
+test "controls get the keys that they have on main" {
+    std.test.assert_eq(
+        "walking",
+        plan_lines(r#"{"cursor":"hidden","move":true,"look":false,"actions":[{"id":"shoot","key":"Space","label":"Shoot","mouse":0,"button":0}]}"#),
+        "moveY- | Back | KeyS ArrowDown | - - 1
+moveY+ | Forward | KeyW ArrowUp | - - 1
+moveX- | Left | KeyA ArrowLeft | - - 0
+moveX+ | Right | KeyD ArrowRight | - - 0
+shoot+ | Shoot | Space | 0 0 -
+",
+    )
+
+    // Who looks around has the arrows for that
+    std.test.assert_eq(
+        "looking",
+        plan_lines(r#"{"cursor":"captured","look":true,"actions":[{"id":"fire","label":"Pulse","key":"Space","mouse":0,"button":7},{"id":"track","label":"Track","key":"KeyF","mouse":2,"button":6},{"id":"boost","label":"Boost","key":"ShiftLeft","button":0}],"axes":[{"id":"lift","positive":"KeyE","negative":"KeyQ","buttons":[4,5],"labels":["Dive","Climb"]}]}"#),
+        "moveY- | Back | KeyS | - - 1
+moveY+ | Forward | KeyW | - - 1
+moveX- | Left | KeyA | - - 0
+moveX+ | Right | KeyD | - - 0
+lookX- | Look left | ArrowLeft | - - 2
+lookX+ | Look right | ArrowRight | - - 2
+lookY- | Look down | ArrowDown | - - 3
+lookY+ | Look up | ArrowUp | - - 3
+lift- | Dive | KeyQ | 4 - -
+lift+ | Climb | KeyE | 5 - -
+fire+ | Pulse | Space | 7 0 -
+track+ | Track | KeyF | 6 2 -
+boost+ | Boost | ShiftLeft | 0 - -
+",
+    )
+
+    std.test.assert_eq(
+        "keys that are held along with others",
+        plan_lines(r#"{"move":false,"axes":[{"id":"pitch","positive":"ShiftRight+KeyP","negative":"OptionLeft"}],"actions":[{"id":"clear","key":["Alt+Mouse0","Option+Mouse0","Right"]},{"id":"copy","key":"Shift+Ctrl+KeyK","button":null,"touch":false},{"id":"crank","keys":["KeyC","Space"]},{"id":"plain"},{"id":"mute","key":null}]}"#),
+        "pitch- | pitch \u{2212} | AltLeft | - - -
+pitch+ | pitch + | ShiftRight+KeyP | - - -
+clear+ | clear | Alt+Mouse0 Right | 0 - -
+copy+ | copy | Control+Shift+KeyK | - - -
+crank+ | crank | KeyC Space | 1 - -
+plain+ | plain | KeyR | 3 - -
+mute+ | mute | | 4 - -
+",
+    )
+}
+
+test "the rest of the controls is as on main" {
+    let faults = ""
+    let p = control_plan_of("{}", mut faults)
+    assert p.walks && !p.looks && p.cursor == .Visible && p.players == 1u32 && !p.invert_y
+    assert p.move_deadzone == 0.17 && p.look_deadzone == 0.17 && p.sensitivity == 1.0 && p.trigger == 0.45
+    assert p.bindings[0u64].touch && !p.bindings[0u64].is_action
+
+    let q = control_plan_of(r#"{"move":false,"deadzone":0.3,"lookDeadzone":0.1,"sensitivity":2,"trigger":0.5,"invertY":true,"cursor":"hidden","actions":[{"id":"copy","touch":false}]}"#, mut faults)
+    assert !q.walks && q.move_deadzone == 0.3 && q.look_deadzone == 0.1 && q.sensitivity == 2.0
+    assert q.trigger == 0.5 && q.invert_y && q.cursor == .Hidden
+    assert q.bindings.len() == 1u64 && q.bindings[0u64].is_action && !q.bindings[0u64].touch
+
+    let r = control_plan_of(r#"{"look":true,"lookDelta":true,"lookPreview":{"yawRad":2.4},"players":3,"actions":[{"id":"fire"}]}"#, mut faults)
+    assert r.look_delta && r.players == 3u32
+    assert r.look_preview == .Some(LookPreview { yaw_rad: 2.4, pitch_rad: 1.0, max_pitch_deg: 89.0, viewmodel: true })
+    let s = control_plan_of(r#"{"look":true,"lookDelta":true,"lookPreview":true}"#, mut faults)
+    assert s.look_preview is .Some(usual) && usual.yaw_rad == 1.0
+    assert s.clone_plan() == s && s != r
+    std.test.assert_eq("nothing is wrong with them", faults, "")
+}
+
+test "a key that cannot be bound has no chord" {
+    for code in [
+        "Shift+", "Ctrl+Control+KeyC", "ControlMiddle", "AltGraph", "Meta+F11", "Alt+Tab", "Mouse5", "Alt+Mouse01",
+        "KeyD+KeyK", "Command+Escape", "+KeyW", "Shift+Ctrl", "Alt++KeyD", "", "F1", "F255",
+    ] {
+        assert Chord.parse(code) is .None
+    }
+    // `F` alone and a number that is none of the keyboard are names like any other
+    for code in ["F", "F256", "Fn", "KeyK", "Mouse4", "Control", "ShiftLeft", "AltRight", "Meta"] {
+        assert Chord.parse(code) is .Some(c) && c.name() == code
+    }
+    assert Chord.parse("Option+Shift+KeyM") is .Some(c) && c.name() == "Shift+Alt+KeyM"
+    assert Chord.parse("Cmd+Mouse2") is .Some(c) && c.name() == "Meta+Mouse2" && c.mouse == .Some(2u32)
+}
+
+test "two controls cannot lie on one key" {
+    // On main these are errors too
+    std.test.assert_eq(
+        "a key",
+        plan_lines(r#"{"move":false,"actions":[{"id":"a","key":"KeyC"},{"id":"b","key":"KeyC"}]}"#),
+        "controls.actions[1]: key KeyC cannot belong to both a and b\n",
+    )
+    std.test.assert_eq(
+        "a key with two sides",
+        plan_lines(r#"{"move":false,"actions":[{"id":"a","key":"Alt"},{"id":"b","key":["KeyB","AltLeft"]}]}"#),
+        "controls.actions[1]: key AltLeft cannot belong to both a and b\n",
+    )
+    std.test.assert_eq(
+        "a button of the mouse",
+        plan_lines(r#"{"move":false,"actions":[{"id":"a","mouse":0},{"id":"b","key":"Mouse0"}]}"#),
+        "controls.actions[1]: mouse 0 cannot belong to both a and b\n",
+    )
+    std.test.assert_eq(
+        "a seat",
+        plan_lines(r#"{"move":false,"actions":[{"id":"fire"},{"id":"fireP2"}],"players":2}"#),
+        "controls.players: `fireP2` is a control and also `fire` of player 2\n",
+    )
+    std.test.assert_eq(
+        "a name",
+        plan_lines(r#"{"actions":[{"id":"moveY","key":null}]}"#),
+        "controls.actions[0].id: there is a control `moveY` already\n",
+    )
+    // With another key held they differ
+    assert plan_lines(r#"{"move":false,"actions":[{"id":"a","key":"KeyC","button":null},{"id":"b","key":"Shift+KeyC"}]}"#)
+        == "a+ | a | KeyC | - - -\nb+ | b | Shift+KeyC | 2 - -\n"
+}
+
+test "controls that mean nothing are issues with their place" {
+    std.test.assert_eq(
+        "all at once",
+        plan_lines(r#"{"lookDelta":true,"cursor":"captur","deadzone":1,"players":17,"jump":1,"axes":[{"min":"KeyD"}],"actions":[{"id":"a b"},{"id":"use","key":["KeyE",7],"button":32,"mouse":5},{"id":"go","key":"Escape"}]}"#),
+        "controls.lookDelta: needs `look: true`
+controls.cursor: needs one of visible, hidden, captured
+controls.axes[0].id: is missing
+controls.axes[0].min: unknown field
+controls.actions[0].id: `a b` cannot be the name of a control
+controls.actions[1].key[1]: needs the name of a key
+controls.actions[1].button: needs a whole number from 0 to 31
+controls.actions[1].mouse: needs a whole number from 0 to 4
+controls.actions[2].key: `Escape` is no key that a control can lie on
+controls.deadzone: needs a number from 0.0 to 0.95
+controls.players: needs a whole number from 1 to 16
+controls.jump: unknown field
+",
+    )
+    assert plan_lines(r#"{"look":true,"lookPreview":true}"#) == "controls.lookPreview: needs `lookDelta: true`\n"
+    assert plan_lines(r#"{"look":true,"lookDelta":true,"actions":[{"id":"lookDX"}]}"#)
+        == "controls.actions[0].id: `lookDX` belongs to `lookDelta`\n"
+}
+
+/// `count` actions without keys for 16 players
+priv fn crowded(count: u32, delta: str) -> str {
+    let actions = ""
+    for i in 0u32..count {
+        if i > 0u32 { actions = "${actions}," }
+        actions = "${actions}{\"id\":\"a${i}\",\"key\":null,\"button\":null}"
+    }
+    let faults = ""
+    let _ = control_plan_of("{\"look\":true,\"lookDelta\":${delta},\"players\":16,\"actions\":[${actions}]}", mut faults)
+    faults
+}
+
+test "the controls of all players fit one input" {
+    assert crowded(27u32, "true") == "" && crowded(28u32, "false") == ""
+    assert crowded(28u32, "true") == "controls.players: these controls and players need more than 512 axes\n"
+}
