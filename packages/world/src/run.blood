@@ -58,6 +58,8 @@ pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
 pub struct RunSnapshot {
     pub state: SimState
+    /// The state of the rules at that tick
+    pub rules: str
     pub event_count: u64
     pub receipt_count: u64
     pub digest: str
@@ -66,6 +68,7 @@ pub struct RunSnapshot {
 pub fn RunSnapshot.clone_snap(sn: RunSnapshot) -> RunSnapshot {
     RunSnapshot {
         state: sn.state.clone_state()
+        rules: sn.rules.clone()
         event_count: sn.event_count
         receipt_count: sn.receipt_count
         digest: sn.digest.clone()
@@ -146,16 +149,14 @@ pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, 
     let sim_b: [u8] = sim_s
     let sim_digest = pe_codec.digest(sim_b)
 
-    let synced_init = initial_state.clone_state()
-    synced_init.play.state_json = module.snapshot_state_json()
-    let init_copy = synced_init.clone_state()
+    let init_copy = initial_state.clone_state()
     let mod_copy = module.clone_module()
 
     let events = Vec.new<SimEvent>()
     events.push(SimEvent.new(0u32, "match.started", ""))
     .Ok(Run {
         simulation: sim_digest
-        state: move synced_init
+        state: move initial_state
         initial: move init_copy
         inputs: Tape.new()
         events: move events
@@ -287,22 +288,35 @@ pub fn Run.step_n<M: GameplayModule>(mut r: Run<M>, ticks: u32) -> Result<u32, s
     .Ok(r.state.tick)
 }
 
+/// The text of the whole state. The rules are asked for theirs here and in no tick.
+pub fn Run.snapshot_json<M: GameplayModule>(r: Run<M>) -> str {
+    r.state.snapshot_json(r.module.snapshot_state_json())
+}
+
 pub fn Run.digest<M: GameplayModule>(r: Run<M>) -> str {
-    r.state.digest()
+    r.state.digest(r.module.snapshot_state_json())
+}
+
+/// The first 64 bits of the digest
+pub fn Run.digest_u64<M: GameplayModule>(r: Run<M>) -> u64 {
+    digest_prefix_u64(r.digest())
 }
 
 pub fn Run.save_snapshot<M: GameplayModule>(r: Run<M>) -> RunSnapshot {
+    let rules = r.module.snapshot_state_json()
+    let digest = r.state.digest(rules)
     RunSnapshot {
         state: r.state.clone_state()
+        rules: move rules
         event_count: r.events.len()
         receipt_count: r.receipts.len()
-        digest: r.state.digest()
+        digest: move digest
     }
 }
 
 pub fn Run.restore_snapshot<M: GameplayModule>(mut r: Run<M>, snap: RunSnapshot) -> Result<str, str> {
     let restored_mod = r.module.clone_module()
-    if restored_mod.restore_state_json(snap.state.play.state_json) is .Err(e) {
+    if restored_mod.restore_state_json(snap.rules) is .Err(e) {
         return .Err(e.message())
     }
     r.module = move restored_mod
@@ -322,21 +336,20 @@ pub fn Run.restore_snapshot<M: GameplayModule>(mut r: Run<M>, snap: RunSnapshot)
         }
         r.receipts = move rc
     }
-    .Ok(r.state.digest())
+    .Ok(r.digest())
 }
 
 /// Atomic hot-reload of the live gameplay module inside a running simulation.
 pub fn Run.hot_reload<M: GameplayModule>(mut r: Run<M>, move new_module: M) -> Result<(), ScriptError> {
     let reloaded = hot_reload_module(r.module.clone_module(), move new_module)?
     r.module = move reloaded
-    r.state.play.state_json = r.module.snapshot_state_json()
     .Ok(())
 }
 
 /// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay.
 pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<str, str> {
     if target_tick > r.horizon { return .Err("seek_past_horizon") }
-    if target_tick == r.state.tick { return .Ok(r.state.digest()) }
+    if target_tick == r.state.tick { return .Ok(r.digest()) }
 
     let best_idx: Option<u64> = .None
     let best_tick: u32 = 0u32
@@ -363,7 +376,7 @@ pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<st
     while r.state.tick < target_tick && (r.state.result is .None) {
         r.step()?
     }
-    .Ok(r.state.digest())
+    .Ok(r.digest())
 }
 
 /// Forks an independent deterministic `Run<M>` branched at `tick` (dropping future inputs after `tick`).
@@ -413,7 +426,7 @@ pub fn Run.recording<M: GameplayModule>(r: Run<M>) -> Recording {
         seat: r.state.player
         inputs: move cmds
         ticks: r.state.tick
-        digest: r.state.digest()
+        digest: r.digest()
         integrity: ""
     }
     rec.seal()

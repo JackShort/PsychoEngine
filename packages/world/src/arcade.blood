@@ -106,7 +106,6 @@ pub struct Arcade {
     /// What the questions of the last tick to the physics found, by the name of the question.
     pub hits_json: str
     pub locals: pe_codec.SortedMap<Transform>
-    pub state_json: str
     pub ui_json: str
     pub controls: ControlsState
     pub params: ParamStore
@@ -117,13 +116,12 @@ pub struct Arcade {
 
 /// A world at its start, with nothing in it but what is given. Every place that builds an
 /// `Arcade` by hand comes through here, so a new field needs a value only here and in
-/// `clone_arcade`.
+/// `clone_arcade`. The state of the rules is not in it: the module holds it.
 pub fn Arcade.bare(
     move physics: Physics,
     move terrain: Terrain,
     water_y: f32,
     move sdk: SdkStore,
-    state_json: str,
 ) -> Arcade {
     Arcade {
         physics: move physics
@@ -137,7 +135,6 @@ pub fn Arcade.bare(
         previous_camera: Lens.default()
         hits_json: "{}"
         locals: pe_codec.SortedMap.new<Transform>()
-        state_json: state_json.clone()
         ui_json: "{}"
         controls: ControlsState.default()
         params: ParamStore.new()
@@ -172,7 +169,6 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         previous_camera: a.previous_camera
         hits_json: a.hits_json.clone()
         locals: clone_transform_map(a.locals)
-        state_json: a.state_json.clone()
         ui_json: a.ui_json.clone()
         controls: a.controls
         params: ParamStore.new()
@@ -269,7 +265,7 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     tel.bodies_sleeping = ts
     tel.bodies_static = tst
 
-    let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk, "{}")
+    let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk)
     a.sdk_on = false
     a.previous = clone_pose_map(poses)
     a.poses = move poses
@@ -284,9 +280,10 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
 
 /// The world's part of the state's text. Its digest is that of `main` as long as the order of the
 /// parts, their names and their numbers are those of `main` (`crates/world/src/arcade.rs::Arcade`).
-pub fn Arcade.append_snapshot_json(a: Arcade, mut jb: JsonBuf) {
+/// `rules` is the state of the module, which only a snapshot, the digest and going back ask for.
+pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
     jb.push_raw("{\"state\":")
-    jb.push_raw(a.state_json)
+    jb.push_raw(rules)
     jb.push_raw(",\"ui\":")
     jb.push_raw(a.ui_json)
     jb.push_raw(",\"camera\":")
@@ -908,8 +905,6 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
-    // 10. Sync canonical module state JSON & fuel telemetry for snapshot/digest/hot-reload.
-    a.state_json = module.snapshot_state_json()
     a.last_steps_used = budget.used
 
     .Ok(move finish_out)
@@ -991,6 +986,5 @@ pub fn echo_build_arcade() -> Result<Arcade, str> {
         components: move echo_comps, bindings: move echo_binds,
     })
 
-    let init_state = EchoGame.new().snapshot_state_json()
-    .Ok(Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk, init_state))
+    .Ok(Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk))
 }
