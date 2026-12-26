@@ -1,0 +1,509 @@
+/// The operations of `scene.patch` on the files of a project, and a batch of them: either all of it
+/// is done, or nothing.
+namespace engine
+
+/// How many operations a batch may have, and how many answers come back.
+priv const MOST_OPS: u64 = 65536u64
+priv const MOST_ANSWERS: u64 = 16u64
+
+/// What `game.json` may have at its top. A name that the file already has is as good.
+priv const GAME_FIELDS: [str; 14] = [
+    "name", "scene", "seed", "tickLimit", "rules", "environment", "gpu", "budgets", "play", "terrain", "pluginConfigs",
+    "requirements", "description", "release",
+]
+
+/// Names from before the environment had its own object, and where their values are now.
+priv const OLD_FIELDS: [(str, str); 4] = [
+    ("sunStrength", "environment.sunStrength"), ("fog", "environment.fog"), ("exposure", "environment.exposure"),
+    ("skyAsset", "environment.sky.asset"),
+]
+
+/// Applies `ops` to the files. If one of them fails or the project would have a new fault, the files
+/// stay as they were.
+pub fn apply_ops(mut files: pe_project.ProjectFiles, args: std.json.Value) -> Result<str, EngineFault> {
+    let .Some(.List { items }) = args.get_view("ops") else {
+        return .Err(EngineFault.new("invalid_request", "ops needs a list of operations"))
+    }
+    if items.len() == 0u64 || items.len() > MOST_OPS {
+        return .Err(EngineFault.new("invalid_request", "ops needs 1 to ${MOST_OPS} operations"))
+    }
+    let e = Edit.open(files.clone())?
+    let answers = Vec.new<std.json.Value>()
+    for i in 0u64..items.len() {
+        let answer = match move e.apply(items[i]) { .Ok(v) => move v, .Err(f) => return .Err(failed_op(items[i], i, f)) }
+        if answers.len() < MOST_ANSWERS { answers.push(move answer) }
+        if e.has_other_scene() {
+            let so_far = e.close()?
+            e = match move Edit.open(move so_far) { .Ok(next) => move next, .Err(f) => return .Err(failed_op(items[i], i, f)) }
+        }
+    }
+    let changed = e.close()?
+    refuse_new_faults(files, changed)?
+    files = move changed
+    let out = empty_object()
+    set_member(mut out, "applied", std.json.Value.from_u64(items.len()))
+    set_member(mut out, "results", list_value(move answers))
+    set_member(mut out, "truncated", std.json.Value.Bool { value: items.len() > MOST_ANSWERS })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Which operation of a batch failed and why, with what it takes and an example.
+priv fn failed_op(op: std.json.Value, index: u64, why: EngineFault) -> EngineFault {
+    let name = j_opt_str(op, "op") ?? ""
+    let out = empty_object()
+    set_member(mut out, "index", std.json.Value.from_u64(index))
+    set_member(mut out, "op", text_value(name))
+    if j_opt_str(op, "entity") is .Some(id) { set_member(mut out, "entity", text_value(id)) }
+    set_member(mut out, "code", text_value(why.code))
+    set_member(mut out, "detail", text_value(why.message))
+    if find_patch_op(name) is .Some(spec) {
+        let fields = empty_object()
+        for i in 0u64..spec.fields.len() {
+            let f = spec.fields[i]
+            set_member(mut fields, if f.required { f.name.clone() } else { "${f.name}?" }, text_value(f.kind))
+        }
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(spec.example_json))
+    }
+    EngineFault.with_detail("invalid_patch", "operation ${index} (${name}): ${why.message}", std.json.encode<std.json.Value>(out))
+}
+
+/// A change may leave the faults that were there, so that a broken project can be repaired step by
+/// step. It must not add any. What only this version cannot do is no fault of the project.
+priv fn refuse_new_faults(before: pe_project.ProjectFiles, after: pe_project.ProjectFiles) -> Result<(), EngineFault> {
+    let now = pe_project.game_project(after)
+    let known = std.Set.new<str>()
+    let read = false
+    let fresh = Vec.new<str>()
+    for i in 0u64..now.issues.len() {
+        if now.issues[i].is_later() { continue }
+        if !read {
+            // Most changes are fine, and then nobody has to read the old project
+            read = true
+            let old = pe_project.game_project(before)
+            for k in 0u64..old.issues.len() { let _ = known.insert("${old.issues[k].path} ${old.issues[k].message}") }
+        }
+        let line = "${now.issues[i].path} ${now.issues[i].message}"
+        if !known.contains(line) { fresh.push(move line) }
+    }
+    if fresh.is_empty() { return .Ok(()) }
+    let count = fresh.len()
+    let first = fresh[0u64].clone()
+    fresh.truncate(MOST_ANSWERS)
+    let detail = empty_object()
+    set_member(mut detail, "count", std.json.Value.from_u64(count))
+    set_member(mut detail, "issues", texts_value(fresh.view_of()))
+    .Err(EngineFault.with_detail("validation_failed", "the project would be wrong: ${first}", std.json.encode<std.json.Value>(detail)))
+}
+
+/// The answer of an operation that has nothing else to say.
+fn op_answer(what: str) -> std.json.Value {
+    let out = empty_object()
+    set_member(mut out, "op", text_value(what))
+    move out
+}
+
+priv fn answer_with(what: str, name: str, value: str) -> std.json.Value {
+    let out = op_answer(what)
+    set_member(mut out, name, text_value(value))
+    move out
+}
+
+/// One operation.
+fn Edit.apply(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    validate_patch_op(op)?
+    let what = j_req_str(op, "op")?
+    if what.starts_with("prefab.") { return e.change_prefab(op, what) }
+    if what.starts_with("level.") { return e.change_levels(op, what) }
+    if what == "scatter" { return e.scatter(op) }
+    if what == "remove" { return e.remove_entities(op) }
+    if what == "duplicate" { return e.duplicate(op) }
+    if what == "create" {
+        let id = named(op, "id", "entity")?
+        let told = op.clone()
+        set_member(mut told, "id", text_value(id))
+        e.add(entity_from(told, empty_object())?)?
+        return .Ok(answer_with(what, "entity", id))
+    }
+    if what == "set" || what == "component.set" || what == "component.remove" {
+        e.change_component(op, what)?
+        return .Ok(answer_with(what, "entity", entity_named(op)?))
+    }
+    if what == "rename" || what == "tags" || what == "reparent" {
+        let id = entity_named(op)?
+        let at = e.place(id)?
+        if what == "rename" {
+            set_member(mut e.entities[at], "name", text_value(j_req_str(op, "name")?))
+        } else if what == "tags" {
+            let tags = texts_of(op, "tags")?
+            set_member(mut e.entities[at], "tags", texts_value(tags.view_of()))
+        } else {
+            if j_opt_bool(op, "preserveWorld", false) {
+                return .Err(EngineFault.new("not_ported", "this version cannot keep an entity's place in the world while its parent changes yet. Nothing was changed"))
+            }
+            if j_opt_str(op, "parent") is .Some(parent) {
+                let _ = e.place(parent)?
+                set_member(mut e.entities[at], "parent", text_value(parent))
+            } else {
+                let _ = drop_member(mut e.entities[at], "parent")
+            }
+        }
+        return .Ok(answer_with(what, "entity", id))
+    }
+    if what == "game.set" { return e.set_game(op) }
+    if what == "grading.set" { return e.set_grade(op) }
+    if what == "ui.set" { return e.set_interface(op) }
+    if what == "audio.set" || what == "audio.remove" { return e.change_graph(op, what, "audio") }
+    if what == "animation.set" || what == "animation.remove" { return e.change_graph(op, what, "animation") }
+    e.change_file(op, what)
+}
+
+/// An entity and everything below it.
+priv fn Edit.family_of(e: Edit, id: str) -> Vec<str> {
+    let found = std.Set.new<str>()
+    let _ = found.insert(id.clone())
+    let out = Vec.new<str>()
+    out.push(id.clone())
+    let grown = true
+    while grown {
+        grown = false
+        for i in 0u64..e.entities.len() {
+            let .Some(parent) = j_opt_str(e.entities[i], "parent") else { continue }
+            if !found.contains(parent) { continue }
+            let own = id_of(e.entities[i])
+            if found.insert(own.clone()) {
+                out.push(move own)
+                grown = true
+            }
+        }
+    }
+    move out
+}
+
+priv fn Edit.remove_entities(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let id = entity_named(op)?
+    let _ = e.place(id)?
+    let ids = Vec.new<str>()
+    if j_opt_bool(op, "recursive", false) { ids = e.family_of(id) } else { ids.push(id.clone()) }
+    let gone = std.Set.new<str>()
+    for i in 0u64..ids.len() { let _ = gone.insert(ids[i].clone()) }
+    e.drop_entities(gone)?
+    pe_codec.sort_strings(mut ids)
+    let out = empty_object()
+    set_member(mut out, "removed", texts_value(ids.view_of()))
+    .Ok(move out)
+}
+
+/// The ID that a child gets when its parent is copied as `copy`, the same on every system.
+priv fn copied_id(copy: str, child: str) -> str {
+    let pair = Vec.new<str>()
+    pair.push(copy.clone())
+    pair.push(child.clone())
+    let digest = pe_codec.digest_str(std.json.encode<std.json.Value>(texts_value(pair.view_of())))
+    "e_${digest[0u64..32u64]}"
+}
+
+priv fn Edit.duplicate(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let from = check_id(j_req_str(op, "entity")?)?
+    let to = check_id(j_req_str(op, "id")?)?
+    let _ = e.place(from)?
+    let ids = pe_codec.SortedMap.new<str>()
+    let _ = ids.insert(from.clone(), to.clone())
+    if j_opt_bool(op, "recursive", false) {
+        let family = e.family_of(from)
+        for i in 1u64..family.len() { let _ = ids.insert(family[i].clone(), copied_id(to, family[i])) }
+    }
+    let copies = e.take_table("instances")?
+    let created = empty_object()
+    let noted = Vec.new<str>()
+    for i in 0u64..ids.len() {
+        let .Some(old_id) = ids.key_at(i) else { continue }
+        let .Some(new_id) = ids.val_at_view(i) else { continue }
+        let entity = e.entities[e.place(old_id)?].clone()
+        set_member(mut entity, "id", text_value(new_id))
+        if old_id == from {
+            if j_opt_str(op, "name") is .Some(name) { set_member(mut entity, "name", text_value(name)) }
+            if op.get_view("at") is .Some(at) && !at.is_null() {
+                let components = take_object(mut entity, "components") ?? empty_object()
+                let only_at = empty_object()
+                set_member(mut only_at, "at", at.to_owned())
+                place_as(mut components, only_at)?
+                set_member(mut entity, "components", move components)
+            }
+        } else if j_opt_str(entity, "parent") is .Some(parent) {
+            if ids.get_view(parent) is .Some(copied) { set_member(mut entity, "parent", text_value(copied)) }
+        }
+        e.add(move entity)?
+        set_member(mut created, old_id, text_value(new_id))
+        if copies.get_view(old_id) is .Some(note) {
+            let copy = note.to_owned()
+            if copy.get_view("nodes") is .Some(.Object { keys, values }) {
+                let nodes = empty_object()
+                for k in 0u64..keys.len() {
+                    if values[k] is .Str { value } {
+                        if ids.get_view(value) is .Some(copied) { set_member(mut nodes, keys[k], text_value(copied)) }
+                    }
+                }
+                put_or_drop(mut copy, "nodes", move nodes)
+            }
+            set_member(mut copies, new_id, move copy)
+            noted.push(new_id.clone())
+        }
+    }
+    e.put_table("instances", move copies)
+    for i in 0u64..noted.len() { e.note_own_change(noted[i])? }
+    let out = empty_object()
+    set_member(mut out, "created", move created)
+    .Ok(move out)
+}
+
+priv fn Edit.set_game(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let field = j_req_str(op, "field")?
+    let names = path_names(field)?
+    let top = names[0u64].clone()
+    if top == "id" || top == "schema" {
+        return .Err(EngineFault.new("invalid_request", "'${top}' says which project this is, and no command changes it"))
+    }
+    let known = e.game.get_view(top) is .Some(_)
+    for i in 0u64..GAME_FIELDS.len() { if GAME_FIELDS[i] == top { known = true } }
+    if !known {
+        for i in 0u64..OLD_FIELDS.len() {
+            if OLD_FIELDS[i].0 == field { return .Err(EngineFault.new("invalid_request", "'${field}' is written '${OLD_FIELDS[i].1}'")) }
+        }
+        return .Err(EngineFault.new("invalid_request", "a game has no field '${top}'"))
+    }
+    let .Some(value) = op.get_view("value") else { return .Err(EngineFault.new("invalid_request", "missing value")) }
+    assign_json(mut e.game, names.view_of(), value.to_owned())?
+    .Ok(answer_with("game.set", "field", field))
+}
+
+/// A part of the game's `play`, such as its sounds. A game without `play` has no rules to use it.
+priv fn Edit.take_play(mut e: Edit) -> Result<std.json.Value, EngineFault> {
+    match e.game.get_view("play") {
+        .Some(play) if play.is_object() => {}
+        _ => return .Err(EngineFault.new("invalid_request", "set 'play' with game.set first"))
+    }
+    .Ok(take_object(mut e.game, "play") ?? empty_object())
+}
+
+/// `audio.set`, `audio.remove`, `animation.set` and `animation.remove`: the graphs by name.
+priv fn Edit.change_graph(mut e: Edit, op: std.json.Value, what: str, part: str) -> Result<std.json.Value, EngineFault> {
+    let id = named(op, "id", "entity")?
+    let play = e.take_play()?
+    let .Some(all) = take_object(mut play, part) else { return .Err(EngineFault.new("bad_json", "play.${part} needs an object")) }
+    let .Some(graphs) = take_object(mut all, "graphs") else { return .Err(EngineFault.new("bad_json", "play.${part}.graphs needs an object")) }
+    if what.ends_with(".remove") {
+        if !drop_member(mut graphs, id) { return .Err(EngineFault.new("not_found", "play.${part} has no graph '${id}'")) }
+    } else {
+        set_member(mut graphs, id, object_of(op, "spec")?)
+    }
+    let count = graphs.len()
+    set_member(mut all, "graphs", move graphs)
+    set_member(mut play, part, move all)
+    set_member(mut e.game, "play", move play)
+    let out = answer_with(what, "id", id)
+    set_member(mut out, "graphs", std.json.Value.from_u64(count))
+    .Ok(move out)
+}
+
+/// `level.configure`, `level.set`, `level.remove` and `level.clear`: `play.levels`.
+priv fn Edit.change_levels(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    let play = e.take_play()?
+    let there = match play.get_view("levels") { .Some(found) => found.is_object(), .None => false }
+    if !there && what != "level.configure" { return .Err(EngineFault.new("invalid_request", "use level.configure first")) }
+    let levels = take_object(mut play, "levels") ?? empty_object()
+    if what == "level.clear" {
+        let count = match levels.get_view("scenes") { .Some(scenes) => scenes.len(), .None => 0u64 }
+        let _ = drop_member(mut play, "levels")
+        set_member(mut e.game, "play", move play)
+        let out = op_answer(what)
+        set_member(mut out, "removed", std.json.Value.from_u64(count))
+        return .Ok(move out)
+    }
+    if what == "level.configure" {
+        levels = object_of(op, "config")?
+    } else {
+        let id = named(op, "id", "entity")?
+        let .Some(scenes) = take_object(mut levels, "scenes") else { return .Err(EngineFault.new("bad_json", "play.levels.scenes needs an object")) }
+        if what == "level.set" {
+            set_member(mut scenes, id, object_of(op, "spec")?)
+        } else if !drop_member(mut scenes, id) {
+            return .Err(EngineFault.new("not_found", "there is no level '${id}'"))
+        }
+        set_member(mut levels, "scenes", move scenes)
+    }
+    let first = j_opt_str(levels, "initial") ?? ""
+    let names = match levels.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
+    if !names.contains(first) {
+        return .Err(EngineFault.new("invalid_request", "'initial' needs the name of a level in 'scenes', and '${first}' is none"))
+    }
+    set_member(mut play, "levels", move levels)
+    set_member(mut e.game, "play", move play)
+    let out = answer_with(what, "initial", first)
+    set_member(mut out, "scenes", texts_value(names.view_of()))
+    .Ok(move out)
+}
+
+/// The colours of the picture are `environment.grade`, and its brightness `environment.exposure`.
+priv fn Edit.set_grade(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let grade = object_of(op, "grading")?
+    for part in [("exposure", 16.0f64), ("contrast", 4.0f64), ("saturation", 4.0f64)] {
+        let .Some(value) = grade.get_view(part.0) else { continue }
+        let x = value.as_f64() ?? -1.0f64
+        if !(x >= 0.0f64 && x <= part.1) || (part.0 == "exposure" && x == 0.0f64) {
+            return .Err(EngineFault.new("invalid_request", "${part.0} needs a number up to ${part.1.to_u64()}"))
+        }
+    }
+    let .Some(all) = take_object(mut e.game, "environment") else { return .Err(EngineFault.new("bad_json", "game.environment needs an object")) }
+    if take_member(mut grade, "exposure") is .Some(exposure) {
+        let _ = drop_member(mut grade, "exposure")
+        set_member(mut all, "exposure", move exposure)
+    }
+    if grade.len() > 0u64 { set_member(mut all, "grade", move grade) }
+    set_member(mut e.game, "environment", move all)
+    .Ok(op_answer("grading.set"))
+}
+
+/// The interface is three files: its code, its style, and everything else in `config.json`. Code and
+/// style stay unless the command names them.
+priv fn Edit.set_interface(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let config = object_of(op, "ui")?
+    let rules = 0u64
+    for part in [("jsx", "ui/game.jsx"), ("css", "ui/game.css")] {
+        let told = take_member(mut config, part.0)
+        let _ = drop_member(mut config, part.0)
+        match move told {
+            .Some(.Str { value }) => {
+                if part.0 == "css" {
+                    let sheet = interface.Sheet.parse(value) catch { _ => return .Err(EngineFault.new("invalid_request", "css is no valid style sheet")) }
+                    rules = sheet.len()
+                }
+                e.set_text(part.1, move value)?
+            }
+            .Some(_) => return .Err(EngineFault.new("invalid_request", "${part.0} needs a text"))
+            .None => if !e.files.files.contains(part.1) { e.set_text(part.1, "")? }
+        }
+    }
+    e.set_file("ui/config.json", config)?
+    let out = op_answer("ui.set")
+    set_member(mut out, "styleRules", std.json.Value.from_u64(rules))
+    .Ok(move out)
+}
+
+priv fn Edit.set_file(mut e: Edit, path: str, v: std.json.Value) -> Result<(), EngineFault> {
+    match move e.files.set_json(path, v) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
+}
+
+priv fn Edit.set_text(mut e: Edit, path: str, move text: str) -> Result<(), EngineFault> {
+    match move e.files.set_text(path, move text) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
+}
+
+priv fn Edit.remove_file(mut e: Edit, path: str) -> Result<(), EngineFault> {
+    match move e.files.remove(path) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
+}
+
+/// An object from a member of a command.
+priv fn object_of(op: std.json.Value, key: str) -> Result<std.json.Value, EngineFault> {
+    match op.get_view(key) {
+        .Some(found) if found.is_object() => .Ok(found.to_owned())
+        _ => .Err(EngineFault.new("invalid_request", "${key} needs an object"))
+    }
+}
+
+/// The operations about files with an ID: scripts, routes, assets, materials and kits.
+priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    let id = named(op, "id", "entity")?
+    if what == "script.set" {
+        e.set_script(id, j_req_str(op, "source")?)?
+    } else if what == "script.remove" {
+        if (j_opt_str(e.game, "rules") ?? "") == id {
+            return .Err(EngineFault.new("invalid_request", "'${id}' holds the rules of this game. Give 'rules' another script first"))
+        }
+        // An old script that nobody has ported yet can go, too
+        let path = if e.files.files.contains("scripts/${id}.venom") { "scripts/${id}.venom" } else { "scripts/${id}.psy" }
+        e.remove_file(path)?
+    } else if what == "route.set" {
+        let route = object_of(op, "route")?
+        set_member(mut route, "id", text_value(id))
+        e.set_file("routes/${id}.json", route)?
+    } else if what == "route.remove" {
+        e.remove_file("routes/${id}.json")?
+    } else if what == "asset.remove" {
+        e.remove_file("assets/${id}.asset.json")?
+    } else if what == "material.set" {
+        let spec = object_of(op, "spec")?
+        validate_material_json(id, std.json.encode<std.json.Value>(spec))?
+        e.set_file("materials/${id}.json", spec)?
+    } else if what == "material.instance" {
+        e.set_material_instance(id, op)?
+    } else if what == "material.remove" {
+        e.remove_material(id)?
+    } else if what == "kit.apply" {
+        e.apply_kit(id, object_of(op, "kit")?)?
+    } else if what == "kit.remove" {
+        e.remove_file("kits/${id}.json")?
+        let needed = texts_of(e.game, "requirements")?
+        if needed.contains(id) {
+            needed.retain(|name: str| -> bool { name != id })
+            set_member(mut e.game, "requirements", texts_value(needed.view_of()))
+        }
+    } else {
+        return .Err(EngineFault.new("unknown_operation", "unknown scene.patch operation '${what}'"))
+    }
+    .Ok(answer_with(what, "id", id))
+}
+
+priv fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), EngineFault> {
+    let _ = check_id(id)?
+    if pe_script.validate_confinement(source) is .Err(why) {
+        return .Err(EngineFault.new("confinement_denied", "script '${id}': ${why.reason}"))
+    }
+    e.set_text("scripts/${id}.venom", move source)
+}
+
+/// A material's own values for one that is there. What else the file says stays.
+priv fn Edit.set_material_instance(mut e: Edit, id: str, op: std.json.Value) -> Result<(), EngineFault> {
+    let parent = check_id(j_req_str(op, "parent")?)?
+    if !e.files.files.contains("materials/${parent}.json") {
+        return .Err(EngineFault.new("not_found", "there is no material '${parent}'"))
+    }
+    let path = "material-instances/${id}.json"
+    let own = if e.files.files.contains(path) { file_value(e.files, path)? } else { empty_object() }
+    set_member(mut own, "parent", text_value(parent))
+    let params = if op.get_view("params") is .Some(_) { object_of(op, "params")? } else { empty_object() }
+    set_member(mut own, "params", move params)
+    e.set_file(path, own)
+}
+
+priv fn Edit.remove_material(mut e: Edit, id: str) -> Result<(), EngineFault> {
+    let instance = "material-instances/${id}.json"
+    if e.files.files.contains(instance) { return e.remove_file(instance) }
+    for i in 0u64..e.files.files.len() {
+        let .Some(path) = e.files.files.key_at(i) else { continue }
+        if !path.starts_with("material-instances/") { continue }
+        if (j_opt_str(file_value(e.files, path)?, "parent") ?? "") == id {
+            return .Err(EngineFault.new("invalid_request", "${path} still has '${id}' as its parent"))
+        }
+    }
+    e.remove_file("materials/${id}.json")
+}
+
+/// Puts a kit into the project, with the scripts and prefabs that it brings.
+priv fn Edit.apply_kit(mut e: Edit, id: str, kit: std.json.Value) -> Result<(), EngineFault> {
+    e.set_file("kits/${id}.json", kit)?
+    let needed = texts_of(e.game, "requirements")?
+    if !needed.contains(id) {
+        needed.push(id.clone())
+        set_member(mut e.game, "requirements", texts_value(needed.view_of()))
+    }
+    if kit.get_view("scripts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Str { value } = values[i] else { return .Err(EngineFault.new("invalid_request", "script '${keys[i]}' of the kit needs a text")) }
+            e.set_script(keys[i], value.clone())?
+        }
+    }
+    if kit.get_view("prefabs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { let _ = e.define_prefab(keys[i], values[i].clone())? }
+    }
+    .Ok(())
+}

@@ -1,0 +1,331 @@
+/// Commands on the texts of a project's files.
+namespace engine
+
+fn yard() -> Option<pe_project.ProjectFiles> needs { std.sys.Fs } {
+    match move pe_project.ProjectFiles.read("tests/fixtures/bell-yard") { .Ok(p) => .Some(move p), .Err(_) => .None }
+}
+
+/// Runs a batch. Empty if it was done, or the code and what is wrong.
+fn run_ops(mut p: pe_project.ProjectFiles, ops: str) -> str {
+    let args = std.json.Value.parse("{\"ops\":${ops}}") catch { _ => return "the test has bad JSON" }
+    match move apply_ops(mut p, args) { .Ok(_) => "", .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
+}
+
+fn file_text_of(p: pe_project.ProjectFiles, path: str) -> str {
+    match p.files.get_view(path) { .Some(file) => file.text.clone(), .None => "" }
+}
+
+/// The value in a file as JSON, or an empty text. `way` has slashes between its names, and an ID leads
+/// to its entity.
+fn value_at(p: pe_project.ProjectFiles, path: str, way: str) -> str {
+    let .Ok(v) = p.json(path) else { return "" }
+    let names = way.split("/")
+    for i in 0u64..names.len() {
+        let next: Option<std.json.Value> = .None
+        if v is .List { items } {
+            for k in 0u64..items.len() { if id_of(items[k]) == names[i] { next = .Some(items[k].clone()) } }
+        } else if v.get_view(names[i]) is .Some(found) {
+            next = .Some(found.to_owned())
+        }
+        let .Some(found) = move next else { return "" }
+        v = move found
+    }
+    std.json.encode<std.json.Value>(v)
+}
+
+fn in_scene(p: pe_project.ProjectFiles, id: str, name: str) -> str {
+    value_at(p, "scenes/main.scene.json", "entities/${id}/components/${name}")
+}
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1u64 }
+
+fn count_lines_changed(a: str, b: str) -> u64 {
+    let old = a.split("\n")
+    let new = b.split("\n")
+    if old.len() != new.len() { return 1000000u64 }
+    let n = 0u64
+    for i in 0u64..old.len() { if old[i] != new[i] { n += 1u64 } }
+    n
+}
+
+/// Puts a field that no version knows behind these places, each of which is there once.
+fn with_unknown_fields(mut p: pe_project.ProjectFiles) {
+    let places = [
+        ("game.json", "\"name\": \"Bell Yard\","), ("game.json", "\"environment\": {"), ("game.json", "\"play\": {"),
+        ("scenes/main.scene.json", "\"schema\": 1,"), ("scenes/main.scene.json", "\"id\": \"bell\","),
+        ("scenes/main.scene.json", "\"Light\": {"), ("routes/ring.json", "\"ticks\": 130,"),
+    ]
+    for i in 0u64..places.len() {
+        let text = file_text_of(p, places[i].0)
+        assert count_of(text, places[i].1) == 1u64
+        assert p.set_text(places[i].0, text.replace(places[i].1, "${places[i].1} \"nobodyKnowsThis\": 1, ")) is .Ok(_)
+    }
+}
+
+fn unknown_fields(p: pe_project.ProjectFiles) -> [u64; 3] {
+    let word = "nobodyKnowsThis"
+    [count_of(file_text_of(p, "game.json"), word), count_of(file_text_of(p, "scenes/main.scene.json"), word), count_of(file_text_of(p, "routes/ring.json"), word)]
+}
+
+test "what nobody knows is still there after every command" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        with_unknown_fields(mut p)
+        let start = unknown_fields(p)
+        assert start[0u64] == 3u64 && start[1u64] == 3u64 && start[2u64] == 1u64
+        let batches = [
+            "[{\"op\":\"create\",\"id\":\"crate\",\"at\":[1,2,3]},{\"op\":\"duplicate\",\"entity\":\"crate\",\"id\":\"crate-2\"},{\"op\":\"remove\",\"entity\":\"crate-2\"}]",
+            "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Old bell\"},{\"op\":\"tags\",\"entity\":\"bell\",\"tags\":[\"loud\"]},{\"op\":\"reparent\",\"entity\":\"bell\",\"parent\":\"crate\"},{\"op\":\"reparent\",\"entity\":\"bell\"}]",
+            "[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":400},{\"op\":\"component.set\",\"entity\":\"crate\",\"component\":\"Light\",\"value\":{\"color\":\"#ffd48a\",\"radius\":6,\"lumens\":300}},{\"op\":\"component.remove\",\"entity\":\"crate\",\"component\":\"Light\"}]",
+            "[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.2},{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.2,\"contrast\":1.1}},{\"op\":\"audio.set\",\"id\":\"chime\",\"spec\":{\"duration\":1}},{\"op\":\"audio.remove\",\"id\":\"chime\"}]",
+            "[{\"op\":\"animation.set\",\"id\":\"door\",\"spec\":{\"entry\":\"shut\"}},{\"op\":\"animation.remove\",\"id\":\"door\"},{\"op\":\"level.configure\",\"config\":{\"version\":1,\"initial\":\"a\",\"scenes\":{\"a\":{}}}},{\"op\":\"level.clear\"}]",
+            "[{\"op\":\"prefab.define\",\"prefab\":\"post\",\"entity\":\"post-left\"},{\"op\":\"prefab.instantiate\",\"prefab\":\"post\",\"id\":\"post-3\"},{\"op\":\"prefab.detach\",\"entity\":\"post-3\"},{\"op\":\"prefab.remove\",\"prefab\":\"post\"}]",
+            "[{\"op\":\"scatter\",\"recipe\":\"trees\",\"bounds\":[-4,-4,4,4],\"count\":3},{\"op\":\"kit.apply\",\"id\":\"doors\",\"kit\":{\"version\":\"1.0.0\"}},{\"op\":\"kit.remove\",\"id\":\"doors\"}]",
+            "[{\"op\":\"route.set\",\"id\":\"other\",\"route\":{\"steps\":[]}},{\"op\":\"route.remove\",\"id\":\"other\"},{\"op\":\"script.set\",\"id\":\"spare\",\"source\":\"pub fn two() -> i64 { 2 }\"},{\"op\":\"script.remove\",\"id\":\"spare\"}]",
+        ]
+        for i in 0u64..batches.len() {
+            assert run_ops(mut p, batches[i]) == ""
+            let now = unknown_fields(p)
+            assert now[0u64] == start[0u64] && now[1u64] == start[1u64] && now[2u64] == start[2u64]
+        }
+    }
+}
+
+test "a moved entity changes its own lines" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let before = file_text_of(p, "scenes/main.scene.json")
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"bell\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1.5,2,-3]}]") == ""
+        let changed = p.changed()
+        assert changed.len() == 1u64 && changed[0u64] == "scenes/main.scene.json"
+        // 0.0 and 2.35 are new, -3.0 is written as it was
+        assert count_lines_changed(before, file_text_of(p, "scenes/main.scene.json")) == 2u64
+        assert value_at(p, "scenes/main.scene.json", "entities/bell/components/Transform/translation") == "[1.5,2.0,-3.0]"
+        // One entry of a list, and the same value again
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"bell\",\"component\":\"Transform\",\"field\":\"translation.1\",\"value\":2.35},{\"op\":\"set\",\"entity\":\"bell\",\"component\":\"Transform\",\"field\":\"translation.0\",\"value\":0}]") == ""
+        assert file_text_of(p, "scenes/main.scene.json") == before
+        assert p.changed().is_empty()
+    }
+}
+
+test "a batch is done as a whole or not at all" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let wrong = run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"Other\"},{\"op\":\"script.set\",\"id\":\"new\",\"source\":\"pub fn one() -> i64 { 1 }\"},{\"op\":\"rename\",\"entity\":\"nobody\",\"name\":\"x\"}]")
+        assert wrong.starts_with("invalid_patch: operation 2 (rename): unknown entity 'nobody'")
+        assert wrong.contains("\"index\":2") && wrong.contains("\"code\":\"not_found\"") && wrong.contains("\"example\":{\"op\":\"rename\"")
+        assert p.changed().is_empty() && p.files.get_view("scripts/new.venom") is .None
+        // Each step is right, and the project would not be
+        let fault = run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"lamp\",\"parent\":\"wall\"},{\"op\":\"remove\",\"entity\":\"wall\"}]")
+        assert fault.starts_with("validation_failed: ") && fault.contains("there is no entity 'wall'")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"nothing\"}]").contains("there is no script 'nothing'")
+        assert run_ops(mut p, "[]").starts_with("invalid_request: ")
+        assert p.changed().is_empty()
+    }
+}
+
+test "a project with a fault can be changed, and repaired" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let text = file_text_of(p, "scenes/main.scene.json").replace("\"id\": \"lamp\",", "\"id\": \"lamp\",\n      \"parent\": \"gone\",")
+        assert p.set_text("scenes/main.scene.json", move text) is .Ok(_)
+        assert run_ops(mut p, "[{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Still possible\"}]") == ""
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"crate\",\"parent\":\"gone-too\"}]").contains("there is no entity 'gone-too'")
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"lamp\"}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "entities/lamp/parent") == ""
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"lamp\",\"parent\":\"gone\"}]").contains("unknown entity 'gone'")
+    }
+}
+
+test "each value of a game has one place" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"environment.sunStrength\",\"value\":2.5},{\"op\":\"game.set\",\"field\":\"seed\",\"value\":9},{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.5,\"contrast\":1.1}},{\"op\":\"audio.set\",\"id\":\"chime\",\"spec\":{\"duration\":1}},{\"op\":\"level.configure\",\"config\":{\"version\":1,\"initial\":\"a\",\"scenes\":{\"a\":{}}}},{\"op\":\"level.set\",\"id\":\"b\",\"spec\":{\"tags\":[\"b\"]}}]") == ""
+        assert value_at(p, "game.json", "environment/sunStrength") == "2.5"
+        assert value_at(p, "game.json", "environment/exposure") == "1.5"
+        assert value_at(p, "game.json", "environment/grade") == "{\"contrast\":1.1}"
+        assert value_at(p, "game.json", "seed") == "9"
+        assert value_at(p, "game.json", "play/audio/graphs/chime") == "{\"duration\":1}"
+        assert value_at(p, "game.json", "play/audio/graphs/throw") != ""
+        assert value_at(p, "game.json", "play/levels/scenes") == "{\"a\":{},\"b\":{\"tags\":[\"b\"]}}"
+        assert run_ops(mut p, "[{\"op\":\"level.remove\",\"id\":\"a\"}]").contains("'initial' needs the name of a level")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"id\",\"value\":\"x\"}]").contains("no command changes it")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"sunStrength\",\"value\":1}]").contains("is written 'environment.sunStrength'")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"sunstrength\",\"value\":1}]").contains("a game has no field 'sunstrength'")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"environment.nothing.here\",\"value\":1}]").contains("there is no field 'nothing'")
+        assert run_ops(mut p, "[{\"op\":\"grading.set\",\"grading\":{\"contrast\":9}}]").contains("contrast needs a number up to 4")
+    }
+}
+
+test "a new entity has a whole place, and components of the game stand in their own" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"crate\",\"at\":[1,2,3],\"tags\":[\"wood\"],\"components\":{\"Transform\":{\"scale\":[2,2,2]}}}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "entities/crate")
+            == "{\"id\":\"crate\",\"name\":\"crate\",\"tags\":[\"wood\"],\"components\":{\"Transform\":{\"translation\":[1.0,2.0,3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[2.0,2.0,2.0]}}}"
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"crate\"}]").contains("entity already exists: crate")
+        assert run_ops(mut p, "[{\"op\":\"component.set\",\"entity\":\"crate\",\"component\":\"yard.weight\",\"value\":{\"kg\":4}},{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"yard.weight\",\"field\":\"kg\",\"value\":5}]") == ""
+        assert in_scene(p, "crate", "Custom") == "{\"yard.weight\":{\"kg\":5}}"
+        assert run_ops(mut p, "[{\"op\":\"component.remove\",\"entity\":\"crate\",\"component\":\"yard.weight\"}]") == ""
+        assert in_scene(p, "crate", "Custom") == ""
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":5}]").contains("the entity has no component 'Light'")
+        assert run_ops(mut p, "[{\"op\":\"component.remove\",\"entity\":\"crate\",\"component\":\"Transform\"}]").contains("every entity needs its Transform")
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2]}]").contains("translation needs 3 numbers")
+    }
+}
+
+test "a family is copied and removed together" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"create\",\"id\":\"table\"},{\"op\":\"create\",\"id\":\"cup\",\"parent\":\"table\"},{\"op\":\"create\",\"id\":\"spoon\",\"parent\":\"cup\"},{\"op\":\"duplicate\",\"entity\":\"table\",\"id\":\"table-2\",\"at\":[4,0,0],\"recursive\":true}]") == ""
+        let first = pe_codec.digest_str("[\"table-2\",\"cup\"]")
+        let second = pe_codec.digest_str("[\"table-2\",\"spoon\"]")
+        let cup = "e_${first[0u64..32u64]}"
+        let spoon = "e_${second[0u64..32u64]}"
+        assert value_at(p, "scenes/main.scene.json", "entities/${cup}/parent") == "\"table-2\""
+        assert value_at(p, "scenes/main.scene.json", "entities/${spoon}/parent") == "\"${cup}\""
+        assert run_ops(mut p, "[{\"op\":\"remove\",\"entity\":\"table\",\"recursive\":true}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "entities/spoon") == ""
+        assert value_at(p, "scenes/main.scene.json", "entities/${spoon}") != ""
+    }
+}
+
+test "a changed prefab reaches its copies, and what somebody changed there stays" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let light = "\"Light\":{\"color\":\"#ffffff\",\"radius\":4,\"lumens\":100}"
+        assert run_ops(mut p, "[{\"op\":\"prefab.define\",\"prefab\":\"torch\",\"components\":{${light}}},{\"op\":\"prefab.instantiate\",\"prefab\":\"torch\",\"id\":\"torch-1\",\"at\":[1,0,0]},{\"op\":\"prefab.instantiate\",\"prefab\":\"torch\",\"id\":\"torch-2\",\"at\":[2,0,0]},{\"op\":\"set\",\"entity\":\"torch-2\",\"component\":\"Light\",\"field\":\"radius\",\"value\":9}]") == ""
+        assert run_ops(mut p, "[{\"op\":\"prefab.define\",\"prefab\":\"torch\",\"components\":{\"Light\":{\"color\":\"#ff0000\",\"radius\":5,\"lumens\":100}}}]") == ""
+        assert in_scene(p, "torch-1", "Light") == "{\"color\":\"#ff0000\",\"radius\":5,\"lumens\":100}"
+        assert in_scene(p, "torch-2", "Light") == "{\"color\":\"#ff0000\",\"radius\":9,\"lumens\":100}"
+        assert value_at(p, "scenes/main.scene.json", "entities/torch-2/components/Transform/translation") == "[2.0,0.0,0.0]"
+        // One that is let go keeps what it has
+        assert run_ops(mut p, "[{\"op\":\"prefab.detach\",\"entity\":\"torch-1\"},{\"op\":\"prefab.define\",\"prefab\":\"torch\",\"components\":{\"Light\":{\"color\":\"#00ff00\",\"radius\":5,\"lumens\":100}}}]") == ""
+        assert in_scene(p, "torch-1", "Light").contains("#ff0000") && in_scene(p, "torch-2", "Light").contains("#00ff00")
+        assert run_ops(mut p, "[{\"op\":\"remove\",\"entity\":\"torch-2\"}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "instances") == "{}"
+    }
+}
+
+test "a pool has its slots, and says which pool they belong to" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"prefab.define\",\"prefab\":\"spark\",\"components\":{}},{\"op\":\"prefab.pool\",\"prefab\":\"spark\",\"count\":12,\"prefix\":\"sp\"}]") == ""
+        assert in_scene(p, "sp--000", "Driver") == "{\"pool\":\"spark\"}" && in_scene(p, "sp--011", "Driver") == "{\"pool\":\"spark\"}"
+        assert in_scene(p, "sp--012", "Driver") == ""
+        assert value_at(p, "scenes/main.scene.json", "instances/sp--011/prefab") == "\"spark\""
+    }
+}
+
+test "a prefab with children is kept, and what this version cannot do with it is said" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let door = "{\"tree\":{\"components\":{},\"children\":{\"leaf\":{\"components\":{\"Light\":{\"color\":\"#ffffff\",\"radius\":4,\"lumens\":100}}}}}}"
+        let scene = file_text_of(p, "scenes/main.scene.json").replace("\"prefabs\": {}", "\"prefabs\": {\"door\": ${door}}, \"instances\": {\"d\": {\"prefab\": \"door\", \"original\": {}, \"nodes\": {\"leaf\": \"bell\"}, \"originals\": {\"leaf\": {\"components\": {\"Light\": {\"color\": \"#ffffff\", \"radius\": 4, \"lumens\": 100}}}}}}")
+        assert p.set_text("scenes/main.scene.json", move scene) is .Ok(_)
+        assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"door\",\"id\":\"door-1\"}]").contains("this version cannot change those yet")
+        assert run_ops(mut p, "[{\"op\":\"prefab.define\",\"prefab\":\"gate\",\"tree\":{\"components\":{}}}]").contains("this version cannot change those yet")
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"bell\",\"preserveWorld\":true}]").contains("not_ported")
+        assert value_at(p, "scenes/main.scene.json", "prefabs/door") == door
+        // A changed part of a copy is noted, and one that is gone as well
+        assert run_ops(mut p, "[{\"op\":\"component.set\",\"entity\":\"bell\",\"component\":\"Light\",\"value\":{\"color\":\"#ffffff\",\"radius\":7,\"lumens\":100}}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "instances/d/overrides/leaf/Light") == "{\"radius\":7}"
+        assert run_ops(mut p, "[{\"op\":\"remove\",\"entity\":\"bell\"}]") == ""
+        assert value_at(p, "scenes/main.scene.json", "instances/d/removed") == "[\"leaf\"]"
+        assert value_at(p, "scenes/main.scene.json", "instances/d/nodes") == ""
+    }
+}
+
+test "scattering again keeps what somebody moved or took away" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"scatter\",\"recipe\":\"trees\",\"bounds\":[-4,-4,4,4],\"count\":3,\"seed\":7,\"tags\":[\"green\"]}]") == ""
+        // As `generate` of the Rust version gives them for this seed
+        assert in_scene(p, "trees--0", "Transform").starts_with("{\"translation\":[0.1523304,0.0,0.7858782],")
+        assert in_scene(p, "trees--0", "Transform").ends_with("\"scale\":[0.89925826,0.89925826,0.89925826]}")
+        assert in_scene(p, "trees--2", "Transform").starts_with("{\"translation\":[-0.7914672,0.0,1.3692775],")
+        assert in_scene(p, "trees--0", "Prop") == "{\"kind\":\"tree\",\"tint\":\"#ffffff\",\"variant\":18}"
+        assert value_at(p, "scenes/main.scene.json", "entities/trees--1/name") == "\"trees 2\""
+        assert value_at(p, "scenes/main.scene.json", "entities/trees--1/tags") == "[\"green\",\"trees\"]"
+        assert run_ops(mut p, "[{\"op\":\"set\",\"entity\":\"trees--0\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[9,0,9]},{\"op\":\"remove\",\"entity\":\"trees--1\"}]") == ""
+        assert run_ops(mut p, "[{\"op\":\"scatter\",\"recipe\":\"trees\",\"tint\":\"#00ff00\"}]") == ""
+        assert in_scene(p, "trees--0", "Transform").starts_with("{\"translation\":[9.0,0.0,9.0]") && in_scene(p, "trees--0", "Prop").contains("#00ff00")
+        assert in_scene(p, "trees--1", "Prop") == "" && in_scene(p, "trees--2", "Prop").contains("#00ff00")
+        assert value_at(p, "scenes/main.scene.json", "recipes/trees/status/suppressed") == "[\"trees--1\"]"
+        // Fewer: the one that somebody moved stays, the other goes
+        assert run_ops(mut p, "[{\"op\":\"scatter\",\"recipe\":\"trees\",\"count\":0}]") == ""
+        assert in_scene(p, "trees--0", "Prop") != "" && in_scene(p, "trees--2", "Prop") == ""
+        assert value_at(p, "scenes/main.scene.json", "recipes/trees/status/orphans") == "[\"trees--0\"]"
+        assert run_ops(mut p, "[{\"op\":\"scatter\",\"recipe\":\"trees\",\"count\":3,\"restoreRemoved\":true}]") == ""
+        assert in_scene(p, "trees--1", "Prop") != "" && in_scene(p, "trees--0", "Transform").starts_with("{\"translation\":[9.0,0.0,9.0]")
+    }
+}
+
+test "scripts, routes, materials and kits are files of their own" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        assert run_ops(mut p, "[{\"op\":\"script.set\",\"id\":\"spare\",\"source\":\"pub fn two() -> i64 { 2 }\"},{\"op\":\"route.set\",\"id\":\"long\",\"route\":{\"steps\":[]}},{\"op\":\"material.set\",\"id\":\"brass\",\"spec\":{\"baseColor\":\"#c9a24b\",\"roughness\":0.30}},{\"op\":\"material.instance\",\"id\":\"worn\",\"parent\":\"brass\",\"params\":{\"roughness\":0.55}},{\"op\":\"kit.apply\",\"id\":\"doors\",\"kit\":{\"version\":\"1.0.0\",\"scripts\":{\"door\":\"pub fn open() -> bool { true }\"},\"prefabs\":{\"hinge\":{}}}}]") == ""
+        assert file_text_of(p, "scripts/spare.venom") == "pub fn two() -> i64 { 2 }" && file_text_of(p, "scripts/door.venom") == "pub fn open() -> bool { true }"
+        assert value_at(p, "routes/long.json", "id") == "\"long\""
+        assert file_text_of(p, "materials/brass.json").contains("0.30")
+        assert value_at(p, "game.json", "requirements").contains("\"doors\"") && value_at(p, "scenes/main.scene.json", "prefabs/hinge") != ""
+        let own = file_text_of(p, "material-instances/worn.json").replace("\"parent\"", "\"nobodyKnowsThis\": 1,\n  \"parent\"")
+        assert p.set_text("material-instances/worn.json", move own) is .Ok(_)
+        assert run_ops(mut p, "[{\"op\":\"material.instance\",\"id\":\"worn\",\"parent\":\"brass\",\"params\":{\"roughness\":0.6}}]") == ""
+        assert value_at(p, "material-instances/worn.json", "nobodyKnowsThis") == "1" && value_at(p, "material-instances/worn.json", "params") == "{\"roughness\":0.6}"
+        assert run_ops(mut p, "[{\"op\":\"material.remove\",\"id\":\"brass\"}]").contains("still has 'brass' as its parent")
+        assert run_ops(mut p, "[{\"op\":\"script.remove\",\"id\":\"game\"}]").contains("holds the rules of this game")
+        assert run_ops(mut p, "[{\"op\":\"script.set\",\"id\":\"con\",\"source\":\"pub fn two() -> i64 { 2 }\"}]").contains("is the name of a device on Windows")
+        assert run_ops(mut p, "[{\"op\":\"material.remove\",\"id\":\"worn\"},{\"op\":\"material.remove\",\"id\":\"brass\"},{\"op\":\"kit.remove\",\"id\":\"doors\"},{\"op\":\"script.remove\",\"id\":\"spare\"},{\"op\":\"route.remove\",\"id\":\"long\"}]") == ""
+        assert p.files.get_view("materials/brass.json") is .None && !value_at(p, "game.json", "requirements").contains("doors")
+    }
+}
+
+test "the interface keeps the parts that a command does not name" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let code = file_text_of(p, "ui/game.jsx")
+        assert code != ""
+        assert run_ops(mut p, "[{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}]") == ""
+        assert file_text_of(p, "ui/game.jsx") == code && file_text_of(p, "ui/game.css") == ".hud { color: #ffffff; }"
+        assert value_at(p, "ui/config.json", "version") == "1" && value_at(p, "ui/config.json", "css") == ""
+        // A game without one gets all three files
+        let .Ok(plain) = pe_project.ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
+        assert run_ops(mut plain, "[{\"op\":\"ui.set\",\"ui\":{\"version\":1}}]") == ""
+        assert plain.files.contains("ui/game.jsx") && plain.files.contains("ui/game.css") && plain.files.contains("ui/config.json")
+    }
+}
+
+test "the game can start with another scene, and the next command is for that one" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let main = file_text_of(p, "scenes/main.scene.json")
+        assert p.set_text("scenes/night.scene.json", main.replace("\"scene\": \"main\"", "\"scene\": \"night\"")) is .Ok(_)
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"scene\",\"value\":\"night\"},{\"op\":\"rename\",\"entity\":\"bell\",\"name\":\"Night bell\"}]") == ""
+        assert file_text_of(p, "scenes/main.scene.json") == main
+        assert value_at(p, "scenes/night.scene.json", "entities/bell/name") == "\"Night bell\""
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"scene\",\"value\":\"nowhere\"}]").contains("scenes/nowhere.scene.json")
+    }
+}
+
+test "every operation of the table is one that the files know" {
+    provide { std.sys.SystemFs } {
+        let ops = builtin_patch_ops()
+        for i in 0u64..ops.len() {
+            let .Some(p) = yard() else { assert false; return }
+            let answer = run_ops(mut p, "[${ops[i].example_json}]")
+            assert !answer.contains("unknown scene.patch operation") && !answer.contains("bad JSON")
+        }
+    }
+}
+
+test "values are merged as three versions of one thing" {
+    let base = object_value("{\"a\":1,\"b\":{\"x\":1,\"y\":2},\"c\":3}")
+    let mine = object_value("{\"a\":1.0,\"b\":{\"x\":5,\"y\":2},\"d\":4}")
+    let next = object_value("{\"a\":2,\"b\":{\"x\":1,\"y\":7},\"c\":3}")
+    // `a` and `b.y` are new, `b.x` and `d` are mine, and `c` I took out
+    assert same_json(refresh_json(base, mine, next), object_value("{\"a\":2,\"b\":{\"x\":5,\"y\":7},\"d\":4}"))
+    let .Some(own) = difference_json(base, mine) else { assert false; return }
+    assert same_json(own, object_value("{\"b\":{\"x\":5},\"d\":4,\"c\":null}"))
+    assert difference_json(base, object_value("{\"c\":3.0,\"b\":{\"y\":2,\"x\":1},\"a\":1}")) is .None
+}
