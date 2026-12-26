@@ -322,8 +322,7 @@ impl Run<'_> {
             }
             5 => {
                 let (id, code, name) = (r.u()?, r.text()?, r.text()?);
-                let made = c.checked(|| d.create_shader_module(w::ShaderModuleDescriptor { label: label(name), source: w::ShaderSource::Wgsl(code.into()) }));
-                self.keep(id, made.map(Slot::Module));
+                self.keep(id, c.shader(label(name), code).map(Slot::Module));
             }
             6 => {
                 let id = r.u()?;

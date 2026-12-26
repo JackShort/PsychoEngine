@@ -321,13 +321,15 @@ pub extern "C" fn pe_wgpu_context_is_device_lost(id: u64) -> u32 {
     context(id).map_or(1, |c| u32::from(c.is_lost()))
 }
 
-/// The last error of a context, or why none opened for context 0.
+/// The last error of a context, or why none opened for context 0. Answers its
+/// whole length without room for it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_context_last_error(id: u64, out: *mut u8, cap: usize) -> u64 {
     let text = if id == 0 { REFUSED.lock().unwrap().clone() } else { context(id).map(|c| c.errors.lock().unwrap().last.clone()).unwrap_or_default() };
     // SAFETY: the caller's promise.
     let room = unsafe { room(out, cap) };
-    let n = text.len().min(room.len());
+    // The drawing of a refused shader has signs of several bytes.
+    let n = text.floor_char_boundary(room.len());
     room[..n].copy_from_slice(&text.as_bytes()[..n]);
     if room.is_empty() { text.len() as u64 } else { n as u64 }
 }
@@ -381,8 +383,7 @@ pub unsafe extern "C" fn pe_wgpu_compile_wgsl(id: u64, label: *const u8, label_l
     if code.is_empty() || c.is_lost() {
         return -1;
     }
-    let made = c.checked(|| c.device.create_shader_module(w::ShaderModuleDescriptor { label: label.ok(), source: w::ShaderSource::Wgsl(code.into()) }));
-    if made.is_some() { 0 } else { -2 }
+    if c.shader(label.ok(), code).is_some() { 0 } else { -2 }
 }
 
 /// Run a stream on the thread that owns the card. -1 for a card that is gone and
