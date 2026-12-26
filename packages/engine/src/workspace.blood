@@ -4,6 +4,7 @@ namespace engine
 
 /// Runs an operation of the engine, also one that needs the folder.
 pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    if op == "session.open" { return svc.open_asked_project(args_json) }
     if op == "workspace.sync" { return svc.sync_workspace(args_json) }
     if op == "workspace.status" { return svc.workspace_status(args_json) }
     if op == "workspace.import" { return svc.import_workspace(args_json) }
@@ -16,6 +17,29 @@ pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Res
     if op == "asset.import" { return svc.import_asset(args_json) }
     if is_library_command(op) { return svc.use_library(op, args_json) }
     svc.call(op, args_json)
+}
+
+/// `session.open`. A service has one project, so whoever asks for another one gets an error and no
+/// session on the wrong one.
+priv fn EngineService.open_asked_project(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    if svc.folder is .None {
+        if j_opt_str(args, "project") is .Some(asked) {
+            return .Err(EngineFault.new("no_folder", "No project is open here. Start `pe serve --project $asked` and ask that service."))
+        }
+        return svc.call("session.open", args_json)
+    }
+    let root = svc.root()?
+    let open = match Errands.whole_path(root) { .Ok(path) => path, .Err(_) => root }
+    if j_opt_str(args, "project") is .Some(asked) {
+        if Errands.whole_path(asked)? != open {
+            return .Err(EngineFault.new("other_project", "This service has the project `$open`. Start another one with `pe serve --project $asked`."))
+        }
+    }
+    let out = parse_json_obj(svc.call("session.open", args_json)?)?
+    set_member(mut out, "project", text_value(open))
+    set_member(mut out, "schemaDigest", text_value(registry_schema_digest()))
+    .Ok(std.json.encode<std.json.Value>(out))
 }
 
 /// `workspace.sync`: writes `main` into the files of the project. `base` is the head of `main`, or the
