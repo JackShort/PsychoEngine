@@ -1,0 +1,71 @@
+/// Where the frames of a tick are in each substep: the decks, lifts and trains that other bodies ride
+/// on. It is worked out once before the bodies move, as in `main` (`FrameTraj` in
+/// `crates/world/src/physics/solver.rs`), so all groups of bodies can read it side by side.
+namespace world
+
+@derive(Copy)
+struct FrameState {
+    p: pe_math.DVec3
+    q: pe_math.DQuat
+    v: pe_math.DVec3
+    w: pe_math.DVec3
+}
+
+@derive(Copy)
+struct FrameStep {
+    from: FrameState
+    to: FrameState
+}
+
+/// What is up for the riders.
+@deterministic
+@inline
+fn FrameState.up(f: FrameState) -> pe_math.DVec3 { f.q.mul_vec3(pe_math.DVec3.unit_y()).normalize() }
+
+priv const NO_PATH: u32 = 0xffffffffu32
+
+struct FramePaths {
+    /// Of each body that is a frame, where its states begin. Empty if nobody rides.
+    begin: Vec<u32>
+    states: Vec<FrameState>
+}
+
+/// A frame keeps its speed and spin for the whole tick.
+@deterministic
+fn FramePaths.plan(bodies: [Rigid], substeps: u64, h: f64) -> FramePaths {
+    let out = FramePaths { begin: Vec.new<u32>(), states: Vec.new<FrameState>() }
+    for i in 0u64..bodies.len() {
+        let .Some(fi) = bodies[i].frame else { continue }
+        if out.begin.is_empty() {
+            for _ in 0u64..bodies.len() { out.begin.push(NO_PATH) }
+        }
+        if out.begin[fi] != NO_PATH { continue }
+        out.begin[fi] = out.states.len().to_u32()
+        let moves = bodies[fi].enabled && !(bodies[fi].kind is .Static) && !bodies[fi].sleeping
+        let at = FrameState { p: bodies[fi].p, q: bodies[fi].q, v: bodies[fi].v, w: bodies[fi].w }
+        out.states.push(at)
+        for _ in 0u64..substeps {
+            if moves {
+                at.p = at.p.add(at.v.scale(h))
+                if !dvec3_is_zero(at.w) { at.q = dquat_from_scaled_axis(at.w.scale(h)).mul_quat(at.q).normalize() }
+            }
+            out.states.push(at)
+        }
+    }
+    out
+}
+
+/// The frame of a body when substep `s` begins, none for a body that does not ride.
+@inline
+fn FramePaths.at(paths: FramePaths, frame: Option<u64>, s: u64) -> Option<FrameState> {
+    let .Some(fi) = frame else { return .None }
+    .Some(paths.states[paths.begin[fi].to_u64() + s])
+}
+
+/// The way of the frame through substep `s`.
+@inline
+fn FramePaths.step(paths: FramePaths, frame: Option<u64>, s: u64) -> Option<FrameStep> {
+    let .Some(fi) = frame else { return .None }
+    let k = paths.begin[fi].to_u64() + s
+    .Some(FrameStep { from: paths.states[k], to: paths.states[k + 1u64] })
+}
