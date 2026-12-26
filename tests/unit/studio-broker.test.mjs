@@ -6,7 +6,7 @@ import {createStudioBroker} from '../../tools/live/host.mjs'
 /** Keeps revisions as the engine does: each has a parent, a message and the operations that made it. */
 function journal(){
   const rows=[{revision:'r0',parent:null,message:'Start',ops:[]}]
-  const log=[],refuse={apply:false,revert:false,build:null,slow:0,draft:true,other:null},told=[]
+  const log=[],refuse={apply:false,revert:false,build:null,slow:0,draft:true,other:null},told=[],settled=[]
   let live={build:'b_r0',revision:'r0'}
   const head=()=>rows.at(-1).revision
   const commit=(message,ops)=>{rows.push({revision:'r'+rows.length,parent:head(),message,ops});return head()}
@@ -50,8 +50,9 @@ function journal(){
     throw Error('unexpected '+op)
   }
   const broker=createStudioBroker({config:{session:'s'},runPe,ensureAttachment:async()=>'a',
-    getLiveState:()=>({...live}),setLiveState:n=>{live={...live,...n}},tell:news=>told.push(news)})
-  return {rows,log,refuse,told,head,commit,live:()=>live,act:req=>broker.handleAction(req)}
+    getLiveState:()=>({...live}),setLiveState:n=>{live={...live,...n}},tell:news=>told.push(news),
+    settledPoseOps:async()=>settled})
+  return {rows,log,refuse,told,settled,head,commit,live:()=>live,act:req=>broker.handleAction(req)}
 }
 const move=(message,x=1)=>({op:'patch',message,ops:[{op:'set',entity:'desk',component:'Transform',field:'translation',value:[x,0,0]}]})
 
@@ -266,4 +267,18 @@ test('a change that needs its build does not wait for the one behind',async()=>{
   assert.equal((await j.act(move('Another shape',2))).build,'b_r2')
   await new Promise(r=>setTimeout(r,150))
   assert.deepEqual(j.told,[],'a finished build has taken its place');assert.equal(j.rows.length,3)
+})
+
+test('baking writes down where things lie, as one step',async()=>{
+  const j=journal()
+  assert.deepEqual(await j.act({op:'bakePose'}),{ok:true,count:0});assert.equal(j.rows.length,1)
+  j.settled.push({op:'component.set',entity:'crate',component:'Transform',value:{translation:[1,.5,0],rotation:[0,0,0,1],scale:[1,1,1]}})
+  const res=await j.act({op:'bakePose'})
+  assert.equal(res.ok,true);assert.equal(res.count,1);assert.equal(j.rows.at(-1).message,'Baked the poses of 1 object')
+  assert.equal(j.log.findLast(([op])=>op==='runtime.apply')[1].poseMode,'bakeSettled')
+  j.refuse.apply=true
+  assert.match((await j.act({op:'bakePose'})).error,/^Bake Pose live-swap failed and rolled back cleanly: no room on the card/)
+  assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r2'}])
+  j.refuse.apply=false
+  await j.act({op:'undo'});assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r1'}])
 })

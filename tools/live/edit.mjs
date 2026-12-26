@@ -421,6 +421,7 @@ export function installLiveEdit(config = {}) {
     if (e.code === 'BracketRight') { cycleMode(1); return }
     if (e.code === 'BracketLeft') { cycleMode(-1); return }
     if (e.code === 'KeyF') { frameSelection(); return }
+    if (e.code === 'KeyK') { globalThis.__studioBake?.(); return }
     if (e.code === 'KeyI') { state.isolate = !state.isolate; emit(); return }
     if (e.code === 'KeyX') { state.xray = !state.xray; emit(); return }
     if (e.code === 'KeyH') { state.historyOpen = !state.historyOpen; emit(); return }

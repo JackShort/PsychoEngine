@@ -391,10 +391,11 @@ export function installStudio() {
     const isoBtn = mkBtn('Isolate (I)', () => edit.setIsolate(!edit.state().isolate))
     const xrayBtn = mkBtn('X-Ray (X)', () => edit.setXray(!edit.state().xray))
     const frameBtn = mkBtn('Frame (F)', () => edit.frameSelection())
-    const bakeBtn = mkBtn('Bake Pose', async () => {
+    globalThis.__studioBake = async () => {
       const res = await callBroker({ op: 'bakePose' })
-      if (res?.ok) notify('Baked ' + (res.count ?? 0) + ' settled poses')
-    }, 'pill warn')
+      if (res?.ok) notify(res.count ? `Baked the poses of ${res.count} object${res.count === 1 ? '' : 's'}` : 'Every object is where the project has it')
+    }
+    const bakeBtn = mkBtn('Bake Pose (K)', () => globalThis.__studioBake(), 'pill warn')
     const undoBtn = mkBtn(/Mac/.test(globalThis.navigator?.platform || '') ? 'Undo (⌘Z)' : 'Undo (Ctrl+Z)', () => globalThis.__studioUndo())
     const redoBtn = mkBtn('Redo', () => globalThis.__studioRedo())
     const historyBtn = mkBtn('History (H)', () => edit.toggleHistory())

@@ -822,10 +822,11 @@ export function createStudioBroker({
       if(op==='bakePose'){
         const ops=await settledPoseOps()
         if(!ops.length)return {ok:true,count:0}
-        const head=(await runPe('session.attach',{})).revision
         const message=`Baked the poses of ${ops.length} object${ops.length===1?'':'s'}`
-        const patched=await runPe('scene.patch',{base:head,ops,message,requestKey:nextKey('bake')})
-        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled',null,[{revision:patched.revision,what:message}])
+        const patched=await alone(async()=>runPe('scene.patch',{
+          base:(await runPe('session.attach',{})).revision,ops,message,requestKey:nextKey('bake')}))
+        const {applied,failed}=await showOrTakeBack(patched.revision,'bakeSettled',{what:message})
+        if(failed)return notShown(failed,'Bake Pose')
         undoStack.push({toRev:patched.revision,what:message})
         redoStack.length=0
         return {...applied,count:ops.length}
@@ -1210,7 +1211,7 @@ const studioBroker=createStudioBroker({
   runPe,
   describeParams:()=>worker.evaluate(()=>globalThis.__describeParams()),
   paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
-  settledPoseOps:()=>worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]')),
+  settledPoseOps:()=>worker.evaluate(()=>globalThis.__settledPoseOps()),
   inspectFrame:(args,cap)=>inspect(args,cap),
   getLastCapturedFrame:()=>lastCapturedFrame,
   swapDirect,

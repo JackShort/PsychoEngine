@@ -408,6 +408,36 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       await press('Escape')
     })
 
+    await t.test('a fallen barrel goes where the hand puts it, and Bake Pose keeps where it lies',async()=>{
+      const {revision}=await pe('session.attach',{},sid)
+      const made=await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'create',id:'barrel',name:'Barrel',components:{Transform:at([1.2,3,3]),
+        Visual:{kind:'box',size:[.5,.5,.5],color:'#885533'},Body:{kind:'dynamic',mass:20,shape:{type:'box',halfExtents:[.25,.25,.25]}}}}]},sid)
+      const job=await pe('build.create',{revision:made.revision,requestKey:key()},sid)
+      const {build}=(await pe('job.wait',{job:job.id,timeoutMs:120000},sid)).result
+      await pe('runtime.apply',{attachment,fromBuild:(await settled()).liveBuild,build,requestKey:key()},sid)
+      const lies=async()=>(await pe('runtime.query',{attachment,parts:['physics'],entity:'barrel'},sid)).physics.bodies.barrel.pose.translation
+      const fall=()=>input({type:'press',key:'F1'},{type:'wait',ms:2500},{type:'press',key:'F1'},{type:'wait',ms:300})
+      await fall()
+      const down=await lies();assert.ok(down[1]<1,'it fell: '+down)
+      // Along the ground from where it lies, not from where it began.
+      await choose('barrel');await press('g','ArrowRight','ArrowRight','ArrowRight','Enter');await settled()
+      let now=await lies()
+      assert.ok(Math.abs(Math.hypot(now[0]-down[0],now[2]-down[2])-.3)<.02,`${down} to ${now}`)
+      assert.ok(Math.abs(now[1]-down[1])<.02)
+      // Up by hand, and it falls again.
+      await press('PageUp','PageUp','PageUp','PageUp','PageUp','PageUp','Enter');await settled()
+      assert.ok((await lies())[1]>now[1]+.5);await fall()
+      now=await lies();assert.ok(Math.abs(now[1]-down[1])<.05)
+      const before=(await stands('barrel')).translation;assert.ok(before[1]>now[1]+.5)
+      await press('k');await delay(300);await settled()
+      assert.equal((await history())[0],'Baked the poses of 1 object')
+      near((await stands('barrel')).translation,now,5e-3,'the project has it where it lies')
+      near(await lies(),now,1e-3,'and it stays there')
+      await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
+      near((await stands('barrel')).translation,before,1e-6,'one step for undo')
+      await press('Escape')
+    })
+
     const builds=path.join(work,'desks/.engine/builds')
     /** Wait until the build of what the editor shows is on the drive. */
     const finished=async build=>{

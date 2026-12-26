@@ -125,7 +125,7 @@ While you pull, a yellow outline shows where the object will stand. When you let
 
 In a large scene it takes seconds until a change is in the picture. The outline stays dashed for so long, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
 
-If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
+If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives then stands still there and moves on from it. **Bake Pose (K)** writes down where every actor of the scene is just now, one with a parent relative to that and any other above the ground, so that the next start finds them there. That is one step for undo. A body that is still moving goes on with its motion.
 
 `runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
 

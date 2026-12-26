@@ -406,9 +406,7 @@ export function installHandles() {
       setTimeout(() => placing?.flush())
       if (!res?.ok || late.length) return
       message = res.did ?? message
-      const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
-      notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
-        : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
+      notify(message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
     }
     async function copy(ids, by) {
       const used = new Set(at.rows.keys()), names = new Set([...at.rows.values()].map(e => e.name))
