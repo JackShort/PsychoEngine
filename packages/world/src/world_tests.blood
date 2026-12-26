@@ -1451,3 +1451,34 @@ scenes/main: entities.b.components.Visual.material: there is no surface and no m
     assert rock.surface == .Some(SurfaceSlot { slot: 3u32, flags: 32u32 }) && rock.bytes == 5u64
     assert rock.settings == "{\"slot\":3,\"flags\":32,\"recipe\":{\"kind\":\"surface\"}}"
 }
+
+test "an export holds its whole project in one text" {
+    let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{}}"
+    let box = |id: str, material: str| "{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Visual\":{\"kind\":\"box\",\"material\":\"${material}\"}}}"
+    let surface = "{\"digest\":\"d\",\"format\":\"surface\",\"source\":\"\",\"license\":\"MIT\",\"distribute\":true,\"bytes\":5,\"settings\":null}"
+    let world = |scripts: str| "{\"game\":${game},\"scene\":{\"schema\":1,\"scene\":\"main\",\"entities\":[${box("a", "rock")},${box("b", "wet")},${box("c", "soaked")},${box("d", "moss")}]},\"routes\":{},\"kits\":{},\"scripts\":${scripts},\"assets\":{\"rock\":${surface}},\"materials\":{\"wet\":{\"roughness\":0.25}},\"materialInstances\":{\"soaked\":{\"parent\":\"wet\"}}}"
+    let r = read_world(world("{\"game\":\"tick();\"}"))
+    assert complaints(r) == "scenes/main: entities.d.components.Visual.material: there is no surface and no material 'moss'\n"
+    assert r.project.game.seed == 7u64 && r.project.scene.entities.len() == 4u64
+    assert r.project.scripts.get_view("game") == .Some("tick();")
+    // Which slot it has says `scenery.json`.
+    let .Some(rock) = r.project.assets.get_view("rock") else { assert false; return }
+    assert rock.surface is .None && rock.format == "surface"
+    assert r.library.masters.contains("wet") && r.library.instances.contains("soaked")
+
+    assert complaints(read_world(world("{\"game\":3}"))).ends_with("world.scripts.game: needs a text\n")
+    let bare = complaints(read_world("{}"))
+    assert bare.ends_with("world.game: is missing\nworld.scene: is missing\n")
+}
+
+test "whom the game moves has a pose from the start, hidden if it says so" {
+    let look = "\"Visual\":{\"kind\":\"model\",\"asset\":\"m\",\"clip\":\"walk\"}"
+    let r = read_test_project("{}", "null", "", "{\"id\":\"a\",\"name\":\"A\",\"components\":{${look},\"Driver\":{\"data\":{}}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{${look},\"Driver\":{\"data\":{},\"hidden\":true}}},{\"id\":\"c\",\"name\":\"C\",\"components\":{${look}}}")
+    assert complaints(r) == ""
+    let Reading { project, .. } = move r
+    let .Ok(a) = Arcade.from_project(project) else { assert false; return }
+    let seen = [(match a.poses.get_view(id) { .Some(p) => Option<bool>.Some(p.visible), .None => Option<bool>.None }) for id in ["a", "b", "c"]]
+    assert seen == [.Some(true), .Some(false), .None]
+    let .Some(first) = a.poses.get_view("a") else { assert false; return }
+    assert first.clip == .Some("walk")
+}
