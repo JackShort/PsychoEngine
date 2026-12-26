@@ -183,9 +183,11 @@ test "a session says whether another service holds its project" {
     } {
         let root = two_projects("held")
         let (one, two) = (folder_in(root, ONE), folder_in(root, TWO))
-        assert (try std.sys.Fs.make_dir_all("${one}/.engine")).is_ok()
-        let other = engine.JobHold.take(one)
-        assert other.ours
+        // The other service
+        let other = engine.EngineService.local(one, engine.Project.blank("one", "one"))
+        other.jobs.seed = "z"
+        let .Ok(opened_there) = other.open_history(one) else { assert false; return }
+        let there: Option<engine.SqliteProjectStore> = .Some(move opened_there)
         let .Some(m) = many_projects(root) else { assert false; return }
         let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
         let opened = told_op(mut m, mut v, "session.open", "{\"project\":${json_path(one)}}")
@@ -194,14 +196,35 @@ test "a session says whether another service holds its project" {
         let ask = args_with(told_text(opened, "session"))
         assert told_op(mut m, mut v, "session.attach", ask).contains("\"projectInUse\":true")
 
+        // Only the other one can change it, and still does
+        let undo = "{\"session\":\"${told_text(opened, HELD_FIELD)}\",\"requestKey\":\"u\"}"
+        assert told_op(mut m, mut v, "branch.undo", undo).contains("\"project_in_use\"")
+        let sid = match other.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => told_text(t, HELD_FIELD), .Err(f) => f.message.clone() }
+        assert save_changes(there, mut other) is .None
+        // A session that is only in memory keeps the project open for longer
+        m.all.close_unused(mut m.room.poller, std.perf.now_ns() + UNUSED_PROJECT_NS + 10_000_000_000u64)
+        assert m.all.list.len() == 2u64 && m.all.list[1u64].folder == one
+
         // The other one ends, and the next look at the lock takes the project over
-        other.give_back()
+        if there is .Some(d) { close_project_database(d, mut other) }
         m.all.list[1u64].svc.jobs.now += 5u64
         m.all.turn(mut m.room.poller, std.perf.now_ns(), false)
         assert told_op(mut m, mut v, "session.attach", ask).contains("\"projectInUse\":false")
+        assert told_op(mut m, mut v, "session.attach", args_with(sid)).contains("\"projectInUse\":false")
         close_all(move m, mut v)
+        // By then the session is saved
+        assert engine.has_history(one) && saved_session(one, told_text(opened, HELD_FIELD))
         let _ = try std.sys.Fs.remove_tree(root)
     }
+}
+
+const HELD_FIELD: str = "session"
+
+priv fn saved_session(root: str, sid: str) -> bool needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let .Ok(db) = engine.SqliteProjectStore.open(root, .None, "local", .Full) else { return false }
+    let there = db.store.sessions.contains(sid)
+    db.close()
+    there
 }
 
 const ONE: str = "one"

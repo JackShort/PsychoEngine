@@ -80,6 +80,7 @@ pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
     sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
     let edits = match svc.plugins.commands.get_view(op) { .Some(def) => def.effect is .Edit, .None => false }
     let saves = edits && !j_opt_bool(args, "dryRun", false)
+    if saves { svc.check_hold()? }
     if saves && extract_request_key(args) is .Ok(key) {
         if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
     }
@@ -137,6 +138,7 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
         let next = old.clone_project()
         for c in ctx.changed { next.put_record(c.path, c.text)? }
         next.validate_since(old)?
+        if !dry { svc.check_hold()? }
         if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
         return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean)
     }
@@ -248,6 +250,7 @@ pub fn EngineService.call(
         }
         return .Err(EngineFault.new("unknown_operation", "unknown operation '${op}'"))
     }
+    svc.check_change(op, args)?
 
     // 1. Session-free catalog & discovery operations
     if op == "guide" {
