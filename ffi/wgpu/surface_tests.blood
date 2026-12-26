@@ -1,0 +1,83 @@
+/// What lies on surfaces and shines through them, on the real card, with what the Rust renderer's
+/// programs gave for the same frames at commit 01d63e8e.
+namespace pe.ffi.wgpu
+
+/// Two bodies side by side near the camera, lit on the right half of each, with a strip above
+/// that is no skin, and what was drawn there before.
+priv const FLESH: str = """
+struct Flesh { @location(0) light: vec4f, @builtin(frag_depth) z: f32 }
+@fragment fn flesh(v: Quad) -> Flesh {
+  let p = vec2u(v.pos.xy);
+  let one = p.x < 90u;
+  let wave = f32((p.x * 7u + p.y * 3u) % 16u) * 0.00002;
+  let z = select(0.036, 0.05, one) + wave;
+  if p.y < 10u { return Flesh(vec4f(0.0), z); }
+  let white = 0.3 + 0.1 * f32((p.x / 8u + p.y / 8u) % 4u);
+  let lit = select(0.02, 2.0, p.x % 90u > 45u);
+  let level = select(3.0, 7.0, p.y < 60u);
+  return Flesh(vec4f(vec3f(1.0, 0.7, 0.6) * white * lit, select(-1.0, 1.0, one) * (level + white)), z);
+}
+@fragment fn before(v: Quad) -> @location(0) vec4f { return vec4f(0.25, 0.5, 0.75, 0.125); }
+"""
+
+test "light spreads under skin as in the Rust renderer" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(160u32, 96u32, 256u64 << 20u64)
+        let drawn = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        let (_, light) = k.seen(.Rest, "light", pe_gpu_abi.ImageDesc { width: 160u32, height: 96u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: drawn }, pe_gpu_abi.VIEW_2D)?
+        let (_, color) = k.seen(.Rest, "color", pe_gpu_abi.ImageDesc { width: 160u32, height: 96u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: drawn }, pe_gpu_abi.VIEW_2D)?
+        let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 160u32, height: 96u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: drawn }, pe_gpu_abi.VIEW_2D)?
+        let lens = pe_render.Lens { eye: pe_math.vec3(0.0f32, 1.7f32, 0.45f32), target: pe_math.vec3(0.0f32, 1.65f32, 0.0f32), near: 0.02f32, far: 100.0f32, width: 160u32, height: 96u32, seconds: 0.0f32 }
+        let gray = pe_math.Vec4.splat(0.3f32)
+        let f = pe_render.still_frame(lens, plain_sky(pe_math.vec3(0.6f32, 0.48f32, -0.64f32)), pe_render.Conditions {
+            exposure: 1.0f32, display: world.Grade.default().compile().params, weather: gray, fog: 0.0f32, land: gray, trail: gray, lake: gray,
+        })
+        // The lens of a tall picture, so that the widest taps span several pixels.
+        let focal = 2400.0f32
+        f.float(pe_render.OFF_FRAME_LENS, focal)
+        assert f.leave_skin(pe_render.flesh_reach(1.0f32, focal, 0.45f32))
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+        let module = k.dev.create_shader_module("flesh", pe_render.linked_text(FLESH, pe_render.TextOptions {})?)?
+        let flesh = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "flesh", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "flesh"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }], depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS })
+        })?
+        let before = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "before", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "before", targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+        })?
+        let skin = pe_render.SkinLight.new(mut k.dev)?
+        let group = skin.bind(mut k.dev, frame, light, depth)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_wide_pass("flesh", [pe_gpu_abi.PassColor { view: light.id }], .Some(pe_gpu_abi.PassDepth { view: depth.id }), pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(flesh)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+        e.begin_wide_pass("before", [pe_gpu_abi.PassColor { view: color.id }], .None, pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(before)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+        skin.record(mut e, group, color)
+        ask_texels(mut k, mut e, 1u32, color, 160u32, 96u32, 0u32)?
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let words = answer(ctx, 1u32, 160u64 * 96u64 * 4u64)
+        let seen = floats(words)
+        // The colour before is 0.25, 0.5, 0.75. From Rust at commit 01d63e8e, where on the same card
+        // every texel agrees to the bit: the light of the lit side comes through on the dark one,
+        // and the share of ambient light stays.
+        let row: [(u64, [f32; 3]); 10] = [
+            (10u64, [0.24987793f32, 0.49975586f32, 0.7495117f32]), (38u64, [0.47827148f32, 0.5019531f32, 0.75f32]), (42u64, [0.4038086f32, 0.50439453f32, 0.75097656f32])
+            (46u64, [0.08618164f32, 0.4880371f32, 0.7441406f32]), (50u64, [0.056030273f32, 0.4880371f32, 0.74560547f32]), (70u64, [0.25268555f32, 0.5004883f32, 0.75f32])
+            (88u64, [0.25195312f32, 0.5f32, 0.75f32]), (91u64, [0.25f32, 0.5f32, 0.75f32]), (130u64, [0.33666992f32, 0.5f32, 0.75f32]), (138u64, [0.070129395f32, 0.49853516f32, 0.7495117f32])
+        ]
+        for i in 0u64..row.len() {
+            let (x, rgb) = row[i]
+            let at = (30u64 * 160u64 + x) * 4u64
+            for j in 0u64..3u64 { assert std.f32.abs(seen[at + j] - rgb[j]) < 2e-3f32 }
+            assert seen[at + 3u64] == 0.125f32
+        }
+    }
+}

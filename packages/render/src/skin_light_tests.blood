@@ -1,0 +1,49 @@
+namespace pe_render
+
+test "the shaders hold the profile that the cooker tests" {
+    let filter = skin_text()?
+    for text in [WGSL_MAIN, filter.clone()] {
+        assert text.contains("const SKIN_SHAPE=vec3f(.00045,.00009,.000072);")
+        assert text.contains("const SKIN_NEAR=vec2f(.75,2.);")
+    }
+    assert filter.contains("const SKIN_LIMIT=48.;")
+    for i in 0u64..3u64 { assert art.SKIN_SHAPE[i] == [0.00045f32, 0.00009f32, 0.000072f32][i] }
+    assert FLESH_NEAR[0u64] == 0.75f32 && FLESH_NEAR[1u64] == 2.0f32 && FLESH_LIMIT == 48.0f32
+    assert filter.contains("smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*whole.x*scale)")
+    assert !filter.contains("/*SKIN_TAPS*/")
+    // From Rust at commit 01d63e8e.
+    assert filter.contains("const SKIN_COUNT=16u;\nconst SKIN_TAPS=array<vec2f,16>(vec2f(0.06188,0.00000),vec2f(0.19374,2.39996),vec2f(0.33787,4.79993),vec2f(0.49637,7.19989),vec2f(0.67191,9.59985),vec2f(0.86785,11.99982),vec2f(1.08858,14.39978),vec2f(1.33985,16.79974),vec2f(1.62949,19.19971),vec2f(1.96839,21.59967),vec2f(2.37231,23.99963),vec2f(2.86538,26.39960),vec2f(3.48732,28.79956),vec2f(4.31135,31.19952),vec2f(5.49985,33.59948),vec2f(7.56804,35.99945));")
+    // The response to curvature, the thickness and the share that crosses thin skin.
+    for line in [
+        "let w=1.65*k*inverseSqrt(1.+4.4*k*k)+1e-5;"
+        "return .5*(x+sqrt(x*x+w2))/(sqrt(1.+w2)+w2*asinh(1./w));"
+        "return select(1.,.0005*exp2((step-1.)/18.),step>0.);"
+        "return .25*exp(-metres/shape)+.75*exp(-metres/(3.*shape));"
+        "smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*px)"
+    ] { assert WGSL_MAIN.contains(line) }
+    assert art.SKIN_MEAN_RADII == 2.5f32
+}
+
+test "skin at a distance stays out of the pass over the picture" {
+    // A picture of 1080 lines through a lens of 35 degrees.
+    let focal = 540.0f32 / std.f32.tan(17.5f32 * pe_math.PI_F32 / 180.0f32)
+    assert flesh_reach(1.0f32, focal, 0.5f32) > FLESH_NEAR[1u64]
+    assert flesh_reach(1.0f32, focal, 4.0f32) < FLESH_NEAR[0u64]
+    assert flesh_reach(0.1f32, focal, 1.0f32) < flesh_reach(1.0f32, focal, 1.0f32) / 6.0f32
+    assert flesh_reach(0.0f32, focal, 1.0f32) == flesh_reach(1.0f32 / 7.0f32, focal, 1.0f32)
+    let f = FrameBlock.new()
+    assert f.leave_skin(1.0f32) && frame_word_at(f, OFF_FRAME_SHADING + 4u64) == 1u32
+    assert !f.leave_skin(0.5f32) && frame_word_at(f, OFF_FRAME_SHADING + 4u64) == 0u32
+}
+
+test "skin reaches as far as in the Rust renderer" {
+    let s = 0x5_1eedu32
+    let h = WordHash {}
+    for _ in 0u32..2000u32 {
+        let weight = drawn_between(mut s, -0.1f32, 1.1f32)
+        let focal = drawn_between(mut s, 100.0f32, 4000.0f32)
+        h.mix(std.f32.to_bits(flesh_reach(weight, focal, drawn_between(mut s, 0.0f32, 30.0f32))))
+    }
+    // From Rust at commit 01d63e8e.
+    assert h.of == 6790470383711782900u64
+}

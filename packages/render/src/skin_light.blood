@@ -1,0 +1,77 @@
+/// Light under skin near the camera. The surface pass writes the diffuse light on skin to an image
+/// of its own, and one pass over the picture spreads it before anything see-through is drawn. Skin
+/// whose scattering spans under a pixel never reaches this pass: its surface shader holds the same
+/// profile, integrated over curvature.
+///
+/// Port of `crates/render/src/skin.rs`.
+namespace pe_render
+
+/// Mean red radius in pixels where the pass starts to carry the scattering, and where it carries
+/// all of it. The shaders hold the same.
+pub const FLESH_NEAR: [f32; 2] = [0.75f32, 2.0f32]
+/// Widest tap in pixels.
+priv const FLESH_LIMIT: f32 = 48.0f32
+
+/// Mean red radius in pixels of skin that scatters by `weight`, `distance` metres along the axis
+/// of the view, through a lens of `focal` pixels.
+pub fn flesh_reach(weight: f32, focal: f32, distance: f32) -> f32 {
+    let level = pe_math.f32_clamp(std.f32.round(weight * 7.0f32), 1.0f32, 7.0f32)
+    art.SKIN_MEAN_RADII * art.SKIN_SHAPE[0u64] * level / 7.0f32 * focal / pe_math.f32_max(distance, 0.001f32)
+}
+
+/// Tells the surface shaders to leave the light on skin to this pass. `reach` is the widest one in
+/// view. Without skin so near neither the mark nor the pass costs anything.
+pub fn FrameBlock.leave_skin(mut f: FrameBlock, reach: f32) -> bool {
+    let near = reach >= FLESH_NEAR[0u64]
+    f.word(OFF_FRAME_SHADING + 4u64, if near { 1u32 } else { 0u32 })
+    near
+}
+
+/// A number that is not negative, with five digits behind the point.
+priv fn five_digits(v: f32) -> str {
+    let all = std.f64.round(v.to_f64() * 100000.0).to_u64()
+    let rest = "${all % 100000u64}"
+    let zeros = "00000"[0u64..5u64 - rest.len()]
+    "${all / 100000u64}.${zeros}${rest}"
+}
+
+/// `skin.wgsl` with the taps of the profile in it.
+pub fn skin_text() -> str fails { ShaderError } {
+    let rows = ""
+    for tap in art.skin_taps() {
+        if !rows.is_empty() { rows.push(",") }
+        rows.push("vec2f(${five_digits(tap[0u64])},${five_digits(tap[1u64])})")
+    }
+    put_code(WGSL_SKIN, "/*SKIN_TAPS*/", "const SKIN_COUNT=${art.SKIN_TAPS}u;\nconst SKIN_TAPS=array<vec2f,${art.SKIN_TAPS}>(${rows});", 1u64)?
+}
+
+/// The pass that spreads the light.
+pub struct SkinLight { spread: pe_gpu_abi.RenderPipeline }
+
+pub fn SkinLight.new(mut d: pe_gpu_abi.GpuDevice) -> SkinLight fails { pe_gpu_abi.AbiError, ShaderError } {
+    let module = d.create_shader_module("skin diffusion", linked_text(skin_text()?, TextOptions {})?)?
+    let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+    SkinLight {
+        spread: d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "skin diffusion", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "skin_diffusion"
+            // The alpha of the colour is the share of ambient light, which stays as it is.
+            targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(pe_gpu_abi.Blend { color: sum, alpha: sum }) }]
+        })?
+    }
+}
+
+/// `light` is the image of the light on skin, `depth` that of the scene.
+pub fn SkinLight.bind(
+    s: SkinLight, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.Buffer, light: pe_gpu_abi.ImageView, depth: pe_gpu_abi.ImageView,
+) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    d.create_bind_group(s.spread.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame), view(1u32, light), view(2u32, depth)])?
+}
+
+/// Adds what scattering changes to the opaque colour.
+pub fn SkinLight.record(s: SkinLight, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, color: pe_gpu_abi.ImageView) {
+    e.begin_wide_pass("skin diffusion", [pe_gpu_abi.PassColor { view: color.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(s.spread)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
