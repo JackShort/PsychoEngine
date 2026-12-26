@@ -233,3 +233,89 @@ test "a game that has ended takes no change" {
         assert g.answer(LOOK).contains("{\"state\":\"ended\",\"tick\":5,")
     }
 }
+
+priv fn first_game_text(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("tests/fixtures/first-game/${name}") catch { _ => "" }
+}
+
+/// The first game as its files, for a player that has read them itself.
+priv fn first_game_read(rules: str) -> world.Reading needs { std.sys.Fs } {
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", first_game_text("scenes/main.scene.json"))
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", if rules.is_empty() { first_game_text("scripts/game.venom") } else { rules.clone() })
+    world.read_project(world.ProjectTexts {
+        game: first_game_text("game.json"), scenes: move scenes, scripts: move scripts, assets: pe_codec.SortedMap.new<str>(), ui: ""
+    })
+}
+
+priv fn offer_of(held: [(str, f64)], once: [(str, f64)]) -> world.InputOffer {
+    let o = world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
+    for i in 0u64..held.len() { let _ = o.held.insert(held[i].0.clone(), held[i].1) }
+    for i in 0u64..once.len() { let _ = o.once.insert(once[i].0.clone(), once[i].1) }
+    o
+}
+
+test "a project that was read already starts like one out of a message" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert !g.is_running() && g.tick() == 0u32 && g.digest() == "" && g.events().is_empty() && g.arcade() is .None
+        assert g.pass(TEN_MS) == 0u32 && !g.step()
+        assert g.start_read(first_game_read(""), .None) is .Ok(_)
+        assert g.is_running() && g.answer(LOOK) == "{\"id\":\"l\",\"ok\":true,\"result\":${stands_at(0u32)}}"
+        assert g.start_read(first_game_read(""), .None) is .Err(_)
+        go_on(mut g, 60u32)
+        assert g.tick() == 60u32 && g.answer(LOOK).contains(g.digest())
+        assert g.answer(LOOK) == "{\"id\":\"l\",\"ok\":true,\"result\":${stands_at(60u32)}}"
+        // The log begins with the start and is there to be read
+        assert g.events()[0u64].kind == "match.started"
+        assert g.arcade() is .Some(_)
+    }
+}
+
+test "a project with another script says why it cannot be played" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        match move g.start_read(first_game_read("pub fn other() {}"), .None) {
+            .Ok(_) => { assert false }
+            .Err(stops) => { assert stops.len() == 1u64 && stops[0u64].path == "scripts/game" }
+        }
+        assert !g.has_started() && g.why_stopped() == ""
+    }
+}
+
+test "a tick is only told of a change, and what counts once only the first gets" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert g.start_read(first_game_read(""), .None) is .Ok(_)
+        let told = |g: LiveGame| -> u64 { if g.run is .Some(run) { run.inputs.commands.len() } else { 99u64 } }
+        let axis = |g: LiveGame, name: str| -> f32 { if g.run is .Some(run) { run.state.play.controls.axis(name) } else { 9.0f32 } }
+        // Nothing is held, and the game knows
+        assert g.step_with(offer_of([], []), true) && told(g) == 0u64
+        // A press of one frame that has three ticks
+        let press = offer_of([("moveX", 0.5)], [("jump", 1.0)])
+        assert g.step_with(press, true) && told(g) == 1u64
+        assert axis(g, "moveX") == 0.5f32 && axis(g, "jump") == 1.0f32
+        assert g.step_with(press, false) && told(g) == 2u64
+        assert axis(g, "moveX") == 0.5f32 && axis(g, "jump") == 0.0f32
+        assert g.step_with(press, false) && told(g) == 2u64
+        // Finer than a game takes it is no change
+        assert g.step_with(offer_of([("moveX", 0.5001)], []), true) && told(g) == 2u64
+        assert g.step_with(offer_of([], []), true) && told(g) == 3u64 && axis(g, "moveX") == 0.0f32
+        // Without a word everything stays as it is
+        assert g.step_with(press, false) && g.step() && told(g) == 4u64 && axis(g, "moveX") == 0.5f32
+        if g.run is .Some(run) { assert run.inputs.commands[0u64].id == "axes-2" && run.inputs.commands[0u64].tick == 2u32 }
+        assert g.tick() == 8u32
+    }
+}
+
+test "a player that counts the ticks itself has the same clock" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert g.start_read(first_game_read(""), .None) is .Ok(_)
+        assert g.pass(TEN_MS) == 0u32 && g.pass(TEN_MS) == 1u32
+        assert g.tick() == 0u32 && g.step() && g.tick() == 1u32
+        // After a pause it does not hurry
+        assert g.pass(3600000000000u64) == 14u32
+    }
+}
