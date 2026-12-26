@@ -257,10 +257,14 @@ const LAMP_BOUNCE:[f32;3]=[9.,6.,20.];
 /// So few rays as a restart takes would show more than such a step.
 const LAMP_FADE:f32=0.25;
 fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance]){
+    let mut done:Vec<(Vec4,u8)>=vec![];
     for (i,lamp) in lamps.iter().enumerate(){
         let fades=lamps.iter().enumerate().any(|(k,l)|k!=i&&same_light(l,lamp,LAMP_FADE));
         let samples=if fades{field::DRIFT}else{field::CHANGED};
         let src=Vec4::from_array(lamp.pos_radius);
+        // A lamp that fades is here as it was and as it is. Its probes wake once.
+        if done.iter().any(|(at,least)|*at==src&&*least<=samples){continue}
+        done.push((src,samples));
         let p=src.truncate();
         for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){field.wake(k,p,p,src.w+bounce,samples)}
     }
@@ -1297,6 +1301,33 @@ impl Transport{
     assert!(field.awake()>50&&least(&field)>=field::DRIFT);
     wake_lamps(&mut field,&apart(&[source(20.)],&[],alike).0);
     assert_eq!(least(&field),field::CHANGED);
+ }
+ #[test]fn a_lamp_wakes_the_same_probes_once_as_twice(){
+    let source=|x:f32,light|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.,1.,1.,light],..Default::default()};
+    let [mut once,mut each]=[0;2].map(|_|{
+        let mut field=field::Field::new(false);
+        for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
+        field
+    });
+    let rested=once.samples.clone();
+    // It fades, moves, is new, goes out, and jumps in strength. Then all at once, two of them in one place.
+    let cases:[(&[Radiance],&[Radiance]);6]=[(&[source(20.,1.)],&[source(20.,0.9)]),(&[source(20.,1.)],&[source(23.,1.)]),(&[],&[source(20.,1.)]),
+        (&[source(20.,1.)],&[]),(&[source(20.,1.)],&[source(20.,0.2)]),
+        (&[source(20.,1.),source(-9.,1.),source(0.,1.),source(0.,9.)],&[source(20.,0.9),source(-5.,1.),source(0.,0.9),source(0.,2.),source(40.,1.)])];
+    for (n,(old,now)) in cases.into_iter().enumerate(){
+        let lamps=apart(old,now,alike).0;
+        assert!(!lamps.is_empty());
+        for field in [&mut once,&mut each]{field.samples.clone_from(&rested);field.woken=0;}
+        wake_lamps(&mut once,&lamps);
+        for (i,lamp) in lamps.iter().enumerate(){
+            let fades=lamps.iter().enumerate().any(|(k,l)|k!=i&&same_light(l,lamp,LAMP_FADE));
+            let [x,y,z,reach]=lamp.pos_radius;
+            for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){
+                each.wake(k,vec3(x,y,z),vec3(x,y,z),reach+bounce,if fades{field::DRIFT}else{field::CHANGED});
+            }
+        }
+        assert!(once.samples==each.samples&&once.woken==each.woken&&once.woken>50,"case {n}");
+    }
  }
  #[test]fn a_clock_that_moves_the_sky_never_throws_the_light_away(){
     // Six degrees of the sun in 20 seconds, under clouds that take its colour.
