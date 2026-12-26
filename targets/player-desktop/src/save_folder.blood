@@ -1,0 +1,127 @@
+/// What a game keeps on the player's computer: settings, keys and saves, one small file per key.
+/// Names and texts are those of the player on `main`, so nothing is lost when one takes the place of
+/// the other.
+namespace pe_player_desktop
+
+/// No file here gets as long as this. One that does is damaged.
+const LONGEST_FILE: u64 = 536_870_912u64
+
+/// The folder of a game. `--data` or `PSYCHOENGINE_PLAYER_DATA` names another one.
+pub fn data_folder(game: str, explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(path) { return path.clone() }
+    if named_folder("PSYCHOENGINE_PLAYER_DATA") is .Some(path) { return path.clone() }
+    let own = match std.os.target() {
+        .Windows => named_folder("APPDATA")
+        .MacOs => .None
+        _ => named_folder("XDG_DATA_HOME")
+    }
+    data_folder_of(std.os.target(), named_folder("HOME") ?? ".", own, game)
+}
+
+/// A folder that the system names. An empty name is none.
+priv fn named_folder(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
+}
+
+/// `own` is where the system wants the data of programs, if it says so.
+fn data_folder_of(os: std.os.Os, home: str, own: Option<str>, game: str) -> str {
+    let base = match own {
+        .Some(folder) => folder.clone()
+        .None => match os {
+            .MacOs => "${home}/Library/Application Support"
+            .Windows => home.clone()
+            _ => "${home}/.local/share"
+        }
+    }
+    "${base}/games.psychoengine.${game}"
+}
+
+/// Keeps why the player stopped. Says whether the file is there.
+pub fn keep_last_error(data: str, reason: str, build: str) -> bool needs { std.sys.Fs } {
+    write_whole(data, "last-error.txt", "${reason}\nBuild ${build}\n")
+}
+
+pub struct SaveFolder { pub dir: str }
+
+pub fn SaveFolder.new(data: str) -> SaveFolder { SaveFolder { dir: "${data}/storage" } }
+
+pub fn SaveFolder.get(f: SaveFolder, key: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded("${f.dir}/${file_of_key(key)}", LONGEST_FILE - 1u64) catch { _ => return .None }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return .None }
+    .Some(move text)
+}
+
+/// The file appears whole or not at all. Says whether it is on the disk.
+pub fn SaveFolder.set(f: SaveFolder, key: str, text: str) -> bool needs { std.sys.Fs } {
+    write_whole(f.dir, file_of_key(key), text)
+}
+
+pub fn SaveFolder.remove(f: SaveFolder, key: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${f.dir}/${file_of_key(key)}")
+}
+
+/// The keys that begin with `prefix`.
+pub fn SaveFolder.keys(f: SaveFolder, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let found = std.sys.Fs.list(f.dir) catch { _ => return out }
+    for i in 0u64..found.len() {
+        if key_of_file(found[i].name) is .Some(key) && key.starts_with(prefix) { out.push(key.clone()) }
+    }
+    out
+}
+
+/// `Fs.write` writes beside the file, waits for the disk and then takes the place of the old one.
+priv fn write_whole(folder: str, file: str, text: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    (try std.sys.Fs.write("${folder}/${file}", std.bytes.of_str(text))).is_ok()
+}
+
+/// Letters, digits, `.`, `_` and `-` stay. Every other byte becomes `%2F`.
+fn file_of_key(key: str) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let bytes: [u8] = key
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if plain_in_a_file(b) { out.push_byte(b) }
+        else {
+            out.push_byte('%')
+            out.push_byte(digits[(b >> 4u8).to_u64()])
+            out.push_byte(digits[(b & 15u8).to_u64()])
+        }
+    }
+    out.push_str(".json")
+    out.into_str_lossy()
+}
+
+fn plain_in_a_file(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
+
+/// The key that `file_of_key` made this name from.
+fn key_of_file(file: str) -> Option<str> {
+    if !file.ends_with(".json") { return .None }
+    let bytes: [u8] = file
+    let end = bytes.len() - 5u64
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        if bytes[i] != '%' {
+            out.push_byte(bytes[i])
+            i += 1u64
+            continue
+        }
+        if i + 2u64 >= end { return .None }
+        let .Some(high) = hex_value(bytes[i + 1u64]) else { return .None }
+        let .Some(low) = hex_value(bytes[i + 2u64]) else { return .None }
+        out.push_byte((high << 4u8) | low)
+        i += 3u64
+    }
+    let key = std.text.from_utf8_slice(out.view_of()) catch { _ => return .None }
+    .Some(move key)
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    .None
+}
