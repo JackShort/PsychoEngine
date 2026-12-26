@@ -47,6 +47,16 @@ pub fn apply_ops(mut files: pe_project.ProjectFiles, args: std.json.Value) -> Re
     .Ok(std.json.encode<std.json.Value>(out))
 }
 
+/// One operation that is a command of its own, on the texts of a project, as a whole or not at all.
+pub fn apply_step(mut files: pe_project.ProjectFiles, op: std.json.Value) -> Result<str, EngineFault> {
+    let e = Edit.open(files.clone())?
+    let answer = e.apply(op)?
+    let changed = e.close()?
+    refuse_new_faults(files, changed)?
+    files = move changed
+    .Ok(std.json.encode<std.json.Value>(answer))
+}
+
 /// Which operation of a batch failed and why, with what it takes and an example.
 priv fn failed_op(op: std.json.Value, index: u64, why: EngineFault) -> EngineFault {
     let name = j_opt_str(op, "op") ?? ""
@@ -150,6 +160,7 @@ fn Edit.apply(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineF
         return .Ok(answer_with(what, "entity", id))
     }
     if what == "game.set" { return e.set_game(op) }
+    if what == "terrain.configure" { return e.set_terrain(op) }
     if what == "grading.set" { return e.set_grade(op) }
     if what == "ui.set" { return e.set_interface(op) }
     if what == "audio.set" || what == "audio.remove" { return e.change_graph(op, what, "audio") }
@@ -277,6 +288,15 @@ priv fn Edit.set_game(mut e: Edit, op: std.json.Value) -> Result<std.json.Value,
     .Ok(answer_with("game.set", "field", field))
 }
 
+/// The whole ground anew. Only the valley has a river, and it has one unless the command says no.
+priv fn Edit.set_terrain(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let ground = object_of(op, "value")?
+    if (j_opt_str(ground, "form") ?? "valley") == "valley" && ground.get_view("water") is .None { set_member(mut ground, "water", text_value("river")) }
+    e.ground = .None
+    set_member(mut e.game, "terrain", move ground)
+    .Ok(op_answer("terrain.configure"))
+}
+
 /// A part of the game's `play`, such as its sounds. A game without `play` has no rules to use it.
 priv fn Edit.take_play(mut e: Edit) -> Result<std.json.Value, EngineFault> {
     match e.game.get_view("play") {
@@ -295,7 +315,7 @@ priv fn Edit.change_graph(mut e: Edit, op: std.json.Value, what: str, part: str)
     if what.ends_with(".remove") {
         if !drop_member(mut graphs, id) { return .Err(EngineFault.new("not_found", "play.${part} has no graph '${id}'")) }
     } else {
-        set_member(mut graphs, id, object_of(op, "spec")?)
+        set_member(mut graphs, id, object_of(op, "value")?)
     }
     let count = graphs.len()
     set_member(mut all, "graphs", move graphs)
@@ -321,12 +341,12 @@ priv fn Edit.change_levels(mut e: Edit, op: std.json.Value, what: str) -> Result
         return .Ok(move out)
     }
     if what == "level.configure" {
-        levels = object_of(op, "config")?
+        levels = object_of(op, "value")?
     } else {
         let id = named(op, "id", "entity")?
         let .Some(scenes) = take_object(mut levels, "scenes") else { return .Err(EngineFault.new("bad_json", "play.levels.scenes needs an object")) }
         if what == "level.set" {
-            set_member(mut scenes, id, object_of(op, "spec")?)
+            set_member(mut scenes, id, object_of(op, "value")?)
         } else if !drop_member(mut scenes, id) {
             return .Err(EngineFault.new("not_found", "there is no level '${id}'"))
         }
@@ -431,13 +451,13 @@ priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<s
     } else if what == "asset.remove" {
         e.remove_file("assets/${id}.asset.json")?
     } else if what == "material.set" {
-        let spec = object_of(op, "spec")?
+        let spec = object_of(op, "material")?
         validate_material_json(id, std.json.encode<std.json.Value>(spec))?
         e.set_file("materials/${id}.json", spec)?
     } else if what == "material.instance" {
-        e.set_material_instance(id, op)?
+        e.set_material_instance(id, object_of(op, "instance")?)?
     } else if what == "material.remove" {
-        e.remove_material(id)?
+        return e.remove_material(id, j_opt_str(op, "kind"))
     } else if what == "kit.apply" {
         e.apply_kit(id, object_of(op, "kit")?)?
     } else if what == "kit.remove" {
@@ -461,31 +481,44 @@ priv fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), En
     e.set_text("scripts/${id}.venom", move source)
 }
 
-/// A material's own values for one that is there. What else the file says stays.
-priv fn Edit.set_material_instance(mut e: Edit, id: str, op: std.json.Value) -> Result<(), EngineFault> {
-    let parent = check_id(j_req_str(op, "parent")?)?
+/// A material that takes its values from another one, except for its own.
+priv fn Edit.set_material_instance(mut e: Edit, id: str, own: std.json.Value) -> Result<(), EngineFault> {
+    let parent = check_id(j_req_str(own, "parent")?)?
     if !e.files.files.contains("materials/${parent}.json") {
         return .Err(EngineFault.new("not_found", "there is no material '${parent}'"))
     }
-    let path = "material-instances/${id}.json"
-    let own = if e.files.files.contains(path) { file_value(e.files, path)? } else { empty_object() }
-    set_member(mut own, "parent", text_value(parent))
-    let params = if op.get_view("params") is .Some(_) { object_of(op, "params")? } else { empty_object() }
-    set_member(mut own, "params", move params)
-    e.set_file(path, own)
+    if own.get_view("params") is .Some(params) && !params.is_object() { return .Err(EngineFault.new("invalid_request", "params needs an object")) }
+    e.set_file("material-instances/${id}.json", own)
 }
 
-priv fn Edit.remove_material(mut e: Edit, id: str) -> Result<(), EngineFault> {
+/// `kind` says which one goes if a material and an instance have the same ID.
+priv fn Edit.remove_material(mut e: Edit, id: str, kind: Option<str>) -> Result<std.json.Value, EngineFault> {
     let instance = "material-instances/${id}.json"
-    if e.files.files.contains(instance) { return e.remove_file(instance) }
-    for i in 0u64..e.files.files.len() {
-        let .Some(path) = e.files.files.key_at(i) else { continue }
-        if !path.starts_with("material-instances/") { continue }
-        if (j_opt_str(file_value(e.files, path)?, "parent") ?? "") == id {
-            return .Err(EngineFault.new("invalid_request", "${path} still has '${id}' as its parent"))
+    let has_material = e.files.files.contains("materials/${id}.json")
+    let what = match kind {
+        .Some(told) => told.clone()
+        .None => {
+            if has_material && e.files.files.contains(instance) { return .Err(EngineFault.new("invalid_request", "'${id}' is a material and an instance. Say which with 'kind'")) }
+            if has_material { "material" } else { "instance" }
         }
     }
-    e.remove_file("materials/${id}.json")
+    if what == "material" {
+        for i in 0u64..e.files.files.len() {
+            let .Some(path) = e.files.files.key_at(i) else { continue }
+            if !path.starts_with("material-instances/") { continue }
+            if (j_opt_str(file_value(e.files, path)?, "parent") ?? "") == id {
+                return .Err(EngineFault.new("invalid_request", "${path} still has '${id}' as its parent"))
+            }
+        }
+        e.remove_file("materials/${id}.json")?
+    } else if what == "instance" {
+        e.remove_file(instance)?
+    } else {
+        return .Err(EngineFault.new("invalid_request", "kind is 'material' or 'instance'. This version cannot check a function yet"))
+    }
+    let out = answer_with("material.remove", "removed", id)
+    set_member(mut out, "kind", text_value(what))
+    .Ok(move out)
 }
 
 /// Puts a kit into the project, with the scripts and prefabs that it brings.
