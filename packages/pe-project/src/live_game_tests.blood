@@ -105,3 +105,131 @@ test "a message that cannot be followed is answered" {
         assert g.answer(message).starts_with(answer)
     }
 }
+
+/// The message that changes the first game, as it was started under the name `a`, into `b`.
+priv fn change_message(file: str, from: str, to: str, more: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    first_game_message(file, from, to).replace("{\"id\":\"s\",\"op\":\"start\",", "{\"id\":\"c\",\"op\":\"change\",\"from\":\"a\",\"to\":\"b\",${more}")
+}
+
+/// The first game under the name `a`, after so many ticks.
+priv fn game_after(ticks: u32) -> LiveGame needs { std.sys.Fs, std.test.Asserts } {
+    let g = LiveGame.new()
+    assert g.answer(first_game_message("", "", "").replace("\"op\":\"start\",", "\"op\":\"start\",\"revision\":\"a\",")).contains("\"ok\":true")
+    go_on(mut g, ticks)
+    g
+}
+
+priv fn go_on(mut g: LiveGame, ticks: u32) needs { std.test.Asserts } {
+    let gone = 0u32
+    while gone < ticks {
+        let nap = g.next_tick_ns()
+        gone += g.turn(nap)
+    }
+    assert gone == ticks
+}
+
+/// Where the crate is and how fast.
+priv fn crate_of(g: LiveGame) -> ([f32; 3], [f32; 3]) needs { std.test.Asserts } {
+    if g.run is .Some(run) {
+        if run.state.play.physics.pose("crate") is .Some(p) { return (p.translation, p.velocity) }
+    }
+    assert false
+    ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+}
+
+test "a moved body jumps in the running game and falls from there" {
+    provide { std.sys.SystemFs } {
+        let g = game_after(100u32)
+        let (lies, _) = crate_of(g)
+        assert std.f32.abs(lies[1u64] - 1.5f32) < 0.05f32
+        let told = g.answer(change_message("scenes/main.scene.json", "            4,", "            9,", ""))
+        assert told.starts_with("{\"id\":\"c\",\"ok\":true,\"result\":{\"fromRevision\":\"a\",\"revision\":\"b\",\"tick\":100,\"unchanged\":false,")
+        assert told.contains("\"changedEntities\":[\"crate\"]") && told.contains("\"kept\":[],\"bakedOps\":[]")
+        let (there, speed) = crate_of(g)
+        assert there == [0.0f32, 9.0f32, 0.0f32] && speed == [0.0f32, 0.0f32, 0.0f32]
+        assert g.answer(LOOK).contains("{\"state\":\"running\",\"tick\":100,")
+
+        // From there it does what it does in a game that starts so
+        let fresh = LiveGame.new()
+        assert fresh.answer(first_game_message("scenes/main.scene.json", "            4,", "            9,")).contains("\"ok\":true")
+        go_on(mut g, 30u32)
+        go_on(mut fresh, 30u32)
+        let (a, _) = crate_of(g)
+        let (b, _) = crate_of(fresh)
+        assert a[1u64] < 8.5f32 && std.f32.abs(a[1u64] - b[1u64]) < 1e-4f32
+        assert g.answer(LOOK).contains("\"tick\":130,")
+    }
+}
+
+test "what a change does not move goes on as if nothing had happened" {
+    provide { std.sys.SystemFs } {
+        // In the middle of its fall
+        let g = game_after(20u32)
+        let twin = game_after(20u32)
+        assert g.answer(change_message("game.json", "\"waterY\": -10.0", "\"waterY\": -9.0", "\"tick\":20,")).contains("\"environmentChanged\":true")
+        let (at, speed) = crate_of(g)
+        let (twin_at, twin_speed) = crate_of(twin)
+        assert at == twin_at && speed == twin_speed && speed[1u64] < -1.0f32
+        go_on(mut g, 60u32)
+        go_on(mut twin, 60u32)
+        let (a, _) = crate_of(g)
+        let (b, _) = crate_of(twin)
+        assert std.f32.abs(a[1u64] - b[1u64]) < 1e-4f32
+
+        // What only counts from the next start is said, and the game keeps the old one
+        let told = g.answer(change_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 900", "").replace("\"from\":\"a\"", "\"from\":\"b\""))
+        assert told.contains("\"kept\":[{\"path\":\"game.tickLimit\",") && g.answer(LOOK).contains("\"limit\":600,")
+    }
+}
+
+test "poses can be taken from the project again, or written down for it" {
+    provide { std.sys.SystemFs } {
+        let g = game_after(100u32)
+        assert g.answer(change_message("game.json", "First Game", "Other Game", "\"pose\":\"authored\",")).contains("\"poseMode\":\"authored\"")
+        let (at, _) = crate_of(g)
+        assert at == [0.0f32, 4.0f32, 0.0f32]
+
+        let h = game_after(100u32)
+        let (lies, _) = crate_of(h)
+        let told = h.answer(change_message("game.json", "First Game", "Other Game", "\"pose\":\"bakeSettled\","))
+        assert told.contains("\"bakedOps\":[{\"op\":\"component.set\",\"entity\":\"crate\",\"component\":\"Transform\",")
+        let (still, _) = crate_of(h)
+        assert std.f32.abs(lies[1u64] - still[1u64]) < 1e-3f32
+    }
+}
+
+test "a refused change leaves the game as it was" {
+    provide { std.sys.SystemFs } {
+        let g = game_after(20u32)
+        let before = g.answer(LOOK)
+        let crate_y = "            4,"
+        let scene = "scenes/main.scene.json"
+        for (message, code, word) in [
+            (change_message(scene, crate_y, "            9,", "").replace("\"from\":\"a\"", "\"from\":\"z\""), "live_revision_changed", "The game runs 'a' and not 'z'"),
+            (change_message(scene, crate_y, "            9,", "\"tick\":19,"), "live_tick_passed", "the game is at 20"),
+            (change_message(scene, crate_y, "            9,", "\"pose\":\"sideways\","), "bad_message", "'sideways' is no pose mode"),
+            (change_message("game.json", "\"id\": \"first-game\"", "\"id\": \"second-game\"", ""), "incompatible_live_update", "\"needsRestart\":true,\"issues\":[{\"path\":\"game.id\","),
+            (change_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 0", ""), "incompatible_live_update", "\"needsRestart\":false,\"issues\":[{\"path\":\"game.tickLimit\","),
+            // Only building the world shows that a body is too far away
+            (change_message(scene, crate_y, "            200000,", ""), "incompatible_live_update", "\"needsRestart\":false,\"issues\":[{\"path\":\"game\","),
+        ] {
+            let told = g.answer(message)
+            assert told.contains("\"ok\":false,\"error\":{\"code\":\"${code}\",") && told.contains(word)
+            assert g.answer(LOOK) == before
+        }
+        // It still runs under its old name
+        assert g.answer(change_message("", "", "", "")).contains("\"unchanged\":true,\"steps\":[],")
+        assert g.answer(LOOK) == before && g.revision == "b"
+    }
+}
+
+test "a game that has ended takes no change" {
+    provide { std.sys.SystemFs } {
+        let g = LiveGame.new()
+        assert g.answer(change_message("", "", "", "")).contains("\"code\":\"not_started\"")
+        assert g.answer(first_game_message("game.json", "\"tickLimit\": 600", "\"tickLimit\": 5").replace("\"op\":\"start\",", "\"op\":\"start\",\"revision\":\"a\",")).contains("\"ok\":true")
+        go_on(mut g, 5u32)
+        assert g.answer(change_message("", "", "", "")).contains("\"code\":\"live_game_over\"")
+        assert g.answer(LOOK).contains("{\"state\":\"ended\",\"tick\":5,")
+    }
+}

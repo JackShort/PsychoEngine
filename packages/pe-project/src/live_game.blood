@@ -8,10 +8,15 @@
 /// {"id":"1","op":"start","files":{"game.json":"...","scenes/main.scene.json":"..."},"seed":7}
 /// {"id":"1","ok":true,"result":{"state":"running","tick":0,"limit":600,"seed":7,"digest":"..."}}
 /// {"id":"2","op":"look"}
+/// {"id":"3","op":"change","from":"rev_1","to":"rev_2","files":{...},"pose":"preserve","tick":120}
 /// ```
 ///
 /// `files` are the texts of a revision, so a change can be played that no file holds yet. Without
-/// `seed` it is the project's own.
+/// `seed` it is the project's own. A start may name its `revision`.
+///
+/// A change is taken over as a whole between two ticks, or not at all: whatever speaks against it,
+/// the game goes on as it was. `from` has to be the revision that runs, and with `tick` it has to be
+/// that one.
 namespace pe_project
 
 /// How many ticks a second has, as in `main`.
@@ -27,6 +32,8 @@ priv const MOST_PASSED_NS: u64 = 240000000u64
 pub struct LiveGame {
     /// None until a project was started
     run: Option<world.Run<world.StillModule, world.NoPlugins>>
+    /// The name of what runs, as whoever started or changed it calls it
+    revision: str
     /// Time that has not become a tick yet, in sixtieths of a nanosecond, so nothing is ever rounded
     carry: u64
     /// Why a tick failed. The game stands still from then on
@@ -38,15 +45,17 @@ priv struct Refusal {
     code: str
     message: str
     issues: Vec<world.Issue>
+    /// A new start would help
+    needs_restart: bool
 }
 
 priv fn refusal(code: str, message: str) -> Refusal {
-    Refusal { code: code.clone(), message: message.clone(), issues: Vec.new<world.Issue>() }
+    Refusal { code: code.clone(), message: message.clone(), issues: Vec.new<world.Issue>(), needs_restart: false }
 }
 
 /// One without a project yet.
 pub fn LiveGame.new() -> LiveGame {
-    LiveGame { run: .None, carry: 0u64, fault: "" }
+    LiveGame { run: .None, revision: "", carry: 0u64, fault: "" }
 }
 
 /// Lets the time that has passed go by in the game. Gives how many ticks that were.
@@ -84,6 +93,8 @@ pub fn LiveGame.answer(mut g: LiveGame, message: str) -> str {
         g.start(m)
     } else if op == "look" {
         g.look()
+    } else if op == "change" {
+        g.change(m)
     } else {
         .Err(refusal("unknown_message", "this player does not know '${op}'"))
     }
@@ -105,18 +116,108 @@ pub fn LiveGame.answer(mut g: LiveGame, message: str) -> str {
 priv fn LiveGame.start(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusal> {
     if g.run is .Some(_) { return .Err(refusal("already_started", "this player has a game already")) }
     let files = files_in(m)?
-    let seed = seed_in(m)?
+    let seed = whole_in(m, "seed")?
     match move start_game(game_project(files), seed) {
         .Ok(run) => {
             g.run = .Some(move run)
+            g.revision = text_in(m, "revision")
             g.look()
         }
         .Err(stops) => .Err(Refusal {
             code: "project_not_playable"
             message: "This version cannot play the project"
             issues: move stops
+            needs_restart: false
         })
     }
+}
+
+/// Goes on with another state of the project.
+priv fn LiveGame.change(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusal> {
+    let .Some(run) = g.run.take() else { return .Err(refusal("not_started", "this player has no game yet")) }
+    let stands = !g.fault.is_empty() || (run.state.result is .Some(_))
+    let done = change_run(mut run, m, g.revision, stands)
+    g.run = .Some(move run)
+    if done is .Ok(_) { g.revision = text_in(m, "to") }
+    done
+}
+
+/// Leaves the run as it is unless it succeeds: `swap_scene` builds the new world beside the old one.
+priv fn change_run(mut run: world.Run<world.StillModule, world.NoPlugins>, m: std.json.Value, revision: str, stands: bool) -> Result<str, Refusal> {
+    let from = text_in(m, "from")
+    if from != revision {
+        return .Err(refusal("live_revision_changed", "The game runs '${revision}' and not '${from}'. Look at what has changed, and send the change again from there"))
+    }
+    if stands { return .Err(refusal("live_game_over", "The game has come to its end, so it takes no change any more. Start it again")) }
+    if whole_in(m, "tick")? is .Some(tick) {
+        if tick != run.state.tick {
+            return .Err(refusal("live_tick_passed", "The change was meant for tick ${tick}, and the game is at ${run.state.tick}"))
+        }
+    }
+    let name = text_in(m, "pose")
+    let .Some(mode) = pose_mode_named(name) else {
+        return .Err(refusal("bad_message", "'${name}' is no pose mode. There are preserve, authored and bakeSettled"))
+    }
+    let .Some(before) = run.template() else { return .Err(refusal("not_started", "this game knows no project")) }
+    let next = game_project(files_in(m)?)
+    let change = SceneChange.between(before, next, mode)
+    if !change.stops.is_empty() { return .Err(not_taken(change.stops, change.needs_restart)) }
+    let baked = "[]"
+    if !change.is_empty {
+        match move run.swap_scene(next.project, mode) {
+            .Ok(ops) => { if mode == .BakeSettled { baked = "[${ops_text(ops)}]" } }
+            .Err(why) => return .Err(not_taken([world.Issue { path: "game", message: why }], false))
+        }
+        run.script_code = script_bytes(next.project)
+    }
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"fromRevision\":")
+    jb.push_str(from)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(text_in(m, "to"))
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(run.state.tick)
+    jb.push_raw(",\"unchanged\":")
+    jb.push_bool(change.is_empty)
+    jb.push_raw(",\"steps\":")
+    jb.push_raw(change.steps_json())
+    jb.push_raw(",\"kept\":")
+    jb.push_raw(issues_json(change.kept))
+    jb.push_raw(",\"bakedOps\":")
+    jb.push_raw(baked)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// The script of the rules, which a run looks through for names.
+priv fn script_bytes(p: world.Project) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if p.scripts.get_view(p.game.rules) is .Some(script) {
+        let bytes: [u8] = script
+        for i in 0u64..bytes.len() { out.push(bytes[i]) }
+    }
+    out
+}
+
+priv fn not_taken(issues: Vec<world.Issue>, needs_restart: bool) -> Refusal {
+    let all = Vec.with_capacity<world.Issue>(issues.len())
+    for i in 0u64..issues.len() { all.push(world.Issue { path: issues[i].path.clone(), message: issues[i].message.clone() }) }
+    Refusal {
+        code: "incompatible_live_update"
+        message: "The running game was left as it is"
+        issues: move all
+        needs_restart
+    }
+}
+
+/// What a project needs so that everything starts where the game has it now, for `scene.patch`.
+priv fn ops_text(ops: Vec<world.SettledPoseOp>) -> str {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    for i in 0u64..ops.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(ops[i].to_json())
+    }
+    jb.into_str()
 }
 
 /// How the game stands. The digest is the one that `run.inspect` gives at the same tick.
@@ -155,15 +256,16 @@ priv fn files_in(m: std.json.Value) -> Result<ProjectFiles, Refusal> {
     .Ok(ProjectFiles { files: move files, removed: pe_codec.SortedMap.new<str>() })
 }
 
-priv fn seed_in(m: std.json.Value) -> Result<Option<u32>, Refusal> {
-    match m.get_view("seed") {
+/// A whole number of 32 bits, if the field is there.
+priv fn whole_in(m: std.json.Value, key: str) -> Result<Option<u32>, Refusal> {
+    match m.get_view(key) {
         .None => .Ok(.None)
         .Some(.Number { value }) => {
             let n = std.num.parse_u64(value.text) catch { _ => 4294967296u64 }
-            if n > 4294967295u64 { return .Err(refusal("bad_message", "seed needs a whole number from 0 to 4294967295")) }
+            if n > 4294967295u64 { return .Err(refusal("bad_message", "${key} needs a whole number from 0 to 4294967295")) }
             .Ok(.Some(n.to_u32()))
         }
-        .Some(_) => .Err(refusal("bad_message", "seed needs a whole number from 0 to 4294967295"))
+        .Some(_) => .Err(refusal("bad_message", "${key} needs a whole number from 0 to 4294967295"))
     }
 }
 
@@ -180,15 +282,10 @@ priv fn refused_json(id: str, no: Refusal) -> str {
     jb.push_str(no.code)
     jb.push_raw(",\"message\":")
     jb.push_str(no.message)
-    jb.push_raw(",\"issues\":[")
-    for i in 0u64..no.issues.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        jb.push_raw("{\"path\":")
-        jb.push_str(no.issues[i].path)
-        jb.push_raw(",\"message\":")
-        jb.push_str(no.issues[i].message)
-        jb.push_byte(125u8)
-    }
-    jb.push_raw("]}}")
+    jb.push_raw(",\"needsRestart\":")
+    jb.push_bool(no.needs_restart)
+    jb.push_raw(",\"issues\":")
+    jb.push_raw(issues_json(no.issues))
+    jb.push_raw("}}")
     jb.into_str()
 }
