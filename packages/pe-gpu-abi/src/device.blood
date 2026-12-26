@@ -455,7 +455,7 @@ pub fn GpuDevice.new(width: u32, height: u32, epoch: u64) -> GpuDevice {
         next_id: 1u32
         submit_serial: 0u32
         free_ids: Vec.with_capacity<u32>(64u64)
-        leases: gpu.LeaseTracker.new(epoch, 1024u64, 64u64, 4096u64)
+        leases: gpu.LeaseTracker.new(epoch, 16384u64, 64u64, 65536u64)
         upload_ring: move ring
         stream: CommandStream.new()
         slot_kinds: Vec.with_capacity<SlotEntry>(128u64)
@@ -476,6 +476,7 @@ priv fn panic_ring() -> gpu.FrameRing {
     }
 }
 
+/// Takes the next number for a resource of `kind`.
 fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fails { AbiError } {
     let id: u32 = if !d.free_ids.is_empty() {
         d.free_ids.pop() catch { NotFound => d.next_id }
@@ -806,32 +807,22 @@ fn GpuDevice.splice(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { 
         d.stream.payload.push(0u8)
     }
     let pay_delta: u32 = d.stream.payload.len().to_u32()
-    for i in 0u64..enc.stream.payload.len() {
-        d.stream.payload.push(enc.stream.payload[i])
-    }
-    // Splice commands and relocate payload offset words for ops carrying payload offsets
-    let cmds = enc.stream.cmds.view_of()
-    let ip: u64 = 0u64
-    let n: u64 = cmds.len()
+    d.stream.payload.push_bytes(enc.stream.payload.view_of())
+    // Splice the commands, then move the payload offsets of those that carry one
+    let base: u64 = d.stream.cmds.len()
+    d.stream.cmds.append_copy(enc.stream.cmds)
+    let n: u64 = d.stream.cmds.len()
+    let ip: u64 = base
     while ip < n {
-        let hdr = cmds[ip]
+        let hdr = d.stream.cmds[ip]
         let op = hdr & 0xffffu32
-        let words = (hdr >> 16u32).to_u64()
-        d.stream.cmds.push(hdr)
-        for k in 1u64..words {
-            let w = cmds[ip + k]
-            let relocated: u32 = if (op == OP_BEGIN_RENDER_PASS && k == 10u64)
-                || (op == OP_BEGIN_COMPUTE_PASS && k == 1u64)
-                || (op == OP_WRITE_BUFFER && k == 3u64)
-                || (op == OP_WRITE_TEXTURE && k == 8u64)
-            {
-                w + pay_delta
-            } else {
-                w
-            }
-            d.stream.cmds.push(relocated)
-        }
-        ip += words
+        let at: u64 = if op == OP_BEGIN_RENDER_PASS { 10u64 }
+            else if op == OP_BEGIN_COMPUTE_PASS || op == OP_WIDE_RENDER_PASS || op == OP_WIDE_COMPUTE_PASS { 1u64 }
+            else if op == OP_WRITE_BUFFER { 3u64 }
+            else if op == OP_WRITE_TEXTURE { 8u64 }
+            else { 0u64 }
+        if at != 0u64 { d.stream.cmds[ip + at] += pay_delta }
+        ip += (hdr >> 16u32).to_u64()
     }
     d.stream.cmd_count += enc.stream.cmd_count
     d.stream.draw_calls += enc.stream.draw_calls

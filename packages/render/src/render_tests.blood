@@ -31,10 +31,9 @@ test "group(0) uniform layouts match global.wgsl via @pod, @gpu_layout, and @der
     assert std.GpuLayout.gpu_align<FrameUniforms>() == 16u64
     assert std.mem.size_of<FrameUniforms>() == 720u64
 
-    // Tail block of global.wgsl::Frame (dims2..=shadow_book = 208 bytes, total = 38752 bytes)
+    // Tail block of global.wgsl::Frame (dims2..=shadow_book = 208 bytes)
     assert std.GpuLayout.gpu_size<FrameTailBlock>() == 208u64
     assert OFF_FRAME_DIMS2 + std.GpuLayout.gpu_size<FrameTailBlock>() == GLOBAL_FRAME_BYTES
-    assert GLOBAL_FRAME_BYTES == 38752u64
 
     assert std.GpuLayout.gpu_rule<LightingParams>() == "std140"
     assert std.GpuLayout.gpu_size<LightingParams>() == 64u64
@@ -50,7 +49,7 @@ test "group(0) uniform layouts match global.wgsl via @pod, @gpu_layout, and @der
     assert c_decl.contains("FrameUniforms")
     assert w_decl.contains("FrameUniforms")
 
-    // Zero-unsafe std.pod round-trip and full 38,752-byte global.wgsl::Frame staging
+    // Zero-unsafe std.pod round-trip and full global.wgsl::Frame staging
     let u = FrameUniforms.default_for(1280u32, 720u32)
     let u_bytes = std.pod.to_bytes<FrameUniforms>(u)
     assert u_bytes.len() == 720u64
@@ -1261,6 +1260,80 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 236 real WGSL shaders pa
 
         // `585ebc808`: `global.wgsl` forward feature flags match `ForwardFeatures` bit constants 1:1
         let global_wgsl = std.sys.Fs.read_text("${render_shaders}/global.wgsl") catch { _ => { assert false; return } }
+        // Every offset that the renderer writes to is where the shader reads the field
+        let found = wgsl_struct_layout(global_wgsl, "Frame")
+        assert found is .Some(_)
+        let layout = found ?? WgslStruct { fields: [], size: 0u64, align: 1u64 }
+        assert layout.size == GLOBAL_FRAME_BYTES
+        let known = [
+            ("clip", OFF_FRAME_CLIP),
+            ("previous", OFF_FRAME_PREVIOUS),
+            ("inv_clip", OFF_FRAME_INV_CLIP),
+            ("sun_near", OFF_FRAME_SUN_NEAR),
+            ("sun_far", OFF_FRAME_SUN_FAR),
+            ("eye", OFF_FRAME_EYE),
+            ("view", OFF_FRAME_VIEW),
+            ("sun", OFF_FRAME_SUN),
+            ("weather", OFF_FRAME_WEATHER),
+            ("grade", OFF_FRAME_GRADE),
+            ("screen", OFF_FRAME_SCREEN),
+            ("lens", OFF_FRAME_LENS),
+            ("air_counts", OFF_FRAME_AIR_COUNTS),
+            ("air", OFF_FRAME_AIR),
+            ("material_ids", OFF_FRAME_MATERIAL_IDS),
+            ("reflection_counts", OFF_FRAME_REFLECTION_COUNTS),
+            ("reflections", OFF_FRAME_REFLECTIONS),
+            ("shadow_slots", OFF_FRAME_SHADOW_SLOTS),
+            ("shadow_clip", OFF_FRAME_SHADOW_CLIP),
+            ("clip_planes", OFF_FRAME_CLIP_PLANES),
+            ("camera_dir", OFF_FRAME_CAMERA_DIR),
+            ("material_params", OFF_FRAME_MATERIAL_PARAMS),
+            ("pass_params", OFF_FRAME_PASS_PARAMS),
+            ("bends", OFF_FRAME_BENDS),
+            ("dims2", OFF_FRAME_DIMS2),
+            ("origin", OFF_FRAME_ORIGIN),
+            ("shadow_book", OFF_FRAME_SHADOW_BOOK),
+            ("shadow_pitch", OFF_FRAME_SHADOW_PITCH),
+            ("display", OFF_FRAME_DISPLAY),
+            ("optics", OFF_FRAME_OPTICS),
+            ("exposure_ctrl", OFF_FRAME_EXPOSURE_CTRL),
+            ("motion_ctrl", OFF_FRAME_MOTION_CTRL),
+            ("shading", OFF_FRAME_SHADING),
+            ("occlusion", OFF_FRAME_OCCLUSION),
+            ("cluster", OFF_FRAME_CLUSTER),
+            ("cluster_grid", OFF_FRAME_CLUSTER_GRID),
+            ("cascade", OFF_FRAME_CASCADE),
+            ("sun_wide", OFF_FRAME_SUN_WIDE),
+            ("cascade_pitch", OFF_FRAME_CASCADE_PITCH),
+            ("decal", OFF_FRAME_DECAL),
+            ("decal_grid", OFF_FRAME_DECAL_GRID),
+            ("mesh", OFF_FRAME_MESH),
+            ("cloud_shell", OFF_FRAME_CLOUD_SHELL),
+            ("rtt", OFF_FRAME_RTT),
+            ("cluster_y", OFF_FRAME_CLUSTER_Y),
+            ("bend", OFF_FRAME_BEND_HDR),
+            ("grid_params", OFF_FRAME_GRID_PARAMS),
+            ("counts", OFF_FRAME_COUNTS),
+            ("settings", OFF_FRAME_SETTINGS),
+            ("trace", OFF_FRAME_TRACE),
+            ("aux", OFF_FRAME_AUX),
+            ("mask", OFF_FRAME_MASK),
+            ("land", OFF_FRAME_LAND),
+            ("trail", OFF_FRAME_TRAIL),
+            ("lake", OFF_FRAME_LAKE),
+            ("sky", OFF_FRAME_SKY),
+            ("zenith", OFF_FRAME_ZENITH),
+            ("storm", OFF_FRAME_STORM),
+            ("sky_diffuse", OFF_FRAME_SKY_DIFFUSE),
+            ("solar", OFF_FRAME_SOLAR),
+            ("lunar", OFF_FRAME_LUNAR),
+            ("direct", OFF_FRAME_DIRECT),
+            ("aerial", OFF_FRAME_AERIAL),
+            ("prev_eye", OFF_FRAME_PREV_EYE),
+        ]
+        for (name, offset) in known {
+            assert layout.offset(name) == .Some(offset)
+        }
         assert global_wgsl.contains("override oe_forward_absent:u32=0u;")
         assert global_wgsl.contains("const oe_air_cells:u32=1u;")
         assert global_wgsl.contains("const oe_ground_tiles:u32=2u;")
@@ -1270,6 +1343,20 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 236 real WGSL shaders pa
         assert global_wgsl.contains("const oe_lamps:u32=32u;")
         assert global_wgsl.contains("const oe_lamp_shapes:u32=64u;")
         assert global_wgsl.contains("const oe_traced:u32=${FWD_ABSENT_TRACED}u;")
+
+        // The renderer draws with these files, and not with an older state of them
+        for (path, text) in WGSL_FILES {
+            let file = std.sys.Fs.read_text(if at_root { path } else { "../../${path}" }) catch { _ => { assert false; return } }
+            assert wgsl_bare(file) == text
+        }
+        // Every mark in them gets its code
+        let source = forward_text(ForwardText { detail: true, tiles: true, pictures: true })?
+        for mark in ["/*OE_DETAIL_PAIR*/", "/*OE_MATERIAL_VIRTUAL*/", "/*OE_RTT_SAMPLE*/"] { assert !source.contains(mark) }
+        // Without baked light, the place for it stays a comment
+        let live = linked_text(source, TextOptions { lighting: true })?
+        assert live.contains("/*OE_BAKED_AIR*/") && live.contains("/*OE_BAKED_AIR_PAIR*/")
+        let baked = linked_text("${source}\nfn baked_air(", TextOptions { lighting: true })?
+        assert !baked.contains("/*OE_BAKED_AIR")
 
         // The shaders find the map of what stands behind the heights of the ground
         let trace_wgsl = std.sys.Fs.read_text("${render_shaders}/trace.wgsl") catch { _ => { assert false; return } }

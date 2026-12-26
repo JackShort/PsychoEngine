@@ -1,0 +1,185 @@
+/// The block of numbers that every shader reads for a picture (`Frame` in `global.wgsl`).
+namespace pe_render
+
+pub struct FrameBlock { pub bytes: Vec<u8> }
+
+pub fn FrameBlock.new() -> FrameBlock { FrameBlock { bytes: Vec.filled<u8>(GLOBAL_FRAME_BYTES, 0u8) } }
+
+pub fn FrameBlock.word(mut f: FrameBlock, at: u64, v: u32) {
+    f.bytes[at] = (v & 255u32).to_u8()
+    f.bytes[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    f.bytes[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    f.bytes[at + 3u64] = (v >> 24u32).to_u8()
+}
+
+pub fn FrameBlock.float(mut f: FrameBlock, at: u64, v: f32) { f.word(at, std.f32.to_bits(v)) }
+
+pub fn FrameBlock.words(mut f: FrameBlock, at: u64, v: [u32; 4]) {
+    for i in 0u64..4u64 { f.word(at + i * 4u64, v[i]) }
+}
+
+pub fn FrameBlock.row(mut f: FrameBlock, at: u64, v: pe_math.Vec4) {
+    f.float(at, v.x)
+    f.float(at + 4u64, v.y)
+    f.float(at + 8u64, v.z)
+    f.float(at + 12u64, v.w)
+}
+
+pub fn FrameBlock.matrix(mut f: FrameBlock, at: u64, m: pe_math.Mat4) {
+    f.row(at, m.x_axis)
+    f.row(at + 16u64, m.y_axis)
+    f.row(at + 32u64, m.z_axis)
+    f.row(at + 48u64, m.w_axis)
+}
+
+/// A place in the frame that no other file names.
+pub const OFF_FRAME_GRID_PARAMS: u64 = 512u64
+pub const OFF_FRAME_COUNTS: u64      = 528u64
+pub const OFF_FRAME_SETTINGS: u64    = 544u64
+pub const OFF_FRAME_TRACE: u64       = 560u64
+pub const OFF_FRAME_AUX: u64         = 576u64
+pub const OFF_FRAME_MASK: u64        = 592u64
+pub const OFF_FRAME_LAND: u64        = 608u64
+pub const OFF_FRAME_TRAIL: u64       = 624u64
+pub const OFF_FRAME_LAKE: u64        = 640u64
+pub const OFF_FRAME_SKY: u64         = 656u64
+pub const OFF_FRAME_ZENITH: u64      = 672u64
+pub const OFF_FRAME_STORM: u64       = 688u64
+pub const OFF_FRAME_SKY_DIFFUSE: u64 = 5984u64
+pub const OFF_FRAME_SOLAR: u64       = 27488u64
+pub const OFF_FRAME_LUNAR: u64       = 27504u64
+pub const OFF_FRAME_DIRECT: u64      = 27520u64
+pub const OFF_FRAME_AERIAL: u64      = 27536u64
+pub const OFF_FRAME_PREV_EYE: u64    = 27584u64
+
+/// Where a picture is taken from.
+@derive(Copy, Eq, Show)
+pub struct Lens {
+    pub eye: pe_math.Vec3
+    pub target: pe_math.Vec3
+    /// Vertical angle of view in degrees
+    pub fov: f32 = 49.0f32
+    /// Turn around the line of sight in radians
+    pub roll: f32 = 0.0f32
+    /// Metres along the line of sight
+    pub near: f32
+    pub far: f32
+    pub width: u32
+    pub height: u32
+    pub seconds: f32 = 0.0f32
+}
+
+/// The light of the sky at a time and height, solved on the processor.
+pub struct SkyLight {
+    /// Towards the brightest light, and its luminance
+    pub sun: pe_math.Vec4
+    pub direct: pe_math.Vec4
+    pub solar: pe_math.Vec4
+    pub lunar: pe_math.Vec4
+    pub aerial: pe_math.Vec4
+    pub ambient_gain: f32
+    pub ambient: pe_math.Vec3
+    pub diffuse: [pe_math.Vec4; 9]
+    /// Radiance for every direction, as RGBA half floats
+    pub table: Vec<u8>
+    pub table_size: [u32; 2]
+}
+
+/// The rest of what a picture without surfaces needs to know.
+@derive(Copy, Eq, Show)
+pub struct Conditions {
+    pub exposure: f32
+    pub display: [pe_math.Vec4; 5]
+    /// Wind, clouds, rain and the height of the water
+    pub weather: pe_math.Vec4
+    pub fog: f32
+    /// The mean colours of ground, paths and water, with what the shader reads beside each
+    pub land: pe_math.Vec4
+    pub trail: pe_math.Vec4
+    pub lake: pe_math.Vec4
+}
+
+/// The matrices of a lens.
+@derive(Copy, Eq, Show)
+pub struct Sight {
+    pub clip: pe_math.Mat4
+    pub inverse: pe_math.Mat4
+    /// Towards the middle of the picture, one metre along the line of sight
+    pub direction: pe_math.Vec3
+    /// Pixels that a metre fills at one metre's distance
+    pub pixels: f32
+}
+
+priv fn clamped(x: f32, lo: f32, hi: f32) -> f32 { pe_math.f32_clamp(x, lo, hi) }
+
+/// The sideways and upward axis of a camera that looks along `dir`.
+priv fn axes(dir: pe_math.Vec3, roll: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    let world_up = if std.f32.abs(dir.y) > 0.9999f32 { pe_math.Vec3.new(0.0f32, 0.0f32, if dir.y > 0.0f32 { 1.0f32 } else { -1.0f32 }) } else { pe_math.Vec3.unit_y() }
+    let side = dir.cross(world_up).normalize()
+    let up = side.cross(dir)
+    let (s, c) = (std.f32.sin(roll), std.f32.cos(roll))
+    (side.scale(c).add(up.scale(s)), up.scale(c).sub(side.scale(s)))
+}
+
+/// Depth runs from one at the near plane to zero at the far plane. The inverse is worked out
+/// from the parts, because a general inverse loses the last digits far from the origin.
+pub fn Lens.sight(l: Lens) -> Sight {
+    let dir = l.target.sub(l.eye).normalize()
+    let (side, up) = axes(dir, l.roll)
+    let view = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(side.x, up.x, -dir.x, 0.0f32),
+        pe_math.Vec4.new(side.y, up.y, -dir.y, 0.0f32),
+        pe_math.Vec4.new(side.z, up.z, -dir.z, 0.0f32),
+        pe_math.Vec4.new(-side.dot(l.eye), -up.dot(l.eye), dir.dot(l.eye), 1.0f32),
+    )
+    let angle = clamped(l.fov, 5.0f32, 155.0f32) * (std.f32.PI / 180.0f32)
+    let proj = perspective_reverse_rh(angle, l.width.to_f32() / l.height.to_f32(), l.near, l.far)
+    let right = side.scale(1.0f32 / proj.x_axis.x)
+    let above = up.scale(1.0f32 / proj.y_axis.y)
+    let origin = l.eye.extend(1.0f32)
+    let far_share = 1.0f32 / l.far
+    let inverse = pe_math.Mat4.from_cols(
+        right.extend(0.0f32),
+        above.extend(0.0f32),
+        origin.scale(1.0f32 / l.near - far_share),
+        dir.extend(0.0f32).add(origin.scale(far_share)),
+    )
+    Sight { clip: proj.mul_mat4(view), inverse, direction: dir, pixels: l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32)) }
+}
+
+/// The block for a picture that stands alone: nothing is carried over from a picture before it.
+pub fn still_frame(lens: Lens, sky: SkyLight, now: Conditions) -> FrameBlock {
+    let f = FrameBlock.new()
+    let s = lens.sight()
+    let (w, h) = (lens.width.to_f32(), lens.height.to_f32())
+    f.matrix(OFF_FRAME_CLIP, s.clip)
+    f.matrix(OFF_FRAME_PREVIOUS, s.clip)
+    f.matrix(OFF_FRAME_INV_CLIP, s.inverse)
+    f.row(OFF_FRAME_EYE, lens.eye.extend(lens.seconds))
+    f.row(OFF_FRAME_VIEW, lens.target.extend(lens.seconds))
+    f.row(OFF_FRAME_SUN, sky.sun)
+    f.row(OFF_FRAME_WEATHER, now.weather)
+    f.row(OFF_FRAME_GRADE, pe_math.Vec4.new(now.fog, now.exposure, 0.0f32, 0.0f32))
+    f.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(w, h, w, h))
+    f.row(OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
+    // The compact path is off, everything starts afresh, and no light bounces.
+    f.words(OFF_FRAME_SETTINGS, [0u32, 1u32, 0u32, 3u32])
+    f.row(OFF_FRAME_AUX, pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    f.row(OFF_FRAME_LAND, now.land)
+    f.row(OFF_FRAME_TRAIL, now.trail)
+    f.row(OFF_FRAME_LAKE, now.lake)
+    f.row(OFF_FRAME_SKY, pe_math.Vec4.new(0.0f32, 0.0f32, sky.ambient_gain, 0.0f32))
+    f.row(OFF_FRAME_ZENITH, sky.ambient.extend(1.0f32))
+    for i in 0u64..9u64 { f.row(OFF_FRAME_SKY_DIFFUSE + i * 16u64, sky.diffuse[i]) }
+    for i in 0u64..5u64 { f.row(OFF_FRAME_DISPLAY + i * 16u64, now.display[i]) }
+    f.row(OFF_FRAME_SOLAR, sky.solar)
+    f.row(OFF_FRAME_LUNAR, sky.lunar)
+    f.row(OFF_FRAME_DIRECT, sky.direct)
+    f.row(OFF_FRAME_AERIAL, sky.aerial)
+    f.row(OFF_FRAME_PREV_EYE, lens.eye.extend(0.0f32))
+    f.words(OFF_FRAME_SHADING, [2u32, 0u32, 0u32, 0u32])
+    f.words(OFF_FRAME_CASCADE, [2u32, 0u32, 0u32, 0u32])
+    f.row(OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
+    f.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(0.0f32))
+    f
+}

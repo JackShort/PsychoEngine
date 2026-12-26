@@ -1,0 +1,68 @@
+/// A picture of a scene from the graphics card, as tight RGBA rows.
+///
+/// The only way from a scene to pixels outside a window. A caller that cannot get the picture
+/// gets the reason, and never a stand-in.
+namespace pe_player_desktop
+
+pub struct SceneView {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    /// The graphics card, by the name that its driver gives
+    pub adapter: str
+    pub draws: u32
+    /// What the picture takes on the card
+    pub card_bytes: u64
+}
+
+/// The light of the sky for an environment, a weather and a height.
+pub fn sky_light(env: pe_atmosphere.SkyEnvironment, weather: pe_atmosphere.Weather, eye: pe_math.Vec3, seconds: f32) -> pe_render.SkyLight {
+    let solver = pe_atmosphere.SkySolver.new(.Standard)
+    let light = solver.illuminate(env, weather, eye, seconds, false)
+    let size = pe_atmosphere.SkyQuality.Standard.size()
+    let table = match solver.lookup {
+        .Some(found) => found.encode_rgba16f_bytes()
+        .None => Vec.new<u8>()
+    }
+    pe_render.SkyLight {
+        sun: light.sun, direct: light.direct, solar: light.solar, lunar: light.lunar, aerial: light.aerial,
+        ambient_gain: light.ambient_gain, ambient: light.ambient_color, diffuse: light.sky_diffuse,
+        table: move table, table_size: size,
+    }
+}
+
+/// What the driver said last, for a message.
+priv fn last_words(ctx: u64) -> str needs { pe.ffi.wgpu.WgpuRaw } {
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let n = pe.ffi.wgpu.WgpuRaw.context_last_error(ctx, mut out.items.slice_mut(0u64, 512u64))
+    if n == 0u64 { return "the driver gave no reason" }
+    std.text.from_utf8_lossy(out.view_of()[0u64..(if n < 512u64 { n } else { 512u64 })])
+}
+
+/// Draws the picture and waits for it.
+pub fn NativeGpuBackend.view_scene(mut b: NativeGpuBackend, picture: pe_render.Picture, limit_bytes: u64) -> Result<SceneView, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
+    let (width, height) = (picture.lens.width, picture.lens.height)
+    let keeper = pe_render.Keeper.new(width, height, limit_bytes)
+    if pe_render.try_picture(mut keeper, picture) is .Err(why) { return .Err("the picture could not be prepared: ${why}") }
+    let ctx = b.wgpu_ctx
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+    let report = pe.ffi.wgpu.PeWgpuExecReport.zero()
+    let status = pe.ffi.wgpu.WgpuRaw.execute_stream(ctx, keeper.dev.stream.cmds.view_of(), keeper.dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        return .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
+    }
+    let row = (width * 4u32 + 255u32) / 256u32 * 256u32
+    let size = row.to_u64() * height.to_u64()
+    let padded = Vec.filled<u8>(size, 0u8)
+    if pe.ffi.wgpu.WgpuRaw.take_readback(ctx, pe_render.PICTURE_READBACK, mut padded.items.slice_mut(0u64, size)) != size.to_i64() {
+        return .Err("the picture did not come back from the graphics card: ${last_words(ctx)}")
+    }
+    let tight = width.to_u64() * 4u64
+    let rgba = Vec.filled<u8>(tight * height.to_u64(), 0u8)
+    if !gpu.copy_rows(mut rgba.items.slice_mut(0u64, tight * height.to_u64()), tight, padded.view_of(), row.to_u64(), tight, height) {
+        return .Err("the rows of the picture could not be joined")
+    }
+    .Ok(SceneView { width, height, rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
+}

@@ -130,6 +130,12 @@ pub struct HeightFieldSpec {
     pub cm: Vec<i16>
 }
 
+/// A path across the ground, `width` metres wide.
+pub struct TrailSpec {
+    pub points: Vec<[f32; 2]>
+    pub width: f32
+}
+
 pub struct TerrainSpec {
     pub form: LandformSpec
     pub water: WaterKindSpec
@@ -143,6 +149,7 @@ pub struct TerrainSpec {
     pub turf_rgb: u32
     pub beach_rgb: u32
     pub water_level: f32
+    pub paths: Vec<TrailSpec>
     pub brushes: Vec<TerrainBrushSpec>
     pub field: Option<HeightFieldSpec>
 }
@@ -161,6 +168,7 @@ pub fn TerrainSpec.flat(elevation: f32) -> TerrainSpec {
         turf_rgb: 0x789741u32
         beach_rgb: 0xd8be81u32
         water_level: 0.0f32
+        paths: Vec.new<TrailSpec>()
         brushes: Vec.new<TerrainBrushSpec>()
         field: .None
     }
@@ -234,13 +242,31 @@ pub fn TerrainSpec.position(t: TerrainSpec, x: f32, z: f32) -> pe_math.Vec3 {
     pe_math.Vec3.new(x, t.height(x, z), z)
 }
 
+/// How far a place is from the middle of the nearest path, in half widths of that path.
 @deterministic
-pub fn TerrainSpec.sand_fraction(t: TerrainSpec, x: f32, z: f32, y: f32, k: f32) -> f32 {
-    match t.water {
-        .Dry => 0.0f32
-        .River => 1.0f32 - terrain_smooth(0.15f32, 2.2f32, terrain_channel(x, z) + k * 0.6f32)
-        .Sea => 1.0f32 - terrain_smooth(-0.35f32, 1.45f32, y - t.water_level - k * 0.45f32)
+pub fn TerrainSpec.road(t: TerrainSpec, x: f32, z: f32) -> f32 {
+    if t.form == .Valley { return terrain_road(x, z) }
+    let nearest = 1000000.0f32
+    for i in 0u64..t.paths.len() {
+        let width = t.paths[i].width
+        for k in 1u64..t.paths[i].points.len() {
+            let a = t.paths[i].points[k - 1u64]
+            let b = t.paths[i].points[k]
+            let (dx, dz) = (b[0u64] - a[0u64], b[1u64] - a[1u64])
+            let (qx, qz) = (x - a[0u64], z - a[1u64])
+            let along = pe_math.f32_clamp((qx * dx + qz * dz) / pe_math.f32_max(dx * dx + dz * dz, 0.0001f32), 0.0f32, 1.0f32)
+            let (ex, ez) = (x - (a[0u64] + dx * along), z - (a[1u64] + dz * along))
+            nearest = pe_math.f32_min(nearest, (ex * ex + ez * ez) * 4.0f32 / (width * width))
+        }
     }
+    std.f32.sqrt(nearest)
+}
+
+/// How much of the ground at a height `y` is the beach of a sea. `k` is the noise of the place.
+@deterministic
+pub fn TerrainSpec.sand_fraction(t: TerrainSpec, y: f32, k: f32) -> f32 {
+    if t.water != .Sea { return 0.0f32 }
+    1.0f32 - terrain_smooth(t.water_level + 0.04f32, t.water_level + 0.55f32, y + (k - 0.48f32) * 0.28f32)
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +308,7 @@ pub fn landscape_tile(
                 else if k < 0.61f32 { 0x8fa547u32 }
                 else { 0xb2aa4bu32 }
             let base_rgb = if far { shade(0x557745u32, 0.8f32 + 0.4f32 * k) } else { shade(grass, dice.f(0.95f32, 1.04f32)) }
-            let sand = t.sand_fraction(px, pz, pos.y, k)
+            let sand = t.sand_fraction(pos.y, k)
             let rgb: u32 = 0u32
             let mat_cls: u8 = MAT_GROUND
             let uv = pe_math.Vec2.zero()
@@ -292,7 +318,7 @@ pub fn landscape_tile(
             } else {
                 let col = tint(t.turf_rgb, t.beach_rgb, sand)
                 rgb = shade(col, 0.77f32 + 0.49f32 * k)
-                let pshare = pe_math.f32_min(terrain_road(px, pz) / PATH_REACH, 1.0f32)
+                let pshare = pe_math.f32_min(t.road(px, pz) / PATH_REACH, 1.0f32)
                 uv = pe_math.Vec2.new(pshare, sand)
             }
             let a = m.vert(pos, t.normal(px, pz), surface_mat(rgb, mat_cls), uv)
@@ -325,6 +351,46 @@ pub fn landscape_tile(
     g.add(m, id, 0u32, flags, 0u32)
 }
 
+/// Half the width in metres of the sheet around the origin, and the rings of coarser ground
+/// around it. Each ring doubles the width.
+priv const SHEET: f32 = 128.0f32
+priv const RINGS: u32 = 4u32
+
+/// The ground of a level without what grows on it: a fine sheet around the origin and a coarser
+/// one past it. Bodies stand on the ground wherever they go, so dry ground goes on in rings of
+/// tiles, each ring twice as wide and twice as coarse as the last. Around a sea it ends where
+/// the water takes over. The old valley draws its mountains instead, which are not here yet.
+@deterministic
+pub fn landscape_ground(t: TerrainSpec, compact: bool) -> Geometry {
+    let g = Geometry.new()
+    if t.form == .Void { return g }
+    let d = pe_math.Dice.new(t.seed)
+    let fine = if compact { 24u32 } else { 32u32 }
+    for j in -4i32..4i32 {
+        for i in -4i32..4i32 {
+            landscape_tile(t, mut g, i.to_f32() * 16.0f32, j.to_f32() * 16.0f32, 16.0f32, fine, 0u32, mut d, 1000u32)
+        }
+    }
+    for z in -4i32..4i32 {
+        for x in -4i32..4i32 {
+            if x >= -2i32 && x < 2i32 && z >= -2i32 && z < 2i32 { continue }
+            landscape_tile(t, mut g, x.to_f32() * 32.0f32, z.to_f32() * 32.0f32, 32.0f32, 21u32, SCENE_BACKDROP, mut d, 1000u32)
+        }
+    }
+    if t.form == .Valley || t.water != .Dry { return g }
+    let steps = if t.form == .Flat { 4u32 } else { 16u32 }
+    for ring in 0u32..RINGS {
+        let w = SHEET * (1u32 << ring).to_f32()
+        for z in -2i32..2i32 {
+            for x in -2i32..2i32 {
+                if x >= -1i32 && x < 1i32 && z >= -1i32 && z < 1i32 { continue }
+                landscape_tile(t, mut g, x.to_f32() * w, z.to_f32() * w, w, steps, SCENE_BACKDROP, mut d, 1000u32)
+            }
+        }
+    }
+    g
+}
+
 /// Generate fixed-lattice cell terrain tiles matching `crates/art/src/landscape/cells.rs`.
 @deterministic
 pub fn landscape_cell_ground(t: TerrainSpec, segments: u32, spacing: f32) -> Geometry {
@@ -348,9 +414,9 @@ pub fn landscape_cell_ground(t: TerrainSpec, segments: u32, spacing: f32) -> Geo
                     let k = terrain_noise(px * 0.085f32, pz * 0.085f32) * 0.4f32
                         + terrain_noise(px * 0.31f32, pz * 0.31f32) * 0.17f32
                         + terrain_noise(px * 0.035f32, pz * 0.035f32) * 0.38f32
-                    let sand = t.sand_fraction(px, pz, pt.y, k)
+                    let sand = t.sand_fraction(pt.y, k)
                     let color = shade(tint(t.turf_rgb, t.beach_rgb, sand), 0.77f32 + 0.49f32 * k)
-                    let uv = pe_math.Vec2.new(pe_math.f32_min(terrain_road(px, pz) / PATH_REACH, 1.0f32), sand)
+                    let uv = pe_math.Vec2.new(pe_math.f32_min(t.road(px, pz) / PATH_REACH, 1.0f32), sand)
                     let a = mesh.vert(pt, t.normal(px, pz), surface_mat(color, MAT_GROUND), uv)
                     if i > 0u32 && j > 0u32 {
                         mesh.face(a - edge - 2u32, a - 1u32, a, a - edge - 1u32)

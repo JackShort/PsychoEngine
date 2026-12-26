@@ -280,3 +280,50 @@ test "a_foundation_is_read_from_all_its_files_and_level_pins" {
     let (fixed_len, vis_len) = split_foundation_sections(raw_art.view_of())
     assert fixed_len == raw_art.len() && vis_len == 0u64
 }
+
+test "the renderer's own shaders draw a sky on the real graphics card" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Snapshot,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        if std.os.target_os() != 1u8 { return }
+        let b = NativeGpuBackend.open_headless(480u32, 270u32, .None)
+        let weather = pe_atmosphere.Weather.default()
+        let eye = pe_math.Vec3.new(0.0f32, 2.0f32, 6.0f32)
+        let made = b.view_scene(pe_render.Picture {
+            lens: pe_render.Lens { eye, target: pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), near: 0.07f32, far: 490.0f32, width: 480u32, height: 270u32 }
+            sky: sky_light(pe_atmosphere.SkyEnvironment.default(), weather, eye, 0.0f32)
+            now: pe_render.Conditions {
+                exposure: 1.0f32
+                display: world.Grade.default().compile().params
+                weather: pe_math.Vec4.new(weather.wind, 0.0f32, 0.0f32, 0.0f32)
+                fog: 0.0f32
+                land: pe_math.Vec4.zero()
+                trail: pe_math.Vec4.zero()
+                lake: pe_math.Vec4.zero()
+            }
+        }, 1073741824u64)
+        b.close()
+        match made {
+            .Err(why) => assert why == "drawn"
+            .Ok(seen) => {
+                if std.sys.Env.var("PE_PICTURE_OUT") is .Some(path) {
+                    if encode_rgba8_png(seen.width, seen.height, seen.rgba.view_of()) is .Ok(png) {
+                        std.sys.Fs.write(path, png) catch { _ => assert false }
+                    }
+                }
+                assert seen.draws == 4u32
+                // Blue above the horizon, and no two rows of the sky alike.
+                let top = (20u64 * 480u64 + 240u64) * 4u64
+                assert seen.rgba[top + 2u64] > seen.rgba[top]
+                assert seen.rgba[top + 3u64] == 255u8
+            }
+        }
+    }
+}

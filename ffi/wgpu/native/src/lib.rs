@@ -491,7 +491,7 @@ pub extern "C" fn pe_wgpu_broken_off_context_count(id: u64) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn pe_wgpu_broken_off_inject_for_test(id: u64, count: u32) {
-    if let Some(c) = context(id) {
-        broken_off::note(&c.broken_off, count);
-    }
+    // Without a card the loss still counts for the program.
+    let nowhere = std::sync::atomic::AtomicU32::new(0);
+    broken_off::note(context(id).as_ref().map_or(&nowhere, |c| &c.broken_off), count);
 }

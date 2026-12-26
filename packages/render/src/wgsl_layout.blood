@@ -1,0 +1,168 @@
+/// Where a shader expects each field of a struct in a buffer.
+///
+/// The offsets in `uniforms.blood` and `lighting.blood` are constants, because the renderer
+/// writes with them in every frame. A test compares each one with what this file reads from
+/// the shader, so that a field that is added in `global.wgsl` cannot move the others unnoticed.
+namespace pe_render
+
+@derive(Eq, Show)
+pub struct WgslField { pub name: str, pub offset: u64, pub size: u64 }
+
+@derive(Eq, Show)
+pub struct WgslStruct { pub fields: Vec<WgslField>, pub size: u64, pub align: u64 }
+
+/// The offset of a field, or none if the struct has no field of that name.
+pub fn WgslStruct.offset(s: WgslStruct, name: str) -> Option<u64> {
+    for i in 0u64..s.fields.len() {
+        if s.fields[i].name == name { return .Some(s.fields[i].offset) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct Extent { size: u64, align: u64 }
+
+priv fn place(text: str, mark: str) -> Option<u64> {
+    let at = text.find(mark) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn round_up(value: u64, step: u64) -> u64 { (value + step - 1u64) / step * step }
+
+/// The text without line comments and without white space, apart from one space behind a word
+/// that another word follows.
+priv fn squeezed(text: str) -> str {
+    let code = wgsl_strip_line_comments(text)
+    let out = Vec.with_capacity<u8>(code.len())
+    let gap = false
+    for i in 0u64..code.len() {
+        let b = code[i]
+        if wgsl_is_ws_byte(b) { gap = true; continue }
+        if gap && out.len() > 0u64 && wgsl_is_word_byte(b) && wgsl_is_word_byte(out[out.len() - 1u64]) { out.push(32u8) }
+        gap = false
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn number(text: str) -> Option<u64> {
+    let end = 0u64
+    let value = 0u64
+    while end < text.len && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+        value = value * 10u64 + (text.byte(end) - 48u8).to_u64()
+        end += 1u64
+    }
+    if end == 0u64 { .None } else { .Some(value) }
+}
+
+/// Size and alignment of a type, by the rules of the WGSL specification ("Memory Layout").
+priv fn extent(code: str, kind: str, depth: u32) -> Option<Extent> {
+    if depth > 8u32 { return .None }
+    if kind == "f32" || kind == "u32" || kind == "i32" { return .Some(Extent { size: 4u64, align: 4u64 }) }
+    if kind.starts_with("atomic<") { return .Some(Extent { size: 4u64, align: 4u64 }) }
+    if kind.starts_with("vec") && kind.len > 3u64 {
+        let n = (kind.byte(3u64) - 48u8).to_u64()
+        return .Some(Extent { size: n * 4u64, align: if n == 2u64 { 8u64 } else { 16u64 } })
+    }
+    if kind.starts_with("mat") && kind.len > 5u64 {
+        let columns = (kind.byte(3u64) - 48u8).to_u64()
+        let step = if kind.byte(5u64) == 50u8 { 8u64 } else { 16u64 }
+        return .Some(Extent { size: columns * step, align: step })
+    }
+    if kind.starts_with("array<") {
+        let inner = kind[6u64..kind.len - 1u64]
+        let comma = last_comma(inner)
+        if comma is .Some(at) {
+            let of = extent(code, inner[0u64..at], depth + 1u32)?
+            let count_text = inner[at + 1u64..inner.len]
+            let count = if number(count_text) is .Some(n) { n } else { named_number(code, count_text)? }
+            return .Some(Extent { size: round_up(of.size, of.align) * count, align: of.align })
+        }
+        // An array without a length ends its struct, and adds nothing to its size.
+        let of = extent(code, inner, depth + 1u32)?
+        return .Some(Extent { size: 0u64, align: of.align })
+    }
+    let made = layout_of(code, kind, depth + 1u32)?
+    .Some(Extent { size: made.size, align: made.align })
+}
+
+/// The comma that no angle bracket encloses.
+priv fn last_comma(text: str) -> Option<u64> {
+    let deep = 0i32
+    let found: Option<u64> = .None
+    for i in 0u64..text.len {
+        let b = text.byte(i)
+        if b == 60u8 { deep += 1i32 } else if b == 62u8 { deep -= 1i32 } else if b == 44u8 && deep == 0i32 { found = .Some(i) }
+    }
+    found
+}
+
+/// The value of `const NAME:u32=12u;` or `const NAME=12;`.
+priv fn named_number(code: str, name: str) -> Option<u64> {
+    for mark in ["const ${name}:u32=", "const ${name}="] {
+        if place(code, mark) is .Some(at) { return number(code[at + mark.len..code.len]) }
+    }
+    .None
+}
+
+priv fn layout_of(code: str, name: str, depth: u32) -> Option<WgslStruct> {
+    let mark = "struct ${name}{"
+    let begin = place(code, mark)? + mark.len
+    let fields = Vec.new<WgslField>()
+    let at = 0u64
+    let align = 1u64
+    let from = begin
+    let deep = 0i32
+    let i = begin
+    while i < code.len {
+        let b = code.byte(i)
+        if b == 60u8 { deep += 1i32 } else if b == 62u8 { deep -= 1i32 }
+        if (b == 44u8 && deep == 0i32) || b == 125u8 {
+            if i > from {
+                let field = code[from..i]
+                let colon = place(field, ":")?
+                let of = extent(code, field[colon + 1u64..field.len], depth)?
+                at = round_up(at, of.align)
+                fields.push(WgslField { name: field[0u64..colon].clone(), offset: at, size: of.size })
+                at += of.size
+                if of.align > align { align = of.align }
+            }
+            if b == 125u8 { return .Some(WgslStruct { fields: move fields, size: round_up(at, align), align: align }) }
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The layout of a struct that a shader's text declares. None if the text does not hold it, or
+/// if a field has a type that a buffer cannot hold.
+pub fn wgsl_struct_layout(text: str, name: str) -> Option<WgslStruct> { layout_of(squeezed(text), name, 0u32) }
+
+/// The text as `scripts/shader_texts.py` puts it into `shader_files.blood`: without line comments
+/// and the spaces before them. Block comments stay, because they mark where the renderer puts
+/// code, and so do the notes that begin with `oe:` or `pe-authoring-only:`.
+pub fn wgsl_bare(text: str) -> str {
+    let out = Vec.with_capacity<u8>(text.len)
+    let deep = 0u64
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        let next = if i + 1u64 < text.len { text.byte(i + 1u64) } else { 0u8 }
+        if b == 47u8 && next == 42u8 || deep > 0u64 && b == 42u8 && next == 47u8 {
+            deep = if b == 47u8 { deep + 1u64 } else { deep - 1u64 }
+            out.push(b)
+            out.push(next)
+            i += 2u64
+            continue
+        }
+        if b == 47u8 && next == 47u8 && deep == 0u64 && !text[i..text.len].starts_with("// oe:") && !text[i..text.len].starts_with("// pe-authoring-only:") {
+            while out.len() > 0u64 && out[out.len() - 1u64] == 32u8 { let _ = out.pop() catch { std.NotFound { .. } => 0u8 } }
+            while i < text.len && text.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

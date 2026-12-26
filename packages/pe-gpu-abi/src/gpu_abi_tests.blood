@@ -112,3 +112,82 @@ test "worker_prepare_tile_virtual_page_and_background_two_phase_abi" {
     assert out_bg[0u64] == 77u8 && out_bg[1u64] == 66u8 && out_bg[2u64] == 71u8 && out_bg[3u64] == 49u8
     assert out_bg[16u64] == 1u8 && out_bg[23u64] == 8u8
 }
+
+/// The words of the first operation `op`, without its header.
+priv fn words_of(cmds: [u32], op: u32) -> Vec<u32> {
+    let ip = 0u64
+    while ip < cmds.len() {
+        let words = (cmds[ip] >> 16u32).to_u64()
+        if (cmds[ip] & 0xffffu32) == op {
+            let out = Vec.new<u32>()
+            for k in 1u64..words { out.push(cmds[ip + k]) }
+            return move out
+        }
+        ip += words
+    }
+    Vec.new<u32>()
+}
+
+test "complete_descriptors_keep_every_field_on_the_stream" {
+    let d = GpuDevice.new(64u32, 64u32, 1u64)
+    let shader = d.create_shader_module("s", "fn a(){}")?
+    let layout = d.create_layout([
+        Slot.moving_buffer(0u32, STAGE_VERTEX, BIND_UNIFORM, 80u32),
+        Slot.texture(1u32, STAGE_FRAGMENT, SAMPLE_DEPTH, VIEW_CUBE_ARRAY),
+        Slot.storage_texture(2u32, STAGE_COMPUTE, STORE_WRITE, VIEW_3D, FMT_RGBA16FLOAT),
+        Slot.sampler(3u32, STAGE_FRAGMENT, SAMPLER_COMPARISON),
+    ])?
+    let l = words_of(d.stream.cmds.view_of(), OP_WIDE_LAYOUT)
+    assert l.len() == 26u64 && l[0u64] == layout.id && l[1u64] == 4u32
+    assert l[4u64] == BIND_UNIFORM && l[5u64] == 1u32 && l[6u64] == 80u32
+    assert l[10u64] == BIND_TEXTURE && l[11u64] == SAMPLE_DEPTH && l[12u64] == VIEW_CUBE_ARRAY
+    assert l[18u64] == FMT_RGBA16FLOAT && l[19u64] == VIEW_3D && l[23u64] == SAMPLER_COMPARISON
+
+    let shadow = d.create_image("shadow", ImageDesc {
+        width: 32u32, height: 32u32, layers: 6u32, format: FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT,
+    })?
+    let face = d.create_image_view(shadow, ViewDesc { dimension: VIEW_2D, layer: 4u32, layers: 1u32 })?
+    let v = words_of(d.stream.cmds.view_of(), OP_WIDE_VIEW)
+    assert v.len() == 10u64 && v[1u64] == shadow.id && v[2u64] == FMT_NONE && v[6u64] == REST && v[7u64] == 4u32 && v[8u64] == 1u32
+
+    let attributes = Vec.new<Attribute>()
+    attributes.push(Attribute { format: ATTR_FLOAT32X3, offset: 0u32, location: 5u32 })
+    let buffers = Vec.new<VertexLayout>()
+    buffers.push(VertexLayout { stride: 24u32, step: STEP_INSTANCE, attributes: move attributes })
+    let targets = Vec.new<Target>()
+    targets.push(Target { format: FMT_RGBA16FLOAT })
+    targets.push(Target { format: FMT_R32UINT, write: 1u32, blend: .Some(BLEND_REPLACE) })
+    let constants = Vec.new<Constant>()
+    constants.push(Constant { name: "SIZE", value: 1.5 })
+    let _ = d.create_wide_pipeline(PipelineDesc {
+        label: "p", vertex: shader, vertex_entry: "vs", buffers: move buffers,
+        fragment: .Some(shader), fragment_entry: "fs", fragment_constants: move constants, targets: move targets,
+        depth: .Some(DepthState { bias: -3i32, slope: 1.25f32 }), cull: CULL_BACK,
+    })?
+    let p = words_of(d.stream.cmds.view_of(), OP_WIDE_RENDER_PIPELINE)
+    // Id, layout and name, the two shaders with one constant, the shape, the depth with its two
+    // unused stencils, the samples, one buffer with one field, and two targets of which the
+    // second blends.
+    assert p.len() == 4u64 + 4u64 + 8u64 + 4u64 + 16u64 + 3u64 + 7u64 + 1u64 + 3u64 + 9u64
+    assert p[4u64] == shader.id && p[7u64] == 0u32 && p[8u64] == shader.id && p[11u64] == 1u32 && p[14u64] == 0u32 && p[15u64] == 0x3ff80000u32
+    assert p[18u64] == CULL_BACK && p[20u64] == FMT_DEPTH32FLOAT && p[22u64] == CMP_GREATER_EQUAL
+    assert p[33u64].to_i32() == -3i32 && std.f32.from_bits(p[34u64]) == 1.25f32
+    assert p[39u64] == 1u32 && p[41u64] == STEP_INSTANCE && p[45u64] == 5u32
+    assert p[46u64] == 2u32 && p[50u64] == FMT_R32UINT && p[52u64] == 1u32
+
+    let e = CommandEncoder.new()
+    e.begin_wide_pass("shade", [PassColor { view: face.id, load: LOAD_KEEP }], .Some(PassDepth { view: face.id, read_only: true }), PassExtra { clock: .Some(PassClock { queries: 9u32, begin: 2u32, end: 3u32 }) })
+    e.end_render_pass()
+    e.begin_wide_compute("count", .None)
+    e.end_compute_pass()
+    let before = d.stream.payload.len()
+    let _ = d.queue_submit(e)?
+    let r = words_of(d.stream.cmds.view_of(), OP_WIDE_RENDER_PASS)
+    assert r.len() == 3u64 + 8u64 + 4u64 + 3u64 + 3u64 + 1u64 && r[5u64] == 0u32 && r[11u64] == face.id && r[12u64] == 0u32
+    assert r[18u64] == 9u32 && r[20u64] == 3u32
+    // The name moved with the encoder's text to the end of what the device already held.
+    assert r[0u64].to_u64() >= before && d.stream.payload[r[0u64].to_u64()] == 115u8
+    let c = words_of(d.stream.cmds.view_of(), OP_WIDE_COMPUTE_PASS)
+    assert c.len() == 5u64 && d.stream.payload[c[0u64].to_u64()] == 99u8
+    assert validate_command_words(d.stream.cmds.view_of()) is .Some(n) && n == d.stream.cmd_count
+}

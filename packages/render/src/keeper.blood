@@ -1,0 +1,114 @@
+/// The one place where the renderer asks the graphics card for memory.
+///
+/// Every buffer and image has a purpose, so that a report can say what takes the memory, and a
+/// limit holds for all of them together. A request over the limit fails before the card sees it.
+namespace pe_render
+
+@derive(Copy, Eq, Show)
+pub enum Pool {
+    /// Surfaces, skies and noise
+    Textures
+    /// Vertices, instances and what finds them
+    Geometry
+    Shadows
+    /// Targets of the size of the picture, and small tables
+    Rest
+}
+
+priv fn Pool.slot(p: Pool) -> u64 {
+    match p {
+        .Textures => 0u64
+        .Geometry => 1u64
+        .Shadows => 2u64
+        .Rest => 3u64
+    }
+}
+
+@derive(Eq, Show)
+pub enum KeepError {
+    /// `label` wants more than is left under the limit
+    Full { label: str, wanted: u64, left: u64 }
+    /// A format whose size nobody entered in `block`
+    Format { label: str, format: u32 }
+}
+
+pub struct Keeper {
+    pub dev: pe_gpu_abi.GpuDevice
+    pub bytes: [u64; 4]
+    pub limit: u64
+}
+
+pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper {
+    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit }
+}
+
+pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
+
+priv fn Keeper.take(mut k: Keeper, pool: Pool, label: str, wanted: u64) fails { KeepError } {
+    let used = k.total()
+    let left = if k.limit > used { k.limit - used } else { 0u64 }
+    if wanted > left { fail .Full { label: label.clone(), wanted, left } }
+    k.bytes[pool.slot()] += wanted
+}
+
+/// Bytes of a block of a format, and how many texels a side it has.
+pub fn block(format: u32) -> Option<(u64, u32)> {
+    if format == pe_gpu_abi.FMT_R8UNORM { return .Some((1u64, 1u32)) }
+    if format == pe_gpu_abi.FMT_RG8UNORM || format == pe_gpu_abi.FMT_RG8UINT || format == pe_gpu_abi.FMT_R16FLOAT || format == pe_gpu_abi.FMT_R16UINT { return .Some((2u64, 1u32)) }
+    if format == pe_gpu_abi.FMT_RG32FLOAT || format == pe_gpu_abi.FMT_RG32UINT || format == pe_gpu_abi.FMT_RGBA16FLOAT || format == pe_gpu_abi.FMT_RGBA16UINT { return .Some((8u64, 1u32)) }
+    if format == pe_gpu_abi.FMT_RGBA32FLOAT || format == pe_gpu_abi.FMT_RGBA32UINT { return .Some((16u64, 1u32)) }
+    if format == pe_gpu_abi.FMT_BC7_RGBA_UNORM || format == pe_gpu_abi.FMT_ETC2_RGBA8_UNORM || format == pe_gpu_abi.FMT_ASTC_4X4_UNORM { return .Some((16u64, 4u32)) }
+    if format == pe_gpu_abi.FMT_R32FLOAT || format == pe_gpu_abi.FMT_R32UINT || format == pe_gpu_abi.FMT_R32SINT || format == pe_gpu_abi.FMT_RG16FLOAT
+        || format == pe_gpu_abi.FMT_RGBA8UNORM || format == pe_gpu_abi.FMT_RGBA8UNORM_SRGB || format == pe_gpu_abi.FMT_BGRA8UNORM || format == pe_gpu_abi.FMT_BGRA8UNORM_SRGB
+        || format == pe_gpu_abi.FMT_RGB10A2UNORM || format == pe_gpu_abi.FMT_RG11B10FLOAT || format == pe_gpu_abi.FMT_RGB9E5FLOAT || format == pe_gpu_abi.FMT_DEPTH32FLOAT { return .Some((4u64, 1u32)) }
+    .None
+}
+
+priv fn halved(size: u32, times: u32) -> u32 {
+    let n = size >> times
+    if n == 0u32 { 1u32 } else { n }
+}
+
+/// What an image takes with all its levels, layers and samples.
+pub fn image_bytes(desc: pe_gpu_abi.ImageDesc) -> Option<u64> {
+    let (bytes, side) = block(desc.format)?
+    let sum = 0u64
+    for level in 0u32..desc.mips {
+        let w = (halved(desc.width, level) + side - 1u32) / side
+        let h = (halved(desc.height, level) + side - 1u32) / side
+        let deep = if desc.dimension == pe_gpu_abi.TEX_3D { halved(desc.layers, level) } else { desc.layers }
+        sum += w.to_u64() * h.to_u64() * deep.to_u64() * bytes
+    }
+    .Some(sum * desc.samples.to_u64())
+}
+
+/// A buffer that the card can write to from the processor's side. A size of nothing still makes
+/// the smallest buffer that can be bound.
+pub fn Keeper.buffer(mut k: Keeper, pool: Pool, label: str, size: u64, usage: u32) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    let whole = (if size < 16u64 { 16u64 } else { size } + 3u64) / 4u64 * 4u64
+    k.take(pool, label, whole)?
+    k.dev.create_buffer(label, gpu.BufferDesc { size: whole, usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST) })?
+}
+
+/// A buffer with its first contents.
+pub fn Keeper.filled(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: [u8]) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    let made = k.buffer(pool, label, bytes.len(), usage)?
+    if bytes.len() > 0u64 {
+        let q = k.dev.queue()
+        q.write_buffer(mut k.dev, made, 0u32, bytes)?
+    }
+    made
+}
+
+pub fn Keeper.image(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.ImageDesc) -> pe_gpu_abi.Image fails { KeepError, pe_gpu_abi.AbiError } {
+    let Some(size) = image_bytes(desc) else { fail .Format { label: label.clone(), format: desc.format } }
+    k.take(pool, label, size)?
+    k.dev.create_image(label, desc)?
+}
+
+/// An image with the view of all of it.
+pub fn Keeper.seen(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.ImageDesc, dimension: u32) -> (pe_gpu_abi.Image, pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    let image = k.image(pool, label, desc)?
+    let view = k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension })?
+    (image, view)
+}

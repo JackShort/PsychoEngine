@@ -1,0 +1,141 @@
+/// Joins the shaders of the renderer into the texts that the graphics card compiles.
+///
+/// The files hold marks, `/*OE_...*/`, where a feature that a scene uses puts its code. A mark
+/// that is not there stops the build of the text: a feature would vanish without a word.
+namespace pe_render
+
+@derive(Eq, Show)
+pub enum ShaderError {
+    /// A mark that does not occur exactly as often as it should
+    Mark { mark: str, found: u64 }
+}
+
+/// What a scene asks of the forward shader beside what every scene has.
+@derive(Copy, Eq, Show)
+pub struct ForwardText {
+    /// Surfaces with more than 512 texels a side
+    pub detail: bool = false
+    /// Surfaces that arrive in tiles
+    pub tiles: bool = false
+    /// Cameras whose pictures appear on surfaces
+    pub pictures: bool = false
+}
+
+/// How a text is joined with the frame's declarations.
+@derive(Copy, Eq, Show)
+pub struct TextOptions {
+    /// The light of the scene: lamps, sun and traced rays
+    pub lighting: bool = false
+    pub half_floats: bool = false
+    /// Materials that a game writes may sample inside branches
+    pub any_uniformity: bool = false
+}
+
+priv const ALIASES: str = "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;"
+priv const HALF_ALIASES: str = "alias hp = f16;\nalias hp2 = vec2<f16>;\nalias hp3 = vec3<f16>;\nalias hp4 = vec4<f16>;"
+priv const UNIFORMITY: str = "diagnostic(off, derivative_uniformity);\n"
+
+/// Joins the parts, each on lines of its own.
+pub fn join_text(parts: [str]) -> str {
+    let size = 0u64
+    for i in 0u64..parts.len() { size += parts[i].len + 1u64 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+/// How often `mark` occurs.
+pub fn count_marks(text: str, mark: str) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while place(text[at..text.len], mark) is .Some(k) {
+        n += 1u64
+        at += k + mark.len
+    }
+    n
+}
+
+/// The text with `code` at each of the `times` places of `mark`.
+pub fn put_code(text: str, mark: str, code: str, times: u64) -> str fails { ShaderError } {
+    let found = count_marks(text, mark)
+    if found != times { fail .Mark { mark: mark.clone(), found } }
+    let out = std.bytes.Bytes.with_capacity(text.len + times * code.len)
+    let at = 0u64
+    while place(text[at..text.len], mark) is .Some(k) {
+        out.push_str(text[at..at + k])
+        out.push_str(code)
+        at += k + mark.len
+    }
+    out.push_str(text[at..text.len])
+    out.into_str_lossy()
+}
+
+pub fn native_local() -> str { join_text([WGSL_WORLD_LOCAL, WGSL_SOURCES, WGSL_TRACE_WALK]) }
+pub fn native_sun() -> str { join_text([WGSL_WORLD_SUN, WGSL_LIGHT, WGSL_AREA]) }
+
+/// A shader with everything that it may read: the frame, and the scene's light if it asks for it.
+pub fn linked_text(source: str, options: TextOptions) -> str fails { ShaderError } {
+    let head = "${if options.half_floats { "enable f16;\n" } else { "" }}${if options.any_uniformity { UNIFORMITY } else { "" }}${if options.half_floats { HALF_ALIASES } else { ALIASES }}"
+    // The parts without light stay as empty lines, so that line numbers agree with the Rust build.
+    let whole = if options.lighting {
+        join_text([head, WGSL_GLOBAL, native_local(), native_sun(), WGSL_TRACE, source.clone()])
+    } else {
+        join_text([head, WGSL_GLOBAL, "", "", "", source.clone()])
+    }
+    if !options.lighting || place(source, "fn baked_air(") is .None { return whole }
+    // Probes that a bake left through the air come before the live ones.
+    let pair = put_code(whole, "/*OE_BAKED_AIR_PAIR*/", "let own=baked_air(p,n,r);sum=LightPair(own.n*own.weight,own.r*own.weight,own.weight);rest-=own.weight;", 1u64)?
+    put_code(pair, "/*OE_BAKED_AIR*/", "let own=baked_air(p,n,n);sum=own.n*own.weight;rest-=own.weight;", 1u64)?
+}
+
+/// The shader that lights surfaces, with the features of a scene.
+pub fn forward_text(of: ForwardText) -> str fails { ShaderError } {
+    let text = WGSL_MAIN.clone()
+    if of.detail {
+        text = put_code(text, "/*OE_DETAIL_PAIR*/", DETAIL_PAIR, 1u64)?
+        text = put_code(text, "/*OE_MATERIAL_DETAIL*/", WGSL_MATERIAL_DETAIL, 1u64)?
+        text = put_code(text, "/*OE_DETAIL_COLOR*/", "if surfaces.layer[slot].x>512.{return detail_color(slot,p,lod);}", 1u64)?
+    }
+    if of.tiles {
+        text = put_code(text, "/*OE_MATERIAL_VIRTUAL*/", WGSL_MATERIAL_VIRTUAL, 1u64)?
+        text = put_code(text, "/*OE_VIRTUAL_COLOR*/", "if virtual_layer(slot){return virtual_color(slot,p,lod);}", 1u64)?
+        text = put_code(text, "/*OE_VIRTUAL_PAIR*/", "if virtual_layer(slot){return virtual_baked(slot,p,vec2f(span,0.),vec2f(0.,span));}", 1u64)?
+        text = put_code(text, "/*OE_VIRTUAL_GRAD*/", "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}", 1u64)?
+    }
+    if of.pictures {
+        text = put_code(text, "/*OE_RTT_DECL*/", "@group(0) @binding(52) var rtt_targets:texture_2d_array<f32>;\n@group(0) @binding(53) var rtt_sampler:sampler;", 1u64)?
+        text = put_code(text, "/*OE_RTT_SAMPLE*/", PICTURE_SAMPLE, 1u64)?
+    }
+    text
+}
+
+/// The shader of the whole picture: fog, bloom, anti-aliasing and what leaves for the screen.
+pub fn screen_text() -> str { join_text([native_local(), WGSL_AIR, WGSL_SCREEN]) }
+
+priv const DETAIL_PAIR: str = r#"if config.x>512.{
+        let layer=i32(u32(config.z)>>8u)*2;
+        if config.x==1024.{
+            tex=textureSampleLevel(tile_1024,tile_sampler,p,layer,lod);
+            nrm=textureSampleLevel(tile_1024,tile_sampler,p,layer+1,lod);
+        }else{
+            tex=textureSampleLevel(tile_2048,tile_sampler,p,layer,lod);
+            nrm=textureSampleLevel(tile_2048,tile_sampler,p,layer+1,lod);
+        }
+    }else"#
+
+priv const PICTURE_SAMPLE: str = r#"else if glow_slot<RTT_END{
+            let rtt_idx=glow_slot-RTT_FIRST;
+            direct=vec3f(0.);
+            gi=vec3f(0.);
+            if f.rtt.x!=rtt_idx+1u&&(f.rtt.y&(1u<<rtt_idx))!=0u{
+                let rtt_uv=clamp(v.uv,vec2f(0.),vec2f(1.));
+                let picture=textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt);
+                glow=v.dye.xyz*picture.rgb;
+                // Bits 16 to 31 say whose picture was drawn since the last frame.
+                // One that waits for its next turn is still until then.
+                picture_change=select(0.,picture.a,(f.rtt.y&(65536u<<rtt_idx))!=0u);
+            }
+        }"#

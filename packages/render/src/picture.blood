@@ -1,0 +1,235 @@
+/// Draws a picture with the renderer's own shaders.
+///
+/// Six passes: the sun's shadows near and far, then depth, surfaces and sky in one pass, and three
+/// over the whole picture that join light and air, resolve it, and turn it into what a screen
+/// shows. A resource that a shader names but this picture has no use for is as small as it may be.
+namespace pe_render
+
+/// The sky's table does not have the size that its description says.
+@derive(Eq, Show)
+pub struct TableError { pub bytes: u64, pub width: u32, pub height: u32 }
+
+/// What a picture shows, and from where.
+pub struct Picture {
+    pub lens: Lens
+    pub sky: SkyLight
+    pub now: Conditions
+}
+
+/// The number of the request that carries the finished picture, in rows of `gpu.RowLayout`.
+pub const PICTURE_READBACK: u32 = 1u32
+
+priv const HDR: u32 = pe_gpu_abi.FMT_RGBA16FLOAT
+priv const SEEN: u32 = gpu.TEX_SAMPLED
+priv const DRAWN: u32 = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+
+priv fn whole(binding: u32, buffer: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: buffer.id, offset: 0u32, size: 0u32 }
+}
+
+priv fn view(binding: u32, of: pe_gpu_abi.ImageView) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: of.id, offset: 0u32, size: 0u32 }
+}
+
+priv fn sampler(binding: u32, of: pe_gpu_abi.Sampler) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: of.id, offset: 0u32, size: 0u32 }
+}
+
+/// The samplers that all passes share.
+priv struct Samplers {
+    /// Between texels, up to the edge
+    smooth: pe_gpu_abi.Sampler
+    /// The same between levels, and around the edge
+    tile: pe_gpu_abi.Sampler
+    /// Whether a depth is nearer than the one in a map
+    nearer: pe_gpu_abi.Sampler
+}
+
+/// What stands in for a feature that a picture does not have.
+priv struct Blank {
+    probes: pe_gpu_abi.Buffer
+    nodes: pe_gpu_abi.Buffer
+    lamp_book: pe_gpu_abi.Buffer
+    lamp_tables: pe_gpu_abi.Buffer
+    flat: pe_gpu_abi.ImageView
+    layers: pe_gpu_abi.ImageView
+    volume: pe_gpu_abi.ImageView
+    numbers: pe_gpu_abi.ImageView
+    depths: pe_gpu_abi.ImageView
+    contact: pe_gpu_abi.ImageView
+}
+
+priv fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError } {
+    let image = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN }
+    let (_, flat) = k.seen(.Rest, "blank", image, pe_gpu_abi.VIEW_2D)?
+    let (_, layers) = k.seen(.Rest, "blank layers", image, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let (_, volume) = k.seen(.Rest, "blank volume", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN, dimension: pe_gpu_abi.TEX_3D }, pe_gpu_abi.VIEW_3D)?
+    let (_, numbers) = k.seen(.Rest, "blank numbers", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16UINT, usage: SEEN }, pe_gpu_abi.VIEW_2D)?
+    let (_, depths) = k.seen(.Rest, "blank depths", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DRAWN }, pe_gpu_abi.VIEW_2D_ARRAY)?
+    // The share of the sun that small gaps let through, of which 65535 is all.
+    let (lit, contact) = k.seen(.Rest, "blank contact", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32UINT, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    k.dev.write_image(lit, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, [255u8, 255u8, 0u8, 0u8])?
+    Blank {
+        probes: k.buffer(.Rest, "blank probes", 64u64, gpu.BUF_STORAGE)?
+        nodes: k.buffer(.Rest, "blank nodes", 48u64, gpu.BUF_STORAGE)?
+        lamp_book: k.buffer(.Rest, "blank lamp book", 44032u64, gpu.BUF_UNIFORM)?
+        lamp_tables: k.buffer(.Rest, "blank lamp tables", 10240u64, gpu.BUF_UNIFORM)?
+        flat: flat
+        layers: layers
+        volume: volume
+        numbers: numbers
+        depths: depths
+        contact: contact
+    }
+}
+
+priv fn Samplers.new(mut d: pe_gpu_abi.GpuDevice) -> Samplers fails { pe_gpu_abi.AbiError } {
+    let linear = pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR }
+    Samplers {
+        smooth: d.create_wide_sampler(linear)?
+        tile: d.create_wide_sampler(pe_gpu_abi.SamplerWide {
+            mag: pe_gpu_abi.LINEAR
+            min: pe_gpu_abi.LINEAR
+            mip: pe_gpu_abi.LINEAR
+            wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+        })?
+        nearer: d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL })?
+    }
+}
+
+/// A pipeline that covers the picture with one triangle.
+priv fn covering(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, entry: str, format: u32) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let targets = Vec.new<pe_gpu_abi.Target>()
+    targets.push(pe_gpu_abi.Target { format })
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: entry.clone(), vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: entry.clone(), targets: move targets,
+    })?
+}
+
+priv fn cover(mut e: pe_gpu_abi.CommandEncoder, name: str, pipeline: pe_gpu_abi.RenderPipeline, groups: [pe_gpu_abi.BindGroup], target: pe_gpu_abi.ImageView) {
+    e.begin_wide_pass(name, [pe_gpu_abi.PassColor { view: target.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(pipeline)
+    for i in 0u64..groups.len() { e.set_bind_group(pe_gpu_abi.PASS_RENDER, i.to_u32(), groups[i], []) }
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+/// What the picture is drawn into on its way.
+priv struct Canvas {
+    color: pe_gpu_abi.ImageView
+    motion: pe_gpu_abi.ImageView
+    depth: pe_gpu_abi.ImageView
+    composed: pe_gpu_abi.ImageView
+    resolved: pe_gpu_abi.ImageView
+    picture: pe_gpu_abi.Image
+    shown: pe_gpu_abi.ImageView
+}
+
+priv fn Canvas.new(mut k: Keeper, width: u32, height: u32) -> Canvas fails { KeepError, pe_gpu_abi.AbiError } {
+    let target = pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: DRAWN }
+    let (_, color) = k.seen(.Rest, "color", target, pe_gpu_abi.VIEW_2D)?
+    let (_, motion) = k.seen(.Rest, "motion", target, pe_gpu_abi.VIEW_2D)?
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (_, composed) = k.seen(.Rest, "water and particles", target, pe_gpu_abi.VIEW_2D)?
+    let (_, resolved) = k.seen(.Rest, "history A", target, pe_gpu_abi.VIEW_2D)?
+    let (picture, shown) = k.seen(.Rest, "picture", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC }, pe_gpu_abi.VIEW_2D)?
+    Canvas { color, motion, depth, composed, resolved, picture, shown }
+}
+
+/// The light of the scene, as every pass that lights something reads it.
+priv struct Light {
+    lamps: pe_gpu_abi.Buffer
+    cells: pe_gpu_abi.Buffer
+    shadows: pe_gpu_abi.ImageView
+    sky: pe_gpu_abi.ImageView
+}
+
+priv fn Light.new(mut k: Keeper, p: Picture) -> Light fails { KeepError, TableError, pe_gpu_abi.AbiError } {
+    let (width, height) = (p.sky.table_size[0u64], p.sky.table_size[1u64])
+    if p.sky.table.len() != width.to_u64() * height.to_u64() * 8u64 {
+        fail TableError { bytes: p.sky.table.len(), width, height }
+    }
+    let (image, sky) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
+    let (_, shadows) = k.seen(.Shadows, "sun shadows", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: DRAWN }, pe_gpu_abi.VIEW_2D_ARRAY)?
+    Light {
+        lamps: k.buffer(.Rest, "lamps", 64u64, gpu.BUF_STORAGE)?
+        cells: k.buffer(.Rest, "lamp cells", 16u64, gpu.BUF_STORAGE)?
+        shadows: shadows
+        sky: sky
+    }
+}
+
+/// Puts everything that draws the picture on the device's stream, and asks for its pixels.
+pub fn draw_picture(mut k: Keeper, p: Picture) fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+    let samplers = Samplers.new(mut k.dev)?
+    let blank = Blank.new(mut k)?
+    let light = Light.new(mut k, p)?
+    let canvas = Canvas.new(mut k, p.lens.width, p.lens.height)?
+    let frame = still_frame(p.lens, p.sky, p.now)
+    let uniform = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, frame.bytes.view_of())?
+    // Fixed exposure reads nothing from here.
+    let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE)?
+
+    let forward = k.dev.create_shader_module("visual and forward", linked_text(forward_text(ForwardText {})?, TextOptions { lighting: true })?)?
+    let screen = k.dev.create_shader_module("image formation", linked_text(screen_text(), TextOptions {})?)?
+
+    let sky_targets = Vec.new<pe_gpu_abi.Target>()
+    sky_targets.push(pe_gpu_abi.Target { format: HDR })
+    sky_targets.push(pe_gpu_abi.Target { format: HDR })
+    let sky = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "sky", vertex: forward, vertex_entry: "fullscreen", fragment: .Some(forward), fragment_entry: "sky", targets: move sky_targets,
+        depth: .Some(pe_gpu_abi.DepthState { write: false }),
+    })?
+    let sky_group = k.dev.create_bind_group(sky.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, uniform), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
+
+    let compose = covering(mut k.dev, screen, "compose_lit", HDR)?
+    let compose_group = k.dev.create_bind_group(compose.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(0u32, uniform), view(1u32, canvas.color), view(2u32, canvas.motion), view(3u32, canvas.depth), sampler(4u32, samplers.smooth),
+        view(7u32, blank.contact), view(8u32, light.shadows), whole(26u32, blank.probes), view(22u32, light.sky), sampler(23u32, samplers.tile),
+        whole(28u32, light.lamps), whole(29u32, light.cells), whole(13u32, blank.nodes), view(31u32, blank.volume), view(33u32, blank.depths),
+        whole(44u32, blank.lamp_book), view(45u32, blank.layers), whole(46u32, blank.lamp_tables), view(47u32, blank.flat),
+        view(48u32, blank.flat), view(49u32, blank.flat), sampler(34u32, samplers.nearer),
+    ])?
+    let compose_more = k.dev.create_bind_group(compose.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, blank.numbers), view(1u32, blank.flat), view(2u32, blank.flat)])?
+    let resolve = covering(mut k.dev, screen, "spatial_resolve", HDR)?
+    let resolve_group = k.dev.create_bind_group(resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, uniform), view(1u32, canvas.composed), sampler(4u32, samplers.smooth)])?
+    let present = covering(mut k.dev, screen, "present", pe_gpu_abi.FMT_RGBA8UNORM)?
+    let present_group = k.dev.create_bind_group(present.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(0u32, uniform), view(1u32, canvas.resolved), sampler(4u32, samplers.smooth), view(6u32, blank.flat), view(10u32, blank.flat),
+        whole(15u32, exposure), view(19u32, blank.flat), view(20u32, blank.flat),
+    ])?
+
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_pass("sky and forward", [pe_gpu_abi.PassColor { view: canvas.color.id }, pe_gpu_abi.PassColor { view: canvas.motion.id }], .Some(pe_gpu_abi.PassDepth { view: canvas.depth.id }), pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(sky)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+    cover(mut e, "compose", compose, [compose_group, compose_more], canvas.composed)
+    cover(mut e, "spatial resolve", resolve, [resolve_group], canvas.resolved)
+    cover(mut e, "present", present, [present_group], canvas.shown)
+
+    let row_bytes = (p.lens.width * 4u32 + 255u32) / 256u32 * 256u32
+    let size = row_bytes.to_u64() * p.lens.height.to_u64()
+    let pixels = k.buffer(.Rest, "picture pixels", size, gpu.BUF_MAP_READ)?
+    e.copy_image(
+        .Image { image: canvas.picture.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: pixels.id, offset: 0u32, row_bytes, rows: p.lens.height },
+        [p.lens.width, p.lens.height, 1u32],
+    )
+    e.request_readback(PICTURE_READBACK, pixels, 0u32, size.to_u32())
+    let _ = k.dev.queue_submit(e)?
+}
+
+/// `draw_picture` with its failure in words.
+pub fn try_picture(mut k: Keeper, p: Picture) -> Result<(), str> {
+    draw_picture(mut k, p) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        TableError { bytes, width, height } => return .Err("the table of the sky has ${bytes} bytes, which is not ${width} by ${height}")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(())
+}

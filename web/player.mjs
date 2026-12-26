@@ -53,7 +53,29 @@ export const OP = Object.freeze({
   // Async & diagnostics (35..=36)
   ERROR_SCOPE: 35,
   MAP_ASYNC: 36,
+  // Complete descriptors (40..=65), written by packages/pe-gpu-abi/src/wide.blood and lists.blood.
+  // 37 to 39 are free. Ray queries (54, 55, 66, 67) and lists from several threads (64) are native only.
+  WIDE_TEXTURE: 40,
+  WIDE_VIEW: 41,
+  WIDE_SAMPLER: 42,
+  WIDE_LAYOUT: 43,
+  WIDE_RENDER_PASS: 44,
+  WIDE_COMPUTE_PASS: 45,
+  IMAGE_TO_BUFFER: 46,
+  BUFFER_TO_IMAGE: 47,
+  IMAGE_TO_IMAGE: 48,
+  MULTI_DRAW_INDIRECT: 49,
+  DISPATCH_INDIRECT: 50,
+  BLEND_CONSTANT: 51,
+  STENCIL_REFERENCE: 52,
+  OCCLUSION_QUERY: 53,
+  WIDE_RENDER_PIPELINE: 60,
+  WIDE_COMPUTE_PIPELINE: 61,
+  WIDE_WRITE_TEXTURE: 62,
+  SUBMIT_UNSEEN: 63,
+  READBACK_LATER: 65,
 })
+const WIDE_OPS = new Set(Object.values(OP).filter((op) => op > OPCODE_COUNT))
 
 export const FORMATS = Object.freeze([
   'bgra8unorm',       // 0: swapchain default
@@ -67,6 +89,18 @@ export const FORMATS = Object.freeze([
   'rgba16float',      // 8
   'rgba32float',      // 9
   'depth32float',     // 10
+  // 11 to 35: the same numbers as `format` in ffi/wgpu/native/src/codes.rs
+  ...'r32uint r32float r32sint rg32uint rg32float rgba32uint rgba16uint rg8unorm rg16float rgb9e5ufloat '
+    .concat('r8uint r16uint rg16uint rgba8uint rgba8snorm rgb10a2unorm rg11b10ufloat depth24plus depth16unorm ')
+    .concat('depth32float-stencil8 stencil8 r8snorm rg8snorm rgba16sint rgba32sint').split(' '),
+  , , , ,
+  // 40 to 48, 50 to 55 and 60 to 65: compressed
+  ...'bc1-rgba-unorm bc1-rgba-unorm-srgb bc3-rgba-unorm bc3-rgba-unorm-srgb bc4-r-unorm bc5-rg-unorm '
+    .concat('bc6h-rgb-ufloat bc7-rgba-unorm bc7-rgba-unorm-srgb').split(' '),
+  ,
+  ...'etc2-rgb8unorm etc2-rgb8unorm-srgb etc2-rgba8unorm etc2-rgba8unorm-srgb eac-r11unorm eac-rg11unorm'.split(' '),
+  , , , ,
+  ...'astc-4x4-unorm astc-4x4-unorm-srgb astc-6x6-unorm astc-6x6-unorm-srgb astc-8x8-unorm astc-8x8-unorm-srgb'.split(' '),
 ])
 
 const ADDRESS_MODES = ['clamp-to-edge', 'repeat', 'mirror-repeat']
@@ -75,7 +109,29 @@ const CULL_MODES = ['none', 'front', 'back']
 const COMPARE_OPS = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always']
 const ERROR_FILTERS = ['validation', 'out-of-memory', 'internal']
 const QUERY_TYPES = ['occlusion', 'timestamp']
-const VIEW_DIMS = ['2d', '2d-array', 'cube', '3d']
+const VIEW_DIMS = ['2d', '2d-array', 'cube', 'cube-array', '3d', '1d']
+
+// Names for the other numbers of the wide operations, as in ffi/wgpu/native/src/codes.rs.
+const NONE = 0xff
+const W = Object.freeze({
+  attribute: [, ...'uint8x2 uint8x4 unorm8x2 unorm8x4 snorm8x4 uint16x2 uint16x4 unorm16x2 unorm16x4 snorm16x2 snorm16x4 float16x2 '
+    .concat('float16x4 float32 float32x2 float32x3 float32x4 uint32 uint32x2 uint32x3 uint32x4 sint32 sint32x2 sint32x4 ')
+    .concat('unorm10-10-10-2 sint16x2 sint16x4 sint8x4').split(' ')],
+  factor: 'zero one src one-minus-src src-alpha one-minus-src-alpha dst one-minus-dst dst-alpha one-minus-dst-alpha '
+    .concat('src-alpha-saturated constant one-minus-constant').split(' '),
+  blend: ['add', 'subtract', 'reverse-subtract', 'min', 'max'],
+  stencil: 'keep zero replace invert increment-clamp decrement-clamp increment-wrap decrement-wrap'.split(' '),
+  dimension: ['1d', '2d', '3d'],
+  aspect: ['all', 'depth-only', 'stencil-only'],
+  buffer: [, 'uniform', 'storage', 'read-only-storage'],
+  sampler: ['filtering', 'non-filtering', 'comparison'],
+  sample: ['float', 'unfilterable-float', 'depth', 'sint', 'uint'],
+  access: ['write-only', 'read-only', 'read-write'],
+  topology: ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'],
+  front: ['ccw', 'cw'],
+  step: ['vertex', 'instance'],
+  load: [, 'load', 'clear'],
+})
 
 let _decoder = null
 let _encoder = null
@@ -466,6 +522,221 @@ export function createGpuDriver(device, options = {}) {
     return len === 0 ? '' : getDecoder().decode(new Uint8Array(buf, payBase + off, len))
   }
 
+  // One operation from 40 on. Reads its words in the order in which packages/pe-gpu-abi/src/wide.blood
+  // writes them; ffi/wgpu/native/src/stream.rs reads the same.
+  function wide(op, at, end, cmds, f32, buf, payBase, passes) {
+    const u = () => {
+      if (at >= end) throw new Error(`GPU operation ${op} ends early`)
+      return cmds[at++]
+    }
+    const f = () => { u(); return f32[at - 1] }
+    const text = () => { const off = u(); return readStr(buf, payBase, off, u()) }
+    const name = (table, code) => {
+      const found = table[code]
+      if (found === undefined) throw new Error(`GPU operation ${op} holds an unknown code ${code}`)
+      return found
+    }
+    const format = (code) => (code === 0 ? preferredFormat : name(FORMATS, code))
+    const rest = (n) => n || undefined
+    const constants = () => {
+      const out = {}
+      for (let n = u(); n > 0; n--) {
+        const key = text()
+        const bits = new Uint32Array([u(), u()])
+        out[key] = new Float64Array(bits.buffer)[0]
+      }
+      return out
+    }
+    const place = (n) => (n === 0xffffffff ? undefined : n)
+    const clock = () => {
+      const querySet = resources.get(u())
+      const beginningOfPassWriteIndex = place(u()), endOfPassWriteIndex = place(u())
+      return querySet ? { timestampWrites: { querySet, beginningOfPassWriteIndex, endOfPassWriteIndex } } : {}
+    }
+    const size = () => ({ width: u(), height: u(), depthOrArrayLayers: u() || 1 })
+    const origin = () => ({ x: u(), y: u(), z: u() })
+    const image = () => ({ texture: resources.get(u()), mipLevel: u(), origin: origin() })
+    const texels = () => ({ buffer: resources.get(u()), offset: u(), bytesPerRow: rest(u()), rowsPerImage: rest(u()) })
+    const color = () => ({ r: f(), g: f(), b: f(), a: f() })
+    switch (op) {
+      case OP.WIDE_TEXTURE: {
+        const id = u()
+        resources.set(id, device.createTexture({
+          size: size(), mipLevelCount: u() || 1, sampleCount: u() || 1, format: format(u()), usage: u(),
+          dimension: name(W.dimension, u()), label: text(),
+        }))
+        return
+      }
+      case OP.WIDE_VIEW: {
+        const id = u(), texture = resources.get(u()), code = u()
+        resources.set(id, texture.createView({
+          format: code === NONE ? undefined : format(code), dimension: VIEW_DIMS[u()], aspect: name(W.aspect, u()),
+          baseMipLevel: u(), mipLevelCount: rest(u()), baseArrayLayer: u(), arrayLayerCount: rest(u()), usage: rest(u()),
+        }))
+        return
+      }
+      case OP.WIDE_SAMPLER: {
+        const id = u()
+        resources.set(id, device.createSampler({
+          addressModeU: name(ADDRESS_MODES, u()), addressModeV: name(ADDRESS_MODES, u()), addressModeW: name(ADDRESS_MODES, u()),
+          magFilter: name(FILTER_MODES, u()), minFilter: name(FILTER_MODES, u()), mipmapFilter: name(FILTER_MODES, u()),
+          lodMinClamp: f(), lodMaxClamp: f(), compare: COMPARE_OPS[u()], maxAnisotropy: u() || 1,
+        }))
+        return
+      }
+      case OP.WIDE_LAYOUT: {
+        const id = u(), entries = []
+        for (let n = u(); n > 0; n--) {
+          const entry = { binding: u(), visibility: u() }
+          const kind = u(), a = u(), b = u(), c = u()
+          if (kind <= 3) entry.buffer = { type: name(W.buffer, kind), hasDynamicOffset: a === 1, minBindingSize: b }
+          else if (kind === 4) entry.sampler = { type: name(W.sampler, a) }
+          else if (kind === 5) entry.texture = { sampleType: name(W.sample, a), viewDimension: name(VIEW_DIMS, b), multisampled: c === 1 }
+          else if (kind === 6) entry.storageTexture = { access: name(W.access, a), format: format(b), viewDimension: name(VIEW_DIMS, c) }
+          else throw new Error(`A browser has no binding of kind ${kind}`)
+          entries.push(entry)
+        }
+        resources.set(id, device.createBindGroupLayout({ entries }))
+        return
+      }
+      case OP.WIDE_RENDER_PIPELINE: {
+        const id = u(), layout = u()
+        const desc = { layout: layout ? resources.get(layout) : 'auto', label: text() }
+        const stage = () => ({ module: resources.get(u()), entryPoint: text(), constants: constants() })
+        desc.vertex = { ...stage(), buffers: [] }
+        const fragment = stage()
+        desc.primitive = { topology: name(W.topology, u()), frontFace: name(W.front, u()), cullMode: name(CULL_MODES, u()), unclippedDepth: u() === 1 }
+        const depth = u()
+        if (depth !== NONE) {
+          const face = () => ({ compare: name(COMPARE_OPS, u()), failOp: name(W.stencil, u()), depthFailOp: name(W.stencil, u()), passOp: name(W.stencil, u()) })
+          desc.depthStencil = {
+            format: format(depth), depthWriteEnabled: u() === 1, depthCompare: COMPARE_OPS[u()], stencilFront: face(), stencilBack: face(),
+            stencilReadMask: u(), stencilWriteMask: u(), depthBias: u() | 0, depthBiasSlopeScale: f(), depthBiasClamp: f(),
+          }
+        }
+        desc.multisample = { count: u() || 1, mask: u(), alphaToCoverageEnabled: u() === 1 }
+        for (let n = u(); n > 0; n--) {
+          const slot = { arrayStride: u(), stepMode: name(W.step, u()), attributes: [] }
+          for (let k = u(); k > 0; k--) slot.attributes.push({ format: name(W.attribute, u()), offset: u(), shaderLocation: u() })
+          desc.vertex.buffers.push(slot.arrayStride || slot.attributes.length ? slot : null)
+        }
+        fragment.targets = []
+        const part = () => ({ srcFactor: name(W.factor, u()), dstFactor: name(W.factor, u()), operation: name(W.blend, u()) })
+        for (let n = u(); n > 0; n--) {
+          const code = u()
+          if (code === NONE) { fragment.targets.push(null); continue }
+          const target = { format: format(code), writeMask: u() }
+          if (u()) target.blend = { color: part(), alpha: part() }
+          fragment.targets.push(target)
+        }
+        if (fragment.module) desc.fragment = fragment
+        makePipeline(id, desc, 'createRenderPipeline')
+        return
+      }
+      case OP.WIDE_COMPUTE_PIPELINE: {
+        const id = u(), layout = u()
+        makePipeline(id, {
+          layout: layout ? resources.get(layout) : 'auto',
+          compute: { module: resources.get(u()), entryPoint: text(), constants: constants() },
+          label: text(),
+        }, 'createComputePipeline')
+        return
+      }
+      case OP.WIDE_RENDER_PASS: {
+        const desc = { label: text(), colorAttachments: [] }
+        for (let n = u(); n > 0; n--) {
+          const view = u(), resolve = u()
+          const target = { loadOp: u() === 1 ? 'clear' : 'load', storeOp: u() === 1 ? 'store' : 'discard', clearValue: color() }
+          if (resolve) target.resolveTarget = resources.get(resolve)
+          if (view !== 0xffffffff) target.view = view ? resources.get(view) : getSwapchainView()
+          desc.colorAttachments.push(target.view ? target : null)
+        }
+        const view = resources.get(u()), depthLoad = u(), depthStore = u(), depthClearValue = f()
+        const stencilLoad = u(), stencilStore = u(), stencilClearValue = u()
+        if (view) {
+          const depth = { view, depthClearValue, stencilClearValue }
+          if (depthLoad) Object.assign(depth, { depthLoadOp: name(W.load, depthLoad), depthStoreOp: depthStore ? 'store' : 'discard' })
+          else depth.depthReadOnly = true
+          if (stencilLoad) Object.assign(depth, { stencilLoadOp: name(W.load, stencilLoad), stencilStoreOp: stencilStore ? 'store' : 'discard' })
+          desc.depthStencilAttachment = depth
+        }
+        Object.assign(desc, clock())
+        const occlusion = resources.get(u())
+        if (occlusion) desc.occlusionQuerySet = occlusion
+        passes.render = passes.encoder().beginRenderPass(desc)
+        return
+      }
+      case OP.WIDE_COMPUTE_PASS:
+        passes.compute = passes.encoder().beginComputePass({ label: text(), ...clock() })
+        return
+      case OP.IMAGE_TO_BUFFER: {
+        const from = image(), extent = size()
+        from.aspect = name(W.aspect, u())
+        passes.encoder().copyTextureToBuffer(from, texels(), extent)
+        return
+      }
+      case OP.BUFFER_TO_IMAGE: {
+        const from = texels(), to = image(), extent = size()
+        to.aspect = name(W.aspect, u())
+        passes.encoder().copyBufferToTexture(from, to, extent)
+        return
+      }
+      case OP.IMAGE_TO_IMAGE:
+        passes.encoder().copyTextureToTexture(image(), image(), size())
+        return
+      case OP.MULTI_DRAW_INDIRECT: {
+        const indexed = u() !== 0, buffer = resources.get(u()), from = u(), n = u()
+        for (let i = 0; i < n; i++) {
+          if (indexed) passes.render.drawIndexedIndirect(buffer, from + i * 20)
+          else passes.render.drawIndirect(buffer, from + i * 16)
+        }
+        return
+      }
+      case OP.DISPATCH_INDIRECT:
+        passes.compute.dispatchWorkgroupsIndirect(resources.get(u()), u())
+        return
+      case OP.BLEND_CONSTANT:
+        passes.render.setBlendConstant(color())
+        return
+      case OP.STENCIL_REFERENCE:
+        passes.render.setStencilReference(u())
+        return
+      case OP.OCCLUSION_QUERY: {
+        const begins = u() === 1, at = u()
+        if (begins) passes.render.beginOcclusionQuery(at)
+        else passes.render.endOcclusionQuery()
+        return
+      }
+      case OP.WIDE_WRITE_TEXTURE: {
+        const to = image(), extent = size(), bytesPerRow = rest(u()), rowsPerImage = rest(u())
+        to.aspect = name(W.aspect, u())
+        const off = u()
+        device.queue.writeTexture(to, new Uint8Array(buf, payBase + off, u()), { offset: 0, bytesPerRow, rowsPerImage }, extent)
+        return
+      }
+      case OP.SUBMIT_UNSEEN:
+        passes.submit()
+        return
+      case OP.READBACK_LATER:
+        pendingReadbacks.push({ reqId: u(), buffer: resources.get(u()), offset: u(), size: u() })
+        return
+      default:
+        throw new Error(`Unhandled WebGPU opcode ${op}`)
+    }
+  }
+
+  function makePipeline(id, desc, how) {
+    if (!options.useAsyncPipelines || typeof device[`${how}Async`] !== 'function') {
+      resources.set(id, device[how](desc))
+      return
+    }
+    pendingPipelines.set(id, device[`${how}Async`](desc).then((made) => {
+      resources.set(id, made)
+      pendingPipelines.delete(id)
+      return made
+    }))
+  }
+
   function replayStream(header, cmds, f32, payloadU8, buf, payBase) {
     let encoderObj = null
     let computePass = null
@@ -478,7 +749,7 @@ export function createGpuDriver(device, options = {}) {
       const word0 = cmds[ip]
       const op = word0 & 0xffff
       const words = word0 >>> 16
-      if (op === 0 || op > OPCODE_COUNT || words === 0 || ip + words > cmdWords) {
+      if (op === 0 || (op > OPCODE_COUNT && !WIDE_OPS.has(op)) || words === 0 || ip + words > cmdWords) {
         throw new Error(`Malformed GPU command packet at word ${ip} (op=${op}, words=${words})`)
       }
       seenOpcodes.add(op)
@@ -752,7 +1023,7 @@ export function createGpuDriver(device, options = {}) {
         }
         case OP.CLEAR_BUFFER: {
           encoderObj ??= device.createCommandEncoder()
-          encoderObj.clearBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3])
+          encoderObj.clearBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3] || undefined)
           break
         }
         case OP.RESOLVE_QUERY_SET: {
@@ -782,11 +1053,11 @@ export function createGpuDriver(device, options = {}) {
           break
         }
         case OP.SET_VERTEX_BUFFER: {
-          renderPass.setVertexBuffer(cmds[ip + 1], resources.get(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4])
+          renderPass.setVertexBuffer(cmds[ip + 1], resources.get(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4] || undefined)
           break
         }
         case OP.SET_INDEX_BUFFER: {
-          renderPass.setIndexBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2] ? 'uint32' : 'uint16', cmds[ip + 3], cmds[ip + 4])
+          renderPass.setIndexBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2] ? 'uint32' : 'uint16', cmds[ip + 3], cmds[ip + 4] || undefined)
           break
         }
         case OP.SET_VIEWPORT: {
@@ -832,8 +1103,15 @@ export function createGpuDriver(device, options = {}) {
           pendingReadbacks.push({ reqId, buffer: bufObj, offset, size })
           break
         }
-        default:
-          throw new Error(`Unhandled WebGPU opcode ${op}`)
+        default: {
+          const passes = {
+            encoder: () => (encoderObj ??= device.createCommandEncoder()), render: renderPass, compute: computePass,
+            submit: () => { if (encoderObj) device.queue.submit([encoderObj.finish()]); encoderObj = null },
+          }
+          wide(op, ip + 1, ip + words, cmds, f32, buf, payBase, passes)
+          renderPass = passes.render
+          computePass = passes.compute
+        }
       }
       ip += words
     }
