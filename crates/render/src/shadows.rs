@@ -489,7 +489,7 @@ pub struct Plan {
     pub detail: Detail,
     look: Look,
     /// The static casters of this frame by where they stand.
-    nearby: crate::nearby::Nearby,
+    nearby: crate::nearby::Spheres,
     /// Faces drawn again this frame for other detail alone, and the last
     /// frame that did so.
     pub refreshed: usize,
