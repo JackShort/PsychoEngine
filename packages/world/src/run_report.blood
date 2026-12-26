@@ -1,0 +1,133 @@
+/// What somebody who looks at a running game asks about it, as JSON with the names of `main`
+/// (`crates/world/src/arcade/rows.rs`). None of it changes the game. And the same game once more, to
+/// play it beside the first one.
+namespace world
+
+/// How an actor is shown now. Nothing if there is no such actor or if it has no pose.
+pub fn Arcade.shown_json(a: Arcade, id: str) -> Option<str> {
+    let .Some(pose) = a.poses.get_view(id) else { return .None }
+    let jb = JsonBuf.with_capacity(256u64)
+    push_actor_pose_json(mut jb, pose, pose.seconds)
+    .Some(jb.into_str())
+}
+
+/// Where the body of an actor is, how it moves and what it weighs. Nothing if it has none.
+pub fn Arcade.body_json(a: Arcade, id: str) -> Option<str> {
+    let w = a.physics
+    let (found, at) = w.find_body(id)
+    if !found { return .None }
+    let e = w.entries[at]
+    let jb = JsonBuf.with_capacity(512u64)
+    push_pose_json(mut jb, e.pose)
+    let pose = jb.into_str()
+    let out = JsonBuf.with_capacity(pose.len() + 256u64)
+    out.push_raw(pose[0u64..pose.len() - 1u64])
+    out.push_raw(",\"mass\":")
+    out.push_f32(e.body.mass)
+    out.push_raw(",\"inertia\":")
+    out.push_f32_3(w.principal_inertia(id) ?? [0.0f32, 0.0f32, 0.0f32])
+    out.push_raw(",\"inertiaOrientation\":")
+    out.push_f32_4(w.principal_orientation(id) ?? IDENTITY_QUAT)
+    out.push_raw(",\"centerOfMass\":")
+    out.push_f32_3(e.body.center_of_mass)
+    out.push_raw(",\"worldCenterOfMass\":")
+    out.push_f32_3(w.center_of_mass(id) ?? [0.0f32, 0.0f32, 0.0f32])
+    out.push_raw(",\"autoInertia\":")
+    out.push_bool(e.body.inertia is .None)
+    out.push_byte(125u8)
+    .Some(out.into_str())
+}
+
+/// The contacts of the last tick
+pub fn Arcade.contacts_json(a: Arcade) -> str {
+    let events = a.physics.events.view_of()
+    let jb = JsonBuf.with_capacity(16u64 + events.len() * 256u64)
+    jb.push_byte(91u8)
+    for i in 0u64..events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_contact_event_json(mut jb, events[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+pub fn Arcade.camera_json(a: Arcade) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    push_lens_json(mut jb, a.camera)
+    jb.into_str()
+}
+
+/// The controls that do not rest, from -1 to 1
+pub fn Arcade.controls_json(a: Arcade) -> str {
+    let jb = JsonBuf.with_capacity(64u64)
+    a.controls.push_shares(mut jb)
+    jb.into_str()
+}
+
+/// How a game ended, or `null` while it goes on
+pub fn SimState.outcome_json(s: SimState) -> str {
+    let .Some(end) = s.result else { return "null" }
+    let jb = JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"winner\":")
+    match end.winner { .Some(w) => jb.push_u64(w.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"reason\":")
+    jb.push_str(end.reason)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(end.tick)
+    jb.push_raw(",\"active\":[")
+    for i in 0u64..end.active.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u64(end.active[i])
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// The same run at its start, with all its inputs and its recorded future. Whoever plays it sees every
+/// tick once more, and this run stays where it is.
+pub fn Run.at_start<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<Run<M, P>, str> {
+    // Its plugins are those of the start, with the tables that they made then
+    let plugins = PluginSet.duplicate(r.initial_plugins)
+    let tables = PluginSet.duplicate(r.plugins)
+    PluginSet.move_tables(mut plugins, mut tables)
+    let child = Run.with_plugins(r.initial.clone_state(), r.initial_module.clone_module(), move plugins, "")?
+    child.simulation = r.simulation.clone()
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.inputs = r.inputs.clone_tape()
+    child.template = r.template()
+    child.script_code = r.script_code.clone()
+    child.horizon = r.horizon
+    child.step_budget = r.step_budget
+    .Ok(move child)
+}
+
+/// The same run at the same tick, with its recorded future
+pub fn Run.twin<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<Run<M, P>, str> {
+    let child = r.fork(r.state.tick)?
+    child.inputs = r.inputs.clone_tape()
+    child.horizon = r.horizon
+    .Ok(move child)
+}
+
+/// What a player keeps of this run: its inputs until now and a checksum over them
+pub fn Run.saved_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SavedRecording {
+    let inputs = Vec.new<Command>()
+    for i in 0u64..r.inputs.commands.len() {
+        if r.inputs.commands[i].tick <= r.state.tick { inputs.push(r.inputs.commands[i].clone_cmd()) }
+    }
+    let out = SavedRecording {
+        epochs: Vec.new<RecordingEpoch>()
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.state.seed
+        seat: r.state.player
+        inputs: move inputs
+        ticks: r.state.tick
+        digest: r.digest()
+        seen: ""
+        integrity: ""
+    }
+    out.seal()
+    out
+}

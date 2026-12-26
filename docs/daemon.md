@@ -62,6 +62,22 @@ Anything else gets 403, or 415 for the wrong type of body, and nothing is done.
 curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"api":1,"id":1,"op":"daemon.status","args":{}}'
 ```
 
+## Playing tick by tick
+
+`run.start` plays a revision of the project in the service itself, and only when it is told to: `run.input` sends an input for a tick, `run.step` plays ticks and `run.seek` goes to any tick that was played. The same inputs always give the same game.
+
+```sh
+pe run.start '{"session":"...","requestKey":"first-try"}'
+pe run.step '{"session":"...","run":"run_1","ticks":60,"requestKey":"one-second"}'
+pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
+```
+
+- **Looking.** `play.inspect` shows the state, the interface, the camera, the controls and the contacts of the tick, `play.actors` the actors with their bodies, and `physics.query` asks with a ray, a moving solid or an overlap. `run.events` and `run.query` list what happened. Nothing of that changes the run.
+- **Trying.** `run.snapshot` keeps a run as it is, with the inputs that are still to come, and `run.restore` brings it back. `run.fork` makes a second run from a tick. With `experiment: true` it is only a try, and `run.recording` refuses it.
+- **Comparing.** `state.diff` plays two runs from their start and names the first tick and the first field that differ. `trace.explain` tells why an input was accepted or rejected.
+- **Two clients, one run.** With `expectedTick` a change fails with `tick_conflict` if somebody else has moved the run. `version` counts the changes, and `stream` how often the run went back.
+- **Nothing of it is saved.** Runs and snapshots live in the memory of the service. They end with it, with `session.close`, and with `run.stop` or `run.forget`. A session keeps 64 snapshots at most.
+
 ## Running games
 
 `runtime.open` runs a revision of the project in a player of its own, without a window, and answers when it runs. Then `runtime.attach` and `runtime.query` tell its tick, state and digest while it goes on, and `runtime.close` ends it. The service needs the [desktop player](native-player.md) in `target/native`, or its path in `PSYCHOENGINE_PLAYER_BIN`.

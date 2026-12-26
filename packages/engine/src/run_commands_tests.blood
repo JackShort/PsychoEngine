@@ -1,0 +1,202 @@
+/// The commands for a running game, asked as a client asks them. The game is the first one: a box
+/// falls onto a floor. Its states after 0, 60 and 300 ticks come from the Rust version.
+namespace engine
+
+/// A service that plays the first game, the session and the run
+priv fn service_running() -> (EngineService, str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let (svc, sid) = service_playing(changed_game("", "", ""))
+    let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"start\""), "run")
+    assert !id.is_empty()
+    (move svc, sid, id)
+}
+
+/// Asks about a run. A change needs its own `key`, a question an empty one.
+priv fn ask_run(mut svc: EngineService, op: str, sid: str, run: str, key: str, more: str) -> str {
+    let asked = if key.is_empty() { "" } else { ",\"requestKey\":\"${key}\"" }
+    ask_service(mut svc, op, sid, ",\"run\":\"${run}\"${asked}${more}")
+}
+
+test "a snapshot brings a run back with the inputs that were still to come" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":60")
+        assert ask_run(mut svc, "run.input", sid, id, "b", ",\"id\":\"late\",\"tick\":100,\"input\":{\"jump\":1}").contains("\"scheduledTick\":100,")
+        let kept = ask_run(mut svc, "run.snapshot", sid, id, "c", ",\"name\":\"landed\"")
+        let snapshot = part_of(kept, "snapshot")
+        assert part_of(kept, "digest") == pe_codec.digest_str(kept_state(60u32)) && kept.contains("\"name\":\"landed\",\"tick\":60,")
+
+        // The run plays on with another input and comes back
+        let _ = ask_run(mut svc, "run.input", sid, id, "d", ",\"id\":\"other\",\"input\":{\"jump\":-1}")
+        let further = ask_run(mut svc, "run.step", sid, id, "e", ",\"ticks\":40")
+        assert further.contains("\"id\":\"other\",\"accepted\":true,\"reason\":\"accept\"") && further.contains("\"id\":\"late\"")
+        let back = ask_run(mut svc, "run.restore", sid, id, "f", ",\"snapshot\":\"${snapshot}\"")
+        assert part_of(back, "digest") == pe_codec.digest_str(kept_state(60u32)) && part_of(back, "restored") == snapshot
+        assert back.contains("\"pending\":1,") && back.contains("\"stream\":1,")
+        let again = ask_run(mut svc, "run.step", sid, id, "g", ",\"ticks\":40")
+        assert again.contains("\"id\":\"late\"") && !again.contains("\"id\":\"other\"")
+
+        // A snapshot can be used more than once, until it is forgotten
+        assert ask_run(mut svc, "run.restore", sid, id, "h", ",\"snapshot\":\"${snapshot}\"").contains("\"tick\":60,")
+        assert ask_service(mut svc, "run.snapshots", sid, "").contains("\"snapshot\":\"${snapshot}\",\"run\":\"${id}\"")
+        assert part_of(ask_service(mut svc, "run.forget", sid, ",\"snapshot\":\"${snapshot}\",\"requestKey\":\"i\""), "status") == "forgotten"
+        assert ask_run(mut svc, "run.restore", sid, id, "j", ",\"snapshot\":\"${snapshot}\"").starts_with("unknown_snapshot")
+        assert ask_service(mut svc, "run.snapshots", sid, "").contains("\"rows\":[]")
+    }
+}
+
+test "a change that expects another tick leaves the run alone" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        assert ask_run(mut svc, "run.step", sid, id, "a", ",\"expectedTick\":0,\"ticks\":60").contains("\"tick\":60,")
+        for op in ["run.step", "run.input", "run.seek", "run.fork", "run.stop", "run.snapshot", "run.restore"] {
+            let answer = ask_run(mut svc, op, sid, id, "late ${op}", ",\"expectedTick\":59,\"id\":\"x\",\"snapshot\":\"snap_1\"")
+            assert answer.starts_with("tick_conflict") && answer.contains("\"tick\":60,")
+        }
+        let now = ask_run(mut svc, "run.inspect", sid, id, "", "")
+        assert now.contains("\"tick\":60,") && now.contains("\"version\":1,") && now.contains("\"pending\":0,")
+        assert ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":0").starts_with("invalid_request")
+        assert ask_run(mut svc, "run.step", sid, id, "c", ",\"ticks\":4294967297").starts_with("invalid_request")
+    }
+}
+
+test "a run that ends is gone, and so is all that a closed session had" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.snapshot", sid, id, "a", "")
+        assert ask_run(mut svc, "run.stop", sid, id, "b", "").contains("\"stopped\":true")
+        assert ask_run(mut svc, "run.inspect", sid, id, "", "").starts_with("unknown_run")
+        assert svc.runner.runs.is_empty() && svc.runner.snapshots.len() == 1u64
+
+        let _ = ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"c\"")
+        let other = part_of(match svc.call("session.open", "{}") { .Ok(a) => a, .Err(_) => "" }, "session")
+        let theirs = part_of(ask_service(mut svc, "run.start", other, ",\"requestKey\":\"d\""), "run")
+        assert ask_run(mut svc, "run.inspect", sid, theirs, "", "").starts_with("unknown_run")
+        let _ = ask_service(mut svc, "session.close", sid, ",\"requestKey\":\"e\"")
+        assert svc.runner.snapshots.is_empty() && svc.runner.runs.len() == 1u64
+        assert ask_run(mut svc, "run.inspect", other, theirs, "", "").contains("\"tick\":0,")
+    }
+}
+
+test "an experiment is no recording, a plain fork is one" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.input", sid, id, "a", ",\"id\":\"one\",\"tick\":5,\"input\":{\"jump\":0.5}")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":60")
+        let told = ask_run(mut svc, "run.recording", sid, id, "", "")
+        let whole = object_value(told)
+        let .Some(part) = whole.get_view("recording") else { assert false; return }
+        match world.read_recording(std.json.encode<std.json.Value>(part)) {
+            .Ok(r) => { assert r.is_intact() && r.ticks == 60u32 && r.seed == 1u32 && r.inputs.len() == 1u64 }
+            .Err(_) => { assert false }
+        }
+        let fork = ask_run(mut svc, "run.fork", sid, id, "c", ",\"tick\":30")
+        assert part_of(fork, "parent") == id && fork.contains("\"tick\":30,") && fork.contains("\"experiment\":false")
+        assert ask_run(mut svc, "run.recording", sid, part_of(fork, "run"), "", "").contains("\"ticks\":30,")
+        let trial = part_of(ask_run(mut svc, "run.fork", sid, id, "d", ",\"tick\":30,\"experiment\":true"), "run")
+        assert ask_run(mut svc, "run.recording", sid, trial, "", "").starts_with("experimental_run")
+        // The run itself has not moved
+        assert ask_run(mut svc, "run.inspect", sid, id, "", "").contains("\"tick\":60,")
+    }
+}
+
+test "what happened in a run can be listed, by kind and in parts" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        for i in 1u32..4u32 { let _ = ask_run(mut svc, "run.input", sid, id, "in ${i}", ",\"id\":\"n${i}\",\"tick\":${i},\"input\":{\"jump\":1}") }
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":2")
+        let events = ask_run(mut svc, "run.events", sid, id, "", "")
+        assert events.contains("{\"tick\":0,\"kind\":\"match.started\",\"detail\":\"\",\"sequence\":1}") && events.contains("\"table\":\"events\"")
+        assert ask_run(mut svc, "run.events", sid, id, "", ",\"kind\":\"no.such\"").contains("\"rows\":[]")
+        assert ask_run(mut svc, "run.events", sid, id, "", ",\"after\":1000").contains("\"rows\":[]")
+
+        let first = ask_run(mut svc, "run.query", sid, id, "", ",\"table\":\"receipts\",\"fields\":[\"id\",\"tick\"],\"limit\":1")
+        assert first.contains("\"rows\":[{\"id\":\"n1\",\"tick\":1}]") && first.contains("\"total\":2")
+        let cursor = part_of(first, "cursor")
+        let second = ask_run(mut svc, "run.query", sid, id, "", ",\"table\":\"receipts\",\"fields\":[\"id\",\"tick\"],\"limit\":1,\"cursor\":\"${cursor}\"")
+        assert second.contains("\"rows\":[{\"id\":\"n2\",\"tick\":2}]")
+        // A place in the list counts for this question at this tick
+        assert ask_run(mut svc, "run.query", sid, id, "", ",\"table\":\"receipts\",\"cursor\":\"${cursor}\"").starts_with("cursor_expired")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", "")
+        assert ask_run(mut svc, "run.query", sid, id, "", ",\"table\":\"receipts\",\"fields\":[\"id\",\"tick\"],\"limit\":1,\"cursor\":\"${cursor}\"").starts_with("cursor_expired")
+        assert ask_run(mut svc, "run.query", sid, id, "", ",\"table\":\"players\"").starts_with("invalid_request")
+    }
+}
+
+test "an input is explained before and after its tick" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.input", sid, id, "a", ",\"id\":\"mine\",\"tick\":2,\"input\":{\"jump\":1}")
+        let _ = ask_run(mut svc, "run.input", sid, id, "b", ",\"id\":\"theirs\",\"tick\":2,\"seat\":3,\"input\":{\"jump\":1}")
+        assert part_of(ask_run(mut svc, "trace.explain", sid, id, "", ",\"input\":\"mine\""), "cause") == "pending"
+        let _ = ask_run(mut svc, "run.step", sid, id, "c", ",\"ticks\":3")
+        let taken = ask_run(mut svc, "trace.explain", sid, id, "", ",\"input\":\"mine\"")
+        assert part_of(taken, "cause") == "accept" && taken.contains("\"source\":\"before\",\"tick\":1,")
+        assert part_of(ask_run(mut svc, "trace.explain", sid, id, "", ",\"input\":\"theirs\""), "cause") == "foreign"
+        assert ask_run(mut svc, "trace.explain", sid, id, "", ",\"input\":\"nobody\"").starts_with("not_found")
+    }
+}
+
+test "the actors of a run have their bodies, and the nearest comes first" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, id, "a", ",\"ticks\":300")
+        let crate = ask_run(mut svc, "play.actors", sid, id, "", ",\"id\":\"crate\",\"fields\":[\"translation\",\"support\",\"sleeping\",\"mass\"]")
+        // As in the kept state of the Rust version
+        assert crate.contains("\"translation\":[-0.00057697296,1.4998827,0.0024995804]")
+        assert crate.contains("\"support\":\"floor\"") && crate.contains("\"sleeping\":true") && crate.contains("\"total\":1")
+        assert !crate.contains("\"rotation\":")
+        let whole = ask_run(mut svc, "play.actors", sid, id, "", ",\"id\":\"crate\"")
+        assert whole.contains("\"autoInertia\":true") && !whole.contains("\"staged\"")
+
+        // The box lies at a height of 1.5 metres, the floor at 0.5
+        let near = ask_run(mut svc, "play.actors", sid, id, "", ",\"near\":[0,0.4,0],\"fields\":[\"visible\"]")
+        assert near.contains("\"rows\":[{\"visible\":true,\"id\":\"floor\",\"distance\":") && near.contains("\"total\":2")
+        assert ask_run(mut svc, "play.actors", sid, id, "", ",\"near\":[0,0.4,0],\"radius\":0.5").contains("\"total\":1")
+        assert ask_run(mut svc, "play.actors", sid, id, "", ",\"radius\":0.5").starts_with("invalid_request")
+        assert ask_run(mut svc, "play.actors", sid, id, "", ",\"near\":[0,0,0],\"radius\":-1").starts_with("invalid_request")
+    }
+}
+
+test "the game at its tick can be looked at and asked with a ray" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = service_running()
+        let _ = ask_run(mut svc, "run.input", sid, id, "a", ",\"id\":\"half\",\"tick\":60,\"input\":{\"jump\":0.5}")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":60")
+        let seen = ask_run(mut svc, "play.inspect", sid, id, "", "")
+        assert parse_json_obj(seen) is .Ok(_)
+        assert seen.contains("\"tick\":60,") && seen.contains("\"state\":{\"n\":0}") && seen.contains("\"controls\":{\"jump\":0.5}")
+        assert seen.contains("\"gravity\":[0,-9.81,0]") || seen.contains("\"gravity\":[0.0,-9.81,0.0]")
+        assert seen.contains("\"outcome\":null") && seen.contains("\"contacts\":[{")
+
+        let ray = "\"query\":{\"type\":\"ray\",\"origin\":[0,4,0],\"direction\":[0,-1,0],\"distance\":10}"
+        let hit = ask_run(mut svc, "physics.query", sid, id, "", ",${ray}")
+        assert hit.starts_with("{\"tick\":60,\"hits\":[{") && hit.contains("\"crate\"")
+        assert ask_run(mut svc, "physics.query", sid, id, "", ",\"query\":{\"type\":\"beam\"}").starts_with("invalid_request")
+        assert ask_run(mut svc, "physics.query", sid, id, "", "").starts_with("invalid_request")
+    }
+}
+
+test "two runs differ from the tick of the input that only one of them got" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, a) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, a, "a", ",\"ticks\":10")
+        let b = part_of(ask_run(mut svc, "run.fork", sid, a, "b", ",\"tick\":10"), "run")
+        let both = ",\"left\":\"${a}\",\"right\":\"${b}\""
+        let same = ask_service(mut svc, "state.diff", sid, both)
+        assert same.contains("\"equal\":true,\"through\":10,") && same.contains("\"sameInputs\":true") && same.contains("\"sameSimulation\":true")
+
+        let _ = ask_run(mut svc, "run.step", sid, a, "c", ",\"ticks\":10")
+        let _ = ask_run(mut svc, "run.input", sid, b, "d", ",\"id\":\"only\",\"tick\":15,\"input\":{\"jump\":1}")
+        let _ = ask_run(mut svc, "run.step", sid, b, "e", ",\"ticks\":8")
+        let differs = ask_service(mut svc, "state.diff", sid, both)
+        assert differs.contains("\"equal\":false,\"tick\":15,") && differs.contains("\"through\":14")
+        assert differs.contains("\"first\":{\"path\":\"/play/")
+        // Both are where they were
+        assert ask_run(mut svc, "run.inspect", sid, a, "", "").contains("\"tick\":20,")
+        assert ask_run(mut svc, "run.inspect", sid, b, "", "").contains("\"tick\":18,")
+        // And as far as both have played they are not equal if one is ahead
+        let c = part_of(ask_run(mut svc, "run.fork", sid, a, "f", ",\"tick\":12"), "run")
+        let shorter = ask_service(mut svc, "state.diff", sid, ",\"left\":\"${a}\",\"right\":\"${c}\"")
+        assert shorter.contains("\"equal\":false,\"through\":12,\"ticks\":[20,12],")
+    }
+}
