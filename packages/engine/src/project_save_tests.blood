@@ -18,6 +18,27 @@ fn saved_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
     root
 }
 
+/// What the host of a service does, on a database that a test has opened itself.
+fn save_revision_files(mut db: SqliteProjectStore, revision: str) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let to = db.folder()
+    let done = save_into_folder(mut db.store, mut to, revision)
+    take_back(mut db, move to)
+    done
+}
+
+fn finish_unfinished_save(mut db: SqliteProjectStore) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let to = db.folder()
+    let done = finish_in_folder(mut db.store, mut to)
+    take_back(mut db, move to)
+    done
+}
+
+fn take_back(mut db: SqliteProjectStore, move to: ProjectFolder) {
+    let ProjectFolder { notices, unfinished, .. } = move to
+    db.notices = move notices
+    db.unfinished = move unfinished
+}
+
 /// A new revision on `main` after these operations, or without a change, and its ID.
 fn next_revision(mut db: SqliteProjectStore, ops: str) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
     let (sess, _) = db.store.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all())?
@@ -38,7 +59,7 @@ fn laps_on_disk(root: str, laps: u64) -> bool needs { std.sys.Fs } { text_on_dis
 
 /// The program ends in the save of `revision`, after it has written `done`.
 fn cut_save(db: SqliteProjectStore, root: str, revision: str, done: [str]) -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
-    let texts = db.revision_texts(revision)?
+    let texts = revision_texts(db.store, db.folder(), revision)?
     db.begin_checkout(revision, texts.digests())?
     assert (try std.sys.Fs.make_dir_all("${root}/routes")).is_ok()
     for i in 0u64..done.len() { write_text(root, done[i], file_text_of(texts, done[i])) }

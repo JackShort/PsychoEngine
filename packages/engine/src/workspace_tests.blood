@@ -1,0 +1,121 @@
+/// The command that writes the project into its files, asked as a client asks it.
+namespace engine
+
+/// A service on a project with a history, as `pe serve` has it, and a session on `main`.
+fn service_with_folder(name: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let db = open_checkout(saved_project(name))?
+    let svc = EngineService.local(db.root, Project.blank("none", "None"))
+    svc.store = db.store.clone_store()
+    svc.folder = .Some(db.folder())
+    let sid = value_in(svc.call("session.open", "{\"branch\":\"main\"}")?, "session")
+    .Ok((move svc, move db, sid))
+}
+
+fn value_in(json: str, key: str) -> str {
+    match parse_json_obj(json) { .Ok(v) => j_opt_str(v, key) ?? "", .Err(_) => "" }
+}
+
+/// Changes `main` and gives the new revision.
+fn patch_main(mut svc: EngineService, sid: str, ops: str, key: str) -> Result<str, EngineFault> {
+    let head = svc.store.branch_head("main")?
+    .Ok(value_in(svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":[${ops}],\"requestKey\":\"${key}\"}")?, "revision"))
+}
+
+/// The answer, or the code of the error with its detail.
+fn sync_at(mut svc: EngineService, sid: str, base: str, key: str) -> str needs { Errands } {
+    match svc.run("workspace.sync", "{\"session\":\"${sid}\",\"base\":\"${base}\",\"requestKey\":\"${key}\"}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}\n${f.message}\n${f.detail_json}"
+    }
+}
+
+/// The service ends as `pe serve` does.
+fn end_service(mut svc: EngineService, db: SqliteProjectStore) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    db.save_service(svc.store, mut svc.jobs)?
+    db.close()
+    .Ok(())
+}
+
+test "the files follow `main` when somebody asks" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(files_follow_main())
+    }
+}
+
+fn files_follow_main() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("command")?
+    let root = db.root.clone()
+    let rev = patch_main(mut svc, sid, "${TOUR_ONE},${NO_DOOR}", "a")?
+    assert text_on_disk(root, TOUR) == "(none)"
+    let answer = sync_at(mut svc, sid, rev, "b")
+    assert answer.starts_with("{\"revision\":\"${rev}\",\"paths\":[\"game.lock\",\"${TOUR}\",\"${DOOR}\"],\"disk\":\"")
+    assert laps_on_disk(root, 1u64) && text_on_disk(root, DOOR) == "(none)"
+
+    // The same request again has the same answer, a new one has nothing to do
+    assert sync_at(mut svc, sid, rev, "b") == answer
+    assert sync_at(mut svc, sid, rev, "c").contains("\"paths\":[]")
+    end_service(mut svc, db)?
+    opens_quietly(root, rev)
+}
+
+test "a save that something stops names it, and can be asked for again" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(names_what_stops_it())
+    }
+}
+
+fn names_what_stops_it() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("stopped")?
+    let root = db.root.clone()
+    let first = svc.store.branch_head("main")?
+    let rev = patch_main(mut svc, sid, TOUR_ONE, "a")?
+    assert sync_at(mut svc, sid, first, "b").starts_with("revision_conflict\n")
+
+    let own = value_in(svc.call("session.open", "{}")?, "session")
+    assert sync_at(mut svc, own, rev, "b").starts_with("invalid_request\nOnly `main` owns")
+    let reader = value_in(svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\"]}")?, "session")
+    assert sync_at(mut svc, reader, rev, "b").starts_with("capability_denied\n")
+
+    write_text(root, DOOR, script("theirs"))
+    let stopped = sync_at(mut svc, sid, rev, "b")
+    assert stopped.starts_with("disk_conflict\n") && stopped.contains("{\"paths\":[\"${DOOR}\"],\"disk\":\"")
+    assert text_on_disk(root, TOUR) == "(none)"
+    write_text(root, DOOR, script("old"))
+    assert sync_at(mut svc, sid, rev, "b").contains("\"paths\":[\"game.lock\",\"${TOUR}\"]")
+    end_service(mut svc, db)?
+    opens_quietly(root, rev)
+}
+
+test "the file of a new asset comes into the project with it" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(brings_asset_files())
+    }
+}
+
+fn brings_asset_files() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("asset")?
+    let root = db.root.clone()
+    let digest = pe_codec.digest_str("a sound")
+    let head = svc.store.branch_head("main")?
+    let p = svc.store.read_revision(head)?
+    p.put_record("assets/bell.asset.json", .Some("{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{}}"))?
+    let sess = svc.store.get_session("local", sid)?
+    let rev = svc.store.commit_tree(sess, head, .None, p, "a bell")?.id.clone()
+
+    assert sync_at(mut svc, sid, rev, "a").starts_with("missing_file\n") && svc.store.checkout_revision == head
+    assert text_on_disk(root, "assets/bell.asset.json") == "(none)"
+    keep_stored(root, pe_plugin.KeptFile { digest: digest.clone(), format: "wav", bytes: std.bytes.of_str("a sound") })?
+    assert sync_at(mut svc, sid, rev, "a").contains("\"assets/bell.asset.json\"")
+    assert text_on_disk(root, "assets/data/${digest}.wav") == "a sound"
+    end_service(mut svc, db)?
+    opens_quietly(root, rev)
+}
+
+test "a service without a folder says that it cannot save" {
+    provide { Errands.Folderless } {
+        let svc = EngineService.local("/projects/none", Project.blank("none", "None"))
+        let sid = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => value_in(t, "session"), .Err(_) => "" }
+        let head = head_of(svc)
+        assert sync_at(mut svc, sid, head, "a").starts_with("no_folder\n")
+    }
+}

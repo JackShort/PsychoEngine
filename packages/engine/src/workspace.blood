@@ -1,0 +1,51 @@
+/// The commands for the folder of the project. Everything else a service does in memory, and the host
+/// saves it in the history.
+namespace engine
+
+/// Runs an operation of the engine, also one that needs the folder.
+pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    if op == "workspace.sync" { svc.sync_workspace(args_json) } else { svc.call(op, args_json) }
+}
+
+/// `workspace.sync`: writes `main` into the files of the project. `base` is the head of `main`, or the
+/// revision of a save that did not end.
+priv fn EngineService.sync_workspace(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let op = "workspace.sync"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Commit)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    if sess.branch != "main" {
+        return .Err(EngineFault.new("invalid_request", "Only `main` owns the files of the project. Merge '${sess.branch}' into it and ask in a session on `main`."))
+    }
+    let base = j_req_str(args, "base")?
+    let head = svc.store.branch_head("main")?
+    let .Some(folder) = svc.folder.take() else { return .Err(no_folder()) }
+    let before = svc.store.checkout_files.clone_map()
+    let goes_on = match folder.unfinished { .Some(save) => save.revision == base, .None => false }
+    let done: Result<FilesSaved, EngineFault> = if base == head || goes_on { Errands.save(mut svc.store, mut folder, base) } else { .Err(branch_advanced(base, head)) }
+    svc.folder = .Some(move folder)
+    let _ = done?
+
+    let paths = pe_codec.SortedMap.new<bool>()
+    let changed = changed_files(before, svc.store.checkout_files)
+    for i in 0u64..changed.len() { let _ = paths.insert(changed[i].clone(), true) }
+    let in_order = paths.keys_cloned()
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(base)
+    jb.push_raw(",\"paths\":")
+    jb.push_str_list(in_order.view_of())
+    jb.push_raw(",\"disk\":")
+    jb.push_str(folder_digest(svc.store.checkout_files))
+    jb.push_raw(",\"head\":")
+    jb.push_str(head)
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    let _ = svc.store.emit_event("workspace.synced", svc.actor, out)
+    svc.store.save_receipt(svc.actor, op, key, rhash, out)
+    .Ok(out)
+}

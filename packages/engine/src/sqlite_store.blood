@@ -739,7 +739,11 @@ pub fn SqliteProjectStore.begin_checkout(
     revision: str,
     files: pe_codec.SortedMap<str>,
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    note_checkout(db.handle, "pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")
+    begin_save(db.handle, revision, files)
+}
+
+fn begin_save(handle: u64, revision: str, files: pe_codec.SortedMap<str>) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    note_checkout(handle, "pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")
 }
 
 /// The same after a save that did not end, for another revision. Some files are already as that save
@@ -753,8 +757,18 @@ pub fn SqliteProjectStore.begin_checkout_over(
     files: pe_codec.SortedMap<str>,
     on_disk: pe_codec.SortedMap<str>,
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    note_checkout(db.handle, "files=${sql_text(digests_to_json(on_disk))}, pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")?
-    db.store.checkout_files = on_disk.clone_map()
+    begin_save_over(db.handle, mut db.store, revision, files, on_disk)
+}
+
+fn begin_save_over(
+    handle: u64,
+    mut st: ProjectStore,
+    revision: str,
+    files: pe_codec.SortedMap<str>,
+    on_disk: pe_codec.SortedMap<str>,
+) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    note_checkout(handle, "files=${sql_text(digests_to_json(on_disk))}, pending_revision=${sql_text(revision)}, pending_files=${sql_text(digests_to_json(files))}")?
+    st.checkout_files = on_disk.clone_map()
     .Ok(())
 }
 
@@ -775,15 +789,26 @@ pub fn SqliteProjectStore.finish_checkout(
     mut db: SqliteProjectStore,
     files: pe_codec.SortedMap<str>,
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    db.store.checkout_revision = clear_unfinished(db.handle, files)?
-    db.store.checkout_files = files.clone_map()
+    end_save(db.handle, mut db.store, files)?
     db.unfinished = .None
-    let left = Vec.new<StoreNotice>()
-    for i in 0u64..db.notices.len() {
-        if db.notices[i].code != "save_incomplete" { left.push(db.notices[i].clone_notice()) }
-    }
+    let left = other_notices(db.notices)
     db.notices = move left
     .Ok(())
+}
+
+fn end_save(handle: u64, mut st: ProjectStore, files: pe_codec.SortedMap<str>) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    st.checkout_revision = clear_unfinished(handle, files)?
+    st.checkout_files = files.clone_map()
+    .Ok(())
+}
+
+/// Without the notice of a save that did not end.
+fn other_notices(notices: Vec<StoreNotice>) -> Vec<StoreNotice> {
+    let left = Vec.new<StoreNotice>()
+    for i in 0u64..notices.len() {
+        if notices[i].code != "save_incomplete" { left.push(notices[i].clone_notice()) }
+    }
+    left
 }
 
 /// Ends a save that was interrupted if only its last step was missing. Otherwise the notice says what
@@ -911,17 +936,19 @@ pub fn SqliteProjectStore.close(db: SqliteProjectStore) needs { pe.ffi.sqlite.Sq
 }
 
 /// `[{"code":...,"message":...,"paths":[...]}]`
-pub fn SqliteProjectStore.notices_json(db: SqliteProjectStore) -> str {
+pub fn SqliteProjectStore.notices_json(db: SqliteProjectStore) -> str { store_notices_json(db.notices) }
+
+fn store_notices_json(notices: Vec<StoreNotice>) -> str {
     let jb = JsonOut.with_capacity(256u64)
     jb.push_byte(91u8)
-    for i in 0u64..db.notices.len() {
+    for i in 0u64..notices.len() {
         if i > 0u64 { jb.push_byte(44u8) }
         jb.push_raw("{\"code\":")
-        jb.push_str(db.notices[i].code)
+        jb.push_str(notices[i].code)
         jb.push_raw(",\"message\":")
-        jb.push_str(db.notices[i].message)
+        jb.push_str(notices[i].message)
         jb.push_raw(",\"paths\":")
-        jb.push_str_list(db.notices[i].paths.view_of())
+        jb.push_str_list(notices[i].paths.view_of())
         jb.push_byte(125u8)
     }
     jb.push_byte(93u8)
