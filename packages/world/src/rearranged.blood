@@ -435,6 +435,52 @@ pub fn Rearranged.between(old: Project, new: Project) -> Option<Rearranged> {
     .Some(move found)
 }
 
+/// The objects that differ in anything, that are new or that are gone, sorted by their ID.
+pub fn changed_entities(old: Project, new: Project) -> Vec<str> {
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..old.scene.entities.len() { let _ = places.insert(old.scene.entities[i].id.clone(), i) }
+    let out = Vec.new<str>()
+    for i in 0u64..new.scene.entities.len() {
+        let e = new.scene.entities[i]
+        if places.remove(e.id) is .Some(at) {
+            if !eq_entity_exact(old.scene.entities[at], e) { out.push(e.id.clone()) }
+        } else {
+            out.push(e.id.clone())
+        }
+    }
+    for i in 0u64..old.scene.entities.len() {
+        let id = old.scene.entities[i].id
+        if places.contains(id) { out.push(id.clone()) }
+    }
+    pe_codec.sort_strings(mut out)
+    out
+}
+
+/// Where a run goes on with what its objects have, although the project has something else now:
+/// whether they are seen, and their own components. New objects have both from the project.
+pub fn parts_kept_by_run(old: Project, new: Project) -> Vec<Issue> {
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..old.scene.entities.len() { let _ = places.insert(old.scene.entities[i].id.clone(), i) }
+    let out = Vec.new<Issue>()
+    for i in 0u64..new.scene.entities.len() {
+        let b = new.scene.entities[i]
+        let .Some(at) = places.remove(b.id) else { continue }
+        let a = old.scene.entities[at]
+        let path = "scenes/${new.scene.scene}: entities.${b.id}.components"
+        let seen_before = match a.visual { .Some(v) => v.visible, .None => true }
+        let seen_now = match b.visual { .Some(v) => v.visible, .None => true }
+        if seen_before != seen_now {
+            out.push(Issue { path: "${path}.Visual.visible", message: "counts from the next start, or with the pose mode authored" })
+        }
+        if !eq_str_map(a.custom_json, b.custom_json) {
+            out.push(Issue { path: "${path}.Custom", message: "the object keeps its own components until the next start, or until the pose mode authored" })
+        }
+    }
+    out
+}
+
+pub fn Environment.same(a: Environment, b: Environment) -> bool { eq_env(a, b) }
+
 /// Whether something that moved goes into the geometry or the light that all objects share
 /// (`crates/world/src/rearranged.rs::Rearranged::shares`, `599cf247c`).
 pub fn Rearranged.shares(r: Rearranged, new: Project) -> bool {

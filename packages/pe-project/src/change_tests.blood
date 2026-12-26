@@ -1,0 +1,94 @@
+/// What speaks against a change of a running game, and what is said about one that is taken over.
+namespace pe_project
+
+/// The first game as a player reads it, after `from` has become `to` in one of its files.
+priv fn first_game_with(file: str, from: str, to: str) -> world.Reading needs { std.sys.Fs, std.test.Asserts } {
+    let files = pe_codec.SortedMap.new<ProjectFile>()
+    for name in ["game.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let text = std.sys.Fs.read_text("tests/fixtures/first-game/${name}") catch { _ => "" }
+        assert !text.is_empty()
+        if name == file {
+            assert text.contains(from)
+            text = text.replace(from, to)
+        }
+        let _ = files.insert(name.clone(), ProjectFile { text: move text, read: .None })
+    }
+    game_project(ProjectFiles { files: move files, removed: pe_codec.SortedMap.new<str>() })
+}
+
+priv fn change_with(file: str, from: str, to: str, mode: world.PoseMode) -> SceneChange needs { std.sys.Fs, std.test.Asserts } {
+    let running = first_game_with("", "", "")
+    assert running.issues.is_empty()
+    SceneChange.between(running.project, first_game_with(file, from, to), mode)
+}
+
+test "a change says what differs and what only counts from the next start" {
+    provide { std.sys.SystemFs } {
+        let none = change_with("", "", "", .Preserve)
+        assert none.is_empty && none.stops.is_empty() && none.kept.is_empty() && none.steps_json() == "[]"
+
+        let moved = change_with("scenes/main.scene.json", "            4,", "            7,", .Preserve)
+        assert moved.stops.is_empty() && moved.kept.is_empty()
+        assert moved.steps_json() == "[{\"kind\":\"sceneSwap\",\"changedEntities\":[\"crate\"],\"environmentChanged\":false,\"poseMode\":\"preserve\"}]"
+
+        // One is gone and another one there
+        let other = change_with("scenes/main.scene.json", "\"id\": \"floor\"", "\"id\": \"base\"", .Authored)
+        assert other.stops.is_empty()
+        assert other.steps_json().contains("\"changedEntities\":[\"base\",\"floor\"]")
+
+        let dry = change_with("game.json", "\"waterY\": -10.0", "\"waterY\": -5.0", .BakeSettled)
+        assert dry.steps_json() == "[{\"kind\":\"sceneSwap\",\"changedEntities\":[],\"environmentChanged\":true,\"poseMode\":\"bakeSettled\"}]"
+
+        for (file, from, to, path) in [
+            ("game.json", "\"seed\": 1,", "\"seed\": 2,", "game.seed"),
+            ("game.json", "\"tickLimit\": 600", "\"tickLimit\": 900", "game.tickLimit"),
+            ("game.json", "\"n\": 0", "\"n\": 5", "game.play.state"),
+            ("scenes/main.scene.json", "\"fov\": 50", "\"fov\": 70", "scenes/main"),
+        ] {
+            let c = change_with(file, from, to, .Preserve)
+            assert c.stops.is_empty() && !c.is_empty
+            assert c.kept.len() == 1u64 && c.kept[0u64].path == path && c.kept[0u64].message.contains("next start")
+        }
+    }
+}
+
+test "what an object has in the running game stays, unless its places are taken from the project" {
+    provide { std.sys.SystemFs } {
+        for (from, to, path) in [
+            ("\"Transform\": {", "\"Custom\": {\"first.mark\": {\"n\": 1}}, \"Transform\": {", ".components.Custom"),
+            ("\"Transform\": {", "\"Visual\": {\"visible\": false}, \"Transform\": {", ".components.Visual.visible"),
+        ] {
+            let c = change_with("scenes/main.scene.json", from, to, .Preserve)
+            assert c.stops.is_empty() && !c.kept.is_empty()
+            assert c.kept[0u64].path.starts_with("scenes/main: entities.") && c.kept[0u64].path.ends_with(path)
+            assert change_with("scenes/main.scene.json", from, to, .Authored).kept.is_empty()
+        }
+    }
+}
+
+test "a change that a running game cannot take says why, and whether a new start helps" {
+    provide { std.sys.SystemFs } {
+        for (file, from, to, path, helps) in [
+            ("game.json", "\"id\": \"first-game\"", "\"id\": \"second-game\"", "game.id", true),
+            ("game.json", "\"play\": {", "\"playing\": {", "game.play", false),
+            ("scenes/main.scene.json", "\"fov\": 50", "\"fov\": 170", "scenes/main", false),
+            ("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":", "scripts/game", false),
+            ("game.json", "\"tickLimit\": 600", "\"tickLimit\": 0", "game.tickLimit", false),
+            ("game.json", "\"rules\": \"game\"", "\"rules\": \"game\", \"pluginConfigs\": {\"herd\": {}}", "game.pluginConfigs.herd", false),
+        ] {
+            let c = change_with(file, from, to, .Preserve)
+            let named = false
+            for i in 0u64..c.stops.len() { if c.stops[i].path == path { named = true } }
+            assert named && c.needs_restart == helps
+        }
+    }
+}
+
+test "the pose modes have the names of main" {
+    assert pose_mode_named("") is .Some(.Preserve)
+    assert pose_mode_named("preserve") is .Some(.Preserve)
+    assert pose_mode_named("authored") is .Some(.Authored)
+    assert pose_mode_named("bakeSettled") is .Some(.BakeSettled)
+    assert pose_mode_named("bake_settled") is .Some(.BakeSettled)
+    assert pose_mode_named("Preserve") is .None
+}

@@ -1,0 +1,107 @@
+/// What a new state of a project means for a game that already runs. A player asks this before it takes
+/// a change over, and the service to tell beforehand, so both give the same reasons.
+namespace pe_project
+
+/// A change can be taken over if nothing `stops` it.
+pub struct SceneChange {
+    pub mode: world.PoseMode
+    pub stops: Vec<world.Issue>
+    /// A new start would take the project, and only the running game cannot.
+    pub needs_restart: bool
+    /// What differs and only counts from a new start. The running game goes on without it.
+    pub kept: Vec<world.Issue>
+    /// The objects that differ, that are new or that are gone.
+    pub changed: Vec<str>
+    pub environment_changed: bool
+    /// Nothing differs that a game could show.
+    pub is_empty: bool
+}
+
+/// Compares a new state with the project that runs.
+pub fn SceneChange.between(running: world.Project, next: world.Reading, mode: world.PoseMode) -> SceneChange {
+    let a = running.game
+    let b = next.project.game
+    let stops = unplayable(next)
+    if stops.is_empty() {
+        match world.check_plugins(world.NoPlugins {}, next) {
+            .Ok(_) => {}
+            .Err(more) => { stops = move more }
+        }
+    }
+    if b.play is .None { stops.push(world.Issue { path: "game.play", message: "a running game cannot do without it" }) }
+    let sees = match next.project.opening_lens() { .Some(lens) => lens.is_valid(), .None => false }
+    if !sees {
+        stops.push(world.Issue { path: "scenes/${b.scene}", message: "a game needs a Camera that looks at another place than its own, with a fov from 5 to 155" })
+    }
+    let playable = stops.is_empty()
+    if a.id != b.id { stops.push(world.Issue { path: "game.id", message: "another game needs a new start" }) }
+    if a.scene != b.scene { stops.push(world.Issue { path: "game.scene", message: "another scene needs a new start" }) }
+
+    let kept = Vec.new<world.Issue>()
+    if a.seed != b.seed { kept.push(world.Issue { path: "game.seed", message: "counts from the next start" }) }
+    if a.tick_limit != b.tick_limit { kept.push(world.Issue { path: "game.tickLimit", message: "counts from the next start" }) }
+    if a.play is .Some(p) && b.play is .Some(q) {
+        if p.state_json != q.state_json { kept.push(world.Issue { path: "game.play.state", message: "counts from the next start" }) }
+    }
+    if running.opening_lens() is .Some(was) && next.project.opening_lens() is .Some(is_now) {
+        if was != is_now {
+            kept.push(world.Issue { path: "scenes/${b.scene}", message: "the camera of the running game stays where it is. The one of the scene counts from the next start" })
+        }
+    }
+
+    if mode != .Authored {
+        for part in world.parts_kept_by_run(running, next.project) { kept.push(world.Issue { path: part.path.clone(), message: part.message.clone() }) }
+    }
+
+    let same = match world.Rearranged.between(running, next.project) { .Some(r) => r.changed.is_empty(), .None => false }
+    SceneChange {
+        mode
+        needs_restart: playable && !stops.is_empty()
+        stops: move stops
+        kept: move kept
+        changed: world.changed_entities(running, next.project)
+        environment_changed: !a.environment.same(b.environment)
+        is_empty: same
+    }
+}
+
+/// What becomes of the places that the game itself has changed, by the names of `main`.
+pub fn pose_mode_named(name: str) -> Option<world.PoseMode> {
+    if name.is_empty() || name == "preserve" { return .Some(.Preserve) }
+    if name == "authored" { return .Some(.Authored) }
+    if name == "bakeSettled" || name == "bake_settled" { return .Some(.BakeSettled) }
+    .None
+}
+
+/// The change as the one step that it is, in the words of `main`. An empty list if nothing differs.
+pub fn SceneChange.steps_json(c: SceneChange) -> str {
+    if c.is_empty { return "[]" }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("[{\"kind\":\"sceneSwap\",\"changedEntities\":[")
+    for i in 0u64..c.changed.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(c.changed[i])
+    }
+    jb.push_raw("],\"environmentChanged\":")
+    jb.push_bool(c.environment_changed)
+    jb.push_raw(",\"poseMode\":")
+    jb.push_str(match c.mode { .Preserve => "preserve", .Authored => "authored", .BakeSettled => "bakeSettled" })
+    jb.push_raw("}]")
+    jb.into_str()
+}
+
+/// Places and what there is to say about them, as JSON.
+pub fn issues_json(issues: Vec<world.Issue>) -> str {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_byte(91u8)
+    for i in 0u64..issues.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"path\":")
+        jb.push_str(issues[i].path)
+        jb.push_raw(",\"message\":")
+        jb.push_str(issues[i].message)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
