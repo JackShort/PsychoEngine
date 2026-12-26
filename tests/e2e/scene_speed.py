@@ -9,7 +9,8 @@ full internal resolution and prints GPU time per pass, CPU time, memory and
 launch stages. With an NVIDIA card it also samples the GPU clock during every
 read, because a mostly idle GPU lowers its clock and every pass then takes
 longer. A camera that stands still keeps its shadow maps: `--move` with
-`--lens` measures one that travels. `cold` starts a copy of the player under a new name, for which the
+`--lens` measures one that travels. `--parts` names all GPU work of a frame,
+plugins included, and leaves a trace for a viewer. `cold` starts a copy of the player under a new name, for which the
 driver has no compiled shaders, and counts the busy threads each second.
 
 Needs `scripts/native.sh`, and `scripts/build.sh` for `scenes`.
@@ -134,10 +135,30 @@ def moved(lens, step, frames):
     return lens | {k: [a+b for a, b in zip(lens[k], offset)] for k in ("eye", "target")}
 
 
+def parts(path, frames):
+    """GPU milliseconds of an average frame by name, the dearest first, from a trace of the player."""
+    total, whole, rest = {}, 0, 0
+    for event in json.loads(path.read_text())["traceEvents"]:
+        if event.get("cat") != "gpu" or event["args"]["frame"] not in frames:
+            continue
+        if event["name"] == "Device frame":
+            # Some work is submitted ahead of the frame.
+            whole += event["dur"]/1000+event["args"]["aheadMs"]
+            rest += event["args"]["unnamedMs"]
+        else:
+            total[event["name"]] = total.get(event["name"], 0)+event["dur"]/1000
+    if not whole:
+        return None
+    named = {name: round(ms/len(frames), 3) for name, ms in sorted(total.items(), key=lambda p: -p[1])}
+    return dict(ms=named, unnamedMs=round(rest/len(frames), 3), namedShare=round(1-rest/whole, 4))
+
+
 def desktop(args):
     work = root/"target/scene-speed/runs"/uuid.uuid4().hex[:8]
     modes = args.modes.split(",")
     steps = [platform("frameLimit", hz=60), platform("resolution", scale=1)]
+    if args.parts:
+        steps += [platform("measureGpu", on=True)]
     for mode in modes:
         steps += [platform("outputResolution", mode=mode), {"wait": {"frames": 90}}]
         if args.lens:
@@ -149,6 +170,8 @@ def desktop(args):
             else:
                 steps += [{"wait": {"frames": 40}}]
             steps += [{"inspect": f"{mode}-{k}.json"}]
+        if args.parts:
+            steps += [{"trace": f"{mode}-trace.json"}]
     clock = Clock()
     flags = ["--window-mode", args.window, "--size", args.size]
     if args.profile:
@@ -187,6 +210,9 @@ def desktop(args):
                          triangles=visuals.get("triangles"), shadowTriangles=visuals.get("shadowTriangles"),
                          landscape=land and {k: land[k] for k in ("patches", "groundTriangles", "coverTriangles", "shadowTriangles", "bytes")},
                          sunShadows={c["name"]: c["action"] for c in visuals.get("shadowCascades") or []}, reads=reads)
+        if args.parts:
+            trace = work/f"{mode}-trace.json"
+            out[mode] |= dict(parts=parts(trace, set(map(int, frames))), trace=str(trace))
     print(json.dumps(dict(scene=str(args.scene), device=graphics["device"].get("name"), backend=graphics["device"].get("backend"),
                           launchMs=state["startup"]["launch"],
                           tier=graphics.get("tier"), pools=graphics.get("memoryPools"), modes=out), indent=1))
@@ -241,6 +267,7 @@ def main():
     one.add_argument("--key", help="key that starts the game, such as Enter, for one that opens in its own menu")
     one.add_argument("--profile", help="quality tier, or auto for the one the graphics card gets. Without it a scripted run uses the project's tier or Standard")
     one.add_argument("--reads", type=int, default=5)
+    one.add_argument("--parts", action="store_true", help="time all GPU work by name")
     one.add_argument("--window", default="borderless")
     one.add_argument("--size", default="1280x720", help="window size with --window windowed")
     one.add_argument("--timeout", type=float, default=150)

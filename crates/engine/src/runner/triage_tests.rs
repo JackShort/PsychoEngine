@@ -340,6 +340,14 @@ return { step }
     assert_eq!(ev_triage["regression"]["verdict"], "regressed");
     assert_eq!(ev_triage["regression"]["regressions"][0]["id"], "gpu.forward");
 
+    // The desktop player's trace: the main thread's frame and the named parts of the graphics card.
+    let event = |cat: &str, name: &str, dur: u32| json!({"ph": "X", "pid": 1, "tid": 1, "cat": cat, "name": name, "ts": 0, "dur": dur, "args": {"frame": 7}});
+    let frames = json!({"traceEvents": [{"ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": {"name": "Main thread"}},
+        event("cpu", "Frame", 21000), event("cpu", "encode", 18000), event("gpu", "Device frame", 9000), event("gpu", "plugin.ocean.water", 4000), event("gpu", "plugin.ocean.water", 1000)]});
+    let snap = load_from_chrome_trace("desktop", &frames)?;
+    assert_eq!((snap.overall_by_step[&7], snap.gpu_total_by_step[&7]), (21.0, 9.0));
+    assert_eq!((snap.gpu_passes["gpu.plugin.ocean.water"][&7], snap.cpu_stages["encode"][&7]), (5.0, 18.0));
+
     // 3. Retained gzipped runtime.trace Perfetto/Chrome trace artifact.
     let trace_doc = json!({
         "traceEvents": [

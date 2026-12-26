@@ -78,7 +78,12 @@ The passes with a timer leave out copies, compute work between them and all plug
 - `timed` in `frameTime.gpu` is `allWork` for frames measured this way and `timedPasses` for the others. The totals hold only the first kind as soon as one such frame has arrived.
 - A plugin appears as `plugin.<id>.<stage>`.
 - `aheadMs` is work submitted before the frame, such as `rayStructures`. It is not in `spanMs`, but the parts include it.
+- Uploads and copies for streaming go to the card on their own and are in neither.
 - Not every graphics card can time work between passes. Apple cards cannot. The player then writes a note and keeps to the timed passes.
+
+The script step `{"trace": "frames.json"}` writes the kept frames as a trace for `ui.perfetto.dev` or `chrome://tracing`. The main thread and the graphics card have a lane each. Their clocks are not aligned, so compare lengths and `frame` numbers between the lanes, not places. On the graphics card each part lies where it ran. On the main thread the parts of a frame are totals, laid end to end.
+
+`python3 tests/e2e/scene_speed.py desktop SCENE --parts` prints an average frame by name, the dearest part first, and the path of its trace. A card that is mostly idle lowers its clock and every part then takes longer, so compare scenes only at the same clock.
 
 ## Reading a result
 

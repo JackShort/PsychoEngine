@@ -277,6 +277,45 @@ impl FrameTimes {
         };
         json!({"status":status,"spanMs":null,"passSumMs":null,"outsidePassesMs":null})
     }
+    /// The kept frames in the format that Chrome's and Perfetto's viewers open. One lane has the
+    /// main thread and one the graphics card. Their clocks are not aligned: the first frame of each
+    /// lane begins at zero. The parts of the main thread are totals, laid end to end.
+    pub fn trace(&self) -> Value {
+        let lane = |pid: u32, name: &str| json!({"ph":"M","pid":pid,"tid":1,"name":"process_name","args":{"name":name}});
+        let mut events = vec![lane(1, "Main thread"), lane(2, "Graphics card")];
+        let mut span = |pid: u32, kind: &str, name: String, at: f64, ms: f64, args: Value| {
+            // Both ends are rounded, so that neighbours never overlap.
+            let [from, to] = [at, at + ms].map(|ms| (ms * 1000. + 1e-3).floor());
+            events.push(json!({"ph":"X","pid":pid,"tid":1,"cat":kind,"name":name,"ts":from,"dur":to - from,"args":args}));
+        };
+        let mut at = 0.;
+        for (n, frame) in self.done.iter().enumerate() {
+            let args = json!({"frame":frame.id,"targetMs":round3(frame.target)});
+            span(1, "cpu", "Frame".into(), at, frame.ms, args.clone());
+            let mut part_at = at;
+            for (name, ms) in PARTS.iter().zip(frame.parts).filter_map(|(name, ms)| Some((name, ms?))) {
+                span(1, "cpu", name.to_string(), part_at, ms, args.clone());
+                part_at += ms;
+            }
+            at += frame.ms;
+            // A new device has a clock of its own.
+            let Some(row) = &frame.shares else { continue };
+            let zero = self.done.iter().find(|f| f.renderer == frame.renderer && f.shares.is_some()).and_then(|f| f.shares.as_ref()).map_or(0., |s| s.start);
+            let before = self.done.iter().take(n).filter(|f| f.renderer != frame.renderer).map(|f| f.ms).sum::<f64>();
+            let start = before + row.start - zero;
+            span(2, "gpu", "Device frame".into(), start, row.span as f64, json!({"frame":frame.id,"timed":source(row.whole),"aheadMs":round3(row.ahead as f64),"unnamedMs":round3(row.unnamed as f64)}));
+            let mut done = f64::MIN;
+            for part in &row.parts {
+                let from = (start + part.at as f64).max(done);
+                done = from.max(start + part.at as f64 + part.ms as f64);
+                if part.at >= 0. {
+                    done = done.min(start + row.span as f64).max(from);
+                }
+                span(2, "gpu", part.name.to_string(), from, done - from, args.clone());
+            }
+        }
+        json!({"traceEvents":events,"displayTimeUnit":"ms","metadata":{"timeUnit":"us","clocks":"not aligned between the lanes"}})
+    }
     /// Finished frames only. The one being drawn has no end yet.
     pub fn report(&self) -> Value {
         let named = |parts: &[Option<f64>]| PARTS.iter().zip(parts).map(|(name, ms)| (name.to_string(), json!(ms.map(round3)))).collect::<Map<_, _>>();
@@ -375,6 +414,30 @@ mod tests {
         let long = &times.report()["long"][0];
         assert_eq!((&long["ms"], &long["unexplainedMs"]), (&json!(971.0), &json!(0.0)));
         assert_eq!((&long["partsMs"]["after"], &long["partsMs"]["script"], &long["partsMs"]["skipped"]), (&json!(4.0), &json!(950.0), &json!(10.0)));
+    }
+
+    #[test]
+    fn a_trace_has_both_lanes_and_the_same_totals() {
+        let (mut times, mut at) = (FrameTimes::default(), Instant::now());
+        for id in 1..=4 {
+            frame(&mut times, &mut at, id, 0., 0.);
+        }
+        let rows = [1u32, 2].map(|frame| {
+            let parts = vec![Part { name: Name::Pass("rayStructures"), at: -1.5, ms: 1. }, Part { name: Name::Pass("forward"), at: 0.5, ms: 3. }];
+            Row { frame, start: 5000. + frame as f64 * 16., span: 4., ahead: 1., unnamed: 1., parts, whole: true }
+        });
+        times.gpu_parts(rows.to_vec());
+        let trace = times.trace();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let of = |kind: &str, name: &str| events.iter().filter(|e| e["cat"] == kind && e["name"] == name).map(|e| (e["args"]["frame"].as_u64().unwrap(), e["ts"].as_f64().unwrap(), e["dur"].as_f64().unwrap())).collect::<Vec<_>>();
+        assert_eq!(of("gpu", "Device frame"), [(1, 0., 4000.), (2, 16000., 4000.)]);
+        assert_eq!(of("gpu", "forward"), [(1, 500., 3000.), (2, 16500., 3000.)]);
+        assert_eq!(of("gpu", "rayStructures"), [(1, -1500., 1000.), (2, 14500., 1000.)]);
+        // The parts of the main thread lie inside its frames.
+        let frames = of("cpu", "Frame");
+        assert_eq!(frames.len(), times.report()["frames"].as_u64().unwrap() as usize);
+        assert!(frames.windows(2).all(|f| (f[0].1 + f[0].2 - f[1].1).abs() <= 1.));
+        assert!(of("cpu", "update").iter().zip(&frames).all(|(part, frame)| part.2 == 2000. && part.1 >= frame.1 && part.1 + part.2 <= frame.1 + frame.2));
     }
 
     #[test]
