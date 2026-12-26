@@ -4,6 +4,8 @@ namespace pe_player_desktop
 
 /// As many controllers as SDL's shim knows at once
 priv const MOST_PADS: u64 = 16u64
+/// A tick of a game, in nanoseconds
+priv const GAME_TICK_NS: f64 = 1000000000.0 / 60.0
 
 pub struct DeviceInput {
     pub input: world.PlayerInput
@@ -12,11 +14,13 @@ pub struct DeviceInput {
     /// Where the mouse was, in pixels of a page
     pointer: Option<[f64; 2]>
     pub focused: bool
+    /// When the last tick of the game was due, by the clock of the events. None while the game stands still.
+    last_tick: Option<u64>
 }
 
 /// `focused` is whether the window has the keyboard already.
 pub fn DeviceInput.new(move plan: world.ControlPlan, focused: bool) -> DeviceInput {
-    DeviceInput { input: world.PlayerInput.new(move plan), connected: Vec.new<u32>(), pointer: .None, focused }
+    DeviceInput { input: world.PlayerInput.new(move plan), connected: Vec.new<u32>(), pointer: .None, focused, last_tick: .None }
 }
 
 /// How many pixels of a page one unit of the mouse is
@@ -37,6 +41,30 @@ pub fn DeviceInput.is_bound(d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent) -> bool 
     d.input.is_bound(code, d.input.held_with(event_flags(ev)))
 }
 
+/// Notes where the game is in time, after the ticks of a turn: `alpha` of a tick had gone by since the last
+/// one at `turned_ns`, a time of `std.perf.now_ns`. None if it stands still.
+pub fn DeviceInput.ticked(mut d: DeviceInput, turned_ns: u64, alpha: Option<f32>) needs { pe.ffi.sdl3.Sdl3Raw } {
+    d.last_tick = match alpha {
+        .Some(share) => .Some(tick_time(pe.ffi.sdl3.Sdl3Raw.ticks_ns(), std.perf.now_ns() - turned_ns, share))
+        .None => Option<u64>.None
+    }
+}
+
+/// When the last tick was due, if `alpha` of a tick had gone by since then `ago_ns` before `now`
+fn tick_time(now: u64, ago_ns: u64, alpha: f32) -> u64 {
+    let ago = ago_ns + (alpha.to_f64() * GAME_TICK_NS).to_u64()
+    if ago < now { now - ago } else { 0u64 }
+}
+
+/// Where in the tick that is under way an event came. The loop looks for events once a frame, so their own
+/// time counts and not when they are read. One from before the last tick is late and comes first.
+priv fn DeviceInput.moment_of(d: DeviceInput, at: u64) -> Option<f64> {
+    let .Some(last) = d.last_tick else { return Option<f64>.None }
+    if at == 0u64 { return Option<f64>.None }
+    if at <= last { return .Some(0.0) }
+    .Some(std.num.min((at - last).to_f64() / GAME_TICK_NS, 0.999))
+}
+
 /// Takes in an event. `playing` is whether the game runs and nothing lies over it, and `locked`
 /// whether it holds the mouse.
 pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe.ffi.sdl3.PeSdlWindowState, playing: bool, locked: bool) {
@@ -54,9 +82,19 @@ pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe
     } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
         // A key that is held repeats itself, which says nothing new.
         if !playing || ev.id_b != 0i64 { return }
-        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_down(code, held) }
+        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) {
+            let moment = d.moment_of(ev.timestamp_ns)
+            d.input.set_moment(moment)
+            d.input.key_down(code, held)
+            d.input.set_moment(.None)
+        }
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN {
-        if playing { d.input.button_down(ev.id_b.to_u32(), held) }
+        if !playing { return }
+        // As in `main`, a click of the free mouse has none.
+        let moment = if locked { d.moment_of(ev.timestamp_ns) } else { Option<f64>.None }
+        d.input.set_moment(moment)
+        d.input.button_down(ev.id_b.to_u32(), held)
+        d.input.set_moment(.None)
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
         d.input.button_up(ev.id_b.to_u32())
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION {
@@ -97,6 +135,7 @@ priv fn DeviceInput.hear_finger(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, 
 fn DeviceInput.let_go(mut d: DeviceInput) {
     d.input.reset()
     d.pointer = .None
+    d.last_tick = .None
 }
 
 /// What the controllers said, for the player

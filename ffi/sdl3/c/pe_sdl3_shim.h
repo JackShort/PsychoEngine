@@ -224,6 +224,8 @@ void     pe_sdl_window_minimize(uint64_t win_id);
 void     pe_sdl_window_front(uint64_t win_id);
 
 /* Event Pump & System Termination */
+/* The clock of timestamp_ns in PeSdlEvent */
+uint64_t pe_sdl_ticks_ns(void);
 /* A text of more than 64 bytes comes in several events of its kind. All but the last have id_b 1.
  * After PE_SDL_EV_TERMINATING save, exit the program, and fetch no more events: on Windows the system
  * waits for that. */

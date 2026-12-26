@@ -106,3 +106,43 @@ test "a controller that was played with and is gone stops the game" {
     assert d.take_pads([], false).lost
     assert !d.take_pads([], false).lost
 }
+
+test "a key and a button of the held mouse say when in the tick they went down" {
+    // Four tenths of a tick had gone by five milliseconds ago.
+    assert tick_time(1000000000u64, 5000000u64, 0.0f32) == 995000000u64
+    let last = tick_time(1000000000u64, 5000000u64, 0.4f32)
+    assert last > 988333000u64 && last < 988334000u64
+    assert tick_time(3u64, 5000000u64, 0.4f32) == 0u64
+
+    let plan = r#"{"look":true,"actions":[{"id":"use","key":"KeyE"},{"id":"fire","key":null,"mouse":0}]}"#
+    // When the last tick was due, when E went down, and what the game is told in thousandths
+    let rows: [(Option<u64>, u64, i64); 6] = [
+        (.Some(1000000000u64), 1005000000u64, 300i64), (.Some(1000000000u64), 1000000000u64, 0i64),
+        (.Some(1000000000u64), 999000000u64, 0i64), (.Some(1000000000u64), 1200000000u64, 999i64),
+        (.Some(1000000000u64), 0u64, -1i64), (.None, 1005000000u64, -1i64),
+    ]
+    let told = |o: world.InputOffer, name: str| -> i64 {
+        match o.moments.get_cloned(name) { .Some(x) => std.f64.round(x * 1000.0).to_i64(), .None => -1i64 }
+    }
+    for i in 0u64..6u64 {
+        let d = devices_of(plan)
+        d.last_tick = rows[i].0
+        let ev = key_event(pe.ffi.sdl3.EV_KEY_DOWN, 8i64)
+        ev.timestamp_ns = rows[i].1
+        d.hear(ev, seen_window(), true, false)
+        assert told(d.offer(true, false, false), "use") == rows[i].2
+    }
+    for locked in [true, false] {
+        let d = devices_of(plan)
+        d.last_tick = .Some(1000000000u64)
+        let click = zero_sdl_event()
+        click.kind = pe.ffi.sdl3.EV_MOUSE_DOWN
+        click.timestamp_ns = 1005000000u64
+        d.hear(click, seen_window(), true, locked)
+        let offer = d.offer(true, false, locked)
+        assert offer.held.get_cloned("fire") == .Some(1.0) && told(offer, "fire") == (if locked { 300i64 } else { -1i64 })
+        // Whoever stops playing starts to count anew.
+        d.let_go()
+        assert d.last_tick is .None
+    }
+}

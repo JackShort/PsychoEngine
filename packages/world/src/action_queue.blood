@@ -48,13 +48,21 @@ priv struct HeldSource {
     required: Modifiers
 }
 
+/// A change of a control that no tick has had yet
+@derive(Copy)
+priv struct WaitingLevel {
+    value: f64
+    /// When in its tick it went down, in thousandths of the tick, if that was measured
+    moment: Option<u32>
+}
+
 priv struct WaitingControl {
     id: str
     /// What it comes to with everything that holds it
     value: f64
     /// What the last tick was given
     confirmed: f64
-    levels: Vec<f64>
+    levels: Vec<WaitingLevel>
     /// What the last sample offered, until a tick takes it
     offered: Option<f64>
 }
@@ -62,18 +70,30 @@ priv struct WaitingControl {
 pub struct ActionQueue {
     sources: Vec<HeldSource>
     controls: Vec<WaitingControl>
+    /// What a source that goes down now is noted with
+    moment: Option<u32>
     /// Changes that had no room any more
     pub dropped: u32
 }
 
 pub fn ActionQueue.new() -> ActionQueue {
-    ActionQueue { sources: Vec.new<HeldSource>(), controls: Vec.new<WaitingControl>(), dropped: 0u32 }
+    ActionQueue { sources: Vec.new<HeldSource>(), controls: Vec.new<WaitingControl>(), moment: .None, dropped: 0u32 }
 }
 
 /// Everything is let go, and nothing waits any more.
 pub fn ActionQueue.clear(mut q: ActionQueue) {
     q.sources.clear()
     q.controls.clear()
+    q.moment = .None
+}
+
+/// Where in the tick that is under way the sources go down that `hold` is told of from now on, from 0 to
+/// 1. Without one nobody knows.
+fn ActionQueue.set_moment(mut q: ActionQueue, share: Option<f64>) {
+    q.moment = match share {
+        .Some(x) => if std.f64.is_finite(x) { .Some(std.f64.round(std.num.clamp(x, 0.0, 1.0) * 1000.0).to_u32()) } else { Option<u32>.None }
+        .None => Option<u32>.None
+    }
 }
 
 priv fn ActionQueue.place_of(q: ActionQueue, source: str) -> Option<u64> {
@@ -87,14 +107,15 @@ fn ActionQueue.hold(mut q: ActionQueue, source: str, move press: Press, required
     let id = press.id.clone()
     let is_action = press.is_action
     q.sources.push(HeldSource { source: source.clone(), press: move press, required })
-    q.settle(id, is_action)
+    let moment = q.moment
+    q.settle(id, is_action, moment)
 }
 
 /// A source comes up. It gives back exactly what it had pressed: by now its key could mean another control.
 fn ActionQueue.release(mut q: ActionQueue, source: str) {
     let .Some(at) = q.place_of(source) else { return }
     let gone = q.sources.remove(at) catch { _ => return }
-    q.settle(gone.press.id, gone.press.is_action)
+    q.settle(gone.press.id, gone.press.is_action, .None)
 }
 
 /// A key came up that others needed held.
@@ -111,29 +132,29 @@ fn ActionQueue.release_needing(mut q: ActionQueue, released: Modifiers, held: Mo
 }
 
 /// Queues the new level of a control if it has one.
-priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool) {
+priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool, moment: Option<u32>) {
     let sum = 0.0
     for i in 0u64..q.sources.len() { if q.sources[i].press.id == id { sum += q.sources[i].press.sign } }
     let value = control_level(sum)
     let at = q.controls.len()
     for i in 0u64..q.controls.len() { if q.controls[i].id == id { at = i } }
     if at == q.controls.len() {
-        q.controls.push(WaitingControl { id: id.clone(), value: 0.0, confirmed: 0.0, levels: Vec.new<f64>(), offered: .None })
+        q.controls.push(WaitingControl { id: id.clone(), value: 0.0, confirmed: 0.0, levels: Vec.new<WaitingLevel>(), offered: .None })
     }
     if q.controls[at].value == value { return }
     q.controls[at].value = value
     // Who turns round at once wants no tick of standing in between.
     let n = q.controls[at].levels.len()
     if !is_action && n > 0u64 {
-        let prior = if n >= 2u64 { q.controls[at].levels[n - 2u64] } else { q.controls[at].confirmed }
-        if value * prior < 0.0 && q.controls[at].levels[n - 1u64] == 0.0 { q.controls[at].levels.truncate(n - 1u64) }
+        let prior = if n >= 2u64 { q.controls[at].levels[n - 2u64].value } else { q.controls[at].confirmed }
+        if value * prior < 0.0 && q.controls[at].levels[n - 1u64].value == 0.0 { q.controls[at].levels.truncate(n - 1u64) }
     }
     if q.controls[at].levels.len() >= MOST_WAITING {
         // A press and its release, so that nothing stays held. The first one was offered already.
         for _ in 0u32..2u32 { let _ = q.controls[at].levels.remove(1u64) catch { _ => return } }
         q.dropped += 2u32
     }
-    q.controls[at].levels.push(value)
+    q.controls[at].levels.push(WaitingLevel { value, moment: if value != 0.0 { moment } else { Option<u32>.None } })
 }
 
 /// What the next tick gets, with the `levels` of sticks and the like. The same again until `commit`.
@@ -141,7 +162,7 @@ fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe
     let sums = levels.clone_map()
     for i in 0u64..q.controls.len() {
         let waits = !q.controls[i].levels.is_empty()
-        let v = if waits { q.controls[i].levels[0u64] } else { q.controls[i].value }
+        let v = if waits { q.controls[i].levels[0u64].value } else { q.controls[i].value }
         q.controls[i].offered = if waits { .Some(v) } else { .None }
         let id = q.controls[i].id.clone()
         let sum = control_level((sums.get_cloned(id) ?? 0.0) + v)
@@ -156,13 +177,23 @@ fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe
     out
 }
 
+/// Where in the next tick those controls went down of which it is known. The same again until `commit`.
+fn ActionQueue.moments(q: ActionQueue) -> pe_codec.SortedMap<f64> {
+    let out = pe_codec.SortedMap.new<f64>()
+    for i in 0u64..q.controls.len() {
+        if q.controls[i].levels.len() == 0u64 { continue }
+        if q.controls[i].levels[0u64].moment is .Some(at) { let _ = out.insert(q.controls[i].id.clone(), at.to_f64() / 1000.0) }
+    }
+    out
+}
+
 /// A tick has used the last sample.
 fn ActionQueue.commit(mut q: ActionQueue) {
     for i in 0u64..q.controls.len() {
         let .Some(v) = q.controls[i].offered else { continue }
         q.controls[i].offered = .None
         q.controls[i].confirmed = v
-        if !q.controls[i].levels.is_empty() && q.controls[i].levels[0u64] == v {
+        if !q.controls[i].levels.is_empty() && q.controls[i].levels[0u64].value == v {
             let _ = q.controls[i].levels.remove(0u64) catch { _ => return }
         }
     }
