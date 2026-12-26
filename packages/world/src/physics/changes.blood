@@ -38,6 +38,27 @@ fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [
     }
 }
 
+/// Notes where a body is to walk in the next tick, or refuses it. `Physics.touch` has to follow.
+fn BodyEntry.walk(mut e: BodyEntry, request: CharacterMove) -> Result<(), str> {
+    if !(e.body.kind is .Kinematic) || e.body.sensor { return .Err("Character movement needs a solid kinematic body") }
+    if e.body.shape is .Mesh { .. } {
+        return .Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape")
+    }
+    request.validate()?
+    let way = request
+    way.displacement = zero3(request.displacement)
+    way.step_height = zero_f32(request.step_height)
+    way.snap_distance = zero_f32(request.snap_distance)
+    way.max_slope_degrees = zero_f32(request.max_slope_degrees)
+    // A target that came first says where the body faces during the walk
+    if e.target is .Some((_, facing)) {
+        e.pose.rotation = facing
+        e.target = .None
+    }
+    e.controller = .Some(way)
+    .Ok(())
+}
+
 /// Makes a change that `check_change` has passed. What an impulse would throw too fast goes on at the
 /// limit in the same direction. `Physics.touch` has to follow.
 fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4]) {
@@ -93,7 +114,8 @@ priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3]) -> pe_math.DVec3 {
     vec3_d(point).sub(e.center())
 }
 
-priv fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
+/// `Physics.touch` has to follow.
+fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
     w.entries[idx].check_change(change, v, turn)?
     w.entries[idx].make_change(change, v, turn)
     .Ok(())
@@ -172,26 +194,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             w.entries[idx].target = .None
             w.entries[idx].controller = .None
         }
-        .MoveAndSlide { request } => {
-            if !(w.entries[idx].body.kind is .Kinematic) || w.entries[idx].body.sensor {
-                return .Err("Character movement needs a solid kinematic body")
-            }
-            if w.entries[idx].body.shape is .Mesh { .. } {
-                return .Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape")
-            }
-            request.validate()?
-            let walk = request
-            walk.displacement = zero3(request.displacement)
-            walk.step_height = zero_f32(request.step_height)
-            walk.snap_distance = zero_f32(request.snap_distance)
-            walk.max_slope_degrees = zero_f32(request.max_slope_degrees)
-            // A target that came first says where the body faces during the walk
-            if w.entries[idx].target is .Some((_, facing)) {
-                w.entries[idx].pose.rotation = facing
-                w.entries[idx].target = .None
-            }
-            w.entries[idx].controller = .Some(walk)
-        }
+        .MoveAndSlide { request } => { w.entries[idx].walk(request)? }
         .Frame { frame } => { w.change_frame(idx, frame)? }
         .CollisionFilter { layer, mask, group } => {
             if layer is .Some(n) {

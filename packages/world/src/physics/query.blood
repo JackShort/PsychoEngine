@@ -96,36 +96,58 @@ priv fn Physics.check_filter(w: Physics, f: QueryFilter) -> Result<(), str> {
 }
 
 /// `length` is that of the whole way.
-priv fn hit_from_cast(id: str, sensor: bool, surface: Option<str>, cast: CastHit, length: f64) -> Hit {
-    let feature = cast.feature
-    Hit {
-        id: id.clone()
-        sensor: sensor
-        // On what was hit. While a solid is inside, that is not where the two meet in the middle
-        point: arr_f32(cast.contact.on_b())
-        normal: arr_f32(cast.contact.n)
-        distance: zero_f32((length * cast.fraction).to_f32())
-        fraction: zero_f32(cast.fraction.to_f32())
-        penetration: cast.depth()
-        surface: match surface { .Some(s) => .Some(s.clone()), .None => .None }
-        triangle: if feature.triangle == 0xffffffffu32 { .None } else { .Some(feature.triangle) }
-        part: if feature.part == 0xffffffffu32 { .None } else { .Some(feature.part.to_u16()) }
-    }
+/// What a question found, before it gets a name. Numbers are rounded as in a `Hit`, for the order
+/// goes by them.
+@derive(Copy)
+struct Found {
+    /// The place of the body in `Physics.entries`, or `GROUND_PLACE`.
+    place: u64
+    distance: f32
+    depth: f32
+    cast: CastHit
 }
 
-fn BodyEntry.hit_of(e: BodyEntry, cast: CastHit, length: f64) -> Hit {
-    hit_from_cast(e.id, e.body.sensor, e.body.surface, cast, length)
+const GROUND_PLACE: u64 = 18446744073709551615u64
+
+/// `length` is that of the whole way.
+fn Found.new(place: u64, cast: CastHit, length: f64) -> Found {
+    Found { place: place, distance: zero_f32((length * cast.fraction).to_f32()), depth: cast.depth(), cast: cast }
 }
 
-fn ground_hit(surface: Option<str>, cast: CastHit, length: f64) -> Hit {
-    hit_from_cast(GROUND_ID, false, surface, cast, length)
-}
-
-/// The nearer hit comes first, then the deeper one, then the name.
-fn hit_before(a: Hit, b: Hit) -> bool {
+/// The nearer one comes first, then the deeper one, then the name.
+fn Found.before(a: Found, b: Found, entries: [BodyEntry]) -> bool {
     if a.distance != b.distance { return a.distance < b.distance }
-    if a.penetration != b.penetration { return a.penetration > b.penetration }
-    pe_codec.cmp_str_bytes(a.id, b.id) is .Less
+    if a.depth != b.depth { return a.depth > b.depth }
+    // Bodies stand in the order of their names, the ground does not
+    if a.place != GROUND_PLACE && b.place != GROUND_PLACE { return a.place < b.place }
+    if a.place == b.place { return false }
+    if a.place == GROUND_PLACE { return pe_codec.cmp_str_bytes(GROUND_ID, entries[b.place].id) is .Less }
+    pe_codec.cmp_str_bytes(entries[a.place].id, GROUND_ID) is .Less
+}
+
+fn Found.hit(f: Found, entries: [BodyEntry], ground: Option<str>) -> Hit {
+    let c = f.cast
+    let hit = Hit {
+        id: GROUND_ID.clone()
+        sensor: false
+        // On what was hit. While a solid is inside, that is not where the two meet in the middle
+        point: arr_f32(c.contact.on_b())
+        normal: arr_f32(c.contact.n)
+        distance: f.distance
+        fraction: zero_f32(c.fraction.to_f32())
+        penetration: f.depth
+        surface: .None
+        triangle: if c.feature.triangle == 0xffffffffu32 { .None } else { .Some(c.feature.triangle) }
+        part: if c.feature.part == 0xffffffffu32 { .None } else { .Some(c.feature.part.to_u16()) }
+    }
+    if f.place == GROUND_PLACE {
+        if ground is .Some(s) { hit.surface = .Some(s.clone()) }
+        return hit
+    }
+    hit.id = entries[f.place].id.clone()
+    hit.sensor = entries[f.place].body.sensor
+    if entries[f.place].body.surface is .Some(s) { hit.surface = .Some(s.clone()) }
+    hit
 }
 
 /// Which bodies are near what, for many questions between two ticks. It holds no view into the
@@ -215,31 +237,34 @@ priv fn QueryIndex.near(x: QueryIndex, w: Physics, region: Bounds) -> Vec<u64> {
     out
 }
 
-priv fn QueryIndex.answer(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked, filter: QueryFilter) -> Vec<Hit> {
+/// `left_out` is the place of a body to leave out.
+priv fn QueryIndex.find(x: QueryIndex, w: Physics, terrain: Terrain, a: Asked, filter: QueryFilter, left_out: u64) -> Vec<Found> {
     let none = pe_math.DVec3.zero()
     let length = a.travel.length()
     let region = shape_swept_bounds(a.shape, .None, a.p, a.q, a.travel, none, none).grow(CAST_EPS)
-    let hits = Vec.new<Hit>()
+    let out = Vec.new<Found>()
     for i in move x.near(w, region) {
+        if i == left_out { continue }
         let e = w.entries[i]
         if !e.pose.enabled || !filter.admits(e.id, e.body) || !region.intersects(e.bounds()) { continue }
-        let found = if length == 0.0 {
+        let cast = if length == 0.0 {
             e.overlap(a.shape, a.p, a.q, false, .Any)
         } else {
             e.cast(a.shape, a.p, a.q, a.travel, false, .Any, false)
         }
-        if found is .Some(c) { hits.push(e.hit_of(c, length)) }
+        if cast is .Some(c) { out.push(Found.new(i, c, length)) }
     }
     let on_ground = filter.terrain && filter.layer != 0u32 && (filter.mask & w.config.terrain_layer) != 0u32
     if filter.ignore is .Some(id) { if id == GROUND_ID { on_ground = false } }
     if on_ground {
-        if surface_cast_linear(a.shape, a.p, a.q, a.travel, terrain, .Any) is .Some(c) {
-            hits.push(ground_hit(w.config.terrain_surface, c, length))
-        }
+        if surface_cast_linear(a.shape, a.p, a.q, a.travel, terrain, .Any) is .Some(c) { out.push(Found.new(GROUND_PLACE, c, length)) }
     }
-    hits.sort_by(|m: Hit, n: Hit| -> Ordering { if hit_before(m, n) { .Less } else if hit_before(n, m) { .Greater } else { .Equal } })
-    hits.truncate(filter.limit)
-    hits
+    let entries = w.entries.view_of()
+    out.sort_by(|m: Found, n: Found| -> Ordering {
+        if m.before(n, entries) { .Less } else if n.before(m, entries) { .Greater } else { .Equal }
+    })
+    out.truncate(filter.limit)
+    out
 }
 
 priv fn PhysicsQuery.filter(x: PhysicsQuery) -> QueryFilter {
@@ -261,7 +286,34 @@ pub fn QueryIndex.query(x: QueryIndex, w: Physics, terrain: Terrain, query: Phys
     let a = query.check()?
     let filter = query.filter()
     w.check_filter(filter)?
-    .Ok(x.answer(w, terrain, a, filter))
+    let found = x.find(w, terrain, a, filter, GROUND_PLACE)
+    let hits = Vec.with_capacity<Hit>(found.len())
+    for i in 0u64..found.len() { hits.push(found[i].hit(w.entries.view_of(), w.config.terrain_surface)) }
+    .Ok(move hits)
+}
+
+/// The bodies that a ray meets, the nearest first, without names or copies. `out` is emptied before.
+/// The ground counts, as `BodyRef.ground()`. Sensors and the body `ignore` do not. A question that
+/// `Physics.query` would refuse meets nothing.
+pub fn QueryIndex.ray(
+    x: QueryIndex, w: Physics, terrain: Terrain, origin: [f32; 3], direction: [f32; 3], distance: f32,
+    ignore: Option<BodyRef>, limit: u32, mut out: Vec<BodyRef>,
+) {
+    out.clear()
+    let filter = QueryFilter.default()
+    filter.limit = limit.to_u64()
+    if !(x.check(w) is .Ok(_)) { return }
+    let .Ok(a) = PhysicsQuery.check(.Ray { origin: origin, direction: direction, distance: distance, filter: QueryFilter.default() }) else { return }
+    // No body stands at the place of the ground
+    let left_out = match ignore { .Some(body) => w.indices.place_of(body) ?? GROUND_PLACE, .None => GROUND_PLACE }
+    let found = x.find(w, terrain, a, filter, left_out)
+    for i in 0u64..found.len() {
+        if found[i].place == GROUND_PLACE {
+            out.push(BodyRef.ground())
+        } else if w.ref_at(w.entries[found[i].place].index.to_u64()) is .Some(body) {
+            out.push(body)
+        }
+    }
 }
 
 /// Whether an upright sphere or capsule touches any body on a straight way, or where it is if there

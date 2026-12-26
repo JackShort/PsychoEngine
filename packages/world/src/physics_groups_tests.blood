@@ -77,6 +77,22 @@ priv fn roll(mut state: u32, n: u32) -> u32 {
     (state >> 8u32) % n
 }
 
+/// The walk is the second of two rows. The first asks for too many slides and has to be refused alone.
+priv fn walk_by_row(mut w: Physics, id: str, how: CharacterMove) -> Result<(), str> {
+    let rows = Vec.new<WalkRow>()
+    if w.body_ref(id) is .Some(body) {
+        let row = WalkRow {
+            body: body, displacement: how.displacement, step_height: how.step_height, snap_distance: how.snap_distance
+            max_slope_degrees: how.max_slope_degrees, max_slides: how.max_slides.to_u32(), carry: how.carry
+        }
+        let wrong = row
+        wrong.max_slides = 9u32
+        rows.push(wrong)
+        rows.push(row)
+    }
+    if w.walk_rows_each(rows.view_of()) == 1u32 { .Ok(()) } else { .Err("refused") }
+}
+
 /// One change at random. Bodies refuse some of them, and that is fine: the copy is made afterwards.
 priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: u32, tick: u32) {
     let at = roll(mut state, w.entries.len().to_u32()).to_u64()
@@ -101,7 +117,7 @@ priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: 
         5u32 => {
             let walk = CharacterMove.default()
             walk.displacement = [0.05f32, 0.0f32, 0.02f32]
-            w.apply(plate, .MoveAndSlide { request: walk })
+            if heavy { w.apply(plate, .MoveAndSlide { request: walk }) } else { walk_by_row(mut w, plate, walk) }
         }
         6u32 => w.apply("broom", .Velocity { v: [side * 6.0f32, 0.0f32, 0.0f32] })
         7u32 => w.apply(id, .Frame { frame: if framed { .None } else { .Some("lift") } })
@@ -122,8 +138,15 @@ priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: 
         13u32 => w.insert("${which}crate${tick}", box_of(0.2f32, 0.2f32, 0.2f32), [p[0u64] + side, p[1u64] + 0.8f32, p[2u64]], NO_TURN)
         14u32 => {
             let rows = Vec.new<BodyRow>()
+            // The body `lift` is led, so it refuses this one, and the next row still counts
+            if !heavy { if w.body_ref("lift") is .Some(lift) { rows.push(BodyRow.impulse(lift, [0.0f32, 1.0f32, 0.0f32])) } }
             if w.body_ref(id) is .Some(body) { rows.push(BodyRow.velocity(body, [side, 1.0f32, side])) }
-            w.apply_rows(rows.view_of())
+            if heavy {
+                w.apply_rows(rows.view_of())
+            } else {
+                let _ = w.apply_rows_each(rows.view_of())
+                .Ok(())
+            }
         }
         _ => {
             let wall = box_of(0.4f32, 0.2f32, 0.4f32)

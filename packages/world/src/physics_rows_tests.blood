@@ -88,6 +88,53 @@ test "one wrong row changes no body" {
     assert w.apply_rows(none.view_of()) is .Ok(_)
 }
 
+test "of many changes one by one, a refused one stops no other" {
+    let w = world_to_change()
+    let good = world_to_change()
+    let .Some(wall) = w.body_ref("wall") else { assert false; return }
+    let up = [0.0f32, 1.0f32, 0.0f32]
+    let rows = Vec.new<BodyRow>()
+    rows.push(BodyRow.velocity(wall, up))
+    for r in move rows_of_tick(w, 1u32) { rows.push(r) }
+    rows.push(BodyRow.velocity(BodyRef { index: 8u32, generation: 0u32 }, up))
+    assert w.apply_rows_each(rows.view_of()) == 2u32
+    let fine = rows_of_tick(good, 1u32)
+    assert good.apply_rows(fine.view_of()) is .Ok(_)
+    assert w.digest_u64() == good.digest_u64()
+}
+
+test "bodies that walk by row go where bodies that walk by name go" {
+    let names = Vec.new<str>()
+    for i in 0u64..12u64 { names.push("unit-${100u64 + i}") }
+    let by_name = world_of_units(names)
+    let by_row = world_of_units(names)
+    let ground = Terrain.default()
+    for tick in 1u32..=30u32 {
+        let rows = Vec.new<WalkRow>()
+        for i in 0u64..names.len() {
+            let request = CharacterMove.default()
+            let speed = unit_speed(i, tick)
+            request.displacement = [speed[0u64] / 60.0f32, -0.01f32, speed[2u64] / 60.0f32]
+            let .Some(body) = by_row.body_ref(names[i]) else { assert false; return }
+            rows.push(WalkRow {
+                body: body, displacement: request.displacement, step_height: request.step_height, snap_distance: request.snap_distance
+                max_slope_degrees: request.max_slope_degrees, max_slides: request.max_slides.to_u32(), carry: request.carry
+            })
+            assert by_name.apply(names[i], .MoveAndSlide { request: request }) is .Ok(_)
+        }
+        // Neither the order of the rows nor a refused one matters
+        rows.reverse()
+        let wrong = rows[0u64]
+        wrong.max_slides = 9u32
+        rows.push(wrong)
+        assert by_row.walk_rows_each(rows.view_of()) == 1u32
+        assert by_name.step_at(ground, 0.0f32, tick) is .Ok(_)
+        assert by_row.step_at(ground, 0.0f32, tick) is .Ok(_)
+        assert by_row.digest_u64() == by_name.digest_u64()
+    }
+    assert by_row.entries[0u64].pose.translation[0u64] != 0.0f32
+}
+
 test "a body keeps its number, whatever comes in before it" {
     let w = Physics.default()
     let b = Body.default()
