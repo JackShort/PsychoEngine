@@ -24,8 +24,11 @@ use std::collections::{BTreeMap,VecDeque};
 use serde_json::{json,Value};
 pub const SNAP_INTERVAL:u32=120;
 const SNAP_CAP:u32=24;
-/// The ticks between two snapshots of a run that is at `tick`. They lie farther apart the longer
-/// it has played, so that a few of them span all of it. Each one holds what the next ticks change.
+/// How many of the last snapshots stay close together, so that a step back computes little.
+const SNAP_NEAR:u32=4;
+/// The ticks between two of the older snapshots of a run that is at `tick`. They lie farther apart
+/// the longer it has played, so that a few of them span all of it. Each one holds what the next
+/// ticks change.
 fn snap_interval(tick:u32)->u32{
     SNAP_INTERVAL.saturating_mul(tick.div_ceil(SNAP_INTERVAL*SNAP_CAP).next_power_of_two())
 }
@@ -341,9 +344,11 @@ impl Run{
     let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
     });
-    let result=self.step_level(next);
+    let result=self.step_level(next).and_then(|step|{
+        if next%SNAP_INTERVAL==0{self.state.invariant()?;}
+        Ok(step)
+    });
     let step=self.stepped(next,result)?;
-    if next%SNAP_INTERVAL==0{self.state.invariant()?;}
     self.publish(next,step)?;
     self.temp.measure(6);
     if let Some((start,loading))=observation{
@@ -370,11 +375,11 @@ impl Run{
     self.horizon=self.horizon.max(next);self.write_inputs();
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
-    let every=snap_interval(next);
-    if next%every==0{
+    if next%SNAP_INTERVAL==0{
+       let (every,near)=(snap_interval(next),next.saturating_sub(SNAP_NEAR*SNAP_INTERVAL));
        // The first one can be where a saved game went on.
        let first=self.cache.front().map(|s|s.state.tick);
-       let (kept,gone)=self.cache.drain(..).partition(|s|Some(s.state.tick)==first||s.state.tick%every==0);
+       let (kept,gone)=self.cache.drain(..).partition(|s|{let at=s.state.tick;Some(at)==first||at%every==0||at>near});
        self.cache=kept;crate::parallel::discard::<VecDeque<_>>(gone);
        self.cache.push_back(Snapshot{state:self.state.clone(),event_count:self.events.len(),receipt_count:self.receipts.len()});
     }

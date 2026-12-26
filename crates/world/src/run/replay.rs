@@ -171,8 +171,9 @@ mod tests {
         let mut run = game("");
         play(&mut run, 3_200);
         let kept: Vec<u32> = run.cache.iter().map(|s| s.state.tick).collect();
-        assert_eq!(kept, [vec![120], (1..=13).map(|i| i * 240).collect()].concat());
-        assert_eq!([100, 200, 700, 3_100].map(|t| run.nearest(t)), [0, 120, 480, 2_880]);
+        // The last four lie as close together as in a short run.
+        assert_eq!(kept, [vec![120], (1..=11).map(|i| i * 240).collect(), vec![2_760, 2_880, 3_000, 3_120]].concat());
+        assert_eq!([100, 200, 700, 3_100].map(|t| run.nearest(t)), [0, 120, 480, 3_000]);
         let mut fresh = game("");
         play(&mut fresh, 1_130);
         run.seek(1_130).unwrap();
