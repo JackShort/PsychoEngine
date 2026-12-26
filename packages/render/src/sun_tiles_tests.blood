@@ -1,0 +1,124 @@
+/// Whatever comes, goes or moves, the maps show what one drawn afresh would. The part of this that
+/// needs a card is in `ffi/wgpu/sun_shadow_tests.blood`.
+namespace pe_render
+
+priv fn tiles_of(rects: [[f32; 4]]) -> SunTiles {
+    let t = SunTiles {}
+    for r in rects { t.add(r) }
+    t
+}
+
+/// The rectangle of some tiles, counted from the lower corner, and a little further.
+priv fn span_of(x0: u64, y0: u64, x1: u64, y1: u64, more: f32) -> [f32; 4] {
+    [tile_edge(x0) + more, tile_edge(y0) + more, tile_edge(x1) + more, tile_edge(y1) + more]
+}
+
+priv fn within(r: [f32; 4]) -> [f32; 4] {
+    let d = 1.0e-4f32
+    [r[0u64] + d, r[1u64] + d, r[2u64] - d, r[3u64] - d]
+}
+
+test "tiles cover what touches them" {
+    let t = tiles_of([[-0.01f32, -0.01f32, 0.01f32, 0.01f32], [-3.0f32, 0.999f32, -1.5f32, 2.0f32], [0.999f32, -1.0f32, 5.0f32, -0.999f32]])
+    // Four around the middle and one in a corner. The second lies beside the map.
+    assert t.count() == 5u64
+    assert t.touches([0.0f32, 0.0f32, 0.001f32, 0.001f32]) && t.touches([-9.0f32, -9.0f32, 9.0f32, 9.0f32]) && t.touches([0.99f32, -1.0f32, 1.0f32, -0.99f32])
+    assert !t.touches([0.1f32, 0.1f32, 0.9f32, 0.9f32]) && !t.touches([1.1f32, -1.0f32, 1.2f32, 1.0f32]) && !t.touches([std.f32.NAN; 4])
+    let all = tiles_of([[-1.0f32, -1.0f32, 1.0f32, 1.0f32]])
+    assert all.count() == SUN_TILE_SIDE * SUN_TILE_SIDE
+    // Equal rows join, and all of it is covered once.
+    assert all.rects() == [[-1.0f32, -1.0f32, 1.0f32, 1.0f32]]
+    let (a, b, c) = (span_of(3u64, 5u64, 9u64, 8u64, 0.0f32), span_of(12u64, 5u64, 14u64, 8u64, 0.0f32), span_of(60u64, 63u64, 64u64, 64u64, 0.0f32))
+    let left = tiles_of([within(a), within(b), within(c)])
+    assert left.rects() == [a, b, c]
+    // Taken in turn, each comes once.
+    let whole = left
+    let (row, seen) = (7u64, SunTiles {})
+    while !left.is_empty() {
+        let (some, next) = left.take(row, 5u64)
+        assert some.count() <= 5u64 && !some.is_empty()
+        let before = seen.count()
+        seen.join(some)
+        assert before + some.count() == seen.count()
+        row = next
+    }
+    assert seen == whole
+}
+
+/// Sixty casters in a row, each on a tile of its own, without some of them.
+priv fn row_of(skip: [u64]) -> Vec<SunStill> {
+    let out: Vec<SunStill> = []
+    for k in 0u64..60u64 {
+        let gone = false
+        for s in skip { if s == k { gone = true } }
+        if !gone { out.push(SunStill { place: k, detail: 0u32, rect: span_of(k, 10u64, k + 1u64, 11u64, 1.0e-3f32) }) }
+    }
+    out
+}
+
+priv fn tile_of(k: u64) -> SunTiles { tiles_of([span_of(k, 10u64, k + 1u64, 11u64, 1.0e-3f32)]) }
+
+test "only what differs is due" {
+    let map = SunMap {}
+    assert map.look(row_of([]), .None) is .None // nothing is known yet
+    map.build(row_of([]))
+    let .Some(calm) = map.look(row_of([]), .None) else { assert false; return }
+    assert calm.tiles.is_empty()
+    // One goes, then comes back while another goes. Those next to them stay.
+    let .Some(turn) = map.look(row_of([20u64]), .None) else { assert false; return }
+    assert turn.tiles == tile_of(20u64)
+    map.renew(move turn)
+    let both = tile_of(20u64)
+    both.join(tile_of(40u64))
+    let .Some(turn) = map.look(row_of([40u64]), .None) else { assert false; return }
+    assert turn.tiles == both
+    // One takes the place of another, and the last ones go.
+    let now = row_of([20u64, 57u64, 58u64, 59u64])
+    now[3u64].place = 900u64
+    let three = tile_of(3u64)
+    for k in 57u64..60u64 { three.join(tile_of(k)) }
+    let .Some(turn) = map.look(now, .None) else { assert false; return }
+    assert turn.tiles == three
+    // Everything elsewhere is another map.
+    let moved = [SunStill { place: k + 100u64, detail: 0u32, rect: [-1.0f32, -1.0f32, 1.0f32, 1.0f32] } for k in 0u64..60u64]
+    assert map.look(moved, .None) is .None
+}
+
+test "another level of detail waits for its share" {
+    let columns = { detail: u32 => [SunStill { place: k, detail, rect: span_of(k, 0u64, k + 1u64, 64u64, 1.0e-4f32) } for k in 0u64..64u64] }
+    let map = SunMap {}
+    map.build(columns(1u32))
+    let (turns, seen) = (0u64, SunTiles {})
+    loop {
+        let .Some(turn) = map.look(columns(2u32), .None) else { assert false; return }
+        if turn.tiles.is_empty() { break }
+        assert turn.tiles.count() <= SUN_TILE_SHARE
+        seen.join(turn.tiles)
+        turns += 1u64
+        map.renew(move turn)
+    }
+    assert seen.count() == SUN_TILE_SIDE * SUN_TILE_SIDE && turns == SUN_TILE_SIDE * SUN_TILE_SIDE / SUN_TILE_SHARE
+}
+
+test "a view moves on by whole texels of the same grid" {
+    let (side, width) = (4096u32, 1024.0f32)
+    let sun = pe_math.vec3(0.4f32, 0.8f32, 0.3f32).normalize()
+    let at = { c: pe_math.Vec3, sun: pe_math.Vec3 => cascade_matrix(c, sun, width, side, cascade_reach(width)) }
+    let (a, b) = (pe_math.vec3(10.3f32, 2.0f32, -40.7f32), pe_math.vec3(31.1f32, 2.0f32, -28.2f32))
+    let .Some(shift) = SunShift.between(at(a, sun), at(b, sun), side) else { assert false; return }
+    assert std.num.max(std.i32.abs(shift.texels[0u64]), std.i32.abs(shift.texels[1u64])) > 40i32
+    // A point goes where it is told to.
+    let p = pe_math.vec3(120.0f32, 30.0f32, 77.0f32)
+    let (old, new) = (at(a, sun).transform_point3(p), at(b, sun).transform_point3(p))
+    assert old.add(shift.by).sub(new).abs().max_element() < 1.0e-5f32
+    // Another sun turns the grid, and too far is too far.
+    assert SunShift.between(at(a, sun), at(b, pe_math.vec3(0.41f32, 0.8f32, 0.3f32).normalize()), side) is .None
+    assert SunShift.between(at(a, sun), at(a.add(pe_math.vec3(600.0f32, 0.0f32, 0.0f32)), sun), side) is .None
+    // Two tiles come in at one side, and one that is cut at the other.
+    let n = SUN_TILE_SIDE.to_f32()
+    let new = SunShift { by: pe_math.vec3(-4.0f32 / n, 1.0f32 / n, 0.0f32), texels: [0i32; 2] }.new_tiles()
+    assert new.count() == 2u64 * SUN_TILE_SIDE + SUN_TILE_SIDE - 2u64
+    let middle = { x: u64, y: u64 => span_of(x, y, x, y, 1.0f32 / 64.0f32) }
+    assert new.touches(middle(63u64, 5u64)) && new.touches(middle(62u64, 5u64)) && !new.touches(middle(61u64, 5u64))
+    assert new.touches(middle(5u64, 0u64)) && !new.touches(middle(5u64, 1u64))
+}

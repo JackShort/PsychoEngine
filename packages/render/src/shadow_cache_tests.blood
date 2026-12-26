@@ -1,0 +1,89 @@
+namespace pe_render
+
+priv const EVERY: [bool; 5] = [true; 5]
+priv const NO_ONE: [bool; 5] = [false; 5]
+
+priv fn first(n: u64) -> [bool; 5] {
+    let out = NO_ONE
+    for k in 0u64..n { out[k] = true }
+    out
+}
+
+priv fn desk(mib: Option<u32>, base: u64) -> ShadowBudget { ShadowBudget.new(mib, .None, false, base * MIB, 2048u32) }
+
+test "kept shadow layers take what is free without feedback or partial layers" {
+    let p = ShadowPolicy {}
+    for _ in 0u32..120u32 { assert p.assign(desk(.None, 350u64), EVERY, EVERY) == first(2u64) }
+    assert p.capacity == 2u64 && p.evictions == 0u64 && p.budget.target - p.budget.base == 34u64 * MIB
+    // Under pressure, shrink now; wait for at least one MiB free to regrow.
+    assert p.assign(desk(.None, 353u64), EVERY, EVERY) == first(1u64)
+    assert p.assign(desk(.None, 352u64), EVERY, EVERY) == first(1u64)
+    assert p.assign(desk(.None, 351u64), EVERY, EVERY) == first(2u64)
+    assert p.assign(desk(.None, 400u64), EVERY, EVERY) == NO_ONE
+    assert p.evictions == 3u64
+}
+
+test "a compact profile and an explicit cap do not change live shadows" {
+    let p = ShadowPolicy {}
+    assert p.assign(ShadowBudget.new(.None, .None, true, 179u64 * MIB, 1024u32), EVERY, EVERY) == first(3u64)
+    assert p.budget.target == 192u64 * MIB
+    assert p.assign(ShadowBudget.new(.None, .Some(256u32), false, 239u64 * MIB, 2048u32), EVERY, EVERY) == first(1u64)
+    assert p.assign(desk(.Some(15u32), 0u64), EVERY, EVERY) == NO_ONE
+    assert p.assign(desk(.Some(16u32), 0u64), EVERY, EVERY) == first(1u64)
+    assert p.assign(desk(.Some(std.u32.MAX), 390u64), EVERY, EVERY) == EVERY
+    assert p.assign(desk(.Some(0u32), 0u64), EVERY, EVERY) == NO_ONE
+    // A 768-square depth layer needs 2.25 MiB. The browser accepts only whole MiB caps, so the
+    // first useful fixed value is 3.
+    let caps: [(u32, u64); 5] = [(2u32, 0u64), (3u32, 1u64), (5u32, 2u64), (7u32, 3u64), (12u32, 5u64)]
+    for (cap, layers) in caps {
+        let budget = ShadowBudget.new(.Some(cap), .None, true, 0u64, 768u32)
+        p.assign(budget, EVERY, EVERY)
+        assert p.capacity == layers && budget.layer == 9u64 * MIB / 4u64
+    }
+}
+
+test "the shadow pool holds every copy whatever else is on the card" {
+    let tiers: [QualityTier; 5] = [.Standard, .High, .Ultra, .Compact, .Mobile]
+    for tier in tiers {
+        let side = tier.sun_shadow()
+        let layer = side.to_u64() * side.to_u64() * 4u64
+        let edge = tier.local_shadow_atlas().to_u64()
+        // The atlas at its largest, with its own static copy.
+        let full = 5u64 * layer + 2u64 * edge * edge * 4u64
+        let p = ShadowPolicy {}
+        assert p.assign(ShadowBudget.pooled(.None, tier.shadow_pool(), full, .None, side), EVERY, EVERY) == EVERY
+        assert p.budget.target == tier.shadow_pool()
+    }
+    // A pool cut to the live maps keeps none and draws them whole.
+    let p = ShadowPolicy {}
+    assert p.assign(ShadowBudget.pooled(.None, 80u64 * MIB, 90u64 * MIB, .None, 2048u32), EVERY, EVERY) == NO_ONE
+    assert p.assign(ShadowBudget.pooled(.None, 122u64 * MIB, 90u64 * MIB, .None, 2048u32), EVERY, EVERY) == first(2u64)
+    // A phone gives way when everything together nears its total.
+    let phone = { base: u64 => ShadowBudget.pooled(.None, 72u64 * MIB, 24u64 * MIB, .Some((192u32, base * MIB)), 1024u32) }
+    assert p.assign(phone(100u64), EVERY, EVERY) == EVERY
+    assert p.assign(phone(185u64), EVERY, EVERY) == first(1u64)
+    assert p.assign(phone(300u64), EVERY, EVERY) == NO_ONE
+    // A fixed cap wins over both.
+    assert p.assign(ShadowBudget.pooled(.Some(80u32), 0u64, 0u64, .Some((1u32, 0u64)), 2048u32), EVERY, EVERY) == EVERY
+}
+
+test "recurring refreshes displace cold layers without going back and forth" {
+    let p = ShadowPolicy {}
+    let budget = desk(.Some(16u32), 0u64)
+    assert p.assign(budget, EVERY, NO_ONE) == NO_ONE
+    assert p.assign(budget, EVERY, EVERY)[0u64]
+    for i in 0u32..100u32 { p.assign(budget, EVERY, [i % 4u32 == 0u32, false, false, false, true]) }
+    assert p.owners[4u64] && p.evictions == 1u64
+    for i in 0u32..120u32 { p.assign(budget, EVERY, [i % 2u32 == 0u32, false, false, false, i % 2u32 != 0u32]) }
+    assert p.evictions == 1u64
+    assert p.assign(budget, first(2u64), [false, true, false, false, false]) == [false, true, false, false, false]
+    assert p.assign(budget, NO_ONE, NO_ONE) == NO_ONE
+    assert p.evictions == 3u64
+}
+
+test "counters tell refreshes, hits, skips and denials apart" {
+    let p = ShadowPolicy {}
+    p.assign(desk(.Some(32u32), 0u64), EVERY, first(3u64))
+    p.record([.BuildStaticAndCompose, .ComposeOverStatic, .Full, .Skip, .PatchStaticAndCompose])
+    assert p.owners == first(2u64) && [p.hits, p.builds, p.full, p.patches, p.bypasses] == [1u64; 5]
+}

@@ -1,0 +1,325 @@
+/// What of a wide sun map has to be drawn anew. Most of a town stands still, but while it is under
+/// fire something in it changes all the time: a house breaks, a wreck comes to rest. To draw every
+/// still caster again for that costs more than all other shadows together. So the kept depth of a
+/// wide map remembers what it was drawn from, and only the tiles around what came, went or changed
+/// are cleared and drawn again, from the casters that reach into them.
+///
+/// Another level of detail hardly shows in a texel this wide. Tiles that differ in nothing else
+/// wait, and a few of them are drawn on every turn.
+///
+/// A view that only moved on along its texels takes the kept depth with it, and draws the tiles
+/// that came into it.
+///
+/// In the live map the movers lie over a copy of the kept depth. The next frame puts that back
+/// only where they were, unless they were nearly everywhere.
+///
+/// Port of `crates/render/src/sun_tiles.rs`. The passes are in `sun_shadow.blood`.
+namespace pe_render
+
+/// Tiles across a map. Each is a whole number of texels wide in every profile.
+pub const SUN_TILE_SIDE: u64 = 64u64
+/// Tiles that wait which one turn draws.
+pub const SUN_TILE_SHARE: u64 = 256u64
+/// Casters that are looked through for one that is no longer where it was.
+priv const FIND_WITHIN: u64 = 32u64
+/// Beyond this part of the map all of it is drawn.
+priv const MOST_OF_MAP: f32 = 0.5f32
+/// Beyond this part of the map the kept depth is copied rather than put back in places. A copy
+/// always takes the whole map, 64 MiB of it, which keeps the memory busy for longer than drawing
+/// most of it does.
+priv const COPY_OF_MAP: f32 = 0.7f32
+
+/// A caster that stands still, in the order of the actors.
+@derive(Copy, Eq, Show)
+pub struct SunStill {
+    /// Which it is, where it stands and what it looks like.
+    pub place: u64
+    /// Its level of detail.
+    pub detail: u32
+    /// Lower and upper corner in the clip space of the map.
+    pub rect: [f32; 4]
+}
+
+/// A set of tiles, by rows.
+@derive(Copy, Eq, Show)
+pub struct SunTiles {
+    pub rows: [u64; 64] = [0u64; 64]
+}
+
+/// Rows, and columns as bits, that a rectangle touches.
+priv fn tile_span(r: [f32; 4]) -> Option<(u64, u64, u64)> {
+    let side = SUN_TILE_SIDE.to_f32()
+    let last = side - 1.0f32
+    let at: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 { at[i] = std.f32.floor((r[i] + 1.0f32) * 0.5f32 * side) }
+    if !(at[0u64] <= last && at[1u64] <= last && at[2u64] >= 0.0f32 && at[3u64] >= 0.0f32) { return .None }
+    let on: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 { on[i] = pe_math.f32_clamp(at[i], 0.0f32, last).to_u64() }
+    .Some((on[1u64], on[3u64], (std.u64.MAX >> (SUN_TILE_SIDE - 1u64 - (on[2u64] - on[0u64]))) << on[0u64]))
+}
+
+pub fn SunTiles.add(mut t: SunTiles, r: [f32; 4]) {
+    if tile_span(r) is .Some((low, high, bits)) {
+        for y in low..high + 1u64 { t.rows[y] = t.rows[y] | bits }
+    }
+}
+
+pub fn SunTiles.touches(t: SunTiles, r: [f32; 4]) -> bool {
+    let .Some((low, high, bits)) = tile_span(r) else { return false }
+    for y in low..high + 1u64 { if t.rows[y] & bits != 0u64 { return true } }
+    false
+}
+
+pub fn SunTiles.count(t: SunTiles) -> u64 {
+    let n = 0u64
+    for y in 0u64..SUN_TILE_SIDE { n += std.u64.popcount(t.rows[y]) }
+    n
+}
+
+pub fn SunTiles.is_empty(t: SunTiles) -> bool {
+    for y in 0u64..SUN_TILE_SIDE { if t.rows[y] != 0u64 { return false } }
+    true
+}
+
+pub fn SunTiles.join(mut t: SunTiles, other: SunTiles) {
+    for y in 0u64..SUN_TILE_SIDE { t.rows[y] = t.rows[y] | other.rows[y] }
+}
+
+pub fn SunTiles.leave(mut t: SunTiles, other: SunTiles) {
+    for y in 0u64..SUN_TILE_SIDE { t.rows[y] = t.rows[y] & (other.rows[y] ^ std.u64.MAX) }
+}
+
+/// Move up to `most` tiles out of the set, from row `from` on. The next one to go on with comes
+/// back as well.
+pub fn SunTiles.take(mut t: SunTiles, from: u64, most: u64) -> (SunTiles, u64) {
+    let out = SunTiles {}
+    let left = most
+    for k in 0u64..SUN_TILE_SIDE {
+        let row = (from + k) % SUN_TILE_SIDE
+        while left > 0u64 && t.rows[row] != 0u64 {
+            let lowest = 1u64 << std.u64.trailing_zeros(t.rows[row])
+            t.rows[row] = t.rows[row] ^ lowest
+            out.rows[row] = out.rows[row] | lowest
+            left -= 1u64
+        }
+        if left == 0u64 { return (out, row) }
+    }
+    (out, from)
+}
+
+/// The same area as rectangles that do not overlap: runs of tiles, over as many rows as have the
+/// same ones.
+pub fn SunTiles.rects(t: SunTiles) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    let y = 0u64
+    while y < SUN_TILE_SIDE {
+        let row = t.rows[y]
+        let high = 1u64
+        while y + high < SUN_TILE_SIDE && t.rows[y + high] == row { high += 1u64 }
+        let left = row
+        while left != 0u64 {
+            let x = std.u64.trailing_zeros(left)
+            let rest = (left >> x) ^ std.u64.MAX
+            let wide = if rest == 0u64 { 64u64 } else { std.u64.trailing_zeros(rest) }
+            left = left & (((std.u64.MAX >> (64u64 - wide)) << x) ^ std.u64.MAX)
+            out.push([tile_edge(x), tile_edge(y), tile_edge(x + wide), tile_edge(y + high)])
+        }
+        y += high
+    }
+    out
+}
+
+/// Where a tile begins in clip space.
+pub fn tile_edge(k: u64) -> f32 { k.to_f32() * 2.0f32 / SUN_TILE_SIDE.to_f32() - 1.0f32 }
+
+/// How far another view of the same direction lies from the last one, in clip space.
+@derive(Copy, Eq, Show)
+pub struct SunShift {
+    /// What the depth of a point changes by, after where it goes.
+    pub by: pe_math.Vec3
+    pub texels: [i32; 2]
+}
+
+/// `None` unless `to` shows `from` moved by whole texels, and at least half of it.
+pub fn SunShift.between(from: pe_math.Mat4, to: pe_math.Mat4, side: u32) -> Option<SunShift> {
+    if from.x_axis != to.x_axis || from.y_axis != to.y_axis || from.z_axis != to.z_axis { return .None }
+    let by = to.w_axis.sub(from.w_axis)
+    let (tx, ty) = (by.x * 0.5f32 * side.to_f32(), by.y * 0.5f32 * side.to_f32())
+    let (wx, wy) = (std.f32.round(tx), std.f32.round(ty))
+    if by.w != 0.0f32 || pe_math.f32_max(std.f32.abs(tx - wx), std.f32.abs(ty - wy)) >= 0.05f32 { return .None }
+    if pe_math.f32_max(std.f32.abs(by.x), std.f32.abs(by.y)) >= 1.0f32 { return .None }
+    let part = (1.0f32 - std.f32.abs(by.x) * 0.5f32) * (1.0f32 - std.f32.abs(by.y) * 0.5f32)
+    if part < MOST_OF_MAP { return .None }
+    let step = 2.0f32 / side.to_f32()
+    .Some(SunShift { by: pe_math.vec3(wx * step, wy * step, by.z), texels: [wx.to_i32(), wy.to_i32()] })
+}
+
+priv fn SunShift.of(s: SunShift, r: [f32; 4]) -> [f32; 4] {
+    [r[0u64] + s.by.x, r[1u64] + s.by.y, r[2u64] + s.by.x, r[3u64] + s.by.y]
+}
+
+/// Where the last view lies in this one.
+pub fn SunShift.old(s: SunShift) -> [f32; 4] { s.of([-1.0f32, -1.0f32, 1.0f32, 1.0f32]) }
+
+/// The tiles that the last view didn't show, or not all of it.
+pub fn SunShift.new_tiles(s: SunShift) -> SunTiles {
+    let o = s.old()
+    let out = SunTiles {}
+    let beside: [[f32; 4]; 4] = [
+        [-1.0f32, -1.0f32, o[0u64], 1.0f32], [o[2u64], -1.0f32, 1.0f32, 1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32, o[1u64]], [-1.0f32, o[3u64], 1.0f32, 1.0f32],
+    ]
+    // Texels lie well within a tile, so a border on one of its edges leaves the next out.
+    let some = 0.25f32 / 4096.0f32
+    for i in 0u64..4u64 {
+        let r = beside[i]
+        if r[2u64] - r[0u64] > some && r[3u64] - r[1u64] > some {
+            out.add([r[0u64] + some, r[1u64] + some, r[2u64] - some, r[3u64] - some])
+        }
+    }
+    out
+}
+
+/// What the kept depth of one map shows.
+pub struct SunKept {
+    pub stills: Vec<SunStill>
+    /// Tiles in which something has another level of detail by now.
+    pub stale: SunTiles = SunTiles {}
+    /// The row to go on with.
+    pub next: u64 = 0u64
+}
+
+/// What a frame draws anew in the kept depth of a map.
+pub struct SunTurn {
+    pub tiles: SunTiles
+    /// The view has moved on by that much.
+    pub shift: Option<SunShift> = .None
+    pub kept: SunKept
+}
+
+/// Where in the next few of a list something stands.
+priv fn found(list: [SunStill], from: u64, place: u64) -> Option<u64> {
+    for i in from..std.num.min(from + FIND_WITHIN, list.len()) { if list[i].place == place { return .Some(i - from) } }
+    .None
+}
+
+/// Tiles in which `now` differs, and those where only the detail does.
+priv fn SunKept.changes(k: SunKept, now: [SunStill], shift: Option<SunShift>) -> (SunTiles, SunTiles) {
+    let (other, finer) = (SunTiles {}, SunTiles {})
+    let (a, b) = (0u64, 0u64)
+    let old = k.stills.view_of()
+    // Where a caster was, seen from here.
+    let was = { i: u64 => match shift { .Some(s) => s.of(old[i].rect), .None => old[i].rect } }
+    while a < old.len() && b < now.len() {
+        if old[a].place == now[b].place {
+            if old[a].detail != now[b].detail { finer.add(now[b].rect) }
+            a += 1u64
+            b += 1u64
+            continue
+        }
+        // The nearer of the two goes on. What is not found again counts as gone and come, which
+        // only draws a tile too many.
+        let (skip_old, skip_new) = match found(old, a, now[b].place) {
+            .Some(n) => match found(now, b, old[a].place) {
+                .Some(m) => if m < n { (0u64, m) } else { (n, 0u64) }
+                .None => (n, 0u64)
+            }
+            .None => match found(now, b, old[a].place) {
+                .Some(m) => (0u64, m)
+                .None => (1u64, 1u64)
+            }
+        }
+        for i in a..a + skip_old { other.add(was(i)) }
+        for i in b..b + skip_new { other.add(now[i].rect) }
+        a += skip_old
+        b += skip_new
+    }
+    for i in a..old.len() { other.add(was(i)) }
+    for i in b..now.len() { other.add(now[i].rect) }
+    (other, finer)
+}
+
+/// The tiles that a turn with these casters draws, and what remains to be done.
+priv fn SunKept.due(k: SunKept, now: [SunStill], shift: Option<SunShift>) -> SunTurn {
+    let (tiles, finer) = k.changes(now, shift)
+    let stale = k.stale
+    if shift is .Some(s) {
+        stale = SunTiles {}
+        for r in k.stale.rects() { stale.add(s.of(r)) }
+    }
+    stale.join(finer)
+    stale.leave(tiles)
+    let (some, next) = stale.take(k.next, SUN_TILE_SHARE)
+    tiles.join(some)
+    if shift is .Some(s) {
+        let new = s.new_tiles()
+        tiles.join(new)
+        stale.leave(new)
+    }
+    SunTurn { tiles, shift, kept: SunKept { stills: [s for s in now], stale, next } }
+}
+
+/// What the frame has for a wide map.
+pub struct SunCasters {
+    /// All that stands still, on a turn of the map.
+    pub stills: Vec<SunStill>
+    /// Where something moves.
+    pub movers: Vec<[f32; 4]>
+}
+
+/// One wide map as the planner knows it.
+pub struct SunMap {
+    pub kept: Option<SunKept> = .None
+    /// Where movers lie over the kept depth in the live map, if that is known.
+    pub over: Option<Vec<[f32; 4]>> = .None
+    /// Of the frame at hand: the tiles to draw anew, and where to put the kept depth back, or
+    /// `None` for everywhere.
+    pub tiles: Option<SunTiles> = .None
+    pub back: Option<Vec<[f32; 4]>> = .None
+}
+
+/// What differs from the kept depth of a map, which has to be of the same view or one that `shift`
+/// tells. `None` when nothing is known of it, or most of it changed.
+pub fn SunMap.look(m: SunMap, now: [SunStill], shift: Option<SunShift>) -> Option<SunTurn> {
+    let .Some(kept) = m.kept else { return .None }
+    let turn = kept.due(now, shift)
+    if turn.tiles.count().to_f32() > MOST_OF_MAP * (SUN_TILE_SIDE * SUN_TILE_SIDE).to_f32() { return .None }
+    .Some(turn)
+}
+
+pub fn SunMap.begin(mut m: SunMap) {
+    m.tiles = .None
+    m.back = .None
+}
+
+/// The frame draws the kept depth of a map from all of these.
+pub fn SunMap.build(mut m: SunMap, now: [SunStill]) {
+    m.kept = .Some(SunKept { stills: [s for s in now] })
+    m.over = .None
+}
+
+/// It draws the tiles of a turn.
+pub fn SunMap.renew(mut m: SunMap, move turn: SunTurn) {
+    // After a shift the live map is drawn from the start.
+    if turn.shift is .Some(_) { m.over = .None }
+    m.tiles = .Some(turn.tiles)
+    m.kept = .Some(turn.kept)
+}
+
+/// Nothing is known of the kept depth and the live map any more.
+pub fn SunMap.forget(mut m: SunMap) {
+    m.kept = .None
+    m.over = .None
+}
+
+/// The live map shows the kept depth with movers over it, at these places.
+pub fn SunMap.lay(mut m: SunMap, movers: [[f32; 4]]) {
+    m.back = .None
+    if m.over is .Some(old) {
+        // Movers crowd together, so their places are joined first.
+        let tiles = match m.tiles { .Some(t) => t, .None => SunTiles {} }
+        for r in old { tiles.add(r) }
+        if tiles.count().to_f32() <= COPY_OF_MAP * (SUN_TILE_SIDE * SUN_TILE_SIDE).to_f32() { m.back = .Some(tiles.rects()) }
+    }
+    m.over = .Some([r for r in movers])
+}

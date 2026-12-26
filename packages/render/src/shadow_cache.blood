@@ -1,0 +1,109 @@
+/// Admission for optional static depth backups. Live depth is never evicted. The live maps and the
+/// backups share the shadow pool. What textures, models or the frame's own buffers hold does not
+/// matter here. Only phones, and a draw that names an overall budget, also count everything else.
+///
+/// Port of `crates/render/src/shadow_cache.rs`.
+namespace pe_render
+
+priv const MIB: u64 = 1048576u64
+
+@derive(Copy, Eq, Show)
+pub struct ShadowBudget {
+    pub requested: Option<u32> = .None
+    pub target: u64 = 0u64
+    pub base: u64 = 0u64
+    pub layer: u64 = 1u64
+    pub limit: u64 = 0u64
+    /// Free bytes a new layer needs beside itself. The overall count moves with streaming, the
+    /// live maps almost never do.
+    pub slack: u64 = 0u64
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+/// `target_mib` is the overall budget, and `base` what counts against it already. An explicit cap
+/// allows controlled comparisons even on a very full device.
+pub fn ShadowBudget.new(requested: Option<u32>, target_mib: Option<u32>, compact: bool, base: u64, side: u32) -> ShadowBudget {
+    let whole: u32 = match target_mib { .Some(v) => v, .None => if compact { 192u32 } else { 384u32 } }
+    let target = whole.to_u64() * MIB
+    ShadowBudget {
+        requested, target, base, layer: side.to_u64() * side.to_u64() * 4u64
+        limit: match requested { .Some(v) => v.to_u64() * MIB, .None => less(target, base) }
+        slack: MIB
+    }
+}
+
+/// What the pool leaves beside its live maps. `total` adds the overall budget in MiB and
+/// everything counted against it.
+pub fn ShadowBudget.pooled(requested: Option<u32>, pool: u64, live: u64, total: Option<(u32, u64)>, side: u32) -> ShadowBudget {
+    let out = ShadowBudget { target: pool, base: live, layer: side.to_u64() * side.to_u64() * 4u64, limit: less(pool, live) }
+    if total is .Some((mib, base)) {
+        let tight = ShadowBudget.new(.None, .Some(mib), false, base, side)
+        if tight.limit < out.limit { out = tight }
+    }
+    if requested is .Some(v) {
+        out.requested = requested
+        out.limit = v.to_u64() * MIB
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShadowPolicy {
+    pub budget: ShadowBudget = ShadowBudget {}
+    /// Decaying count of refreshes that actually could reuse static depth. An off-cadence cascade
+    /// ages just like one whose casters stopped moving.
+    pub demand: [f32; 5] = [0.0f32; 5]
+    pub owners: [bool; 5] = [false; 5]
+    pub capacity: u64 = 0u64
+    pub builds: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub patches: u64 = 0u64
+    pub bypasses: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub full: u64 = 0u64
+}
+
+/// Decide all ownership before recording any draws. A dormant backup may stay while there is
+/// space, but can never trigger an allocation.
+pub fn ShadowPolicy.assign(mut p: ShadowPolicy, budget: ShadowBudget, enabled: [bool; 5], want: [bool; 5]) -> [bool; 5] {
+    let old = p.owners
+    p.budget = budget
+    let slots = std.num.min(budget.limit / budget.layer, SUN_CASCADES)
+    // Give a new layer a little room to grow. Release it immediately if streaming, resolution, or
+    // another view puts us over budget.
+    if budget.requested is .None && slots > p.capacity && budget.limit - slots * budget.layer < budget.slack { slots -= 1u64 }
+    p.capacity = slots
+    // Stable ties favour the near pair. Give current owners one extra refresh of credit to avoid
+    // swapping slots on alternating frames.
+    let ranked: Vec<(f32, u64)> = []
+    for k in 0u64..SUN_CASCADES {
+        if !enabled[k] {
+            p.demand[k] = 0.0f32
+            continue
+        }
+        p.demand[k] = p.demand[k] * 0.94f32 + (if want[k] { 1.0f32 } else { 0.0f32 })
+        if want[k] || old[k] { ranked.push((p.demand[k] + (if old[k] { 1.0f32 } else { 0.0f32 }), k)) }
+    }
+    ranked.sort_by({ a, b => b.0.cmp(a.0) })
+    let keep: [bool; 5] = [false; 5]
+    for i in 0u64..std.num.min(slots, ranked.len()) { keep[ranked[i].1] = true }
+    for k in 0u64..SUN_CASCADES {
+        if old[k] && !keep[k] { p.evictions += 1u64 }
+        if enabled[k] && want[k] && !keep[k] { p.bypasses += 1u64 }
+    }
+    p.owners = keep
+    keep
+}
+
+pub fn ShadowPolicy.record(mut p: ShadowPolicy, actions: [CascadeAction; 5]) {
+    for k in 0u64..SUN_CASCADES {
+        match actions[k] {
+            .BuildStaticAndCompose => { p.builds += 1u64 }
+            .ComposeOverStatic => { p.hits += 1u64 }
+            .PatchStaticAndCompose => { p.patches += 1u64 }
+            .Full => { p.full += 1u64 }
+            .Skip => {}
+        }
+    }
+}
