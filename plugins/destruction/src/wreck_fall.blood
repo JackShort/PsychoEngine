@@ -324,6 +324,8 @@ pub struct Wreck {
     pub heaps: Vec<Heap>
     pub next: u32
     pub version: u32
+    /// Counts what a picture can see of it. `version` counts more, and this is not in the saved state.
+    pub seen: u32
     pub broken: bool
     pub falling: bool
     pub unsure: bool
@@ -353,6 +355,7 @@ pub fn Wreck.new(t: WreckTable) -> Wreck {
         heaps: move heaps
         next: 1u32
         version: 0u32
+        seen: 0u32
         broken: false
         falling: false
         unsure: false
@@ -392,6 +395,7 @@ pub fn Wreck.duplicate(w: Wreck) -> Wreck {
         heaps: move heaps
         next: w.next
         version: w.version
+        seen: w.seen
         broken: w.broken
         falling: w.falling
         unsure: w.unsure
@@ -417,9 +421,9 @@ pub fn Wreck.is_anchored(w: Wreck, t: WreckTable, part: u64) -> bool {
 }
 
 /// The number of what it shows between two ticks. Never 0.
-priv fn Wreck.picture(w: Wreck, alpha: f32) -> u64 {
-    let between = if w.moves() { std.f32.to_bits(alpha).to_u64() } else { 0u64 }
-    (w.version.to_u64() << 32u64) | between | 1u64
+priv fn Wreck.picture(w: Wreck, moves: bool, alpha: f32) -> u64 {
+    let between = if moves { std.f32.to_bits(alpha).to_u64() } else { 0u64 }
+    (w.seen.to_u64() << 32u64) | between | 1u64
 }
 
 pub fn Wreck.moves(w: Wreck) -> bool {
@@ -454,6 +458,7 @@ pub fn Wreck.firm(w: Wreck, t: WreckTable, join: u64) -> f32 {
 
 pub fn Wreck.change(mut w: Wreck) {
     w.version = w.version.wrapping_add(1u32)
+    w.seen = w.seen.wrapping_add(1u32)
 }
 
 @deterministic
@@ -462,74 +467,102 @@ pub fn mat4_zero() -> pe_math.Mat4 {
     pe_math.Mat4.from_cols(z, z, z, z)
 }
 
+/// The matrix of a joint out of the way that its piece went in the frame of the entity
 @deterministic
-pub fn mat4_is_zero(m: pe_math.Mat4) -> bool {
-    let cs = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
-    for c in 0u64..4u64 {
-        let v = cs[c]
-        if v.x != 0.0f32 || v.y != 0.0f32 || v.z != 0.0f32 || v.w != 0.0f32 { return false }
-    }
-    true
+fn WreckTable.placed(t: WreckTable, m: pe_math.Mat4) -> pe_math.Mat4 {
+    if t.place is .Some(pair) { pair[1u64].mul_mat4(m).mul_mat4(pair[0u64]) } else { m }
 }
 
+/// A piece that crumbles sinks to its foot.
 @deterministic
-pub fn Wreck.joints(w: Wreck, t: WreckTable, alpha: f32) -> Vec<pe_math.Mat4> {
-    let total = t.parts.len() + t.mounds.len()
-    let own = Vec.with_capacity<pe_math.Mat4>(total)
-    for _ in 0u64..total { own.push(pe_math.Mat4.identity()) }
+priv fn WreckTable.sunk(t: WreckTable, part: u64, left: f32) -> pe_math.Mat4 {
+    let p = t.parts[part]
+    let size = pe_math.f32_clamp(left / WRECK_CRUMBLE_TICKS.to_f32(), 0.02f32, 1.0f32)
+    let foot = pe_math.Vec3.new(p.center[0u64], p.center[1u64] - p.half[1u64], p.center[2u64])
+    pe_math.Mat4.from_translation(foot)
+        .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.new(0.5f32 + 0.5f32 * size, size, 0.5f32 + 0.5f32 * size)))
+        .mul_mat4(pe_math.Mat4.from_translation(pe_math.Vec3.new(-foot.x, -foot.y, -foot.z)))
+}
+
+/// Where a piece lies, as a note for `ShownPieces`. The factors are odd, so one other number in the
+/// motion always gives another note.
+priv fn Motion.note(m: Motion) -> u64 {
+    let two = |a: f32, b: f32| -> u64 { (std.f32.to_bits(a).to_u64() << 32u64) | std.f32.to_bits(b).to_u64() }
+    let sum = two(m.t[0u64], m.t[1u64]).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    sum = sum.wrapping_add(two(m.t[2u64], m.q[0u64]).wrapping_mul(0xbf58_476d_1ce4_e5b9u64))
+    sum = sum.wrapping_add(two(m.q[1u64], m.q[2u64]).wrapping_mul(0x94d0_49bb_1331_11ebu64))
+    sum = sum.wrapping_add(two(0.0f32, m.q[3u64]).wrapping_mul(0xd6e8_feb8_6659_fd93u64))
+    if sum <= world.PIECE_MOVES { sum + 4u64 } else { sum }
+}
+
+// These four write the joints of a picture, for a fall and for a track that shows one.
+
+/// Pieces that are at `m` at this moment and somewhere else at the next
+priv fn WreckTable.show_moving(t: WreckTable, mut out: world.ShownPieces, parts: [u32], m: pe_math.Mat4) {
+    let placed = t.placed(m)
+    for i in 0u64..parts.len() {
+        let part = parts[i].to_u64()
+        if out.wants(part, world.PIECE_MOVES) { out.joints[part] = placed }
+    }
+}
+
+fn WreckTable.show_lying(t: WreckTable, mut out: world.ShownPieces, part: u64, at: Motion) {
+    if out.wants(part, at.note()) { out.joints[part] = t.placed(at.mix(at, 0.0f32)) }
+}
+
+/// `left` ticks before it is gone
+fn WreckTable.show_crumbling(t: WreckTable, mut out: world.ShownPieces, part: u64, at: Motion, left: f32) {
+    if out.wants(part, world.PIECE_MOVES) { out.joints[part] = t.placed(at.mix(at, 0.0f32).mul_mat4(t.sunk(part, left))) }
+}
+
+/// A heap of rubble that has grown to `full` of its height
+fn WreckTable.show_heap(t: WreckTable, mut out: world.ShownPieces, mound: u64, full: f32) {
+    let joint = t.parts.len() + mound
+    if full <= 0.0f32 {
+        if out.wants(joint, world.PIECE_HIDDEN) { out.joints[joint] = mat4_zero() }
+        return
+    }
+    if !out.wants(joint, std.f32.to_bits(full).to_u64() | 0x4000_0000_0000_0000u64) { return }
+    let at = pe_math.Vec3.from_array(t.mounds[mound].at)
+    let wide = 0.4f32 + 0.6f32 * std.f32.sqrt(full)
+    out.joints[joint] = t.placed(pe_math.Mat4.from_translation(at)
+        .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.new(wide, full, wide)))
+        .mul_mat4(pe_math.Mat4.from_translation(pe_math.Vec3.new(-at.x, -at.y, -at.z))))
+}
+
+/// Writes what differs from the picture before, or everything into an empty list.
+pub fn Wreck.show(w: Wreck, t: WreckTable, alpha: f32, mut out: world.ShownPieces) {
+    let moves = w.moves()
+    let version = w.picture(moves, alpha)
+    if version == out.version {
+        out.changed.clear()
+        out.still = !moves
+        return
+    }
+    let part_of = if moves { alpha } else { 1.0f32 }
+    out.begin(t.parts.len() + t.mounds.len())
     for gi in 0u64..w.groups.len() {
         let g = w.groups[gi]
-        let m = g.was.mix(g.at, alpha).mul_mat4(pe_math.Mat4.from_translation(
-            pe_math.Vec3.new(-g.pivot[0u64], -g.pivot[1u64], -g.pivot[2u64])
-        ))
-        for pi in 0u64..g.parts.len() {
-            own[g.parts[pi].to_u64()] = m
-        }
+        let back = pe_math.Mat4.from_translation(pe_math.Vec3.new(-g.pivot[0u64], -g.pivot[1u64], -g.pivot[2u64]))
+        t.show_moving(mut out, g.parts.view_of(), g.was.mix(g.at, part_of).mul_mat4(back))
     }
     for li in 0u64..w.lies.len() {
         let e = w.lies[li]
-        own[e.part.to_u64()] = e.motion.mix(e.motion, 0.0f32)
+        let part = e.part.to_u64()
+        match w.place[part] {
+            .Crumbles { left } => t.show_crumbling(mut out, part, e.motion, left.to_f32() - part_of)
+            .Gone => {}
+            _ => t.show_lying(mut out, part, e.motion)
+        }
     }
     for i in 0u64..w.place.len() {
-        match w.place[i] {
-            .Gone => own[i] = mat4_zero()
-            .Crumbles { left } => {
-                let part = t.parts[i]
-                let size = pe_math.f32_clamp((left.to_f32() - alpha) / WRECK_CRUMBLE_TICKS.to_f32(), 0.02f32, 1.0f32)
-                let foot = pe_math.Vec3.new(part.center[0u64], part.center[1u64] - part.half[1u64], part.center[2u64])
-                let nfoot = pe_math.Vec3.new(-foot.x, -foot.y, -foot.z)
-                let sc = pe_math.Mat4.from_scale(pe_math.Vec3.new(0.5f32 + 0.5f32 * size, size, 0.5f32 + 0.5f32 * size))
-                let shrink = pe_math.Mat4.from_translation(foot).mul_mat4(sc).mul_mat4(pe_math.Mat4.from_translation(nfoot))
-                own[i] = own[i].mul_mat4(shrink)
-            }
-            _ => {}
-        }
+        if w.place[i] is .Gone && out.wants(i, world.PIECE_HIDDEN) { out.joints[i] = mat4_zero() }
     }
     for i in 0u64..w.heaps.len() {
         let h = w.heaps[i]
-        let m = t.mounds[i]
-        let full = h.showed + (h.shows - h.showed) * alpha
-        if full <= 0.0f32 {
-            own[t.parts.len() + i] = mat4_zero()
-        } else {
-            let wide = 0.4f32 + 0.6f32 * std.f32.sqrt(full)
-            let atv = pe_math.Vec3.from_array(m.at)
-            let natv = pe_math.Vec3.new(-atv.x, -atv.y, -atv.z)
-            own[t.parts.len() + i] = pe_math.Mat4.from_translation(atv)
-                .mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.new(wide, full, wide)))
-                .mul_mat4(pe_math.Mat4.from_translation(natv))
-        }
+        t.show_heap(mut out, i, h.showed + (h.shows - h.showed) * part_of)
     }
-    if t.place is .Some(pair) {
-        let pl = pair[0u64]
-        let bk = pair[1u64]
-        for i in 0u64..own.len() {
-            if !mat4_is_zero(own[i]) {
-                own[i] = bk.mul_mat4(own[i]).mul_mat4(pl)
-            }
-        }
-    }
-    own
+    out.finish(version, !moves, t.placed(pe_math.Mat4.identity()))
 }
 
 // ============================================================================
@@ -864,11 +897,6 @@ pub struct WreckCondition {
     pub top: f32
     pub broken: bool
     pub falling: bool
-}
-
-pub struct WreckPieces {
-    pub version: u64
-    pub joints: Vec<pe_math.Mat4>
 }
 
 pub struct WreckDef {
@@ -1213,24 +1241,24 @@ pub fn Wrecks.debris_sources(w: Wrecks, models: WreckModels) -> Vec<WreckDebrisS
     out
 }
 
-pub fn Wrecks.pieces(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<WreckPieces> {
-    if w.playback_pieces(models, entity, alpha) is .Some(cached) {
-        return cached
+/// Brings what a picture shows of an entity up to date. False if its model is whole, and then `out`
+/// stays as it is.
+pub fn Wrecks.pieces_into(w: Wrecks, models: WreckModels, entity: str, alpha: f32, mut out: world.ShownPieces) -> bool {
+    let .Some(def) = models.defs.get_view(entity) else { return false }
+    if w.playbacks.get_view(entity) is .Some(pb) && w.caches.get_view(pb.name) is .Some(tr) {
+        return pb.show(tr, def.table, alpha, mut out)
     }
-    let .Some(wk) = w.live.get_view(entity) else { return .None }
-    if !wk.broken { return .None }
-    let .Some(def) = models.defs.get_view(entity) else { return .None }
-    .Some(WreckPieces {
-        version: wk.picture(alpha)
-        joints: wk.joints(def.table, if wk.moves() { alpha } else { 1.0f32 })
-    })
+    let .Some(wk) = w.live.get_view(entity) else { return false }
+    if !wk.broken { return false }
+    wk.show(def.table, alpha, mut out)
+    true
 }
 
-/// The number that `pieces` gives, without the pieces. The same one means that they lie where they lay.
+/// The number that `pieces_into` leaves, without the pieces. The same one means that they lie where they lay.
 pub fn Wrecks.pieces_version(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<u64> {
     if w.playback_version(models, entity, alpha) is .Some(played) { return played }
     let .Some(wk) = w.live.get_view(entity) else { return .None }
-    if wk.broken && models.defs.contains(entity) { .Some(wk.picture(alpha)) } else { .None }
+    if wk.broken && models.defs.contains(entity) { .Some(wk.picture(wk.moves(), alpha)) } else { .None }
 }
 
 pub fn Wrecks.carry_from(mut w: Wrecks, models: WreckModels, from: Wrecks, from_models: WreckModels, wanted_ids: [str]) {
@@ -2963,7 +2991,8 @@ pub fn Wrecks.after_with_config<B: WreckBodies, P: WreckStands, G: WreckLand>(
         let .Some(wk) = w.live.remove(id) else { continue }
         let rem_ticks = def.traits.remove_after_ticks
         let has_removal = rem_ticks > 0u32 && wk.rest_age.len() > 0u64
-        if !wk.moves() && !has_removal {
+        let moves = wk.moves()
+        if !moves && !has_removal {
             let _ = w.live.insert(id, move wk)
             continue
         }
@@ -3120,7 +3149,8 @@ pub fn Wrecks.after_with_config<B: WreckBodies, P: WreckStands, G: WreckLand>(
             }
             wk.groups.push(move g)
         }
-        wk.change()
+        // What only waits to be taken away counts for the state as on `main`, but looks the same.
+        if moves { wk.change() } else { wk.version = wk.version.wrapping_add(1u32) }
         let _ = w.live.insert(id, move wk)
     }
     WreckBodies.take_lumps(mut bodies, gone.view_of())?

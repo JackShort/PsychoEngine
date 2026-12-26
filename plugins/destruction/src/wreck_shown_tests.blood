@@ -1,0 +1,100 @@
+/// What a picture gets of a building in pieces, and how little of it is new each time
+namespace pe_destruction
+
+/// All pieces as they are now, `.None` while the model is whole
+fn pieces_of_ruin(s: SimState, entity: str, alpha: f32) -> Option<world.ShownPieces> {
+    let list = world.ShownPieces.new()
+    if world.PluginServices.pieces_into(s, entity, alpha, mut list) { .Some(move list) } else { .None }
+}
+
+/// Brings `kept` up to date and says how many joints that wrote, or what is wrong with it.
+priv fn refreshed(s: SimState, entity: str, alpha: f32, mut kept: world.ShownPieces) -> Result<u64, str> {
+    let before = kept.joints.clone()
+    if !world.PluginServices.pieces_into(s, entity, alpha, mut kept) { return .Err("whole") }
+    let .Some(fresh) = pieces_of_ruin(s, entity, alpha) else { return .Err("whole for a new list") }
+    if world.PluginServices.pieces_version(s, entity, alpha) != .Some(kept.version) || fresh.version != kept.version { return .Err("another version") }
+    if fresh.still != kept.still || fresh.joints.len() != kept.joints.len() { return .Err("another form") }
+    let next = 0u64
+    for i in 0u64..fresh.joints.len() {
+        if fresh.joints[i] != kept.joints[i] { return .Err("joint $i is an old one") }
+        let told = next < kept.changed.len() && kept.changed[next].to_u64() == i
+        if told { next += 1u64 }
+        if !told && (i >= before.len() || before[i] != kept.joints[i]) { return .Err("nobody told of joint $i") }
+    }
+    if next != kept.changed.len() { return .Err("the order of what changed") }
+    .Ok(next)
+}
+
+test "a picture writes only the pieces that moved, and has the same as a new one" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    let kept = world.ShownPieces.new()
+    let few = 0u64
+    for tick in 1u32..=300u32 {
+        if tower_blow(tick) is .Some(args) { let _ = r.tell(tick, "strike", args)? }
+        r.pass(tick)?
+        if tick < 10u32 {
+            assert !world.PluginServices.pieces_into(r.state, "house0", 0.5f32, mut kept) && kept.version == 0u64
+            continue
+        }
+        for alpha in [0.25f32, 0.75f32] {
+            let done = refreshed(r.state, "house0", alpha, mut kept)
+            assert "$tick ${done.is_ok()}" == "$tick true"
+            if done is .Ok(written) && !kept.still && written < 57u64 { few += 1u64 }
+        }
+        // The same moment once more
+        assert refreshed(r.state, "house0", 0.75f32, mut kept) == .Ok(0u64)
+    }
+    // Most pictures of the fall leave more than half of the pieces as they were.
+    assert few > 20u64
+
+    for tick in 301u32..=900u32 { r.pass(tick)? }
+    assert refreshed(r.state, "house0", 0.25f32, mut kept).is_ok() && kept.still
+    assert refreshed(r.state, "house0", 0.75f32, mut kept) == .Ok(0u64)
+
+    let _ = r.tell(901u32, "repair", r#"{"target":"house0"}"#)?
+    assert !world.PluginServices.pieces_into(r.state, "house0", 0.5f32, mut kept)
+}
+
+test "a recorded fall is shown the same way" {
+    let r = Ruin.of(one_ruin(), DRY)?
+    let _ = r.tell(1u32, "cacheRecord", r#"{"target":"house0","name":"fall"}"#)?
+    for tick in 1u32..=60u32 {
+        if tower_blow(tick) is .Some(args) { let _ = r.tell(tick, "strike", args)? }
+        r.pass(tick)?
+    }
+    let _ = r.tell(61u32, "cacheRecord", r#"{"target":"house0","stop":true}"#)?
+    let _ = r.tell(61u32, "cachePlay", r#"{"target":"house0","name":"fall","rate":0.5}"#)?
+    let kept = world.ShownPieces.new()
+    let shown = 0u64
+    for tick in 61u32..=200u32 {
+        r.pass(tick)?
+        for alpha in [0.25f32, 0.75f32] {
+            if world.PluginServices.pieces_version(r.state, "house0", alpha) is .None { continue }
+            let done = refreshed(r.state, "house0", alpha, mut kept)
+            assert "$tick ${done.is_ok()}" == "$tick true"
+            shown += 1u64
+        }
+    }
+    // The track is over by now and stays at its end.
+    assert shown > 150u64 && kept.still
+    assert refreshed(r.state, "house0", 0.25f32, mut kept) == .Ok(0u64)
+}
+
+test "rubble that waits to be taken away looks the same in every tick" {
+    let part = r#"{"model":"house.broken","collapse":0.35,"removeAfterTicks":4000}"#
+    let r = Ruin.of(ruin_project(RUIN_SETTINGS, [ruin_entity("house0", RUIN_PLACE, part)]), DRY)?
+    for tick in 1u32..=900u32 {
+        if tower_blow(tick) is .Some(args) { let _ = r.tell(tick, "strike", args)? }
+        r.pass(tick)?
+    }
+    let counted = match r.state.wrecks.live.get_view("house0") { .Some(w) => w.version, .None => 0u32 }
+    let kept = world.ShownPieces.new()
+    assert refreshed(r.state, "house0", 1.0f32, mut kept).is_ok() && kept.still
+    r.poses.begin_tick()
+    r.pass(901u32)?
+    r.poses.finish_tick()
+    // The state counts on, as on `main`, but there is nothing new to see.
+    assert r.state.wrecks.live.get_view("house0") is .Some(w) && w.version == counted + 1u32
+    assert refreshed(r.state, "house0", 0.5f32, mut kept) == .Ok(0u64)
+    assert r.poses.changed().is_empty()
+}

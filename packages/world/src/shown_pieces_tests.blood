@@ -1,0 +1,60 @@
+/// Lists that keep the pieces of a broken model from one picture to the next
+namespace world
+
+priv fn risen_by(y: f32) -> pe_math.Mat4 { pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, y, 0.0f32)) }
+
+/// Four joints: the first at home, the second lies, the third moves, the fourth is gone.
+priv fn draw_four(mut list: ShownPieces, version: u64, lies_at: f32) -> u64 {
+    let written = 0u64
+    list.begin(4u64)
+    if list.wants(1u64, std.f32.to_bits(lies_at).to_u64()) { list.joints[1] = risen_by(lies_at); written += 1u64 }
+    if list.wants(2u64, PIECE_MOVES) { list.joints[2] = risen_by(version.to_f32()); written += 1u64 }
+    if list.wants(3u64, PIECE_HIDDEN) { list.joints[3] = risen_by(-1.0f32); written += 1u64 }
+    list.finish(version, false, pe_math.Mat4.identity())
+    written
+}
+
+test "a list of pieces takes only what is new" {
+    let list = ShownPieces.new()
+    assert list.version == 0u64 && list.still
+    assert draw_four(mut list, 5u64, 2.0f32) == 3u64
+    assert list.changed == [0u32, 1u32, 2u32, 3u32] && list.version == 5u64 && !list.still
+    assert list.joints[0] == pe_math.Mat4.identity() && list.joints[1] == risen_by(2.0f32)
+
+    assert draw_four(mut list, 6u64, 2.0f32) == 1u64
+    assert list.changed == [2u32] && list.joints[2] == risen_by(6.0f32) && list.joints[3] == risen_by(-1.0f32)
+    assert draw_four(mut list, 7u64, 3.0f32) == 2u64
+    assert list.changed == [1u32, 2u32] && list.joints[1] == risen_by(3.0f32)
+
+    // What stirred is at home again.
+    list.begin(4u64)
+    list.finish(8u64, true, pe_math.Mat4.identity())
+    assert list.changed == [1u32, 2u32, 3u32] && list.still
+    for i in 0u64..4u64 { assert list.joints[i] == pe_math.Mat4.identity() }
+}
+
+test "a list of pieces starts over after a jump, and is empty for a whole model" {
+    let list = ShownPieces.new()
+    let _ = draw_four(mut list, 5u64, 2.0f32)
+    list.forget()
+    assert list.version != 5u64 && list.version != 0u64
+    assert draw_four(mut list, 5u64, 2.0f32) == 3u64 && list.changed.len() == 4u64
+    list.clear()
+    assert list.version == 0u64 && list.joints.is_empty() && list.changed.is_empty() && list.still
+    assert draw_four(mut list, 5u64, 2.0f32) == 3u64 && list.changed.len() == 4u64
+    // Another model has more joints.
+    list.begin(6u64)
+    list.finish(9u64, true, pe_math.Mat4.identity())
+    assert list.joints.len() == 6u64 && list.changed.len() == 6u64
+}
+
+test "of two notes for one joint the later counts" {
+    let list = ShownPieces.new()
+    for _ in 0u32..2u32 {
+        list.begin(1u64)
+        if list.wants(0u64, 77u64) { list.joints[0] = risen_by(1.0f32) }
+        if list.wants(0u64, PIECE_HIDDEN) { list.joints[0] = risen_by(2.0f32) }
+        list.finish(1u64, true, pe_math.Mat4.identity())
+        assert list.joints[0] == risen_by(2.0f32)
+    }
+}
