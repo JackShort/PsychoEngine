@@ -11,6 +11,15 @@ struct UnitsState {
     depth: f32
 }
 
+/// What a script gets of each unit
+@derive(Copy, std.Pod)
+@repr(C)
+struct UnitRow {
+    x: f32
+    push: f32
+    moved: u32
+}
+
 @derive(Copy)
 struct UnitsSim<O> {}
 
@@ -65,6 +74,20 @@ impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
         if method == "moved" { return "${state.moved}" }
         if method == "depth" { return "${state.depth}" }
         fail pe_plugin.PluginError.UnknownMethod { plugin: "units", method: method.clone() }
+    }
+
+    fn query_rows(
+        _p: UnitsSim<O>, state: UnitsState, method: str, _args_json: str, _at: PluginTick, _terrain: Terrain, _others: O,
+        physics: Physics, _poses: pe_codec.SortedMap<ActorPose>,
+    ) -> PluginRows fails { pe_plugin.PluginError } {
+        if method != "places" { fail pe_plugin.PluginError.UnknownMethod { plugin: "units", method: method.clone() } }
+        let rows = Vec.new<UnitRow>()
+        for id in ["left", "right"] {
+            if physics.pose(id) is .Some(p) {
+                rows.push(UnitRow { x: p.translation[0u64], push: state.push, moved: state.moved })
+            }
+        }
+        PluginRows.of<UnitRow>(rows.view_of())
     }
 }
 
@@ -223,6 +246,21 @@ impl PluginSet for Linked {
         .Err("inactive plugin ${id}")
     }
 
+    fn query_rows(
+        s: Linked, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
+        physics: Physics, poses: pe_codec.SortedMap<ActorPose>,
+    ) -> Result<PluginRows, str> {
+        let units: UnitsSim<Linked> = UnitsSim {}
+        if id == WorldPlugin.id(units) && s.units is .Some(state) {
+            return ask_plugin_rows(units, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        let tide: TideSim<Linked> = TideSim {}
+        if id == WorldPlugin.id(tide) && s.tide is .Some(state) {
+            return ask_plugin_rows(tide, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
     fn command(
         mut s: Linked, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
         mut physics: Physics, mut poses: pe_codec.SortedMap<ActorPose>,
@@ -290,6 +328,30 @@ test "a plugin from outside moves bodies, sees the water of another and answers 
     assert PluginSet.query(set, "crowds", "moved", "null", at, ground, w, poses) == .Err("inactive plugin crowds")
     assert PluginSet.command(mut set, "tide", "drain", "null", at, ground, mut w, mut poses) == .Ok("null")
     assert set.tide is .Some(t) && t.level == 0.0f32
+}
+
+test "a plugin answers with plain rows" {
+    let ground = Terrain.flat(0.0f32)
+    let .Ok(set) = PluginSet.start(Linked.new(), yard([("units", "{\"push\":2}"), ("tide", "{}")]), 1u32, ground) else { assert false; return }
+    let w = two_bodies()
+    let poses = pe_codec.SortedMap.new<ActorPose>()
+    let at = PluginTick.at(1u32, 1u32, -10.0f32)
+    let .Ok(rows) = PluginSet.query_rows(set, "units", "places", "null", at, ground, w, poses) else { assert false; return }
+    let bytes = rows.bytes_view()
+    // Twelve bytes for a row, then x = -2, push = 2, moved = 0 and x = 2, push = 2, moved = 0
+    assert bytes.len() == 28u64
+    let wanted: [u8; 28] = [
+        12, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 64, 0, 0, 0, 0,
+    ]
+    for i in 0u64..28u64 { assert bytes[i] == wanted[i] }
+
+    // Even no rows say how large one is
+    let none = Vec.new<UnitRow>()
+    assert PluginRows.of<UnitRow>(none.view_of()).bytes_view().len() == 4u64
+
+    assert PluginSet.query_rows(set, "units", "moved", "null", at, ground, w, poses) is .Err(e) && e.starts_with("units.moved: ")
+    assert PluginSet.query_rows(set, "tide", "places", "null", at, ground, w, poses) is .Err(e) && e.starts_with("tide.places: ")
+    assert PluginSet.query_rows(set, "crowds", "places", "null", at, ground, w, poses) is .Err(e) && e == "inactive plugin crowds"
 }
 
 test "a copy of the plugins is thrown away without a trace" {
