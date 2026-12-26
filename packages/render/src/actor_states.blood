@@ -3,7 +3,7 @@
 /// Each tick tells which of them move, and each picture blends only those. Who rests keeps the exact
 /// place of the last tick, so that its shadows can be told to be the same, and costs nothing until it
 /// moves again. An actor that the world shows or hides is one whose pose says so. One without a pose
-/// stands where its scene has it.
+/// stands where its scene has it. One whose body is switched off does not show.
 namespace pe_render
 
 /// What the lists take of a pose.
@@ -114,33 +114,30 @@ pub fn ActorStates.heard(mut s: ActorStates) {
 /// How many move between the last two ticks.
 pub fn ActorStates.moving_count(s: ActorStates) -> u64 { s.moving.len() }
 
-/// Whether every row is still where it was in the map.
-priv fn ActorStates.placed(s: ActorStates, poses: pe_codec.SortedMap<world.ActorPose>) -> bool {
-    if s.at_place.len() != poses.len() { return false }
-    let keys = poses.keys_view()
-    for k in 0u64..s.ids.len() {
-        if s.places[k] != NO_PLACE { if keys[s.places[k].to_u64()] != s.ids[k] { return false } }
-    }
-    true
-}
-
-/// Finds everyone in the map. Both are sorted.
-priv fn ActorStates.place(mut s: ActorStates, poses: pe_codec.SortedMap<world.ActorPose>) {
-    let keys = poses.keys_view()
+/// Finds everyone among the poses, which lie in the order of their names like the rows.
+priv fn ActorStates.place(mut s: ActorStates, poses: world.Poses) {
     s.at_place.clear()
-    for _ in 0u64..keys.len() { s.at_place.push(NO_PLACE) }
+    for _ in 0u64..poses.len() { s.at_place.push(NO_PLACE) }
     let i = 0u64
     for k in 0u64..s.ids.len() {
-        while i < keys.len() && keys[i].cmp(s.ids[k]) == .Less { i += 1u64 }
-        let found = i < keys.len() && keys[i] == s.ids[k]
-        s.places[k] = if found { i.to_u32() } else { NO_PLACE }
-        if found { s.at_place[i] = k.to_u32() }
+        s.places[k] = NO_PLACE
+        while i < poses.len() {
+            let .Some(name) = poses.key_at(i) else { break }
+            let order = name.cmp(s.ids[k])
+            if order == .Greater { break }
+            if order == .Equal {
+                s.places[k] = i.to_u32()
+                s.at_place[i] = k.to_u32()
+                break
+            }
+            i += 1u64
+        }
     }
 }
 
 /// Takes over where an actor is after a tick, and whether it is on its way there.
 @inline
-priv fn ActorStates.follow(mut s: ActorStates, k: u64, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) {
+priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     let place = s.places[k]
     if place == NO_PLACE {
         if s.rows[k].known { s.rows[k] = ActorState { known: false }; s.stir(k) }
@@ -150,44 +147,37 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, previous: pe_codec.Sorted
     let .Some(new) = poses.val_at_view(place.to_u64()) else { return }
     let to = PoseLook.of(new)
     let from = to
-    // Both maps nearly always hold the same actors.
-    if previous.key_at(place.to_u64()) == .Some(s.ids[k]) {
-        if previous.val_at_view(place.to_u64()) is .Some(old) { from = PoseLook.of(old) }
-    } else if previous.get_view(s.ids[k]) is .Some(old) {
-        from = PoseLook.of(old)
-    }
+    if poses.before_at(place.to_u64()) is .Some(old) { from = PoseLook.of(old) }
+    // A body that is switched off hides its actor, and nothing blends towards that.
+    if poses.is_off(place.to_u64()) { to.visible = false }
     let moves = from != to && from.visible && to.visible
-    if from != to || s.moves[k] || !s.rows[k].known { s.stir(k) }
+    if from != to || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
     s.moves[k] = moves
     if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.rows[k] = to.state() }
 }
 
-/// The world has gone on by a tick. `previous` and `poses` are the poses before and after it.
-pub fn ActorStates.tick(mut s: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) {
-    if !s.placed(poses) { s.place(poses) }
+/// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
+/// moved until now. Call this after each tick, also if no picture lies between two of them.
+pub fn ActorStates.tick(mut s: ActorStates, poses: world.Poses) {
     s.shown = .None
-    s.moving.clear()
-    for k in 0u64..s.ids.len() { s.follow(k, previous, poses) }
-}
-
-/// The same for a world that knows who changed: `changed` has the places in `poses` of all whose pose is
-/// not that of `previous`. Nobody else is looked at but those that moved until now. The map holds the
-/// same actors as in the last tick.
-pub fn ActorStates.tick_changed(mut s: ActorStates, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>, changed: [u32]) {
-    if s.at_place.len() != poses.len() { s.tick(previous, poses); return }
-    s.shown = .None
+    if poses.reordered() || s.at_place.len() != poses.len() {
+        s.place(poses)
+        s.moving.clear()
+        for k in 0u64..s.ids.len() { s.follow(k, poses) }
+        return
+    }
     std.mem.swap(mut s.moving, mut s.moved)
     s.moving.clear()
     for i in 0u64..s.moved.len() { s.moves[s.moved[i].row.to_u64()] = false }
-    for place in changed {
+    for place in poses.changed() {
         let k = s.at_place[place.to_u64()]
-        if k != NO_PLACE { s.follow(k.to_u64(), previous, poses) }
+        if k != NO_PLACE { s.follow(k.to_u64(), poses) }
     }
     for i in 0u64..s.moved.len() {
         let k = s.moved[i].row.to_u64()
         if s.moves[k] { continue }
         s.stir(k)
-        s.follow(k, previous, poses)
+        s.follow(k, poses)
     }
 }
 
@@ -209,14 +199,16 @@ pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
 
 /// The seconds that the clip of an actor has run in the picture of the last `blend`. A clip that has
 /// just begun starts at its own time.
-fn ActorStates.seconds(s: ActorStates, row: u64, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) -> f32 {
+fn ActorStates.seconds(s: ActorStates, row: u64, poses: world.Poses) -> f32 {
     let place = s.places[row]
     if place == NO_PLACE { return 0.0f32 }
     let .Some(new) = poses.val_at_view(place.to_u64()) else { return 0.0f32 }
     let part = s.shown ?? 1.0f32
-    let .Some(old) = previous.get_view(s.ids[row]) else { return new.seconds }
-    if part >= 1.0f32 || old.visible != new.visible || old.clip != new.clip || new.seconds < old.seconds { return new.seconds }
-    old.seconds + (new.seconds - old.seconds) * part
+    if part >= 1.0f32 { return new.seconds }
+    let .Some(old) = poses.before_at(place.to_u64()) else { return new.seconds }
+    let from = poses.seconds_before(place.to_u64())
+    if old.visible != new.visible || old.clip != new.clip || new.seconds < from { return new.seconds }
+    from + (new.seconds - from) * part
 }
 
 /// Paints one part of an actor anew and gives back what it wore, for `SlabRows.leave`. `actor` counts

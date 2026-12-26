@@ -2,13 +2,32 @@
 /// that hang on each other, and 16,000 blends. The digests come from a run of that commit.
 namespace pe_render
 
-priv fn copy_poses(poses: pe_codec.SortedMap<world.ActorPose>) -> pe_codec.SortedMap<world.ActorPose> {
-    let out = pe_codec.SortedMap.with_capacity<world.ActorPose>(poses.len())
-    for i in 0u64..poses.len() {
-        let id = match poses.key_at(i) { .Some(name) => name.to_owned(), .None => "" }
-        if poses.val_at_view(i) is .Some(pose) { let _ = out.insert(move id, pose.clone_pose()) }
+/// The poses of a world that starts with these.
+fn poses_at_start(now: pe_codec.SortedMap<world.ActorPose>) -> world.Poses {
+    let (names, all): (Vec<str>, Vec<Option<world.ActorPose>>) = ([], [])
+    for i in 0u64..now.len() {
+        if now.key_at(i) is .Some(name) { names.push(name.to_owned()) }
+        if now.val_at_view(i) is .Some(pose) { all.push(.Some(pose.clone_pose())) }
     }
-    out
+    world.Poses.of(move names, move all)
+}
+
+/// The poses of a world whose last tick led from the first of these to the second.
+fn poses_between(before: pe_codec.SortedMap<world.ActorPose>, now: pe_codec.SortedMap<world.ActorPose>) -> world.Poses {
+    let p = poses_at_start(before)
+    p.begin_tick()
+    p.finish_tick()
+    go_to(mut p, now)
+    p
+}
+
+/// Another tick, which leads to these.
+fn go_to(mut p: world.Poses, now: pe_codec.SortedMap<world.ActorPose>) {
+    p.begin_tick()
+    for i in 0u64..now.len() {
+        if now.key_at(i) is .Some(name) { if now.val_at_view(i) is .Some(pose) { p.set(name, pose.clone_pose()) } }
+    }
+    p.finish_tick()
 }
 
 priv struct SceneDice { state: u32 }
@@ -226,11 +245,13 @@ test "between two ticks everyone is where they were" {
     let (r, d) = (SceneDice { state: 12u32 }, SceneSum {})
     let states = ActorStates.new(["one"])
     for _ in 0u32..4000u32 {
-        let (previous, poses) = (pe_codec.SortedMap.new<world.ActorPose>(), pe_codec.SortedMap.new<world.ActorPose>())
         let old = r.pose(.None)
-        let _ = previous.insert("one", old.clone_pose())
-        let _ = poses.insert("one", r.pose(.Some(move old)))
-        states.tick(previous, poses)
+        let poses = world.Poses.of(["one"], [.Some(old.clone_pose())])
+        states.tick(poses)
+        poses.begin_tick()
+        poses.set("one", r.pose(.Some(move old)))
+        poses.finish_tick()
+        states.tick(poses)
         for t in [0.0f32, 0.25f32, r.unit(), 1.0f32] {
             states.blend(t)
             let s = states.rows[0u64]
@@ -288,31 +309,30 @@ test "a loop of parents, one that is missing and a place that is no number are t
 test "whoever is told who changed finds the same as one that looks at all, and who rests is not written" {
     let r = SceneDice { state: 13u32 }
     let ids = ["b", "c", "e", "f"]
-    let poses = pe_codec.SortedMap.new<world.ActorPose>()
     // One without an actor lies in between, and one actor has no pose.
-    for id in ["a", "b", "c", "d", "f"] { let _ = poses.insert(id.clone(), r.pose(.None)) }
-    let previous = copy_poses(poses)
+    let names = ["a", "b", "c", "d", "f"]
+    let poses = world.Poses.of([n.clone() for n in names], [.Some(r.pose(.None)) for _ in names])
     let (all, some) = (ActorStates.new(ids), ActorStates.new(ids))
-    all.tick(previous, poses)
-    some.tick(previous, poses)
+    all.tick(poses)
+    some.tick(poses)
     assert some.moving_count() == 0u64
     assert some.blend(0.5f32) == 0u64
     assert !some.rows[2u64].known
     assert some.rows[0u64].known
     for turn in 0u32..200u32 {
-        previous = copy_poses(poses)
-        let changed: Vec<u32> = []
-        for k in 0u32..5u32 {
+        poses.begin_tick()
+        for k in 0u64..5u64 {
             if r.one(3u32) != 0u32 { continue }
-            let id = match k { 0u32 => "a", 1u32 => "b", 2u32 => "c", 3u32 => "d", _ => "f" }
-            let old = poses.get_view(id)
             let new = world.ActorPose.new(world.Presentation.default())
-            if old is .Some(o) { new = r.pose(.Some(o.clone_pose())) }
-            let _ = poses.insert(id, move new)
-            changed.push(k)
+            if poses.get_view(names[k]) is .Some(o) { new = r.pose(.Some(o.clone_pose())) }
+            poses.set(names[k], move new)
         }
-        all.tick(previous, poses)
-        some.tick_changed(previous, poses, changed)
+        poses.finish_tick()
+        assert !poses.reordered()
+        // One that forgets where they were looks at everybody.
+        all.at_place.clear()
+        all.tick(poses)
+        some.tick(poses)
         for t in [0.25f32, 0.75f32, 1.0f32] {
             let written = all.blend(t)
             assert some.blend(t) == written
