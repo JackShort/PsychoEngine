@@ -1,0 +1,172 @@
+/// Which way a surface runs. Around a limb the normals turn and along it they stay, so the direction in which
+/// they vary least is the limb's own. That is the normal tensor of Medioni, Tang and Lee, "Tensor Voting"
+/// (2000), and it needs no knowledge of how the shape was made. Where nothing shows a direction, the surface
+/// takes it over from its surroundings.
+namespace kernel.organic
+
+/// Blur over the surface. Spreads by about the root of `rounds` edges.
+@deterministic
+priv fn spread(web: Web, move x: Vec<Tensor>, rounds: u64) -> Vec<Tensor> {
+    let next = x.clone()
+    for _ in 0..rounds {
+        each(mut next, 1024, |i: u64, mut _s: Scratch| -> Tensor {
+            let (sum, n) = (x[i], 1.0f64)
+            let h = web.first(i.to_u32())
+            while h != NONE {
+                let o = x[web.to(h).to_u64()]
+                for k in 0u64..6u64 { sum.parts[k] += o.parts[k] }
+                n += 1.0
+                h = web.after(h, i.to_u32())
+            }
+            for k in 0u64..6u64 { sum.parts[k] = sum.parts[k] / n }
+            sum
+        })
+        let last = move x
+        x = move next
+        next = move last
+    }
+    x
+}
+
+/// For every point a direction along the surface, up to sign. It is shorter than one where the direction is in
+/// doubt, and zero where there is none. `reach` is how many triangle edges one bump spans.
+@deterministic
+pub fn grain(web: Web, normals: [DVec3], reach: f64) -> Vec<DVec3> {
+    let rounds = kernel.clamp(std.f64.ceil(0.5 * reach * reach), 4.0, 40.0).to_u64()
+    let ways = spread(web, [square(n, 1.0) for n in normals], rounds)
+    let turning = ways.clone()
+    each(mut ways, 256, |i: u64, mut _s: Scratch| -> Tensor {
+        let e = sorted(turning[i])
+        square(e.axes[0], e.values.y - e.values.x)
+    })
+    ways = spread(web, move ways, rounds)
+    let out = Vec.filled<DVec3>(normals.len(), DVec3.ZERO)
+    each(mut out, 256, |i: u64, mut _s: Scratch| -> DVec3 {
+        let e = sorted(ways[i])
+        let (middle, high) = (e.values.y, e.values.z)
+        let clear = if high > 1.0e-12 { (high - middle) / (high + middle) } else { 0.0f64 }
+        // At the tip of a limb its direction points out of the surface.
+        across_unit(e.axes[2], normals[i]) * clear
+    })
+    out
+}
+
+/// Normals weighted by the angle each face has at the point.
+@deterministic
+pub fn web_normals(web: Web) -> Vec<DVec3> {
+    let out = Vec.filled<DVec3>(web.points.len(), DVec3.ZERO)
+    each(mut out, 256, |i: u64, mut _s: Scratch| -> DVec3 {
+        let v = i.to_u32()
+        let sum = DVec3.ZERO
+        let h = web.first(v)
+        while h != NONE {
+            let (a, b) = (web.point(web.to(h)) - web.points[i], web.point(web.to(next(h))) - web.points[i])
+            sum = sum + kernel.unit_or_zero(web.cross(h / 3)) * pe_math.libm_atan2(a.cross(b).length(), a.dot(b))
+            h = web.after(h, v)
+        }
+        kernel.unit_or_zero(sum)
+    })
+    out
+}
+
+/// Points that say together which way they fall.
+@derive(Copy)
+priv struct Lock {
+    /// The next one up, and whether that one runs the other way.
+    up: u64
+    turned: bool
+    count: f64
+    /// Sum of the vertical directions.
+    y: f64
+}
+@inline @deterministic
+priv fn Lock.is_sure(l: Lock) -> bool { l.count > 12.0 && std.f64.abs(l.y) > 0.4 * l.count }
+/// The top of a point's lock, and whether the point runs against it.
+@deterministic
+priv fn top_of(locks: [Lock], i: u64) -> (u64, bool) {
+    let (i, turned) = (i, false)
+    while locks[i].up != i {
+        turned = turned != locks[i].turned
+        i = locks[i].up
+    }
+    (i, turned)
+}
+/// Two neighbours and how well they agree.
+@derive(Copy)
+priv struct Meeting {
+    alike: f64
+    a: u32
+    b: u32
+}
+/// Choose a sign for every direction. Neighbours that agree best are joined first, so each lock is whole
+/// before it meets the next one. Where two locks meet both already know which way they fall, and the place
+/// where they are melted together, which runs across them, has no say.
+@deterministic
+priv fn fall(web: Web, mut ways: Vec<DVec3>) {
+    let locks: Vec<Lock> = [Lock { up: i, turned: false, count: 1.0, y: ways[i].y } for i in 0..ways.len()]
+    let pairs: Vec<Meeting> = []
+    for v in 0..ways.len().to_u32() {
+        let h = web.first(v)
+        while h != NONE {
+            let o = web.to(h)
+            if v < o { pairs.push(Meeting { alike: std.f64.abs(ways[v.to_u64()].dot(ways[o.to_u64()])), a: v, b: o }) }
+            h = web.after(h, v)
+        }
+    }
+    pairs.sort_unstable_by { p, q =>
+        match unwrap.f64_total_cmp(q.alike, p.alike) {
+            .Equal => if p.a == q.a { unwrap.u32_cmp(p.b, q.b) } else { unwrap.u32_cmp(p.a, q.a) }
+            o => o
+        }
+    }
+    for p in pairs {
+        let (v, o) = (p.a.to_u64(), p.b.to_u64())
+        let (a, turned_v) = top_of(locks, v)
+        let (b, turned_o) = top_of(locks, o)
+        if a == b { continue }
+        let against = ((ways[v].dot(ways[o]) < 0.0) != turned_v) != turned_o
+        let turned = if locks[a].is_sure() && locks[b].is_sure() { locks[a].y * locks[b].y < 0.0 } else { against }
+        // The larger one stays on top, which keeps the way up short.
+        let (big, small) = if locks[a].count >= locks[b].count { (a, b) } else { (b, a) }
+        locks[big].count += locks[small].count
+        locks[big].y += if turned { -locks[small].y } else { locks[small].y }
+        locks[small].up = big
+        locks[small].turned = turned
+    }
+    for v in 0..ways.len() {
+        let (t, turned) = top_of(locks, v)
+        if turned != (locks[t].y > 0.0) { ways[v] = DVec3.new(-ways[v].x, -ways[v].y, -ways[v].z) }
+    }
+    // A point without a direction takes a neighbour's.
+    for i in 0..ways.len() {
+        let v = i.to_u32()
+        if !(ways[i].length_squared() < 1.0e-12) || !web.uses(v) { continue }
+        ways[i] = DVec3.ZERO
+        let h = web.first(v)
+        while h != NONE {
+            let w = ways[web.to(h).to_u64()]
+            if w.length_squared() > 1.0e-12 {
+                ways[i] = w
+                break
+            }
+            h = web.after(h, v)
+        }
+    }
+}
+/// Which way hair on this solid lies, from root to tip, for every point. It runs along the locks and, since the
+/// shape does not say which end is the root, falls rather than rises. None if parts of the solid only touch.
+@deterministic
+pub fn flow(solid: kernel.Solid) -> Option<Vec<DVec3>> {
+    let clean = solid.clone()
+    clean.weld(kernel.WELD)
+    let .Some(web) = Web.new(clean.points.clone(), clean.triangles.clone()) else { return .None }
+    let ways = grain(web, web_normals(web), 4.0)
+    fall(web, mut ways)
+    // Welding may have moved points together. Look them up by place.
+    let bits = |p: DVec3| -> (u64, u64, u64) { (std.f64.to_bits(p.x + 0.0), std.f64.to_bits(p.y + 0.0), std.f64.to_bits(p.z + 0.0)) }
+    let at = Map.with_capacity<(u64, u64, u64), u32>(web.points.len())
+    for i in 0..web.points.len() { at.insert(bits(web.points[i]), i.to_u32()) }
+    let out: Vec<DVec3> = Vec.with_capacity(solid.points.len())
+    for p in solid.points { out.push(match at.get_cloned(bits(p)) { .Some(i) => kernel.unit_or_zero(ways[i.to_u64()]), .None => DVec3.ZERO }) }
+    .Some(move out)
+}

@@ -1,0 +1,162 @@
+/// Seeded noise from integer hashes and plain arithmetic, so it gives the same bits on every machine.
+/// Gradient noise after Perlin, "Improving Noise" (2002), and cells after Worley, "A Cellular Texture Basis
+/// Function" (1996).
+namespace kernel.organic
+
+/// How fast averaging takes height away. Measured in the tests.
+priv const FLATTENS: f64 = 1.9
+
+/// A place on a grid of whole numbers.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+@inline @deterministic
+pub fn Spot.new(x: i64, y: i64, z: i64) -> Spot { Spot { x, y, z } }
+/// The spot at or below a point.
+@inline @deterministic
+pub fn Spot.below(p: DVec3) -> Spot { Spot { x: std.f64.floor(p.x).to_i64(), y: std.f64.floor(p.y).to_i64(), z: std.f64.floor(p.z).to_i64() } }
+@inline @deterministic
+pub fn Spot.plus(a: Spot, b: Spot) -> Spot { Spot { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline @deterministic
+pub fn Spot.less(a: Spot, b: Spot) -> Spot { Spot { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline @deterministic
+pub fn Spot.times(a: Spot, by: i64) -> Spot { Spot { x: a.x * by, y: a.y * by, z: a.z * by } }
+@inline @deterministic
+pub fn Spot.point(s: Spot) -> DVec3 { DVec3.new(s.x.to_f64(), s.y.to_f64(), s.z.to_f64()) }
+
+@inline @deterministic @overflow(wrap)
+priv fn stir(h: u64, x: i64) -> u64 {
+    let h = (h ^ x.to_u64()) * 0xbf58_476d_1ce4_e5b9
+    h ^ (h >> 31)
+}
+@inline @deterministic @overflow(wrap)
+priv fn hash_of(p: Spot, seed: u64) -> u64 {
+    let h = stir(stir(stir(seed ^ 0x9e37_79b9_7f4a_7c15, p.x), p.y), p.z) * 0x94d0_49bb_1331_11eb
+    h ^ (h >> 29)
+}
+/// Three numbers from 0 to 1.
+@inline @deterministic
+priv fn three(h: u64) -> DVec3 {
+    DVec3.new((h & 0x1f_ffff).to_f64() / 2097152.0, ((h >> 21) & 0x1f_ffff).to_f64() / 2097152.0, ((h >> 42) & 0x1f_ffff).to_f64() / 2097152.0)
+}
+
+/// Towards the edges of a cube, which spreads directions evenly.
+priv const WAYS: [[f64; 3]; 12] = [
+    [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, -1.0, 0.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]
+    [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0], [0.0, 1.0, -1.0], [0.0, -1.0, -1.0]
+]
+
+/// Smooth hills and hollows about one unit apart, from -1 to 1.
+@deterministic
+pub fn hills(p: DVec3, seed: u64) -> f64 {
+    let at = Spot.below(p)
+    let f = p - DVec3.new(std.f64.floor(p.x), std.f64.floor(p.y), std.f64.floor(p.z))
+    let fade = f * f * f * (f * (f * 6.0 - DVec3.splat(15.0)) + DVec3.splat(10.0))
+    let corner = |x: i64, y: i64, z: i64| -> f64 {
+        let way = WAYS[hash_of(Spot.new(at.x + x, at.y + y, at.z + z), seed) % 12]
+        DVec3.from_array(way).dot(f - DVec3.new(x.to_f64(), y.to_f64(), z.to_f64()))
+    }
+    let low = mix(mix(corner(0, 0, 0), corner(1, 0, 0), fade.x), mix(corner(0, 1, 0), corner(1, 1, 0), fade.x), fade.y)
+    let high = mix(mix(corner(0, 0, 1), corner(1, 0, 1), fade.x), mix(corner(0, 1, 1), corner(1, 1, 1), fade.x), fade.y)
+    kernel.clamp(mix(low, high, fade.z), -1.0, 1.0)
+}
+@inline @deterministic
+priv fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// Hills drawn out along `run` to about `along` times their length. Averaging noise along a direction turns it
+/// into streaks that follow the direction even where it changes: Cabral and Leedom, "Imaging Vector Fields
+/// Using Line Integral Convolution" (1993). A shorter `run` draws them out less.
+@deterministic
+pub fn streaks(p: DVec3, run: DVec3, along: f64, seed: u64) -> f64 {
+    // Two samples to a hill.
+    let n = std.f64.ceil(along).to_i64()
+    let step = run * ((along - 1.0) / n.to_f64())
+    let (sum, total) = (0.0f64, 0.0f64)
+    for i in 0i64..2 * n + 1 {
+        let k = i - n
+        let w = 1.0 - (if k < 0 { -k } else { k }).to_f64() / (n + 1).to_f64()
+        sum += hills(p + step * k.to_f64(), seed) * w
+        total += w
+    }
+    // Averaging flattens. This brings the height back.
+    let gain = std.f64.sqrt(1.0 + FLATTENS * (along - 1.0) * run.length())
+    kernel.clamp(sum / total * gain, -1.0, 1.0)
+}
+
+/// The two nearest of the seeds of cells, and their distances squared.
+@derive(Copy)
+priv struct Seeds {
+    first: f64
+    second: f64
+    a: DVec3
+    b: DVec3
+}
+@inline @deterministic
+priv fn Seeds.none() -> Seeds { Seeds { first: kernel.INFINITY, second: kernel.INFINITY, a: DVec3.ZERO, b: DVec3.ZERO } }
+@inline @deterministic
+priv fn Seeds.take(mut s: Seeds, d: f64, q: DVec3) {
+    if d < s.first {
+        s.second = s.first
+        s.b = s.a
+        s.first = d
+        s.a = q
+    } else if d < s.second {
+        s.second = d
+        s.b = q
+    }
+}
+
+/// Distance to the border between the two nearest of scattered seeds, 0 on the border and near 1 in the
+/// middle of a cell. Cells are `along` times as long as wide in the direction of `run`, less where it is
+/// shorter.
+@deterministic
+pub fn plates(p: DVec3, run: DVec3, along: f64, seed: u64) -> f64 {
+    if along > 1.0 { return long_plates(p, run, along, seed) }
+    let at = Spot.below(p)
+    let near = Seeds.none()
+    for z in -1i64..2i64 {
+        for y in -1i64..2i64 {
+            for x in -1i64..2i64 {
+                let cell = Spot.new(at.x + x, at.y + y, at.z + z)
+                let q = cell.point() + three(hash_of(cell, seed)) * 0.8 + DVec3.splat(0.1)
+                near.take(kernel.distance_squared(p, q), q)
+            }
+        }
+    }
+    let apart = kernel.max(kernel.distance(near.a, near.b), 1.0e-9)
+    kernel.clamp((near.second - near.first) / apart, 0.0, 1.0)
+}
+
+@deterministic
+priv fn long_plates(p: DVec3, run: DVec3, along: f64, seed: u64) -> f64 {
+    let clear = kernel.min(run.length(), 1.0)
+    let way = kernel.unit_or_zero(run)
+    // Lengths along the run count for less.
+    let share = 1.0 / (1.0 + (along - 1.0) * clear)
+    let less = 1.0 - share * share
+    let near = Seeds.none()
+    let reach = std.f64.ceil(2.0 * (1.0 + (along - 1.0) * clear)).to_i64()
+    let last: Option<Spot> = .None
+    for i in 0i64..2 * reach + 1 {
+        let at = Spot.below(p + way * (i - reach).to_f64())
+        if last == .Some(at) { continue }
+        last = .Some(at)
+        for k in 0i64..125i64 {
+            let cell = Spot.new(at.x + k % 5 - 2, at.y + k / 5 % 5 - 2, at.z + k / 25 - 2)
+            // Longer cells need fewer seeds.
+            if (hash_of(cell, seed) >> 40).to_f64() * along >= 16777216.0 { continue }
+            let q = cell.point() + three(hash_of(cell, ~seed)) * 0.8 + DVec3.splat(0.1)
+            if q == near.a || q == near.b { continue }
+            let (off, t) = (p - q, (p - q).dot(way))
+            near.take(off.length_squared() - t * t * less, q)
+        }
+    }
+    if near.second == kernel.INFINITY { return 1.0 }
+    let between = near.a - near.b
+    let t = between.dot(way)
+    let apart = std.f64.sqrt(kernel.max(between.length_squared() - t * t * less, 1.0e-18))
+    kernel.clamp((near.second - near.first) / apart, 0.0, 1.0)
+}

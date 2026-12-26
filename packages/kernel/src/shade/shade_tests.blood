@@ -1,0 +1,138 @@
+/// Where shading is hard and where it is smooth.
+namespace kernel.shade
+
+/// An outline of (radius, height) turned about Y. `names` has the surface of each piece.
+priv fn turned(outline: Vec<[f64; 2]>, names: Vec<(str, unwrap.SurfaceKind)>, segments: u32) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    for i in 0..segments {
+        let a = i.to_f64() / segments.to_f64() * kernel.TAU
+        for p in outline { s.points.push(DVec3.new(p[0] * kernel.cos(a), p[1], -p[0] * kernel.sin(a))) }
+    }
+    let n = outline.len().to_u32()
+    for k in 0..names.len() {
+        let (name, kind) = names[k]
+        let at = 0u64
+        while at < s.surfaces.len() && s.surfaces[at].name != name { at += 1 }
+        if at == s.surfaces.len() { s.surfaces.push(kernel.Surface.new(name, kind)) }
+        for i in 0..segments {
+            let (a, b) = (i * n + k.to_u32(), (i + 1) % segments * n + k.to_u32())
+            s.fan([a, b, b + 1, a + 1], at.to_u32())
+        }
+    }
+    s.weld(kernel.WELD)
+    s
+}
+priv fn round_column(radius: f64, height: f64, segments: u32) -> kernel.Solid {
+    let h = height / 2.0
+    turned([[0.0, -h], [radius, -h], [radius, h], [0.0, h]], [("bottom", unwrap.SurfaceKind.Flat), ("side", unwrap.SurfaceKind.Curved), ("top", unwrap.SurfaceKind.Flat)], segments)
+}
+priv fn round_ball(radius: f64, segments: u32) -> kernel.Solid {
+    let rings = segments / 2
+    let outline: Vec<[f64; 2]> = []
+    for i in 0..rings + 1 {
+        let a = i.to_f64() / rings.to_f64() * kernel.TAU / 2.0
+        outline.push([radius * kernel.sin(a), -radius * kernel.cos(a)])
+    }
+    turned(outline, [("skin", unwrap.SurfaceKind.Curved) for _ in 0..rings], segments)
+}
+priv fn cube(size: [f64; 3], round: f64, segments: Option<u32>) -> kernel.Solid {
+    match try kernel.shapes.build(recipe.Op.Box { size, round, segments }) { .Ok((s, _)) => s.clone(), .Err(e) => { assert e.display() == ""; kernel.Solid.empty() } }
+}
+/// How many normals meet at a place.
+priv fn normals_at(s: Shaded, p: DVec3) -> u64 {
+    let seen: Vec<DVec3> = []
+    for i in 0..s.positions.len() {
+        if kernel.distance(s.positions[i], p) >= 1.0e-6 { continue }
+        let known = false
+        for n in seen { if kernel.distance(n, s.normals[i]) < 1.0e-6 { known = true } }
+        if !known { seen.push(s.normals[i]) }
+    }
+    seen.len()
+}
+/// The points and normals of a named surface.
+priv fn on(solid: kernel.Solid, s: Shaded, name: str) -> Vec<(DVec3, DVec3)> {
+    [(s.positions[i], s.normals[i]) for i in 0..s.positions.len() if solid.surfaces[s.surface[i].to_u64()].name == name]
+}
+
+test "a plain box is hard and a rounded one is smooth with flat faces" {
+    let plain = shade(cube([1.0, 1.0, 1.0], 0.0, .None))
+    assert plain.positions.len() == 24 && normals_at(plain, DVec3.splat(0.5)) == 3
+    for steps in [4u32, 8, 20] {
+        let solid = cube([1.0, 0.4, 0.7], 0.05, .Some(steps))
+        let s = shade(solid)
+        for (_, n) in on(solid, s, "top") { assert n == DVec3.Y }
+        // Every point has one normal, so no crease is visible anywhere.
+        for p in s.positions { assert normals_at(s, p) == 1 }
+    }
+}
+test "a cylinder is round with a hard rim" {
+    let solid = round_column(1.0, 2.0, 24)
+    let s = shade(solid)
+    for (p, n) in on(solid, s, "side") { assert kernel.distance(n, DVec3.normalize(DVec3.new(p.x, 0.0, p.z))) < 1.0e-9 }
+    for (_, n) in on(solid, s, "top") { assert n == DVec3.Y }
+    assert s.positions.len() == 24 * 4 + 2
+}
+test "a cylinder cut across its facets keeps the round normals" {
+    // Each side quad is split at a height that has no point on its edges' neighbours, with an extra point inside
+    // the facet.
+    let solid = kernel.Solid.empty()
+    let side = solid.surface(kernel.Surface.new("side", unwrap.SurfaceKind.Curved))
+    let end = solid.surface(kernel.Surface.new("end", unwrap.SurfaceKind.Flat))
+    let at = |i: u64, y: f64| -> DVec3 {
+        let a = i.to_f64() / 12.0 * kernel.TAU
+        DVec3.new(kernel.cos(a), y, -kernel.sin(a))
+    }
+    for i in 0u64..12u64 {
+        let (a, b, c, d) = (at(i, 0.0), at(i + 1, 0.0), at(i + 1, 1.0), at(i, 1.0))
+        let m = a * 0.35 + b * 0.35 + c * 0.05 + d * 0.25
+        for t in [[a, b, m], [b, c, m], [c, d, m], [d, a, m]] {
+            let (p, q, r) = (solid.point(t[0]), solid.point(t[1]), solid.point(t[2]))
+            solid.triangle([p, q, r], side)
+        }
+        for t in [[DVec3.Y, d, c], [DVec3.ZERO, b, a]] {
+            let (p, q, r) = (solid.point(t[0]), solid.point(t[1]), solid.point(t[2]))
+            solid.triangle([p, q, r], end)
+        }
+    }
+    solid.weld(kernel.WELD)
+    assert solid.closure().is_closed()
+    let s = shade(solid)
+    for (p, n) in on(solid, s, "side") { assert kernel.distance(n, DVec3.normalize(DVec3.new(p.x, 0.0, p.z))) < 0.006 }
+}
+test "a sphere points outward everywhere" {
+    let s = shade(round_ball(2.0, 48))
+    for i in 0..s.positions.len() {
+        assert s.normals[i].dot(DVec3.normalize(s.positions[i])) > 0.999
+        assert std.f64.abs(s.normals[i].length() - 1.0) < 1.0e-9
+    }
+    assert s.positions.len() == 48 * 23 + 2
+}
+test "a cone has no smeared tip and a shoulder stays visible" {
+    let (flat, curved) = (unwrap.SurfaceKind.Flat, unwrap.SurfaceKind.Curved)
+    let cone = shade(turned([[0.0, 0.0], [1.0, 0.0], [0.0, 2.0]], [("base", flat), ("side", curved)], 16))
+    assert normals_at(cone, DVec3.Y * 2.0) == 16
+    // Between two straight pieces.
+    let shoulder = turned([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.5], [0.0, 1.5]], [("base", flat), ("side", curved), ("neck", curved), ("top", flat)], 32)
+    assert normals_at(shade(shoulder), DVec3.new(1.0, 1.0, 0.0)) == 2
+}
+test "a free surface splits only where it is sharp" {
+    let solid = cube([1.0, 1.0, 1.0], 0.0, .None)
+    for i in 0..solid.surfaces.len() { solid.surfaces[i].kind = unwrap.SurfaceKind.Free }
+    for t in 0..solid.owner.len() { solid.owner[t] = 0 }
+    assert shade(solid).positions.len() == 24
+    let round = round_ball(1.0, 32)
+    round.surfaces[0].kind = unwrap.SurfaceKind.Free
+    assert shade(round).positions.len() == round.points.len()
+}
+test "triangles keep their order surface and points" {
+    let solid = cube([1.0, 1.0, 1.0], 0.1, .Some(12))
+    let s = shade(solid)
+    assert s.triangles.len() == solid.triangles.len()
+    for t in 0..s.triangles.len() {
+        for k in 0u64..3u64 {
+            let v = s.triangles[t][k].to_u64()
+            assert s.point[v] == solid.triangles[t][k] && s.surface[v] == solid.owner[t]
+            assert s.positions[v] == solid.points[s.point[v].to_u64()]
+        }
+    }
+}

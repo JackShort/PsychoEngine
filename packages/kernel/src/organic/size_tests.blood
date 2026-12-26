@@ -1,0 +1,105 @@
+/// Shapes keep their size through the steps that rebuild their surface. A facet of a round shape stands for a
+/// curve that bulges off it. Whatever guesses that curve must not make the shape fatter than the true one.
+namespace kernel.organic
+
+/// A basic shape, its smallest half thickness, and the shares of that by which a rebuilt one may stand outside
+/// the true curve and inside it. `fine` is the same shape with facets so small that they are the curve.
+priv struct Basic {
+    text: str
+    fine: str
+    thick: f64
+    out: f64
+    short: f64
+}
+priv fn basics() -> Vec<Basic> {
+    let same = |text: str, thick: f64, out: f64, short: f64| -> Basic { Basic { text: text.clone(), fine: text.clone(), thick, out, short } }
+    let turned = |head: str, own: str, thick: f64, out: f64, short: f64| -> Basic { Basic { text: "{$head$own}", fine: "{$head,'segments':128}", thick, out, short } }
+    [
+        same("{'op':'box','size':[0.3,0.1,0.2]}", 0.05, 0.01, 0.01)
+        Basic { text: "{'op':'box','size':[0.3,0.1,0.2],'round':0.02}", fine: "{'op':'box','size':[0.3,0.1,0.2],'round':0.02,'segments':32}", thick: 0.05, out: 0.01, short: 0.03 }
+        // A blend rounds off the knife edge.
+        same("{'op':'wedge','size':[0.2,0.1,0.3]}", 0.05, 0.01, 0.12)
+        turned("'op':'cylinder','radius':0.05,'height':0.4", "", 0.05, 0.01, 0.03)
+        turned("'op':'cylinder','radius':0.3,'height':0.04", "", 0.02, 0.04, 0.04)
+        turned("'op':'cylinder','radius':0.05,'height':0.3,'top':0.02", "", 0.02, 0.02, 0.03)
+        turned("'op':'tube','radius':0.1,'wall':0.03,'height':0.4", "", 0.015, 0.04, 0.05)
+        turned("'op':'sphere','radius':0.1", "", 0.1, 0.01, 0.02)
+        turned("'op':'capsule','radius':0.04,'height':0.5", "", 0.04, 0.01, 0.03)
+        turned("'op':'torus','radius':0.2,'tube':0.04", "", 0.04, 0.02, 0.02)
+        same("{'op':'extrude','profile':{'kind':'rect','size':[0.2,0.1],'round':0.02},'height':0.3}", 0.05, 0.02, 0.02)
+        // Eight sides fall short of the circle by 8 percent, and a ball of them by 14.
+        turned("'op':'sphere','radius':0.1", ",'segments':8", 0.1, 0.03, 0.06)
+        turned("'op':'capsule','radius':0.04,'height':0.5", ",'segments':8", 0.04, 0.03, 0.07)
+        turned("'op':'cylinder','radius':0.05,'height':0.4", ",'segments':8", 0.05, 0.08, 0.09)
+    ]
+}
+
+/// How far `a` reaches out of `b`, in shares of `size`.
+priv fn reach_out(a: kernel.Solid, b: kernel.Solid, size: f64) -> f64 {
+    let body = kernel.check.Body.new(b)
+    let most = 0.0
+    let look = |p: DVec3| { if body.nearest(p, kernel.INFINITY) is .Some(n) { most = kernel.max(most, n.signed) } }
+    for p in a.points { look(p) }
+    for t in 0..a.triangles.len() {
+        let c = a.corners(t)
+        look(kernel.over(c[0] + c[1] + c[2], 3.0))
+    }
+    most / size
+}
+
+test "a blend of one shape has its size" {
+    for b in basics() {
+        let (made, truth) = (solid_from(try melted([shape_of(b.text)], [], b.thick * 0.2, .None)), shape_of(b.fine))
+        assert made.closure().is_closed()
+        assert reach_out(made, truth, b.thick) <= b.out
+        assert reach_out(truth, made, b.thick) <= b.short
+    }
+}
+test "relief goes no further than asked" {
+    for b in basics() {
+        let r = rough_of(b.thick * 0.02, b.thick, recipe.Relief.Soft, 0)
+        r.detail = .Some(1)
+        let (made, truth) = (solid_from(try displace(shape_of(b.text), r)), shape_of(b.fine))
+        assert made.closure().is_closed()
+        assert reach_out(made, truth, b.thick) <= b.out + 0.02
+        assert reach_out(truth, made, b.thick) <= b.short + 0.02
+    }
+}
+test "fewer triangles hold the same volume" {
+    for b in basics() {
+        let (ready, truth) = (shape_of(b.text), shape_of(b.fine))
+        // Twenty four triangles are no ball.
+        let half = solid_from(try reduce(ready, std.num.max(ready.triangles.len() / 2, 60).to_u32()))
+        let soft = solid_from(try reduce(solid_from(try melted([ready.clone()], [], b.thick * 0.2, .None)), 1200))
+        assert std.f64.abs(half.volume() / ready.volume() - 1.0) <= 0.035 && std.f64.abs(soft.volume() / truth.volume() - 1.0) <= 0.035
+        assert reach_out(soft, truth, b.thick) <= b.out + 0.08
+    }
+}
+test "a reduced limb is as thick as before" {
+    let size = box_of(solid_from(try reduce(shape_of("{'op':'capsule','radius':0.04,'height':0.5}"), 200))).size()
+    assert std.f64.abs(size.x / 0.08 - 1.0) < 0.05 && std.f64.abs(size.z / 0.08 - 1.0) < 0.05
+}
+test "relief on a coarse ball does not fold" {
+    let made = |segments: u32| -> kernel.Solid { solid_from(try displace(shape_of("{'op':'sphere','radius':0.1,'segments':$segments}"), rough_of(0.1 / 30.0, 0.1 / 3.0, recipe.Relief.Soft, 0))) }
+    let (coarse, fine) = (made(8), made(64))
+    assert std.f64.abs(coarse.area() / fine.area() - 1.0) < 0.05
+    let (_, _, thin_coarse) = quality(coarse, 1.0)
+    let (_, _, thin_fine) = quality(fine, 1.0)
+    assert thin_coarse == 0 && thin_fine == 0
+    // The facets of a pyramid do meet at corners, and they stay.
+    let sharp = solid_from(try displace(shape_of("{'op':'cylinder','radius':0.1,'height':0.2,'top':0.0,'segments':8}"), rough_of(0.0005, 0.02, recipe.Relief.Soft, 0)))
+    assert std.f64.abs(sharp.volume() / shape_of("{'op':'cylinder','radius':0.1,'height':0.2,'top':0.0,'segments':64}").volume() - 1.0) < 0.06
+}
+test "relief too fine for triangles is refused at once with a size that works" {
+    let hydrant = shape_of("{'op':'cylinder','radius':0.1,'height':0.8}")
+    let .Err(e) = try displace(hydrant, rough_of(0.0004, 0.006, recipe.Relief.Soft, 0)) else { assert hydrant.points.is_empty(); return }
+    assert e.code == "displace_too_fine" && e.message.contains("material") && e.message.contains("relief") && e.fix.starts_with("size: ")
+    let size = (try std.num.parse_f64(e.fix.replace("size: ", ""))).ok() ?? 0.0
+    let m = solid_from(try displace(hydrant, rough_of(0.0004, size, recipe.Relief.Soft, 0)))
+    assert m.triangles.len() >= 60000 && m.triangles.len() < 120000
+    // Fewer layers are the other way out.
+    let r = rough_of(0.0004, 0.02, recipe.Relief.Soft, 0)
+    r.detail = .Some(4)
+    let .Err(f) = try displace(hydrant, r) else { assert hydrant.points.is_empty(); return }
+    assert f.fix.starts_with("detail: 1, or size: ")
+}

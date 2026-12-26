@@ -1,0 +1,90 @@
+/// Bring a solid to a number of triangles, spending them where the surface bends. The simplifier for levels of
+/// detail strays about half as far again at the same count, loses 1 to 16 percent of the volume, and can open a
+/// surface, as measured on a dog, a character and a tree. A model that is still being built has to stay closed,
+/// so this one does.
+namespace kernel.organic
+
+pub const LEAST: u32 = 20
+
+@deterministic
+pub fn reduce(solid: kernel.Solid, triangles: u32) -> kernel.Solid fails { kernel.Fault } {
+    if triangles < LEAST {
+        fail kernel.Fault.new("reduce_too_few", "A solid needs at least $LEAST triangles, not $triangles.").with_fix("reduce(500)")
+    }
+    if solid.triangles.len() <= triangles.to_u64() { return solid.clone() }
+    let source = Source.new(solid)
+    let web = open_web(solid, "reduce")?
+    if !simplify(mut web, triangles.to_u64()) {
+        let least = web.len()
+        fail kernel.Fault.new("reduce_too_few", "This shape falls apart below about $least triangles, so it cannot have $triangles. Its paint lines and holes need that many.")
+            .with_fix("reduce(${(least + least / 10 + 9) / 10 * 10})")
+    }
+    // So few facets carry the form in their edges, round ones too.
+    hold_sharp(mut web, unwrap.CREASE, |_a: u32, _b: u32| -> bool { false })
+    settle(mut web, 3, |p: DVec3, mut s: Scratch| -> Place { source.onto(p, mut s) })
+    fill(mut web, solid.volume(), |p: DVec3, mut s: Scratch| -> Place { source.onto(p, mut s) })
+    solid_of(web, freed(solid), |p: DVec3, mut s: Scratch| -> u32 { source.label(p, mut s) })
+}
+/// The surfaces of a solid as those of a free form.
+@deterministic
+priv fn freed(solid: kernel.Solid) -> Vec<kernel.Surface> {
+    let out = solid.surfaces.clone()
+    for i in 0..out.len() { out[i].kind = unwrap.SurfaceKind.Free }
+    out
+}
+
+/// An editable copy with its paint lines fixed.
+@deterministic
+priv fn open_web(solid: kernel.Solid, verb: str) -> Web fails { kernel.Fault } {
+    let clean = solid.clone()
+    clean.weld(kernel.WELD)
+    let .Some(web) = Web.new(clean.points.clone(), clean.triangles.clone()) else {
+        fail kernel.Fault.new("touching_edges", "Cannot $verb this shape, because two parts of it touch along an edge or at a single point.")
+            .with_fix("Overlap those parts by a few millimetres, or move them apart.")
+    }
+    let paint = |t: u32| -> u64 { paint_of(clean.surfaces[clean.owner[t.to_u64()].to_u64()].material) }
+    hold_sharp(mut web, kernel.PI, |a: u32, b: u32| -> bool { paint(a) != paint(b) })
+    web
+}
+
+/// Flat triangles cut the corners of a curve, so a coarse limb is thinner than the fine one. Push the points
+/// out until the volume is right again.
+@deterministic
+priv fn fill(mut web: Web, volume: f64, onto: |DVec3, mut Scratch| -> Place from {}) {
+    let middle = DVec3.ZERO
+    for p in web.points { middle = middle + p }
+    middle = kernel.over(middle, std.num.max(web.points.len(), 1).to_f64())
+    let missing = volume - volume_about(web, middle)
+    // Each point moves with how far its neighbours fall below its tangent.
+    let moves = Vec.filled<DVec3>(web.points.len(), DVec3.ZERO)
+    each(mut moves, 256, |i: u64, mut s: Scratch| -> DVec3 {
+        let v = i.to_u32()
+        if !web.uses(v) || web.held(v) > 0 { return DVec3.ZERO }
+        let p = web.points[i]
+        let n = onto(p, mut s).normal
+        let (sum, count) = (0.0f64, 0.0f64)
+        let h = web.first(v)
+        while h != NONE {
+            sum += (p - web.point(web.to(h))).dot(n)
+            count += 1.0
+            h = web.after(h, v)
+        }
+        n * (sum / count)
+    })
+    let before = web.points.clone()
+    for i in 0..moves.len() { web.points[i] = before[i] + moves[i] * 0.25 }
+    let gain = (volume_about(web, middle) - (volume - missing)) / 0.25
+    // Half of that drop puts an even mesh in balance. Never much more.
+    let by = if std.f64.abs(gain) < 1.0e-300 { 0.0f64 } else { kernel.clamp(missing / gain, 0.0, 0.6) }
+    for i in 0..moves.len() { web.points[i] = before[i] + moves[i] * by }
+}
+@deterministic
+priv fn volume_about(web: Web, middle: DVec3) -> f64 {
+    let sum = 0.0
+    for t in 0..web.triangles.len().to_u32() {
+        if !web.is_live(t) { continue }
+        let c = web.corners(t)
+        sum += (c[0] - middle).dot((c[1] - middle).cross(c[2] - middle)) / 6.0
+    }
+    sum
+}

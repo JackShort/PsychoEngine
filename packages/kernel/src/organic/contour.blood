@@ -1,0 +1,329 @@
+/// The surface where a sampled field is zero, as a closed manifold mesh.
+///
+/// This is dual contouring: one vertex in every cell the surface passes through and one quad around every grid
+/// edge it crosses, after Ju et al., "Dual Contouring of Hermite Data" (2002). Placing the vertex where the
+/// tangent planes meet keeps sharp edges and corners of the source shapes.
+///
+/// A cell that the surface passes through twice gets a vertex for each sheet, after Nielson, "Dual Marching
+/// Cubes" (2004). One case of his would still give an edge with four faces: two sheets that meet across one face
+/// of the grid on both sides of it. Joining the corners of that face the other way splits the sheets on both
+/// sides, so it is repaired by doing just that.
+namespace kernel.organic
+
+/// Corner `k` of a cell sits at the bits of `k`.
+@inline @deterministic
+priv fn corner(k: u64) -> Spot { Spot.new((k & 1).to_i64(), (k >> 1 & 1).to_i64(), (k >> 2).to_i64()) }
+/// Corners of each face, counter-clockwise from outside the cell: -X, +X, -Y, +Y, -Z, +Z.
+priv const FACES: [[u64; 4]; 6] = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]]
+/// The corner towards the cell on the far side of each face, or 0 where the face belongs to this one.
+priv const UPPER: [u64; 6] = [0, 1, 0, 2, 0, 4]
+/// The number of the edge between two corners: its axis times four, plus the other two bits of its place.
+@inline @deterministic
+priv fn edge_between(a: u64, b: u64) -> u64 {
+    let low = if a < b { a } else { b }
+    match a ^ b {
+        1 => low >> 1
+        2 => 4 + (low & 1 | low >> 1 & 2)
+        _ => 8 + (low & 3)
+    }
+}
+/// Edge `k` of a face.
+@inline @deterministic
+priv fn face_edge(face: u64, k: u64) -> u64 { edge_between(FACES[face][k % 4], FACES[face][(k + 1) % 4]) }
+
+/// No sheet passes through an edge.
+priv const BARE: u32 = 255
+
+pub struct Cell {
+    pub at: Spot
+    pub block: u32
+    /// Its first vertex. Each loop has one.
+    pub first: u32
+    /// Which loop passes through each of the twelve edges.
+    pub sheets: Sheets
+}
+@derive(Copy)
+pub struct Sheets {
+    pub count: u32
+    pub of: [u32; 12]
+}
+/// Where the surface crosses a grid edge.
+@derive(Copy)
+pub struct Crossing {
+    pub point: DVec3
+    pub value: Value
+}
+
+/// What the surface does in the cells of a grid.
+pub struct Contour {
+    pub cells: Vec<Cell>
+    pub vertices: u32
+    /// Three edges for each cell, those that leave its lowest corner.
+    pub crossings: Vec<Option<Crossing>>
+    /// Number of each cell of each block.
+    numbers: Vec<[u32; 64]>
+}
+@inline @deterministic
+priv fn slot(at: Spot) -> u64 { ((at.z * SIDE + at.y) * SIDE + at.x).to_u64() }
+
+@deterministic
+pub fn Contour.new<F: Distance>(field: F, grid: Grid) -> Contour {
+    let out = Contour { cells: [], vertices: 0, crossings: [], numbers: Vec.with_capacity(grid.blocks.len()) }
+    for b in 0..grid.blocks.len() {
+        let numbers: [u32; 64] = [NONE; 64]
+        for z in 0i64..SIDE {
+            for y in 0i64..SIDE {
+                for x in 0i64..SIDE {
+                    let at = Spot.new(x, y, z)
+                    let inside = 0u64
+                    for k in 0u64..8u64 { if grid.blocks[b].value(at.plus(corner(k))) < 0.0 { inside += 1 } }
+                    if inside == 0 || inside == 8 { continue }
+                    numbers[slot(at)] = out.cells.len().to_u32()
+                    out.cells.push(Cell { at: grid.blocks[b].at.plus(at), block: b.to_u32(), first: 0, sheets: Sheets { count: 0, of: [BARE; 12] } })
+                }
+            }
+        }
+        out.numbers.push(numbers)
+    }
+    out.trace(grid)
+    for i in 0..out.cells.len() {
+        out.cells[i].first = out.vertices
+        out.vertices += out.cells[i].sheets.count
+    }
+    let crossings: Vec<Option<Crossing>> = Vec.filled(out.cells.len() * 3, .None)
+    each(mut crossings, 48, |i: u64, mut s: Scratch| -> Option<Crossing> { crossing_from(field, grid, out.cells[i / 3], i % 3, mut s) })
+    out.crossings = move crossings
+    out
+}
+@deterministic
+pub fn Contour.cell(c: Contour, grid: Grid, at: Spot) -> Option<u32> {
+    let base = home(at)
+    let .Some(b) = grid.index(base) else { return .None }
+    let n = c.numbers[b.to_u64()][slot(at.less(base))]
+    if n == NONE { .None } else { .Some(n) }
+}
+
+/// Follow the surface through every cell.
+@deterministic
+priv fn Contour.trace(mut c: Contour, grid: Grid) {
+    // Faces whose corners are joined the other way, by the cell above them and four times their axis.
+    let turned = Map.new<(i64, i64, i64), bool>()
+    let doubtful: Vec<(u64, u64)> = []
+    for i in 0..c.cells.len() {
+        let sheets = loops(corner_values(grid, c.cells[i]), |_f: u64| -> bool { false })
+        c.cells[i].sheets = sheets
+        // Faces whose corners alternate, each listed once from its upper side.
+        for face in [0u64, 2u64, 4u64] {
+            if sheets.of[face_edge(face, 0)] != BARE && sheets.of[face_edge(face, 1)] != BARE && sheets.of[face_edge(face, 2)] != BARE && sheets.of[face_edge(face, 3)] != BARE {
+                doubtful.push((i, face))
+            }
+        }
+    }
+    // One loop through all four edges.
+    let one = |s: Sheets, face: u64| -> bool {
+        let first = s.of[face_edge(face, 0)]
+        s.of[face_edge(face, 1)] == first && s.of[face_edge(face, 2)] == first && s.of[face_edge(face, 3)] == first
+    }
+    let again = true
+    while again {
+        again = false
+        for (i, face) in doubtful {
+            let at = c.cells[i].at
+            let .Some(j) = c.cell(grid, at.less(corner(1u64 << (face / 2)))) else { continue }
+            if !(one(c.cells[i].sheets, face) && one(c.cells[j.to_u64()].sheets, face + 1)) { continue }
+            turned.insert(face_key(at, face), true)
+            again = true
+            for n in [i, j.to_u64()] {
+                let own = c.cells[n].at
+                c.cells[n].sheets = loops(corner_values(grid, c.cells[n]), |f: u64| -> bool { turned.contains(face_key(own.plus(corner(UPPER[f])), f)) })
+            }
+        }
+    }
+}
+@inline @deterministic
+priv fn face_key(at: Spot, face: u64) -> (i64, i64, i64) { (at.x, at.y, at.z * 4 + (face / 2).to_i64()) }
+@deterministic
+priv fn corner_values(grid: Grid, cell: Cell) -> [f64; 8] {
+    let block = grid.blocks[cell.block.to_u64()]
+    let at = cell.at.less(block.at)
+    let out: [f64; 8] = [0.0; 8]
+    for k in 0u64..8u64 { out[k] = block.value(at.plus(corner(k))) }
+    out
+}
+
+/// Where the surface crosses the edge along `axis` from a cell's lowest corner.
+@deterministic
+priv fn crossing_from<F: Distance>(field: F, grid: Grid, cell: Cell, axis: u64, mut scratch: Scratch) -> Option<Crossing> {
+    let block = grid.blocks[cell.block.to_u64()]
+    let (at, way) = (cell.at.less(block.at), corner(1u64 << axis))
+    let (a, b) = (block.value(at), block.value(at.plus(way)))
+    if (a < 0.0) == (b < 0.0) { return .None }
+    let (start, along) = (cell.at.point(), way.point())
+    // Regula falsi. Two steps are plenty for a field this close to linear.
+    let (low, low_value, high, high_value) = (0.0f64, a, 1.0f64, b)
+    let t = a / (a - b)
+    let point = grid.point(start + along * t)
+    let value = Distance.at(field, point, block.items, mut scratch)
+    for _ in 0u64..2u64 {
+        let v = value.distance
+        if std.f64.abs(v) < 1.0e-4 * grid.cell { break }
+        if (v < 0.0) == (low_value < 0.0) {
+            low = t
+            low_value = v
+        } else {
+            high = t
+            high_value = v
+        }
+        t = low + (high - low) * low_value / (low_value - high_value)
+        point = grid.point(start + along * t)
+        value = Distance.at(field, point, block.items, mut scratch)
+    }
+    .Some(Crossing { point, value })
+}
+/// The crossing on one of a cell's twelve edges.
+@deterministic
+priv fn Contour.crossing(c: Contour, grid: Grid, cell: Cell, e: u64) -> Option<Crossing> {
+    let (axis, u, v) = (e / 4, (e % 4 & 1).to_i64(), (e % 4 >> 1).to_i64())
+    let step = if axis == 0 { Spot.new(0, u, v) } else if axis == 1 { Spot.new(u, 0, v) } else { Spot.new(u, v, 0) }
+    let .Some(n) = c.cell(grid, cell.at.plus(step)) else { return .None }
+    c.crossings[n.to_u64() * 3 + axis]
+}
+
+/// Points and triangles, with every point put where `seat` says. It gets the crossings around the point and the
+/// lowest corner of its cell.
+@deterministic
+pub fn Contour.mesh_by(c: Contour, grid: Grid, seat: |[Crossing], DVec3| -> DVec3 from {}) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+    // The cell of every vertex.
+    let of: Vec<u32> = Vec.with_capacity(c.vertices.to_u64())
+    for i in 0..c.cells.len() { for _ in 0..c.cells[i].sheets.count { of.push(i.to_u32()) } }
+    let points = Vec.filled<DVec3>(of.len(), DVec3.ZERO)
+    each(mut points, 64, |i: u64, mut _s: Scratch| -> DVec3 {
+        let cell = c.cells[of[i].to_u64()]
+        let sheet = i.to_u32() - cell.first
+        let ring: Vec<Crossing> = Vec.with_capacity(12)
+        for e in 0u64..12u64 { if cell.sheets.of[e] == sheet { if c.crossing(grid, cell, e) is .Some(x) { ring.push(x) } } }
+        seat(ring, grid.point(cell.at.point()))
+    })
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity(c.cells.len() * 2)
+    for i in 0..c.cells.len() {
+        for axis in 0u64..3u64 {
+            let .Some(x) = c.crossings[i * 3 + axis] else { continue }
+            for t in halve(c.quad(grid, i, axis), points, x.value.normal) { triangles.push(t) }
+        }
+    }
+    (move points, move triangles)
+}
+/// The same with every point where the tangent planes meet.
+@deterministic
+pub fn Contour.mesh(c: Contour, grid: Grid) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+    c.mesh_by(grid, |ring: [Crossing], low: DVec3| -> DVec3 { meet(ring, low, grid.cell) })
+}
+/// The four vertices around the crossed edge along `axis` from the lowest corner of a cell, counter-clockwise
+/// from outside.
+@deterministic
+priv fn Contour.quad(c: Contour, grid: Grid, i: u64, axis: u64) -> [u32; 4] {
+    let at = c.cells[i].at
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+    let out: [u32; 4] = [0, 0, 0, 0]
+    // Around the axis, counter-clockwise from its far end.
+    for k in 0u64..4u64 {
+        let (du, dv) = (if k == 1 || k == 2 { 1u64 } else { 0u64 }, if k >= 2 { 1u64 } else { 0u64 })
+        let low = du << u | dv << v
+        let .Some(n) = c.cell(grid, at.less(corner(low))) else { continue }
+        let cell = c.cells[n.to_u64()]
+        out[k] = cell.first + cell.sheets.of[edge_between(low, low | 1u64 << axis)]
+    }
+    let block = grid.blocks[c.cells[i].block.to_u64()]
+    if block.value(at.less(block.at)) >= 0.0 { return [out[0], out[3], out[2], out[1]] }
+    out
+}
+
+/// Cut a quad along the diagonal that follows the surface better.
+@deterministic
+priv fn halve(q: [u32; 4], points: [DVec3], normal: DVec3) -> [[u32; 3]; 2] {
+    let p: [DVec3; 4] = [points[q[0].to_u64()], points[q[1].to_u64()], points[q[2].to_u64()], points[q[3].to_u64()]]
+    let both = kernel.max(kernel.distance(p[0], p[2]) + kernel.distance(p[1], p[3]), 1.0e-300)
+    // How well the cut from corner `a` fits.
+    let fit = |a: u64| -> f64 {
+        let (b, c, d) = (a + 1, a + 2, (a + 3) % 4)
+        let m = kernel.unit_or_zero((p[b] - p[a]).cross(p[c] - p[a]))
+        let n = if a == 0 { kernel.unit_or_zero((p[c] - p[a]).cross(p[d] - p[a])) } else { kernel.unit_or_zero((p[c] - p[a]).cross(p[d] - p[a])) }
+        kernel.min(m.dot(normal), n.dot(normal)) * 0.5 + m.dot(n) + 0.1 * -(kernel.distance(p[a], p[c]) / both)
+    }
+    if fit(1) > fit(0) + 1.0e-9 { [[q[1], q[2], q[3]], [q[1], q[3], q[0]]] } else { [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] }
+}
+
+/// The middle of the crossings of a ring.
+@deterministic
+pub fn middle_of(ring: [Crossing]) -> DVec3 {
+    let sum = DVec3.ZERO
+    for c in ring { sum = sum + c.point }
+    kernel.over(sum, (if ring.len() == 0 { 1u64 } else { ring.len() }).to_f64())
+}
+/// The point closest to every tangent plane, kept inside its cell. Flat and gently curved places use the middle
+/// of the crossings.
+@deterministic
+priv fn meet(ring: [Crossing], low: DVec3, cell: f64) -> DVec3 {
+    let middle = middle_of(ring)
+    let sharp = false
+    for i in 0u64..ring.len() { for j in 0u64..i { if ring[i].value.normal.dot(ring[j].value.normal) < 0.85 { sharp = true } } }
+    if !sharp { return middle }
+    let (m, r) = (kernel.Mat3.ZERO, DVec3.ZERO)
+    for c in ring {
+        let n = c.value.normal
+        m = m.plus(kernel.Mat3.outer(n, n))
+        r = r + n * n.dot(c.point - middle)
+    }
+    let e = eigen(m)
+    let (values, most) = (e.values.to_array(), kernel.max_element(e.values))
+    let step = DVec3.ZERO
+    for k in 0u64..3u64 {
+        // Directions along an edge have no say in where the vertex goes.
+        if values[k] > 0.05 * most { step = step + e.axes[k] * (e.axes[k].dot(r) / values[k]) }
+    }
+    kernel.min3(kernel.max3(middle + step, low), low + DVec3.splat(cell))
+}
+
+/// Follow the surface around the faces of one cell. Every loop leaves an edge where a face runs from inside to
+/// outside and arrives where it returns. `turned` tells for a face to join its corners the other way.
+@deterministic
+priv fn loops(v: [f64; 8], turned: |u64| -> bool) -> Sheets {
+    let next: [u64; 12] = [99u64; 12]
+    for f in 0u64..6u64 {
+        let inside = |k: u64| -> bool { v[FACES[f][k % 4]] < 0.0 }
+        let (count, a, b) = (0u64, 0u64, 0u64)
+        for k in 0u64..4u64 {
+            if !inside(k) || inside(k + 1) { continue }
+            if count == 0 { a = k } else { b = k }
+            count += 1
+        }
+        if count == 1 {
+            let back = a
+            for i in 1u64..4u64 {
+                if !inside(a + i) && inside(a + i + 1) {
+                    back = a + i
+                    break
+                }
+            }
+            next[face_edge(f, a)] = face_edge(f, back)
+        } else if count == 2 {
+            // Join the two inside corners if the middle of the face is inside, by the bilinear surface through its
+            // corners.
+            let joined = v[FACES[f][a]] * v[FACES[f][b]] > v[FACES[f][(a + 1) % 4]] * v[FACES[f][(b + 1) % 4]]
+            let step = if joined != turned(f) { 1u64 } else { 3u64 }
+            next[face_edge(f, a)] = face_edge(f, a + step)
+            next[face_edge(f, b)] = face_edge(f, b + step)
+        }
+    }
+    let out = Sheets { count: 0, of: [BARE; 12] }
+    for start in 0u64..12u64 {
+        if next[start] == 99 || out.of[start] != BARE { continue }
+        let at = start
+        while out.of[at] == BARE {
+            out.of[at] = out.count
+            at = next[at]
+        }
+        out.count += 1
+    }
+    out
+}

@@ -1,0 +1,164 @@
+/// Shapes and measures for the tests of soft forms.
+namespace kernel.organic
+
+/// JSON with single quotes.
+priv fn shape_of(text: str) -> kernel.Solid {
+    let .Some(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() else {
+        assert text == "an operation that can be read"
+        return kernel.Solid.empty()
+    }
+    match try kernel.shapes.build(op) { .Ok((s, _)) => s.clone(), .Err(e) => { assert e.display() == text; kernel.Solid.empty() } }
+}
+priv fn moved_by(move s: kernel.Solid, at: [f64; 3]) -> kernel.Solid {
+    s.transform(kernel.Affine.from_translation(DVec3.from_array(at)))
+    s
+}
+priv fn ball(radius: f64, at: [f64; 3]) -> kernel.Solid { moved_by(shape_of("{'op':'sphere','radius':$radius}"), at) }
+priv fn block(size: [f64; 3], at: [f64; 3]) -> kernel.Solid { moved_by(shape_of("{'op':'box','size':[${size[0]},${size[1]},${size[2]}]}"), at) }
+priv fn rod(radius: f64, height: f64, axis: str, at: [f64; 3]) -> kernel.Solid {
+    moved_by(shape_of("{'op':'cylinder','radius':$radius,'height':$height,'axis':'$axis'}"), at)
+}
+priv fn renamed(move s: kernel.Solid, name: str, material: u32) -> kernel.Solid {
+    for i in 0..s.surfaces.len() {
+        s.surfaces[i].name = name.clone()
+        s.surfaces[i].material = .Some(material)
+    }
+    s
+}
+/// Blend solids, with those to take away after the others.
+priv fn melted(items: Vec<kernel.Solid>, minus: Vec<kernel.Solid>, radius: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    let pool: Vec<kernel.Shape> = []
+    for s in items { pool.push(kernel.Shape.of(s.clone())) }
+    for s in minus { pool.push(kernel.Shape.of(s.clone())) }
+    let own: Vec<u32> = [i.to_u32() for i in 0..items.len()]
+    let away: Vec<u32> = [i.to_u32() for i in items.len()..pool.len()]
+    blend(pool, own, away, radius, cell)?
+}
+/// The solid that came out. Fails the test with the message if there is none.
+priv fn solid_from(r: Result<kernel.Solid, kernel.Fault>) -> kernel.Solid {
+    match r { .Ok(s) => s.clone(), .Err(e) => { assert e.display() == ""; kernel.Solid.empty() } }
+}
+priv fn code_of(r: Result<kernel.Solid, kernel.Fault>) -> str { match r { .Ok(_) => "it worked", .Err(e) => e.code.clone() } }
+/// It is closed, holds something and has no fault.
+priv fn is_right(s: kernel.Solid) -> bool { s.closure().is_closed() && s.volume() > 0.0 && (try s.validate()) is .Ok(_) }
+priv fn box_of(s: kernel.Solid) -> kernel.Bounds { s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO } }
+
+/// The smallest angle of a triangle in degrees.
+priv fn least_angle(c: [DVec3; 3]) -> f64 {
+    let least = 180.0
+    for k in 0u64..3u64 {
+        let (a, b) = (c[(k + 1) % 3] - c[k], c[(k + 2) % 3] - c[k])
+        least = kernel.min(least, kernel.degrees(pe_math.libm_acos(kernel.clamp(a.dot(b) / std.f64.sqrt(a.length_squared() * b.length_squared()), -1.0, 1.0))))
+    }
+    least
+}
+/// Mean and least of the smallest angle of each triangle, in degrees, and how many are under `thin`.
+priv fn quality(s: kernel.Solid, thin: f64) -> (f64, f64, u64) {
+    let (sum, least, n) = (0.0f64, 180.0f64, 0u64)
+    for t in 0..s.triangles.len() {
+        let a = least_angle(s.corners(t))
+        sum += a
+        least = kernel.min(least, a)
+        if a < thin { n += 1 }
+    }
+    (sum / std.num.max(s.triangles.len(), 1).to_f64(), least, n)
+}
+priv fn same_solid(a: kernel.Solid, b: kernel.Solid) -> bool {
+    if a.points.len() != b.points.len() || a.triangles.len() != b.triangles.len() { return false }
+    for i in 0..a.points.len() { if a.points[i] != b.points[i] { return false } }
+    for t in 0..a.triangles.len() { if a.triangles[t] != b.triangles[t] || a.owner[t] != b.owner[t] { return false } }
+    true
+}
+
+/// A hash of every bit of points and triangles (FNV-1a over little-endian words).
+@overflow(wrap)
+priv fn digest(points: [DVec3], triangles: [[u32; 3]]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let eat = |h: u64, x: u64| -> u64 {
+        let (h, x) = (h, x)
+        for _ in 0u64..8u64 {
+            h = (h ^ (x & 255)) * 0x100_0000_01b3u64
+            x = x >> 8
+        }
+        h
+    }
+    for p in points { for x in p.to_array() { h = eat(h, std.f64.to_bits(x)) } }
+    for t in triangles { for i in t { h = eat(h, i.to_u64()) } }
+    h
+}
+/// Shapes made of plain numbers, so that the reference program makes the very same ones.
+priv fn plain_box(size: [f64; 3], at: [f64; 3]) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    for i in 0u64..8u64 {
+        let end = |k: u64| -> f64 { at[k] + (if (i >> k & 1) == 1 { size[k] * 0.5 } else { size[k] * -0.5 }) }
+        s.points.push(DVec3.new(end(0), end(1), end(2)))
+    }
+    for k in 0u64..6u64 {
+        s.surfaces.push(kernel.Surface.new("side$k", unwrap.SurfaceKind.Flat))
+        let f = FACES[k]
+        s.triangles.push([f[0].to_u32(), f[1].to_u32(), f[2].to_u32()])
+        s.triangles.push([f[0].to_u32(), f[2].to_u32(), f[3].to_u32()])
+        s.owner.push(k.to_u32())
+        s.owner.push(k.to_u32())
+    }
+    s
+}
+/// Two bars that meet at a right angle, with a flat front and back.
+priv fn plain_corner() -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    let ring: [[f64; 2]; 6] = [[0.0, 0.0], [0.2, 0.0], [0.2, 0.1], [0.1, 0.1], [0.1, 0.2], [0.0, 0.2]]
+    for z in [0.0f64, 0.1] { for p in ring { s.points.push(DVec3.new(p[0], p[1], z)) } }
+    for k in 0u64..8u64 { s.surfaces.push(kernel.Surface.new("side$k", unwrap.SurfaceKind.Flat)) }
+    let caps: [[u32; 3]; 4] = [[3, 4, 5], [3, 5, 0], [3, 0, 1], [3, 1, 2]]
+    for t in caps {
+        s.triangles.push([t[0], t[2], t[1]])
+        s.owner.push(0)
+        s.triangles.push([t[0] + 6, t[1] + 6, t[2] + 6])
+        s.owner.push(1)
+    }
+    for a in 0u32..6u32 {
+        let b = (a + 1) % 6
+        s.triangles.push([a, b, b + 6])
+        s.triangles.push([a, b + 6, a + 6])
+        s.owner.push(a + 2)
+        s.owner.push(a + 2)
+    }
+    s
+}
+priv const GEM_POINTS: [DVec3; 6] = [DVec3.X, DVec3.Y, DVec3.Z, DVec3.new(-1.0, 0.0, 0.0), DVec3.new(0.0, -1.0, 0.0), DVec3.new(0.0, 0.0, -1.0)]
+priv const GEM_FACES: [[u32; 3]; 8] = [[0, 1, 2], [1, 3, 2], [3, 4, 2], [4, 0, 2], [1, 0, 5], [3, 1, 5], [4, 3, 5], [0, 4, 5]]
+/// An octahedron whose sides were halved on the ball so many times.
+priv fn plain_gem(levels: u32, size: [f64; 3], at: [f64; 3]) -> kernel.Solid {
+    let points: Vec<DVec3> = [p for p in GEM_POINTS]
+    let triangles: Vec<[u32; 3]> = [t for t in GEM_FACES]
+    for _ in 0..levels {
+        let out: Vec<[u32; 3]> = []
+        for t in triangles {
+            let m: [u32; 3] = [0, 0, 0]
+            for k in 0u64..3u64 {
+                let p = DVec3.normalize((points[t[k].to_u64()] + points[t[(k + 1) % 3].to_u64()]) * 0.5)
+                let i = 0u64
+                while i < points.len() && !(kernel.distance(points[i], p) < 1.0e-9) { i += 1 }
+                if i == points.len() { points.push(p) }
+                m[k] = i.to_u32()
+            }
+            out.push([t[0], m[0], m[2]])
+            out.push([m[0], t[1], m[1]])
+            out.push([m[2], m[1], t[2]])
+            out.push(m)
+        }
+        triangles = move out
+    }
+    let s = kernel.Solid.empty()
+    for p in points { s.points.push(DVec3.new(p.x * size[0] + at[0], p.y * size[1] + at[1], p.z * size[2] + at[2])) }
+    s.owner = Vec.filled<u32>(triangles.len(), 0u32)
+    s.triangles = move triangles
+    s.surfaces.push(kernel.Surface.new("gem", unwrap.SurfaceKind.Curved))
+    s
+}
+/// All triangles of several solids.
+priv fn heap_of(list: Vec<kernel.Solid>) -> Vec<[DVec3; 3]> {
+    let out: Vec<[DVec3; 3]> = []
+    for s in list { for t in 0..s.triangles.len() { out.push(s.corners(t)) } }
+    out
+}

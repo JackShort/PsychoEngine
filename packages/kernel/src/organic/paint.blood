@@ -1,0 +1,133 @@
+/// Names and materials on a mesh whose triangles are being replaced. Lines that must survive become fixed
+/// edges, and everything within them is painted alike again at the end.
+namespace kernel.organic
+
+/// A vertex whose paint nobody asked for.
+priv const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+/// What to compare materials by.
+@inline @deterministic
+pub fn paint_of(material: Option<u32>) -> u64 { match material { .Some(m) => m.to_u64() + 1, .None => 0 } }
+
+/// A place where an edge is cut.
+@derive(Copy)
+priv struct Cut {
+    a: u32
+    b: u32
+    at: DVec3
+}
+/// Cut the triangles along the line where the material changes, so paint ends in a clean line and not in a saw
+/// blade. `paint` tells the paint at a point.
+@deterministic
+pub fn part(mut web: Web, paint: |DVec3, mut Scratch| -> u64 from {}) {
+    let of = Vec.filled<u64>(web.points.len(), UNKNOWN)
+    each(mut of, 64, |i: u64, mut s: Scratch| -> u64 { paint(web.points[i], mut s) })
+    let cuts: Vec<Cut> = []
+    for h in 0..web.halves() {
+        let (a, b) = (web.from(h), web.to(h))
+        if a < b && of[a.to_u64()] != of[b.to_u64()] { cuts.push(Cut { a, b, at: DVec3.ZERO }) }
+    }
+    let places = Vec.filled<DVec3>(cuts.len(), DVec3.ZERO)
+    each(mut places, 16, |i: u64, mut s: Scratch| -> DVec3 {
+        let (a, b) = (web.point(cuts[i].a), web.point(cuts[i].b))
+        let (low, high) = (0.0f64, 1.0f64)
+        for _ in 0u64..8u64 {
+            let t = (low + high) * 0.5
+            if paint(kernel.lerp(a, b, t), mut s) == of[cuts[i].a.to_u64()] { low = t } else { high = t }
+        }
+        kernel.lerp(a, b, kernel.clamp((low + high) * 0.5, 0.05, 0.95))
+    })
+    // Splitting renumbers half edges, so they are looked up by their ends.
+    for i in 0..cuts.len() {
+        let h = web.first(cuts[i].a)
+        while h != NONE && web.to(h) != cuts[i].b { h = web.after(h, cuts[i].a) }
+        if h == NONE { continue }
+        web.split(h, places[i])
+        of.push(UNKNOWN)
+    }
+    let side = Vec.filled<u64>(web.triangles.len(), UNKNOWN)
+    each(mut side, 64, |t: u64, mut s: Scratch| -> u64 {
+        for v in web.triangles[t] { if of[v.to_u64()] != UNKNOWN { return of[v.to_u64()] } }
+        paint(web.center(t.to_u32()), mut s)
+    })
+    hold_sharp(mut web, unwrap.CREASE, |s: u32, t: u32| -> bool { side[s.to_u64()] != side[t.to_u64()] })
+}
+
+/// A single sharp edge on its own is noise, not a feature.
+@deterministic
+pub fn loosen(mut web: Web) {
+    let lone: Vec<u32> = []
+    for h in 0..web.halves() { if web.is_fixed(h) && web.held(web.from(h)) == 1 && web.held(web.to(h)) == 1 { lone.push(h) } }
+    for h in lone { web.fixed[h.to_u64()] = false }
+}
+
+/// Triangles connected without crossing a fixed edge: the number of the patch of each, and how many there are.
+@deterministic
+priv fn patches(web: Web) -> (Vec<u32>, u32) {
+    let of = Vec.filled<u32>(web.triangles.len(), NONE)
+    let count = 0u32
+    let stack: Vec<u32> = []
+    for seed in 0..of.len().to_u32() {
+        if of[seed.to_u64()] != NONE || !web.is_live(seed) { continue }
+        stack.push(seed)
+        of[seed.to_u64()] = count
+        while (try stack.pop()).ok() is .Some(t) {
+            for h in t * 3..t * 3 + 3 {
+                let u = web.twin(h) / 3
+                if !web.is_fixed(h) && of[u.to_u64()] == NONE {
+                    of[u.to_u64()] = count
+                    stack.push(u)
+                }
+            }
+        }
+        count += 1
+    }
+    (move of, count)
+}
+
+/// Finish a mesh as a solid. `label` tells the surface at a point. Everything within fixed lines gets the
+/// material that most of it has, so paint cannot spill over by a triangle.
+@deterministic
+pub fn solid_of(web: Web, move surfaces: Vec<kernel.Surface>, label: |DVec3, mut Scratch| -> u32 from {}) -> kernel.Solid {
+    let paints = [paint_of(s.material) for s in surfaces]
+    let own = Vec.filled<u32>(web.triangles.len(), 0u32)
+    each(mut own, 64, |t: u64, mut s: Scratch| -> u32 { if web.is_live(t.to_u32()) { label(web.center(t.to_u32()), mut s) } else { 0u32 } })
+    let mixed = false
+    for i in 1u64..paints.len() { if paints[i] != paints[i - 1] { mixed = true } }
+    if mixed {
+        let (of, count) = patches(web)
+        let n = surfaces.len()
+        let area = Vec.filled<f64>(count.to_u64() * n, 0.0)
+        for t in 0..own.len() {
+            if web.is_live(t.to_u32()) { area[of[t].to_u64() * n + own[t].to_u64()] += web.cross(t.to_u32()).length() }
+        }
+        // The surface that stands for each patch.
+        let best: Vec<u32> = Vec.with_capacity(count.to_u64())
+        let total = Vec.filled<f64>(n, 0.0)
+        for p in 0..count.to_u64() {
+            for s in 0..n {
+                total[s] = 0.0
+                for r in 0..n { if paints[r] == paints[s] { total[s] += area[p * n + r] } }
+            }
+            let lead = 0u64
+            for s in 0..n { if total[s] > total[lead] { lead = s } }
+            let paint = paints[lead]
+            let most = 0u64
+            let share = |s: u64| -> f64 { if paints[s] == paint { area[p * n + s] } else { -1.0f64 } }
+            for s in 0..n { if share(s) > share(most) { most = s } }
+            best.push(most.to_u32())
+        }
+        for t in 0..own.len() {
+            if of[t] == NONE { continue }
+            let lead = best[of[t].to_u64()]
+            if paints[own[t].to_u64()] != paints[lead.to_u64()] { own[t] = lead }
+        }
+    }
+    let out = kernel.Solid.empty()
+    for t in 0..own.len() { if web.is_live(t.to_u32()) { out.owner.push(own[t]) } }
+    let (points, triangles) = web.finish()
+    out.points = move points
+    out.triangles = move triangles
+    out.surfaces = move surfaces
+    out.retain(|_t: u64, _c: [u32; 3]| -> bool { true })
+    out
+}

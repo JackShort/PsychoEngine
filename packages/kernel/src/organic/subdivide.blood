@@ -1,0 +1,346 @@
+/// Smooth subdivision after Catmull and Clark, "Recursively Generated B-Spline Surfaces on Arbitrary
+/// Topological Meshes" (1978), with the semi-sharp edges of DeRose, Kass and Truong, "Subdivision Surfaces
+/// in Character Animation" (1998).
+///
+/// A solid is triangles, but most of them stand for quads and larger flat polygons. Those are put back
+/// together first. Subdividing the triangles themselves, as Loop's scheme does, turns the diagonal of every
+/// flat quad into a ridge: a box comes out lopsided, and its corners differ by how many diagonals happen to
+/// meet there.
+namespace kernel.organic
+
+/// Largest result. More detail than this is not a cage any more.
+priv const MOST_SPLIT: u64 = 500_000
+/// Triangles closer to parallel than this are one flat polygon. Cosine.
+priv const FLAT: f64 = 0.999998
+
+/// Polygons of any number of corners.
+pub struct Cage {
+    pub points: Vec<DVec3>
+    pub corners: Vec<u32>
+    /// Where the corners of each face end.
+    pub stops: Vec<u64>
+    pub owner: Vec<u32>
+    /// Edges that hold their shape for this many levels, by `edge_key`.
+    pub sharp: Map<u64, f64>
+}
+@deterministic
+pub fn Cage.add(mut c: Cage, face: [u32], owner: u32) {
+    for v in face { c.corners.push(v) }
+    c.stops.push(c.corners.len())
+    c.owner.push(owner)
+}
+@inline @deterministic
+priv fn Cage.start(c: Cage, face: u64) -> u64 { if face == 0 { 0u64 } else { c.stops[face - 1] } }
+
+/// An edge as one number, whichever way it runs.
+@inline @deterministic
+pub fn edge_key(a: u32, b: u32) -> u64 { if a < b { kernel.edges.side_key(a, b) } else { kernel.edges.side_key(b, a) } }
+
+/// Triangles after so many levels.
+@deterministic
+priv fn count_split(corners: u64, levels: u32) -> u64 {
+    let count = corners * 2
+    for _ in 1..levels { count *= 4 }
+    count
+}
+
+/// Round a solid by splitting every face `levels` times. `keep` names edges that stay sharp, for `hold`
+/// levels or for good.
+pub fn subdivide(solid: kernel.Solid, levels: u32, keep: Option<recipe.EdgeQuery>, hold: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    if levels < 1 || levels > 5 {
+        fail kernel.Fault.new("subdivide_levels", "Subdivide 1 to 5 times, not $levels.").with_fix("subdivide(2)")
+    }
+    if hold is .Some(h) {
+        if !(h > 0.0 && std.f64.is_finite(h)) {
+            fail kernel.Fault.new("subdivide_hold", "`hold` counts levels and must be more than 0, not ${kernel.short(h)}.")
+                .with_fix("Use 1 for a tight round edge, 2 for a tighter one, or leave it out to keep the edge sharp.")
+        }
+    }
+    let sharp = Map.new<u64, f64>()
+    if keep is .Some(query) {
+        for c in kernel.edges.select(solid, query)? {
+            for e in c.edges { sharp.insert(edge_key(e.ends[0], e.ends[1]), hold ?? kernel.INFINITY) }
+        }
+    }
+    let cage = polygons(solid, move sharp)
+    let corners = cage.corners.len()
+    let count = count_split(corners, levels)
+    if count > MOST_SPLIT {
+        let fits = levels - 1
+        while fits > 0 && count_split(corners, fits) > MOST_SPLIT { fits -= 1 }
+        fail kernel.Fault.new("too_many_triangles", "Subdividing ${cage.stops.len()} faces $levels times gives $count triangles. The limit is $MOST_SPLIT.")
+            .with_fix(if fits > 0 { "subdivide($fits)" } else { "Subdivide a simpler shape, or lower its `segments`." })
+    }
+    for _ in 0..levels { cage = smooth(cage) }
+    solidify(move cage, solid)
+}
+
+/// The direction that a triangle faces.
+@inline @deterministic
+priv fn facing(p: [DVec3], a: u32, b: u32, c: u32) -> DVec3 {
+    let from = p[a.to_u64()]
+    kernel.unit_or_zero((p[b.to_u64()] - from).cross(p[c.to_u64()] - from))
+}
+
+/// Triangles again. A quad is cut along the diagonal that bends less.
+@deterministic
+priv fn solidify(move cage: Cage, from: kernel.Solid) -> kernel.Solid {
+    let out = kernel.Solid.empty()
+    out.surfaces = from.surfaces.clone()
+    for i in 0..out.surfaces.len() { out.surfaces[i].kind = unwrap.SurfaceKind.Free }
+    out.points = move cage.points
+    for i in 0..cage.stops.len() {
+        let (start, stop) = (if i == 0 { 0u64 } else { cage.stops[i - 1] }, cage.stops[i])
+        if stop - start == 4 {
+            let (a, b, c, d) = (cage.corners[start], cage.corners[start + 1], cage.corners[start + 2], cage.corners[start + 3])
+            let p = out.points.view_of()
+            let turned = facing(p, b, c, d).dot(facing(p, b, d, a)) > facing(p, a, b, c).dot(facing(p, a, c, d)) + 1.0e-9
+            let face: [u32; 4] = if turned { [b, c, d, a] } else { [a, b, c, d] }
+            out.fan(face, cage.owner[i])
+        } else {
+            out.fan(cage.corners.view_of()[start..stop], cage.owner[i])
+        }
+    }
+    out
+}
+
+/// A quad that two triangles could make.
+@derive(Copy)
+priv struct Pair {
+    cost: f64
+    a: u32
+    b: u32
+    corners: [u32; 4]
+}
+
+/// Put flat polygons and quads back together.
+@deterministic
+priv fn polygons(solid: kernel.Solid, move sharp: Map<u64, f64>) -> Cage {
+    let n = solid.triangles.len()
+    let directed = kernel.edges.directed(solid)
+    let normals: Vec<DVec3> = [solid.normal(t) for t in 0..n]
+    let used = Vec.filled<bool>(n, false)
+    let out = Cage { points: solid.points.clone(), corners: [], stops: [], owner: [], sharp: Map.new<u64, f64>() }
+    // The triangle across a side, if it may join.
+    let mate = |t: u64, k: u64| -> Option<u64> {
+        let (a, b) = (solid.triangles[t][k], solid.triangles[t][(k + 1) % 3])
+        let .Some(u) = directed.get_cloned(kernel.edges.side_key(b, a)) else { return .None }
+        if solid.owner[u.to_u64()] == solid.owner[t] && !sharp.contains(edge_key(a, b)) { .Some(u.to_u64()) } else { .None }
+    }
+    // Whole flat faces with one convex outline.
+    let seen = Vec.filled<bool>(n, false)
+    for seed in 0..n {
+        if seen[seed] { continue }
+        seen[seed] = true
+        let group: Vec<u64> = [seed]
+        let i = 0u64
+        while i < group.len() {
+            for k in 0u64..3u64 {
+                let .Some(u) = mate(group[i], k) else { continue }
+                if !seen[u] && normals[u].dot(normals[seed]) > FLAT {
+                    seen[u] = true
+                    group.push(u)
+                }
+            }
+            i += 1
+        }
+        if group.len() < 2 { continue }
+        if outline(solid, group.view_of(), normals[seed]) is .Some(face) {
+            for t in group { used[t] = true }
+            out.add(face.view_of(), solid.owner[seed])
+        }
+    }
+    // Pairs, best quads first.
+    let pairs: Vec<Pair> = []
+    for t in 0..n {
+        if used[t] { continue }
+        for k in 0u64..3u64 {
+            let .Some(u) = mate(t, k) else { continue }
+            if u <= t || used[u] { continue }
+            let c = solid.triangles[t]
+            let far = c[k]
+            for v in solid.triangles[u] {
+                if v != c[0] && v != c[1] && v != c[2] {
+                    far = v
+                    break
+                }
+            }
+            let corners: [u32; 4] = [c[k], far, c[(k + 1) % 3], c[(k + 2) % 3]]
+            let p: [DVec3; 4] = [solid.points[corners[0].to_u64()], solid.points[corners[1].to_u64()], solid.points[corners[2].to_u64()], solid.points[corners[3].to_u64()]]
+            if cost_of(p, normals[t].dot(normals[u])) is .Some(cost) { pairs.push(Pair { cost, a: t.to_u32(), b: u.to_u32(), corners }) }
+        }
+    }
+    pairs.sort_by { p, q =>
+        match unwrap.f64_total_cmp(p.cost, q.cost) {
+            .Equal => if p.a == q.a { unwrap.u32_cmp(p.b, q.b) } else { unwrap.u32_cmp(p.a, q.a) }
+            o => o
+        }
+    }
+    for p in pairs {
+        let (t, u) = (p.a.to_u64(), p.b.to_u64())
+        if used[t] || used[u] { continue }
+        used[t] = true
+        used[u] = true
+        out.add(p.corners, solid.owner[t])
+    }
+    for t in 0..n { if !used[t] { out.add(solid.triangles[t], solid.owner[t]) } }
+    out.sharp = move sharp
+    out
+}
+
+/// The boundary of a flat group, if it is one convex loop through all points.
+@deterministic
+priv fn outline(solid: kernel.Solid, group: [u64], up: DVec3) -> Option<Vec<u32>> {
+    let edges = Map.with_capacity<u64, bool>(group.len() * 3)
+    let points = Map.with_capacity<u32, bool>(group.len() * 3)
+    for t in group {
+        let c = solid.triangles[t]
+        for k in 0u64..3u64 {
+            edges.insert(kernel.edges.side_key(c[k], c[(k + 1) % 3]), true)
+            points.insert(c[k], true)
+        }
+    }
+    let next = Map.new<u32, u32>()
+    // Start at the lowest corner number, so the result has one form only.
+    let start = 0xffff_ffffu32
+    for t in group {
+        let c = solid.triangles[t]
+        for k in 0u64..3u64 {
+            let (a, b) = (c[k], c[(k + 1) % 3])
+            if edges.contains(kernel.edges.side_key(b, a)) { continue }
+            if next.contains(a) { return .None }
+            next.insert(a, b)
+            if a < start { start = a }
+        }
+    }
+    let .Some(at) = next.get_cloned(start) else { return .None }
+    let out: Vec<u32> = [start]
+    while at != start {
+        out.push(at)
+        let .Some(after) = next.get_cloned(at) else { return .None }
+        at = after
+        if out.len() > next.len() { return .None }
+    }
+    let n = out.len()
+    if n != points.len() || n < 4 { return .None }
+    for i in 0..n {
+        let (p, q, r) = (solid.points[out[i].to_u64()], solid.points[out[(i + 1) % n].to_u64()], solid.points[out[(i + 2) % n].to_u64()])
+        let (a, b) = (q - p, r - q)
+        if !(a.cross(b).dot(up) >= -1.0e-9 * a.length() * b.length()) { return .None }
+    }
+    .Some(move out)
+}
+
+/// How far a quad is from a rectangle. None when it is not worth making.
+@deterministic
+priv fn cost_of(p: [DVec3; 4], bend: f64) -> Option<f64> {
+    if bend < 0.9 { return .None }
+    let up = (p[1] - p[0]).cross(p[2] - p[0]) + (p[2] - p[0]).cross(p[3] - p[0])
+    let worst = 0.0
+    for i in 0u64..4u64 {
+        let (a, b) = (p[(i + 1) % 4] - p[i], p[(i + 3) % 4] - p[i])
+        if a.cross(b).dot(up) <= 0.0 { return .None }
+        worst = kernel.max(worst, std.f64.abs(kernel.unit_or_zero(a).dot(kernel.unit_or_zero(b))))
+    }
+    if worst < 0.9 { .Some(worst + (1.0 - bend) * 10.0) } else { .None }
+}
+
+@derive(Copy)
+priv struct Side {
+    a: u32
+    b: u32
+    /// The sum of the middles of its faces.
+    faces: DVec3
+    sharp: f64
+}
+/// Sharp edges at a point: how many, their sharpness and far ends.
+@derive(Copy)
+priv struct Ridge {
+    count: u32
+    sharp: f64
+    far: DVec3
+}
+
+/// One round. Every face becomes one quad for each of its corners.
+@deterministic
+pub fn smooth(cage: Cage) -> Cage {
+    let (n, many) = (cage.points.len(), cage.stops.len())
+    let centers: Vec<DVec3> = Vec.with_capacity(many)
+    let around = Vec.filled<DVec3>(n, DVec3.ZERO)
+    let valence = Vec.filled<f64>(n, 0.0)
+    let sides: Vec<Side> = Vec.with_capacity(cage.corners.len() / 2 + 1)
+    // The side that leaves each corner.
+    let side_of: Vec<u32> = Vec.with_capacity(cage.corners.len())
+    let find = Map.with_capacity<u64, u32>(cage.corners.len())
+    for f in 0..many {
+        let (start, stop) = (cage.start(f), cage.stops[f])
+        let sum = DVec3.ZERO
+        for i in start..stop { sum = sum + cage.points[cage.corners[i].to_u64()] }
+        let center = kernel.over(sum, (stop - start).to_f64())
+        centers.push(center)
+        for i in start..stop {
+            let v = cage.corners[i]
+            let w = cage.corners[if i + 1 == stop { start } else { i + 1 }]
+            let key = edge_key(v, w)
+            let e = find.get_cloned(key) ?? sides.len().to_u32()
+            if e.to_u64() == sides.len() {
+                find.insert(key, e)
+                let (a, b) = if v < w { (v, w) } else { (w, v) }
+                sides.push(Side { a, b, faces: DVec3.ZERO, sharp: cage.sharp.get_cloned(key) ?? 0.0 })
+            }
+            side_of.push(e)
+            sides[e.to_u64()].faces = sides[e.to_u64()].faces + center
+            around[v.to_u64()] = around[v.to_u64()] + center
+            valence[v.to_u64()] += 1.0
+        }
+    }
+    let ridges = Vec.filled<Ridge>(n, Ridge { count: 0, sharp: 0.0, far: DVec3.ZERO })
+    let middles = Vec.filled<DVec3>(n, DVec3.ZERO)
+    for e in sides {
+        let (a, b) = (cage.points[e.a.to_u64()], cage.points[e.b.to_u64()])
+        for (v, far) in [(e.a.to_u64(), b), (e.b.to_u64(), a)] {
+            middles[v] = middles[v] + (a + b) * 0.5
+            if e.sharp > 0.0 {
+                let r = ridges[v]
+                ridges[v] = Ridge { count: r.count + 1, sharp: r.sharp + e.sharp, far: r.far + far }
+            }
+        }
+    }
+    let points: Vec<DVec3> = Vec.with_capacity(n + sides.len() + many)
+    for v in 0..n {
+        let (p, k) = (cage.points[v], valence[v])
+        if k == 0.0 {
+            points.push(p)
+            continue
+        }
+        let soft = kernel.over(kernel.over(around[v], k) + kernel.over(middles[v] * 2.0, k) + p * (k - 3.0), k)
+        let r = ridges[v]
+        // One sharp edge that just ends does not hold its end.
+        let firm = if r.count < 2 { soft } else if r.count == 2 { kernel.over(r.far + p * 6.0, 8.0) } else { p }
+        let sharp = if r.count == 0 { 0.0f64 } else { r.sharp / r.count.to_f64() }
+        points.push(if sharp >= 1.0 { firm } else { kernel.lerp(soft, firm, sharp) })
+    }
+    let sharp = Map.new<u64, f64>()
+    for i in 0..sides.len() {
+        let e = sides[i]
+        let middle = (cage.points[e.a.to_u64()] + cage.points[e.b.to_u64()]) * 0.5
+        let soft = kernel.over(middle * 2.0 + e.faces, 4.0)
+        points.push(if e.sharp >= 1.0 { middle } else { kernel.lerp(soft, middle, e.sharp) })
+        if e.sharp > 1.0 {
+            sharp.insert(edge_key(e.a, (n + i).to_u32()), e.sharp - 1.0)
+            sharp.insert(edge_key(e.b, (n + i).to_u32()), e.sharp - 1.0)
+        }
+    }
+    let size = cage.corners.len()
+    let out = Cage { points: move points, corners: Vec.with_capacity<u32>(size * 4), stops: Vec.with_capacity<u64>(size), owner: Vec.with_capacity<u32>(size), sharp: move sharp }
+    for f in 0..many {
+        let (start, stop) = (cage.start(f), cage.stops[f])
+        let center = out.points.len().to_u32()
+        out.points.push(centers[f])
+        for i in start..stop {
+            let (next, last) = (side_of[i], side_of[if i == start { stop - 1 } else { i - 1 }])
+            out.add([cage.corners[i], n.to_u32() + next, center, n.to_u32() + last], cage.owner[f])
+        }
+    }
+    out
+}

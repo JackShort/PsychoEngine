@@ -1,0 +1,492 @@
+/// The space inside a solid that keeps a distance from its faces.
+///
+/// A point belongs to the space when no closed face is nearer than the wall. That distance is exact
+/// everywhere, so its contour is an even wall however many faces meet at a corner, and it can neither fold nor
+/// crack. Contouring offsets with tangent planes keeps the edges sharp, as in Zint and others,
+/// "Feature-Preserving Offset Mesh Generation from Topology-Adapted Octrees" (2023). Around an edge that points
+/// into the solid the wall is round.
+namespace kernel.organic
+
+/// How far a wall may be off, as a share of its thickness.
+pub const EVEN: f64 = 0.08
+/// The share of that to aim for, since only some points are measured on the way. A close look at the end
+/// decides.
+priv const SPARE: f64 = 0.5
+/// Cells along the surface that one try may use.
+priv const TRY_CELLS: f64 = 100000.0
+/// Cells for each wall at first. Fewer cannot follow the round about an edge.
+priv const FINE_WALL: f64 = 1.0
+/// Cells along the longest side, for walls that are thick.
+priv const LONG_SIDE: f64 = 72.0
+
+/// How many points to measure on a triangle.
+@derive(Copy)
+priv struct Look {
+    /// Along each side, at least.
+    sides: f64
+    /// Across it, at least and at most.
+    least: u64
+    most: u64
+}
+priv const QUICK: Look = Look { sides: 3.0, least: 3, most: 24 }
+priv const CLOSE: Look = Look { sides: 12.0, least: 12, most: 60 }
+
+pub struct Space {
+    /// With the surfaces of the solid around it. It reaches out of the solid through every open face.
+    pub solid: kernel.Solid
+    /// The most that the wall is off anywhere.
+    pub off: f64
+}
+
+priv struct Walls {
+    solid: kernel.Solid
+    whole: kernel.check.Body
+    /// Whether some faces are open. Then `shut` has the closed ones, and `shut_faces` which triangles they are.
+    is_open: bool
+    shut: kernel.check.Body
+    shut_faces: Vec<u32>
+    wall: f64
+    poke: f64
+    /// Between the points where the wall is measured.
+    step: f64
+}
+
+/// Spaces inside a wall, from a coarse one to finer ones.
+pub struct Spaces {
+    walls: Walls
+    bounds: kernel.Bounds
+    cell: f64
+    least: f64
+    done: bool
+}
+@deterministic
+pub fn Spaces.new(solid: kernel.Solid, wall: f64, open: [bool]) -> Spaces {
+    let bounds = solid.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    let longest = kernel.max_element(bounds.size())
+    let least = kernel.max(std.f64.sqrt(solid.area() / TRY_CELLS), longest / 4000.0)
+    let cell = kernel.max(kernel.min(wall / FINE_WALL, longest / LONG_SIDE), least)
+    Spaces { walls: Walls.new(solid, wall, open), bounds, cell, least, done: solid.points.is_empty() }
+}
+/// The next finer one. None when there is no space, or none that is this even.
+@deterministic
+pub fn Spaces.next(mut s: Spaces) -> Option<Space> {
+    while !s.done {
+        let cell = s.cell
+        s.walls.poke = kernel.min(2.5 * cell, 0.8 * s.walls.wall)
+        s.walls.step = 0.5 * cell
+        let reach = DVec3.splat(s.walls.poke)
+        s.done = cell <= s.least
+        s.cell = kernel.max(cell * 0.55, s.least)
+        let found = s.walls.space(kernel.Bounds { min: s.bounds.min - reach, max: s.bounds.max + reach }, cell)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+@deterministic
+priv fn Walls.new(solid: kernel.Solid, wall: f64, open: [bool]) -> Walls {
+    let faces: Vec<u32> = []
+    for t in 0..solid.triangles.len() { if !open[solid.owner[t].to_u64()] { faces.push(t.to_u32()) } }
+    let is_open = faces.len() < solid.triangles.len()
+    let shut = if is_open {
+        kernel.check.Body.new(kernel.Solid {
+            points: solid.points.clone(), triangles: [solid.triangles[t.to_u64()] for t in faces]
+            owner: [solid.owner[t.to_u64()] for t in faces], surfaces: solid.surfaces.clone()
+        })
+    } else { kernel.check.Body.empty() }
+    Walls { solid: solid.clone(), whole: kernel.check.Body.new(solid), is_open, shut: move shut, shut_faces: move faces, wall, poke: 0.0, step: 0.0 }
+}
+/// Positive in the wall and outside. `hint` is a triangle of the closed faces that saves work.
+@deterministic
+priv fn Walls.read(w: Walls, p: DVec3, mut hint: u32) -> Value {
+    if !w.is_open {
+        let .Some(n) = near_body(w.whole, p, mut hint) else { return Value { distance: -kernel.INFINITY, normal: DVec3.Y, item: 0, triangle: 0 } }
+        // Without open faces the side of the solid is known already.
+        let d = std.f64.abs(n.signed)
+        let away = if n.signed > 0.0 { p - n.point } else { n.point - p }
+        return Value { distance: w.wall + n.signed, normal: if d < 1.0e-9 { w.whole.normals[n.triangle.to_u64()] } else { kernel.over(away, d) }, item: 0, triangle: n.triangle }
+    }
+    let value = Value { distance: -kernel.INFINITY, normal: DVec3.Y, item: 0, triangle: 0 }
+    let limit = kernel.INFINITY
+    if near_body(w.shut, p, mut hint) is .Some(n) {
+        let d = std.f64.abs(n.signed)
+        let normal = if d < 1.0e-9 { w.shut.normals[n.triangle.to_u64()] } else { kernel.over(n.point - p, d) }
+        value = Value { distance: w.wall - d, normal, item: 0, triangle: w.shut_faces[n.triangle.to_u64()] }
+        limit = d * (1.0 + 1.0e-9) + 1.0e-12
+    }
+    if w.whole.nearest(p, limit) is .Some(n) {
+        if n.signed - w.poke > value.distance {
+            let normal = kernel.normalize_or((p - n.point) * kernel.signum(n.signed), w.whole.normals[n.triangle.to_u64()])
+            value = Value { distance: n.signed - w.poke, normal, item: 1, triangle: n.triangle }
+        }
+    }
+    value
+}
+/// The nearest place of a body. `hint` becomes its triangle.
+@deterministic
+priv fn near_body(b: kernel.check.Body, p: DVec3, mut hint: u32) -> Option<kernel.check.Near> {
+    let limit = kernel.INFINITY
+    if hint.to_u64() < b.triangles.len() { limit = kernel.distance(p, kernel.check.closest(p, b.corners(hint)).point) * (1.0 + 1.0e-9) + 1.0e-12 }
+    let found = b.nearest(p, limit)
+    if found is .Some(n) { hint = n.triangle }
+    found
+}
+
+/// A plane: its normal and how far along it lies.
+@derive(Copy)
+priv struct Plane {
+    n: DVec3
+    d: f64
+}
+/// The plane that the space has at a crossing. Off the middle of a face it is the face's own, moved.
+@deterministic
+priv fn Walls.plane(w: Walls, point: DVec3, value: Value) -> Plane {
+    let t = value.triangle.to_u64()
+    let face = w.whole.normals[t]
+    if value.normal.dot(face) > 1.0 - 1.0e-9 {
+        let by = if value.item == 0 { -w.wall } else { w.poke }
+        return Plane { n: face, d: face.dot(w.solid.corners(t)[0]) + by }
+    }
+    Plane { n: value.normal, d: value.normal.dot(point) - value.distance }
+}
+@inline @deterministic
+priv fn lies_in(p: DVec3, low: DVec3, high: DVec3) -> bool {
+    p.x >= low.x && p.y >= low.y && p.z >= low.z && p.x <= high.x && p.y <= high.y && p.z <= high.z
+}
+/// Where those planes meet, or the middle of them where they do not.
+@deterministic
+priv fn Walls.seat(w: Walls, ring: [Crossing], low: DVec3, cell: f64) -> DVec3 {
+    let middle = middle_of(ring)
+    let (m, r) = (kernel.Mat3.ZERO, DVec3.ZERO)
+    for c in ring {
+        let p = w.plane(c.point, c.value)
+        m = m.plus(kernel.Mat3.outer(p.n, p.n))
+        r = r + p.n * (p.d - p.n.dot(middle))
+    }
+    let e = eigen(m)
+    let (values, most) = (e.values.to_array(), kernel.max_element(e.values))
+    let step = DVec3.ZERO
+    for k in 0u64..3u64 { if values[k] > 0.02 * most { step = step + e.axes[k] * (e.axes[k].dot(r) / values[k]) } }
+    let best = middle + step
+    // An edge that only grazes a cell dips into the next one, and so does the point.
+    let (start, end) = (low - DVec3.splat(0.5 * cell), low + DVec3.splat(1.5 * cell))
+    if lies_in(best, start, end) { return best }
+    middle + best_inside(m.plus(kernel.Mat3.from_diagonal(DVec3.splat(0.002 * most))), r, start - middle, end - middle)
+}
+
+@deterministic
+priv fn Walls.space(w: Walls, bounds: kernel.Bounds, cell: f64) -> Option<Space> {
+    let grid = Grid.new<Walls>(w, bounds, cell)
+    let (points, triangles) = Contour.new<Walls>(w, grid).mesh_by(grid, |ring: [Crossing], low: DVec3| -> DVec3 { w.seat(ring, low, cell) })
+    let .Some(web) = Web.new(move points, move triangles) else { return .None }
+    w.mend(mut web, QUICK)
+    let most = EVEN * SPARE * w.wall
+    if web.len() == 0 || w.off(web, QUICK) > EVEN * w.wall { return .None }
+    let owner = w.owners(web)
+    hold_sharp(mut web, unwrap.CREASE, |a: u32, b: u32| -> bool { owner[a.to_u64()] != owner[b.to_u64()] })
+    // Fewer triangles for as long as the wall stays even. The first steps are too small to need a look each.
+    // They hurt in a few places, and those are mended.
+    let (uneven, share) = (w.uneven(web, most), 3.0f64)
+    while share > 1.4 {
+        let next = web.clone()
+        simplify(mut next, (web.len().to_f64() / share).to_u64())
+        w.mend(mut next, QUICK)
+        let left = w.uneven(next, most)
+        if left > uneven || next.len().to_f64() > web.len().to_f64() / 1.3 { share *= 0.7 } else {
+            web = move next
+            uneven = left
+        }
+    }
+    simplify_where(mut web, 0, |_t: u32, corners: [DVec3; 3]| -> bool {
+        let hint = NONE
+        w.strays_to(most, corners, mut hint, QUICK) <= most
+    })
+    let off = w.off(web, CLOSE)
+    if off > EVEN * w.wall { return .None }
+    let all = w.owners(web)
+    let kept: Vec<u32> = []
+    for t in 0..web.triangles.len() { if web.is_live(t.to_u32()) { kept.push(all[t]) } }
+    let (own_points, own_triangles) = web.finish()
+    let surfaces = w.solid.surfaces.clone()
+    for i in 0..surfaces.len() { if surfaces[i].kind != unwrap.SurfaceKind.Flat { surfaces[i].kind = unwrap.SurfaceKind.Free } }
+    let out = kernel.Solid { points: move own_points, triangles: move own_triangles, owner: move kept, surfaces: move surfaces }
+    // What is smaller than a few cells is no space, only a gap in the grid.
+    let gone = Vec.filled<bool>(out.triangles.len(), false)
+    let any = false
+    for s in out.shells() {
+        let sum = 0.0
+        for t in s {
+            let c = out.corners(t.to_u64())
+            sum += (c[0] - bounds.min).dot((c[1] - bounds.min).cross(c[2] - bounds.min))
+        }
+        if !(std.f64.abs(sum / 6.0) < kernel.powi(2.0 * cell, 3)) { continue }
+        any = true
+        for t in s { gone[t.to_u64()] = true }
+    }
+    if any { out.retain(|t: u64, _c: [u32; 3]| -> bool { !gone[t] }) }
+    if out.is_empty() { .None } else { .Some(Space { solid: move out, off }) }
+}
+
+/// A side of a triangle that is uneven: how far it strays, its length and its half edge.
+@derive(Copy)
+priv struct Astray {
+    off: f64
+    long: f64
+    half: u32
+}
+/// Divide the triangles where the wall is uneven, and put the new corners where it is not. A grid that is fine
+/// enough for the worst spot would be so everywhere. Where faces meet at a needle's point a few triangles can
+/// make ever more of them, so the best state on the way is kept.
+@deterministic
+priv fn Walls.mend(w: Walls, mut web: Web, look_at: Look) {
+    let most = EVEN * SPARE * w.wall
+    let best: Option<Web> = .None
+    let least = 0u64
+    let look: Vec<u32> = [t.to_u32() for t in 0..web.triangles.len()]
+    for _ in 0u64..24u64 {
+        let strays = Vec.filled<bool>(look.len(), false)
+        each(mut strays, 256, |i: u64, mut s: Scratch| -> bool { web.is_live(look[i]) && w.strays_to(most, web.corners(look[i]), mut s.hint, look_at) > most })
+        let bad: Vec<u32> = []
+        for i in 0..look.len() { if strays[i] { bad.push(look[i]) } }
+        if bad.is_empty() { return }
+        // The first rounds move corners, and that can uncover more.
+        if best is .Some(_) && bad.len() > 2 * least + 20 { break }
+        if best is .None || bad.len() < least {
+            least = bad.len()
+            best = .Some(web.clone())
+        }
+        let after: Vec<u32> = bad.clone()
+        let corners: Vec<u32> = []
+        for t in bad { for v in web.triangles[t.to_u64()] { corners.push(v) } }
+        corners.sort_unstable()
+        corners.dedup()
+        let moved = Vec.filled<bool>(web.points.len(), false)
+        for v in corners {
+            if w.settle_corner(mut web, v) > most * 0.5 {
+                moved[v.to_u64()] = true
+                for h in web.ring(v) { after.push(h / 3) }
+            }
+        }
+        // Triangles that a new corner changed.
+        let cut = Vec.filled<bool>(web.triangles.len(), false)
+        let is_moved = |v: u32| -> bool { v.to_u64() < moved.len() && moved[v.to_u64()] }
+        for t in bad {
+            // New corners wait until the old ones are where they belong.
+            let c = web.triangles[t.to_u64()]
+            if t.to_u64() < cut.len() && cut[t.to_u64()] || is_moved(c[0]) || is_moved(c[1]) || is_moved(c[2]) { continue }
+            // The side that strays most crosses a ridge. A corner on the ridge beside a side that is even would
+            // only fold it over.
+            let sides: Vec<Astray> = [Astray { off: w.along(web.point(web.from(h)), web.point(web.to(h))), long: web.length(h), half: h } for h in 3 * t..3 * t + 3]
+            let crossing = sides[0].off > most * 0.5 || sides[1].off > most * 0.5 || sides[2].off > most * 0.5
+            let by = |s: Astray| -> f64 { if crossing { s.off } else { s.long } }
+            let worst = sides[0]
+            for k in 1u64..3u64 { if unwrap.f64_total_cmp(by(sides[k]), by(worst)) != Ordering.Less { worst = sides[k] } }
+            let h = worst.half
+            let (p, q) = (web.point(web.from(h)), web.point(web.to(h)))
+            let ridge: Option<DVec3> = if crossing { w.ridge(p, q) } else { .None }
+            if ridge is .Some(at) {
+                // A ridge that runs through a corner is there already. One more corner in the same place would
+                // only make a flap.
+                if kernel.min(kernel.distance(at, p), kernel.distance(at, q)) < 0.02 * kernel.distance(p, q) { continue }
+                if !lies_flat(web, h, at) { ridge = .None }
+            }
+            let v = web.split(h, ridge ?? (p + q) * 0.5)
+            if ridge is .None { w.settle_corner(mut web, v) }
+            for h in web.ring(v) {
+                while cut.len() <= (h / 3).to_u64() { cut.push(false) }
+                cut[(h / 3).to_u64()] = true
+                after.push(h / 3)
+            }
+        }
+        after.sort_unstable()
+        after.dedup()
+        look = move after
+    }
+    if best is .Some(kept) { web = kept.clone() }
+}
+/// The most that the wall is off on a line.
+@deterministic
+priv fn Walls.along(w: Walls, p: DVec3, q: DVec3) -> f64 {
+    let (hint, most) = (NONE, 0.0f64)
+    for i in 1u64..8u64 { most = kernel.max(most, std.f64.abs(w.read(kernel.lerp(p, q, i.to_f64() / 8.0), mut hint).distance)) }
+    most
+}
+/// Where the moved faces under both points meet, close to the middle. The nearest place on one of them would
+/// leave the ridge cut off.
+@deterministic
+priv fn Walls.ridge(w: Walls, p: DVec3, q: DVec3) -> Option<DVec3> {
+    let (one, two) = (p, q)
+    let (start, long) = ((p + q) * 0.5, kernel.distance(p, q))
+    let read = |at: DVec3| -> Value {
+        let hint = NONE
+        w.read(at, mut hint)
+    }
+    // One step is exact between flat faces. Round ones need a few, each from closer by.
+    for _ in 0u64..6u64 {
+        let (a, b, middle) = (w.plane(one, read(one)), w.plane(two, read(two)), (one + two) * 0.5)
+        let both = a.n.dot(b.n)
+        if both > 0.98 || both < -0.99 { return .None }
+        let (d, e) = (a.d - a.n.dot(middle), b.d - b.n.dot(middle))
+        let at = middle + kernel.over(a.n * (d - both * e) + b.n * (e - both * d), 1.0 - both * both)
+        if kernel.distance(at, start) > long { return .None }
+        if std.f64.abs(read(at).distance) < 0.005 * w.wall { return .Some(at) }
+        one = kernel.lerp(at, one, 0.3)
+        two = kernel.lerp(at, two, 0.3)
+    }
+    .None
+}
+/// Move a corner to where the wall is even, or as far as it can go without turning a face over. Tells how far
+/// off it was, or 0 if it stayed.
+@deterministic
+priv fn Walls.settle_corner(w: Walls, mut web: Web, v: u32) -> f64 {
+    let (old, hint) = (web.point(v), NONE)
+    let was = std.f64.abs(w.read(old, mut hint).distance)
+    let to = old
+    for _ in 0u64..4u64 {
+        let value = w.read(to, mut hint)
+        to = to - value.normal * value.distance
+    }
+    for share in [1.0f64, 0.5, 0.25] {
+        let p = kernel.lerp(old, to, share)
+        if std.f64.abs(w.read(p, mut hint).distance) < was && shift_corner(mut web, v, p) { return was }
+    }
+    0.0
+}
+/// How many triangles are off by more than `most`.
+@deterministic
+priv fn Walls.uneven(w: Walls, web: Web, most: f64) -> u64 {
+    let strays = Vec.filled<bool>(web.triangles.len(), false)
+    each(mut strays, 256, |t: u64, mut s: Scratch| -> bool { web.is_live(t.to_u32()) && w.strays_to(most, web.corners(t.to_u32()), mut s.hint, QUICK) > most })
+    let n = 0u64
+    for x in strays { if x { n += 1 } }
+    n
+}
+/// The most that the wall is off, over points on every triangle.
+@deterministic
+priv fn Walls.off(w: Walls, web: Web, look_at: Look) -> f64 {
+    let far = Vec.filled<f64>(web.triangles.len(), 0.0)
+    each(mut far, 256, |t: u64, mut s: Scratch| -> f64 { if web.is_live(t.to_u32()) { w.strays_to(kernel.INFINITY, web.corners(t.to_u32()), mut s.hint, look_at) } else { 0.0 } })
+    let most = 0.0
+    for x in far { most = kernel.max(most, x) }
+    most
+}
+/// Further outside the solid the shape of the space is of no account.
+@deterministic
+priv fn Walls.counts(w: Walls, p: DVec3, off: f64) -> bool {
+    if off <= EVEN * SPARE * w.wall * 0.5 || !w.is_open { return true }
+    match w.whole.nearest(p, kernel.INFINITY) { .Some(n) => n.signed < 0.4 * w.poke, .None => false }
+}
+/// The most that the wall is off over one triangle, but any number over `enough` will do.
+@deterministic
+priv fn Walls.strays_to(w: Walls, enough: f64, c: [DVec3; 3], mut hint: u32, look_at: Look) -> f64 {
+    let worst = 0.0
+    // Close enough along the sides to find every bump that the grid found. A bump in the middle has a corner on
+    // it, or it would be flat.
+    let steps = |x: f64| -> u64 { kernel.clamp(std.f64.ceil(x / w.step), look_at.sides, 400.0).to_u64() }
+    for k in 0u64..3u64 {
+        let (p, q) = (c[k], c[(k + 1) % 3])
+        let n = steps(kernel.distance(p, q))
+        for i in 0u64..n {
+            worst = w.worse(kernel.lerp(p, q, i.to_f64() / n.to_f64()), worst, mut hint)
+            if worst > enough { return worst }
+        }
+    }
+    let n = std.num.min(std.num.max(steps(longest_side(c)), look_at.least), look_at.most)
+    for i in 1u64..n {
+        for j in 1u64..n - i {
+            worst = w.worse(c[0] + (c[1] - c[0]) * (i.to_f64() / n.to_f64()) + (c[2] - c[0]) * (j.to_f64() / n.to_f64()), worst, mut hint)
+        }
+    }
+    worst
+}
+/// How far the wall is off at a point, or `worst` if that is more.
+@inline @deterministic
+priv fn Walls.worse(w: Walls, p: DVec3, worst: f64, mut hint: u32) -> f64 {
+    let value = w.read(p, mut hint)
+    let off = std.f64.abs(value.distance)
+    if value.item == 0 && off > worst && w.counts(p, off) { off } else { worst }
+}
+@deterministic
+priv fn Walls.owners(w: Walls, web: Web) -> Vec<u32> {
+    let out = Vec.filled<u32>(web.triangles.len(), 0u32)
+    each(mut out, 256, |t: u64, mut s: Scratch| -> u32 {
+        if !web.is_live(t.to_u32()) { return 0 }
+        let c = web.corners(t.to_u32())
+        w.solid.owner[w.read(kernel.over(DVec3.ZERO + c[0] + c[1] + c[2], 3.0), mut s.hint).triangle.to_u64()]
+    })
+    out
+}
+
+/// Can this side get a corner here without turning a face over?
+@deterministic
+priv fn lies_flat(web: Web, h: u32, at: DVec3) -> bool {
+    for e in [h, web.twin(h)] {
+        let (a, b, c) = (web.point(web.from(e)), web.point(web.to(e)), web.point(web.from(prev(e))))
+        let n = web.cross(e / 3)
+        if !((at - a).cross(c - a).dot(n) > 0.0 && (b - at).cross(c - at).dot(n) > 0.0) { return false }
+    }
+    true
+}
+/// Move a corner unless that turns one of its faces over.
+@deterministic
+priv fn shift_corner(mut web: Web, v: u32, to: DVec3) -> bool {
+    let ring = web.ring(v)
+    let before: Vec<DVec3> = [web.cross(h / 3) for h in ring]
+    let old = web.points[v.to_u64()]
+    web.points[v.to_u64()] = to
+    for i in 0..ring.len() {
+        if web.cross(ring[i] / 3).dot(before[i]) < 0.0 {
+            web.points[v.to_u64()] = old
+            return false
+        }
+    }
+    true
+}
+/// The point of a box with the least `x.m.x - 2 r.x`. Moving the best point of all into the box one axis at a
+/// time would take it off the edge it lies on. The best one in the box is free along some axes and at an end of
+/// the rest.
+@deterministic
+priv fn best_inside(m: kernel.Mat3, r: DVec3, low: DVec3, high: DVec3) -> DVec3 {
+    let (least, best) = (kernel.INFINITY, (low + high) * 0.5)
+    let (lows, highs) = (low.to_array(), high.to_array())
+    let slack = (high - low) * 1.0e-9
+    for ends in 0u64..27u64 {
+        let (a, b) = (columns(m), r)
+        let rest = ends
+        for k in 0u64..3u64 {
+            let way = rest % 3
+            rest /= 3
+            if way == 0 { continue }
+            let end = if way == 1 { lows[k] } else { highs[k] }
+            let moved = (b - DVec3.from_array(a[k]) * end).to_array()
+            moved[k] = end
+            b = DVec3.from_array(moved)
+            a[k] = [0.0, 0.0, 0.0]
+            for c in 0u64..3u64 { a[c][k] = 0.0 }
+            a[k][k] = 1.0
+        }
+        let x = kernel.Mat3.from_cols(DVec3.from_array(a[0]), DVec3.from_array(a[1]), DVec3.from_array(a[2])).inverse().vec(b)
+        if kernel.is_finite(x) && lies_in(x, low - slack, high + slack) {
+            let cost = x.dot(m.vec(x)) - 2.0 * r.dot(x)
+            if cost < least {
+                least = cost
+                best = x
+            }
+        }
+    }
+    kernel.min3(kernel.max3(best, low), high)
+}
+
+impl Distance for Walls {
+    @deterministic
+    fn at(w: Self, p: DVec3, _items: [u32], mut scratch: Scratch) -> Value { w.read(p, mut scratch.hint) }
+    @deterministic
+    fn relevant(w: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        if items.len() == 0 { return .None }
+        let hint = items[0].hint
+        if std.f64.abs(w.read(p, mut hint).distance) <= reach * 1.001 { .Some([Item { source: 0, hint }]) } else { .None }
+    }
+    fn everything(_w: Self) -> Vec<u32> { [0] }
+    fn bulge(_w: Self) -> f64 { 0.0 }
+    fn loose(_w: Self, _items: [u32]) -> f64 { 0.0 }
+}

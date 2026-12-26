@@ -1,0 +1,188 @@
+/// Melt closed solids into one organic surface.
+namespace kernel.organic
+
+/// Cells along the surface that an automatic size may use.
+priv const EASY_CELLS: f64 = 60000.0
+/// Cells along the surface that any size may use.
+priv const MOST_CELLS: f64 = 800000.0
+/// How far a triangle may stand off the true surface, in cells.
+priv const ERROR: f64 = 0.06
+
+/// Join `items` and remove `minus`, with every seam melted over `radius`. Both are numbers in `pool`. Every
+/// surface keeps its name and becomes free. `cell` is the size of the finest detail kept.
+@deterministic
+pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], radius: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    if items.len() == 0 {
+        fail kernel.Fault.new("empty_input", "A blend needs at least one solid.").with_fix("pass the shapes to melt together")
+    }
+    if !(radius >= 0.0 && std.f64.is_finite(radius)) {
+        fail kernel.Fault.new("blend_radius", "A blend radius must be 0 or more, not ${kernel.short(radius)}.").with_fix("0.02")
+    }
+    if cell is .Some(c) {
+        if !(c > 0.0 && std.f64.is_finite(c)) {
+            fail kernel.Fault.new("blend_cell", "A cell must be longer than 0, not ${kernel.short(c)}.").with_fix("Leave `cell` out to size it from the shapes.")
+        }
+    }
+    let all: Vec<u32> = [i for i in items]
+    for i in minus { all.push(i) }
+    for i in all {
+        let s = pool[i.to_u64()].solid
+        s.validate()?
+        if s.is_empty() || !s.closure().is_closed() { fail kernel.Fault.new("blend_open", "Every shape in a blend must be closed and have a volume.") }
+    }
+    let sources: Vec<Source> = [Source.none() for _ in all]
+    each(mut sources, 1, |i: u64, mut _s: Scratch| -> Source { Source.new(pool[all[i].to_u64()].solid) })
+    let field = Field { sources: move sources, solid: items.len(), radius }
+    let samples: Vec<Vec<Probe>> = [[] for _ in all]
+    each(mut samples, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { probes(field.sources[i]) })
+    let area = 0.0
+    let around: Option<kernel.Bounds> = .None
+    for i in items {
+        let s = pool[i.to_u64()].solid
+        area += s.area()
+        if s.bounds() is .Some(b) { around = .Some(match around { .Some(x) => x.union(b), .None => b }) }
+    }
+    let .Some(bounds) = around else { fail kernel.Fault.new("empty_input", "The shapes have no size.") }
+    let least = kernel.max(std.f64.sqrt(area / MOST_CELLS), kernel.max_element(bounds.size()) / 4000.0)
+    let size = cell ?? kernel.max(automatic(samples, radius, area, bounds), least)
+    if size < least {
+        fail kernel.Fault.new("blend_too_fine", "A cell of ${length_text(size)} on shapes with ${kernel.fixed(area, 3)} m² of surface is over the limit of ${kernel.short(MOST_CELLS)} cells.")
+            .with_fix("cell: ${neat(least * 1.05)}, or blend fewer shapes at once")
+    }
+    let name = |i: u64, triangle: u32| -> str {
+        let s = pool[all[i].to_u64()].solid
+        s.surfaces[s.owner[triangle.to_u64()].to_u64()].name.clone()
+    }
+    let grid = Grid.new<Field>(field, bounds, size)
+    let (points, triangles) = Contour.new<Field>(field, grid).mesh(grid)
+    if triangles.is_empty() {
+        // Nothing was left at all.
+        if !(minus.len() == 0) { fail kernel.Fault.new("blend_removed_everything", "The `minus` shapes cover everything, so nothing is left.").with_fix("Make them smaller.") }
+        let thinnest_item = 0u64
+        for i in 1..samples.len() { if unwrap.f64_total_cmp(thinnest(samples[i]), thinnest(samples[thinnest_item])) == Ordering.Less { thinnest_item = i } }
+        fail too_thin(name(thinnest_item, 0), thinnest(samples[thinnest_item]), false, size, area)
+    }
+    let .Some(web) = Web.new(move points, move triangles) else {
+        fail kernel.Fault.new("blend_broken", "The blend did not close. This is a fault in the modeler, not in the recipe.").with_fix("Change `cell` slightly.")
+    }
+    let out = named(move web, pool, all, field, grid)
+    let made = kernel.check.Body.new(out)
+    let gone: Vec<Vec<Probe>> = [[] for _ in all]
+    each(mut gone, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { lost(field, samples[i], made, size) })
+    let worst: Option<(u64, f64)> = .None
+    for i in 0..gone.len() {
+        if gone[i].is_empty() { continue }
+        let thick = median([p.thickness for p in gone[i]])
+        if worst is .Some((_, least)) { if unwrap.f64_total_cmp(thick, least) != Ordering.Less { continue } }
+        worst = .Some((i, thick))
+    }
+    if worst is .Some((i, thick)) {
+        let triangle = 0u32
+        let thinnest_yet = kernel.INFINITY
+        for k in 0..gone[i].len() {
+            if k == 0 || unwrap.f64_total_cmp(gone[i][k].thickness, thinnest_yet) == Ordering.Less {
+                triangle = gone[i][k].triangle
+                thinnest_yet = gone[i][k].thickness
+            }
+        }
+        fail too_thin(name(i, triangle), thick, i >= items.len(), size, area)
+    }
+    // A shape to remove that touches nothing is a mistake.
+    let solids: Vec<u32> = [i.to_u32() for i in 0..field.solid]
+    for k in 0u64..minus.len() {
+        let scratch = Scratch.new()
+        let nearest = kernel.INFINITY
+        for p in samples[items.len() + k] { nearest = kernel.min(nearest, Distance.at(field, p.point, solids, mut scratch).distance) }
+        if !(nearest > radius) { continue }
+        let surfaces = pool[minus[k].to_u64()].solid.surfaces
+        let own = if surfaces.is_empty() { "" } else { surfaces[0].name.clone() }
+        fail kernel.Fault.new("blend_missed", "`minus` shape ${k + 1} (`$own`) is ${length_text(nearest)} away from the solid, so it removes nothing.")
+            .with_fix("Move it into the solid, or leave it out.")
+    }
+    out
+}
+
+@deterministic
+priv fn median(move x: Vec<f64>) -> f64 {
+    x.sort_unstable_by { a, b => unwrap.f64_total_cmp(a, b) }
+    if x.is_empty() { 0.0f64 } else { x[x.len() / 2] }
+}
+/// Two significant digits, rounded down.
+@deterministic
+priv fn neat(x: f64) -> str {
+    let scale = 1.0
+    while x * scale < 10.0 && scale < 1.0e9 { scale *= 10.0 }
+    kernel.short(std.f64.floor(x * scale) / scale)
+}
+
+/// Fine enough for the fillets and the thinnest shape, within reason.
+@deterministic
+priv fn automatic(samples: [Vec<Probe>], radius: f64, area: f64, bounds: kernel.Bounds) -> f64 {
+    let size = kernel.max_element(bounds.size()) / 40.0
+    if radius > 0.0 { size = kernel.min(size, radius / 2.5) }
+    // Six cells around half a turn keep a round limb round.
+    for p in samples { size = kernel.min(size, thinnest(p) / 4.0) }
+    kernel.max(size, std.f64.sqrt(area / EASY_CELLS))
+}
+
+@deterministic
+priv fn too_thin(name: str, thick: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
+    let need = thick / 2.0
+    let what = if tool { "The hole made by" } else { "The part made by" }
+    let finest = std.f64.sqrt(area / MOST_CELLS) * 1.05
+    let fix = if need >= finest { "cell: ${neat(need)}" } else { "Make it at least ${length_text(finest * 2.0)} thick with `cell: ${neat(finest)}`, or add it as its own part instead." }
+    kernel.Fault.new("blend_too_thin", "$what `$name` is only ${length_text(thick)} thick, and cells of ${length_text(size)} are too coarse to keep it.").with_fix(fix)
+}
+
+/// Turn the raw contour into even triangles with names and materials.
+@deterministic
+priv fn named(move web: Web, pool: [kernel.Shape], all: [u32], field: Field, grid: Grid) -> kernel.Solid {
+    let surfaces: Vec<kernel.Surface> = []
+    // The number that every surface of every shape has in the result.
+    let number: Vec<Vec<u32>> = []
+    for i in all {
+        let own: Vec<u32> = []
+        for x in pool[i.to_u64()].solid.surfaces {
+            let at = 0u64
+            while at < surfaces.len() && !(surfaces[at].name == x.name && surfaces[at].material == x.material) { at += 1 }
+            if at == surfaces.len() { surfaces.push(kernel.Surface { name: x.name.clone(), kind: unwrap.SurfaceKind.Free, material: x.material, grain: x.grain, crease: .None }) }
+            own.push(at.to_u32())
+        }
+        number.push(move own)
+    }
+    let everything = Distance.everything(field)
+    let label = |p: DVec3, mut s: Scratch| -> u32 {
+        let v = read_at(field, grid, everything, p, mut s)
+        number[v.item.to_u64()][field.sources[v.item.to_u64()].surface(v.triangle).to_u64()]
+    }
+    let paints: Vec<u64> = [paint_of(s.material) for s in surfaces]
+    let mixed = false
+    for i in 1..paints.len() { if paints[i] != paints[i - 1] { mixed = true } }
+    if mixed { part(mut web, |p: DVec3, mut s: Scratch| -> u64 { paints[label(p, mut s).to_u64()] }) }
+    else { hold_sharp(mut web, unwrap.CREASE, |_a: u32, _b: u32| -> bool { false }) }
+    loosen(mut web)
+    let wanted = Wanted { error: ERROR * grid.cell, shortest: 0.8 * grid.cell, longest: 6.0 * grid.cell, rounds: 4 }
+    remesh(mut web, wanted, |p: DVec3, mut s: Scratch| -> Place { settle_onto(field, grid, everything, p, mut s) })
+    solid_of(web, move surfaces, |p: DVec3, mut s: Scratch| -> u32 { label(p, mut s) })
+}
+
+/// What the blend is at any point.
+@deterministic
+priv fn read_at(field: Field, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Value {
+    match grid.block_at(p) {
+        .Some(b) => Distance.at(field, p, grid.blocks[b.to_u64()].items, mut scratch)
+        .None => Distance.at(field, p, everything, mut scratch)
+    }
+}
+/// The point moved onto the surface.
+@deterministic
+priv fn settle_onto(field: Field, grid: Grid, everything: [u32], p: DVec3, mut scratch: Scratch) -> Place {
+    let at = p
+    let v = read_at(field, grid, everything, at, mut scratch)
+    for _ in 0u64..3u64 {
+        at = at - v.normal * v.distance
+        v = read_at(field, grid, everything, at, mut scratch)
+        if std.f64.abs(v.distance) < 1.0e-3 * grid.cell { break }
+    }
+    Place { point: at, normal: v.normal, triangle: v.triangle }
+}

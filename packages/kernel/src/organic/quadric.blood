@@ -1,0 +1,245 @@
+/// Take away the triangles that matter least, after Garland and Heckbert, "Surface Simplification Using Quadric
+/// Error Metrics" (1997). Every point remembers the planes it stands for, and the edge whose loss strays least
+/// from them goes first. Sharp edges survive because losing them is dear, so they need no fixing, and the
+/// specks of a rough surface do not block it.
+namespace kernel.organic
+
+/// Planes that hold a paint line in place, against those of the surface.
+priv const PAINT: f64 = 4.0
+/// Pull towards the points that were there. It settles flat places, where no position is better than another,
+/// and so spreads the points evenly.
+priv const STAY: f64 = 2.0e-3
+/// Shape of a triangle from 0 to 1, below which it is a needle.
+priv const NEEDLE: f64 = 0.25
+
+/// Squared distance to a set of planes: `x.a.x - 2 b.x + c`.
+@derive(Copy)
+priv struct Quadric {
+    a: kernel.Mat3
+    b: DVec3
+    c: f64
+    /// Area of the planes.
+    weight: f64
+}
+@inline @deterministic
+priv fn Quadric.plane(n: DVec3, p: DVec3, weight: f64) -> Quadric {
+    let (d, m) = (n.dot(p), n * weight)
+    Quadric { a: kernel.Mat3.outer(m, n), b: m * d, c: weight * d * d, weight }
+}
+@inline @deterministic
+priv fn Quadric.point(p: DVec3, weight: f64) -> Quadric {
+    Quadric { a: kernel.Mat3.from_diagonal(DVec3.splat(weight)), b: p * weight, c: weight * p.length_squared(), weight: 0.0 }
+}
+@inline @deterministic
+priv fn Quadric.plus(q: Quadric, o: Quadric) -> Quadric { Quadric { a: q.a.plus(o.a), b: q.b + o.b, c: q.c + o.c, weight: q.weight + o.weight } }
+@inline @deterministic
+priv fn Quadric.at(q: Quadric, p: DVec3) -> f64 { kernel.max(p.dot(q.a.vec(p)) - 2.0 * p.dot(q.b) + q.c, 0.0) }
+@deterministic
+priv fn Quadric.best(q: Quadric) -> Option<DVec3> {
+    let size = q.a.x_axis.x + q.a.y_axis.y + q.a.z_axis.z
+    if !(q.a.determinant() > 1.0e-9 * size * size * size) { return .None }
+    let p = q.a.inverse().vec(q.b)
+    if kernel.is_finite(p) { .Some(p) } else { .None }
+}
+
+/// Collapse edges until at most `most` triangles are left. False if the shape allows no fewer.
+@deterministic
+pub fn simplify(mut web: Web, most: u64) -> bool { simplify_where(mut web, most, |_t: u32, _c: [DVec3; 3]| -> bool { true }) }
+/// The same, but only by steps whose new triangles all pass `fits`. It gets a triangle that is there now and
+/// the corners it would have.
+@deterministic
+pub fn simplify_where(mut web: Web, most: u64, fits: |u32, [DVec3; 3]| -> bool) -> bool {
+    // Numbers near zero keep their digits.
+    let middle = DVec3.ZERO
+    for p in web.points { middle = middle + p }
+    middle = kernel.over(middle, std.num.max(web.points.len(), 1).to_f64())
+    for i in 0..web.points.len() { web.points[i] = web.points[i] - middle }
+    let q = quadrics(web)
+    let stamp = Vec.filled<u32>(web.points.len(), 0u32)
+    let done = false
+    // A second look with looser rules, for what the first one left.
+    for needle in [NEEDLE, NEEDLE * 0.4] {
+        let open: Vec<Offer> = []
+        for h in 0..web.halves() {
+            if web.is_live(h / 3) && web.from(h) < web.to(h) { if offer_of(web, q, stamp, h) is .Some(o) { open.push(o) } }
+        }
+        let heap = std.BinaryHeap.from_vec<Offer>(move open)
+        while web.len() > most {
+            let .Some(o) = heap.pop() else { break }
+            if !web.is_live(o.half / 3) || stamp[web.from(o.half).to_u64()] != o.was[0] || stamp[web.to(o.half).to_u64()] != o.was[1] { continue }
+            let .Some(plan) = plan_of(web, q, o.half) else { continue }
+            let (h, at) = (plan.half, plan.at)
+            let (kept, gone) = (web.from(h).to_u64(), web.to(h).to_u64())
+            if !web.may_collapse(h) || !is_sound(web, h, at, needle) || !all_fit(web, h, at, middle, fits) { continue }
+            web.collapse(h, at)
+            q[kept] = q[kept].plus(q[gone])
+            stamp[kept] += 1
+            let e = web.first(kept.to_u32())
+            while e != NONE {
+                if offer_of(web, q, stamp, e) is .Some(o) { heap.push(o) }
+                e = web.after(e, kept.to_u32())
+            }
+        }
+        done = web.len() <= most
+        if done { break }
+    }
+    for i in 0..web.points.len() { web.points[i] = web.points[i] + middle }
+    done
+}
+/// What every point stands for.
+@deterministic
+priv fn quadrics(web: Web) -> Vec<Quadric> {
+    let q = Vec.filled<Quadric>(web.points.len(), Quadric { a: kernel.Mat3.ZERO, b: DVec3.ZERO, c: 0.0, weight: 0.0 })
+    for t in 0..web.triangles.len().to_u32() {
+        if !web.is_live(t) { continue }
+        let cross = web.cross(t)
+        let (area, n) = (cross.length() * 0.5, kernel.unit_or_zero(cross))
+        for h in t * 3..t * 3 + 3 {
+            let (u, v) = (web.from(h).to_u64(), web.to(h).to_u64())
+            q[u] = q[u].plus(Quadric.plane(n, web.points[u], area)).plus(Quadric.point(web.points[u], area * STAY))
+            if !web.is_fixed(h) { continue }
+            let along = web.points[v] - web.points[u]
+            let side = Quadric.plane(kernel.unit_or_zero(along.cross(n)), web.points[u], along.length_squared() * PAINT)
+            q[u] = q[u].plus(side)
+            q[v] = q[v].plus(side)
+        }
+    }
+    q
+}
+
+/// An edge that may go, and what its ends were when that was found out.
+@derive(Copy)
+priv struct Offer {
+    cost: f64
+    half: u32
+    was: [u32; 2]
+}
+impl std.Eq for Offer {
+    @inline fn eq(a: Self, b: Self) -> bool { std.Ord.cmp(a, b) == Ordering.Equal }
+}
+/// The cheapest one is the largest, so it leaves the heap first.
+impl std.Ord for Offer {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        match unwrap.f64_total_cmp(b.cost, a.cost) {
+            .Equal => {}
+            o => { return o }
+        }
+        match unwrap.u32_cmp(b.half, a.half) {
+            .Equal => {}
+            o => { return o }
+        }
+        match unwrap.u32_cmp(b.was[0], a.was[0]) { .Equal => unwrap.u32_cmp(b.was[1], a.was[1]), o => o }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+@deterministic
+priv fn offer_of(web: Web, q: [Quadric], stamp: [u32], h: u32) -> Option<Offer> {
+    let .Some(p) = plan_of(web, q, h) else { return .None }
+    .Some(Offer { cost: p.cost, half: h, was: [stamp[web.from(h).to_u64()], stamp[web.to(h).to_u64()]] })
+}
+
+/// The half edge whose end would go, where its start would move, and the cost.
+@derive(Copy)
+priv struct Plan {
+    half: u32
+    at: DVec3
+    cost: f64
+}
+@deterministic
+priv fn plan_of(web: Web, q: [Quadric], h: u32) -> Option<Plan> {
+    let line = web.is_fixed(h)
+    let (u, v) = (web.from(h), web.to(h))
+    let sum = q[u.to_u64()].plus(q[v.to_u64()])
+    let (p, r) = (web.point(u), web.point(v))
+    // Points on a line may slide along it. Where lines meet they stay.
+    let free = |v: u32| -> bool {
+        let n = web.held(v)
+        n == 0 || line && n == 2
+    }
+    let (free_u, free_v) = (free(u), free(v))
+    let (half, at) = (h, p)
+    if free_u && free_v {
+        let least = kernel.INFINITY
+        let any = false
+        let look = |x: DVec3| {
+            let cost = sum.at(x)
+            if !any || unwrap.f64_total_cmp(cost, least) == Ordering.Less {
+                any = true
+                least = cost
+                at = x
+            }
+        }
+        if sum.best() is .Some(x) { if kernel.max(kernel.distance(x, p), kernel.distance(x, r)) < 1.5 * kernel.distance(p, r) { look(x) } }
+        look((p + r) * 0.5)
+        look(p)
+        look(r)
+    } else if free_v {
+        // As it is.
+    } else if free_u {
+        half = web.twin(h)
+        at = r
+    } else { return .None }
+    // Between two edges that cost alike, take the one that leaves good shapes.
+    let shape = kernel.clamp(worst_shape(web, half, at), 0.02, 1.0)
+    let area = q[u.to_u64()].weight + q[v.to_u64()].weight
+    .Some(Plan { half, at, cost: (sum.at(at) + 1.0e-4 * area * kernel.distance_squared(p, r)) / (shape * shape) })
+}
+
+/// One for an even triangle, zero for a line. `cross` is twice its area.
+@inline @deterministic
+priv fn evenness(cross: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let sides = kernel.distance_squared(a, b) + kernel.distance_squared(b, c) + kernel.distance_squared(c, a)
+    3.4641016151377544 * cross.length() / kernel.max(sides, 1.0e-300)
+}
+/// The worst shape among the triangles that would be left around `at`.
+@deterministic
+priv fn worst_shape(web: Web, h: u32, at: DVec3) -> f64 {
+    let (dead_a, dead_b) = (h / 3, web.twin(h) / 3)
+    let worst = 1.0
+    for v in [web.from(h), web.to(h)] {
+        let e = web.first(v)
+        while e != NONE {
+            if e / 3 != dead_a && e / 3 != dead_b {
+                let (b, c) = (web.point(web.to(e)), web.point(web.from(prev(e))))
+                worst = kernel.min(worst, evenness((b - at).cross(c - at), at, b, c))
+            }
+            e = web.after(e, v)
+        }
+    }
+    worst
+}
+/// No face may turn over or become a needle, unless there was a worse one.
+@deterministic
+priv fn is_sound(web: Web, h: u32, at: DVec3, needle: f64) -> bool {
+    let (dead_a, dead_b) = (h / 3, web.twin(h) / 3)
+    let (new, old) = (1.0f64, 1.0f64)
+    for v in [web.from(h), web.to(h)] {
+        let e = web.first(v)
+        while e != NONE {
+            if e / 3 != dead_a && e / 3 != dead_b {
+                let (p, b, c) = (web.point(v), web.point(web.to(e)), web.point(web.from(prev(e))))
+                let (was, now) = (web.cross(e / 3), (b - at).cross(c - at))
+                if !(kernel.unit_or_zero(now).dot(kernel.unit_or_zero(was)) > 0.4) { return false }
+                new = kernel.min(new, evenness(now, at, b, c))
+                old = kernel.min(old, evenness(was, p, b, c))
+            }
+            e = web.after(e, v)
+        }
+    }
+    new > kernel.min(needle, 0.9 * old)
+}
+/// Whether the triangles that would be left around `at` all pass.
+@deterministic
+priv fn all_fit(web: Web, h: u32, at: DVec3, middle: DVec3, fits: |u32, [DVec3; 3]| -> bool) -> bool {
+    let (dead_a, dead_b) = (h / 3, web.twin(h) / 3)
+    for v in [web.from(h), web.to(h)] {
+        let e = web.first(v)
+        while e != NONE {
+            if e / 3 != dead_a && e / 3 != dead_b {
+                if !fits(e / 3, [at + middle, web.point(web.to(e)) + middle, web.point(web.from(prev(e))) + middle]) { return false }
+            }
+            e = web.after(e, v)
+        }
+    }
+    true
+}

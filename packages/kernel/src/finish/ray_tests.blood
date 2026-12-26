@@ -1,0 +1,47 @@
+/// The tree of boxes against trying every triangle.
+namespace kernel.finish
+
+/// A place between zero and one along each axis, spread without a pattern that matters here.
+priv fn spot(i: u64) -> Vec3 {
+    let part = |by: f64| -> f32 {
+        let x = i.to_f64() * by + 0.5
+        (x - std.f64.floor(x)).to_f32()
+    }
+    Vec3.new(part(0.8191725134), part(0.6710436067), part(0.5497004779))
+}
+
+test "the tree agrees with trying every triangle" {
+    let list: Vec<[Vec3; 3]> = []
+    for i in 0u64..600u64 {
+        // Some of them flat along an axis, and some in one place.
+        let p = if i % 5 == 0 { Vec3.splat(2.0f32) } else { spot(i) * 4.0f32 }
+        let (a, b) = (spot(i + 1000), spot(i + 2000))
+        list.push([p, p + a * 0.4f32, p + (if i % 3 == 0 { Vec3.new(b.x * 0.4f32, 0.0f32, b.z * 0.4f32) } else { b * 0.4f32 })])
+    }
+    let scene = Scene.new(list)
+    let alone: Vec<Scene> = [Scene.new([t]) for t in list]
+    let met = 0u64
+    for i in 0u64..700u64 {
+        let from = spot(i + 5000) * 4.0f32
+        let way = Vec3.normalize(spot(i * 7 + 6000) - Vec3.splat(0.5f32))
+        let (want, near) = (3.0f32, 9.0f32)
+        for s in alone {
+            let r = s.reach(from, way, 3.0f32)
+            if r < want { want = r }
+            if s.closest(from, 9.0f32) is .Some(c) { if c.distance < near { near = c.distance } }
+        }
+        assert scene.reach(from, way, 3.0f32) == want
+        let .Some(c) = scene.closest(from, 9.0f32) else { assert near == 9.0f32; continue }
+        assert c.distance == near
+        let hit = scene.first(from, way, 3.0f32, |_t: u32, _f: bool| -> bool { true })
+        let .Some(h) = hit else { assert want == 3.0f32; continue }
+        met += 1
+        assert h.distance == want
+        let t = list[h.triangle.to_u64()]
+        let at = t[0] + (t[1] - t[0]) * h.at[0] + (t[2] - t[0]) * h.at[1]
+        assert (at - (from + way * want)).length() < 1.0e-4f32
+        assert h.front == ((t[1] - t[0]).cross(t[2] - t[0]).dot(way) < 0.0f32)
+        if scene.first(from, way, 3.0f32, |t: u32, _f: bool| -> bool { t != h.triangle }) is .Some(n) { assert n.distance >= want }
+    }
+    assert met > 100
+}

@@ -1,0 +1,476 @@
+/// Even triangles whose size follows the curvature. Long edges are split, short ones collapsed, edges flipped
+/// until about six meet at each vertex, and vertices slide along the surface to even out what is left: Botsch
+/// and Kobbelt, "A Remeshing Approach to Multiresolution Modeling" (2004). The length wanted at each vertex
+/// comes from the allowed distance between a flat triangle and the curve, after Dunyach et al., "Adaptive
+/// Remeshing for Real-Time Mesh Deformation" (2013).
+///
+/// Fixed edges never flip and their vertices stay on the line they form.
+///
+/// `onto` is the surface that the result must lie on: it gives the nearest point and its normal.
+namespace kernel.organic
+
+@derive(Copy)
+pub struct Wanted {
+    /// Largest distance between a triangle and the curve it stands for.
+    pub error: f64
+    pub shortest: f64
+    pub longest: f64
+    pub rounds: u32
+}
+
+/// How fast lengths may grow with distance. Even triangles need a slow change.
+priv const GROWTH: f64 = 0.35
+/// How far the middle of an edge may move onto the surface, as a share of the edge. An arc over a right angle
+/// needs a fifth.
+priv const ASTRAY: f64 = 0.3
+/// A face may not turn further than this in one step. Cosine.
+priv const TURN: f64 = 0.35
+/// Work this small is not worth handing to another thread.
+priv const GRAIN: u64 = 2048
+/// An edge longer than this many times the length wanted is too long.
+priv const TOO_LONG: f64 = 1.3333333333333333
+
+@deterministic
+pub fn remesh(mut web: Web, wanted: Wanted, onto: |DVec3, mut Scratch| -> Place from {}) {
+    let normals = normals_on(web, onto)
+    for round in 0..wanted.rounds {
+        let length = lengths(web, normals, wanted)
+        // Splitting first would blow up a very dense mesh for nothing.
+        shorten(mut web, length, mut normals)
+        split_long(mut web, mut length, mut normals, onto)
+        shorten(mut web, length, mut normals)
+        flip_edges(mut web, 4)
+        let times = if round + 1 == wanted.rounds { 3u32 } else { 1u32 }
+        for _ in 0..times { relax(mut web, length, mut normals, onto) }
+    }
+    flip_edges(mut web, 4)
+}
+@deterministic
+priv fn normals_on(web: Web, onto: |DVec3, mut Scratch| -> Place from {}) -> Vec<DVec3> {
+    let normals = Vec.filled<DVec3>(web.points.len(), DVec3.ZERO)
+    each(mut normals, 64, |v: u64, mut s: Scratch| -> DVec3 { onto(web.points[v], mut s).normal })
+    normals
+}
+
+/// The edge length wanted at each vertex.
+@deterministic
+pub fn lengths(web: Web, normals: [DVec3], wanted: Wanted) -> Vec<f64> {
+    let n = web.points.len()
+    let line = Vec.filled<bool>(n, false)
+    each(mut line, GRAIN, |v: u64, mut _s: Scratch| -> bool { web.held(v.to_u32()) > 0 })
+    let bend = Vec.filled<f64>(n, 0.0)
+    each(mut bend, GRAIN, |i: u64, mut _s: Scratch| -> f64 {
+        if line[i] { return 0.0 }
+        let v = i.to_u32()
+        let (most, sum, count) = (0.0f64, 0.0f64, 0.0f64)
+        let at = web.first(v)
+        while at != NONE {
+            let u = web.to(at)
+            at = web.after(at, v)
+            if line[u.to_u64()] { continue }
+            let along = web.point(u) - web.points[i]
+            let size = kernel.max(along.length_squared(), 1.0e-300)
+            let k = std.f64.abs((normals[u.to_u64()] - normals[i]).dot(along) / size)
+            most = kernel.max(most, k)
+            sum += k
+            count += 1.0
+        }
+        // The largest alone would follow every speck of noise.
+        if count > 0.0 { 0.6 * most + 0.4 * sum / count } else { 0.0f64 }
+    })
+    let even = average(web, bend)
+    let out = [wanted_length(k, wanted) for k in even]
+    let grown = Vec.filled<f64>(n, 0.0)
+    for _ in 0u64..12u64 {
+        each(mut grown, GRAIN, |i: u64, mut _s: Scratch| -> f64 {
+            let v = i.to_u32()
+            let least = out[i]
+            let h = web.first(v)
+            while h != NONE {
+                least = kernel.min(least, out[web.to(h).to_u64()] + GROWTH * web.length(h))
+                h = web.after(h, v)
+            }
+            least
+        })
+        let same = true
+        for i in 0..n {
+            if out[i] != grown[i] {
+                same = false
+                out[i] = grown[i]
+            }
+        }
+        if same { break }
+    }
+    out
+}
+@deterministic
+priv fn wanted_length(curvature: f64, w: Wanted) -> f64 {
+    // A chord of length l lies l^2 k / 8 off its arc, and an even triangle l^2 k / 6 off its sphere.
+    let square = 6.0 * w.error / kernel.max(curvature, 1.0e-12) - 3.0 * w.error * w.error
+    kernel.clamp(std.f64.sqrt(kernel.max(square, 0.0)), w.shortest, w.longest)
+}
+/// Halfway from every number to the mean of those around it.
+@deterministic
+priv fn average(web: Web, x: [f64]) -> Vec<f64> {
+    let out = Vec.filled<f64>(x.len(), 0.0)
+    each(mut out, GRAIN, |i: u64, mut _s: Scratch| -> f64 {
+        let (sum, count) = (0.0f64, 0.0f64)
+        let h = web.first(i.to_u32())
+        while h != NONE {
+            sum += x[web.to(h).to_u64()]
+            count += 1.0
+            h = web.after(h, i.to_u32())
+        }
+        if count == 0.0 { 0.0f64 } else { (x[i] + sum / count) * 0.5 }
+    })
+    out
+}
+
+/// A half edge and what to sort it by.
+@derive(Copy)
+priv struct Ranked {
+    by: f64
+    half: u32
+}
+@inline @deterministic
+priv fn smallest_first(a: Ranked, b: Ranked) -> Ordering {
+    match unwrap.f64_total_cmp(a.by, b.by) { .Equal => unwrap.u32_cmp(a.half, b.half), o => o }
+}
+@inline @deterministic
+priv fn largest_first(a: Ranked, b: Ranked) -> Ordering {
+    match unwrap.f64_total_cmp(b.by, a.by) { .Equal => unwrap.u32_cmp(a.half, b.half), o => o }
+}
+
+@deterministic
+priv fn split_long(mut web: Web, mut length: Vec<f64>, mut normals: Vec<DVec3>, onto: |DVec3, mut Scratch| -> Place from {}) {
+    for _ in 0u64..12u64 {
+        let long: Vec<Ranked> = []
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) { continue }
+            let (a, b) = (web.from(h), web.to(h))
+            if a >= b { continue }
+            let l = web.length(h)
+            if l > TOO_LONG * kernel.min(length[a.to_u64()], length[b.to_u64()]) { long.push(Ranked { by: l, half: h }) }
+        }
+        if long.is_empty() || web.len() > kernel.MAX_TRIANGLES { return }
+        // Longest first gives better shapes, and each triangle is cut once before its new edges are looked at.
+        long.sort_unstable_by { a, b => largest_first(a, b) }
+        let cut = Vec.filled<bool>(web.triangles.len(), false)
+        let chosen: Vec<u32> = []
+        for x in long {
+            let (t, s) = ((x.half / 3).to_u64(), (web.twin(x.half) / 3).to_u64())
+            if cut[t] || cut[s] { continue }
+            cut[t] = true
+            cut[s] = true
+            chosen.push(x.half)
+        }
+        let made = Vec.filled<Place>(chosen.len(), Place { point: DVec3.ZERO, normal: DVec3.ZERO, triangle: 0 })
+        each(mut made, 64, |i: u64, mut s: Scratch| -> Place {
+            let h = chosen[i]
+            let middle = (web.point(web.from(h)) + web.point(web.to(h))) * 0.5
+            let place = onto(middle, mut s)
+            // The middle of a sharp edge is already on it. Across a groove the nearest surface can be back at one
+            // end of the edge, which would then never get shorter.
+            if web.is_fixed(h) || kernel.distance(place.point, middle) > ASTRAY * web.length(h) { place.point = middle }
+            place
+        })
+        for i in 0..chosen.len() {
+            let h = chosen[i]
+            let l = (length[web.from(h).to_u64()] + length[web.to(h).to_u64()]) * 0.5
+            web.split(h, made[i].point)
+            length.push(l)
+            normals.push(made[i].normal)
+        }
+        // Cutting a needle leaves needles. Turned edges make them compact, and then far fewer cuts are enough.
+        flip_edges(mut web, 1)
+    }
+}
+
+/// Collapse short edges. Sliding the points afterwards puts them back on the surface.
+@deterministic
+priv fn shorten(mut web: Web, length: [f64], mut normals: Vec<DVec3>) {
+    for _ in 0u64..12u64 {
+        let short: Vec<Ranked> = []
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) { continue }
+            let (a, b) = (web.from(h), web.to(h))
+            if a >= b { continue }
+            let (l, have) = (kernel.min(length[a.to_u64()], length[b.to_u64()]), web.length(h))
+            if have < 0.8 * l { short.push(Ranked { by: have / l, half: h }) }
+        }
+        short.sort_unstable_by { a, b => smallest_first(a, b) }
+        let touched = Vec.filled<bool>(web.points.len(), false)
+        let count = 0u64
+        for x in short {
+            let h = x.half
+            if !web.is_live(h / 3) || touched[web.from(h).to_u64()] || touched[web.to(h).to_u64()] { continue }
+            let .Some(kept) = collapse_edge(mut web, h, length, normals) else { continue }
+            let v = kept.vertex
+            if kept.normal is .Some(n) { normals[v.to_u64()] = n }
+            touched[v.to_u64()] = true
+            let e = web.first(v)
+            while e != NONE {
+                touched[web.to(e).to_u64()] = true
+                e = web.after(e, v)
+            }
+            count += 1
+        }
+        // The next round looks again, so the last few can wait.
+        if count * 500 <= web.len() { return }
+    }
+}
+
+/// The vertex that is left of an edge, and its new normal if it moved.
+@derive(Copy)
+priv struct Kept {
+    vertex: u32
+    normal: Option<DVec3>
+}
+/// Remove one end of an edge if the surface keeps its shape.
+@deterministic
+priv fn collapse_edge(mut web: Web, h: u32, length: [f64], normals: [DVec3]) -> Option<Kept> {
+    let g = web.twin(h)
+    let line = web.is_fixed(h)
+    let (a, b) = (web.from(h), web.to(h))
+    let (held_a, held_b) = (web.held(a), web.held(b))
+    let may_go = |n: u32| -> bool { n == 0 || line && n == 2 }
+    // The half edge whose end goes, and where its start ends up.
+    let (h, at) = (h, web.point(a))
+    let normal: Option<DVec3> = .None
+    if held_a == 0 && held_b == 0 {
+        at = (web.point(a) + web.point(b)) * 0.5
+        normal = .Some(kernel.normalize_or(normals[a.to_u64()] + normals[b.to_u64()], normals[a.to_u64()]))
+    } else if may_go(held_b) && (held_b <= held_a || !may_go(held_a)) {
+        // As it is.
+    } else if may_go(held_a) {
+        h = g
+        at = web.point(web.from(g))
+    } else { return .None }
+    let gone = web.to(h)
+    if line {
+        // The line must stay where it is, give or take a little.
+        let e = web.first(gone)
+        while e != NONE && !(web.is_fixed(e) && web.to(e) != web.from(h)) { e = web.after(e, gone) }
+        if e == NONE { return .None }
+        let (p, q, r) = (web.point(gone), at, web.point(web.to(e)))
+        let along = kernel.unit_or_zero(r - q)
+        if along == DVec3.ZERO { return .None }
+        // Where only the paint changes the line is not form, and evening out its small zigzags makes it cleaner.
+        // An edge that was turned around counts as one of those: `h` is `g` then.
+        let paint = kernel.unit_or_zero(web.cross(h / 3)).dot(kernel.unit_or_zero(web.cross(g / 3))) > 0.9
+        if across_unit(p - q, along).length() > (if paint { 0.12f64 } else { 0.03f64 }) * length[gone.to_u64()] { return .None }
+    }
+    if !web.may_collapse(h) { return .None }
+    // No edge may become too long and no face may turn over.
+    let kept = web.from(h)
+    let (dead_a, dead_b) = (h / 3, web.twin(h) / 3)
+    for v in [kept, gone] {
+        let e = web.first(v)
+        while e != NONE {
+            let u = web.to(e)
+            let l = kernel.min(length[u.to_u64()], length[kept.to_u64()])
+            if u != kept && u != gone && kernel.distance(web.point(u), at) > TOO_LONG * l { return .None }
+            if e / 3 != dead_a && e / 3 != dead_b && !keeps_direction(web, e, at) { return .None }
+            e = web.after(e, v)
+        }
+    }
+    web.collapse(h, at)
+    .Some(Kept { vertex: kept, normal })
+}
+/// The part of `v` across the unit vector `along`.
+@inline @deterministic
+priv fn across_unit(v: DVec3, along: DVec3) -> DVec3 { v - along * v.dot(along) }
+/// The face of `h` keeps its direction when the start of `h` moves.
+@deterministic
+priv fn keeps_direction(web: Web, h: u32, at: DVec3) -> bool {
+    let (b, c) = (web.point(web.to(h)), web.point(web.from(prev(h))))
+    let (was, now) = (web.cross(h / 3), (b - at).cross(c - at))
+    let longest = kernel.max(kernel.max((b - at).length_squared(), (c - at).length_squared()), (c - b).length_squared())
+    // Reject needles as well, which have no direction, unless it was one.
+    let old = web.point(web.from(h))
+    let before = kernel.max(kernel.max((b - old).length_squared(), (c - old).length_squared()), (c - b).length_squared())
+    now.length() / longest > kernel.min(0.9 * was.length() / before, 0.15) && kernel.unit_or_zero(now).dot(kernel.unit_or_zero(was)) > TURN
+}
+
+/// Flip edges towards six neighbours each, and fewer along fixed lines.
+@deterministic
+priv fn flip_edges(mut web: Web, passes: u32) {
+    let n = web.points.len()
+    // How many neighbours each vertex has more than it wants.
+    let extra = Vec.filled<i64>(n, 0i64)
+    each(mut extra, GRAIN, |i: u64, mut _s: Scratch| -> i64 {
+        let v = i.to_u32()
+        let (count, held, turn) = (0i64, false, 0.0f64)
+        let h = web.first(v)
+        while h != NONE {
+            count += 1
+            held = held || web.is_fixed(h)
+            h = web.after(h, v)
+        }
+        if !held { return count - 6 }
+        // Sharp lines split a vertex into flat fans that want fewer faces.
+        h = web.first(v)
+        while h != NONE {
+            turn += angle_at(web, h)
+            h = web.after(h, v)
+        }
+        count - std.num.max(kernel.round(turn / 1.0471975511965979).to_i64(), 3)
+    })
+    for _ in 0..passes {
+        let count = 0u64
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) || web.from(h) > web.to(h) || web.is_fixed(h) { continue }
+            let v = web.diamond(h)
+            let (a, b, c, d) = (extra[v[0].to_u64()], extra[v[1].to_u64()], extra[v[2].to_u64()], extra[v[3].to_u64()])
+            let was = a * a + b * b + c * c + d * d
+            let now = (a - 1) * (a - 1) + (b - 1) * (b - 1) + (c + 1) * (c + 1) + (d + 1) * (d + 1)
+            if now >= was || !may_turn(web, v) || !web.may_flip(h) { continue }
+            web.flip(h)
+            extra[v[0].to_u64()] -= 1
+            extra[v[1].to_u64()] -= 1
+            extra[v[2].to_u64()] += 1
+            extra[v[3].to_u64()] += 1
+            count += 1
+        }
+        if count == 0 { return }
+    }
+}
+/// The angle that the face of `h` has at the start of `h`.
+@deterministic
+priv fn angle_at(web: Web, h: u32) -> f64 {
+    let p = web.point(web.from(h))
+    let (a, b) = (web.point(web.to(h)) - p, web.point(web.from(prev(h))) - p)
+    pe_math.libm_atan2(a.cross(b).length(), a.dot(b))
+}
+/// Edge `ab` with `c` and `d` across it can become `cd` without denting the surface or making a needle.
+@deterministic
+priv fn may_turn(web: Web, v: [u32; 4]) -> bool {
+    let (a, b, c, d) = (web.point(v[0]), web.point(v[1]), web.point(v[2]), web.point(v[3]))
+    let (was_a, was_b) = ((b - a).cross(c - a), (a - b).cross(d - b))
+    let (now_a, now_b) = ((b - d).cross(c - d), (a - c).cross(d - c))
+    let up = kernel.unit_or_zero(was_a + was_b)
+    if !(now_a.dot(up) > 0.0 && now_b.dot(up) > 0.0) { return false }
+    let least = kernel.min(now_a.length(), now_b.length())
+    least > 0.3 * kernel.min(was_a.length(), was_b.length())
+        && least > 0.1 * kernel.distance_squared(c, d)
+        && kernel.unit_or_zero(now_a).dot(kernel.unit_or_zero(now_b)) > kernel.min(kernel.unit_or_zero(was_a).dot(kernel.unit_or_zero(was_b)), 0.94) - 0.02
+}
+
+/// Slide free vertices along the surface toward the middle of their faces. Faces count by their area relative
+/// to the area wanted there.
+@deterministic
+priv fn relax(mut web: Web, length: [f64], mut normals: Vec<DVec3>, onto: |DVec3, mut Scratch| -> Place from {}) {
+    let moved = Vec.filled<Option<Place>>(web.points.len(), .None)
+    each(mut moved, 256, |i: u64, mut s: Scratch| -> Option<Place> {
+        let v = i.to_u32()
+        if !web.uses(v) || web.held(v) > 0 { return .None }
+        let (sum, total) = (DVec3.ZERO, 0.0f64)
+        let h = web.first(v)
+        while h != NONE {
+            let t = h / 3
+            let (c, p) = (web.triangles[t.to_u64()], web.corners(t))
+            let l = (length[c[0].to_u64()] + length[c[1].to_u64()] + length[c[2].to_u64()]) / 3.0
+            let w = (p[1] - p[0]).cross(p[2] - p[0]).length() / (l * l)
+            sum = sum + (p[0] + p[1] + p[2]) * (w / 3.0)
+            total += w
+            h = web.after(h, v)
+        }
+        if total <= 0.0 { return .None }
+        let p = web.points[i]
+        .Some(onto(p + across_unit(kernel.over(sum, total) - p, normals[i]), mut s))
+    })
+    // Take back every move that turns a face over. That can upset a neighbour, so look again until nothing
+    // changes.
+    let bad = Vec.filled<bool>(web.triangles.len(), false)
+    for _ in 0u64..4u64 {
+        each(mut bad, GRAIN, |i: u64, mut _s: Scratch| -> bool {
+            if !web.is_live(i.to_u32()) { return false }
+            let c = web.corners(i.to_u32())
+            let was = (c[1] - c[0]).cross(c[2] - c[0])
+            for k in 0u64..3u64 { if moved[web.triangles[i][k].to_u64()] is .Some(m) { c[k] = m.point } }
+            let now = (c[1] - c[0]).cross(c[2] - c[0])
+            kernel.unit_or_zero(now).dot(kernel.unit_or_zero(was)) < TURN
+        })
+        let clean = true
+        for t in 0..bad.len() {
+            if !bad[t] { continue }
+            for v in web.triangles[t] {
+                if moved[v.to_u64()] is .Some(_) {
+                    moved[v.to_u64()] = .None
+                    clean = false
+                }
+            }
+        }
+        if clean { break }
+    }
+    for v in 0..moved.len() {
+        if moved[v] is .Some(m) {
+            web.points[v] = m.point
+            normals[v] = m.normal
+        }
+    }
+}
+
+/// Even out a mesh without changing how many triangles it has.
+@deterministic
+pub fn settle(mut web: Web, rounds: u32, onto: |DVec3, mut Scratch| -> Place from {}) {
+    let normals = normals_on(web, onto)
+    for _ in 0..rounds {
+        flip_edges(mut web, 4)
+        // Each triangle keeps the size it has, or fine places would drift apart into the coarse ones around
+        // them.
+        let size = Vec.filled<f64>(web.points.len(), 1.0)
+        each(mut size, GRAIN, |i: u64, mut _s: Scratch| -> f64 {
+            let (sum, count) = (0.0f64, 0.0f64)
+            let h = web.first(i.to_u32())
+            while h != NONE {
+                sum += web.length(h)
+                count += 1.0
+                h = web.after(h, i.to_u32())
+            }
+            if count == 0.0 { 1.0f64 } else { sum / count }
+        })
+        relax(mut web, average(web, size), mut normals, onto)
+    }
+    flip_edges(mut web, 4)
+}
+
+/// Fix every edge that bends more sharply than `angle` in radians, and every edge between triangles that
+/// `differ` tells apart.
+@deterministic
+pub fn hold_sharp(mut web: Web, angle: f64, differ: |u32, u32| -> bool) {
+    let limit = kernel.cos(angle)
+    for h in 0..web.halves() {
+        let g = web.twin(h)
+        if h >= g || !web.is_live(h / 3) { continue }
+        if kernel.unit_or_zero(web.cross(h / 3)).dot(kernel.unit_or_zero(web.cross(g / 3))) < limit || differ(h / 3, g / 3) { web.hold(h) }
+    }
+}
+
+/// Fix the edges where the surface itself has a corner. The facets of a coarse round shape bend as sharply as
+/// many real corners do, and with those fixed every facet bulges on its own. What tells them apart is the
+/// surface's normal, which turns all at once over a corner and hardly at all over a facet's edge.
+@deterministic
+pub fn hold_corners(mut web: Web, onto: |DVec3, mut Scratch| -> Place from {}) {
+    let limit = kernel.cos(unwrap.CREASE)
+    let sharp: Vec<u32> = []
+    for h in 0..web.halves() {
+        let g = web.twin(h)
+        if h >= g || !web.is_live(h / 3) { continue }
+        if kernel.unit_or_zero(web.cross(h / 3)).dot(kernel.unit_or_zero(web.cross(g / 3))) < limit { sharp.push(h) }
+    }
+    let hold = Vec.filled<bool>(sharp.len(), false)
+    each(mut hold, 16, |i: u64, mut s: Scratch| -> bool {
+        let h = sharp[i]
+        let g = web.twin(h)
+        let bend = pe_math.libm_acos(kernel.clamp(kernel.unit_or_zero(web.cross(h / 3)).dot(kernel.unit_or_zero(web.cross(g / 3))), -1.0, 1.0))
+        // The tip of a cone turns all at once too, so look beside both ends.
+        for v in [web.from(h), web.to(h)] {
+            let m = onto(kernel.lerp(web.point(v), web.center(h / 3), 0.05), mut s).normal
+            let n = onto(kernel.lerp(web.point(v), web.center(g / 3), 0.05), mut s).normal
+            if !(pe_math.libm_acos(kernel.clamp(m.dot(n), -1.0, 1.0)) > 0.5 * bend) { return false }
+        }
+        true
+    })
+    for i in 0..sharp.len() { if hold[i] { web.hold(sharp[i]) } }
+}

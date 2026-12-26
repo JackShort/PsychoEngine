@@ -1,0 +1,145 @@
+/// Samples of a field in small blocks along its surface only. An octree of blocks skips empty space, so work
+/// grows with the area and not the volume.
+namespace kernel.organic
+
+/// Cells along one side of a block.
+pub const SIDE: i64 = 4
+/// Nodes along one side of a block, and in all of it.
+priv const NODES: i64 = 5
+priv const ALL_NODES: u64 = 125
+/// The field may grow a little faster than the distance where a fillet's radius changes. This share of it is
+/// safe to rely on.
+priv const STEADY: f64 = 0.8
+/// Halvings from the coarsest blocks down to the finest.
+priv const LEVELS: i64 = 5
+priv const ROOT_3: f64 = 1.7320508075688772
+
+pub struct Block {
+    /// Its lowest cell.
+    pub at: Spot
+    /// Distances at the corners of its cells.
+    values: Vec<f64>
+    /// The sources that matter in it.
+    pub items: Vec<u32>
+}
+/// `node` counts from the block's lowest corner, 0 to `SIDE` each way.
+@inline @deterministic
+pub fn Block.value(b: Block, node: Spot) -> f64 { b.values[((node.z * NODES + node.y) * NODES + node.x).to_u64()] }
+
+pub struct Grid {
+    pub cell: f64
+    /// Position of node zero.
+    pub origin: DVec3
+    /// In a stable order.
+    pub blocks: Vec<Block>
+    find: Map<(i64, i64, i64), u32>
+}
+
+/// Space that the surface may pass through.
+priv struct Room {
+    at: Spot
+    items: Vec<Item>
+}
+
+@deterministic
+pub fn Grid.new<F: Distance>(field: F, bounds: kernel.Bounds, cell: f64) -> Grid {
+    // Half a cell off centre on every side alike, so a symmetric shape meets a symmetric grid.
+    let origin = bounds.center() + DVec3.splat(cell * 0.5)
+    let side = SIDE << LEVELS
+    // The curves can bulge out of the box around their facets.
+    let reach = kernel.over(bounds.size() * 0.5 + DVec3.splat(Distance.bulge(field)), cell) + DVec3.splat(2.0)
+    let high = kernel.over(reach, side.to_f64())
+    let low = Spot.below(DVec3.new(-high.x, -high.y, -high.z))
+    let (ends_x, ends_y, ends_z) = (std.f64.ceil(high.x).to_i64(), std.f64.ceil(high.y).to_i64(), std.f64.ceil(high.z).to_i64())
+    let everything = [Item { source: i, hint: NONE } for i in Distance.everything(field)]
+    let open: Vec<Room> = []
+    for z in low.z..ends_z {
+        for y in low.y..ends_y {
+            for x in low.x..ends_x { open.push(Room { at: Spot.new(x, y, z).times(side), items: everything.clone() }) }
+        }
+    }
+    while true {
+        let half = side.to_f64() * 0.5
+        let found: Vec<Option<Vec<Item>>> = [.None for _ in 0..open.len()]
+        each(mut found, 16, |i: u64, mut _s: Scratch| -> Option<Vec<Item>> {
+            let center = origin + (open[i].at.point() + DVec3.splat(half)) * cell
+            Distance.relevant(field, center, half * cell * ROOT_3, open[i].items)
+        })
+        let last = side == SIDE
+        side /= 2
+        let next: Vec<Room> = []
+        for i in 0..open.len() {
+            if found[i] is .Some(items) {
+                if last {
+                    next.push(Room { at: open[i].at, items: items.clone() })
+                    continue
+                }
+                for k in 0i64..8i64 { next.push(Room { at: open[i].at.plus(Spot.new(k & 1, k >> 1 & 1, k >> 2).times(side)), items: items.clone() }) }
+            }
+        }
+        open = move next
+        if last { break }
+    }
+    let made: Vec<Option<Block>> = [.None for _ in 0..open.len()]
+    each(mut made, 16, |i: u64, mut s: Scratch| -> Option<Block> { sampled(field, open[i], origin, cell, mut s) })
+    let blocks: Vec<Block> = []
+    while (try made.pop()).ok() is .Some(b) { if b is .Some(own) { blocks.push(move own) } }
+    blocks.reverse()
+    let find = Map.with_capacity<(i64, i64, i64), u32>(blocks.len())
+    for i in 0..blocks.len() { find.insert((blocks[i].at.x, blocks[i].at.y, blocks[i].at.z), i.to_u32()) }
+    Grid { cell, origin, blocks: move blocks, find: move find }
+}
+
+/// A place whose distance is known.
+@derive(Copy)
+priv struct Known {
+    at: DVec3
+    distance: f64
+}
+/// The distances in one block, or none if the surface does not pass through it.
+@deterministic
+priv fn sampled<F: Distance>(field: F, room: Room, origin: DVec3, cell: f64, mut scratch: Scratch) -> Option<Block> {
+    let items = [i.source for i in room.items]
+    // The distance at one node says which side its neighbours are on. Only nodes of cells that the surface
+    // crosses need more. Most blocks are done with their middle.
+    let half = SIDE.to_f64() * 0.5
+    let center = origin + (room.at.point() + DVec3.splat(half)) * cell
+    let middle = Distance.at(field, center, items, mut scratch).distance
+    // What a distance says about places around it.
+    let loose = Distance.loose(field, items)
+    let safe = |distance: f64| -> f64 { (std.f64.abs(distance) - loose) * STEADY }
+    if safe(middle) > half * cell * ROOT_3 { return .None }
+    let known: Vec<Known> = [Known { at: center, distance: middle }]
+    let values: Vec<f64> = Vec.with_capacity(ALL_NODES)
+    let (inside, outside) = (false, false)
+    for z in 0i64..NODES {
+        for y in 0i64..NODES {
+            for x in 0i64..NODES {
+                let p = origin + room.at.plus(Spot.new(x, y, z)).point() * cell
+                let k = known.len()
+                while k > 0 && !(safe(known[k - 1].distance) - kernel.distance(known[k - 1].at, p) > 1.8 * cell) { k -= 1 }
+                let v = 0.0
+                if k > 0 { v = std.f64.copysign(cell, known[k - 1].distance) } else {
+                    v = Distance.at(field, p, items, mut scratch).distance
+                    if std.f64.abs(v) > 3.0 * cell { known.push(Known { at: p, distance: v }) }
+                }
+                values.push(v)
+                if v < 0.0 { inside = true }
+                if v >= 0.0 { outside = true }
+            }
+        }
+    }
+    if inside && outside { .Some(Block { at: room.at, values: move values, items: move items }) } else { .None }
+}
+
+/// The number of the block at a place.
+@inline @deterministic
+pub fn Grid.index(g: Grid, at: Spot) -> Option<u32> { g.find.get_cloned((at.x, at.y, at.z)) }
+@inline @deterministic
+pub fn Grid.point(g: Grid, node: DVec3) -> DVec3 { g.origin + node * g.cell }
+/// The block that holds a cell.
+@inline @deterministic
+pub fn home(cell: Spot) -> Spot { Spot.new(cell.x >> 2 << 2, cell.y >> 2 << 2, cell.z >> 2 << 2) }
+/// The block at a point, or none if it is off the surface.
+@deterministic
+pub fn Grid.block_at(g: Grid, p: DVec3) -> Option<u32> { g.index(home(Spot.below(kernel.over(p - g.origin, g.cell)))) }

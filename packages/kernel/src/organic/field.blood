@@ -1,0 +1,539 @@
+/// Signed distance to closed solids, and the smooth minimum that melts them together. Everything here is a
+/// pure function of a point, so samples can be taken in any order on any thread.
+///
+/// The smooth minimum solves `sum(max(0, m + r - d_i)^2) = r^2` for `m`. For two faces that meet at a right
+/// angle that is exactly a round fillet of radius `r`, and it treats any number of shapes alike, whatever
+/// their order. Shapes further away than `r` have no influence at all.
+///
+/// A smooth minimum alone swells where two shapes run alongside each other, because both are near. Gourmel et
+/// al., "A Gradient-Based Implicit Blend" (2013), show that the blend should depend on the angle between the
+/// two surfaces instead. Here the radius fades to nothing as they become parallel.
+namespace kernel.organic
+
+priv const NONE: u32 = 0xffff_ffff
+/// Share of the way to the true curve for a point on a facet. Half is exact for a circular arc. After
+/// Boubekeur and Alexa, "Phong Tessellation" (2008).
+priv const PHONG: f64 = 0.5
+/// The most a curve may stand off an edge, as a share of its length. An arc over 80 degrees, the sharpest that
+/// shades as smooth, stands off this much.
+priv const SAG: f64 = 0.16
+/// A curve that stands off by more than this share of its facet needs a second look for the point that belongs
+/// to it.
+priv const COARSE: f64 = 0.01
+/// Along a facet the curve rises by up to four times this. It is what a circle of 16 sides has.
+priv const STEEP: f64 = 0.05
+
+/// One solid, ready to be measured from anywhere.
+pub struct Source {
+    pub body: kernel.check.Body
+    owner: Vec<u32>
+    /// Smooth normals at the corners of each triangle.
+    normals: Vec<[DVec3; 3]>
+    /// How far the curve stands off the middle of each edge, positive outside. The first edge runs from the
+    /// first corner to the second.
+    arcs: Vec<[f64; 3]>
+    curved: Vec<bool>
+    /// No smooth surface stands further off its facets than this.
+    pub lift: f64
+    /// The same where the facets are so coarse that the distance to the curve changes much faster than the
+    /// point moves. Otherwise nothing.
+    pub loose: f64
+}
+
+@derive(Copy)
+pub struct Sample {
+    /// Negative inside.
+    pub distance: f64
+    /// Direction in which the distance grows. Unit length.
+    pub normal: DVec3
+    pub triangle: u32
+}
+/// A point of a surface.
+@derive(Copy)
+pub struct Place {
+    pub point: DVec3
+    pub normal: DVec3
+    pub triangle: u32
+}
+/// How far a curve lies outside a point on its facet, and its normal there.
+@derive(Copy)
+priv struct Lift {
+    by: f64
+    normal: DVec3
+}
+
+@deterministic
+pub fn Source.new(solid: kernel.Solid) -> Source {
+    let s = kernel.shade.Skin.new(solid)
+    let normals = tangents(solid, s)
+    let curved = [solid.surfaces[o.to_u64()].kind != unwrap.SurfaceKind.Flat for o in solid.owner]
+    // An arc of length e whose normals turn by a stands e a / 8 off its chord.
+    let arcs: Vec<[f64; 3]> = Vec.with_capacity(curved.len())
+    for t in 0..curved.len() {
+        let (c, n) = (solid.corners(t), normals[t])
+        let arc: [f64; 3] = [0.0, 0.0, 0.0]
+        if curved[t] {
+            for k in 0u64..3u64 {
+                let l = (k + 1) % 3
+                let (edge, most) = (c[l] - c[k], SAG * kernel.distance(c[k], c[l]))
+                arc[k] = kernel.clamp(edge.dot(n[l] - n[k]) * PHONG * 0.25, -most, most)
+            }
+        }
+        arcs.push(arc)
+    }
+    agree(s.mates, normals, curved, mut arcs)
+    let (lift, steep) = (0.0f64, false)
+    for t in 0..arcs.len() {
+        let (a, c) = (arcs[t], solid.corners(t))
+        lift = kernel.max(lift, std.f64.abs(a[0]) + std.f64.abs(a[1]) + std.f64.abs(a[2]))
+        for k in 0u64..3u64 { if std.f64.abs(a[k]) > STEEP * kernel.distance(c[k], c[(k + 1) % 3]) { steep = true } }
+    }
+    Source {
+        body: kernel.check.Body.new(solid), owner: solid.owner.clone(), normals: move normals, arcs: move arcs
+        curved: move curved, lift, loose: if steep { lift } else { 0.0f64 }
+    }
+}
+/// A place for one that is still to be made.
+@deterministic
+pub fn Source.none() -> Source { Source { body: kernel.check.Body.empty(), owner: [], normals: [], arcs: [], curved: [], lift: 0.0, loose: 0.0 } }
+@inline @deterministic
+pub fn Source.surface(s: Source, triangle: u32) -> u32 { s.owner[triangle.to_u64()] }
+
+/// `hint` is any triangle, best the one nearest to the point before. It saves work and never changes the
+/// answer.
+@deterministic
+pub fn Source.sample(s: Source, p: DVec3, hint: u32) -> Option<Sample> {
+    let .Some(near) = s.body.nearest(p, s.bound(p, hint)) else { return .None }
+    let t = near.triangle.to_u64()
+    let away = kernel.over(p - near.point, if near.signed == 0.0 { 1.0f64 } else { near.signed })
+    let close = std.f64.abs(near.signed) < 1.0e-9
+    if !s.curved[t] {
+        let face = s.body.normals[t]
+        return .Some(Sample { distance: near.signed, normal: if close { face } else { kernel.normalize_or(away, face) }, triangle: near.triangle })
+    }
+    let curve = s.curve(near.triangle, near.point)
+    if !close { away = kernel.normalize_or(away, curve.normal) } else { away = curve.normal }
+    // Off a facet's edge the direction to the edge is only an effect of the facets. Off a real edge it is the
+    // shape.
+    .Some(Sample { distance: near.signed - curve.by, normal: if away.dot(curve.normal) > 0.9 { curve.normal } else { away }, triangle: near.triangle })
+}
+/// The surface is no further from a point than this.
+@inline @deterministic
+pub fn Source.bound(s: Source, p: DVec3, hint: u32) -> f64 {
+    if hint.to_u64() >= s.owner.len() { return kernel.INFINITY }
+    kernel.distance(p, kernel.check.closest(p, s.body.corners(hint)).point) * (1.0 + 1.0e-9) + 1.0e-12
+}
+/// How far the curve that the facets stand for lies outside a point on one of them, and the curve's normal
+/// there.
+@deterministic
+priv fn Source.curve(s: Source, triangle: u32, q: DVec3) -> Lift {
+    let t = triangle.to_u64()
+    let (n, w, a) = (s.normals[t], weights(q, s.body.corners(triangle)), s.arcs[t])
+    let normal = kernel.normalize_or(n[0] * w[0] + n[1] * w[1] + n[2] * w[2], s.body.normals[t])
+    // Boubekeur and Alexa's patch, written per edge. It is nothing at the corners, which lie on the curve, and
+    // whole in the middle of an edge.
+    Lift { by: 4.0 * (a[0] * w[0] * w[1] + a[1] * w[1] * w[2] + a[2] * w[2] * w[0]), normal }
+}
+/// The nearest point of the smooth surface. `hint` is as in `sample`, and becomes the triangle found.
+@deterministic
+pub fn Source.project(s: Source, p: DVec3, mut hint: u32) -> Option<Place> {
+    let .Some(near) = s.body.nearest(p, s.bound(p, hint)) else { return .None }
+    hint = near.triangle
+    if !s.curved[near.triangle.to_u64()] {
+        return .Some(Place { point: near.point, normal: s.body.normals[near.triangle.to_u64()], triangle: near.triangle })
+    }
+    let side = near.signed
+    let curve = s.curve(near.triangle, near.point)
+    for _ in 0..2 {
+        // A wide wedge of space is nearest to the same edge between two coarse facets. Looking from below the
+        // curve instead of from on it finds the place that belongs to the point, so points already on the curve
+        // stay where they are and do not gather along the edges.
+        if std.f64.abs(curve.by) < COARSE * longest_side(s.body.corners(near.triangle)) || curve.by * side <= 0.0 { break }
+        let .Some(next) = s.body.nearest(p - curve.normal * curve.by, kernel.INFINITY) else { break }
+        near = next
+        curve = s.curve(near.triangle, near.point)
+    }
+    hint = near.triangle
+    .Some(Place { point: near.point + curve.normal * curve.by, normal: curve.normal, triangle: near.triangle })
+}
+
+/// The nearest point of the smooth surface, or the point itself where there is none.
+@deterministic
+pub fn Source.onto(s: Source, p: DVec3, mut scratch: Scratch) -> Place { s.project(p, mut scratch.hint) ?? Place { point: p, normal: DVec3.Y, triangle: 0 } }
+/// The surface of the solid that is nearest.
+@deterministic
+pub fn Source.label(s: Source, p: DVec3, mut scratch: Scratch) -> u32 { match s.project(p, mut scratch.hint) { .Some(x) => s.surface(x.triangle), .None => 0 } }
+
+/// Two facets that differ much in length see a different bend, and so a different curve above the edge they
+/// share. The surface would jump there, and a point beyond the edge is as near to one as to the other. Meet
+/// halfway.
+@deterministic
+priv fn agree(mates: [u32], normals: [[DVec3; 3]], curved: [bool], mut arcs: Vec<[f64; 3]>) {
+    let guess = arcs.clone()
+    for c in 0..mates.len() {
+        if mates[c] == NONE { continue }
+        let m = mates[c].to_u64()
+        let (t, k, u, l) = (c / 3, c % 3, m / 3, m % 3)
+        if !curved[t] || !curved[u] { continue }
+        // Beyond a real edge the other surface has a curve of its own.
+        if normals[t][k].dot(normals[u][(l + 1) % 3]) > 0.5 && normals[t][(k + 1) % 3].dot(normals[u][l]) > 0.5 {
+            arcs[t][k] = (guess[t][k] + guess[u][l]) * 0.5
+        }
+    }
+}
+
+/// A facet at a point, how much it counts for the normal and how much of that it heeds.
+@derive(Copy)
+priv struct Pull {
+    facet: u32
+    weight: f64
+    heed: f64
+}
+
+/// The normals of the curve at the corners of each triangle. Shading spreads a bend evenly over both sides of
+/// an edge. Next to the short facets of a cap, that would tilt the ends of a long straight limb and make it
+/// look like one long arc, much too fat in the middle. So a facet heeds a neighbour only a little that is much
+/// shorter across the bend: the curve is there.
+@deterministic
+priv fn tangents(solid: kernel.Solid, s: kernel.shade.Skin) -> Vec<[DVec3; 3]> {
+    let shaded = kernel.shade.shade_with(s)
+    let shades: Vec<[DVec3; 3]> = [[shaded.normals[t[0].to_u64()], shaded.normals[t[1].to_u64()], shaded.normals[t[2].to_u64()]] for t in shaded.triangles]
+    let normals = shades.clone()
+    let turns: [DVec2; 12] = [DVec2.ZERO; 12]
+    for k in 0u64..12u64 {
+        let turn = kernel.PI * k.to_f64() / 12.0
+        turns[k] = DVec2.new(kernel.cos(turn), kernel.sin(turn))
+    }
+    let spans: Vec<Span> = [Span.new(f.normal, turns) for f in s.facets]
+    for t in 0..s.facet_of.len() { for p in solid.corners(t) { spans[s.facet_of[t].to_u64()].add(p) } }
+    let order: Vec<u64> = Vec.with_capacity(solid.triangles.len() * 3)
+    for t in 0..solid.triangles.len() {
+        for k in 0u64..3u64 { order.push(solid.triangles[t][k].to_u64() << 32 | (t * 3 + k)) }
+    }
+    order.sort_unstable()
+    let around: Vec<Pull> = []
+    let start = 0u64
+    while start < order.len() {
+        let point = order[start] >> 32
+        let end = start
+        while end < order.len() && order[end] >> 32 == point { end += 1 }
+        for i in start..end {
+            let c = order[i] & 0xffff_ffff
+            let own = s.facet_of[c / 3]
+            let kind = s.kind(own)
+            if kind != unwrap.SurfaceKind.Curved && kind != unwrap.SurfaceKind.Free { continue }
+            let shade = shades[c / 3][c % 3]
+            around.clear()
+            let alike = true
+            for j in start..end {
+                let d = order[j] & 0xffff_ffff
+                if kernel.distance_squared(shades[d / 3][d % 3], shade) > 1.0e-12 { continue }
+                let f = s.facet_of[d / 3]
+                let other = s.kind(f)
+                if other != kind { alike = false }
+                // As shading weighs them.
+                let free = other == unwrap.SurfaceKind.Free
+                let weight = if free { kernel.shade.corner_angle(solid, d) * s.facets[f.to_u64()].area } else { 1.0f64 }
+                let at = 0u64
+                while at < around.len() && around[at].facet != f { at += 1 }
+                if at == around.len() { around.push(Pull { facet: f, weight, heed: 1.0 }) }
+                else if free { around[at].weight += weight }
+            }
+            if !alike { continue }
+            let (normal, at) = (s.facets[own.to_u64()].normal, solid.points[point])
+            let changed = false
+            for k in 0..around.len() {
+                let f = around[k].facet
+                let theirs = s.facets[f.to_u64()].normal
+                let bend = normal.cross(theirs)
+                if f == own || bend.length_squared() < 1.0e-12 { continue }
+                let long = spans[f.to_u64()].from(at, kernel.unit_or_zero(bend.cross(theirs)))
+                let mine = spans[own.to_u64()].from(at, kernel.unit_or_zero(bend.cross(normal)))
+                let share = kernel.min(long / kernel.max(mine, 1.0e-12), 1.0)
+                around[k].heed = share * share
+                if around[k].heed < 1.0 { changed = true }
+            }
+            if !changed { continue }
+            let (even, heeded) = (DVec3.ZERO, DVec3.ZERO)
+            for x in around {
+                let part = s.facets[x.facet.to_u64()].normal * x.weight
+                even = even + part
+                heeded = heeded + part * x.heed
+            }
+            normals[c / 3][c % 3] = kernel.normalize_or(shade + kernel.unit_or_zero(heeded) - kernel.unit_or_zero(even), shade)
+        }
+        start = end
+    }
+    normals
+}
+/// How far a facet reaches, in a few directions within its plane.
+@derive(Copy)
+priv struct Span {
+    ways: [DVec3; 12]
+    lows: [f64; 12]
+    highs: [f64; 12]
+}
+/// `turns` has the cosine and sine of every direction.
+@deterministic
+priv fn Span.new(normal: DVec3, turns: [DVec2; 12]) -> Span {
+    let (u, v) = kernel.any_orthonormal_pair(normal)
+    let out = Span { ways: [DVec3.ZERO; 12], lows: [kernel.INFINITY; 12], highs: [-kernel.INFINITY; 12] }
+    for k in 0u64..12u64 { out.ways[k] = u * turns[k].x + v * turns[k].y }
+    out
+}
+@deterministic
+priv fn Span.add(mut s: Span, p: DVec3) {
+    for k in 0u64..12u64 {
+        let x = p.dot(s.ways[k])
+        s.lows[k] = kernel.min(s.lows[k], x)
+        s.highs[k] = kernel.max(s.highs[k], x)
+    }
+}
+/// The distance from a corner of the facet to its far side.
+@deterministic
+priv fn Span.from(s: Span, p: DVec3, way: DVec3) -> f64 {
+    let (best, most) = (0u64, std.f64.abs(s.ways[0].dot(way)))
+    for k in 1u64..12u64 {
+        let near = std.f64.abs(s.ways[k].dot(way))
+        if near > most {
+            best = k
+            most = near
+        }
+    }
+    let x = p.dot(s.ways[best])
+    kernel.max(s.highs[best] - x, x - s.lows[best])
+}
+
+@inline @deterministic
+priv fn longest_side(c: [DVec3; 3]) -> f64 {
+    kernel.max(kernel.max(kernel.distance(c[0], c[1]), kernel.distance(c[1], c[2])), kernel.distance(c[2], c[0]))
+}
+
+/// Barycentric weights of a point on a triangle. Slivers fall back to the nearest corner.
+@deterministic
+priv fn weights(q: DVec3, t: [DVec3; 3]) -> [f64; 3] {
+    let (u, v, w) = (t[1] - t[0], t[2] - t[0], q - t[0])
+    let (uu, uv, vv, wu, wv) = (u.dot(u), u.dot(v), v.dot(v), w.dot(u), w.dot(v))
+    let det = uu * vv - uv * uv
+    if det <= 1.0e-14 * uu * vv {
+        let (a, b, c) = (kernel.distance_squared(t[0], q), kernel.distance_squared(t[1], q), kernel.distance_squared(t[2], q))
+        let second = b < a
+        if c < (if second { b } else { a }) { return [0.0, 0.0, 1.0] }
+        return if second { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+    }
+    let x = kernel.clamp((vv * wu - uv * wv) / det, 0.0, 1.0)
+    let y = kernel.clamp((uu * wv - uv * wu) / det, 0.0, 1.0)
+    let r = kernel.max(1.0 - x - y, 0.0)
+    let sum = r + x + y
+    [r / sum, x / sum, y / sum]
+}
+
+/// One input of the smooth minimum.
+@derive(Copy)
+pub struct Term {
+    pub distance: f64
+    pub normal: DVec3
+    pub item: u32
+    pub triangle: u32
+}
+@inline @deterministic
+priv fn Term.comes_before(a: Term, b: Term) -> bool {
+    match unwrap.f64_total_cmp(a.distance, b.distance) {
+        .Less => true
+        .Equal => a.item < b.item
+        .Greater => false
+    }
+}
+/// A distance and the direction in which it grows.
+@derive(Copy)
+pub struct Melted {
+    pub distance: f64
+    pub normal: DVec3
+}
+
+/// Value and direction of the smooth minimum. `terms` is sorted on the way, so its first entry is the nearest
+/// afterwards.
+@deterministic
+pub fn melt(mut terms: Vec<Term>, radius: f64) -> Melted {
+    if terms.is_empty() { return Melted { distance: kernel.INFINITY, normal: DVec3.Y } }
+    // Item numbers only break exact ties, where either answer is the same.
+    for i in 1u64..terms.len() {
+        let one = terms[i]
+        let j = i
+        while j > 0 && one.comes_before(terms[j - 1]) {
+            terms[j] = terms[j - 1]
+            j -= 1
+        }
+        terms[j] = one
+    }
+    let first = terms[0].distance
+    let close = 0u64
+    while close < terms.len() && terms[close].distance < first + radius { close += 1 }
+    if close < 2 || radius <= 0.0 { return Melted { distance: first, normal: terms[0].normal } }
+    // Pairs count by how much both of them take part.
+    let (sum, total) = (0.0f64, 0.0f64)
+    for i in 0u64..close {
+        let a = terms[i]
+        let part = (first + radius - a.distance) * (first + radius - a.distance)
+        for j in i + 1..close {
+            let b = terms[j]
+            let w = part * ((first + radius - b.distance) * (first + radius - b.distance))
+            // Twice the squared sine of half the angle between the surfaces.
+            let open = kernel.clamp(1.0 - a.normal.dot(b.normal), 0.0, 2.0)
+            sum += w * kernel.min(std.f64.sqrt(open), 1.0)
+            total += w
+        }
+    }
+    let r = if total > 0.0 { radius * sum / total } else { 0.0f64 }
+    if r <= 1.0e-9 * radius { return Melted { distance: first, normal: terms[0].normal } }
+    // Add shapes in order of distance until the next one is out of reach.
+    let (n, s, q) = (0.0f64, 0.0f64, 0.0f64)
+    let m = first
+    for i in 0u64..close {
+        if terms[i].distance >= m + r { break }
+        let d = terms[i].distance - first
+        n += 1.0
+        s += d
+        q += d * d
+        // n x^2 - 2 s x + q = r^2 with x = m + r - first. Take the larger root.
+        let x = (s + std.f64.sqrt(kernel.max(s * s - n * (q - r * r), 0.0))) / n
+        m = first + x - r
+    }
+    let normal = DVec3.ZERO
+    for i in 0u64..close { normal = normal + terms[i].normal * kernel.max(m + r - terms[i].distance, 0.0) }
+    Melted { distance: m, normal: kernel.normalize_or(normal, terms[0].normal) }
+}
+
+/// Room to work in, and what each source answered last. It makes a point close to the one before cheaper and
+/// never changes an answer.
+pub struct Scratch {
+    /// The last triangle, for work with a single source.
+    pub hint: u32
+    terms: Vec<Term>
+    last: Vec<Last>
+}
+@deterministic
+pub fn Scratch.new() -> Scratch { Scratch { hint: NONE, terms: [], last: [] } }
+@derive(Copy)
+priv struct Last {
+    triangle: u32
+    at: DVec3
+    distance: f64
+}
+
+/// The whole blend as one distance field.
+pub struct Field {
+    pub sources: Vec<Source>
+    /// How many of the sources add material. The rest remove it.
+    pub solid: u64
+    pub radius: f64
+}
+/// The field at one point.
+@derive(Copy)
+pub struct Value {
+    pub distance: f64
+    pub normal: DVec3
+    /// The source whose surface this belongs to, and its triangle.
+    pub item: u32
+    pub triangle: u32
+}
+/// A source and one of its triangles, best the one nearest to a place.
+@derive(Copy)
+pub struct Item {
+    pub source: u32
+    pub hint: u32
+}
+
+/// Anything with a distance to its surface that can be turned into a mesh.
+pub trait Distance {
+    /// `items` lists the sources that can matter here, in order.
+    fn at(f: Self, p: DVec3, items: [u32], mut scratch: Scratch) -> Value
+    /// The sources that can shape the surface within `reach` of `p`, or None where there is no surface. Each
+    /// comes with its triangle nearest to a point close by, which then becomes the one nearest to `p`.
+    fn relevant(f: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>>
+    fn everything(f: Self) -> Vec<u32>
+    /// How far the surface may bulge out of the box it is known to fill.
+    fn bulge(f: Self) -> f64
+    /// How much two distances may differ beyond the way between their places.
+    fn loose(f: Self, items: [u32]) -> f64
+}
+
+impl Distance for Field {
+    @deterministic
+    fn at(f: Self, p: DVec3, items: [u32], mut scratch: Scratch) -> Value {
+        while scratch.last.len() < f.sources.len() { scratch.last.push(Last { triangle: NONE, at: DVec3.ZERO, distance: -kernel.INFINITY }) }
+        let split = 0u64
+        while split < items.len() && items[split].to_u64() < f.solid { split += 1 }
+        scratch.terms.clear()
+        let least = kernel.INFINITY
+        for k in 0u64..split { f.read(items[k], p, mut least, mut scratch) }
+        let m = melt(mut scratch.terms, f.radius)
+        let (item, triangle) = if scratch.terms.is_empty() { (0u32, 0u32) } else { (scratch.terms[0].item, scratch.terms[0].triangle) }
+        if split == items.len() { return Value { distance: m.distance, normal: m.normal, item, triangle } }
+        // Taking away is melting the empty space together.
+        scratch.terms.clear()
+        scratch.terms.push(Term { distance: -m.distance, normal: DVec3.new(-m.normal.x, -m.normal.y, -m.normal.z), item, triangle })
+        least = -m.distance
+        for k in split..items.len() { f.read(items[k], p, mut least, mut scratch) }
+        m = melt(mut scratch.terms, f.radius)
+        Value { distance: -m.distance, normal: DVec3.new(-m.normal.x, -m.normal.y, -m.normal.z), item: scratch.terms[0].item, triangle: scratch.terms[0].triangle }
+    }
+    @deterministic
+    fn relevant(f: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        // Blending moves the surface by less than the radius.
+        let slack = 1.02 * reach + 0.7 * f.radius
+        let all: Vec<f64> = Vec.with_capacity(items.len())
+        let found: Vec<u32> = Vec.with_capacity(items.len())
+        // The curves lie off the facets by up to `lift`, to either side. The least distance to what is solid
+        // and to what is cut away, at best and at worst.
+        let (near, near_most, cut, cut_most) = (kernel.INFINITY, kernel.INFINITY, kernel.INFINITY, kernel.INFINITY)
+        for i in items {
+            let s = f.sources[i.source.to_u64()]
+            let (d, t) = match s.body.nearest(p, s.bound(p, i.hint)) { .Some(n) => (n.signed, n.triangle), .None => (kernel.INFINITY, NONE) }
+            all.push(d)
+            found.push(t)
+            if i.source.to_u64() < f.solid {
+                near = kernel.min(near, d + -s.lift)
+                near_most = kernel.min(near_most, d + s.lift)
+            } else {
+                cut = kernel.min(cut, d + -s.lift)
+                cut_most = kernel.min(cut_most, d + s.lift)
+            }
+        }
+        if near > slack || near_most < -slack && cut > slack || cut_most < -slack { return .None }
+        let out: Vec<Item> = []
+        for k in 0u64..items.len() {
+            let source = items[k].source.to_u64()
+            let limit = if source < f.solid { near_most + 2.0 * slack + f.radius } else { 2.0 * slack + f.radius }
+            if all[k] - f.sources[source].lift <= limit { out.push(Item { source: items[k].source, hint: found[k] }) }
+        }
+        .Some(move out)
+    }
+    fn everything(f: Self) -> Vec<u32> { [i.to_u32() for i in 0..f.sources.len()] }
+    @deterministic
+    fn bulge(f: Self) -> f64 {
+        let most = 0.0
+        for i in 0u64..f.solid { most = kernel.max(most, f.sources[i].lift) }
+        most
+    }
+    @deterministic
+    fn loose(f: Self, items: [u32]) -> f64 {
+        let most = 0.0
+        for i in items { most = kernel.max(most, 2.0 * f.sources[i.to_u64()].loose) }
+        most
+    }
+}
+
+/// Add what one source says about a point.
+@deterministic
+priv fn Field.read(f: Field, i: u32, p: DVec3, mut least: f64, mut scratch: Scratch) {
+    let source = f.sources[i.to_u64()]
+    let last = scratch.last[i.to_u64()]
+    // A distance changes no faster than the point moves. A shape that is surely out of reach of the nearest one
+    // has no influence.
+    if last.distance - 2.0 * source.lift - kernel.distance(last.at, p) > least + f.radius { return }
+    let .Some(s) = source.sample(p, last.triangle) else { return }
+    scratch.last[i.to_u64()] = Last { triangle: s.triangle, at: p, distance: s.distance }
+    least = kernel.min(least, s.distance)
+    scratch.terms.push(Term { distance: s.distance, normal: s.normal, item: i, triangle: s.triangle })
+}

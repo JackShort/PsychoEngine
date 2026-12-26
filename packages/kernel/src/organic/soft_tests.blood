@@ -1,0 +1,243 @@
+/// What blending, subdividing, reducing and displacing promise.
+namespace kernel.organic
+
+priv const PI: f64 = 3.141592653589793
+
+test "one ball stays a ball" {
+    let s = solid_from(try melted([ball(0.1, [0.0, 0.0, 0.0])], [], 0.02, .None))
+    assert is_right(s) && std.f64.abs(s.volume() / (4.0 / 3.0 * PI * 1.0e-3) - 1.0) < 0.01
+    for p in s.points { assert std.f64.abs(p.length() - 0.1) < 1.0e-4 }
+    let (mean, least, _) = quality(s, 0.0)
+    assert mean > 48.0 && least > 20.0
+}
+
+/// Blend a ring of few segments alone, with company, and as the shape taken away. `volume` is the share by which it
+/// may miss the volume, and `radius` that of the tube.
+priv fn check_ring(segments: u32, volume: f64, radius: f64) {
+    let exact = 2.0 * PI * PI * 0.2 * 0.04 * 0.04
+    let ring = shape_of("{'op':'torus','radius':0.2,'tube':0.04,'segments':$segments}")
+    for cell in [Option<f64>.None, Option<f64>.Some(0.011)] {
+        let s = solid_from(try melted([ring.clone()], [], 0.008, cell))
+        assert is_right(s) && s.shells().len() == 1
+        // A ragged surface has much more area than a round one.
+        let area = s.area() / (4.0 * PI * PI * 0.2 * 0.04)
+        assert area >= 0.95 && area < 1.03
+        assert std.f64.abs(s.volume() / exact - 1.0) < volume
+        for p in s.points { assert std.f64.abs(DVec3.new(std.f64.sqrt(p.x * p.x + p.z * p.z) - 0.2, p.y, 0.0).length() / 0.04 - 1.0) < radius }
+    }
+    // With company, and as the shape taken away.
+    assert is_right(solid_from(try melted([ring.clone(), ball(0.1, [0.2, 0.0, 0.0])], [], 0.02, .None)))
+    assert is_right(solid_from(try melted([block([0.6, 0.06, 0.6], [0.0, 0.0, 0.0])], [ring.clone()], 0.01, .None)))
+}
+// The tube of the first has six sides, which hold 83 percent of a round one.
+test "a ring of six segments melts into a round one" { check_ring(6, 0.06, 0.25) }
+test "a ring of eight segments melts into a round one" { check_ring(8, 0.09, 0.2) }
+test "a ring of ten segments melts into a round one" { check_ring(10, 0.1, 0.15) }
+test "a ring of twelve segments melts into a round one" { check_ring(12, 0.1, 0.15) }
+
+test "a blend fills the seam and keeps names and materials" {
+    let (r, long) = (0.04f64, 0.4f64)
+    // What the rod has inside the ball: a cylinder up to where it comes out, and the cap beyond.
+    let out = std.f64.sqrt(0.01 - r * r)
+    let inside = PI * r * r * out + PI * (2.0 / 3.0 * 1.0e-3 - 0.01 * out + out * out * out / 3.0)
+    // The volume grows with the radius, from that of both without a seam.
+    let last: f64 = 0.0
+    for radius in [0.015f64, 0.03, 0.05] {
+        let (a, b) = (renamed(ball(0.1, [0.0, 0.0, 0.0]), "body", 3), renamed(rod(r, long, "x", [0.2, 0.0, 0.0]), "arm", 7))
+        let plain = a.volume() + b.volume() - inside
+        if last == 0.0 { last = plain * 0.999 }
+        let s = solid_from(try melted([move a, move b], [], radius, .Some(0.005)))
+        assert is_right(s) && s.shells().len() == 1
+        assert s.volume() > last && s.volume() < plain * 1.12
+        last = s.volume()
+        // Each surface is where its source was.
+        for t in 0..s.triangles.len() {
+            let c = s.corners(t)
+            let (x, surface) = ((c[0].x + c[1].x + c[2].x) / 3.0, s.surfaces[s.owner[t].to_u64()].clone())
+            let arm = surface.name == "arm"
+            assert surface.kind == unwrap.SurfaceKind.Free && (surface.material ?? 0) == (if arm { 7u32 } else { 3u32 })
+            assert if x > 0.17 { arm } else { x > 0.05 || !arm }
+        }
+        // Even triangles, also along the border between the two materials. The few thin ones sit on the sharp rim
+        // of the rod, which keeps its corners.
+        let (mean, worst, thin) = quality(s, 15.0)
+        assert mean > 48.0 && worst > 2.0 && thin * 60 < s.triangles.len()
+    }
+}
+
+test "a box keeps its edges where nothing blends" {
+    let s = solid_from(try melted([block([0.3, 0.1, 0.2], [0.0, 0.0, 0.0]), ball(0.05, [0.0, 0.06, 0.0])], [], 0.02, .None))
+    assert is_right(s)
+    for k in 0u64..8u64 {
+        let corner = DVec3.new(if k & 1 > 0 { 0.15f64 } else { -0.15f64 }, if k & 2 > 0 { 0.05f64 } else { -0.05f64 }, if k & 4 > 0 { 0.1f64 } else { -0.1f64 })
+        let near = kernel.INFINITY
+        for p in s.points { near = kernel.min(near, kernel.distance(p, corner)) }
+        assert near < 2.0e-4
+    }
+}
+
+test "minus melts in" {
+    let plate = || -> Vec<kernel.Solid> { [block([0.3, 0.1, 0.3], [0.0, 0.0, 0.0])] }
+    let s = solid_from(try melted(plate(), [ball(0.06, [0.0, 0.05, 0.0])], 0.015, .None))
+    // Half a ball is gone, and a little more, since the rim is rounded off.
+    let sharp = 0.009 - 2.0 / 3.0 * PI * 0.06 * 0.06 * 0.06
+    assert is_right(s) && s.volume() < sharp && s.volume() > sharp * 0.99
+    assert code_of(try melted(plate(), [ball(0.05, [0.0, 1.0, 0.0])], 0.01, .None)) == "blend_missed"
+    assert code_of(try melted(plate(), [block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])], 0.01, .None)) == "blend_removed_everything"
+}
+
+test "a blend is symmetric and the same every time" {
+    let arm = |x: f64| -> kernel.Solid { rod(0.03, 0.3, "x", [x, 0.05, 0.0]) }
+    let body = ball(0.1, [0.0, 0.0, 0.0])
+    let s = solid_from(try melted([body.clone(), arm(-0.18), arm(0.18)], [], 0.03, .None))
+    assert same_solid(s, solid_from(try melted([body.clone(), arm(-0.18), arm(0.18)], [], 0.03, .None)))
+    let turned = solid_from(try melted([arm(0.18), body.clone(), arm(-0.18)], [], 0.03, .None))
+    assert std.f64.abs(turned.volume() / s.volume() - 1.0) < 1.0e-4
+    // The surface matches its mirror image. Its triangles need not.
+    let own = kernel.check.Body.new(s)
+    for p in s.points {
+        let .Some(n) = own.nearest(DVec3.new(-p.x, p.y, p.z), kernel.INFINITY) else { assert s.points.is_empty(); return }
+        assert std.f64.abs(n.signed) < 1.0e-3
+    }
+}
+
+test "thin parts are refused with a cell that works" {
+    let both = || -> Vec<kernel.Solid> { [ball(0.2, [0.0, 0.0, 0.0]), renamed(rod(0.003, 0.5, "x", [0.3, 0.0, 0.0]), "whisker", 0)] }
+    let .Err(f) = try melted(both(), [], 0.02, .Some(0.02)) else { assert both().len() == 0; return }
+    assert f.code == "blend_too_thin" && f.message.contains("whisker") && f.message.contains("5.5")
+    let after = f.fix.split("cell: ")
+    let digits = ""
+    for i in 0..after[1].len() {
+        let b = after[1].byte(i)
+        if !(b >= 48u8 && b <= 57u8 || b == 46u8) { break }
+        digits = "$digits${after[1][i..i + 1]}"
+    }
+    if digits.ends_with(".") { digits = "${digits[0..digits.len() - 1]}" }
+    let s = solid_from(try melted(both(), [], 0.02, (try std.num.parse_f64(digits)).ok()))
+    assert is_right(s) && box_of(s).max.x > 0.54
+}
+
+test "blends refuse bad numbers" {
+    let a = || -> Vec<kernel.Solid> { [ball(0.1, [0.0, 0.0, 0.0])] }
+    let open = ball(0.1, [0.0, 0.0, 0.0])
+    open.triangles.truncate(open.triangles.len() - 1)
+    open.owner.truncate(open.owner.len() - 1)
+    assert code_of(try melted([], [], 0.1, .None)) == "empty_input"
+    assert code_of(try melted(a(), [], -1.0, .None)) == "blend_radius"
+    assert code_of(try melted(a(), [], 0.01, .Some(0.0))) == "blend_cell"
+    assert code_of(try melted(a(), [], 0.01, .Some(1.0e-6))) == "blend_too_fine"
+    assert code_of(try melted([move open], [], 0.01, .None)) == "blend_open"
+}
+
+/// Largest distance from a point to the nearest point of its mirror image.
+priv fn lopsided(s: kernel.Solid, flip: DVec3) -> f64 {
+    let most = 0.0
+    for p in s.points {
+        let near = kernel.INFINITY
+        for q in s.points { near = kernel.min(near, kernel.distance_squared(p * flip, q)) }
+        most = kernel.max(most, near)
+    }
+    std.f64.sqrt(most)
+}
+test "subdividing rounds a box evenly" {
+    let cube = block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let (last, want) = (1.0f64, 12u64)
+    for levels in 1u32..5u32 {
+        let s = solid_from(try subdivide(cube, levels, .None, .None))
+        want *= 4
+        assert is_right(s) && s.triangles.len() == want && s.volume() < last && s.surfaces.len() == cube.surfaces.len()
+        last = s.volume()
+        for flip in [DVec3.new(-1.0, 1.0, 1.0), DVec3.new(1.0, -1.0, 1.0), DVec3.new(1.0, 1.0, -1.0)] { assert lopsided(s, flip) < 1.0e-12 }
+    }
+}
+test "keep and hold save the form" {
+    let cube = block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    let volume = |keep: Option<recipe.EdgeQuery>, hold: Option<f64>| -> f64 {
+        let s = solid_from(try subdivide(cube, 3, keep, hold))
+        assert is_right(s)
+        s.volume()
+    }
+    let all = || -> Option<recipe.EdgeQuery> { .Some(recipe.EdgeQuery.Word("all")) }
+    assert std.f64.abs(volume(all(), .None) - 1.0) < 1.0e-12
+    let v = [volume(.None, .None), volume(all(), .Some(0.5)), volume(all(), .Some(1.0)), volume(all(), .Some(1.5)), volume(all(), .Some(2.5))]
+    for i in 1u64..5u64 { assert v[i - 1] < v[i] - 0.01 }
+    // One sharp face: its rim is still in the plane it was in.
+    let s = solid_from(try subdivide(cube, 3, .Some(recipe.EdgeQuery.Word("bottom")), .None))
+    let floor = 0u64
+    for p in s.points { if std.f64.abs(p.y + 0.5) < 1.0e-9 { floor += 1 } }
+    assert floor > 20 && box_of(s).max.y < 0.45
+    assert code_of(try subdivide(cube, 0, .None, .None)) == "subdivide_levels"
+    assert code_of(try subdivide(cube, 6, .None, .None)) == "subdivide_levels"
+    assert code_of(try subdivide(cube, 2, .None, .Some(-1.0))) == "subdivide_hold"
+    assert code_of(try subdivide(ball(1.0, [0.0, 0.0, 0.0]), 5, .None, .None)) == "too_many_triangles"
+}
+
+test "reduce meets its budget with even triangles" {
+    let s = solid_from(try melted([renamed(ball(0.1, [0.0, 0.0, 0.0]), "body", 0), renamed(rod(0.03, 0.3, "x", [0.18, 0.0, 0.0]), "arm", 1)], [], 0.03, .Some(0.006)))
+    for want in [2000u32, 800, 300] {
+        let r = solid_from(try reduce(s, want))
+        assert is_right(r) && r.triangles.len() <= want.to_u64() && r.triangles.len() * 10 >= want.to_u64() * 7
+        assert std.f64.abs(r.volume() / s.volume() - 1.0) < 0.01
+        let (mean, least, _) = quality(r, 0.0)
+        assert mean > 38.0 && least > 3.0
+        let (body, arm) = (false, false)
+        for x in r.surfaces { if x.material is .Some(m) { if m == 0 { body = true } else { arm = true } } }
+        assert body && arm
+    }
+    assert same_solid(solid_from(try reduce(s, 1000000)), s)
+    assert code_of(try reduce(s, 3)) == "reduce_too_few"
+}
+
+priv fn rough_of(by: f64, size: f64, relief: recipe.Relief, seed: u32) -> Rough { Rough { by, size, relief, seed, detail: .None, stretch: recipe.Stretch.Axes([1.0, 1.0, 1.0]) } }
+test "bark runs along a limb whichever way it points" {
+    for (axis, along, relief) in [("x", DVec3.X, recipe.Relief.Ridged), ("y", DVec3.Y, recipe.Relief.Ridged), ("z", DVec3.Z, recipe.Relief.Plates)] {
+        let r = rough_of(0.008, 0.05, relief, 2)
+        r.stretch = recipe.Stretch.Along(6.0)
+        r.detail = .Some(1)
+        let bark = solid_from(try displace(rod(0.1, 1.0, axis, [0.0, 0.0, 0.0]), r))
+        assert is_right(bark)
+        let body = kernel.check.Body.new(bark)
+        let side = kernel.any_orthonormal_vector(along)
+        // The height of the bark at a place along the limb and around it.
+        let height = |x: f64, turn: f64| -> f64 {
+            let way = side * kernel.cos(turn) + along.cross(side) * kernel.sin(turn)
+            match body.ray(along * x, way, 1.0e-6, 1.0) { .Some(h) => h.distance, .None => 9.0 }
+        }
+        let (long, wide) = (0.0f64, 0.0f64)
+        for i in 0u64..400u64 {
+            let (x, turn) = (-0.35 + 0.7 * i.to_f64() / 400.0, i.to_f64() * 0.731)
+            let here = height(x, turn)
+            long += kernel.powi(height(x + 0.02, turn) - here, 2)
+            wide += kernel.powi(height(x, turn + 0.2) - here, 2)
+        }
+        assert std.f64.sqrt(long) * 2.0 < std.f64.sqrt(wide)
+    }
+}
+test "displacing stays in reach and follows its seed" {
+    let s = ball(0.2, [0.0, 0.0, 0.0])
+    for relief in [recipe.Relief.Soft, recipe.Relief.Ridged, recipe.Relief.Plates] {
+        let a = solid_from(try displace(s, rough_of(0.01, 0.08, relief, 1)))
+        assert is_right(a) && a.shells().len() == 1
+        let (lo, hi) = (0.0f64, 0.0f64)
+        for p in a.points {
+            lo = kernel.min(lo, p.length() - 0.2)
+            hi = kernel.max(hi, p.length() - 0.2)
+        }
+        assert lo > -0.0115 && hi < 0.0115 && hi - lo > 0.006
+        assert same_solid(a, solid_from(try displace(s, rough_of(0.01, 0.08, relief, 1))))
+        assert !same_solid(a, solid_from(try displace(s, rough_of(0.01, 0.08, relief, 2))))
+    }
+    let soft = recipe.Relief.Soft
+    assert code_of(try displace(s, rough_of(0.0, 0.1, soft, 0))) == "displace_size"
+    assert code_of(try displace(s, rough_of(0.2, 0.1, soft, 0))) == "displace_steep"
+    assert code_of(try displace(s, rough_of(0.19, 0.3, soft, 0))) == "displace_too_deep"
+    assert code_of(try displace(s, rough_of(1.0e-4, 1.0e-3, soft, 0))) == "displace_too_fine"
+    let deep = rough_of(0.01, 0.1, soft, 0)
+    deep.detail = .Some(9)
+    assert code_of(try displace(s, deep)) == "displace_detail"
+    for stretch in [recipe.Stretch.Along(40.0), recipe.Stretch.Axes([1.0, 0.0, 1.0])] {
+        let r = rough_of(0.01, 0.1, soft, 0)
+        r.stretch = stretch
+        assert code_of(try displace(s, r)) == "displace_stretch"
+    }
+}

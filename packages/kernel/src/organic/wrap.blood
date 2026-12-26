@@ -1,0 +1,315 @@
+/// One closed surface around a heap of triangles, whatever they are: parts that cross each other, sheets with
+/// open edges, tiles over boards.
+///
+/// The heap is grown by a gap and what lies outside of that is shrunk by the same gap, as in Nooruddin and Turk,
+/// "Simplification and Repair of Polygonal Models Using Volumetric Techniques" (2003). Whatever is narrower than
+/// twice the gap closes, flat and convex places come back to where they were, and with only the outer skin of the
+/// grown heap kept, all that lies inside is gone. Both steps are distances on a sparse grid, so no triangle needs
+/// a right side, and the skin is closed by the way it is made (Portaneri et al., "Alpha Wrapping with an Offset",
+/// 2022, wrap the same offset another way).
+///
+/// Shrinking a sheet by what it grew leaves nothing. So what is thinner than the grid can hold is found first and
+/// keeps a skin of its own.
+namespace kernel.organic
+
+@derive(Copy)
+pub struct Ask {
+    /// Side of a grid cell in metres. Nothing finer shows.
+    pub cell: f64
+    /// Openings up to twice as wide as this close, and at most two cells wider.
+    pub gap: f64
+}
+/// Points and counter-clockwise triangles of a closed surface.
+@derive(Eq)
+pub struct Skin {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+}
+
+/// Half as thick as a bar must be for a grid to find it wherever it runs, in cells: a little more than half the
+/// diagonal of a square.
+priv const THIN: f64 = 0.72
+/// How far off its sheet such a skin ends up, in cells. It is made further off, where the grid can hold it.
+priv const LEFT: f64 = 0.2
+/// How far before another body a room ends that it closes, in cells.
+priv const BEFORE: f64 = 2.0
+/// A loose skin shorter than this many cells is dust.
+priv const DUST: f64 = 2.5
+priv const FAR: f32 = std.f32.from_bits(0x7f80_0000)
+
+/// Every corner of a heap, measured from `middle`. Near zero single precision goes further.
+@deterministic
+priv fn single(heap: [[DVec3; 3]], middle: DVec3) -> Vec<[Vec3; 3]> {
+    [[(t[0] - middle).as_vec3(), (t[1] - middle).as_vec3(), (t[2] - middle).as_vec3()] for t in heap]
+}
+@deterministic
+priv fn heap_bounds(heap: [[DVec3; 3]], middle: DVec3) -> Option<kernel.Bounds> {
+    let all: Vec<DVec3> = Vec.with_capacity(heap.len() * 3)
+    for t in heap { for p in t { all.push(p - middle) } }
+    kernel.Bounds.of(all)
+}
+@inline @deterministic
+priv fn wider(b: kernel.Bounds, by: f64) -> kernel.Bounds { kernel.Bounds { min: b.min - DVec3.splat(by), max: b.max + DVec3.splat(by) } }
+
+/// None if nothing is left, which takes a heap smaller than a few cells. `sheet` says which triangles may be thin
+/// on purpose. The others only fill. `beside` are those of other bodies, which may close a room like a door does.
+/// The room is then solid up to a little before them.
+@deterministic
+pub fn wrap(heap: [[DVec3; 3]], sheet: |u64| -> bool, beside: [[DVec3; 3]], ask: Ask) -> Option<Skin> {
+    let .Some(whole) = heap_bounds(heap, DVec3.ZERO) else { return .None }
+    let middle = whole.center()
+    let near = single(heap, middle)
+    let bounds = kernel.Bounds { min: whole.min - middle, max: whole.max - middle }
+    let .Some(skin) = grown_skin(near, bounds, ask) else { return .None }
+    let rooms: Option<Rooms> = .None
+    if heap_bounds(beside, middle) is .Some(b) {
+        let others = single(beside, middle)
+        let all = near.clone()
+        for t in others { all.push(t) }
+        if grown_skin(all, bounds.union(b), ask) is .Some(around) {
+            rooms = .Some(Rooms { all: move around, others: kernel.finish.Scene.new(others), off: BEFORE * ask.cell })
+        }
+    }
+    let shrunk = Shrunk { skin: move skin, rooms: move rooms, by: ask.gap, thin: kernel.finish.Scene.new([]), half: THIN * ask.cell }
+    let lost = Vec.filled<bool>(near.len(), false)
+    let wanted: Vec<bool> = [sheet(t) for t in 0..near.len()]
+    each(mut lost, 64, |t: u64, mut _s: Scratch| -> bool { wanted[t] && shrunk.loses(near[t]) })
+    let thin: Vec<[Vec3; 3]> = []
+    for t in 0..near.len() { if lost[t] { thin.push(near[t]) } }
+    shrunk.thin = kernel.finish.Scene.new(thin)
+    let made = contour_of<Shrunk>(shrunk, wider(bounds, shrunk.half), ask.cell)
+    let .Some(out) = outer(made, DUST * ask.cell) else { return .None }
+    let settled = Vec.filled<DVec3>(out.points.len(), DVec3.ZERO)
+    each(mut settled, 64, |i: u64, mut _s: Scratch| -> DVec3 { shrunk.settle(out.points[i], LEFT * ask.cell) + middle })
+    .Some(Skin { points: untie(move settled, out.triangles), triangles: out.triangles.clone() })
+}
+/// The outer skin of a heap that was grown by the gap.
+@deterministic
+priv fn grown_skin(near: [[Vec3; 3]], bounds: kernel.Bounds, ask: Ask) -> Option<kernel.check.Body> {
+    let grown = Grown { heap: kernel.finish.Scene.new(near), by: ask.gap }
+    let .Some(s) = outer(contour_of<Grown>(grown, wider(bounds, ask.gap), ask.cell), 0.0) else { return .None }
+    let owner = Vec.filled<u32>(s.triangles.len(), 0u32)
+    let surfaces: Vec<kernel.Surface> = [kernel.Surface.new("skin", unwrap.SurfaceKind.Flat)]
+    .Some(kernel.check.Body.new(kernel.Solid { points: s.points.clone(), triangles: s.triangles.clone(), owner: move owner, surfaces: move surfaces }))
+}
+@deterministic
+priv fn contour_of<F: Distance>(field: F, bounds: kernel.Bounds, cell: f64) -> Skin {
+    let grid = Grid.new<F>(field, bounds, cell)
+    let (points, triangles) = Contour.new<F>(field, grid).mesh(grid)
+    Skin { points: move points, triangles: move triangles }
+}
+
+/// Fewer triangles, quickly, with nothing but the shape to go by. The skin stays as it is where that is not
+/// possible.
+@deterministic
+pub fn sparse(skin: Skin, most: u64) -> Skin {
+    if skin.triangles.len() > most {
+        if Web.new(skin.points.clone(), skin.triangles.clone()) is .Some(found) {
+            let web = found.clone()
+            simplify(mut web, most)
+            let (points, triangles) = web.finish()
+            return Skin { points: untie(move points, triangles), triangles: move triangles }
+        }
+    }
+    Skin { points: skin.points.clone(), triangles: skin.triangles.clone() }
+}
+
+/// Everything within a distance of the heap.
+priv struct Grown {
+    heap: kernel.finish.Scene
+    by: f64
+}
+impl Distance for Grown {
+    @deterministic
+    fn at(g: Self, p: DVec3, _items: [u32], mut _scratch: Scratch) -> Value {
+        let .Some(c) = g.heap.closest(p.as_vec3(), FAR) else { return Value { distance: kernel.INFINITY, normal: DVec3.Y, item: 0, triangle: 0 } }
+        Value { distance: c.distance.to_f64() - g.by, normal: kernel.normalize_or(p - c.point.as_dvec3(), DVec3.Y), item: 0, triangle: c.triangle }
+    }
+    @deterministic
+    fn relevant(g: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        let .Some(c) = g.heap.closest(p.as_vec3(), (g.by + reach).to_f32() * 1.001f32) else { return .None }
+        if std.f64.abs(c.distance.to_f64() - g.by) <= reach * 1.001 { .Some([i for i in items]) } else { .None }
+    }
+    fn everything(_g: Self) -> Vec<u32> { [0] }
+    fn bulge(_g: Self) -> f64 { 0.0 }
+    fn loose(_g: Self, _items: [u32]) -> f64 { 0.0 }
+}
+/// What a body and the others hold together, without the surroundings of the others.
+priv struct Rooms {
+    all: kernel.check.Body
+    others: kernel.finish.Scene
+    off: f64
+}
+/// What stays further than a distance inside a skin, and all that is thin.
+priv struct Shrunk {
+    skin: kernel.check.Body
+    rooms: Option<Rooms>
+    by: f64
+    thin: kernel.finish.Scene
+    half: f64
+}
+/// The distance to a skin that shrank by `by`.
+@deterministic
+priv fn within(skin: kernel.check.Body, p: DVec3, by: f64) -> Option<Sample> {
+    let .Some(n) = skin.nearest(p, kernel.INFINITY) else { return .None }
+    let face = skin.normals[n.triangle.to_u64()]
+    let out = if std.f64.abs(n.signed) < 1.0e-9 { face } else { kernel.normalize_or(kernel.over(p - n.point, n.signed), face) }
+    .Some(Sample { distance: n.signed + by, normal: out, triangle: n.triangle })
+}
+@deterministic
+priv fn Shrunk.body(s: Shrunk, p: DVec3) -> Option<Sample> {
+    let .Some(own) = within(s.skin, p, s.by) else { return .None }
+    if own.distance > 0.0 {
+        if s.rooms is .Some(r) {
+            let .Some(room) = within(r.all, p, s.by) else { return .Some(own) }
+            let .Some(c) = r.others.closest(p.as_vec3(), FAR) else { return .Some(own) }
+            let before = r.off - c.distance.to_f64()
+            if before > room.distance { room = Sample { distance: before, normal: kernel.normalize_or(c.point.as_dvec3() - p, DVec3.Y), triangle: c.triangle } }
+            if room.distance < own.distance { return .Some(room) }
+        }
+    }
+    .Some(own)
+}
+/// Whether a triangle lies at the outside of something that the grid could miss. A wall is thick behind most of
+/// its places.
+@deterministic
+priv fn Shrunk.loses(s: Shrunk, t: [Vec3; 3]) -> bool {
+    let (a, b, c) = (t[0].as_dvec3(), t[1].as_dvec3(), t[2].as_dvec3())
+    let n = kernel.unit_or_zero((b - a).cross(c - a))
+    let inward = DVec3.new(-n.x, -n.y, -n.z)
+    let outside = |p: DVec3| -> f64 { match s.body(p) { .Some(x) => x.distance, .None => 0.0 } }
+    let count = 0u64
+    for w in [[1.0f64, 1.0, 1.0], [4.0f64, 1.0, 1.0], [1.0f64, 4.0, 1.0], [1.0f64, 1.0, 4.0]] {
+        let p = kernel.over(a * w[0] + b * w[1] + c * w[2], w[0] + w[1] + w[2])
+        // Deeper ones lie in a gap that closed.
+        if !(outside(p) > -0.5 * s.half) { continue }
+        for k in 1u64..5u64 {
+            if outside(p + inward * (s.half * 0.5 * k.to_f64())) > 0.0 {
+                count += 1
+                break
+            }
+        }
+    }
+    count >= 2
+}
+/// The skin of a sheet, back from where it was made to `off` over it.
+@deterministic
+priv fn Shrunk.settle(s: Shrunk, p: DVec3, off: f64) -> DVec3 {
+    let .Some(c) = s.thin.closest(p.as_vec3(), 1.2f32 * s.half.to_f32()) else { return p }
+    if c.distance.to_f64() <= off { return p }
+    if s.body(p) is .Some(b) { if b.distance < 0.2 * s.half { return p } }
+    let q = c.point.as_dvec3()
+    q + (p - q) * (off / c.distance.to_f64())
+}
+impl Distance for Shrunk {
+    @deterministic
+    fn at(s: Self, p: DVec3, _items: [u32], mut _scratch: Scratch) -> Value {
+        let own = s.body(p) ?? Sample { distance: kernel.INFINITY, normal: DVec3.Y, triangle: 0 }
+        // A sheet counts only where it is nearer than the body.
+        if s.thin.closest(p.as_vec3(), kernel.max(own.distance + s.half, 0.0).to_f32()) is .Some(c) {
+            let d = c.distance.to_f64() - s.half
+            if d < own.distance { return Value { distance: d, normal: kernel.normalize_or(p - c.point.as_dvec3(), DVec3.Y), item: 1, triangle: c.triangle } }
+        }
+        Value { distance: own.distance, normal: own.normal, item: 0, triangle: own.triangle }
+    }
+    @deterministic
+    fn relevant(s: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        let scratch = Scratch.new()
+        if std.f64.abs(Distance.at(s, p, [], mut scratch).distance) <= reach * 1.001 { .Some([i for i in items]) } else { .None }
+    }
+    fn everything(_s: Self) -> Vec<u32> { [0] }
+    fn bulge(_s: Self) -> f64 { 0.0 }
+    fn loose(_s: Self, _items: [u32]) -> f64 { 0.0 }
+}
+
+/// One closed piece of a skin.
+priv struct Piece {
+    triangles: Vec<u32>
+    bounds: kernel.Bounds
+}
+/// The first point of the set that a point is in.
+@deterministic
+priv fn set_of(mut root: Vec<u32>, i: u32) -> u32 {
+    let i = i
+    while root[i.to_u64()] != i {
+        root[i.to_u64()] = root[root[i.to_u64()].to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+/// The skins that can be reached from outside, without those of hollows and of what is in them, and without any
+/// shorter than `least`.
+@deterministic
+priv fn outer(skin: Skin, least: f64) -> Option<Skin> {
+    let (points, triangles) = (skin.points.view_of(), skin.triangles.view_of())
+    let root: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    for t in triangles {
+        for k in 0u64..2u64 {
+            let (a, b) = (set_of(mut root, t[k]), set_of(mut root, t[k + 1]))
+            root[std.num.max(a, b).to_u64()] = std.num.min(a, b)
+        }
+    }
+    // Pieces in the order of their first points.
+    let parts: Vec<Vec<u32>> = [[] for _ in 0..points.len()]
+    for t in 0..triangles.len() { parts[set_of(mut root, triangles[t][0]).to_u64()].push(t.to_u32()) }
+    let solid: Vec<Piece> = []
+    for list in parts {
+        if list.is_empty() { continue }
+        let all: Vec<DVec3> = []
+        for t in list { for p in placed(points, triangles[t.to_u64()]) { all.push(p) } }
+        let .Some(bounds) = kernel.Bounds.of(all) else { continue }
+        // A hollow faces inward, so its volume is less than nothing.
+        let volume = 0.0
+        for t in list {
+            let c = placed(points, triangles[t.to_u64()])
+            volume += (c[0] - bounds.min).dot((c[1] - bounds.min).cross(c[2] - bounds.min)) / 6.0
+        }
+        if volume > 0.0 && bounds.size().length() >= least { solid.push(Piece { triangles: list.clone(), bounds }) }
+    }
+    let kept: Vec<u32> = []
+    for i in 0..solid.len() {
+        let own = solid[i].bounds
+        let first = placed(points, triangles[solid[i].triangles[0].to_u64()])[0]
+        let hidden = false
+        for k in 0..solid.len() {
+            let a = solid[k].bounds
+            if k == i || !(a.min.x <= own.min.x && a.min.y <= own.min.y && a.min.z <= own.min.z && a.max.x >= own.max.x && a.max.y >= own.max.y && a.max.z >= own.max.z) { continue }
+            if holds(points, triangles, solid[k].triangles, first) {
+                hidden = true
+                break
+            }
+        }
+        if !hidden { for t in solid[i].triangles { kept.push(t) } }
+    }
+    kept.sort_unstable()
+    if kept.is_empty() { return .None }
+    let places = Vec.filled<u32>(points.len(), NONE)
+    let out = Skin { points: [], triangles: Vec.with_capacity(kept.len()) }
+    for t in kept {
+        let c = triangles[t.to_u64()]
+        for k in 0u64..3u64 {
+            let i = c[k].to_u64()
+            if places[i] == NONE {
+                places[i] = out.points.len().to_u32()
+                out.points.push(points[i])
+            }
+            c[k] = places[i]
+        }
+        out.triangles.push(c)
+    }
+    .Some(move out)
+}
+/// Whether a closed piece has a point in it.
+@deterministic
+priv fn holds(points: [DVec3], triangles: [[u32; 3]], piece: [u32], p: DVec3) -> bool {
+    // Twice the turns of the surface around the point, by the solid angle of each triangle (Van Oosterom and
+    // Strackee, 1983).
+    let turns = 0.0
+    for t in piece {
+        let q = placed(points, triangles[t.to_u64()])
+        let (a, b, c) = (q[0] - p, q[1] - p, q[2] - p)
+        let (x, y, z) = (a.length(), b.length(), c.length())
+        turns += pe_math.libm_atan2(a.dot(b.cross(c)), x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y)
+    }
+    turns > kernel.PI
+}

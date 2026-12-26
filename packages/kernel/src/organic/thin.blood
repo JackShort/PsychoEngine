@@ -1,0 +1,75 @@
+/// How thick a solid is, and which parts of it a grid would miss.
+namespace kernel.organic
+
+/// Sample points on each solid, about.
+priv const SAMPLES: f64 = 500.0
+
+@derive(Copy)
+pub struct Probe {
+    pub point: DVec3
+    /// Through the solid from here, straight in.
+    pub thickness: f64
+    pub triangle: u32
+}
+
+/// Points spread evenly over a solid's surface.
+@deterministic
+pub fn probes(source: Source) -> Vec<Probe> {
+    let body = source.body
+    let n = body.triangles.len()
+    let areas: Vec<f64> = Vec.with_capacity(n)
+    let total = 0.0
+    for t in 0..n {
+        let c = body.corners(t.to_u32())
+        let area = (c[1] - c[0]).cross(c[2] - c[0]).length() * 0.5
+        areas.push(area)
+        total += area
+    }
+    let step = total / SAMPLES
+    let out: Vec<Probe> = []
+    let (carry, count) = (step * 0.5, 0.0f64)
+    for t in 0..n {
+        carry += areas[t]
+        while carry >= step && step > 0.0 {
+            carry -= step
+            count += 1.0
+            // Roberts' R2 sequence, folded into the triangle.
+            let (u, v) = (std.f64.fract(count * 0.7548776662466927), std.f64.fract(count * 0.5698402909980532))
+            if u + v > 1.0 {
+                u = 1.0 - u
+                v = 1.0 - v
+            }
+            let c = body.corners(t.to_u32())
+            let point = c[0] + (c[1] - c[0]) * u + (c[2] - c[0]) * v
+            let m = body.normals[t]
+            let .Some(hit) = body.ray(point, DVec3.new(-m.x, -m.y, -m.z), 1.0e-7, kernel.INFINITY) else { continue }
+            out.push(Probe { point, thickness: hit.distance, triangle: t.to_u32() })
+        }
+    }
+    out
+}
+/// Nearly everything is at least this thick. Tips and rims are not counted.
+@deterministic
+pub fn thinnest(probes: [Probe]) -> f64 {
+    if probes.len() == 0 { return kernel.INFINITY }
+    let all: Vec<f64> = [p.thickness for p in probes]
+    all.sort_unstable_by { a, b => unwrap.f64_total_cmp(a, b) }
+    all[all.len() / 25]
+}
+
+/// The probes of one source that should lie on the finished surface but do not, if they are more than a tip or
+/// a rim.
+@deterministic
+pub fn lost(field: Field, probes: [Probe], made: kernel.check.Body, cell: f64) -> Vec<Probe> {
+    let all = Distance.everything(field)
+    let scratch = Scratch.new()
+    let seen = 0u64
+    let lost: Vec<Probe> = []
+    for p in probes {
+        if std.f64.abs(Distance.at(field, p.point, all, mut scratch).distance) > 0.25 * cell { continue }
+        seen += 1
+        if made.nearest(p.point, 1.5 * cell) is .None { lost.push(p) }
+    }
+    if lost.len() * 25 <= seen { lost.clear() }
+    lost
+}

@@ -1,0 +1,152 @@
+/// One skin around a heap, the space inside a wall, and surfaces that run through themselves. The digests come
+/// from the original, run on the same plain shapes.
+namespace kernel.organic
+
+priv fn wrapped(all: Vec<[DVec3; 3]>, beside: Vec<[DVec3; 3]>, cell: f64, gap: f64) -> Skin {
+    match wrap(all, |_t: u64| -> bool { true }, beside, Ask { cell, gap }) { .Some(s) => Skin { points: s.points.clone(), triangles: s.triangles.clone() }, .None => { assert gap == 0.0; Skin { points: [], triangles: [] } } }
+}
+priv fn skin_body(s: Skin) -> kernel.check.Body {
+    let owner = Vec.filled<u32>(s.triangles.len(), 0u32)
+    let b = kernel.check.Body.new(kernel.Solid { points: s.points.clone(), triangles: s.triangles.clone(), owner: move owner, surfaces: [kernel.Surface.new("skin", unwrap.SurfaceKind.Flat)] })
+    assert b.closed
+    b
+}
+priv fn signed_at(b: kernel.check.Body, p: DVec3) -> f64 { match b.nearest(p, 9.0) { .Some(n) => n.signed, .None => 9.0 } }
+
+test "a box comes back as it was without what is in it" {
+    // The hollow has a ball in it.
+    let inner = block([0.8, 0.8, 0.8], [0.0, 0.0, 0.0])
+    inner.turn()
+    let b = skin_body(wrapped(heap_of([block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]), move inner, ball(0.1, [0.0, 0.0, 0.0])]), [], 0.05, 0.08))
+    assert b.shells == 1
+    let most = 0.0
+    for p in b.points {
+        let q = kernel.abs3(p) - DVec3.splat(0.5)
+        most = kernel.max(most, std.f64.abs(kernel.max3(q, DVec3.ZERO).length() + kernel.min(kernel.max_element(q), 0.0)))
+    }
+    assert most < 0.006
+}
+
+test "gaps close up to a width and wider ones stay" {
+    for (gap, shells) in [(0.08f64, 1u64), (0.17f64, 2u64)] {
+        let x = 0.5 + gap / 2.0
+        let b = skin_body(wrapped(heap_of([block([1.0, 1.0, 1.0], [-x, 0.0, 0.0]), block([1.0, 1.0, 1.0], [x, 0.0, 0.0])]), [], 0.03, 0.05))
+        assert b.shells == shells
+    }
+}
+
+test "a sheet stays and has two sides" {
+    let tilt = kernel.Quat.from_axis_angle(DVec3.normalize(DVec3.new(0.4, 0.7, 0.3)), 0.9)
+    for turn in [kernel.Quat.IDENTITY, tilt] {
+        let c: [DVec3; 4] = [turn.vec(DVec3.new(-0.5, 0.0, -0.5)), turn.vec(DVec3.new(0.5, 0.0, -0.5)), turn.vec(DVec3.new(0.5, 0.0, 0.5)), turn.vec(DVec3.new(-0.5, 0.0, 0.5))]
+        let sheet: Vec<[DVec3; 3]> = [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
+        let b = skin_body(wrapped(sheet, [], 0.04, 0.06))
+        assert b.shells == 1
+        // Inside at its middle, and outside soon after.
+        let at = |y: f64| -> f64 { signed_at(b, turn.vec(DVec3.new(0.1, y, 0.1))) }
+        assert at(0.0) < -0.002 && at(0.012) > 0.0 && at(-0.012) > 0.0
+        assert wrap(sheet, |_t: u64| -> bool { false }, [], Ask { cell: 0.04, gap: 0.06 }) is .None
+    }
+}
+
+/// A box with a room, open at +X.
+priv fn walls() -> Vec<kernel.Solid> {
+    [plain_box([0.1, 1.0, 1.0], [-0.45, 0.0, 0.0]), plain_box([1.0, 0.1, 1.0], [0.0, 0.45, 0.0]), plain_box([1.0, 0.1, 1.0], [0.0, -0.45, 0.0])
+     plain_box([1.0, 1.0, 0.1], [0.0, 0.0, 0.45]), plain_box([1.0, 1.0, 0.1], [0.0, 0.0, -0.45])]
+}
+/// A lid in the opening and a bar that stands out of the lid.
+priv fn lid() -> Vec<kernel.Solid> { [plain_box([0.1, 0.8, 0.8], [0.45, 0.0, 0.0]), plain_box([0.6, 0.1, 0.1], [0.8, 0.0, 0.0])] }
+
+test "a room behind a door is solid and the door has no double" {
+    let open = skin_body(wrapped(heap_of(walls()), [], 0.04, 0.04))
+    let shut = skin_body(wrapped(heap_of(walls()), heap_of(lid()), 0.04, 0.04))
+    assert signed_at(open, DVec3.ZERO) > 0.2
+    assert signed_at(shut, DVec3.ZERO) < -0.2 && signed_at(shut, DVec3.new(0.45, 0.0, 0.0)) > 0.0 && signed_at(shut, DVec3.X) > 0.3
+}
+
+test "skins have the bits of the original" {
+    let sheet: [DVec3; 4] = [DVec3.new(-0.5, 0.1, -0.5), DVec3.new(0.5, 0.0, -0.5), DVec3.new(0.5, 0.2, 0.5), DVec3.new(-0.5, 0.0, 0.5)]
+    let blocks = heap_of([plain_box([1.0, 1.0, 1.0], [-0.54, 0.0, 0.0]), plain_box([1.0, 1.0, 1.0], [0.54, 0.0, 0.0])])
+    let mixed = heap_of([plain_gem(3, [0.5, 0.5, 0.5], [0.0, 0.0, 0.0]), plain_box([1.0, 1.0, 1.0], [0.4, 0.2, 0.1])])
+    let made: Vec<Skin> = [
+        wrapped(blocks, [], 0.03, 0.05), wrapped(mixed, [], 0.04, 0.06)
+        wrapped([[sheet[0], sheet[1], sheet[2]], [sheet[0], sheet[2], sheet[3]]], [], 0.04, 0.06), wrapped(heap_of(walls()), heap_of(lid()), 0.04, 0.04)
+    ]
+    let want = [0x4ec7_4f9c_a192_4749u64, 0x08d0_0c3a_c518_c4fcu64, 0x91ca_fb4b_065f_47f9u64, 0xfd5f_e9cc_ac72_e355u64]
+    // The same with 300 triangles.
+    let less = [0xa3b7_11f5_f12e_cf85u64, 0x9313_b1fa_b761_f364u64, 0xb9a2_507c_b285_5d88u64, 0xd3a5_2271_4e3e_71dcu64]
+    for i in 0u64..4u64 {
+        assert digest(made[i].points, made[i].triangles) == want[i]
+        let s = sparse(made[i], 300)
+        assert s.triangles.len() == 300 && digest(s.points, s.triangles) == less[i]
+    }
+}
+
+/// The space at the so many-eth offer.
+priv fn eroded(s: kernel.Solid, wall: f64, open: Vec<u64>, nth: u64) -> (u64, u64) {
+    let gone: Vec<bool> = [open.contains(i) for i in 0..s.surfaces.len()]
+    let spaces = Spaces.new(s, wall, gone.view_of())
+    let count = 0u64
+    while spaces.next() is .Some(x) {
+        count += 1
+        if count != nth { continue }
+        assert x.off <= EVEN * wall && x.solid.closure().is_closed()
+        return (digest(x.solid.points, x.solid.triangles), std.f64.to_bits(x.off))
+    }
+    (0u64, count)
+}
+test "the space inside a wall has the bits of the original" {
+    let (b, l, g) = (plain_box([0.3, 0.2, 0.1], [0.0, 0.0, 0.0]), plain_corner(), plain_gem(3, [0.1, 0.1, 0.1], [0.0, 0.0, 0.0]))
+    // All of these shapes are the reference program's.
+    assert digest(g.points, g.triangles) == 0x43c4_2e9e_8b66_ffc9u64 && digest(l.points, l.triangles) == 0xef57_37f5_3380_d4c5u64
+    assert eroded(b, 0.01, [], 1) == (0x0281_1de6_8d80_c025u64, 0x3c85_0000_0000_0000u64)
+    assert eroded(b, 0.012, [3], 1) == (0xf893_8402_f65b_2637u64, 0x3f39_3d41_1e13_b020u64)
+    assert eroded(l, 0.012, [1], 1) == (0xd99d_0854_b3ec_40f2u64, 0x3f3f_a84a_0dbf_09a0u64)
+    assert eroded(l, 0.02, [], 2) == (0xc4ee_e6ce_d3d2_5ecbu64, 0x3f4b_a0a0_a33e_a5c0u64)
+    assert eroded(g, 0.015, [], 1) == (0x0cda_e0c6_24e2_dd92u64, 0x3f3f_22db_482b_3360u64)
+    // A wall over half as thick as the solid leaves no space.
+    assert eroded(b, 0.06, [], 1) == (0u64, 0u64)
+}
+
+test "a ball with a point pushed through its other side is healed" {
+    let b = ball(1.0, [0.0, 0.0, 0.0])
+    let points = b.points.clone()
+    points[0] = points[0] * -1.3
+    assert !pairs(points, b.triangles).is_empty()
+    let healed = untie(points.clone(), b.triangles)
+    assert pairs(healed, b.triangles).is_empty()
+    // Far from there nothing moved.
+    let still = 0u64
+    for i in 0..points.len() { if healed[i] == points[i] { still += 1 } }
+    assert still * 2 > points.len()
+    let g = plain_gem(3, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    g.points[0] = DVec3.new(-1.3, 0.05, 0.03)
+    assert pairs(g.points, g.triangles).len() == 6
+    assert digest(untie(g.points.clone(), g.triangles), g.triangles) == 0xc976_c9ee_8d9f_dac3u64
+}
+
+test "a slit is not a blade" {
+    let p: [DVec3; 4] = [DVec3.ZERO, DVec3.X, DVec3.new(0.5, 1.0, 0.1), DVec3.new(0.5, 1.0, -0.1)]
+    let at = |t: [u32; 3]| -> [DVec3; 3] { [p[t[0].to_u64()], p[t[1].to_u64()], p[t[2].to_u64()]] }
+    // The same two triangles from outside and from inside.
+    let (front, back): ([u32; 3], [u32; 3]) = ([0, 1, 2], [1, 0, 3])
+    assert !slit(front, at(front), back, at(back))
+    let (a, b): ([u32; 3], [u32; 3]) = ([0, 2, 1], [1, 3, 0])
+    assert slit(a, at(a), b, at(b)) && slit(b, at(b), a, at(a))
+}
+
+test "a blade through a sheet is found and one beside it is not" {
+    let sheet: [DVec3; 3] = [DVec3.ZERO, DVec3.X, DVec3.Z]
+    let count = |x: f64, y: f64| -> u64 {
+        let points: Vec<DVec3> = [sheet[0], sheet[1], sheet[2], DVec3.new(x, y - 0.1, 0.2), DVec3.new(x, y + 0.1, 0.2), DVec3.new(x, y + 0.1, 0.3)]
+        pairs(points, [[0, 1, 2], [3, 4, 5]]).len()
+    }
+    assert count(0.2, 0.0) == 1 && count(0.2, 0.2) == 0 && count(0.9, 0.0) == 0
+    // Neighbours at an edge and at a point only touch.
+    let fan: Vec<DVec3> = [sheet[0], sheet[1], sheet[2], DVec3.new(-1.0, 0.3, 0.0), DVec3.new(-1.0, -0.3, 0.2)]
+    assert pairs(fan, [[0, 1, 2], [0, 2, 3], [0, 3, 4]]).is_empty()
+    // One that comes back through its neighbour at a point.
+    let bent: Vec<DVec3> = [sheet[0], sheet[1], sheet[2], DVec3.new(0.3, 0.2, 0.2), DVec3.new(0.3, -0.2, 0.2)]
+    let found = pairs(bent, [[0, 1, 2], [0, 3, 4]])
+    assert found.len() == 1 && found[0] == [0u32, 1u32]
+}

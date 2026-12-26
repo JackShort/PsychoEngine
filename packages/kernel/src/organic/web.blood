@@ -1,0 +1,320 @@
+/// A closed triangle mesh that can be edited in place: split, collapse and flip an edge. Every edge keeps
+/// exactly two faces throughout, so a mesh that goes in closed and manifold comes out that way.
+///
+/// Half edge `3t + k` runs from corner `k` of triangle `t` to the next one. The half edges that leave a vertex
+/// are visited with `first` and `after`:
+///
+///     let at = web.first(v)
+///     while at != NONE {
+///         let h = at
+///         at = web.after(h, v)
+///         ...
+///     }
+namespace kernel.organic
+
+pub struct Web {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+    twins: Vec<u32>
+    /// One half edge that leaves each vertex, or none for a removed vertex.
+    out: Vec<u32>
+    /// Edges that must stay where they are, by half edge.
+    pub fixed: Vec<bool>
+    alive: u64
+}
+
+@inline @deterministic
+pub fn next(h: u32) -> u32 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+@inline @deterministic
+pub fn prev(h: u32) -> u32 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+
+/// None if some edge does not have two faces in opposite directions.
+@deterministic
+pub fn Web.new(move points: Vec<DVec3>, move triangles: Vec<[u32; 3]>) -> Option<Web> {
+    let edges = kernel.solid_edges(triangles.view_of())
+    let twins = Vec.filled<u32>(edges.len(), NONE)
+    if edges.len() % 2 != 0 { return .None }
+    let i = 0u64
+    while i < edges.len() {
+        let (a, b) = (edges[i], edges[i + 1])
+        if a.lo != b.lo || a.hi != b.hi { return .None }
+        if i + 2 < edges.len() && edges[i + 2].lo == a.lo && edges[i + 2].hi == a.hi { return .None }
+        let (g, h) = (a.half_edge.to_u64(), b.half_edge.to_u64())
+        if triangles[g / 3][g % 3] == triangles[h / 3][h % 3] { return .None }
+        twins[g] = b.half_edge
+        twins[h] = a.half_edge
+        i += 2
+    }
+    let out = Vec.filled<u32>(points.len(), NONE)
+    let faces = Vec.filled<u32>(points.len(), 0u32)
+    for t in 0..triangles.len() {
+        for k in 0u64..3u64 {
+            let v = triangles[t][k].to_u64()
+            if out[v] == NONE { out[v] = (t * 3 + k).to_u32() }
+            faces[v] += 1
+        }
+    }
+    let alive = triangles.len()
+    let web = Web { points: move points, triangles: move triangles, twins: move twins, out: move out, fixed: Vec.filled<bool>(edges.len(), false), alive }
+    // A vertex where two sheets only touch has more faces than one ring.
+    for v in 0..web.points.len() {
+        let count = 0u32
+        let at = web.first(v.to_u32())
+        while at != NONE && count <= faces[v] {
+            at = web.after(at, v.to_u32())
+            count += 1
+        }
+        if count != faces[v] { return .None }
+    }
+    .Some(move web)
+}
+/// How many triangles there are.
+@inline @deterministic
+pub fn Web.len(w: Web) -> u64 { w.alive }
+@inline @deterministic
+pub fn Web.is_live(w: Web, t: u32) -> bool { w.triangles[t.to_u64()][0] != NONE }
+/// All half edges, also those of triangles that are gone.
+@inline @deterministic
+pub fn Web.halves(w: Web) -> u32 { w.twins.len().to_u32() }
+@inline @deterministic
+pub fn Web.from(w: Web, h: u32) -> u32 { w.triangles[(h / 3).to_u64()][(h % 3).to_u64()] }
+@inline @deterministic
+pub fn Web.to(w: Web, h: u32) -> u32 { w.from(next(h)) }
+@inline @deterministic
+pub fn Web.twin(w: Web, h: u32) -> u32 { w.twins[h.to_u64()] }
+@inline @deterministic
+pub fn Web.point(w: Web, v: u32) -> DVec3 { w.points[v.to_u64()] }
+@inline @deterministic
+pub fn Web.length(w: Web, h: u32) -> f64 { kernel.distance(w.point(w.from(h)), w.point(w.to(h))) }
+@inline @deterministic
+pub fn Web.uses(w: Web, v: u32) -> bool { w.out[v.to_u64()] != NONE }
+@inline @deterministic
+pub fn Web.is_fixed(w: Web, h: u32) -> bool { w.fixed[h.to_u64()] }
+/// The first half edge that leaves a vertex, or none.
+@inline @deterministic
+pub fn Web.first(w: Web, v: u32) -> u32 { w.out[v.to_u64()] }
+/// The one that follows `h` around the vertex `v`, or none after the last.
+@inline @deterministic
+pub fn Web.after(w: Web, h: u32, v: u32) -> u32 {
+    let n = w.twins[prev(h).to_u64()]
+    if n == w.out[v.to_u64()] { NONE } else { n }
+}
+/// The half edges that leave a vertex as a list, for changing the mesh on the way.
+@deterministic
+pub fn Web.ring(w: Web, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(8)
+    let h = w.first(v)
+    while h != NONE {
+        out.push(h)
+        h = w.after(h, v)
+    }
+    out
+}
+/// Where the corners of a triangle are.
+@inline @deterministic
+pub fn Web.corners(w: Web, t: u32) -> [DVec3; 3] {
+    let c = w.triangles[t.to_u64()]
+    [w.point(c[0]), w.point(c[1]), w.point(c[2])]
+}
+@inline @deterministic
+pub fn Web.center(w: Web, t: u32) -> DVec3 {
+    let c = w.corners(t)
+    kernel.over(c[0] + c[1] + c[2], 3.0)
+}
+/// Twice the area, along the normal.
+@inline @deterministic
+pub fn Web.cross(w: Web, t: u32) -> DVec3 {
+    let c = w.corners(t)
+    (c[1] - c[0]).cross(c[2] - c[0])
+}
+@deterministic
+pub fn Web.hold(mut w: Web, h: u32) {
+    let t = w.twin(h)
+    w.fixed[h.to_u64()] = true
+    w.fixed[t.to_u64()] = true
+}
+/// How many fixed edges meet at a vertex.
+@deterministic
+pub fn Web.held(w: Web, v: u32) -> u32 {
+    let count = 0u32
+    let h = w.first(v)
+    while h != NONE {
+        if w.is_fixed(h) { count += 1 }
+        h = w.after(h, v)
+    }
+    count
+}
+@deterministic
+pub fn Web.degree(w: Web, v: u32) -> u32 {
+    let count = 0u32
+    let h = w.first(v)
+    while h != NONE {
+        count += 1
+        h = w.after(h, v)
+    }
+    count
+}
+@inline @deterministic
+priv fn Web.join(mut w: Web, a: u32, b: u32) {
+    w.twins[a.to_u64()] = b
+    w.twins[b.to_u64()] = a
+    let fixed = w.is_fixed(a) || w.is_fixed(b)
+    w.fixed[a.to_u64()] = fixed
+    w.fixed[b.to_u64()] = fixed
+}
+@inline @deterministic
+priv fn Web.set(mut w: Web, t: u32, a: u32, b: u32, c: u32) {
+    w.triangles[t.to_u64()] = [a, b, c]
+    w.out[a.to_u64()] = t * 3
+    w.out[b.to_u64()] = t * 3 + 1
+    w.out[c.to_u64()] = t * 3 + 2
+    for h in t * 3..t * 3 + 3 { w.fixed[h.to_u64()] = false }
+}
+@deterministic
+priv fn Web.add(mut w: Web) -> u32 {
+    w.triangles.push([0, 0, 0])
+    for _ in 0u64..3u64 {
+        w.twins.push(NONE)
+        w.fixed.push(false)
+    }
+    w.alive += 1
+    w.triangles.len().to_u32() - 1
+}
+/// The corners of the two triangles at an edge: its ends and what lies across it on either side.
+@inline @deterministic
+pub fn Web.diamond(w: Web, h: u32) -> [u32; 4] {
+    let g = w.twin(h)
+    [w.from(h), w.from(g), w.from(prev(h)), w.from(prev(g))]
+}
+
+/// Put a vertex on an edge. Returns its number.
+@deterministic
+pub fn Web.split(mut w: Web, h: u32, at: DVec3) -> u32 {
+    let g = w.twin(h)
+    let v = w.diamond(h)
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    let fixed = w.is_fixed(h)
+    let (bc, ad, ca, db) = (w.twin(next(h)), w.twin(next(g)), w.twin(prev(h)), w.twin(prev(g)))
+    let (keep_bc, keep_ca, keep_ad, keep_db) = (w.is_fixed(next(h)), w.is_fixed(prev(h)), w.is_fixed(next(g)), w.is_fixed(prev(g)))
+    let m = w.points.len().to_u32()
+    w.points.push(at)
+    w.out.push(NONE)
+    let (t, s) = (h / 3, g / 3)
+    let x = w.add()
+    let y = w.add()
+    // t = a m c, x = m b c, s = b m d, y = m a d
+    w.set(t, a, m, c)
+    w.set(x, m, b, c)
+    w.set(s, b, m, d)
+    w.set(y, m, a, d)
+    w.fixed[(x * 3 + 1).to_u64()] = keep_bc
+    w.fixed[(t * 3 + 2).to_u64()] = keep_ca
+    w.fixed[(y * 3 + 1).to_u64()] = keep_ad
+    w.fixed[(s * 3 + 2).to_u64()] = keep_db
+    w.fixed[(t * 3).to_u64()] = fixed
+    w.fixed[(x * 3).to_u64()] = fixed
+    w.join(t * 3, y * 3)
+    w.join(x * 3, s * 3)
+    w.join(t * 3 + 1, x * 3 + 2)
+    w.join(s * 3 + 1, y * 3 + 2)
+    w.join(x * 3 + 1, bc)
+    w.join(t * 3 + 2, ca)
+    w.join(y * 3 + 1, ad)
+    w.join(s * 3 + 2, db)
+    m
+}
+
+/// True when removing the end of `h` leaves a closed manifold.
+@deterministic
+pub fn Web.may_collapse(w: Web, h: u32) -> bool {
+    let v = w.diamond(h)
+    if v[2] == v[3] || w.alive <= 4 { return false }
+    let shared = 0u32
+    let e = w.first(v[1])
+    while e != NONE {
+        if w.is_beside(v[0], w.to(e)) { shared += 1 }
+        e = w.after(e, v[1])
+    }
+    shared == 2 && w.degree(v[2]) > 3 && w.degree(v[3]) > 3
+}
+/// Whether an edge joins two vertices.
+@deterministic
+pub fn Web.is_beside(w: Web, a: u32, b: u32) -> bool {
+    let e = w.first(a)
+    while e != NONE {
+        if w.to(e) == b { return true }
+        e = w.after(e, a)
+    }
+    false
+}
+/// Pull the end of `h` into its start and put that at `at`.
+@deterministic
+pub fn Web.collapse(mut w: Web, h: u32, at: DVec3) {
+    let g = w.twin(h)
+    let (a, b) = (w.from(h), w.from(g))
+    for e in w.ring(b) { w.triangles[(e / 3).to_u64()][(e % 3).to_u64()] = a }
+    let pairs: [[u32; 2]; 2] = [[w.twin(next(h)), w.twin(prev(h))], [w.twin(next(g)), w.twin(prev(g))]]
+    // The two edges that become one stay fixed if either was.
+    for p in pairs { w.join(p[0], p[1]) }
+    for t in [h / 3, g / 3] {
+        w.triangles[t.to_u64()] = [NONE, NONE, NONE]
+        for e in t * 3..t * 3 + 3 {
+            w.twins[e.to_u64()] = NONE
+            w.fixed[e.to_u64()] = false
+        }
+    }
+    w.alive -= 2
+    w.points[a.to_u64()] = at
+    w.out[b.to_u64()] = NONE
+    // `pairs` run b-c / a-c and a-d / b-d seen from the other side.
+    for p in pairs { for e in p { w.out[w.from(e).to_u64()] = e } }
+}
+
+/// Whether an edge may turn to join the two corners across it.
+@deterministic
+pub fn Web.may_flip(w: Web, h: u32) -> bool {
+    let v = w.diamond(h)
+    !w.is_fixed(h) && v[2] != v[3] && w.degree(v[0]) > 3 && w.degree(v[1]) > 3 && !w.is_beside(v[2], v[3])
+}
+@deterministic
+pub fn Web.flip(mut w: Web, h: u32) {
+    let g = w.twin(h)
+    let v = w.diamond(h)
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    let (bc, ca, ad, db) = (w.twin(next(h)), w.twin(prev(h)), w.twin(next(g)), w.twin(prev(g)))
+    let (keep_bc, keep_ca, keep_ad, keep_db) = (w.is_fixed(next(h)), w.is_fixed(prev(h)), w.is_fixed(next(g)), w.is_fixed(prev(g)))
+    let (t, s) = (h / 3, g / 3)
+    w.set(t, d, b, c)
+    w.set(s, c, a, d)
+    w.fixed[(t * 3 + 1).to_u64()] = keep_bc
+    w.join(t * 3 + 1, bc)
+    w.fixed[(s * 3).to_u64()] = keep_ca
+    w.join(s * 3, ca)
+    w.fixed[(s * 3 + 1).to_u64()] = keep_ad
+    w.join(s * 3 + 1, ad)
+    w.fixed[(t * 3).to_u64()] = keep_db
+    w.join(t * 3, db)
+    w.join(t * 3 + 2, s * 3 + 2)
+}
+
+/// The live points and triangles, renumbered in order of use.
+@deterministic
+pub fn Web.finish(w: Web) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+    let number = Vec.filled<u32>(w.points.len(), NONE)
+    let points: Vec<DVec3> = Vec.with_capacity(w.points.len())
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity(w.alive)
+    for t in w.triangles {
+        if t[0] == NONE { continue }
+        let c: [u32; 3] = [0, 0, 0]
+        for k in 0u64..3u64 {
+            let v = t[k].to_u64()
+            if number[v] == NONE {
+                number[v] = points.len().to_u32()
+                points.push(w.points[v])
+            }
+            c[k] = number[v]
+        }
+        triangles.push(c)
+    }
+    (move points, move triangles)
+}
