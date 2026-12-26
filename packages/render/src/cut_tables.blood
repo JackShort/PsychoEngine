@@ -1,0 +1,424 @@
+/// The tables of the cut on the graphics card follow the rows that the live cells hold. New rows
+/// are written a few at a time. When the room changes, new buffers are made beside the old ones
+/// and filled over some frames, then take their place between two frames. What the last frame
+/// chose moves along, so no copy changes its detail because of it.
+///
+/// Port of `crates/render/src/cut_tables.rs`.
+namespace pe_render
+
+/// Bytes of nodes that may be copied on the card in one frame.
+priv const TABLE_COPY: u64 = 8u64 << 20u64
+/// Moved nodes that may be written in one frame.
+priv const TABLE_WRITE: u64 = 32_768u64
+priv const TABLE_NODE: u64 = 64u64
+priv const TABLE_BLOCK: u64 = 32u64
+priv const TABLE_FLOOR: u64 = 176u64
+
+/// Buffers with one entry for each node
+priv struct NodeTables {
+    nodes: pe_gpu_abi.Buffer
+    /// What each block of them hangs from
+    blocks: pe_gpu_abi.Buffer
+    status: pe_gpu_abi.Buffer
+    sw_queue: pe_gpu_abi.Buffer
+    /// Records at rest and ranges of joints, for skinned copies
+    skin: Option<SkinTables>
+}
+
+@derive(Copy)
+priv struct SkinTables { rest: pe_gpu_abi.Buffer, ranges: pe_gpu_abi.Buffer }
+
+priv fn NodeTables.new(mut k: Keeper, count: u64, skinned: bool) -> NodeTables fails { KeepError, pe_gpu_abi.AbiError } {
+    let n = std.num.max(count, 1u64)
+    NodeTables {
+        nodes: k.buffer(.Geometry, "cluster bounds, errors and links", n * TABLE_NODE, CUT_TABLE)?
+        blocks: k.buffer(.Geometry, "cluster block bounds", blocks_for(count) * TABLE_BLOCK, CUT_TABLE)?
+        status: k.buffer(.Geometry, "cluster cut decisions", cut_choice_bytes(count), CUT_TABLE)?
+        sw_queue: k.buffer(.Geometry, "sw visbuffer cluster queue", CUT_QUEUE_HEADER + n * CUT_QUEUE_CLUSTER, gpu.BUF_STORAGE)?
+        skin: if !skinned { .None } else {
+            .Some(SkinTables {
+                rest: k.buffer(.Geometry, "skinned rest cluster nodes", n * TABLE_NODE, CUT_TABLE)?
+                ranges: k.buffer(.Geometry, "skinned cluster bone ranges", n * 8u64, CUT_TABLE)?
+            })
+        }
+    }
+}
+
+/// Buffers with one entry for each row
+priv struct RowTables {
+    floors: pe_gpu_abi.Buffer
+    grants: pe_gpu_abi.Buffer
+    placements: pe_gpu_abi.Buffer
+    commands: pe_gpu_abi.Buffer
+    skin_meta: Option<pe_gpu_abi.Buffer>
+}
+
+priv fn RowTables.new(mut k: Keeper, count: u64, skinned: bool) -> RowTables fails { KeepError, pe_gpu_abi.AbiError } {
+    let n = std.num.max(count, 1u64)
+    RowTables {
+        floors: k.buffer(.Geometry, "cluster floors", n * TABLE_FLOOR, CUT_TABLE)?
+        grants: k.buffer(.Geometry, "cluster output grants", n * CUT_GRANT, CUT_TABLE)?
+        placements: k.buffer(.Geometry, "cluster transforms", n * 80u64, gpu.BUF_STORAGE)?
+        commands: cut_draws(mut k, n)?
+        skin_meta: if skinned { .Some(k.buffer(.Geometry, "skinned cluster meta", n * 16u64, gpu.BUF_STORAGE)?) } else { .None }
+    }
+}
+
+/// Draws of so many rows, then the late ones of their clumps.
+priv fn cut_draws(mut k: Keeper, rows: u64) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    k.buffer(.Geometry, "cluster indexed indirect", 2u64 * rows * CUT_COMMAND, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC)?
+}
+
+priv fn cut_output(mut k: Keeper, indices: u64) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    k.buffer(.Geometry, "selected cluster indices", indices * 4u64, gpu.BUF_STORAGE | gpu.BUF_INDEX | gpu.BUF_COPY_SRC)?
+}
+
+/// Where records are written.
+@derive(Copy)
+priv struct TableTarget { nodes: pe_gpu_abi.Buffer, blocks: pe_gpu_abi.Buffer, skin: Option<SkinTables> }
+
+/// Writes records and their blocks from `first` on, and where any copy is skinned also how they
+/// rest and what moves them. `bones` has nothing for a rigid copy.
+priv fn write_nodes(mut d: pe_gpu_abi.GpuDevice, to: TableTarget, first: u32, records: Vec<CutRecord>, bones: Vec<KeptSpan>, mut blocks: Vec<CutBlock>) fails { pe_gpu_abi.AbiError } {
+    if records.is_empty() { return }
+    let bytes = std.pod.vec_as_bytes<CutRecord>(records)
+    d.queue_write_buffer(to.nodes, first * TABLE_NODE.to_u32(), bytes)?
+    blocks.clear()
+    cut_blocks(records, first, !bones.is_empty(), mut blocks)
+    d.queue_write_buffer(to.blocks, first / art.CLUSTER_BLOCK.to_u32() * TABLE_BLOCK.to_u32(), std.pod.vec_as_bytes<CutBlock>(blocks))?
+    let .Some(skin) = to.skin else { return }
+    d.queue_write_buffer(skin.rest, first * TABLE_NODE.to_u32(), bytes)?
+    if bones.is_empty() {
+        let none: Vec<KeptSpan> = Vec.filled<KeptSpan>(records.len(), KeptSpan {})
+        d.queue_write_buffer(skin.ranges, first * 8u32, std.pod.vec_as_bytes<KeptSpan>(none))?
+    } else {
+        d.queue_write_buffer(skin.ranges, first * 8u32, std.pod.vec_as_bytes<KeptSpan>(bones))?
+    }
+}
+
+/// A change of room on its way: the buffers of the new room, without those that keep their size.
+priv struct CutMove {
+    plan: CutPlan
+    nodes: Option<NodeTables>
+    rows: Option<RowTables>
+    compacted: Option<pe_gpu_abi.Buffer>
+    /// Nodes that lie in the new buffers, or rows when they are packed
+    done: u64 = 0u64
+}
+
+/// Every record as the card holds it at rest, for inspection.
+pub fn Cuts.records(c: Cuts, groups: [art.ClusterGroup]) -> Vec<CutRecord> {
+    let out: Vec<CutRecord> = Vec.filled<CutRecord>(c.nodes_end, CutRecord {})
+    let own: Vec<CutRecord> = []
+    for row in 0u64..c.elements.len() {
+        let .Some(g) = c.group_of(groups, row) else { continue }
+        own.clear()
+        cut_records(groups[g], c.elements[row].nodes[0u64], row.to_u32(), mut own)
+        let at = c.elements[row].nodes[0u64].to_u64()
+        for i in 0u64..own.len() { out[at + i] = own[i] }
+    }
+    out
+}
+
+/// The group that stands in a row.
+priv fn Cuts.group_of(c: Cuts, groups: [art.ClusterGroup], row: u64) -> Option<u64> {
+    if c.elements[row].nodes[1u64] == 0u32 { return .None }
+    for g in 0u64..groups.len() {
+        if groups[g].slot == c.elements[row].slot && groups[g].piece == c.elements[row].piece { return .Some(g) }
+    }
+    .None
+}
+
+/// The records of one copy, without places that have no node. The first lies at the first node of
+/// its element.
+pub fn Cuts.copy_of(c: Cuts, groups: [art.ClusterGroup], row: u64) -> Vec<CutRecord> {
+    let out: Vec<CutRecord> = []
+    if c.group_of(groups, row) is .Some(g) {
+        cut_records(groups[g], c.elements[row].nodes[0u64], row.to_u32(), mut out)
+        out.truncate(groups[g].nodes.len())
+    }
+    out
+}
+
+/// Bytes of all buffers of the cut.
+fn Cuts.weigh(c: Cuts) -> u64 {
+    let sum = c.nodes.size + c.blocks.size + c.placements.size + c.addresses.size + c.status.size + c.commands.size + c.compacted.size
+        + c.sw_queue.size + c.feedback.size + c.floors.size + c.grants.size + c.ring[0u64].size + c.ring[1u64].size + c.ring[2u64].size
+    if c.again is .Some(a) { sum += a.indices.size + a.draws.size }
+    if c.skins is .Some(own) { sum += own.rest_nodes.size + own.bone_ranges.size + own.node_bones.size + own.skin_meta.size }
+    if c.casters is .Some(own) { sum += own.bytes() }
+    if c.clumps is .Some(own) { sum += own.bytes() }
+    sum
+}
+
+/// One step of a frame after the rows of the live cells. True when the tables were replaced, and
+/// copies that found no room may ask again. `at_once` finishes a change of room before the picture
+/// is drawn.
+pub fn Cuts.follow(mut c: Cuts, mut k: Keeper, groups: [art.ClusterGroup], mut ledger: CutLedger, at_once: bool) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    c.write_rows(mut k, groups, mut ledger)?
+    if c.moving.is_none() {
+        let .Some(plan) = ledger.plan() else { return false }
+        ledger.frozen = plan.packed.is_some()
+        let made = c.make_room(mut k, move plan) catch {
+            // The memory that is set aside for the renderer has no room.
+            KeepError.Full => { ledger.refused(); return false }
+            e => fail e
+        }
+        c.moving = .Some(move made)
+    }
+    let .Some(m) = std.mem.take(mut c.moving) else { return false }
+    if m.nodes is .Some(next) {
+        let to = TableTarget { nodes: next.nodes, blocks: next.blocks, skin: next.skin }
+        let done = m.done
+        while true {
+            let end = if m.plan.packed is .Some(packed) { c.pack_nodes(mut k, groups, to, packed, mut done)? } else { c.copy_nodes(mut k, to, mut done)? }
+            if end { break }
+            if !at_once {
+                m.done = done
+                c.moving = .Some(move m)
+                return false
+            }
+        }
+        m.done = done
+    }
+    c.replace(mut k, move m, mut ledger)?
+    true
+}
+
+/// The buffers of a new room. Those that keep their size stay.
+priv fn Cuts.make_room(c: Cuts, mut k: Keeper, move plan: CutPlan) -> CutMove fails { KeepError, pe_gpu_abi.AbiError } {
+    let skinned = c.skins.is_some()
+    let front = c.kept.room + (if c.clumps is .Some(own) { own.room } else { 0u64 })
+    let new = plan.room
+    let made = CutMove { plan: move plan, nodes: .None, rows: .None, compacted: .None }
+    let before = k.total()
+    let more = 0u64
+    // What does not fit is not begun, so that nothing half made is left.
+    if new.nodes != c.room.nodes || made.plan.packed.is_some() {
+        let n = std.num.max(new.nodes, 1u64)
+        more += n * (TABLE_NODE + CUT_QUEUE_CLUSTER) + CUT_QUEUE_HEADER + blocks_for(new.nodes) * TABLE_BLOCK + cut_choice_bytes(new.nodes)
+        if skinned { more += n * (TABLE_NODE + 8u64) }
+    }
+    if new.rows != c.room.rows { more += std.num.max(new.rows, 1u64) * (TABLE_FLOOR + CUT_GRANT + 80u64 + 2u64 * CUT_COMMAND + (if skinned { 16u64 } else { 0u64 })) }
+    if new.output != c.room.output { more += (front + new.output) * 4u64 }
+    let left = std.u64.saturating_sub(k.limit, before)
+    if more > left { fail .Full { label: "tables of the cut", wanted: more, left } }
+    if new.nodes != c.room.nodes || made.plan.packed.is_some() { made.nodes = .Some(NodeTables.new(mut k, new.nodes, skinned)?) }
+    if new.rows != c.room.rows { made.rows = .Some(RowTables.new(mut k, new.rows, skinned)?) }
+    if new.output != c.room.output { made.compacted = .Some(cut_output(mut k, front + new.output)?) }
+    made
+}
+
+/// Brings the tables up to date with the rows that changed hands. While larger ones fill, they get
+/// the same.
+priv fn Cuts.write_rows(mut c: Cuts, mut k: Keeper, groups: [art.ClusterGroup], mut ledger: CutLedger) fails { pe_gpu_abi.AbiError } {
+    let changes = std.mem.take(mut ledger.changes)
+    if !changes.is_empty() {
+        let done: Vec<bool> = Vec.filled<bool>(ledger.len(), false)
+        let records = std.mem.take(mut c.some_records)
+        let blocks = std.mem.take(mut c.some_blocks)
+        let rigid: Vec<KeptSpan> = []
+        let own = TableTarget { nodes: c.nodes, blocks: c.blocks, skin: c.skin_tables() }
+        let next: Option<TableTarget> = .None
+        if c.moving is .Some(m) { if m.nodes is .Some(n) { next = .Some(TableTarget { nodes: n.nodes, blocks: n.blocks, skin: n.skin }) } }
+        for change in changes {
+            records.clear()
+            let row = 0u64
+            let first = 0u32
+            let group: Option<u64> = .None
+            match change {
+                .Clear { row: gone, span } => {
+                    row = gone
+                    first = span[0u64]
+                    for _ in 0u32..span[1u64] { records.push(CutRecord {}) }
+                }
+                .Write { row: held } => {
+                    row = held
+                    // A row that changed hands twice is written once.
+                    let .Some((g, span)) = ledger.row(row) else { continue }
+                    if done[row] { continue }
+                    done[row] = true
+                    first = span[0u64]
+                    group = .Some(g)
+                    cut_records(groups[g], first, row.to_u32(), mut records)
+                }
+            }
+            if c.skins is .Some(skins) {
+                if group is .Some(g) {
+                    write_nodes(mut k.dev, own, first, records, skins.spans[g], mut blocks)?
+                    if next is .Some(to) { write_nodes(mut k.dev, to, first, records, skins.spans[g], mut blocks)? }
+                } else {
+                    write_nodes(mut k.dev, own, first, records, rigid, mut blocks)?
+                    if next is .Some(to) { write_nodes(mut k.dev, to, first, records, rigid, mut blocks)? }
+                }
+            } else {
+                write_nodes(mut k.dev, own, first, records, rigid, mut blocks)?
+                if next is .Some(to) { write_nodes(mut k.dev, to, first, records, rigid, mut blocks)? }
+            }
+            while c.elements.len() <= row {
+                c.elements.push(CutElement {})
+                c.floor_rows.push(CutFloor {})
+            }
+            if ledger.row(row) is .Some(held) {
+                let (g, span) = held
+                c.elements[row] = CutElement.of(groups[g], 0u32, span)
+                c.floor_rows[row] = cut_floor(groups[g], c.kept.entry(g))
+            } else {
+                c.elements[row] = CutElement {}
+                c.floor_rows[row] = CutFloor {}
+            }
+            c.walk.touch(row)
+            write_floor(mut k.dev, c.floors, row, c.floor_rows[row])?
+        }
+        c.some_records = move records
+        c.some_blocks = move blocks
+    }
+    changes.clear()
+    ledger.changes = move changes
+    c.nodes_end = ledger.end()
+    c.sizing = ledger.held()
+    let limited = c.limited
+    let _ = c.limit(limited)
+}
+
+priv fn write_floor(mut d: pe_gpu_abi.GpuDevice, floors: pe_gpu_abi.Buffer, row: u64, floor: CutFloor) fails { pe_gpu_abi.AbiError } {
+    let one: Vec<CutFloor> = [floor]
+    d.queue_write_buffer(floors, (row * TABLE_FLOOR).to_u32(), std.pod.vec_as_bytes<CutFloor>(one))?
+}
+
+priv fn Cuts.skin_tables(c: Cuts) -> Option<SkinTables> {
+    if c.skins is .Some(own) { return .Some(SkinTables { rest: own.rest_nodes, ranges: own.bone_ranges }) }
+    .None
+}
+
+/// Copies a portion of the nodes to a larger table. True once all are there.
+priv fn Cuts.copy_nodes(c: Cuts, mut k: Keeper, next: TableTarget, mut done: u64) -> bool fails { pe_gpu_abi.AbiError } {
+    let count = std.num.min(c.nodes_end - std.num.min(done, c.nodes_end), TABLE_COPY / TABLE_NODE)
+    if count > 0u64 {
+        let e = pe_gpu_abi.CommandEncoder.new()
+        copy_part(mut e, c.nodes, next.nodes, done * TABLE_NODE, count * TABLE_NODE)
+        if c.skin_tables() is .Some(own) {
+            if next.skin is .Some(to) {
+                copy_part(mut e, own.rest, to.rest, done * TABLE_NODE, count * TABLE_NODE)
+                copy_part(mut e, own.ranges, to.ranges, done * 8u64, count * 8u64)
+            }
+        }
+        copy_part(mut e, c.blocks, next.blocks, done / art.CLUSTER_BLOCK * TABLE_BLOCK, (count + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK * TABLE_BLOCK)
+        send_aside(mut k, e)?
+        done += count
+    }
+    done >= c.nodes_end
+}
+
+/// The same bytes of two buffers.
+priv fn copy_part(mut e: pe_gpu_abi.CommandEncoder, from: pe_gpu_abi.Buffer, to: pe_gpu_abi.Buffer, at: u64, size: u64) {
+    e.copy_buffer_to_buffer(from, at.to_u32(), to, at.to_u32(), size.to_u32())
+}
+
+/// Writes a portion of the nodes to their new places.
+priv fn Cuts.pack_nodes(mut c: Cuts, mut k: Keeper, groups: [art.ClusterGroup], next: TableTarget, packed: Vec<CutShift>, mut done: u64) -> bool fails { pe_gpu_abi.AbiError } {
+    let written = 0u64
+    let records = std.mem.take(mut c.some_records)
+    let blocks = std.mem.take(mut c.some_blocks)
+    let rigid: Vec<KeptSpan> = []
+    while done < packed.len() && written < TABLE_WRITE {
+        let p = packed[done]
+        if c.group_of(groups, p.row) is .Some(g) {
+            records.clear()
+            cut_records(groups[g], p.to, p.row.to_u32(), mut records)
+            if c.skins is .Some(skins) {
+                write_nodes(mut k.dev, next, p.to, records, skins.spans[g], mut blocks)?
+            } else {
+                write_nodes(mut k.dev, next, p.to, records, rigid, mut blocks)?
+            }
+        }
+        written += p.count.to_u64()
+        done += 1u64
+    }
+    c.some_records = move records
+    c.some_blocks = move blocks
+    done >= packed.len()
+}
+
+/// Copies what nodes chose, and the states of their blocks, between tables of `old` and `new`
+/// nodes.
+priv fn copy_choices(mut e: pe_gpu_abi.CommandEncoder, status: pe_gpu_abi.Buffer, next: pe_gpu_abi.Buffer, old: u64, new: u64, from: u64, to: u64, count: u64) {
+    if count == 0u64 { return }
+    e.copy_buffer_to_buffer(status, (from * WALK_ROW).to_u32(), next, (to * WALK_ROW).to_u32(), (count * WALK_ROW).to_u32())
+    e.copy_buffer_to_buffer(status, (cut_state_row(old, from) * WALK_ROW).to_u32(), next, (cut_state_row(new, to) * WALK_ROW).to_u32(),
+        ((count + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK * WALK_ROW).to_u32())
+}
+
+/// The new tables take the place of the old ones, with what the last frame chose.
+priv fn Cuts.replace(mut c: Cuts, mut k: Keeper, move m: CutMove, mut ledger: CutLedger) fails { KeepError, pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let told = false
+    if m.nodes is .Some(next) {
+        let old = c.places()
+        let new = m.plan.room.nodes
+        if m.plan.packed is .Some(packed) {
+            for p in packed { copy_choices(mut e, c.status, next.status, old, new, p.from.to_u64(), p.to.to_u64(), p.count.to_u64()) }
+            told = packed.len() > 0u64
+        } else {
+            copy_choices(mut e, c.status, next.status, old, new, 0u64, 0u64, c.nodes_end)
+            told = c.nodes_end > 0u64
+        }
+    }
+    if m.rows is .Some(next) {
+        if !c.elements.is_empty() {
+            copy_part(mut e, c.floors, next.floors, 0u64, c.elements.len() * TABLE_FLOOR)
+            copy_part(mut e, c.grants, next.grants, 0u64, c.elements.len() * CUT_GRANT)
+            told = true
+        }
+    }
+    if told { send_aside(mut k, e)? }
+    if m.nodes is .Some(next) {
+        for b in ([c.nodes, c.blocks, c.status, c.sw_queue]) { k.release_buffer(.Geometry, b) }
+        c.nodes = next.nodes
+        c.blocks = next.blocks
+        c.status = next.status
+        c.sw_queue = next.sw_queue
+        if next.skin is .Some(to) {
+            if std.mem.take(mut c.skins) is .Some(own) {
+                let skins = move own
+                k.release_buffer(.Geometry, skins.rest_nodes)
+                k.release_buffer(.Geometry, skins.bone_ranges)
+                skins.rest_nodes = to.rest
+                skins.bone_ranges = to.ranges
+                c.skins = .Some(move skins)
+            }
+        }
+    }
+    if m.rows is .Some(next) {
+        for b in ([c.floors, c.grants, c.placements, c.commands]) { k.release_buffer(.Geometry, b) }
+        c.floors = next.floors
+        c.grants = next.grants
+        c.placements = next.placements
+        c.commands = next.commands
+        if next.skin_meta is .Some(to) {
+            if std.mem.take(mut c.skins) is .Some(own) {
+                let skins = move own
+                k.release_buffer(.Geometry, skins.skin_meta)
+                skins.skin_meta = to
+                c.skins = .Some(move skins)
+            }
+        }
+    }
+    if m.compacted is .Some(next) {
+        c.kept.carry(mut k, c.compacted, next)?
+        k.release_buffer(.Geometry, c.compacted)
+        c.compacted = next
+    }
+    ledger.moved(m.plan)
+    c.room = m.plan.room
+    c.output = c.room.output
+    let limited = c.limited
+    let _ = c.limit(limited)
+    c.moves += 1u32
+    for row in 0u64..c.elements.len() {
+        if ledger.row(row) is .Some(held) { c.elements[row].nodes = held.1 } else { c.elements[row] = CutElement {} }
+    }
+    c.nodes_end = ledger.end()
+    c.bytes = c.weigh()
+    c.unbind(mut k)
+}

@@ -1,0 +1,96 @@
+/// When shadows follow the camera's choice, and what the casters may ask for.
+namespace pe_render
+
+test "the output of the casters stays inside the limit of the card" {
+    assert roomy(70_000u64, 1u64 << 16u64, 1u64 << 20u64) == 6u64 << 14u64
+    // A browser grants what the scene asks for, which is no round number.
+    let most = 540_063_232u64 / 4u64
+    assert roomy(most, 1u64 << 16u64, most) == most
+    assert roomy(most - 1u64, 1u64 << 16u64, most) == most
+}
+
+priv fn looks_from(x: f32) -> CutLook { CutLook { camera: pe_math.Mat4.from_translation(pe_math.vec3(x, 700.0f32, 0.0f32)) } }
+
+test "cascades follow the camera once it rests, and seldom before" {
+    let p = CutPace {}
+    // Every frame looks elsewhere.
+    let last = 0u64
+    for frame in 1u64..33u64 {
+        let turn = p.turn_at(looks_from(frame.to_f32() * 7.0f32), frame).turn
+        if frame > 1u64 { assert turn - last <= 1u64 }
+        last = turn
+    }
+    assert last == 4u64
+    // It stops: one more turn, with the final choice, and no other. The last digit of its place
+    // wavers.
+    for frame in 33u64..61u64 {
+        let told = p.turn_at(looks_from(if frame % 3u64 == 0u64 { 500.0f32 } else { 500.00006f32 }), frame)
+        assert told == (if frame == 33u64 { CutTurn { turn: 4u64, rests: false } } else { CutTurn { turn: 5u64, rests: true } })
+    }
+    // Creeping on is no rest for long.
+    let most = 0u64
+    for frame in 61u64..401u64 { most = std.num.max(most, p.turn_at(looks_from(500.0f32 + (frame - 60u64).to_f32() * 1e-3f32), frame).turn) }
+    assert most > 8u64
+}
+
+test "missing pages of casters wait behind those of the camera" {
+    let far = 0x80000000u32 | std.f32.to_bits(1e6f32)
+    let near = std.f32.to_bits(0.01f32)
+    // The camera's own request stands, and no page of a caster outranks it.
+    assert asked_of(near, far) == near
+    let other = asked_of(0u32, far)
+    assert cut_for_camera(near) && !cut_for_camera(other) && other > 0u32
+    assert !cut_for_camera(0xffffffffu32 >> 1u32 >> 2u32)
+    assert asked_of(CUT_SPARE, 5u32) == 2u32
+    assert asked_of(0u32, CUT_SPARE) == 0u32 && asked_of(CUT_SPARE, 0u32) == CUT_SPARE
+}
+
+/// An answer of the card: the counters, keys and marks of the camera, then of the casters.
+priv fn answer_of(camera: [u32], casters: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_words(mut out, camera)
+    push_words(mut out, casters)
+    out
+}
+
+test "an answer tells which pages the cut needs, and a late one takes the place of none" {
+    let pages = 3u64
+    let size = CUT_FIELDS + 2u64 * pages
+    let camera: Vec<u32> = Vec.filled<u32>(size, 0u32)
+    let casters: Vec<u32> = Vec.filled<u32>(size, 0u32)
+    camera[18u64] = 50u32
+    casters[18u64] = 90u32
+    camera[2u64] = 3u32
+    camera[CUT_FIELDS] = 0x80000001u32
+    casters[CUT_FIELDS + 1u64] = 0x80000000u32 | std.f32.to_bits(1e6f32)
+    camera[CUT_FIELDS + pages + 1u64] = 1u32
+    casters[CUT_FIELDS + pages + 2u64] = 1u32
+    let r = CutReading { asked: [7u64, 5u64, 0u64], asked_casters: [.Some(7u64), .None, .None] }
+    r.take_in(0u64, answer_of(camera, casters), pages)
+    assert r.frame == 7u64 && r.cast == 7u64 && r.samples == 1u64 && r.misses == 3u64
+    assert r.seen[0u64] == 0u64 && r.seen[1u64] == 7u64 && r.seen[2u64] == 0u64
+    assert r.needed[0u64] == 0u64 && r.needed[1u64] == 7u64 && r.needed[2u64] == 7u64
+    assert r.missed[0u64] == 7u64 && r.missed[1u64] == 7u64 && r.missed[2u64] == 0u64
+    assert r.latest.len() == size && r.casters.len() == CUT_FIELDS
+    // Nothing else of the camera's reading changes.
+    assert r.latest[18u64] == 50u32 && r.latest[CUT_FIELDS] == 0x80000001u32 && r.latest[CUT_FIELDS + 1u64] == 0x10000000u32 | std.f32.to_bits(1e6f32) >> 2u32 & 0x0fffffffu32
+    // One of an earlier frame still counts for the pages.
+    camera[CUT_FIELDS + pages] = 1u32
+    camera[18u64] = 60u32
+    r.take_in(1u64, answer_of(camera, casters), pages)
+    assert r.frame == 7u64 && r.latest[18u64] == 50u32 && r.needed[0u64] == 5u64 && r.needed[2u64] == 7u64 && r.samples == 2u64
+}
+
+test "casters that crowd the pool leave the camera's limit alone" {
+    let camera = CutValve {}
+    let casters = CutValve {}
+    for frame in 1u64..200u64 {
+        // The casters bring pages in proportion to their detail.
+        let own = 0.6f32
+        let all = own + 0.9f32 / casters.scale
+        camera.follow(0.5f32, own, frame, frame)
+        casters.follow(0.0f32, all, frame, frame)
+    }
+    assert camera.scale == 1.0f32
+    assert casters.scale >= 2.2f32 && casters.scale < 3.0f32
+}

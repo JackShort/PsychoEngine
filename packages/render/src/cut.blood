@@ -1,0 +1,1195 @@
+/// Chooses, on the graphics card and in every frame, which clusters of the detailed models are
+/// drawn. The processor uploads the placements and where the pages lie. The card decides on the
+/// cut, joins the indices of what it chose, writes the draws, and counts which pages it missed.
+///
+/// A frame calls `CutLedger`'s claims and `Cuts.follow`, `Cuts.keep_first`, `Cuts.sight`,
+/// `Cuts.prepare` and `Cuts.cast`. It then records `Cuts.encode_casters`, `Cuts.clear` and
+/// `Cuts.encode`, the draws, both once more for the second run, and `Cuts.schedule`. The answer to
+/// that goes to `Cuts.hear`.
+///
+/// Port of `crates/render/src/refinement.rs`.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Joints on the card
+// ---------------------------------------------------------------------------
+
+/// The box of what one joint moves of a node, as the shader reads it.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+priv struct CutBone { min: [f32; 3], joint: u32, max: [f32; 3], pad: f32 = 0.0f32 }
+
+/// Per placement where its joints start, its first node, its roots and its nodes.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+priv struct CutSkinRow { joints: u32, first: u32, roots: u32, nodes: u32 }
+
+/// Moves the bounds of skinned placements with the joints that the card has.
+struct CutSkins {
+    /// Per group and node, first and count in `node_bones`. Nothing for a rigid group.
+    spans: Vec<Vec<KeptSpan>>
+    rest_nodes: pe_gpu_abi.Buffer
+    bone_ranges: pe_gpu_abi.Buffer
+    node_bones: pe_gpu_abi.Buffer
+    skin_meta: pe_gpu_abi.Buffer
+    pose_nodes: pe_gpu_abi.ComputePipeline
+    pose_walked: pe_gpu_abi.ComputePipeline
+    pose_floors: pe_gpu_abi.ComputePipeline
+    upload: Vec<CutSkinRow> = []
+}
+
+@derive(Copy)
+priv struct CutPoses { roots: pe_gpu_abi.BindGroup, walked: pe_gpu_abi.BindGroup, floors: pe_gpu_abi.BindGroup }
+
+/// The joints of a group serve all its copies.
+fn CutSkins.new(mut k: Keeper, groups: [art.ClusterGroup], used: [bool], jobs: CutJobs, records: [CutRecord]) -> Option<CutSkins> fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let packed: Vec<CutBone> = []
+    let spans: Vec<Vec<KeptSpan>> = []
+    for i in 0u64..groups.len() {
+        let own: Vec<KeptSpan> = []
+        if used[i] && groups[i].bones.len() > 0u64 {
+            for list in groups[i].bones {
+                own.push(KeptSpan { first: packed.len().to_u32(), count: list.len().to_u32() })
+                for b in list { packed.push(CutBone { min: b.min, joint: b.joint.to_u32(), max: b.max }) }
+            }
+            while own.len() < groups[i].places() { own.push(KeptSpan {}) }
+        }
+        spans.push(move own)
+    }
+    if packed.is_empty() { return .None }
+    let ranges: Vec<KeptSpan> = Vec.with_capacity<KeptSpan>(records.len())
+    for j in jobs.rows {
+        if spans[j.index].is_empty() {
+            for _ in 0u64..groups[j.index].places() { ranges.push(KeptSpan {}) }
+        } else {
+            ranges.append_copy(spans[j.index])
+        }
+    }
+    ranges.truncate(records.len())
+    while ranges.len() < records.len() { ranges.push(KeptSpan {}) }
+    let text = linked_text(WGSL_VIS_RASTER, TextOptions {})?
+    let module = k.dev.create_shader_module("skinned cluster bounds", text)?
+    .Some(CutSkins {
+        spans: move spans
+        rest_nodes: k.filled(.Geometry, "skinned rest cluster nodes", CUT_TABLE, std.pod.slice_to_bytes<CutRecord>(records))?
+        bone_ranges: k.filled(.Geometry, "skinned cluster bone ranges", CUT_TABLE, std.pod.vec_as_bytes<KeptSpan>(ranges))?
+        skin_meta: k.buffer(.Geometry, "skinned cluster meta", std.num.max(jobs.rows.len(), 1u64) * 16u64, gpu.BUF_STORAGE)?
+        node_bones: k.filled(.Geometry, "skinned cluster node bones", gpu.BUF_STORAGE, std.pod.vec_as_bytes<CutBone>(packed))?
+        pose_nodes: k.dev.create_compute_pipeline(0u32, module, "pose_skinned_nodes", false)?
+        pose_walked: k.dev.create_compute_pipeline(0u32, module, "pose_walked_nodes", false)?
+        pose_floors: k.dev.create_compute_pipeline(0u32, module, "pose_skinned_floors", false)?
+    })
+}
+
+fn CutSkins.bind(s: CutSkins, mut d: pe_gpu_abi.GpuDevice, mut leases: Vec<gpu.ResourceId>, joints: pe_gpu_abi.Buffer, nodes: pe_gpu_abi.Buffer, choices: pe_gpu_abi.Buffer, floors: pe_gpu_abi.Buffer) -> CutPoses fails { pe_gpu_abi.AbiError } {
+    let list = [
+        whole(4u32, choices), whole(5u32, joints), whole(10u32, nodes), whole(11u32, s.rest_nodes)
+        whole(12u32, s.bone_ranges), whole(13u32, s.node_bones), whole(14u32, s.skin_meta)
+    ]
+    CutPoses {
+        roots: bind_cut(mut d, mut leases, s.pose_nodes, list)?
+        walked: bind_cut(mut d, mut leases, s.pose_walked, list)?
+        floors: bind_cut(mut d, mut leases, s.pose_floors, [whole(10u32, nodes), whole(11u32, s.rest_nodes), whole(14u32, s.skin_meta), whole(15u32, floors)])?
+    }
+}
+
+/// Moves the roots of `rows` placements with their joints, and the box of each.
+fn CutSkins.pose_roots(s: CutSkins, mut e: pe_gpu_abi.CommandEncoder, poses: CutPoses, groups: [u32; 2], rows: u64) {
+    run_program(mut e, s.pose_nodes, poses.roots)
+    e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+    run_program(mut e, s.pose_floors, poses.floors)
+    e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+}
+
+/// Moves the other nodes that the walk goes through.
+fn CutSkins.pose_rest(s: CutSkins, mut e: pe_gpu_abi.CommandEncoder, poses: CutPoses, walk: pe_gpu_abi.Buffer) {
+    run_program(mut e, s.pose_walked, poses.walked)
+    e.dispatch_indirect(walk, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Programs and what they read
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CutPrograms {
+    /// Which placements need none of their nodes
+    foresee: pe_gpu_abi.ComputePipeline
+    /// Which blocks of nodes the others go through
+    sift: pe_gpu_abi.ComputePipeline
+    classify: pe_gpu_abi.ComputePipeline
+    casters: pe_gpu_abi.ComputePipeline
+    judge: pe_gpu_abi.ComputePipeline
+    rank: pe_gpu_abi.ComputePipeline
+    allocate: pe_gpu_abi.ComputePipeline
+    /// The same for the second run of a frame, which keeps what the first chose
+    rank_again: pe_gpu_abi.ComputePipeline
+    allocate_again: pe_gpu_abi.ComputePipeline
+    /// Copies the levels of placements that draw one
+    levels: pe_gpu_abi.ComputePipeline
+    compact: pe_gpu_abi.ComputePipeline
+    reject: pe_gpu_abi.ComputePipeline
+}
+
+/// What the passes of the cut read beside its own tables: the frame, the indices of the scene
+/// with its pages, and the joints of all skinned models where the card has them.
+@derive(Copy)
+pub struct CutSources {
+    pub uniform: pe_gpu_abi.Buffer
+    pub indices: pe_gpu_abi.Buffer
+    pub joints: Option<pe_gpu_abi.Buffer> = .None
+}
+
+/// The depth of a view in halves, and that of the wide view where the picture has one.
+@derive(Copy)
+pub struct CutDepth { pub depth: pe_gpu_abi.ImageView, pub wide: pe_gpu_abi.ImageView }
+
+@derive(Copy)
+priv struct CutBound {
+    foresee: pe_gpu_abi.BindGroup
+    sift: pe_gpu_abi.BindGroup
+    classify: pe_gpu_abi.BindGroup
+    judge: pe_gpu_abi.BindGroup
+    /// For the first run and the second
+    rank: [pe_gpu_abi.BindGroup; 2]
+    allocate: [pe_gpu_abi.BindGroup; 2]
+    levels: [pe_gpu_abi.BindGroup; 2]
+    compact: [pe_gpu_abi.BindGroup; 2]
+    reject: pe_gpu_abi.BindGroup
+    clumps: Option<ClumpGroups>
+    skinned: Option<CutPoses>
+}
+
+/// What one view binds, for as long as its depth and the tables stay.
+priv struct CutViewGroups {
+    bound: Option<CutBound> = .None
+    depth: Option<gpu.ResourceId> = .None
+    leases: Vec<gpu.ResourceId> = []
+}
+
+// ---------------------------------------------------------------------------
+// What the card answers
+// ---------------------------------------------------------------------------
+
+/// Which pages the cut needs, by what the card last answered.
+struct CutReading {
+    /// Pictures whose answer has not come, and what was asked with each
+    busy: [bool; 3] = [false; 3]
+    asked: [u64; 3] = [0u64; 3]
+    asked_casters: [Option<u64>; 3] = [.None; 3]
+    latest: Vec<u32> = []
+    frame: u64 = 0u64
+    samples: u64 = 0u64
+    skipped: u64 = 0u64
+    errors: u64 = 0u64
+    peak: f32 = 0.0f32
+    peak_miss: f32 = 0.0f32
+    misses: u64 = 0u64
+    cumulative: u64 = 0u64
+    /// By page, the last frame read whose cut drew from the page, opened a node on it or held it
+    /// for later
+    needed: Vec<u64> = []
+    /// The same for the camera's own cut, without the casters of the sun
+    seen: Vec<u64> = []
+    /// By page, the last frame read that missed the page for more than that it would be handy
+    missed: Vec<u64> = []
+    /// Counters of the last cut of the casters, and its frame
+    casters: Vec<u32> = []
+    cast: u64 = 0u64
+    /// Kept for its memory
+    own: Vec<u32> = []
+}
+
+@inline
+priv fn word_of(bytes: [u8], i: u64) -> u32 {
+    let at = i * 4u64
+    bytes[at].to_u32() | bytes[at + 1u64].to_u32() << 8u32 | bytes[at + 2u64].to_u32() << 16u32 | bytes[at + 3u64].to_u32() << 24u32
+}
+
+/// Takes in the counters of one picture: the camera's, then as many of the casters. `count` pages
+/// and levels have a key and a mark each.
+fn CutReading.take_in(mut s: CutReading, slot: u64, answer: [u8], count: u64) {
+    let frame = s.asked[slot]
+    let cast = s.asked_casters[slot]
+    let words = answer.len() / 8u64
+    let v = std.mem.take(mut s.own)
+    v.clear()
+    v.reserve(words)
+    for i in 0u64..words { v.push(word_of(answer, i)) }
+    s.peak = pe_math.f32_max(s.peak, std.f32.from_bits(v[8u64]))
+    s.peak_miss = pe_math.f32_max(s.peak_miss, std.f32.from_bits(v[9u64]))
+    s.misses += v[2u64].to_u64()
+    s.samples += 1u64
+    s.cumulative += v[7u64].to_u64()
+    while s.needed.len() < count {
+        s.needed.push(0u64)
+        s.seen.push(0u64)
+        s.missed.push(0u64)
+    }
+    // Every answer counts for the use of pages, not only the newest.
+    let marks = CUT_FIELDS + count
+    for page in 0u64..count {
+        if v[marks + page] == 0u32 { continue }
+        s.needed[page] = std.num.max(s.needed[page], frame)
+        s.seen[page] = std.num.max(s.seen[page], frame)
+    }
+    if cast.is_some() {
+        for page in 0u64..count {
+            if word_of(answer, words + marks + page) != 0u32 { s.needed[page] = std.num.max(s.needed[page], frame) }
+            v[CUT_FIELDS + page] = asked_of(v[CUT_FIELDS + page], word_of(answer, words + CUT_FIELDS + page))
+        }
+    }
+    for page in 0u64..count {
+        if v[CUT_FIELDS + page] > CUT_SPARE { s.missed[page] = std.num.max(s.missed[page], frame) }
+    }
+    if frame > s.frame {
+        s.frame = frame
+        std.mem.swap(mut s.latest, mut v)
+        s.cast = cast ?? 0u64
+        s.casters.clear()
+        if cast.is_some() { for i in 0u64..CUT_FIELDS { s.casters.push(word_of(answer, words + i)) } }
+    }
+    s.own = move v
+}
+
+/// The counters of one cut.
+@derive(Copy, Eq, Show)
+pub struct CutCounts {
+    pub selected: u32
+    pub refined: u32
+    /// Nodes drawn coarser because a page was missing
+    pub substitutions: u32
+    pub frustum: u32
+    pub occluded: u32
+    pub descendants: u32
+    pub invalid_ranges: u32
+    pub projected_error: f32
+    pub missing_error: f32
+    /// Indices drawn, by the card's own way and by programs
+    pub hardware_indices: u32
+    pub software_indices: u32
+    pub page_references: u32
+    pub leaf_draws: u32
+    pub nonempty_commands: u32
+    pub max_depth: u32
+    /// A bit for each level of the trees that was drawn
+    pub levels: u32
+    pub apex_draws: u32
+    pub shed_draws: u32
+    pub demand: u32
+    pub served_buckets: u32
+    pub software_clusters: u32
+    pub hardware_clusters: u32
+    pub foliage_dense_clusters: u32
+    pub clump_demand: u32
+    pub clump_indices: u32
+}
+
+/// The counters by name, or nothing where there are too few.
+pub fn cut_counts(v: [u32]) -> Option<CutCounts> {
+    if v.len() < CUT_FIELDS { return .None }
+    .Some(CutCounts {
+        selected: v[0u64], refined: v[1u64], substitutions: v[2u64], frustum: v[3u64], occluded: v[4u64], descendants: v[5u64]
+        invalid_ranges: v[7u64], projected_error: std.f32.from_bits(v[8u64]), missing_error: std.f32.from_bits(v[9u64])
+        hardware_indices: v[10u64], page_references: v[11u64], leaf_draws: v[12u64], nonempty_commands: v[13u64], max_depth: v[14u64], levels: v[15u64]
+        apex_draws: v[16u64], shed_draws: v[17u64], demand: v[18u64], served_buckets: v[19u64]
+        software_clusters: v[20u64], software_indices: v[21u64], hardware_clusters: v[22u64], foliage_dense_clusters: v[23u64]
+        clump_demand: v[24u64], clump_indices: v[25u64]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The cut
+// ---------------------------------------------------------------------------
+
+/// How a skinned group rests: its records, and the boxes of its joints.
+priv struct CutRest { records: Vec<CutRecord>, bones: Vec<CutPosed> }
+
+/// What a cut is made for.
+@derive(Copy, Eq, Show)
+pub struct CutSetup {
+    /// Every placement keeps its bounds as if it swayed
+    pub prototype: bool = false
+    /// What the quality grants the shared output, in indices
+    pub budget: u64
+    /// Not for a browser
+    pub native: bool = true
+    /// The most bytes that one binding of the card holds
+    pub binding: u64
+}
+
+pub struct Cuts {
+    pub elements: Vec<CutElement>
+    /// Nodes in front of which those of every element lie
+    pub nodes_end: u64
+    pub room: CutRoom
+    /// How far the tables may grow
+    pub bounds: CutBounds
+    /// A change of room on its way, and how many there were
+    moving: Option<CutMove> = .None
+    moves: u32 = 0u32
+    /// The pages that the groups draw from, in order
+    pub pages: Vec<u32>
+    /// Whether each page is one of those
+    draws_from: Vec<bool>
+    /// For each page where its triangles start, with three to a word, and whether it is there
+    pub offsets: Vec<[u32; 2]>
+    pub committed: Vec<[u32; 2]>
+    /// Indices that the place of each page holds. The foundation has no bound here: its roots are
+    /// checked when it is read.
+    pub extent: Vec<u32>
+    pub committed_extent: Vec<u32>
+    pub bytes: u64 = 0u64
+    pub prototype: bool
+    pub status: pe_gpu_abi.Buffer
+    pub commands: pe_gpu_abi.Buffer
+    pub feedback: pe_gpu_abi.Buffer
+    pub grants: pe_gpu_abi.Buffer
+    /// Small clusters that programs draw: a dispatch with a counter, then the clusters
+    pub sw_queue: pe_gpu_abi.Buffer
+    pub sizing: CutSizing
+    /// By slot and piece where a skinned group stands in `rests`
+    rest_of: std.Map<u64, u64>
+    rests: Vec<CutRest>
+    skins: Option<CutSkins>
+    floor_rows: Vec<CutFloor>
+    /// Indices of the shared output that every element draws into
+    pub output: u64
+    /// The part of it that may be granted: all of it unless a test lowers it
+    pub cap: u64
+    limited: Option<u64> = .None
+    /// Multiplies the pixel limit while the cut wants more than the output holds. It is read back,
+    /// so it lags by a few frames.
+    pub valve: CutValve = CutValve {}
+    /// See `Cuts.sight`
+    pixels_in_sight: f32 = 0.0f32
+    /// What the views need of the page pool, as a share of its budget: the cut of the camera
+    /// alone, then with the pages of the casters
+    pub crowd: [f32; 2] = [0.0f32; 2]
+    pub compacted: pe_gpu_abi.Buffer
+    /// Indices and draws of the second run of a frame, while something still reads those of the
+    /// first after it
+    again: Option<CutPair> = .None
+    /// Whether the last run wrote there
+    apart: bool = false
+    nodes: pe_gpu_abi.Buffer
+    blocks: pe_gpu_abi.Buffer
+    placements: pe_gpu_abi.Buffer
+    addresses: pe_gpu_abi.Buffer
+    floors: pe_gpu_abi.Buffer
+    programs: CutPrograms
+    views: Vec<CutViewGroups> = []
+    ring: [pe_gpu_abi.Buffer; 3]
+    pub reading: CutReading = CutReading {}
+    upload: Vec<CutPlacement> = []
+    walk: CutWalk = CutWalk {}
+    sieve: CutSieve
+    kept: CutKept
+    clumps: Option<CutClumps>
+    /// Decide nothing before the walk. For a test.
+    pub slow: bool = false
+    pub frame: u64 = 0u64
+    /// The pixel limit of the last `prepare`, negative for that of the quality
+    pixels: f32 = -1.0f32
+    /// How many times a page came or moved. One that goes was not in use.
+    version: u64 = 0u64
+    pace: CutPace = CutPace {}
+    casters: Option<CutCasters> = .None
+    /// Kept for their memory
+    some_records: Vec<CutRecord> = []
+    some_blocks: Vec<CutBlock> = []
+}
+
+@derive(Copy)
+priv struct CutPair { indices: pe_gpu_abi.Buffer, draws: pe_gpu_abi.Buffer }
+
+priv fn tenths_of_mib(bytes: u64) -> str {
+    let t = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+    "${t / 10u64}.${t % 10u64}"
+}
+
+/// The cut for a scene, or nothing where it has no clustered models. `reserved` are groups that
+/// live cells place later, see `Cuts.follow`.
+pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserved: [u64], setup: CutSetup) -> Option<Cuts> fails { CutRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if jobs.rows.is_empty() && reserved.len() == 0u64 { return .None }
+    let limits = art.ClusterLimits.of(setup.native)
+    let flat = flat_cut(groups, jobs, limits)?
+    let sizing = flat.sizing
+    let output = sizing.output(setup.budget)
+    let used: Vec<bool> = Vec.filled<bool>(groups.len(), false)
+    for j in jobs.rows { used[j.index] = true }
+    for i in reserved { used[i] = true }
+    let last = 0u32
+    for i in 0u64..groups.len() {
+        if !used[i] { continue }
+        for s in 0u64..groups[i].spans() { last = std.num.max(last, groups[i].span(s)[0u64]) }
+    }
+    if last == 0u32 { fail CutRefused { why: "cluster hierarchy requires detail pages" } }
+    if last >= limits.max_page_id { fail CutRefused { why: "cluster page id $last exceeds limit ${limits.max_page_id - 1u32}" } }
+    let nodes_count = flat.records.len()
+    let need = std.num.max(std.num.max(nodes_count * 64u64, output * 4u64), std.num.max(cut_choice_bytes(nodes_count), CUT_QUEUE_HEADER + std.num.max(nodes_count, 1u64) * CUT_QUEUE_CLUSTER))
+    if need > setup.binding {
+        fail CutRefused { why: "cluster buffers (${tenths_of_mib(need)} MiB) exceed adapter storage binding limit (${tenths_of_mib(setup.binding)} MiB)" }
+    }
+    let draws_from: Vec<bool> = Vec.filled<bool>(last.to_u64() + 1u64, false)
+    for i in 0u64..groups.len() {
+        if !used[i] { continue }
+        for s in 0u64..groups[i].spans() { draws_from[groups[i].span(s)[0u64].to_u64()] = true }
+    }
+    draws_from[0u64] = false
+    let pages: Vec<u32> = []
+    for p in 0u32..last + 1u32 { if draws_from[p.to_u64()] { pages.push(p) } }
+    let count = draws_from.len()
+    let offsets: Vec<[u32; 2]> = Vec.filled<[u32; 2]>(count, [0u32, 0u32])
+    offsets[0u64] = [0u32, 1u32]
+    let extent: Vec<u32> = Vec.filled<u32>(count, 0u32)
+    extent[0u64] = CUT_NOTHING
+
+    let text = linked_text(WGSL_REFINEMENT, TextOptions {})?
+    let module = k.dev.create_shader_module("static cluster refinement", text)?
+    let programs = CutPrograms {
+        foresee: k.dev.create_compute_pipeline(0u32, module, "foresee", false)?
+        sift: k.dev.create_compute_pipeline(0u32, module, "sift", false)?
+        classify: k.dev.create_compute_pipeline(0u32, module, "assess", false)?
+        casters: k.dev.create_compute_pipeline(0u32, module, "assess_casters", false)?
+        judge: k.dev.create_compute_pipeline(0u32, module, "judge", false)?
+        rank: k.dev.create_compute_pipeline(0u32, module, "rank_cut", false)?
+        allocate: k.dev.create_compute_pipeline(0u32, module, "allocate", false)?
+        rank_again: k.dev.create_compute_pipeline(0u32, module, "rank_again", false)?
+        allocate_again: k.dev.create_compute_pipeline(0u32, module, "allocate_again", false)?
+        levels: k.dev.create_compute_pipeline(0u32, module, "copy_levels", false)?
+        compact: k.dev.create_compute_pipeline(0u32, module, "pack_cut", false)?
+        reject: k.dev.create_compute_pipeline(0u32, module, "test_depth", false)?
+    }
+    // As much again as the output holds at most.
+    let kept = CutKept.new(mut k.dev, module, groups, used, count, std.num.min(output, setup.binding / 4u64 - output))?
+    for i in 0u64..flat.floors.len() { flat.floors[i].range[3u64] = kept.entry(jobs.rows[i].index) }
+    // Notes, which they need, are of the native player alone.
+    let clumps: Option<CutClumps> = if setup.native && kept.len() > 0u64 { .Some(CutClumps.new(mut k, count, kept.heads())?) } else { .None }
+    let room = CutRoom { rows: flat.elements.len(), nodes: nodes_count, output }
+    let hung: Vec<CutBlock> = []
+    for e in flat.elements {
+        let from = e.nodes[0u64].to_u64()
+        cut_blocks(flat.records.view_of()[from..from + e.nodes[1u64].to_u64()], e.nodes[0u64], e.skinned, mut hung)
+    }
+    // A world whose cells hold every clustered model starts with none.
+    if nodes_count == 0u64 {
+        flat.records.push(CutRecord {})
+        flat.floors.push(CutFloor {})
+        hung.push(CutBlock {})
+    }
+    let rows = flat.floors.len()
+    let address: Vec<KeptSpan> = Vec.filled<KeptSpan>(count + kept.len(), KeptSpan {})
+    address[0u64] = KeptSpan { first: 0u32, count: 1u32 }
+    // Keys for every page, then a mark for each page that the cut needed. Both have entries for
+    // the levels behind those of the pages.
+    let feedback = k.buffer(.Geometry, "cluster demand", (CUT_FIELDS + 2u64 * address.len()) * 4u64, CUT_TABLE)?
+    let skins = CutSkins.new(mut k, groups, used, jobs, flat.records)?
+    let rest_of = std.Map.new<u64, u64>()
+    let rests: Vec<CutRest> = []
+    for i in 0u64..groups.len() {
+        if !used[i] || groups[i].bones.len() == 0u64 { continue }
+        let records: Vec<CutRecord> = []
+        cut_records(groups[i], 0u32, 0u32, mut records)
+        records.truncate(groups[i].nodes.len())
+        let _ = rest_of.insert(group_key(groups[i].slot.to_u64(), groups[i].piece.to_u64()), rests.len())
+        rests.push(CutRest { records: move records, bones: cut_joints(groups[i]) })
+    }
+    let made = Cuts {
+        room, bounds: CutBounds { limits, binding: setup.binding, budget: setup.budget }, pages: move pages, draws_from: move draws_from
+        nodes_end: nodes_count, committed: offsets.clone(), offsets: move offsets, committed_extent: extent.clone(), extent: move extent
+        prototype: setup.prototype, sizing, rest_of: move rest_of, rests: move rests, skins: move skins, output, cap: output, feedback, programs
+        nodes: k.filled(.Geometry, "cluster bounds, errors and links", CUT_TABLE, std.pod.vec_as_bytes<CutRecord>(flat.records))?
+        blocks: k.filled(.Geometry, "cluster block bounds", CUT_TABLE, std.pod.vec_as_bytes<CutBlock>(hung))?
+        floors: k.filled(.Geometry, "cluster floors", CUT_TABLE, std.pod.vec_as_bytes<CutFloor>(flat.floors))?
+        grants: k.buffer(.Geometry, "cluster output grants", rows * CUT_GRANT, CUT_TABLE)?
+        placements: k.buffer(.Geometry, "cluster transforms", rows * 80u64, gpu.BUF_STORAGE)?
+        addresses: k.filled(.Geometry, "verified geometry pages", gpu.BUF_STORAGE, std.pod.vec_as_bytes<KeptSpan>(address))?
+        status: k.buffer(.Geometry, "cluster cut decisions", cut_choice_bytes(flat.records.len()), CUT_TABLE)?
+        commands: cut_draws(mut k, rows)?
+        compacted: cut_output(mut k, kept.room + output)?
+        sw_queue: k.buffer(.Geometry, "sw visbuffer cluster queue", CUT_QUEUE_HEADER + flat.records.len() * CUT_QUEUE_CLUSTER, gpu.BUF_STORAGE)?
+        // That of the camera, then that of the casters.
+        ring: [
+            k.buffer(.Geometry, "cluster demand readback", 2u64 * feedback.size, gpu.BUF_MAP_READ)?
+            k.buffer(.Geometry, "cluster demand readback", 2u64 * feedback.size, gpu.BUF_MAP_READ)?
+            k.buffer(.Geometry, "cluster demand readback", 2u64 * feedback.size, gpu.BUF_MAP_READ)?
+        ]
+        sieve: CutSieve.new(mut k, kept.room)?, kept: move kept, clumps: move clumps
+        elements: move flat.elements, floor_rows: move flat.floors
+    }
+    made.bytes = made.weigh()
+    .Some(move made)
+}
+
+/// Says where a page lies, after its vertices and triangles were written. The words of its
+/// `triangles` triangles start at `first`. Here each counts as three indices, which keeps them
+/// apart from the plain ones before.
+pub fn Cuts.install(mut c: Cuts, mut k: Keeper, page: u32, first: u32, triangles: u32) fails { pe_gpu_abi.AbiError } {
+    if !c.has_page(page) { return }
+    c.offsets[page.to_u64()] = [first * 3u32, 1u32]
+    c.extent[page.to_u64()] = triangles * 3u32
+    c.version += 1u64
+    c.kept.lose(mut k.dev, c.addresses, page)?
+    write_address(mut k.dev, c.addresses, page.to_u64(), [first, 1u32])?
+}
+
+@inline
+fn Cuts.has_page(c: Cuts, page: u32) -> bool { page.to_u64() < c.draws_from.len() && c.draws_from[page.to_u64()] }
+
+/// Withdraws a page. No cut after the next submit can choose it, and what is written into its
+/// place later comes after every frame that read it.
+pub fn Cuts.evict(mut c: Cuts, mut k: Keeper, page: u32) fails { pe_gpu_abi.AbiError } {
+    if page == 0u32 || !c.has_page(page) { return }
+    if c.kept.level(page) is .Some(level) {
+        if std.mem.take(mut c.clumps) is .Some(own) {
+            let clumps = move own
+            clumps.lose(mut k.dev, level)?
+            c.clumps = .Some(move clumps)
+        }
+    }
+    c.offsets[page.to_u64()] = [0u32, 0u32]
+    c.extent[page.to_u64()] = 0u32
+    c.kept.lose(mut k.dev, c.addresses, page)?
+    write_address(mut k.dev, c.addresses, page.to_u64(), [0u32, 0u32])?
+}
+
+/// Hands over what a page holds before `install`, where a level comes as one. It stays while the
+/// page moves.
+pub fn Cuts.tell_clumps(mut c: Cuts, mut k: Keeper, page: u32, vertices: [art.ModelVertex], indices: [u32]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(level) = c.kept.level(page) else { return }
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    let (skinned, closed) = c.kept.tells(level)
+    let grown = clumps.place(mut k, level, level_clumps(vertices, indices, skinned, closed))?
+    c.clumps = .Some(move clumps)
+    if grown {
+        c.unbind(mut k)
+        c.bytes = c.weigh()
+    }
+}
+
+/// The same for all levels that lie in the foundation, which these are of.
+pub fn Cuts.found_clumps(mut c: Cuts, mut k: Keeper, vertices: [art.ModelVertex], indices: [u32]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    let levels = c.kept.founded()
+    let told: Vec<Vec<CutClump>> = []
+    for _ in levels { told.push([]) }
+    if levels.len() > 0u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<CutClump>>(mut told.items.slice_mut(0u64, levels.len()), 1u64, |i: u64, mut slot: [Vec<CutClump>]| {
+            let l = levels[i]
+            slot[0u64] = level_clumps(vertices, indices[l.first..l.end], l.skinned, l.closed)
+        })
+    }
+    clumps.fill(mut k, levels, told)?
+    c.clumps = .Some(move clumps)
+    c.unbind(mut k)
+    c.bytes = c.weigh()
+}
+
+/// Lowers what a test may use of the shared output, but never below every floor with the largest
+/// cut, or restores all of it.
+pub fn Cuts.limit(mut c: Cuts, indices: Option<u64>) -> u64 {
+    c.limited = indices
+    // The rest of the buffer is there to grow into.
+    let most = std.num.min(c.sizing.output(c.bounds.budget), c.output)
+    c.cap = if indices is .Some(n) { std.num.clamp(n, std.num.min(c.sizing.floors + c.sizing.largest, most), most) } else { most }
+    c.cap
+}
+
+/// What was last read about the use of pages. `needed` goes behind the pages with the levels.
+pub fn Cuts.need(c: Cuts) -> PageDemand { PageDemand { seen: c.reading.frame, needed: c.only_pages(c.reading.needed) } }
+
+/// The same for the cut of the camera alone.
+pub fn Cuts.seen(c: Cuts) -> PageDemand { PageDemand { seen: c.reading.frame, needed: c.only_pages(c.reading.seen) } }
+
+/// Without the levels behind them.
+fn Cuts.only_pages(c: Cuts, marks: Vec<u64>) -> Vec<u64> {
+    let out = marks.clone()
+    out.truncate(std.num.min(marks.len(), c.offsets.len()))
+    out
+}
+
+/// The page pool grew: a scale that it had no room for may fit.
+pub fn Cuts.forgive(mut c: Cuts) {
+    c.valve.forgive()
+    if std.mem.take(mut c.casters) is .Some(own) {
+        let casters = move own
+        casters.valve.forgive()
+        c.casters = .Some(move casters)
+    }
+}
+
+/// Starts at the finest scale again, from the next frame on.
+pub fn Cuts.afresh(mut c: Cuts) {
+    let start = CutValve.fresh(c.frame + 1u64)
+    c.valve = start
+    if std.mem.take(mut c.casters) is .Some(own) {
+        let casters = move own
+        casters.valve = start
+        c.casters = .Some(move casters)
+    }
+}
+
+/// Says before a frame whether what its first run draws has to last beyond the second. That takes
+/// the bytes of the shared output once more.
+pub fn Cuts.keep_first(mut c: Cuts, mut k: Keeper, keep: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    c.ready_clumps(mut k, keep)?
+    let bytes = (c.kept.room + c.output) * 4u64
+    let fits = if c.again is .Some(a) { keep && a.indices.size == bytes && a.draws.size == c.commands.size } else { !keep }
+    if fits { return }
+    if c.again is .Some(a) {
+        k.release_buffer(.Geometry, a.indices)
+        k.release_buffer(.Geometry, a.draws)
+    }
+    c.again = .None
+    if keep {
+        let made = CutPair {
+            indices: cut_output(mut k, bytes / 4u64)?
+            draws: k.buffer(.Geometry, "cluster indexed indirect of the second run", c.commands.size, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC)?
+        }
+        c.kept.carry(mut k, c.compacted, made.indices)?
+        c.again = .Some(made)
+    }
+    c.bytes = c.weigh()
+    c.unbind(mut k)
+}
+
+/// Clumps have a part of the output of their own, behind the shared one.
+fn Cuts.ready_clumps(mut c: Cuts, mut k: Keeper, keep: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    let front = c.kept.room + c.output
+    let rows = c.grants.size / CUT_GRANT
+    let free = std.u64.saturating_sub(c.bounds.binding / 4u64, front)
+    let all = c.sizing.whole
+    clumps.room = if !keep { 0u64 } else if clumps.held() > 0u64 { std.num.min(std.num.min(all, 2u64 * c.output), free) } else { std.num.min(clumps.room, free) }
+    let fresh = false
+    if c.compacted.size != (front + clumps.room) * 4u64 {
+        let next = cut_output(mut k, front + clumps.room)?
+        c.kept.carry(mut k, c.compacted, next)?
+        k.release_buffer(.Geometry, c.compacted)
+        c.compacted = next
+        fresh = true
+    }
+    if clumps.room > 0u64 {
+        let wanted = 0u64
+        for i in 0u64..c.elements.len() {
+            if c.elements[i].instance.is_some() && c.elements[i].style.noted() { wanted += clumps.blocks_of(c.floor_rows[i].range[3u64]) }
+        }
+        if clumps.ready(mut k, rows, wanted, c.kept.room, c.output, clumps.room >= all)? { fresh = true }
+    }
+    c.clumps = .Some(move clumps)
+    if fresh {
+        c.unbind(mut k)
+        c.bytes = c.weigh()
+    }
+}
+
+/// Says before the first run of a view whether its picture notes triangles and has a second run.
+/// Then only the clumps in sight of what `CutStyle.noted` names are drawn, first by `Cuts.draw` and
+/// after the second run by `Cuts.draw_late`.
+pub fn Cuts.by_clumps(mut c: Cuts, on: bool) {
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    clumps.live = on && clumps.room > 0u64
+    clumps.habit = on
+    c.clumps = .Some(move clumps)
+}
+
+/// The indices that the last run wrote, and its draws.
+pub fn Cuts.latest(c: Cuts) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) {
+    if c.apart { if c.again is .Some(a) { return (a.indices, a.draws) } }
+    (c.compacted, c.commands)
+}
+
+/// Buffers were replaced, so what was bound is stale.
+pub fn Cuts.unbind(mut c: Cuts, mut k: Keeper) {
+    for i in 0u64..c.views.len() {
+        k.let_go(c.views[i].leases)
+        c.views[i].leases.clear()
+        c.views[i].bound = .None
+        c.views[i].depth = .None
+    }
+    if std.mem.take(mut c.casters) is .Some(own) {
+        let casters = move own
+        casters.unbind(mut k)
+        c.casters = .Some(move casters)
+    }
+}
+
+/// The scale of the camera's error. See `CutValve`.
+@inline
+pub fn Cuts.scale(c: Cuts) -> f32 { c.valve.scale }
+
+fn Cuts.adapt(mut c: Cuts, pixels: f32) {
+    if pixels >= 0.0f32 || c.reading.latest.len() < CUT_FIELDS { return }
+    // An output that holds every whole cut cannot fill, however small it is.
+    let demand = if c.cap >= c.sizing.whole { 0.0f32 } else { c.reading.latest[CUT_ASKED].to_f32() }
+    let share = demand / pe_math.f32_max(c.cap.to_f32(), 1.0f32)
+    if c.clumps is .Some(own) {
+        if own.room > 0u64 {
+            let wanted = c.reading.latest[CUT_CLUMPED].to_f32()
+            let clumped = if own.whole { 0.0f32 } else { wanted / own.first().to_f32() }
+            let dense = if c.pixels_in_sight > 0.0f32 { crowded_picture(wanted / 3.0f32 / c.pixels_in_sight, c.valve.scale) } else { 0.0f32 }
+            share = pe_math.f32_max(pe_math.f32_max(share, clumped), dense)
+        }
+    }
+    let seen = c.reading.frame
+    c.valve.follow(share, c.crowd[0u64], seen, c.frame)
+    // The casters give way first. What they still hold at their own limit is what the camera needs
+    // as well.
+    if std.mem.take(mut c.casters) is .Some(own) {
+        let casters = move own
+        if c.reading.cast >= casters.valve.adjusted {
+            let filled = casters.fills(c.reading.casters, c.cap, c.sizing)
+            casters.valve.follow(filled, c.crowd[1u64], seen, c.frame)
+        }
+        c.casters = .Some(move casters)
+    }
+}
+
+/// The pixels of the picture that the cut of the camera is for, before `prepare`.
+pub fn Cuts.sight(mut c: Cuts, pixels: f32) { c.pixels_in_sight = pixels }
+
+@inline
+priv fn matrix_rows(m: pe_math.Mat4) -> [[f32; 4]; 3] {
+    [
+        [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x]
+        [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y]
+        [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z]
+    ]
+}
+
+/// Hands the placements of this frame over. `pixels` is the limit of the error, or negative for
+/// what the quality says. Programs may draw small triangles only where `programs_draw`.
+pub fn Cuts.prepare(mut c: Cuts, mut k: Keeper, jobs: CutJobs, pixels: f32, programs_draw: bool, error_scale: f32) fails { pe_gpu_abi.AbiError } {
+    c.frame += 1u64
+    c.pixels = pixels
+    c.adapt(pixels)
+    let scale = std.f32.to_bits(pe_math.f32_min(c.scale() * pe_math.f32_max(error_scale, 1.0f32), 64.0f32))
+    c.committed.clear()
+    c.committed.append_copy(c.offsets)
+    c.committed_extent.clear()
+    c.committed_extent.append_copy(c.extent)
+    // A picture that draws whole levels needs them unpacked, so it has to say so.
+    let clumps = if c.clumps is .Some(own) { own.room > 0u64 && own.habit } else { false }
+    let rows = c.elements.len()
+    assert rows == jobs.rows.len()
+    let limit = std.f32.to_bits(pixels)
+    let cap = c.cap.to_u32()
+    let upload = std.mem.take(mut c.upload)
+    upload.clear()
+    upload.reserve(rows)
+    for i in 0u64..rows {
+        let job = jobs.rows[i]
+        c.elements[i].instance = job.instance
+        c.elements[i].style = job.style
+        let nodes = c.elements[i].nodes
+        let flags = (if job.instance.is_some() { 1u32 } else { 0u32 })
+            | (if c.prototype || job.wind { 2u32 } else { 0u32 })
+            | (if programs_draw && job.vis_eligible && !c.prototype { 4u32 } else { 0u32 })
+            | (if job.foliage { 8u32 } else { 0u32 })
+            | (if clumps && job.style.noted() { 64u32 } else { 0u32 })
+            | ((job.instance ?? 0u32) & 0x00ff_ffffu32) << 8u32
+        upload.push(CutPlacement {
+            row: matrix_rows(job.matrix)
+            control: [cap, flags, std.f32.to_bits(cut_stretch(job.matrix)), limit]
+            span: [nodes[0u64], nodes[1u64], c.elements[i].capacity, scale]
+        })
+    }
+    if rows > 0u64 { k.dev.queue_write_buffer(c.placements, 0u32, std.pod.vec_as_bytes<CutPlacement>(upload))? }
+    c.upload = move upload
+    c.kept.follow(mut k.dev, c.addresses, c.offsets, c.reading.needed, c.reading.frame)?
+    let places = c.places()
+    let walk = std.mem.replace(mut c.walk, CutWalk {})
+    walk.plan(rows, places, |row: u64| -> CutPart {
+        CutPart { nodes: c.elements[row].nodes, live: c.elements[row].instance.is_some(), posed: c.elements[row].posed() }
+    })
+    walk.write(mut k.dev, c.status, places)?
+    c.walk = move walk
+    if c.skins.is_some() { c.pose(mut k, jobs)? }
+}
+
+/// Skinned placements move the bounds of their nodes on the card where it has their joints, and
+/// here where it does not.
+fn Cuts.pose(mut c: Cuts, mut k: Keeper, jobs: CutJobs) fails { pe_gpu_abi.AbiError } {
+    let rows = c.elements.len()
+    if std.mem.take(mut c.skins) is .Some(own) {
+        let skins = move own
+        skins.upload.clear()
+        for i in 0u64..rows {
+            let joints = if c.elements[i].skinned { jobs.rows[i].joint_base } else { 0u32 }
+            skins.upload.push(CutSkinRow { joints, first: c.elements[i].nodes[0u64], roots: c.elements[i].roots, nodes: c.elements[i].nodes[1u64] })
+        }
+        if rows > 0u64 { k.dev.queue_write_buffer(skins.skin_meta, 0u32, std.pod.vec_as_bytes<CutSkinRow>(skins.upload))? }
+        c.skins = .Some(move skins)
+    }
+    let posed = std.mem.take(mut c.some_records)
+    for i in 0u64..rows {
+        if !c.elements[i].skinned || c.elements[i].instance.is_none() || jobs.rows[i].joint_base != 0u32 { continue }
+        let .Some(at) = c.rest_of.get_cloned(group_key(c.elements[i].slot.to_u64(), c.elements[i].piece.to_u64())) else { continue }
+        let .Some(around) = pose_cut(c.rests[at].records, c.rests[at].bones, c.elements[i].roots, jobs.rows[i].joints, mut posed) else { continue }
+        let first = c.elements[i].nodes[0u64]
+        for j in 0u64..posed.len() {
+            if posed[j].tree[0u64] != CUT_NOTHING { posed[j].tree[0u64] += first }
+            posed[j].tree[1u64] = i.to_u32()
+        }
+        k.dev.queue_write_buffer(c.nodes, first * 64u32, std.pod.vec_as_bytes<CutRecord>(posed))?
+        let floor = c.floor_rows[i]
+        floor.lower = with_fourth(around.min, floor.lower[3u64])
+        floor.upper = with_fourth(around.max, floor.upper[3u64])
+        std.pod.with_bytes<CutFloor, ()>(floor, |bytes| { let _ = (try k.dev.queue_write_buffer(c.floors, i.to_u32() * 176u32, bytes)).is_ok() })
+    }
+    c.some_records = move posed
+}
+
+/// Indices in front of every output, where levels stand unpacked.
+@inline
+pub fn Cuts.front(c: Cuts) -> u64 { c.kept.room }
+
+/// Nodes that the table has room for.
+@inline
+pub fn Cuts.places(c: Cuts) -> u64 { c.nodes.size / 64u64 }
+
+/// Unpacks the levels that found a place, before the first cut of a frame.
+pub fn Cuts.unpack(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, indices: pe_gpu_abi.Buffer) fails { KeepError, pe_gpu_abi.AbiError } {
+    let outputs: Vec<pe_gpu_abi.Buffer> = [c.compacted]
+    if c.again is .Some(a) { outputs.push(a.indices) }
+    if c.casters is .Some(own) { outputs.push(own.compacted) }
+    c.kept.unpack_into(mut k, mut e, indices, outputs)?
+}
+
+/// Empties the counters before a run. The second run of a frame leaves what the first asked of the
+/// shared output, since the depth pass draws all of that.
+pub fn Cuts.clear(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, again: bool) {
+    let asked = (CUT_ASKED * 4u64).to_u32()
+    if again {
+        e.clear_buffer(c.feedback, 0u32, asked)
+        e.clear_buffer(c.feedback, asked + 8u32, 0u32)
+    } else {
+        e.clear_buffer(c.feedback, 0u32, 0u32)
+        c.sieve.clear(mut e, c.status, c.places())
+    }
+    e.clear_buffer(c.sw_queue, 0u32, 16u32)
+}
+
+/// Binds the tables for a view. Groups last until the depth of the view or a table is replaced.
+fn Cuts.bind_view(mut c: Cuts, mut k: Keeper, s: CutSources, z: CutDepth, at: u64) -> CutBound fails { pe_gpu_abi.AbiError } {
+    while c.views.len() <= at { c.views.push(CutViewGroups {}) }
+    if c.views[at].bound is .Some(b) { if c.views[at].depth == .Some(z.depth.lease) { return b } }
+    let leases = std.mem.take(mut c.views[at].leases)
+    k.let_go(leases)
+    leases.clear()
+    let p = c.programs
+    let front = c.kept.room * 4u64
+    let first = CutPair { indices: c.compacted, draws: c.commands }
+    let again = c.again ?? first
+    let rank = [
+        whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(3u32, c.addresses)
+        whole(4u32, c.status), whole(9u32, c.feedback), whole(11u32, c.floors), whole(12u32, c.grants)
+    ]
+    let allocate = [
+        whole(2u32, c.placements), behind(7u32, first.indices, front), whole(8u32, first.draws), whole(9u32, c.feedback)
+        whole(11u32, c.floors), whole(12u32, c.grants), whole(18u32, c.sieve.copies)
+    ]
+    let allocate_again = [
+        whole(2u32, c.placements), behind(7u32, again.indices, front), whole(8u32, again.draws), whole(9u32, c.feedback)
+        whole(11u32, c.floors), whole(12u32, c.grants), whole(18u32, c.sieve.copies)
+    ]
+    let compact = [
+        whole(1u32, c.nodes), whole(3u32, c.addresses), whole(4u32, c.status), whole(6u32, s.indices)
+        behind(7u32, first.indices, front), whole(9u32, c.feedback), whole(12u32, c.grants), whole(13u32, c.sw_queue)
+    ]
+    let compact_again = [
+        whole(1u32, c.nodes), whole(3u32, c.addresses), whole(4u32, c.status), whole(6u32, s.indices)
+        behind(7u32, again.indices, front), whole(9u32, c.feedback), whole(12u32, c.grants), whole(13u32, c.sw_queue)
+    ]
+    let skinned: Option<CutPoses> = .None
+    let skin_rows: Option<pe_gpu_abi.Buffer> = .None
+    if c.skins is .Some(own) {
+        if s.joints is .Some(joints) {
+            skinned = .Some(own.bind(mut k.dev, mut leases, joints, c.nodes, c.status, c.floors)?)
+            skin_rows = .Some(own.skin_meta)
+        }
+    }
+    let clumps: Option<ClumpGroups> = .None
+    if c.clumps is .Some(own) {
+        if own.room > 0u64 {
+            clumps = .Some(own.bind(mut k.dev, mut leases, ClumpNeighbours {
+                uniform: s.uniform, placements: c.placements, pages: c.addresses, floors: c.floors, grants: c.grants, draws: c.commands, feedback: c.feedback
+                source: s.indices, out: c.compacted, front: c.kept.room, depth: z.depth, wide: z.wide, joints: s.joints, skins: skin_rows
+            })?)
+        }
+    }
+    let bound = CutBound {
+        foresee: bind_cut(mut k.dev, mut leases, p.foresee, [whole(0u32, s.uniform), whole(2u32, c.placements), whole(3u32, c.addresses), whole(11u32, c.floors), whole(12u32, c.grants)])?
+        sift: bind_cut(mut k.dev, mut leases, p.sift, c.sieve.list(s.uniform, c.nodes, c.blocks, c.placements, c.status, c.grants, c.floors))?
+        classify: bind_cut(mut k.dev, mut leases, p.classify, [whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(3u32, c.addresses), whole(4u32, c.status), whole(12u32, c.grants)])?
+        judge: bind_cut(mut k.dev, mut leases, p.judge, [whole(1u32, c.nodes), whole(4u32, c.status)])?
+        rank: [bind_cut(mut k.dev, mut leases, p.rank, rank)?, bind_cut(mut k.dev, mut leases, p.rank_again, rank)?]
+        allocate: [bind_cut(mut k.dev, mut leases, p.allocate, allocate)?, bind_cut(mut k.dev, mut leases, p.allocate_again, allocate_again)?]
+        levels: [
+            bind_cut(mut k.dev, mut leases, p.levels, [whole(6u32, s.indices), behind(7u32, first.indices, front), whole(12u32, c.grants)])?
+            bind_cut(mut k.dev, mut leases, p.levels, [whole(6u32, s.indices), behind(7u32, again.indices, front), whole(12u32, c.grants)])?
+        ]
+        compact: [bind_cut(mut k.dev, mut leases, p.compact, compact)?, bind_cut(mut k.dev, mut leases, p.compact, compact_again)?]
+        reject: bind_cut(mut k.dev, mut leases, p.reject, [
+            whole(0u32, s.uniform), whole(1u32, c.nodes), whole(2u32, c.placements), whole(4u32, c.status), view(5u32, z.depth), view(10u32, z.wide)
+        ])?
+        clumps, skinned
+    }
+    c.views[at] = CutViewGroups { bound: .Some(bound), depth: .Some(z.depth.lease), leases: move leases }
+    bound
+}
+
+/// Makes the cut, in a pass for programs that the caller began. `again` marks the second run of a
+/// frame. It leaves out what the depth of the first run hides, and draws the rest exactly as the
+/// first did. `at` names the view, so that several with a depth of their own do not bind anew in
+/// every frame.
+pub fn Cuts.encode(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, s: CutSources, z: CutDepth, again: bool, at: u64) fails { pe_gpu_abi.AbiError } {
+    let b = c.bind_view(mut k, s, z, at)?
+    let p = c.programs
+    let rows = c.elements.len()
+    let walk = c.sieve.groups
+    let live = if c.clumps is .Some(own) { own.live } else { false }
+    if again {
+        if live {
+            if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.catch_up(mut e, groups, rows) } }
+            c.end_clumps()
+        }
+        run_program(mut e, p.reject, b.reject)
+    } else {
+        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_roots(mut e, poses, c.walk.posed(), rows) } }
+        run_program(mut e, p.foresee, b.foresee)
+        e.dispatch_workgroups(c.foresight(), 1u32, 1u32)
+        // The second run goes through the same blocks.
+        run_program(mut e, p.sift, b.sift)
+        let groups = c.walk.groups()
+        e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_rest(mut e, poses, walk) } }
+        run_program(mut e, p.classify, b.classify)
+    }
+    e.dispatch_indirect(walk, 0u32)
+    run_program(mut e, p.judge, b.judge)
+    e.dispatch_indirect(walk, 0u32)
+    let run = if again { 1u64 } else { 0u64 }
+    c.apart = again
+    run_program(mut e, if again { p.rank_again } else { p.rank }, b.rank[run])
+    e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.sort_out(mut e, groups) } } }
+    run_program(mut e, if again { p.allocate_again } else { p.allocate }, b.allocate[run])
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.lay_out(mut e, groups, rows) } } }
+    run_program(mut e, p.levels, b.levels[run])
+    e.dispatch_indirect(c.sieve.copies, 0u32)
+    run_program(mut e, p.compact, b.compact[run])
+    e.dispatch_indirect(walk, 0u32)
+}
+
+fn Cuts.end_clumps(mut c: Cuts) {
+    let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
+    clumps.live = false
+    c.clumps = .Some(move clumps)
+}
+
+/// Workgroups that look at the placements before the walk.
+@inline
+fn Cuts.foresight(c: Cuts) -> u32 {
+    if c.slow { 0u32 } else { ((c.elements.len() + art.CLUSTER_BLOCK - 1u64) / art.CLUSTER_BLOCK).to_u32() }
+}
+
+/// Asks for the counters of this frame, by one of the three numbers from `request` on, and says by
+/// which. Nothing where three answers are still on their way: a picture never waits for one.
+/// Answers go to `Cuts.hear`.
+pub fn Cuts.schedule(mut c: Cuts, mut e: pe_gpu_abi.CommandEncoder, request: u32) -> Option<u32> {
+    for slot in 0u64..CUT_RING {
+        if c.reading.busy[slot] { continue }
+        c.reading.busy[slot] = true
+        c.reading.asked[slot] = c.frame
+        c.reading.asked_casters[slot] = .None
+        let size = c.feedback.size.to_u32()
+        e.copy_buffer_to_buffer(c.feedback, 0u32, c.ring[slot], 0u32, size)
+        if c.casters is .Some(own) {
+            c.reading.asked_casters[slot] = .Some(own.made)
+            e.copy_buffer_to_buffer(own.feedback, 0u32, c.ring[slot], size, own.feedback.size.to_u32())
+        }
+        e.read_later(request + slot.to_u32(), c.ring[slot], 0u32, 2u32 * size)
+        return .Some(request + slot.to_u32())
+    }
+    c.reading.skipped += 1u64
+    .None
+}
+
+/// Bytes of an answer.
+@inline
+pub fn Cuts.answer_bytes(c: Cuts) -> u64 { 2u64 * c.feedback.size }
+
+/// Takes the answer to the question `slot`, 0 to 2, or nothing where the card failed to give one.
+/// A late answer cannot take the place of a newer one.
+pub fn Cuts.hear(mut c: Cuts, slot: u64, answer: [u8]) {
+    if !c.reading.busy[slot] { return }
+    c.reading.busy[slot] = false
+    if answer.len() < c.answer_bytes() {
+        c.reading.errors += 1u64
+        return
+    }
+    // The levels lie behind the pages.
+    c.reading.take_in(slot, answer, c.offsets.len() + c.kept.len())
+}
+
+/// Draws every placement of this frame, or only those of one style. The row of an instance has
+/// `stride` bytes in `instances`.
+pub fn Cuts.draw(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>) {
+    let (indices, draws) = c.latest()
+    e.set_index_buffer(indices, .U32, 0u32, 0u32)
+    for i in 0u64..c.elements.len() {
+        let .Some(instance) = c.elements[i].instance else { continue }
+        if style is .Some(only) { if only != c.elements[i].style { continue } }
+        e.set_vertex_buffer(0u32, instances, stride * instance, stride)
+        e.draw_indexed_indirect(draws, (i * CUT_COMMAND).to_u32())
+    }
+}
+
+/// Draws the clumps of one style that the second run found in sight after all.
+pub fn Cuts.draw_late(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: CutStyle) {
+    e.set_index_buffer(c.compacted, .U32, 0u32, 0u32)
+    // They stand behind the draws of the first run.
+    let after = c.commands.size / 2u64
+    for i in 0u64..c.elements.len() {
+        let .Some(instance) = c.elements[i].instance else { continue }
+        if c.elements[i].style != style || c.elements[i].apex.is_empty() { continue }
+        e.set_vertex_buffer(0u32, instances, stride * instance, stride)
+        e.draw_indexed_indirect(c.commands, (after + i * CUT_COMMAND).to_u32())
+    }
+}
+
+/// Whether a page is only handy: a cut says so, or the caller's `ahead` where no cut asks for it,
+/// and none missed it lately. Split views answer in turn, and one may need what the other does not.
+pub fn Cuts.handy(c: Cuts, page: u32, ahead: bool) -> bool {
+    let at = page.to_u64()
+    if CUT_FIELDS + at >= c.reading.latest.len() || at >= c.reading.missed.len() { return false }
+    let key = c.reading.latest[CUT_FIELDS + at]
+    let missed = c.reading.missed[at]
+    (key == CUT_SPARE || (key == 0u32 && ahead)) && (missed == 0u64 || missed + PAGE_HOLD <= c.reading.frame)
+}
+
+/// The pages that are missing, each with how much it is wanted. More is sooner.
+pub fn Cuts.demand(c: Cuts) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for p in c.pages {
+        let at = CUT_FIELDS + p.to_u64()
+        if at >= c.reading.latest.len() { continue }
+        let key = c.reading.latest[at]
+        if key > 0u32 && c.offsets[p.to_u64()][1u64] == 0u32 { out.push((key, p)) }
+    }
+    out
+}
+
+/// Triangles of the last cut that was read back.
+pub fn Cuts.triangles(c: Cuts) -> u64 {
+    if c.reading.latest.len() < CUT_FIELDS { return 0u64 }
+    (c.reading.latest[10u64].to_u64() + c.reading.latest[21u64].to_u64()) / 3u64
+}
+
+/// How the cut stands, for a report.
+@derive(Copy, Eq, Show)
+pub struct CutReport {
+    pub nodes: u64
+    pub placements: u64
+    pub drawn: u64
+    /// Nodes of placements that nothing draws
+    pub inactive: u64
+    pub room: CutRoom
+    pub moves: u32
+    pub moving: bool
+    pub pages: u64
+    pub resident: u64
+    pub frame: u64
+    pub feedback_frame: u64
+    pub latest: Option<CutCounts>
+    /// Pages that the last cut missed, asked for and needed
+    pub page_misses: u64
+    pub requested: u64
+    pub needed_pages: u64
+    pub peak_error: f32
+    pub peak_missing_error: f32
+    pub substitutions: u64
+    pub invalid_ranges: u64
+    pub feedback_samples: u64
+    pub skipped: u64
+    pub failed: u64
+    pub buffer_bytes: u64
+    pub index_capacity: u64
+    pub output_limit: u64
+    pub whole_cut: u64
+    pub floors: u64
+    pub apexes: u64
+    pub error_scale: f32
+    /// Whether the output made the scale grow, and not the pool. Only while it is above 1.
+    pub scale_for_output: Option<bool>
+    pub kept_levels: u64
+    pub kept_indices: u64
+    pub kept_room: u64
+    pub clumps: u64
+    pub clump_room: u64
+    pub skinned: u64
+    pub skinned_on_card: bool
+    pub casters: Option<CasterReport>
+}
+
+pub fn Cuts.report(c: Cuts) -> CutReport {
+    let s = c.reading.latest
+    let there = 0u64
+    let misses = 0u64
+    let requested = 0u64
+    let needed = 0u64
+    let marks = CUT_FIELDS + c.offsets.len() + c.kept.len()
+    for p in c.pages {
+        let at = p.to_u64()
+        if c.offsets[at][1u64] != 0u32 { there += 1u64 }
+        if s.len() <= marks + at { continue }
+        let key = s[CUT_FIELDS + at]
+        if key != 0u32 { requested += 1u64 }
+        if key >= 0x80000000u32 { misses += 1u64 }
+        if s[marks + at] != 0u32 { needed += 1u64 }
+    }
+    let drawn = 0u64
+    let inactive = 0u64
+    let apexes = 0u64
+    let skinned = 0u64
+    for i in 0u64..c.elements.len() {
+        if c.elements[i].instance.is_some() { drawn += 1u64 } else { inactive += c.elements[i].nodes[1u64].to_u64() }
+        if !c.elements[i].apex.is_empty() { apexes += 1u64 }
+        if c.elements[i].skinned { skinned += 1u64 }
+    }
+    let held = c.kept.held()
+    CutReport {
+        nodes: c.nodes_end, placements: c.elements.len(), drawn, inactive, room: c.room, moves: c.moves, moving: c.moving.is_some()
+        pages: c.pages.len(), resident: there, frame: c.frame, feedback_frame: c.reading.frame, latest: cut_counts(s)
+        page_misses: misses, requested, needed_pages: needed, peak_error: c.reading.peak, peak_missing_error: c.reading.peak_miss
+        substitutions: c.reading.misses, invalid_ranges: c.reading.cumulative, feedback_samples: c.reading.samples, skipped: c.reading.skipped
+        failed: c.reading.errors, buffer_bytes: c.bytes, index_capacity: c.output, output_limit: c.cap, whole_cut: c.sizing.whole, floors: c.sizing.floors
+        apexes, error_scale: c.scale(), scale_for_output: if c.scale() > 1.0f32 { .Some(c.valve.full_output) } else { .None }
+        kept_levels: held.0, kept_indices: held.1, kept_room: c.kept.room
+        clumps: if c.clumps is .Some(own) { own.held() } else { 0u64 }, clump_room: if c.clumps is .Some(own) { own.room } else { 0u64 }
+        skinned, skinned_on_card: c.skins.is_some(), casters: c.casters_report()
+    }
+}
+
+/// Gives back everything that the card holds for the cut.
+pub fn Cuts.give_back(mut c: Cuts, mut k: Keeper) {
+    c.unbind(mut k)
+    for b in ([c.nodes, c.blocks, c.placements, c.addresses, c.status, c.commands, c.compacted, c.sw_queue, c.feedback, c.floors, c.grants, c.ring[0u64], c.ring[1u64], c.ring[2u64]]) { k.release_buffer(.Geometry, b) }
+    if c.again is .Some(a) {
+        k.release_buffer(.Geometry, a.indices)
+        k.release_buffer(.Geometry, a.draws)
+    }
+    c.again = .None
+    if c.skins is .Some(own) { for b in ([own.rest_nodes, own.bone_ranges, own.node_bones, own.skin_meta]) { k.release_buffer(.Geometry, b) } }
+    c.skins = .None
+    if c.casters is .Some(own) { own.give_back(mut k) }
+    c.casters = .None
+    if c.clumps is .Some(own) { own.give_back(mut k) }
+    c.clumps = .None
+    c.sieve.give_back(mut k)
+}

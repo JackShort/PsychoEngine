@@ -1,0 +1,358 @@
+/// The cut that the cascades of the sun and the shadows of lamps draw. It is made in the frames
+/// that redraw one of them, before the cut of the camera, and shares its tables. Where the camera
+/// sees a surface the two choose alike, so no surface stands in the shadow of a coarser copy of
+/// itself. The rest may be coarser, and gives way first when the page pool or the room for the cut
+/// is full: nothing here ever costs the camera's own cut any detail.
+///
+/// Port of `crates/render/src/cut_casters.rs`.
+namespace pe_render
+
+/// A clustered placement in reach of a shadow map.
+@derive(Copy)
+pub struct CutCast {
+    pub job: u64
+    /// Whether a map is drawn from it in this frame. The others keep the depth that they have, and
+    /// with it the pages that they were drawn from.
+    pub drawn: bool
+    pub matrix: pe_math.Mat4
+    pub wind: bool
+}
+
+/// How many times the camera's pixel limit the surface of a caster may be off where the camera
+/// does not see it. Only its shadow shows there. The valve of the casters widens it.
+priv const CAST_UNSEEN: f32 = 4.0f32
+/// Of the page requests of the camera all lie above it, of those of the casters none.
+priv const CAST_BEHIND: u32 = 1u32 << 29u32
+
+/// Whether a page request, by its priority, is the camera's own.
+@inline
+pub fn cut_for_camera(priority: u32) -> bool { priority >= CAST_BEHIND }
+
+/// What the camera asks of a page once the casters have asked for it too. Pages that only they
+/// miss come after every page that the camera misses.
+@inline
+priv fn asked_of(camera: u32, casters: u32) -> u32 {
+    if camera <= CUT_SPARE && casters > CUT_SPARE { std.num.max((casters & 0x7fff_ffffu32) >> 2u32, CUT_SPARE + 1u32) } else { camera }
+}
+
+@derive(Copy)
+priv struct CasterBound {
+    foresee: pe_gpu_abi.BindGroup
+    sift: pe_gpu_abi.BindGroup
+    assess: pe_gpu_abi.BindGroup
+    judge: pe_gpu_abi.BindGroup
+    rank: pe_gpu_abi.BindGroup
+    allocate: pe_gpu_abi.BindGroup
+    levels: pe_gpu_abi.BindGroup
+    compact: pe_gpu_abi.BindGroup
+    poses: Option<CutPoses>
+}
+
+struct CutCasters {
+    status: pe_gpu_abi.Buffer
+    grants: pe_gpu_abi.Buffer
+    placements: pe_gpu_abi.Buffer
+    /// Laid out as that of the camera. It stays as the last cut left it, since the cascades drawn
+    /// then are still in use.
+    feedback: pe_gpu_abi.Buffer
+    /// Their own, so that the shadows can be drawn after the cut of the camera
+    commands: pe_gpu_abi.Buffer
+    /// The camera's output twice, for what it sees and for what only shadows show, and a floor for
+    /// every placement beside it
+    compacted: pe_gpu_abi.Buffer
+    /// Indices of levels in front of it. See `CutKept`.
+    front: u64
+    valve: CutValve
+    /// The frame of the last cut
+    made: u64 = 0u64
+    upload: Vec<CutPlacement> = []
+    walk: CutWalk = CutWalk {}
+    sieve: CutSieve
+    bound: Option<CasterBound> = .None
+    leases: Vec<gpu.ResourceId> = []
+    /// Whether this frame draws a cascade from the cut
+    due: bool = false
+    /// Frames since anything clustered cast into a cascade
+    idle: u32 = 0u32
+}
+
+/// What fits into one binding.
+priv fn casters_most(c: Cuts) -> u64 { c.bounds.binding / 4u64 - c.kept.room }
+
+/// Indices that the output should hold.
+priv fn casters_want(c: Cuts) -> u64 {
+    std.num.max(std.num.min(std.num.min(2u64 * c.cap + c.sizing.floors, c.sizing.whole), casters_most(c)), c.cap)
+}
+
+fn CutCasters.new(mut k: Keeper, c: Cuts, valve: CutValve) -> CutCasters fails { KeepError, pe_gpu_abi.AbiError } {
+    CutCasters {
+        status: k.buffer(.Geometry, "caster cut decisions", c.status.size, CUT_TABLE)?
+        grants: k.buffer(.Geometry, "caster output grants", c.grants.size, CUT_TABLE)?
+        placements: k.buffer(.Geometry, "caster transforms", c.placements.size, gpu.BUF_STORAGE)?
+        feedback: k.buffer(.Geometry, "caster demand", c.feedback.size, CUT_TABLE)?
+        commands: k.buffer(.Geometry, "caster indexed indirect", c.commands.size, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC)?
+        // More than that, since cells of a large world come and go, and houses break.
+        compacted: k.buffer(.Geometry, "caster cluster indices", (c.kept.room + roomy(casters_want(c), 1u64 << 16u64, casters_most(c))) * 4u64, gpu.BUF_STORAGE | gpu.BUF_INDEX | gpu.BUF_COPY_SRC)?
+        front: c.kept.room, valve, sieve: CutSieve.new(mut k, c.kept.room)?
+    }
+}
+
+/// Indices that a cut may draw.
+@inline
+priv fn CutCasters.holds(s: CutCasters, cap: u64, floors: u64) -> u64 { std.num.min(2u64 * cap + floors, s.compacted.size / 4u64 - s.front) }
+
+/// What all casters in reach want of that room, by the last cut read back.
+fn CutCasters.fills(s: CutCasters, read: Vec<u32>, cap: u64, sizing: CutSizing) -> f32 {
+    let room = s.holds(cap, sizing.floors)
+    // Room for every whole cut cannot fill, however small it is.
+    if read.len() < CUT_FIELDS || room >= sizing.whole { 0.0f32 } else { read[CUT_ASKED].to_f32() / pe_math.f32_max(room.to_f32(), 1.0f32) }
+}
+
+priv fn CutCasters.fits(s: CutCasters, c: Cuts) -> bool {
+    s.status.size == c.status.size && s.placements.size == c.placements.size && s.commands.size == c.commands.size && s.feedback.size == c.feedback.size
+        && s.front == c.kept.room && s.compacted.size / 4u64 - s.front >= casters_want(c)
+}
+
+fn CutCasters.bytes(s: CutCasters) -> u64 {
+    s.status.size + s.grants.size + s.placements.size + s.feedback.size + s.commands.size + s.compacted.size + s.sieve.bytes()
+}
+
+fn CutCasters.unbind(mut s: CutCasters, mut k: Keeper) {
+    k.let_go(s.leases)
+    s.leases.clear()
+    s.bound = .None
+}
+
+fn CutCasters.give_back(s: CutCasters, mut k: Keeper) {
+    k.let_go(s.leases)
+    for b in ([s.status, s.grants, s.placements, s.feedback, s.commands, s.compacted]) { k.release_buffer(.Geometry, b) }
+    s.sieve.give_back(mut k)
+}
+
+// ---------------------------------------------------------------------------
+// When the shadows follow
+// ---------------------------------------------------------------------------
+
+/// What the cut of the camera depends on: the camera, the scales of both valves and the pages that
+/// there are.
+@derive(Copy)
+struct CutLook {
+    camera: pe_math.Mat4 = pe_math.Mat4.zero()
+    detail: [u32; 3] = [0u32; 3]
+}
+
+priv fn steady(a: pe_math.Vec4, b: pe_math.Vec4) -> bool {
+    let off = pe_math.f32_max(pe_math.f32_max(std.f32.abs(a.x - b.x), std.f32.abs(a.y - b.y)), pe_math.f32_max(std.f32.abs(a.z - b.z), std.f32.abs(a.w - b.w)))
+    let size = pe_math.f32_max(pe_math.f32_max(std.f32.abs(a.x), std.f32.abs(a.y)), pe_math.f32_max(std.f32.abs(a.z), std.f32.abs(a.w)))
+    off <= 4e-6f32 * size
+}
+
+/// A camera at rest is still off by a few last digits from frame to frame, as it is blended between
+/// two ticks that agree.
+priv fn CutLook.same(a: CutLook, b: CutLook) -> bool {
+    a.detail == b.detail && steady(a.camera.x_axis, b.camera.x_axis) && steady(a.camera.y_axis, b.camera.y_axis)
+        && steady(a.camera.z_axis, b.camera.z_axis) && steady(a.camera.w_axis, b.camera.w_axis)
+}
+
+/// Which cut the shadows should be drawn from, and whether the picture rests.
+@derive(Copy, Eq, Show)
+pub struct CutTurn { pub turn: u64, pub rests: bool }
+
+/// When the kept cascades are drawn anew because the camera chose other detail.
+struct CutPace {
+    /// That of the last frame
+    last: CutLook = CutLook {}
+    /// The one that the cascades were last told to follow, and when
+    drawn: CutLook = CutLook {}
+    at: u64 = 0u64
+    turn: u64 = 0u64
+}
+
+/// Frames between two turns while the choice keeps changing.
+priv const PACE_WAIT: u64 = 8u64
+
+/// The turn that the shadows should be drawn at. It moves on once the picture rests, and now and
+/// then before that.
+fn CutPace.turn_at(mut p: CutPace, look: CutLook, frame: u64) -> CutTurn {
+    let rests = p.last.same(look)
+    p.last = look
+    if !look.same(p.drawn) && (rests || frame >= p.at + PACE_WAIT) {
+        p.drawn = look
+        p.at = frame
+        p.turn += 1u64
+    }
+    CutTurn { turn: p.turn, rests }
+}
+
+/// Which cut the casters should be drawn from. `camera` is that of the picture without its jitter.
+pub fn Cuts.turn(mut c: Cuts, camera: pe_math.Mat4) -> CutTurn {
+    let unseen = if c.casters is .Some(own) { own.valve.scale } else { 1.0f32 }
+    c.pace.turn_at(CutLook { camera, detail: [std.f32.to_bits(c.scale()), std.f32.to_bits(unseen), (c.version & 0xffff_ffffu64).to_u32()] }, c.frame)
+}
+
+// ---------------------------------------------------------------------------
+// The cut
+// ---------------------------------------------------------------------------
+
+/// Hands over all that is in reach of a shadow map, after `prepare`.
+pub fn Cuts.cast(mut c: Cuts, mut k: Keeper, casts: [CutCast]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let due = false
+    for one in casts { if one.drawn { due = true } }
+    let taken = std.mem.take(mut c.casters)
+    if !due && taken.is_none() { return }
+    let fits = if taken is .Some(own) { own.fits(c) } else { false }
+    if !fits {
+        let valve = if taken is .Some(own) { own.valve } else { CutValve {} }
+        if taken is .Some(own) { own.give_back(mut k) }
+        let made = CutCasters.new(mut k, c, valve)?
+        c.kept.carry(mut k, c.compacted, made.compacted)?
+        c.casters = .Some(move made)
+        c.bytes = c.weigh()
+        taken = std.mem.take(mut c.casters)
+    }
+    let .Some(s) = move taken else { return }
+    s.idle = if casts.len() == 0u64 { std.num.min(s.idle, 0xffff_fffeu32) + 1u32 } else { 0u32 }
+    s.due = due
+    if due {
+        s.made = c.frame
+        let room = s.holds(c.cap, c.sizing.floors).to_u32()
+        // Sixteenths, above the flags. See `loose` in refinement.wgsl.
+        let flags = 1u32 | 16u32 | (CAST_UNSEEN * s.valve.scale * 16.0f32).to_u32() << 8u32
+        let scale = std.f32.to_bits(c.valve.scale)
+        let limit = std.f32.to_bits(c.pixels)
+        let rows = c.elements.len()
+        s.upload.clear()
+        s.upload.reserve(rows)
+        for i in 0u64..rows {
+            let nodes = c.elements[i].nodes
+            s.upload.push(CutPlacement { control: [room, 0u32, 0u32, limit], span: [nodes[0u64], nodes[1u64], c.elements[i].capacity, scale] })
+        }
+        for one in casts {
+            if one.job >= rows { continue }
+            s.upload[one.job].row = matrix_rows(one.matrix)
+            s.upload[one.job].control = [
+                room, flags | (if c.prototype || one.wind { 2u32 } else { 0u32 }) | (if one.drawn { 0u32 } else { 32u32 })
+                std.f32.to_bits(cut_stretch(one.matrix)), limit
+            ]
+        }
+        if rows > 0u64 { k.dev.queue_write_buffer(s.placements, 0u32, std.pod.vec_as_bytes<CutPlacement>(s.upload))? }
+        let places = c.places()
+        let walk = std.mem.replace(mut s.walk, CutWalk {})
+        walk.plan(rows, places, |row: u64| -> CutPart {
+            CutPart { nodes: c.elements[row].nodes, live: s.upload[row].control[1u64] != 0u32, posed: c.elements[row].posed() }
+        })
+        walk.write(mut k.dev, s.status, places)?
+        s.walk = move walk
+    }
+    c.casters = .Some(move s)
+}
+
+pub fn Cuts.has_casters(c: Cuts) -> bool { c.casters.is_some() }
+
+/// Whether this frame draws a cascade from the cut.
+pub fn Cuts.casts(c: Cuts) -> bool { if c.casters is .Some(own) { own.due } else { false } }
+
+priv fn Cuts.bind_casters(c: Cuts, mut k: Keeper, mut s: CutCasters, from: CutSources) -> CasterBound fails { pe_gpu_abi.AbiError } {
+    if s.bound is .Some(b) { return b }
+    let leases = std.mem.take(mut s.leases)
+    let p = c.programs
+    let front = s.front * 4u64
+    let poses: Option<CutPoses> = .None
+    if c.skins is .Some(own) { if from.joints is .Some(joints) { poses = .Some(own.bind(mut k.dev, mut leases, joints, c.nodes, s.status, c.floors)?) } }
+    let bound = CasterBound {
+        foresee: bind_cut(mut k.dev, mut leases, p.foresee, [whole(0u32, from.uniform), whole(2u32, s.placements), whole(3u32, c.addresses), whole(11u32, c.floors), whole(12u32, s.grants)])?
+        sift: bind_cut(mut k.dev, mut leases, p.sift, s.sieve.list(from.uniform, c.nodes, c.blocks, s.placements, s.status, s.grants, c.floors))?
+        assess: bind_cut(mut k.dev, mut leases, p.casters, [
+            whole(0u32, from.uniform), whole(1u32, c.nodes), whole(2u32, s.placements), whole(3u32, c.addresses), whole(4u32, s.status), whole(12u32, s.grants), whole(14u32, c.status)
+        ])?
+        judge: bind_cut(mut k.dev, mut leases, p.judge, [whole(1u32, c.nodes), whole(4u32, s.status)])?
+        rank: bind_cut(mut k.dev, mut leases, p.rank, [
+            whole(0u32, from.uniform), whole(1u32, c.nodes), whole(2u32, s.placements), whole(3u32, c.addresses)
+            whole(4u32, s.status), whole(9u32, s.feedback), whole(11u32, c.floors), whole(12u32, s.grants)
+        ])?
+        allocate: bind_cut(mut k.dev, mut leases, p.allocate, [
+            whole(2u32, s.placements), behind(7u32, s.compacted, front), whole(8u32, s.commands), whole(9u32, s.feedback)
+            whole(11u32, c.floors), whole(12u32, s.grants), whole(18u32, s.sieve.copies)
+        ])?
+        levels: bind_cut(mut k.dev, mut leases, p.levels, [whole(6u32, from.indices), behind(7u32, s.compacted, front), whole(12u32, s.grants)])?
+        compact: bind_cut(mut k.dev, mut leases, p.compact, [
+            whole(1u32, c.nodes), whole(3u32, c.addresses), whole(4u32, s.status), whole(6u32, from.indices)
+            behind(7u32, s.compacted, front), whole(9u32, s.feedback), whole(12u32, s.grants), whole(13u32, c.sw_queue)
+        ])?
+        poses
+    }
+    s.leases = move leases
+    s.bound = .Some(bound)
+    bound
+}
+
+/// Makes the cut of the casters, in a pass of its own that `clock` times. The passes that draw it
+/// follow.
+pub fn Cuts.encode_casters(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, from: CutSources, clock: Option<pe_gpu_abi.PassClock>) fails { KeepError, pe_gpu_abi.AbiError } {
+    c.unpack(mut k, mut e, from.indices)?
+    let .Some(s) = std.mem.take(mut c.casters) else { return }
+    if s.due {
+        let b = c.bind_casters(mut k, mut s, from)?
+        let p = c.programs
+        let walk = s.sieve.groups
+        let rows = c.elements.len()
+        e.clear_buffer(s.feedback, 0u32, 0u32)
+        s.sieve.clear(mut e, s.status, c.places())
+        e.begin_wide_compute("cut casters", clock)
+        if c.skins is .Some(own) { if b.poses is .Some(poses) { own.pose_roots(mut e, poses, s.walk.posed(), rows) } }
+        run_program(mut e, p.foresee, b.foresee)
+        e.dispatch_workgroups(c.foresight(), 1u32, 1u32)
+        run_program(mut e, p.sift, b.sift)
+        let groups = s.walk.groups()
+        e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+        if c.skins is .Some(own) { if b.poses is .Some(poses) { own.pose_rest(mut e, poses, walk) } }
+        run_program(mut e, p.casters, b.assess)
+        e.dispatch_indirect(walk, 0u32)
+        run_program(mut e, p.judge, b.judge)
+        e.dispatch_indirect(walk, 0u32)
+        run_program(mut e, p.rank, b.rank)
+        e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+        run_program(mut e, p.allocate, b.allocate)
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        run_program(mut e, p.levels, b.levels)
+        e.dispatch_indirect(s.sieve.copies, 0u32)
+        run_program(mut e, p.compact, b.compact)
+        e.dispatch_indirect(walk, 0u32)
+        e.end_compute_pass()
+    } else if s.idle > 8u32 {
+        // The slowest cascade waits a few frames for its turn. After that no cascade holds a
+        // shadow of these, and their pages may go.
+        e.clear_buffer(s.feedback, 0u32, 0u32)
+    }
+    c.casters = .Some(move s)
+}
+
+/// A caster and the row of its instance.
+@derive(Copy, Eq, Show)
+pub struct CastDraw { pub job: u64, pub instance: u32 }
+
+/// Draws casters of the cut. `ids` holds a word for each instance.
+pub fn Cuts.draw_casters(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, ids: pe_gpu_abi.Buffer, casters: [CastDraw]) {
+    if c.casters is .Some(own) {
+        e.set_index_buffer(own.compacted, .U32, 0u32, 0u32)
+        for d in casters {
+            e.set_vertex_buffer(0u32, ids, d.instance * 4u32, 4u32)
+            e.draw_indexed_indirect(own.commands, (d.job * CUT_COMMAND).to_u32())
+        }
+    }
+}
+
+/// Triangles of the last cut that was read back.
+pub fn Cuts.caster_triangles(c: Cuts) -> u64 { if c.reading.casters.len() > 10u64 { c.reading.casters[10u64].to_u64() / 3u64 } else { 0u64 } }
+
+/// How the cut of the casters stands, for a report.
+@derive(Copy, Eq, Show)
+pub struct CasterReport { pub turn: u64, pub drawn: bool, pub unseen_scale: f32, pub crowd: f32, pub counts: CutCounts, pub buffer_bytes: u64 }
+
+fn Cuts.casters_report(c: Cuts) -> Option<CasterReport> {
+    if c.casters is .Some(own) {
+        let counts = cut_counts(c.reading.casters)?
+        return .Some(CasterReport { turn: c.pace.turn, drawn: own.due, unseen_scale: CAST_UNSEEN * own.valve.scale, crowd: c.crowd[1u64], counts, buffer_bytes: own.bytes() })
+    }
+    .None
+}
