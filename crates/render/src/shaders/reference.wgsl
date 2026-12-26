@@ -57,19 +57,8 @@ struct ReferenceHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool}
 fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
     var h=ReferenceHit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false);
     let traced=f.mesh.y>0u;
-    if f.trail.w<.5&&d.y<-.003{
-        let t=(floor_at(o.xz)-o.y)/d.y;
-        let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
-        if t2>.012&&t2<h.t&&!floor_open(o.xz+d.xz*t2){
-           h.t=t2;h.albedo=plain_ground(o+d*t2);
-           if f.ground_layers[0].x!=0u||floor_streamed(){
-               let pos=o.xz+d.xz*t2;
-               h.albedo=ground_reflectance(pos);
-               let k=vec2f(.5,0.);
-               h.n=normalize(vec3f(floor_at(pos-k.xy)-floor_at(pos+k.xy),1.,floor_at(pos-k.yx)-floor_at(pos+k.yx)));
-           }
-        }
-    }
+    let soil=ground_hit(o,d,range);
+    if soil.t<range{h.t=soil.t;h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
     var i=0u;
     loop{

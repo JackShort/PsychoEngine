@@ -83,6 +83,19 @@ fn lobe_response(v:vec3f,l:vec3f,a:f32)->f32{
     let sl=v.z*sqrt(l.z*l.z*(1.-a2)+a2);
     return lobe_spread(h.z,a2)*.5*l.z/max(1e-7,sv+sl);
 }
+// The share of the reflection that the box probes give, as `local_environment`
+// in main.wgsl weighs them.
+fn boxes_cover(p:vec3f)->f32{
+    var total=0.;
+    if f.settings.w==3u{return total;}
+    for(var j=0u;j<f.reflection_counts.x;j++){
+        let b=f.reflections[j];
+        let border=b.extent_gain.xyz-abs(p-b.center_fade.xyz);
+        let wall=min(border.x,min(border.y,border.z));
+        if wall>0.{total+=smoothstep(0.,b.center_fade.w,wall)*b.extent_gain.w;}
+    }
+    return min(1.,total);
+}
 struct ScreenHit{rgb:vec3f,sure:f32,t:f32}
 fn march_screen(p:vec3f,dir:vec3f,jitter:f32)->ScreenHit{
     var before=0.;
@@ -151,15 +164,18 @@ fn glossy_trace(@builtin(global_invocation_id) id:vec3u){
     var t=screen.t;
     let reach=f.mesh_reach.x;
     if screen.sure<.95&&mesh_enabled(MESH_REFLECTIONS){
-        let start=p+ground*.03;
-        let hit=mesh_trace(start,way,.002,reach,u32(f.mesh_reach.w),false);
-        if hit.t<reach{
-            let share=(1.-screen.sure)*(1.-smoothstep(.75*reach,reach,hit.t));
-            // The back of a closed surface faces its own inside, which is dark.
-            if hit.front{rgb+=mesh_radiance(start+way*hit.t,hit.n,hit.albedo,hit.emission)*share;}
-            cover+=share;
-            if screen.sure<.5{t=hit.t;}
-        }else if screen.sure<.5{t=reach;}
+        let left=1.-screen.sure;
+        let met=mirrored(p+ground*.03,way,reach);
+        rgb+=met.rgb*left;
+        cover+=met.share*left;
+        if screen.sure<.5{t=min(met.t,reach);}
+        // Box probes have a picture of what lies past that.
+        let past=left*(1.-met.share)*(1.-boxes_cover(p));
+        if past>0.{
+            let held=specular_at(px);
+            rgb+=open_light(way,0.,held.light/max(held.weight,vec3f(.004)))*past;
+            cover+=past;
+        }
     }
     if t<=0.{t=max(1.,reach);}
     textureStore(hits_out,half,vec4f(rgb,cover));
@@ -273,7 +289,7 @@ fn glossy_settle(@builtin(global_invocation_id) id:vec3u){
     return vec4f(f32((i<<1u)&2u)*2.-1.,1.-f32(i&2u)*2.,0.,1.);
 }
 // What the hits change about the pixel's colour. Where they cover nothing,
-// the sky and the probes stay.
+// the probes stay.
 @fragment fn glossy_apply(@builtin(position) pos:vec4f)->@location(0) vec4f{
     let px=vec2i(pos.xy);
     let note=noted(px);

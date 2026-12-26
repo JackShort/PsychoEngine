@@ -19,9 +19,12 @@ pub(super) const WIDE_STEP: f32 = 5.;
 const ROWS: usize = 8;
 
 /// Taken from the height of a sample whose cell of ground is missing. The
-/// probes add it back (`floor_sample` in probes.wgsl), so heights beside a
+/// rays add it back (`floor_sample` in trace.wgsl), so heights beside a
 /// hole stay true and no slope appears in front of the walls below it.
 const OPEN_GROUND: f32 = 65536.;
+/// Where the samples begin in the light list, in words. Match `FLOOR_WORDS` in
+/// trace.wgsl.
+pub(super) const FIRST: usize = super::clusters::WORDS + crate::decals::WORDS + crate::shadows::OVERFLOW_WORDS;
 
 pub(super) struct Part {
     pub offset: usize,
@@ -245,10 +248,13 @@ impl Relief {
             }
             return false;
         }
-        // Nowhere, so that both are taken anew.
+        self.forget();
+        before.is_some()
+    }
+    /// The squares lie nowhere, so that both are taken anew.
+    pub fn forget(&mut self) {
         (self.near, self.wide) = ([f32::INFINITY; 2], [f32::INFINITY; 2]);
         self.next = [None, None];
-        before.is_some()
     }
     /// Move the squares after `focus` and answer with what to upload. `now`
     /// takes all rows at once, for a film or the first frame.
@@ -318,6 +324,13 @@ mod tests {
         assert_eq!(with_shares.len(), 4 * CELLS);
         assert_eq!(&with_shares[..2 * CELLS], &bare[..2 * CELLS]);
         assert!(with_shares[2 * CELLS..].iter().zip(&bare[2 * CELLS..]).all(|(a, b)| *a as u32 & 31 == *b as u32));
+    }
+    #[test]
+    fn the_shaders_find_the_ground_behind_the_light_list() {
+        let shader = include_str!("../shaders/trace.wgsl");
+        for line in [format!("const FLOOR_WORDS:u32={FIRST}u;"), format!("const FLOOR_CELLS:u32={CELLS}u;")] {
+            assert!(shader.contains(&line), "{line}");
+        }
     }
     #[test]
     fn a_walk_moves_the_wide_square_over_several_frames_and_a_jump_at_once() {

@@ -28,9 +28,9 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
 | Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
 | Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
-| Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
-| Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
-| Glossy reflections `glossy_trace` | 8 | 3 | 4 | 2 | 3 | 44,032 B |
+| Probe update (web) | 6 | 3 | 6 | 1 | 3 | 44,032 B |
+| Probe update (native, ray queries) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
+| Glossy reflections `glossy_trace` | 10 | 3 | 4 | 2 | 3 | 44,032 B |
 | Glossy reflections `glossy_filter` / `glossy_settle` / `glossy_apply` | 4 / 6 / 4 | 0 / 1 / 0 | 0 | 1 / 1 / 0 | 1 | 11,440 B |
 | Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
 | Image formation `compose_lit` (separated SSR + SSGI) | 15 | 3 | 5 | 0 | 3 | 44,032 B |
@@ -91,7 +91,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 16 | `oe_mat_params` | storage | Packed custom Master Material named parameter table. Grows with what a frame shows | 16 B a row, from 32 KiB | programmable custom Masters only (`custom_gbuf_model`, custom vertex/mask/forward); 0 in base `main.wgsl` |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
-| 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS) | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
+| 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS), followed by decals, shadow views and the heights of the ground | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
 | 32 | `local_radiance` | Cube array (`storage 2D array` in probes) | Hardware reflection probe cubemap array, up to 64 probes (42 on 256-layer devices), six layers a box. While [baked light](baked-light.md) holds, the cubes of the bake with their rougher levels | 18² (8²) × 8 B a face | probes write it as 2D array, live |
 | 33, 34 | `local_depth`, `local_filter` | depth array, comparison sampler | The local shadow atlas | up to 4096² (2048², 1024²) × 4 B | probes, compose, medium, live, contact (34), `particles/particle` with `sceneLight` |
 | 35, 36 | `tile_1024`, `tile_2048` | 2D arrays | 1K and 2K material detail (detail.rs) | per project | coverage |
@@ -107,12 +107,12 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (`vis_resolve`) or Phase 3 custom-material thin G-buffer (`custom_resolve`; 32 B/sample, lazy, 0 new binding slots) | internal × 16 B each (lazy) | `vis_resolve`, `custom_resolve` |
 | 52, 53 | `rtt_targets`, `rtt_sampler` | 2D array, sampler | Live RenderTarget camera atlas (optical scopes, monitors, mirrors), linked dynamically only when RTT views are active | per project (lazy) | forward shaded passes (`+rtt`) only; 0 non-forward passes |
 | 54, 55 | `land`, `land_maps` | storage, 2D array | A landscape’s heights and holes with its settings, and its maps of normals, paths, sand and painted weights | 4 B a corner; up to 2,048² (1,024²) × 4 B × 2 with mips | the ground’s own entry points (`land_*`) only |
-| 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
+| 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (7/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
 | 60 | `model_words` | storage | The [packed vertices](packed-geometry.md) of all models | about 12 to 20 B a vertex | model vertex stages, visbuffer raster and unpack, pictures of distant models |
 | 61, 62 | `baked_uv`, `baked_atlas` | storage, 2D array | Where each vertex of a lit part lies in the atlas of [baked light](baked-light.md), and the atlas | 4 B a vertex; 4 B × 4 layers (2 with `shared`) a texel | `visual_lit` (61) and the surface programs of a level with a bake (62) only |
 | 63 | `baked_probes` | storage | The probes that a bake left through the air of its level, for what moves in it | 64 B a probe, up to 32,768 | the surface programs, `vis_resolve` and `custom_resolve` of a level with a bake only |
 
-Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
+Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` uses 7/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
 
 ### Indirect MRT, separated SSR & SSGI, and presentation compute passes
 
@@ -128,12 +128,13 @@ Every change keeps each value the shaders read. The fixtures read the same value
 - **The near and far sun cascades share one texture.** They were two 2D depth textures of the same size and format, which cinema.rs always replaces together. They are now the two layers of one array at binding 39, or 8 in image formation, and the shaders choose a layer where they chose a texture. A comparison sample of an array layer filters exactly as one of a 2D texture. The cascade draws and plugin passes still see each layer as an image of its own, so the plugin inputs `oe_shadow_a` and `oe_shadow_b` are unchanged. This saves a texture in the forward, probe, image formation, medium and diagnostic passes. It costs about 20 µs of GPU time a frame in the lighting depth scene, and the cost comes from sampling through the array view. The same two layers sampled as two 2D views cost nothing, but they take two bindings. The distant array keeps its own texture, because a film can raise the near and far cascades to 4096 texels while the distant cascades stay at the profile's size.
 - **A shadow view packs its tile into one word.** A view held a 16-byte atlas rectangle and a texel count. Tiles and the atlas edge are powers of two, and each tile's origin is a multiple of its own size. So the origin in 16-texel steps and the base-two logarithms of the two edges fit in 32 bits. The shader rebuilds the rectangle by multiplying by a power of two, which is exact: `shadows::View::rect` rebuilds it the same way, and a test checks it bit for bit against the old division. A view falls from 96 to 80 bytes, and the 512 views from 49,152 to 40,960.
 - **The constant lamp tables have their own uniform.** The 9,216-byte area highlight table and the 128 bytes of profile gains were written once at the end of the book. They now sit in a uniform of their own at binding 46. The book holds only what frames upload: 44,032 bytes, 67 % of a binding. The tables take 14 %, which leaves room for more tables. The extra binding costs about 12 µs a frame in the lighting depth scene.
+- **The ground heights lie behind the light list.** They had a storage buffer that only the probe update bound. Now the lists of lamps, decals and shadow views share theirs (29) with them, so every pass with lamps can meet the ground: [reflections](mesh-tracing.md#where-a-ray-meets-no-model) do. The probe update binds one buffer less.
 - **The virtual page table is a storage buffer.** The shader only loaded whole 32-bit entries from its R32Uint texture. A buffer that starts with the table's width holds the same entries, so the tile cache is now the only texture the tiles add. It costs a storage buffer in the forward and coverage passes, where 5 and 1 of 8 are now in use.
 
 ## Headroom left
 
-- **Probe updates use all 8 storage buffers with ray queries.** A new storage buffer there needs another one to go first. The terrain heights (9) and the list of probes to update (10) are both 32-bit arrays that only this pass reads, so one buffer could hold both.
-- **The light profiles could leave the texture budget.** They are read by texel loads, so a storage buffer of packed RGBA8 texels with a 256-entry sRGB table would give the same values, provided the table matches the GPU's own sRGB decode. That would free a texture in every lit pass. It would also take a storage buffer from probe updates, which have none to spare.
+- **Probe updates use 7 of 8 storage buffers with ray queries.** The list of probes to update (10) is a 32-bit array that only this pass reads. It could move behind the light list (29), as the ground heights did.
+- **The light profiles could leave the texture budget.** They are read by texel loads, so a storage buffer of packed RGBA8 texels with a 256-entry sRGB table would give the same values, provided the table matches the GPU's own sRGB decode. That would free a texture in every lit pass. It would also take the last storage buffer that probe updates have to spare.
 - **Two sampler pairs are one object each.** Bindings 3 and 34 both hold the comparison filter, and 9 and 23 both hold the repeating filter. One binding each would free two sampler slots. With 6 of 16 in use at most, samplers are not short.
 - **Merging sun cascades further needs one size.** The distant array could take the near and far layers only if a film rendered its distant cascades at the film's size. That would change film output.
 

@@ -1,64 +1,10 @@
 // Stackless BVH. Interior nodes store their escape index, leaves carry material and emission.
 @group(0) @binding(7) var<storage,read_write> next_field:array<Probe>;
-@group(0) @binding(9) var<storage,read> floor_samples:array<f32>;
 @group(0) @binding(10) var<storage,read> updates:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
 struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool}
-// Near heights a metre apart, then wide ones around them, then the surface
-// shares of both in the same order: see lighting/relief.rs. The ground of a
-// streamed world has its colour in place of the shares.
-const FLOOR_CELLS:u32=16641u;
-fn floor_square(p:vec2f)->vec4f{
-    let near=p-f.domain.zw;
-    if all(abs(near)<vec2f(63.9)){return vec4f(near+64.,0.,1.);}
-    return vec4f(clamp((p-f.terrain_wide.xy)/max(f.terrain_wide.z,.001)+64.,vec2f(0.),vec2f(127.9999)),1.,f.terrain_wide.z);
-}
-// A height 65536 too low starts a cell of ground that is missing.
-fn floor_sample(i:u32)->f32{
-    let y=floor_samples[i];
-    return select(y,y+65536.,y<-32768.);
-}
-fn floor_at(p:vec2f)->f32{
-    let s=floor_square(p);
-    let u=vec2u(floor(s.xy));let w=fract(s.xy);
-    let i=u.x+u.y*129u+select(0u,FLOOR_CELLS,s.z>0.);
-    return mix(mix(floor_sample(i),floor_sample(i+1u),w.x),mix(floor_sample(i+129u),floor_sample(i+130u),w.x),w.y);
-}
-fn floor_open(p:vec2f)->bool{
-    let s=floor_square(p);
-    let u=vec2u(floor(s.xy));
-    return floor_samples[u.x+u.y*129u+select(0u,FLOOR_CELLS,s.z>0.)]<-32768.;
-}
-fn floor_streamed()->bool{return f.terrain_wide.w>0.;}
-fn floor_shares(xz:vec2f)->u32{
-    let s=floor_square(xz);
-    let u=vec2u(round(s.xy));
-    return u32(floor_samples[select(2u,3u,s.z>0.)*FLOOR_CELLS+u.x+u.y*129u]);
-}
-// Ground without layers of its own, with its paths and the colour it has by
-// the water.
-fn plain_ground(p:vec3f)->vec3f{
-    let path=f32(floor_shares(p.xz)&31u)/31.;
-    let bank=f.ground_albedo[0];
-    let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,p.y);
-    return mix(mix(f.land.rgb,f.ground_albedo[1].rgb,path),bank.rgb,bank.a*low)*(1.-.27*f.weather.z);
-}
-fn ground_reflectance(xz:vec2f)->vec3f{
-    let packed=floor_shares(xz);
-    if floor_streamed(){
-        let c=vec3f((vec3u(packed)>>vec3u(0u,8u,16u))&vec3u(255u))/255.;
-        return c*c;
-    }
-    let w=vec4f((vec4u(packed)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
-    let tiles=f.ground_albedo;
-    var c=mix(tiles[0].rgb,tiles[2].rgb,w.w*tiles[2].a);
-    c=mix(c,tiles[1].rgb,w.x*tiles[1].a);
-    c=mix(c,tiles[4].rgb,w.y*tiles[4].a);
-    c=mix(c,tiles[3].rgb,w.z*tiles[3].a);
-    return c*(1.-.27*f.storm.z);
-}
 // The box around a part of a rigged model has a negative red. Its whole number
 // stands for the model (BoxProxy::envelope). That around leaves has a negative green.
 fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
@@ -79,19 +25,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     // a negative emission.
     let traced=mesh_enabled(MESH_PROBES);
     var far=ground;
-    if f.trail.w<.5&&d.y<-.003{
-        let t=(floor_at(o.xz)-o.y)/d.y;
-        let t2=(floor_at(o.xz+d.xz*min(ground,t))-o.y)/d.y;
-        if t2>.012&&t2<ground&&!floor_open(o.xz+d.xz*t2){
-           far=t2;h.d=min(range,t2);h.albedo=plain_ground(o+d*t2);
-           if f.ground_layers[0].x!=0u||floor_streamed(){
-               let pos=o.xz+d.xz*t2;
-               h.albedo=ground_reflectance(pos);
-               let k=vec2f(.5,0.);
-               h.n=normalize(vec3f(floor_at(pos-k.xy)-floor_at(pos+k.xy),1.,floor_at(pos-k.yx)-floor_at(pos+k.yx)));
-           }
-        }
-    }
+    let soil=ground_hit(o,d,ground);
+    if soil.t<ground{far=soil.t;h.d=min(range,soil.t);h.n=soil.n;h.albedo=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
     var i=0u;
     loop{

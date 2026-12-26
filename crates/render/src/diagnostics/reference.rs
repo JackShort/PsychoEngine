@@ -75,9 +75,9 @@ impl Reference {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 buf(0, &uniform),
-                buf(9, &t.heights),
                 buf(13, &t.acceleration),
                 buf(28, &t.lights),
+                buf(29, &t.cluster_words),
                 tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
                 sample(23, &p.tile),
                 tex(47, s.clouds.shadow_view()),

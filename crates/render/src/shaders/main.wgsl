@@ -2248,7 +2248,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            env_ref=mix(toward,distant,sky_visibility);
            split=environment_brdf(nv,spec_rough,f0);
        }
-       // A traced hit replaces the box-projected probes. A miss keeps them.
+       // A traced hit replaces the box-projected probes. A miss keeps them, and
+       // sees the sky or the ground where there are none.
        // An iris drops this reflection for its cornea's, so it traces no ray.
        var trace_rough=spec_rough;
        if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
@@ -2264,9 +2265,10 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            let top=slab==1u;
            let toward_env=select(reflected,coat_mirror,top);
            let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,s.coat_is_cornea),top);
+           let boxes=local_environment(p,toward_env,select(spec_rough,coat_r,top));
            var hit=vec4f(0.);
-           if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share);}
-           let got=hit+local_environment(p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
+           if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share,toward,boxes);}
+           let got=hit+boxes*(1.-hit.a);
            if top{coat_env=got;}else{local_env=got;}
        }
        let far_env=env_ref;

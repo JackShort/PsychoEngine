@@ -525,7 +525,7 @@ pub struct Transport{
  /// The turn of the last news and how many boxes there were with it.
  heard:(u32,usize),
  seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
- pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
+ pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub changes:Buffer,
  pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
@@ -553,6 +553,7 @@ impl Transport{
        self.reach_tables=Some(before as usize/4);
        self.cluster_words=empty(d,"light clusters",B::STORAGE|B::COPY_DST,before as usize+crate::lamps::reach::MOST*crate::lamps::reach::WORDS*4);
        self.bytes+=(self.cluster_words.size()-before)as usize;
+       self.relief.forget();
    }
    self
  }
@@ -606,12 +607,14 @@ impl Transport{
    let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,albedo_cache:Default::default(),tlas_refits:0,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid, rows, and relief links after the light clusters,
-   // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048.
-   let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS+crate::shadows::OVERFLOW_WORDS)*4);
+   // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048,
+   // and by the ground around the camera.
+   let mut words=vec![0f32;relief::FIRST];
+   words.extend(terrain);
+   let cluster_words=upload(d,"light clusters",common,&words);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
-   let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"probes to update",common,count*4);
-   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
+   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let covered_statics=cover(&manifest.proxies,&traced.summary.covered);
    let (statics,statics_all)=if covered_statics.len()<=MAX_STATIC_PROXIES{
        let mut statics=Vec::new();
@@ -630,7 +633,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -789,7 +792,7 @@ impl Transport{
     // Under another layer's ground, no probe sees what it saw.
     let invalidate=self.relief.settle(cells)||invalidate;
     for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref(),cells},film||f.counts[3]==0){
-        q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
+        q.write_buffer(&self.cluster_words,(relief::FIRST+part.offset)as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
     let focus_xz=[focus.x,focus.z];

@@ -442,7 +442,7 @@ impl SteadyBindings{
         #[allow(unused_mut)]
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),buf(7,&t.buffers[1]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
+        buf(13,&t.acceleration),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
@@ -744,7 +744,8 @@ impl Targets{
  fn glossy_scene<'a>(p:&'a Programs,r:&'a Persistent,uniform:&'a Buffer)->Vec<w::BindGroupEntry<'a>>{
     let t=&r.transport;
     #[allow(unused_mut)]
-    let mut list=vec![buf(0,uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
+    let mut list=vec![buf(0,uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),
+        tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile),
         buf(28,&t.lights),buf(29,&t.cluster_words),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),tex(37,&r.distant.image.view),
         tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())];
     #[cfg(not(target_arch="wasm32"))]
