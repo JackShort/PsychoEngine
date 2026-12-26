@@ -1,0 +1,183 @@
+/// Tests of the programs of a game's materials: what is made at first, under which key, when
+/// something is made again, and how long it stays. The keys and needs come from runs of
+/// `crates/render/src/custom_pipelines.rs` at commit 01d63e8e with the same materials.
+namespace pe_render
+
+priv fn signals_of(bits: u32) -> Signals {
+    Signals {
+        normals: bits & 1u32 != 0u32, ids: bits & 2u32 != 0u32, material_ids: bits & 4u32 != 0u32, feedback: bits & 8u32 != 0u32, scatter: bits & 16u32 != 0u32
+        glossy: bits & 32u32 != 0u32, indirect: bits & 64u32 != 0u32, presentation_sim: bits & 128u32 != 0u32, baked: bits & 256u32 != 0u32
+    }
+}
+
+/// Both keys of every master for six sets of signals.
+priv fn keys_of(plan: [MaterialPlan]) -> str {
+    let out = ""
+    for bits in [0u32, 1u32, 8u32, 9u32, 130u32, 511u32] {
+        let env = MaterialEnv {
+            signals: signals_of(bits), detail: bits & 1u32 != 0u32, pictures: bits & 8u32 != 0u32, rays: bits & 2u32 != 0u32, graph: [(bits & 255u32).to_u8(); 32]
+        }
+        env = env.with_notes(true)
+        out.push("env ${bits} ${env.signals.mask()} ${env.features.raw_mask()} ${env.notes}\n")
+        for i in 0u64..plan.len() {
+            out.push(" ${plan[i].shader.id} ${short_digest(env.thin_key(plan[i].shader.fingerprint))} ${short_digest(env.lit_key(plan[i].shader.fingerprint))}\n")
+        }
+    }
+    out
+}
+
+test "every master gets the programs that its looks and its places need" {
+    let plan = plan_materials(small_materials(), "tile", ["dust-thick"], ["glow"])?
+    let needs: Vec<(str, u32, u32)> = [(p.shader.id.clone(), p.number, p.need) for p in plan]
+    assert needs == [
+        // A layer, and the player holds one
+        ("dust", 1u32, NEED_LAYER | NEED_HELD)
+        ("fence", 2u32, NEED_MODEL | NEED_HOLES | NEED_TAGS | NEED_SHADOW_HOLES)
+        ("flag", 3u32, NEED_MODEL | NEED_NOTES | NEED_SOLID | NEED_TAGS | NEED_SHADOW)
+        // See-through and unlit, with an instance that is skin with holes, and one that only casts a shadow
+        ("glow", 4u32, NEED_HAZE | NEED_HOLES | NEED_TAGS | NEED_SHADOW_HOLES | NEED_LIT_LIVING | NEED_BLEND_UNLIT)
+        ("tile", 5u32, NEED_MODEL | NEED_NOTES | NEED_SOLID | NEED_TAGS | NEED_SHADOW | NEED_GROUND)
+    ]
+    assert plan[2u64].displacement == 0.5f32
+    assert pe_codec.digest_str(keys_of(plan.view_of())) == "bb607fa10c7d8dc8ec5539d3a0ec84f9c299635bccf19ab22d72649ddd9e3995"
+}
+
+/// Masters that only differ in the text of their surface.
+priv fn surfaced(surfaces: [(str, str)]) -> world.MaterialLibrary needs { std.test.Asserts } {
+    let masters = pe_codec.SortedMap.new<str>()
+    for i in 0u64..surfaces.len() { let _ = masters.insert(surfaces[i].0.clone(), "{\"surface\": \"var o = oe_surface(p); ${surfaces[i].1} return o;\"}") }
+    materials_of(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>())
+}
+
+priv fn planned(l: world.MaterialLibrary) -> Vec<MaterialPlan> fails { world.MaterialError } { plan_materials(l, "", [], [])? }
+
+test "an edit compiles one master, and taking it back compiles none" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let first = surfaced([("a", "o.base = vec3f(1.0, 0.1, 0.1);"), ("b", "o.base = vec3f(0.1, 0.2, 1.0);")])
+    let edited = surfaced([("a", "o.base = vec3f(1.0, 0.1, 0.1);"), ("b", "o.base = vec3f(0.1, 0.6, 0.5);")])
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, planned(first)?)?
+    assert (p.kept(), p.hits, p.misses, p.thin_masters()) == (2u64, 0u64, 2u64, 2u32)
+    assert p.take(mut k, MaterialEnv {}, planned(edited)?)? == MaterialChange { compiled: 1u32, cached: 1u32, changed: true }
+    assert p.kept() == 3u64
+    let before = p.generation
+    // The programs of `b` are others than a moment ago, so the groups made for them are too.
+    assert p.take(mut k, MaterialEnv {}, planned(first)?)? == MaterialChange { compiled: 0u32, cached: 2u32, changed: true }
+    assert (p.kept(), p.generation) == (3u64, before + 1u64)
+    // The same masters again change nothing at all.
+    assert p.take(mut k, MaterialEnv {}, planned(first)?)? == MaterialChange { compiled: 0u32, cached: 2u32, changed: false }
+    assert p.generation == before + 1u64
+    for r in p.report() { assert (r.thin, r.lit, r.cached, r.cannot_note) == (1u32, 0u32, true, .None) }
+}
+
+test "masters without light keep their programs when the light of a scene changes" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, planned(surfaced([("a", "o.base = vec3f(0.8, 0.2, 0.2);"), ("b", "o.base = vec3f(0.2, 0.8, 0.2);")]))?)?
+    let one = p.program(1u32, .Model)
+    for env in [
+        MaterialEnv { features: ForwardFeatures { absent: 31u32 } }
+        MaterialEnv { rays: true }
+        MaterialEnv { pictures: true }
+        MaterialEnv { signals: Signals { normals: true, scatter: true, indirect: true } }
+        MaterialEnv { features: ForwardFeatures { absent: 31u32 }, rays: true, pictures: true, signals: Signals { normals: true, scatter: true, indirect: true } }
+    ] {
+        let change = p.change(mut k, env)?
+        assert (change.compiled, change.cached) == (0u32, 2u32)
+        assert p.program(1u32, .Model) == one
+    }
+    // Finer surfaces are another shader.
+    assert p.change(mut k, MaterialEnv { detail: true })?.compiled == 2u32
+}
+
+test "a master that is ahead of its scene costs nothing when the scene follows" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, plan_materials(small_materials(), "tile", ["dust-thick"], ["glow"])?)?
+    let env = MaterialEnv { signals: Signals { normals: true }, features: ForwardFeatures { absent: 3u32 } }
+    let before = (p.generation, p.env)
+    assert p.prepare(mut k, env)?
+    assert (p.generation, p.env) == before
+    assert !p.prepare(mut k, env)?
+    let change = p.change(mut k, env)?
+    assert (change.compiled, change.cached, change.changed) == (0u32, 5u32, true)
+}
+
+test "what a frame draws and the plan did not foresee is made once" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, planned(small_materials())?)?
+    let tile = 5u32
+    assert p.active[4u64].plan.shader.id == "tile"
+    assert p.master(0u32) is .None && p.master(6u32) is .None
+    assert p.program(tile, .Model) is .Some(_) && p.program(tile, .Blend) is .None && p.program(tile, .Haze) is .None
+    // It fades, and shows in the picture of IDs.
+    let needs = Vec.filled<u32>(5u64, 0u32)
+    p.want_blend(mut needs, tile, false, MaterialWish { ids: true })
+    assert needs == [0u32, 0u32, 0u32, 0u32, NEED_BLEND | NEED_TAGS]
+    let before = p.generation
+    assert p.ensure(mut k, needs.view_of())?
+    assert p.program(tile, .Blend) is .Some(_) && p.program(tile, .BlendUnlit) is .None
+    assert p.generation == before + 1u64
+    assert !p.ensure(mut k, needs.view_of())?
+    assert p.generation == before + 1u64
+    // It stays when the scene changes, since it may be drawn again.
+    let _ = p.change(mut k, MaterialEnv { signals: Signals { normals: true } })?
+    assert p.program(tile, .Blend) is .Some(_)
+}
+
+test "a solid master that takes notes has no other program until something asks for it" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let env = MaterialEnv {}.with_notes(true)
+    let p = MaterialPrograms.new(mut k, env, planned(small_materials())?)?
+    let (fence, tile) = (2u32, 5u32)
+    assert p.cannot_note(tile) is .None
+    for pass in [MaterialPass.Note, .NoteLate, .Fill, .FillPlain] { assert p.program(tile, pass) is .Some(_) && p.program(fence, pass) is .None }
+    assert p.program(tile, .Model) is .None && p.program(fence, .Model) is .Some(_)
+    let needs = Vec.filled<u32>(5u64, 0u32)
+    let range = MaterialRange { master: tile }
+    p.want_range(mut needs, range, MaterialWish { noting: true })
+    assert needs[4u64] & (NEED_NOTES | NEED_MODEL) == NEED_NOTES
+    p.want_range(mut needs, range, MaterialWish { noting: true, held: true })
+    assert needs[4u64] & (NEED_NOTES | NEED_MODEL) == NEED_NOTES | NEED_MODEL
+    assert p.ensure(mut k, needs.view_of())?
+    assert p.program(tile, .Model) is .Some(_)
+    // With tags the depth pass draws everything, so nothing takes notes.
+    assert !MaterialEnv { signals: Signals { ids: true } }.with_notes(true).notes
+    assert !MaterialEnv {}.with_notes(false).notes
+}
+
+test "a master that cannot take notes says why, and is not tried again" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let slopes = ""
+    for _ in 0u32..70u32 { slopes.push("o.base += dpdx(p.uv.xyy);") }
+    let l = surfaced([("many_slopes", slopes), ("plain", "o.roughness = 0.4;")])
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}.with_notes(true), planned(l)?)?
+    assert p.cannot_note(1u32) is .Some(_) && p.cannot_note(2u32) is .None
+    assert p.program(1u32, .Note) is .None && p.program(2u32, .Note) is .Some(_)
+    let needs = Vec.filled<u32>(2u64, 0u32)
+    p.want_range(mut needs, MaterialRange { master: 1u32 }, MaterialWish { noting: true })
+    assert needs[0u64] == NEED_NOTES | NEED_MODEL
+    assert p.ensure(mut k, needs.view_of())?
+    assert p.program(1u32, .Model) is .Some(_)
+    assert !p.ensure(mut k, needs.view_of())?
+}
+
+test "shaders that nothing uses go once there are more than 96, the oldest first" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let many = |from_: u32, count: u32| {
+        let masters = pe_codec.SortedMap.new<str>()
+        for i in from_..from_ + count { let _ = masters.insert("m${1000u32 + i}", "{\"surface\": \"var o = oe_surface(p); o.roughness = ${i}.0 / 512.0; return o;\"}") }
+        masters
+    }
+    let none = pe_codec.SortedMap.new<str>()
+    let of = |m: pe_codec.SortedMap<str>| materials_of(none, m, none)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, planned(of(many(0u32, 1u32)))?)?
+    let _ = p.take(mut k, MaterialEnv {}, planned(of(many(1u32, 95u32)))?)?
+    assert p.kept() == 96u64
+    // One more, and the first one goes.
+    let _ = p.take(mut k, MaterialEnv {}, planned(of(many(96u32, 1u32)))?)?
+    assert p.kept() == 96u64
+    assert p.take(mut k, MaterialEnv {}, planned(of(many(1u32, 1u32)))?)?.compiled == 0u32
+    assert p.take(mut k, MaterialEnv {}, planned(of(many(0u32, 1u32)))?)?.compiled == 1u32
+    // More than that at once all stay, for they are in use.
+    let _ = p.take(mut k, MaterialEnv {}, planned(of(many(200u32, 120u32)))?)?
+    assert p.kept() == 120u64
+    assert p.active.len() == 120u64
+}

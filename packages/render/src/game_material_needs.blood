@@ -1,0 +1,88 @@
+/// The pieces of a picture that wear a game's own materials, sorted by master, and which programs
+/// they ask for.
+///
+/// Port of `CustomRange` and `tell_starts` in `crates/render/src/visual.rs`, and of
+/// `ensure_drawn_custom_pipelines` in `crates/render/src/render.rs`.
+namespace pe_render
+
+/// Pieces in sight that share a master and the program that draws them.
+@derive(Copy, Eq, Show)
+pub struct MaterialRange {
+    pub master: u32
+    pub program: SurfaceProgram = .Plain
+    /// It has holes.
+    pub masked: bool = false
+    /// It goes through the thin G-buffer. Otherwise the pass that lights surfaces draws it.
+    pub deferred: bool = true
+}
+
+/// Whether its geometry may draw once, with a note per pixel.
+pub fn MaterialRange.may_note(r: MaterialRange) -> bool { r.deferred && !r.masked }
+
+/// The program for the depth pass. Masters whose code neither moves nor cuts a piece have none, and
+/// the built-in one draws them.
+pub fn MaterialRange.depth_pass(r: MaterialRange) -> MaterialPass { if r.masked { .Holes } else { .Solid } }
+
+pub fn MaterialRange.shadow_pass(r: MaterialRange, far: bool) -> MaterialPass {
+    if r.masked { if far { .HolesFar } else { .HolesNear } } else if far { .ShadowFar } else { .ShadowNear }
+}
+
+pub fn MaterialRange.lit_pass(r: MaterialRange) -> MaterialPass {
+    match r.program { .Plain => .LitPlain, .Coat => .LitPlain, .Deep => .LitDeep, .Living => .LitLiving, .Hair => .LitHair }
+}
+
+/// What a picture wants to know about a piece that it draws.
+@derive(Copy, Eq, Show)
+pub struct MaterialWish {
+    /// Solid pieces draw their geometry once in this frame.
+    pub noting: bool = false
+    /// It is in the hand of the player.
+    pub held: bool = false
+    /// The picture shows IDs.
+    pub ids: bool = false
+}
+
+/// Adds what a range of solid pieces needs.
+pub fn MaterialPrograms.want_range(p: MaterialPrograms, mut needs: Vec<u32>, r: MaterialRange, w: MaterialWish) {
+    let Some(m) = p.master(r.master) else { return }
+    let (moves, cuts, own) = (m.plan.shader.has_vertex, m.plan.shader.has_mask, m.plan.shader.has_surface)
+    let need = 0u32
+    if r.deferred {
+        let once = w.noting && !w.held && !r.masked
+        if once { need |= NEED_NOTES }
+        if !once || p.env.pictures || p.cannot_note(r.master) is .Some(_) { need |= NEED_MODEL }
+    } else {
+        need |= r.lit_pass().need()
+    }
+    if r.masked { if moves || cuts || own { need |= NEED_HOLES } } else if moves { need |= NEED_SOLID }
+    if w.ids && (moves || cuts || (r.masked && own)) { need |= NEED_TAGS }
+    needs[r.master.to_u64() - 1u64] |= need
+}
+
+/// Adds what a see-through piece needs.
+pub fn MaterialPrograms.want_blend(p: MaterialPrograms, mut needs: Vec<u32>, master: u32, unlit: bool, w: MaterialWish) {
+    let Some(m) = p.master(master) else { return }
+    needs[master.to_u64() - 1u64] |= if w.held { NEED_HELD } else if unlit { NEED_BLEND_UNLIT } else { NEED_BLEND }
+    if w.ids && (m.plan.shader.has_vertex || m.plan.shader.has_mask) { needs[master.to_u64() - 1u64] |= NEED_TAGS }
+}
+
+/// Adds one of the needs that depend on nothing else: `NEED_LAYER`, `NEED_HAZE`, `NEED_SHADOW`,
+/// `NEED_SHADOW_HOLES`, and `NEED_GROUND` for a ground that has a surface of its own.
+pub fn MaterialPrograms.want(p: MaterialPrograms, mut needs: Vec<u32>, master: u32, need: u32) {
+    if p.master(master) is .None { return }
+    needs[master.to_u64() - 1u64] |= need
+}
+
+/// Where the triangles of each object start: in the indices for a whole piece, or in the draws of the
+/// cut for a clustered placement. `draws` are those of the ranges that take notes, as first index,
+/// index count, first object and object count. `clumps` are the clustered placements with such a
+/// material, as object and place in the cut.
+pub fn note_starts(objects: u32, draws: [[u32; 4]], clumps: [[u32; 2]]) -> Vec<u32> {
+    let out = Vec.filled<u32>(objects.to_u64(), 0u32)
+    for i in 0u64..draws.len() {
+        let d = draws[i]
+        for k in d[2u64]..d[2u64] + d[3u64] { out[k.to_u64()] = d[0u64] }
+    }
+    for i in 0u64..clumps.len() { out[clumps[i][0u64].to_u64()] = NOTE_CUT | clumps[i][1u64] }
+    out
+}

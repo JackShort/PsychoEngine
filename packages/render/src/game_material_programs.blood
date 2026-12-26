@@ -1,0 +1,809 @@
+/// The programs that draw a game's own materials. Each master has two shaders. The one without light
+/// writes the thin G-buffer, layers on surfaces, soft shadows, depth and shadow maps. The one with
+/// all light is large, so only masters that cannot do without it get it: see-through ones, skin,
+/// hair, glass, stacked layers and the ground.
+///
+/// Programs stay for a while after the last use, so that an edit taken back costs nothing.
+///
+/// Port of `crates/render/src/custom_pipelines.rs`. The times that compiling took are left out:
+/// here the card compiles after the commands are sent.
+namespace pe_render
+
+/// Shaders of each kind that are kept
+priv const KEPT_SHADERS: u64 = 96u64
+
+/// A program of a master, and with it what the program is for.
+@derive(Copy, Eq, Show)
+pub enum MaterialPass {
+    /// Into the thin G-buffer
+    Model
+    /// A layer that lies on surfaces
+    Layer
+    /// Soft shadows of see-through pieces
+    Haze
+    /// Depth and tags of solid pieces whose code moves vertices
+    Solid
+    /// Depth and tags of pieces with holes
+    Holes
+    /// Colour for the pictures that show IDs
+    Tags
+    /// Shadow maps: near and far
+    ShadowNear
+    ShadowFar
+    HolesNear
+    HolesFar
+    /// Depth with a note per pixel: at first, and for what turns out to be in sight after that
+    Note
+    NoteLate
+    /// The thin G-buffer from notes, for any model and for plain ones
+    Fill
+    FillPlain
+    /// Lit where they are the nearest surface
+    LitPlain
+    LitDeep
+    LitLiving
+    LitHair
+    /// See-through, and those that bring their own light
+    Blend
+    BlendUnlit
+    /// See-through things that the player holds
+    Held
+    Ground
+}
+
+priv const FIRST_LIT: u64 = 14u64
+priv const PASSES: [MaterialPass; 22] = [
+    .Model, .Layer, .Haze, .Solid, .Holes, .Tags, .ShadowNear, .ShadowFar, .HolesNear, .HolesFar, .Note, .NoteLate, .Fill, .FillPlain
+    .LitPlain, .LitDeep, .LitLiving, .LitHair, .Blend, .BlendUnlit, .Held, .Ground
+]
+
+pub fn MaterialPass.slot(p: MaterialPass) -> u64 {
+    match p {
+        .Model => 0u64, .Layer => 1u64, .Haze => 2u64, .Solid => 3u64, .Holes => 4u64, .Tags => 5u64, .ShadowNear => 6u64, .ShadowFar => 7u64
+        .HolesNear => 8u64, .HolesFar => 9u64, .Note => 10u64, .NoteLate => 11u64, .Fill => 12u64, .FillPlain => 13u64
+        .LitPlain => 14u64, .LitDeep => 15u64, .LitLiving => 16u64, .LitHair => 17u64, .Blend => 18u64, .BlendUnlit => 19u64, .Held => 20u64, .Ground => 21u64
+    }
+}
+
+// What a master needs, one bit each. A pair of programs shares its bit.
+pub const NEED_MODEL: u32 = 1u32
+pub const NEED_NOTES: u32 = 2u32
+pub const NEED_LAYER: u32 = 4u32
+pub const NEED_HAZE: u32 = 8u32
+pub const NEED_SOLID: u32 = 16u32
+pub const NEED_HOLES: u32 = 32u32
+pub const NEED_TAGS: u32 = 64u32
+pub const NEED_SHADOW: u32 = 128u32
+pub const NEED_SHADOW_HOLES: u32 = 256u32
+/// All that the shader without light can do
+priv const NEEDS_THIN: u32 = 511u32
+pub const NEED_LIT_PLAIN: u32 = 512u32
+pub const NEED_LIT_DEEP: u32 = 1024u32
+pub const NEED_LIT_LIVING: u32 = 2048u32
+pub const NEED_LIT_HAIR: u32 = 4096u32
+pub const NEED_BLEND: u32 = 8192u32
+pub const NEED_BLEND_UNLIT: u32 = 16384u32
+pub const NEED_HELD: u32 = 32768u32
+pub const NEED_GROUND: u32 = 65536u32
+priv const NEEDS_LIT: u32 = 130560u32
+
+fn MaterialPass.need(p: MaterialPass) -> u32 {
+    match p {
+        .Model => NEED_MODEL, .Layer => NEED_LAYER, .Haze => NEED_HAZE, .Solid => NEED_SOLID, .Holes => NEED_HOLES, .Tags => NEED_TAGS
+        .ShadowNear => NEED_SHADOW, .ShadowFar => NEED_SHADOW, .HolesNear => NEED_SHADOW_HOLES, .HolesFar => NEED_SHADOW_HOLES
+        .Note => NEED_NOTES, .NoteLate => NEED_NOTES, .Fill => NEED_NOTES, .FillPlain => NEED_NOTES
+        .LitPlain => NEED_LIT_PLAIN, .LitDeep => NEED_LIT_DEEP, .LitLiving => NEED_LIT_LIVING, .LitHair => NEED_LIT_HAIR
+        .Blend => NEED_BLEND, .BlendUnlit => NEED_BLEND_UNLIT, .Held => NEED_HELD, .Ground => NEED_GROUND
+    }
+}
+
+/// Whether what it writes follows the tags of a scene. Its programs then differ from one set of
+/// signals to the next while their shader stays.
+priv fn MaterialPass.tagged(p: MaterialPass) -> bool { p == .Solid || p == .Holes || p == .Tags }
+
+/// What a scene decides about the programs of all masters.
+@derive(Copy, Eq, Show)
+pub struct MaterialEnv {
+    pub signals: Signals = Signals {}
+    /// `ForwardFeatures` of the lit pass
+    pub features: ForwardFeatures = ForwardFeatures { absent: 0u32 }
+    pub detail: bool = false
+    /// Materials may show pictures of other cameras.
+    pub pictures: bool = false
+    /// Lit programs trace rays through the card's own tree.
+    pub rays: bool = false
+    /// Of the code that a project adds to the shaders
+    pub graph: [u8; 32] = [0u8; 32]
+    /// Solid materials may draw their geometry once. It changes no program, only which are made.
+    pub notes: bool = false
+}
+
+/// `served` says whether the card can. The tags that a scene asks for come from the depth pass that
+/// draws everything, so with them nothing takes notes.
+pub fn MaterialEnv.with_notes(e: MaterialEnv, served: bool) -> MaterialEnv {
+    let out = e
+    out.notes = served && !e.signals.ids && !e.signals.material_ids
+    out
+}
+
+priv fn bit(b: bool, at: u32) -> u32 { if b { 1u32 << at } else { 0u32 } }
+
+/// The signals that decide the attachments, as a number.
+pub fn Signals.mask(s: Signals) -> u32 {
+    bit(s.normals, 0u32) | bit(s.ids, 1u32) | bit(s.material_ids, 2u32) | bit(s.feedback, 3u32) | bit(s.scatter, 4u32) | bit(s.glossy, 5u32) | bit(s.indirect, 6u32)
+}
+
+priv fn material_key(name: str, fingerprint: [u8; 32], rest: [u8], graph: [u8; 32]) -> [u8; 32] {
+    let b = Vec.with_capacity<u8>(name.len + rest.len() + 64u64)
+    let n: [u8] = name
+    for i in 0u64..n.len() { b.push(n[i]) }
+    for i in 0u64..32u64 { b.push(fingerprint[i]) }
+    for i in 0u64..rest.len() { b.push(rest[i]) }
+    for i in 0u64..32u64 { b.push(graph[i]) }
+    pe_codec.digest_bytes(b.view_of())
+}
+
+/// Names the shader without light of the master with this fingerprint. Light, rays and pictures of
+/// other cameras don't change it.
+pub fn MaterialEnv.thin_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
+    let s = e.signals.thin()
+    let bits = bit(e.detail, 0u32) | bit(s.feedback, 1u32) | bit(s.ids, 2u32) | bit(s.material_ids, 3u32) | bit(s.normals, 4u32) | bit(s.presentation_sim, 5u32)
+    material_key("oe-master-gbuf-v3", fingerprint, [bits.to_u8()], e.graph)
+}
+
+pub fn MaterialEnv.lit_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
+    let s = e.signals
+    let bits = bit(s.normals, 0u32) | bit(s.ids, 1u32) | bit(s.material_ids, 2u32) | bit(s.presentation_sim, 3u32) | bit(s.scatter, 4u32)
+        | bit(s.feedback, 5u32) | bit(s.indirect, 6u32) | bit(s.glossy, 7u32) | bit(s.baked, 8u32)
+    let rest = Vec.new<u8>()
+    rest.push((bits & 255u32).to_u8())
+    rest.push((bits >> 8u32).to_u8())
+    rest.push_u32_le(e.features.raw_mask())
+    rest.push((bit(e.detail, 0u32) | bit(e.pictures, 1u32) | bit(e.rays, 2u32)).to_u8())
+    material_key("oe-master-pipeline-v2", fingerprint, rest.view_of(), e.graph)
+}
+
+// ---------------------------------------------------------------------------
+// What a project needs
+// ---------------------------------------------------------------------------
+
+/// One master with code, and what it can come to be drawn with from the start.
+pub struct MaterialPlan {
+    /// From 1, in the order of the IDs
+    pub number: u32
+    pub blend: world.MaterialBlend
+    pub displacement: f32
+    pub shader: world.MasterShader
+    pub need: u32
+}
+
+/// Whether a surface reflects in a way that the thin G-buffer has no room for.
+fn beyond_thin(s: world.SurfaceShading) -> bool {
+    if s.blend_mask is .Some(_) { return true }
+    if s.family == .Clearcoat && s.weight > 0.0f32 && std.f32.abs(s.ior - 1.5f32) > 0.001f32 { return true }
+    if s.coat is .Some(c) {
+        if c.weight > 0.0f32 {
+            if std.f32.abs(c.ior - 1.5f32) > 0.001f32 { return true }
+            if c.tint is .Some(t) { if t[0u64] < 0.999f32 || t[1u64] < 0.999f32 || t[2u64] < 0.999f32 { return true } }
+            if c.normal_scale is .Some(n) { if n < 0.999f32 { return true } }
+        }
+    }
+    if s.sheen is .Some(f) {
+        if f.weight > 0.0f32 && (f.color[0u64] < 0.999f32 || f.color[1u64] < 0.999f32 || f.color[2u64] < 0.999f32) { return true }
+    }
+    false
+}
+
+/// How a master or one of its instances looks, added up over all of them.
+priv struct Looks {
+    opaque: bool = false
+    masked: bool = false
+    see_through: bool = false
+    lit_blend: bool = false
+    unlit_blend: bool = false
+    thin: bool = false
+    /// Programs of the lit pass
+    lit: u32 = 0u32
+}
+
+priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.SurfaceShading>, unlit: bool) {
+    match blend {
+        .Opaque => { l.opaque = true }
+        .Masked => { l.masked = true }
+        .Translucent => {
+            l.see_through = true
+            if unlit { l.unlit_blend = true } else { l.lit_blend = true }
+            return
+        }
+    }
+    let .Some(s) = shading else {
+        l.thin = true
+        return
+    }
+    match SurfaceProgram.of(s.family.index().to_u32(), false) {
+        .Deep => { l.lit |= NEED_LIT_DEEP }
+        .Living => { l.lit |= NEED_LIT_LIVING }
+        .Hair => { l.lit |= NEED_LIT_HAIR }
+        _ => { if beyond_thin(s) || (s.family == .Glass && s.weight > 0.0f32) { l.lit |= NEED_LIT_PLAIN } else { l.thin = true } }
+    }
+}
+
+/// The masters among these materials, by their place in the library.
+priv fn masters_of(l: world.MaterialLibrary, ids: [str]) -> Vec<bool> {
+    let out = Vec.filled<bool>(l.masters.len(), false)
+    for i in 0u64..ids.len() { if l.resolve(ids[i]) is .Some(r) { out[r.master] = true } }
+    out
+}
+
+/// Every master of a project that has code. `ground` is the material of the ground, or nothing.
+/// `held` are the materials of things that the player holds, `shade` those of pieces that only cast
+/// a shadow: their programs should be there before the first of them shows.
+pub fn plan_materials(l: world.MaterialLibrary, ground: str, held: [str], shade: [str]) -> Vec<MaterialPlan> fails { world.MaterialError } {
+    let out: Vec<MaterialPlan> = []
+    let in_hand = masters_of(l, held)
+    let in_shade = masters_of(l, shade)
+    let under: Option<u64> = if l.resolve(ground) is .Some(r) { .Some(r.master) } else { .None }
+    for i in 0u64..l.masters.len() {
+        let number = l.master_number(i)
+        if number == 0u32 { continue }
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        let shader = l.shader_of(l.masters.keys_view()[i])?
+        let looks = Looks {}
+        looks.add(m.blend, m.shading, m.unlit)
+        for k in 0u64..l.instances.len() {
+            let .Some(v) = l.instances.val_at_view(k) else { continue }
+            if v.parent != l.masters.keys_view()[i] { continue }
+            looks.add(v.blend ?? m.blend, if v.shading is .Some(s) { .Some(s) } else { m.shading }, v.unlit ?? m.unlit)
+        }
+        let need = 0u32
+        let moves = shader.has_vertex
+        if looks.thin { need |= NEED_MODEL }
+        if looks.thin && looks.opaque { need |= NEED_NOTES }
+        if m.on_surface { need |= NEED_LAYER }
+        if looks.see_through && (shader.has_surface || shader.has_mask) && in_shade[i] { need |= NEED_HAZE }
+        if moves && looks.opaque { need |= NEED_SOLID | NEED_SHADOW }
+        if looks.masked { need |= NEED_HOLES | NEED_TAGS }
+        if moves { need |= NEED_TAGS }
+        if looks.masked || (moves && looks.see_through) { need |= NEED_SHADOW_HOLES }
+        need |= looks.lit
+        if looks.lit_blend && !m.on_surface { need |= NEED_BLEND }
+        if looks.unlit_blend && !m.on_surface { need |= NEED_BLEND_UNLIT }
+        if looks.see_through && in_hand[i] { need |= NEED_HELD }
+        if under == .Some(i) && shader.has_surface { need |= NEED_GROUND }
+        out.push(MaterialPlan { number, blend: m.blend, displacement: std.num.max(m.max_displacement ?? 0.0f32, 0.0f32), shader: move shader, need })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pipelines
+// ---------------------------------------------------------------------------
+
+/// The attachments of the thin G-buffer
+pub const THIN_FORMATS: [u32; 2] = [pe_gpu_abi.FMT_RGBA32UINT, pe_gpu_abi.FMT_RGBA32UINT]
+/// Those that layers on surfaces gather in: colour, normal, roughness with metal and wetness, then
+/// the light that they give off
+pub const LAYER_FORMATS: [u32; 4] = [pe_gpu_abi.FMT_RGBA8UNORM_SRGB, pe_gpu_abi.FMT_RGBA8UNORM, pe_gpu_abi.FMT_RGBA8UNORM, pe_gpu_abi.FMT_RGBA16FLOAT]
+/// Those of see-through surfaces: colour, motion, and what they hide at which distance
+priv const VEIL_FORMATS: [u32; 3] = [pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RG16FLOAT]
+
+/// Object with master, then triangle
+priv const NOTE_FORMAT: u32 = pe_gpu_abi.FMT_RG32UINT
+/// Marks an object that a cut draws, and a triangle of the late pass
+const NOTE_CUT: u32 = 0x8000_0000u32
+
+priv const OVER: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+priv const ALPHA_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: OVER, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+}
+/// The alpha below is a share of light that others may still darken. What lies over it scales it by
+/// what it lets through.
+priv const SHARE_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: OVER, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+}
+priv const SUM: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+
+/// The attachments that a program writes, and how.
+priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Target> {
+    match p {
+        .Model => [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
+        .Layer => [pe_gpu_abi.Target { format, blend: .Some(SHARE_OVER) } for format in LAYER_FORMATS]
+        .Haze => [pe_gpu_abi.Target { format: HDR, blend: .Some(pe_gpu_abi.Blend { color: SUM, alpha: SUM }) }]
+        .Note => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
+        .NoteLate => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
+        .Fill => fill_targets(s.feedback)
+        .FillPlain => fill_targets(s.feedback)
+        .Blend => veil_targets()
+        .BlendUnlit => veil_targets()
+        .ShadowNear => []
+        .ShadowFar => []
+        .HolesNear => []
+        .HolesFar => []
+        _ => {
+            let out: Vec<pe_gpu_abi.Target> = []
+            let formats = s.formats()
+            // Tags follow exact coverage. Only the depth pass writes them.
+            let depth = p == .Solid || p == .Holes
+            for i in 0u64..formats.len() {
+                let tag = formats[i] == pe_gpu_abi.FMT_R32UINT
+                if p == .Held {
+                    out.push(pe_gpu_abi.Target { format: formats[i], write: if i < 2u64 { pe_gpu_abi.WRITE_COLOR } else { 0u32 }, blend: if i < 2u64 { .Some(ALPHA_OVER) } else { .None } })
+                    continue
+                }
+                let writes = if i < 2u64 { !depth } else if tag { depth } else { p != .Tags && !depth }
+                out.push(pe_gpu_abi.Target { format: formats[i], write: if writes { pe_gpu_abi.WRITE_ALL } else { 0u32 } })
+            }
+            out
+        }
+    }
+}
+
+/// The thin G-buffer, and the tiles that streamed materials want.
+priv fn fill_targets(tiles: bool) -> Vec<pe_gpu_abi.Target> {
+    let out: Vec<pe_gpu_abi.Target> = [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
+    if tiles { out.push(pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R32UINT }) }
+    out
+}
+
+priv fn veil_targets() -> Vec<pe_gpu_abi.Target> {
+    let out: Vec<pe_gpu_abi.Target> = []
+    for i in 0u64..3u64 {
+        out.push(if i == 0u64 { pe_gpu_abi.Target { format: VEIL_FORMATS[i], blend: .Some(SHARE_OVER) } } else { pe_gpu_abi.Target { format: VEIL_FORMATS[i], write: pe_gpu_abi.WRITE_COLOR, blend: .Some(ALPHA_OVER) } })
+    }
+    out
+}
+
+priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
+    match p {
+        .Haze => .None
+        .ShadowNear => .Some(caster_depth())
+        .ShadowFar => .Some(caster_depth())
+        .HolesNear => .Some(caster_depth())
+        .HolesFar => .Some(caster_depth())
+        .Solid => .Some(pe_gpu_abi.DepthState {})
+        .Holes => .Some(pe_gpu_abi.DepthState {})
+        .Tags => .Some(pe_gpu_abi.DepthState {})
+        .Note => .Some(pe_gpu_abi.DepthState {})
+        .NoteLate => .Some(pe_gpu_abi.DepthState {})
+        // In front of the scene or level with it, and nothing behind it is hidden from the next one.
+        .Layer => .Some(pe_gpu_abi.DepthState { write: false })
+        .Blend => .Some(pe_gpu_abi.DepthState { write: false })
+        .BlendUnlit => .Some(pe_gpu_abi.DepthState { write: false })
+        .Held => .Some(pe_gpu_abi.DepthState { write: false })
+        _ => .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_EQUAL })
+    }
+}
+
+/// The vertex and fragment stage. An empty one stands for none.
+priv fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
+    let tags = s.ids || s.material_ids || s.feedback
+    match p {
+        .Model => ("visual", "custom_gbuf_model")
+        .Layer => ("visual", "custom_layer_model")
+        .Haze => ("visual_haze", "custom_haze_model")
+        .Solid => if tags { ("visual", "solid_coverage") } else { ("visual_depth", "solid_depth") }
+        .Holes => ("visual", "coverage")
+        .Tags => ("visual", "id_coverage")
+        .ShadowNear => ("visual_near", "")
+        .ShadowFar => ("visual_far", "")
+        .HolesNear => ("visual_near", "visual_cutout")
+        .HolesFar => ("visual_far", "visual_cutout")
+        .Note => ("visual_note", "note")
+        .NoteLate => ("visual_note", "note")
+        .Fill => ("screen_note", "custom_gbuf_noted")
+        .FillPlain => ("screen_note", "custom_gbuf_noted")
+        .LitPlain => (s.lit_vertex(), "model_surface")
+        .LitDeep => (s.lit_vertex(), "deep_surface")
+        .LitLiving => (s.lit_vertex(), "living_surface")
+        .LitHair => (s.lit_vertex(), "hair_surface")
+        .Blend => ("visual", "transparent")
+        .BlendUnlit => ("visual", "transparent")
+        .Held => ("visual", "transparent_held")
+        .Ground => ("scenery", "surface")
+    }
+}
+
+/// The lit program leaves out all that lights a surface, and glass, skin and decals with it.
+priv const FWD_ABSENT_LIGHT: u32 = 256u32
+
+priv fn MaterialPass.constants(p: MaterialPass, e: MaterialEnv) -> Vec<pe_gpu_abi.Constant> {
+    let absent = e.features.raw_mask() | (if p == .BlendUnlit { FWD_ABSENT_LIGHT } else { 0u32 })
+    match p {
+        .Note => [pe_gpu_abi.Constant { name: "LATE", value: 0.0f64 }]
+        .NoteLate => [pe_gpu_abi.Constant { name: "LATE", value: NOTE_CUT.to_f64() }]
+        .FillPlain => [pe_gpu_abi.Constant { name: "PLAIN", value: 1.0f64 }]
+        _ => if p.slot() >= FIRST_LIT { [pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }] } else { [] }
+    }
+}
+
+priv fn MaterialPass.make(p: MaterialPass, mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, e: MaterialEnv) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let (vertex, fragment) = p.stages(e.signals)
+    let screen = p == .Fill || p == .FillPlain
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "game material ${vertex} ${fragment}", vertex: module, vertex_entry: vertex.clone()
+        vertex_constants: if screen { p.constants(e) } else { [] }
+        buffers: if screen { [] } else if p == .Ground { scenery_layout() } else { crowd_layout() }
+        fragment: if fragment.is_empty() { .None } else { .Some(module) }, fragment_entry: fragment.clone(), fragment_constants: p.constants(e)
+        targets: p.targets(e.signals), depth: p.depth()
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// The programs in stock
+// ---------------------------------------------------------------------------
+
+/// The programs of one shader.
+priv struct MaterialStock {
+    key: [u8; 32]
+    module: pe_gpu_abi.ShaderModule
+    /// The shader without light, from which the one that takes notes is made
+    text: str
+    noting: Option<pe_gpu_abi.ShaderModule>
+    /// Why this material cannot take notes, and draws the ordinary way
+    refused: Option<str>
+    /// By the slot of the pass
+    made: Vec<Option<pe_gpu_abi.RenderPipeline>>
+    /// Those of the depth pass by the mask of the signals
+    tagged: Vec<(u32, MaterialPass, pe_gpu_abi.RenderPipeline)>
+    /// The last use, or zero for a place without a shader
+    used: u64
+    /// The last batch that made a program of it
+    batch: u64
+}
+
+priv fn MaterialStock.find(s: MaterialStock, p: MaterialPass, mask: u32) -> Option<pe_gpu_abi.RenderPipeline> {
+    if !p.tagged() { return s.made[p.slot()] }
+    for i in 0u64..s.tagged.len() { if s.tagged[i].0 == mask && s.tagged[i].1 == p { return .Some(s.tagged[i].2) } }
+    .None
+}
+
+/// The needs that these programs serve.
+priv fn MaterialStock.serves(s: MaterialStock, mask: u32) -> u32 {
+    let out = 0u32
+    for p in PASSES { if s.find(p, mask) is .Some(_) { out |= p.need() } }
+    out
+}
+
+priv fn MaterialStock.count(s: MaterialStock, mask: u32) -> u32 {
+    let out = 0u32
+    for p in PASSES { if s.find(p, mask) is .Some(_) { out += 1u32 } }
+    // Two programs note and fill for one material.
+    if s.noting is .Some(_) { out - 2u32 } else { out }
+}
+
+/// All shaders of one kind that are kept, in places that stay the same for as long as they are in use.
+priv struct MaterialShelf {
+    stock: Vec<MaterialStock>
+    free: Vec<u32>
+}
+
+priv fn MaterialShelf.place(s: MaterialShelf, key: [u8; 32]) -> Option<u32> {
+    for i in 0u64..s.stock.len() { if s.stock[i].used > 0u64 && s.stock[i].key == key { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn MaterialShelf.len(s: MaterialShelf) -> u64 { s.stock.len() - s.free.len() }
+
+priv fn MaterialShelf.put(mut s: MaterialShelf, move one: MaterialStock) -> u32 {
+    let at = s.free.pop() catch { NotFound => 0xffff_ffffu32 }
+    if at == 0xffff_ffffu32 {
+        s.stock.push(move one)
+        return (s.stock.len() - 1u64).to_u32()
+    }
+    s.stock[at.to_u64()] = move one
+    at
+}
+
+/// Gives the oldest ones back that nothing uses, until as many are left as may stay.
+priv fn MaterialShelf.trim(mut s: MaterialShelf, mut k: Keeper, pinned: [bool]) {
+    while s.len() > KEPT_SHADERS {
+        let oldest: Option<u64> = .None
+        for i in 0u64..s.stock.len() {
+            if s.stock[i].used == 0u64 || (i < pinned.len() && pinned[i]) { continue }
+            if oldest is .Some(o) { if s.stock[o].used <= s.stock[i].used { continue } }
+            oldest = .Some(i)
+        }
+        let .Some(o) = oldest else { return }
+        let leases: Vec<gpu.ResourceId> = [s.stock[o].module.lease]
+        if s.stock[o].noting is .Some(m) { leases.push(m.lease) }
+        for i in 0u64..s.stock[o].made.len() { if s.stock[o].made[i] is .Some(p) { leases.push(p.lease) } }
+        for i in 0u64..s.stock[o].tagged.len() { leases.push(s.stock[o].tagged[i].2.lease) }
+        k.let_go(leases.view_of())
+        s.stock[o].used = 0u64
+        s.stock[o].text = ""
+        s.stock[o].made.clear()
+        s.stock[o].tagged.clear()
+        s.free.push(o.to_u32())
+    }
+}
+
+/// A master with the programs that it has at present.
+pub struct ActiveMaterial {
+    pub plan: MaterialPlan
+    /// Nothing was compiled for it when it came.
+    pub cached: bool
+    thin: Option<u32>
+    lit: Option<u32>
+}
+
+/// What a change came to: masters that needed a program compiled, those that did not, and whether any
+/// group that was made for a program must be made again.
+@derive(Copy, Eq, Show)
+pub struct MaterialChange {
+    pub compiled: u32 = 0u32
+    pub cached: u32 = 0u32
+    pub changed: bool = false
+}
+
+pub struct MaterialPrograms {
+    pub env: MaterialEnv
+    /// By the number of the master less one
+    pub active: Vec<ActiveMaterial>
+    /// Goes up with every change of a program in use. Groups made for older ones no longer fit.
+    pub generation: u64
+    /// Masters that came without compiling, and with it
+    pub hits: u64
+    pub misses: u64
+    thin: MaterialShelf
+    lit: MaterialShelf
+    clock: u64
+    batch: u64
+    /// The texts before a master is in them, for as long as a batch lasts. Empty until one is needed.
+    hosts: MaterialHosts
+}
+
+pub fn MaterialPrograms.new(mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    let p = MaterialPrograms {
+        env, active: [], generation: 0u64, hits: 0u64, misses: 0u64, thin: MaterialShelf { stock: [], free: [] }, lit: MaterialShelf { stock: [], free: [] }
+        clock: 0u64, batch: 0u64, hosts: MaterialHosts { thin: "", lit: "" }
+    }
+    let _ = p.take(mut k, env, move plan)?
+    p
+}
+
+/// Makes what a master lacks of these needs. Returns the place of its shader.
+priv fn MaterialPrograms.supply(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv, shader: world.MasterShader, need: u32, lit: bool, known: Option<u32>) -> u32 fails { ShaderError, pe_gpu_abi.AbiError } {
+    let place = known
+    let key = [0u8; 32]
+    if place is .None {
+        key = if lit { env.lit_key(shader.fingerprint) } else { env.thin_key(shader.fingerprint) }
+        place = if lit { p.lit.place(key) } else { p.thin.place(key) }
+    }
+    if place is .None {
+        let of = ForwardText { detail: env.detail, tiles: env.signals.feedback, pictures: env.pictures }
+        let text = ""
+        if lit {
+            if p.hosts.lit.is_empty() { p.hosts.lit = lit_host(of, env.signals)? }
+            text = p.hosts.lit_text(shader)?
+        } else {
+            if p.hosts.thin.is_empty() { p.hosts.thin = thin_host(of, env.signals.thin())? }
+            text = p.hosts.thin_text(shader)?
+        }
+        let module = k.dev.create_shader_module(shader.id, text)?
+        p.clock += 1u64
+        let one = MaterialStock {
+            key, module, text: if lit { "" } else { move text }, noting: .None, refused: .None
+            made: Vec.filled<Option<pe_gpu_abi.RenderPipeline>>(PASSES.len(), .None), tagged: [], used: p.clock, batch: p.batch
+        }
+        place = .Some(if lit { p.lit.put(move one) } else { p.thin.put(move one) })
+    }
+    let at = place ?? 0u32
+    let made = if lit { p.lit.stock[at.to_u64()].fill(mut k, env, need)? } else { p.thin.stock[at.to_u64()].fill(mut k, env, need)? }
+    if made {
+        p.clock += 1u64
+        if lit {
+            p.lit.stock[at.to_u64()].used = p.clock
+            p.lit.stock[at.to_u64()].batch = p.batch
+        } else {
+            p.thin.stock[at.to_u64()].used = p.clock
+            p.thin.stock[at.to_u64()].batch = p.batch
+        }
+    }
+    at
+}
+
+/// Makes the programs that are missing. False if there were none.
+priv fn MaterialStock.fill(mut s: MaterialStock, mut k: Keeper, env: MaterialEnv, need: u32) -> bool fails { pe_gpu_abi.AbiError } {
+    let mask = env.signals.mask()
+    let any = false
+    if need & NEED_NOTES != 0u32 && s.noting is .None && s.refused is .None {
+        any = true
+        match (try noted_text(s.text, env.signals.feedback)) {
+            .Ok(text) => { s.noting = .Some(k.dev.create_shader_module("geometry drawn once", text)?) }
+            .Err(.Refused { why }) => { s.refused = .Some(move why) }
+        }
+    }
+    for pass in PASSES {
+        if need & pass.need() == 0u32 || s.find(pass, mask) is .Some(_) { continue }
+        let module = s.module
+        if pass.need() == NEED_NOTES {
+            let .Some(own) = s.noting else { continue }
+            module = own
+        }
+        let made = pass.make(mut k.dev, module, env)?
+        if pass.tagged() { s.tagged.push((mask, pass, made)) } else { s.made[pass.slot()] = .Some(made) }
+        any = true
+    }
+    any
+}
+
+/// Of a plan, what is worth making in this environment.
+priv fn MaterialEnv.trimmed(e: MaterialEnv, need: u32) -> u32 {
+    if need & NEED_NOTES == 0u32 { return need }
+    if !e.notes { return need & (NEED_NOTES ^ 0xffff_ffffu32) }
+    // Pieces with holes and the pictures of other cameras still take the ordinary way. Anything else
+    // that does asks for it once it is drawn.
+    if need & NEED_HOLES == 0u32 && !e.pictures { need & (NEED_MODEL ^ 0xffff_ffffu32) } else { need }
+}
+
+/// Makes ready what `take` or `change` would compile for this environment, so that they find it.
+/// Returns whether anything was missing.
+pub fn MaterialPrograms.prepare(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv) -> bool fails { ShaderError, pe_gpu_abi.AbiError } {
+    let before = p.clock
+    p.batch += 1u64
+    p.hosts = MaterialHosts { thin: "", lit: "" }
+    for i in 0u64..p.active.len() {
+        let need = env.trimmed(p.needs_of(i))
+        let shader = p.active[i].plan.shader.clone()
+        if need & NEEDS_THIN != 0u32 { let _ = p.supply(mut k, env, shader, need & NEEDS_THIN, false, .None)? }
+        if need & NEEDS_LIT != 0u32 { let _ = p.supply(mut k, env, shader, need & NEEDS_LIT, true, .None)? }
+    }
+    p.hosts = MaterialHosts { thin: "", lit: "" }
+    p.clock != before
+}
+
+/// Takes over the masters of a project, or the same ones for another environment.
+pub fn MaterialPrograms.take(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv, move plan: Vec<MaterialPlan>) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+    p.batch += 1u64
+    p.hosts = MaterialHosts { thin: "", lit: "" }
+    let before = p.clock
+    let next: Vec<ActiveMaterial> = []
+    for one in move plan {
+        let need = env.trimmed(one.need)
+        let thin: Option<u32> = if need & NEEDS_THIN != 0u32 { .Some(p.supply(mut k, env, one.shader, need & NEEDS_THIN, false, .None)?) } else { .None }
+        let lit: Option<u32> = if need & NEEDS_LIT != 0u32 { .Some(p.supply(mut k, env, one.shader, need & NEEDS_LIT, true, .None)?) } else { .None }
+        next.push(ActiveMaterial { plan: move one, cached: true, thin, lit })
+    }
+    p.hosts = MaterialHosts { thin: "", lit: "" }
+    let out = MaterialChange { changed: p.clock != before || next.len() != p.active.len() || p.env.signals.mask() != env.signals.mask() }
+    let thin_used = Vec.filled<bool>(p.thin.stock.len(), false)
+    let lit_used = Vec.filled<bool>(p.lit.stock.len(), false)
+    for i in 0u64..next.len() {
+        if next[i].thin is .Some(at) {
+            p.clock += 1u64
+            p.thin.stock[at.to_u64()].used = p.clock
+            thin_used[at.to_u64()] = true
+            if p.thin.stock[at.to_u64()].batch == p.batch { next[i].cached = false }
+        }
+        if next[i].lit is .Some(at) {
+            p.clock += 1u64
+            p.lit.stock[at.to_u64()].used = p.clock
+            lit_used[at.to_u64()] = true
+            if p.lit.stock[at.to_u64()].batch == p.batch { next[i].cached = false }
+        }
+        if next[i].cached { out.cached += 1u32 } else { out.compiled += 1u32 }
+        if i < p.active.len() { if p.active[i].thin != next[i].thin || p.active[i].lit != next[i].lit { out.changed = true } }
+    }
+    p.env = env
+    p.active = move next
+    if out.changed { p.generation += 1u64 }
+    p.thin.trim(mut k, thin_used.view_of())
+    p.lit.trim(mut k, lit_used.view_of())
+    p.hits += out.cached.to_u64()
+    p.misses += out.compiled.to_u64()
+    out
+}
+
+/// The same masters for another environment. Programs without light stay, unless a tag changed them.
+pub fn MaterialPrograms.change(mut p: MaterialPrograms, mut k: Keeper, env: MaterialEnv) -> MaterialChange fails { ShaderError, pe_gpu_abi.AbiError } {
+    if p.env == env { return MaterialChange { cached: p.active.len().to_u32() } }
+    let plan: Vec<MaterialPlan> = []
+    for i in 0u64..p.active.len() {
+        let old = p.active[i].plan.clone()
+        old.need = p.needs_of(i)
+        plan.push(move old)
+    }
+    p.take(mut k, env, move plan)?
+}
+
+/// What the programs of a master serve at present.
+priv fn MaterialPrograms.needs_of(p: MaterialPrograms, i: u64) -> u32 {
+    let mask = p.env.signals.mask()
+    let out = 0u32
+    if p.active[i].thin is .Some(at) { out |= p.thin.stock[at.to_u64()].serves(mask) }
+    if p.active[i].lit is .Some(at) { out |= p.lit.stock[at.to_u64()].serves(mask) }
+    out
+}
+
+/// Makes what the draws of a frame need and the plan could not foresee: a solid thing that fades, a
+/// thing taken into the hand, a picture of IDs. `needs` is by the number of the master less one.
+/// Returns whether groups must be made again.
+pub fn MaterialPrograms.ensure(mut p: MaterialPrograms, mut k: Keeper, needs: [u32]) -> bool fails { ShaderError, pe_gpu_abi.AbiError } {
+    let env = p.env
+    let before = p.clock
+    let attached = false
+    p.batch += 1u64
+    for i in 0u64..std.num.min(needs.len(), p.active.len()) {
+        let has = p.needs_of(i)
+        if p.active[i].thin is .Some(at) { if p.thin.stock[at.to_u64()].refused is .Some(_) { has |= NEED_NOTES } }
+        let lacks = needs[i] & (has ^ 0xffff_ffffu32)
+        if lacks == 0u32 { continue }
+        let shader = p.active[i].plan.shader.clone()
+        if lacks & NEEDS_THIN != 0u32 {
+            let had = p.active[i].thin
+            let at = p.supply(mut k, env, shader, lacks & NEEDS_THIN, false, had)?
+            if had is .None { attached = true }
+            p.active[i].thin = .Some(at)
+        }
+        if lacks & NEEDS_LIT != 0u32 {
+            let had = p.active[i].lit
+            let at = p.supply(mut k, env, shader, lacks & NEEDS_LIT, true, had)?
+            if had is .None { attached = true }
+            p.active[i].lit = .Some(at)
+        }
+    }
+    p.hosts = MaterialHosts { thin: "", lit: "" }
+    if p.clock == before && !attached { return false }
+    p.generation += 1u64
+    true
+}
+
+pub fn MaterialPrograms.master(p: MaterialPrograms, number: u32) -> Option<view ActiveMaterial> {
+    if number == 0u32 || number.to_u64() > p.active.len() { return .None }
+    .Some(p.active[number.to_u64() - 1u64])
+}
+
+/// The program of a master for a pass, if it has one.
+pub fn MaterialPrograms.program(p: MaterialPrograms, number: u32, pass: MaterialPass) -> Option<pe_gpu_abi.RenderPipeline> {
+    let m = p.master(number)?
+    if pass.slot() >= FIRST_LIT { p.lit.stock[(m.lit?).to_u64()].find(pass, 0u32) } else { p.thin.stock[(m.thin?).to_u64()].find(pass, p.env.signals.mask()) }
+}
+
+/// Why a master cannot take notes, if that was tried in vain.
+pub fn MaterialPrograms.cannot_note(p: MaterialPrograms, number: u32) -> Option<str> {
+    let m = p.master(number)?
+    p.thin.stock[(m.thin?).to_u64()].refused.clone()
+}
+
+/// How many masters fill the thin G-buffer, in either way.
+pub fn MaterialPrograms.thin_masters(p: MaterialPrograms) -> u32 {
+    let out = 0u32
+    for i in 0u64..p.active.len() { if p.needs_of(i) & (NEED_MODEL | NEED_NOTES) != 0u32 { out += 1u32 } }
+    out
+}
+
+/// What a report says of a master: the programs without light, those with it, and the digest of its shaders.
+@derive(Eq, Show)
+pub struct MaterialReport {
+    pub id: str
+    pub number: u32
+    pub digest: [u8; 32]
+    pub thin: u32
+    pub lit: u32
+    pub cached: bool
+    pub cannot_note: Option<str>
+}
+
+pub fn MaterialPrograms.report(p: MaterialPrograms) -> Vec<MaterialReport> {
+    let out: Vec<MaterialReport> = []
+    let mask = p.env.signals.mask()
+    for m in p.active {
+        let keys = Vec.new<u8>()
+        let (thin, lit) = (0u32, 0u32)
+        if m.thin is .Some(at) {
+            thin = p.thin.stock[at.to_u64()].count(mask)
+            for i in 0u64..32u64 { keys.push(p.thin.stock[at.to_u64()].key[i]) }
+        }
+        if m.lit is .Some(at) {
+            lit = p.lit.stock[at.to_u64()].count(mask)
+            for i in 0u64..32u64 { keys.push(p.lit.stock[at.to_u64()].key[i]) }
+        }
+        let digest = [0u8; 32]
+        if keys.len() == 64u64 { digest = pe_codec.digest_bytes(keys.view_of()) } else { for i in 0u64..keys.len() { digest[i] = keys[i] } }
+        out.push(MaterialReport { id: m.plan.shader.id.clone(), number: m.plan.number, digest, thin, lit, cached: m.cached, cannot_note: p.cannot_note(m.plan.number) })
+    }
+    out
+}
+
+/// How many shaders are kept, in use or not.
+pub fn MaterialPrograms.kept(p: MaterialPrograms) -> u64 { p.thin.len() + p.lit.len() }
