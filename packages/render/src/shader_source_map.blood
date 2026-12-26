@@ -1,0 +1,677 @@
+/// Reads the outline of a WGSL text: its functions, what each of them calls, and the type of a
+/// simple expression. Only for texts that the renderer joined itself. Anything that it does not
+/// understand is told as unknown, never guessed.
+namespace pe_render
+
+/// Some of the bytes of a text, from `at` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Stretch {
+    pub at: u64
+    pub end: u64
+}
+
+pub const NO_STRETCH: Stretch = Stretch { at: 0u64, end: 0u64 }
+
+pub fn Stretch.is_empty(s: Stretch) -> bool { s.end <= s.at }
+
+/// A name that a function declares inside, with where it holds.
+@derive(Copy)
+priv struct InnerName {
+    name: Stretch
+    /// The type as it is written, or nothing
+    kind: Stretch
+    init: Stretch
+    since: u64
+    until: u64
+}
+
+pub struct WgslFunction {
+    pub name: str
+    /// A stage of the shader, which nothing can call
+    pub entry: bool
+    /// Between its brackets, then what it returns with the arrow, then between its braces
+    pub takes: Stretch
+    pub gives: Stretch
+    pub body: Stretch
+    /// The functions that it names, in the order of their first use
+    pub uses: Vec<u32>
+    inner: Vec<InnerName>
+}
+
+@derive(Copy)
+priv struct OuterName {
+    kind: Stretch
+    init: Stretch
+}
+
+pub struct WgslOutline {
+    /// The text with every comment blanked, at the same places
+    pub code: str
+    /// In the order of the text
+    pub functions: Vec<WgslFunction>
+    numbers: pe_codec.SortedMap<u32>
+    structs: pe_codec.SortedMap<Stretch>
+    globals: pe_codec.SortedMap<OuterName>
+    aliases: pe_codec.SortedMap<Stretch>
+}
+
+pub fn is_word_byte(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 }
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn is_blank(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
+
+/// The text with spaces for its comments. Line ends stay.
+pub fn without_wgsl_comments(text: str) -> str {
+    let b: [u8] = text
+    let out = Vec.with_capacity<u8>(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if i + 1u64 < b.len() && b[i] == 47u8 && b[i + 1u64] == 47u8 {
+            while i < b.len() && b[i] != 10u8 {
+                out.push(32u8)
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < b.len() && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+            // They may hold others.
+            let depth = 0u32
+            while i < b.len() {
+                let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+                let step = 1u64
+                if b[i] == 47u8 && next == 42u8 {
+                    depth += 1u32
+                    step = 2u64
+                } else if b[i] == 42u8 && next == 47u8 {
+                    depth -= 1u32
+                    step = 2u64
+                }
+                for k in i..i + step { out.push(if b[k] == 10u8 { 10u8 } else { 32u8 }) }
+                i += step
+                if depth == 0u32 { break }
+            }
+            continue
+        }
+        out.push(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The place after the bracket that closes the one at `open`.
+pub fn wgsl_closed(code: str, open: u64) -> Option<u64> {
+    let b: [u8] = code
+    if open >= b.len() { return .None }
+    let a = b[open]
+    let z = if a == 40u8 { 41u8 } else if a == 123u8 { 125u8 } else if a == 91u8 { 93u8 } else { return .None }
+    let depth = 0u32
+    for i in open..b.len() {
+        if b[i] == a { depth += 1u32 }
+        if b[i] == z {
+            depth -= 1u32
+            if depth == 0u32 { return .Some(i + 1u64) }
+        }
+    }
+    .None
+}
+
+priv fn skip_blanks(b: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && is_blank(b[i]) { i += 1u64 }
+    i
+}
+
+priv fn word_end(b: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && is_word_byte(b[i]) { i += 1u64 }
+    i
+}
+
+/// The end of a number that starts at `at`, so that `1.` or `2e-3` take nothing of what follows.
+priv fn number_end(b: [u8], at: u64, end: u64) -> u64 {
+    let hex = at + 1u64 < end && b[at] == 48u8 && (b[at + 1u64] | 32u8) == 120u8
+    let i = at
+    while i < end {
+        let c = b[i]
+        if is_word_byte(c) || c == 46u8 {
+            i += 1u64
+        } else if (c == 43u8 || c == 45u8) && !hex && (b[i - 1u64] | 32u8) == 101u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// After the angle brackets that open at `at`, if they do.
+priv fn after_angles(b: [u8], at: u64, end: u64) -> u64 {
+    let i = skip_blanks(b, at, end)
+    if i >= end || b[i] != 60u8 { return at }
+    let depth = 0u32
+    while i < end {
+        if b[i] == 60u8 { depth += 1u32 }
+        if b[i] == 62u8 {
+            depth -= 1u32
+            if depth == 0u32 { return i + 1u64 }
+        }
+        i += 1u64
+    }
+    end
+}
+
+/// The first of either byte from `at` on, or `end`.
+priv fn first_of(b: [u8], at: u64, end: u64, one: u8, two: u8) -> u64 {
+    let i = at
+    while i < end && b[i] != one && b[i] != two { i += 1u64 }
+    i
+}
+
+/// After an attribute whose `@` is at `at`.
+priv fn after_attribute(code: str, at: u64, end: u64) -> u64 {
+    let b: [u8] = code
+    let i = word_end(b, skip_blanks(b, at + 1u64, end), end)
+    let open = skip_blanks(b, i, end)
+    if open < end && b[open] == 40u8 { wgsl_closed(code, open) ?? end } else { i }
+}
+
+/// Reads `name : type = value` from `at` on. Gives the name, the type and where the value begins, or
+/// the end of the type.
+priv fn read_name(code: str, at: u64, end: u64) -> (Stretch, Stretch, u64) {
+    let b: [u8] = code
+    let start = skip_blanks(b, at, end)
+    let name = Stretch { at: start, end: word_end(b, start, end) }
+    let i = skip_blanks(b, name.end, end)
+    let kind = NO_STRETCH
+    if i < end && b[i] == 58u8 {
+        kind = Stretch { at: i + 1u64, end: first_of(b, i + 1u64, end, 61u8, 59u8) }
+        i = kind.end
+    }
+    if i < end && b[i] == 61u8 { i += 1u64 }
+    (name, kind, i)
+}
+
+/// None if a bracket of the text does not close.
+pub fn WgslOutline.of(text: str) -> Option<WgslOutline> {
+    let o = WgslOutline {
+        code: without_wgsl_comments(text), functions: [], numbers: pe_codec.SortedMap.new<u32>()
+        structs: pe_codec.SortedMap.new<Stretch>(), globals: pe_codec.SortedMap.new<OuterName>(), aliases: pe_codec.SortedMap.new<Stretch>()
+    }
+    if !o.read_outside() { return .None }
+    for i in 0u64..o.functions.len() { o.read_inside(i) }
+    .Some(o)
+}
+
+priv fn WgslOutline.read_outside(mut o: WgslOutline) -> bool {
+    let code = o.code.clone()
+    let b: [u8] = code
+    let end = b.len()
+    let i = 0u64
+    let entry = false
+    while i < end {
+        let c = b[i]
+        if c == 64u8 {
+            let start = skip_blanks(b, i + 1u64, end)
+            let word = code[start..word_end(b, start, end)]
+            if word == "vertex" || word == "fragment" || word == "compute" { entry = true }
+            i = after_attribute(code, i, end)
+            continue
+        }
+        if !is_word_byte(c) {
+            i += 1u64
+            continue
+        }
+        let stop = word_end(b, i, end)
+        let word = code[i..stop]
+        if word == "fn" {
+            let start = skip_blanks(b, stop, end)
+            let name = Stretch { at: start, end: word_end(b, start, end) }
+            let open = first_of(b, name.end, end, 40u8, 40u8)
+            let shut = wgsl_closed(code, open) ?? return false
+            let brace = first_of(b, shut, end, 123u8, 123u8)
+            let last = wgsl_closed(code, brace) ?? return false
+            let _ = o.numbers.insert(code[name.at..name.end].clone(), o.functions.len().to_u32())
+            o.functions.push(WgslFunction {
+                name: code[name.at..name.end].clone(), entry, takes: Stretch { at: open + 1u64, end: shut - 1u64 }, gives: Stretch { at: shut, end: brace }
+                body: Stretch { at: brace + 1u64, end: last - 1u64 }, uses: [], inner: []
+            })
+            entry = false
+            i = last
+            continue
+        }
+        if word == "struct" {
+            let start = skip_blanks(b, stop, end)
+            let brace = first_of(b, start, end, 123u8, 123u8)
+            let last = wgsl_closed(code, brace) ?? return false
+            let _ = o.structs.insert(code[start..word_end(b, start, end)].clone(), Stretch { at: brace + 1u64, end: last - 1u64 })
+            i = last
+            continue
+        }
+        if word == "alias" {
+            let (name, _, value) = read_name(code, stop, end)
+            let last = first_of(b, value, end, 59u8, 59u8)
+            let _ = o.aliases.insert(code[name.at..name.end].clone(), Stretch { at: value, end: last })
+            i = last
+            continue
+        }
+        if word == "var" || word == "const" || word == "override" {
+            let (name, kind, value) = read_name(code, after_angles(b, stop, end), end)
+            let last = first_of(b, value, end, 59u8, 59u8)
+            let _ = o.globals.insert(code[name.at..name.end].clone(), OuterName { kind, init: Stretch { at: value, end: last } })
+            i = last
+            continue
+        }
+        i = stop
+    }
+    true
+}
+
+/// Where a function declares names of its own, and which functions it names.
+priv fn WgslOutline.read_inside(mut o: WgslOutline, which: u64) {
+    let b: [u8] = o.code
+    let (takes, body) = (o.functions[which].takes, o.functions[which].body)
+    let inner = Vec.new<InnerName>()
+    let uses = Vec.new<u32>()
+    // The arguments
+    let i = takes.at
+    while i < takes.end {
+        i = skip_blanks(b, i, takes.end)
+        while i < takes.end && b[i] == 64u8 { i = skip_blanks(b, after_attribute(o.code, i, takes.end), takes.end) }
+        let name = Stretch { at: i, end: word_end(b, i, takes.end) }
+        let start = first_of(b, name.end, takes.end, 58u8, 58u8)
+        let depth = 0u32
+        i = start
+        while i < takes.end && (depth > 0u32 || b[i] != 44u8) {
+            if b[i] == 60u8 { depth += 1u32 }
+            if b[i] == 62u8 && depth > 0u32 { depth -= 1u32 }
+            i += 1u64
+        }
+        if !name.is_empty() { inner.push(InnerName { name, kind: Stretch { at: std.num.min(start + 1u64, i), end: i }, init: NO_STRETCH, since: body.at, until: body.end }) }
+        i += 1u64
+    }
+    // Which names hold, and how many did when each block began. A loop has a block around its own.
+    let open: Vec<u32> = [k.to_u32() for k in 0u64..inner.len()]
+    let blocks = Vec.new<(u64, bool)>()
+    let waits: Option<InnerName> = .None
+    let member = false
+    i = body.at
+    while i < body.end {
+        let c = b[i]
+        if is_digit(c) {
+            i = number_end(b, i, body.end)
+            member = false
+            continue
+        }
+        if !is_word_byte(c) {
+            if c == 64u8 {
+                i = after_attribute(o.code, i, body.end)
+                continue
+            }
+            if c == 123u8 { blocks.push((open.len(), false)) }
+            if c == 125u8 {
+                close_block(mut blocks, mut open, mut inner, i)
+                if !blocks.is_empty() && blocks[blocks.len() - 1u64].1 { close_block(mut blocks, mut open, mut inner, i) }
+            }
+            if c == 59u8 {
+                if waits is .Some(w) {
+                    let made = w
+                    made.init.end = if made.init.is_empty() && made.init.at == 0u64 { 0u64 } else { i }
+                    made.since = i
+                    open.push(inner.len().to_u32())
+                    inner.push(made)
+                    waits = .None
+                }
+            }
+            // A number may begin with its point.
+            if c == 46u8 && i + 1u64 < body.end && is_digit(b[i + 1u64]) {
+                i = number_end(b, i, body.end)
+                continue
+            }
+            if !is_blank(c) { member = c == 46u8 }
+            i += 1u64
+            continue
+        }
+        let stop = word_end(b, i, body.end)
+        let word = o.code[i..stop]
+        if member {
+            member = false
+            i = stop
+            continue
+        }
+        if word == "for" { blocks.push((open.len(), true)) }
+        if word == "let" || word == "var" || word == "const" {
+            let (name, kind, value) = read_name(o.code, if word == "var" { after_angles(b, stop, body.end) } else { stop }, body.end)
+            waits = .Some(InnerName { name, kind, init: if value < body.end && b[value] == 59u8 { NO_STRETCH } else { Stretch { at: value, end: value } }, since: 0u64, until: body.end })
+            i = value
+            continue
+        }
+        if o.numbers.get_view(word) is .Some(f) {
+            let hidden = false
+            for k in 0u64..open.len() {
+                let n = inner[open[k].to_u64()].name
+                if o.code[n.at..n.end] == word { hidden = true }
+            }
+            let number = f.to_owned()
+            if !hidden && !uses.contains(number) { uses.push(number) }
+        }
+        i = stop
+    }
+    o.functions[which].inner = move inner
+    o.functions[which].uses = move uses
+}
+
+priv fn close_block(mut blocks: Vec<(u64, bool)>, mut open: Vec<u32>, mut inner: Vec<InnerName>, at: u64) {
+    let (before, _) = blocks.pop() catch { NotFound => return }
+    for k in before..open.len() { inner[open[k].to_u64()].until = at }
+    open.truncate(before)
+}
+
+pub fn WgslOutline.function(o: WgslOutline, name: str) -> Option<u32> { o.numbers.get_cloned(name) }
+
+/// The functions that something can call, each after all that it calls itself. Otherwise they stay
+/// in the order of the text. None if one calls itself.
+pub fn WgslOutline.in_turn(o: WgslOutline) -> Option<Vec<u32>> {
+    let state = Vec.filled<u8>(o.functions.len(), 0u8)
+    let out = Vec.new<u32>()
+    for i in 0u64..o.functions.len() { if !o.visit(i, mut state, mut out) { return .None } }
+    .Some(out)
+}
+
+priv fn WgslOutline.visit(o: WgslOutline, i: u64, mut state: Vec<u8>, mut out: Vec<u32>) -> bool {
+    if state[i] == 2u8 { return true }
+    if state[i] == 1u8 { return false }
+    state[i] = 1u8
+    for k in 0u64..o.functions[i].uses.len() { if !o.visit(o.functions[i].uses[k].to_u64(), mut state, mut out) { return false } }
+    state[i] = 2u8
+    if !o.functions[i].entry { out.push(i.to_u32()) }
+    true
+}
+
+/// How many numbers a value of this type holds. None for one that is neither a number nor a vector.
+pub fn WgslOutline.lanes(o: WgslOutline, kind: str) -> Option<u32> {
+    let t = o.plain(kind)
+    if t == "f32" || t == "i32" || t == "u32" || t == "bool" || t == "f16" { return .Some(1u32) }
+    if t.len < 4u64 || !t.starts_with("vec") { return .None }
+    let b: [u8] = t
+    let n = b[3u64]
+    if n < 50u8 || n > 52u8 || !(t.len == 4u64 || b[4u64] == 60u8 || (t.len == 5u64 && is_word_byte(b[4u64]))) { return .None }
+    .Some((n - 48u8).to_u32())
+}
+
+/// Columns and rows of a matrix.
+priv fn matrix_of(t: str) -> Option<(u32, u32)> {
+    let b: [u8] = t
+    if b.len() < 6u64 || !t.starts_with("mat") || b[4u64] != 120u8 { return .None }
+    .Some(((b[3u64] - 48u8).to_u32(), (b[5u64] - 48u8).to_u32()))
+}
+
+priv fn vector_of(n: u32) -> str { if n == 1u32 { "f32" } else { "vec${n}f" } }
+
+/// The type behind its aliases and pointers, without blanks around it.
+priv fn WgslOutline.plain(o: WgslOutline, kind: str) -> str {
+    let t = std.text.trim(kind)
+    for _ in 0u32..8u32 {
+        if o.aliases.get_view(t) is .Some(s) {
+            t = std.text.trim(o.code[s.at..s.end])
+            continue
+        }
+        if t.starts_with("ptr<") {
+            let parts = inside_angles(t)
+            if parts.len() < 2u64 { break }
+            t = parts[1u64].clone()
+            continue
+        }
+        break
+    }
+    t
+}
+
+/// What stands between the angle brackets of a type, by its commas.
+priv fn inside_angles(t: str) -> Vec<str> {
+    let b: [u8] = t
+    let out = Vec.new<str>()
+    let open = first_of(b, 0u64, b.len(), 60u8, 60u8)
+    if open + 1u64 >= b.len() { return out }
+    let depth = 0u32
+    let start = open + 1u64
+    for i in open + 1u64..b.len() {
+        if b[i] == 60u8 { depth += 1u32 }
+        if depth == 0u32 && (b[i] == 44u8 || b[i] == 62u8) {
+            if i > start { out.push(std.text.trim(t[start..i])) }
+            start = i + 1u64
+            if b[i] == 62u8 { break }
+        } else if b[i] == 62u8 {
+            depth -= 1u32
+        }
+    }
+    out
+}
+
+/// A place in an expression inside of a function.
+priv struct ExpressionReader {
+    at: u64
+    end: u64
+    function: u64
+    depth: u32
+}
+
+/// The type of the expression in `of`, which stands inside of a function.
+pub fn WgslOutline.type_of(o: WgslOutline, function: u32, of: Stretch) -> Option<str> { o.type_within(function.to_u64(), of, 0u32) }
+
+priv fn WgslOutline.type_within(o: WgslOutline, function: u64, of: Stretch, depth: u32) -> Option<str> {
+    if depth > 24u32 { return .None }
+    let r = ExpressionReader { at: of.at, end: of.end, function, depth }
+    let t = o.sum(mut r)?
+    let b: [u8] = o.code
+    if skip_blanks(b, r.at, r.end) < r.end { return .None }
+    .Some(t)
+}
+
+priv fn WgslOutline.widest(o: WgslOutline, a: str, b: str) -> str {
+    if (o.lanes(b) ?? 0u32) > (o.lanes(a) ?? 0u32) { b.clone() } else { a.clone() }
+}
+
+/// Every operator but the three of `product` gives as many numbers as its wider side.
+priv fn WgslOutline.sum(o: WgslOutline, mut r: ExpressionReader) -> Option<str> {
+    let b: [u8] = o.code
+    let t = o.product(mut r)?
+    loop {
+        r.at = skip_blanks(b, r.at, r.end)
+        if r.at >= r.end { return .Some(t) }
+        let c = b[r.at]
+        if !(c == 43u8 || c == 45u8 || c == 38u8 || c == 124u8 || c == 94u8 || c == 60u8 || c == 62u8 || c == 61u8 || c == 33u8) { return .Some(t) }
+        r.at += 1u64
+        while r.at < r.end && (b[r.at] == 38u8 || b[r.at] == 124u8 || b[r.at] == 60u8 || b[r.at] == 62u8 || b[r.at] == 61u8) { r.at += 1u64 }
+        let next = o.product(mut r)?
+        t = o.widest(t, next)
+    }
+}
+
+priv fn WgslOutline.product(o: WgslOutline, mut r: ExpressionReader) -> Option<str> {
+    let b: [u8] = o.code
+    let t = o.single(mut r)?
+    loop {
+        r.at = skip_blanks(b, r.at, r.end)
+        if r.at >= r.end { return .Some(t) }
+        let c = b[r.at]
+        if c != 42u8 && c != 47u8 && c != 37u8 { return .Some(t) }
+        r.at += 1u64
+        let next = o.single(mut r)?
+        t = match (matrix_of(t), matrix_of(next)) {
+            (.Some(x), .Some(y)) => "mat${y.0}x${x.1}f"
+            (.Some(x), .None) => if (o.lanes(next) ?? 1u32) > 1u32 { vector_of(x.1) } else { t.clone() }
+            (.None, .Some(y)) => if (o.lanes(t) ?? 1u32) > 1u32 { vector_of(y.0) } else { next.clone() }
+            _ => o.widest(t, next)
+        }
+    }
+}
+
+priv fn WgslOutline.single(o: WgslOutline, mut r: ExpressionReader) -> Option<str> {
+    let b: [u8] = o.code
+    r.at = skip_blanks(b, r.at, r.end)
+    while r.at < r.end && (b[r.at] == 45u8 || b[r.at] == 33u8 || b[r.at] == 126u8 || b[r.at] == 42u8 || b[r.at] == 38u8) { r.at = skip_blanks(b, r.at + 1u64, r.end) }
+    if r.at >= r.end { return .None }
+    let c = b[r.at]
+    let t = ""
+    if c == 40u8 {
+        let shut = wgsl_closed(o.code, r.at)?
+        t = o.type_within(r.function, Stretch { at: r.at + 1u64, end: shut - 1u64 }, r.depth + 1u32)?
+        r.at = shut
+    } else if is_digit(c) || c == 46u8 {
+        r.at = number_end(b, r.at, r.end)
+        t = "f32"
+    } else if is_word_byte(c) {
+        let start = r.at
+        r.at = word_end(b, r.at, r.end)
+        let word = o.code[start..r.at].clone()
+        if word == "true" || word == "false" {
+            t = "bool"
+        } else {
+            let after = if takes_a_type(word) { after_angles(b, r.at, r.end) } else { r.at }
+            let open = skip_blanks(b, after, r.end)
+            if open < r.end && b[open] == 40u8 {
+                let shut = wgsl_closed(o.code, open)?
+                t = o.type_of_call(r, word, o.code[start..after].clone(), Stretch { at: open + 1u64, end: shut - 1u64 })?
+                r.at = shut
+            } else {
+                t = o.type_of_name(r, word, start)?
+            }
+        }
+    } else {
+        return .None
+    }
+    // Members and places in arrays
+    loop {
+        r.at = skip_blanks(b, r.at, r.end)
+        if r.at >= r.end { return .Some(t) }
+        if b[r.at] == 91u8 {
+            r.at = wgsl_closed(o.code, r.at)?
+            let own = o.plain(t)
+            t = if matrix_of(own) is .Some(m) {
+                vector_of(m.1)
+            } else if own.starts_with("array<") {
+                let parts = inside_angles(own)
+                if parts.is_empty() { return .None }
+                parts[0u64].clone()
+            } else {
+                let _ = o.lanes(own)?
+                "f32"
+            }
+            continue
+        }
+        if b[r.at] != 46u8 { return .Some(t) }
+        let start = skip_blanks(b, r.at + 1u64, r.end)
+        r.at = word_end(b, start, r.end)
+        let member = o.code[start..r.at].clone()
+        let own = o.plain(t)
+        t = if o.lanes(own) is .Some(_) { vector_of(member.len.to_u32()) } else { o.type_of_member(own, member)? }
+    }
+}
+
+priv fn takes_a_type(word: str) -> bool { word.starts_with("vec") || word.starts_with("mat") || word == "array" || word == "bitcast" }
+
+priv fn WgslOutline.type_of_member(o: WgslOutline, owner: str, member: str) -> Option<str> {
+    let b: [u8] = o.code
+    let body = o.structs.get_cloned(owner)?
+    let i = body.at
+    while i < body.end {
+        i = skip_blanks(b, i, body.end)
+        while i < body.end && b[i] == 64u8 { i = skip_blanks(b, after_attribute(o.code, i, body.end), body.end) }
+        let name = Stretch { at: i, end: word_end(b, i, body.end) }
+        let start = first_of(b, name.end, body.end, 58u8, 58u8)
+        let depth = 0u32
+        i = start
+        while i < body.end && (depth > 0u32 || (b[i] != 44u8 && b[i] != 59u8)) {
+            if b[i] == 60u8 { depth += 1u32 }
+            if b[i] == 62u8 && depth > 0u32 { depth -= 1u32 }
+            i += 1u64
+        }
+        if start < i && o.code[name.at..name.end] == member { return .Some(std.text.trim(o.code[start + 1u64..i])) }
+        i += 1u64
+    }
+    .None
+}
+
+/// The type of a name as it is written, or that of its first value.
+priv fn WgslOutline.type_of_name(o: WgslOutline, r: ExpressionReader, word: str, at: u64) -> Option<str> {
+    let found: Option<InnerName> = .None
+    for k in 0u64..o.functions[r.function].inner.len() {
+        let n = o.functions[r.function].inner[k]
+        if at >= n.since && at < n.until && o.code[n.name.at..n.name.end] == word { found = .Some(n) }
+    }
+    if found is .Some(n) {
+        if !n.kind.is_empty() { return .Some(o.plain(o.code[n.kind.at..n.kind.end])) }
+        return o.type_within(r.function, n.init, r.depth + 1u32)
+    }
+    let g = o.globals.get_cloned(word)?
+    if !g.kind.is_empty() { return .Some(o.plain(o.code[g.kind.at..g.kind.end])) }
+    o.type_within(r.function, g.init, r.depth + 1u32)
+}
+
+/// Where the arguments of a call lie.
+priv fn arguments_in(code: str, all: Stretch) -> Vec<Stretch> {
+    let b: [u8] = code
+    let out = Vec.new<Stretch>()
+    let depth = 0u32
+    let start = all.at
+    for i in all.at..all.end {
+        let c = b[i]
+        if c == 40u8 || c == 91u8 { depth += 1u32 }
+        if c == 41u8 || c == 93u8 { depth -= 1u32 }
+        if c == 44u8 && depth == 0u32 {
+            out.push(Stretch { at: start, end: i })
+            start = i + 1u64
+        }
+    }
+    if skip_blanks(b, start, all.end) < all.end { out.push(Stretch { at: start, end: all.end }) }
+    out
+}
+
+priv fn is_one_of(all: [str], name: str) -> bool {
+    for i in 0u64..all.len() { if all[i] == name { return true } }
+    false
+}
+
+/// `whole` is the name with the types in angle brackets behind it.
+priv fn WgslOutline.type_of_call(o: WgslOutline, r: ExpressionReader, name: str, whole: str, given: Stretch) -> Option<str> {
+    let b: [u8] = o.code
+    if o.numbers.get_cloned(name) is .Some(f) {
+        let gives = o.functions[f.to_u64()].gives
+        let i = skip_blanks(b, gives.at, gives.end)
+        if i + 1u64 >= gives.end || b[i] != 45u8 { return .None }
+        i = skip_blanks(b, i + 2u64, gives.end)
+        while i < gives.end && b[i] == 64u8 { i = skip_blanks(b, after_attribute(o.code, i, gives.end), gives.end) }
+        return .Some(o.plain(o.code[i..gives.end]))
+    }
+    if name == "bitcast" {
+        let parts = inside_angles(whole)
+        return if parts.is_empty() { .None } else { .Some(parts[0u64].clone()) }
+    }
+    let kind = o.plain(whole)
+    if o.lanes(kind) is .Some(_) || matrix_of(kind) is .Some(_) || o.structs.contains(kind) || kind.starts_with("array<") { return .Some(kind) }
+    if is_one_of(["length", "distance", "dot", "determinant", "any", "all", "arrayLength", "pack4x8unorm", "pack4x8snorm", "pack2x16float", "pack2x16unorm", "pack2x16snorm"], name) { return .Some("f32") }
+    if name == "cross" { return .Some("vec3f") }
+    if name == "unpack4x8unorm" || name == "unpack4x8snorm" { return .Some("vec4f") }
+    if name == "unpack2x16float" || name == "unpack2x16unorm" || name == "unpack2x16snorm" { return .Some("vec2f") }
+    if name.starts_with("textureSampleCompare") { return .Some("f32") }
+    let args = arguments_in(o.code, given)
+    if args.is_empty() { return .None }
+    if name.starts_with("textureSample") || name == "textureLoad" || name.starts_with("textureGather") {
+        let read = o.type_within(r.function, args[0u64], r.depth + 1u32)?
+        return .Some(if read.starts_with("texture_depth") && !name.starts_with("textureGather") { "f32" } else { "vec4f" })
+    }
+    if name == "textureDimensions" {
+        let read = o.type_within(r.function, args[0u64], r.depth + 1u32)?
+        return .Some(if std.text.contains(read, "_3d") { "vec3u" } else if std.text.contains(read, "_1d") { "u32" } else { "vec2u" })
+    }
+    // These give as many numbers as the widest of what they take.
+    let alike = [
+        "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "clamp", "cos", "cosh", "degrees", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine",
+        "exp", "exp2", "faceForward", "floor", "fma", "fract", "fwidth", "fwidthCoarse", "fwidthFine", "inverseSqrt", "ldexp", "log", "log2", "max", "min", "mix", "normalize", "pow",
+        "quantizeToF16", "radians", "reflect", "refract", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step", "tan", "tanh", "trunc",
+        "countLeadingZeros", "countOneBits", "countTrailingZeros", "extractBits", "firstLeadingBit", "firstTrailingBit", "insertBits", "reverseBits",
+    ]
+    if !is_one_of(alike, name) { return .None }
+    let t = "f32"
+    for a in args { t = o.widest(t, o.type_within(r.function, a, r.depth + 1u32)?) }
+    .Some(t)
+}

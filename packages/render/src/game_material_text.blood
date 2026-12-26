@@ -1,0 +1,68 @@
+/// The shader texts of a game's own materials. Each master has two: one that writes the thin
+/// G-buffer, layers, soft shadows, depth and shadow maps and holds no light, and one that lights.
+///
+/// Port of `custom_gbuf` in `crates/render/src/graphics.rs` and of the texts that
+/// `crates/render/src/custom_pipelines.rs` compiles.
+namespace pe_render
+
+/// What the texts of all masters of a scene have in common, with the marks for one master left.
+pub struct MaterialHosts {
+    pub thin: str
+    pub lit: str
+}
+
+/// `s` is what the lit pass writes. The thin text gets the tags that its coverage programs write.
+pub fn MaterialHosts.new(of: ForwardText, s: Signals) -> MaterialHosts fails { ShaderError } {
+    MaterialHosts { thin: thin_host(of, s.thin())?, lit: s.link(forward_text(of)?)? }
+}
+
+/// Of the signals of the lit pass, those that shape the programs without light. Without a tag there
+/// is no program with attachments, so a normal shifts no place.
+pub fn Signals.thin(s: Signals) -> Signals {
+    Signals {
+        normals: s.normals && (s.ids || s.material_ids || s.feedback), ids: s.ids, material_ids: s.material_ids
+        presentation_sim: s.presentation_sim, feedback: s.feedback
+    }
+}
+
+/// The shader of the thin G-buffer before a master is in it.
+pub fn thin_host(of: ForwardText, s: Signals) -> str fails { ShaderError } {
+    let text = with_surface_reads(WGSL_CUSTOM_GBUF, of)?
+    if s.presentation_sim { text = link_streamed(text)? }
+    let fields = std.bytes.Bytes.new()
+    let tags = std.bytes.Bytes.new()
+    let at = 2u32
+    if s.normals {
+        fields.push_str("@location(2) sceneNormal:vec4f,")
+        at += 1u32
+    }
+    if s.ids {
+        fields.push_str("@location(${at}) objectTag:u32,")
+        tags.push_str("o.objectTag=u32(v.data.x);")
+        at += 1u32
+    }
+    if s.material_ids {
+        fields.push_str("@location(${at}) materialId:u32,")
+        tags.push_str("o.materialId=v.props.z+1u;")
+        at += 1u32
+    }
+    if s.feedback {
+        fields.push_str("@location(${at}) tileRequest:u32,")
+        tags.push_str("o.tileRequest=virtual_request(v);")
+    }
+    text = put_code(text, "/*OE_SIGNAL_FIELDS*/", fields.into_str_lossy(), 1u64)?
+    put_code(text, "/*OE_COVERAGE_ID*/", tags.into_str_lossy(), 2u64)?
+}
+
+/// Code that a game writes may sample inside branches, which the card's check would refuse.
+priv fn samples(m: world.MasterShader) -> bool { m.has_surface || m.has_mask }
+
+/// The text without light of one master.
+pub fn MaterialHosts.thin_text(h: MaterialHosts, m: world.MasterShader) -> str fails { ShaderError } {
+    linked_text(m.apply(h.thin), TextOptions { any_uniformity: samples(m) })?
+}
+
+/// The text of one master that lights it.
+pub fn MaterialHosts.lit_text(h: MaterialHosts, m: world.MasterShader) -> str fails { ShaderError } {
+    linked_text(m.apply(h.lit), TextOptions { lighting: true, any_uniformity: samples(m) })?
+}

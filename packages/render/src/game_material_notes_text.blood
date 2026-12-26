@@ -1,0 +1,286 @@
+/// The shader of a solid material that draws its geometry once. The depth pass notes object and
+/// triangle of each pixel, and a pass over the screen fills the thin G-buffer from the notes.
+///
+/// A material takes slopes (`dpdx`, `dpdy`, `fwidth`), which a pass over the screen cannot get from
+/// the pixels beside it: those may show something else. So the text holds three copies of the code
+/// of a material. Two of them run for the neighbours on the plane of the same triangle and keep
+/// what a slope is taken of. The third takes the slopes from that. The compiler drops the rest of
+/// the first two.
+///
+/// Port of the texts in `crates/render/src/notes.rs`. That one asks a whole WGSL compiler for the
+/// functions and types, this one `WgslOutline`. What neither can read is refused, and the material
+/// draws the ordinary way.
+namespace pe_render
+
+@derive(Eq, Show)
+pub enum NotesError {
+    /// Why the material cannot draw in this way
+    Refused { why: str }
+}
+
+/// More slopes than this would hold too many values at once.
+priv const MAX_SLOPES: u32 = 48u32
+
+@derive(Copy, Eq, Show)
+priv enum Along { X, Y, Both }
+
+/// Which of the three copies
+@derive(Copy, Eq, Show)
+priv enum NoteCopy { KeepX, KeepY, Noted }
+
+priv fn NoteCopy.tail(c: NoteCopy) -> str { match c { .KeepX => "_x", .KeepY => "_y", .Noted => "_noted" } }
+
+/// Something in a function that depends on the pixels beside it.
+@derive(Copy)
+priv struct NoteSite {
+    place: Stretch
+    /// A slope of what `of` holds, which has this many numbers. None for a call of another such function.
+    along: Option<Along>
+    lanes: u32
+    of: Stretch
+    callee: u32
+    /// The call has no arguments.
+    bare: bool
+}
+
+/// The functions that a call can reach, in an order in which each comes after those it calls.
+priv struct NoteWriter {
+    src: str
+    outline: WgslOutline
+    /// Places in `outline.functions`
+    list: Vec<u32>
+    /// In the order of the text. A slope of a slope holds the inner one.
+    sites: Vec<Vec<NoteSite>>
+    /// How many slopes a call of each function takes
+    weight: Vec<u32>
+}
+
+priv const NOT_PLAIN: str = "const PLAIN:bool=false;"
+/// Where the first two copies of `told_surface` may stop
+priv const SPOKEN: str = "/*OE_MATERIAL_HAS_SPOKEN*/"
+
+/// The program of one material that writes notes and fills the thin G-buffer from them. `linked` is
+/// its text without light. `tiles` says whether that asks for tiles of surfaces.
+pub fn noted_text(linked: str, tiles: bool) -> str fails { NotesError } {
+    let src = linked.clone()
+    // The vertex stage becomes functions that the pass over the screen can call too.
+    for name in ["visual", "visual_depth"] {
+        let head = "@vertex fn ${name}(@location(6) inst:u32,@builtin(vertex_index) corner:u32)"
+        if count_marks(src, head) != 1u64 { fail .Refused { why: "the program has no vertex stage ${name}" } }
+        src = std.text.replace(src, head, "fn ${name}(inst:u32,corner:u32)")
+    }
+    if count_marks(src, NOT_PLAIN) != 1u64 { fail .Refused { why: "the program does not say whether its models are plain" } }
+    src = std.text.replace(src, NOT_PLAIN, "override PLAIN:bool=false;")
+    let copies = note_copies(src)?
+    let own = std.text.replace(WGSL_NOTES, "/*OE_NOTE_FIELDS*/", if tiles { "@location(2) tiles:u32," } else { "" })
+    own = std.text.replace(own, "/*OE_NOTE_OUT*/", if tiles { "out.tiles=virtual_request_grad_local(v,by.dx,by.dy,by.ds,by.dt,by.ldx,by.ldy);" } else { "" })
+    join_text(["enable primitive_index;", src, own, copies])
+}
+
+/// The three copies of all that `told_surface` calls and that takes slopes.
+pub fn note_copies(src: str) -> str fails { NotesError } {
+    let .Some(outline) = WgslOutline.of(src) else { fail .Refused { why: "the program has a bracket without an end" } }
+    let .Some(turn) = outline.in_turn() else { fail .Refused { why: "a function of the program calls itself" } }
+    let w = NoteWriter { src: src.clone(), outline: move outline, list: [], sites: [], weight: [] }
+    let at_of = Vec.filled<u32>(w.outline.functions.len(), 0xffff_ffffu32)
+    for f in turn {
+        at_of[f.to_u64()] = w.list.len().to_u32()
+        w.list.push(f)
+        w.sites.push(w.slopes_of(f)?)
+        w.weight.push(0u32)
+    }
+    let .Some(told) = w.place_of("told_surface", at_of) else { fail .Refused { why: "the program tells no surface" } }
+    // The material has spoken there. What follows belongs to the last copy alone.
+    let body = w.body(told.to_u64())
+    let .Some(spoken) = place(src[body.at..body.end], SPOKEN) else { fail .Refused { why: "told_surface does not say where the material has spoken" } }
+    let calls = [w.words_in(k, at_of) for k in 0u64..w.list.len()]
+
+    // Those that `told_surface` reaches, and of them those that take a slope themselves or below
+    let reached = Vec.filled<bool>(w.list.len(), false)
+    let open: Vec<u32> = [told]
+    while !open.is_empty() {
+        let i = open.pop() catch { NotFound => break }
+        if reached[i.to_u64()] { continue }
+        reached[i.to_u64()] = true
+        for c in calls[i.to_u64()] { open.push(c) }
+    }
+    let slopes = [k == told.to_u64() || (reached[k] && !w.sites[k].is_empty()) for k in 0u64..w.list.len()]
+    loop {
+        let more = false
+        for k in 0u64..w.list.len() {
+            if !reached[k] || slopes[k] { continue }
+            for c in calls[k] { if slopes[c.to_u64()] { more = true; slopes[k] = true } }
+        }
+        if !more { break }
+    }
+    // Where each calls another of them
+    for k in 0u64..w.list.len() { if slopes[k] { w.find_calls(k, slopes, at_of) } }
+
+    let total = w.weigh(told.to_u64())
+    if total > MAX_SLOPES { fail .Refused { why: "a material that takes ${total} slopes" } }
+    for k in 0u64..w.list.len() { if slopes[k] { let _ = w.weigh(k) } }
+    let room = std.num.max(total, 1u32)
+    let out = std.text.with_capacity(32768u64)
+    out.push("var<private> note_side:vec2f;\nvar<private> note_at_x:array<vec4f,${room}>;\nvar<private> note_at_y:array<vec4f,${room}>;\n")
+    let kinds = [("f32", ",0.,0.,0.", ".x"), ("vec2f", ",0.,0.", ".xy"), ("vec3f", ",0.", ".xyz"), ("vec4f", "", "")]
+    for n in 1u64..5u64 {
+        let (t, pad, get) = kinds[n - 1u64]
+        for axis in ["x", "y"] {
+            out.push("fn note_keep_${axis}${n}(at:u32,v:${t})->${t}{note_at_${axis}[at]=vec4f(v${pad});return ${t}();}\n")
+            out.push("fn note_d${axis}${n}(at:u32,v:${t})->${t}{return (note_at_${axis}[at]${get}-v)*note_side.${axis};}\n")
+        }
+        out.push("fn note_skip${n}(at:u32,v:${t})->${t}{return ${t}();}\n")
+        out.push("fn note_width${n}(at:u32,v:${t})->${t}{return abs(note_at_x[at]${get}-v)+abs(note_at_y[at]${get}-v);}\n")
+    }
+    for which in [NoteCopy.KeepX, NoteCopy.KeepY, NoteCopy.Noted] {
+        for k in 0u64..w.list.len() {
+            if !slopes[k] { continue }
+            let short = k == told.to_u64() && which != .Noted
+            let f = w.list[k].to_u64()
+            let (takes, gives, own) = (w.outline.functions[f].takes, w.outline.functions[f].gives, w.outline.functions[f].body)
+            let given = src[takes.at..takes.end]
+            let comma = if std.text.trim(given).len == 0u64 { "" } else { "," }
+            out.push("fn ${w.outline.functions[f].name}${which.tail()}(oe_at:u32${comma}${given})${if short { "" } else { src[gives.at..gives.end] }}{")
+            let next = 0u32
+            w.put(k, Stretch { at: own.at, end: if short { own.at + spoken } else { own.end } }, which, mut next, mut out)
+            out.push("}\n")
+        }
+    }
+    out
+}
+
+priv fn NoteWriter.body(w: NoteWriter, k: u64) -> Stretch { w.outline.functions[w.list[k].to_u64()].body }
+
+priv fn NoteWriter.place_of(w: NoteWriter, name: str, at_of: Vec<u32>) -> Option<u32> {
+    let f = w.outline.function(name)?
+    let at = at_of[f.to_u64()]
+    if at == 0xffff_ffffu32 { .None } else { .Some(at) }
+}
+
+/// The slopes that a function takes itself.
+priv fn NoteWriter.slopes_of(w: NoteWriter, f: u32) -> Vec<NoteSite> fails { NotesError } {
+    let b: [u8] = w.outline.code
+    let body = w.outline.functions[f.to_u64()].body
+    let out = Vec.new<NoteSite>()
+    let i = body.at
+    while i < body.end {
+        if !is_word_byte(b[i]) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < body.end && is_word_byte(b[i]) { i += 1u64 }
+        let word = w.outline.code[start..i]
+        let along = if word == "dpdx" || word == "dpdxCoarse" || word == "dpdxFine" {
+            Along.X
+        } else if word == "dpdy" || word == "dpdyCoarse" || word == "dpdyFine" {
+            Along.Y
+        } else if word == "fwidth" || word == "fwidthCoarse" || word == "fwidthFine" {
+            Along.Both
+        } else {
+            continue
+        }
+        let open = i
+        while open < body.end && (b[open] == 32u8 || (b[open] >= 9u8 && b[open] <= 13u8)) { open += 1u64 }
+        if open >= body.end || b[open] != 40u8 { continue }
+        let .Some(shut) = wgsl_closed(w.outline.code, open) else { fail .Refused { why: "a slope without an end" } }
+        let of = Stretch { at: open + 1u64, end: shut - 1u64 }
+        let lanes = 0u32
+        if w.outline.type_of(f, of) is .Some(t) { lanes = w.outline.lanes(t) ?? 0u32 }
+        if lanes == 0u32 { fail .Refused { why: "${w.outline.functions[f.to_u64()].name} takes a slope of something that is not known to be a number or a vector" } }
+        out.push(NoteSite { place: Stretch { at: start, end: shut }, along: .Some(along), lanes, of, callee: 0u32, bare: false })
+    }
+    out
+}
+
+/// The functions of the list whose names stand anywhere in one of them.
+priv fn NoteWriter.words_in(w: NoteWriter, k: u64, at_of: Vec<u32>) -> Vec<u32> {
+    let b: [u8] = w.outline.code
+    let body = w.body(k)
+    let out = Vec.new<u32>()
+    let i = body.at
+    while i < body.end {
+        if !is_word_byte(b[i]) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < body.end && is_word_byte(b[i]) { i += 1u64 }
+        if w.place_of(w.outline.code[start..i], at_of) is .Some(c) { if !out.contains(c) { out.push(c) } }
+    }
+    out
+}
+
+/// Adds the calls of functions that take slopes to the places of one, in the order of the text.
+priv fn NoteWriter.find_calls(mut w: NoteWriter, k: u64, slopes: Vec<bool>, at_of: Vec<u32>) {
+    let body = w.body(k)
+    let found = Vec.new<NoteSite>()
+    let i = body.at
+    let code = w.outline.code.clone()
+    let b: [u8] = code
+    while i < body.end {
+        if !is_word_byte(b[i]) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < body.end && is_word_byte(b[i]) { i += 1u64 }
+        let .Some(c) = w.place_of(code[start..i], at_of) else { continue }
+        if !slopes[c.to_u64()] { continue }
+        let open = i
+        while open < body.end && (b[open] == 32u8 || (b[open] >= 9u8 && b[open] <= 13u8)) { open += 1u64 }
+        if open >= body.end || b[open] != 40u8 { continue }
+        let shut = wgsl_closed(code, open) ?? continue
+        let bare = std.text.trim(code[open + 1u64..shut - 1u64]).len == 0u64
+        found.push(NoteSite { place: Stretch { at: start, end: open + 1u64 }, along: .None, lanes: 0u32, of: NO_STRETCH, callee: c, bare })
+    }
+    // Both lists are in order already.
+    let merged = Vec.with_capacity<NoteSite>(found.len() + w.sites[k].len())
+    let (x, y) = (0u64, 0u64)
+    while x < found.len() || y < w.sites[k].len() {
+        if y >= w.sites[k].len() || (x < found.len() && found[x].place.at < w.sites[k][y].place.at) {
+            merged.push(found[x])
+            x += 1u64
+        } else {
+            merged.push(w.sites[k][y])
+            y += 1u64
+        }
+    }
+    w.sites[k] = move merged
+}
+
+priv fn NoteWriter.weigh(mut w: NoteWriter, k: u64) -> u32 {
+    if w.weight[k] == 0u32 {
+        let sum = 0u32
+        for i in 0u64..w.sites[k].len() { sum += if w.sites[k][i].along is .Some(_) { 1u32 } else { w.weigh(w.sites[k][i].callee.to_u64()) } }
+        w.weight[k] = sum
+    }
+    w.weight[k]
+}
+
+/// Copies a stretch of the text of a function. `next` counts the slopes before it, and goes on
+/// alike in all copies.
+priv fn NoteWriter.put(w: NoteWriter, k: u64, part: Stretch, which: NoteCopy, mut next: u32, mut out: str) {
+    let at = part.at
+    for i in 0u64..w.sites[k].len() {
+        let s = w.sites[k][i]
+        if s.place.at < at || s.place.at >= part.end { continue }
+        out.push(w.src[at..s.place.at])
+        if s.along is .Some(along) {
+            let call = match which {
+                .KeepX => if along == .Y { "note_skip" } else { "note_keep_x" }
+                .KeepY => if along == .X { "note_skip" } else { "note_keep_y" }
+                .Noted => match along { .X => "note_dx", .Y => "note_dy", .Both => "note_width" }
+            }
+            out.push("${call}${s.lanes}(oe_at+${next}u,")
+            next += 1u32
+            w.put(k, s.of, which, mut next, mut out)
+            out.push(")")
+        } else {
+            out.push("${w.outline.functions[w.list[s.callee.to_u64()].to_u64()].name}${which.tail()}(oe_at+${next}u${if s.bare { "" } else { "," }}")
+            next += w.weight[s.callee.to_u64()]
+        }
+        at = s.place.end
+    }
+    out.push(w.src[at..part.end])
+}

@@ -1,0 +1,116 @@
+/// Tests of the shaders of a game's materials: the copies that take slopes from notes, and the texts
+/// of the programs. The digests come from runs of `copies` in `crates/render/src/notes.rs` at commit
+/// 33127191 with the same two texts.
+namespace pe_render
+
+priv const PLAIN_HOST: [str; 15] = [
+    "\n",
+    "fn told_surface(v:vec4f,by:f32)->f32{\n",
+    "    /* fn wide(x) is not one */\n",
+    "    let a=paint(v.xy)+wide(v.xyz);\n",
+    "    /*OE_MATERIAL_HAS_SPOKEN*/\n",
+    "    return a+flat();\n",
+    "}\n",
+    "fn wide(p:vec3f)->f32{ // fwidth(p) in a comment\n",
+    "    return length(fwidth(p*vec3f(1.,2.,(3.))))+soft(p.x);}\n",
+    "fn soft(x:f32)->f32{return dpdx(x)+dpdyFine(x*2.);}\n",
+    "fn paint(uv:vec2f)->f32{return soft(uv.x)+soft(uv.y)+plain(uv.x);}\n",
+    "fn plain(x:f32)->f32{return x*x;}\n",
+    "fn flat()->f32{return dpdx(gone);}\n",
+    "var<private> gone:f32;\n",
+    "fn unused(x:f32)->f32{return dpdx(x);}\n",
+]
+
+/// Names that hide others, other names for types, structs, matrices, arrays, pointers and members
+priv const HARD_HOST: [str; 22] = [
+    "alias pair=vec2<f32>;\n",
+    "struct Leaf{@location(0) uv:pair,at:vec3f,turn:mat3x3f,list:array<vec4f,3>}\n",
+    "const SIZE=2.;\n",
+    "var<private> gone:vec4<f32>;\n",
+    "@fragment fn last(@builtin(position) p:vec4f)->@location(0) vec4f{return vec4f(late(p.x));}\n",
+    "fn told_surface(v:Leaf,by:f32)->vec4f{\n",
+    "    let rough=v.uv*SIZE;\n",
+    "    var sum=dpdx(rough.yx).x+fwidthCoarse(v.turn*v.at).z;\n",
+    "    for(var i=0;i<3;i++){let rough=v.list[i];sum+=dpdyCoarse(rough).w+dpdx(v.list[i].xyz).x*2e-3;}\n",
+    "    {let wide=v.at*v.turn;sum+=length(fwidth(wide-vec3f(1.,.5,3.)*by));}\n",
+    "    let p=&gone;\n",
+    "    sum+=dpdy((*p).xyz).y+fwidth(select(v.uv,-v.uv,by>0.)).x+dpdx(mix(by,1.,.5));\n",
+    "    if sum>1.{sum=dpdy( late(sum) )+dpdy(turned(v)).x+dpdx(textureSampleLevel(sheet,taker,v.uv,0.).rgb).y;}\n",
+    "    /*OE_MATERIAL_HAS_SPOKEN*/\n",
+    "    return vec4f(sum)+vec4f(steep( v.at ));\n",
+    "}\n",
+    "fn turned(v:Leaf)->pair{return v.turn[1].xy;}\n",
+    "fn steep(at:vec3f)->f32{return fwidth (rough(at));}\n",
+    "fn rough(at:vec3f)->f32{return dot(at,at);}\n",
+    "fn late(x:f32)->f32{return x;}\n",
+    "@group(0) @binding(0) var sheet:texture_2d<f32>;\n",
+    "@group(0) @binding(1) var taker:sampler;\n",
+]
+
+priv fn lines_of(lines: [str]) -> str {
+    let out = ""
+    for i in 0u64..lines.len() { out.push(lines[i]) }
+    out
+}
+
+/// The copies, or why there are none.
+priv fn copies_or_why(host: str) -> str { match (try note_copies(host)) { .Ok(t) => t, .Err(.Refused { why }) => "refused: ${why}" } }
+
+test "copies keep what a slope is taken of and number every slope" {
+    let out = copies_or_why(lines_of(PLAIN_HOST))
+    // `soft` has two slopes, so `paint` has four, `wide` one and two, `flat` one.
+    assert std.text.contains(out, "note_at_x:array<vec4f,8>")
+    assert std.text.contains(out, "fn paint_noted(oe_at:u32,uv:vec2f)->f32{return soft_noted(oe_at+0u,uv.x)+soft_noted(oe_at+2u,uv.y)+plain(uv.x);}")
+    assert std.text.contains(out, "fn soft_x(oe_at:u32,x:f32)->f32{return note_keep_x1(oe_at+0u,x)+note_skip1(oe_at+1u,x*2.);}")
+    assert std.text.contains(out, "fn soft_y(oe_at:u32,x:f32)->f32{return note_skip1(oe_at+0u,x)+note_keep_y1(oe_at+1u,x*2.);}")
+    assert std.text.contains(out, "length(note_width3(oe_at+0u,p*vec3f(1.,2.,(3.))))+soft_noted(oe_at+1u,p.x)")
+    assert std.text.contains(out, "fn flat_noted(oe_at:u32)->f32{return note_dx1(oe_at+0u,gone);}")
+    // The first copies stop where the material has spoken, the last goes on.
+    assert std.text.contains(out, "a+flat_noted(oe_at+7u)") && !std.text.contains(out, "a+flat_x")
+    assert !std.text.contains(out, "unused") && !std.text.contains(out, "plain_")
+    assert pe_codec.digest_str(out) == "3fe62ec85824b290736e69bc91409cc3605c22bc5978546407ebdbeab514149e"
+}
+
+test "an inner slope keeps its number" {
+    let out = copies_or_why("fn told_surface(x:f32)->f32{let a=dpdx(x+dpdy(x))+dpdy(x);/*OE_MATERIAL_HAS_SPOKEN*/return a;}")
+    assert std.text.contains(out, "let a=note_dx1(oe_at+0u,x+note_dy1(oe_at+1u,x))+note_dy1(oe_at+2u,x);")
+    assert std.text.contains(out, "let a=note_keep_x1(oe_at+0u,x+note_skip1(oe_at+1u,x))+note_skip1(oe_at+2u,x);}")
+}
+
+test "the numbers of a slope are found through names, members and matrices" {
+    assert pe_codec.digest_str(copies_or_why(lines_of(HARD_HOST))) == "28fabe337b1427cfcefae5c0ca6d7be571774d130aa7de2cfdc5202637363ec9"
+}
+
+test "a material whose slopes cannot be told apart is refused" {
+    let many = ""
+    for i in 0u32..49u32 { many.push("a+=dpdx(x*${i}.);") }
+    for (code, why) in [
+        ("fn told_surface(x:f32)->f32{let a=dpdx(unheard(x));/*OE_MATERIAL_HAS_SPOKEN*/return a;}", "refused: "),
+        ("fn told_surface(x:f32)->f32{let a=deep(x);/*OE_MATERIAL_HAS_SPOKEN*/return a;}\nfn deep(x:f32)->f32{return dpdx(x)+deep(x);}", "refused: "),
+        ("fn told_surface(x:f32)->f32{var a=0.;${many}/*OE_MATERIAL_HAS_SPOKEN*/return a;}", "refused: "),
+        ("fn other(x:f32)->f32{return x;}", "refused: "),
+    ] { assert copies_or_why(code).starts_with(why) }
+}
+
+test "every master has a text without light and one with it, and the solid ones a noted one" {
+    let l = small_materials()
+    let tags = Signals { normals: true, scatter: true, feedback: true, glossy: true, indirect: true }
+    assert tags.thin() == Signals { normals: true, feedback: true }
+    assert Signals { normals: true, scatter: true }.thin() == Signals {}
+    let hosts = MaterialHosts.new(ForwardText { detail: true, tiles: true, pictures: true }, tags)?
+    for i in 0u64..l.masters.len() {
+        if l.master_number(i) == 0u32 { continue }
+        let m = l.shader_of(l.masters.keys_view()[i])?
+        let thin = hosts.thin_text(m)?
+        let lit = hosts.lit_text(m)?
+        for text in [thin.clone(), lit.clone()] { assert !std.text.contains(text, "/*OE_CUSTOM_") }
+        // Its tags lie behind the two colours and the normal.
+        assert std.text.contains(thin, "@location(2) sceneNormal:vec4f,") && std.text.contains(thin, "@location(3) tileRequest:u32,")
+        assert std.text.contains(thin, "fn custom_gbuf_model(") && !std.text.contains(thin, "fn model_surface(")
+        assert std.text.contains(lit, "fn model_surface(")
+        assert (m.has_surface || m.has_mask) == thin.starts_with(UNIFORMITY)
+        let noted = noted_text(thin, true)?
+        assert std.text.contains(noted, "fn told_surface_noted(oe_at:u32,") && std.text.contains(noted, "fn custom_gbuf_noted(")
+        assert WgslOutline.of(noted) is .Some(o) && o.function("told_surface_x") is .Some(_)
+    }
+}
