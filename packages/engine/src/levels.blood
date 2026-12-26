@@ -1,83 +1,10 @@
-/// Level catalog, audio cue authoring, animation clip / pose-binding authoring,
-/// and portable UI validation/cooking (`interface` integration) matching
-/// `crates/engine/src/{levels.rs, audio.rs, animation.rs, pose_binding.rs, ui.rs}`.
+/// What a build needs of each level, and the portable form of the interface (`interface`). Follows
+/// `crates/engine/src/{levels.rs, ui.rs}`.
 namespace engine
 
 // ---------------------------------------------------------------------------
-// Multi-Level Authoring (`levels.rs`)
+// Levels (`levels.rs`)
 // ---------------------------------------------------------------------------
-
-pub fn level_prefix(level_id: str) -> str {
-    "levels/${level_id}/"
-}
-
-pub fn configure_levels(mut p: Project, config_json: str) -> Result<str, EngineFault> {
-    let _ = parse_json_obj(config_json)?
-    let canon = pe_codec.canonicalize_json(config_json) catch { std.json.Bad { .. } => "{}" }
-    p.game.levels_json = canon.clone()
-    .Ok("{\"levels\":${canon}}")
-}
-
-pub fn set_level_entry(mut p: Project, level_id: str, spec_json: str) -> Result<str, EngineFault> {
-    let _ = check_id(level_id)?
-    let _ = parse_json_obj(spec_json)?
-    let cur = match parse_json_obj(p.game.levels_json) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
-    let entries = pe_codec.SortedMap.new<str>()
-    if cur is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let enc = std.json.encode<std.json.Value>(values[i])
-            let _ = entries.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
-        }
-    }
-    let canon_spec = pe_codec.canonicalize_json(spec_json) catch { std.json.Bad { .. } => "{}" }
-    let _ = entries.insert(level_id.clone(), canon_spec)
-    let jb = JsonOut.with_capacity(256u64)
-    jb.push_byte(123u8)
-    for i in 0u64..entries.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if entries.key_at(i) is .Some(k) && entries.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_byte(125u8)
-    p.game.levels_json = jb.into_str()
-    .Ok("{\"level\":\"${level_id}\",\"prefix\":\"${level_prefix(level_id)}\"}")
-}
-
-pub fn remove_level_entry(mut p: Project, level_id: str) -> Result<str, EngineFault> {
-    let cur = parse_json_obj(p.game.levels_json)?
-    let entries = pe_codec.SortedMap.new<str>()
-    let found = false
-    if cur is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            if keys[i] == level_id {
-                found = true
-            } else {
-                let enc = std.json.encode<std.json.Value>(values[i])
-                let _ = entries.insert(keys[i].clone(), enc)
-            }
-        }
-    }
-    if !found {
-        return .Err(EngineFault.new("not_found", "unknown level '${level_id}'"))
-    }
-    let jb = JsonOut.with_capacity(256u64)
-    jb.push_byte(123u8)
-    for i in 0u64..entries.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if entries.key_at(i) is .Some(k) && entries.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_byte(125u8)
-    p.game.levels_json = jb.into_str()
-    .Ok("{\"removed\":\"${level_id}\"}")
-}
-
-pub fn clear_levels(mut p: Project) -> str {
-    p.game.levels_json = "{}"
-    "{\"levels\":{}}"
-}
 
 pub fn inspect_levels(p: Project, rev: str) -> str {
     "{\"revision\":\"${rev}\",\"levels\":${p.game.levels_json}}"
@@ -137,83 +64,6 @@ pub fn cell_level_file_lists(
         }
     }
     (move foundation, move detail)
-}
-
-// ---------------------------------------------------------------------------
-// Audio & Animation Authoring (`audio.rs`, `animation.rs`, `pose_binding.rs`)
-// ---------------------------------------------------------------------------
-
-priv fn upsert_json_map_entry(current_json: str, id: str, val_json: str) -> Result<str, EngineFault> {
-    let _ = check_id(id)?
-    let _ = parse_json_obj(val_json)?
-    let cur = match parse_json_obj(current_json) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
-    let map = pe_codec.SortedMap.new<str>()
-    if cur is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let enc = std.json.encode<std.json.Value>(values[i])
-            let _ = map.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
-        }
-    }
-    let _ = map.insert(id.clone(), pe_codec.canonicalize_json(val_json) catch { std.json.Bad { .. } => val_json.clone() })
-    let jb = JsonOut.with_capacity(256u64)
-    jb.push_byte(123u8)
-    for i in 0u64..map.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if map.key_at(i) is .Some(k) && map.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_byte(125u8)
-    .Ok(jb.into_str())
-}
-
-priv fn remove_json_map_entry(current_json: str, id: str) -> Result<str, EngineFault> {
-    let cur = parse_json_obj(current_json)?
-    let map = pe_codec.SortedMap.new<str>()
-    let found = false
-    if cur is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            if keys[i] == id { found = true } else {
-                let enc = std.json.encode<std.json.Value>(values[i])
-                let _ = map.insert(keys[i].clone(), enc)
-            }
-        }
-    }
-    if !found { return .Err(EngineFault.new("not_found", "unknown entry '${id}'")) }
-    let jb = JsonOut.with_capacity(256u64)
-    jb.push_byte(123u8)
-    for i in 0u64..map.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if map.key_at(i) is .Some(k) && map.val_at_view(i) is .Some(v) {
-            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
-        }
-    }
-    jb.push_byte(125u8)
-    .Ok(jb.into_str())
-}
-
-pub fn set_audio_cue(mut p: Project, cue_id: str, spec_json: str) -> Result<str, EngineFault> {
-    let next = upsert_json_map_entry(p.game.audio_json, cue_id, spec_json)?
-    p.game.audio_json = next
-    .Ok("{\"cue\":\"${cue_id}\"}")
-}
-
-pub fn remove_audio_cue(mut p: Project, cue_id: str) -> Result<str, EngineFault> {
-    let next = remove_json_map_entry(p.game.audio_json, cue_id)?
-    p.game.audio_json = next
-    .Ok("{\"removed\":\"${cue_id}\"}")
-}
-
-pub fn set_animation_clip(mut p: Project, clip_id: str, spec_json: str) -> Result<str, EngineFault> {
-    let next = upsert_json_map_entry(p.game.animation_json, clip_id, spec_json)?
-    p.game.animation_json = next
-    .Ok("{\"clip\":\"${clip_id}\"}")
-}
-
-pub fn remove_animation_clip(mut p: Project, clip_id: str) -> Result<str, EngineFault> {
-    let next = remove_json_map_entry(p.game.animation_json, clip_id)?
-    p.game.animation_json = next
-    .Ok("{\"removed\":\"${clip_id}\"}")
 }
 
 // ---------------------------------------------------------------------------

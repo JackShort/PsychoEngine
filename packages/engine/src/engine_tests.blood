@@ -78,6 +78,11 @@ impl pe_plugin.AuthorPlugin for DemoAuthorPlugin {
 // 1. Store Revisions, Branches, 3-Way Merge, Undo/Redo, Checkpoint/Rollback & Disk Roundtrip
 // ---------------------------------------------------------------------------
 
+priv fn rename_game(mut p: Project, name: str) -> Result<(), EngineFault> {
+    let fault = changed_by(mut p, "[{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"${name}\"}]")
+    if fault.is_empty() { .Ok(()) } else { .Err(EngineFault.new("test", fault)) }
+}
+
 test "store_revisions_branches_three_way_merge_undo_redo_and_checkpoint_rollback" {
     let base_proj = Project.blank("demo-store", "Demo Store")
     let st = ProjectStore.open_in_memory("/projects/demo-store", base_proj, "alice")
@@ -127,7 +132,7 @@ test "store_revisions_branches_three_way_merge_undo_redo_and_checkpoint_rollback
 
     // tx.stage + tx.commit
     let p_st = match st.read_revision(rev_merged.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
-    p_st.game.name = "Staged Title"
+    assert rename_game(mut p_st, "Staged Title") is .Ok(_)
     let stage_rec = match st.stage_tree(s_main, rev_merged.id, p_st) { .Ok(r) => move r, .Err(_) => { assert false; return } }
     let rev_staged = match st.commit_stage(s_main, stage_rec.id, "commit staged") { .Ok(r) => move r, .Err(_) => { assert false; return } }
     let p_after_stage = match st.read_revision(rev_staged.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
@@ -137,7 +142,7 @@ test "store_revisions_branches_three_way_merge_undo_redo_and_checkpoint_rollback
     let digest_before = st.state_digest()
     st.checkpoint()
     let p_mut = p_after_stage.clone_project()
-    p_mut.game.name = "Aborted Experiment"
+    assert rename_game(mut p_mut, "Aborted Experiment") is .Ok(_)
     assert st.commit_tree(s_main, rev_staged.id, .None, p_mut, "aborted") is .Ok(_)
     assert st.state_digest() != digest_before
     assert st.rollback()
@@ -202,7 +207,7 @@ test "store_disk_persistence_and_sealed_checkpoint_roundtrip" {
 
 test "dependencies_dag_provenance_and_domain_authoring_ops" {
     let p = Project.blank("domain-test", "Domain Test")
-    let patch_args = match parse_json_obj("{\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"crate\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"scatter\",\"recipe\":\"crates\",\"prefab\":\"crate\",\"count\":5,\"seed\":42,\"tags\":[\"prop\"]},{\"op\":\"material.set\",\"id\":\"steel\",\"spec\":{\"baseColor\":\"#aeb6bf\",\"roughness\":0.3,\"metallic\":1.0}},{\"op\":\"material.instance\",\"id\":\"steel_dark\",\"parent\":\"steel\",\"params\":{\"roughness\":0.6}},{\"op\":\"level.set\",\"id\":\"dock\",\"spec\":{\"spawn\":[0,0,0]}},{\"op\":\"audio.set\",\"id\":\"bell\",\"spec\":{\"gain\":0.75}},{\"op\":\"animation.set\",\"id\":\"lift\",\"spec\":{\"duration\":2.0}},{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.2,\"contrast\":1.05,\"saturation\":0.95}},{\"op\":\"kit.apply\",\"id\":\"starter\",\"kit\":{\"version\":1}},{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}]}") {
+    let patch_args = match parse_json_obj("{\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"crate\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"scatter\",\"recipe\":\"crates\",\"prefab\":\"crate\",\"count\":5,\"seed\":42,\"tags\":[\"prop\"]},{\"op\":\"material.set\",\"id\":\"steel\",\"spec\":{\"baseColor\":\"#aeb6bf\",\"roughness\":0.3,\"metallic\":1.0}},{\"op\":\"material.instance\",\"id\":\"steel_dark\",\"parent\":\"steel\",\"params\":{\"roughness\":0.6}},{\"op\":\"level.configure\",\"config\":{\"version\":1,\"initial\":\"dock\",\"scenes\":{\"dock\":{}}}},{\"op\":\"level.set\",\"id\":\"vault\",\"spec\":{\"tags\":[\"vault\"]}},{\"op\":\"audio.set\",\"id\":\"bell\",\"spec\":{\"gain\":0.75}},{\"op\":\"animation.set\",\"id\":\"lift\",\"spec\":{\"duration\":2.0}},{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.2,\"contrast\":1.05,\"saturation\":0.95}},{\"op\":\"kit.apply\",\"id\":\"starter\",\"kit\":{\"version\":1}},{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}]}") {
         .Ok(v) => move v
         .Err(_) => { assert false; return }
     }
@@ -216,7 +221,7 @@ test "dependencies_dag_provenance_and_domain_authoring_ops" {
         .Ok(a) => move a
         .Err(_) => { assert false; return }
     }
-    let ref_op = match parse_json_obj("{\"ops\":[{\"op\":\"component.set\",\"entity\":\"crates_0\",\"component\":\"Prop\",\"value\":{\"asset\":\"crate_mesh\"}}]}") {
+    let ref_op = match parse_json_obj("{\"ops\":[{\"op\":\"component.set\",\"entity\":\"crates--0\",\"component\":\"Prop\",\"value\":{\"asset\":\"crate_mesh\"}}]}") {
         .Ok(v) => move v
         .Err(_) => { assert false; return }
     }
@@ -417,7 +422,7 @@ test "metered_authoring_fuel_exhaustion_and_memory_budget_rollback_project_store
     }
     let res_loop = run_metered_authoring(mut st, tiny_budget, |mut store, mut _mem| -> Result<str, EngineFault> {
         let p = store.read_revision(h0)?
-        p.game.name = "Corrupted Half-Written Title"
+        rename_game(mut p, "Corrupted Half-Written Title")?
         let _ = store.commit_tree(sess, h0, .None, p, "mutated before trap")?
         // Hostile infinite loop charging 1 fuel step per iteration (mirrors --fuel backedges!)
         while true {
@@ -442,7 +447,7 @@ test "metered_authoring_fuel_exhaustion_and_memory_budget_rollback_project_store
     }
     let res_mem = run_metered_authoring(mut st, mem_budget, |mut store, mut mem| -> Result<str, EngineFault> {
         let p = store.read_revision(h0)?
-        p.game.name = "OOM Mutated Title"
+        rename_game(mut p, "OOM Mutated Title")?
         let _ = store.commit_tree(sess, h0, .None, p, "before oom")?
         reserve_author_memory(mut mem, 2048u64)?
         reserve_author_memory(mut mem, 4096u64)?
@@ -457,7 +462,7 @@ test "metered_authoring_fuel_exhaustion_and_memory_budget_rollback_project_store
         std.fuel.charge(7u64)
         reserve_author_memory(mut mem, 512u64)?
         let p = store.read_revision(h0)?
-        p.game.name = "Clean Metered Title"
+        rename_game(mut p, "Clean Metered Title")?
         let rev = store.commit_tree(sess, h0, .None, p, "clean commit")?
         .Ok("{\"revision\":\"${rev.id}\"}")
     })
@@ -703,7 +708,7 @@ test "verify_pbt_store_revision_checkpoint_rollback_invariants" {
             let p = match st.read_revision(head) { .Ok(x) => move x, .Err(_) => return false }
             let eid = "e_${i}_${t.uint_span(1u64, 999u64)}"
             if p.find_entity_index(eid) is .None {
-                p.scene.entities.push(EntityDoc.new(eid.clone(), eid))
+                if !changed_by(mut p, "[{\"op\":\"create\",\"id\":\"${eid}\"}]").is_empty() { return false }
             }
             if st.commit_tree(sess, head, .None, p, "step ${i}") is .Err(_) { return false }
         }
@@ -718,7 +723,7 @@ test "verify_pbt_store_revision_checkpoint_rollback_invariants" {
             let p = match st.read_revision(head) { .Ok(x) => move x, .Err(_) => return false }
             let eid = "spec_${j}_${t.uint_span(1u64, 999u64)}"
             if p.find_entity_index(eid) is .None {
-                p.scene.entities.push(EntityDoc.new(eid.clone(), eid))
+                if !changed_by(mut p, "[{\"op\":\"create\",\"id\":\"${eid}\"}]").is_empty() { return false }
             }
             if st.commit_tree(sess, head, .None, p, "spec ${j}") is .Err(_) { return false }
         }
@@ -807,7 +812,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
         }
         let r0 = match db.store.branch_head("main") { .Ok(h) => h, .Err(_) => { assert false; return } }
         let p1 = match db.store.read_revision(r0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
-        p1.scene.entities.push(EntityDoc.new("tower", "Tower"))
+        assert changed_by(mut p1, "[{\"op\":\"create\",\"id\":\"tower\",\"name\":\"Tower\"}]") == ""
         let rev1 = match db.commit_tree(sess, r0, .None, p1, "add tower") {
             .Ok(r) => move r
             .Err(_) => { assert false; return }
@@ -815,7 +820,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
 
         // CAS conflict on stale base MUST fail
         let p_stale = match db.store.read_revision(r0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
-        p_stale.scene.entities.push(EntityDoc.new("conflict", "Conflict"))
+        assert changed_by(mut p_stale, "[{\"op\":\"create\",\"id\":\"conflict\",\"name\":\"Conflict\"}]") == ""
         assert db.commit_tree(sess, r0, .None, p_stale, "stale") is .Err(EngineFault { code: "revision_conflict", .. })
 
         // Fork feature branch + commit + undo/redo + receipt
@@ -825,7 +830,7 @@ test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
             .Err(_) => { assert false; return }
         }
         let pf = match db.store.read_revision(rev1.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
-        pf.scene.entities.push(EntityDoc.new("beacon", "Beacon"))
+        assert changed_by(mut pf, "[{\"op\":\"create\",\"id\":\"beacon\",\"name\":\"Beacon\"}]") == ""
         let rev_feat = match db.commit_tree(fsess, rev1.id, .None, pf, "add beacon") {
             .Ok(r) => move r
             .Err(_) => { assert false; return }
@@ -1088,18 +1093,22 @@ test "origin_main_browser_layers_hand_tools_jobs_and_harness_fault_parity" {
         // Concurrent agent-vs-hand merge (`103d6708b`): agent adds Light component while hand moves entity
         let seen_base = proj.clone_project()
         let latest = proj.clone_project()
-        let _ = latest.scene.entities[1u64].components.insert("Light", "{\"intensity\":5}")
+        let lit = "{\"op\":\"component.set\",\"entity\":\"box_a\",\"component\":\"Light\",\"value\":{\"color\":\"#ffffff\",\"lumens\":5,\"radius\":2}}"
+        assert changed_by(mut latest, "[${lit}]") == ""
         let new_tr = seen_base.scene.entities[1u64].transform
         new_tr.translation = [5.0f32, 0.0f32, 5.0f32]
-        let (merged, outcome) = merge_hand_transform_onto_latest(seen_base, latest, "box_a", new_tr)
+        let (merged, outcome) = match merge_hand_transform_onto_latest(seen_base, latest, "box_a", new_tr) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
         assert outcome.applied && outcome.agent_edits_preserved == 1u64 && !outcome.hand_overrode_transform
         assert merged.scene.entities[1u64].components.contains("Light")
         assert merged.scene.entities[1u64].transform.translation[0u64] == 5.0f32
 
         // Duplicate & delete + build check cache + parameter reload
-        let dups = hand.duplicate_selected(mut proj, [2.0f32, 0.0f32, 0.0f32])
+        let dups = match hand.duplicate_selected(mut proj, [2.0f32, 0.0f32, 0.0f32]) { .Ok(ids) => move ids, .Err(_) => { assert false; return } }
         assert dups.len() == 2u64 && proj.scene.entities.len() == 5u64
-        assert hand.delete_selected(mut proj) == 2u64 && proj.scene.entities.len() == 3u64
+        assert hand.delete_selected(mut proj) == .Ok(2u64) && proj.scene.entities.len() == 3u64
         hand.mark_build_checked("b_1")
         assert hand.is_build_checked("b_1") && !hand.is_build_checked("b_2")
         hand.record_parameter_reload("gravity=9.81")
@@ -1256,10 +1265,11 @@ test "pack_dependencies_levels_and_project_handle_foundation_parts" {
 
         // Dependencies attach model asset directly to its own foundation part chunk
         let dep_proj = Project.blank("dep-city", "Dep City")
-        let _ = dep_proj.assets.insert("tower", AssetRecord {
+        let tower = AssetRecord {
             id: "tower", format: "glb", digest: pe_codec.digest_str("tower"), bytes: 64u64,
             source: "assets/tower.glb", author: "local", license: "CC0-1.0", distribute: true, settings_json: "{}",
-        })
+        }
+        assert dep_proj.put_record("assets/tower.asset.json", .Some(tower.to_json())) is .Ok(_)
         let dg = DependencyGraph.from_project(dep_proj)
         let build_files = pe_codec.SortedMap.new<(str, u64)>()
         let _ = build_files.insert("scenery.json", ("sha1", 10u64))
@@ -1286,37 +1296,15 @@ test "pack_dependencies_levels_and_project_handle_foundation_parts" {
 
 priv fn draft_test_scene() -> Project {
     let p = Project.blank("draft-city", "Draft City")
-    let desk = EntityDoc.new("desk", "desk")
-    desk.transform.translation = [1.0f32, 0.4f32, 0.0f32]
-    let _ = desk.components.insert("Visual", "{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true}")
-    p.scene.entities.push(move desk)
-
-    let lamp = EntityDoc.new("lamp", "lamp")
-    lamp.parent = .Some("desk")
-    lamp.transform.translation = [0.0f32, 0.5f32, 0.0f32]
-    let _ = lamp.components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}")
-    p.scene.entities.push(move lamp)
-
-    let crate_e = EntityDoc.new("crate", "crate")
-    crate_e.transform.translation = [2.0f32, 0.5f32, 3.0f32]
-    let _ = crate_e.components.insert("Visual", "{\"kind\":\"box\",\"bevel\":0.03,\"gi\":true}")
-    p.scene.entities.push(move crate_e)
-
-    let rock = EntityDoc.new("rock", "rock")
-    rock.transform.translation = [4.0f32, 0.0f32, 1.0f32]
-    let _ = rock.components.insert("Prop", "{\"kind\":\"rock\"}")
-    p.scene.entities.push(move rock)
-
-    let post = EntityDoc.new("post", "post")
-    post.transform.translation = [-3.0f32, 1.0f32, 0.0f32]
-    let _ = post.components.insert("Visual", "{\"kind\":\"box\"}")
-    p.scene.entities.push(move post)
-
-    let glow = EntityDoc.new("glow", "glow")
-    glow.parent = .Some("post")
-    glow.transform.translation = [0.0f32, 1.0f32, 0.0f32]
-    let _ = glow.components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":400,\"radius\":6}")
-    p.scene.entities.push(move glow)
+    let made: [str; 6] = [
+        "{\"op\":\"create\",\"id\":\"desk\",\"at\":[1,0.4,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true}}}",
+        "{\"op\":\"create\",\"id\":\"lamp\",\"parent\":\"desk\",\"at\":[0,0.5,0],\"components\":{\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}}}",
+        "{\"op\":\"create\",\"id\":\"crate\",\"at\":[2,0.5,3],\"components\":{\"Visual\":{\"kind\":\"box\",\"bevel\":0.03,\"gi\":true}}}",
+        "{\"op\":\"create\",\"id\":\"rock\",\"at\":[4,0,1],\"components\":{\"Prop\":{\"kind\":\"rock\"}}}",
+        "{\"op\":\"create\",\"id\":\"post\",\"at\":[-3,1,0],\"components\":{\"Visual\":{\"kind\":\"box\"}}}",
+        "{\"op\":\"create\",\"id\":\"glow\",\"parent\":\"post\",\"at\":[0,1,0],\"components\":{\"Light\":{\"color\":\"#ffffff\",\"lumens\":400,\"radius\":6}}}",
+    ]
+    for i in 0u64..made.len() { let _ = changed_by(mut p, "[${made[i]}]") }
     p
 }
 
@@ -1347,26 +1335,15 @@ test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
         assert (match BuildParts.read_dir("/tmp/pe-engine-test-no-parts-here") { .Ok(.None) => true, _ => false })
 
         // 1. Five draft-eligible edits: moved, turned, scaled, painted, a part
-        let moved = old.clone_project()
-        let .Some(di) = moved.find_entity_index("desk") else { assert false; return }
-        moved.scene.entities[di].transform.translation = [2.0f32, 1.0f32, -3.0f32]
+        let moved = with_ops(old, "[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[2,1,-3]}]")
 
-        let turned = old.clone_project()
-        let .Some(ti) = turned.find_entity_index("desk") else { assert false; return }
-        turned.scene.entities[ti].transform.rotation = [0.0f32, 0.6f32, 0.0f32, 0.8f32]
+        let turned = with_ops(old, "[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"rotation\",\"value\":[0,0.6,0,0.8]}]")
 
-        let scaled = old.clone_project()
-        let .Some(ci) = scaled.find_entity_index("crate") else { assert false; return }
-        scaled.scene.entities[ci].transform.rotation = [0.0f32, 0.6f32, 0.0f32, 0.8f32]
-        scaled.scene.entities[ci].transform.scale = [2.0f32, 1.0f32, 0.5f32]
+        let scaled = with_ops(old, "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"rotation\",\"value\":[0,0.6,0,0.8]},{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"scale\",\"value\":[2,1,0.5]}]")
 
-        let painted = old.clone_project()
-        let .Some(pi) = painted.find_entity_index("post") else { assert false; return }
-        let _ = painted.scene.entities[pi].components.insert("Visual", "{\"kind\":\"box\",\"color\":\"#1658ff\",\"roughness\":0.2,\"metallic\":1.0}")
+        let painted = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"post\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"color\":\"#1658ff\",\"roughness\":0.2,\"metallic\":1.0}}]")
 
-        let a_part = old.clone_project()
-        let .Some(li) = a_part.find_entity_index("lamp") else { assert false; return }
-        let _ = a_part.scene.entities[li].components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02,\"translation\":[0,2,0],\"color\":\"#00ff00\"}]}")
+        let a_part = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Visual\",\"value\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02,\"translation\":[0,2,0],\"color\":\"#00ff00\"}]}}]")
 
         let eligible: [Project; 5] = [move moved, move turned, move scaled, move painted, move a_part]
         for idx in 0u64..5u64 {
@@ -1379,7 +1356,7 @@ test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
                 .Ok(b) => move b
                 .Err(_) => { assert false; return }
             }
-            let world_bytes = std.bytes.of_str(next.to_json())
+            let world_bytes = std.bytes.of_str(next.played_json())
             let predicted = match parts.with_world(base_bundle.manifest_json, next, world_bytes.view_of(), base_bundle.template, false) {
                 .Ok(.Some(id)) => id
                 _ => { assert false; return }
@@ -1395,69 +1372,50 @@ test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
         }
 
         // 2. Rejected edits: moving Prop, moving parent of Light, bevel/size, scripts, deleted, renamed, levels, baked light
-        let moved_rock = old.clone_project()
-        let .Some(ri) = moved_rock.find_entity_index("rock") else { assert false; return }
-        moved_rock.scene.entities[ri].transform.translation[0u64] = 5.0f32
+        let moved_rock = with_ops(old, "[{\"op\":\"set\",\"entity\":\"rock\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[5,0,1]}]")
         assert draft_obstacle(old, moved_rock, false) == .Some("what moved is part of the shared geometry or light")
 
-        let moved_post = old.clone_project()
-        let .Some(poi) = moved_post.find_entity_index("post") else { assert false; return }
-        moved_post.scene.entities[poi].transform.translation[0u64] = 5.0f32
+        let moved_post = with_ops(old, "[{\"op\":\"set\",\"entity\":\"post\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[5,1,0]}]")
         assert draft_obstacle(old, moved_post, false) == .Some("what moved is part of the shared geometry or light")
 
-        let bevel_changed = old.clone_project()
-        let .Some(bi) = bevel_changed.find_entity_index("desk") else { assert false; return }
-        let _ = bevel_changed.scene.entities[bi].components.insert("Visual", "{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true,\"bevel\":0.05}")
+        let bevel_changed = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"desk\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true,\"bevel\":0.05}}]")
         assert draft_obstacle(old, bevel_changed, false) == .Some("more than places and colours changed")
 
-        let size_changed = old.clone_project()
-        let .Some(si) = size_changed.find_entity_index("desk") else { assert false; return }
-        let _ = size_changed.scene.entities[si].components.insert("Visual", "{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#b5723c\",\"gi\":true}")
+        let size_changed = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"desk\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#b5723c\",\"gi\":true}}]")
         assert draft_obstacle(old, size_changed, false) == .Some("more than places and colours changed")
 
-        let scripts_changed = old.clone_project()
-        scripts_changed.scripts = pe_codec.SortedMap.new<str>()
+        let scripts_changed = with_ops(old, "[{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}]")
         assert draft_obstacle(old, scripts_changed, false) == .Some("more than places and colours changed")
 
-        let deleted_ent = old.clone_project()
-        let _ = try deleted_ent.scene.entities.pop()
+        let deleted_ent = with_ops(old, "[{\"op\":\"remove\",\"entity\":\"glow\"}]")
         assert draft_obstacle(old, deleted_ent, false) == .Some("more than places and colours changed")
 
-        let renamed_ent = old.clone_project()
-        renamed_ent.scene.entities[1u64].name = "Table"
+        let renamed_ent = with_ops(old, "[{\"op\":\"rename\",\"entity\":\"desk\",\"name\":\"Table\"}]")
         assert draft_obstacle(old, renamed_ent, false) == .Some("more than places and colours changed")
 
-        let with_levels = old.clone_project()
-        with_levels.game.levels_json = "{\"hall\":{\"scene\":\"hall\"}}"
+        let with_levels = with_ops(old, "[{\"op\":\"level.configure\",\"config\":{\"version\":1,\"initial\":\"hall\",\"scenes\":{\"hall\":{}}}}]")
         assert draft_obstacle(old, with_levels, false) == .Some("the project has levels")
 
         let with_light = old.clone_project()
-        let _ = with_light.assets.insert("lm0", AssetRecord {
+        let baked_light = AssetRecord {
             id: "lm0", format: BAKED_LIGHT_FORMAT, digest: pe_codec.digest_str("lm0"), bytes: 16u64,
             source: "assets/lm0.light", author: "local", license: "CC0-1.0", distribute: true, settings_json: "{}",
-        })
+        }
+        assert with_light.put_record("assets/lm0.asset.json", .Some(baked_light.to_json())) is .Ok(_)
         assert draft_obstacle(old, with_light, false) == .Some("the project has baked light")
 
         // Rock that stayed put is still eligible
-        let stayed_rock = old.clone_project()
-        let .Some(ri2) = stayed_rock.find_entity_index("rock") else { assert false; return }
-        stayed_rock.scene.entities[ri2].transform.translation[0u64] = 4.0f32
+        let stayed_rock = with_ops(old, "[{\"op\":\"set\",\"entity\":\"rock\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[4,0,1]}]")
         assert draft_obstacle(old, stayed_rock, false) is .None
 
         // Coarse rays: moving desk is fine, scaling crate or lamp part is rejected
-        let moved_desk_coarse = old.clone_project()
-        let .Some(di2) = moved_desk_coarse.find_entity_index("desk") else { assert false; return }
-        moved_desk_coarse.scene.entities[di2].transform.translation[0u64] = 9.0f32
+        let moved_desk_coarse = with_ops(old, "[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[9,0.4,0]}]")
         assert draft_obstacle(old, moved_desk_coarse, true) is .None
 
-        let scaled_crate_coarse = old.clone_project()
-        let .Some(ci2) = scaled_crate_coarse.find_entity_index("crate") else { assert false; return }
-        scaled_crate_coarse.scene.entities[ci2].transform.scale[0u64] = 9.0f32
+        let scaled_crate_coarse = with_ops(old, "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"scale\",\"value\":[9,1,1]}]")
         assert draft_obstacle(old, scaled_crate_coarse, true) == .Some("rays see its models as coarse as their scale allows")
 
-        let scaled_part_coarse = old.clone_project()
-        let .Some(li2) = scaled_part_coarse.find_entity_index("lamp") else { assert false; return }
-        let _ = scaled_part_coarse.scene.entities[li2].components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2],\"scale\":[9,1,1]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}")
+        let scaled_part_coarse = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Visual\",\"value\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2],\"scale\":[9,1,1]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}}]")
         assert draft_obstacle(old, scaled_part_coarse, true) == .Some("rays see its models as coarse as their scale allows")
 
         // Mismatched player HTML sha256 returns Ok(None)
@@ -1554,67 +1512,49 @@ test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
 }
 
 test "rearranged_project_names_what_moved_with_all_that_hangs_on_it" {
+    let made: [str; 5] = [
+        "{\"op\":\"create\",\"id\":\"desk\",\"name\":\"Desk\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}",
+        "{\"op\":\"create\",\"id\":\"lamp\",\"name\":\"Lamp\",\"parent\":\"desk\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}",
+        "{\"op\":\"create\",\"id\":\"bulb\",\"name\":\"Bulb\",\"parent\":\"lamp\",\"components\":{\"Light\":{\"color\":\"#ffffff\",\"lumens\":100,\"radius\":2}}}",
+        "{\"op\":\"create\",\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}",
+        "{\"op\":\"remove\",\"entity\":\"camera\"}",
+    ]
     let old = Project.blank("rearranged-test", "Rearranged Test")
-    old.scene.entities.clear()
-
-    let desk = EntityDoc.new("desk", "Desk")
-    let _ = desk.components.insert("Visual", "{\"kind\":\"box\"}")
-    old.scene.entities.push(move desk)
-
-    let lamp = EntityDoc.new("lamp", "Lamp")
-    lamp.parent = .Some("desk")
-    let _ = lamp.components.insert("Visual", "{\"kind\":\"box\"}")
-    old.scene.entities.push(move lamp)
-
-    let bulb = EntityDoc.new("bulb", "Bulb")
-    bulb.parent = .Some("lamp")
-    let _ = bulb.components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":100,\"radius\":2}")
-    old.scene.entities.push(move bulb)
-
-    let crate_e = EntityDoc.new("crate", "Crate")
-    let _ = crate_e.components.insert("Visual", "{\"kind\":\"box\"}")
-    old.scene.entities.push(move crate_e)
+    for i in 0u64..made.len() { std.test.assert_eq("made", changed_by(mut old, "[${made[i]}]"), "") }
 
     // Unchanged project -> empty changed and moved sets
     let .Some(same) = RearrangedProject.between(old, old) else { assert false; return }
     assert same.changed.len() == 0u64 && same.moved.len() == 0u64
 
     // Moving desk carries lamp and bulb; bulb is a Light so shares == true
-    let moved_desk = old.clone_project()
-    moved_desk.scene.entities[0u64].transform.translation = [1.0f32, 0.0f32, 0.0f32]
+    let moved_desk = with_ops(old, "[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,0,0]}]")
     let .Some(r_desk) = RearrangedProject.between(old, moved_desk) else { assert false; return }
     assert r_desk.changed.len() == 1u64 && r_desk.changed.contains("desk")
     assert r_desk.moved.len() == 3u64 && r_desk.moved.contains("bulb") && r_desk.moved.contains("desk") && r_desk.moved.contains("lamp")
     assert r_desk.shares(moved_desk)
 
     // Painting lamp changes only lamp, moves nothing, shares == false
-    let painted_lamp = old.clone_project()
-    let _ = painted_lamp.scene.entities[1u64].components.insert("Visual", "{\"kind\":\"box\",\"color\":\"#ff0000\"}")
+    let painted_lamp = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"color\":\"#ff0000\"}}]")
     let .Some(r_look) = RearrangedProject.between(old, painted_lamp) else { assert false; return }
     assert r_look.changed.len() == 1u64 && r_look.changed.contains("lamp")
     assert r_look.moved.len() == 0u64 && !r_look.shares(painted_lamp)
 
     // Scaling crate moves crate, shares == false
-    let scaled_crate = old.clone_project()
-    scaled_crate.scene.entities[3u64].transform.scale = [2.0f32, 2.0f32, 2.0f32]
+    let scaled_crate = with_ops(old, "[{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"scale\",\"value\":[2,2,2]}]")
     let .Some(r_crate) = RearrangedProject.between(old, scaled_crate) else { assert false; return }
     assert r_crate.changed.contains("crate") && r_crate.moved.contains("crate") && !r_crate.shares(scaled_crate)
 
     // Rename, size change, light lumens change, and entity removal all return None
-    let renamed = old.clone_project()
-    renamed.scene.entities[3u64].name = "Box"
+    let renamed = with_ops(old, "[{\"op\":\"rename\",\"entity\":\"crate\",\"name\":\"Box\"}]")
     assert RearrangedProject.between(old, renamed) is .None
 
-    let resized = old.clone_project()
-    let _ = resized.scene.entities[3u64].components.insert("Visual", "{\"kind\":\"box\",\"size\":[2,2,2]}")
+    let resized = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"crate\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"size\":[2,2,2]}}]")
     assert RearrangedProject.between(old, resized) is .None
 
-    let dimmed = old.clone_project()
-    let _ = dimmed.scene.entities[2u64].components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":5,\"radius\":2}")
+    let dimmed = with_ops(old, "[{\"op\":\"component.set\",\"entity\":\"bulb\",\"component\":\"Light\",\"value\":{\"color\":\"#ffffff\",\"lumens\":5,\"radius\":2}}]")
     assert RearrangedProject.between(old, dimmed) is .None
 
-    let fewer = old.clone_project()
-    let _ = try fewer.scene.entities.pop()
+    let fewer = with_ops(old, "[{\"op\":\"remove\",\"entity\":\"crate\"}]")
     assert RearrangedProject.between(old, fewer) is .None
 }
 
