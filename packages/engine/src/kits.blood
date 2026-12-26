@@ -1,0 +1,697 @@
+/// Puts kits into a project, changes them for newer ones and takes them out. A kit is one file with
+/// declarations, scripts, routes and prefabs, all named after it. Nothing of the project itself is ever
+/// overwritten by one.
+namespace engine
+
+priv const MAX_KIT_BYTES: u64 = 16777216u64
+
+priv fn kit_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+/// `kit.apply` and `kit.remove`.
+fn Edit.change_kit(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    let out = if what == "kit.remove" { e.take_kit_out(check_id(j_req_str(op, "id")?)?)? } else { e.put_kits_in(op)? }
+    e.check_kits()?
+    let answer = op_answer(what)
+    overlay_json(mut answer, out)
+    .Ok(move answer)
+}
+
+priv fn Edit.kit(e: Edit, id: str) -> Result<Option<std.json.Value>, EngineFault> {
+    let path = "kits/${id}.json"
+    if !e.files.files.contains(path) { return .Ok(.None) }
+    .Ok(.Some(file_value(e.files, path)?))
+}
+
+/// The IDs of the installed kits.
+priv fn Edit.kit_ids(e: Edit) -> Vec<str> {
+    let out = Vec.new<str>()
+    let paths = e.files.files.keys_cloned()
+    for i in 0u64..paths.len() {
+        if !paths[i].starts_with("kits/") { continue }
+        if pe_project.id_in(paths[i]) is .Some(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Installing
+// ---------------------------------------------------------------------------
+
+/// Installs the kit of `manifest`, with those of `dependencies` that it needs before it. These come with
+/// their digests, as `kit.bundle` gives them.
+priv fn Edit.put_kits_in(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let root = object_of(op, "manifest")?
+    check_manifest(root)?
+    if j_opt_str(op, "digest") is .Some(pin) && json_digest(root) != pin { return .Err(EngineFault.new("digest_mismatch", "the kit has a different digest")) }
+    let id = j_req_str(root, "id")?
+    let brought = empty_object()
+    set_member(mut brought, id, move root)
+    if op.get_view("dependencies") is .Some(list) && !list.is_null() {
+        let .List { items } = list else { return .Err(kit_fault("dependencies needs a list")) }
+        for i in 0u64..items.len() {
+            let kit = object_of(items[i], "manifest")?
+            check_manifest(kit)?
+            let name = j_req_str(kit, "id")?
+            if json_digest(kit) != j_req_str(items[i], "digest")? { return .Err(EngineFault.new("digest_mismatch", "kit '${name}' has a different digest")) }
+            if brought.get_view(name) is .Some(_) { return .Err(kit_fault("a bundle has only one version of '${name}'")) }
+            set_member(mut brought, name, move kit)
+        }
+    }
+    let order = Vec.new<str>()
+    let above = Vec.new<str>()
+    e.order_kits(id, brought, mut above, mut order)?
+    let before = Vec.new<std.json.Value>()
+    let out = empty_object()
+    for i in 0u64..order.len() {
+        let .Some(kit) = brought.get_view(order[i]) else { continue }
+        let receipt = e.install_kit(order[i], kit.to_owned())?
+        if order[i] == id { out = move receipt } else { before.push(move receipt) }
+    }
+    if before.len() + 1u64 != brought.len() { return .Err(kit_fault("the bundle has a kit that '${id}' does not need")) }
+    if !before.is_empty() { set_member(mut out, "dependencies", list_value(move before)) }
+    .Ok(move out)
+}
+
+/// The kits that `id` needs, each after those that it needs itself. One of the bundle goes before the
+/// one that is installed.
+priv fn Edit.order_kits(e: Edit, id: str, brought: std.json.Value, mut above: Vec<str>, mut done: Vec<str>) -> Result<(), EngineFault> {
+    if done.contains(id) { return .Ok(()) }
+    if above.contains(id) || above.len() >= 256u64 { return .Err(kit_fault("the kits need each other in a circle at '${id}'")) }
+    above.push(id.clone())
+    let kit = e.kit_of_these(id, brought)?
+    let pins = texts_of(kit, "requires")?
+    for i in 0u64..pins.len() {
+        let (name, pin) = kit_pin(pins[i])?
+        let version = j_opt_str(e.kit_of_these(name, brought)?, "version") ?? ""
+        if !fits_pin(version, pin) { return .Err(kit_fault("'${id}' needs '${pins[i]}', and the project has version ${version}")) }
+        e.order_kits(name, brought, mut above, mut done)?
+    }
+    above.truncate(above.len() - 1u64)
+    done.push(id.clone())
+    .Ok(())
+}
+
+priv fn Edit.kit_of_these(e: Edit, id: str, brought: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    if brought.get_view(id) is .Some(kit) { return .Ok(kit.to_owned()) }
+    match move e.kit(id)? { .Some(kit) => .Ok(move kit), .None => .Err(EngineFault.new("missing_kit", "the kit '${id}' is needed and not here")) }
+}
+
+/// `id@major` or `id@exact`.
+fn kit_pin(text: str) -> Result<(str, str), EngineFault> {
+    match rsplit_once_byte(text, 64u8) {
+        .Some((name, pin)) => .Ok((name, pin))
+        .None => .Err(kit_fault("'${text}' names no kit as id@major or id@version"))
+    }
+}
+
+fn fits_pin(version: str, pin: str) -> bool { version == pin || version.split(".")[0u64] == pin }
+
+priv fn Edit.install_kit(mut e: Edit, id: str, kit: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    e.check_kit_plugins(kit)?
+    let version = j_req_str(kit, "version")?
+    let digest = json_digest(kit)
+    let out = empty_object()
+    set_member(mut out, "id", text_value(id))
+    let migrated = 0u64
+    let earlier = e.kit(id)?
+    let had = kit_content(empty_object(), "prefabs")
+    if earlier is .Some(old) {
+        if json_digest(old) == digest {
+            set_member(mut out, "unchanged", std.json.Value.Bool { value: true })
+            set_member(mut out, "version", text_value(version))
+            set_member(mut out, "digest", text_value(digest))
+            return .Ok(move out)
+        }
+        let from = j_req_str(old, "version")?
+        if !is_newer(version, from)? { return .Err(kit_fault("'${id}' has version ${from}. An update needs a higher one, and revision.revert goes back")) }
+        e.check_content(old)?
+        if needs_migration(old, kit) { migrated = e.migrate_kit(id, kit, from, version)? }
+        e.erase_content(old)?
+        had = kit_content(old, "prefabs")
+    }
+    e.add_content(kit, had)?
+    // Copies of a prefab that the new version does not have stop this
+    let left = member_names(had)
+    let now = kit_content(kit, "prefabs")
+    for i in 0u64..left.len() { if now.get_view(left[i]) is .None { let _ = e.remove_prefab(left[i])? } }
+    e.set_file("kits/${id}.json", kit)?
+    let needed = texts_of(e.game, "requirements")?
+    if !needed.contains(id) {
+        needed.push(id.clone())
+        set_member(mut e.game, "requirements", texts_value(needed.view_of()))
+    }
+    set_member(mut out, "version", text_value(version))
+    set_member(mut out, "digest", text_value(digest))
+    set_member(mut out, "migrated", std.json.Value.from_u64(migrated))
+    .Ok(move out)
+}
+
+priv fn Edit.take_kit_out(mut e: Edit, id: str) -> Result<std.json.Value, EngineFault> {
+    let .Some(kit) = e.kit(id)? else { return .Err(EngineFault.new("not_found", "there is no kit '${id}'")) }
+    e.check_content(kit)?
+    e.erase_content(kit)?
+    let prefabs = member_names(kit_content(kit, "prefabs"))
+    // One may have another one in it
+    while !prefabs.is_empty() {
+        let left = Vec.new<str>()
+        for i in 0u64..prefabs.len() {
+            let table = e.scene.get_view("prefabs")
+            let used = match table { .Some(all) => prefabs_with(all, prefabs[i]).len() > 1u64, .None => false }
+            if used { left.push(prefabs[i].clone()) } else { let _ = e.remove_prefab(prefabs[i])? }
+        }
+        if left.len() == prefabs.len() { return .Err(kit_fault("other prefabs still have '${left[0u64]}' in them")) }
+        prefabs = move left
+    }
+    e.remove_file("kits/${id}.json")?
+    let needed = texts_of(e.game, "requirements")?
+    needed.retain(|name: str| -> bool { name != id })
+    if e.game.get_view("requirements") is .Some(_) { set_member(mut e.game, "requirements", texts_value(needed.view_of())) }
+    let out = empty_object()
+    set_member(mut out, "removed", text_value(id))
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// What a kit has to be
+// ---------------------------------------------------------------------------
+
+/// `1.2.3`
+priv fn version_numbers(text: str) -> Result<Vec<u64>, EngineFault> {
+    let parts = text.split(".")
+    let out = Vec.new<u64>()
+    for i in 0u64..parts.len() {
+        out.push(std.num.parse_u64(parts[i]) catch { _ => return .Err(kit_fault("'${text}' is no version such as 1.0.2")) })
+    }
+    if out.len() != 3u64 { return .Err(kit_fault("'${text}' is no version such as 1.0.2")) }
+    .Ok(move out)
+}
+
+priv fn is_newer(a: str, b: str) -> Result<bool, EngineFault> {
+    let x = version_numbers(a)?
+    let y = version_numbers(b)?
+    for i in 0u64..3u64 { if x[i] != y[i] { return .Ok(x[i] > y[i]) } }
+    .Ok(false)
+}
+
+priv fn check_manifest(kit: std.json.Value) -> Result<(), EngineFault> {
+    let id = check_id(j_req_str(kit, "id")?)?
+    let _ = version_numbers(j_req_str(kit, "version")?)?
+    if j_opt_u64(kit, "engineApi", 0u64)? != ENGINE_API.to_u64() { return .Err(kit_fault("kit '${id}' is made for another version of the engine's interface")) }
+    if j_req_str(kit, "license")?.trim().is_empty() { return .Err(kit_fault("kit '${id}' names no license")) }
+    let targets = texts_of(kit, "targets")?
+    for target in ["headless", "web"] { if !targets.contains(target) { return .Err(kit_fault("kit '${id}' does not support ${target}")) } }
+    let rights = texts_of(kit, "permissions")?
+    for i in 0u64..rights.len() {
+        if rights[i] != "scene.read" && rights[i] != "scene.stage" { return .Err(kit_fault("a kit cannot have the right ${rights[i]}")) }
+    }
+    let components = texts_of(kit, "components")?
+    for i in 0u64..components.len() {
+        let name = check_id(components[i])?
+        if !name.starts_with("${id}.") { return .Err(kit_fault("the component '${name}' of kit '${id}' has to begin with '${id}.'")) }
+        let kind = match kit.get_view("schemas") {
+            .Some(all) => match all.get_view(name) { .Some(schema) => j_opt_str(schema, "type") ?? "", .None => "" }
+            .None => ""
+        }
+        if kind != "object" { return .Err(kit_fault("the component '${name}' needs a schema of an object")) }
+    }
+    for field in ["plugin", "native", "binary", "network", "postInstall", "install"] {
+        if kit.get_view(field) is .Some(_) { return .Err(kit_fault("a kit cannot have '${field}'")) }
+    }
+    let plugins = texts_of(kit, "requiresPlugins")?
+    for i in 0u64..plugins.len() { let _ = check_id(plugins[i])? }
+    check_generators(kit, rights)?
+    if kit.get_view("sdk") is .Some(_) { check_sdk(kit, id)? }
+    if std.json.encode<std.json.Value>(kit).len() > MAX_KIT_BYTES { return .Err(kit_fault("the kit is larger than 16 MiB")) }
+    .Ok(())
+}
+
+/// Their scripts are read when `kit.generate` runs one.
+priv fn check_generators(kit: std.json.Value, rights: Vec<str>) -> Result<(), EngineFault> {
+    let .Some(all) = kit.get_view("generators") else { return .Ok(()) }
+    if !rights.contains("scene.stage") { return .Err(kit_fault("a kit with generators needs the right scene.stage")) }
+    let .Object { keys, values } = all else { return .Err(kit_fault("generators needs an object")) }
+    for i in 0u64..keys.len() {
+        let _ = check_id(keys[i])?
+        let budget = j_opt_u64(values[i], "budget", 100000u64)?
+        let of_object = match values[i].get_view("params") { .Some(params) => (j_opt_str(params, "type") ?? "") == "object", .None => false }
+        if budget < 64u64 || budget > 10000000u64 || !of_object || j_req_str(values[i], "source")?.trim().is_empty() {
+            return .Err(kit_fault("the generator '${keys[i]}' needs a source, params that are an object, and a budget of 64 to 10000000"))
+        }
+    }
+    .Ok(())
+}
+
+/// The parts of `sdk`. The first five have the same name in `game.play.sdk`.
+priv const KIT_PARTS: [str; 8] = ["components", "events", "behaviors", "queries", "libraries", "scripts", "routes", "prefabs"]
+priv const DECLARED: u64 = 5u64
+
+priv fn check_sdk(kit: std.json.Value, id: str) -> Result<(), EngineFault> {
+    let sdk = object_of(kit, "sdk")?
+    let names = member_names(sdk)
+    for i in 0u64..names.len() {
+        let known = false
+        for k in 0u64..KIT_PARTS.len() { if KIT_PARTS[k] == names[i] { known = true } }
+        if !known { return .Err(kit_fault("the sdk of a kit has no '${names[i]}'")) }
+        let own = member_names(kit_content(kit, names[i]))
+        for k in 0u64..own.len() {
+            let name = check_id(own[k])?
+            if !name.starts_with("${id}.") || name.len() == id.len() + 1u64 { return .Err(kit_fault("the names in kit '${id}' have to begin with '${id}.', and '${name}' does not")) }
+        }
+    }
+    let scripts = kit_content(kit, "scripts")
+    let bound = Vec.new<str>()
+    if kit_content(kit, "behaviors") is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let script = j_req_str(values[i], "script")?
+            if scripts.get_view(script) is .None { return .Err(kit_fault("the behavior '${keys[i]}' needs the script '${script}' in the kit")) }
+            bound.push(script)
+        }
+    }
+    if kit_content(kit, "libraries") is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let script = values[i].as_str() ?? ""
+            if scripts.get_view(script) is .None { return .Err(kit_fault("the library '${keys[i]}' needs the script '${script}' in the kit")) }
+            bound.push(script)
+        }
+    }
+    if scripts is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let text = values[i].as_str() ?? ""
+            if text.trim().is_empty() || text.len() > 1048576u64 { return .Err(kit_fault("the script '${keys[i]}' needs a text of at most 1 MiB")) }
+            if !bound.contains(keys[i]) { return .Err(kit_fault("nothing in the kit uses the script '${keys[i]}'")) }
+        }
+    }
+    if kit_content(kit, "routes") is .Object { keys, values } {
+        for i in 0u64..keys.len() { if (j_opt_str(values[i], "id") ?? "") != keys[i] { return .Err(kit_fault("the route '${keys[i]}' of the kit needs the same id")) } }
+    }
+    .Ok(())
+}
+
+/// A part of the kit's `sdk`, or an empty object.
+priv fn kit_content(kit: std.json.Value, part: str) -> std.json.Value {
+    match kit.get_view("sdk") {
+        .Some(sdk) => match sdk.get_view(part) { .Some(found) => found.to_owned(), .None => empty_object() }
+        .None => empty_object()
+    }
+}
+
+/// The plugins that a kit needs have to be on in this game.
+priv fn Edit.check_kit_plugins(e: Edit, kit: std.json.Value) -> Result<(), EngineFault> {
+    let plugins = texts_of(kit, "requiresPlugins")?
+    for i in 0u64..plugins.len() {
+        let on = match e.game.get_view("pluginConfigs") {
+            .Some(all) => match all.get_view(plugins[i]) {
+                .Some(own) => (own.as_bool() ?? true) && !own.is_null() && j_opt_bool(own, "enabled", true)
+                .None => false
+            }
+            .None => false
+        }
+        if !on { return .Err(EngineFault.new("missing_plugin", "the kit needs the plugin '${plugins[i]}'. Turn it on in game.pluginConfigs first")) }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What a kit brings
+// ---------------------------------------------------------------------------
+
+priv fn Edit.take_sdk(mut e: Edit) -> Result<(std.json.Value, std.json.Value), EngineFault> {
+    if !(match e.game.get_view("play") { .Some(play) => play.is_object(), .None => false }) { return .Err(kit_fault("a kit with an sdk needs a game with 'play'")) }
+    let play = take_object(mut e.game, "play") ?? empty_object()
+    let sdk = take_object(mut play, "sdk") ?? empty_object()
+    .Ok((move play, move sdk))
+}
+
+priv fn Edit.put_sdk(mut e: Edit, move play: std.json.Value, move sdk: std.json.Value) {
+    set_member(mut play, "sdk", move sdk)
+    set_member(mut e.game, "play", move play)
+}
+
+/// Whether everything that the kit has brought is still as it was. Whoever has changed it would lose
+/// that with the kit.
+priv fn Edit.check_content(e: Edit, kit: std.json.Value) -> Result<(), EngineFault> {
+    if kit.get_view("sdk") is .None { return .Ok(()) }
+    for i in 0u64..KIT_PARTS.len() {
+        let part = KIT_PARTS[i]
+        let .Object { keys, values } = kit_content(kit, part) else { continue }
+        for k in 0u64..keys.len() {
+            let same = if i < DECLARED {
+                match e.declared(part, keys[k]) { .Some(own) => says_the_same(values[k], own), .None => false }
+            } else if part == "scripts" {
+                e.files.files.get_view("scripts/${keys[k]}.venom") is .Some(file) && file.text == (values[k].as_str() ?? "")
+            } else if part == "routes" {
+                match file_value(e.files, "routes/${keys[k]}.json") { .Ok(own) => says_the_same(values[k], own), .Err(_) => false }
+            } else {
+                e.has_prefab_of(keys[k], values[k])?
+            }
+            if !same { return .Err(EngineFault.new("changed_kit", "'${keys[k]}' is not as its kit has brought it. Undo that, or put it under another name first")) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn Edit.has_prefab_of(e: Edit, name: str, pattern: std.json.Value) -> Result<bool, EngineFault> {
+    let .Some(all) = e.scene.get_view("prefabs") else { return .Ok(false) }
+    let .Some(own) = all.get_view(name) else { return .Ok(false) }
+    let wanted = pattern.clone()
+    if wanted.get_view("tree") is .None { settle_place(mut wanted)? }
+    .Ok(says_the_same(wanted, own))
+}
+
+priv fn Edit.declared(e: Edit, part: str, name: str) -> Option<std.json.Value> {
+    let .Some(play) = e.game.get_view("play") else { return .None }
+    let .Some(sdk) = play.get_view("sdk") else { return .None }
+    let .Some(all) = sdk.get_view(part) else { return .None }
+    match all.get_view(name) { .Some(found) => .Some(found.to_owned()), .None => .None }
+}
+
+/// Whether `found` has everything of `wanted`, and beyond that only fields that say nothing. The engine
+/// writes these where a kit leaves them out.
+priv fn says_the_same(wanted: std.json.Value, found: std.json.Value) -> bool {
+    match wanted {
+        .Object { keys, values } => {
+            let .Object { keys: others, values: more } = found else { return false }
+            for i in 0u64..keys.len() {
+                let .Some(other) = found.get_view(keys[i]) else { return false }
+                if !says_the_same(values[i], other) { return false }
+            }
+            for i in 0u64..others.len() { if wanted.get_view(others[i]) is .None && !says_nothing(more[i]) { return false } }
+            true
+        }
+        .List { items } => {
+            let .List { items: others } = found else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0u64..items.len() { if !says_the_same(items[i], others[i]) { return false } }
+            true
+        }
+        _ => same_json(wanted, found)
+    }
+}
+
+priv fn says_nothing(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .Bool { value } => !value
+        .Number { .. } => (v.as_f64() ?? 1.0f64) == 0.0f64
+        .Str { value } => value.is_empty()
+        _ => v.len() == 0u64
+    }
+}
+
+/// Takes out everything but the prefabs, whose copies need them.
+priv fn Edit.erase_content(mut e: Edit, kit: std.json.Value) -> Result<(), EngineFault> {
+    if kit.get_view("sdk") is .None { return .Ok(()) }
+    let (play, sdk) = e.take_sdk()?
+    for i in 0u64..DECLARED {
+        let names = member_names(kit_content(kit, KIT_PARTS[i]))
+        if names.is_empty() { continue }
+        let all = take_object(mut sdk, KIT_PARTS[i]) ?? empty_object()
+        for k in 0u64..names.len() { let _ = drop_member(mut all, names[k]) }
+        set_member(mut sdk, KIT_PARTS[i], move all)
+    }
+    e.put_sdk(move play, move sdk)
+    let scripts = member_names(kit_content(kit, "scripts"))
+    for i in 0u64..scripts.len() { e.remove_file("scripts/${scripts[i]}.venom")? }
+    let routes = member_names(kit_content(kit, "routes"))
+    for i in 0u64..routes.len() { e.remove_file("routes/${routes[i]}.json")? }
+    .Ok(())
+}
+
+priv fn taken(name: str) -> EngineFault { kit_fault("the project has a '${name}' of its own, which the kit would overwrite") }
+
+/// `had` are the prefabs of the version before, which may change.
+priv fn Edit.add_content(mut e: Edit, kit: std.json.Value, had: std.json.Value) -> Result<(), EngineFault> {
+    if kit.get_view("sdk") is .None { return .Ok(()) }
+    let (play, sdk) = e.take_sdk()?
+    if sdk.len() == 0u64 { set_member(mut sdk, "version", std.json.Value.from_u64(1u64)) }
+    for i in 0u64..DECLARED {
+        let .Object { keys, values } = kit_content(kit, KIT_PARTS[i]) else { continue }
+        if keys.len() == 0u64 { continue }
+        let all = take_object(mut sdk, KIT_PARTS[i]) ?? empty_object()
+        for k in 0u64..keys.len() {
+            if all.get_view(keys[k]) is .Some(_) { return .Err(taken(keys[k])) }
+            set_member(mut all, keys[k], values[k].clone())
+        }
+        set_member(mut sdk, KIT_PARTS[i], move all)
+    }
+    e.put_sdk(move play, move sdk)
+    if kit_content(kit, "scripts") is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if e.files.files.contains("scripts/${keys[i]}.venom") { return .Err(taken(keys[i])) }
+            e.set_script(keys[i], values[i].as_str() ?? "")?
+        }
+    }
+    if kit_content(kit, "routes") is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if e.files.files.contains("routes/${keys[i]}.json") { return .Err(taken(keys[i])) }
+            e.set_file("routes/${keys[i]}.json", values[i])?
+        }
+    }
+    if kit_content(kit, "prefabs") is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let there = match e.scene.get_view("prefabs") { .Some(all) => all.get_view(keys[i]) is .Some(_), .None => false }
+            if there && had.get_view(keys[i]) is .None { return .Err(taken(keys[i])) }
+            let _ = e.define_prefab(keys[i], values[i].clone())?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Newer versions
+// ---------------------------------------------------------------------------
+
+/// Whether data in the project may have another form now. What is wholly new needs no change.
+priv fn needs_migration(old: std.json.Value, new: std.json.Value) -> bool {
+    let none = empty_object()
+    let before = match old.get_view("schemas") { .Some(v) => v.to_owned(), .None => none.clone() }
+    let after = match new.get_view("schemas") { .Some(v) => v.to_owned(), .None => none.clone() }
+    if !same_json(before, after) { return true }
+    if kit_content(old, "components") is .Object { keys, values } {
+        let next = kit_content(new, "components")
+        for i in 0u64..keys.len() {
+            let same = match next.get_view(keys[i]) { .Some(v) => same_json(values[i], v), .None => false }
+            if !same { return true }
+        }
+    }
+    if kit_content(old, "behaviors") is .Object { keys, values } {
+        let next = kit_content(new, "behaviors")
+        for i in 0u64..keys.len() {
+            let now = match next.get_view(keys[i]) { .Some(v) => v.to_owned(), .None => none.clone() }
+            for part in ["params", "state"] {
+                let was = match values[i].get_view(part) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+                let is_now = match now.get_view(part) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+                if !same_json(was, is_now) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Changes the data of the kit, version by version. The number of values that it has changed.
+priv fn Edit.migrate_kit(mut e: Edit, id: str, kit: std.json.Value, from: str, to: str) -> Result<u64, EngineFault> {
+    let .Some(.List { items: steps }) = kit.get_view("migrations") else {
+        return .Err(kit_fault("'${id}' has data of another form in version ${to}, and no migrations to it"))
+    }
+    let count = 0u64
+    let at = from.clone()
+    while at != to {
+        let next = ""
+        for i in 0u64..steps.len() {
+            if (j_opt_str(steps[i], "from") ?? "") != at { continue }
+            let there = j_req_str(steps[i], "to")?
+            if next.is_empty() { next = there.clone() }
+            if there != next || !j_req_str(steps[i], "component")?.starts_with("${id}.") { return .Err(kit_fault("the migrations from ${at} do not all lead to ${next}, or not all are of '${id}'")) }
+            let kind = j_opt_str(steps[i], "target") ?? "component"
+            if kind != "component" && kind != "state" && kind != "params" { return .Err(kit_fault("the target of a migration is component, state or params")) }
+            for k in 0u64..e.entities.len() { migrate_value(mut e.entities[k], steps[i], kind, mut count)? }
+            for name in ["prefabs", "instances"] {
+                let table = e.take_table(name)?
+                migrate_value(mut table, steps[i], kind, mut count)?
+                e.put_table(name, move table)
+            }
+        }
+        if next.is_empty() { return .Err(kit_fault("'${id}' has no migration from version ${at}")) }
+        if !is_newer(next, at)? || is_newer(next, to)? { return .Err(kit_fault("the migration from ${at} to ${next} goes the wrong way")) }
+        at = next
+    }
+    .Ok(count)
+}
+
+/// Looks for the component, or for the bindings to the behavior, at any depth: a copy of a prefab also
+/// keeps what it was made from.
+priv fn migrate_value(mut v: std.json.Value, step: std.json.Value, kind: str, mut count: u64) -> Result<(), EngineFault> {
+    let id = j_req_str(step, "component")?
+    if kind != "component" && (j_opt_str(v, "module") ?? "") == id {
+        let .Some(data) = take_member(mut v, kind) else { return .Ok(()) }
+        if data.is_object() {
+            rewrite(mut data, step)?
+            count += 1u64
+        }
+        set_member(mut v, kind, move data)
+        return .Ok(())
+    }
+    let names = member_names(v)
+    for i in 0u64..names.len() {
+        let .Some(own) = take_member(mut v, names[i]) else { continue }
+        if kind == "component" && names[i] == id && own.is_object() {
+            rewrite(mut own, step)?
+            count += 1u64
+        } else {
+            migrate_value(mut own, step, kind, mut count)?
+        }
+        set_member(mut v, names[i], move own)
+    }
+    let all = std.mem.replace(mut v, std.json.Value.Null)
+    match move all {
+        .List { items } => {
+            for i in 0u64..items.len() { migrate_value(mut items[i], step, kind, mut count)? }
+            v = std.json.Value.List { items: move items }
+        }
+        other => { v = move other }
+    }
+    .Ok(())
+}
+
+priv fn rewrite(mut data: std.json.Value, step: std.json.Value) -> Result<(), EngineFault> {
+    if step.get_view("rename") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(new) = values[i].as_str() else { return .Err(kit_fault("rename needs the new name of '${keys[i]}'")) }
+            let .Some(own) = take_member(mut data, keys[i]) else { continue }
+            let _ = drop_member(mut data, keys[i])
+            if data.get_view(new) is .Some(_) { return .Err(kit_fault("the migration finds '${new}' already there")) }
+            set_member(mut data, new, move own)
+        }
+    }
+    if step.get_view("defaults") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if data.get_view(keys[i]) is .None { set_member(mut data, keys[i], values[i].clone()) } }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// All kits together
+// ---------------------------------------------------------------------------
+
+/// Whether every kit has what it needs, and the data of the scene the form that they ask for.
+priv fn Edit.check_kits(mut e: Edit) -> Result<(), EngineFault> {
+    let schemas = empty_object()
+    let none = empty_object()
+    let done = Vec.new<str>()
+    let ids = e.kit_ids()
+    for i in 0u64..ids.len() {
+        let .Some(kit) = e.kit(ids[i])? else { continue }
+        e.check_kit_plugins(kit)?
+        e.check_content(kit)?
+        let above = Vec.new<str>()
+        e.order_kits(ids[i], none, mut above, mut done)?
+        let own = texts_of(kit, "components")?
+        for k in 0u64..own.len() {
+            if schemas.get_view(own[k]) is .Some(_) { return .Err(kit_fault("two kits have the component '${own[k]}'")) }
+            if kit.get_view("schemas") is .Some(all) && all.get_view(own[k]) is .Some(schema) { set_member(mut schemas, own[k], schema.to_owned()) }
+        }
+    }
+    for i in 0u64..e.entities.len() {
+        if e.entities[i].get_view("components") is .Some(components) { e.check_components(id_of(e.entities[i]), components, schemas)? }
+    }
+    let prefabs = e.take_table("prefabs")?
+    let names = member_names(prefabs)
+    for i in 0u64..names.len() {
+        let all = parts_of(prefabs, names[i])?
+        for k in 0u64..all.parts.len() { e.check_components(names[i], all.parts[k].components, schemas)? }
+    }
+    e.put_table("prefabs", move prefabs)
+    .Ok(())
+}
+
+/// The components with a point in their name come from kits, and so may the behaviors of a `Driver`.
+priv fn Edit.check_components(e: Edit, whose: str, components: std.json.Value, schemas: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = components else { return .Ok(()) }
+    for i in 0u64..keys.len() {
+        if keys[i] == "Driver" {
+            let bindings = match values[i].get_view("bindings") { .Some(found) => found.to_owned(), .None => empty_object() }
+            if bindings is .Object { keys: _, values: all } {
+                for k in 0u64..all.len() {
+                    let module = j_opt_str(all[k], "module") ?? ""
+                    if e.declared("behaviors", module) is .None { return .Err(kit_fault("'${whose}' still has the behavior '${module}', which nothing declares")) }
+                }
+            }
+            let own = match values[i].get_view("components") { .Some(found) => member_names(found), .None => Vec.new<str>() }
+            for k in 0u64..own.len() {
+                if e.declared("components", own[k]) is .None { return .Err(kit_fault("'${whose}' still has the component '${own[k]}', which nothing declares")) }
+            }
+        } else if keys[i].contains(".") {
+            match schemas.get_view(keys[i]) {
+                .Some(schema) => check_data("${whose}.${keys[i]}", schema, values[i])?
+                .None => {
+                    if !keys[i].starts_with("optional.") { return .Err(kit_fault("'${whose}' still has the component '${keys[i]}', which nothing declares")) }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Whether a value has the form of its schema.
+priv fn check_data(name: str, schema: std.json.Value, v: std.json.Value) -> Result<(), EngineFault> {
+    let kind = j_req_str(schema, "type")?
+    let right = match v {
+        .Null => false
+        .Bool { .. } => kind == "boolean"
+        .Number { .. } => kind == "number" || (kind == "integer" && (v.as_i64() is .Some(_) || v.as_u64() is .Some(_)))
+        .Str { .. } => kind == "string"
+        .List { .. } => kind == "array"
+        .Object { .. } => kind == "object"
+    }
+    if !right { return .Err(kit_fault("${name} is no ${kind}")) }
+    if schema.get_view("enum") is .Some(.List { items }) {
+        let found = false
+        for i in 0u64..items.len() { if same_json(items[i], v) { found = true } }
+        if !found { return .Err(kit_fault("${name} is none of the allowed values")) }
+    }
+    if v.as_f64() is .Some(number) {
+        let low = match schema.get_view("minimum") { .Some(at) => (at.as_f64() ?? number) <= number, .None => true }
+        let high = match schema.get_view("maximum") { .Some(at) => (at.as_f64() ?? number) >= number, .None => true }
+        if !low || !high { return .Err(kit_fault("${name} is outside of its range")) }
+    }
+    if v.as_str() is .Some(text) && text.len() > j_opt_u64(schema, "maxLength", 65536u64)? { return .Err(kit_fault("${name} is too long")) }
+    if v is .Object { keys, values } {
+        let needed = texts_of(schema, "required")?
+        for i in 0u64..needed.len() { if v.get_view(needed[i]) is .None { return .Err(kit_fault("${name}.${needed[i]} is missing")) } }
+        let closed = !j_opt_bool(schema, "additionalProperties", true)
+        for i in 0u64..keys.len() {
+            let field = match schema.get_view("properties") { .Some(all) => all.get_view(keys[i]), .None => .None }
+            match field {
+                .Some(own) => check_data("${name}.${keys[i]}", own, values[i])?
+                .None => { if closed { return .Err(kit_fault("${name} has no field '${keys[i]}'")) } }
+            }
+        }
+    }
+    if v is .List { items } {
+        if items.len() > j_opt_u64(schema, "maxItems", 4096u64)? { return .Err(kit_fault("${name} has too many values")) }
+        let .Some(own) = schema.get_view("items") else { return .Ok(()) }
+        for i in 0u64..items.len() { check_data(name, own, items[i])? }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A kit in a file
+// ---------------------------------------------------------------------------
+
+/// `kit.apply` with `path`: a file of the project's folder that holds the kit.
+fn EngineService.apply_kit_file(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let .Some(path) = j_opt_str(args, "path") else { return svc.call("kit.apply", args_json) }
+    if args.get_view("manifest") is .Some(_) { return .Err(kit_fault("give the manifest or its path")) }
+    let _ = svc.session_with(args, .Read)?
+    let text = match Errands.run(svc.store.root_label, pe_plugin.Ask.File { path }) {
+        .Text { text } => text.clone()
+        .Refused { code, message, details: _ } => return .Err(EngineFault.new(code, message))
+        _ => return .Err(EngineFault.new("missing_file", "there is no '${path}' in the project's folder"))
+    }
+    let kit = match parse_json_obj(text) { .Ok(v) => move v, .Err(_) => return .Err(kit_fault("${path} is no kit manifest")) }
+    let _ = drop_member(mut args, "path")
+    set_member(mut args, "manifest", move kit)
+    svc.call("kit.apply", std.json.encode<std.json.Value>(args))
+}

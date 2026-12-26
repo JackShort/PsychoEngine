@@ -32,22 +32,28 @@ test "prefabs and routes are listed as the project has them" {
 test "a kit is shown, and bundled with those that it needs" {
     provide { std.sys.SystemFs } {
         let .Some((svc, sid)) = yard_service() else { assert false; return }
-        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"1.2.0\"}},{\"op\":\"kit.apply\",\"id\":\"quest\",\"kit\":{\"id\":\"quest\",\"version\":\"1.0.0\",\"requires\":[\"saves@1\"],\"sdk\":{\"libraries\":{\"quest.rules\":\"quest.rules\"}}}}")
+        let saves = kit_text("saves/1.1.0")
+        let quest = kit_text("quest/1.0.0")
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${saves}},{\"op\":\"kit.apply\",\"manifest\":${quest}}")
         let all = read_with(mut svc, sid, "kit.list", "")
         assert all.contains("\"id\":\"quest\",\"version\":\"1.0.0\"") && all.contains("\"libraries\":[\"quest.rules\"]") && all.contains("\"generators\":null")
-        let digest = request_hash("{\"id\":\"saves\",\"version\":\"1.2.0\"}")
-        assert read_with(mut svc, sid, "kit.describe", ",\"id\":\"saves\"") == "{\"kit\":{\"id\":\"saves\",\"version\":\"1.2.0\"},\"digest\":\"${digest}\"}"
+        let digest = request_hash(saves)
+        let one = read_with(mut svc, sid, "kit.describe", ",\"id\":\"saves\"")
+        assert one.starts_with("{\"kit\":{\"id\":\"saves\"") && one.ends_with("\"digest\":\"${digest}\"}")
         let bundle = read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"")
-        assert bundle.starts_with("{\"manifest\":{\"id\":\"quest\"")
-        assert bundle.ends_with("\"dependencies\":[{\"manifest\":{\"id\":\"saves\",\"version\":\"1.2.0\"},\"digest\":\"${digest}\"}]}")
+        assert bundle.starts_with("{\"manifest\":{\"id\":\"quest\"") && bundle.contains("\"dependencies\":[{\"manifest\":{\"id\":\"saves\"")
+        assert bundle.ends_with("\"digest\":\"${digest}\"}]}")
         assert read_with(mut svc, sid, "kit.describe", ",\"id\":\"none\"").starts_with("not_found\n")
-
-        // Another main version, and a circle
-        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"2.0.0\"}}")
-        assert read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"").contains("needs 'saves@1', and the project has version 2.0.0")
-        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"1.0.0\",\"requires\":[\"quest@1.0.0\"]}}")
-        assert read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"").contains("in a circle at 'quest'")
     }
+}
+
+test "kits that do not fit each other are not bundled" {
+    let p = Project.blank("shelf", "Shelf")
+    p.kits.insert("quest", "{\"id\":\"quest\",\"version\":\"1.0.0\",\"requires\":[\"saves@1\"]}")
+    p.kits.insert("saves", "{\"id\":\"saves\",\"version\":\"2.0.0\"}")
+    assert (match bundle_kit(p, "quest") { .Ok(_) => "", .Err(f) => f.message.clone() }).contains("needs 'saves@1', and the project has version 2.0.0")
+    p.kits.insert("saves", "{\"id\":\"saves\",\"version\":\"1.0.0\",\"requires\":[\"quest@1.0.0\"]}")
+    assert (match bundle_kit(p, "quest") { .Ok(_) => "", .Err(f) => f.message.clone() }).contains("in a circle at 'quest'")
 }
 
 test "a material names everybody who uses it" {
