@@ -1,0 +1,398 @@
+/// What a material, an instance of one and a shader function may say. The code of a shader is only
+/// looked at from outside: nothing here compiles it.
+namespace engine
+
+priv const MAX_PARAMS: u64 = 16u64
+priv const MAX_FUNCTIONS: u64 = 1024u64
+priv const MAX_ROWS: u64 = 2048u64
+priv const MAX_SHADER_BYTES: u64 = 262144u64
+
+/// The materials of a project, and the surfaces that they can be made of.
+struct MaterialShelf {
+    materials: pe_codec.SortedMap<str>
+    instances: pe_codec.SortedMap<str>
+    functions: pe_codec.SortedMap<str>
+    surfaces: std.Set<str>
+}
+
+priv fn empty_shelf() -> MaterialShelf {
+    MaterialShelf { materials: pe_codec.SortedMap.new<str>(), instances: pe_codec.SortedMap.new<str>(), functions: pe_codec.SortedMap.new<str>(), surfaces: std.Set.new<str>() }
+}
+
+fn shelf_of(p: Project) -> MaterialShelf {
+    let surfaces = std.Set.new<str>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(id) && p.assets.val_at_view(i) is .Some(asset) && asset.format == "surface" { let _ = surfaces.insert(id.to_owned()) }
+    }
+    MaterialShelf { materials: p.materials.clone_map(), instances: p.material_instances.clone_map(), functions: p.material_functions.clone_map(), surfaces: move surfaces }
+}
+
+priv fn material_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+
+priv const NUMBER_FIELDS: [(str, f64, f64); 8] = [
+    ("cutoff", 0.0, 1.0), ("roughness", 0.0, 1.0), ("metallic", 0.0, 1.0), ("opacity", 0.0, 1.0), ("wetness", 0.0, 1.0),
+    ("emission", 0.0, 100000.0), ("repeat", 0.001, 65536.0), ("maxDisplacementMeters", 0.0, 1000.0),
+]
+
+/// A number that is there and not in its range.
+priv fn is_outside(v: std.json.Value, low: f64, high: f64) -> bool {
+    match v.as_f64() { .Some(x) => !(x >= low && x <= high), .None => true }
+}
+
+/// The fields of a material or an instance, without what they name elsewhere in the project.
+fn check_material_fields(whose: str, own: std.json.Value, is_instance: bool) -> Result<(), EngineFault> {
+    let .Object { keys, values } = own else { return .Err(material_fault("${whose} needs an object")) }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let v = values[i]
+        if v.is_null() { continue }
+        let wrong = "${whose}: ${key}"
+        let is_number = false
+        for k in 0u64..NUMBER_FIELDS.len() {
+            let (name, low, high) = NUMBER_FIELDS[k]
+            if name != key { continue }
+            is_number = true
+            if is_outside(v, low, high) { return .Err(material_fault("${wrong} needs a number from ${low} to ${high}")) }
+        }
+        if is_number { continue }
+        if key == "blend" {
+            let how = v.as_str() ?? ""
+            if how != "opaque" && how != "masked" && how != "translucent" { return .Err(material_fault("${wrong} is opaque, masked or translucent")) }
+        } else if key == "twoSided" || key == "unlit" {
+            if !v.is_bool() { return .Err(material_fault("${wrong} needs true or false")) }
+        } else if key == "color" {
+            if !world.valid_color(v.as_str() ?? "") { return .Err(material_fault("${wrong} needs a color such as #c9a24b")) }
+        } else if key == "baseSurface" || key == "description" || (key == "parent" && is_instance) {
+            if !v.is_str() { return .Err(material_fault("${wrong} needs a text")) }
+        } else if key == "shading" {
+            if !v.is_object() || j_opt_str(v, "family") is .None { return .Err(material_fault("${wrong} needs an object with a family")) }
+        } else if key == "params" {
+            check_params(whose, v, is_instance)?
+        } else if key == "functions" && !is_instance {
+            if texts_of(own, "functions")?.len() > MAX_FUNCTIONS { return .Err(material_fault("${wrong} has more than ${MAX_FUNCTIONS} names")) }
+        } else if key == "surface" || key == "mask" || key == "vertex" {
+            if is_instance { return .Err(material_fault("${wrong} is shader code, which belongs into the parent of an instance")) }
+            check_shader_text(wrong, v)?
+        } else {
+            return .Err(material_fault("${whose} has no field '${key}'"))
+        }
+    }
+    if is_instance { let _ = check_id(j_req_str(own, "parent")?)? }
+    .Ok(())
+}
+
+priv fn check_shader_text(whose: str, v: std.json.Value) -> Result<(), EngineFault> {
+    let text = v.as_str() ?? ""
+    let b: [u8] = text
+    let plain = true
+    for i in 0u64..b.len() { if b[i] >= 128u8 || b[i] == '@' { plain = false } }
+    if text.is_empty() || b.len() > MAX_SHADER_BYTES || !plain {
+        return .Err(material_fault("${whose} needs shader code of at most 256 KiB in ASCII, without '@'"))
+    }
+    .Ok(())
+}
+
+priv fn check_params(whose: str, params: std.json.Value, is_instance: bool) -> Result<(), EngineFault> {
+    let .Object { keys, values } = params else { return .Err(material_fault("${whose}: params needs an object")) }
+    if keys.len() > MAX_PARAMS { return .Err(material_fault("${whose} has more than ${MAX_PARAMS} params")) }
+    for i in 0u64..keys.len() {
+        let wrong = "${whose}: the param '${keys[i]}'"
+        if !valid_wgsl_ident(keys[i]) { return .Err(material_fault("${wrong} has a name that a shader cannot use")) }
+        // The values of an instance need the kinds of its parent
+        if is_instance { continue }
+        let .Object { keys: fields, .. } = values[i] else { return .Err(material_fault("${wrong} needs an object with kind and default")) }
+        for k in 0u64..fields.len() {
+            let known = false
+            for name in ["kind", "default", "min", "max", "description"] { if name == fields[k] { known = true } }
+            if !known { return .Err(material_fault("${wrong} has no field '${fields[k]}'")) }
+        }
+        for name in ["min", "max"] {
+            if values[i].get_view(name) is .Some(end) && !end.is_null() && is_outside(end, -1000000.0, 1000000.0) { return .Err(material_fault("${wrong} needs a ${name} within a million")) }
+        }
+        let low = j_opt_f64(values[i], "min", -1000000.0)
+        let high = j_opt_f64(values[i], "max", 1000000.0)
+        if low > high { return .Err(material_fault("${wrong} has a min above its max")) }
+        let .Some(value) = values[i].get_view("default") else { return .Err(material_fault("${wrong} needs a default")) }
+        check_param_value(wrong, value, values[i])?
+    }
+    .Ok(())
+}
+
+/// How many numbers a kind of param has, or none if there is no such kind.
+priv fn width_of(kind: str) -> Option<u64> {
+    if kind == "scalar" || kind == "surface" { return .Some(1u64) }
+    if kind == "vec2" { return .Some(2u64) }
+    if kind == "vec3" || kind == "color" { return .Some(3u64) }
+    if kind == "vec4" { return .Some(4u64) }
+    .None
+}
+
+/// `spec` is what the material says about the param.
+priv fn check_param_value(whose: str, value: std.json.Value, spec: std.json.Value) -> Result<(), EngineFault> {
+    let kind = j_req_str(spec, "kind")?
+    let .Some(width) = width_of(kind) else { return .Err(material_fault("${whose} has the kind '${kind}', which is none of scalar, vec2, vec3, vec4, color and surface")) }
+    if kind == "surface" {
+        if value is .Str { value: id } && (id.is_empty() || world.valid_id(id)) { return .Ok(()) }
+        return .Err(material_fault("${whose} needs the ID of a surface, or an empty text"))
+    }
+    if kind == "color" && value is .Str { value: text } {
+        if world.valid_color(text) { return .Ok(()) }
+        return .Err(material_fault("${whose} needs a color such as #c9a24b"))
+    }
+    let low = j_opt_f64(spec, "min", if kind == "color" { 0.0 } else { -1000000.0 })
+    let high = j_opt_f64(spec, "max", if kind == "color" { 64.0 } else { 1000000.0 })
+    let right = match value {
+        .List { items } => {
+            let all = kind != "scalar" && items.len() == width
+            for i in 0u64..items.len() { if is_outside(items[i], low, high) { all = false } }
+            all
+        }
+        _ => kind == "scalar" && !is_outside(value, low, high)
+    }
+    if !right { return .Err(material_fault("${whose} needs ${width} of ${kind}, each from ${low} to ${high}")) }
+    .Ok(())
+}
+
+/// A function that the shaders of materials can call.
+fn check_function_fields(id: str, own: std.json.Value) -> Result<(), EngineFault> {
+    let whose = "the function '${id}'"
+    if !valid_wgsl_ident(id) { return .Err(material_fault("${whose} has a name that a shader cannot use")) }
+    let .Object { keys, .. } = own else { return .Err(material_fault("${whose} needs an object")) }
+    for i in 0u64..keys.len() {
+        if keys[i] != "params" && keys[i] != "returns" && keys[i] != "body" && keys[i] != "description" { return .Err(material_fault("${whose} has no field '${keys[i]}'")) }
+    }
+    if !is_shader_type(j_req_str(own, "returns")?) { return .Err(material_fault("${whose} returns none of f32, vec2f, vec3f, vec4f, u32 and bool")) }
+    let .Some(body) = own.get_view("body") else { return .Err(material_fault("${whose} needs a body")) }
+    check_shader_text("${whose}: body", body)?
+    if own.get_view("params") is .Some(.List { items }) {
+        if items.len() > MAX_PARAMS { return .Err(material_fault("${whose} has more than ${MAX_PARAMS} params")) }
+        let seen = std.Set.new<str>()
+        for i in 0u64..items.len() {
+            let name = j_req_str(items[i], "name")?
+            if !valid_wgsl_ident(name) || !is_shader_type(j_req_str(items[i], "type")?) || !seen.insert(name.clone()) {
+                return .Err(material_fault("${whose}: the param '${name}' needs a name of its own and one of the types f32, vec2f, vec3f, vec4f, u32 and bool"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_shader_type(name: str) -> bool {
+    name == "f32" || name == "vec2f" || name == "vec3f" || name == "vec4f" || name == "u32" || name == "bool"
+}
+
+// ---------------------------------------------------------------------------
+// Together with the project
+// ---------------------------------------------------------------------------
+
+priv fn MaterialShelf.check_surface(shelf: MaterialShelf, whose: str, id: str) -> Result<(), EngineFault> {
+    if id.is_empty() || shelf.surfaces.contains(id) { return .Ok(()) }
+    .Err(material_fault("${whose} names the surface '${id}', which is no asset of the project"))
+}
+
+fn MaterialShelf.check_material(shelf: MaterialShelf, id: str, own: std.json.Value) -> Result<(), EngineFault> {
+    let whose = "the material '${id}'"
+    check_material_fields(whose, own, false)?
+    if shelf.surfaces.contains(id) || shelf.instances.contains(id) { return .Err(material_fault("${whose} has the ID of a surface or of an instance")) }
+    if j_opt_str(own, "baseSurface") is .Some(surface) { shelf.check_surface(whose, surface)? }
+    if own.get_view("params") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            if (j_opt_str(values[i], "kind") ?? "") == "surface" { shelf.check_surface(whose, j_opt_str(values[i], "default") ?? "")? }
+        }
+    }
+    let functions = texts_of(own, "functions")?
+    for i in 0u64..functions.len() { if !shelf.functions.contains(functions[i]) { return .Err(material_fault("${whose} names the function '${functions[i]}', which is not in the project")) } }
+    .Ok(())
+}
+
+fn MaterialShelf.check_instance(shelf: MaterialShelf, id: str, own: std.json.Value) -> Result<(), EngineFault> {
+    let whose = "the instance '${id}'"
+    check_material_fields(whose, own, true)?
+    if shelf.surfaces.contains(id) { return .Err(material_fault("${whose} has the ID of a surface")) }
+    let name = j_req_str(own, "parent")?
+    let .Some(text) = shelf.materials.get_cloned(name) else { return .Err(material_fault("${whose} has the parent '${name}', which is no material")) }
+    let parent = parse_json_obj(text)?
+    if j_opt_str(own, "baseSurface") is .Some(surface) { shelf.check_surface(whose, surface)? }
+    if own.get_view("params") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let spec = match parent.get_view("params") { .Some(all) => all.get_view(keys[i]), .None => .None }
+            let .Some(found) = spec else { return .Err(material_fault("${whose}: '${name}' has no param '${keys[i]}'")) }
+            check_param_value("${whose}: the param '${keys[i]}'", values[i], found)?
+            if (j_opt_str(found, "kind") ?? "") == "surface" { shelf.check_surface(whose, values[i].as_str() ?? "")? }
+        }
+    }
+    .Ok(())
+}
+
+priv fn note_fault(mut out: Vec<str>, done: Result<(), EngineFault>) { if done is .Err(f) { out.push(f.message.clone()) } }
+
+/// What is wrong with the materials of a project, at most one line for each.
+fn material_issues(p: Project) -> Vec<str> {
+    let out = Vec.new<str>()
+    let shelf = shelf_of(p)
+    let rows = 0u64
+    if shelf.functions.len() > MAX_FUNCTIONS { out.push("a project has at most ${MAX_FUNCTIONS} functions of materials") }
+    for i in 0u64..shelf.functions.len() {
+        let .Some(id) = shelf.functions.key_at(i) else { continue }
+        note_fault(mut out, check_function_fields(id, object_value(shelf.functions.get_cloned(id) ?? "{}")))
+    }
+    for i in 0u64..shelf.materials.len() {
+        let .Some(id) = shelf.materials.key_at(i) else { continue }
+        let own = object_value(shelf.materials.get_cloned(id) ?? "{}")
+        note_fault(mut out, shelf.check_material(id, own))
+        rows += rows_of(own)
+    }
+    for i in 0u64..shelf.instances.len() {
+        let .Some(id) = shelf.instances.key_at(i) else { continue }
+        let own = object_value(shelf.instances.get_cloned(id) ?? "{}")
+        note_fault(mut out, shelf.check_instance(id, own))
+        rows += rows_of(object_value(shelf.materials.get_cloned(j_opt_str(own, "parent") ?? "") ?? "{}"))
+    }
+    if rows > MAX_ROWS { out.push("the params of all materials need ${rows} rows of four numbers, and ${MAX_ROWS} are the most") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What comes out
+// ---------------------------------------------------------------------------
+
+priv fn rows_of(material: std.json.Value) -> u64 {
+    match j_opt_u64(param_layout(material), "vec4Count", 0u64) { .Ok(count) => count, .Err(_) => 0u64 }
+}
+
+/// Where the numbers of each param stand, packed into rows of four in the order of their names.
+fn param_layout(material: std.json.Value) -> std.json.Value {
+    let params = match material.get_view("params") { .Some(found) => found.to_owned(), .None => empty_object() }
+    let names = member_names(params)
+    pe_codec.sort_strings(mut names)
+    let entries = Vec.new<std.json.Value>()
+    let row = 0u64
+    let lane = 0u64
+    for i in 0u64..names.len() {
+        let kind = match params.get_view(names[i]) { .Some(spec) => j_opt_str(spec, "kind") ?? "", .None => "" }
+        let width = width_of(kind) ?? 1u64
+        if lane + width > 4u64 {
+            row += 1u64
+            lane = 0u64
+        }
+        let entry = empty_object()
+        set_member(mut entry, "name", text_value(names[i]))
+        set_member(mut entry, "kind", text_value(kind))
+        set_member(mut entry, "vec4Index", std.json.Value.from_u64(row))
+        set_member(mut entry, "lane", std.json.Value.from_u64(lane))
+        entries.push(move entry)
+        lane += width
+    }
+    let out = empty_object()
+    set_member(mut out, "vec4Count", std.json.Value.from_u64(if names.is_empty() { 0u64 } else { row + 1u64 }))
+    set_member(mut out, "entries", list_value(move entries))
+    move out
+}
+
+fn is_programmable(material: std.json.Value) -> bool {
+    j_opt_str(material, "surface") is .Some(_) || j_opt_str(material, "mask") is .Some(_) || j_opt_str(material, "vertex") is .Some(_)
+}
+
+/// A material with everything that it takes from its parent.
+fn MaterialShelf.resolve(shelf: MaterialShelf, id: str) -> Result<Option<std.json.Value>, EngineFault> {
+    let own = empty_object()
+    let master = id.clone()
+    if shelf.instances.get_cloned(id) is .Some(text) {
+        own = parse_json_obj(text)?
+        master = j_opt_str(own, "parent") ?? ""
+    }
+    let .Some(text) = shelf.materials.get_cloned(master) else { return .Ok(.None) }
+    let parent = parse_json_obj(text)?
+    let out = empty_object()
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "masterId", text_value(master))
+    for field in ["blend", "cutoff", "twoSided", "unlit", "shading", "baseSurface", "color", "roughness", "metallic", "opacity", "emission", "wetness", "repeat", "maxDisplacementMeters"] {
+        let found = match own.get_view(field) { .Some(v) if !v.is_null() => v.to_owned(), _ => match parent.get_view(field) { .Some(v) => v.to_owned(), .None => std.json.Value.Null } }
+        if found.is_null() {
+            if field == "blend" { found = text_value("opaque") }
+            if field == "twoSided" || field == "unlit" { found = std.json.Value.Bool { value: false } }
+            if field == "cutoff" { found = std.json.Value.from_f64(if (j_opt_str(out, "blend") ?? "") == "masked" { 0.5 } else { 0.0 }) }
+        }
+        set_member(mut out, field, move found)
+    }
+    set_member(mut out, "programmable", std.json.Value.Bool { value: is_programmable(parent) })
+    set_member(mut out, "hasVertex", std.json.Value.Bool { value: j_opt_str(parent, "vertex") is .Some(_) })
+    let params = empty_object()
+    if parent.get_view("params") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let told = match own.get_view("params") { .Some(all) => all.get_view(keys[i]), .None => .None }
+            let value = match told { .Some(v) => v.to_owned(), .None => match values[i].get_view("default") { .Some(v) => v.to_owned(), .None => std.json.Value.Null } }
+            set_member(mut params, keys[i], move value)
+        }
+    }
+    set_member(mut out, "params", move params)
+    .Ok(.Some(move out))
+}
+
+// ---------------------------------------------------------------------------
+// `material.validate`
+// ---------------------------------------------------------------------------
+
+/// Checks a material, an instance or a function that is given, or the one of the project that `id`
+/// names. Without a project only what stands alone can be checked.
+fn validate_material(p: Option<Project>, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let shelf = match p { .Some(project) => shelf_of(project), .None => empty_shelf() }
+    if args.get_view("functions") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            check_function_fields(keys[i], values[i])?
+            let _ = shelf.functions.insert(keys[i].clone(), std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    let kind = ""
+    for name in ["material", "instance", "function"] {
+        if args.get_view(name) is .None | .Some(.Null) { continue }
+        if !kind.is_empty() { return .Err(material_fault("give only one of material, instance and function")) }
+        kind = name.to_owned()
+    }
+    if p is .None && (kind.is_empty() || kind == "instance") { return .Err(material_fault("this needs a session, to know the materials of the project")) }
+    let id = j_opt_str(args, "id") ?? "preview"
+    let own = if kind.is_empty() {
+        let name = j_req_str(args, "id")?
+        kind = if shelf.materials.contains(name) { "material" } else if shelf.instances.contains(name) { "instance" } else { "function" }
+        let text = if kind == "material" { shelf.materials.get_cloned(name) } else if kind == "instance" { shelf.instances.get_cloned(name) } else { shelf.functions.get_cloned(name) }
+        let .Some(found) = text else { return .Err(EngineFault.new("not_found", "there is no material, instance or function '${name}'")) }
+        parse_json_obj(found)?
+    } else {
+        object_of(args, kind)?
+    }
+    let text = std.json.encode<std.json.Value>(own)
+    if kind == "function" {
+        check_function_fields(id, own)?
+        return .Err(unchecked_shader())
+    }
+    if kind == "material" {
+        shelf.check_material(id, own)?
+        let _ = shelf.materials.insert(id.clone(), text)
+    } else {
+        shelf.check_instance(id, own)?
+        let _ = shelf.instances.insert(id.clone(), text)
+    }
+    let master = if kind == "material" { own.clone() } else { parse_json_obj(shelf.materials.get_cloned(j_req_str(own, "parent")?) ?? "{}")? }
+    if kind == "material" && is_programmable(master) { return .Err(unchecked_shader()) }
+    let .Some(resolved) = shelf.resolve(id)? else { return .Err(EngineFault.new("not_found", "there is no material '${id}'")) }
+    let out = empty_object()
+    set_member(mut out, "valid", std.json.Value.Bool { value: true })
+    set_member(mut out, "kind", text_value(kind))
+    set_member(mut out, "id", text_value(id))
+    if kind == "instance" { set_member(mut out, "parent", text_value(j_req_str(own, "parent")?)) }
+    for field in ["blend", "programmable", "hasVertex", "maxDisplacementMeters"] {
+        if resolved.get_view(field) is .Some(found) && !found.is_null() { set_member(mut out, field, found.to_owned()) }
+    }
+    set_member(mut out, "paramCount", std.json.Value.from_u64(match own.get_view("params") { .Some(params) => params.len(), .None => 0u64 }))
+    set_member(mut out, "paramLayout", param_layout(master))
+    if !revision.is_empty() { set_member(mut out, "revision", text_value(revision)) }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn unchecked_shader() -> EngineFault {
+    EngineFault.new("not_ported", "The fields are right. This version cannot check the code of a shader yet")
+}

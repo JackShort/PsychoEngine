@@ -1,0 +1,66 @@
+/// What materials, instances and functions may say.
+namespace engine
+
+priv fn validated(args: str) -> str {
+    let v = std.json.Value.parse(args) catch { _ => return "the test has bad JSON" }
+    match validate_material(.None, "", v) { .Ok(answer) => answer, .Err(f) => "${f.code}: ${f.message}" }
+}
+
+test "a material is checked field by field" {
+    assert validated(r##"{"material":{"color":"#c9a24b","roughness":0.3,"blend":"masked"}}"##).starts_with("{\"valid\":true,\"kind\":\"material\",\"id\":\"preview\",\"blend\":\"masked\",\"programmable\":false")
+    let wrong: [(str, str); 14] = [
+        (r##"{"roughness":1.2}"##, "roughness needs a number from 0"),
+        (r##"{"roughness":"rough"}"##, "roughness needs a number"),
+        (r##"{"repeat":0}"##, "repeat needs a number"),
+        (r##"{"color":"brown"}"##, "color needs a color"),
+        (r##"{"baseColor":"#c9a24b"}"##, "has no field 'baseColor'"),
+        (r##"{"blend":"add"}"##, "blend is opaque, masked or translucent"),
+        (r##"{"twoSided":1}"##, "twoSided needs true or false"),
+        (r##"{"baseSurface":"bricks"}"##, "'bricks', which is no asset"),
+        (r##"{"functions":["stripes"]}"##, "'stripes', which is not in the project"),
+        (r##"{"params":{"while":{"kind":"scalar","default":1}}}"##, "a name that a shader cannot use"),
+        (r##"{"params":{"wear":{"kind":"scalar","default":3,"max":1}}}"##, "needs 1 of scalar"),
+        (r##"{"params":{"wear":{"kind":"scalar","default":3,"min":9,"max":1}}}"##, "min above its max"),
+        (r##"{"params":{"tint":{"kind":"color","default":"red"}}}"##, "needs a color such as"),
+        (r##"{"params":{"way":{"kind":"vec2","default":[1,2,3]}}}"##, "needs 2 of vec2"),
+    ]
+    for i in 0u64..wrong.len() {
+        let (material, why) = wrong[i]
+        let answer = validated("{\"material\":${material}}")
+        std.test.assert_eq(why, if answer.contains(why) { "" } else { answer }, "")
+    }
+}
+
+test "nobody says that a shader is right without having compiled it" {
+    let code = r##""material":{"functions":["stripes"],"surface":"out.color = vec3f(stripes(in.uv));"}"##
+    let function = r##""functions":{"stripes":{"params":[{"name":"at","type":"vec2f"}],"returns":"f32","body":"return fract(at.x);"}}"##
+    assert validated("{${code}}").contains("'stripes', which is not in the project")
+    assert validated("{${code},${function}}").starts_with("not_ported: The fields are right")
+    assert validated(r##"{"id":"dots","function":{"returns":"f32","body":"@compute"}}"##).contains("without '@'")
+    assert validated(r##"{"id":"dots","function":{"returns":"mat4x4f","body":"return 1.0;"}}"##).contains("returns none of")
+    assert validated(r##"{"material":{},"function":{}}"##).contains("give only one")
+    assert validated(r##"{"instance":{"parent":"brass"}}"##).contains("needs a session")
+}
+
+test "params are packed into rows of four numbers" {
+    let v = std.json.Value.parse(r##"{"params":{"b":{"kind":"color","default":"#ffffff"},"a":{"kind":"vec2","default":[0,1]},"c":{"kind":"scalar","default":1},"d":{"kind":"vec4","default":[0,0,0,0]}}}"##) catch { _ => { assert false; return } }
+    let layout = std.json.encode<std.json.Value>(param_layout(v))
+    assert layout.starts_with("{\"vec4Count\":3,\"entries\":[{\"name\":\"a\",\"kind\":\"vec2\",\"vec4Index\":0,\"lane\":0},{\"name\":\"b\",\"kind\":\"color\",\"vec4Index\":1,\"lane\":0},{\"name\":\"c\",\"kind\":\"scalar\",\"vec4Index\":1,\"lane\":3}")
+}
+
+test "an instance fits its parent, also when the parent changes" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, r##"{"op":"material.set","id":"brass","material":{"roughness":0.3,"params":{"wear":{"kind":"scalar","default":0.2,"max":1}}}},{"op":"material.instance","id":"worn","instance":{"parent":"brass","params":{"wear":0.5}}}"##)
+        let head = head_of(svc)
+        let ask = |args: str| "{\"session\":\"${sid}\",${args}}"
+        let one = match svc.call("material.validate", ask(r##""id":"worn""##)) { .Ok(answer) => answer, .Err(f) => f.message.clone() }
+        assert one.contains("\"kind\":\"instance\",\"id\":\"worn\",\"parent\":\"brass\"") && one.contains("\"revision\":\"${head}\"")
+        let other = match svc.call("material.validate", ask(r##""instance":{"parent":"brass","params":{"rust":1}}"##)) { .Ok(answer) => answer, .Err(f) => f.message.clone() }
+        assert other.contains("'brass' has no param 'rust'")
+        assert edit_with(mut svc, sid, "material.set", ",\"id\":\"brass\",\"material\":{\"roughness\":0.3},\"requestKey\":\"a\"").starts_with("validation_failed\n")
+        assert head_of(svc) == head
+        let saved = edit_with(mut svc, sid, "material.function", ",\"id\":\"stripes\",\"function\":{\"returns\":\"f32\",\"body\":\"return 1.0;\"},\"requestKey\":\"b\"")
+        assert saved.contains("\"shaderChecked\":false") && head_of(svc) != head
+    }
+}
