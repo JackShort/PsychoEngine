@@ -44,7 +44,7 @@ pub struct Picture {
 fn Picture.ground(p: Picture) -> ReliefGround { ReliefGround { water_y: p.now.weather.w, painted: p.painted } }
 
 /// Layers that one image can have on every desktop card
-priv const MOST_LAYERS: u32 = 2048u32
+const MOST_LAYERS: u32 = 2048u32
 
 /// The number of the request that carries the finished picture, in rows of `gpu.RowLayout`.
 pub const PICTURE_READBACK: u32 = 1u32
@@ -78,7 +78,6 @@ struct Samplers {
 /// What stands in for a feature that a picture does not have.
 struct Blank {
     flat: pe_gpu_abi.ImageView
-    layers: pe_gpu_abi.ImageView
     volume: pe_gpu_abi.ImageView
     numbers: pe_gpu_abi.ImageView
 }
@@ -86,12 +85,10 @@ struct Blank {
 fn Blank.new(mut k: Keeper) -> Blank fails { KeepError, pe_gpu_abi.AbiError } {
     let image = pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN }
     let (_, flat) = k.seen(.Rest, "blank", image, pe_gpu_abi.VIEW_2D)?
-    let (_, layers) = k.seen(.Rest, "blank layers", image, pe_gpu_abi.VIEW_2D_ARRAY)?
     let (_, volume) = k.seen(.Rest, "blank volume", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN, dimension: pe_gpu_abi.TEX_3D }, pe_gpu_abi.VIEW_3D)?
     let (_, numbers) = k.seen(.Rest, "blank numbers", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16UINT, usage: SEEN }, pe_gpu_abi.VIEW_2D)?
     Blank {
         flat: flat
-        layers: layers
         volume: volume
         numbers: numbers
     }
@@ -348,9 +345,9 @@ fn caster_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule,
     })?
 }
 
-/// `surfaces` are the texture of every surface, its sampler and its table, for casters with holes.
+/// `surfaces` is what `TextureStore.entries` gives and its sampler, for casters with holes.
 fn ShadowCast.new(
-    mut k: Keeper, module: pe_gpu_abi.ShaderModule, light: Light, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry; 3],
+    mut k: Keeper, module: pe_gpu_abi.ShaderModule, light: Light, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry],
 ) -> ShadowCast fails { pe_gpu_abi.AbiError } {
     let out = ShadowCast {
         scenery: [
@@ -364,16 +361,28 @@ fn ShadowCast.new(
         sun: []
         lamps: []
     }
-    for c in 0u64..SUN_CASCADES {
-        let seen = if c < 2u64 { frame } else { light.sun.uniforms[c - 2u64] }
-        out.sun.push(out.groups(mut k, if c == 1u64 { 1u64 } else { 0u64 }, seen, crowd, surfaces)?)
-    }
-    for i in 0u64..light.lamps.shadows.poses.len() { out.lamps.push(out.groups(mut k, 0u64, light.lamps.shadows.poses[i], crowd, surfaces)?) }
+    out.wear(mut k, light, frame, crowd, surfaces)?
     move out
 }
 
-fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry; 3]) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
-    let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame), surfaces[0u64], surfaces[1u64], surfaces[2u64]]
+/// Makes all groups, again if textures are others than before.
+fn ShadowCast.wear(mut c: ShadowCast, mut k: Keeper, light: Light, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry]) fails { pe_gpu_abi.AbiError } {
+    let old = Vec.new<gpu.ResourceId>()
+    for i in 0u64..c.sun.len() { for g in c.sun[i] { old.push(g.lease) } }
+    for i in 0u64..c.lamps.len() { for g in c.lamps[i] { old.push(g.lease) } }
+    k.let_go(old.view_of())
+    c.sun.clear()
+    c.lamps.clear()
+    for i in 0u64..SUN_CASCADES {
+        let seen = if i < 2u64 { frame } else { light.sun.uniforms[i - 2u64] }
+        c.sun.push(c.groups(mut k, if i == 1u64 { 1u64 } else { 0u64 }, seen, crowd, surfaces)?)
+    }
+    for i in 0u64..light.lamps.shadows.poses.len() { c.lamps.push(c.groups(mut k, 0u64, light.lamps.shadows.poses[i], crowd, surfaces)?) }
+}
+
+fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry]) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+    let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+    for i in 0u64..surfaces.len() { entries.push(surfaces[i]) }
     let scenery = k.dev.create_bind_group(c.scenery[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?
     crowd.entries(mut entries)
     [scenery, k.dev.create_bind_group(c.models[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?]

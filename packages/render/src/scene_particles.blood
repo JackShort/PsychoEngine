@@ -16,8 +16,6 @@ pub struct ParticlePlan {
     pub sources: Vec<FlightSource>
     pub air: Air
     pub limits: FlightLimits
-    /// The surfaces have detail maps
-    pub detail: bool = false
 }
 
 /// `moves` tells which entities a game can move, by their names.
@@ -73,29 +71,43 @@ priv fn moved_entry(from: [pe_gpu_abi.BindGroupEntry], at: u32, to: u32) -> pe_g
 
 /// `films` tells the layer of a film by the name of its surface.
 pub fn Painter.bring(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, book: world.EmitterBook, films: |str| -> Option<u32>) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    let ParticlePlan { sources, air, limits, detail } = move plan
+    let ParticlePlan { sources, air, limits } = move plan
     let flights = Flights.new(sources, limits)
     flights.follow(sources, book)
     flights.place_films(films)
-    let look = SpriteLook { lamps: flights.scene_lit, films: flights.has_films(), detail }
+    let look = SpriteLook { lamps: flights.scene_lit, films: flights.has_films(), detail: t.wear.has_finer() }
     let programs = ParticlePrograms.new(mut k)?
     programs.prepare(mut k, look)?
     let card = ParticleCard.new(mut k, flights, air, limits.binding)?
     let water = k.buffer(.Rest, "water records fallback", NO_WATER, gpu.BUF_STORAGE)?
     card.read_from(mut k, programs, FlightReads { frame: t.frame, water, boxes: t.light.bounced.card.rows, depth: t.canvas.depth })?
+    let groups = t.sprite_groups(mut k, card, programs, look)?
+    let layers = LayerPrograms.new(mut k, t.screen, pe_gpu_abi.FMT_RGBA8UNORM)?
+    t.particles.clear()
+    t.particles.push(SceneParticles { flights: move flights, air: move air, card: move card, programs: move programs, layers, groups, layer: [] })
+}
+
+priv fn Painter.sprite_groups(t: Painter, mut k: Keeper, card: ParticleCard, programs: ParticlePrograms, look: SpriteLook) -> SpriteGroups fails { ShaderError, pe_gpu_abi.AbiError } {
     let own = t.reads.view_of()
-    let groups = card.sprite_groups(mut k, programs, look, SpriteReads {
+    let surfaces = [moved_entry(own, n, n) for n in 10u32..13u32]
+    if look.detail { surfaces.append_copy([moved_entry(own, 35u32, 35u32), moved_entry(own, 36u32, 36u32)]) }
+    card.sprite_groups(mut k, programs, look, SpriteReads {
         scene: [
             whole(0u32, t.frame), view(2u32, t.canvas.depth), moved_entry(own, 8u32, 3u32), moved_entry(own, 23u32, 4u32), view(6u32, t.veil)
             moved_entry(own, 22u32, 22u32), moved_entry(own, 23u32, 23u32)
         ]
         water: view(5u32, t.canvas.composed)
-        surfaces: [moved_entry(own, n, n) for n in 10u32..13u32]
+        surfaces: move surfaces
         lamps: [moved_entry(own, n, n) for n in [13u32, 28u32, 29u32, 33u32, 34u32, 44u32, 45u32, 46u32]]
     })?
-    let layers = LayerPrograms.new(mut k, t.screen, pe_gpu_abi.FMT_RGBA8UNORM)?
-    t.particles.clear()
-    t.particles.push(SceneParticles { flights: move flights, air: move air, card: move card, programs: move programs, layers, groups, layer: [] })
+}
+
+/// Binds what particles read again, after an image in it is another one.
+fn Painter.rebind_particles(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if t.particles.is_empty() { return }
+    let groups = t.sprite_groups(mut k, t.particles[0u64].card, t.particles[0u64].programs, t.particles[0u64].groups.look)?
+    t.particles[0u64].groups.leave(mut k)
+    t.particles[0u64].groups = groups
 }
 
 /// `Painter.bring` with its failure in words.

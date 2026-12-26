@@ -1,13 +1,11 @@
-/// The textures of a project's surfaces on the card: two arrays with a slice for each surface, and
-/// a table that says what each slice holds.
+/// The textures of a project's surfaces and of its models, ready for `TextureStore`.
 ///
-/// One array holds colour and opacity, the other normal, roughness and metal. A surface wears its
-/// slot in both, so a shader needs one number to find everything.
+/// A surface wears its slot, so a shader needs one number to find its colour and opacity as well as
+/// its normal, roughness and metal.
 namespace pe_render
 
 /// Texels along a side of the finest level.
 const TEXTURE_EDGE: u32 = 512u32
-const TEXTURE_LEVELS: u32 = 10u32
 
 /// Textures ready for the card.
 pub struct Textures {
@@ -16,12 +14,10 @@ pub struct Textures {
 }
 
 pub struct Texture {
-    pub slot: u32
-    /// `art.MAT_FLAG_…`
-    pub flags: u32
-    /// Names the file of a texture that came with a model, which others can share. Empty for a
-    /// surface of the project.
-    pub digest: str
+    /// Its slot, its flags, its finer maps and what lies over it. The digest names its file.
+    pub layer: art.MaterialLayer
+    /// Whether it came with a model, which others can share
+    pub shared: bool
     /// What `art.prepare_material` made of its tile
     pub packet: Vec<u8>
     /// Its mean colour, linear
@@ -47,7 +43,9 @@ pub fn Textures.add(mut t: Textures, file: [u8], own: world.SurfaceSlot) -> bool
     if tiles[tiles.len() - 1u64].packet_end < file.len() { all = false }
     let packet = art.prepare_material(file[tile.packet_start..tile.packet_end], t.format, .None)?
     let small = art.decode_material_tile(file, tiles[0u64])?
-    t.all.push(Texture { slot: own.slot, flags: own.flags, digest: "", packet: move packet, mean: mean_color(small.color.view_of()) })
+    let layer = art.MaterialLayer.default_slot(own.slot, "", own.flags)
+    layer.digest = .Some(pe_codec.digest(file))
+    t.all.push(Texture { layer: move layer, shared: false, packet: move packet, mean: mean_color(small.color.view_of()) })
     all
 }
 
@@ -58,8 +56,9 @@ pub fn Textures.add_shared(mut t: Textures, file: [u8]) -> (u32, bool) fails { a
     let digest = pe_codec.digest(file)
     let taken = Vec.filled<bool>(art.MAX_LAYERS, false)
     for i in 0u64..t.all.len() {
-        if t.all[i].digest == digest { return (t.all[i].slot, true) }
-        taken[t.all[i].slot.to_u64()] = true
+        let layer = t.all[i].layer
+        if t.all[i].shared && (layer.digest ?? "") == digest { return (layer.slot, true) }
+        taken[layer.slot.to_u64()] = true
     }
     let slot = 0u64
     while slot < taken.len() && taken[slot] { slot += 1u64 }
@@ -69,9 +68,25 @@ pub fn Textures.add_shared(mut t: Textures, file: [u8]) -> (u32, bool) fails { a
     let own = world.SurfaceSlot { slot: tiles[0u64].slot, flags: tiles[0u64].flags }
     let all = t.add(file, own)?
     let n = t.all.len() - 1u64
-    t.all[n].slot = slot.to_u32()
-    t.all[n].digest = move digest
+    t.all[n].layer.slot = slot.to_u32()
+    t.all[n].shared = true
     (slot.to_u32(), all)
+}
+
+/// Enters what lies over the texture of a finish: its relief, a second layer and the wrinkles of
+/// skin. `slots` says where the textures are that the finish means.
+fn Textures.cover(mut t: Textures, f: art.Finish, slots: [u32]) {
+    let at = |n: Option<u32>| -> Option<u32> { match n { .Some(i) => if i.to_u64() < slots.len() { .Some(slots[i.to_u64()]) } else { .None }, .None => .None } }
+    let (.Some(slot), .Some(relief)) = (at(f.texture), at(f.relief_map)) else { return }
+    for i in 0u64..t.all.len() {
+        if t.all[i].layer.slot != slot { continue }
+        t.all[i].layer.relief = .Some(relief)
+        t.all[i].layer.height = .Some(f.height)
+        t.all[i].layer.layer = at(f.layer_map)
+        t.all[i].layer.layer_edge = .Some(f.layer_edge)
+        t.all[i].layer.stretched = at(f.stretched_map)
+        t.all[i].layer.compressed = at(f.compressed_map)
+    }
 }
 
 /// The mean of texels weighted by their opacity, linear with the square for the curve.
@@ -100,7 +115,8 @@ priv fn rise(lo: f32, hi: f32, x: f32) -> f32 {
 fn Textures.color_ground(t: Textures, mut frame: FrameBlock, land: pe_math.Vec4) {
     let tile = |slot: u32| -> Option<pe_math.Vec3> {
         for i in 0u64..t.all.len() {
-            if t.all[i].slot == slot && t.all[i].digest.is_empty() && t.all[i].flags & art.MAT_FLAG_MODEL == 0u32 { return .Some(t.all[i].mean) }
+            let layer = t.all[i].layer
+            if layer.slot == slot && !t.all[i].shared && layer.flags & art.MAT_FLAG_MODEL == 0u32 { return .Some(t.all[i].mean) }
         }
         .None
     }
@@ -121,64 +137,4 @@ fn texture_format(f: art.BlockFormat) -> u32 {
         .Astc4x4 => pe_gpu_abi.FMT_ASTC_4X4_UNORM
         .Etc2Rgba8 => pe_gpu_abi.FMT_ETC2_RGBA8_UNORM
     }
-}
-
-/// The textures of a picture as every shader finds them, at 10, 11 and 12.
-@derive(Copy)
-struct Wear {
-    color: pe_gpu_abi.ImageView
-    response: pe_gpu_abi.ImageView
-    table: pe_gpu_abi.Buffer
-}
-
-/// A texture that the arrays cannot take
-@derive(Eq, Show)
-pub struct TextureError { pub slot: u32 }
-
-/// Fills arrays and table. Without a texture both arrays are `blank`, and since the table holds
-/// nothing every surface shows its plain colour.
-fn Wear.new(mut k: Keeper, t: Textures, blank: pe_gpu_abi.ImageView) -> Wear fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
-    // Of each slot its edge, its first level, its flags and the edge of the arrays.
-    let rows = Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4])
-    let slices: u32 = 0u32
-    let heads = Vec.new<art.PreparedMaterialHeader>()
-    for i in 0u64..t.all.len() {
-        let packet = t.all[i].packet.view_of()
-        let head = art.prepared_material_header(packet, packet.len()) catch { _ => fail TextureError { slot: t.all[i].slot } }
-        if head.format != t.format || head.edge > TEXTURE_EDGE { fail TextureError { slot: t.all[i].slot } }
-        if t.all[i].slot >= slices { slices = t.all[i].slot + 1u32 }
-        heads.push(head)
-    }
-    let (color, response) = (blank, blank)
-    if slices > 0u32 {
-        let desc = pe_gpu_abi.ImageDesc {
-            width: TEXTURE_EDGE, height: TEXTURE_EDGE, layers: slices, mips: TEXTURE_LEVELS, format: texture_format(t.format), usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
-        }
-        let (colors, seen) = k.seen(.Textures, "surface RGB + opacity", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
-        let (responses, felt) = k.seen(.Textures, "normal roughness metal", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
-        color = seen
-        response = felt
-        for i in 0u64..heads.len() {
-            let head = heads[i]
-            let missing: u32 = 0u32
-            while head.edge << missing < TEXTURE_EDGE { missing += 1u32 }
-            let at = head.start
-            for image in [colors, responses] {
-                for level in missing..TEXTURE_LEVELS {
-                    let side = TEXTURE_EDGE >> level
-                    let bytes = t.format.bytes(side, side)
-                    // The card takes whole blocks, even where a level is smaller than one.
-                    let (width, high) = if t.format.compressed() { (if side < 4u32 { 4u32 } else { side }, (side + 3u32) / 4u32) } else { (side, side) }
-                    k.dev.write_image(image, level, [0u32, 0u32, t.all[i].slot], [width, width, 1u32], (bytes / high.to_u64()).to_u32(), high, t.all[i].packet.view_of()[at..(at + bytes)])?
-                    at += bytes
-                }
-            }
-            rows[t.all[i].slot.to_u64()] = [head.edge.to_f32(), missing.to_f32(), (head.flags & 255u32).to_f32(), TEXTURE_EDGE.to_f32()]
-        }
-    }
-    let table = Vec.with_capacity<u8>(rows.len() * 16u64)
-    for i in 0u64..rows.len() {
-        for j in 0u64..4u64 { push_word(mut table, std.f32.to_bits(rows[i][j])) }
-    }
-    Wear { color, response, table: k.filled(.Textures, "surface residency", gpu.BUF_UNIFORM, table.view_of())? }
 }

@@ -110,51 +110,172 @@ test "what left the screen longest ago goes first and returns" {
     assert targets(p) == [1024u32, 1024u32, 1024u32]
 }
 
-priv fn box_at(x: f32, z: f32, width: f32) -> BoxSpan {
-    let (p, h) = (pe_math.Vec3.new(x, 0.0f32, z), pe_math.Vec3.splat(width * 0.5f32))
-    BoxSpan { lo: p.sub(h), hi: p.add(h) }
+priv fn shared_by(tiled: [u32], ones: u64, twos: u64, format: art.BlockFormat, pool: u64, tiles: u64) -> [u64; 2] fails { art.ArtError } {
+    let layers: Vec<art.MaterialLayer> = []
+    for i in 0u64..tiled.len() {
+        let one = art.MaterialLayer.default_slot(i.to_u32(), "", 0u32)
+        one.virtual_edge = .Some(tiled[i])
+        layers.push(move one)
+    }
+    for i in 0u64..(ones + twos) {
+        let one = art.MaterialLayer.default_slot(layers.len().to_u32(), "", 0u32)
+        one.detail_edge = .Some(if i < ones { 1024u32 } else { 2048u32 })
+        layers.push(move one)
+    }
+    share_textures(layers.view_of(), art.DetailLayout.new(layers.view_of())?, format, TextureRoom { pool, tiles, layers: 2048u32 })
 }
 
-/// A camera at the origin that looks along -z, with depths from 0 to 1
-priv fn lens(fov: f32, near: f32, far: f32) -> pe_math.Mat4 {
-    let h = 1.0f32 / std.f32.tan(fov * 0.5f32)
-    let r = far / (near - far)
-    pe_math.Mat4.from_cols(pe_math.Vec4.new(h, 0.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, h, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, r, -1.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, r * near, 0.0f32))
+test "tiles and finer maps divide the pool as in Rust" {
+    let rooms = [(629145600u64, 134217728u64), (104857600u64, 67108864u64), (20971520u64, 20971520u64)]
+    let wants: Vec<(Vec<u32>, u64, u64, art.BlockFormat, [[u64; 2]; 3])> = [
+        ([], 3u64, 2u64, .Rgba8, [[0u64, 123032904u64], [0u64, 104857600u64], [0u64, 20971520u64]])
+        ([], 3u64, 2u64, .Bc7, [[0u64, 30758496u64], [0u64, 30758496u64], [0u64, 20971520u64]])
+        ([4096u32], 3u64, 2u64, .Rgba8, [[134217728u64, 123032904u64], [52428800u64, 52428800u64], [10485760u64, 10485760u64]])
+        ([4096u32], 3u64, 2u64, .Bc7, [[50642048u64, 30758496u64], [50642048u64, 30758496u64], [10485760u64, 10485760u64]])
+        ([8192u32, 8192u32], 10u64, 20u64, .Rgba8, [[134217728u64, 494927872u64], [52428800u64, 52428800u64], [10485760u64, 10485760u64]])
+        ([8192u32, 8192u32], 10u64, 20u64, .Bc7, [[134217728u64, 251659840u64], [52428800u64, 52428800u64], [10485760u64, 10485760u64]])
+        (Vec.filled<u32>(30u64, 2048u32), 0u64, 40u64, .Bc7, [[134217728u64, 447394560u64], [52428800u64, 52428800u64], [10485760u64, 10485760u64]])
+    ]
+    for i in 0u64..wants.len() {
+        let (tiled, ones, twos, format, want) = wants[i]
+        for j in 0u64..3u64 {
+            let got = shared_by(tiled.view_of(), ones, twos, format, rooms[j].0, rooms[j].1)?
+            std.test.assert_eq("share ${i} ${j}", got, want[j])
+        }
+    }
 }
 
-test "how much of the screen a surface covers follows the camera and starts anew each frame" {
-    let d = Demand.none()
-    let clip = lens(1.5707964f32, 0.1f32, 100.0f32)
-    d.begin(clip)
-    d.include(box_at(0.0f32, -3.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(500u32), .Some(3u32)], false)
-    d.include(box_at(0.0f32, -9.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(14u32), .Some(14u32)], true)
-    d.include(box_at(0.0f32, 4.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(1u32), .None], false)
-    d.include(box_at(28.0f32, -9.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(2u32), .None], false)
-    // A piece without a texture has a number past the last
-    d.include(box_at(0.0f32, -3.0f32, 2.0f32), 0.0f32, 1.0f32, [.Some(NO_TEXTURE), .None], false)
-    assert std.f32.abs(d.scores[500u64] - 0.25f32) < 0.00001f32
-    assert d.scores[500u64] == d.scores[3u64]
-    assert d.clear[500u64] == 0.0f32
-    assert std.f32.abs(d.scores[14u64] - 0.015625f32) < 0.00001f32
-    assert d.clear[14u64] == d.scores[14u64]
-    assert d.pieces[14u64] == 1u32
-    let order = d.order()
-    assert order == [3u32, 500u32, 14u32]
-    d.begin(clip)
-    assert d.order().is_empty()
-    assert d.scores[500u64] == 0.0f32 && d.clear[14u64] == 0.0f32
+priv fn head_of(slot: u32, edge: u32, flags: u32, format: art.BlockFormat) -> Vec<u8> {
+    let out: Vec<u8> = [77u8, 76u8, if format.compressed() { 66u8 } else { 86u8 }, 49u8]
+    // The last word is the first texel of a packet without blocks.
+    for w in [slot, edge, flags, format.code()] { out.push_u32_le(w) }
+    out
 }
 
-test "a surface counts no more than the screen, however many pieces show it" {
-    let d = Demand.none()
-    d.begin(pe_math.Mat4.identity())
-    d.include(box_at(1.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32, [.Some(5u32), .None], false)
-    assert d.scores[5u64] == 0.125f32
-    d.include(box_at(1.75f32, 0.0f32, 1.0f32), 0.5f32, 1.0f32, [.None, .Some(5u32)], false)
-    assert d.scores[5u64] == 0.25f32
-    for _ in 0..16 { d.include(box_at(0.0f32, 0.0f32, 2.0f32), 0.0f32, 0.25f32, [.Some(5u32), .None], true) }
-    assert d.scores[5u64] == 1.0f32 && d.clear[5u64] == 1.0f32
-    d.begin(lens(1.0f32, 0.1f32, 100.0f32))
-    d.include(box_at(0.0f32, 0.0f32, 4.0f32), 0.0f32, 1.0f32, [.Some(6u32), .None], false)
-    assert d.scores[6u64] == 1.0f32
+test "finer maps go to the card in rows, each once, some of them in each frame" {
+    let wants: [(u32, art.BlockFormat, u32); 4] = [(1024u32, .Rgba8, 6u32), (2048u32, .Rgba8, 22u32), (1024u32, .Bc7, 2u32), (2048u32, .Astc4x4, 6u32)]
+    for (edge, format, frames) in wants {
+        let head = head_of(127u32, edge, 255u32, format)
+        let start = if format.compressed() { 20u64 } else { 16u64 }
+        let end = start + (if format.compressed() { art.detail_paired_bc7_bytes(edge) } else { art.detail_paired_bytes(edge) })
+        let total = end + (if format.compressed() { 4u64 * art.ALBEDO_EDGE.to_u64() * art.ALBEDO_EDGE.to_u64() } else { 0u64 })
+        let c = PairCursor.begin(head.view_of(), total, 127u32, edge)?
+        assert c.flags == 255u32
+        let (n, next, map, side, y) = (0u32, start, 0u32, edge, 0u32)
+        while c.at < c.end {
+            let budget = TEXTURE_SLICE
+            loop {
+                let .Some(r) = c.next(budget) else { break }
+                assert r.map == map && r.side == side && r.y == y && r.from == next
+                assert r.count > 0u32 && r.count <= side - y
+                assert r.y % 4u32 == 0u32 && (r.count % 4u32 == 0u32 || r.y + r.count == side)
+                next += format.bytes(side, r.count)
+                assert r.to == next
+                budget -= r.to - r.from
+                y += r.count
+                if y == side {
+                    y = 0u32
+                    side = side / 2u32
+                    if side == 0u32 { side = edge; map += 1u32 }
+                }
+            }
+            assert budget < TEXTURE_SLICE
+            n += 1u32
+        }
+        std.test.assert_eq("frames for ${edge}", n, frames)
+        assert next == end && map == 2u32 && c.next(TEXTURE_SLICE) is .None
+    }
+}
+
+test "a packet that is not what somebody asked for is refused" {
+    let head = head_of(1u32, 2048u32, 3u32, .Rgba8)
+    let total = 16u64 + art.detail_paired_bytes(2048u32)
+    let refused = |head: [u8], total: u64, slot: u32, edge: u32| -> bool {
+        let _ = PairCursor.begin(head, total, slot, edge) catch { _ => return true }
+        false
+    }
+    assert !refused(head.view_of(), total, 1u32, 2048u32)
+    assert refused(head.view_of()[0u64..15u64], total, 1u32, 2048u32)
+    assert refused(head.view_of(), total - 1u64, 1u32, 2048u32)
+    assert refused(head.view_of(), total + 1u64, 1u32, 2048u32)
+    assert refused(head.view_of(), total, 0u32, 2048u32)
+    assert refused(head.view_of(), total, 1u32, 1024u32)
+    assert refused(head_of(1u32, 2048u32, 256u32, .Rgba8).view_of(), total, 1u32, 2048u32)
+    assert refused(head_of(1u32, 512u32, 3u32, .Rgba8).view_of(), 16u64 + art.detail_paired_bytes(512u32), 1u32, 512u32)
+}
+
+priv fn filed(slot: u32, letter: str) -> art.MaterialLayer {
+    let one = art.MaterialLayer.default_slot(slot, "", 32u32)
+    let digest = ""
+    for _ in 0..64 { digest = "${digest}${letter}" }
+    one.digest = .Some(move digest)
+    one
+}
+
+priv fn rows_of(row: [f32; 4]) -> Vec<[f32; 4]> { Vec.filled<[f32; 4]>(art.MAX_LAYERS, row) }
+
+test "the next level takes over finer maps only from the same file with the same sizes" {
+    let (a, b) = (filed(3u32, "a"), filed(4u32, "a"))
+    a.detail_edge = .Some(1024u32)
+    b.detail_edge = .Some(1024u32)
+    let old = rows_of([0.0f32; 4])
+    old[3u64] = [1024.0f32, 0.0f32, 800.0f32, 1024.0f32]
+    let base = rows_of([64.0f32, 3.0f32, 32.0f32, 512.0f32])
+    assert texture_moves([a.clone()], old.view_of(), [b.clone()], base.view_of()) == [TextureMove { from: 3u32, to: 4u32, edge: 1024u32 }]
+    b.detail_edge = .Some(2048u32)
+    assert texture_moves([a.clone()], old.view_of(), [b.clone()], base.view_of()).is_empty()
+    b.detail_edge = .Some(1024u32)
+    assert texture_moves([a.clone()], old.view_of(), [b.clone()], rows_of([64.0f32, 2.0f32, 32.0f32, 256.0f32]).view_of()).is_empty()
+}
+
+test "of equal textures the next level takes over the finest" {
+    let old = [filed(5u32, "a"), filed(6u32, "a"), filed(1u32, "b")]
+    let new = [filed(1u32, "a"), filed(3u32, "b"), filed(2u32, "d")]
+    let held = rows_of([0.0f32; 4])
+    held[5u64] = [256.0f32, 1.0f32, 32.0f32, 512.0f32]
+    held[6u64] = [512.0f32, 0.0f32, 32.0f32, 512.0f32]
+    held[1u64] = [64.0f32, 3.0f32, 32.0f32, 512.0f32]
+    let base = rows_of([64.0f32, 3.0f32, 32.0f32, 512.0f32])
+    assert texture_moves(old, held.view_of(), new, base.view_of()) == [TextureMove { from: 6u32, to: 1u32, edge: 512u32 }]
+}
+
+test "textures without a digest, with other flags or of another size are loaded anew" {
+    let wrong = filed(0u32, "a")
+    wrong.flags = 8u32
+    let unnamed = filed(1u32, "a")
+    unnamed.digest = .None
+    let held = rows_of([0.0f32; 4])
+    held[0u64] = [512.0f32, 0.0f32, 32.0f32, 512.0f32]
+    let base = rows_of([64.0f32, 3.0f32, 32.0f32, 512.0f32])
+    let new = [move wrong, move unnamed, filed(0u32, "f"), filed(0u32, "q"), filed(art.MAX_LAYERS.to_u32(), "a")]
+    assert texture_moves([filed(0u32, "a")], held.view_of(), new, base.view_of()).is_empty()
+    assert texture_moves([filed(0u32, "a")], held.view_of(), [filed(0u32, "a")], rows_of([64.0f32, 2.0f32, 32.0f32, 256.0f32]).view_of()).is_empty()
+}
+
+test "a card with less room than the pool gets fewer finer maps and no failure" {
+    let layers = wanting([1024u32; 4])
+    let pair = pair_bytes(.Bc7)
+    let room = TextureRoom { pool: 4u64 * pair[0u64], tiles: 0u64, layers: 256u32 }
+    let base = 4u64 * 2u64 * art.pyramid_bytes(.Bc7, 512u32) + art.MAX_LAYERS * 16u64
+    let k = Keeper.new(64u32, 64u32, base + 2u64 * pair[0u64])
+    let s = TextureStore.new(mut k, layers.view_of(), .Bc7, false, room)?
+    std.test.assert_eq("base", k.bytes[3u64], base)
+    let packet = |slot: u32, edge: u32| -> Vec<u8> {
+        let out = head_of(slot, edge, art.MAT_FLAG_MODEL, .Bc7)
+        let more = (if edge > 512u32 { art.detail_paired_bc7_bytes(edge) } else { 2u64 * art.pyramid_bytes(.Bc7, edge) }) + 4u64 * art.ALBEDO_EDGE.to_u64() * art.ALBEDO_EDGE.to_u64()
+        out.append_copy(Vec.filled<u8>(more, 0u8))
+        out
+    }
+    for slot in 0u32..4u32 { s.place(mut k, slot, packet(slot, 512u32))? }
+    assert s.is_whole() && s.goals().is_empty()
+    // The first one finds that not all fit. From then on the store says what to load.
+    s.place(mut k, 0u32, packet(0u32, 1024u32))?
+    assert s.held(0u32) == 512u32 && s.plan.room == [2u32, 0u32]
+    for _ in 0..4 {
+        s.rank([0.1f32, 0.4f32, 0.3f32, 0.2f32])
+        let goals = s.goals()
+        for i in 0u64..goals.len() { if goals[i] > 0u32 { s.place(mut k, i.to_u32(), packet(i.to_u32(), goals[i]))?; break } }
+    }
+    assert [s.held(i) for i in 0u32..4u32] == [512u32, 1024u32, 1024u32, 512u32]
+    assert k.left(.Textures) == 0u64
 }

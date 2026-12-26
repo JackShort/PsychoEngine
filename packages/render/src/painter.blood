@@ -31,7 +31,7 @@ pub struct Onset {
 }
 
 /// The programs that light surfaces. They leave out the code of what the scene lacks.
-priv struct Surfaces {
+struct Surfaces {
     absent: u32
     scenery: pe_gpu_abi.RenderPipeline
     scenery_group: pe_gpu_abi.BindGroup
@@ -59,6 +59,8 @@ pub struct Painter {
     /// What surfaces read, without models
     reads: Vec<pe_gpu_abi.BindGroupEntry>
     surfaces: Surfaces
+    /// The textures that surfaces show, which can get finer between pictures
+    pub wear: TextureStore
     casters: ShadowCast
     /// Depth of the ground, of whole models and of those with holes
     coverage: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
@@ -114,7 +116,7 @@ priv fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_g
 }
 
 /// Binds other images in what surfaces read.
-priv fn Surfaces.bind(mut s: Surfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) fails { pe_gpu_abi.AbiError } {
+fn Surfaces.bind(mut s: Surfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) fails { pe_gpu_abi.AbiError } {
     let all = [reads[i] for i in 0u64..reads.len()]
     k.let_go([s.scenery_group.lease])
     s.scenery_group = drawing(mut k.dev, s.scenery, 0u32, all.view_of())?
@@ -162,21 +164,23 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let last = FrameBlock.new()
     let frame = k.buffer(.Rest, "frame", last.bytes.len(), gpu.BUF_UNIFORM)?
     let noise = grain(mut k)?
-    let wear = Wear.new(mut k, p.textures, blank.layers)?
+    let wear = p.textures.on_card(mut k, p.tier)?
     let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE)?
 
-    let lighting = signals.link(forward_text(ForwardText {})?)?
+    let lighting = signals.link(forward_text(ForwardText { detail: wear.has_finer() })?)?
     let module = k.dev.create_shader_module("visual and forward", linked_text(lighting, TextOptions { lighting: true })?)?
     let screen = k.dev.create_shader_module("image formation", linked_text(screen_text(), TextOptions {})?)?
     let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, light.bounced.card.probes), view(8u32, noise), sampler(9u32, samplers.tile),
-        view(10u32, wear.color), view(11u32, wear.response), whole(12u32, wear.table), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
+        view(11u32, wear.seen[1u64]), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
         sampler(23u32, samplers.tile), whole(28u32, light.lamps.rows), whole(29u32, light.lamps.cells), view(32u32, light.bounced.card.volumes), view(33u32, light.lamps.shadows.atlas),
         sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
     ]
+    wear.entries(mut reads)
+    let worn = worn_of(reads.view_of())
     let surfaces = Surfaces.new(mut k.dev, signals, module, p.absent & ~lamp_features(p.lamps.view_of()) & ~p.air.features(), reads.view_of(), crowd)?
-    let casters = ShadowCast.new(mut k, module, light, frame, crowd, [sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
+    let casters = ShadowCast.new(mut k, module, light, frame, crowd, worn.view_of())?
 
     let bounce_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), view(39u32, light.sun.pair), sampler(3u32, samplers.nearer), view(37u32, light.sun.wide), whole(28u32, light.lamps.rows),
@@ -194,7 +198,9 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let sky = forward_pipeline(mut k.dev, signals, module, "fullscreen", "sky", .Sky, 0u32, [])?
     let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, frame), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
     let coverage = forward_pipeline(mut k.dev, signals, module, "scenery", "coverage", .Depth, 0u32, scenery_layout())?
-    let coverage_group = drawing(mut k.dev, coverage, 0u32, [whole(0u32, frame), sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])?
+    let coverage_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+    coverage_entries.append_copy(worn)
+    let coverage_group = drawing(mut k.dev, coverage, 0u32, coverage_entries.view_of())?
     let solid = forward_pipeline(mut k.dev, signals, module, "visual_depth", "solid_depth", .Depth, 0u32, crowd_layout())?
     let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     crowd.entries(mut solid_entries)
@@ -202,7 +208,7 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = .None
     if crowd.has(|r: Run| r.holes) {
         let made = forward_pipeline(mut k.dev, signals, module, signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
-        solid_entries.append_copy([sampler(9u32, samplers.tile), view(10u32, wear.color), whole(12u32, wear.table)])
+        solid_entries.append_copy(worn)
         pierced = .Some((made, drawing(mut k.dev, made, 0u32, solid_entries.view_of())?))
     }
 
@@ -259,7 +265,7 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
     let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [finish.bloom.half, finish.bloom.quarter], exposure }
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
-        light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
+        light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, wear: move wear, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
         compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
         finish: move finish, pixels: .None, screen, under, veil: blank.flat, particles: [], scene: []
@@ -287,6 +293,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown, bounce: p.bounce }, t.last)
     f.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
     p.textures.color_ground(mut f, p.now.land)
+    t.follow_textures(mut k, mut f)?
     let glossy = !(t.glossy is .None) && p.traces
     t.enter_quality(mut f, glossy)
     if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
@@ -489,7 +496,8 @@ pub fn Painter.open(mut k: Keeper, p: Picture, options: PainterOptions) -> Resul
     let made = Painter.new(mut k, p, options) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
-        TextureError { slot } => return .Err("the texture in slot ${slot} is broken, or of another format than the arrays")
+        TextureError.Unfit { slot } => return .Err("the texture in slot ${slot} is broken, or of another format than the arrays")
+        TextureError.Slots { count, most } => return .Err("the scene needs ${count} textures, and this card can have ${most}")
         ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
         TableError { bytes, width, height } => return .Err("the table of the sky has ${bytes} bytes, which is not ${width} by ${height}")
         e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")

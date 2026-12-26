@@ -1,0 +1,235 @@
+/// The arrays of textures on the real card.
+namespace pe.ffi.wgpu
+
+/// A packet of plain texels whose every level has its own colour.
+fn striped_packet(slot: u32, edge: u32) -> Vec<u8> {
+    let out: Vec<u8> = [77u8, 76u8, 86u8, 49u8]
+    for w in [slot, edge, 32u32] { out.push_u32_le(w) }
+    for map in 0u32..2u32 {
+        let side = edge
+        while side > 0u32 {
+            let texel = slot + 1u32 | (31u32 - std.u32.leading_zeros(side)) << 8u32 | map << 16u32 | 0xff000000u32
+            for _ in 0u32..(side * side) { out.push_u32_le(texel) }
+            side = side / 2u32
+        }
+    }
+    out
+}
+
+/// The texel at the end of the middle row of a level that is `side` texels wide
+fn texel_of(ctx: u64, mut k: pe_render.Keeper, s: pe_render.TextureStore, slot: u32, map: u64, side: u32) -> u32 needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let (image, layer) = s.place_of(slot, map)
+    let edge = if s.held(slot) > 512u32 { s.held(slot) } else { 512u32 }
+    let texels = k.buffer(.Rest, "texel", 256u64, gpu.BUF_MAP_READ)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_image(
+        .Image { image: image.id, mip: std.u32.leading_zeros(side) - std.u32.leading_zeros(edge), origin: [side - 1u32, side / 2u32, layer] },
+        .Texels { buffer: texels.id, offset: 0u32, row_bytes: 256u32, rows: 1u32 }, [1u32, 1u32, 1u32],
+    )
+    e.request_readback(77u32, texels, 0u32, 4u32)
+    k.release_buffer(.Rest, texels)
+    let fence = k.submit(e)?
+    send(ctx, mut k.dev)
+    let out = answer(ctx, 77u32, 1u64)
+    assert k.dev.complete_fence(fence)
+    out[0u64]
+}
+
+fn check_texels(ctx: u64, mut k: pe_render.Keeper, s: pe_render.TextureStore) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    for slot in 0u32..3u32 {
+        for map in 0u64..2u64 {
+            for side in [s.held(slot), 256u32, 4u32] {
+                let want = slot + 1u32 | (31u32 - std.u32.leading_zeros(side)) << 8u32 | map.to_u32() << 16u32 | 0xff000000u32
+                std.test.assert_eq("texel of ${slot} at ${side}", texel_of(ctx, mut k, s, slot, map, side)?, want)
+            }
+        }
+    }
+}
+
+/// Some seconds of the same view, in which everything arrives that the plan asks for.
+fn settle(mut k: pe_render.Keeper, mut s: pe_render.TextureStore, demand: [f32]) needs { std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError, pe_render.TextureError } {
+    // What was larger before no longer counts then.
+    for _ in 0..900 { s.rank(demand) }
+    for _ in 0..8 {
+        s.rank(demand)
+        let goals = s.goals()
+        let next: Option<u64> = .None
+        for i in 0u64..goals.len() { if goals[i] > 0u32 && next is .None { next = .Some(i) } }
+        let .Some(slot) = next else { return }
+        s.place(mut k, slot.to_u32(), striped_packet(slot.to_u32(), goals[slot]))?
+        assert s.finer_bytes() <= s.limits[1u64]
+    }
+    std.test.assert_eq("settles", "never", "")
+}
+
+fn edges_of(s: pe_render.TextureStore) -> [u32; 3] { [s.held(0u32), s.held(1u32), s.held(2u32)] }
+
+test "textures get coarser and finer again with the right texels when the pool changes" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let layers: Vec<art.MaterialLayer> = []
+        for slot in 0u32..3u32 {
+            let one = art.MaterialLayer.default_slot(slot, "", 32u32)
+            one.detail_edge = .Some(2048u32)
+            layers.push(move one)
+        }
+        let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 31u64)
+        let pair = pe_render.pair_bytes(.Rgba8)
+        let (one, two) = (pair[0u64], pair[1u64])
+        // One place at 2048 texels and the rest at 1024
+        let s = pe_render.TextureStore.new(mut k, layers.view_of(), .Rgba8, false, pe_render.TextureRoom { pool: two + 4u64 * one, tiles: 0u64, layers: 256u32 })?
+        assert s.plan.room == [3u32, 1u32]
+        for slot in 0u32..3u32 { s.place(mut k, slot, striped_packet(slot, 512u32))? }
+        assert edges_of(s) == [512u32; 3]
+        check_texels(ctx, mut k, s)?
+
+        settle(mut k, mut s, [0.5f32, 0.2f32, 0.1f32])?
+        assert edges_of(s) == [2048u32, 1024u32, 1024u32]
+        assert s.below() == 2u64
+        check_texels(ctx, mut k, s)?
+        assert s.take_rebind() && !s.take_rebind()
+        // A close look takes the place at 2048. The loser keeps its own levels at 1024.
+        settle(mut k, mut s, [0.1f32, 0.1f32, 0.9f32])?
+        assert edges_of(s) == [1024u32, 1024u32, 2048u32]
+        assert s.take_changed()
+        check_texels(ctx, mut k, s)?
+        // The system takes memory, and only two places at 1024 are left.
+        let demand = [0.1f32, 0.3f32, 0.9f32]
+        s.rank(demand)
+        assert s.resize_finer(mut k, 2u64 * one)? && s.take_rebind()
+        assert s.plan.room == [2u32, 0u32]
+        assert edges_of(s) == [512u32, 1024u32, 1024u32]
+        check_texels(ctx, mut k, s)?
+        std.test.assert_eq("counted", k.bytes[0u64], 2u64 * one)
+        settle(mut k, mut s, demand)?
+        // It gives it back, and nothing turns blurrier on the way.
+        assert s.resize_finer(mut k, 3u64 * two + 2u64 * one)?
+        assert edges_of(s) == [512u32, 1024u32, 1024u32]
+        check_texels(ctx, mut k, s)?
+        settle(mut k, mut s, demand)?
+        assert edges_of(s) == [2048u32; 3]
+        assert s.below() == 0u64 && s.evictions > 0u64
+        check_texels(ctx, mut k, s)?
+        // The next level knows the same files by other numbers, and takes their maps over.
+        let next: Vec<art.MaterialLayer> = []
+        for slot in 0u32..3u32 {
+            layers[slot.to_u64()].digest = .Some(pe_codec.digest([slot.to_u8()]))
+            next.push(layers[slot.to_u64()].clone())
+        }
+        next[0u64].slot = 2u32
+        next[2u64].slot = 0u32
+        let t = pe_render.TextureStore.new(mut k, next.view_of(), .Rgba8, false, pe_render.TextureRoom { pool: 3u64 * two, tiles: 0u64, layers: 256u32 })?
+        for slot in 0u32..3u32 { t.place(mut k, slot, striped_packet(slot, 64u32))? }
+        t.inherit(mut k, s, layers.view_of(), next.view_of())?
+        assert edges_of(t) == [2048u32; 3]
+        for map in 0u64..2u64 {
+            for side in [2048u32, 256u32] {
+                assert texel_of(ctx, mut k, t, 0u32, map, side)? & 255u32 == 3u32
+                assert texel_of(ctx, mut k, t, 2u32, map, side)? & 255u32 == 1u32
+            }
+        }
+    }
+}
+
+/// A packet whose colour is `rgb` everywhere, of a rough surface without relief.
+fn painted_packet(slot: u32, edge: u32, rgb: u32) -> Vec<u8> {
+    let out: Vec<u8> = [77u8, 76u8, 86u8, 49u8]
+    for w in [slot, edge, art.MAT_FLAG_MODEL] { out.push_u32_le(w) }
+    for texel in [rgb | 0xff000000u32, 0x00c88080u32] {
+        let side = edge
+        while side > 0u32 {
+            for _ in 0u32..(side * side) { out.push_u32_le(texel) }
+            side = side / 2u32
+        }
+    }
+    out
+}
+
+/// Red and green in the middle of each of the two boxes
+fn colors(all: Vec<u32>) -> [[u32; 2]; 2] {
+    let (left, right) = (all[60u64 * 256u64 + 100u64], all[60u64 * 256u64 + 156u64])
+    [[left & 255u32, left >> 8u32 & 255u32], [right & 255u32, right >> 8u32 & 255u32]]
+}
+
+/// One emitter whose large particles hide what is behind them, half a second after its start.
+fn curtain() -> (pe_render.ParticlePlan, world.EmitterBook) {
+    let config = world.EmitterConfig {
+        capacity: 96u32, lifetime: 2.0f32, velocity: [0.0f32; 3], spread: [0.0f32; 3], volume: [2.0f32, 0.5f32, 0.0f32], wind: 0.0f32
+        radius: [2.0f32, 2.0f32], opacity: 1.0f32, sheet: .Some(world.FilmSheet { surface: "film", columns: 1u32, rows: 1u32 })
+    }
+    let at = [0.0f32, 0.5f32, 4.0f32]
+    let limits = pe_render.FlightLimits { slots: 4096u32, per_emitter: 1024u32, binding: 134217728u64 }
+    let empty = pe_render.ParticleShow.new(true)
+    let book = world.EmitterBook.new([world.EmitterPlace {
+        id: "e", actor: .None, direct: true, local: pe_math.Mat4.identity(), position: at, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        rate: 60.0f32, color: [1.0f32; 3], config: config.clone()
+    }])
+    for tick in 0u32..31u32 { book.record(tick, [world.EmitterMount {}]) }
+    let source = pe_render.FlightSource {
+        id: "e", root: "e", direct: true, local: pe_math.Mat4.identity(), position: at, moves: false
+        emitter: world.Emitter { kind: "smoke", rate: 60.0f32, color: "#ffffff", simulation: .Some(move config) }
+    }
+    (pe_render.ParticlePlan { sources: [move source], air: pe_render.Air.new(empty.project, [], limits, 0u32, false), limits }, move book)
+}
+
+test "a surface shows its finer maps from the picture after they arrived" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let scenery = art.Geometry.new()
+        let ground = art.Mesh.new()
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -3.0f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x9a9a9au32, art.MAT_ROCK))
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        let models = pe_render.Models.none()
+        models.meshes.push(art.build_primitive(art.VisualSpec.new("box", [2.0f32; 3])) catch { _ => { assert false; return } })
+        // Two boxes side by side, of which the right one has holes, which the depth and the shadows see.
+        for i in 0u32..2u32 {
+            let look = pe_render.Look { texture: 70u32 + i, roughness: 1.0f32, metallic: 1.0f32 }
+            if i == 1u32 { look.cutoff = 0.5f32; look.holes = true }
+            models.placed.push(pe_render.Placed {
+                mesh: 0u32, tag: 2000u32 + i, look
+                place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(2.0f32), pe_math.Quat.identity(), pe_math.Vec3.new(i.to_f32() * 3.0f32 - 1.5f32, 0.0f32, 0.0f32))
+            })
+        }
+        let textures = pe_render.Textures.none()
+        for slot in 70u32..73u32 {
+            let layer = art.MaterialLayer.default_slot(slot, "", art.MAT_FLAG_MODEL)
+            layer.detail_edge = .Some(if slot == 70u32 { 1024u32 } else { 2048u32 })
+            textures.all.push(pe_render.Texture { layer: move layer, shared: true, packet: painted_packet(slot, 512u32, 0x1010c0u32), mean: pe_math.Vec3.splat(0.2f32) })
+        }
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 1.0f32, 8.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 256u32, height: 128u32 }
+        let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.new(0.0f32, 0.6f32, 0.8f32)), scenery: move scenery, models: move models, textures: move textures, absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+        }
+        let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+        let painter = match move pe_render.Painter.open(mut k, p, pe_render.PainterOptions { smooth: .Off }) { .Ok(t) => move t, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+        let first = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        for c in first { assert c[0u64] > c[1u64] + 60u32 }
+        painter.wear.place(mut k, 70u32, painted_packet(70u32, 1024u32, 0x10c010u32))?
+        let second = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        assert second[0u64][1u64] > second[0u64][0u64] + 60u32 && second[1u64] == first[1u64]
+        painter.wear.place(mut k, 71u32, painted_packet(71u32, 2048u32, 0x10c010u32))?
+        let third = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        assert third[0u64][1u64] > third[0u64][0u64] + 60u32 && third[1u64][1u64] > third[1u64][0u64] + 60u32
+        // Particles play a film before the boxes, and its finer maps arrive in new arrays.
+        let (plan, book) = curtain()
+        let made = painter.brought(mut k, move plan, book, |name: str| if name == "film" { .Some(72u32) } else { .None })
+        if made is .Err(why) { std.test.assert_eq("particles", why, "") }
+        let now = pe_render.Airborne { world: 1u32, tick: 30u32 }
+        painter.fly(p, book, [.None], [], now)
+        let fourth = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        for c in fourth { assert c[0u64] > c[1u64] + 40u32 }
+        assert painter.wear.resize_finer(mut k, 0u64)?
+        let small = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        for c in small { assert c[0u64] > c[1u64] + 40u32 }
+        // There was nothing to move, so nothing has to be bound again yet.
+        assert !painter.wear.resize_finer(mut k, 1u64 << 28u64)?
+        painter.wear.place(mut k, 72u32, painted_packet(72u32, 2048u32, 0x10c010u32))?
+        painter.fly(p, book, [.None], [], now)
+        let fifth = colors(drawn(ctx, mut k, mut painter, p, 1u32, true))
+        for c in fifth { assert c[1u64] > c[0u64] + 40u32 }
+    }
+}
