@@ -135,7 +135,7 @@ impl Planner {
         self.pages.loaded.insert(page);
         self.pages.changes += 1;
         // The volumes above decide how its pieces look.
-        self.forget();
+        self.forget_model(slot);
     }
     fn drop_page(&mut self, page: u32) {
         let (slot, part) = self.pages.owners[&page];

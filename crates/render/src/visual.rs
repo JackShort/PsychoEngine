@@ -620,6 +620,8 @@ impl Volume {
     }
 }
 struct SourceModel {
+    /// The roots of the fixed scene that use this model, in scene order.
+    roots: Vec<usize>,
     samples:samples::Samples,
     volume: Vec<Volume>,
     /// Where the ranges of its pieces start in the index buffer. `None` until
@@ -1934,6 +1936,20 @@ impl Planner {
     fn forget(&mut self) {
         self.roots.iter_mut().for_each(|r| (r.look, r.dress) = (None, None));
     }
+    /// A newly installed mesh changes the volumes and paint of just its own
+    /// model. The roots of the scene keep their slots. Streamed cells and
+    /// objects in a hand come and go after them.
+    fn forget_model(&mut self, slot: usize) {
+        for &i in &self.models[slot].roots {
+            let root = &mut self.roots[i];
+            (root.look, root.dress) = (None, None);
+        }
+        for root in &mut self.roots[self.cells.shared..] {
+            if root.parts.iter().any(|p| p.slot == slot) {
+                (root.look, root.dress) = (None, None);
+            }
+        }
+    }
     /// How many actors the last frame had to work out one after the other.
     #[cfg(test)]
     fn left(&self) -> usize {
@@ -2041,6 +2057,7 @@ impl Planner {
                 }
             }
             models.push(SourceModel {
+                roots: vec![],
                 samples:samples::Samples::new(&m.rig,(placed+reserved) as usize,&mut shared_units),
                 base: m.page.is_none().then_some(0),
                 loaded: None,
@@ -2092,8 +2109,12 @@ impl Planner {
         // slab descriptor), even when morph targets exist, so runtime
         // MaterialOverride slabs on any entity are never silently dropped.
         let mut total_pieces = 0usize;
-        for root in &roots {
+        for (index, root) in roots.iter().enumerate() {
             for part in &root.parts {
+                let users = &mut models[part.slot].roots;
+                if users.last() != Some(&index) {
+                    users.push(index);
+                }
                 for (piece_idx, piece) in catalog.models[part.slot].pieces.iter().enumerate() {
                     total_pieces += 1;
                     let pm_shading = part
@@ -2441,7 +2462,9 @@ impl Planner {
         };
         // Reports, the path tracer and what the player holds need more than the groups know.
         let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
-        let mut turns = if alone {
+        let direct_lists = !alone && world::parallel::configured_threads() == 1;
+        let mut saved = lists::Reuse::default();
+        let mut turns = if alone || direct_lists {
             lists::Turns::alone(self.roots.len())
         } else {
             lists::gather(&mut groups, &mut self.roots, has_keys, &env, &self.models, &self.ahead, custom.as_deref(), &lookup);
@@ -2461,6 +2484,9 @@ impl Planner {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
+            if direct_lists && out.fixed(root_index, root, &env, &self.models, custom.as_deref()) {
+                continue;
+            }
             let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| root.stand(seconds, &lookup));
             if root.absent(&stand) {
                 root.withdraw(&stand, self.traced_sent, &mut out);
@@ -2468,6 +2494,9 @@ impl Planner {
                     self.marks
                         .push(json!({"id":root.id,"tag":root.tag,"status":"hidden"}))
                 }
+                continue;
+            }
+            if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, &stand, &env, &self.models, &self.ahead, custom.as_deref(), None) {
                 continue;
             }
             root.last_parent = stand.parent;
@@ -3233,8 +3262,8 @@ impl Planner {
                     }
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
-                        (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
-                            let sent = now.sent(&env, made, bounds, reach, world);
+                        (None, Some(rest::Row { made: Some(made), bounds, reach, .. })) => {
+                            let sent = now.sent(&env, made, *bounds, *reach, &world);
                             out.stats.culled += usize::from(sent.is_none());
                             sent
                         }
@@ -3972,7 +4001,7 @@ impl Visuals {
             bytemuck::cast_slice(&pack::card_indices(&starts, &stream.indices, self.block_count as u32)),
         );
         self.planner.models[slot].loaded = Some(self.index_count as u32);
-        self.planner.forget();
+        self.planner.forget_model(slot);
         self.vertex_count += vertices;
         self.block_count += stream.blocks();
         self.index_count += stream.indices.len();

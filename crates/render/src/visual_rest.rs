@@ -285,6 +285,13 @@ impl Rest {
         }
         (all, seen)
     }
+    /// A single rigid piece has the same box as its part. Both stay put.
+    pub fn fixed(&self) -> Option<Bounds> {
+        (!self.sways && self.rows.len() == 1).then_some(self.bounds)
+    }
+    pub fn fits(&self, base: u32, high: Option<(u32, u8)>, traced: bool) -> bool {
+        self.made_for == (base, high, traced)
+    }
     /// Forget the rows when they were made for something else.
     pub fn fit(&mut self, base: u32, high: Option<(u32, u8)>, traced: bool) {
         let now = (base, high, traced);

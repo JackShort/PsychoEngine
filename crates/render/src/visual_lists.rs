@@ -71,10 +71,65 @@ pub(super) struct Who<'a> {
     /// Metres that the actor adds to the distance by which its see-through pieces are sorted.
     pub sort_offset: f32,
 }
+/// What the cameras ask of one part. Decide first and submit the requests
+/// only once its mesh and material are known to be ready for this view.
+struct Projection<'a> {
+    sight: Option<Sight<'a>>,
+    view: &'a View,
+    visible: bool,
+    px: f32,
+    high: bool,
+    step: u8,
+    request: Option<u32>,
+    finer: Option<u32>,
+}
+impl<'a> Projection<'a> {
+    fn new(env: &Env<'a>, part: &Part, model: &Model, loaded: Option<u32>, bounds: Bounds, seen: Bounds) -> Self {
+        let center = bounds.center();
+        let r = bounds.radius();
+        // Refine, sort and estimate texel demand for the view that
+        // sees this part largest. Viewmodel parts cull and LOD against
+        // the dedicated viewmodel frustum (independent FOV and tight near clip).
+        let active_sight = if part.viewmodel { env.vm_sight } else { Some(env.sight) };
+        let (view, visible, px) = if let Some(s) = active_sight {
+            let view = s.nearest(center, r + 0.05);
+            let distance = center.distance(view.eye);
+            let visible = s.visible_box(seen.lo, seen.hi, 0.05);
+            let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
+            let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
+            (view, visible, px)
+        } else {
+            (env.sight.first(), false, 0.)
+        };
+        // A film's choice after a cut and the obstacles of a simulation
+        // step must be independent of the level the last picture chose.
+        let clear = env.advancing || (env.reset || !part.drawn) && env.filming;
+        let (mut high, mut step) = if clear { (false, 0) } else { (part.high, part.step) };
+        let (mut request, mut finer) = (None, None);
+        if let Some(detail) = &model.detail {
+            let compact = if view.compact { 1.23 } else { 1. };
+            let limit = detail.threshold * compact;
+            let near = visible && px >= limit * 0.65;
+            request = (near && loaded.is_none()).then_some(detail.page);
+            finer = (model.page.is_some() && (near || high)).then_some(detail.page);
+            if !env.advancing {
+                step = model.step(px / compact, if high { step } else { u8::MAX });
+                let wanted = px >= limit * if high { 0.82 } else { 1. };
+                high = wanted && loaded.is_some() && !env.fitting.get(part.slot).is_some_and(|&f| f);
+            }
+        }
+        Self { sight: active_sight, view, visible, px, high, step, request, finer }
+    }
+    fn apply(&self, env: &Env, part: &mut Part, out: &mut Lists) {
+        part.refracts = env.filming || part.viewmodel || refracts(self.px, part.refracts);
+        (part.high, part.step) = (self.high, self.step);
+        if let Some(page) = self.request { out.requests.push(page); }
+        if let Some(page) = self.finer { out.finer.push(page); }
+    }
+}
 /// Where a part is seen in this frame and how it is drawn.
 pub(super) struct Now<'a> {
     pub view: &'a View,
-    aim: demand::Aim,
     sight: Option<Sight<'a>>,
     pub visible: bool,
     shadow_only: bool,
@@ -135,11 +190,11 @@ impl Now<'_> {
         rest::Hits { near, cascades, ..Default::default() }
     }
     /// A piece that was kept, unless nothing sees it.
-    pub fn sent(&self, env: &Env, made: rest::Made, bounds: Bounds, reach: Bounds, matrix: Mat4) -> Option<rest::Sent> {
+    pub fn sent(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds, matrix: &Mat4) -> Option<rest::Sent> {
         let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
         let shadows = if made.shade > 0. { self.casts(env, bounds, reach, still, made.haze) } else { Default::default() };
         let hits = rest::Hits { visible: self.in_view(reach), ..shadows };
-        (hits.any() || env.gathers).then_some(rest::Sent { made, hits, matrix, old: matrix, bounds, reach, joints: 0, morph: 0, sim: false })
+        (hits.any() || env.gathers).then(|| rest::Sent { made: *made, hits, matrix: *matrix, old: *matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
 }
 /// A clustered placement on its way to `Jobs`.
@@ -226,6 +281,8 @@ pub(super) struct Lists {
     gathered: Option<Vec<Gathered>>,
     has_wind: bool,
     pub stats: Stats,
+    #[cfg(test)]
+    fixed: usize,
 }
 /// What a group has between two points, and its place in the joined lists.
 #[derive(Clone, Copy)]
@@ -460,6 +517,8 @@ impl Lists {
         self.asks.clear();
         self.has_wind = false;
         self.stats = Stats::default();
+        #[cfg(test)]
+        { self.fixed = 0; }
     }
     fn mark(&self, rooms: usize) -> Mark {
         Mark {
@@ -622,6 +681,78 @@ impl Lists {
         }
         self.planes.extend(leaves.planes(split).iter().map(|&(i, plane)| (at + i, plane)));
     }
+    /// A fixed prop with one rigid piece has no controller to sample, no
+    /// moving trees to tell the traced scene about, and no second part that
+    /// could make us roll this one back. Its cached pose lasts until a page,
+    /// material, placement or origin change. The cameras and lights still
+    /// decide what it draws every frame.
+    pub fn fixed(&mut self, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+        if root.wanders() || root.home.is_some() || root.look.is_none() || !root.visible || root.rigged || root.breaks
+            || env.simulated.get(index).is_some_and(|&s| s)
+        {
+            return false;
+        }
+        let [part] = root.parts.as_mut_slice() else { return false };
+        let Some(kept) = &part.rest else { return false };
+        let Some(bounds) = kept.fixed() else { return false };
+        if !part.shows() || part.form.is_some() || !kept.rows[0].ready {
+            return false;
+        }
+        let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
+        let Some(base) = gpu.base else { return false };
+        let projection = Projection::new(env, part, model, gpu.loaded, bounds, bounds);
+        let high = gpu.loaded.filter(|_| projection.high).map(|page| (page, projection.step));
+        let traced_active = part.trees.iter().any(|t| t.active);
+        if !kept.fits(base, high, traced_active) {
+            return false;
+        }
+        let mut kept = part.rest.take().expect("checked above");
+        let row = &mut kept.rows[0];
+        if !row.holds(custom, part.program(0).flatten()) {
+            part.rest = Some(kept);
+            return false;
+        }
+        #[cfg(test)]
+        { self.fixed += 1; }
+        projection.apply(env, part, self);
+        part.drawn = projection.visible;
+        if let Some(leaves) = &row.leaves {
+            self.stand(leaves, None, env.split_limit);
+        }
+        if let Some(made) = &row.made {
+            // Its piece and its part have identical bounds. Do the lamp and
+            // cascade tests once, at the piece, where cached maps can skip them.
+            let now = Now {
+                view: projection.view,
+                sight: projection.sight,
+                visible: projection.visible,
+                shadow_only: part.shadow_only,
+                px: projection.px,
+                cascades: [part.casts; CASCADES],
+                shadow: part.casts && (env.sun.is_none() || self.keys.is_some()),
+                section_mask: part.section_mask,
+                rigged: false,
+                dynamic: false,
+                moved: part.moved,
+                broken: false,
+                rests: true,
+                traced_active,
+                broken_traced: false,
+            };
+            if let Some(sent) = now.sent(env, made, bounds, bounds, &part.previous[0]) {
+                let who = Who {
+                    root: index, part: 0, id: &root.id, tag: root.tag, driven: false,
+                    breaks: false, animated: false, sort_offset: 0.,
+                };
+                self.stats.visible += usize::from(sent.hits.visible);
+                self.piece(env, &who, &now, custom, part, model, gpu, 0, sent);
+            } else {
+                self.stats.culled += 1;
+            }
+        }
+        part.rest = Some(kept);
+        true
+    }
     /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
     /// `bounds` and `seen` hold it without and with the plants pressed down, and `current` has
     /// its pieces.
@@ -644,35 +775,17 @@ impl Lists {
         let broken = state.pieces.as_ref().filter(|_| part.form == Some(Form::Broken));
         let center = bounds.center();
         let r = bounds.radius();
-        // Refine, sort and estimate texel demand for the view that
-        // sees this part largest. Viewmodel parts cull and LOD against
-        // the dedicated viewmodel frustum (independent FOV and tight near clip).
-        let active_sight = if part.viewmodel { env.vm_sight } else { Some(env.sight) };
-        let mut aim = env.aim;
-        let (view, visible, px) = if let Some(s) = active_sight {
-            let view = s.nearest(center, r + 0.05);
-            if env.has_viewmodels || s.views().len() > 1 {
-                aim = demand::Aim::new(view.clip);
-            }
-            let distance = center.distance(view.eye);
-            let visible = s.visible_box(seen.lo, seen.hi, 0.05);
-            let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
-            let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
-            (view, visible, px)
-        } else {
-            (env.sight.first(), false, 0.)
-        };
-        part.refracts = env.filming || part.viewmodel || refracts(px, part.refracts);
-        let last_high=(part.high,part.step);
-        // Neither a film's picture nor the boxes that sparks hit on the way to it may
-        // follow the form that the picture before it chose.
+        let last_high = (part.high, part.step);
+        let projection = Projection::new(env, part, model, loaded, bounds, seen);
+        projection.apply(env, part, self);
+        let Projection { sight: active_sight, view, visible, px, .. } = projection;
         if env.advancing || reset && env.filming {
-            (part.high,part.step,part.tress)=(false,0,0.);
+            part.tress = 0.;
         }
         let away = center.distance(env.focus);
         let pad = 0.02;
         let mut cascades = [false; crate::cascades::CASCADES];
-        if let Some(frustums) = env.sun
+        if let Some(frustums) = &env.sun
             && part.casts
         {
             for (k, frustum) in frustums.iter().enumerate() {
@@ -686,22 +799,6 @@ impl Lists {
                 Some(lamps) => lamps.reaches(center, bounds.half()),
                 None => env.sight.distance(center) <= 140. + r || env.pair > 0. && away <= env.pair + r,
             };
-        if let Some(detail) = &model.detail {
-            let compact = if view.compact { 1.23 } else { 1. };
-            let limit = detail.threshold * compact;
-            if visible && px >= limit * 0.65 && loaded.is_none() {
-                self.requests.push(detail.page);
-            }
-            if model.page.is_some() && (visible && px >= limit * 0.65 || part.high) {
-                self.finer.push(detail.page);
-            }
-            let wanted=px >= limit * if part.high { 0.82 } else { 1. };
-            let loaded=loaded.is_some()&&!env.fitting.get(part.slot).is_some_and(|&f| f);
-            if !env.advancing {
-                part.step=model.step(px/compact,if part.high {part.step} else {u8::MAX});
-                part.high=loaded&&wanted;
-            }
-        }
         let section_mask = if driven { state.section_mask } else { part.section_mask };
         // Classify rigid driven parts dynamically while they move, fade or
         // switch LOD so they do not thrash cached static village depth.
@@ -866,7 +963,6 @@ impl Lists {
         }
         Now {
             view,
-            aim,
             sight: active_sight,
             visible,
             shadow_only: part.shadow_only,
@@ -907,18 +1003,19 @@ impl Lists {
             let wind_moving = made.wind && env.wind != 0.;
             let bent = made.wind && crate::bends::over(env.bends, reach.lo, reach.hi).next().is_some();
             if hits.visible {
+                let aim = if std::ptr::eq(now.view, env.sight.first()) { &env.aim } else { &demand::Aim::new(now.view.clip) };
                 let opacity = object.tint.w;
-                now.aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
+                aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
                 // Relief and secondary layered maps are read where their colour map is.
-                now.aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
-                now.aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
+                aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
+                aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
                 // A custom surface samples the layers its parameters name.
                 if object.custom_mat[0] != 0
                     && let Some(cm) = custom
                 {
                     for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
                         if made.texture != Some(layer) {
-                            now.aim.ask(&mut self.asks, b, 0., opacity, Some(layer), None, made.clear);
+                            aim.ask(&mut self.asks, b, 0., opacity, Some(layer), None, made.clear);
                         }
                     }
                 }
@@ -1278,7 +1375,7 @@ impl Lists {
                     if !hit {
                         continue;
                     }
-                    let Some(frustum) = env.sun.map(|f| f[k]) else { continue };
+                    let Some(frustum) = env.sun.as_ref().map(|f| &f[k]) else { continue };
                     let calm = wind_moving && frustum.calm;
                     let wind_moving = wind_moving && !calm;
                     let piece_dynamic = piece_non_wind_dynamic || wind_moving || frustum.misses(now.moved);
@@ -1415,7 +1512,7 @@ struct Left {
     stand: Option<ready::Stand>,
 }
 /// What a piece takes up in the bounce light.
-struct Room {
+pub(super) struct Room {
     /// Actor, part and piece.
     of: [u32; 3],
     /// The room it asks for to be split, as in `Leaves`.
@@ -1496,7 +1593,7 @@ impl Group {
         custom: Option<&CustomMaterials>,
         lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
     ) {
-        let (mut before, mut trees, mut nows) = (vec![], vec![], vec![]);
+        let mut saved = Reuse::default();
         for (root, index) in roots.iter_mut().zip(first..) {
             if root.rigged {
                 self.leave(index, None);
@@ -1507,93 +1604,124 @@ impl Group {
                 root.withdraw(&stand, env.traced_sent, &mut self.lists);
                 continue;
             }
-            let ready::Stand { state, parent, driven } = &stand;
-            let look = rest::Look::new(root, state, *parent, *driven);
-            let rests = look.is_some() && root.look == look && !env.simulated.get(index).is_some_and(|&s| s);
-            // All of its parts have to be known.
-            let known = |p: &Part| !p.stands(state) || models[p.slot].base.is_none() || p.rest.is_some();
-            if !rests || !root.parts.iter().all(known) {
+            if !saved.draw(&mut self.lists, index, root, &stand, env, models, ahead, custom, Some((&mut self.rooms, &mut self.most))) {
                 self.leave(index, Some(stand));
-                continue;
             }
-            (before.clear(), trees.clear(), nows.clear());
-            let from = [self.lists.ahead.len(), self.lists.traced.len(), self.lists.requests.len(), self.lists.finer.len()];
-            let mut who = Who {
-                root: index,
-                part: 0,
-                id: &root.id,
-                tag: root.tag,
-                driven: root.wanders(),
-                breaks: root.breaks,
-                animated: root.movable,
-                sort_offset: state.sort_offset,
-            };
-            let mut holds = true;
-            for (part_index, part) in root.parts.iter_mut().enumerate() {
-                who.part = part_index;
-                if !part.stands(state) {
-                    if part.form == Some(Form::Broken) {
-                        ahead.ask(part.slot, *parent * part.local, env.sight, &mut self.lists.ahead);
-                    }
-                    part.withdraw(who.driven || who.breaks, env.traced_sent, &mut self.lists.traced);
-                    continue;
-                }
-                part.gone = None;
-                let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
-                let Some(base) = gpu.base else { continue };
-                before.push(Before::of(part_index, part, &mut trees));
-                let mut kept = part.rest.take().expect("asked for above");
-                let world = *parent * part.local;
-                let (bounds, seen) = kept.blow(env.wind, env.bends);
-                let now = self.lists.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven);
-                kept.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
-                holds = (0..model.pieces.len()).all(|i| now.hides(i) || kept.rows[i].holds(custom, part.program(i).flatten()));
-                part.rest = Some(kept);
-                if !holds {
-                    break;
-                }
-                nows.push((part_index, world, now));
-            }
-            if !holds {
-                before.iter().for_each(|b| b.restore(&mut root.parts[b.part], &trees));
-                self.lists.ahead.truncate(from[0]);
-                self.lists.traced.truncate(from[1]);
-                self.lists.requests.truncate(from[2]);
-                self.lists.finer.truncate(from[3]);
-                self.leave(index, Some(stand));
-                continue;
-            }
-            root.last_parent = *parent;
-            (root.hidden, root.gone) = (false, false);
-            (root.beat.load, root.beat.px) = (0, 0.);
-            let submitted = self.lists.stats.submitted;
-            for (part_index, world, now) in &nows {
-                let part = &mut root.parts[*part_index];
-                who.part = *part_index;
-                let model = &env.catalog.models[part.slot];
-                let kept = part.rest.take().expect("put back above");
-                // Those of a hidden section are never made.
-                for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
-                    if let Some(leaves) = &row.leaves {
-                        self.rooms.push(Room { of: [index, *part_index, i].map(|v| v as u32), count: leaves.count, takes: leaves.takes(), splits: false });
-                        // With all the room there is only what never splits stays whole.
-                        self.lists.stand(leaves, Some(row), isize::MAX as usize);
-                        if leaves.count < isize::MAX as usize {
-                            self.most = self.most.max(leaves.count);
-                        }
-                    }
-                    let Some(made) = row.made else { continue };
-                    match now.sent(env, made, row.bounds, row.reach, *world) {
-                        Some(sent) => self.lists.piece(env, &who, now, custom, part, model, &models[part.slot], i, sent),
-                        None => self.lists.stats.culled += 1,
-                    }
-                }
-                part.rest = Some(kept);
-                (part.clock, part.held) = (None, None);
-                part.drawn = now.visible;
-            }
-            self.lists.stats.visible += usize::from(self.lists.stats.submitted != submitted);
         }
+    }
+}
+/// Scratch for reusing unchanged actors. A single worker can write straight
+/// into the finished list, with no group buffers to allocate or merge.
+#[derive(Default)]
+pub(super) struct Reuse<'a> {
+    before: Vec<Before>,
+    trees: Vec<bool>,
+    nows: Vec<(usize, Mat4, Now<'a>)>,
+}
+impl<'a> Reuse<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        out: &mut Lists,
+        index: usize,
+        root: &mut Root,
+        stand: &ready::Stand,
+        env: &Env<'a>,
+        models: &[SourceModel],
+        ahead: &ahead::Ahead,
+        custom: Option<&CustomMaterials>,
+        mut grouped: Option<(&mut Vec<Room>, &mut usize)>,
+    ) -> bool {
+        let Self { before, trees, nows } = self;
+        let ready::Stand { state, parent, driven } = stand;
+        let look = rest::Look::new(root, state, *parent, *driven);
+        let rests = look.is_some() && root.look == look && !env.simulated.get(index).is_some_and(|&s| s);
+        // All of its parts have to be known.
+        let known = |p: &Part| !p.stands(state) || models[p.slot].base.is_none() || p.rest.is_some();
+        if !rests || !root.parts.iter().all(known) {
+            return false;
+        }
+        (before.clear(), trees.clear(), nows.clear());
+        let from = [out.ahead.len(), out.traced.len(), out.requests.len(), out.finer.len()];
+        let mut who = Who {
+            root: index,
+            part: 0,
+            id: &root.id,
+            tag: root.tag,
+            driven: root.wanders(),
+            breaks: root.breaks,
+            animated: root.movable,
+            sort_offset: state.sort_offset,
+        };
+        let mut holds = true;
+        for (part_index, part) in root.parts.iter_mut().enumerate() {
+            who.part = part_index;
+            if !part.stands(state) {
+                if part.form == Some(Form::Broken) {
+                    ahead.ask(part.slot, *parent * part.local, env.sight, &mut out.ahead);
+                }
+                part.withdraw(who.driven || who.breaks, env.traced_sent, &mut out.traced);
+                continue;
+            }
+            part.gone = None;
+            let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
+            let Some(base) = gpu.base else { continue };
+            before.push(Before::of(part_index, part, trees));
+            let mut kept = part.rest.take().expect("asked for above");
+            let world = *parent * part.local;
+            let (bounds, seen) = kept.blow(env.wind, env.bends);
+            let now = out.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven);
+            kept.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
+            holds = (0..model.pieces.len()).all(|i| now.hides(i) || kept.rows[i].holds(custom, part.program(i).flatten()));
+            part.rest = Some(kept);
+            if !holds {
+                break;
+            }
+            nows.push((part_index, world, now));
+        }
+        if !holds {
+            before.iter().for_each(|b| b.restore(&mut root.parts[b.part], trees));
+            out.ahead.truncate(from[0]);
+            out.traced.truncate(from[1]);
+            out.requests.truncate(from[2]);
+            out.finer.truncate(from[3]);
+            return false;
+        }
+        root.last_parent = *parent;
+        (root.hidden, root.gone) = (false, false);
+        (root.beat.load, root.beat.px) = (0, 0.);
+        let submitted = out.stats.submitted;
+        for (part_index, world, now) in nows.iter() {
+            let part = &mut root.parts[*part_index];
+            who.part = *part_index;
+            let model = &env.catalog.models[part.slot];
+            let kept = part.rest.take().expect("put back above");
+            // Those of a hidden section are never made.
+            for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
+                if let Some(leaves) = &row.leaves {
+                    if let Some((rooms, most)) = grouped.as_mut() {
+                        rooms.push(Room { of: [index, *part_index, i].map(|v| v as u32), count: leaves.count, takes: leaves.takes(), splits: false });
+                        // A later join assigns room in actor order.
+                        out.stand(leaves, Some(row), isize::MAX as usize);
+                        if leaves.count < isize::MAX as usize {
+                            **most = (**most).max(leaves.count);
+                        }
+                    } else {
+                        out.stand(leaves, Some(row), env.split_limit);
+                    }
+                }
+                let Some(made) = &row.made else { continue };
+                match now.sent(env, made, row.bounds, row.reach, world) {
+                    Some(sent) => out.piece(env, &who, now, custom, part, model, &models[part.slot], i, sent),
+                    None => out.stats.culled += 1,
+                }
+            }
+            part.rest = Some(kept);
+            (part.clock, part.held) = (None, None);
+            part.drawn = now.visible;
+        }
+        out.stats.visible += usize::from(out.stats.submitted != submitted);
+        true
     }
 }
 impl Root {
@@ -1704,6 +1832,64 @@ mod tests {
     }
 
     #[test]
+    fn fixed_props_follow_the_camera_and_only_their_own_pages() {
+        let p = project(json!([
+            {"id":"lamp","name":"Lamp","components":{"Visual":{"kind":"model","asset":"lamp"}}},
+            {"id":"wall","name":"Wall","components":{"Transform":{"translation":[12,0,0]},"Visual":{"kind":"model","asset":"wall"}}},
+            {"id":"far","name":"Far","components":{"Transform":{"translation":[-55,0,0]},"Visual":{"kind":"model","asset":"wall"}}},
+            {"id":"shade","name":"Shade","components":{"Visual":{"kind":"model","asset":"wall","shadowOnly":true}}},
+            {"id":"actor","name":"Actor","components":{"Driver":{},"Visual":{"kind":"model","asset":"wall"}}},
+            {"id":"pair","name":"Pair","components":{"Visual":{"kind":"model","asset":"wall","parts":[
+                {"kind":"model","asset":"lamp"},{"kind":"model","asset":"lamp"}]}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "lamp");
+        triangle(&mut m, &mut g, "wall");
+        m.visuals.slots = vec![0, 1, 1, 1, 1, 1, 0, 0];
+        m.visuals.models[0].pieces[0].material.glow = [0.5; 3];
+        m.visuals.models[0].detail = Some(Detail { page: 32, threshold: 20., ranges: vec![[0, 3]] });
+        m.visuals.models[1].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+        let [mut fast, mut reference] = [(); 2].map(|_| {
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.trace(&m.visuals, &m.traced, &g, crate::traced::VISUAL_ROWS);
+            plan
+        });
+        assert_eq!(fast.models[0].roots, [0, 5]);
+        for frame in 0..18 {
+            let clip = Mat4::from_scale(Vec3::splat(0.05)) * Mat4::from_translation(vec3(frame as f32 * 4., 0., 0.));
+            let eyes = [View { clip, px: if frame == 8 { 5. } else { 700. }, ..camera() }, camera()];
+            let sight = Sight::new(&eyes[..if frame >= 12 { 2 } else { 1 }]);
+            for (plan, audit) in [(&mut fast, false), (&mut reference, true)] {
+                if frame == 4 {
+                    plan.models[0].loaded = Some(12);
+                    if audit {
+                        plan.forget();
+                    } else {
+                        plan.forget_model(0);
+                        assert!(plan.roots[0].look.is_none() && plan.roots[5].look.is_none());
+                        assert!(plan.roots[1].look.is_some() && plan.roots[1].dress.is_some());
+                    }
+                }
+                if frame == 10 { plan.models[1].base = Some(31); }
+                if frame == 14 { plan.set_origin(vec3(10., 0., 0.)); }
+                plan.shadow_keys = (frame % 3 == 0).then(Vec::new);
+                plan.sun_frustums = (frame % 4 != 0).then(|| std::array::from_fn(|k| {
+                    if k == 0 { Frustum::from_clip(clip) } else { Frustum::between(clip, 1) }
+                }));
+                with_threads(1, || plan.extract(&m.visuals, sight, frame as f32, frame == 0, audit, frame % 8, None, |id| {
+                    assert_eq!(id, "actor");
+                    Some(Presentation { translation: [frame as f32, 0., 0.], ..Default::default() })
+                }));
+            }
+            if frame == 3 { assert_eq!(fast.lists.fixed, 4); }
+            if frame == 4 { assert_eq!(fast.lists.fixed, 3); }
+            if frame == 14 { assert_eq!(fast.lists.fixed, 0); }
+            assert_eq!(everything(&fast), everything(&reference), "frame {frame}");
+        }
+    }
+
+    #[test]
     fn actors_that_rest_are_drawn_the_same_by_any_number_of_threads_and_by_none_apart() {
         use art::visual::wind::Wind;
         const ACTORS: usize = 3 * GROUP + 40;
@@ -1773,7 +1959,8 @@ mod tests {
                     let view = View { px: 100. + frame as f32 * 60., ..camera() };
                     with_threads(threads, || plan.extract(&m.visuals, &view, frame as f32 / 60., frame == 0, alone, limit, None, |id| Some(state(id, frame))));
                     let left: usize = plan.groups.iter().map(|g| g.left.len()).sum();
-                    if !alone && frame % 6 == 5 {
+                    if !alone && threads == 1 { assert!(plan.groups.is_empty()); }
+                    if !alone && threads > 1 && frame % 6 == 5 {
                         assert!(left > ACTORS / 15 && left < ACTORS / 2, "{left} are left in frame {frame}");
                     }
                     everything(&plan)
