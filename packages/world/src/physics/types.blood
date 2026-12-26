@@ -133,13 +133,25 @@ pub struct Body {
     pub ccd: bool
     pub can_sleep: bool
     pub buoyancy: f32
+    /// What it is made of. Rays and contacts tell it
     pub surface: Option<str>
+    /// The same for each part of a compound, none where `surface` counts. Or empty
+    pub part_surfaces: Vec<Option<str>>
+    /// The names that `triangle_surfaces` counts through
+    pub surfaces: Vec<str>
+    /// The surface of each face of a mesh, `NO_SURFACE` where `surface` counts. Or empty
+    pub triangle_surfaces: Vec<u16>
     /// The number of the section that each face of a mesh belongs to, which hits report. Or empty
     pub triangle_sections: Vec<u16>
     /// Whether each section is a solid of its own, see `Body.add_solid`
     pub separate_sections: bool
+    /// A place on a picture for each corner of a mesh, which hits tell between the corners. Or empty
+    pub uvs: Vec<[f32; 2]>
     pub frame: Option<str>
 }
+
+/// In `Body.triangle_surfaces`: this face has no surface of its own.
+pub const NO_SURFACE: u16 = 65535u16
 
 pub fn Body.default() -> Body {
     Body {
@@ -167,15 +179,31 @@ pub fn Body.default() -> Body {
         can_sleep: true
         buoyancy: 0.0f32
         surface: .None
+        part_surfaces: Vec.new<Option<str>>()
+        surfaces: Vec.new<str>()
+        triangle_surfaces: Vec.new<u16>()
         triangle_sections: Vec.new<u16>()
         separate_sections: false
+        uvs: Vec.new<[f32; 2]>()
         frame: .None
     }
 }
 
+priv fn duplicate_numbers(from: Vec<u16>) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(from.len())
+    for i in 0u64..from.len() { out.push(from[i]) }
+    out
+}
+
 pub fn Body.clone_body(b: Body) -> Body {
-    let sections = Vec.with_capacity<u16>(b.triangle_sections.len())
-    for i in 0u64..b.triangle_sections.len() { sections.push(b.triangle_sections[i]) }
+    let of_parts = Vec.with_capacity<Option<str>>(b.part_surfaces.len())
+    for i in 0u64..b.part_surfaces.len() {
+        if b.part_surfaces[i] is .Some(s) { of_parts.push(.Some(s.clone())) } else { of_parts.push(.None) }
+    }
+    let names = Vec.with_capacity<str>(b.surfaces.len())
+    for i in 0u64..b.surfaces.len() { names.push(b.surfaces[i].clone()) }
+    let uvs = Vec.with_capacity<[f32; 2]>(b.uvs.len())
+    for i in 0u64..b.uvs.len() { uvs.push(b.uvs[i]) }
     Body {
         kind: b.kind
         shape: b.shape.clone_shape()
@@ -201,8 +229,12 @@ pub fn Body.clone_body(b: Body) -> Body {
         can_sleep: b.can_sleep
         buoyancy: b.buoyancy
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
-        triangle_sections: move sections
+        part_surfaces: move of_parts
+        surfaces: move names
+        triangle_surfaces: duplicate_numbers(b.triangle_surfaces)
+        triangle_sections: duplicate_numbers(b.triangle_sections)
         separate_sections: b.separate_sections
+        uvs: move uvs
         frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
@@ -233,6 +265,7 @@ pub fn Body.canonicalize(mut b: Body) {
     b.linear_damping = zero_f32(b.linear_damping)
     b.angular_damping = zero_f32(b.angular_damping)
     b.buoyancy = zero_f32(b.buoyancy)
+    for i in 0u64..b.uvs.len() { b.uvs[i] = [zero_f32(b.uvs[i][0u64]), zero_f32(b.uvs[i][1u64])] }
     let shape = b.shape.canonical()
     b.shape = move shape
 }
@@ -489,6 +522,8 @@ pub struct Hit {
     pub part: Option<u16>
     /// The section of a mesh that the triangle belongs to
     pub section: Option<u32>
+    /// The place on the picture of a mesh with `uvs`
+    pub uv: Option<[f32; 2]>
 }
 
 pub fn Hit.clone_hit(h: Hit) -> Hit {
@@ -504,6 +539,7 @@ pub fn Hit.clone_hit(h: Hit) -> Hit {
         triangle: h.triangle
         part: h.part
         section: h.section
+        uv: h.uv
     }
 }
 
@@ -1391,17 +1427,39 @@ priv fn push_body_json(mut jb: JsonBuf, b: Body) {
         jb.push_raw(",\"surface\":")
         jb.push_str(sf)
     }
-    for i in 0u64..b.triangle_sections.len() {
-        jb.push_raw(if i == 0u64 { ",\"triangleSections\":[" } else { "," })
-        jb.push_u16(b.triangle_sections[i])
+    for i in 0u64..b.part_surfaces.len() {
+        jb.push_raw(if i == 0u64 { ",\"partSurfaces\":[" } else { "," })
+        if b.part_surfaces[i] is .Some(s) { jb.push_str(s) } else { jb.push_raw("null") }
     }
-    if !b.triangle_sections.is_empty() { jb.push_byte(93u8) }
+    if !b.part_surfaces.is_empty() { jb.push_byte(93u8) }
+    for i in 0u64..b.surfaces.len() {
+        jb.push_raw(if i == 0u64 { ",\"surfaces\":[" } else { "," })
+        jb.push_str(b.surfaces[i])
+    }
+    if !b.surfaces.is_empty() { jb.push_byte(93u8) }
+    push_numbers_json(mut jb, ",\"triangleSurfaces\":[", b.triangle_surfaces)
+    push_numbers_json(mut jb, ",\"triangleSections\":[", b.triangle_sections)
     if b.separate_sections { jb.push_raw(",\"separateSections\":true") }
+    for i in 0u64..b.uvs.len() {
+        jb.push_raw(if i == 0u64 { ",\"uvs\":[" } else { "," })
+        jb.push_f32_2(b.uvs[i])
+    }
+    if !b.uvs.is_empty() { jb.push_byte(93u8) }
     if b.frame is .Some(fr) {
         jb.push_raw(",\"frame\":")
         jb.push_str(fr)
     }
     jb.push_byte(125u8)
+}
+
+/// A list of whole numbers after its name, or nothing if there are none.
+priv fn push_numbers_json(mut jb: JsonBuf, begin: str, numbers: Vec<u16>) {
+    if numbers.is_empty() { return }
+    for i in 0u64..numbers.len() {
+        jb.push_raw(if i == 0u64 { begin } else { "," })
+        jb.push_u16(numbers[i])
+    }
+    jb.push_byte(93u8)
 }
 
 /// `[[version,[[[x,y,z],[x,y,z]],...]],...]`
@@ -1454,6 +1512,10 @@ priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
     if h.section is .Some(n) {
         jb.push_raw(",\"section\":")
         jb.push_u32(n)
+    }
+    if h.uv is .Some(at) {
+        jb.push_raw(",\"uv\":")
+        jb.push_f32_2(at)
     }
     jb.push_byte(125u8)
 }

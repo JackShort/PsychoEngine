@@ -112,7 +112,10 @@ priv fn Asked.meets(a: Asked, e: BodyEntry, place: u64) -> Option<Found> {
     } else {
         e.cast(a.shape, a.built, a.p, a.q, a.travel, a.led, a.keep, false)
     }
-    match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
+    let .Some(c) = cast else { return .None }
+    let found = Found.new(place, c, a.length)
+    found.led = a.led
+    .Some(found)
 }
 
 /// Whether the solid meets a body, without saying where.
@@ -178,17 +181,19 @@ struct Found {
     distance: f32
     depth: f32
     cast: CastHit
+    /// Whether the body was asked where this tick takes it
+    led: bool
 }
 
 /// For a list that is not full yet.
 priv fn Found.nothing() -> Found {
     let none = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 0.0 }
-    Found { place: NO_PLACE, distance: 0.0f32, depth: 0.0f32, cast: CastHit { fraction: 0.0, contact: none, feature: Feature.none() } }
+    Found { place: NO_PLACE, distance: 0.0f32, depth: 0.0f32, cast: CastHit { fraction: 0.0, contact: none, feature: Feature.none() }, led: false }
 }
 
 /// `length` is that of the whole way.
 fn Found.new(place: u64, cast: CastHit, length: f64) -> Found {
-    Found { place: place, distance: zero_f32((length * cast.fraction).to_f32()), depth: cast.depth(), cast: cast }
+    Found { place: place, distance: zero_f32((length * cast.fraction).to_f32()), depth: cast.depth(), cast: cast, led: false }
 }
 
 /// The nearer one comes first, then the deeper one, then the name.
@@ -205,6 +210,82 @@ fn Found.before(a: Found, b: Found, entries: [BodyEntry]) -> bool {
 /// The normal as a `Hit` tells it.
 fn Found.normal(f: Found) -> pe_math.DVec3 { vec3_d(arr_f32(f.cast.contact.n)) }
 
+/// What a body is made of at one of its faces or parts, 0xffffffff for none of them.
+fn Body.surface_at(b: Body, triangle: u32, part: u32) -> Option<str> {
+    let t = triangle.to_u64()
+    let p = part.to_u64()
+    if triangle != 0xffffffffu32 {
+        if t < b.triangle_surfaces.len() && b.triangle_surfaces[t] != NO_SURFACE {
+            return .Some(b.surfaces[b.triangle_surfaces[t].to_u64()].clone())
+        }
+    } else if p < b.part_surfaces.len() {
+        if b.part_surfaces[p] is .Some(s) { return .Some(s.clone()) }
+    }
+    if b.surface is .Some(s) { .Some(s.clone()) } else { .None }
+}
+
+/// The place on the picture at the point of a face that is nearest to `p`, in the axes of the body.
+@deterministic
+fn Body.uv_at(b: Body, triangle: u64, p: pe_math.DVec3) -> Option<[f32; 2]> {
+    let .Mesh { vertices, triangles } = b.shape else { return .None }
+    if triangle >= triangles.len() || b.uvs.is_empty() { return .None }
+    let i = triangles[triangle][0u64].to_u64()
+    let j = triangles[triangle][1u64].to_u64()
+    let k = triangles[triangle][2u64].to_u64()
+    let w = corner_shares(p, vec3_d(vertices[i]), vec3_d(vertices[j]), vec3_d(vertices[k]))
+    let out = [0.0f32, 0.0f32]
+    for n in 0u64..2u64 {
+        out[n] = zero_f32((b.uvs[i][n].to_f64() * w[0u64] + b.uvs[j][n].to_f64() * w[1u64] + b.uvs[k][n].to_f64() * w[2u64]).to_f32())
+    }
+    .Some(out)
+}
+
+/// How much each corner counts at the point of a triangle that is nearest to `p`. Together 1.
+@deterministic
+fn corner_shares(p: pe_math.DVec3, a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3) -> [f64; 3] {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return [1.0 - v, v, 0.0]
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return [1.0 - w, 0.0, w]
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return [0.0, 1.0 - w, w]
+    }
+
+    let all = va + vb + vc
+    if all <= 0.0 { return [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0] }
+    let part = 1.0 / all
+    let v = vb * part
+    let w = vc * part
+    [1.0 - v - w, v, w]
+}
+
 fn Found.hit(f: Found, entries: [BodyEntry], ground: Option<str>) -> Hit {
     let c = f.cast
     let hit = Hit {
@@ -220,6 +301,7 @@ fn Found.hit(f: Found, entries: [BodyEntry], ground: Option<str>) -> Hit {
         triangle: if c.feature.triangle == 0xffffffffu32 { .None } else { .Some(c.feature.triangle) }
         part: if c.feature.part == 0xffffffffu32 { .None } else { .Some(c.feature.part.to_u16()) }
         section: .None
+        uv: .None
     }
     if f.place == GROUND_PLACE {
         if ground is .Some(s) { hit.surface = .Some(s.clone()) }
@@ -227,8 +309,12 @@ fn Found.hit(f: Found, entries: [BodyEntry], ground: Option<str>) -> Hit {
     }
     hit.id = entries[f.place].id.clone()
     hit.sensor = entries[f.place].body.sensor
-    if entries[f.place].body.surface is .Some(s) { hit.surface = .Some(s.clone()) }
+    hit.surface = entries[f.place].body.surface_at(c.feature.triangle, c.feature.part)
     let t = c.feature.triangle.to_u64()
+    if !entries[f.place].body.uvs.is_empty() {
+        let (at, facing) = entries[f.place].stand(f.led)
+        hit.uv = entries[f.place].body.uv_at(t, facing.conjugate().mul_vec3(c.contact.on_b().sub(at)))
+    }
     if t < entries[f.place].body.triangle_sections.len() {
         hit.section = .Some(entries[f.place].body.triangle_sections[t].to_u32())
     }

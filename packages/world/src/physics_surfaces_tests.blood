@@ -1,0 +1,128 @@
+/// What a body is made of at each of its parts and faces, and the places on the picture of a mesh.
+namespace world
+
+/// A square on the ground of two faces, with a picture that runs once along each side.
+priv fn painted_square() -> Body {
+    let corners = Vec.new<[f32; 3]>()
+    corners.push([0.0f32, 0.0f32, 0.0f32])
+    corners.push([2.0f32, 0.0f32, 0.0f32])
+    corners.push([2.0f32, 0.0f32, 2.0f32])
+    corners.push([0.0f32, 0.0f32, 2.0f32])
+    let faces = Vec.new<[u16; 3]>()
+    faces.push([0u16, 2u16, 1u16])
+    faces.push([0u16, 3u16, 2u16])
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = .Mesh { vertices: move corners, triangles: move faces }
+    b.surface = .Some("stone")
+    b.surfaces.push("moss")
+    b.surfaces.push("wood")
+    b.triangle_surfaces.push(1u16)
+    b.triangle_surfaces.push(NO_SURFACE)
+    b.uvs.push([0.0f32, 0.0f32])
+    b.uvs.push([1.0f32, 0.0f32])
+    b.uvs.push([1.0f32, 1.0f32])
+    b.uvs.push([0.0f32, 1.0f32])
+    b
+}
+
+/// Two drums, one on the other. The upper one has a surface of its own.
+priv fn painted_drums() -> Body {
+    let parts = Vec.new<Shape>()
+    parts.push(.Cylinder { radius: 0.5f32, half_height: 0.5f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] })
+    parts.push(.Cylinder { radius: 0.5f32, half_height: 0.5f32, center: [0.0f32, 1.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] })
+    let b = Body.default()
+    b.shape = .Compound { parts: move parts }
+    b.surface = .Some("metal")
+    b.part_surfaces.push(.None)
+    b.part_surfaces.push(.Some("wood"))
+    b
+}
+
+priv fn surface_told(b: Body, triangle: u32, part: u32) -> str {
+    match b.surface_at(triangle, part) { .Some(s) => s, .None => "nothing".clone() }
+}
+
+priv fn surface_fault(b: Body) -> str {
+    match b.check_surfaces() { .Ok(_) => "none".clone(), .Err(why) => why }
+}
+
+test "a face or a part without a surface of its own has that of the body" {
+    let none = 0xffffffffu32
+    let square = painted_square()
+    assert surface_fault(square) == "none"
+    assert surface_told(square, 0u32, none) == "wood"
+    assert surface_told(square, 1u32, none) == "stone"
+    assert surface_told(square, none, none) == "stone"
+    let drums = painted_drums()
+    assert surface_fault(drums) == "none"
+    assert surface_told(drums, none, 0u32) == "metal"
+    assert surface_told(drums, none, 1u32) == "wood"
+    drums.surface = .None
+    assert surface_told(drums, none, 0u32) == "nothing"
+}
+
+test "a hit tells the place on the picture between the corners of a face" {
+    let square = painted_square()
+    assert square.uv_at(0u64, pe_math.DVec3.new(1.5, 0.0, 0.5)) is .Some(at) && at[0u64] == 0.75f32 && at[1u64] == 0.25f32
+    // Beside the face the nearest point of it counts: its corner, or a place on its edge
+    assert square.uv_at(1u64, pe_math.DVec3.new(-1.0, 3.0, 5.0)) is .Some(corner) && corner[0u64] == 0.0f32 && corner[1u64] == 1.0f32
+    assert square.uv_at(1u64, pe_math.DVec3.new(-1.0, 0.0, 0.5)) is .Some(edge) && edge[0u64] == 0.0f32 && edge[1u64] == 0.25f32
+    square.uvs.clear()
+    assert square.uv_at(0u64, pe_math.DVec3.new(1.5, 0.0, 0.5)) is .None
+}
+
+test "surfaces that main refuses are refused with its sentence" {
+    let b = painted_drums()
+    b.part_surfaces.clear()
+    b.part_surfaces.push(.None)
+    assert surface_fault(b) == "Body partSurfaces length (1) must match compound parts (2)"
+    b.part_surfaces.push(.Some("bad name"))
+    assert surface_fault(b) == "Invalid compound partSurfaces[1] identifier \"bad name\""
+    b.shape = .Sphere { radius: 0.5f32 }
+    assert surface_fault(b) == "Body partSurfaces requires a compound shape"
+    b.part_surfaces.clear()
+    b.surfaces.push("wood")
+    assert surface_fault(b) == "Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape"
+
+    let m = painted_square()
+    m.triangle_surfaces[0u64] = 2u16
+    assert surface_fault(m) == "Mesh triangleSurfaces[0] index 2 outside surfaces palette (2)"
+    m.triangle_surfaces.push(0u16)
+    assert surface_fault(m) == "Mesh triangleSurfaces length (3) must match triangles (2)"
+    m.triangle_surfaces.clear()
+    assert surface_fault(m) == "Mesh surfaces palette requires triangleSurfaces matching triangles"
+    m.surfaces.push("-moss")
+    assert surface_fault(m) == "Invalid mesh surfaces[2] identifier \"-moss\""
+    m.surfaces.clear()
+    m.uvs[3u64] = [0.0f32, 10001.0f32]
+    assert surface_fault(m) == "Mesh uvs must contain finite coordinates within ±10000"
+    m.uvs.push([0.0f32, 0.0f32])
+    assert surface_fault(m) == "Mesh uvs length (5) must match vertices (4)"
+}
+
+/// The body of a text, or none.
+priv fn painted_body(text: str, mut faults: Vec<Issue>) -> Option<Body> {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => return .None }
+    Body.from_json(move v, "b", mut faults)
+}
+
+test "surfaces and places on a picture are read as they are written" {
+    let faults = Vec.new<Issue>()
+    let low = "{\"type\":\"cylinder\",\"radius\":0.5,\"halfHeight\":0.5}"
+    let high = "{\"type\":\"cylinder\",\"radius\":0.5,\"halfHeight\":0.5,\"center\":[0,1,0]}"
+    let text = "{\"shape\":{\"type\":\"compound\",\"parts\":[${low},${high}]},\"partSurfaces\":[null,\"wood\"]}"
+    let .Some(b) = painted_body(text, mut faults) else { assert false; return }
+    assert faults.is_empty()
+    let w = Physics.default()
+    let stand: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert w.insert("drums", b, [0.0f32, 0.0f32, 0.0f32], stand) is .Ok(_)
+    assert w.insert("square", painted_square(), [9.0f32, 0.0f32, 0.0f32], stand) is .Ok(_)
+    let state = w.snapshot_json()
+    assert state.contains("\"partSurfaces\":[null,\"wood\"]")
+    assert state.contains(
+        "\"surface\":\"stone\",\"surfaces\":[\"moss\",\"wood\"],\"triangleSurfaces\":[1,65535],\"uvs\":[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]]",
+    )
+    assert painted_body("{\"partSurfaces\":[3]}", mut faults) is .None
+    assert faults.len() == 1u64 && faults[0u64].path == "b.partSurfaces[0]"
+}
