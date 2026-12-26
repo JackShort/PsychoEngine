@@ -15,6 +15,8 @@ pub struct Edit {
     places: std.Map<str, u64>
     /// Whether a copy of a prefab with children is in the scene.
     has_trees: bool
+    /// The ground of the game, once a command needs it.
+    ground: Option<world.Terrain>
 }
 
 /// An error of the files as the engine tells it.
@@ -57,6 +59,7 @@ pub fn Edit.open(move files: pe_project.ProjectFiles) -> Result<Edit, EngineFaul
         entities: move entities
         places: std.Map.new<str, u64>()
         has_trees
+        ground: .None
     }
     e.find_places()
     .Ok(move e)
@@ -64,7 +67,7 @@ pub fn Edit.open(move files: pe_project.ProjectFiles) -> Result<Edit, EngineFaul
 
 /// The files with every change in them.
 pub fn Edit.close(move e: Edit) -> Result<pe_project.ProjectFiles, EngineFault> {
-    let Edit { files, game, scene, scene_id, entities, places: _, has_trees: _ } = move e
+    let Edit { files, game, scene, scene_id, entities, places: _, has_trees: _, ground: _ } = move e
     set_member(mut scene, "entities", list_value(move entities))
     if files.set_json("game.json", game) is .Err(f) { return .Err(file_fault(f)) }
     if files.set_json(scene_path(scene_id), scene) is .Err(f) { return .Err(file_fault(f)) }
@@ -175,6 +178,62 @@ fn place_as(mut components: std.json.Value, op: std.json.Value) -> Result<(), En
     }
     set_member(mut components, "Transform", move place)
     .Ok(())
+}
+
+/// Reads the ground of the game, or takes the valley.
+fn Edit.find_ground(mut e: Edit) -> Result<(), EngineFault> {
+    if e.ground is .Some(_) { return .Ok(()) }
+    let text = match e.game.get_view("terrain") { .Some(t) if !t.is_null() => std.json.encode<std.json.Value>(t), _ => "" }
+    if text.is_empty() {
+        e.ground = .Some(world.Terrain.valley())
+        return .Ok(())
+    }
+    match move world.Terrain.from_text(text) {
+        .Ok(ground) => { e.ground = .Some(move ground) }
+        .Err(issues) => return .Err(EngineFault.new("invalid_request", "${issues[0u64].path} ${issues[0u64].message}"))
+    }
+    .Ok(())
+}
+
+/// How high the ground is, after [[Edit.find_ground]].
+priv fn Edit.ground_height(e: Edit, x: f32, z: f32) -> f32 {
+    match e.ground { .Some(ground) => ground.height(x, z), .None => 0.0f32 }
+}
+
+/// Where an entity is in the world. The height of one without a parent counts from the ground.
+priv fn Edit.world_matrix(e: Edit, id: str) -> Result<pe_math.Mat4, EngineFault> {
+    let at = e.place(id)?
+    let out = pe_math.Mat4.identity()
+    // No way up is longer than the scene, unless it is a loop
+    for _ in 0u64..e.entities.len() {
+        let place = object_value(PLACED)
+        if e.entities[at].get_view("components") is .Some(components) && components.get_view("Transform") is .Some(own) { overlay_json(mut place, own) }
+        let t = pe_math.Vec3.from_array(j_opt_f32_3(place, "translation", [0.0f32, 0.0f32, 0.0f32]))
+        let turn = pe_math.Quat.from_array(j_opt_f32_4(place, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])).normalize()
+        let scale = pe_math.Vec3.from_array(j_opt_f32_3(place, "scale", [1.0f32, 1.0f32, 1.0f32]))
+        let parent = j_opt_str(e.entities[at], "parent")
+        if parent is .None { t.y += e.ground_height(t.x, t.z) }
+        out = pe_math.Mat4.from_scale_rotation_translation(scale, turn, t).mul_mat4(out)
+        let .Some(above) = parent else { return .Ok(out) }
+        at = e.place(above)?
+    }
+    .Err(EngineFault.new("invalid_request", "the parents of '${id}' lead back to it"))
+}
+
+/// Gives an entity another parent, or none, and leaves it where it is in the world.
+fn Edit.reparent_in_place(mut e: Edit, id: str, parent: Option<str>) -> Result<(), EngineFault> {
+    e.find_ground()?
+    let m = e.world_matrix(id)?
+    if parent is .Some(above) {
+        let .Some(back) = interface.mat4_inverse(e.world_matrix(above)?) else {
+            return .Err(EngineFault.new("invalid_request", "'${above}' is too small to be a parent"))
+        }
+        m = back.mul_mat4(m)
+    }
+    let (scale, turn, t) = m.to_scale_rotation_translation()
+    if parent is .None { t.y -= e.ground_height(t.x, t.z) }
+    let place = world.Transform { translation: t.to_array(), rotation: turn.to_array(), scale: scale.to_array() }
+    e.put_place(id, place)
 }
 
 /// Gives an entity this place. What else its file says about the place stays.

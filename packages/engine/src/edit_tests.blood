@@ -174,6 +174,29 @@ test "a new entity has a whole place, and components of the game stand in their 
     }
 }
 
+/// Whether an entity is at this place in its parent, to a tenth of a millimetre.
+priv fn is_at(p: pe_project.ProjectFiles, id: str, x: f32, y: f32, z: f32) -> bool {
+    let at = j_opt_f32_3(object_value(in_scene(p, id, "Transform")), "translation", [1.0e9f32, 0.0f32, 0.0f32])
+    std.f32.abs(at[0u64] - x) < 1.0e-4f32 && std.f32.abs(at[1u64] - y) < 1.0e-4f32 && std.f32.abs(at[2u64] - z) < 1.0e-4f32
+}
+
+test "an entity can get another parent and stay where it is" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        // The arm is turned by a quarter, so its x axis is -z of the world. The ground rises to 3
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"terrain\",\"value\":{\"form\":\"flat\",\"elevation\":3}},{\"op\":\"create\",\"id\":\"arm\",\"at\":[10,1,0],\"rotation\":[0,0.70710678,0,0.70710678]},{\"op\":\"create\",\"id\":\"hand\",\"parent\":\"arm\",\"at\":[0,1,0]},{\"op\":\"create\",\"id\":\"cup\",\"at\":[10,2.5,-2],\"scale\":[2,2,2]}]") == ""
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"cup\",\"parent\":\"hand\",\"preserveWorld\":true}]") == ""
+        assert is_at(p, "cup", 2.0f32, 0.5f32, 0.0f32) && value_at(p, "scenes/main.scene.json", "entities/cup/parent") == "\"hand\""
+        let scale = j_opt_f32_3(object_value(in_scene(p, "cup", "Transform")), "scale", [0.0f32, 0.0f32, 0.0f32])
+        assert std.f32.abs(scale[0u64] - 2.0f32) < 1.0e-4f32
+        // And back to the ground, which another command has lowered in the same batch
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"terrain.elevation\",\"value\":1},{\"op\":\"reparent\",\"entity\":\"cup\",\"preserveWorld\":true}]") == ""
+        assert is_at(p, "cup", 10.0f32, 2.5f32, -2.0f32) && value_at(p, "scenes/main.scene.json", "entities/cup/parent") == ""
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"arm\",\"parent\":\"hand\",\"preserveWorld\":true}]").contains("leads back to itself")
+        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"arm\",\"parent\":\"nobody\",\"preserveWorld\":true}]").contains("unknown entity 'nobody'")
+    }
+}
+
 test "a family is copied and removed together" {
     provide { std.sys.SystemFs } {
         let .Some(p) = yard() else { assert false; return }
@@ -223,7 +246,6 @@ test "a changed or removed part of a copy is noted" {
         let door = "{\"tree\":{\"components\":{},\"children\":{\"leaf\":{\"components\":{\"Light\":{\"color\":\"#ffffff\",\"radius\":4,\"lumens\":100}}}}}}"
         let scene = file_text_of(p, "scenes/main.scene.json").replace("\"prefabs\": {}", "\"prefabs\": {\"door\": ${door}}, \"instances\": {\"d\": {\"prefab\": \"door\", \"original\": {}, \"nodes\": {\"leaf\": \"bell\"}, \"originals\": {\"leaf\": {\"components\": {\"Light\": {\"color\": \"#ffffff\", \"radius\": 4, \"lumens\": 100}}}}}}")
         assert p.set_text("scenes/main.scene.json", move scene) is .Ok(_)
-        assert run_ops(mut p, "[{\"op\":\"reparent\",\"entity\":\"bell\",\"preserveWorld\":true}]").contains("not_ported")
         assert value_at(p, "scenes/main.scene.json", "prefabs/door") == door
         assert run_ops(mut p, "[{\"op\":\"component.set\",\"entity\":\"bell\",\"component\":\"Light\",\"value\":{\"color\":\"#ffffff\",\"radius\":7,\"lumens\":100}}]") == ""
         assert value_at(p, "scenes/main.scene.json", "instances/d/overrides/leaf/Light") == "{\"radius\":7}"
