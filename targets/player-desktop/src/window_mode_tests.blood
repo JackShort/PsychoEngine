@@ -1,0 +1,97 @@
+/// The modes of a window without a window.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+priv const MODE_TEST_MS: u64 = 1000000u64
+
+test "the modes keep their names, and others are no modes" {
+    let all: [WindowMode; 3] = [.Windowed, .Borderless, .Fullscreen]
+    for i in 0u64..3u64 {
+        assert WindowMode.parse(all[i].name()) == .Some(all[i])
+        assert WindowMode.of_code(all[i].code()) == all[i]
+    }
+    assert WindowMode.parse("exclusive") is .None && WindowMode.parse("") is .None
+}
+
+test "the way from one full screen to the other leads through the window" {
+    assert WindowMode.Borderless.step_to(.Fullscreen) == .Windowed
+    assert WindowMode.Fullscreen.step_to(.Borderless) == .Windowed
+    assert WindowMode.Windowed.step_to(.Fullscreen) == .Fullscreen
+    assert WindowMode.Borderless.step_to(.Borderless) == .Borderless
+
+    let s = ModeSwitch.new(.Borderless, true)
+    assert s.request(.Fullscreen, 0u64) == .Some(.Windowed)
+    assert s.mode == .Borderless && s.pending() == .Some(.Fullscreen)
+    // Nothing is to be seen yet, and then the first step is.
+    assert s.look(.Borderless, 5u64, false, true) is .None
+    assert s.look(.Windowed, 9u64, false, true) == .Some(.Fullscreen)
+    assert s.mode == .Windowed && s.pending() == .Some(.Fullscreen)
+    assert s.look(.Fullscreen, 12u64, false, false) is .None
+    assert s.mode == .Fullscreen && s.pending() is .None && s.error.is_empty()
+}
+
+test "of several wishes the last one counts" {
+    let s = ModeSwitch.new(.Windowed, true)
+    assert s.request(.Fullscreen, 0u64) == .Some(.Fullscreen)
+    assert s.request(.Borderless, 1u64) is .None
+    assert s.request(.Windowed, 2u64) is .None
+    assert s.toggled() is .None
+    assert s.look(.Fullscreen, 3u64, false, false) == .Some(.Windowed)
+    assert s.look(.Windowed, 4u64, false, true) is .None
+    assert s.mode == .Windowed && s.pending() is .None
+}
+
+test "a change that never comes ends with a reason, and the mode is the one that can be seen" {
+    let s = ModeSwitch.new(.Windowed, true)
+    let _ = s.request(.Fullscreen, 0u64)
+    assert s.look(.Windowed, 4999u64 * MODE_TEST_MS, false, true) is .None
+    assert s.pending() == .Some(.Fullscreen)
+    assert s.look(.Windowed, 5000u64 * MODE_TEST_MS, false, true) is .None
+    assert s.pending() is .None && s.mode == .Windowed
+    std.test.assert_eq("reason", s.error, "Window change timed out")
+
+    assert s.request(.Borderless, 1u64) == .Some(.Borderless)
+    assert s.error.is_empty()
+    s.refused("no")
+    assert s.pending() is .None && s.error == "no" && s.mode == .Windowed
+}
+
+test "the buttons of a window change the mode too" {
+    let s = ModeSwitch.new(.Windowed, false)
+    s.error = "old"
+    assert s.look(.Windowed, 1u64, false, true) is .None
+    assert s.error == "old"
+    assert s.look(.Borderless, 2u64, false, false) is .None
+    assert s.mode == .Borderless && s.error.is_empty()
+}
+
+test "a screen that no game can have for itself refuses that, and F11 fills it" {
+    let s = ModeSwitch.new(.Windowed, false)
+    assert s.request(.Fullscreen, 0u64) is .None
+    assert !s.error.is_empty() && s.pending() is .None
+    assert s.toggled() == .Some(.Borderless)
+    s.has_fullscreen = true
+    assert s.toggled() == .Some(.Fullscreen)
+    s.mode = .Borderless
+    assert s.toggled() == .Some(.Windowed)
+}
+
+test "a Mac has to rest before its next step" {
+    let s = ModeSwitch.new(.Fullscreen, true)
+    assert s.request(.Borderless, 0u64) == .Some(.Windowed)
+    // It says that it is a window while the title bar is not back yet.
+    assert s.look(.Windowed, 900u64 * MODE_TEST_MS, true, false) is .None
+    assert s.look(.Windowed, 1000u64 * MODE_TEST_MS, true, true) is .None
+    assert s.mode == .Fullscreen
+    assert s.look(.Windowed, 1700u64 * MODE_TEST_MS, true, true) == .Some(.Borderless)
+    assert s.look(.Borderless, 1701u64 * MODE_TEST_MS, true, false) is .None
+    assert s.mode == .Borderless && s.pending() is .None
+}
+
+test "Enter alone stays a key of the game" {
+    let (alt, control, shift) = (pe.ffi.sdl3.MOD_ALT, pe.ffi.sdl3.MOD_CTRL, pe.ffi.sdl3.MOD_SHIFT)
+    assert is_mode_shortcut("F11", 0u32) && is_mode_shortcut("Enter", alt)
+    assert !is_mode_shortcut("Enter", 0u32) && !is_mode_shortcut("Enter", alt | control)
+    assert !is_mode_shortcut("F11", shift) && !is_mode_shortcut("F11", alt)
+}

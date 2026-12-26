@@ -28,6 +28,7 @@ extern "C" {
 #define PE_SDL_WIN_BORDERLESS        (1u << 5)
 #define PE_SDL_WIN_FULLSCREEN        (1u << 6)
 #define PE_SDL_WIN_NOT_FOCUSABLE     (1u << 7)
+#define PE_SDL_WIN_FITS              (1u << 8) /* never larger than the free part of the screen */
 
 /* Native surface handle kinds. */
 #define PE_SDL_SURFACE_NONE    0u
@@ -74,6 +75,7 @@ extern "C" {
 #define PE_SDL_EV_FINGER_CANCEL      24u
 #define PE_SDL_EV_DROP_FILE          25u
 #define PE_SDL_EV_AUDIO_DEV_REMOVED  26u
+#define PE_SDL_EV_WIN_DISPLAY_CHANGED 27u
 
 /* Modifier bitmask in PeSdlEvent.mods. */
 #define PE_SDL_MOD_SHIFT   (1u << 0)
@@ -193,14 +195,19 @@ int32_t  pe_sdl_version(void);
 uint32_t pe_sdl_was_initialized(void);
 int32_t  pe_sdl_init(uint32_t flags);
 void     pe_sdl_quit(void);
+/* Why the last call failed, in the words of SDL. Answers the whole length, whatever fits. */
+uint64_t pe_sdl_last_error(uint8_t *out, size_t out_cap);
 void     pe_sdl_layout_report(PeSdlLayoutReport *out);
 
 /* Window & Native Surface Handles */
+/* The size is one in pixels of a page: a screen with a scale of 150% makes it half as large again. */
 uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size_t title_len, uint32_t flags);
 void     pe_sdl_window_destroy(uint64_t win_id);
 int32_t  pe_sdl_window_surface_handles(uint64_t win_id, PeSdlSurfaceHandles *out);
 int32_t  pe_sdl_window_state(uint64_t win_id, PeSdlWindowState *out);
 int32_t  pe_sdl_window_hdr_info(uint64_t win_id, PeSdlHdrInfo *out);
+/* Whether PE_SDL_MODE_FULLSCREEN is there on the screen where the window is */
+uint32_t pe_sdl_window_has_fullscreen(uint64_t win_id);
 int32_t  pe_sdl_window_set_mode(uint64_t win_id, uint32_t mode);
 int32_t  pe_sdl_window_set_cursor_mode(uint64_t win_id, uint32_t mode);
 int32_t  pe_sdl_window_set_ime(uint64_t win_id, uint32_t enabled);
@@ -211,7 +218,8 @@ int32_t  pe_sdl_window_set_icon_rgba(uint64_t win_id, const uint8_t *rgba, size_
 void     pe_sdl_window_minimize(uint64_t win_id);
 
 /* Event Pump & System Termination */
-/* After PE_SDL_EV_TERMINATING save, exit the program, and fetch no more events: on Windows the system
+/* A text of more than 64 bytes comes in several events of its kind. All but the last have id_b 1.
+ * After PE_SDL_EV_TERMINATING save, exit the program, and fetch no more events: on Windows the system
  * waits for that. */
 uint32_t pe_sdl_poll_events(PeSdlEvent *out, size_t out_cap, int32_t wait_ms);
 uint32_t pe_sdl_is_system_ending(void);

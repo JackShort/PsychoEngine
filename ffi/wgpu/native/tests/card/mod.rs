@@ -5,6 +5,12 @@ use std::{path::Path, ptr::null, sync::Once};
 /// where this computer has no card for it. `software` draws without a card. The first call of a program says where
 /// compiled shaders are kept, or `off`: never in the folder of the player's games.
 pub fn open(backend: u32, software: bool, cache: &Path) -> u64 {
+    open_in(backend, (0, 0, 0), software, cache)
+}
+
+/// The same in a window, given as its kind and its two handles. It has to outlive the context.
+#[allow(dead_code)]
+pub fn open_in(backend: u32, window: (u32, u64, u64), software: bool, cache: &Path) -> u64 {
     static CACHE: Once = Once::new();
     CACHE.call_once(|| {
         if cfg!(windows) {
@@ -12,6 +18,6 @@ pub fn open(backend: u32, software: bool, cache: &Path) -> u64 {
             unsafe { std::env::set_var("PSYCHOENGINE_SHADER_CACHE", cache) };
         }
     });
-    // SAFETY: there is no path and no window.
-    unsafe { pe_wgpu::pe_wgpu_context_create(backend, 0, 0, null(), 0, 0, 0, 0, software.into(), 0, 0) }
+    // SAFETY: there is no path, and the caller keeps the window.
+    unsafe { pe_wgpu::pe_wgpu_context_create(backend, 0, 0, null(), 0, window.0, window.1, window.2, software.into(), 0, 0) }
 }

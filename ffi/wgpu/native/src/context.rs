@@ -46,6 +46,18 @@ pub struct Window {
     pub image: Option<(w::Texture, w::TextureView)>,
 }
 
+/// Whether there is an image of the window to draw into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Image {
+    Ready = 0,
+    /// Nobody would see it, or the screen is not done with the last ones. Try again later.
+    NotNow = 1,
+    /// The window has another size or place by now and wants to be configured again.
+    Outdated = 2,
+    /// Only a new context helps.
+    Gone = 3,
+}
+
 #[derive(Default)]
 pub struct Errors {
     pub last: String,
@@ -330,18 +342,41 @@ impl Context {
 
     /// The image that this frame shows, taken from the window by the first who asks.
     pub fn window_view(&self) -> Option<w::TextureView> {
-        let mut window = self.window.lock().unwrap();
+        self.take_image();
+        let window = self.window.lock().unwrap();
         if window.surface.is_none() {
             return window.image.as_ref().map(|(_, view)| view.clone());
         }
-        if window.current.is_none() && window.configured {
-            use w::CurrentSurfaceTexture as C;
-            if let C::Success(image) | C::Suboptimal(image) = window.surface.as_ref()?.get_current_texture() {
+        window.current.as_ref().map(|(_, view)| view.clone())
+    }
+
+    /// Takes the image for the next frame from the window, unless this frame has one.
+    /// Waits for the screen as long as wgpu does, a second at most.
+    pub fn take_image(&self) -> Image {
+        if self.is_lost() {
+            return Image::Gone;
+        }
+        let mut window = self.window.lock().unwrap();
+        let Some(surface) = &window.surface else {
+            return if window.image.is_some() { Image::Ready } else { Image::Outdated };
+        };
+        if window.current.is_some() {
+            return Image::Ready;
+        }
+        if !window.configured {
+            return Image::Outdated;
+        }
+        use w::CurrentSurfaceTexture as C;
+        match surface.get_current_texture() {
+            C::Success(image) | C::Suboptimal(image) => {
                 let view = image.texture.create_view(&Default::default());
                 window.current = Some((image, view));
+                Image::Ready
             }
+            C::Timeout | C::Occluded => Image::NotNow,
+            C::Outdated => Image::Outdated,
+            C::Lost | C::Validation => Image::Gone,
         }
-        window.current.as_ref().map(|(_, view)| view.clone())
     }
 
     pub fn present(&self) -> bool {

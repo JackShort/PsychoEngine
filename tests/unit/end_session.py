@@ -20,6 +20,21 @@ LOGOFF = 0x80000000
 READY = sys.platform == "win32" and shutil.which("cl") and (SDL / "include/SDL3/SDL.h").is_file()
 
 
+def build_with_sdl(source, folder, name):
+    """A program from a file of this folder and the window code of the desktop player, with the SDL that it needs."""
+    lib = SDL / "lib" if (SDL / "lib/SDL3.lib").is_file() else SDL / "lib/x64"
+    shutil.copy(lib / "SDL3.dll", folder)
+    c = ROOT / "ffi/sdl3/c"
+    built = subprocess.run(
+        ["cl", "/nologo", "/std:clatest", "/experimental:c11atomics", "/utf-8", "/W3", "/WX", "/wd4819", "/O2",
+         "/DWIN32_LEAN_AND_MEAN", "/DUNICODE", "/D_UNICODE", "/D_CRT_SECURE_NO_WARNINGS", f"/I{c}", f"/I{SDL / 'include'}",
+         ROOT / "tests/unit" / source, c / "pe_sdl3_shim.c", c / "win_helpers.c", f"/Fe:{name}",
+         "/link", lib / "SDL3.lib", "user32.lib", "gdi32.lib", "kernel32.lib"],
+        cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120)
+    if built.returncode:
+        raise AssertionError(built.stdout)
+
+
 @unittest.skipUnless(READY, "needs Windows, cl and the SDL of scripts/native_libraries.py")
 class EndSession(unittest.TestCase):
     @classmethod
@@ -29,17 +44,7 @@ class EndSession(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.folder = Path(temp.name)
-        lib = SDL / "lib" if (SDL / "lib/SDL3.lib").is_file() else SDL / "lib/x64"
-        shutil.copy(lib / "SDL3.dll", cls.folder)
-        c = ROOT / "ffi/sdl3/c"
-        built = subprocess.run(
-            ["cl", "/nologo", "/std:clatest", "/experimental:c11atomics", "/utf-8", "/W3", "/WX", "/wd4819", "/O2",
-             "/DWIN32_LEAN_AND_MEAN", "/DUNICODE", "/D_UNICODE", "/D_CRT_SECURE_NO_WARNINGS", f"/I{c}", f"/I{SDL / 'include'}",
-             ROOT / "tests/unit/end_session.c", c / "pe_sdl3_shim.c", c / "win_helpers.c", "/Fe:game.exe",
-             "/link", lib / "SDL3.lib", "user32.lib", "gdi32.lib", "kernel32.lib"],
-            cwd=cls.folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120)
-        if built.returncode:
-            raise AssertionError(built.stdout)
+        build_with_sdl("end_session.c", cls.folder, "game.exe")
         cls.user = ctypes.WinDLL("user32", use_last_error=True)
         cls.user.SendMessageTimeoutW.argtypes = [
             wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
