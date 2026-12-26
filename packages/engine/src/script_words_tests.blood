@@ -1,0 +1,42 @@
+namespace engine
+
+/// What a script says, each text with the function that gets it.
+priv fn words_said(source: str) -> str {
+    let words = script_words(source)
+    let out = Vec.new<str>()
+    for i in 0u64..words.len() { out.push("${words[i].given_to}:${shown_name(words[i].text)}") }
+    std.text.join(out, " ")
+}
+
+test "the texts of a script are found with the functions that get them" {
+    std.test.assert_eq("calls", words_said(r##"f.pressed("jump"); f.input_of(1u32, "fire"); f.sound( "bell", loud(2)); say(x, "no")"##), "pressed:jump input_of:fire sound:bell :no")
+    std.test.assert_eq("comments", words_said("// f.sound(\"a\")\n/* \"b\" */ f.sound(\"c\") // \"d\""), "sound:c")
+    std.test.assert_eq("signs", words_said("if c == '\"' { f.sound(\"a\") }"), "sound:a")
+    std.test.assert_eq("raw", words_said("f.sound(r#\"a\"b\"#) + r\"c\""), "sound:a\"b :c")
+    std.test.assert_eq("parts", words_said(r##"f.sound("step-${name(f, "x")}"); "$n-hit"; "$$5"; "\u{41}b""##), "sound:step-* :*-hit :$5 :*b")
+    // One without an end takes the rest and does no harm
+    std.test.assert_eq("open", words_said("f.sound(\"bell"), "sound:bell")
+}
+
+priv fn cues_said(source: str) -> str {
+    let cues = script_cues(script_words(source))
+    let out = Vec.new<str>()
+    for i in 0u64..cues.len() { out.push(shown_name(cues[i])) }
+    std.text.join(out, " ")
+}
+
+test "a script names its sounds in calls and in the JSON that it writes" {
+    std.test.assert_eq("call", cues_said(r##"f.sound("bell"); SoundCall.new("horn"); Thing.new("hat"); f.pressed("jump")"##), "bell horn")
+    std.test.assert_eq("json", cues_said(r##"out.push_str("{\"cue\": \"boom\",\"sounds\":[\"make\", \"frame\"],\"hat\":[\"red\"]}")"##), "boom frame make")
+    // Nothing is known about a name that comes whole from a value, or that goes on elsewhere
+    std.test.assert_eq("open", cues_said(r##""{\"cue\":\"${cue}\"}"; "{\"cue\":\""; "{\"sounds\":[{\"gain\":1}]}""##), "")
+    std.test.assert_eq("built", cues_said(r##""{\"cue\":\"hit-${kind}\"}""##), "hit-*")
+}
+
+test "a name with an unknown part stands for all that it can become" {
+    let words = script_words(r##"f.sound("step-${ground}-soft")"##)
+    let said = words[0u64].text.clone()
+    assert may_mean(said, "step-grass-soft") && may_mean(said, "step--soft")
+    assert !may_mean(said, "step-soft") && !may_mean(said, "step-grass") && !may_mean(said, "a-step-grass-soft")
+    assert may_mean("bell", "bell") && !may_mean("bell", "bells")
+}

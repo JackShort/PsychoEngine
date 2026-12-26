@@ -1,0 +1,222 @@
+/// The texts in a script, to see which sounds and controls it names without running it. A part of a
+/// name that is only known when the script runs stands for any text, so a name is never taken for
+/// narrower than it is.
+namespace engine
+
+/// Stands in a text for such a part.
+priv const GAP: u8 = 1u8
+
+/// A text of a script, and the function that gets it first, such as `sound` for `f.sound("bell")`.
+/// That is empty for all other texts.
+struct ScriptWord {
+    given_to: str
+    text: str
+}
+
+/// All texts outside comments, in their order.
+fn script_words(source: str) -> Vec<ScriptWord> {
+    let b: [u8] = source
+    let at = |i: u64| -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+    let out = Vec.new<ScriptWord>()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let next = at(i + 1u64)
+        if c == '/' && next == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2u64
+            while i < b.len() && !(b[i] == '*' && at(i + 1u64) == '/') { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == '\'' {
+            let end = if next == '\\' { i + 3u64 } else { i + 2u64 }
+            if at(end) == '\'' { i = end + 1u64; continue }
+        }
+        if c == '"' {
+            let text = std.bytes.Bytes.new()
+            let end = read_text(b, i + 1u64, mut text)
+            out.push(ScriptWord { given_to: function_before(b, i), text: text.into_str_lossy() })
+            i = end
+            continue
+        }
+        if c == 'r' && (next == '"' || next == '#') && (i == 0u64 || !is_word_part(b[i - 1u64])) {
+            let marks = 0u64
+            while at(i + 1u64 + marks) == '#' { marks += 1u64 }
+            if at(i + 1u64 + marks) == '"' {
+                let from = i + 2u64 + marks
+                let end = raw_text_end(b, from, marks)
+                out.push(ScriptWord { given_to: function_before(b, i), text: std.text.from_utf8_lossy(b[from..end]) })
+                i = end + 1u64 + marks
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_word_part(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Where a raw text ends: at the quote with as many marks behind it as before it.
+priv fn raw_text_end(b: [u8], from: u64, marks: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == '"' {
+            let n = 0u64
+            while n < marks && i + 1u64 + n < b.len() && b[i + 1u64 + n] == '#' { n += 1u64 }
+            if n == marks { return i }
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// Reads a text whose quote is before `from`, and gives the place behind it.
+priv fn read_text(b: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+        if c == '"' { return i + 1u64 }
+        if c == '\\' {
+            if next == 'u' {
+                out.push_byte(GAP)
+                while i < b.len() && b[i] != '}' && b[i] != '"' { i += 1u64 }
+                if i < b.len() && b[i] == '}' { i += 1u64 }
+                continue
+            }
+            out.push_byte(if next == 'n' { '\n' } else if next == 't' { '\t' } else { next })
+            i += 2u64
+            continue
+        }
+        if c == '$' && next == '$' { out.push_byte('$'); i += 2u64; continue }
+        if c == '$' && next == '{' { out.push_byte(GAP); i = value_end(b, i + 2u64); continue }
+        if c == '$' && is_word_part(next) {
+            out.push_byte(GAP)
+            i += 1u64
+            while i < b.len() && is_word_part(b[i]) { i += 1u64 }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The place behind the brace that ends a value in a text.
+priv fn value_end(b: [u8], from: u64) -> u64 {
+    let deep = 1u64
+    let i = from
+    while i < b.len() {
+        if b[i] == '"' {
+            let inner = std.bytes.Bytes.new()
+            i = read_text(b, i + 1u64, mut inner)
+            continue
+        }
+        if b[i] == '{' { deep += 1u64 }
+        if b[i] == '}' {
+            deep -= 1u64
+            if deep == 0u64 { return i + 1u64 }
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The last name before the bracket that a text stands behind. In `f.pressed_of(1, "jump")` the text is
+/// the second, after the seat.
+priv fn function_before(b: [u8], quote: u64) -> str {
+    let i = quote
+    while i > 0u64 && (b[i - 1u64] == ' ' || b[i - 1u64] == '\n') { i -= 1u64 }
+    let second = i > 0u64 && b[i - 1u64] == ','
+    if second {
+        i -= 1u64
+        while i > 0u64 && (is_word_part(b[i - 1u64]) || b[i - 1u64] == '.' || b[i - 1u64] == ' ') { i -= 1u64 }
+    }
+    if i == 0u64 || b[i - 1u64] != '(' { return "" }
+    let end = i - 1u64
+    let start = end
+    while start > 0u64 && is_word_part(b[start - 1u64]) { start -= 1u64 }
+    let name = std.text.from_utf8_lossy(b[start..end])
+    if name == "new" && std.text.from_utf8_lossy(b[0u64..start]).ends_with("SoundCall.") { return "sound" }
+    if second != name.ends_with("_of") { return "" }
+    name
+}
+
+/// The sounds that a script names: what `sound(…)` gets, and in the JSON that it writes each `"cue":"…"`
+/// and the names in `"sounds":["…"]`.
+fn script_cues(words: Vec<ScriptWord>) -> Vec<str> {
+    let found = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..words.len() {
+        if words[i].given_to == "sound" { note_cue(mut found, words[i].text) }
+        for mark in ["\"cue\":", "\"sounds\":["] { cues_in_json(words[i].text, mark, mut found) }
+    }
+    found.keys_cloned()
+}
+
+priv fn cues_in_json(text: str, mark: str, mut found: pe_codec.SortedMap<bool>) {
+    let b: [u8] = text
+    let from = 0u64
+    loop {
+        let .Some(there) = (try text[from..].find(mark)).ok() else { return }
+        from = from + there + mark.len()
+        loop {
+            // What is no text ends the list
+            while from < b.len() && (b[from] == ' ' || b[from] == ',') { from += 1u64 }
+            if from >= b.len() || b[from] != '"' { break }
+            let end = from + 1u64
+            while end < b.len() && b[end] != '"' { end += 1u64 }
+            // Without its end it goes on in another text
+            if end >= b.len() { return }
+            note_cue(mut found, text[(from + 1u64)..end])
+            from = end + 1u64
+            if !mark.ends_with("[") { break }
+        }
+    }
+}
+
+/// Nothing is known about a name without any text of its own, and one with other signs is no name.
+priv fn note_cue(mut found: pe_codec.SortedMap<bool>, said: str) {
+    let b: [u8] = said
+    let whole = std.bytes.Bytes.with_capacity(b.len())
+    let known = false
+    for i in 0u64..b.len() {
+        if b[i] != GAP { known = true }
+        whole.push_byte(if b[i] == GAP { 'a' } else { b[i] })
+    }
+    if known && world.valid_id(whole.into_str_lossy()) { let _ = found.insert(said.clone(), true) }
+}
+
+fn has_gap(said: str) -> bool {
+    let b: [u8] = said
+    for i in 0u64..b.len() { if b[i] == GAP { return true } }
+    false
+}
+
+/// Whether a script can mean `name` with what it says.
+fn may_mean(said: str, name: str) -> bool {
+    if !has_gap(said) { return said == name }
+    let b: [u8] = said
+    let n: [u8] = name
+    let head = 0u64
+    while b[head] != GAP { head += 1u64 }
+    let tail = b.len()
+    while b[tail - 1u64] != GAP { tail -= 1u64 }
+    let rest = b.len() - tail
+    if n.len() < head + rest { return false }
+    std.bytes.starts_with(n, b[0u64..head]) && std.bytes.starts_with(n[(n.len() - rest)..n.len()], b[tail..b.len()])
+}
+
+/// A name for people, with `*` for what is not known.
+fn shown_name(said: str) -> str {
+    let b: [u8] = said
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        if b[i] != GAP { out.push_byte(b[i]) } else if i == 0u64 || b[i - 1u64] != GAP { out.push_byte('*') }
+    }
+    out.into_str_lossy()
+}
