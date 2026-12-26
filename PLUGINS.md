@@ -111,24 +111,19 @@ pub struct WaveParamsGpu {
 
 ### Native `--plugins=...` pruning (`pe build --custom`)
 
-[`targets/pe/src/custom_build.blood`](targets/pe/src/custom_build.blood) (391 LOC) retires the legacy 2,735-LOC Rust `custom_build.rs` Cargo wrapper generator with native Venom plugin pruning:
-
 ```sh
-# Auto-detect enabled plugins from game.json and emit/compile a pruned web player
-./pe build --custom ./my-game --target web --output ./dist/custom-web --compile --release
+# A desktop player with the plugins that game.json names and one that comes with the game
+./pe build --custom ./my-game --target desktop --add-plugin my-plugin=/abs/path/to/my-plugin --output ./dist/player --release --compile
 
-# Explicitly select plugins (transitive required_deps resolved automatically, e.g. modeler -> importers,pcg)
-./pe build --custom --target desktop --plugins ocean,atmosphere,ui --output ./dist/custom-desktop --compile --release
-
-# Link a third-party Venom plugin package alongside stock plugins
-./pe build --custom ./my-game --target pe --add-plugin my-plugin=/abs/path/to/my-plugin --output ./dist/custom-pe --compile --release
-
-# Minimal core target with zero first-party plugins (or all target-supported plugins)
-./pe build --custom --target web --no-plugins --output ./dist/core-web --compile --release
-./pe build --custom --target web --all-plugins --output ./dist/full-web --compile --release
+# Choose the engine's plugins by hand (what they depend on comes along)
+./pe build --custom --target desktop --plugins ocean,atmosphere --output ./dist/player --release
 ```
 
-`plan_custom_build` computes the bitmask `PluginFilter` + transitive `required_deps` closure, strips author-only plugins from `web` and `desktop` targets, emits a minimal `package.blood`, target entry (`src/lib.blood` or `src/main.blood`), and `custom-build.json` receipt, and invokes `venom build <pkg> --release --fp-strict` (plus `--target wasm32 --opt z` for `web`) with `--remap-path-prefix` path sanitization (`targets/pe/src/fork.blood`) so release binaries contain zero host machine paths.
+The output is a workspace that can be built by itself: a small program, copies of the engine's packages that it needs, and the plugins. `custom-build.json` says what became of each plugin. **The player opens no window yet.** `player --about` names its plugins, and `player --check PROJECT` reads a project and starts them. `--force` replaces an older player and nothing else.
+
+`--target web` and `--target pe` only write a manifest and the list of the plugins so far. `--compile` and `--add-plugin` are errors there.
+
+**A plugin of your own** is a package with two types: `SimState`, and `Sim<O>`, which implements `world.WorldPlugin<SimState, O>`. Its hooks get the project, the ground, the physics, the poses and the services of the other plugins ([`plugin_contract.blood`](packages/world/src/plugin_contract.blood)). [`tests/fixtures/stand-in-units`](tests/fixtures/stand-in-units) is a whole one. A game turns it on in `game.pluginConfigs` by its ID, and a player without that plugin refuses the game. The engine's own plugins do not have this contract yet, so a player lists them under `notInWorld`.
 
 ### Static registration across the 3 Venom assembly targets
 
