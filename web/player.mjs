@@ -892,7 +892,7 @@ export function createGpuDriver(device, options = {}) {
         case OP.CREATE_COMPUTE_PIPELINE: {
           const id = cmds[ip + 1], layoutId = cmds[ip + 2], shaderId = cmds[ip + 3]
           const entryPoint = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          const asyncFlag = cmds[ip + 6]
+          const asyncFlag = cmds[ip + 6] & 1
           const desc = {
             layout: layoutId === 0 ? 'auto' : resources.get(layoutId),
             compute: { module: resources.get(shaderId), entryPoint },

@@ -2,6 +2,7 @@
 // and ground marks. Write RGB only, preserving the distance carried by the composite
 // for temporal rejection and focus.
 struct Sprite {pos:vec4f, color:vec4f, shape:vec4f}
+// Those that are there, as particle_gather.wgsl put them together.
 @group(0) @binding(1) var<storage,read> batch:array<Sprite>;
 @group(0) @binding(2) var opaque:texture_depth_2d;
 @group(0) @binding(3) var grain:texture_2d<f32>;
@@ -28,7 +29,7 @@ fn dust_light(p:vec3f)->vec3f{
 // shader_source::scene_lit_particles links particle_lamps.wgsl in place of this line.
 fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}
 // particle_shader links particle_sheets.wgsl in place of these two.
-fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{return blank;}
+fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{return blank;}
 fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}
 struct Billboard{
     @builtin(position) pos:vec4f,
@@ -83,7 +84,7 @@ fn billboard(v:u32,i:u32)->Billboard{
     var out:Billboard;
     out.pos=vec4f(0.,0.,-1.,1.);
     if radius<=0.||a.color.w<=0.{return out;}
-    if plays_sheet(a.shape.x){return sheet_card(a,t,i,out);}
+    if plays_sheet(a.shape.x){return sheet_card(a,t,out);}
     var color=a.color.rgb;
     if type_id==1u||type_id==5u{
         let dir=vec2f(cos(a.shape.y),sin(a.shape.y));

@@ -117,6 +117,9 @@ find!(queries, Queries, w::QuerySet);
 /// Beside the usage of an image: views may also take it in the other of the two formats that
 /// differ only in sRGB. `TEX_OTHER_GAMMA` in `packages/pe-gpu-abi/src/wide.blood`.
 const OTHER_GAMMA: u32 = 1 << 31;
+/// How a compute program is made: memory that a workgroup shares keeps what was in it.
+/// `GpuDevice.create_uncleared_compute` in `packages/pe-gpu-abi/src/device.blood`.
+const UNCLEARED: u32 = 2;
 const RENDER: u32 = 0;
 
 /// The command list that grows while a stream is read.
@@ -373,14 +376,14 @@ impl Run<'_> {
             9 => self.simple_pipeline(r)?,
             60 => self.pipeline(r)?,
             10 => {
-                let (id, layout, code, entry, _later) = (r.u()?, r.u()?, r.u()?, r.text()?, r.u()?);
-                self.compute(id, layout, code, entry, &[], "");
+                let (id, layout, code, entry, how) = (r.u()?, r.u()?, r.u()?, r.text()?, r.u()?);
+                self.compute(id, layout, code, entry, &[], "", how & UNCLEARED == 0);
             }
             61 => {
                 let (id, layout, code, entry) = (r.u()?, r.u()?, r.u()?, r.text()?);
                 let constants = constants(r)?;
                 let name = r.text()?;
-                self.compute(id, layout, code, entry, &constants, name);
+                self.compute(id, layout, code, entry, &constants, name, true);
             }
             11 => {
                 let [id, kind, count] = many(r)?;
@@ -578,7 +581,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn compute(&mut self, id: u32, layout: u32, code: u32, entry: &str, constants: &[(&str, f64)], name: &str) {
+    fn compute(&mut self, id: u32, layout: u32, code: u32, entry: &str, constants: &[(&str, f64)], name: &str, cleared: bool) {
         let c = self.c;
         let table = c.slots.read().unwrap();
         let made = module(&table, code).filter(|_| layout == 0 || pipeline_layout(&table, layout).is_some()).and_then(|module| {
@@ -588,7 +591,7 @@ impl Run<'_> {
                     layout: pipeline_layout(&table, layout),
                     module,
                     entry_point: label(entry),
-                    compilation_options: w::PipelineCompilationOptions { constants, ..Default::default() },
+                    compilation_options: w::PipelineCompilationOptions { constants, zero_initialize_workgroup_memory: cleared },
                     cache: None,
                 })
             })

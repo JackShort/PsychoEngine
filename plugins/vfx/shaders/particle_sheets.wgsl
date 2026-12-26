@@ -10,10 +10,8 @@ struct SurfaceLayers{layer:array<vec4f,2016>}
 // Light on white gas that the film shows fully lit by its sun, and by its sky.
 const GAS_SUN:f32=.42;
 const GAS_SKY:f32=.67;
-fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{
+fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{
     var out=blank;
-    // The sorted copies stand behind the sprites they were made from.
-    if i<sheets.head.x{return out;}
     let code=u32(a.shape.x);
     let s=sheets.at[(code>>SHEET_SHIFT)-1u];
     if s.ids.x==0u{return out;}
