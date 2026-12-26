@@ -1,5 +1,6 @@
 /// Contacts and casts of the solids in `hulls.blood` with each other and with every other shape
-/// (`crates/world/src/physics/solid.rs`, `compound.rs` of `main`).
+/// (`crates/world/src/physics/solid.rs`, `compound.rs` of `main`). Pairs with a cylinder or cone go on to
+/// `curved_contacts.blood`.
 namespace world
 
 /// An edge against an edge has to be this much better than the best face to be chosen, or a contact
@@ -23,7 +24,7 @@ priv struct HullAxis {
 
 /// The farthest corner in a direction, of equal ones the first.
 @deterministic
-priv fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
+fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
     let best = c.points[0u64]
     let d = dir.dot(best)
     for i in 1u64..c.points.len() {
@@ -122,6 +123,7 @@ priv fn edge_limit(best: f64, least: f64, exact: bool, by_face: f64, gap: f64) -
 /// How far two parts are apart, below 0 for how deep they are in each other.
 @deterministic
 fn part_gap(a: Hull, b: Hull) -> f64 {
+    if a.curve is .Some(_) || b.curve is .Some(_) { return curved_part_gap(a, b) }
     farthest_apart(a.corners, a.facets, b.corners, b.facets, true, .None).gap
 }
 
@@ -288,6 +290,11 @@ priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Co
 /// Where a ray enters a solid that stands still, or how deep in it the ray starts.
 @deterministic
 priv fn Hull.ray(h: Hull, from: pe_math.DVec3, way: pe_math.DVec3, p: pe_math.DVec3, q: pe_math.DQuat) -> Option<CastHit> {
+    if h.curve is .Some(f) {
+        let .Some((fraction, n, gap)) = f.placed(p, q).ray(from, way) else { return .None }
+        let c = Contact { p: from.add(way.scale(fraction)).sub(n.scale(0.5 * gap)), n: n, gap: gap }
+        return .Some(CastHit { fraction: fraction, contact: c, feature: Feature.none() })
+    }
     let into = q.conjugate()
     let origin = into.mul_vec3(from.sub(p))
     let travel = into.mul_vec3(way)
@@ -365,6 +372,11 @@ priv fn Built.shows(b: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, c:
 fn HullSet.against(
     s: HullSet, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, other: Prim, first: bool, margin: Option<f64>, mut found: Vec<Contact>,
 ) -> Contact {
+    if s.hulls[piece].curve is .Some(_) {
+        let mine = CurveSide.of_hull(s.hulls[piece], p, q)
+        let its = CurveSide.of_prim(other, s.hulls[piece])
+        return if first { curves_apart(mut mine, mut its) } else { curves_apart(mut its, mut mine) }
+    }
     match other {
         .Round { r } => {
             let c = round_solid(r, s.hulls[piece], p, q)
@@ -400,6 +412,13 @@ priv fn HullSet.meet_prim(
     s: HullSet, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, other: Prim, first: bool, margin: f64, mut out: Patch,
 ) {
     let found = Vec.new<Contact>()
+    if s.hulls[piece].curve is .Some(_) {
+        let mine = CurveSide.of_hull(s.hulls[piece], p, q)
+        let its = CurveSide.of_prim(other, s.hulls[piece])
+        if first { curves_touch(mut mine, mut its, margin, mut found) } else { curves_touch(mut its, mut mine, margin, mut found) }
+        for i in 0u64..found.len() { out.add_feature(found[i], Feature.none()) }
+        return
+    }
     let c = s.against(piece, p, q, other, first, .Some(margin), mut found)
     let .Round { r } = other else {
         for i in 0u64..found.len() { if found[i].gap <= margin { out.add_feature(found[i], Feature.none()) } }
@@ -428,8 +447,14 @@ priv fn HullSet.meet_mesh(
     let near = Vec.new<u64>()
     tree.collect_overlapping(space.transform(into, into.mul_vec3(mp).neg()).grow(CAST_EPS), mut near)
     if near.is_empty() { return }
-    let mine = s.hulls[piece].corners.placed(p, q)
-    let middle = p.add(q.mul_vec3(s.hulls[piece].volume.middle))
+    let curve: Option<Frustum> = match s.hulls[piece].curve { .Some(f) => .Some(f.placed(p, q)), .None => .None }
+    // A curved solid is not met by its corners
+    let mine = if curve is .Some(_) {
+        Corners { points: Vec.new<pe_math.DVec3>(), normals: Vec.new<pe_math.DVec3>() }
+    } else {
+        s.hulls[piece].corners.placed(p, q)
+    }
+    let middle = match curve { .Some(f) => f.middle, .None => p.add(q.mul_vec3(s.hulls[piece].volume.middle)) }
     let found = Vec.new<Contact>()
     for index in move near {
         let t = triangles[index]
@@ -441,7 +466,13 @@ priv fn HullSet.meet_mesh(
         ]
         if !Bounds.point(there[0u64]).with_pt(there[1u64]).with_pt(there[2u64]).intersects(space) { continue }
         found.clear()
-        let _ = solids_meet(mine, s.hulls[piece].facets, Corners.of_triangle(there), s.triangle_facets, .Some(margin), mut found)
+        if curve is .Some(_) {
+            let solid = CurveSide.of_hull(s.hulls[piece], p, q)
+            let face = CurveSide.of_prim(.Poly { p: .Tri { verts: there } }, s.hulls[piece])
+            curves_touch(mut solid, mut face, margin, mut found)
+        } else {
+            let _ = solids_meet(mine, s.hulls[piece].facets, Corners.of_triangle(there), s.triangle_facets, .Some(margin), mut found)
+        }
         // An edge inside the mesh is no edge, so a contact there takes the normal of a face
         let least = 1.0e308
         let level: Option<pe_math.DVec3> = .None
@@ -459,14 +490,23 @@ priv fn HullSet.meet_mesh(
             continue
         }
         if least > 0.0 { continue }
-        let along = q.conjugate().mul_vec3(n)
         let low = 1.0e308
-        for i in 0u64..s.hulls[piece].corners.points.len() { low = pe_math.f64_min(low, s.hulls[piece].corners.points[i].dot(along)) }
+        if curve is .Some(f) {
+            low = f.farthest(n.neg()).dot(n)
+        } else {
+            let along = q.conjugate().mul_vec3(n)
+            for i in 0u64..s.hulls[piece].corners.points.len() { low = pe_math.f64_min(low, s.hulls[piece].corners.points[i].dot(along)) }
+            low = p.dot(n) + low
+        }
         let high = pe_math.f64_max(pe_math.f64_max(there[0u64].dot(n), there[1u64].dot(n)), there[2u64].dot(n))
-        let gap = p.dot(n) + low - high
-        if gap > margin { continue }
+        let least_gap = low - high
+        if least_gap > margin { continue }
         for i in 0u64..found.len() {
             if found[i].gap > margin { continue }
+            // A disk that is tilted a little rests on one side, so each point keeps its own gap
+            let own = curve is .Some(_) && found[i].n.dot(n) > 0.7
+            let gap = if own { pe_math.f64_max(found[i].gap, least_gap) } else { least_gap }
+            if gap > margin { continue }
             let c = Contact { p: found[i].on_b().add(n.scale(0.5 * gap)), n: n, gap: gap }
             out.add_feature(if flip { c.flipped() } else { c }, feature)
         }
@@ -483,10 +523,16 @@ priv fn piece_contacts(
     match (built_a, built_b) {
         (.Hulls { set: sa }, .Hulls { set: sb }) => {
             let found = Vec.new<Contact>()
-            let _ = solids_meet(
-                sa.hulls[i].corners.placed(pa, qa), sa.hulls[i].facets,
-                sb.hulls[j].corners.placed(pb, qb), sb.hulls[j].facets, .Some(margin), mut found,
-            )
+            if sa.hulls[i].curve is .Some(_) || sb.hulls[j].curve is .Some(_) {
+                let x = CurveSide.of_hull(sa.hulls[i], pa, qa)
+                let y = CurveSide.of_hull(sb.hulls[j], pb, qb)
+                curves_touch(mut x, mut y, margin, mut found)
+            } else {
+                let _ = solids_meet(
+                    sa.hulls[i].corners.placed(pa, qa), sa.hulls[i].facets,
+                    sb.hulls[j].corners.placed(pb, qb), sb.hulls[j].facets, .Some(margin), mut found,
+                )
+            }
             for k in 0u64..found.len() { if found[k].gap <= margin { out.add_feature(found[k], Feature.none()) } }
         }
         (.Hulls { set }, .Tree { tree }) => {
@@ -506,7 +552,7 @@ priv fn piece_contacts(
     out
 }
 
-/// Contacts of two bodies of which at least one is a `Convex` or a `Compound`.
+/// Contacts of two bodies of which at least one is a solid of `hulls.blood`.
 @deterministic
 fn hull_contacts(
     shape_a: Shape, built_a: Built, pa: pe_math.DVec3, qa: pe_math.DQuat,
@@ -586,6 +632,18 @@ fn CastKeep.admits(
     false
 }
 
+@deterministic
+priv fn hulls_apart(
+    a: Hull, pa: pe_math.DVec3, qa: pe_math.DQuat, b: Hull, pb: pe_math.DVec3, qb: pe_math.DQuat, mut found: Vec<Contact>,
+) -> Contact {
+    if a.curve is .Some(_) || b.curve is .Some(_) {
+        let x = CurveSide.of_hull(a, pa, qa)
+        let y = CurveSide.of_hull(b, pb, qb)
+        return curves_apart(mut x, mut y)
+    }
+    solids_meet(a.corners.placed(pa, qa), a.facets, b.corners.placed(pb, qb), b.facets, .None, mut found)
+}
+
 /// Where one piece of a solid on its way first meets one piece of a body that is no mesh.
 @deterministic
 priv fn cast_piece(
@@ -599,10 +657,7 @@ priv fn cast_piece(
         let at = p.add(travel.scale(fraction))
         found.clear()
         let c = match (built, to) {
-            (.Hulls { set: sa }, .Hulls { set: sb }) => solids_meet(
-                sa.hulls[i].corners.placed(at, q), sa.hulls[i].facets,
-                sb.hulls[j].corners.placed(tp, tq), sb.hulls[j].facets, .None, mut found,
-            )
+            (.Hulls { set: sa }, .Hulls { set: sb }) => hulls_apart(sa.hulls[i], at, q, sb.hulls[j], tp, tq, mut found)
             (.Hulls { set }, _) => set.against(i, at, q, shape_primitive(to_shape, tp, tq), true, .None, mut found)
             (_, .Hulls { set }) => set.against(j, tp, tq, shape_primitive(shape, at, q), false, .None, mut found)
             _ => prim_separation(shape_primitive(shape, at, q), shape_primitive(to_shape, tp, tq))
@@ -617,8 +672,8 @@ priv fn cast_piece(
     .None
 }
 
-/// Where a solid on its way first meets a body, if at least one of the two is a `Convex` or a
-/// `Compound`. With `first` any triangle of a mesh will do.
+/// Where a solid on its way first meets a body, if at least one of the two is a solid of
+/// `hulls.blood`. With `first` any triangle of a mesh will do.
 @deterministic
 fn cast_hulls(
     shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
@@ -669,10 +724,21 @@ fn cast_hulls(
 // The ground, water and lines straight down
 // ---------------------------------------------------------------------------
 
-/// Contacts with the ground: every corner, and on hills also the middle of each lower face.
+/// Contacts with the ground: every corner, and on hills also the middle of each lower face. A round side
+/// has the points of `Frustum.samples`.
 @deterministic
 fn HullSet.on_ground(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, flat: bool, margin: f64, mut out: Patch) {
+    let round = Vec.new<pe_math.DVec3>()
     for i in 0u64..s.hulls.len() {
+        if s.hulls[i].curve is .Some(f) {
+            round.clear()
+            f.placed(p, q).samples(!flat, mut round)
+            for k in 0u64..round.len() {
+                let c = ground_at(t, flat, round[k], 0.0)
+                if c.gap <= margin { out.add(c) }
+            }
+            continue
+        }
         for k in 0u64..s.hulls[i].corners.points.len() {
             let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].corners.points[k])), 0.0)
             if c.gap <= margin { out.add(c) }
@@ -692,7 +758,17 @@ fn HullSet.on_ground(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain,
 @deterministic
 fn HullSet.nearest_ground(s: HullSet, p: pe_math.DVec3, q: pe_math.DQuat, t: Terrain, flat: bool) -> Contact {
     let best = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
+    let round = Vec.new<pe_math.DVec3>()
     for i in 0u64..s.hulls.len() {
+        if s.hulls[i].curve is .Some(f) {
+            round.clear()
+            f.placed(p, q).samples(!flat, mut round)
+            for k in 0u64..round.len() {
+                let c = ground_at(t, flat, round[k], 0.0)
+                if c.gap < best.gap { best = c }
+            }
+            continue
+        }
         for k in 0u64..s.hulls[i].corners.points.len() {
             let c = ground_at(t, flat, p.add(q.mul_vec3(s.hulls[i].corners.points[k])), 0.0)
             if c.gap < best.gap { best = c }

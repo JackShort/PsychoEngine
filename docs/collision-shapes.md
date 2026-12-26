@@ -20,7 +20,7 @@ Both shapes work on static, kinematic and dynamic bodies, including sensors. Con
 
 ### In a compound body
 
-A [compound body](compound.md) can mix cylinder and cone parts with convex parts, up to 16 parts in all. A curved part does not count toward the 256-vertex and 496-triangle budget. Parts must not overlap. In the `geometry.compound` response, a curved part's row has zero `vertices` and `triangles`.
+A [compound body](compound.md) can mix cylinder and cone parts with convex parts, up to 256 parts in all. A curved part does not count toward the budget of 16,384 vertices and 32,768 triangles. Parts must not overlap. In the `geometry.compound` response, a curved part's row has zero `vertices` and `triangles`.
 
 ### Character movement and queries
 

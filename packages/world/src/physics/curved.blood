@@ -1,0 +1,355 @@
+/// Cylinders and cones with their true round side (`crates/world/src/physics/curved.rs` of `main`).
+/// Both are all that lies between two disks on one axis, so they share every function here. Only
+/// `+ - * /` and square roots are used, so each processor finds the same numbers.
+/// `curved_contacts.blood` has their contacts.
+namespace world
+
+/// The axis starts at the base and ends at the top. The tip of a cone is a top without a radius.
+@derive(Copy, Eq, Show)
+pub struct Frustum {
+    middle: pe_math.DVec3
+    /// From the base to the top, of length 1
+    axis: pe_math.DVec3
+    /// Half the distance between the two disks
+    half: f64
+    base: f64
+    top: f64
+    /// A direction across the axis that turns with the body. Contacts of a disk are found from it, so
+    /// they stay at their places on the body from tick to tick
+    side: pe_math.DVec3
+}
+
+/// How many corners stand for a round rim where water is measured
+const PROXY_SIDES: u64 = 12u64
+
+priv fn Frustum.new(radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3], cone: bool) -> Frustum {
+    let a = vec3_d(zero3(axis)).normalize()
+    let r = radius.to_f64()
+    Frustum {
+        middle: vec3_d(zero3(center))
+        axis: a
+        half: half_height.to_f64()
+        base: r
+        top: if cone { 0.0 } else { r }
+        side: any_orthonormal_vector(a)
+    }
+}
+
+/// A cylinder or cone after its checks.
+fn Frustum.check(s: Shape) -> Result<Frustum, str> {
+    let (radius, half_height, center, axis, cone): (f32, f32, [f32; 3], [f32; 3], bool) = match s {
+        .Cylinder { radius: r, half_height: h, center: c, axis: a } => (r, h, c, a, false)
+        .Cone { radius: r, half_height: h, center: c, axis: a } => (r, h, c, a, true)
+        _ => return .Err("Expected a cylinder or cone")
+    }
+    let fits = physics_within(radius, 0.001f32, 1000.0f32) && physics_within(half_height, 0.001f32, 1000.0f32)
+        && bounded3(center, 1000.0f32) && bounded3(axis, 1.0f32)
+        && std.f64.abs(vec3_d(axis).length_squared() - 1.0) < 0.001
+    if !fits {
+        return .Err("Cylinder and cone require radius and halfHeight 0.001–1000 m, a local center within ±1000 m and a unit axis")
+    }
+    .Ok(Frustum.new(radius, half_height, center, axis, cone))
+}
+
+@deterministic
+fn Frustum.is_cone(f: Frustum) -> bool { f.top == 0.0 }
+
+@deterministic
+fn Frustum.placed(f: Frustum, p: pe_math.DVec3, q: pe_math.DQuat) -> Frustum {
+    Frustum {
+        middle: p.add(q.mul_vec3(f.middle))
+        axis: q.mul_vec3(f.axis)
+        half: f.half
+        base: f.base
+        top: f.top
+        side: q.mul_vec3(f.side)
+    }
+}
+
+@deterministic
+fn Frustum.moved(f: Frustum, by: pe_math.DVec3) -> Frustum {
+    Frustum { middle: f.middle.add(by), axis: f.axis, half: f.half, base: f.base, top: f.top, side: f.side }
+}
+
+/// The middle of the base.
+@deterministic
+fn Frustum.foot(f: Frustum) -> pe_math.DVec3 { f.middle.sub(f.axis.scale(f.half)) }
+
+/// The middle of the top.
+@deterministic
+fn Frustum.tip(f: Frustum) -> pe_math.DVec3 { f.middle.add(f.axis.scale(f.half)) }
+
+/// How far a direction goes along the axis, and the rest of it across.
+@deterministic
+priv fn Frustum.split(f: Frustum, d: pe_math.DVec3) -> (f64, pe_math.DVec3) {
+    let x = d.dot(f.axis)
+    (x, d.sub(f.axis.scale(x)))
+}
+
+/// How far it reaches in a direction, seen from its middle.
+@derive(Copy)
+priv struct FrustumReach {
+    far: f64
+    /// Whether the top reaches that far, or the base
+    at_top: bool
+    /// The part of the direction across the axis, and its length
+    across: pe_math.DVec3
+    length: f64
+}
+
+@deterministic
+priv fn Frustum.reach(f: Frustum, d: pe_math.DVec3) -> FrustumReach {
+    let (x, first) = f.split(d)
+    // Rounding leaves something of a direction along the axis, and that runs along the axis too. Without
+    // it the part across is either really across or nothing
+    let across = first.sub(f.axis.scale(first.dot(f.axis)))
+    let s = across.length()
+    if s <= 1.0e-13 * std.f64.abs(x) {
+        across = pe_math.DVec3.zero()
+        s = 0.0
+    }
+    let high = f.half * x + f.top * s
+    let low = -f.half * x + f.base * s
+    FrustumReach { far: pe_math.f64_max(high, low), at_top: high >= low, across: across, length: s }
+}
+
+/// How far it reaches in a direction, seen from the origin.
+@deterministic
+fn Frustum.extent(f: Frustum, d: pe_math.DVec3) -> f64 { f.middle.dot(d) + f.reach(d).far }
+
+/// How far a cylinder or cone reaches along a direction or against it, seen from the origin of its body.
+/// The ocean asks this for a wake. None for every other shape.
+pub fn Shape.revolved_reach(s: Shape, direction: [f32; 3]) -> Option<f32> {
+    let .Ok(f) = Frustum.check(s) else { return .None }
+    let d = vec3_d(direction)
+    .Some(pe_math.f64_max(f.extent(d), f.extent(d.neg())).to_f32())
+}
+
+/// A farthest point in a direction. All points of a disk are equally far along the axis: then it is the
+/// middle of the disk.
+@deterministic
+fn Frustum.farthest(f: Frustum, d: pe_math.DVec3) -> pe_math.DVec3 {
+    let r = f.reach(d)
+    let end = if r.at_top { f.tip() } else { f.foot() }
+    let radius = if r.at_top { f.top } else { f.base }
+    if r.length > 0.0 && radius > 0.0 { end.add(r.across.scale(radius / r.length)) } else { end }
+}
+
+@deterministic
+fn Frustum.bounds(f: Frustum) -> Bounds {
+    let (x, y, z) = (pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z())
+    let m = f.middle
+    Bounds {
+        min: pe_math.DVec3 { x: m.x - f.reach(x.neg()).far, y: m.y - f.reach(y.neg()).far, z: m.z - f.reach(z.neg()).far }
+        max: pe_math.DVec3 { x: m.x + f.reach(x).far, y: m.y + f.reach(y).far, z: m.z + f.reach(z).far }
+    }
+}
+
+/// From the origin to the farthest point.
+@deterministic
+fn Frustum.radius(f: Frustum) -> f64 {
+    let best = 0.0
+    for i in 0u64..2u64 {
+        let (x, across) = f.split(if i == 0u64 { f.foot() } else { f.tip() })
+        let y = across.length() + if i == 0u64 { f.base } else { f.top }
+        best = pe_math.f64_max(best, x * x + y * y)
+    }
+    std.f64.sqrt(best)
+}
+
+/// How far a point of it can get at most while it turns by `w` around the origin. To turn around its own
+/// axis moves nothing.
+@deterministic
+fn Frustum.turning(f: Frustum, w: pe_math.DVec3) -> f64 {
+    w.cross(f.middle).length() + std.f64.sqrt(f.half * f.half + f.base * f.base) * w.cross(f.axis).length()
+}
+
+/// The radius halfway up, and how much it grows with each metre along the axis.
+@deterministic
+priv fn Frustum.taper(f: Frustum) -> (f64, f64) {
+    ((f.base + f.top) * 0.5, (f.top - f.base) / (2.0 * f.half))
+}
+
+/// The largest of the distances from both disks and from the round side, below 0 inside, and the normal
+/// there.
+@deterministic
+fn Frustum.outside(f: Frustum, p: pe_math.DVec3) -> (f64, pe_math.DVec3) {
+    let (y, across) = f.split(p.sub(f.middle))
+    let s = across.length()
+    let (k0, k1) = f.taper()
+    let scale = 1.0 / std.f64.sqrt(1.0 + k1 * k1)
+    let u = if s > 1.0e-300 { dvec3_over(across, s) } else { any_orthonormal_vector(f.axis) }
+    let best = (s - (k0 + k1 * y)) * scale
+    let n = u.sub(f.axis.scale(k1)).scale(scale)
+    if y - f.half > best {
+        best = y - f.half
+        n = f.axis
+    }
+    if -y - f.half > best {
+        best = -y - f.half
+        n = f.axis.neg()
+    }
+    (best, n)
+}
+
+/// Where a way from `origin` along `travel` enters it: the part of the way, the normal, and how far apart
+/// the two are. What starts inside has 0 of the way and the nearest side.
+@deterministic
+fn Frustum.ray(f: Frustum, origin: pe_math.DVec3, travel: pe_math.DVec3) -> Option<(f64, pe_math.DVec3, f64)> {
+    let (nearest, near_n) = f.outside(origin)
+    if nearest <= PHYS_EPS { return .Some((0.0f64, near_n, nearest)) }
+    let (y, across) = f.split(origin.sub(f.middle))
+    let (dy, lateral) = f.split(travel)
+    let enter = 0.0
+    let exit = 1.0
+    let normal = pe_math.DVec3.zero()
+    for i in 0u64..2u64 {
+        let d = if i == 0u64 { y - f.half } else { -y - f.half }
+        let rate = if i == 0u64 { dy } else { -dy }
+        if rate < 0.0 {
+            let t = -d / rate
+            if t > enter {
+                enter = t
+                normal = if i == 0u64 { f.axis } else { f.axis.neg() }
+            }
+        } else if rate > 0.0 {
+            exit = pe_math.f64_min(exit, -d / rate)
+        } else if d > PHYS_EPS {
+            return .None
+        }
+    }
+    if enter > exit + 1.0e-13 { return .None }
+
+    // Within the round side the distance from the axis is at most the radius there. Both sides squared
+    // give a square equation. It also has the mirrored cone beyond the tip, which the disks cut off
+    let (k0, k1) = f.taper()
+    let width = k0 + k1 * y
+    let a = lateral.length_squared() - k1 * k1 * dy * dy
+    let b = across.dot(lateral) - k1 * dy * width
+    let c = across.length_squared() - width * width
+    let scale = lateral.length_squared() + k1 * k1 * dy * dy
+    let lo = std.f64.NEG_INFINITY
+    let hi = std.f64.INFINITY
+    if std.f64.abs(a) <= 1.0e-14 * scale {
+        // Along the slope of a cone, or along the axis of a cylinder
+        if std.f64.abs(b) <= 1.0e-14 * std.f64.sqrt(scale) * (across.length() + std.f64.abs(width)) {
+            if c > 0.0 { return .None }
+        } else if b < 0.0 {
+            lo = -c / (2.0 * b)
+        } else {
+            hi = -c / (2.0 * b)
+        }
+    } else {
+        let disc = b * b - a * c
+        if disc < 0.0 && a > 0.0 { return .None }
+        // Written so that b never cancels against the root
+        let root = std.f64.sqrt(pe_math.f64_max(disc, 0.0))
+        let q = -(b + if b < 0.0 { -root } else { root })
+        let t0 = if q == 0.0 { 0.0 } else { q / a }
+        let t1 = if q == 0.0 { 0.0 } else { c / q }
+        let first = pe_math.f64_min(t0, t1)
+        let second = pe_math.f64_max(t0, t1)
+        if a > 0.0 {
+            lo = first
+            hi = second
+        } else if k1 * dy > 0.0 {
+            // Steeper than the slope: the tip lies between the two, and only one side of it is the cone
+            lo = second
+        } else {
+            hi = first
+        }
+    }
+    if lo > enter {
+        enter = lo
+        let (_, there) = f.split(origin.add(travel.scale(lo)).sub(f.middle))
+        let s = there.length()
+        let u = if s > 1.0e-300 { dvec3_over(there, s) } else { pe_math.DVec3.zero() }
+        normal = u.sub(f.axis.scale(k1)).normalize_or_zero()
+    }
+    exit = pe_math.f64_min(exit, hi)
+    if enter > exit + 1.0e-13 || dvec3_is_zero(normal) || enter > 1.0 { return .None }
+    .Some((pe_math.f64_min(enter, 1.0), normal, 0.0f64))
+}
+
+/// The points that can meet the ground first: the lowest one, four on each rim and the tip. On `hills`
+/// also the middles of the disks and four halfway up the round side.
+@deterministic
+fn Frustum.samples(f: Frustum, hills: bool, mut out: Vec<pe_math.DVec3>) {
+    let down = pe_math.DVec3.unit_y().neg()
+    out.push(f.farthest(down))
+    let (_, across) = f.split(down)
+    let u = pe_math.DVec3.zero()
+    let v = pe_math.DVec3.zero()
+    let lower = dvec3_try_normalize(across)
+    if lower is .Some(way) && across.length_squared() > 1.0e-12 {
+        u = way
+        v = f.axis.cross(way)
+    } else {
+        // The two directions that `glam` finds for the axis
+        let a = f.axis
+        let sign = dvec3_signum(a.z)
+        let k = -1.0 / (sign + a.z)
+        u = pe_math.DVec3 { x: 1.0 + sign * a.x * a.x * k, y: sign * (a.x * a.y * k), z: -sign * a.x }
+        v = any_orthonormal_vector(a)
+    }
+    let ways: [pe_math.DVec3; 4] = [u, v, u.neg(), v.neg()]
+    for i in 0u64..2u64 {
+        let end = if i == 0u64 { f.foot() } else { f.tip() }
+        let radius = if i == 0u64 { f.base } else { f.top }
+        if radius == 0.0 {
+            out.push(end)
+            continue
+        }
+        for k in 0u64..4u64 { out.push(end.add(ways[k].scale(radius))) }
+        if hills { out.push(end) }
+    }
+    if !hills { return }
+    let halfway = (f.base + f.top) * 0.5
+    for k in 0u64..4u64 { out.push(f.middle.add(ways[k].scale(halfway))) }
+}
+
+@deterministic
+fn Frustum.volume(f: Frustum) -> Volume {
+    let height = 2.0 * f.half
+    let along = if f.is_cone() { 3.0 * height * height / 80.0 } else { f.half * f.half / 3.0 }
+    let wide = if f.is_cone() { 3.0 * f.base * f.base / 20.0 } else { f.base * f.base / 4.0 }
+    let even = pe_math.DMat3.from_cols(
+        pe_math.DVec3.new(wide, 0.0, 0.0), pe_math.DVec3.new(0.0, wide, 0.0), pe_math.DVec3.new(0.0, 0.0, wide),
+    )
+    let a = f.axis
+    let tensor = pe_math.DMat3.from_cols(a.scale(a.x), a.scale(a.y), a.scale(a.z))
+    Volume {
+        size: std.f64.PI * f.base * f.base * f.half * if f.is_cone() { 2.0 / 3.0 } else { 2.0 }
+        middle: if f.is_cone() { f.middle.sub(a.scale(f.half * 0.5)) } else { f.middle }
+        spread: dmat3_add(even, dmat3_scale(tensor, along - wide))
+    }
+}
+
+/// A prism or pyramid of twelve sides with the same volume. It stands in for the solid only where water
+/// is measured, contacts stay on the true surface.
+@deterministic
+fn Frustum.proxy(f: Frustum, mut points: Vec<pe_math.DVec3>, mut triangles: Vec<[u32; 3]>) {
+    let n = PROXY_SIDES
+    let root = std.f64.sqrt(0.75)
+    let xs: [f64; 12] = [1.0, root, 0.5, 0.0, -0.5, -root, -1.0, -root, -0.5, 0.0, 0.5, root]
+    let zs: [f64; 12] = [0.0, 0.5, root, 1.0, root, 0.5, 0.0, -0.5, -root, -1.0, -root, -0.5]
+    // Twelve corners at the distance R from their middle have the area 3 R²
+    let grow = std.f64.sqrt(std.f64.PI / 3.0)
+    // Seen from above, the corners go round against the clock
+    let u = any_orthonormal_vector(f.axis)
+    let v = f.axis.cross(u)
+    for i in 0u64..n { points.push(f.foot().add(u.scale(xs[i]).add(v.scale(zs[i])).scale(f.base * grow))) }
+    for i in 1u64..(n - 1u64) { triangles.push([0u32, (i + 1u64).to_u32(), i.to_u32()]) }
+    if f.is_cone() {
+        points.push(f.tip())
+        for i in 0u64..n { triangles.push([i.to_u32(), ((i + 1u64) % n).to_u32(), n.to_u32()]) }
+        return
+    }
+    for i in 0u64..n { points.push(f.tip().add(u.scale(xs[i]).add(v.scale(zs[i])).scale(f.top * grow))) }
+    for i in 1u64..(n - 1u64) { triangles.push([n.to_u32(), (n + i).to_u32(), (n + i + 1u64).to_u32()]) }
+    for i in 0u64..n {
+        let j = (i + 1u64) % n
+        triangles.push([i.to_u32(), j.to_u32(), (n + j).to_u32()])
+        triangles.push([i.to_u32(), (n + j).to_u32(), (n + i).to_u32()])
+    }
+}

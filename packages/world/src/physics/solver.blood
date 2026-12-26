@@ -1,4 +1,4 @@
-/// Deterministic 60 Hz Box3D Soft Step (`TGS_Soft`) rigid-body solver leveraging
+/// Deterministic 60 Hz soft step (`TGS_Soft`) rigid-body solver leveraging
 /// Venom's `@deterministic`, `std.sync.SimPool` (`par_ranges`, `par_chunks_mut`),
 /// `ColorGraphProof.verify`, and `@derive(std.SoA4)` / `@align(32)` (ZERO `std.Unsafe`).
 ///
@@ -614,6 +614,13 @@ priv fn patch_at_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, i
     }
 }
 
+/// These look no farther ahead at another body, only at the ground. With a wide margin a disk that is
+/// tilted would count as one that lies flat.
+@deterministic
+priv fn Shape.looks_near(s: Shape) -> bool {
+    match s { .Cylinder { .. } | .Cone { .. } | .Compound { .. } => true, _ => false }
+}
+
 @deterministic
 priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
     let a = bodies[i]
@@ -626,8 +633,7 @@ priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain,
     if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
     let end = bodies.len() - 1u64
     let is_terrain = j == end
-    // A compound looks no farther ahead at another body, only at the ground
-    if !is_terrain && (entries[a.entry_idx.to_u64()].body.shape is .Compound { .. } || entries[b.entry_idx.to_u64()].body.shape is .Compound { .. }) {
+    if !is_terrain && (entries[a.entry_idx.to_u64()].body.shape.looks_near() || entries[b.entry_idx.to_u64()].body.shape.looks_near()) {
         return patch
     }
     let va = a.v.add(estimated_accel(bodies, a, gravity).scale(tick_dt))
@@ -3356,7 +3362,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             .Sphere { radius } => .Sphere { radius }
             .Box { half_extents } => .Box { half_extents }
             .Capsule { radius, half_height } => .Capsule { radius, half_height }
-            .Mesh { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
+            .Mesh { .. } | .Convex { .. } | .Cylinder { .. } | .Cone { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
         }
         bodies.push(Rigid {
             id: ""

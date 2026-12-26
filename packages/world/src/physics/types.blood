@@ -42,6 +42,11 @@ pub enum Shape {
     Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
     /// A filled solid without dents. The triangles close it and face outwards
     Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    /// A filled cylinder of the length 2 * half_height. Its axis goes through `center` and has the length 1
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    /// A filled cone. The middle of its base is half_height below `center` along the axis, its tip as far
+    /// above
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
     /// Several filled solids that may touch but not overlap
     Compound { parts: Vec<Shape> }
 }
@@ -65,6 +70,8 @@ pub fn Shape.clone_shape(s: Shape) -> Shape {
             for i in 0u64..triangles.len() { ts.push(triangles[i]) }
             .Convex { vertices: move vs, triangles: move ts }
         }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
         .Compound { parts } => {
             let out = Vec.with_capacity<Shape>(parts.len())
             for i in 0u64..parts.len() { out.push(parts[i].clone_shape()) }
@@ -91,6 +98,8 @@ priv fn Shape.canonical(s: Shape) -> Shape {
             for i in 0u64..triangles.len() { ts.push(triangles[i]) }
             .Convex { vertices: move vs, triangles: move ts }
         }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center: zero3(center), axis: zero3(axis) }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center: zero3(center), axis: zero3(axis) }
         .Compound { parts } => {
             let out = Vec.with_capacity<Shape>(parts.len())
             for i in 0u64..parts.len() { out.push(parts[i].canonical()) }
@@ -1269,6 +1278,14 @@ fn push_shape_json(mut jb: JsonBuf, s: Shape) {
             jb.push_raw("{\"type\":\"convex\"")
             push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
         }
+        .Cylinder { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cylinder\"")
+            push_round_json(mut jb, radius, half_height, center, axis)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cone\"")
+            push_round_json(mut jb, radius, half_height, center, axis)
+        }
         .Compound { parts } => {
             jb.push_raw("{\"type\":\"compound\",\"parts\":[")
             for i in 0u64..parts.len() {
@@ -1278,6 +1295,23 @@ fn push_shape_json(mut jb: JsonBuf, s: Shape) {
             jb.push_raw("]}")
         }
     }
+}
+
+/// A middle at the origin and an axis that points up are left out.
+priv fn push_round_json(mut jb: JsonBuf, radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3]) {
+    jb.push_raw(",\"radius\":")
+    jb.push_f32(radius)
+    jb.push_raw(",\"halfHeight\":")
+    jb.push_f32(half_height)
+    if !(center[0u64] == 0.0f32 && center[1u64] == 0.0f32 && center[2u64] == 0.0f32) {
+        jb.push_raw(",\"center\":")
+        jb.push_f32_3(center)
+    }
+    if !(axis[0u64] == 0.0f32 && axis[1u64] == 1.0f32 && axis[2u64] == 0.0f32) {
+        jb.push_raw(",\"axis\":")
+        jb.push_f32_3(axis)
+    }
+    jb.push_byte(125u8)
 }
 
 priv fn push_surface_json(mut jb: JsonBuf, vertices: [[f32; 3]], triangles: [[u16; 3]]) {

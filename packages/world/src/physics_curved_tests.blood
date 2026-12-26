@@ -1,0 +1,164 @@
+/// Cylinders and cones with numbers that can be worked out by hand, and those that are refused. The
+/// scenes `shape-cylinder`, `shape-cone` and `round-...` (`packages/engine/src/physics_scenes_tests.blood`)
+/// compare whole worlds with `main`.
+namespace world
+
+priv const CURVED_UP: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+priv const CURVED_HERE: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+priv fn curved_drum(radius: f32, half: f32, center: [f32; 3], axis: [f32; 3]) -> Shape {
+    .Cylinder { radius: radius, half_height: half, center: center, axis: axis }
+}
+
+priv fn curved_hat(radius: f32, half: f32, center: [f32; 3], axis: [f32; 3]) -> Shape {
+    .Cone { radius: radius, half_height: half, center: center, axis: axis }
+}
+
+priv fn curved_two(a: Shape, b: Shape) -> Shape {
+    let parts = Vec.new<Shape>()
+    parts.push(a.clone_shape())
+    parts.push(b.clone_shape())
+    .Compound { parts: move parts }
+}
+
+priv fn curved_told(shape: Shape) -> str {
+    match shape.build() { .Ok(_) => "ok".clone(), .Err(why) => move why }
+}
+
+/// A ray of 9 metres straight down
+priv fn curved_look(shape: Shape, x: f64, z: f64) -> Option<CastHit> {
+    let level = pe_math.DQuat.identity()
+    cast_hulls(
+        .Sphere { radius: 0.0f32 }, .None, pe_math.DVec3.new(x, 5.0, z), level, pe_math.DVec3.new(0.0, -9.0, 0.0),
+        shape, Built.of(shape), pe_math.DVec3.zero(), level, .Any, false,
+    )
+}
+
+test "a cylinder or cone without a size, too far out or with a long axis is refused" {
+    let why = "Cylinder and cone require radius and halfHeight 0.001–1000 m, a local center within ±1000 m and a unit axis"
+    let far: [f32; 3] = [0.0f32, 1000.5f32, 0.0f32]
+    let none = 0.0f32 / 0.0f32
+    let bad: [(f32, f32, [f32; 3], [f32; 3]); 8] = [
+        (0.0f32, 1.0f32, CURVED_HERE, CURVED_UP), (1.0f32, 0.0005f32, CURVED_HERE, CURVED_UP),
+        (1001.0f32, 1.0f32, CURVED_HERE, CURVED_UP), (1.0f32, none, CURVED_HERE, CURVED_UP),
+        (1.0f32, 1.0f32, far, CURVED_UP), (1.0f32, 1.0f32, CURVED_HERE, CURVED_HERE),
+        (1.0f32, 1.0f32, CURVED_HERE, [0.0f32, 1.01f32, 0.0f32]), (1.0f32, 1.0f32, CURVED_HERE, [0.0f32, none, 0.0f32]),
+    ]
+    for i in 0u64..8u64 {
+        let (radius, half, center, axis) = bad[i]
+        assert curved_told(curved_drum(radius, half, center, axis)) == why
+        assert curved_told(curved_hat(radius, half, center, axis)) == why
+    }
+    assert curved_told(curved_drum(0.001f32, 1000.0f32, CURVED_HERE, CURVED_UP)) == "ok"
+    assert curved_told(curved_hat(1.0f32, 1.0f32, CURVED_HERE, [0.6f32, 0.8f32, 0.0f32])) == "ok"
+}
+
+test "parts with round sides touch but never overlap" {
+    let drum = curved_drum(0.5f32, 0.5f32, CURVED_HERE, CURVED_UP)
+    assert curved_told(curved_two(drum, curved_drum(0.5f32, 0.5f32, [1.0f32, 0.0f32, 0.0f32], CURVED_UP))) == "ok"
+    assert curved_told(curved_two(drum, curved_hat(0.5f32, 0.5f32, [0.0f32, 1.0f32, 0.0f32], CURVED_UP))) == "ok"
+    // Side by side across a corner, where the boxes around them overlap
+    assert curved_told(curved_two(drum, curved_drum(0.5f32, 0.5f32, [0.75f32, 0.0f32, 0.75f32], CURVED_UP))) == "ok"
+    assert curved_told(curved_two(drum, curved_drum(0.5f32, 0.5f32, [0.5f32, 0.0f32, 0.0f32], CURVED_UP))).starts_with(
+        "Compound parts[0] and parts[1] have overlapping interiors by 0.5 m",
+    )
+}
+
+test "the mass of a cylinder and a cone lies where their form has it" {
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let cases: [(Shape, f64, f64, f64, f64); 2] = [
+        // Volume, height of the middle, moments across the axis and about it, for 6 kg
+        (curved_drum(1.0f32, 1.0f32, none, CURVED_UP), 6.283185307179586, 0.0, 3.5, 3.0),
+        (curved_hat(1.0f32, 1.0f32, none, CURVED_UP), 2.0943951023931953, -0.5, 3.3, 1.8),
+    ]
+    for i in 0u64..2u64 {
+        let built = Built.of(cases[i].0)
+        let .Hulls { set } = built else { assert false; return }
+        assert std.f64.abs(set.whole.size - cases[i].1) < 1.0e-12
+        assert set.whole.middle.sub(pe_math.DVec3.new(0.0, cases[i].2, 0.0)).length() < 1.0e-12
+        let (moments, axes) = set.mass_frame(6.0f32, none)
+        assert moments.sub(pe_math.DVec3.new(cases[i].3, cases[i].4, cases[i].3)).length() < 1.0e-12
+        assert axes is .None
+        // Under water up to halfway: half of the cylinder, all of the cone but its upper eighth
+        let (part, _) = set.hulls[0u64].submerged(pe_math.DVec3.unit_y(), 0.0)
+        let wet = if i == 0u64 { 0.5 } else { 0.875 }
+        assert std.f64.abs(part - wet) < 1.0e-9
+    }
+}
+
+test "a ray meets the round side and not the corner of a box around it" {
+    let drum = curved_drum(1.0f32, 1.0f32, CURVED_HERE, CURVED_UP)
+    let .Some(top) = curved_look(drum, 0.5, 0.5) else { assert false; return }
+    assert std.f64.abs(top.fraction * 9.0 - 4.0) < 1.0e-12 && dvec3_eq(top.contact.n, pe_math.DVec3.unit_y())
+    assert curved_look(drum, 0.8, 0.8) is .None
+    // Halfway down the slope of a cone
+    let .Some(slope) = curved_look(curved_hat(1.0f32, 1.0f32, CURVED_HERE, CURVED_UP), 0.5, 0.0) else { assert false; return }
+    assert std.f64.abs(slope.fraction * 9.0 - 5.0) < 1.0e-12
+    assert slope.contact.n.sub(pe_math.DVec3.new(2.0, 1.0, 0.0).normalize()).length() < 1.0e-12
+    // Of two parts the hit names the right one
+    let two = curved_two(drum, curved_hat(1.0f32, 1.0f32, [2.0f32, 0.0f32, 0.0f32], CURVED_UP))
+    let .Some(first) = curved_look(two, 0.0, 0.0) else { assert false; return }
+    let .Some(second) = curved_look(two, 2.5, 0.0) else { assert false; return }
+    assert first.feature.part == 0u32 && second.feature.part == 1u32
+}
+
+test "a cylinder and a cone reach as far as their rim or tip" {
+    let raised = curved_hat(0.5f32, 1.0f32, [0.0f32, 2.0f32, 0.0f32], CURVED_UP)
+    assert raised.revolved_reach(CURVED_UP) is .Some(high) && high == 3.0f32
+    assert raised.revolved_reach([1.0f32, 0.0f32, 0.0f32]) is .Some(wide) && wide == 0.5f32
+    let ball: Shape = .Sphere { radius: 1.0f32 }
+    assert ball.revolved_reach(CURVED_UP) is .None
+}
+
+test "a standing cylinder rests on four points and a lying one on a line" {
+    let table: Shape = .Box { half_extents: [2.0f32, 0.5f32, 2.0f32] }
+    let drum = curved_drum(0.5f32, 0.5f32, CURVED_HERE, CURVED_UP)
+    let lying = curved_drum(0.5f32, 0.5f32, CURVED_HERE, [1.0f32, 0.0f32, 0.0f32])
+    let level = pe_math.DQuat.identity()
+    let above = pe_math.DVec3.new(0.1, 0.99, 0.2)
+    let stands = pair_contacts(drum, Built.of(drum), above, level, table, .None, pe_math.DVec3.zero(), level, 0.01)
+    let lies = pair_contacts(lying, Built.of(lying), above, level, table, .None, pe_math.DVec3.zero(), level, 0.01)
+    assert stands.count == 4u64 && lies.count == 2u64
+    for patch in [stands, lies] {
+        for i in 0u64..patch.count {
+            assert std.f64.abs(patch.data[i].gap + 0.01) < 1.0e-9
+            assert patch.data[i].n.sub(pe_math.DVec3.unit_y()).length() < 1.0e-9
+        }
+    }
+    let apart = lies.data[0u64].p.sub(lies.data[1u64].p)
+    assert std.f64.abs(std.f64.abs(apart.x) - 1.0) < 1.0e-9 && std.f64.abs(apart.z) < 1.0e-9
+}
+
+test "of points that are as good as others the same stay as in main" {
+    let small = curved_hat(0.2251128852367401f32, 0.6503995060920715f32, CURVED_HERE, CURVED_UP)
+    let large = curved_hat(0.7391378879547119f32, 0.876522958278656f32, CURVED_HERE, CURVED_UP)
+    let quarter = pe_math.DQuat.from_xyzw(0.7071067811865476, 0.0, 0.0, 0.7071067811865476)
+    let over = pe_math.DQuat.from_xyzw(1.0, 0.0, 0.0, 0.0)
+    let patch = pair_contacts(
+        small, Built.of(small), pe_math.DVec3.new(0.0, 0.7292632460594177, 0.0), quarter,
+        large, Built.of(large), pe_math.DVec3.zero(), over, 0.3,
+    )
+    assert patch.count == 4u64
+    let wanted: [f64; 4] = [0.088738382, 0.0, -0.088738382, 0.088738382]
+    for i in 0u64..4u64 { assert std.f64.abs(patch.data[i].p.x - wanted[i]) < 1.0e-8 }
+}
+
+test "a cylinder and a cone keep their form on the way through a project and a state" {
+    let plain = curved_drum(0.5f32, 0.25f32, CURVED_HERE, CURVED_UP)
+    let turned = curved_hat(0.5f32, 0.25f32, [0.0f32, 2.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32])
+    let shapes: [(Shape, str); 3] = [
+        (plain.clone_shape(), "{\"type\":\"cylinder\",\"radius\":0.5,\"halfHeight\":0.25}"),
+        (turned.clone_shape(), "{\"type\":\"cone\",\"radius\":0.5,\"halfHeight\":0.25,\"center\":[0.0,2.0,0.0],\"axis\":[1.0,0.0,0.0]}"),
+        (curved_two(plain, turned), "{\"type\":\"compound\",\"parts\":[{\"type\":\"cylinder\",\"radius\":0.5,\"halfHeight\":0.25},{\"type\":\"cone\",\"radius\":0.5,\"halfHeight\":0.25,\"center\":[0.0,2.0,0.0],\"axis\":[1.0,0.0,0.0]}]}"),
+    ]
+    for i in 0u64..3u64 {
+        let jb = JsonBuf.with_capacity(256u64)
+        push_shape_json(mut jb, shapes[i].0)
+        let text = jb.into_str()
+        assert text == shapes[i].1
+        let issues = Vec.new<Issue>()
+        let v = std.json.decode<std.json.Value>(text) catch { _ => { assert false; return } }
+        let .Some(read) = Shape.from_json(move v, "shape", mut issues) else { assert false; return }
+        assert issues.is_empty() && eq_shape(read, shapes[i].0) && !eq_shape(read, shapes[(i + 1u64) % 3u64].0)
+    }
+}
