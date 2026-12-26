@@ -47,10 +47,25 @@ const WIDE: usize = 256;
 pub(super) fn over<K: Clone + Ord + Sync, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
     let few = 8 + from.len() / 4;
     let wide = crate::parallel::worker_count(from.len(), WIDE) > 1;
+    // Most ticks have the same actors. On a single thread pair them directly,
+    // resuming the merge at the first changed ID without copying a row twice.
+    let (mut before, mut after) = (map.iter_mut(), from.iter());
+    let mut first = None;
+    if !wide && before.len() == after.len() {
+        for (old, new) in before.by_ref().zip(after.by_ref()) {
+            if old.0 != new.0 {
+                first = Some((old, new));
+                break;
+            }
+            old.1.refill(new.1);
+        }
+        if first.is_none() { return true }
+    }
+    let (left, right) = first.unzip();
     let mut pairs = Vec::with_capacity(if wide { from.len() } else { 0 });
     let (mut gone, mut new) = (vec![], vec![]);
-    let mut have = map.iter_mut().peekable();
-    for (k, v) in from {
+    let mut have = left.into_iter().chain(before).peekable();
+    for (k, v) in right.into_iter().chain(after) {
         loop {
             match have.peek().map(|(key, _)| (*key).cmp(k)) {
                 Some(Ordering::Less) => gone.extend(have.next().map(|(key, _)| key.clone())),

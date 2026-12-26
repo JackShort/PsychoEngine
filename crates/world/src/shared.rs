@@ -279,6 +279,15 @@ mod tests {
         }
     }
     #[test]
+    fn replacing_a_late_key_in_a_same_length_map_preserves_the_other_rows() {
+        let mut destination = map(0..500, 2);
+        let mut source = map(0..500, 3);
+        source.remove("491");
+        source.insert("497b".into(), row(11));
+        crate::parallel::with_threads(1, || destination.refill(&source));
+        assert_eq!(destination, source);
+    }
+    #[test]
     fn a_write_goes_into_the_map_that_nobody_has_any_more() {
         let mut now: Shared<Row> = map(0..30, 1).into();
         let mut places = std::collections::BTreeSet::new();
