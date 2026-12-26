@@ -6,7 +6,9 @@
 /// out only after all of them are done (`script_wishes.blood`).
 namespace world
 
-/// The plugins of a build together with the scripts of the game that runs.
+/// The plugins of a build together with the scripts of the game that runs, or without any. So a player has one
+/// type of run for all projects: `Run.start_scripted` starts a game with scripts, and `Run.start_with` with a
+/// `Scripted.of` any other, whose rules are those of its module.
 ///
 /// The states of the scripts lie in their program and are not copied in every tick. A copy for a tick has
 /// no scripts until it gets them with `move_tables`, as a plugin gets its tables.
@@ -18,7 +20,12 @@ pub struct Scripted<G, S> {
     scripts: Vec<ScriptGame<G>>
     /// Which of them plays
     playing: u64
+    /// Whether the game has scripts. `scripts` cannot tell, since a copy gets them later.
+    has_any: bool
 }
+
+/// The plugins of a build for a game without scripts
+pub fn Scripted.of<G, S>(move set: S) -> Scripted<G, S> { scripted_with<G, S>(move set, false) }
 
 /// How an actor of a pool comes into the world
 struct ScriptBirth {
@@ -85,7 +92,7 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
     match script_game<G, S>(project, move scripts, set, move plan, texts, seed, drivers.clone_map(), move play) {
         .Ok(made) => {
             let (game, arcade) = move made
-            let s = without_scripts<G, S>(move set)
+            let s = scripted_with<G, S>(move set, true)
             s.scripts.push(move game)
             match run_in(project, script_source, StillModule.new(), move s, move arcade, seed, identity) {
                 .Ok(started) => {
@@ -663,15 +670,15 @@ priv fn ScriptGame.see_values<G>(mut g: ScriptGame<G>, a: Arcade) {
 // --- As the plugins of a run
 
 impl<G: pe.Program, S: PluginSet + PluginServices + std.Storable> PluginSet for Scripted<G, S> {
-    /// Only the plugins. The scripts come with `Run.start_scripted`.
+    /// A game without scripts. `Run.start_scripted` starts the others.
     fn start(like: Scripted<G, S>, project: Project, seed: u32, terrain: Terrain) -> Result<Scripted<G, S>, Vec<Issue>> {
         let set = PluginSet.start(like.linked[0u64], project, seed, terrain)?
-        .Ok(without_scripts<G, S>(move set))
+        .Ok(Scripted.of<G, S>(move set))
     }
 
-    fn duplicate(s: Scripted<G, S>) -> Scripted<G, S> { without_scripts<G, S>(PluginSet.duplicate(s.linked[0u64])) }
+    fn duplicate(s: Scripted<G, S>) -> Scripted<G, S> { scripted_with<G, S>(PluginSet.duplicate(s.linked[0u64]), s.has_any) }
 
-    fn copy_without_tables(s: Scripted<G, S>) -> Scripted<G, S> { without_scripts<G, S>(PluginSet.copy_without_tables(s.linked[0u64])) }
+    fn copy_without_tables(s: Scripted<G, S>) -> Scripted<G, S> { scripted_with<G, S>(PluginSet.copy_without_tables(s.linked[0u64]), s.has_any) }
 
     fn move_tables(mut s: Scripted<G, S>, mut from: Scripted<G, S>) {
         PluginSet.move_tables(mut s.linked[0u64], mut from.linked[0u64])
@@ -714,7 +721,7 @@ impl<G: pe.Program, S: PluginSet + PluginServices + std.Storable> PluginSet for 
         mut physics: Physics, mut poses: Poses,
     ) -> Result<str, str> { PluginSet.command(mut s.linked[0u64], id, method, args_json, at, terrain, mut physics, mut poses) }
 
-    fn has_scripts(_s: Scripted<G, S>) -> bool { true }
+    fn has_scripts(s: Scripted<G, S>) -> bool { s.has_any }
 
     fn run_scripts(mut s: Scripted<G, S>, mut a: Arcade, at: PluginTick, seat: u8, mut events: Vec<SimEvent>) -> Result<Option<MatchEnd>, str> {
         if s.scripts.is_empty() { return .Err("the scripts of this game are not here") }
@@ -722,6 +729,7 @@ impl<G: pe.Program, S: PluginSet + PluginServices + std.Storable> PluginSet for 
     }
 
     fn write_scripts(mut s: Scripted<G, S>, tick: u32) -> Result<(), str> {
+        if !s.has_any { return .Ok(()) }
         if s.scripts.is_empty() { return .Err("the scripts of this game are not here") }
         s.scripts[s.playing].stand_at(tick)?
         let (state, sdk) = s.scripts[s.playing].run.save_parts()?
@@ -768,8 +776,8 @@ impl<G: pe.Program, S: PluginSet + PluginServices + std.Storable> PluginSet for 
     }
 }
 
-priv fn without_scripts<G, S>(move set: S) -> Scripted<G, S> {
-    let s: Scripted<G, S> = Scripted { linked: Vec.new<S>(), scripts: Vec.new<ScriptGame<G>>(), playing: 0u64 }
+priv fn scripted_with<G, S>(move set: S, has_any: bool) -> Scripted<G, S> {
+    let s: Scripted<G, S> = Scripted { linked: Vec.new<S>(), scripts: Vec.new<ScriptGame<G>>(), playing: 0u64, has_any }
     s.linked.push(move set)
     s
 }

@@ -166,6 +166,8 @@ The states live inside of the library. So a snapshot of the `Arcade` does not co
 
 **A tick that fails** has changed the states inside of the library already. `main` drops its copy of the store then. A `Run` keeps the states before each tick (`ScriptGame.keep`) and forgets those of the tick before. If anything in the tick fails, also after the scripts, they go back as soon as somebody plays or asks for the tick again (`ScriptGame.stand_at`). The small stage for tests keeps a copy every 60 ticks and plays the recorded inputs again.
 
+**One type of run for all games.** `Run<StillModule, Scripted<GameLibrary, S>>` also plays a game without scripts. `Run.start_scripted` starts a project with `game.play.sdk`, and `Run.start_with(project, source, StillModule.new(), Scripted.of(set), seed)` any other. Such a run needs no library, and `fork`, `twin` and `change_project` work as without scripts.
+
 **Going to another tick** uses texts. `PluginSet.write_scripts` writes the states down and `restore_scripts` reads them. A run does so at its start, for each snapshot of its own, and at the end of `seek`. Only a call into the library can tell the states, and that needs the run as `mut`. So before `digest()`, `snapshot_json()` or `recording()` call `run.write_down()`. Without it their digest or text is empty.
 
 **A branch** needs the library once more: `Run.fork_scripted(tick, programs)` takes the same scripts, loaded again. After changes of the scripts it needs each version up to that tick, in the order of `Run.script_versions(tick)`. `Run.fork` refuses a game with scripts and says so. `Run.close_scripts` lets go of all versions.
