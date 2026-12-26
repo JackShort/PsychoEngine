@@ -1,0 +1,409 @@
+/// The rules by which pieces come into the lists, each on a scene of a few triangles. The tests of the
+/// Rust version at 01d63e8e check the same. `instance_lists_tests.blood` compares whole lists.
+namespace pe_render
+
+/// A flat triangle, a metre high and two wide, whose indices begin at `first`.
+fn rule_piece(first: u32) -> ModelPiece {
+    ModelPiece { first, count: 3u32, rest: PieceBounds { lo: pe_math.vec3(-1.0f32, 0.0f32, 0.0f32), hi: pe_math.vec3(1.0f32, 1.0f32, 0.0f32) } }
+}
+
+fn rule_model(first: u32) -> DrawModel { DrawModel.of([rule_piece(first)]) }
+
+fn rule_actor(tag: u32, model: u32, at: pe_math.Vec3, move paints: Vec<PiecePaint>) -> SceneActor {
+    let a = SceneActor.new(tag, [ActorPart.new(model, pe_math.Mat4.identity(), move paints)])
+    a.fallback = pe_math.Mat4.from_translation(at)
+    a
+}
+
+fn driven_actor(tag: u32, model: u32, state: u32, move paints: Vec<PiecePaint>) -> SceneActor {
+    let a = rule_actor(tag, model, pe_math.Vec3.zero(), move paints)
+    a.state = .Some(state)
+    a
+}
+
+/// Sees 20 metres to each side from ten metres before the origin.
+priv fn rule_camera(px: f32) -> ListView {
+    ListView { eye: pe_math.vec3(0.0f32, 0.0f32, 10.0f32), clip: pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.05f32)), px }
+}
+
+priv fn rule_lens(eye: pe_math.Vec3, to: pe_math.Vec3, up: pe_math.Vec3, near: f32, px: f32) -> ListView {
+    let (far, h) = (350.0f32, 1.0f32 / std.f32.tan(0.425f32))
+    let r = far / (near - far)
+    let lens = pe_math.Mat4.from_cols(
+        pe_math.vec4(h / 1.78f32, 0.0f32, 0.0f32, 0.0f32), pe_math.vec4(0.0f32, h, 0.0f32, 0.0f32)
+        pe_math.vec4(0.0f32, 0.0f32, r, -1.0f32), pe_math.vec4(0.0f32, 0.0f32, r * near, 0.0f32)
+    )
+    ListView { eye, clip: lens.mul_mat4(pe_math.Mat4.look_at_rh(eye, to, up)), px }
+}
+
+/// Reaches as far to each side and in depth.
+fn rule_map(half: f32) -> OrthoFrustum {
+    OrthoFrustum.from_clip(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, 0.5f32))
+        .mul_mat4(pe_math.Mat4.from_scale(pe_math.vec3(1.0f32 / half, 1.0f32 / half, -0.005f32))))
+}
+
+fn rule_lists(move models: Vec<DrawModel>, move actors: Vec<SceneActor>) -> InstanceLists {
+    let l = InstanceLists.new(move models, move actors)
+    for i in 0u64..l.models.len() { l.models[i].base = .Some(0u32) }
+    l.frame.sight.look([rule_camera(700.0f32)])
+    l.frame.reset = true
+    l
+}
+
+/// Goes on to the next picture.
+fn InstanceLists.picture(mut l: InstanceLists, states: [ActorState]) {
+    l.prepare(states, [])
+    l.frame.reset = false
+    l.frame.picture += 1u32
+}
+
+/// First index of every draw and how many copies it has.
+priv fn drawn_runs(b: PieceBatch, span: [u64; 2]) -> Vec<(u32, u32)> {
+    [(b.draws[i].first, b.draws[i].to - b.draws[i].from) for i in span[0u64]..span[1u64]]
+}
+
+priv fn all_runs(b: PieceBatch) -> Vec<(u32, u32)> { drawn_runs(b, [0u64, b.draws.len()]) }
+
+fn copies(b: PieceBatch) -> u32 {
+    let n = 0u32
+    for d in b.draws { n += d.to - d.from }
+    n
+}
+
+/// A group with one empty row for each piece of a batch.
+fn blank_rows(n: u32) -> Vec<ActorGroup> {
+    let l = InstanceLists.new([], [SceneActor.new(1u32, [])])
+    for i in 0u32..n { l.groups[0u64].lists.objects.push(ObjectRow.none()) }
+    std.mem.take(mut l.groups)
+}
+
+test "what any view sees is kept, and refined for the one that sees it largest" {
+    let look = |x: f32, to: f32, px: f32| -> ListView {
+        rule_lens(pe_math.vec3(x, 2.0f32, 0.0f32), pe_math.vec3(to, 2.0f32, 0.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32), 0.08f32, px)
+    }
+    let (west, east) = (look(-40.0f32, -80.0f32, 760.0f32), look(40.0f32, 80.0f32, 760.0f32))
+    let p = pe_math.vec3(60.0f32, 2.0f32, 0.0f32)
+    let (alone, other, both) = (ListSight.of(west), ListSight.of(east), ListSight.new([west, east]))
+    assert alone.largest(p, 1.0f32) == 0u64
+    assert alone.distance(p) == 100.0f32
+    assert !alone.sees_ball(p, 1.0f32) && other.sees_ball(p, 1.0f32) && both.sees_ball(p, 1.0f32)
+    assert both.largest(p, 1.0f32) == 1u64
+    assert both.distance(p) == 20.0f32
+    // A view that faces the point wins over a closer one that looks away.
+    let behind = pe_math.vec3(-30.0f32, 2.0f32, 0.0f32)
+    let facing = look(60.0f32, -30.0f32, 760.0f32)
+    assert !alone.sees_ball(behind, 1.0f32) && ListSight.of(facing).sees_ball(behind, 1.0f32)
+    let pair = ListSight.new([west, facing])
+    assert pair.largest(behind, 1.0f32) == 1u64
+    assert pair.distance(behind) == 10.0f32
+    // Seen by neither, the larger projection decides.
+    let hidden = pe_math.vec3(0.0f32, 2.0f32, 300.0f32)
+    let two = ListSight.new([east, look(-40.0f32, -80.0f32, 2000.0f32)])
+    assert !two.sees_ball(hidden, 1.0f32)
+    assert two.largest(hidden, 1.0f32) == 1u64
+}
+
+test "a camera that looks up sees no ground beneath it" {
+    let eye = pe_math.vec3(15.0f32, 2.0f32, 15.0f32)
+    let sky = ListSight.of(rule_lens(eye, pe_math.vec3(15.0f32, 102.0f32, 15.0f32), pe_math.vec3(0.0f32, 0.0f32, -1.0f32), 0.1f32, 760.0f32))
+    // The ball around this ground would reach the eye.
+    assert !sky.sees(pe_math.vec3(-10.0f32, -0.5f32, -10.0f32), pe_math.vec3(40.0f32, 0.25f32, 40.0f32), 0.0f32)
+    assert sky.sees(pe_math.vec3(10.0f32, 12.0f32, 10.0f32), pe_math.vec3(20.0f32, 18.0f32, 20.0f32), 0.0f32)
+    assert !sky.sees(pe_math.vec3(60.0f32, 0.0f32, 60.0f32), pe_math.vec3(85.0f32, 10.0f32, 85.0f32), 0.0f32)
+}
+
+test "a model in pieces draws those in view from near to far, and asks for their textures" {
+    let pieces: Vec<ModelPiece> = []
+    for (i, z) in [(0u32, -180.0f32), (1u32, -50.0f32), (2u32, -15.0f32), (3u32, 40.0f32)] {
+        let x = i.to_f32() * 0.1f32
+        pieces.push(ModelPiece { first: i * 3u32, count: 3u32, rest: PieceBounds { lo: pe_math.vec3(x - 5.0f32, 0.0f32, z - 5.0f32), hi: pe_math.vec3(x + 5.0f32, 0.2f32, z + 5.0f32) } })
+    }
+    let paints = [PiecePaint { texture: .Some(7u32) } for _ in 0u32..4u32]
+    let l = rule_lists([DrawModel.of(move pieces)], [rule_actor(1u32, 0u32, pe_math.Vec3.zero(), move paints)])
+    let eye = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+    l.frame.pair = 75.0f32
+    l.frame.sight.look([rule_lens(eye, pe_math.vec3(0.0f32, 102.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, -1.0f32), 0.1f32, 760.0f32)])
+    l.picture([])
+    assert (l.solid.draws.len(), l.stats.submitted) == (0u64, 0u32)
+    assert l.demand.scores[7u64] == 0.0f32
+    // The farthest is out of reach of the near shadows.
+    assert l.stats.shadow == 3u32
+    l.frame.sight.look([rule_lens(eye, pe_math.vec3(0.0f32, 2.0f32, -100.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32), 0.1f32, 760.0f32)])
+    l.picture([])
+    assert l.stats.submitted == 3u32
+    assert l.demand.scores[7u64] > 0.0f32
+    assert all_runs(l.solid) == [(6u32, 1u32), (3u32, 1u32), (0u32, 1u32)]
+}
+
+test "skin and hair draw after everything else and never share a draw" {
+    let piece = |start: u32, living: bool| -> ListedPiece { ListedPiece { start, count: 3u32, program: if living { 2u32 } else { 0u32 } } }
+    let (rows, out, b) = (blank_rows(1u32), Vec.new<ObjectRow>(), PieceBatch.new(false, false))
+    // Two copies of one piece wear different materials: one plain, one skin.
+    for p in [piece(30u32, true), piece(10u32, false), piece(30u32, false), piece(30u32, false), piece(20u32, true), piece(20u32, true)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert all_runs(b) == [(10u32, 1u32), (30u32, 2u32), (20u32, 2u32), (30u32, 1u32)]
+    assert b.starts == [0u64, 2u64, 2u64, 4u64, 4u64]
+    b.clear()
+    for p in [piece(30u32, false), piece(10u32, false)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert (b.starts[2u64], b.draws.len()) == (2u64, 2u64)
+    // The last plain piece and the first of skin can be the same piece.
+    b.clear()
+    for p in [piece(30u32, true), piece(30u32, false)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert (b.starts[2u64], b.draws.len()) == (1u64, 2u64)
+    b.clear()
+    b.compile_solid(rows, mut out)
+    assert (b.starts, b.draws.len()) == ([0u64; 5], 0u64)
+}
+
+test "each program has its own draws, and materials with programs come after them" {
+    let piece = |start: u32, program: u32| -> ListedPiece { ListedPiece { start, count: 3u32, program } }
+    let (rows, out, b) = (blank_rows(1u32), Vec.new<ObjectRow>(), PieceBatch.new(false, false))
+    for p in [piece(30u32, 2u32), piece(20u32, 1u32), piece(10u32, 0u32), piece(20u32, 0u32), piece(20u32, 1u32)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert drawn_runs(b, b.span(0u64)) == [(10u32, 1u32), (20u32, 1u32)]
+    assert drawn_runs(b, b.span(1u64)) == [(20u32, 2u32)]
+    assert drawn_runs(b, b.span(2u64)) == [(30u32, 1u32)]
+    // Hair comes after a program that draws nothing.
+    b.clear()
+    for p in [piece(40u32, 3u32), piece(20u32, 1u32), piece(40u32, 3u32)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert b.starts == [0u64, 0u64, 1u64, 1u64, 2u64]
+    assert drawn_runs(b, b.span(3u64)) == [(40u32, 2u32)]
+    b.clear()
+    for p in [piece(50u32, 4u32), piece(60u32, 0u32)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert b.starts == [0u64, 1u64, 1u64, 1u64, 1u64]
+    assert drawn_runs(b, b.span(4u64)) == [(50u32, 1u32)]
+    // The largest program with the largest number and every flag stay apart in one number.
+    b.clear()
+    let last = ListedPiece { start: 1u32, count: 3u32, program: 4u32, master: (1u32 << 24u32) - 1u32, masked: true }
+    let next = ListedPiece { start: 2u32, count: 3u32, program: 0u32, master: last.master }
+    let thin = ListedPiece { start: 3u32, count: 3u32, program: 4u32, master: last.master, masked: true, deferred: true }
+    for p in [last, next, thin, piece(4u32, 4u32)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert all_runs(b) == [(4u32, 1u32), (3u32, 1u32), (2u32, 1u32), (1u32, 1u32)]
+    assert (b.builtin_end, b.gbuf_end) == (1u64, 1u64)
+    assert [(r.program, r.masked, r.deferred) for r in b.ranges] == [(4u32, true, true), (0u32, false, false), (4u32, true, false)]
+    assert [(r.from, r.to) for r in b.ranges] == [(1u64, 2u64), (2u64, 3u64), (3u64, 4u64)]
+}
+
+test "solid copies come before those with holes, and near ones first" {
+    let rows = blank_rows(7u32)
+    for i in 0u32..7u32 { rows[0u64].lists.objects[i.to_u64()].refs[0u64] = 10u32 + i }
+    let b = PieceBatch.new(false, false)
+    let all: [(u32, u32, bool, f32); 7] = [
+        (20u32, 0u32, true, 1.0f32), (20u32, 0u32, false, 9.0f32), (20u32, 0u32, false, 4.0f32), (10u32, 0u32, false, 25.0f32)
+        (10u32, 0u32, false, 16.0f32), (40u32, 1u32, true, 2.0f32), (30u32, 1u32, false, 5.0f32)
+    ]
+    for i in 0u64..7u64 {
+        let (start, program, masked, distance) = all[i]
+        b.pending.push(ListedPiece { start, count: 3u32, distance, object: i.to_u32(), program, masked })
+    }
+    let out: Vec<ObjectRow> = []
+    b.compile_solid(rows, mut out)
+    assert [r.refs[0u64] for r in out] == [12u32, 11u32, 14u32, 13u32, 10u32, 16u32, 15u32]
+    assert drawn_runs(b, b.span_of(0u64, false)) == [(20u32, 2u32), (10u32, 2u32)]
+    assert drawn_runs(b, b.span_of(0u64, true)) == [(20u32, 1u32)]
+    assert drawn_runs(b, b.span_of(1u64, false)) == [(30u32, 1u32)]
+    assert drawn_runs(b, b.span_of(1u64, true)) == [(40u32, 1u32)]
+    assert drawn_runs(b, b.span(0u64)) == [(20u32, 2u32), (10u32, 2u32), (20u32, 1u32)]
+    assert drawn_runs(b, b.span(2u64)).is_empty()
+}
+
+test "strands fade in over a few pictures and land at once on a cut" {
+    let (fade, pictures) = (0.0f32, 0u32)
+    while fade < 1.0f32 {
+        let next = strand_fade(fade, true, false)
+        assert next > fade && next - fade <= 0.125001f32
+        fade = next
+        pictures += 1u32
+    }
+    assert pictures == 8u32
+    assert strand_fade(fade, true, false) == 1.0f32
+    for _ in 0u32..pictures { fade = strand_fade(fade, false, false) }
+    assert (fade, strand_fade(fade, false, false)) == (0.0f32, 0.0f32)
+    assert (strand_fade(0.3f32, true, true), strand_fade(0.3f32, false, true)) == (1.0f32, 0.0f32)
+}
+
+priv fn InstanceLists.clear_depths(l: InstanceLists) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for d in l.clear_ones.draws { for i in d.from..d.to { out.push(l.instances[i.to_u64()].current[2u64][3u64]) } }
+    out
+}
+
+test "see-through pieces draw from far to near, moved in the order by their offsets" {
+    let clear = |z: f32| -> ActorPart {
+        ActorPart.new(0u32, pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, z)), [PiecePaint { opacity: 0.5f32 }])
+    }
+    let one = rule_lists([rule_model(0u32)], [SceneActor.new(1u32, [clear(3.0f32), clear(-2.0f32), clear(1.0f32)])])
+    one.picture([])
+    assert one.solid.draws.is_empty()
+    assert all_runs(one.clear_ones) == [(0u32, 3u32)]
+    assert one.stats.transparent == 3u32
+    assert one.clear_depths() == [-2.0f32, 1.0f32, 3.0f32]
+
+    let order = |far: f32, middle: f32, near: f32, whole: f32, last: f32| -> Vec<f32> {
+        let actors: Vec<SceneActor> = [
+            SceneActor.new(1u32, [clear(-2.0f32)]), SceneActor.new(2u32, [clear(0.0f32)]), SceneActor.new(3u32, [clear(2.0f32), clear(2.5f32)])
+        ]
+        for i in 0u32..3u32 { actors[i.to_u64()].state = .Some(i) }
+        actors[2u64].parts[0u64].sort_offset = whole
+        actors[2u64].parts[1u64].sort_offset = whole + last
+        let l = rule_lists([rule_model(0u32)], move actors)
+        l.picture([ActorState { sort_offset: far }, ActorState { sort_offset: middle }, ActorState { sort_offset: near }])
+        l.clear_depths()
+    }
+    assert order(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == [-2.0f32, 0.0f32, 2.0f32, 2.5f32]
+    assert order(-4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == [0.0f32, 2.0f32, -2.0f32, 2.5f32]
+    // More than the distance to the eye still sorts.
+    assert order(-4000.0f32, -5000.0f32, 0.0f32, 0.0f32, 0.0f32) == [2.0f32, 2.5f32, -2.0f32, 0.0f32]
+    assert order(0.0f32, 0.0f32, 0.0f32, 3.0f32, 0.0f32) == [-2.0f32, 2.0f32, 2.5f32, 0.0f32]
+    assert order(0.0f32, 0.0f32, 0.0f32, 3.0f32, 6.0f32) == [2.5f32, -2.0f32, 2.0f32, 0.0f32]
+    assert order(0.0f32, 0.0f32, -3.0f32, 3.0f32, 6.0f32) == [2.5f32, -2.0f32, 0.0f32, 2.0f32]
+}
+
+test "the size on the screen chooses between the levels and what each of them wears" {
+    let m = rule_model(0u32)
+    m.detail = .Some(ModelDetail { page: 32u32, threshold: 10.0f32, ranges: [[0u32, 3u32]] })
+    m.steps.push(ModelStep { below: 40.0f32, ranges: [[3u32, 3u32]] })
+    m.steps.push(ModelStep { below: 20.0f32, ranges: [[6u32, 3u32]] })
+    // The finest, then the second, then the last, which is also that of the model without its detail.
+    let worn = |texture: u32| -> PiecePaint { PiecePaint { texture: .Some(texture) } }
+    let l = rule_lists([move m], [rule_actor(1u32, 0u32, pe_math.Vec3.zero(), [worn(4u32), worn(4u32), worn(5u32), worn(6u32)])])
+    l.models[0u64].loaded = .Some(3u32)
+    let (seen, scale) = (Vec.new<(u32, u32)>(), 0.01f32)
+    for _ in 0u32..400u32 {
+        l.models[0u64].detail = .Some(ModelDetail { page: 32u32, threshold: 10.0f32 * scale, ranges: [[0u32, 3u32]] })
+        l.models[0u64].steps[0u64].below = 40.0f32 * scale
+        l.models[0u64].steps[1u64].below = 20.0f32 * scale
+        l.picture([])
+        let now = (l.solid.draws[0u64].first, l.instances[0u64].refs[2u64] & 0xffu32)
+        if seen.is_empty() || seen[seen.len() - 1u64] != now { seen.push(now) }
+        scale *= 1.03f32
+    }
+    assert seen == [(3u32, 4u32), (6u32, 4u32), (9u32, 5u32), (0u32, 6u32)]
+}
+
+test "copies of many models draw together and keep their numbers" {
+    let (models, actors): (Vec<DrawModel>, Vec<SceneActor>) = ([], [])
+    for id in 0u32..40u32 {
+        models.push(rule_model(id * 3u32))
+        for k in 0u32..3u32 {
+            actors.push(rule_actor(2000u32 + id * 3u32 + k, id, pe_math.vec3(k.to_f32(), 0.0f32, 0.0f32), [PiecePaint { texture: .Some(50u32 + id) }]))
+        }
+    }
+    let l = rule_lists(move models, move actors)
+    l.frame.pair = 75.0f32
+    l.picture([])
+    assert (l.stats.submitted, l.solid.draws.len(), l.shadow.draws.len()) == (120u32, 40u64, 40u64)
+    let seen = [0u32 for _ in 0u32..120u32]
+    for i in 0u64..120u64 {
+        let refs = l.instances[i].refs
+        seen[(refs[0u64] - 2000u32).to_u64()] += 1u32
+        assert refs[2u64] == 50u32 + (refs[0u64] - 2000u32) / 3u32
+    }
+    for n in seen { assert n == 1u32 }
+}
+
+test "a model that breaks shows its whole or its pieces and never both" {
+    let broken = rule_model(9u32)
+    broken.rigged = true
+    broken.pieces[0u64].skinned = true
+    broken.pieces[0u64].posed = true
+    let part = |model: u32, form: Option<bool>| -> ActorPart {
+        let p = ActorPart.new(model, pe_math.Mat4.identity(), [PiecePaint {}])
+        p.broken = form
+        p
+    }
+    // The wall, its pieces, its box, and a ball, which belongs to the whole like its parent.
+    let wall = SceneActor.new(1u32, [part(0u32, .Some(false)), part(3u32, .Some(true)), part(1u32, .Some(false)), part(2u32, .Some(false))])
+    wall.state = .Some(0u32)
+    wall.posed = .Some(0u32)
+    let l = rule_lists([rule_model(0u32), rule_model(3u32), rule_model(6u32), move broken], [move wall])
+    let still = PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} }
+    let posed = [still, PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds { lo: pe_math.vec3(-1.0f32, 0.0f32, 0.0f32), hi: pe_math.vec3(4.0f32, 3.0f32, 0.0f32) }, joints: 1u32, pose: 7u64 }, still, still]
+    let forms: [Option<u64>; 7] = [.None, .Some(1u64), .Some(2u64), .Some(2u64), .Some(2u64), .Some(3u64), .None]
+    for pieces in forms {
+        l.prepare([ActorState { pieces }], posed)
+        l.frame.reset = false
+        if pieces is .Some(_) {
+            assert (all_runs(l.solid), l.stats.skinned) == ([(9u32, 1u32)], 1u32)
+        } else {
+            assert (all_runs(l.solid), l.stats.skinned) == ([(0u32, 1u32), (3u32, 1u32), (6u32, 1u32)], 0u32)
+        }
+    }
+}
+
+test "the least alpha that shows and the fading of an actor do not mix" {
+    let l = rule_lists([rule_model(0u32)], [driven_actor(1u32, 0u32, 0u32, [PiecePaint { cutoff: 0.6f32 }])])
+    l.picture([ActorState {}])
+    assert (l.stats.submitted, l.stats.transparent) == (1u32, 0u32)
+    assert (l.instances[0u64].glow[3u64], l.instances[0u64].tint[3u64]) == (0.6f32, 1.0f32)
+    l.picture([ActorState { opacity: 0.75f32 }])
+    assert l.stats.transparent == 1u32
+    assert (l.instances[0u64].glow[3u64], l.instances[0u64].tint[3u64]) == (0.6f32, 0.75f32)
+    // Nothing of it reaches this alpha.
+    l.groups[0u64].actors[0u64].parts[0u64].paints[0u64].cutoff = 1.4f32
+    l.forget()
+    l.picture([ActorState { opacity: 0.75f32 }])
+    assert (l.stats.submitted, l.instances.len()) == (0u32, 0u64)
+}
+
+test "holes in a material or in the alpha of a vertex take a piece out of the solid ones" {
+    let actor = |tag: u32, cutoff: f32| -> SceneActor { rule_actor(tag, tag, pe_math.Vec3.zero(), [PiecePaint { cutoff }]) }
+    let l = rule_lists([rule_model(0u32), rule_model(3u32), rule_model(6u32), rule_model(9u32)], [actor(1u32, 0.0f32), actor(2u32, 0.5f32), actor(3u32, 0.0f32)])
+    l.models[3u64].pieces[0u64].low_alpha = true
+    l.picture([])
+    assert drawn_runs(l.solid, l.solid.span_of(0u64, false)) == [(3u32, 1u32)]
+    assert l.solid.span_of(0u64, true) == [1u64, 3u64]
+    // A finer mesh that has loaded can have such a vertex too.
+    l.models[1u64].pieces[0u64].low_alpha = true
+    l.forget()
+    l.picture([])
+    assert l.solid.span_of(0u64, false) == [0u64, 0u64]
+    assert l.solid.span_of(0u64, true) == [0u64, 3u64]
+}
+
+test "sections that were shot away neither draw nor cast" {
+    let pieces: Vec<ModelPiece> = []
+    for i in 0u32..3u32 {
+        let (p, x) = (rule_piece(i * 3u32), i.to_f32() * 2.0f32 - 2.0f32)
+        p.rest = PieceBounds { lo: pe_math.vec3(x - 1.0f32, 0.0f32, 0.0f32), hi: pe_math.vec3(x + 1.0f32, 1.0f32, 0.0f32) }
+        pieces.push(p)
+    }
+    let l = rule_lists([DrawModel.of(move pieces)], [driven_actor(1u32, 0u32, 0u32, [PiecePaint {} for _ in 0u32..3u32])])
+    l.frame.pair = 75.0f32
+    l.picture([ActorState {}])
+    assert (l.solid.draws.len(), l.stats.shadow) == (3u64, 3u32)
+    l.picture([ActorState { sections: 2u32 }])
+    assert all_runs(l.solid) == [(3u32, 1u32)]
+    assert l.stats.shadow == 1u32
+}
+
+test "a material that casts no shadow is still drawn" {
+    for (shadowless, casters) in [(false, 1u32), (true, 0u32)] {
+        let l = rule_lists([rule_model(0u32)], [rule_actor(1u32, 0u32, pe_math.Vec3.zero(), [PiecePaint { shadowless }])])
+        l.frame.pair = 75.0f32
+        l.picture([])
+        assert (l.solid.draws.len(), l.stats.shadow) == (1u64, casters)
+    }
+}
+
+test "textures of twelve bits fit into the words of a row" {
+    for (primary, glow) in [(0u32, NO_TEXTURE), (500u32, 2015u32), (2015u32, 4095u32), (NO_TEXTURE, 4080u32)] {
+        let w = slot_words(primary, glow, 0xabcd_ef00u32, 0x1234_5600u32, 0x3fu32)
+        assert (w[0u64] & 0xffu32) | (((w[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32) << 8u32) == primary & 0xfffu32
+        assert (w[1u64] & 0xffu32) | (((w[2u64] >> GLOW_SLOT_HIGH) & 0xfu32) << 8u32) == glow & 0xfffu32
+        assert (w[0u64] & 0xffff_ff00u32, w[1u64] & 0xffff_ff00u32, w[2u64] & 0xffffu32) == (0xabcd_ef00u32, 0x1234_5600u32, 0x3fu32)
+    }
+    let l = rule_lists([rule_model(0u32)], [rule_actor(1u32, 0u32, pe_math.Vec3.zero(), [
+        PiecePaint { texture: .Some(500u32), emissive: .Some(2015u32), glow_map: 2015u32, glow: pe_math.Vec3.one(), blend: true }
+    ])])
+    l.picture([])
+    let r = l.instances[l.clear_ones.draws[0u64].from.to_u64()]
+    assert (r.refs[2u64] & 0xffu32) | (((r.custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32) << 8u32) == 500u32
+    assert (r.refs[3u64] & 0xffu32) | (((r.custom[2u64] >> GLOW_SLOT_HIGH) & 0xfu32) << 8u32) == 2015u32
+    assert l.demand.scores[500u64] > 0.0f32 && l.demand.clear_scores[500u64] > 0.0f32 && l.demand.clear_scores[2015u64] > 0.0f32
+}

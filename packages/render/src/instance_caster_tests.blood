@@ -1,0 +1,260 @@
+/// The rules by which pieces come into shadow maps, each on a scene of a few triangles. The tests of
+/// the Rust version at 01d63e8e check the same.
+namespace pe_render
+
+/// Of a map of the sun: how many it keeps and how many it draws in every picture.
+priv fn InstanceLists.sun_counts(l: InstanceLists, k: u64) -> (u32, u32) { (l.sums.static_counts[k], l.sums.dynamic_counts[k]) }
+
+priv const EVERY_MAP: [CascadeAction; 5] = [.Full, .Full, .Full, .Full, .Full]
+priv const NO_MAP: [CascadeAction; 5] = [.Skip, .Skip, .Skip, .Skip, .Skip]
+
+test "each map of the sun holds what stands in it, and tells what moves from what stays" {
+    let sun = pe_math.vec3(0.54f32, 0.91f32, 0.34f32).normalize()
+    let side = sun.cross(pe_math.vec3(0.0f32, 1.0f32, 0.0f32)).normalize()
+    let map = |width: f32, reach: f32| -> OrthoFrustum { OrthoFrustum.from_clip(cascade_matrix(pe_math.Vec3.zero(), sun, width, 2048u32, reach)) }
+    let actors: Vec<SceneActor> = []
+    for (i, away) in [(0u32, 0.0f32), (1u32, 7.0f32), (2u32, 40.0f32), (3u32, 200.0f32)] { actors.push(rule_actor(i + 1u32, 0u32, side.scale(away), [PiecePaint {}])) }
+    actors.push(driven_actor(5u32, 0u32, 0u32, [PiecePaint {}]))
+    actors.push(driven_actor(6u32, 1u32, 1u32, [PiecePaint {}]))
+    actors[5u64].posed = .Some(0u32)
+    let walker = rule_model(3u32)
+    walker.rigged = true
+    walker.pieces[0u64].skinned = true
+    walker.pieces[0u64].posed = true
+    let l = rule_lists([rule_model(0u32), move walker], move actors)
+    l.frame.sun = .Some([map(18.0f32, 118.0f32), map(148.0f32, 118.0f32), map(384.0f32, cascade_reach(384.0f32)), map(1024.0f32, cascade_reach(1024.0f32)), map(DETAIL_WIDTH, 118.0f32)])
+    let (tree, walks) = (ActorState { translation: side.scale(6.0f32) }, ActorState { translation: side.scale(5.0f32), animated: true })
+    let show = |mut l: InstanceLists, opacity: f32, step: u32| {
+        let at = walks.translation.add(pe_math.vec3(0.0f32, 0.05f32 * step.to_f32(), 0.0f32))
+        let fading = tree
+        fading.opacity = opacity
+        let bounds = PieceBounds { lo: at.sub(pe_math.vec3(1.0f32, 0.0f32, 0.0f32)), hi: at.add(pe_math.vec3(1.0f32, 1.0f32, 0.0f32)) }
+        l.prepare([fading, walks], [PosedPiece { place: pe_math.Mat4.from_translation(walks.translation), bounds, joints: 1u32, pose: 100u64 + step.to_u64() }])
+        l.frame.reset = false
+        l.frame.picture += 1u32
+    }
+    show(mut l, 1.0f32, 1u32)
+    // Eight metres hold the middle alone, eighteen also the tree and the walker, and only a kilometre
+    // holds what stands 200 metres away.
+    assert [l.sun_counts(k) for k in 0u64..5u64] == [(3u32, 1u32), (4u32, 1u32), (4u32, 1u32), (5u32, 1u32), (1u32, 0u32)]
+    let first = l.sums
+    l.commit(EVERY_MAP, [], [], [.None, .None])
+    assert l.stats.shadow == 6u32
+
+    // The walker goes on. All else stays as it was.
+    show(mut l, 1.0f32, 2u32)
+    assert l.sums.static_hashes == first.static_hashes
+    assert l.sums.dynamic_hashes[4u64] == first.dynamic_hashes[4u64]
+    for k in 0u64..4u64 { assert l.sums.dynamic_hashes[k] != first.dynamic_hashes[k] }
+    let rows = l.instances.len()
+    l.commit([.ComposeOverStatic, .ComposeOverStatic, .ComposeOverStatic, .ComposeOverStatic, .Skip], [], [], [.None, .None])
+    assert l.instances.len() - rows == 4u64
+    assert (l.stats.shadow, l.sun_parts[4u64]) == (1u32, 0u32)
+
+    // The tree begins to fade. It leaves the kept depth at once, which then holds while it goes on.
+    show(mut l, 0.7f32, 2u32)
+    for k in 0u64..4u64 {
+        assert l.sums.static_hashes[k] != first.static_hashes[k]
+        assert l.sums.dynamic_counts[k] == 2u32
+    }
+    let fading = l.sums
+    show(mut l, 0.4f32, 2u32)
+    assert l.sums.static_hashes == fading.static_hashes
+    assert l.sums.dynamic_hashes[0u64] != fading.dynamic_hashes[0u64]
+    show(mut l, 0.0f32, 2u32)
+    assert l.sums.static_hashes == fading.static_hashes
+    assert l.sums.dynamic_counts[0u64] == 1u32
+}
+
+/// The widest map of the sun alone.
+priv fn wide_map() -> pe_math.Mat4 {
+    cascade_matrix(pe_math.Vec3.zero(), pe_math.vec3(0.3f32, 0.9f32, 0.2f32).normalize(), 1024.0f32, 2048u32, cascade_reach(1024.0f32))
+}
+
+test "between two turns a map gathers what moves and what has come to rest since" {
+    let l = rule_lists([rule_model(0u32)], [rule_actor(1u32, 0u32, pe_math.vec3(6.0f32, 0.0f32, 0.0f32), [PiecePaint {}]), driven_actor(2u32, 0u32, 0u32, [PiecePaint {}])])
+    let show = |mut l: InstanceLists, picture: u32, x: f32, kept: u32| -> (u32, u32) {
+        let maps = [OrthoFrustum.inactive(); 5]
+        maps[3u64] = if kept == 0u32 { OrthoFrustum.from_clip(wide_map()) } else { OrthoFrustum.between(wide_map(), kept) }
+        l.frame.sun = .Some(maps)
+        l.frame.picture = picture
+        l.prepare([ActorState { translation: pe_math.vec3(x, 0.0f32, 0.0f32) }], [])
+        l.frame.reset = false
+        l.sun_counts(3u64)
+    }
+    // Its turn gathers all of them.
+    assert show(mut l, 1u32, 0.0f32, 0u32) == (2u32, 0u32)
+    assert show(mut l, 2u32, 1.0f32, 0u32) == (1u32, 1u32)
+    // Between two turns the house needs no look, and the ship counts where it is.
+    assert show(mut l, 3u32, 2.0f32, 2u32) == (0u32, 1u32)
+    let there = l.sums.dynamic_hashes[3u64]
+    assert show(mut l, 4u32, 3.0f32, 2u32) == (0u32, 1u32)
+    assert l.sums.dynamic_hashes[3u64] != there
+    // The ship lands. The kept depth is from before, so it stays among those that move until the next turn.
+    for picture in 5u32..40u32 { assert show(mut l, picture, 3.0f32, 2u32) == (0u32, 1u32) }
+    assert show(mut l, 40u32, 3.0f32, 0u32) == (2u32, 0u32)
+    assert show(mut l, 41u32, 3.0f32, 40u32) == (0u32, 0u32)
+    l.commit(NO_MAP, [], [], [.None, .None])
+    assert l.sun_parts[3u64] == 0u32
+}
+
+test "a wide map draws the still casters that reach into its tiles" {
+    let house = |tag: u32, x: f32| -> SceneActor { rule_actor(tag, 0u32, pe_math.vec3(x, 0.0f32, 0.0f32), [PiecePaint {}]) }
+    let l = rule_lists([rule_model(0u32)], [house(1u32, -300.0f32), house(2u32, 0.0f32), house(3u32, 300.0f32), driven_actor(4u32, 0u32, 0u32, [PiecePaint {}])])
+    let map = OrthoFrustum.from_clip(wide_map())
+    map.calm = true
+    let maps = [OrthoFrustum.inactive(); 5]
+    maps[3u64] = map
+    l.frame.sun = .Some(maps)
+    let ship = |t: f32| -> ActorState { ActorState { translation: pe_math.vec3(100.0f32 + t, 0.0f32, 0.0f32) } }
+    l.picture([ship(1.0f32)])
+    l.picture([ship(2.0f32)])
+    assert (l.casters[0u64].stills.len(), l.casters[1u64].stills.len(), l.sums.dynamic_counts[3u64]) == (0u64, 3u64, 1u32)
+    // Each is told apart, stands where it is drawn and stays the same.
+    let old = [(s.place, s.rect) for s in l.casters[1u64].stills]
+    l.picture([ship(3.0f32)])
+    for i in 0u64..3u64 { assert (l.casters[1u64].stills[i].place, l.casters[1u64].stills[i].rect) == old[i] }
+    assert old[0u64].0 != old[1u64].0 && old[1u64].0 != old[2u64].0
+    let middle = map.clip.transform_point3(pe_math.Vec3.zero())
+    let holds = |r: [f32; 4]| -> bool { r[0u64] < middle.x && middle.x < r[2u64] && r[1u64] < middle.y && middle.y < r[3u64] }
+    assert [holds(o.1) for o in old] == [false, true, false]
+    // One tile at the middle, and the ship as ever.
+    let actions = NO_MAP
+    actions[3u64] = .PatchStaticAndCompose
+    let tiles = SunTiles {}
+    tiles.add([middle.x, middle.y, middle.x, middle.y])
+    l.commit(actions, [], [], [.None, .Some(tiles)])
+    assert (copies(l.sun_static[3u64]), copies(l.sun_moving[3u64]), l.sun_parts[3u64]) == (1u32, 1u32, 2u32)
+    l.picture([ship(4.0f32)])
+    l.commit(actions, [], [], [.None, .None])
+    assert l.sun_parts[3u64] == 4u32
+}
+
+test "a face of a lamp draws only the copies that reach into it" {
+    let piece = |start: u32, x: f32, radius: f32| -> ListedPiece {
+        ListedPiece { start, count: 3u32, distance: x, reach: pe_math.vec4(x, 0.0f32, 0.0f32, radius), half: pe_math.Vec3.splat(std.f32.abs(radius)) }
+    }
+    let (rows, out, b) = (blank_rows(1u32), Vec.new<ObjectRow>(), PieceBatch.new(true, false))
+    for i in 0u32..7u32 { out.push(ObjectRow.none()) }
+    for (start, x) in [(10u32, -3.0f32), (10u32, 2.0f32), (10u32, 4.0f32), (10u32, 9.0f32), (20u32, 5.0f32), (30u32, 40.0f32)] { b.pending.push(piece(start, x, 0.5f32)) }
+    b.compile_solid(rows, mut out)
+    // The face looks along +x and ends six metres away. Two copies stand behind it or beyond it.
+    let ahead = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let volume = LampVolume.new(lamp_projection(pe_math.Vec3.zero(), ahead, 0.7853982f32, 6.0f32), pe_math.Vec3.zero(), 6.0f32, 0.7853982f32)
+    let near = |b: PieceBatch, i: u64, moving: bool| -> Vec<(u32, u32)> {
+        let runs: Vec<[u32; 2]> = []
+        b.near(b.draws[i], volume, moving, mut runs)
+        [(r[0u64], r[1u64]) for r in runs]
+    }
+    assert near(b, 0u64, false) == [(8u32, 10u32)]
+    assert near(b, 1u64, false) == [(11u32, 12u32)]
+    assert near(b, 2u64, false).is_empty() && near(b, 0u64, true).is_empty()
+    // The copy at three metres moves, so it is drawn apart from the two around it.
+    b.clear()
+    out.clear()
+    for p in [piece(10u32, 2.0f32, 0.5f32), piece(10u32, 3.0f32, -0.5f32), piece(10u32, 4.0f32, 0.5f32), piece(20u32, 9.0f32, -0.5f32)] { b.pending.push(p) }
+    b.compile_solid(rows, mut out)
+    assert near(b, 0u64, false) == [(0u32, 1u32), (2u32, 3u32)]
+    assert near(b, 0u64, true) == [(1u32, 2u32)]
+    assert near(b, 1u64, false).is_empty() && near(b, 1u64, true).is_empty()
+}
+
+test "a piece moves once it has changed a few times in a row" {
+    let stir = Stir {}
+    // A jump, and later a change of detail.
+    for t in 0u32..60u32 { assert !stir.moves(if t < 5u32 { 1u64 } else if t < 40u32 { 2u64 } else { 3u64 }) }
+    let from: Vec<bool> = [stir.moves(stamp) for stamp in 10u64..14u64]
+    assert from == [false, false, true, true]
+    // It rests, and stays apart from what has never moved.
+    for _ in 0u32..600u32 { assert stir.moves(13u64) }
+}
+
+test "plants sway in the maps only while the wind blows" {
+    let wind = art.VisualWind { amplitude: 0.22f32, flutter: 0.04f32, frequency: 1.5f32 }
+    let swaying = rule_model(0u32)
+    swaying.pieces[0u64].wind = .Some(wind)
+    let l = rule_lists([move swaying, rule_model(3u32)], [
+        rule_actor(1u32, 0u32, pe_math.Vec3.zero(), [PiecePaint { family: 6u32, bits: (6u32 << 8u32) | wind.pack(), wind: true }])
+        rule_actor(2u32, 1u32, pe_math.Vec3.zero(), [PiecePaint { family: 6u32, bits: 6u32 << 8u32 }])
+    ])
+    l.frame.sun = .Some([rule_map(100.0f32); 5])
+    l.frame.keyed = true
+    l.frame.pair = 75.0f32
+    l.frame.wind_clock = 1.0f32
+    l.picture([])
+    assert l.has_wind
+    assert l.sun_counts(0u64) == (2u32, 0u32)
+    for i in 0u64..2u64 {
+        let refs = l.instances[i].refs
+        assert (refs[2u64] >> 8u32) & 7u32 == 6u32
+        if refs[0u64] == 1u32 {
+            let .Some(read) = art.VisualWind.unpack(refs[2u64]) else { assert false; return }
+            assert std.f32.abs(read.amplitude - wind.amplitude) < 0.015f32 && read.frequency == 1.5f32
+        } else {
+            assert art.VisualWind.unpack(refs[2u64]) is .None
+        }
+    }
+    let still = l.keys[0u64].half.length()
+
+    l.frame.wind = 1.5f32
+    l.picture([])
+    assert l.sun_counts(0u64) == (1u32, 1u32)
+    let (sum, key) = (l.sums.dynamic_hashes[0u64], l.keys[0u64])
+    assert key.half.length() > still + 0.1f32
+    l.frame.wind_clock = 2.0f32
+    l.picture([])
+    assert l.sums.dynamic_hashes[0u64] != sum
+    // Wind alone leaves older depth of a lamp usable.
+    assert l.keys[0u64].sway != key.sway && l.keys[0u64].stamp == key.stamp
+    assert key.sway != 0u64 && l.keys[1u64].sway == 0u64
+}
+
+test "lamps draw every caster in their reach however far from the camera" {
+    let l = rule_lists([rule_model(0u32)], [
+        rule_actor(tag, 0u32, pe_math.vec3(x, 0.0f32, 0.0f32), [PiecePaint {}]) for (tag, x) in [(1u32, 0.0f32), (2u32, 402.0f32), (3u32, 440.0f32)]
+    ])
+    l.frame.sun = .Some([rule_map(100.0f32); 5])
+    l.frame.keyed = true
+    l.frame.lamps_known = true
+    let origin = pe_math.vec3(400.0f32, 5.0f32, 0.0f32)
+    l.frame.lamps.add(origin, 25.0f32)
+    l.frame.lamps.sort()
+    l.picture([])
+    assert [k.center.x for k in l.keys] == [402.0f32]
+    // Its row goes to the card only with a face that sees it.
+    let face = |y: f32| -> LampDraw {
+        let axis = pe_math.vec3(0.0f32, y, 0.0f32)
+        let clip = lamp_projection(origin, axis, 0.7853982f32, 25.0f32)
+        LampDraw { slot: 0u64, tile: LampTile { level: 0u32, x: 0u32, y: 0u32, size: 64u32 }, clip, axis, volume: LampVolume.new(clip, origin, 25.0f32, 0.7853982f32) }
+    }
+    let faces = [face(1.0f32), face(-1.0f32)]
+    for (n, drawn) in [(0u64, 0u32), (1u64, 0u32), (2u64, 1u32)] {
+        let list: [LampDraw] = faces[0u64..n]
+        for (still, moves) in [(true, false), (false, false), (true, true), (false, true)] {
+            l.picture([])
+            for i in 0u64..l.groups[0u64].lists.shadow.len() { if moves { l.groups[0u64].lists.shadow[i].reach.w = -l.groups[0u64].lists.shadow[i].reach.w } }
+            if still { l.commit(NO_MAP, list, [], [.None, .None]) } else { l.commit(NO_MAP, [], list, [.None, .None]) }
+            // One that moves is drawn with the faces that are put together anew.
+            assert copies(l.shadow) == (if still != moves { drawn } else { 0u32 })
+        }
+    }
+}
+
+test "clustered casters of kept maps are told of and take no rows" {
+    let l = rule_lists([rule_model(0u32)], [
+        rule_actor(tag, 0u32, pe_math.vec3(x, 0.0f32, 0.0f32), [PiecePaint {}]) for (tag, x) in [(1u32, 0.0f32), (2u32, 60.0f32)]
+    ])
+    for i in 0u32..2u32 { l.groups[0u64].actors[i.to_u64()].parts[0u64].jobs = [.Some(i)] }
+    // The first map holds the near one alone, the others both.
+    let maps = [rule_map(100.0f32); 5]
+    maps[0u64] = rule_map(20.0f32)
+    l.frame.sun = .Some(maps)
+    for (first, others, drawn) in [(CascadeAction.Full, CascadeAction.Full, 2u64), (CascadeAction.Full, CascadeAction.Skip, 1u64), (CascadeAction.Skip, CascadeAction.Skip, 0u64)] {
+        l.picture([])
+        let rows = l.instances.len()
+        l.commit([first, others, others, others, others], [], [], [.None, .None])
+        let due = 0u64
+        for c in l.cut_casts { if c.drawn { due += 1u64 } }
+        assert (l.cut_casts.len(), due, l.instances.len() - rows) == (2u64, drawn, drawn)
+    }
+}

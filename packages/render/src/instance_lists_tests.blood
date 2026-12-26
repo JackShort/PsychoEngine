@@ -250,6 +250,8 @@ struct ListRun {
     held: bool
     origin: bool
     views: u64
+    /// Whether nothing of an actor at rest is kept for the next picture.
+    anew: bool = false
 }
 
 priv fn along(x: f32, y: f32, z: f32) -> pe_math.Mat4 { pe_math.Mat4.from_translation(pe_math.vec3(x, y, z)) }
@@ -325,7 +327,7 @@ priv fn list_actor(mut r: TestRng, i: u32, kind: u32, held: bool, mut jobs: u32)
     for k in kind..kind + (if kind == 4u32 { 2u32 } else { 1u32 }) {
         let n = LIST_PIECES[k.to_u64()]
         let turn = r.turn()
-        let part = ActorPart.new(k, turned_at(turn, r.vec(-1.0f32, 1.0f32)), [list_paint(k, i) for i in 0u32..n])
+        let part = ActorPart.new(k, turned_at(turn, r.vec(-1.0f32, 1.0f32)), [list_paint(k, j) for j in 0u32..n])
         let tint = r.vec(0.3f32, 1.0f32)
         let power = if r.one(5u32) == 0u32 { r.span(0.1f32, 3.0f32) } else { 0.0f32 }
         for j in 0u64..n.to_u64() {
@@ -478,6 +480,7 @@ priv fn list_pictures(run: ListRun, frames: u32) -> Vec<[u64; 7]> {
             for s in spheres { l.frame.lamps.add(s.truncate().add(shift), s.w) }
             l.frame.lamps.sort()
         }
+        if run.anew { l.forget() }
         l.prepare(states, posed)
         let d = l.digest_seen(mut styles)
         d.push(l.digest_cast(t, eye, run.sun))
@@ -695,9 +698,9 @@ priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec
     for b in l.sun_moving { d.batch(b) }
     d.batch(l.shadow)
     for c in l.cut_casts {
-        d.word(c.job)
+        d.word(c.job.to_u32())
         d.flag(c.drawn)
-        for v in c.place.to_cols_array() { d.real(v) }
+        for v in c.matrix.to_cols_array() { d.real(v) }
         d.flag(c.wind)
     }
     for k in 0u64..11u64 {
@@ -760,5 +763,17 @@ test "any number of threads gives the same lists" {
     for n in counts {
         let sum = std.sync.SimPool.with_threads<u64>(n, || -> u64 { list_sum(run, 14u32) })
         assert sum == one
+    }
+}
+
+test "an actor at rest is drawn from what was kept as if it were worked out again" {
+    let run = ListRun { seed: 36u32, actors: 300u32, sun: true, keys: true, reach: true, held: true, origin: true, views: 1u64 }
+    // The compact profile begins in the 28th picture, and nobody changes it while a game runs.
+    let (kept, anew) = (list_pictures(run, 27u32), list_pictures(ListRun { anew: true, ..run }, 27u32))
+    for t in 0u64..27u64 {
+        for i in 0u64..7u64 {
+            // The casters of lamps say how far they can have come, and only one at rest says zero.
+            if i != 2u64 { assert kept[t][i] == anew[t][i] }
+        }
     }
 }
