@@ -1,0 +1,162 @@
+/// The colours of a coat: what the body wears under each piece.
+namespace kernel.coat
+
+/// A linear colour for each point of a coat, and its roughness and metal.
+pub struct Tints {
+    pub colors: Vec<Vec3>
+    pub roughness: f32
+    pub metal: f32
+}
+
+/// How dark a piece is at its root, where others cover it.
+priv fn root_of(kind: Option<recipe.CoatKind>) -> f32 {
+    let .Some(k) = kind else { return 0.0 }
+    match k {
+        .Fur => 0.36
+        .Down => 0.42
+        .Feathers => 0.45
+        .Straw => 0.4
+        .Leaves => 0.4
+        .Scales => 0.3
+        .Shingles => 0.3
+    }
+}
+/// How bright a coat looks from outside against its tips, as the darker roots show here and there. Measured
+/// with rays on an egg, through what is cut out.
+priv fn shown(kind: Option<recipe.CoatKind>) -> f32 {
+    let .Some(k) = kind else { return 1.0 }
+    match k {
+        .Fur => 0.99
+        .Feathers => 0.93
+        .Down => 0.925
+        .Scales => 0.89
+        .Shingles => 0.89
+        .Straw => 0.99
+        .Leaves => 0.855
+    }
+}
+priv fn rough_of(kind: Option<recipe.CoatKind>) -> f32 {
+    if kind is .Some(.Scales) { return 0.38 }
+    if kind is .Some(.Leaves) { return 0.55 }
+    0.82
+}
+priv fn hue(c: Option<str>) -> Option<Vec3> {
+    let .Some(text) = c else { return .None }
+    if text.len() != 7 || !text.starts_with("#") { return .None }
+    let .Some(n) = kernel.preview.radix16(text[1..]) else { return .None }
+    .Some(kernel.preview.hex(n))
+}
+
+/// How a reader of the finished model turns the bytes of an image into light. Colours in images and colours
+/// of vertices only agree if a coat knows it.
+@derive(Copy, Eq, Show)
+pub enum Reader {
+    /// By the curve of sRGB, as the standard for exported files says.
+    Exact
+    /// By squaring, as this engine's shaders do. That is up to a quarter brighter in dark colours. Colours
+    /// of vertices and plain ones are exact.
+    Squares
+}
+/// What it sees where an image was meant to have this linear colour.
+@deterministic
+pub fn Reader.sees(r: Reader, c: Vec3) -> Vec3 {
+    if r == .Exact { return c }
+    let seen = |x: f32| -> f32 {
+        let e = kernel.preview.encode(x)
+        e * e
+    }
+    Vec3.new(seen(c.x), seen(c.y), seen(c.z))
+}
+
+/// The colours of one coat of a part. On average they are those of the paint below, so that a far level
+/// without the coat looks the same to `reader`.
+@deterministic
+pub fn tints(model: kernel.Model, part: u64, pelt: Pelt, reader: Reader) -> Tints {
+    let kind = pelt.blade.picture
+    let own = hue(pelt.coat.color)
+    let tip = hue(pelt.coat.tip)
+    let width = kernel.min(pelt.size[0], pelt.size[1]).to_f32() * 0.5f32
+    let under = kernel.check.each<Vec3>(pelt.under.len(), 64, |i: u64| -> Vec3 {
+        if own is .Some(c) { c } else { below(model, part, pelt.under[i], width, reader) }
+    })
+    let dark = root_of(kind)
+    let mean = if kind is .Some(k) { Picture.of(k).mean(reader) } else { 1.0f32 }
+    let level = 1.0f32 / (mean * shown(kind))
+    // A shape of the recipe wears its own materials.
+    let worn: Vec<Vec3> = [if s.to_u64() >= pelt.paints.len() { Vec3.ONE } else if pelt.paints[s.to_u64()] == NO_PAINT { Vec3.ZERO } else { model.look(.Some(pelt.paints[s.to_u64()])).color } for s in pelt.blade.surfaces]
+    let (roughness, metal) = (rough_of(kind), 0.0f32)
+    for m in pelt.paints {
+        if m == NO_PAINT { continue }
+        let l = model.look(.Some(m))
+        roughness = l.roughness
+        metal = l.metal
+        break
+    }
+    if pelt.coat.roughness is .Some(r) { roughness = r.to_f32() }
+    let plain = pelt.paints.is_empty() || own is .Some(_)
+    let n = pelt.blade.points.len()
+    let colors = kernel.check.each<Vec3>(pelt.points.len(), 1024, |i: u64| -> Vec3 {
+        let (piece, k) = (i / n, i % n)
+        let point = pelt.blade.points[k]
+        let along = kernel.clamp(point.along, 0.0, 1.0).to_f32()
+        let c = if !plain && k < worn.len() && worn[k] != Vec3.ZERO { worn[k] } else { under[piece * pelt.blade.columns + point.column] }
+        if tip is .Some(t) { c = kernel.single.lerp(c, t, along * along * (3.0f32 - 2.0f32 * along)) }
+        c = c * level * pelt.bright[piece] * (1.0f32 - dark * (1.0f32 - along))
+        // What is too bright for a picture with shades keeps its hue.
+        let light = Vec3.new(kernel.single.max(c.x, 0.0f32), kernel.single.max(c.y, 0.0f32), kernel.single.max(c.z, 0.0f32))
+        kernel.single.over(light, kernel.single.max(kernel.single.max_element(c), 1.0f32))
+    })
+    Tints { colors, roughness, metal }
+}
+/// Where a coat's shape wears no material of its own.
+priv const NO_PAINT: u32 = 0xFFFF_FFFF
+
+/// The place in a picture between three corners.
+@inline @deterministic
+priv fn amid(uv: [[f32; 2]; 3], w: [f64; 3]) -> [f32; 2] {
+    let (a, b, c) = (w[0].to_f32(), w[1].to_f32(), w[2].to_f32())
+    [uv[0][0] * a + uv[1][0] * b + uv[2][0] * c, uv[0][1] * a + uv[1][1] * b + uv[2][1] * c]
+}
+/// The paint of the body at one place.
+@deterministic
+priv fn below(model: kernel.Model, part: u64, r: Root, width: f32, reader: Reader) -> Vec3 {
+    let p = model.parts[part]
+    let t = r.triangle.to_u64()
+    let s = p.solid.owner[t].to_u64()
+    let material: Option<u32> = if s < p.solid.surfaces.len() && p.solid.surfaces[s].material is .Some(m) { .Some(m) } else { p.material }
+    let plain = model.look(material).color
+    let .Some(f) = model.finish else { return plain }
+    if !f.wears(material) || part >= f.uvs.len() || t >= f.uvs[part].len() { return plain }
+    let uv = f.uvs[part][t]
+    let corners = p.solid.corners(t)
+    let real = (corners[1] - corners[0]).cross(corners[2] - corners[0]).length().to_f32()
+    let flat = std.f32.abs((uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) - (uv[2][0] - uv[0][0]) * (uv[1][1] - uv[0][1]))
+    let scale = if real > 0.0f32 { std.f32.sqrt(flat / real) } else { 0.0f32 }
+    if part < f.coats.len() && t < f.coats[part].of.len() && f.coats[part].of[t] > 0u16 {
+        let k = f.coats[part].of[t].to_u64() - 1
+        let tint = Vec3.ZERO
+        for i in 0u64..3 {
+            let c = f.coats[part].tint[t][i]
+            tint += Vec3.new(c[0].to_f32() / 255.0f32, c[1].to_f32() / 255.0f32, c[2].to_f32() / 255.0f32) * r.weights[i].to_f32()
+        }
+        // The image by itself, as only its bytes are read.
+        let whole = f.tiles[k].color
+        let edge = f.repeating[f.tiles[k].image].size().to_f32()
+        let c = f.repeated(k, amid(uv, r.weights), width * scale * edge).color
+        let least = |x: f32| -> f32 { kernel.single.max(x, 1.0e-6f32) }
+        let image = Vec3.new(c.x / least(whole.x), c.y / least(whole.y), c.z / least(whole.z))
+        return reader.sees(image) * whole * tint
+    }
+    // From as wide a place as a piece, so that no speck of the paint colours one alone. All of it lies in the
+    // triangle: beyond that the image may show some other part.
+    let texels = kernel.single.min(width * scale * f.size().to_f32(), 2.0f32)
+    let place = r.mix(corners)
+    let sum = f.sample(amid(uv, r.weights), texels).color
+    for k in 0u64..3 {
+        let far = kernel.min(width.to_f64() / kernel.max((corners[k] - place).length(), 1.0e-12), 0.8)
+        let w: [f64; 3] = [r.weights[0] * (1.0 - far), r.weights[1] * (1.0 - far), r.weights[2] * (1.0 - far)]
+        w[k] += far
+        sum += f.sample(amid(uv, w), texels).color
+    }
+    reader.sees(kernel.single.over(sum, 4.0f32))
+}

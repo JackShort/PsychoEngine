@@ -1,0 +1,270 @@
+/// The finished images, each at every size down to one texel.
+namespace kernel.finish
+
+/// One texel before it is packed.
+@derive(Copy)
+pub struct Raw {
+    pub color: Vec3
+    pub rough: f32
+    pub metal: f32
+    pub height: f32
+    pub sky: f32
+    pub glow: Vec3
+}
+pub const Raw.NONE: Raw = Raw { color: Vec3.ZERO, rough: 0.0, metal: 0.0, height: 0.0, sky: 0.0, glow: Vec3.ZERO }
+/// What the renderer needs of a texel.
+@derive(Copy)
+pub struct Sample {
+    /// Linear.
+    pub color: Vec3
+    pub rough: f32
+    pub metal: f32
+    /// 1 is open.
+    pub occlusion: f32
+    /// In the texture's own frame: right, up and out.
+    pub normal: Vec3
+    pub glow: Vec3
+}
+@derive(Copy, Eq, Show)
+pub enum Look { Color, Normal, Orm, Glow }
+pub fn Look.place(l: Look) -> u64 { match l { .Color => 0, .Normal => 1, .Orm => 2, .Glow => 3 } }
+
+/// Colour, normal, occlusion with roughness and metal, glow.
+priv const BLANK: [[u8; 3]; 4] = [[0; 3]; 4]
+pub struct Level {
+    pub size: u64
+    pub list: Vec<[[u8; 3]; 4]>
+}
+pub struct Image {
+    /// Largest first, each half as wide as the one before.
+    pub levels: Vec<Level>
+    glows: bool
+}
+
+/// Steps between dark and bright when a colour is packed.
+priv const TONES: u64 = 16384
+/// The byte of each step. One table does for a whole image.
+priv fn tones() -> Vec<u8> { [std.f32.round(kernel.preview.encode(i.to_f32() / TONES.to_f32()) * 255.0f32).to_u8() for i in 0..TONES + 1] }
+@inline @deterministic
+priv fn pack(tone: [u8], c: Vec3) -> [u8; 3] {
+    let at = |x: f32| -> u8 { tone[(kernel.single.share(x) * TONES.to_f32() + 0.5f32).to_u64()] }
+    [at(c.x), at(c.y), at(c.z)]
+}
+@inline @deterministic
+priv fn unpack(c: [u8; 3]) -> Vec3 { Vec3.new(LINEAR[c[0].to_u64()], LINEAR[c[1].to_u64()], LINEAR[c[2].to_u64()]) }
+@inline @deterministic
+priv fn bytes_of(v: Vec3) -> [u8; 3] { [kernel.single.byte(v.x), kernel.single.byte(v.y), kernel.single.byte(v.z)] }
+@inline @deterministic
+priv fn ratio(c: [u8; 3]) -> Vec3 { Vec3.new(c[0].to_f32() / 255.0f32, c[1].to_f32() / 255.0f32, c[2].to_f32() / 255.0f32) }
+/// From -1 to 1 along each axis, and back to what bytes hold.
+@inline @deterministic
+priv fn signed(c: [u8; 3]) -> Vec3 { ratio(c) * 2.0f32 - Vec3.ONE }
+@inline @deterministic
+priv fn unsigned(n: Vec3) -> [u8; 3] { bytes_of(n * 0.5f32 + Vec3.splat(0.5f32)) }
+
+/// The texels beside one.
+@deterministic
+priv fn beside(size: u64, i: u64) -> Vec<u64> {
+    let (x, y) = (i % size, i / size)
+    let out: Vec<u64> = Vec.with_capacity(4)
+    if x > 0 { out.push(i - 1) }
+    if x + 1 < size { out.push(i + 1) }
+    if y > 0 { out.push(i - size) }
+    if y + 1 < size { out.push(i + size) }
+    out
+}
+/// Goes outward from what is `full` until everything is, and tells `fill` of each texel and of those
+/// beside it that were full before.
+pub fn outward(size: u64, mut full: Vec<bool>, fill: |u64, [u64]|) {
+    let rim: Vec<u64> = []
+    for i in 0..full.len() {
+        if full[i] { continue }
+        for j in beside(size, i) { if full[j] {
+            rim.push(i)
+            break
+        } }
+    }
+    let known = full.clone()
+    for i in rim { known[i] = true }
+    while !rim.is_empty() {
+        for i in rim { fill(i, [j for j in beside(size, i) if full[j]]) }
+        for i in rim { full[i] = true }
+        let next: Vec<u64> = []
+        for i in rim { for j in beside(size, i) { if !known[j] {
+            known[j] = true
+            next.push(j)
+        } } }
+        rim = move next
+    }
+}
+/// Fills the space between charts with what lies beside it, so that filtering across a rim finds it, and
+/// so does a long triangle of a cheap level that cuts across a bay.
+pub fn bleed(size: u64, mut list: Vec<[u8; 4]>, seen: |u64| -> bool) {
+    let full = [seen(i) for i in 0..list.len()]
+    outward(size, mut full, |i: u64, near: [u64]| {
+        let sum: [u32; 4] = [0; 4]
+        for j in near { for k in 0u64..4 { sum[k] += list[j][k].to_u32() } }
+        let n = near.len().to_u32()
+        list[i] = [(sum[0] / n).to_u8(), (sum[1] / n).to_u8(), (sum[2] / n).to_u8(), (sum[3] / n).to_u8()]
+    })
+}
+
+/// A square PNG with four or three channels.
+pub fn rgba(size: u64, bytes: [u8]) -> Vec<u8> { kernel.png.write(size, size, 4, 8, bytes) }
+pub fn rgb(size: u64, bytes: [u8]) -> Vec<u8> { kernel.png.write(size, size, 3, 8, bytes) }
+/// With one, three or four channels of eight bits.
+pub fn plain(size: u64, channels: u64, bytes: [u8]) -> Vec<u8> { kernel.png.write(size, size, channels, 8, bytes) }
+/// The same with sixteen bits.
+pub fn deep(size: u64, channels: u64, list: [u16]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(list.len() * 2)
+    for x in list {
+        bytes.push((x >> 8).to_u8())
+        bytes.push((x & 255).to_u8())
+    }
+    kernel.png.write(size, size, channels, 16, bytes)
+}
+
+/// Texels that one thread packs at once.
+priv const GRAIN: u64 = 4096
+
+@deterministic
+pub fn Image.new(size: u64, raw: [Raw], normals: [Vec3], seen: |u64| -> bool from {}) -> Image {
+    let tone = tones()
+    let first: Vec<[[u8; 3]; 4]> = [BLANK for _ in 0..size * size]
+    std.sync.SimPool.par_chunks_mut(mut first.slice_mut(0, size * size), GRAIN, |k: u64, mut own: [[[u8; 3]; 4]]| {
+        for i in 0..own.len() {
+            let r = raw[k * GRAIN + i]
+            own[i] = [pack(tone, r.color), unsigned(normals[k * GRAIN + i]), bytes_of(Vec3.new(r.sky, r.rough, r.metal)), pack(tone, r.glow)]
+        }
+    })
+    let glows = for r in raw { if r.glow != Vec3.ZERO { break true } } else { false }
+    let masks: Vec<Vec<bool>> = [[seen(i) for i in 0..size * size]]
+    let levels: Vec<Level> = [Level { size, list: move first }]
+    while levels[levels.len() - 1].size > 1 {
+        let n = levels[levels.len() - 1].size
+        let half = n / 2
+        let from = levels[levels.len() - 1].list.view_of()
+        let covered = masks[masks.len() - 1].view_of()
+        let next: Vec<Smaller> = [Smaller { texel: BLANK, there: false } for _ in 0..half * half]
+        std.sync.SimPool.par_chunks_mut(mut next.slice_mut(0, half * half), GRAIN, |k: u64, mut own: [Smaller]| {
+            for i in 0..own.len() { own[i] = smaller(tone, from, covered, n, k * GRAIN + i) }
+        })
+        let list = [s.texel for s in next]
+        masks.push([s.there for s in next])
+        levels.push(Level { size: half, list: move list })
+    }
+    // Fill the space between charts from the coarser image, so filtering across a rim finds the colours
+    // beside it.
+    for step in 1..levels.len() {
+        let k = levels.len() - 1 - step
+        let (n, half) = (levels[k].size, levels[k + 1].size)
+        for i in 0..n * n { if !masks[k][i] { levels[k].list[i] = levels[k + 1].list[i / n / 2 * half + i % n / 2] } }
+    }
+    Image { levels: move levels, glows }
+}
+/// A texel of the next smaller image, and whether anything shows there.
+@derive(Copy)
+priv struct Smaller {
+    texel: [[u8; 3]; 4]
+    there: bool
+}
+@deterministic
+priv fn smaller(tone: [u8], from: [[[u8; 3]; 4]], covered: [bool], n: u64, i: u64) -> Smaller {
+    let (x, y) = (i % (n / 2) * 2, i / (n / 2) * 2)
+    let four: [u64; 4] = [y * n + x, y * n + x + 1, (y + 1) * n + x, (y + 1) * n + x + 1]
+    let count = 0.0f32
+    let (color, normal, orm, glow) = (Vec3.ZERO, Vec3.ZERO, Vec3.ZERO, Vec3.ZERO)
+    for j in four { if covered[j] {
+        let t = from[j]
+        count += 1.0f32
+        color += unpack(t[0])
+        normal += signed(t[1])
+        orm += ratio(t[2])
+        glow += unpack(t[3])
+    } }
+    if count == 0.0f32 { return Smaller { texel: BLANK, there: false } }
+    let up = kernel.single.normalize_or(kernel.single.over(normal, count), Vec3.Z)
+    Smaller { texel: [pack(tone, kernel.single.over(color, count)), unsigned(up), bytes_of(kernel.single.over(orm, count)), pack(tone, kernel.single.over(glow, count))], there: true }
+}
+
+pub fn Image.size(m: Image) -> u64 { m.levels[0].size }
+pub fn Image.glows(m: Image) -> bool { m.glows }
+/// The average colour, linear.
+@deterministic
+pub fn Image.mean(m: Image) -> Vec3 { unpack(m.levels[m.levels.len() - 1].list[0][0]) }
+@deterministic
+pub fn Image.sample(m: Image, uv: [f32; 2], width: f32) -> Sample { m.look(uv, width, false) }
+/// The same, of an image that repeats.
+@deterministic
+pub fn Image.again(m: Image, uv: [f32; 2], width: f32) -> Sample { m.look(uv, width, true) }
+@deterministic
+priv fn Image.look(m: Image, uv: [f32; 2], width: f32, turns: bool) -> Sample {
+    let last = m.levels.len() - 1
+    let level = kernel.single.min(pe_math.libm_log2_f32(kernel.single.max(width, 1.0f32)), last.to_f32())
+    let k = level.to_u64()
+    let a = m.level(k, uv, turns)
+    let t = level - k.to_f32()
+    if !(t < 0.02f32 || k == last) {
+        let b = m.level(k + 1, uv, turns)
+        for i in 0u64..4 { a[i] = kernel.single.lerp(a[i], b[i], t) }
+    }
+    Sample { color: a[0], rough: a[2].y, metal: a[2].z, occlusion: a[2].x, normal: kernel.single.normalize_or(a[1], Vec3.Z), glow: a[3] }
+}
+@deterministic
+priv fn Image.level(m: Image, k: u64, uv: [f32; 2], turns: bool) -> [Vec3; 4] {
+    let n = m.levels[k].size.to_i32()
+    let (x, y) = (uv[0] * n.to_f32() - 0.5f32, uv[1] * n.to_f32() - 0.5f32)
+    let (i, j) = (std.f32.floor(x), std.f32.floor(y))
+    let (u, v) = (x - i, y - j)
+    let on = |i: i32| -> u64 { (if turns { (i % n + n) % n } else if i < 0i32 { 0i32 } else if i > n - 1i32 { n - 1i32 } else { i }).to_u64() }
+    let out: [Vec3; 4] = [Vec3.ZERO; 4]
+    for (dx, dy, w) in [(0i32, 0i32, (1.0f32 - u) * (1.0f32 - v)), (1i32, 0i32, u * (1.0f32 - v)), (0i32, 1i32, (1.0f32 - u) * v), (1i32, 1i32, u * v)] {
+        let t = m.levels[k].list[on(j.to_i32() + dy) * n.to_u64() + on(i.to_i32() + dx)]
+        out[0] += unpack(t[0]) * w
+        out[1] += signed(t[1]) * w
+        out[2] += ratio(t[2]) * w
+        out[3] += unpack(t[3]) * w
+    }
+    out
+}
+/// How much metal texel `i` of the largest image shows.
+@deterministic
+pub fn Image.metal(m: Image, i: u64) -> f32 { m.levels[0].list[i][2][2].to_f32() / 255.0f32 }
+pub fn Image.png(m: Image, look: Look) -> Vec<u8> { rgb(m.size(), m.bytes(look)) }
+/// Three bytes for each texel of the largest image.
+pub fn Image.bytes(m: Image, look: Look) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(m.levels[0].list.len() * 3)
+    let k = look.place()
+    for t in m.levels[0].list { for c in t[k] { bytes.push(c) } }
+    bytes
+}
+
+/// The linear light of each byte.
+priv const LINEAR: [f32; 256] = [
+    0.0, 0.000303527, 0.000607054, 0.000910581, 0.001214108, 0.001517635, 0.001821162, 0.0021246888, 0.002428216, 0.002731743,
+    0.00303527, 0.0033465356, 0.003676507, 0.004024717, 0.004391442, 0.0047769533, 0.005181517, 0.005605391, 0.0060488326, 0.006512091,
+    0.00699541, 0.0074990317, 0.008023192, 0.008568125, 0.009134057, 0.009721218, 0.010329823, 0.010960094, 0.011612244, 0.012286487,
+    0.012983031, 0.013702081, 0.014443844, 0.015208514, 0.015996292, 0.016807374, 0.017641952, 0.018500218, 0.019382361, 0.020288564,
+    0.02121901, 0.022173883, 0.023153365, 0.02415763, 0.025186857, 0.026241222, 0.027320892, 0.028426038, 0.029556833, 0.03071344,
+    0.03189603, 0.033104762, 0.034339808, 0.035601314, 0.036889445, 0.038204364, 0.039546236, 0.0409152, 0.04231141, 0.043735027,
+    0.045186203, 0.046665084, 0.048171822, 0.049706563, 0.051269464, 0.052860655, 0.054480284, 0.056128494, 0.057805434, 0.05951124,
+    0.06124607, 0.06301004, 0.06480328, 0.06662595, 0.06847818, 0.07036011, 0.07227186, 0.07421358, 0.07618539, 0.07818743,
+    0.08021983, 0.082282715, 0.084376216, 0.086500466, 0.088655606, 0.090841725, 0.09305898, 0.095307484, 0.09758736, 0.09989874,
+    0.10224175, 0.10461649, 0.10702311, 0.10946172, 0.111932434, 0.11443538, 0.11697067, 0.119538434, 0.1221388, 0.12477184,
+    0.1274377, 0.13013649, 0.13286833, 0.13563335, 0.13843162, 0.1412633, 0.14412849, 0.14702728, 0.1499598, 0.15292616,
+    0.15592647, 0.15896086, 0.1620294, 0.16513222, 0.1682694, 0.1714411, 0.17464739, 0.17788841, 0.18116423, 0.18447497,
+    0.18782076, 0.19120166, 0.19461781, 0.1980693, 0.20155624, 0.20507872, 0.20863685, 0.21223073, 0.21586053, 0.21952623,
+    0.22322798, 0.22696589, 0.23074007, 0.23455065, 0.23839766, 0.2422812, 0.2462014, 0.25015837, 0.25415218, 0.2581829,
+    0.26225072, 0.26635566, 0.27049786, 0.27467737, 0.27889434, 0.2831488, 0.2874409, 0.2917707, 0.29613832, 0.30054384,
+    0.30498737, 0.30946898, 0.31398875, 0.31854683, 0.32314324, 0.32777813, 0.33245158, 0.33716366, 0.34191445, 0.34670407,
+    0.3515327, 0.35640025, 0.36130688, 0.3662527, 0.37123775, 0.37626222, 0.3813261, 0.38642952, 0.39157256, 0.3967553,
+    0.40197787, 0.40724027, 0.4125427, 0.41788515, 0.42326772, 0.42869055, 0.4341537, 0.43965724, 0.44520125, 0.45078585,
+    0.45641106, 0.46207705, 0.46778384, 0.47353154, 0.47932023, 0.48514998, 0.4910209, 0.49693304, 0.5028866, 0.50888145,
+    0.5149178, 0.5209957, 0.5271152, 0.5332765, 0.5394796, 0.5457246, 0.5520115, 0.5583405, 0.56471163, 0.5711249,
+    0.5775805, 0.5840785, 0.5906189, 0.5972019, 0.6038274, 0.6104956, 0.61720663, 0.6239605, 0.6307572, 0.63759696,
+    0.64447975, 0.6514057, 0.6583749, 0.66538733, 0.6724432, 0.67954254, 0.68668544, 0.6938719, 0.701102, 0.70837593,
+    0.71569365, 0.72305524, 0.7304609, 0.7379105, 0.74540436, 0.7529423, 0.76052463, 0.7681513, 0.77582234, 0.78353786,
+    0.79129803, 0.79910284, 0.80695236, 0.81484663, 0.82278585, 0.83076996, 0.8387991, 0.8468733, 0.8549927, 0.8631573,
+    0.8713672, 0.87962234, 0.8879232, 0.89626944, 0.90466136, 0.9130987, 0.92158204, 0.9301109, 0.9386859, 0.9473066,
+    0.9559735, 0.9646863, 0.9734454, 0.9822506, 0.9911022, 1.0,
+]

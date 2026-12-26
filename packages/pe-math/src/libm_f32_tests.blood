@@ -1,0 +1,68 @@
+/// Each digest was made with the real `libm` 0.2.16. A line gives three: numbers of a game, numbers
+/// of sizes from 2^-31 to 2^32, and any numbers at all.
+namespace pe_math
+
+@deterministic
+@inline
+priv fn any_f32(r: u64) -> f32 { std.f32.from_bits((r >> 32).to_u32()) }
+
+priv fn digests_f32(f: |f32| -> f32, by: f64) -> [u64; 3] {
+    let r = 12345u64
+    let (a, b, c) = (DIGEST_START, DIGEST_START, DIGEST_START)
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        a = fold_f32(a, f(around_number(r, by).to_f32()))
+        b = fold_f32(b, f(sized_number(r).to_f32()))
+        c = fold_f32(c, f(any_f32(r)))
+    }
+    [a, b, c]
+}
+priv fn digests_of_two_f32(f: |f32, f32| -> f32) -> [u64; 4] {
+    let r = 12345u64
+    let (a, b, c, d) = (DIGEST_START, DIGEST_START, DIGEST_START, DIGEST_START)
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        let p = r
+        r = next_number(r)
+        a = fold_f32(a, f((unit_number(p) * 10.0).to_f32(), around_number(r, 10.0).to_f32()))
+        b = fold_f32(b, f(sized_number(p).to_f32(), sized_number(r).to_f32()))
+        c = fold_f32(c, f(any_f32(p), any_f32(r)))
+        d = fold_f32(d, f(around_number(p, 8.0).to_f32(), std.f64.round(around_number(r, 20.0)).to_f32()))
+    }
+    [a, b, c, d]
+}
+
+test "libm exp in f32" { assert digests_f32(|x| libm_exp_f32(x), 100.0) == [0x65fd805b54381ee3, 0xe9017fa1742351c0, 0xb6fe6d5ce4a4e39f] }
+test "libm log in f32" { assert digests_f32(|x| libm_log_f32(x), 10.0) == [0x22d0d1e0e62a4d35, 0xc027e962ea16d3f4, 0x56169c6c598bcf7f] }
+test "libm log2 in f32" { assert digests_f32(|x| libm_log2_f32(x), 10.0) == [0xe9ca9628c196e89b, 0x5f58ca03d24dd1d1, 0x1d1fe066a6be7b6c] }
+test "libm acos in f32" { assert digests_f32(|x| libm_acos_f32(x), 1.001) == [0x21796cfa7e3abaaf, 0xefb222abd66fae5d, 0xf45e2a82046c4495] }
+test "libm atan in f32" { assert digests_f32(|x| libm_atan_f32(x), 4.0) == [0x4da944ac26fd3c63, 0xd55c2182ebb9484b, 0xd447a54e100acd56] }
+test "libm exp2 in f32" { assert digests_f32(|x| libm_exp2_f32(x), 160.0) == [0x69c0268884d55a1b, 0x54e6f09f80a31a50, 0xacbc635ebf1c140a] }
+test "libm pow in f32" { assert digests_of_two_f32(|x, y| libm_pow_f32(x, y)) == [0xf1cba70568a764c8, 0x5ce3ebc4489bbb87, 0xd881a2b9d6dbe5e3, 0xfd646dedd1456631] }
+test "libm atan2 in f32" { assert digests_of_two_f32(|x, y| libm_atan2_f32(x, y)) == [0x5b1db17776daa781, 0xfe39409382c1f5b1, 0x88927f2ed09e265b, 0xd65f11287f5f6502] }
+test "libm exp2" {
+    let r = 12345u64
+    let (a, b, c) = (DIGEST_START, DIGEST_START, DIGEST_START)
+    for _ in 0u32..1000000u32 {
+        r = next_number(r)
+        a = fold_f64(a, libm_exp2(around_number(r, 1100.0)))
+        b = fold_f64(b, libm_exp2(sized_number(r)))
+        c = fold_f64(c, libm_exp2(std.f64.from_bits(r)))
+    }
+    assert [a, b, c] == [0x14ed791542d662d9, 0xb303772ab730f3c8, 0xd54034c6743297a2]
+}
+
+test "libm in f32: zeros, ends and numbers where a branch begins" {
+    let odd: [f32; 21] = [
+        0.0, 1.0, 0.5, 2.0, 3.0, 1.5, 1.0e-40, 1.0e30, std.f32.from_bits(0x7f80_0000), std.f32.from_bits(0x7fc0_0000), 88.7,
+        104.0, 0.9999999, 1.0000001, 5.0e8, 3.0e19, 4.0, 1.0e-20, 128.0, 150.0, 126.5,
+    ]
+    let h = DIGEST_START
+    for a in odd {
+        for x in [a, -a] {
+            for y in [libm_exp_f32(x), libm_log_f32(x), libm_log2_f32(x), libm_acos_f32(x), libm_atan_f32(x), libm_exp2_f32(x)] { h = fold_f32(h, y) }
+            for b in odd { for y in [b, -b] { h = fold_f32(fold_f32(h, libm_pow_f32(x, y)), libm_atan2_f32(x, y)) } }
+        }
+    }
+    assert h == 0x93b399b852892ef4
+}

@@ -1,0 +1,258 @@
+/// What one piece shows: strands, barbs, veins and grain, drawn from numbers. A picture is white with
+/// shades of grey, so that one picture serves every colour, and clear between the strands. V runs from the
+/// root to the tip.
+namespace kernel.coat
+
+/// Texels along one drawing, and drawings along one side of the picture.
+priv const EDGE: u64 = 256
+pub const PICTURES_ACROSS: u64 = 2
+/// An opacity below this is clear.
+pub const CUTOFF: f32 = 0.5
+
+pub struct Picture {
+    pub edge: u64
+    /// Light and opacity.
+    pub texels: Vec<[u8; 2]>
+    /// The mean light of what is not clear, exact and as squares.
+    means: [f32; 2]
+    /// Whether anything is clear.
+    pub cut: bool
+}
+/// Drawings are the same for every coat of a kind. Making one takes a few milliseconds, so whoever needs it
+/// often keeps it.
+@deterministic
+pub fn Picture.of(kind: recipe.CoatKind) -> Picture {
+    let across = PICTURES_ACROSS
+    let drawings: Vec<Canvas> = kernel.check.each<Canvas>(across * across, 1, |k: u64| -> Canvas { drawing(kind, k) })
+    let edge = EDGE * across
+    let texels: Vec<[u8; 2]> = [[0; 2] for _ in 0..edge * edge]
+    let (exact, squares, count) = (0.0f64, 0.0f64, 0.0f64)
+    let cut = false
+    for k in 0..drawings.len() {
+        for i in 0..EDGE * EDGE {
+            let (light, clear) = drawings[k].texels[i]
+            let (x, y) = (i % EDGE + k % across * EDGE, i / EDGE + k / across * EDGE)
+            light = kernel.single.share(light)
+            let root = kernel.preview.encode(light)
+            let t: [u8; 2] = [std.f32.round(root * 255.0f32).to_u8(), std.f32.round(clear * 255.0f32).to_u8()]
+            texels[y * edge + x] = t
+            if t[1] < 128 { cut = true }
+            if clear >= CUTOFF {
+                exact += light.to_f64()
+                squares += root.to_f64() * root.to_f64()
+                count += 1.0
+            }
+        }
+    }
+    count = kernel.max(count, 1.0)
+    Picture { edge, texels, means: [(exact / count).to_f32(), (squares / count).to_f32()], cut }
+}
+pub fn Picture.mean(p: Picture, reader: Reader) -> f32 { if reader == .Squares { p.means[1] } else { p.means[0] } }
+/// Light, linear, and opacity at a place, smooth between texels.
+@deterministic
+pub fn Picture.at(p: Picture, uv: [f32; 2]) -> [f32; 2] {
+    let e = p.edge.to_f32()
+    let (x, y) = (kernel.single.clamp(uv[0] * e - 0.5f32, 0.0f32, e - 1.001f32), kernel.single.clamp(uv[1] * e - 0.5f32, 0.0f32, e - 1.001f32))
+    let (i, j) = (x.to_u64(), y.to_u64())
+    let (fx, fy) = (x - i.to_f32(), y - j.to_f32())
+    let t = |i: u64, j: u64| -> [f32; 2] {
+        let b = p.texels[j * p.edge + i]
+        [b[0].to_f32() / 255.0f32, b[1].to_f32() / 255.0f32]
+    }
+    let mix = |a: [f32; 2], b: [f32; 2], f: f32| -> [f32; 2] { [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f] }
+    let out = mix(mix(t(i, j), t(i + 1, j), fx), mix(t(i, j + 1), t(i + 1, j + 1), fx), fy)
+    [out[0] * out[0], out[1]]
+}
+/// With four channels where something is clear, and three elsewhere.
+pub fn Picture.png(p: Picture) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(p.texels.len() * 4)
+    for t in p.texels {
+        for _ in 0u32..3u32 { bytes.push(t[0]) }
+        if p.cut { bytes.push(t[1]) }
+    }
+    if p.cut { kernel.finish.rgba(p.edge, bytes) } else { kernel.finish.rgb(p.edge, bytes) }
+}
+
+/// One drawing. Places go from 0 to 1 both ways, and lengths are shares of the height.
+priv struct Canvas {
+    /// Width against height.
+    aspect: f32
+    /// Light and opacity.
+    texels: Vec<(f32, f32)>
+}
+priv fn canvas(aspect: f32, light: f32, clear: f32) -> Canvas { Canvas { aspect, texels: [(light, clear) for _ in 0..EDGE * EDGE] } }
+/// A line that gets thinner and changes its light on the way. What comes later lies on top.
+@deterministic
+priv fn stroke(mut c: Canvas, line: [[f32; 2]], radius: [f32; 2], light: [f32; 2]) {
+    let (e, a) = (EDGE.to_f32(), c.aspect)
+    let texel = (1.0f32 + a) * 0.5f32 / e
+    let n = (line.len() - 1).to_f32()
+    for k in 0..line.len() - 1 {
+        let (p, q): ([f32; 2], [f32; 2]) = ([line[k][0] * a, line[k][1]], [line[k + 1][0] * a, line[k + 1][1]])
+        let at = |f: f32| -> f32 { radius[0] + (radius[1] - radius[0]) * f }
+        let (r0, r1) = (at(k.to_f32() / n), at((k + 1).to_f32() / n))
+        let most = kernel.single.max(r0, r1) + texel
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1])
+        let whole = kernel.single.max(dx * dx + dy * dy, 1.0e-12f32)
+        let low = |x: f32, y: f32, scale: f32| -> u64 { kernel.single.max(std.f32.floor((kernel.single.min(x, y) - most) / scale * e), 0.0f32).to_u64() }
+        let high = |x: f32, y: f32, scale: f32| -> u64 { std.num.min(kernel.single.max(std.f32.ceil((kernel.single.max(x, y) + most) / scale * e), 0.0f32).to_u64(), EDGE) }
+        for y in low(p[1], q[1], 1.0f32)..high(p[1], q[1], 1.0f32) {
+            for x in low(p[0], q[0], a)..high(p[0], q[0], a) {
+                let (px, py) = ((x.to_f32() + 0.5f32) / e * a - p[0], (y.to_f32() + 0.5f32) / e - p[1])
+                let t = kernel.single.share((px * dx + py * dy) / whole)
+                let (ox, oy) = (px - dx * t, py - dy * t)
+                let (d, r) = (std.f32.sqrt(ox * ox + oy * oy), r0 + (r1 - r0) * t)
+                let cover = kernel.single.share((r - d) / texel + 0.5f32)
+                if !(cover > 0.0f32) { continue }
+                let along = (k.to_f32() + t) / n
+                // Round: darker toward its edges.
+                let out = d / (r + texel)
+                let round = 0.84f32 + 0.16f32 * std.f32.sqrt(kernel.single.max(1.0f32 - out * out, 0.0f32))
+                let new = (light[0] + (light[1] - light[0]) * along) * round
+                let (was, clear) = c.texels[y * EDGE + x]
+                c.texels[y * EDGE + x] = (was + (new - was) * cover, kernel.single.max(clear, cover))
+            }
+        }
+    }
+}
+
+@inline @deterministic
+priv fn wave(x: f32) -> f32 { pe_math.libm_sin_f32(x) }
+@inline @deterministic
+priv fn pow(x: f32, by: f32) -> f32 { pe_math.libm_pow_f32(kernel.single.max(x, 0.0f32), by) }
+priv fn line_of(steps: u64, at: |f32| -> [f32; 2]) -> Vec<[f32; 2]> { [at(k.to_f32() / steps.to_f32()) for k in 0..steps + 1] }
+/// Up to so much more or less.
+@inline @deterministic
+priv fn roll_about(mut d: Dice, by: f32) -> f32 { roll_between(mut d, -by, by) }
+
+@deterministic
+priv fn drawing(kind: recipe.CoatKind, seed: u64) -> Canvas {
+    let dice = dice_of(seed + 1)
+    match kind {
+        .Fur => strands(mut dice, 0.5, 42, [0.0125, 0.0028], 0.45)
+        .Straw => strands(mut dice, 0.3, 17, [0.013, 0.009], 0.18)
+        .Feathers => feather(mut dice, 0.66, 72, 0.22)
+        .Down => feather(mut dice, 0.78, 60, 1.0)
+        .Leaves => leaf(mut dice)
+        .Scales => scale(mut dice)
+        .Shingles => shingle(mut dice)
+    }
+}
+
+priv struct Strand {
+    order: u64
+    line: Vec<[f32; 2]>
+    light: f32
+}
+/// Hairs or stalks from a common root. `apart` says how much they spread and how much shorter those at the
+/// sides are.
+@deterministic
+priv fn strands(mut dice: Dice, aspect: f32, count: u64, radius: [f32; 2], apart: f32) -> Canvas {
+    let out = canvas(aspect, 0.8, 0.0)
+    let all: Vec<Strand> = []
+    for i in 0..count {
+        let u = (i.to_f32() + 0.5f32) / count.to_f32() * 2.0f32 - 1.0f32
+        let x = 0.5f32 + u * (0.42f32 - 0.3f32 * apart) + roll_about(mut dice, 0.02)
+        let lean = u * 0.38f32 * apart + roll_about(mut dice, 0.15f32 * apart + 0.01f32)
+        let long = (1.0f32 - apart * u * u) * roll_between(mut dice, 0.72, 0.99)
+        let sway = roll_about(mut dice, 0.06f32 * apart)
+        let phase = roll_between(mut dice, 0.0, 6.0)
+        let line = line_of(12, |t: f32| -> [f32; 2] { [x + lean * t * std.f32.sqrt(t) + sway * wave(phase + 4.0f32 * t) * t, t * long] })
+        let order = next_roll(mut dice)
+        all.push(Strand { order, line, light: roll_between(mut dice, 0.72, 1.0) })
+    }
+    all.sort_by_key(|s: Strand| -> u64 { s.order })
+    let root = 1.0f32 - 1.1f32 * kernel.single.min(apart, 0.45f32)
+    for s in all { stroke(mut out, s.line, radius, [s.light * root, s.light]) }
+    out
+}
+
+/// A shaft with barbs. At `loose` 0 they lie side by side and close the vane, at 1 each goes its own way as
+/// in down.
+@deterministic
+priv fn feather(mut dice: Dice, aspect: f32, barbs: u64, loose: f32) -> Canvas {
+    let out = canvas(aspect, 0.8, 0.0)
+    for k in 0..barbs {
+        let i = (barbs - 1 - k).to_f32()
+        for side in [-1.0f32, 1.0f32] {
+            let t = (i + 0.5f32) / barbs.to_f32()
+            // Widest above the middle, and round at the tip.
+            let wide = pow(wave(PI_F32 * kernel.single.min(pow(0.12f32 + 0.88f32 * t, 0.8f32), 1.0f32)), 0.55f32) * 0.47f32
+            let reach = wide * roll_between(mut dice, 1.0f32 - 0.55f32 * loose, 1.0)
+            let up = 0.16f32 + 0.1f32 * loose + (1.0f32 - t) * 0.03f32
+            let sag = roll_about(mut dice, 0.05f32 * loose + 0.004f32)
+            let barb = line_of(9, |v: f32| -> [f32; 2] {
+                let y = 0.04f32 + 0.93f32 * t + up * pow(v, 1.3f32) * (1.0f32 - 0.65f32 * t) + sag * wave(5.0f32 * v + i) * v
+                [0.5f32 + side * reach * pow(v, 0.92f32), kernel.single.min(y, 0.995f32)]
+            })
+            let light = roll_between(mut dice, 0.8, 1.0)
+            let radius = 0.0085f32 - 0.0025f32 * loose
+            stroke(mut out, barb, [radius, radius * (0.75f32 - 0.35f32 * loose)], [light * (0.62f32 + 0.3f32 * t), light * (0.8f32 + 0.2f32 * t)])
+        }
+    }
+    stroke(mut out, line_of(10, |t: f32| -> [f32; 2] { [0.5f32, t * 0.95f32] }), [0.0085, 0.0028], [0.95, 1.0])
+    out
+}
+priv const PI_F32: f32 = 3.1415927
+
+/// A pointed leaf with a rib and veins.
+@deterministic
+priv fn leaf(mut dice: Dice) -> Canvas {
+    let out = canvas(0.55, 0.8, 0.0)
+    let e = EDGE.to_f32()
+    let shift = roll_between(mut dice, 0.0, 9.0)
+    for y in 0..EDGE {
+        for x in 0..EDGE {
+            let (u, t) = ((x.to_f32() + 0.5f32) / e - 0.5f32, (y.to_f32() + 0.5f32) / e)
+            let half = 0.47f32 * pow(wave(PI_F32 * pow(t, 0.8f32)), 0.8f32)
+            let rim = half * (1.0f32 + 0.05f32 * wave(t * 60.0f32 + shift))
+            let along = (t - std.f32.abs(u) * 0.55f32) * 9.0f32
+            let vein = std.f32.abs((along - std.f32.trunc(along)) - 0.5f32) * 2.0f32
+            let light = 0.72f32 + 0.1f32 * wave(u * 23.0f32 + shift) * wave(t * 17.0f32 - shift) + 0.14f32 * pow(vein, 6.0f32)
+            out.texels[y * EDGE + x] = (light, kernel.single.share((rim - std.f32.abs(u)) * e + 0.5f32))
+        }
+    }
+    stroke(mut out, line_of(8, |t: f32| -> [f32; 2] { [0.5f32, t * 0.96f32] }), [0.012, 0.003], [1.0, 0.9])
+    out
+}
+
+/// Rings of growth, and a paler rim.
+@deterministic
+priv fn scale(mut dice: Dice) -> Canvas {
+    let out = canvas(1.0, 0.8, 1.0)
+    let e = EDGE.to_f32()
+    let shift = roll_between(mut dice, 0.0, 6.0)
+    for y in 0..EDGE {
+        for x in 0..EDGE {
+            let (u, t) = ((x.to_f32() + 0.5f32) / e * 2.0f32 - 1.0f32, (y.to_f32() + 0.5f32) / e)
+            let from = std.f32.sqrt(u * u * 0.6f32 + t * t)
+            let ring = 0.5f32 + 0.5f32 * wave(from * 55.0f32 + 0.6f32 * wave(u * 5.0f32 + shift))
+            let light = 0.74f32 + 0.045f32 * ring + 0.14f32 * pow(kernel.single.min(from, 1.0f32), 6.0f32) - 0.05f32 * wave(u * 30.0f32 + shift) * (1.0f32 - t)
+            out.texels[y * EDGE + x] = (light, 1.0f32)
+        }
+    }
+    out
+}
+
+/// Split wood: grain from top to bottom, with a dark weathered end.
+@deterministic
+priv fn shingle(mut dice: Dice) -> Canvas {
+    let out = canvas(0.5, 0.82, 1.0)
+    for _ in 0u32..90u32 {
+        let x = roll_between(mut dice, 0.0, 1.0)
+        let lean = roll_about(mut dice, 0.03)
+        let from = roll_between(mut dice, -0.3, 0.8)
+        let long = roll_between(mut dice, 0.3, 1.2)
+        let phase = roll_between(mut dice, 0.0, 6.0)
+        let light = roll_between(mut dice, 0.55, 1.0)
+        let grain = line_of(8, |t: f32| -> [f32; 2] { [x + lean * t + 0.008f32 * wave(phase + 5.0f32 * t), from + long * t] })
+        let radius = roll_between(mut dice, 0.002, 0.007)
+        stroke(mut out, grain, [radius, radius * 0.4f32], [light, light])
+    }
+    for i in 0..out.texels.len() {
+        let down = (i / EDGE).to_f32() / EDGE.to_f32()
+        let (light, clear) = out.texels[i]
+        out.texels[i] = (light * (1.0f32 - 0.35f32 * pow(down, 12.0f32)), clear)
+    }
+    out
+}

@@ -52,6 +52,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [Independent JPEG Group (forward transform)](http://www.ijg.org/files/jpegsr9a.zip) | packages/art/src/jpeg.blood | IJG | [ijg.txt](ported/ijg.txt) |
 | [image 0.25.10 (JPEG encoder)](https://github.com/image-rs/image) | packages/art/src/jpeg.blood | MIT | [image-mit.txt](ported/image-mit.txt) |
 | [zune-jpeg 0.5.15 (JPEG decoder)](https://github.com/etemesi254/zune-image) | packages/art/src/jpeg.blood | MIT | [zune-jpeg-mit.txt](ported/zune-jpeg-mit.txt) |
+| [libm 0.2.16 (mathematics with the same bits everywhere)](https://github.com/rust-lang/compiler-builtins) | packages/pe-math/src/libm.blood, libm_more.blood, libm_f32.blood | MIT AND BSD-2-Clause AND LicenseRef-FDLIBM | [libm.txt](ported/libm.txt) |
 
 ## Curated Native C-FFI Libraries (`ffi/*` — Native Only, Zero in Browser Wasm)
 

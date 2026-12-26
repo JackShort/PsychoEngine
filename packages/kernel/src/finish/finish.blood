@@ -1,0 +1,217 @@
+/// A model's textures and where they go.
+///
+/// Every textured surface shares one square image, so a model costs the engine one texture layer however
+/// many materials it has. The patterns are worked out at the point in space that each texel shows, which is
+/// why no seam shows in them. `preview` reads a finish and `glb` writes it.
+namespace kernel.finish
+
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    /// For looking while editing. Up to 1024 texels a side.
+    Preview
+    /// For the exported file.
+    Final
+}
+pub struct Options {
+    pub quality: Quality
+    /// The most texels along a side, whatever the recipe asks for.
+    pub limit: Option<u32>
+    /// PNG files that decals may ask for, by name.
+    pub images: std.BTreeMap<str, Vec<u8>>
+    /// Show one layer or one mask by itself instead of the finished surface.
+    pub only: Option<Only>
+}
+pub fn Options.preview() -> Options { Options { quality: .Preview, limit: .None, images: std.BTreeMap.new(), only: .None } }
+/// One step of a material, to look at alone. A layer is named `coat` or `barrel.coat`, and `barrel.base`
+/// is what lies below them all.
+pub enum Only {
+    /// The layer where it covers, and nothing elsewhere.
+    Layer(str)
+    /// White where a layer covers, black where it does not. Or a mask of the shape: edges, corners,
+    /// cavities, height or slope.
+    Mask(str)
+}
+/// What the channels of the packed masks hold, red first. All are linear.
+pub const MASKS: [str; 4] = ["edges", "corners and cavities", "height, 0 at the bottom and 1 at the top", "up, 0 on walls and 1 on level tops"]
+
+/// A texel this wide shows from a step away, in metres.
+priv const CLOSE: f64 = 0.010
+
+pub struct Finish {
+    /// For each part, the place of each triangle. Empty for parts without texture.
+    pub uvs: Vec<Vec<[[f32; 2]; 3]>>
+    /// Whether each of the model's materials reads the textures.
+    pub textured: Vec<bool>
+    /// Which materials need the glow image, because a decal on them glows, and how bright it is at full
+    /// white.
+    pub lights: Vec<bool>
+    pub bright: f32
+    pub image: Image
+    /// Images that wide surfaces of a large model repeat, and which faces of each part do. A part without
+    /// any has an empty coat. Tiles that differ in colour alone share one of `repeating`.
+    pub tiles: Vec<Tile>
+    pub repeating: Vec<Image>
+    pub coats: Vec<Coat>
+    /// Metres that one texel of the shared image covers.
+    pub texel: f64
+    /// Texels along a side that the recipe asks for, or that the model needs to look sharp, before any
+    /// limit.
+    pub wanted: u32
+    /// Masks of the shape with four channels. See `MASKS`.
+    pub masks: Option<Vec<u8>>
+    /// Which way the surface is brushed, and how strongly, with three.
+    pub brush: Option<Vec<u8>>
+    /// Layers that no face shows, and how to change that.
+    pub idle: Vec<str>
+    /// Patterns that the textures draw larger than life, or not at all.
+    pub fine: Vec<str>
+    /// Why wide faces of a large model do not repeat an image, if so.
+    pub held: Option<str>
+}
+/// One image that repeats, for one material.
+@derive(Copy)
+pub struct Tile {
+    pub material: u32
+    /// For faces that look up or down, where the material lies differently.
+    pub level: bool
+    /// Metres that the image covers.
+    pub size: [f32; 2]
+    /// Multiplies the image. Materials that differ only in colour share one.
+    pub color: Vec3
+    /// Which of `Finish.repeating`.
+    pub image: u64
+}
+/// The faces of one part that repeat an image.
+pub struct Coat {
+    /// For each triangle, one more than its place in the list of tiles, or zero for the shared image.
+    pub of: Vec<u16>
+    /// A linear tint for the corners of each triangle.
+    pub tint: Vec<[[u8; 3]; 3]>
+}
+pub const Coat.NONE: Coat = Coat { of: [], tint: [] }
+
+/// The packed masks as a PNG, when the recipe asks for them.
+pub fn Finish.masks_png(f: Finish) -> Option<Vec<u8>> { if f.masks is .Some(m) { .Some(rgba(f.image.size(), m)) } else { .None } }
+/// Texels along a side.
+pub fn Finish.size(f: Finish) -> u32 { f.image.size().to_u32() }
+/// What to do when the textures are too coarse to stand beside.
+pub fn Finish.advice(f: Finish) -> Option<str> {
+    let all = f.idle.clone()
+    if fine_words(f) is .Some(w) { all.push(move w) }
+    if f.texel > CLOSE { if f.held is .Some(w) { all.push(w.clone()) } }
+    if coarse_words(f) is .Some(w) { all.push(move w) }
+    if all.is_empty() { .None } else { .Some(std.text.join(all, " ")) }
+}
+priv fn fine_words(f: Finish) -> Option<str> {
+    let most = 3u64
+    if f.fine.is_empty() { return .None }
+    let more = if f.fine.len() > most { " So it is with ${f.fine.len() - most} more." } else { "" }
+    let sharper = if f.size() < 4096 { "Quality `ultra` with finish({ atlas: 4096 })" } else { "finish({ detail: { name: 3 } })" }
+    let first = [f.fine[i].clone() for i in 0..std.num.min(f.fine.len(), most)]
+    .Some("${std.text.join(first, " ")}$more $sharper gives more texels.")
+}
+priv fn coarse_words(f: Finish) -> Option<str> {
+    if f.texel <= CLOSE { return .None }
+    let mm = |x: f64| -> str { kernel.fixed(x * 1000.0, 0) }
+    if !f.tiles.is_empty() {
+        return .Some("Wide faces repeat sharp images of their own. Everything else shares one image, where a texel covers ${mm(f.texel)} mm. finish({ detail: { name: 3 } }) gives one part more of it.")
+    }
+    let best = f.texel * f.size().to_f64() / 4096.0
+    let sharper = if f.size() < 4096 { "Quality `ultra` with finish({ atlas: 4096 }) brings it to ${mm(best)} mm. " } else { "" }
+    .Some("A texel covers ${mm(f.texel)} mm, too coarse to stand beside. ${sharper}Sharper still: make its large pieces, such as a house's walls, roof and inside, models of their own, since each model has its own texture. finish({ detail: { name: 3 } }) gives one part more of it.")
+}
+/// The surface at a place in the texture. `width` is how many texels one pixel of the picture covers.
+@deterministic
+pub fn Finish.sample(f: Finish, uv: [f32; 2], width: f32) -> Sample {
+    let s = f.image.sample(uv, width)
+    s.glow = s.glow * f.bright
+    s
+}
+/// The surface at a place in an image that repeats.
+@deterministic
+pub fn Finish.repeated(f: Finish, tile: u64, uv: [f32; 2], width: f32) -> Sample {
+    let t = f.tiles[tile]
+    let s = f.repeating[t.image].again(uv, width)
+    s.color = s.color * t.color
+    s
+}
+/// Whether the texture holds this material's own light too.
+pub fn Finish.lit(f: Finish, material: u32) -> bool { material.to_u64() < f.lights.len() && f.lights[material.to_u64()] }
+/// Whether a material reads the textures.
+pub fn Finish.wears(f: Finish, material: Option<u32>) -> bool { if material is .Some(m) { m.to_u64() < f.textured.len() && f.textured[m.to_u64()] } else { false } }
+
+/// The same textures for a model whose parts were melted together. Each group lists the parts of one new
+/// part, in the order their solids were appended.
+pub fn Finish.joined(f: Finish, model: kernel.Model, groups: [Vec<u64>]) -> Finish {
+    let out = f.clone()
+    out.uvs = []
+    out.coats = []
+    for g in groups {
+        let uvs: Vec<[[f32; 2]; 3]> = []
+        let bare = for i in g { if !f.uvs[i].is_empty() { break false } } else { true }
+        if !bare { for i in g {
+            uvs.append_copy(f.uvs[i])
+            if f.uvs[i].is_empty() { for _ in 0..model.parts[i].solid.triangles.len() { uvs.push([[0.0; 2]; 3]) } }
+        } }
+        out.uvs.push(move uvs)
+        let coat = Coat.NONE
+        let plain = for i in g { if !f.coats[i].of.is_empty() { break false } } else { true }
+        if !plain { for i in g {
+            coat.of.append_copy(f.coats[i].of)
+            coat.tint.append_copy(f.coats[i].tint)
+            if f.coats[i].of.is_empty() { for _ in 0..model.parts[i].solid.triangles.len() {
+                coat.of.push(0)
+                coat.tint.push([[255; 3]; 3])
+            } }
+        } }
+        out.coats.push(move coat)
+    }
+    out
+}
+
+/// UVs and PNG files for the exporter.
+pub fn Finish.dressing(f: Finish, name: str) -> kernel.glb.Dressing {
+    let out = kernel.glb.Dressing.bare(name)
+    let looks: Vec<Look> = [.Color, .Normal, .Orm]
+    if f.image.glows() { looks.push(.Glow) }
+    // Nothing hides the light of a wide face for certain, so its images carry no shadow. They stand in the
+    // order in which tiles first show them.
+    let order: Vec<u64> = []
+    let first = looks.len()
+    for t in f.tiles {
+        let k = for k in 0..order.len() { if order[k] == t.image { break k } } else {
+            order.push(t.image)
+            order.len() - 1
+        }
+        let at = first + k * 3
+        let maps = kernel.glb.Maps.NONE
+        maps.color = .Some(at)
+        maps.normal = .Some(at + 1)
+        maps.orm = .Some(at + 2)
+        out.repeats.push(kernel.glb.Repeat { material: t.material, level: t.level, size: t.size, color: t.color.to_array(), edge: f.repeating[t.image].size().to_u32(), maps })
+    }
+    out.textures = kernel.check.each<Vec<u8>>(first + order.len() * 3, 1, |i: u64| -> Vec<u8> {
+        if i < first { f.image.png(looks[i]) } else { f.repeating[order[(i - first) / 3]].png(looks[(i - first) % 3]) }
+    })
+    let maps = kernel.glb.Maps.NONE
+    maps.color = .Some(0)
+    maps.normal = .Some(1)
+    maps.orm = .Some(2)
+    if f.masks_png() is .Some(m) {
+        maps.masks = .Some(out.textures.len())
+        out.textures.push(move m)
+    }
+    if f.brush is .Some(b) {
+        maps.brush = .Some(out.textures.len())
+        out.textures.push(rgb(f.image.size(), b))
+    }
+    maps.strength = f.bright
+    for m in 0..f.textured.len() {
+        if !f.textured[m] { continue }
+        maps.emissive = if f.lights[m] && looks.len() > 3 { .Some(3) } else { .None }
+        out.maps.insert(m.to_u32(), maps)
+    }
+    for i in 0..f.coats.len() { if !f.coats[i].of.is_empty() { out.coats.insert(i, f.coats[i].clone()) } }
+    for i in 0..f.uvs.len() { if !f.uvs[i].is_empty() { out.uvs.insert(i, f.uvs[i].clone()) } }
+    out
+}

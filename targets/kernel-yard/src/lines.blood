@@ -1,0 +1,120 @@
+/// Compares facts about whole models, one on a line, with those that the Rust version wrote beside each
+/// document as `<name>.txt`: `base` for looks, eyes and the colours of coats.
+namespace yard
+
+priv fn ink_f32(mut h: std.hash.Blake3, x: f32) { ink_u32(mut h, std.f32.to_bits(x + 0.0f32)) }
+priv fn ink_vec3(mut h: std.hash.Blake3, v: Vec3) { for x in v.to_array() { ink_f32(mut h, x) } }
+priv fn shown32(list: [f32]) -> str { "[${std.text.join(["$x" for x in list], ", ")}]" }
+
+/// Looks of materials, places and paint of eyes, colours of coats.
+priv fn base_facts(model: kernel.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..model.materials.len() {
+        let m = model.materials[i]
+        let l = kernel.preview.Look.of(m)
+        out.push("look $i ${shown32(l.color.to_array())} ${l.metal} ${l.roughness} ${shown32(l.glow.to_array())} ${l.opacity}")
+        if !kernel.eye.is_eye(m) { continue }
+        let p = kernel.eye.Paint.of(m)
+        let h = std.hash.Blake3.new()
+        for k in 0u64..4096 { ink_vec3(mut h, p.at([(k % 64).to_f64() / 64.0, (k / 64).to_f64() / 64.0])) }
+        out.push("eye $i ${p.roughness} ${std.enc.hex_32(h.finish())}")
+    }
+    for own in kernel.eye.places(model).parts {
+        let h = std.hash.Blake3.new()
+        let list = own.sorted()
+        for (c, uv) in list {
+            for v in c { ink_u32(mut h, v) }
+            for p in uv { for x in p { ink_f32(mut h, x) } }
+        }
+        out.push("places ${own.part} ${list.len()} ${std.enc.hex_32(h.finish())}")
+    }
+    for i in 0..model.parts.len() { for k in 0..model.parts[i].pelts.len() {
+        for reader in [kernel.coat.Reader.Exact, kernel.coat.Reader.Squares] {
+            let t = kernel.coat.tints(model, i, model.parts[i].pelts[k], reader)
+            let h = std.hash.Blake3.new()
+            for c in t.colors { ink_vec3(mut h, c) }
+            out.push("tints $i $k ${if reader == .Exact { "Exact" } else { "Squares" }} ${t.roughness} ${t.metal} ${t.colors.len()} ${std.enc.hex_32(h.finish())}")
+        }
+    } }
+    out
+}
+/// The drawings of coats.
+priv fn drawing_facts() -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: [(recipe.CoatKind, str); 7] = [(.Feathers, "Feathers"), (.Down, "Down"), (.Fur, "Fur"), (.Scales, "Scales"), (.Shingles, "Shingles"), (.Leaves, "Leaves"), (.Straw, "Straw")]
+    for (kind, name) in kinds {
+        let p = kernel.coat.Picture.of(kind)
+        let h = std.hash.Blake3.new()
+        for t in p.texels { h.update(t) }
+        let at = [shown32(p.at(uv)) for uv in [[0.1f32, 0.2f32], [0.5f32, 0.5f32], [0.77f32, 0.93f32]]]
+        out.push("$name ${p.edge} cut ${p.cut} means ${p.mean(.Exact)} ${p.mean(.Squares)} at [${std.text.join(at, ", ")}] ${std.enc.hex_32(h.finish())}")
+    }
+    out
+}
+/// What this version says about a model.
+priv fn told_lines(what: str, model: kernel.Model) -> Vec<str> {
+    match what {
+        "base" => base_facts(model)
+        _ => ["nothing here writes `$what`"]
+    }
+}
+
+/// `what` names the file beside each document.
+pub fn compare_lines(folder: str, what: str, only: str, most: u64) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let names = match try std.sys.Fs.list(folder) {
+        .Ok(list) => [e.name.clone() for e in list]
+        .Err(_) => { std.sys.Stdio.eprintln("$folder: no such folder"); return }
+    }
+    names.sort()
+    if what == "base" && only == "" { if lines_in("$folder/pictures.txt") is .Some(there) {
+        let odd = apart(drawing_facts(), there)
+        std.sys.Stdio.eprintln("drawings: ${odd.len()} of ${there.len()} differ")
+        for l in odd { std.sys.Stdio.eprintln("      $l") }
+    } }
+    let (same, other, missing, lines, time) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let kinds = std.BTreeMap.new<str, u64>()
+    for name in names {
+        if only != "" && only != name { continue }
+        let dir = "$folder/$name"
+        let .Some(there) = lines_in("$dir/$what.txt") else { continue }
+        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { continue }
+        let .Some(told) = (try std.bytes.to_str(bytes.view_of())).ok() else { continue }
+        let .Some(doc) = (try std.json.decode<recipe.Doc>(told)).ok() else { continue }
+        let cache = kernel.eval.Cache.with_limit(1 << 40)
+        let .Some(done) = (try kernel.eval.evaluate(doc, mut cache)).ok() else { missing += 1; continue }
+        let start = std.sys.Clock.now()
+        let mine = told_lines(what, done.0)
+        let took = std.sys.Clock.now() - start
+        time += took
+        lines += there.len()
+        if only != "" { std.sys.Stdio.eprintln("$name ${took / 1000000} ms") }
+        let odd = apart(mine, there)
+        if odd.is_empty() { same += 1; continue }
+        other += 1
+        for l in odd {
+            let kind = l.split(" ")[0].clone()
+            kinds.insert(kind.clone(), (kinds.get_cloned(kind) ?? 0) + 1)
+        }
+        if other <= most {
+            std.sys.Stdio.eprintln("$name: ${odd.len()} of ${there.len()} lines differ")
+            for i in 0..std.num.min(odd.len(), if only != "" { 40u64 } else { 4u64 }) { std.sys.Stdio.eprintln("      ${odd[i]}") }
+        }
+    }
+    std.sys.Stdio.eprintln("$what: same $same  other $other  no model $missing  $lines lines  ${time / 1000000} ms")
+    kinds.for_each { k, v => std.sys.Stdio.eprintln("  $v  $k") }
+}
+priv fn lines_in(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    let .Some(text) = (try std.bytes.to_str(bytes.view_of())).ok() else { return .None }
+    .Some([l.clone() for l in text.split("\n") if l != ""])
+}
+/// Each line that differs, with the original below it.
+priv fn apart(mine: [str], there: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.max(mine.len(), there.len()) {
+        let a = if i < mine.len() { mine[i].clone() } else { "-" }
+        let b = if i < there.len() { there[i].clone() } else { "-" }
+        if a != b { out.push("$a\n      $b") }
+    }
+    out
+}

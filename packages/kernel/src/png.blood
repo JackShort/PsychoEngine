@@ -1,0 +1,35 @@
+/// Pictures as PNG files.
+namespace kernel.png
+
+priv fn chunk(mut out: Vec<u8>, kind: str, body: [u8]) {
+    let whole: Vec<u8> = Vec.with_capacity(body.len() + 4)
+    whole.push_bytes(kind)
+    whole.push_bytes(body)
+    big(mut out, body.len().to_u32())
+    out.push_bytes(whole)
+    big(mut out, std.hash.crc32(whole))
+}
+priv fn big(mut out: Vec<u8>, x: u32) { for k in [24u32, 16u32, 8u32, 0u32] { out.push((x >> k & 255u32).to_u8()) } }
+
+/// A picture with one, two, three or four channels of eight bits, or of sixteen with the high byte first.
+/// Each row stands as its difference from the one above, which makes smooth pictures small.
+@overflow(wrap)
+pub fn write(width: u64, height: u64, channels: u64, bits: u64, bytes: [u8]) -> Vec<u8> {
+    let row = width * channels * (bits / 8)
+    let lines: Vec<u8> = Vec.with_capacity((row + 1) * height)
+    for y in 0..height {
+        lines.push(if y == 0 { 0u8 } else { 2u8 })
+        for i in y * row..(y + 1) * row { lines.push(if y == 0 { bytes[i] } else { bytes[i] - bytes[i - row] }) }
+    }
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    big(mut head, width.to_u32())
+    big(mut head, height.to_u32())
+    head.push(bits.to_u8())
+    head.push(match channels { 1 => 0u8, 2 => 4u8, 3 => 2u8, _ => 6u8 })
+    for _ in 0u32..3u32 { head.push(0u8) }
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(lines, 1u8))
+    chunk(mut out, "IEND", [])
+    out
+}

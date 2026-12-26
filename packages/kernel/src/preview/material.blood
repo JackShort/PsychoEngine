@@ -1,0 +1,190 @@
+/// A material reduced to what a small studio picture can show. Unknown names fall back to neutral clay
+/// instead of failing, because a preview must always appear. The exported material is decided elsewhere.
+namespace kernel.preview
+
+@derive(Copy, Eq)
+pub struct Look {
+    /// Linear, like every colour here.
+    pub color: Vec3
+    pub metal: f32
+    pub roughness: f32
+    pub glow: Vec3
+    /// Below one the material is seen through, like glass.
+    pub opacity: f32
+}
+
+/// The opacity of glass that sets none. The exporter uses the same.
+pub const GLASS: f32 = 0.1
+
+/// Word, sRGB colour, metal, roughness. The first one that the preset or the name has as a whole word
+/// wins, so in "red paint" the paint does. Metal colours follow published reflectance at normal incidence.
+priv const KNOWN: [(str, u32, f32, f32); 60] = [
+    ("gunmetal", 0x6a6e75, 1.0, 0.42)
+    ("blued", 0x465063, 1.0, 0.35)
+    ("parkerized", 0x5f635f, 1.0, 0.6)
+    ("anodized", 0x54575d, 1.0, 0.45)
+    ("anodised", 0x54575d, 1.0, 0.45)
+    ("stainless", 0xd3cfc9, 1.0, 0.3)
+    ("blacksteel", 0x54575d, 1.0, 0.45)
+    ("steel", 0xc0c2c4, 1.0, 0.36)
+    ("chrome", 0xd1d5d7, 1.0, 0.05)
+    ("aluminium", 0xf5f6f6, 1.0, 0.48)
+    ("aluminum", 0xf5f6f6, 1.0, 0.48)
+    ("titanium", 0xa9a199, 1.0, 0.4)
+    ("castiron", 0x6f7074, 1.0, 0.65)
+    ("iron", 0xa3a19f, 1.0, 0.5)
+    ("silver", 0xfbf9f5, 1.0, 0.18)
+    ("brass", 0xd9b45c, 1.0, 0.3)
+    ("bronze", 0xb08150, 1.0, 0.38)
+    ("copper", 0xdc9478, 1.0, 0.32)
+    ("gold", 0xf0c05a, 1.0, 0.25)
+    ("rust", 0x7a4429, 0.1, 0.9)
+    ("metal", 0xa8aaad, 1.0, 0.42)
+    ("rubber", 0x26262a, 0.0, 0.85)
+    ("polymer", 0x333538, 0.0, 0.6)
+    ("plastic", 0x54575c, 0.0, 0.45)
+    ("carbon", 0x26282b, 0.0, 0.35)
+    ("walnut", 0x5e3d28, 0.0, 0.55)
+    ("oak", 0xa57e52, 0.0, 0.6)
+    ("wood", 0xa07850, 0.0, 0.6)
+    ("leather", 0x63402a, 0.0, 0.65)
+    ("glass", 0x9fb6bd, 0.0, 0.05)
+    ("concrete", 0x8d8b86, 0.0, 0.9)
+    ("plaster", 0xd9d2c3, 0.0, 0.88)
+    ("rooftile", 0xa1583c, 0.0, 0.82)
+    ("foliage", 0x4d6b2f, 0.0, 0.55)
+    ("stone", 0x85827b, 0.0, 0.85)
+    ("rock", 0x7a766f, 0.0, 0.9)
+    ("brick", 0x8f4f3c, 0.0, 0.9)
+    ("ceramic", 0xe4e2dc, 0.0, 0.2)
+    ("porcelain", 0xeeece6, 0.0, 0.12)
+    ("enamel", 0xd8d8d4, 0.0, 0.2)
+    ("fabric", 0x6f7378, 0.0, 0.95)
+    ("cloth", 0x6f7378, 0.0, 0.95)
+    ("skin", 0xc9967a, 0.0, 0.55)
+    ("bone", 0xd8cdb4, 0.0, 0.6)
+    ("paint", 0xa9adb0, 0.0, 0.4)
+    ("lamp", 0xfff1d0, 0.0, 0.4)
+    ("black", 0x222326, 0.0, 0.5)
+    ("white", 0xe8e8e6, 0.0, 0.5)
+    ("grey", 0x85878a, 0.0, 0.5)
+    ("gray", 0x85878a, 0.0, 0.5)
+    ("red", 0xb3382c, 0.0, 0.45)
+    ("orange", 0xd9782a, 0.0, 0.45)
+    ("yellow", 0xe0b83a, 0.0, 0.45)
+    ("green", 0x4c7a45, 0.0, 0.45)
+    ("olive", 0x5d6040, 0.0, 0.55)
+    ("tan", 0xb59c74, 0.0, 0.55)
+    ("sand", 0xc2ad84, 0.0, 0.7)
+    ("blue", 0x355f9c, 0.0, 0.45)
+    ("purple", 0x6a4a92, 0.0, 0.45)
+    ("brown", 0x6b4a33, 0.0, 0.55)
+]
+
+/// The words of a name in lower case: `DarkSteel_2` has "dark" and "steel".
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let before = 32u8
+    let bytes: [u8] = s
+    for b in bytes {
+        let letter = std.text.is_ascii_alpha(b) || b >= 128u8
+        if (!letter || std.text.is_ascii_upper(b) && std.text.is_ascii_lower(before)) && !word.is_empty() {
+            out.push(std.text.lower(word))
+            word = ""
+        }
+        if letter { word.push(std.text.from_utf8_lossy([b])) }
+        before = b
+    }
+    if !word.is_empty() { out.push(std.text.lower(word)) }
+    out
+}
+/// The first known surface that `s` names, also as a plural or in two words, as in "bricks" and "cast
+/// iron". A part of a word names nothing.
+priv fn known(s: str) -> Option<u64> {
+    let list = words(s)
+    let names = |w: str, k: str| -> bool { w == k || w.len() == k.len() + 1 && w.starts_with(k) && w.ends_with("s") }
+    for k in 0..KNOWN.len() {
+        for w in list { if names(w, KNOWN[k].0) { return .Some(k) } }
+        for i in 1..std.num.max(list.len(), 1) { if names("${list[i - 1]}${list[i]}", KNOWN[k].0) { return .Some(k) } }
+    }
+    .None
+}
+priv fn named(s: str) -> Option<Look> {
+    let .Some(k) = known(s) else { return .None }
+    let (_, c, metal, roughness) = KNOWN[k]
+    .Some(Look { color: hex(c), metal, roughness, glow: Vec3.ZERO, opacity: if metal == 0.0f32 && roughness < 0.06f32 { GLASS } else { 1.0f32 } })
+}
+
+pub fn Look.clear(l: Look) -> bool { l.opacity < 0.95f32 }
+pub fn Look.clay() -> Look { Look { color: hex(0xb4b2ad), metal: 0.0, roughness: 0.6, glow: Vec3.ZERO, opacity: 1.0 } }
+/// A material of the project stands as clay. [[Model.look]] knows better.
+pub fn Look.of(m: recipe.DocMaterial) -> Look {
+    if m.shared is .Some(_) { return Look.clay() }
+    let from: Option<Look> = if m.preset is .Some(p) { named(p) } else { .None }
+    let out = from ?? named(m.name) ?? Look.clay()
+    let get = |names: [str]| -> Option<std.json.Value> {
+        for n in names { if m.settings.get_cloned(n) is .Some(v) { return .Some(v) } }
+        .None
+    }
+    let share = |names: [str]| -> Option<f32> { if number_of(get(names)) is .Some(x) { .Some(kernel.clamp(x, 0.0, 1.0).to_f32()) } else { .None } }
+    if color_of(get(["color", "colour", "baseColor", "albedo", "tint"])) is .Some(c) { out.color = c }
+    if share(["metal", "metallic", "metalness"]) is .Some(x) { out.metal = x }
+    if share(["roughness", "rough"]) is .Some(x) { out.roughness = x }
+    if share(["opacity"]) is .Some(x) { out.opacity = x }
+    if color_of(get(["emissive", "emission", "glow"])) is .Some(c) {
+        out.glow = c * kernel.clamp(number_of(get(["emissiveStrength", "strength", "intensity"])) ?? 1.0, 0.0, 4.0).to_f32()
+    }
+    out
+}
+/// Whether a material mostly mirrors what is around it.
+pub fn metallic(m: recipe.DocMaterial) -> bool { Look.of(m).metal > 0.5f32 }
+
+/// What a value holds if it is a number.
+pub fn number_of(v: Option<std.json.Value>) -> Option<f64> {
+    if v is .Some(.Number { value }) { (try std.num.parse_f64(value.text)).ok() } else { .None }
+}
+/// `"#4a4e54"`, a known word, `[r, g, b]` from 0 to 1 in linear light, or a single grey level.
+priv fn color_of(v: Option<std.json.Value>) -> Option<Vec3> {
+    let .Some(v) = v else { return .None }
+    match v {
+        .Str { value } => {
+            let digits = value.clone()
+            while digits.starts_with("#") { digits = digits[1..].clone() }
+            if digits.len() == 6 { if radix16(digits) is .Some(n) { return .Some(hex(n)) } }
+            if digits.len() == 3 && value.starts_with("#") {
+                let .Some(n) = radix16(digits) else { return .None }
+                return .Some(hex((n >> 8u32 & 15u32) * 0x11_0000u32 + (n >> 4u32 & 15u32) * 0x1100u32 + (n & 15u32) * 0x11u32))
+            }
+            if known(value) is .Some(k) { .Some(hex(KNOWN[k].1)) } else { .None }
+        }
+        .List { items } => {
+            let x: Vec<f32> = []
+            for i in 0..items.len() { if number_of(.Some(items[i].clone())) is .Some(n) { x.push(kernel.clamp(n, 0.0, 1.0).to_f32()) } }
+            if x.len() >= 3 { .Some(Vec3.new(x[0], x[1], x[2])) } else { .None }
+        }
+        .Number { value: _ } => if number_of(.Some(v.clone())) is .Some(n) { .Some(Vec3.splat(kernel.clamp(n, 0.0, 1.0).to_f32())) } else { .None }
+        _ => .None
+    }
+}
+/// Hexadecimal digits and nothing else.
+pub fn radix16(s: str) -> Option<u32> {
+    let bytes: [u8] = s
+    for b in bytes { if !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 70u8 || b >= 97u8 && b <= 102u8) { return .None } }
+    if (try std.num.parse_u64_radix(s, 16u8)).ok() is .Some(n) { if n <= 0xffff_ffff { .Some(n.to_u32()) } else { .None } } else { .None }
+}
+
+/// The linear colour of a number such as `0xd9b45c`.
+@deterministic
+pub fn hex(c: u32) -> Vec3 {
+    let one = |x: u32| -> f32 { linear(x.to_f32() / 255.0f32) }
+    Vec3.new(one(c >> 16u32 & 255u32), one(c >> 8u32 & 255u32), one(c & 255u32))
+}
+/// From sRGB to linear light, and back.
+@deterministic
+pub fn linear(x: f32) -> f32 { if x <= 0.04045f32 { x / 12.92f32 } else { pe_math.libm_pow_f32((x + 0.055f32) / 1.055f32, 2.4f32) } }
+@deterministic
+pub fn encode(x: f32) -> f32 {
+    let x = kernel.single.share(x)
+    if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * pe_math.libm_pow_f32(x, 1.0f32 / 2.4f32) - 0.055f32 }
+}

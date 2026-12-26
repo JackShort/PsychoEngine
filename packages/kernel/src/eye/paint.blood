@@ -1,0 +1,130 @@
+/// What an eye wears: a small picture with the white in the material's `color`, an iris in `iris` and a black
+/// pupil, `pupil` of the iris wide.
+namespace kernel.eye
+
+/// Radius of the pupil as a share of the iris, unless the material's `pupil` says otherwise. An owl in the
+/// dusk has 0.7, a person in the sun 0.25.
+priv const PUPIL: f64 = 0.38
+/// Texels along a side.
+pub const EDGE: u64 = 512
+/// Smoothness of a wet eye when the recipe gives no roughness.
+pub const ROUGHNESS: f64 = 0.2
+
+@derive(Copy)
+pub struct Paint {
+    white: Vec3
+    iris: Vec3
+    radius: f64
+    pupil: f64
+    pub roughness: f32
+}
+@deterministic
+pub fn Paint.of(m: recipe.DocMaterial) -> Paint {
+    let number = |key: str, or: f64| -> f64 {
+        let .Some(v) = m.settings.get_cloned(key) else { return or }
+        let .Number { value } = v else { return or }
+        (try std.num.parse_f64(value.text)).ok() ?? or
+    }
+    let hue = |key: str| -> Option<Vec3> {
+        let .Some(v) = m.settings.get_cloned(key) else { return .None }
+        let .Str { value } = v else { return .None }
+        let digits = value.clone()
+        while digits.starts_with("#") { digits = digits[1..].clone() }
+        if kernel.preview.radix16(digits) is .Some(n) { .Some(kernel.preview.hex(n)) } else { .None }
+    }
+    let radius = if m.shading is .Some(s) { s.iris ?? IRIS } else { IRIS }
+    Paint {
+        white: if hue("color") is .Some(_) { kernel.preview.Look.of(m).color } else { kernel.preview.hex(0xe9e4dc) }
+        iris: hue("iris") ?? kernel.preview.hex(0x6b4a2f)
+        radius
+        pupil: kernel.clamp(number("pupil", PUPIL), 0.05, 0.95)
+        roughness: number("roughness", ROUGHNESS).to_f32()
+    }
+}
+/// What the picture shows at a place.
+@deterministic
+pub fn Paint.at(p: Paint, uv: [f64; 2]) -> Vec3 {
+    let d = DVec2.new(uv[0] - 0.5, uv[1] - 0.5)
+    let (r, turn) = (d.length() / p.radius, pe_math.libm_atan2(d.y, d.x))
+    // One texel wide, so that no edge is jagged.
+    let soft = 0.75 / (EDGE.to_f64() * p.radius)
+    let within = |edge: f64| -> f32 { kernel.clamp((edge - r) / (2.0 * soft) + 0.5, 0.0, 1.0).to_f32() }
+    // Fibres run from the pupil outwards, paler near it.
+    let wave = |n: f64, phase: f64| -> f64 { kernel.sin(turn * n + phase + 1.7 * kernel.sin(r * 5.0 + n)) }
+    let fibre = 0.5 * wave(23.0, 0.4) + 0.3 * wave(41.0, 2.1) + 0.2 * wave(67.0, 4.4)
+    let ring = kernel.clamp((r - p.pupil) / (1.0 - p.pupil), 0.0, 1.0)
+    let light = 1.25 - 0.45 * ring + 0.22 * fibre
+    let iris = kernel.single.lerp(kernel.single.clamp3(p.iris * light.to_f32(), 0.0f32, 1.0f32), Vec3.splat(0.004f32), within(p.pupil))
+    kernel.single.lerp(p.white, iris, within(1.0))
+}
+/// The bytes of the picture of a material, three for each texel.
+pub fn picture(m: recipe.DocMaterial) -> Vec<u8> {
+    let paint = Paint.of(m)
+    let at = |x: u64| -> f64 { (x.to_f64() + 0.5) / EDGE.to_f64() }
+    let bytes: Vec<u8> = Vec.with_capacity(EDGE * EDGE * 3)
+    for i in 0..EDGE * EDGE {
+        let c = paint.at([at(i % EDGE), at(i / EDGE)])
+        for x in c.to_array() { bytes.push(std.f32.round(kernel.preview.encode(x) * 255.0f32).to_u8()) }
+    }
+    bytes
+}
+
+/// For parts with eyes, the place in the picture of every triangle of an eye, found by its corners. Cutting
+/// other faces up leaves those as they are.
+pub struct Places { pub parts: Vec<Sighted> }
+/// The eyes of one part.
+pub struct Sighted {
+    pub part: u64
+    places: std.BTreeMap<(u32, u32, u32), [[f32; 2]; 3]>
+}
+@inline
+pub fn Sighted.of(s: Sighted, corners: [u32; 3]) -> Option<[[f32; 2]; 3]> { s.places.get_cloned((corners[0], corners[1], corners[2])) }
+/// Every triangle of an eye by its corners, and its place in the picture.
+pub fn Sighted.sorted(s: Sighted) -> Vec<([u32; 3], [[f32; 2]; 3])> {
+    [([k.0, k.1, k.2], uv) for (k, uv) in s.places.entries_cloned()]
+}
+/// Where the eyes of a model look, or looked before it was bent.
+@deterministic
+pub fn places(model: kernel.Model) -> Places {
+    if model.eyes is .Some(known) { return known.clone() }
+    let out = Places { parts: [] }
+    if !any_eye(model) { return out }
+    let world = at_rest(model)
+    for i in 0..model.parts.len() {
+        let found = balls(model, model.parts[i], world[i].translation)
+        if found.is_empty() { continue }
+        let own: std.BTreeMap<(u32, u32, u32), [[f32; 2]; 3]> = std.BTreeMap.new()
+        for b in found { for k in 0..b.triangles.len() {
+            let c = model.parts[i].solid.triangles[b.triangles[k]]
+            own.insert((c[0], c[1], c[2]), b.places[k])
+        } }
+        out.parts.push(Sighted { part: i, places: move own })
+    }
+    out
+}
+/// Gives every eye its picture and layout, next to what the model already wears.
+pub fn dress(model: kernel.Model, move dressing: kernel.glb.Dressing) -> kernel.glb.Dressing {
+    let out = move dressing
+    let all = places(model)
+    let drawn: Map<u32, u64> = Map.new()
+    for own in all.parts {
+        let i = own.part
+        let part = model.parts[i]
+        let uvs = out.uvs.get_cloned(i) ?? [[[0.0f32; 2]; 3] for _ in 0..part.solid.triangles.len()]
+        for t in 0..part.solid.triangles.len() {
+            let .Some(uv) = own.of(part.solid.triangles[t]) else { continue }
+            let .Some(m) = part.paint(part.solid.owner[t].to_u64()) else { continue }
+            uvs[t] = uv
+            let color = drawn.get_cloned(m) ?? out.textures.len()
+            if color == out.textures.len() {
+                out.textures.push(kernel.finish.rgb(EDGE, picture(model.materials[m.to_u64()])))
+                drawn.insert(m, color)
+            }
+            let maps = kernel.glb.Maps.NONE
+            maps.color = .Some(color)
+            out.maps.insert(m, maps)
+        }
+        out.uvs.insert(i, move uvs)
+    }
+    out
+}
