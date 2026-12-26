@@ -57,7 +57,7 @@ ISSUES = {
 KNOWN = set(
     """MIT MIT-0 Apache-2.0 ISC BSD-2-Clause BSD-3-Clause 0BSD BSL-1.0 Zlib
     Unicode-3.0 Unlicense LLVM-exception CC0-1.0 OFL-1.1 Ubuntu-font-1.0
-    CDLA-Permissive-2.0 LicenseRef-FDLIBM Bitstream-Vera OpenSSL
+    CDLA-Permissive-2.0 LicenseRef-FDLIBM Bitstream-Vera OpenSSL IJG
     AND OR WITH""".split()
 )
 

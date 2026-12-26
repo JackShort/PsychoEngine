@@ -42,6 +42,9 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [libdeflate (deflate lazy probe)](https://github.com/ebiggers/libdeflate) | Venom std/compress/deflate/encode/mid.blood | MIT | [THIRD-PARTY-NOTICES.md](venom/THIRD-PARTY-NOTICES.md) |
 | [Zmij (IEEE-754 decimal formatting)](https://github.com/vitaut/zmij) | Venom std/text/f32.blood & std/text/f64.blood | MIT | [THIRD-PARTY-NOTICES.md](venom/THIRD-PARTY-NOTICES.md) |
 | [Dragonbox (IEEE-754 decimal formatting)](https://github.com/jk-jeon/dragonbox) | Venom std/text/f32.blood & std/text/f64.blood | Apache-2.0 WITH LLVM-exception | [THIRD-PARTY-NOTICES.md](venom/THIRD-PARTY-NOTICES.md) |
+| [Independent JPEG Group (forward transform)](http://www.ijg.org/files/jpegsr9a.zip) | packages/art/src/jpeg.blood | IJG | [ijg.txt](ported/ijg.txt) |
+| [image 0.25.10 (JPEG encoder)](https://github.com/image-rs/image) | packages/art/src/jpeg.blood | MIT | [image-mit.txt](ported/image-mit.txt) |
+| [zune-jpeg 0.5.15 (JPEG decoder)](https://github.com/etemesi254/zune-image) | packages/art/src/jpeg.blood | MIT | [zune-jpeg-mit.txt](ported/zune-jpeg-mit.txt) |
 
 ## Curated Native C-FFI Libraries (`ffi/*` — Native Only, Zero in Browser Wasm)
 
