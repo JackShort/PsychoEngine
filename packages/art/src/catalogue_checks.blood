@@ -1,0 +1,471 @@
+/// Whether a catalogue says what can be drawn: its pages, its models with the geometry that is
+/// always there, and what the cells of a streamed world place.
+///
+/// Port of `check_manifest` in `crates/render/src/stream.rs`, `Catalog::validate_for` and
+/// `Model::validate_for` in `crates/art/src/visual.rs`, and of `address.rs`, `validation.rs`,
+/// `morph.rs` and `light.rs` beside it.
+namespace art
+
+const CHECK_MAX_PROXIES: u64 = 262144u64
+/// Joints or nodes of everything that is placed
+const CHECK_MAX_PALETTE: u64 = 1048575u64
+const CHECK_MAX_TARGETS: u64 = 2048u64
+/// Vertices whose changes one record of a sparse shape tells
+const CHECK_SHAPE_GROUP: u64 = 64u64
+
+/// Probes of the air in one level
+const CHECK_MAX_PROBES: u64 = 131072u64
+
+/// Whether the player can find its way in the list of pages.
+pub fn SceneManifest.check_pages(m: SceneManifest, native: bool) fails { ArtError } {
+    let most = ClusterLimits.of(native).max_page_id
+    let good = m.version == 1u32 && !m.pages.is_empty() && m.pages.len() <= most.to_u64() && m.proxies.len() <= CHECK_MAX_PROXIES
+    if good && m.pages[0u64].id != 0u32 { good = false }
+    for i in 0u64..m.pages.len() {
+        if !good { break }
+        let p = m.pages[i]
+        if p.id >= most || p.id > 0u32 && (p.id >= CLUSTER_FIRST_PAGE) != (p.visual_vertices > 0u32) || i > 0u64 && m.pages[i - 1u64].id >= p.id { good = false }
+    }
+    if !good { fail .InvalidData("incompatible scenery manifest") }
+}
+
+/// Copies of each model: placed in the scene, and reserved for cells.
+pub fn Catalogue.copies(c: Catalogue) -> Vec<[u64; 2]> fails { ArtError } {
+    let out: Vec<[u64; 2]> = Vec.filled<[u64; 2]>(c.models.len(), [0u64; 2])
+    for slot in c.slots {
+        if slot.to_u64() >= out.len() { fail .InvalidData("invalid visual model slot") }
+        out[slot.to_u64()][0u64] += 1u64
+    }
+    for i in 0u64..c.cells.len() {
+        let cell = c.cells[i].1
+        if cell.slot.to_u64() >= out.len() { fail .InvalidData("invalid visual model slot") }
+        out[cell.slot.to_u64()][1u64] += cell.places.to_u64()
+    }
+    out
+}
+
+/// Pieces and joints of all that is placed. A placement names one model, not one draw for each of
+/// its pieces, so each counts as often as it is placed.
+pub fn Catalogue.placement_counts(c: Catalogue, native: bool) -> [u64; 2] fails { ArtError } {
+    let most = check_max_parts(native)
+    if c.slots.len() > most || c.models.len() > most { fail .InvalidData("invalid visual model slot") }
+    let uses = c.copies()?
+    let (parts, joints, nodes, rows) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0u64..uses.len() {
+        let count = uses[i][0u64] + uses[i][1u64]
+        if count == 0u64 { continue }
+        let m = c.models[i]
+        let own = 0u64
+        for k in 0u64..m.rig.skins.len() { own += m.rig.skins[k].joints.len() }
+        parts += count * m.pieces.len()
+        joints += count * own
+        nodes += count * m.rig.nodes.len()
+        rows += count * m.morph_rows()
+    }
+    if rows > world.MAX_MORPH_ROWS { fail .InvalidData("placed morph targets need ${rows} rows, limit ${world.MAX_MORPH_ROWS}") }
+    if joints > CHECK_MAX_PALETTE || nodes > CHECK_MAX_PALETTE {
+        fail .InvalidData("placed poses need ${joints} joints and ${nodes} nodes, limit ${CHECK_MAX_PALETTE} each")
+    }
+    if parts > VISUAL_ADDRESS_LIMIT { fail .InvalidData("${parts} placed visual pieces exceed descriptor address space") }
+    [parts, joints]
+}
+
+priv fn check_max_parts(native: bool) -> u64 { if native { NATIVE_MAX_PARTS } else { VISUAL_MAX_PARTS } }
+
+/// Rows of weights that one copy of a model needs.
+pub fn Model.morph_rows(m: Model) -> u64 {
+    let n = 0u64
+    for i in 0u64..m.pieces.len() { if m.pieces[i].morph is .Some(s) { n += 1u64 + s.scales.len() } }
+    n
+}
+
+/// Checks the models against the geometry that is always there, and the trees against both.
+pub fn Catalogue.check_models(c: Catalogue, base: VisualStream, native: bool) fails { ArtError } {
+    let most = check_max_parts(native)
+    if c.slots.len() > most || c.models.len() > most { fail .InvalidData("invalid visual model slot") }
+    for slot in c.slots { if slot.to_u64() >= c.models.len() { fail .InvalidData("invalid visual model slot") } }
+    let support: std.Map<u64, u32> = std.Map.new<u64, u32>()
+    let treed: Vec<bool> = Vec.filled<bool>(c.models.len(), false)
+    for g in c.groups {
+        support.insert(g.slot.to_u64() << 32u64 | g.piece.to_u64(), g.extra_indices())
+        if g.slot.to_u64() < treed.len() { treed[g.slot.to_u64()] = true }
+    }
+    let indices = 0u64
+    let deltas = 0u64
+    for slot in 0u64..c.models.len() {
+        let m = c.models[slot]
+        if m.page is .Some(_) {
+            if treed[slot] { fail .InvalidData("a clustered model has a page of its own") }
+            m.check_paged(base, native)?
+            continue
+        }
+        for i in 0u64..m.pieces.len() {
+            let p = m.pieces[i]
+            if p.morph is .Some(s) {
+                if s.first.to_u64() != deltas { fail m.issue(i, "overlapping blend shapes") }
+                deltas += s.count()
+            }
+            if p.first.to_u64() != indices { fail m.issue(i, "overlapping visual geometry at first ${p.first}, expected ${indices}") }
+            indices += p.count.to_u64() + (support.get(slot << 32u64 | i) ?? 0u32).to_u64()
+            if indices > base.indices.len() { fail m.issue(i, "excess visual geometry in index range or support") }
+        }
+        m.check(base, native)?
+    }
+    if indices != base.indices.len() { fail .InvalidData("missing visual geometry") }
+    let ranges = Vec.with_capacity<CatalogModelRange>(c.models.len())
+    for i in 0u64..c.models.len() {
+        let m = c.models[i]
+        ranges.push(CatalogModelRange {
+            mesh_id: m.mesh_id.clone(), page: m.page, vertex_base: m.vertex_base, vertex_count: m.vertex_count
+            detail_vertex_count: m.detail_vertex_count, first_index: m.pieces[0u64].first
+        })
+    }
+    validate_catalog_addresses(ranges, base)?
+    let fine = 0u64
+    for i in 0u64..c.models.len() {
+        for k in 0u64..c.models[i].pieces.len() { if c.models[i].pieces[k].detail_morph is .Some(s) { fine += s.count() } }
+    }
+    if deltas != base.deltas.len() || deltas + fine > visual_max_morph_deltas(native) { fail .InvalidData("missing or excessive blend shape geometry") }
+    let _ = c.placement_counts(native)?
+}
+
+/// Checks the trees of the models against the catalogue, the pages and the foundation.
+pub fn Catalogue.check_trees(c: Catalogue, base: VisualStream) fails { ArtError } {
+    check_model_clusters(c.groups, c.cluster_models(), c.scene.pages, base)?
+}
+
+/// What the trees need to know about the models.
+pub fn Catalogue.cluster_models(c: Catalogue) -> Vec<ClusterModel> {
+    let placed: Vec<bool> = Vec.filled<bool>(c.models.len(), false)
+    for slot in c.slots { if slot.to_u64() < placed.len() { placed[slot.to_u64()] = true } }
+    for i in 0u64..c.cells.len() { if c.cells[i].1.slot.to_u64() < placed.len() { placed[c.cells[i].1.slot.to_u64()] = true } }
+    let out = Vec.with_capacity<ClusterModel>(c.models.len())
+    for i in 0u64..c.models.len() {
+        let m = c.models[i]
+        let pieces = Vec.with_capacity<ClusterPiece>(m.pieces.len())
+        for k in 0u64..m.pieces.len() {
+            let p = m.pieces[k]
+            let textures: Vec<u32> = []
+            if p.material.texture is .Some(t) { textures.push(t) }
+            let joints: Option<u32> = .None
+            if p.skin is .Some(s) { if s < m.rig.skins.len() { joints = .Some(m.rig.skins[s].joints.len().to_u32()) } }
+            pieces.push(ClusterPiece { first: p.first, count: p.count, textures, joints, morphs: p.morph is .Some(_), blends: p.material.blend })
+        }
+        let detail: Option<u32> = match m.detail { .Some(d) => .Some(d.page), .None => .None }
+        out.push(ClusterModel { pieces, placed: placed[i], morphs: !m.rig.morphs.is_empty(), detail, page: m.page })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// One model
+// ---------------------------------------------------------------------------
+
+priv fn first_chars(s: str, most: u64) -> str {
+    let b: [u8] = s
+    let n = 0u64
+    for i in 0u64..b.len() {
+        // Any other byte continues the letter before it.
+        if b[i] & 0xc0u8 == 0x80u8 { continue }
+        if n == most { return std.text.from_utf8_lossy(b[0u64..i]) }
+        n += 1u64
+    }
+    s.clone()
+}
+
+/// Names the model, the piece and its node with what is wrong.
+priv fn Model.issue(m: Model, part: u64, said: str) -> ArtError {
+    let node = "unbound"
+    if m.pieces[part].node is .Some(i) {
+        node = if i < m.rig.nodes.len() { "${i} \"${first_chars(m.rig.nodes[i].name, 96u64)}\"" } else { "${i} (missing)" }
+    }
+    let source = if m.source.is_empty() { "<embedded>" } else { first_chars(m.source, 128u64) }
+    .InvalidData("invalid model part in asset \"${source}\", part ${part}, node ${node}, ${said}")
+}
+
+/// Whether a model can be drawn from this geometry.
+pub fn Model.check(m: Model, s: VisualStream, native: bool) fails { ArtError } {
+    m.check_address(s)?
+    m.check_form(s, native)?
+    for i in 0u64..m.pieces.len() {
+        let end = m.checked_end(i, s.indices.len())?
+        m.check_piece(i, s, end, native)?
+    }
+}
+
+priv fn Model.check_address(m: Model, s: VisualStream) fails { ArtError } {
+    if m.mesh_id.is_empty() {
+        if m.vertex_base != 0u32 || m.vertex_count != 0u32 || m.detail_vertex_count != 0u32 { fail .InvalidData("missing visual mesh ID") }
+        return
+    }
+    let b: [u8] = m.mesh_id
+    let good = b.len() == 64u64
+    for c in b { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { good = false } }
+    if !good || m.vertex_count == 0u32 || m.vertex_base.to_u64() + m.vertex_count.to_u64() > s.vertices.len()
+        || (m.detail is .Some(_)) != (m.detail_vertex_count > 0u32) || m.detail_vertex_count.to_u64() > VISUAL_ADDRESS_LIMIT
+    { fail .InvalidData("invalid visual mesh ID or vertex range") }
+}
+
+priv fn Model.check_form(m: Model, s: VisualStream, native: bool) fails { ArtError } {
+    let whole = true
+    if m.correction is .Some(c) { for x in c.to_cols_array() { if !std.f32.is_finite(x) { whole = false } } }
+    if m.pieces.is_empty() || m.pieces.len() > check_max_parts(native) || !whole { fail .InvalidData("invalid model geometry or coordinate transform") }
+    if m.rig.fault(s.keys.view_of()) is .Some(said) { fail .InvalidData(said) }
+    for row in 0u64..m.rig.morphs.len() {
+        let bound = false
+        for i in 0u64..m.pieces.len() {
+            if m.pieces[i].morph is .Some(_) && m.pieces[i].node == .Some(m.rig.morphs[row].node) { bound = true }
+        }
+        if !bound { fail .InvalidData("unbound blend shape set") }
+    }
+    if m.detail is .Some(d) {
+        if d.ranges.len() != m.pieces.len() || !(d.threshold >= 1.0f32 && d.threshold <= 1048576.0f32) { fail .InvalidData("invalid detail model ranges") }
+    }
+}
+
+/// What the foundation tells about a model with a page of its own: its curves, and pieces that
+/// follow each other from zero.
+priv fn Model.check_paged(m: Model, base: VisualStream, native: bool) fails { ArtError } {
+    m.check_form(base, native)?
+    if m.vertex_base != 0u32 || m.vertex_count == 0u32 || m.morph_rows() > 0u64 { fail .InvalidData("invalid model with a page of its own") }
+    let next = 0u64
+    for i in 0u64..m.pieces.len() {
+        let end = m.checked_end(i, std.u64.MAX)?
+        let p = m.pieces[i]
+        if p.first.to_u64() != next || p.morph is .Some(_) || p.detail_morph is .Some(_) { fail m.issue(i, "overlapping geometry in a model's own page") }
+        next = end
+    }
+}
+
+/// Checks the page that arrived for a model which has one of its own.
+pub fn Model.check_page(m: Model, page: VisualStream, native: bool) fails { ArtError } {
+    if m.pieces.is_empty() { fail .InvalidData("empty model page") }
+    let last = m.pieces[m.pieces.len() - 1u64]
+    if page.vertices.len() != m.vertex_count.to_u64() || page.indices.len() != last.first.to_u64() + last.count.to_u64()
+        || !page.keys.is_empty() || !page.deltas.is_empty()
+    { fail .InvalidData("model page and catalog differ") }
+    for i in 0u64..m.pieces.len() {
+        let end = m.checked_end(i, page.indices.len())?
+        m.check_piece(i, page, end, native)?
+    }
+}
+
+/// The end of a piece among the indices, once all that it says about itself is sound.
+priv fn Model.checked_end(m: Model, i: u64, total: u64) -> u64 fails { ArtError } {
+    let p = m.pieces[i]
+    let end = p.first.to_u64() + p.count.to_u64()
+    if end > std.u32.MAX.to_u64() { fail m.issue(i, "first ${p.first} plus count ${p.count} overflows u32") }
+    if p.count == 0u32 || p.count % 3u32 != 0u32 || end > total {
+        fail m.issue(i, "indices ${p.first}..${end} with count ${p.count} require complete triangles inside 0..${total}")
+    }
+    if p.node is .Some(n) { if n >= m.rig.nodes.len() { fail m.issue(i, "node index outside 0..${m.rig.nodes.len()}") } }
+    if p.skin is .Some(s) { if s >= m.rig.skins.len() { fail m.issue(i, "skin ${s} outside 0..${m.rig.skins.len()}") } }
+    if p.boxes.len() > VISUAL_MAX_PROXY_BOXES { fail m.issue(i, "boxes count ${p.boxes.len()} exceeds ${VISUAL_MAX_PROXY_BOXES}") }
+    for b in 0u64..p.boxes.len() {
+        if wrong_axis(p.boxes[b][0u64], p.boxes[b][1u64]) is .Some(k) {
+            fail m.issue(i, "boxes[${b}].${AXES[k]} needs finite ordered bounds, min ${p.boxes[b][0u64][k]}, max ${p.boxes[b][1u64][k]}")
+        }
+    }
+    if !p.slopes.is_empty() && p.slopes.len() != p.boxes.len() { fail m.issue(i, "${p.slopes.len()} slopes for ${p.boxes.len()} boxes") }
+    for b in 0u64..p.slopes.len() {
+        let .Some(s) = p.slopes[b] else { continue }
+        let (lo, hi) = (p.boxes[b][0u64], p.boxes[b][1u64])
+        // What is left of the height is that of the slanted box.
+        let rise = std.f32.abs(s[0u64]) * (hi[0u64] - lo[0u64]) + std.f32.abs(s[1u64]) * (hi[2u64] - lo[2u64])
+        if !std.f32.is_finite(rise) || rise > (hi[1u64] - lo[1u64]) * 1.0001f32 { fail m.issue(i, "slopes[${b}] [${s[0u64]}, ${s[1u64]}] leave the box") }
+    }
+    if finish_fault(p.material) is .Some(said) { fail m.issue(i, said) }
+    for k in 0u64..p.level_materials.len() {
+        if p.level_materials[k] is .Some(own) { if finish_fault(own) is .Some(said) { fail m.issue(i, said) } }
+    }
+    if wrong_axis(p.min, p.max) is .Some(k) { fail m.issue(i, "bounds.${AXES[k]} needs finite ordered bounds, min ${p.min[k]}, max ${p.max[k]}") }
+    end
+}
+
+const AXES: [str; 3] = ["x", "y", "z"]
+
+priv fn wrong_axis(lo: [f32; 3], hi: [f32; 3]) -> Option<u64> {
+    for k in 0u64..3u64 { if !std.f32.is_finite(lo[k]) || !std.f32.is_finite(hi[k]) || lo[k] > hi[k] { return .Some(k) } }
+    .None
+}
+
+priv fn Model.check_piece(m: Model, i: u64, s: VisualStream, end: u64, native: bool) fails { ArtError } {
+    let p = m.pieces[i]
+    let used = s.indices.view_of()[p.first.to_u64()..end]
+    if m.shape_fault(p.node, p.morph, s, used, native) is .Some(said) { fail m.issue(i, said) }
+    if m.detail is .Some(_) && (p.morph is .Some(_)) != (p.detail_morph is .Some(_)) || m.detail is .None && p.detail_morph is .Some(_) {
+        fail m.issue(i, "detail morph metadata mismatch")
+    }
+    let levels = p.level_materials.len()
+    let there = if m.detail is .Some(_) { m.steps.len() + 1u64 } else { 0u64 }
+    if levels != 0u64 && levels != there { fail m.issue(i, "${levels} level materials for ${there} levels after the finest") }
+    if m.joint_missing(p.skin, s, used) { fail m.issue(i, "model references a missing joint") }
+}
+
+priv fn Model.joint_missing(m: Model, skin: Option<u64>, s: VisualStream, used: [u32]) -> bool {
+    let .Some(k) = skin else { return false }
+    let most = m.rig.skins[k].joints.len()
+    for i in used {
+        if i.to_u64() >= s.vertices.len() { return true }
+        let j = s.vertices[i.to_u64()].joints
+        if j[0u64].to_u64() >= most || j[1u64].to_u64() >= most || j[2u64].to_u64() >= most || j[3u64].to_u64() >= most { return true }
+    }
+    false
+}
+
+/// Checks a finer mesh of a model, which came as a page.
+pub fn Model.check_detail(m: Model, s: VisualStream, native: bool) fails { ArtError } {
+    if !m.mesh_id.is_empty() && m.detail_vertex_count.to_u64() != s.vertices.len() { fail .InvalidData("visual detail vertex count mismatch") }
+    let .Some(d) = m.detail else {
+        if !s.vertices.is_empty() { fail .InvalidData("unbound detail data") }
+        return
+    }
+    if d.ranges.len() != m.pieces.len() || !s.keys.is_empty() || !s.packed.is_empty() { fail .InvalidData("detail coverage mismatch") }
+    let below = std.f32.INFINITY
+    for k in 0u64..m.steps.len() {
+        let step = m.steps[k]
+        if step.ranges.len() != m.pieces.len() || step.below < d.threshold || step.below >= below || step.below > 8192.0f32 {
+            fail .InvalidData("levels must cover every piece, from fine to coarse, above the detail threshold")
+        }
+        below = step.below
+    }
+    let next = 0u64
+    let deltas = 0u64
+    for level in 0u64..m.steps.len() + 1u64 {
+        for i in 0u64..m.pieces.len() {
+            let r = if level == 0u64 { d.ranges[i] } else { m.steps[level - 1u64].ranges[i] }
+            if r[0u64].to_u64() != next || r[1u64] == 0u32 || r[1u64] % 3u32 != 0u32 {
+                fail m.issue(i, "invalid detail range with first ${r[0u64]}, count ${r[1u64]}, expected first ${next} and complete triangles")
+            }
+            let end = next + r[1u64].to_u64()
+            if end > s.indices.len() { fail m.issue(i, "detail range overflow") }
+            let p = m.pieces[i]
+            let used = s.indices.view_of()[next..end]
+            next = end
+            if m.shape_fault(p.node, p.detail_morph, s, used, native) is .Some(said) { fail m.issue(i, said) }
+            if level == 0u64 && p.detail_morph is .Some(span) {
+                if span.first.to_u64() != deltas { fail m.issue(i, "overlapping detail morphs") }
+                deltas += span.count()
+            }
+            if p.skin is .Some(k) {
+                if k >= m.rig.skins.len() { fail m.issue(i, "invalid detail skin") }
+                if m.joint_missing(p.skin, s, used) { fail m.issue(i, "invalid detail joint") }
+            }
+        }
+    }
+    if next != s.indices.len() || deltas != s.deltas.len() { fail .InvalidData("incomplete detail model") }
+}
+
+// ---------------------------------------------------------------------------
+// Shapes and materials
+// ---------------------------------------------------------------------------
+
+priv fn stored_shapes(x: MorphSpan) -> u64 {
+    if x.blocks.is_empty() { return x.scales.len() }
+    let n = 0u64
+    for i in 0u64..x.blocks.len() { if x.blocks[i] is .Some(_) { n += 1u64 } }
+    n
+}
+
+priv fn Model.shape_fault(m: Model, node: Option<u64>, span: Option<MorphSpan>, s: VisualStream, used: [u32], native: bool) -> Option<str> {
+    let count = 0u64
+    if node is .Some(n) { for i in 0u64..m.rig.morphs.len() { if m.rig.morphs[i].node == n { count = m.rig.morphs[i].targets.len() } } }
+    let .Some(x) = span else { return if count > 0u64 { .Some("missing blend shape stream") } else { .None } }
+    let end = x.vertex.to_u64() + x.vertices.to_u64()
+    if end > std.u32.MAX.to_u64() { return .Some("morph vertex overflow") }
+    let good = count > 0u64 && x.scales.len() == count && count <= CHECK_MAX_TARGETS && (x.blocks.is_empty() || x.blocks.len() == count)
+    let seen = 0u32
+    for i in 0u64..x.blocks.len() { if x.blocks[i] is .Some(b) { if b != seen { good = false }; seen += 1u32 } }
+    if x.vertices == 0u32 || end > s.vertices.len() || x.count() > visual_max_morph_deltas(native) || x.first.to_u64() + x.count() > s.deltas.len() { good = false }
+    for i in used { if i < x.vertex || i.to_u64() >= end { good = false } }
+    for i in 0u64..x.scales.len() { if !(x.scales[i] >= 0.00000000000000000001f32 && x.scales[i] <= 10000000000.0f32) { good = false } }
+    if !good { return .Some("invalid blend shape vertex, target or delta range") }
+    if sparse_sound(x, s.deltas.view_of()[x.first.to_u64()..x.first.to_u64() + x.count()]) { .None } else { .Some("invalid sparse blend shape index") }
+}
+
+/// Whether the records before each sparse shape name exactly the changes that follow them.
+priv fn sparse_sound(x: MorphSpan, deltas: [MorphDelta]) -> bool {
+    if x.ends.is_empty() { return true }
+    if x.ends.len() != stored_shapes(x) { return false }
+    let vertices = x.vertices.to_u64()
+    let groups = (vertices + CHECK_SHAPE_GROUP - 1u64) / CHECK_SHAPE_GROUP
+    let start = 0u64
+    for e in 0u64..x.ends.len() {
+        let end = x.ends[e].to_u64()
+        if end < start || end > deltas.len() { return false }
+        let n = end - start
+        if n != vertices {
+            if n > vertices || n <= groups { return false }
+            let expected = groups
+            for i in 0u64..groups {
+                // One such record: where its changes begin, and a bit for each vertex that has one.
+                let (first, mask) = std.pod.with_bytes<MorphDelta, (u64, u64)>(deltas[start + i], |b: [u8]| {
+                    (read_u32_le(b, 0u64).to_u64(), read_u32_le(b, 4u64).to_u64() | read_u32_le(b, 8u64).to_u64() << 32u64)
+                })
+                let left = vertices - i * CHECK_SHAPE_GROUP
+                if first != expected || left < CHECK_SHAPE_GROUP && mask >> left != 0u64 { return false }
+                expected += mask.popcount()
+            }
+            if expected != n { return false }
+        }
+        start = end
+    }
+    true
+}
+
+priv fn past(values: [f32], most: f32) -> Option<u64> {
+    for i in 0u64..values.len() { if !(values[i] >= 0.0f32 && values[i] <= most) { return .Some(i) } }
+    .None
+}
+
+/// What is wrong with a material, with the name of the field.
+priv fn finish_fault(f: Finish) -> Option<str> {
+    if past(f.color, 1.0f32) is .Some(i) { return .Some("material.color[${i}] is ${f.color[i]}, expected 0..=1") }
+    if past(f.average, 1.0f32) is .Some(i) { return .Some("material.average[${i}] is ${f.average[i]}, expected 0..=1") }
+    if f.vertex_layers is .Some(l) {
+        for k in 0u64..4u64 { if past(l[k], 1.0f32) is .Some(i) { return .Some("material.vertexLayers[${k * 3u64 + i}] is ${l[k][i]}, expected 0..=1") } }
+    }
+    if f.emissive_average is .Some(c) { if past(c, 1.0f32) is .Some(i) { return .Some("material.emissiveAverage[${i}] is ${c[i]}, expected 0..=1") } }
+    if past(f.glow, 4096.0f32) is .Some(i) { return .Some("material.glow[${i}] is ${f.glow[i]}, expected 0..=4096") }
+    for (name, v) in [("roughness", f.roughness), ("metallic", f.metallic), ("cutoff", f.cutoff), ("wetness", f.wetness)] {
+        if !(v >= 0.0f32 && v <= 1.0f32) { return .Some("material.${name} is ${v}, expected 0..=1") }
+    }
+    if f.shading is .Some(s) {
+        if !s.valid() { return .Some("material.shading requires weight and roughness in 0..=1, ior in 1..=2.5 and skinSpecular in 0..=1 on skin only") }
+    }
+    if !std.f32.is_finite(f.repeat) { return .Some("material.repeat is ${f.repeat}, expected a finite factor") }
+    if !(f.height >= 0.0f32 && f.height <= MAX_RELIEF_M) || f.height > 0.0f32 && f.relief_map is .None {
+        return .Some("material.height is ${f.height}, expected 0 to ${MAX_RELIEF_M} m over a relief map")
+    }
+    let bare = f.relief_map is .None || f.texture is .None
+    if bare && f.layer_map is .Some(_) { return .Some("material.layerMap needs a texture and a relief map that holds its mask") }
+    if bare && (f.stretched_map is .Some(_) || f.compressed_map is .Some(_)) { return .Some("material wrinkle maps need a texture and a relief map that holds their regions") }
+    if past(f.layer_edge, 1.0f32) is .Some(_) { return .Some("material.layerEdge is [${f.layer_edge[0u64]}, ${f.layer_edge[1u64]}], expected two values from 0 to 1") }
+    for (name, slot) in [("texture", f.texture), ("emissiveMap", f.emissive_map), ("reliefMap", f.relief_map), ("layerMap", f.layer_map), ("stretchedMap", f.stretched_map), ("compressedMap", f.compressed_map)] {
+        if slot is .Some(i) { if i.to_u64() >= MAX_LAYERS { return .Some("material.${name} index ${i} is outside 0..${MAX_LAYERS}") } }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Baked light
+// ---------------------------------------------------------------------------
+
+/// Checks where the light of so many placed parts lies.
+pub fn BakedLight.check(l: BakedLight, slots: u64) fails { ArtError } {
+    let good = l.size[0u64] <= LIGHT_MAX_EDGE && l.size[1u64] <= LIGHT_MAX_EDGE && l.pages <= LIGHT_MAX_PAGES && l.layers <= 4u32 && l.places.len() == slots
+    for p in l.places {
+        if p == 0u32 { continue }
+        let sheet = p >> 28u32
+        if sheet == 0u32 || sheet > l.pages || (p & (LIGHT_MAX_EDGE - 1u32)) >= l.size[0u64] || (p >> 14u32 & (LIGHT_MAX_EDGE - 1u32)) >= l.size[1u64] { good = false }
+    }
+    if !good { fail .InvalidData("invalid baked light") }
+    if l.air is .Some(a) {
+        let sound = true
+        for k in 0u64..3u64 {
+            if a.dims[k] < 2u32 || a.dims[k] > 4096u32 || !std.f32.is_finite(a.origin[k]) || !std.f32.is_finite(a.step[k]) || !(a.step[k] > 0.0f32) { sound = false }
+        }
+        if !sound || a.count() > CHECK_MAX_PROBES { fail .InvalidData("invalid probes of baked light") }
+    }
+    if l.mirror is .Some(m) { m.check()? }
+}

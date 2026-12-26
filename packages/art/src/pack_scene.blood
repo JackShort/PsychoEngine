@@ -1,0 +1,40 @@
+/// The files of a scene in an exported game: its catalogue, the geometry that is always there, and
+/// the file of each page. All of this waits for the disk, so it is for the opening.
+///
+/// Port of `page_file` and `foundation` in `crates/desktop/src/bundle.rs`.
+namespace art
+
+/// The file of a page, `prefix` being that of the level.
+pub fn SceneManifest.page_file(m: SceneManifest, prefix: str, id: u32) -> Option<str> {
+    let at = m.page_at(id)?
+    .Some("${prefix}scenery/${m.pages[at].name}.mesh")
+}
+
+/// Reads and checks a file of the list.
+pub fn PackManifest.load(m: PackManifest, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
+    let .Some(pin) = m.pin(name) else { fail .InvalidData("Missing file in this build • ${name}") }
+    match pack_file(name, pack_path(m, name, pin), pin) { .Ok(b) => b, .Err(why) => fail .InvalidData(why) }
+}
+
+/// The files of the geometry that is always there, one after the other as `Geometry.decode_for`
+/// takes them. Each large model has one of its own.
+pub fn PackManifest.load_foundation(m: PackManifest, scene: SceneManifest, prefix: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
+    let out = m.load("${prefix}scenery/foundation.mesh")?
+    if scene.pages.is_empty() { return out }
+    let parts = scene.pages[0u64].parts.view_of()
+    let more = 0u64
+    for p in parts { more = std.u64.saturating_add(more, p.bytes) }
+    out.reserve(std.num.min(more, 4294967296u64))
+    for p in parts {
+        let name = "${prefix}scenery/${p.name}.mesh"
+        let file = m.load(name) catch {
+            ArtError.InvalidData(why) => {
+                let model = if p.models.is_empty() { "a model" } else { p.models[0u64].clone() }
+                fail .InvalidData("Geometry of ${model} • ${why}")
+            }
+            _ => ?
+        }
+        push_slice(mut out, file.view_of())
+    }
+    out
+}

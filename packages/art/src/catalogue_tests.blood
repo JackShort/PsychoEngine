@@ -1,0 +1,284 @@
+namespace art
+
+// The checks follow the tests of `crates/render/src/stream.rs`, `crates/art/src/visual/validation.rs`
+// and `crates/desktop/src/bundle.rs` at eddc118e.
+
+/// The same, found one byte at a time.
+priv fn plain_ends(text: [u8]) -> Vec<[u64; 2]> {
+    let out: Vec<[u64; 2]> = []
+    let open: Vec<u64> = []
+    let inside = false
+    let i = 0u64
+    while i < text.len() {
+        let c = text[i]
+        if inside {
+            if c == '\\' { i += 1u64 } else if c == '"' { inside = false }
+        } else if c == '"' {
+            inside = true
+        } else if c == '{' || c == '[' {
+            if open.len() < 4u64 { out.push([i, 0u64]) }
+            open.push(if open.len() < 4u64 { out.len() - 1u64 } else { std.u64.MAX })
+        } else if c == '}' || c == ']' {
+            let row = open.pop() ?? std.u64.MAX
+            if row != std.u64.MAX { out[row][1u64] = i + 1u64 }
+        }
+        i += 1u64
+    }
+    out
+}
+
+test "the outline finds the outer brackets wherever a block of the text ends" {
+    let piece = "{\"a\":[[{\"x\":[1,2,{\"deep\":[]}]}],\"]}\\\\\",\"\\\"[{\"],\"some{thing\":{\"b\":[{},[]]}}"
+    for lead in 0u64..130u64 {
+        let s = "["
+        for _ in 0u64..lead { s.push(" ") }
+        for i in 0u64..6u64 { if i > 0u64 { s.push(",") }; s.push(piece) }
+        s.push("]")
+        let .Some(o) = JsonOutline.of(s) else { assert false; return }
+        let want = plain_ends(s)
+        let same = want.len() > 20u64
+        for w in want { if o.end(w[0u64]) != .Some(w[1u64]) { same = false } }
+        assert same
+        assert o.end(1u64) == (if lead == 0u64 { .Some(want[1u64][1u64]) } else { .None })
+    }
+    for broken in ["[", "]", "{\"a\":[}", "[\"]", "[[]", "[]]"] { assert JsonOutline.of(broken) is .None }
+    // It counts brackets. Whether the right one closes is for the reader to say.
+    assert JsonOutline.of("[}") is .Some(_)
+}
+
+test "members and items come with their places and nothing else is let through" {
+    let text = " { \"a\" : 12 , \"b\\u0041\" : [ [1] , {\"c\":2} ] , \"d\" : \"x,}\" } "
+    let .Some(o) = JsonOutline.of(text) else { assert false; return }
+    let t: [u8] = text
+    let m = o.members(text, 1u64)?
+    assert m.len() == 3u64 && m[0u64].name == "a" && m[1u64].name == "bA" && m[2u64].name == "d"
+    assert std.text.from_utf8_lossy(t[m[0u64].value.from..m[0u64].value.to]) == "12"
+    assert std.text.from_utf8_lossy(t[m[2u64].value.from..m[2u64].value.to]) == "\"x,}\""
+    let list = o.items(text, m[1u64].value.from)?
+    assert list.len() == 2u64
+    assert std.text.from_utf8_lossy(t[list[1u64].from..list[1u64].to]) == "{\"c\":2}"
+    for bad in ["{\"a\":1 \"b\":2}", "{\"a\":1,}", "{\"a\" 1}", "{,}", "{\"a\":1,\"a\":2}", "{\"a\":}", "{a:1}", "{\"a\":1]", "[]"] {
+        if JsonOutline.of(bad) is .Some(b) { assert (try b.members(bad, 0u64)) is .Err(_) }
+    }
+    for bad in ["[1]", "[{},]", "[{} {}]", "[,{}]", "[{}}", "{}"] {
+        if JsonOutline.of(bad) is .Some(b) { assert (try b.items(bad, 0u64)) is .Err(_) }
+    }
+}
+
+const PAGE_0: str = "{\"id\":0,\"name\":\"foundation\",\"digest\":\"d0\",\"vertexCount\":4,\"indexCount\":6,\"clusterCount\":1,\"bytes\":99,\"sphere\":[0,0.1,-2e-3,1],\"priority\":3,\"parts\":[{\"name\":\"foundation-aa\",\"bytes\":7,\"models\":[\"office\"],\"at\":[[1,2,3,4,5,6]]}]}"
+const PAGE_32: str = "{\"id\":32,\"name\":\"aa\",\"digest\":\"d1\",\"vertexCount\":0,\"indexCount\":0,\"visualVertices\":1025,\"visualIndices\":12,\"visualBlocks\":9,\"clusterCount\":0,\"bytes\":5,\"sphere\":[0,0,0,0],\"priority\":0,\"new\":{\"x\":[]}}"
+const MODEL: str = "{\"source\":\"hut\",\"pieces\":[{\"first\":0,\"count\":3,\"min\":[0,0,0],\"max\":[1,1,1]},{\"first\":3,\"count\":3,\"min\":[0,0,0],\"max\":[1,1,1],\"one_joint\":true}]}"
+
+priv fn small(pages: str, visuals: str, more: str) -> str {
+    "{\"version\":1,\"pages\":[${pages}],${visuals}${more}\"proxies\":[{\"min\":[0,0,0,0],\"max\":[1,1,1,0],\"albedo\":[0.5,0.5,0.5,1]}],\"lights\":[{\"pos_radius\":[1,2,3,4],\"color_watts\":[5,6,7,8]}],\"labels\":{\"7\":\"door\",\"3\":\"wall\",\"7\":\"gate\"}}"
+}
+
+priv fn read_refusal(text: str) -> str { try { let _ = Catalogue.read(text)?; "" } catch { e => pack_said(e) } }
+
+test "a catalogue holds all that the file says" {
+    let visuals = "\"visuals\":{\"models\":[${MODEL},${MODEL}],\"slots\":[0,1,1],\"conventional\":{\"1\":\"too small\",\"0\":\"skinned\"},\"cells\":{\"z\":{\"slot\":0,\"places\":4},\"k\":{\"slot\":1,\"places\":2}},\"light\":{\"page\":33,\"size\":[64,32],\"pages\":1,\"layers\":0,\"first\":2,\"count\":9,\"places\":[0,268435456,0]}},"
+    let more = "\"backgroundWidth\":4096,\"unclustered\":{\"b\":\"why\",\"a\":\"so\"},\"materials\":[{\"slot\":2,\"id\":\"brick\",\"flags\":5,\"detailEdge\":2048,\"loadEarly\":true,\"average\":[0.1,0.2,0.3],\"heightM\":0.02,\"layerEdge\":[0.25,1],\"reliefMap\":9}],\"prototypes\":[{\"id\":4,\"name\":\"tree\",\"role\":\"plant\",\"scatter\":true,\"instances\":[{\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,3,4,5,1],\"color\":[1,1,0.5],\"tag\":7,\"shadow\":true}]}],\"later\":[1,{\"a\":null}],"
+    let c = Catalogue.read(small("${PAGE_0},${PAGE_32}", visuals, more))?
+    assert c.scene.version == 1u32 && c.scene.background_width == 4096u32 && c.scene.pages.len() == 2u64
+    let p = c.scene.pages[0u64]
+    assert p.name == "foundation" && p.sphere == [0.0f32, 0.1f32, -0.002f32, 1.0f32] && p.visual_vertices == 0u32
+    assert p.parts[0u64].name == "foundation-aa" && p.parts[0u64].models[0u64] == "office" && p.parts[0u64].at[0u64] == [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    assert c.scene.page_at(32u32) == .Some(1u64) && c.scene.page_at(33u32) is .None && c.scene.page_at(1u32) is .None
+    assert c.scene.pages[1u64].room(true) == [9u32, pack_page_words(4u64).to_u32()] && c.scene.pages[1u64].room(false) == [9u32, 12u32]
+    assert c.models.len() == 2u64 && c.models[1u64].source == "hut" && c.models[1u64].pieces[1u64].first == 3u32
+    assert c.one_joint(0u32, 1u32) && c.one_joint(1u32, 1u32) && !c.one_joint(1u32, 0u32) && !c.one_joint(2u32, 1u32)
+    assert c.slots.len() == 3u64 && c.conventional[0u64].0 == 0u32 && c.conventional[0u64].1 == "skinned" && c.conventional[1u64].1 == "too small"
+    assert c.cells[0u64].0 == "k" && c.cells[0u64].1 == (CellModel { slot: 1u32, places: 2u32 }) && c.cells[1u64].0 == "z"
+    assert c.copies()? == [[1u64, 4u64], [2u64, 2u64]]
+    let .Some(l) = c.light else { assert false; return }
+    assert l.page == 33u32 && l.size == [64u32, 32u32] && l.count == 9u32 && l.sun == [0.0f32; 4] && l.air is .None
+    l.check(3u64)?
+    assert (try l.check(2u64)) is .Err(_)
+    // Of two labels with one number the later counts.
+    assert c.labels.len() == 2u64 && c.label(7u32) == .Some("gate") && c.label(3u32) == .Some("wall") && c.label(4u32) is .None
+    assert c.unclustered[0u64].0 == "a" && c.unclustered[1u64].1 == "why"
+    let m = c.scene.materials[0u64]
+    assert m.id == "brick" && m.detail_edge == .Some(2048u32) && m.load_early && m.height == .Some(0.02f32) && m.relief == .Some(9u32) && m.layer_edge == .Some([0.25f32, 1.0f32]) && m.digest is .None && m.layer is .None
+    let t = c.scene.prototypes[0u64]
+    assert t.name == "tree" && t.scatter && t.instances[0u64].matrix[13u64] == 4.0f32 && t.instances[0u64].tag == 7u32
+    assert c.scene.proxies[0u64].albedo[3u64] == 1.0f32 && c.scene.lights[0u64].color_watts[3u64] == 8.0f32 && c.scene.lights[0u64].cone == [0.0f32; 4]
+}
+
+test "a damaged catalogue is refused" {
+    let good = small(PAGE_0, "", "")
+    assert read_refusal(good) == ""
+    let bytes: [u8] = good
+    // Cut off anywhere it is no catalogue.
+    for n in 0u64..bytes.len() { assert (try Catalogue.read(bytes[0u64..n])) is .Err(_) }
+    assert read_refusal("${good} 1") != "" && read_refusal(" ${good}\n") == ""
+    assert read_refusal(good.replace("\"version\":1", "\"version\":-1")) != ""
+    assert read_refusal(good.replace("\"version\":1,", "")) == "invalid scenery.json: missing field `version`"
+    assert read_refusal(good.replace("\"labels\"", "\"label\"")) == "invalid scenery.json: missing field `labels`"
+    assert read_refusal(good.replace("\"digest\":\"d0\",", "")) != ""
+    assert read_refusal(good.replace("[0,0.1,-2e-3,1]", "[0,0.1,1]")) != ""
+    assert read_refusal(good.replace("[1,2,3,4,5,6]", "[1,2,3,4,5]")) != ""
+    assert read_refusal(good.replace("\"3\":", "\"three\":")) == "invalid scenery.json: `three` is no number"
+    assert read_refusal(small(PAGE_0, "\"visuals\":{\"slots\":[]},", "")) == "invalid scenery.json: missing field `models`"
+    assert read_refusal(small(PAGE_0, "\"visuals\":{\"models\":[${MODEL.replace("\"count\":3,", "")}],\"slots\":[0]},", "")) == "invalid scenery.json: missing field `count` of a model"
+    assert read_refusal(small(PAGE_0, "\"visuals\":{\"models\":[${MODEL.replace("true", "3")}],\"slots\":[0]},", "")) != ""
+    assert read_refusal(small(PAGE_0, "\"visuals\":{\"models\":[],\"slots\":[],\"hierarchy\":[{\"nonsense\":1}]},", "")) != ""
+}
+
+priv fn listed_pages(ids: [u32]) -> SceneManifest {
+    let m = SceneManifest.new()
+    for id in ids {
+        m.pages.push(ScenePage {
+            id, name: "p", digest: "", vertex_count: 0u32, index_count: 0u32, visual_vertices: if id >= 32u32 { 3u32 } else { 0u32 }, visual_indices: 3u32
+            visual_blocks: 0u32, cluster_count: 0u32, bytes: 0u64, sphere: [0.0f32; 4], priority: 0u32, parts: []
+        })
+    }
+    m
+}
+
+test "portable and native players take pages up to their own number" {
+    for (ids, web, native) in [([0u32, 1055u32], true, true), ([0u32, 1056u32], false, true), ([0u32, 1048607u32], false, true), ([0u32, 1048608u32], false, false),
+        ([1u32, 32u32], false, false), ([0u32, 0u32], false, false)]
+    {
+        let m = listed_pages(ids)
+        assert (try m.check_pages(false)) is .Ok(_) == web
+        assert (try m.check_pages(true)) is .Ok(_) == native
+    }
+    assert (try listed_pages([0u32, 40u32, 39u32]).check_pages(true)) is .Err(_)
+    assert (try SceneManifest.new().check_pages(true)) is .Err(_)
+    let m = listed_pages([0u32, 40u32])
+    m.pages[1u64].visual_vertices = 0u32
+    assert (try m.check_pages(true)) is .Err(_)
+    let n = listed_pages([0u32])
+    for _ in 0u64..262144u64 { n.proxies.push(BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }) }
+    assert (try n.check_pages(false)) is .Ok(_) && (try n.check_pages(true)) is .Ok(_)
+    n.proxies.push(BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] })
+    assert (try n.check_pages(true)) is .Err(_)
+}
+
+test "a page is found by its number" {
+    let m = listed_pages([0u32, 6u32, 32u32, 16383u32])
+    m.pages[3u64].name = "models-16383"
+    assert m.page_file("cave/", 16383u32) == .Some("cave/scenery/models-16383.mesh")
+    assert m.page_file("", 0u32) == .Some("scenery/p.mesh")
+    assert m.page_file("cave/", 33u32) is .None
+}
+
+test "a foundation is read from all its files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/cave/scenery")?
+        for (name, text) in [("foundation", "base"), ("foundation-aa", "aa"), ("foundation-bb", "b")] { std.sys.Fs.write("/g/cave/scenery/${name}.mesh", std.bytes.of_str(text))? }
+        let scene = listed_pages([0u32])
+        for (name, bytes, model) in [("foundation-aa", 2u64, "office"), ("foundation-bb", 1u64, "tower")] {
+            scene.pages[0u64].parts.push(FoundationPart { name: name.clone(), bytes, models: [model.clone()], at: [] })
+        }
+        let files = [("cave/scenery/foundation.mesh", "base"), ("cave/scenery/foundation-aa.mesh", "aa"), ("cave/scenery/foundation-bb.mesh", "b")]
+        let m = PackManifest.read("/g", listed(files, 1u32, ""))?
+        assert m.load_foundation(scene, "cave/")? == std.bytes.of_str("baseaab")
+        assert m.load_foundation(SceneManifest.new(), "cave/")? == std.bytes.of_str("base")
+        std.sys.Fs.write("/g/cave/scenery/foundation-bb.mesh", std.bytes.of_str("x"))?
+        let why = try { let _ = m.load_foundation(scene, "cave/")?; "" } catch { e => pack_said(e) }
+        assert why == "Geometry of tower • Content has changed • cave/scenery/foundation-bb.mesh"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// Two pieces with one triangle each, both on a node called `beam`.
+priv fn lintel() -> (Model, VisualStream) {
+    let m = Model.none()
+    m.source = "arch-lintel"
+    m.rig.nodes.push(world.RigNode { name: "beam", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    for i in 0u32..2u32 { m.pieces.push(Piece { first: i * 3u32, count: 3u32, min: [0.0f32; 3], max: [0.0f32; 3], node: .Some(0u64) }) }
+    (m, corners(2u64))
+}
+
+priv fn corners(triangles: u64) -> VisualStream {
+    let s = VisualStream.new()
+    for _ in 0u64..3u64 { s.vertices.push(ModelVertex.zeroed()) }
+    for _ in 0u64..triangles { for k in 0u32..3u32 { s.indices.push(k) } }
+    s
+}
+
+priv fn model_refusal(m: Model, s: VisualStream) -> str { try { m.check(s, false)?; "" } catch { e => pack_said(e) } }
+
+test "a fault in a box names the model, the node, the box and the axis" {
+    let (m, s) = lintel()
+    assert model_refusal(m, s) == ""
+    let c = Catalogue.new()
+    m.pieces[1u64].boxes = [[[0.0f32; 3]; 2], [[0.0f32; 3]; 2], [[0.0f32, 0.32500002f32, 0.0f32], [0.0f32, 0.325f32, 0.0f32]]]
+    c.models.push(move m)
+    c.slots.push(0u32)
+    let said = try { c.check_models(s, false)?; "" } catch { e => pack_said(e) }
+    for key in ["arch-lintel", "part 1", "node 0", "beam", "boxes[2].y", "0.32500002", "0.325"] { assert said.contains(key) }
+}
+
+test "faults in triangles, materials and bounds name the piece" {
+    let (m, s) = lintel()
+    m.pieces[1u64].node = .Some(3u64)
+    assert model_refusal(m, s).contains("part 1, node 3 (missing)")
+    m.pieces[1u64].node = .None
+    m.pieces[1u64].material.color[3u64] = std.f32.NAN
+    assert model_refusal(m, s).contains("material.color[3]")
+    m.pieces[1u64].material.color[3u64] = 1.0f32
+    m.pieces[1u64].material.texture = .Some(500u32)
+    m.pieces[1u64].material.emissive_map = .Some(2015u32)
+    m.pieces[1u64].material.relief_map = .Some(600u32)
+    m.pieces[1u64].material.layer_map = .Some(2014u32)
+    assert model_refusal(m, s) == ""
+    m.pieces[1u64].material.texture = .Some(2016u32)
+    assert model_refusal(m, s).contains("material.texture")
+    m.pieces[1u64].material = Finish {}
+    m.pieces[1u64].max[2u64] = -1.0f32
+    assert model_refusal(m, s).contains("bounds.z")
+    m.pieces[1u64].max[2u64] = 0.0f32
+    m.pieces[1u64].count = std.u32.MAX
+    assert model_refusal(m, s).contains("overflows")
+    m.pieces[1u64].count = 2u32
+    assert model_refusal(m, s).contains("complete triangles")
+    m.pieces[1u64].count = 3u32
+    m.detail = .Some(ModelDetail { page: 32u32, threshold: 12.0f32, ranges: [[0u32, 3u32], [1u32, 3u32]] })
+    let said = try { m.check_detail(s, false)?; "" } catch { e => pack_said(e) }
+    assert said.contains("detail range") && said.contains("part 1") && said.contains("arch-lintel")
+}
+
+test "levels between two meshes go from fine to coarse and cover every piece" {
+    let (m, coarse) = lintel()
+    let page = corners(6u64)
+    let step = |below: f32, first: u32| -> ModelStep { ModelStep { below, ranges: [[first, 3u32], [first + 3u32, 3u32]] } }
+    m.detail = .Some(ModelDetail { page: 32u32, threshold: 50.0f32, ranges: [[0u32, 3u32], [3u32, 3u32]] })
+    m.steps = [step(400.0f32, 6u32), step(100.0f32, 12u32)]
+    m.check_detail(page, false)?
+    for (a, b, c, d) in [(100.0f32, 6u32, 400.0f32, 12u32), (400.0f32, 6u32, 40.0f32, 12u32), (400.0f32, 6u32, 100.0f32, 9u32), (9000.0f32, 6u32, 100.0f32, 12u32)] {
+        m.steps = [step(a, b), step(c, d)]
+        assert (try m.check_detail(page, false)) is .Err(_)
+    }
+    m.steps = [step(400.0f32, 6u32), step(100.0f32, 12u32)]
+    m.pieces[1u64].level_materials = [.None, .Some(Finish { texture: .Some(5u32) }), .Some(Finish { texture: .Some(6u32) })]
+    assert model_refusal(m, coarse) == ""
+    m.pieces[1u64].level_materials = [.Some(Finish { texture: .Some(5u32) })]
+    assert model_refusal(m, coarse).contains("1 level materials for 3 levels")
+    m.pieces[1u64].level_materials = [.None, .Some(Finish { texture: .Some(9999u32) }), .None]
+    assert model_refusal(m, coarse) != ""
+    m.pieces[1u64].level_materials = []
+    // Without the last level its triangles belong to nothing.
+    m.steps = [step(400.0f32, 6u32)]
+    assert (try m.check_detail(page, false)) is .Err(_)
+}
+
+test "a catalogue has to account for every triangle" {
+    let (m, s) = lintel()
+    let c = Catalogue.new()
+    c.models.push(move m)
+    c.slots.push(0u32)
+    c.check_models(s, false)?
+    let refused = |c: Catalogue, s: VisualStream| -> str { try { c.check_models(s, false)?; "" } catch { e => pack_said(e) } }
+    assert refused(c, corners(3u64)) == "missing visual geometry"
+    assert refused(c, corners(1u64)).contains("excess visual geometry")
+    c.slots.push(1u32)
+    assert refused(c, s) == "invalid visual model slot"
+    c.slots = [0u32]
+    c.models[0u64].pieces[1u64].first = 6u32
+    assert refused(c, s).contains("overlapping visual geometry at first 6, expected 3")
+}

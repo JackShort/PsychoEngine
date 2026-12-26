@@ -1,0 +1,666 @@
+/// The catalogue of an exported scene: all that `scenery.json` says about its pages, models, trees
+/// of clusters, materials, lamps and rays.
+///
+/// The file of a city has 134 MB. Its outer brackets are found first, then all threads read its
+/// parts. The largest part is one tree of clusters, so that sets how long it takes.
+///
+/// Port of the reading side of `crates/art/src/scene.rs` and `crates/art/src/visual.rs`.
+namespace art
+
+/// A model that the cells of a streamed world share.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CellModel {
+    pub slot: u32
+    /// The most copies that are ever there at once
+    pub places: u32
+}
+
+/// Where the light of placed parts lies in a level whose light was baked.
+pub struct BakedLight {
+    /// The page that holds coordinates and light
+    pub page: u32
+    /// Texels of one sheet, and how many sheets
+    pub size: [u32; 2]
+    pub pages: u32
+    /// Layers of the picture for one sheet. 0 while there is room and no light.
+    pub layers: u32
+    /// The vertices of the foundation that have a second coordinate
+    pub first: u32
+    pub count: u32
+    /// For each slot where its light begins, or 0
+    pub places: Vec<u32>
+    /// The way to the sun and its strength when the light was made
+    pub sun: [f32; 4]
+    pub air: Option<LightAirGrid>
+    pub mirror: Option<LightMirrorSpec>
+}
+
+pub struct Catalogue {
+    pub scene: SceneManifest
+    pub models: Vec<Model>
+    /// The model of each placed part
+    pub slots: Vec<u32>
+    /// The trees of clusters of the models
+    pub groups: Vec<ClusterGroup>
+    /// Models without a tree, and why
+    pub conventional: Vec<(u32, str)>
+    /// Models by the name of what the cells place, in the order of the names
+    pub cells: Vec<(str, CellModel)>
+    pub light: Option<BakedLight>
+    /// The trees of the scenery
+    pub scenery_groups: Vec<ClusterGroup>
+    /// Scenery that asked for a tree and has none, and why
+    pub unclustered: Vec<(str, str)>
+    /// What the numbers of the scenery stand for, in their order
+    pub labels: Vec<(u32, str)>
+    pub traced: RayCooked
+    /// Pieces that no skin stretches between joints: model << 32 | piece, in order
+    single: Vec<u64>
+}
+
+pub fn Catalogue.new() -> Catalogue {
+    Catalogue {
+        scene: SceneManifest.new(), models: [], slots: [], groups: [], conventional: [], cells: [], light: .None
+        scenery_groups: [], unclustered: [], labels: [], traced: RayCooked.none(), single: []
+    }
+}
+
+/// Whether one joint alone carries each triangle of a piece.
+pub fn Catalogue.one_joint(c: Catalogue, slot: u32, piece: u32) -> bool {
+    let key = slot.to_u64() << 32u64 | piece.to_u64()
+    let from = 0u64
+    let to = c.single.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if c.single[mid] < key { from = mid + 1u64 } else { to = mid }
+    }
+    from < c.single.len() && c.single[from] == key
+}
+
+/// What a number of the scenery stands for.
+pub fn Catalogue.label(c: Catalogue, tag: u32) -> Option<str> {
+    let from = 0u64
+    let to = c.labels.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if c.labels[mid].0 < tag { from = mid + 1u64 } else { to = mid }
+    }
+    if from < c.labels.len() && c.labels[from].0 == tag { .Some(c.labels[from].1.clone()) } else { .None }
+}
+
+/// The place in `pages` of a page. Their numbers ascend.
+pub fn SceneManifest.page_at(m: SceneManifest, id: u32) -> Option<u64> {
+    let from = 0u64
+    let to = m.pages.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if m.pages[mid].id < id { from = mid + 1u64 } else { to = mid }
+    }
+    if from < m.pages.len() && m.pages[from].id == id { .Some(from) } else { .None }
+}
+
+/// Blocks of vertices and words of indices that a page needs on the graphics card. `clustered` for
+/// a page of a tree.
+pub fn ScenePage.room(p: ScenePage, clustered: bool) -> [u32; 2] {
+    let indices = p.visual_indices.to_u64()
+    let blocks = if p.visual_blocks > 0u32 {
+        p.visual_blocks.to_u64()
+    } else if clustered {
+        pack_most_page_blocks(indices)
+    } else {
+        pack_most_blocks(p.visual_vertices.to_u64())
+    }
+    [blocks.to_u32(), if clustered { pack_page_words(indices / 3u64).to_u32() } else { p.visual_indices }]
+}
+
+// ---------------------------------------------------------------------------
+// Rows of the file
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct PartRow {
+    name: str
+    bytes: u64
+    models: Vec<str>
+    at: Vec<Vec<u32>>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PageRow {
+    id: u32
+    name: str
+    digest: str
+    vertex_count: u32
+    index_count: u32
+    visual_vertices: u32 = 0u32
+    visual_indices: u32 = 0u32
+    visual_blocks: u32 = 0u32
+    cluster_count: u32
+    bytes: u64
+    sphere: [f32; 4]
+    priority: u32
+    parts: Vec<PartRow> = []
+}
+
+priv fn page_of(move r: PageRow) -> ScenePage fails { ArtError } {
+    let PageRow { id, name, digest, vertex_count, index_count, visual_vertices, visual_indices, visual_blocks, cluster_count, bytes, sphere, priority, parts } = move r
+    let own: Vec<FoundationPart> = Vec.with_capacity<FoundationPart>(parts.len())
+    for p in move parts {
+        let PartRow { name, bytes, models, at } = move p
+        let places = Vec.with_capacity<[u32; 6]>(at.len())
+        for x in at {
+            if x.len() != 6u64 { fail .InvalidFormat("invalid scenery.json: a place in a part of the foundation needs six numbers") }
+            places.push([x[0u64], x[1u64], x[2u64], x[3u64], x[4u64], x[5u64]])
+        }
+        own.push(FoundationPart { name, bytes, models, at: places })
+    }
+    ScenePage { id, name, digest, vertex_count, index_count, visual_vertices, visual_indices, visual_blocks, cluster_count, bytes, sphere, priority, parts: own }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct LayerRow {
+    digest: Option<str> = .None
+    detail_edge: Option<u32> = .None
+    virtual_edge: Option<u32> = .None
+    load_early: bool = false
+    slot: u32
+    id: str
+    flags: u32
+    average: Option<[f32; 3]> = .None
+    coverage: Option<f32> = .None
+    relief_map: Option<u32> = .None
+    height_m: Option<f32> = .None
+    layer_map: Option<u32> = .None
+    layer_edge: Option<[f32; 2]> = .None
+    stretched_map: Option<u32> = .None
+    compressed_map: Option<u32> = .None
+}
+
+priv fn layer_of(move r: LayerRow) -> MaterialLayer {
+    let LayerRow { digest, detail_edge, virtual_edge, load_early, slot, id, flags, average, coverage, relief_map, height_m, layer_map, layer_edge, stretched_map, compressed_map } = move r
+    MaterialLayer {
+        digest, detail_edge, virtual_edge, load_early, slot, id, flags, average, coverage
+        relief: relief_map, height: height_m, layer: layer_map, layer_edge, stretched: stretched_map, compressed: compressed_map
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct BoxRow {
+    min: [f32; 4]
+    max: [f32; 4]
+    albedo: [f32; 4]
+}
+
+@derive(Copy, std.Json)
+priv struct LampRow {
+    pos_radius: [f32; 4]
+    color_watts: [f32; 4]
+    direction: [f32; 4] = [0.0f32; 4]
+    cone: [f32; 4] = [0.0f32; 4]
+}
+
+@derive(std.Json)
+priv struct PlacedRow {
+    matrix: Vec<f32>
+    color: [f32; 3]
+    tag: u32
+    shadow: bool
+}
+
+@derive(std.Json)
+priv struct PrototypeRow {
+    id: u32
+    name: str
+    role: str
+    scatter: bool
+    instances: Vec<PlacedRow>
+}
+
+@derive(Copy, std.Json)
+priv struct AirRow {
+    dims: [u32; 3]
+    origin: [f32; 3]
+    step: [f32; 3]
+}
+
+@derive(std.Json)
+priv struct MirrorRow {
+    side: u32
+    levels: u32
+    captures: Vec<[f32; 3]>
+}
+
+@derive(std.Json)
+priv struct BakedRow {
+    page: u32
+    size: [u32; 2]
+    pages: u32
+    layers: u32
+    first: u32
+    count: u32
+    places: Vec<u32>
+    sun: [f32; 4] = [0.0f32; 4]
+    air: Option<AirRow> = .None
+    mirror: Option<MirrorRow> = .None
+}
+
+priv fn baked_of(move r: BakedRow) -> BakedLight {
+    let BakedRow { page, size, pages, layers, first, count, places, sun, air, mirror } = move r
+    let grid: Option<LightAirGrid> = match air { .Some(a) => .Some(LightAirGrid { dims: a.dims, origin: a.origin, step: a.step }), .None => .None }
+    let shown: Option<LightMirrorSpec> = match move mirror {
+        .Some(m) => { let MirrorRow { side, levels, captures } = move m; .Some(LightMirrorSpec { side, levels, captures }) }
+        .None => .None
+    }
+    BakedLight { page, size, pages, layers, first, count, places, sun, air: grid, mirror: shown }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// What a stretch of the file holds.
+@derive(Copy, Eq)
+priv enum Chapter { Pages, Models, Slots, Groups, Conventional, Cells, Baked, Prototypes, SceneryGroups, Unclustered, Materials, Proxies, Lights, Labels, Coarse, Rays, SceneryRays }
+
+/// What one thread reads at once: the values from `first` up to `end` of the list of spans.
+@derive(Copy)
+priv struct Reading {
+    chapter: Chapter
+    first: u64
+    end: u64
+    bytes: u64
+}
+
+priv enum ReadPart {
+    Nothing
+    Pages(Vec<ScenePage>)
+    /// With the numbers of the pieces on one joint
+    Model(Model, Vec<u32>)
+    Slots(Vec<u32>)
+    Group(ClusterGroup)
+    Pairs(Vec<(str, str)>)
+    Cells(Vec<(str, CellModel)>)
+    Baked(BakedLight)
+    Prototype(Prototype)
+    Materials(Vec<MaterialLayer>)
+    Proxies(Vec<BoxProxy>)
+    Lights(Vec<RadianceLight>)
+    Rays(RayCooked)
+    Failed(str)
+}
+
+/// About as many bytes of small items go to a thread at once.
+const READING_BYTES: u64 = 65536u64
+
+/// Reads the text of `scenery.json`. This judges its form, and `Catalogue.fault` what it says.
+pub fn Catalogue.read(text: [u8]) -> Catalogue fails { ArtError } {
+    catalogue_of(text) catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidFormat("invalid scenery.json: ${std.json.Bad { at, field, expected, found }.format()}")
+        }
+        _ => ?
+    }
+}
+
+priv fn catalogue_of(text: [u8]) -> Catalogue fails { ArtError, std.json.Bad } {
+    let .Some(outline) = JsonOutline.of(text) else { fail .InvalidFormat("invalid scenery.json: its brackets do not match") }
+    let at = std.json.skip_ws(text, 0u64)
+    let out = Catalogue.new()
+    let spans: Vec<JsonSpan> = []
+    let jobs: Vec<Reading> = []
+    let version: Option<u32> = .None
+    let need = [("pages", false), ("proxies", false), ("lights", false), ("labels", false)]
+    for m in outline.members(text, at)? {
+        for i in 0u64..need.len() { if need[i].0 == m.name { need[i].1 = true } }
+        match m.name {
+            "version" => version = .Some(whole<u32>(text, m.value)?)
+            "backgroundWidth" => out.scene.background_width = whole<u32>(text, m.value)?
+            "pages" => share_items(text, outline, m.value, .Pages, READING_BYTES, mut spans, mut jobs)?
+            "visuals" => share_visuals(text, outline, m.value, mut spans, mut jobs)?
+            "prototypes" => share_items(text, outline, m.value, .Prototypes, 0u64, mut spans, mut jobs)?
+            "prototypeHierarchy" => share_items(text, outline, m.value, .SceneryGroups, 0u64, mut spans, mut jobs)?
+            "unclustered" => share_whole(m.value, .Unclustered, mut spans, mut jobs)
+            "materials" => share_items(text, outline, m.value, .Materials, READING_BYTES, mut spans, mut jobs)?
+            "proxies" => share_items(text, outline, m.value, .Proxies, READING_BYTES, mut spans, mut jobs)?
+            "lights" => share_items(text, outline, m.value, .Lights, READING_BYTES, mut spans, mut jobs)?
+            "labels" => share_whole(m.value, .Labels, mut spans, mut jobs)
+            "traced" => share_rays(text, outline, m.value, mut spans, mut jobs)?
+            _ => check_value(text, m.value)?
+        }
+    }
+    let end = std.json.skip_ws(text, outline.end(at) ?? 0u64)
+    if end != text.len() { fail outline_bad(end, "the end") }
+    let .Some(number) = version else { fail .InvalidFormat("invalid scenery.json: missing field `version`") }
+    out.scene.version = number
+    for i in 0u64..need.len() { if !need[i].1 { fail .InvalidFormat("invalid scenery.json: missing field `${need[i].0}`") } }
+
+    // The largest first, so that no thread is left with one at the end.
+    let n = jobs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    order.sort_unstable_by({ a: u64, b: u64 => if jobs[a].bytes != jobs[b].bytes { jobs[b].bytes.cmp(jobs[a].bytes) } else { a.cmp(b) } })
+    let done: Vec<ReadPart> = Vec.with_capacity<ReadPart>(n)
+    for _ in 0u64..n { done.push(ReadPart.Nothing) }
+    let jobs_v = jobs.view_of()
+    let spans_v = spans.view_of()
+    let order_v = order.view_of()
+    std.sync.SimPool.par_chunks_mut<ReadPart>(mut done.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [ReadPart]| {
+        slot[0u64] = read_job(text, spans_v, jobs_v[order_v[i]])
+    })
+    let place: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0u64..n { place[order[i]] = i }
+    for i in 0u64..n { out.gather(jobs[i].chapter, std.mem.replace(mut done[place[i]], ReadPart.Nothing))? }
+    out
+}
+
+priv fn whole<T: std.Json>(text: [u8], s: JsonSpan) -> T fails { std.json.Bad } {
+    let at = s.from
+    let v: T = std.Json.from_json_at(text, mut at, 1u64)?
+    if at != s.to { fail outline_bad(at, "the end of a value") }
+    v
+}
+
+/// For what this version does not know: it has to be sound all the same.
+priv fn check_value(text: [u8], s: JsonSpan) fails { std.json.Bad } {
+    let at = s.from
+    std.json.skip_value_at(text, mut at, 1u64)?
+    if at != s.to { fail outline_bad(at, "the end of a value") }
+}
+
+priv fn share_whole(s: JsonSpan, chapter: Chapter, mut spans: Vec<JsonSpan>, mut jobs: Vec<Reading>) {
+    jobs.push(Reading { chapter, first: spans.len(), end: spans.len() + 1u64, bytes: s.len() })
+    spans.push(s)
+}
+
+/// Shares out the items of a list, `least` bytes at once or more.
+priv fn share_items(text: [u8], o: JsonOutline, s: JsonSpan, chapter: Chapter, least: u64, mut spans: Vec<JsonSpan>, mut jobs: Vec<Reading>) fails { std.json.Bad } {
+    let items = o.items(text, s.from)?
+    let base = spans.len()
+    let first = 0u64
+    let bytes = 0u64
+    for i in 0u64..items.len() {
+        bytes += items[i].len()
+        spans.push(items[i])
+        if bytes >= least || i + 1u64 == items.len() {
+            jobs.push(Reading { chapter, first: base + first, end: base + i + 1u64, bytes })
+            first = i + 1u64
+            bytes = 0u64
+        }
+    }
+}
+
+priv fn share_visuals(text: [u8], o: JsonOutline, s: JsonSpan, mut spans: Vec<JsonSpan>, mut jobs: Vec<Reading>) fails { ArtError, std.json.Bad } {
+    let models = false
+    let slots = false
+    for m in o.members(text, s.from)? {
+        match m.name {
+            "models" => { models = true; share_items(text, o, m.value, .Models, 0u64, mut spans, mut jobs)? }
+            "slots" => { slots = true; share_whole(m.value, .Slots, mut spans, mut jobs) }
+            "hierarchy" => share_items(text, o, m.value, .Groups, 0u64, mut spans, mut jobs)?
+            "conventional" => share_whole(m.value, .Conventional, mut spans, mut jobs)
+            "cells" => share_whole(m.value, .Cells, mut spans, mut jobs)
+            "light" => if text[m.value.from] == 'n' { check_value(text, m.value)? } else { share_whole(m.value, .Baked, mut spans, mut jobs) }
+            _ => check_value(text, m.value)?
+        }
+    }
+    if !models { fail .InvalidFormat("invalid scenery.json: missing field `models`") }
+    if !slots { fail .InvalidFormat("invalid scenery.json: missing field `slots`") }
+}
+
+priv fn share_rays(text: [u8], o: JsonOutline, s: JsonSpan, mut spans: Vec<JsonSpan>, mut jobs: Vec<Reading>) fails { std.json.Bad } {
+    for m in o.members(text, s.from)? {
+        match m.name {
+            "coarse" => share_items(text, o, m.value, .Coarse, READING_BYTES, mut spans, mut jobs)?
+            "models" => share_items(text, o, m.value, .Rays, READING_BYTES, mut spans, mut jobs)?
+            "scenery" => share_whole(m.value, .SceneryRays, mut spans, mut jobs)
+            _ => check_value(text, m.value)?
+        }
+    }
+}
+
+priv fn read_job(text: [u8], spans: [JsonSpan], job: Reading) -> ReadPart {
+    try { read_part(text, spans[job.first..job.end], job.chapter)? } catch {
+        std.json.Bad { at, field, expected, found } => ReadPart.Failed("invalid scenery.json: ${std.json.Bad { at, field, expected, found }.format()}")
+        ArtError.InvalidFormat(s) => ReadPart.Failed(s.clone())
+        ArtError.InvalidData(s) => ReadPart.Failed(s.clone())
+        ArtError.InvalidDimensions(s) => ReadPart.Failed(s.clone())
+        ArtError.Truncated(s) => ReadPart.Failed(s.clone())
+        ArtError.Unsupported(s) => ReadPart.Failed(s.clone())
+        ArtError.LimitExceeded(s) => ReadPart.Failed(s.clone())
+    }
+}
+
+priv fn read_part(text: [u8], spans: [JsonSpan], chapter: Chapter) -> ReadPart fails { ArtError, std.json.Bad } {
+    let first = spans[0u64]
+    match chapter {
+        .Pages => {
+            let out = Vec.with_capacity<ScenePage>(spans.len())
+            for s in spans { out.push(page_of(whole<PageRow>(text, s)?)?) }
+            ReadPart.Pages(out)
+        }
+        .Models => read_model(text, first)?
+        .Slots => ReadPart.Slots(whole<Vec<u32>>(text, first)?)
+        .Groups | .SceneryGroups => ReadPart.Group(whole<ClusterGroup>(text, first)?)
+        .Conventional | .Unclustered | .Labels => ReadPart.Pairs(read_pairs(text, first)?)
+        .Cells => {
+            let out: Vec<(str, CellModel)> = []
+            let p = std.json.Pull.new(text[first.from..first.to])
+            let key = std.bytes.Bytes.with_capacity(64u64)
+            p.enter_object()?
+            while p.next_field_key_bytes(mut key)? is .Some(k) {
+                let name = std.text.from_utf8_lossy(k)
+                out.push((name, p.decode<CellModel>()?))
+            }
+            ReadPart.Cells(out)
+        }
+        .Baked => ReadPart.Baked(baked_of(whole<BakedRow>(text, first)?))
+        .Prototypes => {
+            let PrototypeRow { id, name, role, scatter, instances } = whole<PrototypeRow>(text, first)?
+            let own = Vec.with_capacity<Placement>(instances.len())
+            for p in instances {
+                if p.matrix.len() != 16u64 { fail .InvalidFormat("invalid scenery.json: a matrix needs sixteen numbers") }
+                let matrix = [0.0f32; 16]
+                for i in 0u64..16u64 { matrix[i] = p.matrix[i] }
+                own.push(Placement { matrix, color: p.color, tag: p.tag, shadow: p.shadow })
+            }
+            ReadPart.Prototype(Prototype { id, name, role, scatter, instances: own })
+        }
+        .Materials => {
+            let out = Vec.with_capacity<MaterialLayer>(spans.len())
+            for s in spans { out.push(layer_of(whole<LayerRow>(text, s)?)) }
+            ReadPart.Materials(out)
+        }
+        .Proxies => {
+            let out = Vec.with_capacity<BoxProxy>(spans.len())
+            for s in spans { let r = whole<BoxRow>(text, s)?; out.push(BoxProxy { min: r.min, max: r.max, albedo: r.albedo }) }
+            ReadPart.Proxies(out)
+        }
+        .Lights => {
+            let out = Vec.with_capacity<RadianceLight>(spans.len())
+            for s in spans {
+                let r = whole<LampRow>(text, s)?
+                out.push(RadianceLight { pos_radius: r.pos_radius, color_watts: r.color_watts, direction: r.direction, cone: r.cone })
+            }
+            ReadPart.Lights(out)
+        }
+        .Coarse => read_rays(text, spans, "coarse")?
+        .Rays => read_rays(text, spans, "models")?
+        .SceneryRays => read_rays(text, spans, "scenery")?
+    }
+}
+
+/// The fields of an object of texts, as they come.
+priv fn read_pairs(text: [u8], s: JsonSpan) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let p = std.json.Pull.new(text[s.from..s.to])
+    let key = std.bytes.Bytes.with_capacity(64u64)
+    p.enter_object()?
+    while p.next_field_key_bytes(mut key)? is .Some(k) {
+        let name = std.text.from_utf8_lossy(k)
+        out.push((name, p.read_str()?))
+    }
+    out
+}
+
+/// `RayCooked.from_json` takes the whole object, so each stretch of a list gets one of its own.
+priv fn read_rays(text: [u8], spans: [JsonSpan], name: str) -> ReadPart fails { ArtError, std.json.Bad } {
+    let v: std.json.Value = if name == "scenery" { whole<std.json.Value>(text, spans[0u64])? } else {
+        let items = Vec.with_capacity<std.json.Value>(spans.len())
+        for s in spans { items.push(whole<std.json.Value>(text, s)?) }
+        std.json.Value.List { items: items.items }
+    }
+    let keys: Vec<str> = [name.clone()]
+    let values: Vec<std.json.Value> = [v]
+    let .Some(rays) = RayCooked.from_json(std.json.Value.Object { keys: keys.items, values: values.items }) else {
+        fail .InvalidData("invalid scenery.json: the ${name} of `traced`")
+    }
+    ReadPart.Rays(rays)
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+priv fn misses(v: std.json.Value, names: [str]) -> Option<str> {
+    for name in names { if v.get_view(name) is .None { return .Some(name.clone()) } }
+    .None
+}
+
+/// An object without one of its fields, and that field.
+priv fn take_field(move v: std.json.Value, name: str) -> (std.json.Value, Option<std.json.Value>) {
+    match move v {
+        .Object { keys, values } => {
+            let at: Option<u64> = .None
+            for i in 0u64..keys.len() { if keys[i] == name { at = .Some(i) } }
+            let .Some(i) = at else { return (std.json.Value.Object { keys, values }, .None) }
+            let names = Vec<str> { items: keys }
+            let fields = Vec<std.json.Value> { items: values }
+            let _ = names.remove(i) ?? ""
+            let taken = fields.remove(i) ?? std.json.Value.Null
+            (std.json.Value.Object { keys: names.items, values: fields.items }, .Some(taken))
+        }
+        other => (other, .None)
+    }
+}
+
+/// `Model.of_fields` gives what is missing its usual value, so what has to be there is looked for
+/// first.
+priv fn read_model(text: [u8], s: JsonSpan) -> ReadPart fails { ArtError, std.json.Bad } {
+    let v = whole<std.json.Value>(text, s)?
+    let lacks = misses(v, ["source", "pieces"])
+    if v.get_view("detail") is .Some(d) { if !d.is_null() && lacks is .None { lacks = misses(d, ["page", "threshold", "ranges"]) } }
+    if v.get_view("steps") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if lacks is .None { lacks = misses(items[i], ["below", "ranges"]) } }
+    }
+    let single: Vec<u32> = []
+    let (rest, list) = take_field(move v, "pieces")
+    let pieces: Vec<std.json.Value> = []
+    match move list {
+        .Some(.List { items }) => {
+            let given = Vec<std.json.Value> { items }
+            for piece in move given {
+                let k = pieces.len()
+                if lacks is .None { lacks = misses(piece, ["first", "count", "min", "max"]) }
+                for name in ["morph", "detail_morph"] {
+                    if piece.get_view(name) is .Some(span) {
+                        if !span.is_null() && lacks is .None { lacks = misses(span, ["vertex", "vertices", "first", "scales"]) }
+                    }
+                }
+                let (known, one) = take_field(move piece, "one_joint")
+                if move one is .Some(b) {
+                    let .Some(yes) = b.as_bool() else { fail .InvalidFormat("invalid scenery.json: one_joint needs true or false") }
+                    if yes { single.push(k.to_u32()) }
+                }
+                pieces.push(known)
+            }
+        }
+        _ => fail .InvalidFormat("invalid scenery.json: a model needs a list of pieces")
+    }
+    if lacks is .Some(name) { fail .InvalidFormat("invalid scenery.json: missing field `${name}` of a model") }
+    let whole_again = match move rest {
+        .Object { keys, values } => {
+            let names = Vec<str> { items: keys }
+            let fields = Vec<std.json.Value> { items: values }
+            names.push("pieces")
+            fields.push(std.json.Value.List { items: pieces.items })
+            std.json.Value.Object { keys: names.items, values: fields.items }
+        }
+        other => other
+    }
+    let issues: Vec<world.Issue> = []
+    let model = Model.none()
+    if world.Fields.of(move whole_again, "model", mut issues) is .Some(f) { model = Model.of_fields(move f, mut issues) }
+    if !issues.is_empty() { fail .InvalidFormat("invalid scenery.json: ${issues[0u64].path} ${issues[0u64].message}") }
+    ReadPart.Model(model, single)
+}
+
+// ---------------------------------------------------------------------------
+// Putting it together
+// ---------------------------------------------------------------------------
+
+/// The same pairs in the order of their keys. Of two with the same key the later one counts.
+priv fn sorted_pairs<K: std.Ord + std.Clone, T: std.Clone>(pairs: [(K, T)]) -> Vec<(K, T)> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(pairs.len())
+    for i in 0u64..pairs.len() { order.push(i) }
+    order.sort_unstable_by({ a: u64, b: u64 => if pairs[a].0 < pairs[b].0 { .Less } else if pairs[b].0 < pairs[a].0 { .Greater } else { a.cmp(b) } })
+    let once = Vec.with_capacity<(K, T)>(pairs.len())
+    for i in 0u64..order.len() {
+        if i + 1u64 < order.len() && !(pairs[order[i]].0 < pairs[order[i + 1u64]].0) { continue }
+        once.push((pairs[order[i]].0.clone(), pairs[order[i]].1.clone()))
+    }
+    once
+}
+
+/// Digits alone, as a number is written in JSON.
+priv fn number_of(name: str) -> Option<u32> {
+    let b: [u8] = name
+    if b.is_empty() || b.len() > 10u64 || b.len() > 1u64 && b[0u64] == '0' { return .None }
+    let n = 0u64
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10u64 + (c - '0').to_u64()
+    }
+    if n > 0xffffffffu64 { .None } else { .Some(n.to_u32()) }
+}
+
+/// The pairs by number.
+priv fn by_number(move pairs: Vec<(str, str)>) -> Vec<(u32, str)> fails { ArtError } {
+    let out = Vec.with_capacity<(u32, str)>(pairs.len())
+    for (name, said) in move pairs {
+        let .Some(k) = number_of(name) else { fail .InvalidFormat("invalid scenery.json: `${name}` is no number") }
+        out.push((k, said))
+    }
+    sorted_pairs<u32, str>(out)
+}
+
+priv fn Catalogue.gather(mut c: Catalogue, chapter: Chapter, move done: ReadPart) fails { ArtError } {
+    match move done {
+        .Nothing => {}
+        .Failed(said) => fail .InvalidFormat(said)
+        .Pages(list) => for p in move list { c.scene.pages.push(move p) }
+        .Model(m, single) => {
+            let slot = c.models.len()
+            for k in single { c.single.push(slot << 32u64 | k.to_u64()) }
+            c.models.push(move m)
+        }
+        .Slots(list) => c.slots = list
+        .Group(g) => if chapter == .Groups { c.groups.push(move g) } else { c.scenery_groups.push(move g) }
+        .Pairs(list) => match chapter {
+            .Labels => c.labels = by_number(move list)?
+            .Conventional => c.conventional = by_number(move list)?
+            _ => c.unclustered = sorted_pairs<str, str>(list)
+        }
+        .Cells(list) => c.cells = sorted_pairs<str, CellModel>(list)
+        .Baked(light) => c.light = .Some(light)
+        .Prototype(p) => c.scene.prototypes.push(move p)
+        .Materials(list) => for m in move list { c.scene.materials.push(move m) }
+        .Proxies(list) => for x in list { c.scene.proxies.push(x) }
+        .Lights(list) => for x in list { c.scene.lights.push(x) }
+        .Rays(r) => {
+            let RayCooked { coarse, models, scenery } = move r
+            for x in move coarse { c.traced.coarse.push(move x) }
+            for x in move models { c.traced.models.push(move x) }
+            if move scenery is .Some(plan) { c.traced.scenery = .Some(plan) }
+        }
+    }
+}
