@@ -292,7 +292,7 @@ pub(in crate::physics) struct Groups {
 
 /// What a tick knows at its end, for the bodies it visited.
 pub(super) struct View<'v, 'a> {
-    pub world: &'v BTreeMap<String, Entry>,
+    pub world: &'v Blocks<Entry>,
     pub list: &'v [u32],
     pub joints: &'v [u32],
     pub bodies: &'v [Rigid<'a>],
@@ -420,7 +420,7 @@ impl Groups {
             water: view.water,
             age: 0,
             layout: Arc::new(Layout {
-                ids: old.map_or_else(|| Arc::new(Ids::new(view.world.keys())), |old| old.layout.ids.clone()),
+                ids: old.map_or_else(|| Arc::new(Ids::new(view.world.iter().map(|(id, _)| id))), |old| old.layout.ids.clone()),
                 bodies: Lists::new(awake.len(), &members),
                 group,
                 pairs,
@@ -497,7 +497,7 @@ impl Groups {
         Resting { layout: self.layout.clone(), awake: self.awake.clone() }
     }
     /// The entries of all that `rest` lacks, and perhaps some static bodies.
-    pub(in crate::physics) fn movers<'w>(&self, world: &'w BTreeMap<String, Entry>) -> Vec<(&'w String, &'w Entry)> {
+    pub(in crate::physics) fn movers<'w>(&self, world: &'w Blocks<Entry>) -> Vec<(&'w String, &'w Entry)> {
         let mut movers = self.entries(world);
         let woken = self.woken.iter().flat_map(|&g| self.layout.bodies.of(g as usize));
         movers.extend(woken.filter_map(|&b| world.get_key_value(self.layout.ids.get(b as usize))));
@@ -767,7 +767,7 @@ impl Groups {
         self.manifolds = manifolds.map(|(k, _)| k).collect();
     }
     /// The entries of the bodies that take part, in order.
-    pub(in crate::physics) fn entries<'w>(&self, world: &'w BTreeMap<String, Entry>) -> Vec<(&'w String, &'w Entry)> {
+    pub(in crate::physics) fn entries<'w>(&self, world: &'w Blocks<Entry>) -> Vec<(&'w String, &'w Entry)> {
         if self.bodies.len() * 8 > world.len() {
             return world.iter().zip(&self.within).filter(|(_, w)| **w).map(|(e, _)| e).collect();
         }
@@ -775,9 +775,9 @@ impl Groups {
         self.bodies.iter().map(find).collect()
     }
     /// Run `f` on the same entries, to change them.
-    pub(super) fn each_mut(&self, world: &mut BTreeMap<String, Entry>, mut f: impl FnMut(&mut Entry)) {
+    pub(super) fn each_mut(&self, world: &mut Blocks<Entry>, mut f: impl FnMut(&mut Entry)) {
         if self.bodies.len() * 8 > world.len() {
-            world.values_mut().zip(&self.within).filter(|(_, w)| **w).for_each(|(e, _)| f(e));
+            world.picked_mut(&self.within).for_each(f);
             return;
         }
         for &b in &self.bodies {

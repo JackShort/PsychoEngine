@@ -101,7 +101,7 @@ impl Default for JointReading {
 }
 
 impl Joint {
-    fn rouse(&self, bodies: &mut BTreeMap<String, Entry>) {
+    fn rouse(&self, bodies: &mut Blocks<Entry>) {
         for id in [&self.a, &self.b] {
             if let Some(entry) = bodies.get_mut(id) {
                 entry.quiet = 0;

@@ -96,11 +96,11 @@ impl State {
         if let Some(groups) = groups {
             groups.drop_contacts(&events, &manifolds);
         }
-        for (id, entry) in &mut data.bodies {
-            if entry.pose.release(gone)
-                && let Some(groups) = groups
-            {
-                groups.touch(id);
+        let held = data.bodies.iter().filter(|(_, entry)| entry.pose.holds(gone)).map(|(id, _)| id.clone());
+        for id in held.collect::<Vec<_>>() {
+            data.bodies.get_mut(&id).expect("a known body").pose.release(gone);
+            if let Some(groups) = groups {
+                groups.touch(&id);
             }
         }
         data.broad.invalidate();
@@ -271,35 +271,34 @@ fn retain<T>(items: &mut Vec<T>, stay: &[bool]) {
 }
 
 impl Pose {
-    /// Let go of all bodies that are gone. Returns whether this held one.
-    fn release(&mut self, gone: impl Fn(&String) -> bool) -> bool {
-        let mut held = false;
+    /// Whether one of the bodies that are gone carries this one or touches it.
+    fn holds(&self, gone: impl Fn(&String) -> bool) -> bool {
+        let moved = self.movement.as_ref();
+        let hits = moved.iter().flat_map(|m| &m.hits).chain(self.wheels.iter().filter_map(|w| w.hit.as_ref()));
+        let carriers = self.support.iter().chain(&self.frame).chain(moved.and_then(|m| m.support.as_ref()));
+        carriers.chain(hits.map(|h| &h.id)).any(gone)
+    }
+    /// Let go of all bodies that are gone.
+    fn release(&mut self, gone: impl Fn(&String) -> bool) {
         if self.support.as_ref().is_some_and(&gone) {
             self.support = None;
             self.grounded = false;
-            held = true;
         }
         if self.frame.as_ref().is_some_and(&gone) {
             self.frame = None;
-            held = true;
         }
         if let Some(m) = &mut self.movement {
-            let hits = m.hits.len();
             m.hits.retain(|h| !gone(&h.id));
-            held |= m.hits.len() < hits;
             if m.support.as_ref().is_some_and(&gone) {
                 m.support = None;
                 m.grounded = false;
-                held = true;
             }
         }
         for wheel in &mut self.wheels {
             if wheel.hit.as_ref().is_some_and(|h| gone(&h.id)) {
                 wheel.hit = None;
-                held = true;
             }
         }
-        held
     }
 }
 

@@ -1,7 +1,7 @@
 //! A fixed-rate rigid-body world. Authoring data uses metres, kg, seconds,
 //! world-space vectors and XYZW quaternions. Public inputs are checked before
 //! mutation. Stepping stages the entire tick and publishes only on success.
-use crate::{Lent, Result, Shared, Terrain, valid_id};
+use crate::{Blocks, Lent, Result, Shared, Terrain, valid_id};
 use glam::{DQuat as Q, DVec3 as V, dvec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1082,7 +1082,7 @@ struct Snapshot {
     config: Lent<PhysicsConfig>,
     #[serde(default, rename = "waterTick", skip_serializing_if = "Option::is_none")]
     water_tick: Option<u32>,
-    bodies: Shared<Entry>,
+    bodies: Blocks<Entry>,
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
     cell_owners: Shared<String>,
     /// Bodies that came off an entity, see `pieces`.
