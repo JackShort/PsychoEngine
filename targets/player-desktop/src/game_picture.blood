@@ -2,14 +2,16 @@
 /// brings that into the window. So the picture can have another size than the window for a moment:
 /// while somebody drags a corner the old one is stretched, and a new one is made once that rests.
 ///
-/// Until the renderer can draw a running scene, this shows how the project begins. A running scene
-/// takes the place of `painter` and `picture` here, and the loop around it stays as it is.
+/// What the picture shows is up to `shown_scene.blood`.
 ///
 /// Not compiled yet.
 namespace pe_player_desktop
 
 /// How long a window has to keep its size before the picture follows
 priv const SIZE_RESTS_NS: u64 = 250000000u64
+
+/// What `take_readback` says while there is no answer
+priv const READBACK_NOT_YET: i64 = -3i64
 
 /// The smallest picture that is drawn. A smaller window shows it smaller.
 priv const SMALLEST_SIDE: u32 = 64u32
@@ -76,71 +78,88 @@ priv fn WindowCopy.record(c: WindowCopy, mut k: pe_render.Keeper) -> gpu.Fence f
     k.submit(e)?
 }
 
-/// What is on the card for one size
-priv struct OnCard {
-    keeper: pe_render.Keeper
-    painter: pe_render.Painter
-    copy: WindowCopy
-}
-
-priv fn OnCard.of(picture: pe_render.Picture, limits: pe_render.PoolLimits) -> Result<OnCard, str> {
-    let keeper = pe_render.Keeper.within(picture.lens.width, picture.lens.height, limits)
-    let painter = match move pe_render.Painter.open(mut keeper, picture, pe_render.PainterOptions {}) {
-        .Ok(made) => move made
-        .Err(why) => return .Err("the picture could not be prepared: ${why}")
-    }
-    let copy = WindowCopy.new(mut keeper.dev, painter.picture_view()) catch {
-        e => return .Err("the pass into the window could not be prepared: ${e}")
-    }
-    .Ok(OnCard { keeper: move keeper, painter: move painter, copy })
-}
-
+/// The picture of a game with all that it has on the card
 pub struct GamePicture {
-    picture: pe_render.Picture
     limits: pe_render.PoolLimits
-    card: OnCard
+    keeper: pe_render.Keeper
+    scene: ShownScene
+    copy: WindowCopy
     size: SizeWatch
 }
 
 /// Prepares a picture for a window. The size of its lens is the one of the window.
 pub fn GamePicture.open(b: NativeGpuBackend, move picture: pe_render.Picture, limits: pe_render.PoolLimits) -> Result<GamePicture, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let size = [picture.lens.width, picture.lens.height]
     pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
-    let card = OnCard.of(picture, limits)?
-    let size = SizeWatch.of([picture.lens.width, picture.lens.height])
-    .Ok(GamePicture { picture: move picture, limits, card: move card, size })
+    let keeper = pe_render.Keeper.within(size[0u64], size[1u64], limits)
+    let scene = ShownScene.open(mut keeper, move picture)?
+    let copy = window_copy_of(mut keeper, scene)?
+    .Ok(GamePicture { limits, keeper: move keeper, scene: move scene, copy, size: SizeWatch.of(size) })
 }
 
-/// Draws the next picture and shows it. No means that the window has no image for it, which is no
-/// reason to end. `clock` hears what took how long.
+priv fn window_copy_of(mut k: pe_render.Keeper, scene: ShownScene) -> Result<WindowCopy, str> {
+    let seen = scene.seen()
+    let made = WindowCopy.new(mut k.dev, seen) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
+    .Ok(made)
+}
+
+priv fn GamePicture.resize(mut g: GamePicture, b: NativeGpuBackend, size: [u32; 2]) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    // The old picture gives its memory back before the new one asks for any.
+    pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
+    g.keeper = pe_render.Keeper.within(size[0u64], size[1u64], g.limits)
+    g.scene.resize(mut g.keeper, size, size)?
+    g.copy = window_copy_of(mut g.keeper, g.scene)?
+    .Ok(())
+}
+
+/// The world of the game has gone on by a tick.
+pub fn GamePicture.tick(mut g: GamePicture, a: world.Arcade) { g.scene.tick(a) }
+
+/// Draws the next picture of the game and shows it. No means that the window has no image for it, which
+/// is no reason to end. `clock` hears what took how long.
 ///
-/// Whatever is sent to the card also shows the image that was taken from the window. So the picture is
-/// sent first, and only the pass into the window takes that image.
-pub fn GamePicture.show(mut g: GamePicture, mut b: NativeGpuBackend, seen: pe.ffi.sdl3.PeSdlWindowState, mut clock: FrameClock) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
+/// Whatever is sent to the card with `Keeper.submit` also shows the image that was taken from the window.
+/// So the picture is sent first, and only the pass into the window takes that image.
+pub fn GamePicture.show(mut g: GamePicture, mut b: NativeGpuBackend, seen: pe.ffi.sdl3.PeSdlWindowState, game: pe_project.LiveGame, mut clock: FrameClock) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let size = picture_size(seen)
-    if g.size.is_due(size, std.perf.now_ns()) {
-        g.picture.lens.width = size[0u64]
-        g.picture.lens.height = size[1u64]
-        // The old picture gives its memory back before the new one asks for any.
-        pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
-        g.card = OnCard.of(g.picture, g.limits)?
+    if g.size.is_due(size, std.perf.now_ns()) { g.resize(b, size)? }
+    g.pass_answers(b)
+    g.scene.stream(mut g.keeper)?
+    match game.arcade() {
+        .Some(a) => g.scene.draw(mut g.keeper, a, game.alpha())?
+        .None => g.scene.still(mut g.keeper)?
     }
-    if g.card.painter.next(mut g.card.keeper, g.picture, pe_render.Onset {}) is .Err(why) { return .Err("the picture could not be prepared: ${why}") }
     clock.mark(CPU_ENCODE, std.perf.now_ns())
     g.send(b)?
     clock.mark(CPU_SUBMIT, std.perf.now_ns())
     let ready = b.window_image(seen.pixel_w, seen.pixel_h)?
     clock.mark(CPU_ACQUIRE, std.perf.now_ns())
     if !ready { return .Ok(false) }
-    let _ = g.card.copy.record(mut g.card.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
+    let _ = g.copy.record(mut g.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
     g.send(b)?
     clock.mark(CPU_PRESENT, std.perf.now_ns())
     b.total_frames += 1u32
     .Ok(true)
 }
 
+/// Hands on what the card has answered since the last picture, without waiting for the rest.
+priv fn GamePicture.pass_answers(mut g: GamePicture, b: NativeGpuBackend) needs { pe.ffi.wgpu.WgpuRaw } {
+    let waits = g.scene.awaits()
+    for i in 0u64..waits.len() {
+        let request = waits[i].0
+        let size = waits[i].1
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut bytes.items.slice_mut(0u64, size))
+        if got == READBACK_NOT_YET { continue }
+        // Without an answer the scene hears an empty one, so that it does not wait for ever.
+        let whole = if got == size.to_i64() { size } else { 0u64 }
+        g.scene.hear(request, bytes[0u64..whole])
+    }
+}
+
 priv fn GamePicture.send(mut g: GamePicture, b: NativeGpuBackend) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let ctx = b.wgpu_ctx
-    let (status, report) = send_stream(ctx, mut g.card.keeper)
+    let (status, report) = send_stream(ctx, mut g.keeper)
     if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
     if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }
     .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
