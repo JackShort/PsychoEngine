@@ -1,0 +1,335 @@
+/// The checks on the materials that a game writes itself. The messages are those of `main`.
+///
+/// Port of `validate_structure` and what it uses in `crates/world/src/materials.rs`. The check that
+/// compiles a material's code is left out: it needs a parser for WGSL. The graphics card's own
+/// compiler refuses such code when its program is made.
+namespace world
+
+pub enum MaterialError {
+    Wrong { message: str }
+}
+
+pub fn MaterialError.message(e: MaterialError) -> str {
+    match e { .Wrong { message } => message.clone() }
+}
+
+/// What a parameter or function may not be called, in the order of the bytes: the words of WGSL,
+/// those that it reserves, and its types.
+priv const WGSL_WORDS: [str; 215] = [
+    "NULL", "Self", "abstract", "active", "alias", "alignas", "alignof", "array", "as", "asm", "asm_fragment", "async", "atomic", "attribute", "auto",
+    "await", "become", "bool", "break", "case", "cast", "catch", "class", "co_await", "co_return", "co_yield", "coherent", "column_major", "common",
+    "compile", "compile_fragment", "concept", "const", "const_assert", "const_cast", "consteval", "constexpr", "constinit", "continue", "continuing",
+    "crate", "debugger", "decltype", "default", "delete", "demote", "demote_to_helper", "diagnostic", "discard", "do", "dynamic_cast", "else",
+    "enable", "enum", "explicit", "export", "extends", "extern", "external", "f16", "f32", "fallthrough", "false", "filter", "final", "finally", "fn",
+    "for", "friend", "from", "fxgroup", "get", "goto", "groupshared", "highp", "i32", "if", "impl", "implements", "import", "inline", "instanceof",
+    "interface", "layout", "let", "loop", "lowp", "macro", "macro_rules", "mat2x2", "mat2x2f", "mat2x3", "mat2x3f", "mat2x4", "mat2x4f", "mat3x2",
+    "mat3x2f", "mat3x3", "mat3x3f", "mat3x4", "mat3x4f", "mat4x2", "mat4x2f", "mat4x3", "mat4x3f", "mat4x4", "mat4x4f", "match", "mediump", "meta",
+    "mod", "module", "move", "mut", "mutable", "namespace", "new", "nil", "noexcept", "noinline", "nointerpolation", "non_coherent", "noncoherent",
+    "noperspective", "null", "nullptr", "of", "operator", "override", "package", "packoffset", "partition", "pass", "patch", "pixelfragment",
+    "precise", "precision", "premerge", "priv", "protected", "ptr", "pub", "public", "readonly", "ref", "regardless", "register", "reinterpret_cast",
+    "require", "requires", "resource", "restrict", "return", "sampler", "sampler_comparison", "self", "set", "shared", "sizeof", "smooth", "snorm",
+    "static", "static_assert", "static_cast", "std", "struct", "subroutine", "super", "switch", "target", "template", "this", "thread_local", "throw",
+    "trait", "true", "try", "type", "typedef", "typeid", "typename", "typeof", "u32", "union", "unless", "unorm", "unsafe", "unsized", "use", "using",
+    "var", "varying", "vec2", "vec2f", "vec2h", "vec2i", "vec2u", "vec3", "vec3f", "vec3h", "vec3i", "vec3u", "vec4", "vec4f", "vec4h", "vec4i",
+    "vec4u", "virtual", "volatile", "wgsl", "where", "while", "with", "writeonly", "yield",
+]
+
+priv fn is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+/// Whether a byte may stand inside a name of WGSL.
+fn in_name(b: u8) -> bool { is_letter(b) || is_digit(b) || b == 95u8 }
+
+/// Whether `name` can be the name of a parameter or function in WGSL.
+pub fn valid_wgsl_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() > 64u64 || name == "_" || name.starts_with("__") { return false }
+    if is_digit(b[0u64]) { return false }
+    for i in 0u64..b.len() { if !in_name(b[i]) { return false } }
+    let lo = 0u64
+    let hi = WGSL_WORDS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(WGSL_WORDS[mid], name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return false }
+        }
+    }
+    true
+}
+
+/// An ID as `main` takes it: a letter or digit first, 96 bytes at most.
+priv fn valid_material_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len() == 0u64 || b.len() > 96u64 || !(is_letter(b[0u64]) || is_digit(b[0u64])) { return false }
+    for i in 1u64..b.len() { if !in_name(b[i]) && b[i] != 45u8 && b[i] != 46u8 { return false } }
+    true
+}
+
+/// A text in quotes, with what cannot be seen written out.
+fn in_quotes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len + 2u64)
+    let b: [u8] = text
+    out.push_byte(34u8)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 || c == 92u8 { out.push_byte(92u8); out.push_byte(c) }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 0u8 { out.push_str("\\0") }
+        else if c < 32u8 || c == 127u8 { out.push_str("\\u{"); out.push_hex(c.to_u64(), 0u64, .Lower); out.push_byte(125u8) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte(34u8)
+    out.into_str_lossy()
+}
+
+/// A number in plain digits, as few as name it: `1`, `0.25`, `0.0000001`.
+fn plain_number(x: f32) -> str {
+    let s = pe_codec.fmt_f32_shortest(x)
+    if s.ends_with(".0") { return s[0u64..s.len - 2u64].clone() }
+    let at = s.find("e") catch { NotFound => return s }
+    let way = std.num.parse_i64(s[at + 1u64..s.len]) catch { _ => return s }
+    let minus = s.starts_with("-")
+    let digits = std.text.replace(s[if minus { 1u64 } else { 0u64 }..at].clone(), ".", "")
+    let out = if minus { "-" } else { "" }
+    if way < 0i64 {
+        out.push("0.")
+        for _ in 1i64..0i64 - way { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits)
+        for _ in digits.len..way.to_u64() + 1u64 { out.push("0") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn check_number(v: f32, min: Option<f32>, max: Option<f32>) fails { MaterialError } {
+    if !std.f32.is_finite(v) || std.f32.abs(v) > 1.0e6f32 { fail .Wrong { message: "material parameter value must be finite within ±1e6" } }
+    if min is .Some(lo) { if v < lo { fail .Wrong { message: "material parameter value ${plain_number(v)} is below min ${plain_number(lo)}" } } }
+    if max is .Some(hi) { if v > hi { fail .Wrong { message: "material parameter value ${plain_number(v)} exceeds max ${plain_number(hi)}" } } }
+}
+
+/// Whether the value fits the kind and lies within the bounds.
+pub fn MaterialValue.check_as(v: MaterialValue, kind: MaterialKind, min: Option<f32>, max: Option<f32>) fails { MaterialError } {
+    match (kind, v) {
+        (.Scalar, .Scalar(x)) => check_number(x, min, max)?
+        (.Vec2, .Vec2(x)) => { for i in 0u64..2u64 { check_number(x[i], min, max)? } }
+        (.Vec3, .Vec3(x)) => { for i in 0u64..3u64 { check_number(x[i], min, max)? } }
+        (.Vec4, .Vec4(x)) => { for i in 0u64..4u64 { check_number(x[i], min, max)? } }
+        (.Color, .Text(s)) => {
+            let .Some(c) = v.linear_rgb() else {
+                fail .Wrong { message: "color parameter ${in_quotes(s)} must be #RRGGBB or [r, g, b] in [0, 64]" }
+            }
+            if min is .Some(_) || max is .Some(_) { for i in 0u64..3u64 { check_number(c[i], min, max)? } }
+        }
+        (.Color, .Vec3(c)) => {
+            if v.linear_rgb() is .None { fail .Wrong { message: "color parameter [r, g, b] components must be finite in [0, 64]" } }
+            if min is .Some(_) || max is .Some(_) { for i in 0u64..3u64 { check_number(c[i], min, max)? } }
+        }
+        (.Surface, .Text(s)) => {
+            if s.len > 0u64 && !valid_material_id(s) {
+                fail .Wrong { message: "surface parameter ${in_quotes(s)} must be empty or a valid surface asset ID" }
+            }
+        }
+        _ => fail .Wrong { message: "material parameter value does not match kind ${kind.shown()}" }
+    }
+}
+
+/// The same for the value of one actor, whose kind nobody knows.
+pub fn MaterialValue.check_untyped(v: MaterialValue) fails { MaterialError } {
+    let good = match v {
+        .Scalar(x) => within_million(x)
+        .Vec2(x) => within_million(x[0u64]) && within_million(x[1u64])
+        .Vec3(x) => within_million(x[0u64]) && within_million(x[1u64]) && within_million(x[2u64])
+        .Vec4(x) => within_million(x[0u64]) && within_million(x[1u64]) && within_million(x[2u64]) && within_million(x[3u64])
+        .Text(s) => {
+            if s.len > 0u64 && !valid_color(s) && !valid_material_id(s) {
+                fail .Wrong { message: "text material parameter ${in_quotes(s)} must be empty, #RRGGBB, or a valid asset ID" }
+            }
+            true
+        }
+    }
+    if !good { fail .Wrong { message: "material parameter components must be finite within ±1e6" } }
+}
+
+priv fn within_million(x: f32) -> bool { std.f32.abs(x) <= 1.0e6f32 }
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+priv fn check_code(label: str, code: str) fails { MaterialError } {
+    let b: [u8] = code
+    let good = b.len() > 0u64 && b.len() <= MAX_MATERIAL_CODE
+    if good { for i in 0u64..b.len() { if b[i] >= 128u8 || b[i] == 64u8 { good = false; break } } }
+    if !good { fail .Wrong { message: "${label} requires a nonempty ASCII WGSL body up to ${MAX_MATERIAL_CODE} bytes, without '@' attributes" } }
+}
+
+/// What a master and an instance have in common.
+priv struct CommonNumbers {
+    cutoff: Option<f32>
+    shading: Option<SurfaceShading>
+    roughness: Option<f32>
+    metallic: Option<f32>
+    opacity: Option<f32>
+    emission: Option<f32>
+    wetness: Option<f32>
+    repeat: Option<f32>
+    max_displacement: Option<f32>
+}
+
+priv fn check_common(label: str, n: CommonNumbers, base_surface: Option<str>, color: Option<str>, surfaces: [str]) fails { MaterialError } {
+    if !none_or_in(n.cutoff, 0.0f32, 1.0f32) { fail .Wrong { message: "${label}: cutoff must be finite in [0, 1]" } }
+    if !none_or_in(n.roughness, 0.0f32, 1.0f32) { fail .Wrong { message: "${label}: roughness must be finite in [0, 1]" } }
+    if !none_or_in(n.metallic, 0.0f32, 1.0f32) { fail .Wrong { message: "${label}: metallic must be finite in [0, 1]" } }
+    if !none_or_in(n.opacity, 0.0f32, 1.0f32) { fail .Wrong { message: "${label}: opacity must be finite in [0, 1]" } }
+    if !none_or_in(n.wetness, 0.0f32, 1.0f32) { fail .Wrong { message: "${label}: wetness must be finite in [0, 1]" } }
+    if !none_or_in(n.emission, 0.0f32, 100000.0f32) { fail .Wrong { message: "${label}: emission must be finite in [0, 100000]" } }
+    if !none_or_in(n.repeat, 0.001f32, 65536.0f32) { fail .Wrong { message: "${label}: repeat must be finite in [0.001, 65536]" } }
+    if !none_or_in(n.max_displacement, 0.0f32, 1000.0f32) { fail .Wrong { message: "${label}: maxDisplacementMeters must be finite in [0, 1000]" } }
+    if color is .Some(c) { if !valid_color(c) { fail .Wrong { message: "${label}: color ${in_quotes(c)} must be #RRGGBB" } } }
+    if n.shading is .Some(s) { if !s.valid() { fail .Wrong { message: "${label}: invalid shading configuration" } } }
+    if base_surface is .Some(s) {
+        if !listed_id(surfaces, s) { fail .Wrong { message: "${label}: baseSurface ${in_quotes(s)} must reference an imported surface asset" } }
+    }
+}
+
+priv fn listed_id(ids: [str], id: str) -> bool {
+    let (found, _) = sorted_place(ids, id)
+    found
+}
+
+/// Whether a surface that a value names is one of the project's.
+priv fn check_surface(label: str, name: str, kind: MaterialKind, v: MaterialValue, surfaces: [str]) fails { MaterialError } {
+    if kind != .Surface { return }
+    if v is .Text(s) {
+        if s.len > 0u64 && !listed_id(surfaces, s) {
+            fail .Wrong { message: "${label}.params.${name}: surface ${in_quotes(s)} must reference an imported surface asset" }
+        }
+    }
+}
+
+priv fn check_param_value(label: str, name: str, v: MaterialValue, p: MaterialParam) fails { MaterialError } {
+    match (try v.check_as(p.kind, p.min, p.max)) {
+        .Ok(_) => {}
+        .Err(e) => fail .Wrong { message: "${label}.params.${name}: ${e.message()}" }
+    }
+}
+
+priv fn why_not_on_surface(m: MasterMaterial) -> str {
+    if m.blend != .Translucent { "needs blend \"translucent\"" }
+    else if m.surface is .None { "needs a surface hook that gives its opacity" }
+    else if m.unlit { "takes the light of the surface under it, so it cannot be unlit" }
+    else if m.shading is .Some(_) { "takes the shading of the surface under it, so it cannot have its own" }
+    else { "" }
+}
+
+/// Checks everything but the code itself. `surfaces` are the IDs of the project's surfaces, sorted.
+pub fn MaterialLibrary.check(l: MaterialLibrary, surfaces: [str]) fails { MaterialError } {
+    if l.functions.is_empty() && l.masters.is_empty() && l.instances.is_empty() { return }
+    if l.functions.len() > MAX_MATERIAL_FUNCTIONS {
+        fail .Wrong { message: "at most ${MAX_MATERIAL_FUNCTIONS} materialFunctions per project (got ${l.functions.len()})" }
+    }
+    for i in 0u64..l.functions.len() {
+        let .Some(f) = l.functions.val_at_view(i) else { continue }
+        check_function(l.functions.keys_view()[i], f)?
+    }
+    let rows = 0u64
+    for i in 0u64..l.masters.len() {
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        let id = l.masters.keys_view()[i]
+        if !valid_material_id(id) { fail .Wrong { message: "materials.${id}: invalid material ID" } }
+        if listed_id(surfaces, id) { fail .Wrong { message: "materials.${id}: ID collides with an existing surface asset" } }
+        if l.instances.contains(id) { fail .Wrong { message: "materials.${id}: ID collides with an existing materialInstance" } }
+        l.check_master(id, m, surfaces)?
+        rows += layout_params(m.params).rows.to_u64()
+    }
+    for i in 0u64..l.instances.len() {
+        let .Some(own) = l.instances.val_at_view(i) else { continue }
+        let id = l.instances.keys_view()[i]
+        let label = "materialInstances.${id}"
+        if !valid_material_id(id) { fail .Wrong { message: "${label}: invalid materialInstance ID" } }
+        if listed_id(surfaces, id) { fail .Wrong { message: "${label}: ID collides with an existing surface asset" } }
+        let .Some(m) = l.masters.get_view(own.parent) else {
+            fail .Wrong { message: "${label}: references missing parent material ${in_quotes(own.parent)}" }
+        }
+        let numbers = CommonNumbers {
+            cutoff: own.cutoff, shading: own.shading, roughness: own.roughness, metallic: own.metallic, opacity: own.opacity
+            emission: own.emission, wetness: own.wetness, repeat: own.repeat, max_displacement: own.max_displacement
+        }
+        check_common(label, numbers, own.base_surface, own.color, surfaces)?
+        for k in 0u64..own.params.len() {
+            let name = own.params.keys_view()[k]
+            let .Some(v) = own.params.val_at_view(k) else { continue }
+            let .Some(p) = m.params.get_view(name) else {
+                fail .Wrong { message: "${label}.params.${name}: unknown parameter not declared on parent ${in_quotes(own.parent)}" }
+            }
+            check_param_value(label, name, v, p)?
+            check_surface(label, name, p.kind, v, surfaces)?
+        }
+        rows += layout_params(m.params).rows.to_u64()
+    }
+    if rows > MAX_MATERIAL_ROWS {
+        fail .Wrong { message: "total packed material parameter vec4f count (${rows}) exceeds limit ${MAX_MATERIAL_ROWS}" }
+    }
+}
+
+priv fn check_function(name: str, f: MaterialFunction) fails { MaterialError } {
+    let label = "materialFunctions.${name}"
+    if !valid_wgsl_name(name) { fail .Wrong { message: "${label}: invalid WGSL function identifier" } }
+    if f.params.len() > MAX_MATERIAL_PARAMS { fail .Wrong { message: "${label}: at most ${MAX_MATERIAL_PARAMS} parameters" } }
+    for i in 0u64..f.params.len() {
+        let own = f.params[i].name
+        if !valid_wgsl_name(own) { fail .Wrong { message: "${label}: invalid WGSL parameter name ${in_quotes(own)}" } }
+        for k in 0u64..i {
+            if f.params[k].name == own { fail .Wrong { message: "${label}: duplicate parameter name ${in_quotes(own)}" } }
+        }
+    }
+    check_code("${label}.body", f.body)?
+}
+
+priv fn MaterialLibrary.check_master(l: MaterialLibrary, id: str, m: MasterMaterial, surfaces: [str]) fails { MaterialError } {
+    let label = "materials.${id}"
+    let numbers = CommonNumbers {
+        cutoff: m.cutoff, shading: m.shading, roughness: m.roughness, metallic: m.metallic, opacity: m.opacity
+        emission: m.emission, wetness: m.wetness, repeat: m.repeat, max_displacement: m.max_displacement
+    }
+    check_common(label, numbers, m.base_surface, m.color, surfaces)?
+    if m.on_surface {
+        let reason = why_not_on_surface(m)
+        if reason.len > 0u64 { fail .Wrong { message: "${label}: onSurface ${reason}" } }
+        for i in 0u64..l.instances.len() {
+            let .Some(own) = l.instances.val_at_view(i) else { continue }
+            let other = match own.blend { .Some(b) => b != .Translucent, .None => false }
+            if own.parent == id && (other || (own.unlit ?? false) || own.shading is .Some(_)) {
+                fail .Wrong { message: "materialInstances.${l.instances.keys_view()[i]}: its parent ${in_quotes(id)} lies on surfaces (onSurface), so blend, unlit and shading cannot change" }
+            }
+        }
+    }
+    if m.params.len() > MAX_MATERIAL_PARAMS { fail .Wrong { message: "${label}: at most ${MAX_MATERIAL_PARAMS} parameters (got ${m.params.len()})" } }
+    for i in 0u64..m.params.len() {
+        let name = m.params.keys_view()[i]
+        let .Some(p) = m.params.val_at_view(i) else { continue }
+        if !valid_wgsl_name(name) { fail .Wrong { message: "${label}.params.${name}: invalid WGSL parameter identifier" } }
+        if p.min is .Some(lo) { if !within_million(lo) { fail .Wrong { message: "${label}.params.${name}: min must be finite within ±1e6" } } }
+        if p.max is .Some(hi) { if !within_million(hi) { fail .Wrong { message: "${label}.params.${name}: max must be finite within ±1e6" } } }
+        if p.min is .Some(lo) && p.max is .Some(hi) {
+            if lo > hi { fail .Wrong { message: "${label}.params.${name}: min (${plain_number(lo)}) exceeds max (${plain_number(hi)})" } }
+        }
+        check_param_value(label, name, p.initial, p)?
+        check_surface(label, name, p.kind, p.initial, surfaces)?
+    }
+    if m.functions.len() > MAX_MATERIAL_FUNCTIONS { fail .Wrong { message: "${label}: at most ${MAX_MATERIAL_FUNCTIONS} imported functions" } }
+    for f in m.functions {
+        if !l.functions.contains(f) { fail .Wrong { message: "${label}: references unknown materialFunction ${in_quotes(f)}" } }
+    }
+    if m.surface is .Some(code) { check_code("${label}.surface", code)? }
+    if m.mask is .Some(code) { check_code("${label}.mask", code)? }
+    if m.vertex is .Some(code) { check_code("${label}.vertex", code)? }
+}

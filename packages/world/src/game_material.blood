@@ -1,0 +1,535 @@
+/// Materials that a game writes itself: masters with code in WGSL and named parameters, instances
+/// that change a master's numbers, and functions that masters share. This file reads them from a
+/// project's files and works out what a material comes to. `game_material_check.blood` checks them,
+/// and `game_material_shader.blood` makes shaders and rows of numbers from them.
+///
+/// Port of `crates/world/src/materials.rs`.
+namespace world
+
+/// Parameters that one material may declare.
+pub const MAX_MATERIAL_PARAMS: u64 = 16u64
+/// Longest code of a function, a surface or a mask, in bytes.
+pub const MAX_MATERIAL_CODE: u64 = 262144u64
+
+@derive(Copy, Eq, Show)
+pub enum MaterialBlend {
+    Opaque
+    /// Cut out where its opacity lies below the cutoff
+    Masked
+    Translucent
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaterialKind { Scalar, Vec2, Vec3, Vec4, Color, Surface }
+
+/// How many numbers of a row a parameter takes. A surface takes one for its layer.
+pub fn MaterialKind.width(k: MaterialKind) -> u32 {
+    match k { .Scalar => 1u32, .Surface => 1u32, .Vec2 => 2u32, .Vec3 => 3u32, .Color => 3u32, .Vec4 => 4u32 }
+}
+
+fn MaterialKind.shown(k: MaterialKind) -> str {
+    match k { .Scalar => "Scalar", .Vec2 => "Vec2", .Vec3 => "Vec3", .Vec4 => "Vec4", .Color => "Color", .Surface => "Surface" }
+}
+
+/// The value of a parameter: a master's own, an instance's, or one that a game sets while it runs.
+/// A text is a colour or the ID of a surface.
+@derive(Eq, Show)
+pub enum MaterialValue {
+    Scalar(f32)
+    Vec2([f32; 2])
+    Vec3([f32; 3])
+    Vec4([f32; 4])
+    Text(str)
+}
+
+@derive(Eq, Show)
+pub struct MaterialParam {
+    pub kind: MaterialKind
+    pub initial: MaterialValue
+    pub min: Option<f32> = .None
+    pub max: Option<f32> = .None
+    pub description: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WgslType { F32, Vec2f, Vec3f, Vec4f, U32, Bool }
+
+pub fn WgslType.wgsl(t: WgslType) -> str {
+    match t { .F32 => "f32", .Vec2f => "vec2f", .Vec3f => "vec3f", .Vec4f => "vec4f", .U32 => "u32", .Bool => "bool" }
+}
+
+@derive(Eq, Show)
+pub struct FunctionParam {
+    pub name: str
+    pub kind: WgslType
+}
+
+/// Code that materials share. A master names the functions that it calls.
+@derive(Eq, Show)
+pub struct MaterialFunction {
+    pub params: Vec<FunctionParam> = Vec.new<FunctionParam>()
+    pub returns: WgslType
+    pub body: str
+    pub description: Option<str> = .None
+}
+
+/// A material with its declarations and, if it is a programmed one, its code.
+pub struct MasterMaterial {
+    pub blend: MaterialBlend = .Opaque
+    pub cutoff: Option<f32> = .None
+    pub two_sided: bool = false
+    pub unlit: bool = false
+    /// A see-through layer that lies on solid surfaces, such as snow, dust or paint. It is blended
+    /// into the surface under it before that is lit, so the pixel is lit once.
+    pub on_surface: bool = false
+    pub shading: Option<SurfaceShading> = .None
+    pub base_surface: Option<str> = .None
+    pub color: Option<str> = .None
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    pub opacity: Option<f32> = .None
+    pub emission: Option<f32> = .None
+    pub wetness: Option<f32> = .None
+    pub repeat: Option<f32> = .None
+    pub params: pe_codec.SortedMap<MaterialParam> = pe_codec.SortedMap.new<MaterialParam>()
+    pub functions: Vec<str> = Vec.new<str>()
+    pub surface: Option<str> = .None
+    pub mask: Option<str> = .None
+    pub vertex: Option<str> = .None
+    /// Metres that its `vertex` moves a vertex at most
+    pub max_displacement: Option<f32> = .None
+    pub description: Option<str> = .None
+}
+
+pub fn MasterMaterial.has_fragment(m: MasterMaterial) -> bool { m.surface is .Some(_) || m.mask is .Some(_) }
+
+/// Whether it brings code, so that it needs a program of its own.
+pub fn MasterMaterial.programmed(m: MasterMaterial) -> bool { m.has_fragment() || m.vertex is .Some(_) }
+
+/// Other numbers for a master, whose code and declarations it keeps.
+pub struct MaterialInstance {
+    pub parent: str
+    pub blend: Option<MaterialBlend> = .None
+    pub cutoff: Option<f32> = .None
+    pub two_sided: Option<bool> = .None
+    pub unlit: Option<bool> = .None
+    pub shading: Option<SurfaceShading> = .None
+    pub base_surface: Option<str> = .None
+    pub color: Option<str> = .None
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    pub opacity: Option<f32> = .None
+    pub emission: Option<f32> = .None
+    pub wetness: Option<f32> = .None
+    pub repeat: Option<f32> = .None
+    pub max_displacement: Option<f32> = .None
+    pub params: pe_codec.SortedMap<MaterialValue> = pe_codec.SortedMap.new<MaterialValue>()
+    pub description: Option<str> = .None
+}
+
+/// All of a project, each by its ID in the order of the bytes.
+pub struct MaterialLibrary {
+    pub functions: pe_codec.SortedMap<MaterialFunction> = pe_codec.SortedMap.new<MaterialFunction>()
+    pub masters: pe_codec.SortedMap<MasterMaterial> = pe_codec.SortedMap.new<MasterMaterial>()
+    pub instances: pe_codec.SortedMap<MaterialInstance> = pe_codec.SortedMap.new<MaterialInstance>()
+}
+
+/// What a master alone, or an instance over its master, comes to.
+pub struct ResolvedMaterial {
+    /// Place of the master in `MaterialLibrary.masters`
+    pub master: u64
+    /// Place of the instance in `MaterialLibrary.instances`, if it is one
+    pub instance: Option<u64>
+    pub blend: MaterialBlend
+    pub cutoff: f32
+    pub two_sided: bool
+    pub unlit: bool
+    pub shading: Option<SurfaceShading>
+    pub base_surface: Option<str>
+    pub color: Option<str>
+    pub roughness: Option<f32>
+    pub metallic: Option<f32>
+    pub opacity: Option<f32>
+    pub emission: Option<f32>
+    pub wetness: Option<f32>
+    pub repeat: Option<f32>
+    pub max_displacement: Option<f32>
+    /// One for each parameter of the master, in the same order
+    pub params: Vec<MaterialValue>
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn no_minus(v: f32) -> f32 { if v == 0.0f32 { 0.0f32 } else { v } }
+
+/// The value with no zero below zero, so that equal values have equal bits.
+pub fn MaterialValue.canonical(v: MaterialValue) -> MaterialValue {
+    match v {
+        .Scalar(x) => .Scalar(no_minus(x))
+        .Vec2(x) => .Vec2([no_minus(x[0u64]), no_minus(x[1u64])])
+        .Vec3(x) => .Vec3([no_minus(x[0u64]), no_minus(x[1u64]), no_minus(x[2u64])])
+        .Vec4(x) => .Vec4([no_minus(x[0u64]), no_minus(x[1u64]), no_minus(x[2u64]), no_minus(x[3u64])])
+        .Text(t) => .Text(t.clone())
+    }
+}
+
+/// The colour that a value names, or none if it names no colour.
+pub fn MaterialValue.linear_rgb(v: MaterialValue) -> Option<[f32; 3]> {
+    match v {
+        .Text(t) => {
+            match parse_hex_color_linear(t) { .Ok(c) => .Some(c), .Err(_) => .None }
+        }
+        .Vec3(c) => {
+            for i in 0u64..3u64 { if !(c[i] >= 0.0f32 && c[i] <= 64.0f32) { return .None } }
+            .Some(c)
+        }
+        _ => .None
+    }
+}
+
+priv fn toward(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Two values of one length, one part of the way from the first to the second.
+priv fn mixed_values(old: MaterialValue, new: MaterialValue, t: f32) -> Option<MaterialValue> {
+    match (old, new) {
+        (.Scalar(a), .Scalar(b)) => .Some(.Scalar(toward(a, b, t)))
+        (.Vec2(a), .Vec2(b)) => .Some(.Vec2([toward(a[0u64], b[0u64], t), toward(a[1u64], b[1u64], t)]))
+        (.Vec3(a), .Vec3(b)) => .Some(.Vec3([toward(a[0u64], b[0u64], t), toward(a[1u64], b[1u64], t), toward(a[2u64], b[2u64], t)]))
+        (.Vec4(a), .Vec4(b)) => .Some(.Vec4([
+            toward(a[0u64], b[0u64], t), toward(a[1u64], b[1u64], t), toward(a[2u64], b[2u64], t), toward(a[3u64], b[3u64], t),
+        ]))
+        _ => .None
+    }
+}
+
+priv fn mixed_colors(old: MaterialValue, new: MaterialValue, t: f32) -> Option<MaterialValue> {
+    let .Some(a) = old.linear_rgb() else { return .None }
+    let .Some(b) = new.linear_rgb() else { return .None }
+    .Some(.Vec3([toward(a[0u64], b[0u64], t), toward(a[1u64], b[1u64], t), toward(a[2u64], b[2u64], t)]))
+}
+
+priv fn share_of(alpha: f32) -> f32 { std.num.clamp(alpha, 0.0f32, 1.0f32) }
+
+/// A parameter between two ticks. Surfaces, and values that do not fit together, change at once.
+pub fn MaterialValue.interpolate(old: MaterialValue, new: MaterialValue, kind: MaterialKind, alpha: f32) -> MaterialValue {
+    let t = share_of(alpha)
+    if kind == .Surface || t >= 1.0f32 { return new.canonical() }
+    let mixed: Option<MaterialValue> = match kind {
+        .Color => mixed_colors(old, new, t)
+        _ => if old.fits(kind) && new.fits(kind) { mixed_values(old, new, t) } else { .None }
+    }
+    match mixed { .Some(v) => v.canonical(), .None => new.canonical() }
+}
+
+/// Whether a value has the form of a kind other than a colour.
+priv fn MaterialValue.fits(v: MaterialValue, kind: MaterialKind) -> bool {
+    match (v, kind) {
+        (.Scalar(_), .Scalar) => true
+        (.Vec2(_), .Vec2) => true
+        (.Vec3(_), .Vec3) => true
+        (.Vec4(_), .Vec4) => true
+        (.Text(_), .Surface) => true
+        _ => false
+    }
+}
+
+/// The same for a value of one actor, whose kind nobody knows. A text is a colour if it looks like one.
+pub fn MaterialValue.interpolate_untyped(old: MaterialValue, new: MaterialValue, alpha: f32) -> MaterialValue {
+    let t = share_of(alpha)
+    if t >= 1.0f32 { return new.canonical() }
+    let mixed: Option<MaterialValue> = match (old, new) {
+        (.Text(a), .Text(b)) => if valid_color(a) && valid_color(b) { mixed_colors(old, new, t) } else { .None }
+        (.Text(a), .Vec3(_)) => if valid_color(a) { mixed_colors(old, new, t) } else { .None }
+        (.Vec3(_), .Text(b)) => if valid_color(b) { mixed_colors(old, new, t) } else { .None }
+        _ => mixed_values(old, new, t)
+    }
+    match mixed { .Some(v) => v.canonical(), .None => new.canonical() }
+}
+
+// ---------------------------------------------------------------------------
+// What a material comes to
+// ---------------------------------------------------------------------------
+
+priv fn place_in<V>(m: pe_codec.SortedMap<V>, id: str) -> Option<u64> {
+    let (found, at) = sorted_place(m.keys_view(), id)
+    if found { .Some(at) } else { .None }
+}
+
+priv fn sorted_place(keys: [str], key: str) -> (bool, u64) {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(keys[mid], key) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+pub fn MaterialLibrary.master_place(l: MaterialLibrary, id: str) -> Option<u64> { place_in(l.masters, id) }
+
+/// What `id` comes to, whether it names a master or an instance. None if it names neither, or an
+/// instance without a parent.
+pub fn MaterialLibrary.resolve(l: MaterialLibrary, id: str) -> Option<ResolvedMaterial> {
+    if place_in(l.masters, id) is .Some(at) {
+        let .Some(m) = l.masters.val_at_view(at) else { return .None }
+        let params = Vec.with_capacity<MaterialValue>(m.params.len())
+        for i in 0u64..m.params.len() { if m.params.val_at_view(i) is .Some(p) { params.push(p.initial.clone()) } }
+        return .Some(ResolvedMaterial {
+            master: at, instance: .None, blend: m.blend, cutoff: m.cutoff ?? usual_cutoff(m.blend)
+            two_sided: m.two_sided, unlit: m.unlit, shading: m.shading, base_surface: m.base_surface.clone(), color: m.color.clone()
+            roughness: m.roughness, metallic: m.metallic, opacity: m.opacity, emission: m.emission, wetness: m.wetness
+            repeat: m.repeat, max_displacement: m.max_displacement, params: move params
+        })
+    }
+    let .Some(own) = place_in(l.instances, id) else { return .None }
+    let .Some(i) = l.instances.val_at_view(own) else { return .None }
+    let .Some(at) = place_in(l.masters, i.parent) else { return .None }
+    let .Some(m) = l.masters.val_at_view(at) else { return .None }
+    let params = Vec.with_capacity<MaterialValue>(m.params.len())
+    for k in 0u64..m.params.len() {
+        if m.params.val_at_view(k) is .Some(p) {
+            if i.params.get_view(m.params.keys_view()[k]) is .Some(v) { params.push(v.to_owned()) } else { params.push(p.initial.clone()) }
+        }
+    }
+    let blend = i.blend ?? m.blend
+    .Some(ResolvedMaterial {
+        master: at, instance: .Some(own), blend, cutoff: i.cutoff ?? (m.cutoff ?? usual_cutoff(blend))
+        two_sided: i.two_sided ?? m.two_sided, unlit: i.unlit ?? m.unlit, shading: first_of(i.shading, m.shading)
+        base_surface: if i.base_surface is .Some(s) { .Some(s.clone()) } else { m.base_surface.clone() }
+        color: if i.color is .Some(c) { .Some(c.clone()) } else { m.color.clone() }
+        roughness: first_of(i.roughness, m.roughness), metallic: first_of(i.metallic, m.metallic), opacity: first_of(i.opacity, m.opacity)
+        emission: first_of(i.emission, m.emission), wetness: first_of(i.wetness, m.wetness), repeat: first_of(i.repeat, m.repeat)
+        max_displacement: first_of(i.max_displacement, m.max_displacement), params: move params
+    })
+}
+
+priv fn usual_cutoff(blend: MaterialBlend) -> f32 { if blend == .Masked { 0.5f32 } else { 0.0f32 } }
+
+priv fn first_of<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+/// Adds `id` to a sorted list that holds every ID once.
+priv fn add_id(mut ids: Vec<str>, id: str) {
+    if id.len == 0u64 { return }
+    let (found, at) = sorted_place(ids.view_of(), id)
+    if !found { ids.insert(at, id.clone()) catch { _ => () } }
+}
+
+/// The surfaces that a master names itself, sorted.
+pub fn MasterMaterial.surfaces(m: MasterMaterial) -> Vec<str> {
+    let out: Vec<str> = []
+    add_some(mut out, m.base_surface)
+    for i in 0u64..m.params.len() {
+        let .Some(p) = m.params.val_at_view(i) else { continue }
+        if p.kind != .Surface { continue }
+        add_text(mut out, p.initial)
+    }
+    out
+}
+
+priv fn add_some(mut ids: Vec<str>, id: Option<str>) { if id is .Some(s) { add_id(mut ids, s) } }
+
+priv fn add_text(mut ids: Vec<str>, v: MaterialValue) { if v is .Text(s) { add_id(mut ids, s) } }
+
+/// The surfaces that a master or an instance ends up with, sorted.
+pub fn MaterialLibrary.surfaces_of(l: MaterialLibrary, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = l.resolve(id) else { return out }
+    let .Some(m) = l.masters.val_at_view(r.master) else { return out }
+    add_some(mut out, r.base_surface)
+    for i in 0u64..m.params.len() {
+        let .Some(p) = m.params.val_at_view(i) else { continue }
+        if p.kind != .Surface { continue }
+        add_text(mut out, r.params[i])
+    }
+    out
+}
+
+/// Every surface that a material of the project names, sorted.
+pub fn MaterialLibrary.surfaces(l: MaterialLibrary) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..l.masters.len() {
+        let .Some(m) = l.masters.val_at_view(i) else { continue }
+        for s in m.surfaces() { add_id(mut out, s) }
+    }
+    for i in 0u64..l.instances.len() {
+        let .Some(own) = l.instances.val_at_view(i) else { continue }
+        add_some(mut out, own.base_surface)
+        let .Some(m) = l.masters.get_view(own.parent) else { continue }
+        for k in 0u64..own.params.len() {
+            let .Some(p) = m.params.get_view(own.params.keys_view()[k]) else { continue }
+            if p.kind != .Surface { continue }
+            if own.params.val_at_view(k) is .Some(v) { add_text(mut out, v) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// From a project's files
+// ---------------------------------------------------------------------------
+
+/// A value as JSON holds it: a number, two to four numbers, or a text.
+priv fn material_value(v: std.json.Value) -> Option<MaterialValue> {
+    match v {
+        .Str { value } => .Some(.Text(value.clone()))
+        .Number { .. } => {
+            let .Some(x) = f32_of(v) else { return .None }
+            .Some(.Scalar(x))
+        }
+        .List { items } => {
+            if items.len() == 2u64 {
+                let x = [0.0f32; 2]
+                return if fill_numbers(v, mut x) { .Some(.Vec2(x)) } else { .None }
+            }
+            if items.len() == 3u64 {
+                let x = [0.0f32; 3]
+                return if fill_numbers(v, mut x) { .Some(.Vec3(x)) } else { .None }
+            }
+            let x = [0.0f32; 4]
+            if fill_numbers(v, mut x) { .Some(.Vec4(x)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv const NEEDS_VALUE: str = "needs a number, two to four numbers or a text"
+
+priv fn Fields.blend_mode(mut f: Fields, name: str) -> MaterialBlend {
+    let all: [MaterialBlend; 3] = [.Opaque, .Masked, .Translucent]
+    all[f.choice(name, ["opaque", "masked", "translucent"], 0u64)]
+}
+
+priv fn Fields.wgsl_type(mut f: Fields, name: str) -> WgslType {
+    let all: [WgslType; 6] = [.F32, .Vec2f, .Vec3f, .Vec4f, .U32, .Bool]
+    all[f.choice(name, ["f32", "vec2f", "vec3f", "vec4f", "u32", "bool"], 0u64)]
+}
+
+pub fn read_material_function(move f: Fields, mut issues: Vec<Issue>) -> MaterialFunction {
+    f.needs(["returns", "body"])
+    let params: Vec<FunctionParam> = []
+    for p in move f.objects("params") {
+        p.needs(["name", "type"])
+        params.push(FunctionParam { name: p.text("name", ""), kind: p.wgsl_type("type") })
+        p.end([], mut f.found)
+    }
+    let own = MaterialFunction { params: move params, returns: f.wgsl_type("returns"), body: f.text("body", ""), description: f.maybe_text("description") }
+    f.end([], mut issues)
+    own
+}
+
+pub fn read_master_material(move f: Fields, mut issues: Vec<Issue>) -> MasterMaterial {
+    let own = MasterMaterial {}
+    own.blend = f.blend_mode("blend")
+    own.cutoff = f.maybe_number("cutoff")
+    own.two_sided = f.flag("twoSided", false)
+    own.unlit = f.flag("unlit", false)
+    own.on_surface = f.flag("onSurface", false)
+    own.shading = f.shading("shading")
+    own.base_surface = f.maybe_text("baseSurface")
+    own.color = f.maybe_text("color")
+    own.roughness = f.maybe_number("roughness")
+    own.metallic = f.maybe_number("metallic")
+    own.opacity = f.maybe_number("opacity")
+    own.emission = f.maybe_number("emission")
+    own.wetness = f.maybe_number("wetness")
+    own.repeat = f.maybe_number("repeat")
+    let path = "${f.path}.params"
+    for (name, v) in move f.members("params") {
+        let .Some(p) = Fields.of(move v, "${path}.${name}", mut f.found) else { continue }
+        p.needs(["kind", "default"])
+        let kinds: [MaterialKind; 6] = [.Scalar, .Vec2, .Vec3, .Vec4, .Color, .Surface]
+        let kind = kinds[p.choice("kind", ["scalar", "vec2", "vec3", "vec4", "color", "surface"], 0u64)]
+        let initial = MaterialValue.Scalar(0.0f32)
+        if p.take("default") is .Some(v) {
+            match move material_value(v) {
+                .Some(x) => { initial = move x }
+                .None => p.issue("default", NEEDS_VALUE)
+            }
+        }
+        let param = MaterialParam { kind, initial: move initial, min: p.maybe_number("min"), max: p.maybe_number("max"), description: p.maybe_text("description") }
+        p.end([], mut f.found)
+        let _ = own.params.insert(move name, move param)
+    }
+    own.functions = f.texts("functions")
+    own.surface = f.maybe_text("surface")
+    own.mask = f.maybe_text("mask")
+    own.vertex = f.maybe_text("vertex")
+    own.max_displacement = f.maybe_number("maxDisplacementMeters")
+    own.description = f.maybe_text("description")
+    f.end([], mut issues)
+    own
+}
+
+pub fn read_material_instance(move f: Fields, mut issues: Vec<Issue>) -> MaterialInstance {
+    f.needs(["parent"])
+    let own = MaterialInstance { parent: f.text("parent", "") }
+    if f.maybe("blend") is .Some(v) {
+        match v {
+            .Str { value } => {
+                if value == "opaque" { own.blend = .Some(.Opaque) }
+                else if value == "masked" { own.blend = .Some(.Masked) }
+                else if value == "translucent" { own.blend = .Some(.Translucent) }
+                else { f.issue("blend", "needs one of opaque, masked, translucent") }
+            }
+            _ => f.issue("blend", "needs one of opaque, masked, translucent")
+        }
+    }
+    own.cutoff = f.maybe_number("cutoff")
+    own.two_sided = f.maybe_flag("twoSided")
+    own.unlit = f.maybe_flag("unlit")
+    own.shading = f.shading("shading")
+    own.base_surface = f.maybe_text("baseSurface")
+    own.color = f.maybe_text("color")
+    own.roughness = f.maybe_number("roughness")
+    own.metallic = f.maybe_number("metallic")
+    own.opacity = f.maybe_number("opacity")
+    own.emission = f.maybe_number("emission")
+    own.wetness = f.maybe_number("wetness")
+    own.repeat = f.maybe_number("repeat")
+    own.max_displacement = f.maybe_number("maxDisplacementMeters")
+    for (name, v) in move f.members("params") {
+        match move material_value(v) {
+            .Some(x) => { let _ = own.params.insert(move name, move x) }
+            .None => f.issue("params.${name}", NEEDS_VALUE)
+        }
+    }
+    own.description = f.maybe_text("description")
+    f.end([], mut issues)
+    own
+}
+
+/// The materials of a project from the texts of its folders `material-functions`, `materials` and
+/// `material-instances`, each by its name without the ending.
+pub fn MaterialLibrary.from_texts(
+    functions: pe_codec.SortedMap<str>,
+    masters: pe_codec.SortedMap<str>,
+    instances: pe_codec.SortedMap<str>,
+    mut issues: Vec<Issue>,
+) -> MaterialLibrary {
+    let l = MaterialLibrary {}
+    for i in 0u64..functions.len() {
+        let id = functions.keys_view()[i]
+        if Fields.of_text(functions.val_at_view(i) ?? "", "materialFunctions.${id}", mut issues) is .Some(f) {
+            let _ = l.functions.insert(id.clone(), read_material_function(move f, mut issues))
+        }
+    }
+    for i in 0u64..masters.len() {
+        let id = masters.keys_view()[i]
+        if Fields.of_text(masters.val_at_view(i) ?? "", "materials.${id}", mut issues) is .Some(f) {
+            let _ = l.masters.insert(id.clone(), read_master_material(move f, mut issues))
+        }
+    }
+    for i in 0u64..instances.len() {
+        let id = instances.keys_view()[i]
+        if Fields.of_text(instances.val_at_view(i) ?? "", "materialInstances.${id}", mut issues) is .Some(f) {
+            let _ = l.instances.insert(id.clone(), read_material_instance(move f, mut issues))
+        }
+    }
+    l
+}
