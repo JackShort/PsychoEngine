@@ -2,11 +2,25 @@
 /// plugin. Its script does nothing.
 ///
 /// `tests/fixtures/first-game.states` holds the state after 0, 1, 2, 60 and 300 ticks, exactly
-/// as the Rust version writes and hashes it. If a digest is wrong, compare the texts: the first
-/// character that differs shows where to look.
+/// as the Rust version writes and hashes it. The tests compare the texts first, so a failure names
+/// the path of what is different.
 namespace engine
 
 priv const FIRST_GAME: str = "tests/fixtures/first-game"
+
+/// The ticks whose state is kept, and the BLAKE3 of each, made with the Rust version.
+priv const KEPT_TICKS: [u32; 5] = [0u32, 1u32, 2u32, 60u32, 300u32]
+priv const KEPT_DIGESTS: [str; 5] = [
+    "c5e8b5ca97feb4d10b3848f776385ac229f7cb700c0549b51f96d4a77c97291b",
+    "773e6611b965fde25931bfe54cbc9bc254fb421c51ff4d5fcddb9641e5f1046c",
+    "6d392e392afcc6c023ab65b9d32982c1c0dec8c8eaa77354b67452bee951f3fb",
+    "c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73",
+    "01330770dcb7b912a2d7ded5667620129fe178220ed1b18e7607a4cb0b26ae47",
+]
+
+priv fn kept_state(tick: u32) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${FIRST_GAME}.states/state-${tick}.json") catch { _ => "" }
+}
 
 /// A project of a folder as the world reads it: `game.json`, the scene `main` and the script `game`.
 priv fn read_world_project(folder: str) -> Option<world.Reading> needs { std.sys.Fs } {
@@ -20,23 +34,12 @@ priv fn read_world_project(folder: str) -> Option<world.Reading> needs { std.sys
 }
 
 test "first_game_state_texts_have_the_digests_of_rust" {
-    // BLAKE3 of the state, made with the Rust version.
-    let ticks: [u32; 5] = [0u32, 1u32, 2u32, 60u32, 300u32]
-    let digests: [str; 5] = [
-        "c5e8b5ca97feb4d10b3848f776385ac229f7cb700c0549b51f96d4a77c97291b",
-        "773e6611b965fde25931bfe54cbc9bc254fb421c51ff4d5fcddb9641e5f1046c",
-        "6d392e392afcc6c023ab65b9d32982c1c0dec8c8eaa77354b67452bee951f3fb",
-        "c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73",
-        "01330770dcb7b912a2d7ded5667620129fe178220ed1b18e7607a4cb0b26ae47",
-    ]
     provide { std.sys.SystemFs } {
         for i in 0u64..5u64 {
-            let tick = ticks[i]
-            let text = std.sys.Fs.read_text("${FIRST_GAME}.states/state-${tick}.json") catch {
-                _ => { assert false; return }
-            }
+            let tick = KEPT_TICKS[i]
+            let text = kept_state(tick)
             assert text.starts_with("{\"tick\":${tick},\"limit\":600,\"seed\":1,")
-            assert pe_codec.digest_str(text) == digests[i]
+            assert pe_codec.digest_str(text) == KEPT_DIGESTS[i]
         }
     }
 }
@@ -66,6 +69,25 @@ test "the bodies of the first game fall as in Rust" {
             }
             assert state.contains("\"physics\":${snapshot},\"poses\":")
         }
+    }
+}
+
+test "the first game runs from its files as in the Rust version" {
+    provide { std.sys.SystemFs } {
+        let .Some(r) = read_world_project(FIRST_GAME) else { assert false; return }
+        assert r.issues.is_empty()
+        let .Ok(run) = world.Run.start(r.project, "", world.StillModule.new(), r.project.game.seed) else { assert false; return }
+        for i in 0u64..5u64 {
+            assert run.step_n(KEPT_TICKS[i] - run.state.tick) is .Ok(_)
+            assert world.first_difference(kept_state(KEPT_TICKS[i]), run.state.snapshot_json()) == ""
+            assert run.digest() == KEPT_DIGESTS[i]
+        }
+
+        // Back to the first tick and on again
+        assert run.seek(1u32) is .Ok(_)
+        assert world.first_difference(kept_state(1u32), run.state.snapshot_json()) == ""
+        assert run.step_n(59u32) is .Ok(60u32)
+        assert world.first_difference(kept_state(60u32), run.state.snapshot_json()) == ""
     }
 }
 
