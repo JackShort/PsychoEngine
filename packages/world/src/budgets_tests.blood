@@ -1,0 +1,168 @@
+/// What a project says about its limits (`game.budgets`).
+namespace world
+
+/// A flat project whose `game.budgets` is the given text.
+priv fn read_limited(budgets: str, entities: str) -> Reading {
+    let game = "{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{},\"budgets\":${budgets}}"
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities}]}")
+    let _ = texts.scripts.insert("game", "")
+    read_project(texts)
+}
+
+/// What is wrong with it, one line each.
+priv fn limit_faults(budgets: str, entities: str) -> str {
+    let r = read_limited(budgets, entities)
+    let out = ""
+    for i in 0u64..r.issues.len() { out = "${out}${r.issues[i].path}: ${r.issues[i].message}\n" }
+    out
+}
+
+/// Its limits. A project with an issue would have the usual ones, so there may be none.
+priv fn limits_of(budgets: str) -> ResolvedBudgets needs { std.test.Asserts } {
+    std.test.assert_eq(budgets, limit_faults(budgets, ""), "")
+    read_limited(budgets, "").project.budgets()
+}
+
+/// The level of graphics that it names, or none
+priv fn named_in(budgets: str) -> str {
+    let r = read_limited(budgets, "")
+    match r.project.game.budgets {
+        .Some(b) => match b.named_tier() { .Some(t) => t.as_str().clone(), .None => "none" }
+        .None => "no budgets"
+    }
+}
+
+test "a project without limits has none, and a profile sets them" {
+    for nothing in ["null", "{}", "{\"profile\":\"default\"}", "{\"target\":\"unconstrained\"}", "{\"world\":{\"entities\":null}}"] {
+        assert limits_of(nothing) == ResolvedBudgets.default()
+    }
+    let free = ResolvedBudgets.default()
+    assert free.simulation.is_unconstrained()
+    std.test.assert_eq("a script without limits", free.simulation.vm_scale(), 64u32)
+    std.test.assert_eq("bodies", free.world.bodies, UNLIMITED_COUNT)
+
+    let web = limits_of("{\"profile\":\"web\"}")
+    assert web.target == .Web && web == limits_of("{\"target\":\"web\"}")
+    std.test.assert_eq("web entities", web.world.entities, 16384u64)
+    std.test.assert_eq("web bodies", web.world.bodies, 8192u64)
+    assert web.world.pairs is .None
+    std.test.assert_eq("web vertices", web.geometry.vertices, 2400000u64)
+    std.test.assert_eq("web particles", web.particles.per_emitter, 8192u32)
+    std.test.assert_eq("web files", web.assets.max_file_bytes, 25165824u64)
+    std.test.assert_eq("a script in a browser", web.simulation.vm_scale(), 1u32)
+    assert web.rendering == RenderTier.Standard.defaults()
+
+    let large = limits_of("{\"profile\":\"tactical\",\"particles\":{\"emitters\":640}}")
+    assert large.target == .Web
+    std.test.assert_eq("slots", large.simulation.sdk_slots, 16384u64)
+    std.test.assert_eq("receivers", large.simulation.receiving_actors, 4096u64)
+    std.test.assert_eq("a larger script", large.simulation.vm_scale(), 8u32)
+    std.test.assert_eq("indices", large.geometry.indices, 18000000u64)
+    std.test.assert_eq("emitters", large.particles.emitters, 640u64)
+    std.test.assert_eq("particles", large.particles.slots, 32768u32)
+
+    let desktop = limits_of("{\"profile\":\"desktop\"}")
+    assert desktop.target == .Native && desktop.rendering == RenderTier.High.defaults()
+    std.test.assert_eq("desktop bodies", desktop.world.bodies, UNLIMITED_COUNT)
+    assert limits_of("{\"profile\":\"ultra\"}").rendering == RenderTier.Ultra.defaults()
+}
+
+test "a project's own limits go over those of its profile" {
+    let r = limits_of("{\"target\":\"native\",\"simulation\":{\"sdkSlots\":100000,\"receivingActors\":20000,\"actorChanges\":20000},\"world\":{\"entities\":500000,\"bodies\":200000,\"pairs\":9000000},\"geometry\":{\"vertices\":100000000},\"particles\":{\"slots\":4000000,\"perEmitter\":1000000},\"assets\":{\"maxFileBytes\":1073741824},\"rendering\":{\"tier\":\"ultra\",\"localShadowAtlas\":16384}}")
+    assert r.target == .Native && !r.simulation.is_unconstrained()
+    std.test.assert_eq("slots", r.simulation.sdk_slots, 100000u64)
+    std.test.assert_eq("a script", r.simulation.vm_scale(), 40u32)
+    std.test.assert_eq("entities", r.world.entities, 500000u64)
+    assert r.world.pairs == .Some(9000000u64)
+    std.test.assert_eq("vertices", r.geometry.vertices, 100000000u64)
+    std.test.assert_eq("indices", r.geometry.indices, UNLIMITED_COUNT)
+    std.test.assert_eq("one emitter", r.particles.per_emitter, 1000000u32)
+    std.test.assert_eq("all files", r.assets.total_bytes, UNLIMITED_BYTES)
+    std.test.assert_eq("lamps", r.rendering.local_shadow_atlas, 16384u32)
+
+    // A limit that would no longer fit into another one moves it along
+    let raised = limits_of("{\"profile\":\"web\",\"assets\":{\"maxFileBytes\":1073741824}}")
+    std.test.assert_eq("all files of web", raised.assets.total_bytes, 1073741824u64)
+    let few = limits_of("{\"particles\":{\"slots\":100}}")
+    std.test.assert_eq("one emitter of few", few.particles.per_emitter, 100u32)
+}
+
+test "graphics memory follows the numbers that a project sets" {
+    // The overall number alone leaves every pool as it is
+    let whole = limits_of("{\"rendering\":{\"gpuBudgetMiB\":2048}}").rendering
+    let usual = RenderTier.Standard.defaults()
+    usual.gpu_budget_mib = 2048u32
+    assert whole == usual
+    // More room for tiles comes on top of the textures, less takes nothing from them
+    let tiles = limits_of("{\"rendering\":{\"virtualCacheMiB\":1024}}").rendering
+    std.test.assert_eq("tiles", tiles.virtual_cache_mib, 1024u32)
+    std.test.assert_eq("textures and tiles", tiles.texture_pool_mib, 1560u32)
+    std.test.assert_eq("fewer tiles", limits_of("{\"rendering\":{\"virtualCacheMiB\":16}}").rendering.texture_pool_mib, 600u32)
+    // Larger maps bring the room to keep them, unless the project says how much
+    std.test.assert_eq("a larger sun map", limits_of("{\"rendering\":{\"sunShadow\":4096}}").rendering.shadow_pool_mib, 768u32)
+    let set = limits_of("{\"rendering\":{\"sunShadow\":4096,\"shadowPoolMiB\":500,\"texturePoolMiB\":40,\"virtualCacheMiB\":512}}").rendering
+    std.test.assert_eq("shadows as set", set.shadow_pool_mib, 500u32)
+    std.test.assert_eq("textures as set", set.texture_pool_mib, 40u32)
+}
+
+test "only a named level or a desktop profile fixes the level of graphics" {
+    for open in ["{}", "{\"profile\":\"web\"}", "{\"profile\":\"tactical\"}", "{\"target\":\"native\"}", "{\"rendering\":{\"gpuBudgetMiB\":2048}}"] {
+        std.test.assert_eq(open, named_in(open), "none")
+    }
+    std.test.assert_eq("desktop", named_in("{\"profile\":\"desktop\"}"), "high")
+    std.test.assert_eq("ultra", named_in("{\"profile\":\"ultra\"}"), "ultra")
+    std.test.assert_eq("both", named_in("{\"profile\":\"ultra\",\"rendering\":{\"tier\":\"standard\"}}"), "standard")
+    std.test.assert_eq("nothing", named_in("null"), "no budgets")
+}
+
+test "limits that make no sense are issues with the text of main" {
+    let cases: [(str, str); 16] = [
+        ("{\"profile\":\"bogus\"}", "unknown game.budgets.profile \"bogus\"; choose \"default\", \"unconstrained\", \"web\", \"tactical\", \"large\", \"desktop\", \"native\" or \"ultra\""),
+        ("{\"simulation\":{\"sdkSlots\":0}}", "game.budgets.simulation.sdkSlots must be in 1..=2147483647, got 0"),
+        ("{\"simulation\":{\"actorChanges\":2147483648}}", "game.budgets.simulation.actorChanges must be in 1..=2147483647, got 2147483648"),
+        ("{\"world\":{\"bodies\":0}}", "game.budgets.world.bodies must be in 1..=2147483647, got 0"),
+        ("{\"geometry\":{\"indices\":0}}", "game.budgets.geometry.indices must be in 1..=2147483647, got 0"),
+        ("{\"particles\":{\"slots\":0}}", "game.budgets.particles.slots must be in 1..=2147483647, got 0"),
+        ("{\"particles\":{\"slots\":100,\"perEmitter\":101}}", "game.budgets.particles.perEmitter (101) cannot exceed game.budgets.particles.slots (100)"),
+        ("{\"assets\":{\"maxFileBytes\":0}}", "game.budgets.assets.maxFileBytes must be in 1..=1099511627776, got 0"),
+        ("{\"assets\":{\"maxFileBytes\":1000,\"totalBytes\":500}}", "game.budgets.assets.totalBytes (500) cannot be smaller than maxFileBytes (1000)"),
+        ("{\"assets\":{\"maxAudioSeconds\":0}}", "game.budgets.assets.maxAudioSeconds must be in 1..=4294967295, got 0"),
+        ("{\"rendering\":{\"tier\":\"mega\"}}", "unknown game.budgets.rendering.tier \"mega\"; choose \"mobile\", \"compact\", \"standard\", \"high\" or \"ultra\""),
+        ("{\"rendering\":{\"sunShadow\":3000}}", "game.budgets.rendering.sunShadow must be a power of two in 256..=16384 (or 768 for mobile), got 3000"),
+        ("{\"rendering\":{\"localShadowAtlas\":256}}", "game.budgets.rendering.localShadowAtlas must be a power of two in 512..=16384 (or 768 for mobile), got 256"),
+        ("{\"rendering\":{\"gpuBudgetMiB\":16}}", "game.budgets.rendering.gpuBudgetMiB must be in 64..=131072, got 16"),
+        ("{\"rendering\":{\"cutIndices\":1}}", "game.budgets.rendering.cutIndices must be in 65536..=1073741823, got 1"),
+        ("{\"rendering\":{\"texturePoolMiB\":100000}}", "game.budgets.rendering.texturePoolMiB must be in 0..=65536, got 100000"),
+    ]
+    for (written, why) in cases {
+        std.test.assert_eq(written, limit_faults(written, ""), "game.budgets: ${why}\n")
+        // Nobody plays by half of them
+        assert read_limited(written, "").project.budgets() == ResolvedBudgets.default()
+    }
+}
+
+test "what is no limit is an issue at its place" {
+    std.test.assert_eq("a number", limit_faults("7", ""), "game.budgets: needs an object\n")
+    std.test.assert_eq("a target", limit_faults("{\"target\":\"moon\"}", ""), "game.budgets.target: needs one of any, web, native\n")
+    std.test.assert_eq("a text", limit_faults("{\"world\":{\"bodies\":\"many\"}}", ""), "game.budgets.world.bodies: needs a whole number from 0 to 9007199254740991\n")
+    std.test.assert_eq("below zero", limit_faults("{\"rendering\":{\"sunShadow\":-1}}", ""), "game.budgets.rendering.sunShadow: needs a whole number from 0 to 4294967295\n")
+    std.test.assert_eq("unknown", limit_faults("{\"world\":{\"actors\":5},\"memory\":1}", ""), "game.budgets.world.actors: unknown field\ngame.budgets.memory: unknown field\n")
+}
+
+test "a scene with more entities than its limit is an issue" {
+    let two = "{\"id\":\"a\",\"name\":\"A\",\"components\":{}},{\"id\":\"b\",\"name\":\"B\",\"components\":{}}"
+    std.test.assert_eq("as many as allowed", limit_faults("{\"world\":{\"entities\":2}}", two), "")
+    std.test.assert_eq("one too many", limit_faults("{\"world\":{\"entities\":1}}", two), "scene: Too many entities: 2 exceeds configured limit 1 (raise game.budgets.world.entities)\n")
+}
+
+test "a copy of a project keeps every limit, and another limit starts it anew" {
+    let text = "{\"profile\":\"web\",\"simulation\":{\"actorChanges\":9},\"world\":{\"pairs\":8},\"geometry\":{\"indices\":7},\"particles\":{\"emitters\":6},\"assets\":{\"maxAssets\":5},\"rendering\":{\"cutIndices\":70000}}"
+    let old = read_limited(text, "").project
+    let same = old.clone_project()
+    assert same.budgets() == old.budgets()
+    assert Rearranged.between(old, same) is .Some(_)
+    let b = old.clone_project()
+    b.game.budgets = .Some(Budgets.default())
+    assert Rearranged.between(old, b) is .None
+}

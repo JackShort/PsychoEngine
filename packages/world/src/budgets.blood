@@ -96,7 +96,7 @@ pub fn RenderTier.parse(name: str) -> Result<RenderTier, str> {
     if name == "standard" { return .Ok(.Standard) }
     if name == "high" { return .Ok(.High) }
     if name == "ultra" { return .Ok(.Ultra) }
-    .Err("unknown game.budgets.rendering.tier")
+    .Err("unknown game.budgets.rendering.tier \"${name}\"; choose \"mobile\", \"compact\", \"standard\", \"high\" or \"ultra\"")
 }
 
 @derive(Copy, Eq, Show)
@@ -179,16 +179,17 @@ pub struct ResolvedSimulationBudgets {
     pub actor_changes: u64
 }
 
+/// Whether nothing limits the receivers and the changes of a tick.
 pub fn ResolvedSimulationBudgets.is_unconstrained(s: ResolvedSimulationBudgets) -> bool {
-    s.sdk_slots == UNLIMITED_COUNT
-        && s.receiving_actors == UNLIMITED_COUNT
-        && s.actor_changes == UNLIMITED_COUNT
+    s.receiving_actors >= UNLIMITED_COUNT && s.actor_changes >= UNLIMITED_COUNT
 }
 
+/// How much more than in a browser a script may use: 1 for the limits of `web`, more for larger ones.
 pub fn ResolvedSimulationBudgets.vm_scale(s: ResolvedSimulationBudgets) -> u32 {
-    if s.is_unconstrained() { return 16u32 }
-    let ratio: u64 = (s.sdk_slots + DEFAULT_SDK_SLOTS - 1u64) / DEFAULT_SDK_SLOTS
-    if ratio < 1u64 { 1u32 } else if ratio > 16u64 { 16u32 } else { ratio.to_u32() }
+    if s.is_unconstrained() { return 64u32 }
+    let most = if s.receiving_actors > s.actor_changes { s.receiving_actors } else { s.actor_changes }
+    let times: u64 = (most + DEFAULT_ACTOR_CHANGES - 1u64) / DEFAULT_ACTOR_CHANGES
+    if times < 1u64 { 1u32 } else if times > 64u64 { 64u32 } else { times.to_u32() }
 }
 
 @derive(Copy, Eq, Show)
@@ -199,13 +200,42 @@ pub struct ResolvedWorldBudgets {
 }
 
 @derive(Copy, Eq, Show)
+pub struct ResolvedGeometryBudgets {
+    pub vertices: u64
+    pub indices: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedParticleBudgets {
+    pub emitters: u64
+    pub slots: u32
+    pub per_emitter: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedAssetBudgets {
+    pub max_file_bytes: u64
+    pub total_bytes: u64
+    pub max_assets: u64
+    pub max_audio_files: u64
+    pub max_audio_decoded_bytes: u64
+    pub max_audio_file_bytes: u64
+    pub max_audio_stream_bytes: u64
+    pub max_audio_seconds: u64
+}
+
+@derive(Copy, Eq, Show)
 pub struct ResolvedBudgets {
     pub target: BudgetTarget
     pub simulation: ResolvedSimulationBudgets
     pub world: ResolvedWorldBudgets
+    pub geometry: ResolvedGeometryBudgets
+    pub particles: ResolvedParticleBudgets
+    pub assets: ResolvedAssetBudgets
     pub rendering: ResolvedRenderingBudgets
 }
 
+/// Without a word of the project nothing is limited but by the hardware.
 pub fn ResolvedBudgets.default() -> ResolvedBudgets {
     ResolvedBudgets {
         target: .Any
@@ -219,10 +249,23 @@ pub fn ResolvedBudgets.default() -> ResolvedBudgets {
             bodies: UNLIMITED_COUNT
             pairs: .None
         }
+        geometry: ResolvedGeometryBudgets { vertices: UNLIMITED_COUNT, indices: UNLIMITED_COUNT }
+        particles: ResolvedParticleBudgets { emitters: UNLIMITED_COUNT, slots: UNLIMITED_U32, per_emitter: UNLIMITED_U32 }
+        assets: ResolvedAssetBudgets {
+            max_file_bytes: UNLIMITED_BYTES
+            total_bytes: UNLIMITED_BYTES
+            max_assets: UNLIMITED_COUNT
+            max_audio_files: UNLIMITED_COUNT
+            max_audio_decoded_bytes: UNLIMITED_BYTES
+            max_audio_file_bytes: UNLIMITED_BYTES
+            max_audio_stream_bytes: UNLIMITED_BYTES
+            max_audio_seconds: UNLIMITED_SECONDS
+        }
         rendering: RenderTier.Standard.defaults()
     }
 }
 
+/// What a browser takes for sure (`profile` or `target` `"web"`).
 pub fn ResolvedBudgets.web() -> ResolvedBudgets {
     ResolvedBudgets {
         target: .Web
@@ -234,51 +277,262 @@ pub fn ResolvedBudgets.web() -> ResolvedBudgets {
         world: ResolvedWorldBudgets {
             entities: DEFAULT_WORLD_ENTITIES
             bodies: DEFAULT_WORLD_BODIES
-            pairs: .Some(DEFAULT_WORLD_PAIRS)
+            pairs: .None
         }
-        rendering: RenderTier.Compact.defaults()
+        geometry: ResolvedGeometryBudgets { vertices: DEFAULT_GEOMETRY_VERTICES, indices: DEFAULT_GEOMETRY_INDICES }
+        particles: ResolvedParticleBudgets {
+            emitters: DEFAULT_PARTICLE_EMITTERS
+            slots: DEFAULT_PARTICLE_SLOTS
+            per_emitter: DEFAULT_PARTICLE_PER_EMITTER
+        }
+        assets: ResolvedAssetBudgets {
+            max_file_bytes: DEFAULT_ASSET_MAX_FILE_BYTES
+            total_bytes: DEFAULT_ASSET_TOTAL_BYTES
+            max_assets: DEFAULT_ASSET_MAX_COUNT
+            max_audio_files: DEFAULT_AUDIO_MAX_FILES
+            max_audio_decoded_bytes: DEFAULT_AUDIO_MAX_DECODED_BYTES
+            max_audio_file_bytes: DEFAULT_AUDIO_MAX_FILE_BYTES
+            max_audio_stream_bytes: DEFAULT_AUDIO_MAX_STREAM_BYTES
+            max_audio_seconds: DEFAULT_AUDIO_MAX_SECONDS
+        }
+        rendering: RenderTier.Standard.defaults()
     }
 }
 
+/// The limits behind a name in `game.budgets.profile`.
+pub fn ResolvedBudgets.profile(name: str) -> Result<ResolvedBudgets, str> {
+    if name == "default" || name == "unconstrained" { return .Ok(ResolvedBudgets.default()) }
+    if name == "web" { return .Ok(ResolvedBudgets.web()) }
+    if name == "tactical" || name == "large" {
+        let out = ResolvedBudgets.web()
+        out.simulation.sdk_slots = MAX_SDK_SLOTS
+        out.simulation.receiving_actors = MAX_RECEIVING_ACTORS
+        out.simulation.actor_changes = MAX_ACTOR_CHANGES
+        out.geometry.vertices = MAX_GEOMETRY_VERTICES
+        out.geometry.indices = MAX_GEOMETRY_INDICES
+        out.particles.emitters = 512u64
+        return .Ok(out)
+    }
+    if name == "desktop" || name == "native" || name == "ultra" {
+        let out = ResolvedBudgets.default()
+        out.target = .Native
+        out.rendering = if name == "ultra" { RenderTier.Ultra.defaults() } else { RenderTier.High.defaults() }
+        return .Ok(out)
+    }
+    .Err("unknown game.budgets.profile \"${name}\"; choose \"default\", \"unconstrained\", \"web\", \"tactical\", \"large\", \"desktop\", \"native\" or \"ultra\"")
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimulationBudgets {
+    pub sdk_slots: Option<u64>
+    pub receiving_actors: Option<u64>
+    pub actor_changes: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldBudgets {
+    pub entities: Option<u64>
+    pub bodies: Option<u64>
+    /// Pairs of bodies that may overlap in one tick
+    pub pairs: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GeometryBudgets {
+    pub vertices: Option<u64>
+    pub indices: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParticleBudgets {
+    pub emitters: Option<u64>
+    pub slots: Option<u32>
+    pub per_emitter: Option<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AssetBudgets {
+    pub max_file_bytes: Option<u64>
+    pub total_bytes: Option<u64>
+    pub max_assets: Option<u64>
+    pub max_audio_files: Option<u64>
+    pub max_audio_decoded_bytes: Option<u64>
+    pub max_audio_file_bytes: Option<u64>
+    pub max_audio_stream_bytes: Option<u64>
+    pub max_audio_seconds: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderingBudgets {
+    pub tier: Option<RenderTier>
+    pub sun_shadow: Option<u32>
+    pub local_shadow_atlas: Option<u32>
+    pub virtual_cache_mib: Option<u32>
+    pub texture_pool_mib: Option<u32>
+    pub geometry_pool_mib: Option<u32>
+    pub shadow_pool_mib: Option<u32>
+    pub cut_indices: Option<u32>
+    pub gpu_budget_mib: Option<u32>
+}
+
+/// What a project says itself in `game.budgets`. Everything may be left out.
+/// The entities, the bodies and their pairs are held to it, and the renderer takes `rendering`.
+/// The rest is checked and waits for its part of the engine: files, sounds, particles and actors
+/// of the SDK cannot be played yet, and nobody counts receivers, changes and vertices.
 pub struct Budgets {
     pub target: Option<BudgetTarget>
     pub profile: Option<str>
-    pub sdk_slots: Option<u64>
-    pub entities: Option<u64>
-    pub bodies: Option<u64>
-    pub pairs: Option<u64>
-    pub render_tier: Option<RenderTier>
+    pub simulation: SimulationBudgets
+    pub world: WorldBudgets
+    pub geometry: GeometryBudgets
+    pub particles: ParticleBudgets
+    pub assets: AssetBudgets
+    pub rendering: RenderingBudgets
 }
 
 pub fn Budgets.default() -> Budgets {
     Budgets {
         target: .None
         profile: .None
-        sdk_slots: .None
-        entities: .None
-        bodies: .None
-        pairs: .None
-        render_tier: .None
+        simulation: SimulationBudgets { sdk_slots: .None, receiving_actors: .None, actor_changes: .None }
+        world: WorldBudgets { entities: .None, bodies: .None, pairs: .None }
+        geometry: GeometryBudgets { vertices: .None, indices: .None }
+        particles: ParticleBudgets { emitters: .None, slots: .None, per_emitter: .None }
+        assets: AssetBudgets {
+            max_file_bytes: .None
+            total_bytes: .None
+            max_assets: .None
+            max_audio_files: .None
+            max_audio_decoded_bytes: .None
+            max_audio_file_bytes: .None
+            max_audio_stream_bytes: .None
+            max_audio_seconds: .None
+        }
+        rendering: RenderingBudgets {
+            tier: .None
+            sun_shadow: .None
+            local_shadow_atlas: .None
+            virtual_cache_mib: .None
+            texture_pool_mib: .None
+            geometry_pool_mib: .None
+            shadow_pool_mib: .None
+            cut_indices: .None
+            gpu_budget_mib: .None
+        }
     }
 }
 
-pub fn Budgets.resolve(b: Budgets) -> ResolvedBudgets {
-    let base = match b.profile {
-        .Some(p) => {
-            if p == "web" { ResolvedBudgets.web() } else { ResolvedBudgets.default() }
-        }
-        .None => match b.target {
-            .Some(.Web) => ResolvedBudgets.web()
-            _ => ResolvedBudgets.default()
-        }
+pub fn Budgets.clone_budgets(b: Budgets) -> Budgets {
+    Budgets {
+        target: b.target
+        profile: match b.profile { .Some(p) => .Some(p.clone()), .None => .None }
+        simulation: b.simulation
+        world: b.world
+        geometry: b.geometry
+        particles: b.particles
+        assets: b.assets
+        rendering: b.rendering
     }
-    if b.target is .Some(t) { base.target = t }
-    if b.sdk_slots is .Some(v) { base.simulation.sdk_slots = v }
-    if b.entities is .Some(v) { base.world.entities = v }
-    if b.bodies is .Some(v) { base.world.bodies = v }
-    if b.pairs is .Some(v) { base.world.pairs = .Some(v) }
-    if b.render_tier is .Some(rt) { base.rendering = rt.defaults() }
-    base
+}
+
+/// The level of graphics that the project names, itself or through a profile for desktops. Without
+/// one the card decides: limits for the web or one raised limit do not ask for a level.
+pub fn Budgets.named_tier(b: Budgets) -> Option<RenderTier> {
+    if b.rendering.tier is .Some(t) { return .Some(t) }
+    let .Some(p) = b.profile else { return .None }
+    if p == "desktop" || p == "native" { return .Some(.High) }
+    if p == "ultra" { return .Some(.Ultra) }
+    .None
+}
+
+priv fn limit_within(field: str, v: u64, lo: u64, hi: u64) -> Result<u64, str> {
+    if v < lo || v > hi { return .Err("game.budgets.${field} must be in ${lo}..=${hi}, got ${v}") }
+    .Ok(v)
+}
+
+priv fn in_range_u32(field: str, v: u32, lo: u32, hi: u32) -> Result<u32, str> {
+    if v < lo || v > hi { return .Err("game.budgets.${field} must be in ${lo}..=${hi}, got ${v}") }
+    .Ok(v)
+}
+
+/// The side of a shadow map
+priv fn shadow_edge(field: str, v: u32, lo: u32, hi: u32) -> Result<u32, str> {
+    if v < lo || v > hi || (v != 768u32 && (v & (v - 1u32)) != 0u32) {
+        return .Err("game.budgets.${field} must be a power of two in ${lo}..=${hi} (or 768 for mobile), got ${v}")
+    }
+    .Ok(v)
+}
+
+/// The limits that hold: those of the profile, with the project's own numbers over them.
+pub fn Budgets.resolve(b: Budgets) -> Result<ResolvedBudgets, str> {
+    let out = ResolvedBudgets.default()
+    if b.profile is .Some(name) {
+        out = ResolvedBudgets.profile(name)?
+    } else if b.target == .Some(BudgetTarget.Web) {
+        out = ResolvedBudgets.web()
+    }
+    if b.target is .Some(t) { out.target = t }
+
+    let sim = b.simulation
+    if sim.sdk_slots is .Some(v) { out.simulation.sdk_slots = limit_within("simulation.sdkSlots", v, 1u64, SAFE_MAX_COUNT)? }
+    if sim.receiving_actors is .Some(v) { out.simulation.receiving_actors = limit_within("simulation.receivingActors", v, 1u64, SAFE_MAX_COUNT)? }
+    if sim.actor_changes is .Some(v) { out.simulation.actor_changes = limit_within("simulation.actorChanges", v, 1u64, SAFE_MAX_COUNT)? }
+
+    let w = b.world
+    if w.entities is .Some(v) { out.world.entities = limit_within("world.entities", v, 1u64, SAFE_MAX_COUNT)? }
+    if w.bodies is .Some(v) { out.world.bodies = limit_within("world.bodies", v, 1u64, SAFE_MAX_COUNT)? }
+    if w.pairs is .Some(v) { out.world.pairs = .Some(limit_within("world.pairs", v, 1u64, SAFE_MAX_COUNT)?) }
+
+    let g = b.geometry
+    if g.vertices is .Some(v) { out.geometry.vertices = limit_within("geometry.vertices", v, 1u64, SAFE_MAX_COUNT)? }
+    if g.indices is .Some(v) { out.geometry.indices = limit_within("geometry.indices", v, 1u64, SAFE_MAX_COUNT)? }
+
+    let p = b.particles
+    if p.emitters is .Some(v) { out.particles.emitters = limit_within("particles.emitters", v, 1u64, SAFE_MAX_COUNT)? }
+    if p.slots is .Some(v) { out.particles.slots = in_range_u32("particles.slots", v, 1u32, SAFE_MAX_U32)? }
+    if p.per_emitter is .Some(v) { out.particles.per_emitter = in_range_u32("particles.perEmitter", v, 1u32, SAFE_MAX_U32)? }
+    if out.particles.per_emitter > out.particles.slots {
+        if p.per_emitter is .Some(_) {
+            return .Err("game.budgets.particles.perEmitter (${out.particles.per_emitter}) cannot exceed game.budgets.particles.slots (${out.particles.slots})")
+        }
+        out.particles.per_emitter = out.particles.slots
+    }
+
+    let a = b.assets
+    if a.max_file_bytes is .Some(v) { out.assets.max_file_bytes = limit_within("assets.maxFileBytes", v, 1u64, SAFE_MAX_BYTES)? }
+    if a.total_bytes is .Some(v) { out.assets.total_bytes = limit_within("assets.totalBytes", v, 1u64, SAFE_MAX_BYTES)? }
+    if out.assets.total_bytes < out.assets.max_file_bytes {
+        if a.total_bytes is .Some(_) {
+            return .Err("game.budgets.assets.totalBytes (${out.assets.total_bytes}) cannot be smaller than maxFileBytes (${out.assets.max_file_bytes})")
+        }
+        out.assets.total_bytes = out.assets.max_file_bytes
+    }
+    if a.max_assets is .Some(v) { out.assets.max_assets = limit_within("assets.maxAssets", v, 1u64, SAFE_MAX_COUNT)? }
+    if a.max_audio_files is .Some(v) { out.assets.max_audio_files = limit_within("assets.maxAudioFiles", v, 1u64, SAFE_MAX_COUNT)? }
+    if a.max_audio_decoded_bytes is .Some(v) { out.assets.max_audio_decoded_bytes = limit_within("assets.maxAudioDecodedBytes", v, 1u64, SAFE_MAX_BYTES)? }
+    if a.max_audio_file_bytes is .Some(v) { out.assets.max_audio_file_bytes = limit_within("assets.maxAudioFileBytes", v, 1u64, SAFE_MAX_BYTES)? }
+    if a.max_audio_stream_bytes is .Some(v) { out.assets.max_audio_stream_bytes = limit_within("assets.maxAudioStreamBytes", v, 1u64, SAFE_MAX_BYTES)? }
+    if a.max_audio_seconds is .Some(v) { out.assets.max_audio_seconds = limit_within("assets.maxAudioSeconds", v, 1u64, SAFE_MAX_SECONDS)? }
+
+    let r = b.rendering
+    if r.tier is .Some(t) { out.rendering = t.defaults() }
+    if r.sun_shadow is .Some(v) { out.rendering.sun_shadow = shadow_edge("rendering.sunShadow", v, 256u32, 16384u32)? }
+    if r.local_shadow_atlas is .Some(v) { out.rendering.local_shadow_atlas = shadow_edge("rendering.localShadowAtlas", v, 512u32, 16384u32)? }
+    if r.virtual_cache_mib is .Some(v) {
+        out.rendering.virtual_cache_mib = in_range_u32("rendering.virtualCacheMiB", v, 0u32, 16384u32)?
+        // Who asks for a larger tile cache keeps the rest of the texture pool beside it
+        let usual = out.rendering.tier.defaults().virtual_cache_mib
+        if v > usual { out.rendering.texture_pool_mib += v - usual }
+    }
+    if r.texture_pool_mib is .Some(v) { out.rendering.texture_pool_mib = in_range_u32("rendering.texturePoolMiB", v, 0u32, 65536u32)? }
+    if !(r.sun_shadow is .None) || !(r.local_shadow_atlas is .None) {
+        out.rendering.shadow_pool_mib = shadow_pool_mib(out.rendering.sun_shadow, out.rendering.local_shadow_atlas)
+    }
+    if r.shadow_pool_mib is .Some(v) { out.rendering.shadow_pool_mib = in_range_u32("rendering.shadowPoolMiB", v, 1u32, 65536u32)? }
+    if r.geometry_pool_mib is .Some(v) { out.rendering.geometry_pool_mib = in_range_u32("rendering.geometryPoolMiB", v, 1u32, 65536u32)? }
+    if r.cut_indices is .Some(v) { out.rendering.cut_indices = in_range_u32("rendering.cutIndices", v, 65536u32, 1073741823u32)? }
+    if r.gpu_budget_mib is .Some(v) { out.rendering.gpu_budget_mib = in_range_u32("rendering.gpuBudgetMiB", v, 64u32, 131072u32)? }
+    .Ok(out)
 }
 
 /// Live runtime budget telemetry matching `crates/world/src/budgets.rs::BudgetTelemetry` (`eb89a7473`).
