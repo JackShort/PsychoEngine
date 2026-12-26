@@ -1,0 +1,127 @@
+/// The models of the instance lists, from what a file or a catalogue says of them and from their meshes.
+///
+/// `DrawModel.of_model` needs no mesh. The meshes come later, in any order and more than once: `place`
+/// takes the one that is always there and `refine` the finer one. Who loads them keeps the buffers and says
+/// where in them each lies. To let one go, set `base` or `loaded` to `.None`. After each of these the
+/// lists have to `forget`.
+///
+/// Port of `Volume` in `crates/render/src/visual.rs` and of `visual_pages.rs`.
+namespace pe_render
+
+/// Corners below this alpha are holes to the shaders, see `coverage_test` in main.wgsl.
+priv const HOLE_ALPHA: u8 = 2u8
+
+/// What a model is before any of its meshes is there. `single` has for each piece whether one joint alone
+/// carries each of its triangles, as a catalogue knows it. For others see `carried_by_one`.
+pub fn DrawModel.of_model(m: art.Model, single: [bool]) -> DrawModel {
+    let pieces = Vec.with_capacity<ModelPiece>(m.pieces.len())
+    for i in 0u64..m.pieces.len() {
+        let p: view art.Piece = m.pieces[i]
+        pieces.push(ModelPiece {
+            first: p.first, count: p.count, rest: PieceBounds { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }
+            wind: p.material.wind, skinned: !(p.skin is .None), one_joint: i < single.len() && single[i], posed: piece_poses(p)
+            hair: match p.tress { .Some(t) => match t { .Cards => .Cards, .Strands => .Strands }, .None => .None }
+        })
+    }
+    let steps = Vec.with_capacity<ModelStep>(m.steps.len())
+    for i in 0u64..m.steps.len() { steps.push(ModelStep { below: m.steps[i].below, ranges: m.steps[i].ranges.clone() }) }
+    DrawModel {
+        pieces: move pieces, glass: [], steps: move steps, rigged: !m.rig.is_empty(), strand_pixels: m.strand_pixels, leaves: !(m.page is .None)
+        detail: match m.detail { .Some(d) => .Some(ModelDetail { page: d.page, threshold: d.threshold, ranges: d.ranges.clone() }), .None => .None }
+    }
+}
+
+/// Where the pieces of a model lie in the indices of its own mesh.
+pub fn own_ranges(m: art.Model) -> Vec<[u32; 2]> { [[m.pieces[i].first, m.pieces[i].count] for i in 0u64..m.pieces.len()] }
+
+/// Whether some piece of this material lets light through.
+@inline
+priv fn lets_through(f: art.Finish) -> bool { match f.shading { .Some(s) => s.transmission() > 0.0f32, .None => false } }
+
+priv fn DrawModel.look_for_holes(mut d: DrawModel, piece: u64, s: art.VisualStream, range: [u32; 2]) {
+    if d.pieces[piece].low_alpha { return }
+    for i in range[0u64].to_u64()..range[0u64].to_u64() + range[1u64].to_u64() {
+        if s.vertices[s.indices[i].to_u64()].color[3u64] < HOLE_ALPHA { d.pieces[piece].low_alpha = true; return }
+    }
+}
+
+/// The mesh that is always there has come in. `ranges` say where each piece lies among the indices of `s`,
+/// and `first` where the indices of the model begin in the whole buffer. `glass` has for each piece whether
+/// the scene draws it as glass, see `SceneCast.glass`.
+///
+/// Glass draws its parts from far to near, for which the triangles of each have to lie together. If they do
+/// not, this gives them in their order, to be written `room` indices after the first of the model. A mesh
+/// that comes and goes has no such room: with none, the piece draws as one.
+pub fn DrawModel.place(mut d: DrawModel, m: art.Model, s: art.VisualStream, ranges: [[u32; 2]], first: u32, glass: [bool], room: Option<u32>) -> Vec<u32> {
+    let more: Vec<u32> = []
+    for i in 0u64..d.pieces.len() {
+        let own = lets_through(m.pieces[i].material)
+        let indices = s.indices[ranges[i][0u64].to_u64()..ranges[i][0u64].to_u64() + ranges[i][1u64].to_u64()]
+        if own && d.pieces[i].depth is .None { d.pieces[i].depth = GlassDepth.measure(s.vertices, indices) }
+        d.look_for_holes(i, s, ranges[i])
+        // Its finer mesh may be no pane.
+        if !(own || i < glass.len() && glass[i]) || !(d.loaded is .None) || d.pieces[i].parts[1u64] > d.pieces[i].parts[0u64] { continue }
+        if d.pieces[i].panes is .None { d.pieces[i].panes = GlassPanes.find(s.vertices, indices) }
+        let .Some(split) = glass_parts(s.vertices, indices) else { continue }
+        let (parts, order) = move split
+        let at = d.pieces[i].first
+        if !order.is_empty() {
+            let .Some(r) = room else { continue }
+            at = r + more.len().to_u32()
+            for k in order { more.push(k) }
+        }
+        let from = d.glass.len().to_u32()
+        for p in parts { d.glass.push(GlassPart { first: p.first + at, ..p }) }
+        d.pieces[i].parts = [from, d.glass.len().to_u32()]
+    }
+    d.base = .Some(first)
+    more
+}
+
+/// The finer mesh has come in. `ranges` say where its finest level lies among the indices of `s`, and
+/// `first` where its indices begin in the whole buffer.
+pub fn DrawModel.refine(mut d: DrawModel, s: art.VisualStream, ranges: [[u32; 2]], first: u32) {
+    for i in 0u64..d.pieces.len() {
+        d.look_for_holes(i, s, ranges[i])
+        // Whether it is a pane was found out from the other mesh.
+        d.pieces[i].panes = .None
+    }
+    d.loaded = .Some(first)
+}
+
+/// Whether one joint alone carries each triangle of a piece, in all its meshes. `fine` is the mesh of the
+/// finer levels, for a model that has these.
+pub fn carried_by_one(m: art.Model, piece: u64, base: art.VisualStream, fine: Option<view art.VisualStream>) -> bool {
+    if m.pieces[piece].skin is .None || !one_joint_holds(base, [m.pieces[piece].first, m.pieces[piece].count]) { return false }
+    let .Some(d) = m.detail else { return true }
+    let .Some(s) = fine else { return false }
+    if !one_joint_holds(s, d.ranges[piece]) { return false }
+    for i in 0u64..m.steps.len() { if !one_joint_holds(s, m.steps[i].ranges[piece]) { return false } }
+    true
+}
+
+priv fn one_joint_holds(s: art.VisualStream, range: [u32; 2]) -> bool {
+    let first = range[0u64].to_u64()
+    if first + range[1u64].to_u64() > s.indices.len() { return false }
+    for t in 0u64..range[1u64].to_u64() / 3u64 {
+        let lead = s.vertices[s.indices[first + t * 3u64].to_u64()].joints[0u64]
+        for k in 0u64..3u64 {
+            let v = s.vertices[s.indices[first + t * 3u64 + k].to_u64()]
+            if v.weights[0u64] != 255u8 || v.joints[0u64] != lead { return false }
+        }
+    }
+    true
+}
+
+/// For each model and each of its pieces, whether some actor of the scene draws it as glass.
+pub fn SceneCast.glass(c: SceneCast, models: [ShownModel]) -> Vec<Vec<bool>> {
+    let out = [Vec.filled<bool>(models[k].model.pieces.len(), false) for k in 0u64..models.len()]
+    for i in 0u64..c.actors.len() {
+        for k in 0u64..c.actors[i].parts.len() {
+            let part: view ActorPart = c.actors[i].parts[k]
+            let count = out[part.model.to_u64()].len()
+            for n in 0u64..part.paints.len() { if part.paints[n].transmission > 0.0f32 { out[part.model.to_u64()][n % count] = true } }
+        }
+    }
+    out
+}

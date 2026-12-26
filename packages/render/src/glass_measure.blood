@@ -1,0 +1,357 @@
+/// What the mesh of a piece of glass says about it: how deep the glass is, whether it is a thin pane,
+/// and which of its triangles hang together.
+///
+/// Port of `glass.rs`, `pane.rs` and `bodies.rs` in `crates/art/src/visual`.
+namespace pe_render
+
+/// Rays along each axis. Their median ignores rims and small knobs.
+priv const GLASS_RAYS: u64 = 15u64
+/// How far beside a triangle a ray still meets it, so that one through a shared edge finds either.
+priv const GLASS_EDGE: f32 = 1.0e-5f32
+/// Triangles that a mesh may have before nobody looks for a pane or for parts in it.
+priv const GLASS_MOST: u64 = 20_000u64
+/// Each part is a draw of its own, so a mesh with more of them stays whole.
+priv const GLASS_PARTS: u64 = 32u64
+/// The normals of the broad sides of a pane stand along its axis at least by this cosine
+/// (`PANE_SIDE` in main.wgsl).
+priv const GLASS_SIDE: f32 = 0.9f32
+
+/// A box around triangles. With a count they begin at `first`. Without, the node that follows it and the
+/// one at `first` divide them.
+@derive(Copy)
+priv struct GlassNode {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    first: u32
+    count: u32
+}
+
+/// Finds the first triangle on a ray.
+struct GlassTree {
+    nodes: Vec<GlassNode>
+    triangles: Vec<[pe_math.Vec3; 3]>
+}
+
+fn GlassTree.new(move triangles: Vec<[pe_math.Vec3; 3]>) -> GlassTree {
+    let t = GlassTree { nodes: [], triangles: move triangles }
+    let all = t.triangles.len()
+    if all > 0u64 { t.split(0u64, all) }
+    t
+}
+
+priv fn GlassTree.split(mut t: GlassTree, first: u64, count: u64) {
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(std.f32.MIN))
+    for i in first..first + count {
+        for p in t.triangles[i] {
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    let at = t.nodes.len()
+    t.nodes.push(GlassNode { lo, hi, first: first.to_u32(), count: count.to_u32() })
+    if count <= 4u64 { return }
+    let size = hi.sub(lo)
+    let axis = if size.x >= size.y && size.x >= size.z { 0u64 } else if size.y >= size.z { 1u64 } else { 2u64 }
+    let order: Vec<(f32, u32)> = Vec.with_capacity<(f32, u32)>(count)
+    for i in first..first + count {
+        let c = t.triangles[i]
+        order.push((c[0u64].to_array()[axis] + c[1u64].to_array()[axis] + c[2u64].to_array()[axis], i.to_u32()))
+    }
+    order.sort_by(|a, b| art.total_order(a.0).cmp(art.total_order(b.0)))
+    let sorted = [t.triangles[order[k].1.to_u64()] for k in 0u64..count]
+    for k in 0u64..count { t.triangles[first + k] = sorted[k] }
+    let half = count / 2u64
+    t.split(first, half)
+    let right = t.nodes.len()
+    t.split(first + half, count - half)
+    t.nodes[at].first = right.to_u32()
+    t.nodes[at].count = 0u32
+}
+
+/// How far it is along the ray to the nearest triangle between `near` and `far`, or `far`.
+fn GlassTree.nearest(t: GlassTree, origin: pe_math.Vec3, direction: pe_math.Vec3, near: f32, far: f32) -> f32 {
+    if t.nodes.is_empty() { return far }
+    let (o, d) = (origin.to_array(), direction.to_array())
+    let best = far
+    let stack: [u32; 64] = [0u32; 64]
+    let top = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let index = stack[top]
+        let node = t.nodes[index.to_u64()]
+        let (lo, hi) = (node.lo.to_array(), node.hi.to_array())
+        let (enter, exit) = (near, best)
+        for k in 0u64..3u64 {
+            let by = 1.0f32 / d[k]
+            let (a, b) = ((lo[k] - o[k]) * by, (hi[k] - o[k]) * by)
+            // A ray along a side of the box divides zero by zero. Then this axis says nothing.
+            if a != a || b != b { continue }
+            enter = pe_math.f32_max(enter, pe_math.f32_min(a, b))
+            exit = pe_math.f32_min(exit, pe_math.f32_max(a, b))
+        }
+        if enter > exit { continue }
+        if node.count == 0u32 {
+            // Halves of halves never come so deep that the stack ends.
+            stack[top] = node.first
+            stack[top + 1u64] = index + 1u32
+            top += 2u64
+            continue
+        }
+        for i in node.first.to_u64()..node.first.to_u64() + node.count.to_u64() {
+            let c = t.triangles[i]
+            let (e1, e2) = (c[1u64].sub(c[0u64]), c[2u64].sub(c[0u64]))
+            let p = direction.cross(e2)
+            let det = e1.dot(p)
+            if std.f32.abs(det) < 1.0e-20f32 { continue }
+            let s = origin.sub(c[0u64])
+            let u = s.dot(p) / det
+            let q = s.cross(e1)
+            let v = direction.dot(q) / det
+            if u < -GLASS_EDGE || v < -GLASS_EDGE || u + v > 1.0f32 + GLASS_EDGE { continue }
+            let hit = e2.dot(q) / det
+            if hit > near && hit < best { best = hit }
+        }
+    }
+    best
+}
+
+@inline
+priv fn glass_normal(v: art.ModelVertex) -> pe_math.Vec3 {
+    pe_math.vec3(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32())
+}
+
+/// The corners that the indices name, or none if one of them is not there or is no place.
+priv fn glass_corners(vertices: [art.ModelVertex], indices: [u32]) -> Option<Vec<pe_math.Vec3>> {
+    let out = Vec.with_capacity<pe_math.Vec3>(indices.len())
+    for i in indices {
+        if i.to_u64() >= vertices.len() { return .None }
+        let at = pe_math.Vec3.from_array(vertices[i.to_u64()].pos)
+        if !at.is_finite() { return .None }
+        out.push(at)
+    }
+    .Some(out)
+}
+
+/// Measures how deep the glass is. The bounds of a mesh say little: the panes of a lantern, or the walls
+/// of a bottle, are one mesh with a room of air in it. None without a face to start from.
+pub fn GlassDepth.measure(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassDepth> {
+    let .Some(corners) = glass_corners(vertices, indices) else { return .None }
+    // For the faces along each axis the middle, the way out and the area.
+    let faces: Vec<Vec<(pe_math.Vec3, pe_math.Vec3, f32)>> = [[], [], []]
+    let triangles: Vec<[pe_math.Vec3; 3]> = []
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(std.f32.MIN))
+    for t in 0u64..corners.len() / 3u64 {
+        let p = [corners[t * 3u64], corners[t * 3u64 + 1u64], corners[t * 3u64 + 2u64]]
+        let across = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64]))
+        let area = across.length() * 0.5f32
+        if !(area > 0.0f32 && std.f32.is_finite(area)) { continue }
+        // The winding may face either way. The normals face outward.
+        let outward = pe_math.Vec3.zero()
+        for k in 0u64..3u64 { outward = outward.add(glass_normal(vertices[indices[t * 3u64 + k].to_u64()])) }
+        let normal = across.normalize().scale(if across.dot(outward) < 0.0f32 { -1.0f32 } else { 1.0f32 })
+        let size = normal.abs()
+        let axis = if size.x >= size.y && size.x >= size.z { 0u64 } else if size.y >= size.z { 1u64 } else { 2u64 }
+        faces[axis].push((p[0u64].add(p[1u64]).add(p[2u64]).div(pe_math.Vec3.splat(3.0f32)), normal, area))
+        for c in p {
+            lo = lo.min(c)
+            hi = hi.max(c)
+        }
+        triangles.push(p)
+    }
+    if triangles.is_empty() { return .None }
+    let tree = GlassTree.new(move triangles)
+    let far = hi.sub(lo).length() * 1.01f32
+    let out = GlassDepth { sides: [[0.0f32; 2]; 3] }
+    for axis in 0u64..3u64 {
+        let area = 0.0f32
+        for f in faces[axis] { area += f.2 }
+        let depths = Vec.with_capacity<f32>(GLASS_RAYS)
+        let (passed, next) = (0.0f32, 0u64)
+        for f in faces[axis] {
+            passed += f.2
+            while next < GLASS_RAYS && (next.to_f32() + 0.5f32) / GLASS_RAYS.to_f32() * area <= passed {
+                let depth = tree.nearest(f.0, f.1.neg(), far * 1.0e-5f32, far)
+                // A sheet without a back has no depth of its own.
+                depths.push(if depth < far { depth } else { 0.0f32 })
+                next += 1u64
+            }
+        }
+        depths.sort_by(|a, b| art.total_order(a).cmp(art.total_order(b)))
+        out.sides[axis] = [if depths.is_empty() { 0.0f32 } else { depths[depths.len() / 2u64] }, area]
+    }
+    .Some(out)
+}
+
+/// The axes across which a closed mesh has two flat rectangles. A unit box has all three, and its scale
+/// decides whether one pair makes it a pane. None when it is no pane at any scale.
+pub fn GlassPanes.find(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassPanes> {
+    if indices.is_empty() || indices.len() / 3u64 > GLASS_MOST { return .None }
+    let .Some(corners) = glass_corners(vertices, indices) else { return .None }
+    // A colour that changes would differ between the sides.
+    let color = vertices[indices[0u64].to_u64()].color
+    for i in indices { if vertices[i.to_u64()].color != color { return .None } }
+    let faces = [[corners[t * 3u64], corners[t * 3u64 + 1u64], corners[t * 3u64 + 2u64]] for t in 0u64..corners.len() / 3u64]
+    if !art.ray_closed(faces) { return .None }
+    let normals = [glass_normal(vertices[i.to_u64()]).normalize_or_zero() for i in indices]
+    let sides = [PaneSides.find(faces, normals, 0u64), PaneSides.find(faces, normals, 1u64), PaneSides.find(faces, normals, 2u64)]
+    if sides[0u64] is .None && sides[1u64] is .None && sides[2u64] is .None { return .None }
+    .Some(GlassPanes { sides })
+}
+
+/// One of the two broad sides: the rectangle around it and its area.
+@derive(Copy)
+priv struct BroadSide {
+    lo: [f32; 2]
+    hi: [f32; 2]
+    area: f32
+}
+
+priv fn PaneSides.find(faces: [[pe_math.Vec3; 3]], normals: [pe_math.Vec3], axis: u64) -> Option<PaneSides> {
+    let (a, b) = ((axis + 1u64) % 3u64, (axis + 2u64) % 3u64)
+    let (lo, hi) = (std.f32.MAX, std.f32.MIN)
+    for f in faces {
+        for p in f {
+            lo = pe_math.f32_min(lo, p.to_array()[axis])
+            hi = pe_math.f32_max(hi, p.to_array()[axis])
+        }
+    }
+    let depth = hi - lo
+    // The lower and the upper side
+    let found = [BroadSide { lo: [std.f32.MAX; 2], hi: [std.f32.MIN; 2], area: 0.0f32 }; 2]
+    let rim = pe_math.Vec3.zero()
+    for t in 0u64..faces.len() {
+        let p = [faces[t][0u64].to_array(), faces[t][1u64].to_array(), faces[t][2u64].to_array()]
+        let n = [normals[t * 3u64].to_array()[axis], normals[t * 3u64 + 1u64].to_array()[axis], normals[t * 3u64 + 2u64].to_array()[axis]]
+        let area = faces[t][1u64].sub(faces[t][0u64]).cross(faces[t][2u64].sub(faces[t][0u64])).scale(0.5f32)
+        let side: Option<u64> = .None
+        for up in 0u64..2u64 {
+            let (plane, sign) = if up == 1u64 { (hi, 1.0f32) } else { (lo, -1.0f32) }
+            let lies = true
+            for k in 0u64..3u64 { if !(std.f32.abs(p[k][axis] - plane) <= depth * 1.0e-3f32 && n[k] * sign > 0.995f32) { lies = false } }
+            if lies && side is .None { side = .Some(up) }
+        }
+        if side is .Some(up) {
+            for k in 0u64..3u64 {
+                found[up].lo = [pe_math.f32_min(found[up].lo[0u64], p[k][a]), pe_math.f32_min(found[up].lo[1u64], p[k][b])]
+                found[up].hi = [pe_math.f32_max(found[up].hi[0u64], p[k][a]), pe_math.f32_max(found[up].hi[1u64], p[k][b])]
+            }
+            found[up].area += std.f32.abs(area.to_array()[axis])
+            continue
+        }
+        // Bent, or something else that faces the same way.
+        for k in 0u64..3u64 { if std.f32.abs(n[k]) >= GLASS_SIDE - 0.05f32 { return .None } }
+        rim = rim.add(area.abs())
+    }
+    let (low, high) = (found[0u64], found[1u64])
+    let size = [low.hi[0u64] - low.lo[0u64], low.hi[1u64] - low.lo[1u64]]
+    let whole = size[0u64] * size[1u64]
+    let apart = 0.0f32
+    for k in 0u64..2u64 {
+        apart = pe_math.f32_max(apart, pe_math.f32_max(std.f32.abs(low.lo[k] - high.lo[k]), std.f32.abs(low.hi[k] - high.hi[k])))
+    }
+    let same = apart <= pe_math.f32_max(size[0u64], size[1u64]) * 1.0e-3f32
+    let full = |own: f32| -> bool { std.f32.abs(own / whole - 1.0f32) < 2.0e-3f32 }
+    if !(depth > 0.0f32 && whole > 0.0f32 && same && full(low.area) && full(high.area)) { return .None }
+    let middle: [f32; 3] = [(lo + hi) * 0.5f32; 3]
+    middle[a] = (low.lo[0u64] + low.hi[0u64]) * 0.5f32
+    middle[b] = (low.lo[1u64] + low.hi[1u64]) * 0.5f32
+    .Some(PaneSides { middle: pe_math.Vec3.from_array(middle), half: [size[0u64] * 0.5f32, size[1u64] * 0.5f32], depth, rim })
+}
+
+/// The parts of a mesh, and its triangles in their order. That list is empty if each part already lies
+/// in one run of the mesh. Corners at the same place join triangles, and what lies within the bounds of a
+/// part belongs to it, as the inside of a bottle does. None for more parts than can draw by themselves.
+pub fn glass_parts(vertices: [art.ModelVertex], indices: [u32]) -> Option<(Vec<GlassPart>, Vec<u32>)> {
+    if indices.is_empty() || indices.len() / 3u64 > GLASS_MOST { return .None }
+    let .Some(corners) = glass_corners(vertices, indices) else { return .None }
+    let all = PieceBounds {}
+    for p in corners { all.join(PieceBounds { lo: p, hi: p }) }
+    let cell = pe_math.f32_max(all.hi.sub(all.lo).max_element() * 1.0e-6f32, 1.0e-9f32)
+    let triangles = corners.len() / 3u64
+    let up = [i for i in 0u32..triangles.to_u32()]
+    let seen: std.Map<u64, u32> = std.Map.with_capacity<u64, u32>(std.num.min(vertices.len(), indices.len()))
+    for i in 0u64..triangles * 3u64 {
+        // No side has more than a million cells, so each fits into 21 bits.
+        let k = corners[i].sub(all.lo).div(pe_math.Vec3.splat(cell))
+        let key = std.f32.round(k.x).to_u64() | (std.f32.round(k.y).to_u64() << 21u64) | (std.f32.round(k.z).to_u64() << 42u64)
+        let own = (i / 3u64).to_u32()
+        let first = seen.lookup(key) ?? own
+        if first == own { seen.insert(key, own) }
+        let (a, b) = (topmost(mut up, first), topmost(mut up, own))
+        up[std.num.max(a, b).to_u64()] = std.num.min(a, b)
+    }
+    // By their first triangle, which is also the one that leads them.
+    let found: Vec<(PieceBounds, Vec<u32>)> = []
+    let place: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    for t in 0u32..triangles.to_u32() {
+        let lead = topmost(mut up, t)
+        let at = place.lookup(lead) ?? found.len().to_u32()
+        if at.to_u64() == found.len() {
+            place.insert(lead, at)
+            found.push((PieceBounds {}, []))
+            if found.len() > GLASS_PARTS * 2u64 { return .None }
+        }
+        for k in 0u64..3u64 {
+            let p = corners[t.to_u64() * 3u64 + k]
+            found[at.to_u64()].0.join(PieceBounds { lo: p, hi: p })
+        }
+        found[at.to_u64()].1.push(t)
+    }
+    // The widest first, so whatever holds others comes before them.
+    let order = [i for i in 0u64..found.len()]
+    let size = [found[i].0.hi.sub(found[i].0.lo).length_squared() for i in 0u64..found.len()]
+    for i in 1u64..order.len() {
+        let (k, j) = (order[i], i)
+        while j > 0u64 && size[k] > size[order[j - 1u64]] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = k
+    }
+    let whole: Vec<(PieceBounds, Vec<u32>)> = []
+    for i in order {
+        let own = found[i].0
+        let holder = whole.len()
+        for w in 0u64..whole.len() {
+            let b = whole[w].0
+            let holds = b.lo.x <= own.lo.x && b.lo.y <= own.lo.y && b.lo.z <= own.lo.z && b.hi.x >= own.hi.x && b.hi.y >= own.hi.y && b.hi.z >= own.hi.z
+            if holds && holder == whole.len() { holder = w }
+        }
+        if holder == whole.len() { whole.push((own, [])) }
+        for t in found[i].1 { whole[holder].1.push(t) }
+    }
+    if whole.len() > GLASS_PARTS { return .None }
+    // Each triangle is listed once, so a run is as long as it reaches.
+    let placed = true
+    for w in 0u64..whole.len() {
+        let (from, to) = (std.u32.MAX, 0u32)
+        for t in whole[w].1 {
+            from = std.num.min(from, t)
+            to = std.num.max(to, t + 1u32)
+        }
+        if (to - from).to_u64() != whole[w].1.len() { placed = false }
+    }
+    let (parts, moved): (Vec<GlassPart>, Vec<u32>) = ([], [])
+    for w in 0u64..whole.len() {
+        if placed { whole[w].1.sort_by(|a, b| a.cmp(b)) }
+        let own = Vec.with_capacity<u32>(whole[w].1.len() * 3u64)
+        for t in whole[w].1 { for k in 0u64..3u64 { own.push(indices[t.to_u64() * 3u64 + k]) } }
+        let b = whole[w].0
+        parts.push(GlassPart {
+            middle: b.lo.add(b.hi).scale(0.5f32), first: if placed { whole[w].1[0u64] * 3u32 } else { moved.len().to_u32() }, count: own.len().to_u32()
+            depth: GlassDepth.measure(vertices, own), panes: GlassPanes.find(vertices, own)
+        })
+        if !placed { for i in own { moved.push(i) } }
+    }
+    .Some((parts, moved))
+}
+
+/// Who leads the triangle `i`. The ways up get shorter each time.
+priv fn topmost(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at.to_u64()] != at {
+        up[at.to_u64()] = up[up[at.to_u64()].to_u64()]
+        at = up[at.to_u64()]
+    }
+    at
+}

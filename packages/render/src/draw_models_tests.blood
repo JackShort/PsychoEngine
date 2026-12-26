@@ -1,0 +1,271 @@
+/// The models of the lists against commit 01d63e8e: 900 meshes of chance, among them panes, boxes with a
+/// room inside, open ones and such whose triangles lie in no order. The digests come from a run of that
+/// commit.
+namespace pe_render
+
+priv struct GlassDice { state: u32 }
+@overflow(wrap)
+priv fn GlassDice.next(mut r: GlassDice) -> u32 {
+    r.state = r.state * 1664525u32 + 1013904223u32
+    r.state >> 8u32
+}
+priv fn GlassDice.span(mut r: GlassDice, a: f32, b: f32) -> f32 { a + (b - a) * ((r.next() >> 8u32).to_f32() / 65536.0f32) }
+priv fn GlassDice.one(mut r: GlassDice, n: u32) -> u32 { (r.next() >> 4u32) % n }
+priv fn GlassDice.spot(mut r: GlassDice, a: f32, b: f32) -> pe_math.Vec3 {
+    let x = r.span(a, b)
+    let y = r.span(a, b)
+    pe_math.vec3(x, y, r.span(a, b))
+}
+
+priv struct GlassSum { sum: u64 = 0xcbf2_9ce4_8422_2325u64 }
+@overflow(wrap)
+priv fn GlassSum.word(mut d: GlassSum, w: u32) { d.sum = (d.sum ^ w.to_u64()) * 0x100000001b3u64 }
+priv fn GlassSum.reals(mut d: GlassSum, v: [f32]) { for x in v { d.word(std.f32.to_bits(x)) } }
+
+/// Some sides of a box. `out` is -1 for a room of air inside glass.
+priv fn glass_block(mut g: art.VisualStream, middle: pe_math.Vec3, half: pe_math.Vec3, out: f32, sides: u64, color: [u8; 4]) {
+    for f in 0u64..sides {
+        let (axis, side) = (f / 2u64, if f % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 })
+        let (n, c, u): ([f32; 3], [f32; 3], [f32; 3]) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+        n[axis] = side
+        c[(axis + 1u64) % 3u64] = side * out
+        u[(axis + 2u64) % 3u64] = 1.0f32
+        let (normal, across, up) = (pe_math.Vec3.from_array(n), pe_math.Vec3.from_array(c), pe_math.Vec3.from_array(u))
+        let v = g.vertices.len().to_u32()
+        for (a, b) in [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32)] {
+            let one = art.ModelVertex.new(middle.add(normal.add(across.scale(a)).add(up.scale(b)).mul(half)), normal.scale(out), pe_math.Vec2.zero())
+            one.color = color
+            g.vertices.push(one)
+        }
+        for i in [v, v + 1u32, v + 2u32, v, v + 2u32, v + 3u32] { g.indices.push(i) }
+    }
+}
+
+priv const PLAIN_COLOR: [u8; 4] = [255u8; 4]
+
+priv fn glass_piece(first: u64, g: art.VisualStream) -> art.Piece {
+    let b = PieceBounds {}
+    for i in first..g.indices.len() {
+        let p = pe_math.Vec3.from_array(g.vertices[g.indices[i].to_u64()].pos)
+        b.join(PieceBounds { lo: p, hi: p })
+    }
+    art.Piece { first: first.to_u32(), count: (g.indices.len() - first).to_u32(), min: b.lo.to_array(), max: b.hi.to_array() }
+}
+
+priv fn mesh_of_chance(mut g: art.VisualStream, mut r: GlassDice) -> art.Piece {
+    let first = g.indices.len()
+    let boxes = if r.one(20u32) == 0u32 { 30u32 + r.one(6u32) } else { 1u32 + r.one(5u32) }
+    for _ in 0u32..boxes {
+        let middle = r.spot(-2.0f32, 2.0f32)
+        let half = match r.one(4u32) {
+            0u32 => pe_math.vec3(0.6f32, 0.9f32, 0.003f32)
+            1u32 => pe_math.vec3(0.004f32, 0.5f32, 0.75f32)
+            2u32 => pe_math.Vec3.splat(0.5f32)
+            _ => r.spot(0.01f32, 0.5f32)
+        }
+        let sides = if r.one(8u32) == 0u32 { 5u64 } else { 6u64 }
+        let color = match r.one(12u32) { 0u32 => [255u8, 255u8, 255u8, 1u8], 1u32 => [200u8, 255u8, 255u8, 255u8], _ => PLAIN_COLOR }
+        glass_block(mut g, middle, half, 1.0f32, sides, color)
+        if r.one(4u32) == 0u32 { glass_block(mut g, middle, half.scale(0.75f32), -1.0f32, 6u64, PLAIN_COLOR) }
+    }
+    let all = (g.indices.len() - first) / 3u64
+    if r.one(3u32) == 0u32 {
+        let i = all
+        while i > 1u64 {
+            i -= 1u64
+            let k = r.one(i.to_u32() + 1u32).to_u64()
+            for c in 0u64..3u64 {
+                let (a, b) = (g.indices[first + i * 3u64 + c], g.indices[first + k * 3u64 + c])
+                g.indices[first + i * 3u64 + c] = b
+                g.indices[first + k * 3u64 + c] = a
+            }
+        }
+    }
+    if r.one(6u32) == 0u32 { for i in first..first + 6u64 { g.vertices[g.indices[i].to_u64()].pos[1u64] += r.span(-0.01f32, 0.01f32) } }
+    let p = glass_piece(first, g)
+    if r.one(2u32) == 0u32 { p.material.shading = .Some(world.Shading { family: .Glass }) }
+    p
+}
+
+priv const GLASS_SCALES: [pe_math.Vec3; 4] = [
+    pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }, pe_math.Vec3 { x: 2.0f32, y: 1.5f32, z: 0.02f32 }
+    pe_math.Vec3 { x: 0.03f32, y: 3.0f32, z: 5.0f32 }, pe_math.Vec3 { x: 3.0f32, y: 0.03f32, z: 5.0f32 }
+]
+
+priv fn GlassSum.depth(mut d: GlassSum, v: Option<GlassDepth>) {
+    let .Some(own) = v else { d.word(0u32); return }
+    d.word(1u32)
+    for s in GLASS_SCALES { d.reals([own.at(s)]) }
+}
+
+/// Gives how often it was a pane.
+priv fn GlassSum.panes(mut d: GlassSum, v: Option<GlassPanes>) -> u32 {
+    let .Some(own) = v else { d.word(0u32); return 0u32 }
+    d.word(1u32)
+    let n = 0u32
+    for s in GLASS_SCALES {
+        let at = own.at(pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 2.0f32, 3.0f32)).mul_mat4(pe_math.Mat4.from_scale(s)))
+        let .Some(p) = at else { d.word(0u32); continue }
+        d.word(1u32)
+        n += 1u32
+        d.word(p.axis.to_u32())
+        d.reals(p.middle.to_array())
+        d.reals([p.half[0u64], p.half[1u64], p.depth])
+    }
+    n
+}
+
+/// Parts, panes and pieces with holes, and the digests of pieces, parts and triangles.
+priv fn glass_digest(page: bool) -> [u64; 6] {
+    let r = GlassDice { state: 31u32 }
+    let (whole, parts, order) = (GlassSum {}, GlassSum {}, GlassSum {})
+    let (count, flat, low) = (0u64, 0u32, 0u32)
+    for _ in 0u32..300u32 {
+        let g = art.VisualStream.new()
+        let m = art.Model.none()
+        for _ in 0u32..3u32 { m.pieces.push(mesh_of_chance(mut g, mut r)) }
+        let seen = [r.one(2u32) == 0u32 for _ in 0u32..3u32]
+        let d = DrawModel.of_model(m, [])
+        let more = d.place(m, g, own_ranges(m), 0u32, seen, if page { .None } else { .Some(g.indices.len().to_u32()) })
+        for p in d.pieces {
+            whole.depth(p.depth)
+            flat += whole.panes(p.panes)
+            whole.word(if p.low_alpha { 1u32 } else { 0u32 })
+            if p.low_alpha { low += 1u32 }
+            parts.word(p.parts[1u64] - p.parts[0u64])
+            count += (p.parts[1u64] - p.parts[0u64]).to_u64()
+            for k in p.parts[0u64]..p.parts[1u64] {
+                let b = d.glass[k.to_u64()]
+                parts.word(b.first)
+                parts.word(b.count)
+                parts.reals(b.middle.to_array())
+                parts.depth(b.depth)
+                flat += parts.panes(b.panes)
+            }
+        }
+        for i in g.indices { order.word(i) }
+        for i in more { order.word(i) }
+    }
+    [count, flat.to_u64(), low.to_u64(), whole.sum, parts.sum, order.sum]
+}
+
+test "glass is as deep, as flat and in as many parts as it was" {
+    assert glass_digest(false) == [2497u64, 3823u64, 218u64, 15554817236581287192u64, 14213612084662631879u64, 5104007716045116279u64]
+    // A page that comes and goes has no room for triangles in another order.
+    assert glass_digest(true) == [1763u64, 2751u64, 218u64, 15554817236581287192u64, 353221615496435737u64, 909931856947501227u64]
+}
+
+priv fn boxes_of_glass(boxes: [(pe_math.Vec3, pe_math.Vec3, f32)]) -> art.VisualStream {
+    let g = art.VisualStream.new()
+    for b in boxes { glass_block(mut g, b.0, b.1, b.2, 6u64, PLAIN_COLOR) }
+    g
+}
+
+priv fn lantern() -> art.VisualStream {
+    let (wide, deep) = (pe_math.vec3(0.08f32, 0.12f32, 0.0015f32), pe_math.vec3(0.0015f32, 0.12f32, 0.08f32))
+    boxes_of_glass([
+        (pe_math.vec3(0.0f32, 0.0f32, 0.09f32), wide, 1.0f32), (pe_math.vec3(0.0f32, 0.0f32, -0.09f32), wide, 1.0f32)
+        (pe_math.vec3(0.09f32, 0.0f32, 0.0f32), deep, 1.0f32), (pe_math.vec3(-0.09f32, 0.0f32, 0.0f32), deep, 1.0f32)
+    ])
+}
+
+test "a lantern is as deep as one pane, a hollow box as its wall and a ball as it is wide" {
+    let deep = |g: art.VisualStream, scale: pe_math.Vec3| -> f32 { match GlassDepth.measure(g.vertices, g.indices) { .Some(d) => d.at(scale), .None => -1.0f32 } }
+    let near = |found: f32, right: f32| -> bool { std.f32.abs(found / right - 1.0f32) < 0.02f32 }
+    let one = pe_math.Vec3.one()
+    assert near(deep(lantern(), one), 0.003f32)
+    assert near(deep(lantern(), one.scale(2.0f32)), 0.006f32)
+    let block = |half: f32, out: f32| -> (pe_math.Vec3, pe_math.Vec3, f32) { (pe_math.Vec3.zero(), pe_math.Vec3.splat(half), out) }
+    assert near(deep(boxes_of_glass([block(0.1f32, 1.0f32), block(0.096f32, -1.0f32)]), one), 0.004f32)
+    assert near(deep(boxes_of_glass([block(0.1f32, 1.0f32)]), one), 0.2f32)
+    assert near(deep(boxes_of_glass([block(0.5f32, 1.0f32)]), pe_math.vec3(2.0f32, 1.5f32, 0.02f32)), 0.02f32)
+    let ball = art.VisualStream.new()
+    for i in 0u32..25u32 {
+        for k in 0u32..49u32 {
+            let (a, b) = (3.1415927f32 * i.to_f32() / 24.0f32, 6.2831855f32 * (k % 48u32).to_f32() / 48.0f32)
+            let p = pe_math.vec3(std.f32.sin(a) * std.f32.cos(b), std.f32.cos(a), std.f32.sin(a) * std.f32.sin(b))
+            ball.vertices.push(art.ModelVertex.new(p.scale(0.05f32), p, pe_math.Vec2.zero()))
+        }
+    }
+    for i in 0u32..24u32 {
+        for k in 0u32..48u32 {
+            let v = i * 49u32 + k
+            for n in [v, v + 1u32, v + 49u32, v + 1u32, v + 50u32, v + 49u32] { ball.indices.push(n) }
+        }
+    }
+    assert near(deep(ball, one), 0.1f32)
+    assert GlassPanes.find(ball.vertices, ball.indices) is .None
+    // One side of a box has no back.
+    let box = boxes_of_glass([block(0.5f32, 1.0f32)])
+    assert (GlassDepth.measure(box.vertices, box.indices[0u64..6u64]) ?? GlassDepth { sides: [[9.0f32; 2]; 3] }).at(one) == 0.0f32
+    assert GlassDepth.measure(box.vertices, []) is .None
+    assert GlassPanes.find(box.vertices, [0u32, 1u32, 99u32]) is .None
+    assert GlassPanes.find(box.vertices, box.indices[0u64..30u64]) is .None
+}
+
+test "the panes of a lantern are four parts, a bottle is one and a long row stays whole" {
+    let g = lantern()
+    // The triangles of all panes in turn
+    let turned = Vec.with_capacity<u32>(144u64)
+    for k in 0u64..12u64 { for pane in 0u64..4u64 { for c in 0u64..3u64 { turned.push(g.indices[(pane * 12u64 + k) * 3u64 + c]) } } }
+    let .Some(split) = glass_parts(g.vertices, turned) else { assert false; return }
+    let (parts, order) = move split
+    assert [(p.first, p.count) for p in parts] == [(0u32, 36u32), (36u32, 36u32), (72u32, 36u32), (108u32, 36u32)]
+    for p in parts {
+        let lead = order[p.first.to_u64()] / 24u32
+        for i in p.first..p.first + p.count { assert order[i.to_u64()] / 24u32 == lead }
+        let .Some(panes) = p.panes else { assert false; return }
+        let .Some(pane) = panes.at(pe_math.Mat4.identity()) else { assert false; return }
+        assert std.f32.abs(pane.depth - 0.003f32) < 1.0e-5f32
+    }
+    // In that order nothing has to move.
+    let .Some(again) = glass_parts(g.vertices, order) else { assert false; return }
+    assert again.1.is_empty() && again.0.len() == 4u64
+    let bottle = boxes_of_glass([(pe_math.Vec3.zero(), pe_math.Vec3.splat(0.096f32), 1.0f32), (pe_math.Vec3.zero(), pe_math.Vec3.splat(0.1f32), 1.0f32)])
+    let .Some(one) = glass_parts(bottle.vertices, bottle.indices) else { assert false; return }
+    assert one.1.is_empty() && one.0.len() == 1u64 && (one.0[0u64].first, one.0[0u64].count) == (0u32, 72u32)
+    let row = boxes_of_glass([(pe_math.vec3(k.to_f32(), 0.0f32, 0.0f32), pe_math.vec3(0.08f32, 0.12f32, 0.0015f32), 1.0f32) for k in 0u32..40u32])
+    assert glass_parts(row.vertices, row.indices) is .None
+    let .Some(most) = glass_parts(row.vertices, row.indices[0u64..32u64 * 36u64]) else { assert false; return }
+    assert most.0.len() == 32u64
+}
+
+test "a finer mesh can bring holes and is no pane, and a model of a page can go and come again" {
+    let g = boxes_of_glass([(pe_math.Vec3.zero(), pe_math.vec3(0.6f32, 0.9f32, 0.003f32), 1.0f32)])
+    let m = art.Model.none()
+    m.pieces.push(glass_piece(0u64, g))
+    m.page = .Some(7u32)
+    m.detail = .Some(art.ModelDetail { page: 8u32, threshold: 100.0f32, ranges: [[0u32, 36u32]] })
+    let d = DrawModel.of_model(m, [])
+    assert d.leaves && d.base is .None && !d.rigged
+    let more = d.place(m, g, own_ranges(m), 500u32, [true], .None)
+    assert more.is_empty() && d.base == .Some(500u32) && d.glass.len() == 1u64
+    assert !(d.pieces[0u64].panes is .None)
+    // Only the scene made it glass, so it goes by its box.
+    assert d.pieces[0u64].depth is .None && !d.pieces[0u64].low_alpha
+    let fine = boxes_of_glass([(pe_math.Vec3.zero(), pe_math.vec3(0.6f32, 0.9f32, 0.003f32), 1.0f32)])
+    fine.vertices[20u64].color[3u64] = 1u8
+    d.refine(fine, [[0u32, 36u32]], 900u32)
+    assert d.pieces[0u64].low_alpha && d.pieces[0u64].panes is .None && d.loaded == .Some(900u32)
+    d.base = .None
+    let _ = d.place(m, g, own_ranges(m), 40u32, [true], .None)
+    assert d.pieces[0u64].panes is .None && d.glass.len() == 1u64 && d.base == .Some(40u32)
+}
+
+test "one joint carries a piece when it holds all its triangles at every level" {
+    let g = boxes_of_glass([(pe_math.Vec3.zero(), pe_math.Vec3.one(), 1.0f32)])
+    for i in 0u64..g.vertices.len() {
+        g.vertices[i].weights = [255u8, 0u8, 0u8, 0u8]
+        g.vertices[i].joints = [(i / 4u64).to_u16(), 0u16, 0u16, 0u16]
+    }
+    let m = art.Model.none()
+    m.pieces.push(glass_piece(0u64, g))
+    assert !carried_by_one(m, 0u64, g, .None)
+    m.pieces[0u64].skin = .Some(0u64)
+    assert carried_by_one(m, 0u64, g, .None)
+    m.detail = .Some(art.ModelDetail { page: 0u32, threshold: 1.0f32, ranges: [[0u32, 36u32]] })
+    assert !carried_by_one(m, 0u64, g, .None)
+    assert carried_by_one(m, 0u64, g, .Some(g))
+    g.vertices[3u64].joints[0u64] = 9u16
+    assert !carried_by_one(m, 0u64, g, .None)
+}
