@@ -1,0 +1,92 @@
+/// The table that a model keeps, parts taken out and put in again, and what changed from one document to
+/// the next, against `record.txt` beside each document.
+namespace yard
+
+priv struct Made {
+    name: str
+    doc: recipe.Doc
+    record: pe_modeler.Record
+}
+
+fn compare_records(folder: str, only: str, most: u64) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let names = match try std.sys.Fs.list(folder) {
+        .Ok(list) => [e.name.clone() for e in list]
+        .Err(_) => { std.sys.Stdio.eprintln("$folder: no such folder"); return }
+    }
+    names.sort()
+    let last: Option<Made> = .None
+    let (same, other, lines, time) = (0u64, 0u64, 0u64, 0u64)
+    let kinds = std.BTreeMap.new<str, u64>()
+    for name in names {
+        let dir = "$folder/$name"
+        let .Some(there) = lines_in("$dir/record.txt") else { continue }
+        let .Some(facts) = lines_in("$dir/metadata.json") else { continue }
+        let .Some(text) = lines_in("$dir/document.json") else { continue }
+        let .Some(doc) = (try std.json.decode<recipe.Doc>(std.text.join(text, "\n"))).ok() else { continue }
+        let cache = kernel.eval.Cache.with_limit(1 << 40)
+        let .Some(done) = (try kernel.eval.evaluate(doc, mut cache)).ok() else { continue }
+        let table = (try std.json.Value.parse(facts[0])).ok() ?? std.json.Value.Null
+        let start = std.sys.Clock.now()
+        let r = pe_modeler.Record.describe(done.0, table)
+        r.attach(table)
+        time += std.sys.Clock.now() - start
+        let mine = record_facts(doc, r)
+        if last is .Some(before) { mine.push("changes ${pe_modeler.compare_records(before.record, r)}") }
+        last = .Some(Made { name: name.clone(), doc, record: move r })
+        if only != "" && only != name { continue }
+        lines += there.len()
+        let odd = apart(mine, [in_order(l) for l in there])
+        if odd.is_empty() { same += 1; continue }
+        other += 1
+        for l in odd {
+            let kind = l.split(" ")[0].clone()
+            kinds.insert(kind.clone(), (kinds.get_cloned(kind) ?? 0) + 1)
+        }
+        if other <= most {
+            std.sys.Stdio.eprintln("$name: ${odd.len()} of ${there.len()} lines differ")
+            for i in 0..std.num.min(odd.len(), if only != "" { 40u64 } else { 4u64 }) { std.sys.Stdio.eprintln("      ${odd[i]}") }
+        }
+    }
+    std.sys.Stdio.eprintln("record: same $same  other $other  $lines lines  ${time / 1000000} ms")
+    kinds.for_each { k, v => std.sys.Stdio.eprintln("  $v  $k") }
+}
+
+/// The line of the changes with the keys of its object in the order that answers have here.
+priv fn in_order(line: str) -> str {
+    if !line.starts_with("changes ") { return line.clone() }
+    let .Some(v) = (try std.json.Value.parse(line[8..line.len()])).ok() else { return line.clone() }
+    "changes ${ordered(v)}"
+}
+priv fn ordered(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let out = pe_modeler.Fields.new()
+            for i in 0..keys.len() { out.raw(keys[i], ordered(values[i])) }
+            out.text()
+        }
+        _ => std.json.encode(v)
+    }
+}
+priv fn record_facts(doc: recipe.Doc, r: pe_modeler.Record) -> Vec<str> {
+    let out: Vec<str> = ["digest ${r.digest}"]
+    for p in r.parts { out.push("part ${std.json.encode(p)}") }
+    let bare = r.clone()
+    bare.parts = []
+    out.push("record ${std.json.encode(bare)}")
+    for p in doc.parts {
+        let name = p.name
+        let lines = if pe_modeler.lines_of(doc, name) is .Some(l) { "Some([${l[0]}, ${l[1]}])" } else { "None" }
+        out.push(match try pe_modeler.part_print(doc, name) { .Ok(d) => "own $name $d lines $lines", .Err(e) => "own $name ${e.message}" })
+        let .Some(piece) = (try pe_modeler.extract(doc, [name.clone()])).ok() else { continue }
+        let all = doc.clone()
+        out.push(match try pe_modeler.graft(mut all, piece) {
+            .Ok(_) => "graft $name ${pe_modeler.digest_of(std.json.encode(all))} ${(try pe_modeler.whole(all)) is .Ok(_)}"
+            .Err(e) => "graft $name ${e.message}"
+        })
+        // Into a model that has no such part.
+        let few = doc.clone()
+        few.parts = [q.clone() for q in doc.parts if q.name != name]
+        if (try pe_modeler.graft(mut few, piece)) is .Ok(_) { out.push("added $name ${pe_modeler.digest_of(std.json.encode(few))}") }
+    }
+    out
+}

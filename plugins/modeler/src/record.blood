@@ -1,0 +1,403 @@
+/// What a built model keeps beside its mesh.
+///
+/// The recipe and its parameters can always make the model again. The part table answers questions and
+/// explains changes without running anything. An exported game carries none of it.
+namespace pe_modeler
+
+/// The settings field of an asset that holds the record.
+pub const RECORD_FIELD: str = "modeler"
+pub const RECORD_VERSION: u32 = 1
+/// Every revision keeps the whole project tree, so a recipe has to stay small.
+pub const MAX_SOURCE: u64 = 131_072
+/// The recipe, its restored parts and the part table together.
+pub const MAX_RECORD: u64 = 1_048_576
+priv const MAX_FITS: u64 = 262_144
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Record {
+    pub version: u32 = 0
+    pub source: str = ""
+    /// Values given by the caller. The recipe declares the rest.
+    @std.Json(omit_empty) pub params: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    /// Parts brought back from an earlier revision.
+    @std.Json(omit_empty) pub kept: Map<str, Kept> = Map.new<str, Kept>()
+    /// The library entries the recipe uses, as they were.
+    @std.Json(omit_empty) pub libraries: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    /// The content digests of PNG files its decals show. The bytes are kept beside the asset, never in a
+    /// game.
+    @std.Json(omit_empty) pub images: Map<str, str> = Map.new<str, str>()
+    pub quality: str = ""
+    /// Changes whenever the shape, materials or joints change.
+    pub digest: str = ""
+    pub size: [f64; 3] = [0.0, 0.0, 0.0]
+    pub min: [f64; 3] = [0.0, 0.0, 0.0]
+    pub triangles: u64 = 0
+    /// Texels along a side that were chosen for it, before the limit of its quality. None when the recipe
+    /// names a size.
+    @std.Json(omit_empty) pub texture: Option<u32> = .None
+    /// The materials that are the project's own: the name in the recipe and the ID in the project.
+    @std.Json(omit_empty) pub shared: Map<str, str> = Map.new<str, str>()
+    /// A short digest of each material's settings, by name.
+    pub materials: Map<str, str> = Map.new<str, str>()
+    @std.Json(omit_empty) pub clips: Vec<str> = []
+    pub parts: Vec<PartRow> = []
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Kept {
+    /// Where the part came from.
+    pub revision: str = ""
+    /// What the recipe made of this part when it was restored. A different result later means somebody
+    /// edited the part, and the edit wins.
+    pub instead: str = ""
+    pub piece: recipe.Doc = recipe.Doc.empty()
+    /// Its pictures, by their names in `piece`.
+    @std.Json(omit_empty) pub images: Map<str, str> = Map.new<str, str>()
+    /// Set when a merge kept the part: what it hangs from and may touch. A restored part keeps the places
+    /// the recipe gives it.
+    @std.Json(omit_empty) pub hold: Option<Hold> = .None
+    /// A merge left the part out, although the recipe still makes it.
+    @std.Json(omit_empty) pub gone: Option<bool> = .None
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Hold {
+    @std.Json(omit_empty) pub follows: Option<recipe.DocFollows> = .None
+    pub parent: Option<str> = .None
+    pub touches: Vec<str> = []
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct PartRow {
+    pub name: str = ""
+    @std.Json(omit_empty) pub parent: Option<str> = .None
+    pub digest: str = ""
+    /// The mesh alone, relative to the part's own origin.
+    pub shape: str = ""
+    /// Origin in model space, which is the pivot of a jointed part.
+    pub origin: [f64; 3] = [0.0, 0.0, 0.0]
+    /// Bounds in model space at rest.
+    pub min: [f64; 3] = [0.0, 0.0, 0.0]
+    pub max: [f64; 3] = [0.0, 0.0, 0.0]
+    pub volume: f64 = 0.0
+    pub area: f64 = 0.0
+    pub triangles: u64 = 0
+    @std.Json(omit_empty) pub materials: Vec<str> = []
+    @std.Json(omit_empty) pub joint: Option<JointRow> = .None
+    /// For a part that reaches between its parent and another part.
+    @std.Json(omit_empty) pub reach: Option<ReachRow> = .None
+    @std.Json(omit_empty) pub sockets: Vec<SocketRow> = []
+    @std.Json(omit_empty) pub colliders: Vec<recipe.ColliderKind> = []
+    /// The shapes those became, in the part's own space. None when a model has so many that they would
+    /// crowd every revision. They are fitted again when somebody asks.
+    @std.Json(omit_empty) pub fits: Option<Vec<FitRow>> = .None
+    /// What those were fitted to.
+    @std.Json(omit_empty) pub mark: Option<str> = .None
+    @std.Json(omit_empty) pub touches: Vec<str> = []
+    /// Kilograms that the recipe states.
+    @std.Json(omit_empty) pub mass: Option<f64> = .None
+    /// A digest of the signs, lettering and screws drawn on it.
+    @std.Json(omit_empty) pub decals: Option<str> = .None
+    /// The feathers, fur and so on that it wears, in words.
+    @std.Json(omit_empty) pub coats: Vec<str> = []
+    /// Where its surface lies within its bounds, which tells a hole that moved from one that stayed: nine
+    /// numbers.
+    @std.Json(omit_empty) pub spread: Option<Vec<f64>> = .None
+    /// Kilograms per cubic metre, which its materials decide.
+    @std.Json(omit_empty) pub density: Option<f64> = .None
+}
+/// Where a part begins, on its parent, and what it faces, both in the space of those parts.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct ReachRow {
+    pub from: [f64; 3]
+    pub to: str
+    pub at: [f64; 3]
+    /// Pieces that one that stretches is drawn in, and which of them this is.
+    @std.Json(omit_empty) pub pieces: Option<[u64; 2]> = .None
+}
+/// A row of the file's own table, as are [[SocketRow]] and [[FitRow]]. Radians or metres.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct JointRow {
+    pub kind: recipe.JointKind
+    pub axis: [f64; 3]
+    @std.Json(omit_empty) pub limits: Option<[f64; 2]> = .None
+    /// Metres along the axis for each turn of a screw.
+    @std.Json(omit_empty) pub pitch: Option<f64> = .None
+    @std.Json(omit_empty) pub follows: Option<FollowRow> = .None
+    @std.Json(omit_empty) pub physics: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+/// How a joint moves with another one, in radians and metres. One of the last three says how.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct FollowRow {
+    pub joint: str
+    /// The other one slides.
+    @std.Json(omit_empty) pub slides: Option<bool> = .None
+    /// The part whose length it keeps.
+    @std.Json(omit_empty) pub keeps: Option<str> = .None
+    @std.Json(omit_empty) pub times: Option<f64> = .None
+    @std.Json(omit_empty) pub values: Option<Vec<[f64; 2]>> = .None
+    @std.Json(omit_empty) pub curve: Option<Vec<[f64; 3]>> = .None
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct SocketRow {
+    pub name: str
+    pub translation: [f64; 3]
+    /// Turns +Y to the way out of the surface.
+    pub rotation: [f64; 4]
+    @std.Json(omit_empty) pub accepts: Vec<str> = []
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct FitRow {
+    pub shape: std.json.Value
+    pub translation: [f64; 3]
+    pub rotation: [f64; 4]
+    pub error: f64
+}
+
+pub fn is_turning(kind: recipe.JointKind) -> bool { kind != .Slider }
+/// Six decimals. Enough for a micrometre, and short in JSON.
+@deterministic
+pub fn tidy(x: f64) -> f64 {
+    let y = kernel.round(x * 1.0e6) / 1.0e6
+    if y == 0.0 { 0.0 } else { y }
+}
+priv fn tidy3(v: DVec3) -> [f64; 3] { [tidy(v.x), tidy(v.y), tidy(v.z)] }
+/// Degrees for turning joints, metres for a slider, as in the recipe.
+pub fn JointRow.range(j: JointRow) -> Option<[f64; 2]> {
+    let .Some(ends) = j.limits else { return .None }
+    let told = |x: f64| -> f64 { tidy(if is_turning(j.kind) { kernel.degrees(x) } else { x }) }
+    .Some([told(ends[0]), told(ends[1])])
+}
+
+/// A digest of points, triangles and the surface of each.
+priv fn shape_of(solid: kernel.Solid) -> str {
+    let hash = std.hash.Blake3.new()
+    let bytes = Vec.with_capacity<u8>(16 + solid.points.len() * 24 + solid.triangles.len() * 16)
+    bytes.push_u64_le(solid.points.len())
+    bytes.push_u64_le(solid.triangles.len())
+    // Joining minus zero with zero keeps equal shapes equal.
+    for p in solid.points { for x in p.to_array() { bytes.push_u64_le(std.f64.to_bits(x + 0.0)) } }
+    for t in 0..solid.triangles.len() {
+        for i in solid.triangles[t] { bytes.push_u32_le(i) }
+        bytes.push_u32_le(solid.owner[t])
+    }
+    hash.update(bytes)
+    std.enc.hex_32(hash.finish())[0..16].clone()
+}
+/// First and second moments of the surface about the middle of its bounds, as shares of its size.
+@deterministic
+priv fn spread_of(solid: kernel.Solid) -> Option<Vec<f64>> {
+    let .Some(b) = kernel.Bounds.of(solid.points) else { return .None }
+    let middle = (b.min + b.max) * 0.5
+    let size = b.size()
+    let wide = std.num.max(std.num.max(size.x, size.y), size.z)
+    let sums = Vec.filled<f64>(9, 0.0)
+    let total = 0.0
+    for t in solid.triangles {
+        let (p, q, r) = (kernel.over(solid.points[t[0].to_u64()] - middle, wide), kernel.over(solid.points[t[1].to_u64()] - middle, wide), kernel.over(solid.points[t[2].to_u64()] - middle, wide))
+        let area = DVec3.length(DVec3.cross(q - p, r - p)) * 0.5
+        let m = kernel.over(p + q + r, 3.0)
+        total += area
+        let seen: [f64; 9] = [m.x, m.y, m.z, m.x * m.x, m.y * m.y, m.z * m.z, m.x * m.y, m.y * m.z, m.z * m.x]
+        for i in 0..9 { sums[i] += seen[i] * area }
+    }
+    if total > 0.0 && wide > 0.0 { .Some([kernel.round(x / total * 1.0e9) / 1.0e9 + 0.0 for x in sums]) } else { .None }
+}
+
+/// Equal but for rounding. A part that only moved is not reshaped.
+pub fn PartRow.same_shape(p: PartRow, o: PartRow) -> bool {
+    let near = |a: f64, b: f64| -> bool { std.f64.abs(a - b) <= 1.0e-7 * std.num.max(std.f64.abs(a), std.f64.abs(b)) }
+    if p.shape == o.shape { return true }
+    if p.triangles != o.triangles || !near(p.volume, o.volume) || !near(p.area, o.area) { return false }
+    let (a, b) = (p.size(), o.size())
+    for i in 0..3 { if !(std.f64.abs(a[i] - b[i]) < 3.0e-6) { return false } }
+    if p.spread is .Some(a) { if o.spread is .Some(b) {
+        for i in 0..std.num.min(a.len(), b.len()) { if !(std.f64.abs(a[i] - b[i]) < 3.0e-7) { return false } }
+    } }
+    true
+}
+pub fn PartRow.size(p: PartRow) -> [f64; 3] { [p.max[0] - p.min[0], p.max[1] - p.min[1], p.max[2] - p.min[2]] }
+pub fn PartRow.center(p: PartRow) -> [f64; 3] { [(p.max[0] + p.min[0]) * 0.5, (p.max[1] + p.min[1]) * 0.5, (p.max[2] + p.min[2]) * 0.5] }
+
+pub fn Kept.is_gone(k: Kept) -> bool { k.gone ?? false }
+/// Where it came from, in a table.
+pub fn Kept.from(k: Kept) -> str { if k.is_gone() { "deleted in ${k.revision}" } else { k.revision.clone() } }
+
+/// The record in an asset's settings. Asset files are project files, which people edit and merge by hand,
+/// so nothing in one is taken on trust.
+pub fn Record.read(id: str, text: str) -> Record fails { pe_plugin.PluginError } {
+    let bad = |why: str| -> pe_plugin.PluginError {
+        let fix = std.json.encode("Restore assets/$id.asset.json from an earlier revision, or build $id again under another id from its source.")
+        pe_plugin.refused("bad_record", "The stored recipe of $id cannot be read: $why.", "{\"fix\":$fix}")
+    }
+    let r = std.json.decode<Record>(text) catch { e => fail bad(e.format()) }
+    if r.fault() is .Some(why) { fail bad(why) }
+    r
+}
+/// Digests of the pictures of the recipe and of the parts it kept.
+pub fn Record.pictures(r: Record) -> Vec<str> {
+    let out = [d.clone() for d in r.images.values_view()]
+    for k in r.kept.values_view() { for d in k.images.values_view() { out.push(d.clone()) } }
+    out
+}
+priv fn is_digest(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len() == 64 && bytes.all(|b| b >= '0' && b <= '9' || b >= 'a' && b <= 'f')
+}
+/// The name of a picture whose digest is none.
+priv fn bad_picture(images: Map<str, str>) -> Option<str> {
+    for i in 0..images.len() { if !is_digest(images.values_view()[i]) { return .Some(images.keys_view()[i].clone()) } }
+    .None
+}
+/// What is wrong with it.
+priv fn Record.fault(r: Record) -> Option<str> {
+    if r.version > RECORD_VERSION { return .Some("it has version ${r.version}, and this engine reads up to $RECORD_VERSION") }
+    if bad_picture(r.images) is .Some(name) { return .Some("the picture $name has no valid digest") }
+    for i in 0..r.kept.len() {
+        let name = r.kept.keys_view()[i]
+        let k = r.kept.values_view()[i]
+        if bad_picture(k.images) is .Some(n) { return .Some("the picture $n has no valid digest") }
+        if (try whole(k.piece)) is .Err(e) { return .Some("in the kept `$name`, ${e.message}") }
+        let own = k.piece.parts.len() == 1 && k.piece.parts[0].name == name
+        if !name.contains(":") && !k.is_gone() && !own { return .Some("the kept `$name` is not that one part") }
+    }
+    .None
+}
+
+/// The table of a model. `facts` is what its file says about the parts, which has the joints and the
+/// sockets.
+pub fn Record.describe(model: kernel.Model, facts: std.json.Value) -> Record {
+    let world = model.rest()
+    let parts: Vec<PartRow> = []
+    for i in 0..model.parts.len() {
+        let p = model.parts[i]
+        let at = world[i]
+        let b = kernel.Bounds.of([at.point(x) for x in p.solid.points]) ?? kernel.Bounds { min: at.translation, max: at.translation }
+        let used: Vec<u32> = []
+        for k in 0..p.solid.surfaces.len() {
+            let .Some(m) = p.paint(k) else { continue }
+            if !used.contains(m) && p.solid.owner.contains(k.to_u32()) { used.push(m) }
+        }
+        let row = fact_row(facts, i)
+        let looks: Vec<str> = []
+        for d in p.decals {
+            let look = d.look.clone()
+            look.anchor = recipe.Anchor.at_face(.None, "")
+            looks.push("[${std.json.encode(tidy3(d.frame.point))},${std.json.encode(tidy3(d.frame.u))},${std.json.encode(look)}]")
+        }
+        parts.push(PartRow {
+            name: p.name.clone()
+            parent: if p.parent is .Some(up) { .Some(model.parts[up].name.clone()) } else { .None }
+            digest: p.digest.clone()
+            shape: shape_of(p.solid)
+            origin: tidy3(at.translation)
+            min: tidy3(b.min)
+            max: tidy3(b.max)
+            volume: p.solid.volume()
+            area: p.solid.area()
+            triangles: p.solid.triangles.len()
+            materials: [(if m.to_u64() < model.materials.len() { model.materials[m.to_u64()].name.clone() } else { "#$m" }) for m in used]
+            joint: decoded<JointRow>(row, "joint")
+            reach: if p.reach is .Some(r) {
+                .Some(ReachRow {
+                    from: tidy3(r.from)
+                    to: model.parts[r.to].name.clone()
+                    at: tidy3(r.at)
+                    pieces: if r.run is .Some(run) { .Some([run.count, run.piece]) } else { .None }
+                })
+            } else { .None }
+            sockets: decoded<Vec<SocketRow>>(row, "sockets") ?? []
+            colliders: [c.kind for c in p.colliders]
+            touches: p.touches.clone()
+            mass: p.mass
+            decals: if looks.is_empty() { .None } else { .Some(digest_of("[${std.text.join(looks, ",")}]")[0..8].clone()) }
+            coats: [c.words() for c in p.pelts]
+        })
+    }
+    let b = model.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    let clips = [c.name.clone() for c in model.clips]
+    let digest = digest_of("[${std.json.encode(parts)},${std.json.encode(model.materials)},${std.json.encode(clips)}]")[0..16].clone()
+    // Added after the digest, which stays what it was for models that were stored without it.
+    for i in 0..parts.len() {
+        parts[i].spread = spread_of(model.parts[i].solid)
+        parts[i].density = .Some(tidy(kernel.density(model, i)))
+    }
+    let looks: Vec<(str, str)> = [(m.name.clone(), look_print(m)) for m in model.materials]
+    Record {
+        version: RECORD_VERSION
+        digest
+        size: tidy3(b.size())
+        min: tidy3(b.min)
+        triangles: model.triangles()
+        materials: by_name(looks)
+        shared: by_name(worn_of(model))
+        clips
+        parts
+    }
+}
+/// A short digest of a material's settings.
+priv fn look_print(m: recipe.DocMaterial) -> str {
+    let look = digest_of("[${std.json.encode(m.preset)},${std.json.encode(m.settings)}]")
+    // Records from before there was shading keep their digest.
+    if m.shading is .Some(_) || m.anisotropy is .Some(_) { look = digest_of("[\"$look\",${std.json.encode(m.shading)},${std.json.encode(m.anisotropy)}]") }
+    if m.shared is .Some(id) { look = digest_of("[\"$look\",${std.json.encode(id)}]") }
+    look[0..8].clone()
+}
+/// The materials of the project that a model shows, with the names they have in the recipe.
+priv fn worn_of(model: kernel.Model) -> Vec<(str, str)> {
+    let shown = Vec.filled<bool>(model.materials.len(), false)
+    for p in model.parts { for o in p.solid.owner { if p.paint(o.to_u64()) is .Some(m) { if m.to_u64() < shown.len() { shown[m.to_u64()] = true } } } }
+    let out: Vec<(str, str)> = []
+    for i in 0..shown.len() { if shown[i] { if model.materials[i].shared is .Some(id) { out.push((model.materials[i].name.clone(), id.clone())) } } }
+    out
+}
+/// A map in the order of its names, in which the last of two equal ones counts.
+priv fn by_name(rows: Vec<(str, str)>) -> Map<str, str> {
+    let sorted: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (k, v) in rows { sorted.insert(k.clone(), v.clone()) }
+    let out = Map.new<str, str>()
+    for (k, v) in move sorted.entries_cloned() { out.insert(k, v) }
+    out
+}
+/// The row of a part in the table of a file.
+priv fn fact_row(facts: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match facts.get_view("parts") { .Some(.List { items }) => if i < items.len() { .Some(items[i].clone()) } else { .None }, _ => .None }
+}
+priv fn decoded<T: std.Json>(row: Option<std.json.Value>, name: str) -> Option<T> {
+    let .Some(r) = row else { return .None }
+    let .Some(v) = r.get_view(name) else { return .None }
+    (try std.json.decode<T>(std.json.encode(v))).ok()
+}
+
+/// Keep the shapes of the colliders from the file's table, unless there are too many. They follow from the
+/// parts, so they are not part of the digest.
+pub fn Record.attach(mut r: Record, facts: std.json.Value) {
+    let texts: Vec<str> = []
+    for i in 0..r.parts.len() {
+        let row = fact_row(facts, i)
+        texts.push(if row is .Some(v) { if v.get_view("colliders") is .Some(c) { std.json.encode(c) } else { "[]" } } else { "[]" })
+    }
+    let all = 0u64
+    for t in texts { all += t.len() }
+    if all > MAX_FITS { return }
+    for i in 0..r.parts.len() { r.parts[i].fits = (try std.json.decode<Vec<FitRow>>(texts[i])).ok() }
+}
+/// Remember what the colliders were fitted to, so that the next build can use them again, and the texture
+/// size, so that it can tell of a change. `asked` says that the recipe names a size.
+pub fn Record.remember(mut r: Record, model: kernel.Model, marks: Vec<str>, asked: bool) {
+    r.texture = if model.finish is .Some(f) { if asked { .None } else { .Some(f.wanted) } } else { .None }
+    for i in 0..std.num.min(r.parts.len(), marks.len()) { r.parts[i].mark = if r.parts[i].fits is .Some(_) { .Some(marks[i].clone()) } else { .None } }
+}
+/// Whether a model placed in a scene would get the same bodies and joints. Colours, decals and textures do
+/// not matter to those. What its parts weigh does, and which materials they have, since each is a piece.
+pub fn Record.same_bodies(r: Record, o: Record) -> bool {
+    if r.parts.len() != o.parts.len() { return false }
+    for i in 0..r.parts.len() {
+        let a = r.parts[i]
+        let b = o.parts[i]
+        if a.name != b.name || a.parent != b.parent || a.colliders != b.colliders || a.materials != b.materials || a.density != b.density || a.mass != b.mass { return false }
+        if a.origin != b.origin || a.touches != b.touches || !a.same_shape(b) { return false }
+        if !same_json(a.joint, b.joint) || !same_json(a.reach, b.reach) || !same_json(a.fits, b.fits) { return false }
+    }
+    true
+}
+/// Whether two values say the same.
+pub fn same_json<T: std.Json>(a: T, b: T) -> bool { std.json.encode(a) == std.json.encode(b) }
+pub fn Record.find(r: Record, name: str) -> Option<u64> { for i in 0..r.parts.len() { if r.parts[i].name == name { break .Some(i) } } else { .None } }

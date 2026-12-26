@@ -1,0 +1,217 @@
+/// Take single parts out of a document and put them into another.
+///
+/// A document is plain data in model space, so an earlier version of one part can replace the current one
+/// without touching anything else.
+namespace pe_modeler
+
+/// Every node that a part names directly, in the order of [[with_roots]].
+pub fn roots(p: recipe.DocPart) -> Vec<u32> {
+    let out: Vec<u32> = [p.node]
+    if p.joint is .Some(j) { out.append_copy(j.pivot.reads()) }
+    if p.reach is .Some(r) { out.append_copy(r.from.reads()); out.append_copy(r.to.reads()) }
+    for s in p.sockets { out.append_copy(s.anchor.reads()) }
+    for d in p.decals { out.append_copy(d.anchor.reads()) }
+    for c in p.coats { out.append_copy(c.shapes()) }
+    for c in p.colliders { if c.node is .Some(n) { out.push(n) } }
+    out
+}
+priv fn moved_anchor(a: recipe.Anchor, by: |u32| -> u32) -> recipe.Anchor {
+    let out = a.clone()
+    if a.of is .Some(n) { out.of = .Some(by(n)) }
+    if a.home is .Some(n) { out.home = .Some(by(n)) }
+    out
+}
+priv fn moved_region(r: recipe.CoatRegion, by: |u32| -> u32) -> recipe.CoatRegion {
+    match r { .Inside(n) => .Inside(by(n)), .Named(name) => .Named(name.clone()) }
+}
+/// The part with every node that it names replaced by what `by` says.
+priv fn with_roots(p: recipe.DocPart, by: |u32| -> u32) -> recipe.DocPart {
+    let out = p.clone()
+    out.node = by(p.node)
+    if p.joint is .Some(j) {
+        let own = j.clone()
+        own.pivot = moved_anchor(j.pivot, |n| by(n))
+        out.joint = .Some(move own)
+    }
+    if p.reach is .Some(r) {
+        let own = r.clone()
+        own.from = moved_anchor(r.from, |n| by(n))
+        own.to = moved_anchor(r.to, |n| by(n))
+        out.reach = .Some(move own)
+    }
+    for i in 0..out.sockets.len() { out.sockets[i].anchor = moved_anchor(p.sockets[i].anchor, |n| by(n)) }
+    for i in 0..out.decals.len() { out.decals[i].anchor = moved_anchor(p.decals[i].anchor, |n| by(n)) }
+    for i in 0..out.coats.len() {
+        if p.coats[i].piece is .Some(n) { out.coats[i].piece = .Some(by(n)) }
+        out.coats[i].on = [moved_region(r, |n| by(n)) for r in p.coats[i].on]
+        out.coats[i].bare = [moved_region(r, |n| by(n)) for r in p.coats[i].bare]
+    }
+    for i in 0..out.colliders.len() { if p.colliders[i].node is .Some(n) { out.colliders[i].node = .Some(by(n)) } }
+    out
+}
+/// A joint moves on its own when what it follows is not there.
+priv fn follow_only(mut p: recipe.DocPart, there: |str| -> bool) {
+    let .Some(j) = p.joint else { return }
+    let .Some(f) = j.follows else { return }
+    let kept = if f.keeps is .Some(k) { there(k) } else { true }
+    if there(f.joint) && kept { return }
+    let own = j.clone()
+    own.follows = .None
+    p.joint = .Some(move own)
+}
+
+/// Whether everything the document refers to is there, and before its user. A recipe's own result is. One
+/// that was stored may have been edited by hand.
+pub fn whole(doc: recipe.Doc) fails { kernel.Fault } {
+    let shade = |m: u32| -> bool { m.to_u64() < doc.materials.len() }
+    for i in 0..doc.nodes.len() {
+        let op = doc.nodes[i].op
+        let homes = match op {
+            .Place { from, to, .. } | .Reach { from, to, .. } => from.home is .Some(_) || to.home is .Some(_)
+            _ => false
+        }
+        if homes || op.inputs().any(|r| r.to_u64() >= i) { fail broken("operation $i reads one that does not come before it") }
+        if op is .Paint { material, .. } { if !shade(material) { fail broken("operation $i uses a material that is not there") } }
+    }
+    for p in doc.parts {
+        for r in roots(p) { if r.to_u64() >= doc.nodes.len() { fail broken("`${p.name}` uses operation $r, and there are ${doc.nodes.len()}") } }
+        if p.material is .Some(m) { if !shade(m) { fail broken("`${p.name}` has a material that is not there") } }
+    }
+}
+priv fn broken(what: str) -> kernel.Fault { kernel.Fault.new("invalid_document", what) }
+
+/// The operation of a node on other nodes and with another number for its material.
+priv fn copied(node: recipe.Node, nodes: |u32| -> u32, materials: |u32| -> u32) -> recipe.Node {
+    let op = node.op.with_inputs([nodes(n) for n in node.op.inputs()])
+    let painted: recipe.Op = match op {
+        .Paint { of, material, surfaces, bare, grain } => .Paint { of, material: materials(material), surfaces: surfaces.clone(), bare, grain }
+        _ => op.clone()
+    }
+    recipe.Node { op: painted, line: node.line }
+}
+/// The refusal of a name that is not there, with the names that are and the one that was meant.
+pub fn unknown(what: str, name: str, known: [str]) -> kernel.Fault {
+    let few = [known[i].clone() for i in 0..std.num.min(known.len(), 24u64)]
+    let more = if known.len() > 24 { " and ${known.len() - 24} more" } else { "" }
+    let fault = kernel.Fault.new("unknown_$what", "There is no $what `$name`. This model has: ${std.text.join(few, ", ")}$more.")
+    match kernel.nearest(name, known) { .Some(n) => fault.with_fix("`$n`"), .None => fault }
+}
+
+/// A document with only these parts and what they are made from.
+pub fn extract(source: recipe.Doc, parts: Vec<str>) -> recipe.Doc fails { kernel.Fault } {
+    let names = [p.name.clone() for p in source.parts]
+    for name in parts { if !names.contains(name) { fail unknown("part", name, names) } }
+    let picked: Vec<recipe.DocPart> = []
+    let open: Vec<u32> = []
+    for p in source.parts {
+        if !parts.contains(p.name) { continue }
+        let own = p.clone()
+        if p.parent is .Some(up) { if !parts.contains(up) { own.parent = .None } }
+        // Without both of its ends it stays where it stands.
+        if p.reach is .Some(r) { if own.parent is .None || !parts.contains(r.on) { own.reach = .None } }
+        follow_only(mut own, |n| parts.contains(n))
+        open.append_copy(roots(own))
+        own.touches = [n.clone() for n in p.touches if parts.contains(n)]
+        picked.push(move own)
+    }
+    let used = Vec.filled<bool>(source.nodes.len(), false)
+    while (try open.pop()).ok() is .Some(i) {
+        let k = i.to_u64()
+        if k >= source.nodes.len() { fail kernel.Fault.new("invalid_document", "Node $i does not exist.") }
+        if used[k] { continue }
+        used[k] = true
+        open.append_copy(source.nodes[k].op.inputs())
+    }
+    let node = numbered(used)
+    let worn = Vec.filled<bool>(source.materials.len(), false)
+    for p in picked { if p.material is .Some(m) { worn[m.to_u64()] = true } }
+    for i in 0..used.len() { if used[i] { if source.nodes[i].op is .Paint { material, .. } { worn[material.to_u64()] = true } } }
+    let shade = numbered(worn)
+    let out = recipe.Doc.empty()
+    out.version = source.version
+    out.materials = [source.materials[i].clone() for i in 0..worn.len() if worn[i]]
+    out.finish = source.finish.clone()
+    out.nodes = [copied(source.nodes[i], |n| node[n.to_u64()], |m| shade[m.to_u64()]) for i in 0..used.len() if used[i]]
+    for p in picked {
+        let own = with_roots(p, |n| node[n.to_u64()])
+        if p.material is .Some(m) { own.material = .Some(shade[m.to_u64()]) }
+        out.parts.push(move own)
+    }
+    for c in source.clips {
+        let own = c.clone()
+        own.tracks = [t.clone() for t in c.tracks if parts.contains(t.part)]
+        if !own.tracks.is_empty() { out.clips.push(move own) }
+    }
+    out
+}
+/// The new number of each that is kept, counted from 0.
+priv fn numbered(kept: [bool]) -> Vec<u32> {
+    let next = 0u32
+    let out = Vec.with_capacity<u32>(kept.len())
+    for k in kept { out.push(next); if k { next += 1 } }
+    out
+}
+
+/// The digest of a value's JSON text.
+pub fn digest_of(text: str) -> str { pe_codec.digest(text) }
+
+/// What the recipe itself makes of one part, whatever line it is written on.
+pub fn part_print(source: recipe.Doc, part: str) -> str fails { kernel.Fault } {
+    let piece = extract(source, [part.clone()])?
+    for i in 0..piece.nodes.len() { piece.nodes[i].line = .None }
+    piece.clips = []
+    piece.finish = Map.new<str, std.json.Value>()
+    digest_of(std.json.encode(piece))
+}
+
+/// Replace one part with the only part of `piece`. Its material names keep their current meaning, so
+/// recolouring the model also recolours the part.
+pub fn graft(mut into: recipe.Doc, piece: recipe.Doc) fails { kernel.Fault } {
+    if piece.parts.len() != 1 { fail kernel.Fault.new("invalid_document", "Expected exactly one part.") }
+    let first = into.nodes.len().to_u32()
+    let shade: Vec<u32> = []
+    for m in piece.materials {
+        let at = for i in 0..into.materials.len() { if into.materials[i].name == m.name { break i } } else { into.materials.len() }
+        if at == into.materials.len() { into.materials.push(m.clone()) }
+        shade.push(at.to_u32())
+    }
+    for n in piece.nodes {
+        let own = copied(n, |i| i + first, |i| shade[i.to_u64()])
+        own.line = .None
+        into.nodes.push(move own)
+    }
+    let part = with_roots(piece.parts[0], |i| i + first)
+    if part.material is .Some(m) { part.material = .Some(shade[m.to_u64()]) }
+    let known = [p.name.clone() for p in into.parts]
+    let slot = for i in 0..known.len() { if known[i] == part.name { break i } } else { known.len() }
+    if slot < known.len() {
+        // Where the part hangs and what it may touch belong to the whole model. `extract` could not keep
+        // names of other parts.
+        let old = into.parts[slot].clone()
+        part.parent = old.parent.clone()
+        part.touches = old.touches.clone()
+        part.reach = old.reach.clone()
+        if part.joint is .Some(j) { if old.joint is .Some(s) {
+            let own = j.clone()
+            own.follows = s.follows.clone()
+            part.joint = .Some(move own)
+        } }
+        into.parts[slot] = move part
+    } else {
+        if part.parent is .Some(p) { if !known.contains(p) { part.parent = .None } }
+        if part.reach is .Some(r) { if part.parent is .None || !known.contains(r.on) { part.reach = .None } }
+        follow_only(mut part, |n| known.contains(n))
+        into.parts.push(move part)
+    }
+}
+
+/// The recipe lines that made a part, first and last.
+pub fn lines_of(source: recipe.Doc, part: str) -> Option<[u32; 2]> {
+    let .Ok(piece) = (try extract(source, [part.clone()])) else { return .None }
+    let ends: Option<[u32; 2]> = .None
+    for n in piece.nodes {
+        let .Some(line) = n.line else { continue }
+        ends = .Some(if ends is .Some(e) { [std.num.min(e[0], line), std.num.max(e[1], line)] } else { [line, line] })
+    }
+    ends
+}

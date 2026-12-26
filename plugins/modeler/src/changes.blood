@@ -1,0 +1,156 @@
+/// What differs between two builds, part by part, in a few words each.
+namespace pe_modeler
+
+/// `text` without the zeros after its point that say nothing.
+priv fn trimmed(text: str) -> str {
+    let bytes: [u8] = text
+    if !text.contains(".") { return text.clone() }
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '0' { end -= 1 }
+    if end > 0 && bytes[end - 1] == '.' { end -= 1 }
+    text[0..end].clone()
+}
+/// Three significant digits, or millimetres for something small.
+pub fn metres(x: f64) -> str {
+    let size = std.f64.abs(x)
+    let text = trimmed(kernel.fixed(x, if size >= 10.0 { 1 } else if size >= 1.0 { 2 } else { 3 }))
+    if text == "-0" || text.is_empty() { "0" } else { text }
+}
+/// Four significant digits.
+priv fn digits(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let places = 3i64 - std.f64.floor(std.f64.log10(std.f64.abs(x))).to_i64()
+    trimmed(kernel.fixed(x, std.num.clamp(places, 0i64, 9i64).to_u64()))
+}
+priv fn is_far(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
+    for i in 0..3 { if std.f64.abs(a[i] - b[i]) > tolerance { return true } }
+    false
+}
+/// The word of a value that is written as one.
+priv fn word<T: std.Json>(value: T) -> str { (try std.json.decode<str>(std.json.encode(value))).ok() ?? "" }
+
+/// `hinge -90..0°`, for tables and reasons.
+pub fn joint_words(p: PartRow) -> str {
+    let .Some(j) = p.joint else { return "" }
+    let kind = word(j.kind)
+    let unit = if is_turning(j.kind) { "°" } else { " m" }
+    let pitch = if j.pitch is .Some(p) { ", ${metres(p)} m a turn" } else { "" }
+    let follows = if j.follows is .Some(f) { ", follows ${f.joint}${follow_words(j.kind, f)}" } else { "" }
+    match j.range() {
+        .Some(ends) => "$kind ${metres(ends[0])}..${metres(ends[1])}$unit$pitch$follows"
+        .None => "$kind$pitch$follows"
+    }
+}
+priv fn follow_words(kind: recipe.JointKind, f: FollowRow) -> str {
+    if f.times is .Some(k) {
+        // As the recipe counts, in degrees and metres.
+        let slides = f.slides ?? false
+        let own = k * (if slides == is_turning(kind) { if slides { 57.29577951308232 } else { 0.017453292519943295 } } else { 1.0 })
+        return if std.f64.abs(own - 1.0) < 1.0e-9 { "" } else { " ${digits(own)} times" }
+    }
+    if f.values is .Some(v) { return " by ${v.len()} pairs" }
+    if f.keeps is .Some(k) { " and keeps $k" } else { "" }
+}
+/// `boom to stick, in 4 pieces`.
+pub fn reach_words(p: PartRow) -> Option<str> {
+    let .Some(r) = p.reach else { return .None }
+    let pieces = if r.pieces is .Some(run) { ", stretches over ${run[0]} pieces" } else { "" }
+    .Some("${p.parent ?? ""} to ${r.to}$pieces")
+}
+
+/// How the shape differs: which sizes, and by how much.
+priv fn reshaped(a: PartRow, b: PartRow) -> str {
+    let out: Vec<str> = []
+    let (from, to) = (a.size(), b.size())
+    let axes = [i for i in 0u64..3 if std.f64.abs(from[i] - to[i]) > 5.0e-5]
+    // As many digits as it takes to see a difference.
+    let alike = axes.any(|i| metres(from[i]) == metres(to[i]))
+    let show = |x: f64| -> str { if alike { kernel.fixed(x, 4) } else { metres(x) } }
+    if axes.len() == 1 {
+        let i = axes[0]
+        let names: [str; 3] = ["x", "y", "z"]
+        out.push("size in ${names[i]} ${show(from[i])} → ${show(to[i])} m")
+    } else if axes.len() > 1 {
+        out.push("size ${std.text.join([show(x) for x in from], " × ")} → ${std.text.join([show(x) for x in to], " × ")} m")
+    }
+    for (name, x, y) in [("volume", a.volume, b.volume), ("surface", a.area, b.area)] {
+        let percent = if std.f64.abs(x) > 1.0e-12 { (y / x - 1.0) * 100.0 } else { 0.0 }
+        if std.f64.abs(percent) >= 0.05 { out.push("$name ${if percent >= 0.0 { "+" } else { "" }}${kernel.fixed(percent, 1)}%") }
+    }
+    if a.triangles != b.triangles { out.push("${a.triangles} → ${b.triangles} triangles") }
+    if out.is_empty() { "reshaped: details moved within the same size" } else { "reshaped: ${std.text.join(out, ", ")}" }
+}
+
+/// Why a part differs, with what matters most first. Empty when nothing visible or physical did.
+pub fn reasons(a: PartRow, b: PartRow) -> Vec<str> {
+    let out: Vec<str> = []
+    if !a.same_shape(b) { out.push(reshaped(a, b)) }
+    let (from, to) = (a.center(), b.center())
+    if is_far(from, to, 5.0e-5) { out.push("moved (${metres(to[0] - from[0])}, ${metres(to[1] - from[1])}, ${metres(to[2] - from[2])}) m") }
+    if a.parent != b.parent { out.push("parent ${a.parent ?? "nothing"} → ${b.parent ?? "nothing"}") }
+    if !same_json(a.joint, b.joint) {
+        let name = |p: PartRow| -> str { if p.joint is .Some(_) { joint_words(p) } else { "fixed" } }
+        let (was, is_now) = (name(a), name(b))
+        out.push(if was == is_now { "$is_now settings" } else { "joint $was → $is_now" })
+    } else if a.joint is .Some(_) && is_far(a.origin, b.origin, 5.0e-5) {
+        out.push("pivot moved")
+    }
+    if !same_json(a.reach, b.reach) {
+        let name = |p: PartRow| -> str { if p.reach is .Some(r) { "`${r.to}`" } else { "nothing" } }
+        let (was, is_now) = (name(a), name(b))
+        out.push(if was == is_now { "the places it reaches between moved" } else { "reaches to $was → $is_now" })
+    }
+    if a.materials != b.materials { out.push("material ${std.text.join(a.materials, "+")} → ${std.text.join(b.materials, "+")}") }
+    if a.mass != b.mass {
+        let name = |p: PartRow| -> str { if p.mass is .Some(m) { "${kernel.short(m)} kg" } else { "by its material" } }
+        out.push("mass ${name(a)} → ${name(b)}")
+    }
+    if a.colliders != b.colliders { out.push("colliders") }
+    if !same_json(a.sockets, b.sockets) { out.push("sockets") }
+    if a.touches != b.touches { out.push("touches") }
+    if a.decals != b.decals { out.push("decals") }
+    if a.coats != b.coats { out.push("coat") }
+    out
+}
+
+/// The texels along a side that a record's model got.
+priv fn Record.edge(r: Record) -> Option<u32> {
+    let .Some(t) = r.texture else { return .None }
+    let .Some(q) = Quality.of(r.quality) else { return .None }
+    .Some(std.num.min(t, q.texture))
+}
+/// What changed from one build to the next, as a JSON object.
+pub fn compare_records(before: Record, after: Record) -> str {
+    let changed = Fields.new()
+    let same = 0u64
+    for b in after.parts {
+        let .Some(i) = before.find(b.name) else { continue }
+        let why = reasons(before.parts[i], b)
+        if why.is_empty() { same += 1 } else { changed.put("${b.name}", std.text.join(why, "; ")) }
+    }
+    let out = Fields.new()
+    out.put("added", [p.name.clone() for p in after.parts if before.find(p.name) is .None])
+    out.put("removed", [p.name.clone() for p in before.parts if after.find(p.name) is .None])
+    out.raw("changed", changed.text())
+    out.put("unchanged", same)
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for k in before.materials.keys_view() { names.insert(k.clone(), true) }
+    for k in after.materials.keys_view() { names.insert(k.clone(), true) }
+    let shades: Vec<str> = []
+    for name in names.keys_cloned() {
+        match ((try before.materials.get(name)).ok(), (try after.materials.get(name)).ok()) {
+            (.Some(a), .Some(b)) => if a != b { shades.push("$name changed") }
+            (.None, _) => shades.push("$name added")
+            _ => shades.push("$name removed")
+        }
+    }
+    if !shades.is_empty() { out.put("materials", shades) }
+    // Only a size that nobody asked for. Another quality is a request.
+    if before.quality == after.quality {
+        if before.edge() is .Some(a) { if after.edge() is .Some(b) {
+            if a != b { out.put("texture", "size $a → $b, from the area to cover and the finest decal. To hold one size, set atlas in the recipe: finish({ atlas: $a }).") }
+        } }
+    }
+    if before.clips != after.clips { out.put("clips", "${std.text.join(before.clips, ", ")} → ${std.text.join(after.clips, ", ")}") }
+    out.text()
+}
