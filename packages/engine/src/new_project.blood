@@ -1,0 +1,108 @@
+/// `project.create`: a new project in a folder of its own.
+namespace engine
+
+priv const NEW_GAME: str = "{\"schema\":1,\"id\":\"blank\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}"
+priv const NEW_INTERFACE: str = "{\"version\":1,\"fonts\":{\"numbers\":\"builtin:mono\"},\"initial\":{\"saved\":false},\"hotKeys\":{\"Escape\":\"back\",\"Back\":\"back\"}}"
+
+/// What a new project starts with: a camera, a script that keeps its state, and screens to start,
+/// stop and save the game.
+pub fn Project.starting(id: str, name: str) -> Project {
+    let game = object_value(NEW_GAME)
+    set_member(mut game, "id", text_value(id))
+    set_member(mut game, "name", text_value(name))
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("game.json", file_text(game))
+    let _ = texts.insert("scenes/main.scene.json", file_text(object_value(BLANK_SCENE)))
+    let _ = texts.insert("scripts/game.venom", NEW_PROJECT_SCRIPT.clone())
+    let _ = texts.insert("ui/config.json", file_text(object_value(NEW_INTERFACE)))
+    let _ = texts.insert("ui/game.css", NEW_PROJECT_STYLE.clone())
+    let _ = texts.insert("ui/game.jsx", "${NEW_PROJECT_CONTROLS}\n${NEW_PROJECT_VIEW}")
+    Project.seen_in(files_of(texts))
+}
+
+/// A project that somebody has asked for.
+pub struct NewProject {
+    pub path: str
+    pub actor: str
+    pub request_key: str
+    /// The digest of the request. It tells who may go on in a folder that a stopped request has left.
+    pub input: str
+    pub project: Project
+}
+
+fn EngineService.create_project(svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let _ = check_id(svc.actor)?
+    let args = parse_json_obj(args_json)?
+    if !svc.allowed_grants.has(.Commit) { return .Err(EngineFault.new("capability_denied", "Only somebody with the grant `commit` can create a project.")) }
+    if (j_opt_str(args, "template") ?? "blank") != "blank" { return .Err(EngineFault.new("invalid_request", "Only the template `blank` is supported.")) }
+    let id = check_id(j_opt_str(args, "id") ?? "blank")?
+    let name = j_opt_str(args, "name") ?? "Untitled"
+    if name.is_empty() || name.len() > 100u64 { return .Err(EngineFault.new("invalid_request", "`name` needs 1 to 100 bytes.")) }
+    let project = Project.starting(id, name)
+    project.validate()?
+    Errands.create(NewProject {
+        path: j_req_str(args, "path")?
+        actor: svc.actor.clone()
+        request_key: extract_request_key(args)?
+        input: request_hash(args_json)
+        project: move project
+    })
+}
+
+/// Makes the folder, its history and then the files. The same request can be asked again, also after
+/// it was stopped, and has the same answer.
+pub fn create_in_folder(what: NewProject) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, what.path) { return .Err(EngineFault.new("invalid_request", "The `path` of a new project must be absolute.")) }
+    let root = std.path.normalize_in(flavor, what.path)
+    claim_folder(root, pe_codec.digest_str("${what.actor}\n${what.input}"))?
+    let db = SqliteProjectStore.open(root, .Some(what.project.clone_project()), what.actor, .Full)?
+    let answer = write_new_project(mut db, what)
+    db.close()
+    answer
+}
+
+/// Notes in an empty folder for whom it is. One that is noted for the same request already is fine too.
+priv fn claim_folder(root: str, mark: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let failed = || EngineFault.new("io_error", "The folder '$root' cannot be made or read.")
+    let there = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    if !there {
+        let above = std.path.parent_in(std.path.host_flavor(), root) catch { _ => return .Err(failed()) }
+        if !(std.sys.Fs.exists(above) catch { std.sys.IoError { .. } => false }) {
+            return .Err(EngineFault.new("invalid_request", "There is no folder '$above' to make a project in."))
+        }
+        if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err(failed()) }
+    }
+    let note = "$root/.engine/created.json"
+    let noted = std.sys.Fs.exists(note) catch { std.sys.IoError { .. } => return .Err(failed()) }
+    if noted {
+        let text = std.sys.Fs.read_text(note) catch { _ => return .Err(failed()) }
+        let known = j_opt_str(parse_json_obj(text)?, "input") ?? ""
+        if known == mark { return .Ok(()) }
+        return .Err(EngineFault.new("project_exists", "'$root' has a project already. Choose a new folder."))
+    }
+    let entries = std.sys.Fs.list(root) catch { _ => return .Err(failed()) }
+    if entries.len() > 0u64 { return .Err(EngineFault.new("project_exists", "'$root' is not empty. Choose a new folder.")) }
+    if (try std.sys.Fs.make_dir_all("$root/.engine")).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.write("$note.part", std.bytes.of_str("{\"input\":\"$mark\"}\n"))).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.rename("$note.part", note)).is_err() { return .Err(failed()) }
+    .Ok(())
+}
+
+priv fn write_new_project(mut db: SqliteProjectStore, what: NewProject) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let op = "project.create"
+    if db.store.check_receipt(what.actor, op, what.request_key, what.input)? is .Some(before) { return .Ok(before) }
+    let revision = db.store.branch_head("main")?
+    let folder = db.folder()
+    let _ = save_or_go_on(mut db.store, mut folder, revision)?
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"project\":"); jb.push_str(db.root)
+    jb.push_raw(",\"id\":"); jb.push_str(what.project.game.id)
+    jb.push_raw(",\"revision\":"); jb.push_str(revision)
+    jb.push_raw(",\"template\":\"blank\",\"entities\":"); jb.push_u64(what.project.scene.entities.len())
+    jb.push_byte(125u8)
+    let answer = jb.into_str()
+    db.store.save_receipt(what.actor, op, what.request_key, what.input, answer)
+    db.sync_store()?
+    .Ok(answer)
+}
