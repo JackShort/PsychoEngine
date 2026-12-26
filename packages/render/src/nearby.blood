@@ -1,0 +1,151 @@
+/// Spheres sorted by where they stand on the ground, to find those near a
+/// place without asking all of them. A city has hundreds of lamps and ten
+/// thousand models, and only a few of these belong together.
+namespace pe_render
+
+/// Metres along one side of a square.
+priv const NEARBY_CELL: f32 = 32.0f32
+/// Squares along one side at most. What stands beyond counts to the last one.
+priv const NEARBY_SIDE: u64 = 256u64
+
+@derive(Copy)
+pub struct NearbySphere {
+    pub center: pe_math.Vec3
+    pub radius: f32
+    pub index: u32
+}
+
+pub struct Nearby {
+    priv low: [i32; 2]
+    priv size: [u64; 2]
+    /// Where the items of each square start.
+    priv starts: Vec<u32>
+    priv items: Vec<NearbySphere>
+    /// How far one of them can reach out of the square its centre is in.
+    priv pad: f32
+    /// Those that reach further than a square is wide.
+    priv large: Vec<NearbySphere>
+    priv unsorted: Vec<NearbySphere>
+    priv high: [i32; 2]
+    priv count: u32
+}
+
+priv fn nearby_square(v: f32) -> i32 {
+    pe_math.f32_clamp(std.f32.floor(v / NEARBY_CELL), -1.0e6f32, 1.0e6f32).to_i32()
+}
+
+/// The square of the distance from the origin to a box. `half` is half its size.
+@inline
+pub fn box_apart(center: pe_math.Vec3, half: pe_math.Vec3) -> f32 {
+    center.abs().sub(half).max(pe_math.Vec3.zero()).length_squared()
+}
+
+pub fn Nearby.new() -> Nearby {
+    Nearby {
+        low: [0i32; 2], size: [0u64; 2], starts: [], items: [], pad: 0.0f32
+        large: [], unsorted: [], high: [0i32; 2], count: 0u32
+    }
+}
+
+/// Forget the last ones. `add` each new one, then `sort` them. Each is known by its number.
+pub fn Nearby.clear(mut n: Nearby) {
+    n.large.clear()
+    n.unsorted.clear()
+    n.pad = 0.0f32
+    n.count = 0u32
+    n.low = [std.i32.MAX; 2]
+    n.high = [std.i32.MIN; 2]
+}
+
+pub fn Nearby.add(mut n: Nearby, center: pe_math.Vec3, radius: f32) {
+    let item = NearbySphere { center, radius, index: n.count }
+    n.count += 1u32
+    if radius > NEARBY_CELL || !center.is_finite() {
+        n.large.push(item)
+        return
+    }
+    n.pad = pe_math.f32_max(n.pad, radius)
+    let at: [i32; 2] = [nearby_square(center.x), nearby_square(center.z)]
+    for k in 0u64..2u64 {
+        n.low[k] = std.num.min(n.low[k], at[k])
+        n.high[k] = std.num.max(n.high[k], at[k])
+    }
+    n.unsorted.push(item)
+}
+
+pub fn Nearby.sort(mut n: Nearby) {
+    for k in 0u64..2u64 {
+        n.size[k] = if n.unsorted.is_empty() { 0u64 } else { std.num.min((n.high[k] - n.low[k]).to_u64() + 1u64, NEARBY_SIDE) }
+    }
+    // Count, then place.
+    let squares = n.size[0u64] * n.size[1u64]
+    n.starts.clear()
+    for _ in 0u64..squares + 1u64 { n.starts.push(0u32) }
+    for i in 0u64..n.unsorted.len() {
+        let at = n.index(n.unsorted[i].center)
+        n.starts[at + 1u64] += 1u32
+    }
+    for i in 1u64..n.starts.len() { n.starts[i] += n.starts[i - 1u64] }
+    n.items.clear()
+    for i in 0u64..n.unsorted.len() { n.items.push(n.unsorted[i]) }
+    for i in 0u64..n.unsorted.len() {
+        let item = n.unsorted[i]
+        let at = n.index(item.center)
+        n.items[n.starts[at].to_u64()] = item
+        n.starts[at] += 1u32
+    }
+    n.unsorted.clear()
+    // Every start has moved on to the next one.
+    let i = squares
+    while i > 0u64 {
+        n.starts[i] = n.starts[i - 1u64]
+        i -= 1u64
+    }
+    n.starts[0u64] = 0u32
+}
+
+priv fn Nearby.along(n: Nearby, k: u64, v: f32) -> u64 {
+    std.num.clamp(nearby_square(v) - n.low[k], 0i32, n.size[k].to_i32() - 1i32).to_u64()
+}
+
+priv fn Nearby.index(n: Nearby, center: pe_math.Vec3) -> u64 {
+    n.along(1u64, center.z) * n.size[0u64] + n.along(0u64, center.x)
+}
+
+/// Whether one of them touches this box. `half` is half its size.
+pub fn Nearby.reaches(n: Nearby, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
+    for s in n.large {
+        if box_apart(s.center.sub(center), half) <= s.radius * s.radius { return true }
+    }
+    if n.items.is_empty() { return false }
+    let (x, z) = (half.x + n.pad, half.z + n.pad)
+    let (left, right) = (n.along(0u64, center.x - x), n.along(0u64, center.x + x))
+    for row in n.along(1u64, center.z - z)..n.along(1u64, center.z + z) + 1u64 {
+        let start = row * n.size[0u64]
+        for i in n.starts[start + left].to_u64()..n.starts[start + right + 1u64].to_u64() {
+            let s = n.items[i]
+            if box_apart(s.center.sub(center), half) <= s.radius * s.radius { return true }
+        }
+    }
+    false
+}
+
+/// Put the numbers of those that touch this sphere into `out`, in no particular order.
+pub fn Nearby.touching(n: Nearby, center: pe_math.Vec3, radius: f32, mut out: Vec<u32>) {
+    out.clear()
+    for s in n.large {
+        let most = s.radius + radius
+        if s.center.sub(center).length_squared() <= most * most { out.push(s.index) }
+    }
+    if n.items.is_empty() { return }
+    let reach = radius + n.pad
+    let (left, right) = (n.along(0u64, center.x - reach), n.along(0u64, center.x + reach))
+    for row in n.along(1u64, center.z - reach)..n.along(1u64, center.z + reach) + 1u64 {
+        let start = row * n.size[0u64]
+        for i in n.starts[start + left].to_u64()..n.starts[start + right + 1u64].to_u64() {
+            let s = n.items[i]
+            let most = s.radius + radius
+            if s.center.sub(center).length_squared() <= most * most { out.push(s.index) }
+        }
+    }
+}

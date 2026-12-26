@@ -1,0 +1,682 @@
+namespace pe_render
+
+priv fn lamp_at(x: f32) -> art.RadianceLight {
+    art.RadianceLight {
+        pos_radius: [x, 1.0f32, 0.0f32, 3.0f32]
+        color_watts: [1.0f32, 1.0f32, 1.0f32, 20.0f32]
+        direction: [0.0f32; 4], cone: [0.0f32; 4]
+    }
+}
+
+priv fn open_lens(fov: f32) -> pe_math.Mat4 {
+    let h = 1.0f32 / std.f32.tan(fov * 0.5f32)
+    let r = 300.0f32 / (0.1f32 - 300.0f32)
+    pe_math.Mat4.from_cols(
+        pe_math.vec4(h, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, h, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, r, -1.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, r * 0.1f32, 0.0f32),
+    )
+}
+
+priv fn eye_at(eye: pe_math.Vec3, fov: f32) -> LampCamera {
+    let ahead = pe_math.vec3(0.0f32, 0.0f32, -1.0f32)
+    LampCamera {
+        eye, forward: ahead
+        clip: open_lens(fov).mul_mat4(pe_math.Mat4.from_translation(eye.neg()))
+        focal: 400.0f32
+    }
+}
+
+/// Eye at +Z looking along -Z, wide enough to see every face near the origin.
+priv fn room_camera() -> LampCamera { eye_at(pe_math.vec3(0.0f32, 1.0f32, 12.0f32), 1.4f32) }
+
+priv fn mapped(n: u64) -> Vec<LampSource> {
+    [LampSource { id: "l$i", mode: .Map } for i in 0u64..n]
+}
+
+priv fn plan_of(move ids: Vec<LampSource>, tier: QualityTier) -> LampPlan {
+    let faces = 0u64
+    for s in ids { if s.mode == .Map { faces += 6u64 } }
+    LampPlan.new(move ids, LampBudget.new(tier), faces)
+}
+
+priv fn post(x: f32, y: f32, z: f32, half: f32, stamp: u64, step: f32) -> LampCaster {
+    LampCaster { center: pe_math.vec3(x, y, z), half: pe_math.Vec3.splat(half), stamp, sway: 0u64, cut: false, step }
+}
+
+/// Tiles never overlap, the book points at valid faces only and every
+/// view projects its own axis to the tile centre.
+priv fn check_plan(p: LampPlan, lights: [art.RadianceLight]) needs { std.test.Asserts } {
+    let tiles: Vec<LampTile> = []
+    for e in p.entries { if e.tile is .Some(t) { tiles.push(t) } }
+    let used = 0u64
+    let side = p.edge.to_u64()
+    for i in 0u64..tiles.len() {
+        let a = tiles[i]
+        used += a.size.to_u64() * a.size.to_u64()
+        assert a.x + a.size <= p.edge && a.y + a.size <= p.edge
+        if tiles.len() > 400u64 { continue }
+        for j in i + 1u64..tiles.len() {
+            let b = tiles[j]
+            assert a.x + a.size <= b.x || b.x + b.size <= a.x || a.y + a.size <= b.y || b.y + b.size <= a.y
+        }
+    }
+    assert used + p.free_texels() == side * side
+    let views = 0u64
+    for e in p.entries {
+        let v = p.face_view(e.key.lamp.to_u64(), e.key.face.to_u64())
+        assert (v != 0u32) == e.valid
+        if !e.valid { continue }
+        views += 1u64
+        let view = p.views[v.to_u64() - 1u64]
+        let .Some(t) = e.tile else { assert false; continue }
+        assert view.tile == (t.x >> 4u32) | ((t.y >> 4u32) << 12u32) | (trailing_zeros_u32(p.edge) << 24u32) | (trailing_zeros_u32(t.size) << 28u32)
+        assert view.near == e.near && view.far == e.range && view.tan_half == std.f32.tan(e.half)
+        let at = lights[e.key.lamp.to_u64()].pos_radius
+        let q = e.key.clip.mul_vec4(pe_math.vec3(at[0u64], at[1u64], at[2u64]).add(e.axis).extend(1.0f32))
+        assert std.f32.abs(q.x / q.w) < 1.0e-5f32 && std.f32.abs(q.y / q.w) < 1.0e-5f32
+        assert q.z / q.w >= 0.0f32 && q.z / q.w < 1.0f32
+    }
+    assert views == p.views.len()
+}
+
+/// One frame: take up the edge the last frame asked for, as the
+/// renderer does before it records, then plan.
+priv fn look_at(mut p: LampPlan, lights: [art.RadianceLight], casters: [LampCaster], actors: [LampCaster], view: LampCamera) -> Option<Vec<LampMove>> needs { std.test.Asserts } {
+    let moves = p.apply_resize()
+    p.plan(lights, view, casters, actors, LampFrame { plugins: true })
+    check_plan(p, lights)
+    moves
+}
+
+priv fn run_plan(mut p: LampPlan, lights: [art.RadianceLight], casters: [LampCaster], actors: [LampCaster]) needs { std.test.Asserts } {
+    let _ = look_at(mut p, lights, casters, actors, room_camera())
+}
+
+test "tiles split and merge back to whole roots" {
+    let b = LampBudget.new(.Standard)
+    // A lone largest tile fills its own edge; several fill three quarters.
+    let one = 1024u64 * 1024u64
+    let full = 2048u64 * 2048u64 * 3u64 / 4u64
+    assert b.atlas(0u64, 0u64) == 1024u32 && b.atlas(one, 1u64) == 1024u32 && b.atlas(one, 2u64) == 2048u32
+    assert b.atlas(full, 9u64) == 2048u32 && b.atlas(full + 1u64, 9u64) == 4096u32
+    assert LampBudget.new(.Mobile).atlas(std.u64.MAX >> 8u64, 9u64) == 1024u32
+    let t = LampTiles.new(2048u32, 1024u32, 5u32)
+    let small: Vec<LampTile> = []
+    for _ in 0..20 { if t.take(4u32) is .Some(s) { small.push(s) } }
+    let .Some(big) = t.take(0u32) else { assert false; return }
+    assert small.len() == 20u64 && small[0u64].size == 64u32 && big.size == 1024u32
+    assert t.free_texels() == 4u64 * one - 20u64 * 64u64 * 64u64 - one
+    for s in small { t.give(s) }
+    t.give(big)
+    for _ in 0..4 { assert t.take(0u32) is .Some(_) }
+    assert t.take(4u32) is .None
+}
+
+test "depth survives a change of the frame but not a lamp that moved" {
+    let p = plan_of(mapped(1u64), .Standard)
+    let cells: [LampSource; 2] = [LampSource { id: "a", mode: .Map }, LampSource { id: "b", mode: .Map }]
+    p.follow(1u64, cells)
+    let lights: [art.RadianceLight; 3] = [lamp_at(0.0f32), lamp_at(2.1f32), lamp_at(-2.3f32)]
+    // The project may ask for more faces than it did at the start.
+    for _ in 0..12 { run_plan(mut p, lights, [], []) }
+    let all = p.requested
+    assert all > 8u64 && p.hits == all
+    let by = pe_math.vec3(-64.0f32, 0.0f32, 32.0f32)
+    let eye = pe_math.vec3(0.0f32, 1.0f32, 12.0f32)
+    for round in 0u32..2u32 {
+        eye = eye.add(by)
+        for i in 0u64..3u64 {
+            lights[i].pos_radius[0u64] += by.x
+            lights[i].pos_radius[2u64] += by.z
+        }
+        p.shift(by)
+        // One that also moved by itself is drawn again.
+        if round == 1u32 { lights[1u64].pos_radius[0u64] += 0.1f32 }
+        let _ = look_at(mut p, lights, [], [], eye_at(eye, 1.4f32))
+        if round == 0u32 { assert p.requested == all && p.hits == all } else {
+            assert p.hits < all
+            for e in p.entries { if e.valid && e.key.lamp != 1u32 { assert e.state == .Cached } }
+        }
+    }
+    for _ in 0..12 { let _ = look_at(mut p, lights, [], [], eye_at(eye, 1.4f32)) }
+    // Another cell's lamp takes the row of the last one.
+    cells[1u64] = LampSource { id: "c", mode: .Map }
+    p.follow(1u64, cells)
+    assert p.ids.len() == 3u64 && p.ids[2u64].id == "c"
+    lights[2u64].pos_radius[0u64] += 1.0f32
+    let _ = look_at(mut p, lights, [], [], eye_at(eye, 1.4f32))
+    for e in p.entries { if e.valid && e.key.lamp == 2u32 { assert e.state == .Updated } }
+    p.follow(1u64, [])
+    assert p.ids.len() == 1u64
+}
+
+test "color changes retain depth and changed casters discard it" {
+    let p = plan_of(mapped(1u64), .Standard)
+    let lights: [art.RadianceLight; 1] = [lamp_at(0.0f32)]
+    let objects: [LampCaster; 1] = [post(0.0f32, 1.0f32, 0.0f32, 0.5f32, 3u64, 1.0f32)]
+    run_plan(mut p, lights, objects, [])
+    // Faces looking at the camera's side of the room come first.
+    assert p.updates.len() == 4u64 && p.hits == 0u64 && p.requested == 6u64
+    run_plan(mut p, lights, objects, [])
+    assert p.updates.len() == 2u64 && p.hits == 4u64
+    lights[0u64].color_watts = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    run_plan(mut p, lights, objects, [])
+    assert p.updates.len() == 0u64 && p.hits == 6u64
+    objects[0u64].stamp = 4u64
+    run_plan(mut p, lights, objects, [])
+    assert p.updates.len() == 4u64 && p.hits == 0u64
+    lights[0u64].pos_radius[0u64] = 0.05f32
+    run_plan(mut p, lights, objects, [])
+    assert p.hits == 0u64
+    // A film draws all of them at once, also when a plant sways beside the lamp.
+    let film = plan_of(mapped(1u64), .Standard)
+    film.film()
+    assert film.slots() >= 6u64
+    lights[0u64] = lamp_at(0.0f32)
+    for sway in 0u64..3u64 {
+        objects[0u64].sway = sway
+        run_plan(mut film, lights, objects, [])
+        assert film.updates.len() == 6u64 && film.views.len() == 6u64
+        // Its atlas has its size from the first picture on.
+        assert film.edge == 4096u32 && film.resizes == 1u32
+    }
+}
+
+/// A turn of the cut that the clusters are drawn from redraws the faces
+/// that hold some, a few at a time, and takes none of them away.
+test "new detail waits for draws that nothing else needs" {
+    let p = plan_of(mapped(2u64), .Standard)
+    let lights: [art.RadianceLight; 2] = [lamp_at(-1.0f32), lamp_at(1.0f32)]
+    // Clusters around the first lamp, whole pieces around the other.
+    let casters: [LampCaster; 2] = [post(-1.0f32, 1.0f32, 0.0f32, 0.5f32, 3u64, 1.0f32), post(1.0f32, 1.0f32, 0.0f32, 0.5f32, 3u64, 1.0f32)]
+    casters[0u64].cut = true
+    let eye = pe_math.vec3(0.0f32, 1.0f32, 12.0f32)
+    for _ in 0..4 { let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32)) }
+    let all = p.requested
+    let cut = 0u64
+    for e in p.entries { if e.cut { cut += 1u64 } }
+    assert all == 12u64 && cut >= 6u64 && cut < 12u64 && p.hits == all
+    // The camera creeps: the last detail still fits.
+    for turn in 1u64..4u64 {
+        p.detail = LampDetail { turn, rests: false }
+        eye.x += 0.1f32
+        let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32))
+        assert p.hits == all && p.refreshed == 0u64
+    }
+    // It went far: some faces at a time, with frames in between.
+    eye.x += 4.0f32
+    p.detail.turn = 4u64
+    let drawn: Vec<u64> = []
+    let sum = 0u64
+    for _ in 0..9 {
+        let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32))
+        assert p.views.len() == all && p.hits + p.refreshed == all && p.updates.len() == p.refreshed
+        drawn.push(p.refreshed)
+        sum += p.refreshed
+    }
+    assert drawn[0u64] == 4u64 && drawn[1u64] == 0u64 && drawn[2u64] == 0u64 && drawn[3u64] == 0u64
+    assert drawn[4u64] == std.num.min(4u64, cut - 4u64) && sum == cut
+    for e in p.entries { assert e.cut == (e.look.turn == 4u64) }
+    // It rests: the exact detail, as soon as draws are free. A lamp that
+    // moved comes first.
+    p.detail = LampDetail { turn: 5u64, rests: true }
+    lights[1u64].pos_radius[0u64] += 0.05f32
+    let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32))
+    assert p.updates.len() == 4u64 && p.refreshed == 0u64
+    for _ in 0..8 { let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32)) }
+    assert p.views.len() == all && p.hits == all
+    for e in p.entries { if e.cut { assert e.look.turn == 5u64 } }
+    // With actors about, the static depth under them is what gets redrawn.
+    let actor: [LampCaster; 1] = [post(-1.0f32, 1.0f32, 1.2f32, 0.4f32, 0u64, 1.0f32)]
+    for _ in 0..4 { let _ = look_at(mut p, lights, casters, actor, eye_at(eye, 1.4f32)) }
+    p.detail.turn = 6u64
+    let again = 0u64
+    for _ in 0..8 {
+        let _ = look_at(mut p, lights, casters, actor, eye_at(eye, 1.4f32))
+        assert p.views.len() == all
+        again += p.refreshed
+    }
+    assert again == cut && p.updates.is_empty()
+    // Wind around the other lamp takes every draw. New detail still gets
+    // its turn before long, and no face loses its shadow.
+    lights[1u64].pos_radius[0u64] = 9.0f32
+    casters[1u64] = post(9.0f32, 1.0f32, 0.0f32, 2.0f32, 3u64, 1.0f32)
+    eye.x = 4.0f32
+    for _ in 0..12 { let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32)) }
+    all = p.requested
+    assert p.views.len() == all && p.hits == all
+    p.detail = LampDetail { turn: 7u64, rests: false }
+    eye.x += 0.1f32
+    let last = 0u64
+    for i in 1u64..120u64 {
+        casters[1u64].sway = i
+        let _ = look_at(mut p, lights, casters, [], eye_at(eye, 1.4f32))
+        assert p.views.len() == all && p.updates.len() <= p.budget.statics
+        if p.refreshed > 0u64 { last = i }
+    }
+    for e in p.entries { if e.seen == p.generation && e.cut { assert e.look.turn == 7u64 } }
+    // Sixty frames after they were last drawn, shortly before the wind.
+    assert last >= 40u64 && last < 80u64
+}
+
+test "coverage sizes tiles and far lights take small ones" {
+    let p = plan_of(mapped(3u64), .Standard)
+    let lights: [art.RadianceLight; 3] = [lamp_at(0.0f32); 3]
+    lights[0u64].pos_radius = [0.0f32, 1.0f32, 9.0f32, 6.0f32]
+    lights[1u64].pos_radius = [0.0f32, 1.0f32, -120.0f32, 3.0f32]
+    lights[2u64].pos_radius = [0.0f32, 1.0f32, 40.0f32, 3.0f32]
+    for _ in 0..4 { run_plan(mut p, lights, [], []) }
+    // Every face of the near light wants the largest tile, so the atlas
+    // grew from one largest tile to hold six.
+    let largest: [u32; 3] = [0u32; 3]
+    for e in p.entries {
+        if e.tile is .Some(t) {
+            let k = e.key.lamp.to_u64()
+            largest[k] = std.num.max(largest[k], t.size)
+        }
+        // A light behind the camera requests nothing.
+        assert e.key.lamp != 2u32
+        if e.key.lamp == 0u32 {
+            assert e.valid
+            if e.tile is .Some(t) { assert t.size >= 512u32 }
+        }
+    }
+    assert p.edge == 4096u32 && largest[0u64] == 1024u32 && p.resizes == 1u32
+    assert largest[1u64] <= 64u32 && p.culled == 6u64
+}
+
+test "many lights exceed the old twelve views" {
+    let p = plan_of(mapped(40u64), .Standard)
+    assert p.edge == 1024u32
+    let lights: Vec<art.RadianceLight> = []
+    for i in 0u32..40u32 {
+        let l = lamp_at(0.0f32)
+        l.pos_radius = [(i % 8u32).to_f32() * 4.0f32 - 14.0f32, 1.0f32, -(i / 8u32).to_f32() * 4.0f32 - 4.0f32, 2.5f32]
+        lights.push(l)
+    }
+    for _ in 0..80 { run_plan(mut p, lights, [], []) }
+    assert p.views.len() > 150u64 && p.views.len() == p.requested && p.updates.is_empty() && p.edge == p.wanted
+    let compact = plan_of(mapped(40u64), .Compact)
+    assert compact.edge == 512u32 && compact.budget.largest == 512u32
+}
+
+test "the atlas grows with the view and shrinks after a while" {
+    let p = plan_of(mapped(12u64), .Standard)
+    let lights: Vec<art.RadianceLight> = []
+    for i in 0u32..12u32 {
+        let l = lamp_at(0.0f32)
+        l.pos_radius = [(i % 4u32).to_f32() * 3.0f32 - 4.5f32, 1.0f32, 4.0f32 - (i / 4u32).to_f32() * 3.0f32, 6.0f32]
+        lights.push(l)
+    }
+    // The first frame plans in one largest tile and asks for more.
+    assert look_at(mut p, lights, [], [], room_camera()) is .None
+    let wanted = p.wanted
+    assert wanted > 1024u32 && p.resize == Option.Some(wanted)
+    assert look_at(mut p, lights, [], [], room_camera()) is .Some(_)
+    assert p.edge == wanted && p.resizes == 1u32
+    for _ in 0..40 { run_plan(mut p, lights, [], []) }
+    assert p.views.len() == p.requested && p.hits == p.requested
+    // Seen from far away the same lights want small tiles. The atlas
+    // keeps its edge until the view has asked for half of it for
+    // a number of frames in a row, then moves every tile it can.
+    let far = eye_at(pe_math.vec3(0.0f32, 1.0f32, 60.0f32), 0.5f32)
+    let frames = 0u32
+    while p.resize is .None && frames < LAMP_SHRINK_FRAMES + 4u32 {
+        assert look_at(mut p, lights, [], [], far) is .None
+        assert p.edge == wanted
+        frames += 1u32
+    }
+    assert frames >= LAMP_SHRINK_FRAMES && frames <= LAMP_SHRINK_FRAMES + 2u32
+    assert p.wanted <= wanted / 2u32 && p.resize == Option.Some(p.shrink)
+    let small = p.shrink
+    assert small >= p.wanted && small < wanted
+    // The resize carries depth: moved faces stay cached rather than redraw.
+    let .Some(moves) = look_at(mut p, lights, [], [], far) else { assert false; return }
+    assert p.edge == small && p.resizes == 2u32 && !moves.is_empty() && small == p.wanted
+    for m in moves { assert m.from.size == m.to.size || m.from.size == 2u32 * m.to.size }
+    let kept = 0u64
+    for e in p.entries { if e.valid && e.state == .Cached { kept += 1u64 } }
+    assert kept > 0u64
+    // Close again: it grows on the next frame, and tiles that pressure
+    // shrank in the small atlas take their wanted size.
+    assert look_at(mut p, lights, [], [], room_camera()) is .None
+    assert p.resize == Option.Some(wanted)
+    assert look_at(mut p, lights, [], [], room_camera()) is .Some(_)
+    for _ in 0..40 { run_plan(mut p, lights, [], []) }
+    for e in p.entries { if e.valid { if e.tile is .Some(t) { assert t.level <= e.want + 1u32 } } }
+    assert p.views.len() == p.requested
+}
+
+priv fn touched_by_actors(p: LampPlan) -> u64 {
+    let n = 0u64
+    for e in p.entries { if e.actors != 0u64 { n += 1u64 } }
+    n
+}
+
+test "actors compose over cached static depth" {
+    let p = plan_of(mapped(1u64), .Standard)
+    let lights: [art.RadianceLight; 1] = [lamp_at(0.0f32)]
+    let walls: [LampCaster; 1] = [post(1.0f32, 1.0f32, 0.0f32, 0.2f32, 12u64, 1.0f32)]
+    let actor: [LampCaster; 1] = [post(0.0f32, 1.0f32, 1.2f32, 0.4f32, 0u64, 1.0f32)]
+    for _ in 0..3 { run_plan(mut p, lights, walls, []) }
+    assert !p.cache && p.hits == 6u64
+    // The actor reaches the +Z face and its neighbours. Only those draw
+    // the static layer again, once, into the new cache.
+    run_plan(mut p, lights, walls, actor)
+    let touched = touched_by_actors(p)
+    assert p.cache && touched >= 1u64 && touched < 6u64
+    assert p.compositions.len() == touched && p.updates.len() <= touched
+    for step in 1u64..7u64 {
+        actor[0u64].center.x += 0.01f32
+        actor[0u64].stamp = step
+        run_plan(mut p, lights, walls, actor)
+    }
+    // Moving actors now cost compositions alone.
+    assert p.updates.is_empty() && p.compositions.len() == touched && p.hits == 6u64 - touched
+    for e in p.entries { if e.actors != 0u64 { assert e.state == .Composed && e.valid } }
+    // One that rests costs nothing.
+    run_plan(mut p, lights, walls, actor)
+    assert p.updates.is_empty() && p.compositions.is_empty() && p.hits == 6u64
+    // When the actor leaves, one more composition erases it.
+    run_plan(mut p, lights, walls, [])
+    assert p.updates.is_empty() && p.compositions.len() == touched
+    run_plan(mut p, lights, walls, [])
+    assert p.compositions.is_empty() && p.hits == 6u64
+}
+
+/// Three lamps in one bed of plants, the last of them far away.
+priv fn bed_lights() -> [art.RadianceLight; 3] {
+    let far = lamp_at(0.0f32)
+    far.pos_radius[2u64] = -30.0f32
+    [lamp_at(-2.0f32), lamp_at(2.0f32), far]
+}
+priv fn bed_plants() -> LampCaster { post(0.0f32, 0.0f32, -15.0f32, 24.0f32, 5u64, 1.0f32) }
+
+test "swaying casters keep every face and all take turns" {
+    let p = plan_of(mapped(3u64), .Standard)
+    let lights = bed_lights()
+    let plants: [LampCaster; 1] = [bed_plants()]
+    for _ in 0..12 { run_plan(mut p, lights, plants, []) }
+    let all = p.requested
+    assert all > 12u64 && p.hits == all
+    let drawn: [u32; 3] = [0u32; 3]
+    let longest = 0u64
+    for frame in 1u64..241u64 {
+        plants[0u64].sway = frame
+        run_plan(mut p, lights, plants, [])
+        assert p.views.len() == all && p.updates.len() == 4u64 && p.held == all - 4u64
+        for e in p.entries {
+            let now = e.exact == p.generation
+            assert if now { e.state == .Updated } else { e.state == .Held }
+            longest = std.num.max(longest, p.generation - e.exact)
+            if now { drawn[e.key.lamp.to_u64()] += 1u32 }
+        }
+        // Held depth did not change, so plugins need no new copy of it.
+        assert p.exports.len() <= 4u64
+    }
+    // Those far away wait longer, but not forever.
+    assert longest <= LAMP_LATE + (all + 3u64) / 4u64
+    assert drawn[2u64] > 0u32 && drawn[0u64] > drawn[2u64] * 3u32 / 2u32
+    // In still air everything catches up and rests.
+    for _ in 0u64..(all + 3u64) / 4u64 + 1u64 { run_plan(mut p, lights, plants, []) }
+    assert p.hits == all && p.held == 0u64 && p.updates.is_empty()
+    // So does the wind of terrain cards, which reaches every face.
+    for _ in 0..20 {
+        p.plan(lights, room_camera(), plants, [], LampFrame { wind: true })
+        assert p.views.len() == all && p.updates.len() == 4u64
+    }
+}
+
+test "a changed caster keeps its shadow until its turn" {
+    let p = plan_of(mapped(3u64), .Standard)
+    let lights = bed_lights()
+    let casters: [LampCaster; 2] = [bed_plants(), post(-2.0f32, 0.0f32, 0.0f32, 1.0f32, 1u64, 0.0f32)]
+    for frame in 1u64..20u64 {
+        casters[0u64].sway = frame
+        run_plan(mut p, lights, casters, [])
+    }
+    let all = p.requested
+    assert p.views.len() == all
+    // The post under the first lamp changes in every frame and takes every
+    // draw. The lamp's faces take turns, and none goes without a shadow.
+    let longest = 0u64
+    for frame in 20u64..60u64 {
+        casters[0u64].sway = frame
+        casters[1u64].stamp = frame
+        run_plan(mut p, lights, casters, [])
+        assert p.views.len() == all && p.updates.len() == 4u64
+        for e in p.entries {
+            let q = casters[1u64].center.sub(e.origin).to_array()
+            if e.key.lamp == 0u32 && touches_face(q, [1.001f32; 3], e.key.face.to_u64()) { longest = std.num.max(longest, p.generation - e.exact) }
+        }
+    }
+    assert longest >= 1u64 && longest <= 2u64
+    // Once it rests, all have what it is now.
+    for _ in 0u64..all { run_plan(mut p, lights, casters, []) }
+    assert p.hits == all && p.held == 0u64
+    // A lamp that moves has nothing old to show.
+    lights[0u64].pos_radius[0u64] -= 1.0f32
+    run_plan(mut p, lights, casters, [])
+    assert p.updates.len() == 4u64 && p.views.len() < all
+    for e in p.entries { assert e.valid || e.key.lamp == 0u32 }
+}
+
+test "lamps take turns at moving casters and none goes dark" {
+    // Twelve lamps in two rows, near and far, with one moving caster at each.
+    let p = plan_of(mapped(12u64), .Standard)
+    let lights: Vec<art.RadianceLight> = []
+    let actors: Vec<LampCaster> = []
+    for i in 0u32..12u32 {
+        let (x, z) = ((i % 6u32).to_f32() * 3.0f32 - 7.5f32, if i < 6u32 { -4.0f32 } else { -90.0f32 })
+        let l = lamp_at(x)
+        l.pos_radius[2u64] = z
+        lights.push(l)
+        actors.push(post(x, 1.0f32, z + 1.2f32, 0.4f32, 1u64, 0.02f32))
+    }
+    p.budget.composed = 8u64
+    for _ in 0..40 { run_plan(mut p, lights, [], []) }
+    let all = p.requested
+    assert p.views.len() == all && all > 40u64
+    let drawn: [u32; 2] = [0u32; 2]
+    let longest = 0u64
+    for frame in 1u64..241u64 {
+        for i in 0u64..12u64 { actors[i].stamp = frame }
+        run_plan(mut p, lights, [], actors)
+        assert p.views.len() == all && p.compositions.len() <= 8u64
+        if frame <= 40u64 { continue }
+        for e in p.entries {
+            if e.actors == 0u64 { continue }
+            longest = std.num.max(longest, p.generation - e.composed)
+            if e.composed == p.generation { drawn[if e.key.lamp >= 6u32 { 1u64 } else { 0u64 }] += 1u32 }
+        }
+    }
+    // Those nearby follow more often, those far away before long.
+    assert drawn[1u64] > 0u32 && drawn[0u64] > drawn[1u64] * 2u32 && longest < 40u64
+    // What got nowhere to be seen needs no new picture in every frame.
+    p.budget.composed = 200u64
+    let some = 0u64
+    for frame in 241u64..281u64 {
+        for i in 0u64..12u64 {
+            actors[i].stamp = frame
+            actors[i].step = 1.0e-5f32
+        }
+        run_plan(mut p, lights, [], actors)
+        some += p.compositions.len()
+    }
+    let touched = touched_by_actors(p)
+    assert some >= 3u64 * touched && some <= 7u64 * touched
+    // When all rest, the last ones catch up and then nothing is drawn.
+    for _ in 0u64..LAMP_LATE + 1u64 { run_plan(mut p, lights, [], actors) }
+    assert p.hits == all && p.held == 0u64 && p.compositions.is_empty()
+    // Gone, they leave no shadow behind.
+    run_plan(mut p, lights, [], [])
+    for e in p.entries { assert e.valid && e.shown_actors == 0u64 }
+}
+
+test "actors compose over held depth" {
+    let p = plan_of(mapped(3u64), .Standard)
+    let lights = bed_lights()
+    let plants: [LampCaster; 1] = [bed_plants()]
+    let actor: [LampCaster; 1] = [post(-2.0f32, 1.0f32, 1.2f32, 0.4f32, 0u64, 1.0f32)]
+    let over = 0u64
+    let all = 0u64
+    for frame in 1u64..60u64 {
+        plants[0u64].sway = frame
+        actor[0u64].stamp = frame
+        run_plan(mut p, lights, plants, actor)
+        if frame == 19u64 { all = p.requested }
+        if frame < 20u64 { continue }
+        assert p.views.len() == all && p.updates.len() == 4u64
+        for e in p.entries {
+            let (.Some(shown), .Some(drawn)) = (e.shown, e.drawn) else { assert false; continue }
+            assert shown.sway == drawn.sway && e.shown_actors == e.actors
+            assert e.actors == 0u64 || (e.state is .Updated | .Composed)
+            if e.state == .Composed && shown.sway != e.key.sway { over += 1u64 }
+        }
+    }
+    assert over > 0u64
+    // It leaves, and one composition over the same old depth erases it.
+    run_plan(mut p, lights, plants, [])
+    for e in p.entries { assert e.valid && e.shown_actors == 0u64 }
+}
+
+test "films hold no depth and a moved frame or atlas keeps it" {
+    let p = plan_of(mapped(3u64), .Standard)
+    let lights = bed_lights()
+    let plants: [LampCaster; 1] = [bed_plants()]
+    for frame in 1u64..20u64 {
+        plants[0u64].sway = frame
+        run_plan(mut p, lights, plants, [])
+    }
+    let all = p.requested
+    // The frame moves, then the atlas: held depth moves along with both.
+    plants[0u64].sway = 20u64
+    p.shift(pe_math.Vec3.zero())
+    p.resize = .Some(p.edge * 2u32)
+    assert look_at(mut p, lights, plants, [], room_camera()) is .Some(_)
+    assert p.views.len() == all && p.held > 0u64
+    // An exposure of a film shows its own four draws and nothing older.
+    for frame in 21u64..30u64 {
+        plants[0u64].sway = frame
+        p.plan(lights, room_camera(), plants, [], LampFrame { hold: false })
+        assert p.views.len() == 4u64 && p.updates.len() == 4u64 && p.held == 0u64
+    }
+}
+
+test "compact prioritizes visible lights and never shows stale faces" {
+    let ids = mapped(3u64)
+    ids[2u64].mode = .None
+    let p = plan_of(move ids, .Compact)
+    let lights: [art.RadianceLight; 3] = [lamp_at(22.0f32), lamp_at(0.0f32), lamp_at(0.0f32)]
+    let objects: [LampCaster; 1] = [post(22.0f32, 0.0f32, 0.0f32, 1.0f32, 1u64, 1.0f32)]
+    for _ in 0..6 { run_plan(mut p, lights, objects, []) }
+    assert p.modes[2u64] == 2u8 && p.views.len() == p.requested
+    objects[0u64].center = pe_math.Vec3.unit_y()
+    run_plan(mut p, lights, objects, [])
+    assert p.updates.len() <= 2u64
+    for e in p.entries { if !e.valid { assert e.state == .Proxy } }
+    lights[1u64].color_watts[3u64] = 0.0f32
+    run_plan(mut p, lights, objects, [])
+    for e in p.entries { if e.valid { assert e.key.lamp == 0u32 } }
+    assert p.modes[1u64] == 0u8
+}
+
+test "a spot uses one face and overrides bypass maps" {
+    let p = plan_of(mapped(1u64), .Compact)
+    let l = lamp_at(0.0f32)
+    l.direction = [0.0f32, -1.0f32, 0.0f32, 0.7f32]
+    l.cone[0u64] = 0.92f32
+    let lights: [art.RadianceLight; 1] = [l]
+    run_plan(mut p, lights, [], [])
+    assert p.requested == 1u64
+    run_plan(mut p, lights, [], [])
+    assert p.hits == 1u64
+    p.plan(lights, room_camera(), [], [], LampFrame { overrides: true })
+    assert p.entries.is_empty() && p.views.is_empty()
+    run_plan(mut p, lights, [], [])
+    assert p.updates.len() == 1u64
+    // Switching maps off keeps the tile parked, and on again it is cached.
+    run_plan(mut p, lights, [], [])
+    p.plan(lights, room_camera(), [], [], LampFrame { maps: false })
+    assert p.views.is_empty() && p.entries.len() == 1u64
+    run_plan(mut p, lights, [], [])
+    assert p.hits == 1u64 && p.updates.is_empty()
+}
+
+test "a lone spot fills an atlas of its own tile" {
+    let p = plan_of(mapped(1u64), .Standard)
+    let l = lamp_at(0.0f32)
+    l.pos_radius[3u64] = 8.0f32
+    l.direction = [0.0f32, 0.0f32, -1.0f32, 0.7f32]
+    l.cone[0u64] = 0.92f32
+    let lights: [art.RadianceLight; 1] = [l]
+    // Seen from afar it takes a small tile, which then stands where
+    // the whole-atlas tile goes once the camera comes close.
+    for _ in 0..3 { let _ = look_at(mut p, lights, [], [], eye_at(pe_math.vec3(0.0f32, 1.0f32, 60.0f32), 1.4f32)) }
+    if p.entries[0u64].tile is .Some(t) { assert t.size <= 128u32 }
+    for _ in 0..3 { let _ = look_at(mut p, lights, [], [], eye_at(pe_math.vec3(0.0f32, 1.0f32, 2.0f32), 1.4f32)) }
+    let .Some(tile) = p.entries[0u64].tile else { assert false; return }
+    assert p.requested == 1u64 && p.edge == 1024u32 && p.wanted == 1024u32 && tile.size == 1024u32 && p.resizes == 0u32
+}
+
+test "rectangles skip faces behind them and plugins get stable layers" {
+    let p = plan_of(mapped(1u64), .Standard)
+    let l = lamp_at(0.0f32)
+    l.direction = [0.0f32, -1.0f32, 0.0f32, 0.5f32]
+    l.cone = [0.0f32, 0.0f32, 8.0f32 * art.LIGHT_SHAPE_RECT.to_f32(), 0.25f32]
+    let lights: [art.RadianceLight; 1] = [l]
+    run_plan(mut p, lights, [], [])
+    for e in p.entries { assert e.key.face != 2u32 }
+    for _ in 0..3 { run_plan(mut p, lights, [], []) }
+    let layers = p.legacy.clone()
+    let count = 0u64
+    for l in layers { if l is .Some(_) { count += 1u64 } }
+    assert count == 5u64 && p.exports.is_empty()
+    run_plan(mut p, lights, [], [])
+    assert p.legacy == layers
+    let .Some(first) = layers[0u64] else { assert false; return }
+    assert p.legacy_slots[first.lamp.to_u64() * 6u64 + first.face.to_u64()] == 1u8
+}
+
+test "every face of 1024 lamps fits the uniform and overflow book" {
+    assert LAMP_VIEWS == 6144u64 && LAMP_UNIFORM_FACE_WORDS * 4u64 + LAMP_UNIFORM_VIEWS * LAMP_VIEW_WORDS * 4u64 == 44032u64
+    let budget = LampBudget {
+        edge: 8192, largest: 128, smallest: 64, preferred: 64, detail: 0.25
+        statics: LAMP_VIEWS, empty: LAMP_VIEWS, composed: 0, legacy_edge: 256, legacy_layers: 12
+    }
+    let p = LampPlan.new(mapped(CLUSTER_MAX_LAMPS), budget, 6u64 * CLUSTER_MAX_LAMPS)
+    let lights: Vec<art.RadianceLight> = []
+    for i in 0u32..1024u32 {
+        let l = lamp_at(0.0f32)
+        let row = (if i < 512u32 { i / 32u32 } else { 31u32 - i / 32u32 }).to_f32() * 1.5f32 + 20.0f32
+        l.pos_radius = [(i % 32u32).to_f32() - 15.5f32, if i < 512u32 { 1.0f32 } else { 2.0f32 }, -row, 4.0f32]
+        lights.push(l)
+    }
+    // Frame 0 plans and asks to grow the atlas; frame 1 resizes and fills every view.
+    for _ in 0..2 { run_plan(mut p, lights, [], []) }
+    assert p.views.len() > 2048u64 && p.views.len() == p.requested && p.overflow_faces_used
+    let (low, last) = (false, false)
+    for e in p.entries {
+        if e.valid && e.key.lamp < 256u32 { low = true }
+        if e.valid && e.key.lamp == 1023u32 { last = true }
+    }
+    assert low && last
+}
+
+test "modes count proxy, map, none and inactive lamps" {
+    let ids = mapped(4u64)
+    ids[1u64].mode = .Proxy
+    ids[2u64].mode = .None
+    let p = plan_of(move ids, .Standard)
+    let off = lamp_at(4.0f32)
+    off.color_watts[3u64] = 0.0f32
+    let lights: [art.RadianceLight; 5] = [lamp_at(0.0f32), lamp_at(1.0f32), lamp_at(2.0f32), off, lamp_at(3.0f32)]
+    run_plan(mut p, lights, [], [])
+    assert p.total_lamps == 5u64 && p.active_lamps == 4u64 && p.inactive_lamps == 1u64
+    assert p.mode_counts == [2u64, 1u64, 1u64]
+    // Turning local shadow maps off counts the mapped lamp as falling back to proxy.
+    p.plan(lights, room_camera(), [], [], LampFrame { maps: false })
+    assert p.mode_counts == [3u64, 0u64, 1u64] && !p.maps_enabled
+}
