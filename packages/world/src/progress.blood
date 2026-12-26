@@ -1,0 +1,181 @@
+/// What a player keeps from one run to the next: unlocked levels, coins, records. A save is a
+/// recording and belongs to one version of a game. Progress is plain data in sections, each with a
+/// version of its own, so an update can carry it on.
+///
+/// The run never reads a store. The player hands the document in as the input `progress`, so a
+/// recording holds it and replays anywhere. What the game returns waits until the player takes it.
+namespace world
+
+const PROGRESS_SECTIONS: u64 = 256u64
+/// For games with the budgets of a web page, times the scale of their scripts.
+const WEB_PROGRESS_BYTES: u64 = 65_536u64
+
+pub struct ProgressSection {
+    pub name: str
+    pub version: u64
+    /// An object, as JSON.
+    pub data: str
+}
+
+/// What a script reads as `progress`.
+pub struct ProgressDocument {
+    /// It rises with every write, so a store can tell an older document.
+    pub serial: u64
+    pub sections: Vec<ProgressSection>
+    /// The run knew an older document, so the game has to join both.
+    pub resumed: bool
+}
+
+/// What a game returned, for the player to store.
+pub struct ProgressWrite {
+    /// The serial of the document that the game knew, or 0.
+    pub read: u64
+    pub sections: Vec<ProgressSection>
+}
+
+pub fn ProgressDocument.text(d: ProgressDocument) -> str {
+    let out = JsonBuf.with_capacity(256u64)
+    out.push_raw("{\"format\":1,\"serial\":")
+    out.push_u64(d.serial)
+    out.push_raw(",\"sections\":")
+    push_progress_sections(mut out, d.sections.view_of())
+    if d.resumed { out.push_raw(",\"resumed\":true") }
+    out.push_raw("}")
+    out.into_str()
+}
+
+pub fn push_progress_sections(mut out: JsonBuf, sections: [ProgressSection]) {
+    out.push_raw("{")
+    for i in 0u64..sections.len() {
+        if i > 0u64 { out.push_raw(",") }
+        out.push_key(sections[i].name)
+        out.push_raw("{\"version\":")
+        out.push_u64(sections[i].version)
+        out.push_raw(",\"data\":")
+        out.push_raw(sections[i].data)
+        out.push_raw("}")
+    }
+    out.push_raw("}")
+}
+
+/// Checks a document before it goes into a run.
+pub fn check_progress(text: str) -> Result<ProgressDocument, str> {
+    let read = document_of(text) catch { _ => return .Err("progress must be an object") }
+    read
+}
+
+/// The sections that a step returned as `{sections}`. `most` is what the game may keep.
+pub fn returned_progress(text: str, most: u64) -> Result<Vec<ProgressSection>, str> {
+    let sections = only_member(text, "sections") catch { _ => .None }
+    let .Some(inner) = sections else { return .Err("progress must be {sections}") }
+    let out = read_progress_sections(inner)?
+    // Room for the fields that a store adds.
+    let bytes = inner.len() + 256u64
+    if bytes > most { return .Err("progress may take ${most / 1024u64} KiB and is ${(bytes + 1023u64) / 1024u64} KiB") }
+    .Ok(move out)
+}
+
+/// How many bytes of progress a game with these limits may keep.
+pub fn progress_limit(b: ResolvedSimulationBudgets) -> u64 {
+    if b.is_unconstrained() { return PROGRESS_MAX_BYTES }
+    std.num.min(WEB_PROGRESS_BYTES * b.vm_scale().to_u64(), PROGRESS_MAX_BYTES)
+}
+
+/// The sections of `{"purse":{"version":1,"data":{}}}`.
+pub fn read_progress_sections(text: str) -> Result<Vec<ProgressSection>, str> {
+    let read = sections_of(text) catch { _ => return .Err("progress needs sections as an object") }
+    read
+}
+
+priv fn sections_of(text: str) -> Result<Vec<ProgressSection>, str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let count = 0u64
+    let counted = std.json.Cursor.new(all)
+    while counted.next_field()? is .Some(_) { count += 1u64 }
+    if !counted.at_end() { return .Err("progress needs sections as an object") }
+    if count > PROGRESS_SECTIONS { return .Err("progress has ${count} sections, at most ${PROGRESS_SECTIONS} are kept") }
+    let out = Vec.new<ProgressSection>()
+    let c = std.json.Cursor.new(all)
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if !is_section_name(name) { return .Err("progress section \"${name}\" needs a name of up to 64 letters, digits, '.', '_' or '-'") }
+        let read = section_of(name, f.value) catch { _ => .None }
+        let .Some(section) = read else {
+            return .Err("progress section \"${name}\" must be {version, data} with a whole version from 1 and an object as data")
+        }
+        // Of two with one name the last one counts.
+        let twin: Option<u64> = .None
+        for i in 0u64..out.len() { if out[i].name == name { twin = .Some(i) } }
+        match twin {
+            .Some(i) => {
+                out[i].version = section.version
+                out[i].data = section.data.clone()
+            }
+            .None => out.push(move section)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn section_of(name: str, value: std.json.Cursor) -> Option<ProgressSection> fails { std.json.Bad } {
+    let c = value
+    let version = 0u64
+    let data: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_lossy(f.key_raw)
+        if key == "version" { version = f.value.as_u64()? }
+        else if key == "data" && (f.value.kind()? is .Object) { data = .Some(std.text.from_utf8_lossy(f.value.raw()?)) }
+        else { return .None }
+    }
+    if version == 0u64 { return .None }
+    match data { .Some(text) => .Some(ProgressSection { name: name.clone(), version, data: text.clone() }), .None => .None }
+}
+
+priv fn is_section_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 || bytes.len() > 64u64 || !std.text.is_ascii_alnum(bytes[0u64]) { return false }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// The value of an object that has this member and no other.
+priv fn only_member(text: str, name: str) -> Option<str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let found: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        if std.text.from_utf8_lossy(f.key_raw) != name { return .None }
+        found = .Some(std.text.from_utf8_lossy(f.value.raw()?))
+    }
+    if c.at_end() { found } else { .None }
+}
+
+priv fn document_of(text: str) -> Result<ProgressDocument, str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    // The form comes first: of a later one nothing else can be judged.
+    let form = match c.opt_field("format")? { .Some(v) => v.as_u64() catch { _ => 0u64 }, .None => 0u64 }
+    if form > PROGRESS_FORMAT { return .Err("progress format ${form} needs a newer version of the engine") }
+    if form != PROGRESS_FORMAT { return .Err("progress needs format 1") }
+    let serial: Option<u64> = .None
+    let sections = "null"
+    let resumed = false
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if name == "serial" {
+            let number = f.value.as_u64() catch { _ => return .Err("progress needs a serial") }
+            serial = .Some(number)
+        }
+        else if name == "sections" { sections = std.text.from_utf8_lossy(f.value.raw()?) }
+        else if name == "resumed" { resumed = f.value.as_bool() catch { _ => return .Err("progress.resumed must be true or false") } }
+        else if name != "format" { return .Err("unknown progress field \"${name}\"") }
+    }
+    if !c.at_end() { return .Err("progress must be an object") }
+    let .Some(number) = serial else { return .Err("progress needs a serial") }
+    let kept = read_progress_sections(sections)?
+    if text.len() > PROGRESS_MAX_BYTES { return .Err("progress is larger than 1 MiB") }
+    .Ok(ProgressDocument { serial: number, sections: move kept, resumed })
+}
