@@ -26,8 +26,8 @@ priv fn waiting_room() -> Option<WaitingRoom> needs { std.sys.Poll } {
     let filter = PluginFilter.all_compiled()
     let reg = match register_stock_plugins(mut svc.plugins, filter) { .Ok(r) => move r, .Err(_) => return .None }
     svc.jobs.has_worker = true
-    let session = match svc.call("session.open", "{}") { .Ok(t) => text_in(t, "session"), .Err(_) => return .None }
-    let job = match svc.call("build.create", "{\"session\":\"${session}\",\"requestKey\":\"one\"}") { .Ok(t) => text_in(t, "id"), .Err(_) => return .None }
+    let session = match svc.call("session.open", "{}") { .Ok(t) => text_of_answer(t, "session"), .Err(_) => return .None }
+    let job = match svc.call("build.create", "{\"session\":\"${session}\",\"requestKey\":\"one\"}") { .Ok(t) => text_of_answer(t, "id"), .Err(_) => return .None }
     if svc.jobs.begin_job(job) is .Err(_) { return .None }
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
     .Some(WaitingRoom {
@@ -100,7 +100,7 @@ priv fn heard(v: Visitor) -> str needs { std.sys.Net, std.sys.Clock } {
 }
 
 /// A request about the job. `time` is `timeoutMs` as it stands in the JSON, or nothing.
-priv fn request(r: WaitingRoom, id: str, op: str, time: str) -> str {
+priv fn job_request(r: WaitingRoom, id: str, op: str, time: str) -> str {
     let more = if time.len() > 0u64 { ",\"timeoutMs\":${time}" } else { "" }
     engine.encode_daemon_request_envelope(id, r.svc.actor, op, "{\"session\":\"${r.session}\",\"job\":\"${r.job}\"${more}}")
 }
@@ -118,8 +118,8 @@ test "who waits for a job gets its end, and nobody else is held up" {
         let .Some(c) = visitor(mut r, .Unix, 3u64) else { assert false; return }
 
         // The second line of the same caller waits behind the first.
-        says_line(mut a, request(r, "a1", "job.wait", ""))
-        says_line(mut a, request(r, "a2", "job.status", ""))
+        says_line(mut a, job_request(r, "a1", "job.wait", ""))
+        says_line(mut a, job_request(r, "a2", "job.status", ""))
         // As `pe --socket FILE job.wait '{...}'` sends it.
         let typed = "{\"session\":\"${r.session}\",\"job\":\"${r.job}\",\"timeoutMs\":60000}"
         let argv = engine.JsonOut.with_capacity(256u64)
@@ -127,7 +127,7 @@ test "who waits for a job gets its end, and nobody else is held up" {
         argv.push_str_list(["job.wait", typed])
         argv.push_byte(125u8)
         says_line(mut b, engine.encode_daemon_request_envelope("b1", r.svc.actor, engine.DAEMON_CLI_OP, argv.into_str()))
-        says_line(mut c, request(r, "c1", "job.status", ""))
+        says_line(mut c, job_request(r, "c1", "job.status", ""))
         assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
         assert attend(mut r, mut c, false) == 1u64
         assert heard(c).contains("\"state\":\"running\"")
@@ -147,7 +147,7 @@ test "who waits for a job gets its end, and nobody else is held up" {
         assert heard(b).contains("\"build\":\"b1\"")
 
         // Now nobody has to wait any more.
-        says_line(mut c, request(r, "c2", "job.wait", ""))
+        says_line(mut c, job_request(r, "c2", "job.wait", ""))
         assert attend(mut r, mut c, false) == 1u64
         leave(mut r, mut a)
         leave(mut r, mut b)
@@ -168,8 +168,8 @@ test "a wait ends with its time or its caller" {
         let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Unix, 2u64) else { assert false; return }
         let before = std.perf.now_ns()
-        says_line(mut a, request(r, "a1", "job.wait", "100"))
-        says_line(mut b, request(r, "b1", "job.wait", "99999999"))
+        says_line(mut a, job_request(r, "a1", "job.wait", "100"))
+        says_line(mut b, job_request(r, "b1", "job.wait", "99999999"))
         assert attend(mut r, mut a, false) == 0u64 && attend(mut r, mut b, false) == 0u64
         assert !a.c.has_waited_enough(r.svc.jobs, before + 99_000_000u64)
         assert a.c.has_waited_enough(r.svc.jobs, std.perf.now_ns() + 100_000_000u64)
@@ -214,7 +214,7 @@ test "the service sleeps no longer than the shortest wait" {
 test "a wait over HTTP needs the token, and a wrong one is answered at once" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
-        let body = request(r, "h1", "job.wait", "")
+        let body = job_request(r, "h1", "job.wait", "")
         let head = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:4178\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
         let .Some(a) = visitor(mut r, .Http, 1u64) else { assert false; return }
         a.c.rx.push_str("${head}\r\n${body}")
@@ -233,7 +233,7 @@ test "a wait over HTTP needs the token, and a wrong one is answered at once" {
 
         // A job that nobody knows, and a time that is no number
         assert job_wait_of(r.svc, engine.encode_daemon_request_envelope("x", r.svc.actor, "job.wait", "{\"session\":\"${r.session}\",\"job\":\"job_none\"}")) is .None
-        assert job_wait_of(r.svc, request(r, "x", "job.wait", "\"soon\"")) is .None
+        assert job_wait_of(r.svc, job_request(r, "x", "job.wait", "\"soon\"")) is .None
         let _ = try std.sys.Poll.close(mut r.poller)
     }
 }
