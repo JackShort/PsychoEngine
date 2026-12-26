@@ -9,6 +9,8 @@ const INTERFACES: [(u32, &str); 3] = [(1, "Vulkan"), (2, "Metal"), (4, "Direct3D
 /// Places in the report of a stream.
 const SHADERS: usize = 3;
 const ERRORS: usize = 14;
+/// The format of an image in the numbers of a stream.
+const RGBA8: u32 = 4;
 
 struct Card(u64);
 impl Drop for Card {
@@ -102,5 +104,47 @@ fn a_refused_shader_names_its_line_and_the_reason() {
         stream.shader(1, "light", "@fragment fn g()->@location(0) vec4f{return vec4f(1.);}");
         let report = card.run(&stream);
         assert_eq!((report[SHADERS], report[ERRORS]), (1, 0));
+    });
+}
+
+#[test]
+fn a_refused_upload_counts_as_an_error() {
+    on_every_card(|card| {
+        let mut stream = Stream::default();
+        // 16 bytes, and an image of 4 by 4 pixels, both to copy to.
+        stream.put(1, &[1, 16, 8, 0, 0]);
+        stream.put(2, &[2, 4, 4, 1, 1, 1, RGBA8, 2]);
+        assert_eq!(card.run(&stream)[ERRORS], 0);
+
+        // Buffer writes, texture writes and errors of one upload of `len` bytes.
+        let upload = |command: u32, to: &[u32], len: usize| {
+            let mut stream = Stream::default();
+            let bytes = stream.bytes(&vec![7; len]);
+            stream.put(command, &[to, &bytes].concat());
+            let report = card.run(&stream);
+            ([report[6], report[7], report[ERRORS]], card.last_error(4000).replace('\n', " "))
+        };
+        for (what, (answer, said), why) in [
+            ("into the buffer", upload(14, &[1, 4], 12), ""),
+            ("behind its end", upload(14, &[1, 8], 12), "buffer of size 16"),
+            ("no whole word", upload(14, &[1, 0], 3), "Copy size 3"),
+            ("into a buffer that is none", upload(14, &[9, 0], 4), "number 9"),
+            ("into the image", upload(15, &[2, 0, 0, 0, 4, 4, 16], 64), ""),
+            ("beside the image", upload(15, &[2, 0, 1, 0, 4, 4, 16], 64), "texture of X size 4"),
+            ("too few bytes", upload(15, &[2, 0, 0, 0, 4, 4, 16], 60), "buffer of size 60"),
+            ("into a buffer as an image", upload(15, &[1, 0, 0, 0, 4, 4, 16], 64), "number 1"),
+            ("into its only layer", upload(62, &[2, 0, 0, 0, 0, 4, 4, 1, 16, 4, 0], 64), ""),
+            ("into a layer that is none", upload(62, &[2, 0, 0, 0, 1, 4, 4, 1, 16, 4, 0], 64), "texture of Z size 1"),
+        ] {
+            println!("{what}: {answer:?} {said}");
+            let good = match what {
+                "into the buffer" => [1, 0, 0],
+                "into the image" | "into its only layer" => [0, 1, 0],
+                _ => [0, 0, 1],
+            };
+            assert_eq!(answer, good, "{what}");
+            // A good upload leaves the last error as it was.
+            assert!(said.contains(why), "{what}: {said}");
+        }
     });
 }

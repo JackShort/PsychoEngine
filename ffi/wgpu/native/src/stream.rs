@@ -214,6 +214,18 @@ impl Run<'_> {
         self.report.validation_errors += 1;
     }
 
+    /// Count an upload, or its refusal. wgpu says nothing about an `id` that is none.
+    fn upload(&mut self, id: u32, known: bool, done: Option<()>, count: impl FnOnce(&mut Report) -> &mut u32) {
+        if done.is_some() {
+            *count(self.report) += 1;
+            return;
+        }
+        if !known {
+            self.c.errors.lock().unwrap().last = format!("an upload goes to number {id}, which is nothing that can take it");
+        }
+        self.refuse();
+    }
+
     /// Everything that is not part of a command list.
     fn make(&mut self, op: u32, r: &mut Words) -> Step {
         let c = self.c;
@@ -411,13 +423,10 @@ impl Run<'_> {
             }
             14 => {
                 let (id, to, bytes) = (r.u()?, r.u()?, r.bytes()?);
-                match buffer(&slots(), id) {
-                    Some(b) => {
-                        c.queue.write_buffer(b, u64::from(to), bytes);
-                        self.report.buffer_writes += 1;
-                    }
-                    None => self.report.validation_errors += 1,
-                }
+                let table = slots();
+                let to_buffer = buffer(&table, id);
+                let done = to_buffer.and_then(|b| c.checked(|| c.queue.write_buffer(b, u64::from(to), bytes)));
+                self.upload(id, to_buffer.is_some(), done, |r| &mut r.buffer_writes);
             }
             15 => {
                 let [id, mip, x, y, width, height, row] = many(r)?;
@@ -524,18 +533,20 @@ impl Run<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn fill(&mut self, id: u32, mip: u32, [x, y, z]: [u32; 3], [width, height, layers]: [u32; 3], row: u32, rows: u32, aspect: u32, bytes: &[u8]) {
-        let table = self.c.slots.read().unwrap();
-        let Some(t) = texture(&table, id) else {
-            self.report.validation_errors += 1;
-            return;
-        };
-        self.c.queue.write_texture(
-            w::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: w::Origin3d { x, y, z }, aspect: codes::aspect(aspect) },
-            bytes,
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: some(row), rows_per_image: some(rows) },
-            w::Extent3d { width, height, depth_or_array_layers: layers.max(1) },
-        );
-        self.report.texture_writes += 1;
+        let c = self.c;
+        let table = c.slots.read().unwrap();
+        let to = texture(&table, id);
+        let done = to.and_then(|texture| {
+            c.checked(|| {
+                c.queue.write_texture(
+                    w::TexelCopyTextureInfo { texture, mip_level: mip, origin: w::Origin3d { x, y, z }, aspect: codes::aspect(aspect) },
+                    bytes,
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: some(row), rows_per_image: some(rows) },
+                    w::Extent3d { width, height, depth_or_array_layers: layers.max(1) },
+                )
+            })
+        });
+        self.upload(id, to.is_some(), done, |r| &mut r.texture_writes);
     }
 
     fn group(&mut self, r: &mut Words) -> Step {
