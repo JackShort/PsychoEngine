@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-109. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-110. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ ER-108 blocks live editing of Meridian in the browser. Items marked *optional* h
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-109 · Keep the effects clock on the displayed tick · Owner: Codex (Meridian Bastion test)
+
+*Confirmed on desktop, 0.2.2 at 2bef1633e.* Smoke can jump ahead, run backwards and lose its history as play catches up after a hitch. In Meridian's Washington test, march 50 Bastions under continuous fire. After seven 17 ms frames, give `Play::pass` one 240 ms frame and another 17 ms. At ticks 411 and 412 the backlog fell from 13.54 to 4.02 ticks. The camera showed the latest completed tick both times. Shader time went from 7.0757 to 6.9337 seconds, a 142 ms rewind.
+
+`crates/desktop/src/runtime.rs` adds the full backlog to the clock even where `crates/desktop/src/play.rs` limits it during catch-up. A rewind over 1.01 ticks resets stateful particles in `plugins/vfx/src/particles/emission.rs`. The browser also adds the full remainder in `web/runtime.mjs`. The hitch was measured on desktop. This is independent of the game's own missed smoke turns.
+
+Use the same interpolation fraction for effects and the camera, as the network player already does. Verify with a stalled frame, recovery, pause and consecutive game captures. Until then, a fixed-tick preview avoids the clock jump.
 
 ### Glossy reflections
 
