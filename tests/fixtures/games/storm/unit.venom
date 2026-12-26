@@ -1,0 +1,76 @@
+/// A unit, or a copy of one that comes from the pool and leaves again.
+
+@derive(std.Json)
+pub struct State { pub n: i64 = 0i64, pub heard: i64 = 0i64, pub child: str = "", pub leaves: bool = false, pub last: str = "" }
+@derive(std.Json)
+pub struct Params { copy: bool }
+
+@derive(std.Json)
+pub struct Counter { pub n: i64 }
+@derive(std.Json)
+struct Mark { by: i64 }
+@derive(std.Json)
+pub struct Birth { pub translation: [i64; 3] }
+@derive(std.Json)
+pub struct Parts { pub counter: Counter }
+@derive(std.Json)
+struct Told { id: str, n: i64 }
+
+pub fn on_spawn(mut me: pe.Own<State, Params>, mut f: pe.Frame) { say("born", me.state.n, mut f) }
+pub fn on_start(mut me: pe.Own<State, Params>, mut f: pe.Frame) { me.state.heard += 1i64 }
+pub fn on_enable(mut me: pe.Own<State, Params>, mut f: pe.Frame) { say("on", me.state.n, mut f) }
+pub fn on_disable(mut me: pe.Own<State, Params>, mut f: pe.Frame) { say("off", if me.params.copy { 0i64 } else { me.state.n }, mut f) }
+pub fn on_destroy(mut me: pe.Own<State, Params>, mut f: pe.Frame) { say("gone", 0i64, mut f) }
+
+pub fn on_message(mut me: pe.Own<State, Params>, mut f: pe.Frame, e: pe.Message) {
+    if f.is(e.name, "leave") {
+        me.state.leaves = true
+        return
+    }
+    if f.data<i64>(e.data) is .Some(n) { me.state.heard += n }
+}
+
+pub fn on_timer(mut me: pe.Own<State, Params>, mut f: pe.Frame, t: pe.Timer) {
+    let n = f.data<i64>(t.data) ?? 0i64
+    me.state.heard += n
+    f.event("rang", Told { id: f.text(t.key), n })
+}
+
+pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    me.state.n += 1i64
+    let r = (f.draw_from("dice") * 1000.0).to_i64()
+    let id = f.me()
+    if me.params.copy {
+        if me.state.leaves || r % 9i64 == 0i64 { f.destroy_me() } else { f.write(id, "counter", Counter { n: r }) }
+        return
+    }
+    let k = r % 14i64
+    if k == 0i64 { f.set_translation(id, [r.to_f32(), me.state.n.to_f32(), 0.0f32]) }
+    if k == 1i64 { f.write(id, "counter", Counter { n: r % 100i64 }) }
+    if k == 2i64 && f.free("copy") > 0u64 {
+        let c = f.spawn_with("copy", Birth { translation: [r, 0i64, 0i64] }, pe.Plain {})
+        f.send_to(c, "move", "ping", r)
+        me.state.child = f.name(c)
+    }
+    if k == 3i64 && f.find(me.state.child) is .Some(c) { f.send(c, "leave", pe.nothing()) }
+    if k == 4i64 { f.schedule_every("k${r % 3i64}", (r % 5i64 + 1i64).to_u32(), (r % 3i64 * 2i64).to_u32(), r) }
+    if k == 5i64 { f.cancel("k${r % 3i64}") }
+    if k == 6i64 { f.emit("ping", r) }
+    if k == 7i64 { f.send_to("u-${r % 6i64}", "move", "ping", r) }
+    if k == 8i64 { f.send_down("ping", r, pe.Reach { max_depth: .Some((1i64 + r % 2i64).to_u32()) }) }
+    if k == 9i64 { f.send_up("ping", r, pe.Reach {}) }
+    if k == 10i64 { f.set_tint(id, [(r % 2i64).to_f32(), 0.0f32, 1.0f32]) }
+    if k == 11i64 { f.send_world("ping", r) }
+    if k == 12i64 { if f.has(id, "mark") { f.remove(id, "mark") } else { f.add(id, "mark", Mark { by: r }) } }
+    if k == 13i64 {
+        let q = pe.Query { near: .Some([0.0f32, 0.0f32, 0.0f32]), radius: .Some(r.to_f32()), limit: 2u32, tag: .Some("copy") }
+        let found = f.query(q)
+        me.state.heard += found.count.to_i64()
+        if found.rows.len() > 0u64 { me.state.last = f.name(found.rows[found.rows.len() - 1u64].id) }
+    }
+}
+
+fn say(kind: str, n: i64, mut f: pe.Frame) {
+    let id = f.id()
+    f.event(kind, Told { id, n })
+}

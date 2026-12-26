@@ -152,3 +152,72 @@ test "a game of behaviors that spawn, touch, talk, wait and go home" {
         }
     }
 }
+
+/// A board, eight units of which some are parts of others, and a pool of five copies.
+fn storm() -> Vec<world.ScriptActor> {
+    let out: Vec<world.ScriptActor> = [world.ScriptActor.of("board")]
+    let above = ["", "u-0", "u-0", "u-1", "", "", "", ""]
+    for i in 0u64..13u64 {
+        let copy = i >= 8u64
+        let a = world.ScriptActor.of(if copy { "c-${i - 8u64}" } else { "u-${i}" })
+        let b = world.ScriptBinding.of("unit")
+        if copy {
+            a.name = "copy"
+            a.tags = ["copy"]
+            a.pool = "copy"
+            if (try std.json.Value.parse("{\"copy\":true}")) is .Ok(v) { b.params = v }
+        } else {
+            a.name = "unit"
+            a.parent = above[i].clone()
+        }
+        if (try std.json.Value.parse("{}")) is .Ok(v) { let _ = a.components.insert("counter", v) }
+        let _ = a.bindings.insert("move", move b)
+        out.push(move a)
+    }
+    out
+}
+
+@derive(std.Json)
+struct StormUnit { n: i64, heard: i64, child: str, leaves: bool, last: str }
+@derive(std.Json)
+struct StormWorld { heard: i64, rolls: i64 }
+
+/// The states of everyone, their places and their timers.
+fn roll_call(mut s: world.ScriptStage<GameLibrary>, mut out: std.bytes.Bytes) {
+    if (try std.json.decode<StormWorld>(state_text(mut s, "world"))) is .Ok(w) { out.push_str("${s.seen.tick} world heard ${w.heard} rolls ${w.rolls}\n") }
+    for i in 0u64..s.run.plan.actors.len() {
+        if !s.run.store.live[i] { continue }
+        let id = s.run.plan.actors[i].id.clone()
+        out.push_str("${id} ${s.run.store.generations[i]}")
+        for k in ["counter", "mark"] { if s.run.store.components[i].get_cloned(k) is .Some(v) { out.push_str(" ${k} ${v}") } }
+        if (try std.json.decode<StormUnit>(state_text(mut s, "${id}/move"))) is .Ok(u) {
+            out.push_str(" n ${u.n} heard ${u.heard} child ${std.json.encode(u.child)} leaves ${u.leaves} last ${std.json.encode(u.last)}")
+        }
+        let t = s.seen.poses[i].translation
+        let c = s.seen.looks[i].tint
+        out.push_str(" at ${t[0].to_i64()} ${t[1].to_i64()} ${t[2].to_i64()} tint ${c[0].to_i64()} ${c[1].to_i64()} ${c[2].to_i64()}\n")
+    }
+    let timers = ["${s.run.plan.owner_name(t.owner)} ${t.key} due ${t.due} every ${t.interval} ${t.data}" for t in s.run.store.timers]
+    timers.sort()
+    for t in timers { out.push_str("${t}\n") }
+}
+
+test "a long game with many wishes goes as it did in the original engine" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        match play("storm", storm()) {
+            .Err(e) => assert e == ""
+            .Ok(started) => {
+                let s = move started
+                let told = std.bytes.Bytes.new()
+                for tick in 1u32..241u32 {
+                    let seen = s.log.len()
+                    fine(s.step())
+                    for e in s.log.view_of()[seen..] { told.push_str("${e.tick} ${e.kind} ${e.detail}\n") }
+                    if tick % 40u32 == 0u32 { roll_call(mut s, mut told) }
+                }
+                expect("storm", std.text.from_utf8_lossy(told.view_of()))
+                s.run.close()
+            }
+        }
+    }
+}
