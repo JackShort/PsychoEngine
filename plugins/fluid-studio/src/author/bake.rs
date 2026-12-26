@@ -12,7 +12,7 @@ use super::{
     stored, tool, views, wait_for,
 };
 use crate::{
-    doc::{Doc, Shape},
+    doc::{Doc, Look, Shape},
     fault::Fault,
     order::{Camera, Channel, RINGS, Shot},
 };
@@ -117,9 +117,8 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let place = tool::place(db, &doc)?;
     let run = tool::run(db, &place, &doc, watch)?;
     let Some(plan) = lens::plan(&doc, &run, wish.azimuth, wish.elevation, wish.frames, wish.ease) else { return empty() };
-    let shown = if wish.hide { json!([KEPT, plan, wish.azimuth, wish.elevation, "hide", wish.right]) } else { json!([KEPT, plan, wish.azimuth, wish.elevation]) };
     // Kept beside the run, so that another size or name simulates nothing.
-    let key = blake3::hash(&serde_json::to_vec(&shown)?).to_hex()[..16].to_owned();
+    let key = key(&doc, &plan, &wish)?;
     let kept = place.beside(&format!("{key}.film"), || {
         let (wide, ground) = draw(db, &place, &doc, &plan, &wish, watch)?;
         ensure!(wide.iter().all(Plane::sound), "a drawn picture holds something that is not a number");
@@ -194,8 +193,15 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     bail!("the branch changes too fast to add the film. Send the same request again")
 }
 
+/// The name of a film beside its run. It depends on everything that the pictures of a
+/// film do and the simulation does not. Neither stage nor exposure is in them.
+fn key(doc: &Doc, plan: &Plan, wish: &Wish) -> Result<String> {
+    let look = Look { stage: None, exposure: 1., ..doc.look.clone() };
+    let shown = json!([KEPT, plan, wish.azimuth, wish.elevation, wish.hide, wish.hide && wish.right, look, doc.detail]);
+    Ok(blake3::hash(&serde_json::to_vec(&shown)?).to_hex()[..16].to_owned())
+}
 /// Goes up when a film keeps something else beside its run than before.
-const KEPT: u32 = 2;
+const KEPT: u32 = 3;
 /// Pixels along the picture of a plan for one of the finished film. The lens
 /// is wider, and a pixel should be the mean of more than one.
 const FINER: f32 = 2.;
@@ -772,6 +778,22 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_film_is_drawn_again_when_it_would_look_different() {
+        let wish = Wish { asset: "film".into(), azimuth: 0., elevation: 0., frames: None, ease: 1., edge: 512, bytes: 0, entity: None, position: None, light: true, hide: false, right: false };
+        let lens = lens::Lens { at: [0.; 3], radius: 1., aspect: 1., foot: 0., zoom: [1.; 2] };
+        let plan = Plan { frames: vec![0, 1], seconds: 1., ease: 1., looped: false, lens };
+        let of = |look: &str| {
+            let source = format!("fluid({{ cell: 0.05 }})\nsource(\"fire\", sphere(0.2), {{ fuel: 1, heat: 1300 }})\n{look}");
+            key(&crate::recipe::run(&source, &Default::default()).unwrap().doc, &plan, &wish).unwrap()
+        };
+        let plain = of("");
+        for look in ["look({ glow: 2 })", "look({ density: 6 })", "look({ warmer: 100 })", "look({ smoke: \"#404040\" })", "detail({ size: 0.2 })"] {
+            assert_ne!(of(look), plain, "{look}");
+        }
+        assert_ne!(of("detail({ size: 0.2 })"), of("detail({ size: 0.3 })"));
+        assert_eq!(of("look({ stage: \"night\", exposure: 3 })"), plain);
+    }
     #[test]
     fn a_lamp_gives_the_ground_what_the_fire_gives_it() {
         let rings = [0.7, 1., 1.5, 2.5];
