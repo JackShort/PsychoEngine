@@ -120,6 +120,8 @@ Open the game with `editable: true` and `controls: true` and press **F1**. Click
 
 While you pull, a yellow outline shows where the object will stand. When you let go, the change goes through `scene.patch` like an agent's. It is a revision with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
 
+In a large scene it takes seconds until a change is in the picture. The outline stays dashed for so long, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
+
 If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
 
 `runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, and `hand.busy` stays true until the last change is in the picture.

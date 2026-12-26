@@ -354,6 +354,22 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       assert.match((await history())[0],/^Set Desk 3 \(desk-3\) down on the ground$/)
     })
 
+    await t.test('the hand need not wait until a change is in the picture',async()=>{
+      await choose('desk-3');await press('g')
+      const total=(await pe('revision.list',{limit:1},sid)).total,from=(await stands('desk-3')).translation
+      const [x,y]=await handle('Y')
+      // Three pulls, each from where the one before has left the handle.
+      const actions=[]
+      for(let i=0;i<3;i++)actions.push({type:'pointer',x,y:y-i*30},{type:'pointerdown'},{type:'pointer',x,y:y-(i+1)*30,steps:4},{type:'pointerup'},{type:'wait',ms:60})
+      await input(...actions)
+      const after=await settled(),to=(await stands('desk-3')).translation
+      assert.equal((await pe('revision.list',{limit:1},sid)).total,total+3,'each pull is a revision')
+      assert.ok(to[1]-from[1]>.5,'they add up: '+(to[1]-from[1]))
+      near(after.hand.numbers.translation,to,2e-3,'the numbers are those of the project')
+      assert.equal(after.liveRevision,after.headRevision)
+      await press('Escape')
+    })
+
   }finally{
     if(instance)await pe('runtime.close',{instance,requestKey:key()},sid).catch(()=>{})
     if(sid)await pe('session.close',{requestKey:key()},sid).catch(()=>{})

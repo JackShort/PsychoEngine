@@ -7,7 +7,7 @@ export function installHandles() {
     if (!H) return null
     const NAMES = ['X', 'Y', 'Z'], COLORS = ['#ff7a87', '#63e685', '#6db3ff'], AXES = [H.AXES.x, H.AXES.y, H.AXES.z]
     const MODES = [['translate', 'Move (G)'], ['rotate', 'Rotate (R)'], ['scale', 'Scale (T)']]
-    const MOST = 256, REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
+    const MOST = 256, MANY = 24, REACH = 92, STEPS = { move: 0.1, turn: 15, size: 0.1 }
 
     const style = document.createElement('style')
     style.textContent = `
@@ -28,6 +28,8 @@ export function installHandles() {
     let at = null, readFor = null, reading = null
     let own = false
     let drag = null, waiting = null, stepping = null
+    // Objects whose new place isn't in the picture yet. They can be changed further meanwhile.
+    let late = [], commits = 0
     // What a move holds on to: the edges of other objects, and a grid of so many metres (0 is none).
     let edgy = false, grid = 0, lastGrid = 0.5, meeting = []
     let drawn = '', handles = [], choosing = 0
@@ -104,7 +106,7 @@ export function installHandles() {
     /** The edges of the boxes around objects and what hangs on them. */
     function outline(scene, ids, c) {
       const all = ids.flatMap(id => scene.tree(id))
-      const boxes = all.length <= 300 ? all.map(scene.corners) : ids.length <= 300 ? ids.map(id => cube(scene.around([id]))) : [cube(scene.around(ids))]
+      const boxes = all.length <= MANY ? all.map(scene.corners) : ids.length <= MANY ? ids.map(id => cube(scene.around([id]))) : [cube(scene.around(ids))]
       let d = ''
       for (const k of boxes) if (k.length === 8) d += edges(k, c)
       return d
@@ -117,22 +119,22 @@ export function installHandles() {
     function draw() {
       const st = edit.view(), c = camera(), ids = chosen()
       const changing = drag?.changes ?? stepping?.changes ?? null
-      if (!st.paused || !c || !ids.length) {
+      if (!st.paused || !c || !(ids.length || late.length || waiting)) {
         if (drawn) { svg.replaceChildren(); drawn = ''; handles = [] }
         return
       }
-      const sig = JSON.stringify([c, ids, st.gizmoMode, own, grid, readFor, waiting?.n, drag?.sig, stepping?.sig, drag?.handle.name])
+      const sig = JSON.stringify([c, ids, st.gizmoMode, own, grid, readFor, waiting?.n, late.length && commits, drag?.sig, stepping?.sig, drag?.handle.name])
       if (sig === drawn) return
       drawn = sig
       handles = []
       const scene = changing ? at.preview(changing) : at
       const out = []
-      if (changing || waiting) {
-        const show = !changing && waiting?.show
-        const d = show ? outline(at.preview(show.changes), show.ids, c) : outline(scene, ids, c)
-        out.push(node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': 4, 'stroke-opacity': 0.75, 'stroke-linecap': 'round' }),
-          node('path', { d, fill: 'none', stroke: '#ffd84d', 'stroke-width': 1.8, 'stroke-linecap': 'round', ...(waiting && !changing ? { 'stroke-dasharray': '5 4' } : {}) }))
-      }
+      const boxes = (d, dash) => out.push(node('path', { d, fill: 'none', stroke: '#05080f', 'stroke-width': 4, 'stroke-opacity': 0.75, 'stroke-linecap': 'round' }),
+        node('path', { d, fill: 'none', stroke: '#ffd84d', 'stroke-width': 1.8, 'stroke-linecap': 'round', ...(dash ? { 'stroke-dasharray': '5 4' } : {}) }))
+      const unseen = [...new Set(late.flat())].filter(id => at.rows.has(id) && !(changing && ids.includes(id)))
+      if (unseen.length) boxes(outline(at, unseen, c), true)
+      if (waiting) boxes(waiting.show ? outline(at.preview(waiting.show.changes), waiting.show.ids, c) : outline(at, ids, c), true)
+      if (changing) boxes(outline(scene, ids, c), false)
       const kind = kindOf()
       // While objects turn or grow, the handles stay about the point they do it from.
       const origin = drag && kind !== 'move' ? drag.pivot : scene.middle(ids)
@@ -371,13 +373,31 @@ export function installHandles() {
       return true
     }
 
-    let commits = 0
     /** Write changes into the project. The page shows them at once and reads the scene again afterwards. */
     async function commit(changes, message) {
       const ops = H.operations(at, changes)
       if (!ops.length) { render(); return null }
       at.place(changes)
-      return send(ops, message)
+      const mine = [...changes.keys()]
+      late.push(mine)
+      commits++
+      notify(message.split(': ')[0] + ' …')
+      render()
+      const res = await callBroker({ op: 'patch', ops, message })
+      late = late.filter(ids => ids !== mine)
+      commits++
+      await written(res, ops, message)
+      return res
+    }
+    /** After an answer. While others are out, the page knows more than the picture, so it reads after the last. */
+    async function written(res, ops, message) {
+      if (!late.length && !waiting) await read()
+      render()
+      setTimeout(() => placing?.flush())
+      if (!res?.ok || late.length) return
+      const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
+      notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
+        : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
     }
     async function copy(ids, by) {
       const used = new Set(at.rows.keys()), names = new Set([...at.rows.values()].map(e => e.name))
@@ -418,14 +438,7 @@ export function installHandles() {
       render()
       const res = await callBroker({ op: 'patch', ops, message })
       waiting = null
-      await read()
-      render()
-      setTimeout(() => placing?.flush())
-      if (res?.ok) {
-        const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
-        notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
-          : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
-      }
+      await written(res, ops, message)
       return res
     }
 
@@ -737,7 +750,7 @@ export function installHandles() {
         wasChosen = now
         if (at) findGround().then(render)
       }
-      if (!wasPaused || (st.revision !== readFor && !waiting)) read()
+      if (!wasPaused || (st.revision !== readFor && !waiting && !late.length)) read()
       wasPaused = true
       render()
     }
@@ -747,7 +760,7 @@ export function installHandles() {
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
-      busy: Boolean(waiting || reading || stepping || drag || choosing || running() || placing?.waits()),
+      busy: Boolean(waiting || late.length || reading || stepping || drag || choosing || running() || placing?.waits()),
       placing: placing?.state() ?? null, grid, edges: edgy, meets: drag ? meeting.map(m => m.id) : [],
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
     /** A line for the history about another change of the same objects. */

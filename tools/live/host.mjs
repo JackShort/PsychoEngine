@@ -327,12 +327,12 @@ export function createStudioBroker({
       let rollbackRevision=null,rolledBack=false,rollbackError=null
       try{
         // Somebody else may have written since. Only this revision goes.
-        const rb=await runPe('revision.revert',{
+        const rb=await alone(async()=>runPe('revision.revert',{
           base:(await runPe('session.attach',{})).revision,
           revision,
           message:`Studio rollback after failed swap of ${what}`,
           requestKey:nextKey('rollback'),
-        })
+        }))
         rollbackRevision=rb?.revision||null
         rolledBack=true
       }catch(rbErr){
@@ -385,14 +385,56 @@ export function createStudioBroker({
   // One change after the other. Each starts from the revision the last one left.
   const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision'])
   let changing=Promise.resolve()
+  const patches=new Set()
   function handleAction(req){
     if(!CHANGES.has(req?.op))return act(req)
-    const task=changing.then(()=>act(req))
+    // The next patch waits only until this one is in the project, not until the game shows it.
+    if(req.op==='patch'&&!req.captureSnapshots){
+      let written
+      const inProject=new Promise(resolve=>{written=resolve})
+      const task=changing.then(()=>act(req,written)).finally(written)
+      patches.add(task)
+      const done=()=>patches.delete(task)
+      task.then(done,done)
+      changing=inProject
+      return task
+    }
+    const task=changing.then(()=>Promise.allSettled([...patches])).then(()=>act(req))
     changing=task.catch(()=>{})
     return task
   }
+  // Building a large scene takes seconds. Patches that come meanwhile are shown together, with
+  // the newest. If the game can't take that one, it alone goes, and the ones before are tried.
+  const unshown=[]
+  let showing=false
+  // One reads the newest revision and writes the next at a time.
+  let writing=Promise.resolve()
+  function alone(write){
+    const task=writing.then(write)
+    writing=task.catch(()=>{})
+    return task
+  }
+  function showTogether(revision,poseMode,what){
+    return new Promise(resolve=>{
+      unshown.push({revision,poseMode,what,resolve})
+      if(!showing)showRest()
+    })
+  }
+  async function showRest(){
+    showing=true
+    while(unshown.length){
+      const other=unshown.findIndex(e=>e.poseMode!==unshown[0].poseMode)
+      const batch=unshown.splice(0,other<0?unshown.length:other),newest=batch.at(-1)
+      let shown
+      try{shown=await showOrTakeBack(newest.revision,newest.poseMode,{what:newest.what})}
+      catch(e){shown={failed:{message:String(e?.message||e),rolledBack:false,rollbackError:'none was tried'}}}
+      if(shown.applied)for(const e of batch)e.resolve({applied:{...shown.applied,revision:e.revision}})
+      else{newest.resolve(shown);unshown.unshift(...batch.slice(0,-1))}
+    }
+    showing=false
+  }
 
-  async function act(req){
+  async function act(req,written=()=>{}){
     try{
       const op=req?.op
       if(op==='describeParams')return await describeParams()
@@ -620,13 +662,13 @@ export function createStudioBroker({
       }
       if(op==='patch'){
         const prevState={...getLiveState()}
-        const head=(await runPe('session.attach',{})).revision
         if(prevState.revision&&!revisionSnapshots.has(prevState.revision)&&req.captureSnapshots){
           try{await captureSnapshot(prevState.revision)}catch{}
         }
         const message=typeof req.message==='string'?req.message.trim().slice(0,300):''
-        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],...(message&&{message}),requestKey:nextKey('patch')})
-        const {applied,failed}=await showOrTakeBack(patched.revision,req.poseMode||'preserve',{what:message.slice(0,120)||patched.revision.slice(0,12)})
+        const patched=await alone(async()=>runPe('scene.patch',{base:(await runPe('session.attach',{})).revision,ops:req.ops||[],...(message&&{message}),requestKey:nextKey('patch')}))
+        written()
+        const {applied,failed}=await showTogether(patched.revision,req.poseMode||'preserve',message.slice(0,120)||patched.revision.slice(0,12))
         if(failed)return notShown(failed,'Edit')
         undoStack.push({toRev:patched.revision,what:message||'a change'})
         redoStack.length=0

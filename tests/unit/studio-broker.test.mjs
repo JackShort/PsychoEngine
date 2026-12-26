@@ -6,7 +6,7 @@ import {createStudioBroker} from '../../tools/live/host.mjs'
 /** Keeps revisions as the engine does: each has a parent, a message and the operations that made it. */
 function journal(){
   const rows=[{revision:'r0',parent:null,message:'Start',ops:[]}]
-  const log=[],refuse={apply:false,revert:false}
+  const log=[],refuse={apply:false,revert:false,build:null,slow:0}
   let live={build:'b_r0',revision:'r0'}
   const head=()=>rows.at(-1).revision
   const commit=(message,ops)=>{rows.push({revision:'r'+rows.length,parent:head(),message,ops});return head()}
@@ -26,7 +26,11 @@ function journal(){
       return {revision:commit(args.message??'Revert '+args.revision,[{undoes:args.revision}])}
     }
     if(op==='revision.list')return {rows:[...rows].reverse().slice(0,args.limit)}
-    if(op==='build.create')return {id:args.revision}
+    if(op==='build.create'){
+      if(args.revision===refuse.build)throw Error('cannot be built')
+      return {id:args.revision}
+    }
+    if(op==='job.wait'&&refuse.slow)await new Promise(r=>setTimeout(r,refuse.slow))
     if(op==='job.wait')return {state:'succeeded',result:{build:'b_'+args.job}}
     if(op==='runtime.preflight')return {compatible:true}
     if(op==='runtime.apply'){if(refuse.apply)throw Error('no room on the card');return {applied:[]}}
@@ -130,4 +134,25 @@ test('the list of what can be placed has the models and prefabs, and their sizes
   assert.deepEqual((await ask({kind:'model',id:'desk'})).box,{lo:[-1,0,-.5],hi:[1,.8,.5]})
   const seat=await ask({kind:'prefab',id:'seat'})
   assert.deepEqual([seat.box,seat.scale],[{lo:[-1,0,-.5],hi:[1,.8,.5]},[1,2,1]])
+})
+
+test('edits that come while the game builds are written at once and shown together',async()=>{
+  const j=journal();j.refuse.slow=400
+  const built=()=>j.log.filter(([op])=>op==='build.create').map(([,a])=>a.revision)
+  const all=[1,2,3,4].map(x=>j.act(move('Step '+x,x)))
+  const undo=j.act({op:'undo'})
+  assert.deepEqual((await Promise.all(all)).map(r=>r.revision),['r1','r2','r3','r4'])
+  assert.deepEqual(built().slice(0,2),['r1','r4'],'what came between is not built')
+  assert.equal((await undo).did,'Undid: Step 4','an undo waits for the edits before it')
+  assert.equal(j.live().revision,'r5')
+})
+
+test('of edits that are shown together only the one that fails goes back',async()=>{
+  const j=journal()
+  j.refuse.build='r4';j.refuse.slow=400
+  const all=await Promise.all([1,2,3,4].map(x=>j.act(move('Step '+x,x))))
+  assert.deepEqual(all.map(r=>Boolean(r.ok)),[true,true,true,false])
+  assert.match(all[3].error,/cannot be built/);assert.equal(all[3].rolledBack,true)
+  assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r4'}]);assert.equal(j.live().revision,'r3')
+  assert.equal((await j.act({op:'undo'})).did,'Undid: Step 3')
 })
