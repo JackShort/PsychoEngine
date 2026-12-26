@@ -1,0 +1,119 @@
+/// The controls of a tick by the names of the project (`controls.blood`). What a script sees and
+/// what the state says was written by `main` for the same inputs.
+namespace world
+
+/// Tells in every tick what it sees of the controls.
+priv struct KeysModule {
+    ticks: u32
+}
+
+impl GameplayModule for KeysModule {
+    fn abi_tag(_m: KeysModule) -> ScriptAbiTag { ScriptAbiTag.new("keys", "keys.v1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: KeysModule) -> str { "keys" }
+    fn clone_module(m: KeysModule) -> KeysModule { KeysModule { ticks: m.ticks } }
+    fn snapshot_state_json(_m: KeysModule) -> str { "{}" }
+    fn restore_state_json(mut _m: KeysModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut m: KeysModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        m.ticks += 1u32
+        let names: [str; 8] = ["Fire-2", "aim", "k07", "lookX", "lookY", "moveX", "throw", "use"]
+        let seen = ""
+        for i in 0u64..8u64 {
+            let name = names[i]
+            let x = std.f64.round(ctx.view.controls.axis(name).to_f64() * 1000.0).to_i64()
+            if x != 0i64 { seen = "${seen} ${name}:${x}" }
+            if ctx.view.controls.pressed(name) { seen = "${seen} +${name}" }
+            if ctx.view.controls.released(name) { seen = "${seen} -${name}" }
+        }
+        ctx.event("keys", "\"${seen}\"")
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: KeysModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: KeysModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: KeysModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn keys_run() -> Result<Run<KeysModule>, str> {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), KeysModule { ticks: 0u32 }, "keys")
+}
+
+test "a script sees controls by any name as on main" {
+    let .Ok(run) = keys_run() else { assert false; return }
+    let inputs: [(str, u32, u8, str); 7] = [
+        ("a", 1u32, 0u8, "{\"throw\":1}"),
+        ("b", 2u32, 0u8, "{\"throw\":0.5,\"moveX\":-0.2504}"),
+        // Two in one tick: the last one counts
+        ("c", 4u32, 0u8, "{\"aim\":1}"),
+        ("d", 4u32, 0u8, "{\"moveX\":0.0004,\"use\":1,\"aim\":1}"),
+        ("e", 5u32, 1u8, "{\"use\":1}"),
+        ("f", 6u32, 0u8, "{}"),
+        ("g", 7u32, 0u8, "{\"lookX\":0.0005,\"lookY\":-0.0005,\"Fire-2\":0.3333}"),
+    ]
+    for (id, tick, seat, input) in inputs {
+        let .Ok(_) = run.input(Command.input(id, tick, seat, input)) else { assert false; return }
+    }
+    let wanted: [(str, str); 8] = [
+        ("{\"throw\":1000}", " throw:1000 +throw"),
+        ("{\"moveX\":-250,\"throw\":500}", " moveX:-250 +moveX throw:500"),
+        ("{\"moveX\":-250,\"throw\":500}", " moveX:-250 throw:500"),
+        ("{\"aim\":1000,\"use\":1000}", " aim:1000 +aim -moveX -throw use:1000 +use"),
+        ("{\"aim\":1000,\"use\":1000}", " aim:1000 use:1000"),
+        ("{}", " -aim -use"),
+        ("{\"Fire-2\":333,\"lookX\":1,\"lookY\":-1}", " Fire-2:333 +Fire-2 lookX:1 +lookX lookY:-1 +lookY"),
+        ("{\"Fire-2\":333,\"lookX\":1,\"lookY\":-1}", " Fire-2:333 lookX:1 lookY:-1"),
+    ]
+    for (held, seen) in wanted {
+        let .Ok(_) = run.step() else { assert false; return }
+        assert run.snapshot_json().contains("\"controls\":${held},\"physics\":")
+        assert run.events[run.events.len() - 1u64].detail == "\"${seen}\""
+    }
+
+    let told = ""
+    for i in 0u64..run.receipts.len() {
+        let r = run.receipts[i]
+        let taken = if r.accepted { "true" } else { "false" }
+        told = "${told}${r.tick} ${r.id} ${taken} ${r.reason}\n"
+    }
+    assert told
+        == "1 a true accept\n2 b true accept\n4 c true accept\n4 d true accept\n5 e false foreign\n6 f true accept\n7 g true accept\n"
+}
+
+test "a wrong input is refused before its tick" {
+    let .Ok(run) = keys_run() else { assert false; return }
+    let many = "\"k0\":0"
+    for i in 1u32..48u32 { many = "${many},\"k${i}\":0" }
+    let range = "invalid control or range, expected -1..1"
+    let wrong: [(str, str); 7] = [
+        ("{\"throw\":1.5}", range),
+        ("{\"no key\":1}", range),
+        ("{\"throw\":true}", "input action must be a number"),
+        ("[1]", "input needs a record of normalized axes"),
+        ("{", "invalid input JSON"),
+        ("{${many},\"k48\":0}", "at most 48 axes in an input record"),
+        ("{\"uiEvents\":[]}", "this version cannot read uiEvents in an input yet"),
+    ]
+    for (input, message) in wrong {
+        let .Err(e) = run.input(Command.input("a", 1u32, 0u8, input)) else { assert false; return }
+        assert e == message
+    }
+    assert run.input(Command.input("a", 1u32, 0u8, "{${many}}")) is .Ok(1u32)
+}
+
+test "the names of the first game follow the others" {
+    let c = ControlsState.default()
+    assert c.apply("{\"moveX\":1,\"moveY\":-0.5,\"record\":1}") is .Ok(())
+    assert c.move_x == 1.0f32 && c.move_y == -0.5f32 && c.record && c.pressed_record
+    c.begin_tick()
+    assert c.record && !c.pressed_record && !c.released_record
+    let copy = c.clone_controls()
+    assert c.apply("{}") is .Ok(())
+    assert c.move_x == 0.0f32 && !c.record && c.released_record
+    // The copy keeps its own
+    assert copy.axis("moveX") == 1.0f32 && copy.record
+}

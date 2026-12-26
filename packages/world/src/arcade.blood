@@ -3,28 +3,6 @@
 /// 100% pure-Venom `GameplayModule` execution (zero FFI, zero JSON marshaling per hook).
 namespace world
 
-/// Current held controls & single-tick edges (`pressed` / `released`).
-@derive(Copy, Eq, Show)
-pub struct ControlsState {
-    pub move_x: f32
-    pub move_y: f32
-    pub record: bool
-    pub prev_record: bool
-    pub pressed_record: bool
-    pub released_record: bool
-}
-
-pub fn ControlsState.default() -> ControlsState {
-    ControlsState {
-        move_x: 0.0f32
-        move_y: 0.0f32
-        record: false
-        prev_record: false
-        pressed_record: false
-        released_record: false
-    }
-}
-
 /// World-space presentation pose matching `crates/world/src/arcade.rs::Presentation`.
 @derive(Copy, Eq, Show)
 pub struct Presentation {
@@ -173,7 +151,7 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         hits_json: a.hits_json.clone()
         locals: clone_transform_map(a.locals)
         ui_json: a.ui_json.clone()
-        controls: a.controls
+        controls: a.controls.clone_controls()
         effects: StepEffects.new()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
@@ -302,7 +280,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
     jb.push_raw(",\"previousCamera\":")
     push_lens_json(mut jb, a.previous_camera)
     jb.push_raw(",\"controls\":")
-    push_controls_json(mut jb, a.controls)
+    a.controls.push_state(mut jb)
     jb.push_raw(",\"physics\":")
     jb.push_raw(a.physics.snapshot_json())
     jb.push_raw(",\"poses\":")
@@ -318,60 +296,9 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
     jb.push_byte(125u8)
 }
 
-/// What is held down, in thousandths and by name. What rests is left out.
-priv fn push_controls_json(mut jb: JsonBuf, c: ControlsState) {
-    let names: [str; 3] = ["moveX", "moveY", "record"]
-    let held: [i64; 3] = [thousandths(c.move_x.to_f64()), thousandths(c.move_y.to_f64()), if c.record { 1000i64 } else { 0i64 }]
-    let first = true
-    jb.push_byte(123u8)
-    for i in 0u64..3u64 {
-        if held[i] == 0i64 { continue }
-        if !first { jb.push_byte(44u8) }
-        first = false
-        jb.push_key(names[i])
-        jb.push_i64(held[i])
-    }
-    jb.push_byte(125u8)
-}
-
-@deterministic
-priv fn thousandths(x: f64) -> i64 {
-    std.f64.round(x * 1000.0).to_i64()
-}
-
-/// An axis of an input. The world knows it in thousandths, so nothing about it is missing in the
-/// text of the state.
-priv fn read_axis(input: std.json.Value, name: str) -> Result<f32, str> {
-    let x = match input.get_view(name) { .Some(v) => jval_f64_arc(v, 0.0), .None => 0.0 }
-    if !(x >= -1.0 && x <= 1.0) { return .Err("invalid control or range, expected -1..1") }
-    .Ok((thousandths(x).to_f64() / 1000.0).to_f32())
-}
-
-priv fn jval_f64_arc(v: std.json.Value, fallback: f64) -> f64 {
-    match v {
-        .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => fallback }
-        _ => fallback
-    }
-}
-
-/// Applies input JSON (`{moveX, moveY, record}`) into `ControlsState`.
+/// Applies input JSON (`{"moveX":1,"throw":1}`) to the controls.
 pub fn Arcade.apply_input_json(mut a: Arcade, input_json: str) -> Result<(), str> {
-    let v = std.json.Value.parse(input_json) catch {
-        std.json.Bad { .. } => return .Err("invalid input JSON")
-    }
-    let move_x = read_axis(v, "moveX")?
-    let move_y = read_axis(v, "moveY")?
-    a.controls.move_x = move_x
-    a.controls.move_y = move_y
-    a.controls.record = match v.get_view("record") {
-        .Some(rv) => match rv {
-            .Bool { value } => value
-            .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0
-            _ => false
-        }
-        .None => false
-    }
-    .Ok(())
+    a.controls.apply(input_json)
 }
 
 priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView {
@@ -381,7 +308,7 @@ priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView
         seat: seat
         dt: 1.0 / HZ.to_f64()
         seed: seed
-        controls: a.controls
+        controls: a.controls.clone_controls()
         actors: a.sdk.actor_views()
         free_pools: a.sdk.free_pool_slots()
     }
@@ -715,20 +642,13 @@ pub fn Arcade.step_tick<M: GameplayModule>(
     let budget = StepBudget.new(max_steps)
 
     // 1. Apply commands scheduled for this tick and compute button edges.
-    a.controls.prev_record = a.controls.record
+    a.controls.begin_tick()
     for i in 0u64..commands.len() {
         let cmd = commands[i]
-        match a.apply_input_json(cmd.input_json) {
-            .Ok(()) => {
-                receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: true, reason: "" })
-            }
-            .Err(err) => {
-                receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: false, reason: err })
-            }
-        }
+        let own = cmd.seat == seat
+        if own { a.controls.apply(cmd.input_json)? }
+        receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
     }
-    a.controls.pressed_record = a.controls.record && !a.controls.prev_record
-    a.controls.released_record = !a.controls.record && a.controls.prev_record
 
     // 2. Fire due timers (world + active behaviors).
     let due = Vec.new<SdkTimer>()
