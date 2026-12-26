@@ -27,20 +27,8 @@ fn EngineService.check_with_host(mut svc: EngineService, args_json: str) -> Resu
     let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
     let p = svc.store.read_revision(revision)?
     let host = HostChecks.none()
-    for i in 0u64..p.scripts.len() {
-        let .Some(id) = p.scripts.key_at(i) else { continue }
-        let .Some(source) = p.scripts.val_at_view(i) else { continue }
-        // `check_project` tells about one that leaves its bounds
-        if pe_script.validate_confinement(source) is .Err(_) { continue }
-        if Errands.try_script(source) is .Refused { code, message, .. } {
-            if code == "script_host_error" || code == "no_folder" {
-                host.why_not = message.clone()
-                continue
-            }
-            host.faults.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${message}", "Repair the script with script.set.")
-        }
-        host.compiled.insert(id.to_owned())
-    }
+    let game = value_or_empty(p.files, "game.json")
+    if p.scripts_together(game) { compile_together(p, game, mut host) } else { compile_each(p, mut host) }
     if svc.folder is .Some(folder) {
         for i in 0u64..p.assets.len() {
             let .Some(id) = p.assets.key_at(i) else { continue }
@@ -55,6 +43,58 @@ fn EngineService.check_with_host(mut svc: EngineService, args_json: str) -> Resu
         }
     }
     svc.check_project(revision, args, host)
+}
+
+/// Whether the host could not compile at all, which says nothing about the scripts.
+priv fn no_compiler(code: str) -> bool { code == "script_host_error" || code == "no_folder" }
+
+/// Scripts of the older form, each alone.
+priv fn compile_each(p: Project, mut host: HostChecks) needs { Errands } {
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        // `check_project` tells about one that leaves its bounds
+        if script_out_of_bounds(source, false) is .Some(_) { continue }
+        if Errands.try_script(source) is .Refused { code, message, .. } {
+            if no_compiler(code) {
+                host.why_not = message.clone()
+                continue
+            }
+            host.faults.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${message}", "Repair the script with script.set.")
+        }
+        host.compiled.insert(id.to_owned())
+    }
+}
+
+/// The scripts of a game that use each other. Its mistakes are told by script and line.
+priv fn compile_together(p: Project, game: std.json.Value, mut host: HostChecks) needs { Errands } {
+    for i in 0u64..p.scripts.len() {
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        // `check_project` tells about it
+        if script_out_of_bounds(source, true) is .Some(_) {
+            host.why_not = "They are compiled together, and one of them says something that it may not say."
+            return
+        }
+    }
+    let scripts = match p.scripts_to_compile(game) {
+        .Ok(all) => move all
+        // `check_project` tells about it
+        .Err(why) => { host.why_not = "`play.sdk` is wrong: ${why}"; return }
+    }
+    if Errands.try_game(p.game.id, scripts) is .Refused { code, message, .. } {
+        if no_compiler(code) {
+            host.why_not = message.clone()
+            return
+        }
+        let all = script_faults(message)
+        for i in 0u64..all.len() {
+            let id = all[i].script.clone()
+            let place = if all[i].line.is_empty() { "script/${id}" } else { "script/${id}:${all[i].line}" }
+            host.faults.error("script_compile_error", place, "Script '${id}' does not compile. ${all[i].why}", "Repair the script with script.set, then check again: the compiler may have stopped here.")
+        }
+        if all.is_empty() { host.faults.error("script_compile_error", "script", "The scripts of the game do not compile. ${message}", "Repair the scripts with script.set.") }
+    }
+    for i in 0u64..p.scripts.len() { if p.scripts.key_at(i) is .Some(id) { host.compiled.insert(id.to_owned()) } }
 }
 
 /// The same with all that shows without a host.
@@ -74,7 +114,7 @@ fn EngineService.check_project(svc: EngineService, revision: str, args: std.json
     let played = svc.play_to_check(revision, mut faults)?
     let before_references = faults.len()
     check_parts(p, mut faults)
-    check_scripts(p, compiled, why_not, mut faults)
+    check_scripts(p, game, compiled, why_not, mut faults)
     check_scene(p, game, mut faults)
     check_clips(p, game, mut faults)
     check_play_names(p, game, mut faults)
@@ -154,17 +194,22 @@ priv fn check_parts(p: Project, mut f: GameFaults) {
     }
 }
 
-priv fn check_scripts(p: Project, compiled: std.Set<str>, why_not: str, mut f: GameFaults) {
+priv fn check_scripts(p: Project, game: std.json.Value, compiled: std.Set<str>, why_not: str, mut f: GameFaults) {
+    let together = p.scripts_together(game)
+    if together && value_below(game, ["play"]).get_view("sdk") is .Some(sdk) {
+        let wrong = match world.ScriptConfig.parse(std.json.encode<std.json.Value>(sdk)) { .Ok(config) => config.wrong(), .Err(why) => .Some(why) }
+        if wrong is .Some(why) { f.error("schema_validation", "play.sdk", why, "Repair the value.") }
+    }
     for i in 0u64..p.scripts.len() {
         let .Some(id) = p.scripts.key_at(i) else { continue }
         let .Some(source) = p.scripts.val_at_view(i) else { continue }
         f.checked += 1u64
-        if pe_script.validate_confinement(source) is .Err(e) {
-            f.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${e.reason}", "Repair the script with script.set.")
+        if script_out_of_bounds(source, together) is .Some(why) {
+            f.error("script_compile_error", "script/${id}", "Script '${id}' does not compile. ${why}", "Repair the script with script.set.")
             continue
         }
-        // The one that the game was played with needs no compiler to be known
-        if compiled.contains(id) || id == p.game.rules { continue }
+        // An older one that the game was played with needs no compiler to be known
+        if compiled.contains(id) || (id == p.game.rules && !together) { continue }
         f.warning("script_unchecked", "script/${id}", "Nobody has compiled this script. ${why_not}", "Ask a service that has the folder of the project and the compiler.")
     }
     for i in 0u64..p.files.files.len() {

@@ -1,0 +1,90 @@
+/// The scripts of a game, as the checks look at them. They have one of two forms. An older script is
+/// alone: it turns the text of a state into another one. The newer ones are compiled together, since
+/// each may use what the others have (`docs/scripts-in-the-world.md`).
+namespace engine
+
+/// Whether a script has the older form.
+fn is_lone_script(source: str) -> bool {
+    let parts = source.split("pub fn ")
+    for i in 1u64..parts.len() {
+        if !parts[i].starts_with("step(") && !parts[i].starts_with("run(") { continue }
+        // In a comment it is only an example
+        let before = parts[i - 1u64].split("\n")
+        if before[before.len() - 1u64].contains("//") { continue }
+        let head = parts[i].split("{")
+        if head[0u64].contains("Result<str, str>") { return true }
+    }
+    false
+}
+
+/// Whether the scripts of the game are compiled together. `game` is `game.json`.
+fn Project.scripts_together(p: Project, game: std.json.Value) -> bool {
+    for name in ["behaviors", "libraries"] {
+        if !member_names(value_below(game, ["play", "sdk", name])).is_empty() { return true }
+    }
+    match p.scripts.get_view(p.game.rules) { .Some(source) => !is_lone_script(source), .None => false }
+}
+
+/// What a script says that it may not say. The compiler has not seen it for that.
+fn script_out_of_bounds(source: str, together: bool) -> Option<str> {
+    if source.trim().is_empty() { return .Some("script source is empty") }
+    if !together {
+        return match pe_script.validate_confinement(source) { .Ok(_) => .None, .Err(e) => .Some(e.reason.clone()) }
+    }
+    match pe_script.confine(source) { .Some(r) => .Some("Line ${r.line}: ${r.why}"), .None => .None }
+}
+
+/// All scripts of the game, for the compiler.
+fn Project.scripts_to_compile(p: Project, game: std.json.Value) -> Result<pe_script.GameScripts, str> {
+    let sdk = match value_below(game, ["play"]).get_view("sdk") { .Some(v) => std.json.encode<std.json.Value>(v), .None => "{\"version\":1}" }
+    let config = world.ScriptConfig.parse(sdk)?
+    config.main = p.game.rules.clone()
+    let files = Vec.new<pe_script.GameFile>()
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(source) { files.push(pe_script.GameFile { name: id.to_owned(), text: source.to_owned() }) }
+    }
+    .Ok(pe_script.GameScripts.of(config, files))
+}
+
+/// A line of a script that the compiler does not take.
+struct ScriptFault {
+    script: str
+    line: str
+    why: str
+}
+
+/// The lines that an answer of the compiler names, each once. It names them `door.venom:5`. The lines
+/// below a mistake begin with a space and explain it, and the places there are not at fault.
+fn script_faults(answer: str) -> Vec<ScriptFault> {
+    let out = Vec.new<ScriptFault>()
+    let lines = answer.split("\n")
+    for i in 0u64..lines.len() {
+        if lines[i].starts_with(" ") { continue }
+        let parts = lines[i].split(".venom:")
+        if parts.len() < 2u64 { continue }
+        let script = word_at_end(parts[0u64])
+        if script.is_empty() { continue }
+        let line = digits_at_start(parts[1u64])
+        let known = false
+        for k in 0u64..out.len() { if out[k].script == script && out[k].line == line { known = true } }
+        if !known { out.push(ScriptFault { script, line, why: lines[i].trim().to_owned() }) }
+    }
+    out
+}
+
+/// The name of a script that a text ends with.
+priv fn word_at_end(text: str) -> str {
+    let b: [u8] = text
+    let from = b.len()
+    while from > 0u64 && is_name_byte(b[from - 1u64]) { from -= 1u64 }
+    text[from..b.len()].to_owned()
+}
+
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' }
+
+priv fn digits_at_start(text: str) -> str {
+    let b: [u8] = text
+    let to = 0u64
+    while to < b.len() && b[to] >= '0' && b[to] <= '9' { to += 1u64 }
+    text[0u64..to].to_owned()
+}

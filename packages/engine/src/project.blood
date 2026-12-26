@@ -487,10 +487,15 @@ pub fn Project.simulation_id(p: Project) -> str {
     h.update_u32_le(p.game.seed)
     h.update_u32_le(p.game.tick_limit)
     h.update_str(p.game.rules)
-    if p.scripts.get_view(p.game.rules) is .Some(src) {
+    let game = value_or_empty(p.files, "game.json")
+    if p.scripts_together(game) {
+        for i in 0u64..p.scripts.len() {
+            if p.scripts.key_at(i) is .Some(id) { h.update_str(id) }
+            if p.scripts.val_at_view(i) is .Some(src) { h.update_str(src) }
+        }
+    } else if p.scripts.get_view(p.game.rules) is .Some(src) {
         h.update_str(src)
     }
-    let game = value_or_empty(p.files, "game.json")
     for name in ["play", "terrain", "budgets"] {
         if game.get_view(name) is .Some(v) {
             let raw = std.json.encode<std.json.Value>(v)
@@ -656,10 +661,11 @@ pub fn Project.validate_issues(p: Project) -> Vec<str> {
 /// What the engine itself asks of scripts, assets, materials, animations, emitters and levels, beyond what a game needs to be played.
 priv fn Project.own_issues(p: Project) -> Vec<str> {
     let issues = Vec.new<str>()
+    let together = p.scripts_together(value_or_empty(p.files, "game.json"))
     for i in 0u64..p.scripts.len() {
         let .Some(id) = p.scripts.key_at(i) else { continue }
         let .Some(source) = p.scripts.val_at_view(i) else { continue }
-        if pe_script.validate_confinement(source) is .Err(e) { issues.push("script '${id}' failed confinement: ${e.reason}") }
+        if script_out_of_bounds(source, together) is .Some(why) { issues.push("script '${id}' failed confinement: ${why}") }
     }
     for part in ["levels", "animation", "emitters", "materials", "assets"] {
         let more = p.issues_of(part)
