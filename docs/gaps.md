@@ -86,6 +86,8 @@ Items marked *optional* have a workaround or an accepted limit.
 
 **Stress case.** Build the same scene with 50 walking Bastions and 14 batteries firing 34 rockets/s. In the standalone Chrome 151 player at 1440×900, 39 frames took 24 s (618 ms median) and only 472 game ticks ran. Under destruction, convex rubble contacts, navigation repairs and issuing thousands of poses on a turn all cost time. A separate profile of the campaign also shows time spent preparing emitters and gathering instances. Changing the built-in `looseBodies` budget affects how rubble collides. Check the same camera route, damage, visuals, simulation progress and frame intervals together.
 
+**Partial fixes on main through 48f0068b.** The shared world, destruction, page lookup, draw list, shadow and light preparation changes bring the regular Washington battle to 21.6 FPS over 21 s at 1440×900 in Chrome 151 (standard profile). The explicit target for the march is now 60 drawn frames/s on both players. At 1280×800 compact with a 0.75 scale and 60 Hz cap, the same 50-walker exercise averaged 15.16 FPS in Chrome and 59.26 FPS on desktop over a 32 s camera cycle. Use the desktop frame limit setting, since automatic compact mode starts at 30. Both simulations sustained 60 ticks/s. The exercise keeps the city and building damage, sets loose-body contacts and navigation repair budgets to zero, and limits secondary blast effects. In the WebGPU worker, scene preparation, lighting, acoustics and simulation remain under investigation.
+
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser
