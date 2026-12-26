@@ -1,0 +1,182 @@
+/// What the service understands of the process that works on a job. No process is started here.
+namespace engine
+
+priv fn fed(pieces: [str]) -> JobLines {
+    let l = JobLines.new()
+    for i in 0u64..pieces.len() {
+        let piece: [u8] = pieces[i]
+        l.feed(piece)
+    }
+    l
+}
+
+priv fn fed_one(text: str) -> JobLines {
+    let pieces: [str; 1] = [text]
+    fed(pieces)
+}
+
+priv fn progress_of(l: JobLines) -> str {
+    match l.progress_json { .Some(p) => p.clone(), .None => "none" }
+}
+
+priv fn complaint_of(l: JobLines) -> str {
+    match l.broken { .Some(b) => b.clone(), .None => "none" }
+}
+
+/// `result {...}`, `error CODE|MESSAGE|DETAIL|RECOVERY` or `none`.
+priv fn last_word_of(l: JobLines) -> str {
+    match l.last {
+        .Some(.Result { json }) => "result ${json}"
+        .Some(.Error { fault, recovery }) => "error ${fault.code}|${fault.message}|${fault.detail_json}|${recovery}"
+        .None => "none"
+    }
+}
+
+test "a line may arrive in pieces, cut inside a letter" {
+    let line = "{\"progress\":{\"phase\":\"Häuser\",\"done\":3,\"total\":12}}\n"
+    let bytes: [u8] = line
+    // Every place where one line can be cut into three pieces, the inside of the ä too.
+    for first in 1u64..(bytes.len() - 1u64) {
+        let l = JobLines.new()
+        l.feed(bytes[0u64..first])
+        l.feed(bytes[first..(first + 1u64)])
+        assert progress_of(l) == "none" && complaint_of(l) == "none"
+        l.feed(bytes[(first + 1u64)..bytes.len()])
+        assert progress_of(l) == "{\"phase\":\"Häuser\",\"done\":3,\"total\":12}"
+        assert complaint_of(l) == "none"
+    }
+}
+
+test "the newest progress counts" {
+    let l = fed_one("{\"progress\":{\"done\":1}}\n{\"progress\":{\"done\":2}}\n{\"progress\":{\"done\":3}}")
+    assert progress_of(l) == "{\"done\":2}"
+    l.finish()
+    assert progress_of(l) == "{\"done\":3}"
+    assert last_word_of(l) == "none" && complaint_of(l) == "none"
+    // As Windows programs end their lines
+    assert progress_of(fed_one("{\"progress\":{\"done\":4}}\r\n")) == "{\"done\":4}"
+}
+
+test "a result or an error is the last word" {
+    let done = fed_one("{\"progress\":{\"done\":1}}\n{\"result\":{\"build\":\"b1\",\"files\":[1,2]}}\n")
+    assert last_word_of(done) == "result {\"build\":\"b1\",\"files\":[1,2]}"
+    assert complaint_of(done) == "none"
+
+    let short = fed_one("{\"error\":{\"code\":\"rights\",\"message\":\"Not allowed\"}}\n")
+    assert last_word_of(short) == "error rights|Not allowed|{}|"
+    let full = fed_one("{\"error\":{\"code\":\"rights\",\"message\":\"Not allowed\",\"detail\":{\"asset\":\"a\"},\"recovery\":\"Take it out\"}}\n")
+    assert last_word_of(full) == "error rights|Not allowed|{\"asset\":\"a\"}|Take it out"
+
+    // The process ended without a line end
+    let open = fed_one("{\"result\":{\"build\":\"b1\"}}")
+    assert last_word_of(open) == "none"
+    open.finish()
+    assert last_word_of(open) == "result {\"build\":\"b1\"}"
+}
+
+test "whatever is no line of a job is named and never skipped" {
+    let wrong: [str; 15] = [
+        "Compiling 3 files", "", "[]", "7", "null", "{}", "{\"progress\":{\"done\":1}", "{\"progres\":{\"done\":1}}",
+        "{\"progress\":3}", "{\"result\":\"b1\"}", "{\"progress\":{},\"result\":{}}", "{\"result\":{}} and more",
+        "{\"error\":{\"code\":\"a\"}}", "{\"error\":{\"code\":\"a\",\"message\":\"b\",\"hint\":\"c\"}}",
+        "{\"error\":{\"code\":\"a\",\"message\":\"b\",\"recovery\":1}}",
+    ]
+    for i in 0u64..wrong.len() {
+        let l = fed_one("${wrong[i]}\n{\"progress\":{\"done\":9}}\n{\"result\":{}}\n")
+        assert complaint_of(l) == "wrote a line that says neither progress, result nor error: ${wrong[i]}"
+        // Nothing after it counts
+        assert progress_of(l) == "none" && last_word_of(l) == "none" && !l.cut
+    }
+    let bytes: [u8; 3] = [123u8, 255u8, 10u8]
+    let l = JobLines.new()
+    l.feed(bytes)
+    assert complaint_of(l).starts_with("wrote a line that is not UTF-8: {")
+}
+
+test "a long wrong line is quoted up to 200 bytes, not through a letter" {
+    let line = std.bytes.Bytes.with_capacity(400u64)
+    for _ in 0u64..199u64 { line.push_byte(97u8) }
+    let tail: [u8] = "äbc"
+    line.push_bytes(tail)
+    line.push_byte(10u8)
+    let l = JobLines.new()
+    l.feed(line.view_of())
+    let told = complaint_of(l)
+    assert told.ends_with(": ${std.text.from_utf8_lossy(line.view_of()[0u64..199u64])}")
+}
+
+test "nothing may follow the last word" {
+    let same_piece = fed_one("{\"result\":{}}\n{\"progress\":{\"done\":1}}\n")
+    assert complaint_of(same_piece) == "wrote after its last word: {\"progress\":{\"done\":1}}\n"
+    let pieces: [str; 2] = ["{\"error\":{\"code\":\"a\",\"message\":\"b\"}}\n", "\n"]
+    assert complaint_of(fed(pieces)) == "wrote after its last word: \n"
+}
+
+test "a line without an end does not fill the memory" {
+    let block = Vec.filled<u8>(65536u64, 97u8)
+    let l = JobLines.new()
+    for _ in 0u64..16u64 { l.feed(block.view_of()) }
+    // Exactly the limit is still allowed
+    assert l.rest.len() == JOB_LINE_LIMIT && complaint_of(l) == "none"
+    let one: [u8; 1] = [97u8]
+    l.feed(one)
+    assert complaint_of(l).starts_with("wrote a line of more than 1 MiB: aaaa")
+    assert l.rest.len() == 0u64
+    let before = std.perf.heap_bytes()
+    for _ in 0u64..160u64 { l.feed(block.view_of()) }
+    assert std.perf.heap_bytes() - before < 65536u64
+    assert l.rest.len() == 0u64
+
+    // The same in one piece
+    let whole = Vec.filled<u8>(JOB_LINE_LIMIT + 2u64, 97u8)
+    let m = JobLines.new()
+    m.feed(whole.view_of())
+    assert complaint_of(m).starts_with("wrote a line of more than 1 MiB: aaaa")
+}
+
+test "a process that ends without a last word leaves none" {
+    let nothing = JobLines.new()
+    nothing.finish()
+    assert last_word_of(nothing) == "none" && complaint_of(nothing) == "none"
+    // Killed in the middle of a line
+    let cut = fed_one("{\"progress\":{\"done\":1}}\n{\"resu")
+    cut.finish()
+    assert progress_of(cut) == "{\"done\":1}" && last_word_of(cut) == "none" && cut.cut
+    assert complaint_of(cut) == "wrote a line that says neither progress, result nor error: {\"resu"
+}
+
+priv fn many_lines(count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(count * 32u64)
+    for i in 0u64..count { out.push_str("{\"progress\":{\"done\":${i}}}\n") }
+    out
+}
+
+/// The least time of five tries, in nanoseconds, and the memory of one.
+priv fn cost_of(piece: [u8]) -> (u64, u64) {
+    let least: u64 = 18446744073709551615u64
+    let memory: u64 = 0u64
+    for _ in 0u64..5u64 {
+        let l = JobLines.new()
+        let bytes = std.perf.heap_bytes()
+        let began = std.perf.now_ns()
+        l.feed(piece)
+        let took = std.perf.now_ns() - began
+        memory = std.perf.heap_bytes() - bytes
+        if took < least { least = took }
+    }
+    (least, memory)
+}
+
+test "ten thousand lines in one piece cost ten times as much as a thousand" {
+    let few = many_lines(1000u64)
+    let many = many_lines(10000u64)
+    let l = JobLines.new()
+    l.feed(many.view_of())
+    assert progress_of(l) == "{\"done\":9999}" && complaint_of(l) == "none"
+
+    // With the square of the length both would be about a hundred times as much.
+    let (few_ns, few_bytes) = cost_of(few.view_of())
+    let (many_ns, many_bytes) = cost_of(many.view_of())
+    assert many_bytes < few_bytes * 15u64
+    assert many_ns < few_ns * 40u64
+}
