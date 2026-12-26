@@ -769,11 +769,12 @@ pub fn NavBodyEntry.clone_entry(e: NavBodyEntry) -> NavBodyEntry {
     }
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct NavQueryFilter {
     pub terrain: bool
     pub sensors: bool
-    pub ignore: Option<str>
+    /// A body that the query looks through, by its place in the tree
+    pub ignore: Option<u32>
     pub limit: u64
     pub layer: u32
     pub mask: u32
@@ -787,17 +788,6 @@ pub fn NavQueryFilter.default() -> NavQueryFilter {
         limit: 1u64
         layer: 1u32
         mask: 0xffffffffu32
-    }
-}
-
-pub fn NavQueryFilter.clone_filter(f: NavQueryFilter) -> NavQueryFilter {
-    NavQueryFilter {
-        terrain: f.terrain
-        sensors: f.sensors
-        ignore: match f.ignore { .Some(s) => .Some(s.clone()), .None => .None }
-        limit: f.limit
-        layer: f.layer
-        mask: f.mask
     }
 }
 
@@ -831,6 +821,34 @@ pub fn NavPhysics.clone_physics(p: NavPhysics) -> NavPhysics {
 }
 
 @inline pub fn NavPhysics.len(p: NavPhysics) -> u64 { p.entries.len() }
+
+/// Here a body has the number of its place among the names, which holds until one is added
+@deterministic
+pub fn NavPhysics.number_of(p: NavPhysics, id: str) -> Option<BodyNo> {
+    if p.place_named(id) is .Some(i) { .Some(BodyNo { index: i.to_u32(), generation: 0u32 }) } else { .None }
+}
+
+/// Where a body is in the list, or past its end
+@deterministic
+fn NavPhysics.place_of(p: NavPhysics, who: BodyNo) -> u64 {
+    if who.generation == 0u32 { who.index.to_u64() } else { NEAR_NONE.to_u64() }
+}
+
+@deterministic
+fn NavPhysics.place_named(p: NavPhysics, id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = p.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = p.entries.key_at(mid) else { return .None }
+        match pe_codec.cmp_str_bytes(k, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
 
 pub fn NavPhysics.insert(
     mut p: NavPhysics,
@@ -1581,10 +1599,7 @@ priv fn NavQueryIndex.takes(idx: NavQueryIndex, f: NavQueryFilter, i: u32) -> bo
     if !e.pose.enabled { return false }
     if !f.sensors && e.body.sensor { return false }
     if (e.body.layer & f.mask) == 0u32 || (e.body.mask & f.layer) == 0u32 { return false }
-    if f.ignore is .Some(ig) {
-        if e.id == ig { return false }
-    }
-    true
+    !(f.ignore is .Some(ig) && ig == i)
 }
 
 @deterministic
@@ -1815,13 +1830,13 @@ pub fn NavQueryIndex.move_and_slide(
     layer: u32,
     mask: u32,
     use_terrain: bool,
-    ignore: Option<str>,
+    ignore: Option<u32>,
     mv: CharacterMove,
 ) -> ([f32; 3], NavMovement) {
     let filter = NavQueryFilter {
         terrain: use_terrain
         sensors: false
-        ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        ignore
         limit: 8u64
         layer
         mask
@@ -1968,7 +1983,7 @@ pub fn NavQueryIndex.walk_capsule(
     ends: [[f32; 3]; 2],
     stride_len: f32,
     template: CharacterMove,
-    ignore: Option<str>,
+    ignore: Option<u32>,
 ) -> bool {
     let cur = ends[0u64]
     let goal = ends[1u64]
@@ -2075,7 +2090,7 @@ pub fn NavPhysics.step_at(mut p: NavPhysics, terrain: NavTerrain, _water_y: f32,
             e.body.layer,
             e.body.mask,
             e.body.terrain,
-            .Some(id.clone()),
+            tree.find(id),
             total_mv,
         )
         e.pose.translation = new_pos

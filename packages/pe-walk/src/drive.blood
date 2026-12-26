@@ -50,9 +50,10 @@ pub fn SteerState.clone_steer(s: SteerState) -> SteerState {
     }
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct AvoidMover {
-    pub id: str
+    /// Its place in the list of the physics, which is in the order of the names
+    pub order: u32
     pub at: pe_math.Vec2
     pub span: [f32; 2]
     pub radius: f32
@@ -67,11 +68,11 @@ pub struct AvoidMover {
 
 @deterministic
 pub fn AvoidMover.outranks(a: AvoidMover, b: AvoidMover) -> bool {
-    a.priority > b.priority || (a.priority == b.priority && pe_codec.cmp_str_bytes(a.id, b.id) is .Less)
+    a.priority > b.priority || (a.priority == b.priority && a.order < b.order)
 }
 
 @deterministic
-pub fn AvoidMover.from_other(mesh: NavMesh, e: NavBodyEntry) -> Option<AvoidMover> {
+pub fn AvoidMover.from_other(mesh: NavMesh, e: NavBodyEntry, order: u32) -> Option<AvoidMover> {
     if !e.pose.enabled || e.body.sensor || e.body.kind is .Static { return .None }
     let (radius, half) = match e.body.shape {
         .Capsule { radius, half_height } => (radius, radius + half_height)
@@ -86,7 +87,7 @@ pub fn AvoidMover.from_other(mesh: NavMesh, e: NavBodyEntry) -> Option<AvoidMove
     let vel = pe_math.Vec2.new(moved[0u64], moved[2u64])
     let t = e.pose.translation
     .Some(AvoidMover {
-        id: e.id.clone()
+        order
         at: pe_math.Vec2.new(t[0u64], t[2u64])
         span: [t[1u64] - half, t[1u64] + half]
         radius
@@ -326,7 +327,7 @@ pub fn avoid_solve(
             near_idx.push(j)
         }
     }
-    // Sort neighbors by (gap, id)
+    // Sort neighbors by (gap, order)
     let nn = near_gap.len()
     for i in 1u64..nn {
         let j = i
@@ -334,7 +335,7 @@ pub fn avoid_solve(
             let cmp_g = total_cmp_f32(near_gap[j], near_gap[j - 1u64])
             let less = match cmp_g {
                 .Less => true
-                .Equal => pe_codec.cmp_str_bytes(movers[near_idx[j]].id, movers[near_idx[j - 1u64]].id) is .Less
+                .Equal => movers[near_idx[j]].order < movers[near_idx[j - 1u64]].order
                 .Greater => false
             }
             if less {
@@ -381,7 +382,7 @@ pub fn avoid_solve(
             b.priority / (a.priority + b.priority)
         }
         if b.steer && close && b.outranks(a) { outranked = true }
-        let flip = pe_codec.cmp_str_bytes(a.id, b.id) is .Greater
+        let flip = a.order > b.order
         let (change, normal) = avoid_escape(b.at.sub(a.at), a.velocity.sub(other), reach, c.horizon, flip)
         lines.push(AvoidLine { point: a.velocity.add(change.scale(share)), normal })
     }
@@ -723,7 +724,8 @@ pub struct AgentTrack {
     pub phase: AgentPhase
     pub link: Option<str>
     pub next: Option<[f32; 3]>
-    pub navigation_revision: str
+    /// What it saw when it last looked; `.None` makes it look again
+    pub seen: Option<Seen>
     pub blocked: Option<Block>
     pub invalidated: Option<Block>
     pub expansions: u64
@@ -739,7 +741,7 @@ pub struct AgentTrack {
 
 pub fn AgentTrack.default() -> AgentTrack {
     AgentTrack {
-        status: "", phase: .Ground, link: .None, next: .None, navigation_revision: "",
+        status: "", phase: .Ground, link: .None, next: .None, seen: .None,
         blocked: .None, invalidated: .None, expansions: 0u64, total_expansions: 0u64,
         plans: 0u32, invalidations: 0u32, index: 0u64, points: 0u64, stuck: 0u8, hop: 0u16, handoff: .None,
     }
@@ -749,7 +751,7 @@ pub fn AgentTrack.clone_track(t: AgentTrack) -> AgentTrack {
     AgentTrack {
         status: t.status.clone(), phase: t.phase,
         link: match t.link { .Some(l) => .Some(l.clone()), .None => .None },
-        next: t.next, navigation_revision: t.navigation_revision.clone(),
+        next: t.next, seen: t.seen,
         blocked: match t.blocked { .Some(b) => .Some(b.clone_block()), .None => .None },
         invalidated: match t.invalidated { .Some(b) => .Some(b.clone_block()), .None => .None },
         expansions: t.expansions, total_expansions: t.total_expansions,
@@ -764,6 +766,8 @@ pub struct NavAgent {
     pub goal: Goal
     pub track: AgentTrack
     pub route: Option<Ticket>
+    /// The version of the mesh that the route is good for
+    pub on_mesh: u64
     pub search: Option<NavSearch>
     pub board_offset: Option<[f32; 3]>
     pub last: [f32; 3]
@@ -776,6 +780,7 @@ pub fn NavAgent.new(goal: Goal) -> NavAgent {
         goal: goal.clone_goal()
         track: AgentTrack.default()
         route: .None
+        on_mesh: 0u64
         search: .None
         board_offset: .None
         last: [0.0f32, 0.0f32, 0.0f32]
@@ -789,6 +794,7 @@ pub fn NavAgent.clone_agent(a: NavAgent) -> NavAgent {
         goal: a.goal.clone_goal()
         track: a.track.clone_track()
         route: match a.route { .Some(r) => .Some(r.clone_ticket()), .None => .None }
+        on_mesh: a.on_mesh
         search: match a.search { .Some(s) => .Some(s.clone_search()), .None => .None }
         board_offset: a.board_offset
         last: a.last
@@ -837,7 +843,7 @@ priv fn NavAgent.invalidate_with(mut a: NavAgent, block: Block) {
 }
 
 @deterministic
-pub fn NavAgent.remesh(mut a: NavAgent, revision: str, touched_cells: [u32]) {
+pub fn NavAgent.remesh(mut a: NavAgent, revision: str, version: u64, touched_cells: [u32]) {
     if a.search is .Some(s) {
         if s.touches(touched_cells) { a.search = .None }
     }
@@ -848,9 +854,11 @@ pub fn NavAgent.remesh(mut a: NavAgent, revision: str, touched_cells: [u32]) {
         if hit {
             a.invalidate_with(Block.new("meshChanged", .None, .None))
         } else {
-            let next_r = r.clone_ticket()
-            next_r.mesh_revision = revision.clone()
-            a.route = .Some(move next_r)
+            a.on_mesh = version
+            if std.mem.take(mut a.route) is .Some(same) {
+                same.mesh_revision = revision.clone()
+                a.route = .Some(move same)
+            }
         }
     }
 }
@@ -929,8 +937,7 @@ priv fn NavAgent.direct(
         return stationary
     }
     let .Some(path) = a.route else { return stationary }
-    let .Some(actor_id) = v.actor else { return stationary }
-    let .Some(entry) = physics.body_view(actor_id) else { return stationary }
+    let .Some(entry) = physics.entries.val_at_view(v.place) else { return stationary }
     let pose = entry.pose
     let threshold = pe_math.f32_clamp(a.goal.speed / SIM_HZ * 0.26f32, 0.002f32, 0.035f32)
     if a.goal.look_ahead > 0.0f32 && a.goal.acceptance > threshold { threshold = a.goal.acceptance }
@@ -1081,7 +1088,7 @@ priv fn NavAgent.direct(
             horiz_dist(at, next) <= threshold && std.f32.abs(at[1u64] - next[1u64]) <= height_tol
         }
         if is_reached {
-            if a.track.phase is .Depart { a.track.navigation_revision = "" }
+            if a.track.phase is .Depart { a.track.seen = .None }
             a.track.phase = .Ground
             a.track.hop = 0u16
             a.board_offset = .None
@@ -1121,18 +1128,9 @@ priv fn NavAgent.direct(
     profile.controller([d2.x, 0.0f32, d2.y])
 }
 
+/// Begins the tick with what the actor wants now; another aim ends the way that it was on
 @deterministic
-fn NavAgent.step(
-    mut a: NavAgent,
-    v: LiveView,
-    mesh: NavMesh,
-    layer: NavLayer,
-    terrain: NavTerrain,
-    physics: NavPhysics,
-    goal: Goal,
-    leave: Option<LeavePlan>,
-    at: [f32; 3],
-) -> Option<CharacterMove> fails { NavError } {
+fn NavAgent.take_goal(mut a: NavAgent, goal: Goal) {
     if a.goal.profile != goal.profile || a.goal.to != goal.to || a.goal.to_level != goal.to_level || a.goal.exit != goal.exit {
         let airborne = (a.track.phase is .Hop) || (a.track.phase is .Fall)
         let held: Option<Spending> = if a.goal.budget == goal.budget { a.spending } else { .None }
@@ -1152,7 +1150,7 @@ fn NavAgent.step(
     } else {
         if a.goal.budget != goal.budget {
             a.spending = match goal.budget { .Some(_) => .Some(Spending { spent: 0u64, wait: 0u8 }), .None => .None }
-            if a.exhausted() { a.track.navigation_revision = "" }
+            if a.exhausted() { a.track.seen = .None }
         }
         a.goal.speed = goal.speed
         a.goal.acceptance = goal.acceptance
@@ -1163,18 +1161,30 @@ fn NavAgent.step(
         a.goal.partial = goal.partial
         a.goal.budget = goal.budget
     }
+}
+
+@deterministic
+fn NavAgent.step(
+    mut a: NavAgent,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    leave: Option<LeavePlan>,
+    at: [f32; 3],
+) -> Option<CharacterMove> fails { NavError } {
     if a.search is .Some(s) {
         if !s.matches_tiles(mesh) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
     }
-    if a.route is .Some(r) {
-        if r.mesh_revision != mesh.revision { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+    if a.route is .Some(_) {
+        if a.on_mesh != mesh.version { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
     }
     a.steer.free = false
-    let .Some(actor_id) = v.actor else { fail nav_err("missing actor id") }
     if a.track.phase is .Fall {
         a.last = at
         a.track.expansions = 0u64
-        let grounded = match physics.body_view(actor_id) { .Some(e) => e.pose.grounded, .None => false }
+        let grounded = match physics.entries.val_at_view(v.place) { .Some(e) => e.pose.grounded, .None => false }
         if grounded || a.track.hop >= 600u16 {
             a.track.phase = .Ground
             a.track.hop = 0u16
@@ -1187,8 +1197,8 @@ fn NavAgent.step(
         }
     }
 
-    let changed = a.track.navigation_revision != v.revision
-    a.track.navigation_revision = v.revision.clone()
+    let changed = !(a.track.seen is .Some(s) && s == v.seen)
+    a.track.seen = .Some(v.seen)
     a.track.expansions = 0u64
     let shift = if layer.profile.medium.is_walk() {
         horiz_dist(at, a.last)
@@ -1218,7 +1228,7 @@ fn NavAgent.step(
         return .Some(a.direct(v, mesh, layer, terrain, physics, at, leave)?)
     }
     if a.spending is .Some(sp) && sp.wait > 0u8 {
-        if changed || jump { a.track.navigation_revision = "" }
+        if changed || jump { a.track.seen = .None }
         let sp2 = sp
         sp2.wait -= 1u8
         a.spending = .Some(sp2)
@@ -1312,6 +1322,7 @@ fn NavAgent.search_on(
             a.track.index = first_waypoint_index(v, layer, at, ticket)
             a.track.points = ticket.cells.len()
             a.route = .Some(move ticket)
+            a.on_mesh = mesh.version
             a.search = .None
         }
         .Failed { block } => {
@@ -1326,7 +1337,7 @@ fn NavAgent.search_on(
             if spent == left_b {
                 let whole = match a.goal.budget { .Some(lim) => s_mut.expansions >= lim, .None => true }
                 a.fail_with(Block.new(EXHAUSTED, .None, .None))
-                if !whole { a.track.navigation_revision = "" }
+                if !whole { a.track.seen = .None }
                 a.spending = .Some(Spending { spent: 0u64, wait: AGENT_RETRY_TICKS })
             } else {
                 a.search = .Some(move s_mut)
@@ -1346,6 +1357,11 @@ pub struct NavAgents {
     pub long_plans: pe_codec.SortedMap<CoarsePlan>
     pub rebake: RebakeState
     pub worked: u32
+    /// The agents of `travel_rows`
+    crowd: Crowd
+    /// The mesh that all of them walked on last
+    walked: str
+    walked_version: u64
 }
 
 pub fn NavAgents.new() -> NavAgents {
@@ -1354,7 +1370,7 @@ pub fn NavAgents.new() -> NavAgents {
         followers: pe_codec.SortedMap.new<NavAgent>(),
         long_plans: pe_codec.SortedMap.new<CoarsePlan>(),
         rebake: RebakeState.empty(),
-        worked: 0u32,
+        worked: 0u32, crowd: Crowd.new(), walked: "", walked_version: 0u64,
     }
 }
 
@@ -1374,24 +1390,22 @@ pub fn NavAgents.forget(mut a: NavAgents, id: str) {
 /// Shifts every stored foot position on floating-origin rebase (`walk/drive/stream.rs`).
 @deterministic
 pub fn NavAgents.shift(mut a: NavAgents, d: [f32; 3]) {
-    let keys = a.followers.keys_cloned()
-    for i in 0u64..keys.len() {
-        let id = keys[i]
-        let .Some(old) = a.followers.get_view(id) else { continue }
-        let ag = old.clone_agent()
-        for k in 0u64..3u64 {
-            ag.goal.to[k] = ag.goal.to[k] + d[k]
-            ag.last[k] = ag.last[k] + d[k]
-        }
-        if ag.track.next is .Some(np) {
-            ag.track.next = .Some([np[0u64] + d[0u64], np[1u64] + d[1u64], np[2u64] + d[2u64]])
-        }
-        if ag.route is .Some(r) {
-            let r2 = r.clone_ticket()
-            for k in 0u64..3u64 { r2.to[k] = r2.to[k] + d[k] }
-            ag.route = .Some(move r2)
-        }
-        let _ = a.followers.insert(id.clone(), move ag)
+    let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
+    for i in 0u64..list.len() { list[i].shift(d) }
+    a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
+    for i in 0u64..a.crowd.list.len() { a.crowd.list[i].shift(d) }
+}
+
+@deterministic
+fn NavAgent.shift(mut a: NavAgent, d: [f32; 3]) {
+    for k in 0u64..3u64 {
+        a.goal.to[k] += d[k]
+        a.last[k] += d[k]
+    }
+    if a.track.next is .Some(np) { a.track.next = .Some([np[0u64] + d[0u64], np[1u64] + d[1u64], np[2u64] + d[2u64]]) }
+    if std.mem.take(mut a.route) is .Some(r) {
+        for k in 0u64..3u64 { r.to[k] += d[k] }
+        a.route = .Some(move r)
     }
 }
 
@@ -1642,17 +1656,17 @@ pub fn NavAgents.sync_rebake(mut a: NavAgents, base: NavMesh, terrain: NavTerrai
         h.update_str(base.revision)
         h.update_u32_le(a.rebake.epoch)
         mesh.revision = h.finish_hex()
-        let fkeys = a.followers.keys_cloned()
-        for fi in 0u64..fkeys.len() {
-            let fid = fkeys[fi]
-            if a.followers.get_view(fid) is .Some(old_ag) {
-                let ag = old_ag.clone_agent()
-                if touched_by_prof.get_view(ag.goal.profile) is .Some(tv) {
-                    ag.remesh(mesh.revision, tv.view_of())
-                    let _ = a.followers.insert(fid.clone(), move ag)
-                }
-            }
+        mesh.version += 1u64
+        let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
+        for i in 0u64..list.len() {
+            if touched_by_prof.get_view(list[i].goal.profile) is .Some(tv) { list[i].remesh(mesh.revision, mesh.version, tv.view_of()) }
         }
+        a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
+        for i in 0u64..a.crowd.list.len() {
+            if touched_by_prof.get_view(a.crowd.list[i].goal.profile) is .Some(tv) { a.crowd.list[i].remesh(mesh.revision, mesh.version, tv.view_of()) }
+        }
+        a.walked = mesh.revision.clone()
+        a.walked_version = mesh.version
     }
     a.rebake.live_mesh = .Some(move mesh)
 }
@@ -1675,27 +1689,190 @@ pub fn NavAgents.travel(
     a.sync_rebake(base, terrain, physics, water)?
     let live = std.mem.take(mut a.rebake.live_mesh)
     let moves = match live {
-        .Some(m) => try a.walk_all(m, terrain, physics, goals, frame)
-        .None => try a.walk_all(base, terrain, physics, goals, frame)
+        .Some(m) => try a.walk_goals(m, terrain, physics, goals, frame)
+        .None => try a.walk_goals(base, terrain, physics, goals, frame)
     }
     a.rebake.live_mesh = move live
     pe_codec.SortedMap.from_sorted<CharacterMove>(goals.keys_cloned(), moves?)
 }
 
-/// An agent whose route is still to be found, with what it sees
-struct OpenSearch { row: u64, view: LiveView, leave: Option<LeavePlan>, at: [f32; 3] }
-
-/// Where the walker stands and how it leaves the level, if it may walk at all
+/// `travel` for many: who walks, where to and the moves are plain rows, and no name is made or compared.
+/// The agents take their turns in the order of `wishes`; in the order of the bodies' names the moves are
+/// those of `travel`. A body without a wish in a tick is forgotten. `out` holds the moves in the same order,
+/// or nothing after a failure. An agent that walks here is not one of `followers`.
 @deterministic
-fn setting_out(id: str, goal: Goal, mesh: NavMesh, physics: NavPhysics, frame: LevelFrame) -> ([f32; 3], Option<LeavePlan>) fails { NavError } {
-    goal.validate()?
-    let at = mesh.layer_view(goal.profile)?.profile.check_actor(physics, id)?
-    (at, frame.leave_plan(goal.to_level, goal.exit, goal.to)?)
+pub fn NavAgents.travel_rows(
+    mut a: NavAgents,
+    base: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    tick: u32,
+    wishes: [WalkWish],
+    water: NavWaterSource,
+    mut out: Vec<WalkStep>,
+) fails { NavError } {
+    out.clear()
+    a.begin(tick)
+    a.sync_rebake(base, terrain, physics, water)?
+    let live = std.mem.take(mut a.rebake.live_mesh)
+    let moves = match live {
+        .Some(m) => try a.walk_wishes(m, terrain, physics, wishes)
+        .None => try a.walk_wishes(base, terrain, physics, wishes)
+    }
+    a.rebake.live_mesh = move live
+    let moves = moves?
+    for i in 0u64..wishes.len() {
+        let m = moves[i]
+        out.push(WalkStep {
+            body: wishes[i].who, displacement: m.displacement, step_height: m.step_height, snap_distance: m.snap_distance
+            max_slope_degrees: m.max_slope_degrees, max_slides: WALK_SLIDES, carry: m.carry
+        })
+    }
+}
+
+/// The mesh as it is after the walls that moved in play, or `base` while none has
+@deterministic
+pub fn NavAgents.mesh(a: NavAgents, base: NavMesh) -> view NavMesh {
+    match a.rebake.live_mesh { .Some(m) => m, .None => base }
+}
+
+/// What `travel_rows` knows of the agent of a body
+@deterministic
+pub fn NavAgents.agent_of(a: NavAgents, who: BodyNo) -> Option<view NavAgent> {
+    let i = a.crowd.row(who)
+    if i == NEAR_NONE { .None } else { .Some(a.crowd.list[i.to_u64()]) }
+}
+
+/// As many slides as the controller of the world allows a move by default
+const WALK_SLIDES: u32 = 5u32
+
+/// A body by its number, field for field a `world.BodyRef`
+@derive(Copy, Eq, Show, std.Pod) @repr(C)
+pub struct BodyNo { pub index: u32, pub generation: u32 }
+
+/// Where a body wants to go in this tick, as a `Goal` without names: `profile` is what `NavMesh.profile_no`
+/// gives. Such a goal stays in its level and has no budget of its own.
+@derive(Copy, Eq, Show)
+pub struct WalkWish {
+    pub who: BodyNo
+    pub profile: u32
+    pub to: [f32; 3]
+    pub speed: f32
+    pub acceptance: f32
+    pub priority: f32
+    pub look_ahead: f32
+    pub avoid: bool
+    pub partial: bool
+}
+
+/// The move of a body, field for field a `world.WalkRow`
+@derive(Copy, Eq, Show)
+pub struct WalkStep {
+    pub body: BodyNo
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub max_slides: u32
+    pub carry: bool
+}
+
+@deterministic
+pub fn NavMesh.profile_no(m: NavMesh, profile: str) -> Option<u32> {
+    for i in 0u64..m.layers.len() { if m.layers.key_at(i) is .Some(k) && k == profile { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The agents that walk by number, in the order of the last wishes
+struct Crowd {
+    who: Vec<BodyNo>
+    profiles: Vec<u32>
+    list: Vec<NavAgent>
+    /// One more than the row of the agent of a body, by the index of the body, or 0
+    rows: Vec<u32>
+}
+
+fn Crowd.new() -> Crowd { Crowd { who: Vec.new<BodyNo>(), profiles: Vec.new<u32>(), list: Vec.new<NavAgent>(), rows: Vec.new<u32>() } }
+
+@deterministic
+fn Crowd.row(c: Crowd, who: BodyNo) -> u32 {
+    if who.index.to_u64() >= c.rows.len() { return NEAR_NONE }
+    let r = c.rows[who.index.to_u64()]
+    if r == 0u32 || c.who[(r - 1u32).to_u64()] != who { NEAR_NONE } else { r - 1u32 }
+}
+
+/// Makes the agents those of `wishes`, in their order. Nearly every tick they already are.
+@deterministic
+fn Crowd.follow(mut c: Crowd, wishes: [WalkWish]) fails { NavError } {
+    let same = c.who.len() == wishes.len() && for i in 0u64..wishes.len() {
+        if c.who[i] != wishes[i].who { break false }
+    } else { true }
+    if same { return }
+    let most = 0u32
+    for w in wishes { most = std.num.max(most, w.who.index) }
+    if most > 0xff_ffffu32 { fail nav_err("body number ${most} is out of range") }
+    let rows = Vec.filled<u32>(most.to_u64() + 1u64, 0u32)
+    for i in 0u64..wishes.len() {
+        let at = wishes[i].who.index.to_u64()
+        if rows[at] != 0u32 { fail nav_err("body ${at} has two wishes") }
+        rows[at] = i.to_u32() + 1u32
+    }
+    let kept: Vec<Option<NavAgent>> = Vec.with_capacity(wishes.len())
+    let profiles = Vec.filled<u32>(wishes.len(), NEAR_NONE)
+    for _ in wishes { kept.push(.None) }
+    let old = std.mem.take(mut c.list)
+    let from = 0u64
+    for ag in move old {
+        let who = c.who[from]
+        if who.index.to_u64() < rows.len() && rows[who.index.to_u64()] != 0u32 {
+            let to = (rows[who.index.to_u64()] - 1u32).to_u64()
+            if wishes[to].who == who {
+                kept[to] = .Some(move ag)
+                profiles[to] = c.profiles[from]
+            }
+        }
+        from += 1u64
+    }
+    c.who.clear()
+    for w in wishes { c.who.push(w.who) }
+    for k in move kept {
+        match move k {
+            .Some(ag) => c.list.push(move ag)
+            .None => c.list.push(NavAgent.new(Goal.to_point([0.0f32; 3])))
+        }
+    }
+    c.profiles = move profiles
+    c.rows = move rows
+}
+
+/// A walker of this tick: its body in the list of the physics, its layer in the mesh and its feet
+@derive(Copy)
+struct Walker { place: u64, profile: u32, at: [f32; 3], ok: bool }
+
+/// Why a row does not walk
+struct Refused { row: u64, why: str }
+
+/// An agent whose route is still to be found, with what it sees
+struct OpenSearch { row: u64, view: LiveView }
+
+/// Agents know a mesh by its version alone, so a mesh that somebody else baked may not pass for the last one
+@deterministic
+fn NavAgents.meet(mut a: NavAgents, mesh: NavMesh) {
+    if a.walked == mesh.revision && a.walked_version == mesh.version { return }
+    a.crowd.profiles = Vec.filled<u32>(a.crowd.list.len(), NEAR_NONE)
+    if a.walked_version == mesh.version {
+        let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
+        for i in 0u64..list.len() { list[i].on_mesh = 0xffff_ffff_ffff_ffffu64 }
+        a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
+        for i in 0u64..a.crowd.list.len() { a.crowd.list[i].on_mesh = 0xffff_ffff_ffff_ffffu64 }
+    }
+    a.walked = mesh.revision.clone()
+    a.walked_version = mesh.version
 }
 
 /// The move of every goal, in the order of the goals
 @deterministic
-fn NavAgents.walk_all(
+fn NavAgents.walk_goals(
     mut a: NavAgents,
     mesh: NavMesh,
     terrain: NavTerrain,
@@ -1703,108 +1880,220 @@ fn NavAgents.walk_all(
     goals: pe_codec.SortedMap<Goal>,
     frame: LevelFrame,
 ) -> Vec<CharacterMove> fails { NavError } {
+    a.meet(mesh)
     let gone: Vec<str> = []
     for id in a.followers.keys_view() { if !goals.contains(id) { gone.push(id.clone()) } }
     for id in gone { a.forget(id) }
     let ng = goals.len()
     if ng == 0u64 { return [] }
-
-    let steering = mesh.config.avoidance.enabled
-    // Followers that are under way resolve each other by steering. One that has stopped is an obstacle
-    // again and routes plan around it. A round body under way is steered around like a peer.
-    let mobile: Vec<bool> = if steering { Vec.with_capacity(physics.entries.len()) } else { [] }
-    let others = Vec.new<AvoidMover>()
-    if steering {
-        let at = 0u64
-        for i in 0u64..physics.entries.len() {
-            let .Some(e) = physics.entries.val_at_view(i) else { mobile.push(false); continue }
-            // Bodies and goals are both in the order of their names
-            while goals.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, e.id) is .Less { at += 1u64 }
-            if goals.key_at(at) is .Some(k) && k == e.id {
-                mobile.push(match a.followers.get_view(e.id) { .Some(ag) => ag.under_way(goals), .None => true })
-            } else if AvoidMover.from_other(mesh, e) is .Some(ov) {
-                mobile.push(ov.velocity.length_squared() > 0.0025f32)
-                others.push(move ov)
-            } else {
-                mobile.push(false)
-            }
-        }
-    }
+    let walkers = Vec.with_capacity<Walker>(ng)
+    let leaves = Vec.with_capacity<Option<LeavePlan>>(ng)
+    let refused = Vec.new<Refused>()
+    let at = 0u64
     for i in 0u64..ng {
-        if goals.key_at(i) is .Some(id) && goals.val_at_view(i) is .Some(goal) && !a.followers.contains(id) {
-            let _ = a.followers.insert(id.to_owned(), NavAgent.new(goal))
+        let .Some(id) = goals.key_at(i) else { continue }
+        let .Some(goal) = goals.val_at_view(i) else { continue }
+        if !a.followers.contains(id) { let _ = a.followers.insert(id.to_owned(), NavAgent.new(goal)) }
+        // Bodies and goals are both in the order of their names
+        while physics.entries.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, id) is .Less { at += 1u64 }
+        let found = physics.entries.key_at(at) is .Some(k) && k == id
+        let place = if found { at } else { NEAR_NONE.to_u64() }
+        match try setting_out(id, goal, mesh, physics, place, frame) {
+            .Ok((feet, profile, leave)) => {
+                walkers.push(Walker { place, profile, at: feet, ok: true })
+                leaves.push(leave)
+            }
+            .Err(e) => {
+                walkers.push(Walker { place, profile: 0u32, at: [0.0f32; 3], ok: false })
+                leaves.push(.None)
+                refused.push(Refused { row: i, why: e.message.clone() })
+            }
         }
     }
     // Goals and followers have the same names in the same order now
     let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
-    let moves = try walk_list(mut a.spent, mut list, mesh, terrain, physics, goals, frame, mobile, move others, a.tick.to_u64() % ng)
+    let (mobile, others) = who_moves(mesh, physics, walkers.view_of(), list.view_of())
+    for i in 0u64..ng { if walkers[i].ok && goals.val_at_view(i) is .Some(goal) { list[i].take_goal(goal) } }
+    let moves = try walk_list(mut a.spent, mut list, walkers.view_of(), leaves.view_of(), refused.view_of(), mesh, terrain, physics, mobile, move others, a.tick.to_u64() % ng)
     a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
     moves?
 }
 
+/// Where the walker stands, its layer and how it leaves the level, if it may walk at all
 @deterministic
-fn NavAgent.under_way(a: NavAgent, goals: pe_codec.SortedMap<Goal>) -> bool {
+fn setting_out(id: str, goal: Goal, mesh: NavMesh, physics: NavPhysics, place: u64, frame: LevelFrame) -> ([f32; 3], u32, Option<LeavePlan>) fails { NavError } {
+    goal.validate()?
+    let layer = mesh.layer_view(goal.profile)?
+    let .Some(e) = physics.entries.val_at_view(place) else { fail nav_err("unknown navigation actor ${id}") }
+    let feet = layer.profile.check_entry(e)?
+    (feet, mesh.profile_no(goal.profile) ?? 0u32, frame.leave_plan(goal.to_level, goal.exit, goal.to)?)
+}
+
+@deterministic
+fn NavAgents.walk_wishes(
+    mut a: NavAgents,
+    mesh: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    wishes: [WalkWish],
+) -> Vec<CharacterMove> fails { NavError } {
+    a.meet(mesh)
+    a.crowd.follow(wishes)?
+    let n = wishes.len()
+    if n == 0u64 { return [] }
+    let walkers = Vec.with_capacity<Walker>(n)
+    let refused = Vec.new<Refused>()
+    for i in 0u64..n {
+        let place = physics.place_of(wishes[i].who)
+        match try wishes[i].setting_out(mesh, physics, place) {
+            .Ok(at) => walkers.push(Walker { place, profile: wishes[i].profile, at, ok: true })
+            .Err(e) => {
+                walkers.push(Walker { place, profile: 0u32, at: [0.0f32; 3], ok: false })
+                refused.push(Refused { row: i, why: e.message.clone() })
+            }
+        }
+    }
+    let list = std.mem.take(mut a.crowd.list)
+    let (mobile, others) = who_moves(mesh, physics, walkers.view_of(), list.view_of())
+    for i in 0u64..n {
+        if !walkers[i].ok { continue }
+        list[i].take_wish(wishes[i], a.crowd.profiles[i] == wishes[i].profile, mesh)
+        a.crowd.profiles[i] = wishes[i].profile
+    }
+    let moves = try walk_list(mut a.spent, mut list, walkers.view_of(), [], refused.view_of(), mesh, terrain, physics, mobile, move others, a.tick.to_u64() % n)
+    a.crowd.list = move list
+    moves?
+}
+
+@deterministic
+fn WalkWish.setting_out(w: WalkWish, mesh: NavMesh, physics: NavPhysics, place: u64) -> [f32; 3] fails { NavError } {
+    if !finite_point(w.to) || !walk_in(w.speed, 0.02f32, 18.0f32) || !walk_in(w.acceptance, 0.002f32, 1.0f32)
+        || !walk_in(w.priority, 0.01f32, 100.0f32) || !walk_in(w.look_ahead, 0.0f32, 100.0f32)
+    {
+        fail nav_err("invalid navigate goal parameters")
+    }
+    let .Some(layer) = mesh.layers.val_at_view(w.profile.to_u64()) else { fail nav_err("unknown navigation profile ${w.profile}") }
+    let .Some(e) = physics.entries.val_at_view(place) else { fail nav_err("unknown navigation actor ${w.who.index}") }
+    layer.profile.check_entry(e)?
+}
+
+@deterministic
+fn walk_in(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+
+/// `take_goal` without names, where the profile is still the `same`
+@deterministic
+fn NavAgent.take_wish(mut a: NavAgent, w: WalkWish, same: bool, mesh: NavMesh) {
+    if same && a.goal.to == w.to {
+        a.goal.speed = w.speed
+        a.goal.acceptance = w.acceptance
+        a.goal.avoid = w.avoid
+        a.goal.priority = w.priority
+        a.goal.look_ahead = w.look_ahead
+        a.goal.partial = w.partial
+        return
+    }
+    let .Some(profile) = mesh.layers.key_at(w.profile.to_u64()) else { return }
+    a.take_goal(Goal {
+        profile: profile.to_owned(), to: w.to, speed: w.speed, acceptance: w.acceptance, cell: .None, avoid: w.avoid, priority: w.priority
+        look_ahead: w.look_ahead, partial: w.partial, budget: .None, to_level: .None, exit: .None
+    })
+}
+
+/// Followers that are under way resolve each other by steering. One that has stopped is an obstacle again and
+/// routes plan around it. A round body under way is steered around like a peer. First whether each body of the
+/// physics is under way, then the round bodies that do not follow.
+@deterministic
+fn who_moves(mesh: NavMesh, physics: NavPhysics, walkers: [Walker], list: [NavAgent]) -> (Vec<bool>, Vec<AvoidMover>) {
+    let others = Vec.new<AvoidMover>()
+    if !mesh.config.avoidance.enabled { return ([], move others) }
+    let n = physics.entries.len()
+    let walks = Vec.filled<bool>(n, false)
+    let mobile = Vec.filled<bool>(n, false)
+    for w in walkers { if w.place < n { walks[w.place] = true } }
+    for i in 0u64..walkers.len() {
+        let place = walkers[i].place
+        if place < n { mobile[place] = list[i].under_way(physics, walks) }
+    }
+    for i in 0u64..n {
+        if walks[i] { continue }
+        if physics.entries.val_at_view(i) is .Some(e) && AvoidMover.from_other(mesh, e, i.to_u32()) is .Some(ov) {
+            mobile[i] = ov.velocity.length_squared() > 0.0025f32
+            others.push(ov)
+        }
+    }
+    (move mobile, move others)
+}
+
+@deterministic
+fn NavAgent.under_way(a: NavAgent, physics: NavPhysics, walks: [bool]) -> bool {
     if a.track.status == "arrived" || a.track.status == "handoff" { return false }
     if a.track.status != "blocked" { return true }
     // Two followers stopped by each other would wait for ever. Only a block by the world makes one an obstacle.
-    a.track.blocked is .Some(b) && b.body is .Some(body) && goals.contains(body)
+    a.track.blocked is .Some(b) && b.body is .Some(body) && physics.place_named(body) is .Some(p) && walks[p]
 }
 
 @deterministic
 fn walk_list(
     mut used: u64,
     mut list: Vec<NavAgent>,
+    walkers: [Walker],
+    leaves: [Option<LeavePlan>],
+    refused: [Refused],
     mesh: NavMesh,
     terrain: NavTerrain,
     physics: NavPhysics,
-    goals: pe_codec.SortedMap<Goal>,
-    frame: LevelFrame,
     mobile: [bool],
     move others: Vec<AvoidMover>,
     first: u64,
 ) -> Vec<CharacterMove> fails { NavError } {
-    let ng = goals.len()
+    let n = walkers.len()
     let tree = physics.live_tree(mesh, mobile)
     // One set of obstacles per profile
-    let crowds = pe_codec.SortedMap.new<LiveShared>()
-    for i in 0u64..ng {
-        let .Some(goal) = goals.val_at_view((first + i) % ng) else { continue }
-        if crowds.contains(goal.profile) || (try goal.validate()).is_err() { continue }
-        let _ = crowds.insert(goal.profile.clone(), LiveShared.collect(mesh, physics, tree, goal.profile)?)
+    let crowds = Vec.new<LiveShared>()
+    let crowd_of = Vec.filled<u64>(mesh.layers.len(), 0u64)
+    for p in 0u64..mesh.layers.len() {
+        let walks = for w in walkers { if w.ok && w.profile.to_u64() == p { break true } } else { false }
+        let .Some(name) = mesh.layers.key_at(p) else { continue }
+        if !walks { continue }
+        crowd_of[p] = crowds.len()
+        crowds.push(LiveShared.collect(mesh, physics, tree, name)?)
     }
-    let moves = Vec.filled<CharacterMove>(ng, CharacterMove.zero())
+    let moves = Vec.filled<CharacterMove>(n, CharacterMove.zero())
     let open = Vec.new<OpenSearch>()
+    let nowhere: Option<LeavePlan> = .None
     // An agent that cannot walk ends the tick for those after it, but all of them have taken their step
-    let refused: Option<NavError> = .None
-    for i in 0u64..ng {
-        let row = (first + i) % ng
-        let .Some(id) = goals.key_at(row) else { continue }
-        let .Some(goal) = goals.val_at_view(row) else { continue }
-        let (at, leave) = match try setting_out(id, goal, mesh, physics, frame) {
-            .Ok(v) => v
-            .Err(e) => { if refused is .None { refused = .Some(e) }; continue }
+    let stop: Option<NavError> = .None
+    for i in 0u64..n {
+        let row = (first + i) % n
+        let w = walkers[row]
+        if !w.ok {
+            for r in refused { if r.row == row && stop is .None { stop = .Some(nav_err(r.why)) } }
+            continue
         }
-        let .Some(shared) = crowds.get_view(goal.profile) else { continue }
-        let layer = mesh.layer_view(goal.profile)?
-        let view = shared.seen_by(.Some(id.to_owned()))
-        let step = try list[row].step(view, mesh, layer, terrain, physics, goal, leave, at)
+        let .Some(layer) = mesh.layers.val_at_view(w.profile.to_u64()) else { continue }
+        let .Some(shared) = crowds.get_view(crowd_of[w.profile.to_u64()]) else { continue }
+        let own = tree.of_place[w.place]
+        let view = shared.seen_from(if own == NEAR_NONE { .None } else { .Some(own) }, w.place)
+        let leave = if row < leaves.len() { leaves[row] } else { nowhere }
+        let step = try list[row].step(view, mesh, layer, terrain, physics, leave, w.at)
         let search = false
         match step {
             .Ok(.Some(mv)) => { moves[row] = mv }
             .Ok(.None) => { search = true }
-            .Err(e) => { if refused is .None { refused = .Some(nav_err(e.message)) } }
+            .Err(e) => { if stop is .None { stop = .Some(nav_err(e.message)) } }
         }
-        if search && refused is .None { open.push(OpenSearch { row, view: move view, leave: move leave, at }) }
+        if search && stop is .None { open.push(OpenSearch { row, view: move view }) }
     }
     for o in open {
-        let .Some(goal) = goals.val_at_view(o.row) else { continue }
-        let layer = mesh.layer_view(goal.profile)?
-        let (mv, spent) = list[o.row].search_on(o.view, mesh, layer, terrain, physics, o.leave, o.at, mesh.config.expansions_per_tick.saturating_sub(used))?
+        let w = walkers[o.row]
+        let .Some(layer) = mesh.layers.val_at_view(w.profile.to_u64()) else { continue }
+        let leave = if o.row < leaves.len() { leaves[o.row] } else { nowhere }
+        let (mv, spent) = list[o.row].search_on(o.view, mesh, layer, terrain, physics, leave, w.at, mesh.config.expansions_per_tick.saturating_sub(used))?
         used += spent
         moves[o.row] = mv
     }
-    if refused is .Some(e) { fail e }
-    if mesh.config.avoidance.enabled { steer_all(mut list, mut moves, mesh, physics, goals, move others)? }
+    if stop is .Some(e) { fail e }
+    if mesh.config.avoidance.enabled { steer_all(mut list, mut moves, walkers, mesh, physics, move others) }
     moves
 }
 
@@ -1814,65 +2103,63 @@ fn walk_list(
 fn steer_all(
     mut list: Vec<NavAgent>,
     mut moves: Vec<CharacterMove>,
+    walkers: [Walker],
     mesh: NavMesh,
     physics: NavPhysics,
-    goals: pe_codec.SortedMap<Goal>,
     move others: Vec<AvoidMover>,
-) fails { NavError } {
-    let ng = goals.len()
-    let any_steer = for i in 0u64..ng {
-        if goals.val_at_view(i) is .Some(goal) && goal.avoid && list[i].steer.free { break true }
-    } else { false }
+) {
+    let n = walkers.len()
+    let any_steer = for i in 0u64..n { if list[i].goal.avoid && list[i].steer.free { break true } } else { false }
     if !any_steer {
-        for i in 0u64..ng {
+        for i in 0u64..n {
             let sent = list[i].steer.sent
             list[i].steer = SteerState.default()
             list[i].steer.sent = sent
         }
         return
     }
-    let movers = Vec.with_capacity<AvoidMover>(ng + others.len())
-    for i in 0u64..ng {
-        let .Some(id) = goals.key_at(i) else { continue }
-        let .Some(goal) = goals.val_at_view(i) else { continue }
-        let p = mesh.layer_view(goal.profile)?.profile
+    let movers = Vec.with_capacity<AvoidMover>(n + others.len())
+    for i in 0u64..n {
+        let w = walkers[i]
+        let .Some(layer) = mesh.layers.val_at_view(w.profile.to_u64()) else { continue }
+        let p = layer.profile
         let last = list[i].last
-        let moved: [f32; 3] = if physics.body_view(id) is .Some(e) && e.pose.movement is .Some(m) { m.displacement } else { [0.0f32; 3] }
+        let moved: [f32; 3] = if physics.entries.val_at_view(w.place) is .Some(e) && e.pose.movement is .Some(m) { m.displacement } else { [0.0f32; 3] }
         movers.push(AvoidMover {
-            id: id.to_owned()
+            order: w.place.to_u32()
             at: pe_math.Vec2.new(last[0u64], last[2u64])
             span: [last[1u64], last[1u64] + p.height]
             radius: p.radius
             velocity: pe_math.Vec2.new(moved[0u64] * SIM_HZ, moved[2u64] * SIM_HZ)
             wish: pe_math.Vec2.new(moves[i].displacement[0u64] * SIM_HZ, moves[i].displacement[2u64] * SIM_HZ)
-            priority: goal.priority
+            priority: list[i].goal.priority
             layer: p.layer
             mask: p.mask
-            steer: goal.avoid && list[i].steer.free
+            steer: list[i].goal.avoid && list[i].steer.free
             give: list[i].steer.give > 0u16
         })
     }
-    for o in move others { movers.push(move o) }
-    for i in 0u64..ng {
-        let .Some(goal) = goals.val_at_view(i) else { continue }
+    for o in others { movers.push(o) }
+    for i in 0u64..n {
         if !movers[i].steer {
             list[i].steer = SteerState.default()
             list[i].steer.sent = [moves[i].displacement[0u64], moves[i].displacement[2u64]]
             continue
         }
-        let layer = mesh.layer_view(goal.profile)?
+        let .Some(layer) = mesh.layers.val_at_view(walkers[i].profile.to_u64()) else { continue }
         let at = list[i].last
         let here = layer.pick(at)
         let crossing = list[i].on_crossing(layer, mesh.config, at)
         let use_bound = list[i].steer.loose > 0u8
-        let ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, goal.speed, AvoidMode { use_layer_bound: use_bound, crossing }, .Some(layer), here, at)
+        let speed = list[i].goal.speed
+        let ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, speed, AvoidMode { use_layer_bound: use_bound, crossing }, .Some(layer), here, at)
         if ao.pressed && !use_bound {
-            ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, goal.speed, AvoidMode { use_layer_bound: true, crossing }, .Some(layer), here, at)
+            ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, speed, AvoidMode { use_layer_bound: true, crossing }, .Some(layer), here, at)
         }
         let moved_len = movers[i].velocity.length() / SIM_HZ
         let wish_len = movers[i].wish.length() / SIM_HZ
         list[i].steer.settle(ao, moved_len, wish_len)
-        list[i].steer.nearest = match ao.nearest { .Some(nj) => .Some(movers[nj].id.clone()), .None => .None }
+        list[i].steer.nearest = if ao.nearest is .Some(nj) && physics.entries.key_at(movers[nj].order.to_u64()) is .Some(id) { .Some(id.to_owned()) } else { .None }
         let step = ao.velocity.scale(SIM_DT)
         list[i].steer.sent = [step.x, step.y]
         if ao.pressed {
