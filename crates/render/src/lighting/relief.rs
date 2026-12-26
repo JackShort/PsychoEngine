@@ -14,6 +14,7 @@ use world::terrain::smooth;
 
 const N: usize = 129;
 const CELLS: usize = N * N;
+pub(super) const WORDS: usize = 4 * CELLS;
 pub(super) const WIDE_STEP: f32 = 5.;
 /// Rows of a square that are taken in one frame.
 const ROWS: usize = 8;

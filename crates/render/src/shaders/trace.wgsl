@@ -73,6 +73,48 @@ fn ground_hit(o:vec3f,d:vec3f,range:f32)->GroundHit{
     }
     return h;
 }
+// What stands in each square metre around the camera, and in 4 by 4 of them, for
+// pictures without rays: see lighting/stands.rs. The first word holds the top
+// and the foot of it, the second the lowest floor and the highest roof.
+const STANDS:u32=540868u;
+const STANDS_WIDE:u32=573636u;
+const STANDS_BASE:u32=575684u;
+fn stands_at(i:u32)->vec2f{
+    let w=clusters[i];
+    return vec2f(f32(bitcast<i32>(w)>>16u),f32(bitcast<i32>(w<<16u)>>16u))/64.+bitcast<f32>(clusters[STANDS_BASE]);
+}
+// Whether a ray crosses nothing of it until `range`. The model it starts on is
+// on the map as well, so what stands very close does not count.
+fn passes(o:vec3f,d:vec3f,range:f32)->bool{
+    let across=max(length(d.xz),1e-4);
+    let way=d.xz/across;let rise=d.y/across;let end=range*across;
+    let start=o.xz-f.domain.zw+64.;
+    let ahead=1./select(vec2f(1e-5),way,abs(way)>vec2f(1e-5));
+    var s=0.;var y=o.y;var level=vec2f(0.);
+    for(var i=0u;i<48u;i++){
+        let p=start+way*s;
+        // A floor or a roof at the rim goes on behind it.
+        if any(p<vec2f(0.))||any(p>=vec2f(128.)){
+            if rise>=0.{return level.y<y;}
+            return level.x>y||level.x<=o.y+rise*end;
+        }
+        let wide=s>=10.;let size=select(1.,4.,wide);
+        let cell=floor(p/size);
+        let at=select(STANDS,STANDS_WIDE,wide)+2u*(u32(cell.x)+u32(cell.y)*select(128u,32u,wide));
+        let left=(select(cell,cell+1.,way>vec2f(0.))*size-p)*ahead;
+        let next=min(end,s+max(0.,min(left.x,left.y))+.002);
+        let then=o.y+rise*next;
+        if s>=1.5{
+            let solid=stands_at(at);
+            if solid.x>min(y,then)&&solid.y<max(y,then){return false;}
+        }
+        level=stands_at(at+1u);
+        if (level.x<=y&&then<level.x)||(y<=level.y&&level.y<then){return false;}
+        if next>=end{return true;}
+        s=next;y=then;
+    }
+    return true;
+}
 // Light leaving a traced surface: sun with the probe update's single
 // shadow comparison, lamps, the diffuse field and emission.
 fn mesh_radiance(p:vec3f,n:vec3f,albedo:vec3f,emission:f32)->vec3f{
@@ -110,7 +152,7 @@ fn mirrored(o:vec3f,d:vec3f,reach:f32)->Mirrored{
 // there, tells whether something does: below the first share the light of the
 // probes stays, above the second the ray sees the sky. The colour that is
 // missing most counts, since a wall in the sun is as bright as the sky. The
-// other pair is for pictures without rays, where models are in the way too.
+// other pair is for pictures that look for no models in the way.
 const OPEN_SKY=vec2f(.1,.4);
 const OPEN_UNSEEN=vec2f(.5,.9);
 fn sky_open(way:vec3f,near:vec3f,limits:vec2f)->f32{
@@ -146,12 +188,23 @@ var<private> on_glass:bool=false;
 fn traced_environment(p:vec3f,gn:vec3f,reflected:vec3f,r:f32,px:vec2f,share:f32,near:vec3f,boxes:vec4f)->vec4f{
     if share<=MESH_SHARE.x{return vec4f(0.);}
     if !mesh_enabled(MESH_REFLECTIONS){
-        // Without rays only the sky is added. What stands below can be a floor.
-        let up=select(smoothstep(0.,.03,reflected.y),1.,f.trail.w>.5);
-        let seen=up*(1.-smoothstep(.2,.42,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);
+        let seen=(1.-smoothstep(.2,.42,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);
         if seen<=0.{return vec4f(0.);}
-        let open=seen*sky_open(reflected,near,OPEN_UNSEEN);
-        return vec4f(boxes.rgb+sky_along(reflected,r)*(1.-boxes.a),1.)*open;
+        if oe_has(oe_traced){
+            // Rays are only switched off. What stands below can be a floor.
+            let up=select(smoothstep(0.,.03,reflected.y),1.,f.trail.w>.5);
+            let open=seen*up*sky_open(reflected,near,OPEN_UNSEEN);
+            return vec4f(boxes.rgb+sky_along(reflected,r)*(1.-boxes.a),1.)*open;
+        }
+        let o=p+gn*.03;
+        let soil=ground_hit(o,reflected,MIRRORED_GROUND);
+        if !passes(o,reflected,soil.t){return vec4f(0.);}
+        var light=open_light(reflected,r,near);
+        if soil.t<MIRRORED_GROUND{
+            let ground=mesh_radiance(o+reflected*soil.t,soil.n,soil.albedo,0.);
+            light=mix(ground,light,smoothstep(.75*MIRRORED_GROUND,MIRRORED_GROUND,soil.t));
+        }
+        return vec4f(boxes.rgb+light*(1.-boxes.a),1.)*seen;
     }
     if r>=f.mesh_reach.z{return vec4f(0.);}
     var weight=(1.-smoothstep(f.mesh_reach.y,f.mesh_reach.z,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);

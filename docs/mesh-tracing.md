@@ -222,7 +222,16 @@ Plants, cloth, models past the reach and hills above the ray stand in no ray's w
 
 The heights of the ground lie behind the lists of lamps in one buffer (`FLOOR_WORDS`), which every pass with lamps binds. A ray that ends on the ground no longer searches 48 m of models, so the pictures also got faster: on an M2 Max at 1080p, a lawn with polished balls went from 23.0 to 17.3 ms a frame, and a ball that fills the picture from 44.8 to 27.3 ms.
 
-The compact profile casts no such rays. There a smooth surface takes the sky for a direction above the horizon if the light of the probes comes to at least half of an open sky's, in full from nine tenths. It takes nothing for the ground, which can lie below a floor. Models are missing in that sky: a wall that fills only a small part of the view shows the sky where it should stand.
+The compact profile casts no rays at models. There a smooth surface mirrors the sky and the ground in the sun or in the shade, but no models: they only stand in the way (`passes` in `trace.wgsl`). `lighting/stands.rs` keeps a map of what stands on each of 128 by 128 square metres around the camera: its top and foot, the lowest floor and the highest roof. From 10 m on, squares of 4 m serve. Where the way to the ground or the sky crosses any of it, the light of the probes stays, as before. So a ball on a paved floor shows no lawn under it, and one in a hut sees the sky only through the opening. The map knows boxes, not shapes: an arch is as solid as a wall. Rigged characters, leaves and what moves are not on it. Eight rows are looked at in one frame, so that a new wall is there after 16. That takes 0.02 ms for 4,000 boxes on an M2 Max. On the same machine at 1080p, a ball that fills the picture went from 9.1 to 10.6 ms a frame, and a lawn with five balls stayed at 9 ms.
+
+Compact in steps of 255 away from the path tracer, on the lower halves of polished balls of rising roughness on a lawn, before and after:
+
+| Roughness | Before | After | Standard |
+| --- | --- | --- | --- |
+| .03 | 36 | 18 | 19 |
+| .12 | 39 | 20 | 22 |
+| .25 | 37 | 26 | 21 |
+| .4 | 29 | 29 | 25 |
 
 The screen-space reflection march in the composite runs as before. Where it misses, it used to blend toward a probe estimate; with traced reflections active it keeps the forward result, which already holds the traced hit.
 

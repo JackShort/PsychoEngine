@@ -1724,7 +1724,7 @@ impl Plan{
       let choice=Choice{tier,render_budgets,asked,card,source,reason,whole:options.whole_textures};
       let graph=project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
-      let forward=ForwardFeatures::new(project,switching);
+      let forward=ForwardFeatures::new(project,switching).for_profile(compact);
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
       let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project);
       let has_native_deform=crate::plugin::global_render_registry().active_plugins(project).iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::VertexDeform));

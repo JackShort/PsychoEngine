@@ -10,6 +10,7 @@ pub(crate) mod clusters;
 mod rigid;
 mod field;
 mod relief;
+mod stands;
 pub(crate) use relief::Cells;
 #[cfg(test)]
 mod visibility_tests;
@@ -510,6 +511,8 @@ pub struct Transport{
  /// Records of every probe: those the frame reads, and those the update
  /// writes, which `publish` copies over the first.
  field:field::Field,relief:relief::Relief,
+ /// On the compact profile, which casts no rays.
+ stands:Option<stands::Stands>,
  /// The ground of a streamed world, which has no terrain of its own.
  pub(crate) cells:Option<Cells>,drift:field::Drift,pub count:usize,pub buffers:[Buffer;2],
  /// Set when a frame could not run its update, so its list has to come again.
@@ -558,6 +561,7 @@ impl Transport{
        self.cluster_words=empty(d,"light clusters",B::STORAGE|B::COPY_DST,before as usize+crate::lamps::reach::MOST*crate::lamps::reach::WORDS*4);
        self.bytes+=(self.cluster_words.size()-before)as usize;
        self.relief.forget();
+       if let Some(s)=&mut self.stands{s.forget()}
    }
    self
  }
@@ -612,9 +616,10 @@ impl Transport{
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid, rows, and relief links after the light clusters,
    // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048,
-   // and by the ground around the camera.
+   // and by the ground around the camera and what stands on it.
    let mut words=vec![0f32;relief::FIRST];
    words.extend(terrain);
+   if compact{words.resize(stands::FIRST+stands::WORDS,0.)}
    let cluster_words=upload(d,"light clusters",common,&words);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
    let changes=empty(d,"probes to update",common,count*4);
@@ -637,7 +642,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,stands:compact.then(stands::Stands::new),relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -856,6 +861,14 @@ impl Transport{
     self.heard=(news.turn,actors.len());
     let mut fresh=news.places.filter(|_|follows&&self.chosen.all&&!renewed&&!self.carried).unwrap_or_else(||vec![0..actors.len()]);
     fresh.push(actors.len()..raw.len());
+    // What moves is left out, or it would jump from square to square.
+    let alike=self.seen.len()==raw.len();
+    if let Some(s)=self.stands.as_mut().filter(|_|alike||film||f.counts[3]==0){
+        let still=raw.iter().enumerate().filter(|(i,b)|!alike||(self.seen[*i].min,self.seen[*i].max)==(b.min,b.max)).map(|(_,b)|b);
+        for (at,words) in s.follow(self.relief.near,focus.y,self.statics.iter().chain(still),film||f.counts[3]==0){
+            q.write_buffer(&self.cluster_words,(stands::FIRST+at)as u64*4,bytemuck::cast_slice(&words));
+        }
+    }
     let moved=self.wake(f,t,lights,&raw,&dynamic,&fresh,changed,relight);
     let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len(),&models);
     self.last=dynamic;
