@@ -184,6 +184,7 @@ pub(crate) fn prepare_native_diagnose(
         }
         Some(explicit) => {
             let dir = jobs::locate(db, explicit)?;
+            jobs::plays_here(db, explicit)?;
             // The native player reads the originals alone, and checks each one itself.
             let seal_doc = pack::verify_originals(&dir)?;
             let seal = seal_doc["manifestSha256"]
@@ -261,7 +262,8 @@ fn is_frame_capture(op: &str, a: &Value) -> bool {
 fn ensure_worker_tables(sql: &rusqlite::Connection) -> Result<()> {
     sql.execute_batch(
         "CREATE TABLE IF NOT EXISTS preview_hosts(session TEXT PRIMARY KEY, channel TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS preview_workers(session TEXT NOT NULL, backend TEXT NOT NULL, channel TEXT NOT NULL, PRIMARY KEY(session, backend));",
+         CREATE TABLE IF NOT EXISTS preview_workers(session TEXT NOT NULL, backend TEXT NOT NULL, channel TEXT NOT NULL, PRIMARY KEY(session, backend));
+         CREATE TABLE IF NOT EXISTS preview_players(channel TEXT PRIMARY KEY, player TEXT NOT NULL);",
     )?;
     Ok(())
 }
@@ -432,6 +434,14 @@ fn send(
             |r| r.get(0),
         )
         .optional()?;
+    let player = resolved.player_bin.as_deref().and_then(program);
+    let previous = match (previous, &player) {
+        (Some(key), Some(player)) if !started_by(&tx, &key, player)? => {
+            dismiss(&tx, &key)?;
+            None
+        }
+        (previous, _) => previous,
+    };
     let legacy_previous: Option<String> = if previous.is_none() && resolved.backend == Backend::Browser {
         tx.query_row(
             "select channel from preview_hosts where session=?",
@@ -509,6 +519,9 @@ fn send(
             "insert or replace into preview_workers(session, backend, channel) values(?,?,?)",
             params![s.id, backend_name, key],
         )?;
+        if let Some(player) = &player {
+            tx.execute("insert or replace into preview_players(channel, player) values(?,?)", params![key, player])?;
+        }
         if resolved.backend == Backend::Browser {
             tx.execute("delete from preview_hosts where session=?", [&s.id])?;
         }
@@ -530,12 +543,48 @@ fn send(
     }
     result.map_err(explain)
 }
+/// Which player a file is: its place, when it was written and its size.
+fn program(path: &Path) -> Option<String> {
+    let info = fs::metadata(path).ok()?;
+    let written = info.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}/{}/{}", written.as_nanos(), info.len(), path.display()))
+}
+/// Whether a worker runs this player. Another one stays open when the player is built again, and
+/// would go on to draw what the older engine drew.
+fn started_by(sql: &rusqlite::Connection, channel: &str, player: &str) -> Result<bool> {
+    let known: Option<String> = sql.query_row("select player from preview_players where channel=?", [channel], |r| r.get(0)).optional()?;
+    Ok(known.as_deref() == Some(player))
+}
+/// Let a worker end without waiting for it.
+fn dismiss(sql: &rusqlite::Connection, channel: &str) -> Result<()> {
+    sql.execute("delete from preview_workers where channel=?", [channel])?;
+    sql.execute("delete from preview_players where channel=?", [channel])?;
+    if let Ok(mut socket) = crate::browser::ipc::Stream::connect(crate::browser::ipc::directory(channel).join("gpu")) {
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = writeln!(&mut socket, "{}", json!({"close": true, "detach": true, "channel": channel}));
+    }
+    Ok(())
+}
+/// What to do about a player that can't run the scripts that this engine compiled. Which of the two
+/// is older can't be told, and its own words name neither.
+pub(crate) fn other_scripts(said: &str, backend: Backend) -> Option<String> {
+    if ![world::OTHER_ENGINE, "Incompatible module bytes", "Unsupported module bytecode"].iter().any(|s| said.contains(s)) {
+        return None;
+    }
+    Some(match backend {
+        Backend::Native => format!("The native player and this engine were built from different versions, so the player can't run the scripts of this game. Build both from the same source. For the engine run ./scripts/build.sh. For the player: {}. Check PSYCHOENGINE_PLAYER_BIN too, if it is set", crate::desktop::rebuild()),
+        Backend::Browser => "The web player in target/client and this engine were built from different versions, so the player can't run the scripts of this game. Build both with ./scripts/build.sh, then make a new build with build.create".into(),
+    })
+}
 /// Whether the player itself may be the reason, and not the request or a slow machine.
 fn blames_player(said: &str) -> bool {
     [FAILED, GONE, UNBORN, LATE].iter().any(|s| said.starts_with(s))
 }
 /// An error of a preview, with a note on the player that drew it if that is older than its source.
 fn explained(e: anyhow::Error, backend: Backend, outdated: impl FnOnce() -> Option<String>) -> anyhow::Error {
+    if let Some(told) = other_scripts(&e.to_string(), backend) {
+        return anyhow::anyhow!(told);
+    }
     let note = if backend == Backend::Native && blames_player(&e.to_string()) { outdated() } else { None };
     match note {
         Some(note) => anyhow::anyhow!("{e}{} {note}", if e.to_string().ends_with(['.', '!', '?']) { "" } else { "." }),
@@ -580,6 +629,7 @@ fn close_all(db: &Db, s: &Session, detach: bool) -> Result<Value> {
             }
         }
     }
+    tx.execute("delete from preview_players where channel in (select channel from preview_workers where session=?)", [&s.id])?;
     tx.execute("delete from preview_workers where session=?", [&s.id])?;
     tx.execute("delete from preview_hosts where session=?", [&s.id])?;
     tx.commit()?;
@@ -1150,6 +1200,9 @@ fn produce_with(
         Some(explicit) => {
             let rev = runner::resolve(db, s, a)?;
             let dir = jobs::locate(db, explicit)?;
+            if resolved.backend == Backend::Native {
+                jobs::plays_here(db, explicit)?;
+            }
             let seal = pack::sha(&fs::read(dir.join("manifest.json"))?);
             let (hashes, world_sha, orders_sha) = stage::fingerprints_for_sealed(db, &rev, &dir)?;
             (rev, explicit.to_owned(), dir, seal, hashes, world_sha, orders_sha)
@@ -1197,6 +1250,12 @@ fn produce_with(
         w,
         h,
     );
+    let mut recording = replay(&a["recording"])?;
+    if !recording.is_null()
+        && let Some(r) = runner::fitting(db, &rev, &dir, &serde_json::from_value(a["recording"].clone())?)?
+    {
+        recording = replay(&json!(r))?;
+    }
     let setup = started.elapsed().as_millis() as u64;
     let mut meta = send(
         db,
@@ -1206,7 +1265,7 @@ fn produce_with(
        "fingerprints":fingerprints,
        "series":a["series"],"columns":a["columns"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
-       "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
+       "views":views,"tick":tick,"warmup":warmup,"recording":recording,"frames":frames,"fps":fps,
        "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
        "pathTrace":path_trace,"interface":interface,"debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
         watch,
@@ -1672,6 +1731,81 @@ mod tests {
         let resolved = ResolvedBackend { backend: Backend::Native, player_bin: Some(player.clone()), fallback: None };
         let told = send(&db, &s, &resolved, json!({}), &mut |_| Ok(())).unwrap_err().to_string();
         assert!(told.starts_with(UNBORN) && told.contains(&player.display().to_string()), "{told}");
+        Ok(())
+    }
+
+    /// Two engines may have the same version number and not the same script engine.
+    #[test]
+    fn a_stage_of_another_engine_is_made_again() -> Result<()> {
+        let tmp = TempProject::new("preview_other_engine", &project::template("blank")?)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        let first = stage::prepare(&db, &s, &s.head)?;
+        let ours = fs::read(first.dir.join("orders.psbc"))?;
+        let theirs = jobs::by_another_engine(&ours);
+        // The name of a stage covers its scripts.
+        let old = "stage-00000000000000000000";
+        let dir = first.dir.with_file_name(old);
+        fs::rename(&first.dir, &dir)?;
+        fs::write(dir.join("orders.psbc"), &theirs)?;
+        let mut manifest: Value = project::json_file(dir.join("manifest.json"))?;
+        manifest["build"] = json!(old);
+        manifest["files"]["orders.psbc"]["sha256"] = json!(pack::sha(&theirs));
+        let manifest = serde_json::to_vec(&manifest)?;
+        fs::write(dir.join("manifest.json"), &manifest)?;
+        db.sql.execute("update preview_stages set id=?, manifest_sha256=?, orders_sha256=?", params![old, pack::sha(&manifest), pack::sha(&theirs)])?;
+        db.sql.execute("update preview_stage_state set stage_id=?", [old])?;
+        let told = stage::locate(&db, old, None).err().context("it was taken")?.to_string();
+        assert!(told.contains("another version of the engine; omit build"), "{told}");
+        let again = stage::prepare(&db, &s, &s.head)?;
+        assert_eq!(fs::read(again.dir.join("orders.psbc"))?, ours);
+        assert!(stage::prepare(&db, &s, &s.head)?.exact_hit);
+        Ok(())
+    }
+
+    #[test]
+    fn a_player_and_an_engine_of_different_versions_are_named() {
+        let old = format!("{FAILED}gameplay module: DecodeError {{ message: \"Incompatible module bytes: produced by a different build of psychoscript.\" }}");
+        for text in [old, format!("{FAILED}{}", world::OTHER_ENGINE)] {
+            for (backend, build) in [(Backend::Native, "PSYCHOENGINE_PLAYER_BIN"), (Backend::Browser, "target/client")] {
+                let told = format!("{:#}", explained(anyhow::anyhow!(text.clone()), backend, || Some("older".into())));
+                assert!(told.contains("built from different versions") && told.contains(build) && told.contains("scripts/build.sh"), "{told}");
+                assert!(!told.contains("module bytes") && !told.contains("DecodeError"), "{told}");
+            }
+        }
+    }
+
+    /// A worker goes on with the player that it was started with, also after that was built again.
+    #[test]
+    fn a_worker_of_another_player_is_not_asked_again() -> Result<()> {
+        use crate::browser::ipc::Listener;
+        let tmp = TempProject::new("preview_other_player", &project::template("blank")?)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        ensure_worker_tables(&db.sql)?;
+        // It ends at once, so a request that starts it fails.
+        let player = std::env::current_exe()?;
+        let resolved = ResolvedBackend { backend: Backend::Native, player_bin: Some(player.clone()), fallback: None };
+        for (known, asked) in [(program(&player), true), (Some("built before".into()), false), (None, false)] {
+            let key = store::token(&db.sql, "native")?;
+            let dir = Scratch(crate::browser::ipc::directory(&key));
+            store::private_dir(&dir.0)?;
+            let listener = Listener::bind(dir.0.join("gpu"))?;
+            let worker = thread::spawn(move || -> Value {
+                let mut stream = listener.incoming().flatten().next().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let _ = writeln!(&mut stream, r#"{{"ok":true}}"#);
+                serde_json::from_str(&line).unwrap()
+            });
+            db.sql.execute("insert or replace into preview_workers(session, backend, channel) values(?,'native',?)", params![s.id, key])?;
+            if let Some(known) = known {
+                db.sql.execute("insert into preview_players(channel, player) values(?,?)", params![key, known])?;
+            }
+            let answer = send(&db, &s, &resolved, json!({"ping": 1}), &mut |_| Ok(()));
+            let heard = worker.join().unwrap();
+            assert_eq!((answer.is_ok(), heard["ping"] == 1, heard["close"] == true), (asked, asked, !asked));
+        }
         Ok(())
     }
 

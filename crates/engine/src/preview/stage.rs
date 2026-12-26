@@ -750,6 +750,10 @@ pub(super) fn locate(
             && manifest["build"] == id,
         "invalid native preview stage manifest for {id}"
     );
+    ensure!(
+        fs::read(dir.join("orders.psbc")).is_ok_and(|code| !world::from_other_engine(&code)),
+        "preview stage {id} was made with another version of the engine; omit build to re-stage"
+    );
     // The folder of the pages belongs to nobody alone, so somebody may have emptied it.
     ensure!(
         whole(&dir, manifest_files(&manifest).filter(|file| file.2)),

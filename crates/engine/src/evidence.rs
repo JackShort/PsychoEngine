@@ -4,7 +4,7 @@ use anyhow::{Result,Context,ensure,bail};
 use base64::{Engine,engine::general_purpose::STANDARD};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::{Value,json};
-use std::{fs,io::Write,path::PathBuf,process::Stdio,thread,time::{Instant,Duration}};
+use std::{fs,io::Write,path::{Path,PathBuf},process::Stdio,thread,time::{Instant,Duration}};
 const CAP:usize=512*1024*1024;
 #[path="diagnostics/mod.rs"]mod diagnostics;
 pub(crate) use diagnostics::guide as diagnostic_guide;
@@ -282,6 +282,17 @@ fn finalize_report(
     Ok(())
 }
 
+/// Let the player take a recording that another version of the engine made.
+fn fit(db: &Db, revision: &str, dir: &Path, input: &mut Value) -> Result<()> {
+    if input["recording"].is_object()
+        && let Some(r) = runner::fitting(db, revision, dir, &serde_json::from_value(input["recording"].clone())?)?
+    {
+        input["args"]["recordingDigest"] = json!(r.integrity);
+        input["recordingText"] = json!(serde_json::to_string(&r)?);
+        input["recording"] = json!(r);
+    }
+    Ok(())
+}
 fn native_diagnose(
     db: &Db,
     s: &Session,
@@ -303,6 +314,7 @@ fn native_diagnose(
         height,
     )?;
     input["args"]["build"] = json!(target.build);
+    fit(db, revision, &target.dir, input)?;
     let path = project::local(&db.root, &format!(".engine/work/{}", store::token(&db.sql, "probe")?))?;
     store::private_dir(&path)?;
     let outcome = (|| -> Result<Value> {
@@ -442,6 +454,7 @@ pub fn validate_workload(a:&Value)->Result<()>{
 /// Play a route in the desktop player's own process, on the sealed build.
 fn desktop(db:&Db,build:&str,route:&Value)->Result<Value>{
     let dir=jobs::locate(db,build)?;
+    jobs::plays_here(db,build)?;
     let seal=pack::verify_originals(&dir)?;
     let path=project::local(&db.root,&format!(".engine/work/{}",store::token(&db.sql,"probe")?))?;
     fs::create_dir_all(&path)?;
@@ -498,6 +511,10 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         match a.opt("runner").unwrap_or("native"){
             "native"=>{native["routeInput"]=route;native}
             other@("browser"|"desktop")=>{
+                if !route["recording"].is_null()
+                    &&let Some(r)=runner::fitting(db,&revision,&jobs::locate(db,a.text("build")?)?,&serde_json::from_value(route["recording"].clone())?)?{
+                    route["recording"]=json!(r);
+                }
                 input["route"]=route.clone();
                 if !route["recording"].is_null(){
                     let r:world::Recording=serde_json::from_value(route["recording"].clone())?;
@@ -541,6 +558,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     crate::preview::build(db,s,a,&revision)?
                 };
                 input["args"]["build"]=json!(build_id);
+                fit(db,&revision,&jobs::locate(db,&build_id)?,&mut input)?;
                 let mut out=browser(db,&build_id,&input,&mut blobs)?;
                 out["backend"]=json!("browser");
                 if let Some(reason)=resolved.fallback{
@@ -552,6 +570,9 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     }else{
         browser(db,a.text("build")?,&input,&mut blobs)?
     };
+    let native=result["backend"]=="native"||result["runner"]=="desktop";
+    let backend=if native{crate::preview::Backend::Native}else{crate::preview::Backend::Browser};
+    if let Some(told)=result.opt("reason").and_then(|said|crate::preview::other_scripts(said,backend)){bail!(told)}
     let effective_build=result.get("build").filter(|v|!v.is_null()).cloned().unwrap_or_else(||a["build"].clone());
     result["operation"]=json!(op);result["revision"]=json!(revision);result["build"]=effective_build.clone();
     result["request"]=input["args"].clone();

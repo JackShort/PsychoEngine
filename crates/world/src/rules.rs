@@ -113,7 +113,7 @@ impl Crew{
         let mut crews=CREWS.lock().unwrap_or_else(|e|e.into_inner());
         crews.retain(|crew|crew.strong_count()>0);
         if let Some(crew)=crews.iter().filter_map(Weak::upgrade).find(|crew|crew.digest==digest){return Ok(crew)}
-        let module=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
+        let module=CompiledModule::from_bytes(code).map_err(|e|if from_other_engine(code){OTHER_ENGINE.into()}else{format!("gameplay module: {}",e.message())})?;
         let crew=Arc::new(Self{module,digest,paused:Default::default(),#[cfg(test)]room:AtomicUsize::new(ROOM)});
         crews.push(Arc::downgrade(&crew));
         Ok(crew)
@@ -209,6 +209,14 @@ pub const MAX_USER_GAMEPLAY_BYTES:usize=4*1024*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=4*1024*1024+32*1024;
 fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
 fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineMissing",crate::sdk::library::missing_host()),("__engineUiRead",view::read_host()),("__engineUiWrite",view::write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
+
+/// What opening a module gives that another version of the script engine compiled.
+pub const OTHER_ENGINE:&str="the scripts of this game were compiled by another version of the engine. Build the game again with this one";
+/// Whether another version of the script engine compiled this module. No other can run it.
+pub fn from_other_engine(code:&[u8])->bool{
+    // The version is checked before the rest, so the header is enough.
+    CompiledModule::from_bytes(code.get(..24).unwrap_or(code)).is_err_and(|e|["different build","format version"].iter().any(|s|e.message().contains(s)))
+}
 
 #[cfg(any(feature="compiler",test))]
 pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
@@ -542,6 +550,12 @@ mod tests{
  use super::*;
  #[test] fn compiled_module_bounded(){
   let code=cook_rules("return { step(f) { return { n: (f.n || 0) + 1 }; } }").unwrap();
+  // What another script engine compiled is told apart from what is damaged.
+  let with=|at:usize|{let mut code=code.clone();code[at]^=1;code};
+  assert!(!from_other_engine(&code)&&!from_other_engine(b"psbc"));
+  for at in [4,8]{assert!(from_other_engine(&with(at)));assert_eq!(Rules::new(&with(at)).err().unwrap(),OTHER_ENGINE);}
+  let damaged=with(code.len()-1);
+  assert!(!from_other_engine(&damaged)&&Rules::new(&damaged).err().unwrap().starts_with("gameplay module: "));
   let mut rules=Rules::new(&code).unwrap();
   for i in 0..120{
    let v=rules.frame(&serde_json::json!({"n":i})).unwrap();

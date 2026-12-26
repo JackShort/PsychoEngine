@@ -169,7 +169,24 @@ pub(crate) fn manifest(db:&Db,build:&str)->Result<(PathBuf,Vec<u8>)>{
 /// Check both payloads against the exact manifest bytes authenticated above.
 pub fn simulation(db:&Db,build:&str)->Result<(world::Project,Vec<u8>,String)>{
     let ([project,code],seal)=payloads(db,build)?;
+    of_this_engine(build,&code)?;
     Ok((serde_json::from_slice(&project)?,code,seal))
+}
+/// A module as another version of the script engine would have compiled it, by its header.
+#[cfg(test)]
+pub(crate) fn by_another_engine(code:&[u8])->Vec<u8>{
+    let mut code=code.to_vec();code[8]^=1;code
+}
+fn of_this_engine(build:&str,code:&[u8])->Result<()>{
+    ensure!(!world::from_other_engine(code),"build {build} was made with another version of the engine, and this one can't run its scripts. Make a new build of the revision with build.create and start its runs again, or leave out build where the revision is enough");
+    Ok(())
+}
+/// Refuse a build that the desktop player of this engine can't run. In a browser every build runs,
+/// because it has its own player.
+pub(crate) fn plays_here(db:&Db,build:&str)->Result<()>{
+    let (base,_)=manifest(db,build)?;
+    // Whoever plays it checks the file itself.
+    fs::read(project::local(&base,&format!("app-{build}/orders.psbc"))?).map_or(Ok(()),|code|of_this_engine(build,&code))
 }
 /// The world and the program of a build as they were sealed, and the digest of its manifest.
 /// The checks take a small part of the time that opening the world does.
@@ -503,7 +520,9 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
         db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
     };
     if a.get("build").is_some(){
-        let (built,_,_)=simulation(db,&build)?;
+        // It brings its own player, so another version of the engine may have made it.
+        let ([built,_],_)=payloads(db,&build)?;
+        let built:world::Project=serde_json::from_slice(&built)?;
         ensure!(!built.budgets().is_native(),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
     }
     let dir=locate(db,&build)?;
@@ -594,6 +613,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
         db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
     };
     let dir=locate(db,&build)?;
+    plays_here(db,&build)?;
     pack::verify(&dir)?;
     let player=desktop::find(desktop::Target::parse(a.opt("target"))?)?;
     let options=pack::NativeOptions{

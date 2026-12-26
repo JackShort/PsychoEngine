@@ -461,7 +461,7 @@ fn play_from(p:&Project,code:&[u8],checked:Option<Run>,route:&Value)->Result<Val
     }
     if !route["recording"].is_null(){
         let r:Recording=serde_json::from_value(route["recording"].clone())?;
-        run.restore(&r).map_err(anyhow::Error::msg)?;
+        crate::runner::follow(&mut run,&r,&mut |_|Ok(()))?;
     }else{
         run.advance(route["ticks"].as_u64().unwrap_or(p.game.tick_limit as u64).try_into()?).map_err(anyhow::Error::msg)?;
     }

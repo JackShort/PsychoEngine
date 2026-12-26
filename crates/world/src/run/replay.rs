@@ -89,6 +89,10 @@ impl Replay {
     }
 }
 impl<R> Replay<R> {
+    /// The run as far as it is.
+    pub fn run(&self) -> &Run<R> {
+        &self.run
+    }
     /// How far it is, and how many ticks there are.
     pub fn progress(&self) -> [u32; 2] {
         [self.run.state.tick, self.recording.ticks]
