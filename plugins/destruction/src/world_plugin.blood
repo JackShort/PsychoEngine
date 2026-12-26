@@ -1,0 +1,184 @@
+/// Breaking buildings as a plugin of a game's world (`impl SimPlugin for DestructionPlugin` in Rust):
+/// what it does in a tick, what a picture gets from it and what scripts can ask it. The rules by which a
+/// building comes down stand in `wreck_fall.blood`, and `wreck_project.blood` reads the project.
+///
+/// Two things of `main` are missing, and a project that wants them does not start: assemblies that are
+/// made by hand (`destruction.Collection` and so on), and bodies for the pieces that come off
+/// (`looseBodies`), since the physics has no solids of several parts yet.
+namespace pe_destruction
+
+pub struct SimState {
+    pub config: DestructionConfig
+    pub tick: u32
+    /// What became of the models
+    pub wrecks: Wrecks
+    /// What they break into. Nothing changes that in a game, so a tick gets no copy (`without_tables`),
+    /// and it is not in the bytes.
+    pub models: WreckModels
+    /// The picture of each broken model that `Poses` has heard of. Not in the bytes: whoever reads a
+    /// state draws all of it anew.
+    pub shown: pe_codec.SortedMap<u64>
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+pub fn SimState.of_project(project: world.Project, move config: DestructionConfig) -> SimState fails { DestructionError } {
+    let read = BreakableModels.of(project)
+    if read.faults.len() > 0u64 {
+        fail destr_err("entity ${read.faults[0u64].entity} destruction.Breakable: ${read.faults[0u64].message}")
+    }
+    let wrecks = Wrecks.new()
+    wrecks.unions = read.models.authored_unions()
+    let BreakableModels { models, faults: _ } = move read
+    SimState { config: move config, tick: 0u32, wrecks: move wrecks, models: move models, shown: pe_codec.SortedMap.new<u64>() }
+}
+
+/// Tells the pictures which models look different from what they last heard.
+priv fn SimState.show_changes(mut s: SimState, mut poses: world.Poses) {
+    let ids = s.wrecks.live.keys_cloned()
+    for id in s.wrecks.playbacks.keys_view() { ids.push(id.clone()) }
+    // One that was repaired is in neither of the two.
+    for id in s.shown.keys_view() { ids.push(id.clone()) }
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let now = s.wrecks.pieces_version(s.models, id, 1.0f32)
+        let known: Option<u64> = match s.shown.get_view(id) { .Some(n) => .Some(n), .None => .None }
+        if now == known { continue }
+        match now {
+            .Some(version) => { let _ = s.shown.insert(id.clone(), version) }
+            .None => { let _ = s.shown.remove(id) }
+        }
+        if poses.ref_of(id) is .Some(who) { let _ = poses.touch(who) }
+    }
+}
+
+// --- What it is to the world
+
+impl pe_plugin.PluginState for SimState {
+    /// The bytes of `main`, which has the assemblies in front
+    fn snapshot(s: SimState) -> Vec<u8> {
+        let none = DestructionState.default()
+        none.config = s.config.duplicate()
+        none.tick = s.tick
+        frame_snapshot(none.snapshot_assemblies(), s.wrecks)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let read = DestructionState.default()
+        std.mem.swap(mut read.models, mut s.models)
+        let done = try read.restore_bytes(bytes)
+        std.mem.swap(mut read.models, mut s.models)
+        if done is .Err(why) { fail pe_plugin.PluginError.RestoreFailed { reason: why.message.clone() } }
+        if read.collections.len() > 0u64 || read.nodes.len() > 0u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "this version cannot play assemblies yet" }
+        }
+        s.tick = read.tick
+        std.mem.swap(mut read.config, mut s.config)
+        std.mem.swap(mut read.wrecks, mut s.wrecks)
+        s.shown.clear()
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn pieces_version(s: SimState, entity: str, alpha: f32) -> Option<u64> { s.wrecks.pieces_version(s.models, entity, alpha) }
+
+    fn pieces(s: SimState, entity: str, alpha: f32) -> Option<Vec<pe_math.Mat4>> {
+        let .Some(shown) = s.wrecks.pieces(s.models, entity, alpha) else { return .None }
+        let WreckPieces { version: _, joints } = move shown
+        .Some(move joints)
+    }
+
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState {
+            config: s.config.duplicate()
+            tick: s.tick
+            wrecks: s.wrecks.duplicate()
+            models: WreckModels.new()
+            shown: s.shown.clone_map()
+        })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) { std.mem.swap(mut s.models, mut from.models) }
+}
+
+priv fn stopped(why: str) -> pe_plugin.PluginError { .ValidationFailed { reason: why.clone() } }
+
+/// What a script hands over, as JSON
+priv fn read_args(text: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    parse_json_str(text) catch { DestructionError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { "destruction" }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool { breaks_something(project) }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> { breaking_issues(project) }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { wreck_plugin_methods() }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, _seed: u32, _terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let written = parse_json_str(config_json) catch { DestructionError { message } => fail stopped(message) }
+        let config = DestructionConfig.from_json(written) catch { DestructionError { message } => fail stopped(message) }
+        SimState.of_project(project, move config) catch { DestructionError { message } => fail stopped(message) }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.tick = at.tick
+        let most = state.config.loose_bodies.to_u64()
+        if state.wrecks.before(state.models, mut physics, poses, terrain, at.tick, most) is .Err(why) { fail stopped(why) }
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let wet = state.config.couple_ocean
+        let seconds = at.tick.to_f32() / 60.0f32
+        let water = |p: pe_math.Vec3| -> Option<f32> {
+            if !wet { return .None }
+            match world.PluginServices.water(others, p, seconds) { .Some(found) => .Some(found.height), .None => .None }
+        }
+        let floor = state.config.min_impact_floor
+        let done = state.wrecks.after_with_config(state.models, mut physics, poses, terrain, at.tick, at.dt, floor, water)
+        if done is .Err(why) { fail stopped(why) }
+        state.show_changes(mut poses)
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.wrecks.shift(delta)
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        _physics: world.Physics, poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = read_args(args_json)?
+        match wreck_query(state.wrecks, state.models, method, args, poses) {
+            .Some(answer) => std.json.Value.encode(answer)
+            .None => fail pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: method.clone() }
+        }
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = read_args(args_json)?
+        let answer = match wreck_command(mut state.wrecks, state.models, method, args, mut physics, poses, terrain, at.tick) {
+            .Ok(.Some(given)) => std.json.Value.encode(given)
+            .Ok(.None) => fail pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: method.clone() }
+            .Err(why) => fail pe_plugin.PluginError.InvalidCommand { reason: why }
+        }
+        state.show_changes(mut poses)
+        answer
+    }
+}
