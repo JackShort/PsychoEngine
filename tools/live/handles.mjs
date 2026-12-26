@@ -48,7 +48,14 @@ export function installHandles() {
         // Without an answer the numbers of the last revision stay. The next one is asked for again.
         readFor = revision
         if (!res?.entities) { notify('The objects of this revision could not be read', true); return at }
+        const before = at
         at = H.scene(res)
+        const held = drag?.ids ?? stepping?.ids ?? [], lost = held.filter(id => !at.rows.has(id))
+        if (lost.length) {
+          clearTimeout(stepping?.timer)
+          drag = stepping = null
+          notify(H.missing(lost.map(id => before.rows.get(id))), true)
+        }
         if (res.selection) edit.refreshSelection(res.selection, asked)
         await findGround()
         render()
@@ -373,17 +380,20 @@ export function installHandles() {
       return true
     }
 
+    /** How the hand sees the objects that a change names, so that the host can tell what others did since. */
+    const sight = ops => ({ seen: readFor, was: Object.fromEntries(ops.filter(op => at.rows.has(op.entity)).map(op => [op.entity, { name: at.rows.get(op.entity).name, ...at.stands(op.entity) }])) })
     /** Write changes into the project. The page shows them at once and reads the scene again afterwards. */
     async function commit(changes, message) {
       const ops = H.operations(at, changes)
       if (!ops.length) { render(); return null }
+      const seen = sight(ops)
       at.place(changes)
       const mine = [...changes.keys()]
       late.push(mine)
       commits++
       notify(message.split(': ')[0] + ' …')
       render()
-      const res = await callBroker({ op: 'patch', ops, message })
+      const res = await callBroker({ op: 'patch', ops, message, ...seen })
       late = late.filter(ids => ids !== mine)
       commits++
       await written(res, ops, message)
@@ -395,6 +405,7 @@ export function installHandles() {
       render()
       setTimeout(() => placing?.flush())
       if (!res?.ok || late.length) return
+      message = res.did ?? message
       const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
       notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
         : message.split(': ')[0] + ' → ' + res.revision.slice(0, 12))
@@ -436,7 +447,7 @@ export function installHandles() {
       waiting = { n: ++commits, show }
       notify(message.split(': ')[0] + ' …')
       render()
-      const res = await callBroker({ op: 'patch', ops, message })
+      const res = await callBroker({ op: 'patch', ops, message, ...sight(ops) })
       waiting = null
       await written(res, ops, message)
       return res
@@ -768,6 +779,6 @@ export function installHandles() {
       const rows = at ? rowsOf(ids.filter(id => at.rows.has(id))) : []
       return rows.length ? H.sentence('set', { field: what, to }, rows) : undefined
     }
-    return { panel, update, state, say }
+    return { panel, update, state, say, name: id => at?.rows.get(id)?.name }
   }
 }

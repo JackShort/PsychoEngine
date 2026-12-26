@@ -383,7 +383,7 @@ export function createStudioBroker({
   }
 
   // One change after the other. Each starts from the revision the last one left.
-  const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision'])
+  const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision','showNewest'])
   let changing=Promise.resolve()
   const patches=new Set()
   function handleAction(req){
@@ -413,6 +413,58 @@ export function createStudioBroker({
     const task=writing.then(write)
     writing=task.catch(()=>{})
     return task
+  }
+  // Each revision written by hand, and the one it stands on.
+  const ours=new Map()
+  const root=revision=>{while(ours.has(revision))revision=ours.get(revision);return revision}
+  const pointer=part=>part.replaceAll('~1','/').replaceAll('~0','~')
+  const alike=(a,b)=>a.length===b?.length&&a.every((v,i)=>Math.abs(v-b[i])<=1e-5*Math.max(1,Math.abs(v)))
+  /** What others did, since the revision `seen`, to the objects that `ops` name. `was` says how the hand saw them. */
+  async function meanwhile(seen,head,ops,was={}){
+    const gone=new Set(),hung=new Set(),moved=new Map(),fields=new Set()
+    if(!seen||root(seen)===root(head))return {gone,hung,moved,fields}
+    const wanted=new Map()
+    for(const op of ops)if(op.entity){
+      const parts=wanted.get(op.entity)??new Set()
+      if(op.op==='set'&&op.component==='Transform')parts.add(op.field)
+      wanted.set(op.entity,parts)
+    }
+    let cursor
+    do{
+      const page=await runPe('revision.diff',{base:seen,revision:head,limit:250,...(cursor&&{cursor})})
+      for(const row of page?.rows||[]){
+        const [,scene,entities,name,...rest]=row.path.split('/')
+        const id=scene==='scene'&&entities==='entities'&&name!==undefined?pointer(name):null
+        if(!wanted.has(id))continue
+        const parts=wanted.get(id),field=rest[2]
+        if(!rest.length){if(row.kind==='remove')gone.add(id)}
+        else if(rest[0]==='parent'){if(parts.size)hung.add(id)}
+        else if(rest[1]==='Transform'&&parts.has(field)&&!alike(row.after,was[id]?.[field])){moved.set(id,true);fields.add(field)}
+      }
+      cursor=page?.cursor
+    }while(cursor)
+    return {gone,hung,moved,fields}
+  }
+  /** Write a change made by hand on top of the newest revision, unless what it changes is gone. */
+  async function writeByHand(req,message){
+    const ops=req.ops||[],newest=async()=>(await runPe('session.attach',{})).revision
+    const rows=ids=>[...ids].map(id=>({id,name:req.was?.[id]?.name}))
+    for(let tries=0;;tries++){
+      const base=await newest()
+      try{
+        const {gone,hung,moved,fields}=await meanwhile(req.seen,base,ops,req.was)
+        if(gone.size)return {refused:hand.missing(rows(gone))}
+        if(hung.size)return {refused:hand.rehung(rows(hung))}
+        const count=new Set(ops.map(op=>op.entity)).size
+        const line=message&&moved.size?hand.overtaken(message,rows(moved.keys()),[...fields],count):message
+        const {revision}=await runPe('scene.patch',{base,ops,...(line&&{message:line}),requestKey:nextKey('patch')})
+        ours.set(revision,base)
+        return {revision,line}
+      }catch(e){
+        // Somebody may have written in between.
+        if(tries>=3||await newest()===base)throw e
+      }
+    }
   }
   function showTogether(revision,poseMode,what){
     return new Promise(resolve=>{
@@ -666,16 +718,19 @@ export function createStudioBroker({
           try{await captureSnapshot(prevState.revision)}catch{}
         }
         const message=typeof req.message==='string'?req.message.trim().slice(0,300):''
-        const patched=await alone(async()=>runPe('scene.patch',{base:(await runPe('session.attach',{})).revision,ops:req.ops||[],...(message&&{message}),requestKey:nextKey('patch')}))
+        const patched=await alone(()=>writeByHand(req,message))
         written()
-        const {applied,failed}=await showTogether(patched.revision,req.poseMode||'preserve',message.slice(0,120)||patched.revision.slice(0,12))
+        // The page shows the line at once and then asks for the newest state.
+        if(patched.refused)return {error:patched.refused,outdated:true}
+        const line=patched.line||message
+        const {applied,failed}=await showTogether(patched.revision,req.poseMode||'preserve',line.slice(0,120)||patched.revision.slice(0,12))
         if(failed)return notShown(failed,'Edit')
-        undoStack.push({toRev:patched.revision,what:message||'a change'})
+        undoStack.push({toRev:patched.revision,what:line||'a change'})
         redoStack.length=0
         if(req.captureSnapshots){
           try{await captureSnapshot(patched.revision)}catch{}
         }
-        return applied
+        return {...applied,did:line}
       }
       if(op==='bakePose'){
         const ops=await settledPoseOps()
@@ -687,6 +742,13 @@ export function createStudioBroker({
         undoStack.push({toRev:patched.revision,what:message})
         redoStack.length=0
         return {...applied,count:ops.length}
+      }
+      if(op==='showNewest'){
+        // What others have written. A game that can't take it stays as it is, and so does the project.
+        const prevState={...getLiveState()},{revision}=await runPe('session.attach',{})
+        if(revision===prevState.revision)return {ok:true,revision,build:prevState.build}
+        try{return await buildAndSwapRevision(revision,'preserve')}
+        catch(e){setLiveState(prevState);return {error:`The newest state of the project can't be shown: ${e?.message||e}`}}
       }
       if(op==='undo'){
         for(let tries=0;tries<64;tries++){

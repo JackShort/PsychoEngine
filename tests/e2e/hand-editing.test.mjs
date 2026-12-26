@@ -46,7 +46,7 @@ function chair(){
 }
 const near=(a,b,eps,note)=>a.forEach((v,i)=>assert.ok(Math.abs(v-b[i])<=eps,`${note}: [${a}] is not [${b}]`))
 
-test('objects are edited by hand like an agent edits them',{timeout:400_000},async t=>{
+test('objects are edited by hand like an agent edits them',{timeout:700_000},async t=>{
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'pe-hand-'))
   let sid,instance,attachment
   try{
@@ -245,6 +245,43 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
       near((await stands('desk-1')).translation,before,1e-6,'back where it was')
       near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      await press('Escape')
+    })
+
+    await t.test('an agent changes the object while the hand holds it',async()=>{
+      const agent=async(message,...ops)=>pe('scene.patch',{base:(await pe('session.attach',{},sid)).revision,requestKey:key(),message,ops},sid)
+      const set=(component,field,value)=>({op:'set',entity:'desk-1',component,field,value})
+      const start=await stands('desk-1')
+      // Holds the handle, lets the agent write, and lets go.
+      const during=async work=>{
+        await choose('desk-1');await press('g')
+        const [x,y]=await handle('X')
+        await input({type:'pointer',x,y},{type:'pointerdown'},{type:'pointer',x:x-40,y,steps:8})
+        await work()
+        await input({type:'pointer',x:x-50,y,steps:3},{type:'pointerup'})
+        return settled()
+      }
+      // Another part of it: both stay, and the line says nothing.
+      await during(()=>agent('An agent turns the desk',set('Transform','rotation',[0,1,0,0])))
+      let now=await stands('desk-1')
+      near(now.rotation,[0,1,0,0],1e-6,'the turn of the agent');assert.ok(now.translation[0]<start.translation[0]-.05,'pulled')
+      assert.doesNotMatch((await history())[0],/somebody else/)
+      // The same part: the hand's place counts, and undo brings back the agent's.
+      const theirs=[now.translation[0],now.translation[1],now.translation[2]-1]
+      const after=await during(()=>agent('An agent moves the desk',set('Transform','translation',theirs)))
+      assert.match((await history())[0],/^Moved Desk 1 \(desk-1\) by .* along X, after somebody else had moved it$/)
+      assert.match(after.hand.notice.message,/after somebody else had moved it/)
+      near([(await stands('desk-1')).translation[2]],[theirs[2]+1],1e-4,'the place of the hand')
+      await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
+      near((await stands('desk-1')).translation,theirs,1e-5,'the place of the agent')
+      // It is gone: nothing is written, the line says so by name, and the picture follows the agent.
+      const gone=await during(()=>agent('An agent removes the desk',{op:'remove',entity:'desk-1',recursive:true}))
+      assert.deepEqual([gone.hand.notice.message,gone.hand.notice.error],['Nothing was changed: somebody else has removed Desk 1 (desk-1).',true])
+      assert.equal((await history())[0],'An agent removes the desk')
+      assert.deepEqual(gone.hand.objects,[]);assert.equal(gone.revision,(await pe('session.attach',{},sid)).revision,'the picture shows the newest state')
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('revision.revert',{base:revision,revision,requestKey:key()},sid)
+      await agent('An agent puts the desk back',{op:'component.set',entity:'desk-1',component:'Transform',value:start})
       await press('Escape')
     })
 

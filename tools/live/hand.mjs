@@ -368,6 +368,18 @@ export function handMath() {
   }
   const split = name => { const i = /^\d+ /.test(name) ? name.indexOf(': ') : -1; return i < 0 ? [name, ''] : [name.slice(0, i), name.slice(i)] }
 
+  /** The line `text` for a change of `count` objects that others had changed since the hand saw them. `fields` are the parts. */
+  const overtaken = (text, rows, fields, count) => {
+    const did = { translation: 'moved', rotation: 'turned', scale: 'scaled' }
+    const what = rows.length === count ? (count === 1 ? 'it' : 'them') : rows.length === 1 ? naming(rows)
+      : rows.slice(0, 3).map(e => e.id).join(', ') + (rows.length > 3 ? ` and ${rows.length - 3} more` : '')
+    // The list of names of several objects stays at the end.
+    const i = count > 1 ? text.indexOf(': ') : -1, [head, list] = i < 0 ? [text, ''] : [text.slice(0, i), text.slice(i)]
+    return `${head}, after somebody else had ${fields.length === 1 ? did[fields[0]] : 'changed'} ${what}${list}`.slice(0, 300)
+  }
+  const missing = rows => `Nothing was changed: somebody else has removed ${naming(rows)}.`.slice(0, 300)
+  const rehung = rows => `Nothing was changed: somebody else has hung ${naming(rows)} on something else.`.slice(0, 300)
+
   // The camera's matrix has 16 numbers, column after column.
   /** Pixels and depth of a place, or null behind the camera. */
   const project = (p, m, w, h) => {
@@ -501,5 +513,5 @@ export function handMath() {
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
   return { AXES, within, others, meet, until, settle, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
-    scene, rowsOf, change, operations, prefabBox, naming, nextName, free, title, placed, copied, deleted, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
+    scene, rowsOf, change, operations, prefabBox, naming, nextName, free, title, placed, copied, deleted, overtaken, missing, rehung, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }

@@ -146,6 +146,14 @@ test('a line of the history says what was done with what',()=>{
   assert.ok(H.sentence('move',[1,0,0],Array.from({length:40},(_,i)=>desk(i))).endsWith('and 32 more'))
 })
 
+test('a line says what somebody else had changed, or why nothing was',()=>{
+  const row=(id,name=id)=>({id,name}),desks=[1,2,3,4,5].map(n=>row('desk-'+n,'Desk '+n))
+  assert.equal(H.overtaken('Moved Desk 1 (desk-1) by 2 m along X',[desks[0]],['translation'],1),'Moved Desk 1 (desk-1) by 2 m along X, after somebody else had moved it')
+  assert.equal(H.overtaken('Turned 5 × Desk by 15° about Y: desk-1, desk-2',[desks[1]],['rotation'],5),'Turned 5 × Desk by 15° about Y, after somebody else had turned Desk 2 (desk-2): desk-1, desk-2')
+  assert.equal(H.overtaken('Moved 5 × Desk: desk-1',desks.slice(1),['translation','scale'],5),'Moved 5 × Desk, after somebody else had changed desk-2, desk-3, desk-4 and 1 more: desk-1')
+  assert.equal(H.missing([desks[0]]),'Nothing was changed: somebody else has removed Desk 1 (desk-1).')
+  assert.equal(H.rehung([row('lamp')]),'Nothing was changed: somebody else has hung lamp on something else.')
+})
 test('copies get the next free name, and the history says from what',()=>{
   const used=new Set(['desk-1','desk-2','desk-4','lamp','row_09'])
   assert.deepEqual(['desk-1','desk-1','lamp','lamp','row_09'].map(n=>H.nextName(n,used)),['desk-3','desk-5','lamp-2','lamp-3','row_10'])

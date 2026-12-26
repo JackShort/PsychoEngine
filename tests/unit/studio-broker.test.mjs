@@ -25,6 +25,18 @@ function journal(){
       if(rows.some(r=>r.ops[0]?.undoes===args.revision))return {unchanged:true,revision:head()}
       return {revision:commit(args.message??'Revert '+args.revision,[{undoes:args.revision}])}
     }
+    if(op==='revision.diff'){
+      const from=rows.findIndex(r=>r.revision===args.base),to=rows.findIndex(r=>r.revision===args.revision),found=new Map()
+      for(const o of rows.slice(from+1,to+1).flatMap(r=>r.ops)){
+        const path='/scene/entities/'+String(o.entity).replaceAll('/','~1')
+        if(o.op==='remove')found.set(path,{path,kind:'remove'})
+        if(o.op==='set')found.set(path+o.field,{path:`${path}/components/${o.component}/${o.field}`,kind:'replace',after:o.value})
+        if(o.op==='parent')found.set(path+'/parent',{path:path+'/parent',kind:'replace',after:o.parent})
+      }
+      // Two pages, as in a project where much has changed.
+      const all=[...found.values()],start=args.cursor?1:0
+      return {rows:all.slice(start,start||all.length<2?all.length:1),...(!start&&all.length>1&&{cursor:'more'})}
+    }
     if(op==='revision.list')return {rows:[...rows].reverse().slice(0,args.limit)}
     if(op==='build.create'){
       if(args.revision===refuse.build)throw Error('cannot be built')
@@ -101,6 +113,49 @@ test('without an edit of its own, undo goes back through what others did and nev
   assert.equal((await j.act({op:'undo'})).did,'Undid: An agent paints')
   assert.equal((await j.act({op:'undo'})).did,'Undid: An agent again')
   assert.match((await j.act({op:'undo'})).error,/Nothing to undo/)
+})
+
+test('a hand and an agent change the same object at the same time',async()=>{
+  const set=(entity,component,field,value)=>({op:'set',entity,component,field,value})
+  const at=(x,entity='desk')=>set(entity,'Transform','translation',[x,0,0])
+  const was=(...x)=>Object.fromEntries(['desk','a/b'].slice(0,x.length).map((id,i)=>[id,{name:id==='desk'?'Desk':'',translation:[x[i],0,0],rotation:[0,0,0,1]}]))
+  // Another part of the object, and another object: both stay, and the line says nothing.
+  let j=journal()
+  j.commit('An agent',[set('desk','Visual','color','#fff'),set('desk','Transform','rotation',[0,1,0,0]),at(9,'lamp')])
+  assert.equal((await j.act({...move('Moved Desk by 1 m',1),seen:'r0',was:was(0)})).did,'Moved Desk by 1 m')
+  // The next one by hand starts from what the hand wrote itself, though the picture is older.
+  assert.equal((await j.act({...move('Moved Desk by 2 m',3),seen:'r0',was:was(1)})).did,'Moved Desk by 2 m')
+  // The same part: the hand's place counts, the line says so, and undo leaves the agent's place.
+  j.commit('An agent',[at(7)])
+  const line='Moved Desk by 1 m, after somebody else had moved it'
+  assert.equal((await j.act({...move('Moved Desk by 1 m',4),seen:'r0',was:was(3)})).did,line)
+  assert.equal(j.rows.at(-1).message,line)
+  assert.equal((await j.act({op:'undo'})).did,'Undid: '+line)
+  assert.deepEqual(j.rows.at(-1).ops,[{undoes:j.rows.at(-2).revision}])
+  // Of two objects one is gone: nothing is written, and the game then shows what the agent left.
+  j=journal()
+  j.commit('An agent',[at(5),{op:'remove',entity:'a/b'}])
+  const res=await j.act({op:'patch',message:'Moved 2 objects: desk, a/b',ops:[at(1),at(1,'a/b')],seen:'r0',was:was(0,0)})
+  assert.deepEqual([res.error,res.outdated],['Nothing was changed: somebody else has removed a/b.',true])
+  assert.equal(j.head(),'r1');assert.equal(j.live().revision,'r0')
+  assert.equal((await j.act({op:'showNewest'})).ok,true);assert.equal(j.live().revision,'r1')
+  // It hangs on something else, so its numbers mean another place.
+  j.commit('An agent',[{op:'parent',entity:'desk',parent:'room'}])
+  assert.match((await j.act({...move('Moved Desk',2),seen:'r1',was:was(5)})).error,/somebody else has hung Desk \(desk\) on something else/)
+})
+
+test('a newest state that the game cannot show leaves the project and the picture',async()=>{
+  const j=journal()
+  j.commit('An agent',[{}]);j.refuse.apply=true
+  assert.match((await j.act({op:'showNewest'})).error,/can't be shown: no room on the card/)
+  assert.deepEqual([j.rows.length,j.live().revision],[2,'r0'])
+})
+
+test('a hand that meets an agent just then writes on top of it',async()=>{
+  const j=journal()
+  const task=j.act({...move('Moved Desk',1),seen:'r0',was:{desk:{name:'Desk',translation:[0,0,0]}}})
+  await new Promise(r=>setTimeout(r,1));j.commit('An agent',[move('',5).ops[0]])
+  assert.equal((await task).did,'Moved Desk, after somebody else had moved it')
 })
 
 test('an undo that meets the change of an agent just then is tried again',async()=>{

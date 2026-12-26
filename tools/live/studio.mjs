@@ -223,7 +223,7 @@ export function installStudio() {
       return `${Math.floor(deltaSec / 3600)}h ago`
     }
 
-    const CHANGES = ['patch', 'bakePose', 'undo', 'redo', 'revertRevision']
+    const CHANGES = ['patch', 'bakePose', 'undo', 'redo', 'revertRevision', 'showNewest']
     let running = 0
     const callBroker = async (payload, { silentError = false } = {}) => {
       if (typeof globalThis.__peStudioAction !== 'function') {
@@ -236,10 +236,12 @@ export function installStudio() {
         const res = await globalThis.__peStudioAction(payload)
         if (res?.error) {
           if (!silentError) notify(res.error, true)
+          // Somebody else has changed the project. The picture follows.
+          if (res.outdated) callBroker({ op: 'showNewest' })
           return res
         }
         if (res?.ok && (res.revision || res.build)) edit.setMeta(res)
-        if (res?.ok && ['patch', 'bakePose', 'undo', 'redo'].includes(payload?.op)) {
+        if (res?.ok && CHANGES.includes(payload?.op) && payload.op !== 'revertRevision') {
           diffCache.clear()
           if (edit.state().historyOpen) refreshFeed()
         }
@@ -830,11 +832,12 @@ export function installStudio() {
       // Color / Material controls across all selected objects that have a surface.
       const surface = s => s.components?.Prop ? 'Prop' : s.components?.Visual && s.components.Visual.kind !== 'group' ? 'Visual' : null
       const painted = st.selection.filter(s => s.entity && surface(s))
+      const seen = items => ({ seen: st.revision, was: Object.fromEntries(items.map(s => [s.entity, { name: hands?.name(s.entity) }])) })
       const paint = async (key, value, what, shown) => {
         const ops = painted.map(s => ({
           op: 'set', entity: s.entity, component: surface(s), field: key === 'tint' && surface(s) === 'Visual' ? 'color' : key, value,
         }))
-        const res = await callBroker({ op: 'patch', ops, message: hands?.say(what, painted.map(s => s.entity), shown) })
+        const res = await callBroker({ op: 'patch', ops, message: hands?.say(what, painted.map(s => s.entity), shown), ...seen(painted) })
         if (res?.ok) notify(`${what[0].toUpperCase() + what.slice(1)} ${shown} → ${res.revision}`)
       }
       if (painted.length) {
@@ -883,7 +886,7 @@ export function installStudio() {
         lumR.oninput = () => { lumL.textContent = `Lumens: ${Math.round(Number(lumR.value))}` }
         lumR.onchange = async () => {
           const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }],
-            message: hands?.say('light', [primary.entity], Math.round(Number(lumR.value)) + ' lumens') })
+            message: hands?.say('light', [primary.entity], Math.round(Number(lumR.value)) + ' lumens'), ...seen([primary]) })
           if (res?.ok) notify('Light updated → ' + res.revision)
         }
         lumF.append(lumL, lumR); lSec.appendChild(lumF)
