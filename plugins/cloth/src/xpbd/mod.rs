@@ -2405,6 +2405,13 @@ fn asset_cloth_disabled(project: &world::Project, source: &str) -> bool {
     })
 }
 
+/// Strands of a model that asks for it stay as they were made.
+fn asset_groom_disabled(project: &world::Project, source: &str) -> bool {
+    project.assets.get(source).is_some_and(|a| {
+        a.settings.get("liveGroom").or_else(|| a.settings.get("groomSim")) == Some(&Value::Bool(false))
+    })
+}
+
 fn asset_groom_setting<'a>(project: &'a world::Project, source: &str) -> Option<&'a Value> {
     let settings = &project.assets.get(source)?.settings;
     let val = settings
@@ -2970,7 +2977,7 @@ impl PresentationSim {
                 if let Some(model) = catalog.models.get(slot as usize) {
                     for (pi, piece) in model.pieces.iter().enumerate() {
                         let is_c = clustered.contains(&(slot as usize, pi));
-                        if is_auto_groom_piece(piece, is_c, vm)
+                        if is_auto_groom_piece(piece, is_c, vm) && !asset_groom_disabled(project, &model.source)
                             || is_auto_cloth_piece(project, model, v.shading, piece, is_c, vm)
                                 .is_some()
                         {
@@ -3033,12 +3040,18 @@ impl PresentationSim {
                 } else {
                     asset_cloth_setting(project, &model.source).is_some() && !asset_cloth_disabled(project, &model.source)
                 };
-                if let Some(why) = still_because(piece, is_c, part.viewmodel) && asked() {
+                let why = still_because(piece, is_c, part.viewmodel)
+                    // Strands come with the detailed mesh. The coarse one only keeps their place.
+                    .filter(|&why| why != "too few triangles" || !strands || model.detail.is_none());
+                if let Some(why) = why && asked() {
                     *still.entry((name(), if strands { "hair" } else { "cloth" }, why)).or_insert(0) += 1;
                 }
 
                 // 1. Hair-strand groom discovery (`Tress::Strands`).
                 if is_auto_groom_piece(piece, is_c, part.viewmodel) {
+                    if asset_groom_disabled(project, &model.source) {
+                        continue;
+                    }
                     let (hair_params, hair_cols) = asset_groom_setting(project, &model.source)
                         .map(parse_groom_config)
                         .unwrap_or_default();

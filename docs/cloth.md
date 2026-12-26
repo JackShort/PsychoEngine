@@ -240,7 +240,7 @@ Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the proc
 
 #### `settings.liveGroom`
 
-[Hair strands](materials.md) move by default, so this object only changes how. `gravity`, `wind`, `drag`, `friction`, `thickness` and `colliders` work as for cloth, with the defaults 0.4 for `drag`, 0.3 for `friction` and 0.005 for `thickness`. Without `colliders`, a skull is fitted to the roots. The rest is for hair:
+[Hair strands](materials.md) move by default. `false` keeps them as they were made, and an object changes how they move. `gravity`, `wind`, `drag`, `friction`, `thickness` and `colliders` work as for cloth, with the defaults 0.4 for `drag`, 0.3 for `friction` and 0.005 for `thickness`. Without `colliders`, a skull is fitted to the roots. The rest is for hair:
 
 | Field | Default | Meaning |
 | --- | --- | --- |

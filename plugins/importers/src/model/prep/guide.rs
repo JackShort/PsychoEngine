@@ -220,16 +220,15 @@ fn live_groom() -> Value {
     let range = |low: f64, high: f64, default: f64| json!({"type":"number","minimum":low,"maximum":high,"default":default});
     let mut gravity = xyz.clone();
     gravity["default"] = json!([0, -9.81, 0]);
-    json!({"type":"object","additionalProperties":false,
-        "description":"How hair strands move while the game runs. They always move, so omit this for the defaults. gravity and wind use world axes, colliders use fitted model metres and replace the skull that is fitted when there are none.",
-        "properties":{
+    json!({"description":"How hair strands move while the game runs. They move unless this is false, so omit it for the defaults. gravity and wind use world axes, colliders use fitted model metres and replace the skull that is fitted when there are none.",
+        "oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
             "gravity":gravity,"wind":xyz,
             "drag":range(0.,8.,0.4),"damping":range(0.,20.,3.2),"friction":range(0.,1.,0.3),"thickness":range(0.,0.25,0.005),
             "ftlDamping":range(0.,0.95,0.6),"inertia":range(0.,1.,0.85),
             "maxHeadStep":{"type":"number","minimum":0.05,"maximum":20,"default":1.5,"description":"The hair starts again from rest when the head moves further than this many metres in one frame."},
             "substeps":{"type":"integer","minimum":1,"maximum":12,"default":3},
             "colliders":colliders()
-        }})
+        }}]})
 }
 
 fn colliders() -> Value {
