@@ -460,40 +460,9 @@ pub fn EngineService.call(
         jb.push_byte(125u8)
         return .Ok(jb.into_str())
     }
-    if op == "project.files" || op == "dependencies.list" {
-        let p = svc.store.read_revision(selected_rev)?
-        let g = DependencyGraph.from_project(p)
-        let rows = Vec.new<str>()
-        for i in 0u64..g.nodes.len() {
-            if g.nodes.val_at_view(i) is .Some(n) {
-                if op == "project.files" && n.kind != "file" { continue }
-                rows.push(n.to_json())
-            }
-        }
-        let lim = j_opt_u64(args, "limit", 50u64)?
-        let page = paginate_rows(rows.view_of(), selected_rev, j_opt_str(args, "cursor"), lim)?
-        return .Ok(page.to_json())
-    }
-    if op == "dependencies.walk" {
-        let p = svc.store.read_revision(selected_rev)?
-        let g = DependencyGraph.from_project(p)
-        let target = j_req_str(args, "id")?
-        let dir = match j_opt_str(args, "direction") { .Some(d) => d, .None => "users" }
-        let users = dir == "users"
-        let depth = j_opt_u64(args, "depth", 64u64)?
-        let walked = g.walk(target, users, depth)?
-        let jb = JsonOut.with_capacity(512u64)
-        jb.push_raw("{\"root\":")
-        jb.push_str(target)
-        jb.push_raw(",\"direction\":")
-        jb.push_str(dir)
-        jb.push_raw(",\"rows\":[")
-        for i in 0u64..walked.len() {
-            if i > 0u64 { jb.push_byte(44u8) }
-            jb.push_raw(walked[i].to_json())
-        }
-        jb.push_raw("]}")
-        return .Ok(jb.into_str())
+    if is_dependency_read(op) {
+        // Without a host nobody can look into the builds
+        return read_dependencies(svc.store.read_revision(selected_rev)?, selected_rev, Vec.new<BuildFiles>().view_of(), Vec.new<str>(), op, args)
     }
     if op == "revision.diff" {
         let base_rev = j_req_str(args, "base")?
