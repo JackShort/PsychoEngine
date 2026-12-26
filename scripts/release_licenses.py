@@ -953,7 +953,7 @@ def render_root_notices(book, root=ROOT):
         "  macOS:   AppKit, Foundation, QuartzCore, Metal, CoreGraphics, IOKit, IOSurface,",
         "           GameController, CoreHaptics, CoreAudio, AudioToolbox, libc++, libobjc, libcompression",
         "  Linux:   libdl, libpthread",
-        "  Windows: d3d12, dxgi, gdi32, kernel32, ntdll, ole32, user32, ws2_32",
+        "  Windows: advapi32, d3d12, dxgi, gdi32, kernel32, ntdll, ole32, user32, ws2_32",
         "  Windows Direct3D 12 optional shader compiler (dxcompiler.dll): tracked in",
         "           licenses/shader-compiler.json and verified via scripts/shader_compiler.py.",
         "",

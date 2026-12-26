@@ -1,0 +1,40 @@
+namespace pe.ffi.pipe
+
+const ADDRESS: str = "\\\\.\\pipe\\pe-ffi-pipe-test"
+
+test "the result has the layout that the C file checks" {
+    assert std.mem.size_of<PePipeResult>() == 16u64
+    assert std.mem.align_of<PePipeResult>() == 8u64
+}
+
+test "a line goes through a pipe on Windows, and elsewhere there are none" {
+    provide { PipeRaw } {
+        let r = no_result()
+        let address: [u8] = ADDRESS
+        let listener = PipeRaw.listen(address, mut r)
+        if std.os.target() is .Windows {
+            assert r.status == PIPE_OK
+            assert PipeRaw.listen(address, mut r) == 0u64
+            assert r.status == PIPE_TAKEN
+            let here = PipeRaw.connect(address, 1000u32, mut r)
+            assert r.status == PIPE_OK
+            let there = PipeRaw.accept(listener, mut r)
+            assert r.status == PIPE_OK
+            PipeRaw.send(here, b"hello", mut r)
+            assert r.bytes == 5u64
+            let buf: [u8; 16] = [0u8; 16]
+            PipeRaw.recv(there, mut buf, mut r)
+            assert r.bytes == 5u64
+            assert buf[0u64..5u64] == b"hello"
+            assert PipeRaw.close(here) == PIPE_OK
+            PipeRaw.recv(there, mut buf, mut r)
+            assert r.status == PIPE_CLOSED
+            assert PipeRaw.close(there) == PIPE_OK
+            assert PipeRaw.close(listener) == PIPE_OK
+        } else {
+            assert listener == 0u64
+            assert r.status == PIPE_UNAVAILABLE
+            assert PipeRaw.wait(0u32) == 0i32
+        }
+    }
+}
