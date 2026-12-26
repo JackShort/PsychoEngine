@@ -1,0 +1,507 @@
+/// How particles move on the card. The cases are those of the tests in
+/// `plugins/vfx/src/particles/emission.rs` at `01d63e8e`.
+namespace pe.ffi.wgpu
+
+/// The card, the programs and what the particles read: a wall at x = 1.5.
+struct Range {
+    ctx: u64
+    k: pe_render.Keeper
+    programs: pe_render.ParticlePrograms
+    reads: pe_render.FlightReads
+    /// How far the origin of the world has moved, and the eye and the wall with it
+    by: pe_math.Vec3
+    /// The picture has no past
+    cut: bool
+    eye: pe_math.Vec3
+    target: pe_math.Vec3
+}
+
+fn Range.new(ctx: u64, eye: pe_math.Vec3, target: pe_math.Vec3) -> Range fails { pe_render.KeepError, pe_gpu_abi.AbiError, pe_render.ShaderError } {
+    let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+    let programs = pe_render.ParticlePrograms.new(mut k)?
+    let reads = flight_reads(mut k)?
+    Range { ctx, k: move k, programs: move programs, reads, by: pe_math.Vec3.zero(), cut: false, eye, target }
+}
+
+/// What draws the emitters of a stage.
+struct Flyer { f: pe_render.Flights, air: pe_render.Air, card: pe_render.ParticleCard }
+
+fn Range.flyer(mut r: Range, stage: pe_render.EmitterStage) -> Flyer fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let limits = pe_render.wide_limits()
+    let f = stage.flights()
+    let empty = pe_render.ParticleShow.new(true)
+    let air = pe_render.Air.new(empty.project, [], pe_render.FlightLimits { slots: 0u32, ..limits }, 0u32, true)
+    let card = pe_render.ParticleCard.new(mut r.k, f, air, limits.binding)?
+    card.read_from(mut r.k, r.programs, r.reads)?
+    Flyer { f: move f, air: move air, card: move card }
+}
+
+/// What the card holds after some pictures. The counters are those of the last picture, but the hits
+/// and the sparks, which are of all.
+struct Seen { sprites: Vec<pe_render.AirSprite>, states: Vec<pe_render.FlightState>, counters: [u32; 8] }
+
+fn Seen.alive(s: Seen) -> u64 {
+    let n = 0u64
+    for state in s.states { if state.pos_age[3u64] >= 0.0f32 && state.vel_life[3u64] > 0.0f32 { n += 1u64 } }
+    n
+}
+
+fn float_words(words: [u32], at: u64) -> [f32; 4] {
+    [std.f32.from_bits(words[at]), std.f32.from_bits(words[at + 1u64]), std.f32.from_bits(words[at + 2u64]), std.f32.from_bits(words[at + 3u64])]
+}
+
+/// One picture `seconds` into the game, and what is on the card afterwards.
+fn Range.picture(mut r: Range, mut x: Flyer, stage: pe_render.EmitterStage, seconds: f32) -> Seen needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let by = [r.by.x, r.by.y, r.by.z]
+    let _ = x.f.enter(1u32, false, by)
+    x.f.prepare(stage.book, stage.poses, pe_render.FlightMoment { tick: stage.tick, alpha: 1.0f32, seconds, depth_valid: false })
+    let frame = show_frame(seconds, by)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 1.0f32, 0.25f32).mul_mat4(pe_math.Mat4.look_at_rh(r.eye.add(r.by), r.target.add(r.by), pe_math.Vec3.unit_y()))
+    frame.matrix(pe_render.OFF_FRAME_CLIP, clip)
+    frame.row(pe_render.OFF_FRAME_EYE, r.eye.add(r.by).extend(seconds))
+    frame.word(pe_render.OFF_FRAME_SETTINGS + 4u64, if r.cut { 1u32 } else { 0u32 })
+    r.k.dev.queue_write_buffer(r.reads.frame, 0u32, frame.bytes.view_of())?
+    let wall = float_bytes([
+        1.5f32 + by[0u64], -2.0f32 + by[1u64], -6.0f32 + by[2u64], 1.0f32, 2.5f32 + by[0u64], 6.0f32 + by[1u64], 6.0f32 + by[2u64], 1.0f32, 0.6f32, 0.6f32, 0.6f32, 0.0f32
+    ])
+    r.k.dev.queue_write_buffer(r.reads.boxes, 0u32, wall.view_of())?
+    x.card.send(mut r.k, x.f, x.air)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    x.card.move_on(mut e, r.programs, mut x.f, true)
+    let (drawn, kept) = (x.f.count.to_u64() * 12u64, x.f.primary_slots.to_u64() * 20u64)
+    ask_words(mut r.k, mut e, 1u32, x.card.counters, 8u64)?
+    if drawn > 0u64 { ask_words(mut r.k, mut e, 2u32, x.card.sprites, drawn)? }
+    if kept > 0u64 { ask_words(mut r.k, mut e, 3u32, x.card.states[x.card.now], kept)? }
+    let sent = r.k.submit(e)?
+    send(r.ctx, mut r.k.dev)
+    let (counts, sprites) = (answer(r.ctx, 1u32, 8u64), if drawn > 0u64 { answer(r.ctx, 2u32, drawn) } else { [] })
+    let states: Vec<u32> = if kept > 0u64 { answer(r.ctx, 3u32, kept) } else { [] }
+    assert r.k.dev.complete_fence(sent)
+    let out = Seen { sprites: [], states: [], counters: [0u32; 8] }
+    for i in 0u64..8u64 { out.counters[i] = counts[i] }
+    for i in 0u64..drawn / 12u64 {
+        let at = i * 12u64
+        out.sprites.push(pe_render.AirSprite { place: float_words(sprites, at), color: float_words(sprites, at + 4u64), shape: float_words(sprites, at + 8u64) })
+    }
+    for i in 0u64..kept / 20u64 {
+        let at = i * 20u64
+        out.states.push(pe_render.FlightState {
+            pos_age: float_words(states, at), vel_life: float_words(states, at + 4u64), color_alpha: float_words(states, at + 8u64)
+            meta: [states[at + 12u64], states[at + 13u64], states[at + 14u64], states[at + 15u64]], prev_pos_size: float_words(states, at + 16u64)
+        })
+    }
+    out
+}
+
+/// Pictures `from` up to `to` of a game that stands still, `clock` apart.
+fn Range.pictures(mut r: Range, mut x: Flyer, stage: pe_render.EmitterStage, from: u32, to: u32, clock: |f32| -> f32) -> Seen needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let (hits, sparks) = (0u32, 0u32)
+    let last = Seen { sprites: [], states: [], counters: [0u32; 8] }
+    for step in from..to {
+        last = r.picture(mut x, stage, clock(step.to_f32()))?
+        hits += last.counters[4u64]
+        sparks += last.counters[5u64]
+    }
+    last.counters[4u64] = hits
+    last.counters[5u64] = sparks
+    last
+}
+
+fn sixtieth(step: f32) -> f32 { step / 60.0f32 }
+
+fn point_of(v: [f32; 4]) -> pe_math.Vec3 { pe_math.vec3(v[0u64], v[1u64], v[2u64]) }
+
+/// An emitter that turns by 90 degrees and then stops: its particles stay on the way that it took.
+test "a trail in the world keeps its bend, its pause and its replay" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = Range.new(ctx, pe_math.vec3(15.0f32, 80.0f32, 10.0f32), pe_math.vec3(15.0f32, 0.0f32, -15.0f32))?
+        let config = world.EmitterConfig {
+            space: .World, capacity: 256u32, lifetime: 2.0f32, velocity: [0.0f32; 3], spread: [0.0f32; 3], volume: [0.0f32; 3], wind: 0.0f32, radius: [0.25f32, 0.25f32]
+            opacity: 1.0f32
+        }
+        let way = { tick: u32, _: u64 =>
+            let t = tick.to_f32()
+            let at = if tick <= 30u32 { [t, 0.0f32, 0.0f32] } else if tick <= 60u32 { [30.0f32, 0.0f32, 30.0f32 - t] } else { [30.0f32 + (t - 60.0f32) * 5.0f32, 0.0f32, -30.0f32] }
+            world.EmitterPose {
+                translation: at
+                setting: .Some(world.EmitterSetting { rate: if tick <= 60u32 { 60.0f32 } else { 0.0f32 }, color: world.emitter_color("#ff8844"), scale: world.BirthScale {} })
+            }
+        }
+        let stage = pe_render.EmitterStage.new([pe_render.staged_emitter("mover", [0.0f32; 3], true, 60.0f32, config.clone())])
+        let x = r.flyer(stage)?
+        stage.advance(60u32, way)
+        let bent = r.picture(mut x, stage, 1.0f32)?
+        assert bent.sprites.len() == 60u64
+        let (east, north) = (0u32, 0u32)
+        for s in bent.sprites {
+            let p = s.place
+            if p[3u64] > 0.0f32 && p[0u64] > 0.0f32 && p[0u64] < 30.0f32 && std.f32.abs(p[2u64]) < 1e-4f32 { east += 1u32 }
+            if p[3u64] > 0.0f32 && std.f32.abs(p[0u64] - 30.0f32) < 1e-4f32 && p[2u64] < 0.0f32 && p[2u64] > -30.0f32 { north += 1u32 }
+        }
+        assert east >= 25u32 && north >= 25u32
+        // A pause looks the same whatever the clock on the wall says.
+        assert r.picture(mut x, stage, 99.5f32)?.sprites == bent.sprites
+        stage.advance(90u32, way)
+        let left = r.picture(mut x, stage, 1.5f32)?
+        assert left.sprites.len() == 60u64
+        for i in 0u64..60u64 {
+            let (a, b) = (bent.sprites[i].place, left.sprites[i].place)
+            if a[3u64] > 0.0f32 && b[3u64] > 0.0f32 { assert std.f32.abs(a[0u64] - b[0u64]) < 1e-4f32 && std.f32.abs(a[2u64] - b[2u64]) < 1e-4f32 }
+            assert b[0u64] <= 30.01f32
+        }
+        // The same game once more
+        let again = pe_render.EmitterStage.new([pe_render.staged_emitter("mover", [0.0f32; 3], true, 60.0f32, move config)])
+        again.advance(90u32, way)
+        assert r.picture(mut x, again, 1.5f32)?.sprites == left.sprites
+        again.advance(185u32, way)
+        assert r.picture(mut x, again, 3.1f32)?.sprites.is_empty()
+    }
+}
+
+/// An emitter told to be three times as large and twice as fast, next to one left alone.
+test "size and speed apply from birth" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = Range.new(ctx, pe_math.vec3(0.0f32, 60.0f32, 30.0f32), pe_math.vec3(0.0f32, 0.0f32, -5.0f32))?
+        for gpu_sim in [false, true] {
+            for space in [world.EmitterSpace.World, world.EmitterSpace.Local] {
+                let config = world.EmitterConfig {
+                    space, gpu_sim, capacity: 128u32, lifetime: 1.0f32, velocity: [4.0f32, 0.0f32, 0.0f32], spread: [0.0f32; 3], wind: 0.0f32, radius: [0.25f32, 0.25f32], opacity: 1.0f32
+                }
+                let stage = pe_render.EmitterStage.new([
+                    pe_render.staged_emitter("plain", [0.0f32; 3], true, 60.0f32, config.clone())
+                    pe_render.staged_emitter("large", [0.0f32, 0.0f32, -10.0f32], true, 60.0f32, move config)
+                ])
+                let x = r.flyer(stage)?
+                let sprites: Vec<pe_render.AirSprite> = []
+                for tick in 1u32..49u32 {
+                    // The large one changes at tick 31, halfway through the life of its first particles.
+                    stage.advance(tick, { t: u32, i: u64 =>
+                        let scale = if i == 1u64 && t > 30u32 { world.BirthScale { size: 3.0f32, speed: 2.0f32 } } else { world.BirthScale {} }
+                        world.EmitterPose {
+                            translation: [0.0f32, 0.0f32, if i == 1u64 { -10.0f32 } else { 0.0f32 }]
+                            setting: .Some(world.EmitterSetting { rate: 60.0f32, color: world.emitter_color("#ff8844"), scale })
+                        }
+                    })
+                    // The clock of the pictures runs one tick ahead of that of the trails.
+                    sprites = r.picture(mut x, stage, (tick + 1u32).to_f32() / 60.0f32)?.sprites
+                }
+                let of = |z: f32, radius: f32| {
+                    let out: Vec<f32> = []
+                    for s in sprites { if std.f32.abs(s.place[2u64] - z) < 1.0f32 && std.f32.abs(s.place[3u64] - radius) < 1e-3f32 { out.push(s.place[0u64]) } }
+                    out.sort_by({ a: f32, b: f32 => a.cmp(b) })
+                    out
+                }
+                let (plain, small, large) = (of(0.0f32, 0.25f32), of(-10.0f32, 0.25f32), of(-10.0f32, 0.75f32))
+                assert plain.len() > 40u64 && plain.len() == small.len() + large.len()
+                assert large.len() >= 15u64 && large.len() <= 18u64
+                for k in 0u64..large.len() { assert std.f32.abs(large[k] - 2.0f32 * plain[k]) < 0.02f32 }
+                // What was in the air already flies on as it was.
+                for k in 1u64..small.len() + 1u64 { assert std.f32.abs(small[small.len() - k] - plain[plain.len() - k]) < 0.02f32 }
+            }
+        }
+    }
+}
+
+/// Sparks that fly into the wall, burst there and are curled on their way.
+fn wall_sparks() -> world.EmitterConfig {
+    world.EmitterConfig {
+        capacity: 32u32, lifetime: 2.0f32, velocity: [10.0f32, 0.0f32, 0.0f32], spread: [0.0f32; 3], acceleration: [0.0f32, -1.0f32, 0.0f32], wind: 0.0f32
+        radius: [0.05f32, 0.04f32], opacity: 1.0f32, gpu_sim: true
+        turbulence: .Some(world.Turbulence { strength: 4.0f32, frequency: 1.0f32, scroll_speed: 0.5f32 })
+        collide_scene: .Some(world.SceneCollision { enabled: true, friction: 0.2f32, restitution: 0.8f32, depth_buffer: false, radius_scale: 1.0f32 })
+        ribbon: .Some(world.Ribbon { enabled: true, width: 0.04f32, segments: 1u32, stretch: 1.5f32 })
+        sub_emitter: .Some(world.SubEmitter { burst_count: 4u32, spread: 1.2f32, speed: 3.5f32, color: "#ffdd66", lifetime: 0.6f32, radius: 0.03f32, on_collision: true, on_water: false })
+    }
+}
+
+/// Ribbons that turn around a point.
+fn vortex_ribbons() -> world.EmitterConfig {
+    world.EmitterConfig {
+        capacity: 16u32, lifetime: 2.5f32, velocity: [0.0f32, 2.0f32, 0.0f32], spread: [0.2f32, 0.2f32, 0.2f32], volume: [0.5f32, 0.1f32, 0.5f32], wind: 0.0f32
+        radius: [0.05f32, 0.02f32], opacity: 0.9f32, gpu_sim: true
+        attractor: .Some(world.Attractor { center: [0.0f32, 2.0f32, 0.0f32], strength: 10.0f32, radial: 0.8f32, swirl: 2.5f32, axis: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32, local: true })
+        ribbon: .Some(world.Ribbon { enabled: true, width: 0.05f32, segments: 4u32, stretch: 1.0f32 })
+    }
+}
+
+const SPARKS_AT: [f32; 3] = [0.0f32, 1.5f32, 0.0f32]
+const RIBBONS_AT: [f32; 3] = [-3.0f32, 1.0f32, 0.0f32]
+
+fn wall_range(ctx: u64) -> Range fails { pe_render.KeepError, pe_gpu_abi.AbiError, pe_render.ShaderError } {
+    Range.new(ctx, pe_math.vec3(0.0f32, 4.0f32, 16.0f32), pe_math.vec3(0.0f32, 1.5f32, 0.0f32))?
+}
+
+test "particles with a state bounce, burst, curl and drag ribbons" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = wall_range(ctx)?
+        let stage = pe_render.EmitterStage.new([
+            pe_render.staged_emitter("sparks", SPARKS_AT, false, 60.0f32, wall_sparks()), pe_render.staged_emitter("ribbons", RIBBONS_AT, false, 30.0f32, vortex_ribbons())
+        ])
+        let x = r.flyer(stage)?
+        assert x.f.has_stateful() && x.f.spark_slots >= 64u32
+        let seen = r.pictures(mut x, stage, 0u32, 35u32, { s: f32 => sixtieth(s) })?
+        for c in [0u64, 3u64, 4u64, 5u64] { assert seen.counters[c] > 0u32 }
+        // They come back from the wall, are pushed aside on the way, and never get into it.
+        let (live, back, aside) = (0u32, 0u32, 0u32)
+        for i in 0u64..32u64 {
+            let s = seen.states[i]
+            if s.pos_age[3u64] <= 0.0f32 { continue }
+            live += 1u32
+            if s.vel_life[0u64] < -1.0f32 { back += 1u32 }
+            if std.f32.abs(s.pos_age[2u64]) > 0.02f32 { aside += 1u32 }
+            assert s.pos_age[0u64] <= 1.6f32
+        }
+        assert live > 0u32 && back > 0u32 && aside > 0u32
+        let (stretched, ribbons) = (0u32, 0u32)
+        for s in seen.sprites {
+            if s.place[3u64] > 0.0f32 && std.f32.abs(s.shape[0u64] - 7.0f32) < 0.01f32 { stretched += 1u32 }
+            if s.place[3u64] > 0.0f32 && std.f32.abs(s.shape[0u64] - 6.0f32) < 0.01f32 { ribbons += 1u32 }
+        }
+        assert stretched > 0u32 && ribbons > 0u32
+
+        // What draws them for the first time flies every live particle to where it was.
+        let late = r.flyer(stage)?
+        let alone = r.pictures(mut late, stage, 34u32, 35u32, { s: f32 => sixtieth(s) })?
+        // So does a fresh start, whatever was drawn before it: a picture of a film made alone is the
+        // one from the whole film, bit for bit.
+        for before in [3u32, 20u32] {
+            let film = r.flyer(stage)?
+            let _ = r.pictures(mut film, stage, 0u32, before, { s: f32 => sixtieth(s) })?
+            let _ = film.f.enter(1u32, true, [0.0f32; 3])
+            assert r.pictures(mut film, stage, 34u32, 35u32, { s: f32 => sixtieth(s) })?.sprites == alone.sprites
+        }
+        let found = 0u32
+        for old in seen.states {
+            if old.pos_age[3u64] <= 0.0f32 { continue }
+            // Over capacity, the two thin the same births differently.
+            for new in alone.states {
+                if new.meta[0u64] != old.meta[0u64] || new.meta[1u64] != old.meta[1u64] { continue }
+                found += 1u32
+                assert std.f32.abs(new.pos_age[3u64] - old.pos_age[3u64]) < 1e-3f32
+                assert point_of(new.pos_age).distance(point_of(old.pos_age)) < 0.01f32
+                break
+            }
+        }
+        assert found >= 40u32
+
+        // Starting over with the same pictures gives the same sprites. A cut on every picture, as new
+        // targets or a jump of the camera give, does not touch the particles.
+        let same = r.flyer(stage)?
+        let once = r.pictures(mut same, stage, 0u32, 16u32, { s: f32 => sixtieth(s) })?
+        let _ = same.f.enter(1u32, true, [0.0f32; 3])
+        r.cut = true
+        assert r.pictures(mut same, stage, 0u32, 16u32, { s: f32 => sixtieth(s) })?.sprites == once.sprites
+        r.cut = false
+        // Bursts that take their places in another order give the same sprites in another order.
+        let _ = same.f.enter(1u32, true, [0.0f32; 3])
+        let _ = r.pictures(mut same, stage, 0u32, 4u32, { s: f32 => sixtieth(s) })?
+        r.k.dev.queue_write_buffer(same.card.counters, 24u32, [5u8, 0u8, 0u8, 0u8])?
+        let other = r.pictures(mut same, stage, 4u32, 16u32, { s: f32 => sixtieth(s) })?
+        assert other.sprites != once.sprites
+        assert digests(other.sprites) == digests(once.sprites)
+    }
+}
+
+/// One number for each sprite, in order of size.
+fn digests(sprites: [pe_render.AirSprite]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in sprites {
+        let d = pe_render.WordSum {}
+        d.bytes(std.pod.to_bytes<pe_render.AirSprite>(s).view_of())
+        out.push(d.sum)
+    }
+    out.sort()
+    out
+}
+
+/// The painter keeps the boxes of the scene on the card for as long as this says.
+test "boxes matter from the first birth until the last spark is gone" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = wall_range(ctx)?
+        let config = wall_sparks()
+        config.lifetime = 0.2f32
+        let stage = pe_render.EmitterStage.new([pe_render.staged_emitter("sparks", SPARKS_AT, true, 0.0f32, move config)])
+        let x = r.flyer(stage)?
+        let (alive, asked): (Vec<u32>, Vec<u32>) = ([], [])
+        for t in 1u32..121u32 {
+            stage.advance(t, { tick: u32, _: u64 => world.EmitterPose {
+                translation: SPARKS_AT
+                setting: .Some(world.EmitterSetting { rate: if tick >= 20u32 && tick < 26u32 { 60.0f32 } else { 0.0f32 }, color: world.emitter_color("#ff6622"), scale: world.BirthScale {} })
+            } })
+            if r.picture(mut x, stage, t.to_f32() / 60.0f32)?.counters[0u64] > 0u32 { alive.push(t) }
+            if x.f.collides() { asked.push(t) }
+        }
+        let (from, to, first, last) = (alive[0u64], alive[alive.len() - 1u64], asked[0u64], asked[asked.len() - 1u64])
+        // Sparks outlive what they came from.
+        assert from >= 20u32 && to > from + 18u32 + 12u32
+        assert first + 1u32 >= from && first <= from && last >= to && last < to + 8u32
+        assert asked.len().to_u32() == last - first + 1u32
+    }
+}
+
+/// An emitter that carries its particles takes its ribbons along, and one in the world leaves them.
+test "ribbons hang together when their emitter moves" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = wall_range(ctx)?
+        for space in [world.EmitterSpace.Local, world.EmitterSpace.World] {
+            let config = vortex_ribbons()
+            config.space = space
+            config.capacity = 32u32
+            config.attractor = .None
+            let stage = pe_render.EmitterStage.new([pe_render.staged_emitter("ribbons", RIBBONS_AT, true, 30.0f32, move config)])
+            let x = r.flyer(stage)?
+            let way = { tick: u32, _: u64 => world.EmitterPose { translation: [-3.0f32 + std.num.max(tick.to_f32() - 20.0f32, 0.0f32) * 0.1f32, 1.0f32, 0.0f32] } }
+            let (early, late) = (Seen { sprites: [], states: [], counters: [0u32; 8] }, Seen { sprites: [], states: [], counters: [0u32; 8] })
+            for t in 1u32..41u32 {
+                stage.advance(t, way)
+                late = r.picture(mut x, stage, t.to_f32() / 60.0f32)?
+                if t == 20u32 { std.mem.swap(mut early, mut late) }
+            }
+            let gone = if space == .Local { 2.0f32 } else { 0.0f32 }
+            let kept = 0u32
+            for i in 0u64..early.states.len() {
+                let (old, new) = (early.states[i], late.states[i])
+                if old.pos_age[3u64] < 0.0f32 || old.vel_life[3u64] <= 0.0f32 { continue }
+                assert new.meta[1u64] == old.meta[1u64]
+                assert std.f32.abs(new.pos_age[0u64] - old.pos_age[0u64] - old.vel_life[0u64] / 3.0f32 - gone) < 1e-3f32
+                // No segment spans the emitter's move, and each is one picture of flight that begins
+                // where the one before it ends.
+                let head = point_of(new.pos_age)
+                let flown = point_of(old.vel_life).length() / 60.0f32
+                for k in 0u64..4u64 {
+                    let s = late.sprites[i * 4u64 + k]
+                    assert std.f32.abs(s.shape[1u64]) < 0.02f32
+                    let (middle, half) = (point_of(s.place), pe_math.vec3(s.shape[1u64], s.shape[2u64], s.shape[3u64]))
+                    assert std.f32.abs(half.length() * 2.0f32 - flown) < 1e-3f32
+                    assert middle.sub(half).distance(head) < 1e-3f32
+                    head = middle.add(half)
+                }
+                kept += 1u32
+            }
+            assert kept >= 8u32
+
+            // A ribbon of 4 segments spans the last 4/60 s, however the pictures come.
+            for kind in 0u32..5u32 {
+                let steps = [45u32, 90u32, 180u32, 216u32, 90u32][kind.to_u64()]
+                let clock = { s: f32 =>
+                    if kind == 0u32 { s / 30.0f32 } else if kind == 1u32 { s / 60.0f32 } else if kind == 2u32 { s / 120.0f32 }
+                    else if kind == 3u32 { s / 144.0f32 } else { (s + 0.45f32 * std.f32.sin(s * 2.0f32)) / 60.0f32 }
+                }
+                let new = r.flyer(stage)?
+                let seen = r.pictures(mut new, stage, 0u32, steps, clock)?
+                let spans = 0u32
+                for i in 0u64..seen.states.len() {
+                    if seen.states[i].pos_age[3u64] <= 0.2f32 { continue }
+                    let long = 0.0f32
+                    for k in 0u64..4u64 {
+                        let s = seen.sprites[i * 4u64 + k].shape
+                        long += pe_math.vec3(s[1u64], s[2u64], s[3u64]).length() * 2.0f32
+                    }
+                    let flown = point_of(seen.states[i].vel_life).length() * 4.0f32 / 60.0f32
+                    assert std.f32.abs(long / flown - 1.0f32) < 0.02f32
+                    spans += 1u32
+                }
+                assert spans >= 8u32
+            }
+        }
+    }
+}
+
+/// Particles, bursts and ribbons go on where they are when the origin of a streamed world moves, with
+/// the wall, the floor, the eddies and the pull that stand there. The pictures before some moves are
+/// never drawn, and after some the next picture goes on from held particles, as a film does.
+test "particles stay in their place when the origin of the world moves" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let r = wall_range(ctx)?
+        let cast: Vec<pe_render.StagedEmitter> = []
+        for i in 0u32..2u32 {
+            let c = if i == 0u32 { wall_sparks() } else { vortex_ribbons() }
+            c.space = .World
+            c.acceleration[1u64] = -1.0f32
+            // Short enough that some are always being born
+            c.lifetime = 0.5f32
+            c.collision = .Some(world.FloorCollision { floor: .Some(0.4f32), restitution: 0.5f32 })
+            if c.attractor is .Some(a) {
+                let pull = a
+                pull.local = false
+                pull.center = [-3.0f32, 2.5f32, 0.5f32]
+                c.attractor = .Some(pull)
+            }
+            cast.push(pe_render.staged_emitter(if i == 0u32 { "sparks" } else { "ribbons" }, if i == 0u32 { SPARKS_AT } else { RIBBONS_AT }, true, if i == 0u32 { 60.0f32 } else { 30.0f32 }, move c))
+        }
+        let (still, moving) = (pe_render.EmitterStage.new(cast), pe_render.EmitterStage.new(cast))
+        let (a, b) = (r.flyer(still)?, r.flyer(moving)?)
+        let sums = [0u64; 4]
+        let origin = pe_math.Vec3.zero()
+        for t in 1u32..131u32 {
+            let next = if t < 32u32 { pe_math.Vec3.zero() } else if t < 64u32 { pe_math.vec3(-64.0f32, 0.0f32, 0.0f32) }
+                else if t < 109u32 { pe_math.vec3(-128.0f32, 0.0f32, -64.0f32) } else { pe_math.vec3(-192.0f32, 0.0f32, -64.0f32) }
+            let by = next.sub(origin)
+            origin = next
+            // The game moves the places of the tick before first, and then goes on.
+            moving.move_by([by.x, by.y, by.z])
+            still.advance(t, { _: u32, i: u64 => world.EmitterPose { translation: if i == 0u64 { SPARKS_AT } else { RIBBONS_AT } } })
+            moving.advance(t, { _: u32, i: u64 =>
+                let at = if i == 0u64 { SPARKS_AT } else { RIBBONS_AT }
+                world.EmitterPose { translation: [at[0u64] + origin.x, at[1u64] + origin.y, at[2u64] + origin.z] }
+            })
+            if t % 16u32 >= 12u32 {
+                let now = pe_render.FlightMoment { tick: t, alpha: 1.0f32, seconds: t.to_f32() / 60.0f32, depth_valid: false }
+                let _ = a.f.enter(1u32, false, [0.0f32; 3])
+                let _ = b.f.enter(1u32, false, [origin.x, origin.y, origin.z])
+                a.f.prepare(still.book, still.poses, now)
+                b.f.prepare(moving.book, moving.poses, now)
+                continue
+            }
+            if t % 16u32 == 0u32 && t > 100u32 {
+                a = r.again(move a, still)?
+                b = r.again(move b, moving)?
+            }
+            r.by = pe_math.Vec3.zero()
+            let here = r.picture(mut a, still, t.to_f32() / 60.0f32)?
+            r.by = origin
+            let there = r.picture(mut b, moving, t.to_f32() / 60.0f32)?
+            assert there.alive() == here.alive()
+            for i in 0u64..here.states.len() {
+                let (p, q) = (here.states[i], there.states[i])
+                if p.pos_age[3u64] < 0.0f32 { continue }
+                assert point_of(q.pos_age).sub(origin).distance(point_of(p.pos_age)) < 0.05f32
+                sums[2u64] += 1u64
+            }
+            for i in 0u64..here.sprites.len() {
+                let (p, q) = (here.sprites[i], there.sprites[i])
+                assert (p.place[3u64] > 0.0f32) == (q.place[3u64] > 0.0f32)
+                if p.place[3u64] <= 0.0f32 { continue }
+                assert point_of(q.place).sub(origin).distance(point_of(p.place)) < 0.05f32
+                sums[3u64] += 1u64
+            }
+            for c in 0u64..2u64 { sums[c] += (here.counters[4u64 + c] + there.counters[4u64 + c]).to_u64() }
+        }
+        assert sums[0u64] > 20u64 && sums[1u64] > 40u64 && sums[2u64] > 1000u64 && sums[3u64] > 2000u64
+    }
+}
+
+/// New lists and buffers that go on from what the old ones held.
+fn Range.again(mut r: Range, move x: Flyer, stage: pe_render.EmitterStage) -> Flyer fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let (births, held) = (x.f.hold(), x.card.hold(mut r.k, mut e)?)
+    let new = r.flyer(stage)?
+    new.f.go_on(1u32, births)
+    new.card.go_on(mut e, held)
+    let sent = r.k.submit(e)?
+    let _ = sent
+    x.card.leave(mut r.k)
+    new
+}
