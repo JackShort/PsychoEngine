@@ -221,7 +221,7 @@ struct Programs{
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     particle_overlay:RenderPipeline,
-    compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
+    compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,scene_first:RenderPipeline,scene_level:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     /// Streamed ground under lamps, from the first lamp on.
@@ -272,7 +272,7 @@ impl Programs{
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        glossy:signals.keep().map(|keep|crate::glossy::Programs::new(d,keep)),
        particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),
-       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
+       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),scene_first:screen(d,&post,"scene_first",HDR),scene_level:screen(d,&post,"scene_level",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),
@@ -927,14 +927,18 @@ impl Targets{
  }
  // Transparent surfaces without glass still need a valid binding, but
  // only visible glass needs a full-sized copy of the opaque scene.
- fn scene_copy(d:&Device,p:&Programs,scene_w:u32,scene_h:u32)->(Image,Vec<(w::TextureView,BindGroup)>){
-    let levels=5.min(scene_w.min(scene_h).ilog2()+1);
+ fn scene_copy(d:&Device,p:&Programs,scene_w:u32,scene_h:u32,depth:&Image)->(Image,Vec<(w::TextureView,BindGroup)>){
+    // Down to a few texels: frosted glass far from what is behind it blurs across the picture.
+    let levels=scene_w.min(scene_h).ilog2().saturating_sub(1).max(1);
     let bytes=(0..levels).map(|k|(scene_w>>k)as usize*(scene_h>>k)as usize*8).sum();
     let texture=d.create_texture(&w::TextureDescriptor{label:Some("refraction scene"),size:w::Extent3d{width:scene_w,height:scene_h,depth_or_array_layers:1},
         dimension:w::TextureDimension::D2,format:HDR,mip_level_count:levels,sample_count:1,
         usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_DST,view_formats:&[],texture_binding_view_dimension:None});
     let level=|k:u32|texture.create_view(&w::TextureViewDescriptor{base_mip_level:k,mip_level_count:Some(1),..Default::default()});
-    let scene_levels=(1..levels).map(|k|(level(k),group(d,&p.scene_mip,&[tex(1,&level(k-1)),sample(4,&p.sampler)]))).collect();
+    let scene_levels=(1..levels).map(|k|(level(k),match k{
+        1=>group(d,&p.scene_first,&[tex(1,&level(0)),tex(3,&depth.view),sample(4,&p.sampler)]),
+        _=>group(d,&p.scene_level,&[tex(1,&level(k-1)),sample(4,&p.sampler)]),
+    })).collect();
     let scene=Image{name:"refraction scene",width:scene_w,height:scene_h,bytes,view:texture.create_view(&Default::default()),texture};
     (scene,scene_levels)
  }
@@ -949,7 +953,7 @@ impl Targets{
  }
  fn ensure_glass(&mut self,d:&Device,p:&Programs){
     if self.scene.width!=self.color.width||self.scene.height!=self.color.height{
-        (self.scene,self.scene_levels)=Self::scene_copy(d,p,self.color.width,self.color.height);
+        (self.scene,self.scene_levels)=Self::scene_copy(d,p,self.color.width,self.color.height,&self.depth);
         (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
         (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
         self.custom_generation=p.custom.generation();
@@ -1019,7 +1023,7 @@ impl Targets{
     let color=Image::new(d,"opaque",w,h,HDR);
     let motion=Image::new(d,"motion",w,h,HDR);
     let depth=Image::new(d,"depth",w,h,DEPTH);
-    let (scene,scene_levels)=Self::scene_copy(d,p,1,1);
+    let (scene,scene_levels)=Self::scene_copy(d,p,1,1,&depth);
     let (refract,viewmodel_refract)=Self::refract_groups(d,p,&scene,&depth);
     let (custom_refract,custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&scene,&depth);
     let custom_generation=p.custom.generation();
@@ -3163,9 +3167,9 @@ impl Renderer{
           w::Extent3d{width:color.width,height:color.height,depth_or_array_layers:1});
       // Rough glass reads a blurred scene. Each level is a small pass.
       if frosted{
-          for (view,source) in levels{
+          for (k,(view,source)) in levels.iter().enumerate(){
               let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
-              pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+              pass.set_pipeline(if k==0{&p.scene_first}else{&p.scene_level});pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
           }
       }
   }

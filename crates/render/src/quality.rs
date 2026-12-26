@@ -167,8 +167,9 @@ pub struct Quality {
     /// Fade start and end in metres, largest footprint in internal pixels.
     pub occlusion_range: [f32; 4],
     pub cascades: crate::cascades::Plan,
-    /// Scene taps per glass pixel, smallest thickness in metres, largest
-    /// blur radius as a fraction of the frame height, largest thickness.
+    /// Scene taps per pixel of rough glass, smallest thickness in metres, how
+    /// far half of the light may spread as a fraction of the frame height,
+    /// largest thickness.
     pub refraction: [f32; 4],
     /// Film frames trace occlusion at full resolution inside the composite.
     pub offline: bool,
@@ -272,15 +273,13 @@ impl Quality {
                 features |= feature;
             }
         }
-        // One tap bends the image. More taps blur it behind rough glass.
+        // Smooth glass bends the image with one tap. These blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
             0.
         } else if offline {
             16.
-        } else if compact {
-            1.
         } else {
-            6.
+            8.
         };
         let ao_low = !offline && (compact || request.ambient_occlusion_quality == Some(AoQuality::Low));
         let (slices, steps, reach) = if offline {
@@ -300,7 +299,7 @@ impl Quality {
             cascades,
             features,
             anti_aliasing: if offline { AntiAliasing::Off } else { AntiAliasing::Tsr },
-            refraction: [taps, 0.005, 0.03, 0.75],
+            refraction: [taps, 0.005, 0.25, 0.75],
             offline,
             mesh,
             mesh_visits,
@@ -448,7 +447,7 @@ mod tests {
         let q = Quality::new(false, false, &hard, 720.);
         assert_eq!((q.cascades.count(), q.cascades.taps), (2, [0, 0]));
         assert_eq!(standard.cascades.count(), 4);
-        assert_eq!((compact.refraction[0], standard.refraction[0], film.refraction[0]), (1., 6., 16.));
+        assert_eq!((compact.refraction[0], standard.refraction[0], film.refraction[0]), (8., 8., 16.));
         let straight: Overrides = serde_json::from_value(json!({"refraction":false})).unwrap();
         let q = Quality::new(false, false, &straight, 720.);
         assert!(q.has(DECALS) && !Quality::new(true, false, &serde_json::from_value(json!({"decals":false})).unwrap(), 480.).has(DECALS));

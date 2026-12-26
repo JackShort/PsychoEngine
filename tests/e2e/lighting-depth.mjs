@@ -209,7 +209,7 @@ for(const compact of [false,true]){
     check.equal(glass.report.on.refraction.enabled,true)
     check.equal(glass.report.on.refraction.drawn,true)
     check.equal(glass.report.off.refraction.drawn,false)
-    check.equal(glass.report.on.refraction.sceneTaps,compact?1:6)
+    check.equal(glass.report.on.refraction.sceneTaps,8)
     check(refraction.ball>.2,'A glass ball must bend the bars behind it')
     check(refraction.pane<.03,'A thin flat pane seen head on must leave the bars in place')
     check(refraction.open<.005,'Refraction must not change pixels outside glass')

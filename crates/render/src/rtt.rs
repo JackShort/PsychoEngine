@@ -415,7 +415,7 @@ impl RttSlot {
         let color = Image::new(d, "rtt opaque", w, h, HDR);
         let motion = Image::new(d, "rtt motion", w, h, HDR);
         let depth = Image::new(d, "rtt depth", w, h, DEPTH);
-        let (scene, scene_levels) = Targets::scene_copy(d, p, 1, 1);
+        let (scene, scene_levels) = Targets::scene_copy(d, p, 1, 1, &depth);
         let refract = Targets::refract_groups(d, p, &scene, &depth).0;
         let custom_refract = Targets::custom_refract_groups(d, p, &scene, &depth).0;
         let custom_generation = p.custom.generation();
@@ -599,7 +599,7 @@ impl RttSlot {
     pub(super) fn ensure_glass(&mut self, d: &Device, p: &Programs) {
         if self.scene.width != self.color.width || self.scene.height != self.color.height {
             (self.scene, self.scene_levels) =
-                Targets::scene_copy(d, p, self.color.width, self.color.height);
+                Targets::scene_copy(d, p, self.color.width, self.color.height, &self.depth);
             self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
             self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
             self.custom_generation = p.custom.generation();

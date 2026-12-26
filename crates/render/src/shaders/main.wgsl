@@ -396,17 +396,18 @@ fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
-// Rough glass shows light from wider around than the blur of the view reaches.
-// How much of an even veil stands in for that.
-fn pane_veil(rough:f32)->f32{return min(1.,12.*sq(rough));}
+// Light that meets a rough face from within, too flat to leave, comes back out
+// in front as matte light. This is the share per face, fitted to rays through
+// panes with two rough faces, and the same light is missing from the view.
+fn pane_haze(rough:f32,nov:f32)->f32{let x=sq(sq(rough)/max(nov,.2));return .22*x/(x+.28);}
 fn pane_share(layer:Coating,nov:f32,lost:f32)->f32{
     let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
-    return 1.-layer.weight*(1.-fresnel)*(1.-lost-.19*layer.rough);
+    return 1.-layer.weight*(1.-fresnel)*(1.-lost);
 }
-// How opaque one face is. Polished glass takes only what it reflects.
-fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055*pane_veil(layer.rough));}
+// How opaque one face is: what it reflects, and the haze of rough glass.
+fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,pane_haze(layer.rough,nov));}
 // The share of its own glow that a face shows, for lit bulbs and signs.
-fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055);}
+fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055+.19*layer.rough);}
 // Root to tip direction of a fibre: an angle around the stored normal, from
 // a reference that depends on the normal alone. Zero holds no direction.
 // The cooker's art::visual::flow writes the byte with the same frame.
@@ -2286,21 +2287,19 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if model_slot&&layer.family==2u{
            // The transparent pipeline uses straight alpha. Preserve the
            // reflected lobe as the destination shows through at grazing angles.
-           let pane=pane_alpha(layer,abs(dot(gn,V)));
-           // That alpha also stands for what the faces reflect. Polished glass
-           // scatters light only where it is not clear. The veil of rough
-           // glass goes up to all that the alpha adds, and fits the mean of a
-           // pane in a path-traced room.
-           let aside=pane_veil(layer.rough);
-           glow*=pane_glow(layer,abs(dot(gn,V)))/max(.035,pane);
+           let across=abs(dot(gn,V));
+           let pane=pane_alpha(layer,across);
+           // That alpha also stands for what the faces reflect. Glass scatters
+           // light where it is not clear, and as much as its haze holds back.
+           glow*=pane_glow(layer,across)/max(.035,pane);
            let held=(1.-layer.weight)/max(.035,pane);
-           let matte=mix(held,1.,aside);
-           direct*=1.-.86*layer.weight;
-           gi*=1.-.76*layer.weight;
-           pane_body=(direct+gi)*held;
-           direct*=matte;
-           gi*=matte;
-           diffuse_tint*=matte*(1.-.76*layer.weight);
+           let haze=layer.weight*pane_haze(layer.rough,across)/max(.035,pane);
+           let sunk=(1.-.86*layer.weight)*held;
+           let dim=(1.-.76*layer.weight)*held;
+           pane_body=direct*sunk+gi*dim;
+           direct*=sunk+haze;
+           gi*=dim+haze;
+           diffuse_tint*=dim+haze;
            spec/=max(.035,pane);
            ambient_spec/=max(.035,pane);
            spec_weight/=max(.035,pane);
@@ -2786,6 +2785,40 @@ struct Through{
    // all channels alike, so blended surfaces farther back stay in place and
    // panes behind each other darken without a channel falling below zero.
    share:f32,
+   // How far the glass blurs what is behind it, from 0 to 1, and how many times
+   // as far away as the glass that is.
+   soft:f32,
+   away:f32,
+}
+// The opaque scene around `uv` under a bell of `sigma` pixels, times `share`,
+// from a ring of `n` reads that touch each other. Its alpha is the part of the
+// share that found the scene behind the glass at depth `front`.
+fn scene_bell(uv:vec2f,sigma:f32,share:f32,n:u32,turn:f32,front:f32)->vec4f{
+    let size=vec2f(textureDimensions(scene_color));
+    // How wide their ring is in texels, and how wide that makes a texel. Many
+    // reads of a finer level are rounder than one of a coarse level, which
+    // shows its square texels around anything bright. `own` is how far a level
+    // is already spread, squared, in its own texels.
+    let ring=select(min(1.35,.25+.17*f32(n)),0.,n==1u);
+    let own=clamp(.62*log2(max(sigma,1.))-.68,.1,.98);
+    let texel=sigma*inverseSqrt(.3+own+.5*ring*ring);
+    let level=clamp(log2(max(texel,1.)),0.,f32(textureNumLevels(scene_color)-1u));
+    var sum=vec4f(0.);
+    for(var k=0u;k<n;k++){
+        let a=TAU*f32(k)/f32(n)+turn;
+        let tap=clamp(uv+ring*texel*vec2f(cos(a),sin(a))/size,vec2f(0.),vec2f(1.));
+        if scene_z(tap)<=front{sum+=vec4f(textureSampleLevel(scene_color,scene_filter,tap,level).rgb,1.);}
+    }
+    return sum*(share/f32(n));
+}
+// How far the scene lies behind the depth `front`, as a share of its distance
+// from the eye: the mean within about `reach` pixels of `uv`.
+fn scene_beyond(uv:vec2f,reach:f32,front:f32)->f32{
+    let level=min(max(1.,log2(max(1.5*reach,1.))),f32(textureNumLevels(scene_color)-1u));
+    let z=textureSampleLevel(scene_color,scene_filter,uv,level).a;
+    // One over the distance goes straight with the depth.
+    let n=camera_near();let span=camera_far()-n;
+    return sat(1.-(n+z*span)/(n+front*span));
 }
 // `extent` is how deep the glass is in metres. Behind a flat face it is a
 // sheet that deep, which shifts the image sideways. Behind a curved face it
@@ -2813,15 +2846,19 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
    let share=min(kept.r,min(kept.g,kept.b));
    // Rough glass spreads the ray, and the spread covers more of the frame
    // the farther the scene lies behind the surface.
-   let behind=point(here,textureLoad(scene_depth,at,0));
-   let gap=distance(behind,v.p);
-   let spread=.35*sq(layer.rough)*gap/max(.001,distance(f.eye.xyz,v.p)+gap)*f.lens.x;
-   let radius=min(spread,f.refraction.z*size.y);
-   let taps=select(1u,u32(f.refraction.x),radius>.75);
-   // Each tap reads the level whose texels match its share of the disk.
-   // A single tap covers the disk alone.
-   let level=clamp(log2(max(radius,1.))-select(1.,0.,taps==1u),0.,f32(textureNumLevels(scene_color)-1u));
-   if taps==1u{
+   // Half of the rays leave two rough faces within a slope. `middle` is where
+   // that is, in pixels, first for a scene without end. How far the scene is
+   // comes from as wide around as the blur reaches. The depth of the pixel
+   // alone would leave outlines of what the glass blurs.
+   let grain=sq(layer.rough);
+   let widest=.835*grain/(1.+.85*grain*grain)*f.lens.x;
+   var middle=widest;
+   var beyond=0.;
+   if widest>.4{
+       for(var k=0;k<3;k++){beyond=scene_beyond(uv,middle,v.pos.z);middle=widest*beyond;}
+       middle=min(middle,f.refraction.z*size.y);
+   }
+   if middle<=.4{
        // A single tap parts colours slightly: red bends least and blue
        // most. Where a channel lands on a surface in front of the glass,
        // that channel keeps the straight view.
@@ -2829,24 +2866,19 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
        let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
        let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
        let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))>vec3f(v.pos.z);
-       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
-           textureSampleLevel(scene_color,scene_filter,uv,level).g,
-           textureSampleLevel(scene_color,scene_filter,blue,level).b);
-       return Through(select(found,straight,near)*kept-straight*share,share);
+       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,0.).r,
+           textureSampleLevel(scene_color,scene_filter,uv,0.).g,
+           textureSampleLevel(scene_color,scene_filter,blue,0.).b);
+       return Through(select(found,straight,near)*kept-straight*share,share,0.,1.);
    }
-   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
-   let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
-   var sum=vec3f(0.);
-   for(var k=0u;k<taps;k++){
-       let a=f32(k)*2.39996323+spin;
-       let o=sqrt((f32(k)+.5)/f32(taps))*vec2f(cos(a),sin(a))*radius/size;
-       let tap=clamp(uv+o,vec2f(0.),vec2f(1.));
-       // A surface in front of the glass is not behind it. Keep the
-       // straight view where the bent ray would pull one in.
-       let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
-       sum+=select(found,straight,scene_z(tap)>v.pos.z);
-   }
-   return Through(sum/f32(taps)*kept-straight*share,share);
+   // Two bells come within 1.2 percent of how the rays spread. Their reads
+   // stand still: glass keeps next to no history, so a pattern that turned from
+   // pixel to pixel would stay as grain. Reads that land on a surface in front
+   // of the glass don't count.
+   let reads=u32(f.refraction.x);
+   let wide=clamp((5u*reads+7u)/8u,4u,8u);
+   let sum=scene_bell(uv,.65*middle,.65,max(1u,reads-wide),.4,v.pos.z)+scene_bell(uv,1.8*middle,.35,wide,3.54,v.pos.z);
+   return Through(select(straight,sum.rgb/max(sum.a,.01),sum.a>.01)*kept-straight*share,share,smoothstep(.4,3.,middle),1./max(.002,1.-beyond));
 }
 // The opaque scene reflected in smooth glass: a march along the
 // reflected ray through the scene depth, refined by bisection at the
@@ -2981,21 +3013,25 @@ fn see_through(v:Varying)->Veiled{
    // surface alone.
    let toward=f.eye.xyz-v.p;
    var blend=alpha;
+   var soft=0.;
+   var away=1.;
    // How deep the glass is in metres.
    let extent=glass_extent(v.data.y);
    let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u;
    let near=thin||dot(facing,toward)>0.;
    // The light of the far side, and how much of the scene it hides.
    let back=other_light*other_alpha;
-   var hides=select(alpha,other_alpha,thin);
-   if refracts{hides*=mix(1.,.01,smoothstep(.01,.05,extent));}
+   let closed=extent>0.;
+   let hides=select(alpha,other_alpha,closed);
    if refracts&&!near{
-       // The near side of a solid takes the scene straight behind it away in
-       // full. What the far side has hidden of it by then would be missing, a
-       // dark ghost of anything bright. So the far side adds its light and
-       // hides next to nothing.
-       blend=hides;
-       out.color=vec4f(out.color.rgb*(alpha/blend),out.color.a);
+       // The near side of a closed piece takes the scene straight behind it
+       // away in full. What the far side has hidden of it by then would be
+       // missing, a dark ghost of anything bright. So the far side adds its
+       // light and hides next to nothing. The near side then also takes the
+       // share off this light that it takes off the scene for this side.
+       blend=hides*select(1.,.01,closed);
+       let ahead=select(1.,1./max(.2,1.-hides),closed);
+       out.color=vec4f(out.color.rgb*(alpha/blend*ahead),out.color.a);
    }
    if refracts&&near{
        // Smooth glass reflects the opaque scene where a march along the
@@ -3024,15 +3060,19 @@ fn see_through(v:Varying)->Veiled{
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
        let through=refraction(v,layer,extent,curved,tint);
+       soft=through.soft;
+       away=through.away;
        // The blend multiplies by its alpha and adds the rest of what is
        // behind, so divide by it first.
        blend=1.-(1.-alpha)*through.share;
-       var light=out.color.rgb*alpha+through.light*(1.-alpha);
-       if thin{
-           // The far side draws first, and the near one lets this much through.
-           light+=(1.-blend)*back;
-           blend=1.-(1.-blend)*(1.-hides);
-       }
+       // What the far side holds back is the bent and blurred scene, so this
+       // side takes it away. Out of the straight one it would leave a sharp
+       // outline.
+       let beyond=select(0.,hides,closed);
+       var light=out.color.rgb*alpha+through.light*(1.-alpha)*(1.-beyond);
+       // The far side draws first, and the near one lets this much through.
+       if thin{light+=(1.-blend)*back;}
+       blend=1.-(1.-blend)*(1.-beyond);
        light/=max(blend,.02);
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
@@ -3061,7 +3101,13 @@ fn see_through(v:Varying)->Veiled{
            out.color=vec4f((out.color.rgb*alpha+(1.-alpha)*back)/max(cover,1e-6),out.color.a);
        }
    }
-   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(length(toward),1.,0.,cover));
+   // `compose` adds the finest shade, bounced light and mirror images of the
+   // surface behind. Glass that blurs that surface hides them, or they would
+   // show its outline. Beyond the glass the air reaches to the blurred scene.
+   if soft>0.&&scene_z(v.pos.xy/vec2f(textureDimensions(scene_depth)))<=0.{soft=0.;}
+   let hidden=mix(cover,1.,soft);
+   let mean=length(toward)*mix(1.,away,soft*(1.-cover)/max(hidden,1e-6));
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(mean,1.,0.,hidden));
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{

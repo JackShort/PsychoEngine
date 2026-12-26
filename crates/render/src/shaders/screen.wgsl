@@ -631,7 +631,7 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
          }
       }
    }
-   var share=opaque_a;
+   var share=min(opaque_a,seen);
    if ind.valid{
       let spec_now=max(vec3f(0.),ind.env_spec+spec_delta);
       share=sat((luma(ind.gi_fwd)+luma(spec_now))*seen/max(1e-6,luma(c)));
@@ -851,15 +851,37 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
 // Fragment TAA resolve preserves hardware framebuffer compression (DCC/TBDR)
 // on history targets, reuses the center Catmull-Rom tap for depth rejection
 // (5 history fetches instead of 6), and skips redundant velocity fetches.
-// One level of the refraction scene from the level above it. Four
-// bilinear taps weigh a 4 x 4 block as a tent, which keeps a bright edge
-// from stepping as rough glass moves across it.
-@fragment fn scene_mip(v:Quad)->@location(0) vec4f{
-    let o=1./vec2f(textureDimensions(image));
-    return .25*(textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,-1.),0.)
-        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(1.,-1.),0.)
-        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,1.),0.)
-        +textureSampleLevel(image,interpolate_color,v.uv+o,0.));
+// Half of a picture's size. Four bilinear taps three quarters of a texel out
+// weigh a 4 x 4 block as 1 3 3 1 each way.
+fn half_scene(uv:vec2f)->vec4f{
+    let o=.75/vec2f(textureDimensions(image));
+    return .25*(textureSampleLevel(image,interpolate_color,uv+o*vec2f(-1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,uv+o*vec2f(1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,uv+o*vec2f(-1.,1.),0.)
+        +textureSampleLevel(image,interpolate_color,uv+o,0.));
+}
+@fragment fn scene_mip(v:Quad)->@location(0) vec4f{return half_scene(v.uv);}
+// The scene behind rough glass at half its size, from the level above it: a
+// ring of eight reads and a little of its middle. Level after level that comes
+// close to a bell, so a bright point stays round as the glass spreads it, down
+// to its faint rim. A square block of texels leaves lumps in a wide blur.
+@fragment fn scene_level(v:Quad)->@location(0) vec4f{
+    let texel=1./vec2f(textureDimensions(image));
+    var sum=.15*textureSampleLevel(image,interpolate_color,v.uv,0.);
+    for(var k=0;k<8;k++){
+        let a=.785398*f32(k)+.2;
+        sum+=.10625*textureSampleLevel(image,interpolate_color,v.uv+2.6*texel*vec2f(cos(a),sin(a)),0.);
+    }
+    return sum;
+}
+// The first of these levels takes the mean depth along as its alpha. From it,
+// rough glass knows how far what it blurs lies behind it.
+@fragment fn scene_first(v:Quad)->@location(0) vec4f{
+    let last=vec2i(textureDimensions(depth_map))-1;
+    let at=vec2i(floor(v.uv*vec2f(last+1)-.5));
+    var z=0.;
+    for(var k=0;k<4;k++){z+=textureLoad(depth_map,clamp(at+vec2i(k&1,k>>1u),vec2i(0),last),0);}
+    return vec4f(half_scene(v.uv).rgb,.25*z);
 }
 // Blit an RTT view's composed/resolved HDR image into its rtt_targets layer mip 0.
 // f.grade.y holds the RTT camera exposure multiplier; f.display[0].w selects mode:
