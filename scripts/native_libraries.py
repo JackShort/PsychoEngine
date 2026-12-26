@@ -114,7 +114,7 @@ def place(target, wanted, contents):
         part.write_bytes(raw)
         part.replace(path)
         written[name] = hashlib.sha256(raw).hexdigest()
-    (target / RECEIPT).write_text(json.dumps({"from": wanted, "files": written}, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (target / RECEIPT).write_bytes((json.dumps({"from": wanted, "files": written}, indent=2) + "\n").encode())
 
 
 def unpack(entry, path):

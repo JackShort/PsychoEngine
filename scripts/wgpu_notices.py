@@ -61,7 +61,7 @@ def main():
     path.write_bytes(made)
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     catalog["files"][NAME] = {"bytes": len(made), "sha256": hashlib.sha256(made).hexdigest()}
-    CATALOG.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    CATALOG.write_bytes((json.dumps(catalog, indent=2, ensure_ascii=False) + "\n").encode())
 
 
 if __name__ == "__main__":
