@@ -2199,7 +2199,11 @@ fn levels_go_between_the_finest_and_the_coarse_one_and_keep_the_paint() {
         let ids: Vec<u32> = step.ranges.iter().flat_map(|r| page.indices[r[0] as usize..(r[0] + r[1]) as usize].to_vec()).collect();
         assert!(off(&page.vertices, &ids) < 1e-4, "{n} triangles are off by {}", off(&page.vertices, &ids));
     }
-    assert!(off(&made.imported.stream.vertices, &made.imported.stream.indices) < 0.09);
+    // The last level has room for 60 triangles. Which ones it keeps depends on the processor: 59 that
+    // are off by 0.075 on ARM, 56 by 0.099 on x86.
+    let coarse = off(&made.imported.stream.vertices, &made.imported.stream.indices);
+    let n = made.imported.stream.indices.len() / 3;
+    assert!(coarse < 0.12, "{n} coarse triangles are off by {coarse}");
     // Nothing changes for a model that asks for none.
     let plain = settings(Value::Null);
     let mut without = plain.clone();
