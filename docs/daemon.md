@@ -20,6 +20,8 @@ pe --socket \\.\pipe\psychoengine-dev session.list
 
 Configure `--root` and `--grants` on the daemon. A client that passes `--socket` together with its own root or a narrowed grant list is refused before it connects. If the daemon runs with `--actor NAME`, clients pass the same `--actor`; a request for another actor is answered with an error.
 
+`pe serve` takes the same addresses with `--socket`, also together with `--http PORT`. On Windows it then looks at both channels in turn, so a call over the pipe can wait up to 16 ms while a web connection is open, and a new web connection waits as long.
+
 ## Commands over HTTP
 
 `pe serve --http PORT` gives out the files of a folder and takes commands at `http://127.0.0.1:PORT/api/rpc` and `/api/mcp`. Any website that is open in a browser on the same computer can send requests to that address, so the service checks each one:

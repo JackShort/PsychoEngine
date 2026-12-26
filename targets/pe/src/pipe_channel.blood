@@ -1,0 +1,234 @@
+/// The private channel of the service on Windows: a named pipe, where other systems have a socket with
+/// a path. `ffi/pipe` lets in only programs of the same user, and looks whose pipe it is before it sends.
+///
+/// Not compiled yet.
+///
+/// A pipe gives `std.sys.Poll` no events. So a service with one sleeps at its pipes, of which each ends
+/// the sleep at once, and looks at its sockets in between.
+namespace pe
+
+/// How long a caller waits for a service that has no time to let it in.
+priv const PIPE_PATIENCE_MS: u32 = 10000u32
+/// How long the sockets may go unseen while the service sleeps at its pipes, and the other way round.
+/// Windows makes about 16 ms of it.
+priv const CHANNEL_GLANCE_NS: u64 = 5_000_000u64
+
+/// Whether the private channel is a named pipe on this system.
+priv fn channel_is_pipe() -> bool { std.os.target() is .Windows }
+
+/// Sends one request to the service at `address` and returns its answer.
+pub fn ask_over_channel(address: str, request_json: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Unix, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    if channel_is_pipe() { pipe_exchange(address, request_json) } else { unix_socket_exchange(address, request_json) }
+}
+
+/// Hands the service a message that gets no answer. If it does not arrive, the next one that gets an
+/// answer says so.
+priv fn tell_over_channel(address: str, message: str) needs { std.sys.Unix, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    if !channel_is_pipe() {
+        unix_socket_tell(address, message)
+        return
+    }
+    // What was sent can still be read after the end is closed.
+    if send_over_pipe(address, message) is .Ok(pipe) { close_pipe(pipe) }
+}
+
+priv fn pipe_fault(address: str, r: pe.ffi.pipe.PePipeResult) -> engine.EngineFault {
+    let s = r.status
+    if s == pe.ffi.pipe.PIPE_INVALID {
+        return engine.EngineFault.new("invalid_socket", "the address of a named pipe is \\\\.\\pipe\\NAME: '${address}'")
+    }
+    if s == pe.ffi.pipe.PIPE_TAKEN {
+        return engine.EngineFault.new("socket_in_use", "another program has the pipe '${address}'")
+    }
+    if s == pe.ffi.pipe.PIPE_FOREIGN {
+        return engine.EngineFault.new("socket_foreign", "the pipe '${address}' belongs to a different user")
+    }
+    if s == pe.ffi.pipe.PIPE_ABSENT {
+        return engine.EngineFault.new("socket_connect_failed", "no service listens on '${address}'")
+    }
+    if s == pe.ffi.pipe.PIPE_BUSY {
+        return engine.EngineFault.new("socket_connect_failed", "the service on '${address}' had no time to answer")
+    }
+    if s == pe.ffi.pipe.PIPE_CLOSED {
+        return engine.EngineFault.new("socket_eof", "daemon closed connection before replying")
+    }
+    if s == pe.ffi.pipe.PIPE_UNAVAILABLE {
+        return engine.EngineFault.new("invalid_socket", "only Windows has named pipes")
+    }
+    engine.EngineFault.new("socket_io", "Windows refused the pipe '${address}' with error ${r.code}")
+}
+
+/// Nothing happens for 0, which is no pipe.
+priv fn close_pipe(pipe: u64) needs { pe.ffi.pipe.PipeRaw } {
+    if pipe != 0u64 { let _ = pe.ffi.pipe.PipeRaw.close(pipe) }
+}
+
+// The caller
+
+/// There is no limit for the time until the answer, as with a socket, since `job.wait` may take an hour.
+priv fn pipe_exchange(address: str, request_json: str) -> Result<str, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+    let pipe = send_over_pipe(address, request_json)?
+    let answer = read_pipe_answer(address, pipe)
+    close_pipe(pipe)
+    answer
+}
+
+/// Opens the pipe of the service, sends one line and returns the open end.
+priv fn send_over_pipe(address: str, line: str) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+    let framed = engine.encode_framed_line(line)?
+    let name: [u8] = address
+    let r = pe.ffi.pipe.no_result()
+    let pipe = pe.ffi.pipe.PipeRaw.connect(name, PIPE_PATIENCE_MS, mut r)
+    if pipe == 0u64 { return .Err(pipe_fault(address, r)) }
+    let sent: u64 = 0u64
+    while sent < framed.len() {
+        pe.ffi.pipe.PipeRaw.send(pipe, framed.view_of()[sent..framed.len()], mut r)
+        if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK {
+            let _ = pe.ffi.pipe.PipeRaw.wait(250u32)
+            continue
+        }
+        if r.status != pe.ffi.pipe.PIPE_OK {
+            close_pipe(pipe)
+            return .Err(pipe_fault(address, r))
+        }
+        sent += r.bytes
+    }
+    .Ok(pipe)
+}
+
+priv fn read_pipe_answer(address: str, pipe: u64) -> Result<str, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let piece: [u8; 16384] = [0u8; 16384]
+    loop {
+        let r = pe.ffi.pipe.no_result()
+        pe.ffi.pipe.PipeRaw.recv(pipe, mut piece, mut r)
+        if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK {
+            let _ = pe.ffi.pipe.PipeRaw.wait(250u32)
+            continue
+        }
+        if r.status == pe.ffi.pipe.PIPE_CLOSED && rx.len() > 0u64 {
+            return .Ok(std.text.from_utf8_lossy(rx.view_of()).trim())
+        }
+        if r.status != pe.ffi.pipe.PIPE_OK { return .Err(pipe_fault(address, r)) }
+        let came = piece[0u64..r.bytes]
+        rx.push_bytes(came)
+        // Only the new piece is searched, as a long answer comes in thousands of them.
+        if std.bytes.find_byte(came, 0u64, came.len(), 10u8) < came.len() || rx.len() > engine.TRANSPORT_REQUEST_LIMIT {
+            match engine.decode_framed_line(rx.view_of()) {
+                .Ok(.Some((line, _))) => return .Ok(line)
+                .Ok(.None) => {}
+                .Err(f) => return .Err(f)
+            }
+        }
+    }
+}
+
+// The service
+
+/// Takes the name `address` for this service. There is no file to clean up: the name is free again when
+/// the process ends, however it ends.
+priv fn listen_at_pipe(address: str) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+    let name: [u8] = address
+    let r = pe.ffi.pipe.no_result()
+    let door = pe.ffi.pipe.PipeRaw.listen(name, mut r)
+    if door == 0u64 { return .Err(pipe_fault(address, r)) }
+    .Ok(door)
+}
+
+/// Sleeps at the pipes until something happens there, at most `longest_ns`. Returns how long
+/// `std.sys.Poll` may sleep after that. While something is due at a socket, that is where the service
+/// sleeps. Else a page would wait for two looks, one for its connection and one for its request.
+///
+/// Before it, `welcome_pipe_callers` and `hear_pipe_client` for each pipe have to have run, as a pipe
+/// that is left with something in it ends no sleep.
+priv fn sleep_at_pipes(clients: [DaemonClient], longest_ns: u64, has_sockets: bool) -> u64 needs { pe.ffi.pipe.PipeRaw } {
+    if is_due_at_socket(clients) { return std.num.min(longest_ns, CHANNEL_GLANCE_NS) }
+    let _ = pe.ffi.pipe.PipeRaw.wait(pipe_nap_ms(longest_ns, has_sockets))
+    0u64
+}
+
+/// Whether a web connection is open, or somebody waits for a running game, which answers over a socket.
+priv fn is_due_at_socket(clients: [DaemonClient]) -> bool {
+    for i in 0u64..clients.len() {
+        if clients[i].closed { continue }
+        if (clients[i].kind is .Http) || (clients[i].game_wait is .Some(_)) { return true }
+    }
+    false
+}
+
+/// Rounded up. With 0 ms the service would run in circles until the time comes.
+priv fn pipe_nap_ms(longest_ns: u64, has_sockets: bool) -> u32 {
+    let ns = if has_sockets { std.num.min(longest_ns, CHANNEL_GLANCE_NS) } else { longest_ns }
+    ((ns + 999_999u64) / 1_000_000u64).to_u32()
+}
+
+/// Lets in everybody who has called.
+priv fn welcome_pipe_callers(door: u64, mut clients: Vec<DaemonClient>, mut slots: engine.ConnectionSlots, mut next_token: u64)
+needs { pe.ffi.pipe.PipeRaw } {
+    loop {
+        let r = pe.ffi.pipe.no_result()
+        let caller = pe.ffi.pipe.PipeRaw.accept(door, mut r)
+        if caller == 0u64 { return }
+        if !slots.try_acquire() {
+            close_pipe(caller)
+            continue
+        }
+        clients.push(DaemonClient {
+            token: next_token
+            fd_raw: -1i32
+            kind: .Pipe
+            rx: std.bytes.Bytes.with_capacity(4096u64)
+            tx: std.bytes.Bytes.with_capacity(4096u64)
+            tx_off: 0u64
+            close_after_tx: false
+            closed: false
+            pipe: caller
+        })
+        next_token += 1u64
+    }
+}
+
+/// Reads what has come. Returns whether `answer_client` has something to do: there is more to read than
+/// before, or the caller is gone.
+priv fn hear_pipe_client(mut poller: std.sys.Poller, mut c: DaemonClient, mut slots: engine.ConnectionSlots) -> bool
+needs { std.sys.Poll, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    let piece: [u8; 16384] = [0u8; 16384]
+    let is_new = false
+    loop {
+        let r = pe.ffi.pipe.no_result()
+        pe.ffi.pipe.PipeRaw.recv(c.pipe, mut piece, mut r)
+        if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK { return is_new }
+        if r.status == pe.ffi.pipe.PIPE_CLOSED {
+            c.gone = true
+            return true
+        }
+        if r.status == pe.ffi.pipe.PIPE_OK {
+            c.rx.push_bytes(piece[0u64..r.bytes])
+            is_new = true
+        }
+        if r.status != pe.ffi.pipe.PIPE_OK || c.rx.len() > engine.TRANSPORT_REQUEST_LIMIT {
+            close_and_deregister_client(mut poller, mut c, mut slots)
+            return false
+        }
+    }
+}
+
+/// Sends as much of `tx` as the pipe takes. After `PIPE_WOULD_BLOCK` the next call offers the same bytes
+/// again, as `tx` only ever grows at its end.
+priv fn flush_pipe_client(mut poller: std.sys.Poller, mut c: DaemonClient, mut slots: engine.ConnectionSlots)
+needs { std.sys.Poll, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    while c.tx_off < c.tx.len() {
+        let r = pe.ffi.pipe.no_result()
+        pe.ffi.pipe.PipeRaw.send(c.pipe, c.tx.view_of()[c.tx_off..c.tx.len()], mut r)
+        if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK { return }
+        if r.status != pe.ffi.pipe.PIPE_OK {
+            close_and_deregister_client(mut poller, mut c, mut slots)
+            return
+        }
+        c.tx_off += r.bytes
+    }
+    c.tx.clear()
+    c.tx_off = 0u64
+    if c.close_after_tx { close_and_deregister_client(mut poller, mut c, mut slots) }
+}
