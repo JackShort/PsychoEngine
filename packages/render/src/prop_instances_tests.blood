@@ -1,0 +1,135 @@
+namespace pe_render
+
+priv fn some_groups(groups: u32, each: u32) -> Vec<art.Prototype> {
+    [art.Prototype {
+        id: i, name: "p$i", role: "prop", scatter: false
+        instances: [art.Placement.place(pe_math.Mat4.identity(), pe_math.Vec3.one(), 1u32, true) for _ in 0u32..each]
+    } for i in 0u32..groups]
+}
+
+test "a scene may have many copies of many prefabs" {
+    assert prop_limits(false) == (500_000u64, 8_192u64) && prop_limits(true) == (2_000_000u64, 65_536u64)
+    let room = 256u64 << 20u64
+    let many = some_groups(600u32, 100u32)
+    assert check_props(many, false, room)? == (60_000u64, 120_001u64 * PROP_ROW_BYTES)
+    let refused = |groups: [art.Prototype], native: bool, largest: u64| -> Option<PropError> {
+        let _ = check_props(groups, native, largest) catch { e => return .Some(e) }
+        .None
+    }
+    // The card still has the last word.
+    assert refused(many, false, 1u64 << 20u64) == .Some(PropError.TooLarge)
+    let most = some_groups(8193u32, 1u32)
+    assert refused(most, false, room) == .Some(PropError.Placements) && refused(most, true, room) is .None
+    let flat = some_groups(1u32, 1u32)
+    flat[0u64].instances[0u64].matrix = [0.0f32; 16]
+    assert refused(flat, true, room) == .Some(PropError.Placements)
+    flat[0u64].instances[0u64] = art.Placement.place(pe_math.Mat4.identity(), pe_math.vec3(1.0f32, std.f32.INFINITY, 1.0f32), 1u32, true)
+    assert refused(flat, true, room) == .Some(PropError.Placements)
+}
+
+test "rows that do not fit are dropped with their draws" {
+    let p = PropInstances.new(some_groups(1u32, 1u32), [])
+    p.items = Vec.filled<PropRow>(10u64, PropRow { place: [0.0f32; 16], tint: [0.0f32; 4] })
+    p.draws = [PropDraw { first: 0u32, count: 3u32, from: 1u32, to: 5u32 }, PropDraw { first: 3u32, count: 3u32, from: 5u32, to: 9u32 }]
+    p.shadows = [PropDraw { first: 0u32, count: 3u32, from: 9u32, to: 10u32 }]
+    p.fit(6u64)
+    assert p.items.len() == 6u64 && p.shadows.is_empty() && p.draws.len() == 2u64
+    assert p.draws[0u64].to == 5u32 && p.draws[1u64].to == 6u32
+}
+
+priv fn TestDigest.prop_draws(mut d: TestDigest, list: [PropDraw]) {
+    d.word(list.len().to_u32())
+    for v in list { for w in [v.first, v.count, v.from, v.to] { d.word(w) } }
+}
+
+// The number comes from the same forty pictures of 40 prefabs in the Rust version at 01d63e8e. Halfway
+// through, the pages with details arrive.
+test "the copies of prefabs give the rows, draws and sums of the Rust version" {
+    let r = TestRng { seed: 41u32 }
+    let v3 = |mut r: TestRng, a: f32, b: f32| -> pe_math.Vec3 {
+        let (x, y, z) = (r.span(a, b), r.span(a, b), r.span(a, b))
+        pe_math.vec3(x, y, z)
+    }
+    let (groups, clusters): (Vec<art.Prototype>, Vec<art.Cluster>) = ([], [])
+    for id in 0u32..40u32 {
+        let instances: Vec<art.Placement> = []
+        for _ in 0u32..r.one(60u32) {
+            let at = v3(mut r, -80.0f32, 80.0f32).mul(pe_math.vec3(1.0f32, 0.1f32, 1.0f32))
+            let scale = v3(mut r, 0.4f32, 1.8f32)
+            let m = pe_math.Mat4.from_scale_rotation_translation(scale, r.turn(), at)
+            let tint = v3(mut r, 0.2f32, 1.0f32)
+            let tag = if r.one(4u32) == 0u32 { 1003u32 } else { id }
+            instances.push(art.Placement.place(m, tint, tag, r.one(5u32) != 0u32))
+        }
+        groups.push(art.Prototype { id, name: "p$id", role: "prop", scatter: false, instances: move instances })
+        let sphere = v3(mut r, -0.5f32, 0.5f32).extend(r.span(0.2f32, 2.5f32))
+        // One prefab has no mesh.
+        if id == 7u32 { continue }
+        let (first, count) = (0u32, 0u32)
+        if r.one(2u32) == 0u32 {
+            first = 9000u32 + id * 30u32
+            count = 3u32 * (4u32 + r.one(9u32))
+        }
+        let support = if r.one(3u32) == 0u32 { 3u32 * (1u32 + r.one(3u32)) } else { 0u32 }
+        let coarse = [id * 60u32, 3u32 * (2u32 + r.one(6u32)), id, 32u32 + id / 4u32]
+        clusters.push(art.Cluster { sphere: sphere.to_array(), coarse, fine: [first, count, (support << 8u32) | 16u32, 20u32 + r.one(90u32)] })
+    }
+    let p = PropInstances.new(groups, [3u32, 11u32, 12u32, 30u32])
+    p.wear(clusters)
+    // The Rust version gives the prefabs their numbers in the same order.
+    let jobs = groups[3u64].instances.len() + groups[11u64].instances.len() + groups[12u64].instances.len() + groups[30u64].instances.len()
+    let sun = r.turn()
+    let all = TestDigest {}
+    for t in 0u32..40u32 {
+        if t == 20u32 {
+            for i in 0u64..clusters.len() {
+                if clusters[i].fine[1u64] == 0u32 {
+                    clusters[i].fine[0u64] = 12000u32
+                    clusters[i].fine[1u64] = 21u32
+                }
+            }
+            p.wear(clusters)
+        }
+        let now = t.to_f32()
+        let eye = pe_math.vec3(60.0f32 - 3.0f32 * now, 2.0f32, 50.0f32 - 2.0f32 * now)
+        let look = pe_math.Quat.from_xyzw(0.02f32 * now - 0.2f32, 0.3f32 - 0.03f32 * now, 0.05f32, 1.0f32).normalize()
+        let views: Vec<ListView> = [test_view(eye, look, 1.5f32, 900.0f32, t % 7u32 == 6u32)]
+        if t % 5u32 == 4u32 { views.push(test_view(eye.add(pe_math.vec3(10.0f32, 1.0f32, 0.0f32)), look, 1.1f32, 500.0f32, true)) }
+        let map = |ext: f32| -> OrthoFrustum { OrthoFrustum.from_clip(test_map(sun, eye, ext)) }
+        let maps: Option<[OrthoFrustum; 5]> = .None
+        if t % 4u32 != 0u32 {
+            maps = .Some([map(12.0f32), map(30.0f32), map(60.0f32), map(120.0f32), if t % 8u32 == 7u32 { OrthoFrustum.inactive() } else { map(6.0f32) }])
+        }
+        p.update(ListSight.new(move views), maps, t % 4u32 < 2u32, eye.add(pe_math.vec3(90.0f32, 0.0f32, 90.0f32)), if t % 3u32 == 0u32 { 30.0f32 } else { 0.0f32 })
+        if maps is .Some(_) {
+            let q = TestRng { seed: t * 77u32 + 5u32 }
+            let actions = test_actions(mut q)
+            let wind = [false; 5]
+            for k in 0u64..5u64 { wind[k] = q.one(3u32) == 0u32 }
+            p.commit(actions, wind)
+        }
+        let d = TestDigest {}
+        d.word(p.items.len().to_u32())
+        for row in p.items {
+            for v in row.place { d.real(v) }
+            for v in row.tint { d.real(v) }
+        }
+        d.prop_draws(p.draws)
+        d.prop_draws(p.shadows)
+        for k in 0u64..5u64 {
+            d.prop_draws(p.cascades[k])
+            d.word((p.sums[k] & 0xffff_ffffu64).to_u32())
+            d.word((p.sums[k] >> 32u64).to_u32())
+            d.word(p.counts[k])
+        }
+        d.word(p.requests.len().to_u32())
+        for v in p.requests { d.word(v) }
+        for w in [p.shown, p.fine, p.waiting, std.f32.to_bits(p.peak), p.triangles.to_u32(), p.shadow_triangles.to_u32()] { d.word(w) }
+        let cuts = Vec.filled<u32>(jobs, std.u32.MAX)
+        for c in p.cuts { cuts[c.job.to_u64()] = c.row }
+        for row in cuts { d.word(row) }
+        all.word((d.sum & 0xffff_ffffu64).to_u32())
+        all.word((d.sum >> 32u64).to_u32())
+    }
+    assert all.sum == 0xdc15_b415_9ac8_b8a7u64
+}

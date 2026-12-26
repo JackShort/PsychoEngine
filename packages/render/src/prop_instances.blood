@@ -1,0 +1,320 @@
+/// The copies of prefabs: which of them a picture shows, with which mesh, and which cast shadows.
+///
+/// Copies stand still, so all that depends on where they are is worked out once. Those whose prefab is
+/// drawn as clusters only leave a row and their number here. The lists of what lies under a selection of
+/// the editor and the notes for reports about shadows are not made.
+namespace pe_render
+
+pub const PROP_ROW_BYTES: u64 = 80u64
+/// The camera at which a tree of the ground cover stops showing its detail, in metres.
+priv const COVER_TAG: u32 = 1003u32
+priv const COVER_DETAIL: f32 = 22.0f32
+
+/// How many copies and prefabs a scene may have, in a browser and elsewhere.
+pub fn prop_limits(native: bool) -> (u64, u64) { if native { (2_000_000u64, 65_536u64) } else { (500_000u64, 8_192u64) } }
+
+@derive(Eq, Show)
+pub enum PropError {
+    /// Too many of them, or one that has no volume
+    Placements
+    /// More rows than a buffer of the card holds
+    TooLarge
+}
+
+@pod
+@repr(C, nopad)
+pub struct PropRow {
+    pub place: [f32; 16]
+    /// The tag of the copy lies behind its colour.
+    pub tint: [f32; 4]
+}
+
+/// `count` indices from `first`, for the rows from `from` to before `to`.
+@derive(Copy, Eq, Show)
+pub struct PropDraw {
+    pub first: u32
+    pub count: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// A visible copy that is drawn as clusters: its number among all such copies, and its row.
+@derive(Copy, Eq, Show)
+pub struct PropCut {
+    pub job: u32
+    pub row: u32
+}
+
+priv struct PropGroup {
+    id: u32
+    /// Its copies among all.
+    from: u64
+    to: u64
+    /// The number of its first copy, if it is drawn as clusters.
+    job: Option<u32>
+    mesh: Option<art.Cluster> = .None
+}
+
+pub struct PropInstances {
+    groups: Vec<PropGroup>
+    rows: Vec<PropRow>
+    tags: Vec<u32>
+    shadows_of: Vec<bool>
+    /// The ball around each copy.
+    balls: Vec<pe_math.Vec4>
+    /// The rows of the picture. The first is one that stands at the origin, for meshes of the level itself.
+    pub items: Vec<PropRow>
+    pub draws: Vec<PropDraw>
+    /// For the maps of lamps.
+    pub shadows: Vec<PropDraw>
+    /// For each map of the sun, once `commit` has said that it draws.
+    pub cascades: [Vec<PropDraw>; 5]
+    pub sums: [u64; 5] = [0u64; 5]
+    pub counts: [u32; 5] = [0u32; 5]
+    pub cuts: Vec<PropCut>
+    /// Pages with detailed meshes that are asked for.
+    pub requests: Vec<u32>
+    pub shown: u32 = 0u32
+    pub fine: u32 = 0u32
+    /// Copies that wait for their detailed mesh, and the size in pixels of the largest.
+    pub waiting: u32 = 0u32
+    pub peak: f32 = 0.0f32
+    pub triangles: u64 = 0u64
+    pub shadow_triangles: u64 = 0u64
+    waits: [Vec<PropDraw>; 5]
+    wait_rows: [Vec<u32>; 5]
+    /// Coarse and detailed, then the same for the lamps, then coarse with what stands in for its detail.
+    bins: [Vec<u32>; 5]
+    sun_bins: [Vec<u32>; 10]
+}
+
+/// By how much a matrix scales volumes.
+priv fn place_volume(m: [f32; 16]) -> f32 {
+    let pair = |a: u64, b: u64| -> f32 { m[8u64 + a] * m[12u64 + b] - m[8u64 + b] * m[12u64 + a] }
+    let (yz_zw, yy_yw, yy_yz) = (pair(2u64, 3u64), pair(1u64, 3u64), pair(1u64, 2u64))
+    let (yx_yw, yx_yz, yx_yy) = (pair(0u64, 3u64), pair(0u64, 2u64), pair(0u64, 1u64))
+    m[0u64] * (m[5u64] * yz_zw - m[6u64] * yy_yw + m[7u64] * yy_yz) - m[1u64] * (m[4u64] * yz_zw - m[6u64] * yx_yw + m[7u64] * yx_yz)
+        + m[2u64] * (m[4u64] * yy_yw - m[5u64] * yx_yw + m[7u64] * yx_yy) - m[3u64] * (m[4u64] * yy_yz - m[5u64] * yx_yz + m[6u64] * yx_yy)
+}
+
+/// Checks the copies of a scene. Returns how many there are, and the bytes that their rows need at most
+/// as long as each of them is drawn twice.
+pub fn check_props(groups: [art.Prototype], native: bool, largest: u64) -> (u64, u64) fails { PropError } {
+    let (most, most_groups) = prop_limits(native)
+    let n = 0u64
+    for g in groups { n += g.instances.len() }
+    if n > most || groups.len() > most_groups { fail .Placements }
+    for g in groups {
+        for v in g.instances {
+            for x in v.matrix { if !std.f32.is_finite(x) { fail .Placements } }
+            for x in v.color { if !std.f32.is_finite(x) { fail .Placements } }
+            if std.f32.abs(place_volume(v.matrix)) < 1.0e-10f32 { fail .Placements }
+        }
+    }
+    let bytes = (n * 2u64 + 1u64) * PROP_ROW_BYTES
+    if bytes > largest { fail .TooLarge }
+    (n, bytes)
+}
+
+/// `clustered` has the ids of the prefabs that are drawn as clusters.
+pub fn PropInstances.new(groups: [art.Prototype], clustered: [u32]) -> PropInstances {
+    let p = PropInstances {
+        groups: [], rows: [], tags: [], shadows_of: [], balls: [], items: [], draws: [], shadows: []
+        cascades: [[], [], [], [], []], cuts: [], requests: [], waits: [[], [], [], [], []], wait_rows: [[], [], [], [], []]
+        bins: [[], [], [], [], []], sun_bins: [[], [], [], [], [], [], [], [], [], []]
+    }
+    let jobs = 0u32
+    for g in groups {
+        let from = p.rows.len()
+        for v in g.instances {
+            p.rows.push(PropRow { place: v.matrix, tint: [v.color[0u64], v.color[1u64], v.color[2u64], v.tag.to_f32()] })
+            p.tags.push(v.tag)
+            p.shadows_of.push(v.shadow)
+            p.balls.push(pe_math.Vec4.zero())
+        }
+        let job: Option<u32> = .None
+        for id in clustered {
+            if id != g.id { continue }
+            job = .Some(jobs)
+            jobs += g.instances.len().to_u32()
+            break
+        }
+        p.groups.push(PropGroup { id: g.id, from, to: p.rows.len(), job })
+    }
+    p
+}
+
+pub fn PropInstances.count(p: PropInstances) -> u64 { p.rows.len() }
+
+/// Takes the meshes of the prefabs. Call it again whenever a page with details comes or goes.
+pub fn PropInstances.wear(mut p: PropInstances, clusters: [art.Cluster]) {
+    for i in 0u64..p.groups.len() {
+        p.groups[i].mesh = .None
+        for c in clusters {
+            if c.coarse[2u64] != p.groups[i].id { continue }
+            p.groups[i].mesh = .Some(c)
+            let local = pe_math.vec3(c.sphere[0u64], c.sphere[1u64], c.sphere[2u64])
+            for at in p.groups[i].from..p.groups[i].to {
+                let m = pe_math.Mat4.from_cols_array(p.rows[at].place)
+                let scale = pe_math.f32_max(pe_math.f32_max(m.x_axis.length(), m.y_axis.length()), m.z_axis.length())
+                p.balls[at] = m.transform_point3(local).extend(c.sphere[3u64] * scale)
+            }
+            break
+        }
+    }
+}
+
+/// Chooses what a picture shows. `sun` has the maps of the sun, if it has any, and `lamps` tells whether
+/// lamps cast shadows too. A second camera that lamps are told of lies at `focus`, `pair` metres wide.
+pub fn PropInstances.update(mut p: PropInstances, sight: ListSight, sun: Option<[OrthoFrustum; 5]>, lamps: bool, focus: pe_math.Vec3, pair: f32) {
+    p.items.clear()
+    p.draws.clear()
+    p.shadows.clear()
+    p.cuts.clear()
+    p.requests.clear()
+    for k in 0u64..SUN_CASCADES {
+        p.cascades[k].clear()
+        p.waits[k].clear()
+        p.wait_rows[k].clear()
+    }
+    p.sums = [0u64; 5]
+    p.counts = [0u32; 5]
+    p.shown = 0u32
+    p.fine = 0u32
+    p.waiting = 0u32
+    p.peak = 0.0f32
+    p.triangles = 0u64
+    p.shadow_triangles = 0u64
+    p.items.push(PropRow { place: pe_math.Mat4.identity().to_cols_array(), tint: [1.0f32, 1.0f32, 1.0f32, 0.0f32] })
+    let near_maps = sun is .None || lamps
+    let closer = if sight.views[0u64].compact { 1.34f32 } else { 1.0f32 }
+    for g in 0u64..p.groups.len() {
+        let .Some(c) = p.groups[g].mesh else { continue }
+        for i in 0u64..5u64 { p.bins[i].clear() }
+        for i in 0u64..10u64 { p.sun_bins[i].clear() }
+        let own = p.groups[g].job
+        let first = p.groups[g].from
+        let threshold = c.fine[3u64].to_f32() * closer
+        let needed = false
+        for at in first..p.groups[g].to {
+            let (ball, tag) = (p.balls[at], p.tags[at])
+            let (middle, r, row) = (ball.truncate(), ball.w, at.to_u32())
+            let view = sight.views[sight.largest(middle, r + 0.25f32)]
+            let far = middle.distance(view.eye)
+            let px = r * view.px * 2.0f32 / pe_math.f32_max(far - 0.32f32 * r, 0.1f32)
+            let visible = sight.sees_ball(middle, r + 0.25f32)
+            let near = own is .None && px >= threshold && (tag != COVER_TAG || far < COVER_DETAIL)
+            let high = near && c.fine[1u64] > 0u32
+            if visible {
+                p.shown += 1u32
+                if own is .Some(job) {
+                    p.cuts.push(PropCut { job: job + (at - first).to_u32(), row: p.items.len().to_u32() })
+                    let kept = p.rows[at]
+                    p.items.push(kept)
+                } else {
+                    if c.fine[1u64] == 0u32 && tag != COVER_TAG {
+                        needed = needed || px >= threshold * 0.7f32
+                        if px >= threshold {
+                            p.waiting += 1u32
+                            p.peak = pe_math.f32_max(p.peak, px)
+                        }
+                    }
+                    p.bins[if near && !high && c.support_indices() > 0u32 { 4u64 } else if high { 1u64 } else { 0u64 }].push(row)
+                    if high { p.fine += 1u32 }
+                }
+            }
+            if !p.shadows_of[at] { continue }
+            let sharp = high && px > threshold * 1.25f32
+            if near_maps && (sight.distance(middle) <= 131.0f32 + r || (pair > 0.0f32 && middle.distance(focus) <= pair + r)) {
+                p.bins[if sharp { 3u64 } else { 2u64 }].push(row)
+            }
+            let .Some(maps) = sun else { continue }
+            for k in 0u64..SUN_CASCADES {
+                // A little more than the ball, for what sways in the wind.
+                if !maps[k].intersects_sphere(middle, r + 0.5f32) { continue }
+                // The wide maps never need the detail.
+                let detailed = sharp && (k < 2u64 || k == 4u64)
+                p.sun_bins[k * 2u64 + (if detailed { 1u64 } else { 0u64 })].push(row)
+                let block = if detailed { c.fine } else { c.coarse }
+                let stamp = c.coarse[2u64].to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ ((at - first) << 16u64) ^ (block[0u64].to_u64() << 32u64) ^ block[1u64].to_u64()
+                p.sums[k] = p.sums[k].wrapping_mul(0x100_0000_01b3u64) ^ stamp
+                p.counts[k] += 1u32
+            }
+        }
+        if needed && !p.requests.contains(c.coarse[3u64]) { p.requests.push(c.coarse[3u64]) }
+        for i in 0u64..5u64 {
+            if p.bins[i].is_empty() { continue }
+            let block = if i % 2u64 == 1u64 { c.fine } else { c.coarse }
+            let count = if i == 4u64 { c.fallback_indices() } else { block[1u64] }
+            let from = p.items.len().to_u32()
+            for at in p.bins[i] {
+                let kept = p.rows[at.to_u64()]
+                p.items.push(kept)
+            }
+            let draw = PropDraw { first: block[0u64], count, from, to: p.items.len().to_u32() }
+            if i == 2u64 || i == 3u64 { p.shadows.push(draw) } else {
+                p.triangles += p.bins[i].len() * (count / 3u32).to_u64()
+                p.draws.push(draw)
+            }
+        }
+        for i in 0u64..10u64 {
+            if p.sun_bins[i].is_empty() { continue }
+            let (k, block) = (i / 2u64, if i % 2u64 == 1u64 { c.fine } else { c.coarse })
+            let from = p.wait_rows[k].len().to_u32()
+            p.wait_rows[k].append_copy(p.sun_bins[i])
+            p.waits[k].push(PropDraw { first: block[0u64], count: block[1u64], from, to: p.wait_rows[k].len().to_u32() })
+        }
+    }
+}
+
+/// Adds the rows of the casters of those maps of the sun that draw in this picture. In the wind all of
+/// them count as moving, by map.
+pub fn PropInstances.commit(mut p: PropInstances, actions: [CascadeAction; 5], wind: [bool; 5]) {
+    p.shadow_triangles = 0u64
+    for k in 0u64..SUN_CASCADES {
+        if if wind[k] { actions[k].draws_dynamic() } else { actions[k].draws_static() } {
+            let base = p.items.len().to_u32()
+            for at in p.wait_rows[k] {
+                let kept = p.rows[at.to_u64()]
+                p.items.push(kept)
+            }
+            for d in p.waits[k] {
+                p.shadow_triangles += (d.count / 3u32).to_u64() * (d.to - d.from).to_u64()
+                p.cascades[k].push(PropDraw { first: d.first, count: d.count, from: base + d.from, to: base + d.to })
+            }
+        }
+        p.wait_rows[k].clear()
+        p.waits[k].clear()
+    }
+}
+
+/// Drops what does not fit into `rows` rows.
+pub fn PropInstances.fit(mut p: PropInstances, rows: u64) {
+    if p.items.len() <= rows { return }
+    p.items.truncate(rows)
+    let limit = rows.to_u32()
+    clamp_draws(mut p.draws, limit)
+    clamp_draws(mut p.shadows, limit)
+    for k in 0u64..SUN_CASCADES { clamp_draws(mut p.cascades[k], limit) }
+}
+
+priv fn clamp_draws(mut list: Vec<PropDraw>, limit: u32) {
+    let kept = 0u64
+    for i in 0u64..list.len() {
+        let d = list[i]
+        if d.from >= limit { continue }
+        d.to = std.num.min(d.to, limit)
+        if d.to <= d.from { continue }
+        list[kept] = d
+        kept += 1u64
+    }
+    list.truncate(kept)
+}
+
+/// The rows for `SentRows.send`.
+pub fn PropInstances.bytes(p: PropInstances) -> [u8] from p { std.pod.vec_as_bytes<PropRow>(p.items) }
+
+/// What `InstanceLists.sun_state` asks about them. `meshes` counts those of the level itself.
+pub fn PropInstances.casters(p: PropInstances, meshes: u32) -> OtherCasters {
+    OtherCasters { meshes, any: !p.rows.is_empty(), counts: p.counts, sums: p.sums }
+}
