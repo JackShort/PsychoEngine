@@ -453,8 +453,14 @@ priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<s
         e.remove_file("assets/${id}.asset.json")?
     } else if what == "material.set" {
         let spec = object_of(op, "material")?
-        validate_material_json(id, std.json.encode<std.json.Value>(spec))?
+        check_material_fields("the material '${id}'", spec, false)?
         e.set_file("materials/${id}.json", spec)?
+        if is_programmable(spec) { return .Ok(with_unchecked_shader(what, id)) }
+    } else if what == "material.function" {
+        let own = object_of(op, "function")?
+        check_function_fields(id, own)?
+        e.set_file("material-functions/${id}.json", own)?
+        return .Ok(with_unchecked_shader(what, id))
     } else if what == "material.instance" {
         e.set_material_instance(id, object_of(op, "instance")?)?
     } else if what == "material.remove" {
@@ -473,13 +479,20 @@ fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), EngineF
     e.set_text("scripts/${id}.venom", move source)
 }
 
+/// This version saves the code of a shader without compiling it.
+priv fn with_unchecked_shader(what: str, id: str) -> std.json.Value {
+    let out = answer_with(what, "id", id)
+    set_member(mut out, "shaderChecked", std.json.Value.Bool { value: false })
+    move out
+}
+
 /// A material that takes its values from another one, except for its own.
 priv fn Edit.set_material_instance(mut e: Edit, id: str, own: std.json.Value) -> Result<(), EngineFault> {
-    let parent = check_id(j_req_str(own, "parent")?)?
+    check_material_fields("the instance '${id}'", own, true)?
+    let parent = j_req_str(own, "parent")?
     if !e.files.files.contains("materials/${parent}.json") {
         return .Err(EngineFault.new("not_found", "there is no material '${parent}'"))
     }
-    if own.get_view("params") is .Some(params) && !params.is_object() { return .Err(EngineFault.new("invalid_request", "params needs an object")) }
     e.set_file("material-instances/${id}.json", own)
 }
 
