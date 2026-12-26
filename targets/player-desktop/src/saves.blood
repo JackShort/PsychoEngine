@@ -1,0 +1,139 @@
+/// The slots of a game. Each has two files that take turns and a pointer to the newer one, so a save
+/// that breaks off or gets damaged leaves the one before it. Saves belong to one version of the
+/// simulation: another one would play the same input to another end.
+namespace pe_player_desktop
+
+pub struct Saves {
+    pub game: str
+    pub build: str
+    pub simulation: str
+    pub folder: SaveFolder
+    /// Saves that the disk did not take.
+    memory: pe_codec.SortedMap<SavedGame>
+    /// The pointer of each slot whose newest file was read whole or just written.
+    sound: pe_codec.SortedMap<str>
+}
+
+/// Where a save went. Without a place only this session holds it.
+pub struct KeptSave {
+    pub slot: str
+    pub tick: u64
+    pub place: Option<SavePlace>
+}
+
+pub fn Saves.new(game: str, build: str, simulation: str, move folder: SaveFolder) -> Saves {
+    Saves {
+        game: game.clone()
+        build: build.clone()
+        simulation: simulation.clone()
+        folder: move folder
+        memory: pe_codec.SortedMap.new<SavedGame>()
+        sound: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Saves.open(mut s: Saves, slot: str) -> Option<SavedGame> needs { std.sys.Fs } {
+    if !is_slot(slot) { return .None }
+    let held = s.memory.get_cloned(slot)
+    if held is .Some(_) { return held }
+    let _ = s.sound.remove(slot)
+    let (found, pointer) = s.on_disk(s.simulation, slot)
+    if pointer is .Some(whole) { let _ = s.sound.insert(slot.clone(), whole.clone()) }
+    found
+}
+
+/// Writes a save over the older of the two files. If the disk does not take it, the save before stays
+/// readable and this one is held in memory.
+pub fn Saves.commit(mut s: Saves, slot: str, move played: PlayedSave) -> Result<KeptSave, str> needs { std.sys.Fs } {
+    if !is_slot(slot) { return .Err("Invalid save slot name") }
+    if !is_one_json(played.selection) || !is_one_json(played.camera) { return .Err("The camera or the selection of this save is no JSON") }
+    let tick = played.tick
+    let item = SavedGame { game: s.game.clone(), build: s.build.clone(), played: move played, place: .None, recovered: false, from: .None }
+    if !item.fits(s.game, s.simulation) { return .Err("This recording does not match the game") }
+    let place = s.write_newest(slot, item)
+    match place {
+        .Some(_) => { let _ = s.memory.remove(slot) }
+        .None => { let _ = s.memory.insert(slot.clone(), move item) }
+    }
+    .Ok(KeptSave { slot: slot.clone(), tick, place })
+}
+
+/// The recording of a slot, to be given to others.
+pub fn Saves.recording(mut s: Saves, slot: str) -> Result<str, str> needs { std.sys.Fs } {
+    match s.open(slot) {
+        .Some(found) => .Ok(found.played.record.clone())
+        .None => .Err("No recording in this slot")
+    }
+}
+
+/// A recording from somebody else. It holds input alone: no interface, camera or setting comes with it.
+pub fn Saves.import_recording(s: Saves, record: str) -> Result<SavedGame, str> {
+    if RecordOutline.read(record) is .Some(r) {
+        let item = SavedGame { game: s.game.clone(), build: "", played: PlayedSave.of(r.ticks, record), place: .None, recovered: false, from: .None }
+        if item.fits(s.game, s.simulation) { return .Ok(move item) }
+    }
+    .Err("Choose a compatible recording from this game.")
+}
+
+/// What lies in a slot of any version, and the pointer if it names a file that is whole.
+fn Saves.on_disk(s: Saves, simulation: str, slot: str) -> (Option<SavedGame>, Option<str>) needs { std.sys.Fs } {
+    let prefix = s.prefix(simulation)
+    let .Some(pointer) = s.folder.get("${prefix}head.${slot}") else { return (.None, .None) }
+    let .Some(head) = SavePlace.read(pointer) else { return (.None, .None) }
+    let newest = s.read_file(simulation, slot, head.index)
+    if newest is .Some(found) && found.place == .Some(head) { return (newest, .Some(pointer)) }
+    let .Some(before) = s.read_file(simulation, slot, 1u64 - head.index) else { return (.None, .None) }
+    if before.place is .Some(p) && p.generation < head.generation {
+        before.recovered = true
+        return (.Some(move before), .None)
+    }
+    (.None, .None)
+}
+
+/// One of the two files of a slot, if it is whole and belongs there.
+fn Saves.read_file(s: Saves, simulation: str, slot: str, index: u64) -> Option<SavedGame> needs { std.sys.Fs } {
+    let .Some(text) = s.folder.get("${s.prefix(simulation)}${index}.${slot}") else { return .None }
+    let .Some(found) = SavedGame.read(text) else { return .None }
+    let here = match found.place { .Some(p) => p.index == index, .None => false }
+    if here && found.fits(s.game, simulation) { .Some(move found) } else { .None }
+}
+
+fn Saves.prefix(s: Saves, simulation: str) -> str { "game.${s.game}.save-v1.${simulation}." }
+
+/// The file first, then the pointer: only a whole file is ever pointed to.
+priv fn Saves.write_newest(mut s: Saves, slot: str, item: SavedGame) -> Option<SavePlace> needs { std.sys.Fs } {
+    let prefix = s.prefix(s.simulation)
+    let pointer = s.folder.get("${prefix}head.${slot}")
+    let head = match pointer { .Some(text) => SavePlace.read(text), .None => .None }
+    // Another player may have written since, or the newest file was damaged. Only reading it whole
+    // tells, unless the pointer is still the one that this player knows.
+    let known = head is .Some(_) && !s.memory.contains(slot) && s.sound.get_cloned(slot) == pointer
+    let (last, active) = match head {
+        .None => (0u64, 1u64)
+        .Some(h) => if known { (h.generation, h.index) } else {
+            match s.on_disk(s.simulation, slot) {
+                // Never over the only one that can be read.
+                (.Some(found), _) => match found.place { .Some(p) => (h.generation, p.index), .None => (h.generation, h.index) }
+                _ => (h.generation, h.index)
+            }
+        }
+    }
+    let (index, generation) = (1u64 - active, last + 1u64)
+    let (text, hash) = item.text(index, generation)
+    if text.len() >= LONGEST_FILE || generation > MOST_GENERATIONS { return .None }
+    let key = "${prefix}${index}.${slot}"
+    if !s.folder.set(key, text) || s.folder.get(key) != .Some(text) { return .None }
+    let place = SavePlace { index, generation, hash }
+    let named = place.text()
+    if !s.folder.set("${prefix}head.${slot}", named) { return .None }
+    let _ = s.sound.insert(slot.clone(), move named)
+    .Some(place)
+}
+
+/// A slot begins with a letter or a digit and holds these, `.`, `_` and `-`.
+fn is_slot(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 || bytes.len() > 96u64 || !std.text.is_ascii_alnum(bytes[0u64]) { return false }
+    for i in 0u64..bytes.len() { if !plain_in_a_file(bytes[i]) { return false } }
+    true
+}
