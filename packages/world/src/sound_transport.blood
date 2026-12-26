@@ -1,0 +1,547 @@
+/// Sounds that a game starts under a name, so that it can stop them, rest them, move on in them or change how
+/// fast they go (`crates/world/src/audio/transport.rs`). Where in its recording each one is belongs to the state
+/// of the game and is counted in whole numbers, so a load goes on in the same place and every computer counts
+/// alike. What a loudspeaker does never comes back into the game.
+namespace world
+
+/// Parts of one frame of a recording. A sound at speed 1 goes on by its rate / 60 in a tick.
+pub const SOUND_PARTS: u32 = 60000000u32
+/// More than this cannot play at once. Then the oldest one that is over makes room.
+priv const MAX_NAMED_SOUNDS: u64 = 4096u64
+priv const SOUND_SPEED_PARTS: f64 = 1000000.0f64
+
+@derive(Copy, Eq, Show)
+pub enum SoundBus {
+    Music
+    Ambient
+    Effects
+    Dialogue
+    Ui
+}
+
+fn sound_bus_named(name: str) -> Option<SoundBus> {
+    match name {
+        "music" => .Some(.Music)
+        "ambient" => .Some(.Ambient)
+        "effects" => .Some(.Effects)
+        "dialogue" => .Some(.Dialogue)
+        "ui" => .Some(.Ui)
+        _ => .None
+    }
+}
+
+fn SoundBus.name(b: SoundBus) -> str {
+    match b {
+        .Music => "music"
+        .Ambient => "ambient"
+        .Effects => "effects"
+        .Dialogue => "dialogue"
+        .Ui => "ui"
+    }
+}
+
+/// `Ended` came to the end of its recording and can be moved back into it, `Stopped` is over for good.
+@derive(Copy, Eq, Show)
+pub enum SoundStatus {
+    Playing
+    Paused
+    Ended
+    Stopped
+}
+
+@derive(Copy, Eq, Show)
+priv enum SoundAction {
+    Play
+    Stop
+    Pause
+    Resume
+    Seek
+    Rate
+}
+
+priv fn sound_action_named(name: str) -> Option<SoundAction> {
+    match name {
+        "play" => .Some(.Play)
+        "stop" => .Some(.Stop)
+        "pause" => .Some(.Pause)
+        "resume" => .Some(.Resume)
+        "seek" => .Some(.Seek)
+        "rate" => .Some(.Rate)
+        _ => .None
+    }
+}
+
+priv fn SoundAction.name(a: SoundAction) -> str {
+    match a {
+        .Play => "play"
+        .Stop => "stop"
+        .Pause => "pause"
+        .Resume => "resume"
+        .Seek => "seek"
+        .Rate => "rate"
+    }
+}
+
+/// How long the recording of a cue is, and how fast the project plays it
+@derive(Copy, Eq, Show)
+pub struct SoundSource {
+    /// Frames in a second, and in all
+    pub rate: u32
+    pub frames: u32
+    pub speed: f64
+}
+
+/// The cues whose length the game knows. Only they can play under a name.
+pub struct SoundSources { list: pe_codec.SortedMap<SoundSource> }
+
+pub fn SoundSources.none() -> SoundSources { SoundSources { list: pe_codec.SortedMap.new<SoundSource>() } }
+
+fn SoundSources.of_project(p: Project) -> SoundSources {
+    match p.game.play { .Some(play) => SoundSources.read(play.audio_json, p.assets), .None => SoundSources.none() }
+}
+
+/// From the sound settings of a project and its files
+fn SoundSources.read(audio_json: str, assets: pe_codec.SortedMap<Asset>) -> SoundSources {
+    let out = SoundSources.none()
+    let audio = match json_parse(audio_json) { .Ok(v) => move v, .Err(_) => return out }
+    // A graph makes its sound itself, at 48000 frames a second.
+    let graphs = audio.get_view("graphs")
+    if graphs is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { out.add_graph(keys[i], values[i], 1.0f64) }
+    }
+    let .Some(.Object { keys: cues, values: rows }) = audio.get_view("cues") else { return out }
+    for i in 0u64..cues.len() {
+        let speed = sound_field_number(rows[i], "pitch") ?? 1.0f64
+        if rows[i].get_view("graph") is .Some(.Str { value }) && graphs is .Some(all) && all.get_view(value) is .Some(g) {
+            out.add_graph(cues[i], g, speed)
+        }
+        if rows[i].get_view("file") is .Some(.Str { value }) && assets.get_view(value) is .Some(a) && a.format == "wav" {
+            out.add_file(cues[i], a.settings, speed)
+        }
+    }
+    out
+}
+
+/// How long the recording of a cue is, if it can play under a name
+pub fn SoundSources.source(s: SoundSources, cue: str) -> Option<SoundSource> {
+    let .Some(source) = s.list.get_view(cue) else { return .None }
+    .Some(SoundSource { rate: source.rate, frames: source.frames, speed: source.speed })
+}
+
+fn SoundSources.clone_sources(s: SoundSources) -> SoundSources {
+    let out = SoundSources { list: pe_codec.SortedMap.with_capacity<SoundSource>(s.list.len()) }
+    for i in 0u64..s.list.len() {
+        let cue = s.list.keys_view()[i]
+        if s.source(cue) is .Some(source) { let _ = out.list.insert(cue.clone(), source) }
+    }
+    out
+}
+
+priv fn sound_field_number(v: std.json.Value, name: str) -> Option<f64> {
+    match v.get_view(name) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+priv fn SoundSources.add_graph(mut s: SoundSources, cue: str, graph: std.json.Value, speed: f64) {
+    let .Some(seconds) = sound_field_number(graph, "duration") else { return }
+    let frames = std.f32.round(seconds.to_f32() * 48000.0f32)
+    if frames >= 1.0f32 && frames < 4294967000.0f32 {
+        let _ = s.list.insert(cue.clone(), SoundSource { rate: 48000u32, frames: frames.to_u32(), speed })
+    }
+}
+
+/// `settings` say how the file was brought in: whole, or to be read while it plays.
+priv fn SoundSources.add_file(mut s: SoundSources, cue: str, settings: str, speed: f64) {
+    let own = match json_parse(settings) { .Ok(v) => move v, .Err(_) => return }
+    let is_whole = own.get_view("pcm") is .Some(.Object { .. })
+    let .Some(facts) = own.get_view(if is_whole { "pcm" } else { "stream" }) else { return }
+    let rate = sound_field_number(facts, "sampleRate") ?? 0.0f64
+    let frames = sound_field_number(facts, "frames") ?? 0.0f64
+    if rate != std.f64.floor(rate) || frames != std.f64.floor(frames) || !(rate >= 8000.0f64 && rate <= 96000.0f64) { return }
+    let most = if is_whole { 180.0f64 * rate } else { 4294967295.0f64 }
+    if frames >= 1.0f64 && frames <= most {
+        let _ = s.list.insert(cue.clone(), SoundSource { rate: rate.to_u32(), frames: frames.to_u32(), speed })
+    }
+}
+
+/// A named sound and where it is after `tick`
+pub struct SoundCursor {
+    /// Its name
+    pub instance: str
+    pub cue: str
+    /// Counts the starts of all named sounds, and the changes of this one.
+    pub generation: u32
+    pub revision: u32
+    pub tick: u32
+    /// Where it is in the recording: whole frames, and `SOUND_PARTS` of one
+    pub source_sample: u32
+    pub sample_remainder: u32
+    pub source_rate: u32
+    pub frames: u32
+    /// How fast it goes, 1 for as it was recorded
+    pub rate: f64
+    pub looping: bool
+    pub status: SoundStatus
+    /// Whether the game stands still for sounds
+    pub frozen: bool
+    pub gain: f32
+    pub at: Option<[f32; 3]>
+    pub bus: Option<SoundBus>
+}
+
+fn SoundCursor.clone_cursor(c: SoundCursor) -> SoundCursor {
+    SoundCursor {
+        instance: c.instance.clone(), cue: c.cue.clone(), generation: c.generation, revision: c.revision, tick: c.tick
+        source_sample: c.source_sample, sample_remainder: c.sample_remainder, source_rate: c.source_rate, frames: c.frames
+        rate: c.rate, looping: c.looping, status: c.status, frozen: c.frozen, gain: c.gain, at: c.at, bus: c.bus
+    }
+}
+
+pub fn SoundCursor.is_playing(c: SoundCursor) -> bool { c.status == .Playing && !c.frozen }
+pub fn SoundCursor.is_over(c: SoundCursor) -> bool { c.status == .Ended || c.status == .Stopped }
+
+/// The fields of the state. What a script and a player see has its `f32` written as `f64`, as `main` does it.
+priv fn SoundCursor.push_fields(c: SoundCursor, seen: bool, mut jb: JsonBuf) {
+    jb.push_raw("{\"instance\":")
+    jb.push_str(c.instance)
+    jb.push_raw(",\"cue\":")
+    jb.push_str(c.cue)
+    jb.push_raw(",\"generation\":")
+    jb.push_u32(c.generation)
+    jb.push_raw(",\"revision\":")
+    jb.push_u32(c.revision)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(c.tick)
+    jb.push_raw(",\"sourceSample\":")
+    jb.push_u32(c.source_sample)
+    jb.push_raw(",\"sampleRemainder\":")
+    jb.push_u32(c.sample_remainder)
+    jb.push_raw(",\"sourceRate\":")
+    jb.push_u32(c.source_rate)
+    jb.push_raw(",\"frames\":")
+    jb.push_u32(c.frames)
+    jb.push_raw(",\"rate\":")
+    jb.push_f64(c.rate)
+    jb.push_raw(",\"loop\":")
+    jb.push_bool(c.looping)
+    jb.push_raw(",\"status\":")
+    jb.push_str(match c.status { .Playing => "playing", .Paused => "paused", .Ended => "ended", .Stopped => "stopped" })
+    jb.push_raw(",\"frozen\":")
+    jb.push_bool(c.frozen)
+    jb.push_raw(",\"gain\":")
+    if seen { jb.push_f64(c.gain.to_f64()) } else { jb.push_f32(c.gain) }
+    if c.at is .Some(p) {
+        jb.push_raw(",\"at\":")
+        if seen {
+            for i in 0u64..3u64 {
+                jb.push_raw(if i == 0u64 { "[" } else { "," })
+                jb.push_f64(p[i].to_f64())
+            }
+            jb.push_raw("]")
+        } else {
+            jb.push_f32_3(p)
+        }
+    }
+    if c.bus is .Some(b) {
+        jb.push_raw(",\"bus\":")
+        jb.push_str(b.name())
+    }
+}
+
+/// What a script and a player see of it
+fn SoundCursor.push_view(c: SoundCursor, mut jb: JsonBuf) {
+    c.push_fields(true, mut jb)
+    jb.push_raw(",\"playing\":")
+    jb.push_bool(c.is_playing())
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(c.is_over())
+    jb.push_raw(",\"paused\":")
+    jb.push_bool(c.status == .Paused || (c.frozen && !c.is_over()))
+    jb.push_raw(",\"sourceFraction\":")
+    jb.push_f64(c.fraction())
+    jb.push_raw("}")
+}
+
+/// The same as a text
+pub fn SoundCursor.seen_text(c: SoundCursor) -> str {
+    let jb = JsonBuf.with_capacity(400u64)
+    c.push_view(mut jb)
+    jb.into_str()
+}
+
+/// The part of a frame behind `source_sample`
+pub fn SoundCursor.fraction(c: SoundCursor) -> f64 { c.sample_remainder.to_f64() / SOUND_PARTS.to_f64() }
+
+/// What the log says about a change
+priv fn SoundCursor.packet(c: SoundCursor, action: SoundAction) -> str {
+    let jb = JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"action\":")
+    jb.push_str(action.name())
+    jb.push_raw(",\"cue\":")
+    jb.push_str(c.cue)
+    jb.push_raw(",\"cursor\":")
+    c.push_view(mut jb)
+    jb.push_raw("}")
+    jb.into_str()
+}
+
+priv fn SoundCursor.count_change(mut c: SoundCursor) -> Result<(), str> {
+    if c.revision == 4294967295u32 { return .Err("sound revision exhausted") }
+    c.revision += 1u32
+    .Ok(())
+}
+
+/// Goes on by one tick. The tick in which sounds stand still or go on again gives a packet.
+priv fn SoundCursor.advance(mut c: SoundCursor, tick: u32, frozen: bool) -> Result<Option<str>, str> {
+    let changed = c.frozen != frozen
+    c.tick = tick
+    // The way up to here comes first, as with a rest that a script asks for at this tick.
+    if c.is_playing() {
+        let speed = std.f64.round(c.rate * SOUND_SPEED_PARTS).to_u64()
+        let parts = c.sample_remainder.to_u64() + c.source_rate.to_u64() * speed
+        let sample = c.source_sample.to_u64() + parts / SOUND_PARTS.to_u64()
+        let end = c.frames.to_u64()
+        c.sample_remainder = (parts % SOUND_PARTS.to_u64()).to_u32()
+        if sample < end {
+            c.source_sample = sample.to_u32()
+        } else if c.looping {
+            c.source_sample = (sample % end).to_u32()
+        } else {
+            c.source_sample = c.frames
+            c.sample_remainder = 0u32
+            c.status = .Ended
+        }
+    }
+    c.frozen = frozen
+    if !changed || c.status != .Playing { return .Ok(.None) }
+    c.count_change()?
+    .Ok(.Some(c.packet(if frozen { SoundAction.Pause } else { SoundAction.Resume })))
+}
+
+/// One order of a script for a named sound
+priv struct NamedOrder {
+    instance: str
+    cue: Option<str>
+    action: SoundAction
+    source_sample: Option<u32>
+    looping: Option<bool>
+    rate: Option<f64>
+    gain: Option<f32>
+    bus: Option<SoundBus>
+    at: Option<[f32; 3]>
+}
+
+priv fn NamedOrder.read(move data: std.json.Value) -> Result<NamedOrder, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(move data, "sound instance", mut issues) else { return .Err("expected sound command") }
+    f.needs(["instance"])
+    let action = sound_action_named(f.text("action", "play"))
+    if action is .None { f.issue("action", "needs play, stop, pause, resume, seek or rate") }
+    let bus: Option<SoundBus> = .None
+    if f.maybe_text("bus") is .Some(name) {
+        bus = sound_bus_named(name)
+        if bus is .None { f.issue("bus", "needs music, ambient, effects, dialogue or ui") }
+    }
+    let rate: Option<f64> = .None
+    if f.maybe("rate") is .Some(v) {
+        rate = v.as_f64()
+        if rate is .None { f.issue("rate", "needs a number") }
+    }
+    let order = NamedOrder {
+        instance: f.text("instance", ""), cue: f.maybe_text("cue"), action: action ?? SoundAction.Play
+        source_sample: f.maybe_count_u32("sourceSample"), looping: f.maybe_flag("loop"), rate
+        gain: f.maybe_number("gain"), bus, at: f.maybe_triple("at")
+    }
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(move order)
+}
+
+/// A speed as the game counts it, in millionths
+priv fn sound_speed(x: f64) -> Result<f64, str> {
+    if !(x >= 0.22f64 && x <= 4.0f64) { return .Err("sound rate must be 0.22..4") }
+    .Ok(std.f64.round(x * SOUND_SPEED_PARTS) / SOUND_SPEED_PARTS)
+}
+
+/// Whether a sound or its cue may have this name. The number of a name is what a plugin knows it by.
+priv fn is_sound_name(id: str) -> bool {
+    valid_id(id) && pe_plugin.entity_key(id) != 0u32 && id != "constructor" && id != "prototype" && id != "__proto__"
+}
+
+priv fn SoundCursor.control(mut c: SoundCursor, order: NamedOrder) -> Result<(), str> {
+    if order.cue is .Some(cue) && cue != c.cue { return .Err("cue does not match this sound instance") }
+    if !(order.looping is .None) || !(order.gain is .None) || !(order.at is .None) || !(order.bus is .None) {
+        return .Err("loop, gain, position and bus are play options")
+    }
+    if (order.source_sample is .None) == (order.action == .Seek) || (order.rate is .None) == (order.action == .Rate) {
+        return .Err("seek needs sourceSample and rate needs rate")
+    }
+    let fits = match order.action {
+        .Stop => true
+        .Pause => c.status == .Playing
+        .Resume => c.status == .Paused
+        .Rate => !c.is_over()
+        .Seek => c.status != .Stopped
+        .Play => false
+    }
+    if !fits { return .Err("action invalid in this sound state") }
+    match order.action {
+        .Stop => { c.status = .Stopped }
+        .Pause => { c.status = .Paused }
+        .Resume => { c.status = .Playing }
+        .Rate => { c.rate = sound_speed(order.rate ?? 0.0f64)? }
+        .Seek => {
+            let place = order.source_sample ?? 0u32
+            if place >= c.frames { return .Err("seek outside the sound source") }
+            c.source_sample = place
+            c.sample_remainder = 0u32
+            if c.status == .Ended { c.status = .Playing }
+        }
+        .Play => {}
+    }
+    c.count_change()
+}
+
+/// All named sounds of a game
+pub struct SoundTransport {
+    /// How many were started so far
+    serial: u32
+    /// In the order of their names
+    voices: Vec<SoundCursor>
+}
+
+pub fn SoundTransport.new() -> SoundTransport { SoundTransport { serial: 0u32, voices: Vec.new<SoundCursor>() } }
+
+fn SoundTransport.clone_transport(t: SoundTransport) -> SoundTransport {
+    let voices = Vec.with_capacity<SoundCursor>(t.voices.len())
+    for i in 0u64..t.voices.len() { voices.push(t.voices[i].clone_cursor()) }
+    SoundTransport { serial: t.serial, voices: move voices }
+}
+
+pub fn SoundTransport.is_empty(t: SoundTransport) -> bool { t.voices.is_empty() }
+
+/// The sounds in the order of their names, also those that are over
+pub fn SoundTransport.cursors(t: SoundTransport) -> [SoundCursor] { t.voices.view_of() }
+
+/// Where a name stands, or where it belongs
+priv fn SoundTransport.place(t: SoundTransport, name: str) -> (bool, u64) {
+    let lo = 0u64
+    let hi = t.voices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(t.voices[mid].instance, name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+/// The text of the state
+fn SoundTransport.push_state(t: SoundTransport, mut jb: JsonBuf) {
+    jb.push_raw("{\"serial\":")
+    jb.push_u32(t.serial)
+    jb.push_raw(",\"voices\":{")
+    for i in 0u64..t.voices.len() {
+        if i > 0u64 { jb.push_raw(",") }
+        jb.push_key(t.voices[i].instance)
+        t.voices[i].push_fields(false, mut jb)
+        jb.push_raw("}")
+    }
+    jb.push_raw("}}")
+}
+
+/// What a script and a player see (`soundCursors`): an object with every sound by its name
+pub fn SoundTransport.view_json(t: SoundTransport) -> str {
+    let jb = JsonBuf.with_capacity(16u64 + t.voices.len() * 400u64)
+    jb.push_raw("{")
+    for i in 0u64..t.voices.len() {
+        if i > 0u64 { jb.push_raw(",") }
+        jb.push_key(t.voices[i].instance)
+        t.voices[i].push_view(mut jb)
+    }
+    jb.push_raw("}")
+    jb.into_str()
+}
+
+/// Lets all go on by one tick. `frozen` holds them where they are.
+fn SoundTransport.advance(mut t: SoundTransport, tick: u32, frozen: bool, mut events: Vec<SimEvent>) -> Result<(), str> {
+    for i in 0u64..t.voices.len() {
+        let news = t.voices[i].advance(tick, frozen)?
+        if news is .Some(packet) { events.push(SimEvent.new(tick, "audio", packet)) }
+    }
+    .Ok(())
+}
+
+/// Carries out an order with an `instance`, and gives what the log says about it.
+fn SoundTransport.command(mut t: SoundTransport, sources: SoundSources, tick: u32, move data: std.json.Value) -> Result<str, str> {
+    let order = NamedOrder.read(move data)?
+    if !is_sound_name(order.instance) { return .Err("sound requires a valid instance ID") }
+    let (known, at) = t.place(order.instance)
+    if order.action != .Play {
+        if !known { return .Err("unknown sound instance ${order.instance}") }
+        t.voices[at].control(order)?
+        return .Ok(t.voices[at].packet(order.action))
+    }
+    let cue = match order.cue { .Some(name) => name.clone(), .None => "" }
+    if !is_sound_name(cue) { return .Err("play requires a cue ID") }
+    let .Some(source) = sources.source(cue) else {
+        return .Err("${cue}: tracked play requires an audio graph or a WAV cue with imported source metadata")
+    }
+    let rate = sound_speed(order.rate ?? source.speed)?
+    let gain = order.gain ?? 1.0f32
+    let sample = order.source_sample ?? 0u32
+    if sample >= source.frames { return .Err("play outside the sound source") }
+    let right = gain >= 0.0f32 && gain <= 3.0f32
+    if order.at is .Some(p) {
+        for i in 0u64..3u64 { if !(p[i] >= -100000.0f32 && p[i] <= 100000.0f32) { right = false } }
+    }
+    if !right { return .Err("invalid sound position or gain") }
+    let (own, kind) = (pe_plugin.entity_key(order.instance), pe_plugin.entity_key(cue))
+    for i in 0u64..t.voices.len() {
+        let v = t.voices[i]
+        if (v.instance != order.instance && pe_plugin.entity_key(v.instance) == own)
+            || (v.cue != cue && pe_plugin.entity_key(v.cue) == kind) {
+            return .Err("sound instance or cue token collision")
+        }
+    }
+    if t.serial == 4294967295u32 { return .Err("sound generation exhausted") }
+    if !known && t.voices.len() >= MAX_NAMED_SOUNDS { t.forget_oldest() }
+    t.serial += 1u32
+    let row = SoundCursor {
+        instance: order.instance.clone(), cue: cue.clone(), generation: t.serial, revision: 1u32, tick, source_sample: sample
+        sample_remainder: 0u32, source_rate: source.rate, frames: source.frames, rate, looping: order.looping ?? false
+        status: .Playing, frozen: false, gain, at: order.at, bus: order.bus
+    }
+    let packet = row.packet(.Play)
+    t.put(move row)
+    .Ok(move packet)
+}
+
+/// Takes the oldest sound that is over out of the list.
+priv fn SoundTransport.forget_oldest(mut t: SoundTransport) {
+    let oldest: Option<u64> = .None
+    for i in 0u64..t.voices.len() {
+        if !t.voices[i].is_over() { continue }
+        let older = match oldest { .Some(o) => t.voices[i].generation < t.voices[o].generation, .None => true }
+        if older { oldest = .Some(i) }
+    }
+    let .Some(from) = oldest else { return }
+    let last = t.voices.len() - 1u64
+    for i in from..last { t.voices.swap(i, i + 1u64) }
+    t.voices.truncate(last)
+}
+
+priv fn SoundTransport.put(mut t: SoundTransport, move row: SoundCursor) {
+    let (known, at) = t.place(row.instance)
+    if known {
+        t.voices[at] = move row
+        return
+    }
+    let k = t.voices.len()
+    t.voices.push(move row)
+    while k > at {
+        t.voices.swap(k - 1u64, k)
+        k -= 1u64
+    }
+}

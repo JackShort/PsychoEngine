@@ -14,6 +14,9 @@ pub struct Play {
     pub controls: ControlPlan
     /// Where people can walk, as `main` writes it. The run makes a mesh of it (`walk_ground.blood`).
     pub navigation_json: Option<str> = .None
+    /// What the game sounds like, as an object in JSON. The players read it (`sound.SoundPlan`), the game only
+    /// how long each sound is.
+    pub audio_json: str = "{}"
 }
 
 pub fn Play.default() -> Play {
@@ -27,6 +30,7 @@ pub fn Play.clone_play(p: Play) -> Play {
         levels: match p.levels { .Some(l) => .Some(l.clone_plan()), .None => .None }
         controls: p.controls.clone_plan()
         navigation_json: match p.navigation_json { .Some(text) => .Some(text.clone()), .None => .None }
+        audio_json: p.audio_json.clone()
     }
 }
 
@@ -45,6 +49,13 @@ fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
         if PhysicsConfig.from_json(move v, "${f.path}.physics", mut f.found) is .Some(c) { p.physics = move c }
     }
     if f.object("controls") is .Some(c) { p.controls = read_controls(move c, mut f.found) }
+    if f.maybe("audio") is .Some(v) {
+        let path = "${f.path}.audio"
+        let jb = JsonBuf.with_capacity(256u64)
+        push_value(mut jb, v, path, mut f.found)
+        p.audio_json = jb.into_str()
+        check_audio(v, path, mut f.found)
+    }
     if f.object("levels") is .Some(l) {
         // A picture of the project needs to know who belongs to the level that begins
         p.levels = .Some(read_level_plan(move l, mut f.found))
@@ -62,8 +73,42 @@ fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
     for name in ["npc", "sdk", "actorView", "network"] {
         if f.maybe(name) is .Some(_) { f.issue(name, "this version cannot read it yet") }
     }
-    f.end(["ui", "audio", "params", "triggers", "animation", "sequences"], mut issues)
+    f.end(["ui", "params", "triggers", "animation", "sequences"], mut issues)
     p
+}
+
+/// What of the sound settings the game itself has to know. A player looks at the rest.
+priv fn check_audio(audio: std.json.Value, path: str, mut issues: Vec<Issue>) {
+    if !audio.is_object() {
+        issues.push(Issue { path: path.clone(), message: "needs an object" })
+        return
+    }
+    if audio.get_view("voiceLimits") is .Some(limits) {
+        if limits is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let n = values[i].as_f64() ?? 0.0f64
+                if keys[i] != "tracked" && keys[i] != "active" {
+                    issues.push(Issue { path: "${path}.voiceLimits.${keys[i]}", message: "unknown field" })
+                } else if !(n >= 1.0f64 && n <= 4096.0f64 && n == std.f64.floor(n)) {
+                    issues.push(Issue { path: "${path}.voiceLimits.${keys[i]}", message: "needs a whole number from 1 to 4096" })
+                }
+            }
+        } else {
+            issues.push(Issue { path: "${path}.voiceLimits", message: "needs an object" })
+        }
+    }
+    // The state of a game counts what these did last.
+    for name in ["soundEvents", "parameters"] {
+        if audio.get_view(name) is .Some(v) && !empty_value(v) {
+            issues.push(Issue { path: "${path}.${name}", message: "this version cannot play it yet" })
+        }
+    }
+    let .Some(.Object { keys, values }) = audio.get_view("graphs") else { return }
+    for i in 0u64..keys.len() {
+        if values[i].get_view("continuous") is .Some(.Bool { value: true }) {
+            issues.push(Issue { path: "${path}.graphs.${keys[i]}.continuous", message: "this version cannot play it yet" })
+        }
+    }
 }
 
 /// Writes a value as `main` does: members stay in the order of the file, and numbers get its form.
