@@ -469,3 +469,48 @@ test "a full list keeps the nearest lamps and dims the last" {
     for n in lamps.names { if n.mode == .Map { maps += 1u64 } }
     assert maps == last.len()
 }
+
+test "the card gets the table of every lamp behind walls once" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let place = 100u64
+    let lists = k.buffer(.Rest, "lists", (place + REACH_MOST * REACH_WORDS) * 4u64, gpu.BUF_STORAGE)?
+    let (f, lamps, out, card) = (Flight.new(1u32), flight_lamps(), ReachTables.new(), Vec.new<u8>())
+    let twin = flight_lamps()
+    let marked = 0u64
+    for tick in 0u32..30u32 {
+        f.step()
+        for all in [true, false] {
+            let _ = f.far(mut lamps)
+            let _ = f.look(mut lamps, f.eye(), all)
+            let _ = f.far(mut twin)
+            let _ = f.look(mut twin, f.eye(), all)
+        }
+        let frame = FrameBlock.new()
+        let slots = [0u32; 1024]
+        for i in 0u64..CLUSTER_MAX_LAMPS {
+            slots[i] = (i.to_u32() % 3u32) << 24u32 | 7u32
+            frame.word(lamp_slot_at(i), slots[i])
+        }
+        let from = k.dev.stream.cmds.len()
+        lamps.enter_tables(mut k, mut frame, mut out, lists, place)?
+        written_to(k, lists, from, mut card)
+        let same = ReachTables.new()
+        twin.bind_tables(mut slots, mut same)
+        assert same.rows == out.rows && same.written == out.written
+        for i in 0u64..CLUSTER_MAX_LAMPS {
+            let at = lamp_slot_at(i)
+            for b in 0u64..4u64 { assert frame.bytes[at + b] == ((slots[i] >> (b * 8u64).to_u32()) & 255u32).to_u8() }
+        }
+        assert frame.bytes[OFF_FRAME_SHADOW_BOOK + 12u64] == 100u8
+        for i in 0u64..same.written.len() {
+            let to = (place + same.written[i].to_u64() * REACH_WORDS) * 4u64
+            for j in 0u64..REACH_WORDS {
+                let word: Vec<u8> = []
+                push_word(mut word, same.words[i * REACH_WORDS + j])
+                assert card.view_of()[to + j * 4u64..to + j * 4u64 + 4u64] == word.view_of()
+            }
+        }
+        marked = std.num.max(marked, same.rows.len())
+    }
+    assert marked > 100u64
+}

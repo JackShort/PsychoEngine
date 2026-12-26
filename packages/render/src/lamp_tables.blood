@@ -1,0 +1,30 @@
+/// Brings the tables of lamps that shine from behind the walls of their cells to the card.
+namespace pe_render
+
+/// Enters into a frame which lamps have a table, and sends those that are new to the card. It comes
+/// after `LampShadows.prepare`, which fills the words that this changes. `lists` is the buffer with
+/// the lamps of every cell. The tables begin at its word `place` and take `REACH_MOST` times
+/// `REACH_WORDS` words. Only a streamed project needs them.
+pub fn SceneLamps.enter_tables(mut l: SceneLamps, mut k: Keeper, mut f: FrameBlock, mut out: ReachTables, lists: pe_gpu_abi.Buffer, place: u64) fails { pe_gpu_abi.AbiError } {
+    f.word(OFF_FRAME_SHADOW_BOOK + 12u64, place.to_u32())
+    let slots = [0u32; 1024]
+    for i in 0u64..CLUSTER_MAX_LAMPS { slots[i] = slot_word(f, i) }
+    l.bind_tables(mut slots, mut out)
+    let first = l.first_of_cells()
+    for row in out.rows {
+        let i = first + row.to_u64()
+        if i < CLUSTER_MAX_LAMPS { f.word(lamp_slot_at(i), slots[i]) }
+    }
+    if out.written.is_empty() { return }
+    let size = REACH_WORDS * 4u64
+    let bytes = Vec.with_capacity<u8>(out.words.len() * 4u64)
+    for w in out.words { push_word(mut bytes, w) }
+    for i in 0u64..out.written.len() {
+        k.dev.queue_write_buffer(lists, ((place + out.written[i].to_u64() * REACH_WORDS) * 4u64).to_u32(), bytes.view_of()[i * size..(i + 1u64) * size])?
+    }
+}
+
+priv fn slot_word(f: FrameBlock, lamp: u64) -> u32 {
+    let at = lamp_slot_at(lamp)
+    f.bytes[at].to_u32() | (f.bytes[at + 1u64].to_u32() << 8u32) | (f.bytes[at + 2u64].to_u32() << 16u32) | (f.bytes[at + 3u64].to_u32() << 24u32)
+}
