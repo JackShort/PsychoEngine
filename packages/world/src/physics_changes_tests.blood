@@ -278,3 +278,54 @@ test "what an impulse throws too fast goes on at the limit, and all numbers are 
     assert text.contains("\"velocity\":[0.14285715,0.14285715,-0.071428575],\"angularVelocity\":[0.0,0.0,0.0]")
     assert w.digest_u64() == digest_prefix_u64("b89d51476cd04e00")
 }
+
+/// A deck that turns, and a crate on it that must not turn by itself.
+priv fn stiff_rider() -> Physics {
+    let w = Physics.default()
+    let deck = Body.default()
+    deck.kind = .Kinematic
+    deck.shape = .Box { half_extents: [4.0f32, 0.25f32, 4.0f32] }
+    deck.angular_velocity = [0.0f32, 0.5f32, 0.0f32]
+    let _ = w.insert("deck", deck, [0.0f32, 5.0f32, 0.0f32], UPRIGHT)
+    let crate = Body.default()
+    crate.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    crate.lock_rotation = true
+    crate.can_sleep = false
+    crate.frame = .Some("deck")
+    let _ = w.insert("crate", crate, [2.0f32, 5.75f32, 0.0f32], UPRIGHT)
+    w
+}
+
+/// `main` ends the first tick of this with "locked bodies cannot spin". Its solver gives the crate the
+/// spin of the deck (`solver.rs:1871`), as it has to, and when the tick ends it checks that spin as if
+/// it were the crate's own (`solver.rs:613`). The spin of a rider only says something against its frame.
+test "a body that cannot turn by itself turns with the ship it rides on" {
+    let w = stiff_rider()
+    let ground = Terrain.default()
+    for _ in 0u64..60u64 {
+        assert w.step(ground, -1000.0f32) is .Ok(_)
+        // Its spin is that of the deck, so its own is 0
+        assert w.entries[0u64].id == "crate"
+        assert w.entries[0u64].pose.angular_velocity == w.entries[1u64].pose.angular_velocity
+    }
+    let turned = w.entries[0u64].pose.rotation
+    // Half a radian per second, for one second
+    assert std.f32.abs(turned[1u64] - 0.24740396f32) < 0.00001f32
+    assert std.f32.abs(turned[3u64] - 0.9689124f32) < 0.00001f32
+    // It may get another mass there, also with its momentum
+    let m = MassProperties.default()
+    m.mass = .Some(3.0f32)
+    assert w.apply("crate", .MassProperties { patch: m }) is .Ok(_)
+    m.mass = .Some(4.0f32)
+    m.keep = .Momentum
+    assert w.apply("crate", .MassProperties { patch: m }) is .Ok(_)
+    assert w.entries[0u64].pose.angular_velocity == w.entries[1u64].pose.angular_velocity
+    // A spin of its own is still refused
+    assert w.apply("crate", .AngularVelocity { w: [0.0f32, 0.5f32, 0.0f32] }) is .Err(_)
+
+    // It leaves the deck and keeps the way it faces
+    assert w.apply("crate", .Frame { frame: .None }) is .Ok(_)
+    for _ in 0u64..5u64 { assert w.step(ground, -1000.0f32) is .Ok(_) }
+    assert w.entries[0u64].pose.angular_velocity == [0.0f32, 0.0f32, 0.0f32]
+    assert std.f32.abs(w.entries[0u64].pose.rotation[1u64] - 0.24740396f32) < 0.00001f32
+}

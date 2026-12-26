@@ -3355,6 +3355,8 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             .None => .None
         }
         let is_dyn = e.body.kind is .Dynamic
+        // A locked body turns only with what it rides on. Off board nothing could brake its spin
+        let stiff = is_dyn && e.body.lock_rotation && (frame_idx is .None)
         let moments = if is_dyn && !e.body.lock_rotation { e.moments } else { pe_math.DVec3.zero() }
         let inv_i = if !dvec3_is_zero(moments) { inv_inertia_world(q, moments, e.principal) } else { pe_math.DMat3.zero() }
         let com = vec3_d(e.body.center_of_mass)
@@ -3379,7 +3381,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             lock_rotation: e.body.lock_rotation, can_sleep: e.body.can_sleep, buoyancy: e.body.buoyancy
             com: com, inertia_orientation: e.principal
             surface: .None
-            p: p.add(q.mul_vec3(com)), q: q, v: v, w: av
+            p: p.add(q.mul_vec3(com)), q: q, v: v, w: if stiff { pe_math.DVec3.zero() } else { av }
             force: vec3_d(e.force), torque: vec3_d(e.torque)
             mass_inv: if is_dyn { 1.0 / e.body.mass.to_f64() } else { 0.0 }
             moments: moments, inverse: inv_i
@@ -3437,7 +3439,9 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                     }
                     let v_f_now = fv.add(fw.cross(bodies[i].p.sub(fp)))
                     bodies[i].v = v_f_now.add(v_rel)
-                    bodies[i].w = fw.add(w_rel)
+                    // Aboard a locked body has no spin of its own. `main` ends the tick with an error as soon
+                    // as the frame turns, since its check takes the spin of the frame for the body's
+                    bodies[i].w = if bodies[i].lock_rotation { fw } else { fw.add(w_rel) }
                 }
             }
         }
