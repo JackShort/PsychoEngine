@@ -32,7 +32,9 @@ Configure `--root` and `--grants` on the daemon. A client that passes `--socket`
 
 Anything else gets 403, or 415 for the wrong type of body, and nothing is done.
 
-**The token** is new for each start. The first line that `pe serve` prints holds it as `token`. Keep that line to yourself: with the token a program can do everything that the service may. No answer of the service contains it. With `--quiet` nothing is printed, so the service then only gives out files and its state.
+**The token** is new for each start. The first line that `pe serve` prints holds it as `token`. Keep that line to yourself: with the token a program can do everything that the service may. With `--quiet` nothing is printed.
+
+**The page at `/` gets it too**, as `<meta name="pe-token">`, and no other answer does. Its scripts read it from there and send it with their commands. Another website can neither read that page nor show it in a frame. A program on the same computer can read it, so the token keeps out websites, not the programs and users of that computer.
 
 ```sh
 curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"api":1,"id":1,"op":"daemon.status","args":{}}'

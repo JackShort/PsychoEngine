@@ -43,6 +43,7 @@ function ask(port,first,headers={},body=''){
 test('only who has the token gives commands to the service',{timeout:120_000},async t=>{
   const folder=await fs.mkdtemp(path.join(os.tmpdir(),'pe-web-'))
   await fs.writeFile(path.join(folder,'hello.txt'),'hello')
+  await fs.writeFile(path.join(folder,'index.html'),'<!doctype html>\n<title>A game</title>')
   const {child,line,ended}=await start(folder)
   try{
     const {port,token}=line,host='127.0.0.1:'+port
@@ -64,6 +65,16 @@ test('only who has the token gives commands to the service',{timeout:120_000},as
       assert.equal(file.status,200);assert.ok(file.text.endsWith('hello'))
       const r=await ask(port,'GET /api/status',{Host:host})
       assert.equal(r.status,200);assert.ok(!r.text.includes(token))
+    })
+    await t.test('the page at the root holds the token, the same file by its name does not',async()=>{
+      const r=await ask(port,'GET /',{Host:host})
+      assert.equal(r.status,200)
+      assert.ok(r.text.endsWith(`<!doctype html><meta name="pe-token" content="${token}">\n<title>A game</title>`),r.text)
+      assert.match(r.text,/frame-ancestors 'self'/)
+      const file=await ask(port,'GET /index.html',{Host:host})
+      assert.equal(file.status,200);assert.ok(!file.text.includes(token))
+      const foreign=await ask(port,'GET /',{Host:'evil.example:'+port})
+      assert.equal(foreign.status,403);assert.ok(!foreign.text.includes(token))
     })
     await t.test('whoever lacks one thing cannot end the service',async()=>{
       const cases={
