@@ -1,0 +1,353 @@
+/// The running games of a service: which there are, what was asked of them, and what came of it.
+/// Whoever holds the processes and connections (`targets/pe/src/live_host.blood`) looks in here for
+/// what to do and tells what happened. Nothing here waits or calls the system.
+///
+/// A command cannot wait for a game, as the service does everything one after another. So it leaves a
+/// question and its number in `asked`. The service then keeps the request of the client unread, goes
+/// on, and hands it in once more with that number in `given` when `has_answer` says so.
+namespace engine
+
+/// How many games run at once.
+pub const MOST_LIVE_GAMES: u64 = 4u64
+
+/// How long a player may take until the project runs. A large one is built first.
+pub const LIVE_START_S: u64 = 120u64
+
+/// How long a question waits for its answer.
+pub const LIVE_ANSWER_S: u64 = 30u64
+
+/// How long a game runs that nobody asks for anything.
+pub const LIVE_IDLE_S: u64 = 1800u64
+
+/// How many ended games are kept, so that whoever asks for one hears why it ended.
+priv const KEPT_ENDED_GAMES: u64 = 16u64
+
+priv const SECOND_IN_NS: u64 = 1000000000u64
+
+/// The longest line between the service and a player, on both sides.
+pub const LONGEST_LIVE_LINE: u64 = 67108864u64
+
+/// The `id` of the message that starts a game. Those of questions are numbers.
+priv const START_ID: str = "start"
+
+@derive(Copy, Eq, Show)
+pub enum LiveState {
+    Starting
+    Running
+    Ended
+}
+
+pub struct LiveGameRecord {
+    pub id: str
+    /// The session that opened it.
+    pub session: str
+    pub revision: str
+    pub state: LiveState
+    /// Why it ended.
+    pub why: Option<EngineFault>
+    /// Of its process, 0 before there is one.
+    pub pid: u32
+    /// Messages that the player has not been sent yet, the oldest first.
+    pub outbox: Vec<str>
+    /// Its request key. Empty for one that never ran, so that the same request may try again.
+    key: str
+    request: str
+    /// Somebody takes care of its process.
+    priv taken: bool
+    priv start_by_ns: u64
+    /// When it ends if nobody asks for anything until then.
+    priv idle_at_ns: u64
+}
+
+priv struct LiveQuestion {
+    number: u64
+    game: str
+    /// It waits for the start and not for an answer of its own.
+    start: bool
+    until_ns: u64
+    said: Option<str>
+    fault: Option<EngineFault>
+}
+
+/// A session that looks into a game.
+pub struct LiveAttachment {
+    pub id: str
+    pub game: str
+    pub session: str
+    pub open: bool
+    key: str
+    request: str
+}
+
+pub struct LiveGames {
+    /// Whether anybody starts players. Only a running service does.
+    pub has_host: bool
+    /// Whether the request that is being answered can be kept and handed in again.
+    pub may_wait: bool
+    pub asked: Option<u64>
+    pub given: Option<u64>
+    pub games: Vec<LiveGameRecord>
+    pub attachments: Vec<LiveAttachment>
+    priv questions: Vec<LiveQuestion>
+    priv next: u64
+}
+
+pub fn LiveGames.new() -> LiveGames {
+    LiveGames {
+        has_host: false
+        may_wait: false
+        asked: .None
+        given: .None
+        games: Vec.new<LiveGameRecord>()
+        attachments: Vec.new<LiveAttachment>()
+        questions: Vec.new<LiveQuestion>()
+        next: 1u64
+    }
+}
+
+/// The place of a game in `games`.
+pub fn LiveGames.place_of(l: LiveGames, id: str) -> Option<u64> {
+    for i in 0u64..l.games.len() { if l.games[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn LiveGames.place_of_key(l: LiveGames, key: str) -> Option<u64> {
+    for i in 0u64..l.games.len() { if l.games[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn LiveGames.count_running(l: LiveGames) -> u64 {
+    let n = 0u64
+    for i in 0u64..l.games.len() { if !(l.games[i].state is .Ended) { n += 1u64 } }
+    n
+}
+
+fn LiveGames.next_number(mut l: LiveGames) -> u64 {
+    let n = l.next
+    l.next += 1u64
+    n
+}
+
+/// An ID that no other service gives: a client may still know one of the service before.
+priv fn live_id(kind: str, seed: str, number: u64) -> str {
+    "${kind}_${short_digest(pe_codec.digest_str("${seed}:${kind}:${number}"), 24u64)}"
+}
+
+/// Takes in a game that has to be started with this message. Returns its place.
+fn LiveGames.add_game(mut l: LiveGames, seed: str, session: str, revision: str, key: str, request: str, move message: str, now_ns: u64) -> u64 {
+    l.drop_old_games()
+    let outbox = Vec.new<str>()
+    outbox.push(move message)
+    let id = live_id("live", seed, l.next_number())
+    l.games.push(LiveGameRecord {
+        id: move id
+        session: session.clone()
+        revision: revision.clone()
+        state: .Starting
+        why: .None
+        pid: 0u32
+        outbox: move outbox
+        key: key.clone()
+        request: request.clone()
+        taken: false
+        start_by_ns: now_ns + LIVE_START_S * SECOND_IN_NS
+        idle_at_ns: now_ns + LIVE_IDLE_S * SECOND_IN_NS
+    })
+    l.games.len() - 1u64
+}
+
+priv fn LiveGames.drop_old_games(mut l: LiveGames) {
+    while l.games.len() - l.count_running() >= KEPT_ENDED_GAMES {
+        let at = 0u64
+        while !(l.games[at].state is .Ended) { at += 1u64 }
+        let id = l.games[at].id.clone()
+        let _ = l.games.remove(at) catch { _ => return }
+        let i = 0u64
+        while i < l.attachments.len() {
+            if l.attachments[i].game == id { let _ = l.attachments.remove(i) catch { _ => return } } else { i += 1u64 }
+        }
+    }
+}
+
+/// Leaves a question. The answer to the command is this fault, which nobody gets to see: the service
+/// keeps the request instead.
+fn LiveGames.wait_for(mut l: LiveGames, game: str, start: bool, now_ns: u64) -> EngineFault {
+    let number = l.next_number()
+    l.questions.push(LiveQuestion {
+        number
+        game: game.clone()
+        start
+        // A start ends with the limit of its game
+        until_ns: if start { std.u64.MAX } else { now_ns + LIVE_ANSWER_S * SECOND_IN_NS }
+        said: .None
+        fault: .None
+    })
+    l.asked = .Some(number)
+    EngineFault.new("live_waits", "The game has not answered yet")
+}
+
+/// Asks a running game something. `rest` is what the message has beside its ID.
+fn LiveGames.ask_game(mut l: LiveGames, at: u64, rest: str, now_ns: u64) -> EngineFault {
+    let id = l.games[at].id.clone()
+    l.games[at].idle_at_ns = now_ns + LIVE_IDLE_S * SECOND_IN_NS
+    let waits = l.wait_for(id, false, now_ns)
+    if l.asked is .Some(number) { l.games[at].outbox.push("{\"id\":\"${number}\",${rest}}") }
+    waits
+}
+
+pub fn LiveGames.has_answer(l: LiveGames, number: u64) -> bool {
+    for i in 0u64..l.questions.len() {
+        if l.questions[i].number == number { return (l.questions[i].said is .Some(_)) || (l.questions[i].fault is .Some(_)) }
+    }
+    // One that nobody knows must not wait for ever
+    true
+}
+
+/// The answer to a question, which is done with now. There is none if the client has hung up.
+fn LiveGames.take_answer(mut l: LiveGames, number: u64) -> Result<str, EngineFault> {
+    for i in 0u64..l.questions.len() {
+        if l.questions[i].number != number { continue }
+        let q = l.questions.remove(i) catch { _ => break }
+        if q.fault is .Some(f) { return .Err(f.clone_fault()) }
+        if q.said is .Some(text) { return .Ok(text.clone()) }
+        break
+    }
+    .Err(EngineFault.new("live_not_waited", "The connection ended before the game had answered"))
+}
+
+pub fn LiveGames.forget(mut l: LiveGames, number: u64) {
+    for i in 0u64..l.questions.len() {
+        if l.questions[i].number == number {
+            let _ = l.questions.remove(i) catch { _ => return }
+            return
+        }
+    }
+}
+
+/// The next game that needs a process. Each is given only once.
+pub fn LiveGames.next_start(mut l: LiveGames) -> Option<str> {
+    for i in 0u64..l.games.len() {
+        if l.games[i].taken || !(l.games[i].state is .Starting) { continue }
+        l.games[i].taken = true
+        return .Some(l.games[i].id.clone())
+    }
+    .None
+}
+
+/// A game has ended or must end. Whoever waits for it hears why. Only the first reason counts.
+pub fn LiveGames.end_game(mut l: LiveGames, id: str, why: EngineFault) {
+    let .Some(at) = l.place_of(id) else { return }
+    if l.games[at].state is .Ended { return }
+    if l.games[at].state is .Starting { l.games[at].key = "" }
+    l.games[at].state = .Ended
+    l.games[at].why = .Some(why.clone_fault())
+    l.games[at].outbox.clear()
+    for i in 0u64..l.questions.len() {
+        if l.questions[i].game == id && (l.questions[i].said is .None) && (l.questions[i].fault is .None) {
+            l.questions[i].fault = .Some(why.clone_fault())
+        }
+    }
+}
+
+/// A line from the player of a game.
+pub fn LiveGames.hear(mut l: LiveGames, id: str, line: str) {
+    let .Some(at) = l.place_of(id) else { return }
+    if l.games[at].state is .Ended { return }
+    let answer = match parse_json_obj(line) {
+        .Ok(v) => move v
+        .Err(_) => {
+            l.end_game(id, EngineFault.new("live_garbled", "The player sent something that is no answer, so the game was stopped"))
+            return
+        }
+    }
+    let to = match j_opt_str(answer, "id") { .Some(t) => t, .None => "" }
+    let said: Option<str> = if j_opt_bool(answer, "ok", false) { j_field_json(answer, "result") } else { .None }
+    if to == START_ID {
+        if said is .None {
+            l.end_game(id, fault_of_player(answer))
+            return
+        }
+        l.games[at].state = .Running
+    }
+    for i in 0u64..l.questions.len() {
+        let meant = l.questions[i].game == id && (if to == START_ID { l.questions[i].start } else { "${l.questions[i].number}" == to })
+        // One whose time was up has got its answer already
+        if !meant || (l.questions[i].fault is .Some(_)) { continue }
+        match said {
+            .Some(text) => { l.questions[i].said = .Some(text.clone()) }
+            .None => { l.questions[i].fault = .Some(fault_of_player(answer)) }
+        }
+    }
+}
+
+/// The error in the answer of a player. A project that cannot be played has the words of `run.start`.
+priv fn fault_of_player(answer: std.json.Value) -> EngineFault {
+    let .Some(error) = answer.get_view("error") else {
+        return EngineFault.new("live_garbled", "The player refused without a reason")
+    }
+    let code = match j_opt_str(error, "code") { .Some(c) => c, .None => "live_garbled" }
+    let stops = Vec.new<world.Issue>()
+    if error.get_view("issues") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            stops.push(world.Issue {
+                path: match j_opt_str(items[i], "path") { .Some(p) => p, .None => "" }
+                message: match j_opt_str(items[i], "message") { .Some(m) => m, .None => "" }
+            })
+        }
+    }
+    if code == "project_not_playable" && !stops.is_empty() { return not_playable(stops) }
+    EngineFault.new(code, match j_opt_str(error, "message") { .Some(m) => m, .None => "The player refused without a reason" })
+}
+
+/// Gives up on what has taken too long.
+pub fn LiveGames.expire(mut l: LiveGames, now_ns: u64) {
+    for i in 0u64..l.games.len() {
+        let id = l.games[i].id.clone()
+        if l.games[i].state is .Starting && now_ns >= l.games[i].start_by_ns {
+            l.end_game(id, EngineFault.new(
+                "live_start_timeout",
+                "The game was not ready after ${LIVE_START_S} seconds, so its player was stopped",
+            ))
+        } else if l.games[i].state is .Running && now_ns >= l.games[i].idle_at_ns {
+            l.end_game(id, EngineFault.new(
+                "live_idle",
+                "Nobody has asked this game for anything for ${LIVE_IDLE_S / 60u64} minutes, so it was stopped",
+            ))
+        }
+    }
+    for i in 0u64..l.questions.len() {
+        if now_ns < l.questions[i].until_ns || (l.questions[i].said is .Some(_)) || (l.questions[i].fault is .Some(_)) { continue }
+        l.questions[i].fault = .Some(EngineFault.new(
+            "live_no_answer",
+            "The game has not answered for ${LIVE_ANSWER_S} seconds. Its player still runs. Ask again, or end it with runtime.close",
+        ))
+    }
+}
+
+/// How long the service may sleep, at most `longest`, without giving up on something too late.
+pub fn LiveGames.may_sleep_ns(l: LiveGames, now_ns: u64, longest: u64) -> u64 {
+    let until = now_ns + longest
+    for i in 0u64..l.games.len() {
+        // Left by a request that was answered after the last look at the players
+        let is_new = l.games[i].state is .Starting && !l.games[i].taken
+        if is_new || (l.games[i].state is .Running && !l.games[i].outbox.is_empty()) { return 0u64 }
+        if l.games[i].state is .Starting { until = std.num.min(until, l.games[i].start_by_ns) }
+    }
+    for i in 0u64..l.questions.len() {
+        if (l.questions[i].said is .None) && (l.questions[i].fault is .None) { until = std.num.min(until, l.questions[i].until_ns) }
+    }
+    if until > now_ns { until - now_ns } else { 0u64 }
+}
+
+/// Why a game whose player is gone has ended. `exit` is none for one that hung up, went on and was
+/// stopped.
+pub fn live_end_fault(was_running: bool, exit: Option<std.sys.Exit>, log: LogTail) -> EngineFault {
+    let how = match exit { .Some(e) => "ended with ${exit_text(e)}", .None => "closed its connection and was stopped" }
+    let said = log.last_lines()
+    let words = if said.len() > 0u64 { "The last it wrote:\n${said}" } else { "It wrote nothing about the reason" }
+    if was_running {
+        EngineFault.new("live_ended", "The player of this game ${how}. ${words}")
+    } else {
+        EngineFault.new("live_start_failed", "The player ${how} before the game was ready. ${words}")
+    }
+}
