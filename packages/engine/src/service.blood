@@ -534,6 +534,9 @@ pub fn EngineService.call(
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
         if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        if !svc.jobs.has_worker {
+            return .Err(EngineFault.new("needs_service", "Nothing here works on jobs, so a build would never begin. Send build.create to a running pe serve that works on them"))
+        }
         let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
         let out = job.to_json()
         svc.store.save_receipt(svc.actor, op, key, rhash, out)
@@ -543,17 +546,19 @@ pub fn EngineService.call(
         return .Ok(svc.jobs.list_for_session_json(sid))
     }
     if op == "job.status" {
-        let jid = j_req_str(args, "id")?
-        let .Some(j) = svc.jobs.jobs.get_view(jid) else {
-            return .Err(EngineFault.new("unknown_job", "unknown job '${jid}'"))
-        }
-        return .Ok(j.to_json())
+        return .Ok(svc.jobs.job_of_session(sid, j_req_str(args, "job")?)?.to_json())
+    }
+    if op == "job.wait" {
+        // The state as it is now, which is also the answer when the time is up. Waiting is the work
+        // of the service: it asks again when the job has ended.
+        let _ = j_opt_u64(args, "timeoutMs", 0u64)?
+        return .Ok(svc.jobs.job_of_session(sid, j_req_str(args, "job")?)?.to_json())
     }
     if op == "job.cancel" {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
         if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let j = svc.jobs.cancel_job(sid, j_req_str(args, "id")?)?
+        let j = svc.jobs.cancel_job(sid, j_req_str(args, "job")?)?
         let out = j.to_json()
         svc.store.save_receipt(svc.actor, op, key, rhash, out)
         return .Ok(out)
