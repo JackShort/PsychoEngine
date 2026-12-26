@@ -1,0 +1,100 @@
+/// The card goes away while a game is played: its driver is replaced or restarts, a laptop changes to
+/// another card, or somebody pulls it out. The game stands still, the card is opened again in the same
+/// window, and the game goes on from the same tick (`recover` in `crates/desktop/src/runtime.rs`).
+///
+/// The lost card has to be closed first. Direct3D 12 gives a program no new device while it holds a lost
+/// one (`ffi/wgpu/native/tests/lost_card.rs`).
+namespace pe_player_desktop
+
+/// Losses further apart than that never add up, such as one each time a laptop sleeps.
+priv const LOSSES_SETTLE_NS: u64 = 60_000_000_000u64
+/// How long a card may stay away. A driver that is replaced takes some seconds.
+priv const CARD_RETURNS_NS: u64 = 30_000_000_000u64
+/// How often it is tried meanwhile
+priv const CARD_TRY_NS: u64 = 500_000_000u64
+
+struct CardLosses {
+    count: u32
+    last: Option<u64>
+}
+
+fn CardLosses.none() -> CardLosses { CardLosses { count: 0u32, last: .None } }
+
+/// Notes a loss. No means that it is the third with less than a minute between each two, so another try
+/// would not help.
+fn CardLosses.may_go_on(mut l: CardLosses, now: u64) -> bool {
+    let settled = match l.last { .Some(t) => now - t >= LOSSES_SETTLE_NS, .None => true }
+    if settled { l.count = 0u32 }
+    if l.count >= 2u32 { return false }
+    l.count += 1u32
+    l.last = .Some(now)
+    true
+}
+
+/// Why nothing can be drawn any more, or nothing as long as the card and its window are there. After a loss
+/// the library says so only with the next work, but the driver knows it at once.
+fn NativeGpuBackend.why_gone(b: NativeGpuBackend) -> Option<str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if b.wgpu_ctx == 0u64 { return .None }
+    let code: u32 = 0u32
+    if pe.ffi.wgpu.WgpuRaw.context_dx12_removed_reason(b.wgpu_ctx, mut code) == 0i32 && code != 0u32 {
+        return .Some(match pe.ffi.wgpu.dx12_removed_reason_text(code) { .Some(words) => words.clone(), .None => "Direct3D 12 says ${hex64(code.to_u64())}" })
+    }
+    if b.is_device_lost() || b.window_gone { .Some(last_words(b.wgpu_ctx)) } else { .None }
+}
+
+/// Whether there is no card, and the processor does its work
+fn NativeGpuBackend.is_imitated(b: NativeGpuBackend) -> bool needs { pe.ffi.wgpu.WgpuRaw } { kind_of_card(b.wgpu_ctx) == pe.ffi.wgpu.CARD_SOFTWARE }
+
+/// Opens the card in the window and prepares the opening picture for it. Also gives a line for each thing
+/// that is missing there.
+fn open_card(root: str, p: world.Project, window: GameWindow, memory_mib: Option<u32>, imitated_too: bool) -> Result<(NativeGpuBackend, GamePicture, Vec<str>), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let backend = NativeGpuBackend.open_surface(window.surface, memory_mib)?
+    if !imitated_too && backend.is_imitated() {
+        backend.close()
+        return .Err("there is only the processor to draw with")
+    }
+    let size = picture_size(window.seen)
+    let (picture, limits, lacks) = opening_picture(root, p, backend, size[0u64], size[1u64])
+    match move GamePicture.open(backend, move picture, limits) {
+        .Ok(shown) => .Ok((move backend, move shown, move lacks))
+        .Err(why) => {
+            backend.close()
+            .Err(why.clone())
+        }
+    }
+}
+
+enum CardAgain {
+    Open { backend: NativeGpuBackend, shown: GamePicture }
+    /// The player was closed meanwhile.
+    Leaves
+}
+
+/// Opens the card again, once the lost one is closed. The window hears its player between the tries.
+fn open_card_again(
+    root: str,
+    p: world.Project,
+    memory_mib: Option<u32>,
+    imitated_too: bool,
+    mut window: GameWindow,
+    mut devices: DeviceInput,
+    mut played: PlayedGame,
+    mut speaker: SoundOutput,
+) -> Result<CardAgain, str>
+needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let start = std.perf.now_ns()
+    let said = ""
+    while std.perf.now_ns() - start < CARD_RETURNS_NS {
+        match move open_card(root, p, window, memory_mib, imitated_too) {
+            .Ok((backend, shown, _)) => return .Ok(.Open { backend: move backend, shown: move shown })
+            .Err(why) => said = why.clone()
+        }
+        let next = std.perf.now_ns() + CARD_TRY_NS
+        while std.perf.now_ns() < next {
+            if !hear_window(20i32, false, mut window, mut devices, mut played, mut speaker) { return .Ok(.Leaves) }
+            window.look(std.perf.now_ns())
+        }
+    }
+    .Err(said)
+}
