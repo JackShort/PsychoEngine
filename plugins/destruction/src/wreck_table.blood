@@ -27,22 +27,6 @@ pub fn wreck_random(seed: u32, ax: i32, ay: i32, az: i32, lane: u32) -> f32 {
     (h >> 8u32).to_f32() / 16777216.0f32
 }
 
-/// Deterministic `f32` cube root (exact to <= 0.5 ULP via `f64` Halley/Newton refinement).
-@inline
-@deterministic
-pub fn f32_cbrt(x: f32) -> f32 {
-    if x == 0.0f32 { return 0.0f32 }
-    let neg = x < 0.0f32
-    let a = if neg { -x.to_f64() } else { x.to_f64() }
-    let y = std.f64.pow(a, 1.0f64 / 3.0f64)
-    if y > 0.0f64 {
-        y = (2.0f64 * y + a / (y * y)) / 3.0f64
-        y = (2.0f64 * y + a / (y * y)) / 3.0f64
-    }
-    let r = y.to_f32()
-    if neg { -r } else { r }
-}
-
 /// IEEE-754 total ordering for `f32` matching Rust `f32::total_cmp`.
 @inline
 @deterministic
@@ -66,101 +50,56 @@ pub fn Motion.still() -> Motion {
     Motion { t: [0.0f32, 0.0f32, 0.0f32], q: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
 }
 
+/// The length of `q` need not be 1.
 @deterministic
-pub fn Motion.from_f64(tx: f64, ty: f64, tz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> Motion {
-    let len = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    let (nx, ny, nz, nw) = if len > 1.0e-12f64 {
-        (qx / len, qy / len, qz / len, qw / len)
-    } else {
-        (0.0f64, 0.0f64, 0.0f64, 1.0f64)
-    }
-    Motion {
-        t: [tx.to_f32(), ty.to_f32(), tz.to_f32()]
-        q: [nx.to_f32(), ny.to_f32(), nz.to_f32(), nw.to_f32()]
-    }
+pub fn Motion.new(t: pe_math.DVec3, q: pe_math.DQuat) -> Motion {
+    Motion { t: t.as_vec3().to_array(), q: q.normalize().as_quat().to_array() }
 }
+
+/// The way of this motion. Its steps and those below are the ones of the Rust engine, down to the
+/// last bit, so that the same blow leaves the same pieces.
+@inline
+@deterministic
+pub fn Motion.way(m: Motion) -> pe_math.DVec3 { pe_math.Vec3.from_array(m.t).as_dvec3() }
 
 @inline
 @deterministic
-priv fn dquat_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
-    let qx = q[0u64]
-    let qy = q[1u64]
-    let qz = q[2u64]
-    let qw = q[3u64]
-    let tx = 2.0f64 * (qy * v[2u64] - qz * v[1u64])
-    let ty = 2.0f64 * (qz * v[0u64] - qx * v[2u64])
-    let tz = 2.0f64 * (qx * v[1u64] - qy * v[0u64])
-    [
-        v[0u64] + qw * tx + (qy * tz - qz * ty),
-        v[1u64] + qw * ty + (qz * tx - qx * tz),
-        v[2u64] + qw * tz + (qx * ty - qy * tx),
-    ]
-}
-
-@inline
-@deterministic
-priv fn dquat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[3u64] * b[0u64] + a[0u64] * b[3u64] + a[1u64] * b[2u64] - a[2u64] * b[1u64],
-        a[3u64] * b[1u64] - a[0u64] * b[2u64] + a[1u64] * b[3u64] + a[2u64] * b[0u64],
-        a[3u64] * b[2u64] + a[0u64] * b[1u64] - a[1u64] * b[0u64] + a[2u64] * b[3u64],
-        a[3u64] * b[3u64] - a[0u64] * b[0u64] - a[1u64] * b[1u64] - a[2u64] * b[2u64],
-    ]
-}
-
-@inline
-@deterministic
-priv fn dquat_conj(q: [f64; 4]) -> [f64; 4] {
-    [-q[0u64], -q[1u64], -q[2u64], q[3u64]]
-}
-
-@inline
-@deterministic
-priv fn motion_q64(m: Motion) -> [f64; 4] {
-    [m.q[0u64].to_f64(), m.q[1u64].to_f64(), m.q[2u64].to_f64(), m.q[3u64].to_f64()]
-}
-
-@inline
-@deterministic
-priv fn motion_t64(m: Motion) -> [f64; 3] {
-    [m.t[0u64].to_f64(), m.t[1u64].to_f64(), m.t[2u64].to_f64()]
+pub fn Motion.turn(m: Motion) -> pe_math.DQuat {
+    pe_math.DQuat.from_xyzw(m.q[0u64].to_f64(), m.q[1u64].to_f64(), m.q[2u64].to_f64(), m.q[3u64].to_f64())
 }
 
 @deterministic
 pub fn Motion.at(m: Motion, p: [f32; 3]) -> [f32; 3] {
-    let t = motion_t64(m)
-    let r = dquat_rot(motion_q64(m), [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()])
-    [(t[0u64] + r[0u64]).to_f32(), (t[1u64] + r[1u64]).to_f32(), (t[2u64] + r[2u64]).to_f32()]
+    m.way().add(m.turn().mul_vec3(pe_math.Vec3.from_array(p).as_dvec3())).as_vec3().to_array()
 }
 
 @deterministic
 pub fn Motion.back(m: Motion, p: [f32; 3]) -> [f32; 3] {
-    let t = motion_t64(m)
-    let d = [p[0u64].to_f64() - t[0u64], p[1u64].to_f64() - t[1u64], p[2u64].to_f64() - t[2u64]]
-    let r = dquat_rot(dquat_conj(motion_q64(m)), d)
-    [r[0u64].to_f32(), r[1u64].to_f32(), r[2u64].to_f32()]
+    m.turn().conjugate().mul_vec3(pe_math.Vec3.from_array(p).as_dvec3().sub(m.way())).as_vec3().to_array()
 }
+
+/// A direction of the entity's frame in the frame around it.
+@deterministic
+pub fn Motion.out(m: Motion, d: pe_math.Vec3) -> pe_math.Vec3 { m.turn().mul_vec3(d.as_dvec3()).as_vec3() }
 
 /// This motion applied after `o` (`m * o`).
 @deterministic
 pub fn Motion.after(m: Motion, o: Motion) -> Motion {
-    let mt = motion_t64(m)
-    let mq = motion_q64(m)
-    let ot = motion_t64(o)
-    let oq = motion_q64(o)
-    let rot_ot = dquat_rot(mq, ot)
-    let q = dquat_mul(mq, oq)
-    Motion.from_f64(
-        mt[0u64] + rot_ot[0u64], mt[1u64] + rot_ot[1u64], mt[2u64] + rot_ot[2u64],
-        q[0u64], q[1u64], q[2u64], q[3u64],
-    )
+    let q = m.turn()
+    Motion.new(m.way().add(q.mul_vec3(o.way())), q.mul_quat(o.turn()))
 }
 
 @deterministic
 pub fn Motion.undo(m: Motion) -> Motion {
-    let cq = dquat_conj(motion_q64(m))
-    let r = dquat_rot(cq, motion_t64(m))
-    Motion.from_f64(-r[0u64], -r[1u64], -r[2u64], cq[0u64], cq[1u64], cq[2u64], cq[3u64])
+    let q = m.turn().conjugate()
+    Motion.new(q.mul_vec3(m.way()).neg(), q)
+}
+
+/// The angle in radians between the turns of two motions.
+@deterministic
+pub fn Motion.angle_between(m: Motion, o: Motion) -> f32 {
+    let dot = std.f64.min(std.f64.abs(m.turn().dot(o.turn())), 1.0)
+    (pe_math.libm_acos(dot) * 2.0).to_f32()
 }
 
 @deterministic
@@ -168,10 +107,15 @@ pub fn Motion.mix(m: Motion, o: Motion, a: f32) -> pe_math.Mat4 {
     let qa = pe_math.Quat.from_array(m.q).normalize_or_identity()
     let qb = pe_math.Quat.from_array(o.q).normalize_or_identity()
     let q = qa.slerp(qb, a)
-    let ta = pe_math.Vec3.from_array(m.t)
-    let tb = pe_math.Vec3.from_array(o.t)
-    let t = ta.lerp(tb, a)
+    let t = pe_math.Vec3.from_array(m.t).scale(1.0f32 - a).add(pe_math.Vec3.from_array(o.t).scale(a))
     pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q, t)
+}
+
+/// `v` at length 1, or straight up where it has no direction.
+@deterministic
+pub fn unit_or_up(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let inv = 1.0f32 / v.length()
+    if std.f32.is_finite(inv) && inv > 0.0f32 { v.scale(inv) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
 }
 
 // ============================================================================
@@ -514,70 +458,61 @@ priv fn mat4_abs_diff_eq(a: pe_math.Mat4, b: pe_math.Mat4, eps: f32) -> bool {
     true
 }
 
-/// Exact 4x4 affine/general matrix determinant (`f64` cofactors).
+/// The determinant with the steps and brackets of `glam::Mat4::determinant`.
 @deterministic
 pub fn mat4_determinant(m: pe_math.Mat4) -> f32 {
     let a = m.to_cols_array()
-    let m00 = a[0u64].to_f64(); let m01 = a[4u64].to_f64(); let m02 = a[8u64].to_f64(); let m03 = a[12u64].to_f64()
-    let m10 = a[1u64].to_f64(); let m11 = a[5u64].to_f64(); let m12 = a[9u64].to_f64(); let m13 = a[13u64].to_f64()
-    let m20 = a[2u64].to_f64(); let m21 = a[6u64].to_f64(); let m22 = a[10u64].to_f64(); let m23 = a[14u64].to_f64()
-    let m30 = a[3u64].to_f64(); let m31 = a[7u64].to_f64(); let m32 = a[11u64].to_f64(); let m33 = a[15u64].to_f64()
-    let s0 = m00 * m11 - m10 * m01
-    let s1 = m00 * m12 - m10 * m02
-    let s2 = m00 * m13 - m10 * m03
-    let s3 = m01 * m12 - m11 * m02
-    let s4 = m01 * m13 - m11 * m03
-    let s5 = m02 * m13 - m12 * m03
-    let c5 = m22 * m33 - m32 * m23
-    let c4 = m21 * m33 - m31 * m23
-    let c3 = m21 * m32 - m31 * m22
-    let c2 = m20 * m33 - m30 * m23
-    let c1 = m20 * m32 - m30 * m22
-    let c0 = m20 * m31 - m30 * m21
-    (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0).to_f32()
+    // Of the last two columns, for two rows each
+    let r23 = a[10u64] * a[15u64] - a[11u64] * a[14u64]
+    let r13 = a[9u64] * a[15u64] - a[11u64] * a[13u64]
+    let r12 = a[9u64] * a[14u64] - a[10u64] * a[13u64]
+    let r03 = a[8u64] * a[15u64] - a[11u64] * a[12u64]
+    let r02 = a[8u64] * a[14u64] - a[10u64] * a[12u64]
+    let r01 = a[8u64] * a[13u64] - a[9u64] * a[12u64]
+    (((a[0u64] * ((a[5u64] * r23 - a[6u64] * r13) + a[7u64] * r12))
+        - (a[1u64] * ((a[4u64] * r23 - a[6u64] * r03) + a[7u64] * r02)))
+        + (a[2u64] * ((a[4u64] * r13 - a[5u64] * r03) + a[7u64] * r01)))
+        - (a[3u64] * ((a[4u64] * r12 - a[5u64] * r02) + a[6u64] * r01))
 }
 
-/// Exact 4x4 matrix inverse via adjugate/determinant in `f64`.
+/// Rows `p` and `q` of the columns `i` and `j` of a matrix, as its inverse needs them.
+@inline
+@deterministic
+priv fn mat4_minor(a: [f32; 16], i: u64, j: u64, p: u64, q: u64) -> f32 {
+    a[i * 4u64 + p] * a[j * 4u64 + q] - a[j * 4u64 + p] * a[i * 4u64 + q]
+}
+
+/// The inverse with the steps and brackets of `glam::Mat4::inverse`. The determinant must not be 0.
 @deterministic
 pub fn mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
     let a = m.to_cols_array()
-    let m00 = a[0u64].to_f64(); let m01 = a[4u64].to_f64(); let m02 = a[8u64].to_f64(); let m03 = a[12u64].to_f64()
-    let m10 = a[1u64].to_f64(); let m11 = a[5u64].to_f64(); let m12 = a[9u64].to_f64(); let m13 = a[13u64].to_f64()
-    let m20 = a[2u64].to_f64(); let m21 = a[6u64].to_f64(); let m22 = a[10u64].to_f64(); let m23 = a[14u64].to_f64()
-    let m30 = a[3u64].to_f64(); let m31 = a[7u64].to_f64(); let m32 = a[11u64].to_f64(); let m33 = a[15u64].to_f64()
-    let s0 = m00 * m11 - m10 * m01
-    let s1 = m00 * m12 - m10 * m02
-    let s2 = m00 * m13 - m10 * m03
-    let s3 = m01 * m12 - m11 * m02
-    let s4 = m01 * m13 - m11 * m03
-    let s5 = m02 * m13 - m12 * m03
-    let c5 = m22 * m33 - m32 * m23
-    let c4 = m21 * m33 - m31 * m23
-    let c3 = m21 * m32 - m31 * m22
-    let c2 = m20 * m33 - m30 * m23
-    let c1 = m20 * m32 - m30 * m22
-    let c0 = m20 * m31 - m30 * m21
-    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
-    if std.f64.abs(det) < 1.0e-18f64 { return pe_math.Mat4.identity() }
-    let inv = 1.0f64 / det
-    let out = [
-        (( m11 * c5 - m12 * c4 + m13 * c3) * inv).to_f32(),
-        ((-m10 * c5 + m12 * c2 - m13 * c1) * inv).to_f32(),
-        (( m10 * c4 - m11 * c2 + m13 * c0) * inv).to_f32(),
-        ((-m10 * c3 + m11 * c1 - m12 * c0) * inv).to_f32(),
-        ((-m01 * c5 + m02 * c4 - m03 * c3) * inv).to_f32(),
-        (( m00 * c5 - m02 * c2 + m03 * c1) * inv).to_f32(),
-        ((-m00 * c4 + m01 * c2 - m03 * c0) * inv).to_f32(),
-        (( m00 * c3 - m01 * c1 + m02 * c0) * inv).to_f32(),
-        (( m31 * s5 - m32 * s4 + m33 * s3) * inv).to_f32(),
-        ((-m30 * s5 + m32 * s2 - m33 * s1) * inv).to_f32(),
-        (( m30 * s4 - m31 * s2 + m33 * s0) * inv).to_f32(),
-        ((-m30 * s3 + m31 * s1 - m32 * s0) * inv).to_f32(),
-        ((-m21 * s5 + m22 * s4 - m23 * s3) * inv).to_f32(),
-        (( m20 * s5 - m22 * s2 + m23 * s1) * inv).to_f32(),
-        ((-m20 * s4 + m21 * s2 - m23 * s0) * inv).to_f32(),
-        (( m20 * s3 - m21 * s1 + m22 * s0) * inv).to_f32(),
+    let rows: [[u64; 2]; 6] = [[2u64, 3u64], [1u64, 3u64], [1u64, 2u64], [0u64, 3u64], [0u64, 2u64], [0u64, 1u64]]
+    let minors: [[f32; 4]; 6] = [[0.0f32; 4]; 6]
+    for k in 0u64..6u64 {
+        let p = rows[k][0u64]
+        let q = rows[k][1u64]
+        let last = mat4_minor(a, 2u64, 3u64, p, q)
+        minors[k] = [last, last, mat4_minor(a, 1u64, 3u64, p, q), mat4_minor(a, 1u64, 2u64, p, q)]
+    }
+    // For each column of the inverse: three rows of the matrix, and the minors that go with them
+    let which: [[u64; 6]; 4] = [
+        [1u64, 2u64, 3u64, 0u64, 1u64, 2u64],
+        [0u64, 2u64, 3u64, 0u64, 3u64, 4u64],
+        [0u64, 1u64, 3u64, 1u64, 3u64, 5u64],
+        [0u64, 1u64, 2u64, 2u64, 4u64, 5u64],
     ]
+    let out = [0.0f32; 16]
+    for c in 0u64..4u64 {
+        let w = which[c]
+        for r in 0u64..4u64 {
+            let from = if r == 0u64 { 4u64 } else { 0u64 }
+            let sum = a[from + w[0u64]] * minors[w[3u64]][r] - a[from + w[1u64]] * minors[w[4u64]][r] + a[from + w[2u64]] * minors[w[5u64]][r]
+            out[c * 4u64 + r] = if (c + r) % 2u64 == 0u64 { sum } else { sum * -1.0f32 }
+        }
+    }
+    let dot = a[0u64] * out[0u64] + a[1u64] * out[4u64] + a[2u64] * out[8u64] + a[3u64] * out[12u64]
+    let share = 1.0f32 / dot
+    for i in 0u64..16u64 { out[i] = out[i] * share }
     pe_math.Mat4.from_cols_array(out)
 }
 
@@ -635,7 +570,7 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
         fail destr_err("the pieces have no size here")
     }
     let grown = std.f32.abs(det)
-    let wide = std.f32.pow(grown, 2.0f32 / 3.0f32)
+    let wide = pe_math.libm_pow_f32(grown, 2.0f32 / 3.0f32)
     let ax0 = [std.f32.abs(place.x_axis.x), std.f32.abs(place.x_axis.y), std.f32.abs(place.x_axis.z)]
     let ax1 = [std.f32.abs(place.y_axis.x), std.f32.abs(place.y_axis.y), std.f32.abs(place.y_axis.z)]
     let ax2 = [std.f32.abs(place.z_axis.x), std.f32.abs(place.z_axis.y), std.f32.abs(place.z_axis.z)]
@@ -829,7 +764,7 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
     let .Some(mounds_v) = jget(v, "mounds") else { fail destr_err("the pieces have no mounds") }
     let .List { items: mounds_arr } = mounds_v else { fail destr_err("the pieces have no mounds") }
     let mounds = Vec.with_capacity<WreckMound>(mounds_arr.len())
-    let cbrt_grown = f32_cbrt(grown)
+    let cbrt_grown = pe_math.libm_cbrt_f32(grown)
     for mi in 0u64..mounds_arr.len() {
         let .List { items: mrow } = mounds_arr[mi] else { fail destr_err("the pieces hold a short row") }
         if mrow.len() < 5u64 { fail destr_err("the pieces hold a short row") }
@@ -860,7 +795,7 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
             0.0f32
         } else {
             let res = pe_math.f32_max(mat_i.resistance, 0.05f32)
-            std.f32.pow(pe_math.f32_max(p.volume, 1.0e-3f32), 0.7f32) * res
+            pe_math.libm_pow_f32(pe_math.f32_max(p.volume, 1.0e-3f32), 0.7f32) * res
         }
         size.push(s)
         all += s
@@ -900,7 +835,7 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
     let mx = mean_h[0u64] / hc
     let my = mean_h[1u64] / hc
     let mz = mean_h[2u64] / hc
-    let pitch = f32_cbrt(pe_math.f32_max(mx * my * mz, 1.0e-6f32))
+    let pitch = pe_math.libm_cbrt_f32(pe_math.f32_max(mx * my * mz, 1.0e-6f32))
     let rubble = match jget(v, "rubble") {
         .Some(rv) => j_as_f32_finite(rv) ?? 0.5f32
         .None => 0.5f32
@@ -962,11 +897,11 @@ priv fn try_hull_general_pos(pts: [[i32; 3]]) -> Option<WreckShell> {
                 let cx = ab[1u64] * ac[2u64] - ab[2u64] * ac[1u64]
                 let cy = ab[2u64] * ac[0u64] - ab[0u64] * ac[2u64]
                 let cz = ab[0u64] * ac[1u64] - ab[1u64] * ac[0u64]
-                let len = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
-                if len == 0.0f64 { return .None }
-                let nx = cx / len
-                let ny = cy / len
-                let nz = cz / len
+                let n_at = pe_math.DVec3.new(cx, cy, cz).normalize_or_zero()
+                let nx = n_at.x
+                let ny = n_at.y
+                let nz = n_at.z
+                if nx == 0.0f64 && ny == 0.0f64 && nz == 0.0f64 { return .None }
                 let above = false
                 let below = false
                 let flat = false

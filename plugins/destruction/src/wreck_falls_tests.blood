@@ -1,0 +1,350 @@
+/// Towers that are shot at and come down without a single body, against the Rust engine at
+/// `568fdadf`. What falls then depends on the rules of this plugin alone and not on the physics:
+/// the Rust runs give the same digests with and without a step of the physics.
+///
+/// A digest is the first half of the one over the whole saved state, so one bit in one number shows.
+namespace pe_destruction
+
+/// FNV-1a over the bits of the numbers.
+@overflow(wrap)
+priv fn bits_digest(xs: [f32]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..xs.len() {
+        let bits = std.f32.to_bits(xs[i])
+        for k in 0u32..4u32 { h = (h ^ ((bits >> (k * 8u32)) & 0xffu32).to_u64()) * 0x100_0000_01b3u64 }
+    }
+    h
+}
+
+priv fn push_triple(mut out: Vec<f32>, v: [f32; 3]) {
+    for k in 0u64..3u64 { out.push(v[k]) }
+}
+
+/// The number as its `f64`, which is how the Rust engine puts an `f32` into a JSON value.
+priv fn wide_number(x: f32) -> std.json.Value { jf64(x.to_f64()) }
+
+/// Blocks with thin walls. No two of them weigh the same or stand in line, because functions that
+/// round differently do so for a few numbers in a hundred.
+priv fn tower_blocks(n: [i32; 3]) -> std.json.Value {
+    let parts = Vec.new<std.json.Value>()
+    let shells = Vec.new<std.json.Value>()
+    let joins = Vec.new<std.json.Value>()
+    for k in 0i32..n[2u64] {
+        let foot: f32 = 0.0f32
+        for j in 0i32..n[1u64] {
+            let h = [1.9f32, 1.3f32 + 0.17f32 * j.to_f32(), 2.1f32]
+            for i in 0i32..n[0u64] {
+                let at = i + n[0u64] * (j + n[1u64] * k)
+                let odd37 = (at * 37i32 % 101i32).to_f32() / 101.0f32
+                let odd53 = (at * 53i32 % 101i32).to_f32() / 101.0f32
+                let odd71 = (at * 71i32 % 101i32).to_f32() / 101.0f32
+                let c = [(i.to_f32() - 1.5f32) * 3.8f32 + 0.2f32 * odd37, foot + h[1u64], (k.to_f32() - 1.5f32) * 4.2f32 + 0.2f32 * odd53]
+                let row = Vec.with_capacity<std.json.Value>(8u64)
+                for a in 0u64..3u64 { row.push(wide_number(c[a])) }
+                for a in 0u64..3u64 { row.push(wide_number(h[a])) }
+                row.push(wide_number(h[0u64] * h[1u64] * h[2u64] * (0.3f32 + 0.7f32 * odd71)))
+                row.push(ju32(if j == 0i32 { 1u32 } else { 0u32 }))
+                parts.push(jlist(move row))
+
+                let corners = Vec.with_capacity<[f32; 3]>(8u64)
+                for b in 0u64..8u64 {
+                    let sx = if (b & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sy = if ((b >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sz = if (b >> 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    corners.push([c[0u64] + h[0u64] * sx, c[1u64] + h[1u64] * sy, c[2u64] + h[2u64] * sz])
+                }
+                let shell = wreck_hull_around(corners.view_of())
+                let points = Vec.with_capacity<std.json.Value>(shell.points.len())
+                for p in 0u64..shell.points.len() { points.push(ji32(shell.points[p])) }
+                let faces = Vec.with_capacity<std.json.Value>(shell.triangles.len())
+                for p in 0u64..shell.triangles.len() { faces.push(ju32(shell.triangles[p].to_u32())) }
+                let pair = Vec.with_capacity<std.json.Value>(2u64)
+                pair.push(jlist(move points))
+                pair.push(jlist(move faces))
+                shells.push(jlist(move pair))
+
+                let steps: [[i32; 3]; 3] = [[1i32, 0i32, 0i32], [0i32, 1i32, 0i32], [0i32, 0i32, 1i32]]
+                for s in 0u64..3u64 {
+                    let ni = i + steps[s][0u64]
+                    let nj = j + steps[s][1u64]
+                    let nk = k + steps[s][2u64]
+                    if ni < n[0u64] && nj < n[1u64] && nk < n[2u64] {
+                        let join = Vec.with_capacity<std.json.Value>(3u64)
+                        join.push(ji32(at))
+                        join.push(ji32(ni + n[0u64] * (nj + n[1u64] * nk)))
+                        join.push(wide_number(2.7f32 + 0.3f32 * j.to_f32()))
+                        joins.push(jlist(move join))
+                    }
+                }
+            }
+            foot += 2.0f32 * h[1u64]
+        }
+    }
+    let matter = parse_json_str("[2320,0.75,0.12,0.64]") catch { DestructionError { .. } => jnull() }
+    let mounds = parse_json_str("[[-3.1,0,1.7,5.3,31],[2.9,0,-2.3,4.7,27]]") catch { DestructionError { .. } => jnull() }
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("material", jstr("concrete"))
+    o.put("matter", move matter)
+    o.put("fit", jnull())
+    o.put("parts", jlist(move parts))
+    o.put("shells", jlist(move shells))
+    o.put("joins", jlist(move joins))
+    o.put("mounds", move mounds)
+    o.put("rubble", jf32(0.5f32))
+    o.build()
+}
+
+/// The table of a tower that is stretched by another factor along each axis.
+priv fn tower_table(n: [i32; 3]) -> WreckTable fails { DestructionError } {
+    WreckTable.read(tower_blocks(n), pe_math.Mat4.from_scale(pe_math.Vec3.new(1.07f32, 0.94f32, 1.13f32)))?
+}
+
+/// `house0`, `house1` and so on, all turned the same way.
+priv fn tower_scene(n: [i32; 3], places: [[f32; 3]]) -> DestructionState fails { DestructionError, pe_plugin.PluginError } {
+    let table = tower_table(n)?
+    let traits = BreakableComponent.from_json(parse_json_str("{\"model\":\"house.broken\",\"collapse\":0.35}")?)?
+    let st = pe_plugin.SimPlugin.init(DestructionSimPlugin.new(), 7u32, "{\"looseBodies\":0}")?
+    for i in 0u64..places.len() {
+        let id = "house$i"
+        st.wrecks.register_def(mut st.models, id, WreckDef { table: table.duplicate(), traits: traits.duplicate(), body: .None, seed: entity_key(id) })
+        let _ = st.physics.poses.insert(id.clone(), EntityPose {
+            translation: places[i]
+            rotation: [0.0f32, 0.28f32, 0.0f32, 0.96f32]
+            scale: [1.07f32, 0.94f32, 1.13f32]
+        })
+    }
+    st
+}
+
+priv fn pass_tick(mut st: DestructionState, tick: u32) fails { pe_plugin.PluginError } {
+    let plugin = DestructionSimPlugin.new()
+    let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(plugin, mut st, ctx)?
+    pe_plugin.SimPlugin.post_physics(plugin, mut st, ctx)?
+}
+
+priv fn half_digest(st: DestructionState) -> str {
+    let whole = pe_plugin.PluginState.digest(st)
+    let text: [u8] = whole
+    std.text.from_utf8_lossy(text[0u64..16u64])
+}
+
+/// Three blows: into a corner, across the whole length, and at the foot.
+priv fn tower_blow(tick: u32) -> Option<str> {
+    if tick == 10u32 { return .Some("{\"point\":[104.1,7.7,56.3],\"radius\":4.1,\"damage\":71}") }
+    if tick == 40u32 { return .Some("{\"point\":[60,11.3,49.7],\"to\":[140,12.9,53.1],\"radius\":1.3,\"damage\":57}") }
+    if tick == 90u32 { return .Some("{\"point\":[96.7,1.1,44.9],\"radius\":13.2,\"damage\":1144}") }
+    .None
+}
+
+/// Runs a scene of three blows and compares how many each one struck and the digests.
+priv fn check_falls(mut st: DestructionState, struck: [u32], expected: [(u32, str)]) needs { std.test.Asserts } fails { DestructionError, pe_plugin.PluginError } {
+    let blows = 0u64
+    let next = 0u64
+    for tick in 1u32..=900u32 {
+        if tower_blow(tick) is .Some(args) {
+            let answer = st.script_command("strike", parse_json_str(args)?, tick)?
+            assert std.json.Value.encode(answer) == "{\"accepted\":true,\"code\":0,\"affected\":${struck[blows]},\"effective\":$tick}"
+            blows += 1u64
+        }
+        pass_tick(mut st, tick)?
+        if next < expected.len() && expected[next].0 == tick {
+            // The tick is part of the text, so that a failure says where the two part
+            assert "$tick ${half_digest(st)}" == "$tick ${expected[next].1}"
+            next += 1u64
+        }
+    }
+    assert next == expected.len()
+}
+
+/// Every field of a table, in the order in which one depends on another.
+priv fn table_digests(t: WreckTable) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let centers = Vec.new<f32>()
+    let halves = Vec.new<f32>()
+    let volumes = Vec.new<f32>()
+    let points = Vec.new<f32>()
+    let corners = Vec.new<f32>()
+    for i in 0u64..t.parts.len() {
+        let p = t.parts[i]
+        push_triple(mut centers, p.center)
+        push_triple(mut halves, p.half)
+        volumes.push(p.volume)
+        for k in 0u64..p.points.len() { push_triple(mut points, p.points[k]) }
+        for k in 0u64..p.triangles.len() {
+            for c in 0u64..3u64 { corners.push(p.triangles[k][c].to_f32()) }
+        }
+    }
+    let areas = Vec.new<f32>()
+    for i in 0u64..t.joins.len() { areas.push(t.joins[i].area) }
+    let mounds = Vec.new<f32>()
+    for i in 0u64..t.mounds.len() {
+        push_triple(mut mounds, t.mounds[i].at)
+        mounds.push(t.mounds[i].radius)
+        mounds.push(t.mounds[i].volume)
+    }
+    let sizes = Vec.new<f32>()
+    for x in [t.typical_mass, t.pitch, t.floor, t.radius] { sizes.push(x) }
+    push_triple(mut sizes, t.center)
+    let place = Vec.new<f32>()
+    if t.place is .Some(pair) {
+        for i in 0u64..2u64 {
+            let cols = pair[i].to_cols_array()
+            for k in 0u64..16u64 { place.push(cols[k]) }
+        }
+    }
+    out.push(("centers", bits_digest(centers.view_of())))
+    out.push(("halves", bits_digest(halves.view_of())))
+    out.push(("volumes", bits_digest(volumes.view_of())))
+    out.push(("points", bits_digest(points.view_of())))
+    out.push(("corners", bits_digest(corners.view_of())))
+    out.push(("areas", bits_digest(areas.view_of())))
+    out.push(("mounds", bits_digest(mounds.view_of())))
+    out.push(("share", bits_digest(t.share.view_of())))
+    out.push(("mass", bits_digest(t.mass.view_of())))
+    out.push(("sizes", bits_digest(sizes.view_of())))
+    out.push(("load", bits_digest(t.load.view_of())))
+    out.push(("place", bits_digest(place.view_of())))
+    out
+}
+
+priv fn check_table(t: WreckTable, expected: [u64; 12]) needs { std.test.Asserts } {
+    let got = table_digests(t)
+    for i in 0u64..12u64 { assert "${got[i].0} ${got[i].1}" == "${got[i].0} ${expected[i]}" }
+}
+
+test "breakable falls: the table of a tower has the bits of the Rust engine" {
+    let t = tower_table([4i32, 7i32, 4i32])?
+    assert t.parts.len() == 112u64 && t.joins.len() == 264u64
+    check_table(t, [
+        0x9e2d52e85a4460e8u64, 0xf20eb021b9d0c745u64, 0x0e7591ac085f81f2u64, 0xec08dbe57eb0f86cu64, 0x9d62046d5d74b425u64, 0xf2a8a352bea5e25du64,
+        0x1e2a749eb27bba09u64, 0xb760f564b45d72ffu64, 0x6f29b94c558671aeu64, 0x445fb96cebc85e8eu64, 0x30c025df592faa84u64, 0x6b7d42979a211c24u64,
+    ])
+}
+
+test "breakable falls: the table of a large tower has the bits of the Rust engine" {
+    let t = tower_table([7i32, 12i32, 6i32])?
+    assert t.parts.len() == 504u64 && t.joins.len() == 1314u64
+    check_table(t, [
+        0xb82210d2b4741613u64, 0x11fc2fa26c02e4adu64, 0x6cfa3172a1c916c9u64, 0xead55c13b0bfb9aau64, 0xa6de438ab72800a5u64, 0xc3f07ddd6a57eed3u64,
+        0x1e2a749eb27bba09u64, 0x25cdcc254046bad3u64, 0x71ba04a6181ce210u64, 0x426677500dd9e2eeu64, 0xf83d95c677ec4ebfu64, 0x6b7d42979a211c24u64,
+    ])
+}
+
+test "breakable falls: a tower comes down as in the Rust engine" {
+    let st = tower_scene([4i32, 7i32, 4i32], [[97.3f32, 0.0f32, 51.9f32]])?
+    check_falls(mut st, [1u32, 1u32, 1u32], [
+        (1u32, "bc146b04f927cd18"), (2u32, "d3d4cf6830ff95a2"), (10u32, "19644b89c165f8eb"), (11u32, "c7006f16ce1f0863"),
+        (12u32, "dd06322fa708ed29"), (13u32, "dfc43d8ccab02ebb"), (20u32, "043d216007216b4f"), (40u32, "d5e4bd9184e5d04d"),
+        (41u32, "67835190c641e391"), (42u32, "ee079fd887247a62"), (60u32, "71b21003a4f4ac81"), (90u32, "55d0fefb728082a3"),
+        (91u32, "c0a98049fa43ec0c"), (92u32, "f3f96f5fc8f20e22"), (93u32, "8a6fc34c16ff4b73"), (100u32, "ebdef5cc03b2dc35"),
+        (110u32, "a019f362aa08b992"), (120u32, "074c180dd70ee12b"), (150u32, "839977a30920140e"), (200u32, "14e5c7d808ea4321"),
+        (300u32, "c1e9b5435f2c3e5c"), (900u32, "beb0778f12a337cc"),
+    ])?
+}
+
+test "breakable falls: three towers beside each other come down as in the Rust engine" {
+    let st = tower_scene([4i32, 7i32, 4i32], [[97.3f32, 0.0f32, 51.9f32], [121.7f32, 0.0f32, 50.2f32], [98.9f32, 0.0f32, 76.4f32]])?
+    check_falls(mut st, [1u32, 2u32, 2u32], [
+        (1u32, "bc146b04f927cd18"), (2u32, "d3d4cf6830ff95a2"), (10u32, "19644b89c165f8eb"), (11u32, "c7006f16ce1f0863"),
+        (12u32, "dd06322fa708ed29"), (13u32, "dfc43d8ccab02ebb"), (20u32, "043d216007216b4f"), (40u32, "b6b672360a4c60b9"),
+        (41u32, "ea61e3bcbf1d840e"), (42u32, "a2b3e3bb9cb1fd73"), (60u32, "daea0de38420cb19"), (90u32, "8ea211b4af7a0c84"),
+        (91u32, "a28aef14411cdbbd"), (92u32, "1f6dd72b6e091672"), (93u32, "6bf30fc539ff28f8"), (100u32, "044138d63bcb95ea"),
+        (110u32, "af04c440f035c557"), (120u32, "c156639773f7b2b5"), (150u32, "5ec0493f0e0d3018"), (200u32, "3ea44f3cf2f709a1"),
+        (300u32, "feab148503023789"), (900u32, "e31aa086412611c5"),
+    ])?
+}
+
+test "breakable falls: a large tower comes down as in the Rust engine" {
+    let st = tower_scene([7i32, 12i32, 6i32], [[97.3f32, 0.0f32, 51.9f32]])?
+    check_falls(mut st, [1u32, 1u32, 1u32], [
+        (1u32, "bc146b04f927cd18"), (2u32, "d3d4cf6830ff95a2"), (10u32, "3b1813594b914d2f"), (11u32, "8e44e558c127a61d"),
+        (12u32, "50e172aaf3e36494"), (13u32, "7ca3a5fd91086f8f"), (20u32, "52367d3b54946dc9"), (40u32, "86ed9a02a8df156c"),
+        (41u32, "35d96cd855a6cf4d"), (42u32, "66d9cc258e48a966"), (60u32, "a29d59dce99525a1"), (90u32, "9e0c182869277c19"),
+        (91u32, "3240f0de0429ecfd"), (92u32, "65773cdc4e5cbae2"), (93u32, "ab8bfe1219044db7"), (100u32, "3a26935a27e65000"),
+        (110u32, "01185fc03c354bc4"), (120u32, "0f49dad75d0666fb"), (150u32, "b260f02fca923dd5"), (200u32, "d0bb301d1df9b7f0"),
+        (300u32, "3de7f32f3dd0a6a1"), (900u32, "33e4ea6b49f0936d"),
+    ])?
+}
+
+test "breakable falls: a state that was saved in the middle of a fall goes on the same way" {
+    let places: [[f32; 3]; 1] = [[97.3f32, 0.0f32, 51.9f32]]
+    let st = tower_scene([4i32, 7i32, 4i32], places)?
+    let kept = Vec.new<u8>()
+    for tick in 1u32..=60u32 {
+        if tower_blow(tick) is .Some(args) { let _ = st.script_command("strike", parse_json_str(args)?, tick)? }
+        pass_tick(mut st, tick)?
+        if tick == 45u32 { kept = pe_plugin.PluginState.snapshot(st) }
+    }
+    let again = tower_scene([4i32, 7i32, 4i32], places)?
+    pe_plugin.PluginState.restore(mut again, kept.view_of())?
+    assert pe_plugin.PluginState.snapshot(again) == kept
+    for tick in 46u32..=60u32 { pass_tick(mut again, tick)? }
+    assert half_digest(again) == "71b21003a4f4ac81"
+    assert half_digest(st) == "71b21003a4f4ac81"
+}
+
+priv struct FallOrder {
+    tick: u32
+    method: str
+    args: str
+    affected: u32
+    effective: u32
+}
+
+/// Two towers and everything else that a script can ask for: a union of both, fields of every shape and
+/// mode, a fall that is recorded, played on the other tower and stopped, a repair and a collapse.
+test "breakable falls: unions, fields, a recorded fall and a repair go as in the Rust engine" {
+    let orders: [FallOrder; 19] = [
+        FallOrder { tick: 3u32, method: "union", args: "{\"group\":\"row\",\"targets\":[\"house0\",\"house1\"]}", affected: 2u32, effective: 3u32 },
+        FallOrder { tick: 4u32, method: "cacheRecord", args: "{\"target\":\"house0\",\"name\":\"fall\"}", affected: 1u32, effective: 4u32 },
+        FallOrder { tick: 5u32, method: "applyField", args: "{\"target\":\"house0\",\"shape\":\"sphere\",\"mode\":\"strain\",\"falloff\":\"quadratic\",\"point\":[104.1,7.7,56.3],\"radius\":5.2,\"amount\":410,\"cause\":3,\"delay\":3,\"duration\":5}", affected: 1u32, effective: 8u32 },
+        FallOrder { tick: 12u32, method: "strike", args: "{\"target\":\"house1\",\"point\":[111.3,3.1,43.7],\"radius\":4.4,\"damage\":320,\"impulse\":91000,\"cause\":9}", affected: 1u32, effective: 12u32 },
+        FallOrder { tick: 14u32, method: "applyField", args: "{\"shape\":\"box\",\"mode\":\"impulse\",\"falloff\":\"linear\",\"point\":[101.2,6.3,50.9],\"extent\":[14.1,9.2,13.3],\"amount\":7100,\"cause\":4}", affected: 14u32, effective: 14u32 },
+        FallOrder { tick: 15u32, method: "applyField", args: "{\"shape\":\"cylinder\",\"mode\":\"radialVelocity\",\"falloff\":\"none\",\"point\":[103.7,4.4,49.1],\"extent\":[11.9,8.3,1],\"amount\":2.7,\"cause\":5,\"duration\":3}", affected: 2u32, effective: 15u32 },
+        FallOrder { tick: 24u32, method: "applyField", args: "{\"shape\":\"ray\",\"mode\":\"strain\",\"falloff\":\"linear\",\"point\":[70,9.9,53.3],\"to\":[130,8.1,40.7],\"extent\":[1.7,1,1],\"amount\":230,\"impulse\":52000,\"direction\":[0.3,0.2,-0.9],\"cause\":6}", affected: 3u32, effective: 24u32 },
+        FallOrder { tick: 30u32, method: "applyField", args: "{\"target\":\"house1\",\"shape\":\"slab\",\"mode\":\"releaseAnchor\",\"falloff\":\"none\",\"point\":[111,0.5,43],\"extent\":[2.1,0.4,0.9],\"cause\":7}", affected: 1u32, effective: 30u32 },
+        FallOrder { tick: 40u32, method: "applyField", args: "{\"target\":\"house0\",\"shape\":\"sphere\",\"mode\":\"crumble\",\"falloff\":\"none\",\"point\":[95.1,9.7,48.3],\"radius\":3.1,\"cause\":8}", affected: 1u32, effective: 40u32 },
+        FallOrder { tick: 52u32, method: "applyField", args: "{\"shape\":\"sphere\",\"mode\":\"sleep\",\"falloff\":\"none\",\"point\":[103.7,2.4,49.1],\"radius\":12,\"cause\":8}", affected: 9u32, effective: 52u32 },
+        FallOrder { tick: 64u32, method: "applyField", args: "{\"shape\":\"uniform\",\"mode\":\"wake\",\"falloff\":\"none\",\"point\":[0,0,0],\"cause\":8}", affected: 21u32, effective: 64u32 },
+        FallOrder { tick: 75u32, method: "cacheRecord", args: "{\"target\":\"house0\",\"stop\":true}", affected: 1u32, effective: 75u32 },
+        FallOrder { tick: 76u32, method: "cachePlay", args: "{\"target\":\"house1\",\"name\":\"fall\",\"rate\":1.3,\"loop\":true}", affected: 1u32, effective: 76u32 },
+        FallOrder { tick: 100u32, method: "cacheSeek", args: "{\"target\":\"house1\",\"tick\":7.25}", affected: 1u32, effective: 100u32 },
+        FallOrder { tick: 101u32, method: "strike", args: "{\"point\":[96.7,1.1,44.9],\"radius\":6.2,\"damage\":900}", affected: 2u32, effective: 101u32 },
+        FallOrder { tick: 130u32, method: "unweld", args: "{\"target\":\"house0\"}", affected: 1u32, effective: 130u32 },
+        FallOrder { tick: 150u32, method: "cacheStop", args: "{\"target\":\"house1\"}", affected: 1u32, effective: 150u32 },
+        FallOrder { tick: 155u32, method: "collapse", args: "{\"target\":\"house1\",\"cause\":11}", affected: 0u32, effective: 155u32 },
+        FallOrder { tick: 200u32, method: "repair", args: "{\"target\":\"house0\"}", affected: 1u32, effective: 200u32 },
+    ]
+    let expected: [(u32, str); 43] = [
+        (1u32, "bc146b04f927cd18"), (3u32, "b4b4afd7a22f0c45"), (4u32, "b8246f3532bf9305"), (5u32, "40920c1ac0fb625d"),
+        (8u32, "c2ed150370413375"), (9u32, "1ced2ac5ac6dd6cf"), (12u32, "890552f6aa828c2a"), (13u32, "7a00f5983746d088"),
+        (14u32, "b373b6cfc8e0ad4c"), (15u32, "68fbd91f3b00aa90"), (16u32, "aabf8748093f7e0c"), (24u32, "4b0f6f5492722c37"),
+        (25u32, "ca9a880533684eb6"), (30u32, "65ac3271d90100fb"), (31u32, "16012f65e42736a4"), (40u32, "34ab7dfdbf379701"),
+        (41u32, "64d0870e246519c7"), (52u32, "814f08bf57a2f1f9"), (53u32, "d24e15a51b232575"), (64u32, "3384205dc9881a76"),
+        (65u32, "445d74d7b9cf3554"), (74u32, "4da333ff0fe4075d"), (75u32, "4574d62ec6dd051c"), (76u32, "01ef530185ec18dc"),
+        (77u32, "86f7359439d9a278"), (85u32, "355d80d82b0d900a"), (99u32, "2da0b70e4fb4bba3"), (100u32, "0f24b3a188b32d03"),
+        (101u32, "b4bb225279b62609"), (102u32, "e8eae1e662172bad"), (115u32, "079ece3dfb292f8b"), (130u32, "30dc79b53b03509e"),
+        (131u32, "c5f0617dab43f753"), (150u32, "4c846016985f00f1"), (151u32, "2f76414edd34cad1"), (155u32, "f91a7a1bebbb07ee"),
+        (156u32, "239c3688b07a8b25"), (160u32, "1fae178935172a09"), (199u32, "ab015475893814e7"), (200u32, "ecc4d597d8a01ce4"),
+        (201u32, "802ca63d8c6a4e08"), (250u32, "0f4947dc274f046d"), (300u32, "ad058fdcef104f1c"),
+    ]
+    let st = tower_scene([4i32, 7i32, 4i32], [[97.3f32, 0.0f32, 51.9f32], [111.09f32, 0.0f32, 43.11f32]])?
+    let given = 0u64
+    let next = 0u64
+    for tick in 1u32..=300u32 {
+        while given < orders.len() && orders[given].tick == tick {
+            let answer = st.script_command(orders[given].method, parse_json_str(orders[given].args)?, tick)?
+            let wanted = "{\"accepted\":true,\"code\":0,\"affected\":${orders[given].affected},\"effective\":${orders[given].effective}}"
+            assert "$tick ${std.json.Value.encode(answer)}" == "$tick $wanted"
+            given += 1u64
+        }
+        pass_tick(mut st, tick)?
+        if next < expected.len() && expected[next].0 == tick {
+            assert "$tick ${half_digest(st)}" == "$tick ${expected[next].1}"
+            next += 1u64
+        }
+    }
+    assert given == orders.len() && next == expected.len()
+}

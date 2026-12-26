@@ -325,8 +325,8 @@ pub fn CachePlayback.duplicate(p: CachePlayback) -> CachePlayback {
 // Wrecks cache methods
 // ============================================================================
 
-pub fn Wrecks.cache_record_start(mut w: Wrecks, tick: u32, target: str, name: str) -> Result<bool, str> {
-    let .Some(def) = w.defs.get_view(target) else { return .Ok(false) }
+pub fn Wrecks.cache_record_start(mut w: Wrecks, models: WreckModels, tick: u32, target: str, name: str) -> Result<bool, str> {
+    let .Some(def) = models.defs.get_view(target) else { return .Ok(false) }
     if !w.caches.contains(name) && w.caches.len() >= MAX_CACHES {
         return .Err("too many destruction caches (limit $MAX_CACHES)")
     }
@@ -371,6 +371,7 @@ pub fn Wrecks.cache_load(mut w: Wrecks, name: str, move track: CacheTrack) fails
 
 pub fn Wrecks.cache_play(
     mut w: Wrecks,
+    models: WreckModels,
     mut phys: PhysicsWorld,
     target: str,
     name: str,
@@ -380,7 +381,7 @@ pub fn Wrecks.cache_play(
     paused: bool,
     emit_events: bool,
 ) -> Result<bool, str> {
-    let .Some(def) = w.defs.get_view(target) else { return .Ok(false) }
+    let .Some(def) = models.defs.get_view(target) else { return .Ok(false) }
     let .Some(tr) = w.caches.get_view(name) else { return .Ok(false) }
     if !tr.fits(def.table) {
         return .Err("cache '$name' does not match pieces of '$target'")
@@ -435,16 +436,12 @@ pub fn Wrecks.cache_seek(mut w: Wrecks, target: str, tick: f32, paused: Option<b
     true
 }
 
-pub fn Wrecks.cache_stop(mut w: Wrecks, mut phys: PhysicsWorld, target: str) -> bool {
+pub fn Wrecks.cache_stop(mut w: Wrecks, models: WreckModels, mut phys: PhysicsWorld, target: str) -> bool {
     if w.playbacks.remove(target) is .None { return false }
-    if w.defs.get_view(target) is .Some(def_v) {
+    if models.defs.get_view(target) is .Some(def_v) {
         if phys.entity_pose(target) is .Some(ep) {
             if def_v.traits.collision && phys.piece_owner(target) is .Some(_) {
-                let b: Option<BodyDef> = match def_v.body {
-                    .Some(bd) => .Some(bd.duplicate())
-                    .None => .None
-                }
-                phys.return_own(target, move b, ep.translation, ep.rotation)
+                phys.return_own(target, def_v.own_body(), ep.translation, ep.rotation)
             }
         }
     }
@@ -462,14 +459,27 @@ pub fn Wrecks.cache_track_cloned(w: Wrecks, name: str) -> Option<CacheTrack> {
     .None
 }
 
-pub fn Wrecks.tick_caches(mut w: Wrecks, phys: PhysicsWorld, tick: u32) {
+/// `f32::rem_euclid`: `x` brought into the length of a track. `span` is whole, so every step but the
+/// last is exact.
+priv fn around_track(x: f32, span: f32) -> f32 {
+    let r = x
+    if x >= 0.0f32 {
+        while r >= span { r -= span }
+        return r
+    }
+    while r <= -span { r += span }
+    if r == 0.0f32 { return -0.0f32 }
+    r + span
+}
+
+pub fn Wrecks.tick_caches(mut w: Wrecks, models: WreckModels, phys: PhysicsWorld, tick: u32) {
     // 1. Sample active recorders
     if w.recorders.len() > 0u64 {
         let rkeys = w.recorders.keys_cloned()
         for i in 0u64..rkeys.len() {
             let target = rkeys[i].clone()
             let .Some(rec) = w.recorders.remove(target) else { continue }
-            if !w.defs.contains(target) {
+            if !models.defs.contains(target) {
                 let _ = w.recorders.insert(target, move rec)
                 continue
             }
@@ -499,12 +509,11 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, phys: PhysicsWorld, tick: u32) {
                 .Some(ep) => Motion { t: ep.translation, q: ep.rotation }
                 .None => Motion.still()
             }
-            let home_q = pe_math.Quat.from_array(base.q).normalize_or_identity().conjugate()
             for ri in 0u64..w.log.rows.len() {
                 let row = w.log.rows[ri]
                 if row.sequence > rec.last_log_seq && row.target == target {
                     let lpt = base.back(row.point)
-                    let ldir = home_q.mul_vec3(pe_math.Vec3.from_array(row.dir)).to_array()
+                    let ldir = base.turn().conjugate().mul_vec3(pe_math.Vec3.from_array(row.dir).as_dvec3()).as_vec3().to_array()
                     rec.track.events.push(CacheEvent {
                         tick: rel
                         kind: row.kind
@@ -544,8 +553,7 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, phys: PhysicsWorld, tick: u32) {
                 if pb.looping {
                     let span = tr.length.to_f32()
                     if next >= span || next < 0.0f32 {
-                        let rem = next - std.f32.floor(next / span) * span
-                        next = pe_math.f32_min(rem, max_t)
+                        next = pe_math.f32_min(around_track(next, span), max_t)
                         wrapped = true
                     }
                 } else {
@@ -567,15 +575,14 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, phys: PhysicsWorld, tick: u32) {
                     .Some(ep) => Motion { t: ep.translation, q: ep.rotation }
                     .None => Motion.still()
                 }
-                let bq = pe_math.Quat.from_array(base.q).normalize_or_identity()
-                let table_floor = match w.defs.get_view(target) { .Some(d) => d.table.floor, .None => 0.0f32 }
+                let table_floor = match models.defs.get_view(target) { .Some(d) => d.table.floor, .None => 0.0f32 }
                 let from_tick = match pb.last_emitted { .Some(t) => t.saturating_add(1u32), .None => 0u32 }
                 if cur_tick >= from_tick {
                     for ei in 0u64..tr.events.len() {
                         let ev = tr.events[ei]
                         if ev.tick >= from_tick && ev.tick <= cur_tick {
                             let wp = base.at(ev.point)
-                            let wdir = bq.mul_vec3(pe_math.Vec3.from_array(ev.dir)).to_array()
+                            let wdir = base.out(pe_math.Vec3.from_array(ev.dir)).to_array()
                             let floor = pe_math.f32_max(phys.terrain.height(wp[0u64], wp[2u64]), base.t[1u64] + table_floor)
                             replay.push(BreakEvent {
                                 sequence: 0u32
@@ -606,9 +613,9 @@ pub fn Wrecks.tick_caches(mut w: Wrecks, phys: PhysicsWorld, tick: u32) {
     }
 }
 
-pub fn Wrecks.playback_pieces(w: Wrecks, entity: str, alpha: f32) -> Option<Option<WreckPieces>> {
+pub fn Wrecks.playback_pieces(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<Option<WreckPieces>> {
     let .Some(pb) = w.playbacks.get_view(entity) else { return .None }
-    let .Some(def) = w.defs.get_view(entity) else { return .None }
+    let .Some(def) = models.defs.get_view(entity) else { return .None }
     let .Some(tr) = w.caches.get_view(pb.name) else { return .None }
     let moving = std.f32.abs(pb.tick_f - pb.prev_tick_f) > 1.0e-6f32
     let eval_tick = if moving { pb.prev_tick_f + (pb.tick_f - pb.prev_tick_f) * alpha } else { pb.tick_f }
@@ -624,7 +631,7 @@ pub fn Wrecks.playback_pieces(w: Wrecks, entity: str, alpha: f32) -> Option<Opti
 }
 
 // ============================================================================
-// JSON Serialization for Wrecks.save / Wrecks.load (v1/v2 exact wire format)
+// Reading a saved state (`wreck_text.blood` writes it), and cache tracks as JSON
 // ============================================================================
 
 priv fn motion_to_json(m: Motion) -> std.json.Value {
@@ -638,20 +645,6 @@ priv fn motion_from_json(v: std.json.Value) -> Motion fails { DestructionError }
     let t = jget_vec3(v, "t") ?? [0.0f32, 0.0f32, 0.0f32]
     let q = jget_vec4(v, "q") ?? [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     Motion { t, q }
-}
-
-priv fn place_to_json(p: Place) -> std.json.Value {
-    match p {
-        .Stands => jstr("stands")
-        .Loose => jstr("loose")
-        .Rests => jstr("rests")
-        .Crumbles { left } => {
-            let o = JObj.new()
-            o.put("crumbles", ju32(left))
-            o.build()
-        }
-        .Gone => jstr("gone")
-    }
 }
 
 priv fn place_from_json(v: std.json.Value) -> Place fails { DestructionError } {
@@ -673,25 +666,6 @@ priv fn place_from_json(v: std.json.Value) -> Place fails { DestructionError } {
         }
         _ => fail destr_err("bad place")
     }
-}
-
-priv fn group_to_json(g: LumpGroup) -> std.json.Value {
-    let o = JObj.new()
-    o.put("id", ju32(g.id))
-    o.put("parts", ju32_list(g.parts.view_of()))
-    o.put("pivot", jvec3(g.pivot))
-    o.put("at", motion_to_json(g.at))
-    o.put("was", motion_to_json(g.was))
-    o.put("mark", motion_to_json(g.mark))
-    o.put("speed", jvec3(g.speed))
-    o.put("spin", jvec3(g.spin))
-    o.put("solid", jbool(g.solid))
-    o.put("free", jbool(g.free))
-    if g.thrown { o.put("thrown", jbool(true)) }
-    if g.submerged { o.put("submerged", jbool(true)) }
-    o.put("age", ju32(g.age))
-    o.put("quiet", ju32(g.quiet))
-    o.build()
 }
 
 priv fn group_from_json(v: std.json.Value) -> LumpGroup fails { DestructionError } {
@@ -722,60 +696,6 @@ priv fn group_from_json(v: std.json.Value) -> LumpGroup fails { DestructionError
         age: jget_u32(v, "age") ?? 0u32
         quiet: jget_u32(v, "quiet") ?? 0u32
     }
-}
-
-priv fn wreck_to_json(wk: Wreck) -> std.json.Value {
-    let o = JObj.new()
-    o.put("worn", jf32_list(wk.worn.view_of()))
-    let pl = Vec.with_capacity<std.json.Value>(wk.place.len())
-    for i in 0u64..wk.place.len() { pl.push(place_to_json(wk.place[i])) }
-    o.put("place", jlist(move pl))
-    o.put("cut", ju32_list(wk.cut.view_of()))
-    let lies_o = JObj.new()
-    for i in 0u64..wk.lies.len() {
-        lies_o.put("${wk.lies[i].part}", motion_to_json(wk.lies[i].motion))
-    }
-    o.put("lies", lies_o.build())
-    let grps = Vec.with_capacity<std.json.Value>(wk.groups.len())
-    for i in 0u64..wk.groups.len() { grps.push(group_to_json(wk.groups[i])) }
-    o.put("groups", jlist(move grps))
-    let hps = Vec.with_capacity<std.json.Value>(wk.heaps.len())
-    for i in 0u64..wk.heaps.len() {
-        let ho = JObj.new()
-        ho.put("shows", jf32(wk.heaps[i].shows))
-        ho.put("showed", jf32(wk.heaps[i].showed))
-        ho.put("holds", jf32(wk.heaps[i].holds))
-        hps.push(ho.build())
-    }
-    o.put("heaps", jlist(move hps))
-    o.put("next", ju32(wk.next))
-    o.put("version", ju32(wk.version))
-    o.put("broken", jbool(wk.broken))
-    o.put("falling", jbool(wk.falling))
-    o.put("unsure", jbool(wk.unsure))
-    o.put("reshape", jbool(wk.reshape))
-    if wk.holes.len() > 0u64 {
-        let hs = Vec.with_capacity<std.json.Value>(wk.holes.len())
-        for i in 0u64..wk.holes.len() {
-            let pair = Vec.with_capacity<std.json.Value>(2u64)
-            pair.push(jvec3(wk.holes[i].center))
-            pair.push(jf32(wk.holes[i].reach))
-            hs.push(jlist(move pair))
-        }
-        o.put("holes", jlist(move hs))
-    }
-    if wk.anchors.len() > 0u64 {
-        let ao = JObj.new()
-        for i in 0u64..wk.anchors.len() { ao.put("${wk.anchors[i].part}", jbool(wk.anchors[i].value)) }
-        o.put("anchors", ao.build())
-    }
-    if wk.rest_age.len() > 0u64 {
-        let ro = JObj.new()
-        for i in 0u64..wk.rest_age.len() { ro.put("${wk.rest_age[i].part}", ju32(wk.rest_age[i].value)) }
-        o.put("rest_age", ro.build())
-    }
-    o.put("cause", ju32(wk.cause))
-    o.build()
 }
 
 priv fn parse_u32_decimal(s: str) -> Option<u32> {
@@ -892,25 +812,6 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
     }
 }
 
-priv fn break_event_to_json(e: BreakEvent) -> std.json.Value {
-    let o = JObj.new()
-    o.put("sequence", ju32(e.sequence))
-    o.put("tick", ju32(e.tick))
-    o.put("target", jstr(e.target))
-    o.put("kind", jstr(e.kind.as_str()))
-    o.put("point", jvec3(e.point))
-    o.put("size", jf32(e.size))
-    o.put("volume", jf32(e.volume))
-    o.put("speed", jf32(e.speed))
-    o.put("cause", ju32(e.cause))
-    if e.material != 0u16 { o.put("material", ju32(e.material.to_u32())) }
-    if e.floor != 0.0f32 { o.put("floor", jf32(e.floor)) }
-    if e.color[0u64] != 0.0f32 || e.color[1u64] != 0.0f32 || e.color[2u64] != 0.0f32 { o.put("color", jvec3(e.color)) }
-    if e.dir[0u64] != 0.0f32 || e.dir[1u64] != 0.0f32 || e.dir[2u64] != 0.0f32 { o.put("dir", jvec3(e.dir)) }
-    if e.water { o.put("water", jbool(true)) }
-    o.build()
-}
-
 priv fn break_event_from_json(v: std.json.Value) -> BreakEvent fails { DestructionError } {
     let ks = jget_str(v, "kind") ?? "hit"
     let .Some(kind) = BreakKind.from_str(ks) else { fail destr_err("bad break kind $ks") }
@@ -932,15 +833,6 @@ priv fn break_event_from_json(v: std.json.Value) -> BreakEvent fails { Destructi
     }
 }
 
-priv fn log_to_json(l: BreakLog) -> std.json.Value {
-    let o = JObj.new()
-    let rows = Vec.with_capacity<std.json.Value>(l.rows.len())
-    for i in 0u64..l.rows.len() { rows.push(break_event_to_json(l.rows[i])) }
-    o.put("rows", jlist(move rows))
-    o.put("sequence", ju32(l.sequence))
-    o.build()
-}
-
 priv fn log_from_json(v: std.json.Value) -> BreakLog fails { DestructionError } {
     let rows = Vec.new<BreakEvent>()
     if jget(v, "rows") is .Some(rv) {
@@ -949,23 +841,6 @@ priv fn log_from_json(v: std.json.Value) -> BreakLog fails { DestructionError } 
         }
     }
     BreakLog { rows: move rows, sequence: jget_u32(v, "sequence") ?? 0u32 }
-}
-
-priv fn field_to_json(f: WreckField) -> std.json.Value {
-    let o = JObj.new()
-    o.put("shape", jstr(f.shape.as_str()))
-    o.put("mode", jstr(f.mode.as_str()))
-    o.put("falloff", jstr(f.falloff.as_str()))
-    o.put("point", jvec3(f.point))
-    if f.to is .Some(t) { o.put("to", jvec3(t)) }
-    o.put("extent", jvec3(f.extent))
-    o.put("amount", jf32(f.amount))
-    if f.impulse is .Some(imp) { o.put("impulse", jf32(imp)) }
-    if f.direction is .Some(d) { o.put("direction", jvec3(d)) }
-    o.put("cause", ju32(f.cause))
-    o.put("delay", ju32(f.delay))
-    o.put("duration", ju32(f.duration))
-    o.build()
 }
 
 priv fn field_from_json(v: std.json.Value) -> WreckField fails { DestructionError } {
@@ -1166,100 +1041,7 @@ pub fn CacheTrack.from_json(v: std.json.Value) -> CacheTrack fails { Destruction
     CacheTrack { version: ver, parts, mounds, length, frames: move frames, events: move events }
 }
 
-pub fn Wrecks.save_bytes(w: Wrecks) -> Vec<u8> {
-    let live_o = JObj.new()
-    let lkeys = w.live.keys_cloned()
-    for i in 0u64..lkeys.len() {
-        if w.live.get_view(lkeys[i]) is .Some(wk) { live_o.put(lkeys[i], wreck_to_json(wk)) }
-    }
-    let v1_only = w.fields.len() == 0u64
-        && w.next_field == 0u32
-        && !w.unions_dirty
-        && w.caches.len() == 0u64
-        && w.recorders.len() == 0u64
-        && w.playbacks.len() == 0u64
-    let doc = if v1_only {
-        let pair = Vec.with_capacity<std.json.Value>(2u64)
-        pair.push(live_o.build())
-        pair.push(log_to_json(w.log))
-        jlist(move pair)
-    } else {
-        let o = JObj.new()
-        o.put("v", ju32(2u32))
-        o.put("live", live_o.build())
-        o.put("log", log_to_json(w.log))
-        let flds = Vec.with_capacity<std.json.Value>(w.fields.len())
-        for i in 0u64..w.fields.len() {
-            let sf = w.fields[i]
-            let sfo = JObj.new()
-            sfo.put("id", ju32(sf.id))
-            if sf.target is .Some(t) { sfo.put("target", jstr(t)) }
-            sfo.put("start", ju32(sf.start))
-            sfo.put("end", ju32(sf.end))
-            sfo.put("field", field_to_json(sf.field))
-            flds.push(sfo.build())
-        }
-        o.put("fields", jlist(move flds))
-        o.put("nextField", ju32(w.next_field))
-        if w.unions_dirty {
-            let uo = JObj.new()
-            let ukeys = w.unions.keys_cloned()
-            for i in 0u64..ukeys.len() {
-                if w.unions.get_view(ukeys[i]) is .Some(ms) {
-                    let arr = Vec.with_capacity<std.json.Value>(ms.len())
-                    for j in 0u64..ms.len() { arr.push(jstr(ms[j])) }
-                    uo.put(ukeys[i], jlist(move arr))
-                }
-            }
-            o.put("unions", uo.build())
-        } else {
-            o.put("unions", jnull())
-        }
-        let co = JObj.new()
-        let ckeys = w.caches.keys_cloned()
-        for i in 0u64..ckeys.len() {
-            if w.caches.get_view(ckeys[i]) is .Some(tr) { co.put(ckeys[i], tr.to_json()) }
-        }
-        o.put("caches", co.build())
-        let ro = JObj.new()
-        let rkeys = w.recorders.keys_cloned()
-        for i in 0u64..rkeys.len() {
-            if w.recorders.get_view(rkeys[i]) is .Some(rec) {
-                let reo = JObj.new()
-                reo.put("name", jstr(rec.name))
-                reo.put("startTick", ju32(rec.start_tick))
-                reo.put("lastLogSeq", ju32(rec.last_log_seq))
-                if rec.last_version is .Some(lv) { reo.put("lastVersion", ju32(lv)) } else { reo.put("lastVersion", jnull()) }
-                reo.put("wasMoving", jbool(rec.was_moving))
-                reo.put("track", rec.track.to_json())
-                ro.put(rkeys[i], reo.build())
-            }
-        }
-        o.put("recorders", ro.build())
-        let po = JObj.new()
-        let pkeys = w.playbacks.keys_cloned()
-        for i in 0u64..pkeys.len() {
-            if w.playbacks.get_view(pkeys[i]) is .Some(pb) {
-                let pbo = JObj.new()
-                pbo.put("name", jstr(pb.name))
-                pbo.put("prevTickF", jf32(pb.prev_tick_f))
-                pbo.put("tickF", jf32(pb.tick_f))
-                pbo.put("rate", jf32(pb.rate))
-                pbo.put("looping", jbool(pb.looping))
-                pbo.put("paused", jbool(pb.paused))
-                pbo.put("emitEvents", jbool(pb.emit_events))
-                if pb.last_emitted is .Some(le) { pbo.put("lastEmitted", ju32(le)) }
-                pbo.put("version", ju32(pb.version))
-                po.put(pkeys[i], pbo.build())
-            }
-        }
-        o.put("playbacks", po.build())
-        o.build()
-    }
-    std.bytes.of_str(jencode_canonical(doc))
-}
-
-pub fn Wrecks.load_bytes(mut w: Wrecks, bytes: [u8]) fails { DestructionError } {
+pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails { DestructionError } {
     let buf = Vec.with_capacity<u8>(bytes.len())
     for i in 0u64..bytes.len() { buf.push(bytes[i]) }
     let text = std.text.from_utf8(buf) catch {
@@ -1384,7 +1166,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, bytes: [u8]) fails { DestructionError } 
     let lkeys = live.keys_cloned()
     for i in 0u64..lkeys.len() {
         let id = lkeys[i]
-        let .Some(def) = w.defs.get_view(id) else { fail destr_err("$id does not break in this scene") }
+        let .Some(def) = models.defs.get_view(id) else { fail destr_err("$id does not break in this scene") }
         let .Some(wk) = live.get_view(id) else { continue }
         let np = def.table.parts.len()
         let nj = def.table.joins.len()
@@ -1417,7 +1199,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, bytes: [u8]) fails { DestructionError } 
     }
     match saved_unions {
         .Some(u) => { w.unions = move u; w.unions_dirty = true }
-        .None => { w.unions = w.authored_unions(); w.unions_dirty = false }
+        .None => { w.unions = models.authored_unions(); w.unions_dirty = false }
     }
     w.live = move live
     w.log = move log
@@ -1507,11 +1289,11 @@ priv fn parse_field_args(args: std.json.Value) -> Result<WreckField, u32> {
     .Ok(WreckField { shape, mode, falloff, point, to, extent, amount, impulse, direction, cause, delay, duration })
 }
 
-pub fn wreck_query(w: Wrecks, method: str, args: std.json.Value, phys: PhysicsWorld) -> Option<std.json.Value> {
+pub fn wreck_query(w: Wrecks, models: WreckModels, method: str, args: std.json.Value, phys: PhysicsWorld) -> Option<std.json.Value> {
     if method == "condition" {
         let tgt = jget_str(args, "target") ?? ""
         let o = JObj.new()
-        match w.condition(tgt) {
+        match w.condition(models, tgt) {
             .None => {
                 o.put("available", jbool(false))
                 o.put("health", jf32(0.0f32))
@@ -1565,7 +1347,7 @@ pub fn wreck_query(w: Wrecks, method: str, args: std.json.Value, phys: PhysicsWo
             vols.push(jf32(r.volume))
             speeds.push(jf32(r.speed))
             causes.push(ju32(r.cause))
-            let mname = match w.defs.get_view(r.target) {
+            let mname = match models.defs.get_view(r.target) {
                 .Some(d) => {
                     let mi = r.material.to_u64()
                     if mi < d.table.materials.len() { d.table.materials[mi].name.clone() } else { d.table.matter.name.clone() }
@@ -1629,7 +1411,7 @@ pub fn wreck_query(w: Wrecks, method: str, args: std.json.Value, phys: PhysicsWo
     }
     if method == "inspectBreakable" {
         let tgt = jget_str(args, "target") ?? ""
-        return .Some(w.inspect_json(tgt, args, phys))
+        return .Some(w.inspect_json(models, tgt, args, phys))
     }
     if method == "cacheExport" {
         let name = jget_str(args, "name") ?? ""
@@ -1689,6 +1471,7 @@ pub fn wreck_query(w: Wrecks, method: str, args: std.json.Value, phys: PhysicsWo
 
 pub fn wreck_command(
     mut w: Wrecks,
+    models: WreckModels,
     method: str,
     args: std.json.Value,
     mut phys: PhysicsWorld,
@@ -1699,7 +1482,7 @@ pub fn wreck_command(
         .None => .None
     }
     let known = match target {
-        .Some(t) => w.defs.contains(t)
+        .Some(t) => models.defs.contains(t)
         .None => false
     }
     let reply = if method == "strike" {
@@ -1724,20 +1507,20 @@ pub fn wreck_command(
             }
             let blow = Strike { from, to, radius, damage, impulse, cause: arg_u32(args, "cause") }
             let tgt_c: Option<str> = match target { .Some(s) => .Some(s.clone()), .None => .None }
-            let hit_ids = w.strike(phys, tick, tgt_c, blow)
+            let hit_ids = w.strike(models, phys, tick, tgt_c, blow)
             Reply.ok(hit_ids.len().to_u32(), tick)
         }
     } else if method == "collapse" {
         match target {
             .Some(t) => if known {
-                Reply.ok(if w.collapse(phys, t, arg_u32(args, "cause")) { 1u32 } else { 0u32 }, tick)
+                Reply.ok(if w.collapse(models, phys, t, arg_u32(args, "cause")) { 1u32 } else { 0u32 }, tick)
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
     } else if method == "repair" {
         match target {
             .Some(t) => if known {
-                Reply.ok(if w.repair(mut phys, t) { 1u32 } else { 0u32 }, tick)
+                Reply.ok(if w.repair(models, mut phys, t) { 1u32 } else { 0u32 }, tick)
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
@@ -1748,7 +1531,7 @@ pub fn wreck_command(
             match parse_field_args(args) {
                 .Ok(fld) => {
                     let tgt_c: Option<str> = match target { .Some(s) => .Some(s.clone()), .None => .None }
-                    match w.submit_field(mut phys, tick, move tgt_c, fld) {
+                    match w.submit_field(models, mut phys, tick, move tgt_c, fld) {
                         .Ok((cnt, eff)) => Reply.ok(cnt, eff)
                         .Err(_) => Reply.fail(BUSY)
                     }
@@ -1773,13 +1556,13 @@ pub fn wreck_command(
         if ids.len() == 0u64 {
             Reply.fail(NO_MATCH)
         } else {
-            let added = w.join_union(group, ids.view_of())
+            let added = w.join_union(models, group, ids.view_of())
             if added == 0u32 { Reply.fail(ABSENT) } else { Reply.ok(added, tick) }
         }
     } else if method == "unweld" {
         match target {
             .Some(t) => if known {
-                if w.leave_union(t) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                if w.leave_union(models, t) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
@@ -1791,7 +1574,7 @@ pub fn wreck_command(
                 } else {
                     let .Some(name) = jget_str(args, "name") else { return .Some(Reply.fail(MALFORMED).to_json()) }
                     if !pe_plugin.valid_id(name) { return .Some(Reply.fail(MALFORMED).to_json()) }
-                    match w.cache_record_start(tick, t, name) {
+                    match w.cache_record_start(models, tick, t, name) {
                         .Ok(true) => Reply.ok(1u32, tick)
                         .Ok(false) => Reply.fail(ABSENT)
                         .Err(_) => Reply.fail(BUSY)
@@ -1813,7 +1596,7 @@ pub fn wreck_command(
                 if !std.f32.is_finite(tk) || !std.f32.is_finite(rate) {
                     Reply.fail(MALFORMED)
                 } else {
-                    match w.cache_play(mut phys, t, name, tk, rate, looping, paused, emit_events) {
+                    match w.cache_play(models, mut phys, t, name, tk, rate, looping, paused, emit_events) {
                         .Ok(true) => Reply.ok(1u32, tick)
                         .Ok(false) => Reply.fail(NO_MATCH)
                         .Err(_) => Reply.fail(MALFORMED)
@@ -1835,7 +1618,7 @@ pub fn wreck_command(
     } else if method == "cacheStop" {
         match target {
             .Some(t) => if known {
-                if w.cache_stop(mut phys, t) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                if w.cache_stop(models, mut phys, t) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
