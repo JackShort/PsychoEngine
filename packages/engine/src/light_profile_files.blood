@@ -1,0 +1,255 @@
+/// How a spot spreads its light: measured by photometry (an `.ies` file), or a picture that the spot
+/// projects. Both become one square of texels, which the asset keeps in its settings.
+///
+/// Port of `crates/world/src/light_profile.rs`.
+namespace engine
+
+/// Texels along each side.
+priv const PROFILE_EDGE: u64 = 128u64
+priv const MOST_IES_BYTES: u64 = 4194304u64
+
+/// Type C photometry of an LM-63 file. Vertical angles run from the axis of the beam, horizontal ones
+/// about it.
+pub struct Photometry {
+    pub vertical: Vec<f32>
+    pub horizontal: Vec<f32>
+    /// Candela with the file's factor in them, one row of vertical angles for each horizontal one.
+    pub candela: Vec<f32>
+}
+
+/// The texels are in sRGB, row by row, with one or three channels.
+pub struct ProfileTexels {
+    pub projected: bool
+    pub channels: u64
+    pub texels: Vec<u8>
+    /// Measured ones only: the values, whose largest is one, over the whole sphere in steradians
+    pub solid_angle: f32 = 0.0f32
+    pub peak_candela: f32 = 0.0f32
+    pub lumens: f32 = 0.0f32
+}
+
+priv fn ies_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", "IES: ${message}") }
+
+/// The numbers of an `.ies` file, one after the other.
+priv struct IesNumbers {
+    words: Vec<str>
+    at: u64 = 0u64
+}
+
+priv fn IesNumbers.next(mut n: IesNumbers) -> Result<f32, EngineFault> {
+    if n.at >= n.words.len() { return .Err(ies_fault("the file ends early")) }
+    let word = n.words[n.at].clone()
+    n.at += 1u64
+    let v = (std.num.parse_f64(word) catch { _ => return .Err(ies_fault("expected a number, found '${word}'")) }).to_f32()
+    if !std.f32.is_finite(v) { return .Err(ies_fault("numbers must be finite")) }
+    .Ok(v)
+}
+
+priv fn IesNumbers.many(mut n: IesNumbers, count: u64) -> Result<Vec<f32>, EngineFault> {
+    // No more is set aside than the file can have
+    let out = Vec.with_capacity<f32>(std.num.min(count, n.words.len()))
+    for _i in 0u64..count { out.push(n.next()?) }
+    .Ok(move out)
+}
+
+/// How many angles there are.
+priv fn IesNumbers.count(mut n: IesNumbers) -> Result<u64, EngineFault> {
+    let v = n.next()?
+    if v < 1.0f32 || v > 1024.0f32 || std.f32.floor(v) != v { return .Err(ies_fault("1 to 1024 vertical and horizontal angles")) }
+    .Ok(v.to_u64())
+}
+
+priv fn ascending(a: [f32], most: f32) -> bool {
+    for i in 0u64..a.len() {
+        if a[i] < 0.0f32 || a[i] > most { return false }
+        if i > 0u64 && a[i - 1u64] >= a[i] { return false }
+    }
+    true
+}
+
+/// Reads LM-63-1995 and LM-63-2002, and older files without their first line. An included tilt table is
+/// passed over, one in another file is refused.
+pub fn read_ies(text: str) -> Result<Photometry, EngineFault> {
+    if text.len() > MOST_IES_BYTES { return .Err(ies_fault("file exceeds 4 MiB")) }
+    let lines = std.text.lines(text)
+    let tilt: Option<str> = .None
+    let words = Vec.new<str>()
+    for i in 0u64..lines.len() {
+        if tilt is .None {
+            let line = lines[i].trim().to_owned()
+            if line.starts_with("TILT=") {
+                let rest: [u8] = line
+                tilt = .Some(std.text.ascii_upper_str(std.text.from_utf8_lossy(rest[5u64..rest.len()]).trim().to_owned()))
+            }
+            continue
+        }
+        let more = std.text.split_whitespace(lines[i].replace(",", " "))
+        for k in 0u64..more.len() { words.push(more[k].clone()) }
+    }
+    let .Some(kind_of_tilt) = tilt else { return .Err(ies_fault("no TILT= line")) }
+    let n = IesNumbers { words: move words }
+    if kind_of_tilt == "INCLUDE" {
+        let _ = n.next()?
+        let pairs = n.next()?
+        if pairs < 0.0f32 || pairs > 1000.0f32 || std.f32.floor(pairs) != pairs { return .Err(ies_fault("invalid tilt table")) }
+        let _ = n.many(2u64 * pairs.to_u64())?
+    } else if kind_of_tilt != "NONE" {
+        return .Err(ies_fault("tilt data in another file is not supported"))
+    }
+    // How many lamps, and their lumens
+    let _ = n.many(2u64)?
+    let factor = n.next()?
+    let rows = n.count()?
+    let turns = n.count()?
+    let kind = n.next()?
+    // Units, width, length and height, then two factors of the ballast and the watts
+    let _ = n.many(7u64)?
+    if kind != 1.0f32 { return .Err(ies_fault("only type C photometry is supported")) }
+    if factor <= 0.0f32 { return .Err(ies_fault("the candela multiplier must be positive")) }
+    let vertical = n.many(rows)?
+    let horizontal = n.many(turns)?
+    let candela = n.many(rows * turns)?
+    let peak = 0.0f32
+    for i in 0u64..candela.len() {
+        candela[i] = (if candela[i] > 0.0f32 { candela[i] } else { 0.0f32 }) * factor
+        if candela[i] > peak { peak = candela[i] }
+    }
+    if !ascending(vertical.view_of(), 180.0f32) { return .Err(ies_fault("vertical angles must ascend within 0–180°")) }
+    let (first, last) = (horizontal[0u64], horizontal[turns - 1u64])
+    let whole = first == 0.0f32 && (last == 0.0f32 || last == 90.0f32 || last == 180.0f32 || last == 360.0f32) || first == 90.0f32 && last == 270.0f32
+    if !whole || !ascending(horizontal.view_of(), 360.0f32) { return .Err(ies_fault("horizontal angles must cover 0, 0–90, 0–180, 0–360 or 90–270°")) }
+    if peak <= 0.0f32 { return .Err(ies_fault("the file emits no light")) }
+    .Ok(Photometry { vertical: move vertical, horizontal: move horizontal, candela: move candela })
+}
+
+/// The place below `x` in `a`, the next one, and how far `x` is on the way there.
+priv fn between(a: [f32], x: f32) -> (u64, u64, f32) {
+    let last = a.len() - 1u64
+    if last == 0u64 || x <= a[0u64] { return (0u64, 0u64, 0.0f32) }
+    if x >= a[last] { return (last, last, 0.0f32) }
+    let (low, high) = (0u64, last)
+    while high - low > 1u64 {
+        let middle = (low + high) / 2u64
+        if a[middle] <= x { low = middle } else { high = middle }
+    }
+    (low, high, (x - a[low]) / (a[high] - a[low]))
+}
+
+/// The horizontal angle of the file that is the same as `phi`.
+priv fn Photometry.folded(m: Photometry, phi: f32) -> f32 {
+    let p = std.f32.rem_euclid(phi, 360.0f32)
+    let first = m.horizontal[0u64]
+    let last = m.horizontal[m.horizontal.len() - 1u64]
+    if last == 0.0f32 { return 0.0f32 }
+    if first == 90.0f32 { return if p >= 90.0f32 && p <= 270.0f32 { p } else { std.f32.rem_euclid(180.0f32 - p, 360.0f32) } }
+    if last == 360.0f32 { return p }
+    let half = if p > 180.0f32 { 360.0f32 - p } else { p }
+    if last == 90.0f32 && half > 90.0f32 { 180.0f32 - half } else { half }
+}
+
+/// Candela at `theta` degrees from the axis and `phi` degrees about it. None beyond what was measured.
+pub fn Photometry.intensity(m: Photometry, theta: f32, phi: f32) -> f32 {
+    let rows = m.vertical.len()
+    if theta < m.vertical[0u64] - 1e-4f32 || theta > m.vertical[rows - 1u64] + 1e-4f32 { return 0.0f32 }
+    let (v0, v1, down) = between(m.vertical.view_of(), theta)
+    let (h0, h1, around) = between(m.horizontal.view_of(), m.folded(phi))
+    let a = m.candela[h0 * rows + v0] + (m.candela[h0 * rows + v1] - m.candela[h0 * rows + v0]) * down
+    let b = m.candela[h1 * rows + v0] + (m.candela[h1 * rows + v1] - m.candela[h1 * rows + v0]) * down
+    a + (b - a) * around
+}
+
+/// All the light that the lamp gives.
+pub fn Photometry.lumens(m: Photometry) -> f32 {
+    let total = 0.0
+    for j in 0u64..360u64 {
+        let theta = (j.to_f64() + 0.5) * 180.0 / 360.0
+        let ring = std.f64.sin(theta * std.f64.PI / 180.0) * (std.f64.PI / 360.0) * (2.0 * std.f64.PI / 720.0)
+        for i in 0u64..720u64 { total += m.intensity(theta.to_f32(), (i.to_f32() + 0.5f32) * 360.0f32 / 720.0f32).to_f64() * ring }
+    }
+    total.to_f32()
+}
+
+fn profile_to_srgb(x: f32) -> u8 {
+    let v = if x > 1.0f32 { 1.0f32 } else if x > 0.0f32 { x } else { 0.0f32 }
+    let s = if v <= 0.0031308f32 { 12.92f32 * v } else { 1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32 }
+    (s * 255.0f32 + 0.5f32).to_u32().to_u8()
+}
+
+fn profile_from_srgb(v: u8) -> f32 {
+    let s = v.to_f32() / 255.0f32
+    if s <= 0.04045f32 { s / 12.92f32 } else { std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+/// Measured light at the middle of each texel: about the beam from left to right, away from it from top to
+/// bottom. The largest value is one.
+pub fn measured_profile(m: Photometry) -> ProfileTexels {
+    let peak = 0.0f32
+    for i in 0u64..m.candela.len() { if m.candela[i] > peak { peak = m.candela[i] } }
+    let side = PROFILE_EDGE.to_f32()
+    let texels = Vec.with_capacity<u8>(PROFILE_EDGE * PROFILE_EDGE)
+    let solid = 0.0
+    let cell = (std.f64.PI / PROFILE_EDGE.to_f64()) * (2.0 * std.f64.PI / PROFILE_EDGE.to_f64())
+    for j in 0u64..PROFILE_EDGE {
+        let theta = (j.to_f32() + 0.5f32) * 180.0f32 / side
+        let ring = std.f64.sin(theta.to_f64() * std.f64.PI / 180.0) * cell
+        for i in 0u64..PROFILE_EDGE {
+            let code = profile_to_srgb(m.intensity(theta, (i.to_f32() + 0.5f32) * 360.0f32 / side) / peak)
+            solid += profile_from_srgb(code).to_f64() * ring
+            texels.push(code)
+        }
+    }
+    ProfileTexels { projected: false, channels: 1u64, texels: move texels, solid_angle: solid.to_f32(), peak_candela: peak, lumens: m.lumens() }
+}
+
+/// The mean light of a picture under each texel. It has one channel if the picture has no colour.
+pub fn projected_profile(rgba: [u8], width: u64, height: u64) -> Result<ProfileTexels, EngineFault> {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 || rgba.len() != width * height * 4u64 {
+        return .Err(EngineFault.new("invalid_request", "a projected profile needs an image of 1 to 8192 pixels a side"))
+    }
+    let light = [profile_from_srgb(v.to_u8()) for v in 0u32..256u32]
+    let linear = Vec.with_capacity<[f32; 3]>(PROFILE_EDGE * PROFILE_EDGE)
+    let grey = true
+    for j in 0u64..PROFILE_EDGE {
+        let (y0, y1) = covered(j, height)
+        for i in 0u64..PROFILE_EDGE {
+            let (x0, x1) = covered(i, width)
+            let sum = [0.0f32; 3]
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y * width + x) * 4u64
+                    let alpha = rgba[at + 3u64].to_f32() / 255.0f32
+                    for c in 0u64..3u64 { sum[c] += light[rgba[at + c].to_u64()] * alpha }
+                }
+            }
+            let share = ((y1 - y0) * (x1 - x0)).to_f32()
+            for c in 0u64..3u64 { sum[c] = sum[c] / share }
+            if std.f32.abs(sum[0u64] - sum[1u64]) >= 0.001f32 || std.f32.abs(sum[1u64] - sum[2u64]) >= 0.001f32 { grey = false }
+            linear.push(sum)
+        }
+    }
+    let channels = if grey { 1u64 } else { 3u64 }
+    let texels = Vec.with_capacity<u8>(linear.len() * channels)
+    for i in 0u64..linear.len() { for c in 0u64..channels { texels.push(profile_to_srgb(linear[i][c])) } }
+    .Ok(ProfileTexels { projected: true, channels, texels: move texels })
+}
+
+/// The pixels along one side that lie under a texel, at least one.
+priv fn covered(texel: u64, pixels: u64) -> (u64, u64) {
+    let from = texel * pixels / PROFILE_EDGE
+    let to = ((texel + 1u64) * pixels + PROFILE_EDGE - 1u64) / PROFILE_EDGE
+    (from, std.num.min(std.num.max(to, from + 1u64), pixels))
+}
+
+/// What the asset and the answer of the import tell of the profile. `with_texels` for the asset.
+pub fn ProfileTexels.to_json(p: ProfileTexels, with_texels: bool) -> str {
+    let jb = JsonOut.with_capacity(if with_texels { p.texels.len() * 2u64 } else { 256u64 })
+    jb.push_raw("{\"mapping\":"); jb.push_str(if p.projected { "projected" } else { "photometric" })
+    jb.push_raw(",\"size\":"); jb.push_u64(PROFILE_EDGE)
+    jb.push_raw(",\"channels\":"); jb.push_u64(p.channels)
+    jb.push_raw(",\"solidAngle\":"); jb.push_f32(p.solid_angle)
+    jb.push_raw(",\"peakCandela\":"); jb.push_f32(p.peak_candela)
+    jb.push_raw(",\"lumens\":"); jb.push_f32(p.lumens)
+    if with_texels { jb.push_raw(",\"data\":"); jb.push_str(pe_codec.base64_encode(p.texels.view_of())) }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

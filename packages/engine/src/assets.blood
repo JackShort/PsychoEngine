@@ -110,6 +110,8 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
             if a.author.trim().len() == 0u64 || a.license.trim().len() == 0u64 {
                 issues.push("enter an author and license for asset '${k}'")
             }
+            if a.author.len() > 256u64 || a.license.len() > 4096u64 { issues.push("author or license of asset '${k}' is too long") }
+            check_asset_settings(k, a, mut issues)
             if a.format == "surface" {
                 if parse_json_obj(a.settings_json) is .Ok(sv) {
                     if j_opt_u64(sv, "slot", 9999u64) is .Ok(slot) {
@@ -133,6 +135,31 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
         issues.push("total asset bytes (${total_bytes}) exceed budget (${MAX_ASSET_TOTAL_BYTES})")
     }
     issues
+}
+
+/// Which cue plays a recording, and which more files belong to an asset.
+priv fn check_asset_settings(k: str, a: AssetRecord, mut issues: Vec<str>) {
+    let settings = object_value(a.settings_json)
+    if a.format == "wav" {
+        if !world.valid_id(j_opt_str(settings, "cue") ?? "") { issues.push("audio asset '${k}' requires a cue event") }
+    } else if settings.get_view("cue") is .Some(_) {
+        issues.push("asset '${k}' is no audio, and only that can play a cue")
+    }
+    let sound = false
+    if texts_of(settings, "files") is .Ok(files) {
+        sound = files.len() <= MOST_ATTACHED_FILES
+        for i in 0u64..files.len() { if attached_file(files[i]) is .None { sound = false } }
+    }
+    if !sound { issues.push("settings.files of '${k}' lists up to ${MOST_ATTACHED_FILES} files as <digest>.<format>") }
+}
+
+priv const MOST_ATTACHED_FILES: u64 = 1024u64
+
+/// The digest and the format of a file that `settings.files` names.
+fn attached_file(name: str) -> Option<(str, str)> {
+    let .Some((digest, format)) = rsplit_once_byte(name, 46u8) else { return .None }
+    for known in ["png", "jpg", "svg", "glb", "wav", "json", "txt"] { if format == known && is_hex_64(digest) { return .Some((digest, format)) } }
+    .None
 }
 
 /// Checks that every runtime-referenced asset is valid and marked `distribute == true`.
