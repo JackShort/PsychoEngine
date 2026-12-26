@@ -22,14 +22,17 @@ pub(super) fn lit_ground(project:&world::Project,run:&world::Run)->bool{
     run.stream_world().is_some_and(|w|project.scene.entities.iter().any(|e|e.components.light.is_some())||!world::levels::stream::cell_lights(&w).is_empty())
 }
 
-/// What this game could draw with after its first frame. A game with levels
-/// brings models this world does not have.
-pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
-    // Few levels have cloth or hair, so their pipelines wait for one: see `expect`.
-    if switching{return Kinds::ALL.without(Kinds::one(Kind::Cloth).union(Kinds::one(Kind::Hair)))}
+/// What this game could draw with after its first frame, which it opened with
+/// `opening`. A game with levels brings models this world does not have. A script can lay a coat over any of
+/// them, if it knows the word: `coats`.
+pub(super) fn possible(project:&world::Project,opening:Kinds,switching:bool,coats:bool)->Kinds{
     let mut kinds=Kinds::default();
+    kinds.add(Kind::Coat,coats);
+    // Few levels have cloth, hair or lacquer, so their pipelines wait for one: see `expect`.
+    if switching{return kinds.union([Kind::Cloth,Kind::Hair,Kind::Coat].into_iter().fold(Kinds::ALL,|all,kind|all.without(Kinds::one(kind))))}
     // Any model can fade.
-    kinds.add(Kind::Blend,true);
+    kinds.add(Kind::Sheer,true);
+    kinds.add(Kind::Blend,coats||Kind::OPAQUE.iter().any(|&(program,kind)|opening.has(kind)&&Kind::blended(program)==Kind::Blend));
     kinds.add(Kind::ViewmodelBlend,true);
     kinds.add(Kind::Clouds,cloudy(project,true));
     // Once there is a lamp, which an edit can add: see `missing`.
@@ -371,6 +374,7 @@ impl Renderer{
         kinds.add(Kind::Cloth,self.ahead.sim);
         self.possible.add(Kind::Cloth,self.ahead.sim);
         self.possible.add(Kind::Hair,kinds.has(Kind::Hair));
+        self.possible.add(Kind::Coat,kinds.has(Kind::Coat));
         self.first=kinds.shared(self.missing());
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=&self.later{later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);}
@@ -400,7 +404,9 @@ impl Renderer{
     /// Create the kinds this frame draws with and the game opened without.
     pub(super) fn admit_kinds(&mut self,drawn:Kinds)->JsResult<()>{
         let missing=|p:&Programs|{
-            let held=if p.visuals.is_none(){p.held().union(Kinds::MODELS)}else{p.held()};
+            let mut held=if p.visuals.is_none(){p.held().union(Kinds::MODELS)}else{p.held()};
+            // It draws the same picture, only slower.
+            held.add(Kind::Sheer,held.has(Kind::Blend));
             drawn.without(held)
         };
         if missing(&self.program).is_empty(){return Ok(())}

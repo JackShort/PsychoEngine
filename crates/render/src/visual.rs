@@ -1212,6 +1212,7 @@ pub(crate) struct Draw {
     pub instances: Range<u32>,
     pub masked: bool,
     pub custom_master: u32,
+    pub program: Program,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CustomRange {
@@ -1298,7 +1299,7 @@ pub(crate) fn has_non_deferred_slab(shading: world::shading::Shading) -> bool {
 /// would run slower on every surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Program {
-    /// Every family but skin, hair and eyes, without a relief map.
+    /// Every family but skin, hair and eyes, without a relief map or a coat.
     #[default]
     Plain = 0,
     /// Pieces with a relief map, and eyes.
@@ -1307,16 +1308,20 @@ pub enum Program {
     Living = 2,
     /// Hair. What skin and hair need is large, and little of it is the same.
     Hair = 3,
+    /// Any other piece under a clear coat, which reflects everything again.
+    Coat = 4,
 }
 impl Program {
-    pub const ALL: [Self; 4] = [Self::Plain, Self::Deep, Self::Living, Self::Hair];
-    /// The program for a family and whether its colour map has a relief map.
-    pub fn of(family: usize, relief: bool) -> Self {
+    pub const ALL: [Self; 5] = [Self::Plain, Self::Deep, Self::Living, Self::Hair, Self::Coat];
+    /// The program for a family, whether its colour map has a relief map, and
+    /// whether it wears a coat.
+    pub fn of(family: usize, relief: bool, coat: bool) -> Self {
         match family {
             3 => Self::Living,
             4 => Self::Hair,
             7 => Self::Deep,
             _ if relief => Self::Deep,
+            _ if coat => Self::Coat,
             _ => Self::Plain,
         }
     }
@@ -1362,9 +1367,9 @@ impl Pending {
     /// sorts faster than one field after the other.
     fn order(&self, at: usize) -> u128 {
         debug_assert!(self.custom_master < 1 << 24);
-        let kind = u32::from(self.custom_master != 0) << 28
-            | u32::from(!self.deferred) << 27
-            | self.custom_master << 3
+        let kind = u32::from(self.custom_master != 0) << 29
+            | u32::from(!self.deferred) << 28
+            | self.custom_master << 4
             | (self.program as u32) << 1
             | u32::from(self.masked);
         // These bits have the order of `f32::total_cmp`.
@@ -1414,7 +1419,7 @@ impl Batch {
         self.custom_gbuf_end = 0;
         if transparent {
             // Sort strictly back-to-front by distance; merge ONLY adjacent draws
-            // that share both mesh range and custom_master so transparent custom
+            // that share mesh range, program and custom_master so transparent custom
             // materials never violate depth compositing order.
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
@@ -1428,7 +1433,7 @@ impl Batch {
                 }
                 let end = instances.len() as u32;
                 if let Some(last) = self.draws.last_mut() {
-                    if last.indices.start == item.start && last.custom_master == item.custom_master {
+                    if last.indices.start == item.start && last.custom_master == item.custom_master && last.program == item.program {
                         last.instances.end = end;
                         continue;
                     }
@@ -1438,6 +1443,7 @@ impl Batch {
                     instances: start..end,
                     masked: item.masked,
                     custom_master: item.custom_master,
+                    program: item.program,
                 });
             }
             self.builtin_end = self.draws.len();
@@ -1505,6 +1511,7 @@ impl Batch {
                 instances: inst_start..instances.len() as u32,
                 masked,
                 custom_master: master,
+                program: prog,
             });
             if master != 0 {
                 if let Some(last) = self.custom_ranges.last_mut()
@@ -5264,7 +5271,7 @@ impl Visuals {
         }
         // Opaque pieces by forward program, and those that draw clusters.
         let names = ["plain", "deep", "living", "hair"];
-        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],"hair":s.programs[3],
+        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],"hair":s.programs[3],"coat":s.programs[4],
             "customClusters":s.custom_cuts,
             "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
@@ -5378,7 +5385,7 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
-        assert_eq!(batch.starts, [0, 2, 2, 4]);
+        assert_eq!(batch.starts, [0, 2, 2, 4, 4]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
@@ -5388,7 +5395,7 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.draws.len()), ([0; 4], 0));
+        assert_eq!((batch.starts, batch.draws.len()), ([0; 5], 0));
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
@@ -5410,17 +5417,25 @@ mod strand_tests {
         // Without deep pieces, skin starts where plain ends.
         batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1, 2], 0));
-        // Hair comes last, after a program that draws nothing.
+        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1, 2, 2], 0));
+        // Hair comes after a program that draws nothing.
         batch.pending.extend([piece(40, Program::Hair), piece(20, Program::Deep), piece(40, Program::Hair)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!(batch.starts, [0, 0, 1, 1]);
+        assert_eq!(batch.starts, [0, 0, 1, 1, 2]);
         assert_eq!((starts(batch.of(Program::Hair)), batch.of(Program::Living).len()), (vec![(40, 2)], 0));
+        // Coats come last. The largest program with the largest master and every flag stay apart in one number.
+        batch.pending.extend([piece(50, Program::Coat), piece(60, Program::Plain)]);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
+        assert_eq!((batch.starts, starts(batch.of(Program::Coat))), ([0, 1, 1, 1, 1], vec![(50, 1)]));
+        let last = Pending { custom_master: (1 << 24) - 1, masked: true, ..piece(0, Program::Coat) };
+        let next = Pending { deferred: false, masked: false, program: Program::Plain, ..last };
+        assert!(next.order(0) < last.order(0) && Pending { deferred: true, ..last }.order(0) < next.order(0));
         // Families: skin and hair have their own, eyes are deep with or without relief.
-        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false, false)), [
             Program::Plain, Program::Plain, Program::Plain, Program::Living,
             Program::Hair, Program::Plain, Program::Plain, Program::Deep]);
-        assert_eq!((Program::of(0, true), Program::of(3, true), Program::of(4, true)), (Program::Deep, Program::Living, Program::Hair));
+        assert_eq!([0, 3, 4].map(|f| Program::of(f, true, true)), [Program::Deep, Program::Living, Program::Hair]);
+        assert_eq!([0, 1, 3, 4, 7].map(|f| Program::of(f, false, true)), [Program::Coat, Program::Coat, Program::Living, Program::Hair, Program::Deep]);
     }
 
     #[test]

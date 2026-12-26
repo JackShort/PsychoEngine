@@ -273,7 +273,8 @@ impl Paint {
         {
             bits |= wind.map_or(0, |w| w.pack());
         }
-        let program = Program::of(shading.family as usize, relief.is_some());
+        // A material program has its own shader, which can hold a coat.
+        let program = Program::of(shading.family as usize, relief.is_some(), slot[0] == 0 && shading.coated());
         let lightmapped = from.emissive_map.is_some_and(|m| tables.lightmapped.get(m as usize).copied().unwrap_or(false));
         Self {
             unseen: opacity <= 0. || cutoff > 1.,

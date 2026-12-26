@@ -116,6 +116,9 @@ impl Run{
      project.validate_with_plugins(&native_plugins)?;
      Self::of(project,code,seed,seat,tiles,native_plugins)
  }
+ /// Whether the scripts hold a word, such as the name of a field that only a
+ /// script can set. Compiled scripts keep the names they use.
+ pub fn mentions(&self,word:&str)->bool{self.code.windows(word.len()).any(|at|at==word.as_bytes())}
  /// The `simulation` of the runs that this project and its compiled scripts give.
  pub fn identity(project:&Project,code:&[u8])->String{Self::named(project.simulation_id(),code)}
  fn named(simulation:String,code:&[u8])->String{fingerprint(&(simulation,digest(code),"world-6"))}

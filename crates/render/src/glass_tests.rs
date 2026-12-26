@@ -457,6 +457,28 @@ fn one_face_of_a_pane_draws_what_its_two_sides_add_up_to() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// Most see-through pieces draw with a program of their own, which holds no
+/// skin, hair or coat. It has to show what the full one shows.
+#[test]
+fn the_lean_program_of_see_through_pieces_leaves_nothing_out() {
+    let faded = |roughness, metallic| art::visual::Finish { color: [0.9, 0.7, 0.5, 0.5], roughness, metallic, ..Default::default() };
+    let block = (vec3(0., 2., 0.), vec3(0.6, 0.6, 0.3));
+    for (name, finish) in [("polished", faded(0.05, 1.)), ("brushed", faded(0.3, 1.)), ("painted", faded(0.2, 0.)), ("frosted", glass(AMBER, 0.3))] {
+        let [bare, full, lean] = [(false, true), (true, true), (true, false)].map(|(there, full)| {
+            crate::surfaces::ONE_BLEND.set(full);
+            let blocks = [block];
+            let room = pane_room(finish.clone(), if there { &blocks } else { &[] }, false);
+            let shot = shoot(room, [1.2, 2.5, 2.4], [0., 2., 0.], json!({}), &format!("lean-{name}-{there}-{full}"));
+            crate::surfaces::ONE_BLEND.set(false);
+            shot
+        });
+        let gap = |a: &Shot, b: &Shot| a.light.iter().zip(&b.light).map(|(a, b)| (a - b).abs() as f64).sum::<f64>();
+        let share = gap(&lean, &full) / gap(&full, &bare);
+        println!("{name}: {:.3} % of what the piece changes", share * 100.);
+        assert!(share < 0.002, "{name}: {share}");
+    }
+}
+
 /// Light of the glass from frame to frame, while the camera circles from
 /// before or behind the pane until it stands nearly edge on, or while a bright
 /// post flies past behind it.

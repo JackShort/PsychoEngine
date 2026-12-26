@@ -192,6 +192,7 @@ fn planner_packs_composable_slabs_runtime_overrides_and_displacement_bounds() {
 #[derive(Clone, Copy)]
 enum PipeKind {
     Model,
+    Coat,
     Deep,
     Living,
 }
@@ -203,6 +204,7 @@ struct SubstrateGpu {
     depth_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     model_pipe: wgpu::RenderPipeline,
+    coat_pipe: wgpu::RenderPipeline,
     deep_pipe: wgpu::RenderPipeline,
     living_pipe: wgpu::RenderPipeline,
     color_tex: wgpu::Texture,
@@ -218,6 +220,7 @@ struct SubstrateGpu {
     bind_depth: wgpu::BindGroup,
     bind_shadow: wgpu::BindGroup,
     bind_model: wgpu::BindGroup,
+    bind_coat: wgpu::BindGroup,
     bind_deep: wgpu::BindGroup,
     bind_living: wgpu::BindGroup,
 }
@@ -254,6 +257,7 @@ impl SubstrateGpu {
         let depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
         let shadow_pipe = crate::gpu::raster(&d, &module, "visual_near", Some("visual_cutout"), &[], true);
         let model_pipe = crate::gpu::forward_surface(&d, &module, "visual", "model_surface", &formats, crate::gpu::ForwardFeatures::default());
+        let coat_pipe = crate::gpu::forward_surface(&d, &module, "visual", "coat_surface", &formats, crate::gpu::ForwardFeatures::default());
         let deep_pipe = crate::gpu::forward_surface(&d, &module, "visual", "deep_surface", &formats, crate::gpu::ForwardFeatures::default());
         let living_pipe = crate::gpu::forward_surface(&d, &module, "visual", "living_surface", &formats, crate::gpu::ForwardFeatures::default());
 
@@ -446,6 +450,7 @@ impl SubstrateGpu {
             )
         };
         let bind_model = mk_fwd(&model_pipe);
+        let bind_coat = mk_fwd(&coat_pipe);
         let bind_deep = mk_fwd(&deep_pipe);
         let bind_living = mk_fwd(&living_pipe);
 
@@ -456,6 +461,7 @@ impl SubstrateGpu {
             depth_pipe,
             shadow_pipe,
             model_pipe,
+            coat_pipe,
             deep_pipe,
             living_pipe,
             color_tex,
@@ -471,6 +477,7 @@ impl SubstrateGpu {
             bind_depth,
             bind_shadow,
             bind_model,
+            bind_coat,
             bind_deep,
             bind_living,
         })
@@ -594,6 +601,7 @@ impl SubstrateGpu {
             });
             let (p, bg) = match pipe {
                 PipeKind::Model => (&self.model_pipe, &self.bind_model),
+                PipeKind::Coat => (&self.coat_pipe, &self.bind_coat),
                 PipeKind::Deep => (&self.deep_pipe, &self.bind_deep),
                 PipeKind::Living => (&self.living_pipe, &self.bind_living),
             };
@@ -770,10 +778,10 @@ fn gpu_coat_over_fabric_and_standard_reflects_grazing_specular_and_attenuates_ba
     let (m2, r2) = slab_rows_for(fabric_tinted_coat);
 
     let spec_bare = gpu.px(&gpu.render(PipeKind::Model, eye, Vec3::ZERO, sun, 3, &[make_obj(fabric_bare, m0)], &r0, &draws), 32, 32);
-    let spec_coat = gpu.px(&gpu.render(PipeKind::Model, eye, Vec3::ZERO, sun, 3, &[make_obj(fabric_coated, m1)], &r1, &draws), 32, 32);
+    let spec_coat = gpu.px(&gpu.render(PipeKind::Coat, eye, Vec3::ZERO, sun, 3, &[make_obj(fabric_coated, m1)], &r1, &draws), 32, 32);
     let dir_bare = gpu.px(&gpu.render(PipeKind::Model, eye, Vec3::ZERO, sun, 1, &[make_obj(fabric_bare, m0)], &r0, &draws), 32, 32);
-    let dir_coat = gpu.px(&gpu.render(PipeKind::Model, eye, Vec3::ZERO, sun, 1, &[make_obj(fabric_coated, m1)], &r1, &draws), 32, 32);
-    let dir_tinted = gpu.px(&gpu.render(PipeKind::Model, eye, Vec3::ZERO, sun, 1, &[make_obj(fabric_tinted_coat, m2)], &r2, &draws), 32, 32);
+    let dir_coat = gpu.px(&gpu.render(PipeKind::Coat, eye, Vec3::ZERO, sun, 1, &[make_obj(fabric_coated, m1)], &r1, &draws), 32, 32);
+    let dir_tinted = gpu.px(&gpu.render(PipeKind::Coat, eye, Vec3::ZERO, sun, 1, &[make_obj(fabric_tinted_coat, m2)], &r2, &draws), 32, 32);
 
     assert!(spec_coat[0].is_finite() && dir_coat[0].is_finite() && dir_tinted[1].is_finite());
     assert!(

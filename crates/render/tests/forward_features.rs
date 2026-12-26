@@ -23,7 +23,7 @@ fn fragment_overrides_preserve_resource_layouts() {
     let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
         .validate(&module)
         .unwrap();
-    for entry in ["surface", "model_surface", "deep_surface", "vis_resolve", "transparent"] {
+    for entry in ["surface", "model_surface", "deep_surface", "vis_resolve", "transparent", "transparent_plain"] {
         let mut reference = None;
         for mask in [0u32, 1, 2, 4, 8, 16, 31] {
             let mut constants = PipelineConstants::default();

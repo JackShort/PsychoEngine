@@ -632,6 +632,8 @@ mod live_swap_tests {
             "size":{"type":"number","default":2.0,"max":8.0}
         }));
         let mut run = Run::new(&old, &code, old.game.seed, 0).unwrap();
+        // Compiled scripts still tell which fields they name.
+        assert!(run.mentions("glow") && !run.mentions("coat"));
         run.advance(4).unwrap();
         let value = |run: &Run, name: &str| run.describe_params(None)["params"][name]["value"].clone();
         let state = |run: &Run, name: &str| run.state.play.as_ref().unwrap().state[name].as_f64();

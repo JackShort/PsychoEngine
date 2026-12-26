@@ -197,12 +197,14 @@ fn lamp_book_tables_and_profiles_bind_together() {
 #[test]
 fn forward_keeps_three_textures_free() {
     let all = all();
-    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "diagnostic_shaded"] {
+    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface", "diagnostic_shaded"] {
         let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
         assert!(c.sampled <= 13, "{entry}: {c:?}");
     }
-    let (c, _) = &all["forward+tiles/transparent:Fragment"];
-    assert!(c.sampled <= 15, "transparent: {c:?}");
+    for entry in ["transparent", "transparent_plain"] {
+        let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
+        assert!(c.sampled <= 15, "{entry}: {c:?}");
+    }
     for (name, (c, _)) in &all {
         assert!(c.largest_uniform < 65536 * 3 / 4, "{name}: {c:?}");
         if name.starts_with("clouds/") {
@@ -351,13 +353,13 @@ fn forward_with_rtt_stays_within_portable_limits() {
         let has_53 = list.iter().any(|(b, _)| *b == 53);
         assert_eq!(has_52, has_53, "{name}: {list:?}");
     }
-    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "diagnostic_shaded"] {
+    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface", "diagnostic_shaded"] {
         let (c, list) = &entries[&format!("forward+tiles+rtt/{entry}:Fragment")];
         assert!(c.sampled <= 14, "{entry}: {c:?}");
         assert!(list.iter().any(|(b, _)| *b == 52), "{entry} should bind rtt_targets");
         assert!(list.iter().any(|(b, _)| *b == 53), "{entry} should bind rtt_sampler");
     }
-    for entry in ["transparent", "vis_resolve"] {
+    for entry in ["transparent", "transparent_plain", "vis_resolve"] {
         let (c, list) = &entries[&format!("forward+tiles+rtt/{entry}:Fragment")];
         assert!(c.sampled <= 16, "{entry}: {c:?}");
         assert!(list.iter().any(|(b, _)| *b == 52), "{entry} should bind rtt_targets");
@@ -560,6 +562,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
             "deep_surface:Fragment",
             "living_surface:Fragment",
             "hair_surface:Fragment",
+            "coat_surface:Fragment",
             "transparent:Fragment",
         ] {
             let (_, list) = &entries[&format!("{label}/{ep}")];

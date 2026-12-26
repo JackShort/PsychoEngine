@@ -1582,7 +1582,14 @@ fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
 // one. Each entry point passes constants, and a compiler drops their lighting
 // from the program of one that passes false. That program then shades every other surface as
 // fast as it did before skin and hair grew. `deep` likewise holds relief
-// maps, anisotropy and eyes: surface_detail() and what it changes.
+// maps, anisotropy and eyes: surface_detail() and what it changes. `coated`
+// holds the clear layer over car paint and lacquer. It reflects the lamps and
+// the surroundings a second time, and a program that could do so ran 3 ms of a
+// 17 ms frame longer on an M2 Max, without a coat in sight.
+// A material program can set a coat, so its plain surfaces keep the layer.
+// `over` stands for a see-through piece over the finished picture: no later
+// pass finds its reflection.
+const PLAIN_COAT:bool=false/*OE_CUSTOM_MATERIAL_COAT*/;
 struct SurfaceState{
    V:vec3f, dist:f32, kind:u32,
    n:vec3f, gn:vec3f, macro_n:vec3f,
@@ -2045,7 +2052,7 @@ struct LitInput{
    body_dye:vec3f, body_data:vec2f,
    dx:vec3f, dy:vec3f, ds:vec2f, dt:vec2f, bend_x:vec3f, bend_y:vec3f,
 }
-fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
+fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool,coated:bool,over:bool)->Pixel{
    let p=s.p;let V=s.V;let dist=s.dist;let kind=s.kind;
    let built=select(kind,0u,model_slot);
    let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
@@ -2202,7 +2209,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
        }
        if deep{lobe_axis=s.detail_axis;}
        let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
-       let has_coat=s.has_coat;
+       let has_coat=coated&&s.has_coat;
+       let cornea=deep&&s.coat_is_cornea;
        let coat_w=s.coat_w;
        let coat_r_base=s.coat_r_base;
        let coat_f0=s.coat_f0;
@@ -2269,7 +2277,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
        for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
            let top=slab==1u;
            let toward_env=select(reflected,coat_mirror,top);
-           let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,s.coat_is_cornea),top);
+           let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,cornea),top);
            let boxes=local_environment(p,toward_env,select(spec_rough,coat_r,top));
            var hit=vec4f(0.);
            if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share,toward,boxes);}
@@ -2373,7 +2381,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
        }
        // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
        // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
-       if s.coat_is_cornea{
+       if cornea{
            spec*=1.-s.detail_iris;
            ambient_spec*=1.-s.detail_iris;
            spec_weight*=1.-s.detail_iris;
@@ -2483,7 +2491,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
    /*OE_INDIRECT_OUT*/
    return o;
 }
-fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool,deep:bool,coated:bool,over:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
    let built=select(s.kind,0u,model_slot);
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
@@ -2532,7 +2540,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
    var coat_tint=vec3f(1.);
    var coat_n=s.n;
    var coat_var=spec_var;
-   let coat_is_cornea=s.detail.cornea>0.;
+   let coat_is_cornea=deep&&s.detail.cornea>0.;
    if coat_is_cornea{
        has_coat=true;
        coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
@@ -2540,7 +2548,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        coat_r_base=.02;
        coat_f0=s.layer.reflectance;
        coat_n=s.gn;
-   }else if model_slot&&((v.slab.x&255u)>0u){
+   }else if coated&&model_slot&&((v.slab.x&255u)>0u){
        has_coat=true;
        coat_w=f32(v.slab.x&255u)*(1./255.);
        coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
@@ -2550,13 +2558,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
        coat_n=normalize(mix(s.gn,s.n,n_scale)+vec3f(1e-20));
        coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
-   }else if model_slot&&s.layer.family==1u{
+   }else if coated&&model_slot&&s.layer.family==1u{
        has_coat=true;
        coat_w=s.layer.weight;
        coat_r_base=s.layer.rough;
        coat_f0=s.layer.reflectance;
    }
-   if s.custom_coat.x>=0.{
+   if coated&&s.custom_coat.x>=0.{
        coat_w=sat(s.custom_coat.x);
        has_coat=coat_w>.001;
    }
@@ -2590,7 +2598,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        v.dye.rgb, v.data.zw,
        dx, dy, ds, dt, bend_x, bend_y,
    );
-   return without_shadow(shade_lit_surface(lit,model_slot,strands,deep),model_slot&&v.data.y<0.);
+   return without_shadow(shade_lit_surface(lit,model_slot,strands,deep,coated,over),model_slot&&v.data.y<0.);
 }
 // The sign of the reflection's strength says that a model casts no shadow, for
 // the short sun shadow that is found in the depth of the picture.
@@ -2599,7 +2607,7 @@ fn without_shadow(shaded:Pixel,yes:bool)->Pixel{
    if yes{o.motion.w=-1.-o.motion.w;}
    return o;
 }
-fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool)->Pixel{
+fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool,coated:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
    let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
@@ -2608,18 +2616,19 @@ fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool)->Pixel
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   return finish_surface_lighting(v,state,model_slot,hair,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
+   return finish_surface_lighting(v,state,model_slot,hair,deep,coated,false,dx,dy,ds,dt,bend_x,bend_y,spec_var);
 }
 fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let zero=vec3f(0.);
    let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero,dx,dy);
-   return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
+   return finish_surface_lighting(v,state,true,false,false,false,false,dx,dy,ds,dt,zero,zero,0.);
 }
-@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false,false);}
-@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false);}
-@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true);}
-@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false);}
-@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false);}
+@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false,false,PLAIN_COAT);}
+@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,PLAIN_COAT);}
+@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
+@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
+@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
+@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
 
 // Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
 // Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and
@@ -2693,7 +2702,7 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
        vec3f(0.), vec2f(0.),
        vec3f(0.), vec3f(0.), vec2f(0.), vec2f(0.), vec3f(0.), vec3f(0.),
    );
-   return without_shadow(shade_lit_surface(lit,true,false,false),(g0.x>>31u)!=0u);
+   return without_shadow(shade_lit_surface(lit,true,false,false,true,false),(g0.x>>31u)!=0u);
 }
 struct VisPixel{
    @location(0) color:vec4f,
@@ -2953,9 +2962,12 @@ struct Held{
    @location(0) color:vec4f,
    @location(1) motion:vec4f,
 }
-@fragment fn transparent(v:Varying)->Veiled{return see_through(v);}
-@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v);return Held(o.color,o.motion);}
-fn see_through(v:Varying)->Veiled{
+@fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}
+// Glass and faded pieces without skin, hair, a relief map, an eye or a coat.
+@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+// `any_kind` is a constant like those of shade_surface().
+fn see_through(v:Varying,any_kind:bool)->Veiled{
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
    // Whether the interpolated surface curves, for refraction through
@@ -2987,7 +2999,7 @@ fn see_through(v:Varying)->Veiled{
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    on_glass=coating(v.props.w).family==2u;
-   let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny,lpx,lpy);
+   let state=eval_surface_material(v,true,any_kind,any_kind,px,py,ux,uy,nx,ny,lpx,lpy);
    // How far a programmable surface shifts the scene behind it, in metres
    // to the right and up in the view.
    var bend=vec2f(0.);
@@ -2996,7 +3008,7 @@ fn see_through(v:Varying)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var out=finish_surface_lighting(v,state,true,true,true,px,py,ux,uy,nx,ny,spec_var);
+   var out=finish_surface_lighting(v,state,true,any_kind,any_kind,any_kind,true,px,py,ux,uy,nx,ny,spec_var);
    let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
    if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}

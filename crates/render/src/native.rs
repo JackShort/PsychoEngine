@@ -1505,8 +1505,12 @@ mod headless_tests {
         let level = Level { base, coarse: None };
         let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
         renderer.exact = false;
-        renderer.possible = later::possible(&game.project, true);
-        assert!(renderer.possible.has(Kind::Living) && !renderer.possible.has(Kind::Hair));
+        renderer.possible = later::possible(&game.project, Kinds::default(), true, false);
+        assert!(renderer.possible.has(Kind::Living) && !renderer.possible.has(Kind::Hair) && !renderer.possible.has(Kind::Coat));
+        let one_world = |opening, coats| later::possible(&game.project, opening, false, coats).shared(Kinds::MODELS).without(Kinds::one(Kind::ViewmodelBlend));
+        assert_eq!(one_world(Kinds::one(Kind::Solid), false), Kinds::one(Kind::Sheer));
+        assert_eq!(one_world(Kinds::one(Kind::Living), false), Kinds::one(Kind::Sheer).union(Kinds::one(Kind::Blend)));
+        assert!(one_world(Kinds::default(), true).has(Kind::Coat));
         // A thread that made everything it was asked for.
         let held = renderer.program.held();
         let living = Kinds::one(Kind::Living);

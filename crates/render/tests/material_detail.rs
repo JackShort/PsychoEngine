@@ -142,6 +142,7 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
         assert_eq!(counts["deep_surface"], counts["model_surface"]);
         assert_eq!(counts["deep_surface"], counts["living_surface"]);
         assert_eq!(counts["deep_surface"], counts["hair_surface"]);
+        assert_eq!(counts["deep_surface"], counts["coat_surface"]);
     }
 }
 
@@ -211,7 +212,9 @@ fn rtt_adds_bindings_52_and_53_only_to_forward_shading_entries() {
             "deep_surface",
             "living_surface",
             "hair_surface",
+            "coat_surface",
             "transparent",
+            "transparent_plain",
             "transparent_held",
             "vis_resolve",
             "diagnostic_shaded",
