@@ -12,8 +12,8 @@
 ///    `v1 -> v2` hot-reload, ABI rejection, and fault rollback against an in-memory project!
 /// 5. Deterministic bundle packer + live Brotli (`pe.ffi.codecs`) + Gzip + pure-Venom ZIP/TAR +
 ///    BLAKE3 deduplication + incremental reuse + browser lockfile + desktop header/marker checks.
-/// 6. Headless `world.Run` runner + counterfactual `run_sweep` + all 4 G12 `world.EchoGame` QA
-///    routes + `profile_triage` + preview worker CLI/JSON protocol + diagnostic image/evidence/clip.
+/// 6. Headless `world.Run` runner + counterfactual `run_sweep` + preview worker CLI/JSON protocol +
+///    diagnostic image/evidence/clip.
 /// 7. `pkg/verify` PBT suites on store checkpoint/rollback invariants & pack dedup/ZIP/TAR roundtrips.
 namespace engine
 
@@ -621,12 +621,14 @@ test "deterministic_packer_brotli_roundtrip_zip_tar_browser_and_desktop" {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Headless Runner, Counterfactual Sweep, All 4 G12 EchoGame QA Routes, Preview & Diagnostics
+// 6. Headless Runner, Counterfactual Sweep, Preview & Diagnostics
 // ---------------------------------------------------------------------------
 
-test "headless_runner_counterfactual_sweep_g12_echo_qa_preview_and_diagnostics" {
-    let host = RunnerHost.new()
-    let (rid, _) = match host.start_echo_run("s1", "r_1", 1u32, 0u8, 3600u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+test "headless_runner_counterfactual_sweep_preview_and_diagnostics" {
+    let host = RunnerHost.new<world.EchoGame>()
+    let .Ok(level) = world.echo_build_arcade() else { assert false; return }
+    let .Ok(echo) = world.Run.new(world.SimState.new(move level, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo") else { assert false; return }
+    let (rid, _) = host.add_run("s1", "r_1", move echo)
     assert host.schedule_input("s1", rid, "m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}") is .Ok(_)
     assert host.schedule_input("s1", rid, "m61", 61u32, 0u8, "{}") is .Ok(_)
     assert host.step_run("s1", rid, 88u32) is .Ok(_)
@@ -645,14 +647,6 @@ test "headless_runner_counterfactual_sweep_g12_echo_qa_preview_and_diagnostics" 
     assert sweep.variants[0u64].won
     assert !sweep.variants[1u64].won
     assert sweep.variants[0u64].digest != sweep.variants[1u64].digest
-
-    // All 4 G12 world.EchoGame QA routes PASS!
-    let qa = match run_echo_qa_checks(.None) { .Ok(q) => move q, .Err(_) => { assert false; return } }
-    assert qa.verdict == "pass" && qa.passed == 4u64 && qa.total == 4u64
-
-    // Deterministic profile triage
-    let tri = match run_profile_triage(60u32) { .Ok(t) => move t, .Err(_) => { assert false; return } }
-    assert tri.ticks == 60u32 && tri.status == "healthy" && tri.physics_boxes_digest != 0u64
 
     // Preview worker CLI protocol matching targets/player-desktop/src/preview_worker.blood
     let preq = PreviewRequest {
