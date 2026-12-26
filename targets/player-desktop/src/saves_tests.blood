@@ -1,0 +1,128 @@
+/// Saves of a game on the disk, with the cases and the texts of the player on `main`.
+namespace pe_player_desktop
+
+fn short_record(simulation: str, ticks: u64) -> str {
+    "{\"simulation\":\"${simulation}\",\"ticks\":${ticks},\"inputs\":[],\"integrity\":\"x\"}"
+}
+
+/// Saves the game at `tick` and says which number the save got. 0 is a save in memory.
+fn save_at(mut s: Saves, slot: str, tick: u64) -> u64 needs { std.sys.Fs, std.test.Asserts } {
+    match s.commit(slot, PlayedSave.of(tick, short_record(s.simulation, tick))) {
+        .Ok(kept) => {
+            assert kept.slot == slot && kept.tick == tick
+            match kept.place { .Some(p) => p.generation, .None => 0u64 }
+        }
+        .Err(why) => { std.test.assert_eq("save", why, ""); 0u64 }
+    }
+}
+
+/// The tick of a slot, and whether it is the save before a damaged one. 0 is none.
+fn opened_at(mut s: Saves, slot: str) -> (u64, bool) needs { std.sys.Fs } {
+    match s.open(slot) { .Some(found) => (found.played.tick, found.recovered), .None => (0u64, false) }
+}
+
+test "a damaged generation falls back to the previous one" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("damaged")
+        let folder = SaveFolder.new(data)
+        let s = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        assert opened_at(mut s, "local") == (0u64, false)
+        assert save_at(mut s, "local", 4u64) == 1u64 && save_at(mut s, "local", 9u64) == 2u64
+        assert opened_at(mut s, "local") == (9u64, false)
+        // The second save lies in file 1. Damage it.
+        let key = "game.game.save-v1.sim.1.local"
+        let text = folder.get(key) ?? ""
+        assert text.contains("\"tick\":9")
+        assert folder.set(key, std.text.replace(text, "\"tick\":9", "\"tick\":8"))
+        assert opened_at(mut s, "local") == (4u64, true)
+        // The next save must not overwrite the only good one.
+        assert save_at(mut s, "local", 12u64) == 3u64
+        assert opened_at(mut s, "local") == (12u64, false)
+        let left = s.read_file("sim", "local", 0u64)
+        assert left is .Some(before) && before.played.tick == 4u64
+        // A recording of another length, of another version, or under a name that is none.
+        assert s.commit("local", PlayedSave.of(3u64, short_record("sim", 4u64))) is .Err(_)
+        assert s.commit("local", PlayedSave.of(4u64, short_record("other", 4u64))) is .Err(_)
+        assert s.commit("../local", PlayedSave.of(4u64, short_record("sim", 4u64))) is .Err(_)
+        let other = Saves.new("game", "build", "other", SaveFolder.new(data))
+        assert opened_at(mut other, "local") == (0u64, false)
+        assert s.recording("local") is .Ok(record) && record == short_record("sim", 12u64)
+        assert s.recording("camp") is .Err(_)
+        assert s.import_recording(short_record("sim", 7u64)) is .Ok(item) && item.played.tick == 7u64
+        assert s.import_recording("{}") is .Err(_)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "a save keeps the text that older players wrote" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("format")
+        let folder = SaveFolder.new(data)
+        let record = "{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":[{\"tick\":1,\"id\":\"é🎮\"}],\"integrity\":\"x\"}"
+        let s = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        let played = PlayedSave.of(4u64, record)
+        played.camera = "{\"hash\":\"00000000\"}"
+        played.interface = .Some("ü")
+        assert s.commit("local", move played) is .Ok(_)
+        let old = "{\"schema\":1,\"game\":\"game\",\"build\":\"build\",\"tick\":4,\"record\":\"{\\\"simulation\\\":\\\"sim\\\",\\\"ticks\\\":4,\\\"inputs\\\":[{\\\"tick\\\":1,\\\"id\\\":\\\"é🎮\\\"}],\\\"integrity\\\":\\\"x\\\"}\",\"selection\":null,\"camera\":{\"hash\":\"00000000\"},\"nextId\":null,\"interface\":\"ü\",\"index\":0,\"generation\":1,\"hash\":\"d1c9fb20\"}"
+        let key = "game.game.save-v1.sim.0.local"
+        std.test.assert_eq("save", folder.get(key) ?? "", old)
+        std.test.assert_eq("pointer", folder.get("game.game.save-v1.sim.head.local") ?? "", "{\"index\":0,\"generation\":1,\"hash\":\"d1c9fb20\"}")
+        let back = s.open("local")
+        assert back is .Some(found) && found.played.record == record && found.played.camera == "{\"hash\":\"00000000\"}"
+        assert back is .Some(same) && same.played.interface == .Some("ü") && same.played.next_id == .None && same.build == "build"
+        let damaged = [
+            std.text.replace(old, "é", "e"), std.text.replace(old, "d1c9fb20", "d1c9fb21"),
+            std.text.replace(old, ",\"hash\":\"d1c9fb20\"", ""), "${old} ", "", "{",
+        ]
+        for i in 0u64..damaged.len() {
+            assert folder.set(key, damaged[i])
+            assert opened_at(mut s, "local") == (0u64, false)
+        }
+        let wrong = [
+            "{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":{},\"integrity\":\"x\"}", "{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":[],\"integrity\":1}",
+            "{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":[}", "{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":[]}", "7",
+        ]
+        for i in 0u64..wrong.len() { assert s.commit("other", PlayedSave.of(4u64, wrong[i])) is .Err(_) }
+        // A camera that is no JSON would spoil the whole save.
+        let torn = PlayedSave.of(4u64, record)
+        torn.camera = "{\"fov\":50"
+        assert s.commit("other", move torn) is .Err(_)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "a save goes on from what lies on the disk" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("two")
+        let one = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        let two = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        // The second player has written since the first one did.
+        assert save_at(mut one, "local", 1u64) == 1u64 && save_at(mut one, "local", 2u64) == 2u64
+        assert save_at(mut two, "local", 3u64) == 3u64 && save_at(mut two, "local", 4u64) == 4u64
+        assert save_at(mut one, "local", 5u64) == 5u64
+        let next = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        assert opened_at(mut next, "local") == (5u64, false)
+        // Without a disk the newest one is held, and written over the older one as soon as it can be.
+        let folder = "${data}/storage"
+        std.sys.Fs.rename(folder, "${data}/away")?
+        std.sys.Fs.write(folder, std.bytes.of_str(""))?
+        assert save_at(mut one, "local", 6u64) == 0u64
+        assert opened_at(mut one, "local") == (6u64, false)
+        std.sys.Fs.remove(folder)?
+        std.sys.Fs.rename("${data}/away", folder)?
+        assert save_at(mut one, "local", 7u64) == 6u64
+        let last = Saves.new("game", "build", "sim", SaveFolder.new(data))
+        assert opened_at(mut last, "local") == (7u64, false)
+        assert last.read_file("sim", "local", 0u64) is .Some(before) && before.played.tick == 5u64
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "the names of slots stay plain" {
+    let good = ["local", "camp.2", "7", "A_b-c"]
+    for i in 0u64..good.len() { assert is_slot(good[i]) }
+    let bad = ["", ".local", "-", "a/b", "a b", "ü", std.text.repeat("a", 97u64)]
+    for i in 0u64..bad.len() { assert !is_slot(bad[i]) }
+    assert is_slot(std.text.repeat("a", 96u64))
+}
