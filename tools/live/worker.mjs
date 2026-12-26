@@ -452,7 +452,12 @@ render=async function(data){
     work=task.catch(()=>{})
     return task
   }
-  let viewCompiling=false,lastDraw=0
+  let viewCompiling=false,lastDraw=0,projectOnly=0,askedAt=-1e9
+  // A picture that somebody asks for shows the project, without what the hand holds. The object
+  // leaves the frames before it as well, from which the picture takes a part of its light.
+  // A film asks for one picture after the other, so the hand comes back a moment after the last.
+  const PROJECT_FRAMES=8,PROJECT_MS=250
+  const ofProject=job=>job.args?.capture||job.args?.hdrPoints
   const waitsForView=job=>viewCompiling&&job.args.capture
   for(const type of renderTypes){
   const original=type.prototype.draw
@@ -461,8 +466,13 @@ render=async function(data){
     const wantShadowAttr=Boolean(wantShadowQuery||request?.liveEdit?.shadowAttribution)
     const wantLiveView=Boolean(request?.liveEdit?.liveView?.active)
     const hasFreezeFlag=request?.liveEdit?.freezeShadowAttribution!==undefined
-    if(wantLiveView||wantShadowAttr||hasFreezeFlag){
+    const holds=request?.liveEdit?.held?.length>0
+    if(holds&&[...pending].some(ofProject))askedAt=Date.now()
+    const inHand=holds&&Date.now()-askedAt>PROJECT_MS
+    projectOnly=inHand?0:holds?projectOnly+1:PROJECT_FRAMES
+    if(wantLiveView||wantShadowAttr||hasFreezeFlag||inHand){
       const cam=JSON.parse(text)
+      if(inHand)cam.held=request.liveEdit.held
       if(wantLiveView)cam.liveView=request.liveEdit.liveView
       if(wantShadowAttr)cam.shadowAttribution=true
       if(hasFreezeFlag)cam.freezeShadowAttribution=Boolean(request.liveEdit.freezeShadowAttribution)
@@ -478,9 +488,9 @@ render=async function(data){
     // a capture pending until the picture is the one it asked for.
     viewCompiling=!!request.liveEdit?.liveView?.active&&!!this.liveCompiling?.()
     lastDraw=Date.now()
-    const due=[...pending].filter(job=>!waitsForView(job))
+    const due=[...pending].filter(job=>!waitsForView(job)&&!(projectOnly<PROJECT_FRAMES&&ofProject(job)))
     try{
-      const {alpha,seconds,...camera}=JSON.parse(text)
+      const {alpha,seconds,held:_,...camera}=JSON.parse(text)
       const sampling=observeCost()
       const entry=track(seconds)
       entry.frameStart=frameStart

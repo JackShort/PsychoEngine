@@ -446,6 +446,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         spans: vec![],
         preview_params: Default::default(),
         sequence: None,
+        rearranged: None,
     };
     let play = game.run.state.play.as_ref().unwrap();
     assert!(play.camera.cut && play.views[0].cut && play.render_targets["cctv"].cut);
@@ -1143,6 +1144,90 @@ fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
     assert_eq!(volume.occluders[0].2, volume.coverage);
     assert_eq!(volume.bones[0].1.lo, previous.lo);
     assert_eq!(volume.bones[0].1.hi, vec3(16., 1., 0.));
+}
+
+/// Every change by hand made the whole scene anew, with all of its meshes and textures.
+#[test]
+fn an_object_is_held_and_placed_anew_in_the_scene_that_is_there() {
+    let desk = |x: f32, color: &str| project(json!([
+        {"id":"desk","name":"Desk","components":{"Transform":{"translation":[x,0,0]},"Visual":{"kind":"model","asset":"desk","color":color}}},
+        {"id":"lamp","name":"Lamp","parent":"desk","components":{"Transform":{"translation":[1,1,0]},"Visual":{"kind":"model","asset":"desk"}}},
+        {"id":"tree","name":"Tree","components":{"Transform":{"translation":[-2,0,0]},"Visual":{"kind":"model","asset":"desk"}}}
+    ]));
+    let p = desk(2., "#ffffff");
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "desk");
+    m.visuals.slots = vec![0; 3];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let library = plan.trace(&m.visuals, &art::trace::Cooked::default(), &g, crate::traced::VISUAL_ROWS);
+    let mut mesh = crate::traced::assemble(&[&library], 0);
+    let mut time = 0.;
+    // Where the pieces are drawn, where rays meet them, and whether the traced scene heard anything.
+    let mut look = |plan: &mut Planner| {
+        time += 0.1;
+        plan.extract(&m.visuals, &camera(), time, false, false, 128, None, |_| None);
+        let heard = mesh.refit_instances(0, &plan.traced_updates).is_some();
+        plan.traced_sent += 1;
+        let mut drawn: Vec<_> = plan.objects.iter().map(|o| o.current[0].w).collect();
+        let mut traced: Vec<_> = mesh.placed.iter().filter(|p| p.active).map(|p| p.world.w_axis.x).collect();
+        drawn.sort_by(f32::total_cmp);
+        traced.sort_by(f32::total_cmp);
+        (drawn, traced, heard)
+    };
+    let at = |x: f32| vec![-2., x, x + 1.];
+    assert_eq!(look(&mut plan), (at(2.), at(2.), false));
+
+    // What hangs on the object follows the hand, and rays meet both there.
+    let held = |x: f32| [placed::HeldPose { id: "desk".into(), asset: None, translation: [x, 0., 0.], rotation: [0., 0., 0., 1.], scale: [1.; 3] }];
+    for x in [3., 4.] {
+        plan.hold(&p, &m, &held(x));
+        assert_eq!(look(&mut plan), (at(x), at(x), true));
+    }
+    plan.hold(&p, &m, &held(4.));
+    assert!(!look(&mut plan).2, "a hand that rests costs the traced scene nothing");
+    plan.hold(&p, &m, &[]);
+    assert_eq!(look(&mut plan), (at(2.), at(2.), true), "nothing was written");
+
+    // A new one stands beside them as long as the hand has it. Whoever looks for what is under the
+    // mouse sees through it.
+    let new = |x: f32, asset: &str| [placed::HeldPose { id: "+1".into(), asset: Some(asset.into()), translation: [x, 0., 0.], rotation: [0., 0., 0., 1.], scale: [1.; 3] }];
+    for x in [5., 6.] {
+        plan.hold(&p, &m, &new(x, "desk"));
+        let mut all = at(2.);
+        all.push(x);
+        assert_eq!(look(&mut plan), (all, at(2.), false));
+        let runs = plan.opaque.draws.iter().flat_map(|d| plan.own(d.instances.clone())).map(|r| r.len()).sum::<usize>();
+        assert_eq!((runs, plan.guests()), (3, 1));
+    }
+    plan.hold(&p, &m, &new(6., "sofa"));
+    assert_eq!(look(&mut plan).0, at(2.), "the scene has not loaded a sofa");
+    plan.hold(&p, &m, &new(6., "desk"));
+
+    // The project has it there now.
+    let next = desk(4., "#ff0000");
+    let change = world::rearranged::Rearranged::between(&p, &next).unwrap();
+    plan.hold(&p, &m, &held(4.));
+    look(&mut plan);
+    let told = plan.rearrange(&next, &m, &change.changed.union(&change.moved).cloned().collect()).unwrap().unwrap();
+    assert_eq!(told.len(), 2);
+    assert!(told.iter().any(|t| t.world.unwrap().w_axis.x == 4. && t.tint.y < 0.01));
+    assert_eq!((plan.guests(), plan.roots.len()), (0, 3));
+    plan.hold(&next, &m, &[]);
+    assert_eq!(look(&mut plan).0, at(4.));
+    assert!(plan.objects.iter().all(|o| o.current == o.previous), "nothing flew there");
+    assert_eq!(look(&mut plan), (at(4.), at(4.), false));
+    let fresh = Planner::new(&next, &m, &mut g).unwrap();
+    for (a, b) in plan.roots.iter().zip(&fresh.roots) {
+        assert_eq!((a.fallback, a.relative, a.parts[0].local), (b.fallback, b.relative, b.parts[0].local));
+        assert_eq!(a.parts[0].finish.color, b.parts[0].finish.color);
+    }
+
+    // What takes another scene is refused, and nothing has changed then.
+    let mut other = desk(9., "#ff0000");
+    other.scene.entities[1].components.visual.as_mut().unwrap().opacity = 0.5;
+    assert!(plan.rearrange(&other, &m, &["desk".to_string(), "lamp".to_string()].into()).unwrap().is_none());
+    assert_eq!(look(&mut plan).0, at(4.));
 }
 
 /// A house whose door can swing was left to a few coarse boxes, and the light

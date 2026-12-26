@@ -38,7 +38,7 @@ export function installPlacing() {
     let open = false, slope = false, turn = 0
     let items = [], item = null
     // The place under the mouse, where the mouse is, and what waits to be put there.
-    let spot = null, mouse = null, looking = false, again = false, drawn = '', queue = []
+    let spot = null, mouse = null, looking = false, again = false, drawn = '', queue = [], guests = []
 
     const setSlope = v => {
       slope = v
@@ -151,7 +151,12 @@ export function installPlacing() {
     }
 
     function draw() {
-      const c = camera(), shown = [...queue.map(q => ({ ...q, waits: true })), ...(item?.box && spot ? [pose(spot)] : [])]
+      const c = camera(), aimed = item?.box && spot ? pose(spot) : null
+      const shown = [...queue.map(q => ({ ...q, waits: true })), ...(aimed ? [aimed] : [])]
+      // The picture shows a model that it has loaded for something else already. For all others the outline stands in.
+      const ground = aimed && (scene()?.height(aimed.p[0], aimed.p[2]) ?? spot.ground)
+      const next = Number.isFinite(ground) ? [{ kind: item.kind, id: item.id, translation: [aimed.p[0], aimed.p[1] - ground, aimed.p[2]], rotation: aimed.q }] : []
+      guests = [...queue, ...next].filter(o => o.kind === 'model').map((o, i) => ({ id: `+${i}`, asset: o.id, translation: o.translation, rotation: o.rotation, scale: [1, 1, 1] }))
       const sig = c && (open || queue.length) && shown.length ? JSON.stringify([c, shown.map(s => [s.corners, s.waits])]) : ''
       if (sig === drawn) return
       drawn = sig
@@ -230,6 +235,8 @@ export function installPlacing() {
     const overPanel = e => e.composedPath().includes(shadow.host)
     return {
       button: placeBtn, end, draw, flush,
+      /** New objects for the picture, see `hold` in `edit.mjs`. */
+      guests: () => guests,
       /** True as long as something waits to be written. */
       waits: () => queue.length > 0 || flushing || aiming > 0,
       state: () => open ? { chosen: item?.box ? item.id : null, slope, turn, spot: spot && { at: H.tidy(spot.p, 3), on: spot.on } } : null,

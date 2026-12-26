@@ -63,7 +63,7 @@ pub(super) struct Who<'a> {
     pub part: usize,
     pub id: &'a str,
     pub tag: u32,
-    /// Whether the game can move it.
+    /// Whether the game can move it, or a hand or a live change has. See `Root::wanders`.
     pub driven: bool,
     pub breaks: bool,
     /// Whether anything moves it or an animation does.
@@ -1523,7 +1523,7 @@ impl Group {
                 part: 0,
                 id: &root.id,
                 tag: root.tag,
-                driven: root.controller.is_some(),
+                driven: root.wanders(),
                 breaks: root.breaks,
                 animated: root.movable,
                 sort_offset: state.sort_offset,
@@ -1606,8 +1606,8 @@ impl Root {
         if self.gone {
             return;
         }
-        let controlled = self.controller.is_some();
-        self.gone = self.parts.iter_mut().fold(true, |gone, p| p.withdraw(controlled, sent, &mut out.traced) && gone);
+        let wanders = self.wanders();
+        self.gone = self.parts.iter_mut().fold(true, |gone, p| p.withdraw(wanders, sent, &mut out.traced) && gone);
     }
 }
 impl Part {

@@ -438,6 +438,25 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       await press('Escape')
     })
 
+    await t.test('the picture shows the object in the hand, and a capture shows the project',async()=>{
+      const start=await choose('desk-3');await press('g')
+      const {build}=start,total=(await pe('revision.list',{limit:1},sid)).total
+      const under=async([x,y])=>(await pe('runtime.edit',{attachment,pick:{u:x/1280,v:y/720},requestKey:key()},sid)).hover?.entity
+      const light=async([x,y])=>(await pe('runtime.query',{attachment,parts:['camera'],hdrPoints:[[x/1280,y/720]]},sid)).hdr.samples[0].rgb
+      const from=await handle('all'),[x,y]=await handle('X'),to=[from[0]+230,from[1]]
+      assert.equal(await under(from),'desk-3');assert.notEqual(await under(to),'desk-3')
+      const before=await light(to)
+      await input({type:'pointer',x,y},{type:'pointerdown'},{type:'pointer',x:x+230,y,steps:8},{type:'wait',ms:300})
+      assert.equal(await under(to),'desk-3','the object follows the mouse');assert.notEqual(await under(from),'desk-3')
+      const during=await light(to)
+      near(during,before,.05*Math.max(...before)+.01,'nobody else sees it');await delay(600)
+      assert.equal(await under(to),'desk-3','it is back in the hand')
+      await press('Escape');await input({type:'pointerup'});await settled()
+      assert.equal(await under(from),'desk-3','it is where it was');assert.notEqual(await under(to),'desk-3')
+      assert.equal((await pe('revision.list',{limit:1},sid)).total,total);assert.equal((await settled()).build,build)
+      await press('Escape')
+    })
+
     const builds=path.join(work,'desks/.engine/builds')
     /** Wait until the build of what the editor shows is on the drive. */
     const finished=async build=>{
@@ -507,11 +526,13 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       assert.equal(old[mesh].sha256,next[mesh].sha256)
       mend=await damage(mesh)
       assert.equal((await pe('runtime.preflight',{fromBuild:live,build},sid)).compatible,true)
-      await assert.rejects(apply())
-      assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,live,'the last picture stays')
-      await mend()
+      // Here only an object moves, so the game keeps the meshes that it has and never reads the file.
       await apply()
       assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,build)
+      // A game that starts from this build reads it, and refuses.
+      await assert.rejects(pe('runtime.open',{build,width:640,height:360,visible:false,controls:true,editable:true,requestKey:key()},sid).then(async other=>{
+        await pe('runtime.close',{instance:other.instance,requestKey:key()},sid);return other}))
+      await mend()
     })
 
   }finally{

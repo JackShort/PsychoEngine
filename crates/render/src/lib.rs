@@ -190,6 +190,8 @@ pub struct Game{
     shell_source:std::sync::Weak<world::levels::stream::World>,
     preview_params:std::collections::BTreeMap<String,world::ParamValue>,
     sequence:Option<world::sequence::SequencePlayer>,
+    /// What the last change of the scene moved or painted, if that was all it did.
+    pub(crate) rearranged:Option<world::rearranged::Rearranged>,
 }
 impl Game{
     /// Begin the next ticks beside this thread. See `world::Run::begin_ahead`.
@@ -279,7 +281,7 @@ impl Game{
         let project=Project::from_text(project).map_err(err)?;
         let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
         run.warm().map_err(err)?;
-        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
+        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None,rearranged:None};
         game.sync_level()?;
         Ok(game)
     }
@@ -457,11 +459,14 @@ impl Game{
         let next_project=Project::from_text(project_json).map_err(err)?;
         let mode=world::PoseMode::parse(pose_mode).map_err(err)?;
         let (epoch,baked_ops)=self.run.swap_scene(&next_project,from_rev,to_rev,mode).map_err(err)?;
-        self.project=self.run.template().clone();
+        let project=self.run.template().clone();
+        self.rearranged=world::rearranged::Rearranged::between(&self.project,&project);
+        self.project=project;
         self.shell_source=Default::default();
-        self.renderer_epoch=scene_epoch();
+        // Particles and the like go on when only some objects moved.
+        if self.rearranged.is_none(){self.renderer_epoch=scene_epoch();}
         self.sync_level()?;
-        Ok(json!({"tick":self.tick(),"epoch":epoch,"poseMode":mode,"bakedOps":baked_ops}).to_string())
+        Ok(json!({"tick":self.tick(),"rearranged":self.rearranged.is_some(),"epoch":epoch,"poseMode":mode,"bakedOps":baked_ops}).to_string())
     }
     #[wasm_bindgen(js_name=reloadProgram)]
     pub fn reload_program(&mut self,project_json:&str,code:&[u8],from_rev:&str,to_rev:&str)->JsResult<String>{
@@ -681,6 +686,7 @@ mod param_preview_tests {
             spans: Vec::new(),
             preview_params: Default::default(),
             sequence: None,
+            rearranged: None,
         };
         let initial_rec = game.save();
         game.set_param_preview_value("fuse.progress", json!(0.75)).unwrap();
@@ -733,6 +739,7 @@ mod param_preview_tests {
             spans: Vec::new(),
             preview_params: Default::default(),
             sequence: None,
+            rearranged: None,
         };
         let digest_before = game.digest();
         let raw = game

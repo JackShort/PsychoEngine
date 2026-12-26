@@ -123,6 +123,12 @@ export function installHandles() {
       .map(e => path(e.map(p => [p[0] + c.x, p[1] + c.y]))).join('')
     const cube = b => b ? [0, 1, 2, 3, 4, 5, 6, 7].map(i => [i & 1 ? b.hi[0] : b.lo[0], i & 2 ? b.hi[1] : b.lo[1], i & 4 ? b.hi[2] : b.lo[2]]) : []
 
+    /** What the picture has to show elsewhere than the project: what is in the hand, and what was let go and is still being written. */
+    function away() {
+      const changing = drag?.changes ?? stepping?.changes ?? null, scene = changing ? at.preview(changing) : at
+      const ids = [...new Set([...late.flat(), ...changing?.keys() ?? []])].filter(id => at.rows.has(id))
+      return [...ids.map(id => ({ id, ...scene.stands(id) })), ...placing?.guests() ?? []]
+    }
     function draw() {
       const st = edit.view(), c = camera(), ids = chosen()
       const changing = drag?.changes ?? stepping?.changes ?? null
@@ -764,7 +770,7 @@ export function installHandles() {
       render()
     }
     // The camera's matrix comes with the frames, after the state that asked for it.
-    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) { draw(); placing?.draw() } }
+    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) { draw(); placing?.draw(); if (at) edit.hold(away()) } }
     requestAnimationFrame(follow)
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */

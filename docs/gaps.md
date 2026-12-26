@@ -237,10 +237,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Editing in a live game
 
-- **A change takes 18 to 23 s to show in a city of 12 offices.** *Large.* Its frames stay smooth, and [a hand can go on meanwhile](live.md#editing-by-hand), but each change builds the whole project: 10 to 15 s of `build.create` for one moved box, with all 5,955 files linked from the build before, and a few more to swap the scene. A small scene takes 3 s. A change that touches no asset could reuse the folder of the last build and write only the scene.
-- **The object itself doesn't follow the mouse.** *Medium.* While a hand pulls or places something, only an outline moves. The renderer would need a pose or a model for a while that isn't in the project.
-- **A physics body stays where it is after a hand moved it.** *Small.* A swap that keeps the running poses keeps those of dynamic bodies even if their `Transform` changed (`crates/world/src/run/reload.rs`). The editor says so, and the new place counts from the next start.
-- **Bake Pose doesn't work.** *Small.* It reads the game where it isn't in reach (`settledPoseOps` in `tools/live/host.mjs`) and reports that `g` is not defined. Repair `settled_pose_ops` first: it compares places in the world with those the project stores, so it would bake the height of the ground and the place of a parent into an object.
+- **A change that needs a whole build takes many seconds to show in a large scene.** *Large.* In a city of 12 offices, places and colours [show before their build is finished](live.md#a-change-shows-before-its-build-is-finished): a moved box after 4.0 s, against 13.1 s before, and 0.36 s in a small scene. Everything else still waits for its build: another shape, script, model or number of objects. Of the 4 s, about half goes into loading the whole scene into the page again, although only places differ. *In work (Claude, Windows, 26 December): the page keeps the scene that it has.*
+- **The object itself doesn't follow the mouse.** *Medium.* While a hand pulls or places something, only an outline moves. The renderer would need a pose or a model for a while that isn't in the project. *In work (Claude, Windows, 26 December).*
 
 ## Startup and long frames
 

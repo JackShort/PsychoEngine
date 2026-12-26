@@ -28,6 +28,8 @@ mod morph;
 mod traced;
 #[path = "visual_rest.rs"]
 mod rest;
+#[path = "visual_placed.rs"]
+pub(crate) mod placed;
 #[path = "visual_boxes.rs"]
 pub(crate) mod boxes;
 #[path = "visual_fill.rs"]
@@ -1038,15 +1040,18 @@ struct Root {
     broken: bool,
     /// Last evaluated root parent matrix, used for bone-attached and local-space decals.
     last_parent: Mat4,
+    /// Where a hand holds it in the editor.
+    hand: Option<Box<Mat4>>,
+    /// Whether a hand or a live change has moved it since the scene was made.
+    placed: bool,
 }
 impl Root {
-    fn new(p: &Project, index: usize) -> Result<Self, String> {
-        let entity = &p.scene.entities[index];
+    fn new(p: &Project, entity: &world::Entity, tag: u32) -> Result<Self, String> {
         let placement::Anchor{controller,relative,fallback,visible}=placement::Anchor::new(p,entity)?;
         let movable = controller.is_some() && movable(entity, |id| p.by_id(id));
         Ok(Self {
             id: entity.id.clone(),
-            tag: 2000 + index as u32,
+            tag,
             controller,
             movable,
             relative,
@@ -1063,7 +1068,17 @@ impl Root {
             breaks: false,
             broken: false,
             last_parent: fallback,
+            hand: None,
+            placed: false,
         })
+    }
+    /// The actor of an entity with all of its parts.
+    fn of(p: &Project, entity: &world::Entity, tag: u32, manifest: &Manifest, rtt_slots: &BTreeMap<&str, u32>,
+        slots: &mut dyn FnMut(&Visual) -> Option<u32>) -> Result<Self, String> {
+        let mut root = Self::new(p, entity, tag)?;
+        let v = entity.components.visual.as_ref().ok_or("an actor without a look")?;
+        root.attach(v, p, manifest, rtt_slots, slots, Mat4::IDENTITY, 1., true, false, true, 0., true, false, false, true, None, "Visual")?;
+        Ok(root)
     }
     #[allow(clippy::too_many_arguments)]
     fn attach(
@@ -1796,6 +1811,8 @@ struct Planner {
     origin: Vec3,
     roots: Vec<Root>,
     names: names::Names,
+    /// What a hand holds in the editor.
+    grasp: Vec<placed::Held>,
     ready: ready::Ready,
     beats: beat::Beats,
     models: Vec<SourceModel>,
@@ -1959,28 +1976,8 @@ impl Planner {
             .map(|(slot, e)| (e.id.as_str(), slot as u32))
             .collect();
         for (i, e) in p.scene.entities.iter().enumerate() {
-            if let Some(v) = &e.components.visual {
-                let mut root = Root::new(p, i)?;
-                root.attach(
-                    v,
-                    p,
-                    manifest,
-                    &rtt_slots,
-                    &mut |_| slots.next().copied(),
-                    Mat4::IDENTITY,
-                    1.,
-                    true,
-                    false,
-                    true,
-                    0.,
-                    true,
-                    false,
-                    false,
-                    true,
-                    None,
-                    "Visual",
-                )?;
-                roots.push(root);
+            if e.components.visual.is_some() {
+                roots.push(Root::of(p, e, 2000 + i as u32, manifest, &rtt_slots, &mut |_| slots.next().copied())?);
             }
         }
         if slots.next().is_some() {
@@ -2159,6 +2156,7 @@ impl Planner {
             origin: Vec3::ZERO,
             roots,
             names: Default::default(),
+            grasp: vec![],
             ready,
             beats: Default::default(),
             models,
@@ -2490,7 +2488,7 @@ impl Planner {
                 part: 0,
                 id: &root.id,
                 tag: root.tag,
-                driven: root.controller.is_some(),
+                driven: root.wanders(),
                 breaks: root.breaks,
                 animated: false,
                 sort_offset: state.sort_offset,
@@ -4605,7 +4603,7 @@ impl Visuals {
             .iter()
             .chain(&self.planner.transparent.draws)
             .chain(&self.planner.surface_layers.draws)
-            .map(|entry| (entry.indices.clone(), entry.instances.clone(), entry.custom_master))
+            .flat_map(|entry| self.planner.own(entry.instances.clone()).into_iter().map(|run| (entry.indices.clone(), run, entry.custom_master)))
     }
     pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>) {
         p.set_vertex_buffer(0, self.instance_ids.slice(..));

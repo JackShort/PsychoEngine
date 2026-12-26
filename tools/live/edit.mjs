@@ -74,6 +74,8 @@ export function installLiveEdit(config = {}) {
   }
 
   const held = new Set()
+  // Where the hand holds objects that the project still has elsewhere.
+  let inHand = []
 
   const emit = () => {
     for (const fn of listeners) {
@@ -324,6 +326,7 @@ export function installLiveEdit(config = {}) {
     }
     return {
       paused: state.paused,
+      ...(state.paused && inHand.length ? { held: inHand } : {}),
       shadowAttribution: true,
       freezeShadowAttribution: freezeShadows,
       ...(reqSnap ? { requestShadowSnapshot: true } : {}),
@@ -593,6 +596,8 @@ export function installLiveEdit(config = {}) {
     state: snapshot,
     /** Parts of the state for callers that ask on every frame. Not to be written to. */
     view: () => state,
+    /** Draw these objects at other places than the project says, until it is called again: `[{id,translation,rotation,scale}]`. */
+    hold: poses => { inHand = poses },
     matrix: () => lastMatrix,
     canvas: getCanvas,
     selected: () => state.selection.map(s => s.entity).filter(Boolean),

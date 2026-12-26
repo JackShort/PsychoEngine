@@ -154,6 +154,7 @@ impl Game {
             spans: Vec::new(),
             preview_params: self.preview_params.clone(),
             sequence: self.sequence.clone(),
+            rearranged: None,
         })
     }
 }

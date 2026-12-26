@@ -5,8 +5,7 @@
 //! a finished build. A draft is in no list of builds, and nothing but a running game takes it. Its
 //! build is made afterwards, and shows whether the ID was right.
 use super::*;
-use std::collections::BTreeSet;
-use world::{Components, Entity, Project, Visual};
+use world::{Components, Project, Visual, rearranged::Rearranged};
 
 /// Drafts that a project keeps. A game only goes back to the one that it shows.
 const KEPT: usize = 8;
@@ -150,56 +149,22 @@ fn obstacle(old: &Project, new: &Project, coarse: bool) -> Option<&'static str> 
     if new.assets.values().any(|a| a.format == crate::baked_light::FORMAT) {
         return Some("the project has baked light");
     }
-    let bare = |p: &Project| {
-        // An instance only says how its entities came about. They are here themselves.
-        let scene = world::Scene { entities: vec![], instances: Default::default(), places: Default::default(), ..p.scene.clone() };
-        Project { scene, ..p.clone() }
-    };
-    let (was, now) = (&old.scene.entities, &new.scene.entities);
-    if was.len() != now.len() || bare(old) != bare(new) {
+    let Some(change) = Rearranged::between(old, new) else {
         return Some("more than places and colours changed");
-    }
-    let mut moved = BTreeSet::new();
-    for (a, b) in was.iter().zip(now).filter(|(a, b)| a != b) {
-        if !alike(a, b) {
-            return Some("more than places and colours changed");
-        }
-        let (from, to) = (&a.components.transform, &b.components.transform);
-        if coarse && (from.rotation != to.rotation || from.scale != to.scale || !same_axes(&a.components, &b.components)) {
-            return Some("rays see its models as coarse as their scale allows");
-        }
-        if from != to {
-            moved.insert(b.id.as_str());
-        }
-    }
-    // These go into the geometry and the light that all objects share.
-    let shared = |c: &Components| c.prop.is_some() || c.light.is_some() || c.clearing.is_some() || !c.plugin_data.is_empty();
-    let carried = |e: &Entity| {
-        std::iter::successors(Some(e), |e| new.by_id(e.parent.as_deref()?)).take(now.len()).any(|e| moved.contains(e.id.as_str()))
     };
-    if !moved.is_empty() && now.iter().any(|e| shared(&e.components) && carried(e)) {
+    let turned = |id: &String| {
+        old.by_id(id).zip(new.by_id(id)).is_none_or(|(a, b)| {
+            let (a, b) = (&a.components, &b.components);
+            a.transform.rotation != b.transform.rotation || a.transform.scale != b.transform.scale || !same_axes(a, b)
+        })
+    };
+    if coarse && change.changed.iter().any(turned) {
+        return Some("rays see its models as coarse as their scale allows");
+    }
+    if change.shares(new) {
         return Some("what moved is part of the shared geometry or light");
     }
     None
-}
-/// Whether two states of an object differ at most in its place and in how its surfaces look.
-fn alike(a: &Entity, b: &Entity) -> bool {
-    fn plain(v: &Visual) -> Visual {
-        let d = Visual::default();
-        Visual {
-            translation: d.translation, rotation: d.rotation, scale: d.scale,
-            color: d.color, roughness: d.roughness, metallic: d.metallic,
-            parts: v.parts.iter().map(plain).collect(),
-            ..v.clone()
-        }
-    }
-    let bare = |e: &Entity| {
-        let mut e = e.clone();
-        e.components.transform = Default::default();
-        e.components.visual = e.components.visual.as_ref().map(plain);
-        e
-    };
-    bare(a) == bare(b)
 }
 /// Whether the parts of an object are turned and scaled as before.
 fn same_axes(a: &Components, b: &Components) -> bool {

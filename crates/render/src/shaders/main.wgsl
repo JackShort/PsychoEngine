@@ -846,7 +846,7 @@ fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
 // that distance. Pale hair passes light on that dark hair swallows. The last
 // number is the share of this in the light. The ordinary shadow holds the rest,
 // where the texels are too wide to measure a lock.
-const HAIR_STOP:f32=150.; // black hair lets 1/e of the light through 1/150 of a metre
+const HAIR_STOP:f32=300.; // black hair lets 1/e of the light through 1/300 of a metre
 fn hair_takes(dye:vec3f)->vec3f{return HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));}
 fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     // The finest cascade that holds the point, like umbra().
