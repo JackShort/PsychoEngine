@@ -1,0 +1,201 @@
+/// What takes a run of a service further, back or apart (`crates/engine/src/{runner.rs,
+/// runner/journal.rs}`). Each of them can say which tick it expects. Then it does nothing to a run
+/// that somebody else has moved meanwhile.
+namespace engine
+
+priv const RUN_CHANGES: [str; 8] = [
+    "run.input", "run.step", "run.seek", "run.fork", "run.stop", "run.snapshot", "run.restore", "run.forget"
+]
+/// A snapshot holds a whole state, so a session that never forgets any would fill the memory.
+const MAX_SNAPSHOTS: u64 = 64u64
+const MAX_PLAY_TICKS: u32 = 2_147_483_647u32
+/// So many receipts come with the answer. `run.query` has them all.
+priv const TOLD_RECEIPTS: u64 = 24u64
+
+/// A run as `run.snapshot` found it
+pub struct KeptRun<M> {
+    pub id: str
+    pub session_id: str
+    pub of_run: str
+    pub revision: str
+    pub name: str
+    pub experiment: bool
+    pub run: world.Run<M, world.NoPlugins>
+}
+
+fn is_run_change(op: str) -> bool {
+    for i in 0u64..RUN_CHANGES.len() { if RUN_CHANGES[i] == op { return true } }
+    false
+}
+
+/// A whole number that fits a tick
+fn tick_of(args: std.json.Value, key: str, default_val: u32) -> Result<u32, EngineFault> {
+    let n = j_opt_u64(args, key, default_val.to_u64())?
+    if n > std.u32.MAX.to_u64() { return .Err(EngineFault.new("invalid_request", "${key} needs a whole number from 0 to ${std.u32.MAX}")) }
+    .Ok(n.to_u32())
+}
+
+/// Does one of `RUN_CHANGES`.
+fn RunnerHost.change<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    if op == "run.forget" { return host.forget_snapshot(session_id, j_req_str(args, "snapshot")?) }
+    let id = j_req_str(args, "run")?
+    if host.run_of(session_id, id) is .None { return .Err(no_such_run(id)) }
+    let .Some(mr) = host.runs.remove(id) else { return .Err(no_such_run(id)) }
+    let now = mr.run.state.tick
+    let expected = tick_of(args, "expectedTick", now)
+    let out: Result<str, EngineFault> = match expected {
+        .Err(f) => .Err(move f)
+        .Ok(tick) => if tick == now {
+            host.change_run(mut mr, op, args)
+        } else {
+            .Err(EngineFault.with_detail(
+                "tick_conflict",
+                "Read the current run tick before sending another input",
+                "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}",
+            ))
+        }
+    }
+    if op == "run.stop" && out is .Ok(_) { return move out }
+    let _ = host.runs.insert(move id, move mr)
+    move out
+}
+
+priv fn RunnerHost.change_run<M: world.GameplayModule>(
+    mut host: RunnerHost<M>,
+    mut mr: ManagedRun<M>,
+    op: str,
+    args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let failed = |why: str| EngineFault.new("sim_error", why)
+    if op == "run.fork" { return host.branch_run(mut mr, args) }
+    if op == "run.snapshot" { return host.keep_run(mut mr, args) }
+    if op == "run.input" {
+        let id = j_req_str(args, "id")?
+        let seat = j_opt_u64(args, "seat", 0u64)?
+        if seat > 255u64 { return .Err(EngineFault.new("invalid_request", "seat needs a whole number from 0 to 255")) }
+        let input = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
+        let at = match mr.run.input(world.Command.input(id, tick_of(args, "tick", 0u32)?, seat.to_u8(), input)) {
+            .Ok(tick) => tick
+            .Err(why) => return .Err(failed(why))
+        }
+        mr.version += 1u32
+        return .Ok("{\"scheduledTick\":${at},\"run\":${mr.info()}}")
+    }
+    let receipts = mr.run.receipts.len()
+    let more = ""
+    if op == "run.step" {
+        let ticks = tick_of(args, "ticks", 1u32)?
+        if ticks == 0u32 || ticks > MAX_PLAY_TICKS { return .Err(EngineFault.new("invalid_request", "ticks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
+        // The ticks before one that fails have been played
+        mr.version += 1u32
+        if mr.run.step_n(ticks) is .Err(why) { return .Err(failed(why)) }
+        more = new_receipts(mr.run, receipts)
+    } else if op == "run.seek" {
+        let before = mr.run.state.tick
+        let target = tick_of(args, "tick", 0u32)?
+        mr.version += 1u32
+        let sought = mr.run.seek(target)
+        if mr.run.state.tick < before { mr.stream += 1u32 }
+        if sought is .Err(why) { return .Err(failed(why)) }
+    } else if op == "run.restore" {
+        let wanted = j_req_str(args, "snapshot")?
+        let at = host.place_of_snapshot(mr.session_id, wanted)?
+        let kept = match host.snapshots[at].run.twin() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+        mr.run = move kept
+        mr.revision = host.snapshots[at].revision.clone()
+        if host.snapshots[at].experiment { mr.experiment = true }
+        mr.version += 1u32
+        mr.stream += 1u32
+        more = ",\"restored\":\"${wanted}\""
+    } else if op == "run.stop" {
+        more = ",\"stopped\":true"
+    }
+    .Ok(with_members(mr.info(), more))
+}
+
+/// The receipts from this place on, as a member of an answer
+priv fn new_receipts<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, from: u64) -> str {
+    let rows = Vec.new<str>()
+    for i in from..std.num.max(from, run.receipts.len()) { if rows.len() < TOLD_RECEIPTS { rows.push(receipt_json(run.receipts[i])) } }
+    ",\"receipts\":${json_rows(rows.view_of())}"
+}
+
+priv fn RunnerHost.branch_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let run = match mr.run.fork(tick_of(args, "tick", 0u32)?) { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
+    let (_, info) = host.take_in(ManagedRun {
+        id: ""
+        session_id: mr.session_id.clone()
+        revision: mr.revision.clone()
+        origin: .Some(mr.id.clone())
+        experiment: mr.experiment || j_opt_bool(args, "experiment", false)
+        run: move run
+        version: 0u32
+        stream: 0u32
+    })
+    .Ok(with_members(info, ",\"parent\":\"${mr.id}\""))
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+priv fn RunnerHost.keep_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let held = 0u64
+    for i in 0u64..host.snapshots.len() { if host.snapshots[i].session_id == mr.session_id { held += 1u64 } }
+    if held >= MAX_SNAPSHOTS {
+        return .Err(EngineFault.new("snapshot_limit", "a session keeps at most ${MAX_SNAPSHOTS} snapshots. Let go of one with run.forget"))
+    }
+    let run = match mr.run.twin() { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
+    let id = host.mint("snap")
+    let kept = KeptRun {
+        id: id.clone()
+        session_id: mr.session_id.clone()
+        of_run: mr.id.clone()
+        revision: mr.revision.clone()
+        name: j_opt_str(args, "name") ?? ""
+        experiment: mr.experiment
+        run: move run
+    }
+    let more = ",\"experiment\":${mr.experiment},\"stream\":${mr.stream},\"sequence\":${mr.run.events.len()}"
+    let out = with_members(kept.row(), more)
+    host.snapshots.push(move kept)
+    .Ok(out)
+}
+
+priv fn KeptRun.row<M: world.GameplayModule>(k: KeptRun<M>) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"snapshot\":"); jb.push_str(k.id)
+    jb.push_raw(",\"run\":"); jb.push_str(k.of_run)
+    jb.push_raw(",\"revision\":"); jb.push_str(k.revision)
+    jb.push_raw(",\"name\":"); jb.push_str(k.name)
+    jb.push_raw(",\"tick\":"); jb.push_u64(k.run.state.tick.to_u64())
+    jb.push_raw(",\"digest\":"); jb.push_str(k.run.digest())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn RunnerHost.place_of_snapshot<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, id: str) -> Result<u64, EngineFault> {
+    for i in 0u64..host.snapshots.len() {
+        if host.snapshots[i].id == id && host.snapshots[i].session_id == session_id { return .Ok(i) }
+    }
+    .Err(EngineFault.new("unknown_snapshot", "snapshot '${id}' is unknown, forgotten or belongs to another session"))
+}
+
+priv fn RunnerHost.forget_snapshot<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, id: str) -> Result<str, EngineFault> {
+    let at = host.place_of_snapshot(session_id, id)?
+    let _ = (try host.snapshots.remove(at)).ok()
+    .Ok("{\"id\":\"${id}\",\"status\":\"forgotten\"}")
+}
+
+/// `run.snapshots`
+fn RunnerHost.list_snapshots<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let rows = Vec.new<str>()
+    let last = ""
+    for i in 0u64..host.snapshots.len() {
+        if host.snapshots[i].session_id != session_id { continue }
+        rows.push(host.snapshots[i].row())
+        last = host.snapshots[i].id.clone()
+    }
+    let page = paginate_rows(rows.view_of(), "${session_id}:${last}:${rows.len()}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(page.to_json())
+}

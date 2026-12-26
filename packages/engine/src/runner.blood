@@ -1,34 +1,45 @@
-/// The runs of a service without a window, and variants of a run side by side (`run.sweep`), as in
-/// `crates/engine/src/{runner.rs, runner/sweep.rs}`. What is played comes from outside: the open
-/// project (`played_project.blood`), or a level of a test. `M` is what runs its rules.
+/// The runs of a service without a window (`crates/engine/src/runner.rs`). They live in its memory and
+/// end with it. What is played comes from outside: the open project (`played_project.blood`), or a
+/// level of a test. `M` is what runs its rules. What can be asked about a run is in `run_reads.blood`,
+/// and what takes it further in `run_changes.blood`.
 namespace engine
 
 pub struct ManagedRun<M> {
     pub id: str
     pub session_id: str
     pub revision: str
+    /// The run that this one was made from
     pub origin: Option<str>
+    /// A try that is not part of how the game was played (`run.fork` with `experiment`)
+    pub experiment: bool
     pub run: world.Run<M, world.NoPlugins>
+    /// How often it was changed
     pub version: u32
-    pub stopped: bool
+    /// How often it went back. Then events and ticks that were there are another story, which those
+    /// who follow it have to know.
+    pub stream: u32
 }
 
 pub struct RunnerHost<M> {
     pub runs: pe_codec.SortedMap<ManagedRun<M>>
+    /// What `run.snapshot` kept, the oldest first
+    pub snapshots: Vec<KeptRun<M>>
     pub next_id: u64
 }
 
 pub fn RunnerHost.new<M: world.GameplayModule>() -> RunnerHost<M> {
     RunnerHost {
         runs: pe_codec.SortedMap.new<ManagedRun<M>>()
+        snapshots: Vec.new<KeptRun<M>>()
         next_id: 1u64
     }
 }
 
-priv fn mint_run_id<M: world.GameplayModule>(mut host: RunnerHost<M>) -> str {
+/// A name that no other run, snapshot or subscription of this service has
+fn RunnerHost.mint<M: world.GameplayModule>(mut host: RunnerHost<M>, kind: str) -> str {
     let n = host.next_id
     host.next_id += 1u64
-    "run_${n}"
+    "${kind}_${n}"
 }
 
 /// Takes in a run of a revision. Gives its name and what `run.inspect` says about it.
@@ -38,195 +49,65 @@ pub fn RunnerHost.add_run<M: world.GameplayModule>(
     revision: str,
     move run: world.Run<M, world.NoPlugins>,
 ) -> (str, str) {
-    let rid = mint_run_id(mut host)
-    let info = format_run_info(rid, revision, .None, 0u32, run)
-    let _ = host.runs.insert(rid.clone(), ManagedRun {
-        id: rid.clone()
+    host.take_in(ManagedRun {
+        id: ""
         session_id: session_id.clone()
         revision: revision.clone()
         origin: .None
+        experiment: false
         run: move run
         version: 0u32
-        stopped: false
+        stream: 0u32
     })
-    (rid, info)
 }
 
-priv fn format_run_info<M: world.GameplayModule>(
-    rid: str,
-    revision: str,
-    origin: Option<str>,
-    version: u32,
-    run: world.Run<M, world.NoPlugins>,
-) -> str {
-    let jb = JsonOut.with_capacity(384u64)
-    jb.push_raw("{\"run\":")
-    jb.push_str(rid)
-    jb.push_raw(",\"revision\":")
-    jb.push_str(revision)
-    jb.push_raw(",\"tick\":")
-    jb.push_u64(run.state.tick.to_u64())
-    jb.push_raw(",\"horizon\":")
-    jb.push_u64(run.horizon.to_u64())
-    jb.push_raw(",\"seed\":")
-    jb.push_u64(run.state.seed.to_u64())
-    jb.push_raw(",\"seat\":")
-    jb.push_u64(run.state.player.to_u64())
-    jb.push_raw(",\"digest\":")
-    jb.push_str(run.digest())
-    jb.push_raw(",\"events\":")
-    jb.push_u64(run.events.len())
-    jb.push_raw(",\"receipts\":")
-    jb.push_u64(run.receipts.len())
-    jb.push_raw(",\"version\":")
-    jb.push_u64(version.to_u64())
-    jb.push_raw(",\"experiment\":")
-    jb.push_bool(origin is .Some(_))
-    jb.push_raw(",\"origin\":")
-    match origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
-    jb.push_raw(",\"ended\":")
-    jb.push_bool(run.state.result is .Some(_))
-    jb.push_raw(",\"winner\":")
-    match run.state.result {
-        .Some(me) => match me.winner { .Some(w) => jb.push_u64(w.to_u64()), .None => jb.push_raw("null") }
-        .None => jb.push_raw("null")
+fn RunnerHost.take_in<M: world.GameplayModule>(mut host: RunnerHost<M>, move mr: ManagedRun<M>) -> (str, str) {
+    let id = host.mint("run")
+    mr.id = id.clone()
+    let info = mr.info()
+    let _ = host.runs.insert(id.clone(), move mr)
+    (id, info)
+}
+
+/// Lets go of all that a session has here.
+fn RunnerHost.close_session<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str) {
+    for id in host.runs.keys_cloned() {
+        let theirs = match host.runs.get_view(id) { .Some(mr) => mr.session_id == session_id, .None => false }
+        if theirs { let _ = host.runs.remove(id) }
     }
+    let at = host.snapshots.len()
+    while at > 0u64 {
+        at -= 1u64
+        if host.snapshots[at].session_id == session_id { let _ = (try host.snapshots.remove(at)).ok() }
+    }
+}
+
+/// What `run.inspect` says, and every operation that changes a run
+fn ManagedRun.info<M: world.GameplayModule>(mr: ManagedRun<M>) -> str {
+    let run = mr.run
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"run\":"); jb.push_str(mr.id)
+    jb.push_raw(",\"revision\":"); jb.push_str(mr.revision)
+    jb.push_raw(",\"simulation\":"); jb.push_str(run.simulation)
+    jb.push_raw(",\"tick\":"); jb.push_u64(run.state.tick.to_u64())
+    jb.push_raw(",\"limit\":"); jb.push_u64(run.state.limit.to_u64())
+    jb.push_raw(",\"horizon\":"); jb.push_u64(run.horizon.to_u64())
+    jb.push_raw(",\"seed\":"); jb.push_u64(run.state.seed.to_u64())
+    jb.push_raw(",\"seat\":"); jb.push_u64(run.state.player.to_u64())
+    jb.push_raw(",\"digest\":"); jb.push_str(run.digest())
+    jb.push_raw(",\"events\":"); jb.push_u64(run.events.len())
+    let pending = 0u64
+    for i in 0u64..run.inputs.commands.len() { if run.inputs.commands[i].tick > run.state.tick { pending += 1u64 } }
+    jb.push_raw(",\"pending\":"); jb.push_u64(pending)
+    jb.push_raw(",\"version\":"); jb.push_u64(mr.version.to_u64())
+    jb.push_raw(",\"stream\":"); jb.push_u64(mr.stream.to_u64())
+    jb.push_raw(",\"experiment\":"); jb.push_bool(mr.experiment)
+    jb.push_raw(",\"origin\":")
+    match mr.origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+    jb.push_raw(",\"ended\":"); jb.push_bool(run.state.result is .Some(_))
+    jb.push_raw(",\"result\":"); jb.push_raw(run.state.outcome_json())
     jb.push_byte(125u8)
     jb.into_str()
-}
-
-pub fn RunnerHost.inspect_run<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, run_id: str) -> Result<str, EngineFault> {
-    let .Some(mr) = host.runs.get_view(run_id) else {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown or stopped"))
-    }
-    if mr.session_id != session_id || mr.stopped {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is stopped or belongs to another session"))
-    }
-    let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
-    .Ok(format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run))
-}
-
-pub fn RunnerHost.schedule_input<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    session_id: str,
-    run_id: str,
-    cmd_id: str,
-    tick: u32,
-    seat: u8,
-    input_json: str,
-) -> Result<str, EngineFault> {
-    let .Some(mr) = host.runs.remove(run_id) else {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
-    }
-    if mr.session_id != session_id || mr.stopped {
-        let _ = host.runs.insert(run_id.clone(), move mr)
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed or owned by another session"))
-    }
-    let cmd = world.Command.input(cmd_id, tick, seat, input_json)
-    let res = mr.run.input(move cmd)
-    match res {
-        .Ok(scheduled_tick) => {
-            mr.version += 1u32
-            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
-            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Ok("{\"scheduledTick\":${scheduled_tick},\"run\":${info}}")
-        }
-        .Err(e) => {
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Err(EngineFault.new("sim_error", e))
-        }
-    }
-}
-
-pub fn RunnerHost.step_run<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    session_id: str,
-    run_id: str,
-    ticks: u32,
-) -> Result<str, EngineFault> {
-    let .Some(mr) = host.runs.remove(run_id) else {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
-    }
-    if mr.session_id != session_id || mr.stopped {
-        let _ = host.runs.insert(run_id.clone(), move mr)
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
-    }
-    match mr.run.step_n(ticks) {
-        .Ok(_) => {
-            mr.version += 1u32
-            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
-            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Ok(info)
-        }
-        .Err(e) => {
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Err(EngineFault.new("sim_error", e))
-        }
-    }
-}
-
-pub fn RunnerHost.seek_run<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    session_id: str,
-    run_id: str,
-    target_tick: u32,
-) -> Result<str, EngineFault> {
-    let .Some(mr) = host.runs.remove(run_id) else {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
-    }
-    if mr.session_id != session_id || mr.stopped {
-        let _ = host.runs.insert(run_id.clone(), move mr)
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
-    }
-    match mr.run.seek(target_tick) {
-        .Ok(_) => {
-            mr.version += 1u32
-            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
-            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Ok(info)
-        }
-        .Err(e) => {
-            let _ = host.runs.insert(run_id.clone(), move mr)
-            .Err(EngineFault.new("sim_error", e))
-        }
-    }
-}
-
-pub fn RunnerHost.fork_run<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    session_id: str,
-    run_id: str,
-    fork_tick: u32,
-) -> Result<(str, str), EngineFault> {
-    let .Some(mr) = host.runs.remove(run_id) else {
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
-    }
-    if mr.session_id != session_id || mr.stopped {
-        let _ = host.runs.insert(run_id.clone(), move mr)
-        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
-    }
-    let forked_res = mr.run.fork(fork_tick)
-    let rev = mr.revision.clone()
-    let _ = host.runs.insert(run_id.clone(), move mr)
-    let forked = match forked_res {
-        .Ok(r) => move r
-        .Err(e) => return .Err(EngineFault.new("sim_error", e))
-    }
-    let new_id = mint_run_id(mut host)
-    let info = format_run_info(new_id, rev, .Some(run_id.clone()), 0u32, forked)
-    let _ = host.runs.insert(new_id.clone(), ManagedRun {
-        id: new_id.clone()
-        session_id: session_id.clone()
-        revision: rev
-        origin: .Some(run_id.clone())
-        run: move forked
-        version: 0u32
-        stopped: false
-    })
-    .Ok((new_id, info))
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +187,7 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule>(
     let .Some(mr) = host.runs.remove(base_run_id) else {
         return .Err(EngineFault.new("unknown_run", "unknown base run '${base_run_id}'"))
     }
-    if mr.session_id != session_id || mr.stopped {
+    if mr.session_id != session_id {
         let _ = host.runs.insert(base_run_id.clone(), move mr)
         return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
     }

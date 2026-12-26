@@ -1,0 +1,385 @@
+/// What can be asked about the runs of a service (`crates/engine/src/runner.rs`). None of it changes
+/// a run. Where an answer has to play ticks again, it plays them in a copy.
+namespace engine
+
+priv const RUN_READS: [str; 10] = [
+    "run.inspect", "run.recording", "run.events", "run.query", "run.snapshots",
+    "state.diff", "trace.explain", "play.actors", "play.inspect", "physics.query"
+]
+
+fn is_run_read(op: str) -> bool {
+    for i in 0u64..RUN_READS.len() { if RUN_READS[i] == op { return true } }
+    false
+}
+
+/// A run of this session
+fn RunnerHost.run_of<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, run_id: str) -> Option<view ManagedRun<M>> {
+    let .Some(mr) = host.runs.get_view(run_id) else { return .None }
+    if mr.session_id != session_id { return .None }
+    .Some(mr)
+}
+
+fn no_such_run(run_id: str) -> EngineFault {
+    EngineFault.new("unknown_run", "run '${run_id}' is unknown, stopped or belongs to another session")
+}
+
+/// The answer to one of `RUN_READS`
+fn RunnerHost.read<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    if op == "run.snapshots" { return host.list_snapshots(session_id, args) }
+    if op == "state.diff" {
+        let (a, b) = (j_req_str(args, "left")?, j_req_str(args, "right")?)
+        let .Some(left) = host.run_of(session_id, a) else { return .Err(no_such_run(a)) }
+        let .Some(right) = host.run_of(session_id, b) else { return .Err(no_such_run(b)) }
+        return compare_runs(left.run, right.run)
+    }
+    let id = j_req_str(args, "run")?
+    let .Some(mr) = host.run_of(session_id, id) else { return .Err(no_such_run(id)) }
+    if op == "run.inspect" { return .Ok(mr.info()) }
+    if op == "run.recording" {
+        if mr.experiment { return .Err(EngineFault.new("experimental_run", "An experiment is no part of how the game was played, so it has no recording. Use run.snapshot")) }
+        return .Ok("{\"recording\":${mr.run.saved_recording().text()},\"run\":\"${id}\",\"revision\":\"${mr.revision}\"}")
+    }
+    if op == "trace.explain" { return explain_input(mr.run, j_req_str(args, "input")?) }
+    if op == "play.inspect" { return inspect_play(mr.run, args) }
+    if op == "play.actors" { return list_actors(mr, args) }
+    if op == "physics.query" { return ask_physics(mr.run, args) }
+    list_happened(mr, op, args)
+}
+
+/// One more or several members for an object that is a text already. `more` starts with a comma.
+fn with_members(object: str, more: str) -> str {
+    let open = object[0u64..object.len() - 1u64]
+    "${open}${more}}"
+}
+
+/// What a cursor is good for: this state of the run and this question, whatever part of the list it asks for.
+fn rows_of_run(run_id: str, version: u32, op: str, args: std.json.Value) -> str {
+    let asked = args.clone()
+    let _ = drop_member(mut asked, "cursor")
+    let _ = drop_member(mut asked, "limit")
+    let question = request_hash(std.json.encode<std.json.Value>(asked))
+    let short = question[0u64..12u64]
+    "${run_id}:${version}:${op}:${short}"
+}
+
+// ---------------------------------------------------------------------------
+// Events, receipts and inputs
+// ---------------------------------------------------------------------------
+
+/// `sequence` counts from 1.
+fn event_json(e: world.SimEvent, sequence: u64) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"tick\":"); jb.push_u64(e.tick.to_u64())
+    jb.push_raw(",\"kind\":"); jb.push_str(e.kind)
+    jb.push_raw(",\"detail\":"); jb.push_str(e.detail)
+    if sequence > 0u64 { jb.push_raw(",\"sequence\":"); jb.push_u64(sequence) }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn receipt_json(r: world.Receipt) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"tick\":"); jb.push_u64(r.tick.to_u64())
+    jb.push_raw(",\"id\":"); jb.push_str(r.id)
+    jb.push_raw(",\"accepted\":"); jb.push_bool(r.accepted)
+    jb.push_raw(",\"reason\":"); jb.push_str(r.reason)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn json_rows(rows: [str]) -> str {
+    let jb = JsonOut.with_capacity(16u64 + rows.len() * 128u64)
+    jb.push_byte(91u8)
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(rows[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+/// Only these members of an object
+priv fn only_members(v: std.json.Value, names: [str]) -> std.json.Value {
+    let out = empty_object()
+    for i in 0u64..names.len() { if v.get_view(names[i]) is .Some(found) { set_member(mut out, names[i], found.to_owned()) } }
+    out
+}
+
+/// `run.events`, and `run.query` with its two tables
+priv fn list_happened<M: world.GameplayModule>(mr: ManagedRun<M>, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let table = if op == "run.events" { "events" } else { j_opt_str(args, "table") ?? "events" }
+    let rows = Vec.new<str>()
+    if table == "events" {
+        let after = j_opt_u64(args, "after", 0u64)?
+        let kind = j_opt_str(args, "kind")
+        for i in after..std.num.max(after, mr.run.events.len()) {
+            if kind is .Some(wanted) && wanted != mr.run.events[i].kind { continue }
+            rows.push(event_json(mr.run.events[i], i + 1u64))
+        }
+    } else if table == "receipts" {
+        for i in 0u64..mr.run.receipts.len() { rows.push(receipt_json(mr.run.receipts[i])) }
+    } else {
+        return .Err(EngineFault.new("invalid_request", "choose events or receipts"))
+    }
+    let names = texts_of(args, "fields")?
+    if !names.is_empty() {
+        for i in 0u64..rows.len() { rows[i] = std.json.encode<std.json.Value>(only_members(object_value(rows[i]), names.view_of())) }
+    }
+    let page = paginate_rows(rows.view_of(), rows_of_run(mr.id, mr.version, op, args), j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick},\"table\":\"${table}\""))
+}
+
+/// Why an input was taken or refused
+priv fn explain_input<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, input: str) -> Result<str, EngineFault> {
+    let sent: Option<u64> = .None
+    for i in 0u64..run.inputs.commands.len() { if sent is .None && run.inputs.commands[i].id == input { sent = .Some(i) } }
+    let .Some(at) = sent else { return .Err(EngineFault.new("not_found", "input '${input}' was never received in this run")) }
+    let text = world.JsonBuf.with_capacity(128u64)
+    world.push_command(mut text, run.inputs.commands[at])
+    let first = "{\"source\":\"input\",\"value\":${text.into_str()}}"
+    let answer: Option<u64> = .None
+    for i in 0u64..run.receipts.len() { if answer is .None && run.receipts[i].id == input { answer = .Some(i) } }
+    let .Some(told) = answer else {
+        return .Ok("{\"facts\":[${first}],\"cause\":\"pending\",\"tick\":${run.inputs.commands[at].tick}}")
+    }
+    let r = run.receipts[told]
+    let events = Vec.new<str>()
+    for i in 0u64..run.events.len() {
+        if run.events[i].tick == r.tick && events.len() < 12u64 { events.push(event_json(run.events[i], 0u64)) }
+    }
+    let before = std.u32.saturating_sub(r.tick, 1u32)
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"facts\":["); jb.push_raw(first)
+    jb.push_raw(",{\"source\":\"before\",\"tick\":${before},\"seat\":${run.state.player}}")
+    jb.push_raw(",{\"source\":\"receipt\",\"value\":"); jb.push_raw(receipt_json(r))
+    jb.push_raw("}],\"cause\":"); jb.push_str(r.reason)
+    jb.push_raw(",\"events\":"); jb.push_raw(json_rows(events.view_of()))
+    jb.push_raw(",\"tick\":"); jb.push_u64(r.tick.to_u64())
+    jb.push_raw(",\"predicate\":"); jb.push_raw(explain_rule(r.reason))
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// The game at its tick
+// ---------------------------------------------------------------------------
+
+/// Which actors are in the game, by name with their place in `sdk.actors`. Nothing for a game without
+/// the SDK, where all are.
+fn members_of(play: world.Arcade) -> Option<pe_codec.SortedMap<u64>> {
+    if !play.sdk_on { return .None }
+    let out = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..play.sdk.actors.len() {
+        if play.sdk.actors[i].active { let _ = out.insert(play.sdk.actors[i].id.clone(), i) }
+    }
+    .Some(move out)
+}
+
+/// Everything about an actor: how it is shown, its body, and what the SDK holds of it. `member` is its
+/// place there.
+fn actor_value(play: world.Arcade, id: str, member: Option<u64>) -> Option<std.json.Value> {
+    let .Some(shown) = play.shown_json(id) else { return .None }
+    let out = object_value(shown)
+    let _ = drop_member(mut out, "staged")
+    if play.body_json(id) is .Some(text) {
+        if object_value(text) is .Object { keys, values } {
+            for i in 0u64..keys.len() { set_member(mut out, keys[i], values[i].clone()) }
+        }
+    }
+    let .Some(at) = member else { return .Some(move out) }
+    let a = play.sdk.actors[at]
+    let components = empty_object()
+    for i in 0u64..a.components.len() {
+        if a.components.key_at(i) is .Some(name) && a.components.val_at_view(i) is .Some(text) {
+            set_member(mut components, name.to_owned(), std.json.Value.parse(text.to_owned()) catch { _ => std.json.Value.Null })
+        }
+    }
+    set_member(mut out, "components", move components)
+    let bindings = empty_object()
+    for i in 0u64..a.bindings.len() {
+        let state = std.json.Value.parse(a.bindings[i].state_json) catch { _ => std.json.Value.Null }
+        let one = empty_object()
+        set_member(mut one, "state", move state)
+        set_member(mut bindings, a.bindings[i].name, move one)
+    }
+    set_member(mut out, "bindings", move bindings)
+    let handle = JsonOut.with_capacity(96u64)
+    handle.push_raw("{\"world\":"); handle.push_str(play.sdk.world_id)
+    handle.push_raw(",\"id\":"); handle.push_str(id)
+    handle.push_raw(",\"generation\":"); handle.push_u64(a.generation.to_u64())
+    handle.push_byte(125u8)
+    set_member(mut out, "handle", object_value(handle.into_str()))
+    .Some(move out)
+}
+
+/// An actor that `play.actors` lists: how far away it is, and its text
+priv struct ListedActor { distance: f32, row: str }
+
+priv fn list_actors<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let play = mr.run.state.play
+    let near = args.get_view("near") is .Some(.List { .. })
+    let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let center = j_opt_f32_3(args, "near", none)
+    let radius = j_opt_f64(args, "radius", 1000000.0).to_f32()
+    if !(radius >= 0.0f32) || (!near && args.get_view("radius") is .Some(_)) {
+        return .Err(EngineFault.new("invalid_request", "radius needs a centre in near, and a distance of 0 or more"))
+    }
+    let wanted = j_opt_str(args, "id")
+    let dormant = j_opt_bool(args, "dormant", false)
+    let names = texts_of(args, "fields")?
+    let members = members_of(play)
+    let found = Vec.new<ListedActor>()
+    for place in 0u64..play.poses.len() {
+        let .Some(key) = play.poses.key_at(place) else { continue }
+        let .Some(pose) = play.poses.val_at_view(place) else { continue }
+        let id = key.to_owned()
+        if wanted is .Some(one) && one != id { continue }
+        let member: Option<u64> = match members { .Some(all) => all.get_cloned(id), .None => .None }
+        if members is .Some(_) && member is .None && !dormant { continue }
+        let distance = 0.0f32
+        if near {
+            let at = pose.at.translation
+            let (x, y, z) = (at[0u64] - center[0u64], at[1u64] - center[1u64], at[2u64] - center[2u64])
+            distance = std.f32.sqrt(x * x + y * y + z * z)
+            if distance > radius { continue }
+        }
+        let .Some(whole) = actor_value(play, id, member) else { continue }
+        let row = if names.is_empty() { move whole } else { only_members(whole, names.view_of()) }
+        set_member(mut row, "id", text_value(id))
+        let text = std.json.encode<std.json.Value>(row)
+        if near {
+            let far = pe_codec.fmt_f32_shortest(distance)
+            text = with_members(text, ",\"distance\":${far}")
+        }
+        found.push(ListedActor { distance, row: move text })
+    }
+    // They come in the order of their names, and that stays the order of those equally far away
+    if near { found.sort_by({ a: ListedActor, b: ListedActor => if a.distance < b.distance { .Less } else if b.distance < a.distance { .Greater } else { .Equal } }) }
+    let rows = Vec.with_capacity<str>(found.len())
+    for i in 0u64..found.len() { rows.push(found[i].row.clone()) }
+    let page = paginate_rows(rows.view_of(), rows_of_run(mr.id, mr.version, "play.actors", args), j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick}"))
+}
+
+priv fn inspect_play<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, args: std.json.Value) -> Result<str, EngineFault> {
+    if args.get_view("sightLines") is .Some(_) {
+        return .Err(EngineFault.new("not_ported", "this version cannot measure the air along sightLines yet"))
+    }
+    let play = run.state.play
+    let jb = JsonOut.with_capacity(4096u64)
+    jb.push_raw("{\"tick\":"); jb.push_u64(run.state.tick.to_u64())
+    jb.push_raw(",\"host\":\"scripted\",\"soundCursors\":"); jb.push_raw(play.named_sounds.view_json())
+    jb.push_raw(",\"state\":"); jb.push_raw(run.module.snapshot_state_json())
+    jb.push_raw(",\"ui\":"); jb.push_raw(play.ui_json)
+    jb.push_raw(",\"contacts\":"); jb.push_raw(play.contacts_json())
+    jb.push_raw(",\"camera\":"); jb.push_raw(play.camera_json())
+    jb.push_raw(",\"cameraSource\":\"scripted\",\"gravity\":"); jb.push_f32_3(play.physics.config.gravity)
+    jb.push_raw(",\"weather\":{\"wind\":"); jb.push_f32(play.weather.wind)
+    jb.push_raw(",\"rain\":"); jb.push_f32(play.weather.rain)
+    jb.push_raw("},\"controls\":"); jb.push_raw(play.controls_json())
+    jb.push_raw(",\"outcome\":"); jb.push_raw(run.state.outcome_json())
+    jb.push_raw(",\"hits\":"); jb.push_raw(play.hits_json)
+    jb.push_raw(",\"digest\":"); jb.push_str(run.digest())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// A ray, a moving solid or an overlap against the bodies and the ground of this tick
+priv fn ask_physics<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, args: std.json.Value) -> Result<str, EngineFault> {
+    let .Some(asked) = args.get_view("query") else { return .Err(EngineFault.new("invalid_request", "query needs an object with a type: ray, sweep or overlap")) }
+    let issues = Vec.new<world.Issue>()
+    let .Some(query) = world.PhysicsQuery.from_json(asked.to_owned(), "query", mut issues) else {
+        return .Err(EngineFault.with_detail("invalid_request", with_reasons("The question cannot be read:", issues), "{\"issues\":${pe_project.issues_json(issues)}}"))
+    }
+    match run.state.play.physics.query(run.state.play.terrain, query) {
+        .Ok(hits) => .Ok("{\"tick\":${run.state.tick},\"hits\":${world.hits_json(hits.view_of())}}")
+        .Err(why) => .Err(EngineFault.new("invalid_request", why))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two runs side by side
+// ---------------------------------------------------------------------------
+
+priv struct JsonDifference { path: str, left: Option<std.json.Value>, right: Option<std.json.Value> }
+
+/// The first place where two values are not the same, with both of its values
+priv fn first_json_difference(a: std.json.Value, b: std.json.Value, path: str) -> Option<JsonDifference> {
+    if a is .Object { keys, values } && b is .Object { keys: others, .. } {
+        for i in 0u64..keys.len() {
+            let below = "${path}/${keys[i]}"
+            let .Some(other) = b.get_view(keys[i]) else { return .Some(JsonDifference { path: below, left: .Some(values[i].clone()), right: .None }) }
+            if first_json_difference(values[i], other, below) is .Some(found) { return .Some(move found) }
+        }
+        for i in 0u64..others.len() {
+            if a.get_view(others[i]) is .Some(_) { continue }
+            let only: Option<std.json.Value> = match b.get_view(others[i]) { .Some(v) => .Some(v.to_owned()), .None => .None }
+            return .Some(JsonDifference { path: "${path}/${others[i]}", left: .None, right: move only })
+        }
+        return .None
+    }
+    if a is .List { items } && b is .List { items: others } {
+        if items.len() == others.len() {
+            for i in 0u64..items.len() {
+                if first_json_difference(items[i], others[i], "${path}/${i}") is .Some(found) { return .Some(move found) }
+            }
+            return .None
+        }
+    }
+    if same_json(a, b) { .None } else { .Some(JsonDifference { path: path.clone(), left: .Some(a.clone()), right: .Some(b.clone()) }) }
+}
+
+priv fn push_side(mut jb: JsonOut, side: Option<std.json.Value>) {
+    match side { .Some(v) => jb.push_raw(std.json.encode<std.json.Value>(v)), .None => jb.push_raw("null") }
+}
+
+/// The last events of a tick, the newest first
+priv fn latest_events<M: world.GameplayModule>(r: world.Run<M, world.NoPlugins>, tick: u32) -> str {
+    let rows = Vec.new<str>()
+    let at = r.events.len()
+    while at > 0u64 && rows.len() < 6u64 && r.events[at - 1u64].tick == tick {
+        at -= 1u64
+        rows.push(event_json(r.events[at], 0u64))
+    }
+    json_rows(rows.view_of())
+}
+
+/// Plays both from their start and tells the first tick in which they are not the same, and where.
+priv fn compare_runs<M: world.GameplayModule>(a: world.Run<M, world.NoPlugins>, b: world.Run<M, world.NoPlugins>) -> Result<str, EngineFault> {
+    let failed = |why: str| EngineFault.new("sim_error", why)
+    let left = match a.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+    let right = match b.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+    let end = std.num.min(a.state.tick, b.state.tick)
+    for t in 0u32..end + 1u32 {
+        let (x, y) = (left.snapshot_json(), right.snapshot_json())
+        if x != y {
+            if first_json_difference(object_value(x), object_value(y), "") is .Some(first) {
+                let jb = JsonOut.with_capacity(1024u64)
+                jb.push_raw("{\"equal\":false,\"tick\":"); jb.push_u64(t.to_u64())
+                jb.push_raw(",\"first\":{\"path\":"); jb.push_str(first.path)
+                jb.push_raw(",\"left\":"); push_side(mut jb, first.left)
+                jb.push_raw(",\"right\":"); push_side(mut jb, first.right)
+                jb.push_raw("},\"left\":"); jb.push_raw(latest_events(left, t))
+                jb.push_raw(",\"right\":"); jb.push_raw(latest_events(right, t))
+                jb.push_raw(",\"through\":")
+                if t == 0u32 { jb.push_raw("null") } else { jb.push_u64((t - 1u32).to_u64()) }
+                jb.push_byte(125u8)
+                return .Ok(jb.into_str())
+            }
+        }
+        if t < end {
+            if left.step() is .Err(why) { return .Err(failed(why)) }
+            if right.step() is .Err(why) { return .Err(failed(why)) }
+        }
+    }
+    let (ins, others) = (a.saved_recording(), b.saved_recording())
+    let same_inputs = ins.inputs.len() == others.inputs.len()
+    for i in 0u64..ins.inputs.len() { if same_inputs && !world.same_command(ins.inputs[i], others.inputs[i]) { same_inputs = false } }
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"equal\":"); jb.push_bool(a.state.tick == b.state.tick)
+    jb.push_raw(",\"through\":"); jb.push_u64(end.to_u64())
+    jb.push_raw(",\"ticks\":[${a.state.tick},${b.state.tick}],\"sameInputs\":"); jb.push_bool(same_inputs)
+    jb.push_raw(",\"first\":null,\"sameSimulation\":"); jb.push_bool(a.simulation == b.simulation)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}

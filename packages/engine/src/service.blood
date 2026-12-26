@@ -360,6 +360,7 @@ pub fn EngineService.call(
         if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
         svc.jobs.cancel_session_jobs(sid)
         let out = svc.store.close_session(svc.actor, sid)?
+        svc.runner.close_session(sid)
         svc.store.save_receipt(svc.actor, op, key, rhash, out)
         return .Ok(out)
     }
@@ -641,51 +642,14 @@ pub fn EngineService.call(
         svc.store.save_receipt(svc.actor, op, key, rhash, info)
         return .Ok(info)
     }
-    if op == "run.input" {
+    if is_run_read(op) { return svc.runner.read(sid, op, args) }
+    if is_run_change(op) {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
         if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let rid = j_req_str(args, "run")?
-        let cid = j_req_str(args, "id")?
-        let tk = (j_opt_u64(args, "tick", 0u64)?).to_u32()
-        let seat = (j_opt_u64(args, "seat", 0u64)?).to_u8()
-        let inp = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
-        let out = svc.runner.schedule_input(sid, rid, cid, tk, seat, inp)?
+        let out = svc.runner.change(sid, op, args)?
         svc.store.save_receipt(svc.actor, op, key, rhash, out)
         return .Ok(out)
-    }
-    if op == "run.step" {
-        let key = extract_request_key(args)?
-        let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let rid = j_req_str(args, "run")?
-        let ticks = (j_opt_u64(args, "ticks", 1u64)?).to_u32()
-        let out = svc.runner.step_run(sid, rid, ticks)?
-        svc.store.save_receipt(svc.actor, op, key, rhash, out)
-        return .Ok(out)
-    }
-    if op == "run.seek" {
-        let key = extract_request_key(args)?
-        let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let rid = j_req_str(args, "run")?
-        let target = (j_opt_u64(args, "tick", 0u64)?).to_u32()
-        let out = svc.runner.seek_run(sid, rid, target)?
-        svc.store.save_receipt(svc.actor, op, key, rhash, out)
-        return .Ok(out)
-    }
-    if op == "run.fork" {
-        let key = extract_request_key(args)?
-        let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let rid = j_req_str(args, "run")?
-        let tk = (j_opt_u64(args, "tick", 0u64)?).to_u32()
-        let (_new_id, info) = svc.runner.fork_run(sid, rid, tk)?
-        svc.store.save_receipt(svc.actor, op, key, rhash, info)
-        return .Ok(info)
-    }
-    if op == "run.inspect" {
-        return svc.runner.inspect_run(sid, j_req_str(args, "run")?)
     }
     if op == "qa.check" {
         return svc.check_project(selected_rev, args, HostChecks.none())
