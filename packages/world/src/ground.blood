@@ -1,0 +1,150 @@
+/// The surfaces that a ground wears, by the names of assets or of the project's materials: one for
+/// each part of it, and the plants that cover it.
+///
+/// Port of `crates/world/src/ground.rs`.
+namespace world
+
+/// A surface, and after how many metres it repeats.
+@derive(Eq, Show)
+pub struct GroundTile {
+    pub material: str
+    pub meters: f32
+}
+
+/// A kind of plant, whose cards show parts of one surface with holes.
+@derive(Eq, Show)
+pub struct GroundCover {
+    pub material: str
+    /// Parts of its image from the upper left, each as left, top, right and bottom from 0 to 1
+    pub rects: Vec<[f32; 4]>
+    /// Plants in a square metre
+    pub density: f32 = 1.0f32
+    /// The least and the most
+    pub height: [f32; 2] = [0.12f32, 0.34f32]
+    /// Of its height
+    pub width: f32 = 1.6f32
+    pub seed: u32 = 1u32
+    /// Metres from a path
+    pub path_clearance: f32 = 1.0f32
+    /// In degrees
+    pub max_slope: f32 = 42.0f32
+    pub tint: str = "#ffffff"
+    pub min_elevation: f32 = -512.0f32
+    pub max_elevation: f32 = 512.0f32
+}
+
+@derive(Eq, Show)
+pub struct GroundSurfaces {
+    pub ground: GroundTile
+    pub trail: Option<GroundTile> = .None
+    /// Lies between the ground in patches
+    pub variation: Option<GroundTile> = .None
+    /// On steep places
+    pub rock: Option<GroundTile> = .None
+    pub shore: Option<GroundTile> = .None
+    pub cover: Vec<GroundCover> = Vec.new<GroundCover>()
+}
+
+priv fn GroundTile.copied(t: GroundTile) -> GroundTile { GroundTile { material: t.material.clone(), meters: t.meters } }
+priv fn copied_tile(t: Option<GroundTile>) -> Option<GroundTile> { match t { .Some(own) => .Some(own.copied()), .None => .None } }
+
+pub fn GroundSurfaces.clone_surfaces(s: GroundSurfaces) -> GroundSurfaces {
+    let cover = Vec.with_capacity<GroundCover>(s.cover.len())
+    for i in 0u64..s.cover.len() {
+        let c = s.cover[i]
+        let rects = Vec.with_capacity<[f32; 4]>(c.rects.len())
+        rects.append_copy(c.rects)
+        cover.push(GroundCover {
+            material: c.material.clone(), rects: move rects, density: c.density, height: c.height, width: c.width, seed: c.seed
+            path_clearance: c.path_clearance, max_slope: c.max_slope, tint: c.tint.clone(), min_elevation: c.min_elevation, max_elevation: c.max_elevation
+        })
+    }
+    GroundSurfaces {
+        ground: s.ground.copied(), trail: copied_tile(s.trail), variation: copied_tile(s.variation), rock: copied_tile(s.rock)
+        shore: copied_tile(s.shore), cover: move cover
+    }
+}
+
+/// Ground, trail, variation, rock and shore, in the order in which the shaders have them.
+pub fn GroundSurfaces.tiles(s: GroundSurfaces) -> [Option<GroundTile>; 5] {
+    [.Some(s.ground.copied()), copied_tile(s.trail), copied_tile(s.variation), copied_tile(s.rock), copied_tile(s.shore)]
+}
+
+priv fn Fields.tile(mut f: Fields, name: str) -> Option<GroundTile> {
+    let .Some(t) = f.object(name) else { return .None }
+    t.needs(["material", "meters"])
+    let own = GroundTile { material: t.text("material", ""), meters: t.within("meters", 1.0f32, 0.05f32, 500.0f32) }
+    if t.has("material") && !valid_id(own.material) { t.issue("material", "needs the name of a surface") }
+    t.end([], mut f.found)
+    .Some(move own)
+}
+
+pub fn read_ground_surfaces(move f: Fields, mut issues: Vec<Issue>) -> GroundSurfaces {
+    f.needs(["ground"])
+    let s = GroundSurfaces { ground: f.tile("ground") ?? GroundTile { material: "", meters: 1.0f32 } }
+    s.trail = f.tile("trail")
+    s.variation = f.tile("variation")
+    s.rock = f.tile("rock")
+    s.shore = f.tile("shore")
+    let density = 0.0f32
+    for c in move f.objects("cover") {
+        let own = read_cover(move c, mut f.found)
+        density += own.density
+        s.cover.push(move own)
+    }
+    if s.cover.len() > 32u64 || density > 64.0f32 { f.issue("cover", "needs at most 32 kinds with 64 plants in a square metre together") }
+    f.end([], mut issues)
+    s
+}
+
+priv fn read_cover(move f: Fields, mut issues: Vec<Issue>) -> GroundCover {
+    let c = GroundCover { material: f.text("material", ""), rects: [] }
+    if !valid_id(c.material) { f.issue("material", "needs the name of a surface with holes") }
+    if f.has("rects") { c.rects = f.quads("rects") } else { c.rects.push([0.0f32, 0.0f32, 1.0f32, 1.0f32]) }
+    let ordered = !c.rects.is_empty() && c.rects.len() <= 1024u64
+    for r in c.rects {
+        for k in 0u64..4u64 { if !(r[k] >= 0.0f32 && r[k] <= 1.0f32) { ordered = false } }
+        if r[0u64] >= r[2u64] || r[1u64] >= r[3u64] { ordered = false }
+    }
+    if !ordered { f.issue("rects", "needs 1 to 1024 rectangles, each as left, top, right and bottom from 0 to 1") }
+    c.density = f.within("density", c.density, 0.0f32, 64.0f32)
+    c.height = f.pair("height", c.height)
+    if !(c.height[0u64] >= 0.01f32 && c.height[1u64] >= c.height[0u64] && c.height[1u64] <= 4.0f32) { f.issue("height", "needs the least and the most, from 0.01 to 4") }
+    c.width = f.within("width", c.width, 0.05f32, 5.0f32)
+    c.seed = f.count("seed", c.seed)
+    c.path_clearance = f.within("pathClearance", c.path_clearance, 0.0f32, 16.0f32)
+    c.max_slope = f.within("maxSlope", c.max_slope, 0.0f32, 90.0f32)
+    c.tint = f.color_text("tint", c.tint)
+    c.min_elevation = f.within("minElevation", c.min_elevation, -4000.0f32, 4000.0f32)
+    c.max_elevation = f.within("maxElevation", c.max_elevation, -4000.0f32, 4000.0f32)
+    if c.min_elevation > c.max_elevation { f.issue("minElevation", "must not be above maxElevation") }
+    f.end([], mut issues)
+    c
+}
+
+/// Whether the project has all that its ground wears, and plants wear something with holes.
+fn check_ground(s: GroundSurfaces, assets: pe_codec.SortedMap<Asset>, library: MaterialLibrary, mut issues: Vec<Issue>) {
+    let names = ["ground", "trail", "variation", "rock", "shore"]
+    let tiles = s.tiles()
+    for i in 0u64..5u64 {
+        let .Some(t) = tiles[i] else { continue }
+        if valid_id(t.material) && !library.has_look(assets, t.material) {
+            issues.push(Issue { path: "game.terrain.surfaces.${names[i]}.material", message: "there is no surface and no material '${t.material}'" })
+        }
+    }
+    for i in 0u64..s.cover.len() {
+        let id = s.cover[i].material
+        if !valid_id(id) { continue }
+        let path = "game.terrain.surfaces.cover[${i}].material"
+        if !library.has_look(assets, id) {
+            issues.push(Issue { path: move path, message: "there is no surface and no material '${id}'" })
+            continue
+        }
+        let holes = match library.resolve(id) {
+            .Some(r) => r.blend == .Masked
+            // An export says elsewhere what its surfaces are.
+            .None => match assets.get_view(id) { .Some(a) => match a.surface { .Some(own) => own.flags & 1u32 != 0u32, .None => true }, .None => true }
+        }
+        if !holes { issues.push(Issue { path: move path, message: "'${id}' has no holes, which plants need" }) }
+    }
+}

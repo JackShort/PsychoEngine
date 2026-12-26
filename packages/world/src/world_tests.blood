@@ -1368,6 +1368,47 @@ test "a scene keeps its emitters in the order of its entities" {
     assert r.project.scene.entities[2u64].clone_entity().emitter == r.project.scene.entities[2u64].emitter
 }
 
+/// Hills that wear `surfaces`, in a project with a stone without holes, a leaf with holes, and the materials
+/// `dirt` of stone, `moss` after it, and `fern` of the leaf.
+priv fn read_worn_ground(surfaces: str) -> Reading {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"hills\",\"surfaces\":${surfaces}}}")
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let _ = texts.scripts.insert("game", "")
+    for (name, slot, flags) in [("stone", 3u32, 0u32), ("leaf", 4u32, 1u32)] {
+        let _ = texts.assets.insert(name.clone(), "{\"digest\":\"d\",\"format\":\"surface\",\"source\":\"r\",\"license\":\"MIT\",\"settings\":{\"slot\":${slot},\"flags\":${flags}}}")
+    }
+    let _ = texts.materials.insert("dirt", "{\"baseSurface\":\"stone\"}")
+    let _ = texts.materials.insert("fern", "{\"baseSurface\":\"leaf\",\"blend\":\"masked\"}")
+    let _ = texts.material_instances.insert("moss", "{\"parent\":\"dirt\",\"color\":\"#304020\"}")
+    read_project(texts)
+}
+
+test "ground wears surfaces and materials by name, and a mistake in them is named" {
+    let r = read_worn_ground("{\"ground\":{\"material\":\"stone\",\"meters\":4},\"trail\":{\"material\":\"moss\",\"meters\":0.5},\"cover\":[{\"material\":\"leaf\",\"rects\":[[0,0,0.5,1]],\"density\":8},{\"material\":\"fern\",\"height\":[0.2,0.4]}]}")
+    assert complaints(r) == ""
+    let t = r.project.game.terrain_or_default()
+    let .Some(s) = t.surfaces else { assert false; return }
+    assert s.ground == GroundTile { material: "stone", meters: 4.0f32 } && s.trail == .Some(GroundTile { material: "moss", meters: 0.5f32 }) && s.rock is .None
+    assert s.cover.len() == 2u64 && s.cover[0u64].rects[0u64] == [0.0f32, 0.0f32, 0.5f32, 1.0f32] && s.cover[0u64].density == 8.0f32 && s.cover[0u64].width == 1.6f32
+    assert s.cover[1u64].rects[0u64] == [0.0f32, 0.0f32, 1.0f32, 1.0f32] && s.cover[1u64].height == [0.2f32, 0.4f32]
+    // A copy is the same, and what it wears counts.
+    let twin = t.clone_terrain()
+    assert twin.same(t)
+    twin.surfaces = .None
+    assert !twin.same(t)
+
+    let ground = "\"ground\":{\"material\":\"stone\",\"meters\":4}"
+    let cases = [
+        ("{${ground},\"rock\":{\"material\":\"slate\",\"meters\":4}}", "rock.material: there is no surface and no material 'slate'"),
+        ("{${ground},\"cover\":[{\"material\":\"stone\"}]}", "cover[0].material: 'stone' has no holes, which plants need"),
+        ("{${ground},\"cover\":[{\"material\":\"dirt\"}]}", "cover[0].material: 'dirt' has no holes, which plants need"),
+        ("{${ground},\"cover\":[{\"material\":\"leaf\",\"rects\":[[0.5,0,0.5,1]]}]}", "cover[0].rects: needs 1 to 1024 rectangles, each as left, top, right and bottom from 0 to 1"),
+        ("{${ground},\"cover\":[{\"material\":\"leaf\",\"density\":40},{\"material\":\"leaf\",\"density\":40}]}", "cover: needs at most 32 kinds with 64 plants in a square metre together"),
+        ("{\"ground\":{\"material\":\"stone\",\"meters\":0}}", "ground.meters: needs a number from 0.05 to 500.0"),
+    ]
+    for (surfaces, said) in cases { assert complaints(read_worn_ground(surfaces)) == "game.terrain.surfaces.${said}\n" }
+}
+
 test "nothing in a project is left out without a word" {
     // A wrong kind, a slip of the pen, a doubled field, a limit, and what main has and we don't
     let r = read_test_project(

@@ -1,0 +1,49 @@
+/// What the ground wears in place of its colours, as the shaders read it.
+///
+/// Port of the ground in `Materials::frame` of `crates/render/src/materials.rs`.
+namespace pe_render
+
+/// Ground, trail, variation, rock and shore, and three kinds of plants.
+@derive(Copy)
+pub struct GroundTiles {
+    /// One more than the slot of each, or 0 for one that has none
+    pub layers: [[u32; 4]; 2] = [[0u32; 4]; 2]
+    /// How often each repeats in a metre
+    pub rates: [[f32; 4]; 2] = [[0.0f32; 4]; 2]
+    /// The mean colours of those that are there, linear, for the light that they send back
+    pub colors: [Option<[f32; 3]>; 5] = [.None; 5]
+}
+
+/// Finds what the ground of a project wears. Of a material only its surface counts, or else its colour.
+pub fn MaterialBook.ground_tiles(b: MaterialBook, l: world.MaterialLibrary, s: world.GroundSurfaces) -> GroundTiles {
+    let usual = [0.18f32; 3]
+    let find = |id: str| -> (u32, [f32; 3]) {
+        if b.surface(id) is .Some(own) { return (own.slot + 1u32, own.average) }
+        let .Some(m) = l.resolve(id) else { return (0u32, usual) }
+        if m.base_surface is .Some(base) { return match b.surface(base) { .Some(own) => (own.slot + 1u32, own.average), .None => (0u32, usual) } }
+        (0u32, match m.color { .Some(hex) => art.linear(art.to_rgb(hex)).to_array(), .None => usual })
+    }
+    let g = GroundTiles {}
+    let tiles = s.tiles()
+    for i in 0u64..5u64 {
+        let .Some(t) = tiles[i] else { continue }
+        let (layer, color) = find(t.material)
+        g.layers[i / 4u64][i % 4u64] = layer
+        g.rates[i / 4u64][i % 4u64] = 1.0f32 / t.meters
+        g.colors[i] = .Some(color)
+    }
+    for i in 0u64..std.num.min(s.cover.len(), 3u64) { g.layers[1u64][i + 1u64] = find(s.cover[i].material).0 }
+    g
+}
+
+/// Enters them into a frame.
+fn GroundTiles.enter(g: GroundTiles, mut frame: FrameBlock, land: pe_math.Vec4) {
+    for i in 0u64..2u64 {
+        frame.words(OFF_FRAME_GROUND_LAYERS + 16u64 * i, g.layers[i])
+        for k in 0u64..4u64 { frame.float(OFF_FRAME_GROUND_RATES + 16u64 * i + 4u64 * k, g.rates[i][k]) }
+    }
+    frame.row(OFF_FRAME_LAND, land)
+    for i in 0u64..5u64 {
+        frame.row(OFF_FRAME_GROUND + 16u64 * i, match g.colors[i] { .Some(c) => pe_math.Vec3.from_array(c).extend(1.0f32), .None => pe_math.Vec4.zero() })
+    }
+}

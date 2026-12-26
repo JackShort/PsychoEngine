@@ -17,6 +17,7 @@ pub struct Staged {
     pub terrain: world.Terrain
     pub models: Models
     pub lamps: Vec<Lamp>
+    pub tiles: Option<GroundTiles>
     pub issues: Vec<world.Issue>
 }
 
@@ -26,6 +27,9 @@ priv struct Casting {
     eye: pe_math.Vec3
     sight: Sight
     known: pe_codec.SortedMap<u32>
+    /// The surfaces and materials of the project
+    book: MaterialBook
+    slabs: SlabRows
     issues: Vec<world.Issue>
 }
 
@@ -86,15 +90,21 @@ pub fn OpeningView.of(p: world.Project, width: u32, height: u32) -> OpeningView 
     }
 }
 
-/// `library` holds the models from files.
+/// `library` holds the models from files and the materials.
 pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) -> Staged {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
     let OpeningView { lens, now, seen } = OpeningView.of(p, width, height)
     let lamps = Vec.new<Lamp>()
     // How fine a model is depends on where it is seen from.
-    let c = Casting { models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), issues: Vec.new<world.Issue>() }
-    c.issues.append_move(undrawn_places(t, env))
+    let c = Casting {
+        models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), book: material_book(p, library), slabs: SlabRows.new()
+        issues: undrawn_places(t, env)
+    }
+    let tiles: Option<GroundTiles> = match t.surfaces { .Some(s) => .Some(c.book.ground_tiles(library.materials, s)), .None => .None }
+    if t.surfaces is .Some(s) && c.book.material(s.ground.material) is .Some(k) {
+        if k.material.programmable { c.lacks("game.terrain.surfaces.ground.material", "the program of this material is not drawn yet") }
+    }
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
         if e.light is .Some(light) {
@@ -114,6 +124,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
         terrain: move t
         models: move models
         lamps: move lamps
+        tiles
         issues: move issues
     }
 }
@@ -122,13 +133,23 @@ fn Casting.lacks(mut c: Casting, path: str, message: str) {
     c.issues.push(world.Issue { path: path.clone(), message: message.clone() })
 }
 
+/// The same once, however many pieces lack it.
+fn Casting.lacks_once(mut c: Casting, path: str, message: str) {
+    for i in 0u64..c.issues.len() { if c.issues[i].path == path && c.issues[i].message == message { return } }
+    c.lacks(path, message)
+}
+
 /// What ground and weather ask for beyond a dry ground on a clear day, which nothing draws yet.
 pub fn undrawn_places(t: world.Terrain, env: world.Environment) -> Vec<world.Issue> {
     let yet = "is not drawn yet"
     let out: Vec<world.Issue> = []
     if t.water != .Dry { out.push(world.Issue { path: "game.terrain.water", message: yet.clone() }) }
     if t.form == .Valley { out.push(world.Issue { path: "game.terrain", message: "the mountains and rocks of the valley are not drawn yet" }) }
-    if env.vegetation > 0.0f32 && t.form != .Void { out.push(world.Issue { path: "game.environment.vegetation", message: yet.clone() }) }
+    let (path, grows) = match t.surfaces {
+        .Some(s) => ("game.terrain.surfaces.cover", !s.cover.is_empty())
+        .None => ("game.environment.vegetation", true)
+    }
+    if env.vegetation > 0.0f32 && grows && t.form != .Void { out.push(world.Issue { path: path.clone(), message: yet.clone() }) }
     if env.rain > 0.0f32 { out.push(world.Issue { path: "game.environment.rain", message: yet.clone() }) }
     out
 }
@@ -145,11 +166,11 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     if v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
-                .Some(m) => c.model(m, library.reliefs.view_of(), library.surface_of(p, v), v, here, tag, path)
+                .Some(m) => c.model(m, v, here, tag, path)
                 .None => c.lacks("${path}.asset", "this model could not be read")
             }
         } else {
-            c.shape(library.surface_of(p, v), v, here, tag, path)
+            c.shape(v, here, tag, path)
         }
     }
     for i in 0u64..v.parts.len() {
@@ -158,7 +179,7 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     }
 }
 
-fn Casting.shape(mut c: Casting, surface: Option<WornSurface>, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     // Everything that the builder of shapes reads. The size counts too, since a bevel has one width.
     let name = "${v.kind} ${v.size[0u64]} ${v.size[1u64]} ${v.size[2u64]} ${v.segments} ${v.tube} ${v.bevel}"
     if v.kind == "mesh" { name = "mesh ${pe_codec.digest(v.mesh.bytes())}" }
@@ -190,13 +211,14 @@ fn Casting.shape(mut c: Casting, surface: Option<WornSurface>, v: world.VisualSp
             n
         }
     }
-    let worn = dress(v, at, art.Finish { roughness: v.roughness, metallic: v.metallic }, [], [], surface)
+    let worn = c.dress(v, at, art.Finish {}, [], 0u64, .None, .None, path)
+    if worn.unseen { return }
     c.models.placed.push(Placed {
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
         tag
         casts: worn.casts
-        bounces: at.bounces
+        bounces: at.bounces && !worn.sheer
         look: worn.look
     })
 }
@@ -206,62 +228,52 @@ fn Casting.shape(mut c: Casting, surface: Option<WornSurface>, v: world.VisualSp
 priv struct Worn {
     look: Look
     casts: bool
+    unseen: bool
+    /// Whether it neither stops bounced light nor returns any
+    sheer: bool
 }
 
-/// `own` is the finish of the piece itself and `slots` says where the textures are that it means.
-/// `reliefs` are the slots of textures with a relief.
-priv fn dress(v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], reliefs: [u32], surface: Option<WornSurface>) -> Worn {
-    let imported = v.kind == "model"
-    let worn = |n: Option<u32>| -> u32 { match n { .Some(i) => if i.to_u64() < slots.len() { slots[i.to_u64()] } else { NO_TEXTURE }, .None => NO_TEXTURE } }
-    let tint = art.linear(art.to_rgb(v.color))
-    let color = tint.mul(pe_math.Vec3.new(own.color[0u64], own.color[1u64], own.color[2u64]))
+/// `own` is the finish of the piece itself and `slots` says where the textures are that it means. It
+/// is number `i` of its model, whose material there is `called` that and may ask for one of the project.
+priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Finish, slots: [u32], i: u64, called: Option<str>, asks: Option<str>, path: str) -> Worn {
+    // A name that the project does not have was an issue when it was read.
+    let from = match c.book.piece_from(v, i, called, asks) { .Ok(one) => one, .Err(_) => PieceFrom {} }
+    let material: Option<PieceMaterial> = match from.known { .Some(k) => .Some(k.material), .None => .None }
+    if material is .Some(m) { if m.programmable { c.lacks_once(path, "the program of its material is not drawn yet") } }
+    let surface: Option<SurfaceLook> = match v.material { .Some(id) => c.book.surface(id), .None => .None }
+    let ask = PaintAsk { part: PartFinish.of(v, at.opacity, surface, .None), slots: slots.to_vec(), material }
+    let (paint, gives) = paint_piece(ask, own, own, c.book.tables, mut c.slabs)
+    let color = paint.tinted(pe_math.Vec3.one())
     let look = Look {
-        color
-        opacity: at.opacity
-        glow: tint.mul(pe_math.Vec3.from_array(own.glow)).add(color.scale(v.emission))
-        roughness: pe_math.f32_clamp(own.roughness, 0.0f32, 1.0f32)
-        metallic: pe_math.f32_clamp(own.metallic, 0.0f32, 1.0f32)
-        wetness: v.wetness ?? own.wetness
-        texture: worn(own.texture)
-        mean: pe_math.Vec3.from_array(own.average)
-        glow_mean: pe_math.Vec3.from_array(own.emissive_average ?? [1.0f32; 3])
-        glow_map: worn(own.emissive_map)
-        cutoff: own.cutoff
-        repeat: if imported { v.repeat * own.repeat } else { v.repeat }
-        decals: at.decals
+        color, opacity: paint.fades(1.0f32), glow: paint.shines(color, ActorState {})
+        roughness: pe_math.f32_clamp(paint.roughness, 0.0f32, 1.0f32), metallic: pe_math.f32_clamp(paint.metallic, 0.0f32, 1.0f32), wetness: paint.wetness
+        shading: paint.bits, slab: if paint.slab == 0u32 { .None } else { .Some(c.slabs.rows[(paint.slab >> 8u32).to_u64()]) }
+        program: SurfaceProgram.all()[paint.program.to_u64()], texture: paint.texture ?? NO_TEXTURE, mean: paint.mean, glow_map: paint.glow_map, glow_mean: gives.glow_mean
+        repeat: paint.repeat, cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32, decals: at.decals, blend: paint.blend
+        transmission: paint.transmission, weight: paint.weight, lobe: paint.lobe, glass: (own.shading ?? world.Shading {}).transmission() > 0.0f32
     }
-    if surface is .Some(s) {
-        // Its texture says how rough it is and what is metal.
-        look.texture = s.own.slot
-        look.mean = s.mean
-        look.roughness = 1.0f32
-        look.metallic = 1.0f32
-        look.cutoff = if s.own.flags & art.MAT_FLAG_ALPHA == 0u32 { 0.0f32 } else if s.own.flags & art.MAT_FLAG_CUTOUT != 0u32 { art.mat_cutoff(s.own.flags) } else { 0.4f32 }
+    Worn { look, casts: at.casts && !paint.shadowless, unseen: look.opacity <= 0.0f32 || look.cutoff > 1.0f32, sheer: gives.sheer }
+}
+
+/// The surfaces and materials that looks can name.
+priv fn material_book(p: world.Project, library: Library) -> MaterialBook {
+    let b = MaterialBook.of([])
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        let .Some(s) = a.surface else { continue }
+        let mean: Option<[f32; 3]> = match library.means.get_cloned("${s.slot}") { .Some(m) => .Some(m.to_array()), .None => .None }
+        b.know_surface(p.assets.keys_view()[i], SurfaceLook.of(s.slot, s.flags, mean))
     }
-    // The opacity of a finish with holes counts against its threshold and does not fade the rest.
-    if imported {
-        if look.cutoff > 0.0f32 && !own.blend { look.cutoff = look.cutoff / pe_math.f32_max(own.color[3u64], 0.00000001f32) } else { look.opacity = look.opacity * own.color[3u64] }
+    b.know_all(library.materials)
+    for i in 0u64..library.models.len() {
+        let .Some(m) = library.models.val_at_view(i) else { continue }
+        for piece in m.file.model.pieces { b.tables.take_finish(piece.finish(.Base), m.slots.view_of()) }
     }
-    let shading = v.shading ?? own.shading ?? world.Shading {}
-    look.shading = shading.packed() << 8u32
-    // Leaves have no use for the bits of a second layer, and wind takes their place.
-    if shading.family == .Foliage { look.shading = look.shading & 0x3ffffu32 }
-    if own.wind is .Some(w) { if shading.family == .Foliage || shading.family == .Standard { look.shading = look.shading | w.pack() } }
-    if shading.has_slab() { look.slab = .Some(shading.pack_slab()) }
-    let deep = false
-    for i in 0u64..reliefs.len() { if reliefs[i] == look.texture { deep = true } }
-    look.program = SurfaceProgram.of_coated(shading.family.index().to_u32(), deep, shading.coated())
-    look.holes = look.cutoff != 0.0f32
-    look.blend = own.blend
-    look.transmission = shading.transmission()
-    look.weight = shading.weight
-    look.lobe = shading.roughness
-    look.glass = (own.shading ?? world.Shading {}).transmission() > 0.0f32
-    Worn { look, casts: at.casts && (shading.casts_shadow ?? true) }
+    b
 }
 
 /// A model from a file, at the level for its size in the picture.
-fn Casting.model(mut c: Casting, m: LibraryModel, reliefs: [u32], surface: Option<WornSurface>, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
     let model = m.file.model
     let place = at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
@@ -283,12 +295,11 @@ fn Casting.model(mut c: Casting, m: LibraryModel, reliefs: [u32], surface: Optio
     for i in 0u64..model.pieces.len() {
         let piece = model.pieces[i]
         if piece.tress is .Some(t) { if t == .Strands { strands = strands || wide >= model.strand_pixels; continue } }
-        let own = piece.finish(level)
-        let worn = dress(v, at, own, m.slots.view_of(), reliefs, surface)
-        if worn.look.opacity <= 0.0f32 || worn.look.cutoff > 1.0f32 { continue }
+        let worn = c.dress(v, at, piece.finish(level), m.slots.view_of(), i, piece.material_name, piece.material.material_ref, path)
+        if worn.unseen { continue }
         worn.look.holes = worn.look.holes || m.bulks[i].holes
         // How much light leaves let through and where a skin has its limbs is not known there yet.
-        let bounces = at.bounces && !worn.look.holes && piece.skin is .None
+        let bounces = at.bounces && !worn.sheer && !worn.look.holes && piece.skin is .None
         let one = Placed { mesh, part: .Some(model.range(level, i)), piece: .Some(pieces + i.to_u32()), place, tag, casts: worn.casts, bounces, look: worn.look }
         match piece.skin {
             .Some(s) => {

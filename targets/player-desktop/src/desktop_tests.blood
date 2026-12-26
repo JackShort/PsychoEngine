@@ -388,6 +388,14 @@ priv fn squares_model(move maps: Vec<Vec<u8>>) -> Vec<u8> {
 
 /// The camera looks at those squares from `far` metres in front of them.
 priv fn squares_picture(library: pe_render.Library, far: f32) -> (pe_render.Picture, Vec<world.Issue>) {
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("squares")
+    seen_squares(library, far, move v)
+}
+
+/// The same with a look for them.
+priv fn seen_squares(library: pe_render.Library, far: f32, move v: world.VisualSpec) -> (pe_render.Picture, Vec<world.Issue>) {
     let world.Reading { project: p, .. } = small_scene()
     p.scene.entities.truncate(1u64)
     let from = p.scene.entities[0u64].clone_entity()
@@ -399,9 +407,6 @@ priv fn squares_picture(library: pe_render.Library, far: f32) -> (pe_render.Pict
     e.camera = .None
     e.transform.translation = [0.0f32, 60.0f32, 0.0f32]
     e.transform.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("squares")
     e.visual = .Some(move v)
     p.scene.entities.push(move e)
     project_picture(p, library, 480u32, 270u32)
@@ -438,6 +443,67 @@ test "a piece with a relief gets the program that reads it, unless it wears some
     let (picture, lacks) = squares_picture(library, 6.0f32)
     assert lacks.is_empty()
     assert picture.models.placed[0u64].look.program == .Deep && picture.models.placed[1u64].look.program == .Plain
+}
+
+/// Materials of a project: `paint`, `gold` after it, and one with a program.
+priv fn few_materials() -> world.MaterialLibrary {
+    let (masters, instances) = (pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>())
+    let _ = masters.insert("paint", "{\"color\":\"#0000ff\",\"roughness\":0.25,\"emission\":2}")
+    let _ = masters.insert("flow", "{\"color\":\"#ffffff\",\"surface\":\"s.metallic = 0.5;\"}")
+    let _ = instances.insert("gold", "{\"parent\":\"paint\",\"color\":\"#ffff00\",\"metallic\":1,\"emission\":0}")
+    let issues = Vec.new<world.Issue>()
+    let l = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, instances, mut issues)
+    for i in 0u64..issues.len() { assert "${issues[i].path} ${issues[i].message}" == "" }
+    l
+}
+
+test "looks wear the materials of a project by name, whole or by slot" {
+    let (library, textures) = (pe_render.Library.none(), pe_render.Textures.none())
+    let _ = library.add("squares", squares_model([]).view_of(), mut textures) catch { e => { assert "${e}" == ""; return } }
+    library.materials = few_materials()
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("squares")
+    v.material = .Some("paint")
+    let _ = v.materials.insert("1", "gold")
+    let (picture, lacks) = seen_squares(library, 6.0f32, move v)
+    assert lacks.is_empty()
+    let (blue, yellow) = (picture.models.placed[0u64].look, picture.models.placed[1u64].look)
+    assert blue.color == pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32) && blue.roughness == 0.25f32 && blue.metallic == 0.0f32 && blue.glow.z == 2.0f32
+    assert yellow.color == pe_math.Vec3.new(1.0f32, 1.0f32, 0.0f32) && yellow.roughness == 0.25f32 && yellow.metallic == 1.0f32 && yellow.glow == pe_math.Vec3.zero()
+
+    // Shapes wear them too. What needs a program is named.
+    let box = world.VisualSpec.default()
+    box.kind = "box"
+    box.material = .Some("flow")
+    let part = world.VisualSpec.default()
+    part.kind = "box"
+    part.material = .Some("gold")
+    box.parts.push(move part)
+    let (shapes, missing) = seen_squares(library, 6.0f32, move box)
+    assert shapes.models.placed.len() == 2u64 && shapes.models.placed[1u64].look.metallic == 1.0f32
+    assert missing.len() == 1u64 && missing[0u64].path == "entities.squares.Visual" && missing[0u64].message == "the program of its material is not drawn yet"
+}
+
+test "the ground of a picture wears its surfaces, and sends light back in their colours" {
+    let world.Reading { project: p, .. } = small_scene()
+    let _ = p.assets.insert("stone", world.Asset {
+        digest: "d", format: "surface", source: "r", license: "MIT", author: "", distribute: true, bytes: 0u64, settings: "", surface: .Some(world.SurfaceSlot { slot: 3u32, flags: 0u32 })
+    })
+    let land = p.game.terrain_or_default()
+    let tile = |id: str, meters: f32| world.GroundTile { material: id.clone(), meters }
+    land.surfaces = .Some(world.GroundSurfaces { ground: tile("stone", 4.0f32), rock: .Some(tile("paint", 2.0f32)) })
+    p.game.terrain = .Some(move land)
+    let (library, textures) = (pe_render.Library.none(), pe_render.Textures.none())
+    let file = two_colors(3u32, 0u32) catch { e => { assert "${e}" == ""; return } }
+    let _ = textures.add(file.view_of(), world.SurfaceSlot { slot: 3u32, flags: 0u32 }) catch { e => { assert "${e}" == ""; return } }
+    library.materials = few_materials()
+    library.learn_surfaces(textures)
+    let (picture, lacks) = project_picture(p, library, 480u32, 270u32)
+    assert lacks.is_empty() && picture.painted && picture.absent & pe_render.FWD_ABSENT_GROUND_TILES == 0u32
+    let .Some(g) = picture.tiles else { assert false; return }
+    assert g.layers == [[4u32, 0u32, 0u32, 0u32], [0u32; 4]] && g.rates[0u64] == [0.25f32, 0.0f32, 0.0f32, 0.5f32]
+    assert g.colors[0u64] == .Some(textures.all[0u64].mean.to_array()) && g.colors[1u64] is .None && g.colors[3u64] == .Some([0.0f32, 0.0f32, 1.0f32])
 }
 
 /// The file of a surface: red above, blue below, without relief, dull and no metal.
