@@ -1,0 +1,108 @@
+// Games that a service runs in players of their own, asked over its web address as a client does.
+// Nothing is shown and no graphics card is used. PE_ENGINE and PSYCHOENGINE_PLAYER_BIN name another
+// engine and player than those just built.
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {createInterface} from 'node:readline'
+import {setTimeout as delay} from 'node:timers/promises'
+import {fileURLToPath} from 'node:url'
+import {engineFile} from '../runtime/harness.mjs'
+
+const ROOT=path.resolve(fileURLToPath(new URL('../..',import.meta.url)))
+const engine=process.env.PE_ENGINE||engineFile(ROOT)
+const player=process.env.PSYCHOENGINE_PLAYER_BIN||path.join(ROOT,'target/native',process.platform==='win32'?'psychoengine-player.exe':'psychoengine-player')
+
+/** A service on a copy of the first game, with one session. `ask` gives the result or throws the error. */
+async function serve(t,change=text=>text){
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'pe-live-'))
+  await fs.cp(path.join(ROOT,'tests/fixtures/first-game'),folder,{recursive:true})
+  const script=path.join(folder,'scripts/game.venom')
+  await fs.writeFile(script,change(await fs.readFile(script,'utf8')))
+  const child=spawn(engine,['serve',folder,'--project',folder,'--http','0'],{cwd:ROOT,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,PSYCHOENGINE_PLAYER_BIN:player}})
+  let err=''
+  child.stderr.setEncoding('utf8').on('data',v=>{err+=v})
+  const ended=once(child,'exit')
+  t.after(async()=>{
+    if(child.exitCode===null&&child.signalCode===null){child.kill();await ended}
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:20,retryDelay:100})
+  })
+  const first=await Promise.race([once(createInterface({input:child.stdout}),'line'),ended.then(([code])=>{throw Error(`ended with ${code}: ${err}`)})])
+  const {port,token}=JSON.parse(first[0])
+  let count=0,session
+  const ask=async(op,args={})=>{
+    const response=await fetch(`http://127.0.0.1:${port}/api/rpc`,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify({api:1,id:++count,op,args:session?{session,...args}:args})})
+    const {result,error}=await response.json()
+    if(error)throw Object.assign(Error(error.message),{code:error.code})
+    return result
+  }
+  session=(await ask('session.open')).session
+  const open=async key=>{
+    const game=await ask('runtime.open',{requestKey:key})
+    const {attachment}=await ask('runtime.attach',{instance:game.instance,requestKey:'watch '+key})
+    return {...game,look:()=>ask('runtime.query',{attachment})}
+  }
+  return {child,ended,ask,open}
+}
+const lives=pid=>{try{process.kill(pid,0);return true}catch(e){return e.code==='EPERM'}}
+async function until(done,what){
+  for(const end=Date.now()+10_000;Date.now()<end;await delay(20))if(await done())return
+  throw Error(what+' took longer than 10 s')
+}
+
+test('a running game has the states of run.step, and two of them run apart',{timeout:180_000},async t=>{
+  const {ask,open}=await serve(t)
+  const one=await open('one')
+  assert.equal(one.state,'running')
+  // The service answers others while the second game starts
+  const [two,list]=await Promise.all([open('two'),ask('job.list')])
+  assert.ok(list)
+  assert.notEqual(one.instance,two.instance);assert.notEqual(one.pid,two.pid)
+  assert.deepEqual((await ask('runtime.list')).instances.map(v=>v.instance),[one.instance,two.instance])
+  await delay(400)
+  const seen=[await one.look(),await two.look()]
+  for(const [i,{instance,stamp,game}] of seen.entries()){
+    assert.equal(instance,[one,two][i].instance)
+    assert.ok(stamp.tick>0&&stamp.tick<game.limit,`tick ${stamp.tick}`)
+    const {run}=await ask('run.start',{requestKey:'run '+i})
+    await ask('run.step',{run,ticks:stamp.tick,requestKey:'step '+i})
+    assert.equal(game.digest,(await ask('run.inspect',{run})).digest,`at tick ${stamp.tick}`)
+  }
+  assert.equal((await ask('runtime.close',{instance:one.instance,requestKey:'close'})).closed,true)
+  await until(()=>!lives(one.pid),'the end of the closed player')
+  await assert.rejects(one.look(),/ended with runtime\.close/)
+  assert.ok((await two.look()).stamp.tick>=seen[1].stamp.tick)
+})
+
+test('a project that cannot be played says why',{timeout:120_000},async t=>{
+  const {ask}=await serve(t,text=>text.replace('.Ok(','.Err('))
+  const why=await ask('run.start',{requestKey:'run'}).then(()=>assert.fail('it plays'),e=>e)
+  assert.equal(why.code,'project_not_playable')
+  await assert.rejects(ask('runtime.open',{requestKey:'open'}),{code:why.code,message:why.message})
+  assert.deepEqual((await ask('runtime.list')).instances,[])
+})
+
+test('a player that is killed costs its own game and no other',{timeout:120_000},async t=>{
+  const {ask,open}=await serve(t)
+  const one=await open('one'),two=await open('two')
+  process.kill(one.pid,'SIGKILL')
+  await until(async()=>(await ask('runtime.list')).instances.length===1,'noticing the end')
+  await assert.rejects(one.look(),e=>e.code==='live_ended'&&/The player of this game (ended with|closed its connection)/.test(e.message))
+  assert.equal((await two.look()).game.state,'running')
+})
+
+test('no player outlives its service, however that ends',{timeout:180_000},async t=>{
+  for(const way of ['shutdown','kill']){
+    const {child,ended,ask,open}=await serve(t)
+    const {pid}=await open('one')
+    assert.ok(lives(pid))
+    if(way==='kill')child.kill('SIGKILL');else await ask('daemon.shutdown')
+    await ended
+    await until(()=>!lives(pid),`the end of the player after ${way}`)
+  }
+})
