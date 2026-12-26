@@ -124,7 +124,10 @@ priv fn axes(dir: pe_math.Vec3, roll: f32) -> (pe_math.Vec3, pe_math.Vec3) {
 
 /// Depth runs from one at the near plane to zero at the far plane. The inverse is worked out
 /// from the parts, because a general inverse loses the last digits far from the origin.
-pub fn Lens.sight(l: Lens) -> Sight {
+pub fn Lens.sight(l: Lens) -> Sight { l.sight_beside(pe_math.Vec2.new(0.0f32, 0.0f32)) }
+
+/// The same with the picture moved by `aside`, of which two are its width or height.
+pub fn Lens.sight_beside(l: Lens, aside: pe_math.Vec2) -> Sight {
     let dir = l.target.sub(l.eye).normalize()
     let (side, up) = axes(dir, l.roll)
     let view = pe_math.Mat4.from_cols(
@@ -139,19 +142,26 @@ pub fn Lens.sight(l: Lens) -> Sight {
     let above = up.scale(1.0f32 / proj.y_axis.y)
     let origin = l.eye.extend(1.0f32)
     let far_share = 1.0f32 / l.far
+    let middle = dir.sub(right.scale(aside.x)).sub(above.scale(aside.y))
     let inverse = pe_math.Mat4.from_cols(
         right.extend(0.0f32),
         above.extend(0.0f32),
         origin.scale(1.0f32 / l.near - far_share),
-        dir.extend(0.0f32).add(origin.scale(far_share)),
+        middle.extend(0.0f32).add(origin.scale(far_share)),
     )
-    Sight { clip: proj.mul_mat4(view), inverse, direction: dir, pixels: l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32)) }
+    let moved = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32), pe_math.Vec4.new(aside.x, aside.y, 0.0f32, 1.0f32),
+    )
+    let clip = proj.mul_mat4(view)
+    Sight { clip: if aside.x == 0.0f32 && aside.y == 0.0f32 { clip } else { moved.mul_mat4(clip) }, inverse, direction: middle, pixels: l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32)) }
 }
 
 /// The block for a picture that stands alone: nothing is carried over from a picture before it.
-pub fn still_frame(lens: Lens, sky: SkyLight, now: Conditions) -> FrameBlock {
+pub fn still_frame(lens: Lens, sky: SkyLight, now: Conditions) -> FrameBlock { frame_of(lens, lens.sight(), sky, now) }
+
+fn frame_of(lens: Lens, s: Sight, sky: SkyLight, now: Conditions) -> FrameBlock {
     let f = FrameBlock.new()
-    let s = lens.sight()
     let (w, h) = (lens.width.to_f32(), lens.height.to_f32())
     f.matrix(OFF_FRAME_CLIP, s.clip)
     f.matrix(OFF_FRAME_PREVIOUS, s.clip)
@@ -188,5 +198,71 @@ pub fn still_frame(lens: Lens, sky: SkyLight, now: Conditions) -> FrameBlock {
     f.words(OFF_FRAME_CASCADE, [2u32, 0u32, 0u32, 0u32])
     f.row(OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
     f.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(0.0f32))
+    f
+}
+
+/// What the frame takes over from the picture before.
+@derive(Copy, Eq, Show)
+pub struct Onward {
+    /// Nothing of it holds any more: the camera jumped, or there was none
+    pub fresh: bool = true
+    /// Pictures since the last fresh one
+    pub settled: u32 = 0u32
+    /// Pictures that bounced light has gathered over
+    pub lit: u32 = 0u32
+    pub aside: pe_math.Vec2 = pe_math.Vec2.new(0.0f32, 0.0f32)
+    /// Drawn pixels for each one shown, along an edge
+    pub scale: f32 = 1.0f32
+    /// The size that is shown
+    pub shown: [u32; 2]
+    /// 0 for bounced light, 1 without what it sends on, 2 to hold it, 3 without any
+    pub bounce: u32 = 3u32
+}
+
+/// Least share of a new picture, `pictures` after a cut. The first ones get a plain average, which
+/// covers every place that the picture moves to once.
+fn settling(pictures: u32, places: u32) -> f32 { if pictures < places { 1.0f32 / (pictures + 1u32).to_f32() } else { 0.0f32 } }
+
+/// Metres that a camera may move from one picture to the next before it counts as a cut.
+fn jump_limit(sight: f32) -> f32 { pe_math.f32_max(sight * 0.1f32, 8.0f32) }
+
+/// Where the picture is moved to, so that several of them together are finer than one.
+fn place_of(settled: u32, scale: f32, width: u32, height: u32) -> pe_math.Vec2 {
+    let at = settled % tsr_jitter_phases(scale) + 1u32
+    let part = |base: u32| -> f32 {
+        let (n, v, under) = (at, 0.0f32, 1.0f32)
+        while n > 0u32 {
+            under *= base.to_f32()
+            v += (n % base).to_f32() / under
+            n = n / base
+        }
+        v - 0.5f32
+    }
+    pe_math.Vec2.new(part(2u32) * (2.0f32 / width.to_f32()), part(3u32) * (2.0f32 / height.to_f32()))
+}
+
+fn FrameBlock.row_at(f: FrameBlock, at: u64) -> pe_math.Vec4 {
+    let n = |i: u64| -> f32 { std.f32.from_bits(frame_word_at(f, at + i * 4u64)) }
+    pe_math.Vec4.new(n(0u64), n(1u64), n(2u64), n(3u64))
+}
+
+/// The frame of a picture that follows `last`.
+fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: FrameBlock) -> FrameBlock {
+    let f = frame_of(lens, lens.sight_beside(of.aside), sky, now)
+    let (eye, old) = (lens.eye, last.row_at(OFF_FRAME_EYE))
+    f.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(lens.width.to_f32(), lens.height.to_f32(), of.shown[0u64].to_f32(), of.shown[1u64].to_f32()))
+    f.row(OFF_FRAME_LENS, pe_math.Vec4.new(lens.sight().pixels, of.aside.x, of.aside.y, of.scale))
+    f.row(OFF_FRAME_MOTION_CTRL, pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, settling(of.settled, tsr_jitter_phases(of.scale))))
+    f.word(OFF_FRAME_COUNTS + 12u64, of.lit)
+    f.words(OFF_FRAME_SETTINGS, [0u32, if of.fresh { 1u32 } else { 0u32 }, 0u32, of.bounce])
+    let (before, aim, planes) = (last.row_at(OFF_FRAME_LENS), last.row_at(OFF_FRAME_VIEW).truncate(), last.row_at(OFF_FRAME_CLIP_PLANES))
+    let depth_moved = std.f32.abs(planes.x - lens.near) > 1e-6f32 || std.f32.abs(planes.y - lens.far) > 1e-4f32 || eye.distance(old.truncate()) > 0.25f32 || lens.target.distance(aim) > 0.35f32
+    f.row(OFF_FRAME_AUX, pe_math.Vec4.new(0.0f32, if depth_moved { 1.0f32 } else { 0.0f32 }, before.y, before.z))
+    let air = last.row_at(OFF_FRAME_AIR_REACH)
+    f.row(OFF_FRAME_AIR_REACH, pe_math.Vec4.new(0.0f32, air.x, 0.0f32, 0.0f32))
+    if of.fresh { return f }
+    f.row(OFF_FRAME_PREV_EYE, old.truncate().extend(frame_word_at(last, OFF_FRAME_AIR_COUNTS + 8u64).to_f32()))
+    f.row(OFF_FRAME_VIEW, lens.target.extend(old.w))
+    for i in 0u64..4u64 { f.row(OFF_FRAME_PREVIOUS + i * 16u64, last.row_at(OFF_FRAME_CLIP + i * 16u64)) }
     f
 }
