@@ -1,15 +1,112 @@
-/// Terrain heightfield, landforms, brushes, and normal sampling matching `crates/world/src/terrain.rs`.
+/// The ground of a level in metres. The picture, the bodies, the lights and every question about a
+/// place read this one source, so what is seen is what is stood on. The valley is a preset that
+/// older projects have.
 namespace world
 
-@derive(Copy, Eq, Show)
-pub enum Landform {
-    Flat
-    Rolling
-    Island
-    Coast
-    Basin
-    Void
+// ---------------------------------------------------------------------------
+// The valley preset, and the noise that all hills are made of
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+pub fn terrain_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
 }
+
+@deterministic
+@overflow(wrap)
+@inline
+priv fn terrain_rand(x: i32, y: i32) -> f32 {
+    let h = pe_math.mix((x.to_u32() * 381201u32) ^ (y.to_u32() * 47993u32))
+    (h >> 8u32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+pub fn terrain_noise(x: f32, z: f32) -> f32 {
+    let i = std.f32.floor(x).to_i32()
+    let j = std.f32.floor(z).to_i32()
+    let a = terrain_smooth(0.0f32, 1.0f32, x - i.to_f32())
+    let b = terrain_smooth(0.0f32, 1.0f32, z - j.to_f32())
+    let lower = terrain_rand(i, j) * (1.0f32 - a) + terrain_rand(i + 1i32, j) * a
+    let upper = terrain_rand(i, j + 1i32) * (1.0f32 - a) + terrain_rand(i + 1i32, j + 1i32) * a
+    lower * (1.0f32 - b) + upper * b
+}
+
+@deterministic
+@inline
+priv fn terrain_radial(x: f32, z: f32) -> f32 {
+    pe_math.DVec2.new(x.to_f64(), z.to_f64()).length().to_f32()
+}
+
+@deterministic
+pub fn terrain_stream(z: f32) -> f32 {
+    47.7f32 + 2.71f32 * std.f32.sin(z * 0.093f32) + 1.18f32 * std.f32.cos(z * 0.15f32)
+}
+
+@deterministic
+pub fn terrain_channel(x: f32, z: f32) -> f32 {
+    let bridge = 1.0f32 - terrain_smooth(2.3f32, 6.0f32, std.f32.abs(z + 4.0f32))
+    pe_math.f32_max(std.f32.abs(x - terrain_stream(z)) - 1.75f32 - 0.8f32 * std.f32.cos(z * 0.22f32) + bridge * 0.54f32, -1.0f32)
+}
+
+@deterministic
+pub fn terrain_height(x: f32, z: f32) -> f32 {
+    let radius = terrain_radial(x, z)
+    let mild = 0.22f32 * std.f32.sin(x * 0.19f32 + z * 0.075f32)
+        + 0.17f32 * std.f32.cos(z * 0.27f32 - 0.4f32)
+        + 0.31f32 * std.f32.cos(z * 0.103f32 + x * 0.06f32)
+        + 0.16f32 * std.f32.cos(x * 0.36f32 + z * 0.09f32)
+        + 0.15f32 * terrain_noise(x * 0.4f32, z * 0.4f32)
+    let ridge = if radius <= 13.0f32 {
+        0.0f32
+    } else {
+        1.17f32 * (0.5f32 + 0.5f32 * std.f32.sin(x * 0.175f32 + z * 0.03f32 + 1.0f32)) * terrain_smooth(13.0f32, 37.0f32, radius)
+    }
+    let hills = if radius <= 52.0f32 {
+        0.0f32
+    } else {
+        terrain_smooth(52.0f32, 109.0f32, radius)
+            * (1.0f32
+                + 13.8f32 * terrain_noise(x * 0.022f32 + 4.0f32, z * 0.024f32 + 5.0f32)
+                + 2.74f32 * terrain_noise(x * 0.058f32 - 7.0f32, z * 0.061f32)
+                + 1.31f32 * terrain_noise(x * 0.14f32, z * 0.13f32))
+    }
+    let base = pe_math.f32_max(mild + ridge, -0.278f32) + hills
+    if std.f32.abs(x - 47.7f32) >= 9.0f32 || std.f32.abs(z) >= 77.0f32 {
+        return base
+    }
+    let banks = 1.0f32 - terrain_smooth(-0.8f32, 2.4f32, terrain_channel(x, z))
+    base + (-1.77f32 - base) * banks * (1.0f32 - terrain_smooth(56.0f32, 77.0f32, std.f32.abs(z)))
+}
+
+@deterministic
+pub fn terrain_normal(x: f32, z: f32) -> pe_math.Vec3 {
+    let h = 0.14f32
+    pe_math.Vec3.new(
+        terrain_height(x - h, z) - terrain_height(x + h, z),
+        h * 2.0f32,
+        terrain_height(x, z - h) - terrain_height(x, z + h),
+    ).normalize()
+}
+
+@deterministic
+pub fn terrain_road(x: f32, z: f32) -> f32 {
+    let a = std.f32.abs(x * 0.81f32 - z * 0.69f32 + 1.65f32 * std.f32.sin(z * 0.09f32) - 1.0f32)
+    let b = std.f32.abs(x * 0.65f32 + z * 0.75f32 + 2.15f32 * std.f32.sin(x * 0.074f32) + 0.8f32)
+    let c = std.f32.abs(z + 4.0f32 + 1.6f32 * std.f32.sin(x * 0.155f32)) + pe_math.f32_max(17.0f32 - x, 0.0f32)
+    pe_math.f32_min(pe_math.f32_min(pe_math.f32_min(a, b), c), std.f32.abs(terrain_radial(x, z) - 4.2f32) + 0.2f32)
+}
+
+// ---------------------------------------------------------------------------
+// The ground of a project: `game.terrain`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Landform { Flat, Hills, Island, Valley, Void }
+
+@derive(Copy, Eq, Show)
+pub enum Water { Dry, Sea, River }
 
 @derive(Copy, Eq, Show)
 pub struct Brush {
@@ -20,6 +117,7 @@ pub struct Brush {
     pub level: Option<f32>
 }
 
+/// Heights in signed centimetres, row by row from the smallest X and Z.
 pub struct HeightField {
     pub columns: u64
     pub rows: u64
@@ -28,15 +126,30 @@ pub struct HeightField {
     pub cm: Vec<i16>
 }
 
+/// A path across the ground, `width` metres wide.
+pub struct Trail {
+    pub points: Vec<[f32; 2]>
+    pub width: f32
+}
+
+/// Colours are `0xRRGGBB`.
 pub struct Terrain {
     pub form: Landform
+    pub water: Water
     pub seed: u32
-    pub wavelength: f32
-    pub relief: f32
     pub elevation: f32
-    pub shore: f32
+    pub relief: f32
+    pub wavelength: f32
     pub center: [f32; 2]
     pub radius: [f32; 2]
+    pub shore: f32
+    pub max_grade: f32
+    pub wade_depth: f32
+    pub turf: u32
+    pub beach: u32
+    pub trail: u32
+    pub water_color: u32
+    pub paths: Vec<Trail>
     pub brushes: Vec<Brush>
     pub field: Option<HeightField>
 }
@@ -44,46 +157,111 @@ pub struct Terrain {
 pub fn Terrain.default() -> Terrain {
     Terrain {
         form: .Flat
+        water: .Dry
         seed: 83u32
-        wavelength: 64.0f32
-        relief: 0.0f32
         elevation: 0.0f32
-        shore: 16.0f32
+        relief: 1.65f32
+        wavelength: 19.0f32
         center: [0.0f32, 0.0f32]
-        radius: [120.0f32, 120.0f32]
+        radius: [32.0f32, 32.0f32]
+        shore: 8.0f32
+        max_grade: 0.73f32
+        wade_depth: 0.12f32
+        turf: 0x789741u32
+        beach: 0xd8be81u32
+        trail: 0xb68d5cu32
+        water_color: 0x197084u32
+        paths: Vec.new<Trail>()
         brushes: Vec.new<Brush>()
         field: .None
     }
 }
 
+pub fn Terrain.flat(elevation: f32) -> Terrain {
+    let t = Terrain.default()
+    t.elevation = elevation
+    t
+}
+
+/// What a game without a ground of its own stands on.
+pub fn Terrain.valley() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Valley
+    t.water = .River
+    t
+}
+
 pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
-    let br = Vec.with_capacity<Brush>(t.brushes.len())
-    for i in 0u64..t.brushes.len() { br.push(t.brushes[i]) }
-    let fld: Option<HeightField> = match t.field {
-        .Some(hf) => {
-            let cs = Vec.with_capacity<i16>(hf.cm.len())
-            for i in 0u64..hf.cm.len() { cs.push(hf.cm[i]) }
-            .Some(HeightField {
-                columns: hf.columns
-                rows: hf.rows
-                spacing: hf.spacing
-                origin: hf.origin
-                cm: move cs
-            })
+    let paths = Vec.with_capacity<Trail>(t.paths.len())
+    for i in 0u64..t.paths.len() {
+        let points = Vec.with_capacity<[f32; 2]>(t.paths[i].points.len())
+        points.append_copy(t.paths[i].points)
+        paths.push(Trail { points: move points, width: t.paths[i].width })
+    }
+    let brushes = Vec.with_capacity<Brush>(t.brushes.len())
+    brushes.append_copy(t.brushes)
+    let field: Option<HeightField> = match t.field {
+        .Some(f) => {
+            let cm = Vec.with_capacity<i16>(f.cm.len())
+            cm.append_copy(f.cm)
+            .Some(HeightField { columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm })
         }
         .None => .None
     }
     Terrain {
         form: t.form
+        water: t.water
         seed: t.seed
-        wavelength: t.wavelength
-        relief: t.relief
         elevation: t.elevation
-        shore: t.shore
+        relief: t.relief
+        wavelength: t.wavelength
         center: t.center
         radius: t.radius
-        brushes: move br
-        field: move fld
+        shore: t.shore
+        max_grade: t.max_grade
+        wade_depth: t.wade_depth
+        turf: t.turf
+        beach: t.beach
+        trail: t.trail
+        water_color: t.water_color
+        paths: move paths
+        brushes: move brushes
+        field: move field
+    }
+}
+
+/// Whether two grounds are the same in every field.
+@deterministic
+pub fn Terrain.same(a: Terrain, b: Terrain) -> bool {
+    if a.form != b.form || a.water != b.water || a.seed != b.seed || a.elevation != b.elevation
+        || a.relief != b.relief || a.wavelength != b.wavelength || a.center != b.center || a.radius != b.radius
+        || a.shore != b.shore || a.max_grade != b.max_grade || a.wade_depth != b.wade_depth
+        || a.turf != b.turf || a.beach != b.beach || a.trail != b.trail || a.water_color != b.water_color
+        || a.paths.len() != b.paths.len() || a.brushes.len() != b.brushes.len()
+    {
+        return false
+    }
+    for i in 0u64..a.paths.len() {
+        if a.paths[i].width != b.paths[i].width || a.paths[i].points.len() != b.paths[i].points.len() { return false }
+        for k in 0u64..a.paths[i].points.len() {
+            if a.paths[i].points[k] != b.paths[i].points[k] { return false }
+        }
+    }
+    for i in 0u64..a.brushes.len() {
+        if a.brushes[i] != b.brushes[i] { return false }
+    }
+    match (a.field, b.field) {
+        (.None, .None) => true
+        (.Some(f), .Some(g)) => {
+            if f.columns != g.columns || f.rows != g.rows || f.spacing != g.spacing || f.origin != g.origin
+                || f.cm.len() != g.cm.len()
+            {
+                return false
+            }
+            for i in 0u64..f.cm.len() { if f.cm[i] != g.cm[i] { return false } }
+            true
+        }
+        _ => false
     }
 }
 
@@ -102,107 +280,93 @@ pub fn Terrain.hole(_t: Terrain, _x: f32, _z: f32) -> bool {
     false
 }
 
+/// Whether the water of the ground covers a place seen from above, however deep the ground lies.
 @deterministic
-pub fn Terrain.water_at(_t: Terrain, _x: f32, _z: f32) -> bool {
-    true
+pub fn Terrain.water_at(t: Terrain, x: f32, z: f32) -> bool {
+    match t.water {
+        .Dry => false
+        .Sea => true
+        .River => std.f32.abs(x - terrain_stream(z)) < 4.67f32 && std.f32.abs(z) < 68.0f32
+    }
 }
 
+/// How far a place is from the edge of the water at `level`, below 0 in it.
+@deterministic
+pub fn Terrain.bank(t: Terrain, x: f32, z: f32, level: f32) -> f32 {
+    match t.water {
+        .Dry => 1000.0f32
+        .River => terrain_channel(x, z)
+        .Sea => (t.height(x, z) - level - 0.06f32) * 2.8f32
+    }
+}
+
+/// A height that no place of the ground is above. A body over it needs no closer look.
 @deterministic
 pub fn Terrain.max_height_bound(t: Terrain) -> f64 {
-    if t.is_flat_plane() {
-        return t.elevation.to_f64()
+    match t.form {
+        .Void => return -1.0e308
+        .Valley => return 80.0
+        _ => {}
     }
-    let hi: f64 = t.elevation.to_f64() + t.relief.to_f64()
+    let upper = t.elevation.to_f64()
+    if t.form is .Hills || t.form is .Island { upper += t.relief.to_f64() * 2.0 }
+    if t.field is .Some(_) { upper += 327.68 }
     for i in 0u64..t.brushes.len() {
         let b = t.brushes[i]
-        if b.add > 0.0f32 { hi += b.add.to_f64() }
-        if b.level is .Some(lv) {
-            if lv.to_f64() > hi { hi = lv.to_f64() }
-        }
+        if b.level is .Some(level) { upper = pe_math.f64_max(upper, level.to_f64() + b.add.to_f64()) }
+        if b.add > 0.0f32 { upper += b.add.to_f64() }
     }
-    hi + 1.0
-}
-
-@deterministic
-priv fn hash2(ix: i32, iz: i32, seed: u32) -> f32 {
-    let h = mix(ix.to_u32().wrapping_mul(374761393u32) ^ iz.to_u32().wrapping_mul(668265263u32) ^ seed)
-    (h & 0x00ffffffu32).to_f32() / 16777216.0f32
-}
-
-@deterministic
-priv fn smooth_noise(x: f32, z: f32, seed: u32) -> f32 {
-    let fx = std.f32.floor(x)
-    let fz = std.f32.floor(z)
-    let ix = fx.to_i32()
-    let iz = fz.to_i32()
-    let tx = x - fx
-    let tz = z - fz
-    let sx = tx * tx * (3.0f32 - 2.0f32 * tx)
-    let sz = tz * tz * (3.0f32 - 2.0f32 * tz)
-    let v00 = hash2(ix, iz, seed)
-    let v10 = hash2(ix + 1i32, iz, seed)
-    let v01 = hash2(ix, iz + 1i32, seed)
-    let v11 = hash2(ix + 1i32, iz + 1i32, seed)
-    let a = v00 + (v10 - v00) * sx
-    let b = v01 + (v11 - v01) * sx
-    a + (b - a) * sz
+    pe_math.f64_min(upper + 1.0, 10000.0)
 }
 
 @deterministic
 pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
-    if t.is_flat_plane() {
-        return t.elevation
-    }
-    let h: f32 = t.elevation
-    if t.form is .Rolling && t.relief > 0.0f32 {
-        let nx = x / t.wavelength
-        let nz = z / t.wavelength
-        let n = smooth_noise(nx, nz, t.seed) * 0.65f32
-            + smooth_noise(nx * 2.0f32, nz * 2.0f32, t.seed ^ 0x517cc1b7u32) * 0.35f32
-        h = h + (n * 2.0f32 - 1.0f32) * t.relief
-    }
-    if t.field is .Some(f) {
-        let gx = (x - f.origin[0u64]) / f.spacing
-        let gz = (z - f.origin[1u64]) / f.spacing
-        if gx >= 0.0f32 && gz >= 0.0f32 {
-            let cx = std.f32.floor(gx).to_u64()
-            let cz = std.f32.floor(gz).to_u64()
-            if cx + 1u64 < f.columns && cz + 1u64 < f.rows {
-                let fx = gx - cx.to_f32()
-                let fz = gz - cz.to_f32()
-                let i00 = cz * f.columns + cx
-                let h00 = f.cm[i00].to_f32() * 0.01f32
-                let h10 = f.cm[i00 + 1u64].to_f32() * 0.01f32
-                let h01 = f.cm[i00 + f.columns].to_f32() * 0.01f32
-                let h11 = f.cm[i00 + f.columns + 1u64].to_f32() * 0.01f32
-                let a = h00 + (h10 - h00) * fx
-                let b = h01 + (h11 - h01) * fx
-                h = a + (b - a) * fz
-            }
+    if t.is_flat_plane() { return t.elevation }
+    if t.form is .Valley { return terrain_height(x, z) }
+    let y = t.elevation
+    if t.form is .Hills || t.form is .Island {
+        let u = x / t.wavelength + (mix(t.seed) & 4095u32).to_f32() / 16.0f32
+        let v = z / t.wavelength + (mix(t.seed ^ 997u32) & 4095u32).to_f32() / 16.0f32
+        let hills = (terrain_noise(u, v) - 0.5f32) * 1.22f32
+            + (terrain_noise(u * 2.22f32, v * 2.22f32) - 0.5f32) * 0.58f32
+            + (terrain_noise(u * 4.171f32, v * 4.171f32) - 0.5f32) * 0.2f32
+        y += hills * t.relief
+        if t.form is .Island {
+            let a = (x - t.center[0u64]) / t.radius[0u64]
+            let b = (z - t.center[1u64]) / t.radius[1u64]
+            let edge = (std.f32.sqrt(a * a + b * b) - 1.0f32) * pe_math.f32_min(t.radius[0u64], t.radius[1u64])
+            let sea = terrain_smooth(-t.shore * 0.52f32, t.shore * 0.48f32, edge + hills * t.shore * 0.31f32)
+            y += sea * (t.elevation - 4.0f32 - y)
         }
+    }
+    // Measured heights come on top of the hills
+    if t.field is .Some(f) {
+        let u = pe_math.f32_clamp((x - f.origin[0u64]) / f.spacing, 0.0f32, (f.columns - 1u64).to_f32())
+        let v = pe_math.f32_clamp((z - f.origin[1u64]) / f.spacing, 0.0f32, (f.rows - 1u64).to_f32())
+        let i = std.num.min(u.to_u64(), f.columns - 2u64)
+        let j = std.num.min(v.to_u64(), f.rows - 2u64)
+        let a = u - i.to_f32()
+        let b = v - j.to_f32()
+        let lo = f.columns * j + i
+        let hi = lo + f.columns
+        let near = f.cm[lo].to_f32() * (1.0f32 - a) + f.cm[lo + 1u64].to_f32() * a
+        let far = f.cm[hi].to_f32() * (1.0f32 - a) + f.cm[hi + 1u64].to_f32() * a
+        y += (near * (1.0f32 - b) + far * b) * 0.01f32
     }
     for i in 0u64..t.brushes.len() {
         let br = t.brushes[i]
         let dx = x - br.center[0u64]
         let dz = z - br.center[1u64]
-        let d = std.f32.sqrt(dx * dx + dz * dz)
-        if d < br.radius {
-            let inner = br.radius * br.core
-            let w: f32 = if d <= inner {
-                1.0f32
-            } else {
-                let u = (d - inner) / (br.radius - inner)
-                1.0f32 - u * u * (3.0f32 - 2.0f32 * u)
-            }
-            if br.level is .Some(lv) {
-                h = h + (lv - h) * w
-            }
-            h = h + br.add * w
-        }
+        let d = dx * dx + dz * dz
+        if d >= br.radius * br.radius { continue }
+        let k = 1.0f32 - terrain_smooth(br.core * br.radius, br.radius, std.f32.sqrt(d))
+        let from = match br.level { .Some(level) => level, .None => y }
+        y += (from + br.add - y) * k
     }
-    h
+    pe_math.f32_clamp(y, -10000.0f32, 10000.0f32)
 }
 
+/// The height of the ground at a place, where there is any.
 @deterministic
 pub fn Terrain.ground(t: Terrain, x: f32, z: f32) -> Option<f32> {
     if t.form is .Void { return .None }
@@ -210,26 +374,112 @@ pub fn Terrain.ground(t: Terrain, x: f32, z: f32) -> Option<f32> {
 }
 
 @deterministic
+pub fn Terrain.position(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(x, t.height(x, z), z)
+}
+
+@deterministic
 pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
-    if t.is_flat_plane() {
-        return pe_math.Vec3.unit_y()
+    if t.is_flat_plane() { return pe_math.Vec3.unit_y() }
+    if t.form is .Valley { return terrain_normal(x, z) }
+    let h = 0.25f32
+    pe_math.Vec3.new(
+        t.height(x - h, z) - t.height(x + h, z),
+        h * 2.0f32,
+        t.height(x, z - h) - t.height(x, z + h),
+    ).normalize()
+}
+
+/// How far a place is from the middle of the nearest path, in half widths of that path.
+@deterministic
+pub fn Terrain.road(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.form is .Valley { return terrain_road(x, z) }
+    let nearest = 1000000.0f32
+    for i in 0u64..t.paths.len() {
+        let width = t.paths[i].width
+        for k in 1u64..t.paths[i].points.len() {
+            let a = t.paths[i].points[k - 1u64]
+            let b = t.paths[i].points[k]
+            let (dx, dz) = (b[0u64] - a[0u64], b[1u64] - a[1u64])
+            let (qx, qz) = (x - a[0u64], z - a[1u64])
+            let along = pe_math.f32_clamp((qx * dx + qz * dz) / pe_math.f32_max(dx * dx + dz * dz, 0.0001f32), 0.0f32, 1.0f32)
+            let (ex, ez) = (x - (a[0u64] + dx * along), z - (a[1u64] + dz * along))
+            nearest = pe_math.f32_min(nearest, (ex * ex + ez * ez) * 4.0f32 / (width * width))
+        }
     }
-    let e: f32 = 0.25f32
-    let hx0 = t.height(x - e, z)
-    let hx1 = t.height(x + e, z)
-    let hz0 = t.height(x, z - e)
-    let hz1 = t.height(x, z + e)
-    pe_math.Vec3.new(hx0 - hx1, 2.0f32 * e, hz0 - hz1).normalize()
+    std.f32.sqrt(nearest)
+}
+
+/// How much of the ground at a height `y` is the beach of a sea that stands at `level`. `k` is the
+/// noise of the place.
+@deterministic
+pub fn Terrain.sand(t: Terrain, y: f32, level: f32, k: f32) -> f32 {
+    if t.water != .Sea { return 0.0f32 }
+    1.0f32 - terrain_smooth(level + 0.04f32, level + 0.55f32, y + (k - 0.48f32) * 0.28f32)
+}
+
+@deterministic
+priv fn within(v: f32, lo: f32, hi: f32) -> bool {
+    v >= lo && v <= hi
+}
+
+@deterministic
+priv fn on_map(p: [f32; 2]) -> bool {
+    within(p[0u64], -100000.0f32, 100000.0f32) && within(p[1u64], -100000.0f32, 100000.0f32)
 }
 
 @deterministic
 pub fn Terrain.validate(t: Terrain) -> Result<(), str> {
-    if !(t.wavelength >= 1.0f32 && t.wavelength <= 10000.0f32)
-        || !(t.relief >= 0.0f32 && t.relief <= 10000.0f32)
-        || !(t.elevation >= -10000.0f32 && t.elevation <= 10000.0f32)
-        || !(t.shore >= 1.0f32 && t.shore <= 10000.0f32)
+    if !(within(t.elevation, -10000.0f32, 10000.0f32) && within(t.relief, 0.0f32, 10000.0f32)
+        && within(t.wavelength, 1.0f32, 10000.0f32) && on_map(t.center)
+        && within(t.radius[0u64], 1.0f32, 100000.0f32) && within(t.radius[1u64], 1.0f32, 100000.0f32)
+        && within(t.shore, 1.0f32, 10000.0f32) && within(t.max_grade, 0.0f32, 5.0f32)
+        && within(t.wade_depth, 0.0f32, 10000.0f32))
     {
-        return .Err("Invalid terrain sampling dimensions")
+        return .Err("Invalid terrain dimensions, grade or wading limit")
+    }
+    let valley = t.form is .Valley
+    if t.water is .River && !valley {
+        return .Err("The river belongs to the valley preset. Use sea for water across a height field")
+    }
+    if valley && (!t.paths.is_empty() || !t.brushes.is_empty() || t.field is .Some(_) || t.elevation != 0.0f32 || t.water != .River) {
+        return .Err("Use flat, hills or island to edit elevation, paths and water")
+    }
+    let points = 0u64
+    let paths_ok = true
+    for i in 0u64..t.paths.len() {
+        points += t.paths[i].points.len()
+        if t.paths[i].points.len() < 2u64 || !within(t.paths[i].width, 0.48f32, 64.0f32) { paths_ok = false }
+        for k in 0u64..t.paths[i].points.len() {
+            if !on_map(t.paths[i].points[k]) { paths_ok = false }
+        }
+    }
+    if !paths_ok || points > 65536u64 {
+        return .Err("Paths require at least two points, width 0.48–64 m and at most 65536 total points")
+    }
+    let brushes_ok = t.brushes.len() <= 4096u64
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        let level = match b.level { .Some(y) => y, .None => 0.0f32 }
+        if !(on_map(b.center) && within(b.radius, 0.5f32, 100000.0f32) && within(b.core, 0.0f32, 0.99f32)
+            && within(b.add, -10000.0f32, 10000.0f32) && within(level, -10000.0f32, 10000.0f32))
+        {
+            brushes_ok = false
+        }
+    }
+    if !brushes_ok {
+        return .Err("At most 4096 terrain brushes, radius 0.5–100000 m, core fraction 0–0.99 and height ±10000 m")
+    }
+    if t.field is .Some(f) {
+        let ok = on_map(f.origin) && within(f.spacing, 0.25f32, 128.0f32)
+            && f.rows >= 2u64 && f.rows <= 4097u64 && f.columns >= 2u64 && f.columns <= 4097u64
+            && f.rows * f.columns == f.cm.len()
+        if ok {
+            for i in 0u64..f.cm.len() { if f.cm[i] == -32768i16 { ok = false } }
+        }
+        if !ok {
+            return .Err("Expected 2–4097 rows and columns of signed centimetres (±32767), spacing 0.25–128 m")
+        }
     }
     .Ok(())
 }

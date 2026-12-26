@@ -650,7 +650,6 @@ priv struct SmallIslandJob {
     pub tick_dt: f64
     pub gravity: pe_math.DVec3
     pub water_y: f64
-    pub terrain: Terrain
     pub err: Option<str>
     // Outputs filled deterministically by `run_small_island`:
     pub out_touch_obs: Vec<(u32, ObsRec)>
@@ -760,7 +759,7 @@ priv fn small_local_of(bodies: [Rigid], slot: [u32], dc: u64, bi: u64, mut mov: 
 }
 
 @deterministic
-priv fn solve_small_island_job(mut job: SmallIslandJob) {
+priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
     let substeps = job.substeps
     let h = job.h
     let inv_h = 1.0 / h
@@ -779,7 +778,7 @@ priv fn solve_small_island_job(mut job: SmallIslandJob) {
         // 1. Velocity kick
         for i in 0u64..dc {
             if job.moving[i].sleeping && !job.moving[i].woken { continue }
-            if job.rigids[i].kick_solver_body(mut job.moving[i], job.gravity, job.terrain, job.water_y, h) is .Err(e) {
+            if job.rigids[i].kick_solver_body(mut job.moving[i], job.gravity, terrain, job.water_y, h) is .Err(e) {
                 job.err = .Some(e)
                 return
             }
@@ -2383,16 +2382,11 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             // Store `local_ji` in `JointState.joint_index`, and map back via `island_links[isl.l_lo + local_ji]`
             j_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, local_ji, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
         }
-        let t_copy = Terrain {
-            form: terrain.form, seed: terrain.seed, wavelength: terrain.wavelength,
-            relief: terrain.relief, elevation: terrain.elevation, shore: terrain.shore,
-            center: terrain.center, radius: terrain.radius, brushes: Vec.new<Brush>(), field: .None,
-        }
         small_jobs.push(SmallIslandJob {
             dynamic_count: dc, moving: move moving, rigids: move rigids, frame_local: move frame_local,
             contacts: move j_contacts, touch_indices: move j_tids, touch_cached_idx: move j_tcached,
             joint_states: move j_states, joints_copy: move j_defs,
-            substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y: water_y_d, terrain: move t_copy,
+            substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y: water_y_d,
             err: .None,
             out_touch_obs: Vec.new<(u32, ObsRec)>(), out_supports: Vec.new<SupportMark>(),
             out_manifolds: Vec.new<(u32, Option<CachedManifold>)>(),
@@ -2405,12 +2399,12 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         let jsl = small_jobs.slice_mut(0u64, nj)
         std.sync.SimPool.par_chunks_mut(mut jsl, 1u64, |_ci, mut chunk| {
             for j in 0u64..chunk.len() {
-                solve_small_island_job(mut chunk[j])
+                solve_small_island_job(mut chunk[j], terrain)
             }
         })
     } else {
         for j in 0u64..nj {
-            solve_small_island_job(mut small_jobs[j])
+            solve_small_island_job(mut small_jobs[j], terrain)
         }
     }
     for j in 0u64..nj {

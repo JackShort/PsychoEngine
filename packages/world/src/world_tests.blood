@@ -87,8 +87,53 @@ test "budgets, params, state_size, and serde-exact typed_json" {
     assert s == "0.0,0.000001,1e-7"
 }
 
+/// Heights and normals of a ground over a lattice, as digests of their exact bits.
+priv fn ground_bits(t: Terrain) -> (str, str) {
+    let heights = Vec.new<u8>()
+    let normals = Vec.new<u8>()
+    let put = |mut out: Vec<u8>, v: f32| {
+        let b = std.f32.to_bits(v)
+        for k in 0u32..4u32 { out.push(((b >> (k * 8u32)) & 255u32).to_u8()) }
+    }
+    for j in -40i32..40i32 {
+        for i in -40i32..40i32 {
+            let (x, z) = (i.to_f32() * 1.37f32, j.to_f32() * 1.61f32)
+            put(mut heights, t.height(x, z))
+            let n = t.normal(x, z)
+            put(mut normals, n.x)
+            put(mut normals, n.y)
+            put(mut normals, n.z)
+        }
+    }
+    (digest_bytes(heights.view_of()), digest_bytes(normals.view_of()))
+}
+
+test "the ground has the heights and slopes that main gives it, to the last bit" {
+    let base = || { let t = Terrain.flat(0.75f32); t.form = .Hills; t.relief = 3.0f32; t.wavelength = 40.0f32; t }
+    let hills = base()
+    let island = base()
+    island.form = .Island
+    island.water = .Sea
+    island.center = [5.0f32, -3.0f32]
+    island.radius = [40.0f32, 28.0f32]
+    island.shore = 9.0f32
+    island.seed = 7u32
+    let strokes = base()
+    strokes.brushes.push(Brush { center: [4.0f32, 6.0f32], radius: 12.0f32, core: 0.3f32, add: 1.5f32, level: .None })
+    strokes.brushes.push(Brush { center: [-9.0f32, 2.0f32], radius: 8.0f32, core: 0.0f32, add: 0.25f32, level: .Some(2.0f32) })
+    let measured = base()
+    let cm = Vec.new<i16>()
+    for i in 0i32..63i32 { cm.push(((i * 37i32) % 211i32 - 90i32).to_i16()) }
+    measured.field = .Some(HeightField { columns: 9u64, rows: 7u64, spacing: 4.0f32, origin: [-20.0f32, -12.0f32], cm: move cm })
+    assert ground_bits(hills) == ("57e52604ac283007207174cb46e5d5ba67e387724ba5908db26f2943c34d9715", "19bc1c6cd814b4b600580185a2080a9599dd7ba5bee015108e81b15edf5aff14")
+    assert ground_bits(island) == ("c4b0ecb0cd705d8f6665833710b19156f4a9f513316857d337400c5acdfed0cc", "43c65b34e1a533dfdd14a2044bb4df6e1aebccbe1f5a7e50da2b8488d43779b5")
+    assert ground_bits(strokes) == ("3374df018a00afe79cb2fcd7476a95f1db941b96bb487392eb16678b96c69f77", "ae14dcffdb76e9c97cc6ed0b4c824dfb012059165fafcca7a2d23a5bdd6f0163")
+    assert ground_bits(measured) == ("139585f484792ec66194ebcd00a0b185417168fad6ed1c4ed2e794394babc17c", "c1e9dd1352cb24eeac1aecca55d9e986a0f9d1b981a6c29f873d696fc137141e")
+}
+
 test "terrain sampling and plugin WaterField buoyancy integration" {
     let terr = Terrain.default()
+    terr.water = .Sea
     assert terr.is_flat_plane()
     assert terr.height(3.0, -4.0) == 0.0
 
@@ -746,7 +791,7 @@ priv fn make_falling_hills_project() -> Project {
     let g = Game.default("hills-reload", "Hills Reload")
     g.tick_limit = 20000u32
     let t = Terrain.default()
-    t.form = .Rolling
+    t.form = .Hills
     t.relief = 3.0f32
     t.wavelength = 60.0f32
     g.terrain = .Some(move t)
