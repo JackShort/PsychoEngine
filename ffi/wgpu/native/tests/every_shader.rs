@@ -6,11 +6,13 @@
 //! Some that it accepts it cannot write for one of the three, and its writer can
 //! even end the thread over them.
 //!
-//! Only the Venom code knows how the files are joined. So it writes the finished
-//! texts to `target/shader-texts`, or to the folder in
-//! `PSYCHOENGINE_SHADER_TEXTS`: one `.wgsl` file for each program, named after it
-//! and its switches. What the driver's own compiler then does with a translation
-//! is not tested here.
+//! Only the Venom code knows how the files are joined. So a test of it,
+//! packages/render/src/shader_files_tests.blood, writes the finished texts to
+//! `target/shader-texts`, or to the folder in `PSYCHOENGINE_SHADER_TEXTS`: one
+//! `.wgsl` file for each program, named after it and its switches.
+//!
+//! Not tested here: the shaders of plugins, which nobody writes to that folder yet,
+//! and what the driver's own compiler does with a translation.
 //!
 //!     cargo test --locked --manifest-path ffi/wgpu/native/Cargo.toml --test every_shader
 use naga::{
@@ -125,7 +127,9 @@ fn translate(name: &str, code: &str) -> (usize, Vec<String>) {
 }
 
 fn folder() -> PathBuf {
-    std::env::var_os("PSYCHOENGINE_SHADER_TEXTS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("target/shader-texts"), PathBuf::from)
+    // Cargo starts a test in the folder of its crate, and the Venom code runs at the root.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+    root.join(std::env::var_os("PSYCHOENGINE_SHADER_TEXTS").unwrap_or("target/shader-texts".into()))
 }
 
 #[test]
