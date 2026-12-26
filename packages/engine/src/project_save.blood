@@ -1,0 +1,126 @@
+/// Saves a revision into the project's files, with the history beside them: the database first notes
+/// what the save will leave, then the files are written, then it notes the end. Whatever stops the
+/// program in between, the next start finds each file whole and knows what is missing.
+namespace engine
+
+/// The files that a save has written and removed.
+pub struct FilesSaved {
+    pub written: Vec<str>
+    pub removed: Vec<str>
+}
+
+/// Writes what is different in `revision` into the project's folder. Without a change nothing is
+/// written. A file that somebody else has changed stops it before the first one. If it stops later,
+/// for one that another program holds, saving again goes on, also with a newer revision and after a
+/// restart.
+pub fn save_revision_files(
+    mut db: SqliteProjectStore,
+    revision: str,
+) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let texts = db.revision_texts(revision)?
+    let plan = match texts.plan_save(db.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+
+    // The digests of the last save are what the next start compares with
+    let differing = changed_files(db.store.checkout_files, plan.before)
+    let foreign = plan.unknown.clone()
+    let half_saved = false
+    for i in 0u64..differing.len() {
+        let path = differing[i].clone()
+        if plan.unknown.contains(path) { continue }
+        let have = plan.before.get_cloned(path)
+        if db.unfinished is .Some(save) && save.files.get_cloned(path) == have {
+            if have != plan.after.get_cloned(path) { half_saved = true }
+        } else {
+            foreign.push(move path)
+        }
+    }
+    if !foreign.is_empty() { return .Err(conflict(foreign)) }
+    if plan.is_empty() && differing.is_empty() && db.unfinished is .None && db.store.checkout_revision == revision {
+        return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
+    }
+    if half_saved {
+        // One file is as an earlier save left it, and this one changes it again. So the save starts from
+        // what is there, or a crash would make that file look like somebody else's
+        db.begin_checkout_over(revision, plan.after, plan.before)?
+    } else {
+        db.begin_checkout(revision, plan.after)?
+    }
+    db.unfinished = .Some(UnfinishedSave { revision: revision.clone(), files: plan.after.clone_map() })
+    write_and_finish(mut db, mut texts, move plan)
+}
+
+/// Goes on with `db.unfinished`, which an earlier run of the program left. A new file of somebody else
+/// stays, and the next start takes it.
+pub fn finish_unfinished_save(
+    mut db: SqliteProjectStore,
+) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let revision = match db.unfinished {
+        .Some(save) => save.revision.clone()
+        .None => return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
+    }
+    let texts = db.revision_texts(revision)?
+    let plan = match texts.plan_save(db.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(files_fault(faults)) }
+    let same = match db.unfinished { .Some(save) => changed_files(save.files, plan.after).is_empty(), .None => false }
+    // Another version of the engine writes another `game.lock`, so its save begins anew
+    if !same { return save_revision_files(mut db, revision) }
+    write_and_finish(mut db, mut texts, move plan)
+}
+
+/// The texts of a revision, which may replace the files that the last save left, or one that did not
+/// end.
+fn SqliteProjectStore.revision_texts(
+    db: SqliteProjectStore,
+    revision: str,
+) -> Result<pe_project.ProjectFiles, EngineFault> needs { std.sys.Fs } {
+    let on_disk = match pe_project.digests_on_disk(db.root) { .Ok(found) => move found, .Err(faults) => return .Err(files_fault(faults)) }
+    let ours = pe_codec.SortedMap.new<str>()
+    for i in 0u64..on_disk.len() {
+        let .Some(key) = on_disk.key_at(i) else { continue }
+        let path = key.to_owned()
+        let have = on_disk.get_cloned(path)
+        let half = match db.unfinished { .Some(save) => save.files.get_cloned(path) == have, .None => false }
+        if !half && db.store.checkout_files.get_cloned(path) != have { continue }
+        if have is .Some(digest) { let _ = ours.insert(move path, digest.clone()) }
+    }
+    let saved = db.store.read_revision(revision)?
+    let texts = saved.files.clone()
+    texts.replaces(ours)
+    // The history leaves `game.lock` out. The one in the folder stays as long as no other file changes.
+    // A save that did not end may have changed all the others already, and its lock comes last
+    if db.unfinished is .None && ours.contains("game.lock") {
+        let lock = std.sys.Fs.read_text("${db.root}/game.lock") catch {
+            _ => return .Err(EngineFault.new("io_error", "game.lock cannot be read"))
+        }
+        if texts.set_text("game.lock", move lock) is .Err(f) { return .Err(file_fault(f)) }
+    }
+    if texts.renew_lock(ENGINE_VERSION, pe_script.VENOM_TOOLCHAIN) is .Err(f) { return .Err(file_fault(f)) }
+    .Ok(move texts)
+}
+
+priv fn write_and_finish(
+    mut db: SqliteProjectStore,
+    mut texts: pe_project.ProjectFiles,
+    move plan: pe_project.SavePlan,
+) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if texts.write_files(plan) is .Err(fault) {
+        let f = file_fault(fault)
+        return .Err(EngineFault.with_detail(f.code, "${f.message}. The save is not complete. Saving again goes on with the rest", f.detail_json))
+    }
+    let now = match pe_project.digests_on_disk(plan.root) { .Ok(found) => move found, .Err(faults) => return .Err(files_fault(faults)) }
+    let progress = save_progress(plan.before, plan.after, now)
+    let others = progress.foreign.clone()
+    for i in 0u64..progress.waiting.len() {
+        if !plan.unknown.contains(progress.waiting[i]) { others.push(progress.waiting[i].clone()) }
+    }
+    if !others.is_empty() { return .Err(conflict(others)) }
+    db.finish_checkout(plan.after)?
+    .Ok(FilesSaved { written: plan.write.clone(), removed: plan.remove.clone() })
+}
+
+priv fn conflict(paths: Vec<str>) -> EngineFault {
+    let faults = Vec.new<pe_project.Fault>()
+    for i in 0u64..paths.len() {
+        faults.push(pe_project.Fault.new("disk_conflict", paths[i], "has changed outside, and nothing was written over it"))
+    }
+    files_fault(faults)
+}
