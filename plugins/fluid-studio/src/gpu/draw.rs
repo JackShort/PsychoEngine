@@ -8,7 +8,7 @@ use super::{
 use crate::{
     doc::{Doc, Shape, Stage},
     mesh::{Field, Stand},
-    order::{Camera, Channel, Range},
+    order::{Camera, Channel, RINGS, Range},
     volume::{self, CELLS, EDGE, Volume},
 };
 use bytemuck::{Pod, Zeroable};
@@ -119,13 +119,27 @@ fn whiteness(color: f32) -> f32 {
     1. - (-5.09406 * a + 2.61188 * a * a - 4.31805 * a * a * a).exp()
 }
 
-/// Light that leaves the gas from each brick, as strong as a lamp's of so many
+/// What a metre of gas sends out.
+pub(super) fn flames(bodies: &[[f32; 4]], doc: &Doc) -> impl Fn([f32; 4]) -> Vec3 {
+    let dark = 1. - doc.look.smoke.map(whiteness).iter().sum::<f32>() / 3.;
+    let (hotter, density) = (doc.look.warmer + doc.air - 500., doc.look.density);
+    move |g| {
+        if g[1] < 250. {
+            return Vec3::ZERO;
+        }
+        // Forty kelvin make half as much light again, so the table alone is too coarse.
+        let x = ((g[1] + hotter) / 40.).clamp(0., 254.99);
+        let [a, b] = [0, 1].map(|k| Vec3::from_slice(&bodies[x as usize + k]));
+        a.lerp(b, x.fract()) * density * (g[3] + g[0] * dark)
+    }
+}
+/// Light that leaves the gas from each cell, as strong as a lamp's of so many
 /// watts for each steradian: the mean to the four sides, as that is what gets to
 /// the floor around. Gas before it hides some, so thick fire shines with its outside
 /// alone.
-fn sent(v: &Volume, density: f32, glow: impl Fn([f32; 4]) -> Vec3) -> Vec<Vec3> {
+pub(super) fn sent(v: &Volume, density: f32, glow: impl Fn([f32; 4]) -> Vec3) -> Vec<Vec3> {
     const STEPS: [usize; 3] = [1, EDGE as usize, (EDGE * EDGE) as usize];
-    let mut out = vec![Vec3::ZERO; v.places.len()];
+    let mut out = vec![Vec3::ZERO; v.gas.len()];
     if v.most.iter().all(|m| m[1] <= 250.) {
         return out;
     }
@@ -140,11 +154,12 @@ fn sent(v: &Volume, density: f32, glow: impl Fn([f32; 4]) -> Vec3) -> Vec<Vec3> 
             for (row, clear) in clear.iter_mut().enumerate() {
                 let first = b * CELLS + row % 8 * STEPS[across] + row / 8 * STEPS[along];
                 for n in 0..8 {
-                    let g = v.gas[first + if far { 7 - n } else { n } * STEPS[axis]].map(f16::to_f32);
+                    let i = first + if far { 7 - n } else { n } * STEPS[axis];
+                    let g = v.gas[i].map(f16::to_f32);
                     let thick = density * (g[0] + g[3]);
                     if thick > 1e-4 {
                         let passes = (-thick * v.cell).exp();
-                        out[b] += glow(g) * (*clear * (1. - passes) / thick);
+                        out[i] += glow(g) * (*clear * (1. - passes) / thick);
                         *clear *= passes;
                     }
                 }
@@ -174,7 +189,7 @@ pub fn black_body(kelvin: f64) -> [f64; 3] {
     let [x, y, z] = xyz(kelvin).map(|v| v / one);
     [3.2406 * x - 1.5372 * y - 0.4986 * z, -0.9689 * x + 1.8758 * y + 0.0415 * z, 0.0557 * x - 0.204 * y + 1.057 * z].map(|v| v.max(0.))
 }
-fn bodies() -> Vec<[f32; 4]> {
+pub(super) fn bodies() -> Vec<[f32; 4]> {
     (0..256)
         .map(|i| {
             let [r, g, b] = black_body(500. + 40. * f64::from(i));
@@ -363,31 +378,68 @@ impl<'a> Painter<'a> {
             gpu.fetch(&[])?;
         }
         if !fires.is_empty() {
-            scene.lamps = gpu.filled("lamps", &self.as_bright_as_drawn(&mut scene, fires)?);
+            let drawn = self.scene(doc, v, range, Lamps::Fire)?;
+            let mut fires = self.as_bright_as_drawn(&drawn, at.fire, fires)?;
+            if doc.ground.is_some() {
+                self.shaded(doc, v, &mut fires)?;
+            }
+            scene.lamps = gpu.filled("lamps", &fires);
         }
         Ok(scene)
     }
 
-    /// Lamps that together give as much light as the drawn fire, which is hotter
-    /// in its heads and sharper at its edges than the cells.
-    fn as_bright_as_drawn(&self, scene: &mut Scene, mut lamps: Vec<Lamp>) -> Res<Vec<Lamp>> {
+    /// Lamps that together give as much light as the drawn fire: that is hotter in its
+    /// heads and sharper at its edges than the cells, and smoke throws much of a blast's
+    /// light back. `scene` has no other light than the fire, and `fire` is its brightness.
+    fn as_bright_as_drawn(&self, scene: &Scene, fire: f32, mut lamps: Vec<Lamp>) -> Res<Vec<Lamp>> {
         const EDGE: u32 = 96;
-        let stage = scene.view;
-        let (lo, hi) = (Vec3::from_slice(&stage.low), Vec3::from_slice(&stage.low) + Vec3::from_slice(&stage.size.map(|n| n as f32)) * stage.low[3] * 8.);
+        let view = &scene.view;
+        let (lo, hi) = (Vec3::from_slice(&view.low), Vec3::from_slice(&view.low) + Vec3::from_slice(&view.size.map(|n| n as f32)) * view.low[3] * 8.);
         let wide = (hi - lo).length();
-        scene.view.range_high[3] = 0.;
-        scene.view.lines[3] = -1.;
         let mut drawn = Vec3::ZERO;
         for azimuth in [0., 90.] {
             let camera = Camera { azimuth, elevation: 0., zoom: 1., at: Some(((lo + hi) * 0.5).to_array()), span: Some([wide; 2]), hide: false, right: false, width: EDGE, height: EDGE };
             let light = self.numbers(scene, &camera, Channel::Glow)?.iter().map(|p| Vec3::from_slice(p)).sum::<Vec3>();
-            drawn += light * (wide / EDGE as f32).powi(2) / 2.;
+            drawn += light * fire * (wide / EDGE as f32).powi(2) / 2.;
         }
-        scene.view = stage;
         let all = lamps.iter().map(|l| Vec3::from_slice(&l.power)).sum::<Vec3>();
         let more = drawn / all.max(Vec3::splat(1e-9));
         lamps.iter_mut().for_each(|l| (0..3).for_each(|k| l.power[k] *= more[k]));
         Ok(lamps)
+    }
+
+    /// Lamps know nothing of the soot below the flames or of logs in them. So they
+    /// get weaker until the floor around has what [`super::ground`] finds, on average:
+    /// a log gives no shadow of its own.
+    fn shaded(&self, doc: &Doc, v: &Volume, lamps: &mut [Lamp]) -> Res<()> {
+        let lum = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let floor = doc.ground.unwrap_or(0.);
+        let all: f32 = lamps.iter().map(|l| lum(Vec3::from_slice(&l.power))).sum();
+        if all <= 0. {
+            return Ok(());
+        }
+        let middle = lamps.iter().map(|l| Vec3::from_slice(&l.at) * lum(Vec3::from_slice(&l.power))).sum::<Vec3>() / all;
+        let wide = lamps.iter().map(|l| (Vec3::from_slice(&l.at) - middle).length() + l.at[3]).fold(middle.y - floor, f32::max);
+        let rings = [2., 3., 4.5].map(|r| r * wide);
+        let found = super::ground::light(doc, v, middle, &rings, flames(&self.bodies, doc))?;
+        let mut shares = vec![];
+        for ((light, share), far) in found.rings.iter().zip(rings) {
+            // As the floor of `draw.wgsl` adds them up.
+            let gets = (0..16).flat_map(|n| lamps.iter().map(move |l| (n, l))).map(|(n, l)| {
+                let (z, x) = (n as f32 / 16. * std::f32::consts::TAU).sin_cos();
+                let d = Vec3::from_slice(&l.at) - Vec3::new(middle.x + x * far, floor, middle.z + z * far);
+                lum(Vec3::from_slice(&l.power)) * (d.y.max(0.) + 0.2122 * l.at[3]) / (d.length_squared() + l.at[3] * l.at[3]).powf(1.5)
+            });
+            if *share > 0. {
+                shares.push(lum(*light) * 16. / gets.sum::<f32>());
+            }
+        }
+        // `found` is of the plain cells, and the lamps are of the drawn fire.
+        let by = shares.iter().sum::<f32>() / shares.len().max(1) as f32 * all / lum(found.sides);
+        if by.is_finite() && by > 0. {
+            lamps.iter_mut().for_each(|l| (0..3).for_each(|k| l.power[k] *= by));
+        }
+        Ok(())
     }
 
     /// The way out of the gas, from how full it is around. That is made soft
@@ -410,11 +462,7 @@ impl<'a> Painter<'a> {
 
     /// The fire as a few lamps, for the light on the floor.
     fn lamps(&self, doc: &Doc, v: &Volume, bright: f32) -> Vec<Lamp> {
-        let dark = 1. - doc.look.smoke.map(whiteness).iter().sum::<f32>() / 3.;
-        let sent = sent(v, doc.look.density, |g| {
-            let x = ((g[1] + doc.look.warmer + doc.air - 500.) / 40.).clamp(0., 255.) as usize;
-            if g[1] < 250. { Vec3::ZERO } else { Vec3::from_slice(&self.bodies[x]) * doc.look.density * (g[3] + g[0] * dark) }
-        });
+        let sent: Vec<Vec3> = sent(v, doc.look.density, flames(&self.bodies, doc)).chunks(CELLS).map(|c| c.iter().sum()).collect();
         let mut shift = 0;
         loop {
             let mut groups = std::collections::BTreeMap::<[i32; 3], (Vec3, Vec3)>::new();
@@ -433,6 +481,16 @@ impl<'a> Painter<'a> {
                 .map(|(light, at)| Lamp { at: (*at / light.element_sum()).extend(wide * 0.35).to_array(), power: (*light * bright).extend(0.).to_array() })
                 .collect();
         }
+    }
+
+    /// The numbers of [`Channel::Ground`].
+    pub fn ground(&self, doc: &Doc, v: &Volume, camera: &Camera) -> Res<Vec<[f32; 4]>> {
+        let glow = doc.look.glow;
+        let rings = RINGS.map(|r| r * camera.span.map_or(1., |s| s[0]));
+        let found = super::ground::light(doc, v, Vec3::from(camera.at.unwrap_or_default()), &rings, flames(&self.bodies, doc))?;
+        let mut out: Vec<_> = found.rings.into_iter().map(|(light, share)| (light * glow).extend(share).to_array()).collect();
+        out.push((found.sides * glow).extend(0.).to_array());
+        Ok(out)
     }
 
     /// The linear numbers of a picture, before they become bytes.

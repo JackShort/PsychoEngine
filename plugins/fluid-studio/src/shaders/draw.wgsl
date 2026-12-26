@@ -161,9 +161,6 @@ fn film(x:vec3f)->vec3f{
   color+=left*back.rgb;
   color=film(color);
  }else if channel==9u{
-  // For the lamps of a stage only what glows itself. The smoke there also holds light
-  // of the stage's sun and sky.
-  let round_=select(0.,1.,view.lines.w>=0.);
   var left=1.;var t=span.from_;
   for(var n=0;n<3000&&t<span.to;n++){
    let start=oc+d*t;
@@ -171,7 +168,7 @@ fn film(x:vec3f)->vec3f{
    let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);
    if thick>1e-4{
     let clear=exp(-thick*h*stride);
-    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*round_at(p)*round_+glow(g));
+    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*round_at(p)+glow(g));
     left*=clear;
     if left<.003{break;}
    }
