@@ -32,3 +32,91 @@ pub fn PackedBundle.write_dir(b: PackedBundle, dir: str) -> Result<u64, EngineFa
 priv fn cannot(what: str, path: str, e: std.sys.IoError) -> EngineFault {
     EngineFault.new("io_error", "cannot ${what} '${path}': ${e.kind.message()}")
 }
+
+/// Where a finished build is.
+pub fn build_place(root: str, build_id: str) -> str {
+    "${root}/.engine/builds/${build_id}"
+}
+
+/// A build that the process of a job has made, still in the folder of that job.
+pub struct MadeBuild {
+    priv folder: str
+    priv revision: str
+    priv build_id: str
+    priv manifest_sha256: str
+    priv result_json: str
+}
+
+/// Compares what the process says with what is there. A build whose manifest is not the one that it
+/// means was cut off or changed.
+pub fn MadeBuild.read(job_folder: str, revision: str, result_json: str) -> Result<MadeBuild, EngineFault> needs { std.sys.Fs } {
+    let said = parse_json_obj(result_json)?
+    let build_id = j_req_str(said, "build")?
+    let manifest_sha256 = j_req_str(said, "manifestSha256")?
+    let folder = "${job_folder}/${BUILD_OUT}"
+    let manifest = manifest_in(folder)?
+    let inside = match parse_json_obj(manifest) { .Ok(v) => match j_opt_str(v, "build") { .Some(b) => b, .None => "" }, .Err(_) => "" }
+    if !is_valid_build_id(build_id) || inside != build_id || pe_codec.sha256_str(manifest) != manifest_sha256 {
+        return .Err(EngineFault.new("build_damaged", "The manifest.json that this job wrote is not the one of build '${build_id}'"))
+    }
+    .Ok(MadeBuild { folder, revision: revision.clone(), build_id, manifest_sha256, result_json: result_json.clone() })
+}
+
+/// Moves it to its place, where it appears at once and whole, and pins its manifest. The same build
+/// may be there already, made for another revision or before the service ended. Then that one stays.
+///
+/// `false`: it could not be moved now. On Windows a folder does not move while a program has a file
+/// in it open, such as a virus scanner, so ask again a little later.
+pub fn MadeBuild.publish(b: MadeBuild, root: str, mut q: JobQueue) -> Result<bool, EngineFault> needs { std.sys.Fs } {
+    if q.seals.get_view(b.build_id) is .Some(seal) {
+        if seal.manifest_sha256 != b.manifest_sha256 { return .Err(other_build(b.build_id)) }
+    }
+    let place = build_place(root, b.build_id)
+    let there = std.sys.Fs.exists(place) catch { e => return .Err(cannot("look for", place, e)) }
+    if there {
+        if pe_codec.sha256_str(manifest_in(place)?) != b.manifest_sha256 { return .Err(other_build(b.build_id)) }
+    } else {
+        let builds = "${root}/.engine/builds"
+        std.sys.Fs.make_dir_all(builds) catch { e => return .Err(cannot("create the folder", builds, e)) }
+        if (try std.sys.Fs.rename(b.folder, place)).is_err() { return .Ok(false) }
+    }
+    q.pin_build_seal(b.build_id, b.revision, b.manifest_sha256, b.result_json)?
+    .Ok(true)
+}
+
+priv fn other_build(build_id: str) -> EngineFault {
+    EngineFault.new("seal_conflict", "Another build is at .engine/builds/${build_id}, or that one was changed. Look at the folder and delete it")
+}
+
+priv fn manifest_in(folder: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let path = "${folder}/manifest.json"
+    let text = std.sys.Fs.read_text(path) catch { _ => return .Err(EngineFault.new("build_damaged", "'${path}' is missing or cannot be read")) }
+    .Ok(text)
+}
+
+/// Reads a build that is pinned from its folder, so that drafts can be made from it. After a restart
+/// the queue has only the pins.
+pub fn JobQueue.read_sealed_build(mut q: JobQueue, st: ProjectStore, root: str, build_id: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let (revision, sha256) = match q.seals.get_view(build_id) {
+        .Some(seal) => (seal.revision.clone(), seal.manifest_sha256.clone())
+        .None => return .Err(EngineFault.new("unknown_build", "unknown build '${build_id}'"))
+    }
+    let place = build_place(root, build_id)
+    let manifest_json = manifest_in(place)?
+    if pe_codec.sha256_str(manifest_json) != sha256 { return .Err(other_build(build_id)) }
+    let native = match j_opt_str(parse_json_obj(manifest_json)?, "target") { .Some(t) => t == "native", .None => false }
+    let parts = BuildParts.read_dir(place)?
+    let template = pack_default_template(st.read_revision(revision)?)
+    q.clock += 1u64
+    let _ = q.sealed_builds.insert(build_id.clone(), SealedBuildSnapshot {
+        build_id: build_id.clone()
+        revision
+        manifest_json
+        manifest_sha256: sha256
+        parts: move parts
+        template
+        originals_only: native
+        created: q.clock
+    })
+    .Ok(())
+}
