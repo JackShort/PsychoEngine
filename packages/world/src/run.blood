@@ -62,6 +62,8 @@ pub struct RunSnapshot<P> {
     pub plugins: P
     /// The state of the rules at that tick
     pub rules: str
+    /// That of the scripts of the game, if it has some
+    pub scripts: Option<ScriptSave> = .None
     pub event_count: u64
     pub receipt_count: u64
     pub digest: str
@@ -72,6 +74,7 @@ pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P
         state: sn.state.clone_state()
         plugins: PluginSet.duplicate(sn.plugins)
         rules: sn.rules.clone()
+        scripts: match sn.scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
         event_count: sn.event_count
         receipt_count: sn.receipt_count
         digest: sn.digest.clone()
@@ -138,6 +141,8 @@ pub struct Run<M, P> {
     pub initial_module: M
     pub plugins: P
     pub initial_plugins: P
+    /// The scripts of the game before its first tick
+    initial_scripts: Option<ScriptSave>
     /// Where people can walk. It is made when a level opens and lent to the plugins in each tick.
     walk: WalkGround
     /// Whether its plugins were started (`Run.start`). A scene to look at has none, whatever its
@@ -190,6 +195,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         initial_module: move mod_copy
         plugins: move plugins
         initial_plugins: move set_copy
+        initial_scripts: .None
         walk: WalkGround.none()
         is_game: false
         template: .None
@@ -295,6 +301,8 @@ fn run_in<M: GameplayModule, P: PluginSet>(
     if walk.is_there() { arc.walk_tick = .Some(0u32) }
     let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
     let r = Run.with_plugins(move sim, move module, move plugins, project.game.id)?
+    r.write_down()?
+    r.initial_scripts = PluginSet.written_scripts(r.plugins, r.state.tick)
     r.walk = move walk
     r.template = .Some(project.clone_project())
     let sb: [u8] = script_source
@@ -364,7 +372,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
         r.keep_progress(next_tick, cmds.view_of(), std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
         r.horizon = r.state.tick
     }
-    if r.state.tick % SNAP_INTERVAL == 0u32 {
+    if r.state.tick % SNAP_INTERVAL == 0u32 && r.write_down() is .Ok(_) {
         let sn = r.save_snapshot()
         if r.cache.len() >= SNAP_CAP {
             let trimmed = Vec.with_capacity<RunSnapshot<P>>(SNAP_CAP)
@@ -384,13 +392,30 @@ pub fn Run.step_n<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32)
     .Ok(r.state.tick)
 }
 
-/// The text of the whole state. The rules and the plugins are asked for theirs here and in no tick.
-pub fn Run.snapshot_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.state.snapshot_json(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
+/// Lets the scripts of a game write down their states. Without this after the last tick there is no text and
+/// no digest of a game with scripts, since only a call into their library can tell the states. `seek`,
+/// `save_snapshot` in a tick and `fork_scripted` do it by themselves, and without scripts it does nothing.
+pub fn Run.write_down<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+    PluginSet.write_scripts(mut r.plugins, r.state.tick)
 }
 
+/// The text of the whole state. The rules and the plugins are asked for theirs here and in no tick. Empty for
+/// a game whose scripts were not written down (`Run.write_down`).
+pub fn Run.snapshot_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    if !PluginSet.has_scripts(r.plugins) { return r.state.snapshot_json(r.module.snapshot_state_json(), PluginSet.states(r.plugins)) }
+    match PluginSet.written_scripts(r.plugins, r.state.tick) {
+        .Some(s) => {
+            let sdk: Option<str> = .Some(s.sdk.clone())
+            r.state.text_with(s.state, sdk, PluginSet.states(r.plugins))
+        }
+        .None => ""
+    }
+}
+
+/// The digest of that text, and like it empty for scripts that were not written down
 pub fn Run.digest<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.state.digest(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
+    let text = r.snapshot_json()
+    if text.is_empty() { text } else { pe_codec.digest_str(text) }
 }
 
 /// The first 64 bits of the digest
@@ -399,12 +424,12 @@ pub fn Run.digest_u64<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
 }
 
 pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSnapshot<P> {
-    let rules = r.module.snapshot_state_json()
-    let digest = r.state.digest(rules, PluginSet.states(r.plugins))
+    let digest = r.digest()
     RunSnapshot {
         state: r.state.clone_state()
         plugins: PluginSet.copy_without_tables(r.plugins)
-        rules: move rules
+        rules: r.module.snapshot_state_json()
+        scripts: PluginSet.written_scripts(r.plugins, r.state.tick)
         event_count: r.events.len()
         receipt_count: r.receipts.len()
         digest: move digest
@@ -412,11 +437,11 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
 }
 
 pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
-    r.stays_here()?
     let restored_mod = r.module.clone_module()
     if restored_mod.restore_state_json(snap.rules) is .Err(e) {
         return .Err(e.message())
     }
+    r.restore_scripts(snap.scripts)?
     r.module = move restored_mod
     r.state = snap.state.clone_state()
     r.state.play.poses.jumped()
@@ -439,10 +464,17 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
     .Ok(r.digest())
 }
 
-/// The scripts keep no states to go back to yet.
-fn Run.stays_here<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<(), str> {
-    if PluginSet.has_scripts(r.plugins) { return .Err("this version cannot take a game with scripts to another tick yet") }
+/// The states of the scripts live in their library, so whatever needs them twice wants the library twice.
+fn Run.has_one_owner<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<(), str> {
+    if PluginSet.has_scripts(r.plugins) { return .Err("a game with scripts needs its scripts once more for this, see Run.fork_scripted") }
     .Ok(())
+}
+
+/// Before the rest of the run, since this can fail and leaves everything as it is then
+priv fn Run.restore_scripts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, saved: Option<ScriptSave>) -> Result<(), str> {
+    if !PluginSet.has_scripts(r.plugins) { return .Ok(()) }
+    let .Some(s) = saved else { return .Err("the scripts were not written down then") }
+    PluginSet.restore_scripts(mut r.plugins, s, r.state.tick)
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
@@ -483,8 +515,10 @@ pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move ne
 /// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay.
 pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
     if target_tick > r.horizon { return .Err("seek_past_horizon") }
-    if target_tick == r.state.tick { return .Ok(r.digest()) }
-    r.stays_here()?
+    if target_tick == r.state.tick {
+        r.write_down()?
+        return .Ok(r.digest())
+    }
 
     let best_idx: Option<u64> = .None
     let best_tick: u32 = 0u32
@@ -501,6 +535,8 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
             let _ = r.restore_snapshot(sn)?
         }
         .None => {
+            let first: Option<ScriptSave> = match r.initial_scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
+            r.restore_scripts(first)?
             r.state = r.initial.clone_state()
             r.module = r.initial_module.clone_module()
             let start = PluginSet.duplicate(r.initial_plugins)
@@ -515,14 +551,22 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
     }
     // A picture has seen none of the ticks on the way here
     r.state.play.poses.jumped()
+    r.write_down()?
     .Ok(r.digest())
 }
 
 /// Forks an independent deterministic `Run<M, P>` branched at `tick` (dropping future inputs after `tick`).
 pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
-    r.stays_here()?
+    r.has_one_owner()?
+    let (child, _) = r.branch(tick)?
+    .Ok(move child)
+}
+
+/// The branch, which has no scripts yet, and what those of this run had written at that tick.
+fn Run.branch<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> Result<(Run<M, P>, Option<ScriptSave>), str> {
     let saved_tick = r.state.tick
     let _ = r.seek(tick)?
+    let scripts = PluginSet.written_scripts(r.plugins, tick)
     let forked_state = r.state.clone_state()
     let forked_mod = r.module.clone_module()
     let forked_tape = r.inputs.clone_tape()
@@ -532,6 +576,7 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
     )?
     // It plays the same game
     child.simulation = r.simulation.clone()
+    child.initial_scripts = match r.initial_scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
     child.state = move forked_state
     child.state.play.poses.jumped()
     child.plugins = PluginSet.duplicate(r.plugins)
@@ -557,7 +602,7 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
     if saved_tick != tick {
         let _ = r.seek(saved_tick)?
     }
-    .Ok(move child)
+    .Ok((move child, move scripts))
 }
 
 pub fn Run.recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Recording {

@@ -44,6 +44,12 @@ struct ScriptGame<G> {
     weather: str
     /// Whether nothing of the world is in `seen` yet
     fresh: bool
+    /// The states before the tick of `seen`. If anything in that tick fails, they go back to this.
+    kept: Option<ScriptKept>
+    /// The `Driver` components that the game started with, for a branch
+    drivers: pe_codec.SortedMap<str>
+    /// The states as texts, for the last tick that asked for them
+    written: Option<ScriptSave>
 }
 
 // --- The start
@@ -71,8 +77,7 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
         }
     }
     let GetReady { set, play, plan, texts } = move ready
-    let state = match project.game.play { .Some(p) => p.state_json.clone(), .None => "{}" }
-    match script_game<G, S>(project, move scripts, set, move plan, texts, state, seed, play) {
+    match script_game<G, S>(project, move scripts, set, move plan, texts, seed, drivers.clone_map(), move play) {
         .Ok(made) => {
             let (game, arcade) = move made
             let s = without_scripts<G, S>(move set)
@@ -88,6 +93,55 @@ pub fn Run.start_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Sto
         }
         .Err(why) => .Err([Issue { path: "game.play.sdk", message: why }])
     }
+}
+
+/// A branch of a game with scripts, as `Run.fork` makes one of any other. The states of scripts live in their
+/// library, so the branch needs it once more: `program` has the same scripts, loaded again.
+pub fn Run.fork_scripted<G: pe.Program, S: PluginSet + PluginServices + std.Storable>(
+    mut r: Run<StillModule, Scripted<G, S>>, tick: u32, move program: G,
+) -> Result<Run<StillModule, Scripted<G, S>>, str> {
+    let scripts = move program
+    let game = match r.scripts_again<G, S>(move scripts) { .Ok(g) => move g, .Err(why) => { return .Err(why) } }
+    let (branch, written) = match r.branch(tick) {
+        .Ok(b) => move b
+        .Err(why) => {
+            game.run.close()
+            return .Err(why)
+        }
+    }
+    let child = move branch
+    child.plugins.scripts.push(move game)
+    let .Some(saved) = move written else { return .Err("the scripts were not written down at tick ${tick}") }
+    PluginSet.restore_scripts(mut child.plugins, saved, 0u32)?
+    .Ok(move child)
+}
+
+/// Lets go of the scripts at the end of a game. A library of scripts is not unloaded without this, and the run
+/// cannot go on after it.
+pub fn Run.close_scripts<G: pe.Program, S>(mut r: Run<StillModule, Scripted<G, S>>) {
+    if !r.plugins.scripts.is_empty() { r.plugins.scripts[0u64].run.close() }
+}
+
+/// The scripts of this game at its start, in another library
+priv fn Run.scripts_again<G: pe.Program, S: PluginSet>(r: Run<StillModule, Scripted<G, S>>, move program: G) -> Result<ScriptGame<G>, str> {
+    let scripts = move program
+    let project = r.template()
+    if project is .None || r.plugins.scripts.is_empty() {
+        scripts.close()
+        return .Err("the scripts of this game are not here")
+    }
+    let .Some(own) = move project else { return .Err("this run has no project") }
+    let drivers = r.plugins.scripts[0u64].drivers.clone_map()
+    let set = PluginSet.duplicate(r.plugins.linked[0u64])
+    let issues: Vec<Issue> = []
+    let made = script_plan(own, own.game.terrain_or_default(), PluginSet.methods(set), drivers, mut issues)
+    let .Some(plan) = move made else {
+        scripts.close()
+        return .Err(all_reasons(issues))
+    }
+    let texts = driver_texts(own, plan, drivers)
+    let (game, _) = script_game<G, S>(own, move scripts, set, move plan, texts, r.state.seed, move drivers, Arcade.from_project(own)?)?
+    .Ok(move game)
 }
 
 /// All that has to be there before the scripts themselves start
@@ -111,12 +165,17 @@ priv fn get_ready<S: PluginSet>(project: Project, like: S, seed: u32, drivers: p
     let made = script_plan(project, terrain, PluginSet.methods(set), drivers, mut issues)
     if !issues.is_empty() { return .Err(move issues) }
     let .Some(plan) = move made else { return .Err([Issue { path: "game.play.sdk", message: "there is no plan for the scripts" }]) }
+    let texts = driver_texts(project, plan, drivers)
+    .Ok(GetReady { set: move set, play: move play, plan: move plan, texts: move texts })
+}
+
+priv fn driver_texts(project: Project, plan: ScriptPlan, drivers: pe_codec.SortedMap<str>) -> Vec<str> {
     let texts: Vec<str> = []
     for a in plan.actors {
         let text = match project.find_entity(a.id) { .Some(i) => driver_text(project.scene.entities[i], drivers), .None => "" }
         texts.push(move text)
     }
-    .Ok(GetReady { set: move set, play: move play, plan: move plan, texts: move texts })
+    texts
 }
 
 /// The `Driver` of an entity as JSON, or an empty text if it has none
@@ -201,7 +260,8 @@ priv fn script_plan(
 
 /// Starts the scripts, and puts the actors that wait in a pool out of the world.
 priv fn script_game<G: pe.Program, S: PluginSet>(
-    project: Project, move program: G, set: S, move plan: ScriptPlan, texts: Vec<str>, state: str, seed: u32, move play: Arcade,
+    project: Project, move program: G, set: S, move plan: ScriptPlan, texts: Vec<str>, seed: u32,
+    move drivers: pe_codec.SortedMap<str>, move play: Arcade,
 ) -> Result<(ScriptGame<G>, Arcade), str> {
     let world = move play
     let seen = ScriptSeen.of(plan)
@@ -241,6 +301,8 @@ priv fn script_game<G: pe.Program, S: PluginSet>(
     for b in plan.bindings { for other in b.watch { if !watched.contains(other) { watched.push(other) } } }
     let methods: Vec<ScriptMethod> = []
     for p in PluginSet.methods(set) { for m in p.methods { methods.push(ScriptMethod { plugin: p.plugin.clone(), name: m.name.clone(), command: m.command }) } }
+    // Without a state of the project the world script starts with its own.
+    let state = match project.game.play { .Some(p) => p.state_json.clone(), .None => "" }
     let start = if state == "{}" { "" } else { state }
     let started = ScriptRun.start_from<G>(move plan, move program, seed, move methods, start)?
     let run = move started
@@ -250,6 +312,7 @@ priv fn script_game<G: pe.Program, S: PluginSet>(
     let game: ScriptGame<G> = ScriptGame {
         run: move run, seen: move seen, actors: move actors, numbers: move numbers, data: move data, births: move births
         receives: move receives, watched: move watched, weather: weather_json(project.game.environment.weather()), fresh: true
+        kept: .None, drivers, written: .None
     }
     .Ok((move game, move world))
 }
@@ -300,13 +363,14 @@ priv fn weather_json(w: Weather) -> str {
 
 /// Lets the scripts play a tick, and carries out what they want. The answer is how the game ended, if it did.
 ///
-/// After an error the world is to be taken back, but the scripts have gone on or have stopped. They then
-/// refuse every tick until they are taken back too.
+/// After an error the world is to be taken back. The scripts have gone on or have stopped then, and go back
+/// too as soon as somebody wants anything of the tick before.
 priv fn ScriptGame.play<G: pe.Program, S: PluginSet + PluginServices + std.Storable>(
     mut g: ScriptGame<G>, mut linked: Vec<S>, mut a: Arcade, at: PluginTick, seat: u8, mut events: Vec<SimEvent>,
 ) -> Result<Option<MatchEnd>, str> {
-    if g.seen.tick + 1u32 != at.tick { return .Err("the scripts are at tick ${g.seen.tick} and cannot play tick ${at.tick}") }
+    g.stand_at(at.tick - 1u32)?
     g.check_receiving()?
+    g.keep()?
     g.look(mut a, seat)
     g.seen.tick = at.tick
     let world: TickWorld<S> = TickWorld {
@@ -324,13 +388,42 @@ priv fn ScriptGame.play<G: pe.Program, S: PluginSet + PluginServices + std.Stora
     g.data = move data
     match move result {
         .Ok(changes) => g.carry_out(mut a, changes, at.tick, mut events)
-        .Err(why) => {
-            // The run knows why it stopped, and says so again.
-            g.seen.tick = at.tick - 1u32
-            g.fresh = true
-            .Err(why)
-        }
+        .Err(why) => .Err(why)
     }
+}
+
+/// Keeps the states for the case that the next tick fails. That is a copy of them in every tick, which
+/// takes a twentieth of a millisecond for 5,000 behaviors.
+priv fn ScriptGame.keep<G: pe.Program>(mut g: ScriptGame<G>) -> Result<(), str> {
+    if std.mem.replace(mut g.kept, .None) is .Some(old) { g.run.forget(move old) }
+    g.kept = .Some(g.run.keep()?)
+    .Ok(())
+}
+
+/// Makes sure that the scripts are where a tick left them. If the one after it failed, they go back.
+priv fn ScriptGame.stand_at<G: pe.Program>(mut g: ScriptGame<G>, tick: u32) -> Result<(), str> {
+    if g.seen.tick == tick { return .Ok(()) }
+    if g.seen.tick != tick + 1u32 { return .Err("the scripts are at tick ${g.seen.tick} and not at tick ${tick}") }
+    let .Some(kept) = g.kept else { return .Err("the scripts kept nothing of tick ${tick}") }
+    if !g.run.back(kept) { return .Err("the scripts did not keep their states") }
+    g.seen.tick = tick
+    g.fresh = true
+    .Ok(())
+}
+
+/// Goes to what was written down once. If that cannot be read, everything stays.
+priv fn ScriptGame.go_to<G: pe.Program>(mut g: ScriptGame<G>, saved: ScriptSave, now: u32) -> Result<(), str> {
+    g.stand_at(now)?
+    g.keep()?
+    if g.run.restore("{\"state\":${saved.state},\"sdk\":${saved.sdk}}") is .Some(why) {
+        if g.kept is .Some(kept) { let _ = g.run.back(kept) }
+        return .Err(why)
+    }
+    if std.mem.replace(mut g.kept, .None) is .Some(old) { g.run.forget(move old) }
+    g.seen.tick = saved.tick
+    g.fresh = true
+    g.written = .Some(saved.clone_save())
+    .Ok(())
 }
 
 priv fn ScriptGame.check_receiving<G>(g: ScriptGame<G>) -> Result<(), str> {
@@ -534,6 +627,24 @@ impl<G: pe.Program, S: PluginSet + PluginServices + std.Storable> PluginSet for 
     fn run_scripts(mut s: Scripted<G, S>, mut a: Arcade, at: PluginTick, seat: u8, mut events: Vec<SimEvent>) -> Result<Option<MatchEnd>, str> {
         if s.scripts.is_empty() { return .Err("the scripts of this game are not here") }
         s.scripts[0u64].play<G, S>(mut s.linked, mut a, at, seat, mut events)
+    }
+
+    fn write_scripts(mut s: Scripted<G, S>, tick: u32) -> Result<(), str> {
+        if s.scripts.is_empty() { return .Err("the scripts of this game are not here") }
+        s.scripts[0u64].stand_at(tick)?
+        let (state, sdk) = s.scripts[0u64].run.save_parts()?
+        s.scripts[0u64].written = .Some(ScriptSave { tick, state, sdk })
+        .Ok(())
+    }
+
+    fn written_scripts(s: Scripted<G, S>, tick: u32) -> Option<ScriptSave> {
+        if s.scripts.is_empty() { return .None }
+        match s.scripts[0u64].written { .Some(w) => if w.tick == tick { .Some(w.clone_save()) } else { .None }, .None => .None }
+    }
+
+    fn restore_scripts(mut s: Scripted<G, S>, saved: ScriptSave, now: u32) -> Result<(), str> {
+        if s.scripts.is_empty() { return .Err("the scripts of this game are not here") }
+        s.scripts[0u64].go_to(saved, now)
     }
 }
 

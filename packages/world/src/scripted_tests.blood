@@ -46,6 +46,34 @@ priv const YARD_EVENTS: str = r#"0 match.started 7
 200 match.ended done
 "#
 
+/// The digests after some of these ticks
+priv const YARD_DIGESTS: [(u32, str); 24] = [
+    (0u32, "7bd72d9bc15da29841875c9996c1ca5ec876e044827910082e48a66b61a5a317")
+    (1u32, "c86aab1622e8db8c455e5af97ea993c2544faf6ada9cfcc310e5045eaf0c2343")
+    (2u32, "f8d955bb8e467e0e2cc3e52d02f62604fdc393f3190d1fc71911c790ecbd54ab")
+    (3u32, "2d04c663c3dd8e6952b97d463ae5db6740ef7eecb6c94d4d0d434e1a063b8951")
+    (10u32, "d7330c4ffd854df045cb9fec514404aeabe0202398f91164ed6f0f210a082aa9")
+    (20u32, "02c7496d35f1ab40384970ba7f7e8af6f51f4ef6a6ca0fce4d0623b3ab563dbe")
+    (30u32, "b6ca2915689edb859f44cb9fae066f9d895698f9658a1342fd52b6d2bd8a7ad1")
+    (40u32, "0060c697374d206e41ef3d79bb6b0add5e30273fe702ac22a507101d541ab768")
+    (50u32, "e2ea4cf9b3ce9b1d9b964c6f5c97238b6cf653ffae8e9f12122879ae9d50fcc1")
+    (60u32, "4a46b240a2d3f8fa356224b9551014138a81096980b82856a8f6f1b4fe0aee0d")
+    (70u32, "fc53174be8a0cae90a038e27e8d35ff9e4a1b11fd600136ad82bef0d5475b862")
+    (80u32, "c207445e049bda1f14beef013f367c95360ae0098cba7d7096e2e23e319531ce")
+    (90u32, "c204078bca4416ffdf7d5d23f6b264fcdde0cd65e8adb9b8906ea3ecf7d0e0b0")
+    (100u32, "e80d0988cdb1592c0b8ed0d8047665c01e0b611b4a640cbaa34be924c61f7ad6")
+    (110u32, "ed293efbe5a8955af70c77c9fb6a39256e81e79ea6c86ed61e568be01a2f72c4")
+    (120u32, "a494967fbaea3fbe9612e74490546996b382c7a7f8f505a5db7a8a0ba7036d58")
+    (130u32, "7e8a1086e801c61af3e1fb63726d3af1cf62c036c3c800037d9751cf535939e2")
+    (140u32, "0840de6e6d07e0e4e78ff710b4fe7d0d33ed7449eec8255f30997feebb2aaea5")
+    (150u32, "87636008ecb627b6f58e26c15f3768c65a1816d1f745453ea4799a84edc70c23")
+    (160u32, "7cc2491f06398f229a7576b0cb3ded3cdc312b4c7b7b739ed2bbebf736e49c93")
+    (170u32, "590575716f1752c7e2024cb6b85a0962212e70f9baeb39c5d789641efafea4f9")
+    (180u32, "a3d1836c7db2df17391a3726aafb122673dfc64f4916c47a4d69116b30f9b25d")
+    (190u32, "a987a41c2eb3c5261bf508e66de3342f3854e91fe5081b254be816ca018759fa")
+    (200u32, "72d92cefae58b4e64c4ec9c3250b336f3c64a9c99c138b908a318667d3c39c24")
+]
+
 @derive(std.Json)
 struct YardState { gone: bool = false, hit: str = "", touches: i64 = 0i64 }
 @derive(std.Json)
@@ -162,7 +190,7 @@ priv fn start_yard(project: Project) -> Result<Run<StillModule, Scripted<pe.Buil
     Run.start_scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>(project, "", toy<Yard, YardState, YardMotion>(Yard {}), NoPlugins {}, 7u32, yard_drivers())
 }
 
-priv fn toy_yard() -> Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>> fails { ScriptFault } {
+priv fn yard_run() -> Run<StillModule, Scripted<pe.BuiltIn<Toy<Yard, YardState, YardMotion>>, NoPlugins>> fails { ScriptFault } {
     match start_yard(yard_game(("tickLimit", "tickLimit"))) {
         .Ok(started) => {
             let r = move started
@@ -185,7 +213,7 @@ priv fn log_of<M, P>(r: Run<M, P>) -> str {
 }
 
 test "scripts play their game in a run" {
-    let r = toy_yard()?
+    let r = yard_run()?
     // The ball waits out of the world.
     assert r.state.play.physics.pose("ball") is .Some(b) && !b.enabled
     assert r.state.play.poses.get_view("ball") is .Some(p) && !p.visible
@@ -201,8 +229,101 @@ test "scripts play their game in a run" {
         && !lamp.visible && lamp.roughness is .None && lamp.clip is .None
 }
 
+/// Goes to a tick and tells the digest there.
+priv fn digest_at<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> str {
+    if tick > r.state.tick {
+        let why = play_on(mut r, tick - r.state.tick)
+        if !why.is_empty() { return why }
+    }
+    if r.write_down() is .Err(why) { return why }
+    r.digest()
+}
+
+test "a game with scripts has the same state as in the Rust engine" {
+    let r = yard_run()?
+    for i in 0u64..YARD_DIGESTS.len() { std.test.assert_eq("tick ${YARD_DIGESTS[i].0}", digest_at(mut r, YARD_DIGESTS[i].0), YARD_DIGESTS[i].1) }
+}
+
+test "a game with scripts goes back and on again" {
+    let r = yard_run()?
+    let last = YARD_DIGESTS.len() - 1u64
+    assert digest_at(mut r, 200u32) == YARD_DIGESTS[last].1
+    // One of them comes from what was kept at tick 120, the others from the start.
+    for tick in [130u32, 60u32, 0u32, 2u32] {
+        let want = for i in 0u64..YARD_DIGESTS.len() { if YARD_DIGESTS[i].0 == tick { break YARD_DIGESTS[i].1.clone() } } else { "" }
+        assert r.seek(tick) is .Ok(got) && got == want
+    }
+    assert digest_at(mut r, 200u32) == YARD_DIGESTS[last].1
+    assert log_of(r) == YARD_EVENTS
+}
+
+test "a branch of a game with scripts plays by itself" {
+    let r = yard_run()?
+    let end = digest_at(mut r, 100u32)
+    // It wants the scripts once more, since their states are in them.
+    assert r.fork(60u32) is .Err(why) && why.contains("fork_scripted")
+    let b = match r.fork_scripted(60u32, toy<Yard, YardState, YardMotion>(Yard {})) {
+        .Ok(x) => move x
+        .Err(why) => fail script_fault(why)
+    }
+    assert b.state.tick == 60u32 && r.state.tick == 100u32 && r.digest() == end
+    let .Ok(_) = b.input(Command.input("b", 70u32, 0u8, "{\"jump\":1}")) else { fail script_fault("no such control") }
+    assert digest_at(mut b, 100u32) != end
+    assert b.count_events("game.jumped") == 2u64 && r.count_events("game.jumped") == 1u64
+    // And the branch goes back to its own start.
+    assert b.seek(2u32) is .Ok(two) && two == YARD_DIGESTS[2u64].1
+    assert digest_at(mut r, 120u32) == YARD_DIGESTS[15u64].1
+}
+
+// --- A tick that fails after its scripts are done
+
+@derive(std.Json)
+struct Steps { n: i64 = 0i64 }
+/// It counts its ticks. A press makes it ask for a camera that nothing can be seen with, and at tick 9 it stops by
+/// itself.
+priv fn stumble_step(mut s: Steps, mut f: pe.Frame) {
+    s.n += 1i64
+    if f.pressed("jump") { f.camera(YardLens { eye: [0.0f32, 0.0f32, 0.0f32], target: [0.0f32, 0.0f32, 0.0f32], fov: 40.0f32 }) }
+    if f.tick == 9u32 { f.set_translation("nobody", [0.0f32, 0.0f32, 0.0f32]) }
+}
+struct Stumble {}
+impl ToyScripts<Steps, YardMotion> for Stumble {
+    fn root(_k: Stumble) -> pe.WorldHooks<Steps> { pe.WorldHooks.of<Steps>({ => Steps {} }, stumble_step) }
+    fn motion(_k: Stumble) -> pe.Hooks<YardMotion, Choice> { pe.Hooks.none<YardMotion, Choice>() }
+}
+priv fn stumbling() -> Run<StillModule, Scripted<pe.BuiltIn<Toy<Stumble, Steps, YardMotion>>, NoPlugins>> fails { ScriptFault } {
+    let project = yard_game(("\"state\":{\"gone\":false,\"hit\":\"\",\"touches\":0}", "\"state\":{}"))
+    match Run.start_scripted<pe.BuiltIn<Toy<Stumble, Steps, YardMotion>>, NoPlugins>(
+        project, "", toy<Stumble, Steps, YardMotion>(Stumble {}), NoPlugins {}, 7u32, yard_drivers(),
+    ) {
+        .Ok(r) => move r
+        .Err(issues) => fail script_fault(all_reasons(issues))
+    }
+}
+
+test "scripts go back with the world after a tick that failed" {
+    let r = stumbling()?
+    let at_5 = digest_at(mut r, 5u32)
+    assert r.snapshot_json().contains("\"state\":{\"n\":5}")
+    let .Ok(_) = r.input(Command.input("a", 6u32, 0u8, "{\"jump\":1}")) else { fail script_fault("no such control") }
+    // The scripts were done with the tick, and the world could not carry it out.
+    for _ in 0u32..2u32 {
+        let why = play_on(mut r, 1u32)
+        assert !why.is_empty() && !why.contains("scripts are at tick")
+        assert r.state.tick == 5u32 && digest_at(mut r, 5u32) == at_5
+    }
+    r.inputs.cut(5u32)
+    assert play_on(mut r, 3u32) == ""
+    let plain = stumbling()?
+    assert digest_at(mut r, 8u32) == digest_at(mut plain, 8u32)
+    // This time the script itself stops.
+    assert play_on(mut r, 1u32).contains("nobody")
+    assert digest_at(mut r, 8u32) == digest_at(mut plain, 8u32)
+    assert r.seek(5u32) is .Ok(back) && back == at_5
+}
+
 test "an actor from a pool comes where the script wants it and leaves again" {
-    let r = toy_yard()?
+    let r = yard_run()?
     assert play_on(mut r, 2u32) == ""
     assert r.state.play.physics.pose("ball") is .Some(b) && b.enabled && b.translation[0u64] == 2.0f32
     // No picture shows it on its way.
@@ -224,10 +345,11 @@ test "a tick that its scripts cannot finish leaves the world as it was" {
         .Ok(started) => move started
         .Err(issues) => fail script_fault(all_reasons(issues))
     }
-    let before = r.state.play.physics.clone_physics()
+    let before = r.digest()
+    assert !before.is_empty()
     let why = play_on(mut r, 1u32)
     assert why.contains("simulation.receivingActors budget exceeded: observed 2 active actors, limit 1")
-    assert r.state.tick == 0u32 && r.state.play.physics == before
+    assert r.state.tick == 0u32 && r.digest() == before
 }
 
 test "a game with scripts names what keeps it from starting" {
