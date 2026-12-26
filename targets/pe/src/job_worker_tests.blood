@@ -1,0 +1,88 @@
+/// The process that works on a job, called as a service calls it.
+namespace pe
+
+const JOB_WORKER_DIR: str = "/tmp/pe-test-job-worker"
+
+/// The folder of a job for `project`, with the input that `start_of_job` writes.
+priv fn folder_of_a_job(folder: str, operation: str, project: engine.Project) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(folder)
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let input = engine.JsonOut.with_capacity(256u64)
+    input.push_raw("{\"job\":\"job_a\",\"operation\":")
+    input.push_str(operation)
+    input.push_raw(",\"revision\":\"r_7\",\"request\":{},\"project\":")
+    input.push_str(project.to_json())
+    input.push_byte(125u8)
+    let _ = try std.sys.Fs.write("${folder}/input.json", std.bytes.of_str(input.into_str()))
+}
+
+/// Runs it, and returns its exit code and what the service gets to know.
+priv fn worked_on(folder: str) -> (u8, engine.JobLines) needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let lines = engine.JobLines.new()
+    let code: u8 = 0u8
+    provide { std.sys.Stdio.Capture } {
+        code = run_job_worker([folder])
+        let said = std.sys.Stdio.Capture.stdout_bytes()
+        lines.feed(said.view_of())
+    }
+    lines.finish()
+    (code, move lines)
+}
+
+test "the process of a job builds what pe pack builds" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "${JOB_WORKER_DIR}/same"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all("${root}/project")).is_ok()
+        assert engine.write_project_dir("${root}/project", engine.Project.blank("same", "Same")) is .Ok(_)
+        let .Ok(project) = engine.read_project_dir("${root}/project") else { assert false; return }
+        let .Ok(packed) = run_pack_command(.Some("${root}/project"), "${root}/packed", "portable", false, .None) else { assert false; return }
+
+        folder_of_a_job("${root}/job", "build.create", project)
+        let (code, lines) = worked_on("${root}/job")
+        assert code == 0u8 && lines.broken is .None
+        assert lines.progress_json is .Some("{\"phase\":\"write\"}")
+        let .Some(.Result { json }) = lines.last else { assert false; return }
+        assert text_of_answer(json, "build").len() == 20u64 && text_of_answer(json, "revision") == "r_7"
+        assert text_of_answer(json, "build") == text_of_answer(packed, "build")
+        assert text_of_answer(json, "manifestSha256") == text_of_answer(packed, "manifestSha256")
+        let theirs = std.sys.Fs.read_text("${root}/packed/manifest.json") catch { _ => "" }
+        let ours = std.sys.Fs.read_text("${root}/job/out/manifest.json") catch { _ => "" }
+        assert ours.len() > 0u64 && ours == theirs
+        assert verify_bundle_dir_on_disk("${root}/job/out", false, "portable", .None) is .Ok(_)
+        assert engine.BuildParts.read_dir("${root}/job/out") is .Ok(.Some(_))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a job that cannot be done says why, and leaves no build" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let folder = "${JOB_WORKER_DIR}/wrong"
+        let project = engine.Project.blank("wrong", "Wrong")
+        let digest = pe_codec.digest_str("a song")
+        let _ = project.assets.insert("song", engine.AssetRecord {
+            id: "song"
+            format: "wav"
+            digest: digest.clone()
+            bytes: 6u64
+            source: "assets/data/${digest}.wav"
+            author: "Somebody"
+            license: "All rights reserved"
+            distribute: false
+            settings_json: "{\"cue\":\"start\"}"
+        })
+        folder_of_a_job(folder, "build.create", project)
+        let (code, lines) = worked_on(folder)
+        assert code == 1u8
+        assert lines.last is .Some(.Error { fault: engine.EngineFault { code: "rights_denied", .. }, .. })
+        assert !(std.sys.Fs.exists("${folder}/out") catch { _ => true })
+
+        folder_of_a_job(folder, "job.nobody.knows", project)
+        let (_, unknown) = worked_on(folder)
+        assert unknown.last is .Some(.Error { fault: engine.EngineFault { code: "unknown_operation", .. }, .. })
+
+        let _ = try std.sys.Fs.remove_tree(folder)
+        let (_, missing) = worked_on(folder)
+        assert missing.last is .Some(.Error { fault: engine.EngineFault { code: "job_input", .. }, .. })
+    }
+}
