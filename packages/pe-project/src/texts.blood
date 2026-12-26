@@ -12,6 +12,8 @@ pub struct ProjectFile {
 /// All files of a project by their path in it, such as `scenes/main.scene.json`.
 pub struct ProjectFiles {
     pub files: pe_codec.SortedMap<ProjectFile>
+    /// Files that are on the disk and no longer in the project, with the digest that was read.
+    pub removed: pe_codec.SortedMap<str>
 }
 
 priv struct RawFile {
@@ -32,14 +34,7 @@ priv const LOOKS: u64 = 4u64
 /// Reads a project's folder, or says everything that is wrong with it. Two looks in a row have to
 /// find the same, so files that somebody is writing are never mixed.
 pub fn ProjectFiles.read(root: str) -> Result<ProjectFiles, Vec<Fault>> needs { std.sys.Fs } {
-    // Windows opens long paths only if they are full ones
-    let full = std.sys.Fs.resolve(root) catch {
-        e => {
-            let faults = Vec.new<Fault>()
-            faults.push(Fault.of_disk("not_a_project", root, e))
-            return .Err(move faults)
-        }
-    }
+    let full = full_folder(root)?
     let before = Folder.look(full)
     for _ in 1u64..LOOKS {
         let after = Folder.look(full)
@@ -49,6 +44,18 @@ pub fn ProjectFiles.read(root: str) -> Result<ProjectFiles, Vec<Fault>> needs { 
     let faults = Vec.new<Fault>()
     faults.push(Fault.new("files_changing", root, "something keeps writing into this folder"))
     .Err(move faults)
+}
+
+/// Windows opens long paths only if they are full ones.
+priv fn full_folder(root: str) -> Result<str, Vec<Fault>> needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(root) catch {
+        e => {
+            let faults = Vec.new<Fault>()
+            faults.push(Fault.of_disk("not_a_project", root, e))
+            return .Err(move faults)
+        }
+    }
+    .Ok(move full)
 }
 
 priv fn Folder.look(root: str) -> Folder needs { std.sys.Fs } {
@@ -165,15 +172,22 @@ priv fn texts_of(move folder: Folder) -> Result<ProjectFiles, Vec<Fault>> {
         check_json(path, text, mut faults)
         let _ = out.insert(move path, ProjectFile { text: move text, read: .Some(raw.digest.clone()) })
     }
+    check_interface(files.keys_view(), mut faults)
+    if !faults.is_empty() { return .Err(move faults) }
+    .Ok(ProjectFiles { files: move out, removed: pe_codec.SortedMap.new<str>() })
+}
+
+priv fn check_interface(paths: [str], mut faults: Vec<Fault>) {
     let parts: [str; 3] = ["ui/config.json", "ui/game.jsx", "ui/game.css"]
-    let any = false
-    for i in 0u64..parts.len() { if files.contains(parts[i]) { any = true } }
-    for i in 0u64..parts.len() {
-        if any && !files.contains(parts[i]) {
-            faults.push(Fault.new("interface_incomplete", parts[i], "is missing, and the interface needs all three of its files"))
+    let there: [bool; 3] = [false; 3]
+    for i in 0u64..paths.len() {
+        for j in 0u64..parts.len() { if paths[i] == parts[j] { there[j] = true } }
+    }
+    for j in 0u64..parts.len() {
+        if !there[j] && (there[0u64] || there[1u64] || there[2u64]) {
+            faults.push(Fault.new("interface_incomplete", parts[j], "is missing, and the interface needs all three of its files"))
         }
     }
-    if faults.is_empty() { .Ok(ProjectFiles { files: move out }) } else { .Err(move faults) }
 }
 
 /// `game.lock` is left out: nothing reads its fields.
@@ -217,11 +231,10 @@ pub fn ProjectFiles.set_json(mut p: ProjectFiles, path: str, v: std.json.Value) 
 
 /// Gives a file a new text, or makes the file.
 pub fn ProjectFiles.set_text(mut p: ProjectFiles, path: str, move text: str) -> Result<(), Fault> {
-    let read: Option<str> = .None
-    match p.files.get_view(path) {
-        .Some(file) => { read = file.read.clone() }
-        .None => if p.new_path_fault(path) is .Some(fault) { return .Err(move fault) }
-    }
+    if !p.files.contains(path) && p.new_path_fault(path) is .Some(fault) { return .Err(move fault) }
+    // One that was taken out and comes back still replaces the one on the disk
+    let read = match p.files.get_view(path) { .Some(file) => file.read.clone(), .None => p.removed.get_cloned(path) }
+    let _ = p.removed.remove(path)
     let _ = p.files.insert(path.clone(), ProjectFile { text: move text, read: move read })
     .Ok(())
 }
@@ -232,6 +245,13 @@ priv fn ProjectFiles.new_path_fault(p: ProjectFiles, path: str) -> Option<Fault>
     if is_device_name(id) { return .Some(Fault.new("invalid_id", path, "'${id}' is the name of a device on Windows")) }
     if p.same_but_for_case(path) is .Some(other) {
         return .Some(Fault.new("invalid_id", path, "is the same file as '${other}' on Windows"))
+    }
+    // On Windows removing the old one would remove this one
+    let gone = p.removed.keys_view()
+    for i in 0u64..gone.len() {
+        if gone[i] != path && std.text.eq_ignore_ascii_case(gone[i], path) {
+            return .Some(Fault.new("invalid_id", path, "is the same file as '${gone[i]}' on Windows, which the next save removes. Save first"))
+        }
     }
     .None
 }
@@ -245,7 +265,7 @@ pub fn ProjectFiles.same_but_for_case(p: ProjectFiles, path: str) -> Option<str>
     .None
 }
 
-/// The files whose text is not the one on the disk.
+/// The files whose text is not the one that was read.
 pub fn ProjectFiles.changed(p: ProjectFiles) -> Vec<str> {
     let out = Vec.new<str>()
     for i in 0u64..p.files.len() {

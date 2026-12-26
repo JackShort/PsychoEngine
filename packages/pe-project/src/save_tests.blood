@@ -1,0 +1,290 @@
+/// Saving into a project's folder: only what has changed, never over somebody else's change, and
+/// whole files whatever stops the program.
+namespace pe_project
+
+const NEW_SCENE: str = "{\n  \"entities\": [],\n  \"seed\": 7\n}\n"
+
+/// The project of `put_small`, read from `root`.
+fn read_small(root: str) -> ProjectFiles needs { std.sys.Fs, std.test.Asserts } {
+    match move ProjectFiles.read(root) {
+        .Ok(p) => move p
+        .Err(_) => { std.test.assert_eq("faults", faults_of(root), ""); small() }
+    }
+}
+
+/// Saves, and gives the fault that stopped it as `code path`. Nothing for a save that ended.
+fn save(mut p: ProjectFiles, root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match move p.plan_save(root) {
+        .Err(faults) => {
+            let out = ""
+            for i in 0u64..faults.len() { out = "${out}${faults[i].code} ${faults[i].path}\n" }
+            out
+        }
+        .Ok(plan) => match p.write_files(plan) { .Ok(_) => "", .Err(f) => "${f.code} ${f.path}\n" }
+    }
+}
+
+fn on_disk(root: str, path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${root}/${path}") catch { _ => "(none)" }
+}
+
+/// Two saves one after the other never give a file the same one.
+fn mark_of(root: str, path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let st = std.sys.Fs.stat("${root}/${path}") catch { _ => { assert false; return "" } }
+    "${st.modified.ns} ${st.dev} ${st.inode} ${st.inode_hi}"
+}
+
+test "a save without a change touches no file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        put_small(root)
+        let game = mark_of(root, "game.json")
+        let scene = mark_of(root, "scenes/main.scene.json")
+        let p = read_small(root)
+        assert p.renew_lock("1", "1") is .Ok(_)
+        let .Ok(plan) = p.plan_save(root) else { assert false; return }
+        assert plan.is_empty() && plan.unknown.is_empty()
+        std.test.assert_eq("save", save(mut p, root), "")
+        assert mark_of(root, "game.json") == game && mark_of(root, "scenes/main.scene.json") == scene
+        assert on_disk(root, "game.lock") == "(none)"
+    }
+}
+
+test "a save writes what has changed and nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("pe-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${std.r#test.TempDir.path(dir)}/Mein Spiel \u{fc} \u{65e5}\u{672c}"
+        put_small(root)
+        put(root, "scripts/old.venom", "// old")
+        put(root, "README.md", "not a part of the project")
+        let scene = mark_of(root, "scenes/main.scene.json")
+        let p = read_small(root)
+        assert p.set_json("game.json", std.json.Value.parse(GAME.replace("small", "larger"))?) is .Ok(_)
+        assert p.set_text("routes/tour.json", "{}\n") is .Ok(_)
+        assert p.remove("scripts/old.venom") is .Ok(_)
+        assert p.remove("game.json") is .Err(_)
+        assert p.renew_lock("1.2.3", "4.5") is .Ok(_)
+        std.test.assert_eq("save", save(mut p, root), "")
+
+        std.test.assert_eq("game.json", on_disk(root, "game.json"), GAME.replace("small", "larger"))
+        assert on_disk(root, "routes/tour.json") == "{}\n"
+        assert on_disk(root, "scripts/old.venom") == "(none)"
+        assert on_disk(root, "README.md") == "not a part of the project"
+        assert on_disk(root, "game.lock").contains("\"engine\": \"1.2.3\"")
+        assert mark_of(root, "scenes/main.scene.json") == scene
+        // Nothing is left to do, for this project and for one that is read again
+        assert p.changed().is_empty() && p.removed.is_empty()
+        assert read_small(root).files.len() == 5u64
+        assert p.set_text("routes/tour.json", "{ }\n") is .Ok(_)
+        std.test.assert_eq("second save", save(mut p, root), "")
+    }
+}
+
+test "a file that somebody else changed is not written over" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_small("/p")
+        let p = read_small("/p")
+        assert p.set_text("scenes/main.scene.json", NEW_SCENE) is .Ok(_)
+        assert p.set_text("routes/tour.json", "{}\n") is .Ok(_)
+        assert p.remove("scripts/game.venom") is .Ok(_)
+        put("/p", "scenes/main.scene.json", "{}")
+        put("/p", "scripts/game.venom", "// theirs")
+        // One that the project does not change counts too, since its scene may need it
+        put("/p", "game.json", "{ \"id\": \"theirs\" }")
+        put("/p", "kits/theirs.json", "{}")
+        std.test.assert_eq("save", save(mut p, "/p"), "disk_conflict game.json
+disk_conflict scenes/main.scene.json
+disk_conflict scripts/game.venom
+")
+        assert on_disk("/p", "scenes/main.scene.json") == "{}"
+        assert on_disk("/p", "routes/tour.json") == "(none)"
+
+        // Without these, only the file that this project does not know is left, and it stays
+        let q = read_small("/p")
+        put("/p", "kits/newer.json", "{}")
+        assert q.set_text("scenes/main.scene.json", NEW_SCENE) is .Ok(_)
+        let .Ok(plan) = q.plan_save("/p") else { assert false; return }
+        assert plan.unknown.len() == 1u64 && plan.unknown[0u64] == "kits/newer.json"
+        assert q.write_files(plan) is .Ok(_)
+        assert on_disk("/p", "kits/newer.json") == "{}"
+    }
+}
+
+test "a project that could not be read again is not written" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_small("/p")
+        let p = read_small("/p")
+        assert p.set_text("routes/tour.json", "{ \"ticks\": ") is .Ok(_)
+        assert p.set_text("ui/game.css", "") is .Ok(_)
+        std.test.assert_eq("save", save(mut p, "/p"), "bad_json routes/tour.json
+interface_incomplete ui/config.json
+interface_incomplete ui/game.jsx
+")
+        assert on_disk("/p", "ui/game.css") == "(none)"
+    }
+}
+
+test "a file that comes back and one in other case" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_small("/p")
+        let p = read_small("/p")
+        assert p.remove("scripts/game.venom") is .Ok(_)
+        // On Windows the save would write this one and then remove it as the old one
+        assert p.set_text("scripts/Game.venom", "// new") is .Err(fault) && fault.code == "invalid_id"
+        assert p.set_text("scripts/game.venom", "// new") is .Ok(_)
+        std.test.assert_eq("save", save(mut p, "/p"), "")
+        assert on_disk("/p", "scripts/game.venom") == "// new"
+    }
+}
+
+/// Marks the scene as read-only.
+priv layer LockedSceneFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        // A plain file, 0444
+        if path.ends_with("main.scene.json") { st.mode = 33060u16 }
+        st
+    }
+    ..
+}
+
+test "a read-only file stops a save before the first one is written" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_small("/p")
+        let p = read_small("/p")
+        assert p.set_text("game.json", "{}\n") is .Ok(_)
+        assert p.set_text("scenes/main.scene.json", NEW_SCENE) is .Ok(_)
+        provide { LockedSceneFs } { std.test.assert_eq("save", save(mut p, "/p"), "read_only scenes/main.scene.json\n") }
+        assert on_disk("/p", "game.json") == GAME
+    }
+}
+
+/// Another program holds the scene for the first three seconds, as Windows shows it.
+priv layer HeldSceneFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe().ends_with("main.scene.json") && std.sys.Clock.now() < 3000000000u64 {
+            fail std.sys.io(std.sys.IoKind.Denied, to.display_safe())
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "a file that another program holds is waited for, and the next save goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_small("/p")
+        let p = read_small("/p")
+        assert p.set_text("game.json", "{}\n") is .Ok(_)
+        assert p.set_text("routes/tour.json", "{}\n") is .Ok(_)
+        assert p.set_text("scenes/main.scene.json", NEW_SCENE) is .Ok(_)
+        provide { HeldSceneFs } {
+            std.test.assert_eq("held", save(mut p, "/p"), "file_in_use scenes/main.scene.json\n")
+            // It waited two seconds. The file is the old one, those before it are written
+            assert std.sys.Clock.Test.reading() == 2000000000u64
+            assert on_disk("/p", "scenes/main.scene.json") == SCENE
+            assert on_disk("/p", "routes/tour.json") == "{}\n" && on_disk("/p", "game.json") == GAME
+            assert p.changed().len() == 2u64
+            // Now it is given back while the save waits, and a file that was written changes again
+            assert p.set_text("routes/tour.json", "{ }\n") is .Ok(_)
+            std.test.assert_eq("given back", save(mut p, "/p"), "")
+            assert std.sys.Clock.Test.reading() == 3000000000u64
+        }
+        assert on_disk("/p", "scenes/main.scene.json") == NEW_SCENE
+        assert on_disk("/p", "routes/tour.json") == "{ }\n" && on_disk("/p", "game.json") == "{}\n"
+        let entries = std.sys.Fs.list("/p/scenes")?
+        assert entries.len() == 1u64
+    }
+}
+
+/// `small()` on a disk, as setup, save and look for the sweep below.
+priv layer CutSave: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        let p = small()
+        for folder in ["/p/scenes", "/p/scripts", "/p/routes"] { std.sys.Fs.make_dir_all(folder)? }
+        for i in 0u64..p.files.len() {
+            let .Some(path) = p.files.key_at(i) else { continue }
+            std.sys.Fs.write("/p/${path}", std.bytes.of_str(text_at(p, path)))?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let p = after_the_cut_save()
+        if save(mut p, "/p") != "" { fail std.sys.io(std.sys.IoKind.Invalid, "/p") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } { whole_and_goes_on() }
+}
+
+/// `small()` with one file changed, one new and one gone, not saved yet.
+fn after_the_cut_save() -> ProjectFiles {
+    let p = small()
+    let _ = p.set_text("scenes/main.scene.json", NEW_SCENE)
+    let _ = p.set_text("routes/tour.json", "{}\n")
+    let _ = p.remove("scripts/game.venom")
+    p
+}
+
+/// Whether each file is the old or the new one, and whether the save ends from here. The program that
+/// goes on knows the digests before and after, and has the texts from its history.
+fn whole_and_goes_on() -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let old = small().digests()
+    let p = after_the_cut_save()
+    let new = p.digests()
+    let .Ok(there) = digests_on_disk("/p") else { return false }
+    for path in ["game.json", "routes/tour.json", "scenes/main.scene.json", "scripts/game.venom"] {
+        let have = there.get_cloned(path)
+        if have != old.get_cloned(path) && have != new.get_cloned(path) { return false }
+    }
+    p.replaces(there)
+    if save(mut p, "/p") != "" { return false }
+    let .Ok(now) = digests_on_disk("/p") else { return false }
+    if now.len() != new.len() { return false }
+    for i in 0u64..new.len() {
+        let .Some(path) = new.key_at(i) else { return false }
+        if now.get_cloned(path) != new.get_cloned(path) { return false }
+    }
+    true
+}
+
+test "a save that is cut short at any write leaves whole files, and the next start ends it" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, CutSave } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    let (at, before) = sweep.first_bad()
+    std.test.assert_eq("first bad cut", "${at} ${before}", "0 false")
+    assert sweep.passed()
+    // Two files are written, each beside the old one, flushed and renamed, and one is removed
+    assert sweep.edges() >= 9u64
+}
+
+test "the lock names kits and assets in the order of their IDs" {
+    let p = small()
+    for id in ["a-b", "a"] {
+        assert p.set_text("kits/${id}.json", "{\"version\":3}") is .Ok(_)
+        assert p.set_text("assets/${id}.asset.json", "{\"digest\":\"d-${id}\"}") is .Ok(_)
+    }
+    assert p.renew_lock("1.2.3", "4.5") is .Ok(_)
+    let kit = pe_codec.digest_str("{\"version\":3}")
+    let scripts = pe_codec.digest_str("scripts/game.venom ${pe_codec.digest_str("")}\n")
+    std.test.assert_eq("lock", text_at(p, "game.lock"), "{
+  \"schema\": 1,
+  \"engine\": \"1.2.3\",
+  \"venom\": \"4.5\",
+  \"kits\": {
+    \"a\": {
+      \"version\": 3,
+      \"digest\": \"${kit}\"
+    },
+    \"a-b\": {
+      \"version\": 3,
+      \"digest\": \"${kit}\"
+    }
+  },
+  \"scripts\": \"${scripts}\",
+  \"assets\": {
+    \"a\": \"d-a\",
+    \"a-b\": \"d-a-b\"
+  }
+}
+")
+}
