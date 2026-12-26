@@ -1,0 +1,323 @@
+/// Sine, cosine and `atan2` with the same bits as Rust's `libm` 0.2.16, which `glam` uses on `main`.
+/// The library's own functions are as exact, but round the last bit differently, and one such bit
+/// decides where a body comes to rest. Only `+ - * /` and work on bits, so every machine agrees.
+///
+/// The brackets decide the last bit. Keep them all, also those that look needless.
+///
+/// Derived from FreeBSD's msun by way of `libm`:
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and
+/// distribute this software is freely granted, provided that this notice is preserved.
+namespace pe_math
+
+// ---------------------------------------------------------------------------
+// Sine and cosine, f64
+// ---------------------------------------------------------------------------
+
+priv const SIN_1: f64 = std.f64.from_bits(0xbfc5555555555549u64)
+priv const SIN_2: f64 = std.f64.from_bits(0x3f8111111110f8a6u64)
+priv const SIN_3: f64 = std.f64.from_bits(0xbf2a01a019c161d5u64)
+priv const SIN_4: f64 = std.f64.from_bits(0x3ec71de357b1fe7du64)
+priv const SIN_5: f64 = std.f64.from_bits(0xbe5ae5e68a2b9cebu64)
+priv const SIN_6: f64 = std.f64.from_bits(0x3de5d93a5acfd57cu64)
+priv const COS_1: f64 = std.f64.from_bits(0x3fa555555555554cu64)
+priv const COS_2: f64 = std.f64.from_bits(0xbf56c16c16c15177u64)
+priv const COS_3: f64 = std.f64.from_bits(0x3efa01a019cb1590u64)
+priv const COS_4: f64 = std.f64.from_bits(0xbe927e4f809c52adu64)
+priv const COS_5: f64 = std.f64.from_bits(0x3e21ee9ebdb4b1c4u64)
+priv const COS_6: f64 = std.f64.from_bits(0xbda8fae9be8838d4u64)
+/// 1.5 * 2^52. Added and taken off again, it rounds to a whole number.
+priv const TO_WHOLE: f64 = 6755399441055744.0
+/// 2 / pi
+priv const TURNS: f64 = std.f64.from_bits(0x3fe45f306dc9c883u64)
+/// pi / 2 in three parts, each with what is left after it.
+priv const QUARTER_1: f64 = std.f64.from_bits(0x3ff921fb54400000u64)
+priv const QUARTER_1_REST: f64 = std.f64.from_bits(0x3dd0b4611a626331u64)
+priv const QUARTER_2: f64 = std.f64.from_bits(0x3dd0b4611a600000u64)
+priv const QUARTER_2_REST: f64 = std.f64.from_bits(0x3ba3198a2e037073u64)
+priv const QUARTER_3: f64 = std.f64.from_bits(0x3ba3198a2e000000u64)
+priv const QUARTER_3_REST: f64 = std.f64.from_bits(0x397b839a252049c1u64)
+
+/// The upper half of the bits, without the sign.
+@deterministic
+@inline
+priv fn high_bits(x: f64) -> u32 {
+    ((std.f64.to_bits(x) >> 32u64) & 0x7fff_ffffu64).to_u32()
+}
+
+@deterministic
+@inline
+priv fn exponent_bits(x: f64) -> i32 {
+    (high_bits(x) >> 20u32).to_i32()
+}
+
+/// Sine of `x + y` up to an eighth of a turn. `y` is what did not fit into `x`.
+@deterministic
+@inline
+priv fn kernel_sin(x: f64, y: f64, has_rest: bool) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = SIN_2 + z * (SIN_3 + z * SIN_4) + z * w * (SIN_5 + z * SIN_6)
+    let v = z * x
+    if !has_rest { return x + v * (SIN_1 + z * r) }
+    x - ((z * (0.5 * y - v * r) - y) - v * SIN_1)
+}
+
+/// Cosine of `x + y` up to an eighth of a turn.
+@deterministic
+@inline
+priv fn kernel_cos(x: f64, y: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = z * (COS_1 + z * (COS_2 + z * COS_3)) + w * w * (COS_4 + z * (COS_5 + z * COS_6))
+    let hz = 0.5 * z
+    let a = 1.0 - hz
+    a + (((1.0 - a) - hz) + (z * r - x * y))
+}
+
+/// Takes `n` quarter turns off `x`. Gives the quarter turns and the rest in two parts.
+@deterministic
+@inline
+priv fn reduce_near(x: f64, n: i32) -> (i32, f64, f64) {
+    let f = n.to_f64()
+    if x > 0.0 {
+        let z = x - f * QUARTER_1
+        let y = z - f * QUARTER_1_REST
+        return (n, y, (z - y) - f * QUARTER_1_REST)
+    }
+    let z = x + f * QUARTER_1
+    let y = z + f * QUARTER_1_REST
+    (-n, y, (z - y) + f * QUARTER_1_REST)
+}
+
+@deterministic
+priv fn reduce_medium(x: f64) -> (i32, f64, f64) {
+    let f = (x * TURNS + TO_WHOLE) - TO_WHOLE
+    let r = x - f * QUARTER_1
+    let w = f * QUARTER_1_REST
+    let y = r - w
+    // The more cancels, the more parts of pi / 2 it takes
+    if exponent_bits(x) - exponent_bits(y) > 16i32 {
+        let t = r
+        w = f * QUARTER_2
+        r = t - w
+        w = f * QUARTER_2_REST - ((t - r) - w)
+        y = r - w
+        if exponent_bits(x) - exponent_bits(y) > 49i32 {
+            t = r
+            w = f * QUARTER_3
+            r = t - w
+            w = f * QUARTER_3_REST - ((t - r) - w)
+            y = r - w
+        }
+    }
+    (f.to_i32(), y, (r - y) - w)
+}
+
+@deterministic
+@inline
+priv fn reduce_angle(x: f64) -> (i32, f64, f64) {
+    let h = high_bits(x)
+    // Close to 1, 2, 3 or 4 quarter turns nearly everything cancels
+    if h == 0x3ff9_21fbu32 || h == 0x4009_21fbu32 || h == 0x4012_d97cu32 || h == 0x4019_21fbu32 { return reduce_medium(x) }
+    if h <= 0x4002_d97cu32 { return reduce_near(x, 1i32) }
+    if h <= 0x400f_6a7au32 { return reduce_near(x, 2i32) }
+    if h <= 0x4015_fdbcu32 { return reduce_near(x, 3i32) }
+    if h <= 0x401c_463bu32 { return reduce_near(x, 4i32) }
+    reduce_medium(x)
+}
+
+/// Sine and cosine of `x` in radians, as `libm::sincos` gives them.
+///
+/// From 1,647,099 on `libm` needs 200 more lines, and here the library's own function answers.
+/// The physics can't get there: a body turns at most 1,000 radians a second about each axis.
+@deterministic
+pub fn libm_sin_cos(x: f64) -> (f64, f64) {
+    let h = high_bits(x)
+    if h <= 0x3fe9_21fbu32 {
+        if h < 0x3e46_a09eu32 { return (x, 1.0) }
+        return (kernel_sin(x, 0.0, false), kernel_cos(x, 0.0))
+    }
+    if h >= 0x7ff0_0000u32 { return (x - x, x - x) }
+    if h >= 0x4139_21fbu32 { return std.f64.sin_cos(x) }
+    let (n, y, rest) = reduce_angle(x)
+    let s = kernel_sin(y, rest, true)
+    let c = kernel_cos(y, rest)
+    let quarter = n & 3i32
+    if quarter == 0i32 { return (s, c) }
+    if quarter == 1i32 { return (c, -s) }
+    if quarter == 2i32 { return (-s, -c) }
+    (-c, s)
+}
+
+// ---------------------------------------------------------------------------
+// Arc tangent, f64
+// ---------------------------------------------------------------------------
+
+/// The arc tangent of 0.5, 1, 1.5 and infinity, each with what is left after it.
+priv const ARC_HALF: f64 = std.f64.from_bits(0x3fddac670561bb4fu64)
+priv const ARC_ONE: f64 = std.f64.from_bits(0x3fe921fb54442d18u64)
+priv const ARC_ONE_AND_HALF: f64 = std.f64.from_bits(0x3fef730bd281f69bu64)
+priv const ARC_END: f64 = std.f64.from_bits(0x3ff921fb54442d18u64)
+priv const ARC_HALF_REST: f64 = std.f64.from_bits(0x3c7a2b7f222f65e2u64)
+priv const ARC_ONE_REST: f64 = std.f64.from_bits(0x3c81a62633145c07u64)
+priv const ARC_ONE_AND_HALF_REST: f64 = std.f64.from_bits(0x3c7007887af0cbbdu64)
+priv const ARC_END_REST: f64 = std.f64.from_bits(0x3c91a62633145c07u64)
+priv const ARC_0: f64 = std.f64.from_bits(0x3fd555555555550du64)
+priv const ARC_1: f64 = std.f64.from_bits(0xbfc999999998ebc4u64)
+priv const ARC_2: f64 = std.f64.from_bits(0x3fc24924920083ffu64)
+priv const ARC_3: f64 = std.f64.from_bits(0xbfbc71c6fe231671u64)
+priv const ARC_4: f64 = std.f64.from_bits(0x3fb745cdc54c206eu64)
+priv const ARC_5: f64 = std.f64.from_bits(0xbfb3b0f2af749a6du64)
+priv const ARC_6: f64 = std.f64.from_bits(0x3fb10d66a0d03d51u64)
+priv const ARC_7: f64 = std.f64.from_bits(0xbfadde2d52defd9au64)
+priv const ARC_8: f64 = std.f64.from_bits(0x3fa97b4b24760debu64)
+priv const ARC_9: f64 = std.f64.from_bits(0xbfa2b4442c6a6c2fu64)
+priv const ARC_10: f64 = std.f64.from_bits(0x3f90ad3ae322da11u64)
+priv const HALF_TURN: f64 = std.f64.from_bits(0x400921fb54442d18u64)
+priv const HALF_TURN_REST: f64 = std.f64.from_bits(0x3ca1a62633145c07u64)
+
+/// The arc tangent of `x`, which is 0 or more, or no number.
+@deterministic
+priv fn kernel_atan(x: f64) -> f64 {
+    let h = high_bits(x)
+    if h >= 0x4410_0000u32 { return if x != x { x } else { ARC_END } }
+    if h < 0x3e40_0000u32 { return x }
+    let near = h < 0x3fdc_0000u32
+    let (a, whole, rest) = if near {
+        (x, 0.0, 0.0)
+    } else if h < 0x3fe6_0000u32 {
+        ((2.0 * x - 1.0) / (2.0 + x), ARC_HALF, ARC_HALF_REST)
+    } else if h < 0x3ff3_0000u32 {
+        ((x - 1.0) / (x + 1.0), ARC_ONE, ARC_ONE_REST)
+    } else if h < 0x4003_8000u32 {
+        ((x - 1.5) / (1.0 + 1.5 * x), ARC_ONE_AND_HALF, ARC_ONE_AND_HALF_REST)
+    } else {
+        (-1.0 / x, ARC_END, ARC_END_REST)
+    }
+    let z = a * a
+    let w = z * z
+    let s1 = z * (ARC_0 + w * (ARC_2 + w * (ARC_4 + w * (ARC_6 + w * (ARC_8 + w * ARC_10)))))
+    let s2 = w * (ARC_1 + w * (ARC_3 + w * (ARC_5 + w * (ARC_7 + w * ARC_9))))
+    if near { return a - a * (s1 + s2) }
+    whole - (a * (s1 + s2) - rest - a)
+}
+
+/// The angle of the point (`x`, `y`) in radians, as `libm::atan2` gives it. Zeros keep their signs.
+@deterministic
+pub fn libm_atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    let below = (std.f64.to_bits(y) >> 63u64) == 1u64
+    let left = (std.f64.to_bits(x) >> 63u64) == 1u64
+    let h = high_bits(x)
+    let k = high_bits(y)
+    if y == 0.0 {
+        if !left { return y }
+        return if below { -HALF_TURN } else { HALF_TURN }
+    }
+    if x == 0.0 { return if below { -ARC_END } else { ARC_END } }
+    if h == 0x7ff0_0000u32 {
+        let v = if k == 0x7ff0_0000u32 {
+            if left { 3.0 * HALF_TURN / 4.0 } else { HALF_TURN / 4.0 }
+        } else {
+            if left { HALF_TURN } else { 0.0 }
+        }
+        return if below { -v } else { v }
+    }
+    // More than 2^64 times as high as wide
+    if h + 0x0400_0000u32 < k || k == 0x7ff0_0000u32 { return if below { -ARC_END } else { ARC_END } }
+    let z = if left && k + 0x0400_0000u32 < h { 0.0 } else { kernel_atan(std.f64.abs(y / x)) }
+    if !left { return if below { -z } else { z } }
+    if below { (z - HALF_TURN_REST) - HALF_TURN } else { HALF_TURN - (z - HALF_TURN_REST) }
+}
+
+// ---------------------------------------------------------------------------
+// Sine and cosine, f32. They compute in f64 and round once at the end
+// ---------------------------------------------------------------------------
+
+priv const SIN_F32_1: f64 = std.f64.from_bits(0xbfc5555554cbac77u64)
+priv const SIN_F32_2: f64 = std.f64.from_bits(0x3f811110896efbb2u64)
+priv const SIN_F32_3: f64 = std.f64.from_bits(0xbf2a00f9e2cae774u64)
+priv const SIN_F32_4: f64 = std.f64.from_bits(0x3ec6cd878c3b46a7u64)
+priv const COS_F32_0: f64 = std.f64.from_bits(0xbfdffffffd0c5e81u64)
+priv const COS_F32_1: f64 = std.f64.from_bits(0x3fa55553e1053a42u64)
+priv const COS_F32_2: f64 = std.f64.from_bits(0xbf56c087e80f1e27u64)
+priv const COS_F32_3: f64 = std.f64.from_bits(0x3ef99342e0ee5069u64)
+/// pi / 2 with 25 bits, and what is left after it.
+priv const QUARTER_F32: f64 = std.f64.from_bits(0x3ff921fb50000000u64)
+priv const QUARTER_F32_REST: f64 = std.f64.from_bits(0x3e5110b4611a6263u64)
+
+@deterministic
+@inline
+priv fn kernel_sin_f32(x: f64) -> f32 {
+    let z = x * x
+    let w = z * z
+    let r = SIN_F32_3 + z * SIN_F32_4
+    let s = z * x
+    ((x + s * (SIN_F32_1 + z * SIN_F32_2)) + s * w * r).to_f32()
+}
+
+@deterministic
+@inline
+priv fn kernel_cos_f32(x: f64) -> f32 {
+    let z = x * x
+    let w = z * z
+    let r = COS_F32_2 + z * COS_F32_3
+    (((1.0 + z * COS_F32_0) + w * COS_F32_1) + (w * z) * r).to_f32()
+}
+
+/// Sine and cosine of `x` in radians, as `libm::sincosf` and so `glam::Vec2::from_angle` give them.
+///
+/// From 421,657,440 on the library's own function answers. Between two neighbouring numbers lie
+/// 32 radians there, so no game has a use for it.
+@deterministic
+pub fn libm_sin_cos_f32(x: f32) -> (f32, f32) {
+    let h = std.f32.to_bits(x) & 0x7fff_ffffu32
+    let wide = x.to_f64()
+    if h <= 0x3f49_0fdau32 {
+        if h < 0x3980_0000u32 { return (x, 1.0f32) }
+        return (kernel_sin_f32(wide), kernel_cos_f32(wide))
+    }
+    if h >= 0x7f80_0000u32 { return (x - x, x - x) }
+    if h >= 0x4dc9_0fdbu32 { return std.f32.sin_cos(x) }
+    let left = wide < 0.0
+    if h <= 0x4016_cbe3u32 {
+        if left { return (-kernel_cos_f32(wide + ARC_END), kernel_sin_f32(wide + ARC_END)) }
+        return (kernel_cos_f32(ARC_END - wide), kernel_sin_f32(ARC_END - wide))
+    }
+    if h <= 0x407b_53d1u32 {
+        let y = if left { wide + HALF_TURN } else { wide - HALF_TURN }
+        return (-kernel_sin_f32(y), -kernel_cos_f32(y))
+    }
+    if h <= 0x40af_eddfu32 {
+        if left { return (kernel_cos_f32(wide + 3.0 * ARC_END), -kernel_sin_f32(wide + 3.0 * ARC_END)) }
+        return (-kernel_cos_f32(wide - 3.0 * ARC_END), kernel_sin_f32(wide - 3.0 * ARC_END))
+    }
+    if h <= 0x40e2_31d5u32 {
+        let y = if left { wide + 4.0 * ARC_END } else { wide - 4.0 * ARC_END }
+        return (kernel_sin_f32(y), kernel_cos_f32(y))
+    }
+    let f = (wide * TURNS + TO_WHOLE) - TO_WHOLE
+    let y = wide - f * QUARTER_F32 - f * QUARTER_F32_REST
+    let s = kernel_sin_f32(y)
+    let c = kernel_cos_f32(y)
+    let quarter = f.to_i32() & 3i32
+    if quarter == 0i32 { return (s, c) }
+    if quarter == 1i32 { return (c, -s) }
+    if quarter == 2i32 { return (-s, -c) }
+    (-c, s)
+}
+
+@deterministic
+@inline
+pub fn libm_sin_f32(x: f32) -> f32 {
+    let (s, _) = libm_sin_cos_f32(x)
+    s
+}
+
+@deterministic
+@inline
+pub fn libm_cos_f32(x: f32) -> f32 {
+    let (_, c) = libm_sin_cos_f32(x)
+    c
+}
