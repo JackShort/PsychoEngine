@@ -33,7 +33,10 @@ pe --socket /tmp/pe/engine.sock project.inspect '{"session":"ID"}'
 
 - **Any later service finds a session again.** The user's state folder has a small file for each one, `sessions/ID.json`, with the path of its project. `session.list` tells the sessions of all projects, or with `project` those of one.
 - **Projects do not touch each other.** Each has its own history, jobs and games. If a folder is gone, requests with its sessions get `project_gone` with the path, and all others go on.
-- **`pe serve --project DIR`** opens one at the start. It answers requests that name neither a project nor a session. Without it, an empty project in memory does, and nothing of that is kept.
+- **Nobody has to close a project.** It closes five minutes after its last use, and the next request of one of its sessions opens it again. Use is a request, a page of it over HTTP, or somebody who waits for an answer. While a build or a game runs, it stays open. A project with a run, or with a game that has ended, stays for 30 minutes, because the service has both only in memory. When a project opens again, the service takes in what somebody has changed in its files meanwhile, as at its start.
+- **Sixteen projects** are open at once at most. For one more, the one that nobody has used for longest closes. If all of them have something to do, `session.open` answers `too_many_projects`.
+- **Two builds and four games** run at once at most, for all projects together.
+- **`pe serve --project DIR`** opens one at the start, which stays open. It answers requests that name neither a project nor a session. Without it, an empty project in memory does, and nothing of that is kept.
 - **`pe serve --root DIR`** only uses projects in that folder. Any other gets `outside_root`.
 - **A batch of MCP** is for one session. One that mixes projects gets `mixed_batch`, and nothing of it is run.
 
@@ -62,7 +65,7 @@ curl http://127.0.0.1:4178/api/rpc -H "Authorization: Bearer $TOKEN" -H "Content
 `runtime.open` runs a revision of the project in a player of its own, without a window, and answers when it runs. Then `runtime.attach` and `runtime.query` tell its tick, state and digest while it goes on, and `runtime.close` ends it. The service needs the [desktop player](native-player.md) in `target/native`, or its path in `PSYCHOENGINE_PLAYER_BIN`.
 
 - **Nobody else waits.** The service answers other requests while a game starts or thinks. Only in a batch a game cannot be asked.
-- **Four games** run at once at most.
+- **Four games** run at once at most, for all projects together.
 - **A game never outlives its service.** Each player holds a connection to it and ends when that does. It also ends after 30 minutes in which nobody asked it anything.
 - **Each end has a reason,** and every later question to that game gets it again:
 
