@@ -1,0 +1,243 @@
+/// Bodies by number: what stays the same, and that changes by row are those by name.
+namespace world
+
+/// How many bodies the measurement moves.
+priv const UNITS: u64 = 5000u64
+
+priv fn no_turn() -> [f32; 4] { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+
+/// The rows of one tick for the bodies of `world_to_change`. Many bodies come twice, some with an
+/// impulse on top of a new speed.
+priv fn rows_of_tick(w: Physics, tick: u32) -> Vec<BodyRow> {
+    let out = Vec.new<BodyRow>()
+    let t = tick.to_f32()
+    let push = (tick % 7u32).to_f32() - 3.0f32
+    for id in ["crate", "odd", "stiff", "rider"] {
+        let .Some(body) = w.body_ref(id) else { continue }
+        out.push(BodyRow.velocity(body, [push, 2.0f32, push * 0.3f32]))
+        out.push(BodyRow.impulse(body, [0.1f32 * push, 0.07f32, -0.3f32]))
+        out.push(BodyRow.angular_impulse(body, [0.001f32, 0.002f32 * push, -0.003f32]))
+    }
+    if w.body_ref("odd") is .Some(body) {
+        out.push(BodyRow.spin(body, [0.3f32, -0.1f32 * push, 0.7f32]))
+        out.push(BodyRow.angular_impulse(body, [0.2f32, 0.1f32, 0.4f32]))
+    }
+    if w.body_ref("lift") is .Some(body) {
+        out.push(BodyRow.velocity(body, [9.0f32, 0.0f32, 0.0f32]))
+        out.push(BodyRow.target(body, [5.0f32 + t * 0.01f32, 5.0f32, 0.0f32], [0.0f32, 0.6f32, 0.0f32, 0.8f32]))
+    }
+    out
+}
+
+/// The same change by name.
+priv fn action_of(r: BodyRow) -> BodyAction {
+    match r.change {
+        .Velocity => .Velocity { v: r.vector }
+        .Spin => .AngularVelocity { w: r.vector }
+        .Impulse => .Impulse { v: r.vector }
+        .AngularImpulse => .AngularImpulse { w: r.vector }
+        .Target => .KinematicTarget { translation: r.vector, rotation: r.rotation }
+    }
+}
+
+test "changes by row leave the state that changes by name leave" {
+    let by_name = world_to_change()
+    let by_row = world_to_change()
+    let ground = Terrain.default()
+    for tick in 1u32..=90u32 {
+        let rows = rows_of_tick(by_row, tick)
+        assert rows.len() == 16u64
+        for i in 0u64..rows.len() {
+            let .Some(e) = by_name.body_at(rows[i].body) else { assert false; return }
+            let id = e.id.clone()
+            assert by_name.apply(id, action_of(rows[i])) is .Ok(_)
+        }
+        assert by_row.apply_rows(rows.view_of()) is .Ok(_)
+        assert by_row.digest_u64() == by_name.digest_u64()
+        assert by_name.step_at(ground, 0.0f32, tick) is .Ok(_)
+        assert by_row.step_at(ground, 0.0f32, tick) is .Ok(_)
+        assert by_row.digest_u64() == by_name.digest_u64()
+    }
+}
+
+/// What the world says to good rows with a wrong one behind them.
+priv fn refused_with(mut w: Physics, wrong: BodyRow) -> str needs { std.test.Asserts } {
+    let rows = rows_of_tick(w, 1u32)
+    rows.push(wrong)
+    let before = w.fingerprint()
+    let told = match w.apply_rows(rows.view_of()) { .Ok(_) => "ok", .Err(why) => why }
+    assert w.fingerprint() == before
+    told
+}
+
+test "one wrong row changes no body" {
+    let w = world_to_change()
+    let .Some(wall) = w.body_ref("wall") else { assert false; return }
+    let .Some(crate_ref) = w.body_ref("crate") else { assert false; return }
+    let motion = "Expected velocity ±10000 m/s and spin ±1000 rad/s. Static bodies cannot move, locked bodies cannot spin"
+    let up = [0.0f32, 1.0f32, 0.0f32]
+    assert refused_with(mut w, BodyRow.velocity(wall, up)) == "Row 16, wall: ${motion}"
+    assert refused_with(mut w, BodyRow.impulse(wall, up)) == "Row 16, wall: Forces and impulses require a dynamic body"
+    assert refused_with(mut w, BodyRow.target(crate_ref, up, no_turn())) == "Row 16, crate: Only kinematic bodies accept a target"
+    assert refused_with(mut w, BodyRow.spin(crate_ref, [0.0f32 / 0.0f32, 0.0f32, 0.0f32])) == "Row 16, crate: ${motion}"
+    let nobody = BodyRef { index: 8u32, generation: 0u32 }
+    assert refused_with(mut w, BodyRow.velocity(nobody, up)) == "Row 16: there is no body 8 of generation 0"
+    let later = BodyRef { index: wall.index, generation: 1u32 }
+    assert refused_with(mut w, BodyRow.velocity(later, up)) == "Row 16: there is no body ${wall.index} of generation 1"
+    let none = Vec.new<BodyRow>()
+    assert w.apply_rows(none.view_of()) is .Ok(_)
+}
+
+test "a body keeps its number, whatever comes in before it" {
+    let w = Physics.default()
+    let b = Body.default()
+    // Bodies stand in the order of their names, numbers in the order in which they came
+    let names: [str; 5] = ["m", "z", "a", "q", "b"]
+    for i in 0u64..5u64 {
+        assert w.insert(names[i], b, [i.to_f32() * 3.0f32, 5.0f32, 0.0f32], no_turn()) is .Ok(_)
+        for k in 0u64..=i {
+            let .Some(at) = w.body_ref(names[k]) else { assert false; return }
+            assert at == BodyRef { index: k.to_u32(), generation: 0u32 }
+            let .Some(e) = w.body_at(at) else { assert false; return }
+            assert e.id == names[k] && e.pose.translation[0u64] == k.to_f32() * 3.0f32
+        }
+    }
+    assert w.body_ref("nobody") is .None
+    assert w.insert("a", b, [0.0f32, 0.0f32, 0.0f32], no_turn()) is .Err(_)
+    assert w.ref_count() == 5u64 && w.ref_at(5u64) is .None
+
+    // A copy goes on with the same numbers
+    let other = w.clone_physics()
+    assert other.insert("c", b, [20.0f32, 5.0f32, 0.0f32], no_turn()) is .Ok(_)
+    for i in 0u64..5u64 {
+        let .Some(at) = other.ref_at(i) else { assert false; return }
+        let .Some(e) = other.body_at(at) else { assert false; return }
+        assert e.id == names[i]
+    }
+    assert other.ref_count() == 6u64 && w.ref_count() == 5u64
+}
+
+test "a number that is given again has another generation" {
+    let s = BodyIndices.new()
+    assert s.take(0u64) == 0u32 && s.take(1u64) == 1u32 && s.take(2u64) == 2u32
+    let old = BodyRef { index: 1u32, generation: 0u32 }
+    assert s.place_of(old) == .Some(1u64)
+    s.release(1u32)
+    s.moved(2u32, 1u64)
+    assert s.place_of(old) is .None && s.place_of(BodyRef { index: 1u32, generation: 1u32 }) is .None
+    assert s.place_of(BodyRef { index: 2u32, generation: 0u32 }) == .Some(1u64)
+
+    assert s.take(2u64) == 1u32
+    assert s.place_of(old) is .None
+    assert s.place_of(BodyRef { index: 1u32, generation: 1u32 }) == .Some(2u64)
+    // A copy knows what is free, too
+    s.release(0u32)
+    let other = s.duplicate()
+    assert other.take(0u64) == 0u32 && other.take(3u64) == 3u32
+}
+
+// --- The measurement
+
+/// Units that walk over flat ground, two metres from each other.
+priv fn world_of_units(names: Vec<str>) -> Physics {
+    let w = Physics.default()
+    let b = Body.default()
+    b.kind = .Kinematic
+    b.shape = .Capsule { radius: 0.3f32, half_height: 0.5f32 }
+    for i in 0u64..names.len() {
+        let at = [(i % 100u64).to_f32() * 2.0f32, 0.9f32, (i / 100u64).to_f32() * 2.0f32]
+        let _ = w.insert(names[i], b, at, no_turn())
+    }
+    w
+}
+
+/// The speed of a unit in a tick.
+priv fn unit_speed(i: u64, tick: u32) -> [f32; 3] {
+    [((i + tick.to_u64()) % 5u64).to_f32() - 2.0f32, 0.0f32, (i % 3u64).to_f32() - 1.0f32]
+}
+
+priv fn move_by_name(mut w: Physics, names: Vec<str>, tick: u32) {
+    for i in 0u64..names.len() { let _ = w.apply(names[i], .Velocity { v: unit_speed(i, tick) }) }
+}
+
+priv fn move_by_row(mut w: Physics, units: Vec<BodyRef>, mut rows: Vec<BodyRow>, tick: u32) {
+    rows.truncate(0u64)
+    for i in 0u64..units.len() { rows.push(BodyRow.velocity(units[i], unit_speed(i, tick))) }
+    let _ = w.apply_rows(rows.view_of())
+}
+
+/// Adds up something of each body, so that nothing of the reading can be left out.
+priv fn read_by_name(w: Physics, names: Vec<str>) -> f32 {
+    let sum = 0.0f32
+    for i in 0u64..names.len() {
+        if w.pose(names[i]) is .Some(p) { if !p.sleeping { sum += p.translation[0u64] + p.velocity[0u64] } }
+    }
+    sum
+}
+
+priv fn read_by_ref(w: Physics, units: Vec<BodyRef>) -> f32 {
+    let sum = 0.0f32
+    for i in 0u64..units.len() {
+        if w.body_at(units[i]) is .Some(e) { if !e.pose.sleeping { sum += e.pose.translation[0u64] + e.pose.velocity[0u64] } }
+    }
+    sum
+}
+
+/// The middle one of an odd number of times in nanoseconds, as microseconds.
+priv fn middle_time(mut times: Vec<u64>) -> u64 {
+    for i in 1u64..times.len() {
+        let k = i
+        while k > 0u64 && times[k - 1u64] > times[k] {
+            times.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+    times[times.len() / 2u64] / 1000u64
+}
+
+/// A measurement has nothing to pass, so it says its numbers as the reason of a skipped test. The two
+/// ways take turns for 15 ticks.
+test "measured: 5,000 bodies in a tick, by name and by row" {
+    let names = Vec.with_capacity<str>(UNITS)
+    for i in 0u64..UNITS { names.push("unit-${10000u64 + i}") }
+    let by_name = world_of_units(names)
+    let by_row = world_of_units(names)
+    let units = Vec.with_capacity<BodyRef>(UNITS)
+    for i in 0u64..UNITS { if by_row.body_ref(names[i]) is .Some(at) { units.push(at) } }
+    assert units.len() == UNITS
+    let rows = Vec.with_capacity<BodyRow>(UNITS)
+    let ground = Terrain.default()
+    let set_name = Vec.new<u64>()
+    let set_row = Vec.new<u64>()
+    let get_name = Vec.new<u64>()
+    let get_row = Vec.new<u64>()
+    let step = Vec.new<u64>()
+    for tick in 1u32..=15u32 {
+        let t0 = std.perf.now_ns()
+        move_by_name(mut by_name, names, tick)
+        let t1 = std.perf.now_ns()
+        move_by_row(mut by_row, units, mut rows, tick)
+        let t2 = std.perf.now_ns()
+        assert by_name.step_at(ground, 0.0f32, tick) is .Ok(_)
+        let t3 = std.perf.now_ns()
+        assert by_row.step_at(ground, 0.0f32, tick) is .Ok(_)
+        let t4 = std.perf.now_ns()
+        let a = read_by_name(by_name, names)
+        let t5 = std.perf.now_ns()
+        let b = read_by_ref(by_row, units)
+        let t6 = std.perf.now_ns()
+        assert a == b
+        set_name.push(t1 - t0)
+        set_row.push(t2 - t1)
+        step.push(t3 - t2)
+        get_name.push(t5 - t4)
+        get_row.push(t6 - t5)
+    }
+    assert by_name.digest_u64() == by_row.digest_u64()
+    let set_name_us = middle_time(mut set_name)
+    let set_row_us = middle_time(mut set_row)
+    let get_name_us = middle_time(mut get_name)
+    let get_row_us = middle_time(mut get_row)
+    let step_us = middle_time(mut step)
+    std.test.skip("microseconds for 5,000 bodies: change by name ${set_name_us}, by row ${set_row_us}, read by name ${get_name_us}, by row ${get_row_us}, a tick of the physics without a touch ${step_us}")
+}
