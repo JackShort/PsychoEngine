@@ -16,7 +16,7 @@ priv const LEAVE_SCANCODE: i64 = 41i64
 /// What a window is called, with the first reason why its game stands still.
 fn play_title(name: str, stops: [str]) -> str {
     let own = if name.is_empty() { "PsychoEngine" } else { name.clone() }
-    if stops.is_empty() { return own }
+    if stops.len() == 0u64 { return own }
     let more = if stops.len() == 1u64 { "" } else { ", and ${stops.len() - 1u64} more" }
     "${own} - not playable: ${stops[0u64]}${more}"
 }
@@ -93,23 +93,38 @@ priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs
     speaker.phase(now, p.game.tick())
 }
 
-/// Plays the ticks that are due after `passed_ns`, with what the player does, and lets each be heard.
-/// Gives how many there were.
-fn PlayedGame.go_on(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput, mut speaker: SoundOutput) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+/// The ticks of one turn of the loop, and what the player does in them
+struct PlayedTurn {
+    offer: world.InputOffer
+    due: u32
+    played: u32
+}
+
+/// Notes that `passed_ns` have gone by. The ticks that are due are played with [[PlayedGame.play_tick]].
+fn PlayedGame.begin_turn(mut p: PlayedGame, passed_ns: u64, mut devices: DeviceInput) -> PlayedTurn {
     let due = p.game.pass(passed_ns)
-    if due == 0u32 { return 0u32 }
-    let offer = devices.offer(true, false, false)
-    let played = 0u32
-    while played < due && p.game.step_with(offer, played == 0u32) {
-        played += 1u32
-        let news = p.log.news(p.game.events())
-        // Once the world counts the sounds that a game starts by name, `set_named` goes before this.
-        speaker.tick(p.game.tick(), heard_from(p.game), news.view_of(), false)
+    let offer = if due > 0u32 {
+        devices.offer(true, false, false)
+    } else {
+        world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
     }
-    // Without a tick the presses wait for the next one.
-    if played > 0u32 { devices.input.commit() }
+    PlayedTurn { offer: move offer, due, played: 0u32 }
+}
+
+/// Plays the next tick of a turn and lets it be heard. False if none is left.
+fn PlayedGame.play_tick(mut p: PlayedGame, mut t: PlayedTurn, mut speaker: SoundOutput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if t.played == t.due || !p.game.step_with(t.offer, t.played == 0u32) { return false }
+    t.played += 1u32
+    let news = p.log.news(p.game.events())
+    // Once the world counts the sounds that a game starts by name, `set_named` goes before this.
+    speaker.tick(p.game.tick(), heard_from(p.game), news.view_of(), false)
+    true
+}
+
+/// Ends a turn. Without a tick the presses wait for the next one.
+fn PlayedGame.end_turn(mut p: PlayedGame, t: PlayedTurn, mut devices: DeviceInput, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if t.played > 0u32 { devices.input.commit() }
     p.tell_phase(mut speaker)
-    played
 }
 
 /// How long a frame may take on this screen, in milliseconds
@@ -134,7 +149,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.
     // First what cannot be played, so that the window opens with its last title.
     let game = pe_project.LiveGame.new()
     let stops = match move game.start_read(read, .None) { .Ok(_) => Vec.new<str>(), .Err(why) => issue_lines(why) }
-    if !stops.is_empty() { std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(stops, "\n")}") }
+    if stops.len() > 0u64 { std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(stops, "\n")}") }
 
     let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
         return .Err("the window system does not answer: ${pe.ffi.sdl3.why_sdl_failed()}")
@@ -148,7 +163,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.
 
     let size = picture_size(window.seen)
     let (picture, limits, lacks) = opening_picture(root, read.project, backend, size[0u64], size[1u64])
-    if !lacks.is_empty() { std.sys.Stdio.eprintln("player-desktop: missing in the picture:\n${std.text.join(lacks, "\n")}") }
+    if lacks.len() > 0u64 { std.sys.Stdio.eprintln("player-desktop: missing in the picture:\n${std.text.join(lacks, "\n")}") }
     let shown = GamePicture.open(backend, move picture, limits)?
 
     let ver = pe.ffi.sdl3.linked_version()
@@ -213,7 +228,11 @@ priv fn play_until_closed(
         let _ = devices.read_pads(!played.game.is_running())
         clock.mark(CPU_EVENTS, std.perf.now_ns())
 
-        let _ = played.go_on(now - last, mut devices, mut speaker)
+        let turn = played.begin_turn(now - last, mut devices)
+        while played.play_tick(mut turn, mut speaker) {
+            if played.game.arcade() is .Some(a) { shown.tick(a) }
+        }
+        played.end_turn(turn, mut devices, mut speaker)
         last = now
         if !fault_told && !played.game.why_stopped().is_empty() {
             fault_told = true
@@ -223,7 +242,7 @@ priv fn play_until_closed(
         }
         clock.mark(CPU_UPDATE, std.perf.now_ns())
 
-        drawn = if window.is_hidden() { false } else { shown.show(mut backend, window.seen, mut clock)? }
+        drawn = if window.is_hidden() { false } else { shown.show(mut backend, window.seen, played.game, mut clock)? }
         if drawn {
             pictures += 1u32
             times.record_measured(pictures, frame_target_ms(window.seen.refresh_hz), clock)
