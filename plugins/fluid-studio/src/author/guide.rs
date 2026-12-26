@@ -34,6 +34,7 @@ pub fn schema(op: &str, root: &mut Value) {
     say("moments", "Times in seconds, such as [0.5, 1, 2], or how many to spread over the whole.".into());
     say("channels", "What to show of the gas: beauty as a camera sees it, or a field in colors with its highest value. slice cuts through the middle and shows the bricks.".into());
     say("waitMs", "How long to wait for the simulation. After that the answer names a job, and job.wait returns the pictures. Default 60000.".into());
+    say("background", "Return the job at once. job.status and job.wait with a short timeoutMs say how far it is.".into());
     match op {
         "fluid.bake" => {
             say("as", "Name of the film among the assets. ID-film by default. The same name again replaces it.".into());

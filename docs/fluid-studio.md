@@ -33,6 +33,7 @@ The simulation runs in the authoring player, the one that also draws [path-trace
 | `quality` | `draft` doubles the edge of a cell, `standard` keeps it, `high` halves it. |
 | `views`, `moments`, `channels` | What to draw, as for `fluid.inspect`. |
 | `waitMs` | How long the answer waits for the simulation, a minute by default. |
+| `background` | Do not wait at all. The answer names the job, and `job.status` says how far it is. |
 
 The recipe is saved as a revision of the project before it is simulated. A mistake in it returns `code`, `message`, `fix` and `line`, and nothing is saved. If the simulation itself fails, the recipe stays and the answer says why under `failed`.
 
