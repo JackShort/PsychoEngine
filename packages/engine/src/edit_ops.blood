@@ -499,23 +499,20 @@ priv fn Edit.remove_material(mut e: Edit, id: str, kind: Option<str>) -> Result<
         .Some(told) => told.clone()
         .None => {
             if has_material && e.files.files.contains(instance) { return .Err(EngineFault.new("invalid_request", "'${id}' is a material and an instance. Say which with 'kind'")) }
-            if has_material { "material" } else { "instance" }
+            if has_material { "material" } else if e.files.files.contains(instance) { "instance" } else { "function" }
         }
     }
-    if what == "material" {
-        for i in 0u64..e.files.files.len() {
-            let .Some(path) = e.files.files.key_at(i) else { continue }
-            if !path.starts_with("material-instances/") { continue }
-            if (j_opt_str(file_value(e.files, path)?, "parent") ?? "") == id {
-                return .Err(EngineFault.new("invalid_request", "${path} still has '${id}' as its parent"))
-            }
-        }
-        e.remove_file("materials/${id}.json")?
-    } else if what == "instance" {
-        e.remove_file(instance)?
-    } else {
-        return .Err(EngineFault.new("invalid_request", "kind is 'material' or 'instance'. This version cannot check a function yet"))
+    let folder = if what == "material" { "materials" } else if what == "instance" { "material-instances" } else if what == "function" { "material-functions" } else {
+        return .Err(EngineFault.new("invalid_request", "kind is 'material', 'instance' or 'function'"))
     }
+    let path = "${folder}/${id}.json"
+    if !e.files.files.contains(path) { return .Err(EngineFault.new("not_found", "there is no ${what} '${id}'")) }
+    let users = users_of_material(e.files, e.game, e.scene, e.entities.view_of(), id, what)?
+    if !users.is_empty() {
+        let names = std.text.join(users, ", ")
+        return .Err(EngineFault.new("invalid_request", "the ${what} '${id}' is still used by ${names}"))
+    }
+    e.remove_file(path)?
     let out = answer_with("material.remove", "removed", id)
     set_member(mut out, "kind", text_value(what))
     .Ok(move out)

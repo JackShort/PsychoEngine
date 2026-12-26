@@ -1,0 +1,117 @@
+/// The commands that read one revision, asked as a client asks them.
+namespace engine
+
+/// Asks a session on `main`. The answer, or the code of the error with its message.
+priv fn read_with(mut svc: EngineService, sid: str, op: str, more: str) -> str {
+    match svc.call(op, "{\"session\":\"${sid}\"${more}}") { .Ok(answer) => answer, .Err(f) => "${f.code}\n${f.message}" }
+}
+
+/// Changes `main` and tells whether that worked.
+priv fn changed_with(mut svc: EngineService, sid: str, ops: str) -> bool needs { std.test.Asserts } {
+    let head = head_of(svc)
+    let args = "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"${head}\",\"ops\":[${ops}]}"
+    match svc.call("scene.patch", args) {
+        .Ok(_) => true
+        .Err(f) => { std.test.assert_eq("patch", "${f.message} ${f.detail_json}", ""); false }
+    }
+}
+
+test "prefabs and routes are listed as the project has them" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, "{\"op\":\"prefab.define\",\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"prefab.instantiate\",\"prefab\":\"post\",\"id\":\"post-9\"}")
+        let head = head_of(svc)
+        let prefabs = read_with(mut svc, sid, "prefab.list", "")
+        assert prefabs.starts_with("{\"revision\":\"${head}\",\"prefabs\":{") && prefabs.contains("\"post\":{")
+        assert prefabs.contains("{\"entity\":\"post-9\",\"prefab\":\"post\"}")
+        let routes = read_with(mut svc, sid, "route.list", "")
+        assert routes.contains("\"id\":\"ring\"") && routes.contains("\"id\":\"miss\"")
+    }
+}
+
+test "a kit is shown, and bundled with those that it needs" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"1.2.0\"}},{\"op\":\"kit.apply\",\"id\":\"quest\",\"kit\":{\"id\":\"quest\",\"version\":\"1.0.0\",\"requires\":[\"saves@1\"],\"sdk\":{\"libraries\":{\"quest.rules\":\"quest.rules\"}}}}")
+        let all = read_with(mut svc, sid, "kit.list", "")
+        assert all.contains("\"id\":\"quest\",\"version\":\"1.0.0\"") && all.contains("\"libraries\":[\"quest.rules\"]") && all.contains("\"generators\":null")
+        let digest = request_hash("{\"id\":\"saves\",\"version\":\"1.2.0\"}")
+        assert read_with(mut svc, sid, "kit.describe", ",\"id\":\"saves\"") == "{\"kit\":{\"id\":\"saves\",\"version\":\"1.2.0\"},\"digest\":\"${digest}\"}"
+        let bundle = read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"")
+        assert bundle.starts_with("{\"manifest\":{\"id\":\"quest\"")
+        assert bundle.ends_with("\"dependencies\":[{\"manifest\":{\"id\":\"saves\",\"version\":\"1.2.0\"},\"digest\":\"${digest}\"}]}")
+        assert read_with(mut svc, sid, "kit.describe", ",\"id\":\"none\"").starts_with("not_found\n")
+
+        // Another main version, and a circle
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"2.0.0\"}}")
+        assert read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"").contains("needs 'saves@1', and the project has version 2.0.0")
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"id\":\"saves\",\"kit\":{\"id\":\"saves\",\"version\":\"1.0.0\",\"requires\":[\"quest@1.0.0\"]}}")
+        assert read_with(mut svc, sid, "kit.bundle", ",\"id\":\"quest\"").contains("in a circle at 'quest'")
+    }
+}
+
+test "a material names everybody who uses it" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, "{\"op\":\"material.set\",\"id\":\"brass\",\"material\":{\"baseColor\":\"#c9a24b\",\"roughness\":0.3}},{\"op\":\"material.instance\",\"id\":\"worn\",\"instance\":{\"parent\":\"brass\",\"params\":{\"roughness\":0.55}}},{\"op\":\"create\",\"id\":\"crate\",\"components\":{\"Visual\":{\"kind\":\"box\",\"material\":\"worn\"}}}")
+        let one = read_with(mut svc, sid, "material.inspect", ",\"id\":\"brass\"")
+        assert one.contains("\"kind\":\"material\"") && one.contains("\"users\":[\"materialInstance:worn\"]") && one.contains("\"programmable\":false")
+        let worn = read_with(mut svc, sid, "material.inspect", ",\"id\":\"worn\",\"kind\":\"instance\"")
+        assert worn.contains("\"users\":[\"entity:crate\"]") && worn.contains("\"parent\":\"brass\"")
+        let all = read_with(mut svc, sid, "material.inspect", "")
+        assert all.contains("\"materials\":{\"brass\":{\"params\":0,") && all.contains("\"materialInstances\":{\"worn\":{\"overrides\":1,") && all.ends_with("\"materialFunctions\":{}}")
+        assert read_with(mut svc, sid, "material.inspect", ",\"id\":\"brass\",\"kind\":\"instance\"").starts_with("not_found\n")
+
+        // Nobody can remove one from under its user
+        let head = head_of(svc)
+        assert read_with(mut svc, sid, "material.remove", ",\"base\":\"${head}\",\"requestKey\":\"gone\",\"id\":\"worn\"").contains("still used by entity:crate")
+        assert calls("let x = noise_value (p);", "noise_value") && !calls("let x = my_noise_value(p);", "noise_value") && !calls("noise_value", "noise_value")
+    }
+}
+
+test "an asset is listed, and its file can be checked" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(checks_an_asset())
+    }
+}
+
+fn checks_an_asset() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("inspected")?
+    let head = svc.store.branch_head("main")?
+    let digest = pe_codec.digest_str("a sound")
+    let p = svc.store.read_revision(head)?
+    p.put_record("assets/bell.asset.json", .Some("{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"CC-BY-4.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{}}"))?
+    let sess = svc.store.get_session("local", sid)?
+    let _ = svc.store.commit_tree(sess, head, .None, p, "a bell")?
+
+    let rows = svc.run("asset.list", "{\"session\":\"${sid}\",\"search\":\"Some\"}")?
+    assert rows.contains("\"id\":\"bell\",\"digest\":\"${digest}\"") && rows.contains("\"total\":1")
+    assert svc.run("asset.list", "{\"session\":\"${sid}\",\"search\":\"horn\"}")?.contains("\"total\":0")
+    let ask = "{\"session\":\"${sid}\",\"id\":\"bell\",\"verify\":true}"
+    assert (match svc.run("asset.inspect", ask) { .Ok(_) => "", .Err(f) => f.code.clone() }) == "missing_file"
+    keep_stored(db.root, pe_plugin.KeptFile { digest: digest.clone(), format: "wav", bytes: std.bytes.of_str("a sound") })?
+    let told = svc.run("asset.inspect", ask)?
+    assert told.contains("\"asset\":{") && value_in(told, "sha256") == pe_codec.sha256_str("a sound")
+    end_service(mut svc, db)
+}
+
+test "a rule is explained without a project" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let told = match svc.call("rule.explain", "{\"rule\":\"camera.bounds\"}") { .Ok(t) => t, .Err(f) => f.code.clone() }
+    assert told.contains("10–100 degrees") && told.contains("\"related\":[\"component.Camera\"]")
+    let other = match svc.call("rule.explain", "{\"rule\":\"my.own\"}") { .Ok(t) => t, .Err(f) => f.code.clone() }
+    assert other.starts_with("{\"rule\":\"my.own\",\"explanation\":\"Look at") && !other.contains("related")
+}
+
+test "finished builds are listed with the newest first" {
+    let q = JobQueue.new("builds")
+    q.now = 100u64
+    let first = q.pin_build_seal("b1", "r1", "m1", "{}") is .Ok(_)
+    q.now = 200u64
+    let second = q.pin_build_seal("a2", "r2", "m2", "{}") is .Ok(_)
+    // Once more changes nothing
+    let again = q.pin_build_seal("b1", "r1", "m1", "{}") is .Ok(_)
+    assert first && second && again
+    assert q.builds_json(20u64) == "{\"builds\":[{\"build\":\"a2\",\"revision\":\"r2\",\"created\":200},{\"build\":\"b1\",\"revision\":\"r1\",\"created\":100}]}"
+    assert q.builds_json(1u64) == "{\"builds\":[{\"build\":\"a2\",\"revision\":\"r2\",\"created\":200}]}"
+}

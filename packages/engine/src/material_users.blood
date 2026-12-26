@@ -1,0 +1,109 @@
+/// Who uses a material, a material instance or a material function.
+namespace engine
+
+/// Every user with what it is, such as `entity:lamp`. `scene` may be without its entities, which are
+/// `entities`.
+fn users_of_material(
+    files: pe_project.ProjectFiles, game: std.json.Value, scene: std.json.Value, entities: [std.json.Value], id: str, kind: str,
+) -> Result<Vec<str>, EngineFault> {
+    let out = Vec.new<str>()
+    let paths = files.files.keys_cloned()
+    for i in 0u64..paths.len() {
+        let name = pe_project.id_in(paths[i]) ?? ""
+        if name.is_empty() { continue }
+        if paths[i].starts_with("material-instances/") && kind == "material" {
+            if (j_opt_str(file_value(files, paths[i])?, "parent") ?? "") == id { out.push("materialInstance:${name}") }
+        } else if paths[i].starts_with("materials/") && kind == "function" {
+            let own = file_value(files, paths[i])?
+            if texts_of(own, "functions")?.contains(id) || calls(j_opt_str(own, "surface") ?? "", id)
+                || calls(j_opt_str(own, "mask") ?? "", id) || calls(j_opt_str(own, "vertex") ?? "", id) { out.push("material:${name}") }
+        } else if paths[i].starts_with("material-functions/") && kind == "function" && name != id {
+            if calls(j_opt_str(file_value(files, paths[i])?, "body") ?? "", id) { out.push("materialFunction:${name}") }
+        } else if paths[i].starts_with("assets/") && kind != "function" {
+            let slots = Vec.new<str>()
+            model_slots(file_value(files, paths[i])?, id, mut slots)
+            for k in 0u64..slots.len() { out.push("model:${name}:${slots[k]}") }
+        }
+    }
+    if kind == "function" { return .Ok(move out) }
+    for i in 0u64..entities.len() {
+        if shows(entities[i], id) { out.push("entity:${id_of(entities[i])}") }
+    }
+    if scene.get_view("prefabs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if shows(values[i], id) { out.push("prefab:${keys[i]}") } }
+    }
+    if game.get_view("terrain") is .Some(ground) { ground_roles(ground, id, "terrain", mut out) }
+    if game.get_view("play") is .Some(play) && play.get_view("levels") is .Some(levels) && levels.get_view("scenes") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].get_view("terrain") is .Some(ground) { ground_roles(ground, id, "level:${keys[i]}", mut out) }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Whether a `Visual` in here, at any depth, is made of it.
+priv fn shows(v: std.json.Value, id: str) -> bool {
+    let .Object { keys, values } = v else { return false }
+    for i in 0u64..keys.len() {
+        if keys[i] == "Visual" {
+            if visual_uses(values[i], id) { return true }
+        } else if shows(values[i], id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn visual_uses(v: std.json.Value, id: str) -> bool {
+    if (j_opt_str(v, "asset") ?? "") == id || (j_opt_str(v, "material") ?? "") == id { return true }
+    if v.get_view("materials") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() { if values[i] is .Str { value } && value == id { return true } }
+    }
+    if v.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if visual_uses(items[i], id) { return true } }
+    }
+    false
+}
+
+priv fn ground_roles(ground: std.json.Value, id: str, whose: str, mut out: Vec<str>) {
+    let .Some(surfaces) = ground.get_view("surfaces") else { return }
+    for role in ["ground", "trail", "variation", "rock", "shore"] {
+        if surfaces.get_view(role) is .Some(tile) && (j_opt_str(tile, "material") ?? "") == id { out.push("${whose}:terrain.${role}") }
+    }
+    if surfaces.get_view("cover") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if (j_opt_str(items[i], "material") ?? "") == id { out.push("${whose}:terrain.cover.${i}") } }
+    }
+}
+
+/// The slots of a model that are made of it, each once.
+priv fn model_slots(asset: std.json.Value, id: str, mut slots: Vec<str>) {
+    let format = j_opt_str(asset, "format") ?? ""
+    if format != "model" && format != "glb" && format != "gltf" { return }
+    let .Some(settings) = asset.get_view("settings") else { return }
+    if settings.get_view("report") is .Some(report) && report.get_view("materialRefs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if values[i] is .Str { value } && value == id && !slots.contains(keys[i]) { slots.push(keys[i].clone()) } }
+    }
+    if settings.get_view("materials") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if (j_opt_str(values[i], "material") ?? "") == id && !slots.contains(keys[i]) { slots.push(keys[i].clone()) } }
+    }
+    if (j_opt_str(settings, "material") ?? "") == id && !slots.contains("default") { slots.push("default") }
+}
+
+/// Whether the text of a shader calls a function of this name.
+priv fn calls(text: str, name: str) -> bool {
+    let b: [u8] = text
+    let n: [u8] = name
+    if n.len() == 0u64 { return false }
+    let i = 0u64
+    while i + n.len() < b.len() {
+        if b[i..i + n.len()] == n && (i == 0u64 || !in_name(b[i - 1u64])) {
+            let at = i + n.len()
+            while at < b.len() && (b[at] == 32u8 || b[at] == 9u8 || b[at] == 10u8 || b[at] == 13u8) { at += 1u64 }
+            if at < b.len() && b[at] == 40u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn in_name(c: u8) -> bool { c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }

@@ -1,0 +1,56 @@
+/// What the rules of a project ask for, by the names that errors give them (`rule.explain`).
+namespace engine
+
+/// Name, explanation, and the schema or command that has more about it.
+priv const RULES: [(str, str, str); 32] = [
+    ("physics.invalid", "Use a nonzero body layer and positive shape size. Sphere radius and box half extents must be 0.001–1000 metres. A collision mesh needs a static or kinematic body.", "component.Body"),
+    ("driver.data", "Driver.data is a static JSON payload up to 4 KiB. Put changing values in typed state or components.", "component.Driver"),
+    ("sdk.required", "Enable game.play.sdk with version 1 before declaring behavior bindings, custom components or pools.", "component.Driver"),
+    ("camera.bounds", "Set a camera field of view of 10–100 degrees. Each authored target coordinate must have magnitude below 500 metres.", "component.Camera"),
+    ("camera.clip", "Set optional nearMeters and farMeters within 0.01–10000 metres with far >= near * 1.0001 and far / near <= 100000.", "component.Camera"),
+    ("game.budgets", "Unconstrained by default (no artificial caps enforced). Configure optional game.budgets overrides (target: any/web/native; profile: default/unconstrained/web/tactical/large/desktop/native/ultra; simulation, world.entities/bodies/pairs, geometry, particles, assets, rendering.tier/sunShadow/localShadowAtlas/texturePoolMiB/virtualCacheMiB/geometryPoolMiB/shadowPoolMiB/cutIndices/gpuBudgetMiB) when you want explicit guardrails or desktop render tiers. Run build.plan with usage:true for source bytes and unique texture layers by asset.", "guide"),
+    ("game.release", "Optional details of an exported desktop program, which never reach the simulation. Set the whole object first: game.set field:'release' value:{version:'1.2.0',company:'Two Lamps',copyright:'© 2026 Two Lamps',icon:'assets/icon.png'}. Every field is optional. version is one to four numbers up to 65535 with dots between, and optionally a label, as in 1.2.0-beta.1. icon is a PNG in the project folder, best a square of 1024 pixels, read by export.native. The icon option of an export wins. See docs/native-player.md.", "guide"),
+    ("light.scattering", "Use 0–4 to set a local lamp’s volumetric gain in authored mist or cloud volumes.", "component.Light"),
+    ("light.spot", "Choose a nonzero local direction and half angles 0 ≤ inner < outer ≤ 89 degrees with a gap of at least 0.1°. Omit spot for a point light.", "component.Light"),
+    ("light.range", "Set finite positive radius (metres), finite non-negative lumens, and an sRGB hex triplet.", "component.Light"),
+    ("environment.range", "Check sun height, exposure 0.1–4, fog 0–4, cloud and rain fractions 0–1 and wind ±10.", "guide"),
+    ("transform.bounds", "Use finite translation, finite positive scale, and a normalized XYZW quaternion.", "component.Transform"),
+    ("transform.parent_scale", "Parent scale must be one on every axis. Bake mesh scale into geometry before parenting.", "component.Transform"),
+    ("visual.invalid", "Select a valid primitive or a known model ID. Verify the part ranges, colors and scales reported on the offending path.", "component.Visual"),
+    ("material.invalid", "Check material, materialInstance, and materialFunction IDs (pairwise disjoint with surface assets), parameter kinds/bounds/defaults, maxDisplacementMeters in [0, 64], parent references, and imported surface asset IDs. Run material.validate or material.inspect.", "material.set"),
+    ("material.shader", "Fix WGSL syntax, types, bounded loop limits (<=1024 iterations or // oe:repeat), or disallowed constructs (global variables, '@', discard, recursion, barriers; plus no dpdx/dpdy/fwidth/oe_bump_height/oe_sample/oe_triplanar in vertex WPO displacement hooks) reported by per-Master Naga pipeline validation (no 64-master cap). Preflight snippets with material.validate.", "material.validate"),
+    ("emitter.capacity", "Reserve GPU emitters and particle slots within game.budgets.particles (unconstrained by default; profile \"web\" uses 128 emitters, 32768 total slots, 8192 per emitter).", "component.Emitter"),
+    ("emitter.simulation", "Check lifetime, spread, collision and presentation bounds. A floor needs downward acceleration.", "component.Emitter"),
+    ("terrain.surface", "Import named surface tiles before setting terrain.surfaces. Cover requires an alpha atlas.", "terrain.configure"),
+    ("terrain.build", "Preflight with terrain.plan and author Partitioned 3D Mesh Terrain chunks with terrain.build; query multi-surface heights with terrain.sample3d and clear with terrain.remove.", "terrain.build"),
+    ("emitter.sheet", "Name an imported surface in simulation.sheet.surface.", "component.Emitter"),
+    ("emitter.bounds", "Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.", "component.Emitter"),
+    ("decal.bounds", "Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.", "component.Decal"),
+    ("bendVolume.bounds", "Give each size axis 0.05–16 metres, rotation a unit quaternion, edge 0.01–4 metres, strength 0–1, flex 0.01–1 and easeIn and easeOut 0–10 seconds.", "component.BendVolume"),
+    ("clearing.bounds", "Give areas 1 to 32 rectangles with a size of 0.05–1000 metres and a center within ±1000 metres of the entity.", "component.Clearing"),
+    ("collider.radius", "Set a finite positive collider radius.", "component.Collider"),
+    ("prefab.binding", "The named prefab and the scene instance must both exist.", "scene.query"),
+    ("asset.reference", "Import the source and assign an existing logical asset ID in the same revision.", "asset.import"),
+    ("npc.invalid", "Check entity Policy and Spot components: Policy belongs on a root Driver or Body with either policy or inline; Spot IDs must be unique with nonzero facing, capacity 1–32 and valid tags.", "component.Policy"),
+    ("no_control", "The command came from a spectator or a seat other than the current player.", ""),
+    ("transform.cycle", "Parent chains must terminate at a root. An entity cannot be above itself.", ""),
+    ("edit.expected_head", "Read the new branch head, inspect revision.diff, then reapply the intended change using a fresh request key.", ""),
+]
+
+/// Explains a rule, also one that nobody knows here.
+pub fn explain_rule(name: str) -> str {
+    let (text, related) = rule_text(name)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"rule\":"); jb.push_str(name)
+    jb.push_raw(",\"explanation\":"); jb.push_str(text)
+    if !related.is_empty() { jb.push_raw(",\"related\":"); jb.push_str_list([related]) }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn rule_text(name: str) -> (str, str) {
+    if name == "decal.capacity" { return (RULE_DECAL_CAPACITY.clone(), "component.Decal") }
+    if name == "bendVolume.capacity" { return (RULE_BEND_VOLUME_CAPACITY.clone(), "component.BendVolume") }
+    for i in 0u64..RULES.len() { if RULES[i].0 == name { return (RULES[i].1.clone(), RULES[i].2.clone()) } }
+    ("Look at the path that was reported, with scene.query or project.validate. Scripts of a game can give reasons of their own.", "")
+}

@@ -135,6 +135,8 @@ pub struct BuildSeal {
     pub revision: str
     pub manifest_sha256: str
     pub result_json: str
+    /// Seconds since 1970.
+    pub created: u64
 }
 
 /// Complete sealed finished build metadata retained for live swaps & `runtime.draft`
@@ -171,6 +173,8 @@ pub struct JobQueue {
     pub jobs: pe_codec.SortedMap<JobRecord>
     pub order: Vec<str>
     pub seals: pe_codec.SortedMap<BuildSeal>
+    /// The builds of `seals`, the oldest first.
+    pub seal_order: Vec<str>
     pub sealed_builds: pe_codec.SortedMap<SealedBuildSnapshot>
     pub next_id: u64
     /// Whether somebody takes jobs out of this queue. Without that `build.create` refuses.
@@ -193,6 +197,7 @@ pub fn JobQueue.new(seed: str) -> JobQueue {
         jobs: pe_codec.SortedMap.new<JobRecord>()
         order: Vec.new<str>()
         seals: pe_codec.SortedMap.new<BuildSeal>()
+        seal_order: Vec.new<str>()
         sealed_builds: pe_codec.SortedMap.new<SealedBuildSnapshot>()
         next_id: 1u64
         has_worker: false
@@ -416,7 +421,9 @@ pub fn JobQueue.pin_build_seal(mut q: JobQueue, build_id: str, revision: str, ma
         revision: revision.clone()
         manifest_sha256: manifest_sha256.clone()
         result_json: result_json.clone()
+        created: q.now
     })
+    q.seal_order.push(build_id.clone())
     note_once(mut q.unsaved_builds, build_id)
     .Ok(())
 }
@@ -447,6 +454,26 @@ pub fn JobQueue.register_sealed_bundle(
 
 pub fn JobQueue.list_builds_ids(q: JobQueue) -> Vec<str> {
     q.seals.keys_cloned()
+}
+
+/// The finished builds, the newest first.
+pub fn JobQueue.builds_json(q: JobQueue, limit: u64) -> str {
+    let most = if limit < 1u64 { 1u64 } else if limit > 250u64 { 250u64 } else { limit }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"builds\":[")
+    let count = 0u64
+    while count < most && count < q.seal_order.len() {
+        if q.seals.get_view(q.seal_order[q.seal_order.len() - 1u64 - count]) is .Some(b) {
+            if count > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"build\":"); jb.push_str(b.build_id)
+            jb.push_raw(",\"revision\":"); jb.push_str(b.revision)
+            jb.push_raw(",\"created\":"); jb.push_u64(b.created)
+            jb.push_byte(125u8)
+        }
+        count += 1u64
+    }
+    jb.push_raw("]}")
+    jb.into_str()
 }
 
 pub fn JobQueue.list_for_session_json(q: JobQueue, session_id: str) -> str {
