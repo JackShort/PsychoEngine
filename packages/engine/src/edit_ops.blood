@@ -125,6 +125,7 @@ fn Edit.apply(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineF
     let what = j_req_str(op, "op")?
     if what.starts_with("prefab.") { return e.change_prefab(op, what) }
     if what.starts_with("level.") { return e.change_levels(op, what) }
+    if what.starts_with("kit.") { return e.change_kit(op, what) }
     if what == "scatter" { return e.scatter(op) }
     if what == "remove" { return e.remove_entities(op) }
     if what == "duplicate" { return e.duplicate(op) }
@@ -410,7 +411,7 @@ priv fn Edit.set_interface(mut e: Edit, op: std.json.Value) -> Result<std.json.V
     .Ok(move out)
 }
 
-priv fn Edit.set_file(mut e: Edit, path: str, v: std.json.Value) -> Result<(), EngineFault> {
+fn Edit.set_file(mut e: Edit, path: str, v: std.json.Value) -> Result<(), EngineFault> {
     match move e.files.set_json(path, v) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
 }
 
@@ -418,7 +419,7 @@ priv fn Edit.set_text(mut e: Edit, path: str, move text: str) -> Result<(), Engi
     match move e.files.set_text(path, move text) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
 }
 
-priv fn Edit.remove_file(mut e: Edit, path: str) -> Result<(), EngineFault> {
+fn Edit.remove_file(mut e: Edit, path: str) -> Result<(), EngineFault> {
     match move e.files.remove(path) { .Ok(_) => .Ok(()), .Err(f) => .Err(file_fault(f)) }
 }
 
@@ -430,7 +431,7 @@ priv fn object_of(op: std.json.Value, key: str) -> Result<std.json.Value, Engine
     }
 }
 
-/// The operations about files with an ID: scripts, routes, assets, materials and kits.
+/// The operations about files with an ID: scripts, routes, assets and materials.
 priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
     let id = named(op, "id", "entity")?
     if what == "script.set" {
@@ -458,22 +459,13 @@ priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<s
         e.set_material_instance(id, object_of(op, "instance")?)?
     } else if what == "material.remove" {
         return e.remove_material(id, j_opt_str(op, "kind"))
-    } else if what == "kit.apply" {
-        e.apply_kit(id, object_of(op, "kit")?)?
-    } else if what == "kit.remove" {
-        e.remove_file("kits/${id}.json")?
-        let needed = texts_of(e.game, "requirements")?
-        if needed.contains(id) {
-            needed.retain(|name: str| -> bool { name != id })
-            set_member(mut e.game, "requirements", texts_value(needed.view_of()))
-        }
     } else {
         return .Err(EngineFault.new("unknown_operation", "unknown scene.patch operation '${what}'"))
     }
     .Ok(answer_with(what, "id", id))
 }
 
-priv fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), EngineFault> {
+fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), EngineFault> {
     let _ = check_id(id)?
     if pe_script.validate_confinement(source) is .Err(why) {
         return .Err(EngineFault.new("confinement_denied", "script '${id}': ${why.reason}"))
@@ -516,24 +508,4 @@ priv fn Edit.remove_material(mut e: Edit, id: str, kind: Option<str>) -> Result<
     let out = answer_with("material.remove", "removed", id)
     set_member(mut out, "kind", text_value(what))
     .Ok(move out)
-}
-
-/// Puts a kit into the project, with the scripts and prefabs that it brings.
-priv fn Edit.apply_kit(mut e: Edit, id: str, kit: std.json.Value) -> Result<(), EngineFault> {
-    e.set_file("kits/${id}.json", kit)?
-    let needed = texts_of(e.game, "requirements")?
-    if !needed.contains(id) {
-        needed.push(id.clone())
-        set_member(mut e.game, "requirements", texts_value(needed.view_of()))
-    }
-    if kit.get_view("scripts") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            let .Str { value } = values[i] else { return .Err(EngineFault.new("invalid_request", "script '${keys[i]}' of the kit needs a text")) }
-            e.set_script(keys[i], value.clone())?
-        }
-    }
-    if kit.get_view("prefabs") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() { let _ = e.define_prefab(keys[i], values[i].clone())? }
-    }
-    .Ok(())
 }
