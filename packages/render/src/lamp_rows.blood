@@ -1,0 +1,158 @@
+/// Rows of the light list for a level that places more lamps than the list holds. The ones that
+/// look largest from the eye shine, and the last of them dim before they leave, so none goes out at
+/// once. A lamp keeps its row for as long as it shines, which keeps its shadow maps.
+///
+/// Port of `crates/render/src/lamps/rows.rs`.
+namespace pe_render
+
+/// Rows left for the lamps that a film adds.
+pub const LAMP_FILM_ROWS: u64 = 8u64
+/// The part of the order over which a full list dims its last lamps.
+priv const ROWS_EDGE: f32 = 0.15f32
+/// How much a lamp may be off its light before the eye counts as moved. Any change to the list
+/// lights the scene anew.
+priv const ROWS_STEP: f32 = 1.0f32 / 32.0f32
+priv const NO_ROW: u32 = 0xffff_ffffu32
+
+/// A lamp with its place in an order: how small it looks, then its number.
+@derive(Copy)
+priv struct RankedLamp {
+    far: f32
+    lamp: u32
+}
+
+priv fn lamp_by_rank(a: RankedLamp, b: RankedLamp) -> Ordering {
+    let order = a.far.cmp(b.far)
+    if order != .Equal { order } else { a.lamp.cmp(b.lamp) }
+}
+
+pub struct LampRows {
+    /// The lamp in each row. Empty while all of them fit, when each has the row of its own number
+    rows: Vec<u32>
+    /// The row of each lamp
+    of: Vec<u32>
+    /// Lamps that a glowing mesh names by number. They never move
+    fixed: Vec<bool>
+    held: u64
+    /// Where the order was measured from, and how far that may be off
+    eyes: Vec<pe_math.Vec3>
+    slack: f32
+    /// Lamps that shine but found no row
+    pub waiting: u64
+    order: Vec<RankedLamp>
+    stays: Vec<bool>
+    shown: Vec<art.RadianceLight>
+}
+
+/// How far the nearest eye is.
+fn eye_distance(eyes: [pe_math.Vec3], at: pe_math.Vec3) -> f32 {
+    let least = std.f32.MAX
+    for e in eyes {
+        let far = e.distance(at)
+        if far < least { least = far }
+    }
+    least
+}
+
+fn lamp_place(l: art.RadianceLight) -> pe_math.Vec3 { pe_math.vec3(l.pos_radius[0u64], l.pos_radius[1u64], l.pos_radius[2u64]) }
+
+fn dark_lamp() -> art.RadianceLight { art.RadianceLight { pos_radius: [0.0f32; 4], color_watts: [0.0f32; 4], direction: [0.0f32; 4], cone: [0.0f32; 4] } }
+
+/// `meshes` tells of each lamp whether a mesh names it. A streamed world shares the list with the
+/// lamps of its cells, and every other scene keeps room for those of a film. The lamps share the
+/// rows as soon as they are more than that, so that the lamps of cells never go without.
+pub fn LampRows.new(meshes: [bool], streamed: bool) -> LampRows {
+    let room = if streamed { CLUSTER_MAX_LAMPS / 2u64 } else { CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS }
+    let r = LampRows { rows: [], of: [], fixed: [], held: 0u64, eyes: [], slack: 0.0f32, waiting: 0u64, order: [], stays: [], shown: [] }
+    if meshes.len() <= room { return r }
+    r.rows = Vec.filled<u32>(room, NO_ROW)
+    r.of = Vec.filled<u32>(meshes.len(), NO_ROW)
+    r.fixed = Vec.filled<bool>(meshes.len(), false)
+    for i in 0u64..room {
+        if !meshes[i] { continue }
+        r.rows[i] = i.to_u32()
+        r.of[i] = i.to_u32()
+        r.fixed[i] = true
+        r.held += 1u64
+    }
+    r
+}
+
+pub fn LampRows.shared(r: LampRows) -> bool { !r.rows.is_empty() }
+
+/// Rows that so many lamps take.
+pub fn LampRows.count(r: LampRows, lamps: u64) -> u64 { if r.shared() { r.rows.len() } else { lamps } }
+
+/// The lamp in a row.
+pub fn LampRows.lamp(r: LampRows, row: u64) -> Option<u64> {
+    if !r.shared() { return .Some(row) }
+    if r.rows[row] == NO_ROW { .None } else { .Some(r.rows[row].to_u64()) }
+}
+
+/// The row of a lamp.
+pub fn LampRows.row(r: LampRows, lamp: u64) -> Option<u64> {
+    if !r.shared() { return .Some(lamp) }
+    if r.of[lamp] == NO_ROW { .None } else { .Some(r.of[lamp].to_u64()) }
+}
+
+/// Whether one of `from` is further than the slack from all of `to`.
+priv fn strays(from: [pe_math.Vec3], to: [pe_math.Vec3], slack: f32) -> bool {
+    for a in from {
+        let near = false
+        for b in to { near = near || !(a.distance(b) > slack) }
+        if !near { return true }
+    }
+    false
+}
+
+/// Leaves in `lamps`, which holds one for each lamp of the level, what the list shows. `whole` is
+/// for a picture that stands alone: it is measured from its very eyes.
+pub fn LampRows.choose(mut r: LampRows, mut lamps: Vec<art.RadianceLight>, eyes: [pe_math.Vec3], whole: bool) {
+    if !r.shared() { return }
+    if whole || strays(eyes, r.eyes, r.slack) || strays(r.eyes, eyes, r.slack) {
+        r.eyes.clear()
+        for e in eyes { r.eyes.push(e) }
+    }
+    r.order.clear()
+    for i in 0u64..lamps.len() {
+        if r.fixed[i] || !(lamps[i].color_watts[3u64] > 0.0f32) { continue }
+        // The smaller, the larger it looks.
+        let far = eye_distance(r.eyes, lamp_place(lamps[i])) / pe_math.f32_max(lamps[i].pos_radius[3u64], 1.0e-3f32)
+        r.order.push(RankedLamp { far, lamp: i.to_u32() })
+    }
+    let room = r.rows.len() - r.held
+    r.waiting = std.u64.saturating_sub(r.order.len(), room)
+    r.slack = 0.0f32
+    if r.waiting > 0u64 {
+        r.order.sort_unstable_by({ a: RankedLamp, b: RankedLamp => lamp_by_rank(a, b) })
+        let end = r.order[room].far
+        r.order.truncate(room)
+        let least = std.f32.MAX
+        for one in r.order {
+            let i = one.lamp.to_u64()
+            least = pe_math.f32_min(least, lamps[i].pos_radius[3u64])
+            lamps[i].color_watts[3u64] *= pe_math.f32_clamp((end - one.far) / pe_math.f32_max(end * ROWS_EDGE, 1.0e-6f32), 0.0f32, 1.0f32)
+        }
+        r.slack = end * ROWS_EDGE * ROWS_STEP * least
+    }
+    r.stays.clear()
+    r.stays.append_copy(r.fixed)
+    for one in r.order { r.stays[one.lamp.to_u64()] = true }
+    for i in 0u64..r.rows.len() {
+        let lamp = r.rows[i]
+        if lamp == NO_ROW || r.stays[lamp.to_u64()] { continue }
+        r.of[lamp.to_u64()] = NO_ROW
+        r.rows[i] = NO_ROW
+    }
+    let free = 0u64
+    for one in r.order {
+        let i = one.lamp.to_u64()
+        if r.of[i] != NO_ROW { continue }
+        while r.rows[free] != NO_ROW { free += 1u64 }
+        r.rows[free] = one.lamp
+        r.of[i] = free.to_u32()
+    }
+    r.shown.clear()
+    for lamp in r.rows { r.shown.push(if lamp == NO_ROW { dark_lamp() } else { lamps[lamp.to_u64()] }) }
+    std.mem.swap(mut r.shown, mut lamps)
+}

@@ -1,0 +1,191 @@
+/// What stands around a lamp of a cell that is not live. No shadow map shows it and the scene
+/// holds no boxes of it, so each of these lamps carries a small table: how far its light goes in
+/// every direction, and how much of it gets past what stands there. A window or a door lets light
+/// out that way.
+///
+/// Port of `crates/render/src/lamps/reach.rs`.
+namespace pe_render
+
+/// Directions along each edge of a table. Matches `lamp_reach` in `sources.wgsl`.
+priv const REACH_SIDE: u64 = 16u64
+/// Rays along each edge of a direction.
+priv const REACH_RAYS: u64 = 2u64
+priv const REACH_ACROSS: u64 = REACH_SIDE * REACH_RAYS
+/// Words of a table, two directions in each.
+pub const REACH_WORDS: u64 = REACH_SIDE * REACH_SIDE / 2u64
+/// Tables that the light list has room for.
+pub const REACH_MOST: u64 = 512u64
+/// Marks a lamp with a table in the frame's shadow slots, over the number of the table and beside
+/// its shadow mode.
+pub const REACH_FLAG: u32 = 8u32 << 24u32
+/// Something smaller than the first that comes closer to a lamp than the second, in metres, is
+/// what holds it.
+priv const HOLDER: [f32; 2] = [1.0f32, 0.3f32]
+/// What ends less than this many metres above the ground stands on it, and goes on that many
+/// below. See `LampWall.rooted`.
+priv const ROOT: [f32; 2] = [0.5f32, 4.0f32]
+
+/// The inverse of a matrix, with the operations in the order that Rust's renderer has them, so
+/// that places worked out here have the same bits.
+fn undo(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let (a, b, c, d) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let (c00, c02, c03) = (c.z * d.w - d.z * c.w, b.z * d.w - d.z * b.w, b.z * c.w - c.z * b.w)
+    let (c04, c06, c07) = (c.y * d.w - d.y * c.w, b.y * d.w - d.y * b.w, b.y * c.w - c.y * b.w)
+    let (c08, c10, c11) = (c.y * d.z - d.y * c.z, b.y * d.z - d.y * b.z, b.y * c.z - c.y * b.z)
+    let (c12, c14, c15) = (c.x * d.w - d.x * c.w, b.x * d.w - d.x * b.w, b.x * c.w - c.x * b.w)
+    let (c16, c18, c19) = (c.x * d.z - d.x * c.z, b.x * d.z - d.x * b.z, b.x * c.z - c.x * b.z)
+    let (c20, c22, c23) = (c.x * d.y - d.x * c.y, b.x * d.y - d.x * b.y, b.x * c.y - c.x * b.y)
+    let x = pe_math.vec4(b.y * c00 - b.z * c04 + b.w * c08, -(a.y * c00 - a.z * c04 + a.w * c08), a.y * c02 - a.z * c06 + a.w * c10, -(a.y * c03 - a.z * c07 + a.w * c11))
+    let y = pe_math.vec4(-(b.x * c00 - b.z * c12 + b.w * c16), a.x * c00 - a.z * c12 + a.w * c16, -(a.x * c02 - a.z * c14 + a.w * c18), a.x * c03 - a.z * c15 + a.w * c19)
+    let z = pe_math.vec4(b.x * c04 - b.y * c12 + b.w * c20, -(a.x * c04 - a.y * c12 + a.w * c20), a.x * c06 - a.y * c14 + a.w * c22, -(a.x * c07 - a.y * c15 + a.w * c23))
+    let w = pe_math.vec4(-(b.x * c08 - b.y * c16 + b.z * c20), a.x * c08 - a.y * c16 + a.z * c20, -(a.x * c10 - a.y * c18 + a.z * c22), a.x * c11 - a.y * c19 + a.z * c23)
+    let share = 1.0f32 / (a.x * x.x + a.y * y.x + a.z * z.x + a.w * w.x)
+    pe_math.Mat4.from_cols(x.scale(share), y.scale(share), z.scale(share), w.scale(share))
+}
+
+fn finite_matrix(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+/// A box that lets no light through, wherever it is turned.
+@derive(Copy)
+pub struct LampWall {
+    /// From its own axes into metres of the cell, and back
+    place: pe_math.Mat4
+    into: pe_math.Mat4
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    middle: pe_math.Vec3
+    radius: f32
+    /// Its longest way through, without what `rooted` adds
+    size: f32
+    /// The height of its lower end, if it goes on below the ground
+    foot: Option<f32>
+}
+
+/// Nothing without a size or a place.
+pub fn LampWall.new(place: pe_math.Mat4, lo: pe_math.Vec3, hi: pe_math.Vec3) -> Option<LampWall> {
+    let into = undo(place)
+    let middle = place.transform_point3(lo.add(hi).scale(0.5f32))
+    let radius = 0.0f32
+    for k in 0u32..8u32 {
+        let corner = pe_math.vec3(
+            if k & 1u32 == 0u32 { lo.x } else { hi.x },
+            if k & 2u32 == 0u32 { lo.y } else { hi.y },
+            if k & 4u32 == 0u32 { lo.z } else { hi.z },
+        )
+        radius = std.f32.max(radius, place.transform_point3(corner).distance(middle))
+    }
+    if !finite_matrix(into) || !std.f32.is_finite(radius) || radius <= 0.0f32 { return .None }
+    .Some(LampWall { place, into, lo, hi, middle, radius, size: radius * 2.0f32, foot: .None })
+}
+
+/// Where a lamp's wall wants to know how high the ground is.
+pub fn LampWall.spot(w: LampWall) -> [f32; 2] { [w.middle.x, w.middle.z] }
+
+/// The same one going on below the ground if it stands on it. `ground` is the height at `spot`. A
+/// table has few directions, and the ones just below a foot would let light out all around a house.
+pub fn LampWall.rooted(w: LampWall, ground: f32) -> LampWall {
+    let axes = [w.place.transform_vector3(pe_math.Vec3.unit_x()), w.place.transform_vector3(pe_math.Vec3.unit_y()), w.place.transform_vector3(pe_math.Vec3.unit_z())]
+    let k = 0u64
+    while k < 3u64 && !(std.f32.abs(axes[k].y) > 0.95f32 * axes[k].length()) { k += 1u64 }
+    if k == 3u64 { return w }
+    let (lo, hi) = (w.lo.to_array(), w.hi.to_array())
+    let foot = w.middle.y - std.f32.abs(axes[k].y) * (hi[k] - lo[k]) * 0.5f32
+    if foot - ground > ROOT[0u64] { return w }
+    let more = ROOT[1u64] / axes[k].length()
+    if axes[k].y > 0.0f32 { lo[k] -= more } else { hi[k] += more }
+    let .Some(longer) = LampWall.new(w.place, pe_math.Vec3.from_array(lo), pe_math.Vec3.from_array(hi)) else { return w }
+    longer.size = w.size
+    longer.foot = .Some(foot)
+    longer
+}
+
+/// How far a ray of length 1 goes until it meets this from outside.
+pub fn LampWall.meets(w: LampWall, at: pe_math.Vec3, d: pe_math.Vec3) -> Option<f32> {
+    let (start, turned) = (w.into.transform_point3(at), w.into.transform_vector3(d))
+    let inv = pe_math.vec3(slab_inverse(turned.x), slab_inverse(turned.y), slab_inverse(turned.z))
+    let (a, b) = (w.lo.sub(start).mul(inv), w.hi.sub(start).mul(inv))
+    let (near, end) = (a.min(b).max_element(), a.max(b).min_element())
+    if near > 0.0f32 && end >= near { .Some(near) } else { .None }
+}
+
+@inline
+priv fn slab_inverse(v: f32) -> f32 { if std.f32.abs(v) < 1.0e-9f32 { 1.0e9f32 } else { 1.0f32 / v } }
+
+/// How far light goes along a direction until it meets this. Below the foot that is how far the
+/// foot itself is, the last thing in front of it.
+priv fn LampWall.stops(w: LampWall, at: pe_math.Vec3, d: pe_math.Vec3) -> Option<f32> {
+    let .Some(near) = w.meets(at, d) else { return .None }
+    let met = at.add(d.scale(near))
+    if w.foot is .Some(y) && met.y < y { return .Some(pe_math.f32_min(pe_math.vec3(met.x, y, met.z).distance(at), near)) }
+    .Some(near)
+}
+
+/// Whether it can stand in the way of a lamp there.
+priv fn LampWall.blocks(w: LampWall, at: pe_math.Vec3, reach: f32) -> bool {
+    if w.middle.distance(at) - w.radius >= reach { return false }
+    let own = w.into.transform_point3(at)
+    let nearest = own.max(w.lo).min(w.hi)
+    // A lamp inside a box shows that the box is hollow.
+    if nearest.x == own.x && nearest.y == own.y && nearest.z == own.z { return false }
+    w.size > HOLDER[0u64] || w.place.transform_point3(nearest).distance(at) > HOLDER[1u64]
+}
+
+/// The direction in the middle of a ray's part of the table.
+priv fn reach_direction(i: u64, j: u64) -> pe_math.Vec3 {
+    let x = (i.to_f32() + 0.5f32) / REACH_ACROSS.to_f32() * 2.0f32 - 1.0f32
+    let z = (j.to_f32() + 0.5f32) / REACH_ACROSS.to_f32() * 2.0f32 - 1.0f32
+    let up = 1.0f32 - std.f32.abs(x) - std.f32.abs(z)
+    let fold = pe_math.f32_max(-up, 0.0f32)
+    pe_math.vec3(x - std.f32.copysign(fold, x), up, z - std.f32.copysign(fold, z)).normalize()
+}
+
+/// The directions of all tables, and room to work one out.
+pub struct ReachRays {
+    priv rays: Vec<pe_math.Vec3>
+    priv met: Vec<f32>
+}
+
+pub fn ReachRays.new() -> ReachRays {
+    let rays = Vec.with_capacity<pe_math.Vec3>(REACH_ACROSS * REACH_ACROSS)
+    for j in 0u64..REACH_ACROSS { for i in 0u64..REACH_ACROSS { rays.push(reach_direction(i, j)) } }
+    ReachRays { rays: move rays, met: [] }
+}
+
+/// Adds the table of a lamp to `out`. Tells whether there is one: nothing may stand within its reach.
+pub fn ReachRays.table(mut r: ReachRays, at: pe_math.Vec3, reach: f32, walls: [LampWall], mut out: Vec<u32>) -> bool {
+    let count = r.rays.len()
+    r.met.clear()
+    for _ in 0u64..count { r.met.push(reach) }
+    for k in 0u64..walls.len() {
+        let wall = walls[k]
+        if !wall.blocks(at, reach) { continue }
+        let to = wall.middle.sub(at)
+        let far = to.length()
+        // Cosine of the angle under which it is seen.
+        let share = wall.radius / far
+        let edge = if far > wall.radius { std.f32.sqrt(1.0f32 - share * share) * far } else { std.f32.MIN }
+        for i in 0u64..count {
+            let d = r.rays[i]
+            if !(d.dot(to) >= edge) { continue }
+            if wall.stops(at, d) is .Some(near) { r.met[i] = pe_math.f32_min(r.met[i], near) }
+        }
+    }
+    let clear = true
+    for i in 0u64..count { clear = clear && r.met[i] >= reach }
+    if clear { return false }
+    let word = 0u32
+    for i in 0u64..REACH_SIDE * REACH_SIDE {
+        let (first, open) = (reach, 0u32)
+        for k in 0u64..REACH_RAYS * REACH_RAYS {
+            let t = r.met[(i / REACH_SIDE * REACH_RAYS + k / REACH_RAYS) * REACH_ACROSS + i % REACH_SIDE * REACH_RAYS + k % REACH_RAYS]
+            first = pe_math.f32_min(first, t)
+            if t >= reach { open += 1u32 }
+        }
+        let share = open.to_f32() / (REACH_RAYS * REACH_RAYS).to_f32()
+        let packed = (first / reach * 255.0f32).to_u32() | (share * 255.0f32).to_u32() << 8u32
+        if i % 2u64 == 0u64 { word = packed } else { out.push(word | packed << 16u32) }
+    }
+    true
+}
