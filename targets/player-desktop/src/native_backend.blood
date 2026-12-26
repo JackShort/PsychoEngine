@@ -97,7 +97,7 @@ pub fn MetalSceneRenderReport.empty(gpu_backend: str, gpu_adapter: str) -> Metal
 /// What the renderer makes use of where a card has it.
 priv const WANTED: u32 = pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY | pe.ffi.wgpu.FEAT_BC | pe.ffi.wgpu.FEAT_ASTC | pe.ffi.wgpu.FEAT_ETC2
 
-/// Native GPU execution context wrapping real `pe.ffi.wgpu` + live macOS Metal VRAM telemetry.
+/// Native GPU execution context wrapping real `pe.ffi.wgpu`, with what the driver says about the card's memory.
 pub struct NativeGpuBackend {
     pub width: u32
     pub height: u32
@@ -129,12 +129,6 @@ pub fn NativeGpuBackend.open_headless(
 ) -> NativeGpuBackend needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     pe.ffi.wgpu.elevate_pipeline_compiler_thread()
 
-    let probed = pe.ffi.wgpu.probe_macos_metal_vram()
-    let card_memory: Option<pe.ffi.wgpu.PeWgpuCardMemory> = match probed {
-        .Some(m) => .Some(pe.ffi.wgpu.apply_pretend_memory(m, pretend_vram_mib))
-        .None => .None
-    }
-
     let has_native = pe.ffi.wgpu.WgpuRaw.has_native_backend() != 0u32
     let wgpu_ctx: u64 = if has_native {
         let empty_dxc: [u8; 0] = []
@@ -153,6 +147,7 @@ pub fn NativeGpuBackend.open_headless(
     } else {
         0u64
     }
+    let card_memory = read_card_memory(wgpu_ctx, pretend_vram_mib)
 
     let gpu_backend = "software-fallback"
     let gpu_adapter = "none"
@@ -201,11 +196,6 @@ pub fn NativeGpuBackend.open_surface(
     if pe.ffi.wgpu.WgpuRaw.has_native_backend() == 0u32 {
         return .Err("wgpu backend not compiled in; cannot open live GPU surface")
     }
-    let probed = pe.ffi.wgpu.probe_macos_metal_vram()
-    let card_memory: Option<pe.ffi.wgpu.PeWgpuCardMemory> = match probed {
-        .Some(m) => .Some(pe.ffi.wgpu.apply_pretend_memory(m, pretend_vram_mib))
-        .None => .None
-    }
     let empty_dxc: [u8; 0] = []
     let wgpu_ctx = pe.ffi.wgpu.WgpuRaw.context_create(
         pe.ffi.wgpu.BACKEND_ALL,
@@ -222,6 +212,7 @@ pub fn NativeGpuBackend.open_surface(
     if wgpu_ctx == 0u64 {
         return .Err("wgpu failed to create surface GPU context")
     }
+    let card_memory = read_card_memory(wgpu_ctx, pretend_vram_mib)
 
     let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
         backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
