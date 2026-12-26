@@ -17,6 +17,8 @@ use wgpu::{Buffer, BufferUsages as B, Device, Queue};
 use world::{Project, Visual, visual::{Form, placement}};
 #[path = "visual_planes.rs"]
 mod planes;
+#[path = "visual_billboard.rs"]
+mod billboard;
 #[path = "visual_demand.rs"]
 mod demand;
 #[path = "visual_samples.rs"]
@@ -2309,6 +2311,14 @@ impl Planner {
         lookup: impl Fn(&str) -> Option<world::Presentation> + Sync,
     ) {
         let sight = sight.into();
+        let facing = billboard::Facing::from_view(sight.first());
+        let lookup = |id: &str| {
+            let mut pose = lookup(id)?;
+            if pose.visible && let Some(b) = pose.billboard {
+                facing.place(&mut pose, b);
+            }
+            Some(pose)
+        };
         #[cfg(any(test, feature = "path-tracer"))]
         {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);

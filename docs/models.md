@@ -96,6 +96,22 @@ return {actors:{flame:{sortOffset:-0.5}}}
 
 The offset of a script adds to that of the scene. To keep a group in one order while its members move or grow, give each the difference between the distance that it should count as and the distance of its centre. Opaque pieces, shadows and particles ignore it.
 
+### Camera-facing mesh cards
+
+Set `billboard` on an actor to face its local XY plane toward the view. The renderer turns the model after interpolating the camera and actor. A camera move costs no script edits. The simulated transform, physics, attachments and saved position stay in world space. Send `billboard: null` to draw with the actor’s rotation again. For stereo, both eyes share the first view’s orientation.
+
+```js
+// A unit card from Y=0 to 1 with the foot of the cloud one fifth of the way up
+return {actors:{cloud:{
+  translation:[3,0,-4],scale:[10,10,10],
+  billboard:{anchor:0.2,roll:0.08,clearance:2,sortCenter:0.5,sortClearance:2}
+}}}
+```
+
+All fields are optional. An empty object centres the local origin at the actor’s position. `roll` turns about the viewing axis in radians. `anchor` places that local Y coordinate at the attachment. `clearance` pulls the card toward the camera to clear that many vertical metres. The renderer caps the pull near the horizon and at 45% of the eye distance, and scales perspective cards to preserve their apparent size. These fields default to zero.
+
+For a translucent card whose centre moves as it expands, set `sortClearance` to sort about the attachment with that much clearance. Give `sortCenter` the local Y of the mesh centre (default 0). `sortOffset` still applies. Omit `sortClearance` to sort about the actual centre. Anchor, centre and roll range from −100 to 100. Both clearances range from 0 to 10,000 metres.
+
 ## Import local and licensed assets
 
 Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX, OBJ, USD layer or USDZ package, or a ZIP containing a model and its dependent files. [Import formats](import-formats.md) lists what OBJ, USD, Draco and meshopt compressed glTF and the other additional formats support. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
