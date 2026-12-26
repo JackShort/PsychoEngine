@@ -1,0 +1,82 @@
+/// Bodies in the water of a plugin. `physics_scenes_tests.blood` in `packages/engine` compares such
+/// worlds with `main`; here is what they cannot ask.
+namespace world
+
+/// Water up to a height of 10 m that stands for 1.5 seconds and then flows. `broken` makes it no
+/// surface at all from there on.
+priv struct LateCurrent { broken: bool }
+
+impl pe_plugin.WaterField for LateCurrent {
+    fn sample(f: LateCurrent, _point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let out = pe_plugin.WaterSurfaceSample.default()
+        out.height = 10.0f32
+        if seconds > 1.5f32 {
+            out.velocity = pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+            if f.broken { out.normal = pe_math.Vec3.unit_y().neg() }
+        }
+        .Some(out)
+    }
+}
+
+/// Twenty balls that hang still in the air without gravity, and one that the water lifts.
+priv fn calm_world() -> Physics needs { std.test.Asserts } {
+    let still = PhysicsConfig.default()
+    still.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let .Ok(w) = Physics.new(move still) else { assert false; return Physics.default() }
+    let ball = Body.default()
+    ball.kind = .Dynamic
+    ball.shape = .Sphere { radius: 0.4f32 }
+    for i in 0u64..20u64 {
+        assert w.insert("ball${i}", ball, [i.to_f32() * 2.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    ball.buoyancy = 1.0f32
+    assert w.insert("floats", ball, [0.0f32, 5.0f32, 20.0f32], IDENTITY_QUAT) is .Ok(_)
+    w
+}
+
+test "what floats in the water of a plugin is asked every tick, the rest is left out" {
+    let w = calm_world()
+    let ground = Terrain.default()
+    let water = LateCurrent { broken: false }
+    let partly: u64 = 0u64
+    for tick in 1u32..=120u32 {
+        let all = w.clone_physics()
+        if w.has_sleep_groups {
+            partly += 1u64
+            assert w.sleep_groups.active_bodies.len() == 1u64
+        }
+        assert w.step_at_with_water(ground, 0.0f32, tick, water) is .Ok(_)
+        assert all.step_at_with_water(ground, 0.0f32, tick, water) is .Ok(_)
+        assert w.digest_u64() == all.digest_u64()
+        let .Some(p) = w.pose("floats") else { assert false; return }
+        // It sleeps in still water, and the current takes it along
+        if tick == 90u32 { assert p.sleeping && p.velocity[0u64] == 0.0f32 }
+        if tick == 91u32 { assert !p.sleeping && p.velocity[0u64] > 0.0f32 }
+    }
+    assert partly > 20u64
+    assert w.pose("ball7") is .Some(b) && b.sleeping
+}
+
+test "water that is no surface stops the tick and changes nothing" {
+    let w = calm_world()
+    let ground = Terrain.default()
+    let water = LateCurrent { broken: true }
+    for tick in 1u32..=90u32 { assert w.step_at_with_water(ground, 0.0f32, tick, water) is .Ok(_) }
+    let before = w.digest_u64()
+    assert w.step_at_with_water(ground, 0.0f32, 91u32, water) == .Err("native WaterField returned invalid surface sample")
+    assert w.digest_u64() == before
+    // A body that does not float asks for no water
+    let dry = calm_world()
+    assert dry.apply("floats", .Enabled { enabled: false }) is .Ok(_)
+    assert dry.step_at_with_water(ground, 0.0f32, 91u32, water) is .Ok(_)
+}
+
+test "the state names the tick only as long as a plugin has water" {
+    let w = calm_world()
+    let ground = Terrain.default()
+    assert w.step_at_with_water(ground, 0.0f32, 0u32, LateCurrent { broken: false }) == .Err("Physics step must end at a positive tick")
+    assert w.step_at_with_water(ground, 0.0f32, 7u32, LateCurrent { broken: false }) is .Ok(_)
+    assert w.snapshot_json().contains(",\"waterTick\":7,")
+    assert w.step_at(ground, 0.0f32, 8u32) is .Ok(_)
+    assert !w.snapshot_json().contains("waterTick")
+}

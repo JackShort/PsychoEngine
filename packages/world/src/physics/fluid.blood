@@ -1,7 +1,10 @@
-/// Hydrostatic buoyancy and current drag calling `pe_plugin.WaterField` —
-/// 1:1 port of `crates/world/src/physics/fluid.rs`.
+/// Lift and drag in the water of a plugin, as in `crates/world/src/physics/fluid.rs`. It samples the
+/// volume under the surface and where its middle lies, which also turns a hull upright. A body that
+/// floats takes this in every substep, in place of gravity and the ground's own water.
 namespace world
 
+/// Pushes per unit of mass. Each part is summed first, so the order of the two sides of a hull does
+/// not move the body twice.
 priv struct FluidForces {
     pub lift: f64
     pub drag: f64
@@ -53,135 +56,248 @@ priv fn FluidForces.add(
     f.resistance = dmat3_add(f.resistance, dmat3_scale(diff, drag))
 }
 
-priv fn fluid_waterline<W: pe_plugin.WaterField>(
-    field: W,
-    terrain: Terrain,
-    origin: pe_math.DVec3,
-    offset: pe_math.DVec3,
-    seconds: f32,
-) -> Option<pe_plugin.WaterSurfaceSample> {
-    let p = origin.add(offset).as_vec3()
-    let .Some(s) = pe_plugin.WaterField.sample(field, p, seconds) else { return .None }
-    if s.is_waterfall { return .None }
-    let n = pe_plugin.validate_water_sample(s) catch { _ => return .None }
-    s.normal = n
-    if terrain.ground(p.x, p.z) is .Some(h) {
-        if h >= s.height { return .None }
-    }
-    .Some(s)
+/// A body while the forces of the water on it are gathered.
+priv struct Vessel {
+    origin: pe_math.DVec3
+    q: pe_math.DQuat
+    /// From the origin to the centre of mass
+    com: pe_math.DVec3
+    gravity: pe_math.DVec3
+    buoyancy: f64
+    seconds: f32
+    /// It floats in a room below the ground, which does not cover it.
+    below: bool
+    saw_waterfall: bool
+    forces: FluidForces
 }
 
-priv fn fluid_column<W: pe_plugin.WaterField>(
-    field: W,
-    terrain: Terrain,
-    origin: pe_math.DVec3,
-    com_world: pe_math.DVec3,
-    gravity: pe_math.DVec3,
-    buoyancy: f64,
-    seconds: f32,
-    offset: pe_math.DVec3,
-    extent: pe_math.DVec3,
-    weight: f64,
-    mut forces: FluidForces,
+priv fn checked_normal(s: pe_plugin.WaterSurfaceSample) -> Result<pe_math.Vec3, str> {
+    let n = pe_plugin.validate_water_sample(s) catch { _ => return .Err("native WaterField returned invalid surface sample") }
+    .Ok(n)
+}
+
+/// The surface above or below a point of the body. None where no water stands.
+priv fn Vessel.waterline<W: pe_plugin.WaterField>(
+    mut v: Vessel, field: W, terrain: Terrain, offset: pe_math.DVec3,
+) -> Result<Option<pe_plugin.WaterSurfaceSample>, str> {
+    let p = v.origin.add(offset).as_vec3()
+    let .Some(s) = pe_plugin.WaterField.sample(field, p, v.seconds) else { return .Ok(.None) }
+    if s.is_waterfall {
+        v.saw_waterfall = true
+        return .Ok(.None)
+    }
+    s.normal = checked_normal(s)?
+    if !v.below {
+        if terrain.ground(p.x, p.z) is .Some(h) {
+            if h >= s.height { return .Ok(.None) }
+        }
+    }
+    .Ok(.Some(s))
+}
+
+priv fn Vessel.contribute<W: pe_plugin.WaterField>(
+    mut v: Vessel, field: W, s: pe_plugin.WaterSurfaceSample, weight: f64, offset: pe_math.DVec3,
 ) {
-    let .Some(s) = fluid_waterline(field, terrain, origin, offset, seconds) else { return }
+    if weight > 0.0 && !pe_plugin.WaterField.is_clipped(field, v.origin.add(offset).as_vec3()) {
+        v.forces.add(s, weight, offset.sub(v.com), v.gravity, v.buoyancy)
+    }
+}
+
+/// How far the surface lies above a point of the body, along its normal.
+priv fn Vessel.depth(v: Vessel, s: pe_plugin.WaterSurfaceSample, n: pe_math.DVec3, offset: pe_math.DVec3) -> f64 {
+    (s.height.to_f64() - v.origin.y - offset.y) * n.y
+}
+
+priv fn Vessel.sphere<W: pe_plugin.WaterField>(mut v: Vessel, field: W, terrain: Terrain, r: f64) -> Result<(), str> {
+    let .Some(s) = v.waterline(field, terrain, pe_math.DVec3.zero())? else { return .Ok(()) }
     let n = s.normal.as_dvec3()
-    let d = (s.height.to_f64() - origin.y - offset.y) * n.y
+    let d = pe_math.f64_clamp((s.height.to_f64() - v.origin.y) * n.y, -r, r)
+    let f = (d + r) / (2.0 * r)
+    // The part of a ball below a plane
+    let volume = f * f * (3.0 - 2.0 * f)
+    let center = -0.75 * (r - d) * (r - d) / (2.0 * r - d)
+    v.contribute(field, s, volume, n.scale(center))
+    .Ok(())
+}
+
+priv fn Vessel.column<W: pe_plugin.WaterField>(
+    mut v: Vessel, field: W, terrain: Terrain, offset: pe_math.DVec3, extent: pe_math.DVec3, weight: f64,
+) -> Result<(), str> {
+    let .Some(s) = v.waterline(field, terrain, offset)? else { return .Ok(()) }
+    let n = s.normal.as_dvec3()
+    let d = v.depth(s, n, offset)
     let proj = extent.dot(n)
     let frac = pe_math.f64_clamp(0.5 + 0.5 * d / pe_math.f64_max(std.f64.abs(proj), 1.0e-10), 0.0, 1.0)
     let center = offset.sub(extent.scale(dvec3_signum(proj) * (1.0 - frac)))
-    if weight * frac > 0.0 && !pe_plugin.WaterField.is_clipped(field, origin.add(center).as_vec3()) {
-        forces.add(s, weight * frac, center.sub(com_world), gravity, buoyancy)
-    }
+    v.contribute(field, s, weight * frac, center)
+    .Ok(())
 }
 
-/// Applies one substep of hydrostatic buoyancy & drag from a `pe_plugin.WaterField` to a rigid body.
-pub fn rigid_water_kick<W: pe_plugin.WaterField>(
+priv fn Vessel.hull<W: pe_plugin.WaterField>(mut v: Vessel, field: W, terrain: Terrain, h: pe_math.DVec3) -> Result<(), str> {
+    let basis = pe_math.DMat3.from_quat(v.q)
+    let row = dmat3_row(basis, 1u64).abs()
+    let up: u64 = if row.x >= row.y && row.x >= row.z {
+        0u64
+    } else if row.y >= row.z {
+        1u64
+    } else {
+        2u64
+    }
+    let axes: [pe_math.DVec3; 3] = [
+        basis.x_axis.scale(h.x),
+        basis.y_axis.scale(h.y),
+        basis.z_axis.scale(h.z),
+    ]
+    let across = axes[(up + 1u64) % 3u64]
+    let along = axes[(up + 2u64) % 3u64]
+    let at: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834]
+    let weights: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0]
+    for i in 0u64..3u64 {
+        for k in 0u64..3u64 {
+            let offset = across.scale(at[i]).add(along.scale(at[k]))
+            v.column(field, terrain, offset, axes[up], weights[i] * weights[k])?
+        }
+    }
+    .Ok(())
+}
+
+/// The part of a disk across a capsule that is under water, and the middle of that part.
+priv fn Vessel.section<W: pe_plugin.WaterField>(
+    mut v: Vessel, field: W, terrain: Terrain, axis: pe_math.DVec3, offset: pe_math.DVec3, r: f64, weight: f64,
+) -> Result<(), str> {
+    let .Some(s) = v.waterline(field, terrain, offset)? else { return .Ok(()) }
+    let n = s.normal.as_dvec3()
+    let radial = n.sub(axis.scale(axis.dot(n)))
+    let d = v.depth(s, n, offset)
+    let t = pe_math.f64_clamp(d / pe_math.f64_max(r * radial.length(), 1.0e-10), -1.0, 1.0)
+    if t <= -1.0 { return .Ok(()) }
+    if t >= 1.0 {
+        v.contribute(field, s, weight, offset)
+        return .Ok(())
+    }
+    let c = std.f64.sqrt(1.0 - t * t)
+    let area = pe_math.libm_atan2(c, -t) + t * c
+    let center = pe_math.f64_min(2.0 * r * c * c * c / (3.0 * pe_math.f64_max(area, 1.0e-12)), r)
+    v.contribute(field, s, weight * area / 3.141592653589793, offset.sub(radial.normalize_or_zero().scale(center)))
+    .Ok(())
+}
+
+priv fn Vessel.capsule<W: pe_plugin.WaterField>(mut v: Vessel, field: W, terrain: Terrain, r: f64, h: f64) -> Result<(), str> {
+    if h < 1.0e-7 { return v.sphere(field, terrain, r) }
+    let q = v.q
+    let axis = q.mul_vec3(pe_math.DVec3.unit_y())
+    if std.f64.abs(axis.y) > 0.75 {
+        // A stack of flat disks would take an almost level surface in steps. Columns through the
+        // rounded ends do not.
+        let span = r * std.f64.sqrt(2.0 / 3.0)
+        let extent = h + r / std.f64.sqrt(3.0)
+        let weight = (h + r) + 3.0 * extent
+        v.column(field, terrain, pe_math.DVec3.zero(), axis.scale(h + r), (h + r) / weight)?
+        let sides: [pe_math.DVec3; 4] = [
+            pe_math.DVec3.unit_x(), pe_math.DVec3.unit_x().neg(), pe_math.DVec3.unit_z(), pe_math.DVec3.unit_z().neg(),
+        ]
+        for i in 0u64..4u64 {
+            v.column(field, terrain, q.mul_vec3(sides[i]).scale(span), axis.scale(extent), 0.75 * extent / weight)?
+        }
+        return .Ok(())
+    }
+    // Divided by pi * r * r
+    let volume = 2.0 * h + 4.0 * r / 3.0
+    let at: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834]
+    let weights: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0]
+    for i in 0u64..3u64 {
+        v.section(field, terrain, axis, axis.scale(at[i] * h), r, weights[i] * h / volume)?
+    }
+    let caps: [f64; 2] = [0.5 - 0.5 / std.f64.sqrt(3.0), 0.5 + 0.5 / std.f64.sqrt(3.0)]
+    let signs: [f64; 2] = [-1.0, 1.0]
+    for i in 0u64..2u64 {
+        let t = caps[i]
+        let radial = 1.0 - t * t
+        for k in 0u64..2u64 {
+            v.section(
+                field, terrain, axis, axis.scale((h + t * r) * signs[k]), r * std.f64.sqrt(radial), 0.5 * radial * r / volume,
+            )?
+        }
+    }
+    .Ok(())
+}
+
+/// A substep of gravity, forces and the water of a plugin for a dynamic body with `buoyancy`.
+/// `seconds` is the time in the middle of the substep.
+fn Rigid.kick_in_water<W: pe_plugin.WaterField>(
     mut r: Rigid,
-    gravity_in: pe_math.DVec3,
+    entries: [BodyEntry],
+    world_gravity: pe_math.DVec3,
     terrain: Terrain,
     field: W,
     seconds: f32,
     dt: f64,
-) {
-    if !r.enabled || !r.is_dynamic() || r.buoyancy <= 0.0f32 { return }
-    let gravity = gravity_in.scale(r.gravity_scale.to_f64())
+) -> Result<(), str> {
+    let i = r.entry_idx.to_u64()
+    let gravity = world_gravity.scale(r.gravity_scale.to_f64())
     let origin = r.origin()
-    let com_world = r.q.mul_vec3(r.com)
-    let buoy = r.buoyancy.to_f64()
-    let forces = FluidForces.zero()
-
-    match r.shape {
-        .Sphere { radius } => {
-            let rad = radius.to_f64()
-            if fluid_waterline(field, terrain, origin, pe_math.DVec3.zero(), seconds) is .Some(s) {
-                let n = s.normal.as_dvec3()
-                let d = pe_math.f64_clamp((s.height.to_f64() - origin.y) * n.y, -rad, rad)
-                let f = (d + rad) / (2.0 * rad)
-                let vol = f * f * (3.0 - 2.0 * f)
-                let center = -0.75 * (rad - d) * (rad - d) / (2.0 * rad - d)
-                let off = n.scale(center)
-                if vol > 0.0 && !pe_plugin.WaterField.is_clipped(field, origin.add(off).as_vec3()) {
-                    forces.add(s, vol, off.sub(com_world), gravity, buoy)
-                }
-            }
-        }
-        .Box { half_extents } => {
-            let h = vec3_d(half_extents)
-            let basis = pe_math.DMat3.from_quat(r.q)
-            let row1 = dmat3_row(basis, 1u64).abs()
-            let up: u64 = if row1.x >= row1.y && row1.x >= row1.z {
-                0u64
-            } else if row1.y >= row1.z {
-                1u64
-            } else {
-                2u64
-            }
-            let axes: [pe_math.DVec3; 3] = [
-                basis.x_axis.scale(h.x),
-                basis.y_axis.scale(h.y),
-                basis.z_axis.scale(h.z),
-            ]
-            let u = axes[(up + 1u64) % 3u64]
-            let v = axes[(up + 2u64) % 3u64]
-            let g_pt: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834]
-            let g_wt: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0]
-            for ix in 0u64..3u64 {
-                for iy in 0u64..3u64 {
-                    let off = u.scale(g_pt[ix]).add(v.scale(g_pt[iy]))
-                    fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, off, axes[up], g_wt[ix] * g_wt[iy], mut forces)
-                }
-            }
-        }
-        .Capsule { radius, half_height } => {
-            let rad = radius.to_f64()
-            let hh = half_height.to_f64()
-            let axis = r.q.mul_vec3(pe_math.DVec3.unit_y())
-            let span = rad * std.f64.sqrt(2.0 / 3.0)
-            let extent = hh + rad / std.f64.sqrt(3.0)
-            let weight = (hh + rad) + 3.0 * extent
-            fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, pe_math.DVec3.zero(), axis.scale(hh + rad), (hh + rad) / weight, mut forces)
-            let lats: [pe_math.DVec3; 4] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_x().neg(), pe_math.DVec3.unit_z(), pe_math.DVec3.unit_z().neg()]
-            for li in 0u64..4u64 {
-                fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, r.q.mul_vec3(lats[li]).scale(span), axis.scale(extent), 0.75 * extent / weight, mut forces)
-            }
-        }
+    let below = if terrain.has_holes() {
+        let b = rigid_bounds(entries, r)
+        origin.y + (b.max.y - b.min.y) * 0.25 < terrain.height(origin.x.to_f32(), origin.z.to_f32()).to_f64()
+    } else {
+        false
+    }
+    let v = Vessel {
+        origin: origin
+        q: r.q
+        com: r.q.mul_vec3(r.com)
+        gravity: gravity
+        buoyancy: r.buoyancy.to_f64()
+        seconds: seconds
+        below: below
+        saw_waterfall: false
+        forces: FluidForces.zero()
+    }
+    match entries[i].body.shape {
+        .Sphere { radius } => { v.sphere(field, terrain, radius.to_f64())? }
+        .Box { half_extents } => { v.hull(field, terrain, vec3_d(half_extents))? }
+        .Capsule { radius, half_height } => { v.capsule(field, terrain, radius.to_f64(), half_height.to_f64())? }
         .Mesh { .. } => {}
     }
 
+    // A falling sheet pushes, but it lifts nothing
+    let place = origin.as_vec3()
+    let sheet = pe_plugin.WaterField.waterfall(field, place)
+    if sheet is .Some(_) || v.saw_waterfall {
+        if pe_plugin.WaterField.sample(field, place, seconds) is .Some(here) {
+            if here.is_waterfall {
+                let fall = if sheet is .Some(s) { s } else { here }
+                let _ = checked_normal(fall)?
+                v.forces.add(fall, 1.0, v.com.neg(), gravity, 0.0)
+            }
+        }
+    }
+
+    // Waves come and go under a body that lies on something, but one that only hangs on joints
+    // follows them. As long as its lift stays the same, the joints hold it, also against more than
+    // its weight.
+    let hangs = entries[i].pose.sleeping && !entries[i].pose.grounded
+    let held = (!r.sleeping || hangs) && r.sleeps_on(v.forces.lift)
     if r.sleeping {
-        if forces.lift <= 1.00001 && forces.flow.length_squared() < 0.0001 && forces.moment.length_squared() < 0.0001 {
-            return
+        if (held || v.forces.lift <= 1.00001) && v.forces.flow.length_squared() < 0.0001
+            && v.forces.moment.length_squared() < 0.0001
+        {
+            return .Ok(())
         }
         r.wake()
     }
-    let accel = gravity.scale(1.0 - forces.lift).add(r.force.scale(r.mass_inv)).add(forces.flow).sub(r.w.cross(forces.arm))
-    let inv_ld = 1.0 / (1.0 + dt * (r.linear_damping.to_f64() + forces.drag))
-    r.v = r.v.add(accel.scale(dt)).scale(inv_ld)
+    let accel = gravity.scale(1.0 - v.forces.lift).add(r.force.scale(r.mass_inv)).add(v.forces.flow).sub(r.w.cross(v.forces.arm))
+    r.v = braked(r.v.add(accel.scale(dt)), r.linear_damping.to_f64() + v.forces.drag, dt)
     if !dvec3_is_zero(r.moments) {
-        let torque = r.torque.add(forces.moment.sub(forces.arm.cross(r.v)).scale(1.0 / r.mass_inv))
-        let sc = 1.0 + dt * (r.angular_damping.to_f64() + 0.4 * forces.drag)
-        let res = dmat3_add(dmat3_scale(pe_math.DMat3.identity(), sc), dmat3_scale(r.inverse.mul_mat3(forces.resistance), dt / r.mass_inv))
-        r.w = dmat3_inverse(res).mul_vec3(r.w.add(r.inverse.mul_vec3(torque).scale(dt)))
+        // Divided, not multiplied by one over it: the last bit depends on it
+        let m = v.forces.moment.sub(v.forces.arm.cross(r.v))
+        let torque = r.torque.add(pe_math.DVec3 { x: m.x / r.mass_inv, y: m.y / r.mass_inv, z: m.z / r.mass_inv })
+        let still = 1.0 + dt * (r.angular_damping.to_f64() + 0.4 * v.forces.drag)
+        let resistance = dmat3_add(
+            dmat3_scale(pe_math.DMat3.identity(), still),
+            dmat3_scale(r.inverse.mul_mat3(v.forces.resistance), dt / r.mass_inv),
+        )
+        r.w = dmat3_inverse(resistance).mul_vec3(r.w.add(r.inverse.mul_vec3(torque).scale(dt)))
     }
+    r.check_state_in(entries)
 }

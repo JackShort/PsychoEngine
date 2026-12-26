@@ -214,7 +214,7 @@ pub fn Rigid.stop_edge(mut r: Rigid) {
 
 @deterministic
 @inline
-priv fn braked(v: pe_math.DVec3, damping: f64, dt: f64) -> pe_math.DVec3 {
+fn braked(v: pe_math.DVec3, damping: f64, dt: f64) -> pe_math.DVec3 {
     let by = 1.0 + dt * damping
     pe_math.DVec3 { x: v.x / by, y: v.y / by, z: v.z / by }
 }
@@ -437,7 +437,7 @@ priv fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe
 
 @deterministic
 @inline(always)
-priv fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
+fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
     if r.entry_idx == NONE_U32 {
         shape_bounds(r.shape, r.mesh_tree, r.origin(), r.q)
     } else {
@@ -502,7 +502,7 @@ pub fn Rigid.check_solver_body_in(r: Rigid, entries: [BodyEntry], mut sb: Solver
 
 /// The same for a body outside of a group.
 @deterministic
-priv fn Rigid.check_state_in(mut r: Rigid, entries: [BodyEntry]) -> Result<(), str> {
+fn Rigid.check_state_in(mut r: Rigid, entries: [BodyEntry]) -> Result<(), str> {
     r.stop_edge()
     let v = r.v
     let w = r.w
@@ -2153,7 +2153,37 @@ priv fn plan_character_moves(
     }
 }
 
+/// The water of a world without a plugin that has some. Nobody asks it.
+struct NoField {}
+
+impl pe_plugin.WaterField for NoField {
+    fn sample(_f: NoField, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> { .None }
+}
+
 pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u32) -> Result<(), str> {
+    step_in(mut w, terrain, water_y, .None, NoField {})
+}
+
+/// One tick in the water of a plugin. Bodies with `buoyancy` follow it in every substep, in place of
+/// the ground's own water. The state keeps the tick, since a tide goes on from it.
+pub fn Physics.step_at_with_water<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    tick: u32,
+    field: W,
+) -> Result<(), str> {
+    if tick == 0u32 { return .Err("Physics step must end at a positive tick") }
+    step_in(mut w, terrain, water_y, .Some(tick), field)
+}
+
+priv fn step_in<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    field: W,
+) -> Result<(), str> {
     let n_entries = w.entries.len()
     if n_entries == 0u64 {
         w.callbacks_consumed = false
@@ -2162,13 +2192,14 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
 
     // 0. Whole-world resting fast-path & sleeping-group partial tick (`groups.rs`, `rest.rs`)
     if w.has_sleep_groups {
-        if !w.sleep_groups.holds(w.config, terrain, water_y, n_entries) {
+        if !w.sleep_groups.holds(w.config, terrain, water_y, (water_tick is .Some(_)), n_entries) {
             w.forget_sleep_groups()
         }
     }
     if w.has_sleep_groups && w.broken_joints.is_empty() && !w.sleep_groups.asked && w.sleep_groups.resting() {
         w.sleep_groups.age += 1u32
         w.callbacks_consumed = false
+        w.water_tick = water_tick
         return .Ok(())
     }
     if w.has_sleep_groups {
@@ -2182,7 +2213,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         while w.has_sleep_groups {
             w.sleep_groups.asked = false
             w.sleep_groups.refresh()
-            match step_subset(mut w, terrain, water_y, true, mover_globals.view_of(), mover_results.view_of()) {
+            match step_subset(mut w, terrain, water_y, water_tick, field, true, mover_globals.view_of(), mover_results.view_of()) {
                 .Ok(true) => {
                     partial_ok = true
                     break
@@ -2204,7 +2235,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     let mover_globals = Vec.new<u32>()
     let mover_results = Vec.new<Movement>()
     plan_character_moves(mut w, terrain, false, mut mover_globals, mut mover_results)
-    let _ = step_subset(mut w, terrain, water_y, false, mover_globals.view_of(), mover_results.view_of())?
+    let _ = step_subset(mut w, terrain, water_y, water_tick, field, false, mover_globals.view_of(), mover_results.view_of())?
     .Ok(())
 }
 
@@ -2213,6 +2244,8 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
 struct TickRules {
     pub gravity: pe_math.DVec3
     pub water_y: f64
+    /// The tick, if a plugin has water
+    pub water_tick: Option<u32>
     pub tick_dt: f64
     pub substeps: u64
     /// Seconds in a substep
@@ -2225,7 +2258,7 @@ struct TickRules {
 }
 
 @deterministic
-priv fn TickRules.new(config: PhysicsConfig, water_y: f32) -> TickRules {
+priv fn TickRules.new(config: PhysicsConfig, water_y: f32, water_tick: Option<u32>) -> TickRules {
     let tick_dt: f64 = 1.0 / HZ.to_f64()
     let substeps = config.substeps.to_u64()
     let bias_iters_raw = (config.iterations.to_u64() + substeps - 1u64) / substeps
@@ -2233,6 +2266,7 @@ priv fn TickRules.new(config: PhysicsConfig, water_y: f32) -> TickRules {
     TickRules {
         gravity: vec3_d(config.gravity)
         water_y: water_y.to_f64()
+        water_tick: water_tick
         tick_dt: tick_dt
         substeps: substeps
         h: tick_dt / substeps.to_f64()
@@ -3274,10 +3308,12 @@ priv fn solve_tick(
     .Ok(true)
 }
 
-priv fn step_subset(
+priv fn step_subset<W: pe_plugin.WaterField>(
     mut w: Physics,
     terrain: Terrain,
     water_y: f32,
+    water_tick: Option<u32>,
+    field: W,
     is_partial: bool,
     mover_globals: [u32],
     mover_results: [Movement],
@@ -3309,7 +3345,7 @@ priv fn step_subset(
     }
     let end = list.len()
 
-    let rules = TickRules.new(w.config, water_y)
+    let rules = TickRules.new(w.config, water_y, water_tick)
 
     // 2. Stage `Rigid` bodies (+ trailing `@terrain` ground body at index `end`)
     let bodies = Vec.with_capacity<Rigid>(end + 1u64)
@@ -3516,9 +3552,15 @@ priv fn step_subset(
     for i in 0u64..end {
         if bodies[i].frame is .Some(fi) && bodies[fi].is_dynamic() { deck_pushed = true; break }
     }
-    let all_here = if deck_pushed {
+    let in_water = false
+    if water_tick is .Some(_) {
+        for i in 0u64..end {
+            if bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32 { in_water = true; break }
+        }
+    }
+    let all_here = if deck_pushed || in_water {
         solve_substeps(
-            mut w, rules, terrain, is_partial, links.view_of(), excluded.view_of(), mut bodies,
+            mut w, rules, terrain, field, is_partial, links.view_of(), excluded.view_of(), mut bodies,
             mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
         )?
     } else {
@@ -3978,7 +4020,7 @@ priv fn step_subset(
             bodies.view_of(), new_sleeping.view_of(), new_has_frame.view_of(),
             changed.view_of(), rest_bounds.view_of(), seen.view_of(),
             links.view_of(), patches.view_of(),
-            is_partial, w.sleep_groups, idle, mut sw, w.config, terrain, water_y,
+            is_partial, w.sleep_groups, idle, mut sw, w.config, terrain, water_y, (water_tick is .Some(_)),
         )
         w.sleep_watch = sw
         move res
@@ -4100,49 +4142,6 @@ priv fn step_subset(
     }
     if resting_changed { w.resting_bvh_valid = false }
     w.callbacks_consumed = false
+    w.water_tick = water_tick
     .Ok(true)
-}
-
-/// Steps physics with a live `pe_plugin.WaterField` driving buoyancy on buoyant bodies.
-pub fn Physics.step_at_with_water<W: pe_plugin.WaterField>(
-    mut w: Physics,
-    terrain: Terrain,
-    water_y: f32,
-    tick: u32,
-    field: W,
-) -> Result<(), str> {
-    w.forget_sleep_groups()
-    let gravity = vec3_d(w.config.gravity)
-    let dt = 1.0 / HZ.to_f64()
-    let seconds = (tick.to_f32() - 0.5f32) / HZ.to_f32()
-    for i in 0u64..w.entries.len() {
-        if w.entries[i].pose.enabled && w.entries[i].body.kind is .Dynamic && w.entries[i].body.buoyancy > 0.0f32 {
-            let r = {
-                let e = w.entries[i]
-                let q = quat_d(e.pose.rotation)
-                let inv_i = if !e.body.lock_rotation { inv_inertia_world(q, e.moments, e.body.inertia_orientation) } else { pe_math.DMat3.zero() }
-                Rigid {
-                    id: e.id.clone(), entry_idx: NONE_U32, kind: e.body.kind, shape: e.body.shape.clone_shape(), mesh_tree: .None,
-                    sensor: e.body.sensor, layer: e.body.layer, mask: e.body.mask, group: e.body.group,
-                    terrain_on: e.body.terrain, friction: e.body.friction, restitution: e.body.restitution,
-                    gravity_scale: e.body.gravity_scale, linear_damping: e.body.linear_damping,
-                    angular_damping: e.body.angular_damping, lock_rotation: e.body.lock_rotation,
-                    can_sleep: e.body.can_sleep, buoyancy: e.body.buoyancy, com: vec3_d(e.body.center_of_mass),
-                    inertia_orientation: e.body.inertia_orientation, surface: .None,
-                    p: vec3_d(e.pose.translation), q: q, v: vec3_d(e.pose.velocity), w: vec3_d(e.pose.angular_velocity),
-                    force: vec3_d(e.force), torque: vec3_d(e.torque), mass_inv: 1.0 / e.body.mass.to_f64(),
-                    moments: e.moments, inverse: inv_i, enabled: true, quiet: e.quiet, sleeping: e.pose.sleeping,
-                    lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false,
-                    frame: .None, up: pe_math.DVec3.unit_y(),
-                }
-            }
-            rigid_water_kick(mut r, gravity, terrain, field, seconds, dt)
-            w.entries[i].pose.velocity = arr_f32(r.v)
-            w.entries[i].pose.angular_velocity = arr_f32(r.w)
-            w.entries[i].pose.sleeping = r.sleeping
-        }
-    }
-    w.step_at(terrain, water_y, tick)?;
-    w.water_tick = .Some(tick)
-    .Ok(())
 }
