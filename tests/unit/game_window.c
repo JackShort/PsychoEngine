@@ -156,6 +156,9 @@ int main(void) {
     }
 
     mouse_and_typing(win);
+    /* Nothing comes to the front of the one who works here, so only a window that is not there is tried. */
+    pe_sdl_let_front();
+    pe_sdl_window_front(99u);
     texts();
 
     uint64_t more[8];

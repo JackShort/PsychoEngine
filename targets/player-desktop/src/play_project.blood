@@ -145,7 +145,7 @@ fn closes_player(ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
 
 /// Plays the project in `root` until its window is closed. Gives how many pictures there were.
 pub fn play_project(root: str, cli: DesktopCli) -> Result<u32, str>
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let read = read_folder(root)
     if read.project.scene.entities.is_empty() {
         return .Err("there is no scene to play in '${root}'\n${std.text.join(issue_lines(read.issues), "\n")}")
@@ -156,6 +156,22 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, pe.ffi.sdl3.Sdl3Raw, pe.ffi.
     let game = pe_project.LiveGame.new()
     let stops = match move game.start_read(read, .None) { .Ok(_) => Vec.new<str>(), .Err(why) => issue_lines(why) }
     if stops.len() > 0u64 { std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(stops, "\n")}") }
+
+    // A run with a number of turns is for a test. It keeps nothing without a folder of its own, and may run
+    // beside others.
+    let keeps = game.has_started() && (cli.max_frames == 0u32 || cli.data is .Some(_))
+    let data = data_folder(read.project.game.id, cli.data)
+    let only = OnlyCopy.none()
+    if keeps {
+        match move claim_folder(data)? {
+            .First { only: first } => only = move first
+            _ => {
+                let _ = try std.sys.Stdio.write_out("player-desktop: '${name}' is already running. Its window comes to the front.\n")
+                return .Ok(0u32)
+            }
+        }
+    }
+    let kept = KeptGame.new(data, read.project.game.id, game.simulation(), move only, keeps)
 
     let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
         return .Err("the window system does not answer: ${pe.ffi.sdl3.why_sdl_failed()}")
@@ -177,15 +193,45 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, pe.ffi.sdl3.Sdl3Raw, pe.ffi.
         "player-desktop: '${name}' with SDL3 ${ver.major}.${ver.minor}.${ver.micro} and ${backend.gpu_backend} (\"${backend.gpu_adapter}\") ${backend.width}x${backend.height}\n",
     )
 
+    if kept.take_up(mut game) {
+        match go_on(mut game, name, mut window) {
+            .There => {}
+            .Leaves => {
+                kept.turned_back()
+                kept.close(mut game, true, std.perf.now_ns() / 1000000u64)
+                return .Ok(0u32)
+            }
+            what => {
+                if what is .Misfit { why } {
+                    std.sys.Stdio.eprintln("player-desktop: '${name}' begins anew, as it cannot go on where it stopped: ${why}")
+                    kept.misfits()
+                } else {
+                    kept.turned_back()
+                }
+                game = pe_project.LiveGame.new()
+                if game.start_read(read, .None) is .Err(why) { return .Err(std.text.join(issue_lines(why), "\n")) }
+            }
+        }
+        window.set_title(play_title(name, []))
+    }
+    if kept.begin(mut game, std.perf.now_ns() / 1000000u64) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
+
     let devices = DeviceInput.new(controls_of(read.project), window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
     let played = PlayedGame { name: name.clone(), game: move game, log: LogReader { told: 0u64 }, phase: .Menu, paused: false }
     let hold = MouseHold.new(controls_of(read.project).cursor)
     let speaker = SoundOutput.open(.Device, sounds_of_game(read.project), sound.SoundPrefs.new())
     played.begin(mut speaker)
-    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut speaker)
+    let done = play_until_closed(cli.max_frames, mut window, mut backend, mut shown, mut devices, mut hold, mut played, mut kept, mut speaker)
+    if done is .Err(why) { tell_fault(kept.fail(played.game, why)) }
+    // The system may give the player only a few seconds, so this comes first.
+    kept.close(mut played.game, false, std.perf.now_ns() / 1000000u64)
     // The sound ends before SDL does, whatever became of the game.
     SoundOutput.close(move speaker)
     done
+}
+
+priv fn tell_fault(why: Option<str>) needs { std.sys.Stdio } {
+    if why is .Some(reason) { std.sys.Stdio.eprintln("player-desktop: the game cannot go on from here at the next start: ${reason}") }
 }
 
 /// The loop itself
@@ -197,8 +243,9 @@ priv fn play_until_closed(
     mut devices: DeviceInput,
     mut hold: MouseHold,
     mut played: PlayedGame,
+    mut kept: KeptGame,
     mut speaker: SoundOutput,
-) -> Result<u32, str> needs { std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<u32, str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw } {
     let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
     let times = FrameTimesTracker.new()
     let clock = FrameClock.start(std.perf.now_ns())
@@ -224,6 +271,7 @@ priv fn play_until_closed(
             if played.hear(ev, mut devices, window.seen, hold.locked) { running = false }
         }
         if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 { break }
+        if kept.only.asked(now) { pe.ffi.sdl3.Sdl3Raw.window_front(window.id) }
         window.look(now)
         if window.modes.error != mode_error {
             mode_error = window.modes.error.clone()
@@ -250,11 +298,13 @@ priv fn play_until_closed(
         }
         played.end_turn(turn, mut devices, mut speaker)
         last = now
+        if kept.turn(mut played.game, now / 1000000u64) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
         if !fault_told && !played.game.why_stopped().is_empty() {
             fault_told = true
             let why = "stopped at tick ${played.game.tick()}: ${played.game.why_stopped()}"
             std.sys.Stdio.eprintln("player-desktop: '${played.name}' ${why}")
             window.set_title("${played.name} - ${why}")
+            tell_fault(kept.fail(played.game, why))
         }
         clock.mark(CPU_UPDATE, std.perf.now_ns())
 

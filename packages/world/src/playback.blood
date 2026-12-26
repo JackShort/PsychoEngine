@@ -1,0 +1,30 @@
+/// A run goes on from what an earlier one recorded (`crates/world/src/run/replay.rs`). A save holds the
+/// input and not the state, so the ticks are played again, and the digest at the end proves that all is
+/// as it was.
+///
+/// Not compiled yet.
+namespace world
+
+/// How the reason begins if this version of a game cannot go on from a recording.
+pub const OTHER_VERSION: str = "other_version"
+
+/// Gives a run that has not begun the input of a recording. [[Run.step]] plays it, and whoever does so
+/// compares the digest at its last tick. What does not fit leaves the run as it is.
+pub fn Run.play_recording<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, recording: SavedRecording) -> Result<(), str> {
+    if r.state.tick != 0u32 || r.inputs.commands.len() > 0u64 { return .Err("a recording needs a run that has not begun") }
+    let rec = recording.as_written()
+    if !rec.is_intact() { return .Err("this recording is damaged") }
+    let same = rec.version == ENGINE_API && rec.epochs.len() == 0u64 && rec.seed == r.state.seed && rec.seat == r.state.player
+    if !same || rec.ticks > r.state.limit { return .Err("incompatible_recording") }
+    let tape = Tape.new()
+    for i in 0u64..rec.inputs.len() {
+        let c = rec.inputs[i].clone_cmd()
+        if c.tick == 0u32 || c.tick > rec.ticks || !valid_id(c.id) { return .Err("incompatible_recording") }
+        if read_input(c.input_json) is .Err(why) { return .Err("${OTHER_VERSION}: ${why}") }
+        tape.push(move c)
+    }
+    r.inputs = move tape
+    // Up to there nothing is new, so no progress goes in or out.
+    r.horizon = rec.ticks
+    .Ok(())
+}

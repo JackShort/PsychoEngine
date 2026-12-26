@@ -1,0 +1,58 @@
+/// A game that was kept goes on at another time.
+///
+/// Not compiled yet.
+namespace pe_project
+
+priv fn started_first_game() -> LiveGame needs { std.sys.Fs, std.test.Asserts } {
+    let g = LiveGame.new()
+    assert g.answer(first_game_message("", "", "")).contains("\"ok\":true")
+    g
+}
+
+priv fn held_offer(name: str, x: f64) -> world.InputOffer {
+    let held = pe_codec.SortedMap.new<f64>()
+    let _ = held.insert(name.clone(), x)
+    world.InputOffer { held: move held, once: pe_codec.SortedMap.new<f64>() }
+}
+
+test "a game goes on where it was, with the keys of now" {
+    provide { std.sys.SystemFs } {
+        let first = started_first_game()
+        for _ in 0u32..40u32 { assert first.step_with(held_offer("moveY", 1.0), false) }
+        let record = first.record()
+        let second = started_first_game()
+        assert second.simulation() == first.simulation() && second.reopen(record) is .Ok(_)
+        // On the way no time goes by.
+        assert second.pass(100000000u64) == 0u32 && second.caught_up() == 0.0
+        assert second.catch_up(30u32) == Result<bool, str>.Ok(false) && second.caught_up() == 0.75
+        assert second.catch_up(30u32) == Result<bool, str>.Ok(true) && second.tick() == 40u32 && second.caught_up() == 1.0
+        assert second.digest() == first.digest() && second.pass(100000000u64) == 6u32
+        // Nobody holds the key any more.
+        let nothing = world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
+        assert second.step_with(nothing, true)
+        let axis = match second.arcade() { .Some(a) => a.controls.axis("moveY"), .None => 9.0f32 }
+        assert axis == 0.0f32
+    }
+}
+
+test "a recording that comes out elsewhere is of another version" {
+    provide { std.sys.SystemFs } {
+        let first = started_first_game()
+        for _ in 0u32..5u32 { assert first.step() }
+        let other = first.record().replace(first.digest(), "0")
+        let g = started_first_game()
+        // The checksum tells that somebody changed it.
+        assert g.reopen(other) is .Err(_) && g.catch_up(1u32) == Result<bool, str>.Ok(true) && g.tick() == 0u32
+        match world.read_recording(other) {
+            .Ok(r) => {
+                let sealed = r.clone()
+                sealed.seal()
+                assert g.reopen(sealed.text()) is .Ok(_)
+            }
+            .Err(_) => assert false
+        }
+        assert g.catch_up(9u32) is .Err(why) && why.starts_with(world.OTHER_VERSION)
+        let without = LiveGame.new()
+        assert without.reopen(first.record()) is .Err(_)
+    }
+}

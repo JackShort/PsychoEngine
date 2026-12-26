@@ -1,0 +1,53 @@
+/// The way to where a game was when an error ended it, before the first picture of it is drawn. The window
+/// stays open to its player meanwhile, and Escape begins the game anew.
+///
+/// Not compiled yet.
+namespace pe_player_desktop
+
+/// How long the game is played before the window is asked again
+priv const GOING_ON_NS: u64 = 40_000_000u64
+
+pub enum WentOn {
+    There
+    /// Somebody would not wait and wants to play from the start.
+    TurnedBack
+    /// The window is to close.
+    Leaves
+    Misfit { why: str }
+}
+
+/// What the window is called on the way
+fn going_on_title(name: str, part: f64) -> str {
+    "${play_title(name, [])} - going on where it stopped, ${std.f64.floor(part * 100.0).to_i64()}%: Escape begins anew"
+}
+
+/// What an event says to a game on its way. `There` is nothing: it goes on.
+fn heard_on_the_way(ev: pe.ffi.sdl3.PeSdlEvent) -> WentOn {
+    if closes_player(ev) { return .Leaves }
+    if is_leave_key(ev) && ev.id_b == 0i64 { .TurnedBack } else { .There }
+}
+
+/// Plays the way there, see [[KeptGame.take_up]].
+fn go_on(mut game: pe_project.LiveGame, name: str, mut window: GameWindow) -> WentOn needs { pe.ffi.sdl3.Sdl3Raw } {
+    let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
+    while true {
+        let start = std.perf.now_ns()
+        window.set_title(going_on_title(name, game.caught_up()))
+        while std.perf.now_ns() - start < GOING_ON_NS {
+            match game.catch_up(4u32) {
+                .Ok(there) => if there { return .There }
+                .Err(why) => return .Misfit { why: why.clone() }
+            }
+        }
+        let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, 0i32)
+        let now = std.perf.now_ns()
+        for i in 0u64..count.to_u64() {
+            if window.takes(events[i], now) { continue }
+            let heard = heard_on_the_way(events[i])
+            if !(heard is .There) { return move heard }
+        }
+        if pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 { return .Leaves }
+        window.look(now)
+    }
+    .Leaves
+}
