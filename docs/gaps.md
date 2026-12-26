@@ -226,7 +226,10 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Editing in a live game
 
-- **More tools for a hand in the F1 editor.** *Owner: Claude (Windows), in progress. Medium.* Moving, turning and scaling have [handles](live.md#editing-by-hand). Several objects can be changed, copied and deleted at once, and models placed from a list. Snapping to the ground, to edges and to a grid follows.
+- **A change takes 18 to 23 s to show in a city of 12 offices.** *Large.* Its frames stay smooth, and [a hand can go on meanwhile](live.md#editing-by-hand), but each change builds the whole project: 10 to 15 s of `build.create` for one moved box, with all 5,955 files linked from the build before, and a few more to swap the scene. A small scene takes 3 s. A change that touches no asset could reuse the folder of the last build and write only the scene.
+- **The object itself doesn't follow the mouse.** *Medium.* While a hand pulls or places something, only an outline moves. The renderer would need a pose or a model for a while that isn't in the project.
+- **A physics body stays where it is after a hand moved it.** *Small.* A swap that keeps the running poses keeps those of dynamic bodies even if their `Transform` changed (`crates/world/src/run/reload.rs`). The editor says so, and the new place counts from the next start.
+- **Bake Pose doesn't work.** *Small.* It reads the game where it isn't in reach (`settledPoseOps` in `tools/live/host.mjs`) and reports that `g` is not defined. Repair `settled_pose_ops` first: it compares places in the world with those the project stores, so it would bake the height of the ground and the place of a parent into an object.
 
 ## Startup and long frames
 
