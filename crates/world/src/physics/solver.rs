@@ -41,18 +41,25 @@ fn rotation(q: Q) -> [f32; 4] {
     q.to_array().map(|x| snap(x, 8388608.))
 }
 
-fn check_state(id: &str, origin: V, q: Q, v: V, w: V) -> Result<()> {
+/// Keep a speed or spin within its bound without turning it.
+fn hold(v: &mut V, most: f32) {
+    let (most, size) = (f64::from(most), v.abs().max_element());
+    if v.is_finite() && size > most + 1e-6 {
+        *v *= most / size;
+    }
+}
+/// Contradicting joints or a hard press can fling a light body. It keeps the
+/// largest speed and spin then, for the game must not stop.
+fn check_state(id: &str, origin: V, q: Q, v: &mut V, w: &mut V) -> Result<()> {
+    hold(v, MAX_SPEED);
+    hold(w, MAX_SPIN);
     if !origin.is_finite()
         || !q.is_finite()
         || !v.is_finite()
         || !w.is_finite()
         || origin.abs().max_element() > f64::from(MAX_POSITION)
-        || v.abs().max_element() > f64::from(MAX_SPEED) + 1e-6
-        || w.abs().max_element() > f64::from(MAX_SPIN) + 1e-6
     {
-        return Err(format!(
-            "Physics state outside position or speed bounds for {id}"
-        ));
+        return Err(format!("Physics state outside position bounds or not a number for {id}"));
     }
     Ok(())
 }
@@ -274,8 +281,8 @@ impl<'a> Rigid<'a> {
             self.support = Some((index, y));
         }
     }
-    fn check(&self) -> Result<()> {
-        check_state(self.id, self.origin(), self.q, self.v, self.w)
+    fn check(&mut self) -> Result<()> {
+        check_state(self.id, self.origin(), self.q, &mut self.v, &mut self.w)
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
         let floats = self.body.buoyancy > 0.;
@@ -371,7 +378,7 @@ impl<'a> Rigid<'a> {
             sb.w = (sb.w + (sb.inv_inertia * self.torque) * dt)
                 / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
         }
-        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
+        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
     }
     fn drift(&mut self, dt: f64) -> Result<()> {
         if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
@@ -441,7 +448,7 @@ impl<'a> Rigid<'a> {
                 sb.v = v1 + w1.cross(p_new - p1);
                 sb.w = w1;
                 sb.inv_inertia = self.inv_inertia_for(sb.q);
-                return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+                return check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w);
             }
             let p_loc = q0.conjugate() * (p_cur - p0);
             let q_loc = (q0.conjugate() * sb.q).normalize();
@@ -460,17 +467,18 @@ impl<'a> Rigid<'a> {
             sb.inv_inertia = self.inv_inertia_for(sb.q);
             sb.v = v1 + w1.cross(p_new - p1) + q1 * v_loc;
             sb.w = w1 + q1 * w_loc_next;
-            return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+            return check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w);
         }
         if sb.sleeping && !sb.woken {
             return Ok(());
         }
+        hold(&mut sb.v, MAX_SPEED);
         sb.dp += sb.v * dt;
         if sb.w != V::ZERO {
             (sb.q, sb.w) = self.body.drift_rotation(sb.q, sb.w, self.moments, dt);
             sb.inv_inertia = self.inv_inertia_for(sb.q);
         }
-        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
+        check_state(self.id, sb.origin(), sb.q, &mut sb.v, &mut sb.w)
     }
     /// The farthest a point of the collider lies from the body origin.
     fn reach(&self) -> f64 {
@@ -523,11 +531,14 @@ impl<'a> Rigid<'a> {
         let supported = self.support.is_some();
         let sleeping = quiet >= SLEEP_TICKS;
         let support = self.support.map(|(i, _)| all[i].id.to_owned());
+        let (mut v, mut w) = (self.v, self.w);
+        hold(&mut v, MAX_SPEED);
+        hold(&mut w, MAX_SPIN);
         let mut pose = Pose {
             translation: vector(self.origin()),
             rotation: rotation(self.q),
-            velocity: if sleeping { [0.; 3] } else { vector(self.v) },
-            angular_velocity: if sleeping { [0.; 3] } else { vector(self.w) },
+            velocity: if sleeping { [0.; 3] } else { vector(v) },
+            angular_velocity: if sleeping { [0.; 3] } else { vector(w) },
             enabled: true,
             sleeping,
             grounded: supported,

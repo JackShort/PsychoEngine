@@ -995,3 +995,47 @@ fn single_tick_impact_impulse_breaks_joint_across_substeps() {
     assert!(w.broken_joints()[0].force > 500.0);
     assert!(!w.joint_reading(0).unwrap().enabled);
 }
+
+/// Two ropes hold a heavy ball between two posts, and both are far too short.
+/// A third presses a light ball against it, which then spins ever faster.
+#[test]
+fn ropes_that_contradict_each_other_never_stop_the_world() {
+    let mut w = free();
+    let ball = |mass: f32| Body { mass, ..body(sphere(0.1)) };
+    put(&mut w, "left", solid(sphere(0.1)), [1.36, 2.1, 4.48]);
+    put(&mut w, "right", solid(sphere(0.1)), [1.2, 0.3, 3.44]);
+    put(&mut w, "heavy", ball(100.), [4.32, 2.1, 5.84]);
+    put(&mut w, "light", ball(0.1), [7.28, 1.5, 5.28]);
+    for (a, b, length) in [("light", "heavy", 0.0614), ("heavy", "right", 0.0866), ("heavy", "left", 0.0651)] {
+        let rope = link(a, b, [0.; 3], [0.; 3], JointKind::Rope { length });
+        w.add_joint(Joint { contacts: true, ..rope }).unwrap();
+    }
+    let mut most = 0f32;
+    for tick in 1..=600 {
+        w.step_at(&void(), 0., tick).unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        let spin = w.pose("light").unwrap().angular_velocity.map(f32::abs);
+        most = spin.into_iter().fold(most, f32::max);
+        if tick % 50 == 0 {
+            let saved: Physics = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+            assert_eq!(saved, w, "tick {tick}");
+        }
+    }
+    assert!(most > 900. && most <= MAX_SPIN, "the scene no longer comes near the bound, {most} rad/s");
+    assert!(vec(w.pose("light").unwrap().translation).length() < 100.);
+}
+
+/// What drives a body past the largest speed or spin leaves it at that, with
+/// its direction. It still may not leave the world.
+#[test]
+fn speed_and_spin_stay_within_their_bounds() {
+    let mut w = free();
+    put(&mut w, "a", body(sphere(0.1)), [0.; 3]);
+    w.apply("a", BodyAction::Force([3e7, -4e7, 0.])).unwrap();
+    w.apply("a", BodyAction::Torque([0., 0., 1e7])).unwrap();
+    w.step(&void(), 0.).unwrap();
+    let pose = w.pose("a").unwrap();
+    assert_eq!(pose.velocity, [0.75 * MAX_SPEED, -MAX_SPEED, 0.]);
+    assert_eq!(pose.angular_velocity, [0., 0., MAX_SPIN]);
+    let error = (0..700).find_map(|_| w.step(&void(), 0.).err()).unwrap();
+    assert!(error.contains("outside position bounds"), "{error}");
+}

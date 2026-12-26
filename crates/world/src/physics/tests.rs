@@ -551,7 +551,7 @@ fn failed_tick_is_transactional() {
             mass: 0.001,
             ..body(sphere(0.1))
         },
-        [1.; 3],
+        [MAX_POSITION - 1., 1., 1.],
     );
     w.apply("small", BodyAction::Force([1.0e8, 0., 0.]))
         .unwrap();
