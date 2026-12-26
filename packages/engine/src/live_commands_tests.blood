@@ -1,4 +1,5 @@
-/// The commands of running games, asked as a client asks them.
+/// The commands of running games, asked as a client asks them. Where one needs a service, the tests are
+/// the service: they hand in what a player says, and the time.
 namespace engine
 
 test "runtime.open says that there is no player instead of a game that does not run" {
@@ -19,5 +20,183 @@ test "runtime.open names what cannot be played of the project" {
         assert answer.starts_with("project_not_playable\n") && answer.contains("\"path\":\"scripts/game\"")
         assert answer.contains("this version can only play a script that gives its state back as it is")
         assert ask_service(mut svc, "runtime.list", sid, "") == "{\"instances\":[]}"
+    }
+}
+
+/// What a service does with a request that has to wait: hands it in once more when the game has
+/// answered. `said` is the line of the player, with `ID` for the ID of the question.
+priv fn ask_when_told(mut svc: EngineService, op: str, sid: str, more: str, game: str, said: str) -> str needs { std.test.Asserts } {
+    svc.live.games.may_wait = true
+    svc.live.games.asked = .None
+    assert ask_service(mut svc, op, sid, more).starts_with("live_waits\n")
+    let .Some(number) = svc.live.games.asked else { return "no question" }
+    assert !svc.live.games.has_answer(number)
+    svc.live.games.hear(game, said.replace("ID", "${number}"))
+    assert svc.live.games.has_answer(number)
+    ask_with_answer(mut svc, op, sid, more, number)
+}
+
+priv fn ask_with_answer(mut svc: EngineService, op: str, sid: str, more: str, number: u64) -> str {
+    svc.live.games.may_wait = true
+    svc.live.games.given = .Some(number)
+    let answer = ask_service(mut svc, op, sid, more)
+    svc.live.games.given = .None
+    svc.live.games.forget(number)
+    answer
+}
+
+priv const GAME_RUNS: str = "{\"id\":\"start\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":0,\"digest\":\"d0\"}}"
+
+/// Opens a game that runs at once, and gives its ID.
+priv fn open_game_now(mut svc: EngineService, sid: str, key: str) -> str needs { std.test.Asserts } {
+    svc.live.games.has_host = true
+    svc.live.games.may_wait = true
+    svc.live.games.asked = .None
+    let more = ",\"requestKey\":\"${key}\""
+    assert ask_service(mut svc, "runtime.open", sid, more).starts_with("live_waits\n")
+    let .Some(number) = svc.live.games.asked else { return "" }
+    let .Some(id) = svc.live.games.next_start() else { return "" }
+    svc.live.games.hear(id, GAME_RUNS)
+    let answer = ask_with_answer(mut svc, "runtime.open", sid, more, number)
+    assert part_of(answer, "instance") == id && part_of(answer, "state") == "running"
+    assert answer.contains("\"status\":{\"state\":\"running\",\"tick\":0,")
+    id
+}
+
+test "a game is opened once for a key, looked at and closed" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let id = open_game_now(mut svc, sid, "a")
+        let at = svc.live.games.place_of(id) ?? 99u64
+        assert at == 0u64 && svc.live.games.games[at].outbox.len() == 1u64
+        let message = svc.live.games.games[at].outbox[0u64]
+        assert message.starts_with("{\"id\":\"start\",\"op\":\"start\",\"files\":{") && message.contains("\"scripts/game.venom\":")
+        assert parse_json_obj(message) is .Ok(_)
+
+        // The same key again is the same game
+        assert part_of(ask_service(mut svc, "runtime.open", sid, ",\"requestKey\":\"a\""), "instance") == id
+        assert ask_service(mut svc, "runtime.open", sid, ",\"seed\":2,\"requestKey\":\"a\"").starts_with("request_key_mismatch\n")
+        assert svc.live.games.games.len() == 1u64
+
+        let watch = part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"requestKey\":\"b\""), "attachment")
+        assert watch.starts_with("watch_")
+        let more = ",\"attachment\":\"${watch}\""
+        let told = ask_when_told(mut svc, "runtime.query", sid, more, id, "{\"id\":\"ID\",\"ok\":true,\"result\":{\"state\":\"running\",\"tick\":7,\"digest\":\"d7\"}}")
+        assert told.contains("\"stamp\":{\"tick\":7}") && told.contains("\"digest\":\"d7\"")
+
+        // What this version cannot do is said, never left out
+        assert ask_service(mut svc, "runtime.query", sid, "${more},\"parts\":[\"camera\"]").contains("Leave out 'parts'")
+        assert ask_service(mut svc, "runtime.open", sid, ",\"controls\":true,\"requestKey\":\"c\"").contains("Leave out 'controls'")
+        assert ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"access\":\"control\",\"requestKey\":\"d\"").starts_with("runtime_read_only\n")
+
+        assert ask_service(mut svc, "runtime.detach", sid, "${more},\"requestKey\":\"e\"").contains("\"detached\":true")
+        assert ask_service(mut svc, "runtime.query", sid, more).starts_with("attachment_unknown\n")
+
+        // Another session may close it only once the first one is closed
+        let other = match svc.call("session.open", "{}") { .Ok(answer) => part_of(answer, "session"), .Err(_) => "" }
+        let close = ",\"instance\":\"${id}\",\"requestKey\":\"f\""
+        assert ask_service(mut svc, "runtime.close", other, close).starts_with("runtime_not_owner\n")
+        assert ask_service(mut svc, "runtime.list", other, "").contains(id)
+        assert ask_service(mut svc, "runtime.close", sid, close).contains("\"closed\":true")
+        assert ask_service(mut svc, "runtime.close", sid, close).contains("\"closed\":true")
+        assert ask_service(mut svc, "runtime.list", sid, "") == "{\"instances\":[]}"
+        assert ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"requestKey\":\"g\"").contains("The game was ended with runtime.close")
+    }
+}
+
+test "two games are asked and answered apart, and a fifth has to wait for room" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let a = open_game_now(mut svc, sid, "a")
+        let b = open_game_now(mut svc, sid, "b")
+        assert a != b
+        let wa = part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${a}\",\"requestKey\":\"wa\""), "attachment")
+        let wb = part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${b}\",\"requestKey\":\"wb\""), "attachment")
+        svc.live.games.asked = .None
+        let _ = ask_service(mut svc, "runtime.query", sid, ",\"attachment\":\"${wa}\"")
+        let .Some(na) = svc.live.games.asked else { assert false; return }
+        let _ = ask_service(mut svc, "runtime.query", sid, ",\"attachment\":\"${wb}\"")
+        let .Some(nb) = svc.live.games.asked else { assert false; return }
+        // An answer to the question of the other game counts for nothing
+        svc.live.games.hear(a, "{\"id\":\"${nb}\",\"ok\":true,\"result\":{\"tick\":1}}")
+        assert !svc.live.games.has_answer(nb)
+        svc.live.games.hear(b, "{\"id\":\"${nb}\",\"ok\":true,\"result\":{\"tick\":2}}")
+        assert svc.live.games.has_answer(nb) && !svc.live.games.has_answer(na)
+        // The end of one is none of the other
+        svc.live.games.end_game(a, live_end_fault(true, .Some(.Code { code: 3u8 }), LogTail.new()))
+        let first = ask_with_answer(mut svc, "runtime.query", sid, ",\"attachment\":\"${wa}\"", na)
+        assert first.contains("The player of this game ended with exit code 3. It wrote nothing about the reason")
+        assert ask_with_answer(mut svc, "runtime.query", sid, ",\"attachment\":\"${wb}\"", nb).contains("\"stamp\":{\"tick\":2}")
+
+        for key in ["c", "d", "e"] { let _ = open_game_now(mut svc, sid, key) }
+        assert ask_service(mut svc, "runtime.open", sid, ",\"requestKey\":\"f\"").starts_with("too_many_games\n")
+    }
+}
+
+test "a game that does not start or answer is given up with a sentence" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let id = open_game_now(mut svc, sid, "a")
+        let watch = part_of(ask_service(mut svc, "runtime.attach", sid, ",\"instance\":\"${id}\",\"requestKey\":\"b\""), "attachment")
+        let more = ",\"attachment\":\"${watch}\""
+        svc.live.games.asked = .None
+        let _ = ask_service(mut svc, "runtime.query", sid, more)
+        let .Some(number) = svc.live.games.asked else { assert false; return }
+        let now = std.perf.now_ns()
+        // The question is sent first. Then the service may sleep, but not past the limit
+        assert svc.live.games.may_sleep_ns(now, 250_000_000u64) == 0u64
+        svc.live.games.games[0u64].outbox.clear()
+        assert svc.live.games.may_sleep_ns(now, 250_000_000u64) == 250_000_000u64
+        assert svc.live.games.may_sleep_ns(now, 3600_000_000_000u64) <= LIVE_ANSWER_S * 1_000_000_000u64
+        svc.live.games.expire(now)
+        assert !svc.live.games.has_answer(number)
+        svc.live.games.expire(now + LIVE_ANSWER_S * 1_000_000_000u64)
+        let told = ask_with_answer(mut svc, "runtime.query", sid, more, number)
+        assert told.starts_with("live_no_answer\n") && told.contains("Its player still runs")
+
+        // It counts as running until nobody has asked for long
+        assert ask_service(mut svc, "runtime.list", sid, "").contains(id)
+        svc.live.games.expire(std.perf.now_ns() + LIVE_IDLE_S * 1_000_000_000u64)
+        assert ask_service(mut svc, "runtime.query", sid, more).starts_with("live_idle\n")
+
+        // One that never runs. The same request may try again
+        svc.live.games.asked = .None
+        let _ = ask_service(mut svc, "runtime.open", sid, ",\"requestKey\":\"c\"")
+        let .Some(start) = svc.live.games.asked else { assert false; return }
+        svc.live.games.expire(std.perf.now_ns() + LIVE_START_S * 1_000_000_000u64)
+        assert ask_with_answer(mut svc, "runtime.open", sid, ",\"requestKey\":\"c\"", start).starts_with("live_start_timeout\n")
+        assert svc.live.games.next_start() is .None
+        assert open_game_now(mut svc, sid, "c").starts_with("live_")
+    }
+}
+
+test "a player that refuses the project gives the reasons of run.start" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("scripts/game.venom", "{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":"))
+        let known = ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\"")
+        assert known.starts_with("project_not_playable\n")
+        let parts = known.split("\n")
+        let detail = parts[parts.len() - 1u64].clone()
+        svc.live.games.has_host = true
+        svc.live.games.may_wait = true
+        svc.live.games.asked = .None
+        let more = ",\"requestKey\":\"b\""
+        let _ = ask_service(mut svc, "runtime.open", sid, more)
+        let .Some(number) = svc.live.games.asked else { assert false; return }
+        let .Some(id) = svc.live.games.next_start() else { assert false; return }
+        // The detail holds the reasons in the shape in which a player sends them
+        let .Ok(reasons) = parse_json_obj(detail) else { assert false; return }
+        let issues = j_field_json(reasons, "issues") ?? "[]"
+        svc.live.games.hear(id, "{\"id\":\"start\",\"ok\":false,\"error\":{\"code\":\"project_not_playable\",\"message\":\"No\",\"issues\":${issues}}}")
+        assert ask_with_answer(mut svc, "runtime.open", sid, more, number) == known
+    }
+}
+
+test "in a batch nothing waits for a game" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        svc.live.games.has_host = true
+        assert ask_service(mut svc, "runtime.open", sid, ",\"requestKey\":\"a\"").starts_with("cannot_wait\n")
+        assert (svc.live.games.asked is .None) && svc.live.games.games.is_empty()
     }
 }
