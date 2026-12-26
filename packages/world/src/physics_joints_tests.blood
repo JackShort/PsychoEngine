@@ -1,0 +1,103 @@
+/// Joints that come into a world, or change there, while it runs. The sentences on the right come from
+/// the Rust version.
+namespace world
+
+/// Two bodies that fall, one that is fixed and one that is led.
+priv fn world_to_join() -> Physics {
+    let w = Physics.default()
+    let ids: [str; 4] = ["ball", "box", "hook", "lift"]
+    let kinds: [BodyKind; 4] = [.Dynamic, .Dynamic, .Static, .Kinematic]
+    for i in 0u64..4u64 {
+        let b = Body.default()
+        b.kind = kinds[i]
+        let _ = w.insert(ids[i], b, [i.to_f32() * 3.0f32, 5.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    w
+}
+
+priv fn joining(mut w: Physics, move j: Joint) -> str {
+    match w.add_joint(move j) { .Ok(i) => "joint ${i}", .Err(why) => why }
+}
+
+priv fn limiting(mut w: Physics, index: u64, force: Option<f32>, torque: Option<f32>) -> str {
+    match w.set_joint_break(index, force, torque) { .Ok(_) => "set", .Err(why) => why }
+}
+
+priv fn asleep(w: Physics, id: str) -> bool {
+    match w.pose(id) { .Some(p) => p.sleeping, .None => false }
+}
+
+test "a joint needs two bodies of which one falls" {
+    let cases: [(str, str, str); 9u64] = [
+        ("ball", "box", "joint 0"),
+        ("ball", "hook", "joint 0"),
+        ("hook", "ball", "joint 0"),
+        ("lift", "ball", "joint 0"),
+        ("ball", "ball", "Joint requires different body IDs, a valid optional id and local anchors within ±1000 m"),
+        ("ghost", "box", "Unknown joint body ghost"),
+        ("hook", "ghost", "Unknown joint body ghost"),
+        ("hook", "lift", "At least one end of a joint must be dynamic"),
+        // `main` accepts this one, and its next tick fails with the same sentence
+        ("ball", "ghost", "Unknown joint body ghost"),
+    ]
+    for i in 0u64..9u64 {
+        let (a, b, wanted) = cases[i]
+        let w = world_to_join()
+        assert joining(mut w, Joint.default(a, b)) == wanted
+        // One that is refused leaves nothing behind
+        let kept = if wanted == "joint 0" { 1u64 } else { 0u64 }
+        assert w.config.joints.len() == kept
+        assert w.step(Terrain.default(), 0.0f32) is .Ok(_)
+    }
+}
+
+test "a joint that comes later keeps to the same limits as those of a project" {
+    let w = world_to_join()
+    let short = Joint.default("ball", "box")
+    short.kind = .Rope { length: -1.0f32 }
+    assert joining(mut w, move short) == "Invalid joint length, axis, limits, motor or rest rotation. Angle limits use radians within ±2π with lower ≤ upper spanning at most one turn, and a cone needs swing 0.01–π"
+    let weak = Joint.default("ball", "box")
+    weak.break_force = .Some(0.0f32)
+    assert joining(mut w, move weak) == "Joint breakForce and breakTorque must be positive finite values up to 100000000"
+
+    let rod = Joint.default("ball", "box")
+    rod.id = .Some("rod")
+    assert joining(mut w, move rod) == "joint 0"
+    let again = Joint.default("ball", "hook")
+    again.id = .Some("rod")
+    assert joining(mut w, move again) == "Duplicate joint id rod"
+    // Those without a name are never the same
+    assert joining(mut w, Joint.default("ball", "hook")) == "joint 1"
+    assert joining(mut w, Joint.default("ball", "hook")) == "joint 2"
+
+    let sentence = "Joint breakForce and breakTorque must be positive finite values up to 100000000"
+    assert limiting(mut w, 0u64, .Some(900.0f32), .None) == "set"
+    assert limiting(mut w, 3u64, .None, .None) == "Unknown joint 3"
+    assert limiting(mut w, 0u64, .Some(0.0f32), .None) == sentence
+    assert limiting(mut w, 0u64, .None, .Some(2.0e8f32)) == sentence
+    assert limiting(mut w, 0u64, .Some(0.0f32 / 0.0f32), .None) == sentence
+    assert limiting(mut w, 1u64, .None, .Some(5.0f32)) == "set"
+    // What was refused changed nothing
+    assert w.snapshot_json().contains("\"joints\":[{\"id\":\"rod\",\"a\":\"ball\",\"b\":\"box\",\"anchorA\":[0.0,0.0,0.0],\"anchorB\":[0.0,0.0,0.0],\"kind\":{\"type\":\"ball\"},\"contacts\":false,\"breakForce\":900.0},{\"a\":\"ball\",\"b\":\"hook\",\"anchorA\":[0.0,0.0,0.0],\"anchorB\":[0.0,0.0,0.0],\"kind\":{\"type\":\"ball\"},\"contacts\":false,\"breakTorque\":5.0},{\"a\":\"ball\",\"b\":\"hook\",\"anchorA\":[0.0,0.0,0.0],\"anchorB\":[0.0,0.0,0.0],\"kind\":{\"type\":\"ball\"},\"contacts\":false}]}")
+}
+
+test "only a joint that really changes wakes its bodies" {
+    let w = world_to_join()
+    let rod = Joint.default("ball", "box")
+    rod.break_force = .Some(900.0f32)
+    assert joining(mut w, move rod) == "joint 0"
+    for tick in 1u32..=600u32 { assert w.step_at(Terrain.default(), 0.0f32, tick) is .Ok(_) }
+    assert asleep(w, "ball") && asleep(w, "box")
+
+    assert limiting(mut w, 0u64, .Some(900.0f32), .None) == "set"
+    assert limiting(mut w, 0u64, .Some(-1.0f32), .None) != "set"
+    assert joining(mut w, Joint.default("ball", "ghost")) == "Unknown joint body ghost"
+    assert asleep(w, "ball") && asleep(w, "box")
+    assert limiting(mut w, 0u64, .Some(800.0f32), .None) == "set"
+    assert !asleep(w, "ball") && !asleep(w, "box")
+
+    for tick in 601u32..=1200u32 { assert w.step_at(Terrain.default(), 0.0f32, tick) is .Ok(_) }
+    assert asleep(w, "ball") && asleep(w, "box")
+    assert joining(mut w, Joint.default("box", "hook")) == "joint 1"
+    assert !asleep(w, "box") && asleep(w, "ball")
+}
