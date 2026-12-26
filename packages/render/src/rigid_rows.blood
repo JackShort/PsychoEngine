@@ -1,0 +1,101 @@
+/// Optional transformed planes share the existing traversal allocation.
+/// Only the visual planner may mint row references. Author tags from
+/// manifests, animation and diagnostic volumes never reach this channel.
+///
+/// Port of `crates/render/src/lighting/rigid.rs`.
+namespace pe_render
+
+/// Total rows reserved before the traced rows for static + dynamic box proxy
+/// nodes and oriented plane records (`196_608 * 48 B = 9 MiB`). A forest has
+/// about 55,000 boxes that may move and 16,000 planes, which is 126,000 rows.
+/// Boxes beyond the room are left out by size and distance, so none reaches the
+/// traced rows.
+pub const BOX_ROWS: u64 = 196_608u64
+
+/// Oriented planes for a box of the list that is given to `prepare`.
+@derive(Copy)
+pub struct PlaneRow {
+    pub index: u64
+    pub row: art.BoxProxy
+}
+
+pub struct PlaneRows {
+    pub rows: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
+    previous: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
+    /// Whether the rows are other ones than those of the last frame.
+    pub renewed: bool = false
+    /// Boxes whose planes have found no room.
+    pub fallbacks: u64 = 0u64
+}
+
+pub fn PlaneRows.new() -> PlaneRows { PlaneRows {} }
+
+/// Take the planes of `source`, whose indices count from `offset` in `dynamic`, and let the boxes
+/// refer to them.
+pub fn PlaneRows.prepare(mut p: PlaneRows, static_len: u64, mut dynamic: [art.BoxProxy], offset: u64, source: [PlaneRow]) {
+    std.mem.swap(mut p.previous, mut p.rows)
+    p.rows.clear()
+    let count = dynamic.len()
+    let tree = if count == 0u64 { 0u64 } else { 2u64 * count - 1u64 }
+    let room = std.u64.saturating_sub(std.u64.saturating_sub(BOX_ROWS, static_len), tree)
+    for leaf in mut dynamic { leaf.min[3] = 0.0f32 }
+    for v in source {
+        if p.rows.len() >= room { break }
+        // Compared this way round, no index is too large to add.
+        if offset >= count || v.index >= count - offset { continue }
+        let at = offset + v.index
+        if dynamic[at].min[3] != 0.0f32 || dynamic[at].albedo[3] < 0.0f32 { continue }
+        dynamic[at].min[3] = -((2u64 + p.rows.len()).to_f32())
+        p.rows.push(v.row)
+    }
+    p.fallbacks = source.len() - p.rows.len()
+}
+
+/// The row that a box refers to with such a tag.
+@inline
+priv fn plane_at(tag: f32) -> u64 { (-tag).to_u64() - 2u64 }
+
+/// Find out after `prepare` whether these are other rows than those of the last frame. When it is
+/// known which leaves can differ and the others have the planes they had, only the rows of those
+/// are compared.
+pub fn PlaneRows.compare(mut p: PlaneRows, dynamic: [art.BoxProxy], fresh: Option<[art.RowRange]>) {
+    p.renewed = p.rows.len() != p.previous.len()
+    if p.renewed { return }
+    if fresh is .Some(ranges) {
+        for r in ranges {
+            for at in r.from..r.to {
+                let tag = dynamic[at].min[3]
+                if tag != 0.0f32 && !art.same_row(p.rows[plane_at(tag)], p.previous[plane_at(tag)]) {
+                    p.renewed = true
+                    return
+                }
+            }
+        }
+        return
+    }
+    for i in 0u64..p.rows.len() {
+        if !art.same_row(p.rows[i], p.previous[i]) {
+            p.renewed = true
+            return
+        }
+    }
+}
+
+/// The world box can be identical before and after a rotation. Dirty
+/// nearby probes when a plane moves by roughly two centimetres.
+pub fn PlaneRows.changed(p: PlaneRows, old: art.BoxProxy, new: art.BoxProxy) -> bool {
+    let (a, b) = (old.min[3], new.min[3])
+    if a == 0.0f32 || b == 0.0f32 { return a != b }
+    let l = p.previous[plane_at(a)]
+    let r = p.rows[plane_at(b)]
+    if l.min == r.min && l.max == r.max && l.albedo == r.albedo { return false }
+    let radius2 = xyz_of(new.max).sub(xyz_of(new.min)).length_squared() * 0.25f32
+    plane_moved(l.min, r.min, radius2) || plane_moved(l.max, r.max, radius2) || plane_moved(l.albedo, r.albedo, radius2)
+}
+
+@inline
+priv fn xyz_of(v: [f32; 4]) -> pe_math.Vec3 { pe_math.vec3(v[0], v[1], v[2]) }
+
+priv fn plane_moved(x: [f32; 4], y: [f32; 4], radius2: f32) -> bool {
+    std.f32.abs(x[3] - y[3]) >= 0.019f32 || xyz_of(x).distance_squared(xyz_of(y)) * radius2 >= 0.00036f32
+}
