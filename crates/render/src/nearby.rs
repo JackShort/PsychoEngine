@@ -100,7 +100,7 @@ pub struct Spheres {
 }
 
 fn square(v: f32) -> i32 {
-    (v / CELL).floor().clamp(-1e6, 1e6) as i32
+    (v / CELL).floor() as i32
 }
 
 impl Spheres {
@@ -118,8 +118,9 @@ impl Spheres {
             }
             self.pad = self.pad.max(radius);
             for (k, v) in [center.x, center.z].into_iter().enumerate() {
-                low[k] = low[k].min(square(v));
-                high[k] = high[k].max(square(v));
+                let at = square(v).clamp(-1_000_000, 1_000_000);
+                low[k] = low[k].min(at);
+                high[k] = high[k].max(at);
             }
             self.unsorted.push(item);
         }
@@ -148,7 +149,10 @@ impl Spheres {
         self.starts[0] = 0;
     }
     fn along(&self, k: usize, v: f32) -> usize {
-        (square(v) - self.low[k]).clamp(0, self.size[k] as i32 - 1) as usize
+        // The grid is already bounded. Clamp the coordinate once, before
+        // subtracting the origin, even for points beyond the i32 range.
+        let low = self.low[k];
+        (square(v).clamp(low, low + self.size[k] as i32 - 1) - low) as usize
     }
     fn index(&self, center: Vec3) -> usize {
         self.along(1, center.z) * self.size[0] + self.along(0, center.x)
@@ -181,6 +185,17 @@ mod tests {
 
     fn exhaustive(lamps: &[(Vec3, f32)], center: Vec3, half: Vec3) -> bool {
         lamps.iter().any(|&(c, r)| crate::shadows::apart(c - center, half) <= r * r)
+    }
+
+    #[test]
+    fn unbounded_coordinates_still_land_in_the_end_squares() {
+        for low in [-1_000_000, -1, 0, 999_745] {
+            let grid = Spheres { low: [low; 2], size: [SIDE; 2], ..Default::default() };
+            for v in [f32::MIN, -32e6, -32., -0.1, 0., 32., 32e6, f32::MAX, f32::NAN] {
+                let old = (v / CELL).floor().clamp(-1e6, 1e6) as i32;
+                assert_eq!(grid.along(0, v), (old - low).clamp(0, SIDE as i32 - 1) as usize);
+            }
+        }
     }
 
     #[test]
