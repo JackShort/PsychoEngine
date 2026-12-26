@@ -8,10 +8,10 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 52 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
+- **Venom Workspace (`workspace.blood`):** 53 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
 - **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 28 packages (10 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
 - **Desktop Player (`player-desktop`):** 34 packages (10 core, 15 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
-- **Native CLI & MCP Daemon (`pe`):** 38 packages (10 core, 22 plugins, vendored `pkg/{abi,gpu}`, 3 isolated `ffi/*` shims + `pe-script` dynamic loader).
+- **Native CLI & MCP Daemon (`pe`):** 39 packages (11 core, 22 plugins, vendored `pkg/{abi,gpu}`, 3 isolated `ffi/*` shims + `pe-script` dynamic loader).
 - **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## Review Status
