@@ -1,0 +1,54 @@
+/// `model.build`: a recipe in, a model out.
+///
+/// So far a recipe is compiled and run, and its mistakes are told with their lines. The shapes of its document
+/// are built once the kernel gives those of the original for every step, see `docs/port-status.md`, row 27.
+namespace pe_modeler
+
+priv const MAX_SOURCE: u64 = 128u64 * 1024u64
+
+/// The answer of a command that this version does not have yet. It never looks like a success.
+pub fn not_ready(cmd: str, what: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("not_ready", "`$cmd` does not work in this version of the engine yet: $what", "{\"see\":\"docs/port-status.md\"}")
+}
+
+/// The text of an argument, or none.
+priv fn text_arg(args: std.json.Value, name: str) -> Option<str> {
+    match args.get_view(name) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+/// The recipe: given, or read from a file of the project.
+priv fn recipe_source(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let text = match (text_arg(args, "source"), text_arg(args, "path")) {
+        (.Some(_), .Some(_)) => fail pe_plugin.refused("two_recipes", "Give either source or path, not both.", "{}")
+        (.Some(t), .None) => t
+        (.None, .Some(p)) => match ctx.file(p)? {
+            .Some(t) => t
+            .None => fail pe_plugin.refused("recipe_not_found", "There is no recipe file at `$p` in the project.", "{}")
+        }
+        (.None, .None) => fail pe_plugin.refused("recipe_required", "A new model needs a recipe.", "{\"fix\":\"Pass source or path. Read guide model first.\"}")
+    }
+    if text.trim().len() == 0u64 { fail pe_plugin.refused("recipe_required", "The recipe is empty.", "{}") }
+    if text.len() > MAX_SOURCE { fail pe_plugin.refused("recipe_too_long", "A recipe may be at most ${MAX_SOURCE / 1024u64} KiB.", "{}") }
+    text
+}
+
+/// Run a recipe with values for its parameters. Its mistakes end the command.
+pub fn run_recipe(mut ctx: pe_plugin.AuthorCtx, source: str, params_json: str) -> recipe.Report fails { pe_plugin.PluginError } {
+    let told = ctx.script("recipe", source, params_json)?
+    let report = std.json.decode<recipe.Report>(told) catch { _ => fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}") }
+    if report.mistakes.is_empty() { return report }
+    let first = report.mistakes[0u64]
+    let place = match first.line { .Some(l) => "Line $l: ", .None => "" }
+    let more = if report.mistakes.len() > 1u64 { " There are ${report.mistakes.len() - 1u64} more, see `mistakes`." } else { "" }
+    fail pe_plugin.refused(first.code, "$place${first.message}$more", "{\"mistakes\":${std.json.encode(report.mistakes)}}")
+}
+
+priv fn build_model(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "The arguments are no JSON object.", "{}") }
+    if text_arg(args, "id") is .None { fail pe_plugin.refused("invalid_request", "model.build needs the `id` of the model.", "{}") }
+    let source = recipe_source(mut ctx, args)?
+    let params = match args.get_view("params") { .Some(v) => std.json.encode(v), .None => "{}" }
+    let report = run_recipe(mut ctx, source, params)?
+    let .Some(doc) = report.document else { fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}") }
+    fail not_ready("model.build", "the recipe is right and describes ${doc.parts.len()} parts in ${doc.nodes.len()} steps, but its shapes are not built and nothing was saved.")
+}

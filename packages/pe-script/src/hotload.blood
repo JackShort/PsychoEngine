@@ -137,6 +137,12 @@ pub fn ScriptSession.rollback(mut s: ScriptSession) {
 /// call with a zero and a record of the trap, so without a look at the record it passes for success.
 pub const STATUS_TRAPPED: i32 = 101i32
 
+/// The status of a call whose text did not fit. The length that it needs is told with it.
+priv const STATUS_TOO_LONG: i32 = -2i32
+
+/// The longest text that a script can give back.
+priv const MAX_OUTPUT: u64 = 64u64 * 1024u64 * 1024u64
+
 /// Checkpoints live state, invokes `pe_script_run` inside the loaded `cdylib`, commits the new
 /// canonical state on `status == 0`, or rolls back atomically on any non-zero status!
 pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutcome, HotLoadError> needs { ScriptDlRaw } {
@@ -153,14 +159,13 @@ pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutc
 
     let prefix = artifact_rt_prefix(s.loaded_path)
     let prefix_b: [u8] = prefix
-    let rc = ScriptDlRaw.invoke(
-        s.handle,
-        prefix_b,
-        state_b,
-        input_b,
-        mut out_buf.items.slice_mut(0u64, out_cap),
-        mut res,
-    )
+    let rc = ScriptDlRaw.invoke(s.handle, prefix_b, state_b, input_b, mut out_buf.items.slice_mut(0u64, out_cap), mut res)
+    if rc == 0i32 && res.status == STATUS_TOO_LONG && res.out_len.to_u64() <= MAX_OUTPUT {
+        // The same call gives the same text, now that there is room for it.
+        out_cap = res.out_len.to_u64()
+        out_buf = Vec.filled<u8>(out_cap, 0u8)
+        rc = ScriptDlRaw.invoke(s.handle, prefix_b, state_b, input_b, mut out_buf.items.slice_mut(0u64, out_cap), mut res)
+    }
     if rc != 0i32 {
         s.rollback()
         return .Err(.InvokeFailed { code: rc })

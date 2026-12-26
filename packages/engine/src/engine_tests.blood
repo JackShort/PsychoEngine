@@ -269,127 +269,129 @@ test "dependencies_dag_provenance_and_domain_authoring_ops" {
 // ---------------------------------------------------------------------------
 
 test "mcp_jsonrpc_end_to_end_with_author_plugin_grant_enforcement_and_transport" {
-    let svc = EngineService.local("/projects/mcp-demo", Project.blank("mcp-demo", "MCP Demo"))
-    let demo_plugin = DemoAuthorPlugin { tag: 77u32 }
+    provide { Errands.Folderless } {
+        let svc = EngineService.local("/projects/mcp-demo", Project.blank("mcp-demo", "MCP Demo"))
+        let demo_plugin = DemoAuthorPlugin { tag: 77u32 }
 
-    // Register AuthorPlugin + index commands for dynamic MCP discovery
-    let added = match svc.plugins.register_plugin<DemoAuthorPlugin>(demo_plugin) {
-        .Ok(n) => n
-        .Err(_) => { assert false; return }
-    }
-    assert added == 2u64
-    assert svc.plugins.index_command("demo", "demo.inspect") is .Ok(())
-    assert svc.plugins.index_command("demo", "demo.stamp") is .Ok(())
-    assert svc.plugins.schemas.contains("DemoBadge")
+        // Register AuthorPlugin + index commands for dynamic MCP discovery
+        let added = match svc.plugins.register_plugin<DemoAuthorPlugin>(demo_plugin) {
+            .Ok(n) => n
+            .Err(_) => { assert false; return }
+        }
+        assert added == 2u64
+        assert svc.plugins.index_command("demo", "demo.inspect") is .Ok(())
+        assert svc.plugins.index_command("demo", "demo.stamp") is .Ok(())
+        assert svc.plugins.schemas.contains("DemoBadge")
 
-    // Built-in command collision must be rejected!
-    assert svc.plugins.register_command("evil", pe_plugin.CommandDef {
-        name: "scene.patch", domain: "evil", grant: .Some(.Commit), effect: .Edit,
-        signature: "", result: "", summary: "collides"
-    }) is .Err(EngineFault { code: "invalid_command", .. })
+        // Built-in command collision must be rejected!
+        assert svc.plugins.register_command("evil", pe_plugin.CommandDef {
+            name: "scene.patch", domain: "evil", grant: .Some(.Commit), effect: .Edit,
+            signature: "", result: "", summary: "collides"
+        }) is .Err(EngineFault { code: "invalid_command", .. })
 
-    let mcp = McpServer.new(["scene"], .None)
+        let mcp = McpServer.new(["scene"], .None)
 
-    // 1. initialize
-    let init_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert init_reply.contains("\"protocolVersion\":\"2025-11-25\"") && init_reply.contains("\"psychoengine\"")
-
-    // 2. tools/list dynamically surfaces demo_inspect, demo_stamp, scene_patch, and call!
-    let list_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert list_reply.contains("\"demo_inspect\"") && list_reply.contains("\"demo_stamp\"") && list_reply.contains("\"scene_patch\"") && list_reply.contains("\"call\"")
-
-    // 3. Open READ-ONLY session via tools/call
-    let ro_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    let ro_v = match parse_json_obj(ro_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
-    let ro_sid = match ro_v.get_view("result") {
-        .Some(rv) => match rv.get_view("structuredContent") {
-            .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+        // 1. initialize
+        let init_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}") {
+            .Some(r) => r
             .None => { assert false; return }
         }
-        .None => { assert false; return }
-    }
+        assert init_reply.contains("\"protocolVersion\":\"2025-11-25\"") && init_reply.contains("\"psychoengine\"")
 
-    // 4. Grant enforcement: demo_inspect (Grant.Read) SUCCEEDS; demo_stamp (Grant.Commit) DENIED!
-    let ok_insp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert ok_insp.contains("\"isError\":false") && ok_insp.contains("\"tag\":77")
-
-    let denied_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${ro_sid}\",\"label\":\"gold\"}}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert denied_stamp.contains("\"isError\":true") && denied_stamp.contains("capability_denied")
-
-    // 5. Open FULL session and verify demo_stamp SUCCEEDS!
-    let rw_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    let rw_v = match parse_json_obj(rw_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
-    let rw_sid = match rw_v.get_view("result") {
-        .Some(rv) => match rv.get_view("structuredContent") {
-            .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+        // 2. tools/list dynamically surfaces demo_inspect, demo_stamp, scene_patch, and call!
+        let list_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") {
+            .Some(r) => r
             .None => { assert false; return }
         }
-        .None => { assert false; return }
+        assert list_reply.contains("\"demo_inspect\"") && list_reply.contains("\"demo_stamp\"") && list_reply.contains("\"scene_patch\"") && list_reply.contains("\"call\"")
+
+        // 3. Open READ-ONLY session via tools/call
+        let ro_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        let ro_v = match parse_json_obj(ro_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let ro_sid = match ro_v.get_view("result") {
+            .Some(rv) => match rv.get_view("structuredContent") {
+                .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+                .None => { assert false; return }
+            }
+            .None => { assert false; return }
+        }
+
+        // 4. Grant enforcement: demo_inspect (Grant.Read) SUCCEEDS; demo_stamp (Grant.Commit) DENIED!
+        let ok_insp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        assert ok_insp.contains("\"isError\":false") && ok_insp.contains("\"tag\":77")
+
+        let denied_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${ro_sid}\",\"label\":\"gold\"}}}") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        assert denied_stamp.contains("\"isError\":true") && denied_stamp.contains("capability_denied")
+
+        // 5. Open FULL session and verify demo_stamp SUCCEEDS!
+        let rw_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        let rw_v = match parse_json_obj(rw_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let rw_sid = match rw_v.get_view("result") {
+            .Some(rv) => match rv.get_view("structuredContent") {
+                .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+                .None => { assert false; return }
+            }
+            .None => { assert false; return }
+        }
+        let ok_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${rw_sid}\",\"label\":\"gold\"}}}") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        assert ok_stamp.contains("\"isError\":false") && ok_stamp.contains("\"stamped\":true")
+
+        // 6. resources/list & resources/read + missing resource (-32002)
+        let res_list = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/list\"}") { .Some(r) => r, .None => { assert false; return } }
+        assert res_list.contains("psychoengine://guide/scripts") && res_list.contains("psychoengine://session/${rw_sid}/project")
+        let res_read = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://guide/scripts\"}}") { .Some(r) => r, .None => { assert false; return } }
+        assert res_read.contains("Psychoscript is retired")
+        let res_miss = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://nope\"}}") { .Some(r) => r, .None => { assert false; return } }
+        assert res_miss.contains("-32002")
+
+        // 7. JSON-RPC 2.0 batching + notification suppression + parse error (-32700) + unknown method (-32601)
+        let batch = match mcp.handle_raw(mut svc, "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}},{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"no_such_method\"}]") {
+            .Some(r) => r
+            .None => { assert false; return }
+        }
+        assert batch.contains("\"id\":11") && batch.contains("-32601") && mcp.cancelled_ids.len() == 1u64
+        let bad_json = match mcp.handle_raw(mut svc, "{not-valid-json") { .Some(r) => r, .None => { assert false; return } }
+        assert bad_json.contains("-32700")
+
+        // 8. Daemon envelope framing + Windows pipe/SDDL + HTTP/1.1 framing + TLS endpoint + Leased JobQueue
+        let req_env = "{\"api\":1,\"id\":\"req-1\",\"actor\":\"local\",\"op\":\"capabilities\",\"args\":{}}"
+        let framed = match encode_framed_line(req_env) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let (decoded_line, consumed) = match decode_framed_line(framed.view_of()) { .Ok(.Some(x)) => move x, _ => { assert false; return } }
+        assert consumed == framed.len()
+        let resp_env = handle_daemon_envelope(mut svc, decoded_line)
+        assert resp_env.contains("Venom (pe-script + --fuel)")
+        assert validate_windows_pipe_name("\\\\.\\pipe\\psychoengine-local") is .Ok(_)
+        assert validate_windows_pipe_name("\\\\server\\pipe\\bad") is .Err(_)
+        assert build_pipe_sddl("S-1-5-21-1000") is .Ok("O:S-1-5-21-1000D:P(A;;GA;;;S-1-5-21-1000)")
+        let http_req = match parse_http_request("POST /rpc HTTP/1.1\r\nHost: localhost\r\n\r\n{\"ping\":true}") { .Ok(h) => move h, .Err(_) => { assert false; return } }
+        assert http_req.method == "POST" && http_req.path == "/rpc" && http_req.body == "{\"ping\":true}"
+        let http_wire = encode_http_response(HttpResponse { status: 200u32, reason: "OK", content_type: "application/json", body: "{\"ok\":true}" })
+        assert http_wire.contains("Content-Length: 11")
+        let (tls_addr, tls_cfg) = local_tls_daemon_endpoint(8443u16, true)
+        assert tls_addr.port == 8443u16 && tls_cfg.require_client_auth == 1u32
+
+        // Leased job queue lifecycle
+        let job = match svc.jobs.enqueue("local", rw_sid, "r_0", "build.create", "{}") { .Ok(j) => move j, .Err(_) => { assert false; return } }
+        let lease = match svc.jobs.acquire_lease(job.id) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        assert svc.jobs.report_progress(job.id, lease, 50u32) is .Ok(())
+        assert svc.jobs.report_progress(job.id, "wrong_lease", 75u32) is .Err(EngineFault { code: "lease_lost", .. })
+        assert svc.jobs.complete_job(job.id, lease, "{\"build\":\"ok\"}") is .Ok(_)
     }
-    let ok_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${rw_sid}\",\"label\":\"gold\"}}}") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert ok_stamp.contains("\"isError\":false") && ok_stamp.contains("\"stamped\":true")
-
-    // 6. resources/list & resources/read + missing resource (-32002)
-    let res_list = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/list\"}") { .Some(r) => r, .None => { assert false; return } }
-    assert res_list.contains("psychoengine://guide/scripts") && res_list.contains("psychoengine://session/${rw_sid}/project")
-    let res_read = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://guide/scripts\"}}") { .Some(r) => r, .None => { assert false; return } }
-    assert res_read.contains("Psychoscript is retired")
-    let res_miss = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://nope\"}}") { .Some(r) => r, .None => { assert false; return } }
-    assert res_miss.contains("-32002")
-
-    // 7. JSON-RPC 2.0 batching + notification suppression + parse error (-32700) + unknown method (-32601)
-    let batch = match mcp.handle_raw(mut svc, "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}},{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"no_such_method\"}]") {
-        .Some(r) => r
-        .None => { assert false; return }
-    }
-    assert batch.contains("\"id\":11") && batch.contains("-32601") && mcp.cancelled_ids.len() == 1u64
-    let bad_json = match mcp.handle_raw(mut svc, "{not-valid-json") { .Some(r) => r, .None => { assert false; return } }
-    assert bad_json.contains("-32700")
-
-    // 8. Daemon envelope framing + Windows pipe/SDDL + HTTP/1.1 framing + TLS endpoint + Leased JobQueue
-    let req_env = "{\"api\":1,\"id\":\"req-1\",\"actor\":\"local\",\"op\":\"capabilities\",\"args\":{}}"
-    let framed = match encode_framed_line(req_env) { .Ok(b) => move b, .Err(_) => { assert false; return } }
-    let (decoded_line, consumed) = match decode_framed_line(framed.view_of()) { .Ok(.Some(x)) => move x, _ => { assert false; return } }
-    assert consumed == framed.len()
-    let resp_env = handle_daemon_envelope(mut svc, decoded_line)
-    assert resp_env.contains("Venom (pe-script + --fuel)")
-    assert validate_windows_pipe_name("\\\\.\\pipe\\psychoengine-local") is .Ok(_)
-    assert validate_windows_pipe_name("\\\\server\\pipe\\bad") is .Err(_)
-    assert build_pipe_sddl("S-1-5-21-1000") is .Ok("O:S-1-5-21-1000D:P(A;;GA;;;S-1-5-21-1000)")
-    let http_req = match parse_http_request("POST /rpc HTTP/1.1\r\nHost: localhost\r\n\r\n{\"ping\":true}") { .Ok(h) => move h, .Err(_) => { assert false; return } }
-    assert http_req.method == "POST" && http_req.path == "/rpc" && http_req.body == "{\"ping\":true}"
-    let http_wire = encode_http_response(HttpResponse { status: 200u32, reason: "OK", content_type: "application/json", body: "{\"ok\":true}" })
-    assert http_wire.contains("Content-Length: 11")
-    let (tls_addr, tls_cfg) = local_tls_daemon_endpoint(8443u16, true)
-    assert tls_addr.port == 8443u16 && tls_cfg.require_client_auth == 1u32
-
-    // Leased job queue lifecycle
-    let job = match svc.jobs.enqueue("local", rw_sid, "r_0", "build.create", "{}") { .Ok(j) => move j, .Err(_) => { assert false; return } }
-    let lease = match svc.jobs.acquire_lease(job.id) { .Ok(l) => l, .Err(_) => { assert false; return } }
-    assert svc.jobs.report_progress(job.id, lease, 50u32) is .Ok(())
-    assert svc.jobs.report_progress(job.id, "wrong_lease", 75u32) is .Err(EngineFault { code: "lease_lost", .. })
-    assert svc.jobs.complete_job(job.id, lease, "{\"build\":\"ok\"}") is .Ok(_)
 }
 
 // ---------------------------------------------------------------------------

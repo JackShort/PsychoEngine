@@ -66,8 +66,12 @@ if errors:
     sys.exit(1)
 EOF
 
+  echo "==> [fast] library of recipes in the program"
+  python3 -B "$ROOT/scripts/recipe_texts.py" --check
+
   echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop)"
-  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" packages/ plugins/ ffi/ targets/pe targets/player-desktop)
+  # That test compiles 17 recipes one after another when the cache of scripts is empty.
+  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop)
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged

@@ -117,7 +117,7 @@ test "selective_plugins_pruning_registers_only_requested_plugins" {
         .Ok(f) => f
         .Err(_) => { assert false; return }
     })
-    assert (try pe_plugin.AuthorPlugin.execute_command(mod_only, mut ctx, "scene.lint", "{}")).is_ok()
+    assert (try pe_plugin.AuthorPlugin.execute_command(mod_only, mut ctx, "scene.lint", "{}")) is .Err(.Refused { code: "not_ready", .. })
     assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "scene.lint", "{}")).is_err()
 
     // Alias resolution (`animation` -> `character-animation`, `mesh-terrain` -> `terrain`)
@@ -211,70 +211,71 @@ test "native_venom_custom_build_pruning_and_manifest_generation" {
 // ---------------------------------------------------------------------------
 
 test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
-    let svc = engine.EngineService.local("/projects/pe-mcp-test", engine.Project.blank("pe-mcp", "PE MCP"))
-    let filter = PluginFilter.all_compiled()
-    let reg = match register_stock_plugins(mut svc.plugins, filter) {
-        .Ok(r) => move r
-        .Err(_) => { assert false; return }
-    }
-    let bundle = StockPluginBundle.new(filter)
-
-    // Run full MCP self-test (initialize + tools/list verifying ALL 22 plugins / 267 cmds + live dispatches + Grant check)
-    let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
-        .Ok(r) => r
-        .Err(_) => { assert false; return }
-    }
-    assert report.contains("\"ok\":true")
-    assert report.contains("\"pluginsRegistered\":22")
-    assert report.contains("\"pluginCommandsRegistered\":267")
-    assert report.contains("\"allPluginCommandsExposed\":true")
-    assert report.contains("\"missingCommands\":0")
-    assert report.contains("\"model.inspect\"")
-    assert report.contains("\"dispatchesOk\":true")
-    assert report.contains("\"grantDeniedOnReadOnly\":true")
-    assert report.contains("\"grantAllowedOnStage\":true")
-    assert report.contains("\"resourcesOk\":true")
-
-    // Additional live JSON-RPC dispatches across diverse compiled plugins (incl. model_build Stage Grant check!)
-    let mcp = engine.McpServer.new([], .None)
-    let ro_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-        mut svc,
-        .Some(bundle),
-        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
-    ) { .Some(x) => x, .None => { assert false; return } }
-    let .Some(ro_sid) = extract_session_from_mcp_reply(ro_r) else { assert false; return }
-    let mod_denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-        mut svc,
-        .Some(bundle),
-        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
-    ) { .Some(x) => x, .None => { assert false; return } }
-    assert mod_denied.contains("\"isError\":true") && mod_denied.contains("capability_denied")
-
-    let open_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-        mut svc,
-        .Some(bundle),
-        "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
-    ) { .Some(x) => x, .None => { assert false; return } }
-    let .Some(sid) = extract_session_from_mcp_reply(open_r) else { assert false; return }
-
-    let extra_tools: [str; 9] = [
-        "cloth_describe",
-        "fluids_describe",
-        "vehicles_describe",
-        "crowds_describe",
-        "destruction_describe",
-        "vegetation_describe",
-        "audio_describe",
-        "animation_describe",
-        "model_build",
-    ]
-    for i in 0u64..9u64 {
-        let req = "{\"jsonrpc\":\"2.0\",\"id\":${200u64 + i},\"method\":\"tools/call\",\"params\":{\"name\":\"${extra_tools[i]}\",\"arguments\":{\"session\":\"${sid}\"}}}"
-        let resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), req) {
-            .Some(x) => x
-            .None => { assert false; return }
+    provide { engine.Errands.Folderless } {
+        let svc = engine.EngineService.local("/projects/pe-mcp-test", engine.Project.blank("pe-mcp", "PE MCP"))
+        let filter = PluginFilter.all_compiled()
+        let reg = match register_stock_plugins(mut svc.plugins, filter) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
         }
-        assert resp.contains("\"isError\":false")
+        let bundle = StockPluginBundle.new(filter)
+
+        // Run full MCP self-test (initialize + tools/list verifying ALL 22 plugins / 267 cmds + live dispatches + Grant check)
+        let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert report.contains("\"ok\":true")
+        assert report.contains("\"pluginsRegistered\":22")
+        assert report.contains("\"pluginCommandsRegistered\":267")
+        assert report.contains("\"allPluginCommandsExposed\":true")
+        assert report.contains("\"missingCommands\":0")
+        assert report.contains("\"model.inspect\"")
+        assert report.contains("\"dispatchesOk\":true")
+        assert report.contains("\"grantDeniedOnReadOnly\":true")
+        assert report.contains("\"grantAllowedOnStage\":true")
+        assert report.contains("\"resourcesOk\":true")
+
+        // Additional live JSON-RPC dispatches across diverse compiled plugins (incl. model_build Stage Grant check!)
+        let mcp = engine.McpServer.new([], .None)
+        let ro_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+        ) { .Some(x) => x, .None => { assert false; return } }
+        let .Some(ro_sid) = extract_session_from_mcp_reply(ro_r) else { assert false; return }
+        let mod_denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => { assert false; return } }
+        assert mod_denied.contains("\"isError\":true") && mod_denied.contains("capability_denied")
+
+        let open_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+        ) { .Some(x) => x, .None => { assert false; return } }
+        let .Some(sid) = extract_session_from_mcp_reply(open_r) else { assert false; return }
+
+        let extra_tools: [str; 8] = [
+            "cloth_describe",
+            "fluids_describe",
+            "vehicles_describe",
+            "crowds_describe",
+            "destruction_describe",
+            "vegetation_describe",
+            "audio_describe",
+            "animation_describe",
+        ]
+        for i in 0u64..8u64 {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${200u64 + i},\"method\":\"tools/call\",\"params\":{\"name\":\"${extra_tools[i]}\",\"arguments\":{\"session\":\"${sid}\"}}}"
+            let resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), req) {
+                .Some(x) => x
+                .None => { assert false; return }
+            }
+            assert resp.contains("\"isError\":false")
+        }
     }
 }
 
@@ -595,6 +596,7 @@ test "pe_guide_text_flag_prints_plain_text_only_for_guides" {
         pe.ffi.codecs.CodecsRaw,
         pe.ffi.sqlite.SqliteRaw,
         pe_script.ScriptDlRaw,
+        engine.Errands.Folderless,
     } {
         assert CLI_HELP.contains("pe guide model --text")
 

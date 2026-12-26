@@ -1,0 +1,127 @@
+/// What a command asks its host for, and what it changes in the project.
+///
+/// A plugin has no way to files, programs or the graphics card. Its command asks for what it needs with
+/// [[AuthorCtx.record]], [[AuthorCtx.file]], [[AuthorCtx.stored]] or [[AuthorCtx.script]]. When the host has
+/// not answered yet, the command ends there with `PluginError.Waiting`, and the host calls it again with the
+/// answer. So a command asks first and does its slow work after that. What it writes counts only when it
+/// has come to its end.
+namespace pe_plugin
+
+@derive(Eq, Show)
+pub enum Ask {
+    /// A record of the project at the revision of the call, such as `game.json` or `assets/crate.asset.json`.
+    Record { path: str }
+    /// A text file in the project's folder.
+    File { path: str }
+    /// A stored file by the digest of its content: that of an asset, or one that belongs to it.
+    Stored { digest: str, format: str }
+    /// What a script gives back for `input`. It is written in the words of `library`.
+    Script { library: str, source: str, input: str }
+}
+
+pub enum Answer {
+    Text { text: str }
+    Bytes { bytes: Vec<u8> }
+    /// There is no such thing.
+    Nothing
+    Refused { code: str, message: str, details: str }
+}
+
+/// A file that the host is to store under the digest of its content.
+pub struct KeptFile {
+    pub digest: str
+    pub format: str
+    pub bytes: Vec<u8>
+}
+
+/// The refusal of a command: what is wrong, and `details` as a JSON object, with `fix` where there is one.
+pub fn refused(code: str, message: str, details: str) -> PluginError {
+    .Refused { code: code.clone(), message: message.clone(), details: details.clone() }
+}
+
+/// The answer to `ask`. Without one the command stops here until the host has it.
+priv fn AuthorCtx.told(mut ctx: AuthorCtx, move ask: Ask) -> u64 fails { PluginError } {
+    for i in 0u64..ctx.asked.len() {
+        if ctx.asked[i] == ask {
+            if ctx.answers[i] is .Refused { code, message, details } {
+                fail refused(code, message, details)
+            }
+            return i
+        }
+    }
+    ctx.open = .Some(move ask)
+    fail PluginError.Waiting
+}
+
+priv fn AuthorCtx.told_text(mut ctx: AuthorCtx, move ask: Ask) -> Option<str> fails { PluginError } {
+    let i = ctx.told(move ask)?
+    match ctx.answers[i] {
+        .Text { text } => .Some(text.clone())
+        .Bytes { bytes } => .Some(std.text.from_utf8_lossy(bytes.view_of()))
+        _ => .None
+    }
+}
+
+/// A record of the project, or none. The command's own changes count.
+pub fn AuthorCtx.record(mut ctx: AuthorCtx, path: str) -> Option<str> fails { PluginError } {
+    for c in ctx.changed { if c.path == path { return c.text.clone() } }
+    ctx.told_text(.Record { path: path.clone() })?
+}
+
+/// A text file in the project's folder, or none.
+pub fn AuthorCtx.file(mut ctx: AuthorCtx, path: str) -> Option<str> fails { PluginError } {
+    ctx.told_text(.File { path: path.clone() })?
+}
+
+/// The content of a stored file, or none.
+pub fn AuthorCtx.stored(mut ctx: AuthorCtx, digest: str, format: str) -> Option<Vec<u8>> fails { PluginError } {
+    for f in ctx.kept { if f.digest == digest { return .Some(f.bytes.clone()) } }
+    let i = ctx.told(.Stored { digest: digest.clone(), format: format.clone() })?
+    match ctx.answers[i] {
+        .Bytes { bytes } => .Some(bytes.clone())
+        _ => .None
+    }
+}
+
+/// What a script gives back that is written in the words of `library`.
+pub fn AuthorCtx.script(mut ctx: AuthorCtx, library: str, source: str, input: str) -> str fails { PluginError } {
+    let text = ctx.told_text(.Script { library: library.clone(), source: source.clone(), input: input.clone() })?
+    text ?? ""
+}
+
+/// A record that a command wrote, or took away.
+pub struct Change {
+    pub path: str
+    pub text: Option<str>
+}
+
+/// Write a record of the project. The host checks it and saves all changes of a command as one revision.
+pub fn AuthorCtx.write(mut ctx: AuthorCtx, path: str, text: str) { ctx.change(path, .Some(text.clone())) }
+
+pub fn AuthorCtx.remove(mut ctx: AuthorCtx, path: str) { ctx.change(path, .None) }
+
+priv fn AuthorCtx.change(mut ctx: AuthorCtx, path: str, move text: Option<str>) {
+    for i in 0u64..ctx.changed.len() {
+        if ctx.changed[i].path == path { ctx.changed[i].text = move text; return }
+    }
+    ctx.changed.push(Change { path: path.clone(), text: move text })
+}
+
+/// Store a file with the project and get its digest, under which a record names it.
+pub fn AuthorCtx.keep(mut ctx: AuthorCtx, format: str, move bytes: Vec<u8>) -> str {
+    let digest = pe_codec.digest(bytes.view_of())
+    for f in ctx.kept { if f.digest == digest { return digest } }
+    ctx.kept.push(KeptFile { digest: digest.clone(), format: format.clone(), bytes: move bytes })
+    digest
+}
+
+/// What the command waits for. For the host.
+pub fn AuthorCtx.take_open(mut ctx: AuthorCtx) -> Option<Ask> { ctx.open.take() }
+
+/// Tell the answer and forget what the unfinished command wrote. For the host.
+pub fn AuthorCtx.answer(mut ctx: AuthorCtx, move ask: Ask, move answer: Answer) {
+    ctx.asked.push(move ask)
+    ctx.answers.push(move answer)
+    ctx.changed.clear()
+    ctx.kept.clear()
+}

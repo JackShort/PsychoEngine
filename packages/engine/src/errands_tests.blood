@@ -1,0 +1,137 @@
+/// Commands of plugins that read and change a project.
+namespace engine
+
+@derive(Copy)
+struct NotesPlugin {}
+
+/// `notes.add` writes a document out of all that a command can ask for. `notes.look` only reads.
+impl pe_plugin.AuthorPlugin for NotesPlugin {
+    fn id(_p: NotesPlugin) -> pe_plugin.PluginId { pe_plugin.PluginId.from_str_unchecked("notes") }
+    fn register_commands(_p: NotesPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef { name: "notes.add", domain: "notes", grant: .Some(.Stage), effect: .Edit, signature: "base text", result: "object", summary: "Write a note." })?
+        reg.register(pe_plugin.CommandDef { name: "notes.look", domain: "notes", grant: .Some(.Read), effect: .Read, signature: "digest", result: "object", summary: "Read the note." })?
+    }
+    fn register_schemas(_p: NotesPlugin, mut _reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {}
+    fn execute_command(_p: NotesPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("bad_args", "no JSON", "{}") }
+        if cmd == "notes.look" {
+            let note = ctx.record("documents/note.json")? ?? "null"
+            let bytes = ctx.stored(j_opt_str(args, "digest") ?? "", "txt")?
+            let kept = match bytes { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "nothing" }
+            return "{\"note\":$note,\"kept\":\"$kept\"}"
+        }
+        // Written before it asks, so a call that starts over must not count.
+        ctx.write("documents/draft.json", "{}")
+        let text = j_opt_str(args, "text") ?? ""
+        let file = ctx.file("notes/start.txt")? ?? "none"
+        let loud = ctx.script("words", j_opt_str(args, "script") ?? "pub fn note() -> str needs { Said } { loud(said()) }", text)?
+        if text == "bad" { fail pe_plugin.refused("bad_note", "This is no note.", "{\"fix\":\"text: \\\"good\\\"\"}") }
+        ctx.remove("documents/draft.json")
+        ctx.write("documents/note.json", "{\"text\":\"$file $loud\"}")
+        let digest = ctx.keep("txt", std.bytes.of_str(loud))
+        ctx.lean = j_opt_bool(args, "lean", false)
+        "{\"digest\":\"$digest\",\"by\":\"${ctx.actor}\"}"
+    }
+}
+
+priv fn words() -> Vec<pe_script.ScriptLibrary> {
+    let text = "namespace words\n\npub service Said { fn said() -> str }\npub layer Said.Live(text: str): Said { fn said() -> str { text.clone() } }\npub fn said() -> str needs { Said } { Said.said() }\npub fn loud(text: str) -> str { \"$$text!\" }\n"
+    [pe_script.ScriptLibrary {
+        name: "words"
+        files: [("words.blood", text)]
+        entry: "pub fn note("
+        call: "{ let out = \"\"; provide { Said.Live(input_str) } { out = note() }; .Ok(out) }"
+    }]
+}
+
+priv fn notes_service(root: str) -> EngineService {
+    let svc = EngineService.local(root, Project.blank("notes", "Notes"))
+    let _ = svc.plugins.register_plugin<NotesPlugin>(NotesPlugin {})
+    svc
+}
+
+priv fn ask(mut svc: EngineService, op: str, args: str) -> str needs { Errands } {
+    match svc.call_plugin<NotesPlugin>(NotesPlugin {}, op, args) {
+        .Ok(out) => out.clone()
+        .Err(f) => "${f.code}: ${f.message} ${f.detail_json}"
+    }
+}
+
+priv fn head_of(svc: EngineService) -> str { match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" } }
+
+priv fn field(json: str, name: str) -> str {
+    match parse_json_obj(json) { .Ok(v) => j_opt_str(v, name) ?? "", .Err(_) => "" }
+}
+
+/// An empty folder of its own for a test.
+priv fn fresh_folder(name: str) -> str needs { std.sys.Fs } {
+    let root = "/tmp/pe-errands-tests/$name"
+    let _ = try std.sys.Fs.remove_tree(root)
+    let _ = try std.sys.Fs.make_dir_all("$root/notes")
+    root
+}
+
+test "the command of a plugin reads files and scripts and saves what it wrote as one revision" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        let root = fresh_folder("saves")
+        assert (try std.sys.Fs.write("$root/notes/start.txt", std.bytes.of_str("dear"))).is_ok()
+        let svc = notes_service(root)
+        let opened = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(_) => "" }
+        let (sid, first) = (field(opened, "session"), field(opened, "revision"))
+        assert sid != "" && first != ""
+        let args = "\"session\":\"$sid\",\"base\":\"$first\",\"text\":\"hello\""
+
+        // A dry run and a refused note change nothing.
+        let dry = ask(mut svc, "notes.add", "{$args,\"dryRun\":true}")
+        assert dry.starts_with("{\"dryRun\":true,") && dry.contains("\"changes\":1")
+        let bad = ask(mut svc, "notes.add", "{${args.replace("hello", "bad")},\"requestKey\":\"a\"}")
+        assert bad == "bad_note: This is no note. {\"fix\":\"text: \\\"good\\\"\"}"
+        assert head_of(svc) == first
+        assert !(std.sys.Fs.exists("$root/.engine") catch { _ => true })
+
+        // One revision, with the note and without the draft.
+        let saved = ask(mut svc, "notes.add", "{$args,\"requestKey\":\"b\"}")
+        let second = field(saved, "revision")
+        assert second != "" && second != first && saved.contains("\"by\":\"local\"")
+        let p = match svc.store.read_revision(second) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        assert (p.record("documents/note.json") ?? "") == "{\"text\":\"dear hello!\"}"
+        assert p.record("documents/draft.json") is .None
+
+        // The same request again gives the same answer. Another one on the old base is refused.
+        assert ask(mut svc, "notes.add", "{$args,\"requestKey\":\"b\"}") == saved
+        assert ask(mut svc, "notes.add", "{$args,\"requestKey\":\"c\"}").starts_with("revision_conflict: ")
+
+        // The file is stored, and a command can read it again.
+        let digest = pe_codec.digest(std.bytes.of_str("hello!").view_of())
+        assert ask(mut svc, "notes.look", "{\"session\":\"$sid\",\"digest\":\"$digest\"}") == "{\"note\":{\"text\":\"dear hello!\"},\"kept\":\"hello!\"}"
+        assert ask(mut svc, "notes.look", "{\"session\":\"$sid\",\"digest\":\"$digest\",\"revision\":\"$first\"}").contains("\"note\":null")
+
+        // Nothing new makes no revision. A lean answer is the command's own.
+        let same = ask(mut svc, "notes.add", "{${args.replace(first, second)},\"lean\":true,\"requestKey\":\"d\"}")
+        assert same == "{\"digest\":\"$digest\",\"by\":\"local\",\"revision\":\"$second\",\"unchanged\":true}"
+
+        // A stage waits for `tx.commit`.
+        let staged = ask(mut svc, "notes.add", "{${args.replace(first, second).replace("hello", "later")},\"stage\":true,\"requestKey\":\"e\"}")
+        assert field(staged, "stageId") != "" && head_of(svc) == second
+    }
+}
+
+test "a script that the compiler refuses names its lines" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        let svc = notes_service(fresh_folder("refuses"))
+        let told = |script: str| -> str {
+            match svc.try_plugin<NotesPlugin>(NotesPlugin {}, "notes.add", "{\"dryRun\":true,\"text\":\"x\",\"script\":${std.json.encode(script)}}") {
+                .Ok(out) => out.clone()
+                .Err(f) => "${f.code}: ${f.message} ${f.detail_json}"
+            }
+        }
+        assert told("pub fn note() -> str { loud(\"a\") }").starts_with("{\"digest\"")
+        let wrong = told("pub fn note() -> str {\n    let n = lound(\"a\")\n    n\n}")
+        assert wrong.starts_with("script_refused: Line 2: ") && wrong.contains("\"line\":2") && wrong.contains("lound is not bound; did you mean loud?")
+        let outside = told("pub fn note() -> str { std.sys.Fs.read_text(\"/etc/hosts\") }")
+        assert outside.starts_with("script_refused: ") && outside.contains("std.sys.Fs")
+        assert told("fn other() -> str { \"\" }").starts_with("script_refused: ")
+        let far = told("pub fn note() -> str {\n    let v: Vec<u64> = []\n    \"$${v[3]}\"\n}")
+        assert far.starts_with("script_failed: ") && far.contains("index")
+    }
+}

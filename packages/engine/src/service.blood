@@ -54,22 +54,144 @@ pub fn EngineService.with_actor_and_grants(
     }
 }
 
-/// Dispatches a registered `pe_plugin.AuthorPlugin` command through the service's session & `Grant` gate!
+/// How often a command can ask for something, see [[pe_plugin.Ask]].
+priv const MOST_ASKS: u64 = 256u64
+
+/// Runs the command of a plugin for a session. What it changes in the project becomes one revision.
 pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
     mut svc: EngineService,
     plugin: P,
     op: str,
     args_json: str,
-) -> Result<str, EngineFault> {
+) -> Result<str, EngineFault> needs { Errands } {
     let args = parse_json_obj(args_json)?
-    let sid = j_req_str(args, "session")?
-    let sess = svc.store.get_session(svc.actor, sid)?
+    let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
     if !sess.active {
         return .Err(EngineFault.new("session_closed", "Session is already closed"))
     }
-    let effective = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
-    let head_rev = svc.store.branch_head(sess.branch)?
-    svc.plugins.dispatch<P>(plugin, effective, head_rev, op, args_json)
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    let edits = match svc.plugins.commands.get_view(op) { .Some(def) => def.effect is .Edit, .None => false }
+    let saves = edits && !j_opt_bool(args, "dryRun", false)
+    if saves && extract_request_key(args) is .Ok(key) {
+        if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+    }
+    let head = svc.store.branch_head(sess.branch)?
+    let at = j_opt_str(args, if edits { "base" } else { "revision" }) ?? head.clone()
+    if saves && at != head { return .Err(branch_advanced(at, head)) }
+    svc.run_plugin<P>(plugin, .Some(move sess), op, args, args_json, at)
+}
+
+/// Runs the command of a plugin without a session, on the newest revision of `main`. It can change nothing.
+pub fn EngineService.try_plugin<P: pe_plugin.AuthorPlugin>(mut svc: EngineService, plugin: P, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let at = j_opt_str(args, "revision") ?? svc.store.branch_head("main")?
+    svc.run_plugin<P>(plugin, .None, op, args, args_json, at)
+}
+
+/// Calls the command, tells it what it asks for and calls it again, until it has come to its end.
+priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
+    mut svc: EngineService,
+    plugin: P,
+    sess: Option<Session>,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    at: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    let grants = match sess { .Some(s) => s.grants, .None => svc.allowed_grants }
+    let ctx = pe_plugin.AuthorCtx.new(grants, at)
+    ctx.actor = svc.actor.clone()
+    let before: Option<Project> = .None
+    for _ in 0u64..MOST_ASKS {
+        let done = try pe_plugin.dispatch_author_command<P>(plugin, svc.plugins.commands, mut ctx, op, args_json)
+        let out = match move done {
+            .Ok(it) => it.clone()
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
+                let answer = if ask is .Record { path } {
+                    if before is .None { before = .Some(svc.store.read_revision(at)?) }
+                    let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
+                    match found { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
+                } else {
+                    Errands.run(svc.store.root_label, ask)
+                }
+                ctx.answer(move ask, move answer)
+                continue
+            }
+            .Err(e) => return .Err(plugin_error_to_fault(e))
+        }
+        if ctx.changed.is_empty() && !ctx.lean { return .Ok(out) }
+        let dry = j_opt_bool(args, "dryRun", false)
+        let .Some(s) = sess else {
+            return if dry { .Ok(out) } else { .Err(EngineFault.new("session_required", "Only a session can change the project. Without one, `dryRun` shows what `$op` would do.")) }
+        }
+        let old = match before.take() { .Some(p) => move p, .None => svc.store.read_revision(at)? }
+        let next = old.clone_project()
+        for c in ctx.changed { next.put_record(c.path, c.text)? }
+        if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
+        return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean)
+    }
+    .Err(EngineFault.new("plugin_error", "`$op` asked for more than $MOST_ASKS things."))
+}
+
+priv fn branch_advanced(base: str, head: str) -> EngineFault {
+    EngineFault.with_detail("revision_conflict", "The target branch advanced", "{\"base\":\"$base\",\"head\":\"$head\",\"retry\":\"read_then_rebase\"}")
+}
+
+/// Saves an edit as a revision, as a stage (`stage`) or not at all (`dryRun`), and tells what it changed. The
+/// answer is `details` with where the edit went if it is `lean`, and has `details` as one of its fields else.
+priv fn EngineService.save_edit(
+    mut svc: EngineService,
+    sess: Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: Project,
+    next: Project,
+    details: str,
+    lean: bool,
+) -> Result<str, EngineFault> {
+    let dry = op == "scene.plan" || j_opt_bool(args, "dryRun", false)
+    let staged = op == "tx.stage" || j_opt_bool(args, "stage", false)
+    sess.require_grant(.Stage)?
+    if !dry && !staged { sess.require_grant(.Commit)? }
+    let key = if dry { "" } else { extract_request_key(args)? }
+    next.validate()?
+    let rows = diff_projects(old, next)?
+    let gone = JsonOut.with_capacity(256u64)
+    if dry {
+        gone.push_raw("\"dryRun\":true")
+    } else {
+        if staged {
+            gone.push_raw("\"stageId\":"); gone.push_str(svc.store.stage_tree(sess, base, next)?.id)
+        } else if rows.is_empty() {
+            gone.push_raw("\"revision\":"); gone.push_str(base); gone.push_raw(",\"unchanged\":true")
+        } else {
+            let message = j_opt_str(args, "message") ?? op.clone()
+            gone.push_raw("\"revision\":"); gone.push_str(svc.store.commit_tree(sess, base, .None, next, message)?.id)
+        }
+    }
+    let jb = JsonOut.with_capacity(details.len() + 512u64)
+    if lean {
+        // The rest of the answer is the command's own.
+        let own: [u8] = details.trim()
+        jb.push_raw(std.text.from_utf8_lossy(own[0u64..own.len() - 1u64]))
+        if own.len() > 2u64 { jb.push_byte(44u8) }
+        jb.push_raw(gone.into_str())
+    } else {
+        jb.push_byte(123u8)
+        jb.push_raw(gone.into_str())
+        jb.push_raw(",\"base\":"); jb.push_str(base)
+        jb.push_raw(",\"tree\":"); jb.push_str(next.fingerprint())
+        jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+        jb.push_raw(",\"invalidated\":"); jb.push_str_list(invalidated_subsystems(old, next, rows.view_of()).view_of())
+        jb.push_raw(",\"details\":"); jb.push_raw(details)
+    }
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    if !dry { svc.store.save_receipt(svc.actor, op, key, request_hash(args_json), out) }
+    .Ok(out)
 }
 
 /// Dispatches any built-in registry operation with full `Grant` checking and idempotency receipts.
@@ -461,56 +583,14 @@ pub fn EngineService.call(
         return .Ok(out)
     }
     if op == "scene.plan" || op == "scene.patch" || op == "tx.stage" {
-        let dry_run = op == "scene.plan" || j_opt_bool(args, "dryRun", false)
-        let staged = op == "tx.stage" || j_opt_bool(args, "stage", false)
-        if !dry_run {
-            let key = extract_request_key(args)?
-            let rhash = request_hash(args_json)
-            if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-            let base = j_req_str(args, "base")?
-            let orig = svc.store.read_revision(base)?
-            let cand = orig.clone_project()
-            let details = apply_patch_batch(mut cand, args)?
-            let rows = diff_projects(orig, cand)?
-            let inv = invalidated_subsystems(orig, cand, rows.view_of())
-            if staged {
-                let rec = svc.store.stage_tree(sess, base, cand)?
-                let jb = JsonOut.with_capacity(256u64)
-                jb.push_raw("{\"stageId\":"); jb.push_str(rec.id)
-                jb.push_raw(",\"base\":"); jb.push_str(base)
-                jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
-                jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
-                jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
-                let out = jb.into_str()
-                svc.store.save_receipt(svc.actor, op, key, rhash, out)
-                return .Ok(out)
-            }
-            let msg = match j_opt_str(args, "message") { .Some(m) => m, .None => op.clone() }
-            let rev = svc.store.commit_tree(sess, base, .None, cand, msg)?
-            let jb = JsonOut.with_capacity(256u64)
-            jb.push_raw("{\"revision\":"); jb.push_str(rev.id)
-            jb.push_raw(",\"base\":"); jb.push_str(base)
-            jb.push_raw(",\"tree\":"); jb.push_str(rev.tree)
-            jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
-            jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
-            jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
-            let out = jb.into_str()
-            svc.store.save_receipt(svc.actor, op, key, rhash, out)
-            return .Ok(out)
+        if op != "scene.plan" && !j_opt_bool(args, "dryRun", false) {
+            if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
         }
         let base = j_req_str(args, "base")?
-        let orig = svc.store.read_revision(base)?
-        let cand = orig.clone_project()
-        let details = apply_patch_batch(mut cand, args)?
-        let rows = diff_projects(orig, cand)?
-        let inv = invalidated_subsystems(orig, cand, rows.view_of())
-        let jb = JsonOut.with_capacity(256u64)
-        jb.push_raw("{\"dryRun\":true,\"base\":"); jb.push_str(base)
-        jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
-        jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
-        jb.push_raw(",\"tree\":"); jb.push_str(cand.fingerprint())
-        jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
-        return .Ok(jb.into_str())
+        let old = svc.store.read_revision(base)?
+        let next = old.clone_project()
+        let details = apply_patch_batch(mut next, args)?
+        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false)
     }
     if op == "tx.commit" {
         let key = extract_request_key(args)?

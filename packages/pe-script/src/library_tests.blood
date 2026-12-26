@@ -1,0 +1,83 @@
+/// Scripts in the words of a library: many of them share one folder and one database of the compiler.
+namespace pe_script
+
+priv fn words() -> ScriptLibrary {
+    ScriptLibrary {
+        name: "words"
+        files: [("words.blood", "namespace words\n\npub fn twice(n: i64) -> i64 { n * 2 }\npub fn many(n: u64) -> str { let out = std.bytes.Bytes.new(); for _ in 0u64..n { out.push_byte('x') }; out.into_str_lossy() }\n")]
+        entry: "pub fn say("
+        call: ".Ok(say(input_str))"
+    }
+}
+
+priv fn answer(source: str, input: str) -> str needs { LibraryScripts } {
+    match LibraryScripts.call(words(), source, input) {
+        .Ok(text) => text.clone()
+        .Err(.Refused { all }) => {
+            let out = "refused"
+            for r in all { out = "$out | ${r.code} ${r.message} | ${r.line ?? 0u32} ${r.at}" }
+            out
+        }
+        .Err(.Confined { reason }) => "confined $reason"
+        .Err(.Failed { message }) => "failed $message"
+        .Err(.Host { message }) => "host $message"
+    }
+}
+
+priv fn build_only(source: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opts = CompileOptions.default(script_cache_folder(), "words", "words.v1")
+    opts.fuel_limit = LIBRARY_SCRIPT_STEPS
+    opts.library = .Some(words())
+    match compile_script(opts, source) { .Ok(a) => if a.cache_hit { "found" } else { "built" }, .Err(_) => "refused" }
+}
+
+test "scripts that are built at the same time each give their own answer" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw, LibraryScripts.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // New every time, so that the compiler has to work.
+        let now = std.sys.Process.pid()
+        let script = |i: u64| -> str { "pub fn say(input: str) -> str { \"$$input ${i}: $${twice(${i + 1u64})} // $now\" }" }
+        let (one, two, three) = (script(1u64), script(2u64), script(3u64))
+        scope {
+            let a = fork { build_only(one) }
+            let b = fork { build_only(two) }
+            let c = fork { build_only(three) }
+            assert "${a.join_ok()} ${b.join_ok()} ${c.join_ok()}" == "built built built"
+        }
+        assert build_only(one) == "found"
+        assert answer(one, "script") == "script 1: 4 // $now"
+        assert answer(two, "script") == "script 2: 6 // $now"
+        assert answer(three, "script") == "script 3: 8 // $now"
+    }
+}
+
+test "a long answer comes whole, and a wrong script names its lines" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw, LibraryScripts.Live } {
+        assert answer("pub fn say(_i: str) -> str { many(300000) }", "").len() == 300000u64
+        let wrong = answer("pub fn say(_i: str) -> str {\n    let a = twice(1.5)\n    \"\"\n}", "")
+        assert wrong == "refused | type_mismatch expected `i64`, found `f64`: convert it with `.to_i64()` | 2 "
+        let unknown = answer("pub fn say(_i: str) -> str {\n\n    thrice(2)\n}", "")
+        assert unknown.contains("thrice") && unknown.contains("| 3 thrice")
+        assert answer("pub fn say(_i: str) -> str { std.sys.Fs.read_text(\"a\") }", "").starts_with("confined A script cannot use `std.sys.Fs`")
+        let own = answer("pub fn say(_i: str) -> str { \"\" }\nfn twice(n: i64) -> i64 { n }", "")
+        assert own == "refused | duplicate_definition `twice` is a word of the library, so the script cannot have its own. | 2 twice"
+        assert answer("pub fn say(_i: str) -> str { quux(1) }", "") == "refused | unbound_name Nothing is called `quux`. | 1 quux"
+    }
+}
+
+test "code is told from comments and texts, and stays in its place" {
+    let shown = |src: str| -> str { let out = without_comments_and_strings(src); assert out.len() == src.len(); out }
+    assert shown("a // b {\nc") == "a       \nc"
+    assert shown("a /* b\n } */ c") == "a     \n      c"
+    assert shown("f(\"x } $$n $${g(\"}\")} y\") }") == "f(          g(   )    ) }"
+    assert shown("r#\"a \" } \"# + r\"b\" + car") == "            +      + car"
+    assert shown("x == '{' || y == '\\n'") == "x ==     || y ==     "
+    assert validate_confinement("pub fn run(s: str, i: str) -> Result<str, str> { .Ok(\"$${std.sys.Fs.read_text(s)}\") }") is .Err(_)
+}
+
+test "a function that gives nothing back can end with any call" {
+    let entry = "pub fn model("
+    assert with_dropped_value("pub fn model() needs { Recipe } {\n    part(\"}\")\n}\nfn b() {}", entry) == "pub fn model() needs { Recipe } {\n    part(\"}\")\n ; () }\nfn b() {}"
+    assert with_dropped_value("pub fn model() {}", entry) == "pub fn model() {}"
+    let value = "pub fn model() -> str needs { Recipe } { \"\" }"
+    assert with_dropped_value(value, entry) == value
+}

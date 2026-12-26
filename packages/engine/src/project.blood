@@ -678,6 +678,87 @@ pub fn Project.validate(p: Project) -> Result<(), EngineFault> {
     ))
 }
 
+/// The folder of a record, its id and what follows the id: `scripts/door.venom` is a script called `door`.
+priv const RECORD_FOLDERS: [(str, str); 9] = [
+    ("scenes", ".scene.json"), ("scripts", ".venom"), ("routes", ".json"), ("kits", ".json"), ("documents", ".json"),
+    ("materials", ".json"), ("material-instances", ".json"), ("material-functions", ".json"), ("assets", ".asset.json"),
+]
+
+priv fn record_place(path: str) -> Option<(str, str)> {
+    for (folder, ending) in RECORD_FOLDERS {
+        if path.starts_with("$folder/") && path.ends_with(ending) {
+            let b: [u8] = path
+            let id = std.text.from_utf8_lossy(b[folder.len() + 1u64..b.len() - ending.len()])
+            return if id.contains("/") { .None } else { .Some((folder.clone(), id)) }
+        }
+    }
+    .None
+}
+
+/// One of the records that [[Project.source_records]] writes, without `game.lock`.
+pub fn Project.record(p: Project, path: str) -> Option<str> {
+    if path == "game.json" { return .Some(p.game.to_json()) }
+    if path == "ui/config.json" { return if p.ui_json == "null" { .None } else { .Some(p.ui_json.clone()) } }
+    let .Some((folder, id)) = record_place(path) else { return .None }
+    if folder == "scenes" { return if id == p.scene.scene { .Some(p.scene.to_json()) } else { .None } }
+    if folder == "assets" {
+        let .Some(a) = p.assets.get_view(id) else { return .None }
+        let jb = JsonOut.with_capacity(a.settings_json.len() + 256u64)
+        push_asset_json(mut jb, a)
+        return .Some(jb.into_str())
+    }
+    let found = if folder == "scripts" { p.scripts.get_view(id) }
+        else if folder == "routes" { p.routes.get_view(id) }
+        else if folder == "kits" { p.kits.get_view(id) }
+        else if folder == "documents" { p.documents.get_view(id) }
+        else if folder == "materials" { p.materials.get_view(id) }
+        else if folder == "material-instances" { p.material_instances.get_view(id) }
+        else { p.material_functions.get_view(id) }
+    match found { .Some(t) => .Some(t.to_owned()), .None => .None }
+}
+
+/// Puts a record in the place of the one with its path, or takes it away.
+pub fn Project.put_record(mut p: Project, path: str, text: Option<str>) -> Result<(), EngineFault> {
+    let nowhere = || EngineFault.new("invalid_record", "A project has no record `$path` that a command could change.")
+    if path == "ui/config.json" { p.ui_json = text.clone() ?? "null"; return .Ok(()) }
+    if path == "game.json" {
+        let .Some(t) = text else { return .Err(nowhere()) }
+        p.game = parse_game_config(parse_json_obj(t)?)?
+        return .Ok(())
+    }
+    let .Some((folder, id)) = record_place(path) else { return .Err(nowhere()) }
+    if folder == "scenes" {
+        let .Some(t) = text else { return .Err(nowhere()) }
+        if id != p.scene.scene { return .Err(nowhere()) }
+        p.scene = parse_scene_doc(parse_json_obj(t)?)?
+        return .Ok(())
+    }
+    let _ = check_id(id)?
+    if folder == "assets" {
+        match text {
+            .Some(t) => { let _ = p.assets.insert(id.clone(), parse_asset_record(id, parse_json_obj(t)?)?) }
+            .None => { let _ = p.assets.remove(id) }
+        }
+        return .Ok(())
+    }
+    if text is .Some(t) && folder != "scripts" { let _ = parse_json_obj(t)? }
+    if folder == "scripts" { put_text(mut p.scripts, id, text) }
+        else if folder == "routes" { put_text(mut p.routes, id, text) }
+        else if folder == "kits" { put_text(mut p.kits, id, text) }
+        else if folder == "documents" { put_text(mut p.documents, id, text) }
+        else if folder == "materials" { put_text(mut p.materials, id, text) }
+        else if folder == "material-instances" { put_text(mut p.material_instances, id, text) }
+        else { put_text(mut p.material_functions, id, text) }
+    .Ok(())
+}
+
+priv fn put_text(mut m: pe_codec.SortedMap<str>, id: str, text: Option<str>) {
+    match text {
+        .Some(t) => { let _ = m.insert(id.clone(), t.clone()) }
+        .None => { let _ = m.remove(id) }
+    }
+}
+
 /// Emits the canonical relative file map (`source::records` parity) with `.venom` scripts & `game.lock`.
 pub fn Project.source_records(p: Project) -> pe_codec.SortedMap<str> {
     let files = pe_codec.SortedMap.new<str>()

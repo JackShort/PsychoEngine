@@ -1,0 +1,234 @@
+/// Scripts that are written in the words of a library, such as the recipes of models.
+namespace pe_script
+
+/// A library is the texts of a package. The script becomes one more file of it, so it writes the
+/// library's words without a name before them.
+pub struct ScriptLibrary {
+    /// The namespace of its files.
+    pub name: str
+    /// The name and the text of each file.
+    pub files: Vec<(str, str)>
+    /// How the function begins that every script has, such as `pub fn model(`.
+    pub entry: str
+    /// The call of a script: an expression that makes a `Result<str, str>` of `input_str`.
+    pub call: str
+}
+
+pub fn ScriptLibrary.digest(l: ScriptLibrary) -> str {
+    let all = std.bytes.Bytes.new()
+    for (file, text) in l.files { all.push_str("$file ${text.len()}\n"); all.push_str(text) }
+    all.push_str(l.call)
+    pe_codec.digest(all.view_of())
+}
+
+/// The script with ` ; ()` before the end of its first function, if that gives nothing back. A script often
+/// ends with a call whose value nobody needs, which would else be a value of the wrong type. All lines stay
+/// where they are.
+priv fn with_dropped_value(source: str, entry: str) -> str {
+    let code = without_comments_and_strings(source)
+    let start = (try code.find(entry)).ok() ?? return source.clone()
+    let b: [u8] = code
+    let open = start
+    while open < b.len() && b[open] != '{' { open += 1u64 }
+    // The braces of `needs { … }` come before those of the body.
+    if code[start..open].contains("->") { return source.clone() }
+    if code[start..open].contains("needs") {
+        while open < b.len() && b[open] != '}' { open += 1u64 }
+        while open < b.len() && b[open] != '{' { open += 1u64 }
+        if open < b.len() && code[start..open].contains("->") { return source.clone() }
+    }
+    let deep = 0u64
+    for i in open..b.len() {
+        if b[i] == '{' { deep += 1u64 }
+        if b[i] == '}' {
+            deep -= 1u64
+            if deep == 0u64 { return if code[open + 1u64..i].trim().len() == 0u64 { source.clone() } else { "${source[..i]} ; () ${source[i..]}" } }
+        }
+    }
+    source.clone()
+}
+
+/// The library's own files, once.
+priv fn write_library(root: str, library: ScriptLibrary) -> Result<(), CompileError> needs { std.sys.Fs } {
+    let done = "$root/written"
+    if std.sys.Fs.exists(done) catch { _ => false } { return .Ok(()) }
+    for (file, text) in library.files {
+        if (try std.sys.Fs.write("$root/script/src/$file", std.bytes.of_str(text))).is_err() { return .Err(.Io { msg: "'$root/script/src/$file' cannot be written" }) }
+    }
+    if (try std.sys.Fs.write(done, std.bytes.of_str("ok"))).is_err() { return .Err(.Io { msg: "'$done' cannot be written" }) }
+    .Ok(())
+}
+
+pub enum LibraryScriptError {
+    /// What the compiler refuses, at least one entry.
+    Refused { all: Vec<ScriptRefusal> }
+    /// The script reaches for something outside its library, or has no function to begin with.
+    Confined { reason: str }
+    /// It ran and ended with an error.
+    Failed { message: str }
+    /// The compiler or a file is at fault, not the script.
+    Host { message: str }
+}
+
+/// Runs scripts that are written in the words of a library.
+pub service LibraryScripts {
+    /// Compile the script, unless that was done before, and call it once.
+    fn call(library: ScriptLibrary, source: str, input: str) -> Result<str, LibraryScriptError>
+}
+
+pub layer LibraryScripts.Live: LibraryScripts needs { std.sys.Env, std.sys.Fs, std.sys.Process, ScriptDlRaw } {
+    fn call(library: ScriptLibrary, source: str, input: str) -> Result<str, LibraryScriptError> { call_library_script(library, source, input) }
+}
+
+/// The folder for compiled scripts. It holds nothing that cannot be made again.
+pub fn script_cache_folder() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PE_SCRIPT_CACHE") { .Some(v) if v.len() > 0u64 => v, _ => "/tmp/pe-script-cache-v4" }
+}
+
+/// How many steps a script with a library may take.
+priv const LIBRARY_SCRIPT_STEPS: u64 = 500_000_000u64
+
+priv fn call_library_script(
+    library: ScriptLibrary,
+    source: str,
+    input: str,
+) -> Result<str, LibraryScriptError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, ScriptDlRaw } {
+    let opts = CompileOptions.default(script_cache_folder(), library.name, "${library.name}.v1")
+    opts.fuel_limit = LIBRARY_SCRIPT_STEPS
+    opts.library = .Some(library.clone())
+    let made = compile_script(opts, source)
+    let art = match made {
+        .Ok(a) => a
+        .Err(.Confined { err }) => {
+            let token = err.forbidden_token
+            return .Err(.Confined { reason: if token.len() == 0u64 { err.reason.clone() } else { "A script cannot use `$token`. It has neither files nor programs, only the words of its library." } })
+        }
+        .Err(.Io { msg }) => return .Err(.Host { message: msg.clone() })
+        .Err(.CompilerFailed { exit_code, stdout, stderr }) => {
+            let all = script_refusals(stdout, library.name, source)
+            if !all.is_empty() { return .Err(.Refused { all: move all }) }
+            let said = if stderr.trim().len() == 0u64 { stdout } else { stderr }
+            return .Err(.Host { message: "The compiler ended with $exit_code and said: ${said[..std.text.floor_char_boundary(said, 600u64)]}" })
+        }
+    }
+    let loaded = ScriptSession.load(art.abi_tag, art.path, "")
+    let sess = match move loaded {
+        .Ok(s) => move s
+        .Err(_) => return .Err(.Host { message: "The compiled script `${art.path}` cannot be loaded." })
+    }
+    defer sess.close()
+    match sess.invoke(input) {
+        .Ok(o) => .Ok(o.next_state.clone())
+        .Err(.ScriptError { status: _, message }) => .Err(.Failed { message: message.clone() })
+        .Err(_) => .Err(.Failed { message: "The script ended without an answer." })
+    }
+}
+
+/// What the compiler refuses in a script, one entry per refusal.
+@derive(Eq, Show)
+pub struct ScriptRefusal {
+    pub code: str
+    pub message: str
+    pub line: Option<u32>
+    /// The name in front of the place that the compiler points at.
+    pub at: str
+    pub hint: Option<str>
+}
+
+/// The refusals in the compiler's answer for a script with a library. A refusal in the library itself has no line.
+pub fn script_refusals(answer: str, library: str, source: str) -> Vec<ScriptRefusal> {
+    let out: Vec<ScriptRefusal> = []
+    let all = std.json.Value.parse(answer) catch { _ => return out }
+    let .Some(.List { items }) = all.get_view("diagnostics") else { return out }
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value: text } { out.push(refusal_of(text.clone(), library, source)) }
+    }
+    out
+}
+
+priv fn refusal_of(text: str, library: str, source: str) -> ScriptRefusal {
+    let lines = text.split("\n")
+    let head: str = lines[0u64]
+    let told = after(head, "rejected ") ?? head.clone()
+    let code = before(told, ": ") ?? "refused"
+    // The end of the first line says where: `(name) at file:line:column (expr n)`.
+    let message = after(told, ": ") ?? told.clone()
+    message = before_last(message, " at script/src/") ?? message
+    message = before_last(message, " (") ?? message
+    let place = after(head, "script/src/entry.blood:")
+    let spot: Option<(u32, u32)> = match place { .Some(p) => spot_of(p), .None => .None }
+    let hint: Option<str> = .None
+    let at = ""
+    for line in lines {
+        if line.starts_with("  hint: ") { hint = after(line, "  hint: ") }
+        if spot is .Some((l, c)) && line.starts_with("$l | ") { at = name_at(after(line, " | ") ?? "", c.to_u64() - 1u64) }
+    }
+    if code == "duplicate_definition" && between(message, "`", "`") is .Some(full) {
+        let name = full.replace("$library.", "")
+        return ScriptRefusal {
+            code, message: "`$name` is a word of the library, so the script cannot have its own.", line: line_of_name(source, name)
+            at: name.clone(), hint: .Some("Give yours another name, such as `own_$name`.")
+        }
+    }
+    // The compiler gives the bare name when it knows no similar one.
+    if code == "unbound_name" && message == at { message = "Nothing is called `$at`." }
+    // The author of a script writes the library's words without a name before them.
+    ScriptRefusal { code, message: message.replace("$library.", ""), line: match spot { .Some((l, _)) => .Some(l), .None => .None }, at, hint }
+}
+
+/// The line that declares a name.
+priv fn line_of_name(source: str, name: str) -> Option<u32> {
+    let lines = source.split("\n")
+    for i in 0u64..lines.len() {
+        for word in ["fn", "const", "struct", "enum", "type"] {
+            if lines[i].contains("$word $name(") || lines[i].contains("$word $name:") || lines[i].contains("$word $name ") { return .Some((i + 1u64).to_u32()) }
+        }
+    }
+    .None
+}
+
+priv fn between(text: str, open: str, close: str) -> Option<str> {
+    let .Some(rest) = after(text, open) else { return .None }
+    before(rest, close)
+}
+
+/// The line and the column at the beginning of `35:14 (expr 1)`.
+priv fn spot_of(place: str) -> Option<(u32, u32)> {
+    let n = place.split(":")
+    let line = leading_number(n[0u64]) ?? 0u32
+    if line == 0u32 { return .None }
+    let column = if n.len() > 1u64 { leading_number(n[1u64]) ?? 1u32 } else { 1u32 }
+    .Some((line, if column == 0u32 { 1u32 } else { column }))
+}
+
+/// The number before the first space.
+priv fn leading_number(text: str) -> Option<u32> {
+    let end = (try text.find(" ")).ok() ?? text.len()
+    (try std.num.parse_u32(text[..end])).ok()
+}
+
+/// The name that begins at a place of a line, or the last one before it: `box` for both `box` and `(` in
+/// `box(`. A number is no name.
+priv fn name_at(line: str, at: u64) -> str {
+    let b: [u8] = line
+    let end = if at < b.len() { at } else { b.len() }
+    while end < b.len() && is_word_byte(b[end]) { end += 1u64 }
+    let start = end
+    while start > 0u64 && is_word_byte(b[start - 1u64]) { start -= 1u64 }
+    if start < b.len() && b[start] >= '0' && b[start] <= '9' { "" } else { std.text.from_utf8_lossy(b[start..end]) }
+}
+
+priv fn after(text: str, mark: str) -> Option<str> {
+    let .Some(i) = (try text.find(mark)).ok() else { return .None }
+    .Some(text[i + mark.len()..].clone())
+}
+
+priv fn before(text: str, mark: str) -> Option<str> {
+    let .Some(i) = (try text.find(mark)).ok() else { return .None }
+    .Some(text[..i].clone())
+}
+
+priv fn before_last(text: str, mark: str) -> Option<str> {
+    let .Some(i) = (try text.rfind(mark)).ok() else { return .None }
+    .Some(text[..i].clone())
+}

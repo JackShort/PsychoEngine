@@ -11,6 +11,8 @@ pub struct CompileOptions {
     pub state_type: Option<str>
     pub fuel_limit: u64
     pub venom_version: str
+    /// The words that the script is written in, if they are not only those of Venom.
+    pub library: Option<ScriptLibrary>
 }
 
 pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str) -> CompileOptions {
@@ -23,6 +25,7 @@ pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str)
         state_type: .None
         fuel_limit: world.DEFAULT_GAMEPLAY_MAX_STEPS
         venom_version: VENOM_TOOLCHAIN.clone()
+        library: .None
     }
 }
 
@@ -76,7 +79,8 @@ pub fn compute_cache_key(opts: CompileOptions, script_source: str) -> str {
         world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
     )
     let st_name = match opts.state_type { .Some(s) => s.clone(), .None => "" }
-    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${host_target_triple()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n---\n${script_source}"
+    let library = match opts.library { .Some(l) => "${l.digest()}\n", .None => "" }
+    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${host_target_triple()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n${library}---\n${script_source}"
     let b: [u8] = payload
     pe_codec.digest(b)
 }
@@ -113,11 +117,13 @@ pub fn generate_wrapper_source(
     let call_expr = match entry_kind {
         .Run => "run(state_str, input_str)"
         .Step => "step(state_str, input_str)"
+        .Library => match opts.library { .Some(l) => l.call.clone(), .None => "" }
     }
+    let namespace_name = match opts.library { .Some(l) => l.name.clone(), .None => "pe_user_script" }
     let b = std.bytes.Bytes.with_capacity(script_source.len() + 1600u64)
     // The script starts on the first line, so that the compiler names the lines of its author.
-    b.push_str("namespace pe_user_script; ")
-    b.push_str(script_source)
+    b.push_str("namespace ${namespace_name}; ")
+    b.push_str(match opts.library { .Some(l) => with_dropped_value(script_source, l.entry), .None => script_source.clone() })
     b.push_str("\n\n// Generated from here on: the entry points that the engine calls (`caps: []`, no FFI).\n")
     b.push_str("priv const PE_SCRIPT_FUEL_LIMIT: u64 = ${opts.fuel_limit}u64\n")
     b.push_str("priv const PE_ABI_VERSION: u64 = ${abi_tag.abi_version}u64\n")
@@ -192,58 +198,92 @@ priv fn chosen_toolchain(bin: str, store: str) -> (str, str) needs { std.sys.Env
     (if bin.len() > 0u64 { bin.clone() } else { own_bin }, if store.len() > 0u64 { store.clone() } else { own_store })
 }
 
-/// Compiles a `.venom` script to a native `cdylib` (`.dylib`/`.so`/`.dll`) using a deterministic
-/// BLAKE3 artifact cache. Re-compiling an identical script hits cache in < 1 ms with zero rebuilds!
+/// What a compile makes, worked out before anything is written.
+priv struct CompilePlan {
+    entry_kind: ScriptEntryKind
+    abi_tag: world.ScriptAbiTag
+    key: str
+    artifact_path: str
+}
+
+priv fn plan_compile(opts: CompileOptions, script_source: str) -> Result<CompilePlan, CompileError> {
+    let checked = match opts.library {
+        .Some(l) => validate_library_script(script_source, l.entry)
+        .None => validate_confinement(script_source)
+    }
+    let entry_kind = match checked {
+        .Ok(k) => k
+        .Err(err) => return .Err(.Confined { err: err.clone() })
+    }
+    let key = compute_cache_key(opts, script_source)
+    .Ok(CompilePlan {
+        entry_kind
+        abi_tag: world.ScriptAbiTag.new(opts.module_id, opts.state_schema, world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+        key: key.clone()
+        artifact_path: "${opts.cache_dir}/artifacts/${key}${host_dylib_ext()}"
+    })
+}
+
+/// The compiled script, if it is in the cache.
+priv fn CompilePlan.found(plan: CompilePlan) -> Result<Option<CompiledArtifact>, CompileError> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(plan.artifact_path) catch { _ => return .Err(.Io { msg: "failed to stat script artifact cache" }) }
+    .Ok(if exists { .Some(plan.artifact(true, "", "")) } else { .None })
+}
+
+priv fn CompilePlan.artifact(plan: CompilePlan, cache_hit: bool, stdout: str, stderr: str) -> CompiledArtifact {
+    CompiledArtifact {
+        path: plan.artifact_path.clone()
+        cache_key: plan.key.clone()
+        cache_hit
+        entry_kind: plan.entry_kind
+        abi_tag: plan.abi_tag
+        compiler_stdout: stdout.clone()
+        compiler_stderr: stderr.clone()
+    }
+}
+
+/// Compiles a `.venom` script to a native `cdylib` (`.dylib`/`.so`/`.dll`), unless the cache has it by the
+/// digest of its text and options. Those who want the same script at the same time wait for one build.
+///
+/// All scripts of a library share one folder and one database of the compiler, which makes every build after
+/// the first one short. Two builds in one database would mix up their scripts, so they take turns.
 pub fn compile_script(
     opts: CompileOptions,
     script_source: str,
 ) -> Result<CompiledArtifact, CompileError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    // 1. Validate compile-time confinement BEFORE touching disk or invoking the compiler
-    let entry_kind = match validate_confinement(script_source) {
-        .Ok(k) => k
-        .Err(err) => return .Err(.Confined { err })
+    let plan = plan_compile(opts, script_source)?
+    if plan.found()? is .Some(a) { return .Ok(a) }
+    let key12 = short_hex(plan.key, 12u64)
+    let (root, db) = match opts.library {
+        .Some(l) => { let at = "${opts.cache_dir}/library/${short_hex(l.digest(), 12u64)}"; (at, "$at/db") }
+        .None => ("${opts.cache_dir}/build/$key12", "${opts.cache_dir}/db/$key12")
     }
-
-    let abi_tag = world.ScriptAbiTag.new(
-        opts.module_id,
-        opts.state_schema,
-        world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
-    )
-    let key = compute_cache_key(opts, script_source)
-    let key12 = short_hex(key, 12u64)
-    let art_dir = "${opts.cache_dir}/artifacts"
-    let artifact_path = "${art_dir}/${key}${host_dylib_ext()}"
-
-    // 2. Fast BLAKE3 artifact cache hit (< 1 ms, skips compiler entirely!)
-    let exists = std.sys.Fs.exists(artifact_path) catch {
-        _ => return .Err(.Io { msg: "failed to stat script artifact cache" })
+    for folder in ["${opts.cache_dir}/artifacts", "$root/script/src", db.clone()] {
+        if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .Err(.Io { msg: "failed to create '$folder'" }) }
     }
-    if exists {
-        return .Ok(CompiledArtifact {
-            path: artifact_path
-            cache_key: key
-            cache_hit: true
-            entry_kind
-            abi_tag
-            compiler_stdout: ""
-            compiler_stderr: ""
-        })
-    }
+    let turn = std.sys.Fs.lock_path("$root/turn") catch { _ => return .Err(.Io { msg: "failed to lock '$root'" }) }
+    let out = plan.build(opts, script_source, root, db)
+    turn.release()
+    out
+}
 
-    // 3. Materialize confined temporary workspace + package (`caps: []`, zero FFI/deps)
-    let build_root = "${opts.cache_dir}/build/${key12}"
+/// Writes the script as a package into `build_root` and compiles it. A script with a library gets the
+/// compiler's answer as JSON, see [[script_refusals]].
+priv fn CompilePlan.build(
+    plan: CompilePlan,
+    opts: CompileOptions,
+    script_source: str,
+    build_root: str,
+    db_dir: str,
+) -> Result<CompiledArtifact, CompileError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Another program may have built it in the meantime.
+    if plan.found()? is .Some(a) { return .Ok(a) }
+    if opts.library is .Some(l) { write_library(build_root, l)? }
+    // The script starts as `caps: []`, without FFI and without other packages.
     let pkg_src_dir = "${build_root}/script/src"
-    let db_dir = "${opts.cache_dir}/db/${key12}"
-    if (try std.sys.Fs.make_dir_all(art_dir)).is_err()
-        || (try std.sys.Fs.make_dir_all(pkg_src_dir)).is_err()
-        || (try std.sys.Fs.make_dir_all(db_dir)).is_err()
-    {
-        return .Err(.Io { msg: "failed to create pe-script cache/build directories" })
-    }
-
     let ws_manifest = "Workspace {\n    members: [\"script\"]\n}\n"
     let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
-    let wrapper_src = generate_wrapper_source(opts, script_source, entry_kind, abi_tag)
+    let wrapper_src = generate_wrapper_source(opts, script_source, plan.entry_kind, plan.abi_tag)
 
     let ws_b = std.bytes.of_str(ws_manifest)
     let pkg_b = std.bytes.of_str(pkg_manifest)
@@ -257,7 +297,9 @@ pub fn compile_script(
 
     // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --fuel --rt-prefix pe_scr_<hash>`)
     let (compiler_bin, std_store) = chosen_toolchain(opts.compiler_bin, opts.std_store)
-    let rt_prefix = "pe_scr_${key12}"
+    let rt_prefix = "pe_scr_${short_hex(plan.key, 12u64)}"
+    // Beside its place first, so that nobody finds half of it.
+    let part = "${plan.artifact_path}.part"
     let cmd = if std_store.len() > 0u64 {
         let c = std.sys.command("/usr/bin/env")
         std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
@@ -279,10 +321,14 @@ pub fn compile_script(
         std.sys.arg(mut cmd, "--state-type")
         std.sys.arg(mut cmd, st)
     }
+    if opts.library is .Some(_) {
+        std.sys.arg(mut cmd, "--all-errors")
+        std.sys.arg(mut cmd, "--format=json")
+    }
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_dir)
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, artifact_path)
+    std.sys.arg(mut cmd, part)
     std.sys.in_dir(mut cmd, build_root)
 
     let out = std.sys.Process.run_status(cmd) catch {
@@ -301,13 +347,6 @@ pub fn compile_script(
         })
     }
 
-    .Ok(CompiledArtifact {
-        path: artifact_path
-        cache_key: key
-        cache_hit: false
-        entry_kind
-        abi_tag
-        compiler_stdout: out.stdout
-        compiler_stderr: out.stderr
-    })
+    if (try std.sys.Fs.rename(part, plan.artifact_path)).is_err() { return .Err(.Io { msg: "failed to store '${plan.artifact_path}'" }) }
+    .Ok(plan.artifact(false, out.stdout, out.stderr))
 }

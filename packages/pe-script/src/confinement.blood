@@ -12,6 +12,8 @@ namespace pe_script
 pub enum ScriptEntryKind {
     Run
     Step
+    /// A script in the words of a library, which says itself how it is called.
+    Library
 }
 
 pub struct ConfinementError {
@@ -19,78 +21,106 @@ pub struct ConfinementError {
     pub forbidden_token: str
 }
 
-/// Strips `//` line comments, `/* ... */` block comments, and double-quoted string literals so
-/// confinement scanning checks executable code tokens without false positives on prose/JSON.
-priv fn strip_comments_and_strings(src: str) -> str {
-    let bytes: [u8] = src
-    let n = bytes.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    let in_str = false
-    let in_line_comment = false
-    let in_block_comment = false
-    while i < n {
-        let b = bytes[i]
-        let next: u8 = if i + 1u64 < n { bytes[i + 1u64] } else { 0u8 }
-        if in_line_comment {
-            if b == 10u8 {
-                in_line_comment = false
-                out.push_byte(10u8)
-            }
+/// The code of a script with spaces in the place of its comments and texts, so that words in them are not
+/// taken for code. Every byte of code keeps its place. What stands in `${ }` of a text is code.
+priv fn without_comments_and_strings(src: str) -> str {
+    let b: [u8] = src
+    let out = Vec.filled<u8>(b.len(), ' ')
+    let at = |i: u64| -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+    // The open braces around each text that an interpolation has interrupted.
+    let outer: Vec<u64> = []
+    let depth = 0u64
+    let text = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' { out[i] = c }
+        if text {
+            if c == '\\' || (c == '$' && at(i + 1u64) == '$') { i += 2u64; continue }
+            if c == '"' { text = false }
+            if c == '$' && at(i + 1u64) == '{' { outer.push(depth); depth = 0u64; text = false; i += 1u64 }
             i += 1u64
             continue
         }
-        if in_block_comment {
-            if b == 42u8 && next == 47u8 {
-                in_block_comment = false
-                i += 2u64
-                out.push_byte(32u8)
-            } else {
-                i += 1u64
-            }
+        if c == '/' && at(i + 1u64) == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1u64 }
             continue
         }
-        if in_str {
-            if b == 92u8 && i + 1u64 < n {
-                i += 2u64
+        if c == '/' && at(i + 1u64) == '*' {
+            i += 2u64
+            while i < b.len() && !(b[i] == '*' && at(i + 1u64) == '/') { if b[i] == '\n' { out[i] = '\n' }; i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == '"' { text = true; i += 1u64; continue }
+        if c == 'r' && (at(i + 1u64) == '#' || at(i + 1u64) == '"') && (i == 0u64 || !is_word_byte(b[i - 1u64])) {
+            let marks = 0u64
+            while at(i + 1u64 + marks) == '#' { marks += 1u64 }
+            if at(i + 1u64 + marks) == '"' {
+                i = after_raw_text(b, i + 2u64 + marks, marks, mut out)
                 continue
             }
-            if b == 34u8 {
-                in_str = false
-                out.push_byte(32u8)
-            }
-            i += 1u64
-            continue
         }
-        if b == 47u8 && next == 47u8 {
-            in_line_comment = true
-            i += 2u64
-            continue
+        if c == '\'' {
+            let end = if at(i + 1u64) == '\\' { i + 3u64 } else { i + 2u64 }
+            if at(end) == '\'' { i = end + 1u64; continue }
         }
-        if b == 47u8 && next == 42u8 {
-            in_block_comment = true
-            i += 2u64
-            continue
+        if c == '{' { depth += 1u64 }
+        if c == '}' {
+            if depth == 0u64 && (try outer.pop()).ok() is .Some(d) { depth = d; text = true; i += 1u64; continue }
+            if depth > 0u64 { depth -= 1u64 }
         }
-        if b == 34u8 {
-            in_str = true
-            out.push_byte(32u8)
-            i += 1u64
-            continue
-        }
-        out.push_byte(b)
+        out[i] = c
         i += 1u64
     }
-    out.into_str_lossy()
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// The place behind a raw text that begins at `from` and ends with a quote and `marks` hashes.
+priv fn after_raw_text(b: [u8], from: u64, marks: u64, mut out: Vec<u8>) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == '\n' { out[i] = '\n' }
+        if b[i] == '"' {
+            let n = 0u64
+            while n < marks && i + 1u64 + n < b.len() && b[i + 1u64 + n] == '#' { n += 1u64 }
+            if n == marks { return i + 1u64 + marks }
+        }
+        i += 1u64
+    }
+    i
 }
 
 /// Validates that `src` obeys pure-Venom confinement (`caps: []`, zero FFI, zero unsafe, zero OS I/O)
 /// and declares either `pub fn run(` or `pub fn step(`.
 pub fn validate_confinement(src: str) -> Result<ScriptEntryKind, ConfinementError> {
+    let clean = confined(src)?
+    if clean.contains("pub fn run(") {
+        return .Ok(.Run)
+    }
+    if clean.contains("pub fn step(") {
+        return .Ok(.Step)
+    }
+    .Err(ConfinementError {
+        reason: "script must export `pub fn run(state: str, input: str) -> Result<str, str>` or `pub fn step(state: str, input: str) -> Result<str, str>`"
+        forbidden_token: ""
+    })
+}
+
+/// The same for a script with a library, which has to have the function that begins with `entry`.
+priv fn validate_library_script(src: str, entry: str) -> Result<ScriptEntryKind, ConfinementError> {
+    if confined(src)?.contains(entry) { return .Ok(.Library) }
+    .Err(ConfinementError { reason: "the script needs a function that begins with `$entry`", forbidden_token: "" })
+}
+
+/// The code of a script without comments and texts, if it stays within its bounds.
+priv fn confined(src: str) -> Result<str, ConfinementError> {
     if src.trim().len() == 0u64 {
         return .Err(ConfinementError { reason: "script source is empty", forbidden_token: "" })
     }
-    let clean = strip_comments_and_strings(src)
+    let clean = without_comments_and_strings(src)
 
     let forbidden: [str; 22] = [
         "extern service",
@@ -125,15 +155,5 @@ pub fn validate_confinement(src: str) -> Result<ScriptEntryKind, ConfinementErro
             })
         }
     }
-
-    if clean.contains("pub fn run(") {
-        return .Ok(.Run)
-    }
-    if clean.contains("pub fn step(") {
-        return .Ok(.Step)
-    }
-    .Err(ConfinementError {
-        reason: "script must export `pub fn run(state: str, input: str) -> Result<str, str>` or `pub fn step(state: str, input: str) -> Result<str, str>`"
-        forbidden_token: ""
-    })
+    .Ok(clean)
 }
