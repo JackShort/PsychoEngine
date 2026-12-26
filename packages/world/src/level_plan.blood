@@ -1,0 +1,207 @@
+/// Which entities belong to which level (`crates/world/src/levels/layout.rs`). A project names the
+/// roots of its scene that a level has, or their tags. A child goes with its root, and a root that
+/// nobody names belongs to the level that begins.
+namespace world
+
+/// `game.play.levels`, as far as it says who belongs where.
+@derive(Eq, Show)
+pub struct LevelPlan {
+    pub version: i64
+    /// The level that the game begins with.
+    pub initial: str
+    pub scenes: Vec<LevelScene>
+    /// Roots that every level has.
+    pub shared: Vec<str>
+    /// Whether the levels are cells of one large world, which gives an entity to a level by its place.
+    pub streamed: bool
+}
+
+@derive(Eq, Show)
+pub struct LevelScene {
+    pub id: str
+    pub roots: Vec<str>
+    pub tags: Vec<str>
+    /// The camera that the level opens with. Without one it is the first that the level has.
+    pub camera: Option<str>
+}
+
+pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
+    let scenes = Vec.with_capacity<LevelScene>(p.scenes.len())
+    for i in 0u64..p.scenes.len() {
+        let s = p.scenes[i]
+        scenes.push(LevelScene {
+            id: s.id.clone()
+            roots: s.roots.clone()
+            tags: s.tags.clone()
+            camera: match s.camera { .Some(c) => .Some(c.clone()), .None => .None }
+        })
+    }
+    LevelPlan {
+        version: p.version
+        initial: p.initial.clone()
+        scenes: move scenes
+        shared: p.shared.clone()
+        streamed: p.streamed
+    }
+}
+
+/// Everything else about levels stays unread, so whoever reads this also says that they cannot be
+/// played yet.
+fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
+    let p = LevelPlan {
+        version: f.whole("version", 0i64, 0i64, 4294967295i64)
+        initial: f.text("initial", "")
+        scenes: Vec.new<LevelScene>()
+        shared: f.texts("shared")
+        streamed: false
+    }
+    let scenes = f.members("scenes")
+    for (id, v) in move scenes {
+        let .Some(s) = Fields.of(move v, "${f.path}.scenes.${id}", mut f.found) else { continue }
+        p.scenes.push(LevelScene { id: move id, roots: s.texts("roots"), tags: s.texts("tags"), camera: s.maybe_text("camera") })
+        s.leave(mut f.found)
+    }
+    if f.object("cells") is .Some(c) {
+        p.streamed = !(c.maybe("stream") is .None)
+        c.leave(mut f.found)
+    }
+    f.leave(mut issues)
+    p
+}
+
+/// The entities of the level that a project begins with, as places in `scene.entities`. The camera
+/// of the level stands first, the others follow in the order of the scene. A project without levels
+/// has all of its entities.
+pub fn Project.opening_entities(p: Project) -> Result<Vec<u64>, str> {
+    if p.game.play is .Some(play) {
+        if play.levels is .Some(plan) { return p.level_entities(plan, plan.initial) }
+    }
+    let all = Vec.with_capacity<u64>(p.scene.entities.len())
+    for i in 0u64..p.scene.entities.len() { all.push(i) }
+    .Ok(move all)
+}
+
+/// The same for any level of a plan.
+pub fn Project.level_entities(p: Project, plan: LevelPlan, level: str) -> Result<Vec<u64>, str> {
+    let owners = p.level_owners(plan)?
+    let wanted: Option<str> = .None
+    let known = false
+    for i in 0u64..plan.scenes.len() {
+        if plan.scenes[i].id != level { continue }
+        known = true
+        if plan.scenes[i].camera is .Some(c) { wanted = .Some(c.clone()) }
+    }
+    if !known { return .Err("unknown level ${level}") }
+
+    // Its own camera goes before one that all levels share
+    let camera: Option<u64> = .None
+    let own = false
+    let out = Vec.new<u64>()
+    for i in 0u64..owners.len() {
+        if owners[i] != "" && owners[i] != level { continue }
+        out.push(i)
+        if own || p.scene.entities[i].camera is .None { continue }
+        if wanted is .Some(c) { if c != p.scene.entities[i].id { continue } }
+        if camera is .None || owners[i] == level {
+            camera = .Some(i)
+            own = owners[i] == level
+        }
+    }
+    let .Some(first) = camera else {
+        return .Err("${level}: missing opening Camera in the level or shared roots")
+    }
+    let ordered = Vec.with_capacity<u64>(out.len())
+    ordered.push(first)
+    for i in 0u64..out.len() { if out[i] != first { ordered.push(out[i]) } }
+    .Ok(move ordered)
+}
+
+/// The level of every entity, in the order of the scene. A shared one has an empty name.
+priv fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
+    let has_initial = false
+    let names_fit = true
+    for i in 0u64..plan.scenes.len() {
+        if plan.scenes[i].id == plan.initial { has_initial = true }
+        if !is_level_label(plan.scenes[i].id) { names_fit = false }
+    }
+    if plan.version != 1i64 || !has_initial || !names_fit || plan.scenes.len() > LEVEL_MAX_SCENES {
+        return .Err("levels needs version 1, one to ${LEVEL_MAX_SCENES} named scenes and an existing initial ID")
+    }
+    if plan.streamed {
+        return .Err("this version cannot tell yet which entities a level of a streamed world has")
+    }
+
+    let entities = p.scene.entities.view_of()
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..entities.len() { let _ = places.insert(entities[i].id.clone(), i) }
+    let owners = Vec.with_capacity<str>(entities.len())
+    let owned = Vec.with_capacity<bool>(entities.len())
+    for _ in 0u64..entities.len() {
+        owners.push("")
+        owned.push(false)
+    }
+    for i in 0u64..plan.shared.len() {
+        let at = root_place(entities, places, plan.shared[i])?
+        give_root(entities, mut owners, mut owned, at, "")?
+    }
+    for k in 0u64..plan.scenes.len() {
+        let s = plan.scenes[k]
+        for i in 0u64..s.tags.len() {
+            if !is_level_label(s.tags[i]) { return .Err("${s.id}: tags must be valid IDs") }
+        }
+        for i in 0u64..s.roots.len() {
+            let at = root_place(entities, places, s.roots[i])?
+            give_root(entities, mut owners, mut owned, at, s.id)?
+        }
+        for i in 0u64..entities.len() {
+            if entities[i].parent is .None && has_tag(entities[i], s.tags.view_of()) {
+                give_root(entities, mut owners, mut owned, i, s.id)?
+            }
+        }
+    }
+    for i in 0u64..entities.len() {
+        if entities[i].parent is .None && !owned[i] { owners[i] = plan.initial.clone() }
+    }
+    for i in 0u64..entities.len() {
+        if entities[i].parent is .None { continue }
+        let at = i
+        let steps = 0u64
+        loop {
+            let .Some(up) = entities[at].parent else { break }
+            let .Some(next) = places.lookup(up) else { return .Err("${entities[i].id}: missing parent ${up}") }
+            steps += 1u64
+            // No way up is longer than the scene, unless it is a loop
+            if steps > entities.len() { return .Err("${entities[i].id}: parent cycle detected at ${up}") }
+            at = next
+        }
+        owners[i] = owners[at].clone()
+    }
+    .Ok(move owners)
+}
+
+priv fn root_place(entities: [Entity], places: std.Map<str, u64>, id: str) -> Result<u64, str> {
+    if places.lookup(id) is .Some(at) {
+        if entities[at].parent is .None { return .Ok(at) }
+    }
+    .Err("${id} is not a scene root")
+}
+
+priv fn give_root(entities: [Entity], mut owners: Vec<str>, mut owned: Vec<bool>, at: u64, level: str) -> Result<(), str> {
+    if owned[at] && owners[at] != level {
+        return .Err("${entities[at].id} belongs to more than one scene. Declare shared roots only in shared")
+    }
+    owned[at] = true
+    owners[at] = level.clone()
+    .Ok(())
+}
+
+priv fn has_tag(e: Entity, tags: [str]) -> bool {
+    for i in 0u64..e.tags.len() {
+        for k in 0u64..tags.len() { if e.tags[i] == tags[k] { return true } }
+    }
+    false
+}
+
+priv fn is_level_label(s: str) -> bool {
+    valid_id(s) && s != "constructor" && s != "prototype" && s != "__proto__"
+}
