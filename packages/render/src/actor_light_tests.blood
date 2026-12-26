@@ -1,0 +1,584 @@
+/// The boxes and planes of actors, which of them differ, and where rays meet their triangles, over forty
+/// pictures of three scenes of chance against commit 01d63e8e. The digests come from a run of that commit.
+/// What `pow` takes part in is compared on a grid of 1/4096.
+namespace pe_render
+
+priv struct LitDice { state: u32 }
+@overflow(wrap)
+priv fn LitDice.next(mut r: LitDice) -> u32 {
+    r.state = r.state * 1664525u32 + 1013904223u32
+    r.state >> 8u32
+}
+priv fn LitDice.unit(mut r: LitDice) -> f32 { (r.next() >> 8u32).to_f32() / 65536.0f32 }
+priv fn LitDice.span(mut r: LitDice, a: f32, b: f32) -> f32 { a + (b - a) * r.unit() }
+priv fn LitDice.one(mut r: LitDice, n: u32) -> u32 { (r.next() >> 4u32) % n }
+priv fn LitDice.spot(mut r: LitDice, a: f32, b: f32) -> pe_math.Vec3 {
+    let x = r.span(a, b)
+    let y = r.span(a, b)
+    pe_math.vec3(x, y, r.span(a, b))
+}
+priv fn LitDice.turn(mut r: LitDice) -> pe_math.Quat {
+    let p = r.spot(-1.0f32, 1.0f32)
+    pe_math.Quat.from_xyzw(p.x, p.y, p.z, r.span(0.25f32, 1.0f32))
+}
+
+@derive(Copy)
+priv struct LitSum { sum: u64 = 0xcbf2_9ce4_8422_2325u64 }
+@overflow(wrap)
+priv fn LitSum.word(mut d: LitSum, w: u32) { d.sum = (d.sum ^ w.to_u64()) * 0x100000001b3u64 }
+priv fn LitSum.reals(mut d: LitSum, v: [f32]) { for x in v { d.word(std.f32.to_bits(x)) } }
+@overflow(wrap)
+priv fn LitSum.near(mut d: LitSum, v: f32) {
+    let n = std.f32.round(std.f32.abs(v) * 4096.0f32).to_u32()
+    d.word(if v < 0.0f32 { 0u32 - n } else { n })
+}
+priv fn LitSum.row(mut d: LitSum, b: art.BoxProxy) {
+    d.reals(b.min)
+    d.reals(b.max)
+    for k in 0u64..3u64 { d.word(std.f32.to_bits(b.albedo[k])) }
+    if b.albedo[3u64] < 0.0f32 && b.albedo[3u64] > -1.0f32 { d.near(b.albedo[3u64]) } else { d.word(std.f32.to_bits(b.albedo[3u64])) }
+}
+
+/// Triangles around `middle`, in `groups` boxes.
+priv fn lit_soup(mut g: art.VisualStream, mut r: LitDice, n: u32, middle: pe_math.Vec3, size: f32, groups: u32) -> art.Piece {
+    let first = g.indices.len()
+    let boxes: Vec<[[f32; 3]; 2]> = []
+    let all = PieceBounds {}
+    for _ in 0u32..groups {
+        let b = PieceBounds {}
+        let own = middle.add(r.spot(-1.0f32, 1.0f32).scale(size))
+        for _ in 0u32..n / groups {
+            let base = own.add(r.spot(-0.5f32, 0.5f32).scale(size))
+            for _ in 0u32..3u32 {
+                let p = base.add(r.spot(-0.25f32, 0.25f32).scale(size))
+                b.join(PieceBounds { lo: p, hi: p })
+                g.indices.push(g.vertices.len().to_u32())
+                g.vertices.push(art.ModelVertex.new(p, pe_math.Vec3.unit_z(), pe_math.Vec2.zero()))
+            }
+        }
+        boxes.push([b.lo.to_array(), b.hi.to_array()])
+        all.join(b)
+    }
+    if groups == 1u32 { boxes.clear() }
+    art.Piece { first: first.to_u32(), count: (g.indices.len() - first).to_u32(), min: all.lo.to_array(), max: all.hi.to_array(), boxes: move boxes }
+}
+
+priv fn lit_node(name: str, parent: Option<u64>, at: [f32; 3]) -> world.RigNode {
+    world.RigNode { name: name.clone(), parent, rest: world.BoneTrs { translation: at, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32; 3] }, matrix: .None }
+}
+
+priv fn lit_swing(mut g: art.VisualStream, mut r: LitDice, node: u64) -> world.RigChannel {
+    let c = world.RigChannel { node, path: .Rotation, curve: .Linear, first: g.keys.len(), count: 3u64 }
+    for k in 0u32..3u32 { g.keys.push(world.RigKey { time: k.to_f32() * 0.5f32, value: r.turn().normalize().to_array() }) }
+    c
+}
+
+priv fn lit_model(source: str) -> art.Model {
+    let m = art.Model.none()
+    m.source = source.clone()
+    m
+}
+
+priv fn lit_models(mut g: art.VisualStream) -> Vec<art.Model> {
+    let r = LitDice { state: 77u32 }
+    let all: Vec<art.Model> = []
+    for (name, groups) in [("box", 2u32), ("sphere", 1u32)] {
+        let m = lit_model(name)
+        m.pieces.push(lit_soup(mut g, mut r, 12u32, pe_math.Vec3.zero(), 1.0f32, groups))
+        all.push(move m)
+    }
+    let crate = lit_model("crate")
+    for (n, groups) in [(12u32, 3u32), (60u32, 4u32), (12u32, 2u32), (24u32, 3u32), (9u32, 3u32)] {
+        let at = r.spot(-1.0f32, 1.0f32)
+        crate.pieces.push(lit_soup(mut g, mut r, n, at, 0.75f32, groups))
+    }
+    crate.pieces[0u64].slopes = [.None, .Some([0.25f32, -0.125f32]), .Some([0.0f32, 0.0f32])]
+    crate.pieces[0u64].material.color = [0.5f32, 0.25f32, 1.0f32, 1.0f32]
+    crate.pieces[1u64].material.cutoff = 0.5f32
+    crate.pieces[1u64].material.texture = .Some(0u32)
+    crate.pieces[2u64].material.blend = true
+    crate.pieces[2u64].material.color = [0.5f32, 0.75f32, 1.0f32, 0.75f32]
+    crate.pieces[3u64].material.wind = .Some(art.VisualWind { amplitude: 0.75f32, flutter: 0.25f32, frequency: 1.5f32 })
+    crate.pieces[4u64].material.vertex_layers = .Some([[0.5f32, 0.25f32, 0.125f32], [0.25f32, 0.25f32, 0.25f32], [0.125f32, 0.5f32, 0.25f32], [1.0f32, 1.0f32, 1.0f32]])
+    crate.pieces[4u64].slopes = [.Some([0.125f32, 0.25f32]), .Some([-0.25f32, 0.0f32]), .Some([0.0f32, 0.0f32])]
+    all.push(move crate)
+
+    let man = lit_model("man")
+    let skin = lit_soup(mut g, mut r, 60u32, pe_math.vec3(0.0f32, 0.75f32, 0.0f32), 0.5f32, 1u32)
+    for i in 0u64..60u64 {
+        let joint = r.one(6u32).to_u16()
+        for c in 0u64..3u64 {
+            let at = g.indices[skin.first.to_u64() + i * 3u64 + c].to_u64()
+            let other = r.one(6u32).to_u16()
+            let share = r.one(256u32).to_u8()
+            g.vertices[at].joints = [joint, other, 1u16, 0u16]
+            g.vertices[at].weights = [255u8 - share, share, 0u8, 0u8]
+        }
+    }
+    skin.skin = .Some(0u64)
+    let hat = lit_soup(mut g, mut r, 9u32, pe_math.vec3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 3u32)
+    hat.node = .Some(2u64)
+    let face = lit_soup(mut g, mut r, 10u32, pe_math.vec3(0.0f32, 0.25f32, 0.0f32), 0.5f32, 2u32)
+    face.node = .Some(1u64)
+    face.morph = .Some(art.MorphSpan {
+        vertex: g.indices[face.first.to_u64()], vertices: 30u32, first: 0u32, scales: [2.0f32, 0.5f32, 1.0f32], blocks: [.Some(0u32), .None, .Some(1u32)], ends: []
+    })
+    for _ in 0u32..60u32 { g.deltas.push(art.MorphDelta.pack(r.spot(-0.5f32, 0.5f32), pe_math.Vec3.zero(), 1.0f32)) }
+    man.pieces.push(move skin)
+    man.pieces.push(move hat)
+    man.pieces.push(move face)
+    let bones = world.RigSkin { joints: [], inverse: [] }
+    for i in 0u64..6u64 {
+        man.rig.nodes.push(lit_node("bone$i", if i == 0u64 { .None } else { .Some(i - 1u64) }, [0.0f32, 0.3f32, 0.05f32]))
+        bones.joints.push(i)
+        bones.inverse.push(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, i.to_f32() * -0.25f32, 0.0f32)))
+    }
+    man.rig.skins.push(move bones)
+    man.rig.morphs.push(world.MorphRow { node: 1u64, targets: [
+        world.MorphTarget { name: "a", weight: 0.25f32, wrinkle: [0.0f32; 4] }, world.MorphTarget { name: "b", weight: 0.0f32, wrinkle: [0.0f32; 4] }
+        world.MorphTarget { name: "c", weight: 0.0f32, wrinkle: [0.0f32; 4] },
+    ] })
+    let walk = world.RigClip { name: "walk", length: 1.0f32, channels: [] }
+    for n in 0u64..6u64 { walk.channels.push(lit_swing(mut g, mut r, n)) }
+    walk.channels.push(world.RigChannel { node: 1u64, path: .Weights { first: 0u32 }, curve: .Linear, first: g.keys.len(), count: 3u64 })
+    for k in 0u32..3u32 {
+        let w = r.spot(-1.0f32, 1.0f32)
+        g.keys.push(world.RigKey { time: k.to_f32() * 0.5f32, value: [w.x, w.y, if k == 0u32 { 0.0f32 } else { w.z }, 0.0f32] })
+    }
+    man.rig.clips.push(move walk)
+    all.push(move man)
+
+    let house = lit_model("house")
+    let parents: [Option<u64>; 6] = [.None, .Some(0u64), .Some(1u64), .Some(0u64), .Some(3u64), .Some(0u64)]
+    let places = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.5f32, 0.0f32], [0.5f32, 0.0f32, 0.25f32], [-1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.5f32, 1.0f32], [0.25f32, 0.0f32, -1.0f32]
+    ]
+    for i in 0u64..6u64 { house.rig.nodes.push(lit_node("node$i", parents[i], places[i])) }
+    let rooms: [(u32, u32, Option<u64>); 6] = [
+        (12u32, 2u32, .Some(0u64)), (6u32, 2u32, .Some(1u64)), (9u32, 3u32, .Some(2u64)), (12u32, 2u32, .Some(3u64)), (6u32, 1u32, .Some(5u64)), (12u32, 2u32, .None)
+    ]
+    for (n, groups, at) in rooms {
+        let middle = r.spot(-0.5f32, 0.5f32)
+        let p = lit_soup(mut g, mut r, n, middle, 0.5f32, groups)
+        p.node = at
+        house.pieces.push(move p)
+    }
+    let swings = world.RigClip { name: "walk", length: 1.0f32, channels: [lit_swing(mut g, mut r, 1u64)] }
+    swings.channels.push(world.RigChannel { node: 5u64, path: .Translation, curve: .Linear, first: g.keys.len(), count: 2u64 })
+    for k in 0u32..2u32 { g.keys.push(world.RigKey { time: k.to_f32(), value: [0.25f32, 0.0f32, -1.0f32, 0.0f32] }) }
+    house.rig.clips.push(move swings)
+    all.push(move house)
+    all
+}
+
+priv const LIT_KINDS: [str; 9] = ["box", "sphere", "crate", "crate", "man", "man", "house", "house", "group"]
+
+priv fn LitDice.look(mut r: LitDice, entity: str, path: str, depth: u32, mut more: SceneMore) -> world.VisualSpec {
+    let v = world.VisualSpec.default()
+    let kind = LIT_KINDS[r.one(9u32).to_u64()].clone()
+    v.kind = kind.clone()
+    if kind == "crate" || kind == "man" || kind == "house" {
+        v.kind = "model"
+        v.asset = .Some(kind.clone())
+        if r.one(2u32) == 0u32 && kind != "crate" { v.clip = .Some("walk") }
+    }
+    v.translation = r.spot(-2.0f32, 2.0f32).to_array()
+    v.rotation = if r.one(3u32) == 0u32 { [0.0f32, 0.0f32, 0.0f32, 1.0f32] } else { r.turn().to_array() }
+    v.scale = r.spot(0.5f32, 2.0f32).to_array()
+    v.color = match r.one(3u32) { 0u32 => "#ffffff", 1u32 => "#8040c0", _ => "#102030" }
+    if r.one(3u32) == 0u32 { v.metallic = r.unit() }
+    if r.one(3u32) == 0u32 { v.emission = r.unit() }
+    if r.one(5u32) == 0u32 { v.opacity = r.unit() }
+    v.gi = r.one(6u32) != 0u32
+    v.visible = r.one(10u32) != 0u32
+    if r.one(4u32) == 0u32 { v.material = .Some(match r.one(3u32) { 0u32 => "rock", 1u32 => "leaf", _ => "paint" }) }
+    if r.one(6u32) == 0u32 { more.say(entity, path, PartMore { sections: r.next() }) }
+    if depth < 2u32 {
+        let n = r.one(3u32)
+        for i in 0u32..n { v.parts.push(r.look(entity, "${path}.parts.${i}", depth + 1u32, mut more)) }
+    }
+    v
+}
+
+priv fn lit_name(i: u32) -> str { if i < 10u32 { "e00$i" } else if i < 100u32 { "e0$i" } else { "e$i" } }
+
+priv fn lit_number(id: str) -> u64 {
+    let n = 0u64
+    let bytes = std.bytes.of_str(id)
+    for i in 1u64..bytes.len() { n = n * 10u64 + (bytes[i] - 48u8).to_u64() }
+    n
+}
+
+priv fn lit_project(count: u32, seed: u32, mut more: SceneMore) -> world.Project {
+    let r = LitDice { state: seed }
+    let scene = world.SceneData.new("main")
+    for i in 0u32..count {
+        let e = world.Entity.new(lit_name(i), "E")
+        if i > 0u32 && r.one(4u32) == 0u32 { e.parent = .Some(lit_name(r.one(i))) }
+        let at = r.spot(-20.0f32, 20.0f32)
+        if r.one(3u32) == 0u32 { at.z -= 90.0f32 }
+        e.transform.translation = at.to_array()
+        e.transform.rotation = r.turn().to_array()
+        e.transform.scale = r.spot(0.5f32, 1.5f32).to_array()
+        let kind = r.one(6u32)
+        if kind == 1u32 || kind == 2u32 {
+            let body = world.Body.default()
+            body.kind = if kind == 1u32 { .Static } else { .Dynamic }
+            e.body = .Some(move body)
+        }
+        if kind == 3u32 { more.drive(e.id) }
+        if r.one(8u32) != 0u32 { e.visual = .Some(r.look(e.id, "Visual", 0u32, mut more)) }
+        scene.entities.push(move e)
+    }
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    world.Project.new(move game, move scene)
+}
+
+priv fn lit_book() -> MaterialBook {
+    let layers: Vec<art.MaterialLayer> = []
+    for (slot, id, flags) in [(3u32, "rock", 0u32), (4u32, "leaf", art.MAT_FLAG_ALPHA)] {
+        let l = art.MaterialLayer.default_slot(slot, id, flags)
+        l.average = .Some([0.5f32, 0.25f32, 0.125f32])
+        if slot == 4u32 { l.coverage = .Some(0.375f32) }
+        layers.push(move l)
+    }
+    let book = MaterialBook.of(layers)
+    book.know("paint", KnownMaterial { material: PieceMaterial {
+        color: .Some(art.linear(art.to_rgb("#3366cc")).to_array()), roughness: .Some(0.25f32), metallic: .Some(0.75f32), blend: .Some(.Opaque)
+    } })
+    book
+}
+
+/// How an actor is told to be, with the sections that show.
+@derive(Copy)
+priv struct LitPose {
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+    tint: [f32; 3] = [1.0f32; 3]
+    emission: f32 = 1.0f32
+    opacity: f32 = 1.0f32
+    seconds: f32 = 0.0f32
+    visible: bool = true
+    sections: u32 = std.u32.MAX
+}
+
+priv fn lit_poses(mut r: LitDice, f: u32, p: world.Project, mut now: Vec<LitPose>) {
+    for i in 0u64..p.scene.entities.len() {
+        if f == 0u32 {
+            let t = p.scene.entities[i].transform
+            let q = pe_math.Quat.from_xyzw(t.rotation[0u64], t.rotation[1u64], t.rotation[2u64], t.rotation[3u64])
+            now.push(LitPose { translation: t.translation, rotation: q.normalize().to_array(), scale: t.scale })
+            continue
+        }
+        if r.one(if f % 4u32 == 3u32 { 3u32 } else { 40u32 }) != 0u32 { continue }
+        let s = now[i]
+        match r.one(8u32) {
+            0u32 => { s.visible = !s.visible }
+            1u32 => { s.opacity = if s.opacity == 1.0f32 { r.unit() } else { 1.0f32 } }
+            2u32 => { s.tint = r.spot(0.0f32, 1.0f32).to_array() }
+            3u32 => { s.sections = if s.sections == std.u32.MAX { r.next() } else { std.u32.MAX } }
+            4u32 => { s.emission = r.unit() }
+            5u32 => { s.seconds += 0.25f32 }
+            _ => {
+                s.translation[0u64] += r.span(-1.0f32, 1.0f32)
+                s.rotation = r.turn().normalize().to_array()
+            }
+        }
+        now[i] = s
+    }
+}
+
+priv fn lit_map(all: [LitPose]) -> pe_codec.SortedMap<world.ActorPose> {
+    let out = pe_codec.SortedMap.new<world.ActorPose>()
+    for i in 0u64..all.len() {
+        let own = all[i]
+        let p = world.ActorPose.new(world.Presentation.default())
+        p.at.translation = own.translation
+        p.at.rotation = own.rotation
+        p.at.scale = own.scale
+        p.tint = own.tint
+        p.emission = own.emission
+        p.opacity = own.opacity
+        p.seconds = own.seconds
+        p.visible = own.visible
+        let _ = out.insert(lit_name(i.to_u32()), move p)
+    }
+    out
+}
+
+/// All that a scene needs from its files to its boxes.
+priv struct LitScene {
+    p: world.Project
+    models: Vec<ShownModel>
+    stream: art.VisualStream
+    poses: Vec<PoseModel>
+    shapes: Vec<BounceModel>
+    shown: Vec<ShownActor>
+    lists: InstanceLists
+    states: ActorStates
+    posed: PiecePoses
+    light: ActorLight
+    library: TraceLibrary
+}
+
+priv fn lit_scene(count: u32, seed: u32) -> LitScene {
+    let g = art.VisualStream.new()
+    let files = lit_models(mut g)
+    let more = SceneMore.none()
+    let p = lit_project(count, seed, mut more)
+    lit_stage(move p, more, move files, move g)
+}
+
+priv fn lit_stage(move p: world.Project, more: SceneMore, move files: Vec<art.Model>, move g: art.VisualStream) -> LitScene {
+    let models: Vec<ShownModel> = []
+    for m in move files {
+        let means = Vec.filled<pe_math.Vec3>(m.pieces.len(), pe_math.Vec3.one())
+        models.push(ShownModel { model: move m, slots: [4u32], means: move means })
+    }
+    let which = |v: world.VisualSpec| -> Option<u32> {
+        let name = v.asset ?? v.kind.clone()
+        match models.find_index(|m| m.model.source == name) { .Some(i) => .Some(i.to_u32()), .None => .None }
+    }
+    let cast = match SceneCast.of(p, more, models, lit_book(), which) {
+        .Ok(c) => c
+        .Err(why) => { assert why == ""; SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 } }
+    }
+    let shapes: Vec<BounceModel> = []
+    let draws: Vec<DrawModel> = []
+    let poses: Vec<PoseModel> = []
+    let rays: Vec<art.RaySource> = []
+    let glass = cast.glass(models)
+    for i in 0u64..models.len() {
+        let m: view art.Model = models[i].model
+        let ranges = own_ranges(m)
+        let b = BounceModel.of(m)
+        b.place(m, g, ranges)
+        shapes.push(move b)
+        let d = DrawModel.of_model(m, Vec.filled<bool>(m.pieces.len(), false))
+        let _ = d.place(m, g, ranges, 0u32, glass[i], .None)
+        draws.push(move d)
+        poses.push(PoseModel { shapes: [PoseShape.of(m.pieces[k], m, g) for k in 0u64..m.pieces.len()], keys: g.keys.clone() })
+        rays.push(models[i].ray_source(g.keys))
+    }
+    let (library, found) = trace_parts(cast.ray_roots(), rays, art.RayCooked.none(), g, art.RAY_MODEL_ROWS)
+    let states = ActorStates.new(cast.controllers)
+    let posed = PiecePoses.new(cast, models, poses)
+    let light = ActorLight.new(cast, models)
+    light.trace(move found)
+    let SceneCast { actors, shown, .. } = move cast
+    let lists = InstanceLists.new(move draws, move actors)
+    lists.frame.sight = ListSight.of(ListView { eye: pe_math.vec3(0.0f32, 0.0f32, 10.0f32), clip: pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.05f32)), px: 700.0f32 })
+    LitScene { p: move p, models: move models, stream: move g, poses: move poses, shapes: move shapes, shown: move shown, lists: move lists, states: move states, posed: move posed, light: move light, library: move library }
+}
+
+/// Goes on by a picture.
+priv fn LitScene.go(mut s: LitScene, before: [LitPose], now: [LitPose], f: u32) {
+    let map = lit_map(now)
+    s.states.tick(lit_map(before), map)
+    s.states.blend(1.0f32)
+    for k in 0u64..s.states.ids.len() {
+        let i = lit_number(s.states.ids[k])
+        s.states.rows[k].sections = now[i].sections
+        if f == 0u32 || before[i].sections != now[i].sections { s.states.stir(k) }
+    }
+    s.posed.make(s.models, s.poses, s.states, map, map, (f / 2u32).to_f32() * 0.1f32, f == 0u32 || f == 20u32)
+    s.lists.frame.reset = f == 0u32 || f == 20u32
+    s.lists.frame.wind = if f < 10u32 { 0.0f32 } else { 0.5f32 + (f / 6u32).to_f32() * 0.25f32 + (f % 6u32).to_f32() * 0.001f32 }
+    s.lists.prepare(s.states.rows, s.posed.pieces)
+    s.light.follow(s.lists, s.shown, s.shapes, s.poses, s.states, s.posed)
+    s.states.heard()
+}
+
+@derive(Copy)
+priv struct LitDigest { rows: LitSum, news: LitSum, rays: LitSum, seen: u64 }
+
+/// Digests of the boxes with their planes, of the places that differ and of what rays meet, and how many
+/// actors were looked at.
+priv fn lit_run(seed: u32, limit: u64) -> ([u64; 3], u64) {
+    let s = lit_scene(120u32, seed)
+    s.light.limit = limit
+    let mesh = assemble_trace([s.library], 0u32)
+    let r = LitDice { state: seed + 100u32 }
+    let now: Vec<LitPose> = []
+    let d = LitDigest { rows: LitSum {}, news: LitSum {}, rays: LitSum {}, seen: 0u64 }
+    for f in 0u32..40u32 {
+        let before = now.clone()
+        lit_poses(mut r, f, s.p, mut now)
+        if f == 0u32 { before = now.clone() }
+        s.go(before, now, f)
+        for b in s.light.boxes.boxes { d.rows.row(b) }
+        for p in s.light.boxes.planes {
+            d.rows.word(p.index.to_u32())
+            d.rows.reals(p.row.min)
+            d.rows.reals(p.row.max)
+            d.rows.reals(p.row.albedo)
+        }
+        d.news.word(s.light.boxes.turn)
+        if s.light.boxes.news is .Some(all) { for a in all { d.news.word(a.from.to_u32()); d.news.word(a.to.to_u32()) } }
+        let _ = mesh.refit_instances(0u32, s.light.updates)
+        s.light.updates.clear()
+        for i in mesh.placed {
+            d.rays.word(if i.active { 1u32 } else { 0u32 })
+            if !i.active { continue }
+            for c in [i.world.x_axis, i.world.y_axis, i.world.z_axis, i.world.w_axis] { d.rays.reals(c.to_array()) }
+            d.rays.reals(i.tint.to_array())
+            d.rays.reals([i.emission])
+        }
+        d.seen += s.light.seen
+    }
+    ([d.rows.sum, d.news.sum, d.rays.sum], d.seen)
+}
+
+test "boxes, planes and traced places of moving actors are what they were" {
+    // With room for all to stand as several boxes, and with less.
+    assert lit_run(31u32, 4000u64) == ([9694180966371574747u64, 13684388538496418453u64, 10985306589252692557u64], 997u64)
+    assert lit_run(32u32, 200u64) == ([9703855307419267095u64, 616690898204396451u64, 7848319163227672185u64], 1113u64)
+    assert lit_run(33u32, 330u64) == ([17572048814810246758u64, 1979727412832147030u64, 6005613596793833815u64], 1084u64)
+}
+
+test "the measures of pieces are what they were" {
+    let g = art.VisualStream.new()
+    let models = lit_models(mut g)
+    let d = LitSum {}
+    for m in models {
+        for b in m.rig.moved_by_clips(g.keys) { d.word(if b { 1u32 } else { 0u32 }) }
+        let shapes = BounceModel.of(m)
+        shapes.place(m, g, own_ranges(m))
+        for p in shapes.pieces {
+            d.reals([p.covers])
+            d.word(p.joints.len().to_u32())
+            for j in p.joints { d.word(j.joint); d.reals(j.span.lo.to_array()); d.reals(j.span.hi.to_array()); d.reals([j.covers]) }
+            let at = pe_math.Mat4.from_scale_rotation_translation(pe_math.vec3(1.0f32, 2.0f32, 0.5f32), pe_math.Quat.from_rotation_y(0.5f32), pe_math.vec3(1.0f32, 2.0f32, 3.0f32))
+            for opaque in [0.125f32, 0.4f32, 0.75f32, 1.0f32] {
+                d.near(p.filled(.None, p.rest, at, opaque))
+                for n in 0u64..p.solids.len() { d.near(p.filled(.Some(n), BoxSpan { lo: p.solids[n].lo, hi: p.solids[n].hi }, at, opaque)) }
+            }
+        }
+    }
+    assert d.sum == 2171961839781955592u64
+}
+
+/// A model of one triangle that stands at `x`.
+priv fn lit_triangle(mut g: art.VisualStream, x: f32, wide: f32, high: f32, joint: u16) -> art.Piece {
+    let first = g.indices.len().to_u32()
+    for at in [pe_math.vec3(x, 0.0f32, 0.0f32), pe_math.vec3(x + wide, 0.0f32, 0.0f32), pe_math.vec3(x + wide * 0.5f32, high, 0.0f32)] {
+        let v = art.ModelVertex.new(at, pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+        v.joints[0u64] = joint
+        g.indices.push(g.vertices.len().to_u32())
+        g.vertices.push(v)
+    }
+    art.Piece { first, count: 3u32, min: [x, 0.0f32, 0.0f32], max: [x + wide, high, 0.0f32] }
+}
+
+priv fn lit_alone(asset: str, broken: Option<str>) -> world.Project {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("e000", "E")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some(asset.clone())
+    if broken is .Some(name) {
+        let part = world.VisualSpec.default()
+        part.kind = "model"
+        part.asset = .Some(name.clone())
+        v.parts.push(move part)
+    }
+    e.visual = .Some(move v)
+    scene.entities.push(move e)
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    world.Project.new(move game, move scene)
+}
+
+priv const LIT_HOME: LitPose = LitPose { translation: [0.0f32; 3], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32; 3] }
+
+/// The next picture, in which no pose has changed.
+priv fn LitScene.look(mut s: LitScene) {
+    s.posed.stirred.clear()
+    s.light.follow(s.lists, s.shown, s.shapes, s.poses, s.states, s.posed)
+    s.states.heard()
+}
+
+test "rays meet a house until it breaks, and then the pieces that are still there" {
+    let g = art.VisualStream.new()
+    let (house, rubble) = (lit_model("house"), lit_model("house.broken"))
+    house.pieces.push(lit_triangle(mut g, -2.0f32, 4.0f32, 4.0f32, 0u16))
+    let two = lit_triangle(mut g, -2.0f32, 1.5f32, 2.0f32, 0u16)
+    let _ = lit_triangle(mut g, 0.5f32, 1.5f32, 2.0f32, 1u16)
+    two.count = 6u32
+    two.max[0u64] = 2.0f32
+    two.skin = .Some(0u64)
+    rubble.pieces.push(move two)
+    for i in 0u32..2u32 { rubble.rig.nodes.push(lit_node("piece$i", .None, [0.0f32; 3])) }
+    rubble.rig.skins.push(world.RigSkin { joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()] })
+    let more = SceneMore.none()
+    more.say("e000", "Visual", PartMore { broken: .Some(false) })
+    more.say("e000", "Visual.parts.0", PartMore { broken: .Some(true) })
+    let s = lit_stage(lit_alone("house", .Some("house.broken")), more, [house, rubble], move g)
+    let mesh = assemble_trace([s.library], 0u32)
+    let shown = |m: TraceMesh| -> Vec<f32> { [p.world.w_axis.y for p in m.placed if p.active] }
+    assert mesh.placed.len() == 3u64 && shown(mesh) == [0.0f32]
+    s.go([LIT_HOME], [LIT_HOME], 0u32)
+    assert !mesh.refit_instances(0u32, s.light.updates)
+    // One piece falls and the other one is gone.
+    s.states.rows[0u64].pieces = .Some(101u64)
+    s.light.scatter(0u32, [pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, -1.0f32, 0.0f32)), pe_math.Mat4.from_scale(pe_math.Vec3.zero())])
+    s.look()
+    assert mesh.refit_instances(0u32, s.light.updates) && shown(mesh) == [-1.0f32]
+    for b in s.light.boxes.boxes { assert b.max[3u64] < 0.0f32 }
+    // Nobody has emptied the list, so what comes later goes behind it.
+    let count = s.light.updates.len()
+    s.look()
+    assert s.light.seen == 0u64 && s.light.updates.len() == count
+    s.light.updates.clear()
+    // Put together again.
+    s.states.rows[0u64].pieces = .None
+    s.states.stir(0u64)
+    s.look()
+    assert mesh.refit_instances(0u32, s.light.updates) && shown(mesh) == [0.0f32]
+}
+
+test "boxes take the colour of the level that shows and go with the mesh of their model" {
+    let g = art.VisualStream.new()
+    let m = lit_model("tree")
+    m.pieces.push(lit_triangle(mut g, -1.0f32, 2.0f32, 2.0f32, 0u16))
+    m.pieces[0u64].material.color = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    m.pieces[0u64].level_materials.push(.Some(art.Finish { color: [0.0f32, 1.0f32, 0.0f32, 1.0f32] }))
+    m.detail = .Some(art.ModelDetail { page: 8u32, threshold: 100.0f32, ranges: [[0u32, 3u32]] })
+    let s = lit_stage(lit_alone("tree", .None), SceneMore.none(), [m], move g)
+    s.go([LIT_HOME], [LIT_HOME], 0u32)
+    let colour = |l: ActorLight| -> [bool; 2] { [l.boxes.boxes[0u64].albedo[0u64] > 0.5f32, l.boxes.boxes[0u64].albedo[1u64] > 0.5f32] }
+    assert s.light.boxes.boxes.len() == 1u64 && colour(s.light) == [false, true]
+    s.look()
+    assert s.light.seen == 0u64
+    s.lists.groups[0u64].actors[0u64].parts[0u64].high = true
+    s.look()
+    assert s.light.seen == 1u64 && colour(s.light) == [true, false]
+    assert s.light.boxes.news == .Some([art.RowRange { from: 0u64, to: 1u64 }])
+    let base = s.lists.models[0u64].base
+    s.lists.models[0u64].base = .None
+    s.look()
+    assert s.light.boxes.boxes.is_empty()
+    s.lists.models[0u64].base = base
+    s.look()
+    assert s.light.boxes.boxes.len() == 1u64
+}
+
+test "what a joint covers follows the mesh that is there" {
+    let g = art.VisualStream.new()
+    let m = lit_model("beam")
+    m.pieces.push(lit_triangle(mut g, -1.0f32, 2.0f32, 1.0f32, 0u16))
+    for x in [0.0f32, 15.0f32] { let _ = lit_triangle(mut g, x, 1.0f32, 1.0f32, 0u16) }
+    for i in 0u64..g.vertices.len() { g.vertices[i].weights = [255u8, 0u8, 0u8, 0u8] }
+    m.pieces[0u64].skin = .Some(0u64)
+    m.rig.nodes.push(lit_node("bone", .None, [0.0f32; 3]))
+    m.rig.skins.push(world.RigSkin { joints: [0u64], inverse: [pe_math.Mat4.identity()] })
+    let b = BounceModel.of(m)
+    b.place(m, g, own_ranges(m))
+    assert b.pieces[0u64].covers == 0.5f32
+    b.refine(m, g, [[3u32, 6u32]])
+    assert b.pieces[0u64].covers == 0.0625f32 && b.pieces[0u64].joints.len() == 1u64
+    let own = b.pieces[0u64].joints[0u64]
+    assert (own.joint, own.covers, own.span.hi) == (0u32, 0.0625f32, pe_math.vec3(16.0f32, 1.0f32, 0.0f32))
+}

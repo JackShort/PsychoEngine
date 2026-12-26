@@ -1,0 +1,755 @@
+/// What the actors of a scene are to light that surfaces send on to each other: the boxes that rays of
+/// probes meet, and the triangles that take their place where the traced scene has these.
+///
+/// A large level has tens of thousands of boxes, and nearly all stay as they were. So a picture looks only
+/// at actors that something has changed: their state, the pose of a node or a joint, the wind, the level
+/// that they show, or a mesh that came or went. What `LightBoxes` then holds, and what it says about the
+/// places that differ, is what a list made anew would hold.
+///
+/// Port of the parts of `crates/render/src/visual.rs` and `visual_lists.rs` that fill `visual_boxes.rs` and
+/// tell the traced scene what moved. Not here: the sheets of simulated cloth, actors that a streamed world
+/// has beyond its near cells, and the boxes of broken models, whose skins stand as their rig has them.
+namespace pe_render
+
+/// Metres from the eye beyond which nodes that move are told to the traced scene in every fourth picture
+priv const RAY_NODES_NEAR: f32 = 48.0f32
+/// Actors that one task looks at
+priv const LIT_PER_TASK: u64 = 32u64
+/// Asked for by a piece that is always one box
+priv const NEVER_SPLIT: u32 = std.u32.MAX
+
+/// Where the boxes of a piece are.
+@derive(Copy)
+priv struct BoxRow {
+    part: u32
+    /// The first of them, and how many
+    at: u32 = 0u32
+    boxes: u32 = 0u32
+    /// The same of the planes that tighten them
+    plane: u32 = 0u32
+    planes: u32 = 0u32
+    /// The room that it asks for to stand as several, and whether it had that
+    asks: u32 = NEVER_SPLIT
+    split: bool = false
+}
+
+@derive(Copy)
+priv struct LitPart {
+    actor: u32
+    /// Which part of its actor
+    place: u32
+    model: u32
+    /// The first of its pieces in `rows`
+    first: u32
+    /// Its number among the parts that are posed
+    posed: Option<u32>
+    /// Whether the traced scene knows how it stands, and whether it knows that nothing of it shows
+    told: bool = false
+    gone: bool = false
+    /// Whether it is one of `waiting`
+    waits: bool = false
+    /// Whether rays meet the pieces of a broken model
+    apart: bool = false
+}
+
+/// Which actors follow each of some rows.
+priv struct Followers { firsts: Vec<u32>, actors: Vec<u32> }
+
+priv fn Followers.of(count: u64, pairs: [(u32, u32)]) -> Followers {
+    let f = Followers { firsts: Vec.filled<u32>(count + 1u64, 0u32), actors: Vec.filled<u32>(pairs.len(), 0u32) }
+    for p in pairs { f.firsts[p.0.to_u64() + 1u64] += 1u32 }
+    for i in 0u64..count { f.firsts[i + 1u64] += f.firsts[i] }
+    let next = f.firsts.clone()
+    for p in pairs {
+        f.actors[next[p.0.to_u64()].to_u64()] = p.1
+        next[p.0.to_u64()] += 1u32
+    }
+    f
+}
+
+/// A part whose look depends on the level that it shows.
+@derive(Copy)
+priv struct WatchedPart {
+    part: u32
+    high: bool = false
+    step: u8 = 0u8
+    strands: bool = false
+}
+
+/// Plants that lean alike, and how far they do.
+priv struct Leaning {
+    wind: art.VisualWind
+    lean: pe_math.Vec3
+    actors: Vec<u32>
+}
+
+/// The boxes of a piece as a task made them. Planes count from the first of its boxes.
+@derive(Copy)
+priv struct TrayRow {
+    row: u32
+    boxes: u32
+    planes: u32
+    asks: u32
+    split: bool
+}
+
+priv struct LitTask {
+    from: u64
+    to: u64
+    rows: Vec<TrayRow>
+    boxes: Vec<art.BoxProxy>
+    planes: Vec<PlaneRow>
+}
+
+priv fn LitTask.none() -> LitTask { LitTask { from: 0u64, to: 0u64, rows: [], boxes: [], planes: [] } }
+
+pub struct ActorLight {
+    /// For `BouncedLight.follow`
+    pub boxes: LightBoxes
+    /// For `TraceMesh.refit_instances`. Whoever hands them on empties the list. Until then it grows, and the
+    /// last word about a tree counts.
+    pub updates: Vec<TraceUpdate>
+    /// Up to so many boxes a piece may stand as several. `forget` has to follow a change.
+    pub limit: u64 = SPLIT_BOXES
+    /// How many actors the last picture looked at
+    pub seen: u64 = 0u64
+    /// The first part of each actor, and the end
+    firsts: Vec<u32>
+    parts: Vec<LitPart>
+    /// How each part is traced. Empty without rays that meet triangles.
+    traces: Vec<TracedPart>
+    rows: Vec<BoxRow>
+    by_state: Followers
+    by_model: Followers
+    /// The part of each posed one
+    by_posed: Vec<u32>
+    watched: Vec<WatchedPart>
+    leaning: Vec<Leaning>
+    wind: f32 = 0.0f32
+    /// Of each model, whether its mesh was there
+    there: Vec<bool>
+    /// Actors to look at in the next picture, each once
+    changed: Vec<u32>
+    changes: Vec<bool>
+    /// Parts that the traced scene has yet to hear of
+    waiting: Vec<u32>
+    /// Where the pieces of broken models are, by their actors
+    broken: std.Map<u32, Vec<pe_math.Mat4>>
+    turn: u64 = 0u64
+    tasks: Vec<LitTask>
+}
+
+/// Where plants lean on average in this wind. The gusts swing about it. The wind is a little different in
+/// every picture: whole steps let a box stay the same in most of them, and with it the light that meets it.
+priv fn swept_lean(w: art.VisualWind, wind: f32) -> pe_math.Vec3 {
+    let push = 0.35f32 * w.amplitude * felt_wind(wind)
+    let lean = pe_math.vec3(0.9325048f32 * push, -0.18f32 * std.f32.abs(push), 0.3611576f32 * push).scale(64.0f32)
+    pe_math.vec3(std.f32.round(lean.x), std.f32.round(lean.y), std.f32.round(lean.z)).div(pe_math.Vec3.splat(64.0f32))
+}
+
+/// Call this before the lists have taken the actors.
+pub fn ActorLight.new(c: SceneCast, models: [ShownModel]) -> ActorLight {
+    let l = ActorLight {
+        boxes: LightBoxes.new(), updates: [], firsts: [0u32], parts: [], traces: [], rows: [], by_state: Followers { firsts: [], actors: [] }
+        by_model: Followers { firsts: [], actors: [] }, by_posed: [], watched: [], leaning: [], there: Vec.filled<bool>(models.len(), false)
+        changed: [], changes: Vec.filled<bool>(c.actors.len(), false), waiting: [], broken: std.Map.new<u32, Vec<pe_math.Mat4>>(), tasks: []
+    }
+    let (states, shows): (Vec<(u32, u32)>, Vec<(u32, u32)>) = ([], [])
+    for i in 0u64..c.actors.len() {
+        let a: view SceneActor = c.actors[i]
+        let actor = i.to_u32()
+        if a.state is .Some(k) { states.push((k, actor)) }
+        for k in 0u64..a.parts.len() {
+            let number = l.parts.len().to_u32()
+            let m: view art.Model = models[a.parts[k].model.to_u64()].model
+            let posed: Option<u32> = if a.posed is .None { .None } else { .Some(l.by_posed.len().to_u32()) }
+            if !(posed is .None) { l.by_posed.push(number) }
+            l.parts.push(LitPart { actor, place: k.to_u32(), model: a.parts[k].model, first: l.rows.len().to_u32(), posed })
+            shows.push((a.parts[k].model, actor))
+            let watch = a.parts[k].paints.len() > m.pieces.len()
+            for n in 0u64..m.pieces.len() {
+                l.rows.push(BoxRow { part: number })
+                watch = watch || m.pieces[n].tress == .Some(.Strands)
+                if m.pieces[n].material.wind is .Some(w) { l.lean(w, actor) }
+            }
+            if watch { l.watched.push(WatchedPart { part: number }) }
+        }
+        l.firsts.push(l.parts.len().to_u32())
+    }
+    l.by_state = Followers.of(c.controllers.len(), states)
+    l.by_model = Followers.of(models.len(), shows)
+    l.forget()
+    l
+}
+
+priv fn ActorLight.lean(mut l: ActorLight, wind: art.VisualWind, actor: u32) {
+    let at = l.leaning.find_index(|g| g.wind == wind) ?? l.leaning.len()
+    if at == l.leaning.len() { l.leaning.push(Leaning { wind, lean: swept_lean(wind, 0.0f32), actors: [] }) }
+    let count = l.leaning[at].actors.len()
+    if count == 0u64 || l.leaning[at].actors[count - 1u64] != actor { l.leaning[at].actors.push(actor) }
+}
+
+/// Rays meet triangles from now on. `found` is what `trace_parts` made of `SceneCast.ray_roots`.
+pub fn ActorLight.trace(mut l: ActorLight, move found: Vec<Vec<TracedPart>>) {
+    l.traces.clear()
+    for row in move found { l.traces.append_move(row) }
+    l.waiting.clear()
+    for i in 0u64..l.parts.len() { l.parts[i].told = false; l.parts[i].gone = false; l.parts[i].waits = false; l.parts[i].apart = false }
+    l.forget()
+}
+
+/// Looks at an actor again in the next picture, as after its paints have changed.
+@inline
+pub fn ActorLight.touch(mut l: ActorLight, actor: u32) {
+    if l.changes[actor.to_u64()] { return }
+    l.changes[actor.to_u64()] = true
+    l.changed.push(actor)
+}
+
+/// The same for all that show a model, as after one of its meshes has come in.
+pub fn ActorLight.touch_model(mut l: ActorLight, model: u64) {
+    for i in l.by_model.firsts[model]..l.by_model.firsts[model + 1u64] { l.touch(l.by_model.actors[i.to_u64()]) }
+}
+
+/// The same for everyone, as after the origin of the world has moved.
+pub fn ActorLight.forget(mut l: ActorLight) { for i in 0u64..l.changes.len() { l.touch(i.to_u32()) } }
+
+/// Says where the pieces of a broken model are, joint by joint and seen from their part. One that is gone
+/// is all zeros. `ActorState.pieces` says whether the actor is broken.
+pub fn ActorLight.scatter(mut l: ActorLight, actor: u32, joints: [pe_math.Mat4]) {
+    l.broken.insert(actor, joints.to_vec())
+    l.touch(actor)
+}
+
+/// How an actor stands in a picture, and whether nothing of it shows.
+struct ActorStand {
+    state: ActorState
+    parent: pe_math.Mat4
+    driven: bool
+    absent: bool
+}
+
+fn SceneActor.stand(a: SceneActor, states: [ActorState]) -> ActorStand {
+    let s = ActorStand { state: ActorState { visible: a.visible }, parent: a.fallback, driven: false, absent: false }
+    if a.state is .Some(k) {
+        if states[k.to_u64()].known {
+            let own = states[k.to_u64()]
+            s.state = own
+            s.parent = pe_math.Mat4.from_scale_rotation_translation(own.scale, own.rotation.normalize(), own.translation).mul_mat4(a.relative)
+            s.driven = true
+        }
+    }
+    s.absent = (a.roams && !s.driven) || !s.state.visible || (!a.direct && !a.visible) || s.state.opacity <= 0.0f32
+    s
+}
+
+@inline
+priv fn ActorGroup.at(g: ActorGroup, i: u64) -> view SceneActor from { g } { g.actors[i] }
+
+@inline
+priv fn InstanceLists.actor(l: InstanceLists, i: u64) -> view SceneActor from { l } { l.groups[i / ACTORS_PER_GROUP].at(i % ACTORS_PER_GROUP) }
+
+/// Finds out who has to be looked at. `states` and `posed` say who moved.
+priv fn ActorLight.gather(mut l: ActorLight, lists: InstanceLists, states: ActorStates, posed: PiecePoses) {
+    for row in states.stirred {
+        let k = row.to_u64()
+        for i in l.by_state.firsts[k]..l.by_state.firsts[k + 1u64] { l.touch(l.by_state.actors[i.to_u64()]) }
+    }
+    for n in posed.stirred { l.touch(l.parts[l.by_posed[n.to_u64()].to_u64()].actor) }
+    for m in 0u64..l.there.len() {
+        let there = !(lists.models[m].base is .None)
+        if there == l.there[m] { continue }
+        l.there[m] = there
+        l.touch_model(m)
+    }
+    if l.wind != lists.frame.wind {
+        l.wind = lists.frame.wind
+        for g in 0u64..l.leaning.len() {
+            let lean = swept_lean(l.leaning[g].wind, l.wind)
+            if lean == l.leaning[g].lean { continue }
+            l.leaning[g].lean = lean
+            for i in 0u64..l.leaning[g].actors.len() { l.touch(l.leaning[g].actors[i]) }
+        }
+    }
+    for i in 0u64..l.watched.len() {
+        let w = l.watched[i]
+        let own = l.parts[w.part.to_u64()]
+        let part: view ActorPart = lists.actor(own.actor.to_u64()).parts[own.place.to_u64()]
+        let now = WatchedPart { part: w.part, high: part.high, step: part.step, strands: part.strands > 0.0f32 }
+        if now.high == w.high && now.step == w.step && now.strands == w.strands { continue }
+        l.watched[i] = now
+        l.touch(own.actor)
+    }
+    // In the order of the list.
+    l.changed.sort_by({ a: u32, b: u32 => a.cmp(b) })
+}
+
+/// Takes over what has changed since the last picture. `lists` have been prepared for this one, `shown` is
+/// `SceneCast.shown`, and `shapes` and `poses` have one for each model. This comes once after each
+/// `PiecePoses.make`, which says only what it changed itself. Call `ActorStates.heard` when all who ask for
+/// `stirred` have done so.
+pub fn ActorLight.follow(mut l: ActorLight, lists: InstanceLists, shown: [ShownActor], shapes: [BounceModel], poses: [PoseModel], states: ActorStates, posed: PiecePoses) {
+    l.gather(lists, states, posed)
+    l.seen = l.changed.len()
+    if !l.traces.is_empty() { l.tell(lists, shown, states.rows, posed) }
+    l.turn += 1u64
+    let count = (l.changed.len() + LIT_PER_TASK - 1u64) / LIT_PER_TASK
+    let tasks = std.mem.take(mut l.tasks)
+    while tasks.len() < count + 1u64 { tasks.push(LitTask.none()) }
+    for i in 0u64..count {
+        tasks[i].from = i * LIT_PER_TASK
+        tasks[i].to = std.num.min((i + 1u64) * LIT_PER_TASK, l.changed.len())
+    }
+    let own: view ActorLight = l
+    let rows: [ActorState] = states.rows
+    std.sync.SimPool.par_chunks_mut<LitTask>(mut tasks.slice_mut(0u64, count), 1u64, |_: u64, mut one: [LitTask]| {
+        one[0u64].clear()
+        for i in one[0u64].from..one[0u64].to {
+            let actor = own.changed[i].to_u64()
+            for part in own.firsts[actor]..own.firsts[actor + 1u64] { one[0u64].put(own, part, .None, lists, shown, shapes, poses, rows, posed) }
+        }
+    })
+    if l.fits(tasks, count) { l.write(tasks, count) } else { l.splice(mut tasks, count, lists, shown, shapes, poses, rows, posed) }
+    l.tasks = move tasks
+    for actor in l.changed { l.changes[actor.to_u64()] = false }
+    l.changed.clear()
+}
+
+priv fn LitTask.clear(mut t: LitTask) {
+    t.rows.clear()
+    t.boxes.clear()
+    t.planes.clear()
+}
+
+/// Makes the boxes of a part, or of just one of its pieces if that begins at another place than before.
+priv fn LitTask.put(
+    mut t: LitTask, l: ActorLight, number: u32, only: Option<(u32, u64)>, lists: InstanceLists, shown: [ShownActor], shapes: [BounceModel], poses: [PoseModel], states: [ActorState], posed: PiecePoses,
+) {
+    let own = l.parts[number.to_u64()]
+    let (actor, k, m) = (own.actor.to_u64(), own.place.to_u64(), own.model.to_u64())
+    let a = lists.actor(actor)
+    let part: view ActorPart = a.parts[k]
+    let s = a.stand(states)
+    let model: view DrawModel = lists.models[m]
+    let count = model.pieces.len()
+    let (from, to) = match only { .Some(o) => (o.0.to_u64(), o.0.to_u64() + 1u64), .None => (0u64, count) }
+    let look: view ShownPart = shown[actor].parts[k]
+    if s.absent || !part.stands(s.state) || model.base is .None || !look.gi {
+        for i in from..to { t.rows.push(TrayRow { row: own.first + i.to_u32(), boxes: 0u32, planes: 0u32, asks: NEVER_SPLIT, split: false }) }
+        return
+    }
+    let world = s.parent.mul_mat4(part.local)
+    let sections = if s.driven { s.state.sections } else { part.sections }
+    let pose: Option<view world.RigPose> = match own.posed { .Some(n) => posed.pose_of(n.to_u64()), .None => .None }
+    for i in from..to {
+        let row = own.first + i.to_u32()
+        let (boxes, planes) = (t.boxes.len(), t.planes.len())
+        let at = match only { .Some(o) => o.1, .None => l.rows[row.to_u64()].at.to_u64() }
+        let (asks, split) = (NEVER_SPLIT, false)
+        let shows = (i >= 32u64 || sections & (1u32 << i.to_u32()) != 0u32) && (model.pieces[i].hair != .Strands || part.strands > 0.0f32)
+        if shows {
+            let worn = part.wears(i, count)
+            let covered = l.covers(number.to_u64(), i)
+            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room: l.limit }
+            let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], s.state, l, own, i, poses[m].shapes[i], pose, posed)
+            asks = made.0
+            split = made.1
+        }
+        t.rows.push(TrayRow { row, boxes: (t.boxes.len() - boxes).to_u32(), planes: (t.planes.len() - planes).to_u32(), asks, split })
+    }
+}
+
+/// Whether rays meet triangles in place of the boxes of a piece.
+priv fn ActorLight.covers(l: ActorLight, part: u64, piece: u64) -> bool {
+    if part >= l.traces.len() { return false }
+    let t: view TracedPart = l.traces[part]
+    t.traced[piece] && (l.parts[part].apart || t.covers(piece))
+}
+
+/// Where a piece stands and what its boxes have in common.
+@derive(Copy)
+priv struct PieceStand {
+    place: pe_math.Mat4
+    /// Where its part is
+    world: pe_math.Mat4
+    tag: u32
+    covered: bool
+    /// The boxes before it, and how many there may be for it to stand as several
+    at: u64
+    room: u64
+}
+
+/// What all boxes of a piece share.
+@derive(Copy)
+priv struct LeafDress {
+    color: pe_math.Vec3
+    power: f32
+    tag: u32
+    leafy: bool
+    covered: bool
+    skinned: bool
+}
+
+/// Adds the box that holds `b`, of which so much stops light. A rigid one that is thin or long gets the
+/// planes of `own`, which is how it lies in the space of `stance`.
+priv fn LitTask.leaf(mut t: LitTask, b: BoxSpan, covers: f32, d: LeafDress, own: BoxSpan, stance: Option<BoxStance>, ground: bool, from: u64) {
+    if covers <= 0.0f32 { return }
+    let (half, middle) = (b.hi.sub(b.lo).scale(0.5f32).max(pe_math.Vec3.splat(0.015f32)), b.middle())
+    let proxy = art.BoxProxy.bounds(middle.sub(half), middle.add(half), d.color, d.tag, d.power)
+    // Below zero this says how much of it is there.
+    if covers < 1.0f32 { proxy.albedo[3u64] = -covers } else if ground { proxy = proxy.ground() }
+    if d.covered { proxy.max[3u64] = -1.0f32 - proxy.max[3u64] }
+    if d.leafy { proxy = proxy.leaves() }
+    if d.skinned { proxy = proxy.envelope(d.tag) }
+    if covers >= 1.0f32 {
+        if stance is .Some(s) {
+            if s.planes(own, middle, mut proxy) is .Some(row) { t.planes.push(PlaneRow { index: t.boxes.len() - from, row }) }
+        }
+    }
+    t.boxes.push(proxy)
+}
+
+/// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that.
+priv fn LitTask.piece(
+    mut t: LitTask, stand: PieceStand, shape: BouncePiece, m: ModelPiece, paint: PiecePaint, gives: PieceGives, state: ActorState, l: ActorLight, own: LitPart, i: u64, bent: PoseShape
+    pose: Option<view world.RigPose>, posed: PiecePoses,
+) -> (u32, bool) {
+    let none = (NEVER_SPLIT, false)
+    let opacity = paint.fades(state.opacity)
+    if opacity <= 0.45f32 || paint.cutoff > 1.0f32 { return none }
+    let light = gives.under(paint, state)
+    if light.coverage <= 0.0f32 || light.sheer { return none }
+    let place = stand.place
+    let solid = shape.rest
+    let offset: Option<PieceBounds> = .None
+    let moved = false
+    if m.posed {
+        if own.posed is .Some(n) {
+            let row = posed.row_of(n.to_u64(), i)
+            place = row.place
+            solid = BoxSpan { lo: row.bounds.lo, hi: row.bounds.hi }
+            moved = true
+            if bent.weights is .Some(w) { if pose is .Some(p) { offset = .Some(bent.offset(p.weights[w])) } }
+        }
+    }
+    if !moved { solid = shape.rest.moved(place) }
+    if shape.wind is .Some(w) {
+        // What the wind may do next would count as filled.
+        let lean = swept_lean(w, l.wind)
+        solid = BoxSpan { lo: solid.lo.min(solid.lo.add(lean)), hi: solid.hi.max(solid.hi.add(lean)) }
+    }
+    if !(solid.radius() > 0.015f32) { return none }
+    let d = LeafDress {
+        color: pe_math.Vec3.from_array(light.albedo).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power: light.power, tag: stand.tag, leafy: light.leafy, covered: stand.covered
+        skinned: shape.skinned
+    }
+    let parts = if shape.skinned { shape.joints.len() } else { shape.solids.len() }
+    // Only rays that read boxes need those that follow the ground. The size at rest stays over a clip:
+    // a number of boxes that changes with every picture would wake all probes.
+    let divides = parts > (if shape.skinned { 1u64 } else { 0u64 }) && !(stand.covered && shape.ground) && shape.rest.moved(place).radius() > 0.4f32
+    let from = t.boxes.len()
+    let rigid = opacity >= 1.0f32 && light.coverage >= 1.0f32 && !paint.blend && !shape.skinned && offset is .None && shape.wind is .None && !paint.bulges
+    let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(place, false)) } else { .None }
+    if !divides || stand.at + parts > stand.room {
+        t.leaf(solid, shape.filled(.None, shape.rest, place, light.coverage), d, shape.rest, stance, false, from)
+        return (if divides { parts.to_u32() } else { NEVER_SPLIT }, false)
+    }
+    let shift = offset ?? PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
+    if shape.skinned {
+        let .Some(p) = pose else { return none }
+        let start = p.starts[bent.skin ?? 0u64]
+        for j in shape.joints {
+            let joint = p.joints[start + j.joint.to_u64()]
+            // One of no size hides what it moves.
+            if no_size(joint) { continue }
+            t.leaf(BoxSpan { lo: j.span.lo.add(shift.lo), hi: j.span.hi.add(shift.hi) }.moved(stand.world.mul_mat4(joint)), j.covers * light.coverage, d, j.span, .None, false, from)
+        }
+        return (parts.to_u32(), true)
+    }
+    for k in 0u64..parts {
+        let part = shape.solids[k]
+        let box = BoxSpan { lo: part.lo, hi: part.hi }
+        let as_solid = part.solid()
+        let leans = stance
+        if rigid { if as_solid.slant is .Some(slant) { leans = .Some(BoxStance.new(place.mul_mat4(slant), true)) } }
+        t.leaf(
+            BoxSpan { lo: box.lo.add(shift.lo), hi: box.hi.add(shift.hi) }.moved(place), shape.filled(.Some(k), box, place, light.coverage), d
+            BoxSpan { lo: as_solid.lo, hi: as_solid.hi }, leans, as_solid.ground, from
+        )
+    }
+    (parts.to_u32(), true)
+}
+
+/// Whether what the tasks made takes just the places that it had.
+priv fn ActorLight.fits(l: ActorLight, tasks: [LitTask], count: u64) -> bool {
+    for n in 0u64..count {
+        let t: view LitTask = tasks[n]
+        let plane = 0u64
+        for r in t.rows {
+            let old = l.rows[r.row.to_u64()]
+            if r.boxes != old.boxes || r.planes != old.planes || r.split != old.split { return false }
+            for j in 0u64..r.planes.to_u64() {
+                if t.planes[plane + j].index != l.boxes.planes[old.plane.to_u64() + j].index - old.at.to_u64() { return false }
+            }
+            plane += r.planes.to_u64()
+        }
+    }
+    true
+}
+
+/// Puts everything where it was, and tells which places differ.
+priv fn ActorLight.write(mut l: ActorLight, tasks: [LitTask], count: u64) {
+    l.boxes.turn = std.num.max(std.u32.wrapping_add(l.boxes.turn, 1u32), 2u32)
+    let news = Vec.new<art.RowRange>()
+    for n in 0u64..count {
+        let t: view LitTask = tasks[n]
+        let (box, plane) = (0u64, 0u64)
+        for r in t.rows {
+            let old = l.rows[r.row.to_u64()]
+            l.rows[r.row.to_u64()].asks = r.asks
+            let end = plane + r.planes.to_u64()
+            let tight = old.plane.to_u64()
+            for j in 0u64..r.boxes.to_u64() {
+                let at = old.at.to_u64() + j
+                let other = !art.same_row(l.boxes.boxes[at], t.boxes[box + j])
+                if other { l.boxes.boxes[at] = t.boxes[box + j] }
+                if plane < end && t.planes[plane].index == j {
+                    if !art.same_row(l.boxes.planes[tight].row, t.planes[plane].row) {
+                        l.boxes.planes[tight].row = t.planes[plane].row
+                        other = true
+                    }
+                    plane += 1u64
+                    tight += 1u64
+                }
+                if !other { continue }
+                let last = news.len()
+                if last > 0u64 && news[last - 1u64].to == at { news[last - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
+            }
+            box += r.boxes.to_u64()
+        }
+    }
+    l.boxes.news = .Some(move news)
+}
+
+/// Adds boxes of the last picture behind those of this one.
+priv fn LightBoxes.keep(mut b: LightBoxes, boxes: [u64; 2], planes: [u64; 2]) {
+    let to = b.boxes.len()
+    art.push_rows(mut b.boxes, b.old_boxes[boxes[0u64]..boxes[1u64]])
+    for i in planes[0u64]..planes[1u64] { b.planes.push(PlaneRow { index: b.old_planes[i].index - boxes[0u64] + to, row: b.old_planes[i].row }) }
+}
+
+/// Makes the list anew from what the tasks made and from what was there. Pieces can then stand as one box
+/// that stood as several, or the other way around.
+priv fn ActorLight.splice(mut l: ActorLight, mut tasks: Vec<LitTask>, count: u64, lists: InstanceLists, shown: [ShownActor], shapes: [BounceModel], poses: [PoseModel], states: [ActorState], posed: PiecePoses) {
+    l.boxes.begin()
+    let spare = tasks.pop() ?? LitTask.none()
+    let (task, next, box, plane) = (0u64, 0u64, 0u64, 0u64)
+    // What stays and is not yet taken over.
+    let (boxes, planes) = ([0u64, 0u64], [0u64, 0u64])
+    for r in 0u64..l.rows.len() {
+        let old = l.rows[r]
+        while task < count && next == tasks[task].rows.len() { task += 1u64; next = 0u64; box = 0u64; plane = 0u64 }
+        let fresh = task < count && tasks[task].rows[next].row.to_u64() == r
+        let at = l.boxes.boxes.len() + (boxes[1u64] - boxes[0u64])
+        let now = TrayRow { row: r.to_u32(), boxes: old.boxes, planes: old.planes, asks: old.asks, split: old.split }
+        if fresh { now = tasks[task].rows[next] }
+        let splits = now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= l.limit
+        let turned = splits != now.split
+        if !fresh && !turned {
+            l.rows[r].at = at.to_u32()
+            l.rows[r].plane = (l.boxes.planes.len() + (planes[1u64] - planes[0u64])).to_u32()
+            boxes[1u64] += old.boxes.to_u64()
+            planes[1u64] += old.planes.to_u64()
+            continue
+        }
+        l.boxes.keep(boxes, planes)
+        boxes = [(old.at + old.boxes).to_u64(); 2]
+        planes = [(old.plane + old.planes).to_u64(); 2]
+        l.rows[r].at = at.to_u32()
+        l.rows[r].plane = l.boxes.planes.len().to_u32()
+        if turned {
+            let own = l.parts[old.part.to_u64()]
+            spare.clear()
+            spare.put(l, old.part, .Some((r.to_u32() - own.first, at)), lists, shown, shapes, poses, states, posed)
+            if fresh { box += now.boxes.to_u64(); plane += now.planes.to_u64() }
+            now = spare.rows[0u64]
+            l.boxes.add(spare, 0u64, 0u64, now)
+        } else {
+            l.boxes.add(tasks[task], box, plane, now)
+            box += now.boxes.to_u64()
+            plane += now.planes.to_u64()
+        }
+        if fresh { next += 1u64 }
+        l.rows[r].boxes = now.boxes
+        l.rows[r].planes = now.planes
+        l.rows[r].asks = now.asks
+        l.rows[r].split = now.split
+    }
+    l.boxes.keep(boxes, planes)
+    tasks.push(move spare)
+    l.boxes.settle()
+}
+
+/// Adds the boxes of a piece that a task made.
+priv fn LightBoxes.add(mut b: LightBoxes, t: LitTask, box: u64, plane: u64, r: TrayRow) {
+    let to = b.boxes.len()
+    art.push_rows(mut b.boxes, t.boxes[box..box + r.boxes.to_u64()])
+    for i in plane..plane + r.planes.to_u64() { b.planes.push(PlaneRow { index: t.planes[i].index + to, row: t.planes[i].row }) }
+}
+
+/// Tells the traced scene where all changed actors are, and those that had to wait.
+priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownActor], states: [ActorState], posed: PiecePoses) {
+    for i in 0u64..l.changed.len() {
+        let actor = l.changed[i].to_u64()
+        let a = lists.actor(actor)
+        let s = a.stand(states)
+        for number in l.firsts[actor].to_u64()..l.firsts[actor + 1u64].to_u64() {
+            if l.traces[number].trees.is_empty() && l.traces[number].joints.is_empty() { continue }
+            let part: view ActorPart = a.parts[l.parts[number].place.to_u64()]
+            if s.absent || !part.stands(s.state) { l.withdraw(number, a.wanders()); continue }
+            l.parts[number].gone = false
+            if !(lists.models[part.model.to_u64()].base is .None) { l.place_rays(number, a, s, part, shown[actor], lists, posed) }
+        }
+    }
+    let waiting = std.mem.take(mut l.waiting)
+    for number in waiting {
+        let own = l.parts[number.to_u64()]
+        // Whoever has changed was asked above.
+        if !own.told && !own.gone && l.changes[own.actor.to_u64()] { l.waiting.push(number); continue }
+        l.parts[number.to_u64()].waits = false
+        if own.told || own.gone { continue }
+        let a = lists.actor(own.actor.to_u64())
+        l.place_rays(number.to_u64(), a, a.stand(states), a.parts[own.place.to_u64()], shown[own.actor.to_u64()], lists, posed)
+    }
+}
+
+/// Nothing of a part shows any more. All of this holds until it shows again.
+priv fn ActorLight.withdraw(mut l: ActorLight, number: u64, wanders: bool) {
+    if l.parts[number].gone { return }
+    l.parts[number].gone = true
+    l.parts[number].told = false
+    l.parts[number].apart = false
+    let nothing = TraceUpdate { slot: 0u32, world: pe_math.Mat4.identity(), tint: pe_math.Vec3.one(), emission: 0.0f32, active: false }
+    if wanders || l.traces[number].on_nodes {
+        for k in 0u64..l.traces[number].trees.len() {
+            l.traces[number].trees[k].active = false
+            l.updates.push(TraceUpdate { slot: l.traces[number].trees[k].slot, ..nothing })
+        }
+    }
+    for j in l.traces[number].joints { l.updates.push(TraceUpdate { slot: j[1u64], ..nothing }) }
+}
+
+/// Whether trees of a kind can stand for all nodes that they share. As long as a node is away from where it
+/// rests, each tree that holds it steps aside for others that are placed where their node is.
+priv fn TracedPart.shares(t: TracedPart, kind: TraceTreeKind, clips: bool, sections: u32, pose: Option<view world.RigPose>) -> bool {
+    let any = false
+    for tree in t.trees { any = any || tree.kind == kind && sections & tree.sections == tree.sections }
+    if !any { return false }
+    for r in t.rest {
+        if r.moved && !clips { continue }
+        let .Some(p) = pose else { return false }
+        if r.node.to_u64() >= p.nodes.len() || !near_place(p.nodes[r.node.to_u64()], r.rest) { return false }
+    }
+    true
+}
+
+priv fn near_place(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
+    let close = |x: pe_math.Vec4, y: pe_math.Vec4| -> bool {
+        std.f32.abs(x.x - y.x) <= 1e-4f32 && std.f32.abs(x.y - y.y) <= 1e-4f32 && std.f32.abs(x.z - y.z) <= 1e-4f32 && std.f32.abs(x.w - y.w) <= 1e-4f32
+    }
+    close(a.x_axis, b.x_axis) && close(a.y_axis, b.y_axis) && close(a.z_axis, b.z_axis) && close(a.w_axis, b.w_axis)
+}
+
+/// Whether something of this place has a size.
+priv fn stands_open(m: pe_math.Mat4) -> bool {
+    finite_place(m) && std.f32.abs(m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate()))) >= 1e-12f32
+}
+
+/// Decides which trees stand for a part that shows, and tells the traced scene.
+priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: ActorStand, part: ActorPart, shown: ShownActor, lists: InstanceLists, posed: PiecePoses) {
+    let own = l.parts[number]
+    let state = s.state
+    let broken = part.broken == .Some(true) && !(state.pieces is .None)
+    let world = s.parent.mul_mat4(part.local)
+    let sections = if s.driven { state.sections } else { part.sections }
+    let pose: Option<view world.RigPose> = match own.posed { .Some(n) => posed.pose_of(n.to_u64()), .None => .None }
+    let has = if broken { !l.traces[number].joints.is_empty() } else { !l.traces[number].trees.is_empty() }
+    let on = has && state.opacity >= 0.9999f32 && stands_open(world)
+    let look: view ShownPart = shown.parts[own.place.to_u64()]
+    let tint = look.finish.ray_tint(state.tint)
+    let emission = look.finish.emission * state.emission
+    let whole = l.traces[number].shares(.Whole, true, sections, pose)
+    let settled = whole || l.traces[number].shares(.Still, false, sections, pose)
+    let same = true
+    for k in 0u64..l.traces[number].trees.len() {
+        let tree = l.traces[number].trees[k]
+        // Pieces that share a tree are traced while all of them show.
+        let active = on && !broken && sections & tree.sections == tree.sections && (match tree.kind {
+            .Whole => whole
+            .Still => settled && !whole
+            .Own => !whole
+            .Spare => !settled
+        })
+        same = same && active == tree.active
+        l.traces[number].trees[k].active = active
+    }
+    let nodes = l.traces[number].on_nodes
+    if !l.traces[number].trees.is_empty() && (a.wanders() || shown.breaks || nodes) {
+        if nodes && same && (l.turn + own.actor.to_u64()) % 4u64 != 0u64 && far_nodes(l.boxes_around(own, world, lists, posed), lists.frame) {
+            // The pose at rest that comes after is told as soon as it is due.
+            if !l.parts[number].waits { l.waiting.push(number.to_u32()) }
+            l.parts[number].waits = true
+            l.parts[number].told = false
+        } else {
+            l.parts[number].told = true
+            for tree in l.traces[number].trees {
+                let place = world
+                if nodes && !tree.kind.shared() { if own.posed is .Some(n) { if lists.models[own.model.to_u64()].pieces[tree.piece.to_u64()].posed { place = posed.row_of(n.to_u64(), tree.piece.to_u64()).place } } }
+                l.updates.push(TraceUpdate { slot: tree.slot, world: place, tint, emission, active: tree.active })
+            }
+        }
+    }
+    l.parts[number].apart = false
+    if !broken || l.traces[number].joints.is_empty() { return }
+    // Without word of its pieces the boxes stay.
+    let apart = on && !(l.broken.get_view(own.actor) is .None)
+    for i in 0u64..std.num.min(l.traces[number].traced.len(), 32u64) { if l.traces[number].traced[i] && sections & (1u32 << i.to_u32()) == 0u32 { apart = false } }
+    l.parts[number].apart = apart
+    for j in l.traces[number].joints {
+        // A joint of a broken model has no size once its piece is gone.
+        let place = pe_math.Mat4.from_scale(pe_math.Vec3.zero())
+        if l.broken.get_view(own.actor) is .Some(joints) { if j[0u64].to_u64() < joints.len() { place = world.mul_mat4(joints[j[0u64].to_u64()]) } }
+        let active = apart && stands_open(place)
+        l.updates.push(TraceUpdate { slot: j[1u64], world: if active { place } else { pe_math.Mat4.identity() }, tint, emission, active })
+    }
+}
+
+/// The box around all pieces of a part.
+priv fn ActorLight.boxes_around(l: ActorLight, own: LitPart, world: pe_math.Mat4, lists: InstanceLists, posed: PiecePoses) -> PieceBounds {
+    let all = PieceBounds {}
+    let pieces: [ModelPiece] = lists.models[own.model.to_u64()].pieces
+    let part: view ActorPart = lists.actor(own.actor.to_u64()).parts[own.place.to_u64()]
+    for i in 0u64..pieces.len() {
+        let b = PieceBounds {}
+        let moves = pieces[i].posed && !(own.posed is .None)
+        if moves { if own.posed is .Some(n) { b = posed.row_of(n.to_u64(), i).bounds } } else { b = pieces[i].rest.moved(world) }
+        if pieces[i].wind is .Some(w) { b = blown_box(b, w, l.wind) }
+        for by in [part.paints[i].displaces, part.paints[i].swells] { if by > 0.0f32 { b = b.grown(by) } }
+        all.join(b)
+    }
+    all
+}
+
+priv fn far_nodes(b: PieceBounds, f: ListFrame) -> bool {
+    let (center, r) = (b.center(), b.radius())
+    let view = f.sight.views[f.sight.largest(center, r + 0.05f32)]
+    center.distance(view.eye) - r > RAY_NODES_NEAR
+}
+
+/// The tint of its triangles. Those of a shape have the colour of its vertices alone.
+priv fn PartFinish.ray_tint(f: PartFinish, state: pe_math.Vec3) -> pe_math.Vec3 {
+    let base = pe_math.vec3(f.color[0u64], f.color[1u64], f.color[2u64]).mul(state)
+    if f.imported { return base }
+    // A texture says what is metal.
+    base.scale(1.0f32 - (if f.surface is .None { f.metallic } else { 1.0f32 }) * 0.25f32)
+}

@@ -186,7 +186,7 @@ priv fn PoseShape.bounds(p: PoseShape, place: pe_math.Mat4, joints: [pe_math.Mat
     all
 }
 
-priv fn no_size(m: pe_math.Mat4) -> bool {
+fn no_size(m: pe_math.Mat4) -> bool {
     let z = pe_math.Vec4.zero()
     m.x_axis == z && m.y_axis == z && m.z_axis == z && m.w_axis == z
 }
@@ -232,8 +232,9 @@ priv struct PosedPart {
     looping: bool
     /// The rows of layered shading of its pieces, close up and from afar, as their paints have them
     slabs: Vec<[u32; 2]>
-    /// Its pose in the last picture, if it had one
+    /// Its pose in the last picture, if it had one, and where its actor stood then
     last: Option<u32>
+    stood: pe_math.Mat4
 }
 
 pub struct PiecePoses {
@@ -245,6 +246,9 @@ pub struct PiecePoses {
     pub room: u64
     /// For `InstanceLists.prepare`
     pub pieces: Vec<PosedPiece>
+    /// The parts that are not posed or placed as they were in the last picture, by their numbers. All parts
+    /// of an actor with posed pieces have one, counted through all of these actors.
+    pub stirred: Vec<u32>
     parts: Vec<PosedPart>
     /// Which sample each part shows in this picture
     wants: Vec<Option<u32>>
@@ -267,7 +271,7 @@ pub fn PiecePoses.repaint(mut p: PiecePoses, first: u32, paints: [PiecePaint]) {
 pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) -> PiecePoses {
     let p = PiecePoses {
         joints: [], shapes: [], slab_room: 0u64, room: 0u64, pieces: Vec.filled<PosedPiece>(c.posed.to_u64(), PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} })
-        parts: [], wants: [], samples: [], old: [], known: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
+        stirred: [], parts: [], wants: [], samples: [], old: [], known: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
     }
     // An actor that is painted anew wears its old rows until the new ones are there.
     let most = 0u64
@@ -287,7 +291,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             }
             p.parts.push(PosedPart {
                 model, first: at, local: a.parts[k].local, relative: a.relative, fallback: a.fallback, state: a.state, direct: a.direct, visible: a.visible
-                primary: shown.primary, clip: shown.clip, speed: shown.speed, looping: shown.looping, slabs: slabs_of(a.parts[k].paints, m.shapes.len()), last: .None
+                primary: shown.primary, clip: shown.clip, speed: shown.speed, looping: shown.looping, slabs: slabs_of(a.parts[k].paints, m.shapes.len()), last: .None, stood: pe_math.Mat4.identity()
             })
             at += models[model.to_u64()].model.pieces.len().to_u32()
         }
@@ -336,6 +340,7 @@ pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseMode
     p.samples.clear()
     p.joints.clear()
     p.shapes.clear()
+    p.stirred.clear()
     p.known.clear()
     p.palettes.clear()
     // Who needs which pose. Equal ones are made once.
@@ -374,16 +379,32 @@ pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseMode
         let .Some(sample) = wants[i] else { p.parts[i].last = .None; continue }
         // A pose that has just begun is its own last one, and so is one whose clip stands still.
         let last: Option<u32> = .None
-        if !cut { if p.parts[i].last is .Some(k) { if !samples[sample.to_u64()].same_time(old[k.to_u64()]) { last = .Some(k) } } }
+        let stays = false
+        if p.parts[i].last is .Some(k) {
+            stays = samples[sample.to_u64()].same_time(old[k.to_u64()])
+            if !stays && !cut { last = .Some(k) }
+        }
         let before: view world.RigPose = match last { .Some(k) => old[k.to_u64()].pose, .None => samples[sample.to_u64()].pose }
         let pair = (sample, last ?? std.u32.MAX)
         p.parts[i].last = .Some(sample)
+        let stood = p.parts[i].stood
         p.put(i, poses[p.parts[i].model.to_u64()], samples[sample.to_u64()].pose, before, pair, states)
+        if !stays || stood != p.parts[i].stood { p.stirred.push(i.to_u32()) }
     }
     p.wants = move wants
     p.samples = move samples
     p.old = move old
 }
+
+/// The pose of a part in this picture, for one that shows.
+pub fn PiecePoses.pose_of(p: PiecePoses, part: u64) -> Option<view world.RigPose> {
+    let .Some(k) = p.wants[part] else { return .None }
+    .Some(p.samples[k.to_u64()].pose)
+}
+
+/// A piece of a part as the lists take it.
+@inline
+fn PiecePoses.row_of(p: PiecePoses, part: u64, piece: u64) -> PosedPiece { p.pieces[p.parts[part].first.to_u64() + piece] }
 
 /// The state of its actor in the picture.
 priv fn PosedPart.state_in(p: PosedPart, states: ActorStates) -> ActorState {
@@ -399,6 +420,7 @@ priv fn PiecePoses.put(mut p: PiecePoses, i: u64, m: PoseModel, pose: world.RigP
     let parent = p.parts[i].fallback
     if state.known { parent = pe_math.Mat4.from_scale_rotation_translation(state.scale, state.rotation.normalize(), state.translation).mul_mat4(p.parts[i].relative) }
     let place = parent.mul_mat4(p.parts[i].local)
+    p.parts[i].stood = place
     let base = 0u32
     if !pose.joints.is_empty() {
         if p.palettes.lookup(pair) is .Some(at) { base = at } else {

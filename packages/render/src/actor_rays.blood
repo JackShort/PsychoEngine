@@ -1,0 +1,75 @@
+/// The actors of a scene as `trace_parts` takes them, to find out which of their pieces rays meet as
+/// triangles.
+///
+/// Port of what `crates/render/src/visual_traced.rs` reads of the parts of a root.
+namespace pe_render
+
+priv fn ray_finish(f: art.Finish, slots: [u32]) -> art.RayFinish {
+    art.RayFinish {
+        color: f.color, metallic: f.metallic, shading: f.shading, glow: f.glow, texture: slot_of(slots, f.texture), emissive_map: slot_of(slots, f.emissive_map)
+        emissive_average: f.emissive_average, cutoff: f.cutoff, blend: f.blend, repeat: f.repeat, average: f.average, wind: !(f.wind is .None)
+        vertex_layers: f.vertex_layers
+    }
+}
+
+/// What rays read of a model. `keys` are those of its clips.
+pub fn ShownModel.ray_source(m: ShownModel, keys: [world.RigKey]) -> art.RaySource {
+    let own: view art.Model = m.model
+    let pieces = Vec.with_capacity<art.RayPiece>(own.pieces.len())
+    for i in 0u64..own.pieces.len() {
+        let p: view art.Piece = own.pieces[i]
+        let coarse: Option<art.RayFinish> = if p.level_materials.is_empty() { .None } else { .Some(ray_finish(p.finish(.Base), m.slots)) }
+        pieces.push(art.RayPiece {
+            first: p.first, count: p.count, min: p.min, max: p.max, node: match p.node { .Some(n) => .Some(n.to_u32()), .None => .None }
+            skinned: !(p.skin is .None), morphed: !(p.morph is .None), hair: !(p.tress is .None), material: ray_finish(p.material, m.slots), coarse
+        })
+    }
+    art.RaySource { pieces: move pieces, rest: own.rig.at_rest(), moved: own.rig.moved_by_clips(keys), rigged: !own.rig.is_empty(), skinned: !own.rig.skins.is_empty() }
+}
+
+/// What a part wears itself, on all pieces whose model brings nothing.
+priv fn PartFinish.for_rays(f: PartFinish) -> art.RayFinish {
+    let out = art.RayFinish.plain()
+    out.color = f.color
+    out.metallic = f.metallic
+    out.shading = f.shading
+    out.repeat = f.repeat
+    if f.surface is .Some(s) {
+        // The texture says what is metal.
+        out.metallic = 1.0f32
+        out.texture = .Some(s.slot)
+        out.average = s.average
+        out.cutoff = s.cutoff
+    }
+    out
+}
+
+priv fn PieceMaterial.cover(m: PieceMaterial) -> TraceCover {
+    let blend: Option<TraceBlend> = match m.blend {
+        .Some(b) => .Some(match b { .Opaque => .Opaque, .Masked => .Masked, .Translucent => .Translucent })
+        .None => .None
+    }
+    TraceCover { blend, opacity: m.opacity, programmable: m.programmable }
+}
+
+/// The parts of all actors, in their order. The models of `trace_parts` are those of `ShownModel.ray_source`,
+/// one for each model of the cast. Call this before the lists have taken the actors.
+pub fn SceneCast.ray_roots(c: SceneCast) -> Vec<TraceRoot> {
+    let out = Vec.with_capacity<TraceRoot>(c.actors.len())
+    for i in 0u64..c.actors.len() {
+        let (a, s): (view SceneActor, view ShownActor) = (c.actors[i], c.shown[i])
+        let parts = Vec.with_capacity<TracePart>(a.parts.len())
+        for k in 0u64..a.parts.len() {
+            let (p, own): (view ActorPart, view ShownPart) = (a.parts[k], s.parts[k])
+            parts.push(TracePart {
+                slot: p.model.to_u64(), imported: own.finish.imported, local: p.local, gi: own.gi, section_mask: p.sections, finish: own.finish.for_rays()
+                emission: own.finish.emission, override_layer: match own.finish.surface { .Some(surface) => .Some(surface.slot), .None => .None }
+                covers: [match f.known { .Some(known) => .Some(known.material.cover()), .None => .None } for f in own.from], broken: p.broken == .Some(true)
+            })
+        }
+        out.push(TraceRoot {
+            tag: a.tag, visible: a.visible, movable: s.movable, breaks: s.breaks, controlled: !(a.state is .None), direct: a.direct, place: a.fallback, parts: move parts
+        })
+    }
+    out
+}

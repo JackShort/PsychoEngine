@@ -173,6 +173,48 @@ pub fn Rig.pose(r: Rig, keys: [RigKey], clip: Option<u64>, seconds: f32, looping
     RigPose { nodes: move nodes, joints: move joints, starts: move starts, weights: move weights }
 }
 
+/// Where the nodes stand without any clip.
+pub fn Rig.at_rest(r: Rig) -> Vec<pe_math.Mat4> {
+    let out = Vec.with_capacity<pe_math.Mat4>(r.nodes.len())
+    for i in 0u64..r.nodes.len() {
+        let own = r.nodes[i].matrix ?? standing(r.nodes[i].rest)
+        out.push(match r.nodes[i].parent { .Some(p) => out[p].mul_mat4(own), .None => own })
+    }
+    out
+}
+
+/// The nodes that a clip takes away from there, with all below them. A game can still pose the others by
+/// name. The tangents of a cubic curve can lead away from equal keys.
+pub fn Rig.moved_by_clips(r: Rig, keys: [RigKey]) -> Vec<bool> {
+    let out = Vec.filled<bool>(r.nodes.len(), false)
+    for clip in r.clips {
+        for c in clip.channels {
+            let rest = [0.0f32; 4]
+            let own: view BoneTrs = r.nodes[c.node].rest
+            match c.path {
+                .Weights { first: _ } => continue
+                .Translation => { for k in 0u64..3u64 { rest[k] = own.translation[k] } }
+                .Scale => { for k in 0u64..3u64 { rest[k] = own.scale[k] } }
+                .Rotation => { rest = own.rotation }
+            }
+            let stays = c.curve != .Cubic
+            for i in c.first..c.first + c.count {
+                if !stays { break }
+                let (near, turned) = (true, c.path == .Rotation)
+                for k in 0u64..4u64 {
+                    // Both signs are the same rotation.
+                    near = near && std.f32.abs(keys[i].value[k] - rest[k]) <= 1e-5f32
+                    turned = turned && std.f32.abs(keys[i].value[k] + rest[k]) <= 1e-5f32
+                }
+                stays = near || turned
+            }
+            if !stays { out[c.node] = true }
+        }
+    }
+    for i in 0u64..out.len() { if r.nodes[i].parent is .Some(p) { if out[p] { out[i] = true } } }
+    out
+}
+
 /// The matrix of a rotation that is of length 1 already.
 priv fn standing(b: BoneTrs) -> pe_math.Mat4 {
     pe_math.Mat4.from_scale_rotation_translation(

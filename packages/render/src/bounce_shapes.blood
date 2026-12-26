@@ -1,0 +1,272 @@
+/// What the pieces of a model are to bounced light, wherever an actor puts them: the boxes that stand for
+/// them, how much leaves fill of these, and what each joint of a skin moves.
+///
+/// A crown is a few boxes, and a ray that meets one goes on with some chance. That chance follows from how
+/// the leaves lie: a wall is one layer everywhere, while in a crown the leaves of one twig hide each other
+/// and leave gaps between twigs. So a small grid over each side of a box counts the layers.
+///
+/// Port of `crates/render/src/visual_fill.rs` and of `Volume` in `visual.rs`.
+namespace pe_render
+
+/// Squares along each side of a box
+priv const FILL_SIDE: u64 = 4u64
+/// Triangles that are looked at. Of a finer mesh each one stands for its neighbours.
+priv const FILL_TRIANGLES: u64 = 8192u64
+/// Points on all of them together, more or less
+priv const FILL_POINTS: u64 = 32768u64
+/// Most joints of a skin that get a box of their own
+priv const SKIN_BOXES: u64 = 24u64
+
+/// The share of the rays from all around that a box stops, while a quarter, half, three quarters and all
+/// of the texture on its surfaces are opaque.
+@derive(Copy, Eq, Show)
+pub struct BoxFill { pub stops: [f32; 4] }
+
+/// One closed layer
+pub fn BoxFill.wall() -> BoxFill { BoxFill { stops: [0.25f32, 0.5f32, 0.75f32, 1.0f32] } }
+
+/// The share for a texture of which `opaque` is there.
+pub fn BoxFill.at(f: BoxFill, opaque: f32) -> f32 {
+    let place = pe_math.f32_clamp(opaque, 0.0f32, 1.0f32) * 4.0f32
+    let i = std.num.min(place.to_u64(), 3u64)
+    let low = if i == 0u64 { 0.0f32 } else { f.stops[i - 1u64] }
+    low + (f.stops[i] - low) * (place - i.to_f32())
+}
+
+/// The surfaces in a box: how large they are, and that as seen along each axis, square by square.
+@derive(Copy)
+priv struct FillLayers {
+    area: f32 = 0.0f32
+    seen: [[f32; 16]; 3] = [[0.0f32; 16]; 3]
+}
+
+/// Adds a bit of surface at `p`. `area` is what it looks like along each axis.
+priv fn FillLayers.add(mut l: FillLayers, b: BoxSpan, p: pe_math.Vec3, area: pe_math.Vec3) {
+    l.area += std.f32.sqrt(area.length_squared())
+    let most = pe_math.Vec3.splat(FILL_SIDE.to_f32() - 1.0f32)
+    let at = p.sub(b.lo).div(b.hi.sub(b.lo).max(pe_math.Vec3.splat(1e-9f32))).scale(FILL_SIDE.to_f32()).max(pe_math.Vec3.zero()).min(most).to_array()
+    let share = area.to_array()
+    for axis in 0u64..3u64 { l.seen[axis][at[(axis + 1u64) % 3u64].to_u64() * FILL_SIDE + at[(axis + 2u64) % 3u64].to_u64()] += share[axis] }
+}
+
+priv fn FillLayers.fill(l: FillLayers, b: BoxSpan) -> BoxFill {
+    let d = b.hi.sub(b.lo)
+    let faces = [d.y * d.z, d.z * d.x, d.x * d.y]
+    let envelope = 0.0f32 + faces[0u64] + faces[1u64] + faces[2u64]
+    let seen = 0.0f32
+    for axis in 0u64..3u64 { for i in 0u64..16u64 { seen += l.seen[axis][i] } }
+    // Too small a surface for the points: a wall.
+    if envelope <= 0.0f32 || seen <= 0.0f32 { return BoxFill.wall() }
+    // Rays along the axes cross all of the box. Those from all around, which often clip only a corner,
+    // meet as many layers as there is surface to that of the box. For a wall both are one.
+    let slant = l.area / seen
+    let out = BoxFill.wall()
+    for k in 0u64..4u64 {
+        let (opaque, stopped) = (out.stops[k], 0.0f32)
+        for axis in 0u64..3u64 {
+            if !(faces[axis] > 0.0f32) { continue }
+            let (square, sum) = (faces[axis] / 16.0f32, 0.0f32)
+            for i in 0u64..16u64 {
+                let layers = l.seen[axis][i] / square * slant
+                // Part of a layer leaves the rest of the square open. More of them hide each other.
+                sum += if layers < 1.0f32 { opaque * layers } else { 1.0f32 - std.f32.pow(1.0f32 - opaque, layers) }
+            }
+            stopped += square * sum
+        }
+        out.stops[k] = pe_math.f32_min(stopped / envelope, 1.0f32)
+    }
+    out
+}
+
+priv fn BoxSpan.near(b: BoxSpan, p: pe_math.Vec3, by: f32) -> bool {
+    p.x >= b.lo.x - by && p.y >= b.lo.y - by && p.z >= b.lo.z - by && p.x <= b.hi.x + by && p.y <= b.hi.y + by && p.z <= b.hi.z + by
+}
+
+/// Measures how some triangles fill each of the boxes. What lies in several is shared among them.
+pub fn box_fills(boxes: [BoxSpan], vertices: [art.ModelVertex], indices: [u32]) -> Vec<BoxFill> {
+    if boxes.is_empty() { return [] }
+    let around = BoxSpan.nothing()
+    for b in boxes { around = around.with(b.lo).with(b.hi) }
+    let extent = around.hi.sub(around.lo).max_element()
+    let near = extent * 1e-3f32
+    let found = Vec.filled<FillLayers>(boxes.len(), FillLayers {})
+    let inside: Vec<u64> = []
+    let count = indices.len() / 3u64
+    let step = std.num.max((count + FILL_TRIANGLES - 1u64) / FILL_TRIANGLES, 1u64)
+    let most = pe_math.f32_clamp(std.f32.sqrt((FILL_POINTS * step / std.num.max(count, 1u64)).to_f32()), 1.0f32, 8.0f32)
+    let corner = |i: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[indices[i].to_u64()].pos) }
+    let at = 0u64
+    while at < count {
+        let a = corner(at * 3u64)
+        let (u, v) = (corner(at * 3u64 + 1u64).sub(a), corner(at * 3u64 + 2u64).sub(a))
+        at += step
+        // Points closer to each other than the squares of a small box are wide.
+        let size = u.abs().max(v.abs()).max(v.sub(u).abs()).max_element()
+        let wide = std.f32.ceil(size / extent * 32.0f32)
+        // Where nothing has a size this is no number, and counts as nothing.
+        let n = if wide == wide { pe_math.f32_clamp(wide, 1.0f32, most).to_u64() } else { 0u64 }
+        let area = u.cross(v).abs().scale(0.5f32 * step.to_f32() / (n * n).to_f32())
+        for i in 0u64..n {
+            for j in 0u64..n - i {
+                for k in 0u64..2u64 {
+                    if k == 1u64 && i + j + 1u64 >= n { continue }
+                    let shift = if k == 0u64 { 1.0f32 / 3.0f32 } else { 2.0f32 / 3.0f32 }
+                    let p = a.add(u.scale(i.to_f32() + shift).add(v.scale(j.to_f32() + shift)).div(pe_math.Vec3.splat(n.to_f32())))
+                    inside.clear()
+                    for b in 0u64..boxes.len() { if boxes[b].near(p, near) { inside.push(b) } }
+                    for b in inside { found[b].add(boxes[b], p, area.div(pe_math.Vec3.splat(inside.len().to_f32()))) }
+                }
+            }
+        }
+    }
+    [found[i].fill(boxes[i]) for i in 0u64..boxes.len()]
+}
+
+/// What a joint moves of a skin: the box of the triangles that follow it most, and how much they fill of it.
+@derive(Copy, Eq, Show)
+pub struct SkinBox {
+    pub joint: u32
+    pub span: BoxSpan
+    pub covers: f32
+}
+
+@derive(Copy)
+priv struct SkinRegion {
+    span: BoxSpan = BoxSpan { lo: pe_math.Vec3 { x: 3.40282347e38f32, y: 3.40282347e38f32, z: 3.40282347e38f32 }, hi: pe_math.Vec3 { x: -3.40282347e38f32, y: -3.40282347e38f32, z: -3.40282347e38f32 } }
+    /// Twice the area, and half of all that one sees of it along the axes
+    twice: f32 = 0.0f32
+    seen: f32 = 0.0f32
+}
+
+priv fn SkinRegion.covers(r: SkinRegion) -> f32 {
+    let d = r.span.hi.sub(r.span.lo)
+    let envelope = d.x * d.y + d.y * d.z + d.z * d.x
+    if envelope <= 0.0f32 || r.seen <= 0.0f32 { return 0.0f32 }
+    pe_math.f32_min(r.seen / envelope, 1.0f32)
+}
+
+/// A piece of a model, without where it stands and what it wears.
+pub struct BouncePiece {
+    /// Around all of it
+    pub rest: BoxSpan
+    /// The parts that it is divided into, or none where one box does as well
+    pub solids: Vec<art.SolidBox>
+    pub skinned: bool
+    pub wind: Option<art.VisualWind>
+    /// Whether it is ground, whose vertex colours weigh layers
+    pub ground: bool
+    /// How much of the box around a whole skin its surface fills, and 1 for all others
+    pub covers: f32 = 1.0f32
+    /// For a texture with holes: how it fills the box around it, and then each of the parts
+    pub fills: Vec<BoxFill> = Vec.new<BoxFill>()
+    /// For a skin
+    pub joints: Vec<SkinBox> = Vec.new<SkinBox>()
+}
+
+/// A piece whose triangles are still to come.
+pub fn BouncePiece.of(p: art.Piece) -> BouncePiece {
+    let solids = Vec.with_capacity<art.SolidBox>(p.boxes.len())
+    for i in 0u64..p.boxes.len() {
+        let slope: Option<[f32; 2]> = if i < p.slopes.len() { p.slopes[i] } else { .None }
+        solids.push(art.SolidBox { lo: pe_math.Vec3.from_array(p.boxes[i][0u64]), hi: pe_math.Vec3.from_array(p.boxes[i][1u64]), slope })
+    }
+    BouncePiece {
+        rest: BoxSpan { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }, solids: move solids
+        skinned: !(p.skin is .None), wind: p.material.wind, ground: !(p.material.vertex_layers is .None)
+    }
+}
+
+/// The box and the parts of a shape, which comes with neither.
+pub fn BouncePiece.divide(mut b: BouncePiece, shape: LightShape) { b.solids = shape.solids.clone() }
+
+priv fn BouncePiece.measure_fill(mut b: BouncePiece, p: art.Piece, s: art.VisualStream, range: [u32; 2]) {
+    if p.material.cutoff <= 0.0f32 || b.skinned || b.ground { return }
+    let indices = s.indices[range[0u64].to_u64()..range[0u64].to_u64() + range[1u64].to_u64()]
+    b.fills = box_fills([b.rest], s.vertices, indices)
+    let parts = [BoxSpan { lo: b.solids[i].lo, hi: b.solids[i].hi } for i in 0u64..b.solids.len()]
+    b.fills.append_move(box_fills(parts, s.vertices, indices))
+}
+
+/// Finds out what each joint moves. Probes meet the triangles that follow one joint most, so that a raised
+/// arm does not block the whole space between hand and feet.
+priv fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualStream, range: [u32; 2]) {
+    let bins = Vec.filled<SkinRegion>(joints, SkinRegion {})
+    let first = range[0u64].to_u64()
+    for t in 0u64..range[1u64].to_u64() / 3u64 {
+        let votes: [(u64, u32); 12] = [(0u64, 0u32); 12]
+        let count = 0u64
+        let p: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
+        for c in 0u64..3u64 {
+            let v = s.vertices[s.indices[first + t * 3u64 + c].to_u64()]
+            p[c] = pe_math.Vec3.from_array(v.pos)
+            for k in 0u64..4u64 {
+                if v.weights[k] == 0u8 { continue }
+                let joint = v.joints[k].to_u64()
+                let known = false
+                for n in 0u64..count { if votes[n].0 == joint { votes[n].1 += v.weights[k].to_u32(); known = true } }
+                if !known {
+                    votes[count] = (joint, v.weights[k].to_u32())
+                    count += 1u64
+                }
+            }
+        }
+        if count == 0u64 { continue }
+        let best = 0u64
+        for n in 1u64..count { if votes[n].1 >= votes[best].1 { best = n } }
+        let r = bins[votes[best].0]
+        let across = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64]))
+        r.twice += std.f32.sqrt(across.length_squared())
+        let flat = across.abs()
+        r.seen += 0.5f32 * (flat.x + flat.y + flat.z)
+        r.span = r.span.with(p[0u64]).with(p[1u64]).with(p[2u64])
+        bins[votes[best].0] = r
+    }
+    // One box takes the place of all where there is no room for them.
+    let whole = SkinRegion {}
+    for r in bins {
+        if !(r.twice > 0.0f32) { continue }
+        whole.span = whole.span.with(r.span.lo).with(r.span.hi)
+        whole.twice += r.twice
+        whole.seen += r.seen
+    }
+    b.covers = whole.covers()
+    let large: Vec<u32> = []
+    for i in 0u64..bins.len() { if bins[i].twice > 0.005f32 * whole.twice { large.push(i.to_u32()) } }
+    // Equal ones stay in the order of the joints.
+    large.sort_by({ x: u32, y: u32 => art.total_order(bins[y.to_u64()].twice).cmp(art.total_order(bins[x.to_u64()].twice)) })
+    large.truncate(SKIN_BOXES)
+    large.sort_by({ x: u32, y: u32 => x.cmp(y) })
+    b.joints = [SkinBox { joint: i, span: bins[i.to_u64()].span, covers: bins[i.to_u64()].covers() } for i in large]
+}
+
+/// How much a piece fills of what bounds it in the world, or of what bounds one of its parts, with `opaque`
+/// of its texture there.
+fn BouncePiece.filled(p: BouncePiece, part: Option<u64>, own: BoxSpan, place: pe_math.Mat4, opaque: f32) -> f32 {
+    if p.fills.is_empty() { return p.covers * opaque }
+    let at = match part { .Some(i) => i + 1u64, .None => 0u64 }
+    let fill = if at < p.fills.len() { p.fills[at] } else { BoxFill.wall() }
+    // A box that is turned has a larger one around it, and some rays that meet this miss it.
+    let surface = |d: pe_math.Vec3| -> f32 { d.x * d.y + d.y * d.z + d.z * d.x }
+    let scale = pe_math.vec3(place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    let around = own.moved(place)
+    let share = surface(own.hi.sub(own.lo).mul(scale)) / pe_math.f32_max(surface(around.hi.sub(around.lo)), 1e-12f32)
+    fill.at(opaque) * pe_math.f32_min(share, 1.0f32)
+}
+
+pub struct BounceModel { pub pieces: Vec<BouncePiece> }
+
+/// What a model is before any of its meshes is there.
+pub fn BounceModel.of(m: art.Model) -> BounceModel { BounceModel { pieces: [BouncePiece.of(m.pieces[i]) for i in 0u64..m.pieces.len()] } }
+
+/// The mesh that is always there has come in. `ranges` say where each piece lies among the indices of `s`.
+pub fn BounceModel.place(mut b: BounceModel, m: art.Model, s: art.VisualStream, ranges: [[u32; 2]]) {
+    for i in 0u64..b.pieces.len() { b.pieces[i].measure_fill(m.pieces[i], s, ranges[i]) }
+    b.refine(m, s, ranges)
+}
+
+/// The finer mesh has come in, from which the boxes of a skin are made anew.
+pub fn BounceModel.refine(mut b: BounceModel, m: art.Model, s: art.VisualStream, ranges: [[u32; 2]]) {
+    for i in 0u64..b.pieces.len() {
+        if m.pieces[i].skin is .Some(skin) { b.pieces[i].measure_skin(m.rig.skins[skin].joints.len(), s, ranges[i]) }
+    }
+}

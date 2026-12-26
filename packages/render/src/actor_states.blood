@@ -83,6 +83,9 @@ pub struct ActorStates {
     moves: Vec<bool>
     /// The `t` of the last picture since the last tick
     shown: Option<f32>
+    /// The rows that are not what they were at the last `heard`, each once and in no order
+    pub stirred: Vec<u32>
+    stirs: Vec<bool>
 }
 
 /// `ids` are `SceneCast.controllers`.
@@ -90,7 +93,22 @@ pub fn ActorStates.new(ids: [str]) -> ActorStates {
     ActorStates {
         rows: Vec.filled<ActorState>(ids.len(), ActorState { known: false }), ids: [id.clone() for id in ids]
         places: Vec.filled<u32>(ids.len(), NO_PLACE), at_place: [], moving: [], moved: [], moves: Vec.filled<bool>(ids.len(), false), shown: .None
+        stirred: [], stirs: Vec.filled<bool>(ids.len(), false)
     }
+}
+
+/// Tells that a row was changed from outside.
+@inline
+pub fn ActorStates.stir(mut s: ActorStates, row: u64) {
+    if s.stirs[row] { return }
+    s.stirs[row] = true
+    s.stirred.push(row.to_u32())
+}
+
+/// Everyone who asks for `stirred` has done so.
+pub fn ActorStates.heard(mut s: ActorStates) {
+    for row in s.stirred { s.stirs[row.to_u64()] = false }
+    s.stirred.clear()
 }
 
 /// How many move between the last two ticks.
@@ -125,7 +143,7 @@ priv fn ActorStates.place(mut s: ActorStates, poses: pe_codec.SortedMap<world.Ac
 priv fn ActorStates.follow(mut s: ActorStates, k: u64, previous: pe_codec.SortedMap<world.ActorPose>, poses: pe_codec.SortedMap<world.ActorPose>) {
     let place = s.places[k]
     if place == NO_PLACE {
-        if s.rows[k].known { s.rows[k] = ActorState { known: false } }
+        if s.rows[k].known { s.rows[k] = ActorState { known: false }; s.stir(k) }
         s.moves[k] = false
         return
     }
@@ -139,6 +157,7 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, previous: pe_codec.Sorted
         from = PoseLook.of(old)
     }
     let moves = from != to && from.visible && to.visible
+    if from != to || s.moves[k] || !s.rows[k].known { s.stir(k) }
     s.moves[k] = moves
     if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.rows[k] = to.state() }
 }
@@ -166,7 +185,9 @@ pub fn ActorStates.tick_changed(mut s: ActorStates, previous: pe_codec.SortedMap
     }
     for i in 0u64..s.moved.len() {
         let k = s.moved[i].row.to_u64()
-        if !s.moves[k] { s.follow(k, previous, poses) }
+        if s.moves[k] { continue }
+        s.stir(k)
+        s.follow(k, previous, poses)
     }
 }
 
@@ -179,7 +200,9 @@ pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
     s.shown = .Some(part)
     for i in 0u64..s.moving.len() {
         let m: view MovingRow = s.moving[i]
-        s.rows[m.row.to_u64()] = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
+        let row = m.row.to_u64()
+        s.rows[row] = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
+        s.stir(row)
     }
     s.moving.len()
 }
