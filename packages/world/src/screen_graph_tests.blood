@@ -1,0 +1,100 @@
+/// Tests of a project's shader code for the whole picture. The digests and messages come from `main`
+/// at 01d63e8e: the texts of `Pass::wgsl` and the errors of `Graph::check`.
+namespace world
+
+fn graph_of(text: str) -> ScreenGraph needs { std.test.Asserts } {
+    let issues: Vec<Issue> = []
+    let read = Fields.of_text(text, "game.gpu", mut issues)
+    assert !(read is .None)
+    let .Some(f) = move read else { return ScreenGraph { version: 0u32, budget: GraphBudget { width: 0u32, height: 0u32, bytes: 0u64, operations_per_pixel: 0u32 } } }
+    let g = read_screen_graph(move f, mut issues)
+    for i in issues { std.test.assert_eq(i.path, i.message, "") }
+    g
+}
+
+priv const CHAIN_BUDGET: GraphBudget = GraphBudget { width: 100u32, height: 100u32, bytes: 160000u64, operations_per_pixel: 1024u32 }
+
+/// Passes that read these images, each into `out` and its number.
+priv fn chain_of(inputs: [str]) -> ScreenGraph {
+    let g = ScreenGraph { version: 1u32, budget: CHAIN_BUDGET }
+    for i in 0u64..inputs.len() {
+        g.passes.push(GraphPass { id: "pass${i}", stage: .Compute, inputs: std.text.split(inputs[i], " "), output: "out${i}", source: "return p.color;" })
+    }
+    g
+}
+
+priv fn why_not(g: ScreenGraph) -> str { match (try g.check()) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "an image is used again only after its last reader" {
+    let g = chain_of(["scene", "out0", "out1", "out2"])
+    let p = g.schedule(100u32, 100u32)
+    assert [r.physical for r in p.resources] == [0u32, 1u32, 0u32, 1u32]
+    assert (p.logical_bytes - p.physical_bytes, p.resources[3u64].last_use) == (160000u64, 4u32)
+    std.test.assert_eq("check", why_not(g), "")
+    g.dedicated = true
+    assert g.schedule(100u32, 100u32).physical_count == 4u32
+    std.test.assert_eq("check", why_not(g), "GPU scratch requires 320000 bytes, budget is 160000")
+}
+
+test "images whose uses cross stay apart" {
+    let p = chain_of(["scene", "scene", "out1 out0", "out2 out0"]).schedule(10u32, 10u32)
+    assert [r.physical for r in p.resources] == [0u32, 1u32, 2u32, 1u32]
+    assert p.resources[0u64].readers == [2u32, 3u32] && p.physical_bytes == 2400u64
+    for a in p.resources { for b in p.resources { if a.writer < b.writer && a.physical == b.physical { assert a.last_use < b.writer } } }
+}
+
+test "a graph is read from a project and written as shaders" {
+    let g = graph_of(r#"{"version":1,"budget":{"width":512,"height":512,"bytes":16777216,"operationsPerPixel":1024},"materials":[
+        {"id":"pulse","entities":["hero","crate.2"],"params":[0.1,0.2,0.3,0.4],"source":"return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"},
+        {"id":"land","terrain":true,"source":"let k = p.position.y * 0.1;\nreturn SurfaceOutput(p.base * k, p.roughness, p.metallic, vec3f(p.wetness));"}],
+        "passes":[{"id":"soft","stage":"compute","inputs":["scene"],"output":"blurred","source":"return (p.left + p.right + p.up + p.down) * 0.25;"},
+        {"id":"mix","stage":"post","inputs":["scene","blurred"],"output":"mixed","params":[0.5,1,1.5,0],"source":"return mix(p.color, p.layer, p.params.x);"}]}"#)
+    std.test.assert_eq("check", why_not(g), "")
+    assert g.materials[0u64].params == [0.1f32, 0.2f32, 0.3f32, 0.4f32] && g.passes[1u64].inputs == ["scene", "blurred"]
+    let hex = std.bytes.Bytes.new()
+    for b in graph_materials_digest(.Some(g.clone())) { hex.push_hex(b.to_u64(), 2u64, .Lower) }
+    std.test.assert_eq("materials", hex.into_str_lossy(), "2cdb9282350ae5cc70a18b4dc91720320cef55e04311195b8412dc1d6f36926e")
+    // Four zero bytes
+    assert graph_materials_digest(.None) == pe_codec.digest_bytes([0u8; 4]) && graph_materials_digest(.Some(chain_of(["scene"]))) == graph_materials_digest(.None)
+    std.test.assert_eq("pass", pe_codec.digest_str(g.passes[0u64].wgsl(0u64)), "71a182c3e08f35f4164b1efe11ae1c9b13148b63a323e5a2dc639c553078278c")
+    std.test.assert_eq("pass", pe_codec.digest_str(g.passes[1u64].wgsl(1u64)), "4e962ce7a8ff962513dcbef1bf786e0e39445d6e6049ba8f9b72cdd992b1418c")
+
+    // New numbers and entities leave the shaders as they are.
+    let next = g.clone()
+    next.materials[0u64].params[0u64] = 9.0f32
+    next.materials[0u64].entities.push("third")
+    next.passes[1u64].params[0u64] = 9.0f32
+    assert !graph_shader_changed(.Some(g.clone()), .Some(next.clone())) && !graph_shader_changed(.None, .None)
+    assert graph_shader_changed(.Some(g.clone()), .None)
+    next.passes[0u64].stage = .Post
+    assert graph_shader_changed(.Some(g.clone()), .Some(next.clone()))
+
+    // The entities of the scene that can be seen.
+    let missing = match (try g.check_project(["hero"])) { .Ok(_) => "", .Err(e) => e.message() }
+    std.test.assert_eq("project", missing, "GPU material pulse references missing Visual crate.2")
+}
+
+test "a graph that does not hold together says why" {
+    let own = |change: (mut ScreenGraph) -> ()| -> str {
+        let g = chain_of(["scene", "out0"])
+        g.materials.push(GraphMaterial { id: "pulse", entities: ["hero"], source: "return p;" })
+        change(mut g)
+        why_not(g)
+    }
+    std.test.assert_eq("good", own(|mut _g: ScreenGraph| {}), "")
+    let count = "gpu v1 needs 1..64 material and/or 1..64 screen passes"
+    std.test.assert_eq("version", own(|mut g: ScreenGraph| { g.version = 2u32 }), count)
+    std.test.assert_eq("empty", own(|mut g: ScreenGraph| { g.materials.clear(); g.passes.clear() }), count)
+    std.test.assert_eq("size", own(|mut g: ScreenGraph| { g.budget.width = 0u32 }), "GPU budget is limited to 4096 per edge, 256 MiB scratch storage, 1..2048 estimated operations per pixel")
+    let program = "GPU program pulse requires a valid ID and four finite parameters within ±1e6"
+    std.test.assert_eq("number", own(|mut g: ScreenGraph| { g.materials[0u64].params[0u64] = 2.0e6f32 }), program)
+    let body = "GPU program pulse requires an ASCII WGSL function body up to 8192 bytes, without bindings or attributes"
+    std.test.assert_eq("binding", own(|mut g: ScreenGraph| { g.materials[0u64].source = "@x" }), body)
+    std.test.assert_eq("letters", own(|mut g: ScreenGraph| { g.materials[0u64].source = "é" }), body)
+    let material = "GPU material pulse needs a unique id and selectors for terrain or up to four visual entities"
+    std.test.assert_eq("nobody", own(|mut g: ScreenGraph| { g.materials[0u64].entities.clear() }), material)
+    let pass = "GPU pass pass1 needs a unique id, one or two earlier image inputs, and a new output"
+    std.test.assert_eq("later", own(|mut g: ScreenGraph| { g.passes[1u64].inputs = ["out1"] }), pass)
+    std.test.assert_eq("again", own(|mut g: ScreenGraph| { g.passes[1u64].output = "scene" }), pass)
+    std.test.assert_eq("three", own(|mut g: ScreenGraph| { g.passes[1u64].inputs = ["scene", "scene", "out0"] }), pass)
+}

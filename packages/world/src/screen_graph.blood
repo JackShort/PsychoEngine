@@ -1,0 +1,329 @@
+/// Shader code that a project writes for the whole picture, and for the surfaces of single pieces
+/// of its scene: `game.gpu`. Each text is the body of a function. The renderer owns the bindings
+/// and the calls around it.
+///
+/// Port of `crates/world/src/graphics.rs` and `graphics/schedule.rs`. `graphics/validate.rs` is left
+/// out: it weighs each body by its parsed code and forbids loops and calls, which needs a parser for
+/// WGSL. The graphics card's compiler still refuses what is not WGSL.
+namespace world
+
+pub const MAX_SCREEN_PASSES: u64 = 64u64
+pub const MAX_GRAPH_MATERIALS: u64 = 64u64
+
+/// The size up to which a project's passes run, and what they may cost.
+@derive(Copy, Eq, Show)
+pub struct GraphBudget {
+    pub width: u32
+    pub height: u32
+    pub bytes: u64
+    pub operations_per_pixel: u32
+}
+
+pub struct GraphMaterial {
+    pub id: str
+    /// The entities whose surfaces it changes
+    pub entities: Vec<str> = []
+    pub terrain: bool = false
+    pub params: [f32; 4] = [0.0f32; 4]
+    pub source: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphStage {
+    Compute
+    Post
+}
+
+pub fn GraphStage.name(s: GraphStage) -> str { if s == .Compute { "compute" } else { "post" } }
+
+pub struct GraphPass {
+    pub id: str
+    pub stage: GraphStage
+    /// One or two images. "scene" is the picture before it is smoothed and shown.
+    pub inputs: Vec<str>
+    pub output: str
+    pub params: [f32; 4] = [0.0f32; 4]
+    pub source: str = ""
+}
+
+pub struct ScreenGraph {
+    pub version: u32
+    pub budget: GraphBudget
+    /// Gives every output an image of its own, to compare with images that are used again.
+    pub dedicated: bool = false
+    pub materials: Vec<GraphMaterial> = []
+    pub passes: Vec<GraphPass> = []
+}
+
+// ---------------------------------------------------------------------------
+// From a project's text
+// ---------------------------------------------------------------------------
+
+pub fn read_screen_graph(move f: Fields, mut issues: Vec<Issue>) -> ScreenGraph {
+    f.needs(["version", "budget"])
+    let own = ScreenGraph { version: f.count("version", 1u32), budget: GraphBudget { width: 0u32, height: 0u32, bytes: 0u64, operations_per_pixel: 0u32 }, dedicated: f.flag("dedicated", false) }
+    if f.object("budget") is .Some(b) {
+        b.needs(["width", "height", "bytes", "operationsPerPixel"])
+        own.budget = GraphBudget {
+            width: b.count("width", 0u32), height: b.count("height", 0u32), bytes: b.whole("bytes", 0i64, 0i64, 9223372036854775807i64).to_u64()
+            operations_per_pixel: b.count("operationsPerPixel", 0u32)
+        }
+        b.end([], mut f.found)
+    }
+    for m in move f.objects("materials") {
+        m.needs(["id", "source"])
+        own.materials.push(GraphMaterial {
+            id: m.text("id", ""), entities: m.texts("entities"), terrain: m.flag("terrain", false), params: m.quad("params", [0.0f32; 4]), source: m.text("source", "")
+        })
+        m.end([], mut f.found)
+    }
+    for p in move f.objects("passes") {
+        p.needs(["id", "stage", "inputs", "output", "source"])
+        own.passes.push(GraphPass {
+            id: p.text("id", ""), stage: if p.choice("stage", ["compute", "post"], 0u64) == 0u64 { .Compute } else { .Post }
+            inputs: p.texts("inputs"), output: p.text("output", ""), params: p.quad("params", [0.0f32; 4]), source: p.text("source", "")
+        })
+        p.end([], mut f.found)
+    }
+    f.end([], mut issues)
+    own
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+priv fn graph_wrong(message: str) fails { MaterialError } { fail MaterialError.Wrong { message: message.clone() } }
+
+priv fn check_program(id: str, params: [f32; 4], source: str) fails { MaterialError } {
+    let good = valid_material_id(id)
+    for i in 0u64..4u64 { if !std.f32.is_finite(params[i]) || std.f32.abs(params[i]) > 1.0e6f32 { good = false } }
+    if !good { graph_wrong("GPU program ${id} requires a valid ID and four finite parameters within ±1e6")? }
+    let b: [u8] = source
+    let plain = b.len() > 0u64 && b.len() <= 8192u64
+    if plain { for i in 0u64..b.len() { if b[i] == 64u8 || b[i] >= 128u8 { plain = false; break } } }
+    if !plain { graph_wrong("GPU program ${id} requires an ASCII WGSL function body up to 8192 bytes, without bindings or attributes")? }
+}
+
+pub fn ScreenGraph.storage_bytes(g: ScreenGraph, width: u32, height: u32) -> u64 { g.schedule(width, height).physical_bytes }
+
+/// Whether the passes run at this size.
+pub fn ScreenGraph.within_profile(g: ScreenGraph, width: u32, height: u32) -> bool {
+    width <= g.budget.width && height <= g.budget.height && g.storage_bytes(width, height) <= g.budget.bytes
+}
+
+/// Whether the graph holds together, with the message of `main` if it does not.
+pub fn ScreenGraph.check(g: ScreenGraph) fails { MaterialError } {
+    let b = g.budget
+    if g.version != 1u32 || g.materials.len() > MAX_GRAPH_MATERIALS || g.passes.len() > MAX_SCREEN_PASSES || (g.materials.is_empty() && g.passes.is_empty()) {
+        graph_wrong("gpu v1 needs 1..64 material and/or 1..64 screen passes")?
+    }
+    if b.width == 0u32 || b.height == 0u32 || b.operations_per_pixel < 1u32 {
+        graph_wrong("GPU budget is limited to 4096 per edge, 256 MiB scratch storage, 1..2048 estimated operations per pixel")?
+    }
+    if !g.within_profile(b.width, b.height) { graph_wrong("GPU scratch requires ${g.storage_bytes(b.width, b.height)} bytes, budget is ${b.bytes}")? }
+    let (ids, images) = (std.Set.new<str>(), std.Set.new<str>())
+    let _ = images.insert("scene")
+    for m in g.materials {
+        check_program(m.id, m.params, m.source)?
+        let good = ids.insert(m.id.clone()) && (m.terrain || !m.entities.is_empty()) && m.entities.len() <= 4u64
+        for id in m.entities { if !valid_material_id(id) { good = false } }
+        if !good { graph_wrong("GPU material ${m.id} needs a unique id and selectors for terrain or up to four visual entities")? }
+    }
+    for p in g.passes {
+        check_program(p.id, p.params, p.source)?
+        let good = ids.insert(p.id.clone()) && valid_material_id(p.output) && (p.inputs.len() == 1u64 || p.inputs.len() == 2u64)
+        for name in p.inputs { if !images.contains(name) { good = false } }
+        if !good || !images.insert(p.output.clone()) { graph_wrong("GPU pass ${p.id} needs a unique id, one or two earlier image inputs, and a new output")? }
+    }
+}
+
+/// `check`, and that every entity it names is in the scene with something to see: `visuals`.
+pub fn ScreenGraph.check_project(g: ScreenGraph, visuals: [str]) fails { MaterialError } {
+    g.check()?
+    for m in g.materials {
+        for id in m.entities {
+            let there = false
+            for i in 0u64..visuals.len() { if visuals[i] == id { there = true; break } }
+            if !there { graph_wrong("GPU material ${m.id} references missing Visual ${id}")? }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which passes share an image
+// ---------------------------------------------------------------------------
+
+/// The output of one pass.
+pub struct GraphResource {
+    pub logical: str
+    /// Number of the image that holds it
+    pub physical: u32
+    pub writer: u32
+    pub readers: Vec<u32>
+    /// The last pass that needs it. For what the last pass writes, the number of passes.
+    pub last_use: u32
+}
+
+/// All images have the size of the picture, four half floats a pixel and one sample.
+pub struct GraphPlan {
+    pub width: u32
+    pub height: u32
+    /// Bytes of one image
+    pub bytes: u64
+    pub resources: Vec<GraphResource>
+    pub physical_count: u32
+    pub logical_bytes: u64
+    pub physical_bytes: u64
+}
+
+/// A pass may read only what an earlier one wrote, so the order of the project stands.
+pub fn ScreenGraph.schedule(g: ScreenGraph, width: u32, height: u32) -> GraphPlan {
+    let n = g.passes.len()
+    let bytes = std.u64.saturating_mul(width.to_u64() * height.to_u64(), 8u64)
+    let resources = Vec.with_capacity<GraphResource>(n)
+    let live_until: Vec<u32> = []
+    for i in 0u64..n {
+        let readers: Vec<u32> = []
+        let taken = false
+        for k in 0u64..i { if g.passes[k].output == g.passes[i].output { taken = true } }
+        if !taken {
+            for k in 0u64..n {
+                for name in g.passes[k].inputs { if name == g.passes[i].output { readers.push(k.to_u32()); break } }
+            }
+        }
+        // No image goes to a new output in the pass that reads it last: the card forbids to read and
+        // write it at once.
+        let last = if i + 1u64 == n { n.to_u32() } else if readers.is_empty() { i.to_u32() } else { readers[readers.len() - 1u64] }
+        let physical = live_until.len()
+        if !g.dedicated { for k in 0u64..live_until.len() { if live_until[k] < i.to_u32() { physical = k; break } } }
+        if physical < live_until.len() { live_until[physical] = last } else { live_until.push(last) }
+        resources.push(GraphResource { logical: g.passes[i].output.clone(), physical: physical.to_u32(), writer: i.to_u32(), readers: move readers, last_use: last })
+    }
+    let count = live_until.len()
+    GraphPlan {
+        width, height, bytes, resources: move resources, physical_count: count.to_u32()
+        logical_bytes: std.u64.saturating_mul(bytes, n), physical_bytes: std.u64.saturating_mul(bytes, count)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shader code
+// ---------------------------------------------------------------------------
+
+priv const GRAPH_SURFACE: str = r#"
+struct SurfaceInput {
+    base:vec3f, normal:vec3f, position:vec3f, uv:vec2f,
+    roughness:f32, metallic:f32, seconds:f32, wetness:f32,
+    params:vec4f,
+}
+struct SurfaceOutput {base:vec3f, roughness:f32, metallic:f32, emission:vec3f}
+"#
+
+priv const GRAPH_PIXEL: str = r#"
+struct PixelInput {
+    color:vec3f, layer:vec3f, uv:vec2f, size:vec2f, depth:f32, seconds:f32,
+    left:vec3f, right:vec3f, up:vec3f, down:vec3f, params:vec4f,
+}
+"#
+
+priv const GRAPH_IMAGES: str = r#"
+@group(0) @binding(1) var primary_image:texture_2d<f32>;
+@group(0) @binding(2) var layer_image:texture_2d<f32>;
+fn fetch_color(ij:vec2i,wh:vec2i)->vec3f{
+    return textureLoad(primary_image,clamp(ij,vec2i(0),wh-1),0).rgb;
+}
+fn custom_pixel(p:PixelInput)->vec3f{
+"#
+
+priv const GRAPH_COMPUTE: str = r#"
+@group(0) @binding(3) var destination:texture_storage_2d<rgba16float,write>;
+@compute @workgroup_size(8,8) fn invoke(@builtin(global_invocation_id) gid:vec3u){
+    let size=textureDimensions(primary_image);
+    if all(gid.xy<size){textureStore(destination,vec2i(gid.xy),evaluate(vec2i(gid.xy),vec2i(size)));}
+}
+"#
+
+priv const GRAPH_POST: str = r#"
+@fragment fn post(v:Quad)->@location(0) vec4f{
+    return evaluate(vec2i(v.pos.xy),vec2i(textureDimensions(primary_image)));
+}
+"#
+
+/// The functions of its materials, to stand before a shader that draws surfaces.
+pub fn ScreenGraph.surface_functions(g: ScreenGraph) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(GRAPH_SURFACE)
+    for i in 0u64..g.materials.len() { out.push_str("fn custom_surface_${i}(p:SurfaceInput)->SurfaceOutput{\n${g.materials[i].source}\n}\n") }
+    out.into_str_lossy()
+}
+
+/// The calls to them, for the place where such a shader takes a project's surfaces.
+pub fn ScreenGraph.surface_calls(g: ScreenGraph) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..g.materials.len() {
+        let land = if g.materials[i].terrain { "kind==1u || " } else { "" }
+        out.push_str("\n    if ${land}(kind>=64u&&any(f.material_ids[${i}]==vec4u(u32(v.data.x)))){\n")
+        out.push_str("       let sample_${i}=custom_surface_${i}(SurfaceInput(base,n,v.p,v.uv,rough,metal,f.eye.w,wetness,f.material_params[${i}]));\n")
+        out.push_str("       base=clamp(sample_${i}.base,vec3f(0.),vec3f(1.));\n")
+        out.push_str("       rough=clamp(sample_${i}.roughness,.04,1.);\n")
+        out.push_str("       metal=sat(sample_${i}.metallic);\n")
+        out.push_str("       custom_emission+=clamp(sample_${i}.emission,vec3f(0.),vec3f(64.));\n    }\n")
+    }
+    out.into_str_lossy()
+}
+
+/// The shader of a pass that is number `index` in its graph, before the frame's declarations.
+pub fn GraphPass.wgsl(p: GraphPass, index: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.source.len + 2048u64)
+    out.push_str(GRAPH_PIXEL)
+    out.push_byte(10u8)
+    out.push_str(GRAPH_IMAGES)
+    out.push_byte(10u8)
+    out.push_str(p.source)
+    out.push_str("\n\n}\nfn evaluate(ij:vec2i,wh:vec2i)->vec4f{\n   let input=textureLoad(primary_image,ij,0);\n   let layer=textureLoad(layer_image,ij,0);\n")
+    out.push_str("   let uv=(vec2f(ij)+.5)/vec2f(wh);\n   let pixel=PixelInput(input.rgb,layer.rgb,uv,vec2f(wh),input.w,f.eye.w,\n")
+    out.push_str("       fetch_color(ij-vec2i(1,0),wh),fetch_color(ij+vec2i(1,0),wh),\n")
+    out.push_str("       fetch_color(ij-vec2i(0,1),wh),fetch_color(ij+vec2i(0,1),wh),f.pass_params[${index}]);\n")
+    out.push_str("   let value=custom_pixel(pixel);\n   return vec4f(select(input.rgb,value,abs(value)<vec3f(65000.)),input.w);\n}\n\n")
+    out.push_str(if p.stage == .Compute { GRAPH_COMPUTE } else { GRAPH_POST })
+    out.into_str_lossy()
+}
+
+/// Of what its materials add to a shader. Without a graph, the same as with none in it.
+pub fn graph_materials_digest(g: Option<ScreenGraph>) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    let word = |mut b: std.bytes.Bytes, x: u64| { for k in 0u32..4u32 { b.push_byte(((x.to_u32() >> (8u32 * k)) & 255u32).to_u8()) } }
+    match g {
+        .Some(own) => {
+            word(mut b, own.materials.len())
+            for m in own.materials {
+                word(mut b, m.id.len)
+                b.push_str(m.id)
+                b.push_byte(if m.terrain { 1u8 } else { 0u8 })
+                word(mut b, m.source.len)
+                b.push_str(m.source)
+            }
+        }
+        .None => { word(mut b, 0u64) }
+    }
+    pe_codec.digest_bytes(b.view_of())
+}
+
+/// Whether a changed graph needs other shaders. New parameters or entities do not.
+pub fn graph_shader_changed(old: Option<ScreenGraph>, new: Option<ScreenGraph>) -> bool {
+    let .Some(a) = old else { return !(new is .None) }
+    let .Some(b) = new else { return true }
+    if a.materials.len() != b.materials.len() || a.passes.len() != b.passes.len() { return true }
+    for i in 0u64..a.materials.len() {
+        let x = a.materials[i]
+        let y = b.materials[i]
+        if x.id != y.id || x.terrain != y.terrain || x.source != y.source { return true }
+    }
+    for i in 0u64..a.passes.len() {
+        let x = a.passes[i]
+        let y = b.passes[i]
+        if x.id != y.id || x.stage != y.stage || x.inputs != y.inputs || x.output != y.output || x.source != y.source { return true }
+    }
+    false
+}
