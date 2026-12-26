@@ -1,0 +1,249 @@
+/// The boxes that stand for models in bounced light, and which of them differ from the last frame.
+///
+/// A mesh is divided once, in its own space (`art.solid_boxes`). Where a model stands, its boxes
+/// are the bounds of those in the world. A rigid one that leans gets three pairs of planes too,
+/// which fit it as it lies.
+///
+/// Port of `crates/render/src/visual_boxes.rs` and `visual_planes.rs`, and of the part of
+/// `visual.rs` that makes the boxes of a piece.
+namespace pe_render
+
+pub fn BoxSpan.nothing() -> BoxSpan { BoxSpan { lo: pe_math.Vec3.splat(3.40282347e38f32), hi: pe_math.Vec3.splat(-3.40282347e38f32) } }
+@inline
+pub fn BoxSpan.with(b: BoxSpan, p: pe_math.Vec3) -> BoxSpan { BoxSpan { lo: b.lo.min(p), hi: b.hi.max(p) } }
+@inline
+pub fn BoxSpan.middle(b: BoxSpan) -> pe_math.Vec3 { b.lo.add(b.hi).scale(0.5f32) }
+@inline
+pub fn BoxSpan.radius(b: BoxSpan) -> f32 { std.f32.sqrt(b.hi.sub(b.lo).length_squared()) * 0.5f32 }
+
+/// What bounds the box where `m` puts it.
+pub fn BoxSpan.moved(b: BoxSpan, m: pe_math.Mat4) -> BoxSpan {
+    let p = m.transform_point3(b.middle())
+    let r = b.hi.sub(b.lo).scale(0.5f32)
+    let d = m.x_axis.truncate().abs().scale(r.x).add(m.y_axis.truncate().abs().scale(r.y)).add(m.z_axis.truncate().abs().scale(r.z))
+    BoxSpan { lo: p.sub(d), hi: p.add(d) }
+}
+
+/// The least that half a box measures, so that the rays cannot miss it.
+priv const BOX_LEAST: f32 = 0.015f32
+/// Leaves among the families of `Look.coat`
+priv const FOLIAGE_FAMILY: u32 = 6u32
+
+/// One pair of sides: its normal, the height of a unit cube along it, the axis itself, and the
+/// most that may be added to half the height.
+@derive(Copy)
+priv struct StancePair {
+    normal: pe_math.Vec3
+    height: f32
+    axis: pe_math.Vec3
+    most: f32
+}
+
+/// What the planes of a box need to know of the way its model stands. All boxes of a mesh share it,
+/// and a frame can have ten thousand of them.
+@derive(Copy)
+pub struct BoxStance {
+    squares: pe_math.Vec3
+    /// Whether the box leans, so that what encloses it is much more than the box
+    leans: bool
+    pairs: [Option<StancePair>; 3]
+}
+
+pub fn BoxStance.new(world: pe_math.Mat4, leans: bool) -> BoxStance {
+    let axes = [world.x_axis.truncate(), world.y_axis.truncate(), world.z_axis.truncate()]
+    let pair = |i: u64| -> Option<StancePair> {
+        // The other two axes crossed include mirrored, uneven and sheared places, without a word
+        // on how those came to be.
+        let normal = axes[(i + 1u64) % 3u64].cross(axes[(i + 2u64) % 3u64]).normalize_or_zero()
+        if normal == pe_math.Vec3.zero() { return .None }
+        let height = std.f32.abs(axes[i].dot(normal))
+        if !std.f32.is_finite(height) || height < 1e-8f32 { return .None }
+        .Some(StancePair { normal, height, axis: axes[i].abs(), most: 0.05f32 * height / axes[i].length() })
+    }
+    BoxStance {
+        squares: pe_math.Vec3.new(axes[0u64].length_squared(), axes[1u64].length_squared(), axes[2u64].length_squared())
+        leans, pairs: [pair(0u64), pair(1u64), pair(2u64)]
+    }
+}
+
+/// The planes of a box that is thin or long enough to need them, `middle` being where its middle is
+/// in the world. May grow the proxy to hold what they pad.
+pub fn BoxStance.planes(s: BoxStance, rest: BoxSpan, middle: pe_math.Vec3, mut proxy: art.BoxProxy) -> Option<art.BoxProxy> {
+    let size = rest.hi.sub(rest.lo)
+    let lengths = s.squares.mul(size).mul(size)
+    // The size in the world counts, not that in the picture. A change of view must never change how
+    // many boxes have planes.
+    let long = std.f32.round(std.f32.sqrt(lengths.max_element()) * 100.0f32)
+    let thin = std.f32.round(std.f32.sqrt(lengths.min_element()) * 100.0f32)
+    if (!s.leans && (long < 90.0f32 || long < 2.0f32 * thin)) || !std.f32.is_finite(long) { return .None }
+    let (.Some(x), .Some(y), .Some(z)) = (s.pairs[0u64], s.pairs[1u64], s.pairs[2u64]) else { return .None }
+    let rows: [[f32; 4]; 3] = [[0.0f32; 4]; 3]
+    let envelope = pe_math.Vec3.zero()
+    let sizes = size.to_array()
+    for i in 0u64..3u64 {
+        let p = if i == 0u64 { x } else if i == 1u64 { y } else { z }
+        // Panels as thin as paper stay in the way of light. What is added has a bound in the world
+        // even where the place is nearly flat.
+        let base = 0.5f32 * sizes[i] * p.height
+        let half = base + pe_math.f32_min(pe_math.f32_max(BOX_LEAST - base, 0.0f32), p.most)
+        envelope = envelope.add(p.axis.scale(half / p.height))
+        rows[i] = [p.normal.x, p.normal.y, p.normal.z, half]
+    }
+    if !envelope.is_finite() { return .None }
+    // The box in the world must hold the padded one in every direction.
+    let (lo, hi) = (middle.sub(envelope).to_array(), middle.add(envelope).to_array())
+    for i in 0u64..3u64 {
+        proxy.min[i] = pe_math.f32_min(proxy.min[i], lo[i])
+        proxy.max[i] = pe_math.f32_max(proxy.max[i], hi[i])
+    }
+    .Some(art.BoxProxy { min: rows[0u64], max: rows[1u64], albedo: rows[2u64] })
+}
+
+/// What a mesh is to bounced light, wherever it stands.
+pub struct LightShape {
+    /// Around all of it
+    pub rest: BoxSpan
+    /// The parts it is divided into, or none where one box does as well
+    pub solids: Vec<art.SolidBox>
+    /// The mean colour of its vertices, linear
+    pub paint: pe_math.Vec3
+}
+
+/// The mean of the vertex colours over the surface, each triangle by its area.
+priv fn mean_paint(vertices: [art.ModelVertex], indices: [u32]) -> pe_math.Vec3 {
+    // Most meshes carry no paint.
+    let plain = true
+    for i in 0u64..indices.len() {
+        let c = vertices[indices[i].to_u64()].color
+        if c[0u64] != 255u8 || c[1u64] != 255u8 || c[2u64] != 255u8 { plain = false }
+    }
+    if plain { return pe_math.Vec3.one() }
+    let (sum, total) = (pe_math.Vec3.zero(), 0.0f32)
+    let linear = |c: [u8; 4]| -> pe_math.Vec3 {
+        let x = pe_math.Vec3.new(c[0u64].to_f32(), c[1u64].to_f32(), c[2u64].to_f32()).div(pe_math.Vec3.splat(255.0f32))
+        x.mul(x)
+    }
+    for t in 0u64..indices.len() / 3u64 {
+        let v = [vertices[indices[t * 3u64 + i].to_u64()] for i in 0u64..3u64]
+        let a = pe_math.Vec3.from_array(v[0u64].pos)
+        let area = pe_math.Vec3.from_array(v[1u64].pos).sub(a).cross(pe_math.Vec3.from_array(v[2u64].pos).sub(a)).length()
+        if !std.f32.is_finite(area) { continue }
+        sum = sum.add(linear(v[0u64].color).add(linear(v[1u64].color)).add(linear(v[2u64].color)).div(pe_math.Vec3.splat(3.0f32)).scale(area))
+        total += area
+    }
+    if total > 0.0f32 { sum.div(pe_math.Vec3.splat(total)) } else { pe_math.Vec3.one() }
+}
+
+pub fn LightShape.of(mesh: art.PrimitiveMesh) -> LightShape {
+    let rest = BoxSpan.nothing()
+    for i in 0u64..mesh.indices.len() { rest = rest.with(pe_math.Vec3.from_array(mesh.vertices[mesh.indices[i].to_u64()].pos)) }
+    // The others are as good as their one box.
+    let divides = mesh.source == "model" || mesh.source == "mesh" || mesh.source == "torus" || mesh.source == "tube"
+    LightShape {
+        rest
+        solids: if divides { art.solid_boxes(mesh.vertices.view_of(), mesh.indices.view_of(), rest.lo, rest.hi, false, false) } else { [] }
+        paint: mean_paint(mesh.vertices.view_of(), mesh.indices.view_of())
+    }
+}
+
+/// The boxes of a frame and what tightens them, in the order of the models.
+pub struct LightBoxes {
+    pub boxes: Vec<art.BoxProxy>
+    /// Each with the place of its box, in that order
+    pub planes: Vec<PlaneRow>
+    /// Those of the last frame
+    old_boxes: Vec<art.BoxProxy>
+    old_planes: Vec<PlaneRow>
+    /// Follows that of the last frame by one, unless a frame was left out
+    pub turn: u32
+    /// The places that differ from the last frame, once they are known. `None` while other boxes
+    /// have planes than did then.
+    pub news: Option<Vec<art.RowRange>>
+}
+
+pub fn LightBoxes.new() -> LightBoxes { LightBoxes { boxes: [], planes: [], old_boxes: [], old_planes: [], turn: 0u32, news: .None } }
+
+/// Puts the last frame aside and begins with no boxes.
+pub fn LightBoxes.begin(mut l: LightBoxes) {
+    std.mem.swap(mut l.boxes, mut l.old_boxes)
+    std.mem.swap(mut l.planes, mut l.old_planes)
+    l.boxes.clear()
+    l.planes.clear()
+    l.turn = std.num.max(std.u32.wrapping_add(l.turn, 1u32), 2u32)
+    l.news = .None
+}
+
+/// Colour and glow of all boxes of a model.
+@derive(Copy)
+priv struct BoxDress {
+    color: pe_math.Vec3
+    power: f32
+    tag: u32
+    /// Thin leaves let light through
+    leafy: bool
+}
+
+priv fn LightBoxes.leaf(mut l: LightBoxes, b: BoxSpan, dress: BoxDress, own: BoxSpan, stance: Option<BoxStance>, ground: bool) {
+    let (half, middle) = (b.hi.sub(b.lo).scale(0.5f32).max(pe_math.Vec3.splat(BOX_LEAST)), b.middle())
+    let proxy = art.BoxProxy.bounds(middle.sub(half), middle.add(half), dress.color, dress.tag, dress.power)
+    if ground { proxy = proxy.ground() }
+    if dress.leafy { proxy = proxy.leaves() }
+    if stance is .Some(s) {
+        if s.planes(own, middle, mut proxy) is .Some(row) { l.planes.push(PlaneRow { index: l.boxes.len(), row }) }
+    }
+    l.boxes.push(proxy)
+}
+
+/// Adds a model: as one box, or as several while there is room for them.
+pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape) {
+    let around = shape.rest.moved(p.place)
+    if !p.bounces || p.look.opacity <= 0.45f32 || around.radius() <= BOX_LEAST { return }
+    let glow = p.look.glow
+    let power = glow.max_element()
+    let color = if power > 0.02f32 { glow.div(pe_math.Vec3.splat(power)) } else { p.look.color.mul(shape.paint).mul(p.look.mean).scale(1.0f32 - p.look.metallic * 0.25f32) }
+    let dress = BoxDress {
+        color: color.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power, tag: p.tag, leafy: p.look.coat & 7u32 == FOLIAGE_FAMILY
+    }
+    // What sways has no planes that would fit it.
+    let rigid = p.look.opacity >= 1.0f32 && art.VisualWind.unpack(p.look.coat << 8u32) is .None
+    let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(p.place, false)) } else { .None }
+    let parts = shape.solids.len()
+    if parts == 0u64 || around.radius() <= 0.4f32 || l.boxes.len() + parts > SPLIT_BOXES {
+        l.leaf(around, dress, shape.rest, stance, false)
+        return
+    }
+    for i in 0u64..parts {
+        let part = shape.solids[i]
+        let solid = part.solid()
+        let own = stance
+        if rigid { if solid.slant is .Some(slant) { own = .Some(BoxStance.new(p.place.mul_mat4(slant), true)) } }
+        l.leaf(BoxSpan { lo: part.lo, hi: part.hi }.moved(p.place), dress, BoxSpan { lo: solid.lo, hi: solid.hi }, own, solid.ground)
+    }
+}
+
+/// Finds out what differs, now that all of them are there.
+pub fn LightBoxes.settle(mut l: LightBoxes) {
+    let both = std.num.min(l.boxes.len(), l.old_boxes.len())
+    // The planes of those places that both have. The others are new.
+    let count = |planes: [PlaneRow]| -> u64 {
+        let n = 0u64
+        while n < planes.len() && planes[n].index < both { n += 1u64 }
+        n
+    }
+    let rows = count(l.planes.view_of())
+    if rows != count(l.old_planes.view_of()) { return }
+    for i in 0u64..rows { if l.planes[i].index != l.old_planes[i].index { return } }
+    let news = Vec.new<art.RowRange>()
+    let plane = 0u64
+    for at in 0u64..l.boxes.len() {
+        let other = at >= both || !art.same_row(l.boxes[at], l.old_boxes[at])
+        if plane < rows && l.planes[plane].index == at {
+            other = other || !art.same_row(l.planes[plane].row, l.old_planes[plane].row)
+            plane += 1u64
+        }
+        if !other { continue }
+        let n = news.len()
+        if n > 0u64 && news[n - 1u64].to == at { news[n - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
+    }
+    l.news = .Some(move news)
+}
