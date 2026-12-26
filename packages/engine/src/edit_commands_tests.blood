@@ -1,0 +1,78 @@
+/// The commands that are one operation of `scene.patch` each, asked as a client asks them.
+namespace engine
+
+/// A service on the yard, and a session that changes `main`.
+priv fn yard_service() -> Option<(EngineService, str)> needs { std.sys.Fs } {
+    let .Some(files) = yard() else { return .None }
+    let .Ok(p) = move Project.of_files(move files) else { return .None }
+    let svc = EngineService.local("yard", p)
+    let sid = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(answer) => value_in(answer, "session"), .Err(_) => return .None }
+    .Some((move svc, sid))
+}
+
+/// Asks at the head of `main`. The answer, or the code of the error with its message.
+priv fn edit_with(mut svc: EngineService, sid: str, op: str, more: str) -> str {
+    let head = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+    match svc.call(op, "{\"session\":\"${sid}\",\"base\":\"${head}\"${more}}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}\n${f.message}"
+    }
+}
+
+test "each command that is a step of a patch is listed, and its example runs" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        // What the later ones need
+        let first = ",\"requestKey\":\"first\",\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"courtyard\",\"scenes\":{\"courtyard\":{},\"cellar\":{}}}}]"
+        assert !value_in(edit_with(mut svc, sid, "scene.patch", first), "revision").is_empty()
+        let steps: [(str, str); 16] = [
+            ("material.set", "\"id\":\"brass\",\"material\":{\"baseColor\":\"#c9a24b\",\"roughness\":0.3}"),
+            ("material.instance", "\"id\":\"worn\",\"instance\":{\"parent\":\"brass\",\"params\":{\"roughness\":0.55}}"),
+            ("material.remove", "\"id\":\"worn\""),
+            ("prefab.define", "\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\",\"color\":\"#806040\"}}"),
+            ("prefab.instantiate", "\"prefab\":\"post\",\"id\":\"post-9\",\"at\":[1,0,0]"),
+            ("prefab.pool", "\"prefab\":\"post\",\"count\":4"),
+            ("scene.generate", "\"recipe\":\"posts\",\"prefab\":\"post\",\"bounds\":[-20,-20,20,20],\"count\":12,\"seed\":7"),
+            ("terrain.configure", "\"value\":{\"form\":\"flat\",\"elevation\":2}"),
+            ("level.set", "\"id\":\"vault\",\"value\":{\"tags\":[\"vault\"]}"),
+            ("level.remove", "\"id\":\"cellar\""),
+            ("level.configure", "\"value\":{\"version\":1,\"initial\":\"courtyard\",\"scenes\":{\"courtyard\":{}}}"),
+            ("level.clear", ""),
+            ("audio.set", "\"id\":\"chime\",\"value\":{\"duration\":1}"),
+            ("audio.remove", "\"id\":\"chime\""),
+            ("animation.set", "\"id\":\"door\",\"value\":{\"entry\":\"shut\"}"),
+            ("animation.remove", "\"id\":\"door\""),
+        ]
+        assert steps.len() == EDIT_STEPS.len()
+        for i in 0u64..steps.len() {
+            let (op, args) = steps[i]
+            assert is_edit_step(op) && find_builtin_command(op) is .Some(_)
+            let more = if args.is_empty() { "" } else { ",${args}" }
+            // A look changes nothing, and the same request again has the same answer
+            let head = head_of(svc)
+            std.test.assert_eq(op, if edit_with(mut svc, sid, op, "${more},\"dryRun\":true").contains("\"dryRun\":true") { "" } else { "no look" }, "")
+            assert head_of(svc) == head
+            let base = "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"${op}\"${more}}"
+            let done = match svc.call(op, base) { .Ok(answer) => answer, .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
+            std.test.assert_eq(op, value_in(done, "revision"), head_of(svc))
+            assert head_of(svc) != head
+            assert (match svc.call(op, base) { .Ok(answer) => answer, .Err(f) => f.code.clone() }) == done
+        }
+    }
+}
+
+test "such a command tells what is wrong and changes nothing" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let head = head_of(svc)
+        assert edit_with(mut svc, sid, "level.set", ",\"id\":\"vault\",\"requestKey\":\"a\"").contains("value (object)")
+        assert edit_with(mut svc, sid, "level.remove", ",\"id\":\"vault\",\"requestKey\":\"b\"").contains("level.configure first")
+        assert edit_with(mut svc, sid, "prefab.instantiate", ",\"prefab\":\"nothing\",\"id\":\"one\",\"requestKey\":\"c\"").contains("nothing")
+        assert edit_with(mut svc, sid, "terrain.configure", ",\"value\":{\"form\":\"flat\",\"water\":\"river\"},\"requestKey\":\"d\"").starts_with("validation_failed\n")
+        assert head_of(svc) == head
+        // The classic valley has its river back
+        assert value_in(edit_with(mut svc, sid, "terrain.configure", ",\"value\":{},\"requestKey\":\"e\""), "revision") == head_of(svc)
+        let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
+        assert value_at(p.files, "game.json", "terrain") == "{\"water\":\"river\"}"
+    }
+}

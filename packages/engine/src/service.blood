@@ -139,7 +139,34 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
     .Err(EngineFault.new("plugin_error", "`$op` asked for more than $MOST_ASKS things."))
 }
 
-priv fn branch_advanced(base: str, head: str) -> EngineFault {
+/// The commands that are one operation of `scene.patch` each.
+priv const EDIT_STEPS: [str; 16] = [
+    "prefab.define", "prefab.instantiate", "prefab.pool", "scene.generate", "terrain.configure",
+    "level.configure", "level.set", "level.remove", "level.clear", "audio.set", "audio.remove",
+    "animation.set", "animation.remove", "material.set", "material.instance", "material.remove",
+]
+
+fn is_edit_step(op: str) -> bool {
+    for i in 0u64..EDIT_STEPS.len() { if EDIT_STEPS[i] == op { return true } }
+    false
+}
+
+/// The operation of `scene.patch` that such a command stands for: its arguments without those that
+/// say where and how it is saved.
+fn step_of(op: str, args: std.json.Value) -> std.json.Value {
+    let out = object_value("{}")
+    set_member(mut out, "op", text_value(if op == "scene.generate" { "scatter" } else { op }))
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let own = false
+            for name in ["op", "session", "base", "requestKey", "request_key", "key", "dryRun", "stage", "message"] { if keys[i] == name { own = true } }
+            if !own { set_member(mut out, keys[i], values[i].clone()) }
+        }
+    }
+    move out
+}
+
+fn branch_advanced(base: str, head: str) -> EngineFault {
     EngineFault.with_detail("revision_conflict", "The target branch advanced", "{\"base\":\"$base\",\"head\":\"$head\",\"retry\":\"read_then_rebase\"}")
 }
 
@@ -594,6 +621,16 @@ pub fn EngineService.call(
         let old = svc.store.read_revision(base)?
         let next = old.clone_project()
         let details = apply_patch_batch(mut next, args)?
+        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false)
+    }
+    if is_edit_step(op) {
+        if !j_opt_bool(args, "dryRun", false) {
+            if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+        }
+        let base = j_req_str(args, "base")?
+        let old = svc.store.read_revision(base)?
+        let next = old.clone_project()
+        let details = apply_patch_step(mut next, step_of(op, args))?
         return svc.save_edit(sess, op, args, args_json, base, old, next, details, false)
     }
     if op == "tx.commit" {
