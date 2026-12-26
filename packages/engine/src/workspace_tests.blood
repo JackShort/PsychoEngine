@@ -4,11 +4,16 @@ namespace engine
 /// A service on a project with a history, as `pe serve` has it, and a session on `main`.
 fn service_with_folder(name: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let db = open_checkout(saved_project(name))?
+    let (svc, sid) = service_on(db)?
+    .Ok((move svc, move db, sid))
+}
+
+priv fn service_on(db: SqliteProjectStore) -> Result<(EngineService, str), EngineFault> {
     let svc = EngineService.local(db.root, Project.blank("none", "None"))
     svc.store = db.store.clone_store()
     svc.folder = .Some(db.folder())
     let sid = value_in(svc.call("session.open", "{\"branch\":\"main\"}")?, "session")
-    .Ok((move svc, move db, sid))
+    .Ok((move svc, sid))
 }
 
 fn value_in(json: str, key: str) -> str {
@@ -118,4 +123,104 @@ test "a service without a folder says that it cannot save" {
         let head = head_of(svc)
         assert sync_at(mut svc, sid, head, "a").starts_with("no_folder\n")
     }
+}
+
+priv fn folder_asks(mut svc: EngineService, op: str, args: str) -> str needs { Errands } {
+    match svc.run(op, "{${args}}") { .Ok(answer) => answer, .Err(f) => "${f.code}\n${f.message}\n${f.detail_json}" }
+}
+
+test "what somebody changed in the files comes into `main` beside its own changes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(takes_outside_edits())
+    }
+}
+
+fn takes_outside_edits() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("import")?
+    let root = db.root.clone()
+    let asked = "\"session\":\"${sid}\""
+    assert folder_asks(mut svc, "workspace.status", asked).ends_with("\"dirty\":[],\"pending\":null}")
+    let own = patch_main(mut svc, sid, TOUR_ONE, "a")?
+    write_text(root, DOOR, script("theirs"))
+    let status = folder_asks(mut svc, "workspace.status", asked)
+    assert status.contains("\"dirty\":[\"${DOOR}\"]") && value_in(status, "head") == own
+    let disk = value_in(status, "disk")
+
+    // Looking first changes nothing
+    let shown = folder_asks(mut svc, "workspace.import", "${asked},\"base\":\"${own}\",\"disk\":\"${disk}\",\"dryRun\":true")
+    assert shown.contains("\"changedFiles\":[\"${DOOR}\"],\"changes\":1,") && value_in(shown, "revision") == own
+    assert svc.store.branch_head("main")? == own
+
+    let ask = "${asked},\"base\":\"${own}\",\"disk\":\"${disk}\",\"requestKey\":\"b\""
+    let answer = folder_asks(mut svc, "workspace.import", ask)
+    let rev = svc.store.branch_head("main")?
+    assert rev != own && value_in(answer, "revision") == rev && answer.contains("\"syncNeeded\":true")
+    let p = svc.store.read_revision(rev)?
+    assert (p.scripts.get_cloned("door") ?? "") == script("theirs") && p.routes.contains("tour")
+    assert folder_asks(mut svc, "workspace.import", ask) == answer
+    assert folder_asks(mut svc, "workspace.status", asked).contains("\"dirty\":[]")
+
+    // The history knows it, so a new start has nothing to tell, and a save writes only the rest
+    end_service(mut svc, db)?
+    let again = open_checkout(root)?
+    assert again.notices.is_empty() && again.store.branch_head("main")? == rev
+    let (next, nid) = service_on(again)?
+    assert sync_at(mut next, nid, rev, "c").contains("\"paths\":[\"game.lock\",\"${TOUR}\"]")
+    assert laps_on_disk(root, 1u64) && text_on_disk(root, DOOR) == script("theirs")
+    end_service(mut next, again)?
+    opens_quietly(root, rev)
+}
+
+test "files that go against `main`, or that nobody has looked at, stay outside" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(leaves_files_outside())
+    }
+}
+
+fn leaves_files_outside() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("outside")?
+    let root = db.root.clone()
+    let rev = patch_main(mut svc, sid, NO_DOOR, "a")?
+    let seen = value_in(folder_asks(mut svc, "workspace.status", "\"session\":\"${sid}\""), "disk")
+    write_text(root, DOOR, script("theirs"))
+    let ask = "\"session\":\"${sid}\",\"base\":\"${rev}\",\"requestKey\":\"b\",\"disk\""
+    assert folder_asks(mut svc, "workspace.import", "${ask}:\"${seen}\"").starts_with("disk_changed\n")
+    let now = value_in(folder_asks(mut svc, "workspace.status", "\"session\":\"${sid}\""), "disk")
+    assert folder_asks(mut svc, "workspace.import", "${ask}:\"${now}\"").starts_with("merge_conflict\n")
+    assert svc.store.branch_head("main")? == rev && text_on_disk(root, DOOR) == script("theirs")
+
+    // The space of the history can be asked for at any time
+    let small = folder_asks(mut svc, "workspace.compact", "\"session\":\"${sid}\",\"requestKey\":\"c\"")
+    assert small.starts_with("{\"trees\":0,\"bytesBefore\":") && !small.contains("\"bytesAfter\":0")
+    end_service(mut svc, db)
+}
+
+test "an import is the way out of a save that somebody else's change has stopped" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(gets_out_of_a_save())
+    }
+}
+
+fn gets_out_of_a_save() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (first, before, first_id) = service_with_folder("stuck")?
+    let root = before.root.clone()
+    let rev = patch_main(mut first, first_id, TOUR_ONE, "a")?
+    end_service(mut first, before)?
+    cut_save(open_checkout(root)?, root, rev, [TOUR])?
+    let db = open_checkout(root)?
+    let (svc, sid) = service_on(db)?
+    let ask = "\"session\":\"${sid}\",\"base\":\"${rev}\",\"requestKey\":\"b\",\"disk\""
+    let half = value_in(folder_asks(mut svc, "workspace.status", "\"session\":\"${sid}\""), "disk")
+    let told = folder_asks(mut svc, "workspace.import", "${ask}:\"${half}\"")
+    assert told.starts_with("save_incomplete\n") && told.contains("{\"base\":\"${rev}\"}")
+
+    write_text(root, DOOR, script("theirs"))
+    assert sync_at(mut svc, sid, rev, "c").starts_with("disk_conflict\n")
+    let disk = value_in(folder_asks(mut svc, "workspace.status", "\"session\":\"${sid}\""), "disk")
+    let answer = folder_asks(mut svc, "workspace.import", "${ask}:\"${disk}\"")
+    let head = svc.store.branch_head("main")?
+    assert value_in(answer, "revision") == head && head != rev
+    assert sync_at(mut svc, sid, head, "d").contains("\"revision\":\"${head}\"")
+    end_service(mut svc, db)?
+    opens_quietly(root, head)
 }
