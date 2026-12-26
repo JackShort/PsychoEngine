@@ -3811,8 +3811,10 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
     let mats = BTreeMap::from([
         ("plain".to_string(), lit("o.base = vec3f(0.6, 0.2, 0.1);")),
         // Stripes that fade by their width on the screen, and a normal from slopes of a height.
-        ("lines".to_string(), lit("let q = p.uv * 40.0; let w = fwidth(q); let e = smoothstep(vec2f(0.0), w * 1.5, abs(fract(q) - 0.5)); o.base = vec3f(e, 0.3) * 0.8;")),
-        ("bumps".to_string(), lit("let h = sin(p.position.x * 9.0) * cos(p.position.y * 7.0) * 0.05; let a = dpdx(p.position); let b = dpdy(p.position); let g = cross(b, p.normal) * dpdx(h) + cross(p.normal, a) * dpdy(h); let d = dot(a, cross(b, p.normal)); o.normal_world = normalize(abs(d) * p.normal - sign(d) * g); o.base = vec3f(0.5); o.roughness = 0.3;")),
+        // Direct3D gives two of four pixels the slope of a neighbour unless a material asks for the
+        // fine kind. Drawing once always has the exact one.
+        ("lines".to_string(), lit("let q = p.uv * 40.0; let w = fwidthFine(q); let e = smoothstep(vec2f(0.0), w * 1.5, abs(fract(q) - 0.5)); o.base = vec3f(e, 0.3) * 0.8;")),
+        ("bumps".to_string(), lit("let h = sin(p.position.x * 9.0) * cos(p.position.y * 7.0) * 0.05; let a = dpdxFine(p.position); let b = dpdyFine(p.position); let g = cross(b, p.normal) * dpdxFine(h) + cross(p.normal, a) * dpdyFine(h); let d = dot(a, cross(b, p.normal)); o.normal_world = normalize(abs(d) * p.normal - sign(d) * g); o.base = vec3f(0.5); o.roughness = 0.3;")),
         ("holes".to_string(), MaterialAsset { blend: BlendMode::Masked, two_sided: true, mask: Some("return select(0.0, 1.0, fract(p.uv.x * 4.0) < 0.5);".into()), ..lit("o.base = vec3f(0.1, 0.5, 0.2);") }),
     ]);
     let mut stream = Stream::default();
