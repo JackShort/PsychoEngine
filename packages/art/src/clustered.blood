@@ -1,0 +1,808 @@
+/// Models as trees of clusters, the way the renderer reads them: groups, nodes, levels, and the
+/// checks that a scene has to pass before it is drawn.
+///
+/// The coarsest whole level of a group, or its roots where it has none, is always there. All that
+/// is finer lies in pages, and all children of a node in one of them, so pages may arrive in any
+/// order.
+///
+/// Port of the reading side of `crates/art/src/refinement.rs`. What cooks the trees is left out:
+/// `refinement/{builder,drafts,foliage,outer,pages,support}.rs`.
+namespace art
+
+/// Nodes of all placed copies: 64 bytes each, so that they fit into one binding of 128 MiB.
+pub const CLUSTER_PLACED_NODES: u64 = 1u64 << 20u64
+/// Placed copies, each with a draw command. One workgroup goes through them, 64 to a lane at most.
+pub const CLUSTER_PLACED_GROUPS: u64 = 16_384u64
+/// Indices of the shared output when it holds every floor and the largest cut.
+pub const CLUSTER_CUT_INDICES: u64 = 16u64 << 20u64
+/// Pages of models have numbers from here on. The ones below belong to the scenery.
+pub const CLUSTER_FIRST_PAGE: u32 = 32u32
+pub const CLUSTER_MAX_DEPTH: u32 = 12u32
+/// Most levels of a group below its roots.
+pub const CLUSTER_MAX_APEX: u64 = 8u64
+/// Advice only: triangles of a model from which clusters likely pay.
+pub const CLUSTER_ADVICE_MODEL: u64 = 65_536u64
+/// Advice only: the same for all placements of such models together.
+pub const CLUSTER_ADVICE_SCENE: u64 = 1u64 << 18u64
+/// Nodes that the cut goes through at once. Each copy of a group starts a new block in the table
+/// of nodes.
+pub const CLUSTER_BLOCK: u64 = 64u64
+/// Triangles of a whole level that lie together at most: they belong to one part and face about
+/// the same way.
+pub const CLUSTER_CLUMP: u64 = 128u64
+
+/// How much a scene may place.
+@derive(Copy, Eq, Show)
+pub struct ClusterLimits {
+    pub placed_nodes: u64
+    pub placed_groups: u64
+    pub cut_indices: u64
+    pub detail_pages: u64
+    pub max_page_id: u32
+}
+
+/// What every card and browser holds.
+pub const CLUSTER_PORTABLE: ClusterLimits = ClusterLimits {
+    placed_nodes: CLUSTER_PLACED_NODES
+    placed_groups: CLUSTER_PLACED_GROUPS
+    cut_indices: CLUSTER_CUT_INDICES
+    detail_pages: 1024u64
+    max_page_id: 32u32 + 1024u32
+}
+
+/// For all that runs outside a browser. A page costs an address, two words of feedback and a few
+/// bytes, so the limit only keeps a broken manifest from asking for too much.
+pub const CLUSTER_NATIVE: ClusterLimits = ClusterLimits {
+    placed_nodes: 4u64 << 20u64
+    placed_groups: 65_535u64
+    cut_indices: 64u64 << 20u64
+    detail_pages: 1u64 << 20u64
+    max_page_id: 32u32 + (1u32 << 20u32)
+}
+
+pub fn ClusterLimits.of(native: bool) -> ClusterLimits {
+    if native { CLUSTER_NATIVE } else { CLUSTER_PORTABLE }
+}
+
+// ---------------------------------------------------------------------------
+// What a model asks for
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ClusterSettings {
+    pub leaf_triangles: u64 = 192u64
+    pub pixel_error: f32 = 1.25f32
+    pub page_kib: u64 = 144u64
+    /// Keep a few of the finest faces on smooth outlines.
+    pub contour_support: bool = false
+    /// More room for faces that stand in close by, in KiB.
+    pub near_support_kib: u64 = 0u64
+    /// The same for branches and steep cards under a dense canopy.
+    pub canopy_support_kib: u64 = 0u64
+    /// The cooker sets these two, never an author.
+    pub skinned: bool = false
+    pub cutout: bool = false
+}
+
+/// The part of the settings that an author writes.
+@derive(Copy, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct ClusterWish {
+    leaf_triangles: u64 = 192u64
+    pixel_error: f32 = 1.25f32
+    @std.Json(rename: "pageKiB", alias: "pageKib")
+    page_kib: u64 = 144u64
+    contour_support: bool = false
+    @std.Json(rename: "nearSupportKiB")
+    near_support_kib: u64 = 0u64
+    @std.Json(rename: "canopySupportKiB")
+    canopy_support_kib: u64 = 0u64
+}
+
+/// What `settings.clustered` asks for: nothing when it is `false`, the usual values when it is
+/// missing, `true` or `"auto"`.
+pub fn ClusterSettings.resolve(settings: std.json.Value) -> Option<ClusterSettings> fails { ArtError } {
+    let made = ClusterSettings {}
+    if settings.get_view("clustered") is .Some(v) {
+        let usual = match v {
+            .Bool { value } => {
+                if !value { return .None }
+                true
+            }
+            .Str { value } => value == "auto"
+            .Null | .Number { .. } | .List { .. } | .Object { .. } => false
+        }
+        if !usual {
+            let wish: ClusterWish = std.json.decode<ClusterWish>(std.json.encode(v)) catch { b => {
+                fail .InvalidFormat("invalid clustered settings: ${b.format()}")
+            } }
+            made = ClusterSettings {
+                leaf_triangles: wish.leaf_triangles, pixel_error: wish.pixel_error, page_kib: wish.page_kib
+                contour_support: wish.contour_support, near_support_kib: wish.near_support_kib
+                canopy_support_kib: wish.canopy_support_kib
+            }
+        }
+    }
+    let within = made.leaf_triangles >= 64u64 && made.leaf_triangles <= 512u64
+        && made.pixel_error >= 0.05f32 && made.pixel_error <= 64.0f32
+        && made.page_kib >= 32u64 && made.page_kib <= 2048u64
+    if !within {
+        fail .InvalidFormat("clustered requires leafTriangles 64..512, pixelError 0.05..64 and pageKiB 32..2048")
+    }
+    if made.near_support_kib > 32u64 {
+        fail .InvalidFormat("clustered.nearSupportKiB must be an integer in 0..32")
+    }
+    if made.canopy_support_kib > 8u64 {
+        fail .InvalidFormat("clustered.canopySupportKiB must be an integer in 0..8")
+    }
+    .Some(made)
+}
+
+/// Whether the settings leave the choice to the cooker.
+pub fn clusters_are_auto(settings: std.json.Value) -> bool {
+    if settings.get_view("clustered") is .Some(.Str { value }) { value == "auto" } else { false }
+}
+
+/// Whether the settings ask for clusters outright.
+pub fn clusters_are_requested(settings: std.json.Value) -> bool {
+    match settings.get_view("clustered") {
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        .Some(.Null) | .Some(.Number { .. }) | .Some(.Str { .. }) | .Some(.List { .. }) | .None => false
+    }
+}
+
+/// Whether a model asked for clusters that the cooker could not give it, for this reason. Where the
+/// cooker has the choice, only a limit of the scene counts.
+pub fn clusters_were_refused(settings: std.json.Value, why: str) -> bool {
+    if why == "page budget" || why == "stream budget" || why == "placed buffer budget" {
+        return clusters_are_auto(settings) || clusters_are_requested(settings)
+    }
+    if why == "clustered" || why == "not requested" || why == "disabled" || why == "unplaced"
+        || why == "below cluster threshold"
+    {
+        return false
+    }
+    clusters_are_requested(settings)
+}
+
+// ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+/// A joint and the box, in the pose that the model was bound in, of the vertices it moves. A
+/// vertex is a mean of what its joints make of it, so the boxes of all joints, each moved by its
+/// joint, enclose the posed surface.
+@derive(Copy, Eq, Show)
+pub struct ClusterBone {
+    pub joint: u16
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+pub fn ClusterBone.encloses(b: ClusterBone, other: ClusterBone) -> bool {
+    if b.joint != other.joint { return false }
+    for k in 0u64..3u64 { if !(b.min[k] <= other.min[k] && other.max[k] <= b.max[k]) { return false } }
+    true
+}
+
+priv fn bone_mark(bytes: [u8], mut at: u64, mark: u8) fails { std.json.Bad } {
+    let p = std.json.skip_ws(bytes, at)
+    if p >= bytes.len() || bytes[p] != mark {
+        fail std.json.Bad { at: p, expected: "a joint with its box", found: std.json.Token.Other }
+    }
+    at = p + 1u64
+}
+
+/// A list of the joint and its two corners.
+impl std.Json for ClusterBone {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.joint, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.min, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.max, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ClusterBone fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ClusterBone fails { std.json.Bad } {
+        bone_mark(bytes, mut at, '[')?
+        let joint: u16 = std.Json.from_json_at(bytes, mut at, depth + 1u64)?
+        bone_mark(bytes, mut at, ',')?
+        let min: [f32; 3] = std.Json.from_json_at(bytes, mut at, depth + 1u64)?
+        bone_mark(bytes, mut at, ',')?
+        let max: [f32; 3] = std.Json.from_json_at(bytes, mut at, depth + 1u64)?
+        bone_mark(bytes, mut at, ']')?
+        ClusterBone { joint, min, max }
+    }
+    fn absent() -> ClusterBone fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "a joint with its box", found: std.json.Token.Missing }
+    }
+}
+
+/// One level of a whole group, drawn in place of its cut.
+@derive(Copy, Eq, Show, std.Json) @std.Json(deny_unknown_fields)
+pub struct ClusterApex {
+    /// 0 for the foundation
+    pub page: u32 = 0u32
+    /// First index in the page, and how many
+    pub first: u32
+    pub count: u32
+    /// How far it is off the source, in the model's units
+    pub error: f32
+    /// How many indices at the front are of triangles whose back never shows
+    pub closed: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(deny_unknown_fields)
+pub struct ClusterNode {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    /// How far its simplified surface is off the source, in the model's units
+    pub error: f32
+    /// Page, first index, count
+    pub geometry: [u32; 3]
+    /// First child and how many. Both zero for a leaf.
+    pub children: [u32; 2]
+}
+
+pub fn ClusterNode.contains(n: ClusterNode, p: [f32; 3]) -> bool {
+    for k in 0u64..3u64 { if !(p[k] >= n.min[k] && p[k] <= n.max[k]) { return false } }
+    true
+}
+
+/// The first child and the one past the last.
+@inline @overflow(wrap)
+pub fn ClusterNode.child_range(n: ClusterNode) -> (u64, u64) {
+    let first = n.children[0u64].to_u64()
+    (first, first + n.children[1u64].to_u64())
+}
+
+/// One material of a model, possibly with several roots. Numbers of nodes are local to the group,
+/// and indices count from the start of their page. Page 0 is the foundation. A small group has its
+/// roots and all levels in it. Of others only the levels that stand in for the model elsewhere stay
+/// there, and the roots come as pages like the rest.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct ClusterGroup {
+    pub slot: u32
+    pub piece: u32
+    pub materials: Vec<u32>
+    pub roots: u32
+    pub pixels: f32
+    pub nodes: Vec<ClusterNode>
+    /// First index and count per root: faces of the foundation for a root close by that waits for
+    /// its children. They follow all ordinary roots.
+    @std.Json(omit_empty)
+    pub support: Vec<[u32; 2]> = []
+    /// Simpler meshes of the whole group, finest first, each coarser than the last and no more
+    /// exact. The coarser ones lie in the foundation back to back, behind the support if the roots
+    /// are there too. Each finer one fills a page of its own.
+    @std.Json(omit_empty)
+    pub apex: Vec<ClusterApex> = []
+    /// Per node, by joint: the boxes of what the joint moves, those of all descendants included.
+    /// Empty for a rigid group.
+    @std.Json(omit_empty)
+    pub bones: Vec<Vec<ClusterBone>> = []
+}
+
+/// The groups of a scene from their JSON text.
+pub fn cluster_groups(text: str) -> Vec<ClusterGroup> fails { std.json.Bad } {
+    std.json.decode<Vec<ClusterGroup>>(text)?
+}
+
+pub fn ClusterGroup.copied(g: ClusterGroup) -> ClusterGroup {
+    ClusterGroup {
+        slot: g.slot, piece: g.piece, materials: g.materials.clone(), roots: g.roots, pixels: g.pixels
+        nodes: g.nodes.clone(), support: g.support.clone(), apex: g.apex.clone(), bones: g.bones.clone()
+    }
+}
+
+/// Places that a copy takes in the table of nodes.
+pub fn ClusterGroup.places(g: ClusterGroup) -> u64 {
+    (g.nodes.len() + CLUSTER_BLOCK - 1u64) / CLUSTER_BLOCK * CLUSTER_BLOCK
+}
+
+pub fn ClusterGroup.support_indices(g: ClusterGroup) -> u32 {
+    let sum = 0u32
+    for span in g.support { sum = std.u32.saturating_add(sum, span[1u64]) }
+    sum
+}
+
+/// Whether the roots come as pages. The finest level in the foundation then takes their place
+/// there.
+pub fn ClusterGroup.streams_roots(g: ClusterGroup) -> bool {
+    g.nodes.len() > 0u64 && g.nodes[0u64].geometry[0u64] != 0u32
+}
+
+/// The finest level in the foundation.
+pub fn ClusterGroup.first_kept(g: ClusterGroup) -> Option<ClusterApex> {
+    for a in g.apex { if a.page == 0u32 { return .Some(a) } }
+    .None
+}
+
+/// Indices of the foundation behind the piece's own range: the support, then the levels.
+pub fn ClusterGroup.extra_indices(g: ClusterGroup) -> u32 {
+    let sum = g.support_indices()
+    let skip = g.streams_roots()
+    for a in g.apex {
+        if a.page != 0u32 { continue }
+        if skip { skip = false; continue }
+        sum = std.u32.saturating_add(sum, a.count)
+    }
+    sum
+}
+
+/// How many spans `span` tells of: the nodes, then the levels.
+pub fn ClusterGroup.spans(g: ClusterGroup) -> u64 { g.nodes.len() + g.apex.len() }
+
+/// Page, first index and count of a node, or past them of a level.
+@inline
+pub fn ClusterGroup.span(g: ClusterGroup, i: u64) -> [u32; 3] {
+    let n = g.nodes.len()
+    if i < n { return g.nodes[i].geometry }
+    let a = g.apex[i - n]
+    [a.page, a.first, a.count]
+}
+
+/// Adds the pages that hold a root or a level. They stand in for all finer ones.
+pub fn ClusterGroup.coarse_pages(g: ClusterGroup, mut out: Vec<u32>) {
+    for i in 0u64..std.num.min(g.roots.to_u64(), g.nodes.len()) {
+        let page = g.nodes[i].geometry[0u64]
+        if page != 0u32 { out.push(page) }
+    }
+    for a in g.apex { if a.page != 0u32 { out.push(a.page) } }
+}
+
+/// Indices of all leaves.
+pub fn ClusterGroup.capacity(g: ClusterGroup) -> u64 {
+    let sum = 0u64
+    for n in g.nodes { if n.children[1u64] == 0u32 { sum += n.geometry[2u64].to_u64() } }
+    sum
+}
+
+/// Indices of the coarsest that there is: the last level, else all roots.
+pub fn ClusterGroup.floor(g: ClusterGroup) -> u64 {
+    if g.apex.len() > 0u64 { return g.apex[g.apex.len() - 1u64].count.to_u64() }
+    let sum = 0u64
+    for i in 0u64..std.num.min(g.roots.to_u64(), g.nodes.len()) { sum += g.nodes[i].geometry[2u64].to_u64() }
+    sum
+}
+
+/// One more than the largest joint of any node.
+pub fn ClusterGroup.joints(g: ClusterGroup) -> u32 {
+    let most = 0u32
+    for list in g.bones { for b in list { most = std.num.max(most, b.joint.to_u32() + 1u32) } }
+    most
+}
+
+/// The way that a triangle faces most: twice its axis, and one more if against it.
+pub fn cluster_facing(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> u32 {
+    let n = b.sub(a).cross(c.sub(a))
+    let x = std.f32.abs(n.x)
+    let y = std.f32.abs(n.y)
+    let z = std.f32.abs(n.z)
+    if x >= pe_math.f32_max(y, z) {
+        if n.x < 0.0f32 { 1u32 } else { 0u32 }
+    } else if y >= z {
+        if n.y < 0.0f32 { 3u32 } else { 2u32 }
+    } else {
+        if n.z < 0.0f32 { 5u32 } else { 4u32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+/// Indices of the leaves below a node. Only for a tree that is known to be whole.
+priv fn cluster_leaves(g: ClusterGroup, i: u64) -> u64 {
+    let n = g.nodes[i]
+    if n.children[1u64] == 0u32 { return n.geometry[2u64].to_u64() }
+    let (from, to) = n.child_range()
+    let sum = 0u64
+    for j in from..to { sum += cluster_leaves(g, j) }
+    sum
+}
+
+priv fn all_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn in_order(min: [f32; 3], max: [f32; 3]) -> bool {
+    min[0u64] <= max[0u64] && min[1u64] <= max[1u64] && min[2u64] <= max[2u64]
+}
+
+priv fn check_bones(g: ClusterGroup) fails { ArtError } {
+    if g.bones.len() != g.nodes.len() { fail .InvalidData("cluster bones do not match the nodes") }
+    for i in 0u64..g.bones.len() {
+        let list: view Vec<ClusterBone> = g.bones[i]
+        let sound = list.len() > 0u64
+        for k in 0u64..list.len() {
+            let b = list[k]
+            if k > 0u64 && list[k - 1u64].joint >= b.joint { sound = false }
+            if !(all_finite(b.min) && all_finite(b.max) && in_order(b.min, b.max)) { sound = false }
+        }
+        let (from, to) = g.nodes[i].child_range()
+        for j in from..to {
+            if !sound { break }
+            // Both lists are sorted by joint.
+            let at = 0u64
+            for child in g.bones[j] {
+                while at < list.len() && list[at].joint < child.joint { at += 1u64 }
+                if at == list.len() || !list[at].encloses(child) { sound = false; break }
+            }
+        }
+        if !sound { fail .InvalidData("invalid cluster bones at node $i") }
+    }
+}
+
+/// Whether the group is a whole tree within its pages. `first` and `count` are the piece's own
+/// indices in the foundation, and `lengths` tells how many indices each page has.
+pub fn ClusterGroup.validate(g: ClusterGroup, first: u32, count: u32, lengths: std.Map<u32, u32>) fails { ArtError } {
+    let n = g.nodes.len()
+    let roots = g.roots.to_u64()
+    if !(g.pixels >= 0.05f32 && g.pixels <= 64.0f32) || n > CLUSTER_NATIVE.placed_nodes || roots == 0u64 || roots >= n
+        || (g.support.len() > 0u64 && g.support.len() != roots)
+    {
+        fail .InvalidData("invalid cluster forest, roots or pixel error")
+    }
+    // Without its roots the group stands on a level that is always there.
+    let streams = g.streams_roots()
+    if streams {
+        let stands = if g.first_kept() is .Some(a) { a.first == first && a.count == count } else { false }
+        if !stands || g.support.len() > 0u64 {
+            fail .InvalidData("clustered roots stream without a level in their place")
+        }
+    }
+    let end = roots
+    let next = first.to_u64()
+    let extra = first.to_u64() + count.to_u64()
+    if extra > std.u32.MAX.to_u64() { fail .InvalidData("cluster span overflow") }
+    let ground = (lengths.get_cloned(0u32) ?? 0u32).to_u64()
+    let depth: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        let node = g.nodes[i]
+        let page = node.geometry[0u64]
+        let start = node.geometry[1u64]
+        let size = node.geometry[2u64]
+        let spare = if i < g.support.len() { g.support[i] } else { [0u32, 0u32] }
+        if spare[1u64] > 0u32 {
+            if spare[0u64].to_u64() != extra || spare[1u64] % 3u32 != 0u32 || spare[1u64] > 0xffffffu32
+                || node.children[1u64] == 0u32
+            {
+                fail .InvalidData("invalid cluster support span")
+            }
+            extra += spare[1u64].to_u64()
+            if extra > ground { fail .InvalidData("cluster support outside foundation") }
+        } else if spare[0u64] != 0u32 {
+            fail .InvalidData("invalid empty cluster support")
+        }
+        let whole = if lengths.get_cloned(page) is .Some(len) { start.to_u64() + size.to_u64() <= len.to_u64() } else { false }
+        if i >= end || size == 0u32 || size % 3u32 != 0u32 || start % 3u32 != 0u32
+            || !all_finite(node.min) || !all_finite(node.max) || !in_order(node.min, node.max)
+            || !std.f32.is_finite(node.error) || node.error < 0.0f32 || depth[i] > CLUSTER_MAX_DEPTH || !whole
+        {
+            fail .InvalidData("invalid cluster $i bounds, depth or page range")
+        }
+        if i < roots {
+            if (page != 0u32) != streams || (!streams && next != start.to_u64()) {
+                fail .InvalidData("cluster root coverage mismatch")
+            }
+            if !streams { next += size.to_u64() }
+        } else if page == 0u32 {
+            fail .InvalidData("cluster child must use a stream page")
+        }
+        if node.children[1u64] == 0u32 {
+            if node.children[0u64] != 0u32 || node.error != 0.0f32 { fail .InvalidData("invalid terminal cluster") }
+            continue
+        }
+        let (from, to) = node.child_range()
+        if from != end || to - from < 2u64 || to - from > 4u64 || to > n {
+            fail .InvalidData("cluster links are not a complete acyclic partition")
+        }
+        end = to
+        let below = 0u64
+        let child_page = g.nodes[from].geometry[0u64]
+        for j in from..to {
+            let child = g.nodes[j]
+            if child.geometry[0u64] != child_page || child.error > node.error || !node.contains(child.min)
+                || !node.contains(child.max)
+            {
+                fail .InvalidData("cluster siblings must install atomically inside their parent")
+            }
+            below += child.geometry[2u64].to_u64()
+            depth[j] = depth[i] + 1u32
+        }
+        if below < size.to_u64() { fail .InvalidData("cluster did not simplify its descendants") }
+        if size.to_u64() + spare[1u64].to_u64() > below + below / 4u64 {
+            fail .InvalidData("cluster fallback exceeds the first split budget")
+        }
+    }
+    if end != n || (!streams && next != first.to_u64() + count.to_u64()) {
+        fail .InvalidData("incomplete clustered foundation")
+    }
+    if g.bones.len() > 0u64 { check_bones(g)? }
+    // The levels follow the support back to back, or fill a page each. The coarsest is always there.
+    if g.apex.len() > CLUSTER_MAX_APEX { fail .InvalidData("invalid cluster apex") }
+    let error = 0.0f32
+    let fine = g.capacity()
+    let place = if streams { first.to_u64() } else { extra }
+    let kept = false
+    for a in g.apex {
+        let whole = lengths.get_cloned(a.page)
+        if a.page == 0u32 { kept = true }
+        let lies = if a.page == 0u32 {
+            a.first.to_u64() == place && whole.is_some() && a.first.to_u64() + a.count.to_u64() <= ground
+        } else {
+            streams && !kept && a.first == 0u32 && whole == .Some(a.count)
+        }
+        if !lies || a.count == 0u32 || a.count % 3u32 != 0u32 || a.closed > a.count || a.closed % 3u32 != 0u32
+            || a.count.to_u64() >= fine || !std.f32.is_finite(a.error) || a.error < error
+        {
+            fail .InvalidData("invalid cluster apex")
+        }
+        error = a.error
+        fine = a.count.to_u64()
+        if a.page == 0u32 { place += a.count.to_u64() }
+    }
+    if g.apex.len() > 0u64 && !kept { fail .InvalidData("invalid cluster apex") }
+    // The faces that stand in may take no more than what the leaves of their own root take, for
+    // roots become finer apart from one another.
+    for i in 0u64..g.support.len() {
+        let spare = g.support[i][1u64]
+        if spare != 0u32 && g.nodes[i].geometry[2u64].to_u64() + spare.to_u64() > cluster_leaves(g, i) {
+            fail .InvalidData("cluster fallback exceeds its terminal allocation")
+        }
+    }
+}
+
+@inline
+priv fn by_three(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    for k in 0u64..3u64 { if a[k] != b[k] { return a[k].cmp(b[k]) } }
+    .Equal
+}
+
+/// The pages that the groups use, in order. Several materials of a model may share a page, but no
+/// two ranges in it overlap. `model` tells pages of models from those of the scenery.
+pub fn cluster_pages(groups: [ClusterGroup], manifest: [ScenePage], model: bool) -> Vec<u32> fails { ArtError } {
+    let seen: std.Map<u64, bool> = std.Map.new<u64, bool>()
+    let rows: Vec<[u32; 3]> = []
+    for g in groups {
+        let key = g.slot.to_u64() << 32u64 | g.piece.to_u64()
+        if seen.contains(key) { fail .InvalidData("duplicate cluster group") }
+        seen.insert(key, true)
+        for i in 0u64..g.spans() {
+            let span = g.span(i)
+            if span[0u64] == 0u32 { continue }
+            if (span[0u64] >= CLUSTER_FIRST_PAGE) != model { fail .InvalidData("cluster page has wrong geometry domain") }
+            rows.push(span)
+        }
+    }
+    rows.sort_unstable_by({ a: [u32; 3], b: [u32; 3] => by_three(a, b) })
+    let listed: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    for i in 0u64..manifest.len() { if !listed.contains(manifest[i].id) { listed.insert(manifest[i].id, i) } }
+    let out: Vec<u32> = []
+    let at = 0u64
+    while at < rows.len() {
+        let id = rows[at][0u64]
+        let .Some(k) = listed.get_cloned(id) else { fail .InvalidData("unknown cluster page") }
+        let next = 0u64
+        while at < rows.len() && rows[at][0u64] == id {
+            let first = rows[at][1u64].to_u64()
+            if first < next || (model && first != next) { fail .InvalidData("overlapping or missing cluster range") }
+            next = first + rows[at][2u64].to_u64()
+            if next > std.u32.MAX.to_u64() { fail .InvalidData("cluster range overflow") }
+            at += 1u64
+        }
+        if (model && next != manifest[k].visual_indices.to_u64()) || (!model && next > manifest[k].index_count.to_u64()) {
+            fail .InvalidData("incomplete cluster page geometry")
+        }
+        out.push(id)
+    }
+    out
+}
+
+/// What the catalogue of a scene says about one material of a model.
+@derive(Eq, Show)
+pub struct ClusterPiece {
+    /// Its own indices in the foundation
+    pub first: u32
+    pub count: u32
+    pub textures: Vec<u32>
+    /// Joints of its skin
+    pub joints: Option<u32> = .None
+    pub morphs: bool = false
+    pub blends: bool = false
+}
+
+/// The same about a model.
+@derive(Eq, Show)
+pub struct ClusterModel {
+    pub pieces: Vec<ClusterPiece>
+    /// Whether anything in the scene shows it
+    pub placed: bool = false
+    pub morphs: bool = false
+    /// The page of a finer copy, and the one of the model itself where it has any
+    pub detail: Option<u32> = .None
+    pub page: Option<u32> = .None
+}
+
+/// Whether the groups of models fit the catalogue, the pages and the foundation.
+pub fn check_model_clusters(groups: [ClusterGroup], models: [ClusterModel], manifest: [ScenePage], base: VisualStream) fails { ArtError } {
+    if groups.len() == 0u64 { return }
+    let owned: std.Map<u32, bool> = std.Map.new<u32, bool>()
+    for id in cluster_pages(groups, manifest, true)? { owned.insert(id, true) }
+    let lengths: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    for p in manifest { lengths.insert(p.id, p.visual_indices) }
+    for g in groups {
+        if g.slot.to_u64() >= models.len() { fail .InvalidData("missing clustered model") }
+        let model = models[g.slot.to_u64()]
+        if g.piece.to_u64() >= model.pieces.len() { fail .InvalidData("missing clustered material section") }
+        let piece = model.pieces[g.piece.to_u64()]
+        let skinned = if piece.joints is .Some(n) { g.bones.len() > 0u64 && g.joints() <= n } else { g.bones.len() == 0u64 }
+        if !model.placed || model.detail.is_some() || model.morphs || piece.morphs || piece.blends || !skinned
+            || g.materials != piece.textures
+        {
+            fail .InvalidData("invalid clustered model binding")
+        }
+        g.validate(piece.first, piece.count, lengths)?
+    }
+    for model in models {
+        for page in [model.detail, model.page] {
+            let .Some(id) = page else { continue }
+            if owned.contains(id) { fail .InvalidData("visual page has conflicting owners") }
+            owned.insert(id, true)
+        }
+    }
+    for p in manifest {
+        if p.id >= CLUSTER_FIRST_PAGE && !owned.contains(p.id) { fail .InvalidData("visual page has no owner") }
+    }
+    verify_clusters(groups, 0u32, base.vertices.view_of(), base.indices.view_of())?
+}
+
+/// Whether the groups of the scenery fit its prototypes, the pages and the foundation.
+pub fn check_scenery_clusters(groups: [ClusterGroup], scene: SceneManifest, base: Geometry) fails { ArtError } {
+    if groups.len() == 0u64 { return }
+    let _ = cluster_pages(groups, scene.pages.view_of(), false)?
+    let lengths: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    for p in scene.pages { lengths.insert(p.id, p.index_count) }
+    for g in groups {
+        let found: Option<u64> = .None
+        for i in 0u64..base.clusters.len() {
+            let c = base.clusters[i]
+            if c.coarse[2u64] == g.slot && (c.fine[2u64] & SCENE_INSTANCE) != 0u32 { found = .Some(i); break }
+        }
+        let .Some(i) = found else { fail .InvalidData("missing cluster prototype") }
+        let parent = base.clusters[i]
+        let sound = g.piece == 0u32 && g.apex.len() == 0u64 && g.support_indices() == parent.support_indices()
+        for n in g.nodes { if n.geometry[0u64] != 0u32 && n.geometry[0u64] != parent.coarse[3u64] { sound = false } }
+        let known = false
+        for p in scene.prototypes { if p.id == g.slot && !p.scatter { known = true } }
+        if !sound || !known { fail .InvalidData("invalid clustered prototype binding") }
+        g.validate(parent.coarse[0u64], parent.coarse[1u64], lengths)?
+    }
+    verify_clusters(groups, 0u32, base.mesh.verts.view_of(), base.mesh.indices.view_of())?
+}
+
+/// Whether a page of the scenery holds what the groups say.
+pub fn check_scenery_page(groups: [ClusterGroup], id: u32, data: Geometry) fails { ArtError } {
+    if groups.len() == 0u64 { return }
+    for g in groups {
+        let range: Option<[u64; 2]> = .None
+        for n in g.nodes {
+            if n.geometry[0u64] != id { continue }
+            let first = n.geometry[1u64]
+            let end = first.to_u64() + n.geometry[2u64].to_u64()
+            if end > std.u32.MAX.to_u64() { fail .InvalidData("cluster overflow") }
+            if range is .Some(r) {
+                if first.to_u64() != r[1u64] { fail .InvalidData("non-contiguous prototype refinement") }
+                range = .Some([r[0u64], end])
+            } else {
+                range = .Some([first.to_u64(), end])
+            }
+        }
+        let .Some(r) = range else { continue }
+        let whole = [r[0u64].to_u32(), (r[1u64] - r[0u64]).to_u32(), g.slot, id]
+        let known = false
+        for c in data.clusters { if c.coarse == whole { known = true } }
+        if !known { fail .InvalidData("prototype refinement range does not match page") }
+    }
+    verify_clusters(groups, id, data.mesh.verts.view_of(), data.mesh.indices.view_of())?
+}
+
+/// A vertex, as far as the checks need it.
+pub trait ClusterPoint {
+    fn place(v: Self) -> [f32; 3];
+}
+
+impl ClusterPoint for ModelVertex {
+    fn place(v: Self) -> [f32; 3] { v.pos }
+}
+
+impl ClusterPoint for Vertex {
+    fn place(v: Self) -> [f32; 3] { v.pos }
+}
+
+priv fn all_inside<V: ClusterPoint>(min: [f32; 3], max: [f32; 3], first: u32, count: u32, vertices: [V], indices: [u32]) fails { ArtError } {
+    let end = first.to_u64() + count.to_u64()
+    if end > indices.len() { fail .InvalidData("cluster index extent") }
+    let bounds = ClusterNode { min, max, error: 0.0f32, geometry: [0u32; 3], children: [0u32; 2] }
+    for k in first.to_u64()..end {
+        let i = indices[k].to_u64()
+        if i >= vertices.len() || !bounds.contains(ClusterPoint.place(vertices[i])) {
+            fail .InvalidData("cluster triangles outside declared bounds")
+        }
+    }
+}
+
+/// Whether the triangles of a node lie within its bounds, or those of a level within the bounds of
+/// all roots.
+priv fn check_span<V: ClusterPoint>(g: ClusterGroup, i: u64, vertices: [V], indices: [u32]) fails { ArtError } {
+    let nodes = g.nodes.len()
+    if i < nodes {
+        let node = g.nodes[i]
+        all_inside(node.min, node.max, node.geometry[1u64], node.geometry[2u64], vertices, indices)?
+        if i < g.support.len() { all_inside(node.min, node.max, g.support[i][0u64], g.support[i][1u64], vertices, indices)? }
+        return
+    }
+    let min = g.nodes[0u64].min
+    let max = g.nodes[0u64].max
+    for r in 1u64..g.roots.to_u64() {
+        for k in 0u64..3u64 {
+            min[k] = pe_math.f32_min(min[k], g.nodes[r].min[k])
+            max[k] = pe_math.f32_max(max[k], g.nodes[r].max[k])
+        }
+    }
+    let a = g.apex[i - nodes]
+    all_inside(min, max, a.first, a.count, vertices, indices)?
+}
+
+/// Whether the triangles of a page lie where the groups say.
+pub fn verify_clusters<V: ClusterPoint>(groups: [ClusterGroup], page: u32, vertices: [V], indices: [u32]) fails { ArtError } {
+    for g in groups {
+        for i in 0u64..g.spans() {
+            if g.span(i)[0u64] == page { check_span(g, i, vertices, indices)? }
+        }
+    }
+}
+
+/// The nodes and levels of every page. A scene can have tens of thousands of pages, and each that
+/// arrives is checked, so that must not go through all groups.
+@derive(Eq, Show)
+pub struct ClusterContents {
+    /// Page, group, node or past the nodes a level
+    rows: Vec<[u32; 3]>
+}
+
+pub fn ClusterContents.new(groups: [ClusterGroup]) -> ClusterContents {
+    let rows: Vec<[u32; 3]> = []
+    for g in 0u64..groups.len() {
+        for n in 0u64..groups[g].spans() {
+            let page = groups[g].span(n)[0u64]
+            if page != 0u32 { rows.push([page, g.to_u32(), n.to_u32()]) }
+        }
+    }
+    rows.sort_unstable_by({ a: [u32; 3], b: [u32; 3] => by_three(a, b) })
+    ClusterContents { rows: move rows }
+}
+
+/// The first row of the page and the one past its last.
+pub fn ClusterContents.page(c: ClusterContents, page: u32) -> (u64, u64) {
+    let from = 0u64
+    let to = c.rows.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if c.rows[mid][0u64] < page { from = mid + 1u64 } else { to = mid }
+    }
+    let end = from
+    while end < c.rows.len() && c.rows[end][0u64] == page { end += 1u64 }
+    (from, end)
+}
+
+/// `verify_clusters` for the groups that this was made from.
+pub fn ClusterContents.verify<V: ClusterPoint>(c: ClusterContents, groups: [ClusterGroup], page: u32, vertices: [V], indices: [u32]) fails { ArtError } {
+    let (from, to) = c.page(page)
+    for k in from..to { check_span(groups[c.rows[k][1u64].to_u64()], c.rows[k][2u64].to_u64(), vertices, indices)? }
+}

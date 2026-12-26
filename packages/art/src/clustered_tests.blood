@@ -1,0 +1,328 @@
+/// Numbers from Rust are those of `crates/art/src/refinement.rs` at `01d63e8e`, for the models in
+/// `tests/fixtures/cut-models.bin`. The Rust cooker made that file from three bent sheets: a word
+/// of magic, the lengths of the text, of the foundation and of the list of pages, then the groups
+/// as JSON, the foundation's indices, two to a word, and the pages.
+namespace art
+
+priv fn small_node(min: [f32; 3], max: [f32; 3], error: f32, geometry: [u32; 3], children: [u32; 2]) -> ClusterNode {
+    ClusterNode { min, max, error, geometry, children }
+}
+
+priv fn small_group() -> ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32
+        nodes: [
+            small_node(lo, hi, 0.5f32, [0u32, 6u32, 3u32], [1u32, 2u32]),
+            small_node(lo, [0.0f32, 1.0f32, 1.0f32], 0.0f32, [32u32, 0u32, 3u32], [0u32, 0u32]),
+            small_node([0.0f32, -1.0f32, -1.0f32], hi, 0.0f32, [32u32, 3u32, 3u32], [0u32, 0u32]),
+        ]
+    }
+}
+
+priv fn page_lengths(list: [[u32; 2]]) -> std.Map<u32, u32> {
+    let m = std.Map.new<u32, u32>()
+    for l in list { m.insert(l[0u64], l[1u64]) }
+    m
+}
+
+priv fn verdict(g: ClusterGroup, first: u32, count: u32, lengths: std.Map<u32, u32>) -> str {
+    g.validate(first, count, lengths) catch { e => match e {
+        .InvalidData(why) => return why.clone()
+        .InvalidFormat(_) | .InvalidDimensions(_) | .Truncated(_) | .Unsupported(_) | .LimitExceeded(_) => return "another kind"
+    } }
+    ""
+}
+
+priv fn point_at(x: f32, y: f32) -> ModelVertex {
+    ModelVertex.new(pe_math.vec3(x, y, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+}
+
+priv fn in_place(g: ClusterGroup, page: u32, vertices: [ModelVertex], indices: [u32]) -> bool {
+    let groups: Vec<ClusterGroup> = [g.copied()]
+    (try verify_clusters(groups.view_of(), page, vertices, indices)).is_ok()
+}
+
+test "faces that stand in are bounded by the foundation, the root and its children" {
+    let g = small_group()
+    g.support = [[9u32, 3u32]]
+    assert verdict(g, 6u32, 3u32, page_lengths([[0u32, 12u32], [32u32, 6u32]])) == ""
+    assert g.capacity() == 6u64 && g.support_indices() == 3u32
+    let vertices: Vec<ModelVertex> = Vec.filled<ModelVertex>(4u64, point_at(0.0f32, 0.0f32))
+    let indices = [0u32, 1u32, 2u32, 0u32, 1u32, 2u32, 0u32, 1u32, 2u32, 1u32, 2u32, 3u32]
+    assert in_place(g, 0u32, vertices.view_of(), indices)
+    vertices[3u64] = point_at(0.0f32, 2.0f32)
+    assert !in_place(g, 0u32, vertices.view_of(), indices)
+    assert verdict(g, 6u32, 3u32, page_lengths([[0u32, 9u32], [32u32, 6u32]])) == "cluster support outside foundation"
+    let wide = page_lengths([[0u32, 24u32], [32u32, 6u32]])
+    let wrong: Vec<Vec<[u32; 2]>> = [[[8u32, 3u32]], [[9u32, 1u32]], [[9u32, 6u32]], [[9u32, 0u32]], [[9u32, 3u32], [12u32, 3u32]]]
+    for spans in wrong {
+        g.support = spans.clone()
+        assert verdict(g, 6u32, 3u32, wide) != ""
+    }
+}
+
+priv fn asked(text: str) -> Option<ClusterSettings> fails { ArtError, std.json.Bad } {
+    ClusterSettings.resolve(std.json.Value.parse(text)?)?
+}
+
+test "settings keep within their limits" {
+    assert asked("{\"clustered\":{\"pixelError\":0.2,\"pageKiB\":128}}")? == .Some(ClusterSettings { page_kib: 128u64, pixel_error: 0.2f32 })
+    assert asked("{\"clustered\":false}")? == .None
+    for usual in ["{}", "{\"clustered\":true}", "{\"clustered\":\"auto\"}"] {
+        assert asked(usual)? == .Some(ClusterSettings {})
+    }
+    for wrong in ["-1", "{\"leafTriangles\":24}", "{\"pixels\":2}", "{\"pageKiB\":4096}", "{\"pixelError\":0}", "\"on\"", "{\"nearSupportKiB\":33}"] {
+        let v = std.json.Value.parse("{\"clustered\":$wrong}")?
+        assert (try ClusterSettings.resolve(v)).is_err()
+    }
+}
+
+test "a model is refused clusters only where it asked for them" {
+    let auto = std.json.Value.parse("{\"clustered\":\"auto\"}")?
+    let forced = std.json.Value.parse("{\"clustered\":{\"pageKiB\":64}}")?
+    let none = std.json.Value.parse("{\"clustered\":false}")?
+    assert clusters_are_auto(auto) && !clusters_are_auto(forced) && !clusters_are_auto(none)
+    assert clusters_are_requested(forced) && !clusters_are_requested(auto) && !clusters_are_requested(none)
+    assert clusters_were_refused(auto, "page budget") && !clusters_were_refused(auto, "displaced")
+    assert clusters_were_refused(forced, "displaced") && !clusters_were_refused(forced, "unplaced")
+    assert !clusters_were_refused(none, "stream budget")
+}
+
+priv fn broken(change: |mut ClusterGroup| -> ()) -> bool {
+    let g = small_group()
+    change(mut g)
+    verdict(g, 6u32, 3u32, page_lengths([[0u32, 9u32], [32u32, 6u32], [33u32, 6u32]])) != ""
+}
+
+test "a tree that is not whole is refused" {
+    assert !broken({ mut _: ClusterGroup => () })
+    assert broken({ mut g: ClusterGroup => g.nodes[0u64].geometry[1u64] = 3u32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[0u64].geometry[2u64] = 6u32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[0u64].children[0u64] = 0u32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[0u64].children[1u64] = 1u32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[2u64].geometry[0u64] = 33u32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[1u64].geometry[1u64] = std.u32.MAX })
+    assert broken({ mut g: ClusterGroup => g.nodes[1u64].min[0u64] = -1.1f32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[1u64].error = 2.0f32 })
+    assert broken({ mut g: ClusterGroup => g.nodes[1u64].children = [0u32, 2u32] })
+    assert broken({ mut g: ClusterGroup => g.nodes[1u64].max[2u64] = std.f32.from_bits(0x7fc00000u32) })
+}
+
+priv fn listing(id: u32, indices: u32) -> ScenePage {
+    ScenePage {
+        id, name: "", digest: "", vertex_count: 0u32, index_count: 0u32, visual_vertices: 0u32, visual_indices: indices
+        visual_blocks: 0u32, cluster_count: 0u32, bytes: 0u64, sphere: [0.0f32; 4], priority: 0u32, parts: []
+    }
+}
+
+priv fn pages_of(move groups: Vec<ClusterGroup>, model: bool) -> Option<Vec<u32>> {
+    let manifest: Vec<ScenePage> = [listing(32u32, 6u32)]
+    (try cluster_pages(groups.view_of(), manifest.view_of(), model)).ok()
+}
+
+test "a page belongs to one group, and its ranges do not overlap" {
+    assert pages_of([small_group()], true) == .Some([32u32])
+    assert pages_of([small_group(), small_group()], true).is_none()
+    assert pages_of([small_group()], false).is_none()
+    let overlap = small_group()
+    overlap.nodes[2u64].geometry[1u64] = 0u32
+    assert pages_of([move overlap], true).is_none()
+    let vertices: Vec<ModelVertex> = Vec.filled<ModelVertex>(3u64, point_at(0.0f32, 0.0f32))
+    assert in_place(small_group(), 32u32, vertices.view_of(), [0u32, 1u32, 2u32, 0u32, 1u32, 2u32])
+    vertices[1u64] = point_at(0.25f32, 0.0f32)
+    assert !in_place(small_group(), 32u32, vertices.view_of(), [0u32, 1u32, 2u32, 0u32, 1u32, 2u32])
+}
+
+/// Root 0 has two faces in its leaves. The children of root 1 hold four, and its leaves five.
+priv fn two_roots() -> ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let inner = { geometry: [u32; 3], children: [u32; 2] => small_node(lo, hi, 1.0f32, geometry, children) }
+    let leaf = { geometry: [u32; 3] => small_node(lo, hi, 0.0f32, geometry, [0u32, 0u32]) }
+    ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 2u32, pixels: 1.0f32
+        support: [[0u32, 0u32], [12u32, 12u32]]
+        nodes: [
+            inner([0u32, 6u32, 3u32], [2u32, 2u32]), inner([0u32, 9u32, 3u32], [4u32, 2u32])
+            leaf([32u32, 0u32, 3u32]), leaf([32u32, 3u32, 3u32])
+            inner([33u32, 0u32, 6u32], [6u32, 2u32]), leaf([33u32, 6u32, 6u32])
+            leaf([34u32, 0u32, 6u32]), leaf([34u32, 6u32, 3u32])
+        ]
+    }
+}
+
+test "faces that stand in cannot spend what belongs to another root" {
+    let g = two_roots()
+    let lengths = page_lengths([[0u32, 48u32], [32u32, 6u32], [33u32, 12u32], [34u32, 9u32]])
+    assert verdict(g, 6u32, 6u32, lengths) == ""
+    assert g.capacity() == 21u64 && cluster_leaves(g, 0u64) == 6u64 && cluster_leaves(g, 1u64) == 15u64
+    // As many in all, but on the wrong branch.
+    g.support = [[12u32, 6u32], [18u32, 6u32]]
+    assert verdict(g, 6u32, 6u32, lengths) != ""
+    // Six faces would fit into the leaves of this larger branch. Its first split has four, so at
+    // most five may stand in.
+    g.support = [[0u32, 0u32], [12u32, 15u32]]
+    g.nodes[7u64].geometry[2u64] = 6u32
+    assert cluster_leaves(g, 1u64) == 18u64
+    let larger = page_lengths([[0u32, 48u32], [32u32, 6u32], [33u32, 12u32], [34u32, 12u32]])
+    assert verdict(g, 6u32, 6u32, larger) == "cluster fallback exceeds the first split budget"
+    // The other way round: five fit the split, but the leaves have four.
+    g.support = [[0u32, 0u32], [12u32, 12u32]]
+    g.nodes[6u64].geometry[2u64] = 3u32
+    g.nodes[7u64].geometry = [34u32, 3u32, 3u32]
+    assert cluster_leaves(g, 1u64) == 12u64
+    assert verdict(g, 6u32, 6u32, lengths) == "cluster fallback exceeds its terminal allocation"
+    g.nodes[6u64].geometry[2u64] = 6u32
+    g.nodes[7u64].geometry = [34u32, 6u32, 3u32]
+    // Only what stands in may be more than the ordinary cut of a child.
+    g.support = []
+    g.nodes[1u64].geometry[2u64] = 15u32
+    assert verdict(g, 6u32, 18u32, lengths) != ""
+    g.nodes[1u64].geometry[2u64] = 3u32
+    g.support = [[0u32, 0u32], [12u32, 12u32]]
+    g.nodes[4u64].children = [1u32, 2u32]
+    assert verdict(g, 6u32, 6u32, lengths) != ""
+}
+
+@overflow(wrap)
+priv fn mix_word(h: u64, w: u32) -> u64 {
+    let out = h
+    for k in 0u32..4u32 { out = (out ^ (w >> (k * 8u32) & 255u32).to_u64()) * 0x100000001b3u64 }
+    out
+}
+
+priv const FNV_START: u64 = 0xcbf29ce484222325u64
+
+priv fn group_digest(g: ClusterGroup) -> u64 {
+    let h = FNV_START
+    for n in g.nodes {
+        for v in n.min { h = mix_word(h, std.f32.to_bits(v)) }
+        for v in n.max { h = mix_word(h, std.f32.to_bits(v)) }
+        h = mix_word(h, std.f32.to_bits(n.error))
+        for w in n.geometry { h = mix_word(h, w) }
+        for w in n.children { h = mix_word(h, w) }
+    }
+    for a in g.apex { for w in [a.page, a.first, a.count, std.f32.to_bits(a.error), a.closed] { h = mix_word(h, w) } }
+    for list in g.bones {
+        for b in list {
+            h = mix_word(h, b.joint.to_u32())
+            for v in b.min { h = mix_word(h, std.f32.to_bits(v)) }
+            for v in b.max { h = mix_word(h, std.f32.to_bits(v)) }
+        }
+    }
+    h
+}
+
+/// The groups of the fixture, and how many indices each page has.
+priv fn cooked_models() -> (Vec<ClusterGroup>, std.Map<u32, u32>) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read("tests/fixtures/cut-models.bin")?
+    let word = { at: u64 => std.bytes.load_u32_le(bytes.view_of(), at * 4u64) }
+    assert word(0u64) == 0x31545543u32
+    let text = std.text.from_utf8_lossy(bytes.view_of()[16u64..16u64 + word(1u64).to_u64()])
+    let groups = cluster_groups(text)?
+    let lengths = std.Map.new<u32, u32>()
+    lengths.insert(0u32, word(2u64))
+    let at = 4u64 + (word(1u64).to_u64() + 3u64) / 4u64 + (word(2u64).to_u64() + 1u64) / 2u64
+    for _ in 0u32..word(3u64) {
+        let count = word(at + 1u64)
+        lengths.insert(word(at), count * 3u32)
+        at += 3u64 + (count.to_u64() + 255u64) / 256u64 + count.to_u64()
+    }
+    assert at * 4u64 == bytes.len()
+    (move groups, move lengths)
+}
+
+test "the groups that the cooker wrote read back as in Rust" {
+    let (groups, lengths) = provide { std.sys.SystemFs } { cooked_models()? }
+    assert groups.len() == 3u64 && lengths.len() == 67u64
+    let digests = [0xef0561b501aaad26u64, 0x3da5d09dec9d9064u64, 0x7f07bf0b5cbc604au64]
+    // Roots, nodes, places, extra indices, capacity, floor, joints, levels, bones
+    let numbers: [[u64; 9]; 3] = [
+        [10u64, 170u64, 192u64, 6048u64, 18432u64, 780u64, 0u64, 5u64, 0u64],
+        [4u64, 68u64, 128u64, 4566u64, 7200u64, 510u64, 0u64, 4u64, 0u64],
+        [4u64, 68u64, 128u64, 6846u64, 11520u64, 1014u64, 2u64, 4u64, 68u64],
+    ]
+    let own: [[u32; 2]; 3] = [[0u32, 4626u32], [10674u32, 2484u32], [17724u32, 2934u32]]
+    for i in 0u64..3u64 {
+        let g = groups[i]
+        assert group_digest(g) == digests[i]
+        assert [
+            g.roots.to_u64(), g.nodes.len(), g.places(), g.extra_indices().to_u64(), g.capacity(), g.floor()
+            g.joints().to_u64(), g.apex.len(), g.bones.len()
+        ] == numbers[i]
+        assert g.streams_roots() == (i == 0u64)
+        assert verdict(g, own[i][0u64], own[i][1u64], lengths) == ""
+        assert verdict(g, own[i][0u64], own[i][1u64] + 3u32, lengths) != ""
+    }
+    let coarse: Vec<u32> = []
+    groups[0u64].coarse_pages(mut coarse)
+    assert coarse == [32u32, 32u32, 32u32, 33u32, 33u32, 33u32, 34u32, 34u32, 34u32, 35u32]
+    let contents = ClusterContents.new(groups.view_of())
+    let h = FNV_START
+    for row in contents.rows { for w in row { h = mix_word(h, w) } }
+    assert contents.rows.len() == 298u64 && h == 0xc492d69f70f98e68u64
+    let manifest: Vec<ScenePage> = []
+    lengths.for_each({ id: u32, count: u32 => manifest.push(listing(id, count)) })
+    assert cluster_pages(groups.view_of(), manifest.view_of(), true)? == [32u32 + i for i in 0u32..66u32]
+    // What is written reads back the same.
+    assert cluster_groups(std.json.encode(groups))? == groups
+}
+
+test "bones that do not enclose their children, and levels out of order, are refused" {
+    let (groups, lengths) = provide { std.sys.SystemFs } { cooked_models()? }
+    let refused = { change: |mut ClusterGroup| -> () =>
+        let g = groups[2u64].copied()
+        change(mut g)
+        verdict(g, 17724u32, 2934u32, lengths) != ""
+    }
+    assert !refused({ mut _: ClusterGroup => () })
+    assert refused({ mut g: ClusterGroup =>
+        let child = g.nodes[0u64].children[0u64].to_u64()
+        g.bones[0u64][0u64].max[0u64] = g.bones[child][0u64].max[0u64] - 0.01f32
+    })
+    assert refused({ mut g: ClusterGroup => g.bones[3u64].clear() })
+    assert refused({ mut g: ClusterGroup => g.bones.truncate(67u64) })
+    assert refused({ mut g: ClusterGroup => g.bones[0u64].reverse() })
+    assert refused({ mut g: ClusterGroup => g.apex.swap(0u64, 1u64) })
+    assert refused({ mut g: ClusterGroup => g.apex[1u64].first -= 3u32 })
+    assert refused({ mut g: ClusterGroup => g.apex[3u64].count += 3u32 })
+    assert refused({ mut g: ClusterGroup => g.apex[3u64].count = 0u32 })
+    assert refused({ mut g: ClusterGroup => g.apex[0u64].error = -1.0f32 })
+    assert refused({ mut g: ClusterGroup => g.apex[2u64].closed = 1u32 })
+}
+
+@overflow(wrap)
+priv fn roll_face(mut seed: u32) -> f32 {
+    seed = seed * 1664525u32 + 1013904223u32
+    (seed >> 12u32).to_f32() / 1048576.0f32 - 0.5f32
+}
+
+test "triangles face the way they do in Rust" {
+    let seed = 7u32
+    let h = FNV_START
+    let count = [0u32; 6]
+    for _ in 0u32..4000u32 {
+        let at = [0.0f32; 9]
+        for k in 0u64..9u64 { at[k] = roll_face(mut seed) }
+        let corner = { k: u64 => pe_math.vec3(at[k], at[k + 1u64], at[k + 2u64]) }
+        let way = cluster_facing(corner(0u64), corner(3u64), corner(6u64))
+        count[way.to_u64()] += 1u32
+        h = mix_word(h, way)
+    }
+    assert count == [646u32, 684u32, 653u32, 678u32, 663u32, 676u32] && h == 0x88c040edbadde9f3u64
+}
+
+test "a checked page finds what lies out of place" {
+    let groups: Vec<ClusterGroup> = [small_group()]
+    let contents = ClusterContents.new(groups.view_of())
+    let vertices: Vec<ModelVertex> = [point_at(0.0f32, 0.0f32), point_at(0.0f32, 0.5f32), point_at(0.0f32, 1.0f32)]
+    let indices = [0u32, 1u32, 2u32, 2u32, 1u32, 0u32]
+    let sound = { page: u32, moved: bool =>
+        let v = vertices.clone()
+        if moved { v[1u64].pos[1u64] += 1000.0f32 }
+        (try contents.verify(groups.view_of(), page, v.view_of(), indices)).is_ok()
+    }
+    assert sound(32u32, false) && !sound(32u32, true) && sound(std.u32.MAX, true)
+}
