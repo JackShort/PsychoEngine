@@ -1,0 +1,197 @@
+/// What light a sky from a picture sends in each direction, worked out once when it is packed.
+///
+/// The picture itself stays as it is, a sharp one and one half as wide. The five smaller ones hold
+/// what a rougher and rougher surface mirrors, nine numbers what a matt one gets from all around,
+/// and the alpha of the one that is 128 wide how much of it a surface returns.
+/// Port of `crates/engine/src/radiance.rs`.
+namespace art
+
+/// A sky as a picture of radiance, twice as wide as high.
+priv struct SkyField {
+    width: u64
+    data: Vec<pe_math.Vec3>
+}
+
+priv fn SkyField.decode(bytes: [u8], width: u64) -> SkyField fails { ArtError } {
+    let info = jpeg_probe(bytes)?
+    if info.width.to_u64() != width || info.height.to_u64() != width / 2u64 { fail .InvalidDimensions("invalid sky dimensions") }
+    let image = jpeg_decode(bytes, .Rgb, false)?
+    let table = [(std.f32.exp2(i.to_f32() * 15.0f32 / 255.0f32) - 1.0f32) / 512.0f32 for i in 0u32..256u32]
+    let data = Vec.with_capacity<pe_math.Vec3>(width * width / 2u64)
+    for i in 0u64..(width * width / 2u64) {
+        data.push(pe_math.Vec3.new(table[image.pixels[3u64 * i].to_u64()], table[image.pixels[3u64 * i + 1u64].to_u64()], table[image.pixels[3u64 * i + 2u64].to_u64()]))
+    }
+    SkyField { width, data: move data }
+}
+
+priv fn SkyField.encoded(f: SkyField) -> Vec<u8> fails { ArtError } {
+    let bytes = Vec.with_capacity<u8>(f.data.len() * 3u64)
+    for i in 0u64..f.data.len() {
+        for c in f.data[i].to_array() {
+            let code = std.f32.log2(1.0f32 + pe_math.f32_max(c, 0.0f32) * 512.0f32) / 15.0f32
+            bytes.push(std.f32.round(pe_math.f32_clamp(code, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+        }
+    }
+    jpeg_encode_baseline(bytes.view_of(), f.width.to_u32(), (f.width / 2u64).to_u32(), 3u8, 98u32)?
+}
+
+/// The direction of a pixel's middle.
+@inline priv fn sky_pixel(width: u64, x: u64, y: u64) -> pe_math.Vec3 {
+    sky_direction((x.to_f32() + 0.5f32) / width.to_f32(), (y.to_f32() + 0.5f32) * 2.0f32 / width.to_f32())
+}
+
+/// What comes from a direction, between the four nearest pixels.
+priv fn SkyField.sample(f: SkyField, d: pe_math.Vec3) -> pe_math.Vec3 {
+    let at = sky_uv(d)
+    let w = f.width
+    let x = at[0u64] * w.to_f32() - 0.5f32
+    let y = pe_math.f32_clamp(at[1u64] * (w / 2u64).to_f32() - 0.5f32, 0.0f32, (w / 2u64 - 1u64).to_f32())
+    let left = std.f32.floor(x)
+    let a = if left < 0.0f32 { w - 1u64 } else { left.to_u64() % w }
+    let b = (a + 1u64) % w
+    let row = y.to_u64() * w
+    let next = std.num.min(row + w, f.data.len() - w)
+    let across = x - left
+    f.data[row + a].lerp(f.data[row + b], across).lerp(f.data[next + a].lerp(f.data[next + b], across), y - std.f32.floor(y))
+}
+
+/// What a matt surface gets from all around, as the numbers that `sh_diffuse` takes. Each row
+/// counts by its exact share of the sphere.
+priv fn SkyField.diffuse(f: SkyField) -> [pe_math.Vec4; 9] {
+    let sums: [[f64; 3]; 9] = [[0.0; 3]; 9]
+    let (w, h, total) = (f.width, f.width / 2u64, 0.0f64)
+    let angle = pe_math.PI_F64 / h.to_f64()
+    for y in 0u64..h {
+        let weight = std.f64.cos(angle * y.to_f64()) - std.f64.cos(angle * (y + 1u64).to_f64())
+        total += weight * w.to_f64()
+        for x in 0u64..w {
+            let (c, k) = (f.data[y * w + x], sh_basis(sky_pixel(w, x, y)))
+            let color = [c.x.to_f64() * weight, c.y.to_f64() * weight, c.z.to_f64() * weight]
+            for i in 0u64..9u64 {
+                for j in 0u64..3u64 { sums[i][j] += color[j] * k[i].to_f64() }
+            }
+        }
+    }
+    let norms = [1.0f64, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let out: [pe_math.Vec4; 9] = [pe_math.Vec4.zero(); 9]
+    for i in 0u64..9u64 {
+        let k = norms[i] / total
+        out[i] = pe_math.Vec4.new((sums[i][0u64] * k).to_f32(), (sums[i][1u64] * k).to_f32(), (sums[i][2u64] * k).to_f32(), 0.0f32)
+    }
+    out
+}
+
+/// One of `count` half vectors that are spread evenly over what a surface of roughness `r` mirrors.
+priv fn half_vector(i: u32, count: u32, r: f32) -> pe_math.Vec3 {
+    let alpha = r * r
+    let u = (i.to_f32() + 0.5f32) / count.to_f32()
+    let azimuth = i.reverse_bits().to_f32() / 4294967296.0f32
+    let cos = std.f32.sqrt((1.0f32 - u) / (1.0f32 - u + alpha * alpha * u))
+    let sin = std.f32.sqrt(pe_math.f32_max(1.0f32 - cos * cos, 0.0f32))
+    let (y, x) = std.f32.sin_cos(azimuth * pe_math.TAU_F32)
+    pe_math.Vec3.new(x * sin, y * sin, cos)
+}
+
+/// What a surface of roughness `r` mirrors of it, seen straight on, `width` pixels wide. Rays come
+/// in pairs on both sides, so that little changes in direction across the poles.
+priv fn SkyField.filtered(f: SkyField, width: u64, r: f32, count: u32) -> SkyField {
+    let (taps, total) = (Vec.with_capacity<pe_math.Vec3>(count.to_u64() / 2u64), 0.0f32)
+    for i in 0u32..count / 2u32 {
+        let h = half_vector(i, count / 2u32, r)
+        let l = h.scale(2.0f32 * h.z).sub(pe_math.Vec3.unit_z())
+        if l.z > 0.0f32 {
+            taps.push(l)
+            total += 2.0f32 * l.z
+        }
+    }
+    let data = Vec.with_capacity<pe_math.Vec3>(width * width / 2u64)
+    for y in 0u64..width / 2u64 {
+        for x in 0u64..width {
+            let n = sky_pixel(width, x, y)
+            let tangent = pe_math.Vec3.new(-n.z, 0.0f32, n.x).normalize()
+            let bitangent = n.cross(tangent)
+            let color = pe_math.Vec3.zero()
+            for i in 0u64..taps.len() {
+                let l = taps[i]
+                let offset = tangent.scale(l.x).add(bitangent.scale(l.y))
+                let axial = n.scale(l.z)
+                color = color.add(f.sample(axial.add(offset)).add(f.sample(axial.sub(offset))).scale(l.z))
+            }
+            data.push(color.div(pe_math.Vec3.splat(total)))
+        }
+    }
+    SkyField { width, data: move data }
+}
+
+/// How much a surface of roughness `r` returns of what it mirrors, seen at an angle whose cosine is
+/// `cosine`: the part that goes with its own reflectance, and the part that every surface adds.
+priv fn returned(cosine: f32, r: f32, count: u32) -> [f32; 2] {
+    let nv = pe_math.f32_clamp(cosine, 0.002f32, 1.0f32)
+    let v = pe_math.Vec3.new(std.f32.sqrt(1.0f32 - nv * nv), 0.0f32, nv)
+    let a2 = (r * r) * (r * r)
+    let root = |x: f32| std.f32.sqrt(a2 + (1.0f32 - a2) * x * x)
+    let lambda_v = root(nv)
+    let factors = [0.0f32, 0.0f32]
+    for i in 0u32..count {
+        let h = half_vector(i, count, r)
+        let vh = v.dot(h)
+        let nl = 2.0f32 * vh * h.z - nv
+        if nl <= 0.0f32 { continue }
+        let smith = 2.0f32 * nv * nl / (nl * lambda_v + nv * root(nl))
+        let weighted = smith * vh / (nv * h.z)
+        let left = 1.0f32 - pe_math.f32_clamp(vh, 0.0f32, 1.0f32)
+        let fresnel = left * ((left * left) * (left * left))
+        factors[0u64] += weighted * (1.0f32 - fresnel)
+        factors[1u64] += weighted * fresnel
+    }
+    [pe_math.f32_clamp(factors[0u64] / count.to_f32(), 0.0f32, 1.0f32), pe_math.f32_clamp(factors[1u64] / count.to_f32(), 0.0f32, 1.0f32)]
+}
+
+/// Both of those for every angle and roughness, beside each other.
+pub fn sky_return_table() -> Vec<u8> {
+    let side = SKY_LUT_WIDTH / 2u64
+    let data = Vec.filled<u8>(SKY_LUT_BYTES, 0u8)
+    for y in 0u64..side {
+        for x in 0u64..side {
+            let f = returned(x.to_f32() / (side - 1u64).to_f32(), y.to_f32() / (side - 1u64).to_f32(), 512u32)
+            for i in 0u64..2u64 { data[y * SKY_LUT_WIDTH + i * side + x] = std.f32.round(f[i] * 255.0f32).to_u8() }
+        }
+    }
+    data
+}
+
+/// The sky of a file with all that surfaces need of it. One that has it stays as it is, and so does
+/// one that is to keep its plain smaller pictures.
+pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
+    let source = read_sky(data)?
+    let out = Vec.with_capacity<u8>(data.len() + 65536u64)
+    if !(source.brdf is .None) || plain {
+        if plain && !(source.brdf is .None) { fail .Unsupported("cannot undo a reflection convolution. Use the original sky asset.") }
+        for i in 0u64..data.len() { out.push(data[i]) }
+        return out
+    }
+    let level = |i: u64| data[source.levels[i].start..source.levels[i].end]
+    let sharp = SkyField.decode(level(1u64), SKY_TOP / 2u64)?
+    let soft = SkyField.decode(level(3u64), SKY_TOP / 8u64)?
+    for c in [68u8, 77u8, 69u8, 50u8] { out.push(c) }
+    let bands = sharp.diffuse()
+    for i in 0u64..9u64 {
+        for c in bands[i].truncate().to_array() { push_sky_word(mut out, std.f32.to_bits(c)) }
+    }
+    let table = sky_return_table()
+    for i in 0u64..table.len() { out.push(table[i]) }
+    for i in 0u64..2u64 {
+        let bytes = level(i)
+        push_sky_word(mut out, bytes.len().to_u32())
+        for k in 0u64..bytes.len() { out.push(bytes[k]) }
+    }
+    for (i, count) in [(2u64, 32u32), (3u64, 96u32), (4u64, 256u32), (5u64, 512u32), (6u64, 1024u32)] {
+        let mip = if i <= 2u64 { sharp.filtered(SKY_TOP >> i, sky_roughness(i), count) } else { soft.filtered(SKY_TOP >> i, sky_roughness(i), count) }
+        let bytes = mip.encoded()?
+        push_sky_word(mut out, bytes.len().to_u32())
+        for k in 0u64..bytes.len() { out.push(bytes[k]) }
+    }
+    out
+}
+
+priv fn push_sky_word(mut out: Vec<u8>, w: u32) { for i in 0u32..4u32 { out.push((w >> (8u32 * i) & 255u32).to_u8()) } }
