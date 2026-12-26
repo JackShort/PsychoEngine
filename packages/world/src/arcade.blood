@@ -1,5 +1,5 @@
 /// Scripted world runtime state (`world.Arcade`) combining deterministic `Physics`,
-/// `SdkStore`, `ParamStore`, `WorldPlugins`, control edges, UI/state snapshots, and
+/// `SdkStore`, `ParamStore`, the hooks of the plugins, control edges, UI/state snapshots, and
 /// 100% pure-Venom `GameplayModule` execution (zero FFI, zero JSON marshaling per hook).
 namespace world
 
@@ -92,7 +92,9 @@ pub struct Arcade {
     pub wishes: TickWishes
     pub progress: TickProgress
     pub params: ParamStore
-    pub plugins: WorldPlugins
+    /// What the scripts of the running tick want of plugins, and what the last ones got back
+    plugin_calls: Vec<QueuedCall>
+    pub plugin_answers: Vec<PluginAnswer>
     pub telemetry: BudgetTelemetry
     pub last_steps_used: u64
 }
@@ -124,7 +126,8 @@ pub fn Arcade.bare(
         wishes: TickWishes.new()
         progress: TickProgress.new(progress_limit(ResolvedBudgets.default().simulation))
         params: ParamStore.new()
-        plugins: WorldPlugins.new()
+        plugin_calls: Vec.new<QueuedCall>()
+        plugin_answers: Vec.new<PluginAnswer>()
         telemetry: BudgetTelemetry.default()
         last_steps_used: 0u64
     }
@@ -161,7 +164,8 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         wishes: a.wishes.clone_wishes()
         progress: a.progress.clone_progress()
         params: ParamStore.new()
-        plugins: WorldPlugins.new()
+        plugin_calls: clone_plugin_calls(a.plugin_calls)
+        plugin_answers: clone_plugin_answers(a.plugin_answers)
         telemetry: a.telemetry.clone_telemetry()
         last_steps_used: a.last_steps_used
     }
@@ -277,9 +281,16 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
 
 /// The world's part of the state's text. Its digest is that of `main` as long as the order of the
 /// parts, their names and their numbers are those of `main` (`crates/world/src/arcade.rs::Arcade`).
-/// `rules` is the state of the module, which only a snapshot, the digest and going back ask for.
-pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
-    jb.push_raw("{\"state\":")
+/// `rules` is the state of the module and `plugins` are those of the plugins, which only a snapshot,
+/// the digest and going back ask for.
+pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.PluginStateStore, mut jb: JsonBuf) {
+    jb.push_byte(123u8)
+    if !plugins.is_empty() {
+        jb.push_raw("\"nativeStates\":")
+        jb.push_raw(plugins.to_base64_json())
+        jb.push_byte(44u8)
+    }
+    jb.push_raw("\"state\":")
     jb.push_raw(rules)
     jb.push_raw(",\"ui\":")
     jb.push_raw(a.ui_json)
@@ -301,6 +312,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
         jb.push_raw(",\"sdk\":")
         a.sdk.append_snapshot_json(mut jb)
     }
+    push_plugin_answers(mut jb, a.plugin_answers)
     jb.push_byte(125u8)
 }
 
@@ -661,10 +673,12 @@ priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
 
 /// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
 /// (timers -> inbox -> `onTrigger` of the sensors of the tick before -> behavior `onTick` -> game
-/// `step` -> changes of actors -> `Physics.step_at` -> batched `onBatch` -> inbox flush).
-pub fn Arcade.step_tick<M: GameplayModule>(
+/// `step` -> commands to plugins -> changes of actors -> plugins before the physics -> physics ->
+/// plugins in the animation and after the physics -> batched `onBatch` -> inbox flush).
+pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     mut a: Arcade,
     mut module: M,
+    mut plugins: P,
     tick: u32,
     seat: u8,
     seed: u32,
@@ -804,6 +818,9 @@ pub fn Arcade.step_tick<M: GameplayModule>(
         return .Err(e.message())
     }
 
+    let at = PluginTick.at(tick, seed, a.water_y)
+    a.carry_out_plugin_calls(mut plugins, at)?
+
     a.carry_out_camera()
 
     // What the scripts want heard and told stands in the log before anything the physics does.
@@ -813,9 +830,11 @@ pub fn Arcade.step_tick<M: GameplayModule>(
     arcade_advance_poses(mut a)
     a.carry_out_actors()?
 
+    PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
+
     // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
     a.telemetry.bodies_at_edge.clear()
-    a.physics.step_at(a.terrain, a.water_y, tick)?
+    PluginSet.step_physics(plugins, mut a.physics, a.terrain, a.water_y, tick)?
     let (tb, ta, ts, tst) = a.physics.body_counts()
     a.telemetry.bodies = tb
     a.telemetry.bodies_active = ta
@@ -836,6 +855,9 @@ pub fn Arcade.step_tick<M: GameplayModule>(
 
     arcade_follow_bodies(mut a)
     arcade_tell_contacts(a, tick, mut events)
+
+    PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
+    PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)?
 
     // 7. Dispatch batched behaviors (`onBatch`, e.g. `pads`).
     let nb_def = a.sdk.behaviors.len()

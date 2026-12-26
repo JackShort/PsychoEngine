@@ -214,7 +214,7 @@ pub fn settled_poses_for(template: Project, play: Arcade) -> pe_codec.SortedMap<
 
 /// `scene.patch` operations that write down where the actors have come to rest
 /// (`crates/world/src/run/reload.rs::Run::settled_pose_ops`, `8aa169cd5`).
-pub fn Run.settled_pose_ops<M: GameplayModule>(r: Run<M>) -> Vec<SettledPoseOp> {
+pub fn Run.settled_pose_ops<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Vec<SettledPoseOp> {
     let out = Vec.new<SettledPoseOp>()
     let .Some(tpl) = r.template else { return out }
     let settled = settled_poses_for(tpl, r.state.play)
@@ -228,15 +228,18 @@ pub fn Run.settled_pose_ops<M: GameplayModule>(r: Run<M>) -> Vec<SettledPoseOp> 
     out
 }
 
-/// Atomically swaps the authored `Project` into a running `Run<M>` while honoring `pose_mode`
+/// Atomically swaps the authored `Project` into a running `Run<M, P>` while honoring `pose_mode`
 /// (`crates/world/src/run/reload.rs::Run::swap_scene`, `8aa169cd5`):
 /// - `Preserve`: bodies moved in the project go to their new authored pose and stand still,
 ///   their descendants follow along, and all unmoved dynamic bodies preserve their live motion.
 /// - `BakeSettled`: writes settled transforms back into the effective project and keeps all
 ///   running poses undisturbed.
 /// - `Authored`: resets all actors and bodies to the next project's authored poses.
-pub fn Run.swap_scene<M: GameplayModule>(
-    mut r: Run<M>,
+///
+/// The states of the plugins go on in every mode, as on `main`. Each plugin finds its bodies again in
+/// `refresh`. If one cannot, or could not start with the new project, the old scene goes on.
+pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
     next_project: Project,
     pose_mode: PoseMode,
 ) -> Result<Vec<SettledPoseOp>, str> {
@@ -258,6 +261,9 @@ pub fn Run.swap_scene<M: GameplayModule>(
 
     let fresh_play = Arcade.from_project(effective)?
     let next_physics = fresh_play.physics.clone_physics()
+    if r.is_game && PluginSet.start(r.plugins, effective, r.state.seed, fresh_play.terrain) is .Err(issues) {
+        return .Err("${issues[0u64].path}: ${issues[0u64].message}")
+    }
 
     // Baking only writes down where things are, so they stay as they are.
     let moved = if pose_mode == .BakeSettled {
@@ -352,6 +358,10 @@ pub fn Run.swap_scene<M: GameplayModule>(
         }
     }
 
+    let next_plugins = PluginSet.duplicate(r.plugins)
+    PluginSet.refresh(mut next_plugins, fresh_play.terrain, next_physics)?
+
+    r.plugins = move next_plugins
     r.state.play.physics = move next_physics
     r.state.play.terrain = fresh_play.terrain.clone_terrain()
     r.state.play.water_y = fresh_play.water_y
