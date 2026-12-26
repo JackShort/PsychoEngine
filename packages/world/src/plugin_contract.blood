@@ -56,6 +56,26 @@ pub trait PluginServices {
     fn take_tables(mut _s: Self, mut _from: Self) {}
 }
 
+/// What a script can ask of a plugin or tell it to do
+@derive(Eq, Show)
+pub struct PluginMethod {
+    pub name: str
+    /// It changes something, so the plugin gets it as `command`. Otherwise it is a question.
+    pub command: bool
+    /// One sentence for whoever writes scripts
+    pub about: str
+    /// The schemas of what it takes and of what it answers, as JSON
+    pub args_json: str
+    pub result_json: str
+}
+
+/// The methods of one plugin of a set
+@derive(Eq, Show)
+pub struct PluginMethods {
+    pub plugin: str
+    pub methods: Vec<PluginMethod>
+}
+
 /// A plugin with the state `S`. `O` is all that it sees of the others, their services.
 ///
 /// Until the tick is accepted a hook changes only its state, the physics and the poses. If anything
@@ -85,6 +105,10 @@ pub trait WorldPlugin<S, O> {
 
     /// What is wrong with the project as far as this plugin is concerned
     fn validate_project(_p: Self, _project: Project) -> Vec<Issue> { Vec.new<Issue>() }
+
+    /// What scripts can call. They find it under the name of the plugin, and tools write their types
+    /// from it. A method that is not named here can still be called.
+    fn methods(_p: Self) -> Vec<PluginMethod> { Vec.new<PluginMethod>() }
 
     /// The state that a game starts with. `config_json` is this plugin's part of `pluginConfigs`,
     /// `null` if it is not named there. The bodies of the scene do not exist yet.
@@ -154,6 +178,9 @@ pub trait PluginSet {
 
     /// `take_tables` of every plugin
     fn move_tables(mut _s: Self, mut _from: Self) {}
+
+    /// What scripts can call, for each active plugin in their order
+    fn methods(_s: Self) -> Vec<PluginMethods> { Vec.new<PluginMethods>() }
 
     /// Runs one hook of every active plugin, in their order. Stops at the first that fails.
     fn run(
@@ -285,6 +312,11 @@ pub fn hand_tables<S: PluginServices>(mut to: Option<S>, mut from: Option<S>) {
     to = .Some(move own)
 }
 
+/// The entry of one plugin in `PluginSet.methods`
+pub fn methods_of<S, O, W: WorldPlugin<S, O>>(plugin: W) -> PluginMethods {
+    PluginMethods { plugin: WorldPlugin.id(plugin), methods: WorldPlugin.methods(plugin) }
+}
+
 /// One hook of one plugin. Its state is taken out of the set while it runs, so `others` does not
 /// hold it, as in `main`.
 pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
@@ -312,6 +344,19 @@ pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(
     }
 }
 
+/// Why a call failed. One that asks with a command, or the other way round, is told so (`main`). It is
+/// looked up only now, since a script may ask thousands of times in a tick.
+priv fn why_no_answer<S, O, W: WorldPlugin<S, O>>(plugin: W, method: str, command: bool, why: str) -> str {
+    let id = WorldPlugin.id(plugin)
+    let known = WorldPlugin.methods(plugin)
+    for i in 0u64..known.len() {
+        if known[i].name != method || known[i].command == command { continue }
+        if command { return "${id}.${method} is a query, not a command" }
+        return "${id}.${method} is a command. Queue a command instead of querying it"
+    }
+    "${id}.${method}: ${why}"
+}
+
 /// The answer of one plugin to a question of a script, with its name in front of what went wrong
 pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, state: S, method: str, args_json: str, at: PluginTick, terrain: Terrain, others: O,
@@ -319,7 +364,7 @@ pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<str, str> {
     match try WorldPlugin.query(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(answer) => .Ok(answer)
-        .Err(e) => .Err("${WorldPlugin.id(plugin)}.${method}: ${e}")
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, "${e}"))
     }
 }
 
@@ -330,7 +375,7 @@ pub fn ask_plugin_rows<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<PluginRows, str> {
     match try WorldPlugin.query_rows(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(rows) => .Ok(move rows)
-        .Err(e) => .Err("${WorldPlugin.id(plugin)}.${method}: ${e}")
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, "${e}"))
     }
 }
 
@@ -341,7 +386,7 @@ pub fn tell_plugin<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<str, str> {
     match try WorldPlugin.command(plugin, mut state, method, args_json, at, terrain, others, mut physics, mut poses) {
         .Ok(answer) => .Ok(answer)
-        .Err(e) => .Err("${WorldPlugin.id(plugin)}.${method}: ${e}")
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, true, "${e}"))
     }
 }
 

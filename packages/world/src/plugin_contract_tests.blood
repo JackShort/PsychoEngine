@@ -156,6 +156,12 @@ impl PluginServices for TideState {
 impl<O: PluginServices> WorldPlugin<TideState, O> for TideSim<O> {
     fn id(_p: TideSim<O>) -> str { "tide" }
 
+    fn methods(_p: TideSim<O>) -> Vec<PluginMethod> {
+        let out = Vec.new<PluginMethod>()
+        out.push(PluginMethod { name: "drain", command: true, about: "Lets all water run off.", args_json: "{}", result_json: "{\"type\":\"null\"}" })
+        out
+    }
+
     fn start(_p: TideSim<O>, _project: Project, _config_json: str, _seed: u32, _terrain: Terrain) -> TideState fails { pe_plugin.PluginError } {
         TideState { level: 0.0f32 }
     }
@@ -262,6 +268,18 @@ impl PluginSet for Linked {
     fn move_tables(mut s: Linked, mut from: Linked) {
         hand_tables(mut s.units, mut from.units)
         hand_tables(mut s.tide, mut from.tide)
+    }
+
+    fn methods(s: Linked) -> Vec<PluginMethods> {
+        let out = Vec.new<PluginMethods>()
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => out.push(methods_of<UnitsState, Linked, UnitsSim<Linked>>(UnitsSim {}))
+                1u64 => out.push(methods_of<TideState, Linked, TideSim<Linked>>(TideSim {}))
+                _ => {}
+            }
+        }
+        out
     }
 
     fn run(
@@ -414,6 +432,9 @@ test "a plugin from outside moves bodies, sees the water of another and answers 
     let .Ok(set) = PluginSet.start(Linked.new(), plugin_yard([("units", "{\"push\":2}"), ("tide", "{}")]), 1u32, ground) else { assert false; return }
     // The second field comes first, since the units want to run after the water
     assert set.order[0u64] == 1u64 && set.order[1u64] == 0u64
+    let calls = PluginSet.methods(set)
+    assert calls.len() == 2u64 && calls[0u64].plugin == "tide" && calls[1u64].plugin == "units"
+    assert calls[0u64].methods.len() == 1u64 && calls[0u64].methods[0u64].name == "drain" && calls[1u64].methods.is_empty()
 
     let w = two_bodies()
     let poses = Poses.new()
@@ -429,6 +450,8 @@ test "a plugin from outside moves bodies, sees the water of another and answers 
 
     assert PluginSet.query(set, "units", "sing", "null", at, ground, w, poses) is .Err(e) && e.starts_with("units.sing: ")
     assert PluginSet.query(set, "crowds", "moved", "null", at, ground, w, poses) == .Err("inactive plugin crowds")
+    assert PluginSet.query(set, "tide", "drain", "null", at, ground, w, poses)
+        == .Err("tide.drain is a command. Queue a command instead of querying it")
     assert PluginSet.command(mut set, "tide", "drain", "null", at, ground, mut w, mut poses) == .Ok("null")
     assert set.tide is .Some(t) && t.level == 0.0f32
 }
