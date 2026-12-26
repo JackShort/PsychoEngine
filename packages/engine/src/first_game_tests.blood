@@ -8,6 +8,18 @@ namespace engine
 
 priv const FIRST_GAME: str = "tests/fixtures/first-game"
 
+/// A project of a folder as the world reads it: `game.json`, the scene `main` and the script `game`.
+priv fn read_world_project(folder: str) -> Option<world.Reading> needs { std.sys.Fs } {
+    let game = std.sys.Fs.read_text("${folder}/game.json") catch { _ => return .None }
+    let scene = std.sys.Fs.read_text("${folder}/scenes/main.scene.json") catch { _ => return .None }
+    let script = std.sys.Fs.read_text("${folder}/scripts/game.venom") catch { _ => return .None }
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", move scene)
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", move script)
+    .Some(world.read_project(game, scenes, scripts, ""))
+}
+
 test "first_game_state_texts_have_the_digests_of_rust" {
     // BLAKE3 of the state, made with the Rust version.
     let ticks: [u32; 5] = [0u32, 1u32, 2u32, 60u32, 300u32]
@@ -26,6 +38,43 @@ test "first_game_state_texts_have_the_digests_of_rust" {
             }
             assert text.starts_with("{\"tick\":${tick},\"limit\":600,\"seed\":1,")
             assert pe_codec.digest_str(text) == digests[i]
+        }
+    }
+}
+
+test "the first game is understood but for its physics" {
+    provide { std.sys.SystemFs } {
+        let .Some(r) = read_world_project(FIRST_GAME) else { assert false; return }
+        let game = r.project.game
+        assert game.id == "first-game" && game.tick_limit == 600u32 && game.environment.water_y == -10.0f32
+        assert game.play is .Some(play) && play.state_json == "{\"n\":0}"
+        let camera = r.project.scene.entities[0u64].camera
+        assert camera is .Some(c) && c.fov == 50.0f32
+
+        // These go one by one, until none is left
+        let missing = ""
+        for i in 0u64..r.issues.len() { missing = "${missing}${r.issues[i].path}\n" }
+        assert missing == "game.play.physics
+scenes/main: entities.crate.components.Body
+scenes/main: entities.floor.components.Body
+"
+    }
+}
+
+test "real projects are refused, and every field of their play is known" {
+    provide { std.sys.SystemFs } {
+        for folder in [
+            "tests/fixtures/bell-yard", "examples/periastron", "examples/after-hours",
+            "examples/low-signal", "examples/witchlight",
+        ] {
+            let .Some(r) = read_world_project(folder) else { assert false; return }
+            let in_play = 0u64
+            for i in 0u64..r.issues.len() {
+                if !r.issues[i].path.starts_with("game.play.") { continue }
+                in_play += 1u64
+                assert r.issues[i].message != "unknown field"
+            }
+            assert in_play > 0u64
         }
     }
 }

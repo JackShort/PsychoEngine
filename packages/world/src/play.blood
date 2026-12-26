@@ -1,0 +1,125 @@
+/// `game.play`: what a project says about the running game. Its start state goes into the text of a
+/// run's state and so into its digest, which is why it is written here just as `main` writes it.
+namespace world
+
+/// How a game runs. A project without it is a scene to look at.
+@derive(Eq, Show)
+pub struct Play {
+    /// The state that the script starts with, as an object in JSON.
+    pub state_json: str
+}
+
+pub fn Play.default() -> Play {
+    Play { state_json: "{}" }
+}
+
+pub fn Play.clone_play(p: Play) -> Play {
+    Play { state_json: p.state_json.clone() }
+}
+
+/// `physics` gets the settings of the physics as they stand in the file.
+fn read_play(move f: Fields, mut physics: str, mut issues: Vec<Issue>) -> Play {
+    let p = Play.default()
+    if f.maybe("state") is .Some(v) {
+        if v is .Object { .. } {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.state", mut f.found)
+            p.state_json = jb.into_str()
+        } else {
+            f.issue("state", "needs an object")
+        }
+    }
+    if f.take("physics") is .Some(v) {
+        physics = std.json.encode<std.json.Value>(v)
+        if physics != "{}" { f.issue("physics", "this version cannot read it yet") }
+    }
+    if f.object("controls") is .Some(c) { read_controls(move c, mut f.found) }
+    // Each of these turns something on as soon as it is there, even if it is empty
+    for name in ["navigation", "levels", "npc", "sdk", "actorView", "network"] {
+        if f.maybe(name) is .Some(_) { f.issue(name, "this version cannot read it yet") }
+    }
+    f.end(["ui", "audio", "params", "triggers", "animation", "sequences"], mut issues)
+    p
+}
+
+/// No input reaches a game yet, so its controls may only say that it wants none. Controls that say
+/// nothing about `move` want it.
+priv fn read_controls(move f: Fields, mut issues: Vec<Issue>) {
+    let still = match f.take("move") {
+        .Some(.Bool { value }) => !value
+        _ => false
+    }
+    if !still { f.issue("move", "needs to be false, since this version has no input yet") }
+    if f.flag("look", false) { f.issue("look", "needs to be false, since this version has no input yet") }
+    if f.flag("lookDelta", false) { f.issue("lookDelta", "needs to be false, since this version has no input yet") }
+    if f.choice("cursor", ["visible", "hidden", "captured"], 0u64) != 0u64 {
+        f.issue("cursor", "this version can only show it")
+    }
+    f.end([
+        "actions", "axes", "players", "lookPreview", "invertY", "deadzone", "moveDeadzone", "lookDeadzone",
+        "sensitivity", "trigger",
+    ], mut issues)
+}
+
+/// Writes a value as `main` does: members stay in the order of the file, and numbers get its form.
+fn push_value(mut jb: JsonBuf, v: std.json.Value, path: str, mut issues: Vec<Issue>) {
+    match v {
+        .Null => jb.push_raw("null")
+        .Bool { value } => jb.push_bool(value)
+        .Str { value } => jb.push_str(value)
+        .Number { value } => {
+            match number_text(value.text) {
+                .Some(text) => jb.push_raw(text)
+                .None => {
+                    issues.push(Issue { path: path.clone(), message: "is a number that is too large" })
+                    jb.push_raw("null")
+                }
+            }
+        }
+        .List { items } => {
+            jb.push_raw("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { jb.push_raw(",") }
+                push_value(mut jb, items[i], "${path}[${i}]", mut issues)
+            }
+            jb.push_raw("]")
+        }
+        .Object { keys, values } => {
+            let seen = std.Set.with_capacity<str>(keys.len())
+            jb.push_raw("{")
+            for i in 0u64..keys.len() {
+                let place = "${path}.${keys[i]}"
+                if !seen.insert(keys[i].clone()) {
+                    issues.push(Issue { path: move place, message: "is there twice" })
+                    continue
+                }
+                if i > 0u64 { jb.push_raw(",") }
+                jb.push_key(keys[i])
+                push_value(mut jb, values[i], place, mut issues)
+            }
+            jb.push_raw("}")
+        }
+    }
+}
+
+/// The text that `main` gives a number of a JSON text. A whole number stays whole as long as 64 bits
+/// hold it. Everything else, `-0` too, is an `f64`: `1.50` is `1.5`, `1e3` is `1000.0`. None if it is
+/// larger than any of them.
+fn number_text(text: str) -> Option<str> {
+    let b: [u8] = text
+    let whole = text != "-0"
+    for i in 0u64..b.len() {
+        if b[i] == 46u8 || b[i] == 101u8 || b[i] == 69u8 { whole = false }
+    }
+    if whole {
+        let fits = if text.starts_with("-") {
+            (try std.num.parse_i64(text)) is .Ok(_)
+        } else {
+            (try std.num.parse_u64(text)) is .Ok(_)
+        }
+        if fits { return .Some(text.clone()) }
+    }
+    let x = std.num.parse_f64(text) catch { _ => return .None }
+    // The library writes an f64 as `main` does, `1e+16` and `1e-6` included
+    if std.f64.is_finite(x) { .Some(std.json.encode<f64>(x)) } else { .None }
+}
