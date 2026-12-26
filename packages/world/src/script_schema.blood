@@ -1,0 +1,301 @@
+/// The shape of the values that a game's project declares: components, events and the settings of behaviors.
+/// Unknown words in a schema are errors, so a misspelled rule does not vanish.
+namespace world
+
+/// The largest number that every whole number below has a place of its own for.
+priv const LAST_WHOLE: f64 = 9007199254740991.0
+
+pub struct Schema {
+    pub kind: str
+    /// In the order of the names.
+    pub properties: pe_codec.SortedMap<Schema>
+    pub required: Vec<str>
+    /// What the elements of an array are, or nothing.
+    pub items: Vec<Schema>
+    pub minimum: Option<f64>
+    pub maximum: Option<f64>
+    pub max_items: Option<u64>
+    pub max_length: Option<u64>
+    pub default: Option<std.json.Value>
+    pub choices: Vec<std.json.Value>
+    pub nullable: bool
+}
+
+pub fn Schema.of_kind(kind: str) -> Schema {
+    Schema {
+        kind: kind.clone(), properties: pe_codec.SortedMap.new<Schema>(), required: [], items: [], minimum: .None, maximum: .None
+        max_items: .None, max_length: .None, default: .None, choices: [], nullable: false
+    }
+}
+
+// --- JSON
+
+/// The members of an object in the order of their names, or nothing if it is none.
+pub fn json_entries(move v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match move v {
+        .Object { keys, values } => {
+            let map = pe_codec.SortedMap.with_capacity<std.json.Value>(keys.len())
+            for i in 0u64..keys.len() { let _ = map.insert(keys[i].clone(), std.mem.replace(mut values[i], std.json.Value.Null)) }
+            .Some(sorted_entries(move map))
+        }
+        _ => .None
+    }
+}
+
+priv fn sorted_entries(move map: pe_codec.SortedMap<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.with_capacity(map.len())
+    for i in 0u64..map.len() {
+        if map.key_at(i) is .Some(k) && map.val_at_view(i) is .Some(v) { out.push((k.to_owned(), v.to_owned())) }
+    }
+    out
+}
+
+pub fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let b = std.json.object()
+    for e in entries { b.push(e.0, e.1) }
+    b.finish()
+}
+
+/// A value as text, with the members of every object in the order of their names. Equal values give equal texts.
+pub fn json_text(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    json_write(v, mut out)
+    out.into_str_lossy()
+}
+
+pub fn json_write(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .List { items } => {
+            out.push_str("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(",") }
+                json_write(items[i], mut out)
+            }
+            out.push_str("]")
+        }
+        .Object { keys, .. } => {
+            let names: Vec<str> = [keys[i].clone() for i in 0u64..keys.len()]
+            pe_codec.sort_strings(mut names)
+            out.push_str("{")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_str(",") }
+                out.push_str(std.json.encode(names[i]))
+                out.push_str(":")
+                if v.get_view(names[i]) is .Some(x) { json_write(x, mut out) } else { out.push_str("null") }
+            }
+            out.push_str("}")
+        }
+        _ => out.push_str(v.encode())
+    }
+}
+
+pub fn json_parse(text: str) -> Result<std.json.Value, str> {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(e.format())
+    }
+}
+
+/// Numbers are the same by what they are worth, not by how they are written.
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0u64..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) && !json_same(x, y) { return false } }
+        return true
+    }
+    if a.is_object() && b.is_object() { return json_text(a) == json_text(b) }
+    a == b
+}
+
+// --- Reading a schema
+
+pub fn Schema.parse(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<Schema> {
+    let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
+    let s = Schema.of_kind(f.text("type", ""))
+    for p in f.members("properties") {
+        let at = "${path}.${p.0}"
+        if Schema.parse(p.1.clone(), at, mut issues) is .Some(inner) { let _ = s.properties.insert(p.0.clone(), move inner) }
+    }
+    s.required = f.texts("required")
+    pe_codec.sort_strings(mut s.required)
+    if f.maybe("items") is .Some(inner) {
+        let at = "${path}[]"
+        if Schema.parse(move inner, at, mut issues) is .Some(one) { s.items.push(move one) }
+    }
+    s.minimum = f.bound("minimum")
+    s.maximum = f.bound("maximum")
+    s.max_items = f.amount("maxItems")
+    s.max_length = f.amount("maxLength")
+    s.default = f.maybe("default")
+    s.choices = f.list("enum")
+    s.nullable = f.flag("nullable", false)
+    f.end([], mut issues)
+    .Some(move s)
+}
+
+priv fn Fields.bound(mut f: Fields, name: str) -> Option<f64> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let n = v.as_f64()
+    if n is .None { f.issue(name, "needs a number") }
+    n
+}
+priv fn Fields.amount(mut f: Fields, name: str) -> Option<u64> {
+    let .Some(v) = f.maybe(name) else { return .None }
+    let n = v.as_u64()
+    if n is .None { f.issue(name, "needs a whole number") }
+    n
+}
+
+/// What is wrong with the schema itself, or nothing.
+pub fn Schema.definition(s: Schema, path: str, depth: u32, names: pe_codec.SortedMap<u32>) -> Option<str> {
+    if depth > 12u32 || s.properties.len() > 4096u64 || s.choices.len() > 4096u64 { return .Some("${path}: schema budget exceeded") }
+    for k in s.required { if !s.properties.contains(k) { return .Some("${path}: unknown required property") } }
+    let numeric = s.kind == "number" || s.kind == "integer"
+    if s.kind != "object" && s.properties.len() > 0u64 { return .Some("${path}: properties require an object schema") }
+    if s.kind != "array" && (s.items.len() > 0u64 || s.max_items is .Some(_)) { return .Some("${path}: items and maxItems require an array schema") }
+    if s.kind != "string" && s.max_length is .Some(_) { return .Some("${path}: maxLength requires a string") }
+    if !numeric && (s.minimum is .Some(_) || s.maximum is .Some(_)) { return .Some("${path}: bounds require a numeric schema") }
+    if s.minimum is .Some(a) && s.maximum is .Some(b) && a > b { return .Some("${path}: reversed bounds") }
+    if s.kind == "object" {
+        for i in 0u64..s.properties.len() {
+            if s.properties.key_at(i) is .Some(k) && s.properties.val_at_view(i) is .Some(inner) {
+                if !valid_id(k) { return .Some("${path}: invalid field ID") }
+                let at = "${path}.${k}"
+                if inner.definition(at, depth + 1u32, names) is .Some(e) { return .Some(e) }
+            }
+        }
+    } else if s.kind == "array" {
+        if (s.max_items ?? 1024u64) > SAFE_MAX_COUNT { return .Some("${path}: collection exceeds safe element limit") }
+        if s.items.len() == 0u64 { return .Some("${path}: array needs items") }
+        let at = "${path}[]"
+        if s.items[0].definition(at, depth + 1u32, names) is .Some(e) { return .Some(e) }
+    } else if !numeric {
+        let known: [str; 7] = ["boolean", "string", "ref", "vec2", "vec3", "quat", "null"]
+        let found = for k in known { if k == s.kind { break true } } else { false }
+        if !found { return .Some("${path}: expected a supported schema type") }
+    }
+    if s.default is .Some(v) { if s.check(v.clone(), names) is .Err(e) { return .Some(e.at(path)) } }
+    .None
+}
+
+// --- Checking values
+
+/// What is wrong with a value, and where inside of it.
+@derive(Eq, Show)
+pub struct Misfit {
+    pub inside: str
+    pub why: str
+}
+
+pub fn Misfit.at(m: Misfit, path: str) -> str { "${path}${m.inside}: ${m.why}" }
+
+priv fn misfit(why: str) -> Misfit { Misfit { inside: "", why: why.clone() } }
+
+/// The value with the defaults of all fields that it leaves out. `names` are the numbers of the actors by
+/// name, for references that a project's file writes with names.
+pub fn Schema.value(s: Schema, path: str, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, str> {
+    let start = if v.is_null() && s.kind == "object" && !s.nullable { s.default.clone() ?? json_object([]) } else { move v }
+    match s.check(move start, names) {
+        .Ok(x) => .Ok(move x)
+        .Err(e) => .Err(e.at(path))
+    }
+}
+
+pub fn Schema.check(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+    if v.is_null() && s.nullable { return .Ok(move v) }
+    if s.choices.len() > 0u64 {
+        let known = for c in s.choices { if json_same(c, v) { break true } } else { false }
+        if !known { return .Err(misfit("value is not in the declared enum")) }
+    }
+    if s.kind == "array" { return s.check_list(move v, names) }
+    if s.kind == "object" { return s.check_object(move v, names) }
+    if s.kind == "ref" {
+        if reference_of(v, names) is .Some(r) { return .Ok(move r) }
+        return .Err(misfit("expected ref within declared bounds"))
+    }
+    if s.fits(v) { .Ok(move v) } else { .Err(misfit("expected ${s.kind} within declared bounds")) }
+}
+
+priv fn Schema.fits(s: Schema, v: std.json.Value) -> bool {
+    if s.kind == "boolean" { return v.is_bool() }
+    if s.kind == "null" { return v.is_null() }
+    if s.kind == "string" { return if v.as_str_view() is .Some(t) { t.len() <= (s.max_length ?? 4096u64) } else { false } }
+    if s.kind == "number" || s.kind == "integer" {
+        let .Some(n) = v.as_f64() else { return false }
+        if !std.f64.is_finite(n) { return false }
+        if s.kind == "integer" && (std.f64.floor(n) != n || std.f64.abs(n) > LAST_WHOLE) { return false }
+        return n >= (s.minimum ?? n) && n <= (s.maximum ?? n)
+    }
+    let size = if s.kind == "vec2" { 2u64 } else if s.kind == "vec3" { 3u64 } else if s.kind == "quat" { 4u64 } else { 0u64 }
+    if size == 0u64 || !v.is_array() || v.len() != size { return false }
+    let sum = 0.0
+    for i in 0u64..size {
+        let .Some(x) = v.at_view(i) else { return false }
+        let .Some(n) = x.as_f64() else { return false }
+        if !std.f64.is_finite(n) { return false }
+        sum += n * n
+    }
+    size != 4u64 || std.f64.abs(sum - 1.0) < 0.001
+}
+
+priv fn Schema.check_list(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+    match move v {
+        .List { items } => {
+            if items.len() > (s.max_items ?? 1024u64) { return .Err(misfit("too many items")) }
+            if s.items.len() == 0u64 { return .Err(misfit("array needs item schema")) }
+            for i in 0u64..items.len() {
+                match s.items[0].check(std.mem.replace(mut items[i], std.json.Value.Null), names) {
+                    .Ok(x) => { items[i] = move x }
+                    .Err(e) => { return .Err(Misfit { inside: "[${i}]${e.inside}", why: e.why.clone() }) }
+                }
+            }
+            .Ok(std.json.Value.List { items: move items })
+        }
+        _ => .Err(misfit("expected array"))
+    }
+}
+
+priv fn Schema.check_object(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+    let .Some(entries) = json_entries(move v) else { return .Err(misfit("expected object")) }
+    let out = pe_codec.SortedMap.with_capacity<std.json.Value>(s.properties.len())
+    for e in entries {
+        let .Some(inner) = s.properties.get_view(e.0) else { return .Err(Misfit { inside: ".${e.0}", why: "undeclared property" }) }
+        match inner.check(e.1.clone(), names) {
+            .Ok(x) => { let _ = out.insert(e.0.clone(), move x) }
+            .Err(m) => { return .Err(Misfit { inside: ".${e.0}${m.inside}", why: m.why.clone() }) }
+        }
+    }
+    // All of them are declared, so as many as that are all.
+    if out.len() < s.properties.len() {
+        for i in 0u64..s.properties.len() {
+            if s.properties.key_at(i) is .Some(k) && s.properties.val_at_view(i) is .Some(inner) {
+                if out.contains(k) { continue }
+                if inner.default is .Some(d) {
+                    match inner.check(d.clone(), names) {
+                        .Ok(x) => { let _ = out.insert(k.to_owned(), move x) }
+                        .Err(m) => { return .Err(Misfit { inside: ".${k}${m.inside}", why: m.why.clone() }) }
+                    }
+                } else if s.required.contains(k) { return .Err(Misfit { inside: ".${k}", why: "missing required property" }) }
+            }
+        }
+    }
+    .Ok(json_object(sorted_entries(move out)))
+}
+
+/// A reference as scripts hold it, `{"index":3,"generation":1}`. A project's file writes
+/// `{"world":"arena","id":"door","generation":1}` instead.
+priv fn reference_of(v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let .Some(g) = v.get_view("generation") else { return .None }
+    let .Some(generation) = g.as_u64() else { return .None }
+    if generation == 0u64 || generation > 4294967295u64 { return .None }
+    let index: Option<u64> = .None
+    if v.get_view("index") is .Some(i) && v.len() == 2u64 { index = i.as_u64() }
+    if v.get_view("id") is .Some(id) && v.get_view("world") is .Some(_) && v.len() == 3u64 {
+        if names.get_cloned(id.as_str() ?? "") is .Some(n) { index = .Some(n.to_u64()) }
+    }
+    let .Some(i) = index else { return .None }
+    if i >= 4294967295u64 { return .None }
+    .Some(json_object([("index", std.json.Value.from_u64(i)), ("generation", std.json.Value.from_u64(generation))]))
+}

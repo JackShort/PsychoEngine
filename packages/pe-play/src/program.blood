@@ -76,21 +76,16 @@ impl<G: Game + std.Clone + std.Storable> Program for BuiltIn<G> {
 
 priv fn twin<T: std.Clone + std.Storable>(x: T) -> T { x.clone() }
 
-/// The state of an instance and its streams, as they are written into a save.
-@derive(std.Json)
-pub struct Kept<S> {
-    pub state: S
-    pub streams: Vec<Stream> = []
-}
-
 // --- The world script
 
 pub struct World<S> {
     pub state: Option<S>
     pub streams: Vec<Stream>
+    /// Where the commands of the last call were made.
+    priv sites: Vec<std.Site>
 }
 
-pub fn World.new<S>() -> World<S> { World { state: .None, streams: [] } }
+pub fn World.new<S>() -> World<S> { World { state: .None, streams: [], sites: [] } }
 
 pub struct WorldHooks<S> {
     pub start: fn() -> S
@@ -100,6 +95,45 @@ pub struct WorldHooks<S> {
     pub on_sequence: Option<fn(mut S, mut Frame, move Note) -> ()>
     pub on_reload: Option<fn(mut S, mut Frame) -> ()>
     pub migrate: Option<fn(move std.json.Value, u32) -> S>
+}
+
+/// Give the state and the streams of an instance to the engine. The names of streams come in order.
+priv fn give(l: Lent, state: str, streams: Vec<Stream>) -> i64 {
+    let order: Vec<u64> = [i for i in 0u64..streams.len()]
+    order.sort_by({ a: u64, b: u64 => streams[a].name.cmp(streams[b].name) })
+    let data = std.bytes.Bytes.new()
+    data.push_str(state)
+    let row = row_of(OP_PUT, 0u32, 0u32)
+    row.key = Span { from: 0u32, to: data.len().to_u32() }
+    data.push_str("{")
+    for i in 0u64..order.len() {
+        if i > 0u64 { data.push_str(",") }
+        data.push_str("${std.json.encode(streams[order[i]].name)}:${streams[order[i]].value}")
+    }
+    data.push_str("}")
+    row.data = Span { from: row.key.to, to: data.len().to_u32() }
+    let take = l.take
+    if take(l.desk, [row], data.view_of()) { 1i64 } else { -1i64 }
+}
+
+priv fn streams_of(l: Lent) -> Vec<Stream> {
+    let text = l.data_text(l.call.streams)
+    let out: Vec<Stream> = []
+    if text.len() < 3u64 { return out }
+    let v = std.json.Value.parse(text) catch { _ => return out }
+    match v {
+        .Object { keys, values } => { for i in 0u64..keys.len() { out.push(Stream { name: keys[i].clone(), value: (values[i].as_u64() ?? 1u64).to_u32() }) } }
+        _ => {}
+    }
+    out
+}
+
+/// Say where a command was made.
+priv fn say_where(l: Lent, sites: Vec<std.Site>) -> i64 {
+    let i = l.call.slot.to_u64()
+    if i == 0u64 || i > sites.len() { return refuse(l, "") }
+    let place = "${sites[i - 1u64]}"
+    refuse(l, place)
 }
 
 /// Tell the engine why a call failed.
@@ -135,9 +169,9 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
     }
     if mode == MODE_GIVE {
         let .Some(s) = w.state else { return refuse(l, "the world script has no state") }
-        let take = l.take
-        return if take(l.desk, [], kept_text(std.json.encode(s), w.streams)) { 1i64 } else { -1i64 }
+        return give(l, std.json.encode(s), w.streams)
     }
+    if mode == MODE_WHERE { return say_where(l, w.sites) }
     let taken = std.mem.replace(mut w.state, .None)
     let .Some(state) = move taken else { return refuse(l, "the world script has no state") }
     let streams: Vec<Vec<Stream>> = [std.mem.take(mut w.streams)]
@@ -148,12 +182,11 @@ pub fn World.enter<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
     f.note_cost(std.fuel.consumed() - before)
     w.state = .Some(move state)
     if f.streams.len() > 0u64 { w.streams = std.mem.take(mut f.streams[0]) }
+    w.sites = std.mem.take(mut f.sites)
     let why = f.trouble()
     if why.len() > 0u64 { return refuse(l, why) }
     hand_over(f)
 }
-
-priv fn kept_text(state: str, streams: Vec<Stream>) -> str { "{\"state\":${state},\"streams\":${std.json.encode(streams)}}" }
 
 priv fn World.make<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h: WorldHooks<S>) -> i64 {
     let text = l.data_text(l.call.state)
@@ -163,10 +196,10 @@ priv fn World.make<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
         w.streams = []
         return 1i64
     }
-    match read_kept<S>(text, l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
-        .Ok(k) => {
-            w.state = .Some(k.state)
-            w.streams = k.streams
+    match read_state<S>(text, l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
+        .Ok(s) => {
+            w.state = .Some(move s)
+            w.streams = streams_of(l)
             1i64
         }
         .Err(why) => refuse(l, why)
@@ -174,18 +207,15 @@ priv fn World.make<S: std.Json + std.Storable>(mut w: World<S>, move l: Lent, h:
 }
 
 /// A state from its text. A changed script may bring a function that makes the new state from the old one.
-priv fn read_kept<S: std.Json + std.Storable>(text: str, moving: bool, from: u32, migrate: Option<fn(move std.json.Value, u32) -> S>) -> Result<Kept<S>, str> {
+priv fn read_state<S: std.Json>(text: str, moving: bool, from: u32, migrate: Option<fn(move std.json.Value, u32) -> S>) -> Result<S, str> {
     if moving && migrate is .Some(go) {
-        match try std.json.decode<Kept<std.json.Value>>(text) {
-            .Ok(old) => {
-                let Kept { state, streams } = move old
-                return .Ok(Kept { state: go(move state, from), streams: move streams })
-            }
+        match try std.json.Value.parse(text) {
+            .Ok(old) => { return .Ok(go(move old, from)) }
             .Err(e) => { return .Err(e.format()) }
         }
     }
-    match try std.json.decode<Kept<S>>(text) {
-        .Ok(k) => .Ok(k)
+    match try std.json.decode<S>(text) {
+        .Ok(s) => .Ok(move s)
         .Err(e) => .Err(e.format())
     }
 }
@@ -230,9 +260,12 @@ pub struct Slot<S, P> {
 }
 
 /// All instances of a behavior. The engine gives each a place.
-pub struct Cast<S, P> { pub slots: Vec<Option<Slot<S, P>>> }
+pub struct Cast<S, P> {
+    pub slots: Vec<Option<Slot<S, P>>>
+    priv sites: Vec<std.Site>
+}
 
-pub fn Cast.new<S, P>() -> Cast<S, P> { Cast { slots: [] } }
+pub fn Cast.new<S, P>() -> Cast<S, P> { Cast { slots: [], sites: [] } }
 
 /// An instance during a call. `on_batch` gets a list of them, and calls [[Frame.speak_for]] with `owner`
 /// before it reads or writes as one of them.
@@ -273,9 +306,9 @@ pub fn Cast.enter<S: std.Json + std.Storable, P: std.Json + std.Storable>(mut c:
     if mode == MODE_GIVE {
         if slot >= c.slots.len() { return refuse(l, "no instance ${slot}") }
         let .Some(s) = c.slots[slot] else { return refuse(l, "no instance ${slot}") }
-        let take = l.take
-        return if take(l.desk, [], kept_text(std.json.encode(s.state), s.streams)) { 1i64 } else { -1i64 }
+        return give(l, std.json.encode(s.state), s.streams)
     }
+    if mode == MODE_WHERE { return say_where(l, c.sites) }
     c.run(move l, h)
 }
 
@@ -285,10 +318,10 @@ priv fn Cast.make<S: std.Json + std.Storable, P: std.Json + std.Storable>(mut c:
         .Ok(p) => move p
         .Err(e) => { return refuse(l, "params: ${e.format()}") }
     }
-    match read_kept<S>(l.data_text(l.call.state), l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
-        .Ok(k) => {
+    match read_state<S>(l.data_text(l.call.state), l.call.mode == MODE_MOVE, l.call.from_version, h.migrate) {
+        .Ok(s) => {
             while c.slots.len() <= slot { c.slots.push(.None) }
-            c.slots[slot] = .Some(Slot { state: k.state, params: move params, streams: k.streams })
+            c.slots[slot] = .Some(Slot { state: move s, params: move params, streams: streams_of(l) })
             1i64
         }
         .Err(why) => refuse(l, why)
@@ -325,6 +358,7 @@ priv fn Cast.run<S: std.Storable, P: std.Storable>(mut c: Cast<S, P>, move l: Le
         let slot = l.owners[owner].slot.to_u64()
         c.slots[slot] = .Some(Slot { state: move state, params: move params, streams: std.mem.take(mut f.streams[owner]) })
     }
+    c.sites = std.mem.take(mut f.sites)
     if f.fault.len() > 0u64 { return refuse(l, "\n${from}\n${f.fault}") }
     hand_over(f)
 }
@@ -472,4 +506,31 @@ priv fn Frame.hear_notes<S: std.Storable, P: std.Storable>(mut f: Frame, mut o: 
         let n = f.l.note_at(i)
         go(mut o, mut f, move n)
     }
+}
+
+/// The hooks of a behavior that its script has, as the text that [[MODE_ABOUT]] gives.
+pub fn Hooks.about<S, P>(h: Hooks<S, P>, name: str) -> str {
+    let has: [(str, bool); 17] = [
+        ("onSpawn", h.on_spawn is .Some(_)), ("onStart", h.on_start is .Some(_)), ("onEnable", h.on_enable is .Some(_))
+        ("onDisable", h.on_disable is .Some(_)), ("onDestroy", h.on_destroy is .Some(_)), ("onTick", h.on_tick is .Some(_))
+        ("onBatch", h.on_batch is .Some(_)), ("onMessage", h.on_message is .Some(_)), ("onTimer", h.on_timer is .Some(_))
+        ("onContact", h.on_contact is .Some(_)), ("onTrigger", h.on_trigger is .Some(_)), ("onReload", h.on_reload is .Some(_))
+        ("onMarker", h.on_marker is .Some(_)), ("onSequence", h.on_sequence is .Some(_)), ("migrate", h.migrate is .Some(_))
+        ("onDecide", h.on_decide is .Some(_)), ("onDecideBatch", h.on_decide_batch is .Some(_))
+    ]
+    let names: Vec<str> = [x.0.clone() for x in has if x.1]
+    "{\"name\":${std.json.encode(name)},\"hooks\":${std.json.encode(names)}}"
+}
+
+/// Answer [[MODE_ABOUT]] with one text of [[Hooks.about]] for every behavior.
+pub fn tell_about(l: Lent, behaviors: [str]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..behaviors.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(behaviors[i])
+    }
+    out.push_str("]")
+    let take = l.take
+    if take(l.desk, [], out.view_of()) { 1i64 } else { -1i64 }
 }

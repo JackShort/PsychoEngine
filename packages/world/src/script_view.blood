@@ -1,0 +1,339 @@
+/// What scripts see of the world in a tick, as rows that they read in place.
+namespace world
+
+// --- Words
+
+/// All names of a game, each once. The rows for scripts hold their numbers.
+pub struct Words {
+    texts: std.bytes.Bytes
+    spans: Vec<pe.Span>
+    /// A hash table with the number of a word and 1, or 0. Its size is a power of two.
+    index: Vec<u32>
+    /// The number of the actor with that name and 1, or 0.
+    holders: Vec<u32>
+}
+
+pub fn Words.new() -> Words { Words { texts: std.bytes.Bytes.new(), spans: [], index: Vec.filled<u32>(256u64, 0u32), holders: [] } }
+pub fn Words.len(w: Words) -> u64 { w.spans.len() }
+
+priv fn Words.slot(w: Words, b: [u8]) -> u64 {
+    let last = w.index.len() - 1u64
+    let at = pe.hash_text(b) & last
+    while w.index[at] != 0u32 {
+        let s = w.spans[(w.index[at] - 1u32).to_u64()]
+        if w.texts.view_of()[s.from.to_u64()..s.to.to_u64()] == b { break }
+        at = (at + 1u64) & last
+    }
+    at
+}
+
+/// The number of a word. A new one gets the next number.
+pub fn Words.add(mut w: Words, text: str) -> u32 {
+    if (w.spans.len() + 1u64) * 2u64 > w.index.len() {
+        w.index = Vec.filled<u32>(w.index.len() * 2u64, 0u32)
+        for i in 0u64..w.spans.len() {
+            let s = w.spans[i]
+            let at = w.slot(w.texts.view_of()[s.from.to_u64()..s.to.to_u64()])
+            w.index[at] = i.to_u32() + 1u32
+        }
+    }
+    let at = w.slot(text)
+    if w.index[at] != 0u32 { return w.index[at] - 1u32 }
+    let from = w.texts.len().to_u32()
+    w.texts.push_str(text)
+    w.spans.push(pe.Span { from, to: w.texts.len().to_u32() })
+    w.holders.push(0u32)
+    w.index[at] = w.spans.len().to_u32()
+    w.spans.len().to_u32() - 1u32
+}
+
+pub fn Words.text(w: Words, word: u32) -> str {
+    if word.to_u64() >= w.spans.len() { return "" }
+    let s = w.spans[word.to_u64()]
+    std.text.from_utf8_lossy(w.texts.view_of()[s.from.to_u64()..s.to.to_u64()])
+}
+
+/// Forget all words from a number on.
+pub fn Words.cut(mut w: Words, keep: u64) {
+    // The last one that came in found its slot when all others were there, so going back in that order
+    // leaves every search as it was.
+    while w.spans.len() > keep {
+        let i = w.spans.len() - 1u64
+        let s = w.spans[i]
+        let at = w.slot(w.texts.view_of()[s.from.to_u64()..s.to.to_u64()])
+        w.index[at] = 0u32
+        w.texts.truncate(s.from.to_u64())
+        w.spans.truncate(i)
+        w.holders.truncate(i)
+    }
+}
+
+// --- What the world shows
+
+/// Two bodies that touch, by the numbers of their actors.
+@derive(Copy)
+pub struct SeenContact {
+    /// [[pe.NONE]] if it is no actor of the game. `other_a` has its name then.
+    pub a: u32
+    pub b: u32
+    pub other_a: u32
+    pub other_b: u32
+    pub phase: u32
+    pub sensor: bool
+    pub point: [f32; 3]
+    /// From `b` toward `a`, as the physics reports it.
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub impulse: f32
+    pub tangent_impulse: f32
+    pub closing_speed: f32
+    pub tangent_speed: f32
+    pub layer_a: u32
+    pub layer_b: u32
+    pub part_a: u32
+    pub part_b: u32
+    pub surface_a: u32
+    pub surface_b: u32
+}
+
+/// A control and what a player does with it.
+pub struct SeenControl {
+    pub name: str
+    pub seat: u32
+    pub value: f32
+    pub subtick: f32
+    /// [[pe.CONTROL_HELD]] and so on.
+    pub flags: u32
+}
+
+/// A value as JSON: `area` is one of [[pe.VALUE_WEATHER]] and so on, and `key` its name if there are several.
+pub struct SeenValue {
+    pub area: u32
+    pub key: str
+    pub data: str
+}
+
+/// A row of JSON that belongs to an actor.
+pub struct SeenRow {
+    pub actor: u32
+    pub data: str
+}
+
+/// The world from before a tick, as it is filled in for the scripts. It stays with whoever fills it, so
+/// the lists keep their room, and the rows of what does not move need no writing.
+pub struct ScriptSeen {
+    pub tick: u32
+    pub seat: u32
+    /// By the numbers of the actors, with a row for every one of them.
+    pub poses: Vec<pe.Pose>
+    pub bodies: Vec<pe.Body>
+    pub looks: Vec<pe.Look>
+    /// Which actors have a body, a light or an emitter now, by the bits of [[pe.ACTOR_BODY]].
+    pub parts: Vec<u32>
+    /// Whether an actor moves: its body does, or something put it elsewhere in the tick before.
+    pub stirs: Vec<bool>
+    pub contacts: Vec<SeenContact>
+    pub controls: Vec<SeenControl>
+    pub values: Vec<SeenValue>
+    /// The markers that the clips of actors passed. Those of an actor stand together.
+    pub markers: Vec<SeenRow>
+    /// What the persons know, one row for each.
+    pub people: Vec<SeenRow>
+    /// The actors whose persons have to decide.
+    pub deciding: Vec<u32>
+}
+
+/// Rows for all actors of a plan, each where the project puts it.
+pub fn ScriptSeen.of(plan: ScriptPlan) -> ScriptSeen {
+    let s = ScriptSeen {
+        tick: 0u32, seat: 0u32, poses: [], bodies: [], looks: [], parts: [], stirs: Vec.filled<bool>(plan.actors.len(), false)
+        contacts: [], controls: [], values: [], markers: [], people: [], deciding: []
+    }
+    for a in plan.actors {
+        s.poses.push(a.pose)
+        let body = pe.Body.none()
+        body.velocity = a.velocity
+        body.angular_velocity = a.angular_velocity
+        body.enabled = a.body && a.pool.len() == 0u64
+        s.bodies.push(body)
+        let look = pe.Look.default()
+        look.visible = a.visible && a.pool.len() == 0u64
+        s.looks.push(look)
+        s.parts.push((if a.body { pe.ACTOR_BODY } else { 0u32 }) | (if a.light { pe.ACTOR_LIGHT } else { 0u32 }) | (if a.emitter { pe.ACTOR_EMITTER } else { 0u32 }))
+    }
+    s
+}
+
+// --- The rows
+
+/// A method of a plugin that scripts may call.
+pub struct ScriptMethod {
+    pub plugin: str
+    pub name: str
+    pub command: bool
+}
+
+/// The rows that are lent to scripts, besides those of [[ScriptSeen]].
+pub struct ScriptView {
+    words: Words
+    /// The words from here on are of one tick only.
+    lasting: u64
+    actors: Vec<pe.ActorRow>
+    /// First what never changes, then what changes when actors come and go, then what is of one tick only.
+    links: Vec<u32>
+    links_fixed: u64
+    links_kept: u64
+    order: Vec<u32>
+    pools: Vec<pe.PoolRow>
+    methods: Vec<pe.MethodRow>
+    /// The names of the bindings and their owners, by number.
+    owner_words: Vec<(u32, u32)>
+    /// What a behavior may read, by its number. The first one is the world script.
+    readable: Vec<(u32, pe.Span)>
+    /// Actors came or went, or a component did.
+    stale: bool
+    owners: Vec<pe.OwnerRow>
+    due: Vec<pe.Timer>
+    messages: Vec<pe.Message>
+    contacts: Vec<pe.Contact>
+    values: Vec<pe.ValueRow>
+    /// How many of the values behaviors see as well.
+    shared: u64
+    notes: Vec<pe.ValueRow>
+    controls: Vec<pe.ControlRow>
+    data: std.bytes.Bytes
+}
+
+pub fn ScriptView.new(plan: ScriptPlan, methods: Vec<ScriptMethod>) -> ScriptView {
+    let v = ScriptView {
+        words: Words.new(), lasting: 0u64, actors: [], links: [], links_fixed: 0u64, links_kept: 0u64, order: [], pools: [], methods: [], owner_words: [], readable: []
+        stale: true, owners: [], due: [], messages: [], contacts: [], values: [], shared: 0u64, notes: [], controls: [], data: std.bytes.Bytes.new()
+    }
+    let _ = v.words.add("world")
+    for a in plan.actors {
+        let _ = v.words.add(a.id)
+    }
+    for i in 0u64..plan.actors.len() {
+        let a = plan.actors[i]
+        let name = v.words.add(a.id)
+        v.words.holders[name.to_u64()] = i.to_u32() + 1u32
+        let tags = v.links_of([v.words.add(t) for t in a.tags])
+        let children = v.links_of(plan.children[i])
+        v.actors.push(pe.ActorRow {
+            name, label: v.words.add(a.name), generation: 0u32, flags: 0u32, parent: plan.parents[i]
+            pool: if a.pool.len() == 0u64 { pe.NONE } else { v.words.add(a.pool) }
+            layer: if a.body { a.layer } else { 0u32 }, tags, children, components: pe.Span.empty()
+        })
+    }
+    for b in plan.bindings { v.owner_words.push((v.words.add(b.owner), v.words.add(b.key))) }
+    let all = v.links_of([v.words.add(k) for k in plan.config.components.keys_view()])
+    v.readable.push((511u32, all))
+    for m in plan.config.modules {
+        let bits = 0u32
+        let declared: Vec<u32> = []
+        for k in m.read { if is_builtin(k) { bits |= pe.component_bit(k) } else { declared.push(v.words.add(k)) } }
+        let span = v.links_of(declared)
+        v.readable.push((bits, span))
+    }
+    for m in methods { v.methods.push(pe.MethodRow { plugin: v.words.add(m.plugin), name: v.words.add(m.name), command: m.command }) }
+    for k in plan.pools.keys_view() { v.pools.push(pe.PoolRow { name: v.words.add(k), free: pe.Span.empty() }) }
+    for k in plan.config.events.keys_view() { let _ = v.words.add(k) }
+    v.links_fixed = v.links.len()
+    v.links_kept = v.links_fixed
+    v.lasting = v.words.len()
+    v
+}
+
+priv fn ScriptView.links_of(mut v: ScriptView, list: [u32]) -> pe.Span {
+    let from = v.links.len().to_u32()
+    for x in list { v.links.push(x) }
+    pe.Span { from, to: v.links.len().to_u32() }
+}
+
+/// The number of a word that stays for the whole game, such as the name of a clip or of a surface.
+pub fn ScriptView.lasting_word(mut v: ScriptView, text: str) -> u32 {
+    let w = v.words.add(text)
+    v.lasting = std.num.max(v.lasting, v.words.len())
+    w
+}
+
+/// The rows of the actors and pools after some came, went or changed their components.
+fn ScriptView.refresh(mut v: ScriptView, plan: ScriptPlan, store: ScriptStore) {
+    if !v.stale { return }
+    v.stale = false
+    v.links.truncate(v.links_fixed)
+    v.order.clear()
+    for a in plan.order {
+        let i = a.to_u64()
+        let own = plan.actors[i]
+        let seen = store.live[i] && (own.receive || own.bindings.len() > 0u64)
+        v.actors[i].generation = store.generations[i]
+        v.actors[i].flags = (if store.live[i] { pe.ACTOR_LIVE } else { 0u32 }) | (if seen { pe.ACTOR_SEEN } else { 0u32 })
+        if seen { v.order.push(a) }
+        let held: Vec<u32> = []
+        if store.live[i] { for k in store.components[i].keys_view() { held.push(v.words.add(k)) } }
+        v.actors[i].components = v.links_of(held)
+    }
+    let p = 0u64
+    for i in 0u64..plan.pools.len() {
+        if plan.pools.val_at_view(i) is .Some(slots) {
+            let free: Vec<u32> = []
+            for a in slots { if !store.live[a.to_u64()] { free.push(a) } }
+            v.pools[p].free = v.links_of(free)
+            p += 1u64
+        }
+    }
+    v.links_kept = v.links.len()
+}
+
+/// Forget the rows of the tick before.
+fn ScriptView.begin(mut v: ScriptView, plan: ScriptPlan, store: ScriptStore, seen: ScriptSeen) {
+    v.words.cut(v.lasting)
+    v.links.truncate(v.links_kept)
+    v.refresh(plan, store)
+    v.data.clear()
+    v.owners.clear()
+    v.due.clear()
+    v.messages.clear()
+    v.contacts.clear()
+    v.values.clear()
+    v.notes.clear()
+    v.controls.clear()
+    let bits = pe.ACTOR_BODY | pe.ACTOR_LIGHT | pe.ACTOR_EMITTER
+    for a in v.order {
+        let i = a.to_u64()
+        v.actors[i].flags = (v.actors[i].flags & (pe.ACTOR_LIVE | pe.ACTOR_SEEN)) | (seen.parts[i] & bits)
+    }
+    for c in seen.controls { v.controls.push(pe.ControlRow { name: v.words.add(c.name), seat: c.seat, value: c.value, subtick: c.subtick, flags: c.flags }) }
+    for others in [false, true] {
+        for x in seen.values {
+            if seen_by_all(x.area) == others { continue }
+            let key = if x.key.len() == 0u64 { pe.NONE } else { v.words.add(x.key) }
+            v.values.push(pe.ValueRow { area: x.area, key, data: v.keep(x.data) })
+        }
+        if !others { v.shared = v.values.len() }
+    }
+}
+
+/// Whether behaviors get a value too, and not only the world script.
+priv fn seen_by_all(area: u32) -> bool {
+    area == pe.VALUE_WEATHER || area == pe.VALUE_LEVEL || area == pe.VALUE_SOUND_PARAMETERS || area == pe.VALUE_SOUND_CURSORS
+        || area == pe.VALUE_JOINTS || area == pe.VALUE_SEQUENCE
+}
+
+fn ScriptView.keep(mut v: ScriptView, text: [u8]) -> pe.Span {
+    let from = v.data.len().to_u32()
+    v.data.push_bytes(text)
+    pe.Span { from, to: v.data.len().to_u32() }
+}
+
+/// The view for one call. It must not outlive the lists that it shows.
+fn ScriptView.lend(v: ScriptView, seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64, ask: fn(u64, u32, [u8], mut [u8]) -> i64, take: fn(u64, [pe.CommandRow], [u8]) -> bool) -> pe.Lent {
+    pe.Lent {
+        call, shape: pe.shape(), texts: v.words.texts.view_of(), words: v.words.spans, index: v.words.index, holders: v.words.holders
+        actors: v.actors, poses: seen.poses, bodies: seen.bodies, looks: seen.looks, links: v.links, order: v.order
+        owners: v.owners[owners.from.to_u64()..owners.to.to_u64()], due: v.due, messages: v.messages, contacts: v.contacts
+        values: v.values[0u64..(if call.module == 0u32 { v.values.len() } else { v.shared })], notes: v.notes
+        controls: v.controls, pools: v.pools, methods: v.methods, data: v.data.view_of(), desk, ask, take
+    }
+}

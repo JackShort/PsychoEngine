@@ -37,6 +37,8 @@ pub struct Frame {
     /// How many free actors of each pool went out.
     priv taken: Vec<u32>
     priv calls: u32
+    /// Where in the script every command was made.
+    priv sites: Vec<std.Site>
     /// The step of the world script runs, so its own answer can be written.
     priv answering: bool
     /// How many queries with a box there were, and the table for the next ones.
@@ -51,7 +53,7 @@ pub fn Frame.open(move l: Lent, move streams: Vec<Vec<Stream>>) -> Frame {
     Frame {
         tick: l.call.tick, seat: l.call.seat, seed: l.call.seed, dt: 1.0f32 / 60.0f32, l, at: 0u32
         rows: [], data: std.bytes.Bytes.new(), streams, counts: Vec.filled<u32>(n, 0u32), made: []
-        taken: Vec.filled<u32>(l.pools.len(), 0u32), calls: 0u32, answering: false, boxes: 0u32, places: .None, fault: ""
+        taken: Vec.filled<u32>(l.pools.len(), 0u32), calls: 0u32, sites: [], answering: false, boxes: 0u32, places: .None, fault: ""
     }
 }
 
@@ -409,7 +411,7 @@ pub fn Frame.markers(f: Frame) -> Vec<Note> { f.notes(f.l.owners[f.at.to_u64()].
 /// What a running sequence did in this tick.
 pub fn Frame.sequence_events(f: Frame) -> Vec<Note> { f.notes(f.l.call.sequence) }
 fn Lent.note_at(l: Lent, i: u64) -> Note {
-    let d = l.values[i].data
+    let d = l.notes[i].data
     Note { data: Span { from: d.from, to: d.to } }
 }
 fn Frame.notes(f: Frame, s: Span) -> Vec<Note> {
@@ -426,7 +428,7 @@ pub fn Frame.result_text(f: Frame, key: str) -> Option<str> {
     if w == NONE { return .None }
     let s = f.l.owners[f.at.to_u64()].results
     for i in s.from.to_u64()..s.to.to_u64() {
-        if f.l.values[i].key == w { break .Some(f.l.data_text(f.l.values[i].data)) }
+        if f.l.notes[i].key == w { break .Some(f.l.data_text(f.l.notes[i].data)) }
     } else { .None }
 }
 pub fn Frame.has_result(f: Frame, key: str) -> bool { f.result_text(key) is .Some(_) }
@@ -458,7 +460,7 @@ pub fn Frame.npc<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T>
     let o = f.l.owners[f.at.to_u64()]
     if o.actor == NONE { return f.value<T>(site, VALUE_NPC, NONE, "npc") }
     if o.npc == NONE { return .None }
-    f.decoded<T>(site, f.l.data_text(f.l.values[o.npc.to_u64()].data), "npc")
+    f.decoded<T>(site, f.l.data_text(f.l.notes[o.npc.to_u64()].data), "npc")
 }
 pub fn Frame.progress<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> { f.value<T>(site, VALUE_PROGRESS, NONE, "progress") }
 pub fn Frame.params<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> { f.value<T>(site, VALUE_PARAMS, NONE, "params") }
@@ -539,10 +541,24 @@ pub fn Frame.draw_from(mut f: Frame, name: str, @caller site: std.Site) -> f64 {
     let entropy = f.l.owners[own].entropy
     let n = f.streams[own].len()
     let k = for i in 0u64..n { if f.streams[own][i].name == name { break i } } else { n }
+    if k == n && (n >= 32u64 || !good_name(name)) {
+        f.note(site, "invalid stream name or count")
+        return 0.0
+    }
     let v = if k < n { f.streams[own][k].value.to_u64() } else { first_draw(entropy, name) }
     v = ((if v == 0u64 { 1u64 } else { v }) * 48271u64) % 2147483647u64
     if k < n { f.streams[own][k].value = v.to_u32() } else { f.streams[own].push(Stream { name: name.clone(), value: v.to_u32() }) }
     v.to_f64() / 2147483647.0
+}
+
+/// A name of letters, digits, `_`, `-` and `.` that does not start with a sign.
+priv fn good_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() > 64u64 || b[0] == 45u8 || b[0] == 46u8 { return false }
+    for c in b {
+        let good = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8 || c == 46u8
+        if !good { break false }
+    } else { true }
 }
 
 /// Where a stream begins: the entropy of its owner, mixed with its name.

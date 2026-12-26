@@ -1,0 +1,346 @@
+/// What lasts of a game's scripts from tick to tick, besides the states, which stay inside the scripts:
+/// who is in the world, the components that scripts give to actors, timers, messages on their way and answers.
+namespace world
+
+/// The world script, as an owner of timers and messages. The owner of binding `i` is `i + 1`.
+pub const OWNER_WORLD: u32 = 0u32
+
+pub struct KeptTimer {
+    pub owner: u32
+    pub key: str
+    pub due: u32
+    pub interval: u32
+    /// As JSON.
+    pub data: str
+}
+
+pub struct KeptMessage {
+    pub tick: u32
+    pub sequence: u32
+    pub source: u32
+    /// The actor that sent it, or none if it was the world.
+    pub sender: pe.Id
+    pub target: u32
+    pub name: str
+    pub data: str
+}
+
+/// The answer to a request.
+pub struct KeptResult {
+    pub owner: u32
+    pub key: str
+    pub data: str
+}
+
+/// An instance of a behavior while its actor is in the world.
+@derive(Copy, Eq, Show)
+pub struct InstanceRow {
+    pub version: u32
+    pub enabled: bool
+    pub started: bool
+    pub active: bool
+}
+
+pub struct ScriptStore {
+    pub version: u32
+    /// Which life of every actor this is, or which one was the last. Pooled ones start at 0.
+    pub generations: Vec<u32>
+    pub live: Vec<bool>
+    /// The declared components of every actor, as JSON.
+    pub components: Vec<pe_codec.SortedMap<str>>
+    pub instances: Vec<InstanceRow>
+    /// By owner and key.
+    pub timers: Vec<KeptTimer>
+    pub queue: Vec<KeptMessage>
+    /// Those of an owner stand together.
+    pub results: Vec<KeptResult>
+    pub serial: u32
+}
+
+pub fn ScriptStore.empty() -> ScriptStore {
+    ScriptStore { version: 0u32, generations: [], live: [], components: [], instances: [], timers: [], queue: [], results: [], serial: 0u32 }
+}
+
+/// The start of a game. What waits in a pool is not in the world.
+pub fn ScriptStore.start(plan: ScriptPlan) -> ScriptStore {
+    let s = ScriptStore.empty()
+    s.version = plan.config.version
+    for i in 0u64..plan.actors.len() {
+        let waits = plan.actors[i].pool.len() > 0u64 || plan.root_of[i] != pe.NONE
+        s.generations.push(if waits { 0u32 } else { 1u32 })
+        s.live.push(!waits)
+        s.components.push(pe_codec.SortedMap.new<str>())
+    }
+    for b in plan.bindings { s.instances.push(first_row(plan, b)) }
+    for i in 0u64..plan.actors.len() { if s.live[i] { s.settle(plan, i.to_u32()) } }
+    s
+}
+
+priv fn first_row(plan: ScriptPlan, b: PlannedBinding) -> InstanceRow {
+    InstanceRow { version: plan.config.modules[b.module.to_u64() - 1u64].version, enabled: !b.disabled, started: false, active: false }
+}
+
+/// Give an actor what the project says it has at the start of its life.
+pub fn ScriptStore.settle(mut s: ScriptStore, plan: ScriptPlan, actor: u32) {
+    let i = actor.to_u64()
+    let held = pe_codec.SortedMap.new<str>()
+    let given = plan.actors[i].components
+    for k in 0u64..given.len() {
+        if given.key_at(k) is .Some(name) && given.val_at_view(k) is .Some(v) { let _ = held.insert(name.to_owned(), json_text(v)) }
+    }
+    s.components[i] = move held
+    let own = plan.own[i]
+    for b in own.from.to_u64()..own.to.to_u64() { s.instances[b] = first_row(plan, plan.bindings[b]) }
+}
+
+pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore {
+    ScriptStore {
+        version: s.version, generations: s.generations.clone(), live: s.live.clone(), components: [c.clone_map() for c in s.components]
+        instances: s.instances.clone()
+        timers: [KeptTimer { owner: t.owner, key: t.key.clone(), due: t.due, interval: t.interval, data: t.data.clone() } for t in s.timers]
+        queue: [
+            KeptMessage { tick: m.tick, sequence: m.sequence, source: m.source, sender: m.sender, target: m.target, name: m.name.clone(), data: m.data.clone() }
+            for m in s.queue
+        ]
+        results: [KeptResult { owner: r.owner, key: r.key.clone(), data: r.data.clone() } for r in s.results]
+        serial: s.serial
+    }
+}
+
+/// The actor with that id, or why it is not there.
+pub fn ScriptStore.resolve(s: ScriptStore, plan: ScriptPlan, id: pe.Id) -> Result<u32, str> {
+    let i = id.index.to_u64()
+    if i < s.live.len() && s.live[i] && s.generations[i] == id.generation { return .Ok(id.index) }
+    let name = if i < plan.actors.len() { plan.actors[i].id.clone() } else { "none" }
+    .Err("stale_reference ${name}#${id.generation} in ${plan.world}")
+}
+
+pub fn ScriptStore.id_of(s: ScriptStore, actor: u32) -> pe.Id { pe.Id { index: actor, generation: s.generations[actor.to_u64()] } }
+
+/// `actor/binding`, or `world`.
+pub fn ScriptPlan.owner_name(p: ScriptPlan, owner: u32) -> str {
+    if owner == OWNER_WORLD { "world" } else { p.bindings[owner.to_u64() - 1u64].owner.clone() }
+}
+pub fn ScriptPlan.owner_named(p: ScriptPlan, name: str) -> Option<u32> {
+    if name == "world" { return .Some(OWNER_WORLD) }
+    for i in 0u64..p.bindings.len() { if p.bindings[i].owner == name { break .Some(i.to_u32() + 1u32) } } else { .None }
+}
+/// The actor of an owner, or [[pe.NONE]] for the world.
+pub fn ScriptPlan.owner_actor(p: ScriptPlan, owner: u32) -> u32 {
+    if owner == OWNER_WORLD { pe.NONE } else { p.bindings[owner.to_u64() - 1u64].actor }
+}
+
+// --- Timers
+
+/// Where a timer stands or would stand.
+priv fn ScriptStore.timer_place(s: ScriptStore, owner: u32, key: str) -> (bool, u64) {
+    let lo = 0u64
+    let hi = s.timers.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let t = s.timers[mid]
+        let c = if t.owner != owner { t.owner.cmp(owner) } else { pe_codec.cmp_str_bytes(t.key, key) }
+        match c {
+            .Equal => { return (true, mid) }
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    (false, lo)
+}
+
+pub fn ScriptStore.set_timer(mut s: ScriptStore, move t: KeptTimer) {
+    let (there, at) = s.timer_place(t.owner, t.key)
+    if there {
+        s.timers[at] = move t
+        return
+    }
+    s.timers.push(move t)
+    let i = s.timers.len() - 1u64
+    while i > at {
+        s.timers.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+pub fn ScriptStore.drop_timer(mut s: ScriptStore, owner: u32, key: str) -> bool {
+    let (there, at) = s.timer_place(owner, key)
+    if !there { return false }
+    let i = at
+    while i + 1u64 < s.timers.len() {
+        s.timers.swap(i, i + 1u64)
+        i += 1u64
+    }
+    s.timers.truncate(s.timers.len() - 1u64)
+    true
+}
+
+/// Take an actor out of the world, with its timers and the messages to it.
+pub fn ScriptStore.retire(mut s: ScriptStore, plan: ScriptPlan, actor: u32) {
+    let own = plan.own[actor.to_u64()]
+    // Owners count from 1.
+    let from = own.from + 1u32
+    let to = own.to + 1u32
+    s.live[actor.to_u64()] = false
+    s.components[actor.to_u64()] = pe_codec.SortedMap.new<str>()
+    if from == to { return }
+    let timers = std.mem.take(mut s.timers)
+    for t in move timers { if t.owner < from || t.owner >= to { s.timers.push(t.clone()) } }
+    let queue = std.mem.take(mut s.queue)
+    for m in move queue { if m.target < from || m.target >= to { s.queue.push(m.clone()) } }
+}
+
+// --- As text
+
+/// What lasts, as JSON in the form of a save. `states` has the state and the streams of every instance in the
+/// world, by its number.
+pub fn ScriptStore.write(s: ScriptStore, plan: ScriptPlan, states: [(str, str)], streams: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":${s.version},\"members\":{")
+    let first = true
+    for a in plan.order {
+        let i = a.to_u64()
+        if !s.live[i] { continue }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("${std.json.encode(plan.actors[i].id)}:{\"handle\":")
+        write_handle(plan, s.id_of(a), mut out)
+        out.push_str(",\"components\":{")
+        let held = s.components[i]
+        for k in 0u64..held.len() {
+            if k > 0u64 { out.push_str(",") }
+            if held.key_at(k) is .Some(name) && held.val_at_view(k) is .Some(v) { out.push_str("${std.json.encode(name.to_owned())}:${v}") }
+        }
+        out.push_str("},\"bindings\":{")
+        let own = plan.own[i]
+        for b in own.from.to_u64()..own.to.to_u64() {
+            if b > own.from.to_u64() { out.push_str(",") }
+            let r = s.instances[b]
+            let p = plan.bindings[b]
+            out.push_str("${std.json.encode(p.key)}:{\"module\":${std.json.encode(plan.config.modules[p.module.to_u64() - 1u64].name)}")
+            out.push_str(",\"version\":${r.version},\"state\":")
+            out.push_str(states[b].0)
+            out.push_str(",\"enabled\":${r.enabled},\"streams\":")
+            out.push_str(states[b].1)
+            out.push_str(",\"started\":${r.started},\"active\":${r.active},\"reload\":null}")
+        }
+        out.push_str("}}")
+    }
+    out.push_str("},\"generations\":{")
+    for k in 0u64..plan.order.len() {
+        let i = plan.order[k].to_u64()
+        if k > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(plan.actors[i].id)}:${s.generations[i]}")
+    }
+    out.push_str("},\"timers\":[")
+    for k in 0u64..s.timers.len() {
+        let t = s.timers[k]
+        if k > 0u64 { out.push_str(",") }
+        out.push_str("{\"owner\":${std.json.encode(plan.owner_name(t.owner))},\"key\":${std.json.encode(t.key)},\"due\":${t.due},\"interval\":${t.interval},\"data\":")
+        out.push_str(t.data)
+        out.push_str("}")
+    }
+    out.push_str("],\"queue\":[")
+    for k in 0u64..s.queue.len() {
+        let m = s.queue[k]
+        if k > 0u64 { out.push_str(",") }
+        out.push_str("{\"tick\":${m.tick},\"sequence\":${m.sequence},\"source\":${std.json.encode(plan.owner_name(m.source))},\"sender\":")
+        if m.sender.is_none() { out.push_str("null") } else { write_handle(plan, m.sender, mut out) }
+        out.push_str(",\"target\":${std.json.encode(plan.owner_name(m.target))},\"name\":${std.json.encode(m.name)},\"data\":")
+        out.push_str(m.data)
+        out.push_str("}")
+    }
+    out.push_str("],\"streams\":")
+    out.push_str(streams)
+    out.push_str(",\"results\":[")
+    for k in 0u64..s.results.len() {
+        let r = s.results[k]
+        if k > 0u64 { out.push_str(",") }
+        out.push_str("{\"owner\":${std.json.encode(plan.owner_name(r.owner))},\"key\":${std.json.encode(r.key)},\"data\":")
+        out.push_str(r.data)
+        out.push_str("}")
+    }
+    out.push_str("],\"serial\":${s.serial}}")
+}
+
+/// An actor as the log and a save name it.
+pub fn write_handle(plan: ScriptPlan, id: pe.Id, mut out: std.bytes.Bytes) {
+    out.push_str("{\"world\":${std.json.encode(plan.world)},\"id\":${std.json.encode(plan.actors[id.index.to_u64()].id)},\"generation\":${id.generation}}")
+}
+
+/// What a save holds: the store, and the state and the streams of every instance in the world.
+pub struct SavedScripts {
+    pub store: ScriptStore
+    pub states: Vec<(str, str)>
+    pub streams: str
+}
+
+/// Read what [[ScriptStore.write]] wrote.
+pub fn ScriptStore.read(plan: ScriptPlan, move v: std.json.Value) -> Result<SavedScripts, str> {
+    let s = ScriptStore.start(plan)
+    let states: Vec<(str, str)> = [("", "") for _ in 0u64..plan.bindings.len()]
+    for i in 0u64..s.live.len() { s.live[i] = false }
+    let issues: Vec<Issue> = []
+    let streams = "{}"
+    let wrong = ""
+    if Fields.of(move v, "scripts", mut issues) is .Some(open) {
+        let f = move open
+        s.version = f.count("version", 1u32)
+        s.serial = f.count("serial", 0u32)
+        for g in f.members("generations") {
+            let .Some(i) = plan.names.get_cloned(g.0) else { wrong = "the save has the actor ${g.0}, which the game does not have"; continue }
+            s.generations[i.to_u64()] = (g.1.as_u64() ?? 0u64).to_u32()
+        }
+        for m in f.members("members") {
+            let .Some(i) = plan.names.get_cloned(m.0) else { wrong = "the save has the actor ${m.0}, which the game does not have"; continue }
+            s.live[i.to_u64()] = true
+            if read_member(plan, i, m.1, mut s, mut states) is .Some(e) { wrong = move e }
+        }
+        for t in f.list("timers") {
+            let .Some(owner) = plan.owner_named(text_in(t, "owner")) else { wrong = "a timer of an unknown owner"; continue }
+            s.timers.push(KeptTimer { owner, key: text_in(t, "key"), due: count_in(t, "due"), interval: count_in(t, "interval"), data: raw_in(t, "data") })
+        }
+        for m in f.list("queue") {
+            let source = plan.owner_named(text_in(m, "source")) ?? OWNER_WORLD
+            let .Some(target) = plan.owner_named(text_in(m, "target")) else { wrong = "a message to an unknown owner"; continue }
+            let sender = pe.Id.none()
+            if m.get_view("sender") is .Some(h) && h.is_object() {
+                sender = pe.Id { index: plan.names.get_cloned(text_in(h, "id")) ?? pe.NONE, generation: count_in(h, "generation") }
+            }
+            s.queue.push(KeptMessage { tick: count_in(m, "tick"), sequence: count_in(m, "sequence"), source, sender, target, name: text_in(m, "name"), data: raw_in(m, "data") })
+        }
+        for r in f.list("results") {
+            let .Some(owner) = plan.owner_named(text_in(r, "owner")) else { wrong = "an answer for an unknown owner"; continue }
+            s.results.push(KeptResult { owner, key: text_in(r, "key"), data: raw_in(r, "data") })
+        }
+        if f.maybe("streams") is .Some(x) { streams = json_text(x) }
+        f.end([], mut issues)
+    }
+    if issues.len() > 0u64 { return .Err("${issues[0].path}: ${issues[0].message}") }
+    if wrong.len() > 0u64 { return .Err(wrong) }
+    .Ok(SavedScripts { store: move s, states, streams })
+}
+
+priv fn read_member(plan: ScriptPlan, actor: u32, v: std.json.Value, mut s: ScriptStore, mut states: Vec<(str, str)>) -> Option<str> {
+    let i = actor.to_u64()
+    let held = pe_codec.SortedMap.new<str>()
+    if v.get_view("components") is .Some(c) {
+        if json_entries(c.to_owned()) is .Some(list) { for e in list { let _ = held.insert(e.0.clone(), json_text(e.1)) } }
+    }
+    s.components[i] = move held
+    let own = plan.own[i]
+    let .Some(bindings) = v.get_view("bindings") else { return .Some("${plan.actors[i].id} has no bindings in the save") }
+    if bindings.len() != own.len() { return .Some("${plan.actors[i].id} has other bindings than in the save") }
+    for b in own.from.to_u64()..own.to.to_u64() {
+        let p = plan.bindings[b]
+        let .Some(x) = bindings.get_view(p.key) else { return .Some("${p.owner} is not in the save") }
+        if text_in(x, "module") != plan.config.modules[p.module.to_u64() - 1u64].name { return .Some("${p.owner} is another behavior in the save") }
+        s.instances[b] = InstanceRow { version: count_in(x, "version"), enabled: flag_in(x, "enabled"), started: flag_in(x, "started"), active: flag_in(x, "active") }
+        states[b] = (raw_in(x, "state"), raw_in(x, "streams"))
+    }
+    .None
+}
+
+fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+fn count_in(v: std.json.Value, name: str) -> u32 { if v.get_view(name) is .Some(x) { std.num.min(x.as_u64() ?? 0u64, 4294967295u64).to_u32() } else { 0u32 } }
+fn flag_in(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false } }
+fn raw_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.encode() } else { "null" } }

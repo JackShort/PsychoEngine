@@ -1,0 +1,80 @@
+namespace world
+
+priv fn schema_of(text: str) -> Schema {
+    let issues: Vec<Issue> = []
+    let .Ok(v) = json_parse(text) else { return Schema.of_kind("no JSON") }
+    let s = Schema.parse(move v, "save", mut issues)
+    assert issues.len() == 0u64
+    match move s {
+        .Some(x) => move x
+        .None => Schema.of_kind("none")
+    }
+}
+priv fn no_names() -> pe_codec.SortedMap<u32> { pe_codec.SortedMap.new<u32>() }
+priv fn checked(s: Schema, text: str) -> str {
+    let .Ok(v) = json_parse(text) else { return "no JSON" }
+    match s.value("save", move v, no_names()) {
+        .Ok(x) => json_text(x)
+        .Err(e) => move e
+    }
+}
+
+test "a schema fills in defaults and refuses what is out of bounds" {
+    let s = schema_of("{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"maxItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":1,\"default\":2}}}}},\"required\":[\"items\"]}")
+    assert s.definition("save", 0u32, no_names()) is .None
+    assert checked(s, "{\"items\":[{}]}") == "{\"items\":[{\"x\":2}]}"
+    assert checked(s, "{}") == "save.items: missing required property"
+    assert checked(s, "null") == "save.items: missing required property"
+    assert checked(s, "{\"items\":[{},{}]}") == "save.items: too many items"
+    assert checked(s, "{\"items\":[{\"x\":0}]}") == "save.items[0].x: expected number within declared bounds"
+    assert checked(s, "{\"items\":[],\"surprise\":5}") == "save.surprise: undeclared property"
+    assert checked(s, "{\"items\":5}") == "save.items: expected array"
+}
+
+test "every kind of value has its rule" {
+    assert checked(schema_of("{\"type\":\"integer\",\"maximum\":9}"), "9") == "9"
+    assert checked(schema_of("{\"type\":\"integer\",\"maximum\":9}"), "9.5") == "save: expected integer within declared bounds"
+    assert checked(schema_of("{\"type\":\"string\",\"maxLength\":3}"), "\"abcd\"") == "save: expected string within declared bounds"
+    assert checked(schema_of("{\"type\":\"vec3\"}"), "[1,2,3]") == "[1,2,3]"
+    assert checked(schema_of("{\"type\":\"vec3\"}"), "[1,2]") == "save: expected vec3 within declared bounds"
+    assert checked(schema_of("{\"type\":\"quat\"}"), "[0,0,0,1]") == "[0,0,0,1]"
+    assert checked(schema_of("{\"type\":\"quat\"}"), "[0,0,1,1]") == "save: expected quat within declared bounds"
+    assert checked(schema_of("{\"type\":\"boolean\",\"nullable\":true}"), "null") == "null"
+    assert checked(schema_of("{\"type\":\"string\",\"enum\":[\"idle\",\"run\"]}"), "\"walk\"") == "save: value is not in the declared enum"
+    assert checked(schema_of("{\"type\":\"number\",\"enum\":[1,2]}"), "1.0") == "1.0"
+}
+
+test "a reference by name becomes one by number" {
+    let names = no_names()
+    let _ = names.insert("door", 7u32)
+    let s = Schema.of_kind("ref")
+    let at = "x"
+    let .Ok(v) = json_parse("{\"world\":\"arena\",\"id\":\"door\",\"generation\":2}") else { assert false; return }
+    let .Ok(x) = s.value(at, move v, names) else { assert false; return }
+    assert json_text(x) == "{\"generation\":2,\"index\":7}"
+    let .Ok(w) = json_parse("{\"world\":\"arena\",\"id\":\"gone\",\"generation\":2}") else { assert false; return }
+    assert s.value(at, move w, names) is .Err(_)
+    let .Ok(z) = json_parse("{\"index\":7,\"generation\":0}") else { assert false; return }
+    assert s.value(at, move z, names) is .Err(_)
+}
+
+test "a schema that contradicts itself is refused" {
+    contradicts("{\"type\":\"object\",\"required\":[\"a\"]}", "save: unknown required property")
+    contradicts("{\"type\":\"number\",\"properties\":{\"a\":{\"type\":\"null\"}}}", "save: properties require an object schema")
+    contradicts("{\"type\":\"number\",\"maxItems\":3}", "save: items and maxItems require an array schema")
+    contradicts("{\"type\":\"number\",\"maxLength\":3}", "save: maxLength requires a string")
+    contradicts("{\"type\":\"string\",\"minimum\":3}", "save: bounds require a numeric schema")
+    contradicts("{\"type\":\"number\",\"minimum\":3,\"maximum\":2}", "save: reversed bounds")
+    contradicts("{\"type\":\"array\"}", "save: array needs items")
+    contradicts("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"thing\"}}}", "save.a: expected a supported schema type")
+    contradicts("{\"type\":\"number\",\"minimum\":3,\"default\":1}", "save: expected number within declared bounds")
+}
+priv fn contradicts(text: str, why: str) { assert (schema_of(text).definition("save", 0u32, no_names()) ?? "") == why }
+
+test "a word that a schema does not have is an issue" {
+    let issues: Vec<Issue> = []
+    let .Ok(v) = json_parse("{\"type\":\"number\",\"minimun\":3}") else { assert false; return }
+    let _ = Schema.parse(move v, "save", mut issues)
+    assert issues.len() == 1u64
+    assert issues[0].path == "save.minimun"
+}
