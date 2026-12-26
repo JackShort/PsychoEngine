@@ -110,8 +110,8 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     }
     let current = a.text("fromBuild")?;
     let build = a.text("build")?;
-    let old = Snapshot::read(db, current, false)?;
-    let next = Snapshot::read(db, build, true)?;
+    let old = Snapshot::read(db, current)?;
+    let next = Snapshot::next(db, build, &old)?;
     let mut report = compare(
         &db.root,
         &old.project,

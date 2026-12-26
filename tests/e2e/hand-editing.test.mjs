@@ -408,6 +408,38 @@ test('objects are edited by hand like an agent edits them',{timeout:700_000},asy
       await press('Escape')
     })
 
+    await t.test('a damaged file never gets into the picture',async()=>{
+      const {revision}=await pe('session.attach',{},sid),live=(await settled()).liveBuild
+      const moved=await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'set',entity:'desk-3',component:'Transform',field:'translation',value:[2,.4,-1]}]},sid)
+      const job=await pe('build.create',{revision:moved.revision,requestKey:key()},sid)
+      const {build}=(await pe('job.wait',{job:job.id,timeoutMs:120000},sid)).result
+      const apply=()=>pe('runtime.apply',{attachment,fromBuild:live,build,requestKey:key()},sid)
+      const digests=async id=>JSON.parse(await fs.readFile(path.join(builds,id,'manifest.json'))).files
+      const builds=path.join(work,'desks/.engine/builds'),[old,next]=[await digests(live),await digests(build)]
+      // The same length with one other byte. The file is a name of the one in other builds, so it is replaced.
+      const damage=async name=>{
+        const file=path.join(builds,build,'app-'+build,name),bytes=await fs.readFile(file),bad=Buffer.from(bytes)
+        bad[bad.length>>1]^=1;await fs.rm(file);await fs.writeFile(file,bad)
+        return async()=>{await fs.rm(file);await fs.writeFile(file,bytes)}
+      }
+      // What changed is read before the swap.
+      assert.notEqual(old['world.json'].sha256,next['world.json'].sha256)
+      let mend=await damage('world.json')
+      await assert.rejects(pe('runtime.preflight',{fromBuild:live,build},sid),/digest mismatch/)
+      await assert.rejects(apply(),/digest mismatch/)
+      await mend()
+      // What did not change is found when the game loads it.
+      const mesh='scenery/foundation.mesh'
+      assert.equal(old[mesh].sha256,next[mesh].sha256)
+      mend=await damage(mesh)
+      assert.equal((await pe('runtime.preflight',{fromBuild:live,build},sid)).compatible,true)
+      await assert.rejects(apply())
+      assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,live,'the last picture stays')
+      await mend()
+      await apply()
+      assert.equal((await pe('runtime.selection',{attachment},sid)).liveBuild,build)
+    })
+
   }finally{
     if(instance)await pe('runtime.close',{instance,requestKey:key()},sid).catch(()=>{})
     if(sid)await pe('session.close',{requestKey:key()},sid).catch(()=>{})

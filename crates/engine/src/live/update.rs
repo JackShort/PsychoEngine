@@ -1088,8 +1088,8 @@ fn rollback_arguments(
 pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
     let from = a.text("fromBuild")?;
     let build = a.text("build")?;
-    let old = Snapshot::read(db, from, false)?;
-    let next = Snapshot::read(db, build, true)?;
+    let old = Snapshot::read(db, from)?;
+    let next = Snapshot::next(db, build, &old)?;
     let pose_mode = a.opt("poseMode").unwrap_or("preserve");
     let plan = plan_between_with_pose(
         &db.root,
@@ -1123,8 +1123,9 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     }
     let from = a.text("fromBuild")?;
     let build = a.text("build")?;
-    let old = Snapshot::read(db, from, false)?;
-    let next = Snapshot::read(db, build, true)?;
+    let old = Snapshot::read(db, from)?;
+    let next = Snapshot::next(db, build, &old)?;
+    super::build::checked(db, &host.instance, build)?;
     let keep = a.flag("keepCollider");
     let preview = a.flag("preview");
     let pose_mode = a.opt("poseMode").unwrap_or("preserve");

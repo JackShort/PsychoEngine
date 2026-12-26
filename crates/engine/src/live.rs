@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS development_links(
     client TEXT NOT NULL REFERENCES sessions(id), access TEXT NOT NULL,
     watching TEXT, closed INTEGER
 );
+CREATE TABLE IF NOT EXISTS development_checks(
+    game TEXT NOT NULL REFERENCES development_games(id), build TEXT NOT NULL,
+    PRIMARY KEY(game,build)
+) WITHOUT ROWID;
 "#;
 struct Host {
     instance: String,
@@ -179,6 +183,9 @@ fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Re
         .stderr(fs::File::create(&log)?)
         .spawn()?;
     serde_json::to_writer(child.stdin.take().context("local host input")?, &config)?;
+    // The swaps of this game rely on every file of its first build. Reading them all takes a
+    // second in a large game, so it happens while the browser starts.
+    let files = thread::spawn(move || pack::verify_originals(&root));
     let start = Instant::now();
     loop {
         if let Some(exit) = child.try_wait()? {
@@ -193,6 +200,14 @@ fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Re
         if h.socket.exists()
             && let Ok(status) = h.request("status", &json!({}))
         {
+            let whole = files.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            if let Err(e) = whole {
+                let _ = h.request("close", &json!({}));
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.context(format!("build {} is damaged on the drive", h.build)));
+            }
+            build::checked(db, &h.instance, &h.build)?;
             thread::spawn(move || {
                 let _ = child.wait();
             });
@@ -987,6 +1002,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                     "update development_games set state='closed' where id=?",
                     [&h.instance],
                 )?;
+                sql.execute("delete from development_checks where game=?", [&h.instance])?;
                 store::event(sql, name, &s.actor, &json!({"instance":h.instance}))?;
                 Ok(json!({"instance":h.instance,"build":h.build,"closed":true}))
             });
