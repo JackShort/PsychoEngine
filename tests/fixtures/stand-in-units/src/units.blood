@@ -1,0 +1,79 @@
+/// Units that walk: every body whose ID begins with a prefix gets the same speed, and a script can ask
+/// how many there are. `packages/world/src/plugin_contract.blood` says what the names mean.
+namespace stand_in_units
+
+pub struct SimState {
+    pub prefix: str
+    /// Metres per second along X
+    pub speed: f32
+    /// How many bodies the last tick moved
+    pub walking: u32
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+/// Tells other plugins nothing.
+impl world.PluginServices for SimState {}
+
+/// The prefix and the speed come from the project, so only the count is state.
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        let out = Vec.new<u8>()
+        for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((s.walking >> shift) & 255u32).to_u8()) }
+        out
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() != 4u64 { fail pe_plugin.PluginError.RestoreFailed { reason: "the units need four bytes" } }
+        let walking = 0u32
+        for i in 0u64..4u64 { walking = walking * 256u32 + bytes[3u64 - i].to_u32() }
+        s.walking = walking
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { "stand-in-units" }
+
+    fn start(
+        _p: Sim<O>, _project: world.Project, config_json: str, _seed: u32, _terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let config = std.json.Value.parse(config_json) catch {
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "the settings are no JSON" }
+        }
+        let prefix = match config.get_view("prefix") {
+            .Some(.Str { value }) => value.clone()
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "prefix needs the beginning of the units' IDs" }
+        }
+        let written = match config.get_view("speed") { .Some(.Number { value }) => value.text.clone(), _ => "" }
+        let speed = std.num.parse_f64(written) catch {
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "speed needs a number" }
+        }
+        SimState { prefix, speed: speed.to_f32(), walking: 0u32 }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, _at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut poses: pe_codec.SortedMap<world.ActorPose>,
+    ) fails { pe_plugin.PluginError } {
+        state.walking = 0u32
+        let ids = poses.keys_view()
+        for i in 0u64..ids.len() {
+            if !ids[i].starts_with(state.prefix) { continue }
+            let .Some(now) = physics.pose(ids[i]) else { continue }
+            let next: [f32; 3] = [state.speed, now.velocity[1u64], now.velocity[2u64]]
+            if physics.apply(ids[i], .Velocity { v: next }) is .Err(why) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "${ids[i]}: ${why}" }
+            }
+            state.walking += 1u32
+        }
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        _physics: world.Physics, _poses: pe_codec.SortedMap<world.ActorPose>,
+    ) -> str fails { pe_plugin.PluginError } {
+        if method != "walking" { fail pe_plugin.PluginError.UnknownMethod { plugin: "stand-in-units", method: method.clone() } }
+        "${state.walking}"
+    }
+}

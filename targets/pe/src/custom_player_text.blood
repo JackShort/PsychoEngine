@@ -1,0 +1,287 @@
+/// The files of a player that are written and not copied (`custom_player.blood`): the workspace, the
+/// program, and the set of its plugins. `packages/world/src/plugin_contract_tests.blood` has the same
+/// set for two plugins, written by hand, and explains it.
+namespace pe
+
+pub const PLAYER_PACKAGE: str = "pe-custom-desktop"
+
+fn player_build_words(release: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("build")
+    out.push("${namespace_of(PLAYER_PACKAGE)}.main")
+    if release { out.push("--release") }
+    out.push("--fp-strict")
+    out
+}
+
+fn player_workspace(members: [str]) -> str {
+    let out = "/// Written by `pe build --custom`.\nWorkspace {\n    members: [\n"
+    for i in 0u64..members.len() { out.push("        \"${members[i]}\"\n") }
+    out.push("    ]\n}\n")
+    out
+}
+
+/// `linked` are the names of the packages with a plugin. They get no access to the computer.
+fn player_manifest(linked: [str]) -> str {
+    let out = "/// Written by `pe build --custom`.\nPackage {\n    name: \"${PLAYER_PACKAGE}\"\n"
+    out.push("    entry: \"${namespace_of(PLAYER_PACKAGE)}.main\"\n    caps: [.Env, .Fs, .Stdio]\n    deps: [\n")
+    for name in ["pe-codec", "pe-math", "pe-plugin"] { out.push("        Dep { name: \"${name}\", caps: [] }\n") }
+    out.push("        Dep { name: \"pe-project\", caps: [.Fs] }\n        Dep { name: \"world\", caps: [] }\n")
+    for i in 0u64..linked.len() { out.push("        Dep { name: \"${linked[i]}\", caps: [] }\n") }
+    out.push("    ]\n}\n")
+    out
+}
+
+/// A program that reads a project and starts its plugins. It opens no window, and says so.
+fn player_program(linked: [str]) -> str {
+    let empty = if linked.is_empty() { "world.NoPlugins {}" } else { "Linked.new()" }
+    let names = ""
+    for i in 0u64..linked.len() {
+        if i > 0u64 { names.push(",") }
+        names.push("\\\"${linked[i]}\\\"") // stands in a text of the program
+    }
+    PROGRAM_TEXT.replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
+        .replace("@PACKAGE", PLAYER_PACKAGE).replace("@LINKED", names).replace("@EMPTY", empty)
+}
+
+priv const PROGRAM_TEXT: str = r#"/// Written by `pe build --custom`: a player with the plugins that it was built with.
+namespace @NAMESPACE
+
+pub fn main() -> u8 {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
+        let what = std.sys.Env.arg(0u64) ?? ""
+        if what == "--about" || what == "--plugins" {
+            say(ABOUT)
+            return 0u8
+        }
+        if what == "--check" && std.sys.Env.arg(1u64) is .Some(folder) { return check(folder) }
+        complain("This player opens no window yet. It knows --about, and --check PROJECT, which reads a project and starts its plugins.")
+        2u8
+    }
+}
+
+priv const ABOUT: str = "{\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"linked\":[@LINKED],\"plays\":false}"
+
+/// Reads a project and starts its plugins. Answers with their states, or with everything that keeps
+/// the game from starting.
+priv fn check(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let files = match pe_project.ProjectFiles.read(folder) {
+        .Ok(found) => move found
+        .Err(faults) => {
+            for i in 0u64..faults.len() { complain("${faults[i].path}: ${faults[i].message}") }
+            return 1u8
+        }
+    }
+    match world.check_plugins(@EMPTY, pe_project.game_project(files)) {
+        .Ok(states) => {
+            say("{\"nativeStates\":${states.to_base64_json()}}")
+            0u8
+        }
+        .Err(issues) => {
+            for i in 0u64..issues.len() { complain("${issues[i].path}: ${issues[i].message}") }
+            1u8
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }
+
+priv fn complain(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("${line}\n") }
+"#
+
+/// The set of the linked plugins. A plugin is a field, and a line or an arm in each function.
+fn linked_set(linked: [str]) -> str {
+    let fields = ""
+    let nothing = ""
+    let copies = ""
+    let enter = ""
+    let start = ""
+    let run = ""
+    let states = ""
+    let ask = ""
+    let tell = ""
+    let water_there = ""
+    let water = ""
+    let air = ""
+    let joint = ""
+    let walkable = ""
+    let floor = ""
+    let lights = ""
+    for i in 0u64..linked.len() {
+        let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(linked[i])) }
+        fields.push(of("    p@I: Option<@N.SimState>\n"))
+        nothing.push(of(", p@I: .None"))
+        copies.push(of(", p@I: s.p@I.clone()"))
+        enter.push(of("        roll.enter<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, mut issues)\n"))
+        start.push(of("                @Iu64 => { s.p@I = world.start_plugin<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
+        run.push(of(RUN_ARM))
+        states.push(of("        if s.p@I is .Some(state) { out.put_state(world.WorldPlugin.id(sim@I()), state) }\n"))
+        ask.push(of(ASK_ARM))
+        tell.push(of(TELL_ARM))
+        water_there.push(of("        if s.p@I is .Some(state) && world.PluginServices.has_water(state) { return true }\n"))
+        water.push(of(first_of("water(state, point, seconds)")))
+        air.push(of(first_of("air(state, point, seconds)")))
+        joint.push(of(first_of("joint(state, entity, joint)")))
+        walkable.push(of(first_of("walkable(state, point)")))
+        floor.push(of(first_of("floor(state, from, to)")))
+        lights.push(of("                @Iu64 => { if s.p@I is .Some(state) { world.PluginServices.collect_lights(state, mut out) } }\n"))
+    }
+    let sims = ""
+    for i in 0u64..linked.len() {
+        let package = namespace_of(linked[i])
+        sims.push("\npriv fn sim${i}() -> ${package}.Sim<Linked> { ${package}.Sim {} }\n")
+    }
+    SET_TEXT.replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
+        .replace("@FIELDS", fields).replace("@NOTHING", nothing).replace("@COPIES", copies)
+        .replace("@ENTER", enter).replace("@START", start).replace("@RUN", run).replace("@STATES", states)
+        .replace("@ASK", ask).replace("@TELL", tell).replace("@SIMS", sims)
+        .replace("@HAS_WATER", water_there).replace("@WATER", water).replace("@AIR", air)
+        .replace("@JOINT", joint).replace("@WALKABLE", walkable).replace("@FLOOR", floor).replace("@LIGHTS", lights)
+}
+
+/// The arm of a service for which the first plugin that knows something answers
+priv fn first_of(call: str) -> str {
+    "                @Iu64 => { if s.p@I is .Some(state) && world.PluginServices.${call} is .Some(found) { return .Some(found) } }\n"
+}
+
+priv const RUN_ARM: str = r#"                @Iu64 => {
+                    if std.mem.replace(mut s.p@I, Option<@N.SimState>.None) is .Some(taken) {
+                        let own = move taken
+                        let done = world.run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)
+                        s.p@I = .Some(move own)
+                        done?
+                    }
+                }
+"#
+
+priv const ASK_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) && s.p@I is .Some(state) {
+            return world.ask_plugin(sim@I(), state, method, args_json, at, terrain, s, physics, poses)
+        }
+"#
+
+priv const TELL_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) {
+            if std.mem.replace(mut s.p@I, Option<@N.SimState>.None) is .Some(taken) {
+                let own = move taken
+                let answer = world.tell_plugin(sim@I(), mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+                s.p@I = .Some(move own)
+                return answer
+            }
+        }
+"#
+
+priv const SET_TEXT: str = r#"/// Written by `pe build --custom`: the plugins of this player with their states.
+namespace @NAMESPACE
+
+struct Linked {
+    order: Vec<u64>
+@FIELDS}
+
+fn Linked.new() -> Linked { Linked { order: Vec.new<u64>()@NOTHING } }
+@SIMS
+impl world.PluginServices for Linked {
+    fn has_water(s: Linked) -> bool {
+@HAS_WATER        false
+    }
+
+    fn water(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@WATER                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn air(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@AIR                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn joint(s: Linked, entity: str, joint: u32) -> Option<pe_math.Mat4> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@JOINT                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn walkable(s: Linked, point: pe_math.Vec3) -> Option<bool> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@WALKABLE                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn floor(s: Linked, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@FLOOR                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn collect_lights(s: Linked, mut out: Vec<pe_plugin.PluginLight>) {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@LIGHTS                _ => {}
+            }
+        }
+    }
+}
+
+impl world.PluginSet for Linked {
+    fn start(_empty: Linked, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<Linked, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+@ENTER        let s = Linked.new()
+        s.order = roll.order(project, mut issues)
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@START                _ => {}
+            }
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: Linked) -> Linked { Linked { order: s.order.clone()@COPIES } }
+
+    fn run(
+        mut s: Linked, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: pe_codec.SortedMap<world.ActorPose>,
+    ) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@RUN                _ => {}
+            }
+        }
+        .Ok(())
+    }
+
+    fn states(s: Linked) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+@STATES        out
+    }
+
+    fn query(
+        s: Linked, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: pe_codec.SortedMap<world.ActorPose>,
+    ) -> Result<str, str> {
+@ASK        .Err("inactive plugin ${id}")
+    }
+
+    fn command(
+        mut s: Linked, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: pe_codec.SortedMap<world.ActorPose>,
+    ) -> Result<str, str> {
+@TELL        .Err("inactive plugin ${id}")
+    }
+}
+"#
