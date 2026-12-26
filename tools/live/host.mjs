@@ -8,6 +8,7 @@ import {installLiveEdit} from './edit.mjs'
 import {installStudio} from './studio.mjs'
 import {handMath} from './hand.mjs'
 import {installHandles} from './handles.mjs'
+import {installPlacing} from './place.mjs'
 import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
@@ -143,6 +144,8 @@ function snapshotSummary(snap){
     hasDataUrl:Boolean(snap.dataUrl),
   }
 }
+
+const hand=handMath()
 
 export function createStudioBroker({
   config={},
@@ -581,6 +584,30 @@ export function createStudioBroker({
           snapshot:snapshotSummary(postSnap),
         }
       }
+      if(op==='placeable'){
+        // Models and prefabs of the project for the list, or the size of one of them.
+        const sizes=new Map()
+        const measure=async name=>{
+          const report=(await runPe('asset.inspect',{id:name}))?.asset?.settings?.report
+          if(Array.isArray(report?.min)&&Array.isArray(report?.max))sizes.set(name,{lo:report.min,hi:report.max})
+        }
+        if(req.kind==='model'){await measure(String(req.id));return {ok:true,box:sizes.get(String(req.id))??null}}
+        const {prefabs={}}=await runPe('prefab.list',{})
+        if(req.kind==='prefab'){
+          const used=new Set()
+          hand.prefabBox(prefabs,String(req.id),name=>{used.add(name)})
+          for(const name of [...used].slice(0,16))await measure(name)
+          return {ok:true,...hand.prefabBox(prefabs,String(req.id),name=>sizes.get(name))}
+        }
+        const items=[]
+        let cursor
+        do{
+          const page=await runPe('asset.list',{search:'model',limit:250,...(cursor&&{cursor})})
+          for(const row of page?.rows||[])if(row.format==='model')items.push({kind:'model',id:row.id})
+          cursor=page?.cursor
+        }while(cursor&&items.length<2000)
+        return {ok:true,items:[...items,...Object.keys(prefabs).map(id=>({kind:'prefab',id}))]}
+      }
       if(op==='standing'){
         // The ground under objects, for the page that knows it only around the origin.
         const ground={}
@@ -700,6 +727,7 @@ if(config.editable){
   await page.addInitScript(installLiveEdit,{build,revision:config.revision||null})
   await page.addInitScript({content:handSource})
   await page.addInitScript(installHandles)
+  await page.addInitScript(installPlacing)
   await page.addInitScript(installStudio)
 }
 await page.addInitScript(installUI)

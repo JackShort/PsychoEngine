@@ -116,3 +116,18 @@ test('an undo that the game cannot show stays to be tried again, and one in conf
   assert.match((await j.act({op:'undo'})).error,/^Second can't be undone: revert refused$/)
   assert.equal((await j.act({op:'undo'})).did,'Undid: First')
 })
+
+test('the list of what can be placed has the models and prefabs, and their sizes',async()=>{
+  const assets={desk:{format:'model',settings:{report:{min:[-1,0,-.5],max:[1,.8,.5]}}},tone:{format:'audio'}}
+  const broker=createStudioBroker({config:{session:'s'},getLiveState:()=>({}),setLiveState(){},runPe:async(op,a)=>{
+    if(op==='asset.list')return {rows:Object.entries(assets).map(([id,v])=>({id,format:v.format})),cursor:null}
+    if(op==='asset.inspect')return {asset:assets[a.id]}
+    if(op==='prefab.list')return {prefabs:{seat:{Transform:{scale:[1,2,1]},Visual:{kind:'model',asset:'desk'}}}}
+    throw Error('unexpected '+op)
+  }})
+  const ask=more=>broker.handleAction({op:'placeable',...more})
+  assert.deepEqual((await ask()).items,[{kind:'model',id:'desk'},{kind:'prefab',id:'seat'}])
+  assert.deepEqual((await ask({kind:'model',id:'desk'})).box,{lo:[-1,0,-.5],hi:[1,.8,.5]})
+  const seat=await ask({kind:'prefab',id:'seat'})
+  assert.deepEqual([seat.box,seat.scale],[{lo:[-1,0,-.5],hi:[1,.8,.5]},[1,2,1]])
+})

@@ -92,16 +92,12 @@ export function installHandles() {
       const all = ids.flatMap(id => scene.tree(id))
       const boxes = all.length <= 300 ? all.map(scene.corners) : ids.length <= 300 ? ids.map(id => cube(scene.around([id]))) : [cube(scene.around(ids))]
       let d = ''
-      for (const k of boxes) {
-        if (k.length !== 8) continue
-        for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) {
-          if (i & bit) continue
-          const e = H.edge(k[i], k[i | bit], c.m, c.w, c.h)
-          if (e) d += path(e.map(p => [p[0] + c.x, p[1] + c.y]))
-        }
-      }
+      for (const k of boxes) if (k.length === 8) d += edges(k, c)
       return d
     }
+    const TWELVE = [0, 1, 2, 3, 4, 5, 6, 7].flatMap(i => [1, 2, 4].filter(bit => !(i & bit)).map(bit => [i, i | bit]))
+    const edges = (k, c, pairs = TWELVE) => pairs.map(([a, b]) => H.edge(k[a], k[b], c.m, c.w, c.h)).filter(Boolean)
+      .map(e => path(e.map(p => [p[0] + c.x, p[1] + c.y]))).join('')
     const cube = b => b ? [0, 1, 2, 3, 4, 5, 6, 7].map(i => [i & 1 ? b.hi[0] : b.lo[0], i & 2 ? b.hi[1] : b.lo[1], i & 4 ? b.hi[2] : b.lo[2]]) : []
 
     function draw() {
@@ -183,6 +179,7 @@ export function installHandles() {
     }
 
     globalThis.__studioHitGizmo = e => {
+      if (placing?.takes(e)) { placing.click(e); return true }
       if (e.button !== 0 || waiting || !at) return false
       const handle = handleAt(e.clientX, e.clientY), c = camera()
       if (!handle || !c) return false
@@ -259,7 +256,7 @@ export function installHandles() {
     const told = (kind, by, ids) => H.sentence(kind, by, rowsOf(ids), ids.length === 1 && own && kind !== 'size')
 
     globalThis.__studioDragGizmo = e => {
-      if (!drag) return false
+      if (!drag) return placing?.move(e) ?? false
       const by = pulled(drag, e.clientX, e.clientY, e.ctrlKey || e.metaKey)
       if (!by) return true
       drag.by = by
@@ -339,6 +336,7 @@ export function installHandles() {
       waiting = null
       await read()
       render()
+      setTimeout(() => placing?.flush())
       if (res?.ok) {
         const held = chosen().map(id => at.rows.get(id)).filter(e => e.body && e.live && ops.some(op => op.entity === e.id))
         notify(held.length ? `${message.split(': ')[0]}. Physics holds ${held.length === 1 ? held[0].id : held.length + ' of them'} where it is until the game starts again.`
@@ -435,6 +433,7 @@ export function installHandles() {
 
     /** Takes a key while the game is paused. True if it meant something here. */
     globalThis.__studioHandKey = e => {
+      if (!e.ctrlKey && !e.metaKey && placing?.key(e)) return true
       if (e.ctrlKey || e.metaKey) {
         const c = camera()
         if (e.code === 'KeyD') { duplicate(); return true }
@@ -500,7 +499,9 @@ export function installHandles() {
     const copyBtn = mkBtn('Copy (Ctrl+D)', duplicate), removeBtn = mkBtn('Delete (Del)', remove, 'pill danger')
     copyBtn.dataset.hand = 'copy'; removeBtn.dataset.hand = 'delete'
     copyBtn.title = 'Copies stand beside the objects. Or hold Alt while you pull a handle of Move.'
-    tools.append(...modeBtns.map(b => b[1]), ownBtn, copyBtn, removeBtn, finder)
+    const placing = globalThis.__studioPlacing?.({ H, scene: () => at, shadow, svg, edit, callBroker, notify, mkBtn, camera, rayAt, edges,
+      send, choose, above: () => tools.getBoundingClientRect().top, busy: () => Boolean(waiting || !at), settle: finishSteps })
+    tools.append(...modeBtns.map(b => b[1]), ownBtn, ...(placing ? [placing.button] : []), copyBtn, removeBtn, finder)
     shadow.appendChild(tools)
 
     // The numbers of what is chosen. They stay in place while the rest of the panel is made anew.
@@ -535,7 +536,13 @@ export function installHandles() {
     panel.appendChild(note)
 
     // Escape gives a number back unchanged. Without its old value the browser would report a change.
-    globalThis.__studioLeaveField = input => {
+    globalThis.__studioFieldKey = (e, input) => {
+      if (placing?.field(e, input)) return true
+      if (e.code !== 'Escape') return false
+      leave(input)
+      return true
+    }
+    const leave = input => {
       if (input === search) return search.blur()
       if (!input?.dataset?.hand) return
       input.onchange = null
@@ -602,7 +609,7 @@ export function installHandles() {
     /** Called with each change of the editor's state. */
     function update(st) {
       if (!st.paused) {
-        if (wasPaused) { globalThis.__studioFrame.hide(); drag = null; clearTimeout(stepping?.timer); stepping = null }
+        if (wasPaused) { globalThis.__studioFrame.hide(); placing?.end(); drag = null; clearTimeout(stepping?.timer); stepping = null }
         wasPaused = false
         return render()
       }
@@ -618,12 +625,13 @@ export function installHandles() {
       render()
     }
     // The camera's matrix comes with the frames, after the state that asked for it.
-    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) draw() }
+    const follow = () => { requestAnimationFrame(follow); if (edit.view().paused) { draw(); placing?.draw() } }
     requestAnimationFrame(follow)
 
     /** For an agent that looks on: what is chosen and where on the page the handles are. */
     const state = () => ({ tool: { move: 'move', turn: 'rotate', size: 'scale' }[kindOf()], ownAxes: own, objects: chosen(),
-      busy: Boolean(waiting || reading || stepping || drag || choosing || running()),
+      busy: Boolean(waiting || reading || stepping || drag || choosing || running() || placing?.waits()),
+      placing: placing?.state() ?? null,
       handles: handles.map(h => ({ name: h.name, at: (h.tip ?? h.ring[8]).slice(0, 2).map(Math.round) })), numbers: chosen().length ? shown : null })
     /** A line for the history about another change of the same objects. */
     const say = (what, ids, to) => {

@@ -394,7 +394,7 @@ export function installLiveEdit(config = {}) {
     const ownPanel = isStudioEvent(e)
     if (isTextInput(e)) {
       if (ownPanel) e.stopImmediatePropagation()
-      if (ownPanel && e.code === 'Escape') globalThis.__studioLeaveField?.(e.composedPath()[0])
+      if (ownPanel && globalThis.__studioFieldKey?.(e, e.composedPath()[0])) e.preventDefault()
       return
     }
     if (e.code === 'Tab' || (ownPanel && ['Enter', 'Space'].includes(e.code))) { e.stopImmediatePropagation(); return }

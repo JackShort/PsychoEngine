@@ -109,6 +109,7 @@ Open the game with `editable: true` and `controls: true` and press **F1**. Click
 - **By name.** <kbd>/</kbd> goes to the **Find** box. <kbd>Enter</kbd> chooses every object whose name or ID has these words. <kbd>Ctrl</kbd>+<kbd>A</kbd> takes all that lie wholly in the picture.
 - **Copy and delete.** <kbd>Ctrl</kbd>+<kbd>D</kbd> puts copies beside the objects and chooses them. Or hold <kbd>Alt</kbd> while you let go of a handle of Move: the objects stay and copies go where you pulled. <kbd>Del</kbd> removes them. What hangs on an object is copied or removed with it.
 - **Undo and redo.** <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change made in this editor, <kbd>Ctrl</kbd>+<kbd>Y</kbd> or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> does it again. Each change is one step, however many objects it has. Later work of an agent stays. If both changed the same thing, the change is kept and a notice says why. With none of its own changes left, undo goes back through the history of the branch.
+- **Place from a list.** <kbd>P</kbd> lists the models and prefabs of the project. Choose one, and an outline of its size follows the mouse over the ground and over other objects. Its white edge is the side of +Z. Click to put it there, or hold <kbd>Shift</kbd> to put down several. <kbd>R</kbd> turns it by 15°. **Along the slope (O)** makes it lean with the surface. With the keyboard, <kbd>Down</kbd> goes from the search to the list and <kbd>Enter</kbd> puts the model in the middle of the picture.
 - **Steps.** Hold <kbd>Ctrl</kbd> (or <kbd>⌘</kbd>) while you pull to move and scale by tenths and to turn by 15°. With the arrow keys, <kbd>Shift</kbd> makes a step larger and <kbd>Alt</kbd> smaller.
 - **Numbers.** Type into the panel. They are the ones the project stores: without a parent, Y counts from the ground, and with one, everything counts from the parent.
 - **Axes.** Move and rotate use the axes of the world. **Own axes (L)** uses those of the object. Scaling always does.
@@ -120,7 +121,7 @@ If physics or a script has moved an object, its handles stand where the picture 
 
 `runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, and `hand.busy` stays true until the last change is in the picture.
 
-The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
 
 ## Studio Activity Feed, Diff & One-Click Revert
 

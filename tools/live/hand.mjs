@@ -81,7 +81,7 @@ export function handMath() {
       const q = qnorm(v.rotation ?? [0, 0, 0, 1]), scale = v.scale ?? [1, 1, 1], size = v.size ?? [1, 1, 1]
       const chain = [...above, { p: v.translation ?? [0, 0, 0], m: linear(q, scale) }]
       if (v.kind !== 'group') {
-        const pieces = next()?.pieces, own = [...chain, { p: [0, 0, 0], m: linear([0, 0, 0, 1], size) }]
+        const pieces = next(v)?.pieces, own = [...chain, { p: [0, 0, 0], m: linear([0, 0, 0, 1], size) }]
         if (pieces?.length && (v.asset || v.kind === 'model' || v.kind === 'mesh')) for (const x of pieces) reach(x.min, x.max, own)
         else reach([-0.5, v.kind === 'plane' ? 0 : -0.5, -0.5], [0.5, v.kind === 'plane' ? 0 : 0.5, 0.5], own)
       }
@@ -89,6 +89,30 @@ export function handMath() {
     }
     part(visual, [])
     return lo[0] <= hi[0] ? { lo, hi } : null
+  }
+
+  /**
+   * The box of a prefab in the space of its first object, and the turn and scale that object has.
+   * `models` gives `{lo, hi}` of a model by its name.
+   */
+  function prefabBox(prefabs, key, models) {
+    const part = (visual, at) => ({ kind: 'group', translation: at.translation, rotation: at.rotation, scale: at.scale, parts: visual })
+    const looks = c => [...(c?.Visual ? [c.Visual] : []), ...(c?.Prop?.kind === 'box' ? [{ kind: 'box', size: c.Prop.size }] : [])]
+    // Where the first object of a branch stands, and what it and the rest show in its space.
+    const branch = (node, depth) => {
+      if (!node || depth > 16) return { at: {}, parts: [] }
+      const base = node.prefab ? named(node.prefab, depth + 1) : { at: {}, parts: [] }, own = node.components?.Transform ?? {}
+      const at = { translation: node.at ?? own.translation ?? base.at.translation, rotation: node.rotation ?? own.rotation ?? base.at.rotation, scale: node.scale ?? own.scale ?? base.at.scale }
+      const below = Object.values(node.children ?? {}).map(n => branch(n, depth + 1)).map(b => part(b.parts, b.at))
+      return { at, parts: [...(looks(node.components).length ? looks(node.components) : base.parts.slice(0, base.own)), ...base.parts.slice(base.own ?? 0), ...below], own: looks(node.components).length || base.own || 0 }
+    }
+    const named = (name, depth) => {
+      const p = prefabs?.[name]
+      return branch(p?.tree ?? (p && { components: p }), depth)
+    }
+    const { at, parts } = named(key, 0)
+    const box = visualBox({ kind: 'group', parts }, v => { const m = v.asset && models(v.asset); return m && { pieces: [{ min: m.lo, max: m.hi }] } })
+    return { box, rotation: at.rotation ?? [0, 0, 0, 1], scale: at.scale ?? [1, 1, 1] }
   }
 
   /**
@@ -297,6 +321,14 @@ export function handMath() {
       if (!used.has(next)) { used.add(next); return next }
     }
   }
+  const free = (name, used, gap) => { if (used.has(name)) return nextName(name, used, gap); used.add(name); return name }
+  /** `office-chair` becomes `Office chair`. */
+  const title = id => { const t = id.replace(/[-_]+/g, ' ').trim(); return t.charAt(0).toUpperCase() + t.slice(1) }
+  /** `Placed Chair (chair-2) at X 1, Y 0, Z 2 on desk-1` */
+  const placed = (rows, places) => {
+    const [head, list] = split(naming(rows)), [{ translation, on }] = places
+    return `Placed ${head}${rows.length > 1 ? '' : ` at ${['X', 'Y', 'Z'].map((a, i) => a + ' ' + plain(translation[i])).join(', ')}${on ? ' on ' + on : ''}`}${list}`.slice(0, 300)
+  }
   /** `Copied 2 × Desk by 2 m along X: desk-1 → desk-3, desk-2 → desk-4` */
   const copied = (rows, ids, by) => {
     const [head] = split(naming(rows)), s = spread(by, ' m')
@@ -403,5 +435,5 @@ export function handMath() {
   const snap = (v, step) => step > 0 ? Math.round(v / step) * step : v
 
   return { AXES, within, add, sub, mul, dot, cross, norm, qmul, qinv, qnorm, qaxis, qrot, qbetween, toEuler, fromEuler, wrap, linear, apply,
-    scene, rowsOf, change, operations, naming, nextName, copied, deleted, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
+    scene, rowsOf, change, operations, prefabBox, naming, nextName, free, title, placed, copied, deleted, sentence, plain, tidy, project, edge, pixels, ray, along, across, snap }
 }

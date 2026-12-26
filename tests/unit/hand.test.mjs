@@ -157,6 +157,26 @@ test('copies get the next free name, and the history says from what',()=>{
   assert.equal(H.deleted(two.slice(0,1),1),'Deleted Desk 1 (desk-1) with 1 object on it')
 })
 
+test('a prefab has a box around all it brings',()=>{
+  const prefabs={crate:{Transform:{scale:[2,2,2]},Visual:{kind:'box',size:[1,1,1]}},
+    lamp:{Transform:{},Light:{lumens:100}},
+    table:{tree:{components:{Visual:{kind:'model',asset:'top'}},children:{on:{prefab:'crate',at:[0,2,0]},lamp:{prefab:'lamp',at:[9,9,9]}}}}}
+  const models=name=>name==='top'?{lo:[-1,0,-1],hi:[1,.5,1]}:null
+  const crate=H.prefabBox(prefabs,'crate',models)
+  near(crate.box.hi,[.5,.5,.5]);assert.deepEqual(crate.scale,[2,2,2])
+  const table=H.prefabBox(prefabs,'table',models)
+  near(table.box.lo,[-1,0,-1]);near(table.box.hi,[1,3,1])
+  assert.equal(H.prefabBox(prefabs,'lamp',models).box,null)
+})
+
+test('what is placed gets a free name',()=>{
+  const used=new Set(['chair'])
+  assert.equal(H.free('chair',used),'chair-2');assert.equal(H.free('desk',used),'desk')
+  assert.equal(H.title('office-chair_b'),'Office chair b')
+  assert.equal(H.placed([{id:'chair-2',name:'Chair 2'}],[{translation:[1,0,2.456],on:'desk-1'}]),'Placed Chair 2 (chair-2) at X 1, Y 0, Z 2.46 on desk-1')
+  assert.equal(H.placed([{id:'a',name:'Tree'},{id:'b',name:'Tree 2'}],[{},{}]),'Placed 2 × Tree: a, b')
+})
+
 test('a pixel, its ray and the place behind it agree',()=>{
   // A camera at [0, 2, 10] that looks along -Z, with depth running backwards as in the renderer.
   const f=1/Math.tan(.4),aspect=16/9,n=.05

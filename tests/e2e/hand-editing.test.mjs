@@ -24,6 +24,26 @@ async function pe(op,args={},session=null){
 }
 const at=(translation,more={})=>({translation,rotation:[0,0,0,1],scale:[1,1,1],...more})
 const box=(id,name,place,size,color,parent)=>({op:'create',id,name,...(parent&&{parent}),components:{Transform:at(place),Visual:{kind:'box',size,color}}})
+/** A small model for the list: a box of 0.8 by 1.1 by 0.6 m that stands on its point. */
+function chair(){
+  const lo=[-.4,0,-.3],hi=[.4,1.1,.3],faces=[]
+  for(const axis of [0,1,2])for(const side of [0,1]){
+    const [j,k]=[0,1,2].filter(i=>i!==axis),quad=[[0,0],[1,0],[1,1],[0,1]].map(([a,b])=>{const p=[];p[axis]=side?hi[axis]:lo[axis];p[j]=a?hi[j]:lo[j];p[k]=b?hi[k]:lo[k];return p})
+    const flip=(side===1)!==(axis!==1),n=[0,0,0];n[axis]=side?1:-1
+    faces.push({quad:flip?[...quad].reverse():quad,n})
+  }
+  const pos=new Float32Array(faces.flatMap(f=>f.quad.flat())),nor=new Float32Array(faces.flatMap(f=>f.quad.flatMap(()=>f.n)))
+  const idx=new Uint16Array(faces.flatMap((_,i)=>[0,1,2,0,2,3].map(v=>v+i*4)))
+  const bin=Buffer.concat([pos,nor,idx].map(a=>Buffer.from(a.buffer)))
+  const json={asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],materials:[{pbrMetallicRoughness:{baseColorFactor:[.2,.5,.8,1],metallicFactor:0}}],
+    meshes:[{primitives:[{attributes:{POSITION:0,NORMAL:1},indices:2,material:0}]}],buffers:[{byteLength:bin.length}],
+    bufferViews:[{buffer:0,byteOffset:0,byteLength:288},{buffer:0,byteOffset:288,byteLength:288},{buffer:0,byteOffset:576,byteLength:72}],
+    accessors:[{bufferView:0,componentType:5126,count:24,type:'VEC3',min:lo,max:hi},{bufferView:1,componentType:5126,count:24,type:'VEC3'},{bufferView:2,componentType:5123,count:36,type:'SCALAR'}]}
+  const text=Buffer.from(JSON.stringify(json)),pad=Buffer.concat([text,Buffer.alloc((4-text.length%4)%4,32)]),head=Buffer.alloc(20),mid=Buffer.alloc(8)
+  head.write('glTF',0);head.writeUInt32LE(2,4);head.writeUInt32LE(28+pad.length+bin.length,8);head.writeUInt32LE(pad.length,12);head.write('JSON',16)
+  mid.writeUInt32LE(bin.length,0);mid.write('BIN\0',4)
+  return Buffer.concat([head,pad,mid,bin])
+}
 const near=(a,b,eps,note)=>a.forEach((v,i)=>assert.ok(Math.abs(v-b[i])<=eps,`${note}: [${a}] is not [${b}]`))
 
 test('objects are edited by hand like an agent edits them',{timeout:400_000},async t=>{
@@ -33,9 +53,16 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
     await pe('project.create',{path:path.join(work,'desks'),template:'blank',id:'desks',name:'Desks',requestKey:key()})
     const session=await pe('session.open',{project:path.join(work,'desks'),branch:'main',requestKey:key()})
     sid=session.session
-    const {revision}=await pe('scene.patch',{base:session.revision,requestKey:key(),message:'Three desks',ops:[
+    const source=path.join(work,'desks','assets','chair.glb')
+    await fs.mkdir(path.dirname(source),{recursive:true});await fs.writeFile(source,chair())
+    const model=await pe('asset.import',{base:session.revision,requestKey:key(),id:'office-chair',path:source,settings:{visual:true},
+      author:'Test',license:'Original generated geometry',distribute:true},sid)
+    const {revision}=await pe('scene.patch',{base:model.revision,requestKey:key(),message:'Three desks',ops:[
       {op:'component.set',entity:'camera',component:'Transform',value:at([2,4,8])},
       {op:'component.set',entity:'camera',component:'Camera',value:{target:[0,.6,0],fov:48}},
+      {op:'prefab.define',prefab:'crate',components:{Transform:at([0,0,0]),Visual:{kind:'box',size:[.5,.5,.5],color:'#777766'}}},
+      box('ramp','Ramp',[4.6,.4,-3],[2,.2,3],'#667788'),
+      {op:'set',entity:'ramp',component:'Transform',field:'rotation',value:[0,0,Math.sin(Math.PI/12),Math.cos(Math.PI/12)]},
       box('desk-1','Desk 1',[-2.4,.4,0],[1.6,.8,.8],'#b5723c'),
       box('desk-2','Desk 2',[0,.4,0],[1.6,.8,.8],'#8c5a34'),
       box('desk-3','Desk 3',[2.4,.4,0],[1.6,.8,.8],'#d8a068'),
@@ -217,6 +244,71 @@ test('objects are edited by hand like an agent edits them',{timeout:400_000},asy
       await input({type:'down',key:'Control'},{type:'press',key:'z'},{type:'up',key:'Control'});await settled()
       near((await stands('desk-1')).translation,before,1e-6,'back where it was')
       near((await stands('lamp-1')).translation,[.4,.9,0],1e-6,'the lamp')
+      await press('Escape')
+    })
+
+    await t.test('a model from the list is put where the mouse points',async()=>{
+      const rows=async()=>(await pe('scene.query',{limit:100},sid)).rows
+      const list=async(...keys)=>{
+        await press('p');await delay(1200)
+        await input(...keys.map(k=>({type:'press',key:k})));await delay(1200)
+        return (await pe('runtime.selection',{attachment},sid)).hand.placing
+      }
+      // The ramp stood where the list opens, and now it looks at the camera. The next change by hand brings the agent's into the picture.
+      const {revision}=await pe('session.attach',{},sid)
+      await pe('scene.patch',{base:revision,requestKey:key(),ops:[{op:'set',entity:'ramp',component:'Transform',field:'translation',value:[-4.2,.6,-3]},
+        {op:'set',entity:'ramp',component:'Transform',field:'rotation',value:[0,0,-Math.sin(Math.PI/12),Math.cos(Math.PI/12)]}]},sid)
+      const start=(await rows()).length
+      assert.equal((await list('c','h','a','i','r','ArrowDown')).chosen,'office-chair')
+      // Seen under the mouse before anything is written.
+      await input({type:'pointer',x:560,y:560,steps:4});await delay(600)
+      const shown=(await pe('runtime.selection',{attachment},sid)).hand.placing
+      assert.ok(shown.spot,'it follows the mouse');assert.equal(shown.spot.on,null)
+      assert.ok(Math.abs(shown.spot.at[1])<.05,'on the ground: '+shown.spot.at)
+      assert.equal((await rows()).length,start)
+      await press('r','r')
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(600)
+      const after=await settled()
+      assert.deepEqual(after.hand.objects,['office-chair'],'what was put down is chosen');assert.equal(after.hand.placing,null)
+      const chair=(await rows()).find(r=>r.id==='office-chair')
+      assert.equal(chair.name,'Office chair');assert.equal(chair.components.Visual.asset,'office-chair')
+      near(chair.components.Transform.translation,shown.spot.at,.05,'where the mouse was')
+      near(chair.components.Transform.rotation,[0,Math.sin(Math.PI/12),0,Math.cos(Math.PI/12)],1e-4,'turned by twice 15 degrees')
+      assert.match((await history())[0],/^Placed Office chair \(office-chair\) at X [-\d.]+, Y [-\d.]+, Z [-\d.]+$/)
+
+      // A prefab on a desk. Its point is its middle, and it stands on the top all the same.
+      await choose('desk-3')
+      const desk=(await settled()).hand.handles.find(h=>h.name==='all').at,top=await stands('desk-3')
+      await press('Escape')
+      assert.equal((await list('c','r','a','t','e','ArrowDown')).chosen,'crate')
+      // Up from the middle of the desk until the mouse is over its top.
+      const height=top.translation[1]+.4*top.scale[1]
+      let on
+      for(let up=20;up<140;up+=8){
+        await input({type:'pointer',x:desk[0],y:desk[1]-up});await delay(400)
+        on=(await pe('runtime.selection',{attachment},sid)).hand.placing.spot
+        if(on?.on==='desk-3'&&Math.abs(on.at[1]-height)<2e-3)break
+      }
+      assert.equal(on.on,'desk-3');near([on.at[1]],[height],2e-3,'over the top')
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(600);await settled()
+      const crate=(await rows()).find(r=>r.id==='crate')
+      assert.ok(Math.abs(crate.components.Transform.translation[1]-height-.25)<3e-3,'it stands on the desk')
+      assert.match((await history())[0],/^Placed Crate \(crate\) at .* on desk-3$/)
+
+      // Along the slope it leans with the ramp.
+      await choose('ramp')
+      const ramp=(await settled()).hand.handles.find(h=>h.name==='all').at
+      await press('Escape')
+      await list('c','r','a','t','e','ArrowDown')
+      await input({type:'pointer',x:ramp[0],y:ramp[1],steps:4});await press('o');await delay(900)
+      await input({type:'pointerdown'},{type:'pointerup'});await delay(900);await settled()
+      const lean=(await stands('crate-2')).rotation
+      near(lean.map(v=>v*Math.sign(lean[3])),[0,0,-Math.sin(Math.PI/12),Math.cos(Math.PI/12)],.02,'it leans by 30 degrees')
+
+      // Without a mouse it goes to the middle of the picture.
+      const before=(await rows()).length
+      await list('c','h','a','i','r','ArrowDown','Enter');await delay(600)
+      assert.deepEqual((await settled()).hand.objects,['office-chair-2']);assert.equal((await rows()).length,before+1)
       await press('Escape')
     })
 
