@@ -1,0 +1,150 @@
+/// Which project a request is about. A session belongs to one project, and `session.open` names its
+/// folder, so one service answers for many projects and no client has to say which one it means again.
+namespace pe
+
+/// What a request says about its project.
+enum Wanted {
+    /// Nothing. The project that the service was started with answers.
+    Any
+    Folder { path: str }
+    Session { id: str }
+    /// MCP lists tools and resources for the session that was opened last. Without it there is a
+    /// shorter list, and no error.
+    Latest { id: str }
+}
+
+/// What a request says, in each of the forms that `dispatch_daemon_message` takes. `latest` is the
+/// session that MCP opened last. An error if it is a batch for several projects.
+fn wanted_by(text: str, latest: Option<str>) -> Result<Wanted, engine.EngineFault> {
+    let parsed = std.json.Value.parse(text.trim()) catch { _ => return .Ok(.Any) }
+    if parsed is .List { items } {
+        let whole: Wanted = .Any
+        for i in 0u64..items.len() {
+            let one = wanted_by_call(items[i], latest)
+            if one is .Any { continue }
+            if !(whole is .Any) && !same_wish(whole, one) {
+                return .Err(engine.EngineFault.new("mixed_batch", "The requests of one batch must be for one session. Send the others on their own."))
+            }
+            whole = move one
+        }
+        return .Ok(move whole)
+    }
+    if engine.j_opt_str(parsed, "jsonrpc") is .Some(_) { return .Ok(wanted_by_call(parsed, latest)) }
+    let op = engine.j_opt_str(parsed, "op") ?? ""
+    let args = engine.j_field_json(parsed, "args") ?? "{}"
+    if op == engine.DAEMON_CLI_OP {
+        let .Ok(line) = engine.parse_json_obj(args) else { return .Ok(.Any) }
+        let argv = engine.j_opt_str_list(line, "argv")
+        if argv.is_empty() { return .Ok(.Any) }
+        return .Ok(wanted_by_args(argv[0u64], build_direct_args_json(argv[0u64], argv.view_of())))
+    }
+    .Ok(wanted_by_args(op, args))
+}
+
+priv fn same_wish(a: Wanted, b: Wanted) -> bool {
+    match a {
+        .Any => b is .Any
+        .Folder { path } => match b { .Folder { path: other } => path == other, _ => false }
+        .Session { id } | .Latest { id } => match b { .Session { id: other } | .Latest { id: other } => id == other, _ => false }
+    }
+}
+
+priv fn wanted_by_args(op: str, args_json: str) -> Wanted {
+    let .Ok(args) = engine.parse_json_obj(args_json) else { return .Any }
+    if op == "session.open" {
+        return match engine.j_opt_str(args, "project") { .Some(path) => .Folder { path }, .None => .Any }
+    }
+    match engine.j_opt_str(args, "session") { .Some(id) => .Session { id }, .None => .Any }
+}
+
+/// The same for one message of MCP.
+priv fn wanted_by_call(message: std.json.Value, latest: Option<str>) -> Wanted {
+    let method = engine.j_opt_str(message, "method") ?? ""
+    if method == "tools/list" || method == "resources/list" {
+        return match latest { .Some(id) => .Latest { id: id.clone() }, .None => .Any }
+    }
+    let .Some(params) = message.get_view("params") else { return .Any }
+    if method == "resources/read" {
+        // psychoengine://session/ID/...
+        let start = "${engine.MCP_RESOURCE_SCHEME}session/"
+        let uri = engine.j_opt_str(params, "uri") ?? ""
+        if !uri.starts_with(start) { return .Any }
+        let b: [u8] = uri
+        let rest = std.text.from_utf8_lossy(b[start.len()..b.len()])
+        let parts = rest.split("/")
+        return .Session { id: parts[0u64].clone() }
+    }
+    if method != "tools/call" { return .Any }
+    let name = engine.j_opt_str(params, "name") ?? ""
+    let args = engine.j_field_json(params, "arguments") ?? "{}"
+    if name != "call" { return wanted_by_args(if name == "session_open" { "session.open" } else { name }, args) }
+    let .Ok(call) = engine.parse_json_obj(args) else { return .Any }
+    if engine.j_opt_str(call, "session") is .Some(id) { return .Session { id } }
+    wanted_by_args(engine.j_opt_str(call, "name") ?? "", engine.j_field_json(call, "args") ?? "{}")
+}
+
+/// What the next whole request of this caller says. Whoever may not send commands gets no project
+/// opened, and neither does a request for a page.
+fn DaemonClient.wants(c: DaemonClient, port: Option<u16>, web_token: str, latest: Option<str>) -> Result<Wanted, engine.EngineFault> {
+    match c.kind {
+        .Unix | .Pipe => match engine.decode_framed_line(c.rx.view_of()) {
+            .Ok(.Some((line, _))) => wanted_by(line, latest)
+            _ => .Ok(.Any)
+        }
+        .Http => match engine.try_parse_complete_http_request(c.rx.view_of()) {
+            .Ok(.Some(req)) => {
+                let way = engine.strip_http_query(req.path)
+                if req.method != "POST" || (way != "/api/rpc" && way != "/api/mcp") { return .Ok(.Any) }
+                if engine.refuse_web_request(req, port ?? 0u16, web_token) is .Some(_) { return .Ok(.Any) }
+                wanted_by(req.body, latest)
+            }
+            _ => .Ok(.Any)
+        }
+    }
+}
+
+/// Answers the next request of this caller with an error, as its project cannot be had. In the form that
+/// the command itself would have used.
+fn DaemonClient.refuse_next(mut c: DaemonClient, actor: str, why: engine.EngineFault) {
+    match c.kind {
+        .Unix | .Pipe => {
+            let .Ok(.Some((line, consumed))) = engine.decode_framed_line(c.rx.view_of()) else { return }
+            if refusal_of(line, actor, why) is .Some(answer) {
+                c.tx.push_str(answer)
+                c.tx.push_byte(10u8)
+            }
+            c.drop_line(consumed)
+        }
+        .Http => {
+            let .Ok(.Some(req)) = engine.try_parse_complete_http_request(c.rx.view_of()) else { return }
+            let body = refusal_of(req.body, actor, why) ?? "{\"ok\":true,\"notification\":true}"
+            c.rx.clear()
+            c.tx = engine.encode_http_binary_response(engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", body), false)
+            c.tx_off = 0u64
+            c.close_after_tx = true
+        }
+    }
+}
+
+priv fn refusal_of(text: str, actor: str, why: engine.EngineFault) -> Option<str> {
+    if is_mcp_message(text) { return if engine.mcp_gets_answer(text) { .Some(engine.mcp_fault_reply(text, why)) } else { .None } }
+    let .Ok(req) = engine.parse_json_obj(text.trim()) else { return .Some("{\"error\":\"invalid envelope\"}") }
+    let id = engine.j_field_json(req, "id") ?? "null"
+    let op = engine.j_opt_str(req, "op") ?? ""
+    let schema = engine.registry_schema_digest()
+    if op != engine.DAEMON_CLI_OP { return .Some(fault_envelope(actor, id, schema, op, why)) }
+    let argv = match engine.parse_json_obj(engine.j_field_json(req, "args") ?? "{}") { .Ok(line) => engine.j_opt_str_list(line, "argv"), .Err(_) => Vec.new<str>() }
+    .Some(cli_envelope(actor, id, schema, 1u8, .Some(why.to_envelope_json(if argv.is_empty() { op } else { argv[0u64] })), .None))
+}
+
+/// Takes the first line away, which is answered.
+fn DaemonClient.drop_line(mut c: DaemonClient, consumed: u64) {
+    let rem = c.rx.len() - consumed
+    if rem == 0u64 {
+        c.rx.clear()
+        return
+    }
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    tail.push_bytes(c.rx.view_of()[consumed..c.rx.len()])
+    c.rx = move tail
+}

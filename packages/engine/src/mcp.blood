@@ -27,6 +27,8 @@ pub struct McpServer {
     pub tools_changed_pending: bool
     pub resources_changed_pending: bool
     pub cancelled_ids: Vec<str>
+    /// The tool sets of the active session when its tools were listed last.
+    listed_domains: Vec<str>
 }
 
 pub fn McpServer.new(domains: [str], active_session: Option<str>) -> McpServer {
@@ -42,6 +44,7 @@ pub fn McpServer.new(domains: [str], active_session: Option<str>) -> McpServer {
         tools_changed_pending: false
         resources_changed_pending: false
         cancelled_ids: Vec.new<str>()
+        listed_domains: Vec.new<str>()
     }
 }
 
@@ -90,13 +93,18 @@ priv fn is_direct_command(srv: McpServer, svc: EngineService, c: CommandSpec) ->
         let d = srv.fixed_domains[i]
         if d == "*" || d == c.name || d == c.domain { return true }
     }
-    if srv.active_session is .Some(sid) {
-        let loaded = svc.toolsets.domains_for(sid)
-        for i in 0u64..loaded.len() {
-            if loaded[i] == c.domain { return true }
-        }
+    let loaded = srv.loaded_domains(svc)
+    for i in 0u64..loaded.len() {
+        if loaded[i] == c.domain { return true }
     }
     false
+}
+
+/// The tool sets of the active session. If that is one of another project, `svc` does not know it, and
+/// what the client was told last counts.
+priv fn McpServer.loaded_domains(srv: McpServer, svc: EngineService) -> Vec<str> {
+    let .Some(sid) = srv.active_session else { return Vec.new<str>() }
+    if svc.store.sessions.contains(sid) { svc.toolsets.domains_for(sid) } else { srv.listed_domains.clone() }
 }
 
 /// Builds the full MCP `tools/list` array merging direct built-in tools, registered
@@ -353,6 +361,7 @@ pub fn McpServer.handle_single_with_plugin<P: pe_plugin.AuthorPlugin>(
 
     if method == "tools/list" {
         srv.tools_listed = true
+        srv.listed_domains = srv.loaded_domains(svc)
         let tools_json = srv.list_tools_json(svc)
         let sess_json = match srv.active_session { .Some(s) => "\"${s}\"", .None => "null" }
         let res = "{\"tools\":${tools_json},\"_meta\":{\"engine/session\":${sess_json},\"engine/schema\":\"${registry_schema_digest()}\"}}"

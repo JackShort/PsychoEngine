@@ -1,0 +1,178 @@
+/// One service with several projects, asked over real connections as a client asks it.
+namespace pe
+
+const OPEN_PROJECTS_DIR: str = "/tmp/pe-test-open-projects"
+
+/// A service without its loop, which was started without a project.
+priv struct ManyProjects {
+    all: OpenProjects
+    /// For the connections.
+    room: WaitingRoom
+}
+
+/// Two saved projects, `one` and `two`, in a folder of their own. Gives its full path.
+priv fn two_projects(name: str) -> str needs { engine.Errands, std.sys.Fs, std.test.Asserts } {
+    let root = "${OPEN_PROJECTS_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    for id in ["one", "two"] {
+        assert (try std.sys.Fs.make_dir_all("${root}/${id}")).is_ok()
+        assert engine.write_project_dir("${root}/${id}", engine.Project.blank(id, id)) is .Ok(_)
+    }
+    match engine.Errands.whole_path(root) { .Ok(whole) => whole, .Err(_) => root }
+}
+
+priv fn many_projects(root: str) -> Option<ManyProjects> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let .Some(room) = waiting_room() else { return .None }
+    let svc = engine.EngineService.local("nowhere", engine.Project.blank("none", "None"))
+    svc.library.home = "${root}/state"
+    let _ = match register_stock_plugins(mut svc.plugins, room.bundle.filter) { .Ok(r) => move r, .Err(_) => return .None }
+    svc.jobs.seed = "a"
+    tell_time(mut svc)
+    let all = OpenProjects.begin(OpenProject.begin(1u64, "", move svc, .None, room.opts))
+    .Some(ManyProjects { all: move all, room: move room })
+}
+
+/// What the service answers to this line.
+priv fn told_line(mut m: ManyProjects, mut v: Visitor, line: str) -> str
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    says_line(mut v, line)
+    let _ = m.all.answer(
+        mut m.room.poller, mut v.c, mut m.room.slots, false, m.room.opts, .Some(4178u16), WEB_TEST_TOKEN, mut m.room.mcp, m.room.bundle, m.room.reg, 0u64,
+    )
+    heard(v)
+}
+
+priv fn told_op(mut m: ManyProjects, mut v: Visitor, op: str, args: str) -> str
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    told_line(mut m, mut v, engine.encode_daemon_request_envelope("t", "local", op, args))
+}
+
+priv fn folder_in(root: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), root, name) }
+
+/// The path of a project as it stands in the JSON of a request or an answer.
+priv fn json_path(path: str) -> str {
+    let jb = engine.JsonOut.with_capacity(64u64)
+    jb.push_str(path)
+    jb.into_str()
+}
+
+priv fn close_all(move m: ManyProjects, mut v: Visitor) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.test.Asserts, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    let ManyProjects { all, room } = move m
+    let r = move room
+    assert all.end(mut r.poller) is .None
+    leave(mut r, mut v)
+    let _ = try std.sys.Poll.close(mut r.poller)
+}
+
+test "each session gets its own project, also after a restart" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = two_projects("sessions")
+        let (one, two) = (json_path(folder_in(root, "one")), json_path(folder_in(root, "two")))
+        let .Some(m) = many_projects(root) else { assert false; return }
+        let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${one},\"branch\":\"main\"}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${two},\"branch\":\"main\"}"), "session")
+        assert a.len() > 0u64 && b.len() > 0u64 && m.all.list.len() == 3u64
+        assert told_text(told_op(mut m, mut v, "project.inspect", args_with(a)), "id") == "one"
+        assert told_text(told_op(mut m, mut v, "project.inspect", args_with(b)), "id") == "two"
+        // The same folder again is the same project
+        let _ = told_op(mut m, mut v, "session.open", "{\"project\":${one}}")
+        assert m.all.list.len() == 3u64
+        // Two requests at once, each for its own
+        let first = engine.encode_daemon_request_envelope("t", "local", "project.inspect", args_with(b))
+        let second = engine.encode_daemon_request_envelope("u", "local", "project.inspect", args_with(a))
+        let both = told_line(mut m, mut v, "${first}\n${second}")
+        let told = both.trim().split("\n")
+        assert told.len() == 2u64 && told_text(told[0u64], "id") == "two" && told_text(told[1u64], "id") == "one"
+        let all = told_op(mut m, mut v, "session.list", "{}")
+        assert all.contains(a) && all.contains(b) && all.contains("\"project\":${one}") && all.contains("\"project\":${two}")
+        let only = told_op(mut m, mut v, "session.list", "{\"project\":${two}}")
+        assert !only.contains(a) && only.contains(b)
+        close_all(move m, mut v)
+
+        // The next service knows nothing but the note of the session
+        let .Some(n) = many_projects(root) else { assert false; return }
+        let .Some(w) = visitor(mut n.room, .Unix, 1u64) else { assert false; return }
+        assert told_text(told_op(mut n, mut w, "session.attach", args_with(b)), "session") == b
+        assert n.all.list.len() == 2u64 && told_text(told_op(mut n, mut w, "project.inspect", args_with(b)), "id") == "two"
+        assert told_op(mut n, mut w, "project.inspect", "{\"session\":\"s_nobody\"}").contains("session_unknown") && n.all.list.len() == 2u64
+        close_all(move n, mut w)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+priv fn args_with(session: str) -> str { "{\"session\":\"${session}\"}" }
+
+test "a project that is gone keeps no other from its work" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = two_projects("gone")
+        let (one, two) = (folder_in(root, "one"), folder_in(root, "two"))
+        let moved = json_path(folder_in(root, "elsewhere"))
+        let .Some(m) = many_projects(root) else { assert false; return }
+        let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
+        let a = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(one)}}"), "session")
+        let b = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(two)}}"), "session")
+        close_all(move m, mut v)
+        assert (try std.sys.Fs.rename(one, "${root}/elsewhere")).is_ok()
+
+        let .Some(n) = many_projects(root) else { assert false; return }
+        let .Some(w) = visitor(mut n.room, .Unix, 1u64) else { assert false; return }
+        let lost = told_op(mut n, mut w, "project.inspect", args_with(a))
+        assert lost.contains("\"project_gone\"") && lost.contains("one") && n.all.list.len() == 1u64
+        assert told_text(told_op(mut n, mut w, "project.inspect", args_with(b)), "id") == "two"
+        // Neither is a folder without a project, a path that means another folder elsewhere, or one outside
+        assert told_op(mut n, mut w, "session.open", "{\"project\":${json_path(root)}}").contains("\"no_project\"")
+        assert told_op(mut n, mut w, "session.open", "{\"project\":\"two\"}").contains("\"invalid_request\"")
+        n.all.list[0u64].svc.scope = two.clone()
+        assert told_op(mut n, mut w, "session.open", "{\"project\":${moved}}").contains("\"outside_root\"")
+        assert !(std.sys.Fs.exists("${root}/.engine") catch { _ => true }) && n.all.list.len() == 2u64
+        close_all(move n, mut w)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// `any`, or what the request wants, in short.
+priv fn wish(text: str, latest: Option<str>) -> str {
+    match wanted_by(text, latest) {
+        .Ok(.Any) => "any"
+        .Ok(.Folder { path }) => "folder ${path}"
+        .Ok(.Session { id }) => "session ${id}"
+        .Ok(.Latest { id }) => "latest ${id}"
+        .Err(f) => f.code.clone()
+    }
+}
+
+test "every form of a request says which project it is about" {
+    let open = "{\"project\":\"/games/one\"}"
+    assert wish(engine.encode_daemon_request_envelope("1", "local", "session.open", open), .None) == "folder /games/one"
+    assert wish(engine.encode_daemon_request_envelope("1", "local", "session.open", "{}"), .None) == "any"
+    assert wish(engine.encode_daemon_request_envelope("1", "local", "scene.patch", args_with("s_1")), .None) == "session s_1"
+    let argv = engine.JsonOut.with_capacity(64u64)
+    argv.push_raw("{\"argv\":")
+    argv.push_str_list(["job.list", args_with("s_2")])
+    argv.push_byte(125u8)
+    assert wish(engine.encode_daemon_request_envelope("1", "local", engine.DAEMON_CLI_OP, argv.into_str()), .None) == "session s_2"
+    assert wish("no JSON", .None) == "any"
+
+    let call = |params: str| -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":${params}}" }
+    let a = call("{\"name\":\"call\",\"arguments\":{\"name\":\"job.list\",\"session\":\"s_3\"}}")
+    let b = call("{\"name\":\"scene_patch\",\"arguments\":{\"session\":\"s_4\"}}")
+    assert wish(a, .None) == "session s_3" && wish(b, .None) == "session s_4"
+    assert wish(call("{\"name\":\"call\",\"arguments\":{\"name\":\"job.list\",\"args\":{\"session\":\"s_5\"}}}"), .None) == "session s_5"
+    assert wish(call("{\"name\":\"call\",\"arguments\":{\"name\":\"session.open\",\"args\":${open}}}"), .None) == "folder /games/one"
+    assert wish(call("{\"name\":\"session_open\",\"arguments\":${open}}"), .None) == "folder /games/one"
+    let read = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://session/s_6/project\"}}"
+    assert wish(read, .None) == "session s_6"
+    let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    assert wish(list, .None) == "any" && wish(list, .Some("s_7")) == "latest s_7"
+
+    // A batch is run as one
+    assert wish("[${a},${list}]", .None) == "session s_3" && wish("[${a},${a}]", .None) == "session s_3"
+    assert wish("[${a},${b}]", .None) == "mixed_batch"
+}

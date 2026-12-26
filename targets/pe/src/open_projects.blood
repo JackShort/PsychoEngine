@@ -1,8 +1,11 @@
-/// A project that a running service has open: its history, its jobs and its games, with everything that
-/// has to end in the right order. The connections and the time belong to the service.
+/// The projects that a running service has open. Each has its own history, jobs and games, and nothing
+/// of one reaches another. The connections and the time belong to the service.
 namespace pe
 
+/// One project, with everything that has to end in the right order.
 struct OpenProject {
+    /// Stays the same while the project is open. Callers that wait remember it.
+    number: u64
     /// Its one full path. Empty for a project that is only in memory, which has no `db` either.
     folder: str
     svc: engine.EngineService
@@ -12,13 +15,13 @@ struct OpenProject {
 }
 
 /// Begins to work on a project whose database is open. It has to end with `end`, which the compiler sees to.
-fn OpenProject.begin(folder: str, move svc: engine.EngineService, move db: Option<engine.SqliteProjectStore>, opts: DaemonOptions) -> OpenProject
+fn OpenProject.begin(number: u64, folder: str, move svc: engine.EngineService, move db: Option<engine.SqliteProjectStore>, opts: DaemonOptions) -> OpenProject
 needs { std.sys.Fs } {
     let own = move svc
     let root = match db { .Some(d) => d.root.clone(), .None => "" }
-    let jobs = ServiceJobs.at(root, mut own, opts.job_worker)
+    let jobs = ServiceJobs.new(root, mut own, opts.job_worker)
     let games = LiveHost.new(mut own, opts)
-    OpenProject { folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games }
+    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games }
 }
 
 /// How long the service may sleep, at most, without keeping a job or a game of this project waiting.
@@ -35,11 +38,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
     p.games.turn(mut p.svc, mut poller, now_ns)
 }
 
+/// Whether its history is still where it was when the project was opened.
+priv fn OpenProject.is_there(p: OpenProject) -> bool needs { std.sys.Fs } { p.folder.is_empty() || engine.has_history(p.folder) }
+
 /// Stops its players, gives its jobs back to the queue for the next service, and saves. Returns why
 /// something is not saved.
 fn OpenProject.end(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
-    let OpenProject { folder: _, svc, db, jobs, games } = move p
+    let OpenProject { number: _, folder: _, svc, db, jobs, games } = move p
     let own = move svc
     let players = move games
     players.stop(mut own, mut poller)
@@ -51,4 +57,242 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.Sq
         close_project_database(d, mut own)
     }
     unsaved
+}
+
+struct OpenProjects {
+    /// The first one is the project that the service was started with. It stays open.
+    list: Vec<OpenProject>
+    /// The folder of each session that was asked about, so that its note is read once.
+    folders: pe_codec.SortedMap<str>
+    next: u64
+}
+
+/// How many sessions are remembered. The note of any other is read again.
+priv const REMEMBERED_SESSIONS: u64 = 4096u64
+
+fn OpenProjects.begin(move first: OpenProject) -> OpenProjects {
+    let list = Vec.new_linear<OpenProject>()
+    let next = first.number + 1u64
+    list.push(move first)
+    OpenProjects { list: move list, folders: pe_codec.SortedMap.new<str>(), next }
+}
+
+/// Tells all of them the time.
+fn OpenProjects.tell_time(mut all: OpenProjects) needs { std.sys.Clock } {
+    for i in 0u64..all.list.len() { tell_time(mut all.list[i].svc) }
+}
+
+fn OpenProjects.may_sleep_ns(all: OpenProjects, now_ns: u64) -> u64 {
+    let nap = all.list[0u64].may_sleep_ns(now_ns)
+    for i in 1u64..all.list.len() { nap = std.num.min(nap, all.list[i].may_sleep_ns(now_ns)) }
+    nap
+}
+
+fn OpenProjects.has_sockets(all: OpenProjects) -> bool {
+    for i in 0u64..all.list.len() { if all.list[i].games.has_sockets() { return true } }
+    false
+}
+
+/// One look at the jobs and games of all projects.
+fn OpenProjects.turn(mut all: OpenProjects, mut poller: std.sys.Poller, now_ns: u64, ends: bool)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+    for i in 0u64..all.list.len() { all.list[i].turn(mut poller, now_ns, ends) }
+}
+
+/// Ends all of them. One that cannot be saved keeps no other from it. Returns the first reason.
+fn OpenProjects.end(move all: OpenProjects, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+    let OpenProjects { list, folders: _, next: _ } = move all
+    let unsaved: Option<engine.EngineFault> = .None
+    for one in move list {
+        let folder = one.folder.clone()
+        if one.end(mut poller) is .Some(f) {
+            if unsaved is .None { unsaved = .Some(engine.EngineFault.with_detail(f.code, if folder.is_empty() { f.message.clone() } else { "${folder}: ${f.message}" }, f.detail_json)) }
+        }
+    }
+    unsaved
+}
+
+/// Whether this caller, which waits for a job or a game, waits no longer. It does not if its project has
+/// been closed: then its request is asked again and gets the reason.
+fn OpenProjects.may_go_on(all: OpenProjects, c: DaemonClient, now_ns: u64) -> bool {
+    match all.place_of(c.project) { .Some(at) => c.may_go_on(all.list[at].svc, now_ns), .None => true }
+}
+
+/// Nobody hears the answer any more to what this caller had asked a game.
+fn OpenProjects.forget_question(mut all: OpenProjects, mut c: DaemonClient) {
+    if c.game_wait is .Some(number) && all.place_of(c.project) is .Some(at) { all.list[at].svc.live.games.forget(number) }
+    c.game_wait = .None
+}
+
+priv fn OpenProjects.place_of(all: OpenProjects, number: u64) -> Option<u64> {
+    for i in 0u64..all.list.len() { if all.list[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// Answers whatever is complete in what the client has sent, each request by its project, up to one that
+/// has to wait. The rest is as for `answer_client`.
+fn OpenProjects.answer(
+    mut all: OpenProjects,
+    mut poller: std.sys.Poller,
+    mut c: DaemonClient,
+    mut slots: engine.ConnectionSlots,
+    has_waited: bool,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    web_token: str,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    served: u64,
+) -> (u64, bool) needs {
+    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw
+} {
+    let count: u64 = 0u64
+    let waited = has_waited
+    loop {
+        if (c.waiting is .Some(_)) || (!waited && c.is_waiting()) { return (count, false) }
+        let place: Result<u64, engine.EngineFault> = match c.wants(actual_http_port, web_token, mcp.active_session) {
+            .Ok(wanted) => all.place_for(wanted, mut poller, opts, bundle)
+            .Err(f) => .Err(f)
+        }
+        let at = match place {
+            .Ok(i) => i
+            .Err(why) => {
+                all.forget_question(mut c)
+                c.refuse_next(all.list[0u64].svc.actor, why)
+                if opts.once { c.close_after_tx = true }
+                flush_client_tx(mut poller, mut c, mut slots)
+                count += 1u64
+                waited = false
+                if opts.once || c.closed || c.kind is .Http { return (count, opts.once) }
+                continue
+            }
+        }
+        c.project = all.list[at].number
+        let (n, ends) = all.list[at].answer(
+            mut poller, mut c, mut slots, waited, opts, actual_http_port, web_token, mut mcp, bundle, reg_summary, served + count,
+        )
+        count += n
+        if n == 0u64 || ends || c.closed || c.kind is .Http { return (count, ends) }
+        waited = false
+    }
+}
+
+/// The next request of this caller, which is about this project.
+priv fn OpenProject.answer(
+    mut p: OpenProject,
+    mut poller: std.sys.Poller,
+    mut c: DaemonClient,
+    mut slots: engine.ConnectionSlots,
+    has_waited: bool,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    web_token: str,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    served: u64,
+) -> (u64, bool) needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    answer_client(
+        mut poller, mut c, mut slots, has_waited, true, opts, actual_http_port, web_token,
+        mut p.svc, mut mcp, bundle, reg_summary, p.db, served,
+    )
+}
+
+/// The place of the project that a request wants. One that is not open is opened for it.
+priv fn OpenProjects.place_for(mut all: OpenProjects, wanted: Wanted, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
+needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    match wanted {
+        .Any => .Ok(0u64)
+        .Folder { path } => {
+            if !std.path.is_abs_in(std.path.host_flavor(), path) {
+                return .Err(engine.EngineFault.new("invalid_request", "`project` must be an absolute path, not `${path}`."))
+            }
+            all.open(engine.Errands.whole_path(path)?, mut poller, opts, bundle)
+        }
+        .Session { id } => all.of_session(id, mut poller, opts, bundle)
+        .Latest { id } => match all.of_session(id, mut poller, opts, bundle) { .Ok(at) => .Ok(at), .Err(_) => .Ok(0u64) }
+    }
+}
+
+/// The project of a session. For one that nobody knows it is the first, whose answer says so.
+priv fn OpenProjects.of_session(mut all: OpenProjects, id: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
+needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let known: Option<str> = match all.folders.get_view(id) { .Some(folder) => .Some(folder.to_owned()), .None => .None }
+    if known is .Some(folder) { return all.reopen(folder, id, mut poller, opts, bundle) }
+    if engine.read_session_note(all.list[0u64].svc.library.home, id)? is .Some(note) {
+        // That of somebody else is nobody's here
+        if note.actor != all.list[0u64].svc.actor { return .Ok(0u64) }
+        known = .Some(note.project.clone())
+    } else {
+        // Opened before there were notes, or only in memory
+        for i in 0u64..all.list.len() {
+            if all.list[i].svc.store.sessions.contains(id) { known = .Some(all.list[i].folder.clone()); break }
+        }
+    }
+    let .Some(folder) = known else { return .Ok(0u64) }
+    if all.folders.len() >= REMEMBERED_SESSIONS { all.folders = pe_codec.SortedMap.new<str>() }
+    let _ = all.folders.insert(id.clone(), folder.clone())
+    all.reopen(folder, id, mut poller, opts, bundle)
+}
+
+/// The same for a session that is known to be on this project.
+priv fn OpenProjects.reopen(mut all: OpenProjects, folder: str, id: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
+needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if !folder.is_empty() && !engine.has_history(folder) {
+        // Nothing can be saved there any more
+        if all.place_of_folder(folder) is .Some(at) && at != 0u64 { let _ = all.close(at, mut poller) }
+        let _ = all.folders.remove(id)
+        return .Err(engine.EngineFault.new("project_gone", "The project of this session was in `${folder}`, and is not there any more. Open a session with the folder where it is now."))
+    }
+    all.open(folder, mut poller, opts, bundle)
+}
+
+priv fn OpenProjects.place_of_folder(all: OpenProjects, folder: str) -> Option<u64> {
+    for i in 0u64..all.list.len() { if all.list[i].folder == folder { return .Some(i) } }
+    .None
+}
+
+/// The project in this folder, whose path is in full. So no folder is ever open twice.
+priv fn OpenProjects.open(mut all: OpenProjects, folder: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if all.place_of_folder(folder) is .Some(at) {
+        if at == 0u64 || all.list[at].is_there() { return .Ok(at) }
+        // Another project may be there now
+        let _ = all.close(at, mut poller)
+    }
+    all.list[0u64].svc.check_scope(folder)?
+    if !engine.has_history(folder) && !(std.sys.Fs.exists("${folder}/game.json") catch { std.sys.IoError { .. } => false }) {
+        return .Err(engine.EngineFault.new("no_project", "There is no project in `${folder}`. `project.create` makes one in an empty folder."))
+    }
+    let svc = service_like(all.list[0u64].svc, bundle)?
+    tell_time(mut svc)
+    let db = match open_project_database(folder, mut svc) {
+        .Ok(d) => move d
+        .Err(f) => return .Err(engine.EngineFault.with_detail(f.code, "The project in `${folder}` cannot be opened: ${f.message}", f.detail_json))
+    }
+    let number = all.next
+    all.next += 1u64
+    all.list.push(OpenProject.begin(number, folder, move svc, .Some(move db), opts))
+    .Ok(all.list.len() - 1u64)
+}
+
+/// A service for another project, for the same person and with the same rights.
+priv fn service_like(first: engine.EngineService, bundle: StockPluginBundle) -> Result<engine.EngineService, engine.EngineFault> needs { std.sys.Random } {
+    let svc = engine.EngineService.with_actor_and_grants(first.actor, first.allowed_grants, "", engine.Project.blank("pe-session", "PsychoEngine"))
+    svc.library.home = first.library.home.clone()
+    svc.scope = first.scope.clone()
+    // Of its own, so that no two projects give the same ID to a job or a game
+    svc.jobs.seed = new_random_hex()?
+    let _ = register_stock_plugins(mut svc.plugins, bundle.filter)?
+    .Ok(move svc)
+}
+
+/// Ends the project at this place. Whoever asks for it next opens it again.
+priv fn OpenProjects.close(mut all: OpenProjects, at: u64, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+    // The last one takes its place
+    let one = all.list.swap_remove(at) catch { _ => return .None }
+    one.end(mut poller)
 }
