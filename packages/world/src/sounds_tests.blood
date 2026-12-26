@@ -1,0 +1,149 @@
+/// The sounds and events of a tick, as the log of `main` has them (`sounds.blood`). The texts were
+/// written by `main` for a script that does the same.
+namespace world
+
+/// What the module asks for. Every case but `Play` is a mistake in its first tick.
+@derive(Copy, Eq, Show)
+priv enum LoudCase {
+    Play
+    TooMany
+    BadCue
+    LongCue
+    BadEvent
+}
+
+priv struct LoudModule {
+    wish: LoudCase
+}
+
+impl GameplayModule for LoudModule {
+    fn abi_tag(_m: LoudModule) -> ScriptAbiTag { ScriptAbiTag.new("loud", "loud.v1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: LoudModule) -> str { "loud" }
+    fn clone_module(m: LoudModule) -> LoudModule { LoudModule { wish: m.wish } }
+    fn snapshot_state_json(_m: LoudModule) -> str { "{}" }
+    fn restore_state_json(mut _m: LoudModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut m: LoudModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        let tick = ctx.view.tick
+        match m.wish {
+            .TooMany => { for _ in 0u32..33u32 { ctx.sound("world", "full", 1.0f32, 1.0f32) } }
+            .BadCue => ctx.sound("world", "no cue!", 1.0f32, 1.0f32)
+            .LongCue => {
+                let name = ""
+                for _ in 0u32..97u32 { name = "${name}a" }
+                ctx.sound("world", name, 1.0f32, 1.0f32)
+            }
+            .BadEvent => {
+                ctx.sound("world", "a", 1.0f32, 1.0f32)
+                ctx.event("no kind!", "null")
+            }
+            .Play => {
+                if tick == 2u32 {
+                    ctx.event("first", "{\"n\":1}")
+                    ctx.sound("world", "throw", 1.0f32, 1.0f32)
+                    ctx.sound("world", "bell", 1.0f32, 1.0f32)
+                }
+                if tick == 3u32 {
+                    ctx.sound("world", "pulse", 1.25f32, 0.25f32)
+                    ctx.event("mid", "null")
+                    ctx.sound("world", "fear", 0.78f32, 1.0f32)
+                }
+                if tick == 4u32 { ctx.sound("world", "foot", 1.0f32, 3.0f32) }
+                if tick == 5u32 { for _ in 0u32..32u32 { ctx.sound("world", "full", 1.0f32, 1.0f32) } }
+            }
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: LoudModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: LoudModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: LoudModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn loud_run(wish: LoudCase) -> Result<Run<LoudModule>, str> {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), LoudModule { wish: wish }, "loud")
+}
+
+/// The log of one tick, one line for each entry.
+priv fn loud_lines(events: [SimEvent], tick: u32) -> str {
+    let out = ""
+    for i in 0u64..events.len() {
+        let e = events[i]
+        if e.tick == tick && e.kind != "match.started" { out = "${out}${e.kind} ${e.detail}\n" }
+    }
+    out
+}
+
+test "the sounds of a tick stand before its events as on main" {
+    let .Ok(run) = loud_run(.Play) else { assert false; return }
+    let .Ok(_) = run.step_n(6u32) else { assert false; return }
+    let log = run.events.view_of()
+    assert loud_lines(log, 1u32) == ""
+    assert loud_lines(log, 2u32) == "audio {\"cue\":\"throw\"}\naudio {\"cue\":\"bell\"}\ngame.first {\"n\":1}\n"
+    assert loud_lines(log, 3u32)
+        == "audio {\"cue\":\"pulse\",\"pitch\":1.25,\"gain\":0.25}\naudio {\"cue\":\"fear\",\"pitch\":0.78}\ngame.mid null\n"
+    assert loud_lines(log, 4u32) == "audio {\"cue\":\"foot\",\"gain\":3}\n"
+    // As many as one tick may have. The next tick has room again.
+    let full = ""
+    for _ in 0u32..32u32 { full = "${full}audio {\"cue\":\"full\"}\n" }
+    assert loud_lines(log, 5u32) == full
+    assert loud_lines(log, 6u32) == ""
+}
+
+test "a wrong sound or event stops the tick, and nothing of it stays" {
+    let wrong: [(LoudCase, str); 4] = [
+        (LoudCase.TooMany, "over 32 scheduled sounds in one tick"),
+        (LoudCase.BadCue, "invalid sound cue"),
+        (LoudCase.LongCue, "invalid sound cue"),
+        (LoudCase.BadEvent, "invalid game event"),
+    ]
+    for (wish, message) in wrong {
+        let .Ok(run) = loud_run(wish) else { assert false; return }
+        let before = run.digest()
+        let .Err(e) = run.step() else { assert false; return }
+        assert e == message
+        assert run.state.tick == 0u32 && run.digest() == before
+        assert loud_lines(run.events.view_of(), 1u32) == ""
+    }
+}
+
+test "a sound with a place is written as on main" {
+    let fear = SoundCall.new("fear")
+    fear.pitch = .Some(0.78f32)
+    fear.at = .Some([1.22f32, 2.84f32, 3.0f32])
+    assert fear.packet() == "{\"cue\":\"fear\",\"pitch\":0.78,\"at\":[1.22,2.84,3]}"
+
+    let wake = SoundCall.new("wake")
+    wake.at = .Some([0.0f32, 2.5f32, -11.0f32])
+    wake.range = .Some(14.0f32)
+    assert wake.packet() == "{\"cue\":\"wake\",\"at\":[0,2.5,-11],\"range\":14}"
+
+    let far = SoundCall.new("far")
+    far.at = .Some([-1234567.5f32, 0.001f32, 100000.0f32])
+    far.range = .Some(0.5f32)
+    assert far.packet() == "{\"cue\":\"far\",\"at\":[-1234567.5,0.001,100000],\"range\":0.5}"
+}
+
+test "what the scripts ask for after the physics counts for the same tick" {
+    let events = Vec.new<SimEvent>()
+    let effects = StepEffects.new()
+    for _ in 0u32..20u32 { effects.sounds.push(SoundCall.new("a")) }
+    assert effects.tell(1u32, mut events) is .Ok(_)
+    assert events.len() == 20u64 && effects.sounds.is_empty()
+    for _ in 0u32..13u32 { effects.sounds.push(SoundCall.new("b")) }
+    let .Err(e) = effects.tell(1u32, mut events) else { assert false; return }
+    assert e == "over 32 scheduled sounds in one tick"
+    assert events.len() == 20u64
+
+    // A number that is none has no text
+    let broken = SoundCall.new("c")
+    broken.gain = .Some(0.0f32 / 0.0f32)
+    let other = StepEffects.new()
+    other.sounds.push(move broken)
+    assert other.tell(1u32, mut events) is .Err(_)
+}

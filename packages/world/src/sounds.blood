@@ -1,0 +1,104 @@
+/// What the scripts of a tick want heard and told. Both wait until the scripts are done, because the
+/// log of a tick holds its sounds first and its events after them, whatever the order of the calls
+/// (`crates/world/src/arcade.rs::record_effects`, `audio/events.rs`).
+namespace world
+
+/// More sounds than this in one tick are a mistake of the script.
+priv const MAX_SOUNDS_PER_TICK: u64 = 32u64
+/// The longest text of one sound, in bytes.
+priv const MAX_SOUND_TEXT: u64 = 512u64
+
+/// One sound by the name of its cue. `pitch` and `gain` multiply what the project gave the cue,
+/// `range` replaces it. Without a place the sound is heard everywhere alike.
+pub struct SoundCall {
+    pub cue: str
+    pub pitch: Option<f32>
+    pub gain: Option<f32>
+    pub at: Option<[f32; 3]>
+    /// How far away it can be heard, in metres.
+    pub range: Option<f32>
+}
+
+pub fn SoundCall.new(cue: str) -> SoundCall {
+    SoundCall { cue: cue.clone(), pitch: .None, gain: .None, at: .None, range: .None }
+}
+
+/// The text of a sound in the log. (`main` keeps the order in which the script wrote the fields.)
+pub fn SoundCall.packet(c: SoundCall) -> str {
+    let jb = JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"cue\":")
+    jb.push_str(c.cue)
+    if c.pitch is .Some(x) { jb.push_raw(",\"pitch\":"); push_script_number(mut jb, x) }
+    if c.gain is .Some(x) { jb.push_raw(",\"gain\":"); push_script_number(mut jb, x) }
+    if c.at is .Some(p) {
+        jb.push_raw(",\"at\":[")
+        for i in 0u64..3u64 {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_script_number(mut jb, p[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if c.range is .Some(x) { jb.push_raw(",\"range\":"); push_script_number(mut jb, x) }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// A number that a script gave, which `main` writes without a point when it is whole.
+priv fn push_script_number(mut jb: JsonBuf, x: f32) {
+    if std.f32.abs(x) < 16777216.0f32 && x.to_i64().to_f32() == x {
+        jb.push_i64(x.to_i64())
+    } else {
+        jb.push_f32(x)
+    }
+}
+
+priv fn SoundCall.is_valid(c: SoundCall) -> bool {
+    if !valid_id(c.cue) { return false }
+    if c.at is .Some(p) {
+        for i in 0u64..3u64 { if !std.f32.is_finite(p[i]) { return false } }
+    }
+    let numbers: [f32; 3] = [c.pitch ?? 1.0f32, c.gain ?? 1.0f32, c.range ?? 1.0f32]
+    for i in 0u64..3u64 { if !std.f32.is_finite(numbers[i]) { return false } }
+    true
+}
+
+/// An event that a script names itself. `detail_json` is its text in JSON.
+pub struct ScriptSignal {
+    pub kind: str
+    pub detail_json: str
+}
+
+/// The sounds and events of the running tick. Between two ticks there are none, so they are no part
+/// of the state.
+pub struct StepEffects {
+    pub sounds: Vec<SoundCall>
+    pub signals: Vec<ScriptSignal>
+    /// How many sounds of this tick are in the log already.
+    told: u64
+}
+
+pub fn StepEffects.new() -> StepEffects {
+    StepEffects { sounds: Vec.new<SoundCall>(), signals: Vec.new<ScriptSignal>(), told: 0u64 }
+}
+
+/// Writes what has gathered into the log, the sounds first. An error stops the whole tick.
+pub fn StepEffects.tell(mut e: StepEffects, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+    for i in 0u64..e.sounds.len() {
+        if !e.sounds[i].is_valid() { return .Err("invalid sound cue") }
+    }
+    e.told += e.sounds.len()
+    if e.told > MAX_SOUNDS_PER_TICK { return .Err("over 32 scheduled sounds in one tick") }
+    for i in 0u64..e.sounds.len() {
+        let packet = e.sounds[i].packet()
+        if packet.len() > MAX_SOUND_TEXT { return .Err("invalid sound cue") }
+        events.push(SimEvent.new(tick, "audio", packet))
+    }
+    e.sounds.clear()
+    for i in 0u64..e.signals.len() {
+        let s = e.signals[i]
+        if !valid_id(s.kind) { return .Err("invalid game event") }
+        events.push(SimEvent.new(tick, "game.${s.kind}", s.detail_json))
+    }
+    e.signals.clear()
+    .Ok(())
+}
