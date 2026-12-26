@@ -276,7 +276,7 @@ fn the_document_on_models() {
         text.split(&format!("```{kind}\n")).skip(1).map(|t| t.split("```").next().unwrap()).collect()
     };
     let (recipes, calls, shell) = (blocks("js"), blocks("json"), blocks("sh"));
-    assert_eq!((recipes.len(), calls.len(), shell.len()), (5, 6, 1), "a new piece of code needs its line here");
+    assert_eq!((recipes.len(), calls.len(), shell.len()), (6, 7, 1), "a new piece of code needs its line here");
     let revision = || lab.service.call("session.attach", json!({"session":lab.session})).unwrap()["revision"].clone();
     let clean = |made: &Value| assert_eq!(made["report"]["ok"], true, "{}", made["report"]);
 
@@ -317,10 +317,15 @@ fn the_document_on_models() {
     let coated = lab.call("model.build", json!({"id":"animal","source":animal.to_owned() + recipes[2],"quality":"draft","views":[]}));
     assert!(coated["triangles"].as_u64().is_some_and(|t| t > 5000), "{coated}");
 
+    // A ram, placed with the script that moves it.
+    let ram = lab.call("model.build", json!({"id":"ram","source":recipes[3],"quality":"draft","place":{"as":"ram_1"},"views":[]}));
+    clean(&ram);
+    assert_eq!(lab.call("scene.query", json!({"id":"ram_1.rod","fields":["id"],"limit":1}))["rows"][0]["id"], "ram_1.rod");
+
     // Levels in a recipe, and of a model that was not made by one.
-    let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[3],"quality":"draft","views":[]}));
-    assert!(made["levels"].as_array().is_some_and(|l| !l.is_empty()), "{made}");
     let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[4],"quality":"draft","views":[]}));
+    assert!(made["levels"].as_array().is_some_and(|l| !l.is_empty()), "{made}");
+    let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[5],"quality":"draft","views":[]}));
     let last = made["levels"].as_array().and_then(|l| l.last()).unwrap();
     assert_eq!(last["way"], "shell", "{made}");
     assert!(last["maps"]["texels"].is_u64(), "{made}");
@@ -351,4 +356,10 @@ fn the_document_on_models() {
     assert_eq!(export["name"], "model.export");
     let out = lab.call("model.export", export["args"].clone());
     assert!(std::path::Path::new(out["path"].as_str().unwrap()).is_file());
+    // The same with a budget, which it keeps.
+    let export: Value = serde_json::from_str(calls[6]).unwrap();
+    let out = lab.call("model.export", export["args"].clone());
+    let (most, has) = (&export["args"]["budget"], &out["contents"]);
+    assert!(has["triangles"].as_u64() <= most["triangles"].as_u64() && has["bytes"]["all"].as_u64() <= most["bytes"].as_u64(), "{has}");
+    assert!(has["bytes"]["images"][0]["size"][0].as_u64() <= most["maxTexture"].as_u64() && out["compressed"]["to"] == out["bytes"], "{out}");
 }

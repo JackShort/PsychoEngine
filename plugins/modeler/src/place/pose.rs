@@ -22,11 +22,13 @@ pub struct Spots<'a> {
     scale: DVec3,
     /// In the world, without the scale.
     at: BTreeMap<&'a str, DAffine3>,
+    /// Of what reaches, on the body that it is a child of.
+    own: BTreeMap<&'a str, DAffine3>,
 }
 impl<'a> Spots<'a> {
     /// `root` is where the model's own origin goes.
     pub fn new(p: &'a Project, olds: &[Old], new: &'a Draft, ground: &'a Level, root: DAffine3, scale: DVec3) -> Self {
-        let mut out = Self { p, ground, scale, at: BTreeMap::new() };
+        let mut out = Self { p, ground, scale, at: BTreeMap::new(), own: BTreeMap::new() };
         for m in &new.made {
             // A chain of bodies can only be as long as there are some.
             let chain: Vec<&Made> = std::iter::successors(Some(m), |m| new.made.iter().find(|x| m.up.as_ref().is_some_and(|u| u.0 == x.key))).take(new.made.len()).collect();
@@ -34,6 +36,15 @@ impl<'a> Spots<'a> {
             for (m, up) in chain.iter().zip(&chain[1..]).rev() {
                 let moved = olds.iter().find_map(|o| out.moved(o, &m.key)).unwrap_or(DAffine3::IDENTITY);
                 at = at * DAffine3::from_translation(scale * (m.from - up.from)) * moved;
+            }
+            // One that reaches lies between its ends, as they stand now.
+            if let (Some(up), Some(link)) = (&m.rides, &m.link)
+                && let (Some(near), Some(far)) = (out.at.get(up.as_str()), out.at.get(link.far.as_str()))
+            {
+                let sized = |at: &DAffine3| *at * DAffine3::from_scale(scale);
+                let local = link.reach.local(&sized(near), &sized(far));
+                out.own.insert(&m.key, local);
+                at = *near * DAffine3::from_rotation_translation(DQuat::from_mat3(&local.matrix3), scale * local.translation);
             }
             out.at.insert(&m.key, at);
         }
@@ -67,7 +78,10 @@ impl<'a> Spots<'a> {
     /// The component of the entity `e` for a body of the placement `name`.
     pub fn transform(&self, m: &Made, e: Option<&Entity>, name: &str) -> Value {
         let write = |scale: DVec3, turn: DQuat, at: DVec3| json!({"translation":at.to_array().map(tidy),"rotation":turn.to_array().map(tidy),"scale":scale.to_array().map(tidy)});
-        if m.rides {
+        if let Some(own) = self.own.get(m.key.as_str()) {
+            return write(DVec3::ONE, DQuat::from_mat3(&own.matrix3), own.translation);
+        }
+        if m.rides.is_some() {
             return write(DVec3::ONE, DQuat::IDENTITY, m.from);
         }
         let world = self.at[m.key.as_str()];

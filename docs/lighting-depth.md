@@ -237,6 +237,17 @@ Glass whose layer roughness is under 0.35 and that lies within 64 m also reflect
 
 Polished glass at full layer weight scatters no light, whatever its colour: it shows what it lets through and what it reflects. Rough glass also shows light from wider around than its blur reaches. An even pale veil on its surface stands in for that: 12 × roughness² of the full veil, all of it from roughness 0.29. A lower weight lets that share of the surface catch light as paint does.
 
+What a lower weight holds back and the matte light it catches count once for a closed piece, at the side that faces the eye. The other side only reflects. Each side of polished glass takes away what it reflects and nothing else, so a clear pane lets 92 percent through. Both sides used to catch light and hold it back, and each took another 5.5 percent. A white pane in a room, seen head on, in steps of 255 for green:
+
+| Pane | Behind it | Before | Now | Path tracer |
+| --- | --- | --- | --- | --- |
+| Weight 1, polished | pale wall | 136 | 143 | 152 |
+| Weight 1, polished | dark wall | 51 | 53 | 37 |
+| Weight 0.65, polished | pale wall | 142 | 139 | 136 |
+| Weight 0.65, polished | dark wall | 122 | 99 | 88 |
+
+Frosted glass from roughness 0.29 looks as before, and so does the light of glass that glows itself. For shadows and bounce light clear glass still keeps 13 percent.
+
 Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
 
 | | Compact | Standard | Film |

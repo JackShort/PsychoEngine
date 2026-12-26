@@ -108,6 +108,9 @@ pub struct Part {
     pub materials: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joint: Option<Joint>,
+    /// For a part that reaches between its parent and another part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Reaching>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sockets: Vec<Socket>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +141,18 @@ pub struct Part {
     /// Kilograms per cubic metre, which its materials decide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density: Option<f64>,
+}
+/// Where a part begins, on its parent, and what it faces, both in the space of
+/// those parts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reaching {
+    pub from: [f64; 3],
+    pub to: String,
+    pub at: [f64; 3],
+    /// Pieces that one that stretches is drawn in, and which of them this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pieces: Option<[usize; 2]>,
 }
 /// A row of `glb::metadata`, as are `Socket` and `Fit`. Radians or metres.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -325,6 +340,12 @@ impl Record {
                     triangles: p.solid.triangles.len(),
                     materials: used.into_iter().map(label).collect(),
                     joint: facts.get("joint").map(|j| serde_json::from_value(j.clone())).transpose()?,
+                    reach: p.reach.as_ref().map(|r| Reaching {
+                        from: tidy3(r.from),
+                        to: model.parts[r.to].name.clone(),
+                        at: tidy3(r.at),
+                        pieces: r.run.map(|r| [r.count, r.piece]),
+                    }),
                     sockets: facts.get("sockets").map(|s| serde_json::from_value(s.clone())).transpose()?.unwrap_or_default(),
                     colliders: p.colliders.iter().map(|c| c.kind).collect(),
                     fits: None,
@@ -413,6 +434,7 @@ impl Record {
                 (&a.name, &a.parent, &a.joint, &a.colliders, &a.materials, a.density, a.mass) == (&b.name, &b.parent, &b.joint, &b.colliders, &b.materials, b.density, b.mass)
                     && a.origin == b.origin
                     && a.touches == b.touches
+                    && a.reach == b.reach
                     && a.same_shape(b)
                     && a.fits == b.fits
             })

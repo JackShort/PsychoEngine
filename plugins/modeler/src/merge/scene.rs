@@ -55,6 +55,9 @@ fn level(side: &mut Project, drafts: &[Old], base: &Project, before: &[Old], nam
             let back = Quat::from_array(t.rotation) * (Vec3::from(t.scale) * (Vec3::from(from) - Vec3::from(v.translation)));
             t.translation = (Vec3::from(t.translation) + back).into();
         }
+        if let (Some(c), Some(b)) = (&mut c.driver, &b.driver) {
+            place::unlink(c, b);
+        }
         if key != name {
             continue;
         }

@@ -54,6 +54,9 @@ const TRICKLE: u32 = 128;
 const CLOUDS: [f32; 3] = [8., 8., 16.];
 /// With more new probes than this in one frame each takes the usual rays.
 const NEW_WITH_MORE_RAYS: usize = 1600;
+/// How many times the usual rays a frame of a still may trace. With this many
+/// nearly every probe gets its turn in every frame.
+const HURRY: u32 = 8;
 /// A guard at the edge of each grid, in cells, that lighting never reads: the
 /// grid moves by whole cells while its reach follows the focus smoothly.
 /// `grid_weight` in global.wgsl has the same numbers.
@@ -156,6 +159,9 @@ pub(super) struct Field {
     keys: Vec<u16>,
     /// The most rays of a frame, film aside.
     pub limit: u32,
+    /// A still waits for its light, so its frames may take longer: probes that
+    /// have not come to rest are due in every frame, with `HURRY` times the rays.
+    pub hurry: bool,
     /// Which of the `TRICKLE` turns of each level's resting probes the cloud
     /// shadows passed over in this frame, from and up to.
     clouds: [[f32; 2]; 3],
@@ -231,6 +237,7 @@ impl Field {
             order: vec![],
             keys: vec![],
             limit: if compact { 5_958 } else { 27_492 },
+            hurry: false,
             clouds: [[0.; 2]; 3],
             list: Vec::with_capacity(count),
             rays: 0,
@@ -387,7 +394,7 @@ impl Field {
     /// rays, as an offline frame has no budget and must not depend on what
     /// was drawn before it. Fine probes within the spheres of `bright` ask for
     /// four times the rays.
-    /// Any other frame keeps to `self.limit` rays. Probes that do not fit
+    /// Any other frame keeps to `self.limit` rays, or to `HURRY` times that. Probes that do not fit
     /// stay due, and go first by how near they are and how long they waited.
     pub fn schedule(&mut self, frame: u32, rays: u32, film: bool, bright: &[Vec4]) {
         self.list.clear();
@@ -418,8 +425,8 @@ impl Field {
                 let turn = i.wrapping_add(i / level.dims[0] * 3).wrapping_add(frame);
                 let ready = match *n {
                     0 => true,
-                    v if level.held(v) < URGENT => turn % spread == 0,
-                    v if v < rest => turn % level.pace == 0,
+                    v if level.held(v) < URGENT => self.hurry || turn % spread == 0,
+                    v if v < rest => self.hurry || turn % level.pace == 0,
                     _ => turn % TRICKLE == 0 || under_clouds((turn.wrapping_sub(frame) % TRICKLE) as f32),
                 };
                 if !ready && *waited == 0 {
@@ -435,7 +442,8 @@ impl Field {
             }
             start += count;
         }
-        let most = (self.limit / rays.max(1)) as usize;
+        let limit = if self.hurry { self.limit * HURRY } else { self.limit };
+        let most = (limit / rays.max(1)) as usize;
         if due.len() > most {
             self.queue(&mut due, new > NEW_WITH_MORE_RAYS);
         }
@@ -557,6 +565,10 @@ impl Field {
         self.list.clear();
         self.scheduled = 0;
     }
+    /// Whether a still should be drawn again, because its light has not come to rest.
+    pub fn settling(&self) -> bool {
+        self.hurry && self.scheduled > 0 && self.awake() > 0
+    }
     /// Probes that have not come to rest.
     pub fn awake(&self) -> usize {
         (0..3)
@@ -655,6 +667,21 @@ mod tests {
             longest = longest.max(last.iter().map(|n| 900 - n).max().unwrap());
             // A resting probe is traced once in 128 frames anyway.
             assert!(longest < 160, "{longest}");
+            // A still may take longer over each frame, so its light rests within a second.
+            let mut f = Field::new(compact);
+            f.hurry = true;
+            let mut frames = 0;
+            while frames == 0 || f.settling() {
+                f.follow(Vec3::Y);
+                f.schedule(frames, rays, false, &[]);
+                assert!(f.scheduled <= f.limit * HURRY);
+                frames += 1;
+            }
+            assert!(f.awake() == 0 && (REST.into()..80).contains(&frames), "{frames}");
+            // Without bounce light there is nothing to wait for.
+            f.hold();
+            f.wake_all(CHANGED);
+            assert!(!f.settling());
         }
     }
     #[test]

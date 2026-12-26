@@ -1208,7 +1208,7 @@ fn open_headless_device() -> Res<(wgpu::Device, wgpu::Queue)> {
         let limits = adapter.limits();
         match block_on(
             None,
-            adapter.request_device(&wgpu::DeviceDescriptor {
+            render::broken_off::request_device(&adapter, &wgpu::DeviceDescriptor {
                 label: Some("terrain-erode-headless"),
                 required_features: wgpu::Features::empty(),
                 required_limits: limits,

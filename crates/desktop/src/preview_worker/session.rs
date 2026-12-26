@@ -49,6 +49,10 @@ const VIRTUAL_SETTLE_CALM: u32 = 6;
 pub(super) const DETAIL_SETTLE_CALM: u32 = 8;
 /// Most frames that a still waits for that.
 pub(super) const DETAIL_SETTLE_LIMIT: u32 = 120;
+/// Warmup frames from which on a still also waits for its bounce light.
+pub(super) const LIGHT_SETTLE_WARMUP: u32 = 8;
+/// Most frames that this takes. They draw no picture.
+pub(super) const LIGHT_SETTLE_LIMIT: u32 = 120;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -2302,8 +2306,13 @@ fn trace_view(r: &mut Renderer, game: &Game, trace: Trace<'_>, present: &dyn Fn(
 fn sample_view(r: &Renderer, game: &Game, trace: Trace<'_>, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
     use super::diagnose::wait_on;
     let read = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
+    let before = render::broken_off::total();
     let mut report = read(wait_on(r, r.path_start(game, &trace.options.to_string()))?)?;
     while report["done"].is_null() {
+        // The worker begins again, so more samples would be for nothing.
+        if render::broken_off::total() != before {
+            return Err(render::broken_off::WHY.into());
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
@@ -2365,11 +2374,17 @@ fn draw_view_with_game(
     }
     let lens = resolve_lens(world, game, spec, spatial)?;
 
+    let draws = count.max(1);
+    let traced = trace.is_some();
+    // With enough warmup frames the bounce light of a still comes to rest first, in frames
+    // without a picture, unless it comes from the path tracer.
+    let light = first && draws > LIGHT_SETTLE_WARMUP && !traced;
     let present_spatial = |r: &mut Renderer,
                            g: &Game,
                            reset: bool,
                            capture: bool,
-                           dbg: u32|
+                           dbg: u32,
+                           settle: bool|
      -> Res<()> {
         let mut opts = lens.as_object().cloned().unwrap_or_default();
         opts.insert("scale".into(), json!(1.0));
@@ -2377,7 +2392,8 @@ fn draw_view_with_game(
         opts.insert("seconds".into(), json!(f64::from(tick) / 60.0));
         opts.insert("jitter".into(), json!(jitter));
         opts.insert("cut".into(), json!(reset || cut));
-        opts.insert("clearGi".into(), json!(reset));
+        opts.insert("clearGi".into(), json!(reset && (settle || !light)));
+        opts.insert("settle".into(), json!(settle));
         if dbg != 0 {
             opts.insert("debug".into(), json!(dbg));
         }
@@ -2418,7 +2434,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, frames_drawn == 0, false, 0)?;
+            present_spatial(r, game, frames_drawn == 0, false, 0, false)?;
             frames_drawn += 1;
             let served = serve_pages(r, store, scenery, prefix, loaded_pages)?;
             pages += served;
@@ -2446,7 +2462,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, frames_drawn == 0, false, 0)?;
+            present_spatial(r, game, frames_drawn == 0, false, 0, false)?;
             frames_drawn += 1;
             let names = serve_tiles(r, store, prefix, virtual_cache)?.unwrap_or_default();
             let had_new = !names.is_empty();
@@ -2473,9 +2489,19 @@ fn draw_view_with_game(
         }));
     }
 
+    if light && let HeadlessView::Spatial(r) = view {
+        for i in 0..LIGHT_SETTLE_LIMIT {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Capture cancelled".into());
+            }
+            present_spatial(r, game, i == 0, false, debug, true)?;
+            if !r.light_settling() {
+                break;
+            }
+        }
+    }
+
     // A still that is warmed up at all also waits for its detail to settle.
-    let draws = count.max(1);
-    let traced = trace.is_some();
     let (mut i, mut calm, mut is_last) = (0, 0, false);
     while !is_last {
         if cancelled.load(Ordering::Acquire) {
@@ -2486,7 +2512,7 @@ fn draw_view_with_game(
         let reset = first && i == 0;
         match view {
             HeadlessView::Spatial(r) => {
-                present_spatial(r, game, reset, is_last && !traced, debug)?;
+                present_spatial(r, game, reset, is_last && !traced, debug, false)?;
                 calm = if r.settling() { 0 } else { calm + 1 };
             }
             HeadlessView::Planar(r) => {
@@ -2507,7 +2533,7 @@ fn draw_view_with_game(
     // Trace the frame just drawn, then draw it once more with that light.
     if let Some(trace) = trace {
         let r = view.spatial_mut().ok_or("pathTrace needs a scene with a perspective camera")?;
-        let present = |r: &mut Renderer, keep: bool| present_spatial(r, game, false, keep, 0);
+        let present = |r: &mut Renderer, keep: bool| present_spatial(r, game, false, keep, 0, false);
         settled.trace = Some(trace_view(r, game, trace, &present, cancelled, progress)?);
     }
 

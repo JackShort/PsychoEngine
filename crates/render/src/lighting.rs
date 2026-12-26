@@ -1159,6 +1159,10 @@ impl Transport{
     if self.carried{dispatch(e,"moved origin",&self.carry.0,&self.carry.1,(self.count as u32).div_ceil(64),1,None)}
  }
  /// Probes and reflection texels of this frame's update, in threads.
+ /// Whether the frames that follow may take longer for the bounce light, as a still's may.
+ pub fn hurry(&mut self,on:bool){self.field.hurry=on}
+ /// Whether such a frame should be drawn again, because the light has not come to rest.
+ pub fn settling(&self)->bool{self.field.settling()}
  pub fn threads(&self)->u32{self.field.list.len()as u32*PROBE_LANES+self.reflection_rays}
  /// Give the frame the records its update wrote.
  pub fn publish(&self,e:&mut w::CommandEncoder){

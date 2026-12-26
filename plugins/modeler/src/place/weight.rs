@@ -1,7 +1,7 @@
 //! What the bodies of a model weigh, and which joints that would move.
 use super::{Group, tidy};
 use glam::{DAffine3, DVec3};
-use crate::kernel::{Solid, doc::JointKind, model::Model, weight::shares};
+use crate::kernel::{doc::JointKind, model::Model, weight::shares};
 
 pub(super) const GRAVITY: f64 = 9.81;
 
@@ -39,16 +39,7 @@ pub(super) fn doubt(model: &Model, rows: &[(String, f64, Vec<(usize, f64)>)]) ->
     ))
 }
 
-pub(super) fn centroid(solid: &Solid) -> DVec3 {
-    let (mut six, mut sum) = (0., DVec3::ZERO);
-    for t in 0..solid.triangles.len() {
-        let [a, b, c] = solid.corners(t);
-        let v = a.dot(b.cross(c));
-        six += v;
-        sum += (a + b + c) * v / 4.;
-    }
-    if six.abs() > 1e-15 { sum / six } else { solid.bounds().map_or(DVec3::ZERO, |b| b.center()) }
-}
+pub(super) use crate::kernel::weight::centre as centroid;
 /// The weight of a body and of everything that hangs on it.
 pub(super) fn carried(list: &[Group], model: &Model, of: &[usize], weights: &[(f64, DVec3)], root: usize) -> Vec<(f64, DVec3)> {
     let above = |g: usize| model.parts[list[g].lead].parent.map(|p| of[p]).filter(|a| *a != g);

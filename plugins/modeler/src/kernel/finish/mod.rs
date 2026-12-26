@@ -634,6 +634,7 @@ impl Shapes {
             solid: p.solid.clone(),
             material: p.material,
             joint: p.joint.as_ref().map(joint),
+            reach: p.reach.clone(),
             sockets: vec![],
             decals: vec![],
             pelts: vec![],

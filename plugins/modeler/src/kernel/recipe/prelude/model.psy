@@ -239,6 +239,18 @@ const partRef = kind("a part or its name", partName)
 const parentRef = kind("a part, its name, or null for none", (v, at) => v === null ? null : partName(v, at))
 const jointRef = kind("a joint such as hinge({ axis: \"y\", at: base.at(\"top\") })", (v, at) => kindOf(v) === "joint" ? v : refuse(v, "a joint such as hinge({ axis: \"y\", at: base.at(\"top\") })", at))
 const materialRef = kind("a material", (v, at) => materialIndex(v, at))
+// Two places that a part stays between.
+const REACH_EG = "reach: { from: boom.at(\"pin\"), to: stick.at(\"pin\") }"
+const placeOn = kind("a spot on another part such as boom.at(\"pin\")", (v, at) => {
+  if (kindOf(v) === "spot" && v.near && !v.data.own) return v
+  if (kindOf(v) === "part") refuse(v, "a spot on another part", at, { fix: `${v.name}.at("center")` })
+  return refuse(v, "a spot on another part such as boom.at(\"pin\"), so that it moves along with that part", at)
+})
+const twoPlaces = fields("an object such as { from: boom.at(\"pin\"), to: stick.at(\"pin\") }", {
+  from: placeOn, to: placeOn,
+  stretch: kind("true, or the metres after which its pattern repeats", (v, at) => typeof v === "boolean" ? v : typeof v === "number" ? above.read(v, at) : refuse(v, "true, or the metres after which its pattern repeats", at)),
+}, ["from", "to"])
+const reachOf = kind(twoPlaces.want, (v, at) => twoPlaces.read(v, { ...at, eg: REACH_EG }))
 const COATS = ["feathers", "down", "fur", "scales", "shingles", "leaves", "straw"]
 const COAT_EG = "coat: { kind: \"fur\", length: 0.02, flow: \"back\", bare: [sphere(0.03).at([0, 1.6, -0.1])] }"
 const toward = kind("a side such as \"back\", \"up\", \"down\" or a direction [x, y, z]", (v, at) => way.read(v === "down" ? "bottom" : v === "up" ? "top" : v, at))
@@ -271,7 +283,7 @@ const coat = kind(`one of ${COATS.join(", ")}, an object such as { kind: "fur", 
   for (const k of Object.keys(COAT)) if (has(v, k)) k === "flow" && v.flow === "along" ? out.along = true : out[k] = COAT[k].read(v[k], inner(at, k))
   return out
 })
-const PART = form("part", ["name", "shape"], { name: label, shape, parent: parentRef, joint: jointRef,
+const PART = form("part", ["name", "shape"], { name: label, shape, parent: parentRef, joint: jointRef, reach: reachOf,
   material: materialRef, sockets, collider: some(collider), touches: some(partRef), decals: some(decal), coat: some(coat), bone: label, mass: kilograms }, ["name", "shape"], "part(\"body\", box(1, 1, 1))")
 const rigid = new Map()     // hard parts and the bone each goes with
 // `home` is the placed assembly a spot moves along with.
@@ -298,6 +310,8 @@ const define = (o, home) => {
   parts.push({
     name: o.name, node: moving ? follow(moving.base.shape.node, own) : placed, parent: o.parent ?? undefined, material: o.material ?? moving?.base.material,
     joint: o.joint && { ...o.joint.data, pivot: resolve(o.joint.at, o.shape.node, home) },
+    reach: o.reach && { from: resolve(o.reach.from), to: resolve(o.reach.to), on: o.reach.to.near.name,
+      stretch: o.reach.stretch === true ? 0 : o.reach.stretch || undefined },
     sockets: both("sockets"), decals: both("decals"), coats: o.coat, colliders: hulls, touches: o.touches, mass: o.mass ?? moving?.base.mass, line: site.line, site,
   })
   const inside = {}
@@ -329,8 +343,17 @@ const partMethods = {
 const part = (...args) => {
   enter("part")
   building = typeof args[0] === "string" ? args[0] : null
-  const o = read(PART, args)
-  const { joint } = o
+  let o = read(PART, args)
+  const { joint, reach } = o
+  if (reach) {
+    const { from, to } = reach
+    for (const k of ["joint", "parent", "bone"]) if (has(o, k)) fail("bad_value", `part("${o.name}") has ${k} and reach. A part that reaches hangs between its two places and moves with them.`, { fix: `Leave out \`${k}\`.` })
+    if (o.shape.moving) fail("bad_value", `part("${o.name}") is an assembly, and only a shape that stays whole can reach between two places.`, { fix: "Build the part from plain shapes." })
+    if (from.near.name === to.near.name) fail("bad_value", `part("${o.name}") reaches between two places on "${to.near.name}", so it has nothing to follow.`, { fix: `Put one of the two places on another part. ${REACH_EG}` })
+    const shape = emit({ op: "reach", of: o.shape.node, from: resolve(from), to: resolve(to) }, { name: from.near.name, sunk: false })
+    // It is fastened to both.
+    o = { ...o, shape, parent: from.near.name, touches: [...new Set([...(o.touches ?? []), from.near.name, to.near.name])] }
+  }
   const parent = has(o, "parent") ? o.parent : (joint?.at.near ?? o.shape.near)?.name ?? null
   if (parent === o.name) fail("unknown_part", `part("${o.name}") cannot be its own parent.`, { fix: "parent: base" })
   // Sinking one part into another says that they are meant to overlap.

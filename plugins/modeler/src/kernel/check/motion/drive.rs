@@ -103,6 +103,27 @@ impl Drive {
     }
 }
 
+/// The same for a part that reaches: how fast its two places move, and what
+/// lies beyond them. Looked at in a row of poses, with some room to spare.
+pub fn reaching(scene: &Scene, drive: &Drive, part: usize) -> f64 {
+    const LOOKS: usize = 48;
+    let p = scene.part(part);
+    let (Some(r), Some(up)) = (&p.reach, p.parent) else { return 0. };
+    let route = Route::new(scene, part, part);
+    let ends: Vec<[DVec3; 2]> = (0..=LOOKS)
+        .map(|k| {
+            let x = drive.range[0] + (drive.range[1] - drive.range[0]) * k as f64 / LOOKS as f64;
+            let pose = Pose::new(scene, &route, &[(drive, x)]);
+            [pose.part(up).transform_point3(r.from), pose.part(r.to).transform_point3(r.at)]
+        })
+        .collect();
+    let near = ends.iter().map(|[a, b]| a.distance(*b)).fold(f64::INFINITY, f64::min).max(1e-3);
+    let far = p.solid.points.iter().map(|q| q.length()).fold(0., f64::max);
+    let step = (drive.range[1] - drive.range[0]).max(1e-9) / LOOKS as f64;
+    let most = ends.windows(2).map(|w| w[0][0].distance(w[1][0]) + w[0][1].distance(w[1][1])).fold(0., f64::max);
+    most / step * (far / near).max(1.) * 1.5
+}
+
 /// A door turns about a corner of its own thickness, and that corner rubs the
 /// frame. The hub covers it. A fan's hub covers only its middle.
 fn hub(scene: &Scene, part: usize, joint: &Joint) -> f64 {
@@ -125,6 +146,18 @@ fn hub(scene: &Scene, part: usize, joint: &Joint) -> f64 {
 pub struct Route(Vec<usize>);
 impl Route {
     pub fn new(scene: &Scene, a: usize, b: usize) -> Self {
+        if scene.reaches(a) || scene.reaches(b) {
+            // It hangs on two others, so everything above may matter.
+            let mut out = std::collections::BTreeSet::new();
+            let mut open = vec![a, b];
+            while let Some(i) = open.pop() {
+                if out.insert(i) {
+                    let p = scene.part(i);
+                    open.extend(p.parent.into_iter().chain(p.reach.as_ref().map(|r| r.to)));
+                }
+            }
+            return Self(out.into_iter().collect());
+        }
         let (mut a, mut b) = (Some(a), Some(b));
         let mut out = vec![];
         // A part comes after its parent, so the later of two is never above
@@ -157,6 +190,11 @@ impl<'a> Pose<'a> {
         let mut pose = Self { world: &scene.world, route: &route.0, moved: Vec::with_capacity(route.0.len()) };
         for &i in &route.0 {
             let p = scene.part(i);
+            if let Some(r) = &p.reach {
+                let above = p.parent.map_or(DAffine3::IDENTITY, |k| pose.part(k));
+                pose.moved.push(above * r.local(&above, &pose.part(r.to)));
+                continue;
+            }
             let rest = DAffine3::from_translation(p.origin);
             let own = moved.iter().filter(|(d, _)| d.joint == i).fold(rest, |m, (d, x)| m * d.motion(*x));
             pose.moved.push(p.parent.map_or(own, |k| pose.part(k) * own));

@@ -6,6 +6,8 @@ import {profileWindow} from './window.mjs'
 import {instrument} from './page.mjs'
 import {installLiveEdit} from './edit.mjs'
 import {installStudio} from './studio.mjs'
+import {handMath} from './hand.mjs'
+import {installHandles} from './handles.mjs'
 import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
@@ -312,7 +314,56 @@ export function createStudioBroker({
     throw Error('No live swap transport configured')
   }
 
-  async function handleAction(req){
+  /** Show a new revision. If the game can't take it, the project gives it back. */
+  async function showOrTakeBack(revision,poseMode,{what,expectedTick=null}){
+    const prevState={...getLiveState()}
+    try{
+      return {applied:await buildAndSwapRevision(revision,poseMode,expectedTick)}
+    }catch(swapErr){
+      setLiveState(prevState)
+      let rollbackRevision=null,rolledBack=false,rollbackError=null
+      try{
+        // Somebody else may have written since. Only this revision goes.
+        const rb=await runPe('revision.revert',{
+          base:(await runPe('session.attach',{})).revision,
+          revision,
+          message:`Studio rollback after failed swap of ${what}`,
+          requestKey:nextKey('rollback'),
+        })
+        rollbackRevision=rb?.revision||null
+        rolledBack=true
+      }catch(rbErr){
+        rollbackError=String(rbErr?.message||rbErr)
+      }
+      return {failed:{
+        message:String(swapErr?.message||swapErr),
+        rolledBack,
+        rollbackRevision,
+        rollbackError,
+        liveRevision:prevState.revision,
+        liveBuild:prevState.build,
+        details:swapErr?.details||null,
+      }}
+    }
+  }
+  const notShown=({message,...failed},name)=>({
+    ...failed,
+    error:failed.rolledBack
+      ?`${name} live-swap failed and rolled back cleanly: ${message}`
+      :`${name} live-swap failed (rollback error: ${failed.rollbackError}): ${message}`,
+  })
+
+  // One change after the other. Each starts from the revision the last one left.
+  const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision'])
+  let changing=Promise.resolve()
+  function handleAction(req){
+    if(!CHANGES.has(req?.op))return act(req)
+    const task=changing.then(()=>act(req))
+    changing=task.catch(()=>{})
+    return task
+  }
+
+  async function act(req){
     try{
       const op=req?.op
       if(op==='describeParams')return await describeParams()
@@ -485,53 +536,34 @@ export function createStudioBroker({
             invalidated:reverted.invalidated||[],
           }
         }
-        try{
-          const applied=await buildAndSwapRevision(reverted.revision,req.poseMode||'preserve',req.expectedTick??null)
-          undoStack.push({fromRev:head,toRev:reverted.revision})
-          redoStack.length=0
-          let postSnap=null
-          try{postSnap=await captureSnapshot(reverted.revision)}catch{}
-          return {
-            ok:true,
-            revertedTarget:target,
-            previousHead:head,
-            revision:reverted.revision,
-            build:applied.build,
-            changes:reverted.changes??0,
-            diff:reverted.diff||[],
-            invalidated:reverted.invalidated||[],
-            applied:applied.applied||null,
-            snapshot:snapshotSummary(postSnap),
-          }
-        }catch(swapErr){
-          setLiveState(prevState)
-          let rollbackRevision=null,rolledBack=false,rollbackError=null
-          try{
-            const rb=await runPe('revision.revert',{
-              base:reverted.revision,
-              revision:reverted.revision,
-              message:`Studio rollback after failed swap of ${target.slice(0,12)}`,
-              requestKey:nextKey('rollback'),
-            })
-            rollbackRevision=rb?.revision||null
-            rolledBack=true
-          }catch(rbErr){
-            rollbackError=String(rbErr?.message||rbErr)
-          }
-          const msg=String(swapErr?.message||swapErr)
-          return {
-            error:rolledBack
-              ?`Revert live-swap failed and rolled back cleanly: ${msg}`
-              :`Revert live-swap failed (rollback error: ${rollbackError}): ${msg}`,
-            rolledBack,
-            rollbackRevision,
-            rollbackError,
-            previousHead:head,
-            liveRevision:prevState.revision,
-            liveBuild:prevState.build,
-            details:swapErr?.details||null,
-          }
+        const {applied,failed}=await showOrTakeBack(reverted.revision,req.poseMode||'preserve',{what:target.slice(0,12),expectedTick:req.expectedTick??null})
+        if(failed)return {...notShown(failed,'Revert'),previousHead:head}
+        undoStack.push({fromRev:head,toRev:reverted.revision})
+        redoStack.length=0
+        let postSnap=null
+        try{postSnap=await captureSnapshot(reverted.revision)}catch{}
+        return {
+          ok:true,
+          revertedTarget:target,
+          previousHead:head,
+          revision:reverted.revision,
+          build:applied.build,
+          changes:reverted.changes??0,
+          diff:reverted.diff||[],
+          invalidated:reverted.invalidated||[],
+          applied:applied.applied||null,
+          snapshot:snapshotSummary(postSnap),
         }
+      }
+      if(op==='standing'){
+        // The ground under objects, for the page that knows it only around the origin.
+        const ground={}
+        for(const id of (Array.isArray(req.ids)?req.ids:[]).slice(0,64).map(String)){
+          const row=(await runPe('scene.query',{id,world:true,limit:1}))?.rows?.[0]
+          const y=row?.world?.[13]??row?.world?.[3]?.[1],own=row?.components?.Transform?.translation?.[1]
+          if(Number.isFinite(y)&&Number.isFinite(own))ground[id]=y-own
+        }
+        return {ground}
       }
       if(op==='patch'){
         const prevState={...getLiveState()}
@@ -539,8 +571,10 @@ export function createStudioBroker({
         if(prevState.revision&&!revisionSnapshots.has(prevState.revision)&&req.captureSnapshots){
           try{await captureSnapshot(prevState.revision)}catch{}
         }
-        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],requestKey:nextKey('patch')})
-        const applied=await buildAndSwapRevision(patched.revision,req.poseMode||'preserve')
+        const message=typeof req.message==='string'?req.message.trim().slice(0,300):''
+        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],...(message&&{message}),requestKey:nextKey('patch')})
+        const {applied,failed}=await showOrTakeBack(patched.revision,req.poseMode||'preserve',{what:message.slice(0,120)||patched.revision.slice(0,12)})
+        if(failed)return notShown(failed,'Edit')
         undoStack.push({fromRev:head,toRev:patched.revision})
         redoStack.length=0
         if(req.captureSnapshots){
@@ -622,13 +656,17 @@ if(config.profile)await page.addInitScript(profile=>{
   localStorage.setItem('arcade.preferences.1',JSON.stringify({quality:profile}))
   localStorage.setItem('banner-preferences',JSON.stringify({profile}))
 },config.profile)
+// The page and the worker calculate with the same functions.
+const handSource='globalThis.__handMath='+handMath+'\n'
 await page.addInitScript(instrument)
 if(config.editable){
   await page.addInitScript(installLiveEdit,{build,revision:config.revision||null})
+  await page.addInitScript({content:handSource})
+  await page.addInitScript(installHandles)
   await page.addInitScript(installStudio)
 }
 await page.addInitScript(installUI)
-const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n'
+const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n;'+handSource
 for(const name of ['main.mjs','runtime.mjs']){
   const original=await fs.readFile(path.join(root,manifest.files[name].path))
   if(createHash('sha256').update(original).digest('hex')!==manifest.files[name].sha256)throw Error('Sealed player changed')
@@ -959,6 +997,7 @@ async function dispatch({op,args:a={},token}){
     }
     case 'selection':{
       const edit=await page.evaluate(()=>globalThis.__liveEdit?.state()??null)
+      const hand=await page.evaluate(()=>globalThis.__studioHandState?.()??null)
       const st=await status()
       const base={
         editable:!!config.editable,
@@ -980,6 +1019,7 @@ async function dispatch({op,args:a={},token}){
         camera:edit?.camera??null,
         selection:edit?.selection??[],
         hover:edit?.hover??null,
+        hand,
       }
       if(!base.camera){
         const q=await inspect({parts:['camera']},false)

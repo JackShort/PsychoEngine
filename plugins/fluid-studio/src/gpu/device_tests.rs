@@ -16,9 +16,11 @@ fn work_that_the_system_breaks_off_is_done_again() {
             for n in 0..3 {
                 let mut w = gpu.work();
                 w.run(&kernel, &[&from, &to], [1, 1, 1]);
-                // The one in the middle gets lost, as if the card had dropped it.
+                // The one in the middle gets lost, and the system says so.
                 if tries > broken || n != 1 {
                     w.go();
+                } else {
+                    gpu.pretend.fetch_add(1, Relaxed);
                 }
             }
             gpu.fetch(&[(&to, 16)])

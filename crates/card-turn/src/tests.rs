@@ -8,6 +8,8 @@ use std::{
 };
 
 const CHILD: &str = "PSYCHOENGINE_CARD_TURN_CHILD";
+#[cfg(target_vendor = "apple")]
+const LOSES: &str = "PSYCHOENGINE_CARD_TURN_LOSES";
 const WORKER: &str = "PSYCHOENGINE_CARD_TURN_WORKER";
 
 fn turns(most: usize, patience: Duration) -> &'static Turns {
@@ -138,6 +140,37 @@ fn one_process_has_the_card_until_it_ends() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// This program again with a test that loses work, and what its second run does then.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_test_that_lost_work_runs_again() {
+    let run = |how: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let out = command.args(["tests::the_test_that_loses_work", "--exact", "--test-threads=2"]).env(LOSES, how).env_remove(PARENT).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (code, said) = run("once");
+    assert!(code == Some(0) && said.contains("the_test_that_loses_work: the system broke off") && said.contains("ran again and passed"), "{code:?} {said}");
+    let (code, said) = run("fails");
+    assert!(code == Some(101) && said.contains("ran again and failed") && said.contains("half a picture"), "{code:?} {said}");
+    let (code, said) = run("always");
+    assert!(code == Some(101) && said.contains("3 more times"), "{code:?} {said}");
+    let (code, said) = run("thread");
+    assert!(code == Some(101) && said.contains("which is no test"), "{code:?} {said}");
+}
+#[cfg(target_vendor = "apple")]
+#[test]
+fn the_test_that_loses_work() {
+    let Some(how) = std::env::var_os(LOSES) else { return };
+    again::listen();
+    let first = std::env::var_os("PSYCHOENGINE_TEST_AGAIN").is_none();
+    if first || how == "always" {
+        let test = thread::current();
+        world::broken_off::tell(if how == "thread" { "worker" } else { test.name().unwrap() });
+    }
+    assert!(first || how != "fails", "half a picture");
+}
+
 /// A test that opens a device without a turn stays unseen until a driver gives up.
 #[test]
 fn every_file_that_opens_the_card_takes_a_turn() {
@@ -155,6 +188,10 @@ fn every_file_that_opens_the_card_takes_a_turn() {
                 if opens && !text.contains("card_turn::take") {
                     found.push(path.file_name().unwrap().to_string_lossy().into_owned());
                 }
+                // Only a device from there tells when the system breaks its work off.
+                // The one in render.rs is the browser's.
+                let known = path.ends_with("render/src/broken_off.rs") || path.ends_with("render/src/broken_off_tests.rs") || text.matches(".request_device(").count() == usize::from(path.ends_with("render/src/render.rs"));
+                assert!(known, "{}: open devices with `render::broken_off::request_device(&adapter, ..)`", path.display());
                 // The default instance does not read `WGPU_BACKEND`: a run meant
                 // for Direct3D 12 took Vulkan and nobody noticed.
                 let chosen = !text.contains(".request_adapter(") || !text.contains("::Instance::default()") || !text.contains("card_turn::take");

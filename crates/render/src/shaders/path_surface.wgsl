@@ -458,7 +458,7 @@ fn pt_surface(q:PathPoint,d:vec3f,first:bool,inside:bool)->PathSurface{
         // As in main.wgsl, where the pane's alpha scales what it adds: glass
         // that is only part clear keeps little matte light.
         s.diffuse*=(1.-s.glass)*(1.-.86*s.glass);
-        s.glow*=pane_alpha(m.layer,abs(dot(s.g,s.v)));
+        s.glow*=pane_glow(m.layer,abs(dot(s.g,s.v)));
         s.tint=clamp(base,vec3f(.05),vec3f(.995));
         s.solid=(q.flags&PT_SOLID)!=0u;
         s.inside=s.solid&&!q.front&&inside;

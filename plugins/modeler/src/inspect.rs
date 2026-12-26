@@ -206,6 +206,8 @@ fn parts(record: &Record, rev: &str, a: &Value) -> Result<Value> {
     let rows = record
         .parts
         .iter()
+        // The further pieces of one that stretches say nothing new.
+        .filter(|p| p.reach.as_ref().and_then(|r| r.pieces).is_none_or(|[_, piece]| piece == 0))
         .map(|p| {
             let mut row = json!({"name":p.name,"size":p.size().map(tidy),"center":p.center().map(tidy),"triangles":p.triangles,"material":p.materials.join("+")});
             if let Some(v) = &p.parent {
@@ -213,6 +215,9 @@ fn parts(record: &Record, rev: &str, a: &Value) -> Result<Value> {
             }
             if p.joint.is_some() {
                 row["joint"] = json!(changes::joint(p));
+            }
+            if let Some(v) = changes::reach(p) {
+                row["reach"] = json!(v);
             }
             if !p.sockets.is_empty() {
                 row["sockets"] = json!(p.sockets.iter().map(|s| &s.name).collect::<Vec<_>>());
@@ -287,6 +292,9 @@ fn part(record: &Record, made: &Made, name: &str) -> Result<Value> {
             row["physics"] = json!(j.physics);
         }
         row["axis"] = json!(known.joint.as_ref().map(|j| j.axis));
+    }
+    if let Some(v) = changes::reach(known) {
+        row["reach"] = json!(v);
     }
     if !known.sockets.is_empty() {
         // Model space, like every other place in this answer.

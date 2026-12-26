@@ -89,6 +89,20 @@ A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever ch
 
 A new probe has few rays, and one of them can meet the wall right behind a lamp. While the probe holds few samples, its brightest ray counts for no more than the others together, with more allowed for each sample. Otherwise a whole house front would flash yellow until the mean has settled.
 
+### Stills
+
+`render.capture`, `view.capture` and `view.diagnose` hold the camera, so they need no more light than the last frame shows. With a `warmup` of 8 frames or more, and so by default, light comes first: up to 120 frames that draw shadows and bounce light but no picture, with up to eight times the usual rays, until every probe has come to rest. That takes about 55 of them. The frames of the warmup follow. The picture then shows the light that a player sees after standing still for a few seconds. A smaller `warmup` doesn't wait, and neither do `render.sweep` by default, the later frames of a clip and [path-traced stills](path-tracer.md).
+
+Stills used to be taken after 16 frames, when many probes had hardly any light yet. Distance of a default still from one after 600 frames at 960 × 540, as the mean of all pixels in steps of 255, and the share of pixels that are off by more than 5:
+
+| Scene | Standard, before | now | Compact, before | now |
+| --- | --- | --- | --- | --- |
+| `lighting-depth.psy`, a room with lamps | 0.6, 2% | 0.1, 0% | 1.0, 1% | 0.1, 0% |
+| `highland.psy`, open country | 0.7, 1% | 0.1, 0% | 1.2, 0% | 0.2, 0% |
+| `bench-courtyard.psy`, shaded walls | 3.5, 23% | 0.5, 0% | 12.3, 64% | 0.7, 0% |
+
+On a busy M2 Max at 960 × 540 a still of the courtyard takes 1.6 to 2.1 s on Standard and 0.8 s on Compact, and one of the room 1.5 to 1.8 s and 0.7 to 1.1 s. When other work took more of the computer, the room took 2.6 to 3.4 s and 1.8 to 2.2 s, against 0.6 to 1.2 s and 0.5 to 1.0 s with a `warmup` of 7, which doesn't wait.
+
 ### Scenes with more boxes than rows
 
 Rays test at most 98,304 boxes of models that can move, and fewer beside the boxes of static scenery. Up to 40,960 of them a piece of a model may stand as several boxes, and after that as one. `omittedProxies` under `geometry.visuals` in `inspect` counts the boxes without room. A scene that has some traces the ones that look largest from the focus, with more weight for those that glow. They are chosen again when the focus has gone 4 m. A film chooses them for every picture. A box that is taken in or left out for that wakes no probe: it is small or far, and nothing in the scene has changed.

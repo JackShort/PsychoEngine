@@ -11,6 +11,7 @@ mod figure;
 mod floor;
 mod keep;
 mod level;
+mod links;
 mod past;
 mod pieces;
 mod pose;
@@ -24,6 +25,7 @@ mod weight;
 
 pub use draft::Source;
 pub use keep::{alike, forget, keep, tell};
+pub use links::level as unlink;
 pub use past::{Old, joints, read};
 pub use pieces::{condense, owners, pieces};
 pub use shine::mirrored;
@@ -295,12 +297,13 @@ pub fn over(olds: &[Old], p: &Project, source: &Source, a: &Value) -> Result<Pla
             notices.extend(tell(&m.key, &kept, value));
             parts.push((component, now));
         }
-        if m.rides {
-            riders.extend(ride(e, &m.key, &want.name, &parts));
+        if let Some(up) = &m.rides {
+            riders.extend(ride(e, &m.key, up, &parts));
             continue;
         }
-        // It may have been a wheel that drives.
-        if let Some(e) = e.filter(|e| e.parent.as_deref() == Some(&want.name)) {
+        // It may have been a wheel that drives, or a part that reached.
+        let rode = |e: &&Entity| e.parent.as_deref() == Some(&want.name) || e.components.body.is_none() && e.parent.as_ref().is_some_and(|up| stand::within(up, &want.name));
+        if let Some(e) = e.filter(rode) {
             ops.push(json!({"op":"reparent","entity":m.key}));
             if e.components.driver == Some(Default::default()) {
                 ops.push(json!({"op":"component.remove","entity":m.key,"component":"Driver"}));
@@ -318,12 +321,13 @@ pub fn over(olds: &[Old], p: &Project, source: &Source, a: &Value) -> Result<Pla
     let mut play = p.game.play.as_ref().map(serde_json::to_value).transpose()?.unwrap_or_else(|| json!({}));
     let untouched = play.clone();
     let hangs = |id: &str| p.by_id(id).and_then(|e| e.parent.as_deref()).is_some_and(|up| up != want.name);
-    let roots: BTreeSet<String> = new.made.iter().filter(|m| !m.rides && !hangs(&m.key)).map(|m| m.key.clone()).collect();
-    let several = new.made.iter().filter(|m| !m.rides).count() > 1 || way.drives;
+    let roots: BTreeSet<String> = new.made.iter().filter(|m| m.rides.is_none() && !hangs(&m.key)).map(|m| m.key.clone()).collect();
+    let several = new.made.iter().filter(|m| m.rides.is_none()).count() > 1 || way.drives;
     let none = BTreeSet::new();
     terrain.enlist(&mut play, if several { &roots } else { &none }, |id| gone(id) || several && bodies.contains(id) && !roots.contains(id) && !hangs(id), &mut notices);
     let joints = ties::connect(p, olds, &new, &mut play, &gone, &mut notices)?;
     let (told, script, linked) = wheels(p, &want, model, &new, olds, &joints, &terrain, &mut play, &mut ops, &mut notices)?;
+    links::link(p, &want.name, &new, &mut play, &mut ops, &mut notices)?;
     notices.extend(screw::notice(&new.screws, linked));
     if play != untouched {
         ops.push(json!({"op":"game.set","field":"play","value":play}));

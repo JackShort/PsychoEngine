@@ -90,6 +90,7 @@ fn roots(doc: &mut Doc) -> Vec<&mut Ref> {
     for p in &mut doc.parts {
         out.push(&mut p.node);
         out.extend(p.joint.as_mut().into_iter().flat_map(|j| j.pivot.refs_mut()));
+        out.extend(p.reach.as_mut().into_iter().flat_map(|r| r.from.refs_mut().chain(r.to.refs_mut())));
         out.extend(p.sockets.iter_mut().flat_map(|s| s.anchor.refs_mut()));
         out.extend(p.decals.iter_mut().flat_map(|d| d.anchor.refs_mut()));
         out.extend(p.coats.iter_mut().flat_map(|c| c.shapes_mut()));
@@ -106,7 +107,7 @@ fn inputs_mut(op: &mut Op) -> Vec<&mut Ref> {
         Op::Follow { of, to } => vec![of, to],
         Op::Cut { from, tools, .. } => std::iter::once(from).chain(tools).collect(),
         Op::Blend { items, minus, .. } => items.iter_mut().chain(minus).collect(),
-        Op::Place { of, from, to, .. } => [Some(of), anchor(from), anchor(to)].into_iter().flatten().collect(),
+        Op::Place { of, from, to, .. } | Op::Reach { of, from, to } => [Some(of), anchor(from), anchor(to)].into_iter().flatten().collect(),
         Op::Slice { of, .. } | Op::Bevel { of, .. } | Op::Shell { of, .. } | Op::Bend { of, .. } | Op::Twist { of, .. }
         | Op::Taper { of, .. } | Op::Subdivide { of, .. } | Op::Reduce { of, .. } | Op::Displace { of, .. } | Op::Transform { of, .. } | Op::Mirror { of, .. }
         | Op::Array { of, .. } | Op::Paint { of, .. } | Op::Rename { of, .. } | Op::Mark { of, .. } => vec![of],

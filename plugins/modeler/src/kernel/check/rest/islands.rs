@@ -57,7 +57,9 @@ pub fn find(scene: &Scene, pairs: &[Contact]) -> Vec<Island> {
     let mut pieces: Vec<Piece> = vec![];
     for (i, first) in first.iter_mut().enumerate() {
         *first = pieces.len();
-        pieces.extend(shells(scene, i));
+        if !scene.items[i].again {
+            pieces.extend(shells(scene, i));
+        }
     }
     let mut union = Union((0..pieces.len()).collect());
     for i in scene.solid().filter(|&i| scene.items[i].body.shells > 1) {

@@ -73,6 +73,9 @@ struct Camera{
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,clouds:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
+    /// Work on the bounce light and the shadows it needs alone, faster than play could afford,
+    /// and draw no picture. A still does so until `light_settling` says no.
+    settle:bool,
     /// A frame of a live player. Its `cut` and `clearGi` follow a resize or a quality change,
     /// which must not restart what is moving. Films and stills start afresh with them.
     live:bool,
@@ -105,7 +108,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,settle:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -2237,7 +2240,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let hidden=offline||camera.tiles_only||self.lead.advancing()||self.plugin_lead.advancing();
+      let hidden=offline||camera.tiles_only||camera.settle||self.lead.advancing()||self.plugin_lead.advancing();
       // A window has few images and gives one back only once it has left the screen, which is long
       // into the picture before this. So a picture asks for it last, when all else is handed over.
       // Else the graphics card would run out of work while the image is still shown.
@@ -2638,6 +2641,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
       r.transport.news=r.world.visuals.as_ref().map(|m|m.news()).unwrap_or_default();
+      r.transport.hurry(camera.settle);
       let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
@@ -2664,7 +2668,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,
           std::array::from_fn(|k|r.world.visuals.as_ref().map(|v|v.sun_casters(k)).unwrap_or_default()),&self.program.sun_tiles,stale,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind,&r.distant.tiles.tiles);
-      if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
+      if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only&&!camera.settle);}
       #[cfg(not(target_arch="wasm32"))]
       self.prepare_notes(!matches!(camera.debug,4|12));
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
@@ -2749,7 +2753,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let mut journal=Journal::default();
       if let Some(clock)=&mut self.clock{clock.next()}
       if let Some(clock)=self.clock.as_ref().filter(|c|c.measures()&&camera.debug==0){clock.begin(&mut commands);}
-      let mut encoded=self.record_shared(&mut commands,i,tiles_only,due_rtt.is_empty(),&mut journal);
+      let mut encoded=self.record_shared(&mut commands,i,tiles_only,due_rtt.is_empty()&&!camera.settle,&mut journal);
       self.reel.turn(&self.device,&mut commands);
       if !due_rtt.is_empty(){
          self.steady.transport.settle(&self.queue);
@@ -2791,7 +2795,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           if !offline&&let (Some(requests),Some(gather))=(self.targets.signals.feedback.as_ref(),self.program.gather.as_ref()){
               self.steady.materials.tiles.encode(&self.device,&self.queue,&mut commands,gather,&requests.view,[requests.width,requests.height],1,None,true,true);
           }
-      }else{
+      }else if !camera.settle{
           encoded|=self.record(&mut commands,i,display.is_some()||late,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       }
       self.steady.transport.settle(&self.queue);
@@ -3692,6 +3696,7 @@ impl Renderer{
   /// Passes shared across every RTT and display view of the frame: vertex
   /// deformation, sun cascades, distant/local/cloud shadows, and DDGI probes.
   /// With `late`, the first view brings the shadows and the bounced light.
+  /// A frame that only settles the light has no view, so it gets them here.
   fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,tiles_only:bool,late:bool,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;

@@ -77,7 +77,7 @@ fn bend(solids: &[Solid], bones: &[Bone], radii: &[Option<f64>]) -> Vec<skin::Bo
 /// Fill in the weights of every skinned part. Its digest then also covers how
 /// it is bound.
 pub(super) fn bind(rig: &doc::Rig, skeleton: &mut Skeleton, parts: &mut [Part], cache: &mut Cache) {
-    let chosen = |p: &Part| !rig.rigid.contains_key(&p.name) && if rig.skin.is_empty() { p.joint.is_none() } else { rig.skin.contains(&p.name) };
+    let chosen = |p: &Part| p.reach.is_none() && !rig.rigid.contains_key(&p.name) && if rig.skin.is_empty() { p.joint.is_none() } else { rig.skin.contains(&p.name) };
     let list: Vec<usize> = (0..parts.len()).filter(|&i| chosen(&parts[i])).collect();
     let still = Model { parts: parts.to_vec(), ..Model::default() };
     let world = still.world(&BTreeMap::new());

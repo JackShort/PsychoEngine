@@ -159,7 +159,9 @@ fn an_end_that_no_handler_sees_is_reported_by_the_second_process() {
             // The newest messages, in order and none twice.
             assert!(!text.contains("said before") && text.contains("  said after 0\n") && text.matches("said after").count() == LINES, "{text}");
             let seconds: f64 = text.split(" UTC, ").nth(1).and_then(|s| s.split(' ').next()).unwrap().parse().unwrap();
-            assert!(if matches!(how, "hanging" | "dragged") { (5.3..20.).contains(&seconds) } else { seconds < 10. }, "{text}");
+            // Windows' own reporting can hold a game that stopped itself, for longer when the
+            // processor is busy.
+            assert!((if matches!(how, "hanging" | "dragged") { 5.3 } else { 0. }..60.).contains(&seconds), "{text}");
         }
         fs::remove_dir_all(data.parent().unwrap()).unwrap();
     }

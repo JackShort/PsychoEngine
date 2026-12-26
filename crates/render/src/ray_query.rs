@@ -206,11 +206,11 @@ pub fn device_report(d: &w::Device) -> Value {
 pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescriptor<'_>) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
     let offered = adapter.features().contains(RAY_QUERY);
     if !descriptor.required_features.contains(RAY_QUERY) {
-        let (d, q) = match adapter.request_device(&descriptor).await {
+        let (d, q) = match crate::broken_off::request_device(adapter, &descriptor).await {
             Ok(pair) => pair,
             Err(_) => {
                 descriptor.required_limits = w::Limits::default();
-                adapter.request_device(&descriptor).await?
+                crate::broken_off::request_device(adapter, &descriptor).await?
             }
         };
         set(&d, match (offered, switch()) {
@@ -230,18 +230,18 @@ pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescr
         // A limit no adapter meets, so the request fails as a real one would.
         with.required_limits.max_texture_dimension_2d = u32::MAX;
     }
-    match adapter.request_device(&with).await {
+    match crate::broken_off::request_device(adapter, &with).await {
         Ok((d, q)) => {
             set(&d, Path::Hardware);
             Ok((d, q))
         }
         Err(failure) => {
             descriptor.required_features.remove(RAY_QUERY);
-            let (d, q) = match adapter.request_device(&descriptor).await {
+            let (d, q) = match crate::broken_off::request_device(adapter, &descriptor).await {
                 Ok(pair) => pair,
                 Err(_) => {
                     descriptor.required_limits = w::Limits::default();
-                    adapter.request_device(&descriptor).await?
+                    crate::broken_off::request_device(adapter, &descriptor).await?
                 }
             };
             set(&d, Path::DeviceFailed(failure.to_string()));

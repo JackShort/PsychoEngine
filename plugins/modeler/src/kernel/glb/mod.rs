@@ -56,6 +56,7 @@ mod validate;
 
 pub use coats::{Fur, Worn, drawn, is_coat};
 pub use collider::{Fit, Form, fit};
+pub use file::{File, container, number, numbers};
 pub use fits::{Fits, marks};
 pub use set::write_set;
 pub use validate::{Issue, Severity, validate};
@@ -64,9 +65,9 @@ use crate::kernel::{
     fault::{Fault, Result},
     levels::Level,
     model::{Clip, Model, Target},
+    weight,
 };
 use crate::kernel::{coat::Reader, finish::{Coat, shared}};
-use file::{File, number, numbers};
 use glam::{DAffine3, DMat4, DVec3};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
@@ -309,6 +310,13 @@ fn write_all(model: &Model, dressing: &Dressing, info: Option<Value>, instead: O
             }
             if let Some(joint) = joint(part) {
                 node["extras"] = json!({"joint": joint});
+            }
+            if mesh.is_some() {
+                // Kilograms, and metres in the space of the part.
+                let small = |x: f64| number((x * 1e6).round() / 1e6);
+                let above = if loose(i) { world[i].translation } else { DVec3::ZERO };
+                node["extras"]["mass"] = small(weight::kilograms(model, i));
+                node["extras"]["centerOfMass"] = (weight::centre(&part.solid) + above).to_array().map(small).into_iter().collect();
             }
         }
         if !children.is_empty() {

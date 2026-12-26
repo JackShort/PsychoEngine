@@ -450,31 +450,28 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
         Value::Number(n)=>Val::num(n.as_f64().ok_or("component number out of range")?),
         Value::String(s)=>c.string(s),
         Value::Array(list)=>{
-           if list.len()<=8{
-               let mut stack=[Val::undefined();8];
-               for (dst,v) in stack.iter_mut().zip(list){
-                   *dst=component(c,v,depth+1)?;
-               }
-               c.array(&stack[..list.len()])
-           }else{
-               let arr=c.array_with_capacity(list.len());
-               for v in list{
-                   let item=component(c,v,depth+1)?;
-                   c.array_push(arr,item).map_err(|e|c.format_val(e))?;
-               }
-               arr
-           }
+            let mut few=[Val::undefined();FEW];
+            let mut many=vec![];
+            for (v,to) in list.iter().zip(room(&mut few,&mut many,list.len())){*to=component(c,v,depth+1)?}
+            c.array(if many.is_empty(){&few[..list.len()]}else{&many})
         }
         Value::Object(fields)=>{
-           let obj=c.object_with_capacity(fields.len());
-           for (key,value) in fields{
-               if key=="__proto__"{return Err("invalid component key".into())}
-               let v=component(c,value,depth+1)?;
-               set(c,obj,key,v)?;
-           }
-           obj
+            let mut few=[("",Val::undefined());FEW];
+            let mut many=vec![];
+            for ((key,value),to) in fields.iter().zip(room(&mut few,&mut many,fields.len())){
+                if key=="__proto__"{return Err("invalid component key".into())}
+                *to=(key,component(c,value,depth+1)?);
+            }
+            c.object_from(if many.is_empty(){&few[..fields.len()]}else{&many})
         }
     })
+}
+/// Lists and objects of up to this many values need no memory of their own on their way into a script.
+const FEW:usize=8;
+fn room<'a,T:Copy>(few:&'a mut [T;FEW],many:&'a mut Vec<T>,n:usize)->&'a mut [T]{
+    if n<=FEW{return few}
+    *many=vec![few[0];n];
+    many
 }
 impl OrderPolicy for Rules{
     fn lend(&mut self)->Option<Arc<Crew>>{

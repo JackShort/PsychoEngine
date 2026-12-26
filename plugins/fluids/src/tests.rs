@@ -991,7 +991,7 @@ mod render_tests {
                 return;
             }
         };
-        let opened = wait(adapter.request_device(&wgpu::DeviceDescriptor {
+        let opened = wait(render::broken_off::request_device(&adapter, &wgpu::DeviceDescriptor {
             label: Some("pe-fluids test device"),
             required_limits: wgpu::Limits::default(),
             ..Default::default()

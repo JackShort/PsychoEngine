@@ -211,7 +211,7 @@ fn some(n:u32)->vec3f{var h=n*747796405u+2891336453u;h=(h^(h>>16u))*277803737u;l
         card_turn::take();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         match wait(instance.request_adapter(&Default::default())) {
-            Ok(adapter) => Some(wait(adapter.request_device(&Default::default())).unwrap()),
+            Ok(adapter) => Some(wait(render::broken_off::request_device(&adapter, &Default::default())).unwrap()),
             Err(e) => {
                 crate::tests::without_gpu(e);
                 None

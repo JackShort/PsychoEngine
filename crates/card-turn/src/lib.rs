@@ -9,6 +9,8 @@
 //! - At most [`MOST`] tests of that process have devices at a time. A turn belongs to the thread
 //!   of the test and goes back when that ends, so there is nothing to give back.
 //!
+//! A test whose work the system broke off runs again when the others are done: see again.rs.
+//!
 //! Games do not contain this crate.
 use std::{
     cell::Cell,
@@ -27,6 +29,9 @@ pub const MOST: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(900);
 /// Tells a child of a test that its parent has the card for it.
 const PARENT: &str = "PSYCHOENGINE_TEST_HAS_CARD";
+
+#[cfg(target_vendor = "apple")]
+mod again;
 
 static TURNS: Turns = Turns::new(MOST, PATIENCE);
 thread_local! {
@@ -123,6 +128,11 @@ impl Turns {
 fn computer() {
     static HELD: OnceLock<Option<File>> = OnceLock::new();
     HELD.get_or_init(|| {
+        #[cfg(target_vendor = "apple")]
+        again::listen();
+        // Elsewhere no work is lost, but what a test runs may ask, and only a program that listens may.
+        #[cfg(not(target_vendor = "apple"))]
+        world::broken_off::listen();
         if std::env::var_os(PARENT).is_some() {
             return None;
         }

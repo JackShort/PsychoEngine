@@ -69,6 +69,7 @@ impl Set {
                 material: None,
                 mass: None,
                 joint: None,
+                reach: None,
                 sockets: vec![],
                 decals: vec![],
                 pelts: vec![],

@@ -353,8 +353,10 @@ struct Valve{
     scale:f32,
     /// The frame of the last change.
     adjusted:u64,
-    /// The last observed frame at which the pool held all that was asked for.
-    roomy:u64,
+    /// The frame of the last reading.
+    read:u64,
+    /// How long the pool has been too small, in `CALM`ths of a frame.
+    strain:u64,
     /// The last scale that crowded the pool, and until which frame it is
     /// not tried again.
     refused:(f32,u64),
@@ -363,8 +365,16 @@ struct Valve{
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Full{Output,Pool}
+/// Frames with room that make up for one without. Casters ask for their pages
+/// only when a cascade is drawn, which can be 8 frames out of 32. A pool that
+/// is too small each time would otherwise pass for large enough, and pages
+/// would go and come back for as long as the camera rests.
+const CALM:u64=8;
+/// The strain that counts as lasting: two spans of `HOLD` in a row, or shorter
+/// ones that keep coming back.
+const LASTING:u64=2*crate::residency::HOLD*CALM;
 impl Default for Valve{
-    fn default()->Self{Self{scale:1.,adjusted:0,roomy:0,refused:(0.,0),full:Full::Pool}}
+    fn default()->Self{Self{scale:1.,adjusted:0,read:0,strain:0,refused:(0.,0),full:Full::Pool}}
 }
 impl Valve{
     /// Widen the limit while the cut wants more than the output or the page
@@ -373,13 +383,19 @@ impl Valve{
     /// compound. `seen` is the frame of the reading.
     fn follow(&mut self,output:f32,pool:f32,seen:u64,frame:u64){
         if seen<self.adjusted{return}
-        if pool<=1.{self.roomy=seen}
-        let lasting=pool<=1.||seen>=self.roomy+2*crate::residency::HOLD;
+        let passed=seen.saturating_sub(self.read);
+        self.read=seen;
+        self.strain=if pool>1.{(self.strain+passed*CALM).min(LASTING)}else{self.strain.saturating_sub(passed)};
+        let lasting=pool<=1.||self.strain>=LASTING;
         let need=Need{output,pool,settled:lasting&&seen>=self.adjusted+crate::residency::HOLD,
             refused:if frame<self.refused.1{self.refused.0}else{0.}};
         let next=need.scale(self.scale);
         if next>self.scale&&pool>1.{self.refused=(self.scale,frame+REFUSED);}
-        if next>self.scale{self.full=if output>1.{Full::Output}else{Full::Pool};}
+        if next>self.scale{
+            self.full=if output>1.{Full::Output}else{Full::Pool};
+            // One more span of `HOLD` tells whether that was enough.
+            self.strain=self.strain.min(LASTING/2);
+        }
         if next!=self.scale{self.scale=next;self.adjusted=frame;}
     }
 }
@@ -1346,6 +1362,31 @@ mod tests{
         // Not back to a scale that crowded the pool.
         assert_eq!(need(0.1,0.5,true,1.2).scale(1.25),1.25);
         assert!(need(0.1,0.5,true,1.).scale(1.25)<1.25);
+    }
+    #[test]
+    fn a_pool_that_is_too_small_again_and_again_widens_the_error_scale(){
+        // Frames until the scale widens when the pool is too small for the
+        // first `full` out of every `period` frames, and the scale at the end.
+        let run=|full:u64,period:u64,enough:f32|{
+            let (mut v,mut first)=(Valve::default(),None);
+            for f in 1..4000u64{
+                let pool=if f>40&&(f-41)%period<full&&v.scale<enough{1.08}else{0.94};
+                v.follow(0.,pool,f,f+2);
+                if v.scale>1.&&first.is_none(){first=Some(f-40)}
+            }
+            (first,v.scale)
+        };
+        // In a row it takes two spans of `HOLD`, and one more for each step.
+        assert_eq!(run(4000,4000,1.2),(Some(16),1.25));
+        let mut v=Valve::default();
+        let steps=(1..60u64).filter(|&f|{let was=v.scale;v.follow(0.,if f>20{1.5}else{0.5},f,f);v.scale>was}).collect::<Vec<_>>();
+        assert_eq!(steps[..3],[36,44,52]);
+        // A far cascade is drawn for 8 frames out of 32. The third time does it.
+        assert_eq!(run(8,32,1.2),(Some(70),1.25));
+        assert_eq!(run(8,32,1.5).1,1.25*1.25);
+        // A short crowding that hardly ever comes back changes nothing.
+        assert_eq!(run(15,4000,9.),(None,1.));
+        assert_eq!(run(8,128,9.),(None,1.));
     }
 }
 

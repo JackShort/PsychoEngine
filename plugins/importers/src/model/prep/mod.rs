@@ -103,6 +103,12 @@ impl Textures {
         let all = package.maps.iter().map(|raw| pixels::every(raw)).collect::<Result<Vec<_>>>()?;
         Ok((!all.is_empty()).then_some(Self(all)))
     }
+    /// All of a texture at its full size, with its edge in texels: four bytes
+    /// for the colour and opacity of each, and four for the normal's x and y,
+    /// roughness and metallic. `at` says how they are stored.
+    pub fn whole(&self, slot: u32) -> Option<(u32, &[u8], &[u8])> {
+        self.0.get(slot as usize).and_then(|t| t.first()).map(|t| (t.edge, t.color.as_slice(), t.response.as_slice()))
+    }
     /// Colour as stored with opacity, then the normal's x and y, roughness and
     /// metallic, all 0 to 1. `width` is how much of the texture is seen at
     /// once, 1 for all of it.

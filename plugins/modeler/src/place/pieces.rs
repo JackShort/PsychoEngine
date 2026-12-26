@@ -27,7 +27,7 @@ pub fn owners(model: &Model, asset: &Asset, bytes: &[u8]) -> Result<Vec<Option<u
 /// A clip and the part it moves that keep the fixed parts from being joined.
 pub(super) fn stuck<'a>(model: &'a Model, list: &[super::Group], of: &[usize]) -> Option<(&'a str, usize)> {
     let fixed = |t: &crate::kernel::model::Track| match t.target {
-        crate::kernel::model::Target::Part(i) if list[of[i]].lead != i => Some(i),
+        crate::kernel::model::Target::Part(i) if list[of[i]].lead != i && model.parts[i].reach.is_none() => Some(i),
         _ => None,
     };
     model.clips.iter().find_map(|c| Some((c.name.as_str(), c.tracks.iter().find_map(fixed)?)))
@@ -35,9 +35,24 @@ pub(super) fn stuck<'a>(model: &'a Model, list: &[super::Group], of: &[usize]) -
 /// Melt fixed parts into the part that carries them, so that a detailed model
 /// still has few enough pieces to be shown body by body.
 pub fn condense(model: &Model) -> Option<Model> {
-    let (list, of) = groups(model);
+    let (mut list, mut of) = groups(model);
     if model.skeleton.is_some() || list.len() < 2 {
         return None;
+    }
+    // The further pieces of one that stretches become one. A scene shows them
+    // all with the first.
+    let run = |g: &super::Group| model.parts[g.lead].reach.as_ref().and_then(|r| r.run);
+    let mut kept: Vec<super::Group> = vec![];
+    for g in list {
+        let own = run(&g).filter(|r| r.piece > 1);
+        match own.and_then(|own| kept.iter_mut().find(|k| run(k).is_some_and(|r| r.first == own.first && r.piece == 1))) {
+            Some(k) => k.parts.extend(g.parts),
+            None => kept.push(g),
+        }
+    }
+    list = kept;
+    for (g, group) in list.iter().enumerate() {
+        group.parts.iter().for_each(|&i| of[i] = g);
     }
     if stuck(model, &list, &of).is_some() {
         return None;
@@ -73,11 +88,20 @@ pub fn condense(model: &Model) -> Option<Model> {
         let carrier = model.parts[g.lead].parent.map(|p| of[p]);
         lead.parent = carrier;
         lead.origin = world[g.lead].translation - carrier.map_or(DVec3::ZERO, |c| world[list[c].lead].translation);
+        // Its ends lie on what those parts were joined into.
+        if let (Some(r), Some(up)) = (&mut lead.reach, model.parts[g.lead].parent) {
+            let shift = |i: usize| world[i].translation - world[list[of[i]].lead].translation;
+            (r.from, r.at, r.to) = (r.from + shift(up), r.at + shift(r.to), of[r.to]);
+            if let Some(run) = &mut r.run {
+                run.first = of[run.first];
+            }
+        }
         out.parts.push(lead);
     }
     let order: Vec<Vec<usize>> = list.iter().map(|g| g.parts.clone()).collect();
     out.finish = model.finish.as_ref().map(|f| Arc::new(f.joined(model, &order)));
     for c in &mut out.clips {
+        c.tracks.retain(|t| !matches!(t.target, crate::kernel::model::Target::Part(i) if list[of[i]].lead != i && model.parts[i].reach.is_some()));
         for t in &mut c.tracks {
             if let crate::kernel::model::Target::Part(i) = &mut t.target {
                 *i = of[*i];

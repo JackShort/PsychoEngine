@@ -51,7 +51,7 @@ fn compare(offset: usize) {
         max_buffer_size: base.max_buffer_size.max(bytes),
         ..base
     };
-    let Ok((d, q)) = pool::tests::block(adapter.request_device(&w::DeviceDescriptor { required_limits: limits, ..Default::default() })) else { return };
+    let Ok((d, q)) = pool::tests::block(crate::broken_off::request_device(&adapter, &w::DeviceDescriptor { required_limits: limits, ..Default::default() })) else { return };
     let data = empty(&d, "groups", B::STORAGE | B::COPY_DST, bytes as usize);
     q.write_buffer(&data, (offset * pack::BLOCK * 4) as u64, bytemuck::cast_slice(&words));
     let heads = pack::heads(&words).collect::<Vec<_>>();

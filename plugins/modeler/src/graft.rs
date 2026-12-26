@@ -20,7 +20,7 @@ pub fn renumber(op: &mut Op, map: impl Fn(u32) -> u32) {
         }
         Op::Blend { items, minus, .. } => items.iter_mut().chain(minus).for_each(|i| *i = map(*i)),
         Op::Follow { of, to } => (*of, *to) = (map(*of), map(*to)),
-        Op::Place { of, from, to, .. } => {
+        Op::Place { of, from, to, .. } | Op::Reach { of, from, to } => {
             *of = map(*of);
             anchor(from, &map);
             anchor(to, &map);
@@ -50,6 +50,7 @@ fn anchor(a: &mut doc::Anchor, map: impl Fn(u32) -> u32) {
 pub fn roots(p: &mut doc::Part) -> Vec<&mut u32> {
     let mut out = vec![&mut p.node];
     out.extend(p.joint.as_mut().into_iter().flat_map(|j| j.pivot.refs_mut()));
+    out.extend(p.reach.as_mut().into_iter().flat_map(|r| r.from.refs_mut().chain(r.to.refs_mut())));
     out.extend(p.sockets.iter_mut().flat_map(|s| s.anchor.refs_mut()));
     out.extend(p.decals.iter_mut().flat_map(|d| d.anchor.refs_mut()));
     out.extend(p.coats.iter_mut().flat_map(|c| c.shapes_mut()));
@@ -125,8 +126,10 @@ pub fn extract(source: &Doc, parts: &[String]) -> Result<Doc> {
     let mut open = vec![];
     for p in source.parts.iter().filter(|p| parts.contains(&p.name)) {
         let mut p = p.clone();
-        open.extend(roots(&mut p).into_iter().map(|i| *i));
         p.parent = p.parent.filter(|n| parts.contains(n));
+        // Without both of its ends it stays where it stands.
+        p.reach = p.reach.filter(|r| p.parent.is_some() && parts.contains(&r.on));
+        open.extend(roots(&mut p).into_iter().map(|i| *i));
         p.touches.retain(|n| parts.contains(n));
         picked.push(p);
     }
@@ -212,9 +215,11 @@ pub fn graft(into: &mut Doc, piece: &Doc) -> Result<()> {
         // model. `extract` could not keep names of other parts.
         part.parent = slot.parent.clone();
         part.touches = slot.touches.clone();
+        part.reach = slot.reach.clone();
         *slot = part;
     } else {
         part.parent = part.parent.filter(|p| known.contains(p));
+        part.reach = part.reach.filter(|r| part.parent.is_some() && known.contains(&r.on));
         into.parts.push(part);
     }
     Ok(())

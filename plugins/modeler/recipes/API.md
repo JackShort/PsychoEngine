@@ -2,16 +2,17 @@
 
 A recipe is plain JavaScript for one model, without clock, imports, regex or `Math.random`. Metres and degrees. Y up, front -Z, right +X.
 
-Every method returns a new shape: `s = s.bevel(...)`. Arguments go in order or by name: `cylinder(0.2, 1, { axis: "x" })` is `cylinder({ radius: 0.2, height: 1, axis: "x" })`. `name=value` is a default. A point is `[x, y, z]` or `{ y: 1 }`. Parts and lists work as shapes.
+Every method returns a new shape: `s = s.bevel(...)`. Arguments go in order or by name: `cylinder(0.2, 1)` is `cylinder({ radius: 0.2, height: 1 })`. `name=value` is a default. A point is `[x, y, z]` or `{ y: 1 }`. Parts and lists work as shapes.
 
-Limit: 100 million steps. A turn of a loop or a call of your function takes 1 or 2, `Math.sqrt` or `push` 50, `random` 100, `vec` 800, `box()` 2000.
+Limit: 100 million steps. A turn of a loop or a call takes 1 or 2, `Math.sqrt` or `push` 50, `random` 100, `vec` 800, `box()` 2000.
 
 ## model
 
 - `params({ name: { value, min, max, options, about } })` returns the values. Once.
 - `part(name, shape, { parent, joint, material, sockets, collider="auto", touches, decals, bone, mass })` Parts are for what moves. `mass`: kilograms, if not solid material. `parent` defaults to what it was placed on or hinged to. `touches` lists parts it may overlap. A `gap` below 0 adds its support.
-- `part(name, shape, { coat: "fur" })` or feathers down scales shingles leaves straw: `coat: { kind, length, width, cover, lift, bend, flow: "back", on, bare, vary, color, tip, triangles }`, or a list. The paint below gives the color. See `guide "model coats"`.
+- `part(name, shape, { coat: "fur" })` or feathers down scales shingles leaves straw: `coat: { kind, length, width, cover, lift, bend, flow: "back", on, bare, vary, color, tip, triangles }`, or a list. The paint below gives the color. `guide "model coats"`
 - Joints: `hinge({ axis, at, limits })`, `slider(...)` alike, `spin({ axis, at="center" })`, `screw({ axis, at, pitch, limits })` (metres a turn), `ball({ at, lean })` either way. `axis` is `"x"` or a direction. Model it at joint value 0. `physics: {}` passes extra settings.
+- `reach: { from: a.at("pin"), to: b.at("pin"), stretch }` for a joint: rams, chains. `guide "model reach"`
 - `at` is a spot: `other.at("top")`, `spot([0, 1, 0], "front")`, a point, or `"bottom"` of the part itself.
 - `sockets: { muzzle: "front", rail: { at: spot, accepts: ["scope"] } }`
 - `collider`: auto, box, sphere, capsule, hull, hulls, none, a simpler shape, or a list that does not overlap.
@@ -19,7 +20,6 @@ Limit: 100 million steps. A turn of a loop or a call of your function takes 1 or
 - `rig([{ name, parent, head, tail, radius, mirror }], { skin: [parts] })` Bones, parents first. `head` defaults to the parent's tail. `mirror: true` makes `arm_right` at +X and `arm_left`, children too. It skins parts without a joint. `radius` limits a bone's reach, 0 bends no skin. `part("helmet", shape, { bone: "head" })` carries it whole. `bone: "arm"` gives the +X half to `arm_right`, the rest to `arm_left`.
 - Clip tracks take bones too. A key has `rotate`, or `{ time, reach: [x, y, z], pole }`, which puts the end of a forearm or shin there, elbow or knee toward the direction `pole`. `aim: point` points a bone's tail, `look: point` a head's front. `roll` turns about its length. Between two reaches a foot stays while the hips move.
 - `budget({ triangles, materials, size: [x, y, z], held })` warns when over. `held: true`, or a socket that accepts `"hand"`: it need not stand.
-
 - `assembly(base, { leaf: { shape, joint, parent, material, sockets, collider, touches, decals, mass } }, { sockets, ... })` is one shape of moving pieces. Place it, then `part("door", it)` makes `door` and `door_leaf`. `parent` is a piece or `"base"`. Reshaping fuses it.
 - `const stock = use("stock@1")` gives ready shapes and assemblies: `stock.bolt({ size: 0.01 })`.
 
@@ -28,7 +28,7 @@ Limit: 100 million steps. A turn of a loop or a call of your function takes 1 or
 - `material(name, preset?, { color, roughness, metallic, wear=0.15, dirt=0.15, opacity, shadow, glow, strength, scale=1, seed, relief })` Colors are `"#8a5a2b"`, also `glow`; `strength` its brightness. `scale` is the pattern's size. A preset's name uses it. `material(name, { shared: id })` alone uses the project's material `id`.
 - Presets: steel stainless gunmetal iron aluminium titanium chrome silver brass bronze copper gold rust paint plastic rubber carbon wood oak walnut leather fabric glass ceramic concrete stone brick skin bone plaster rooftile foliage. None: a flat color: `color`, else one that a whole word of the name says (`red_door`, `cast_iron`), else grey.
 - Patterns have real size. Grain runs along a piece's longest side, so make planks boxes, or set it: `.paint(oak, { grain: "x" })`. `relief`: `"cast"`, `"sand"` or `"hammered"`, no triangles. `wear` bares edges, `dirt` fills corners. 0 new, 0.4 used, 0.8 derelict.
-- `layers: [{ preset: "paint", color, except: { edges: mm(8) } }]` lays coats over a material. Masks: `edges corners cavities height slope near`. See `guide "model materials"`.
+- `layers: [{ preset: "paint", color, except: { edges: mm(8) } }]` lays coats over a material. Masks: `edges corners cavities height slope near`. `guide "model materials"`
 - `finish({ wear, dirt, detail: { body: 2 }, atlas, bake=true })` for all. `detail` sharpens a part, `atlas`: texture size. `levels: [2000, { triangles: 300, maps: true }]` sets the versions for far away (chosen if left out).
 - Signs and text: `part("door", shape, { decals: [{ text: "UNIT 07", at: "front", size: 0.1 }] })`, or `image: "logo.png"`, or a `sign`: stripe hazard arrow warning circle panel screw vent. `size`: height or `[width, height]`. Also `offset: [right, up]`, `angle`, `color`, `glow`, `strength`, `depth` engraves (below 0 raises). `at` is a spot.
 
@@ -82,7 +82,7 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 - Placing centres the whole size: add what sticks out on one side later.
 - `under(target)` `against(target, "front")` `beside(target, "right")`, level floors
 - These start centred and slide to touch. `touch: false` stops at bounds.
-- Options for these: `gap` (below 0 sinks in), `align: "left"` or `["front", "left"]` lines edges up, `inset` moves in, `spin`, `offset: [right, up]` from outside, `tilt: true` for slopes
+- Options: `gap` (below 0 sinks in), `align: "left"` or `["front", "left"]` lines edges up, `inset` moves in, `spin`, `offset: [right, up]` from outside, `tilt: true` for slopes
 - `at([x, y, z])` puts its centre there. `move([x, y, z])` `turn("y", 45, { pivot })` `scale(2 or [x, y, z])`. Turn and scale go about the origin, so move last.
 - `facing(direction, side="front")` aims a side: `rod.facing([0, 1, 1], "top")`
 - `at("top")`, `at("top", "back")`, `at("top", ["front", "left"])` is a spot at the middle, an edge or a corner. Marks, surface names and copies work too: `"bore.0"`.
@@ -94,8 +94,8 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 ## example
 
 ```js
-const { arm } = params({ arm: { value: 0.5, min: 0.3, max: 0.8, about: "arm length" } })
-const paint = material("body", "paint", { color: "#3d6b8c", wear: 0.2 })
+const { arm } = params({ arm: { value: 0.5, min: 0.3, max: 0.8 } })
+const paint = material("body", "paint", { color: "#3d6b8c" })
 const steel = material("steel")
 
 const bolt = (r) => cylinder(r, r).bevel("top", r * 0.2).paint(steel)
@@ -113,4 +113,4 @@ part("arm", [post, beam], {
 clip("swing", { loop: true, tracks: { arm: [[0, -60, "smooth"], [2, 60, "smooth"], [4, -60]] } })
 ```
 
-Bevel edges that catch light, wider on big forms. Sink joined pieces in a few mm.
+Bevel edges that catch light. Sink joined pieces in a few mm.

@@ -103,7 +103,7 @@ Each step moves the gas along the flow, there and back, to halve the error (Sell
 
 The same recipe gives the same `digest` on the same machine. Another graphics card rounds differently.
 
-A system can break off work on the graphics card when it needs the card for its windows, and the graphics library does not report that. The simulator counts each piece of work at its end and looks whether the count is right. If it is too low, it starts that run or picture again, up to five times, and then fails with a word about it.
+macOS can break off work on the graphics card when it needs the card for its windows. The simulator then starts that run or picture again, up to five times, and after that fails with a word about it.
 
 ## Where things are kept
 

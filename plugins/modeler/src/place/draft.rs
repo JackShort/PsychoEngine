@@ -18,6 +18,7 @@ use crate::kernel::{
     Solid,
     doc::{ColliderKind, JointKind, MASS},
     model::Model,
+    reach::Reach,
     weight::{density, told},
 };
 use serde_json::{Value, json};
@@ -53,15 +54,27 @@ pub struct Made {
     pub from: DVec3,
     /// What carries it, and how it moves on that.
     pub up: Option<(String, JointKind, DVec3)>,
-    /// The body that a wheel of a car is a child of. It has none of its own.
-    pub rides: bool,
+    /// Has no body of its own and is a child of one, or of another such: a
+    /// wheel of a car, or a part that reaches.
+    pub rides: Option<String>,
+    /// For a part that reaches, where it lies between its ends.
+    pub link: Option<Link>,
     pub body: Option<Value>,
     pub visual: Option<Value>,
+}
+/// A part that reaches from the body it is a child of to another.
+#[derive(Clone)]
+pub struct Link {
+    pub far: String,
+    /// With its two places in the space of the two bodies.
+    pub reach: Reach,
 }
 pub struct Draft {
     pub made: Vec<Made>,
     pub joints: Vec<Value>,
     pub screws: Vec<Value>,
+    /// What the script that moves parts between their ends has to know.
+    pub links: Vec<Value>,
     pub wheels: Vec<Wheel>,
     pub helm: Option<Value>,
     pub car: Option<Car>,
@@ -72,6 +85,9 @@ pub struct Draft {
     pub leads: Vec<usize>,
     pub names: Vec<String>,
 }
+
+/// The most parts that one behavior may move in a tick, with some to spare.
+const MOVES: usize = 240;
 
 /// Which cooked pieces each body draws.
 fn masks(source: &Source, list: &[Group], of: &[usize]) -> Result<Vec<u32>> {
@@ -97,6 +113,12 @@ fn masks(source: &Source, list: &[Group], of: &[usize]) -> Result<Vec<u32>> {
             masks[of[*part]] |= 1 << i;
         }
     }
+    // All pieces of one that stretches look alike.
+    for g in 0..list.len() {
+        if let Some(run) = model.parts[list[g].lead].reach.as_ref().and_then(|r| r.run) {
+            masks[g] = masks[of[run.first]];
+        }
+    }
     Ok(masks)
 }
 
@@ -109,7 +131,8 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
     let (list, of) = groups(model);
     ensure!(!list.is_empty(), "the model has no parts");
     let world = model.world(&BTreeMap::new());
-    let base = list.iter().position(|g| model.parts[g.lead].joint.is_none());
+    let reaches = |g: usize| model.parts[list[g].lead].reach.as_ref();
+    let base = list.iter().position(|g| model.parts[g.lead].joint.is_none() && model.parts[g.lead].reach.is_none());
     let mut notices = vec![];
     let clip = way.clip.as_ref().and_then(|name| model.clips.iter().find(|c| c.name == *name)).filter(|_| list.len() == 1);
     let figure = if way.figure { capsule(model) } else { None };
@@ -117,6 +140,14 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
     let wheels = if way.drives { drive::wheels(model, &leads, &of, base, &world)? } else { vec![] };
     let helm = way.drives.then(|| drive::helm(model, &leads, &of, base)).flatten();
     let rides = |g: usize| helm == Some(g) || wheels.iter().any(|w| w.group == g || w.hub == Some(g));
+    // The body that carries what has none.
+    let bearer = |g: usize| {
+        let mut g = g;
+        while let Some(up) = reaches(g).and(model.parts[list[g].lead].parent) {
+            g = of[up];
+        }
+        if rides(g) { base.unwrap_or(g) } else { g }
+    };
     let masks = masks(source, &list, &of)?;
     let names: Vec<String> = (0..list.len())
         .map(|g| if Some(g) == base || list.len() == 1 { called.to_owned() } else { format!("{called}.{}", model.parts[list[g].lead].name) })
@@ -127,9 +158,14 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
 
     let mut made: Vec<Made> = vec![];
     let mut table = vec![];
+    let mut links: Vec<Value> = vec![];
     // Kilograms and centre of each body, to tell which joints would sag.
     let mut weights: Vec<(f64, DVec3)> = vec![];
     let weigh = |i: usize| {
+        // Pieces that a chain gets when it is drawn out come from nowhere.
+        if model.parts[i].reach.as_ref().and_then(|r| r.run).is_some_and(|r| r.piece > 0) {
+            return (0., DVec3::ZERO);
+        }
         let heavy = model.parts[i].mass.unwrap_or_else(|| {
             model.parts[i].solid.volume().abs() * record.parts[i].density.unwrap_or_else(|| density(model, i))
         });
@@ -145,8 +181,40 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
             weights.push((0., world[group.lead].translation));
             let key = name(g);
             let visual = json!({"kind":"model","asset":id,"translation":(-from).to_array().map(tidy),"sectionMask":masks[g]});
-            made.push(Made { key: key.clone(), from, up: None, rides: true, body: None, visual: Some(visual) });
+            made.push(Made { key: key.clone(), from, up: None, rides: Some(called.to_owned()), link: None, body: None, visual: Some(visual) });
             table.push(json!({"id":key,"kind":"child of the body, moved by the script","parts":group.parts.iter().map(|&i| &model.parts[i].name).collect::<Vec<_>>()}));
+            continue;
+        }
+        if let (Some(r), Some(up)) = (reaches(g), model.parts[group.lead].parent) {
+            weights.push((0., world[group.lead].translation));
+            let (near, far) = (of[up], of[r.to]);
+            let reach = Reach { from: world[up].transform_point3(r.from) - origin(near), at: world[r.to].transform_point3(r.at) - origin(far), ..r.clone() };
+            // Every piece shows the metal of the first.
+            let shown = r.run.map_or(from, |run| world[run.first].translation);
+            let visual = json!({"kind":"model","asset":id,"translation":(-shown).to_array().map(tidy),"sectionMask":masks[g]});
+            let key = name(g);
+            match r.run.filter(|r| r.piece > 0) {
+                Some(run) => {
+                    let first = name(of[run.first]);
+                    if let Some(l) = links.iter_mut().find(|l| l["pieces"][0] == first).and_then(|l| l["pieces"].as_array_mut()) {
+                        l.push(json!(key));
+                    }
+                }
+                None => {
+                    let mut link = json!({"near":name(near),"from":reach.from.to_array(),"far":name(far),"at":reach.at.to_array(),"way":reach.way.to_array(),"pieces":[key]});
+                    if let Some(run) = r.run {
+                        link["length"] = json!(run.length);
+                        link["pitch"] = json!(run.pitch);
+                    }
+                    links.push(link);
+                    let mut row = json!({"id":key,"kind":"follows its two ends, moved by the script","parts":group.parts.iter().map(|&i| &model.parts[i].name).collect::<Vec<_>>()});
+                    if let Some(run) = r.run {
+                        row["pieces"] = json!(run.count);
+                    }
+                    table.push(row);
+                }
+            }
+            made.push(Made { key, from, up: None, rides: Some(name(near)), link: Some(Link { far: name(far), reach }), body: None, visual: Some(visual) });
             continue;
         }
         let mut shapes = vec![];
@@ -173,12 +241,10 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
                 shapes.extend(colliders(record, model, i, shift)?);
             }
         }
-        if Some(g) == base {
-            for i in (0..of.len()).filter(|&i| rides(of[i])) {
-                let (heavy, moment) = weigh(i);
-                kilograms += heavy;
-                middle += moment;
-            }
+        for i in (0..of.len()).filter(|&i| of[i] != g && bearer(of[i]) == g) {
+            let (heavy, moment) = weigh(i);
+            kilograms += heavy;
+            middle += moment;
         }
         let shape = stretch(if let Some((shape, _)) = &figure {
             shape.clone()
@@ -217,7 +283,7 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
             "dynamic"
         };
         let threaded = model.parts[group.lead].joint.as_ref().is_some_and(|j| j.kind == JointKind::Screw);
-        let bears: Vec<usize> = (0..of.len()).filter(|&i| of[i] == g || Some(g) == base && rides(of[i])).collect();
+        let bears: Vec<usize> = (0..of.len()).filter(|&i| bearer(of[i]) == g).collect();
         // What somebody states holds as far as a body can weigh that.
         let stated = bears.iter().any(|&i| model.parts[i].mass.is_some());
         let (least, most) = if stated && !threaded { MASS.into_inner() } else { (0.05, 50_000.) };
@@ -273,11 +339,11 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
         if threaded {
             let light = json!({"kind":"dynamic","shape":Shape::Sphere { radius: 0.01 },"mass":tidy(share),"group":body["group"],
                 "inertia":boxed(model, &group.parts, &world, share, scale)});
-            made.push(Made { key: screw::slide(&key), from, up: None, rides: false, body: Some(light), visual: None });
+            made.push(Made { key: screw::slide(&key), from, up: None, rides: None, link: None, body: Some(light), visual: None });
         }
         let carrier = model.parts[group.lead].parent.map(|i| of[i]).or(base).filter(|&b| b != g);
         let up = model.parts[group.lead].joint.as_ref().zip(carrier).map(|(j, b)| (name(b), j.kind, j.axis.normalize()));
-        made.push(Made { key: key.clone(), from, up, rides: false, body: Some(body), visual: Some(visual) });
+        made.push(Made { key: key.clone(), from, up, rides: None, link: None, body: Some(body), visual: Some(visual) });
         let mut named: Vec<String> = group.parts.iter().take(6).map(|&i| model.parts[i].name.clone()).collect();
         if group.parts.len() > named.len() {
             named.push(format!("and {} more", group.parts.len() - named.len()));
@@ -387,6 +453,10 @@ pub fn draft(source: &Source, called: &str, way: &Way, masses: &BTreeMap<String,
         let centre = weights.iter().map(|w| w.1 * w.0).sum::<DVec3>() / mass;
         drive::table(model, &leads, &wheels, &name, mass, centre, &world, way.bounce)
     });
+    ensure!(
+        links.iter().map(|l| l["pieces"].as_array().map_or(0, Vec::len)).sum::<usize>() <= MOVES,
+        "the parts that reach have more than {MOVES} pieces together, which a script cannot move in one tick. Model longer pieces of the ones that stretch"
+    );
     let helm = helm.map(|g| drive::turned(model, leads[g], &name(g), &world));
-    Ok(Draft { made, joints, screws, wheels, helm, car, table, notices, leads, names })
+    Ok(Draft { made, joints, screws, links, wheels, helm, car, table, notices, leads, names })
 }

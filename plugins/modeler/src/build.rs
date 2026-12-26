@@ -539,10 +539,20 @@ fn cook(p: &Project, id: &str, made: &Made, record: &Record, mut facts: Value, l
     let limit = p.budgets().assets.max_file_bytes;
     let (mut bytes, mut report) = pipeline::import_local_with_limit("model.glb", &glb, &settings, limit)?;
     let mut notices = vec![];
+    if let Some(m) = &fewer
+        && let Some(c) = made.model.clips.iter().zip(&m.clips).find(|(a, b)| a.tracks.len() > b.tracks.len())
+    {
+        notices.push(format!(
+            "The model has more than {} pieces, so in the asset the further pieces of what stretches are one, and clip `{}` does not draw them out. A placed model moves its joints and is not affected, nor is an export.",
+            place::SECTIONS, c.0.name
+        ));
+    }
     let clock = Instant::now();
     let mut reused = false;
     if let Some(wants) = wants {
-        let moves = model.parts.iter().filter(|p| p.joint.is_some()).map(|p| p.name.clone()).collect();
+        // What reaches is a body of its own as soon as there are several.
+        let several = model.parts.iter().any(|p| p.joint.is_some());
+        let moves = model.parts.iter().filter(|p| p.joint.is_some() || several && p.reach.is_some()).map(|p| p.name.clone()).collect();
         let asset = Asset {
             source: "model.glb".into(),
             license: String::new(),

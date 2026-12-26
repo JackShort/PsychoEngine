@@ -339,6 +339,15 @@ render=async function(data){
   if(typeof self!=='undefined'&&typeof self.onmessage==='function'){
     const origMessage=self.onmessage
     self.onmessage=e=>{
+      if(e.data?.op==='liveScene'){
+        const {id,ids}=e.data
+        work=work.then(()=>{
+          let result=null
+          try{result=sceneShape(ids)}catch(error){console.warn('The scene could not be read for editing',String(error))}
+          submit({type:'liveSceneResult',id,result})
+        })
+        return
+      }
       if(e.data?.op==='livePick'){
         const {id,u,v,kind,shift}=e.data
         const task=work.then(async()=>{
@@ -365,7 +374,11 @@ render=async function(data){
     }
   }
   globalThis.__resolveEntities=ids=>{
-    const task=work.then(async()=>{
+    const task=work.then(()=>resolveEntities(ids))
+    work=task.catch(()=>{})
+    return task
+  }
+  const resolveEntities=ids=>{
       const list=Array.isArray(ids)?ids.slice(0,64):[]
       const entities=source?.scene?.entities||[]
       const labelByEntity=new Map()
@@ -410,9 +423,18 @@ render=async function(data){
         })
       }
       return {items,missing}
-    })
-    work=task.catch(()=>{})
-    return task
+  }
+  // Where everything stands, for editing by hand. The page asks once for each
+  // revision, so a pull at a handle needs neither the game nor the renderer.
+  const sceneShape=ids=>{
+    const heights=g.terrain?.()
+    const uneven=heights&&heights.some(y=>Math.abs(y-heights[0])>1e-5)
+    const ground=uneven?{heights,size:257,step:.5}:{flat:heights?.[0]??0}
+    let poses={}
+    try{poses=JSON.parse(g.ledger()).play?.poses??{}}catch{}
+    const {items}=resolveEntities(ids)
+    return {entities:globalThis.__handMath().rowsOf({entities:source?.scene?.entities??[],scenery,poses,ground}),ground,
+      selection:items.map(({hit,...item})=>item)}
   }
   globalThis.__livePick=(u,v)=>{
     const task=work.then(async()=>{

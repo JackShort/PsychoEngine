@@ -219,7 +219,7 @@ fn gpu() -> Option<(Device, Queue)> {
     eprintln!("[clouds_tests] using GPU adapter: {} ({:?})", info.name, info.backend);
     let opened = wait(
         None,
-        adapter.request_device(&w::DeviceDescriptor {
+        render::broken_off::request_device(&adapter, &w::DeviceDescriptor {
             label: Some("volumetric cloud test device"),
             ..Default::default()
         }),

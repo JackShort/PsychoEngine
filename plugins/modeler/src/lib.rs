@@ -98,8 +98,6 @@ mod shell_tests;
 #[cfg(all(test, feature = "author"))]
 mod drive_tests;
 #[cfg(all(test, feature = "author"))]
-mod export_tests;
-#[cfg(all(test, feature = "author"))]
 mod game_tests;
 #[cfg(all(test, feature = "author"))]
 mod import_tests;
@@ -115,6 +113,8 @@ mod library_tests;
 mod merge_tests;
 #[cfg(all(test, feature = "author"))]
 mod place_tests;
+#[cfg(all(test, feature = "author"))]
+mod reach_tests;
 #[cfg(all(test, feature = "author"))]
 mod record_tests;
 #[cfg(all(test, feature = "author"))]

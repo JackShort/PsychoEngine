@@ -7,6 +7,7 @@ use crate::kernel::{
     fault::{Fault, Result},
     model::{Collider, Decal, Joint, Part, Socket},
     place::{self, Frame, Shape},
+    reach::Reach,
     solid::Solid,
 };
 use blake3::Hasher;
@@ -15,6 +16,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) fn resolve(doc: &Doc, shapes: &Shapes, cache: &mut Cache) -> Result<Vec<Part>> {
     let order = order(doc)?;
+    let place = |name: &str| order.iter().position(|&(i, _)| doc.parts[i].name == name);
     let mut out: Vec<Part> = Vec::with_capacity(order.len());
     // Where each part's origin is in model space.
     let mut origins: Vec<DVec3> = Vec::with_capacity(order.len());
@@ -25,6 +27,10 @@ pub(super) fn resolve(doc: &Doc, shapes: &Shapes, cache: &mut Cache) -> Result<V
         let made = one(doc, p, shapes, cache, above, inherited).map_err(|e| e.part(&p.name).line(line(doc, p.node)));
         let (mut part, origin) = made?;
         part.parent = parent;
+        if let (Some(r), Some(to)) = (&p.reach, p.reach.as_ref().and_then(|r| place(&r.on))) {
+            let far = anchor(&r.to, shapes.get(p.node), shapes).map_err(|e| e.part(&p.name).line(line(doc, p.node)))?.point;
+            part.reach = Some(Reach { from: part.origin, to, at: far - origins[to], way: far - origin, run: None });
+        }
         out.push(part);
         origins.push(origin);
     }
@@ -36,7 +42,14 @@ pub(super) fn resolve(doc: &Doc, shapes: &Shapes, cache: &mut Cache) -> Result<V
 fn order(doc: &Doc) -> Result<Vec<(usize, Option<usize>)>> {
     let fault = |i: usize, e: Box<Fault>| Err(e.part(&doc.parts[i].name).line(line(doc, doc.parts[i].node)));
     let mut parents = vec![None; doc.parts.len()];
+    let mut faces = vec![None; doc.parts.len()];
     for (i, p) in doc.parts.iter().enumerate() {
+        if let Some(r) = &p.reach {
+            faces[i] = doc.parts.iter().position(|o| o.name == r.on);
+            if faces[i].is_none() || p.parent.is_none() {
+                return fault(i, unknown_part(doc, p.parent.as_ref().map_or("", |_| &r.on), &format!("Part `{}` reaches to", p.name)));
+            }
+        }
         for name in p.parent.iter().chain(&p.touches) {
             let Some(at) = doc.parts.iter().position(|o| o.name == *name) else {
                 let what = if p.parent.as_ref() == Some(name) { "is attached to" } else { "is allowed to touch" };
@@ -50,20 +63,29 @@ fn order(doc: &Doc) -> Result<Vec<(usize, Option<usize>)>> {
     let mut place = vec![None; doc.parts.len()];
     let mut out = vec![];
     for i in 0..doc.parts.len() {
-        let mut chain = vec![];
-        let mut at = Some(i);
-        while let Some(k) = at.filter(|&k| place[k].is_none()) {
-            if let Some(start) = chain.iter().position(|&c| c == k) {
-                let names: Vec<_> = chain[start..].iter().chain([&k]).map(|&c| format!("`{}`", doc.parts[c].name)).collect();
+        // Down to what each part waits for: its parent, and what it faces.
+        let mut chain = vec![i];
+        while let Some(&k) = chain.last() {
+            let next = [parents[k], faces[k]].into_iter().flatten().find(|&w| place[w].is_none());
+            let Some(next) = next.filter(|_| place[k].is_none()) else {
+                chain.pop();
+                if place[k].is_none() {
+                    place[k] = Some(out.len());
+                    out.push((k, parents[k].and_then(|p| place[p])));
+                }
+                continue;
+            };
+            if let Some(start) = chain.iter().position(|&c| c == next) {
+                let circle = &chain[start..];
+                let names: Vec<_> = circle.iter().chain([&next]).map(|&c| format!("`{}`", doc.parts[c].name)).collect();
+                if let Some(&r) = circle.iter().find(|&&c| faces[c].is_some()) {
+                    let e = Fault::new("reach_cycle", format!("These parts wait for each other to know where they are: {}.", names.join(" to ")));
+                    return fault(r, e.fix(format!("Let `{}` reach between places on parts that do not hang on it or reach for it.", doc.parts[r].name)));
+                }
                 let e = Fault::new("parent_cycle", format!("Parts are attached in a circle: {}.", names.join(" to ")));
-                return fault(k, e.fix(format!("Remove the parent of `{}`.", doc.parts[k].name)));
+                return fault(next, e.fix(format!("Remove the parent of `{}`.", doc.parts[next].name)));
             }
-            chain.push(k);
-            at = parents[k];
-        }
-        for k in chain.into_iter().rev() {
-            place[k] = Some(out.len());
-            out.push((k, parents[k].and_then(|p| place[p])));
+            chain.push(next);
         }
     }
     Ok(out)
@@ -100,9 +122,10 @@ fn one(
         let (least, most) = doc::MASS.into_inner();
         return Err(Fault::new("part_mass", format!("A mass of {m} kg is not possible. It goes from {least} to {most}.")).fix("mass: 12"));
     }
-    let origin = match &p.joint {
-        Some(j) => anchor(&j.pivot, &own, shapes)?.point,
-        None => above,
+    let origin = match (&p.joint, &p.reach) {
+        (Some(j), _) => anchor(&j.pivot, &own, shapes)?.point,
+        (None, Some(r)) => anchor(&r.from, &own, shapes)?.point,
+        (None, None) => above,
     };
     let mut joint = p.joint.as_ref().map(joint).transpose()?;
     if let (Some(made), Some(home)) = (&mut joint, p.joint.as_ref().and_then(|j| j.pivot.home)) {
@@ -140,6 +163,7 @@ fn one(
         solid: moved(shapes, cache, p.node, origin),
         material: p.material.or(inherited),
         joint,
+        reach: None,
         sockets,
         decals,
         pelts: vec![],

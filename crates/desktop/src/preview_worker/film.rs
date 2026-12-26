@@ -66,7 +66,7 @@ fn serve(work: &Path, build: PathBuf) -> Res<()> {
             (Some("plane"), Some(film)) => film.plane(&message),
             _ => Err("unknown film operation".into()),
         };
-        match answer {
+        match answer.and_then(whole) {
             Ok(report) => emit(&json!({"ok": true, "report": report}))?,
             Err(error) => {
                 emit(&json!({"ok": false, "error": error, "lost": lost(&error)}))?;
@@ -84,9 +84,14 @@ fn setup(opened: &Value, start: Value) -> Value {
     }
     all
 }
+/// A worker that lost some of its work can't go on, because its scene may miss
+/// something. A fresh one draws this frame again.
+fn whole(report: Value) -> Res<Value> {
+    if render::broken_off::total() == 0 { Ok(report) } else { Err(render::broken_off::WHY.into()) }
+}
 /// Whether the graphics card gave out, so that a fresh worker can go on.
 fn lost(error: &str) -> bool {
-    ["device_lost", "Device was lost", render::GAVE_OUT].iter().any(|reason| error.contains(reason))
+    ["device_lost", "Device was lost", render::GAVE_OUT, render::broken_off::WHY].iter().any(|reason| error.contains(reason))
 }
 
 /// Tells the film runner about finished steps, at most once a second.
@@ -547,7 +552,7 @@ impl Film {
             wait_on(r, r.path_start(&active.game, &Value::Object(options).to_string()))?;
             let mut last = 0;
             loop {
-                let mut report = parse(&wait_on(r, r.path_step(400.))?);
+                let mut report = whole(parse(&wait_on(r, r.path_step(400.))?))?;
                 let rows = report["size"][1].as_u64().unwrap_or(1);
                 let total = (moments as f64 * views).round() as u64 * share * rows;
                 let done = (part * share + report["samples"].as_u64().unwrap_or(0)) * rows + report["row"].as_u64().unwrap_or(0);
@@ -937,6 +942,7 @@ mod tests {
     #[test]
     fn only_a_lost_card_asks_for_a_fresh_worker() {
         assert!(lost("device_lost: Unknown out of time"));
+        assert!(lost(render::broken_off::WHY));
         assert!(!lost("unresolved animation clip"));
     }
 }

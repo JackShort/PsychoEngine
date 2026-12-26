@@ -209,7 +209,7 @@ pub fn compute_device() -> Result<ComputeDevice, String> {
         let info = adapter.get_info();
         attempt.chose(info.backend);
         let device = w::DeviceDescriptor { label: Some("compute"), required_limits: adapter.limits(), ..Default::default() };
-        let (device, queue) = wait(None, adapter.request_device(&device)).map_err(|e| attempt.blame(e))?;
+        let (device, queue) = wait(None, crate::broken_off::request_device(&adapter, &device)).map_err(|e| attempt.blame(e))?;
         Ok((info, device, queue))
     })
 }

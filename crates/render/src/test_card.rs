@@ -36,7 +36,7 @@ pub(crate) fn adapter() -> Option<w::Adapter> {
 pub(crate) fn open(limits: impl FnOnce(&w::Adapter) -> w::Limits) -> Option<(w::Device, w::Queue)> {
     let adapter = adapter()?;
     let descriptor = w::DeviceDescriptor { required_limits: limits(&adapter), ..Default::default() };
-    Some(wait(None, adapter.request_device(&descriptor)).unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
+    Some(wait(None, crate::broken_off::request_device(&adapter, &descriptor)).unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
 }
 
 /// A device with the limits that every card has.

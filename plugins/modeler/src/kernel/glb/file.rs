@@ -163,27 +163,32 @@ impl File {
         }
         doc.insert("buffers".into(), json!([{"byteLength": self.bytes.len()}]));
         doc.insert("extras".into(), json!({"modeler": info}));
-        let fail = |e: serde_json::Error| Fault::new("export_failed", e.to_string());
-        let mut text = serde_json::to_vec(&Value::Object(doc)).map_err(fail)?;
-        while !text.len().is_multiple_of(4) {
-            text.push(b' ');
-        }
-        let total = 12 + 8 + text.len() + 8 + self.bytes.len();
-        let size = |n: usize| {
-            u32::try_from(n).map_err(|_| {
-                Fault::new("export_too_large", "The file would be over 4 GB.").fix("Use fewer triangles or smaller textures.")
-            })
-        };
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(b"glTF");
-        out.extend(2u32.to_le_bytes());
-        out.extend(size(total)?.to_le_bytes());
-        out.extend(size(text.len())?.to_le_bytes());
-        out.extend_from_slice(b"JSON");
-        out.extend(text);
-        out.extend(size(self.bytes.len())?.to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        out.extend(self.bytes);
-        Ok(out)
+        container(&Value::Object(doc), &self.bytes)
     }
+}
+
+/// A GLB from its text and its bytes, both filled up to whole words.
+pub fn container(doc: &Value, bytes: &[u8]) -> Result<Vec<u8>> {
+    let fail = |e: serde_json::Error| Fault::new("export_failed", e.to_string());
+    let mut text = serde_json::to_vec(doc).map_err(fail)?;
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let long = bytes.len().next_multiple_of(4);
+    let total = 12 + 8 + text.len() + 8 + long;
+    let size = |n: usize| {
+        u32::try_from(n).map_err(|_| {
+            Fault::new("export_too_large", "The file would be over 4 GB.").fix("Use fewer triangles or smaller textures.")
+        })
+    };
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend(size(total)?.to_le_bytes());
+    out.extend(size(text.len())?.to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend(text);
+    out.extend(size(long)?.to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend(bytes);
+    out.resize(total, 0);
+    Ok(out)
 }

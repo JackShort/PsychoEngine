@@ -1,0 +1,55 @@
+// The arm of a digger. Three rams reach between their pins.
+const yellow = material("yellow", "paint", { color: "#d99a1c", wear: 0.25, dirt: 0.3 })
+const dark = material("dark", "iron", { color: "#2c2e30" })
+const chrome = material("rod", "chrome")
+
+const X = { axis: "x" }
+const pin = (r, wide, y, z) => cylinder(r, wide, X).bevel("all", 0.004).paint(dark).at([0, y, z])
+// Two ears of plate that hold a pin at [y, z], with room for a ram between.
+const ears = (y, z, toY, toZ, r = 0.08) => {
+  const plate = hull(cylinder(r, 0.03, X).at([0, y, z]), cylinder(r * 1.5, 0.03, X).at([0, toY, toZ]))
+  return union(plate.move([0.085, 0, 0]), plate.move([-0.085, 0, 0]), pin(0.03, 0.22, y, z))
+}
+// Plates through these points [y, z, half height].
+const girder = (points, wide) => union(...points.slice(1).map((p, i) => hull(...[points[i], p].map(([y, z, r]) => cylinder(r, wide, X).at([0, y, z])))))
+
+const foot = union(box(0.9, 0.12, 0.9).at([0, 0.06, 0]), box(0.5, 0.5, 0.5).at([0, 0.35, 0.05])).bevel("convex", 0.012)
+const cheek = hull(cylinder(0.14, 0.05, X).at([0, 0.9, 0]), box(0.05, 0.1, 0.5).at([0, 0.5, 0.05]))
+const base = part("base", union(foot, cheek.move([0.19, 0, 0]), cheek.move([-0.19, 0, 0]), pin(0.045, 0.5, 0.9, 0), ears(0.55, -0.35, 0.45, -0.15))
+  .mark("lift", [0, 0.55, -0.35], "front"), { material: yellow, mass: 4000, touches: ["boom"] })
+
+const boom = part("boom", union(girder([[0.9, 0, 0.11], [1.75, -1, 0.17], [2, -2.2, 0.1]], 0.22), ears(1.35, -1, 1.62, -1), ears(2.08, -0.9, 1.75, -0.95), pin(0.04, 0.34, 2, -2.2))
+  .mark("lift", [0, 1.35, -1], "front").mark("crowd", [0, 2.08, -0.9], "front"),
+{ parent: base, material: yellow, touches: ["stick"], joint: hinge({ axis: "x", at: [0, 0.9, 0], limits: [-20, 30] }) })
+
+const cheeks = girder([[2.35, -2, 0.07], [2, -2.2, 0.12], [1.6, -2.42, 0.1]], 0.04)
+const stick = part("stick", union(cheeks.move([0.14, 0, 0]), cheeks.move([-0.14, 0, 0]), girder([[1.62, -2.42, 0.1], [0.7, -2.9, 0.07]], 0.3), pin(0.03, 0.34, 2.35, -2),
+  ears(1.75, -2.62, 1.5, -2.5), pin(0.035, 0.4, 0.7, -2.9))
+  .mark("crowd", [0, 2.35, -2], "front").mark("curl", [0, 1.75, -2.62], "front"),
+{ parent: boom, material: yellow, touches: ["bucket"], joint: hinge({ axis: "x", at: [0, 2, -2.2], limits: [-40, 45] }) })
+
+// Open towards the machine.
+const scoop = (wide, thick, back) => hull(...[[0.5, -2.8], [0.6, -3.2], [0.4, -3.36], [0.14, -3.26], [0.1, -2.8]].map(([y, z], i) =>
+  cylinder(0.05 - thick, wide, X).at([0, y, i % 4 ? z : z + back])))
+const lug = hull(cylinder(0.08, 0.04, X).at([0, 0.7, -2.9]), box(0.04, 0.06, 0.4).at([0, 0.56, -2.98]))
+const teeth = wedge(0.07, 0.04, 0.16).turn("y", 180).at([-0.24, 0.08, -2.72]).row(4, [0.16, 0, 0]).paint(dark)
+const bucket = part("bucket", union(scoop(0.62, 0, 0).cut(scoop(0.56, 0.025, 0.2), "inside"), teeth, lug.move([0.175, 0, 0]), lug.move([-0.175, 0, 0]), ears(0.88, -3.12, 0.62, -3.12))
+  .mark("curl", [0, 0.88, -3.12], "front"),
+{ parent: stick, material: dark, joint: hinge({ axis: "x", at: [0, 0.7, -2.9], limits: [-50, 45] }) })
+
+// Each half stands upright on its own pin and faces the other's.
+const ram = (name, a, b, long) => {
+  const eye = cylinder(0.055, 0.12, X).bevel("all", 0.006).paint(dark)
+  const barrel = [eye, cylinder(0.05, long - 0.04).at([0, long / 2 + 0.02, 0]), cylinder(0.06, 0.06).bevel("all", 0.006).at([0, long - 0.03, 0])]
+  const rod = [eye, cylinder(0.028, long - 0.04).at([0, long / 2 + 0.02, 0]).paint(chrome)]
+  part(`${name}_barrel`, barrel, { material: yellow, reach: { from: a, to: b } })
+  part(`${name}_rod`, rod, { material: chrome, reach: { from: b, to: a } })
+}
+ram("lift", base.at("lift"), boom.at("lift"), 0.72)
+ram("crowd", boom.at("crowd"), stick.at("crowd"), 0.8)
+ram("curl", stick.at("curl"), bucket.at("curl"), 0.72)
+clip("dig", { loop: true, tracks: {
+  boom: [[0, 0, "smooth"], [2, -20, "smooth"], [5, 30, "smooth"], [8, 0]],
+  stick: [[0, 30, "smooth"], [2, 45, "smooth"], [4, -20, "smooth"], [8, 30]],
+  bucket: [[0, 0, "smooth"], [2, 0, "smooth"], [4, -50, "smooth"], [5.5, -50, "smooth"], [6.5, 45, "smooth"], [8, 0]],
+} })

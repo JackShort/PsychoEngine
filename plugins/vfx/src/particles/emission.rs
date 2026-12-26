@@ -1991,7 +1991,7 @@ mod tests {
             }
         };
         let desc = w::DeviceDescriptor { label: Some("emission test device"), ..Default::default() };
-        let opened = wait(None, adapter.request_device(&desc));
+        let opened = wait(None, render::broken_off::request_device(&adapter, &desc));
         Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
     }
 

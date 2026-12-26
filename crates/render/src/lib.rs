@@ -74,6 +74,7 @@ pub mod tier;
 mod pools;
 #[cfg(not(target_arch="wasm32"))]mod card;
 #[cfg(windows)]mod loss;
+#[cfg(not(target_arch="wasm32"))]pub mod broken_off;
 mod output;
 mod notices;
 mod render;

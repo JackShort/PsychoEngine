@@ -143,6 +143,7 @@ The change can come while the [loading screen](#checking-parity) is up, since th
 | `PSYCHOENGINE_SHADER_CACHE` | The folder for compiled Direct3D 12 shaders, or `off`. |
 | `WGPU_DX12_COMPILER` | wgpu's own choice of compiler. It bypasses the shader cache. |
 | `PSYCHOENGINE_BACKEND_FAIL` | For tests: break a shader on purpose on the backends listed, such as `vulkan,dx12`. |
+| `PSYCHOENGINE_HEAR_LOSSES` | Set to anything on a Mac: the game writes to its log when macOS breaks off its work on the graphics card. Runs that keep a result notice it without this. |
 
 `metrics.graphics.device` in a desktop `inspect` gives the `backend` in use and lists `failedBackends` with their reasons. On Direct3D 12 it also gives the `shaderCompiler`, `DXC` or `FXC`.
 

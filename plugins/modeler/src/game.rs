@@ -311,7 +311,15 @@ pub fn bodies(model: &Model, stand: &Stand, owners: &[Option<usize>]) -> Option<
     if (0..of.len()).filter(full).any(|i| !told[i] && shown(i) != shown(lead(i))) {
         return None;
     }
-    let at = |b: usize| (0..of.len()).filter(|&i| of[i] == b).find_map(|i| Some(stand.parts[i]? * rest[i].inverse()));
+    // All pieces of one that stretches look like the first, also when the asset
+    // has the others in one.
+    for (i, p) in model.parts.iter().enumerate() {
+        if let Some(r) = p.reach.as_ref().and_then(|r| r.run).filter(|r| r.piece > 0 && count > 1) {
+            masks[of[i]] = if shown(i) { masks[of[r.first]] } else { 0 };
+        }
+    }
+    let first = |i: usize| model.parts[i].reach.as_ref().and_then(|r| r.run).map_or(i, |r| r.first);
+    let at = |b: usize| (0..of.len()).filter(|&i| of[i] == b).find_map(|i| Some(stand.parts[i]? * rest[first(i)].inverse()));
     Some(masks.into_iter().enumerate().filter(|(_, m)| *m != 0).filter_map(|(b, m)| Some((at(b)?, m))).collect())
 }
 
