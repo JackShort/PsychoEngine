@@ -35,7 +35,7 @@ priv fn texts_in(folder: str, ending: str) -> pe_codec.SortedMap<str> needs { st
 
 /// The bytes of an asset, from the engine's own store or else from the project's folder. Only those
 /// that its record names count.
-priv fn asset_bytes(root: str, a: world.Asset) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+fn asset_bytes(root: str, a: world.Asset) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read("${root}/.engine/blobs/${a.digest}") catch {
         _ => std.sys.Fs.read("${root}/${a.source}") catch { _ => return .Err("'${a.source}' could not be read") }
     }
@@ -160,13 +160,12 @@ fn issue_lines(issues: Vec<world.Issue>) -> Vec<str> {
 pub fn draw_project(root: str, to: str, cli: DesktopCli) -> Result<Vec<str>, str>
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let read = read_folder(root)
-    let lines = issue_lines(read.issues)
-    if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(lines, "\n")}") }
+    if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(issue_lines(read.issues), "\n")}") }
     let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
-    let (picture, limits, lacks) = opening_picture(root, read.project, card, cli.width, cli.height)
-    for i in 0u64..lacks.len() { lines.push(lacks[i].clone()) }
-    let air = pe_render.FirstAir.of(read.project, card.largest_binding(), picture.tier.is_compact())
-    let made = card.view_within(picture, limits, StillOptions {}, move air)
+    let (pack, files, lines) = cooked_scene(root, move read, card.texture_format())?
+    let (choice, limits) = card.level(pack.project)
+    let made = card.view_stage(move pack, mut files, [cli.width, cli.height], choice.tier, limits, StillOptions {})
+    art.PackFiles.close(move files)
     card.close()
     let seen = made?
     let png = encode_rgba8_png(seen.width, seen.height, seen.rgba.view_of())?

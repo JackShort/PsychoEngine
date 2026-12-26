@@ -1,0 +1,78 @@
+/// A single picture of a scene as it begins, drawn by what also runs it in a game. A project that was
+/// never exported is cooked for it in memory.
+namespace pe_player_desktop
+
+/// Most pictures that a still waits for finer triangles and maps. Nobody sees them.
+priv const STILL_LOADING: u32 = 4000u32
+/// How many of them it takes until a scene with such files has asked for the first ones
+priv const STILL_LOOKS: u32 = 4u32
+
+/// The scene of a project's folder, ready for the card, with its files and one line for each thing that
+/// is wrong with it or missing in it.
+fn cooked_scene(root: str, move read: world.Reading, format: art.BlockFormat) -> Result<(pe_stage.ScenePack, art.PackFiles, Vec<str>), str> needs { std.sys.Fs } {
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for name in art.scene_assets(read.project) {
+        if read.project.assets.get_view(name) is .Some(a) { let _ = sources.insert(name.clone(), asset_bytes(root, a)) }
+    }
+    let art.CookedScene { files, faults, lacks } = art.cook_scene(read.project, sources) catch { why => return .Err("the scene cannot be made: ${why}") }
+    sources.clear()
+    let lines = issue_lines(faults)
+    lines.append_move(issue_lines(lacks))
+    let manifest = art.PackManifest.of_files(move files)
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", format)?
+    lines.append_move(issue_lines(pack.issues))
+    .Ok((move pack, art.PackFiles.new(move manifest), move lines))
+}
+
+/// Draws a scene as its game begins and waits for the picture: first until all of its maps and triangles
+/// are there, then until its light has come to rest.
+fn NativeGpuBackend.view_stage(mut b: NativeGpuBackend, move pack: pe_stage.ScenePack, mut files: art.PackFiles, size: [u32; 2], tier: pe_render.QualityTier, limits: pe_render.PoolLimits, still: StillOptions) -> Result<SceneView, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
+    let a = world.Arcade.at_rest(pack.project)?
+    let grows = pack.catalogue.scene.pages.len() > 1u64
+    for l in pack.catalogue.scene.materials { grows = grows || !(l.detail_edge is .None) }
+    let keeper = pe_render.Keeper.within(size[0u64], size[1u64], limits)
+    let ctx = b.wgpu_ctx
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+    let s = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
+        drawn: size, shown: size, tier, binding: b.largest_binding(), notes: (b.features & pe.ffi.wgpu.FEAT_PRIMITIVE_INDEX) != 0u32, jitter: still.jitter
+    })?
+    let (maps, pages) = (files.reader(.Maps), files.page_reader())
+    defer { maps.close(); pages.close() }
+    for shown in 1u32..STILL_LOADING {
+        s.stream(mut keeper, mut files)?
+        s.settle(mut keeper, a)?
+        let _ = sent_and_heard(ctx, mut keeper, mut s)?
+        let (map, page) = (maps.step(), pages.step())
+        // What the first pictures show says which triangles and maps are wanted at all.
+        if grows && shown < STILL_LOOKS || map || page || s.is_loading(files) { continue }
+        if still.warmup < LIGHT_WARMUP || shown >= LIGHT_PICTURES || !s.painter.light_settling() { break }
+    }
+    for _ in 0u32..still.warmup {
+        s.draw(mut keeper, a, 1.0f32)?
+        let _ = sent_and_heard(ctx, mut keeper, mut s)?
+    }
+    s.options.read = true
+    s.draw(mut keeper, a, 1.0f32)?
+    let report = send_and_wait(ctx, mut keeper)?
+    let rgba = picture_rows(ctx, size)?
+    .Ok(SceneView { width: size[0u64], height: size[1u64], rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
+}
+
+/// Sends the picture and waits for what the card has counted in it, so that every still of a scene
+/// comes about in the same way.
+priv fn sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut s: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in s.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = -3i64
+        while got == -3i64 {
+            got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+            if got == -3i64 { let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32) }
+        }
+        if got == size.to_i64() { s.hear(request, bytes) } else { s.hear(request, []) }
+    }
+    .Ok(report)
+}

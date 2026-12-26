@@ -61,9 +61,9 @@ pub struct StillOptions {
 }
 
 /// With fewer pictures than that before it, a still does not wait for its light.
-priv const LIGHT_WARMUP: u32 = 8u32
+const LIGHT_WARMUP: u32 = 8u32
 /// Most pictures that this waits. Nobody sees them.
-priv const LIGHT_PICTURES: u32 = 120u32
+const LIGHT_PICTURES: u32 = 120u32
 /// How many pictures the card may have before it at once
 priv const AHEAD: u64 = 2u64
 
@@ -80,7 +80,7 @@ priv fn next_of(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painte
 }
 
 /// Sends what the keeper has collected. Waits while the card has too much before it.
-priv fn send_and_wait(ctx: u64, mut k: pe_render.Keeper) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+fn send_and_wait(ctx: u64, mut k: pe_render.Keeper) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let (status, report) = send_stream(ctx, mut k)
     if status != 0i32 || report.validation_errors != 0u32 {
         return .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")
@@ -128,10 +128,17 @@ pub fn NativeGpuBackend.view_within(mut b: NativeGpuBackend, picture: pe_render.
         let _ = next_of(ctx, mut keeper, mut painter, picture, air, pe_render.Onset { cut: i == 0u32, jitter: still.jitter })?
     }
     let report = next_of(ctx, mut keeper, mut painter, picture, air, pe_render.Onset { cut: still.warmup == 0u32, jitter: still.jitter, read: true })?
+    let rgba = picture_rows(ctx, [width, height])?
+    .Ok(SceneView { width, height, rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
+}
+
+/// The pixels of the picture that was asked for last, as tight rows.
+fn picture_rows(ctx: u64, size: [u32; 2]) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let (width, height) = (size[0u64], size[1u64])
     let row = (width * 4u32 + 255u32) / 256u32 * 256u32
-    let size = row.to_u64() * height.to_u64()
-    let padded = Vec.filled<u8>(size, 0u8)
-    if pe.ffi.wgpu.WgpuRaw.take_readback(ctx, pe_render.PICTURE_READBACK, mut padded.items.slice_mut(0u64, size)) != size.to_i64() {
+    let bytes = row.to_u64() * height.to_u64()
+    let padded = Vec.filled<u8>(bytes, 0u8)
+    if pe.ffi.wgpu.WgpuRaw.take_readback(ctx, pe_render.PICTURE_READBACK, mut padded.items.slice_mut(0u64, bytes)) != bytes.to_i64() {
         return .Err("the picture did not come back from the graphics card: ${last_words(ctx)}")
     }
     let tight = width.to_u64() * 4u64
@@ -139,5 +146,5 @@ pub fn NativeGpuBackend.view_within(mut b: NativeGpuBackend, picture: pe_render.
     if !gpu.copy_rows(mut rgba.items.slice_mut(0u64, tight * height.to_u64()), tight, padded.view_of(), row.to_u64(), tight, height) {
         return .Err("the rows of the picture could not be joined")
     }
-    .Ok(SceneView { width, height, rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
+    .Ok(move rgba)
 }
