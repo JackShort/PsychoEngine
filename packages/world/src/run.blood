@@ -69,8 +69,8 @@ pub struct RunSnapshot<P> {
     /// How many turns the run had passed (`run_turns.blood`)
     turn_count: u64
     pub digest: str
-    /// How often the scripts had been changed by then
-    epochs: u64 = 0u64
+    /// Which game it belongs to
+    simulation: str
 }
 
 pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
@@ -83,7 +83,7 @@ pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P
         receipt_count: sn.receipt_count
         turn_count: sn.turn_count
         digest: sn.digest.clone()
-        epochs: sn.epochs
+        simulation: sn.simulation.clone()
     }
 }
 
@@ -150,10 +150,6 @@ pub struct Run<M, P> {
     pub initial_plugins: P
     /// The scripts of the game before its first tick
     initial_scripts: Option<ScriptSave>
-    /// The changes of the scripts while it ran (`Run.reload_scripts`)
-    epochs: Vec<RecordingEpoch>
-    /// Right after the last of them. The scripts from before are gone, so nothing goes back further.
-    base: Option<RunSnapshot<P>>
     /// Where people can walk. It is made when a level opens and lent to the plugins in each tick.
     walk: WalkGround
     /// Whether its plugins were started (`Run.start`). A scene to look at has none, whatever its
@@ -216,8 +212,6 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         plugins: move plugins
         initial_plugins: move set_copy
         initial_scripts: .None
-        epochs: Vec.new<RecordingEpoch>()
-        base: .None
         walk: WalkGround.none()
         is_game: false
         template: .None
@@ -464,17 +458,17 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
         receipt_count: r.receipts.len()
         turn_count: r.turns_until(r.state.tick)
         digest: move digest
-        epochs: r.epochs.len()
+        simulation: r.simulation.clone()
     }
 }
 
 pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
-    if snap.epochs != r.epochs.len() { return .Err("the scripts of this snapshot are not those of the run") }
+    if snap.simulation != r.simulation_after(snap.turn_count) { return .Err("this snapshot belongs to another version of the game") }
     let restored_mod = r.module.clone_module()
     if restored_mod.restore_state_json(snap.rules) is .Err(e) {
         return .Err(e.message())
     }
-    r.restore_scripts(snap.scripts)?
+    r.restore_scripts(snap.scripts, snap.turn_count)?
     r.module = move restored_mod
     r.state = snap.state.clone_state()
     r.state.play.poses.jumped()
@@ -504,11 +498,12 @@ fn Run.has_one_owner<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<()
     .Ok(())
 }
 
-/// Before the rest of the run, since this can fail and leaves everything as it is then
-priv fn Run.restore_scripts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, saved: Option<ScriptSave>) -> Result<(), str> {
+/// Before the rest of the run, since this can fail and leaves everything as it is then. `passed` is how many
+/// turns the run has behind it there, which says what version of the scripts plays.
+fn Run.restore_scripts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, saved: Option<ScriptSave>, passed: u64) -> Result<(), str> {
     if !PluginSet.has_scripts(r.plugins) { return .Ok(()) }
     let .Some(s) = saved else { return .Err("the scripts were not written down then") }
-    PluginSet.restore_scripts(mut r.plugins, s, r.state.tick)
+    PluginSet.restore_scripts(mut r.plugins, s, r.state.tick, r.version_after(passed))
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
@@ -553,10 +548,6 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
         r.write_down()?
         return .Ok(r.digest())
     }
-    if r.base is .Some(b) && target_tick < b.state.tick {
-        return .Err("the scripts were changed at tick ${b.state.tick}, and the run cannot go back further")
-    }
-
     let best_idx: Option<u64> = .None
     let best_tick: u32 = 0u32
     for i in 0u64..r.cache.len() {
@@ -566,15 +557,14 @@ pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: 
             best_idx = .Some(i)
         }
     }
-    let base: Option<RunSnapshot<P>> = match best_idx {
-        .Some(ci) => .Some(r.cache[ci].clone_snap())
-        .None => match r.base { .Some(b) => .Some(b.clone_snap()), .None => .None }
-    }
-    match base {
-        .Some(sn) => { let _ = r.restore_snapshot(sn)? }
+    match best_idx {
+        .Some(ci) => {
+            let sn = r.cache[ci].clone_snap()
+            let _ = r.restore_snapshot(sn)?
+        }
         .None => {
             let first: Option<ScriptSave> = match r.initial_scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
-            r.restore_scripts(first)?
+            r.restore_scripts(first, 0u64)?
             r.state = r.initial.clone_state()
             r.module = r.initial_module.clone_module()
             r.use_scene(0u64)
@@ -617,8 +607,6 @@ fn Run.branch<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> R
     // It plays the same game
     child.simulation = r.simulation.clone()
     child.initial_scripts = match r.initial_scripts { .Some(s) => .Some(s.clone_save()), .None => .None }
-    for e in r.epochs { child.epochs.push(e.clone_epoch()) }
-    child.base = match r.base { .Some(b) => .Some(b.clone_snap()), .None => .None }
     child.state = move forked_state
     child.state.play.poses.jumped()
     child.plugins = PluginSet.duplicate(r.plugins)
