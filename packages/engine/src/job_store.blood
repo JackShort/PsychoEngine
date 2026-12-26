@@ -41,7 +41,7 @@ priv fn changed_jobs_sql(q: JobQueue) -> Result<str, EngineFault> {
     for i in 0u64..q.unsaved_builds.len() {
         if q.seals.get_view(q.unsaved_builds[i]) is .Some(b) {
             sql.push_str("INSERT OR IGNORE INTO build_seals(id,manifest_sha256,inputs,result) VALUES(${sql_text(b.build_id)},${sql_text(b.manifest_sha256)},'{}',${sql_text(b.result_json)});\n")
-            sql.push_str("INSERT OR IGNORE INTO builds(id,revision,path,created) VALUES(${sql_text(b.build_id)},${sql_text(b.revision)},${sql_text(".engine/builds/${b.build_id}")},${q.now});\n")
+            sql.push_str("INSERT OR IGNORE INTO builds(id,revision,path,created) VALUES(${sql_text(b.build_id)},${sql_text(b.revision)},${sql_text(".engine/builds/${b.build_id}")},${b.created});\n")
         }
     }
     .Ok(sql.into_str_lossy())
@@ -67,13 +67,13 @@ priv fn job_row_sql(j: JobRecord) -> Result<str, EngineFault> {
 /// Reads all jobs and builds into the queue of a service that starts. `q.now` must be set. What
 /// `JobQueue.restore_job` changes about a job is saved with the next `save_jobs`.
 pub fn SqliteProjectStore.load_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
-    let query = "BEGIN;\nSELECT 'J', hex(j.id), hex(s.actor), hex(j.session), hex(j.revision), hex(j.operation), hex(j.args), hex(j.state), j.created, j.updated, CASE WHEN j.result IS NULL THEN '-' ELSE hex(j.result) END FROM jobs j JOIN sessions s ON s.id=j.session ORDER BY j.rowid;\nSELECT 'S', hex(b.id), hex(b.revision), hex(x.manifest_sha256), hex(x.result) FROM builds b JOIN build_seals x ON x.id=b.id ORDER BY b.rowid;\nCOMMIT;\n"
+    let query = "BEGIN;\nSELECT 'J', hex(j.id), hex(s.actor), hex(j.session), hex(j.revision), hex(j.operation), hex(j.args), hex(j.state), j.created, j.updated, CASE WHEN j.result IS NULL THEN '-' ELSE hex(j.result) END FROM jobs j JOIN sessions s ON s.id=j.session ORDER BY j.rowid;\nSELECT 'S', hex(b.id), hex(b.revision), hex(x.manifest_sha256), hex(x.result), b.created FROM builds b JOIN build_seals x ON x.id=b.id ORDER BY b.rowid;\nCOMMIT;\n"
     let lines = parse_nonempty_lines(run_sql(db.handle, query)?)
     for i in 0u64..lines.len() {
         let cols = split_pipe_cols(lines[i])
         if cols[0u64] == "J" && cols.len() == 11u64 {
             q.restore_job(job_of_row(cols)?)?
-        } else if cols[0u64] == "S" && cols.len() == 5u64 {
+        } else if cols[0u64] == "S" && cols.len() == 6u64 {
             let id = hex_decode_str(cols[1u64])?
             // The same build may belong to several revisions. The first one names it.
             if q.seals.contains(id) { continue }
@@ -82,7 +82,9 @@ pub fn SqliteProjectStore.load_jobs(db: SqliteProjectStore, mut q: JobQueue) -> 
                 revision: hex_decode_str(cols[2u64])?
                 manifest_sha256: hex_decode_str(cols[3u64])?
                 result_json: hex_decode_str(cols[4u64])?
+                created: parse_u64_or(cols[5u64], 0u64)
             })
+            q.seal_order.push(id)
         }
     }
     .Ok(())
