@@ -1,0 +1,48 @@
+/// What scripts are told of the `Driver` components of a project (`script_drivers.blood`).
+namespace world
+
+priv fn driven_project(driver: str) -> Project {
+    let texts = ProjectTexts.new(r#"{"schema":1,"id":"d","name":"D","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{}}"#)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"box\",\"name\":\"Box\",\"components\":{${driver}}}]}")
+    let _ = texts.scripts.insert("game", "")
+    let r = read_project(texts)
+    r.project.clone_project()
+}
+
+test "a driver reaches the scripts with its pool, its components and its behaviors" {
+    let whole = r#"{"hidden":true,"receive":false,"data":{"hp":3},"pool":"copy","components":{"age":{"years":7}},"bindings":{"turn":{"module":"spin","params":{"speed":2}}}}"#
+    let p = driven_project("\"Driver\":${whole}")
+    std.test.assert_eq("as it was written", p.drivers().get_view("box") ?? "", whole)
+    let a = ScriptActor.of("box")
+    let why = match a.drive(p.drivers().get_view("box") ?? "") { .Ok(_) => "", .Err(e) => e }
+    std.test.assert_eq("the scripts take it", why, "")
+    assert a.driven && !a.receive && a.pool == "copy" && a.components.contains("age")
+    assert a.bindings.get_view("turn") is .Some(b) && b.module == "spin"
+
+    std.test.assert_eq("a bare one", driven_project("\"Driver\":{\"data\":null}").drivers().get_view("box") ?? "", "{\"hidden\":false}")
+    assert driven_project("\"Transform\":{}").drivers().is_empty()
+}
+
+test "whether scripts take a pool or a behavior shows when they do" {
+    let p = driven_project("\"Driver\":{\"pool\":5}")
+    let a = ScriptActor.of("box")
+    assert a.drive(p.drivers().get_view("box") ?? "") is .Err(why) && why.contains("pool")
+}
+
+test "a live edit of what drives an object is a change" {
+    let before = driven_project("\"Driver\":{\"pool\":\"copy\",\"components\":{\"age\":{\"years\":7}},\"bindings\":{\"turn\":{\"module\":\"spin\"}}}")
+    let same = Rearranged.between(before, before.clone_project())
+    assert same is .Some(nothing) && nothing.changed.is_empty()
+    assert changed_entities(before, before.clone_project()).len() == 0u64
+    for other in [
+        "\"pool\":\"heap\",\"components\":{\"age\":{\"years\":7}},\"bindings\":{\"turn\":{\"module\":\"spin\"}}"
+        "\"pool\":\"copy\",\"components\":{\"age\":{\"years\":8}},\"bindings\":{\"turn\":{\"module\":\"spin\"}}"
+        "\"pool\":\"copy\",\"components\":{\"age\":{\"years\":7}},\"bindings\":{\"turn\":{\"module\":\"rest\"}}"
+    ] {
+        let after = driven_project("\"Driver\":{${other}}")
+        // Not one that only moves an object or changes its looks
+        assert Rearranged.between(before, after) is .None
+        let changed = changed_entities(before, after)
+        assert changed.len() == 1u64 && changed[0u64] == "box"
+    }
+}
