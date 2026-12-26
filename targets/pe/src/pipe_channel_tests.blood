@@ -1,0 +1,112 @@
+/// The named pipe of the service, with both ends in this process. `tests/unit/named_pipe.py` tests the
+/// pipes themselves, `tests/e2e/service-channel.test.mjs` the service as other programs see it.
+///
+/// Not compiled yet.
+namespace pe
+
+priv fn pipe_visitor(pipe: u64) -> DaemonClient {
+    DaemonClient {
+        token: 100u64
+        fd_raw: -1i32
+        kind: .Pipe
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+        tx_off: 0u64
+        close_after_tx: false
+        closed: false
+        pipe
+    }
+}
+
+test "a service with a pipe looks at its sockets often, and one without sleeps long" {
+    assert pipe_nap_ms(IDLE_WAIT_NS, false) == 250u32
+    assert pipe_nap_ms(IDLE_WAIT_NS, true) == 5u32
+    // Rounded up, so that the last piece of a millisecond is no busy loop.
+    assert pipe_nap_ms(1u64, false) == 1u32 && pipe_nap_ms(1u64, true) == 1u32
+    assert pipe_nap_ms(0u64, false) == 0u32
+
+    let clients = Vec.new<DaemonClient>()
+    clients.push(pipe_visitor(0u64))
+    assert !is_due_at_socket(clients.view_of())
+    let page = pipe_visitor(0u64)
+    page.kind = .Http
+    clients.push(move page)
+    assert is_due_at_socket(clients.view_of())
+    clients[1u64].closed = true
+    assert !is_due_at_socket(clients.view_of())
+    // A game answers over a socket, whoever asked it.
+    clients[0u64].game_wait = .Some(1u64)
+    assert is_due_at_socket(clients.view_of())
+}
+
+test "a named pipe needs its own kind of address, and exists only on Windows" {
+    provide { pe.ffi.pipe.PipeRaw } {
+        match listen_at_pipe("/tmp/pe-pipe-test.sock") {
+            .Ok(door) => { close_pipe(door); assert false }
+            .Err(f) => assert f.code == "invalid_socket"
+        }
+        if channel_is_pipe() {
+            assert pipe_exchange("\\\\.\\pipe\\pe-pipe-test-nobody", "{}") is .Err(engine.EngineFault { code: "socket_connect_failed", .. })
+        }
+    }
+}
+
+test "the service answers over a pipe" {
+    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+        if !channel_is_pipe() { return }
+        let address = "\\\\.\\pipe\\pe-pipe-test-${std.sys.Process.pid()}"
+        let door = match listen_at_pipe(address) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert listen_at_pipe(address) is .Err(engine.EngineFault { code: "socket_in_use", .. })
+
+        let .Some(r) = waiting_room() else { assert false; return }
+        let clients = Vec.new<DaemonClient>()
+        let token: u64 = 100u64
+        let mine = match send_over_pipe(address, job_request(r, "p1", "job.status", "")) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        welcome_pipe_callers(door, mut clients, mut r.slots, mut token)
+        assert clients.len() == 1u64 && token == 101u64 && r.slots.active == 1u64
+        assert hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots)
+        let (count, ends) = answer_client(
+            mut r.poller, mut clients[0u64], mut r.slots, false, r.opts, .None, "",
+            mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
+        )
+        assert count == 1u64 && !ends && !clients[0u64].closed
+        match read_pipe_answer(address, mine) {
+            .Ok(answer) => assert answer.contains("\"id\":\"p1\"") && answer.contains("\"state\":\"running\"")
+            .Err(_) => assert false
+        }
+        // Nothing more has come.
+        assert !hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots)
+
+        // An answer that does not fit into the pipe goes on when the caller has read.
+        for _ in 0u64..300000u64 { clients[0u64].tx.push_byte(120u8) }
+        flush_client_tx(mut r.poller, mut clients[0u64], mut r.slots)
+        assert clients[0u64].tx_off < 300000u64 && clients[0u64].tx.len() == 300000u64
+        let got: u64 = 0u64
+        let piece: [u8; 4096] = [0u8; 4096]
+        while got < 300000u64 {
+            let read = pe.ffi.pipe.no_result()
+            pe.ffi.pipe.PipeRaw.recv(mine, mut piece, mut read)
+            if read.status == pe.ffi.pipe.PIPE_WOULD_BLOCK {
+                flush_client_tx(mut r.poller, mut clients[0u64], mut r.slots)
+                let _ = pe.ffi.pipe.PipeRaw.wait(10u32)
+                continue
+            }
+            if read.status != pe.ffi.pipe.PIPE_OK { break }
+            got += read.bytes
+        }
+        assert got == 300000u64
+        flush_client_tx(mut r.poller, mut clients[0u64], mut r.slots)
+        assert clients[0u64].tx.len() == 0u64
+
+        // The caller hangs up, and its place is free again.
+        close_pipe(mine)
+        assert hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots) && clients[0u64].gone
+        let _ = answer_client(
+            mut r.poller, mut clients[0u64], mut r.slots, false, r.opts, .None, "",
+            mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 1u64,
+        )
+        assert clients[0u64].closed && r.slots.active == 0u64
+        close_pipe(door)
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
