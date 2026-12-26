@@ -4,6 +4,8 @@ namespace pe_render
 
 pub const POOL_SHARE_DISCRETE: f64 = 0.70
 pub const POOL_SHARE_SHARED: f64   = 0.35
+/// The driver and the system need some of it too.
+pub const CARD_SHARE: f64          = 0.95
 pub const POOL_CALM_POLLS: u32     = 10u32
 
 @derive(Copy, Eq, Show)
@@ -126,13 +128,40 @@ pub fn rest_budget_bytes(limits: RenderBudgets, card: Option<GpuCard>, pools_use
     let known: Option<u64> = match card { .Some(c) => c.available_bytes(), .None => .None }
     match known {
         // The card has what it has. The room of the pools stays free, however full they are.
-        .Some(b) => over((b.to_f64() * 0.95).to_u64(), limits.texture_pool + limits.geometry_budget + limits.shadow_pool)
+        .Some(b) => over((b.to_f64() * CARD_SHARE).to_u64(), limits.texture_pool + limits.geometry_budget + limits.shadow_pool)
         .None => total
     }
 }
 
 /// What `a` has more than `b`, or nothing
 fn over(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+/// How much a `Keeper` gives out. Only `card` refuses anything. The others are for what can be
+/// smaller or stay away: finer textures, parts of models, kept copies of shadow maps. What a picture
+/// cannot do without is made even when its pool is full, or the picture would have holes.
+@derive(Copy, Eq, Show)
+pub struct PoolLimits {
+    /// For textures, geometry, shadows and the rest, each for itself
+    pub own: [u64; 4]
+    /// For all four together, where a level or a project counts them in one sum
+    pub sum: u64
+    /// What the card can hold
+    pub card: u64
+}
+
+/// One limit that any of the pools may use up
+pub fn PoolLimits.shared(bytes: u64) -> PoolLimits { PoolLimits { own: [bytes; 4], sum: bytes, card: bytes } }
+
+/// The room of each pool for a level on a card.
+pub fn PoolLimits.of(asked: RenderBudgets, card: Option<GpuCard>) -> PoolLimits {
+    let fitted = fit_pool_budgets(asked, card)
+    let known: Option<u64> = match card { .Some(c) => c.available_bytes(), .None => .None }
+    PoolLimits {
+        own: [fitted.texture_pool, fitted.geometry_budget, fitted.shadow_pool, rest_budget_bytes(fitted, card, 0u64)]
+        sum: if fitted.tier.is_compact() || fitted.total_set { fitted.gpu_budget_mib.to_u64() * MIB_U64 } else { std.u64.MAX }
+        card: match known { .Some(b) => (b.to_f64() * CARD_SHARE).to_u64(), .None => std.u64.MAX }
+    }
+}
 
 /// Live VRAM accounting across all isolated renderer pools + frame attachments.
 @derive(Copy, Eq, Show)

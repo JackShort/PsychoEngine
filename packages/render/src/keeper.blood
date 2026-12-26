@@ -1,7 +1,9 @@
 /// The one place where the renderer asks the graphics card for memory.
 ///
-/// Every buffer and image has a purpose, so that a report can say what takes the memory, and a
-/// limit holds for all of them together. A request over the limit fails before the card sees it.
+/// Every buffer and image has a purpose, so that a report can say what takes the memory. A request
+/// for more than the card can hold fails before the card sees it. Each purpose has a pool with a
+/// limit too: whatever can be smaller asks `left` first, so that many textures cannot take the room
+/// of the shadows.
 namespace pe_render
 
 @derive(Copy, Eq, Show)
@@ -26,7 +28,7 @@ priv fn Pool.slot(p: Pool) -> u64 {
 
 @derive(Eq, Show)
 pub enum KeepError {
-    /// `label` wants more than is left under the limit
+    /// `label` wants more than is left on the card
     Full { label: str, wanted: u64, left: u64 }
     /// A format whose size nobody entered in `block`
     Format { label: str, format: u32 }
@@ -35,7 +37,7 @@ pub enum KeepError {
 pub struct Keeper {
     pub dev: pe_gpu_abi.GpuDevice
     pub bytes: [u64; 4]
-    pub limit: u64
+    pub limits: PoolLimits
     /// What was counted for each buffer and image, by its number on the device
     held: Vec<Option<KeeperEntry>>
     /// What was given back and goes with the next submission
@@ -46,16 +48,26 @@ pub struct Keeper {
 @derive(Copy)
 priv struct KeeperEntry { lease: gpu.ResourceId, slot: u64, bytes: u64 }
 
-pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper {
-    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limit, held: [], leaving: [] }
+/// With one limit for everything together
+pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper { Keeper.within(width, height, PoolLimits.shared(limit)) }
+
+/// With a limit for each pool
+pub fn Keeper.within(width: u32, height: u32, limits: PoolLimits) -> Keeper {
+    Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limits, held: [], leaving: [] }
 }
 
 pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
 
-/// Refuses what does not fit. It is counted by `hold`, once the device has it.
-priv fn Keeper.fits(k: Keeper, label: str, wanted: u64) fails { KeepError } {
+/// What a pool can still give to things that a picture could do without.
+pub fn Keeper.left(k: Keeper, pool: Pool) -> u64 {
     let used = k.total()
-    let left = if k.limit > used { k.limit - used } else { 0u64 }
+    let own = over(k.limits.own[pool.slot()], k.bytes[pool.slot()])
+    std.num.min(own, std.num.min(over(k.limits.sum, used), over(k.limits.card, used)))
+}
+
+/// Refuses what the card cannot hold. It is counted by `hold`, once the device has it.
+priv fn Keeper.fits(k: Keeper, label: str, wanted: u64) fails { KeepError } {
+    let left = over(k.limits.card, k.total())
     if wanted > left { fail .Full { label: label.clone(), wanted, left } }
 }
 
