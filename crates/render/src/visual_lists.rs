@@ -24,6 +24,7 @@ pub(super) struct Env<'a> {
     pub vm_sight: Option<Sight<'a>>,
     pub has_viewmodels: bool,
     pub aim: demand::Aim,
+    pub boxes: Option<crate::rig::BoxTest>,
     pub sun: Option<[Frustum; CASCADES]>,
     /// What the map of soft shadows holds.
     pub haze: Option<Frustum>,
@@ -94,7 +95,10 @@ impl<'a> Projection<'a> {
         let (view, visible, px) = if let Some(s) = active_sight {
             let view = s.nearest(center, r + 0.05);
             let distance = center.distance(view.eye);
-            let visible = s.visible_box(seen.lo, seen.hi, 0.05);
+            let visible = match &env.boxes {
+                Some(planes) if !part.viewmodel => planes.visible(seen.lo, seen.hi, 0.05),
+                _ => s.visible_box(seen.lo, seen.hi, 0.05),
+            };
             let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
             let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
             (view, visible, px)
@@ -706,16 +710,15 @@ impl Lists {
         if !kept.fits(base, high, traced_active) {
             return false;
         }
-        let mut kept = part.rest.take().expect("checked above");
-        let row = &mut kept.rows[0];
-        if !row.holds(custom, part.program(0).flatten()) {
-            part.rest = Some(kept);
+        let id = part.piece_materials.first().and_then(Option::as_ref).filter(|m| m.programmable).and_then(|m| m.id.as_deref());
+        if !part.rest.as_mut().unwrap().rows[0].holds(custom, id) {
             return false;
         }
         #[cfg(test)]
         { self.fixed += 1; }
         projection.apply(env, part, self);
         part.drawn = projection.visible;
+        let row = &part.rest.as_ref().unwrap().rows[0];
         if let Some(leaves) = &row.leaves {
             self.stand(leaves, None, env.split_limit);
         }
@@ -750,7 +753,6 @@ impl Lists {
                 self.stats.culled += 1;
             }
         }
-        part.rest = Some(kept);
         true
     }
     /// Find out where a part is seen, which detail it shows, and tell the traced scene of it.
@@ -1784,6 +1786,12 @@ impl<'g> Turns<'g> {
     }
     pub fn alone(roots: usize) -> Self {
         Self { groups: &mut [], now: Default::default(), stretches: vec![], alone: 0..roots }
+    }
+    /// Consume the common stretches of scenery without building an optional
+    /// presentation per prop. Stop at the first actor requiring a full pose.
+    #[inline(never)]
+    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
+        self.alone.by_ref().find(|&index| !out.fixed(index, &mut roots[index], env, models, custom))
     }
     /// The next actor to work out. What comes before it has its place in `out`, but is not in it
     /// until this answers with `None`.

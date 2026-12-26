@@ -16,25 +16,41 @@ impl View{
  /// Uses WebGPU near (`z >= 0`) for perspective matrices and symmetric depth
  /// (`w + z >= 0`) for orthographic / scale test matrices where row 3 is constant.
  pub fn visible_box(&self,lo:Vec3,hi:Vec3,pad:f32)->bool{
-    let mid=(lo+hi)*0.5;
-    let ext=(hi-lo)*0.5+Vec3::splat(pad);
-    let p=self.clip*mid.extend(1.);
-    let r0=self.clip.row(0).truncate();
-    let r1=self.clip.row(1).truncate();
-    let r2=self.clip.row(2).truncate();
-    let r3=self.clip.row(3).truncate();
-    let near=if r3!=Vec3::ZERO{
-        p.z>= -(r2.abs().dot(ext))
-    }else{
-        p.w+p.z>= -((r3+r2).abs().dot(ext))
-    };
-    p.w+p.x>= -((r3+r0).abs().dot(ext))
-        && p.w-p.x>= -((r3-r0).abs().dot(ext))
-        && p.w+p.y>= -((r3+r1).abs().dot(ext))
-        && p.w-p.y>= -((r3-r1).abs().dot(ext))
-        && near
-        && p.w-p.z>= -((r3-r2).abs().dot(ext))
+    BoxTest::new(self).visible(lo,hi,pad)
  }
+}
+/// Plane extents are constant across all the props drawn by one camera.
+/// Retain the same mid-point transform and order of operations at the clip edges.
+#[derive(Clone,Copy)]
+pub(crate) struct BoxTest {
+    clip: Mat4,
+    planes: [Vec3;6],
+    perspective: bool,
+}
+impl BoxTest {
+    pub fn new(view: &View) -> Self {
+        let clip = view.clip;
+        let x = clip.row(0).truncate();
+        let y = clip.row(1).truncate();
+        let z = clip.row(2).truncate();
+        let w = clip.row(3).truncate();
+        let perspective = w != Vec3::ZERO;
+        let planes = [(w+x).abs(),(w-x).abs(),(w+y).abs(),(w-y).abs(),
+            if perspective { z.abs() } else { (w+z).abs() }, (w-z).abs()];
+        Self { clip, planes, perspective }
+    }
+    #[inline]
+    pub fn visible(&self,lo:Vec3,hi:Vec3,pad:f32)->bool {
+        let mid = (lo+hi)*0.5;
+        let ext = (hi-lo)*0.5+Vec3::splat(pad);
+        let p = self.clip*mid.extend(1.);
+        p.w+p.x >= -self.planes[0].dot(ext)
+            && p.w-p.x >= -self.planes[1].dot(ext)
+            && p.w+p.y >= -self.planes[2].dot(ext)
+            && p.w-p.y >= -self.planes[3].dot(ext)
+            && (if self.perspective { p.z } else { p.w+p.z }) >= -self.planes[4].dot(ext)
+            && p.w-p.z >= -self.planes[5].dot(ext)
+    }
 }
 /// Every camera that draws one presentation. Scene extraction runs once for
 /// all of them: it keeps what any view sees and refines for the view that sees

@@ -2435,6 +2435,7 @@ impl Planner {
             vm_sight,
             has_viewmodels: self.has_viewmodels,
             aim: demand::Aim::new(sight.first().clip),
+            boxes: (sight.views().len() == 1).then(|| crate::rig::BoxTest::new(sight.first())),
             sun: self.sun_frustums,
             haze: self.haze_frustum,
             picture: self.picture,
@@ -2479,12 +2480,16 @@ impl Planner {
             second: &self.second_layer,
             lightmapped: &self.lightmapped,
         };
-        while let Some((root_index, known)) = turns.next(&mut out, &self.roots, split_limit) {
+        loop {
+            let (root_index, known) = if direct_lists {
+                let Some(index) = turns.simple(&mut out, &mut self.roots, &env, &self.models, custom.as_deref()) else { break };
+                (index, None)
+            } else {
+                let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
+                next
+            };
             let root = &mut self.roots[root_index];
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
-                continue;
-            }
-            if direct_lists && out.fixed(root_index, root, &env, &self.models, custom.as_deref()) {
                 continue;
             }
             let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| root.stand(seconds, &lookup));
