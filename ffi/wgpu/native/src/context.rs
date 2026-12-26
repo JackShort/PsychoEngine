@@ -63,7 +63,9 @@ pub struct Context {
     pub lists: Mutex<HashMap<u64, w::CommandBuffer>>,
     pub next: AtomicU64,
     pub submissions: Mutex<HashMap<u64, w::SubmissionIndex>>,
-    _adapter: w::Adapter,
+    /// To ask for its memory.
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    pub adapter: w::Adapter,
     _instance: w::Instance,
 }
 
@@ -226,7 +228,7 @@ impl Context {
             lists: Mutex::default(),
             next: AtomicU64::new(1),
             submissions: Mutex::default(),
-            _adapter: adapter,
+            adapter,
             _instance: instance,
         })
     }
