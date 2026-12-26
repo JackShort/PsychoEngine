@@ -1,0 +1,137 @@
+/// The lights of a shot, from an offline film or a cutscene of the running game. The scene's lamps
+/// keep their rows. The added ones come after the last of them and use the shapes in the grid for
+/// their shadows.
+///
+/// Port of `crates/render/src/lamps/film.rs`, with the part of `crates/world/src/sequence/lights.rs`
+/// that places a light.
+namespace pe_render
+
+/// What a light of a shot does to one picture.
+pub enum LampCue {
+    /// Multiplies what a lamp of the scene gives
+    Dim { id: str, source: str, dimmer: f32 }
+    Add { id: str, light: CueLight }
+}
+
+/// A light that a shot adds.
+pub struct CueLight {
+    pub position: pe_math.Vec3
+    /// Whether `position` is right, up and forward of the camera
+    pub camera_relative: bool = false
+    pub linear_rgb: [f32; 3]
+    pub lumens: f32
+    pub radius: f32
+    pub scattering: f32 = 0.0f32
+    pub spot: Option<world.SpotSpec> = .None
+    /// The spot points here, whatever its direction says
+    pub target: Option<pe_math.Vec3> = .None
+}
+
+@derive(Eq, Show)
+pub struct FilmLightError { pub why: str }
+
+/// The light where the camera at `camera` puts it. Nothing if a spot stands where it points.
+priv fn CueLight.placed(c: CueLight, camera: pe_math.Mat4) -> Option<CueLight> {
+    let out = CueLight {
+        position: c.position, linear_rgb: c.linear_rgb, lumens: c.lumens, radius: c.radius, scattering: c.scattering, spot: c.spot
+    }
+    if c.camera_relative { out.position = camera.transform_point3(pe_math.vec3(c.position.x, c.position.y, -c.position.z)) }
+    if out.spot is .Some(s) && c.target is .Some(at) {
+        let way = at.sub(out.position)
+        let length = way.length()
+        let part = 1.0f32 / length
+        if !(std.f32.is_finite(part) && part > 0.0f32) || !(length >= 0.001f32) { return .None }
+        let to = way.scale(part)
+        out.spot = .Some(world.SpotSpec { direction: [to.x, to.y, to.z], inner: s.inner, outer: s.outer })
+    }
+    .Some(out)
+}
+
+priv fn sound_spot(s: world.SpotSpec) -> bool {
+    let long = pe_math.Vec3.from_array(s.direction).length_squared()
+    s.inner >= 0.0f32 && s.inner <= 88.9f32 && s.outer >= 0.1f32 && s.outer <= 89.0f32 && s.outer - s.inner >= 0.09999f32 && long >= 1.0e-8f32 && long <= 1.0e8f32
+}
+
+/// Adds a light that already has its place in the world.
+priv fn SceneLamps.add(mut l: SceneLamps, id: str, c: CueLight) fails { FilmLightError } {
+    if c.camera_relative || c.target is .Some(_) { fail FilmLightError { why: "a film light needs its place in the world" } }
+    let at = c.position
+    let sound = l.current.len() < CLUSTER_MAX_LAMPS && std.f32.is_finite(at.x) && std.f32.is_finite(at.y) && std.f32.is_finite(at.z)
+    for v in c.linear_rgb { sound = sound && v >= 0.0f32 && v <= 1.0f32 }
+    if !sound { fail FilmLightError { why: "invalid film light or renderer capacity exceeded" } }
+    let lit = c.scattering >= 0.0f32 && c.scattering <= 4.0f32 && std.f32.is_finite(c.radius) && c.radius > 0.0f32 && std.f32.is_finite(c.lumens) && c.lumens >= 0.0f32
+    if c.spot is .Some(s) { lit = lit && sound_spot(s) }
+    if !lit { fail FilmLightError { why: "a film light needs a radius above 0 m, lumens of at least 0, scattering of 0 to 4 and a sound cone" } }
+    let lamp = art.RadianceLight.point(at, c.radius, pe_math.Vec3.from_array(c.linear_rgb), c.lumens, c.scattering)
+    if c.spot is .Some(s) { lamp = lamp.with_spot(pe_math.Mat4.from_translation(at), pe_math.Vec3.from_array(s.direction), s.inner, s.outer) }
+    l.current.push(lamp)
+    l.film_names.push(id.clone())
+}
+
+/// The row of a lamp of the scene, if it has one in this frame.
+pub fn SceneLamps.row_of(l: SceneLamps, id: str) -> Option<u64> {
+    for i in 0u64..l.sources.len() { if l.sources[i].id == id { return l.rows.row(i) } }
+    if l.cells.row_of(id) is .Some(i) { .Some(l.first_of_cells() + i) } else { .None }
+}
+
+/// Applies the lights of a cutscene to the rows of the last `sample`. The game's camera has the view
+/// matrix `view`. A game goes on without a light that has no room, and without a lamp to dim that is
+/// not there.
+pub fn SceneLamps.direct_live(mut l: SceneLamps, cues: [LampCue], view: pe_math.Mat4) fails { FilmLightError } {
+    if cues.is_empty() || l.overridden { return }
+    let camera = undo(view)
+    for i in 0u64..cues.len() {
+        match cues[i] {
+            .Dim { source, dimmer, .. } => {
+                if l.row_of(source) is .Some(row) && row < l.current.len() { l.current[row].color_watts[3u64] *= pe_math.f32_clamp(dimmer, 0.0f32, 1.0f32) }
+            }
+            .Add { id, light } => {
+                let .Some(placed) = light.placed(camera) else { continue }
+                if l.current.len() < CLUSTER_MAX_LAMPS { l.add(id, placed)? }
+            }
+        }
+    }
+}
+
+/// The same for a film, which stops at a light that it cannot show.
+pub fn SceneLamps.direct(mut l: SceneLamps, cues: [LampCue]) fails { FilmLightError } {
+    if cues.is_empty() { return }
+    if l.overridden || l.first_of_cells() + l.cells.row_count() != l.current.len() { fail FilmLightError { why: "invalid film light controls" } }
+    let names: Vec<str> = []
+    let edited: Vec<u64> = []
+    for i in 0u64..cues.len() {
+        let id = match cues[i] {
+            .Dim { id, .. } => id.clone()
+            .Add { id, .. } => id.clone()
+        }
+        if !world.valid_id(id) || names.contains(id) { fail FilmLightError { why: "invalid or repeated film light" } }
+        names.push(move id)
+        match cues[i] {
+            .Dim { source, dimmer, .. } => {
+                let .Some(row) = l.row_of(source) else {
+                    // One that waits for a row, or whose cell is not live, has no light to dim.
+                    let known = l.cells.known()
+                    for s in l.sources { known = known || s.id == source }
+                    if known { continue }
+                    fail FilmLightError { why: "missing film dimmer target" }
+                }
+                if row >= CLUSTER_MAX_LAMPS || edited.contains(row) || !(dimmer >= 0.0f32 && dimmer <= 1.0f32) { fail FilmLightError { why: "invalid or duplicate film dimmer" } }
+                edited.push(row)
+                l.current[row].color_watts[3u64] *= dimmer
+            }
+            .Add { id, light } => l.add(id, light)?
+        }
+    }
+}
+
+/// The names of the added lights among these rows.
+pub fn SceneLamps.film_slots(l: SceneLamps, slots: [u32]) -> Vec<str> {
+    let start = (l.current.len() - l.film_names.len()).to_u32()
+    let out: Vec<str> = []
+    for i in 0u64..l.film_names.len() {
+        let found = false
+        for slot in slots { found = found || slot == start + i.to_u32() }
+        if found { out.push(l.film_names[i].clone()) }
+    }
+    out
+}

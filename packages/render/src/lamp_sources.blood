@@ -1,0 +1,365 @@
+/// The lamps of a scene as the shaders read them, from the poses that things are drawn at.
+///
+/// `SceneLamps.new` takes up the lights of a level. Then in every frame `sync` takes up the live
+/// cells of a streamed world, `sample` works out the rows, `named` tells `LampPlan.follow` whose they
+/// are, and `direct_live` adds the lights of a shot. `current` is what goes to the card.
+///
+/// Port of `crates/render/src/lamps.rs`.
+namespace pe_render
+
+/// A light that is as unsteady as a fire. Its lumens and its place stay their mean.
+@derive(Copy, Eq, Show)
+pub struct LampFlicker {
+    /// How much brighter and darker it gets, as a share of its lumens
+    pub amount: f32
+    /// How many times a second it tends somewhere else
+    pub rate: f32
+    /// How far it strays from its place, in metres
+    pub sway: f32 = 0.0f32
+}
+
+/// Where the flicker of a light with this name starts. No two flicker alike.
+@overflow(wrap)
+pub fn flicker_seed(id: str) -> u32 {
+    let raw: [u8] = id
+    let h = 0x811c_9dc5u32
+    for b in raw { h = (h ^ b.to_u32()) * 0x0100_0193u32 }
+    h
+}
+
+@overflow(wrap)
+priv fn flicker_value(seed: u32, axis: u32, step: f64) -> f32 {
+    let x = step.to_i64().to_u32() * 0x9e37_79b1u32 ^ (seed + axis * 0x85eb_ca77u32)
+    x = (x ^ x >> 15u32) * 0x2c1b_3c6du32
+    x = (x ^ x >> 12u32) * 0x297a_2d39u32
+    (x ^ x >> 15u32).to_f32() / 4294967296.0f32 * 2.0f32 - 1.0f32
+}
+
+/// The factor for its lumens and the way from its place, `seconds` into the game.
+pub fn LampFlicker.at(f: LampFlicker, seed: u32, seconds: f64) -> (f32, pe_math.Vec3) {
+    // Far enough into the noise that no two begin at the same place
+    let t = seconds * f.rate.to_f64() + (seed % 977u32).to_f64() * 0.618
+    let step = std.f64.floor(t)
+    let part = (t - step).to_f32()
+    let smooth = part * part * (3.0f32 - 2.0f32 * part)
+    let wave = [0.0f32; 4]
+    for axis in 0u32..4u32 {
+        let now = flicker_value(seed, axis, step)
+        wave[axis.to_u64()] = now + (flicker_value(seed, axis, step + 1.0) - now) * smooth
+    }
+    (1.0f32 + f.amount * wave[0u64], pe_math.vec3(wave[1u64], wave[2u64], wave[3u64]).scale(f.sway))
+}
+
+/// The shape of light that a spot throws, turned `roll` degrees about its beam.
+@derive(Eq, Show)
+pub struct LampShape {
+    pub asset: str
+    pub roll: f32 = 0.0f32
+}
+
+/// A light as a project describes it, with what only pictures need.
+pub struct LampSpec {
+    pub light: world.LightSpec
+    pub flicker: Option<LampFlicker> = .None
+    pub profile: Option<LampShape> = .None
+    /// Whether a glowing mesh follows it. The mesh names its lamp by the row
+    pub emissive: bool = false
+}
+
+/// A light of a level: the entity that carries it, and where that stands.
+pub struct LampEntity {
+    pub id: str
+    /// The entity at the top of its tree, whose pose it follows. Its own, if it has no parent
+    pub root: str
+    /// From that one to this
+    pub local: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Where it stands as the project says
+    pub rest: pe_math.Mat4
+    pub spec: LampSpec
+}
+
+/// The lights of a project's scene. What `LampSpec` holds beyond `world.LightSpec` stays empty.
+pub fn lamp_entities(project: world.Project) -> Vec<LampEntity> {
+    let out: Vec<LampEntity> = []
+    let count = project.scene.entities.len()
+    for i in 0u64..count {
+        if project.scene.entities[i].light is .None { continue }
+        let e = project.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        let top = i
+        for _ in 0u64..count {
+            let .Some(parent) = project.scene.entities[top].parent else { break }
+            let .Some(up) = project.find_entity(parent) else { break }
+            top = up
+        }
+        let rest = world.entity_world_matrix(project, e)
+        let root = project.scene.entities[top]
+        let local = if top == i { pe_math.Mat4.identity() } else { undo(world.entity_world_matrix(project, root)).mul_mat4(rest) }
+        out.push(LampEntity { id: e.id.clone(), root: root.id.clone(), local, rest, spec: LampSpec { light: light.clone_light() } })
+    }
+    out
+}
+
+/// Where a thing is in the frame that is drawn, between two ticks.
+pub struct LampPose {
+    pub scale: pe_math.Vec3 = pe_math.Vec3.one()
+    pub rotation: pe_math.Quat = pe_math.Quat.identity()
+    pub translation: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub visible: bool = true
+    /// What a script made of its own light
+    pub light: Option<LampSpec> = .None
+}
+
+pub fn LampPose.matrix(p: LampPose) -> pe_math.Mat4 { pe_math.Mat4.from_scale_rotation_translation(p.scale, p.rotation, p.translation) }
+
+/// The layer of a lamp's profile, and how it is turned.
+@derive(Copy)
+struct WornProfile {
+    slot: ProfileSlot
+    roll: f32
+}
+
+fn worn_profile(spec: LampSpec, profiles: ProfileSet) -> Option<WornProfile> {
+    let .Some(shape) = spec.profile else { return .None }
+    let .Some(slot) = profiles.slot(shape.asset) else { return .None }
+    .Some(WornProfile { slot, roll: shape.roll })
+}
+
+/// The row of a light that stands at `m`.
+fn lit_at(spec: LampSpec, m: pe_math.Mat4, profile: Option<WornProfile>) -> art.RadianceLight {
+    let lamp = art.RadianceLight.of_light(spec.light, m)
+    if profile is .Some(w) { lamp = lamp.with_profile(m, w.slot.layer, w.slot.projected, w.roll) }
+    lamp
+}
+
+/// A lamp of the level itself.
+struct LampOrigin {
+    id: str
+    seed: u32
+    /// Which of the asked poses it follows
+    root: u32
+    /// Whether that is its own
+    direct: bool
+    local: pe_math.Mat4
+    spec: LampSpec
+    /// Its row where it stands as the project says, for as long as its pose is unknown
+    rest: art.RadianceLight
+    profile: Option<WornProfile>
+}
+
+/// The moment of a frame: ticks passed, and how far the picture is into the next one.
+@derive(Copy)
+pub struct LampMoment {
+    pub tick: u32
+    pub alpha: f32
+    /// A picture that stands alone, or one of a film: nothing in it depends on those before
+    pub whole: bool = false
+}
+
+pub struct SceneLamps {
+    sources: Vec<LampOrigin>
+    /// The entities whose poses `sample` needs, in this order. The first ones never change, those
+    /// of live cells follow
+    pub asked: Vec<str>
+    fixed_asks: u64
+    renewed: u32
+    rows: LampRows
+    pub cells: LampCells
+    /// The rows of the last `sample`, with what a shot changed
+    pub current: Vec<art.RadianceLight>
+    overridden: bool
+    film_names: Vec<str>
+    /// Name and shadow of the lamp in each row that changes hands
+    names: Vec<LampSource>
+}
+
+/// Takes up the lights of a level. Those that a mesh follows come first, as the shaders find them
+/// by number. `streamed` tells whether the cells of a streamed world bring more.
+pub fn SceneLamps.new(move entities: Vec<LampEntity>, move profiles: ProfileSet, streamed: bool) -> SceneLamps {
+    let sources: Vec<LampOrigin> = []
+    let asked: Vec<str> = []
+    let known = pe_codec.SortedMap.new<u32>()
+    let meshes = Vec.with_capacity<bool>(entities.len())
+    for lead in [true, false] {
+        for i in 0u64..entities.len() {
+            let e = entities[i]
+            if e.spec.emissive != lead { continue }
+            let root = if known.get_view(e.root) is .Some(at) { at.to_owned() } else {
+                let _ = known.insert(e.root.clone(), asked.len().to_u32())
+                asked.push(e.root.clone())
+                asked.len().to_u32() - 1u32
+            }
+            let profile = worn_profile(e.spec, profiles)
+            sources.push(LampOrigin {
+                id: e.id.clone(), seed: flicker_seed(e.id), root, direct: e.root == e.id, local: e.local
+                spec: e.spec.clone(), rest: lit_at(e.spec, e.rest, profile), profile
+            })
+            meshes.push(lead)
+        }
+    }
+    let rows = LampRows.new(meshes, streamed)
+    let shared = rows.count(sources.len())
+    SceneLamps {
+        cells: LampCells.new(move profiles, shared), rows: move rows, sources: move sources, fixed_asks: asked.len(), asked: move asked, renewed: 0u32
+        current: [], overridden: false, film_names: [], names: []
+    }
+}
+
+/// How many lights the level itself has.
+pub fn SceneLamps.count(l: SceneLamps) -> u64 { l.sources.len() }
+
+/// The first row that the lamps of cells take.
+pub fn SceneLamps.first_of_cells(l: SceneLamps) -> u64 { l.rows.count(l.sources.len()) }
+
+/// Takes up what the live cells of a streamed world hold at `tick`. Answers with how far its frame has
+/// moved, by which everything that remembers places has to move too. `asked` may be longer or shorter
+/// after this.
+pub fn SceneLamps.sync<W: LampCellSource>(mut l: SceneLamps, w: W, place: LampRegion, live: world.StreamLive, tick: u32) -> pe_math.Vec3 fails { CellError } {
+    let shift = l.cells.sync(w, place, live, tick)?
+    l.ask()
+    shift
+}
+
+/// For a run outside of streamed worlds.
+pub fn SceneLamps.leave(mut l: SceneLamps) {
+    l.cells.leave()
+    l.ask()
+}
+
+priv fn SceneLamps.ask(mut l: SceneLamps) {
+    if l.renewed == l.cells.renewed { return }
+    l.renewed = l.cells.renewed
+    l.asked.truncate(l.fixed_asks)
+    for id in l.cells.asked { l.asked.push(id.clone()) }
+}
+
+/// Works out the rows of a frame. `poses` holds one for each name in `asked`, or nothing where the
+/// world has none. `eyes` is where the views of the frame are seen from.
+pub fn SceneLamps.sample(mut l: SceneLamps, at: LampMoment, eyes: [pe_math.Vec3], poses: [Option<LampPose>]) {
+    l.overridden = false
+    l.current.clear()
+    l.film_names.clear()
+    let seconds = (at.tick.to_f64() + at.alpha.to_f64()) / world.HZ.to_f64()
+    for i in 0u64..l.sources.len() {
+        let s = l.sources[i]
+        let (lamp, flicker) = s.lit(poses)
+        if flicker is .Some(f) {
+            let (glow, way) = f.at(s.seed, seconds)
+            lamp.color_watts[3u64] *= glow
+            lamp.pos_radius[0u64] += way.x
+            lamp.pos_radius[1u64] += way.y
+            lamp.pos_radius[2u64] += way.z
+        }
+        l.current.push(lamp)
+    }
+    l.rows.choose(mut l.current, eyes, at.whole)
+    l.cells.sample(at, eyes, poses[std.num.min(l.fixed_asks, poses.len())..], mut l.current)
+}
+
+/// Its row before it flickers, and how it does.
+priv fn LampOrigin.lit(s: LampOrigin, poses: [Option<LampPose>]) -> (art.RadianceLight, Option<LampFlicker>) {
+    if s.root.to_u64() >= poses.len() { return (s.rest, s.spec.flicker) }
+    let .Some(pose) = poses[s.root.to_u64()] else { return (s.rest, s.spec.flicker) }
+    let m = pose.matrix().mul_mat4(s.local)
+    let (lamp, flicker) = (s.rest, s.spec.flicker)
+    if s.direct && pose.light is .Some(_) {
+        if pose.light is .Some(changed) {
+            lamp = lit_at(changed, m, s.profile)
+            flicker = changed.flicker
+        }
+    } else {
+        lamp = lit_at(s.spec, m, s.profile)
+    }
+    if !pose.visible { lamp.color_watts[3u64] = 0.0f32 }
+    (lamp, flicker)
+}
+
+/// Shows these lights instead of those of the scene. Of more than the list holds, those stay that
+/// look largest, in the order they are given in.
+pub fn SceneLamps.override_with(mut l: SceneLamps, lights: [art.RadianceLight], eyes: [pe_math.Vec3]) {
+    l.overridden = true
+    l.current.clear()
+    l.film_names.clear()
+    if lights.len() <= CLUSTER_MAX_LAMPS {
+        for one in lights { l.current.push(one) }
+        return
+    }
+    let order = Vec.with_capacity<RankedLamp>(lights.len())
+    for i in 0u64..lights.len() {
+        let one = lights[i]
+        let at = lamp_place(one)
+        let far = if one.color_watts[3u64] <= 0.0f32 || one.pos_radius[3u64] <= 0.0f32 { std.f32.INFINITY } else {
+            (if eyes.is_empty() { at.length() } else { eye_distance(eyes, at) }) / pe_math.f32_max(one.pos_radius[3u64], 1.0e-3f32)
+        }
+        order.push(RankedLamp { far, lamp: i.to_u32() })
+    }
+    order.sort_unstable_by({ a: RankedLamp, b: RankedLamp => lamp_by_rank(a, b) })
+    order.truncate(CLUSTER_MAX_LAMPS)
+    order.sort_unstable_by({ a: RankedLamp, b: RankedLamp => a.lamp.cmp(b.lamp) })
+    for one in order { l.current.push(lights[one.lamp.to_u64()]) }
+}
+
+/// The lamps whose rows never change hands, for `LampPlan.new`.
+pub fn SceneLamps.settled(l: SceneLamps) -> Vec<LampSource> {
+    let out: Vec<LampSource> = []
+    if l.rows.shared() { return out }
+    for s in l.sources { out.push(LampSource { id: s.id.clone(), mode: s.spec.light.shadow ?? .Proxy }) }
+    out
+}
+
+/// Tells the plan of the shadow maps whose rows these are.
+pub fn SceneLamps.name(mut l: SceneLamps, mut plan: LampPlan) {
+    let settled = l.note_names()
+    plan.follow(settled, l.names)
+}
+
+/// Brings `names` up to date. Answers with how many rows before them always belong to the same lamp.
+fn SceneLamps.note_names(mut l: SceneLamps) -> u64 {
+    let n = 0u64
+    let shared = l.rows.shared()
+    if shared {
+        for row in 0u64..l.rows.count(0u64) {
+            if l.rows.lamp(row) is .Some(i) {
+                name_row(mut l.names, n, l.sources[i].id, l.sources[i].spec.light.shadow ?? .Proxy)
+            } else {
+                name_row(mut l.names, n, "", .None)
+            }
+            n += 1u64
+        }
+    }
+    n = l.cells.name(mut l.names, n)
+    l.names.truncate(n)
+    if shared { 0u64 } else { l.sources.len() }
+}
+
+/// Names the lamps of this frame that shine from behind the walls of their cells. It comes after
+/// `LampPlan.plan`, whose slots it changes. `slots` holds one word for each row of the light list.
+/// The rows in `out.written` go to the card at `REACH_WORDS` words each from the place of the tables on.
+pub fn SceneLamps.bind_tables(mut l: SceneLamps, mut slots: [u32], mut out: ReachTables) {
+    out.rows.clear()
+    out.written.clear()
+    out.words.clear()
+    if l.overridden { return }
+    l.cells.write_tables(mut out)
+    let first = l.first_of_cells()
+    for row in out.rows {
+        let i = first + row.to_u64()
+        if i >= CLUSTER_MAX_LAMPS || i >= slots.len() { continue }
+        // The map of a cell that was just released loses its casters.
+        let mode = if slots[i] >> 24u32 == 1u32 { 0u32 } else { slots[i] >> 24u32 }
+        slots[i] = mode << 24u32 | REACH_FLAG | row
+    }
+}
+
+/// How the lamps fare, and how many of the level itself shine but found no row.
+pub fn SceneLamps.report(l: SceneLamps) -> (CellReport, u64) { (l.cells.report(), l.rows.waiting) }
+
+/// Writes one name, if it is another than before.
+fn name_row(mut names: Vec<LampSource>, at: u64, id: str, mode: world.LightShadowMode) {
+    if at == names.len() {
+        names.push(LampSource { id: id.clone(), mode })
+        return
+    }
+    if names[at].id != id { names[at].id = id.clone() }
+    names[at].mode = mode
+}
