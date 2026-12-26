@@ -90,6 +90,7 @@ pub struct Arcade {
     pub effects: StepEffects
     /// What they want changed about actors and the camera (`Arcade.wish_actor`, `.wish_camera`).
     pub wishes: TickWishes
+    pub progress: TickProgress
     pub params: ParamStore
     pub plugins: WorldPlugins
     pub telemetry: BudgetTelemetry
@@ -121,6 +122,7 @@ pub fn Arcade.bare(
         controls: ControlsState.default()
         effects: StepEffects.new()
         wishes: TickWishes.new()
+        progress: TickProgress.new(progress_limit(ResolvedBudgets.default().simulation))
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: BudgetTelemetry.default()
@@ -157,6 +159,7 @@ pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
         controls: a.controls.clone_controls()
         effects: a.effects.clone_effects()
         wishes: a.wishes.clone_wishes()
+        progress: a.progress.clone_progress()
         params: ParamStore.new()
         plugins: WorldPlugins.new()
         telemetry: a.telemetry.clone_telemetry()
@@ -262,6 +265,7 @@ pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
     a.poses = move poses
     a.locals = move locals
     a.telemetry = move tel
+    a.progress.most = progress_limit(budgets.simulation)
     if project.opening_lens() is .Some(lens) {
         a.camera = lens
         a.previous_camera = lens
@@ -300,7 +304,8 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, mut jb: JsonBuf) {
 
 /// Applies input JSON (`{"moveX":1,"throw":1}`) to the controls.
 pub fn Arcade.apply_input_json(mut a: Arcade, input_json: str) -> Result<(), str> {
-    a.controls.apply(input_json)
+    let _ = a.controls.apply(input_json)?
+    .Ok(())
 }
 
 priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView {
@@ -671,10 +676,14 @@ pub fn Arcade.step_tick<M: GameplayModule>(
 
     // 1. Apply commands scheduled for this tick and compute button edges.
     a.controls.begin_tick()
+    a.progress.handed = .None
     for i in 0u64..commands.len() {
         let cmd = commands[i]
         let own = cmd.seat == seat
-        if own { a.controls.apply(cmd.input_json)? }
+        if own {
+            let document = a.controls.apply(cmd.input_json)?
+            if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
+        }
         receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
     }
 

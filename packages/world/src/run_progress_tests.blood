@@ -1,0 +1,119 @@
+/// Progress goes into a run and comes out again as on `main`, whose tests these follow
+/// (`crates/world/src/progress.rs`). In place of a script the test asks for what is to be stored.
+namespace world
+
+priv fn saver_run() -> Result<Run<StillModule>, str> {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "saver")
+}
+
+priv fn coins_document(serial: u64, coins: u32) -> ProgressDocument {
+    let sections = Vec.new<ProgressSection>()
+    sections.push(ProgressSection { name: "purse", version: 1u64, data: "{\"coins\":${coins}}" })
+    ProgressDocument { serial, sections: move sections, resumed: false }
+}
+
+/// A tick in which the game returns this many coins
+priv fn tick_with(mut run: Run<StillModule>, coins: u32) {
+    let text = "{\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":${coins}}}}}"
+    assert run.state.play.wish_progress(text) is .Ok(_)
+    assert run.step() is .Ok(_)
+}
+
+/// What the player gets to store: the serial that the game knew, and the coins
+priv fn taken_from(mut run: Run<StillModule>) -> str {
+    match run.take_progress() {
+        .Some(w) => "${w.read} ${w.sections[0u64].name} ${w.sections[0u64].data}"
+        .None => "nothing"
+    }
+}
+
+priv fn handed_to(run: Run<StillModule>) -> str {
+    match run.state.play.progress.handed { .Some(text) => text.clone(), .None => "nothing" }
+}
+
+test "progress goes in as an input and comes back once" {
+    let .Ok(run) = saver_run() else { assert false; return }
+    assert run.input(Command.input("a", 1u32, 0u8, "{\"right\":1}")) is .Ok(_)
+    assert run.offer_progress(coins_document(4u64, 30u32)) is .Ok(_)
+    tick_with(mut run, 31u32)
+    let document = "{\"format\":1,\"serial\":4,\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":30}}}}"
+    std.test.assert_eq(handed_to(run), document, "what the script reads")
+    // The axis is still held
+    assert run.state.play.controls.axis("right") == 1.0f32
+    // A recording has the document, so it plays anywhere
+    assert run.inputs.commands.len() == 2u64 && run.inputs.commands[1u64].id == "progress-1-1"
+    std.test.assert_eq(run.inputs.commands[1u64].input_json, "{\"progress\":${document}}", "the input")
+    std.test.assert_eq(taken_from(mut run), "4 purse {\"coins\":31}", "the first answer")
+    assert run.take_progress() is .None
+
+    // Only the tick of the input has it
+    assert run.step() is .Ok(_) && handed_to(run) == "nothing"
+    // The same answer again is no news, another one is
+    tick_with(mut run, 31u32)
+    assert run.take_progress() is .None
+    tick_with(mut run, 33u32)
+    std.test.assert_eq(taken_from(mut run), "4 purse {\"coins\":33}", "another answer")
+    // A document from the store counts as news even if the game answers the same
+    assert run.offer_progress(coins_document(9u64, 1u32)) is .Ok(_)
+    tick_with(mut run, 33u32)
+    std.test.assert_eq(taken_from(mut run), "9 purse {\"coins\":33}", "after a new document")
+}
+
+test "a replay neither takes nor gives progress" {
+    let .Ok(run) = saver_run() else { assert false; return }
+    assert run.offer_progress(coins_document(1u64, 5u32)) is .Ok(_)
+    tick_with(mut run, 5u32)
+    assert run.step_n(9u32) is .Ok(10u32)
+    std.test.assert_eq(taken_from(mut run), "1 purse {\"coins\":5}", "played")
+    let end = run.digest()
+
+    assert run.seek(0u32) is .Ok(_)
+    assert run.offer_progress(coins_document(2u64, 50u32)) is .Ok(_)
+    for _ in 0u32..10u32 { tick_with(mut run, 99u32) }
+    assert run.digest() == end && run.take_progress() is .None
+
+    // The first tick that nobody recorded
+    tick_with(mut run, 50u32)
+    assert handed_to(run).starts_with("{\"format\":1,\"serial\":2,")
+    std.test.assert_eq(taken_from(mut run), "2 purse {\"coins\":50}", "live again")
+
+    // Going back to before that also goes back to what the game knew then
+    assert run.seek(4u32) is .Ok(_)
+    assert run.input(Command.input("b", 5u32, 0u8, "{\"right\":1}")) is .Ok(_)
+    tick_with(mut run, 6u32)
+    std.test.assert_eq(taken_from(mut run), "1 purse {\"coins\":6}", "from an earlier tick")
+
+    // Taking over in the middle of a recording ends it, so what waits goes in there
+    assert run.seek(2u32) is .Ok(_)
+    assert run.offer_progress(coins_document(7u64, 70u32)) is .Ok(_)
+    assert run.step() is .Ok(_) && handed_to(run) == "nothing"
+    assert run.input(Command.input("c", 4u32, 0u8, "{\"right\":1}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert handed_to(run).starts_with("{\"format\":1,\"serial\":7,")
+}
+
+test "a wrong document is refused as an input too, and a number is an axis" {
+    let .Ok(run) = saver_run() else { assert false; return }
+    let wrong: [(str, str); 3] = [
+        ("{\"format\":2,\"serial\":1,\"sections\":{}}", "progress format 2 needs a newer version of the engine"),
+        ("{\"format\":1,\"sections\":{}}", "progress needs a serial"),
+        ("{\"format\":1,\"serial\":1,\"sections\":[]}", "progress needs sections as an object"),
+    ]
+    for (document, message) in wrong {
+        let .Err(e) = run.input(Command.input("a", 1u32, 0u8, "{\"progress\":${document}}")) else { assert false; return }
+        std.test.assert_eq(e, message, document)
+    }
+    assert run.input(Command.input("a", 1u32, 0u8, "{\"progress\":0.5}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.controls.axis("progress") == 0.5f32 && handed_to(run) == "nothing"
+}
+
+test "a game returns only as much progress as it may" {
+    let .Ok(run) = saver_run() else { assert false; return }
+    assert run.state.play.wish_progress("{\"purse\":{}}") is .Err(e) && e == "progress must be {sections}"
+    let large = "{\"sections\":{\"a\":{\"version\":1,\"data\":{\"x\":\"${std.text.repeat("y", 70_000u64)}\"}}}}"
+    assert run.state.play.wish_progress(large) is .Ok(_)
+    run.state.play.progress = TickProgress.new(progress_limit(ResolvedBudgets.web().simulation))
+    assert run.state.play.wish_progress(large) is .Err(why) && why.starts_with("progress may take 64 KiB and is ")
+}
