@@ -1,0 +1,72 @@
+/// The commands for background jobs, asked as a client asks them.
+namespace engine
+
+priv fn service_with_worker() -> EngineService {
+    let svc = EngineService.local("/projects/jobs", Project.blank("jobs", "Jobs"))
+    svc.jobs.has_worker = true
+    svc
+}
+
+priv fn open_session(mut svc: EngineService) -> str {
+    match svc.call("session.open", "{}") {
+        .Ok(told) => text_of(told, "session")
+        .Err(_) => "no session"
+    }
+}
+
+priv fn text_of(json: str, key: str) -> str {
+    match parse_json_obj(json) {
+        .Ok(v) => match j_opt_str(v, key) { .Some(s) => s, .None => "" }
+        .Err(_) => ""
+    }
+}
+
+/// The answer, or the code of the error.
+priv fn ask(mut svc: EngineService, op: str, args: str) -> str {
+    match svc.call(op, args) { .Ok(told) => told, .Err(f) => f.code.clone() }
+}
+
+test "without a worker a build is refused instead of waiting for ever" {
+    let svc = EngineService.local("/projects/jobs", Project.blank("jobs", "Jobs"))
+    let sid = open_session(mut svc)
+    assert ask(mut svc, "build.create", "{\"session\":\"${sid}\",\"requestKey\":\"a\"}") == "needs_service"
+    assert ask(mut svc, "job.list", "{\"session\":\"${sid}\"}") == "{\"jobs\":[]}"
+    // The refusal is not kept: the same request works once there is a worker.
+    svc.jobs.has_worker = true
+    assert text_of(ask(mut svc, "build.create", "{\"session\":\"${sid}\",\"requestKey\":\"a\"}"), "state") == "queued"
+}
+
+test "a job is asked for by the argument job" {
+    let svc = service_with_worker()
+    let sid = open_session(mut svc)
+    let id = text_of(ask(mut svc, "build.create", "{\"session\":\"${sid}\",\"requestKey\":\"a\"}"), "id")
+    let args = "{\"session\":\"${sid}\",\"job\":\"${id}\"}"
+    assert text_of(ask(mut svc, "job.status", args), "state") == "queued"
+    assert ask(mut svc, "job.status", "{\"session\":\"${sid}\",\"id\":\"${id}\"}") == "invalid_request"
+
+    // By itself the command does not wait. It says how the job stands.
+    assert svc.jobs.begin_job(id) is .Ok(_)
+    assert text_of(ask(mut svc, "job.wait", args), "state") == "running"
+    assert text_of(ask(mut svc, "job.wait", "{\"session\":\"${sid}\",\"job\":\"${id}\",\"timeoutMs\":5}"), "state") == "running"
+    assert ask(mut svc, "job.wait", "{\"session\":\"${sid}\",\"job\":\"${id}\",\"timeoutMs\":\"soon\"}") == "invalid_request"
+    assert svc.jobs.complete_job(id, "{\"build\":\"b1\"}") is .Ok(_)
+    let done = ask(mut svc, "job.wait", args)
+    assert text_of(done, "state") == "succeeded" && text_of(done, "build") == "b1"
+
+    let stop = "{\"session\":\"${sid}\",\"job\":\"${id}\",\"requestKey\":\"stop\"}"
+    assert text_of(ask(mut svc, "job.cancel", stop), "state") == "succeeded"
+}
+
+test "a job of another session is unknown" {
+    let svc = service_with_worker()
+    let mine = open_session(mut svc)
+    let other = open_session(mut svc)
+    assert mine != other
+    let id = text_of(ask(mut svc, "build.create", "{\"session\":\"${mine}\",\"requestKey\":\"a\"}"), "id")
+    let args = "{\"session\":\"${other}\",\"job\":\"${id}\",\"requestKey\":\"b\"}"
+    assert ask(mut svc, "job.status", args) == "unknown_job"
+    assert ask(mut svc, "job.wait", args) == "unknown_job"
+    assert ask(mut svc, "job.cancel", args) == "unknown_job"
+    assert ask(mut svc, "job.status", "{\"session\":\"${mine}\",\"job\":\"job_nobody\"}") == "unknown_job"
+    assert text_of(ask(mut svc, "job.status", "{\"session\":\"${mine}\",\"job\":\"${id}\"}"), "state") == "queued"
+}

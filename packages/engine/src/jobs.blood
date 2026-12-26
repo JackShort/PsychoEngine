@@ -164,6 +164,8 @@ pub struct JobQueue {
     pub seals: pe_codec.SortedMap<BuildSeal>
     pub sealed_builds: pe_codec.SortedMap<SealedBuildSnapshot>
     pub next_id: u64
+    /// Whether somebody takes jobs out of this queue. Without that `build.create` refuses.
+    pub has_worker: bool
     /// Seconds since 1970. The service sets it.
     pub now: u64
     /// Counts sealed builds, so that the newest one is known.
@@ -179,6 +181,7 @@ pub fn JobQueue.new(seed: str) -> JobQueue {
         seals: pe_codec.SortedMap.new<BuildSeal>()
         sealed_builds: pe_codec.SortedMap.new<SealedBuildSnapshot>()
         next_id: 1u64
+        has_worker: false
         now: 0u64
         clock: 1u64
     }
@@ -320,15 +323,17 @@ pub fn JobQueue.requeue_job(mut q: JobQueue, job_id: str, counted: bool) -> Resu
     .Ok(q.store_job(move j))
 }
 
+/// A job of this session. One of another session is as unknown as one that never was.
+pub fn JobQueue.job_of_session(q: JobQueue, session_id: str, job_id: str) -> Result<JobRecord, EngineFault> {
+    if q.jobs.get_view(job_id) is .Some(j) {
+        if j.session_id == session_id { return .Ok(j.clone_job()) }
+    }
+    .Err(EngineFault.new("unknown_job", "job '${job_id}' is unknown or belongs to another session"))
+}
+
 /// Cancels a job that has not ended. One that has ended stays as it is, and the answer says how.
 pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Result<JobRecord, EngineFault> {
-    let .Some(jv) = q.jobs.get_view(job_id) else {
-        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
-    }
-    let j = jv.clone_job()
-    if j.session_id != session_id {
-        return .Err(EngineFault.new("unknown_job", "job '${job_id}' belongs to another session"))
-    }
+    let j = q.job_of_session(session_id, job_id)?
     if j.has_ended() { return .Ok(move j) }
     j.state = .Cancelled
     .Ok(q.store_job(move j))
