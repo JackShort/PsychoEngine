@@ -57,11 +57,13 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Particle overlay `screen/particle_overlay` (Fragment, 2 attachments) | 5 | 1 | 0 | 0 | 1 | 38,848 B |
 | Particles draw with a `sceneLight` emitter in the scene | 3 / 3 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 38,848 B |
 | Particle order `particle_order/rank` / `merge_far` / `merge_near` / `write_order` (only with a `sheet` emitter, 16 KB workgroup memory) | 0 | 0 | 4 / 2 / 2 / 4 | 0 | 1 / 1 / 0 / 0 | 38,848 B |
+| Living particles together `particle_gather/tally` / `place` / `gather` | 0 | 0 | 3 / 4 / 4 | 0 | 0 | 0 B |
 | Particles draw with a `sheet` emitter, on top of either of the above | +0 / +2, +4 with 1K or 2K maps | 0 | +1 / +1 | 0 | +1 / +1 | 38,848 B |
 | XPBD cloth & hair `sim_xpbd` (`xpbd_predict`, `cloth_air`, `predict_cloth`, `solve_distance`, `solve_bend`, `collide_and_finalize`, `solve_hair_chains`) | 0 | 0 | 1–3 | 0 | 1 | 80 B |
 | XPBD small cloths `sim_xpbd` (`xpbd_small_cloths`, 256 invocations per workgroup) | 0 | 0 | 6 | 0 | 0 | 0 B |
 | Cluster refinement `foresee` / `assess` / `test_depth` / `rank_cut` / `allocate` | 0 (2 for `test_depth`) | 0 | 4 / 5 / 3 / 7 / 7 | 0 | 1 (0 for `allocate`) | 38,848 B |
-CLUMPS
+| Clumps of whole levels `line_up` / `cull_clumps` / `sum_clumps` / `fit_clumps` / `copy_clumps` / `draw_clumps` (and the `_late` ones for what the first round left hidden) | 0 (2 for `cull_clumps`) | 0 | 8 / 6 / 2 / 4 / 5 / 3 | 0 | 0 (1 for `cull_clumps`) | 38,848 B |
+| Kept parts of the sun's shadow maps `sun_tiles/shift` / `restore` | 1 | 0 | 0 | 0 | 0 | 0 B |
 | Cluster refinement `pack_cut` (HW compaction + SW queue) | 0 | 0 | 8 | 0 | 0 | 0 B |
 | VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 38,848 B |
 | VisBuffer `vis_raster_payload` | 0 | 0 | 8 | 0 | 1 | 38,848 B |
@@ -172,7 +174,7 @@ Small and sub-pixel clustered opaque model patches route through a portable lock
 Opaque and masked programmable custom Master Materials (`BlendMode::Opaque | Masked`, `Program::Plain`) split material evaluation from lighting via a core-WebGPU thin G-buffer (`custom_gbuf.wgsl::custom_gbuf_model`) and a single shared lighting resolve (`main.wgsl::custom_resolve`):
 
 - **Material pass (`custom_gbuf_model`, lighting-free):** Compiles only `custom_gbuf.wgsl` (~758 lines, invariant to lighting/ray-query/RTT/signal toggles) and writes **2 × `Rgba32Uint` = 32 B/sample** MRT (within WebGPU's baseline `max_color_attachment_bytes_per_sample = 32`, lazily allocated at 0 B VRAM when unused). Binds **1 storage buffer** (`clusters` @29; **2** with `vt_pages` @40), **3 sampled textures** (`material_map` @8, `materials_rgb` @10, `materials_orm` @11; **6** with `tile_1024`/`tile_2048`/`vt_cache`), **1 sampler** (`tile_sampler` @9; **2** with `vt_filter` @43), **2–4 uniforms** (`f` @0, `surfaces` @12, optional `oe_mat_params` @16, optional `vt_table` @42), and **0 storage textures**.
-- **Unified lighting resolve (`custom_resolve`):** Compiled once per lighting environment and run inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)`/`@binding(51)` (`0` new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers). Binds **4 storage buffers** (**5** with `+rays`), **9 sampled textures**, **3 samplers**, **3 uniforms** (`44,032 B` max), and **0 storage textures**, shading all opaque/masked custom Masters through `shade_lit_surface(...)` with zero material-texture or RTT bindings. See [Custom programmable materials](custom-materials.md).
+- **Unified lighting resolve (`custom_resolve`):** Compiled once per lighting environment and run inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)`/`@binding(51)` (`0` new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers). Binds **4 storage buffers** (**5** with `+rays`), **13 sampled textures**, **3 samplers**, **3 uniforms** (`44,032 B` max), and **0 storage textures**, shading all opaque/masked custom Masters through `shade_lit_surface(...)` with zero material-texture or RTT bindings. See [Custom programmable materials](custom-materials.md).
 
 ## Results
 

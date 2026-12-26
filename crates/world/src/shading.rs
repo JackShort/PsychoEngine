@@ -429,6 +429,11 @@ impl Shading {
                 .is_none_or(|v| (0.5..=32.0).contains(&v))
     }
 
+    /// Whether a clear layer lies over the surface, as on car paint and lacquer.
+    pub fn coated(self) -> bool {
+        self.family == Family::Clearcoat && self.weight > 0. || self.coat.is_some_and(|c| c.weight > 0.)
+    }
+
     /// Returns `true` when any composable Substrate slab (`coat`, `sheen`,
     /// `blend_mask`, or `displacement_scale > 0`) is active on this surface.
     pub fn has_slab(self) -> bool {

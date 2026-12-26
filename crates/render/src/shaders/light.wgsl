@@ -63,7 +63,7 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
     let shape=(mode&3u);
     let plain=shape==0u;
-    let kind=select(0u,lamp_kind(light),(f.shading.x&AREA_BIT)!=0u);
+    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
     if dd>=sq(light.pos_radius.w)||dd<.000001{return result;}
     var wi=vec3f(0.);
     var flux=vec3f(0.);
@@ -123,7 +123,7 @@ fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
     if light.color_watts.w<=0.{return 0.;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
     if dd>=sq(light.pos_radius.w)||dd<.000001{return 0.;}
-    let kind=select(0u,lamp_kind(light),(f.shading.x&AREA_BIT)!=0u);
+    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
     var wi=vec3f(0.);
     var flux=vec3f(0.);
     if kind==1u||kind==2u{
@@ -145,7 +145,7 @@ fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return l
 fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
 // Probe updates take the plain comparison: they average many directions.
 fn lamps(p:vec3f,n:vec3f)->vec3f{
-   if f.counts.z==0u{return vec3f(0.);}
+   if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);
    let list=lamp_list(p);
    for(var i=0u;i<list.count;i++){

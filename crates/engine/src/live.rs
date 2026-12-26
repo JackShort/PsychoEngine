@@ -1,7 +1,9 @@
 //! One development host per running game, with persistent, session-scoped
 //! observation handles. Distribution bundles never include this module's JS.
 mod build;
+mod draft;
 pub use build::Snapshot;
+pub(crate) use draft::Parts;
 use crate::{
     error::{Args, fault, id},
     evidence, jobs, pack, project,
@@ -40,6 +42,9 @@ CREATE TABLE IF NOT EXISTS development_checks(
     game TEXT NOT NULL REFERENCES development_games(id), build TEXT NOT NULL,
     PRIMARY KEY(game,build)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS development_drafts(
+    id TEXT PRIMARY KEY, revision TEXT NOT NULL, base TEXT NOT NULL, seal TEXT NOT NULL, created INTEGER NOT NULL
+);
 "#;
 struct Host {
     instance: String,
@@ -1007,6 +1012,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                 Ok(json!({"instance":h.instance,"build":h.build,"closed":true}))
             });
         }
+        "draft" => return draft::draft(db, s, a),
         "preflight" => return update::preflight(db, a),
         "apply" => return update::apply(db, s, a),
         _ => {}

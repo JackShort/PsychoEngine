@@ -91,9 +91,9 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
 /// roughness that starts it, or zero for a picture without the pass. Up to
 /// half as much again, blocks of two by two pixels change over at random,
 /// so that a roughness map shows no edge between the two. Coats, brushed
-/// metal, fibres, skin and glass keep their rays.
+/// metal, fibres, skin, glass and see-through pieces keep their rays.
 const GLOSSY_HELD: &str = "if f.occlusion_range.w>0.&&spec_rough>=f.occlusion_range.w*(1.25+.5*note_noise(floor(s.pos_xy*.5)))&&spec_rough<f.mesh_reach.z
-        &&!(has_coat||hair||flesh||canopy||(deep&&(strands||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
+        &&!(over||has_coat||hair||flesh||canopy||(deep&&lobe_axis.w>0.)||layer.family==2u||s.detail_iris>0.)
         &&max(split.x,max(split.y,split.z))>MESH_SHARE.x{glossy_note=note_surface(n,spec_rough);}";
 const DITHER: &str = "let u=note_noise(s.pos_xy);ambient_spec=note_light(ambient_spec,u);spec_weight=note_weight(spec_weight,-u);";
 impl Demand {
@@ -375,6 +375,9 @@ pub(super) fn transparent_attachments<'a>(
     [attach(&color.view, true), attach(&motion.view, true), attach(&veil.view, keep_veil)]
 }
 
+/// The scene behind see-through pieces, for `Kind::Sheer` and `Kind::Blend`.
+pub(crate) type Scenes = [Option<w::BindGroup>; 2];
+
 /// Transparent surfaces that one pass draws over one copy of the picture.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Layer {
@@ -572,7 +575,7 @@ mod tests {
                 let master = if i % 5 == 0 { 2 } else { 1 };
                 match draws.last_mut() {
                     Some(d) if d.custom_master == master && d.instances.len() < 3 => d.instances.end += 1,
-                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, unlit: false, frosted: false, glass: false }),
+                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, program: crate::visual::Program::Plain, unlit: false, frosted: false, glass: false }),
                 }
             }
             let sorted = layers(&draws, &balls, &clips, |m| m == 2);
@@ -890,11 +893,11 @@ mod tests {
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
 
-                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "solid_depth", "solid_coverage", "sky"] {
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface", "solid_depth", "solid_coverage", "sky"] {
                     let (kills, _) = analyze(&module, entry);
                     assert!(!kills, "entry {entry} must not contain discard");
                 }
-                for entry in ["transparent", "coverage", "id_coverage", "cutout", "visual_cutout"] {
+                for entry in ["transparent", "transparent_plain", "coverage", "id_coverage", "cutout", "visual_cutout"] {
                     let (kills, _) = analyze(&module, entry);
                     assert!(kills, "entry {entry} should retain discard");
                 }
@@ -914,15 +917,15 @@ mod tests {
                 assert_eq!(solid_cov_bindings, expected);
                 // Only opaque models read baked light.
                 let light = [(0, 61), (0, 62)];
-                for entry in ["surface", "transparent", "transparent_held", "vis_resolve", "visual"] {
+                for entry in ["surface", "transparent", "transparent_plain", "transparent_held", "vis_resolve", "visual"] {
                     assert!(light.iter().all(|b| !analyze(&module, entry).1.contains(b)), "{entry}");
                 }
-                for entry in ["model_surface", "deep_surface", "living_surface", "hair_surface"] {
+                for entry in ["model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface"] {
                     assert_eq!(analyze(&module, entry).1.contains(&light[1]), demand.baked, "{entry}");
                 }
                 assert_eq!(analyze(&module, demand.lit_vertex()).1.contains(&light[0]), demand.baked);
                 // Whatever takes live probes reads those of the bake first.
-                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "transparent", "transparent_held", "vis_resolve", "custom_resolve"] {
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface", "transparent", "transparent_plain", "transparent_held", "vis_resolve", "custom_resolve"] {
                     assert_eq!(analyze(&module, entry).1.contains(&(0, 63)), demand.baked, "{entry}");
                 }
             }

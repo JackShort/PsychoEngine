@@ -76,6 +76,7 @@ impl CompiledMasterShader {
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", &self.vertex_visual_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", self.scene_gap)
             .replace("/*OE_CUSTOM_MATERIAL_UNLIT*/", &self.unlit_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", self.scene_bend)
@@ -1376,6 +1377,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
+        .replace("/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
         .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", SCENE_GAP_WGSL)
         .replace("/*OE_CUSTOM_MATERIAL_UNLIT*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", SCENE_BEND_WGSL)
@@ -4194,6 +4196,7 @@ return o;"#
                 "deep_surface",
                 "living_surface",
                 "hair_surface",
+                "coat_surface",
                 "transparent",
                 "vis_resolve",
             ] {
@@ -4207,7 +4210,7 @@ return o;"#
             // Only the transparent pass can read the scene, and only it writes the gap.
             assert!(ep_uses("transparent", "scene_depth"));
             assert_eq!(linked.contains(SCENE_GAP_WGSL), compiled.bindings.surface_reads_scene);
-            for ep in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "vis_resolve", "coverage"] {
+            for ep in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "coat_surface", "vis_resolve", "coverage"] {
                 assert!(!ep_uses(ep, "scene_depth"), "{master_id}/{ep} must not bind the scene depth");
             }
 

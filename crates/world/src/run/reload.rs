@@ -41,6 +41,16 @@ pub(super) struct Transition{
 /// A parameter value that a scene swap at `tick` could not carry over.
 #[derive(Clone)]
 pub(super) struct Parted{tick:u32,value:Value}
+/// The entities whose place the project has changed, by their own `Transform` or by that of what
+/// they hang on.
+fn moved(old:&Project,new:&Project)->std::collections::BTreeSet<String>{
+    let place=|e:&crate::Entity|(e.parent.clone(),e.components.transform.clone());
+    let own:std::collections::BTreeSet<&str>=new.scene.entities.iter()
+        .filter(|e|old.by_id(&e.id).is_some_and(|o|place(o)!=place(e))).map(|e|e.id.as_str()).collect();
+    if own.is_empty(){return Default::default()}
+    new.scene.entities.iter().filter(|e|std::iter::successors(Some(*e),|e|new.by_id(e.parent.as_deref()?))
+        .take(new.scene.entities.len()).any(|e|own.contains(e.id.as_str()))).map(|e|e.id.clone()).collect()
+}
 fn topology(p:&Project)->String{
     let actors:Vec<_>=p.scene.entities.iter().filter_map(|e|{
         let c=&e.components;
@@ -193,19 +203,10 @@ impl Run{
         let baked_ops=self.settled_pose_ops();
         let mut effective=next_project.clone();
         if pose_mode==PoseMode::BakeSettled{
-            if let Some(host)=self.state.play.as_ref(){
-                let own=crate::arcade::scene_graph_actor_ids(&effective);
-                for entity in &mut effective.scene.entities{
-                    if !own.contains(&entity.id){continue}
-                    if let Some(body)=host.physics.pose(&entity.id){
-                        entity.components.transform.translation=body.translation;
-                        entity.components.transform.rotation=body.rotation;
-                    }else if let Some(pose)=host.poses.get(&entity.id){
-                        entity.components.transform.translation=pose.translation;
-                        entity.components.transform.rotation=pose.rotation;
-                        entity.components.transform.scale=pose.scale;
-                    }
-                }
+            let own=crate::arcade::scene_graph_actor_ids(&effective);
+            let mut settled=self.settled_poses();
+            for entity in &mut effective.scene.entities{
+                if own.contains(&entity.id) && let Some(at)=settled.remove(&entity.id){entity.components.transform=at}
             }
         }
         let effective=Arc::new(effective);
@@ -217,10 +218,13 @@ impl Run{
                 cur_play.weather=fresh_play.weather.clone();
             }
             let mut next_physics=fresh_play.physics.clone();
+            // Baking only writes down where things are, so they stay as they are.
+            let moved=if pose_mode==PoseMode::BakeSettled{Default::default()}else{moved(&self.template,&effective)};
             if pose_mode!=PoseMode::Authored{
                 for (id,old_pose) in cur_play.physics.poses(){
+                    // What somebody has moved starts anew where the project has it now.
                     if let Some(body)=next_physics.body(id)
-                        && body.kind!=crate::BodyKind::Static
+                        && body.kind!=crate::BodyKind::Static && !moved.contains(id)
                     {
                         let _=next_physics.inherit_motion(id,old_pose,old_pose.translation,old_pose.rotation,false);
                     }
@@ -232,13 +236,12 @@ impl Run{
             for (id,fresh_pose) in &fresh_play.poses{
                 let old_authored=self.template.by_id(id);
                 let new_authored=effective.by_id(id);
-                let is_dynamic=cur_play.physics.body(id).is_some_and(|b|b.kind!=crate::BodyKind::Static);
-                let authored_transform_changed=old_authored.map(|e|&e.components.transform)!=new_authored.map(|e|&e.components.transform);
+                let moved=moved.contains(id);
                 let pose=match (pose_mode,cur_play.poses.get(id)){
                     (PoseMode::Authored,_)|(_,None)=>fresh_pose.clone(),
                     (PoseMode::Preserve|PoseMode::BakeSettled,Some(cur))=>{
                         let mut merged=cur.clone();
-                        if !is_dynamic && authored_transform_changed{
+                        if moved{
                             merged.translation=fresh_pose.translation;
                             merged.rotation=fresh_pose.rotation;
                             merged.scale=fresh_pose.scale;
@@ -264,7 +267,7 @@ impl Run{
                         merged
                     }
                 };
-                let prev=if pose_mode==PoseMode::Authored || (!is_dynamic && authored_transform_changed){
+                let prev=if pose_mode==PoseMode::Authored || moved{
                     pose.clone()
                 }else{
                     cur_play.previous.get(id).cloned().unwrap_or_else(||pose.clone())
@@ -275,6 +278,10 @@ impl Run{
             if let Some(stage)=next_nav.stage.as_deref(){
                 cur_play.params=cur_play.params.carried(&stage.param_specs,fresh_play.params.clone());
             }
+            for (id,local) in &fresh_play.locals{
+                if pose_mode==PoseMode::Authored || moved.contains(id) || !cur_play.locals.contains_key(id){cur_play.locals.insert(id.clone(),local.clone());}
+            }
+            cur_play.locals.retain(|id,_|fresh_play.locals.contains_key(id));
             cur_play.poses=next_poses.into();
             cur_play.previous=next_prev.into();
             if effective.game.gpu!=self.template.game.gpu{
@@ -341,36 +348,57 @@ impl Run{
         Ok((effective,next_nav,fresh_initial,candidate,baked_ops))
     }
 
-    /// Collect `scene.patch` Transform ops representing entities whose settled mid-run
-    /// poses currently differ from the authored scene template.
+    /// `scene.patch` operations that write down where the actors have come to rest.
     pub fn settled_pose_ops(&self)->Vec<Value>{
-        let mut ops=Vec::new();
-        let Some(host)=self.state.play.as_ref() else{return ops};
-        let eps=1e-4f32;
-        let diff3=|a:[f32;3],b:[f32;3]|(0..3).any(|i|(a[i]-b[i]).abs()>eps);
-        let diff4=|a:[f32;4],b:[f32;4]|(0..4).any(|i|(a[i]-b[i]).abs()>eps);
+        let settled=self.settled_poses();
+        self.template.scene.entities.iter().filter_map(|e|Some(json!({
+            "op":"component.set","entity":e.id,"component":"Transform","value":settled.get(&e.id)?
+        }))).collect()
+    }
+    /// The `Transform` that the project needs so that each actor starts where it is now, for those
+    /// that are somewhere else. One with a parent counts from where that one is by then, and one
+    /// without from the ground.
+    fn settled_poses(&self)->BTreeMap<String,crate::Transform>{
+        let mut out=BTreeMap::new();
+        let Some(host)=self.state.play.as_ref() else{return out};
         // Shared scenery of a streamed world has a pose too, but nothing there to settle.
         let own=crate::arcade::scene_graph_actor_ids(&self.template);
+        let live=|e:&crate::Entity|own.contains(&e.id).then(||{
+            let pose=host.poses.get(&e.id);
+            let scale=pose.map_or(e.components.transform.scale,|p|p.scale);
+            host.physics.pose(&e.id).map(|b|(b.translation,b.rotation,scale)).or_else(||pose.map(|p|(p.translation,p.rotation,scale)))
+        }).flatten();
+        let place=|(translation,rotation,scale):([f32;3],[f32;4],[f32;3])|crate::arcade::Presentation{translation,rotation,scale,..Default::default()};
+        let terrain=self.template.game.terrain();
         for entity in &self.template.scene.entities{
-            if !own.contains(&entity.id){continue}
-            let authored=&entity.components.transform;
-            let (tr,rot,sc)=if let Some(body)=host.physics.pose(&entity.id){
-                (body.translation,body.rotation,authored.scale)
-            }else if let Some(pose)=host.poses.get(&entity.id){
-                (pose.translation,pose.rotation,pose.scale)
-            }else{
-                continue;
+            let Some((mut translation,rotation,scale))=live(entity) else{continue};
+            let mut above=vec![];
+            let mut parent=entity.parent.as_deref().and_then(|id|self.template.by_id(id));
+            while let Some(e)=parent.filter(|_|above.len()<self.template.scene.entities.len()){
+                above.push(e);
+                parent=e.parent.as_deref().and_then(|id|self.template.by_id(id));
+            }
+            // From the top down, each where it is now, or where the project has it on what it hangs on.
+            let up=above.into_iter().rev().fold(None,|up,e|Some(place(live(e).unwrap_or_else(||{
+                let at=&e.components.transform;
+                match &up{
+                    Some(up)=>crate::arcade::compose_world_pose(up,at),
+                    None=>{let [x,y,z]=at.translation;([x,y+terrain.height(x,z),z],at.rotation,at.scale)}
+                }
+            }))));
+            let now=match &up{
+                Some(up)=>crate::arcade::world_to_local_transform(up,translation,rotation,scale),
+                None=>{translation[1]-=terrain.height(translation[0],translation[2]);crate::Transform{translation,rotation,scale}}
             };
-            if diff3(tr,authored.translation)||diff4(rot,authored.rotation)||diff3(sc,authored.scale){
-                ops.push(json!({
-                    "op":"component.set",
-                    "entity":entity.id,
-                    "component":"Transform",
-                    "value":{"translation":tr,"rotation":rot,"scale":sc}
-                }));
+            let was=&entity.components.transform;
+            let far=|a:[f32;3],b:[f32;3],by:f32|a.iter().zip(b).any(|(a,b)|(a-b).abs()>by);
+            let [a,b]=[now.rotation,was.rotation].map(|q|glam::Quat::from_array(q).normalize());
+            // Bodies sink into what they lie on by less than this.
+            if far(now.translation,was.translation,2e-3)||a.dot(b).abs()<1.-1e-6||far(now.scale,was.scale,1e-4){
+                out.insert(entity.id.clone(),now);
             }
         }
-        ops
+        out
     }
 
     /// Atomically hot-swap gameplay bytecode (`orders.psbc`) at the current committed tick
@@ -604,6 +632,8 @@ mod live_swap_tests {
             "size":{"type":"number","default":2.0,"max":8.0}
         }));
         let mut run = Run::new(&old, &code, old.game.seed, 0).unwrap();
+        // Compiled scripts still tell which fields they name.
+        assert!(run.mentions("glow") && !run.mentions("coat"));
         run.advance(4).unwrap();
         let value = |run: &Run, name: &str| run.describe_params(None)["params"][name]["value"].clone();
         let state = |run: &Run, name: &str| run.state.play.as_ref().unwrap().state[name].as_f64();
@@ -686,5 +716,93 @@ mod live_swap_tests {
         let mut again = run.fork_empty().unwrap();
         again.restore(&recording).unwrap();
         assert_eq!(again.state.digest(), run.state.digest());
+    }
+
+    /// A crate that falls onto hills, a stack of a shelf with a lamp on it, and a post.
+    fn falling()->Run{
+        let s="return { step(f) { return { state: {} } } }";
+        let mut p=test_project(s);
+        p.game.terrain=Some(serde_json::from_value(json!({"form":"hills","relief":3.0,"wavelength":60.0})).unwrap());
+        p.scene.entities.truncate(1);
+        let mut put=|id:&str,parent:Option<&str>,c:Value|p.scene.entities.push(serde_json::from_value(json!({"id":id,"name":id,"parent":parent,"components":c})).unwrap());
+        put("crate",None,json!({"Transform":{"translation":[20,3,8]},"Body":{"kind":"dynamic","mass":5,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}));
+        put("other",None,json!({"Transform":{"translation":[28,3,8]},"Body":{"kind":"dynamic","mass":5,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}));
+        put("shelf",None,json!({"Transform":{"translation":[10,1,5],"rotation":[0,0.6,0,0.8]},"Driver":{}}));
+        put("lamp",Some("shelf"),json!({"Transform":{"translation":[0,0.5,1]},"Driver":{}}));
+        let code=crate::cook_rules(s).unwrap();
+        Run::new(&p,&code,p.game.seed,0).unwrap()
+    }
+    fn body(run:&Run,id:&str)->crate::physics::Pose{run.state.play.as_ref().unwrap().physics.pose(id).unwrap().clone()}
+    fn near(a:[f32;3],b:[f32;3],by:f32)->bool{a.iter().zip(b).all(|(a,b)|(a-b).abs()<=by)}
+
+    #[test]
+    fn a_body_goes_where_the_project_puts_it_and_the_others_go_on(){
+        let mut run=falling();
+        run.advance(90).unwrap();
+        let (crate_at,other)=(body(&run,"crate"),body(&run,"other"));
+        let mut p=run.template().clone();
+        p.scene.entities[1].components.transform.translation=[-6.,2.,4.];
+        run.swap_scene(&p,"r1","r2",PoseMode::Preserve).unwrap();
+        let ground=p.game.terrain().height(-6.,4.);
+        let now=body(&run,"crate");
+        assert!(near(now.translation,[-6.,2.+ground,4.],1e-5),"{:?} from {:?}",now.translation,crate_at.translation);
+        assert_eq!(now.velocity,[0.;3]);
+        assert_eq!(run.state.play.as_ref().unwrap().poses["crate"].translation,now.translation);
+        let still=body(&run,"other");
+        assert_eq!((still.translation,still.velocity),(other.translation,other.velocity));
+        // It falls from there.
+        run.advance(60).unwrap();
+        assert!(body(&run,"crate").translation[1]<1.5+ground);
+        // A change that leaves its place alone doesn't touch it.
+        let before=body(&run,"crate");
+        p.scene.entities[1].name="Box".into();
+        run.swap_scene(&p,"r2","r3",PoseMode::Preserve).unwrap();
+        assert_eq!(body(&run,"crate").translation,before.translation);
+        // What hangs on a moved object moves with it.
+        p.scene.entities[3].components.transform.translation=[0.,1.,0.];
+        let lamp=run.state.play.as_ref().unwrap().poses["lamp"].translation;
+        run.swap_scene(&p,"r3","r4",PoseMode::Preserve).unwrap();
+        let fresh=Run::new(&p,&run.code,p.game.seed,0).unwrap();
+        let poses=|r:&Run|r.state.play.as_ref().unwrap().poses["lamp"].translation;
+        assert_ne!(poses(&run),lamp);assert_eq!(poses(&run),poses(&fresh));
+    }
+
+    #[test]
+    fn settled_places_are_stored_as_the_project_counts_them(){
+        let mut run=falling();
+        assert_eq!(run.settled_pose_ops(),Vec::<Value>::new(),"nothing has moved yet");
+        run.advance(400).unwrap();
+        let ids=|ops:&[Value]|ops.iter().map(|o|o["entity"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let ops=run.settled_pose_ops();
+        assert_eq!(ids(&ops),["crate","other"]);
+        // A game that starts with them has everything where it lay.
+        let mut p=run.template().clone();
+        for op in &ops{
+            let e=p.scene.entities.iter_mut().find(|e|e.id==op["entity"].as_str().unwrap()).unwrap();
+            e.components.transform=serde_json::from_value(op["value"].clone()).unwrap();
+        }
+        let fresh=Run::new(&p,&run.code,p.game.seed,0).unwrap();
+        for id in ["crate","other"]{assert!(near(body(&fresh,id).translation,body(&run,id).translation,1e-3),"{id}");}
+        assert_eq!(fresh.settled_pose_ops(),Vec::<Value>::new());
+        // The swap after such a patch leaves the picture as it is.
+        let before=body(&run,"crate").translation;
+        run.swap_scene(&p,"r1","r2",PoseMode::BakeSettled).unwrap();
+        assert!(near(body(&run,"crate").translation,before,1e-3));
+        assert_eq!(run.settled_pose_ops(),Vec::<Value>::new(),"a second time has nothing to do");
+        // An object that a game has carried off takes along what hangs on it, or that would come
+        // to stand somewhere else.
+        let play=run.state.play.as_mut().unwrap();
+        play.poses.get_mut("shelf").unwrap().translation[0]+=2.;
+        let ops=run.settled_pose_ops();
+        assert_eq!(ids(&ops),["shelf","lamp"]);
+        for op in &ops{
+            let e=p.scene.entities.iter_mut().find(|e|e.id==op["entity"].as_str().unwrap()).unwrap();
+            e.components.transform=serde_json::from_value(op["value"].clone()).unwrap();
+        }
+        let fresh=Run::new(&p,&run.code,p.game.seed,0).unwrap();
+        for id in ["shelf","lamp"]{
+            let at=|r:&Run|r.state.play.as_ref().unwrap().poses[id].translation;
+            assert!(near(at(&fresh),at(&run),1e-3),"{id}");
+        }
     }
 }

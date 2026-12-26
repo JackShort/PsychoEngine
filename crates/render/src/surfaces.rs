@@ -17,7 +17,10 @@ pub enum Kind {
     Deep,
     Living,
     Hair,
-    /// Transparent models, in the world and in the first-person pass.
+    Coat,
+    /// See-through models: those that the plain program would draw if they were
+    /// opaque, the others, and all of the first-person pass.
+    Sheer,
     Blend,
     ViewmodelBlend,
     /// The visibility buffer's shading, for clustered models.
@@ -29,14 +32,37 @@ pub enum Kind {
     /// The compute passes of simulated cloth and hair.
     Cloth,
 }
+#[cfg(test)]
+thread_local! {
+    /// Draws every see-through piece with the full program, for a test that
+    /// compares the two.
+    pub(crate) static ONE_BLEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn one_blend() -> bool {
+    ONE_BLEND.get()
+}
+#[cfg(not(test))]
+const fn one_blend() -> bool {
+    false
+}
 impl Kind {
-    pub const ALL: [Self; 10] =
-        [Self::Solid, Self::Deep, Self::Living, Self::Hair, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround, Self::Cloth];
+    pub const ALL: [Self; 12] =
+        [Self::Solid, Self::Deep, Self::Living, Self::Hair, Self::Coat, Self::Sheer, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround, Self::Cloth];
     /// The forward programs with their pipelines, in drawing order.
-    pub const OPAQUE: [(Program, Self); 4] =
-        [(Program::Plain, Self::Solid), (Program::Deep, Self::Deep), (Program::Living, Self::Living), (Program::Hair, Self::Hair)];
+    pub const OPAQUE: [(Program, Self); 5] = [
+        (Program::Plain, Self::Solid),
+        (Program::Deep, Self::Deep),
+        (Program::Living, Self::Living),
+        (Program::Hair, Self::Hair),
+        (Program::Coat, Self::Coat),
+    ];
     fn of(program: Program) -> Self {
         Self::OPAQUE[program as usize].1
+    }
+    /// What draws a see-through piece that this program would draw opaque.
+    pub fn blended(program: Program) -> Self {
+        if program == Program::Plain && !one_blend() { Self::Sheer } else { Self::Blend }
     }
 }
 
@@ -88,15 +114,15 @@ pub fn opening(manifest: &Manifest, project: &Project) -> Kinds {
         return kinds;
     }
     let relief = |slot: Option<u32>| slot.is_some_and(|s| manifest.materials.iter().any(|m| m.slot == s && m.relief.is_some()));
-    let mut add = |family: Family, blend: bool, relief: bool| {
+    let mut add = |family: Family, blend: bool, relief: bool, coat: bool| {
         // Glass and blended pieces draw after the opaque ones.
         let blend = blend || family == Family::Glass;
-        kinds.add(Kind::Blend, blend);
-        kinds.add(Kind::of(Program::of(family as usize, relief)), !blend);
+        let program = Program::of(family as usize, relief, coat);
+        kinds.add(if blend { Kind::blended(program) } else { Kind::of(program) }, true);
     };
     for piece in manifest.visuals.models.iter().flat_map(|m| &m.pieces) {
         let look = &piece.material;
-        add(look.shading.map_or(Family::Standard, |s| s.family), look.blend, relief(look.texture));
+        add(look.shading.map_or(Family::Standard, |s| s.family), look.blend, relief(look.texture), look.shading.is_some_and(|s| s.coated()));
     }
     // An entity can give its parts another shading, opacity or material.
     let mut held = false;
@@ -105,16 +131,16 @@ pub fn opening(manifest: &Manifest, project: &Project) -> Kinds {
         parts.extend(&part.parts);
         held |= part.viewmodel;
         if let Some(shading) = part.shading {
-            add(shading.family, false, false);
+            add(shading.family, false, false, shading.coated());
         }
         if part.opacity < 1. {
-            add(Family::Standard, true, false);
+            add(Family::Standard, true, false, false);
         }
         if part.material.is_some() && manifest.materials.iter().any(|m| m.relief.is_some()) {
-            add(Family::Standard, false, true);
+            add(Family::Standard, false, true, false);
         }
     }
-    kinds.add(Kind::ViewmodelBlend, held && kinds.has(Kind::Blend));
+    kinds.add(Kind::ViewmodelBlend, held && (kinds.has(Kind::Sheer) || kinds.has(Kind::Blend)));
     kinds.add(Kind::Resolve, !manifest.visuals.hierarchy.is_empty());
     kinds
 }
@@ -126,7 +152,9 @@ impl Visuals {
         for (program, kind) in Kind::OPAQUE {
             kinds.add(kind, self.draws(program) || self.uses_viewmodel(program));
         }
-        kinds.add(Kind::Blend, self.has_transparent());
+        for draw in self.transparent_draws_slice() {
+            kinds.add(Kind::blended(draw.program), true);
+        }
         kinds.add(Kind::ViewmodelBlend, self.has_viewmodel_transparent());
         kinds.add(Kind::Resolve, resolve);
         kinds
@@ -164,7 +192,10 @@ mod tests {
         assert_eq!(kinds(vec![piece(Some("eye"), false, None)]), [Kind::Deep]);
         assert_eq!(kinds(vec![piece(Some("skin"), false, None), piece(None, false, None)]), [Kind::Solid, Kind::Living]);
         assert_eq!(kinds(vec![piece(Some("hair"), false, None), piece(Some("skin"), false, None)]), [Kind::Living, Kind::Hair]);
-        assert_eq!(kinds(vec![piece(Some("glass"), false, None)]), [Kind::Blend]);
+        assert_eq!(kinds(vec![piece(Some("clearcoat"), false, None), piece(None, false, None)]), [Kind::Solid, Kind::Coat]);
+        assert_eq!(kinds(vec![piece(Some("clearcoat"), false, Some(3))]), [Kind::Deep]);
+        assert_eq!(kinds(vec![piece(Some("glass"), false, None), piece(None, true, None)]), [Kind::Sheer]);
+        assert_eq!(kinds(vec![piece(Some("clearcoat"), true, None)]), [Kind::Blend]);
         assert_eq!(kinds(vec![piece(Some("hair"), true, None)]), [Kind::Blend]);
     }
 

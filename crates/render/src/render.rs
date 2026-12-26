@@ -126,6 +126,10 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::De
         // so `Solid` is compiled without both and neither holds the other's.
         Kind::Living=>(lit,"living_surface"),
         Kind::Hair=>(lit,"hair_surface"),
+        // Whatever else wears a clear coat.
+        Kind::Coat=>(lit,"coat_surface"),
+        // Most glass and most faded pieces need none of what the last four hold.
+        Kind::Sheer=>return forward_surface(d,module,"visual","transparent_plain",&opaque::VEILED,features),
         Kind::Blend=>return forward_surface(d,module,"visual","transparent",&opaque::VEILED,features),
         // Alpha-blends RGB over the composed HDR target while preserving the
         // alpha distance channel untouched.
@@ -548,7 +552,7 @@ impl SteadyBindings{
         };
         let surfaces=|uniform:&Buffer,drawn:&[Kind]|->KindBindings{
             Kind::ALL.map(|kind|p.kind(kind).filter(|_|drawn.contains(&kind))
-                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints)),false,p.surface.ray_queries,matches!(kind,Kind::Solid|Kind::Deep|Kind::Living|Kind::Hair)))))
+                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints)),false,p.surface.ray_queries,matches!(kind,Kind::Solid|Kind::Deep|Kind::Living|Kind::Hair|Kind::Coat)))))
         };
         let make_custom_gbuf=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
             let mut list=vec![
@@ -564,7 +568,7 @@ impl SteadyBindings{
             let vm_u=empty(d,"viewmodel view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
             let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0,false,false));
             let solid_coverage=make_solid_coverage(&vm_u,&programs.solid_coverage,false);
-            let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::ViewmodelBlend]);
+            let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::Coat,Kind::ViewmodelBlend]);
             let mut custom=std::collections::BTreeMap::new();
             for (master_id,active) in p.custom.active_iter(){
                 let mp=&active.programs;
@@ -617,7 +621,7 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false,false,false)),
             coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0,false,false)),
             solid_coverage:make_solid_coverage(u,&programs.solid_coverage,false),
-            kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::Blend]),
+            kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::Coat,Kind::Sheer,Kind::Blend]),
             custom,
             viewmodel,
         }
@@ -721,7 +725,7 @@ struct Targets{
     /// Copy of the opaque scene that glass refracts, and the transparent
     /// pipelines' second group: that copy with the scene depth, or without
     /// for held equipment.
-    scene:Image,refract:Option<BindGroup>,viewmodel_refract:Option<BindGroup>,
+    scene:Image,refract:opaque::Scenes,viewmodel_refract:Option<BindGroup>,
     custom_refract:CustomScenes,
     /// What transparent surfaces hide of each pixel and at which distance.
     /// One texel until some are in view.
@@ -977,16 +981,16 @@ impl Targets{
  /// The transparent pipelines' second group: the copy of the opaque scene
  /// with scene depth, or without for held equipment. The group belongs to
  /// its pipeline, so a rebuilt pipeline needs it made again.
- fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(Option<BindGroup>,Option<BindGroup>){
-    let (world,held)=(p.kind(Kind::Blend),p.kind(Kind::ViewmodelBlend));
-    if world.or(held).is_none(){return(None,None)}
+ fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(opaque::Scenes,Option<BindGroup>){
+    let (world,held)=([p.kind(Kind::Sheer),p.kind(Kind::Blend)],p.kind(Kind::ViewmodelBlend));
+    if world.iter().flatten().next().or(held.as_ref()).is_none(){return Default::default()}
     // Rough glass reads between levels.
     let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
     // Held equipment has a depth target of its own and does not meet the scene.
     let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
     let make=|label:&str,program:&RenderPipeline,z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some(label),layout:&program.get_bind_group_layout(1),
         entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
-    (world.map(|program|make("refraction scene",program,depth)),
+    (world.map(|program|program.map(|program|make("refraction scene",program,depth))),
         held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
  pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(CustomScenes,std::collections::BTreeMap<u32,BindGroup>){
@@ -1222,7 +1226,7 @@ pub struct Renderer{
    first:Kinds,ahead:later::Needs,
    /// Each picture must be final, as nobody sees the next one. Set without a
    /// window and with `wholeTextures`.
-   exact:bool,
+   pub(crate) exact:bool,
    /// The wider surface group being compiled now.
    #[cfg(not(target_arch="wasm32"))]behind:Option<later::Behind>,
    #[cfg(target_arch="wasm32")]behind:Option<later::Group>,
@@ -1841,6 +1845,7 @@ impl Plan{
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
       let switching=game.run.active_level().is_some();
+      let possible=possible(&game.project,program.held(),switching,game.run.mentions("coat"));
       let max_dim=device.limits().max_texture_dimension_2d;
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier,max_dim);
@@ -1881,7 +1886,7 @@ impl Plan{
          #[cfg(not(target_arch="wasm32"))]vsync,
          #[cfg(not(target_arch="wasm32"))]capture:None,
          #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
-         switching,possible:possible(&game.project,switching),later:None,first:Kinds::default(),ahead:Default::default(),exact,behind:None})
+         switching,possible,later:None,first:Kinds::default(),ahead:Default::default(),exact,behind:None})
    }
 }
 impl Renderer{
@@ -2443,6 +2448,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
       let sights=self.sights(view,&lenses,&rtt_views);
+      self.foresee_lamps(game,camera.lights.as_deref(),!camera.film_lights.is_empty());
       self.admit_needs()?;
       if self.plugin_lead.advancing(){return self.advance_history(game,&f,&camera,alpha).map(|_|true)}
       let run=camera.film_run;
@@ -3228,7 +3234,7 @@ impl Renderer{
                   entry.gbuf.gbuf_model|=!once||self.program.rtt||mp.cannot_note();
               }else{
                   match range.program{
-                      crate::visual::Program::Plain=>entry.forward.solid=true,
+                      crate::visual::Program::Plain|crate::visual::Program::Coat=>entry.forward.solid=true,
                       crate::visual::Program::Deep=>entry.forward.deep=true,
                       crate::visual::Program::Living=>entry.forward.living=true,
                       crate::visual::Program::Hair=>entry.forward.hair=true,
@@ -3454,7 +3460,7 @@ impl Renderer{
       for range in m_vis.custom_forward_opaque_ranges(){
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
           let (pipe,bg)=match range.program{
-              Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
+              Program::Plain|Program::Coat=>(active.programs.solid(),cbind.solid.as_ref()),
               Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
               Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
               Program::Hair=>(active.programs.hair().or_else(||active.programs.solid()),cbind.hair.as_ref().or(cbind.solid.as_ref())),
@@ -3468,7 +3474,7 @@ impl Renderer{
       &self,
       pass:&mut w::RenderPass<'_>,
       i:usize,
-      base_scene:Option<&BindGroup>,
+      base_scene:&opaque::Scenes,
       custom_scenes:&CustomScenes,
       runs:&[(usize,std::ops::Range<u32>)],
   ){
@@ -3477,7 +3483,8 @@ impl Renderer{
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
       m.bind_model_buffers(pass);
-      let mut active_master:Option<(u32,bool)>=None;
+      // The master and whether it is unlit, or without one the kind.
+      let mut active:Option<(u32,bool,Kind)>=None;
       for (k,instances) in runs{
           let draw=&draws[*k];
           let eff=if draw.custom_master!=0
@@ -3487,9 +3494,11 @@ impl Renderer{
           {
               (draw.custom_master,draw.unlit)
           }else{(0,false)};
-          if active_master!=Some(eff){
+          let mut kind=Kind::Blend;
+          if eff.0==0&&p.kind(Kind::Sheer).is_some(){kind=Kind::blended(draw.program);}
+          if active!=Some((eff.0,eff.1,kind)){
               if eff.0==0{
-                  let (Some(pipe),Some(bg),Some(sc))=(p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],base_scene) else{
+                  let (Some(pipe),Some(bg),Some(sc))=(p.kind(kind),&bind.kinds[kind as usize],&base_scene[usize::from(kind==Kind::Blend)]) else{
                       continue;
                   };
                   pass.set_pipeline(pipe);
@@ -3503,7 +3512,7 @@ impl Renderer{
                   pass.set_bind_group(0,bg,&[]);
                   pass.set_bind_group(1,sc,&[]);
               }
-              active_master=Some(eff);
+              active=Some((eff.0,eff.1,kind));
           }
           pass.draw_indexed(draw.indices.clone(),0,instances.clone());
       }
@@ -3532,7 +3541,7 @@ impl Renderer{
       layers:&[opaque::Layer],
       targets:[&Image;4],
       scene:Option<(&Image,&[(w::TextureView,BindGroup)])>,
-      base_scene:Option<&BindGroup>,
+      base_scene:&opaque::Scenes,
       custom_scenes:&CustomScenes,
       timer:Option<w::RenderPassTimestampWrites<'_>>,
   ){
@@ -4184,7 +4193,7 @@ impl Renderer{
                 v.veiled.set(true);
                 if !refract{journal.add(Pass::Transparent);}
                 self.record_transparent(e,i,m.transparent_layers(),[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
-                    v.refract.as_ref(),&v.custom_refract,render(crate::timing::Timer::lighting_pair(4)));
+                    &v.refract,&v.custom_refract,render(crate::timing::Timer::lighting_pair(4)));
                 }
             }
         }
@@ -4522,7 +4531,7 @@ impl Renderer{
         for range in vm_fwd_ranges{
             let Some((active,cbind))=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master))else{continue};
             let (pipe,bg)=match range.program{
-                Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
+                Program::Plain|Program::Coat=>(active.programs.solid(),cbind.solid.as_ref()),
                 Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
                 Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
                 Program::Hair=>(active.programs.hair().or_else(||active.programs.solid()),cbind.hair.as_ref().or(cbind.solid.as_ref())),

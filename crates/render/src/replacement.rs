@@ -112,6 +112,9 @@ impl Renderer {
             project.game.gpu.as_ref(),
         );
 
+        // Such as the first lamp of a scene.
+        let forward = self.program.forward.union(ForwardFeatures::new(project, self.switching));
+
         let plan = |want_tiles, want_detail| {
             plan_surface_reconcile(
                 self.program.signals,
@@ -124,7 +127,7 @@ impl Renderer {
                 want_tiles,
                 want_detail,
                 want_rtt,
-                graph_shader_changed,
+                graph_shader_changed || forward != self.program.forward,
             )
         };
         // Finer textures alone can wait for a group that compiles behind the game.
@@ -140,6 +143,7 @@ impl Renderer {
         if plan.base_pipelines_rebuilt {
             let p = &mut self.program;
             p.signals = plan.next_signals;
+            p.forward = forward;
             if plan.add_skin_pipeline {
                 p.skin = Some(crate::skin::pipeline(&self.device));
             }

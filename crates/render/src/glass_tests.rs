@@ -471,6 +471,28 @@ fn one_face_of_a_pane_draws_what_its_two_sides_add_up_to() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// Most see-through pieces draw with a program of their own, which holds no
+/// skin, hair or coat. It has to show what the full one shows.
+#[test]
+fn the_lean_program_of_see_through_pieces_leaves_nothing_out() {
+    let faded = |roughness, metallic| art::visual::Finish { color: [0.9, 0.7, 0.5, 0.5], roughness, metallic, ..Default::default() };
+    let block = (vec3(0., 2., 0.), vec3(0.6, 0.6, 0.3));
+    for (name, finish) in [("polished", faded(0.05, 1.)), ("brushed", faded(0.3, 1.)), ("painted", faded(0.2, 0.)), ("frosted", glass(AMBER, 0.3))] {
+        let [bare, full, lean] = [(false, true), (true, true), (true, false)].map(|(there, full)| {
+            crate::surfaces::ONE_BLEND.set(full);
+            let blocks = [block];
+            let room = pane_room(finish.clone(), if there { &blocks } else { &[] }, false);
+            let shot = shoot(room, [1.2, 2.5, 2.4], [0., 2., 0.], json!({}), &format!("lean-{name}-{there}-{full}"));
+            crate::surfaces::ONE_BLEND.set(false);
+            shot
+        });
+        let gap = |a: &Shot, b: &Shot| a.light.iter().zip(&b.light).map(|(a, b)| (a - b).abs() as f64).sum::<f64>();
+        let share = gap(&lean, &full) / gap(&full, &bare);
+        println!("{name}: {:.3} % of what the piece changes", share * 100.);
+        assert!(share < 0.002, "{name}: {share}");
+    }
+}
+
 /// Light of the glass from frame to frame, while the camera circles from
 /// before or behind the pane until it stands nearly edge on, or while a bright
 /// post flies past behind it.
@@ -591,4 +613,45 @@ fn the_sun_and_a_lamp_reach_the_seat_of_a_closed_car() {
     half.shading.as_mut().unwrap().weight = 0.65;
     let (light, uneven) = through(half, false, 0.1, false, "car-driving");
     assert!(light > 0.8 && light < 0.97 && uneven < 0.009, "half glass: {light} of the light, unevenness {uneven}");
+}
+
+/// A scene without lamps draws with programs that hold no code for them. One
+/// that a request brings has to light the room as it does where the scene has
+/// a lamp: in a still at once, and in a running game soon.
+#[test]
+fn a_lamp_brought_along_lights_a_scene_without_any() {
+    let at = json!({"Transform":{"translation":[0.,3.5,-1.]}});
+    let mut own = at.clone();
+    own["Light"] = json!({"color":"#ffffff","lumens":1,"radius":1,"source":{"kind":"sphere","radius":0.1}});
+    let light = json!({"color":"#ffd0a0","lumens":3000,"radius":12,"source":{"kind":"tube","length":1.5,"radius":0.05}});
+    let tube = art::scene::Radiance::local(&serde_json::from_value(light).unwrap(), art::Mat4::from_translation(vec3(-1., 3.5, 1.)));
+    let pane = art::visual::Finish { color: [0.9, 0.7, 0.5, 0.5], roughness: 0.2, metallic: 1., ..Default::default() };
+    let room = |lamp: &Value| Room { lamp: Some(lamp.clone()), ..pane_room(pane.clone(), &[WINDOW], false) };
+    let (eye, target) = ([1.2, 2.5, 2.4], [0., 2., 0.]);
+    let look = json!({"lights":[tube],"strength":0});
+    let [with, without, dark] = [(&own, look.clone()), (&at, look.clone()), (&at, json!({"strength":0}))]
+        .map(|(lamp, more)| shoot(room(lamp), eye, target, more, "brought"));
+    let gap = |a: &Shot, b: &Shot| a.light.iter().zip(&b.light).map(|(a, b)| (a - b).abs() as f64).sum::<f64>();
+    let share = gap(&with, &without) / gap(&with, &dark);
+    println!("off by {:.3} % of the lamp's light", share * 100.);
+    assert!(share < 0.002, "{share}");
+
+    let (game, mut r) = room(&at).open();
+    r.exact = false;
+    let lamps = |r: &Renderer| {
+        let report: Value = serde_json::from_str(&r.report()).unwrap();
+        (report["forwardFeatures"]["lamps"] == true, report["forwardFeatures"]["lampShapes"] == true)
+    };
+    let mut look = json!({"eye":eye,"target":target,"fov":40,"live":true});
+    for _ in 0..8 {
+        assert!(r.draw(&game, &look.to_string()).unwrap());
+    }
+    assert_eq!(lamps(&r), (false, false));
+    look["lights"] = json!([tube]);
+    let begun = std::time::Instant::now();
+    while lamps(&r) != (true, true) {
+        assert!(begun.elapsed().as_secs() < 600, "the programs never came");
+        assert!(r.draw(&game, &look.to_string()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
 }

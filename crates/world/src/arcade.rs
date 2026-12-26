@@ -295,7 +295,7 @@ pub(crate) fn compose_world_pose(parent:&Presentation,local:&Transform)->([f32;3
     let ws=ps*ls;
     (wt.to_array(),wq.to_array(),ws.to_array())
 }
-fn world_to_local_transform(parent:&Presentation,wt:[f32;3],wq:[f32;4],ws:[f32;3])->Transform{
+pub(crate) fn world_to_local_transform(parent:&Presentation,wt:[f32;3],wq:[f32;4],ws:[f32;3])->Transform{
     let pt=Vec3::from_array(parent.translation);
     let pq=Quat::from_array(parent.rotation).normalize();
     let inv_q=pq.inverse();

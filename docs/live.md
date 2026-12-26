@@ -125,11 +125,19 @@ While you pull, a yellow outline shows where the object will stand. When you let
 
 In a large scene it takes seconds until a change is in the picture. The outline stays dashed for so long, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
 
-If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives keeps its place in the running game until the game starts again.
+If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives then stands still there and moves on from it. **Bake Pose (K)** writes down where every actor of the scene is just now, one with a parent relative to that and any other above the ground, so that the next start finds them there. That is one step for undo. A body that is still moving goes on with its motion.
 
 `runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
 
 The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+
+### A change shows before its build is finished
+
+A change by hand, undo and redo included, goes through `runtime.draft` first. If only places and the look of `Visual` objects differ (`color`, `roughness`, `metallic`, and where parts stand), the engine makes the one file that changes, `world.json`, and the ID that the whole build will have. The game shows this draft with `runtime.preflight` and `runtime.apply` as it does a build, and the host makes the build behind it, one at a time and only of the newest state.
+
+- **The ID is checked, not trusted.** If the finished build has another ID, or can't be made, the host takes the change back in the project and in the picture and says so. From then on every change in this game waits for its build.
+- **A draft is not a build.** It lies in `.engine/drafts` and is in no list. `build.create`, `build.verify` and `runtime.open` know the ID once the build is finished. An agent that builds the same revision meanwhile gets a job of its own and a whole build.
+- **What takes a whole build:** another shape, name, script, material or number of objects; objects with a `Prop`, `Light`, `Clearing` or plugin data that move, also with their parent; projects with levels or baked light; and turning or scaling in a project where rays see models coarser than they are drawn.
 
 ## Studio Activity Feed, Diff & One-Click Revert
 

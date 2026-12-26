@@ -309,7 +309,7 @@ pub(super) struct RttSlot {
     pub skin: Option<BindGroup>,
     pub scene: Image,
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
-    pub refract: Option<BindGroup>,
+    pub refract: crate::render::opaque::Scenes,
     pub custom_refract: crate::render::CustomScenes,
     pub veil: Image,
     pub veiled: std::cell::Cell<bool>,
@@ -1362,7 +1362,7 @@ impl Renderer {
                             &layers,
                             [&slot.color, &slot.motion, &slot.veil, &slot.depth],
                             refract.then_some((&slot.scene, &slot.scene_levels[..])),
-                            slot.refract.as_ref(),
+                            &slot.refract,
                             &slot.custom_refract,
                             None,
                         );

@@ -47,7 +47,9 @@ pub(crate) fn each_of<T:Sync,R:Send>(items:&[T],most:usize,work:impl Fn(&T)->Res
 }
 /// How far an export is, for whoever waits for it.
 #[derive(Default)]
-pub(crate) struct Steps{begun:std::sync::atomic::AtomicBool,files:std::sync::atomic::AtomicUsize,packed:std::sync::atomic::AtomicUsize}
+pub(crate) struct Steps{begun:std::sync::atomic::AtomicBool,files:std::sync::atomic::AtomicUsize,packed:std::sync::atomic::AtomicUsize,
+    /// What the ID of the build was made from.
+    pub(crate) parts:std::sync::Mutex<Option<crate::live::Parts>>}
 impl Steps{
     fn begin(&self){self.begun.store(true,std::sync::atomic::Ordering::Relaxed)}
     fn pack(&self,files:usize){self.files.store(files,std::sync::atomic::Ordering::Relaxed)}
@@ -294,6 +296,21 @@ fn emit_by(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions,wri
    }
    Ok(item)
 }
+/// The ID of a build: its page, and every file by its name and digest, in the order of the names.
+pub(crate) fn identity<'a>(template:&str,originals:bool,parts:impl Iterator<Item=(&'a str,[u8;32])>)->String{
+   let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());if originals{hash.update(b"originals");}hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
+   for (name,digest) in parts{hash.update(name.as_bytes());hash.update(&digest);}
+   hash.finalize().to_hex().as_str()[..20].to_string()
+}
+fn template_name(p:&Project)->&'static str{if p.ui.is_null(){"arcade.html"}else{"platform.html"}}
+/// The page around a game, before a build puts its ID and title in.
+pub(crate) fn template(p:&Project)->Result<String>{
+   Ok(fs::read_to_string(root().join("web").join(template_name(p)))?)
+}
+pub(crate) fn page(template:&str,build:&str,p:&Project)->String{
+   let title=p.game.name.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+   template.replace("{{APP}}",&format!("app-{build}")).replace("{{BUILD}}",build).replace("{{TITLE}}",&title)
+}
 pub fn export(p:&Project,dest:&Path)->Result<Value>{
    export_for(p,&std::env::current_dir()?,dest)
 }
@@ -351,7 +368,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    reuse.previous=if options.active(){None}else{previous};
    let portable=!p.ui.is_null();
    let planar=p.ui["plane"].is_object();
-   let template=String::from_utf8(files.remove(if portable{"platform.html"}else{"arcade.html"}).context("missing HTML template")?)?;
+   let template=String::from_utf8(files.remove(template_name(p)).context("missing HTML template")?)?;
    check_notices(files.get(NOTICES).with_context(||format!("missing web/{NOTICES}"))?)?;
    check_notice_link(&template,"{{APP}}",true)?;
    for file in ["arcade.html","platform.html"]{files.remove(file);}
@@ -430,11 +447,10 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       files.insert(name,page);
    }
 
-   let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());if options.originals{hash.update(b"originals");}hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
    let list:Vec<_>=files.iter().collect();
-   let digests=each(&list,|(_,data)|Ok(blake3::hash(data)))?;
-   for ((name,_),digest) in list.iter().zip(digests){hash.update(name.as_bytes());hash.update(digest.as_bytes());}
-   let id=hash.finalize().to_hex().as_str()[..20].to_string();
+   let digests=each(&list,|(_,data)|Ok(*blake3::hash(data).as_bytes()))?;
+   let id=identity(&template,options.originals,list.iter().map(|(name,_)|name.as_str()).zip(digests.iter().copied()));
+   *steps.parts.lock().expect("parts of a build")=Some(crate::live::Parts{coarse:!index.traced.coarse.is_empty(),digests});
    let folder=format!("app-{id}");
    fs::create_dir_all(dest)?;
    let marker=local(dest,"manifest.json")?;
@@ -481,8 +497,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       }else{deferred_bytes+=bytes}
       catalog.insert(name,item);
    }
-   let title=p.game.name.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
-   let html=template.replace("{{APP}}",&folder).replace("{{BUILD}}",&id).replace("{{TITLE}}",&title);
+   let html=page(&template,&id,p);
    let initial=html.as_bytes();
    let compressed=gz(initial)?;
    initial_bytes+=compressed.len()as u64;

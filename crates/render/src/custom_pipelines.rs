@@ -388,11 +388,11 @@ impl CustomProjectPlan {
                     }
                 }
                 if let Some(s) = shading {
-                    match crate::visual::Program::of(s.family as usize, false) {
+                    match crate::visual::Program::of(s.family as usize, false, false) {
                         crate::visual::Program::Deep => any_deep = true,
                         crate::visual::Program::Living => any_living = true,
                         crate::visual::Program::Hair => any_hair = true,
-                        crate::visual::Program::Plain => {
+                        crate::visual::Program::Plain | crate::visual::Program::Coat => {
                             let non_deferred = crate::visual::has_non_deferred_slab(s)
                                 || (s.family == world::shading::Family::Glass && s.weight > 0.0);
                             if non_deferred {

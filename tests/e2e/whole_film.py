@@ -86,6 +86,10 @@ class Studio:
         self.client, self.out, self.game, self.project, self.keys = client, out, game, project, 0
         # Python opens no longer path than 259 characters on Windows without the mark.
         self.files = Path("\\\\?\\" + str(project.resolve())) if os.name == "nt" else project
+        # Another seed is another film, so none of it is there from an earlier run.
+        self.seed = int(time.time()) % 1_000_000_000
+        # The folder of a worker that was killed stays for a day.
+        self.before = set(scratch(self))
         self.look = out / "look"
         self.look.mkdir(exist_ok=True)
 
@@ -102,7 +106,7 @@ class Studio:
         shot = shot or dict(tracks=dict(eye=path([-1.5, 2, 7], [1.5, 2, 7]), target=[0, 1.4, 0], focalMm=30))
         sequence = dict(version=1, title="Whole film", sensorMm=36, aspect=list(size), fps=[FPS, 1],
                         shots=[dict(id="one", range=[0, FPS * SECONDS], **shot)])
-        settings = dict(dict(preset="review", temporal=1, spatial=1, warmup=2, passes=[]), **more)
+        settings = dict(dict(preset="review", temporal=1, spatial=1, warmup=2, passes=[], samplingSeed=self.seed), **more)
         return self("film.plan", build=self.game["build"], recording=self.game["recording"], sequence=sequence, range=list(frames),
                     width=size[0], height=size[1], outputs=list(outputs), **settings)["id"]
 
@@ -279,8 +283,9 @@ def seams(s):
     whole = s.plan([a, c])
     s.render(whole)
     s.client.env["ENGINE_CINEMA_BROWSER_MIB"] = "36"
-    # The same plan has the same folder, so another seed for a second one.
-    many = s.plan([a, c], samplingSeed=json.loads((s.folder(whole) / "manifest.json").read_text())["samplingSeed"] or 7)
+    # The same plan has the same folder, so another seed for a second one. With one sample
+    # for each picture it changes nothing.
+    many = s.plan([a, c], samplingSeed=s.seed + 1)
     done = s.render(many)
     s.client.env.pop("ENGINE_CINEMA_BROWSER_MIB")
     print("browsers", done["profile"]["browserBatches"], flush=True)
@@ -327,7 +332,8 @@ def family(project):
 def scratch(s):
     """What works in progress keep in the project, without the notes of jobs."""
     folder = s.files / ".engine/work"
-    return sorted(f.name for f in folder.iterdir() if f.is_dir()) if folder.is_dir() else []
+    names = (f.name for f in folder.iterdir() if f.is_dir()) if folder.is_dir() else ()
+    return sorted(set(names) - getattr(s, "before", set()))
 
 
 def gone(pids, seconds=20):
@@ -404,7 +410,7 @@ def traps(s):
 
 
 def stopped(s):
-    """A film that is cancelled while it draws or encodes, and one whose worker dies."""
+    """A film that is cancelled while it draws, opens its next browser or encodes, and one whose worker dies."""
     movie = lambda form, wait: s("film.direct", build=s.game["build"], recording=s.game["recording"], camera="camera", duration=4,
                                  fps=FPS, resolution=[1280, 720], format=form, waitMs=wait)
     assert movie("mp4", 600_000)["ready"]
@@ -427,16 +433,24 @@ def stopped(s):
         assert not left and scratch(s) == [], (left, scratch(s))
         assert s.client("job.status", job=job)["state"] == "cancelled"
     long = s.plan([0, 96], size=(1280, 720), temporal=2)
-    for how in "cancel", "kill":
+    browsers = lambda pids: sum(name.lower().startswith("node") for name in pids.values())
+    for turn, how in enumerate(("cancel beside the next browser", "cancel", "kill"), 1):
+        if turn == 1:
+            # A browser is full after seven frames, so the next one opens at once.
+            s.client.env["ENGINE_CINEMA_BROWSER_MIB"] = "100"
         job = s("film.render", plan=long)["id"]
+        s.client.env.pop("ENGINE_CINEMA_BROWSER_MIB", None)
         until = time.monotonic() + 120
-        while (s.client("job.status", job=job).get("progress") or {}).get("completed", 0) < 3:
+        while (s.client("job.status", job=job).get("progress") or {}).get("completed", 0) < 3 * turn:
             assert time.monotonic() < until, s.client("job.status", job=job)
             time.sleep(.3)
         pids = family(s.project)
+        while turn == 1 and browsers(pids) < 2:
+            assert time.monotonic() < until and s.client("job.status", job=job)["state"] == "running", "no second browser"
+            pids = family(s.project)
         print(how, "with", sorted(pids.values()), scratch(s), flush=True)
         assert pids, "no worker found"
-        if how == "cancel":
+        if how != "kill":
             s("job.cancel", job=job)
         else:
             # Only the engine's own worker. The ones that it started have to notice.
@@ -445,7 +459,7 @@ def stopped(s):
         left = gone(pids)
         print("still there:", left, "and in the work folder:", scratch(s), flush=True)
         assert not left, left
-        if how == "cancel":
+        if how != "kill":
             assert scratch(s) == [], scratch(s)
             assert s.client("job.status", job=job)["state"] == "cancelled"
     # What was finished stays, and the job goes on from there under another worker.
