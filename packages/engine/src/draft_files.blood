@@ -1,0 +1,82 @@
+/// Drafts on the disk: `.engine/drafts/<build>/` with `app-<build>/world.json` and `manifest.json`, and
+/// a row in the database that names the revision and the digest of the manifest. A running game reads
+/// the files, and its other files from the build that the draft stands on.
+namespace engine
+
+pub fn draft_place(root: str, build_id: str) -> str {
+    "${root}/.engine/drafts/${build_id}"
+}
+
+/// Writes the drafts that the disk does not have yet, and deletes those that are no longer kept. The
+/// request that made a draft has failed if this fails: then the draft is gone here too.
+pub fn SqliteProjectStore.save_drafts(db: SqliteProjectStore, mut ds: DraftStore, now: u64) -> Result<(), EngineFault>
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    while !ds.unsaved.is_empty() {
+        let id = ds.unsaved[0u64].clone()
+        if db.save_draft(ds, id, now) is .Err(f) {
+            let _ = ds.rollback_draft(id)
+            return .Err(f)
+        }
+        let _ = ds.unsaved.remove(0u64) catch { _ => return .Ok(()) }
+    }
+    while !ds.dropped.is_empty() {
+        let id = ds.dropped[0u64].clone()
+        if !ds.drafts.contains(id) {
+            // Without its row nobody finds a draft. Files that something holds open stay behind.
+            let _ = run_sql(db.handle, "DELETE FROM development_drafts WHERE id=${sql_text(id)};\n")?
+            let _ = try std.sys.Fs.remove_tree(draft_place(db.root, id))
+        }
+        let _ = ds.dropped.remove(0u64) catch { _ => return .Ok(()) }
+    }
+    .Ok(())
+}
+
+/// The row comes last, so a draft that is known has its files.
+priv fn SqliteProjectStore.save_draft(db: SqliteProjectStore, ds: DraftStore, id: str, now: u64) -> Result<(), EngineFault>
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    // One that was made and is not kept any more needs no files.
+    let .Some(d) = ds.drafts.get_view(id) else { return .Ok(()) }
+    if !is_valid_build_id(d.build_id) { return .Err(EngineFault.new("invalid_build_id", "invalid build id")) }
+    let folder = draft_place(db.root, d.build_id)
+    let app = "${folder}/app-${d.build_id}"
+    std.sys.Fs.make_dir_all(app) catch { e => return .Err(cannot("create the folder", app, e)) }
+    let world_path = "${app}/${DRAFT_WORLD_FILE}"
+    std.sys.Fs.write(world_path, d.world_bytes) catch { e => return .Err(cannot("write", world_path, e)) }
+    let manifest_path = "${folder}/manifest.json"
+    std.sys.Fs.write(manifest_path, std.bytes.of_str(d.manifest_json)) catch { e => return .Err(cannot("write", manifest_path, e)) }
+    let _ = run_sql(db.handle, "INSERT OR REPLACE INTO development_drafts(id,revision,base,seal,created) VALUES(${sql_text(d.build_id)},${sql_text(d.revision)},${sql_text(d.base)},${sql_text(d.seal)},${now});\n")?
+    .Ok(())
+}
+
+/// Reads the drafts of the service before. One whose files are gone or changed is forgotten: a game
+/// that shows it gets a whole build with its next change.
+pub fn SqliteProjectStore.load_drafts(db: SqliteProjectStore, mut ds: DraftStore) -> Result<(), EngineFault>
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let lines = parse_nonempty_lines(run_sql(db.handle, "SELECT hex(id), hex(revision), hex(base), hex(seal) FROM development_drafts ORDER BY rowid;\n")?)
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() != 4u64 { continue }
+        let id = hex_decode_str(cols[0u64])?
+        if !is_valid_build_id(id) || ds.drafts.contains(id) { continue }
+        let seal = hex_decode_str(cols[3u64])?
+        let folder = draft_place(db.root, id)
+        let manifest_json = std.sys.Fs.read_text("${folder}/manifest.json") catch { _ => "" }
+        let world_bytes = std.sys.Fs.read("${folder}/app-${id}/${DRAFT_WORLD_FILE}") catch { _ => Vec.new<u8>() }
+        if world_bytes.is_empty() || pe_codec.sha256_str(manifest_json) != seal {
+            ds.dropped.push(id)
+            continue
+        }
+        ds.clock += 1u64
+        ds.order.push(id.clone())
+        let _ = ds.drafts.insert(id.clone(), DraftRecord {
+            build_id: id
+            revision: hex_decode_str(cols[1u64])?
+            base: hex_decode_str(cols[2u64])?
+            seal
+            created: ds.clock
+            manifest_json
+            world_bytes: move world_bytes
+        })
+    }
+    .Ok(())
+}
