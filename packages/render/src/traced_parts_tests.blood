@@ -1,0 +1,203 @@
+/// The choice of traced parts, their rows and the updates of these against what Rust prints at
+/// commit 01d63e8e for the same objects.
+namespace pe_render
+
+priv fn mix_in(mut h: u64, w: u32) { h = (h ^ w.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+
+priv fn mix_bits(mut h: u64, x: f32) { mix_in(mut h, std.f32.to_bits(x)) }
+
+priv const MIX_START: u64 = 0xcbf2_9ce4_8422_2325u64
+
+priv fn digest_of_surfaces(l: TraceLibrary) -> u64 {
+    let h = MIX_START
+    for m in 0u64..l.model_surfaces.len() {
+        for i in 0u64..l.model_surfaces[m].len() {
+            let s = l.model_surfaces[m][i]
+            mix_in(mut h, s.row)
+            mix_in(mut h, s.material_slot ?? 0xffff_ffffu32)
+            mix_in(mut h, s.emissive_slot ?? 0xffff_ffffu32)
+            for uv in s.uvs { for x in uv { mix_bits(mut h, x) } }
+            for v in [s.base_albedo, s.fallback_average, s.base_glow, s.fallback_emissive] { for x in [v.x, v.y, v.z] { mix_bits(mut h, x) } }
+            mix_in(mut h, if s.two_sided { 1u32 } else { 0u32 })
+        }
+    }
+    h
+}
+
+priv fn number_of(k: TraceTreeKind) -> u32 { match k { .Own => 0u32, .Still => 1u32, .Whole => 2u32, .Spare => 3u32 } }
+
+priv fn digest_of_parts(found: Vec<Vec<TracedPart>>) -> u64 {
+    let h = MIX_START
+    for r in 0u64..found.len() {
+        for k in 0u64..found[r].len() {
+            for on in found[r][k].traced { mix_in(mut h, if on { 1u32 } else { 0u32 }) }
+            for t in found[r][k].trees {
+                for w in [number_of(t.kind), t.slot, t.piece, t.sections, if t.active { 1u32 } else { 0u32 }] { mix_in(mut h, w) }
+            }
+            for c in found[r][k].cover { for t in c { mix_in(mut h, t.to_u32()) } }
+            for n in found[r][k].rest {
+                mix_in(mut h, n.node)
+                for x in n.rest.to_cols_array() { mix_bits(mut h, x) }
+                mix_in(mut h, if n.moved { 1u32 } else { 0u32 })
+            }
+            mix_in(mut h, if found[r][k].on_nodes { 1u32 } else { 0u32 })
+            for j in found[r][k].joints { for w in j { mix_in(mut h, w) } }
+        }
+    }
+    h
+}
+
+priv fn covered_by(blend: Option<TraceBlend>, opacity: Option<f32>, programmable: bool) -> Option<TraceCover> { .Some(TraceCover { blend, opacity, programmable }) }
+
+/// Fourteen objects of the models of the tests in `art`.
+priv fn test_roots() -> Vec<TraceRoot> {
+    let d = pe_math.Dice.new(5u32)
+    let roots: Vec<TraceRoot> = []
+    for r in 0u32..14u32 {
+        let place = art.test_stood(mut d, 40.0f32)
+        let parts: Vec<TracePart> = []
+        for _ in 0u64..(if r == 0u32 { 2u64 } else { 1u64 }) {
+            let local = art.test_stood(mut d, 1.0f32)
+            let finish = art.test_painted(mut d, .None, .None)
+            finish.repeat = 1.0f32
+            parts.push(TracePart {
+                slot: 1u64, imported: true, local, gi: true, section_mask: 0xffff_ffffu32, finish, emission: 0.0f32
+                override_layer: .None, covers: [], broken: false
+            })
+        }
+        roots.push(TraceRoot { tag: 2001u32 + r, visible: true, movable: false, breaks: false, controlled: false, direct: false, place, parts })
+    }
+    for k in 0u64..2u64 {
+        roots[0u64].parts[k].slot = 0u64
+        roots[0u64].parts[k].imported = false
+    }
+    roots[0u64].parts[1u64].override_layer = .Some(7u32)
+    roots[0u64].parts[1u64].finish.repeat = 1.5f32
+    roots[1u64].controlled = true
+    roots[1u64].direct = true
+    roots[1u64].movable = true
+    roots[2u64].parts[0u64].section_mask = 0xffff_fffbu32
+    roots[3u64].parts[0u64].override_layer = .Some(7u32)
+    roots[3u64].parts[0u64].covers = [
+        .None, covered_by(.None, .Some(0.5f32), false), covered_by(.Some(.Opaque), .None, true), .None, covered_by(.Some(.Masked), .None, false)
+    ]
+    roots[4u64].parts[0u64].slot = 2u64
+    roots[4u64].parts[0u64].emission = 2.0f32
+    for r in [5u64, 6u64, 7u64] {
+        roots[r].breaks = r != 7u64
+        roots[r].parts[0u64].slot = 3u64
+        roots[r].parts[0u64].broken = r != 7u64
+    }
+    roots[8u64].visible = false
+    roots[9u64].parts[0u64].gi = false
+    roots[10u64].parts[0u64].slot = 2u64
+    roots[10u64].parts[0u64].finish.color[3u64] = 0.5f32
+    roots[11u64].parts[0u64].broken = true
+    roots[12u64].parts[0u64].slot = 4u64
+    roots[13u64].parts[0u64].slot = 2u64
+    roots[13u64].parts[0u64].finish.repeat = 1.25f32
+    roots[13u64].controlled = true
+    roots[13u64].movable = true
+    roots[13u64].parts[0u64].covers = [covered_by(.Some(.Translucent), .None, true)]
+    roots
+}
+
+priv fn test_maps(mut d: pe_math.Dice) -> SurfaceAlbedoCache {
+    let cache = SurfaceAlbedoCache.new()
+    for (slot, edge) in [(3u32, 16u32), (5u32, 64u32), (7u32, 8u32)] {
+        let rgba: Vec<u8> = []
+        for _ in 0u32..edge * edge * 4u32 { rgba.push((d.next_u32() & 255u32).to_u8()) }
+        assert cache.insert_rgba(slot, edge, rgba)
+    }
+    cache
+}
+
+/// What Rust prints for a budget: the rows, the number of models, instances and refused triangles,
+/// and digests.
+priv struct Printed {
+    budget: u64
+    counts: [u64; 4]
+    parts: u64
+    rows: u64
+    row_digest: u64
+    surfaces: u64
+    /// For each round the rows of the tree of instances, and the digests of these and of all
+    rounds: Vec<(u32, u64, u64)>
+    slots: Vec<u32>
+    slot_digest: u64
+    textured: u64
+    painted: u64
+    map_digest: u64
+}
+
+priv fn compared(p: Printed) {
+    let (models, g, cooked) = art.test_ray_models()
+    let (l, found) = trace_parts(test_roots(), models, cooked, g, p.budget)
+    assert [l.rows, l.models.len(), l.instances.len(), l.refused] == p.counts
+    assert digest_of_parts(found) == p.parts
+    let land = scenery_library(art.test_hills(), art.RayCooked.none(), 1000u64)
+    let base = 8192u32
+    let m = assemble_trace([land, l], base)
+    assert m.rows.len() == p.rows && art.test_rows_digest(m.rows) == p.row_digest
+    assert digest_of_surfaces(l) == p.surfaces
+    let d = pe_math.Dice.new(1234u32)
+    for round in 0u64..p.rounds.len() {
+        let updates: Vec<TraceUpdate> = []
+        for slot in 0u64..l.instances.len() {
+            let pick = d.next_u32()
+            if !l.instances[slot].dynamic || pick % 3u32 == 0u32 { continue }
+            let world = art.test_stood(mut d, 30.0f32)
+            let tint = pe_math.vec3(d.unit(), d.unit(), d.unit())
+            let emission = d.f(0.0f32, 4.0f32)
+            // In every other round what shows only moves.
+            let active = if round % 2u64 == 1u64 { m.placed[m.visual_offset + slot].active } else { pick % 5u32 != 0u32 }
+            updates.push(TraceUpdate { slot: slot.to_u32(), world, tint, emission, active })
+        }
+        let (tree, top, all) = p.rounds[round]
+        assert m.refit_instances(base, updates) == !updates.is_empty()
+        assert m.tree == tree && art.test_rows_digest(m.rows) == all
+        assert updates.is_empty() || art.test_rows_digest(m.tree_rows()) == top
+    }
+    let maps = test_maps(mut d)
+    assert m.apply_albedo_slots(maps, [5u32]) == p.slots
+    assert art.test_rows_digest(m.model_rows) == p.slot_digest && m.textured_triangles == p.textured
+    assert m.apply_albedo_cache(maps) == p.painted && m.textured_triangles == p.textured
+    assert art.test_rows_digest(m.rows) == p.map_digest
+}
+
+test "parts, their rows and their updates match Rust's" {
+    compared(Printed {
+        budget: 40_000u64, counts: [2978u64, 21u64, 29u64, 0u64], parts: 0xda84_f9b1_da87_84dfu64
+        rows: 3118u64, row_digest: 0x1225_c8fb_0fc5_63ebu64, surfaces: 0x4171_ddc4_2846_e7eeu64
+        rounds: [
+            (91u32, 333748859005902990u64, 0xa8d0_c938_ee74_a2eau64), (91u32, 12399971571950830445u64, 0xeed7_c676_5d11_f381u64)
+            (95u32, 14031967729862357879u64, 0xac98_8160_737f_13bu64), (95u32, 6656445441148077575u64, 0xf677_847c_2882_c8bu64)
+            (103u32, 15101072834044961149u64, 0xeb99_7293_fc1d_dbd1u64), (103u32, 2632399193294341057u64, 0x37c3_b208_d574_9abdu64)
+        ]
+        slots: [1u32, 3u32, 4u32, 5u32, 11u32, 12u32, 13u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32]
+        slot_digest: 0xe1f0_4e4e_f96b_da6bu64, textured: 1482u64, painted: 294u64, map_digest: 0x96bb_4766_d1fa_49eu64
+    })
+}
+
+test "parts that find no room match Rust's" {
+    compared(Printed {
+        budget: 700u64, counts: [688u64, 12u64, 14u64, 1233u64], parts: 0x962e_6e8e_4b39_14a1u64
+        rows: 828u64, row_digest: 0xa577_1902_36d6_73cau64, surfaces: 0x1f1a_a387_fb9d_a0eau64
+        rounds: [
+            (43u32, 4794971827537503364u64, 0xad09_6eba_7fe0_0b39u64), (43u32, 10726691415493963598u64, 0x522a_841a_2cab_d9b3u64)
+            (51u32, 4523436700856724558u64, 0x5d08_2d9c_697b_91b3u64), (51u32, 7665963014072389048u64, 0x2bb2_d257_eaa2_831du64)
+            (43u32, 3274774030715532633u64, 0x211e_5293_d65c_4bbdu64), (43u32, 8255340236993323124u64, 0x14f9_0d4c_2ba4_bff8u64)
+        ]
+        slots: [1u32, 3u32, 4u32, 5u32, 11u32], slot_digest: 0xb540_c037_d8aa_63bcu64, textured: 277u64, painted: 215u64
+        map_digest: 0x6274_36d2_05f1_a775u64
+    })
+}
+
+test "without room for parts only the scenery is traced" {
+    compared(Printed {
+        budget: 0u64, counts: [0u64; 4], parts: 0xf9e0_de6d_6477_a626u64
+        rows: 140u64, row_digest: 0x2276_3666_f0ee_df75u64, surfaces: MIX_START
+        rounds: [(3u32, 0u64, 0x2276_3666_f0ee_df75u64)], slots: [], slot_digest: 0x26fb_7d84_89f8_6957u64, textured: 0u64, painted: 0u64
+        map_digest: 0x2276_3666_f0ee_df75u64
+    })
+}

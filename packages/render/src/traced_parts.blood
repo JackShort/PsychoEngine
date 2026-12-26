@@ -1,0 +1,517 @@
+/// Which parts of the placed models rays meet as triangles. Port of
+/// `crates/render/src/visual_traced.rs`.
+///
+/// Rigid opaque parts share the tree of their model and only their places change. Parts that bend,
+/// sway in the wind, are hair or let light through stay with their boxes. The boxes of the others
+/// stay in the tree of boxes too, for lamps and for a card without room, and are marked as covered
+/// while the triangles show.
+///
+/// The parts come in as `TraceRoot` and `TracePart`, which hold what rays read of the roots and
+/// parts of the visuals.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+/// How a material says that its pieces blend, whatever the model came with.
+@derive(Copy, Eq, Show)
+pub enum TraceBlend {
+    Opaque
+    Masked
+    Translucent
+}
+
+/// What rays read of a material laid over one piece.
+@derive(Copy, Eq, Show)
+pub struct TraceCover {
+    pub blend: Option<TraceBlend>
+    pub opacity: Option<f32>
+    /// Whether a program of its own draws it
+    pub programmable: bool
+}
+
+/// Whether light passes, as far as the cover tells. The opacity of a program that blends is known
+/// only for each pixel, so it stops no light and returns none.
+priv fn TraceCover.clear(c: TraceCover) -> bool { c.programmable && c.blend == .Some(.Translucent) || (c.opacity ?? 1.0f32) < 1.0f32 }
+
+/// What rays read of a placed part.
+pub struct TracePart {
+    /// The place of its model in the catalog
+    pub slot: u64
+    pub imported: bool
+    pub local: pe_math.Mat4
+    pub gi: bool
+    /// Which of the first 32 pieces show
+    pub section_mask: u32
+    pub finish: art.RayFinish
+    pub emission: f32
+    /// The layer of a texture that lies over its own
+    pub override_layer: Option<u32>
+    /// For each piece the material laid over it
+    pub covers: Vec<Option<TraceCover>>
+    /// Whether it shows the pieces of a broken model
+    pub broken: bool
+}
+
+/// What rays read of an object with its parts.
+pub struct TraceRoot {
+    pub tag: u32
+    pub visible: bool
+    pub movable: bool
+    /// Whether it shows the pieces of a broken model once it breaks
+    pub breaks: bool
+    /// Whether a game can pose it, and whether by its own name
+    pub controlled: bool
+    pub direct: bool
+    pub place: pe_math.Mat4
+    pub parts: Vec<TracePart>
+}
+
+/// What a tree of a part holds. See `art.RayShares`.
+@derive(Copy, Eq, Show)
+pub enum TraceTreeKind {
+    /// The pieces of one node, or of a model without nodes
+    Own
+    /// Those of all nodes that no clip moves, at rest
+    Still
+    /// Those of all nodes, for while every one is at rest
+    Whole
+    /// Those of one of these nodes, for while a game poses any of them
+    Spare
+}
+
+/// Whether it holds several nodes at rest, and so lies where the model is.
+pub fn TraceTreeKind.shared(k: TraceTreeKind) -> bool { k == .Still || k == .Whole }
+
+/// A tree of a part in the traced scene.
+@derive(Copy, Eq, Show)
+pub struct TracedTree {
+    pub kind: TraceTreeKind
+    /// Its instance in the library, and the first of its pieces
+    pub slot: u32
+    pub piece: u32
+    /// Those of its pieces that a section mask can hide
+    pub sections: u32
+    /// Whether rays meet it in this frame
+    pub active: bool
+}
+
+/// A node of a shared tree: where the tree has it, and whether clips move it.
+@derive(Copy, Eq, Show)
+pub struct TracedRest {
+    pub node: u32
+    pub rest: pe_math.Mat4
+    pub moved: bool
+}
+
+/// The place of no tree in `TracedPart.cover`.
+pub const NO_TREE: u16 = 0xffffu16
+
+/// How a part is traced.
+pub struct TracedPart {
+    /// For each piece whether a tree has it
+    pub traced: Vec<bool>
+    pub trees: Vec<TracedTree>
+    /// For each piece the two shared trees and the one of its node, as places in `trees`
+    pub cover: Vec<[u16; 3]>
+    pub rest: Vec<TracedRest>
+    /// Whether nodes place its trees
+    pub on_nodes: bool
+    /// For each joint of a broken model its number and its instance in the library
+    pub joints: Vec<[u32; 2]>
+}
+
+/// Whether a tree that shows holds a piece.
+pub fn TracedPart.covers(p: TracedPart, piece: u64) -> bool {
+    for t in p.cover[piece] { if t.to_u64() < p.trees.len() && p.trees[t.to_u64()].active { return true } }
+    false
+}
+
+/// Whether a material lets no light through once the part and its cover have changed it.
+priv fn TracePart.stops_light(p: TracePart, own: art.RayFinish, cover: Option<TraceCover>) -> bool {
+    let f = if p.imported { own } else { p.finish }
+    if !(p.override_layer is .None) { f.cutoff = p.finish.cutoff }
+    if cover is .Some(c) {
+        if c.clear() { return false }
+        if c.blend is .Some(blend) {
+            f.blend = blend == .Translucent
+            if blend == .Masked { f.cutoff = pe_math.f32_max(f.cutoff, 0.001f32) }
+        }
+    }
+    let shading = p.finish.shading ?? f.shading ?? world.Shading.default()
+    f.opaque(shading) && (!p.imported || f.color[3u64] >= 1.0f32)
+}
+
+priv fn TracePart.cover_of(p: TracePart, piece: u64) -> Option<TraceCover> { if piece < p.covers.len() { p.covers[piece] } else { .None } }
+
+/// Whether the triangles of a piece can stand for it.
+pub fn TracePart.traceable(p: TracePart, piece: u64, own: art.RayPiece) -> bool {
+    own.rigid() && p.stops_light(own.coarse_material(), p.cover_of(piece))
+}
+
+/// The same for a piece of a broken model, which moves with its joint.
+pub fn TracePart.traceable_joint(p: TracePart, piece: u64, own: art.RayPiece) -> bool {
+    !own.morphed && !own.hair && !own.material.wind && p.stops_light(own.material, p.cover_of(piece))
+}
+
+/// The tint of an instance. The triangles of a shape have the colour of its vertices alone.
+pub fn TracePart.tint(p: TracePart, state: pe_math.Vec3) -> pe_math.Vec3 {
+    let base = pe_math.vec3(p.finish.color[0u64], p.finish.color[1u64], p.finish.color[2u64]).mul(state)
+    let dull = 1.0f32 - p.finish.metallic * 0.25f32
+    if p.imported { base } else if p.override_layer is .None { base.mul(pe_math.Vec3.from_array(p.finish.average)).scale(dull) } else { base.scale(dull) }
+}
+
+/// Most joints of a broken model that are traced, those with the largest boxes.
+priv const TRACED_JOINTS: u64 = 256u64
+/// Half the surface of the box of the smallest one, in square metres.
+priv const TRACED_JOINT_AREA: f32 = 0.08f32
+/// Most triangles of one joint.
+priv const TRACED_JOINT_TRIANGLES: u64 = 256u64
+
+/// What the triangles of a piece have in common.
+@derive(Copy)
+priv struct PieceLook {
+    material: Option<u32>
+    emissive: Option<u32>
+    factor: pe_math.Vec3
+    average: pe_math.Vec3
+    glow: pe_math.Vec3
+    glow_average: pe_math.Vec3
+    repeat: f32
+    /// Whether the vertex colours choose between layers, whose means they carry
+    layers: bool
+}
+
+priv fn TracePart.look_of(p: TracePart, m: art.RayFinish) -> PieceLook {
+    let one = pe_math.Vec3.one()
+    let average = if p.override_layer is .None { one } else { pe_math.Vec3.from_array(p.finish.average) }
+    let shape = PieceLook {
+        material: p.override_layer, emissive: .None, factor: one, average, glow: pe_math.Vec3.zero(), glow_average: one
+        repeat: p.finish.repeat, layers: false
+    }
+    if !p.imported { return shape }
+    let color = pe_math.vec3(m.color[0u64], m.color[1u64], m.color[2u64])
+    let own = p.override_layer is .None
+    let layers = own && !(m.vertex_layers is .None)
+    PieceLook {
+        material: if own { m.texture } else { p.override_layer }
+        emissive: m.emissive_map
+        factor: if own { color.scale(1.0f32 - m.metallic * 0.25f32) } else { color.scale(0.75f32) }
+        average: if !own { average } else if layers { one } else { pe_math.Vec3.from_array(m.average) }
+        glow: pe_math.Vec3.from_array(m.glow)
+        glow_average: pe_math.Vec3.from_array(m.emissive_average ?? [1.0f32; 3])
+        repeat: p.finish.repeat * m.repeat
+        layers
+    }
+}
+
+/// The mean of three vertex colours.
+@inline priv fn corner_color(m: art.RayFinish, layers: bool, stream: art.VisualStream, v: [u64; 3]) -> pe_math.Vec3 {
+    let sum = pe_math.Vec3.zero()
+    for i in v {
+        let c = stream.vertices[i].color
+        sum = sum.add(if layers { m.at_vertex(c) } else { art.ray_vertex_color(c) })
+    }
+    sum.div(pe_math.Vec3.splat(3.0f32))
+}
+
+@inline priv fn PieceLook.surface(l: PieceLook, row: u64, color: pe_math.Vec3, stream: art.VisualStream, v: [u64; 3], two_sided: bool) -> TraceSurface {
+    let (a, b, c) = (stream.vertices[v[0u64]].uv, stream.vertices[v[1u64]].uv, stream.vertices[v[2u64]].uv)
+    TraceSurface {
+        row: row.to_u32(), material_slot: l.material, emissive_slot: l.emissive
+        uvs: [
+            [a[0u64] * l.repeat, a[1u64] * l.repeat]
+            [b[0u64] * l.repeat, b[1u64] * l.repeat]
+            [c[0u64] * l.repeat, c[1u64] * l.repeat]
+        ]
+        base_albedo: color.mul(l.factor), fallback_average: l.average, base_glow: l.glow, fallback_emissive: l.glow_average, two_sided
+    }
+}
+
+/// The surfaces of the triangles that `art.model_rays` makes. A layer over the part gives them its
+/// own mean colour.
+priv fn TracePart.surfaces(
+    p: TracePart, model: art.RaySource, stream: art.VisualStream, pieces: [bool], coarse: Option<view art.RayCoarse>, mut triangles: Vec<art.RayTriangle>,
+) -> Vec<TraceSurface> {
+    let out = Vec.with_capacity<TraceSurface>(triangles.len())
+    for k in 0u64..model.pieces.len() {
+        if !pieces[k] { continue }
+        let .Some(run) = model.run(k, stream, coarse) else { continue }
+        let m = model.pieces[k].coarse_material()
+        let look = p.look_of(m)
+        for t in 0u64..run.triangles() {
+            let v = run.corners(stream, t)
+            let at = out.len()
+            let s = look.surface(at, corner_color(m, look.layers, stream, v), stream, v, triangles[at].two_sided)
+            if !(p.override_layer is .None) {
+                triangles[at].albedo = s.base_albedo.mul(s.fallback_average)
+                triangles[at].emission = art.ray_emission(s.base_glow.mul(s.fallback_emissive), triangles[at].albedo)
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The triangles of one joint of a broken model.
+priv struct JointRays { joint: u32, triangles: Vec<art.RayTriangle>, surfaces: Vec<TraceSurface>, bounds: art.RayBox }
+
+/// The triangles of the chosen pieces by the joint that carries them, in the order of the joints.
+priv fn TracePart.joints(p: TracePart, model: art.RaySource, stream: art.VisualStream, pieces: [bool], coarse: Option<view art.RayCoarse>) -> Vec<JointRays> {
+    let out: Vec<JointRays> = []
+    let known: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    for k in 0u64..model.pieces.len() {
+        if !pieces[k] { continue }
+        let .Some(run) = model.run(k, stream, coarse) else { continue }
+        let m = model.pieces[k].material
+        let look = p.look_of(m)
+        // The mean of the map counts, whatever the vertex colours mean.
+        if p.imported && p.override_layer is .None { look.average = pe_math.Vec3.from_array(m.average) }
+        for t in 0u64..run.triangles() {
+            let v = run.corners(stream, t)
+            let a = pe_math.Vec3.from_array(stream.vertices[v[0u64]].pos)
+            let b = pe_math.Vec3.from_array(stream.vertices[v[1u64]].pos)
+            let c = pe_math.Vec3.from_array(stream.vertices[v[2u64]].pos)
+            if b.sub(a).cross(c.sub(a)).length_squared() <= 1e-14f32 { continue }
+            let normal = pe_math.Vec3.zero()
+            for i in v {
+                let n = stream.vertices[i].normal
+                normal = normal.add(pe_math.vec3(n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32()))
+            }
+            let joint = stream.vertices[v[0u64]].joints[0u64].to_u32()
+            let place = known.ensure(joint, out.len())
+            let at = known.values_view()[place]
+            if at == out.len() { out.push(JointRays { joint, triangles: [], surfaces: [], bounds: art.RayBox.empty() }) }
+            let s = look.surface(out[at].triangles.len(), corner_color(m, false, stream, v), stream, v, false)
+            let albedo = s.base_albedo.mul(s.fallback_average)
+            let emission = art.ray_emission(s.base_glow.mul(s.fallback_emissive), albedo)
+            let found = art.RayTriangle { points: [a, b, c], albedo, emission, two_sided: false }.facing(normal)
+            out[at].bounds = out[at].bounds.union(found.bounds())
+            out[at].triangles.push(found)
+            out[at].surfaces.push(s)
+        }
+    }
+    out.sort_unstable_by(|a, b| a.joint.cmp(b.joint))
+    out
+}
+
+/// The surfaces of what is left of a model that was thinned out.
+priv fn kept_surfaces(surfaces: [TraceSurface], from: [u32]) -> Vec<TraceSurface> {
+    let out = Vec.with_capacity<TraceSurface>(from.len())
+    for i in 0u64..from.len() {
+        let s = surfaces[from[i].to_u64()]
+        s.row = i.to_u32()
+        out.push(s)
+    }
+    out
+}
+
+/// A tree that a part would like to have.
+priv struct TraceWish {
+    root: u64
+    part: u64
+    pieces: Vec<bool>
+    world: pe_math.Mat4
+    score: f32
+    kind: TraceTreeKind
+}
+
+/// The whole trees take the room that the others leave, then the spare ones.
+priv fn TraceTreeKind.turn(k: TraceTreeKind) -> u64 { match k { .Own => 0u64, .Still => 0u64, .Whole => 1u64, .Spare => 2u64 } }
+
+/// Large and near surfaces first, and those that give light before others.
+priv fn wish_score(model: art.RaySource, part: TracePart, pieces: [bool], world: pe_math.Mat4) -> f32 {
+    let bounds = art.RayBox.empty()
+    let shines = part.emission > 0.0f32
+    for i in 0u64..model.pieces.len() {
+        if !pieces[i] { continue }
+        let p = model.pieces[i]
+        bounds = bounds.union(art.RayBox { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }.transform(world))
+        shines = shines || part.imported && pe_math.Vec3.from_array(p.material.glow).max_element() > 0.0f32
+    }
+    let area = bounds.area()
+    let away = if bounds.valid() { bounds.center().length() } else { 0.0f32 }
+    let score = if std.f32.is_finite(area) && std.f32.is_finite(away) { area / (1.0f32 + away * 0.02f32) } else { 0.0f32 }
+    if shines { score * 4.0f32 } else { score }
+}
+
+/// What parts have to agree in to share a tree: the model, what lies over it and the pieces.
+priv fn TracePart.tree_key(p: TracePart, pieces: [bool]) -> Vec<u32> {
+    let repeats = !(p.override_layer is .None) || p.imported && std.f32.abs(p.finish.repeat - 1.0f32) > 1e-6f32
+    let layer = p.override_layer ?? 0u32
+    let key: Vec<u32> = [
+        p.slot.to_u32(), if p.imported { 1u32 } else { 0u32 }, if p.override_layer is .None { 0u32 } else { 1u32 }, layer
+        std.f32.to_bits(if repeats { p.finish.repeat } else { 1.0f32 })
+    ]
+    for i in 0u64..pieces.len() {
+        if i % 32u64 == 0u64 { key.push(0u32) }
+        if pieces[i] { key[5u64 + i / 32u64] |= 1u32 << (i % 32u64).to_u32() }
+    }
+    key
+}
+
+/// Finds the trees of all parts that can be traced and places them within `budget` rows, the more
+/// important ones first. Returns the library and, for each root and part, how it is traced.
+pub fn trace_parts(
+    roots: [TraceRoot], models: [art.RaySource], cooked: art.RayCooked, stream: art.VisualStream, budget: u64,
+) -> (TraceLibrary, Vec<Vec<TracedPart>>) {
+    let l = TraceLibrary.new(budget)
+    let found: Vec<Vec<TracedPart>> = []
+    let wishes: Vec<TraceWish> = []
+    let breaks: Vec<TraceWish> = []
+    for r in 0u64..roots.len() {
+        let row: Vec<TracedPart> = []
+        for k in 0u64..roots[r].parts.len() {
+            row.push(plan_part(roots[r], r, k, models[roots[r].parts[k].slot], budget, mut wishes, mut breaks))
+        }
+        found.push(row)
+    }
+    // Equal ones stay in the order of the roots and parts.
+    wishes.sort_by(|a, b| {
+        let turn = a.kind.turn().cmp(b.kind.turn())
+        if turn == .Equal { art.total_order(b.score).cmp(art.total_order(a.score)) } else { turn }
+    })
+    let trees: std.Map<Vec<u32>, Option<u32>> = std.Map.new<Vec<u32>, Option<u32>>()
+    for w in wishes {
+        let part = roots[w.root].parts[w.part]
+        let model = models[part.slot]
+        let key = part.tree_key(w.pieces)
+        let tree = match trees.lookup(key) {
+            .Some(known) => known
+            .None => {
+                let made = part.make_tree(mut l, model, cooked, stream, w.pieces)
+                trees.insert(key, made)
+                made
+            }
+        }
+        let .Some(tree) = tree else { continue }
+        place_wish(mut l, mut found[w.root][w.part], roots[w.root], part, w, tree)
+    }
+    // Broken models wait with instances that nothing meets, which cost no ray until they break.
+    let joints: std.Map<Vec<u32>, Vec<[u32; 2]>> = std.Map.new<Vec<u32>, Vec<[u32; 2]>>()
+    for w in breaks {
+        let part = roots[w.root].parts[w.part]
+        let key = part.tree_key(w.pieces)
+        if !joints.contains(key) {
+            let made = part.make_joints(mut l, models[part.slot], cooked, stream, w.pieces)
+            joints.insert(key.clone(), made)
+        }
+        for t in joints.lookup(key) ?? [] {
+            let i = TraceInstance {
+                model: t[1u64], world: w.world, tint: part.tint(pe_math.Vec3.one()), emission: part.emission
+                tag: roots[w.root].tag, dynamic: true, active: false
+            }
+            if l.place(i) is .Some(slot) { found[w.root][w.part].joints.push([t[0u64], slot]) }
+        }
+        if !found[w.root][w.part].joints.is_empty() { found[w.root][w.part].traced = w.pieces.clone() }
+    }
+    (l, found)
+}
+
+/// Whether and how a part can be traced, and the trees that it would like to have.
+priv fn plan_part(
+    root: TraceRoot, r: u64, k: u64, model: art.RaySource, budget: u64, mut wishes: Vec<TraceWish>, mut breaks: Vec<TraceWish>,
+) -> TracedPart {
+    let n = model.pieces.len()
+    let out = TracedPart {
+        traced: Vec.filled<bool>(n, false), trees: [], cover: Vec.filled<[u16; 3]>(n, [NO_TREE; 3]), rest: [], on_nodes: false, joints: []
+    }
+    let reachable = root.visible || root.direct || root.breaks
+    if budget == 0u64 || !reachable || !root.parts[k].gi || root.parts[k].finish.color[3u64] < 1.0f32 { return out }
+    let world = root.place.mul_mat4(root.parts[k].local)
+    let joints = root.parts[k].broken && model.skinned
+    // The pieces on a node follow it. The first frame says where it is.
+    out.on_nodes = !joints && model.rigged
+    if !joints && (model.skinned || out.on_nodes && root.parts[k].broken) { return out }
+    let pieces: Vec<bool> = [
+        if joints { root.parts[k].traceable_joint(i, model.pieces[i]) } else { root.parts[k].traceable(i, model.pieces[i]) }
+        for i in 0u64..n
+    ]
+    if !pieces.contains(true) { return out }
+    if joints {
+        breaks.push(TraceWish { root: r, part: k, pieces, world, score: 0.0f32, kind: .Own })
+        return out
+    }
+    let shares = art.RayShares.new(model, pieces, root.parts[k].section_mask)
+    if shares.whole is .Some(all) { out.rest = rest_of(model, all) } else if shares.still is .Some(some) { out.rest = rest_of(model, some) }
+    if shares.whole is .Some(all) { wish(mut wishes, root.parts[k], model, r, k, all, world, .Whole) }
+    if shares.still is .Some(some) { wish(mut wishes, root.parts[k], model, r, k, some, world, .Still) }
+    for own in shares.own { wish(mut wishes, root.parts[k], model, r, k, own, world, .Own) }
+    // Without a controller nothing but a clip poses the model.
+    if root.controlled { for spare in shares.spare { wish(mut wishes, root.parts[k], model, r, k, spare, world, .Spare) } }
+    out
+}
+
+priv fn wish(
+    mut wishes: Vec<TraceWish>, part: TracePart, model: art.RaySource, root: u64, k: u64, pieces: Vec<bool>, world: pe_math.Mat4, kind: TraceTreeKind,
+) {
+    wishes.push(TraceWish { root, part: k, pieces: pieces.clone(), world, score: wish_score(model, part, pieces, world), kind })
+}
+
+/// The nodes of the pieces of a shared tree, in order.
+priv fn rest_of(model: art.RaySource, pieces: [bool]) -> Vec<TracedRest> {
+    let out: Vec<TracedRest> = []
+    for node in 0u64..model.rest.len() {
+        let held = false
+        for i in 0u64..pieces.len() { held = held || pieces[i] && model.pieces[i].node == .Some(node.to_u32()) }
+        if held { out.push(TracedRest { node: node.to_u32(), rest: model.rest[node], moved: model.moved[node] }) }
+    }
+    out
+}
+
+/// Makes the tree of a model for the chosen pieces, thinned out if it is too large.
+priv fn TracePart.make_tree(
+    p: TracePart, mut l: TraceLibrary, model: art.RaySource, cooked: art.RayCooked, stream: art.VisualStream, pieces: [bool],
+) -> Option<u32> {
+    let coarse: Option<view art.RayCoarse> = if cooked.coarse_of(p.slot) is .Some(at) { .Some(cooked.coarse[at]) } else { .None }
+    let plan: Option<view art.RayPlan> = if cooked.model_of(p.slot, p.imported, pieces) is .Some(at) { .Some(cooked.models[at].plan) } else { .None }
+    let triangles = art.model_rays(model, stream, pieces, p.imported, coarse)
+    let surfaces = p.surfaces(model, stream, pieces, coarse, mut triangles)
+    if triangles.len() <= art.RAY_MODEL_TRIANGLES { return l.model(triangles, surfaces, plan) }
+    let less = art.thin_rays(triangles, art.RAY_COARSE_TRIANGLES)
+    l.model(less.triangles, kept_surfaces(surfaces, less.from), plan)
+}
+
+/// Makes the trees of the largest joints of a broken model. Returns each joint with its tree.
+priv fn TracePart.make_joints(
+    p: TracePart, mut l: TraceLibrary, model: art.RaySource, cooked: art.RayCooked, stream: art.VisualStream, pieces: [bool],
+) -> Vec<[u32; 2]> {
+    let coarse: Option<view art.RayCoarse> = if cooked.coarse_of(p.slot) is .Some(at) { .Some(cooked.coarse[at]) } else { .None }
+    let all = p.joints(model, stream, pieces, coarse)
+    all.retain(|j| j.bounds.area() >= TRACED_JOINT_AREA)
+    // Equal ones stay in the order of the joints.
+    all.sort_by(|a, b| art.total_order(b.bounds.area()).cmp(art.total_order(a.bounds.area())))
+    all.truncate(TRACED_JOINTS)
+    let out: Vec<[u32; 2]> = []
+    for j in all {
+        let tree = if j.triangles.len() > TRACED_JOINT_TRIANGLES {
+            let less = art.thin_rays(j.triangles, TRACED_JOINT_TRIANGLES)
+            l.model(less.triangles, kept_surfaces(j.surfaces, less.from), .None)
+        } else {
+            l.model(j.triangles, j.surfaces, .None)
+        }
+        if tree is .Some(tree) { out.push([j.joint, tree]) }
+    }
+    out
+}
+
+/// Places a tree for the part that wished for it, if there is room.
+priv fn place_wish(mut l: TraceLibrary, mut found: TracedPart, root: TraceRoot, part: TracePart, w: TraceWish, tree: u32) {
+    let sections = 0u32
+    for i in 0u64..std.num.min(w.pieces.len(), 32u64) { if w.pieces[i] { sections |= 1u32 << i.to_u32() } }
+    // The first frame says where a node is.
+    let active = root.visible && !found.on_nodes && part.section_mask & sections == sections
+    let i = TraceInstance {
+        model: tree, world: w.world, tint: part.tint(pe_math.Vec3.one()), emission: part.emission, tag: root.tag
+        dynamic: root.movable || root.breaks || found.on_nodes, active
+    }
+    let .Some(slot) = l.place(i) else { return }
+    let .Some(piece) = w.pieces.find_index(|on| on) else { return }
+    let number = found.trees.len().to_u16()
+    let column = match w.kind { .Whole => 0u64, .Still => 1u64, .Own => 2u64, .Spare => 2u64 }
+    found.trees.push(TracedTree { kind: w.kind, slot, piece: piece.to_u32(), sections, active })
+    for i in 0u64..w.pieces.len() {
+        if !w.pieces[i] { continue }
+        found.traced[i] = true
+        found.cover[i][column] = number
+    }
+}
