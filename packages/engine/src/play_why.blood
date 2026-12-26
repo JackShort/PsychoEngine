@@ -1,0 +1,214 @@
+/// `play.why`: why an actor of a running game stands still, falls or hits something at this tick
+/// (`crates/engine/src/audit.rs::play_why`). It reads what the last tick left and changes nothing.
+namespace engine
+
+/// How many contacts the summary names. The answer has them all.
+priv const TOLD_CONTACTS: u64 = 4u64
+
+/// How many places a request may look at
+priv const MOST_TARGETS: u64 = 256u64
+
+/// What was found so far: sentences, and whatever is in the way
+priv struct WhyFound {
+    summary: Vec<str>
+    blockers: Vec<str>
+}
+
+priv fn push_rows(mut jb: JsonOut, rows: Vec<str>) {
+    jb.push_byte(91u8)
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(rows[i])
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn push_text_or_null(mut jb: JsonOut, s: Option<str>) {
+    match s { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
+}
+
+fn explain_actor<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, args: std.json.Value) -> Result<str, EngineFault> {
+    let id = j_req_str(args, "id")?
+    let _ = j_opt_u64(args, "history", 4u64)?
+    let play = run.state.play
+    let (has_body, at) = play.physics.find_body(id)
+    if !has_body && !play.poses.contains(id) { return .Err(audit_fault("there is no actor '${id}'")) }
+
+    let found = WhyFound { summary: Vec.new<str>(), blockers: Vec.new<str>() }
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"tick\":"); jb.push_u64(run.state.tick.to_u64())
+    jb.push_raw(",\"id\":"); jb.push_str(id)
+    jb.push_raw(",\"physics\":")
+    if has_body { found.tell_body(play.physics.entries[at], mut jb) } else { found.tell_place(play, id, mut jb) }
+    jb.push_raw(",\"contacts\":")
+    push_rows(mut jb, found.tell_contacts(play.physics, id))
+    let seen = found.look_at_targets(play, id, args)?
+    // Nobody walks or decides on behalf of a script yet
+    jb.push_raw(",\"navigation\":null,\"npc\":null,\"blockers\":")
+    push_rows(mut jb, found.blockers)
+    if !seen.is_empty() {
+        jb.push_raw(",\"targetProbes\":")
+        push_rows(mut jb, seen)
+    }
+    jb.push_raw(",\"summary\":")
+    jb.push_str_list(found.summary.view_of())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// What carries a body, and what stopped its last move
+priv fn WhyFound.tell_body(mut w: WhyFound, e: world.BodyEntry, mut jb: JsonOut) {
+    let p = e.pose
+    let how = if !p.enabled {
+        "disabled"
+    } else if p.sleeping {
+        "sleeping"
+    } else {
+        match p.support { .Some(below) => "grounded on '${below}'", .None => "airborne" }
+    }
+    if p.frame is .Some(frame) { how = "${how}, in local frame '${frame}'" }
+    let kind = body_kind_name(e.body.kind)
+    w.summary.push("body '${e.id}' (${kind}) is ${how}")
+
+    jb.push_raw("{\"present\":true,\"kind\":"); jb.push_str(kind)
+    jb.push_raw(",\"sensor\":"); jb.push_bool(e.body.sensor)
+    jb.push_raw(",\"enabled\":"); jb.push_bool(p.enabled)
+    jb.push_raw(",\"sleeping\":"); jb.push_bool(p.sleeping)
+    jb.push_raw(",\"grounded\":"); jb.push_bool(p.grounded)
+    jb.push_raw(",\"support\":"); push_text_or_null(mut jb, p.support)
+    jb.push_raw(",\"frame\":"); push_text_or_null(mut jb, p.frame)
+    jb.push_raw(",\"translation\":"); jb.push_f32_3(p.translation)
+    jb.push_raw(",\"rotation\":"); jb.push_f32_4(p.rotation)
+    jb.push_raw(",\"velocity\":"); jb.push_f32_3(p.velocity)
+    jb.push_raw(",\"angularVelocity\":"); jb.push_f32_3(p.angular_velocity)
+    jb.push_raw(",\"movement\":")
+    match p.movement { .Some(m) => w.tell_movement(m, mut jb), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+}
+
+priv fn WhyFound.tell_movement(mut w: WhyFound, m: world.Movement, mut jb: JsonOut) {
+    let names = Vec.new<str>()
+    for i in 0u64..m.hits.len() {
+        let h = m.hits[i]
+        let told = false
+        for k in 0u64..names.len() { if names[k] == h.id { told = true } }
+        if told { continue }
+        names.push(h.id.clone())
+        let one = JsonOut.with_capacity(192u64)
+        one.push_raw("{\"source\":\"movement\",\"id\":"); one.push_str(h.id)
+        one.push_raw(",\"distance\":"); one.push_f32(h.distance)
+        one.push_raw(",\"normal\":"); one.push_f32_3(h.normal)
+        one.push_raw(",\"point\":"); one.push_f32_3(h.point)
+        one.push_raw(",\"penetration\":"); one.push_f32(h.penetration)
+        one.push_byte(125u8)
+        w.blockers.push(one.into_str())
+    }
+    if m.blocked {
+        names.sort_by({ a: str, b: str => pe_codec.cmp_str_bytes(a, b) })
+        let all = std.text.join(names, ", ")
+        w.summary.push(if names.is_empty() { "last moveAndSlide was blocked".clone() } else { "last moveAndSlide was blocked by ${all}" })
+    }
+    jb.push_raw("{\"blocked\":"); jb.push_bool(m.blocked)
+    jb.push_raw(",\"stepped\":"); jb.push_bool(m.stepped)
+    jb.push_raw(",\"grounded\":"); jb.push_bool(m.grounded)
+    jb.push_raw(",\"support\":"); push_text_or_null(mut jb, m.support)
+    jb.push_raw(",\"normal\":"); jb.push_f32_3(m.normal)
+    jb.push_raw(",\"displacement\":"); jb.push_f32_3(m.displacement)
+    jb.push_raw(",\"hits\":"); jb.push_raw(world.hits_json(m.hits.view_of()))
+    jb.push_byte(125u8)
+}
+
+/// An actor without a body
+priv fn WhyFound.tell_place(mut w: WhyFound, play: world.Arcade, id: str, mut jb: JsonOut) {
+    let place = match play.poses.get_view(id) { .Some(pose) => pose.at, .None => world.Presentation.default() }
+    let where_ = JsonOut.with_capacity(64u64)
+    where_.push_f32_3(place.translation)
+    let told = where_.into_str()
+    w.summary.push("actor '${id}' has no physics Body (translation ${told})")
+    jb.push_raw("{\"present\":false,\"translation\":"); jb.push_raw(told)
+    jb.push_raw(",\"rotation\":"); jb.push_f32_4(place.rotation)
+    jb.push_byte(125u8)
+}
+
+/// The contacts of the last tick that have this actor in them, a row each
+priv fn WhyFound.tell_contacts(mut w: WhyFound, physics: world.Physics, id: str) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let first = Vec.new<str>()
+    for i in 0u64..physics.events.len() {
+        let c = physics.events[i]
+        if c.a != id && c.b != id { continue }
+        let is_first = c.a == id
+        let other = if is_first { c.b.clone() } else { c.a.clone() }
+        let phase = match c.phase { .Begin => "begin", .Stay => "stay", .End => "end" }
+        // As this actor feels it
+        let normal = if is_first { c.normal } else { [-c.normal[0u64], -c.normal[1u64], -c.normal[2u64]] }
+        let one = JsonOut.with_capacity(192u64)
+        one.push_raw("{\"other\":"); one.push_str(other)
+        one.push_raw(",\"phase\":"); one.push_str(phase)
+        one.push_raw(",\"sensor\":"); one.push_bool(c.sensor)
+        one.push_raw(",\"impulse\":"); one.push_f32(c.impulse)
+        one.push_raw(",\"penetration\":"); one.push_f32(c.penetration)
+        one.push_raw(",\"point\":"); one.push_f32_3(c.point)
+        one.push_raw(",\"normal\":"); one.push_f32_3(normal)
+        one.push_byte(125u8)
+        rows.push(one.into_str())
+        if first.len() < TOLD_CONTACTS { first.push(if c.sensor { "'${other}' (${phase}, sensor)" } else { "'${other}' (${phase})" }) }
+    }
+    let all = std.text.join(first, ", ")
+    if !rows.is_empty() { w.summary.push("${rows.len()} contact(s): ${all}") }
+    rows
+}
+
+/// Whether this actor sees what `target` and `targets` name, a row each
+priv fn WhyFound.look_at_targets(mut w: WhyFound, play: world.Arcade, id: str, args: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let targets = Vec.new<std.json.Value>()
+    if args.get_view("target") is .Some(one) && !one.is_null() { targets.push(one.to_owned()) }
+    match args.get_view("targets") {
+        .None | .Some(.Null) => {}
+        .Some(.List { items }) => {
+            if items.len() > MOST_TARGETS { return .Err(audit_fault("targets takes at most ${MOST_TARGETS} places")) }
+            for i in 0u64..items.len() { targets.push(items[i].clone()) }
+        }
+        _ => return .Err(audit_fault("targets needs a list of entities or [x,y,z]"))
+    }
+    let rows = Vec.with_capacity<str>(targets.len())
+    if targets.is_empty() { return .Ok(move rows) }
+
+    let places = places_in(play)
+    let index = play.physics.query_index()
+    let from = middle_of(text_value(id), "id", play.physics, places, 0.0f32)?
+    for i in 0u64..targets.len() {
+        let to = middle_of(targets[i], "target", play.physics, places, 0.0f32)?
+        let ignored = Vec.new<str>()
+        ignored.push(id.clone())
+        if to.id is .Some(other) { ignored.push(other.clone()) }
+        let filter = world.QueryFilter.default()
+        let (far, blocker) = match sight_between(index, play.physics, play.terrain, from.at, to.at, ignored, move filter) {
+            .Ok(seen) => move seen
+            .Err(why) => return .Err(audit_fault(why))
+        }
+        let label = match to.id { .Some(other) => other.clone(), .None => std.json.encode<std.json.Value>(targets[i]) }
+        let one = JsonOut.with_capacity(192u64)
+        one.push_raw("{\"target\":"); one.push_raw(std.json.encode<std.json.Value>(targets[i]))
+        one.push_raw(",\"distance\":"); one.push_f32(far)
+        if blocker is .Some(h) {
+            w.summary.push("sightline to '${label}' blocked by '${h.id}' at ${metres_text(h.distance, 2u64)}m")
+            one.push_raw(",\"visible\":false,\"blocker\":"); one.push_str(h.id)
+            one.push_raw(",\"hitDistance\":"); one.push_f32(h.distance)
+            one.push_raw(",\"point\":"); one.push_f32_3(h.point)
+            let row = JsonOut.with_capacity(192u64)
+            row.push_raw("{\"source\":\"sightline\",\"target\":"); row.push_str(label)
+            row.push_raw(",\"id\":"); row.push_str(h.id)
+            row.push_raw(",\"distance\":"); row.push_f32(h.distance)
+            row.push_raw(",\"point\":"); row.push_f32_3(h.point)
+            row.push_byte(125u8)
+            w.blockers.push(row.into_str())
+        } else {
+            w.summary.push("sightline to '${label}' is clear (${metres_text(far, 2u64)}m)")
+            one.push_raw(",\"visible\":true,\"blocker\":null,\"hitDistance\":null,\"point\":null")
+        }
+        one.push_byte(125u8)
+        rows.push(one.into_str())
+    }
+    .Ok(move rows)
+}

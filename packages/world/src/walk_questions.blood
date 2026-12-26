@@ -1,0 +1,66 @@
+/// Questions for a way without anybody walking it (`crates/engine/src/audit.rs` of `main` asks its mesh
+/// for them). Whoever looks at a scene asks here, of a running game or of a project.
+namespace world
+
+/// What became of a question for a way
+pub struct FoundWay {
+    /// `ready`, `blocked`, or `budget` if the search ended before it knew
+    pub status: str
+    pub reachable: bool
+    /// Its length in metres, with what its ground costs
+    pub cost: Option<f32>
+    pub reason: Option<str>
+    /// The body or the link that is in the way, as JSON
+    pub blocked: Option<str>
+}
+
+/// The walking mesh of a project that nobody plays, with these bodies in it
+pub fn WalkGround.of_project(project: Project, terrain: Terrain, water_y: f32, physics: Physics) -> Result<WalkGround, str> {
+    WalkGround.of_level(project, terrain, water_y, physics, project.game.plugin_configs.contains("ocean"))
+}
+
+/// The mesh of a running game
+pub fn Run.ways<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> view WalkGround { r.walk }
+
+/// The first of the profiles by name, for a question that names none
+pub fn WalkGround.first_profile(w: WalkGround) -> Option<str> {
+    let .Some(level) = w.level else { return .None }
+    match level.mesh.config.profiles.key_at(0u64) { .Some(name) => .Some(name.to_owned()), .None => .None }
+}
+
+/// Whether there is a way between two places on the floor. Bodies that move or can be moved are in the
+/// way where they stand in `physics`. `budget` is how many cells the search may open.
+pub fn WalkGround.find_way(w: WalkGround, physics: Physics, profile: str, from: [f32; 3], to: [f32; 3], budget: u64) -> Result<FoundWay, str> {
+    let .Some(level) = w.level else { return .Err("this level has no navigation") }
+    let asked = pe_walk.RouteRequest.from_point(profile, from, to)
+    let most = if budget < 1u64 { 1u64 } else if budget > pe_walk.MAX_EXPANSIONS { pe_walk.MAX_EXPANSIONS } else { budget }
+    match try level.mesh.route(level.terrain, physics, asked, most) {
+        .Err(e) => .Err(e.message.clone())
+        .Ok(found) => {
+            let blocked: Option<str> = match found.blocked { .Some(b) => .Some(block_json(b)), .None => .None }
+            .Ok(FoundWay {
+                status: found.status.clone()
+                reachable: found.reachable ?? false
+                cost: found.cost_m
+                reason: match found.reason { .Some(why) => .Some(why.clone()), .None => .None }
+                blocked: move blocked
+            })
+        }
+    }
+}
+
+priv fn block_json(b: pe_walk.Block) -> str {
+    let jb = JsonBuf.with_capacity(64u64)
+    jb.push_raw("{\"reason\":")
+    jb.push_str(b.reason)
+    if b.body is .Some(id) {
+        jb.push_raw(",\"body\":")
+        jb.push_str(id)
+    }
+    if b.link is .Some(id) {
+        jb.push_raw(",\"link\":")
+        jb.push_str(id)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

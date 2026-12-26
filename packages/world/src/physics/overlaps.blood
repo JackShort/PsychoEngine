@@ -1,0 +1,67 @@
+/// Which bodies stand in each other, and the box around a body (`overlapping_pairs` and `bounds` in
+/// `crates/world/src/physics.rs` of `main`). For whoever looks at a scene. No tick asks for it.
+namespace world
+
+/// Two bodies that reach into each other. `a` is the one whose name comes first.
+@derive(Eq, Show)
+pub struct OverlapPair {
+    pub a: str
+    pub b: str
+    /// How deep, in metres
+    pub penetration: f32
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+priv fn BodyEntry.may_overlap(e: BodyEntry, sensors: bool) -> bool { e.pose.enabled && (sensors || !e.body.sensor) }
+
+/// Every pair of enabled bodies that is deeper in each other than `least` metres, the deepest first.
+/// Two fixed ones count as well, which no tick compares. Layers and groups that do not meet do not count.
+pub fn Physics.overlapping_pairs(w: Physics, least: f32, sensors: bool) -> Vec<OverlapPair> {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].may_overlap(sensors) { items.push(QueryBvhItem { bounds: w.entries[i].bounds(), entry_idx: i.to_u32() }) }
+    }
+    let tree = QueryBvh.build(move items)
+    let deepest = if least > 0.0f32 { -(least.to_f64()) } else { 0.0 }
+    let out = Vec.new<OverlapPair>()
+    for i in 0u64..w.entries.len() {
+        if !w.entries[i].may_overlap(sensors) { continue }
+        let a = w.entries[i]
+        let (pa, qa) = (vec3_d(a.pose.translation), quat_d(a.pose.rotation))
+        let walk = BvhWalk.new()
+        while tree.next_near(a.bounds(), mut walk) is .Some(j) {
+            // Each pair once, in the order of the names
+            if j <= i { continue }
+            let b = w.entries[j]
+            if (a.body.layer & b.body.mask) == 0u32 || (b.body.layer & a.body.mask) == 0u32 { continue }
+            if a.body.group != 0u32 && a.body.group == b.body.group { continue }
+            let patch = pair_contacts(
+                a.body.shape, a.built, pa, qa,
+                b.body.shape, b.built, vec3_d(b.pose.translation), quat_d(b.pose.rotation), 0.0,
+            )
+            let .Some(c) = patch.deepest() else { continue }
+            if !(c.gap < deepest) { continue }
+            out.push(OverlapPair {
+                a: a.id.clone(), b: b.id.clone()
+                penetration: zero_f32((-c.gap).to_f32()), point: arr_f32(c.p), normal: arr_f32(c.n)
+            })
+        }
+    }
+    out.sort_by({ x: OverlapPair, y: OverlapPair =>
+        if x.penetration != y.penetration {
+            if x.penetration > y.penetration { .Less } else { .Greater }
+        } else {
+            match pe_codec.cmp_str_bytes(x.a, y.a) { .Equal => pe_codec.cmp_str_bytes(x.b, y.b), other => other }
+        }
+    })
+    out
+}
+
+/// The box around a body where it stands: its lowest and its highest corner
+pub fn Physics.box_around(w: Physics, id: str) -> Option<([f32; 3], [f32; 3])> {
+    let (found, at) = w.find_body(id)
+    if !found { return .None }
+    let space = w.entries[at].bounds()
+    .Some((arr_f32(space.min), arr_f32(space.max)))
+}

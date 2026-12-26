@@ -89,5 +89,15 @@ The behavior also probed 64 remote sensors' layer. Its 2,160 immediate items tri
 
 Outside gameplay scripts, agents and CLI/MCP callers can run higher-level semantic queries without writing ray loops or guessing from screenshots:
 
-- **`scene.audit`** (authored revision or live `run`): checks enabled solid bodies for `floating` gaps above support, collider `overlaps` (including static-static intersections), `clearance` sweeps along paths or doorways, `sightlines` between entities/points, and batch navigation `reachability`. Returns `ok: boolean`, per-check findings, summary counts, and plain-English `issues`.
-- **`play.why`** (live `run` + actor `id`): synthesizes one causal explanation for why an actor stopped, collided, failed to navigate, missed a target, or made an NPC decision — combining physics `grounded`/`support`/`frame`/`movement` blockers, active `contacts`, `navigation` follower status, `npc` perception `probes`/`facts`/`policy`/decision `traces`, and optional explicit `target`/`targets` sightline probes.
+- **`scene.audit`** looks at a revision, or with `run` at a running game at its tick. It checks solid bodies for gaps above what should carry them (`floating`) and for bodies in each other, two fixed ones included (`overlaps`). It also answers questions: whether a solid gets through (`clearance`), whether one place can be seen from another (`sightlines`) and whether somebody can walk there (`reachability`). The answer has `ok`, the findings of each check, their counts and `issues` with a sentence for each.
+- **`play.why`** takes a `run` and the `id` of an actor and tells why it stands still, falls or hits something: what carries it, what stopped its last `moveAndSlide`, its contacts, and with `target` or `targets` what blocks its view of them. `summary` says it in sentences.
+
+```sh
+pe scene.audit '{"session":"...","clearance":[{"name":"door","id":"player","to":[4,0.9,0]}],"reachability":{"from":"player","targets":["exit"]}}'
+pe play.why '{"session":"...","run":"run_1","id":"guard","target":"player"}'
+```
+
+- Without `checks` an audit looks for `floating` and `overlaps`, and it answers every question that comes with it. `ids` limits both to these bodies. An ID without a body is an error, since it would look like a scene without faults.
+- A lamp or a picture on a wall is a fixed body above the floor, so `floating` names it. Use `ids`, or a smaller `maxDrop` (4 m).
+- An audit of a revision starts no game. What the project says about bodies or the ground and this version cannot read stands under `issues` as `unread`, and then `ok` is false.
+- Nobody walks or decides on behalf of a script yet, so `navigation` and `npc` in `play.why` are `null`. The check `terrain` is refused.

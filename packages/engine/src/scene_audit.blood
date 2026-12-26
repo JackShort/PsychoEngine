@@ -1,0 +1,695 @@
+/// `scene.audit`: what is wrong with where things stand, in a revision of the project or in a run
+/// (`crates/engine/src/audit.rs`). It asks the bodies and the ground, so no picture is needed.
+namespace engine
+
+/// How many questions of one kind a request may have
+priv const MOST_QUESTIONS: u64 = 1024u64
+
+priv const AUDIT_CHECKS: [str; 6] = ["floating", "overlaps", "clearance", "sightlines", "reachability", "terrain"]
+
+/// The faces of a mesh lie on its box, so a ray down from there starts a little inside.
+priv const RAY_INSET: f32 = 0.005f32
+
+fn audit_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+// ---------------------------------------------------------------------------
+// What somebody asks
+// ---------------------------------------------------------------------------
+
+priv struct AuditAsked {
+    checks: Vec<str>
+    /// Only these bodies are looked at for `floating` and `overlaps`. Without a list all are.
+    only: Option<Vec<str>>
+    float_tolerance: f32
+    max_drop: f32
+    overlap_tolerance: f32
+    sensors: bool
+}
+
+priv fn metres_asked(args: std.json.Value, key: str, usual: f64, least: f64, most: f64) -> Result<f32, EngineFault> {
+    let x = j_opt_f64(args, key, usual)
+    if x >= least && x <= most { return .Ok(x.to_f32()) }
+    .Err(audit_fault("${key} needs ${pe_codec.fmt_f64_shortest(least)} to ${pe_codec.fmt_f64_shortest(most)} metres"))
+}
+
+priv fn is_given(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) { .None | .Some(.Null) => false, _ => true }
+}
+
+priv fn AuditAsked.of(args: std.json.Value) -> Result<AuditAsked, EngineFault> {
+    let named: Vec<str> = if is_given(args, "checks") { texts_of(args, "checks")? } else { ["floating".clone(), "overlaps".clone()] }
+    for i in 0u64..named.len() {
+        let known = false
+        for k in 0u64..AUDIT_CHECKS.len() { if AUDIT_CHECKS[k] == named[i] { known = true } }
+        if !known {
+            let all = std.text.join(AUDIT_CHECKS, ", ")
+            return .Err(audit_fault("there is no check '${named[i]}'. Use one of ${all}"))
+        }
+        if named[i] == "terrain" { return .Err(EngineFault.new("not_ported", "this version cannot check the layers of a terrain yet")) }
+    }
+    // Whoever hands over questions wants them answered
+    for key in ["clearance", "sightlines", "reachability"] { if is_given(args, key) { named.push(key.clone()) } }
+    .Ok(AuditAsked {
+        checks: move named
+        only: if is_given(args, "ids") { .Some(texts_of(args, "ids")?) } else { .None }
+        float_tolerance: metres_asked(args, "floatTolerance", 0.02, 0.0, 1.0)?
+        max_drop: metres_asked(args, "maxDrop", 4.0, 0.05, 100.0)?
+        overlap_tolerance: metres_asked(args, "overlapTolerance", 0.005, 0.0, 1.0)?
+        sensors: j_opt_bool(args, "includeSensors", false)
+    })
+}
+
+priv fn AuditAsked.wants(a: AuditAsked, check: str) -> bool {
+    for i in 0u64..a.checks.len() { if a.checks[i] == check { return true } }
+    false
+}
+
+priv fn AuditAsked.looks_at(a: AuditAsked, id: str) -> bool {
+    let .Some(only) = a.only else { return true }
+    for i in 0u64..only.len() { if only[i] == id { return true } }
+    false
+}
+
+/// `count` numbers of a list
+priv fn finite_numbers(v: std.json.Value, count: u64, what: str) -> Result<Vec<f32>, EngineFault> {
+    let out = Vec.with_capacity<f32>(count)
+    if v is .List { items } {
+        for i in 0u64..items.len() {
+            let x = (items[i].as_f64() ?? std.f64.NAN).to_f32()
+            if std.f32.is_finite(x) { out.push(x) }
+        }
+        if items.len() == count && out.len() == count { return .Ok(move out) }
+    }
+    .Err(audit_fault("${what} needs ${count} numbers"))
+}
+
+priv fn point_of(v: std.json.Value, what: str) -> Result<[f32; 3], EngineFault> {
+    let n = finite_numbers(v, 3u64, what)?
+    .Ok([n[0u64], n[1u64], n[2u64]])
+}
+
+/// The objects of a list of questions, none where there is no list
+priv fn questions_of(args: std.json.Value, key: str) -> Result<Vec<std.json.Value>, EngineFault> {
+    let out = Vec.new<std.json.Value>()
+    match args.get_view(key) {
+        .None | .Some(.Null) => return .Ok(move out)
+        .Some(.List { items }) => {
+            if items.len() > MOST_QUESTIONS { return .Err(audit_fault("${key} takes at most ${MOST_QUESTIONS} questions")) }
+            for i in 0u64..items.len() { if items[i].is_object() { out.push(items[i].clone()) } }
+            if out.len() == items.len() { return .Ok(move out) }
+        }
+        _ => {}
+    }
+    .Err(audit_fault("${key} needs a list of objects"))
+}
+
+/// What a question leaves out: its own bodies and those under `ignore`, one name or a list
+priv fn add_ignored(question: std.json.Value, what: str, mut out: Vec<str>) -> Result<(), EngineFault> {
+    match question.get_view("ignore") {
+        .None | .Some(.Null) => return .Ok(())
+        .Some(.Str { value }) => {
+            out.push(value.clone())
+            return .Ok(())
+        }
+        _ => {}
+    }
+    let more = match texts_of(question, "ignore") { .Ok(names) => move names, .Err(_) => return .Err(audit_fault("${what}.ignore needs a name or a list of names")) }
+    for i in 0u64..more.len() { out.push(more[i].clone()) }
+    .Ok(())
+}
+
+priv fn holds_text(all: Vec<str>, one: str) -> bool {
+    for i in 0u64..all.len() { if all[i] == one { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------------
+
+/// A place that a question names: a point, or an entity
+struct NamedPlace {
+    at: [f32; 3]
+    id: Option<str>
+}
+
+/// The middle of an entity, `rise` metres up, or a point just as it was given. `places` has the
+/// entities without a body.
+fn middle_of(v: std.json.Value, what: str, physics: world.Physics, places: pe_codec.SortedMap<[f32; 3]>, rise: f32) -> Result<NamedPlace, EngineFault> {
+    let .Str { value } = v else { return .Ok(NamedPlace { at: point_of(v, what)?, id: .None }) }
+    let (has_body, at) = physics.find_body(value)
+    let found: Option<[f32; 3]> = if has_body { .Some(physics.entries[at].pose.translation) } else { places.get_cloned(value) }
+    let .Some(p) = found else { return .Err(audit_fault("${what}: there is no entity '${value}'")) }
+    .Ok(NamedPlace { at: [p[0u64], p[1u64] + rise, p[2u64]], id: .Some(value.clone()) })
+}
+
+/// Where the feet of an entity stand: below its middle, on the lowest side of its box
+priv fn feet_of(v: std.json.Value, what: str, physics: world.Physics, places: pe_codec.SortedMap<[f32; 3]>) -> Result<NamedPlace, EngineFault> {
+    let place = middle_of(v, what, physics, places, 0.0f32)?
+    if place.id is .Some(id) {
+        if physics.box_around(id) is .Some((low, _)) { place.at[1u64] = low[1u64] }
+    }
+    .Ok(move place)
+}
+
+// ---------------------------------------------------------------------------
+// What it finds
+// ---------------------------------------------------------------------------
+
+priv struct AuditReport {
+    checks: std.json.Value
+    /// Everything that is wrong, a sentence each
+    issues: Vec<str>
+    floating: u64
+    overlaps: u64
+    clearance_blocked: u64
+    sightlines_blocked: u64
+    unreachable: u64
+    /// What the project says about bodies and the ground that this version cannot read
+    unread: u64
+}
+
+priv fn AuditReport.new() -> AuditReport {
+    AuditReport {
+        checks: empty_object(), issues: Vec.new<str>()
+        floating: 0u64, overlaps: 0u64, clearance_blocked: 0u64, sightlines_blocked: 0u64, unreachable: 0u64, unread: 0u64
+    }
+}
+
+fn metres_text(x: f32, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x.to_f64(), digits) }
+
+priv fn whole_value(n: u64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "${n}" } } }
+
+priv fn flag_value(yes: bool) -> std.json.Value { std.json.Value.Bool { value: yes } }
+
+priv fn text_or_null(s: Option<str>) -> std.json.Value {
+    match s { .Some(t) => text_value(t), .None => std.json.Value.Null }
+}
+
+fn body_kind_name(kind: world.BodyKind) -> str { match kind { .Static => "static", .Dynamic => "dynamic", .Kinematic => "kinematic" } }
+
+/// Whoever names bodies wants to know about them, so a name that has none is no silent "all is well".
+priv fn check_only(asked: AuditAsked, physics: world.Physics) -> Result<(), EngineFault> {
+    let .Some(only) = asked.only else { return .Ok(()) }
+    for i in 0u64..only.len() {
+        let (found, _) = physics.find_body(only[i])
+        if !found { return .Err(audit_fault("ids: there is no body '${only[i]}' here")) }
+    }
+    .Ok(())
+}
+
+/// Runs every check that was asked for. `walk` is the mesh for `reachability`.
+priv fn look_over(
+    args: std.json.Value, asked: AuditAsked, physics: world.Physics, terrain: world.Terrain,
+    places: pe_codec.SortedMap<[f32; 3]>, walk: world.WalkGround,
+) -> Result<AuditReport, EngineFault> {
+    check_only(asked, physics)?
+    let r = AuditReport.new()
+    let index = physics.query_index()
+    if asked.wants("floating") { r.find_floating(asked, index, physics, terrain)? }
+    if asked.wants("overlaps") { r.find_overlaps(asked, physics) }
+    if asked.wants("clearance") { r.try_ways_through(args, index, physics, terrain)? }
+    if asked.wants("sightlines") { r.look_along(args, index, physics, terrain, places)? }
+    if asked.wants("reachability") { r.ask_ways(args, physics, places, walk)? }
+    .Ok(move r)
+}
+
+priv struct FloatingBody {
+    /// Infinite if there is nothing below
+    gap: f32
+    row: std.json.Value
+    told: str
+}
+
+/// What is below a body: its first hit on the way down
+priv fn support_below(index: world.QueryIndex, physics: world.Physics, terrain: world.Terrain, place: u64, max_drop: f32) -> Result<Option<world.Hit>, str> {
+    let e = physics.entries[place]
+    let filter = world.QueryFilter.default()
+    filter.limit = 1u64
+    filter.ignore = .Some(e.id.clone())
+    filter.terrain = e.body.terrain
+    filter.layer = e.body.layer
+    filter.mask = e.body.mask
+    if !(e.body.shape is .Mesh { .. }) {
+        let hits = index.query(physics, terrain, .Sweep {
+            shape: e.body.shape.clone_shape(), translation: e.pose.translation, rotation: e.pose.rotation
+            displacement: [0.0f32, -max_drop, 0.0f32], filter: move filter
+        })?
+        return .Ok(if hits.is_empty() { Option<world.Hit>.None } else { .Some(hits[0u64].clone_hit()) })
+    }
+    // A sheet cannot be swept, so rays go down from the middle and the corners of its box
+    let nearest: Option<world.Hit> = .None
+    let .Some((low, high)) = physics.box_around(e.id) else { return .Ok(move nearest) }
+    let y = low[1u64] + RAY_INSET
+    let middle = [0.5f32 * (low[0u64] + high[0u64]), y, 0.5f32 * (low[2u64] + high[2u64])]
+    let starts = [middle, [low[0u64], y, low[2u64]], [high[0u64], y, low[2u64]], [low[0u64], y, high[2u64]], [high[0u64], y, high[2u64]]]
+    for i in 0u64..starts.len() {
+        let hits = index.query(physics, terrain, .Ray {
+            origin: starts[i], direction: [0.0f32, -1.0f32, 0.0f32], distance: max_drop + RAY_INSET, filter: filter.clone_filter()
+        })?
+        if hits.is_empty() { continue }
+        let hit = hits[0u64].clone_hit()
+        hit.distance = pe_math.f32_max(hit.distance - RAY_INSET, 0.0f32)
+        let nearer = match nearest { .Some(best) => hit.distance < best.distance, .None => true }
+        if nearer { nearest = .Some(move hit) }
+    }
+    .Ok(move nearest)
+}
+
+/// Bodies above what should carry them, those with the widest gap first
+priv fn AuditReport.find_floating(mut r: AuditReport, asked: AuditAsked, index: world.QueryIndex, physics: world.Physics, terrain: world.Terrain) -> Result<(), EngineFault> {
+    let found = Vec.new<FloatingBody>()
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i]
+        if !e.pose.enabled || e.body.sensor || !asked.looks_at(e.id) { continue }
+        let below = match support_below(index, physics, terrain, i, asked.max_drop) {
+            .Ok(hit) => move hit
+            .Err(why) => return .Err(audit_fault("${e.id}: ${why}"))
+        }
+        let bottom = match physics.box_around(e.id) { .Some((low, _)) => low[1u64], .None => e.pose.translation[1u64] }
+        let row = empty_object()
+        set_member(mut row, "id", text_value(e.id))
+        set_member(mut row, "kind", text_value(body_kind_name(e.body.kind)))
+        set_member(mut row, "bottomY", metres(bottom))
+        if below is .Some(hit) {
+            if hit.penetration > 0.0f32 || !(hit.distance > asked.float_tolerance) { continue }
+            set_member(mut row, "support", text_value(hit.id))
+            set_member(mut row, "supportY", metres(bottom - hit.distance))
+            set_member(mut row, "gap", metres(hit.distance))
+            set_member(mut row, "point", numbers_value(hit.point))
+            set_member(mut row, "unsupported", flag_value(false))
+            let told = "floating: '${e.id}' sits ${metres_text(hit.distance, 3u64)}m above '${hit.id}'"
+            found.push(FloatingBody { gap: hit.distance, row: move row, told })
+        } else {
+            // What nothing pulls down, or what stands already, needs nothing below it
+            if (e.body.kind is .Static) || e.body.gravity_scale == 0.0f32 || e.pose.grounded { continue }
+            for name in ["support", "supportY", "gap", "point"] { set_member(mut row, name, std.json.Value.Null) }
+            set_member(mut row, "unsupported", flag_value(true))
+            let told = "floating: '${e.id}' has no supporting surface within ${metres_text(asked.max_drop, 2u64)}m below"
+            found.push(FloatingBody { gap: std.f32.INFINITY, row: move row, told })
+        }
+    }
+    // They come in the order of their names, and that stays the order of equal gaps
+    found.sort_by({ a: FloatingBody, b: FloatingBody => if a.gap > b.gap { .Less } else if b.gap > a.gap { .Greater } else { .Equal } })
+    let rows = Vec.with_capacity<std.json.Value>(found.len())
+    for one in move found {
+        let FloatingBody { row, told, .. } = move one
+        rows.push(move row)
+        r.issues.push(move told)
+    }
+    r.floating = rows.len()
+    set_member(mut r.checks, "floating", list_value(move rows))
+    .Ok(())
+}
+
+priv fn AuditReport.find_overlaps(mut r: AuditReport, asked: AuditAsked, physics: world.Physics) {
+    let pairs = physics.overlapping_pairs(asked.overlap_tolerance, asked.sensors)
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..pairs.len() {
+        let pair = pairs[i]
+        if !asked.looks_at(pair.a) && !asked.looks_at(pair.b) { continue }
+        let row = empty_object()
+        set_member(mut row, "a", text_value(pair.a))
+        set_member(mut row, "b", text_value(pair.b))
+        set_member(mut row, "penetration", metres(pair.penetration))
+        set_member(mut row, "point", numbers_value(pair.point))
+        set_member(mut row, "normal", numbers_value(pair.normal))
+        rows.push(move row)
+        r.issues.push("overlap: '${pair.a}' and '${pair.b}' penetrate by ${metres_text(pair.penetration, 3u64)}m")
+    }
+    r.overlaps = rows.len()
+    set_member(mut r.checks, "overlaps", list_value(move rows))
+}
+
+/// A filter that lets every body through, and as many hits as there can be. Who is left out is looked
+/// at afterwards, so that no number of them hides the one behind.
+priv fn filter_of(question: std.json.Value, physics: world.Physics) -> world.QueryFilter {
+    let filter = world.QueryFilter.default()
+    filter.terrain = j_opt_bool(question, "terrain", true)
+    filter.sensors = j_opt_bool(question, "sensors", false)
+    filter.limit = physics.len() + 1u64
+    filter
+}
+
+/// Where a hit is, as members of an answer. They are null if the way is free.
+priv fn set_hit(mut row: std.json.Value, hit: Option<world.Hit>) {
+    match hit {
+        .Some(h) => {
+            set_member(mut row, "blocker", text_value(h.id))
+            set_member(mut row, "hitDistance", metres(h.distance))
+            set_member(mut row, "point", numbers_value(h.point))
+            set_member(mut row, "normal", numbers_value(h.normal))
+        }
+        .None => { for name in ["blocker", "hitDistance", "point", "normal"] { set_member(mut row, name, std.json.Value.Null) } }
+    }
+}
+
+/// `clearance`: whether a solid gets from one place to another
+priv fn AuditReport.try_ways_through(mut r: AuditReport, args: std.json.Value, index: world.QueryIndex, physics: world.Physics, terrain: world.Terrain) -> Result<(), EngineFault> {
+    let questions = questions_of(args, "clearance")?
+    let rows = Vec.with_capacity<std.json.Value>(questions.len())
+    for i in 0u64..questions.len() {
+        let q = questions[i]
+        let what = "clearance[${i}]"
+        let ignored = Vec.new<str>()
+        let own: Option<u64> = .None
+        let id = j_opt_str(q, "id")
+        if id is .Some(name) {
+            let (found, at) = physics.find_body(name)
+            if !found { return .Err(audit_fault("${what}: there is no body '${name}'")) }
+            own = .Some(at)
+            ignored.push(name.clone())
+        }
+        add_ignored(q, what, mut ignored)?
+        let shape: Option<world.Shape> = match own { .Some(at) => .Some(physics.entries[at].body.shape.clone_shape()), .None => .None }
+        if is_given(q, "shape") {
+            let issues = Vec.new<world.Issue>()
+            let given = match q.get_view("shape") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            shape = world.Shape.from_json(move given, "${what}.shape", mut issues)
+            if shape is .None { return .Err(audit_fault(with_reasons("The shape cannot be read:", issues))) }
+        }
+        let .Some(solid) = move shape else { return .Err(audit_fault("${what} needs an id or a shape")) }
+        if solid is .Mesh { .. } { return .Err(audit_fault("${what}: a mesh has no inside, so name a solid shape")) }
+
+        let from: [f32; 3] = if q.get_view("from") is .Some(v) {
+            point_of(v, "${what}.from")?
+        } else if own is .Some(at) {
+            physics.entries[at].pose.translation
+        } else {
+            return .Err(audit_fault("${what} needs from or an id"))
+        }
+        let turn: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if q.get_view("rotation") is .Some(v) {
+            let n = finite_numbers(v, 4u64, "${what}.rotation")?
+            turn = [n[0u64], n[1u64], n[2u64], n[3u64]]
+        } else if own is .Some(at) {
+            turn = physics.entries[at].pose.rotation
+        }
+        if is_given(q, "to") == is_given(q, "displacement") { return .Err(audit_fault("${what} needs either to or displacement")) }
+        let by: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let to = from
+        if q.get_view("to") is .Some(v) && !v.is_null() {
+            to = point_of(v, "${what}.to")?
+            by = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
+        } else if q.get_view("displacement") is .Some(v) {
+            by = point_of(v, "${what}.displacement")?
+            to = [from[0u64] + by[0u64], from[1u64] + by[1u64], from[2u64] + by[2u64]]
+        }
+        let way = pe_math.Vec3.from_array(by)
+        let ahead = way.normalize_or_zero()
+
+        let asked: world.PhysicsQuery = .Sweep { shape: move solid, translation: from, rotation: turn, displacement: by, filter: filter_of(q, physics) }
+        let hits = match index.query(physics, terrain, asked) { .Ok(all) => move all, .Err(why) => return .Err(audit_fault("${what}: ${why}")) }
+        let blocker: Option<world.Hit> = .None
+        for k in 0u64..hits.len() {
+            if holds_text(ignored, hits[k].id) { continue }
+            // What it only touches and does not go into, such as the floor that it stands on
+            let grazes = hits[k].penetration <= 0.001f32 && hits[k].distance <= 0.001f32
+            if grazes && pe_math.Vec3.from_array(hits[k].normal).dot(ahead) >= -0.001f32 { continue }
+            blocker = .Some(hits[k].clone_hit())
+            break
+        }
+
+        let name = j_opt_str(q, "name")
+        let row = empty_object()
+        set_member(mut row, "index", whole_value(i))
+        set_member(mut row, "name", text_or_null(name))
+        set_member(mut row, "id", text_or_null(id))
+        set_member(mut row, "from", numbers_value(from))
+        set_member(mut row, "to", numbers_value(to))
+        set_member(mut row, "distance", metres(way.length()))
+        set_member(mut row, "clear", flag_value(blocker is .None))
+        set_hit(mut row, blocker)
+        set_member(mut row, "fraction", match blocker { .Some(h) => metres(h.fraction), .None => std.json.Value.Null })
+        set_member(mut row, "penetration", match blocker { .Some(h) => metres(h.penetration), .None => std.json.Value.Null })
+        rows.push(move row)
+        if blocker is .Some(h) {
+            r.clearance_blocked += 1u64
+            let label = name ?? (id ?? "sweep")
+            r.issues.push("clearance: '${label}' blocked by '${h.id}' at ${metres_text(h.distance, 3u64)}m")
+        }
+    }
+    set_member(mut r.checks, "clearance", list_value(move rows))
+    .Ok(())
+}
+
+/// How far two places are apart, and what stands between them, without the bodies in `ignored`
+fn sight_between(
+    index: world.QueryIndex, physics: world.Physics, terrain: world.Terrain,
+    from: [f32; 3], to: [f32; 3], ignored: Vec<str>, move filter: world.QueryFilter,
+) -> Result<(f32, Option<world.Hit>), str> {
+    let a = pe_math.DVec3.new(from[0u64].to_f64(), from[1u64].to_f64(), from[2u64].to_f64())
+    let b = pe_math.DVec3.new(to[0u64].to_f64(), to[1u64].to_f64(), to[2u64].to_f64())
+    if filter.terrain && !(terrain.form is .Void) {
+        // A place on the ground would already be in it
+        let ya = terrain.height(from[0u64], from[2u64]).to_f64()
+        let yb = terrain.height(to[0u64], to[2u64]).to_f64()
+        if std.f64.abs(a.y - ya) <= 0.002 { a.y = ya + 0.003 }
+        if std.f64.abs(b.y - yb) <= 0.002 { b.y = yb + 0.003 }
+    }
+    let way = b.sub(a)
+    let far = way.length()
+    if far < 0.002 { return .Ok((far.to_f32(), .None)) }
+    let hits = index.query(physics, terrain, .Ray {
+        origin: [a.x.to_f32(), a.y.to_f32(), a.z.to_f32()]
+        direction: [(way.x / far).to_f32(), (way.y / far).to_f32(), (way.z / far).to_f32()]
+        distance: (far - 0.001).to_f32(), filter: move filter
+    })?
+    for i in 0u64..hits.len() {
+        if !holds_text(ignored, hits[i].id) { return .Ok((far.to_f32(), .Some(hits[i].clone_hit()))) }
+    }
+    .Ok((far.to_f32(), .None))
+}
+
+/// `sightlines`: whether one place can be seen from another
+priv fn AuditReport.look_along(
+    mut r: AuditReport, args: std.json.Value, index: world.QueryIndex, physics: world.Physics, terrain: world.Terrain, places: pe_codec.SortedMap<[f32; 3]>,
+) -> Result<(), EngineFault> {
+    let questions = questions_of(args, "sightlines")?
+    let rows = Vec.with_capacity<std.json.Value>(questions.len())
+    for i in 0u64..questions.len() {
+        let q = questions[i]
+        let what = "sightlines[${i}]"
+        let eye = j_opt_f64(q, "eyeHeight", 0.0)
+        let target = j_opt_f64(q, "targetHeight", eye)
+        let .Some(first) = q.get_view("from") else { return .Err(audit_fault("${what} needs from")) }
+        let .Some(last) = q.get_view("to") else { return .Err(audit_fault("${what} needs to")) }
+        let from = middle_of(first, "${what}.from", physics, places, eye.to_f32())?
+        let to = middle_of(last, "${what}.to", physics, places, target.to_f32())?
+        let ignored = Vec.new<str>()
+        if from.id is .Some(id) { ignored.push(id.clone()) }
+        if to.id is .Some(id) { ignored.push(id.clone()) }
+        add_ignored(q, what, mut ignored)?
+        let (far, blocker) = match sight_between(index, physics, terrain, from.at, to.at, ignored, filter_of(q, physics)) {
+            .Ok(seen) => move seen
+            .Err(why) => return .Err(audit_fault("${what}: ${why}"))
+        }
+        let name = j_opt_str(q, "name")
+        let row = empty_object()
+        set_member(mut row, "index", whole_value(i))
+        set_member(mut row, "name", text_or_null(name))
+        set_member(mut row, "from", first.to_owned())
+        set_member(mut row, "to", last.to_owned())
+        set_member(mut row, "fromPoint", numbers_value(from.at))
+        set_member(mut row, "toPoint", numbers_value(to.at))
+        set_member(mut row, "distance", metres(far))
+        set_member(mut row, "visible", flag_value(blocker is .None))
+        set_hit(mut row, blocker)
+        rows.push(move row)
+        if blocker is .Some(h) {
+            r.sightlines_blocked += 1u64
+            let label = name ?? "sightline"
+            r.issues.push("sightline: '${label}' occluded by '${h.id}' at ${metres_text(h.distance, 3u64)}m")
+        }
+    }
+    set_member(mut r.checks, "sightlines", list_value(move rows))
+    .Ok(())
+}
+
+/// Takes a body that can move out of the way, so that nobody blocks the way to themselves. Tells
+/// whether it was in it.
+priv fn step_aside(mut w: world.Physics, who: Option<str>) -> bool {
+    let .Some(id) = who else { return false }
+    let (found, at) = w.find_body(id)
+    if !found { return false }
+    if (w.entries[at].body.kind is .Static) || w.entries[at].body.sensor || !w.entries[at].pose.enabled { return false }
+    w.apply(id, .Enabled { enabled: false }) is .Ok(_)
+}
+
+/// `reachability`: whether somebody can walk to these places
+priv fn AuditReport.ask_ways(
+    mut r: AuditReport, args: std.json.Value, physics: world.Physics, places: pe_codec.SortedMap<[f32; 3]>, walk: world.WalkGround,
+) -> Result<(), EngineFault> {
+    let .Some(asked) = args.get_view("reachability") else { return .Err(audit_fault("the check reachability needs reachability:{from,targets}")) }
+    let out = empty_object()
+    let .Some(usual) = walk.first_profile() else {
+        r.unreachable = 1u64
+        r.issues.push("reachability: navigation is not configured on this level")
+        set_member(mut out, "configured", flag_value(false))
+        set_member(mut out, "reachableCount", whole_value(0u64))
+        set_member(mut out, "unreachableCount", whole_value(0u64))
+        set_member(mut out, "targets", list_value(Vec.new<std.json.Value>()))
+        set_member(mut r.checks, "reachability", move out)
+        return .Ok(())
+    }
+    let .Some(start) = asked.get_view("from") else { return .Err(audit_fault("reachability needs from, an entity or [x,y,z]")) }
+    let .Some(.List { items: targets }) = asked.get_view("targets") else { return .Err(audit_fault("reachability needs a list of targets")) }
+    if targets.len() == 0u64 || targets.len() > MOST_QUESTIONS { return .Err(audit_fault("reachability takes 1 to ${MOST_QUESTIONS} targets")) }
+    let profile = j_opt_str(asked, "profile") ?? usual
+    if !walk.has_profile(profile) { return .Err(audit_fault("reachability: there is no profile '${profile}'")) }
+    let budget = j_opt_u64(asked, "budget", std.u64.MAX)?
+
+    let from = feet_of(start, "reachability.from", physics, places)?
+    let bodies = physics.clone_physics()
+    let _ = step_aside(mut bodies, from.id)
+    let rows = Vec.with_capacity<std.json.Value>(targets.len())
+    let reached = 0u64
+    for i in 0u64..targets.len() {
+        let to = feet_of(targets[i], "reachability.targets[${i}]", physics, places)?
+        let aside = step_aside(mut bodies, to.id)
+        let found = match walk.find_way(bodies, profile, from.at, to.at, budget) { .Ok(way) => move way, .Err(why) => return .Err(audit_fault("reachability: ${why}")) }
+        if aside && to.id is .Some(id) { let _ = bodies.apply(id, .Enabled { enabled: true }) }
+        let row = empty_object()
+        set_member(mut row, "target", targets[i].clone())
+        set_member(mut row, "to", numbers_value(to.at))
+        set_member(mut row, "reachable", flag_value(found.reachable))
+        set_member(mut row, "status", text_value(found.status))
+        set_member(mut row, "cost", match found.cost { .Some(c) => metres(c), .None => std.json.Value.Null })
+        set_member(mut row, "reason", text_or_null(found.reason))
+        set_member(mut row, "blocked", match found.blocked { .Some(b) => object_value(b), .None => std.json.Value.Null })
+        rows.push(move row)
+        if found.reachable {
+            reached += 1u64
+        } else {
+            let label = match to.id { .Some(id) => id.clone(), .None => std.json.encode<std.json.Value>(targets[i]) }
+            let why = found.reason ?? "blocked"
+            r.issues.push("reachability: cannot reach ${label} (${why})")
+        }
+    }
+    r.unreachable = rows.len() - reached
+    set_member(mut out, "configured", flag_value(true))
+    set_member(mut out, "profile", text_value(profile))
+    set_member(mut out, "from", start.to_owned())
+    set_member(mut out, "fromPoint", numbers_value(from.at))
+    set_member(mut out, "reachableCount", whole_value(reached))
+    set_member(mut out, "unreachableCount", whole_value(r.unreachable))
+    set_member(mut out, "targets", list_value(move rows))
+    set_member(mut r.checks, "reachability", move out)
+    .Ok(())
+}
+
+priv fn AuditReport.answer(move r: AuditReport, source: str, revision: str, tick: u32, level: Option<str>, bodies: u64) -> std.json.Value {
+    let AuditReport { checks, issues, floating, overlaps, clearance_blocked, sightlines_blocked, unreachable, unread } = move r
+    let counts = empty_object()
+    set_member(mut counts, "bodies", whole_value(bodies))
+    set_member(mut counts, "floating", whole_value(floating))
+    set_member(mut counts, "overlaps", whole_value(overlaps))
+    set_member(mut counts, "clearanceBlocked", whole_value(clearance_blocked))
+    set_member(mut counts, "sightlinesBlocked", whole_value(sightlines_blocked))
+    set_member(mut counts, "unreachable", whole_value(unreachable))
+    set_member(mut counts, "unread", whole_value(unread))
+    set_member(mut counts, "issueCount", whole_value(issues.len()))
+    let out = empty_object()
+    set_member(mut out, "source", text_value(source))
+    set_member(mut out, "revision", text_value(revision))
+    set_member(mut out, "tick", whole_value(tick.to_u64()))
+    set_member(mut out, "level", text_or_null(level))
+    set_member(mut out, "ok", flag_value(issues.is_empty()))
+    set_member(mut out, "summary", move counts)
+    set_member(mut out, "checks", move checks)
+    set_member(mut out, "issues", texts_value(issues.view_of()))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// A revision, and a run
+// ---------------------------------------------------------------------------
+
+/// Whether a part of the project that this version cannot read would change what an audit finds. Looks,
+/// sounds and scripts do not, nor does `ccd`, which only counts in motion.
+priv fn concerns_bodies(path: str) -> bool {
+    if path.ends_with(".ccd") { return false }
+    if path == "game" || path == "game.scene" { return true }
+    for part in ["game.terrain", "game.play.physics", "game.play.navigation", "game.play.cellSolids"] { if path.starts_with(part) { return true } }
+    if !path.starts_with("scenes/") { return false }
+    if path.contains(".components.") { return path.contains(".components.Body") || path.contains(".components.Transform") }
+    true
+}
+
+/// The bodies of a project, or of one of its levels, as they stand before anything has moved, and where
+/// each entity is
+priv fn standing_bodies(
+    project: world.Project, terrain: world.Terrain, level: Option<(LevelMap, str)>,
+) -> Result<(world.Physics, pe_codec.SortedMap<[f32; 3]>), EngineFault> {
+    let settings = match project.game.play { .Some(play) => play.physics.clone_config(), .None => world.PhysicsConfig.default() }
+    let physics = match world.Physics.with_body_limit(move settings, project.budgets().world.bodies) {
+        .Ok(w) => move w
+        .Err(why) => return .Err(audit_fault(why))
+    }
+    let places = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if level is .Some((map, name)) { if !map.has(e.id, name) { continue } }
+        let pose = world.authored_world_pose(project, terrain, i)
+        let _ = places.insert(e.id.clone(), pose.translation)
+        if e.body is .Some(body) {
+            if physics.insert(e.id, body, pose.translation, pose.rotation) is .Err(why) { return .Err(audit_fault("${e.id}: ${why}")) }
+        }
+    }
+    .Ok((move physics, move places))
+}
+
+/// The audit of a revision. It starts no game, so scripts that cannot be played yet are no hindrance.
+fn EngineService.audit_revision(svc: EngineService, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let asked = AuditAsked.of(args)?
+    let p = svc.store.read_revision(revision)?
+    let reading = pe_project.game_project(p.files)
+    let level = asked_level(p, args)?
+    let definition = match level { .Some((map, name)) => map.definition(name)?, .None => empty_object() }
+    let terrain = ground_of(p, definition)?
+    let (physics, places) = standing_bodies(reading.project, terrain, level)?
+    let walk = world.WalkGround.none()
+    if asked.wants("reachability") {
+        match world.WalkGround.of_project(reading.project, terrain, water_height(p, definition)?, physics) {
+            .Ok(ways) => { walk = move ways }
+            .Err(why) => return .Err(audit_fault(why))
+        }
+    }
+
+    let r = look_over(args, asked, physics, terrain, places, walk)?
+    for i in 0u64..reading.issues.len() {
+        let told = reading.issues[i]
+        if !concerns_bodies(told.path) { continue }
+        r.unread += 1u64
+        r.issues.push("unread: ${told.path}: ${told.message}")
+    }
+    let name = match level { .Some((_, one)) => one.clone(), .None => reading.project.game.scene.clone() }
+    .Ok(std.json.encode<std.json.Value>(r.answer("authored", revision, 0u32, .Some(name), physics.len())))
+}
+
+/// The audit of a run at its tick, as the game has moved everything
+fn RunnerHost.audit_run<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let asked = AuditAsked.of(args)?
+    let id = j_req_str(args, "run")?
+    let .Some(mr) = host.run_of(session_id, id) else { return .Err(no_such_run(id)) }
+    if is_given(args, "level") { return .Err(audit_fault("level is for a revision. A run has the level that it plays")) }
+    if j_opt_str(args, "revision") is .Some(wanted) && wanted != mr.revision {
+        return .Err(audit_fault("the run plays the revision ${mr.revision}, not ${wanted}"))
+    }
+    let play = mr.run.state.play
+    let r = look_over(args, asked, play.physics, play.terrain, places_in(play), mr.run.ways())?
+    let out = r.answer("live", mr.revision, mr.run.state.tick, .None, play.physics.len())
+    set_member(mut out, "run", text_value(id))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Where the actors of a running game are
+fn places_in(play: world.Arcade) -> pe_codec.SortedMap<[f32; 3]> {
+    let out = pe_codec.SortedMap.with_capacity<[f32; 3]>(play.poses.len())
+    for i in 0u64..play.poses.len() {
+        let .Some(id) = play.poses.key_at(i) else { continue }
+        let .Some(pose) = play.poses.val_at_view(i) else { continue }
+        let _ = out.insert(id.to_owned(), pose.at.translation)
+    }
+    out
+}
