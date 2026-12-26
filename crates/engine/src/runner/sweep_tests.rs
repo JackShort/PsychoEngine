@@ -1094,6 +1094,8 @@ fn a_build_of_another_version_of_the_engine_is_refused_in_plain_words() -> Resul
     let run = lab.put("run.start", json!({"build":build}))?.text("run")?.to_string();
     let db = Db::open(&lab.root.join("game"), "ada")?;
     crate::jobs::plays_here(&db, &build)?;
+    let head = db.session("ada", &lab.session)?.head;
+    assert_eq!(crate::jobs::newest(&db, &head, || anyhow::bail!("it plays"))?, (build.clone(), None));
     let orders = world.with_file_name("orders.psbc");
     let theirs = crate::jobs::by_another_engine(&std::fs::read(&orders)?);
     std::fs::write(&orders, &theirs)?;
@@ -1113,6 +1115,10 @@ fn a_build_of_another_version_of_the_engine_is_refused_in_plain_words() -> Resul
         let told = format!("{:#}", told.unwrap_err());
         assert!(told.contains("another version of the engine") && told.contains("build.create"), "{told}");
     }
+    // An export that names no build gets a new one, and says so.
+    let (made, told) = crate::jobs::newest(&db, &head, || Ok("made_anew".into()))?;
+    let told = told.context("it says nothing")?;
+    assert!(made == "made_anew" && told.contains(&made) && told.contains(&build), "{told}");
     // The revision that it was made of plays.
     lab.put("run.start", json!({}))?;
     Ok(())

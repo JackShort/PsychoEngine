@@ -604,13 +604,23 @@ fn export_zip(db:&Db,s:&Session,a:&Value)->Result<Value>{
         Ok(out)
     })
 }
+/// The newest build of a revision for the desktop player. Nobody asked for just that one, so where
+/// another version of the engine made it, `make` gives one that plays, and the text says so.
+pub(crate) fn newest(db:&Db,revision:&str,make:impl FnOnce()->Result<String>)->Result<(String,Option<String>)>{
+    let id:String=db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?;
+    if plays_here(db,&id).is_ok(){return Ok((id,None))}
+    let build=make()?;
+    let told=format!("The newest build of this revision, {id}, was made with another version of the engine. This export has build {build} of the same revision, made with this one");
+    Ok((build,Some(told)))
+}
 /// The same sealed build as `export.web`, beside a desktop player.
 fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let op="export.native";
     if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
     let revision=crate::runner::resolve(db,s,a)?;
-    let build=if let Some(id)=a.opt("build"){id.to_string()}else{
-        db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
+    let (build,rebuilt)=match a.opt("build"){
+        Some(id)=>(id.to_string(),None),
+        None=>newest(db,&revision,||crate::preview::build(db,s,a,&revision))?,
     };
     let dir=locate(db,&build)?;
     plays_here(db,&build)?;
@@ -642,6 +652,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
             for key in ["version","shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
+            if let Some(why)=&rebuilt{out["rebuilt"]=json!(why)}
             desktop::check_place(&mut out);
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
