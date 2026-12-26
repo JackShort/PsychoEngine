@@ -1,0 +1,165 @@
+/// A scene that runs: what the world says about its actors, lamps and camera becomes one picture after the
+/// other.
+///
+/// Call `tick` once after each tick of the world and `draw` for each picture, however many of these come
+/// between two ticks. Answers of the card that `awaits` names go to `hear`.
+///
+/// Port of what `crates/render/src/render.rs` does with a scene around its passes.
+namespace pe_stage
+
+/// What the window, the card and the player's settings say about the pictures.
+pub struct SceneOptions {
+    /// The size that surfaces are drawn at, and the one that is shown
+    pub drawn: [u32; 2]
+    pub shown: [u32; 2]
+    pub tier: pe_render.QualityTier = pe_render.QualityTier.Ultra
+    pub smooth: pe_render.AntiAliasing = pe_render.AntiAliasing.Tsr
+    /// The most bytes that a shader reads in one binding on this card
+    pub binding: u64 = 134_217_728u64
+    /// Whether the card can tell triangles apart, see `MaterialSetup.notes`
+    pub notes: bool = true
+    /// Bytes that finer triangles may take. Without it the quality decides
+    pub pages: Option<u64> = .None
+    /// See `Picture.bounce`
+    pub bounce: u32 = 0u32
+    /// The card's rays may be turned off, see `Picture.traces`
+    pub traces: bool = true
+    /// Moves the picture by parts of a pixel, so that several of them make a finer one
+    pub jitter: bool = true
+    /// Asks for the pixels of every picture, as `pe_render.PICTURE_READBACK`
+    pub read: bool = false
+}
+
+/// Whoever carries an emitter of the scene, by the names of the world.
+priv struct Carried { own: str, root: str }
+
+pub struct RunningScene {
+    pub painter: pe_render.Painter
+    pub picture: pe_render.Picture
+    pub options: SceneOptions
+    sky: SceneSky
+    lamps: pe_render.SceneLamps
+    book: world.EmitterBook
+    /// Of each place in the book, and of each source and each top that the particles ask for
+    mounts: Vec<str>
+    flights: Vec<Carried>
+    tops: Vec<str>
+    /// Ticks since the start
+    pub ticks: u32 = 0u32
+    /// Nothing was drawn yet, or what was no longer holds
+    fresh: bool = true
+    /// The tick whose jump of the camera was already shown
+    jumped: Option<u32> = .None
+}
+
+/// Which camera a picture is taken with, and how its pixels are read.
+@derive(Copy)
+priv struct Seen { eye: pe_math.Vec3, target: pe_math.Vec3, fov: f32, roll: f32, cut: bool }
+
+priv fn mixed(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The camera on its way from one tick to the next. Nothing lies between the two sides of a jump.
+priv fn seen_between(a: world.Lens, b: world.Lens, t: f32) -> Seen {
+    let (eye, target) = (pe_math.Vec3.from_array(b.eye), pe_math.Vec3.from_array(b.target))
+    if b.cut || t >= 1.0f32 { return Seen { eye, target, fov: b.fov, roll: b.roll, cut: b.cut } }
+    Seen { eye: pe_math.Vec3.from_array(a.eye).lerp(eye, t), target: pe_math.Vec3.from_array(a.target).lerp(target, t), fov: mixed(a.fov, b.fov, t), roll: mixed(a.roll, b.roll, t), cut: false }
+}
+
+priv fn emitter_pose(p: world.ActorPose, off: bool) -> world.EmitterPose {
+    world.EmitterPose {
+        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, visible: p.visible && !off, tint: p.tint, emission: p.emission, opacity: p.opacity
+    }
+}
+
+/// How an actor is shown between two ticks, for what hangs from it.
+priv fn carried_pose(a: world.Arcade, id: str, t: f32) -> Option<world.EmitterPose> {
+    let .Some(who) = a.poses.ref_of(id) else { return .None }
+    let .Some(place) = a.poses.place_of(who) else { return .None }
+    let .Some(shown) = a.shown(place, t) else { return .None }
+    .Some(emitter_pose(shown, false))
+}
+
+/// Who carries an emitter after a tick, and before it.
+priv fn mount_of(p: world.Poses, id: str) -> world.EmitterMount {
+    let none = world.EmitterMount { pose: .None, before: .None }
+    let .Some(who) = p.ref_of(id) else { return none }
+    let .Some(place) = p.place_of(who) else { return none }
+    let (.Some(now), .Some(old)) = (p.val_at_view(place), p.before_at(place)) else { return none }
+    world.EmitterMount { pose: .Some(emitter_pose(now, p.is_off(place))), before: .Some(emitter_pose(old, false)) }
+}
+
+/// Before each of its pictures: puts finer triangles in place that were read, and asks for more. `files` are
+/// those of the export.
+pub fn RunningScene.stream(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles) -> Result<(), str> {
+    s.painter.stream_models(mut k, mut files, s.picture, s.options.pages) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        pe_render.ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(())
+}
+
+/// The world has taken a tick.
+pub fn RunningScene.tick(mut s: RunningScene, a: world.Arcade) {
+    s.ticks += 1u32
+    if !s.painter.scene.is_empty() { s.painter.scene[0u64].living[0u64].tick(a.poses) }
+    let mounts = [mount_of(a.poses, id) for id in s.mounts]
+    s.book.record(s.ticks, mounts)
+}
+
+/// Draws what lies the part `alpha` of the way from the tick before to the last one. `into` is the image of
+/// the window, if the picture has to go there.
+pub fn RunningScene.draw(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32) -> Result<gpu.Fence, str> {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let seen = seen_between(a.previous_camera, a.camera, t)
+    let whole = std.u32.saturating_sub(s.ticks, 1u32)
+    let seconds = if t >= 1.0f32 { s.ticks.to_f32() / world.HZ.to_f32() } else { ((whole.to_f64() + t.to_f64()) / world.HZ.to_f64()).to_f32() }
+    s.picture.lens.eye = seen.eye
+    s.picture.lens.target = seen.target
+    s.picture.lens.fov = seen.fov
+    s.picture.lens.roll = seen.roll * (std.f32.PI / 180.0f32)
+    s.picture.lens.seconds = seconds
+    let gain = s.sky.shine(seen.eye, seconds, mut s.picture.sky)
+    s.picture.sky.exposure_gain = gain
+    s.light_lamps(a, seen.eye, t)
+    // A jump is one for the first picture after its tick, and not for others that follow before the next.
+    let cut = s.fresh || (seen.cut && s.jumped != .Some(s.ticks))
+    if seen.cut { s.jumped = .Some(s.ticks) }
+    if !s.painter.scene.is_empty() { s.painter.scene[0u64].living[0u64].step(a.poses, t, seconds, cut) }
+    let poses: Vec<Option<pe_render.FlightPose>> = []
+    for f in s.flights {
+        let own = carried_pose(a, f.own, t)
+        let direct = !(own is .None)
+        let pose = if direct { own } else { carried_pose(a, f.root, t) }
+        poses.push(match pose { .Some(p) => .Some(pe_render.FlightPose { pose: p, direct: direct || f.own == f.root }), .None => .None })
+    }
+    let tops = [carried_pose(a, id, t) for id in s.tops]
+    s.painter.fly(s.picture, s.book, poses, tops, pe_render.Airborne { tick: s.ticks, alpha: t, fresh: s.fresh })
+    let sent = s.painter.next(mut k, s.picture, pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read })?
+    s.fresh = false
+    .Ok(sent)
+}
+
+/// Brings the lamps to where they are now, and lets them flicker.
+priv fn RunningScene.light_lamps(mut s: RunningScene, a: world.Arcade, eye: pe_math.Vec3, t: f32) {
+    if s.picture.lamps.is_empty() { return }
+    let poses: Vec<Option<pe_render.LampPose>> = []
+    for id in s.lamps.asked {
+        poses.push(match carried_pose(a, id, t) {
+            .Some(p) => .Some(pe_render.LampPose {
+                scale: pe_math.Vec3.from_array(p.scale), translation: pe_math.Vec3.from_array(p.translation), visible: p.visible
+                rotation: pe_math.Quat.from_xyzw(p.rotation[0u64], p.rotation[1u64], p.rotation[2u64], p.rotation[3u64])
+            })
+            .None => .None
+        })
+    }
+    s.lamps.sample(pe_render.LampMoment { tick: s.ticks, alpha: t }, [eye], poses)
+    for i in 0u64..s.picture.lamps.len() { s.picture.lamps[i].light = s.lamps.current[i] }
+}
+
+/// What the card still has to answer, each with its number and how many bytes that has.
+pub fn RunningScene.awaits(s: RunningScene) -> Vec<(u32, u64)> { s.painter.awaits() }
+
+/// Takes one of those answers, or nothing where the card failed to give it.
+pub fn RunningScene.hear(mut s: RunningScene, request: u32, answer: [u8]) { s.painter.hear(request, answer) }

@@ -1,0 +1,163 @@
+/// Puts a scene on the graphics card.
+///
+/// The order matters: rays, boxes and joints are measured from the plain geometry, so all of that comes
+/// before it is packed, and what the lists take away from the actors comes last.
+namespace pe_stage
+
+/// The models of a scene, measured, and what goes to the card with them.
+priv struct Troupe {
+    living: pe_render.LivingModels
+    lists: pe_render.InstanceLists
+    traced: pe_render.TracedScene
+    /// How many pieces all actors show
+    pieces: u64
+}
+
+/// Measures all models and lets the actors take their places. `s` is the geometry of the models, which is
+/// packed after this.
+priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream, ground: art.Geometry, book: pe_render.MaterialBook, traces: bool) -> Result<Troupe, str> fails {
+    pe_render.KeepError, pe_gpu_abi.AbiError
+} {
+    let tracks = s.take_tracks()
+    let models = [pe_render.ShownModel.of(c.models[i].clone(), s) for i in 0u64..c.models.len()]
+    // The parts that show a model have theirs in the order of the scene.
+    let place = 0u64
+    let cast = pe_render.SceneCast.of(project, models, book, |_: world.VisualSpec| {
+        let own: Option<u32> = if place < c.slots.len() { .Some(c.slots[place]) } else { .None }
+        place += 1u64
+        own
+    })?
+    if place != c.slots.len() { return .Err("the scene shows ${place} models, and its list has ${c.slots.len()}") }
+    let (traced, found): (pe_render.TracedScene, Vec<Vec<pe_render.TracedPart>>) = (pe_render.TracedScene.none(), [])
+    if traces {
+        let sources = [m.ray_source(tracks) for m in models]
+        let (library, parts) = pe_render.trace_parts(cast.ray_roots(), sources, c.traced, s, art.RAY_MODEL_ROWS)
+        traced = pe_render.TracedScene.over(ground, library, c.traced)
+        found = move parts
+    }
+    let glass = cast.glass(models)
+    let (draws, poses, shapes): (Vec<pe_render.DrawModel>, Vec<pe_render.PoseModel>, Vec<pe_render.BounceModel>) = ([], [], [])
+    let more: Vec<u32> = []
+    for i in 0u64..models.len() {
+        let m: view art.Model = models[i].model
+        let single = [c.one_joint(i.to_u32(), n.to_u32()) for n in 0u64..m.pieces.len()]
+        let draw = pe_render.DrawModel.of_model(m, single)
+        let shape = pe_render.BounceModel.of(m)
+        if m.page is .None {
+            let ranges = pe_render.own_ranges(m)
+            more.append_copy(draw.place(m, s, ranges, 0u32, glass[i], .Some((s.indices.len() + more.len()).to_u32())))
+            shape.place(m, s, ranges)
+        }
+        draws.push(move draw)
+        shapes.push(move shape)
+        poses.push(pe_render.PoseModel { shapes: [pe_render.PoseShape.of(m.pieces[n], m, s) for n in 0u64..m.pieces.len()] })
+    }
+    for g in c.groups { poses[g.slot.to_u64()].shapes[g.piece.to_u64()].include_bones(g) }
+    s.indices.append_copy(more)
+    s.pack()
+    let deltas = s.deltas.len()
+    for m in models { for p in m.model.pieces { if p.detail_morph is .Some(d) { deltas += d.count() } } }
+    let pieces = 0u64
+    for a in cast.actors { for p in a.parts { pieces += p.paints.len() } }
+    let (living, actors) = pe_render.LivingModels.of(mut k, move cast, move models, move poses, move shapes, move tracks, s.deltas, deltas)?
+    living.light.trace(move found)
+    .Ok(Troupe { living: move living, lists: pe_render.InstanceLists.new(move draws, move actors), traced: move traced, pieces })
+}
+
+/// Opens a scene with the world as it is at its start.
+pub fn RunningScene.open(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions) -> Result<RunningScene, str> {
+    open_scene(mut k, move pack, a, move options) catch {
+        pe_render.KeepError.Full { label, wanted, left } => .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => .Err("${label} has the format ${format}, whose size nobody entered")
+        pe_render.ShaderError.Mark { mark, found } => .Err("the shader holds the mark ${mark} ${found} times")
+        pe_render.CutRefused { why } => .Err(why.clone())
+        pe_render.PagesRefused { why } => .Err(why.clone())
+        world.MaterialError.Wrong { message } => .Err(message.clone())
+        e => .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+}
+
+priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions) -> Result<RunningScene, str> fails {
+    pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
+} {
+    let ScenePack { project, library, catalogue, base, textures, prefix, native, .. } = move pack
+    let env = project.game.environment
+    let pe_render.OpeningView { lens, now, .. } = pe_render.OpeningView.of(project, options.drawn[0u64], options.drawn[1u64])
+    now.exposure = env.weather().exposure
+    let sky = SceneSky.of(env)
+    let light = pe_render.SkyLight {
+        sun: pe_math.Vec4.zero(), direct: pe_math.Vec4.zero(), solar: pe_math.Vec4.zero(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32, ambient: pe_math.Vec3.zero(), diffuse: [pe_math.Vec4.zero(); 9], table: [], table_size: [0u32, 0u32]
+    }
+    light.exposure_gain = sky.shine(lens.eye, 0.0f32, mut light)
+    let air = pe_render.PictureAir.of(env)
+    air.clouds = .Some(sky.clouds())
+    // Lamps.
+    let sources = pe_render.lamp_entities(project)
+    let uses: Vec<pe_render.ProfileUse> = []
+    for e in sources {
+        if e.spec.profile is .Some(shape) { uses.push(pe_render.ProfileUse { asset: shape.asset.clone(), lumens: e.spec.light.lumens, radius: e.spec.light.radius }) }
+    }
+    let profiles = pe_render.profiles_needed(project.assets, uses, art.MAX_LIGHT_PROFILES.to_u64())
+    let shapes = [f.clone() for f in profiles.profiles]
+    let lamps = pe_render.SceneLamps.new(move sources, move profiles, false)
+    let start: Vec<Option<pe_render.LampPose>> = [.None for _ in 0u64..lamps.asked.len()]
+    lamps.sample(pe_render.LampMoment { tick: 0u32, alpha: 0.0f32 }, [lens.eye], start)
+    let shining: Vec<pe_render.Lamp> = []
+    for s in lamps.settled() { shining.push(pe_render.Lamp { id: s.id.clone(), light: lamps.current[shining.len()], shadow: s.mode }) }
+    if shining.len() != lamps.count() { return .Err("the scene has ${lamps.count()} lamps, more than this version shows") }
+    // Particles, with what the world can move of them.
+    let emitters = project.emitters()
+    let book = world.EmitterBook.new(world.emitter_places(project, emitters, |id: str| a.poses.contains(id)))
+    let mounts = [p.id.clone() for p in book.places]
+    let aloft = pe_render.ParticlePlan.of(project, pe_render.FlightLimits { slots: 262144u32, per_emitter: 8192u32, binding: options.binding }, options.tier.is_compact(), |id: str| a.poses.contains(id))
+    let flights = [Carried { own: f.id.clone(), root: f.root.clone() } for f in aloft.sources]
+    let tops = aloft.air.roots()
+    // Models.
+    let layers = std.Map.new<str, u32>()
+    for m in catalogue.scene.materials { if layers.lookup(m.id) is .None { let _ = layers.insert(m.id.clone(), m.slot) } }
+    let layer_of = |id: str| layers.lookup(id) ?? world.NO_SURFACE_LAYER
+    let art.Geometry { mesh, clusters, visuals } = move base
+    let ground = art.Geometry { mesh: move mesh, clusters: move clusters, visuals: art.VisualStream.new() }
+    let traces = options.traces && !options.tier.is_compact()
+    // What every level grows by itself comes after the rays have their triangles, which are those of the export.
+    let traced = if traces { pe_render.TracedScene.over(ground, pe_render.TraceLibrary.new(0u64), catalogue.traced) } else { pe_render.TracedScene.none() }
+    let terrain = project.game.terrain_or_default()
+    let table = pe_render.GameMaterialTable.new(mut k, library, "", options.binding)?
+    table.begin_frame(pe_render.MaterialMoves {}, [], layer_of)
+    let picture = pe_render.Picture {
+        lens, sky: move light, now, scenery: move ground, models: pe_render.Models.none(), lamps: move shining, profiles: move shapes, textures: move textures
+        absent: pe_render.FWD_ABSENT_ALL, terrain: move terrain, still: [b for b in catalogue.scene.proxies], bounce: options.bounce, traces: options.traces
+        tier: options.tier, air: move air
+    }
+    let how = pe_render.PainterOptions { smooth: options.smooth, shown: .Some(options.shown) }
+    let painter = if catalogue.models.is_empty() {
+        k.release_buffer(.Rest, table.buffer)
+        picture.scenery.absorb(art.landscape_ground(picture.terrain, env.water_y, options.tier.is_compact()))
+        pe_render.Painter.opened(mut k, picture, how, move traced)?
+    } else {
+        let book = pe_render.MaterialBook.of(catalogue.scene.materials)
+        table.teach(library, mut book, layer_of)
+        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, book, traces)?
+        let Troupe { living, lists, traced: over, pieces } = match move made { .Ok(t) => move t, .Err(why) => return .Err(why) }
+        let groups = [g.copied() for g in catalogue.groups]
+        let cuts: Vec<pe_render.SceneCuts> = []
+        let setup = pe_render.CutSetup { budget: options.tier.cut_indices(), native, binding: options.binding }
+        if pe_render.SceneCuts.new(mut k, mut lists, move groups, setup)? is .Some(made) { cuts.push(move made) }
+        let geometry = project.budgets().geometry
+        let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix, visuals, mut cuts, pe_render.ModelPagesSetup {
+            native, budget: options.pages ?? options.tier.geometry_budget(), vertices: geometry.vertices, indices: geometry.indices, binding: options.binding
+        })?
+        visuals = art.VisualStream.new()
+        picture.scenery.absorb(art.landscape_ground(picture.terrain, env.water_y, options.tier.is_compact()))
+        let t = pe_render.Painter.opened(mut k, picture, how, move over)?
+        t.follow_models(mut k, move lists, living.geometry(pages.pages.buffers.vertices, pages.pages.buffers.indices), pieces * 4u64)?
+        if !cuts.is_empty() { t.scene[0u64].cuts = move cuts }
+        t.live(move living)
+        t.load_models(move pages)
+        t.wear_materials(mut k, move table, library, "", pe_render.MaterialSetup { notes: options.notes, binding: options.binding })?
+        move t
+    }
+    if !flights.is_empty() || !tops.is_empty() { painter.brought(mut k, move aloft, book, |id: str| layers.lookup(id))? }
+    .Ok(RunningScene { painter: move painter, picture: move picture, options: move options, sky: move sky, lamps: move lamps, book: move book, mounts: move mounts, flights: move flights, tops: move tops })
+}

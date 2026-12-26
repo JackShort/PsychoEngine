@@ -1,0 +1,86 @@
+/// A scene as an export has it, read and checked, before anything of it is on the graphics card.
+///
+/// Port of `crates/desktop/src/bundle.rs` and of the opening in `crates/render/src/stream.rs`.
+namespace pe_stage
+
+/// Texels along a side of the maps that are there from the start. Larger ones come while the scene runs.
+priv const FIRST_EDGES: [u32; 2] = [512u32, 256u32]
+
+pub struct ScenePack {
+    pub project: world.Project
+    /// What the project asks for that this version cannot read
+    pub issues: Vec<world.Issue>
+    /// The materials that the project writes itself
+    pub library: world.MaterialLibrary
+    pub catalogue: art.Catalogue
+    /// The geometry that is always there
+    pub base: art.Geometry
+    pub textures: pe_render.Textures
+    /// What stands before the names of its files
+    pub prefix: str
+    /// Whether it may be larger than what a browser holds
+    pub native: bool
+}
+
+/// Reads the scene of a list of files. `prefix` names the level, and is empty for the first one. `format` is
+/// the one that the card reads its maps in.
+pub fn ScenePack.read(m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } {
+    read_pack(m, prefix, format) catch {
+        art.ArtError.InvalidData(why) => .Err(why.clone())
+        art.ArtError.InvalidFormat(why) => .Err(why.clone())
+        art.ArtError.InvalidDimensions(why) => .Err(why.clone())
+        art.ArtError.Truncated(why) => .Err(why.clone())
+        art.ArtError.Unsupported(why) => .Err(why.clone())
+        art.ArtError.LimitExceeded(why) => .Err(why.clone())
+    }
+}
+
+priv fn read_pack(m: art.PackManifest, prefix: str, format: art.BlockFormat) -> Result<ScenePack, str> needs { std.sys.Fs } fails { art.ArtError } {
+    let words = m.load("${prefix}world.json")?
+    let world.Reading { project, issues, library, .. } = world.read_world(std.text.from_utf8_lossy(words))
+    words = []
+    let catalogue = art.Catalogue.read(m.load("${prefix}scenery.json")?)?
+    let native = project.budgets().target != .Web
+    catalogue.scene.check_pages(native)?
+    if catalogue.scene.pages.is_empty() { return .Err("the scene has no page of its own") }
+    let base = art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], m.load_foundation(catalogue.scene, prefix)?, native)?
+    catalogue.check_models(base.visuals, native)?
+    catalogue.check_trees(base.visuals)?
+    let textures = first_textures(m, prefix, catalogue.scene.materials, format)?
+    issues.append_move(pe_render.undrawn_places(project.game.terrain_or_default(), project.game.environment))
+    if project.game.environment.sky is .Some(s) { if s.asset is .Some(_) { issues.push(world.Issue { path: "game.environment.sky.asset", message: "is not drawn yet" }) } }
+    .Ok(ScenePack { project: move project, issues: move issues, library: move library, catalogue: move catalogue, base: move base, textures: move textures, prefix: prefix.clone(), native })
+}
+
+priv struct FirstMap { file: Vec<u8>, made: Result<Vec<u8>, str> }
+
+/// The maps of all surfaces at the size that each has from the start.
+priv fn first_textures(m: art.PackManifest, prefix: str, layers: [art.MaterialLayer], format: art.BlockFormat) -> pe_render.Textures needs { std.sys.Fs } fails { art.ArtError } {
+    let maps: Vec<FirstMap> = []
+    for i in 0u64..layers.len() {
+        let name = ""
+        for edge in FIRST_EDGES {
+            let one = art.material_file(prefix, layers[i].slot, edge)
+            if name.is_empty() && m.has(one) { name = move one }
+        }
+        if name.is_empty() { fail .InvalidData("Missing file in this build • ${art.material_file(prefix, layers[i].slot, FIRST_EDGES[0u64])}") }
+        maps.push(FirstMap { file: m.load(name)?, made: .Err("") })
+    }
+    let n = maps.len()
+    if n > 0u64 {
+        std.sync.SimPool.par_chunks_mut<FirstMap>(mut maps.items.slice_mut(0u64, n), 1u64, |_: u64, mut slot: [FirstMap]| {
+            slot[0u64].made = try { Result<Vec<u8>, str>.Ok(art.prepare_material(slot[0u64].file, format, .None)?) } catch { _ => .Err("a map of a surface is broken") }
+            slot[0u64].file = []
+        })
+    }
+    let t = pe_render.Textures { format, all: [] }
+    for i in 0u64..n {
+        match std.mem.replace(mut maps[i].made, .Err("")) {
+            .Ok(packet) => t.all.push(pe_render.Texture {
+                layer: layers[i].clone(), shared: false, packet: move packet, mean: pe_math.Vec3.from_array(layers[i].average ?? [1.0f32, 1.0f32, 1.0f32])
+            })
+            .Err(why) => fail .InvalidData("${why} • ${layers[i].id}")
+        }
+    }
+    move t
+}
