@@ -1,0 +1,78 @@
+namespace pe_render
+
+priv fn picture_target(width: u32, height: u32) -> pe_gpu_abi.ImageDesc {
+    pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT }
+}
+
+test "an image counts its levels, layers, depth and samples" {
+    let plain = picture_target(64u32, 32u32)
+    assert image_bytes(plain) == .Some(16384u64)
+    let layered = picture_target(8u32, 8u32)
+    layered.layers = 8u32
+    layered.mips = 4u32
+    // 64, 16, 4 and 1 texels in each of eight layers
+    assert image_bytes(layered) == .Some(5440u64)
+    let deep = layered
+    deep.dimension = pe_gpu_abi.TEX_3D
+    // 512, 64, 8 and 1 texels: a volume gets thinner with each level
+    assert image_bytes(deep) == .Some(4680u64)
+    let smooth = plain
+    smooth.samples = 4u32
+    assert image_bytes(smooth) == .Some(65536u64)
+}
+
+test "what is given back is what was counted" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let deep = picture_target(8u32, 8u32)
+    deep.layers = 8u32
+    deep.mips = 4u32
+    deep.dimension = pe_gpu_abi.TEX_3D
+    let smooth = picture_target(64u32, 32u32)
+    smooth.samples = 4u32
+    let volume = k.image(.Rest, "volume", deep)?
+    let samples = k.image(.Shadows, "samples", smooth)?
+    // Buffers grow to whole words, and to the least that can be bound.
+    let odd = k.buffer(.Geometry, "odd", 17u64, gpu.BUF_STORAGE)?
+    let small = k.buffer(.Textures, "small", 1u64, gpu.BUF_UNIFORM)?
+    std.test.assert_eq("counted", k.bytes, [16u64, 20u64, 65536u64, 4680u64])
+    k.release(.Rest, volume)
+    k.release(.Shadows, samples)
+    k.release_buffer(.Geometry, odd)
+    k.release_buffer(.Textures, small)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("given back", k.bytes, [0u64; 4])
+}
+
+test "bytes go back once, and to the pool that they came from" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let first = k.buffer(.Shadows, "first", 1024u64, gpu.BUF_UNIFORM)?
+    let stays = k.buffer(.Textures, "stays", 512u64, gpu.BUF_UNIFORM)?
+    k.release_buffer(.Textures, first)
+    k.release_buffer(.Shadows, first)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("once", k.bytes, [512u64, 0u64, 0u64, 0u64])
+    // Its number on the device is free, and the next buffer gets it.
+    let next = k.buffer(.Geometry, "next", 256u64, gpu.BUF_UNIFORM)?
+    std.test.assert_eq("number", next.id, first.id)
+    k.release_buffer(.Shadows, first)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("the old one frees nothing", k.bytes, [512u64, 256u64, 0u64, 0u64])
+    k.release_buffer(.Geometry, next)
+    k.release_buffer(.Textures, stays)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    std.test.assert_eq("all", k.total(), 0u64)
+}
+
+test "what the device refuses is not counted" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let fine = k.buffer(.Rest, "fine", 16u64, gpu.BUF_UNIFORM)?
+    let refused = 0u32
+    // A buffer to be read by the processor can be nothing else.
+    let _ = k.buffer(.Rest, "pixels", 1024u64, gpu.BUF_MAP_READ | gpu.BUF_STORAGE) catch { _ => { refused += 1u32; fine } }
+    let strange = picture_target(64u32, 32u32)
+    strange.format = pe_gpu_abi.FMT_NONE
+    let target = k.image(.Shadows, "target", picture_target(8u32, 8u32))?
+    let _ = k.image(.Rest, "strange", strange) catch { _ => { refused += 1u32; target } }
+    std.test.assert_eq("refused", refused, 2u32)
+    std.test.assert_eq("counted", k.bytes, [0u64, 0u64, 512u64, 16u64])
+}
