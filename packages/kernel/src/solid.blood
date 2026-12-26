@@ -131,15 +131,23 @@ pub fn solid_edges(triangles: [[u32; 3]]) -> Vec<SortedHalfEdge> {
             out.push(SortedHalfEdge { lo, hi, half_edge: (t * 3u64 + k).to_u32() })
         }
     }
-    out.sort_by(|x: SortedHalfEdge, y: SortedHalfEdge| -> Ordering {
-        match unwrap.u32_cmp(x.lo, y.lo) {
-            .Equal => match unwrap.u32_cmp(x.hi, y.hi) {
-                .Equal => unwrap.u32_cmp(x.half_edge, y.half_edge)
-                ord => ord
-            }
-            ord => ord
-        }
-    })
+    // Two stable passes, by the higher end and then by the lower one.
+    let points = 0u64
+    for e in out { points = std.num.max(points, e.hi.to_u64() + 1) }
+    by_end(by_end(out.view_of(), points, false).view_of(), points, true)
+}
+/// Sort edges by one of their ends, and keep the order of those that share it.
+@deterministic
+priv fn by_end(edges: [SortedHalfEdge], points: u64, low: bool) -> Vec<SortedHalfEdge> {
+    let next = Vec.filled<u64>(points + 1, 0)
+    for e in edges { next[(if low { e.lo } else { e.hi }).to_u64() + 1] += 1 }
+    for i in 0..points { next[i + 1] += next[i] }
+    let out = Vec.filled<SortedHalfEdge>(edges.len(), SortedHalfEdge { lo: 0, hi: 0, half_edge: 0 })
+    for e in edges {
+        let end = (if low { e.lo } else { e.hi }).to_u64()
+        out[next[end]] = e
+        next[end] += 1
+    }
     out
 }
 
@@ -353,88 +361,68 @@ pub fn Solid.retain(mut s: Solid, keep: |u64, [u32; 3]| -> bool from { keep }) {
     s.compact()
 }
 
-@derive(Copy, Eq)
+@derive(Copy)
 priv struct Cell3 {
     pub x: i64
     pub y: i64
     pub z: i64
 }
 
-impl Ord for Cell3 {
-    fn cmp(a: Cell3, b: Cell3) -> Ordering {
-        if a.x < b.x { .Less }
-        else if a.x > b.x { .Greater }
-        else if a.y < b.y { .Less }
-        else if a.y > b.y { .Greater }
-        else if a.z < b.z { .Less }
-        else if a.z > b.z { .Greater }
-        else { .Equal }
-    }
-    fn unordered(_v: Cell3) -> bool { false }
-}
+/// No point.
+priv const NOWHERE: u32 = 4_294_967_295
 
 /// Merge positions within `tolerance`, then drop collapsed triangles, unused points, and unused surfaces.
 @deterministic
 pub fn Solid.weld(mut s: Solid, tolerance: f64) {
     let tol = max(tolerance, 1.0e-12)
-    let seen = std.BTreeMap.new<Cell3, Vec<u32>>()
+    let cell = |x: f64| -> i64 { std.f64.round(x / tol).to_i64() }
+    // Points by blocks of eight cells each way, so that the 27 cells around a point mostly lie in one
+    // block. `first` has the last point kept in a block, and `before` the one kept before each.
+    let first = Map.with_capacity<(i64, i64, i64), u32>(s.points.len())
+    let before: Vec<u32> = []
+    let kept: Vec<DVec3> = []
+    let cells: Vec<Cell3> = []
     let remap = Vec.with_capacity<u32>(s.points.len())
-    let kept = Vec.with_capacity<DVec3>(s.points.len())
-
-    for pi in 0u64..s.points.len() {
-        let p = s.points[pi]
-        let cx = std.f64.round(p.x / tol).to_i64()
-        let cy = std.f64.round(p.y / tol).to_i64()
-        let cz = std.f64.round(p.z / tol).to_i64()
-        let found = false
-        let found_id: u32 = 0u32
-        let dx: i64 = -1i64
-        while dx <= 1i64 && !found {
-            let dy: i64 = -1i64
-            while dy <= 1i64 && !found {
-                let dz: i64 = -1i64
-                while dz <= 1i64 && !found {
-                    let ck = Cell3 { x: cx + dx, y: cy + dy, z: cz + dz }
-                    if seen.get_view(ck) is .Some(bucket) {
-                        for bi in 0u64..bucket.len() {
-                            let id = bucket[bi]
-                            if distance(kept[id.to_u64()], p) <= tolerance {
-                                found = true
-                                found_id = id
-                                break
+    for p in s.points {
+        let c = Cell3 { x: cell(p.x), y: cell(p.y), z: cell(p.z) }
+        // The first in the order of cells, and of points in one cell.
+        let best = 27u32
+        let found = NOWHERE
+        for x in c.x - 1 >> 3..(c.x + 1 >> 3) + 1 {
+            for y in c.y - 1 >> 3..(c.y + 1 >> 3) + 1 {
+                for z in c.z - 1 >> 3..(c.z + 1 >> 3) + 1 {
+                    let k = first.get_cloned((x, y, z)) ?? NOWHERE
+                    while k != NOWHERE {
+                        let i = k.to_u64()
+                        let (dx, dy, dz) = (cells[i].x - c.x + 1, cells[i].y - c.y + 1, cells[i].z - c.z + 1)
+                        if dx >= 0 && dx <= 2 && dy >= 0 && dy <= 2 && dz >= 0 && dz <= 2 {
+                            let place = (dx * 9 + dy * 3 + dz).to_u32()
+                            if (place < best || place == best && k < found) && distance(kept[i], p) <= tolerance {
+                                best = place
+                                found = k
                             }
                         }
+                        k = before[i]
                     }
-                    dz += 1i64
                 }
-                dy += 1i64
             }
-            dx += 1i64
         }
-        if found {
-            remap.push(found_id)
-        } else {
-            let nid = kept.len().to_u32()
+        if found == NOWHERE {
+            found = kept.len().to_u32()
+            let block = (c.x >> 3, c.y >> 3, c.z >> 3)
+            before.push(first.get_cloned(block) ?? NOWHERE)
+            first.insert(block, found)
             kept.push(p)
-            let ck = Cell3 { x: cx, y: cy, z: cz }
-            let bucket = match seen.remove(ck) {
-                .Some(v) => move v
-                .None => Vec.new<u32>()
-            }
-            bucket.push(nid)
-            seen.insert(ck, move bucket)
-            remap.push(nid)
+            cells.push(c)
         }
+        remap.push(found)
     }
-
     s.points = move kept
-    for t in 0u64..s.triangles.len() {
+    for t in 0..s.triangles.len() {
         let tri = s.triangles[t]
-        s.triangles[t] = [remap[tri[0u64].to_u64()], remap[tri[1u64].to_u64()], remap[tri[2u64].to_u64()]]
+        s.triangles[t] = [remap[tri[0].to_u64()], remap[tri[1].to_u64()], remap[tri[2].to_u64()]]
     }
-    s.retain(|_idx: u64, tri: [u32; 3]| -> bool {
-        tri[0u64] != tri[1u64] && tri[1u64] != tri[2u64] && tri[0u64] != tri[2u64]
-    })
+    s.retain(|_idx: u64, tri: [u32; 3]| -> bool { tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] })
 }
 
 /// Check manifold closure: open boundary edges, non-manifold shared edges, and degenerate triangles.
@@ -549,8 +537,8 @@ pub fn Solid.validate(s: Solid) fails { Fault } {
         if !is_finite(p) || max_element(abs3(p)) > MAX_COORDINATE {
             fail Fault.new(
                 "coordinate_range",
-                "A point is not finite or is more than ${MAX_COORDINATE} m from the origin.",
-            ).with_fix("Recipes use metres. For millimetres scale by 0.001.")
+                "A point is not finite or is more than ${short(MAX_COORDINATE)} m from the origin.",
+            ).with_fix("Recipes use metres. For millimetres use `mm(12)`.")
         }
     }
 }

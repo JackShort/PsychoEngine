@@ -1,0 +1,325 @@
+/// An outline pushed along an axis or carried along a path. Looking along the path, the outline's
+/// first coordinate points right and its second points up.
+namespace kernel.shapes
+
+priv fn extrude(profile: recipe.Profile, height: f64, axis: recipe.Axis, taper: f64, twist: f64, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("height", height)?
+    kernel.profile.finite("taper", [taper])?
+    kernel.profile.finite("twist", [twist])?
+    kernel.profile.count("segments", segments, 1, 4096)?
+    if taper < 0.0 {
+        fail kernel.Fault.new("taper_negative", "`taper` is ${show(taper)}. It scales the far end: 1 keeps the size, 0 ends in a point.")
+            .with_fix("`taper: 0` for a point, or `taper: 0.8` for a slight slope")
+    }
+    if std.f64.abs(twist) > 36_000.0 {
+        fail kernel.Fault.new("twist_too_big", "`twist` is ${show(twist)} degrees. The limit is 36000, a hundred turns.").with_fix("`twist: 360` for one full turn")
+    }
+    let outline = kernel.profile.read(profile, kernel.profile.TOLERANCE)?
+    let taper: f64 = if taper * outline.reach() < 1.0e-6 { 0.0 } else { taper }
+    let steps = match segments {
+        .Some(n) => n
+        .None => {
+            let round = std.num.max(kernel.profile.circle_count(kernel.max(outline.reach(), 1.0e-3), kernel.profile.TOLERANCE), 24).to_f64()
+            kernel.max(std.f64.ceil(std.f64.abs(twist) / 360.0 * round - 1.0e-9), 1.0).to_u32()
+        }
+    }
+    // A twisted wall is not flat, so its quads must not be wide either.
+    if twist != 0.0 { outline.split(widest(outline, kernel.radians(twist) / steps.to_f64())) }
+    let (u, v, w) = plane(axis)
+    let left_handed = DVec3.dot(DVec3.cross(u, v), w) < 0.0
+    let stations: Vec<Station> = []
+    for i in 0u32..steps + 1u32 {
+        let t = i.to_f64() / steps.to_f64()
+        let (r, scale) = (kernel.profile.degrees(twist * t), 1.0 + (taper - 1.0) * t)
+        // The twist is counter-clockwise seen from the far end.
+        if left_handed { r.y = -r.y }
+        stations.push(Station { origin: w * (height * (t - 0.5)), u: (u * r.x + v * r.y) * scale, v: (v * r.x - u * r.y) * scale })
+    }
+    skin(outline, stations.view_of(), Vec.filled<u64>(steps.to_u64(), 0).view_of(), .Some(["bottom", "top"]), left_handed, 0.0)?
+}
+
+/// The widest quad that stays near a wall turning by `angle` each step.
+@deterministic
+priv fn widest(outline: kernel.profile.Region, angle: f64) -> f64 {
+    // A small gap is still a large share of a thin shape.
+    let gap = kernel.min(kernel.max(kernel.profile.TOLERANCE * 2.0, outline.reach() * 0.003), outline.thickness() * 0.05)
+    8.0 * gap / kernel.max(std.f64.abs(angle), 1.0e-9)
+}
+
+/// Rotate `v` as the shortest turn from direction a to direction b does.
+@deterministic
+priv fn swing(v: DVec3, a: DVec3, b: DVec3) -> DVec3 {
+    let h = a + b
+    let l = DVec3.length_squared(h)
+    if l < 1.0e-12 { v } else { v - h * (2.0 * DVec3.dot(v, h) / l) + b * (2.0 * DVec3.dot(v, a)) }
+}
+
+/// Carry the up direction from one stop to the next with the least rotation about the path: the
+/// double reflection method of Wang, Jüttler, Zheng and Liu 2008, "Computation of Rotation Minimizing
+/// Frames".
+@deterministic
+priv fn carry(up: DVec3, a: Stop, b: Stop) -> DVec3 {
+    let v1 = b.at - a.at
+    let c1 = DVec3.length_squared(v1)
+    if c1 < 1.0e-24 { return swing(up, a.out, b.into) }
+    let up = up - v1 * (2.0 / c1 * DVec3.dot(v1, up))
+    let along = a.out - v1 * (2.0 / c1 * DVec3.dot(v1, a.out))
+    let v2 = b.into - along
+    let c2 = DVec3.length_squared(v2)
+    if c2 < 1.0e-24 { up } else { up - v2 * (2.0 / c2 * DVec3.dot(v2, up)) }
+}
+
+/// Up at the start: world up, or for a path that starts vertically the direction that puts the
+/// outline's first coordinate on +X.
+@deterministic
+priv fn first_up(d: DVec3) -> DVec3 {
+    let right = if std.f64.abs(d.y) > 0.95 { DVec3.X } else { DVec3.cross(d, DVec3.Y) }
+    let right = DVec3.normalize(right - d * DVec3.dot(d, right))
+    DVec3.cross(right, d)
+}
+
+/// The up direction at every stop, for the path leaving it.
+@deterministic
+priv fn frames(path: Trace, stops: [Stop]) -> Vec<DVec3> {
+    let up: Vec<DVec3> = []
+    if path.axis is .Some(axis) {
+        for s in stops {
+            let away = DVec3.normalize(s.at - axis * DVec3.dot(s.at, axis))
+            let u = DVec3.normalize(DVec3.cross(away, s.out))
+            up.push(if DVec3.dot(u, axis) < 0.0 { -u } else { u })
+        }
+        return up
+    }
+    up.push(first_up(stops[0].out))
+    for i in 1..stops.len() {
+        let v = swing(carry(up[i - 1], stops[i - 1], stops[i]), stops[i].into, stops[i].out)
+        up.push(DVec3.normalize(v - stops[i].out * DVec3.dot(v, stops[i].out)))
+    }
+    if path.closed {
+        // Whatever turn is left after one lap is spread along it.
+        let last = stops.len() - 1
+        let end = swing(carry(up[last], stops[last], stops[0]), stops[0].into, stops[0].out)
+        let left = pe_math.libm_atan2(DVec3.dot(DVec3.cross(end, up[0]), stops[0].out), DVec3.dot(end, up[0]))
+        for i in 0..stops.len() {
+            let a = left * stops[i].walked
+            up[i] = up[i] * kernel.cos(a) + DVec3.cross(stops[i].out, up[i]) * kernel.sin(a)
+        }
+    }
+    up
+}
+
+/// Everything about a sweep but its skin.
+struct Swept {
+    outline: kernel.profile.Region
+    trace: Trace
+    stops: Vec<Stop>
+    stations: Vec<Station>
+    hand: f64
+    /// How far points left out of a small row may lie from the rest.
+    thin: f64
+}
+
+priv fn sweep(profile: recipe.Profile, path: recipe.Path3, scale: [f64], twist: f64, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    let plan = swept(profile, path, scale, twist, segments)?
+    let closed = plan.trace.closed
+    let stops = plan.stops.clone()
+    let stations = plan.stations.clone()
+    let sharp_at = |s: Stop| -> bool { angle_between(s.into, s.out) > kernel.profile.CORNER + 1.0e-9 }
+    let n = stops.len()
+    if closed {
+        // Start a loop at a corner, so its first and last band are different.
+        let first = for i in 0..n { if sharp_at(stops[i]) { break i } } else { 0u64 }
+        stops = [plan.stops[(i + first) % n] for i in 0..n]
+        stations = [plan.stations[(i + first) % n] for i in 0..n]
+    }
+    // Split the length where the path has a corner that shows.
+    let bands: Vec<u64> = []
+    let band = 0u64
+    for i in 0..if closed { n } else { n - 1 } {
+        if i > 0 && sharp_at(stops[i]) { band += 1 }
+        bands.push(band)
+    }
+    let ends: Option<[str; 2]> = if closed { .None } else { .Some(["start", "end"]) }
+    skin(plan.outline, stations.view_of(), bands.view_of(), ends, plan.hand > 0.0, if segments is .Some(_) { 0.0f64 } else { plan.thin })?
+}
+
+priv fn swept(profile: recipe.Profile, path: recipe.Path3, scale: [f64], twist: f64, segments: Option<u32>) -> Swept fails { kernel.Fault } {
+    kernel.profile.finite("twist", [twist])?
+    let outline = kernel.profile.read(profile, kernel.profile.TOLERANCE)?
+    let closed = match path { .Line { closed, .. } => closed, .Spline { closed, .. } => closed, .Helix { .. } => false }
+    let scale = Scale.new(scale, closed)?
+    let reach = outline.reach() * scale.most()
+    let turns = twist / 360.0
+    if closed && std.f64.abs(turns - kernel.round(turns)) > 1.0e-9 {
+        fail kernel.Fault.new("seam_mismatch", "The path is closed, so `twist` must be whole turns to meet itself. It is ${show(twist)} degrees.")
+            .with_fix("`twist: ${show(kernel.max(kernel.round(turns) * 360.0, 360.0))}`")
+    }
+    if std.f64.abs(twist) > 360_000.0 {
+        fail kernel.Fault.new("twist_too_big", "`twist` is ${show(twist)} degrees. The limit is 360000.").with_fix("`twist: 360`")
+    }
+    let trace = trace(path, reach, segments)?
+    let length = trace.length()
+    let most = kernel.INFINITY
+    let spans = if scale.is_even() { 1u64 } else { scale.spans() }
+    if !scale.is_even() { most = length / (spans.to_f64() * scale.steps(outline.reach(), kernel.profile.TOLERANCE * 2.0)) }
+    if twist != 0.0 {
+        // A thin cord has many turns, and nobody sees the facets of a few millimetres.
+        let least = if reach < 0.005 { 12u32 } else { 24u32 }
+        let around = match segments {
+            .Some(n) => std.num.max(n, 4)
+            .None => std.num.max(kernel.profile.circle_count(kernel.max(reach, 1.0e-3), kernel.profile.TOLERANCE), least)
+        }
+        let step = 360.0 / around.to_f64()
+        most = kernel.min(most, length / kernel.max(std.f64.ceil(std.f64.abs(twist) / step), 1.0))
+        // Fewer steps would only cut the outline finer. A tenth of a millimetre is enough, and whoever
+        // sets the steps chose the facets.
+        let wide = kernel.max(widest(outline, kernel.radians(step)), 8.0e-4 / kernel.radians(step))
+        outline.split(if segments is .Some(_) { wide * 4.0 } else { wide })
+    }
+    let stops = trace.stops(most, spans.to_u32())
+    budget(stops.len() * outline.points().len() * 2)?
+    // On a helix `right` points away from the axis. A left-handed one is a mirror image.
+    let hand = 1.0f64
+    if path is .Helix { pitch, turns, .. } {
+        clear_of_itself(outline, scale.most(), twist, pitch, turns)?
+        if turns < 0.0 { hand = -1.0 }
+    }
+    let up = frames(trace, stops.view_of())
+    let stations: Vec<Station> = [station(stops[i], up[i], hand, twist, scale.at(stops[i].walked)) for i in 0..stops.len()]
+    folds(path, outline, stops.view_of(), stations.view_of(), closed)?
+    let thin: f64 = if scale.is_even() { 0.0 } else { kernel.profile.unseen(reach) * 0.75 }
+    Swept { outline: move outline, trace: move trace, stops: move stops, stations: move stations, hand, thin }
+}
+
+@deterministic
+priv fn station(s: Stop, up: DVec3, hand: f64, twist: f64, scale: f64) -> Station {
+    // Twist is counter-clockwise seen from the far end.
+    let r = kernel.profile.degrees(-hand * twist * s.walked)
+    let right = DVec3.cross(s.out, up) * hand
+    let (u, v) = ((right * r.x + up * r.y) * scale, (up * r.x - right * r.y) * scale)
+    if DVec3.dot(s.into, s.out) > 1.0 - 1.0e-14 { return Station { origin: s.at, u, v } }
+    // At a corner the outline lies in the plane that halves the turn. Slide each point along the path
+    // onto it.
+    let half = DVec3.normalize(s.into + s.out)
+    let slide = |o: DVec3| -> DVec3 { o - s.out * (DVec3.dot(o, half) / DVec3.dot(s.out, half)) }
+    Station { origin: s.at, u: slide(u), v: slide(v) }
+}
+
+/// Every point of the outline must move forward with the path. Names every bend where it does not, so
+/// that one correction can serve all of them.
+priv fn folds(path: recipe.Path3, outline: kernel.profile.Region, stops: [Stop], stations: [Station], closed: bool) fails { kernel.Fault } {
+    let n = stops.len()
+    let points = outline.points()
+    let first: Option<kernel.Fault> = .None
+    let others: Vec<str> = []
+    let before = false
+    for i in 0..if closed { n } else { n - 1 } {
+        let (a, b) = (stations[i], stations[(i + 1) % n])
+        let (s, t) = (stops[i], stops[(i + 1) % n])
+        let run = b.origin - a.origin
+        let worst = kernel.INFINITY
+        for p in points { worst = kernel.min(worst, DVec3.dot(b.place(p) - a.place(p), run)) }
+        let bad = worst <= DVec3.length_squared(run) * 1.0e-6
+        // Steps in a row are one bend.
+        let fresh = bad && !before
+        before = bad
+        if !fresh { continue }
+        let place = raw_spot((s.at + t.at) * 0.5)
+        if first is .Some(_) {
+            others.push(move place)
+            continue
+        }
+        // How far the outline reaches towards the inside of the bend.
+        let inside = kernel.normalize_or(t.into - s.out, DVec3.normalize_or_zero((t.out - t.into) - (s.into - s.out)))
+        let reach = 0.0
+        for p in points { reach = kernel.max(reach, DVec3.dot(a.place(p) - a.origin, inside)) }
+        let turn = angle_between(s.out, t.into)
+        if turn < 1.0e-6 {
+            first = .Some(kernel.Fault.new("bend_too_tight", "Near $place a straight run of ${show(DVec3.length(run))} m is too short for the corners at its ends: the outline reaches ${show(outline.reach())} m and folds through itself.")
+                .with_fix("move the path's points further apart, or make the outline smaller"))
+            continue
+        }
+        let up = show(std.f64.ceil(reach * 1.05 * 1.0e4) / 1.0e4)
+        first = .Some(kernel.Fault.new("bend_too_tight", "Near $place the path bends with a radius of ${show(DVec3.length(run) / turn)} m, but the outline reaches ${show(reach)} m towards the inside, so it folds through itself.")
+            .with_fix(match path {
+                .Line { .. } => "`round: $up`, or a smaller outline"
+                .Helix { .. } => "`radius: $up`, or a smaller outline"
+                .Spline { .. } => "spread the points out around the bend, or make the outline smaller"
+            }))
+    }
+    if first is .Some(found) {
+        let fault = found.clone()
+        if !others.is_empty() {
+            let more = if others.len() > 6 { " and at ${others.len() - 6} more places" } else { "" }
+            others.truncate(6)
+            fault.message = "${fault.message} It is too tight near ${std.text.join(others, ", ")} as well$more."
+        }
+        fail fault
+    }
+}
+
+/// Neighbouring turns of a helix must not run into each other.
+priv fn clear_of_itself(outline: kernel.profile.Region, scale: f64, twist: f64, pitch: f64, turns: f64) fails { kernel.Fault } {
+    let (low, high) = outline.bounds()
+    let tall = (if twist == 0.0 { high.y - low.y } else { outline.reach() * 2.0 }) * scale
+    if std.f64.abs(turns) > 1.0 && tall >= pitch {
+        fail kernel.Fault.new("helix_overlaps", "`pitch` is ${show(pitch)}, but the outline is ${show(tall)} tall along the axis, so each turn runs into the next.")
+            .with_fix("`pitch: ${show(std.f64.ceil(tall * 1.1 * 1.0e4) / 1.0e4)}`, or a smaller outline")
+    }
+}
+
+/// Two stretches of a sweep meet at `at`, in the rows `pair`. Says so when they are far apart along
+/// the path, and gives a fault when the path only bends too tightly between them.
+priv fn sweep_meets(path: recipe.Path3, plan: Swept, pair: [u64; 2], at: DVec3) -> str fails { kernel.Fault } {
+    let stops = plan.stops.view_of()
+    let (n, closed, whole) = (stops.len(), plan.trace.closed, plan.trace.length())
+    let (from, to) = (std.num.min(pair[0], pair[1]), std.num.max(pair[0], pair[1]))
+    let walk_between = |a: u64, b: u64| -> f64 {
+        let share = stops[b].walked - stops[a].walked
+        (if closed { kernel.rem_euclid(share, 1.0) } else { share }) * whole
+    }
+    if closed && walk_between(to, from) < walk_between(from, to) {
+        let was = from
+        from = to
+        to = was
+    }
+    // Each row ends one step further on.
+    let last = if closed { (to + 1) % n } else { std.num.min(to + 1, n - 1) }
+    let turn = 0.0
+    for step in 0..n {
+        let k = (from + step) % n
+        if k == last { break }
+        turn += angle_between(stops[k].out, stops[(k + 1) % n].into) + (if k == from { 0.0f64 } else { angle_between(stops[k].into, stops[k].out) })
+    }
+    let points = plan.outline.points()
+    let reach = |k: u64| -> f64 {
+        let most = 0.0
+        for p in points { most = kernel.max(most, kernel.distance(plan.stations[k].place(p), stops[k].at)) }
+        most
+    }
+    let tenths = |x: f64| -> str { show(kernel.round(x * 1.0e4) / 1.0e4) }
+    let wide = kernel.max(reach(from), reach(to))
+    let length = walk_between(from, last)
+    if length > wide * 8.0 {
+        if !closed && from == 0 && to + 2 >= n { return "The two ends of the path run into each other" }
+        return "The path comes back within ${tenths(kernel.distance(stops[from].at, stops[to].at))} m of itself, but the outline reaches ${tenths(wide)} m to each side, so it passes through itself"
+    }
+    let radius = length / kernel.max(turn, 1.0e-6)
+    // The path's own point nearest to the middle of the bend.
+    let middle = (stops[from].at + stops[to].at) * 0.5
+    let near = |list: Vec<[f64; 3]>| -> u64 {
+        let best = 0u64
+        for i in 1..list.len() {
+            if kernel.distance_squared(DVec3.from_array(list[i]), middle) < kernel.distance_squared(DVec3.from_array(list[best]), middle) { best = i }
+        }
+        best
+    }
+    let least = show(std.f64.ceil(wide * 1.1 * 1.0e3) / 1.0e3)
+    let (which, fix) = match path {
+        .Line { points, .. } => (" at `points[${near(points)}]`", "use `round: $least` or more with points far enough apart for it, or a smaller outline")
+        .Spline { points, .. } => (" at `points[${near(points)}]`", "spread the points around it, so that the bend has a radius of at least $least, or make the outline smaller")
+        .Helix { .. } => ("", "`radius: $least` or more, or a smaller outline")
+    }
+    fail kernel.Fault.new("bend_too_tight", "The path turns with a radius of about ${tenths(radius)} m$which, but the outline reaches ${tenths(wide)} m to each side, so it passes through itself near ${spot(at)}.")
+        .with_fix(fix)
+}

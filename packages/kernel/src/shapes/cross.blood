@@ -1,0 +1,140 @@
+/// Shapes that pass through themselves. Where a pipe only comes back to itself the two stretches are
+/// joined, as if they had been built apart. Where the skin folds over nothing sensible is left to
+/// join, so that is a fault.
+namespace kernel.shapes
+
+/// The first two triangles of a solid that pass through each other, and where.
+@derive(Copy)
+priv struct Crossing {
+    a: u64
+    b: u64
+    at: DVec3
+}
+
+/// The first row that has one of the corners before welding.
+@deterministic
+priv fn row_of(rows: [Vec<DVec3>], corners: [DVec3; 3]) -> u64 {
+    for i in 0..rows.len() { for p in rows[i] { if p == corners[0] || p == corners[1] || p == corners[2] { return i } } }
+    0
+}
+@deterministic
+pub fn Swept.rows(plan: Swept) -> Vec<Vec<DVec3>> {
+    let points = plan.outline.points()
+    [[s.place(p) for p in points] for s in plan.stations]
+}
+
+/// Whether a kind of shape can pass through itself.
+@deterministic
+priv fn may_cross(op: recipe.Op) -> bool {
+    match op {
+        .Sweep { .. } | .Loft { .. } | .Mesh { .. } => true
+        .Extrude { twist, .. } => twist != 0.0
+        _ => false
+    }
+}
+
+/// The shape itself when it is sound, or joined with what to say about that.
+priv fn unfolded(op: recipe.Op, move solid: kernel.Solid) -> (kernel.Solid, Option<str>) fails { kernel.Fault } {
+    if !may_cross(op) { return (solid, .None) }
+    let .Some(x) = first_crossing(solid)? else { return (solid, .None) }
+    let (one, two) = (solid.corners(x.a), solid.corners(x.b))
+    let note = match op {
+        .Sweep { profile, path, scale, twist, segments } => {
+            let plan = swept(profile, path, scale.view_of(), twist, segments)?
+            let rows = plan.rows()
+            sweep_meets(path, plan, [row_of(rows.view_of(), one), row_of(rows.view_of(), two)], x.at)?
+        }
+        .Loft { sections, smooth, segments } => {
+            let plan = lofted(sections.view_of(), smooth, segments)?
+            let span = |c: [DVec3; 3]| -> u64 { plan.spans[std.num.min(row_of(plan.rows.view_of(), c), plan.spans.len() - 1)] }
+            match try loft_meets([span(one), span(two)], sections.len(), x.at) {
+                .Ok(note) => note.clone()
+                .Err(e) => fail straighter(op, e)
+            }
+        }
+        .Mesh { points, faces, .. } => mesh_meets(solid, points.view_of(), faces.view_of(), x)?
+        _ => fail kernel.Fault.new("twist_crosses", "The twist is so strong for its steps that the walls pass through each other near ${spot(x.at)}.")
+            .with_fix("raise `segments`, or lower `twist`")
+    }
+    (healed(solid)?, .Some("$note near ${spot(x.at)}. The overlap was joined into one solid."))
+}
+
+/// What to say about a skin that closes up to nothing, so that welding left two walls on one edge.
+/// None when it is not about how the skin runs.
+priv fn pinched(op: recipe.Op, welded: kernel.Solid) -> Option<kernel.Fault> {
+    let first = Map.with_capacity<(u32, u32), u64>(welded.triangles.len() * 3)
+    let found: Option<(u64, u64, u64)> = .None
+    for t in 0..welded.triangles.len() {
+        for k in 0u64..3u64 {
+            let edge = (welded.triangles[t][k], welded.triangles[t][(k + 1) % 3])
+            match first.get_cloned(edge) {
+                .None => { first.insert(edge, t) }
+                .Some(other) => if found is .None { found = .Some((other, t, k)) }
+            }
+        }
+        if found is .Some(_) { break }
+    }
+    let .Some((other, t, k)) = found else { return .None }
+    let (one, two) = (welded.corners(other), welded.corners(t))
+    let at = two[k]
+    let close = |note: str| -> kernel.Fault {
+        kernel.Fault.new("skin_pinched", "$note near ${spot(at)}, and only touches there, so it cannot be joined into one solid.")
+            .with_fix("move the two stretches a millimetre closer together or further apart")
+    }
+    match op {
+        .Sweep { profile, path, scale, twist, segments } => {
+            let .Some(plan) = (try swept(profile, path, scale.view_of(), twist, segments)).ok() else { return .None }
+            let rows = plan.rows()
+            match try sweep_meets(path, plan, [row_of(rows.view_of(), one), row_of(rows.view_of(), two)], at) {
+                .Ok(note) => .Some(close(note))
+                .Err(e) => .Some(e.clone())
+            }
+        }
+        .Loft { sections, smooth, segments } => {
+            let .Some(plan) = (try lofted(sections.view_of(), smooth, segments)).ok() else { return .None }
+            let span = |c: [DVec3; 3]| -> u64 { plan.spans[std.num.min(row_of(plan.rows.view_of(), c), plan.spans.len() - 1)] }
+            match try loft_meets([span(one), span(two)], sections.len(), at) {
+                .Ok(note) => .Some(close(note))
+                .Err(e) => .Some(straighter(op, e))
+            }
+        }
+        _ => .None
+    }
+}
+/// A smooth skin swings out before a section with another outline. Where a straight one is sound,
+/// that is the easiest way out.
+priv fn straighter(op: recipe.Op, fault: kernel.Fault) -> kernel.Fault {
+    let out = fault.clone()
+    if op is .Loft { sections, smooth, segments } {
+        if smooth && sections.len() > 2 {
+            if (try build(recipe.Op.Loft { sections: sections.clone(), smooth: false, segments })).ok() is .Some((_, .None)) { out.fix = "`smooth: false`, or ${fault.fix}" }
+        }
+    }
+    out
+}
+
+/// Pieces of a mesh may overlap each other, but one piece not itself.
+priv fn mesh_meets(solid: kernel.Solid, points: [[f64; 3]], faces: [Vec<u32>], x: Crossing) -> str fails { kernel.Fault } {
+    let home = Vec.filled<u64>(solid.triangles.len(), 0)
+    let shells = solid.shells()
+    for s in 0..shells.len() { for t in shells[s] { home[t.to_u64()] = s } }
+    let face = |t: u64| -> u64 {
+        for i in 0..faces.len() {
+            let all = for p in solid.corners(t) {
+                let has = for v in faces[i] { if kernel.distance(DVec3.from_array(points[v.to_u64()]), p) < 1.0e-6 { break true } } else { false }
+                if !has { break false }
+            } else { true }
+            if all { return i }
+        }
+        0
+    }
+    let (a, b) = (face(x.a), face(x.b))
+    if home[x.a] != home[x.b] { return "Two pieces of the mesh pass through each other at `faces[$a]` and `faces[$b]`" }
+    let what = if a == b { "`faces[$a]` folds over itself" } else { "`faces[$a]` and `faces[$b]` pass through each other" }
+    fail kernel.Fault.new("mesh_crosses", "$what near ${spot(x.at)}, so inside and outside are mixed up there.")
+        .with_fix("move their points apart, check that the points of each face go around it in order, or build the pieces separately and join them with `union(...)`")
+}
+
+// Until cutting is ported, a shape that passes through itself is not noticed.
+priv fn first_crossing(_solid: kernel.Solid) -> Option<Crossing> fails { kernel.Fault } { .None }
+priv fn healed(_solid: kernel.Solid) -> kernel.Solid fails { kernel.Fault } { fail kernel.Fault.new("not_ported", "Joining a shape with itself is not ported yet.") }

@@ -1,0 +1,359 @@
+/// Matches one ring of an outline with its counterparts in the other sections of a loft, point by
+/// point.
+namespace kernel.shapes
+
+/// Points of one ring in every section, matched one to one.
+priv struct Column {
+    rings: Vec<Vec<DVec2>>
+    /// A corner in any section divides the skin along its whole length.
+    corners: Vec<bool>
+    /// What the recipe calls the skin from each point to the next.
+    names: Vec<Option<str>>
+}
+
+/// Moved to the middle and scaled to one size.
+@deterministic
+priv fn settled(p: [DVec2]) -> Vec<DVec2> {
+    let c = DVec2.ZERO
+    for q in p { c = c + q }
+    let c = c / p.len().to_f64()
+    let sum = 0.0
+    for q in p { sum += DVec2.length_sq(q - c) }
+    let size = kernel.max(std.f64.sqrt(sum / p.len().to_f64()), 1.0e-12)
+    [(q - c) / size for q in p]
+}
+
+/// The rotation of `b` that puts its points nearest to those of `a`.
+@deterministic
+priv fn nearest_turn(a: [DVec2], b: [DVec2]) -> u64 {
+    let (a, b) = (settled(a), settled(b))
+    let n = a.len()
+    let gap = |k: u64| -> f64 {
+        let sum = 0.0
+        for i in 0..n { sum += DVec2.length_sq(a[i] - b[(i + k) % n]) }
+        sum
+    }
+    let (best, least) = (0u64, gap(0) - 1.0e-6)
+    for k in 1..n {
+        let g = gap(k)
+        if g < least {
+            best = k
+            least = g
+        }
+    }
+    best
+}
+
+/// A ring measured from a chosen start, so that other rings can be read at the same places.
+priv struct Measured {
+    points: Vec<DVec2>
+    /// Where each point is, from 0 up. The whole ring is `whole` long.
+    at: Vec<f64>
+    corner: Vec<bool>
+    names: Vec<Option<str>>
+    whole: f64
+}
+/// By share of the length, from where a ray out of the middle leaves the ring.
+@deterministic
+priv fn Measured.by_length(r: kernel.profile.Ring, ray: DVec2) -> Measured {
+    let n = r.len()
+    let total = r.perimeter()
+    let walked = 0.0
+    let out = Measured { points: r.points.clone(), at: [], corner: sharp(r), names: r.names.clone(), whole: 1.0 }
+    for i in 0..n {
+        out.at.push(walked / total)
+        walked += DVec2.length(r.at(i) - r.at(i + 1))
+    }
+    let c = DVec2.ZERO
+    for p in out.even(0.0) { c = c + p }
+    let c = c / 96.0
+    let (start, far) = (0.0f64, -kernel.INFINITY)
+    for i in 0..n {
+        // Turned so that the ray is +x.
+        let turn = |p: DVec2| -> DVec2 { DVec2.new(DVec2.dot(p, ray), kernel.perp_dot(ray, p)) }
+        let (a, b) = (turn(r.at(i) - c), turn(r.at(i + 1) - c))
+        if a.y <= 0.0 && b.y > 0.0 {
+            let t = -a.y / (b.y - a.y)
+            let x = a.x + (b.x - a.x) * t
+            if x > far {
+                start = out.at[i] + t * DVec2.length(a - b) / total
+                far = x
+            }
+        }
+    }
+    out.shift(start)
+    out
+}
+/// The ring at 96 even places.
+@deterministic
+priv fn Measured.even(m: Measured, shift: f64) -> Vec<DVec2> { [m.read(kernel.rem_euclid(i.to_f64() / 96.0 * m.whole + shift, m.whole)) for i in 0u32..96u32] }
+/// Move the start along the ring.
+@deterministic
+priv fn Measured.shift(mut m: Measured, by: f64) {
+    let n = m.at.len()
+    for i in 0..n {
+        let a = kernel.rem_euclid(m.at[i] - by, m.whole)
+        // Rounding must not send the start to the far end.
+        m.at[i] = if a > m.whole * (1.0 - 1.0e-12) { 0.0 } else { a }
+    }
+    let first = 0u64
+    for i in 1..n { if m.at[i] < m.at[first] { first = i } }
+    m.points = [m.points[(i + first) % n] for i in 0..n]
+    m.at = [m.at[(i + first) % n] for i in 0..n]
+    m.corner = [m.corner[(i + first) % n] for i in 0..n]
+    m.names = [m.names[(i + first) % n].clone() for i in 0..n]
+}
+/// How far two rings lie apart after shifting one, ignoring their size and place.
+@deterministic
+priv fn Measured.gap(m: Measured, other: Measured, shift: f64) -> f64 {
+    let (a, b) = (settled(m.even(shift).view_of()), settled(other.even(0.0).view_of()))
+    let sum = 0.0
+    for i in 0..a.len() { sum += DVec2.length_sq(a[i] - b[i]) }
+    sum
+}
+/// Move the start to where the two rings lie closest, unless they already agree about as well as they
+/// can.
+@deterministic
+priv fn Measured.align(mut m: Measured, other: Measured) {
+    let step = m.whole / 96.0
+    let (best, least) = (0.0f64, m.gap(other, 0.0))
+    for i in 1u32..96u32 {
+        let g = m.gap(other, i.to_f64() * step)
+        if g < least - 1.0e-6 {
+            best = i.to_f64() * step
+            least = g
+        }
+    }
+    let (low, high) = (best - step, best + step)
+    for _ in 0u64..60u64 {
+        let (a, b) = (low + (high - low) * 0.382, low + (high - low) * 0.618)
+        if m.gap(other, a) <= m.gap(other, b) { high = b } else { low = a }
+    }
+    let fine = (low + high) * 0.5
+    if m.gap(other, fine) < m.gap(other, 0.0) * 0.9 - 1.0e-6 { m.shift(fine) }
+}
+/// By corner, then by share of the length to the next one.
+@deterministic
+priv fn Measured.by_corner(r: kernel.profile.Ring, list: [u64], first: u64) -> Measured {
+    let out = Measured { points: [], at: [], corner: [], names: [], whole: list.len().to_f64() }
+    let n = r.len()
+    for k in 0..list.len() {
+        let (from, to) = (list[(first + k) % list.len()], list[(first + k + 1) % list.len()])
+        let steps = if list.len() == 1 { n } else { (to + n - from) % n }
+        let edges: Vec<f64> = [DVec2.length(r.at(from + i) - r.at(from + i + 1)) for i in 0..steps]
+        let total = 0.0
+        for e in edges { total += e }
+        let walked = 0.0
+        for i in 0..steps {
+            out.points.push(r.at(from + i))
+            out.at.push(k.to_f64() + walked / total)
+            out.corner.push(i == 0)
+            out.names.push(r.names[(from + i) % n].clone())
+            walked += edges[i]
+        }
+    }
+    out
+}
+@deterministic
+priv fn Measured.read(m: Measured, at: f64) -> DVec2 {
+    let n = m.at.len()
+    let j = std.slice.partition_point(m.at.view_of(), |x: f64| -> bool { x <= at })
+    let (a, b) = ((j + n - 1) % n, j % n)
+    let from = if j == 0 { m.at[a] - m.whole } else { m.at[a] }
+    let to = if j == n { m.at[b] + m.whole } else { m.at[b] }
+    kernel.lerp2(m.points[a], m.points[b], kernel.clamp((at - from) / kernel.max(to - from, 1.0e-12), 0.0, 1.0))
+}
+
+/// Shortest way from b to a around a ring of this length.
+@inline @deterministic
+priv fn wrap(d: f64, whole: f64) -> f64 { d - kernel.round(d / whole) * whole }
+
+/// Where a point of one ring lies on another: the place, and the step to add to it.
+@derive(Copy)
+priv struct Pair {
+    at: f64
+    step: f64
+}
+/// Read a map between two rings of equal length, given at some places, linearly in between.
+@deterministic
+priv fn bent(pairs: [Pair], at: f64, whole: f64) -> f64 {
+    if pairs.is_empty() { return at }
+    let (next, last) = (pairs[0], pairs[0])
+    let ahead = |x: f64| -> f64 { kernel.rem_euclid(x - at, whole) }
+    let behind = |x: f64| -> f64 { kernel.rem_euclid(at - x, whole) }
+    for p in pairs {
+        if ahead(p.at) < ahead(next.at) { next = p }
+        if behind(p.at) < behind(last.at) { last = p }
+    }
+    let (u, v) = (behind(last.at), ahead(next.at))
+    at + (if u + v < 1.0e-12 { last.step } else { (last.step * v + next.step * u) / (u + v) })
+}
+
+/// One place around the skin, and the point each section already has there.
+priv struct Meeting {
+    at: f64
+    corner: bool
+    own: Vec<Option<u64>>
+}
+/// A point of a section and a place that it may belong to.
+@derive(Copy)
+priv struct Near {
+    gap: f64
+    mark: u64
+    place: u64
+}
+
+/// Read every ring at the places where any of them has a point. Corners that are close enough pair
+/// up, then points on curves do the same between them.
+@deterministic
+priv fn merged(list: [Measured]) -> Column {
+    let whole = list[0].whole
+    let count = |m: Measured, corner: bool| -> u64 {
+        let n = 0u64
+        for c in m.corner { if c == corner { n += 1 } }
+        n
+    }
+    let places: Vec<Meeting> = []
+    // For each section, the pairs so far: the place, and its own position minus that.
+    let pairs: Vec<Vec<Pair>> = [[] for _ in 0..list.len()]
+    for corner in [true, false] {
+        let order: Vec<u64> = [s for s in 0..list.len()]
+        order.sort_by(|a: u64, b: u64| -> Ordering {
+            let (p, q) = (count(list[a], corner), count(list[b], corner))
+            if p > q { .Less } else if p < q { .Greater } else { .Equal }
+        })
+        let most = 1u64
+        for m in list { most = std.num.max(most, if corner { count(m, true) } else { m.points.len() }) }
+        let room = 0.34 * whole / most.to_f64()
+        for s in order {
+            // Where each point would be, after the corners moved.
+            let back: Vec<Pair> = [Pair { at: p.at + p.step, step: -p.step } for p in pairs[s]]
+            let marks: Vec<u64> = [i for i in 0..list[s].points.len() if list[s].corner[i] == corner]
+            let spots: Vec<f64> = [bent(back.view_of(), list[s].at[i], whole) for i in marks]
+            let near: Vec<Near> = []
+            for k in 0..marks.len() {
+                for p in 0..places.len() {
+                    let gap = std.f64.abs(wrap(spots[k] - places[p].at, whole))
+                    if gap <= room { near.push(Near { gap, mark: k, place: p }) }
+                }
+            }
+            near.sort_by(|a: Near, b: Near| -> Ordering { if a.gap < b.gap { .Less } else if a.gap > b.gap { .Greater } else { .Equal } })
+            let done = Vec.filled<bool>(marks.len(), false)
+            for x in near {
+                if done[x.mark] || places[x.place].own[s] is .Some(_) { continue }
+                let i = marks[x.mark]
+                let at = places[x.place].at
+                let step = wrap(list[s].at[i] - at, whole)
+                // Points must stay in order around the ring.
+                let ordered = for q in pairs[s] {
+                    let gap = wrap(at - q.at, whole)
+                    if !(gap * (gap + step - q.step) > 0.0) { break false }
+                } else { true }
+                if !ordered { continue }
+                done[x.mark] = true
+                places[x.place].own[s] = .Some(i)
+                if corner { places[x.place].corner = true }
+                pairs[s].push(Pair { at, step })
+            }
+            for k in 0..marks.len() {
+                if done[k] { continue }
+                let at = kernel.rem_euclid(spots[k], whole)
+                let own = Vec.filled<Option<u64>>(list.len(), .None)
+                own[s] = .Some(marks[k])
+                places.push(Meeting { at, corner, own: move own })
+                pairs[s].push(Pair { at, step: wrap(list[s].at[marks[k]] - at, whole) })
+            }
+        }
+    }
+    places.sort_by(|a: Meeting, b: Meeting| -> Ordering { if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    let rings: Vec<Vec<DVec2>> = []
+    for s in 0..list.len() {
+        let ring: Vec<DVec2> = []
+        for p in places {
+            ring.push(match p.own[s] {
+                .Some(i) => list[s].points[i]
+                .None => list[s].read(kernel.rem_euclid(bent(pairs[s].view_of(), p.at, whole), whole))
+            })
+        }
+        rings.push(move ring)
+    }
+    // Names come from the first section that has any, and hold until its next point.
+    let names = Vec.filled<Option<str>>(places.len(), .None)
+    let named = for s in 0..list.len() { if any_name(list[s].names.view_of()) { break s } } else { list.len() }
+    if named < list.len() {
+        let now: Option<str> = .None
+        for k in 0..places.len() { if places[k].own[named] is .Some(i) { now = list[named].names[i].clone() } }
+        for k in 0..places.len() {
+            if places[k].own[named] is .Some(i) { now = list[named].names[i].clone() }
+            names[k] = now.clone()
+        }
+    }
+    Column { rings: move rings, corners: [p.corner for p in places], names: move names }
+}
+@deterministic
+priv fn any_name(names: [Option<str>]) -> bool {
+    for n in names { if n is .Some(_) { return true } }
+    false
+}
+
+/// `rings` has the counterparts of one ring, a section after another.
+@deterministic
+priv fn column(rings: [kernel.profile.Ring]) -> Column {
+    let n = rings[0].len()
+    let corners: Vec<Vec<bool>> = [sharp(r) for r in rings]
+    let equal = n <= 512
+    for r in rings { if r.len() != n { equal = false } }
+    if equal {
+        let shift: Vec<u64> = [nearest_turn(rings[0].points.view_of(), r.points.view_of()) for r in rings]
+        let all = Vec.filled<bool>(n, false)
+        for s in 0..rings.len() { for i in 0..n { if corners[s][(i + shift[s]) % n] { all[i] = true } } }
+        // Points pair up when their corners do.
+        if marked(all.view_of()) == marked(corners[0].view_of()) {
+            let names = Vec.filled<Option<str>>(n, .None)
+            for s in 0..rings.len() {
+                if any_name(rings[s].names.view_of()) {
+                    for i in 0..n { names[i] = rings[s].names[(i + shift[s]) % n].clone() }
+                    break
+                }
+            }
+            return Column { rings: [[rings[s].at(i + shift[s]) for i in 0..n] for s in 0..rings.len()], corners: move all, names: move names }
+        }
+    }
+    let lists: Vec<Vec<u64>> = [[i for i in 0..c.len() if c[i]] for c in corners]
+    let count = lists[0].len()
+    let paired = count > 0
+    for l in lists { if l.len() != count { paired = false } }
+    if paired {
+        let at = |s: u64| -> Vec<DVec2> { [rings[s].at(i) for i in lists[s]] }
+        let first = at(0)
+        let list: Vec<Measured> = [Measured.by_corner(rings[s], lists[s].view_of(), nearest_turn(first.view_of(), at(s).view_of())) for s in 0..rings.len()]
+        return merged(list.view_of())
+    }
+    // Measure from the side where the outlines agree best, so that shapes with a mirror line keep it.
+    let from = |ray: DVec2| -> (f64, Vec<Measured>) {
+        let list: Vec<Measured> = [Measured.by_length(r, ray) for r in rings]
+        let sum = 0.0
+        for i in 1..list.len() { sum += list[i].gap(list[i - 1], 0.0) }
+        (sum, list)
+    }
+    let (least, list) = from(DVec2.Y)
+    for ray in [DVec2.X, -DVec2.Y, -DVec2.X] {
+        let (sum, next) = from(ray)
+        if sum < least - 1.0e-6 {
+            least = sum
+            list = move next
+        }
+    }
+    for i in 1..list.len() {
+        let m = list[i].clone()
+        m.align(list[i - 1])
+        list[i] = move m
+    }
+    merged(list.view_of())
+}
+@deterministic
+priv fn marked(list: [bool]) -> u64 {
+    let n = 0u64
+    for x in list { if x { n += 1 } }
+    n
+}

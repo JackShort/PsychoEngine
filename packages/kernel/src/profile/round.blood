@@ -1,0 +1,241 @@
+/// Fillets on the corners of an outline.
+namespace kernel.profile
+
+/// Rounding leaves gentler turns alone: 5 degrees.
+priv const LEAST_TURN: f64 = 0.0873
+
+/// The outline between two corners, walked away from the first one.
+priv struct Run {
+    points: Vec<DVec2>
+    smooth: Vec<bool>
+    /// Distance walked to each point.
+    walked: Vec<f64>
+}
+/// The points at the given places of a ring.
+@deterministic
+priv fn Run.new(ring: Ring, index: [u64]) -> Run {
+    let points = [ring.points[i] for i in index]
+    let walked: Vec<f64> = [0.0]
+    for i in 1..points.len() { walked.push(walked[i - 1] + DVec2.length(points[i - 1] - points[i])) }
+    Run { points: move points, smooth: [ring.smooth[i] for i in index], walked: move walked }
+}
+@inline @deterministic
+priv fn Run.length(r: Run) -> f64 { r.walked[r.walked.len() - 1] }
+
+/// An arc that touches both runs beside a corner.
+@derive(Copy)
+priv struct Fillet {
+    center: DVec2
+    before: DVec2
+    after: DVec2
+    /// How much of each run it uses up.
+    back: f64
+    ahead: f64
+}
+
+/// Runs shifted sideways by the radius cross at the centre of the arc.
+@deterministic
+priv fn fillet(back: Run, ahead: Run, radius: f64) -> Option<Fillet> {
+    let corner = ahead.points[0]
+    let a = DVec2.normalize_or_zero(corner - back.points[1])
+    let b = DVec2.normalize_or_zero(ahead.points[1] - corner)
+    let (cross, dot) = (kernel.perp_dot(a, b), DVec2.dot(a, b))
+    let side = kernel.signum(cross)
+    // tan of half the turn.
+    let reach = radius * std.f64.abs(cross) / kernel.max(1.0 + dot, 1.0e-12)
+    if reach <= back.walked[1] * (1.0 + 1.0e-9) && reach <= ahead.walked[1] * (1.0 + 1.0e-9) || back.points.len() == 2 && ahead.points.len() == 2 {
+        let before = corner - a * reach
+        return .Some(Fillet { center: before + kernel.perp(a) * side * radius, before, after: corner + b * reach, back: reach, ahead: reach })
+    }
+    // The back run is walked against the outline, so its left is the other way.
+    let (p, q) = (shifted(back, -side, radius), shifted(ahead, side, radius))
+    let best: Option<Fillet> = .None
+    let along = |run: Run, k: u64, d: DVec2| -> bool { DVec2.dot(d, run.points[k + 1] - run.points[k]) > 0.0 }
+    for i in 0..p.len() - 1 {
+        for j in 0..q.len() - 1 {
+            let (d, e, o) = (p[i + 1] - p[i], q[j + 1] - q[j], q[j] - p[i])
+            let den = kernel.perp_dot(d, e)
+            // A segment that turned over lies past the centre of its curve.
+            if std.f64.abs(den) < 1.0e-18 || !along(back, i, d) || !along(ahead, j, e) { continue }
+            let (s, t) = (kernel.perp_dot(o, e) / den, kernel.perp_dot(o, d) / den)
+            let inside = |x: f64| -> bool { x >= -1.0e-9 && x <= 1.0 + 1.0e-9 }
+            if !inside(s) || !inside(t) { continue }
+            let (before, u) = spot(back, i, s)
+            let (after, v) = spot(ahead, j, t)
+            let center = p[i] + d * s
+            // The arc has to turn the way the corner does.
+            if kernel.perp_dot(before - center, after - center) * side <= 0.0 { continue }
+            if best is .Some(b) { if !(u + v < b.back + b.ahead) { continue } }
+            best = .Some(Fillet { center, before, after, back: u, ahead: v })
+        }
+    }
+    best
+}
+/// Along a curve the shifted segments no longer meet, so they are joined with mitres.
+@deterministic
+priv fn shifted(run: Run, side: f64, radius: f64) -> Vec<DVec2> {
+    let n = run.points.len()
+    let normal = |i: u64| -> DVec2 { kernel.perp(DVec2.normalize_or_zero(run.points[i + 1] - run.points[i])) * side }
+    let out: Vec<DVec2> = []
+    for i in 0..n {
+        let (p, q) = (normal(std.num.max(i, 1) - 1), normal(std.num.min(i, n - 2)))
+        out.push(run.points[i] + (p + q) * radius / kernel.max(1.0 + DVec2.dot(p, q), 0.1))
+    }
+    out
+}
+@deterministic
+priv fn spot(run: Run, k: u64, t: f64) -> (DVec2, f64) {
+    let t = kernel.clamp(t, 0.0, 1.0)
+    (kernel.lerp2(run.points[k], run.points[k + 1], t), run.walked[k] + t * (run.walked[k + 1] - run.walked[k]))
+}
+
+/// Round every corner of a region. An arc that would run into another part of the outline, across a
+/// narrow neck or into a hole, shrinks until it clears.
+priv fn rounded_region(from: Region, radius: f64, mut detail: Detail) -> Region {
+    let most: Vec<Vec<f64>> = []
+    for a in from.areas { for r in a.rings { most.push(Vec.filled<f64>(r.len(), radius)) } }
+    for _ in 0u64..200u64 {
+        let out = from.clone()
+        let arcs: Vec<Vec<Option<u64>>> = []
+        for a in 0..from.areas.len() {
+            for k in 0..from.areas[a].rings.len() {
+                let (r, arc) = arced(from.areas[a].rings[k], most[arcs.len()].view_of(), mut detail)
+                out.areas[a].rings[k] = move r
+                arcs.push(move arc)
+            }
+        }
+        let shrink = clashes(from, out, arcs.view_of())
+        if shrink.is_empty() { return out }
+        for (r, c) in shrink { most[r][c] *= 0.75 }
+    }
+    from.clone()
+}
+
+/// The corners, as (ring, point), whose arcs spoil the outline. Each is listed once.
+priv fn clashes(from: Region, out: Region, arcs: [Vec<Option<u64>>]) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    // A tiny sliver can turn over without crossing itself.
+    let r = 0u64
+    for a in 0..from.areas.len() {
+        for k in 0..from.areas[a].rings.len() {
+            if from.areas[a].rings[k].area() * out.areas[a].rings[k].area() <= 0.0 { whole(arcs, r, mut found) }
+            r += 1
+        }
+    }
+    if !found.is_empty() { return found }
+    let grid: Vec<Vec<Cell>> = []
+    for a in out.areas { for r in a.rings { grid.push(cells(r)) } }
+    if crossing(grid.view_of()) is .Some((p, q)) {
+        for s in [p, q] {
+            for i in [s.index, (s.index + 1) % arcs[s.ring].len()] { if arcs[s.ring][i] is .Some(c) { add(mut found, s.ring, c) } }
+        }
+        return found
+    }
+    // A small hole may be left outside a corner without touching its arc.
+    let first = 0u64
+    for a in out.areas {
+        let lost = for k in 1..a.rings.len() { if !contains(a.rings[0], a.rings[k].points[0]) { break true } } else { false }
+        if lost { whole(arcs, first, mut found) }
+        first += a.rings.len()
+    }
+    found
+}
+priv fn whole(arcs: [Vec<Option<u64>>], r: u64, mut found: Vec<(u64, u64)>) {
+    for arc in arcs[r] { if arc is .Some(c) { add(mut found, r, c) } }
+}
+priv fn add(mut found: Vec<(u64, u64)>, r: u64, c: u64) {
+    for (q, d) in found { if q == r && d == c { return } }
+    found.push((r, c))
+}
+
+/// Round every corner with an arc of `radius`. Where neighbouring arcs would overlap, both shrink to
+/// share the edge between them.
+pub fn corners(ring: Ring, radius: f64, mut detail: Detail) -> Ring {
+    let most = Vec.filled<f64>(ring.len(), radius)
+    let (out, _) = arced(ring, most.view_of(), mut detail)
+    out
+}
+/// `most` limits the arc at each point. Also returns the corner that each new point belongs to.
+priv fn arced(ring: Ring, most: [f64], mut detail: Detail) -> (Ring, Vec<Option<u64>>) {
+    let n = ring.len()
+    let list: Vec<u64> = [i for i in 0..n if ring.is_corner(i, LEAST_TURN)]
+    let m = list.len()
+    if m == 0 { return (ring.clone(), Vec.filled<Option<u64>>(n, .None)) }
+    let span = |k: u64| -> Vec<u64> {
+        let (from, to) = (list[k], list[(k + 1) % m])
+        let len = if m == 1 { n } else { (to + n - from) % n }
+        [i % n for i in from..from + len + 1]
+    }
+    let ahead: Vec<Run> = [Run.new(ring, span(k).view_of()) for k in 0..m]
+    let back: Vec<Run> = []
+    for k in 0..m {
+        let index = span((k + m - 1) % m)
+        index.reverse()
+        back.push(Run.new(ring, index.view_of()))
+    }
+    let radii: Vec<f64> = [most[i] for i in list]
+    let fits = Vec.filled<Option<Fillet>>(m, .None)
+    for _ in 0u64..200u64 {
+        let scale = Vec.filled<f64>(m, 1.0)
+        for k in 0..m {
+            fits[k] = fillet(back[k], ahead[k], radii[k])
+            if fits[k] is .None { scale[k] = 0.92 }
+        }
+        for k in 0..m {
+            let next = (k + 1) % m
+            let .Some(a) = fits[k] else { continue }
+            let .Some(b) = fits[next] else { continue }
+            let used = a.ahead + b.back
+            let room = ahead[k].length()
+            if used > room * (1.0 + 1.0e-9) {
+                // Curved runs are not proportional, so step a little further.
+                let f = room / used * (if ahead[k].points.len() > 2 { 0.98f64 } else { 1.0f64 })
+                scale[k] = kernel.min(scale[k], f)
+                scale[next] = kernel.min(scale[next], f)
+            }
+        }
+        let still = for s in scale { if s != 1.0 { break false } } else { true }
+        if still { break }
+        for k in 0..m { radii[k] *= scale[k] }
+    }
+    let out = Ring.empty()
+    let owner: Vec<Option<u64>> = []
+    let fit = |k: u64| -> Option<Fillet> { if radii[k] > 1.0e-6 { fits[k] } else { .None } }
+    for k in 0..m {
+        let start = 0.0
+        if fit(k) is .Some(f) {
+            let (p, q) = (f.before - f.center, f.after - f.center)
+            let angle = turned(p, q)
+            let pieces = detail.pieces(radii[k], angle)
+            for i in 0u32..pieces + 1u32 {
+                let v = if i == 0 { p } else if i == pieces { q } else { rotated(polar(1.0, angle * i.to_f64() / pieces.to_f64()), p) }
+                out.push(f.center + v, true)
+                owner.push(.Some(list[k]))
+            }
+            // The arc is a face of its own, and the edge goes on after it.
+            let at = std.num.max(std.slice.partition_point(ahead[k].walked.view_of(), |w: f64| -> bool { w <= f.ahead + 1.0e-6 }), 1) - 1
+            out.names[out.names.len() - 1] = ring.names[(list[k] + at) % n].clone()
+            start = f.ahead
+        } else {
+            out.push_named(ahead[k].points[0], false, ring.names[list[k]].clone())
+            owner.push(.None)
+        }
+        let end = ahead[k].length() - (match fit((k + 1) % m) { .Some(f) => f.back, .None => 0.0 })
+        for i in 1..ahead[k].points.len() - 1 {
+            if ahead[k].walked[i] > start + 1.0e-6 && ahead[k].walked[i] < end - 1.0e-6 {
+                out.push_named(ahead[k].points[i], ahead[k].smooth[i], ring.names[(list[k] + i) % n].clone())
+                owner.push(.None)
+            }
+        }
+    }
+    // Arcs that share an edge fully meet in one point.
+    let kept = Ring.empty()
+    let whose: Vec<Option<u64>> = []
+    for i in 0..out.len() {
+        if DVec2.length(out.at(i) - out.at(i + 1)) > kernel.WELD * 2.0 {
+            kept.push_named(out.points[i], out.smooth[i], out.names[i].clone())
+            whose.push(owner[i])
+        }
+    }
+    (kept, whose)
+}

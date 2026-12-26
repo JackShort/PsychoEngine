@@ -1,0 +1,297 @@
+/// Triangles for flat areas. Every outline point is used and none is added, so caps meet walls edge
+/// to edge. Ear clipping on exact integers gives a valid start, then edges are flipped until no
+/// triangle can be fatter (Lawson 1977).
+namespace kernel.profile
+
+/// Indices count through the outer ring, then each hole in order. Triangles are counter-clockwise.
+pub fn triangulate(area: Area) -> Vec<[u32; 3]> fails { kernel.Fault } {
+    let points: Vec<DVec2> = []
+    for r in area.rings { for p in r.points { points.push(p) } }
+    let grid = [cell(p) for p in points]
+    if points.len() > 20_000 {
+        fail kernel.Fault.new("outline_too_detailed", "The outline has ${points.len()} points. The limit is 20000.").with_fix("use fewer segments")
+    }
+    let n = area.rings[0].len()
+    let convex = area.rings.len() == 1
+    if convex { for i in 0..n { if side(grid[i], grid[(i + 1) % n], grid[(i + 2) % n]) <= 0 { convex = false; break } } }
+    let out = if convex { halved(n) } else { clip(grid.view_of(), bridge(area, grid.view_of())?)? }
+    flip(points.view_of(), grid.view_of(), mut out)
+    out
+}
+
+/// Cut off every second corner until nothing is left. This keeps triangles of a round cap as large
+/// and as even as they can be.
+@deterministic
+priv fn halved(n: u64) -> Vec<[u32; 3]> {
+    let ring: Vec<u32> = [i.to_u32() for i in 0..n]
+    let out: Vec<[u32; 3]> = []
+    while ring.len() > 2 {
+        let rest: Vec<u32> = []
+        let i = 0u64
+        while i < ring.len() {
+            rest.push(ring[i])
+            if i + 1 < ring.len() {
+                let end = ring[(i + 2) % ring.len()]
+                if end != ring[i] { out.push([ring[i], ring[i + 1], end]) }
+            }
+            i += 2
+        }
+        ring = move rest
+    }
+    out
+}
+
+priv fn broken(why: str) -> kernel.Fault {
+    kernel.Fault.new("outline_unfillable", "The outline could not be filled: $why.").with_fix("move points that nearly touch another edge further away")
+}
+
+/// How far a point of the ring is from the hole, squared, and its place in the ring.
+@derive(Copy, Eq)
+priv struct Way {
+    hi: u64
+    lo: u64
+    at: u64
+}
+impl Ord for Way {
+    /// The heap hands out the greatest first, so the nearest counts as the greatest.
+    fn cmp(a: Way, b: Way) -> Ordering {
+        if a.hi != b.hi { if a.hi < b.hi { .Greater } else { .Less } }
+        else if a.lo != b.lo { if a.lo < b.lo { .Greater } else { .Less } }
+        else if a.at != b.at { if a.at < b.at { .Greater } else { .Less } }
+        else { .Equal }
+    }
+    fn unordered(_v: Way) -> bool { false }
+}
+@deterministic
+priv fn way(from: Cell, to: Cell, at: u64) -> Way {
+    let (dx, dy) = (std.i64.abs(to.x - from.x).to_u64(), std.i64.abs(to.y - from.y).to_u64())
+    let (a, b) = (std.u64.mul_wide(dx, dx), std.u64.mul_wide(dy, dy))
+    // Coordinates have at most 45 bits, so only the lower halves can run over.
+    let room = 0xffff_ffff_ffff_ffffu64 - a.lo
+    if b.lo > room { Way { hi: a.hi + b.hi + 1, lo: b.lo - room - 1, at } } else { Way { hi: a.hi + b.hi, lo: a.lo + b.lo, at } }
+}
+
+@inline @deterministic
+priv fn before(a: Cell, b: Cell) -> bool { a.x < b.x || a.x == b.x && a.y < b.y }
+
+/// Join holes to the outer ring, giving one ring that visits some points twice.
+priv fn bridge(area: Area, grid: [Cell]) -> Vec<u32> fails { kernel.Fault } {
+    let ring: Vec<u32> = [i.to_u32() for i in 0..area.rings[0].len()]
+    let holes: Vec<Vec<u32>> = []
+    let at = ring.len()
+    for k in 1..area.rings.len() {
+        let n = area.rings[k].len()
+        // The rightmost point first. The rightmost hole always sees the outer ring.
+        let far = 0u64
+        for i in 1..n { if before(grid[at + far], grid[at + i]) { far = i } }
+        holes.push([(at + (i + far) % n).to_u32() for i in 0..n])
+        at += n
+    }
+    holes.sort_by(|a: Vec<u32>, b: Vec<u32>| -> Ordering {
+        let (p, q) = (grid[a[0].to_u64()], grid[b[0].to_u64()])
+        if before(q, p) { .Less } else if before(p, q) { .Greater } else { .Equal }
+    })
+    for i in 0..holes.len() {
+        let start = holes[i][0]
+        let m = grid[start.to_u64()]
+        let near = std.BinaryHeap.from_vec([way(m, grid[ring[k].to_u64()], k) for k in 0..ring.len()])
+        let found: Option<u64> = .None
+        while near.pop() is .Some(w) {
+            if clear(grid, ring.view_of(), holes.view_of(), i, w.at) { found = .Some(w.at); break }
+        }
+        let .Some(k) = found else { fail broken("a hole has no clear way to the outer edge") }
+        let next: Vec<u32> = Vec.with_capacity(ring.len() + holes[i].len() + 2)
+        for j in 0..k + 1 { next.push(ring[j]) }
+        for v in holes[i] { next.push(v) }
+        next.push(start)
+        next.push(ring[k])
+        for j in k + 1..ring.len() { next.push(ring[j]) }
+        ring = move next
+    }
+    ring
+}
+/// Whether the hole's first point sees the corner `k` of the ring.
+@deterministic
+priv fn clear(grid: [Cell], ring: [u32], holes: [Vec<u32>], hole: u64, k: u64) -> bool {
+    let m = grid[holes[hole][0].to_u64()]
+    let v = grid[ring[k].to_u64()]
+    let l = ring.len()
+    let (a, b) = (grid[ring[(k + l - 1) % l].to_u64()], grid[ring[(k + 1) % l].to_u64()])
+    // Inside the corner at v.
+    let inside = if side(a, v, b) > 0 { side(a, v, m) > 0 && side(v, b, m) > 0 } else { side(a, v, m) > 0 || side(v, b, m) > 0 }
+    if !inside || !free(grid, ring, m, v) { return false }
+    for i in hole..holes.len() { if !free(grid, holes[i].view_of(), m, v) { return false } }
+    true
+}
+/// Whether no edge of the list is in the way from m to v.
+@deterministic
+priv fn free(grid: [Cell], list: [u32], m: Cell, v: Cell) -> bool {
+    let (low, high) = (Cell { x: std.num.min(m.x, v.x), y: std.num.min(m.y, v.y) }, Cell { x: std.num.max(m.x, v.x), y: std.num.max(m.y, v.y) })
+    for j in 0..list.len() {
+        let (p, q) = (grid[list[j].to_u64()], grid[list[(j + 1) % list.len()].to_u64()])
+        let beside = std.num.max(p.x, q.x) < low.x || std.num.min(p.x, q.x) > high.x || std.num.max(p.y, q.y) < low.y || std.num.min(p.y, q.y) > high.y
+        if beside { continue }
+        if p == v || q == v || p == m || q == m {
+            // Sharing an end is fine unless the edge runs along the bridge.
+            let other = if p == v || p == m { q } else { p }
+            if !(other == v || other == m || side(m, v, other) != 0 || !touch(m, v, other, other)) { return false }
+        } else if touch(m, v, p, q) { return false }
+    }
+    true
+}
+
+/// Cut off one corner after another that has nothing inside. The ring is a linked list, and only
+/// corners that bend inward can be in the way, so they are looked up on a grid.
+priv fn clip(grid: [Cell], move ring: Vec<u32>) -> Vec<[u32; 3]> fails { kernel.Fault } {
+    let n = ring.len()
+    let c = [grid[v.to_u64()] for v in ring]
+    let next: Vec<u64> = [(k + 1) % n for k in 0..n]
+    let prev: Vec<u64> = [(k + n - 1) % n for k in 0..n]
+    let bent: Vec<bool> = [side(c[prev[k]], c[k], c[next[k]]) <= 0 for k in 0..n]
+    let near = Buckets.new(c.clone())
+    let out: Vec<[u32; 3]> = Vec.with_capacity(n)
+    let (at, left) = (0u64, n)
+    while left > 3 {
+        let tried = 0u64
+        while bent[at] || near.any(c[prev[at]], c[at], c[next[at]], bent.view_of()) {
+            at = next[at]
+            tried += 1
+            if tried == left { fail broken("it has no simple inside") }
+        }
+        let (p, q) = (prev[at], next[at])
+        out.push([ring[p], ring[at], ring[q]])
+        next[p] = q
+        prev[q] = p
+        bent[at] = false
+        left -= 1
+        for k in [p, q] { bent[k] = side(c[prev[k]], c[k], c[next[k]]) <= 0 }
+        // Step past the new edge, or one corner would collect every triangle.
+        at = next[q]
+    }
+    // The last three from where the ring began.
+    let first = for k in 0..n { if next[prev[k]] == k { break k } } else { 0u64 }
+    let (a, b, d) = (first, next[first], next[next[first]])
+    if side(c[a], c[b], c[d]) <= 0 { fail broken("it has no simple inside") }
+    out.push([ring[a], ring[b], ring[d]])
+    out
+}
+
+/// Points in square buckets, about two in each.
+priv struct Buckets {
+    points: Vec<Cell>
+    low: Cell
+    size: f64
+    wide: u64
+    /// Where each bucket starts in `order`, row after row.
+    starts: Vec<u32>
+    order: Vec<u32>
+}
+@deterministic
+priv fn Buckets.new(move points: Vec<Cell>) -> Buckets {
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = Cell { x: std.num.min(low.x, p.x), y: std.num.min(low.y, p.y) }
+        high = Cell { x: std.num.max(high.x, p.x), y: std.num.max(high.y, p.y) }
+    }
+    let (across, along) = ((high.x - low.x).to_f64() + 1.0, (high.y - low.y).to_f64() + 1.0)
+    let count = points.len().to_f64() * 0.5 + 1.0
+    // A long thin outline gets no more buckets than a square one.
+    let size = kernel.max(std.f64.sqrt(across * along / count), kernel.max(across, along) / count)
+    let (wide, tall) = ((across / size).to_u64() + 1, (along / size).to_u64() + 1)
+    let starts = Vec.filled<u32>(wide * tall + 1, 0)
+    let home: Vec<u64> = [((p.y - low.y).to_f64() / size).to_u64() * wide + ((p.x - low.x).to_f64() / size).to_u64() for p in points]
+    for h in home { starts[h + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    // Dealt out in order, each bucket has its points as they come.
+    let place = starts.clone()
+    let order = Vec.filled<u32>(home.len(), 0)
+    for i in 0..home.len() {
+        order[place[home[i]].to_u64()] = i.to_u32()
+        place[home[i]] += 1
+    }
+    Buckets { points: move points, low, size, wide, starts: move starts, order: move order }
+}
+/// Whether a wanted point other than its corners lies in the triangle.
+@deterministic
+priv fn Buckets.any(b: Buckets, p: Cell, q: Cell, r: Cell, wanted: [bool]) -> bool {
+    let row_of = |y: i64| -> u64 { ((y - b.low.y).to_f64() / b.size).to_u64() }
+    let (first, last) = (row_of(std.num.min(std.num.min(p.y, q.y), r.y)), row_of(std.num.max(std.num.max(p.y, q.y), r.y)))
+    let local = |a: Cell| -> DVec2 { DVec2.new((a.x - b.low.x).to_f64(), (a.y - b.low.y).to_f64()) }
+    let (lp, lq, lr) = (local(p), local(q), local(r))
+    for row in first..last + 1 {
+        // How far the triangle reaches within this row, and a little more.
+        let (bottom, top) = ((row.to_f64() - 0.01) * b.size, (row.to_f64() + 1.01) * b.size)
+        let (from, to) = (std.f64.MAX, -std.f64.MAX)
+        for (s, t) in [(lp, lq), (lq, lr), (lr, lp)] {
+            let (s, t) = if s.y <= t.y { (s, t) } else { (t, s) }
+            if t.y < bottom || s.y > top { continue }
+            for y in [kernel.max(s.y, bottom), kernel.min(t.y, top)] {
+                let x: f64 = if t.y > s.y { s.x + (t.x - s.x) * kernel.clamp((y - s.y) / (t.y - s.y), 0.0, 1.0) } else { s.x }
+                from = kernel.min(from, x)
+                to = kernel.max(to, x)
+            }
+            if t.y - s.y < 1.0 {
+                from = kernel.min(from, kernel.min(s.x, t.x))
+                to = kernel.max(to, kernel.max(s.x, t.x))
+            }
+        }
+        if from > to { continue }
+        let column = |x: f64| -> u64 { std.num.min(kernel.max(x, 0.0).to_u64(), b.wide - 1) }
+        let (one, end) = (b.starts[row * b.wide + column(from / b.size - 0.01)].to_u64(), b.starts[row * b.wide + column(to / b.size + 0.01) + 1].to_u64())
+        for k in one..end {
+            let i = b.order[k].to_u64()
+            if !wanted[i] { continue }
+            let x = b.points[i]
+            if x != p && x != q && x != r && side(p, q, x) >= 0 && side(q, r, x) >= 0 && side(r, p, x) >= 0 { return true }
+        }
+    }
+    false
+}
+
+/// Turns the edge between two triangles wherever that makes the smaller angles larger.
+@deterministic
+priv fn flip(points: [DVec2], grid: [Cell], mut triangles: Vec<[u32; 3]>) {
+    let key = |a: u32, b: u32| -> u64 { a.to_u64() << 32 | b.to_u64() }
+    let owner = Map.with_capacity<u64, u32>(triangles.len() * 3)
+    let queue: Vec<(u32, u32)> = []
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        for k in 0u64..3u64 {
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            owner.insert(key(a, b), i.to_u32())
+            if a < b { queue.push((a, b)) }
+        }
+    }
+    let budget = triangles.len() * 60 + 1000
+    while (try queue.pop()).ok() is .Some((a, b)) {
+        let .Some(i) = owner.get_cloned(key(a, b)) else { continue }
+        let .Some(j) = owner.get_cloned(key(b, a)) else { continue }
+        let far = |t: [u32; 3]| -> Option<u32> {
+            for v in t { if v != a && v != b { return .Some(v) } }
+            .None
+        }
+        let .Some(c) = far(triangles[i.to_u64()]) else { continue }
+        let .Some(d) = far(triangles[j.to_u64()]) else { continue }
+        let at = |v: u32| -> Cell { grid[v.to_u64()] }
+        // c is left of a to b and d is right. The other diagonal must be inside.
+        if side(at(d), at(b), at(c)) <= 0 || side(at(c), at(a), at(d)) <= 0 { continue }
+        let angle = |v: u32| -> f64 {
+            let (p, q) = (points[a.to_u64()] - points[v.to_u64()], points[b.to_u64()] - points[v.to_u64()])
+            pe_math.libm_atan2(std.f64.abs(kernel.perp_dot(p, q)), DVec2.dot(p, q))
+        }
+        if angle(c) + angle(d) <= kernel.PI + 1.0e-7 { continue }
+        budget -= 1
+        if budget == 0 { return }
+        owner.remove(key(a, b))
+        owner.remove(key(b, a))
+        triangles[i.to_u64()] = [d, b, c]
+        triangles[j.to_u64()] = [c, a, d]
+        for t in [i, j] {
+            for k in 0u64..3u64 {
+                let (p, q) = (triangles[t.to_u64()][k], triangles[t.to_u64()][(k + 1) % 3])
+                owner.insert(key(p, q), t)
+                if !(p == c && q == d) && !(p == d && q == c) { queue.push(if p < q { (p, q) } else { (q, p) }) }
+            }
+        }
+    }
+}

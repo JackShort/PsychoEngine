@@ -1,0 +1,398 @@
+/// Outlines in two dimensions.
+///
+/// Curves become straight segments here, once. Every point remembers whether it lies on a curve, so
+/// later steps can tell the corner of a bolt head from one of the points of a coarse circle.
+namespace kernel.profile
+
+/// A turn sharper than this is always a corner that ends a surface. A gentler one is a corner too
+/// unless it is part of a curve, see `Ring.ends_surface`.
+pub const CORNER: f64 = 0.5235987755982988
+/// Turns below this never show as a ridge.
+priv const FAINT: f64 = 0.06981317007977318
+/// Default gap between a curve and its segments, in metres.
+pub const TOLERANCE: f64 = 5.0e-4
+/// Sizes below this vanish when equal points are joined.
+pub const SMALLEST: f64 = 1.0e-5
+
+/// Filled areas that do not touch.
+@derive(Eq)
+pub struct Region { pub areas: Vec<Area> }
+
+/// The first ring is the outside and turns counter-clockwise. The others are holes and turn
+/// clockwise.
+@derive(Eq)
+pub struct Area { pub rings: Vec<Ring> }
+
+/// Points in order without repeating the first.
+@derive(Eq)
+pub struct Ring {
+    pub points: Vec<DVec2>
+    /// True where the point lies on a curve, so its turn is an artefact of the segments and never a
+    /// corner.
+    pub smooth: Vec<bool>
+    /// What the recipe calls the edge from each point to the next. It names the surface that the
+    /// edge makes.
+    pub names: Vec<Option<str>>
+}
+
+pub fn Ring.empty() -> Ring { Ring { points: [], smooth: [], names: [] } }
+pub fn Ring.new(move points: Vec<DVec2>) -> Ring {
+    let n = points.len()
+    Ring { points: move points, smooth: Vec.filled<bool>(n, false), names: Vec.filled<Option<str>>(n, .None) }
+}
+pub fn Ring.curve(move points: Vec<DVec2>) -> Ring {
+    let n = points.len()
+    Ring { points: move points, smooth: Vec.filled<bool>(n, true), names: Vec.filled<Option<str>>(n, .None) }
+}
+@inline @deterministic
+pub fn Ring.len(r: Ring) -> u64 { r.points.len() }
+@inline @deterministic
+pub fn Ring.at(r: Ring, i: u64) -> DVec2 { r.points[i % r.points.len()] }
+
+/// Positive when counter-clockwise.
+@deterministic
+pub fn Ring.area(r: Ring) -> f64 {
+    if r.points.is_empty() { return 0.0 }
+    let o = r.points[0]
+    let sum = 0.0
+    for i in 0..r.len() { sum += kernel.perp_dot(r.at(i) - o, r.at(i + 1) - o) }
+    sum * 0.5
+}
+@deterministic
+pub fn Ring.perimeter(r: Ring) -> f64 {
+    let sum = 0.0
+    for i in 0..r.len() { sum += DVec2.length(r.at(i) - r.at(i + 1)) }
+    sum
+}
+/// Unit directions of the edges before and after a point.
+@deterministic
+pub fn Ring.directions(r: Ring, i: u64) -> (DVec2, DVec2) {
+    let p = r.at(i)
+    (DVec2.normalize_or_zero(p - r.at(i + r.len() - 1)), DVec2.normalize_or_zero(r.at(i + 1) - p))
+}
+/// Signed turn at a point in radians. Left is positive.
+@deterministic
+pub fn Ring.turn(r: Ring, i: u64) -> f64 {
+    let (a, b) = r.directions(i)
+    turned(a, b)
+}
+@deterministic
+pub fn Ring.is_corner(r: Ring, i: u64, limit: f64) -> bool { !r.smooth[i] && std.f64.abs(r.turn(i)) > limit + 1.0e-9 }
+
+/// Whether a new surface starts here. A curve written as points turns a little at each of several
+/// neighbours in a row. The ridge of a sword blade turns as little but stands alone, and must stay a
+/// crisp line.
+@deterministic
+pub fn Ring.ends_surface(r: Ring, i: u64) -> bool {
+    if r.smooth[i] || r.is_corner(i, CORNER) { return !r.smooth[i] }
+    let turn = r.turn(i)
+    if std.f64.abs(turn) < FAINT { return false }
+    let n = r.len()
+    let like = |j: u64| -> bool {
+        let t = r.turn(j) / turn
+        (r.smooth[j] || std.f64.abs(t) < CORNER / std.f64.abs(turn)) && t >= 1.0 / 3.0 && t <= 3.0
+    }
+    let alike = 0u64
+    let k = 1u64
+    while k < n && k <= 2 && like((i + n - k) % n) { alike += 1; k += 1 }
+    k = 1
+    while k < n && k <= 2 && like((i + k) % n) { alike += 1; k += 1 }
+    alike < 2
+}
+/// Reverse the direction but keep the first point first.
+pub fn Ring.reverse(mut r: Ring) {
+    let n = r.len()
+    if n == 0 { return }
+    let out = Ring.empty()
+    // The edge that left the first point now arrives there last.
+    for i in 0..n { out.push_named(r.points[(n - i) % n], r.smooth[(n - i) % n], r.names[n - 1 - i].clone()) }
+    r = move out
+}
+pub fn Ring.push(mut r: Ring, p: DVec2, smooth: bool) { r.push_named(p, smooth, .None) }
+/// `name` is for the edge that leaves the point.
+pub fn Ring.push_named(mut r: Ring, p: DVec2, smooth: bool, move name: Option<str>) {
+    r.points.push(p)
+    r.smooth.push(smooth)
+    r.names.push(move name)
+}
+/// The point `by` becomes the first.
+pub fn Ring.start_at(mut r: Ring, by: u64) {
+    let n = r.len()
+    let out = Ring.empty()
+    for i in 0..n { out.push_named(r.points[(i + by) % n], r.smooth[(i + by) % n], r.names[(i + by) % n].clone()) }
+    r = move out
+}
+/// Whether an edge with another name starts here.
+pub fn Ring.renamed(r: Ring, i: u64) -> bool { r.names[i] != r.names[(i + r.len() - 1) % r.len()] }
+
+/// Drop repeated points and points in the middle of a straight edge.
+pub fn Ring.simplify(mut r: Ring, tolerance: f64) {
+    let spare = |r: Ring, i: u64, a: DVec2| -> bool {
+        let (p, b) = (r.at(i), r.at(i + 1))
+        let ab = b - a
+        DVec2.length(p - b) <= kernel.WELD * 2.0
+            || (!r.renamed(i)
+                && DVec2.length(ab) > kernel.WELD
+                && DVec2.dot(p - a, ab) > 0.0
+                && DVec2.dot(b - p, ab) > 0.0
+                && std.f64.abs(kernel.perp_dot(p - a, ab)) <= tolerance * DVec2.length(ab))
+    }
+    while true {
+        let n = r.len()
+        if n < 3 { return }
+        let first = for i in 0..n { if spare(r, i, r.at(i + n - 1)) { break i } } else { n }
+        if first == n { return }
+        // One at a time from the start would be quadratic, so sweep.
+        let out = Ring.empty()
+        for i in 0..n {
+            let a = if out.points.is_empty() { r.at(i + n - 1) } else { out.points[out.points.len() - 1] }
+            if i >= first && spare(r, i, a) { continue }
+            out.push_named(r.at(i), r.smooth[i], r.names[i].clone())
+        }
+        r = move out
+    }
+}
+
+pub fn Region.one(move outer: Ring) -> Region { Region { areas: [Area { rings: [move outer] }] } }
+@deterministic
+pub fn Area.area(a: Area) -> f64 {
+    let sum = 0.0
+    for r in a.rings { sum += r.area() }
+    sum
+}
+@deterministic
+pub fn Region.area(r: Region) -> f64 {
+    let sum = 0.0
+    for a in r.areas { sum += a.area() }
+    sum
+}
+/// The points of every ring, one ring after another.
+@deterministic
+pub fn Region.points(r: Region) -> Vec<DVec2> {
+    let out: Vec<DVec2> = []
+    for a in r.areas { for ring in a.rings { for p in ring.points { out.push(p) } } }
+    out
+}
+/// The least and the greatest coordinates.
+@deterministic
+pub fn Region.bounds(r: Region) -> (DVec2, DVec2) {
+    let (low, high) = (DVec2.splat(kernel.INFINITY), DVec2.splat(-kernel.INFINITY))
+    for p in r.points() {
+        low = kernel.min2(low, p)
+        high = kernel.max2(high, p)
+    }
+    (low, high)
+}
+/// Split straight edges into pieces no longer than `most`.
+pub fn Region.split(mut r: Region, most: f64) {
+    for i in 0..r.areas.len() {
+        for k in 0..r.areas[i].rings.len() { r.areas[i].rings[k] = divided(r.areas[i].rings[k], most) }
+    }
+}
+priv fn divided(r: Ring, most: f64) -> Ring {
+    let out = Ring.empty()
+    for i in 0..r.len() {
+        let (a, b) = (r.at(i), r.at(i + 1))
+        out.push_named(a, r.smooth[i], r.names[i].clone())
+        let n = kernel.clamp(std.f64.ceil(DVec2.length(a - b) / most - 1.0e-6), 1.0, 64.0).to_u32()
+        for k in 1u32..n { out.push_named(kernel.lerp2(a, b, k.to_f64() / n.to_f64()), true, r.names[i].clone()) }
+    }
+    out
+}
+/// Half the width of a long shape, less for a thin or ragged one.
+@deterministic
+pub fn Region.thickness(r: Region) -> f64 {
+    let around = 0.0
+    for a in r.areas { for ring in a.rings { around += ring.perimeter() } }
+    r.area() / kernel.max(around, 1.0e-12)
+}
+/// Farthest point from the outline's own origin.
+@deterministic
+pub fn Region.reach(r: Region) -> f64 {
+    let most = 0.0
+    for p in r.points() { most = kernel.max(most, DVec2.length(p)) }
+    most
+}
+
+/// How finely curves are cut. One value is shared by a whole outline.
+@derive(Copy)
+pub struct Detail {
+    tolerance: f64
+    /// Use this angle between the points of every arc.
+    step: Option<f64>
+    /// The finest angle chosen so far.
+    finest: f64
+}
+@inline @deterministic
+pub fn Detail.new(tolerance: f64) -> Detail { Detail { tolerance, step: .None, finest: kernel.TAU } }
+/// How many pieces an arc is cut into.
+@deterministic
+pub fn Detail.pieces(mut d: Detail, radius: f64, angle: f64) -> u32 {
+    let step = match d.step { .Some(s) => s, .None => kernel.TAU / circle_count(radius, d.tolerance).to_f64() }
+    d.finest = kernel.min(d.finest, step)
+    std.num.max(std.f64.ceil(std.f64.abs(angle) / step - 1.0e-6).to_u32(), 1)
+}
+
+/// `tolerance` is the largest gap in metres between an arc and its segments. Arcs wider than about
+/// 0.2 m may leave 0.25% of their radius instead, so a circle never takes more than 48 segments
+/// unless asked.
+pub fn read(profile: recipe.Profile, tolerance: f64) -> Region fails { kernel.Fault } {
+    let detail = Detail.new(tolerance)
+    detailed(profile, mut detail)?
+}
+
+/// The outlines of the sections, cut with one common angle, so that similar ones get equal points.
+pub fn matched(sections: [recipe.LoftSection], tolerance: f64) -> Vec<Region> fails { kernel.Fault } {
+    let detail = Detail.new(tolerance)
+    let first: Vec<Region> = []
+    for s in sections { first.push(detailed(s.profile, mut detail)?) }
+    let same = |a: Region, b: Region| -> bool {
+        let (p, q) = (lengths(a), lengths(b))
+        p == q
+    }
+    let alike = for i in 1..first.len() { if !same(first[i - 1], first[i]) { break false } } else { true }
+    if alike { return first }
+    detail.step = .Some(detail.finest)
+    let out: Vec<Region> = []
+    for s in sections { out.push(detailed(s.profile, mut detail)?) }
+    out
+}
+priv fn lengths(r: Region) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in r.areas { for ring in a.rings { out.push(ring.len()) } }
+    out
+}
+
+priv fn detailed(profile: recipe.Profile, mut detail: Detail) -> Region fails { kernel.Fault } {
+    let out = match profile {
+        .Rect { size, round } => rect(size, round, mut detail)?
+        .Circle { radius, segments } => ellipse([radius, radius], segments, "radius", mut detail)?
+        .Ellipse { radii, segments } => ellipse(radii, segments, "radii", mut detail)?
+        .Ngon { sides, radius, round } => ngon(sides, radius, round, mut detail)?
+        .Star { points, outer, inner } => star(points, outer, inner)?
+        .Slot { length, width } => slot(length, width, mut detail)?
+        .Gear { teeth, radius, depth, bore } => gear(teeth, radius, depth, bore, mut detail)?
+        .Polygon { points, holes } => polygon(points, holes)?
+        .Outline { start, segments } => outline(start, segments, mut detail)?
+        .Offset { of, by, round } => offset(detailed(of.it[0], mut detail)?, by, round, mut detail)?
+        .Rounded { of, radius } => {
+            let radius = slight("radius", radius)?
+            let r = detailed(of.it[0], mut detail)?
+            if radius > 0.0 { rounded_region(r, radius, mut detail) } else { r }
+        }
+        .Moved { of, by, rotate, scale, stretch } => moved_region(of.it[0], by, rotate, scale, stretch, mut detail)?
+        .Union { items } => union(all_of(items, mut detail)?)?
+        .Cut { from, tools } => {
+            let from = detailed(from.it[0], mut detail)?
+            cut(from, all_of(tools, mut detail)?)?
+        }
+        .Intersect { items } => intersect(all_of(items, mut detail)?)?
+    }
+    for p in out.points() {
+        if !(std.f64.is_finite(p.x) && std.f64.is_finite(p.y)) || kernel.max(std.f64.abs(p.x), std.f64.abs(p.y)) > kernel.MAX_COORDINATE {
+            fail kernel.Fault.new("coordinate_range", "An outline point is not finite or is more than ${kernel.short(kernel.MAX_COORDINATE)} m from the origin.")
+                .with_fix("Recipes use metres. For millimetres use `mm(12)`.")
+        }
+    }
+    out
+}
+priv fn all_of(items: recipe.ProfileList, mut detail: Detail) -> Vec<Region> fails { kernel.Fault } {
+    let out: Vec<Region> = []
+    for p in items.items { out.push(detailed(p, mut detail)?) }
+    out
+}
+priv fn moved_region(of: recipe.Profile, by: [f64; 2], rotate: f64, scale: f64, stretch: Option<[f64; 2]>, mut detail: Detail) -> Region fails { kernel.Fault } {
+    let stretch: [f64; 2] = stretch ?? [1.0, 1.0]
+    positive("scale", scale)?
+    for s in stretch { positive("scale", s)? }
+    finite("by", by)?
+    finite("rotate", [rotate])?
+    // A curve that will grow needs finer steps now.
+    let inner = detail
+    inner.tolerance = detail.tolerance / (scale * kernel.max(stretch[0], stretch[1]))
+    let r = detailed(of, mut inner)?
+    detail.finest = inner.finest
+    let (x, y) = (degrees(rotate), kernel.perp(degrees(rotate)))
+    let (wide, tall) = (stretch[0] * scale, stretch[1] * scale)
+    // The columns of the turn times the stretch along each axis.
+    let u = DVec2.new(x.x * wide + y.x * 0.0, x.y * wide + y.y * 0.0)
+    let v = DVec2.new(x.x * 0.0 + y.x * tall, x.y * 0.0 + y.y * tall)
+    for a in 0..r.areas.len() {
+        for k in 0..r.areas[a].rings.len() {
+            for i in 0..r.areas[a].rings[k].points.len() {
+                let p = r.areas[a].rings[k].points[i]
+                r.areas[a].rings[k].points[i] = DVec2.new(u.x * p.x + v.x * p.y, u.y * p.x + v.y * p.y) + DVec2.from_array(by)
+            }
+        }
+    }
+    r
+}
+
+/// Signed angle from one direction to another. Left is positive.
+@inline @deterministic
+priv fn turned(a: DVec2, b: DVec2) -> f64 { pe_math.libm_atan2(kernel.perp_dot(a, b), DVec2.dot(a, b)) }
+/// `v` turned as far as `by` lies from the x axis.
+@inline @deterministic
+priv fn rotated(v: DVec2, by: DVec2) -> DVec2 { DVec2.new(v.x * by.x - v.y * by.y, v.y * by.x + v.x * by.y) }
+
+/// Exact at every multiple of 90 degrees.
+@deterministic
+pub fn degrees(angle: f64) -> DVec2 {
+    let turns = kernel.round(angle / 90.0)
+    let rest = kernel.radians(angle - turns * 90.0)
+    let (sin, cos) = pe_math.libm_sin_cos(rest)
+    let v = DVec2.new(cos, sin)
+    match kernel.rem_euclid(turns, 4.0).to_i32() {
+        0 => v
+        1 => kernel.perp(v)
+        2 => -v
+        _ => -kernel.perp(v)
+    }
+}
+
+/// A number for a message, without floating point noise.
+pub fn show(x: f64) -> str {
+    let digits: f64 = if std.f64.abs(x) < 1.0e-3 { 1.0e9 } else { 1.0e6 }
+    let y = kernel.round(x * digits) / digits
+    kernel.short(if y == 0.0 { 0.0f64 } else { y })
+}
+/// The same, rounded down so that the suggested limit really fits.
+pub fn show_most(x: f64) -> str { show(std.f64.floor(x * 1.0e5 + 1.0e-6) / 1.0e5) }
+
+pub fn finite(name: str, values: [f64]) fails { kernel.Fault } {
+    for x in values {
+        if !std.f64.is_finite(x) {
+            fail kernel.Fault.new("not_a_number", "`$name` contains ${kernel.short(x)}. It must be an ordinary number.")
+                .with_fix("check the arithmetic that makes `$name`; dividing by zero does this")
+        }
+    }
+}
+pub fn positive(name: str, x: f64) fails { kernel.Fault } {
+    finite(name, [x])?
+    if x <= 0.0 {
+        let hint = if x < 0.0 { show(-x) } else { "0.1" }
+        fail kernel.Fault.new("size_not_positive", "`$name` is ${show(x)}. It must be greater than 0.").with_fix("`$name: $hint`")
+    }
+    if x < SMALLEST {
+        fail kernel.Fault.new("size_too_small", "`$name` is ${kernel.scientific(x)} m. The smallest usable size is ${kernel.short(SMALLEST)} m, a hundredth of a millimetre.")
+            .with_fix("`$name: 0.001`")
+    }
+    if x > kernel.MAX_COORDINATE {
+        fail kernel.Fault.new("coordinate_range", "`$name` is ${show(x)} m. The limit is ${kernel.short(kernel.MAX_COORDINATE)} m.")
+            .with_fix("Recipes use metres. For millimetres use `mm(12)`.")
+    }
+}
+pub fn not_negative(name: str, x: f64) fails { kernel.Fault } { if x != 0.0 { positive(name, x)? } }
+/// A radius for rounding. One too small to see counts as none.
+pub fn slight(name: str, x: f64) -> f64 fails { kernel.Fault } {
+    if x >= 0.0 && x < SMALLEST { return 0.0 }
+    positive(name, x)?
+    x
+}
+pub fn count(name: str, given: Option<u32>, least: u32, most: u32) fails { kernel.Fault } {
+    let .Some(n) = given else { return }
+    if n < least || n > most {
+        fail kernel.Fault.new("count_range", "`$name` is $n. It must be from $least to $most.")
+            .with_fix("`$name: ${if n < least { least } else { most }}`")
+    }
+}

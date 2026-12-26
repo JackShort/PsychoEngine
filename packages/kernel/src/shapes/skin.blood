@@ -1,0 +1,325 @@
+/// Quads between rings of points. A ring runs counter-clockwise around its outline and rows follow
+/// one another along the path.
+namespace kernel.shapes
+
+/// An outline's place in space: origin and the directions of its coordinates.
+@derive(Copy)
+struct Station {
+    origin: DVec3
+    u: DVec3
+    v: DVec3
+}
+@inline @deterministic
+pub fn Station.place(s: Station, p: DVec2) -> DVec3 { s.origin + s.u * p.x + s.v * p.y }
+@deterministic
+priv fn Station.is_point(s: Station) -> bool { s.u == DVec3.ZERO && s.v == DVec3.ZERO }
+
+/// The wall each outline edge belongs to, counted through every ring.
+priv struct Walls {
+    names: Vec<str>
+    /// For each ring of the region, for each edge.
+    of: Vec<Vec<u64>>
+}
+
+/// Number the smooth runs of a ring, and count them. Edge i goes from point i to the next.
+@deterministic
+priv fn runs(corners: [bool]) -> (Vec<u64>, u64) {
+    let run = 0u64
+    let out: Vec<u64> = []
+    for i in 0..corners.len() {
+        if corners[i] && i > 0 { run += 1 }
+        out.push(run)
+    }
+    // The run before the first corner continues the last one.
+    if run > 0 && !corners[0] {
+        for i in 0..out.len() { if out[i] == run { out[i] = 0 } }
+        return (out, run)
+    }
+    (out, run + 1)
+}
+@deterministic
+priv fn sharp(r: kernel.profile.Ring) -> Vec<bool> { [r.ends_surface(i) for i in 0..r.len()] }
+
+/// The runs of a ring, which also end where the recipe names an edge, and the name each one was
+/// given.
+priv fn named_runs(r: kernel.profile.Ring, corners: [bool]) -> (Vec<u64>, u64, Vec<Option<str>>) {
+    let ends = [corners[i] || r.renamed(i) for i in 0..r.len()]
+    let (of, count) = runs(ends.view_of())
+    let names: Vec<Option<str>> = []
+    for run in 0..count {
+        let first = for i in 0..of.len() { if of[i] == run { break i } } else { of.len() }
+        names.push(if first < of.len() { r.names[first].clone() } else { .None })
+    }
+    (of, count, names)
+}
+/// Give surfaces that share a name a number each, so that every one can be reached. The bare name
+/// still finds them all. Only the marked ones take part.
+priv fn number(mut names: Vec<str>, marked: [bool]) {
+    let old = names.clone()
+    for i in 0..names.len() {
+        if !marked[i] { continue }
+        let (same, before) = (0u64, 0u64)
+        for k in 0..old.len() {
+            if marked[k] && old[k] == old[i] {
+                same += 1
+                if k < i { before += 1 }
+            }
+        }
+        if same > 1 { names[i] = "${old[i]}.$before" }
+    }
+}
+
+/// `side`, or `side.0`, `side.1`... when there are several. Holes are `hole.0` or, where a hole has
+/// corners, `hole.0.0`, `hole.0.1`... An edge that the recipe named keeps that name instead.
+priv fn walls(outline: kernel.profile.Region) -> Walls {
+    let corners: Vec<Vec<bool>> = []
+    for a in outline.areas { for r in a.rings { corners.push(sharp(r)) } }
+    walls_at(outline, corners.view_of())
+}
+/// The same with the corners of each ring given.
+priv fn walls_at(outline: kernel.profile.Region, corners: [Vec<bool>]) -> Walls {
+    let of: Vec<Vec<u64>> = []
+    let counts: Vec<u64> = []
+    let given: Vec<Vec<Option<str>>> = []
+    let sides = 0u64
+    for a in outline.areas {
+        for k in 0..a.rings.len() {
+            let (list, count, own) = named_runs(a.rings[k], corners[of.len()].view_of())
+            if k == 0 { sides += count }
+            of.push(move list)
+            counts.push(count)
+            given.push(move own)
+        }
+    }
+    let (side, hole, ring) = (0u64, 0u64, 0u64)
+    let names: Vec<str> = []
+    let marked: Vec<bool> = []
+    for a in outline.areas {
+        for k in 0..a.rings.len() {
+            let (first, count) = (names.len(), counts[ring])
+            for i in 0..count {
+                marked.push(given[ring][i] is .Some(_))
+                names.push(match given[ring][i] {
+                    .Some(name) => name.clone()
+                    .None => if k == 0 { if sides == 1 { "side" } else { "side.${side + i}" } } else if count == 1 { "hole.$hole" } else { "hole.$hole.$i" }
+                })
+            }
+            if k == 0 { side += count } else { hole += 1 }
+            for i in 0..of[ring].len() { of[ring][i] += first }
+            ring += 1
+        }
+    }
+    number(mut names, marked.view_of())
+    Walls { names: move names, of: move of }
+}
+
+/// Two triangles across the shorter diagonal, or fewer where corners coincide. Counter-clockwise from
+/// outside. A tie always goes the same way.
+@deterministic
+priv fn quad(mut s: kernel.Solid, corners: [u32; 4], surface: u32) {
+    let (a, b, c, d) = (corners[0], corners[1], corners[2], corners[3])
+    let one = kernel.distance_squared(s.points[a.to_u64()], s.points[c.to_u64()])
+    let two = kernel.distance_squared(s.points[b.to_u64()], s.points[d.to_u64()])
+    let pair: [[u32; 3]; 2] = if two < one * (1.0 - 1.0e-9) { [[a, b, d], [b, c, d]] } else { [[a, b, c], [a, c, d]] }
+    for t in pair { proper(mut s, t, surface) }
+}
+/// Adds a triangle whose corners are three different points.
+@inline @deterministic
+priv fn proper(mut s: kernel.Solid, t: [u32; 3], surface: u32) {
+    if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] { s.triangle(t, surface) }
+}
+
+/// Fill the strip between two rows, the lower one first. They have as many steps as each other, or
+/// one has a whole number of steps for each of the other's. Both run counter-clockwise and list their
+/// last point. `owner` gives the surface of a step of the finer row.
+@deterministic
+priv fn strip(mut s: kernel.Solid, low: [u32], high: [u32], owner: |u64| -> Option<u32>) {
+    if low.len() >= high.len() { woven(mut s, low, high, true, owner) } else { woven(mut s, high, low, false, owner) }
+}
+/// `up` when the fine row is the lower one.
+@deterministic
+priv fn woven(mut s: kernel.Solid, fine: [u32], coarse: [u32], up: bool, owner: |u64| -> Option<u32>) {
+    if coarse.len() == 2 && coarse[0] == coarse[1] {
+        // A fan around a pole.
+        let tip = coarse[0]
+        for k in 0..fine.len() - 1 {
+            let .Some(o) = owner(k) else { continue }
+            quad(mut s, if up { [fine[k], fine[k + 1], tip, tip] } else { [tip, tip, fine[k + 1], fine[k]] }, o)
+        }
+        return
+    }
+    let every = (fine.len() - 1) / (coarse.len() - 1)
+    for j in 0..coarse.len() - 1 {
+        let first = j * every
+        if every == 1 {
+            let .Some(o) = owner(j) else { continue }
+            quad(mut s, if up { [fine[j], fine[j + 1], coarse[j + 1], coarse[j]] } else { [coarse[j], coarse[j + 1], fine[j + 1], fine[j]] }, o)
+            continue
+        }
+        // Half of the short steps look at one end of the long one.
+        let half = every / 2
+        for k in 0..every {
+            let .Some(o) = owner(first + k) else { continue }
+            let (p, q, r) = (fine[first + k], fine[first + k + 1], coarse[if k < half { j } else { j + 1 }])
+            proper(mut s, if up { [p, q, r] } else { [p, r, q] }, o)
+        }
+        let .Some(o) = owner(first + half) else { continue }
+        let (p, q, r) = (fine[first + half], coarse[j + 1], coarse[j])
+        proper(mut s, if up { [p, q, r] } else { [p, r, q] }, o)
+    }
+}
+
+/// Fewest points left on a small ring.
+priv const LEAST_POINTS: u64 = 8
+
+/// How many points of a ring can be left out between two that stay, so that the ring moves by no more
+/// than `gap`. A power of two, and never more than leaves `LEAST_POINTS`. Corners between surfaces
+/// always stay.
+@deterministic
+priv fn stride(ring: [DVec3], walls: [u64], gap: f64) -> u64 {
+    let n = ring.len()
+    let best = 1u64
+    let m = 2u64
+    while n % m == 0 && n / m >= LEAST_POINTS {
+        for i in 0..n { if i % m != 0 && walls[i] != walls[(i + n - 1) % n] { return best } }
+        let i = 0u64
+        while i < n {
+            let (a, b) = (ring[i], ring[(i + m) % n])
+            let along = b - a
+            for k in 1..m {
+                let p = ring[i + k] - a
+                let t = kernel.clamp(DVec3.dot(p, along) / kernel.max(DVec3.length_squared(along), 1.0e-300), 0.0, 1.0)
+                if !(kernel.distance(p, along * t) <= gap) { return best }
+            }
+            i += m
+        }
+        best = m
+        m *= 2
+    }
+    best
+}
+
+/// Triangles of a flat outline, counted through every area.
+priv fn caps(outline: kernel.profile.Region) -> Vec<[u32; 3]> fails { kernel.Fault } {
+    let out: Vec<[u32; 3]> = []
+    let first = 0u32
+    for a in outline.areas {
+        for t in kernel.profile.triangulate(a)? { out.push([t[0] + first, t[1] + first, t[2] + first]) }
+        for r in a.rings { first += r.len().to_u32() }
+    }
+    out
+}
+
+/// The triangles of the first and last row of a skin that is open there.
+priv struct Ends {
+    first: Vec<[u32; 3]>
+    last: Vec<[u32; 3]>
+    names: [str; 2]
+}
+
+/// Follow the stations with the outline and cap the ends, named by `ends`, or join them if there are
+/// none. The stations' u, v and direction of travel are right-handed, or `left_handed` puts it right.
+priv fn skin(outline: kernel.profile.Region, stations: [Station], bands: [u64], ends: Option<[str; 2]>, left_handed: bool, thin: f64) -> kernel.Solid fails { kernel.Fault } {
+    let points = outline.points()
+    let rows: Vec<Vec<DVec3>> = [[s.place(p) for p in points] for s in stations]
+    let closing: Option<Ends> = match ends {
+        .None => .None
+        .Some(names) => {
+            let flat = caps(outline)?
+            let none: Vec<[u32; 3]> = []
+            .Some(Ends {
+                first: if stations[0].is_point() { none.clone() } else { flat.clone() }
+                last: if stations[stations.len() - 1].is_point() { none.clone() } else { flat.clone() }
+                names: names.clone()
+            })
+        }
+    }
+    weave(rows.view_of(), walls(outline), bands, closing, left_handed, thin)?
+}
+
+/// Points of a row that are used, one in so many.
+priv struct Loose {
+    every: u64
+    ids: Vec<u32>
+}
+
+/// Rows hold the points of every ring, one ring after another. A row that is much smaller than the
+/// widest one keeps every second point or fewer, as long as the rest lie within `thin` of what is
+/// left. `bands` has the band of each step between rows, one more step in a closed loop. Bands end at
+/// sharp bends.
+priv fn weave(rows: [Vec<DVec3>], walls: Walls, bands: [u64], ends: Option<Ends>, left_handed: bool, thin: f64) -> kernel.Solid fails { kernel.Fault } {
+    let width = rows[0].len()
+    budget(width * rows.len() * 2)?
+    let s = kernel.Solid.empty()
+    for row in rows { for p in row { s.point(p) } }
+    let id = |row: u64, i: u64| -> u32 { (row % rows.len() * width + i).to_u32() }
+    let (cap_first, cap_last) = (false, false)
+    if ends is .Some(e) {
+        let o = s.surface(flat(e.names[0]))
+        for t in e.first { s.triangle([id(0, t[0].to_u64()), id(0, t[2].to_u64()), id(0, t[1].to_u64())], o) }
+        let o = s.surface(flat(e.names[1]))
+        let end = rows.len() - 1
+        for t in e.last { s.triangle([id(end, t[0].to_u64()), id(end, t[1].to_u64()), id(end, t[2].to_u64())], o) }
+        cap_first = !e.first.is_empty()
+        cap_last = !e.last.is_empty()
+    }
+    let count = 1u64
+    for b in bands { count = std.num.max(count, b + 1) }
+    let first = s.surfaces.len()
+    for name in walls.names {
+        // A smooth pipe with bends is side.0, side.1... along its length.
+        for band in 0..count { s.surface(if count == 1 { curved(name) } else { curved("$name.$band") }) }
+    }
+    // How many points each row of each ring can spare.
+    let loose: Vec<Vec<Loose>> = []
+    let at = 0u64
+    for ring in walls.of {
+        let n = ring.len()
+        let list: Vec<Loose> = []
+        for row in 0..rows.len() {
+            // Caps use every point of their row.
+            let capped = row == 0 && cap_first || row == rows.len() - 1 && cap_last
+            let every = if thin <= 0.0 || capped { 1u64 } else { stride(rows[row][at..at + n], ring.view_of(), thin) }
+            list.push(Loose { every, ids: [id(row, at + k * every % n) for k in 0..n / every + 1] })
+        }
+        loose.push(move list)
+        at += n
+    }
+    for row in 0..bands.len() {
+        let band = bands[row]
+        for k in 0..walls.of.len() {
+            let next = (row + 1) % rows.len()
+            let fine = std.num.min(loose[k][row].every, loose[k][next].every)
+            strip(mut s, loose[k][row].ids.view_of(), loose[k][next].ids.view_of(), |i: u64| -> Option<u32> { .Some((first + walls.of[k][i * fine] * count + band).to_u32()) })
+        }
+    }
+    if left_handed { s.turn() }
+    flatten(mut s)
+    s
+}
+
+/// Mark curved surfaces that turned out to lie in one plane.
+@deterministic
+priv fn flatten(mut s: kernel.Solid) {
+    let n = s.surfaces.len()
+    let (normal, off) = (Vec.filled<DVec3>(n, DVec3.ZERO), Vec.filled<f64>(n, 0.0))
+    let flat = Vec.filled<bool>(n, true)
+    let size = match s.bounds() { .Some(b) => kernel.max_element(b.size()), .None => 1.0 }
+    // The largest triangle gives the steadiest normal.
+    let best = Vec.filled<f64>(n, 0.0)
+    for t in 0..s.triangles.len() {
+        let (o, across) = (s.owner[t].to_u64(), s.cross(t))
+        if DVec3.length(across) > best[o] {
+            best[o] = DVec3.length(across)
+            normal[o] = DVec3.normalize(across)
+            off[o] = DVec3.dot(normal[o], s.corners(t)[0])
+        }
+    }
+    for t in 0..s.triangles.len() {
+        let o = s.owner[t].to_u64()
+        if best[o] == 0.0 || !flat[o] { continue }
+        for p in s.corners(t) { if !(std.f64.abs(DVec3.dot(p, normal[o]) - off[o]) < size * 1.0e-7) { flat[o] = false } }
+        if !(DVec3.dot(s.cross(t), normal[o]) >= 0.0) { flat[o] = false }
+    }
+    for i in 0..n { if s.surfaces[i].kind == .Curved && flat[i] { s.surfaces[i].kind = .Flat } }
+}

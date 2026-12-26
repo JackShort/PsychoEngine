@@ -1,0 +1,552 @@
+/// What every shape promises, and what a wrong one says.
+namespace kernel.shapes
+
+/// JSON with single quotes.
+priv fn told_op(text: str) -> Option<recipe.Op> { (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() }
+
+/// Build a shape and check what each one promises: it is closed, holds something, has names, and
+/// comes out the same every time.
+priv fn made(text: str) -> kernel.Solid {
+    let .Some(op) = told_op(text) else { assert text == "an operation that can be read"; return kernel.Solid.empty() }
+    let s = match try build(op) { .Ok((s, _)) => s.clone(), .Err(e) => { assert e.display() == text; return kernel.Solid.empty() } }
+    let c = s.closure()
+    assert c.is_closed() && c.degenerate == 0 && s.volume() > 0.0
+    for f in s.surfaces { assert f.name != "" }
+    if (try build(op)).ok() is .Some((again, _)) {
+        assert again.points.len() == s.points.len() && again.triangles.len() == s.triangles.len()
+        for i in 0..s.points.len() { assert again.points[i] == s.points[i] }
+    }
+    s
+}
+priv fn fault(text: str) -> kernel.Fault {
+    let .Some(op) = told_op(text) else { return kernel.Fault.new("unreadable", text) }
+    match try build(op) {
+        .Ok(_) => kernel.Fault.new("none", text)
+        .Err(e) => { assert e.message != "" && e.fix != ""; e.clone() }
+    }
+}
+priv fn names(s: kernel.Solid) -> str {
+    let list = [f.name.clone() for f in s.surfaces]
+    list.sort()
+    std.text.join(list, " ")
+}
+/// Sum of a named surface's normals by area. Zero when it wraps around.
+priv fn pressure(s: kernel.Solid, name: str) -> DVec3 {
+    let sum = DVec3.ZERO
+    let known = false
+    for f in s.surfaces { if f.name == name { known = true } }
+    assert known
+    for t in 0..s.triangles.len() { if s.surfaces[s.owner[t].to_u64()].name == name { sum = sum + s.cross(t) } }
+    sum
+}
+/// Average direction of a named surface.
+priv fn facing(s: kernel.Solid, name: str) -> DVec3 { DVec3.normalize_or_zero(pressure(s, name)) }
+priv fn kind(s: kernel.Solid, name: str) -> unwrap.SurfaceKind {
+    for f in s.surfaces { if f.name == name { return f.kind } }
+    assert name == "a surface of the shape"
+    .Flat
+}
+priv fn near(a: f64, b: f64, share: f64) -> bool { std.f64.abs(a - b) <= share * kernel.max(std.f64.abs(b), 1.0e-12) }
+priv fn same_spot(a: DVec3, b: DVec3) -> bool { kernel.distance(a, b) < 1.0e-9 }
+priv fn box_of(s: kernel.Solid) -> kernel.Bounds { s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO } }
+priv fn reaches(s: kernel.Solid, min: DVec3, max: DVec3) -> bool {
+    let b = box_of(s)
+    same_spot(b.min, min) && same_spot(b.max, max)
+}
+/// Every point has a mirror image across the plane.
+priv fn mirrored(s: kernel.Solid, axis: DVec3) -> bool {
+    for p in s.points { if !has_point(s, p - axis * 2.0 * DVec3.dot(p, axis), 1.0e-9) { return false } }
+    true
+}
+priv fn has_point(s: kernel.Solid, q: DVec3, within: f64) -> bool {
+    for p in s.points { if kernel.distance(p, q) < within { return true } }
+    false
+}
+/// Largest ratio of longest edge to height among the triangles.
+priv fn worst_shape(s: kernel.Solid) -> f64 {
+    let worst = 0.0
+    for t in 0..s.triangles.len() {
+        let long = longest(s, t)
+        worst = kernel.max(worst, long * long / DVec3.length(s.cross(t)))
+    }
+    worst
+}
+priv fn longest(s: kernel.Solid, t: u64) -> f64 {
+    let c = s.corners(t)
+    kernel.max(kernel.max(kernel.distance(c[0], c[1]), kernel.distance(c[1], c[2])), kernel.distance(c[2], c[0]))
+}
+/// Share of volume that a circle of n sides keeps.
+priv fn polygon(n: f64) -> f64 { kernel.sin(kernel.TAU / n) / (kernel.TAU / n) }
+priv const PI: f64 = 3.141592653589793
+priv const WAYS: [(str, recipe.Axis); 3] = [("x", .X), ("y", .Y), ("z", .Z)]
+
+test "a box names its six sides" {
+    let s = made("{'op':'box','size':[1.0,2.0,3.0]}")
+    assert near(s.volume(), 6.0, 1.0e-12)
+    assert reaches(s, DVec3.new(-0.5, -1.0, -1.5), DVec3.new(0.5, 1.0, 1.5))
+    assert s.points.len() == 8 && s.triangles.len() == 12
+    let sides: [(str, DVec3); 6] = [("top", DVec3.Y), ("bottom", -DVec3.Y), ("front", -DVec3.Z), ("back", DVec3.Z), ("left", -DVec3.X), ("right", DVec3.X)]
+    for (name, out) in sides { assert same_spot(facing(s, name), out) }
+}
+
+test "a rounded box has true spherical corners" {
+    let r = 0.1
+    let s = made("{'op':'box','size':[1.0,0.6,0.4],'round':0.1,'segments':12}")
+    assert reaches(s, DVec3.new(-0.5, -0.3, -0.2), DVec3.new(0.5, 0.3, 0.2))
+    let (a, b, c) = (0.8f64, 0.4f64, 0.2f64)
+    let exact = a * b * c + 2.0 * r * (a * b + b * c + c * a) + PI * r * r * (a + b + c) + 4.0 / 3.0 * PI * r * r * r
+    assert near(s.volume(), exact, 0.002)
+    assert names(s) == "back bottom front left right round top"
+    assert kind(s, "round") == .Bevel
+    // Every point is exactly the radius away from the inner box.
+    let inner = DVec3.new(a, b, c) * 0.5
+    for p in s.points {
+        let q = DVec3.new(kernel.clamp(p.x, -inner.x, inner.x), kernel.clamp(p.y, -inner.y, inner.y), kernel.clamp(p.z, -inner.z, inner.z))
+        assert std.f64.abs(kernel.distance(p, q) - r) < 1.0e-12
+    }
+    for axis in AXES { assert mirrored(s, axis) }
+    // The largest round that fits turns a cube into a ball.
+    let ball = made("{'op':'box','size':[1.0,1.0,1.0],'round':0.5,'segments':16}")
+    assert near(ball.volume(), PI / 6.0, 0.006) && names(ball) == "round"
+    let e = fault("{'op':'box','size':[1.0,1.0,0.2],'round':0.15}")
+    assert e.code == "round_too_big" && e.fix == "`round: 0.1`"
+}
+
+test "round shapes match their formulas" {
+    let n = 60.0
+    for (word, axis) in WAYS {
+        let s = made("{'op':'cylinder','radius':0.5,'height':2.0,'axis':'$word','segments':60}")
+        let (_, _, out) = plane(axis)
+        assert near(s.volume(), PI * 0.25 * 2.0 * polygon(n), 1.0e-9)
+        assert names(s) == "bottom side top"
+        assert same_spot(facing(s, "top"), out) && same_spot(facing(s, "bottom"), -out)
+        assert DVec3.length(pressure(s, "side")) < 1.0e-9
+        assert same_spot(box_of(s).size(), DVec3.ONE + out) && same_spot(box_of(s).center(), DVec3.ZERO)
+        assert kind(s, "side") == .Curved && kind(s, "top") == .Flat
+    }
+    let cone = made("{'op':'cylinder','radius':0.5,'top':0.0,'height':1.0,'segments':60}")
+    assert near(cone.volume(), PI * 0.25 / 3.0 * polygon(n), 1.0e-9) && names(cone) == "bottom side"
+    let upside = made("{'op':'cylinder','radius':0.0,'top':0.5,'height':1.0,'segments':60}")
+    assert near(upside.volume(), cone.volume(), 1.0e-9) && names(upside) == "side top"
+    let tube = made("{'op':'tube','radius':0.5,'wall':0.1,'height':1.0,'axis':'x','segments':60}")
+    assert near(tube.volume(), PI * (0.25 - 0.16) * polygon(n), 1.0e-9) && names(tube) == "bore bottom side top"
+    let ball = made("{'op':'sphere','radius':0.5,'segments':96}")
+    assert near(ball.volume(), PI / 6.0, 0.003) && reaches(ball, DVec3.splat(-0.5), DVec3.splat(0.5))
+    let capsule = made("{'op':'capsule','radius':0.2,'height':1.0,'axis':'z','segments':96}")
+    assert near(capsule.volume(), PI * 0.04 * 0.6 + 4.0 / 3.0 * PI * 0.008, 0.003)
+    assert reaches(capsule, DVec3.new(-0.2, -0.2, -0.5), DVec3.new(0.2, 0.2, 0.5))
+    let torus = made("{'op':'torus','radius':0.5,'tube':0.1,'segments':96}")
+    assert near(torus.volume(), 2.0 * PI * PI * 0.5 * 0.01, 0.04)
+    for axis in AXES { assert mirrored(tube, axis) && mirrored(torus, axis) && mirrored(made("{'op':'capsule','radius':0.2,'height':1.0}"), axis) }
+}
+
+test "small curves are cheap and large ones smooth" {
+    let tolerance = kernel.profile.TOLERANCE
+    assert kernel.profile.circle_count(0.004, tolerance) == 8 && kernel.profile.circle_count(0.3, tolerance) == 48
+    let last = 0u32
+    for r in [0.002f64, 0.01, 0.05, 0.2, 1.0, 20.0] {
+        let n = kernel.profile.circle_count(r, tolerance)
+        assert n >= last && n % 4 == 0 && n <= 48
+        let gap = r * (1.0 - kernel.cos(PI / n.to_f64()))
+        assert n == 8 || gap <= kernel.max(tolerance, 0.0025 * r) + 1.0e-12
+        last = n
+    }
+}
+
+test "extrusions name walls by corner" {
+    let sizes: [DVec3; 3] = [DVec3.new(0.5, 0.4, 2.0), DVec3.new(2.0, 0.5, 0.4), DVec3.new(2.0, 0.4, 0.5)]
+    for i in 0u64..3u64 {
+        let s = made("{'op':'extrude','profile':{'kind':'rect','size':[2.0,0.4]},'height':0.5,'axis':'${WAYS[i].0}'}")
+        assert near(s.volume(), 0.4, 1.0e-12)
+        assert names(s) == "bottom side.0 side.1 side.2 side.3 top"
+        for f in s.surfaces { assert f.kind == .Flat }
+        assert same_spot(box_of(s).size(), sizes[i]) && same_spot(box_of(s).center(), DVec3.ZERO)
+    }
+    let upright = made("{'op':'extrude','profile':{'kind':'rect','size':[2.0,0.4]},'height':0.5}")
+    assert same_spot(facing(upright, "side.0"), -DVec3.Z) && same_spot(facing(upright, "side.1"), DVec3.X)
+    assert names(made("{'op':'extrude','profile':{'kind':'circle','radius':0.5,'segments':8},'height':0.5}")) == "bottom side top"
+    assert made("{'op':'extrude','profile':{'kind':'ngon','sides':6,'radius':0.5},'height':0.5}").surfaces.len() == 8
+    assert names(made("{'op':'extrude','profile':{'kind':'rect','size':[2.0,0.4],'round':0.1},'height':0.5}")) == "bottom side top"
+}
+
+test "extrusions keep holes, taper and twist" {
+    let plate = "{'kind':'polygon','points':[[-1.0,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,1.0]],'holes':[[[-0.5,-0.2],[-0.1,-0.2],[-0.1,0.2],[-0.5,0.2]],[[0.1,-0.2],[0.5,-0.2],[0.5,0.2],[0.1,0.2]]]}"
+    let s = made("{'op':'extrude','profile':$plate,'height':0.1,'axis':'z'}")
+    assert near(s.volume(), (4.0 - 2.0 * 0.16) * 0.1, 1.0e-12)
+    assert names(s).contains("hole.1.3") && s.surfaces[0].kind == .Flat
+    let square = "{'kind':'rect','size':[1.0,1.0]}"
+    let pyramid = made("{'op':'extrude','profile':$square,'height':1.0,'taper':0.0}")
+    assert near(pyramid.volume(), 1.0 / 3.0, 1.0e-12) && pyramid.surfaces.len() == 5 && pyramid.points.len() == 5
+    assert near(made("{'op':'extrude','profile':$square,'height':1.0,'taper':0.5}").volume(), (1.0 + 0.5 + 0.25) / 3.0, 1.0e-12)
+    let twisted = made("{'op':'extrude','profile':$square,'height':1.0,'twist':90.0}")
+    assert near(twisted.volume(), 1.0, 0.01) && kind(twisted, "side.0") == .Curved
+    // Counter-clockwise seen from the far end, on every axis.
+    for (word, axis) in WAYS {
+        let s = made("{'op':'extrude','profile':{'kind':'moved','of':{'kind':'rect','size':[0.1,0.1]},'by':[1.0,0.0]},'height':1.0,'axis':'$word','twist':90.0}")
+        let (u, _, w) = plane(axis)
+        let far = s.points[0]
+        for p in s.points { if DVec3.dot(p, w) >= DVec3.dot(far, w) { far = p } }
+        assert DVec3.dot(far, DVec3.cross(w, u)) > 0.9
+    }
+}
+
+test "a wedge slopes to the front" {
+    let s = made("{'op':'wedge','size':[1.0,1.0,2.0],'lip':0.25}")
+    assert near(s.volume(), 2.0 * (1.0 + 0.25) / 2.0, 1.0e-12) && names(s) == "back bottom front left right top"
+    assert facing(s, "top").z < 0.0 && facing(s, "top").y > 0.0 && same_spot(facing(s, "front"), -DVec3.Z)
+    let sharp = made("{'op':'wedge','size':[1.0,1.0,2.0]}")
+    assert near(sharp.volume(), 1.0, 1.0e-12) && names(sharp) == "back bottom left right top"
+    let _ = made("{'op':'wedge','size':[1.0,1.0,2.0],'lip':1.0}")
+}
+
+test "bad sizes explain themselves" {
+    let list: Vec<(str, str)> = [
+        ("{'op':'box','size':[1.0,0.0,1.0]}", "size_not_positive")
+        ("{'op':'box','size':[1.0,1e-7,1.0]}", "size_too_small")
+        ("{'op':'box','size':[1.0,30000.0,1.0]}", "coordinate_range")
+        ("{'op':'cylinder','radius':0.0,'height':1.0}", "size_not_positive")
+        ("{'op':'cylinder','radius':1.0,'height':1.0,'segments':2}", "count_range")
+        ("{'op':'tube','radius':0.1,'wall':0.1,'height':1.0}", "wall_too_thick")
+        ("{'op':'tube','radius':0.1,'wall':0.2,'height':1.0}", "wall_too_thick")
+        ("{'op':'capsule','radius':0.5,'height':0.9}", "capsule_too_short")
+        ("{'op':'torus','radius':0.2,'tube':0.2}", "tube_too_thick")
+        ("{'op':'wedge','size':[1.0,1.0,1.0],'lip':1.5}", "lip_too_high")
+        ("{'op':'extrude','profile':{'kind':'rect','size':[1.0,1.0]},'height':1.0,'taper':-1.0}", "taper_negative")
+        ("{'op':'extrude','profile':{'kind':'rect','size':[1.0,1.0]},'height':0.0}", "size_not_positive")
+    ]
+    for (text, code) in list { assert fault(text).code == code }
+    let e = fault("{'op':'cylinder','radius':-0.2,'height':1.0}")
+    assert e.message == "`radius` is -0.2. It must be greater than 0." && e.fix == "`radius: 0.2`"
+}
+
+test "a revolve names its ends, and part turns have caps" {
+    let rod = "{'kind':'polygon','points':[[0.0,0.0],[0.3,0.0],[0.3,1.0],[0.0,1.0]]}"
+    let s = made("{'op':'revolve','profile':$rod,'segments':48}")
+    assert near(s.volume(), PI * 0.09 * polygon(48.0), 1.0e-9) && names(s) == "bottom side top"
+    assert reaches(s, DVec3.new(-0.3, 0.0, -0.3), DVec3.new(0.3, 1.0, 0.3))
+    let washer = made("{'op':'revolve','profile':{'kind':'polygon','points':[[0.2,0.0],[0.3,0.0],[0.3,0.1],[0.2,0.1]]},'axis':'x','segments':48}")
+    assert near(washer.volume(), PI * 0.05 * 0.1 * polygon(48.0), 1.0e-9) && same_spot(facing(washer, "top"), DVec3.X)
+    for (word, axis) in WAYS {
+        let half = made("{'op':'revolve','profile':$rod,'angle':90.0,'segments':12,'axis':'$word'}")
+        assert near(half.volume(), PI * 0.09 / 4.0 * polygon(48.0), 1.0e-9) && names(half) == "bottom end side start top"
+        // Starts on the outline's own first axis and turns counter-clockwise.
+        let (u, _, w) = plane(axis)
+        assert same_spot(facing(half, "start"), -DVec3.cross(w, u)) && same_spot(facing(half, "end"), -u)
+    }
+    let goblet = made("{'op':'revolve','profile':{'kind':'polygon','points':[[0.0,0.0],[0.3,0.0],[0.05,0.1],[0.05,0.5],[0.3,0.9],[0.25,0.9],[0.0,0.55]]}}")
+    assert names(goblet) == "bottom side.0 side.1 side.2 side.3 top"
+    let e = fault("{'op':'revolve','profile':{'kind':'circle','radius':0.5}}")
+    assert e.code == "revolve_crosses_axis" && e.fix.contains("[0.5, 0]")
+    assert fault("{'op':'revolve','profile':$rod,'angle':0.0}").code == "angle_range"
+    assert fault("{'op':'revolve','profile':$rod,'angle':400.0}").code == "angle_range"
+}
+
+test "a turned ball closes at its poles and stays near the true one" {
+    let s = made("{'op':'revolve','profile':{'kind':'outline','start':[0.0,-0.5],'segments':[{'to':'arc','through':[0.5,0.0],'end':[0.0,0.5]}]}}")
+    assert near(s.volume(), PI / 6.0, 0.01) && names(s) == "side"
+    // Two curves cross at each point, and each may leave 0.25% of the radius.
+    for t in 0..s.triangles.len() {
+        let c = s.corners(t)
+        assert std.f64.abs(0.5 - DVec3.length(c[0] + c[1] + c[2]) / 3.0) < 0.5 * 0.0025 * 2.0
+    }
+}
+
+test "straight sweeps equal extrusions" {
+    for to in [DVec3.new(0.0, 0.0, -1.0), DVec3.new(0.0, 2.0, 0.0), DVec3.new(1.0, 0.0, 0.0), DVec3.new(1.0, 1.0, 1.0)] {
+        let s = made("{'op':'sweep','profile':{'kind':'rect','size':[0.3,0.2]},'path':{'kind':'line','points':[[0.0,0.0,0.0],[${to.x},${to.y},${to.z}]]}}")
+        assert near(s.volume(), 0.06 * DVec3.length(to), 1.0e-9) && names(s) == "end side.0 side.1 side.2 side.3 start"
+        assert same_spot(facing(s, "end"), DVec3.normalize(to)) && s.triangles.len() == 12
+    }
+    // Looking along a level path, the outline's first coordinate is to the right and its second is up.
+    let s = made("{'op':'sweep','profile':{'kind':'moved','of':{'kind':'rect','size':[0.1,0.1]},'by':[1.0,2.0]},'path':{'kind':'line','points':[[0.0,0.0,0.0],[0.0,0.0,-1.0]]}}")
+    assert same_spot(box_of(s).center(), DVec3.new(1.0, 2.0, -0.5))
+}
+
+test "corners are mitred and bends are round" {
+    let l = "[[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,-1.0]]"
+    let square = "{'kind':'rect','size':[0.2,0.2]}"
+    let s = made("{'op':'sweep','profile':$square,'path':{'kind':'line','points':$l}}")
+    // A mitre keeps the length along the middle.
+    assert near(s.volume(), 0.04 * 2.0, 1.0e-9) && s.surfaces.len() == 10
+    assert reaches(s, DVec3.new(0.0, -0.1, -1.0), DVec3.new(1.1, 0.1, 0.1))
+    for f in s.surfaces { assert f.kind == .Flat }
+    let pipe = made("{'op':'sweep','profile':{'kind':'circle','radius':0.1,'segments':48},'segments':24,'path':{'kind':'line','points':$l,'round':0.3}}")
+    assert near(pipe.volume(), PI * 0.01 * (2.0 * 0.7 + 0.3 * PI / 2.0) * polygon(48.0), 0.002) && names(pipe) == "end side start"
+    let frame = made("{'op':'sweep','profile':$square,'path':{'kind':'line','closed':true,'points':[[-1.0,-1.0,0.0],[1.0,-1.0,0.0],[1.0,1.0,0.0],[-1.0,1.0,0.0]]}}")
+    assert near(frame.volume(), 0.04 * 8.0, 1.0e-9) && frame.points.len() == 16 && frame.surfaces.len() == 16
+    for axis in AXES { assert mirrored(frame, axis) }
+}
+
+test "closed paths meet without a twist seam" {
+    // A loop that rises and falls turns its frames, so the ends must be fitted.
+    let points: Vec<str> = []
+    for i in 0u64..8u64 {
+        let a = i.to_f64() * PI / 4.0
+        points.push("[${kernel.cos(a)},${0.4 * kernel.sin(2.0 * a) + 0.2 * kernel.cos(a)},${kernel.sin(a)}]")
+    }
+    let s = made("{'op':'sweep','profile':{'kind':'rect','size':[0.2,0.05]},'path':{'kind':'spline','points':[${std.text.join(points, ",")}],'closed':true}}")
+    assert names(s) == "side.0 side.1 side.2 side.3"
+    // No facet is skewed: with a seam, one row would shear across.
+    let (most, sum) = (0.0f64, 0.0f64)
+    for t in 0..s.triangles.len() {
+        most = kernel.max(most, longest(s, t))
+        sum += longest(s, t)
+    }
+    assert most < sum / s.triangles.len().to_f64() * 1.6
+}
+
+test "a helix keeps its outline upright" {
+    let right = made("{'op':'sweep','profile':{'kind':'rect','size':[0.1,0.05]},'path':{'kind':'helix','radius':0.5,'pitch':0.2,'turns':3.0},'segments':64}")
+    assert near(right.volume(), 0.005 * 3.0 * std.f64.sqrt(PI * PI + 0.04), 0.005)
+    let b = box_of(right)
+    assert std.f64.abs(b.size().y - 0.65) < 0.002 && std.f64.abs(b.center().y) < 1.0e-9 && std.f64.abs(b.max.x - 0.55) < 0.002
+    let left = made("{'op':'sweep','profile':{'kind':'rect','size':[0.1,0.05]},'path':{'kind':'helix','radius':0.5,'pitch':0.2,'turns':-3.0},'segments':64}")
+    assert near(left.volume(), right.volume(), 1.0e-9) && same_spot(box_of(left).size(), b.size())
+}
+
+test "sweeps scale and twist along the path" {
+    let line = "{'kind':'line','points':[[0.0,0.0,0.0],[0.0,1.0,0.0]]}"
+    let round = "{'kind':'circle','radius':0.1,'segments':48}"
+    let cone = made("{'op':'sweep','profile':$round,'path':$line,'scale':[1.0,0.0]}")
+    assert near(cone.volume(), PI * 0.01 / 3.0 * polygon(48.0), 1.0e-9) && names(cone) == "side start"
+    let waist = 0.0
+    for p in made("{'op':'sweep','profile':$round,'path':$line,'scale':[1.0,0.5,1.0]}").points { if std.f64.abs(p.y - 0.5) < 1.0e-9 { waist = kernel.max(waist, std.f64.sqrt(p.x * p.x + p.z * p.z)) } }
+    assert near(waist, 0.05, 1.0e-9)
+    assert near(made("{'op':'sweep','profile':{'kind':'rect','size':[0.1,0.1]},'path':$line,'twist':180.0}").volume(), 0.01, 0.02)
+}
+
+test "bad paths explain themselves" {
+    let thick = "'op':'sweep','profile':{'kind':'circle','radius':0.3}"
+    let l = "'kind':'line','points':[[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0]]"
+    let rounds = "'path':{'kind':'spline','closed':true,'points':[[0.0,0.0,0.0],[5.0,0.0,0.0],[0.0,5.0,0.0]]}"
+    let list: Vec<(str, str, str)> = [
+        ("{$thick,'path':{$l,'round':0.2}}", "bend_too_tight", "`round: 0.31")
+        ("{$thick,'path':{$l,'round':1.2}}", "bend_too_big", "`round: 1`")
+        ("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.2,0.0],[0.0,0.2,0.0]]}}", "bend_too_tight", "further apart")
+        ("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,0.01,0.0]]}}", "path_doubles_back", "`round`")
+        ("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0]]}}", "path_too_short", "points")
+        ("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0],[0.0,0.0,0.0]]}}", "path_points_repeat", "remove")
+        ("{$thick,'path':{'kind':'helix','radius':1.0,'pitch':0.5,'turns':2.0}}", "helix_overlaps", "`pitch: 0.66")
+        ("{$thick,'path':{'kind':'helix','radius':0.1,'pitch':0.7,'turns':1.0}}", "bend_too_tight", "`radius: 0.31")
+        ("{$thick,'path':{'kind':'spline','points':[[0.0,0.0,0.0],[0.3,0.0,0.0],[0.3,0.3,0.0],[0.0,0.3,0.0]]}}", "bend_too_tight", "spread")
+        ("{$thick,'path':{$l},'scale':[1.0,0.0,1.0]}", "scale_range", "`scale")
+        ("{$thick,$rounds,'twist':90.0}", "seam_mismatch", "`twist: 360`")
+        ("{$thick,$rounds,'scale':[1.0,0.5]}", "seam_mismatch", "`scale`")
+    ]
+    for (text, code, fix) in list {
+        let e = fault(text)
+        assert e.code == code && e.fix.contains(fix)
+    }
+    let _ = made("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.2,0.0],[2.0,0.2,0.0]]}}")
+    // All tight bends are named at once, each of them once.
+    let e = fault("{$thick,'path':{'kind':'line','points':[[0.0,0.0,0.0],[2.0,0.0,0.0],[2.0,0.0,2.0],[4.0,0.0,2.0]],'round':0.2}}")
+    assert e.message.contains("Near [1.8") && e.message.contains("too tight near [2") && std.text.split(e.message, "[").len() == 3
+    // The value that it suggests works.
+    let fix = fault("{$thick,'path':{$l,'round':0.2}}").fix
+    let round = std.text.split(std.text.split(fix, "round: ")[1], "`")[0]
+    let _ = made("{$thick,'path':{$l,'round':$round}}")
+}
+
+test "lofts match unequal outlines" {
+    let square = "{'kind':'rect','size':[1.0,1.0]}"
+    let two = |a: str, b: str, high: str| -> kernel.Solid { made("{'op':'loft','sections':[{'profile':$a,'at':[0.0,0.0,0.0]},{'profile':$b,'at':[0.0,$high,0.0]}]}") }
+    let same = two(square, square, "2.0")
+    assert near(same.volume(), 2.0, 1.0e-12) && names(same) == "bottom side.0 side.1 side.2 side.3 top" && same.triangles.len() == 12
+    // Corners pair with corners even where the sides change length.
+    assert two("{'kind':'rect','size':[2.0,1.0]}", "{'kind':'rect','size':[1.0,2.0]}", "1.0").points.len() == 8
+    // Circles of different sizes share one count.
+    let bottle = two("{'kind':'circle','radius':0.3}", "{'kind':'circle','radius':0.02}", "1.0")
+    assert bottle.points.len() == 96 && bottle.surfaces.len() == 3 && near(bottle.volume(), PI / 3.0 * (0.09 + 0.006 + 0.0004), 0.01)
+    // A square turns into a circle, and keeps all four of its corners.
+    let duct = two(square, "{'kind':'circle','radius':0.5}", "1.0")
+    for c in [DVec3.new(-0.5, 0.0, -0.5), DVec3.new(0.5, 0.0, 0.5)] {
+        assert has_point(duct, c, 1.0e-9)
+    }
+    assert duct.surfaces.len() == 6 && mirrored(duct, DVec3.X) && mirrored(duct, DVec3.Z) && worst_shape(duct) < 60.0
+    // Down is the same solid as up, and `top` is still the upper end.
+    let down = made("{'op':'loft','sections':[{'profile':{'kind':'circle','radius':0.5},'at':[0.0,1.0,0.0]},{'profile':$square,'at':[0.0,0.0,0.0]}]}")
+    assert near(down.volume(), duct.volume(), 1.0e-9) && same_spot(facing(down, "top"), DVec3.Y)
+    // Two corners pair up and the third meets the middle of a side. No thin strip is left between.
+    let odd = two("{'kind':'ngon','sides':3,'radius':0.5}", square, "1.0")
+    assert odd.points.len() == 10 && worst_shape(odd) < 8.0
+    for p in odd.points { if p.x < 0.0 { assert has_point(odd, DVec3.new(-p.x, p.y, p.z), 1.0e-6) } }
+    // An outline whose middle lies outside it does not spin the skin.
+    let s = two("{'kind':'circle','radius':0.25}", "{'kind':'polygon','points':[[-0.2,-0.2],[0.3,-0.2],[0.3,0.0],[0.0,0.0],[0.0,0.3],[-0.2,0.3]]}", "1.0")
+    for t in 0..s.triangles.len() {
+        let c = s.corners(t)
+        for k in 0u64..3u64 {
+            let (a, b) = (c[k], c[(k + 1) % 3])
+            if a.y == b.y { continue }
+            let (p, q) = (DVec2.new(a.x, a.z), DVec2.new(b.x, b.z))
+            let turn = std.f64.abs(pe_math.libm_atan2(kernel.perp_dot(p, q), DVec2.dot(p, q)))
+            assert kernel.min(DVec2.length(p), DVec2.length(q)) < 0.05 || turn < 1.0
+        }
+    }
+    let tip = made("{'op':'loft','sections':[{'profile':$square,'at':[0.0,0.0,0.0]},{'profile':$square,'at':[0.0,1.0,0.0],'scale':0.0}]}")
+    assert near(tip.volume(), 1.0 / 3.0, 1.0e-12)
+    let pipe = "{'kind':'polygon','points':[[-1.0,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,1.0]],'holes':[[[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]]}"
+    let hollow = made("{'op':'loft','sections':[{'profile':$pipe,'at':[0.0,0.0,0.0]},{'profile':$pipe,'at':[0.0,1.0,0.0],'scale':0.5}]}")
+    assert near(hollow.volume(), 1.0 + 0.5 + 0.25, 1.0e-9)
+}
+
+test "smooth lofts curve without overshoot" {
+    let ring = |r: str, y: str| -> str { "{'profile':{'kind':'circle','radius':$r,'segments':32},'at':[0.0,$y,0.0]}" }
+    let list = "[${ring("0.2", "0.0")},${ring("0.2", "0.5")},${ring("0.05", "0.7")},${ring("0.05", "1.0")}]"
+    let hard = made("{'op':'loft','sections':$list}")
+    let soft = made("{'op':'loft','sections':$list,'smooth':true}")
+    assert names(soft) == "bottom side top" && names(hard) == "bottom side.0 side.1 side.2 top"
+    for p in soft.points {
+        let r = std.f64.sqrt(p.x * p.x + p.z * p.z)
+        assert r >= 0.05 - 1.0e-9 && r <= 0.2 + 1.0e-9
+        // The straight body stays straight.
+        assert p.y > 0.5 || std.f64.abs(r - 0.2) < 1.0e-9
+    }
+    assert soft.points.len() > hard.points.len()
+    // Sections that turn along a bend.
+    let bend: Vec<str> = []
+    for i in 0u64..5u64 {
+        let a = i.to_f64() * 22.5
+        bend.push("{'profile':{'kind':'circle','radius':0.1,'segments':32},'rotate':[0.0,0.0,$a],'at':[${kernel.cos(kernel.radians(a)) - 1.0},${kernel.sin(kernel.radians(a))},0.0]}")
+    }
+    assert near(made("{'op':'loft','sections':[${std.text.join(bend, ",")}],'smooth':true}").volume(), PI * 0.01 * PI / 2.0, 0.02)
+}
+
+test "bad lofts explain themselves" {
+    let c = |r: str, at: str| -> str { "{'profile':{'kind':'circle','radius':$r},'at':[$at]}" }
+    let low = c("1.0", "0.0,0.0,0.0")
+    let list: Vec<(str, str)> = [
+        (low.clone(), "loft_too_short")
+        ("$low,${c("0.5", "0.0,0.0,0.0")}", "loft_flat")
+        ("$low,${c("1.0", "3.0,0.0,0.0")}", "loft_flat")
+        ("$low,${c("1.0", "0.0,1.0,0.0")},${c("1.0", "0.0,0.5,0.0")}", "loft_crosses")
+        ("$low,{'profile':{'kind':'circle','radius':1.0},'at':[0.0,0.5,0.0],'rotate':[60.0,0.0,0.0]}", "loft_crosses")
+        ("$low,{'profile':{'kind':'circle','radius':1.0},'at':[0.0,0.5,0.0],'scale':-1.0}", "scale_range")
+        ("{'profile':{'kind':'gear','teeth':12,'radius':1.0,'depth':0.2,'bore':0.3},'at':[0.0,0.0,0.0]},${c("1.0", "0.0,1.0,0.0")}", "loft_outlines_differ")
+    ]
+    for (sections, code) in list { assert fault("{'op':'loft','sections':[$sections]}").code == code }
+}
+
+test "a mesh is closed and wound for you" {
+    let points = "'points':[[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0],[1.0,0.0,1.0],[1.0,1.0,1.0],[0.0,1.0,1.0]]"
+    let right = "[0,3,2,1],[4,5,6,7],[0,1,5,4],[3,7,6,2],[0,4,7,3]"
+    let s = made("{'op':'mesh',$points,'faces':[$right,[1,2,6,5]]}")
+    assert near(s.volume(), 1.0, 1.0e-12) && names(s) == "body" && s.surfaces[0].kind == .Free
+    let named = made("{'op':'mesh',$points,'faces':[$right,[1,2,6,5]],'names':['back','front','low','high','end','end']}")
+    assert kind(named, "back") == .Flat && kind(named, "end") == .Free
+    // Some faces the wrong way round, and then all of them.
+    for faces in ["[0,1,2,3],[4,5,6,7],[4,5,1,0],[3,7,6,2],[0,4,7,3],[1,2,6,5]", "[1,2,3,0],[7,6,5,4],[4,5,1,0],[2,6,7,3],[3,7,4,0],[5,6,2,1]"] {
+        assert near(made("{'op':'mesh',$points,'faces':[$faces]}").volume(), 1.0, 1.0e-12)
+    }
+    // A concave face, and a corner written twice.
+    let l = made("{'op':'mesh','points':[[0.0,0.0,0.0],[2.0,0.0,0.0],[2.0,1.0,0.0],[1.0,1.0,0.0],[1.0,2.0,0.0],[0.0,2.0,0.0],[0.0,0.0,1.0],[2.0,0.0,1.0],[2.0,1.0,1.0],[1.0,1.0,1.0],[1.0,2.0,1.0],[0.0,2.0,1.0],[0.0,0.0,0.0]],'faces':[[5,4,3,2,1,12],[6,7,8,9,10,11],[0,1,7,6],[1,2,8,7],[2,3,9,8],[3,4,10,9],[4,5,11,10],[5,12,6,11]]}")
+    assert near(l.volume(), 3.0, 1.0e-12)
+    let list: Vec<(str, str)> = [
+        (right.clone(), "mesh_open")
+        ("$right,[1,2,6,9]", "mesh_index")
+        ("$right,[1,2,6,5],[1,2,6,5]", "mesh_branches")
+        ("[0,3,2,1],[4,5,6,7],[0,1]", "mesh_too_small")
+        ("[0,3,2,1],[4,5,6,7],[0,1],[3,7,6,2]", "mesh_face_small")
+        ("[0,2,3,1],[4,6,7,5],[0,2,6,4],[2,3,7,6],[3,1,5,7],[1,0,4,5]", "mesh_face_flat")
+    ]
+    for (faces, code) in list { assert fault("{'op':'mesh',$points,'faces':[$faces]}").code == code }
+    assert fault("{'op':'mesh',$points,'faces':[$right,[1,2,6,5]],'names':['a','b']}").code == "mesh_names"
+}
+
+/// How many walls an outline of points gives.
+priv fn sides(points: [DVec2]) -> u64 {
+    let list = [("[${p.x},${p.y}]") for p in points]
+    let n = 0u64
+    for f in made("{'op':'extrude','profile':{'kind':'polygon','points':[${std.text.join(list, ",")}]},'height':1.0}").surfaces { if f.answers("side") { n += 1 } }
+    n
+}
+test "a sword blade keeps its ridge and a written circle stays smooth" {
+    // Ridges that turn by 27, 15 and 11 degrees, then a flat-topped blade.
+    for half in [0.007f64, 0.004, 0.0029] { assert sides([DVec2.new(-0.03, 0.0), DVec2.new(0.0, -half), DVec2.new(0.03, 0.0), DVec2.new(0.0, half)]) == 4 }
+    assert sides([DVec2.new(-0.03, 0.0), DVec2.new(-0.01, -0.003), DVec2.new(0.01, -0.003), DVec2.new(0.03, 0.0), DVec2.new(0.01, 0.003), DVec2.new(-0.01, 0.003)]) == 6
+    let ring = |n: u64, turn: f64, count: u64| -> Vec<DVec2> { [DVec2.new(kernel.cos(i.to_f64() * turn / n.to_f64()), kernel.sin(i.to_f64() * turn / n.to_f64())) for i in 0..count] }
+    assert sides(ring(8, kernel.TAU, 8).view_of()) == 8
+    for n in [16u64, 24u64, 64u64] { assert sides(ring(n, kernel.TAU, n).view_of()) == 1 }
+    // Half a written circle closed by a flat: the curve and the flat.
+    assert sides(ring(12, PI, 13).view_of()) == 2
+}
+
+test "a named edge names its face whatever is done to the outline" {
+    let square = "{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'line','end':[1.0,0.0]},{'to':'line','end':[1.0,1.0],'name':'front'},{'to':'line','end':[0.0,1.0]}]}"
+    // Listed clockwise, the same edge is walked the other way.
+    let back = "{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'line','end':[0.0,1.0]},{'to':'line','end':[1.0,1.0]},{'to':'line','end':[1.0,0.0],'name':'front'}]}"
+    for p in [square.clone(), back, "{'kind':'rounded','of':$square,'radius':0.1}", "{'kind':'moved','of':$square,'by':[2.0,3.0],'scale':2.0}"] {
+        let s = made("{'op':'extrude','profile':$p,'height':1.0,'axis':'y'}")
+        assert same_spot(facing(s, "front"), DVec3.X)
+        let n = 0u64
+        for f in s.surfaces { if f.answers("front") { n += 1 } }
+        assert n == 1
+    }
+    assert names(made("{'op':'extrude','profile':$square,'height':1.0}")) == "bottom front side.0 side.2 side.3 top"
+    // A twisted wall is divided, and still one face.
+    assert names(made("{'op':'extrude','profile':$square,'height':1.0,'twist':40.0}")) == "bottom front side.0 side.2 side.3 top"
+    // Turned around an axis it beats the names that a lathe gives.
+    assert names(made("{'op':'revolve','profile':{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'line','end':[1.0,0.0]},{'to':'line','end':[1.0,1.0],'name':'rim'},{'to':'line','end':[0.0,1.0],'name':'lid'}]}}")) == "bottom lid rim"
+    let round = made("{'op':'extrude','height':1.0,'profile':{'kind':'outline','start':[1.0,0.0],'segments':[{'to':'arc','through':[0.0,1.0],'end':[-1.0,0.0],'name':'far'},{'to':'arc','through':[0.0,-1.0],'end':[1.0,0.0]}]}}")
+    assert names(round) == "bottom far side.1 top"
+}
+
+test "a named edge names the skin of a loft" {
+    // Two faces that meet at so little that they would be one.
+    let section = |w: f64| -> str { "{'kind':'outline','start':[${-w},${-w}],'segments':[{'to':'line','end':[$w,${-w}]},{'to':'line','end':[${w * 1.02},0.0],'name':'low'},{'to':'line','end':[$w,$w]},{'to':'line','end':[${-w},$w]}]}" }
+    let round = "{'kind':'circle','radius':0.8}"
+    // Names come from the first section that has them, over other outlines too.
+    let pairs: [(str, str); 3] = [(section(1.0), section(0.5)), (section(1.0), round.clone()), (round.clone(), section(1.0))]
+    for (a, b) in pairs {
+        let d = facing(made("{'op':'loft','sections':[{'profile':$a,'at':[0.0,0.0,0.0]},{'profile':$b,'at':[0.0,2.0,0.0]}]}"), "low")
+        // An outline's second coordinate is Z here.
+        assert d.x > 0.7 && d.z < 0.0
+    }
+}
+
+test "small features of a curved shape use fewer triangles" {
+    // The stem is an eighth as wide as the bowl.
+    let goblet = "{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'line','end':[0.4,0.0]},{'to':'curve','controls':[[0.2,0.06],[0.06,0.1]],'end':[0.05,0.3]},{'to':'line','end':[0.05,0.9]},{'to':'curve','controls':[[0.3,0.95],[0.45,1.3]],'end':[0.38,1.9]},{'to':'line','end':[0.36,1.9]},{'to':'curve','controls':[[0.42,1.3],[0.28,0.98]],'end':[0.0,0.97]}]}"
+    let s = made("{'op':'revolve','profile':$goblet}")
+    assert s.triangles.len() < 3000
+    // Points around a circle at some height, each angle once.
+    let around = |low: f64, high: f64| -> u64 {
+        let seen: Vec<i64> = []
+        for p in s.points {
+            if !(p.y > low && p.y < high && std.f64.sqrt(p.x * p.x + p.z * p.z) > 0.01) { continue }
+            let at = kernel.round(pe_math.libm_atan2(p.z, p.x) * 1.0e6).to_i64()
+            let known = for a in seen { if a == at { break true } } else { false }
+            if !known { seen.push(at) }
+        }
+        seen.len()
+    }
+    assert around(0.89, 0.91) * 2 <= around(1.89, 1.91)
+    // Asked for, every circle has the same count.
+    assert near(s.volume(), made("{'op':'revolve','profile':$goblet,'segments':64}").volume(), 0.01)
+    let ring = |x: str, y: str, z: str| -> str { "{'profile':{'kind':'ellipse','radii':[$x,$y]},'at':[0.0,$z,0.0]}" }
+    let hull = made("{'op':'loft','smooth':true,'sections':[${ring("0.05", "0.02", "0.0")},${ring("0.45", "0.22", "0.8")},${ring("0.6", "0.3", "1.7")},${ring("0.42", "0.25", "2.7")}]}")
+    assert hull.triangles.len() < 1500
+}
+
+/// A cord 3 mm thick with a turn every centimetre.
+test "a thin twisted cord is cheap and its steps can be chosen" {
+    let cord = |more: str| -> u64 { made("{'op':'sweep','profile':{'kind':'star','outer':0.0015,'inner':0.0011,'points':3},'path':{'kind':'line','points':[[0.0,0.0,0.0],[0.0,0.2,0.0]]},'twist':7200.0$more}").triangles.len() }
+    let (usual, few) = (cord(""), cord(",'segments':6"))
+    assert usual < 4000 && few * 3 < usual * 2
+}
+
+test "welding finds a neighbour in any cell around, and the first of several" {
+    let s = kernel.Solid.empty()
+    let _ = s.surface(flat("a"))
+    // Pairs a little apart, on both sides of every border of a cell and of a block of cells.
+    for i in 0u64..64u64 {
+        let at = i.to_f64() * 1.0e-7
+        for d in [DVec3.X, DVec3.Y, DVec3.Z, DVec3.ONE * 0.5] {
+            s.points = [DVec3.splat(1.0) + d * at, DVec3.splat(1.0) + d * (at + 0.9e-7), DVec3.new(3.0, 0.0, 0.0), DVec3.new(0.0, 5.0, 0.0), DVec3.splat(1.0) + d * (at + 0.45e-7)]
+            s.triangles = [[0, 2, 3], [1, 3, 2], [4, 2, 3]]
+            s.owner = [0, 0, 0]
+            s.weld(1.0e-7)
+            assert s.points.len() == 3 && s.triangles.len() == 3
+            assert s.points[0] == DVec3.splat(1.0) + d * at
+        }
+    }
+}

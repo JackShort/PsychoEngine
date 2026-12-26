@@ -1,0 +1,275 @@
+/// Shapes turned around an axis.
+namespace kernel.shapes
+
+/// A ring of [distance from axis, position along axis], counter-clockwise, and the surface of each
+/// edge. Edges on the axis have none.
+priv struct Outline {
+    points: Vec<DVec2>
+    owner: Vec<Option<u32>>
+}
+priv struct Lathe {
+    surfaces: Vec<kernel.Surface>
+    rings: Vec<Outline>
+    /// Triangles that close a part turn, counted through every ring. The last two surfaces are for
+    /// the start and the end.
+    caps: Option<Vec<[u32; 3]>>
+    /// A small ring may take fewer steps while it stays this close to a true circle. 0 keeps every
+    /// step.
+    thin: f64
+}
+/// Closer to the axis than this is on it. Rings this small would weld shut.
+priv const AXIS: f64 = 2.0e-6
+
+/// Turn the rings around an axis. `spokes` are the directions of each step in the plane across the
+/// axis. A full turn joins the last to the first.
+priv fn lathed(move lathe: Lathe, axis: recipe.Axis, spokes: [DVec2], full: bool) -> kernel.Solid fails { kernel.Fault } {
+    let (x, _, w) = plane(axis)
+    let y = DVec3.cross(w, x)
+    let n = spokes.len()
+    let quads = 0u64
+    for r in lathe.rings { quads += r.points.len() * n }
+    budget(quads * 2)?
+    let s = kernel.Solid.empty()
+    for f in lathe.surfaces { s.surface(f.clone()) }
+    let steps = if full { n } else { n - 1 }
+    // Every outline point at the first and last spoke.
+    let ends: Vec<(u32, u32)> = []
+    for ring in lathe.rings {
+        // The points around each circle, the last one listed too. A pole is one point, and small
+        // circles skip spokes.
+        let circles: Vec<Vec<u32>> = []
+        for p in ring.points {
+            if p.x < AXIS {
+                let pole = s.point(w * p.y)
+                circles.push([pole, pole])
+                continue
+            }
+            let by = skipped(p.x, steps, full, lathe.thin)
+            let ids: Vec<u32> = []
+            let k = 0u64
+            while k < n {
+                ids.push(s.point((x * spokes[k].x + y * spokes[k].y) * p.x + w * p.y))
+                k += by
+            }
+            if full { ids.push(ids[0]) }
+            circles.push(move ids)
+        }
+        for c in circles { ends.push((c[0], c[c.len() - (if full { 2u64 } else { 1u64 })])) }
+        for i in 0..ring.owner.len() {
+            let .Some(o) = ring.owner[i] else { continue }
+            let j = (i + 1) % ring.points.len()
+            let (a, b) = (ring.points[i].x < AXIS, ring.points[j].x < AXIS)
+            if a && b { continue }
+            if full && std.f64.abs(ring.points[i].y - ring.points[j].y) < 1.0e-9 && (a || b) {
+                // A flat disc needs no point at its centre.
+                let rim = if a { circles[j].clone() } else { circles[i].clone() }
+                let by = n / (rim.len() - 1)
+                let disc = kernel.profile.Area { rings: [kernel.profile.Ring.curve([spokes[k * by] for k in 0..rim.len() - 1])] }
+                for t in kernel.profile.triangulate(disc)? {
+                    let (p, q, r) = (rim[t[0].to_u64()], rim[t[1].to_u64()], rim[t[2].to_u64()])
+                    s.triangle(if a { [p, r, q] } else { [p, q, r] }, o)
+                }
+                continue
+            }
+            strip(mut s, circles[i].view_of(), circles[j].view_of(), |_k: u64| -> Option<u32> { .Some(o) })
+        }
+    }
+    if lathe.caps is .Some(flat) {
+        let end = (lathe.surfaces.len() - 1).to_u32()
+        for t in flat {
+            let (a, b, c) = (ends[t[0].to_u64()], ends[t[1].to_u64()], ends[t[2].to_u64()])
+            s.triangle([a.0, b.0, c.0], end - 1)
+            s.triangle([a.1, c.1, b.1], end)
+        }
+    }
+    s
+}
+
+/// Spokes from one point of a circle to the next: a power of two, so that neighbouring circles always
+/// share points.
+@deterministic
+priv fn skipped(radius: f64, steps: u64, full: bool, thin: f64) -> u64 {
+    let by = 1u64
+    if thin <= 0.0 || !full { return by }
+    let need = kernel.profile.circle_count(radius, kernel.max(thin, kernel.profile.TOLERANCE)).to_u64()
+    while steps % (by * 2) == 0 && steps / (by * 2) >= need { by *= 2 }
+    by
+}
+
+@deterministic
+priv fn spokes(n: u32) -> Vec<DVec2> { [kernel.profile.unit(i, n) for i in 0u32..n] }
+priv fn around(radius: f64, segments: Option<u32>) -> u32 fails { kernel.Fault } {
+    kernel.profile.count("segments", segments, 3, 1024)?
+    segments ?? kernel.profile.circle_count(radius, kernel.profile.TOLERANCE)
+}
+/// One wall around the whole outline. An open one starts and ends on the axis.
+priv fn plain(move points: Vec<DVec2>, open: bool) -> Lathe {
+    let owner = Vec.filled<Option<u32>>(points.len(), .Some(0))
+    if open { owner[points.len() - 1] = .None }
+    Lathe { surfaces: [curved("side")], rings: [Outline { points: move points, owner: move owner }], caps: .None, thin: 0.0 }
+}
+
+priv fn cylinder(radius: f64, top: Option<f64>, height: f64, axis: recipe.Axis, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("height", height)?
+    let top = top ?? radius
+    if !(radius == 0.0 && top > 0.0) { kernel.profile.positive("radius", radius)? }
+    kernel.profile.not_negative("top", top)?
+    let n = around(kernel.max(radius, top), segments)?
+    let h = height * 0.5
+    let lathe = Lathe {
+        surfaces: [curved("side"), flat("top"), flat("bottom")]
+        rings: [Outline { points: [DVec2.new(0.0, -h), DVec2.new(radius, -h), DVec2.new(top, h), DVec2.new(0.0, h)], owner: [.Some(2), .Some(0), .Some(1), .None] }]
+        caps: .None
+        thin: 0.0
+    }
+    lathed(move lathe, axis, spokes(n).view_of(), true)?
+}
+
+priv fn tube(radius: f64, wall: f64, height: f64, axis: recipe.Axis, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("radius", radius)?
+    kernel.profile.positive("wall", wall)?
+    kernel.profile.positive("height", height)?
+    if radius - wall < kernel.profile.SMALLEST {
+        fail kernel.Fault.new("wall_too_thick", "`wall` is ${show(wall)} and `radius` is ${show(radius)}, which leaves no hole. `wall` must be less than `radius`.")
+            .with_fix("`wall: ${kernel.profile.show_most(radius * 0.2)}`, or a cylinder for a solid rod")
+    }
+    let n = around(radius, segments)?
+    let (h, inner) = (height * 0.5, radius - wall)
+    let lathe = Lathe {
+        surfaces: [curved("side"), flat("top"), flat("bottom"), curved("bore")]
+        rings: [Outline { points: [DVec2.new(inner, -h), DVec2.new(radius, -h), DVec2.new(radius, h), DVec2.new(inner, h)], owner: [.Some(2), .Some(0), .Some(1), .Some(3)] }]
+        caps: .None
+        thin: 0.0
+    }
+    lathed(move lathe, axis, spokes(n).view_of(), true)?
+}
+
+/// Half circle from the south pole to the north, on `rows` steps.
+@deterministic
+priv fn meridian(radius: f64, rows: u32) -> Vec<DVec2> { [kernel.profile.unit(3 * rows + 2 * i, 4 * rows) * radius for i in 0u32..rows + 1u32] }
+
+priv fn sphere(radius: f64, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("radius", radius)?
+    let n = around(radius, segments)?
+    lathed(plain(meridian(radius, std.num.max(n / 2, 2)), true), .Y, spokes(n).view_of(), true)?
+}
+
+priv fn capsule(radius: f64, height: f64, axis: recipe.Axis, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("radius", radius)?
+    kernel.profile.positive("height", height)?
+    if height < radius * 2.0 * (1.0 - 1.0e-9) {
+        fail kernel.Fault.new("capsule_too_short", "`height` is ${show(height)} and `radius` is ${show(radius)}. `height` includes both round ends, so it must be at least ${show(radius * 2.0)}.")
+            .with_fix("`height: ${show(radius * 3.0)}`, or `radius: ${kernel.profile.show_most(height * 0.5)}`")
+    }
+    let n = around(radius, segments)?
+    let quarter = std.num.max(n / 4, 1)
+    let h = height * 0.5 - radius
+    let round = meridian(radius, quarter * 2)
+    let ring: Vec<DVec2> = [round[i] - DVec2.Y * h for i in 0..quarter.to_u64() + 1]
+    for i in quarter.to_u64() + (if h < AXIS { 1u64 } else { 0u64 })..round.len() { ring.push(round[i] + DVec2.Y * h) }
+    lathed(plain(move ring, true), axis, spokes(n).view_of(), true)?
+}
+
+priv fn torus(radius: f64, tube: f64, axis: recipe.Axis, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.positive("radius", radius)?
+    kernel.profile.positive("tube", tube)?
+    if radius - tube < kernel.profile.SMALLEST {
+        fail kernel.Fault.new("tube_too_thick", "`tube` is ${show(tube)} and `radius` is ${show(radius)}. `radius` reaches the middle of the tube, so `tube` must be smaller or the ring closes up.")
+            .with_fix("`tube: ${kernel.profile.show_most(radius * 0.4)}`")
+    }
+    let n = around(radius + tube, segments)?
+    // Keep the quads close to square when the count is given.
+    let m = match segments {
+        .None => kernel.profile.circle_count(tube, kernel.profile.TOLERANCE)
+        .Some(n) => std.num.clamp(kernel.round(n.to_f64() * tube / radius / 2.0).to_u32() * 2, std.num.min(n, 6), n)
+    }
+    lathed(plain([kernel.profile.unit(i, m) * tube + DVec2.X * radius for i in 0u32..m], false), axis, spokes(n).view_of(), true)?
+}
+
+/// Whether a run of the outline lies flat at the very top or bottom.
+@deterministic
+priv fn level(r: kernel.profile.Ring, edges: [u64], low: f64, high: f64) -> Option<str> {
+    let y = r.at(edges[0]).y
+    // Counter-clockwise, so an edge leaving the axis faces down.
+    let (flat, down, up) = (true, true, true)
+    for i in edges {
+        let (a, b) = (r.at(i), r.at(i + 1))
+        if !(std.f64.abs(a.y - y) < 1.0e-9 && std.f64.abs(b.y - y) < 1.0e-9) { flat = false }
+        if !(b.x > a.x) { down = false }
+        if !(b.x < a.x) { up = false }
+    }
+    if flat && down && y - low < 1.0e-9 { .Some("bottom") } else if flat && up && high - y < 1.0e-9 { .Some("top") } else { .None }
+}
+
+/// An outline turned around an axis.
+priv fn revolve(profile: recipe.Profile, axis: recipe.Axis, angle: f64, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    kernel.profile.finite("angle", [angle])?
+    if angle <= 0.0 || angle > 360.0 + 1.0e-6 {
+        fail kernel.Fault.new("angle_range", "`angle` is ${show(angle)}. It must be more than 0 and at most 360 degrees.").with_fix("`angle: 180` for half a turn")
+    }
+    let full = angle > 360.0 - 1.0e-6
+    kernel.profile.count("segments", segments, if full { 3 } else { 1 }, 1024)?
+    let outline = kernel.profile.read(profile, kernel.profile.TOLERANCE)?
+    let (min, max) = outline.bounds()
+    if min.x < -AXIS {
+        fail kernel.Fault.new("revolve_crosses_axis", "The outline reaches ${show(min.x)} on the far side of the axis. Its first coordinate is the distance from the axis, so it can't be negative.")
+            .with_fix("move the outline by [${show(std.f64.ceil(-min.x * 1.0e6) / 1.0e6)}, 0], or cut away what lies left of 0")
+    }
+    for a in 0..outline.areas.len() {
+        for k in 0..outline.areas[a].rings.len() {
+            for i in 0..outline.areas[a].rings[k].len() { if outline.areas[a].rings[k].points[i].x < AXIS { outline.areas[a].rings[k].points[i].x = 0.0 } }
+        }
+    }
+    let steps = segments ?? kernel.max(std.f64.ceil(kernel.profile.circle_count(max.x, kernel.profile.TOLERANCE).to_f64() * angle / 360.0 - 1.0e-6), 1.0).to_u32()
+    // Two spokes half a turn apart would make a flat sheet of each quad.
+    if angle / steps.to_f64() > 120.0 + 1.0e-9 { steps = std.f64.ceil(angle / 120.0).to_u32() }
+    let turns: Vec<DVec2> = if full { spokes(steps) } else { [kernel.profile.degrees(angle * i.to_f64() / steps.to_f64()) for i in 0u32..steps + 1u32] }
+
+    let names: Vec<str> = []
+    // Names from the recipe, which may repeat.
+    let given: Vec<bool> = []
+    // Places that get a number at the end.
+    let unnamed: Vec<u64> = []
+    let rings: Vec<Outline> = []
+    let hole = 0u64
+    for a in outline.areas {
+        for k in 0..a.rings.len() {
+            let r = a.rings[k]
+            let on_axis = |i: u64| -> bool { r.at(i).x == 0.0 && r.at(i + 1).x == 0.0 }
+            let (of, count, called) = named_runs(r, sharp(r).view_of())
+            let owner = Vec.filled<Option<u32>>(r.len(), .None)
+            let part = 0u64
+            for run in 0..count {
+                let mine: Vec<u64> = [i for i in 0..r.len() if of[i] == run && !on_axis(i)]
+                if mine.is_empty() { continue }
+                for i in mine { owner[i] = .Some(names.len().to_u32()) }
+                given.push(called[run] is .Some(_))
+                names.push(match called[run] {
+                    .Some(name) => name.clone()
+                    .None => if k > 0 { if count == 1 { "hole.$hole" } else { "hole.$hole.$part" } } else {
+                        match level(r, mine.view_of(), min.y, max.y) {
+                            .Some(name) => name.clone()
+                            .None => { unnamed.push(names.len()); "" }
+                        }
+                    }
+                })
+                part += 1
+            }
+            if k > 0 { hole += 1 }
+            rings.push(Outline { points: r.points.clone(), owner: move owner })
+        }
+    }
+    number(mut names, given.view_of())
+    for n in 0..unnamed.len() { names[unnamed[n]] = if unnamed.len() == 1 { "side" } else { "side.$n" } }
+    let surfaces = [curved(name) for name in names]
+    let ends: Option<Vec<[u32; 3]>> = .None
+    if !full {
+        surfaces.push(flat("start"))
+        surfaces.push(flat("end"))
+        ends = .Some(caps(outline)?)
+    }
+    let thin: f64 = if segments is .Some(_) { 0.0 } else { kernel.profile.unseen(max.x) }
+    let s = lathed(Lathe { surfaces: move surfaces, rings: move rings, caps: move ends, thin }, axis, turns.view_of(), full)?
+    flatten(mut s)
+    s
+}

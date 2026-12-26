@@ -1,0 +1,265 @@
+/// A skin stretched over a row of outlines.
+namespace kernel.shapes
+
+priv fn loft(sections: [recipe.LoftSection], smooth: bool, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    let plan = lofted(sections, smooth, segments)?
+    let last = sections.len() - 1
+    // Triangles of each end come from its own outline.
+    let ends = Ends {
+        first: if sections[0].scale == 0.0 { [] } else { caps(plan.first)? }
+        last: if sections[last].scale == 0.0 { [] } else { caps(plan.last)? }
+        names: if plan.down { ["top", "bottom"] } else { ["bottom", "top"] }
+    }
+    // Points that a small row can spare, by the size of the whole loft.
+    let wide = 0.0
+    for row in plan.rows { wide = kernel.max(wide, spread(row.view_of())) }
+    let thin: f64 = if segments is .Some(_) { 0.0 } else { kernel.profile.unseen(wide) * 0.75 }
+    let s = weave(plan.rows.view_of(), plan.walls, plan.bands.view_of(), .Some(move ends), false, thin)?
+    if s.volume() < 0.0 { s.turn() }
+    s
+}
+
+/// Half the size of a row.
+@deterministic
+priv fn spread(row: [DVec3]) -> f64 {
+    let middle = DVec3.ZERO
+    for p in row { middle = middle + p }
+    let middle = middle / std.num.max(row.len(), 1).to_f64()
+    let most = 0.0
+    for p in row { most = kernel.max(most, kernel.distance(p, middle)) }
+    most
+}
+
+/// Everything about a loft but its skin.
+priv struct Lofted {
+    rows: Vec<Vec<DVec3>>
+    bands: Vec<u64>
+    /// The section that each step between rows starts from.
+    spans: Vec<u64>
+    /// The outlines at both ends.
+    first: kernel.profile.Region
+    last: kernel.profile.Region
+    walls: Walls
+    /// The loft runs downwards.
+    down: bool
+}
+
+/// The skin above two sections meets at `at`. Far apart that is a loft that comes back to itself, and
+/// otherwise a fault.
+priv fn loft_meets(spans: [u64; 2], count: u64, at: DVec3) -> str fails { kernel.Fault } {
+    let (a, b) = (std.num.min(spans[0], spans[1]), std.num.max(spans[0], spans[1]))
+    if b > a + 2 { return "The skin above `sections[$a]` passes through the skin above `sections[$b]`" }
+    let end = std.num.min(b + 1, count - 1)
+    fail kernel.Fault.new("loft_crosses", "The skin between `sections[$a]` and `sections[$end]` passes through itself near ${spot(at)}.")
+        .with_fix(if a == b { "add a section halfway between `sections[$a]` and `sections[$end]` with an outline between the two, or turn them less against each other" }
+            else { "move `sections[$b]` further from its neighbours, or turn it less" })
+}
+
+priv fn lofted(sections: [recipe.LoftSection], smooth: bool, segments: Option<u32>) -> Lofted fails { kernel.Fault } {
+    kernel.profile.count("segments", segments, 1, 256)?
+    if sections.len() < 2 {
+        fail kernel.Fault.new("loft_too_short", "The loft has ${sections.len()} sections. It needs at least 2.").with_fix("add a section at the other end")
+    }
+    let last = sections.len() - 1
+    let some = false
+    for i in 0..sections.len() {
+        let scale = sections[i].scale
+        kernel.profile.finite("sections[$i].at", sections[i].at)?
+        kernel.profile.finite("sections[$i].rotate", sections[i].rotate)?
+        kernel.profile.finite("sections[$i].scale", [scale])?
+        if scale < 0.0 || scale == 0.0 && i != 0 && i != last {
+            fail kernel.Fault.new("scale_range", "`sections[$i].scale` is ${show(scale)}. It must be greater than 0. Only the first or last section may shrink to 0.")
+                .with_fix("`scale: 1`")
+        }
+        if scale != 0.0 { some = true }
+    }
+    if !some { fail kernel.Fault.new("scale_range", "Every section has scale 0, which leaves nothing.").with_fix("`scale: 1`") }
+    let regions = kernel.profile.matched(sections, kernel.profile.TOLERANCE)?
+    for i in 1..regions.len() {
+        if !same_holes(regions[0], regions[i]) {
+            fail kernel.Fault.new("loft_outlines_differ", "`sections[0]` has ${told(regions[0])} but `sections[$i]` has ${told(regions[i])}. Every section needs the same.")
+                .with_fix("loft the outside and the hole separately, then cut one from the other")
+        }
+    }
+
+    // Match each ring with its counterparts and lay them side by side.
+    let corners: Vec<Vec<bool>> = []
+    for a in 0..regions[0].areas.len() {
+        for k in 0..regions[0].areas[a].rings.len() {
+            let found = column([regions[s].areas[a].rings[k].clone() for s in 0..regions.len()])
+            for s in 0..regions.len() {
+                let ring = kernel.profile.Ring.new(found.rings[s].clone())
+                ring.names = found.names.clone()
+                regions[s].areas[a].rings[k] = move ring
+            }
+            corners.push(found.corners.clone())
+        }
+    }
+    let walls = walls_at(regions[0], corners.view_of())
+    let rows: Vec<Vec<DVec3>> = []
+    for s in 0..regions.len() {
+        let (m, at) = frame(sections[s], sections[s].scale)
+        rows.push([at + m.vec(DVec3.new(p.x, 0.0, p.y)) for p in regions[s].points()])
+    }
+    advance(sections, rows.view_of())?
+
+    let way = DVec3.from_array(sections[last].at) - DVec3.from_array(sections[0].at)
+    let down = way.y < -0.5 * DVec3.length(way)
+    let first = regions[0].clone()
+    let end = regions[last].clone()
+    if smooth && rows.len() > 2 {
+        let (rows, spans) = smoothed(rows.view_of(), segments)?
+        let bands = Vec.filled<u64>(rows.len() - 1, 0)
+        return Lofted { rows: move rows, bands: move bands, spans: move spans, first: move first, last: move end, walls: move walls, down }
+    }
+    let count = rows.len() - 1
+    let (rows, bands) = straight(rows.view_of(), (segments ?? 1).to_u64(), smooth)
+    let each = bands.len() / count
+    let spans: Vec<u64> = [i / each for i in 0..bands.len()]
+    Lofted { rows: move rows, bands: move bands, spans: move spans, first: move first, last: move end, walls: move walls, down }
+}
+priv fn same_holes(a: kernel.profile.Region, b: kernel.profile.Region) -> bool {
+    if a.areas.len() != b.areas.len() { return false }
+    for i in 0..a.areas.len() { if a.areas[i].rings.len() != b.areas[i].rings.len() { return false } }
+    true
+}
+priv fn told(r: kernel.profile.Region) -> str {
+    let holes = 0u64
+    for a in r.areas { holes += a.rings.len() - 1 }
+    "${r.areas.len()} areas and $holes holes"
+}
+
+/// The outline lies in XZ, turned about X, then Y, then Z, then moved.
+@deterministic
+priv fn frame(s: recipe.LoftSection, scale: f64) -> (kernel.Mat3, DVec3) {
+    let (x, y, z) = (kernel.profile.degrees(s.rotate[0]), kernel.profile.degrees(s.rotate[1]), kernel.profile.degrees(s.rotate[2]))
+    let about_x = kernel.Mat3.from_cols(DVec3.X, DVec3.new(0.0, x.x, x.y), DVec3.new(0.0, -x.y, x.x))
+    let about_y = kernel.Mat3.from_cols(DVec3.new(y.x, 0.0, -y.y), DVec3.Y, DVec3.new(y.y, 0.0, y.x))
+    let about_z = kernel.Mat3.from_cols(DVec3.new(z.x, z.y, 0.0), DVec3.new(-z.y, z.x, 0.0), DVec3.Z)
+    let m = about_z.mul(about_y).mul(about_x)
+    (kernel.Mat3.from_cols(m.x_axis * scale, m.y_axis * scale, m.z_axis * scale), DVec3.from_array(s.at))
+}
+
+/// How far the farthest point of any row is from the first.
+@deterministic
+priv fn extent(rows: [Vec<DVec3>]) -> f64 {
+    let size = 0.0
+    for row in rows { for p in row { size = kernel.max(size, kernel.distance(p, rows[0][0])) } }
+    size
+}
+
+/// Every wall must leave its section on the same side.
+priv fn advance(sections: [recipe.LoftSection], rows: [Vec<DVec3>]) fails { kernel.Fault } {
+    let size = extent(rows)
+    let way = 0.0
+    for i in 0..rows.len() - 1 {
+        for k in [i, i + 1] {
+            let (m, _) = frame(sections[k], 1.0)
+            let (lo, hi) = (kernel.INFINITY, -kernel.INFINITY)
+            for j in 0..rows[i].len() {
+                let x = DVec3.dot(rows[i + 1][j] - rows[i][j], m.y_axis)
+                lo = kernel.min(lo, x)
+                hi = kernel.max(hi, x)
+            }
+            if hi - lo < 1.0e-12 && std.f64.abs(hi) < kernel.profile.SMALLEST || kernel.max(std.f64.abs(lo), std.f64.abs(hi)) < size * 1.0e-7 {
+                fail kernel.Fault.new("loft_flat", "`sections[$i]` and `sections[${i + 1}]` lie in the same plane, so there is nothing between them.")
+                    .with_fix(if sections[i].at == sections[i + 1].at { "move one of them with `at`" }
+                        else { "outlines lie flat in XZ. For a loft along X use `rotate: [-90, -90, 0]`, and along Z use `rotate: [-90, 0, 0]`. Both keep the outline's second coordinate up" })
+            }
+            let sign: f64 = if hi > -lo { 1.0 } else { -1.0 }
+            let back = if sign > 0.0 { -lo } else { hi }
+            if back > size * 1.0e-9 {
+                fail kernel.Fault.new("loft_crosses", "Part of the skin between `sections[$i]` and `sections[${i + 1}]` starts out backwards by ${show(back)} m, so the sections cut through each other at `sections[$k]`.")
+                    .with_fix("move the sections further apart, or turn them less")
+            }
+            if way * sign < 0.0 {
+                fail kernel.Fault.new("loft_crosses", "The loft turns back on itself at `sections[$k]`.")
+                    .with_fix("list the sections in order from one end to the other, each turned to face along the loft")
+            }
+            way = sign
+        }
+    }
+}
+
+/// `n` even steps between two sections, and the band of each.
+@deterministic
+priv fn straight(rows: [Vec<DVec3>], n: u64, smooth: bool) -> (Vec<Vec<DVec3>>, Vec<u64>) {
+    let bands: Vec<u64> = []
+    let band = 0u64
+    let out: Vec<Vec<DVec3>> = [rows[0].clone()]
+    for i in 0..rows.len() - 1 {
+        if i > 0 && !smooth {
+            for j in 0..rows[i].len() {
+                if angle_between(rows[i][j] - rows[i - 1][j], rows[i + 1][j] - rows[i][j]) > kernel.profile.CORNER + 1.0e-9 {
+                    band += 1
+                    break
+                }
+            }
+        }
+        for k in 1..n + 1 {
+            let t = k.to_f64() / n.to_f64()
+            out.push(if k == n { rows[i + 1].clone() } else { [kernel.lerp(rows[i][j], rows[i + 1][j], t) for j in 0..rows[i].len()] })
+            bands.push(band)
+        }
+    }
+    (out, bands)
+}
+
+/// A curved skin through every section: its rows, and the section that each step starts from.
+priv fn smoothed(rows: [Vec<DVec3>], segments: Option<u32>) -> (Vec<Vec<DVec3>>, Vec<u64>) fails { kernel.Fault } {
+    let width = rows[0].len()
+    let knots: Vec<f64> = [0.0]
+    for i in 1..rows.len() {
+        let sum = 0.0
+        for j in 0..width { sum += kernel.distance(rows[i - 1][j], rows[i][j]) }
+        knots.push(knots[i - 1] + kernel.max(sum / width.to_f64(), 1.0e-9))
+    }
+    // For each point of a row, its slope at every section.
+    let tangents: Vec<Vec<DVec3>> = []
+    for j in 0..width {
+        let x = slopes(knots.view_of(), [r[j].x for r in rows])
+        let y = slopes(knots.view_of(), [r[j].y for r in rows])
+        let z = slopes(knots.view_of(), [r[j].z for r in rows])
+        tangents.push([DVec3.new(x[i], y[i], z[i]) for i in 0..rows.len()])
+    }
+    let gap = kernel.max(kernel.profile.TOLERANCE * 2.0, extent(rows) * 0.001)
+    let out: Vec<Vec<DVec3>> = [rows[0].clone()]
+    let spans: Vec<u64> = []
+    for i in 0..rows.len() - 1 {
+        let h = knots[i + 1] - knots[i]
+        let bend = 0.0
+        for j in 0..width {
+            let d = (rows[i + 1][j] - rows[i][j]) / h
+            bend = kernel.max(bend, kernel.max(DVec3.length(tangents[j][i] - d), DVec3.length(tangents[j][i + 1] - d)) * h)
+        }
+        let at: Vec<f64> = match segments {
+            .Some(n) => [k.to_f64() / n.to_f64() for k in 1u32..n]
+            // Rows lie closer where the skin bends more, as on a curve.
+            .None => {
+                let most = kernel.clamp(std.f64.ceil(std.f64.sqrt(0.5 * bend / gap)), 1.0, 24.0)
+                kernel.profile.spread_out(most, 1.0, most, |t: f64| -> f64 {
+                    let pull = 0.0
+                    for j in 0..width {
+                        let d = (rows[i + 1][j] - rows[i][j]) / h
+                        let second = (d - tangents[j][i]) * (4.0 - 6.0 * t) + (tangents[j][i + 1] - d) * (6.0 * t - 2.0)
+                        pull = kernel.max(pull, DVec3.length(second) * h)
+                    }
+                    std.f64.sqrt(pull / (8.0 * gap))
+                })
+            }
+        }
+        for t in at {
+            let row: Vec<DVec3> = []
+            for j in 0..width {
+                let (a, b, ma, mb) = (rows[i][j], rows[i + 1][j], tangents[j][i], tangents[j][i + 1])
+                row.push(DVec3.new(hermite(a.x, b.x, ma.x, mb.x, h, t), hermite(a.y, b.y, ma.y, mb.y, h, t), hermite(a.z, b.z, ma.z, mb.z, h, t)))
+            }
+            out.push(move row)
+            spans.push(i)
+        }
+        out.push(rows[i + 1].clone())
+        spans.push(i)
+    }
+    budget(out.len() * width * 2)?
+    (out, spans)
+}

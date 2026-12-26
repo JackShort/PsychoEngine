@@ -1,0 +1,324 @@
+/// What every outline promises, and what a wrong one says.
+namespace kernel.profile
+
+/// JSON with single quotes.
+priv fn told_profile(text: str) -> Option<recipe.Profile> { (try std.json.decode<recipe.Profile>(text.replace("'", "\""))).ok() }
+
+/// Build an outline and check what each one promises: the outside runs counter-clockwise and holes
+/// the other way, and the triangles of its cap cover it with every point used once.
+priv fn made(text: str) -> Region {
+    let empty = Region { areas: [] }
+    let .Some(p) = told_profile(text) else { assert text == "a profile that can be read"; return empty }
+    let r = match try read(p, 1.0e-4) { .Ok(r) => r.clone(), .Err(e) => { assert e.display() == text; return empty } }
+    for a in r.areas {
+        for i in 0..a.rings.len() { assert (a.rings[i].area() > 0.0) == (i == 0) }
+        let filled = match try triangulate(a) { .Ok(t) => t.clone(), .Err(e) => { assert e.display() == text; return empty } }
+        let points: Vec<DVec2> = []
+        for ring in a.rings { for q in ring.points { points.push(q) } }
+        assert filled.len() == points.len() + 2 * (a.rings.len() - 1) - 2
+        let (total, whole) = (0.0f64, 0.0f64)
+        for t in filled {
+            let (b, c, d) = (points[t[0].to_u64()], points[t[1].to_u64()], points[t[2].to_u64()])
+            let x = kernel.perp_dot(c - b, d - b) * 0.5
+            assert x > 0.0
+            total += x
+        }
+        for ring in a.rings { whole += ring.area() }
+        assert std.f64.abs(total - whole) < 1.0e-9 * kernel.max(total, 1.0)
+    }
+    r
+}
+priv fn whole_area(r: Region) -> f64 {
+    let sum = 0.0
+    for a in r.areas { for ring in a.rings { sum += ring.area() } }
+    sum
+}
+/// The code of what is wrong with an outline.
+priv fn code(text: str) -> str {
+    let .Some(p) = told_profile(text) else { return "unreadable" }
+    match try read(p, 1.0e-4) {
+        .Ok(_) => "none"
+        .Err(e) => { assert e.fix != ""; e.code.clone() }
+    }
+}
+priv fn near(a: f64, b: f64, share: f64) -> bool { std.f64.abs(a - b) <= share * std.f64.abs(b) }
+priv fn has_point(points: [DVec2], q: DVec2, within: f64) -> bool {
+    for p in points { if DVec2.length(p - q) <= within { return true } }
+    false
+}
+priv fn corners_of(r: Ring) -> u64 {
+    let n = 0u64
+    for i in 0..r.len() { if r.is_corner(i, CORNER) { n += 1 } }
+    n
+}
+
+test "basic outlines have their areas" {
+    let pi = 3.141592653589793
+    assert near(whole_area(made("{'kind':'rect','size':[2.0,1.0]}")), 2.0, 1.0e-12)
+    assert near(whole_area(made("{'kind':'rect','size':[2.0,1.0],'round':0.2}")), 2.0 - (4.0 - pi) * 0.04, 1.0e-3)
+    assert near(whole_area(made("{'kind':'circle','radius':0.5}")), pi * 0.25, 3.0e-3)
+    assert near(whole_area(made("{'kind':'ellipse','radii':[1.0,0.25]}")), pi * 0.25, 3.0e-3)
+    assert near(whole_area(made("{'kind':'ngon','sides':6,'radius':1.0}")), 1.5 * std.f64.sqrt(3.0), 1.0e-12)
+    assert near(whole_area(made("{'kind':'star','points':5,'outer':1.0,'inner':0.5}")), 10.0 * 0.5 * 0.5 * kernel.sin(pi / 5.0), 1.0e-12)
+    assert near(whole_area(made("{'kind':'slot','length':1.0,'width':0.4}")), 0.6 * 0.4 + pi * 0.04, 3.0e-3)
+}
+
+test "an ngon stands on a flat side and a star points up" {
+    let p = made("{'kind':'ngon','sides':3,'radius':1.0}").areas[0].rings[0].points.clone()
+    assert std.f64.abs(p[0].y + 0.5) < 1.0e-12 && std.f64.abs(p[1].y + 0.5) < 1.0e-12 && p[0].x < p[1].x
+    assert DVec2.length(p[2] - DVec2.Y) < 1.0e-12
+    let star = made("{'kind':'star','points':5,'outer':1.0,'inner':0.5}").areas[0].rings[0].points.clone()
+    assert DVec2.length(star[0] - DVec2.Y) < 1.0e-12
+}
+
+test "directions are exact mirror images" {
+    for n in [3u32, 4u32, 5u32, 8u32, 12u32, 30u32, 60u32] {
+        for i in 0u32..n {
+            let (a, b) = (unit(i, n), unit(n - i, n))
+            assert a.x == b.x && a.y == -b.y
+            if n % 4 == 0 {
+                let c = unit(i + n / 4, n)
+                assert c.x == -a.y && c.y == a.x
+            }
+            let angle = kernel.TAU * i.to_f64() / n.to_f64()
+            assert DVec2.length(a - DVec2.new(kernel.cos(angle), kernel.sin(angle))) < 1.0e-14
+        }
+    }
+}
+
+test "outlines wind one way and drop needless points" {
+    let r = made("{'kind':'polygon','points':[[0.0,0.0],[0.0,1.0],[0.5,1.0],[1.0,1.0],[1.0,0.0],[1.0,0.0]]}")
+    let want: [DVec2; 4] = [DVec2.new(0.0, 0.0), DVec2.new(1.0, 0.0), DVec2.new(1.0, 1.0), DVec2.new(0.0, 1.0)]
+    let p = r.areas[0].rings[0].points.clone()
+    assert p.len() == 4
+    for i in 0u64..4u64 { assert p[i] == want[i] }
+    assert near(whole_area(r), 1.0, 1.0e-12)
+}
+
+test "arcs and curves join smoothly" {
+    let pi = 3.141592653589793
+    // A slot drawn by hand: every join is tangent, so it has no corner.
+    let hand = made("{'kind':'outline','start':[-0.5,-0.2],'segments':[{'to':'line','end':[0.5,-0.2]},{'to':'arc','through':[0.7,0.0],'end':[0.5,0.2]},{'to':'line','end':[-0.5,0.2]},{'to':'arc','through':[-0.7,0.0],'end':[-0.5,-0.2]}]}")
+    assert near(whole_area(hand), 0.4 + pi * 0.04, 2.0e-3)
+    assert corners_of(hand.areas[0].rings[0]) == 0
+    // The long way round is still an arc through the middle point.
+    let most = whole_area(made("{'kind':'outline','start':[0.0,-1.0],'segments':[{'to':'arc','through':[0.0,1.0],'end':[-1.0,0.0]}]}"))
+    assert near(most, pi * 0.75 + 0.5, 3.0e-3)
+    // Drawn the other way round, an arc bends the other way.
+    assert near(whole_area(made("{'kind':'outline','start':[-1.0,0.0],'segments':[{'to':'arc','through':[0.0,1.0],'end':[0.0,-1.0]}]}")), most, 1.0e-9)
+    let quadratic = made("{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'line','end':[1.0,0.0]},{'to':'curve','controls':[[1.0,1.0]],'end':[0.0,1.0]}]}")
+    assert near(whole_area(quadratic), 1.0 - 1.0 / 6.0, 3.0e-3)
+    let cubic = made("{'kind':'outline','start':[1.0,0.0],'segments':[{'to':'curve','controls':[[1.0,0.5522847],[0.5522847,1.0]],'end':[0.0,1.0]},{'to':'line','end':[0.0,0.0]}]}")
+    assert near(whole_area(cubic), pi / 4.0, 3.0e-3)
+}
+
+test "rounding uses exact arcs and shrinks to fit" {
+    let pi = 3.141592653589793
+    let square = "{'kind':'rect','size':[1.0,1.0]}"
+    for p in made("{'kind':'rounded','of':$square,'radius':0.1}").points() {
+        let q = DVec2.new(kernel.clamp(p.x, -0.4, 0.4), kernel.clamp(p.y, -0.4, 0.4))
+        assert std.f64.abs(DVec2.length(p - q) - 0.1) < 1.0e-12
+    }
+    // Too large a radius gives the largest that fits.
+    for p in made("{'kind':'rounded','of':$square,'radius':9.0}").points() { assert std.f64.abs(DVec2.length(p) - 0.5) < 1.0e-9 }
+    // Inner corners are filled.
+    let l = "{'kind':'polygon','points':[[0.0,0.0],[2.0,0.0],[2.0,1.0],[1.0,1.0],[1.0,2.0],[0.0,2.0]]}"
+    assert near(whole_area(made("{'kind':'rounded','of':$l,'radius':0.2}")), 3.0 - 4.0 * (1.0 - pi / 4.0) * 0.04, 1.0e-3)
+    // One short edge must not shrink the arcs elsewhere.
+    let notch = "{'kind':'polygon','points':[[0.0,0.0],[2.0,0.0],[2.0,1.0],[1.1,1.0],[1.1,0.95],[1.0,0.95],[1.0,1.0],[0.0,1.0]]}"
+    assert has_point(made("{'kind':'rounded','of':$notch,'radius':0.3}").points().view_of(), DVec2.new(0.3, 0.0), 1.0e-9)
+    // A corner between a line and a curve: a half disc.
+    let half = "{'kind':'outline','start':[-1.0,0.0],'segments':[{'to':'line','end':[1.0,0.0]},{'to':'arc','through':[0.0,1.0],'end':[-1.0,0.0]}]}"
+    let ring = made("{'kind':'rounded','of':$half,'radius':0.2}").areas[0].rings[0].clone()
+    for i in 0..ring.len() { assert !ring.is_corner(i, 0.0873) }
+    // The arc touches the line, and a circle 0.2 inside the big one.
+    assert has_point(ring.points.view_of(), DVec2.new(std.f64.sqrt(0.8 * 0.8 - 0.2 * 0.2), 0.0), 2.0e-3)
+    // Arcs stop short of a hole and of the far side of a narrow neck.
+    let plate = "{'kind':'polygon','points':[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],'holes':[[[0.05,0.05],[0.15,0.05],[0.15,0.15],[0.05,0.15]]]}"
+    assert made("{'kind':'rounded','of':$plate,'radius':0.4}").areas[0].rings.len() == 2
+    let neck = "{'kind':'polygon','points':[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.52,0.02],[0.48,0.02],[0.0,1.0]]}"
+    made("{'kind':'rounded','of':$neck,'radius':0.5}")
+    // Points of a coarse circle are not corners.
+    assert made("{'kind':'rounded','of':{'kind':'circle','radius':1.0,'segments':8},'radius':0.1}").areas[0].rings[0].len() == 8
+}
+
+test "gears have teeth that taper" {
+    let list: [(u32, f64); 5] = [(6, 0.3), (12, 0.16), (24, 0.1), (60, 0.2), (200, 0.01)]
+    for (teeth, depth) in list {
+        let ring = made("{'kind':'gear','teeth':$teeth,'radius':1.0,'depth':$depth,'bore':0.2}").areas[0].rings[0].clone()
+        let (low, high) = (9.0f64, 0.0f64)
+        for p in ring.points {
+            low = kernel.min(low, DVec2.length(p))
+            high = kernel.max(high, DVec2.length(p))
+        }
+        assert std.f64.abs(high - 1.0) < 1.0e-9 && std.f64.abs(low - (1.0 - depth)) < 1.0e-9
+        // Share of the pitch that is tooth: wide at the root, narrow at the tip.
+        let share = |radius: f64| -> f64 {
+            let inside = 0u64
+            for i in 0u64..20000u64 {
+                let a = kernel.TAU * (i.to_f64() + 0.37) / 20000.0
+                if contains(ring, DVec2.new(kernel.cos(a), kernel.sin(a)) * radius) { inside += 1 }
+            }
+            inside.to_f64() / 20000.0
+        }
+        let (root, tip) = (share(1.0 - depth * 0.95), share((1.0 - depth * 0.05) * 0.9999))
+        assert root > 0.5 && root < 0.99 && tip > 0.08 && tip < 0.5
+        // One tip and one valley for each tooth.
+        assert corners_of(ring) == 2 * teeth.to_u64()
+    }
+}
+
+test "an outline stretches each way by its own factor" {
+    let round = made("{'kind':'moved','of':{'kind':'circle','radius':1.0},'stretch':[2.0,0.5],'by':[3.0,0.0]}")
+    assert near(whole_area(round), 3.141592653589793, 0.01)
+    let (_, high) = round.bounds()
+    assert near(high.x, 5.0, 1.0e-3) && near(high.y, 0.5, 1.0e-3)
+}
+
+test "bad outlines explain themselves" {
+    let square = "[[0.0,0.0],[4.0,0.0],[4.0,4.0],[0.0,4.0]]"
+    let list: Vec<(str, str)> = [
+        ("{'kind':'polygon','points':[[0.0,0.0],[1.0,1.0],[1.0,0.0],[0.0,1.0]]}", "outline_crosses")
+        ("{'kind':'polygon','points':[[0.0,0.0],[2.0,0.0],[2.0,1.0],[1.0,0.0],[0.0,1.0]]}", "outline_crosses")
+        ("{'kind':'polygon','points':[[0.0,0.0],[1.0,0.0]]}", "outline_too_few_points")
+        ("{'kind':'polygon','points':[[0.0,0.0],[1.0,0.0],[2.0,0.0]]}", "outline_too_few_points")
+        ("{'kind':'polygon','points':$square,'holes':[[[5.0,5.0],[6.0,5.0],[6.0,6.0]]]}", "hole_outside")
+        ("{'kind':'polygon','points':$square,'holes':[[[3.0,3.0],[6.0,3.0],[6.0,6.0]]]}", "holes_cross")
+        ("{'kind':'polygon','points':$square,'holes':[[[1.0,1.0],[3.0,1.0],[3.0,3.0]],[[2.0,1.5],[2.5,1.5],[2.5,2.0]]]}", "holes_cross")
+        ("{'kind':'rect','size':[1.0,0.2],'round':0.2}", "round_too_big")
+        ("{'kind':'slot','length':0.1,'width':0.2}", "slot_too_short")
+        ("{'kind':'star','points':5,'outer':0.5,'inner':1.0}", "star_inside_out")
+        ("{'kind':'ngon','sides':2,'radius':1.0}", "count_range")
+        ("{'kind':'gear','teeth':12,'radius':1.0,'depth':1.0}", "teeth_too_deep")
+        ("{'kind':'gear','teeth':12,'radius':1.0,'depth':0.2,'bore':0.9}", "bore_too_big")
+        ("{'kind':'outline','start':[0.0,0.0],'segments':[]}", "outline_empty")
+        ("{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'arc','through':[1.0,0.0],'end':[0.0,0.0]}]}", "arc_points_repeat")
+        ("{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'arc','through':[2.0,0.0],'end':[1.0,0.0]}]}", "arc_is_straight")
+        ("{'kind':'outline','start':[0.0,0.0],'segments':[{'to':'curve','controls':[],'end':[1.0,0.0]}]}", "curve_controls")
+        ("{'kind':'moved','of':{'kind':'circle','radius':1.0},'scale':0.0}", "size_not_positive")
+        ("{'kind':'moved','of':{'kind':'circle','radius':1.0},'stretch':[1.0,0.0]}", "size_not_positive")
+        ("{'kind':'union','items':[]}", "no_items")
+    ]
+    for (text, want) in list { assert code(text) == want }
+}
+
+test "many aligned holes fill without slivers" {
+    // Holes on a grid line up with one another, the hard case for bridges.
+    let holes: Vec<str> = []
+    for i in 0u64..36u64 {
+        let (x, y) = ((i % 6).to_f64(), (i / 6).to_f64())
+        holes.push("[[${x + 0.25},${y + 0.25}],[${x + 0.75},${y + 0.25}],[${x + 0.75},${y + 0.75}],[${x + 0.25},${y + 0.75}]]")
+    }
+    let r = made("{'kind':'polygon','points':[[0.0,0.0],[6.0,0.0],[6.0,6.0],[0.0,6.0]],'holes':[${std.text.join(holes, ",")}]}")
+    assert near(whole_area(r), 27.0, 1.0e-12)
+}
+
+test "a larger curve has its points in the same places" {
+    // Sections of a loft are often one outline in several sizes.
+    let leaf = |x: f64| -> Vec<DVec2> {
+        made("{'kind':'outline','start':[0.0,${-x}],'segments':[{'to':'curve','controls':[[${0.6 * x},${-1.02 * x}],[$x,${-0.6 * x}]],'end':[$x,0.0]},{'to':'line','end':[0.0,$x]}]}").areas[0].rings[0].points.clone()
+    }
+    let (a, b) = (leaf(0.092), leaf(0.102))
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert DVec2.length(a[i] / 0.092 - b[i] / 0.102) < 1.0e-9 }
+}
+
+// Filling
+
+/// Ear clipping as in the books: every corner against every other.
+priv fn plainly(cells: [Cell], count: u64) -> Option<Vec<[u32; 3]>> {
+    let ring: Vec<u32> = [i.to_u32() for i in 0..count]
+    let out: Vec<[u32; 3]> = []
+    let at = 0u64
+    while ring.len() > 3 {
+        let n = ring.len()
+        let i = for k in 0..n { if is_ear(cells, ring.view_of(), (at + k) % n) { break (at + k) % n } } else { return .None }
+        out.push([ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]])
+        let _ = try ring.remove(i)
+        at = i + 1
+    }
+    if side(cells[ring[0].to_u64()], cells[ring[1].to_u64()], cells[ring[2].to_u64()]) <= 0 { return .None }
+    out.push([ring[0], ring[1], ring[2]])
+    .Some(out)
+}
+priv fn is_ear(cells: [Cell], ring: [u32], i: u64) -> bool {
+    let n = ring.len()
+    let c = |i: u64| -> Cell { cells[ring[i % n].to_u64()] }
+    let (p, q, r) = (c(i + n - 1), c(i), c(i + 1))
+    if side(p, q, r) <= 0 { return false }
+    for k in 0..n {
+        let x = c(k)
+        let inside = side(p, q, x) >= 0 && side(q, r, x) >= 0 && side(r, p, x) >= 0
+        if !(side(c(k + n - 1), x, c(k + 1)) > 0 || x == p || x == q || x == r || !inside) { return false }
+    }
+    true
+}
+
+test "clipping with a grid gives what clipping without one gives" {
+    let x = 77u64
+    let roll = || -> f64 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        (x >> 12).to_f64() / (1u64 << 52).to_f64()
+    }
+    let filled = 0u64
+    for n in [4u64, 5u64, 9u64, 30u64, 120u64, 300u64] {
+        for _ in 0u64..8u64 {
+            let radii: Vec<f64> = [0.1 + roll() for _ in 0..n]
+            let ways: [f64; 3] = [1.0, 0.01, 40.0]
+            let stretch = ways[(roll() * 3.0).to_u64()]
+            // Snapped, so that many corners line up.
+            for snap in [false, true] {
+                let cells: Vec<Cell> = []
+                for i in 0..n {
+                    let a = i.to_f64() / n.to_f64() * kernel.TAU
+                    let p = DVec2.new(kernel.cos(a), kernel.sin(a)) * radii[i]
+                    if snap { p = DVec2.new(kernel.round(p.x * 20.0) / 20.0, kernel.round(p.y * 20.0) / 20.0 * stretch) }
+                    cells.push(cell(p))
+                }
+                let ours = (try clip(cells.view_of(), [i.to_u32() for i in 0..n])).ok()
+                let plain = plainly(cells.view_of(), n)
+                assert (ours is .Some(_)) == (plain is .Some(_))
+                if ours is .Some(a) { if plain is .Some(b) {
+                    filled += 1
+                    assert a.len() == b.len()
+                    for i in 0..a.len() { assert a[i] == b[i] }
+                } }
+            }
+        }
+    }
+    assert filled > 40
+}
+
+/// Fill an area, check that the triangles cover it, and give the points it has.
+priv fn covered(area: Area) -> u64 {
+    let list = match try triangulate(area) { .Ok(t) => t.clone(), .Err(e) => { assert e.display() == ""; return 0 } }
+    let points: Vec<DVec2> = []
+    let whole = 0.0
+    for r in area.rings { whole += r.area(); for q in r.points { points.push(q) } }
+    assert list.len() == points.len() + 2 * (area.rings.len() - 1) - 2
+    let sum = 0.0
+    for t in list { sum += kernel.perp_dot(points[t[1].to_u64()] - points[t[0].to_u64()], points[t[2].to_u64()] - points[t[0].to_u64()]) * 0.5 }
+    assert std.f64.abs(sum - whole) < 1.0e-9 * kernel.max(std.f64.abs(whole), 1.0)
+    points.len()
+}
+
+/// Seconds here mean that the search for corners in the way looks at all of them.
+test "outlines at the limit fill quickly" {
+    let rings: Vec<Ring> = [Ring.new([DVec2.new(-1.0, -1.0), DVec2.new(50.0, -1.0), DVec2.new(50.0, 50.0), DVec2.new(-1.0, 50.0)])]
+    for i in 0u64..2401u64 {
+        let hole: Vec<DVec2> = []
+        for k in 0u32..8u32 { hole.push(DVec2.new((i % 49).to_f64(), (i / 49).to_f64()) + unit(8 - k, 8) * 0.3) }
+        rings.push(Ring.new(move hole))
+    }
+    assert covered(Area { rings: move rings }) == 4 + 2401 * 8
+    // A band wound up thirty times.
+    let turn = |i: u64, out: f64| -> DVec2 {
+        let a = i.to_f64() * 0.021
+        DVec2.new(kernel.cos(a), kernel.sin(a)) * (1.0 + i.to_f64() * 0.01 + out)
+    }
+    let spiral: Vec<DVec2> = [turn(i, 1.5) for i in 0u64..9000u64]
+    for i in 0u64..9000u64 { spiral.push(turn(8999 - i, 0.0)) }
+    assert covered(Area { rings: [Ring.new(move spiral)] }) == 18000
+}

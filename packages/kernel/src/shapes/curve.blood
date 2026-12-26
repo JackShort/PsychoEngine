@@ -1,0 +1,91 @@
+/// Smooth values through given stations, without overshoot.
+namespace kernel.shapes
+
+/// Slopes of a cubic through `values` at `knots`. Each is the slope of the parabola through three
+/// neighbours, limited so that the curve never leaves the range between two stations (Fritsch and
+/// Carlson 1980).
+@deterministic
+priv fn slopes(knots: [f64], values: [f64]) -> Vec<f64> {
+    let n = values.len()
+    if n < 2 { return Vec.filled<f64>(n, 0.0) }
+    let h: Vec<f64> = [kernel.max(knots[i + 1] - knots[i], 1.0e-12) for i in 0..n - 1]
+    let d: Vec<f64> = [(values[i + 1] - values[i]) / h[i] for i in 0..n - 1]
+    if n == 2 { return [d[0], d[0]] }
+    let end = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+        let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if m * d0 <= 0.0 { 0.0f64 } else { kernel.signum(m) * kernel.min(std.f64.abs(m), 3.0 * std.f64.abs(d0)) }
+    }
+    let out: Vec<f64> = [end(h[0], h[1], d[0], d[1])]
+    for i in 1..n - 1 {
+        let m = (d[i - 1] * h[i] + d[i] * h[i - 1]) / (h[i - 1] + h[i])
+        out.push(if d[i - 1] * d[i] <= 0.0 { 0.0f64 } else { kernel.signum(m) * kernel.min(std.f64.abs(m), 3.0 * kernel.min(std.f64.abs(d[i - 1]), std.f64.abs(d[i]))) })
+    }
+    out.push(end(h[n - 2], h[n - 3], d[n - 2], d[n - 3]))
+    out
+}
+
+/// Cubic between two values with slopes, `t` from 0 to 1 over a span `h`.
+@inline @deterministic
+priv fn hermite(a: f64, b: f64, ma: f64, mb: f64, h: f64, t: f64) -> f64 {
+    let (t2, t3) = (t * t, t * t * t)
+    a * (2.0 * t3 - 3.0 * t2 + 1.0) + b * (3.0 * t2 - 2.0 * t3) + h * (ma * (t3 - 2.0 * t2 + t) + mb * (t3 - t2))
+}
+
+/// Scale factors at evenly spaced stations along a path.
+struct Scale {
+    values: Vec<f64>
+    slopes: Vec<f64>
+}
+pub fn Scale.new(list: [f64], closed: bool) -> Scale fails { kernel.Fault } {
+    kernel.profile.finite("scale", list)?
+    let values: Vec<f64> = if list.is_empty() { [1.0, 1.0] } else if list.len() == 1 { [list[0], list[0]] } else { list.to_vec() }
+    let last = values.len() - 1
+    let some = false
+    for i in 0..values.len() {
+        let x = values[i]
+        let tip = !closed && (i == 0 || i == last)
+        if x < 0.0 || x == 0.0 && !tip {
+            fail kernel.Fault.new("scale_range", "`scale[$i]` is ${kernel.short(x)}. It must be greater than 0. Only the two ends of an open path may shrink to 0.")
+                .with_fix("`scale: [1, 0.5, 0]` tapers to a point")
+        }
+        if x != 0.0 { some = true }
+    }
+    if !some { fail kernel.Fault.new("scale_range", "`scale` is 0 at both ends, which leaves nothing.").with_fix("`scale: [0, 1, 0]`") }
+    if closed && std.f64.abs(values[0] - values[last]) > 1.0e-9 {
+        fail kernel.Fault.new("seam_mismatch", "The path is closed, but `scale` starts at ${kernel.short(values[0])} and ends at ${kernel.short(values[last])}.")
+            .with_fix("end `scale` with the value it starts with")
+    }
+    let knots: Vec<f64> = [i.to_f64() for i in 0..values.len()]
+    let slopes = slopes(knots.view_of(), values.view_of())
+    Scale { values: move values, slopes: move slopes }
+}
+@inline @deterministic
+pub fn Scale.spans(s: Scale) -> u64 { s.values.len() - 1 }
+/// Steps per span that keep an outline of this reach within `gap`.
+@deterministic
+pub fn Scale.steps(s: Scale, reach: f64, gap: f64) -> f64 {
+    let bend = 0.0
+    for i in 0..s.spans() {
+        let (d, m, n) = (s.values[i + 1] - s.values[i], s.slopes[i], s.slopes[i + 1])
+        bend = kernel.max(bend, kernel.max(std.f64.abs(m - d), std.f64.abs(n - d)))
+    }
+    kernel.clamp(std.f64.ceil(std.f64.sqrt(bend * reach / gap * 0.5)), 1.0, 16.0)
+}
+@deterministic
+pub fn Scale.is_even(s: Scale) -> bool {
+    for x in s.values { if x != s.values[0] { return false } }
+    true
+}
+@deterministic
+pub fn Scale.most(s: Scale) -> f64 {
+    let most = 0.0
+    for x in s.values { most = kernel.max(most, x) }
+    most
+}
+/// `t` from 0 to 1 along the whole path.
+@deterministic
+pub fn Scale.at(s: Scale, t: f64) -> f64 {
+    let x = kernel.clamp(t, 0.0, 1.0) * s.spans().to_f64()
+    let i = std.num.min(std.f64.floor(x).to_u64(), s.spans() - 1)
+    kernel.max(hermite(s.values[i], s.values[i + 1], s.slopes[i], s.slopes[i + 1], 1.0, x - i.to_f64()), 0.0)
+}

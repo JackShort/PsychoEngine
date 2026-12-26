@@ -1,0 +1,190 @@
+/// Solids written out face by face.
+namespace kernel.shapes
+
+priv fn mesh(points: [[f64; 3]], faces: [Vec<u32>], names: [str], crease: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    for i in 0..points.len() { kernel.profile.finite("points[$i]", points[i])? }
+    if faces.len() < 4 {
+        fail kernel.Fault.new("mesh_too_small", "The mesh has ${faces.len()} faces. A closed solid needs at least 4.").with_fix("list every face, including the bottom")
+    }
+    if names.len() > 1 && names.len() != faces.len() {
+        fail kernel.Fault.new("mesh_names", "There are ${names.len()} names for ${faces.len()} faces. Give one name for all, or one for each face.")
+            .with_fix("repeat a name to put several faces on one surface")
+    }
+    if crease is .Some(c) {
+        if !(c >= 0.0 && c <= 180.0) {
+            fail kernel.Fault.new("out_of_range", "mesh() crease is ${kernel.short(c)}. It is the angle in degrees above which an edge is hard, from 0 to 180.").with_fix("crease: 40")
+        }
+    }
+    let s = kernel.Solid.empty()
+    for p in points { s.point(DVec3.from_array(p)) }
+    let faces = joined(s.points.view_of(), faces)?
+    orient(s.points.view_of(), mut faces)?
+
+    for i in 0..faces.len() {
+        let name = if names.is_empty() { "body" } else { names[if names.len() == 1 { 0 } else { i }].clone() }
+        let known = for k in 0..s.surfaces.len() { if s.surfaces[k].name == name { break k } } else { s.surfaces.len() }
+        if known == s.surfaces.len() { s.surface(curved(name)) }
+        match try fill(mut s, faces[i].view_of(), known.to_u32()) {
+            .Ok(_) => {}
+            .Err(e) => fail kernel.Fault.new(e.code, "`faces[$i]`: ${e.message}").with_fix(e.fix)
+        }
+    }
+    if s.volume() < 0.0 { s.turn() }
+    // Sharp edges inside one name come from the angle between faces. Whoever gives that angle means
+    // every edge.
+    if crease is .None { flatten(mut s) }
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].kind == .Curved {
+            s.surfaces[i].kind = .Free
+            s.surfaces[i].crease = crease
+        }
+    }
+    s
+}
+
+/// Point every face at the first of equal points, and drop repeats.
+priv fn joined(points: [DVec3], faces: [Vec<u32>]) -> Vec<Vec<u32>> fails { kernel.Fault } {
+    let order: Vec<u64> = [i for i in 0..points.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering { if points[a].x < points[b].x { .Less } else if points[a].x > points[b].x { .Greater } else { .Equal } })
+    let same: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    for k in 0..order.len() {
+        let i = order[k]
+        for l in k + 1..order.len() {
+            let j = order[l]
+            if points[j].x - points[i].x > kernel.WELD { break }
+            if kernel.distance(points[i], points[j]) <= kernel.WELD {
+                let least = std.num.min(same[i], same[j])
+                same[i] = least
+                same[j] = least
+            }
+        }
+    }
+    let out: Vec<Vec<u32>> = []
+    for i in 0..faces.len() {
+        let face: Vec<u32> = []
+        for v in faces[i] {
+            if v.to_u64() >= points.len() {
+                fail kernel.Fault.new("mesh_index", "`faces[$i]` uses point $v, but there are ${points.len()} points, numbered from 0 to ${std.num.max(points.len(), 1) - 1}.")
+                    .with_fix("count points from 0")
+            }
+            let p = same[v.to_u64()]
+            if face.is_empty() || face[face.len() - 1] != p { face.push(p) }
+        }
+        if face.len() > 1 && face[0] == face[face.len() - 1] { face.truncate(face.len() - 1) }
+        if face.len() < 3 {
+            fail kernel.Fault.new("mesh_face_small", "`faces[$i]` has ${face.len()} different points. It needs at least 3.")
+                .with_fix("remove the face, or list its corners in order around it")
+        }
+        out.push(move face)
+    }
+    out
+}
+
+/// An edge of a face, from its lower point to its higher one.
+@derive(Copy)
+priv struct Rim {
+    low: u32
+    high: u32
+    face: u64
+    /// The face runs from the lower point to the higher one.
+    up: bool
+}
+
+/// Make neighbouring faces wind the same way. Each separate shell keeps the direction that most of
+/// its faces already have.
+priv fn orient(points: [DVec3], mut faces: Vec<Vec<u32>>) fails { kernel.Fault } {
+    let rims: Vec<Rim> = []
+    for i in 0..faces.len() {
+        let n = faces[i].len()
+        for k in 0..n {
+            let (a, b) = (faces[i][k], faces[i][(k + 1) % n])
+            rims.push(Rim { low: std.num.min(a, b), high: std.num.max(a, b), face: i, up: a < b })
+        }
+    }
+    rims.sort_by(|a: Rim, b: Rim| -> Ordering {
+        if a.low != b.low { if a.low < b.low { .Less } else { .Greater } } else if a.high != b.high { if a.high < b.high { .Less } else { .Greater } } else { .Equal }
+    })
+    let at = |i: u32| -> str { raw_spot(points[i.to_u64()]) }
+    // Where the edges of one pair of points begin in the list.
+    let starts: Vec<u64> = [i for i in 0..rims.len() if i == 0 || rims[i].low != rims[i - 1].low || rims[i].high != rims[i - 1].high]
+    let length = |k: u64| -> u64 { (if k + 1 < starts.len() { starts[k + 1] } else { rims.len() }) - starts[k] }
+    let open: Vec<u64> = [starts[k] for k in 0..starts.len() if length(k) == 1]
+    if !open.is_empty() {
+        let e = rims[open[0]]
+        fail kernel.Fault.new("mesh_open", "The mesh has ${open.len()} open edges, so it does not enclose a volume. The first runs from point ${e.low} ${at(e.low)} to point ${e.high} ${at(e.high)} on `faces[${e.face}]`.")
+            .with_fix("add the missing faces. Neighbouring faces must share both end points of an edge")
+    }
+    for k in 0..starts.len() {
+        if length(k) > 2 {
+            let e = rims[starts[k]]
+            fail kernel.Fault.new("mesh_branches", "${length(k)} faces share the edge from point ${e.low} ${at(e.low)} to point ${e.high} ${at(e.high)}. Exactly two may.")
+                .with_fix("remove faces inside the solid, or build the pieces separately and join them with a union")
+        }
+    }
+    // Every edge has two sides now, one after the other in the list.
+    let pair_of = Map.with_capacity<(u32, u32), u64>(starts.len())
+    for s in starts { pair_of.insert((rims[s].low, rims[s].high), s) }
+    let turned = Vec.filled<Option<bool>>(faces.len(), .None)
+    for start in 0..faces.len() {
+        if turned[start] is .Some(_) { continue }
+        turned[start] = .Some(false)
+        // The faces of this shell in the order that they are reached.
+        let shell: Vec<u64> = [start]
+        let next = 0u64
+        while next < shell.len() {
+            let i = shell[next]
+            next += 1
+            let n = faces[i].len()
+            for k in 0..n {
+                let (a, b) = (faces[i][k], faces[i][(k + 1) % n])
+                let first = pair_of.get_cloned((std.num.min(a, b), std.num.max(a, b))) ?? 0
+                let (mine, other) = if rims[first].face == i { (rims[first], rims[first + 1]) } else { (rims[first + 1], rims[first]) }
+                // Agreeing neighbours cross the edge in opposite directions.
+                let want = (turned[i] ?? false) != (mine.up == other.up)
+                match turned[other.face] {
+                    .None => {
+                        turned[other.face] = .Some(want)
+                        shell.push(other.face)
+                    }
+                    .Some(x) => if x != want {
+                        fail kernel.Fault.new("mesh_one_sided", "The faces around `faces[$i]` form a surface with one side, like a Möbius strip.")
+                            .with_fix("check the point order of the faces that meet there")
+                    }
+                }
+            }
+        }
+        let flips = 0u64
+        for i in shell { if turned[i] ?? false { flips += 1 } }
+        if flips * 2 > shell.len() { for i in shell { turned[i] = .Some(!(turned[i] ?? false)) } }
+    }
+    for i in 0..faces.len() { if turned[i] ?? false { faces[i].reverse() } }
+}
+
+priv fn fill(mut s: kernel.Solid, f: [u32], owner: u32) fails { kernel.Fault } {
+    let n = f.len()
+    if n == 3 {
+        s.triangle([f[0], f[1], f[2]], owner)
+        return
+    }
+    let p: Vec<DVec3> = [s.points[i.to_u64()] for i in f]
+    // Newell's normal, which also works for a face that is not quite flat.
+    let sum = DVec3.ZERO
+    for i in 0..n { sum = sum + DVec3.cross(p[i] - p[0], p[(i + 1) % n] - p[0]) }
+    let by = 1.0 / DVec3.length(sum)
+    if !(std.f64.is_finite(by) && by > 0.0) {
+        fail kernel.Fault.new("mesh_face_flat", "It encloses no area. Its points lie on one line, or its edges cross and cancel out.")
+            .with_fix("remove it, or list its corners in order around it")
+    }
+    let normal = sum * by
+    let x = kernel.normalize_or(kernel.reject_from(p[1] - p[0], normal), kernel.any_orthonormal_vector(normal))
+    let y = DVec3.cross(normal, x)
+    let level: Vec<DVec2> = [DVec2.new(DVec3.dot(q - p[0], x), DVec3.dot(q - p[0], y)) for q in p]
+    if n == 4 {
+        let convex = for i in 0..n { if !(kernel.perp_dot(level[(i + 1) % n] - level[i], level[(i + 2) % n] - level[(i + 1) % n]) > 0.0) { break false } } else { true }
+        if convex {
+            quad(mut s, [f[0], f[1], f[2], f[3]], owner)
+            return
+        }
+    }
+    for t in kernel.profile.flat_polygon(move level)? { s.triangle([f[t[0].to_u64()], f[t[1].to_u64()], f[t[2].to_u64()]], owner) }
+}

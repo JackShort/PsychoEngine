@@ -1,0 +1,275 @@
+/// Paths in space as pieces that know their place and direction.
+namespace kernel.shapes
+
+@derive(Copy)
+enum Piece {
+    Line { a: DVec3, b: DVec3 }
+    /// Centre, spoke to the start, spoke a quarter turn on, angle.
+    Arc { c: DVec3, x: DVec3, y: DVec3, angle: f64 }
+    Cubic { a: DVec3, b: DVec3, c: DVec3, d: DVec3 }
+    /// Centre, spokes as for an arc, angle, climb over the whole piece.
+    Helix { c: DVec3, x: DVec3, y: DVec3, angle: f64, climb: DVec3 }
+}
+@deterministic
+priv fn Piece.at(p: Piece, t: f64) -> DVec3 {
+    match p {
+        .Line { a, b } => kernel.lerp(a, b, t)
+        .Arc { c, x, y, angle } => c + x * kernel.cos(angle * t) + y * kernel.sin(angle * t)
+        .Helix { c, x, y, angle, climb } => c + x * kernel.cos(angle * t) + y * kernel.sin(angle * t) + climb * t
+        .Cubic { a, b, c, d } => {
+            let s = 1.0 - t
+            a * (s * s * s) + b * (3.0 * s * s * t) + c * (3.0 * s * t * t) + d * (t * t * t)
+        }
+    }
+}
+@deterministic
+priv fn Piece.direction(p: Piece, t: f64) -> DVec3 {
+    DVec3.normalize_or_zero(match p {
+        .Line { a, b } => b - a
+        .Arc { x, y, angle, .. } => (y * kernel.cos(angle * t) - x * kernel.sin(angle * t)) * angle
+        .Helix { x, y, angle, climb, .. } => (y * kernel.cos(angle * t) - x * kernel.sin(angle * t)) * angle + climb
+        .Cubic { a, b, c, d } => {
+            let s = 1.0 - t
+            (b - a) * (s * s) + (c - b) * (2.0 * s * t) + (d - c) * (t * t)
+        }
+    })
+}
+/// Between two directions, accurate near zero.
+@deterministic
+priv fn angle_between(a: DVec3, b: DVec3) -> f64 { pe_math.libm_atan2(DVec3.length(DVec3.cross(a, b)), DVec3.dot(a, b)) }
+
+/// The length, the whole turn, and both walked so far at even places along the piece.
+@deterministic
+priv fn Piece.spread(p: Piece) -> (f64, f64, Vec<(f64, f64)>) {
+    let steps = if p is .Cubic { .. } { 64u64 } else { 1u64 }
+    let (length, turn) = (0.0f64, 0.0f64)
+    let out: Vec<(f64, f64)> = [(0.0, 0.0)]
+    for i in 0..steps {
+        let (a, b) = (i.to_f64() / steps.to_f64(), (i + 1).to_f64() / steps.to_f64())
+        length += kernel.distance(p.at(a), p.at(b))
+        turn += angle_between(p.direction(a), p.direction(b))
+        out.push((length, turn))
+    }
+    match p {
+        .Arc { x, angle, .. } => (DVec3.length(x) * std.f64.abs(angle), std.f64.abs(angle), out)
+        .Helix { x, angle, climb, .. } => (pe_math.libm_hypot(DVec3.length(climb), DVec3.length(x) * angle), std.f64.abs(angle), out)
+        _ => (length, turn, out)
+    }
+}
+
+struct Trace {
+    pieces: Vec<Piece>
+    /// Steps each piece needs for itself, before scale and twist ask for more.
+    steps: Vec<u32>
+    /// Length of each piece.
+    lengths: Vec<f64>
+    closed: bool
+    /// The outline's `u` direction stays level with this axis on a helix.
+    axis: Option<DVec3>
+}
+
+/// A row of the skin. `into` and `out` differ at a sharp corner.
+@derive(Copy)
+struct Stop {
+    at: DVec3
+    into: DVec3
+    out: DVec3
+    /// Share of the whole length walked so far.
+    walked: f64
+}
+
+/// Bends of a swept outline never turn more than this in one step.
+@deterministic
+priv fn bend_step(radius: f64, reach: f64) -> f64 {
+    kernel.TAU / std.num.max(kernel.profile.circle_count(kernel.max(radius + reach, 1.0e-6), kernel.profile.TOLERANCE), 12).to_f64()
+}
+
+@deterministic
+pub fn Trace.length(t: Trace) -> f64 {
+    let sum = 0.0
+    for l in t.lengths { sum += l }
+    sum
+}
+/// `most` is the longest step allowed. `whole` divides the steps of a path made of one piece, so that
+/// they fall on the stations of `scale`.
+@deterministic
+pub fn Trace.stops(path: Trace, most: f64, whole: u32) -> Vec<Stop> {
+    let total = path.length()
+    let out: Vec<Stop> = []
+    let before = 0.0
+    let n = path.pieces.len()
+    for i in 0..n {
+        let piece = path.pieces[i]
+        let length = path.lengths[i]
+        let steps = kernel.min(kernel.max(path.steps[i].to_f64(), std.f64.ceil(length / most - 1.0e-6)), 1.0e6).to_u32()
+        if n == 1 { steps = (steps + whole - 1) / whole * whole }
+        let (_, turn, table) = piece.spread()
+        let last = table.len() - 1
+        // Even in length and in turning, so tight bends get more steps.
+        let cost = |at: (f64, f64)| -> f64 { at.0 / kernel.max(length, 1.0e-12) + (if turn > 1.0e-6 { 2.0 * at.1 / turn } else { 0.0f64 }) }
+        let end = cost(table[last])
+        for k in 0u32..steps {
+            let goal = end * k.to_f64() / steps.to_f64()
+            let j = std.num.clamp(std.slice.partition_point(table.view_of(), |x: (f64, f64)| -> bool { cost(x) <= goal }), 1, last)
+            let (a, b) = (cost(table[j - 1]), cost(table[j]))
+            let t = ((j - 1).to_f64() + kernel.clamp((goal - a) / kernel.max(b - a, 1.0e-12), 0.0, 1.0)) / last.to_f64()
+            let ahead = piece.direction(t)
+            let into = if k == 0 && (i > 0 || path.closed) { path.pieces[(i + n - 1) % n].direction(1.0) } else { ahead }
+            let share = table[j - 1].0 + (table[j].0 - table[j - 1].0) * (t * last.to_f64() - (j - 1).to_f64())
+            let along = share / kernel.max(table[last].0, 1.0e-12) * length
+            out.push(Stop { at: piece.at(t), into, out: ahead, walked: (before + along) / total })
+        }
+        before += length
+    }
+    if !path.closed {
+        let last = path.pieces[n - 1]
+        let d = last.direction(1.0)
+        out.push(Stop { at: last.at(1.0), into: d, out: d, walked: 1.0 })
+    }
+    out
+}
+
+/// `reach` is how far the outline extends from the path.
+priv fn trace(path: recipe.Path3, reach: f64, segments: Option<u32>) -> Trace fails { kernel.Fault } {
+    kernel.profile.count("segments", segments, 1, 1024)?
+    let axis: Option<DVec3> = .None
+    let (pieces, closed) = match path {
+        .Line { points, closed, round } => (lines(read_path(points.view_of(), closed)?.view_of(), closed, round)?, closed)
+        .Spline { points, closed } => (spline(read_path(points.view_of(), closed)?.view_of(), closed), closed)
+        .Helix { radius, pitch, turns, axis: a } => {
+            kernel.profile.positive("radius", radius)?
+            kernel.profile.positive("pitch", pitch)?
+            kernel.profile.finite("turns", [turns])?
+            if std.f64.abs(turns) < 0.01 || std.f64.abs(turns) > 1000.0 {
+                fail kernel.Fault.new("turns_range", "`turns` is ${show(turns)}. It must be from 0.01 to 1000, or negative for a left-handed helix.").with_fix("`turns: 3`")
+            }
+            let (x, _, w) = plane(a)
+            axis = .Some(w)
+            let climb = w * (pitch * std.f64.abs(turns))
+            let one: Vec<Piece> = [Piece.Helix { c: climb * -0.5, x: x * radius, y: DVec3.cross(w, x) * radius, angle: turns * kernel.TAU, climb }]
+            (one, false)
+        }
+    }
+    let steps: Vec<u32> = []
+    let lengths: Vec<f64> = []
+    for p in pieces {
+        let (length, turn, _) = p.spread()
+        lengths.push(length)
+        steps.push(if p is .Line { .. } { 1u32 }
+            else if segments is .Some(n) { if p is .Helix { .. } { std.f64.ceil(n.to_f64() * turn / kernel.TAU).to_u32() } else { n } }
+            else if turn < 1.0e-6 { 1u32 }
+            // The average radius of the bend, or tighter where it varies.
+            else { kernel.max(std.f64.ceil(turn / bend_step(length / turn, reach) - 1.0e-6), 2.0).to_u32() })
+    }
+    Trace { pieces: move pieces, steps: move steps, lengths: move lengths, closed, axis }
+}
+
+priv fn read_path(points: [[f64; 3]], closed: bool) -> Vec<DVec3> fails { kernel.Fault } {
+    let least = if closed { 3u64 } else { 2u64 }
+    if points.len() < least {
+        fail kernel.Fault.new("path_too_short", "The path has ${points.len()} points. ${if closed { "A closed path" } else { "It" }} needs at least $least.")
+            .with_fix("`points: [[0, 0, 0], [0, 1, 0]]`")
+    }
+    let out: Vec<DVec3> = []
+    for i in 0..points.len() {
+        kernel.profile.finite("points[$i]", points[i])?
+        let p = DVec3.from_array(points[i])
+        if kernel.max_element(kernel.abs3(p)) > kernel.MAX_COORDINATE {
+            fail kernel.Fault.new("coordinate_range", "`points[$i]` is more than ${kernel.short(kernel.MAX_COORDINATE)} m from the origin.")
+                .with_fix("Recipes use metres. For millimetres use `mm(12)`.")
+        }
+        out.push(p)
+    }
+    let n = out.len()
+    for i in 0..if closed { n } else { n - 1 } {
+        let j = (i + 1) % n
+        if kernel.distance(out[i], out[j]) < kernel.WELD * 10.0 {
+            fail kernel.Fault.new("path_points_repeat", "`points[$i]` and `points[$j]` are the same point, ${raw_spot(out[i])}.")
+                .with_fix(if j == 0 { "leave out the last point; a closed path returns to the first by itself" } else { "remove one of them" })
+        }
+    }
+    out
+}
+/// A place for a message with all the digits that `show` keeps.
+priv fn raw_spot(p: DVec3) -> str { "[${show(p.x)}, ${show(p.y)}, ${show(p.z)}]" }
+
+priv fn lines(points: [DVec3], closed: bool, round: f64) -> Vec<Piece> fails { kernel.Fault } {
+    kernel.profile.not_negative("round", round)?
+    let n = points.len()
+    let turn = |i: u64| -> f64 {
+        if !closed && (i == 0 || i == n - 1) { return 0.0 }
+        angle_between(DVec3.normalize(points[i] - points[(i + n - 1) % n]), DVec3.normalize(points[(i + 1) % n] - points[i]))
+    }
+    let turns: Vec<f64> = [turn(i) for i in 0..n]
+    let limit: f64 = if round > 0.0 { 175.0 } else { 150.0 }
+    for i in 0..n {
+        if kernel.degrees(turns[i]) > limit {
+            fail kernel.Fault.new("path_doubles_back", "The path turns ${show(kernel.round(kernel.degrees(turns[i])))} degrees at `points[$i]`. A corner can turn at most ${kernel.short(limit)}.")
+                .with_fix("add a point to widen the turn, or set `round`")
+        }
+    }
+    let half: Vec<f64> = [if t < 1.0e-6 { 0.0f64 } else { pe_math.libm_tan(t * 0.5) } for t in turns]
+    let most = kernel.INFINITY
+    let tight = 0u64
+    let runs = if closed { n } else { n - 1 }
+    for i in 0..runs {
+        let j = (i + 1) % n
+        let fits = kernel.distance(points[i], points[j]) / kernel.max(half[i] + half[j], 1.0e-12)
+        if fits < most {
+            most = fits
+            tight = i
+        }
+    }
+    if round > most * (1.0 + 1.0e-9) {
+        let (a, b) = (tight, (tight + 1) % n)
+        fail kernel.Fault.new("bend_too_big", "`round` is ${show(round)}, but the bends at both ends of the run from `points[$a]` to `points[$b]` (${show(kernel.distance(points[a], points[b]))} m) need more room. The largest that fits is ${kernel.profile.show_most(most)}.")
+            .with_fix("`round: ${kernel.profile.show_most(most)}`")
+    }
+    let round = kernel.min(round, most)
+    let out: Vec<Piece> = []
+    for i in 0..runs {
+        let j = (i + 1) % n
+        let d = DVec3.normalize(points[j] - points[i])
+        let (a, b) = (points[i] + d * half[i] * round, points[j] - d * half[j] * round)
+        if kernel.distance(a, b) > kernel.WELD * 10.0 {
+            // Straight on from the last piece.
+            let from = a
+            if turns[i] < 1.0e-6 && !out.is_empty() {
+                if out[out.len() - 1] is .Line { a: start, .. } {
+                    from = start
+                    out.truncate(out.len() - 1)
+                }
+            }
+            out.push(Piece.Line { a: from, b })
+        }
+        if round > 0.0 && half[j] > 0.0 {
+            let e = DVec3.normalize(points[(j + 1) % n] - points[j])
+            let inward = DVec3.normalize(e - d * DVec3.dot(e, d))
+            out.push(Piece.Arc { c: b + inward * round, x: inward * -round, y: d * round, angle: turns[j] })
+        }
+    }
+    out
+}
+
+/// Centripetal Catmull-Rom, which has no loops or cusps between its points (Yuksel, Schaefer and
+/// Keyser 2011).
+@deterministic
+priv fn spline(p: [DVec3], closed: bool) -> Vec<Piece> {
+    let n = p.len()
+    if n == 2 { return [Piece.Line { a: p[0], b: p[1] }] }
+    // Past an end, mirror the next point but one, as if on a circle.
+    let past = |a: DVec3, b: DVec3, c: DVec3| -> DVec3 {
+        let d = DVec3.normalize(b - a)
+        c - d * 2.0 * DVec3.dot(c - (a + b) * 0.5, d)
+    }
+    let inner = |a: DVec3, b: DVec3, c: DVec3, r: f64, s: f64| -> DVec3 { (c * (r * r) - a * (s * s) + b * (2.0 * r * r + 3.0 * r * s + s * s)) / (3.0 * r * (r + s)) }
+    let out: Vec<Piece> = []
+    for i in 0..if closed { n } else { n - 1 } {
+        let (b, c) = (p[i % n], p[(i + 1) % n])
+        let a = if closed || i > 0 { p[(i + n - 1) % n] } else { past(b, c, p[2 % n]) }
+        let d = if closed || i + 2 < n { p[(i + 2) % n] } else { past(c, b, p[(i - 1) % n]) }
+        let (r, s, t) = (std.f64.sqrt(kernel.distance(a, b)), std.f64.sqrt(kernel.distance(b, c)), std.f64.sqrt(kernel.distance(c, d)))
+        out.push(Piece.Cubic { a: b, b: inner(a, b, c, r, s), c: inner(d, c, b, t, s), d: c })
+    }
+    out
+}

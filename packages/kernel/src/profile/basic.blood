@@ -1,0 +1,326 @@
+/// Outlines made from a few numbers.
+namespace kernel.profile
+
+/// Large circles may leave this share of their radius as a gap.
+priv const RELATIVE: f64 = 0.0025
+/// Neighbouring pieces of an outline that turn less than this join smoothly: 3 degrees.
+priv const TANGENT: f64 = 0.0524
+
+/// Segments of a full circle: a multiple of four, so that it touches its bounds on both axes. A 4 mm
+/// bolt gets 8 and a 0.3 m drum gets 48.
+@deterministic
+pub fn circle_count(radius: f64, tolerance: f64) -> u32 {
+    let gap = kernel.clamp(tolerance / radius, RELATIVE, 1.0)
+    let n = kernel.PI / pe_math.libm_acos(1.0 - gap)
+    std.num.max(std.f64.ceil(n / 4.0 - 1.0e-9).to_u32(), 2) * 4
+}
+
+/// The largest gap that does not show on a round shape this wide. Every curve of the shape may leave
+/// as much, so its small features need fewer segments.
+@inline @deterministic
+pub fn unseen(radius: f64) -> f64 { kernel.max(TOLERANCE, RELATIVE * radius) }
+
+/// The direction `part / whole` of a turn, mirrored exactly between octants.
+@deterministic
+pub fn unit(part: u32, whole: u32) -> DVec2 { octant((part % whole).to_u64(), whole.to_u64()) }
+@deterministic
+priv fn octant(p: u64, q: u64) -> DVec2 {
+    if 2 * p > q {
+        let v = octant(q - p, q)
+        DVec2.new(v.x, -v.y)
+    } else if 4 * p > q {
+        let v = octant(q - 2 * p, 2 * q)
+        DVec2.new(-v.x, v.y)
+    } else if 8 * p > q {
+        let v = octant(q - 4 * p, 4 * q)
+        DVec2.new(v.y, v.x)
+    } else if 8 * p == q {
+        DVec2.splat(0.7071067811865476)
+    } else {
+        let (sin, cos) = pe_math.libm_sin_cos(kernel.TAU * p.to_f64() / q.to_f64())
+        DVec2.new(cos, sin)
+    }
+}
+@inline @deterministic
+priv fn polar(radius: f64, angle: f64) -> DVec2 {
+    let (sin, cos) = pe_math.libm_sin_cos(angle)
+    DVec2.new(cos, sin) * radius
+}
+
+priv fn ellipse(radii: [f64; 2], segments: Option<u32>, name: str, mut detail: Detail) -> Region fails { kernel.Fault } {
+    for r in radii { positive(name, r)? }
+    count("segments", segments, 3, 1024)?
+    let wide = kernel.max(radii[0], radii[1])
+    let n = match segments { .Some(n) => n, .None => (detail.pieces(wide, kernel.TAU) + 3) / 4 * 4 }
+    let by = DVec2.from_array(radii)
+    let ring: Vec<DVec2> = []
+    for i in 0u32..n {
+        let v = unit(i, n)
+        ring.push(DVec2.new(v.x * by.x, v.y * by.y))
+    }
+    Region.one(Ring.curve(move ring))
+}
+
+priv fn rect(size: [f64; 2], radius: f64, mut detail: Detail) -> Region fails { kernel.Fault } {
+    positive("size[0]", size[0])?
+    positive("size[1]", size[1])?
+    let h = DVec2.from_array(size) * 0.5
+    let ring = Ring.new([-h, DVec2.new(h.x, -h.y), h, DVec2.new(-h.x, h.y)])
+    Region.one(rounded(move ring, radius, kernel.min(h.x, h.y), "half the shorter side", mut detail)?)
+}
+
+priv fn ngon(sides: u32, radius: f64, round: f64, mut detail: Detail) -> Region fails { kernel.Fault } {
+    positive("radius", radius)?
+    count("sides", .Some(sides), 3, 1024)?
+    // Flat side down, starting at its left end.
+    let points: Vec<DVec2> = []
+    for i in 0u32..sides {
+        let v = unit(2 * i + 2 * sides - 1, 2 * sides)
+        points.push(DVec2.new(v.y, -v.x) * radius)
+    }
+    let most = radius * kernel.cos(kernel.PI / sides.to_f64())
+    Region.one(rounded(Ring.new(move points), round, most, "the distance from the centre to a side", mut detail)?)
+}
+priv fn rounded(move ring: Ring, radius: f64, most: f64, what: str, mut detail: Detail) -> Ring fails { kernel.Fault } {
+    let radius = slight("round", radius)?
+    if radius == 0.0 { return ring }
+    if radius > most * (1.0 + 1.0e-9) {
+        fail kernel.Fault.new("round_too_big", "`round` is ${show(radius)}. The largest that fits is ${show_most(most)}, $what.").with_fix("`round: ${show_most(most)}`")
+    }
+    corners(ring, kernel.min(radius, most), mut detail)
+}
+
+priv fn star(points: u32, outer: f64, inner: f64) -> Region fails { kernel.Fault } {
+    count("points", .Some(points), 2, 512)?
+    positive("outer", outer)?
+    positive("inner", inner)?
+    if inner >= outer {
+        fail kernel.Fault.new("star_inside_out", "`inner` is ${show(inner)} and `outer` is ${show(outer)}. `inner` must be the smaller one.")
+            .with_fix("`inner: ${show(outer * 0.5)}`")
+    }
+    let n = points * 2
+    // The first point is straight up.
+    let ring: Vec<DVec2> = []
+    for i in 0u32..n { ring.push(kernel.perp(unit(i, n)) * (if i % 2 == 0 { outer } else { inner })) }
+    Region.one(Ring.new(move ring))
+}
+
+priv fn slot(length: f64, width: f64, mut detail: Detail) -> Region fails { kernel.Fault } {
+    positive("length", length)?
+    positive("width", width)?
+    if length < width {
+        fail kernel.Fault.new("slot_too_short", "`length` is ${show(length)} and `width` is ${show(width)}. `length` includes both round ends, so it must be at least `width`.")
+            .with_fix("`length: ${show(width)}, width: ${show(length)}`")
+    }
+    if length - width < 1.0e-7 { return ellipse([width * 0.5, width * 0.5], .None, "width", mut detail)? }
+    rect([length, width], width * 0.5, mut detail)?
+}
+
+/// Involute teeth with a 20 degree pressure angle. `radius` reaches the tips.
+priv fn gear(teeth: u32, radius: f64, depth: f64, bore: f64, mut detail: Detail) -> Region fails { kernel.Fault } {
+    count("teeth", .Some(teeth), 3, 512)?
+    positive("radius", radius)?
+    positive("depth", depth)?
+    not_negative("bore", bore)?
+    let root = radius - depth
+    if root < radius * 0.1 {
+        fail kernel.Fault.new("teeth_too_deep", "`depth` is ${show(depth)} on a gear of radius ${show(radius)}. It must be less than ${show_most(radius * 0.9)}.")
+            .with_fix("`depth: ${show(kernel.min(2.25 * 2.0 * radius / (teeth + 2).to_f64(), radius * 0.5))}`, the usual depth for $teeth teeth")
+    }
+    if bore >= root {
+        fail kernel.Fault.new("bore_too_big", "`bore` is ${show(bore)}. The teeth start at radius ${show(root)}, so it must be smaller than that.")
+            .with_fix("`bore: ${show_most(root * 0.6)}`")
+    }
+    // Standard proportions: 1 module above the pitch circle, 1.25 below.
+    let pitch = radius - depth / 2.25
+    let half = 1.5707963267948966 / teeth.to_f64()
+    let base = pitch * kernel.cos(kernel.PI / 9.0)
+    let involute = |r: f64| -> f64 {
+        let a = pe_math.libm_acos(kernel.min(base / r, 1.0))
+        pe_math.libm_tan(a) - a
+    }
+    // Half the tooth's angle at a radius.
+    let raw = |r: f64| -> f64 { half + involute(pitch) - involute(r) }
+    // Teeth finer or deeper than standard would end in a point or close the gap between them, so
+    // lean the flanks less.
+    let shrink = |spread: f64, room: f64| -> f64 { if spread > room { room / spread } else { 1.0f64 } }
+    let up = shrink(half - raw(radius), half * 0.6)
+    let down = shrink(raw(root) - half, half * 0.6)
+    let width = |r: f64| -> f64 { half + (raw(r) - half) * (if r > pitch { up } else { down }) }
+
+    // A fillet of 0.38 modules joins the flank to the root circle.
+    let gap = |w: f64| -> f64 { 2.0 * (2.0 * half - w) }
+    let fillet = kernel.min(depth / 2.25 * 0.38, root * gap(width(root)) * 0.45)
+    let start = root + fillet
+    // Radius and angle.
+    let flank: Vec<DVec2> = []
+    for i in 0u32..2u32 {
+        let v = degrees(45.0 * i.to_f64())
+        let r = start - v.x * fillet
+        flank.push(DVec2.new(r, width(r) + (1.0 - v.y) * fillet / r))
+    }
+    let foot = kernel.max(start, kernel.min(base, pitch))
+    if foot > start + depth * 0.05 { flank.push(DVec2.new(start, width(start))) }
+    for i in 0u32..4u32 {
+        let r = foot + (radius - foot) * i.to_f64() / 3.0
+        flank.push(DVec2.new(r, width(r)))
+    }
+    let tip = detail.pieces(radius, 2.0 * width(radius))
+    let low = flank[0].y
+    let valley = detail.pieces(root, gap(low))
+    let ring = Ring.empty()
+    let last = flank.len() - 1
+    for t in 0u32..teeth {
+        // The first tooth points up.
+        let middle = kernel.perp(unit(t, teeth))
+        for i in 0..flank.len() { ring.push(rotated(polar(flank[i].x, -flank[i].y), middle), i < last) }
+        let w = width(radius)
+        for i in 1u32..tip { ring.push(rotated(polar(radius, w * (2.0 * i.to_f64() / tip.to_f64() - 1.0)), middle), true) }
+        for back in 0..flank.len() {
+            let i = last - back
+            ring.push(rotated(polar(flank[i].x, flank[i].y), middle), i < last)
+        }
+        for i in 1u32..valley { ring.push(rotated(polar(root, low + gap(low) * i.to_f64() / valley.to_f64()), middle), true) }
+    }
+    let rings: Vec<Ring> = [move ring]
+    if bore > 0.0 {
+        let hole = ellipse([bore, bore], .None, "bore", mut detail)?.areas[0].rings[0].clone()
+        hole.reverse()
+        rings.push(move hole)
+    }
+    Region { areas: [Area { rings: move rings }] }
+}
+
+priv fn outline(start: [f64; 2], segments: [recipe.Segment2], mut detail: Detail) -> Region fails { kernel.Fault } {
+    finite("start", start)?
+    if segments.is_empty() {
+        fail kernel.Fault.new("outline_empty", "The outline has a start but no segments.").with_fix("add at least two lines, or one line and an arc")
+    }
+    let start = DVec2.from_array(start)
+    let ring = Ring.empty()
+    // Where each piece begins, and its directions at both ends, to see which joins are smooth.
+    let ends: Vec<(u64, DVec2, DVec2)> = []
+    let from = start
+    for i in 0..segments.len() {
+        let name = "segments[$i]"
+        let (goal, called) = match segments[i] {
+            .Line { end, name } => (end, name.clone())
+            .Arc { end, name, .. } => (end, name.clone())
+            .Curve { end, name, .. } => (end, name.clone())
+        }
+        finite(name, goal)?
+        let end = DVec2.from_array(goal)
+        let at = ring.len()
+        if segments[i] is .Line { .. } && DVec2.length(from - end) < 1.0e-7 { continue }
+        ring.push(from, false)
+        let (first, last) = match segments[i] {
+            .Line { .. } => (end - from, end - from)
+            .Arc { through, .. } => {
+                finite(name, through)?
+                arc(mut ring, from, DVec2.from_array(through), end, name, mut detail)?
+            }
+            .Curve { controls, .. } => curve(mut ring, from, controls, end, name, detail)?
+        }
+        for k in at..ring.len() { ring.names[k] = called.clone() }
+        ends.push((at, first, last))
+        from = end
+    }
+    if DVec2.length(from - start) > 1.0e-7 {
+        ends.push((ring.len(), start - from, start - from))
+        ring.push(from, false)
+    }
+    for i in 0..ends.len() {
+        let (at, first, _) = ends[i]
+        let (_, _, last) = ends[(i + ends.len() - 1) % ends.len()]
+        ring.smooth[at] = std.f64.abs(turned(last, first)) < TANGENT
+    }
+    checked(mut ring, "outline")?
+    Region.one(move ring)
+}
+
+/// Adds the points after `a` and before `b`. Returns the directions at both ends.
+priv fn arc(mut ring: Ring, a: DVec2, m: DVec2, b: DVec2, name: str, mut detail: Detail) -> (DVec2, DVec2) fails { kernel.Fault } {
+    let (p, q) = (m - a, b - a)
+    let cross = kernel.perp_dot(p, q)
+    if DVec2.length(q) < 1.0e-7 || DVec2.length(p) < 1.0e-7 || DVec2.length(m - b) < 1.0e-7 {
+        fail kernel.Fault.new("arc_points_repeat", "`$name` is an arc whose start, `through` and `end` are not three different points.")
+            .with_fix("end the arc somewhere else, or use two arcs for a full circle")
+    }
+    let (pp, qq) = (DVec2.length_sq(p), DVec2.length_sq(q))
+    if std.f64.abs(cross) < 1.0e-9 * qq {
+        if DVec2.dot(p, q) > 0.0 && pp < qq { return (q, q) }
+        fail kernel.Fault.new("arc_is_straight", "`$name` is an arc, but `through` lies on the straight line past its ends, so no circle fits.")
+            .with_fix("put `through` between the start and the end, beside the line")
+    }
+    let c = a + DVec2.new(q.y * pp - p.y * qq, p.x * qq - q.x * pp) / (2.0 * cross)
+    let radius = DVec2.length(a - c)
+    // From a to b the way that passes m.
+    let side = kernel.signum(cross)
+    let angle = turned(a - c, b - c) * side
+    if angle <= 0.0 { angle += kernel.TAU }
+    let angle = side * angle
+    let n = detail.pieces(radius, angle)
+    for i in 1u32..n { ring.push(c + rotated(polar(1.0, angle * i.to_f64() / n.to_f64()), a - c), true) }
+    (kernel.perp(a - c) * side, kernel.perp(b - c) * side)
+}
+
+/// Places between 0 and 1 with an even share of `pull` between them, and as many as its whole amounts
+/// to. `even` is how many even steps would do. When it grows with `pull`, a larger copy of a curve
+/// has its points in the same places, so sections of a loft stay in line.
+@deterministic
+pub fn spread_out(even: f64, least: f64, most: f64, pull: |f64| -> f64) -> Vec<f64> {
+    let fine = 96u64
+    let sum: Vec<f64> = [0.0]
+    for i in 0..fine {
+        let at = |k: f64| -> f64 { pull((i.to_f64() + k) / fine.to_f64()) }
+        // A little everywhere, so that no stretch goes without points.
+        sum.push(sum[i] + (at(0.0) + 4.0 * at(0.5) + at(1.0)) / 6.0 + even * 0.05)
+    }
+    let whole = sum[fine]
+    let n = kernel.clamp(std.f64.ceil(whole / fine.to_f64() - even * 0.05), least, most).to_u64()
+    let out: Vec<f64> = []
+    for i in 1..n {
+        let want = whole * i.to_f64() / n.to_f64()
+        let k = std.num.clamp(std.slice.partition_point(sum.view_of(), |x: f64| -> bool { x < want }), 1, fine)
+        let share = (want - sum[k - 1]) / kernel.max(sum[k] - sum[k - 1], 1.0e-300)
+        out.push(((k - 1).to_f64() + share) / fine.to_f64())
+    }
+    out
+}
+
+priv fn curve(mut ring: Ring, a: DVec2, controls: [[f64; 2]], b: DVec2, name: str, detail: Detail) -> (DVec2, DVec2) fails { kernel.Fault } {
+    for c in controls { finite(name, c)? }
+    if controls.len() != 1 && controls.len() != 2 {
+        fail kernel.Fault.new("curve_controls", "`$name` has ${controls.len()} control points. A curve takes one or two.")
+            .with_fix("use one control for a simple bend, two for an S")
+    }
+    let p = DVec2.from_array(controls[0])
+    let c: [DVec2; 4] = if controls.len() == 1 { [a, kernel.lerp2(a, p, 2.0 / 3.0), kernel.lerp2(b, p, 2.0 / 3.0), b] }
+        else { [a, p, DVec2.from_array(controls[1]), b] }
+    // Wang's bound on the gap between a cubic and its chords.
+    let bend = kernel.max(DVec2.length(c[0] - c[1] * 2.0 + c[2]), DVec2.length(c[1] - c[2] * 2.0 + c[3]))
+    let polygon = DVec2.length(c[0] - c[1]) + DVec2.length(c[1] - c[2]) + DVec2.length(c[2] - c[3])
+    let gap = kernel.max(detail.tolerance, RELATIVE * 0.5 * polygon)
+    let even = std.f64.sqrt(0.75 * bend / gap)
+    let most = kernel.clamp(std.f64.ceil(even), 1.0, 256.0)
+    // Points go where the curve bends. Across a chord it strays by its bend times the length squared
+    // over 8, so even shares of the root of the bend stray evenly.
+    let pull = |t: f64| -> f64 {
+        let s = 1.0 - t
+        let first = (c[1] - c[0]) * (3.0 * s * s) + (c[2] - c[1]) * (6.0 * s * t) + (c[3] - c[2]) * (3.0 * t * t)
+        let second = (c[2] - c[1] * 2.0 + c[0]) * (6.0 * s) + (c[3] - c[2] * 2.0 + c[1]) * (6.0 * t)
+        // Where the curve all but stops, its whole second derivative counts.
+        let across = std.f64.abs(kernel.perp_dot(first, second)) / kernel.max(DVec2.length(first), 1.0e-12)
+        std.f64.sqrt(kernel.min(across, DVec2.length(second)) / (8.0 * gap))
+    }
+    let least: f64 = match detail.step { .Some(step) => std.f64.ceil(0.7853981633974483 / step), .None => 1.0 }
+    for t in spread_out(even, least, kernel.max(most, least), pull) {
+        let s = 1.0 - t
+        ring.push(c[0] * (s * s * s) + c[1] * (3.0 * s * s * t) + c[2] * (3.0 * s * t * t) + c[3] * (t * t * t), true)
+    }
+    let leaving = |from: DVec2, x: DVec2, y: DVec2, z: DVec2| -> DVec2 {
+        for p in [x, y, z] { if DVec2.length(p - from) > 1.0e-9 { return p - from } }
+        DVec2.X
+    }
+    (leaving(c[0], c[1], c[2], c[3]), -leaving(c[3], c[2], c[1], c[0]))
+}

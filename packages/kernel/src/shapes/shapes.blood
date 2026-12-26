@@ -1,0 +1,74 @@
+/// Closed solids from numbers and outlines.
+///
+/// Every shape is a skin over rings of points (`skin.blood`), or a handful of flat faces
+/// (`block.blood`). Segment counts come from the size of the curve and `kernel.profile.TOLERANCE`
+/// unless the recipe gives them.
+namespace kernel.shapes
+
+/// Whether an operation builds a shape from numbers alone, with no other shape to read.
+@deterministic
+pub fn builds(op: recipe.Op) -> bool {
+    op is .Box { .. } | .Wedge { .. } | .Cylinder { .. } | .Tube { .. } | .Sphere { .. } | .Capsule { .. } | .Torus { .. }
+        | .Extrude { .. } | .Revolve { .. } | .Sweep { .. } | .Loft { .. } | .Mesh { .. }
+}
+
+/// Builds such an operation. The result is closed, outward facing, welded and centred. A shape that
+/// ran into itself was joined there, and comes with a sentence about that.
+pub fn build(op: recipe.Op) -> (kernel.Solid, Option<str>) fails { kernel.Fault } {
+    let solid = match op {
+        .Box { size, round, segments } => cuboid(size, round, segments)?
+        .Wedge { size, lip } => wedge(size, lip)?
+        .Cylinder { radius, top, height, axis, segments } => cylinder(radius, top, height, axis, segments)?
+        .Tube { radius, wall, height, axis, segments } => tube(radius, wall, height, axis, segments)?
+        .Sphere { radius, segments } => sphere(radius, segments)?
+        .Capsule { radius, height, axis, segments } => capsule(radius, height, axis, segments)?
+        .Torus { radius, tube, axis, segments } => torus(radius, tube, axis, segments)?
+        .Extrude { profile, height, axis, taper, twist, segments } => extrude(profile, height, axis, taper, twist, segments)?
+        .Revolve { profile, axis, angle, segments } => revolve(profile, axis, angle, segments)?
+        .Sweep { profile, path, scale, twist, segments } => sweep(profile, path, scale.view_of(), twist, segments)?
+        .Loft { sections, smooth, segments } => loft(sections.view_of(), smooth, segments)?
+        .Mesh { points, faces, names, crease } => mesh(points.view_of(), faces.view_of(), names.view_of(), crease)?
+        _ => fail kernel.Fault.new("not_a_shape", "This operation is not built from numbers alone.")
+    }
+    solid.validate()?
+    solid.weld(kernel.WELD)
+    solid.validate()?
+    let closure = solid.closure()
+    if !closure.is_closed() || solid.is_empty() || solid.volume() <= 0.0 {
+        if pinched(op, solid) is .Some(fault) { fail fault }
+        fail kernel.Fault.new(
+            "shape_folds",
+            "The shape does not close: ${closure.open} open and ${closure.shared} doubled edges, volume ${kernel.scientific(solid.volume())} m³. Part of it folds onto itself or is thinner than a tenth of a micrometre.",
+        ).with_fix("use sizes of at least 0.0001 and keep separate parts of an outline apart")
+    }
+    unfolded(op, move solid)?
+}
+
+/// Stop before building something far too large.
+priv fn budget(triangles: u64) fails { kernel.Fault } {
+    if triangles > kernel.MAX_TRIANGLES {
+        fail kernel.Fault.new("too_many_triangles", "This shape needs about $triangles triangles. The limit is ${kernel.MAX_TRIANGLES} for one solid.")
+            .with_fix("lower `segments`, or split the shape into parts")
+    }
+}
+
+/// Where an outline's two coordinates and its own axis point. For X and Y these form a left-handed
+/// set, so that the outline reads as [z, y] and [x, z].
+@inline @deterministic
+priv fn plane(axis: recipe.Axis) -> (DVec3, DVec3, DVec3) {
+    match axis {
+        .X => (DVec3.Z, DVec3.Y, DVec3.X)
+        .Y => (DVec3.X, DVec3.Z, DVec3.Y)
+        .Z => (DVec3.X, DVec3.Y, DVec3.Z)
+    }
+}
+@inline @deterministic
+priv fn curved(name: str) -> kernel.Surface { kernel.Surface.new(name, .Curved) }
+@inline @deterministic
+priv fn flat(name: str) -> kernel.Surface { kernel.Surface.new(name, .Flat) }
+priv fn show(x: f64) -> str { kernel.profile.show(x) }
+/// A place for a message.
+priv fn spot(p: DVec3) -> str {
+    let r = |x: f64| -> str { show(kernel.round(x * 1.0e4) / 1.0e4 + 0.0) }
+    "[${r(p.x)}, ${r(p.y)}, ${r(p.z)}]"
+}

@@ -1,10 +1,18 @@
-/// yard <folder> [--recipe NAME] [--op NAME] [--step N] [--most N]: runs every step of the recipes in the
+/// yard <folder> [--recipe NAME] [--op NAME] [--step N] [--most N] [--above LEVEL]: runs every step of the recipes in the
 /// folder on the shapes that the Rust version made, and compares what comes out with that version's own.
 namespace yard
 
 priv struct Original {
     shape: kernel.Shape
+    said: Said
+}
+/// What that version said about a step.
+priv struct Said {
     remark: str
+    /// The code, message and fix, where that version refused the step.
+    fault: str
+    /// One of the shapes that the step reads is missing.
+    missing: bool
 }
 
 priv fn u32_at(b: [u8], at: u64) -> u32 {
@@ -63,7 +71,8 @@ pub fn read_original(path: str) -> Option<Original> needs { std.sys.Fs } {
             }
         }
     }
-    .Some(Original { shape: move shape, remark: text(head, "remark") ?? "" })
+    let fault = match head.get_view("fault") { .Some(f) => fault_told(text(f, "code") ?? "", text(f, "message") ?? "", text(f, "fix") ?? ""), .None => "" }
+    .Some(Original { shape: move shape, said: Said { remark: text(head, "remark") ?? "", fault: move fault, missing: head.get_view("missing") is .Some(_) } })
 }
 
 priv fn vector(list: std.json.Value, k: u64) -> DVec3 {
@@ -87,15 +96,29 @@ priv fn moved_mark(a: kernel.Shape, b: kernel.Shape, slack: f64) -> str {
     ""
 }
 
+priv fn fault_told(code: str, message: str, fix: str) -> str { "$code: $message | $fix" }
+
+/// How a step compares: what [[compare]] says, and 4 for what is not ported yet. Refusing a step for the
+/// same reason in the same words is the same too.
+priv fn judge(made: Result<kernel.Made, kernel.Fault>, shape: kernel.Shape, said: Said) -> (u64, str) {
+    match made {
+        .Ok(m) => if said.fault != "" { (3, "built, original refused with `${said.fault}`") } else { judge_shape(m, shape, said.remark) }
+        .Err(f) => {
+            if f.code == "not_ported" { return (4, f.display()) }
+            let own = fault_told(f.code, f.message, f.fix)
+            if own == said.fault { (0, "") } else if said.fault == "" { (3, "refused with `$own`") } else { (3, "refused with `$own`\n        original `${said.fault}`") }
+        }
+    }
+}
 /// Adds the marks and the remark to what [[compare]] says of the solids.
-priv fn judge(made: kernel.Made, original: Original) -> (u64, str) {
-    let (level, why) = compare(made.shape.solid, original.shape.solid)
+priv fn judge_shape(made: kernel.Made, original: kernel.Shape, said: str) -> (u64, str) {
+    let (level, why) = compare(made.shape.solid, original.solid)
     if level > 2 { return (level, why) }
     let remark = match made.remark { .Some(r) => remark_told(r), .None => "" }
-    if remark != original.remark { return (3, "remark `$remark`, original `${original.remark}`") }
-    let far = moved_mark(made.shape, original.shape, 1.0e-9)
+    if remark != said { return (3, "remark `$remark`, original `$said`") }
+    let far = moved_mark(made.shape, original, 1.0e-9)
     if far != "" { return (3, far) }
-    let near = moved_mark(made.shape, original.shape, 0.0)
+    let near = moved_mark(made.shape, original, 0.0)
     if level == 0 && near != "" { (1, near) } else { (level, why) }
 }
 priv fn remark_told(r: kernel.Remark) -> str {
@@ -161,7 +184,7 @@ pub struct Tally { pub op: str, pub same: u64, pub close: u64, pub alike: u64, p
 
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    let only_recipe = ""; let only_op = ""; let only_step = ""; let most = 2u64
+    let only_recipe = ""; let only_op = ""; let only_step = ""; let most = 2u64; let lowest = 1u64
     let i = 1u64
     while i + 1 < args.len() {
         match args[i] {
@@ -169,25 +192,32 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
             "--op" => { only_op = args[i + 1].clone() }
             "--step" => { only_step = args[i + 1].clone() }
             "--most" => { most = (try std.num.parse_u64(args[i + 1])).ok() ?? 2 }
+            "--above" => { lowest = (try std.num.parse_u64(args[i + 1])).ok() ?? 1 }
             _ => ()
         }
         i += 2
     }
     let tallies = Vec.new<Tally>()
-    for name in ["barrel", "crate", "lantern", "chest", "sword", "cart", "lamp", "rifle", "turret", "desk", "pickup", "guinea_pig", "cottage", "guard", "duck", "tree", "ranger"] {
+    let folder = match try std.sys.Fs.list(args[0]) {
+        .Ok(list) => [e.name.clone() for e in list]
+        .Err(_) => { std.sys.Stdio.eprintln("${args[0]}: no such folder"); return }
+    }
+    folder.sort()
+    for name in folder {
         if only_recipe != "" && only_recipe != name { continue }
         let dir = "${args[0]}/$name"
-        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { std.sys.Stdio.eprintln("$name: no document"); continue }
+        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { continue }
         let .Some(told) = (try std.bytes.to_str(bytes.view_of())).ok() else { continue }
         let doc = match try std.json.decode<recipe.Doc>(told) { .Ok(d) => d, .Err(_) => { std.sys.Stdio.eprintln("$name: the document cannot be read"); continue } }
         let pool: Vec<kernel.Shape> = []
-        let remarks: Vec<str> = []
+        let said: Vec<Said> = []
         for s in 0..doc.nodes.len() {
             let .Some(o) = read_original("$dir/steps/$s.shape") else { std.sys.Stdio.eprintln("$name $s: no original"); break }
-            remarks.push(o.remark.clone())
-            pool.push(move o.shape)
+            said.push(o.said.clone())
+            pool.push(o.shape.clone())
         }
         for s in 0..pool.len() {
+            if said[s].missing { continue }
             let op = kernel.op_name(doc.nodes[s].op)
             if only_op != "" && only_op != op || only_step != "" && only_step != "$s" { continue }
             let start = std.sys.Clock.now()
@@ -196,13 +226,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
             let at = tallies.find_index { t => t.op == op } ?? tallies.len()
             if at == tallies.len() { tallies.push(Tally { op: op.clone(), same: 0, close: 0, alike: 0, other: 0, refused: 0, time: 0, first: [] }) }
             tallies[at].time += time
-            let (level, why) = match made { .Ok(m) => judge(m, Original { shape: pool[s].clone(), remark: remarks[s].clone() }), .Err(f) => (4u64, f.display()) }
+            let (level, why) = judge(made, pool[s], said[s])
             match level { 0 => { tallies[at].same += 1 }, 1 => { tallies[at].close += 1 }, 2 => { tallies[at].alike += 1 }, 3 => { tallies[at].other += 1 }, _ => { tallies[at].refused += 1 } }
-            if level > 1 && tallies[at].first.len() < most { tallies[at].first.push("$name $s: $why") }
+            if level > lowest && tallies[at].first.len() < most { tallies[at].first.push("$name $s: $why") }
         }
     }
-    let out = "operation      same  close  alike  other refused       ms\n"
+    let total = Tally { op: "all", same: 0, close: 0, alike: 0, other: 0, refused: 0, time: 0, first: [] }
+    for t in tallies {
+        total.same += t.same; total.close += t.close; total.alike += t.alike; total.other += t.other; total.refused += t.refused; total.time += t.time
+    }
+    let out = "operation      same  close  alike  other missing       ms\n"
     tallies.sort_by_key { t => t.op.clone() }
+    tallies.push(move total)
     for t in tallies {
         let ms = t.time / 1000000
         out = "$out${wide(t.op, 14, true)}${wide("${t.same}", 5, false)}${wide("${t.close}", 7, false)}${wide("${t.alike}", 7, false)}${wide("${t.other}", 7, false)}${wide("${t.refused}", 8, false)}${wide("$ms", 9, false)}\n"

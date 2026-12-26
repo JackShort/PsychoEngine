@@ -1,0 +1,182 @@
+/// Checks on hand-written outlines. Crossings are found on an integer grid, so the answer never
+/// depends on rounding.
+namespace kernel.profile
+
+/// Finer than a nanometre. 10 km away from the origin still fits.
+priv const GRID: f64 = 1073741824.0
+
+@derive(Copy, Eq)
+priv struct Cell {
+    x: i64
+    y: i64
+}
+@inline @deterministic
+priv fn cell(p: DVec2) -> Cell { Cell { x: kernel.round(p.x * GRID).to_i64(), y: kernel.round(p.y * GRID).to_i64() } }
+@deterministic
+priv fn cells(r: Ring) -> Vec<Cell> { [cell(p) for p in r.points] }
+
+/// Which side of the line from a to b the point c lies on: 1 for left, -1 for right and 0 on it.
+@inline @deterministic
+priv fn side(a: Cell, b: Cell, c: Cell) -> i64 {
+    let (p, q, r, s) = (b.x - a.x, c.y - a.y, b.y - a.y, c.x - a.x)
+    let near = 0x7fff_ffffi64
+    if p <= near && p >= -near && q <= near && q >= -near && r <= near && r >= -near && s <= near && s >= -near {
+        let d = p * q - r * s
+        return if d > 0 { 1i64 } else if d < 0 { -1i64 } else { 0i64 }
+    }
+    far_side(p, q, r, s)
+}
+/// The sign of p * q - r * s, for numbers whose products need more than 64 bits.
+@deterministic
+priv fn far_side(p: i64, q: i64, r: i64, s: i64) -> i64 {
+    let sign = |a: i64, b: i64| -> i64 { if a == 0 || b == 0 { 0i64 } else if (a < 0) == (b < 0) { 1i64 } else { -1i64 } }
+    let (one, two) = (sign(p, q), sign(r, s))
+    if one != two { return if one > two { 1i64 } else { -1i64 } }
+    let a = std.u64.mul_wide(std.i64.abs(p).to_u64(), std.i64.abs(q).to_u64())
+    let b = std.u64.mul_wide(std.i64.abs(r).to_u64(), std.i64.abs(s).to_u64())
+    if a.hi == b.hi && a.lo == b.lo { 0i64 } else if a.hi > b.hi || a.hi == b.hi && a.lo > b.lo { one } else { -one }
+}
+/// p, already known to be on the line through a and b, lies between them.
+@inline @deterministic
+priv fn between(a: Cell, b: Cell, p: Cell) -> bool {
+    std.num.min(a.x, b.x) <= p.x && p.x <= std.num.max(a.x, b.x) && std.num.min(a.y, b.y) <= p.y && p.y <= std.num.max(a.y, b.y)
+}
+/// Two segments share a point, ends included.
+@deterministic
+priv fn touch(a: Cell, b: Cell, c: Cell, d: Cell) -> bool {
+    let (c1, d1, a1, b1) = (side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b))
+    (c1 * d1 < 0 && a1 * b1 < 0)
+        || (c1 == 0 && between(a, b, c))
+        || (d1 == 0 && between(a, b, d))
+        || (a1 == 0 && between(c, d, a))
+        || (b1 == 0 && between(c, d, b))
+}
+
+/// An edge of one of several rings.
+@derive(Copy, Eq)
+priv struct Spot {
+    ring: u64
+    index: u64
+}
+@derive(Copy)
+priv struct Side {
+    at: Spot
+    count: u64
+    from: Cell
+    to: Cell
+}
+/// The first two edges that meet anywhere but at a shared corner.
+priv fn crossing(rings: [Vec<Cell>]) -> Option<(Spot, Spot)> {
+    let edges: Vec<Side> = []
+    for ring in 0..rings.len() {
+        let count = rings[ring].len()
+        for index in 0..count { edges.push(Side { at: Spot { ring, index }, count, from: rings[ring][index], to: rings[ring][(index + 1) % count] }) }
+    }
+    let low = |e: Side| -> i64 { std.num.min(e.from.x, e.to.x) }
+    // Rings and edges are listed in order already, and equal ones keep it.
+    edges.sort_by(|e: Side, f: Side| -> Ordering { if low(e) < low(f) { .Less } else if low(e) > low(f) { .Greater } else { .Equal } })
+    let active: Vec<Side> = []
+    for e in edges {
+        let left = low(e)
+        active.retain(|f: Side| -> bool { std.num.max(f.from.x, f.to.x) >= left })
+        for f in active {
+            let next = |a: Side, b: Side| -> bool { a.at.ring == b.at.ring && (a.at.index + 1) % a.count == b.at.index }
+            let hit = if next(e, f) || next(f, e) {
+                // Neighbours share a corner. They cross only by folding back.
+                let (p, q, r) = if next(e, f) { (e.from, e.to, f.to) } else { (f.from, f.to, e.to) }
+                side(p, q, r) == 0 && (between(p, q, r) || between(q, r, p))
+            } else { touch(e.from, e.to, f.from, f.to) }
+            if hit {
+                let first = e.at.ring < f.at.ring || e.at.ring == f.at.ring && e.at.index < f.at.index
+                return .Some(if first { (e.at, f.at) } else { (f.at, e.at) })
+            }
+        }
+        active.push(e)
+    }
+    .None
+}
+
+priv fn edge(r: Ring, i: u64) -> str {
+    let at = |p: DVec2| -> str { "[${show(p.x)}, ${show(p.y)}]" }
+    "${at(r.at(i))} to ${at(r.at(i + 1))}"
+}
+
+/// Clean one outer ring, turn it counter-clockwise and reject what has no clear inside.
+priv fn checked(mut r: Ring, name: str) fails { kernel.Fault } {
+    for p in r.points {
+        if kernel.max(std.f64.abs(p.x), std.f64.abs(p.y)) > kernel.MAX_COORDINATE {
+            fail kernel.Fault.new("coordinate_range", "`$name` has a point more than ${kernel.short(kernel.MAX_COORDINATE)} m from the origin.")
+                .with_fix("Recipes use metres. For millimetres use `mm(12)`.")
+        }
+    }
+    let given = r.len()
+    r.simplify(1.0e-9)
+    if r.len() < 3 {
+        fail kernel.Fault.new("outline_too_few_points", "`$name` has $given points, and ${r.len()} once repeats and points along straight edges are dropped. It needs at least 3 corners.")
+            .with_fix("list the corners in order around the shape, without repeating the first")
+    }
+    if crossing([cells(r)]) is .Some((a, b)) {
+        fail kernel.Fault.new("outline_crosses", "`$name` crosses or touches itself where the edge ${edge(r, a.index)} meets the edge ${edge(r, b.index)}.")
+            .with_fix("list the corners in order around the shape. For overlapping pieces use a union of outlines")
+    }
+    let area = r.area()
+    if std.f64.abs(area) < 1.0e-12 {
+        fail kernel.Fault.new("outline_empty", "`$name` encloses no area.").with_fix("Recipes use metres. For millimetres use `mm(12)`.")
+    }
+    if area < 0.0 { r.reverse() }
+}
+
+priv fn polygon(points: [[f64; 2]], holes: [Vec<[f64; 2]>]) -> Region fails { kernel.Fault } {
+    let rings: Vec<Ring> = [read_ring("points", points)?]
+    for i in 0..holes.len() {
+        let r = read_ring("holes[$i]", holes[i].view_of())?
+        r.reverse()
+        rings.push(move r)
+    }
+    let name = |r: u64| -> str { if r == 0 { "points" } else { "holes[${r - 1}]" } }
+    let grid = [cells(r) for r in rings]
+    if crossing(grid.view_of()) is .Some((a, b)) {
+        fail kernel.Fault.new("holes_cross", "`${name(a.ring)}` and `${name(b.ring)}` meet where the edge ${edge(rings[a.ring], a.index)} touches the edge ${edge(rings[b.ring], b.index)}.")
+            .with_fix("keep holes inside the outline and apart from each other, or cut one outline from another")
+    }
+    for i in 1..rings.len() {
+        if !contains(rings[0], rings[i].points[0]) {
+            fail kernel.Fault.new("hole_outside", "`holes[${i - 1}]` lies outside `points`.")
+                .with_fix("hole corners use the same coordinates as the outline, so move them inside it")
+        }
+        for j in 1..rings.len() {
+            if j != i && contains(rings[j], rings[i].points[0]) {
+                fail kernel.Fault.new("holes_cross", "`holes[${i - 1}]` lies inside `holes[${j - 1}]`.")
+                    .with_fix("remove the inner hole, or make it a separate outline to keep an island")
+            }
+        }
+    }
+    Region { areas: [Area { rings: move rings }] }
+}
+priv fn read_ring(name: str, list: [[f64; 2]]) -> Ring fails { kernel.Fault } {
+    for p in list { finite(name, p)? }
+    let r = Ring.new([DVec2.from_array(p) for p in list])
+    checked(mut r, name)?
+    r
+}
+
+/// Even-odd test. The point must not lie on the ring.
+@deterministic
+priv fn contains(r: Ring, p: DVec2) -> bool {
+    let inside = false
+    for i in 0..r.len() {
+        let (a, b) = (r.at(i), r.at(i + 1))
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+    }
+    inside
+}
+
+/// Triangles of one polygon that keep all of its points.
+pub fn flat_polygon(move points: Vec<DVec2>) -> Vec<[u32; 3]> fails { kernel.Fault } {
+    let r = Ring.new(move points)
+    if crossing([cells(r)]) is .Some((a, b)) {
+        fail kernel.Fault.new("outline_crosses", "It crosses or touches itself where the edge after its corner ${a.index} meets the edge after its corner ${b.index}.")
+            .with_fix("list its corners in order around it")
+    }
+    triangulate(Area { rings: [move r] })?
+}

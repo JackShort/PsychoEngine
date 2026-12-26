@@ -1,0 +1,118 @@
+/// Solids with flat faces.
+namespace kernel.shapes
+
+priv const SIDE_NAMES: [str; 6] = ["left", "right", "bottom", "top", "front", "back"]
+priv const AXES: [DVec3; 3] = [DVec3.X, DVec3.Y, DVec3.Z]
+
+priv fn half_of(size: [f64; 3]) -> DVec3 fails { kernel.Fault } {
+    for i in 0u64..3u64 { kernel.profile.positive("size[$i]", size[i])? }
+    DVec3.from_array(size) * 0.5
+}
+priv fn six_sides() -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    for name in SIDE_NAMES { s.surface(flat(name)) }
+    s
+}
+
+/// A flat face, turned so that it looks along `out`.
+priv fn face(mut s: kernel.Solid, corners: [DVec3; 4], out: DVec3, surface: u32) {
+    let (a, b, c, d) = (corners[0], corners[1], corners[2], corners[3])
+    let turned: [DVec3; 4] = if DVec3.dot(DVec3.cross(c - a, d - b), out) > 0.0 { [a, b, c, d] } else { [d, c, b, a] }
+    let ids: [u32; 4] = [s.point(turned[0]), s.point(turned[1]), s.point(turned[2]), s.point(turned[3])]
+    quad(mut s, ids, surface)
+}
+
+priv fn cuboid(size: [f64; 3], round: f64, segments: Option<u32>) -> kernel.Solid fails { kernel.Fault } {
+    let half = half_of(size)?
+    let round = kernel.profile.slight("round", round)?
+    kernel.profile.count("segments", segments, 1, 64)?
+    let most = kernel.min_element(half)
+    if round > most * (1.0 + 1.0e-9) {
+        fail kernel.Fault.new("round_too_big", "`round` is ${show(round)}. The largest that fits is ${kernel.profile.show_most(most)}, half the shortest side.")
+            .with_fix("`round: ${kernel.profile.show_most(most)}`")
+    }
+    let r = kernel.min(round, most)
+    let flat = half - DVec3.splat(r)
+    let s = six_sides()
+    // Each side is a rectangle of the flat part.
+    for k in 0u64..3u64 {
+        let axis = AXES[k]
+        let (u, v) = (AXES[(k + 1) % 3] * flat, AXES[(k + 2) % 3] * flat)
+        for i in 0u64..2u64 {
+            let sign: f64 = if i == 0 { -1.0 } else { 1.0 }
+            let c = axis * half * sign
+            face(mut s, [c - u - v, c + u - v, c + u + v, c - u + v], axis * sign, (k * 2 + i).to_u32())
+        }
+    }
+    if r == 0.0 { return s }
+    let o = s.surface(kernel.Surface.new("round", .Bevel))
+    let m = (segments ?? (kernel.profile.circle_count(r, kernel.profile.TOLERANCE) / 4)).to_u64()
+    let sines: Vec<f64> = []
+    for i in 0..m + 1 { sines.push(if i == m { 1.0f64 } else { kernel.sin(1.5707963267948966 * i.to_f64() / m.to_f64()) }) }
+    // Even steps along the three edges of an eighth of a sphere, blended evenly inside. Exactly the
+    // arcs of the edges beside it.
+    for k in 0u64..8u64 {
+        let of = |bit: u64| -> f64 { if bit == 0 { -1.0f64 } else { 1.0f64 } }
+        let sign = DVec3.new(of(k & 1), of(k >> 1 & 1), of(k >> 2))
+        let at = |i: u64, j: u64| -> DVec3 { (flat + DVec3.normalize(DVec3.new(sines[i], sines[j], sines[m - i - j])) * r) * sign }
+        for i in 0..m {
+            for j in 0..m - i {
+                ball_piece(mut s, at(i, j), at(i + 1, j), at(i, j + 1), sign, o)
+                if i + j + 1 < m { ball_piece(mut s, at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), sign, o) }
+            }
+        }
+    }
+    let wide = DVec3.to_array(flat)
+    for k in 0u64..3u64 {
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3)
+        let ways: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+        for (a, b) in ways {
+            let at = |i: u64, end: f64| -> DVec3 {
+                let p: [f64; 3] = [0.0, 0.0, 0.0]
+                p[k] = wide[k] * end
+                p[u] = a * (wide[u] + sines[i] * r)
+                p[v] = b * (wide[v] + sines[m - i] * r)
+                DVec3.from_array(p)
+            }
+            let out: [f64; 3] = [0.0, 0.0, 0.0]
+            out[u] = a
+            out[v] = b
+            for i in 0..m {
+                let q: [DVec3; 4] = [at(i, -1.0), at(i, 1.0), at(i + 1, 1.0), at(i + 1, -1.0)]
+                // A box as short as its rounds has strips of no length.
+                if q[0] != q[1] { face(mut s, q, DVec3.from_array(out), o) }
+            }
+        }
+    }
+    s
+}
+priv fn ball_piece(mut s: kernel.Solid, a: DVec3, b: DVec3, c: DVec3, sign: DVec3, surface: u32) {
+    let up = DVec3.dot(DVec3.cross(b - a, c - a), sign) > 0.0
+    let (b, c) = if up { (b, c) } else { (c, b) }
+    let ids: [u32; 3] = [s.point(a), s.point(b), s.point(c)]
+    s.triangle(ids, surface)
+}
+
+/// `top` is the slope. There is no `front` when the lip is zero.
+priv fn wedge(size: [f64; 3], lip: f64) -> kernel.Solid fails { kernel.Fault } {
+    let h = half_of(size)?
+    kernel.profile.not_negative("lip", lip)?
+    if lip > size[1] {
+        fail kernel.Fault.new("lip_too_high", "`lip` is ${show(lip)} and the wedge is ${show(size[1])} high. The front edge can be at most that high.")
+            .with_fix("`lip: ${kernel.profile.show_most(size[1] * 0.25)}`, or 0 for a sharp edge")
+    }
+    let low = lip - h.y
+    let s = six_sides()
+    // The outline of one side, front to back.
+    let at = |x: f64| -> [DVec3; 4] { [DVec3.new(x, -h.y, -h.z), DVec3.new(x, -h.y, h.z), DVec3.new(x, h.y, h.z), DVec3.new(x, low, -h.z)] }
+    let (near, far) = (at(-h.x), at(h.x))
+    let (a, b, c, d) = (near[0], near[1], near[2], near[3])
+    let (e, f, g, i) = (far[0], far[1], far[2], far[3])
+    face(mut s, [a, b, c, d], -DVec3.X, 0)
+    face(mut s, [e, f, g, i], DVec3.X, 1)
+    face(mut s, [a, b, f, e], -DVec3.Y, 2)
+    face(mut s, [d, c, g, i], DVec3.Y, 3)
+    if lip > 0.0 { face(mut s, [a, d, i, e], -DVec3.Z, 4) }
+    face(mut s, [b, c, g, f], DVec3.Z, 5)
+    s
+}
