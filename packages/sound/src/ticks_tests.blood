@@ -1,0 +1,108 @@
+/// When ticks are heard, with batches that come late, all at once, or after a pause.
+namespace sound
+
+@derive(Copy)
+pub struct HeardTick {
+    pub tick: i64
+    pub now: f64
+    pub at: f64
+}
+
+/// Plays all ticks up to the one of each batch. Every `every`th of them has a sound.
+fn play_batches(mut clock: Ticks, batches: [(i64, f64)], every: i64) -> Vec<HeardTick> {
+    let heard = Vec.new<HeardTick>()
+    for i in 0u64..batches.len() {
+        let (tick, now) = batches[i]
+        let from = match clock.tick() { .Some(t) => t + 1i64, .None => tick }
+        let oldest: Option<i64> = .None
+        for t in from..(tick + 1i64) {
+            if oldest is .None && t % every == 0i64 { oldest = .Some(t) }
+        }
+        clock.batch(tick, oldest, now)
+        for t in from..(tick + 1i64) {
+            if t % every == 0i64 {
+                heard.push(HeardTick { tick: t, now, at: clock.time(t, now, true) ?? -1.0f64 })
+            }
+        }
+    }
+    heard
+}
+
+priv const NEVER: i64 = 1_000_000i64
+
+/// Frames of `every` ticks, each later by up to `late` seconds.
+fn batches_of(from: i64, count: i64, every: i64, late: f64) -> Vec<(i64, f64)> {
+    let out = Vec.new<(i64, f64)>()
+    for i in 0i64..count {
+        let tick = from + i * every
+        out.push((tick, tick.to_f64() / 60.0f64 + late * ((i * 7i64 % 11i64).to_f64() / 10.0f64)))
+    }
+    out
+}
+
+fn even(a: HeardTick, b: HeardTick) -> bool { std.f64.abs(b.at - a.at - (b.tick - a.tick).to_f64() / 60.0f64) < 1e-9f64 }
+
+test "ticks keep their distance however the batches come" {
+    let cases: [(i64, f64); 4] = [(1i64, 0.0f64), (1i64, 0.008f64), (2i64, 0.01f64), (3i64, 0.02f64)]
+    for c in 0u64..4u64 {
+        let (every, late) = cases[c]
+        let clock = Ticks.new()
+        let _ = play_batches(mut clock, batches_of(1i64, 90i64, every, late).view_of(), NEVER)
+        let heard = play_batches(mut clock, batches_of(1i64 + 90i64 * every, 120i64, every, late).view_of(), 1i64)
+        assert heard.len() >= 118u64
+        let least = 9.0f64
+        for i in 0u64..heard.len() {
+            assert heard[i].at >= heard[i].now + SOON - 1e-9f64
+            assert i == 0u64 || even(heard[i - 1u64], heard[i])
+            least = std.f64.min(least, heard[i].at - heard[i].now)
+        }
+        // The latest batch is just in time, so nobody waits for nothing.
+        assert least < SOON + 0.004f64 + 1e-6f64
+    }
+}
+
+test "a late batch moves as a whole and the wait shrinks again" {
+    let clock = Ticks.new()
+    let _ = play_batches(mut clock, batches_of(1i64, 90i64, 1i64, 0.002f64).view_of(), NEVER)
+    let before = play_batches(mut clock, batches_of(91i64, 30i64, 1i64, 0.002f64).view_of(), 10i64)
+    // Four ticks come together after a hang of 50 ms.
+    let hang: [(i64, f64); 1] = [(124i64, 124.0f64 / 60.0f64 + 0.002f64)]
+    let hung = play_batches(mut clock, hang, 1i64)
+    assert hung.len() == 4u64 && hung[0u64].at >= hung[0u64].now + SOON - 1e-9f64 && clock.grown == 1u64
+    for i in 1u64..4u64 { assert even(hung[i - 1u64], hung[i]) }
+    let after = play_batches(mut clock, batches_of(125i64, 400i64, 1i64, 0.002f64).view_of(), 10i64)
+    let wait = |h: HeardTick| -> f64 { h.at - h.tick.to_f64() / 60.0f64 }
+    assert std.f64.abs(wait(after[after.len() - 1u64]) - wait(before[2u64])) < 0.004f64 + 1e-6f64
+    // Never closer together by more than a sixteenth
+    for i in 1u64..after.len() {
+        let ticks = after[i].tick - after[i - 1u64].tick
+        assert after[i].at - after[i - 1u64].at > ticks.to_f64() / 60.0f64 * 0.937f64
+    }
+}
+
+test "the clock follows another speed, a pause and a jump" {
+    let rates: [f64; 2] = [0.25f64, 4.0f64]
+    for r in 0u64..2u64 {
+        let clock = Ticks.new()
+        let batches = Vec.new<(i64, f64)>()
+        for i in 0i64..200i64 { batches.push((i + 1i64, i.to_f64() / 60.0f64 / rates[r])) }
+        let heard = play_batches(mut clock, batches.view_of(), 1i64)
+        for i in 0u64..heard.len() {
+            assert heard[i].at >= heard[i].now + SOON - 1e-9f64 && heard[i].at < heard[i].now + 0.3f64
+        }
+    }
+    let clock = Ticks.new()
+    let _ = play_batches(mut clock, batches_of(1i64, 60i64, 1i64, 0.0f64).view_of(), 1i64)
+    // The game stands still for three seconds and then goes on.
+    clock.batch(60i64, .None, 3.0f64)
+    let next: [(i64, f64); 1] = [(61i64, 4.0f64)]
+    let on = play_batches(mut clock, next, 1i64)
+    assert on[0u64].at >= 4.0f64 + SOON - 1e-9f64 && on[0u64].at < 4.02f64
+    // Back to an earlier tick, and far ahead
+    let places: [i64; 2] = [10i64, 5000i64]
+    for i in 0u64..2u64 {
+        clock.batch(places[i], .Some(places[i]), 5.0f64)
+        let at = clock.time(places[i], 5.0f64, true) ?? 0.0f64
+        assert at >= 5.002f64 && at < 5.02f64
+    }
+}

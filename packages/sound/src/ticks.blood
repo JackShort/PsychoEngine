@@ -1,0 +1,137 @@
+/// When the sounds of a tick are heard. A game steps on the frames that it draws, and the mix goes on
+/// by the periods of the device, so a batch of ticks reaches the mix sooner or later by many
+/// milliseconds. Every tick keeps its distance to the next, and all of them wait about as long as the
+/// latest batch of the last two seconds needed (`crates/desktop/src/audio/ticks.rs` on `main`).
+namespace sound
+
+/// The least time from now to a sound. The mix may start another part while the game prepares its batch.
+pub const SOON: f64 = 0.003f64
+/// How long a late batch is remembered.
+priv const MEMORY: f64 = 2.0f64
+/// What the first batches are allowed on top, before anything is known.
+priv const GUESS: f64 = 0.012f64
+priv const KNOWN: f64 = 0.25f64
+/// Ticks without a new sound after which the wait may shrink, by a sixteenth of the time that passes.
+/// That moves no sound audibly against the last one.
+priv const SILENT: i64 = 6i64
+priv const SHRINK: f64 = 0.0625f64
+/// A wait only this much too long stays as it is.
+priv const ROOM_LEFT: f64 = 0.004f64
+/// More than this comes from another speed of the game, not from a late batch.
+priv const FAR: f64 = 0.25f64
+/// Ticks that an event may lie behind its batch.
+priv const OLD: i64 = 12i64
+/// More ticks at once are a jump.
+priv const JUMP: i64 = 30i64
+
+@derive(Copy)
+priv struct Need {
+    came: f64
+    /// The earliest base that the batch allows.
+    base: f64
+}
+
+pub struct Ticks {
+    /// When tick zero would sound, in the seconds of the mix.
+    base: Option<f64>
+    /// What recent batches need, where no later batch needs a later base.
+    needs: Vec<Need>
+    first: f64
+    /// The tick and the need of the last batch.
+    last: Option<(i64, f64)>
+    /// The last tick with a new sound.
+    sounded: i64
+    /// How often a batch came too late for the wait at the time.
+    pub grown: u64
+}
+
+pub fn Ticks.new() -> Ticks {
+    Ticks { base: .None, needs: Vec.new<Need>(), first: 0.0f64, last: .None, sounded: 0i64, grown: 0u64 }
+}
+
+/// The game went somewhere else.
+pub fn Ticks.reset(mut t: Ticks) {
+    t.base = .None
+    t.needs.clear()
+    t.first = 0.0f64
+    t.last = .None
+    t.sounded = 0i64
+}
+
+priv fn Ticks.remember(mut t: Ticks, now: f64, need: f64) {
+    while !t.needs.is_empty() && t.needs[t.needs.len() - 1u64].base <= need { t.needs.truncate(t.needs.len() - 1u64) }
+    t.needs.push(Need { came: now, base: need })
+    let old = 0u64
+    while old < t.needs.len() && t.needs[old].came < now - MEMORY { old += 1u64 }
+    if old > 0u64 {
+        for i in old..t.needs.len() {
+            let row = t.needs[i]
+            t.needs[i - old] = row
+        }
+        t.needs.truncate(t.needs.len() - old)
+    }
+}
+
+/// The game has reached `tick`. `oldest` is the first tick of its events.
+pub fn Ticks.batch(mut t: Ticks, tick: i64, oldest: Option<i64>, now: f64) {
+    if tick < 0i64 { return }
+    if t.last is .Some(l) && (tick < l.0 || tick > l.0 + JUMP) { t.reset() }
+    let before: Option<i64> = match t.last { .Some(l) => .Some(l.0), .None => .None }
+    // A game that stands still says nothing about how late it is.
+    if before is .Some(b) && b == tick && oldest is .None { return }
+    let from = oldest ?? tick
+    let next = match before { .Some(b) => b + 1i64, .None => tick }
+    if next < from { from = next }
+    if from < tick - OLD { from = tick - OLD }
+    if from > tick { from = tick }
+    let need = now + SOON - from.to_f64() / 60.0f64
+    if before is .None { t.first = now }
+    t.last = .Some((tick, need))
+    t.remember(now, need)
+    let .Some(base) = t.base else { return }
+    if base - need > FAR {
+        t.reset()
+        t.first = now
+        t.last = .Some((tick, need))
+        t.remember(now, need)
+        return
+    }
+    // A hang leaves a long wait. It ends even if the sounds since leave no pause.
+    let excess = base - t.wanted(now) - ROOM_LEFT
+    if tick - t.sounded >= SILENT || excess > 0.05f64 {
+        let passed = tick - (before ?? tick)
+        let most = passed.to_f64() / 60.0f64 * SHRINK
+        t.base = .Some(base - std.f64.clamp(excess, 0.0f64, most))
+    }
+}
+
+priv fn Ticks.wanted(t: Ticks, now: f64) -> f64 {
+    let peak = if t.needs.is_empty() { 0.0f64 } else { t.needs[0u64].base }
+    if now - t.first < KNOWN { peak + GUESS } else { peak }
+}
+
+/// The tick of the last batch.
+pub fn Ticks.tick(t: Ticks) -> Option<i64> { match t.last { .Some(l) => .Some(l.0), .None => .None } }
+
+/// When something of `tick` is heard, in the seconds of the mix. `starts` if it is a new sound. All of
+/// a batch waits together when it came too late.
+pub fn Ticks.time(mut t: Ticks, tick: i64, now: f64, starts: bool) -> Option<f64> {
+    let .Some(l) = t.last else { return .None }
+    let base = t.base ?? l.1
+    if t.base is .None || base < l.1 {
+        if t.base is .Some(_) { t.grown += 1u64 }
+        // The needs hold this batch already.
+        base = t.wanted(now)
+    }
+    t.base = .Some(base)
+    let sounding = if tick < l.0 { tick } else { l.0 }
+    if starts && sounding > t.sounded { t.sounded = sounding }
+    .Some(base + tick.to_f64() / 60.0f64)
+}
+
+/// How long the next tick waits from now on, in seconds.
+pub fn Ticks.wait(t: Ticks, now: f64) -> Option<f64> {
+    let .Some(base) = t.base else { return .None }
+    let .Some(l) = t.last else { return .None }
+    .Some(base + (l.0 + 1i64).to_f64() / 60.0f64 - now)
+}
