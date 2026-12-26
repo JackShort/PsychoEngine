@@ -1,0 +1,253 @@
+/// Keys that aim a bone, turn its front to a place, or reach a place with it.
+///
+/// A turn is relative to the parent, so bones are solved from the root outward and each reads where
+/// the ones before it are at that moment. Between two such keys the place itself moves in a straight
+/// line, and the bones are solved again often enough to follow it. A foot stays where it is put while
+/// the hips above it move.
+namespace kernel.eval
+
+/// How often a moving goal is solved again, per second.
+priv const RATE: f64 = 30.0
+/// Solved turns this close to a plain turn between two keys are left out, in degrees.
+priv const CLOSE: f64 = 0.2
+
+pub fn has_goals(clip: recipe.DocClip) -> bool {
+    for t in clip.tracks { for k in t.keys { if has_goal(k) { return true } } }
+    false
+}
+pub fn has_goal(k: recipe.DocPoseKey) -> bool { k.aim is .Some(_) || k.look is .Some(_) || k.reach is .Some(_) || k.pole is .Some(_) || k.roll is .Some(_) }
+
+@derive(Copy)
+priv enum Act {
+    Turn(kernel.Quat)
+    Goal(kernel.motion.Goal)
+}
+@derive(Copy)
+priv struct Stage {
+    time: f64
+    act: Act
+    ease: Ease
+}
+/// One moment of a bone: the turn of its parent, if a reach sets it, and its own.
+@derive(Copy)
+priv struct Solved {
+    time: f64
+    first: Option<kernel.Quat>
+    own: kernel.Quat
+    ease: Ease
+}
+/// The bone that goals turn, and what is known when they are solved.
+priv struct Puppet {
+    bones: Vec<kernel.Bone>
+    /// The finished tracks of the bones before it.
+    done: std.BTreeMap<u64, kernel.Track>
+    clip: recipe.DocClip
+    /// The bone whose surroundings carry the goal, and its keys.
+    bone: u64
+    keys: Option<recipe.DocTrack>
+    /// The bone below it that reaches, and the turns that this one has by itself.
+    lower: Option<u64>
+    turns: Vec<Turned>
+}
+
+/// Every track of a clip with goals. Tracks for parents that only a reach moves come last.
+priv fn goal_tracks(clip: recipe.DocClip, parts: [kernel.Part], bones: [kernel.Bone]) -> Vec<kernel.Track> fails { kernel.Fault } {
+    let own = std.BTreeMap.new<u64, recipe.DocTrack>()
+    let plans = std.BTreeMap.new<u64, Vec<Stage>>()
+    // The tracks of parts in their order, and nothing where a bone's goes.
+    let out: Vec<Option<kernel.Track>> = []
+    for t in clip.tracks {
+        let target = match try target_of(clip, t, parts, bones) { .Ok(x) => x, .Err(e) => { fail e.clone().with_part(t.part) } }
+        if target is .Bone(i) {
+            own.insert(i, t.clone())
+            let made = try plan_of(clip, t)
+            match move made { .Ok(plan) => { plans.insert(i, plan) }, .Err(e) => { fail e.clone().with_part(t.part) } }
+            out.push(.None)
+            continue
+        }
+        for k in t.keys {
+            if has_goal(k) {
+                fail kernel.Fault.new("bone_goal", "Clip `${clip.name}` aims `${t.part}`, which is a part. Only bones can aim, look and reach.")
+                    .with_fix("Use the joint's value, or `rotate`.").with_part(t.part)
+            }
+        }
+        let made = try track_of(clip, t, parts, bones, .None)
+        match move made { .Ok(track) => out.push(.Some(track)), .Err(e) => { fail e.clone().with_part(t.part) } }
+    }
+    let p = Puppet { bones: [b.clone() for b in bones], done: std.BTreeMap.new<u64, kernel.Track>(), clip: clip.clone(), bone: 0, keys: .None, lower: .None, turns: [] }
+    let solved = std.BTreeMap.new<u64, Vec<Turned>>()
+    for i in 0..bones.len() {
+        p.bone = i
+        p.keys = own.get_cloned(i)
+        p.lower = .None
+        let made = try bone_track(mut p, i, plans, mut solved, parts)
+        match move made { .Ok(track) => { if track is .Some(t) { p.done.insert(i, t.clone()) } }, .Err(e) => { fail e.clone().with_part(bones[i].name) } }
+    }
+    let result: Vec<kernel.Track> = []
+    for n in 0..out.len() {
+        if out[n] is .Some(t) { result.push(t.clone()); continue }
+        let .Some(b) = bone_named(bones, clip.tracks[n].part) else { continue }
+        if p.done.get_cloned(b) is .Some(t) {
+            result.push(t)
+            p.done.remove(b)
+        }
+    }
+    for (_, t) in p.done.entries_cloned() { result.push(t.clone()) }
+    result
+}
+/// The track of one bone, if anything moves it.
+priv fn bone_track(mut p: Puppet, i: u64, plans: std.BTreeMap<u64, Vec<Stage>>, mut solved: std.BTreeMap<u64, Vec<Turned>>, parts: [kernel.Part]) -> Option<kernel.Track> fails { kernel.Fault } {
+    let turns: Option<Vec<Turned>> = solved.get_cloned(i)
+    let plan: Vec<Stage> = plans.get_cloned(i) ?? []
+    if turns is .None && !plan.is_empty() { turns = .Some([Turned { time: s.time, turn: s.own, ease: s.ease } for s in solve(plan, p)?]) }
+    let count = 0u64
+    for (k, below) in plans.entries_cloned() {
+        if p.bones[k].parent != .Some(i) { continue }
+        let reaching = for s in below { if s.act.reaches() { break true } } else { false }
+        if !reaching { continue }
+        let name = p.bones[k].name.clone()
+        if count > 0 || clashes(plan, below) { fail kernel.motion.taken(p.bones[i], p.bones[k]).with_part(name) }
+        count += 1
+        p.lower = .Some(k)
+        p.turns = turns.clone() ?? []
+        let both = match try solve(below, p) { .Ok(list) => list.clone(), .Err(e) => { fail e.clone().with_part(name) } }
+        let alone = turns is .None
+        let mine = turns.clone() ?? []
+        for s in both {
+            let first = s.first
+            if first is .None && alone { first = .Some(kernel.Quat.IDENTITY) }
+            if first is .Some(q) { mine.push(Turned { time: s.time, turn: q, ease: s.ease }) }
+        }
+        mine.sort_by(|a: Turned, b: Turned| -> Ordering { kernel.motion.by_size(a.time, b.time) })
+        turns = .Some(mine)
+        solved.insert(k, [Turned { time: s.time, turn: s.own, ease: s.ease } for s in both])
+    }
+    if p.keys is .Some(t) { return .Some(track_of(p.clip, t, parts, p.bones, turns)?) }
+    let .Some(list) = turns else { return .None }
+    let none = |unit: Unit| -> Channel { Channel { unit, keys: [] } }
+    .Some(finished(p.clip, p.bones[i].name, kernel.Target.Bone(i), parts, p.bones, [none(.Metres), none(.Metres), none(.Metres), none(.Metres)], list)?)
+}
+
+priv fn Act.reaches(a: Act) -> bool { if a is .Goal(g) { g is .Reach { .. } } else { false } }
+/// The turning keys of a track. A goal holds from the start and to the end of the clip.
+priv fn plan_of(clip: recipe.DocClip, t: recipe.DocTrack) -> Vec<Stage> fails { kernel.Fault } {
+    let out: Vec<Stage> = []
+    for k in ordered(clip, t)? {
+        let goal = kernel.motion.Fields { aim: k.key.aim, look: k.key.look, reach: k.key.reach, pole: k.key.pole, roll: k.key.roll }.goal()?
+        if goal is .Some(g) {
+            if k.key.rotate is .Some(_) {
+                fail kernel.Fault.new("bone_goal", "The key for `${t.part}` at ${kernel.short(k.time)} s both turns the bone and gives it a goal.").with_fix("Leave out `rotate`.")
+            }
+            out.push(Stage { time: k.time, act: .Goal(g), ease: k.ease })
+        } else if k.key.rotate is .Some(degrees) { out.push(Stage { time: k.time, act: .Turn(kernel.motion.bent(degrees)), ease: k.ease }) }
+    }
+    if out.is_empty() { return out }
+    let (first, last) = (out[0], out[out.len() - 1])
+    if last.time < clip.seconds && (clip.looping || last.act is .Goal(_)) { out.push(Stage { time: clip.seconds, act: if clip.looping { first.act } else { last.act }, ease: .Linear }) }
+    if first.time > 0.0 && first.act is .Goal(_) {
+        let whole: Vec<Stage> = [Stage { time: 0.0, act: first.act, ease: .Linear }]
+        for s in out { whole.push(s) }
+        out = whole
+    }
+    out
+}
+/// Whether the parent turns by itself while a reach of its child turns it.
+priv fn clashes(parent: [Stage], child: [Stage]) -> bool {
+    for p in parent {
+        if p.act.reaches() { return true }
+        for c in child { if c.act.reaches() && std.f64.abs(p.time - c.time) < NEAR { return true } }
+        for k in 1..child.len() {
+            if child[k - 1].act.reaches() && child[k].act.reaches() && p.time > child[k - 1].time && p.time < child[k].time { return true }
+        }
+    }
+    false
+}
+
+/// What a goal turns at a moment: the bone that carries a reach, and the bone itself.
+priv fn Puppet.meet(p: Puppet, time: f64, to: kernel.motion.Goal, strict: bool) -> (Option<kernel.Quat>, kernel.Quat) fails { kernel.Fault } {
+    let bone = p.bones[p.bone]
+    let above = if bone.parent is .Some(up) { p.place(up, time) } else { kernel.Affine.IDENTITY }
+    let offset = from_parent(p.bones, p.bone)
+    // How far its own `move` keys have carried it.
+    if p.keys is .Some(t) { offset = offset + (channel_at(moves_alone(p.clip, t)?, time) ?? DVec3.ZERO) }
+    let held = kernel.motion.Held.by(above, offset)
+    let .Some(k) = p.lower else {
+        return match to {
+            .Aim { at, roll } => (Option.None, kernel.motion.aim(bone, at, roll, held))
+            .Look(at) => (Option.None, kernel.motion.look(at, held))
+            .Reach { .. } => { fail kernel.motion.alone(bone) }
+        }
+    }
+    let lower = p.bones[k]
+    if to is .Reach { to: place, pole, roll } {
+        let both = kernel.motion.reach(bone, lower, place, pole, held, strict)?
+        return (.Some(both[0]), both[1].mul(kernel.motion.rolled(DVec3.normalize(lower.tail - lower.head), roll)))
+    }
+    // The parent's own keys decide where it is by then.
+    let turn = turn_at(p.turns, time) ?? kernel.Quat.IDENTITY
+    let below = kernel.motion.Held.by(above.mul(kernel.Affine.from_rotation_translation(turn, offset)), lower.head - bone.head)
+    match to {
+        .Aim { at, roll } => (Option.None, kernel.motion.aim(lower, at, roll, below))
+        .Look(at) => (Option.None, kernel.motion.look(at, below))
+        .Reach { .. } => (Option.None, kernel.Quat.IDENTITY)
+    }
+}
+priv fn Puppet.solved(p: Puppet, s: Stage, strict: bool) -> Solved fails { kernel.Fault } {
+    match s.act {
+        .Turn(q) => Solved { time: s.time, first: .None, own: q, ease: s.ease }
+        .Goal(g) => {
+            let (first, own) = p.meet(s.time, g, strict)?
+            Solved { time: s.time, first, own, ease: s.ease }
+        }
+    }
+}
+/// Where a bone is in the model at a moment.
+priv fn Puppet.place(p: Puppet, i: u64, time: f64) -> kernel.Affine {
+    let above = if p.bones[i].parent is .Some(up) { p.place(up, time) } else { kernel.Affine.IDENTITY }
+    above.mul(if p.done.get_view(i) is .Some(t) { t.at(time) } else { kernel.Affine.from_translation(from_parent(p.bones, i)) })
+}
+
+priv fn solve(plan: [Stage], p: Puppet) -> Vec<Solved> fails { kernel.Fault } {
+    let out: Vec<Solved> = []
+    for j in 0..plan.len() {
+        let s = plan[j]
+        let from = p.solved(s, true)?
+        if j + 1 == plan.len() { out.push(from); break }
+        let next = plan[j + 1]
+        let to = p.solved(Stage { time: next.time, act: next.act, ease: .Linear }, true)?
+        let n = kernel.clamp(std.f64.ceil((next.time - s.time) * RATE), 1.0, 3600.0).to_u64()
+        let between: Vec<Solved> = []
+        let curved = false
+        if s.ease != .Step { if s.act is .Goal(a) { if next.act is .Goal(b) {
+            for i in 1..n {
+                let x = i.to_f64() / n.to_f64()
+                let y = eased(s.ease, x)
+                let .Some(goal) = mixed_goal(a, b, y) else { break }
+                let made = p.solved(Stage { time: s.time + (next.time - s.time) * x, act: .Goal(goal), ease: .Linear }, false)?
+                if strays(from.own, to.own, y, made.own) { curved = true }
+                if from.first is .Some(q) { if to.first is .Some(r) { if made.first is .Some(m) { if strays(q, r, y, m) { curved = true } } } }
+                between.push(made)
+            }
+        } } }
+        if curved { from.ease = .Linear }
+        out.push(from)
+        if curved { for m in between { out.push(m) } }
+    }
+    out
+}
+@deterministic
+priv fn strays(a: kernel.Quat, b: kernel.Quat, x: f64, c: kernel.Quat) -> bool { kernel.degrees(kernel.slerp(a, b, x).angle_between(c)) > CLOSE }
+/// A goal between two of one kind.
+@deterministic
+priv fn mixed_goal(a: kernel.motion.Goal, b: kernel.motion.Goal, x: f64) -> Option<kernel.motion.Goal> {
+    match (a, b) {
+        (.Aim { at: p, roll: r }, .Aim { at: q, roll: s }) => .Some(kernel.motion.Goal.Aim { at: kernel.lerp(p, q, x), roll: r + (s - r) * x })
+        (.Look(p), .Look(q)) => .Some(kernel.motion.Goal.Look(kernel.lerp(p, q, x)))
+        (.Reach { to: p, pole: m, roll: r }, .Reach { to: q, pole: n, roll: s }) => {
+            let pole = if m is .Some(_) { m } else { n }
+            if m is .Some(from) { if n is .Some(to) { pole = .Some(kernel.lerp(kernel.unit_or_zero(from), kernel.unit_or_zero(to), x)) } }
+            .Some(kernel.motion.Goal.Reach { to: kernel.lerp(p, q, x), pole, roll: r + (s - r) * x })
+        }
+        _ => .None
+    }
+}

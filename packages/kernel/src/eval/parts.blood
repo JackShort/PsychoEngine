@@ -1,0 +1,251 @@
+/// Parts, their place in the tree, and digests of what shaped them.
+namespace kernel.eval
+
+/// What a part may weigh, in kilograms.
+priv const LIGHTEST: f64 = 0.001
+priv const HEAVIEST: f64 = 1.0e6
+
+pub fn parts_of(doc: recipe.Doc, places: [u64], hashes: [[u8; 32]], mut cache: Cache) -> Vec<kernel.Part> fails { kernel.Fault } {
+    let order = in_tree(doc)?
+    let out: Vec<kernel.Part> = Vec.with_capacity(order.len())
+    // Where each part's origin is in model space.
+    let origins: Vec<DVec3> = Vec.with_capacity(order.len())
+    for (index, parent) in order {
+        let p = doc.parts[index]
+        let above = if parent is .Some(i) { origins[i] } else { DVec3.ZERO }
+        let inherited: Option<u32> = if parent is .Some(i) { out[i].material } else { .None }
+        let made = try one_part(doc, p, places, hashes, mut cache, above, inherited)
+        let (part, origin) = match move made { .Ok(done) => done, .Err(e) => { fail about(doc, index, e) } }
+        part.parent = parent
+        if p.reach is .Some(r) { if kernel.part_named(out, r.on) is .Some(to) {
+            let far = match try anchored(r.to, p.node, places, cache.shapes) { .Ok(f) => f.point, .Err(e) => { fail about(doc, index, e) } }
+            part.reach = .Some(kernel.motion.Reach { from: part.origin, to, at: far - origins[to], way: far - origin, run: .None })
+        } }
+        out.push(move part)
+        origins.push(origin)
+    }
+    out
+}
+priv fn about(doc: recipe.Doc, index: u64, e: kernel.Fault) -> kernel.Fault { e.clone().with_part(doc.parts[index].name).with_line(line_of(doc, doc.parts[index].node)) }
+/// The place of the part with this name in the document.
+priv fn listed_part(doc: recipe.Doc, name: str) -> Option<u64> {
+    for i in 0..doc.parts.len() { if doc.parts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Places in the document with parents first, and each one's parent in the new order. Otherwise the
+/// document's own order stays.
+priv fn in_tree(doc: recipe.Doc) -> Vec<(u64, Option<u64>)> fails { kernel.Fault } {
+    let parents: Vec<Option<u64>> = []
+    let faces: Vec<Option<u64>> = []
+    for i in 0..doc.parts.len() {
+        let p = doc.parts[i]
+        let face: Option<u64> = .None
+        if p.reach is .Some(r) {
+            face = listed_part(doc, r.on)
+            if face is .None || p.parent is .None {
+                fail about(doc, i, unknown_part(doc, if p.parent is .Some(_) { r.on.clone() } else { "" }, "Part `${p.name}` reaches to"))
+            }
+        }
+        faces.push(face)
+        let parent: Option<u64> = .None
+        if p.parent is .Some(name) {
+            parent = listed_part(doc, name)
+            if parent is .None { fail about(doc, i, unknown_part(doc, name, "Part `${p.name}` is attached to")) }
+        }
+        parents.push(parent)
+        for name in p.touches {
+            if listed_part(doc, name) is .None {
+                let what = if p.parent == .Some(name.clone()) { "is attached to" } else { "is allowed to touch" }
+                fail about(doc, i, unknown_part(doc, name, "Part `${p.name}` $what"))
+            }
+        }
+    }
+    let place: Vec<Option<u64>> = [Option.None for _ in doc.parts]
+    let out: Vec<(u64, Option<u64>)> = []
+    for i in 0..doc.parts.len() {
+        // Down to what each part waits for: its parent, and what it faces.
+        let row: Vec<u64> = [i]
+        while !row.is_empty() {
+            let k = row[row.len() - 1]
+            let next = waits(parents[k], faces[k], place)
+            if place[k] is .Some(_) { next = .None }
+            let .Some(w) = next else {
+                row.truncate(row.len() - 1)
+                if place[k] is .None {
+                    place[k] = .Some(out.len())
+                    out.push((k, if parents[k] is .Some(up) { place[up] } else { .None }))
+                }
+                continue
+            }
+            for start in 0..row.len() { if row[start] == w { fail circle(doc, row[start..row.len()], w, faces) } }
+            row.push(w)
+        }
+    }
+    out
+}
+priv fn waits(parent: Option<u64>, face: Option<u64>, place: [Option<u64>]) -> Option<u64> {
+    if parent is .Some(w) { if place[w] is .None { return .Some(w) } }
+    if face is .Some(w) { if place[w] is .None { return .Some(w) } }
+    .None
+}
+priv fn circle(doc: recipe.Doc, row: [u64], next: u64, faces: [Option<u64>]) -> kernel.Fault {
+    let names = ["`${doc.parts[c].name}`" for c in row]
+    names.push("`${doc.parts[next].name}`")
+    let list = std.text.join(names, " to ")
+    for c in row {
+        if faces[c] is .Some(_) {
+            return about(doc, c, kernel.Fault.new("reach_cycle", "These parts wait for each other to know where they are: $list.")
+                .with_fix("Let `${doc.parts[c].name}` reach between places on parts that do not hang on it or reach for it."))
+        }
+    }
+    about(doc, next, kernel.Fault.new("parent_cycle", "Parts are attached in a circle: $list.").with_fix("Remove the parent of `${doc.parts[next].name}`."))
+}
+
+/// An anchor that names no shape means the part's own.
+priv fn anchored(a: recipe.Anchor, own: u32, places: [u64], shapes: [kernel.Shape]) -> kernel.Frame fails { kernel.Fault } {
+    let frame = kernel.place.frame(a, .Some(shapes[places[(a.of ?? own).to_u64()]]))?
+    if a.home is .Some(h) { frame.moved(kernel.place.since_home(shapes[places[h.to_u64()]])?) } else { frame }
+}
+
+priv fn one_part(doc: recipe.Doc, p: recipe.DocPart, places: [u64], hashes: [[u8; 32]], mut cache: Cache, above: DVec3, inherited: Option<u32>) -> (kernel.Part, DVec3) fails { kernel.Fault } {
+    if p.material is .Some(m) { if m.to_u64() >= doc.materials.len() { fail unknown_material(doc, m) } }
+    if p.mass is .Some(m) {
+        if !(m >= LIGHTEST && m <= HEAVIEST) { fail kernel.Fault.new("part_mass", "A mass of ${kernel.short(m)} kg is not possible. It goes from ${kernel.short(LIGHTEST)} to ${kernel.short(HEAVIEST)}.").with_fix("mass: 12") }
+    }
+    let origin = above
+    let joint: Option<kernel.Joint> = .None
+    if p.joint is .Some(j) {
+        origin = anchored(j.pivot, p.node, places, cache.shapes)?.point
+        let made = joint_of(j)?
+        if j.pivot.home is .Some(home) {
+            // Through a frame, which clears the dust of quarter turns.
+            made.axis = kernel.Frame.new(DVec3.ZERO, kernel.place.since_home(cache.shapes[places[home.to_u64()]])?.vector(made.axis)).normal
+        }
+        joint = .Some(made)
+    } else if p.reach is .Some(r) { origin = anchored(r.from, p.node, places, cache.shapes)?.point }
+    let sockets: Vec<kernel.Socket> = []
+    for s in p.sockets {
+        let used = for o in sockets { if o.name == s.name { break true } } else { false }
+        if s.name.is_empty() || used {
+            fail kernel.Fault.new("socket_name", "Every socket on a part needs its own name. `${s.name}` is empty or used twice.").with_fix("`${if s.name.is_empty() { "socket" } else { s.name.clone() }}_2`")
+        }
+        let frame = anchored(s.anchor, p.node, places, cache.shapes)?.stand()
+        frame.translation = frame.translation - origin
+        sockets.push(kernel.Socket { name: s.name.clone(), frame, accepts: s.accepts.clone() })
+    }
+    let decals: Vec<kernel.Decal> = []
+    for d in p.decals {
+        let frame = anchored(d.anchor, p.node, places, cache.shapes)?
+        frame.point = frame.point + (frame.u * d.offset[0] + frame.v * d.offset[1] - origin)
+        let turn = kernel.radians(d.angle)
+        let (sine, cosine) = (kernel.sin(turn), kernel.cos(turn))
+        let (u, v) = (frame.u, frame.v)
+        frame.u = u * cosine + v * sine
+        frame.v = v * cosine - u * sine
+        decals.push(kernel.Decal { frame, look: d.clone() })
+    }
+    let colliders = [kernel.Collider { kind: c.kind, solid: if c.node is .Some(n) { .Some(moved_solid(cache.shapes[places[n.to_u64()]].solid, origin)) } else { .None } } for c in p.colliders]
+    if !p.coats.is_empty() { fail kernel.Fault.new("not_ported", "Coats are not part of this version yet.") }
+    let part = kernel.Part {
+        name: p.name.clone()
+        parent: .None
+        origin: origin - above
+        solid: moved_solid(cache.shapes[places[p.node.to_u64()]].solid, origin)
+        material: if p.material is .Some(_) { p.material } else { inherited }
+        joint
+        reach: .None
+        sockets
+        decals
+        colliders
+        touches: p.touches.clone()
+        mass: p.mass
+        digest: ""
+    }
+    part.digest = part_digest(doc, p, part, places, hashes, mut cache, origin)
+    (part, origin)
+}
+
+/// A solid relative to an origin.
+priv fn moved_solid(s: kernel.Solid, origin: DVec3) -> kernel.Solid {
+    let out = s.clone()
+    out.transform(kernel.Affine.from_translation(-origin))
+    out
+}
+priv fn geometry(places: [u64], hashes: [[u8; 32]], mut cache: Cache, node: u32) -> [u8; 32] { cache.digest(hashes[node.to_u64()], places[node.to_u64()]) }
+
+/// Covers the part's shape, origin, materials, joint, sockets and colliders in model space. The
+/// parent, the name and the numbers of materials are left out, so a part keeps its digest when only
+/// something else moved. A part without a joint shares the origin of the part it is fixed to, so moving
+/// that pivot does change it, because its vertices really are different.
+priv fn part_digest(doc: recipe.Doc, p: recipe.DocPart, part: kernel.Part, places: [u64], hashes: [[u8; 32]], mut cache: Cache, origin: DVec3) -> str {
+    let ink = Ink.new("modeler part digest")
+    ink.bytes(geometry(places, hashes, mut cache, p.node))
+    ink.point(origin)
+    paint_ink(mut ink, doc, part.material)
+    for s in part.solid.surfaces {
+        paint_ink(mut ink, doc, s.material)
+        if s.grain is .Some(way) {
+            ink.text("grain")
+            ink.point(way)
+        }
+    }
+    if part.joint is .Some(j) {
+        ink.byte(match j.kind { .Hinge => 1u8, .Slider => 2u8, .Spin => 3u8, .Ball => 4u8, .Screw => 5u8 })
+        ink.point(j.axis)
+        if j.limits is .Some(l) { for x in l { ink.number(x) } } else { ink.count(0) }
+        if j.pitch != 0.0 { ink.number(j.pitch) }
+        ink.json(j.physics)
+    } else { ink.count(0) }
+    ink.count(part.sockets.len())
+    for s in part.sockets {
+        ink.text(s.name)
+        for v in [s.frame.matrix.x_axis, s.frame.matrix.y_axis, s.frame.matrix.z_axis, s.frame.translation] { ink.point(v) }
+        ink.count(s.accepts.len())
+        for a in s.accepts { ink.text(a) }
+    }
+    ink.count(p.colliders.len())
+    for c in p.colliders {
+        ink.byte(match c.kind { .Auto => 0u8, .Box => 1u8, .Sphere => 2u8, .Capsule => 3u8, .Hull => 4u8, .Hulls => 5u8, .None => 6u8 })
+        ink.byte(if c.node is .Some(_) { 1 } else { 0 })
+        if c.node is .Some(n) { ink.bytes(geometry(places, hashes, mut cache, n)) }
+    }
+    for d in part.decals {
+        for v in [d.frame.point, d.frame.u, d.frame.v] { ink.point(v) }
+        // The frame says where. The anchor's node number changes with the recipe.
+        let look = d.look.clone()
+        look.anchor = recipe.Anchor.at_face(.None, "")
+        ink.json(look)
+    }
+    if part.mass is .Some(m) {
+        ink.text("mass")
+        ink.number(m)
+    }
+    ink.hex()
+}
+priv fn paint_ink(mut ink: Ink, doc: recipe.Doc, m: Option<u32>) {
+    if m is .Some(n) { if n.to_u64() < doc.materials.len() {
+        ink.json(doc.materials[n.to_u64()])
+        return
+    } }
+    ink.text("")
+}
+
+priv fn joint_of(j: recipe.DocJoint) -> kernel.Joint fails { kernel.Fault } {
+    let given = DVec3.from_array(j.axis)
+    let axis = kernel.unit_or_zero(given)
+    if axis == DVec3.ZERO || !kernel.is_finite(given) { fail kernel.Fault.new("joint_axis", "The joint's axis ${kernel.shown(j.axis)} has no direction.").with_fix("axis: [0, 1, 0]") }
+    let limits = j.limits
+    if j.limits is .Some(l) {
+        let (low, high) = (l[0], l[1])
+        if !(std.f64.is_finite(low) && std.f64.is_finite(high) && low <= high) {
+            fail kernel.Fault.new("joint_limits", "The joint's limits [${kernel.short(low)}, ${kernel.short(high)}] are not in order. The lower one comes first.").with_fix("limits: [${kernel.short(kernel.min(low, high))}, ${kernel.short(kernel.max(low, high))}]")
+        }
+        limits = .Some(match j.kind { .Slider => l, .Ball => [kernel.radians(-high), kernel.radians(high)], _ => [kernel.radians(low), kernel.radians(high)] })
+    }
+    let pitch = j.pitch ?? 0.0
+    if (j.kind == .Screw) != (pitch != 0.0) || !std.f64.is_finite(pitch) {
+        fail kernel.Fault.new("joint_pitch", "A screw needs a pitch, the metres it moves along its axis in one turn. No other joint has one.").with_fix("pitch: 0.004")
+    }
+    kernel.Joint { kind: j.kind, axis, limits, pitch, follows: .None, physics: j.physics.clone() }
+}

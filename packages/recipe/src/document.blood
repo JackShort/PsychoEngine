@@ -486,9 +486,7 @@ pub fn Op.inputs(op: Op) -> Vec<u32> {
         .Place { of, from, to, .. } | .Reach { of, from, to } => {
             out.push(of)
             if from.of is .Some(r) { out.push(r) }
-            if from.home is .Some(r) { out.push(r) }
             if to.of is .Some(r) { out.push(r) }
-            if to.home is .Some(r) { out.push(r) }
         }
         .Slice { of, .. } | .Bevel { of, .. } | .Shell { of, .. }
         | .Bend { of, .. } | .Twist { of, .. } | .Taper { of, .. }
@@ -499,6 +497,63 @@ pub fn Op.inputs(op: Op) -> Vec<u32> {
         }
         _ => {}
     }
+    out
+}
+
+/// The same operation on other nodes: `to` has one for each of `inputs`, in their order.
+@deterministic
+pub fn Op.with_inputs(op: Op, to: [u32]) -> Op {
+    if to.is_empty() { return op.clone() }
+    let all = [r for r in to]
+    let one = to[0]
+    match op {
+        .Union { .. } => .Union { items: all }
+        .Intersect { .. } => .Intersect { items: all }
+        .Hull { .. } => .Hull { items: all }
+        .Group { .. } => .Group { items: all }
+        .Blend { items, radius, cell, minus } => .Blend { items: [to[i] for i in 0..items.len()], radius, cell, minus: [to[items.len() + i] for i in 0..minus.len()] }
+        .Follow { .. } => .Follow { of: one, to: to[1] }
+        .Cut { tools, label, .. } => .Cut { from: one, tools: [to[1 + i] for i in 0..tools.len()], label: label.clone() }
+        .Place { from, to: there, gap, offset, spin, face, contact, tilt, .. } => {
+            let (a, b) = anchors_on(from, there, to)
+            .Place { of: one, from: a, to: b, gap, offset, spin, face, contact, tilt }
+        }
+        .Reach { from, to: there, .. } => {
+            let (a, b) = anchors_on(from, there, to)
+            .Reach { of: one, from: a, to: b }
+        }
+        .Slice { point, normal, label, .. } => .Slice { of: one, point, normal, label: label.clone() }
+        .Bevel { edges, width, segments, shape, fit, .. } => .Bevel { of: one, edges: edges.clone(), width, segments, shape, fit }
+        .Shell { wall, open, .. } => .Shell { of: one, wall, open: open.clone() }
+        .Bend { axis, angle, toward, hold, .. } => .Bend { of: one, axis, angle, toward, hold }
+        .Twist { axis, angle, .. } => .Twist { of: one, axis, angle }
+        .Taper { axis, scale, .. } => .Taper { of: one, axis, scale }
+        .Subdivide { levels, keep, hold, .. } => .Subdivide { of: one, levels, keep: keep.clone(), hold }
+        .Reduce { triangles, .. } => .Reduce { of: one, triangles }
+        .Displace { by, size, relief, seed, detail, stretch, .. } => .Displace { of: one, by, size, relief, seed, detail, stretch }
+        .Transform { move_by, rotate, scale, pivot, .. } => .Transform { of: one, move_by, rotate, scale, pivot }
+        .Mirror { axis, at, both, .. } => .Mirror { of: one, axis, at, both }
+        .Array { layout, .. } => .Array { of: one, layout: layout.clone() }
+        .Paint { material, surfaces, bare, grain, .. } => .Paint { of: one, material, surfaces: surfaces.clone(), bare, grain }
+        .Rename { surfaces, name, .. } => .Rename { of: one, surfaces: surfaces.clone(), name: name.clone() }
+        .Mark { name, point, normal, .. } => .Mark { of: one, name: name.clone(), point, normal }
+        _ => op.clone()
+    }
+}
+/// Both anchors of an operation on the nodes after the first of `to`.
+priv fn anchors_on(from: Anchor, there: Anchor, to: [u32]) -> (Anchor, Anchor) {
+    let (a, b) = (from.clone(), there.clone())
+    let next = 1u64
+    if a.of is .Some(_) { a.of = .Some(to[next]); next += 1 }
+    if b.of is .Some(_) { b.of = .Some(to[next]) }
+    (a, b)
+}
+
+/// Every node this anchor reads.
+pub fn Anchor.reads(a: Anchor) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if a.of is .Some(r) { out.push(r) }
+    if a.home is .Some(r) { out.push(r) }
     out
 }
 
@@ -670,6 +725,23 @@ pub struct DocCoat {
     @std.Json(omit_empty) pub roughness: Option<f64> = .None
     @std.Json(omit_empty) pub triangles: Option<u64> = .None
     @std.Json(omit_empty) pub seed: Option<u32> = .None
+}
+
+/// Every shape that has to be ready first.
+pub fn DocCoat.shapes(c: DocCoat) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.piece is .Some(r) { out.push(r) }
+    for r in c.on { if r is .Inside(n) { out.push(n) } }
+    for r in c.bare { if r is .Inside(n) { out.push(n) } }
+    out
+}
+/// The same coat with every shape numbered 0, for telling two coats apart whatever else a recipe has.
+pub fn DocCoat.unnumbered(c: DocCoat) -> DocCoat {
+    let out = c.clone()
+    if out.piece is .Some(_) { out.piece = .Some(0) }
+    out.on = [(if r is .Inside(_) { CoatRegion.Inside(0) } else { r.clone() }) for r in c.on]
+    out.bare = [(if r is .Inside(_) { CoatRegion.Inside(0) } else { r.clone() }) for r in c.bare]
+    out
 }
 
 @derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)

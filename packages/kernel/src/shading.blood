@@ -1,0 +1,90 @@
+/// Refuses a surface that the engine would refuse. Names and ranges are those of `docs/materials.md`.
+namespace kernel
+
+pub fn check_material(m: recipe.DocMaterial) fails { Fault } {
+    let name = m.name.clone()
+    if m.shared is .Some(id) {
+        let more = m.preset is .Some(_) || !m.settings.is_empty() || m.shading is .Some(_) || m.anisotropy is .Some(_)
+        if more || id.is_empty() {
+            fail Fault.new("shared_material", "The material `$name` is the project's `$id`, so it takes nothing else.").with_fix("Leave out `shared`, or everything beside it.")
+        }
+    }
+    if m.shading is .Some(s) { check_shading(s, name)? }
+    let family = m.family()
+    for k in ["iris", "gaze", "pupil"] {
+        if m.settings.get_cloned(k) is .Some(_) && family != .Eye {
+            fail Fault.new("unknown_option", "Material `$name`: $k is for the family \"eye\" only.").with_fix("shading: { family: \"eye\" }")
+        }
+    }
+    if m.settings.get_cloned("mortar") is .Some(_) && m.preset != .Some("brick") {
+        fail Fault.new("unknown_option", "Material `$name`: mortar is the colour between bricks, for the preset \"brick\" only.").with_fix("material(\"wall\", \"brick\", { mortar: \"#6b6258\" })")
+    }
+    if family == .Eye {
+        // Its picture is drawn whole, so nothing else is painted there.
+        let names = m.settings.keys()
+        names.sort()
+        let odd: Option<str> = .None
+        for k in names { if odd is .None && k != "color" && k != "iris" && k != "gaze" && k != "pupil" && k != "roughness" { odd = .Some(k.clone()) } }
+        if odd is .None && m.preset is .Some(_) { odd = .Some("preset") }
+        if odd is .Some(k) {
+            fail Fault.new("unknown_option", "Material `$name`: an eye takes color, iris, pupil, gaze and roughness, not $k.").with_fix("material(\"eye\", { iris: \"#4a7a9c\", shading: { family: \"eye\" } })")
+        }
+    }
+    if m.anisotropy is .Some(a) {
+        if !family.brushed() {
+            fail Fault.new("unknown_option", "Material `$name`: anisotropy shows on the families standard and clearcoat, not on ${family.name()}.").with_fix("Remove anisotropy, or use shading: { family: \"standard\" }.")
+        }
+        if a.strength is .Some(s) {
+            if !(s >= 0.0 && s <= 1.0) { fail Fault.new("out_of_range", "Material `$name`: anisotropy.strength is ${short(s)}. It needs a number from 0 to 1.").with_fix("anisotropy: { strength: 0.8, rotation: 0 }") }
+        }
+        if a.rotation is .Some(r) {
+            if !std.f64.is_finite(r) { fail Fault.new("not_a_number", "Material `$name`: anisotropy.rotation must be a number of radians.").with_fix("anisotropy: { strength: 0.8, rotation: 0 }") }
+        }
+    }
+}
+
+priv fn check_shading(s: recipe.Shading, name: str) fails { Fault } {
+    let own = s.family.name()
+    for (key, value, only) in [("iris", s.iris, "eye"), ("depth", s.depth, "eye"), ("skinSpecular", s.skin_specular, "skin")] {
+        let .Some(v) = value else { continue }
+        if own != only {
+            fail Fault.new("unknown_option", "Material `$name`: shading.$key is only for the family \"$only\", not \"$own\".").with_fix("shading: { family: \"$only\", $key: ${short(v)} }")
+        }
+    }
+    within(name, "weight", s.weight, 0.0, 1.0)?
+    within(name, "roughness", s.roughness, 0.0, 1.0)?
+    within(name, "ior", s.ior, 1.0, 2.5)?
+    within(name, "iris", s.iris, 0.05, 0.5)?
+    within(name, "depth", s.depth, 0.0, 1.0)?
+    within(name, "skinSpecular", s.skin_specular, 0.0, 1.0)?
+    within(name, "displacementScale", s.displacement_scale, 0.0, 0.25)?
+    within(name, "displacementFrequency", s.displacement_frequency, 0.5, 32.0)?
+    if s.coat is .Some(c) {
+        within(name, "coat.weight", c.weight, 0.0, 1.0)?
+        within(name, "coat.roughness", c.roughness, 0.0, 1.0)?
+        within(name, "coat.ior", c.ior, 1.0, 2.5)?
+        within(name, "coat.normalScale", c.normal_scale, 0.0, 1.0)?
+        colour(name, "coat.tint", c.tint)?
+    }
+    if s.sheen is .Some(c) {
+        within(name, "sheen.weight", c.weight, 0.0, 1.0)?
+        within(name, "sheen.roughness", c.roughness, 0.0, 1.0)?
+        colour(name, "sheen.color", c.color)?
+    }
+    if s.blend_mask is .Some(b) {
+        within(name, "blendMask.contrast", b.contrast, 0.0, 1.0)?
+        within(name, "blendMask.slopeBias", b.slope_bias, -1.0, 1.0)?
+        within(name, "blendMask.slopeSharpness", b.slope_sharpness, 0.0, 1.0)?
+        within(name, "blendMask.heightBias", b.height_bias, -1.0, 1.0)?
+    }
+}
+priv fn within(name: str, key: str, value: Option<f64>, least: f64, most: f64) fails { Fault } {
+    let .Some(v) = value else { return }
+    if v >= least && v <= most { return }
+    let last = key.split(".")
+    fail Fault.new("out_of_range", "Material `$name`: shading.$key is ${short(v)}. It needs a number from ${short(least)} to ${short(most)}.")
+        .with_fix("${last[last.len() - 1]}: ${short(if v > most { most } else { least })}")
+}
+priv fn colour(name: str, key: str, value: Option<[f64; 3]>) fails { Fault } {
+    if value is .Some(rgb) { for x in rgb { within(name, key, .Some(x), 0.0, 1.0)? } }
+}

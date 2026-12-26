@@ -1,0 +1,127 @@
+/// Weights that settle like heat. Every point is warmed by its own nearest bone and passes warmth to
+/// its neighbours, after Baran and Popović, "Automatic Rigging and Animation of 3D Characters" (2007).
+/// Because each bone sees the same surface, the weights of all bones add up to one.
+namespace kernel.skin
+
+/// The surface as a network of points and how well warmth flows between them.
+pub struct Net {
+    starts: Vec<u32>
+    links: Vec<Link>
+    pub area: Vec<f64>
+}
+@derive(Copy)
+priv struct Link {
+    to: u32
+    flow: f64
+}
+@derive(Copy)
+priv struct Half {
+    /// Both points in one number, for sorting.
+    ends: u64
+    flow: f64
+}
+
+@deterministic
+pub fn Net.new(solid: kernel.Solid) -> Net {
+    let n = solid.points.len()
+    let edges: Vec<Half> = Vec.with_capacity(solid.triangles.len() * 6)
+    let area = [0.0f64 for _ in 0..n]
+    for t in 0..solid.triangles.len() {
+        let (c, p) = (solid.triangles[t], solid.corners(t))
+        let twice = DVec3.length(solid.cross(t))
+        for k in 0u64..3u64 {
+            area[c[k].to_u64()] += twice / 6.0
+            let (a, b, o) = (c[k], c[(k + 1) % 3], p[(k + 2) % 3])
+            // Half the cotangent of the angle across the edge.
+            let flow = DVec3.dot(p[k] - o, p[(k + 1) % 3] - o) / kernel.max(twice, 1.0e-300) * 0.5
+            edges.push(Half { ends: a.to_u64() << 32 | b.to_u64(), flow })
+            edges.push(Half { ends: b.to_u64() << 32 | a.to_u64(), flow })
+        }
+    }
+    edges.sort_by_key { e => e.ends }
+    let starts = [0u32 for _ in 0..n + 1]
+    let links: Vec<Link> = Vec.with_capacity(edges.len() / 2)
+    let at = 0u64
+    while at < edges.len() {
+        let end = at
+        let flows: Vec<f64> = []
+        while end < edges.len() && edges[end].ends == edges[at].ends {
+            flows.push(edges[end].flow)
+            end += 1
+        }
+        // Negative flow would let weights leave the range from 0 to 1. A sliver must not weld two
+        // points together either.
+        flows.sort_by(kernel.motion.by_size)
+        let sum = 0.0
+        for f in flows { sum += f }
+        links.push(Link { to: (edges[at].ends & 0xffff_ffff).to_u32(), flow: kernel.clamp(sum, 0.02, 20.0) })
+        starts[(edges[at].ends >> 32) + 1] += 1
+        at = end
+    }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    Net { starts, links, area }
+}
+
+/// Solves for each source at once. `pull` says how strongly every point holds to its own source, and
+/// `sources` lists what each point is held to, for one bone after another.
+@deterministic
+pub fn Net.settle(net: Net, pull: [f64], sources: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = net.area.len()
+    let hold = [kernel.max(net.area[i], 1.0e-300) * pull[i] for i in 0..n]
+    let diagonal: Vec<f64> = Vec.with_capacity(n)
+    let total = 0.0
+    for i in 0..n {
+        let around = 0.0
+        for k in net.starts[i]..net.starts[i + 1] { around += net.links[k.to_u64()].flow }
+        diagonal.push(hold[i] + around)
+        total += diagonal[i]
+    }
+    let stop = 1.0e-10 * total / n.to_f64()
+    let out: Vec<Vec<f64>> = [[] for _ in sources]
+    std.sync.SimPool.par_chunks_mut(mut out.slice_mut(0, sources.len()), 1, |s: u64, mut slot: [Vec<f64>]| { slot[0] = net.settled(hold, diagonal, sources[s], stop) })
+    out
+}
+@deterministic
+priv fn Net.apply(net: Net, diagonal: [f64], x: [f64], mut out: Vec<f64>) {
+    for i in 0..x.len() {
+        let sum = 0.0
+        for k in net.starts[i]..net.starts[i + 1] {
+            let l = net.links[k.to_u64()]
+            sum += l.flow * x[l.to.to_u64()]
+        }
+        out[i] = diagonal[i] * x[i] - sum
+    }
+}
+/// Conjugate gradients, each point scaled by its diagonal.
+@deterministic
+priv fn Net.settled(net: Net, hold: [f64], diagonal: [f64], source: [f64], stop: f64) -> Vec<f64> {
+    let n = source.len()
+    let x = [v for v in source]
+    let q = [0.0f64 for _ in 0..n]
+    net.apply(diagonal, x, mut q)
+    let r = [hold[i] * source[i] - q[i] for i in 0..n]
+    let z = [r[i] / diagonal[i] for i in 0..n]
+    let d = z.clone()
+    let rz = dot(r, z)
+    for _ in 0u64..600u64 {
+        if rz <= stop { break }
+        net.apply(diagonal, d, mut q)
+        let a = rz / dot(d, q)
+        for i in 0..n {
+            x[i] += a * d[i]
+            r[i] -= a * q[i]
+            z[i] = r[i] / diagonal[i]
+        }
+        let next = dot(r, z)
+        let b = next / rz
+        rz = next
+        for i in 0..n { d[i] = z[i] + b * d[i] }
+    }
+    [kernel.clamp(v, 0.0, 1.0) for v in x]
+}
+@deterministic
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}

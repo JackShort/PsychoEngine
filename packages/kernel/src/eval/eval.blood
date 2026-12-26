@@ -1,0 +1,307 @@
+/// Turns a document into a model, rebuilding only what changed.
+///
+/// Only nodes that a part needs are built. Those that do not depend on each other are built at the same
+/// time, and results are always taken in the order of the nodes, so threads cannot change the outcome.
+namespace kernel.eval
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Nodes that some part needs.
+    pub nodes: u64
+    /// Operations that actually ran.
+    pub built: u64
+    /// Answered from the cache or by an equal node.
+    pub reused: u64
+}
+
+pub fn evaluate(doc: recipe.Doc, mut cache: Cache) -> (kernel.Model, Stats) fails { kernel.Fault } {
+    outline(doc)?
+    let owner = owners(doc)
+    paints(doc, owner)?
+    cache.begin()
+    let hashes = node_hashes(doc)
+    cache.heed(hashes)
+    let made = try put_together(doc, owner, hashes, mut cache)
+    // Work done before a fault is kept, so the corrected recipe builds quickly.
+    cache.trim()
+    made?
+}
+priv fn put_together(doc: recipe.Doc, owner: [Option<u64>], hashes: [[u8; 32]], mut cache: Cache) -> (kernel.Model, Stats) fails { kernel.Fault } {
+    let (places, built) = build(doc, owner, hashes, mut cache)?
+    let skeleton: Option<kernel.Skeleton> = if doc.rig is .Some(r) { .Some(skeleton_of(r, doc)?) } else { .None }
+    let parts = parts_of(doc, places, hashes, mut cache)?
+    follow_joints(doc, mut parts)?
+    let clips = clips_of(doc, parts, skeleton)?
+    let nodes = 0u64
+    for o in owner { if o is .Some(_) { nodes += 1 } }
+    if doc.rig is .Some(r) { if skeleton is .Some(s) {
+        let bound = s.clone()
+        bind(r, mut bound, mut parts, mut cache)
+        skeleton = .Some(bound)
+    } }
+    reach_out(doc, mut parts, mut clips, skeleton)?
+    let model = kernel.Model { parts, materials: doc.materials.clone(), clips, skeleton }
+    kernel.eye.check(model)?
+    kernel.eye.hold(mut model)
+    (model, Stats { nodes, built, reused: nodes - built })
+}
+
+/// What a step did differently from what was asked, with the line and the part it belongs to.
+pub struct Told {
+    pub node: u64
+    pub line: Option<u32>
+    pub part: str
+    pub what: kernel.Remark
+}
+/// Every remark on the document. Pass the cache that `evaluate` used.
+pub fn told_steps(doc: recipe.Doc, cache: Cache) -> Vec<Told> {
+    let (owner, hashes) = (owners(doc), node_hashes(doc))
+    let out: Vec<Told> = []
+    for i in 0..doc.nodes.len() {
+        let .Some(part) = owner[i] else { continue }
+        let .Some(what) = cache.noted(hashes[i]) else { continue }
+        out.push(Told { node: i, line: doc.nodes[i].line, part: doc.parts[part].name.clone(), what })
+    }
+    out
+}
+
+/// The shape whose region a node painted, if it is such a node. The recipe's `paint` with a region cuts
+/// it out, paints what it cut and joins the two.
+priv fn repainted(doc: recipe.Doc, node: u64) -> Option<u64> {
+    let .Union { items } = doc.nodes[node].op else { return .None }
+    if items.len() != 2 { return .None }
+    let .Cut { from, tools, .. } = doc.nodes[items[0].to_u64()].op else { return .None }
+    let .Paint { of, .. } = doc.nodes[items[1].to_u64()].op else { return .None }
+    let .Intersect { items: both } = doc.nodes[of.to_u64()].op else { return .None }
+    if tools.len() == 1 && both.len() == 2 && both[0] == from && both[1] == tools[0] { .Some(from.to_u64()) } else { .None }
+}
+
+/// Mistakes in the document's structure, before any geometry.
+priv fn outline(doc: recipe.Doc) fails { kernel.Fault } {
+    if doc.version > recipe.DOC_VERSION {
+        fail kernel.Fault.new("document_version", "This document is version ${doc.version}. This engine reads up to ${recipe.DOC_VERSION}.")
+            .with_fix("Run the recipe again, or update the engine.")
+    }
+    if doc.nodes.len() > recipe.MAX_DOC_NODES || doc.parts.len() > recipe.MAX_DOC_PARTS {
+        fail kernel.Fault.new("document_size", "${doc.nodes.len()} operations and ${doc.parts.len()} parts are over the limits of ${recipe.MAX_DOC_NODES} and ${recipe.MAX_DOC_PARTS}.")
+            .with_fix("Use `Array` layouts for repeated shapes, and fewer separate parts.")
+    }
+    if doc.parts.is_empty() { fail kernel.Fault.new("no_parts", "The recipe made no parts, so there is no model.").with_fix("part(\"body\", box(1, 1, 1))") }
+    for i in 0..doc.nodes.len() {
+        for r in doc.nodes[i].op.inputs() {
+            if r.to_u64() >= i { fail kernel.Fault.new("bad_reference", "Operation $i reads operation $r, which does not come before it.").with_line(doc.nodes[i].line) }
+        }
+    }
+    for i in 0..doc.parts.len() {
+        let p = doc.parts[i]
+        if p.name.is_empty() { fail kernel.Fault.new("part_name", "Part ${i + 1} has no name.").with_fix("part(\"body\", shape)").with_line(line_of(doc, p.node)) }
+        for k in 0..i {
+            if doc.parts[k].name == p.name {
+                fail kernel.Fault.new("duplicate_part", "Two parts are called `${p.name}`. Names must be unique.").with_fix("`${p.name}_2`").with_part(p.name).with_line(line_of(doc, p.node))
+            }
+        }
+        for r in reads(p) {
+            if r.to_u64() >= doc.nodes.len() { fail kernel.Fault.new("bad_reference", "Part `${p.name}` uses operation $r, but there are only ${doc.nodes.len()}.").with_part(p.name) }
+        }
+    }
+}
+/// The line of the recipe that made a node.
+pub fn line_of(doc: recipe.Doc, node: u32) -> Option<u32> { if node.to_u64() < doc.nodes.len() { doc.nodes[node.to_u64()].line } else { .None } }
+/// The part and the line of a fault about the part with this name.
+pub fn about_part(doc: recipe.Doc, name: str, e: kernel.Fault) -> kernel.Fault {
+    let own = e.clone().with_part(name)
+    for p in doc.parts { if p.name == name { return own.with_line(line_of(doc, p.node)) } }
+    own
+}
+
+/// Every node a part looks at, its own shape first.
+priv fn reads(p: recipe.DocPart) -> Vec<u32> {
+    let out: Vec<u32> = [p.node]
+    for c in p.coats { for r in c.shapes() { out.push(r) } }
+    for c in p.colliders { if c.node is .Some(r) { out.push(r) } }
+    for s in p.sockets { for r in s.anchor.reads() { out.push(r) } }
+    for d in p.decals { for r in d.anchor.reads() { out.push(r) } }
+    if p.joint is .Some(j) { for r in j.pivot.reads() { out.push(r) } }
+    if p.reach is .Some(way) {
+        for r in way.from.reads() { out.push(r) }
+        for r in way.to.reads() { out.push(r) }
+    }
+    out
+}
+
+/// The part to blame for each node: the first one made from it, or else the first one that only
+/// measures from it. Unneeded nodes have none.
+priv fn owners(doc: recipe.Doc) -> Vec<Option<u64>> {
+    let nobody: Vec<Option<u64>> = [Option.None for _ in doc.nodes]
+    let owner = nobody.clone()
+    for all in [false, true] {
+        let found = owner.clone()
+        let part_of = nobody.clone()
+        for i in 0..doc.parts.len() {
+            let own = reads(doc.parts[i])
+            if !all { own.truncate(1) }
+            for r in own { part_of[r.to_u64()] = claimed(owner, mut found, r.to_u64(), i) }
+        }
+        for back in 1..=doc.nodes.len() {
+            let i = doc.nodes.len() - back
+            let .Some(part) = part_of[i] else { continue }
+            let op = doc.nodes[i].op
+            // What a shape only stands on does not belong to it.
+            let inputs = op.inputs()
+            if !all && op is (.Place { .. } | .Reach { .. }) { inputs.truncate(1) }
+            for r in inputs { part_of[r.to_u64()] = claimed(owner, mut found, r.to_u64(), part) }
+        }
+        owner = found
+    }
+    owner
+}
+priv fn claimed(owner: [Option<u64>], mut found: Vec<Option<u64>>, r: u64, part: u64) -> Option<u64> {
+    if owner[r] is .None { found[r] = .Some(if found[r] is .Some(p) { std.num.min(p, part) } else { part }) }
+    found[r]
+}
+
+/// Material numbers belong to the document, so the cache cannot vouch for them.
+priv fn paints(doc: recipe.Doc, owner: [Option<u64>]) fails { kernel.Fault } {
+    for m in doc.materials { kernel.check_material(m)? }
+    for i in 0..doc.nodes.len() {
+        let .Paint { material, .. } = doc.nodes[i].op else { continue }
+        let .Some(part) = owner[i] else { continue }
+        if material.to_u64() >= doc.materials.len() { fail unknown_material(doc, material).with_part(doc.parts[part].name).with_line(doc.nodes[i].line) }
+    }
+}
+pub fn unknown_material(doc: recipe.Doc, index: u32) -> kernel.Fault {
+    kernel.Fault.new("unknown_material", "Material $index is not in the document, which has ${doc.materials.len()}.").with_fix("Declare the material before using it.")
+}
+pub fn unknown_part(doc: recipe.Doc, name: str, what: str) -> kernel.Fault {
+    let names = [p.name.clone() for p in doc.parts]
+    let list = std.text.join(["`${names[i]}`" for i in 0..std.num.min(names.len(), 16)], ", ")
+    if names.len() > 16 { list = "$list and ${names.len() - 16} more" }
+    let fix = if kernel.nearest(name, names) is .Some(n) { "`$n`" } else { "Use a name from the list." }
+    kernel.Fault.new("unknown_part", "$what `$name`, but there is no such part. Parts: $list.").with_fix(fix)
+}
+
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Makes every node that a part reads directly. Tells where in the cache each node's shape is, and how
+/// many ran.
+priv fn build(doc: recipe.Doc, owner: [Option<u64>], hashes: [[u8; 32]], mut cache: Cache) -> (Vec<u64>, u64) fails { kernel.Fault } {
+    let count = doc.nodes.len()
+    // Equal nodes share the work of the first one.
+    let first: Map<(u64, u64), u64> = Map.new()
+    let same: Vec<u64> = []
+    for i in 0..count {
+        if first.get_cloned(name_of(hashes[i])) is .Some(k) { same.push(k) } else { first.insert(name_of(hashes[i]), i); same.push(i) }
+    }
+    let wanted = [false for _ in 0..count]
+    for p in doc.parts { for r in reads(p) { wanted[same[r.to_u64()]] = true } }
+    let shared = readers(doc, owner, same)
+    let places = [NOWHERE for _ in 0..count]
+    let missing: Vec<u64> = []
+    for back in 1..=count {
+        let i = count - back
+        if !wanted[i] { continue }
+        if cache.find(hashes[i]) is .Some(at) { places[i] = at } else {
+            missing.push(i)
+            for r in needed(doc, i, shared, same) { wanted[same[r.to_u64()]] = true }
+        }
+    }
+    missing.reverse()
+    // Waves are the same whatever is cached, so that of several faults the same one is always told.
+    let depth = depths(doc, shared, same)
+    let deepest = 0u64
+    for i in missing { deepest = std.num.max(deepest, depth[i]) }
+    let ran = [false for _ in 0..count]
+    for level in 0..=deepest {
+        let work: Vec<Work> = []
+        for i in missing {
+            if depth[i] != level { continue }
+            let cuts = chain(doc, i, same)
+            let known = [cache.find(hashes[k]) for k in cuts]
+            if cuts.is_empty() { cuts.push(i) }
+            let ops = [doc.nodes[k].op.with_inputs([places[same[r.to_u64()]].to_u32() for r in doc.nodes[k].op.inputs()]) for k in cuts]
+            work.push(Work { nodes: cuts, ops, known })
+        }
+        let made: Vec<Option<Result<Done, Stumble>>> = [Option.None for _ in work]
+        let shapes = cache.shapes.view_of()
+        std.sync.SimPool.par_chunks_mut(mut made.slice_mut(0, work.len()), 1, |k: u64, mut slot: [Option<Result<Done, Stumble>>]| { slot[0] = .Some(work[k].run(shapes)) })
+        let fault: Option<kernel.Fault> = .None
+        for k in 0..work.len() {
+            let i = work[k].nodes[work[k].nodes.len() - 1]
+            let .Some(result) = made[k].take() else { continue }
+            match move result {
+                .Ok(done) => {
+                    for n in done.ran { ran[n] = true }
+                    if done.remark is .Some(what) { cache.note(hashes[i], what) }
+                    if repainted(doc, i) is .Some(from) {
+                        let before: Option<u64> = if places[same[from]] != NOWHERE { .Some(places[same[from]]) } else { cache.find(hashes[from]) }
+                        let after = 0u64
+                        for s in done.shapes { if s.node == i { after = s.shape.solid.triangles.len() } }
+                        if before is .Some(at) { cache.note(hashes[i], .Parted([cache.shapes[at].solid.triangles.len(), after])) }
+                    }
+                    for s in done.shapes { places[s.node] = cache.put(hashes[s.node], s.shape.clone()) }
+                }
+                .Err(e) => {
+                    if fault is .Some(_) { continue }
+                    let own = e.fault.clone().with_line(doc.nodes[e.node].line)
+                    fault = .Some(if owner[e.node] is .Some(p) { own.with_part(doc.parts[p].name) } else { own })
+                }
+            }
+        }
+        if fault is .Some(e) { fail e.clone() }
+    }
+    for i in 0..count { places[i] = places[same[i]] }
+    (places, [i for i in 0..count if ran[i]].len())
+}
+/// One node to make, or for a cut its chain with the places of the shapes known along it.
+priv struct Work {
+    nodes: Vec<u64>
+    ops: Vec<recipe.Op>
+    known: Vec<Option<u64>>
+}
+priv fn Work.run(w: Work, pool: [kernel.Shape]) -> Result<Done, Stumble> {
+    if w.ops[0] is .Cut { from, .. } { return run_chain(w.nodes, w.ops, from.to_u64(), w.known, pool) }
+    match move (try kernel.run(w.ops[0], pool)) {
+        .Ok(made) => .Ok(Done { shapes: [Group { node: w.nodes[0], shape: made.shape.clone() }], ran: [w.nodes[0]], remark: made.remark.clone() })
+        .Err(e) => .Err(Stumble { node: w.nodes[0], fault: e.clone() })
+    }
+}
+
+/// How many places read each node.
+priv fn readers(doc: recipe.Doc, owner: [Option<u64>], same: [u64]) -> Vec<u64> {
+    let out = [0u64 for _ in doc.nodes]
+    for p in doc.parts { for r in reads(p) { out[same[r.to_u64()]] += 1 } }
+    for i in 0..doc.nodes.len() {
+        if owner[i] is .None || same[i] != i { continue }
+        for r in doc.nodes[i].op.inputs() { out[same[r.to_u64()]] += 1 }
+    }
+    out
+}
+/// What has to be ready before a node can be made. The start of a chain of cuts is among them only when
+/// something else reads it too.
+priv fn needed(doc: recipe.Doc, node: u64, shared: [u64], same: [u64]) -> Vec<u32> {
+    let cuts = chain(doc, node, same)
+    if cuts.is_empty() { return doc.nodes[node].op.inputs() }
+    let out = chain_reads(doc, cuts)
+    for back in 2..=cuts.len() {
+        let i = cuts[cuts.len() - back]
+        if shared[i] > 1 {
+            out.push(i.to_u32())
+            break
+        }
+    }
+    out
+}
+/// How many steps come before each node at least. A cut that only the next cut reads takes no step of
+/// its own.
+priv fn depths(doc: recipe.Doc, shared: [u64], same: [u64]) -> Vec<u64> {
+    let depth = [0u64 for _ in doc.nodes]
+    for i in 0..doc.nodes.len() {
+        let inputs = doc.nodes[i].op.inputs()
+        for k in 0..inputs.len() {
+            let r = same[inputs[k].to_u64()]
+            let joined = k == 0 && shared[r] < 2 && doc.nodes[r].op is .Cut { .. } && doc.nodes[i].op is .Cut { .. }
+            depth[i] = std.num.max(depth[i], depth[r] + (if joined { 0u64 } else { 1u64 }))
+        }
+    }
+    depth
+}

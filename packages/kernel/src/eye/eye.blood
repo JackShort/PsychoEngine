@@ -1,0 +1,295 @@
+/// Eyes. The engine's `eye` family wants a texture centred on the iris and laid flat across the
+/// direction the eye looks in, which no shared atlas has. So every ball painted with that family gets
+/// a layout of its own.
+///
+/// An eye looks to the front of the model, or straight out of the head when it sits on the side of
+/// it. The material's `gaze` says otherwise: `"front"`, `"out"` or a point that all of its eyes look at.
+namespace kernel.eye
+
+/// Width of the texture in ball radii. The engine's usual iris then is half as wide as the ball, as in
+/// people.
+priv const ACROSS: f64 = 3.0
+/// The engine's usual radius of the iris in the texture.
+priv const IRIS: f64 = 0.16
+/// An eye whose surface faces further from the front than this, as a cosine, looks to its own side.
+priv const ASIDE: f64 = 0.7
+/// How much of the way a surface turns must follow from where it is, as the square of a correlation. A
+/// ball has 1, a lens four times as wide as it is thick 0.88, a box with corners rounded by half 0.75.
+priv const ROUND: f64 = 0.8
+
+pub fn is_eye(m: recipe.DocMaterial) -> bool { m.family() == .Eye }
+
+/// Where an eye looks.
+@derive(Copy, Eq, Show)
+pub enum Gaze {
+    /// To the front, or aside from the side of a head.
+    Auto
+    Front
+    Out
+    /// At a point in part space.
+    At(DVec3)
+}
+@deterministic
+priv fn gaze(m: recipe.DocMaterial, origin: DVec3) -> Gaze {
+    let .Some(set) = m.settings.get_cloned("gaze") else { return .Auto }
+    if set is .Str { value } {
+        if value == "front" { return .Front }
+        if value == "out" { return .Out }
+    }
+    if set is .List { items } {
+        if items.len() != 3 { return .Auto }
+        let p: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 0u64..3u64 {
+            let .Number { value } = items[i] else { return .Auto }
+            p[i] = (try std.num.parse_f64(value.text)).ok() ?? 0.0
+        }
+        return .At(DVec3.from_array(p) - origin)
+    }
+    .Auto
+}
+
+/// One ball that is painted as an eye.
+pub struct Ball {
+    /// Its triangles.
+    pub triangles: Vec<u64>
+    /// Their places in the picture.
+    pub places: Vec<[[f32; 2]; 3]>
+    pub area: f64
+    pub middle: DVec3
+    /// Whether it is round enough to carry a picture of an eye.
+    pub round: bool
+    /// How much of the iris is there to see.
+    pub shown: f64
+}
+/// A triangle of a ball and its area along its normal.
+@derive(Copy)
+priv struct Face {
+    c: [DVec3; 3]
+    n: DVec3
+}
+
+/// Where each surface of a part looks, if it is painted as an eye. `origin` is the part's place.
+@deterministic
+priv fn sights(model: kernel.Model, part: kernel.Part, origin: DVec3) -> Vec<Option<Gaze>> {
+    let out: Vec<Option<Gaze>> = []
+    for s in part.solid.surfaces {
+        let own = if s.material is .Some(_) { s.material } else { part.material }
+        let way: Option<Gaze> = .None
+        if own is .Some(m) { if m.to_u64() < model.materials.len() && is_eye(model.materials[m.to_u64()]) { way = .Some(gaze(model.materials[m.to_u64()], origin)) } }
+        out.push(way)
+    }
+    out
+}
+/// The balls of a part that are painted as eyes.
+@deterministic
+pub fn balls(model: kernel.Model, part: kernel.Part, origin: DVec3) -> Vec<Ball> {
+    let ways = sights(model, part, origin)
+    let solid = part.solid
+    let picked = [t for t in 0..solid.triangles.len() if ways[solid.owner[t].to_u64()] is .Some(_)]
+    if picked.is_empty() { return [] }
+    // Each ball on its own, named by its lowest point.
+    let root = [i.to_u32() for i in 0..solid.points.len()]
+    for t in picked {
+        let c = solid.triangles[t]
+        for x in [c[1], c[2]] {
+            let (p, q) = (top(mut root, c[0]), top(mut root, x))
+            root[std.num.max(p, q).to_u64()] = std.num.min(p, q)
+        }
+    }
+    let lists: std.BTreeMap<u32, Vec<u64>> = std.BTreeMap.new()
+    for t in picked {
+        let r = top(mut root, solid.triangles[t][0])
+        let list = lists.get_cloned(r) ?? []
+        list.push(t)
+        lists.insert(r, list)
+    }
+    let out: Vec<Ball> = []
+    for (_, list) in lists.entries_cloned() { out.push(ball(solid, list, ways[solid.owner[list[0]].to_u64()] ?? .Auto)) }
+    out
+}
+@deterministic
+priv fn top(mut root: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while root[at.to_u64()] != at {
+        root[at.to_u64()] = root[root[at.to_u64()].to_u64()]
+        at = root[at.to_u64()]
+    }
+    at
+}
+
+@inline @deterministic
+priv fn off(v: DVec3, axis: DVec3) -> DVec3 { v - axis * DVec3.dot(v, axis) }
+/// Seen along the axis, a point lies at c + r n for a ball of radius r whose normal there is n. That
+/// finds the middle even when lids hide most of it. Comes with the reach along `way`, and how well a
+/// straight line tells the normal from the place.
+@deterministic
+priv fn fit(faces: [Face], axis: DVec3, way: DVec3) -> (f64, f64, f64) {
+    // As large as a face looks from the front, where flat sides vanish.
+    let rows: Vec<[f64; 3]> = []
+    for f in faces {
+        let seen = DVec3.dot(f.n, axis)
+        if seen > 0.0 { rows.push([DVec3.dot(f.c[0] + f.c[1] + f.c[2], way) / 3.0, DVec3.dot(f.n, way) / kernel.max(DVec3.length(f.n), 1.0e-30), seen]) }
+    }
+    let (total, x, n) = (0.0f64, 0.0f64, 0.0f64)
+    for r in rows {
+        total += r[2]
+        x += r[0] * r[2]
+        n += r[1] * r[2]
+    }
+    total = kernel.max(total, 1.0e-30)
+    x /= total
+    n /= total
+    let (spread, along, wide, side) = (0.0f64, 0.0f64, 0.0f64, false)
+    for r in rows {
+        spread += (r[1] - n) * (r[1] - n) * r[2]
+        along += (r[1] - n) * (r[0] - x) * r[2]
+        wide += (r[0] - x) * (r[0] - x) * r[2]
+        // Where the ball shows its side, its width is plain to see.
+        if std.f64.abs(r[1]) > 0.9 { side = true }
+    }
+    spread /= total
+    along /= total
+    wide /= total
+    let slope = if spread > 1.0e-4 { kernel.max(along / spread, 0.0) } else { 0.0f64 }
+    let middle = x - slope * n
+    let reach = 0.0
+    for f in faces { for p in f.c { reach = kernel.max(reach, std.f64.abs(DVec3.dot(p, way) - middle)) } }
+    let straight = if spread > 1.0e-4 && along > 0.0 { along * along / kernel.max(spread * wide, 1.0e-30) } else { 0.0f64 }
+    (middle, kernel.max(if side || slope <= 0.0 { reach } else { kernel.max(slope, reach) }, 1.0e-9), straight)
+}
+
+@deterministic
+priv fn ball(solid: kernel.Solid, list: [u64], gaze: Gaze) -> Ball {
+    let faces = [Face { c: solid.corners(t), n: solid.cross(t) * 0.5 } for t in list]
+    let (area, open, middle) = (0.0f64, DVec3.ZERO, DVec3.ZERO)
+    for f in faces {
+        area += DVec3.length(f.n)
+        open += f.n
+        middle += kernel.over(f.c[0] + f.c[1] + f.c[2], 3.0) * DVec3.length(f.n)
+    }
+    area = kernel.max(area, 1.0e-30)
+    // A whole ball faces everywhere. One set into a head faces out of it.
+    open = kernel.over(open, area)
+    middle = kernel.over(middle, area)
+    let front = -DVec3.Z
+    let out = if DVec3.length(open) < 0.15 { front } else { DVec3.normalize(open) }
+    let axis = match gaze {
+        .Auto => if DVec3.dot(out, front) > ASIDE { front } else { out }
+        .Front => front
+        .At(p) => kernel.normalize_or(p - middle, front)
+        .Out => out
+    }
+    let up = kernel.normalize_or(off(DVec3.Y, axis), kernel.normalize_or(off(DVec3.Z, axis), DVec3.X))
+    let right = DVec3.cross(up, axis)
+    let (cx, rx, tx) = fit(faces, axis, right)
+    let (cy, ry, ty) = fit(faces, axis, up)
+    let round = kernel.min(tx, ty) >= ROUND
+    let flat = |p: DVec3| -> DVec2 { DVec2.new((DVec3.dot(p, right) - cx) / rx, (DVec3.dot(p, up) - cy) / ry) }
+    let places: Vec<[[f32; 2]; 3]> = Vec.with_capacity(faces.len())
+    for f in faces {
+        if round && DVec3.dot(f.n, axis) > 0.0 {
+            places.push([place(flat(f.c[0])), place(flat(f.c[1])), place(flat(f.c[2]))])
+            continue
+        }
+        // The back would show the iris again. It gets a spot of plain white.
+        let aside = kernel.normalize_or2(flat(kernel.over(f.c[0] + f.c[1] + f.c[2], 3.0)), DVec2.X) * 1.35
+        places.push([place(aside + within(flat(f.c[0]), 2.0) * 0.03), place(aside + within(flat(f.c[1]), 2.0) * 0.03), place(aside + within(flat(f.c[2]), 2.0) * 0.03)])
+    }
+    Ball { triangles: [t for t in list], places, area, middle, round, shown: shown(places) }
+}
+@inline @deterministic
+priv fn place(d: DVec2) -> [f32; 2] { [(0.5 + d.x / ACROSS).to_f32(), (0.5 - d.y / ACROSS).to_f32()] }
+/// Not longer than `most`.
+@inline @deterministic
+priv fn within(v: DVec2, most: f64) -> DVec2 {
+    let squared = DVec2.dot(v, v)
+    if squared > most * most { v / std.f64.sqrt(squared) * most } else { v }
+}
+/// The share of the inner iris, by area, that some triangle covers.
+@deterministic
+priv fn shown(places: [[[f32; 2]; 3]]) -> f64 {
+    let inner = IRIS * 0.7
+    let sum = 0.0
+    for uv in places {
+        let (a, b, c) = (spot(uv[0]), spot(uv[1]), spot(uv[2]))
+        let half = DVec2.new(0.5, 0.5)
+        let (p, q, r) = (a - half, b - half, c - half)
+        let turns: [f64; 3] = [turn(p, q), turn(q, r), turn(r, p)]
+        if (turns[0] >= 0.0 && turns[1] >= 0.0 && turns[2] >= 0.0) || (turns[0] <= 0.0 && turns[1] <= 0.0 && turns[2] <= 0.0) { return 1.0 }
+        if DVec2.length(p) < inner && DVec2.length(q) < inner && DVec2.length(r) < inner { sum += std.f64.abs(turn(b - a, c - a)) * 0.5 }
+    }
+    sum / (kernel.PI * inner * inner)
+}
+@inline @deterministic
+priv fn spot(uv: [f32; 2]) -> DVec2 { DVec2.new(uv[0].to_f64(), uv[1].to_f64()) }
+@inline @deterministic
+priv fn turn(a: DVec2, b: DVec2) -> f64 { a.x * b.y - a.y * b.x }
+
+priv fn any_eye(model: kernel.Model) -> bool {
+    for m in model.materials { if is_eye(m) { return true } }
+    false
+}
+/// Where the parts stand at rest.
+priv fn at_rest(model: kernel.Model) -> Vec<kernel.Affine> { kernel.motion.stands(model.parts, [0.0f64 for _ in model.parts]) }
+
+/// Refuses what is painted as an eye and cannot show one.
+pub fn check(model: kernel.Model) fails { kernel.Fault } {
+    if !any_eye(model) { return }
+    let world = at_rest(model)
+    for i in 0..model.parts.len() {
+        let found = balls(model, model.parts[i], world[i].translation)
+        let most = 0.0
+        for b in found { most = kernel.max(most, b.area) }
+        for b in found {
+            // Chips of a ball that lids cut off stay white.
+            if !(b.area > most * 0.25) { continue }
+            let at = b.middle + world[i].translation
+            let near = "[${kernel.short(kernel.round(at.x * 1000.0) / 1000.0 + 0.0)}, ${kernel.short(kernel.round(at.y * 1000.0) / 1000.0 + 0.0)}, ${kernel.short(kernel.round(at.z * 1000.0) / 1000.0 + 0.0)}]"
+            if !b.round {
+                fail kernel.Fault.new("eye_not_round", "The eye near $near is not one ball. The family \"eye\" bends light as a ball does, and draws the iris in the middle of it.")
+                    .with_fix("Give each eye one `sphere(0.012).at([0.032, 1.6, -0.09]).paint(eye)` or an `ellipsoid` that is not flat, apart from the other eye. For a flat, square or drawn eye use plain materials: a disc for the white and a smaller dark one on it, with roughness 0.2.")
+                    .with_part(model.parts[i].name)
+            }
+            if b.shown < 0.05 {
+                fail kernel.Fault.new("eye_hidden", "The eye near $near shows no iris: other shapes cover the side it looks to.")
+                    .with_fix("Move the ball out until a third of it shows, or cut a wider opening. `gaze: \"out\"` in its material makes it look straight out of the head, and `gaze: [x, y, z]` at a point. For a closed eye paint the ball with the skin.")
+                    .with_part(model.parts[i].name)
+            }
+        }
+    }
+}
+
+/// Lets one bone carry the whole of each eye. Skin shares its bones along a neck, and an eye that
+/// shares them too turns into an egg when the head bends.
+pub fn hold(mut model: kernel.Model) {
+    let .Some(bones) = model.skeleton.clone() else { return }
+    if !any_eye(model) { return }
+    let world = at_rest(model)
+    for i in bones.weights.keys_cloned() {
+        let found = balls(model, model.parts[i], world[i].translation)
+        if found.is_empty() { continue }
+        let weights = bones.weights.get_cloned(i) ?? []
+        let ink = kernel.eval.Ink.new("modeler eyes on bones")
+        ink.bytes(model.parts[i].digest)
+        for b in found {
+            let points: Vec<u32> = []
+            for t in b.triangles { for c in model.parts[i].solid.triangles[t] { points.push(c) } }
+            points.sort()
+            points.dedup()
+            let sums: std.BTreeMap<u16, f64> = std.BTreeMap.new()
+            for p in points { for (bone, share) in weights[p.to_u64()] { sums.insert(bone, (sums.get_cloned(bone) ?? 0.0) + share.to_f64()) } }
+            let (chosen, most) = (0u16, -1.0f64)
+            for (bone, sum) in sums.entries_cloned() { if sum >= most {
+                chosen = bone
+                most = sum
+            } }
+            for p in points { weights[p.to_u64()] = [(chosen, 1.0f32), (0u16, 0.0f32), (0u16, 0.0f32), (0u16, 0.0f32)] }
+            ink.byte((chosen & 255).to_u8())
+            ink.byte((chosen >> 8).to_u8())
+            ink.count(points.len())
+        }
+        bones.weights.insert(i, weights)
+        model.parts[i].digest = ink.hex()
+    }
+    model.skeleton = .Some(bones)
+}

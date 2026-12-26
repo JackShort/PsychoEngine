@@ -1,0 +1,172 @@
+/// Compares whole models: parts, joints, clips and skeletons.
+namespace yard
+
+priv fn numbers(v: [f64]) -> str { std.text.join([kernel.told(x + 0.0) for x in v], " ") }
+priv fn point(v: DVec3) -> str { numbers(v.to_array()) }
+priv fn matrix(m: kernel.Affine) -> str { "${point(m.matrix.x_axis)} ${point(m.matrix.y_axis)} ${point(m.matrix.z_axis)} ${point(m.translation)}" }
+priv fn index(x: Option<u64>) -> str { if x is .Some(n) { "Some($n)" } else { "None" } }
+priv fn amount(x: Option<f64>) -> str { if x is .Some(n) { "Some($n)" } else { "None" } }
+priv fn words(list: [str]) -> str { "[${std.text.join(["\"$w\"" for w in list], ", ")}]" }
+priv fn ends(l: Option<[f64; 2]>) -> str { if l is .Some(x) { "Some(${kernel.shown(x)})" } else { "None" } }
+
+priv fn last_name(variant: str) -> str {
+    let names = variant.split(".")
+    names[names.len() - 1].clone()
+}
+
+/// Everything about a model, one fact on a line, as the dumper of the Rust version writes it.
+priv fn facts(model: kernel.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..model.parts.len() {
+        let p = model.parts[i]
+        let material = if p.material is .Some(m) { "Some($m)" } else { "None" }
+        out.push("part $i ${p.name} parent ${index(p.parent)} material $material mass ${amount(p.mass)} touches ${words(p.touches)}")
+        out.push("part $i origin ${point(p.origin)}")
+        out.push("part $i solid ${p.solid.points.len()} ${p.solid.triangles.len()} ${std.enc.hex_32(kernel.eval.solid_digest(p.solid))}")
+        if p.joint is .Some(j) {
+            out.push("part $i joint ${last_name("${j.kind}")} axis ${point(j.axis)} pitch ${j.pitch} limits ${ends(j.limits)} physics ${std.json.encode(j.physics)}")
+            if j.follows is .Some(f) { out.push("part $i follows ${f.leader} round ${f.round} keeps ${index(f.keeps)} way ${kernel.eval.way_told(f.way)}") }
+        }
+        if p.reach is .Some(r) {
+            out.push("part $i reach ${r.to} from ${point(r.from)} at ${point(r.at)} way ${point(r.way)}")
+            if r.run is .Some(run) { out.push("part $i run ${run.first} ${run.piece} ${run.count} ${run.length} ${run.pitch}") }
+        }
+        for s in p.sockets { out.push("part $i socket ${s.name} ${matrix(s.frame)} accepts ${words(s.accepts)}") }
+        for d in p.decals { out.push("part $i decal ${point(d.frame.point)} ${point(d.frame.normal)} ${point(d.frame.u)} ${point(d.frame.v)}") }
+        for c in p.colliders { out.push("part $i collider ${last_name("${c.kind}")} ${if c.solid is .Some(s) { std.enc.hex_32(kernel.eval.solid_digest(s)) } else { "-" }}") }
+        out.push("part $i digest ${p.digest}")
+    }
+    let rest = model.rest()
+    for i in 0..rest.len() { out.push("rest $i ${matrix(rest[i])}") }
+    out.push("bodies [${std.text.join(["$b" for b in model.bodies()], ", ")}]")
+    if model.bounds() is .Some(b) { out.push("bounds ${point(b.min)} ${point(b.max)}") }
+    for c in model.clips {
+        out.push("clip ${c.name} ${c.seconds} looping ${c.looping}")
+        for t in c.tracks {
+            let to = match t.target { .Part(i) => "part $i", .Bone(i) => "bone $i" }
+            out.push("clip ${c.name} $to keys ${t.keys.len()}")
+            for k in t.keys { out.push("clip ${c.name} $to ${k.time} move ${point(k.translation)} turn ${numbers([k.rotation.x, k.rotation.y, k.rotation.z, k.rotation.w])} scale ${point(k.scale)}") }
+        }
+    }
+    if model.skeleton is .Some(s) {
+        for i in 0..s.bones.len() { out.push("bone $i ${s.bones[i].name} parent ${index(s.bones[i].parent)} head ${point(s.bones[i].head)} tail ${point(s.bones[i].tail)}") }
+        for (i, list) in s.weights.entries_cloned() {
+            let h = std.hash.Blake3.new()
+            for four in list { for w in four {
+                let bits = std.f32.to_bits(w.1)
+                h.update([(w.0 & 255).to_u8(), (w.0 >> 8).to_u8(), (bits & 255).to_u8(), (bits >> 8 & 255).to_u8(), (bits >> 16 & 255).to_u8(), (bits >> 24).to_u8()])
+            } }
+            out.push("weights $i ${list.len()} ${std.enc.hex_32(h.finish())}")
+        }
+        for (i, list) in s.loose.entries_cloned() { out.push("loose $i [${std.text.join(["$x" for x in list], ", ")}]") }
+    }
+    out
+}
+priv fn told_fault(f: kernel.Fault) -> Vec<str> {
+    let part = if f.part is .Some(p) { "Some(\"$p\")" } else { "None" }
+    let line = if f.line is .Some(l) { "Some($l)" } else { "None" }
+    ["fault ${f.code}", "message ${f.message}", "fix ${f.fix}", "part $part", "line $line"]
+}
+
+/// How far two facts are apart: 0 for the same words, the largest difference of their numbers, or none if
+/// they say different things.
+priv fn far_apart(a: str, b: str) -> Option<f64> {
+    if a == b { return .Some(0.0) }
+    let (p, q) = (a.split(" "), b.split(" "))
+    if p.len() != q.len() { return .None }
+    let worst: f64 = 0.0
+    for k in 0..p.len() {
+        if p[k] == q[k] { continue }
+        let .Some(x) = (try std.num.parse_f64(p[k])).ok() else { return .None }
+        let .Some(y) = (try std.num.parse_f64(q[k])).ok() else { return .None }
+        worst = std.f64.max(worst, std.f64.abs(x - y))
+    }
+    .Some(worst)
+}
+
+/// A digest of everything about the model of a document, or about its fault, and none where a part is
+/// not ported. `known_tests` holds what the Rust version gave.
+pub fn model_digest(doc: recipe.Doc) -> Option<str> {
+    let lines = match try kernel.eval.evaluate(doc, mut kernel.eval.Cache.new()) {
+        .Ok(done) => {
+            let all = facts(done.0)
+            all.push("stats ${done.1.nodes} ${done.1.built} ${done.1.reused}")
+            all
+        }
+        .Err(e) => {
+            if e.code == "not_ported" { return .None }
+            told_fault(e)
+        }
+    }
+    let h = std.hash.Blake3.new()
+    for l in lines { h.update("$l\n") }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+/// `digests` prints the digest of every model that is the same.
+pub fn compare_models(folder: str, only: str, most: u64, own: bool, digests: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let names = match try std.sys.Fs.list(folder) {
+        .Ok(list) => [e.name.clone() for e in list]
+        .Err(_) => { std.sys.Stdio.eprintln("$folder: no such folder"); return }
+    }
+    names.sort()
+    let (same, refused, close, other, missing, unread, time) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let farthest: f64 = 0.0
+    let why = std.BTreeMap.new<str, u64>()
+    let shown_ones = 0u64
+    for name in names {
+        if only != "" && only != name { continue }
+        let dir = "$folder/$name"
+        let .Some(bytes) = (try std.sys.Fs.read("$dir/document.json")).ok() else { continue }
+        let .Some(told) = (try std.bytes.to_str(bytes.view_of())).ok() else { continue }
+        let .Some(there) = (try std.sys.Fs.read("$dir/model.txt")).ok() else { continue }
+        let .Some(original) = (try std.bytes.to_str(there.view_of())).ok() else { continue }
+        let doc = match try std.json.decode<recipe.Doc>(told) { .Ok(d) => d, .Err(_) => { std.sys.Stdio.eprintln("$name: the document cannot be read"); unread += 1; continue } }
+        let cache = kernel.eval.Cache.with_limit(1 << 40)
+        if !own {
+            let sound = true
+            for i in 0..doc.nodes.len() { for r in doc.nodes[i].op.inputs() { if r.to_u64() >= i { sound = false } } }
+            if sound {
+                let hashes = kernel.eval.node_hashes(doc)
+                for i in 0..doc.nodes.len() { if read_original("$dir/ready/$i.shape") is .Some(o) { let _ = cache.put(hashes[i], o.shape.clone()) } }
+            }
+        }
+        let start = std.sys.Clock.now()
+        let made = try kernel.eval.evaluate(doc, mut cache)
+        time += std.sys.Clock.now() - start
+        let lines = match made {
+            .Ok(done) => facts(done.0)
+            .Err(e) => {
+                if e.code == "not_ported" { missing += 1; why.insert(e.message.clone(), (why.get_cloned(e.message) ?? 0) + 1); continue }
+                told_fault(e)
+            }
+        }
+        let wanted = [l.clone() for l in original.split("\n") if l != "" && !l.starts_with("stats ") && !l.starts_with("note ") && !l.starts_with("narrowed ") && !l.starts_with("painted ")]
+        let worst: f64 = 0.0
+        let odd = ""
+        if lines.len() != wanted.len() { odd = "${lines.len()} facts, original ${wanted.len()}" }
+        for k in 0..std.num.min(lines.len(), wanted.len()) {
+            let off = far_apart(lines[k], wanted[k])
+            // Digests differ with the last bit of a number.
+            if off is .None && worst > 0.0 && lines[k].contains(" digest ") && wanted[k].contains(" digest ") { continue }
+            if off is .Some(x) { worst = std.f64.max(worst, x) } else { odd = "$odd\n      ${lines[k]}\n      ${wanted[k]}"; break }
+        }
+        // What was built is only the same where all of it ran here.
+        if own && odd == "" { if made is .Ok(done) {
+            let built = "stats ${done.1.nodes} ${done.1.built} ${done.1.reused}"
+            if !(original.split("\n").contains(built)) { odd = "\n      $built" }
+        } }
+        if digests && odd == "" && worst == 0.0 { let _ = try std.sys.Stdio.write_out("$name ${model_digest(doc) ?? "-"}\n") }
+        if odd == "" && worst == 0.0 { same += 1; if wanted[0].starts_with("fault ") { refused += 1 }; continue }
+        if odd == "" && worst < 1.0e-9 { close += 1; farthest = std.f64.max(farthest, worst); continue }
+        other += 1
+        if shown_ones < most {
+            shown_ones += 1
+            let named = (try std.sys.Fs.read("$dir/test.txt")).ok()
+            let from = if named is .Some(b) { (try std.bytes.to_str(b.view_of())).ok() ?? "" } else { "" }
+            std.sys.Stdio.eprintln("$name $from: ${if odd == "" { "up to $worst apart" } else { odd }}")
+        }
+    }
+    std.sys.Stdio.eprintln("same $same ($refused of them refused in the same words)  close $close (up to $farthest)  other $other  missing $missing  unread $unread  ${time / 1000000} ms")
+    why.for_each { k, v => std.sys.Stdio.eprintln("  $v  $k") }
+}

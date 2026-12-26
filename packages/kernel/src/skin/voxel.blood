@@ -1,0 +1,210 @@
+/// Which bone is nearest when walking through the body. A plain distance would let a hand that hangs
+/// beside the hip pull on the hip. After Dionne and de Lasa, "Geodesic Voxel Binding for Production
+/// Character Meshes" (2013), a wave runs from every bone through a grid of the solid's inside. Outside
+/// it moves slowly, so loose pieces and bones outside the skin still get an answer.
+namespace kernel.skin
+
+/// Voxels along the longest side.
+priv const FINE: f64 = 110.0
+priv const MOST: f64 = 1_500_000.0
+/// How much further a step outside the body counts.
+priv const AWAY: f64 = 6.0
+
+@derive(Copy, Eq)
+pub struct Cell {
+    x: i64
+    y: i64
+    z: i64
+}
+pub struct Voxels {
+    origin: DVec3
+    pub size: f64
+    /// Voxels along each axis.
+    n: Cell
+    inside: Vec<bool>
+    /// Walking distance to the nearest bone, and that bone.
+    distance: Vec<f64>
+    bone: Vec<u16>
+}
+/// A place that the wave has reached, the nearest first and then the lower bone.
+@derive(Copy)
+priv struct Front {
+    far: f64
+    bone: u16
+    at: u32
+}
+impl Eq for Front { fn eq(a: Self, b: Self) -> bool { a.far == b.far && a.bone == b.bone && a.at == b.at } }
+impl Ord for Front {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.far != b.far { return if a.far < b.far { .Greater } else { .Less } }
+        if a.bone != b.bone { return if a.bone < b.bone { .Greater } else { .Less } }
+        if a.at != b.at { return if a.at < b.at { .Greater } else { .Less } }
+        .Equal
+    }
+    fn unordered(v: Self) -> bool { v.far != v.far }
+}
+
+/// `triangles` belong to closed solids and may overlap.
+pub fn Voxels.new(triangles: [[DVec3; 3]], bones: [[DVec3; 2]]) -> Voxels {
+    let (low, high) = (DVec3.ONE * kernel.INFINITY, DVec3.ONE * -kernel.INFINITY)
+    for t in triangles { for p in t { low = kernel.min3(low, p); high = kernel.max3(high, p) } }
+    for b in bones { for p in b { low = kernel.min3(low, p); high = kernel.max3(high, p) } }
+    if triangles.is_empty() && bones.is_empty() {
+        low = DVec3.ZERO
+        high = DVec3.ONE
+    }
+    let b = kernel.Bounds { min: low, max: high }
+    let s = kernel.max3(b.size(), DVec3.ONE * (kernel.max_element(b.size()) * 0.02))
+    let size = kernel.max(kernel.max_element(s) / FINE, pe_math.libm_cbrt(s.x * s.y * s.z / MOST))
+    // An odd count along X puts a layer on the middle, so left and right get the same grid.
+    let along = |x: f64| -> i64 { (std.f64.ceil(x / size).to_i64() + 3) | 1 }
+    let n = Cell { x: along(s.x), y: along(s.y), z: along(s.z) }
+    let origin = b.center() - DVec3.new((n.x - 1).to_f64(), (n.y - 1).to_f64(), (n.z - 1).to_f64()) * size * 0.5
+    let count = (n.x * n.y * n.z).to_u64()
+    let out = Voxels { origin, size, n, inside: [false for _ in 0..count], distance: [kernel.INFINITY for _ in 0..count], bone: [0u16 for _ in 0..count] }
+    out.fill(triangles)
+    out.walk(bones)
+    out
+}
+@inline @deterministic
+priv fn Voxels.slot(v: Voxels, x: i64, y: i64, z: i64) -> u64 { ((z * v.n.y + y) * v.n.x + x).to_u64() }
+@deterministic
+priv fn Voxels.cell(v: Voxels, p: DVec3) -> Cell {
+    let q = kernel.over(p - v.origin, v.size)
+    let near = |x: f64, n: i64| -> i64 { std.num.clamp(kernel.round(x).to_i64(), 0, n - 1) }
+    Cell { x: near(q.x, v.n.x), y: near(q.y, v.n.y), z: near(q.z, v.n.z) }
+}
+
+/// Counts crossings along X. A voxel is inside where the surface has been entered more often than left.
+priv fn Voxels.fill(mut v: Voxels, triangles: [[DVec3; 3]]) {
+    let rows: Vec<Vec<(f64, i64)>> = [[] for _ in 0..(v.n.y * v.n.z).to_u64()]
+    for t in triangles {
+        let (a, b, c) = (t[0], t[1], t[2])
+        let area = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y)
+        if area == 0.0 { continue }
+        let (lo, hi) = (v.cell(kernel.min3(kernel.min3(a, b), c)), v.cell(kernel.max3(kernel.max3(a, b), c)))
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                // Off the grid a little, so rays do not run along edges.
+                let (py, pz) = (v.origin.y + (y.to_f64() + 1.37e-4) * v.size, v.origin.z + (z.to_f64() + 2.11e-4) * v.size)
+                let u = beside(b, c, py, pz) / area
+                let w = beside(c, a, py, pz) / area
+                let x = beside(a, b, py, pz) / area
+                if u >= 0.0 && w >= 0.0 && x >= 0.0 {
+                    rows[(z * v.n.y + y).to_u64()].push((a.x * u + b.x * w + c.x * x, if area > 0.0 { -1i64 } else { 1i64 }))
+                }
+            }
+        }
+    }
+    for row in 0..rows.len() {
+        let hits = rows[row].clone()
+        hits.sort_by(|a: (f64, i64), b: (f64, i64)| -> Ordering { kernel.motion.by_size(a.0, b.0) })
+        let (depth, k) = (0i64, 0u64)
+        for x in 0..v.n.x {
+            let at = v.origin.x + x.to_f64() * v.size
+            while k < hits.len() && hits[k].0 <= at {
+                depth += hits[k].1
+                k += 1
+            }
+            v.inside[row * v.n.x.to_u64() + x.to_u64()] = depth > 0
+        }
+    }
+    // Parts thinner than a voxel still count, or they would fall apart.
+    for t in triangles {
+        for p in [kernel.over(t[0] + t[1] + t[2], 3.0), (t[0] + t[1]) * 0.5, (t[1] + t[2]) * 0.5, (t[2] + t[0]) * 0.5] {
+            let c = v.cell(p)
+            v.inside[v.slot(c.x, c.y, c.z)] = true
+        }
+    }
+}
+@inline @deterministic
+priv fn beside(p: DVec3, q: DVec3, y: f64, z: f64) -> f64 { (q.y - p.y) * (z - p.z) - (q.z - p.z) * (y - p.y) }
+
+priv fn Voxels.walk(mut v: Voxels, bones: [[DVec3; 2]]) {
+    let open = std.BinaryHeap.new<Front>()
+    for b in 0..bones.len() {
+        let (head, tail) = (bones[b][0], bones[b][1])
+        let steps = kernel.max(std.f64.ceil(kernel.distance(head, tail) / v.size * 2.0), 1.0).to_u64()
+        for k in 0..=steps {
+            let c = v.cell(kernel.lerp(head, tail, k.to_f64() / steps.to_f64()))
+            let middle = v.origin + DVec3.new(c.x.to_f64(), c.y.to_f64(), c.z.to_f64()) * v.size
+            v.offer(mut open, v.slot(c.x, c.y, c.z), to_bone(middle, bones[b]), b.to_u16())
+        }
+    }
+    let steps: Vec<(Cell, f64)> = []
+    for k in 0i64..27i64 {
+        if k == 13 { continue }
+        let s = Cell { x: k % 3 - 1, y: k / 3 % 3 - 1, z: k / 9 - 1 }
+        steps.push((s, DVec3.length(DVec3.new(s.x.to_f64(), s.y.to_f64(), s.z.to_f64())) * v.size))
+    }
+    let (nx, ny, nz) = (v.n.x, v.n.y, v.n.z)
+    while open.pop() is .Some(f) {
+        let i = f.at.to_u64()
+        if f.far != v.distance[i] || f.bone != v.bone[i] { continue }
+        let at = i.to_i64()
+        let (x, y, z) = (at % nx, at / nx % ny, at / (nx * ny))
+        for (step, length) in steps {
+            let (tx, ty, tz) = (x + step.x, y + step.y, z + step.z)
+            if tx < 0 || ty < 0 || tz < 0 || tx >= nx || ty >= ny || tz >= nz { continue }
+            let j = ((tz * ny + ty) * nx + tx).to_u64()
+            v.offer(mut open, j, f.far + (if v.inside[i] && v.inside[j] { length } else { length * AWAY }), f.bone)
+        }
+    }
+}
+@inline
+priv fn Voxels.offer(mut v: Voxels, mut open: std.BinaryHeap<Front>, i: u64, far: f64, bone: u16) {
+    if far < v.distance[i] || (far == v.distance[i] && bone < v.bone[i]) {
+        v.distance[i] = far
+        v.bone[i] = bone
+        open.push(Front { far, bone, at: i.to_u32() })
+    }
+}
+
+/// The place of the `k`th voxel of the five by five by five around `c`, if the grid has it.
+@inline @deterministic
+priv fn Voxels.spot(v: Voxels, c: Cell, k: u64) -> Option<u64> {
+    let k = k.to_i64()
+    let (x, y, z) = (c.x + k % 5 - 2, c.y + k / 5 % 5 - 2, c.z + k / 25 - 2)
+    if x < 0 || y < 0 || z < 0 || x >= v.n.x || y >= v.n.y || z >= v.n.z { .None } else { .Some(v.slot(x, y, z)) }
+}
+/// The walking distance to the nearest bone, and every bone that is the nearest one a few steps away
+/// through the body. Not across a gap, or a leg would hear from the hand beside it.
+@deterministic
+pub fn Voxels.near(v: Voxels, p: DVec3) -> (f64, Vec<u16>) {
+    let c = v.cell(p)
+    let seen: [bool; 125] = [false; 125]
+    let open: Vec<u64> = [62]
+    seen[62] = true
+    let out: Vec<u16> = []
+    let least = kernel.INFINITY
+    while (try open.pop()).ok() is .Some(k) {
+        let .Some(i) = v.spot(c, k) else { continue }
+        let at: [u64; 3] = [k % 5, k / 5 % 5, k / 25]
+        if at[0] >= 1 && at[0] < 4 && at[1] >= 1 && at[1] < 4 && at[2] >= 1 && at[2] < 4 { least = kernel.min(least, v.distance[i]) }
+        out.push(v.bone[i])
+        let step = 1u64
+        for axis in 0u64..3u64 {
+            if at[axis] > 0 { v.enter(c, k - step, mut seen, mut open) }
+            if at[axis] < 4 { v.enter(c, k + step, mut seen, mut open) }
+            step *= 5
+        }
+    }
+    out.sort()
+    out.dedup()
+    (least, out)
+}
+@inline
+priv fn Voxels.enter(v: Voxels, c: Cell, to: u64, mut seen: [bool; 125], mut open: Vec<u64>) {
+    if seen[to] { return }
+    if v.spot(c, to) is .Some(i) { if v.inside[i] {
+        seen[to] = true
+        open.push(to)
+    } }
+}
+
+@deterministic
+pub fn to_bone(p: DVec3, line: [DVec3; 2]) -> f64 {
+    let along = line[1] - line[0]
+    let t = kernel.clamp(DVec3.dot(p - line[0], along) / kernel.max(DVec3.length_squared(along), 1.0e-300), 0.0, 1.0)
+    kernel.distance(p, line[0] + along * t)
+}

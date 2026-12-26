@@ -1,0 +1,465 @@
+/// Joints that move with another one: which leads, by how much, and how far each one gets.
+///
+/// A linkage that keeps the length of a link closes a loop, and for that no short formula fits every
+/// case. So the driver goes through its whole range in small steps from rest, and at each one the
+/// follower is put where the link has its length again, next to where it was. That stays on the side of
+/// the loop on which the model was built, also through the places where both sides meet. What comes out
+/// is kept as a smooth curve with few points.
+namespace kernel.eval
+
+/// Pairs that one recipe may list for a joint.
+priv const PAIRS: u64 = 256
+/// Metres by which the kept curve may miss the length of its link.
+priv const MISS: f64 = 2.0e-5
+/// Points of a curve.
+priv const POINTS: u64 = 96
+
+pub fn slides(p: kernel.Part) -> bool { if p.joint is .Some(j) { j.kind == .Slider } else { false } }
+/// Turns without end, or as good as that.
+priv fn endless(p: kernel.Part) -> bool { if p.joint is .Some(j) { j.limits is .None && j.kind != .Slider } else { false } }
+priv fn limits_of(p: kernel.Part) -> Option<[f64; 2]> { if p.joint is .Some(j) { j.limits } else { .None } }
+/// Recipe units in the model's own.
+priv fn unit_of(p: kernel.Part) -> f64 { if slides(p) { 1.0 } else { kernel.PI / 180.0 } }
+/// Values that count as the same, in degrees or metres.
+priv fn same_for(p: kernel.Part) -> f64 { if slides(p) { 1.0e-4 } else { 0.05 } }
+priv fn shown_for(p: kernel.Part, x: f64) -> str {
+    let x = kernel.round(x / unit_of(p) * 1.0e4) / 1.0e4 + 0.0
+    if slides(p) { "${kernel.short(x)} m" } else { "${kernel.short(kernel.round(x * 100.0) / 100.0 + 0.0)}\u{b0}" }
+}
+/// For a line to copy, rounded inward so that it still fits.
+priv fn inward(ends: [f64; 2], p: kernel.Part) -> str {
+    let step = if slides(p) { 1000.0 } else { 10.0 }
+    let (lo, hi) = (ends[0] / unit_of(p) * step, ends[1] / unit_of(p) * step)
+    "limits: [${kernel.short(std.f64.ceil(lo - 1.0e-6) / step + 0.0)}, ${kernel.short(std.f64.floor(hi + 1.0e-6) / step + 0.0)}]"
+}
+/// What the recipe says about how the part with this name follows.
+priv fn asked(doc: recipe.Doc, name: str) -> Option<recipe.DocFollows> {
+    let .Some(i) = listed_part(doc, name) else { return .None }
+    if doc.parts[i].joint is .Some(j) { j.follows.clone() } else { .None }
+}
+
+pub fn follow_joints(doc: recipe.Doc, mut parts: Vec<kernel.Part>) fails { kernel.Fault } {
+    let asks = [asked(doc, p.name) for p in parts]
+    let order: Vec<u64> = []
+    for i in 0..parts.len() {
+        let row: Vec<u64> = [i]
+        while true {
+            let k = row[row.len() - 1]
+            if order.contains(k) { break }
+            let .Some(ask) = asks[k] else { break }
+            let .Some(to) = kernel.part_named(parts, ask.joint) else {
+                fail about_part(doc, parts[k].name, unknown_part(doc, ask.joint, "The joint of `${parts[k].name}` follows"))
+            }
+            for start in 0..row.len() {
+                if row[start] != to { continue }
+                let names = ["`${parts[r].name}`" for r in row[start..row.len()]]
+                names.push("`${parts[to].name}`")
+                fail about_part(doc, parts[k].name, kernel.Fault.new("follow_cycle", "These joints follow each other in a circle, so none of them leads: ${std.text.join(names, " to ")}.")
+                    .with_fix("Leave `follows` out for the one that a hand or a motor moves, such as `${parts[to].name}`."))
+            }
+            row.push(to)
+        }
+        row.reverse()
+        for k in row { if asks[k] is .Some(_) { order.push(k) } }
+    }
+    let done = [false for _ in parts]
+    for i in order {
+        if done[i] { continue }
+        done[i] = true
+        let .Some(ask) = asks[i] else { continue }
+        let .Some(leader) = kernel.part_named(parts, ask.joint) else { continue }
+        let made = try one_follow(doc, parts, i, leader, ask)
+        let (follow, limits) = match move made { .Ok(x) => x, .Err(e) => { fail about_part(doc, parts[i].name, e.clone()) } }
+        let ink = Ink.new("modeler joint that follows")
+        ink.bytes(parts[i].digest)
+        ink.bytes(parts[leader].name)
+        ink.bytes("${way_told(follow.way)}${if limits is .Some(l) { "Some(${kernel.shown(l)})" } else { "None" }}")
+        parts[i].digest = ink.hex()
+        if parts[i].joint is .Some(j) {
+            let own = j.clone()
+            own.follows = .Some(follow)
+            own.limits = limits
+            parts[i].joint = .Some(own)
+        }
+    }
+}
+/// How digests tell a way.
+pub fn way_told(w: kernel.motion.Way) -> str {
+    match w {
+        .Times(k) => "Times($k)"
+        .Values(p) => "Values([${std.text.join([kernel.shown(q) for q in p], ", ")}])"
+        .Curve(p) => "Curve([${std.text.join([kernel.shown(q) for q in p], ", ")}])"
+    }
+}
+
+/// How part `i` follows `leader`, and how far that takes it.
+priv fn one_follow(doc: recipe.Doc, parts: [kernel.Part], i: u64, leader: u64, ask: recipe.DocFollows) -> (kernel.motion.Follow, Option<[f64; 2]>) fails { kernel.Fault } {
+    let (p, l) = (parts[i].clone(), parts[leader].clone())
+    let (name, other) = (p.name.clone(), l.name.clone())
+    // The part that keeps its length, and whether it stretches.
+    let link: Option<(u64, bool)> = .None
+    if ask.keeps is .Some(rod) {
+        let .Some(k) = kernel.part_named(parts, rod) else { fail unknown_part(doc, rod, "The joint of `$name` keeps the length of") }
+        let stretches = if listed_part(doc, rod) is .Some(n) { if doc.parts[n].reach is .Some(r) { r.stretch is .Some(_) } else { false } } else { false }
+        link = .Some((k, stretches))
+    }
+    let .Some(own) = p.joint else { fail kernel.Fault.new("follow_joint", "Only a part with a joint can follow another.") }
+    if own.kind == .Ball || own.kind == .Screw {
+        fail kernel.Fault.new("follow_joint", "`$name` has a ${if own.kind == .Ball { "ball joint" } else { "screw" }}, which cannot follow another joint.")
+            .with_fix("Use a hinge, a slider or a spin. For a screw: a spin, with a slider that follows it by its pitch / 360.")
+    }
+    let .Some(lead) = l.joint else {
+        let joints: Vec<str> = []
+        for q in parts { if q.joint is .Some(_) && q.name != name && joints.len() < 12 { joints.push("`${q.name}`") } }
+        fail kernel.Fault.new("follow_joint", "The joint of `$name` follows `$other`, which has none.")
+            .with_fix("Name a part with a joint${if joints.is_empty() { "" } else { ": ${std.text.join(joints, ", ")}" }}.")
+    }
+    if lead.kind == .Ball {
+        fail kernel.Fault.new("follow_joint", "`$name` follows `$other`, whose ball joint leans every way and has no single value.").with_fix("Follow a hinge, a slider, a spin or a screw.")
+    }
+    let ways = 0u64
+    if ask.times is .Some(_) { ways += 1 }
+    if ask.values is .Some(_) { ways += 1 }
+    if ask.keeps is .Some(_) { ways += 1 }
+    if ways > 1 { fail kernel.Fault.new("follow_way", "`$name` says in more than one way how it follows `$other`.").with_fix("Keep one of times, values and keeps.") }
+    let (round_way, scale) = (endless(l), unit_of(p) / unit_of(l))
+    let whole = lead.limits
+    if whole is .None && round_way { whole = .Some([0.0, kernel.TAU]) }
+    let way = if link is .Some((k, stretches)) { keep_length(parts, i, leader, k, stretches, whole)? }
+        else if ask.values is .Some(pairs) { by_values(p, l, pairs, whole)? }
+        else { by_times(p, l, ask.times, scale)? }
+    let made = kernel.motion.Follow { leader, way, round: round_way, keeps: if link is .Some((k, _)) { .Some(k) } else { .None } }
+    let on_and_on = if round_way { std.f64.abs(made.rise()) > 1.0e-6 } else { whole is .None && made.way is .Times(_) }
+    if on_and_on {
+        if round_way && slides(p) {
+            fail kernel.Fault.new("follow_endless", "`$other` turns without end, and `$name` would slide on with every turn.")
+                .with_fix("Let `$other` be a hinge with limits, or let `$name` go there and back with values: [[0, 0], [180, 0.1], [360, 0]].")
+        }
+        if own.limits is .Some(stops) {
+            fail kernel.Fault.new("follow_limits", "`$name` follows `$other`, which has no limits, but stops at ${shown_for(p, stops[0])} and ${shown_for(p, stops[1])}.")
+                .with_fix("Give `$other` the limits and leave them out for `$name`.")
+        }
+        return (made, .None)
+    }
+    let ends = whole ?? (match made.way { .Values(v) => [v[0][0], v[v.len() - 1][0]], _ => [0.0, 0.0] })
+    let range = made.range(ends)
+    let slack = same_for(p) * unit_of(p)
+    if own.limits is .Some(stops) {
+        let (lo, hi) = (stops[0], stops[1])
+        if range[0] < lo - slack || range[1] > hi + slack {
+            // How far the leader may go before this one is past its own limits.
+            let far = whole ?? [-1.0, 1.0]
+            let fits = [last_fit(made, far[0], lo - slack, hi + slack), last_fit(made, far[1], lo - slack, hi + slack)]
+            fail kernel.Fault.new("follow_limits", "`$other` takes `$name` from ${shown_for(p, range[0])} to ${shown_for(p, range[1])}, but the limits of `$name` are ${shown_for(p, lo)} to ${shown_for(p, hi)}.")
+                .with_fix("Leave the limits of `$name` out, because they follow from `$other`, or give `$other` ${inward(fits, l)}.")
+        }
+    }
+    if own.kind == .Hinge && range[1] - range[0] > kernel.TAU + 1.0e-6 {
+        fail kernel.Fault.new("follow_turns", "`$other` turns `$name` from ${shown_for(p, range[0])} to ${shown_for(p, range[1])}. A hinge covers at most 360\u{b0} in all.")
+            .with_fix("Give `$name` a spin({ axis, at }) instead.")
+    }
+    (made, .Some(range))
+}
+priv fn last_fit(f: kernel.motion.Follow, to: f64, lo: f64, hi: f64) -> f64 {
+    let out = 0.0
+    for k in 1u64..=720u64 {
+        let x = to * k.to_f64() / 720.0
+        let y = f.value(x)
+        if !(y >= lo && y <= hi) { break }
+        out = x
+    }
+    out
+}
+
+priv fn by_times(p: kernel.Part, l: kernel.Part, asked: Option<f64>, scale: f64) -> kernel.motion.Way fails { kernel.Fault } {
+    let (name, other) = (p.name.clone(), l.name.clone())
+    if asked is .None && slides(p) != slides(l) {
+        fail kernel.Fault.new("follow_way", "`$name` ${if slides(p) { "slides" } else { "turns" }} and `$other` ${if slides(l) { "slides" } else { "turns" }}, so say how far it goes for each ${if slides(l) { "metre" } else { "degree" }}.")
+            .with_fix(if slides(p) { "follows: { joint: \"$other\", times: 0.05 / 360 } for 5 cm in one turn" } else { "follows: { joint: \"$other\", times: 360 / 0.5 } for one turn in 0.5 m" })
+    }
+    let times = asked ?? 1.0
+    if !std.f64.is_finite(times) || std.f64.abs(times) < 1.0e-9 || std.f64.abs(times) > 1.0e6 {
+        fail kernel.Fault.new("follow_way", "`$name` follows `$other` ${kernel.short(times)} times, so it ${if times == 0.0 { "never moves" } else { "cannot say where it is" }}.").with_fix("times: -1")
+    }
+    .Times(times * scale)
+}
+
+priv fn by_values(p: kernel.Part, l: kernel.Part, pairs: [[f64; 2]], whole: Option<[f64; 2]>) -> kernel.motion.Way fails { kernel.Fault } {
+    let (name, other) = (p.name.clone(), l.name.clone())
+    let odd = pairs.len() < 2 || pairs.len() > PAIRS
+    for q in pairs { for x in q { if !std.f64.is_finite(x) || std.f64.abs(x) > 1.0e6 { odd = true } } }
+    if odd { fail kernel.Fault.new("follow_values", "The values of `$name` need 2 to $PAIRS pairs of ordinary numbers.").with_fix("values: [[0, 0], [90, 45]] puts `$name` at 45 when `$other` is at 90") }
+    let all: Vec<[f64; 2]> = [[q[0] * unit_of(l), q[1] * unit_of(p)] for q in pairs]
+    all.sort_by(|a: [f64; 2], b: [f64; 2]| -> Ordering { kernel.motion.by_size(a[0], b[0]) })
+    for k in 1..all.len() {
+        if all[k][0] - all[k - 1][0] < 1.0e-9 {
+            fail kernel.Fault.new("follow_values", "The values of `$name` have two pairs for `$other` at ${shown_for(l, all[k - 1][0])}.").with_fix("Give each value of the other joint once.")
+        }
+    }
+    let (first, last) = (all[0], all[all.len() - 1])
+    let slack = same_for(l) * unit_of(l)
+    if whole is .Some(_) && endless(l) {
+        if std.f64.abs(last[0] - first[0] - kernel.TAU) > slack {
+            fail kernel.Fault.new("follow_values", "`$other` turns without end, so the values of `$name` must cover one whole turn. They go from ${shown_for(l, first[0])} to ${shown_for(l, last[0])}.").with_fix("values: [[0, 0], [180, 0.1], [360, 0]]")
+        }
+        let rise = (last[1] - first[1]) / kernel.TAU
+        if std.f64.abs(last[1] - first[1]) > same_for(p) * unit_of(p) && (slides(p) || std.f64.abs(rise - kernel.round(rise)) > 1.0e-3) {
+            fail kernel.Fault.new("follow_values", "After a whole turn of `$other` the values of `$name` end at ${shown_for(p, last[1])} and not where they began, at ${shown_for(p, first[1])}, so it would jump.")
+                .with_fix("End with [${kernel.short(kernel.round(last[0] / unit_of(l) * 100.0) / 100.0)}, ${kernel.short(first[1] / unit_of(p))}]")
+        }
+    } else if whole is .Some(ends) {
+        let (lo, hi) = (ends[0], ends[1])
+        if first[0] > lo + slack || last[0] < hi - slack {
+            let end = if first[0] > lo + slack { lo } else { hi }
+            fail kernel.Fault.new("follow_values", "`$other` goes from ${shown_for(l, lo)} to ${shown_for(l, hi)}, but the values of `$name` only cover ${shown_for(l, first[0])} to ${shown_for(l, last[0])}.")
+                .with_fix("Add a pair for `$other` at ${kernel.short(kernel.round(end / unit_of(l) * 1.0e4) / 1.0e4)}.")
+        }
+    }
+    let made = kernel.motion.Follow { leader: 0, way: .Values(all), round: endless(l), keeps: .None }
+    let rest = made.value(0.0)
+    if std.f64.abs(rest) > same_for(p) * unit_of(p) {
+        fail kernel.Fault.new("follow_values", "The model is built with both joints at 0, but the values put `$name` at ${shown_for(p, rest)} when `$other` is at 0.")
+            .with_fix("Include the pair [0, 0], and count both joints from the pose you model in.")
+    }
+    made.way.clone()
+}
+
+/// The loop of a link: how much longer than at rest the way between its two places is, for a value of
+/// the driver and one of the follower.
+priv struct Ring {
+    parts: Vec<kernel.Part>
+    follower: u64
+    driver: u64
+    link: u64
+    long: f64
+    /// A small and a large step of the follower.
+    steps: [f64; 2]
+}
+@deterministic
+priv fn Ring.value(l: Ring, i: u64, x: f64, y: f64) -> f64 {
+    if i == l.driver { return x }
+    if i == l.follower { return y }
+    if l.parts[i].joint is .Some(j) { if j.follows is .Some(f) { return f.value(l.value(f.leader, x, y)) } }
+    0.0
+}
+/// Where one part is, from its parents alone.
+@deterministic
+priv fn Ring.at(l: Ring, i: u64, x: f64, y: f64) -> kernel.Affine {
+    let above = if l.parts[i].parent is .Some(k) { l.at(k, x, y) } else { kernel.Affine.IDENTITY }
+    if l.parts[i].reach is .Some(r) { return above.mul(r.local(above, l.at(r.to, x, y))) }
+    let rest = above.mul(kernel.Affine.from_translation(l.parts[i].origin))
+    if l.parts[i].joint is .Some(j) { rest.mul(j.motion(l.value(i, x, y))) } else { rest }
+}
+@deterministic
+priv fn Ring.off(l: Ring, x: f64, y: f64) -> f64 {
+    let .Some(r) = l.parts[l.link].reach else { return 0.0 }
+    let .Some(up) = l.parts[l.link].parent else { return 0.0 }
+    kernel.distance(l.at(up, x, y).point(r.from), l.at(r.to, x, y).point(r.at)) - l.long
+}
+/// The follower's values near `guess` at which the link has its length: the next one above it and the
+/// next below, the nearer first.
+@deterministic
+priv fn Ring.near(l: Ring, x: f64, guess: f64) -> Vec<f64> {
+    let (step, most) = (l.steps[0], l.steps[1])
+    let count = std.f64.ceil(most / step).to_u64()
+    let here = l.off(x, guess)
+    if std.f64.abs(here) <= l.long * 1.0e-10 { return [guess] }
+    let out: Vec<f64> = []
+    let close = (std.f64.abs(here), guess)
+    for way in [1.0f64, -1.0f64] {
+        let last = (guess, here)
+        for k in 1..=count {
+            let y = guess + way * step * k.to_f64()
+            let off = l.off(x, y)
+            if std.f64.abs(off) < close.0 { close = (std.f64.abs(off), y) }
+            if (off < 0.0) != (last.1 < 0.0) {
+                let (a, b) = (last.0, y)
+                for _ in 0u64..48u64 {
+                    let middle = (a + b) * 0.5
+                    if (l.off(x, middle) < 0.0) == (last.1 < 0.0) { a = middle } else { b = middle }
+                }
+                out.push((a + b) * 0.5)
+                break
+            }
+            last = (y, off)
+        }
+    }
+    if out.is_empty() {
+        // Where the two sides of the loop meet it only touches zero.
+        let (a, b) = (close.1 - step, close.1 + step)
+        for _ in 0u64..60u64 {
+            let (p, q) = (a + (b - a) / 3.0, b - (b - a) / 3.0)
+            if std.f64.abs(l.off(x, p)) < std.f64.abs(l.off(x, q)) { b = q } else { a = p }
+        }
+        let y = (a + b) * 0.5
+        if std.f64.abs(l.off(x, y)) < kernel.max(l.long, 0.01) * 2.0e-6 { out.push(y) }
+    }
+    if out.len() == 2 { if std.f64.abs(out[1] - guess) < std.f64.abs(out[0] - guess) { out.reverse() } }
+    out
+}
+
+/// Whether the joint of a part is the leader's own or follows it.
+priv fn led_from(parts: [kernel.Part], i: u64, leader: u64) -> bool {
+    let next: Option<u64> = .Some(i)
+    while next is .Some(k) {
+        if k == leader { return true }
+        next = kernel.motion.led_by(parts[k])
+    }
+    false
+}
+
+/// The curve on which the length of `link` stays what it is at rest.
+priv fn keep_length(parts: [kernel.Part], i: u64, leader: u64, link: u64, stretches: bool, whole: Option<[f64; 2]>) -> kernel.motion.Way fails { kernel.Fault } {
+    let (name, other, rod) = (parts[i].name.clone(), parts[leader].name.clone(), parts[link].name.clone())
+    let odd = parts[link].parent is .None
+    let .Some(r) = parts[link].reach else { fail no_link(name, rod) }
+    if odd { fail no_link(name, rod) }
+    let up = parts[link].parent ?? 0
+    if stretches {
+        fail kernel.Fault.new("follow_link", "`$name` keeps the length of `$rod`, but `$rod` stretches.").with_fix("Leave `stretch` out for `$rod`, or say with `values` how `$name` follows.")
+    }
+    let .Some(ends) = whole else {
+        fail kernel.Fault.new("follow_endless", "`$other` slides without limits, so nobody can say how far `$name` must go.").with_fix("Give `$other` limits.")
+    }
+    let (lo, hi) = (ends[0], ends[1])
+    let paths = kernel.motion.paths(parts)
+    let between = kernel.motion.between(paths[up], paths[r.to])
+    if !between.contains(i) {
+        fail kernel.Fault.new("follow_loop", "Turning `$name` does not change how far apart the two places of `$rod` are.").with_fix("One end of `$rod` must be on `$name`, or on a part that hangs on it.")
+    }
+    let moved = for k in between { if k != i && led_from(parts, k, leader) { break true } } else { false }
+    if !moved {
+        fail kernel.Fault.new("follow_loop", "Moving `$other` does not change how far apart the two places of `$rod` are, so `$name` would never move.").with_fix("One end of `$rod` must be on `$other`, or on a part that hangs on it.")
+    }
+    for k in between {
+        if k == i || led_from(parts, k, leader) { continue }
+        let third = parts[k].name.clone()
+        fail kernel.Fault.new("follow_loop", "How far apart the two places of `$rod` are also hangs on `$third`, which does not move with `$other`.").with_fix("Let `$third` follow `$other`, or let `$name` follow `$third` if that one leads.")
+    }
+    let long = DVec3.length(r.way)
+    let steps = if slides(parts[i]) { [long * 2.0e-3, long * 0.4] } else { [kernel.radians(0.5), kernel.radians(45.0)] }
+    let all = Ring { parts: [p.clone() for p in parts], follower: i, driver: leader, link, long, steps }
+    let probe = kernel.max(kernel.max(0.0, std.f64.abs(all.off(0.0, -1.0 * steps[0]))), std.f64.abs(all.off(0.0, steps[0])))
+    if long < 1.0e-6 || probe < long * 1.0e-9 {
+        fail kernel.Fault.new("follow_loop", "Moving `$name` does not change the length of `$rod`, because their places are in line with its axis.").with_fix("Put the place on `$name` away from its axis.")
+    }
+    let free = endless(parts[leader])
+    let step = if slides(parts[leader]) { (hi - lo) / 400.0 } else { kernel.radians(0.5) }
+    let row: Vec<[f64; 2]> = [[0.0, 0.0]]
+    for end in if free { [kernel.TAU, 0.0] } else { [hi, lo] } {
+        if free && end == 0.0 { break }
+        let done = along(all, end, step, [lo, hi])?
+        if end > 0.0 { for q in done { row.push(q) } } else {
+            done.reverse()
+            for q in row { done.push(q) }
+            row = done
+        }
+    }
+    if free {
+        let last = row[row.len() - 1]
+        let turns = if slides(parts[i]) { 0.0 } else { kernel.round(last[1] / kernel.TAU) * kernel.TAU }
+        if std.f64.abs(last[1] - turns) < same_for(parts[i]) * unit_of(parts[i]) { row[row.len() - 1] = [last[0], turns] } else {
+            fail kernel.Fault.new("follow_reach", "After a whole turn of `$other` `$name` is at ${shown_for(parts[i], last[1])} and not back where it began.").with_fix("Give `$other` limits, or say with `values` how `$name` follows.")
+        }
+    }
+    .Curve(all.thinned(row))
+}
+priv fn no_link(name: str, rod: str) -> kernel.Fault {
+    kernel.Fault.new("follow_link", "`$name` keeps the length of `$rod`, which does not reach between two places.").with_fix("Name a part with reach: { from, to } and without a joint.")
+}
+/// The follower's values while the driver goes from rest to one end.
+priv fn along(all: Ring, end: f64, step: f64, ends: [f64; 2]) -> Vec<[f64; 2]> fails { kernel.Fault } {
+    let (own, lead) = (all.parts[all.follower].clone(), all.parts[all.driver].clone())
+    let (name, other, rod) = (own.name.clone(), lead.name.clone(), all.parts[all.link].name.clone())
+    let free = endless(lead)
+    let count = std.f64.ceil(std.f64.abs(end) / step).to_u64()
+    let done: Vec<[f64; 2]> = [[0.0, 0.0]]
+    for k in 1..=count {
+        let x = end * k.to_f64() / count.to_f64()
+        // On along the line of the last two.
+        let n = done.len()
+        let guess = if n > 1 { done[n - 1][1] * 2.0 - done[n - 2][1] } else { 0.0 }
+        let found = all.near(x, guess)
+        if k == 1 && found.len() > 1 {
+            if std.f64.abs(found[0]) > 0.25 * std.f64.abs(found[1]) {
+                // At rest both sides of the loop meet. Limits tell which is meant.
+                let (a, b) = (inside(own, found[0]), inside(own, found[1]))
+                if a == b {
+                    fail kernel.Fault.new("follow_either", "At rest `$rod` and its place on `$name` are in line, so `$name` could go either way when `$other` moves.")
+                        .with_fix("Model it a little bent the way it should go, or give `$name` limits to one side, such as [0, 90].")
+                }
+                if b { found.reverse() }
+            }
+        }
+        if found.is_empty() {
+            let (a, b) = (done[n - 1][0], x)
+            for _ in 0u64..20u64 {
+                let middle = (a + b) * 0.5
+                if all.near(middle, guess).is_empty() { b = middle } else { a = middle }
+            }
+            let far = if end > 0.0 { [if free { 0.0 } else { ends[0] }, a] } else { [a, ends[1]] }
+            let what = if free { "`$other` cannot turn all the way round, because" } else { "`$other` goes on to ${shown_for(lead, end)}, but" }
+            fail kernel.Fault.new("follow_reach", "$what past ${shown_for(lead, a)} `$rod` with its ${kernel.fixed(all.long, 4)} m no longer gets from one place to the other, wherever `$name` is.")
+                .with_fix("Give `$other` ${inward(far, lead)}, or move the places so that `$rod` is longer or its lever shorter.")
+        }
+        done.push([x, found[0]])
+    }
+    [done[k] for k in 1..done.len()]
+}
+priv fn inside(p: kernel.Part, y: f64) -> bool { if limits_of(p) is .Some(l) { y >= l[0] && y <= l[1] } else { false } }
+
+/// How steep the row is at one of its points: through the three around it, or the last three at an end.
+@deterministic
+priv fn steep(row: [[f64; 2]], k: u64) -> f64 {
+    if row.len() < 3 { return if row.len() == 2 { (row[1][1] - row[0][1]) / (row[1][0] - row[0][0]) } else { 0.0 } }
+    let m = std.num.clamp(k, 1, row.len() - 2)
+    let (a, b, c) = (row[m - 1], row[m], row[m + 1])
+    let (p, q) = ((b[1] - a[1]) / (b[0] - a[0]), (c[1] - b[1]) / (c[0] - b[0]))
+    let second = (q - p) / (c[0] - a[0])
+    p + second * (2.0 * row[k][0] - a[0] - b[0])
+}
+/// Whether a cubic from one point to another shows those between them.
+@deterministic
+priv fn Ring.shows(l: Ring, points: [[f64; 3]], from: u64, to: u64, fine: f64, miss: f64) -> bool {
+    for k in from + 1..to {
+        let p = points[k]
+        let y = kernel.motion.bend(points[from], points[to], p[0])
+        if !(std.f64.abs(y - p[1]) < fine && std.f64.abs(l.off(p[0], y)) < miss) { return false }
+    }
+    true
+}
+/// As few points of the row as show the same motion.
+@deterministic
+priv fn Ring.thinned(l: Ring, row: [[f64; 2]]) -> Vec<[f64; 3]> {
+    let points: Vec<[f64; 3]> = [[row[k][0], row[k][1], steep(row, k)] for k in 0..row.len()]
+    // The tolerance on the follower itself matters where the link hardly tells.
+    let fine = if slides(l.parts[l.follower]) { MISS * 2.0 } else { 2.0e-4 }
+    let loose = 1.0
+    for turn in 0u64..8u64 {
+        let out: Vec<u64> = [0]
+        while out[out.len() - 1] + 1 < points.len() {
+            let from = out[out.len() - 1]
+            let (to, far) = (from + 1, 1u64)
+            while to + 1 < points.len() {
+                let next = std.num.min(to + far, points.len() - 1)
+                if l.shows(points, from, next, fine * loose, MISS * loose) {
+                    to = next
+                    far *= 2
+                } else if far > 1 { far = 1 } else { break }
+            }
+            out.push(to)
+        }
+        // Rest is a point of its own, so that both are exactly 0 there.
+        for k in 0..points.len() {
+            if points[k][0] == 0.0 {
+                if !out.contains(k) { out.push(k); out.sort() }
+                break
+            }
+        }
+        if out.len() <= POINTS || turn == 7 { return [[tidy(points[k][0]), tidy(points[k][1]), tidy(points[k][2])] for k in out] }
+        loose *= 2.0
+    }
+    points
+}
+@deterministic
+priv fn tidy(x: f64) -> f64 { kernel.round(x * 1.0e9) / 1.0e9 }

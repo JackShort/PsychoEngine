@@ -1,9 +1,11 @@
 /// yard <folder> [--recipe NAME] [--op NAME] [--step N] [--most N] [--above LEVEL]: runs every step of the recipes in the
 /// folder on the shapes that the Rust version made, and compares what comes out with that version's own.
+/// yard <folder> --models all|own [--recipe NAME] [--most N]: puts whole models together from those shapes, or
+/// from what this version makes itself, and compares every fact about them.
 namespace yard
 
-priv struct Original {
-    shape: kernel.Shape
+pub struct Original {
+    pub shape: kernel.Shape
     said: Said
 }
 /// What that version said about a step.
@@ -122,7 +124,7 @@ priv fn judge_shape(made: kernel.Made, original: kernel.Shape, said: str) -> (u6
     if level == 0 && near != "" { (1, near) } else { (level, why) }
 }
 priv fn remark_told(r: kernel.Remark) -> str {
-    match r { .Narrowed(w) => "Narrowed(${kernel.told(w)})", .Joined(how) => "Joined(\"$how\")", .Rounded(by) => "Rounded(${kernel.told(by)})" }
+    match r { .Narrowed(w) => "Narrowed(${kernel.told(w)})", .Joined(how) => "Joined(\"$how\")", .Rounded(by) => "Rounded(${kernel.told(by)})", .Parted(n) => "Parted([${n[0]}, ${n[1]}])" }
 }
 
 priv fn far_grain(a: Option<DVec3>, b: Option<DVec3>) -> bool {
@@ -184,11 +186,13 @@ pub struct Tally { pub op: str, pub same: u64, pub close: u64, pub alike: u64, p
 
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    let only_recipe = ""; let only_op = ""; let only_step = ""; let most = 2u64; let lowest = 1u64
+    let models = ""; let only_recipe = ""; let only_op = ""; let only_step = ""; let most = 2u64; let digests = false; let lowest = 1u64
     let i = 1u64
     while i + 1 < args.len() {
         match args[i] {
             "--recipe" => { only_recipe = args[i + 1].clone() }
+            "--models" => { models = args[i + 1].clone() }
+            "--digests" => { digests = args[i + 1] == "yes" }
             "--op" => { only_op = args[i + 1].clone() }
             "--step" => { only_step = args[i + 1].clone() }
             "--most" => { most = (try std.num.parse_u64(args[i + 1])).ok() ?? 2 }
@@ -196,6 +200,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
             _ => ()
         }
         i += 2
+    }
+    if models != "" {
+        compare_models(args[0], only_recipe, most, models == "own", digests)
+        return
     }
     let tallies = Vec.new<Tally>()
     let folder = match try std.sys.Fs.list(args[0]) {

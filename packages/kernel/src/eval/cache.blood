@@ -1,0 +1,144 @@
+/// What earlier evaluations made, up to a memory limit.
+namespace kernel.eval
+
+priv const LIMIT: u64 = 536_870_912
+/// Remarks to hold before those of other evaluations are dropped.
+priv const MOST_REMARKS: u64 = 4096
+/// Bound skins to hold.
+priv const SKINS: u64 = 4
+
+/// Evaluated steps by content hash. Keep one for each session. Dropping entries never changes a
+/// result, only how long the next one takes.
+pub struct Cache {
+    /// The shapes by their place here. A free place holds nothing.
+    pub shapes: Vec<kernel.Shape>
+    priv keys: Vec<(u64, u64)>
+    priv sizes: Vec<u64>
+    /// The last evaluation that used each, then its age.
+    priv used: Vec<(u64, u64)>
+    priv free: Vec<u64>
+    priv places: Map<(u64, u64), u64>
+    priv bytes: u64
+    priv limit: u64
+    priv turn: u64
+    priv count: u64
+    /// Digests of what steps made.
+    priv digests: Map<(u64, u64), [u8; 32]>
+    /// How the last few models with bones were bound.
+    priv skins: Vec<((u64, u64), Vec<kernel.skin.Bound>)>
+    /// What some steps did differently from what was asked, with the last evaluation that had them.
+    /// Kept apart from the shapes, since a finished shape answers for every step before it.
+    priv remarks: Map<(u64, u64), (kernel.Remark, u64)>
+}
+pub fn Cache.new() -> Cache { Cache.with_limit(LIMIT) }
+/// Hold at most about this many bytes between evaluations.
+pub fn Cache.with_limit(bytes: u64) -> Cache {
+    Cache { shapes: [], keys: [], sizes: [], used: [], free: [], places: Map.new(), bytes: 0, limit: bytes, turn: 0, count: 0, digests: Map.new(), skins: [], remarks: Map.new() }
+}
+pub fn Cache.bytes(c: Cache) -> u64 { c.bytes }
+pub fn Cache.len(c: Cache) -> u64 { c.places.len() }
+
+/// Half of a content hash is still far more than enough to tell every step from every other.
+pub fn name_of(key: [u8; 32]) -> (u64, u64) {
+    let (a, b) = (0u64, 0u64)
+    for k in 0u64..8u64 {
+        a = a << 8 | key[k].to_u64()
+        b = b << 8 | key[8 + k].to_u64()
+    }
+    (a, b)
+}
+
+pub fn Cache.begin(mut c: Cache) { c.turn += 1 }
+/// Where the shape of a step is, if it is still there.
+pub fn Cache.find(mut c: Cache, key: [u8; 32]) -> Option<u64> {
+    let .Some(at) = c.places.get_cloned(name_of(key)) else { return .None }
+    c.used[at] = (c.turn, c.used[at].1)
+    .Some(at)
+}
+/// Keeps a shape and tells where it is.
+pub fn Cache.put(mut c: Cache, key: [u8; 32], move shape: kernel.Shape) -> u64 {
+    c.count += 1
+    let size = 128 + weight_of(shape)
+    c.bytes += size
+    let own = (c.turn, c.count)
+    if c.places.get_cloned(name_of(key)) is .Some(at) {
+        c.bytes -= c.sizes[at]
+        c.shapes[at] = move shape
+        c.sizes[at] = size
+        c.used[at] = own
+        return at
+    }
+    let at = c.shapes.len()
+    if (try c.free.pop()).ok() is .Some(empty) {
+        at = empty
+        c.shapes[at] = move shape
+        c.keys[at] = name_of(key)
+        c.sizes[at] = size
+        c.used[at] = own
+    } else {
+        c.shapes.push(move shape)
+        c.keys.push(name_of(key))
+        c.sizes.push(size)
+        c.used.push(own)
+    }
+    c.places.insert(name_of(key), at)
+    at
+}
+priv fn weight_of(s: kernel.Shape) -> u64 {
+    let n = s.solid.points.len() * 24 + s.solid.triangles.len() * 16 + s.marks.len() * 160
+    for f in s.solid.surfaces { n += 48 + f.name.len() }
+    n
+}
+
+/// The digest of what a step made, worked out once.
+pub fn Cache.digest(mut c: Cache, key: [u8; 32], at: u64) -> [u8; 32] {
+    if c.digests.get_cloned(name_of(key)) is .Some(d) { return d }
+    let d = solid_digest(c.shapes[at].solid)
+    c.digests.insert(name_of(key), d)
+    d
+}
+
+/// How the skin with this key was bound, or nothing.
+pub fn Cache.skin(c: Cache, key: [u8; 32]) -> Vec<kernel.skin.Bound> {
+    for (own, bound) in c.skins { if own == name_of(key) { return bound.clone() } }
+    []
+}
+pub fn Cache.keep_skin(mut c: Cache, key: [u8; 32], bound: Vec<kernel.skin.Bound>) {
+    if c.skins.len() >= SKINS { let _ = try c.skins.remove(0) }
+    c.skins.push((name_of(key), bound.clone()))
+}
+
+pub fn Cache.note(mut c: Cache, key: [u8; 32], what: kernel.Remark) { c.remarks.insert(name_of(key), (what.clone(), c.turn)) }
+/// These steps are part of the evaluation that runs now.
+pub fn Cache.heed(mut c: Cache, keys: [[u8; 32]]) {
+    if c.remarks.is_empty() { return }
+    for k in keys { if c.remarks.get_cloned(name_of(k)) is .Some((what, _)) { c.remarks.insert(name_of(k), (what, c.turn)) } }
+}
+pub fn Cache.noted(c: Cache, key: [u8; 32]) -> Option<kernel.Remark> { if c.remarks.get_cloned(name_of(key)) is .Some((what, _)) { .Some(what) } else { .None } }
+
+/// Forgets the least recently used until the rest fits.
+pub fn Cache.trim(mut c: Cache) {
+    if c.remarks.len() > MOST_REMARKS {
+        // A shape must not outlive what was said about the steps before it, so the shapes of other
+        // evaluations go along.
+        let turn = c.turn
+        c.remarks.retain { k, r => r.1 == turn }
+        for at in 0..c.shapes.len() { if c.held(at) && c.used[at].0 != c.turn { c.drop_at(at) } }
+    }
+    if c.digests.len() > 65_536 { c.digests = Map.new() }
+    if c.bytes <= c.limit { return }
+    let oldest = [at for at in 0..c.shapes.len() if c.held(at)]
+    let used = c.used.clone()
+    oldest.sort_by_key { at => used[at] }
+    for at in oldest {
+        if c.bytes <= c.limit { break }
+        c.drop_at(at)
+    }
+}
+priv fn Cache.held(c: Cache, at: u64) -> bool { c.places.get_cloned(c.keys[at]) == .Some(at) }
+priv fn Cache.drop_at(mut c: Cache, at: u64) {
+    c.places.remove(c.keys[at])
+    c.bytes -= c.sizes[at]
+    c.shapes[at] = kernel.Shape.empty()
+    c.free.push(at)
+}

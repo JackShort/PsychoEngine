@@ -1,0 +1,103 @@
+/// Content hashes. Changing how any operation builds its result does not need a new salt, because
+/// hashes of steps only live as long as a session.
+namespace kernel.eval
+
+/// Digests what is written to it.
+pub struct Ink { priv h: std.hash.Blake3 }
+/// `what` keeps digests of different things apart.
+pub fn Ink.new(what: str) -> Ink { Ink { h: std.hash.Blake3.derive_key(what) } }
+pub fn Ink.bytes(mut i: Ink, b: [u8]) { i.h.update(b) }
+pub fn Ink.byte(mut i: Ink, b: u8) { i.h.update([b]) }
+pub fn Ink.count(mut i: Ink, n: u64) { i.h.update(little(n)) }
+/// To the bit: the sign of a zero counts.
+pub fn Ink.exact(mut i: Ink, x: f64) { i.h.update(little(std.f64.to_bits(x))) }
+/// Negative zero is zero.
+pub fn Ink.number(mut i: Ink, x: f64) { i.h.update(little(std.f64.to_bits(x + 0.0))) }
+pub fn Ink.point(mut i: Ink, p: DVec3) {
+    i.number(p.x)
+    i.number(p.y)
+    i.number(p.z)
+}
+pub fn Ink.text(mut i: Ink, s: str) {
+    i.count(s.len())
+    i.h.update(s)
+}
+/// Independent of the order of an object's keys.
+pub fn Ink.value(mut i: Ink, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            let order = [k for k in 0..keys.len()]
+            order.sort_by_key { k => keys[k].clone() }
+            i.h.update("{")
+            i.count(order.len())
+            for k in order {
+                i.text(keys[k])
+                i.value(values[k])
+            }
+        }
+        .List { items } => {
+            i.h.update("[")
+            i.count(items.len())
+            for k in 0..items.len() { i.value(items[k]) }
+        }
+        // A whole number and a broken one are different values, and how one was written does not count.
+        .Number { value } => i.text(told_number(value.text))
+        _ => i.text(std.json.encode(v))
+    }
+}
+/// The way a JSON writer puts it: `1e+300`, `0.1`, `5`.
+@deterministic
+priv fn told_number(text: str) -> str {
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) { return text.clone() }
+    let out = "${(try std.num.parse_f64(text)).ok() ?? 0.0}"
+    if out.contains("e") && !out.contains("e-") { out.replace("e", "e+") } else { out }
+}
+/// Anything that can be written as JSON.
+pub fn Ink.json<T: std.Json>(mut i: Ink, x: T) { if (try std.json.Value.parse(std.json.encode(x))).ok() is .Some(v) { i.value(v) } }
+pub fn Ink.finish(i: Ink) -> [u8; 32] { i.h.finish() }
+pub fn Ink.hex(i: Ink) -> str { std.enc.hex_32(i.h.finish()) }
+
+@deterministic
+priv fn little(x: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for k in 0u64..8u64 { out[k] = (x >> (8 * k) & 255).to_u8() }
+    out
+}
+
+/// One hash for each node of a document, in order. It covers the operation and the hashes of what it
+/// reads, never its own number or line, so moving code around in a recipe rebuilds nothing.
+pub fn node_hashes(doc: recipe.Doc) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = Vec.with_capacity(doc.nodes.len())
+    for node in doc.nodes {
+        let inputs = node.op.inputs()
+        // References become their place in the list of inputs, whose hashes follow.
+        let ink = Ink.new("modeler step")
+        ink.text(std.json.encode(node.op.with_inputs([k.to_u32() for k in 0..inputs.len()])))
+        for r in inputs { ink.bytes(out[r.to_u64()]) }
+        out.push(ink.finish())
+    }
+    out
+}
+
+@repr(C) @derive(Copy, std.Pod)
+priv struct Spot3 { x: f64, y: f64, z: f64 }
+@repr(C) @derive(Copy, std.Pod)
+priv struct Corners { a: u32, b: u32, c: u32, owner: u32 }
+
+/// Points, triangles and the names of surfaces. Materials are left out, because their numbers mean
+/// nothing without the document.
+pub fn solid_digest(s: kernel.Solid) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(little(s.points.len()))
+    let points = [Spot3 { x: p.x + 0.0, y: p.y + 0.0, z: p.z + 0.0 } for p in s.points]
+    h.update(std.pod.vec_as_bytes(points))
+    h.update(little(s.triangles.len()))
+    let corners = [Corners { a: s.triangles[t][0], b: s.triangles[t][1], c: s.triangles[t][2], owner: s.owner[t] } for t in 0..s.triangles.len()]
+    h.update(std.pod.vec_as_bytes(corners))
+    for f in s.surfaces {
+        h.update(little(f.name.len()))
+        h.update(f.name)
+        h.update([match f.kind { .Flat => 0u8, .Curved => 1u8, .Bevel => 2u8, .Free => 3u8 }])
+    }
+    h.finish()
+}

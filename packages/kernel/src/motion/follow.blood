@@ -1,0 +1,180 @@
+/// Joints that move with another one: the driver and the followers of a linkage, gears, the two
+/// leaves of a door, a scissor lift.
+///
+/// Only a joint that follows none has a value of its own. `values` gives the others theirs.
+/// Pictures, checks, clips and placed models all ask it, so a linkage stands the same everywhere.
+namespace kernel.motion
+
+@derive(Eq, Show)
+pub struct Follow {
+    /// The part whose joint leads.
+    pub leader: u64
+    pub way: Way
+    /// The leader turns without end, so its values begin again after a turn.
+    pub round: bool
+    /// The part that reaches and whose length this keeps.
+    pub keeps: Option<u64>
+}
+/// What this joint does for each value of the leader. Radians or metres.
+@derive(Eq, Show)
+pub enum Way {
+    Times(f64)
+    /// Pairs of the leader's value and this one's, with straight lines between.
+    Values(Vec<[f64; 2]>)
+    /// The same and how steep it is there. Smooth between them.
+    Curve(Vec<[f64; 3]>)
+}
+
+@deterministic
+priv fn Way.ends(w: Way) -> Option<[[f64; 2]; 2]> {
+    match w {
+        .Times(_) => .None
+        .Values(p) => if p.is_empty() { .None } else { .Some([p[0], p[p.len() - 1]]) }
+        .Curve(p) => {
+            if p.is_empty() { return .None }
+            let (a, b) = (p[0], p[p.len() - 1])
+            .Some([[a[0], a[1]], [b[0], b[1]]])
+        }
+    }
+}
+/// Beyond its first and last pair it holds still.
+@deterministic
+priv fn Way.at(w: Way, x: f64) -> f64 {
+    match w {
+        .Times(k) => k * x
+        .Values(p) => {
+            if p.is_empty() { return 0.0 }
+            let i = std.slice.partition_point(p, |q: [f64; 2]| -> bool { q[0] <= x })
+            if i == 0 { return p[0][1] }
+            let a = p[i - 1]
+            if i == p.len() { return a[1] }
+            let b = p[i]
+            a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0])
+        }
+        .Curve(p) => {
+            if p.is_empty() { return 0.0 }
+            let i = std.slice.partition_point(p, |q: [f64; 3]| -> bool { q[0] <= x })
+            if i == 0 { return p[0][1] }
+            if i == p.len() { return p[i - 1][1] }
+            bend(p[i - 1], p[i], x)
+        }
+    }
+}
+/// The cubic through two points with these slopes.
+@deterministic
+pub fn bend(a: [f64; 3], b: [f64; 3], x: f64) -> f64 {
+    let h = b[0] - a[0]
+    let t = (x - a[0]) / h
+    let (p, q) = (t * t * (3.0 - 2.0 * t), t * (1.0 - t))
+    a[1] + (b[1] - a[1]) * p + h * q * ((1.0 - t) * a[2] - t * b[2])
+}
+
+/// What a whole turn of the leader adds.
+@deterministic
+pub fn Follow.rise(f: Follow) -> f64 {
+    if f.way is .Times(k) { return k * kernel.TAU }
+    if f.round { if f.way.ends() is .Some(e) { return e[1][1] - e[0][1] } }
+    0.0
+}
+@deterministic
+pub fn Follow.value(f: Follow, leader: f64) -> f64 {
+    if f.round { if f.way.ends() is .Some(e) {
+        let turns = std.f64.floor((leader - e[0][0]) / kernel.TAU)
+        return f.way.at(leader - turns * kernel.TAU) + turns * f.rise()
+    } }
+    f.way.at(leader)
+}
+/// The least and the greatest value while the leader goes from one end to the other.
+@deterministic
+pub fn Follow.range(f: Follow, ends: [f64; 2]) -> [f64; 2] {
+    let (low, high) = (kernel.INFINITY, -kernel.INFINITY)
+    for x in f.looks(ends) {
+        let y = f.value(x)
+        low = kernel.min(low, y)
+        high = kernel.max(high, y)
+    }
+    [low, high]
+}
+/// How much faster than the leader it may move.
+@deterministic
+pub fn Follow.steepest(f: Follow) -> f64 {
+    let most = 0.0
+    match f.way {
+        .Times(k) => std.f64.abs(k)
+        .Values(p) => {
+            for i in 1..p.len() { most = kernel.max(most, std.f64.abs((p[i][1] - p[i - 1][1]) / (p[i][0] - p[i - 1][0]))) }
+            most
+        }
+        .Curve(p) => {
+            // A cubic is steepest at an end or in its middle.
+            for i in 1..p.len() {
+                let (a, b) = (p[i - 1], p[i])
+                let secant = (b[1] - a[1]) / (b[0] - a[0])
+                for s in [a[2], b[2], 1.5 * secant - (a[2] + b[2]) * 0.25] { most = kernel.max(most, std.f64.abs(s)) }
+            }
+            most * 1.05
+        }
+    }
+}
+/// Values of the leader that show everything this one does.
+@deterministic
+priv fn Follow.looks(f: Follow, ends: [f64; 2]) -> Vec<f64> {
+    let (lo, hi) = (ends[0], ends[1])
+    let out: Vec<f64> = [lo, hi]
+    let between: Vec<f64> = []
+    match f.way {
+        .Times(_) => {}
+        .Values(p) => { for q in p { between.push(q[0]) } }
+        .Curve(p) => {
+            for i in 1..p.len() { for k in 0u64..9u64 { between.push(p[i - 1][0] + (p[i][0] - p[i - 1][0]) * k.to_f64() / 8.0) } }
+        }
+    }
+    let first = if f.round { std.f64.floor(lo / kernel.TAU).to_i64() - 1 } else { 0i64 }
+    let last = if f.round { std.f64.ceil(hi / kernel.TAU).to_i64() } else { 0i64 }
+    for n in first..std.num.min(last + 1, first + 64) {
+        for x in between {
+            let y = x + n.to_f64() * kernel.TAU
+            if y >= lo && y <= hi { out.push(y) }
+        }
+    }
+    out
+}
+
+/// How a part's joint follows another, if it does.
+pub fn follows(p: kernel.Part) -> Option<Follow> { if p.joint is .Some(j) { j.follows.clone() } else { .None } }
+/// The part whose joint this one's follows.
+pub fn led_by(p: kernel.Part) -> Option<u64> { if p.joint is .Some(j) { if j.follows is .Some(f) { return .Some(f.leader) } }; .None }
+
+/// The joint at the head of the row that this one follows, or itself.
+@deterministic
+pub fn head(parts: [kernel.Part], i: u64) -> u64 {
+    let at = i
+    while led_by(parts[at]) is .Some(up) { at = up }
+    at
+}
+/// Every joint's value, where `given` has those of the ones that follow none.
+@deterministic
+pub fn values(parts: [kernel.Part], given: [f64]) -> Vec<f64> { [(if parts[i].joint is .Some(_) { value_of(parts, i, given) } else { 0.0 }) for i in 0..parts.len()] }
+@deterministic
+priv fn value_of(parts: [kernel.Part], i: u64, given: [f64]) -> f64 {
+    if parts[i].joint is .Some(j) { if j.follows is .Some(f) { return f.value(value_of(parts, f.leader, given)) } }
+    given[i]
+}
+/// The value of the leading joint that brings `part` nearest to `goal`, for telling a caller which
+/// joint to move.
+@deterministic
+pub fn back(parts: [kernel.Part], part: u64, goal: f64) -> Option<(u64, f64)> {
+    let lead = head(parts, part)
+    let .Some(j) = parts[lead].joint else { return .None }
+    let ends = j.limits ?? (if j.kind == .Slider { [-1.0, 1.0] } else { [0.0, kernel.TAU] })
+    let given = [0.0f64 for _ in parts]
+    let best: Option<(f64, f64)> = .None
+    for k in 0u64..=720u64 {
+        let x = ends[0] + (ends[1] - ends[0]) * k.to_f64() / 720.0
+        given[lead] = x
+        let off = std.f64.abs(values(parts, given)[part] - goal)
+        let nearer = if best is .Some((least, at)) { off < least || off == least && std.f64.abs(x) < std.f64.abs(at) } else { true }
+        if nearer { best = .Some((off, x)) }
+    }
+    if best is .Some((_, x)) { .Some((lead, x)) } else { .None }
+}

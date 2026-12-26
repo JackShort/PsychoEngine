@@ -1,0 +1,395 @@
+/// Keyed joint values and free motion become local transforms.
+///
+/// Players interpolate between transforms along the shortest way, so a turn is sampled at least every
+/// 60 degrees, and eased motion often enough to follow its curve. A loop ends in the pose it started
+/// from.
+namespace kernel.eval
+
+pub const MAX_KEYS: u64 = 20_000
+/// Keys closer than this are one moment.
+priv const NEAR: f64 = 1.0e-3
+/// Largest turn between two samples in degrees. Two of these add up to less than half a turn, for a
+/// joint that turns while its part does too.
+priv const TURN: f64 = 60.0
+/// How far an eased turn may stray from its curve, in degrees.
+priv const STRAY: f64 = 0.25
+/// How far a joint that follows another may stray from it, in metres.
+priv const FOLLOWS: f64 = 1.0e-4
+
+@derive(Copy, Eq, Show)
+priv enum Ease { Linear, Smooth, Step }
+@derive(Copy, Eq, Show)
+priv enum Unit { Metres, Degrees, Factor }
+@derive(Copy)
+priv struct Spot {
+    time: f64
+    at: DVec3
+    ease: Ease
+}
+/// One animated quantity. A joint value uses only X.
+priv struct Channel {
+    unit: Unit
+    keys: Vec<Spot>
+}
+/// A whole turn at a moment. Between two of them a bone takes the short way.
+@derive(Copy)
+priv struct Turned {
+    time: f64
+    turn: kernel.Quat
+    ease: Ease
+}
+/// A key with its time tidied.
+priv struct Moment {
+    time: f64
+    key: recipe.DocPoseKey
+    ease: Ease
+}
+
+pub fn clips_of(doc: recipe.Doc, parts: [kernel.Part], skeleton: Option<kernel.Skeleton>) -> Vec<kernel.Clip> fails { kernel.Fault } {
+    let bones: Vec<kernel.Bone> = if skeleton is .Some(s) { s.bones.clone() } else { [] }
+    let out: Vec<kernel.Clip> = []
+    for clip in doc.clips {
+        let used = for o in out { if o.name == clip.name { break true } } else { false }
+        if clip.name.is_empty() || used { fail kernel.Fault.new("clip_name", "Every clip needs its own name. `${clip.name}` is empty or used twice.").with_fix("\"open\"") }
+        if !(clip.seconds > NEAR && clip.seconds <= 3600.0) {
+            fail kernel.Fault.new("clip_length", "Clip `${clip.name}` lasts ${kernel.short(clip.seconds)} seconds. It needs more than 0 and up to 3600.").with_fix("seconds: 1")
+        }
+        if clip.tracks.is_empty() { fail kernel.Fault.new("clip_empty", "Clip `${clip.name}` moves nothing.").with_fix("Give it a track for at least one part.") }
+        let tracks: Vec<kernel.Track> = []
+        let goals = has_goals(clip)
+        for n in 0..clip.tracks.len() {
+            let t = clip.tracks[n]
+            for before in 0..n {
+                if clip.tracks[before].part != t.part { continue }
+                fail about_part(doc, t.part, kernel.Fault.new("clip_track", "Clip `${clip.name}` has two tracks for `${t.part}`.").with_fix("Put all of its keys in one track."))
+            }
+            if goals { continue }
+            let made = try track_of(clip, t, parts, bones, .None)
+            match move made { .Ok(track) => tracks.push(track), .Err(e) => { fail about_part(doc, t.part, e.clone()) } }
+        }
+        if goals { tracks = goal_tracks(clip, parts, bones)? }
+        go_along(doc, clip, parts, mut tracks)?
+        out.push(kernel.Clip { name: clip.name.clone(), seconds: clip.seconds, looping: clip.looping, tracks })
+    }
+    out
+}
+
+/// Joints that follow others move along with what the clip gives those.
+priv fn go_along(doc: recipe.Doc, clip: recipe.DocClip, parts: [kernel.Part], mut tracks: Vec<kernel.Track>) fails { kernel.Fault } {
+    for t in tracks {
+        let .Part(i) = t.target else { continue }
+        if kernel.motion.led_by(parts[i]) is .None { continue }
+        let (name, head) = (parts[i].name.clone(), parts[kernel.motion.head(parts, i)].name.clone())
+        fail about_part(doc, name, kernel.Fault.new("clip_follows", "Clip `${clip.name}` moves `$name`, whose joint follows `$head` and has no value of its own.")
+            .with_fix("Leave `$name` out and move `$head`. The other goes along by itself."))
+    }
+    // Nothing in a clip can be further away than this.
+    let far = 0.05
+    for p in parts {
+        let own = 0.0
+        for q in p.solid.points { own = kernel.max(own, DVec3.length(q)) }
+        far = kernel.max(far, DVec3.length(p.origin) + own)
+    }
+    for i in 0..parts.len() {
+        if kernel.motion.led_by(parts[i]) is .None { continue }
+        let head = kernel.motion.head(parts, i)
+        let .Some(j) = parts[i].joint else { continue }
+        let .Some(lead) = parts[head].joint else { continue }
+        let led: Vec<kernel.Key> = []
+        for t in tracks { if t.target == kernel.Target.Part(head) { led = t.keys.clone(); break } }
+        let source: Vec<Moment> = []
+        for t in clip.tracks { if t.part == parts[head].name { source = ordered(clip, t)?; break } }
+        if led.is_empty() || source.is_empty() { continue }
+        let slider = lead.kind == .Slider
+        let value = values_of(source, if slider { .Metres } else { .Degrees })
+        if value.keys.is_empty() {
+            fail about_part(doc, parts[head].name, kernel.Fault.new("clip_follows", "Clip `${clip.name}` moves `${parts[head].name}` freely, but `${parts[i].name}` follows its joint, and that has no value here.")
+                .with_fix("Give the keys a value of the joint, such as [0.5, 45]."))
+        }
+        if clip.looping { value.close(clip, parts[head].name, lead.kind == .Screw)? }
+        let times = [k.time for k in led]
+        // What a player shows of the leader, which goes straight between keys.
+        let leads: Vec<f64> = []
+        for time in times {
+            let x = if channel_at(value, time) is .Some(v) { v.x } else { 0.0 }
+            leads.push(if slider { x } else { kernel.radians(x) })
+        }
+        let own = |time: f64| -> f64 {
+            let k = std.num.clamp(std.slice.partition_point(times, |t: f64| -> bool { t <= time }), 1, std.num.max(times.len(), 2) - 1)
+            let x = if k < times.len() { leads[k - 1] + (leads[k] - leads[k - 1]) * (time - times[k - 1]) / (times[k] - times[k - 1]) } else { leads[0] }
+            let given = [0.0f64 for _ in parts]
+            given[head] = x
+            kernel.motion.values(parts, given)[i]
+        }
+        let origin = parts[i].origin
+        let axis = j.axis
+        let along = j.kind == .Slider
+        let pose = |time: f64| -> kernel.Key {
+            let y = own(time)
+            if along { kernel.Key { time, translation: origin + axis * y, rotation: kernel.Quat.IDENTITY, scale: DVec3.ONE } }
+            else { kernel.Key { time, translation: origin + DVec3.ZERO, rotation: turn_about(axis, kernel.degrees(y)), scale: DVec3.ONE } }
+        }
+        let steepest = 1.0
+        let next: Option<u64> = .Some(i)
+        while next is .Some(k) {
+            if kernel.motion.follows(parts[k]) is .Some(f) { steepest *= f.steepest() }
+            next = kernel.motion.led_by(parts[k])
+        }
+        let lead_at = |time: f64| -> f64 {
+            for k in 0..times.len() { if times[k] >= time { return leads[k] } }
+            0.0
+        }
+        let steps = |from: f64, to: f64| -> f64 {
+            let turn = if along { 0.0 } else { kernel.degrees(std.f64.abs(lead_at(to) - lead_at(from)) * steepest) }
+            kernel.clamp(std.f64.ceil(turn / TURN), 1.0, MAX_KEYS.to_f64())
+        }
+        let keys = sampled(times, steps, pose, kernel.basis(axis).x_axis * far, FOLLOWS)
+        if keys.len() > MAX_KEYS {
+            fail about_part(doc, parts[i].name, kernel.Fault.new("clip_keys", "Clip `${clip.name}` needs more than $MAX_KEYS samples for `${parts[i].name}`, which is the limit.").with_fix("Loop a shorter clip, or turn less between its keys."))
+        }
+        let (a, b) = (keys[0], keys[keys.len() - 1])
+        if clip.looping && kernel.distance(a.translation, b.translation) + a.rotation.angle_between(b.rotation) > 1.0e-3 {
+            let back = |y: f64| -> f64 { if along { y } else { kernel.degrees(y) } }
+            fail about_part(doc, parts[i].name, kernel.Fault.new("clip_open_loop", "Clip `${clip.name}` loops, but `${parts[i].name}`, which follows `${parts[head].name}`, starts at ${kernel.fixed(back(own(0.0)), 2)} and ends at ${kernel.fixed(back(own(clip.seconds)), 2)}, so it would jump.")
+                .with_fix("Let `${parts[head].name}` turn as often as it takes for both to be back."))
+        }
+        tracks.push(kernel.Track { target: kernel.Target.Part(i), keys })
+    }
+}
+
+priv fn target_of(clip: recipe.DocClip, t: recipe.DocTrack, parts: [kernel.Part], bones: [kernel.Bone]) -> kernel.Target fails { kernel.Fault } {
+    if kernel.part_named(parts, t.part) is .Some(i) { return kernel.Target.Part(i) }
+    if bone_named(bones, t.part) is .Some(i) { return kernel.Target.Bone(i) }
+    let names = [p.name.clone() for p in parts]
+    for b in bones { names.push(b.name.clone()) }
+    let list = std.text.join(["`${names[i]}`" for i in 0..std.num.min(names.len(), 16)], ", ")
+    fail kernel.Fault.new("unknown_part", "Clip `${clip.name}` moves `${t.part}`, but there is no such part. Parts: $list.")
+        .with_fix(if kernel.nearest(t.part, names) is .Some(n) { "`$n`" } else { "Use a name from the list." })
+}
+/// `turns` replaces the track's own `rotate` keys.
+priv fn track_of(clip: recipe.DocClip, t: recipe.DocTrack, parts: [kernel.Part], bones: [kernel.Bone], turns: Option<Vec<Turned>>) -> kernel.Track fails { kernel.Fault } {
+    let target = target_of(clip, t, parts, bones)?
+    let joint: Option<kernel.Joint> = if target is .Part(i) { parts[i].joint.clone() } else { .None }
+    let keys = ordered(clip, t)?
+    if joint is .None {
+        for k in keys {
+            if k.key.value is .None { continue }
+            fail kernel.Fault.new("clip_no_joint", "Clip `${clip.name}` sets a joint value on `${t.part}`, which has no joint.")
+                .with_fix("Give the part a hinge or slider, or animate `move` and `rotate` instead.")
+        }
+    }
+    let (slider, climbs) = if joint is .Some(j) { (j.kind == .Slider, j.kind == .Screw) } else { (false, false) }
+    let value = values_of(keys, if slider { .Metres } else { .Degrees })
+    let moved = moves_of(keys)
+    let turned: Vec<Spot> = []
+    let scaled: Vec<Spot> = []
+    for k in keys {
+        if turns is .None { if k.key.rotate is .Some(r) { turned.push(Spot { time: k.time, at: DVec3.from_array(r), ease: k.ease }) } }
+        if k.key.scale is .Some(s) { scaled.push(Spot { time: k.time, at: DVec3.from_array(s), ease: k.ease }) }
+    }
+    let channels: Vec<Channel> = [value, moved, Channel { unit: .Degrees, keys: turned }, Channel { unit: .Factor, keys: scaled }]
+    if clip.looping { for k in 0..channels.len() { channels[k].close(clip, t.part, k == 0 && climbs)? } }
+    let own: Vec<Turned> = if turns is .Some(list) { list.clone() } else { [] }
+    finished(clip, t.part, target, parts, bones, channels, own)?
+}
+priv fn values_of(keys: [Moment], unit: Unit) -> Channel {
+    let out: Vec<Spot> = []
+    for k in keys { if k.key.value is .Some(x) { out.push(Spot { time: k.time, at: DVec3.new(x, 0.0, 0.0), ease: k.ease }) } }
+    Channel { unit, keys: out }
+}
+priv fn moves_of(keys: [Moment]) -> Channel {
+    let out: Vec<Spot> = []
+    for k in keys { if k.key.move_by is .Some(m) { out.push(Spot { time: k.time, at: DVec3.from_array(m), ease: k.ease }) } }
+    Channel { unit: .Metres, keys: out }
+}
+/// The `move` keys of a track, on their own.
+priv fn moves_alone(clip: recipe.DocClip, t: recipe.DocTrack) -> Channel fails { kernel.Fault } {
+    let c = moves_of(ordered(clip, t)?)
+    if clip.looping { c.close(clip, t.part, false)? }
+    c
+}
+priv fn finished(clip: recipe.DocClip, name: str, target: kernel.Target, parts: [kernel.Part], bones: [kernel.Bone], channels: [Channel], turns: [Turned]) -> kernel.Track fails { kernel.Fault } {
+    let joint: Option<kernel.Joint> = if target is .Part(i) { parts[i].joint.clone() } else { .None }
+    let rest = match target { .Part(i) => parts[i].origin, .Bone(i) => from_parent(bones, i) }
+    if clip.looping && !turns.is_empty() {
+        let (a, b) = (turns[0], turns[turns.len() - 1])
+        if b.time >= clip.seconds && kernel.degrees(a.turn.angle_between(b.turn)) > 0.01 {
+            fail kernel.Fault.new("clip_open_loop", "Clip `${clip.name}` loops, but `$name` ends in another pose than it starts in, so it would jump.")
+                .with_fix("End with the first key, or end the keys earlier and the loop returns by itself.")
+        }
+    }
+    let .Some(times) = moments(channels, turns, clip.seconds) else {
+        fail kernel.Fault.new("clip_keys", "Clip `${clip.name}` needs more than $MAX_KEYS samples for `$name`, which is the limit.").with_fix("Loop a shorter clip, or turn less between its keys.")
+    }
+    kernel.Track { target, keys: [posed(channels, turns, rest, joint, time) for time in times] }
+}
+/// A bone's head from its parent's.
+priv fn from_parent(bones: [kernel.Bone], i: u64) -> DVec3 { bones[i].head - (if bones[i].parent is .Some(p) { bones[p].head } else { DVec3.ZERO }) }
+
+priv fn ordered(clip: recipe.DocClip, t: recipe.DocTrack) -> Vec<Moment> fails { kernel.Fault } {
+    let (name, part) = (clip.name.clone(), t.part.clone())
+    if t.keys.is_empty() { fail kernel.Fault.new("clip_track", "The track for `$part` in clip `$name` has no keys.").with_fix("keys: [{ time: 0, value: 0 }, { time: 1, value: 90 }]") }
+    let out: Vec<Moment> = []
+    for k in t.keys {
+        let time = if std.f64.abs(k.time - clip.seconds) < NEAR { clip.seconds } else if std.f64.abs(k.time) < NEAR { 0.0 } else { k.time }
+        if !(time >= 0.0 && time <= clip.seconds) {
+            fail kernel.Fault.new("clip_time", "Clip `$name` has a key for `$part` at ${kernel.short(k.time)} s, but it lasts ${kernel.short(clip.seconds)} s.").with_fix("Move the key, or use `seconds: ${kernel.short(std.f64.abs(k.time))}`.")
+        }
+        let all: Vec<f64> = []
+        if k.value is .Some(v) { all.push(v) }
+        for list in [k.move_by, k.rotate, k.scale] { if list is .Some(v) { for x in v { all.push(x) } } }
+        if all.is_empty() && !has_goal(k) {
+            fail kernel.Fault.new("clip_key", "The key for `$part` at ${kernel.short(k.time)} s in clip `$name` changes nothing.").with_fix("Give it a `value`, `move`, `rotate` or `scale`.")
+        }
+        let odd = for x in all { if !std.f64.is_finite(x) || std.f64.abs(x) > 1.0e6 { break true } } else { false }
+        if k.scale is .Some(s) { for x in s { if x < 0.0 { odd = true } } }
+        if odd {
+            fail kernel.Fault.new("clip_key", "The key for `$part` at ${kernel.short(k.time)} s in clip `$name` is out of range. Scales cannot be negative.").with_fix("Use ordinary degrees, metres and scales.")
+        }
+        let ease = match k.ease {
+            "" | "linear" => Ease.Linear
+            "smooth" => Ease.Smooth
+            "step" => Ease.Step
+            _ => { fail kernel.Fault.new("clip_ease", "`${k.ease}` is not an ease. Use `linear`, `smooth` or `step`.").with_fix("`${kernel.nearest(k.ease, ["linear", "smooth", "step"]) ?? "smooth"}`") }
+        }
+        out.push(Moment { time, key: k.clone(), ease })
+    }
+    out.sort_by(|a: Moment, b: Moment| -> Ordering { kernel.motion.by_size(a.time, b.time) })
+    for k in 1..out.len() {
+        if out[k].time - out[k - 1].time < NEAR {
+            fail kernel.Fault.new("clip_time", "Clip `$name` has two keys for `$part` at ${kernel.short(out[k].time)} s.").with_fix("Put everything that happens at one time in one key, or use `ease: \"step\"` to jump.")
+        }
+    }
+    out
+}
+
+/// Leads a loop back to its first pose, or refuses if it already ended elsewhere. What `climbs` as it
+/// turns is not back after a full turn.
+priv fn Channel.close(mut c: Channel, clip: recipe.DocClip, part: str, climbs: bool) fails { kernel.Fault } {
+    if c.keys.is_empty() { return }
+    let (first, last) = (c.keys[0].at, c.keys[c.keys.len() - 1])
+    // A full turn is the same pose, so go to whichever one is closest.
+    let goal = first
+    if c.unit == .Degrees && !climbs {
+        let turns = kernel.over(last.at - first, 360.0)
+        goal = first + DVec3.new(kernel.round(turns.x), kernel.round(turns.y), kernel.round(turns.z)) * 360.0
+    }
+    if last.time < clip.seconds {
+        c.keys.push(Spot { time: clip.seconds, at: goal, ease: .Linear })
+        return
+    }
+    if kernel.max_element(kernel.abs3(last.at - goal)) <= 1.0e-6 { return }
+    fail kernel.Fault.new("clip_open_loop", "Clip `${clip.name}` loops, but `$part` starts at ${spelled(first)} and ends at ${spelled(last.at)}, so it would jump.")
+        .with_fix("End with ${spelled(goal)}, or end the keys earlier and the loop returns by itself.")
+}
+priv fn spelled(v: DVec3) -> str { if v.y == 0.0 && v.z == 0.0 { kernel.short(v.x) } else { kernel.shown(v.to_array()) } }
+
+/// The moments to sample, or none when they are over [[MAX_KEYS]].
+priv fn moments(channels: [Channel], turns: [Turned], seconds: f64) -> Option<Vec<f64>> {
+    // Keys first, then the end of each hold. Samples between them give way.
+    let holds: Vec<f64> = [0.0, seconds]
+    for c in channels {
+        for k in c.keys { holds.push(k.time) }
+        for k in 1..c.keys.len() { if c.keys[k - 1].ease == .Step { holds.push(c.keys[k].time - JUMP) } }
+    }
+    for t in turns { holds.push(t.time) }
+    for k in 1..turns.len() { if turns[k - 1].ease == .Step { holds.push(turns[k].time - JUMP) } }
+    let fixed_times = settled(holds)
+    let between: Vec<f64> = []
+    for c in channels {
+        let spans = [(c.keys[k - 1].time, c.keys[k].time, c.samples(c.keys[k - 1], c.keys[k])) for k in 1..c.keys.len()]
+        if !fill(mut between, fixed_times, spans) { return .None }
+    }
+    let spans: Vec<(f64, f64, f64)> = []
+    for k in 1..turns.len() {
+        let (a, b) = (turns[k - 1], turns[k])
+        let smooth = std.f64.ceil(std.f64.sqrt(0.75 * kernel.degrees(a.turn.angle_between(b.turn)) / STRAY))
+        spans.push((a.time, b.time, if a.ease == .Smooth { smooth } else { 1.0 }))
+    }
+    if !fill(mut between, fixed_times, spans) { return .None }
+    let out = fixed_times.clone()
+    for t in settled(between) { out.push(t) }
+    out.sort_by(kernel.motion.by_size)
+    if out.len() <= MAX_KEYS { .Some(out) } else { .None }
+}
+/// Adds the samples of one channel: spans with the steps in each. False as soon as they are too many.
+/// The other channels can only add to them, so nothing that would fit is refused.
+priv fn fill(mut out: Vec<f64>, held: [f64], spans: [(f64, f64, f64)]) -> bool {
+    if held.len() > MAX_KEYS { return false }
+    let room = MAX_KEYS - held.len()
+    let (start, last) = (out.len(), -kernel.INFINITY)
+    for (from, to, steps) in spans {
+        let n = kernel.clamp(steps, 1.0, MAX_KEYS.to_f64() + 1.0).to_u64()
+        for i in 1..n {
+            let t = from + (to - from) * i.to_f64() / n.to_f64()
+            // Samples this close are one.
+            if t - last < JUMP * 0.5 { continue }
+            let k = std.slice.partition_point(held, |f: f64| -> bool { f < t })
+            let free = (k >= held.len() || held[k] - t > JUMP * 0.5) && (k == 0 || t - held[k - 1] > JUMP * 0.5)
+            if !free { continue }
+            if out.len() - start == room { return false }
+            out.push(t)
+            last = t
+        }
+    }
+    true
+}
+
+/// The steps between two keys that follow the way from one to the other.
+@deterministic
+priv fn Channel.samples(c: Channel, from: Spot, to: Spot) -> f64 {
+    let (a, b) = (from.at, to.at)
+    let change = kernel.abs3(b - a)
+    if from.ease == .Step { return 1.0 }
+    if c.unit == .Degrees {
+        let turn = change.x + (change.y + change.z)
+        let n = std.f64.ceil(turn / TURN)
+        // Smoothstep curves most at its ends: 6 d / t^2.
+        if from.ease == .Smooth { n = kernel.max(n, std.f64.ceil(std.f64.sqrt(0.75 * turn / STRAY))) }
+        let axes = 0u64
+        for used in [a.x != 0.0 || b.x != 0.0, a.y != 0.0 || b.y != 0.0, a.z != 0.0 || b.z != 0.0] { if used { axes += 1 } }
+        return if axes > 1 { kernel.max(n, std.f64.ceil(turn / 10.0)) } else { n }
+    }
+    if from.ease == .Smooth && change != DVec3.ZERO { 12.0 } else { 1.0 }
+}
+@deterministic
+priv fn channel_at(c: Channel, time: f64) -> Option<DVec3> {
+    if c.keys.is_empty() { return .None }
+    let i = std.slice.partition_point(c.keys, |k: Spot| -> bool { k.time <= time })
+    let a = c.keys[if i > 0 { i - 1 } else { 0u64 }]
+    if i == 0 || i == c.keys.len() { return .Some(a.at) }
+    let b = c.keys[i]
+    .Some(a.at + (b.at - a.at) * eased(a.ease, (time - a.time) / (b.time - a.time)))
+}
+@deterministic
+priv fn eased(e: Ease, x: f64) -> f64 { match e { .Step => 0.0, .Linear => x, .Smooth => x * x * (3.0 - 2.0 * x) } }
+@deterministic
+priv fn turn_at(turns: [Turned], time: f64) -> Option<kernel.Quat> {
+    if turns.is_empty() { return .None }
+    let i = std.slice.partition_point(turns, |k: Turned| -> bool { k.time <= time })
+    let a = turns[if i > 0 { i - 1 } else { 0u64 }]
+    if i == 0 || i == turns.len() { return .Some(a.turn) }
+    let b = turns[i]
+    .Some(kernel.slerp(a.turn, b.turn, eased(a.ease, (time - a.time) / (b.time - a.time))))
+}
+/// The rest pose, then the free motion, then the joint's.
+@deterministic
+priv fn posed(channels: [Channel], turns: [Turned], rest: DVec3, joint: Option<kernel.Joint>, time: f64) -> kernel.Key {
+    let translation = rest + (channel_at(channels[1], time) ?? DVec3.ZERO)
+    let rotation = kernel.Quat.IDENTITY
+    if turn_at(turns, time) is .Some(q) { rotation = q }
+    else if channel_at(channels[2], time) is .Some(r) { rotation = turn_about(DVec3.Z, r.z).mul(turn_about(DVec3.Y, r.y)).mul(turn_about(DVec3.X, r.x)) }
+    if joint is .Some(j) { if channel_at(channels[0], time) is .Some(v) {
+        if j.kind == .Slider { translation = translation + rotation.vec(j.axis * v.x) } else {
+            translation = translation + rotation.vec(j.axis * j.climb(kernel.radians(v.x)))
+            rotation = rotation.mul(turn_about(j.about(), v.x))
+        }
+    } }
+    kernel.Key { time, translation, rotation, scale: channel_at(channels[3], time) ?? DVec3.ONE }
+}
+/// Not wrapped, so that following samples never flip sign.
+@deterministic
+priv fn turn_about(axis: DVec3, degrees: f64) -> kernel.Quat {
+    let (s, c) = kernel.place.sin_cos(degrees * 0.5)
+    kernel.Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+}

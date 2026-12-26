@@ -1,0 +1,186 @@
+/// The evaluated model: solids in part space with everything the exporter, the checks and the
+/// previews need. Angles are radians from here on.
+namespace kernel
+
+pub struct Model {
+    /// Parents come before children.
+    pub parts: Vec<Part>
+    pub materials: Vec<recipe.DocMaterial>
+    pub clips: Vec<Clip>
+    pub skeleton: Option<Skeleton>
+}
+
+pub struct Part {
+    pub name: str
+    pub parent: Option<u64>
+    /// The joint pivot, or the parent's origin for a fixed part, relative to the parent. Every part
+    /// rests unrotated, so its axes match the model's.
+    pub origin: DVec3
+    /// In part space, that is, relative to its own origin.
+    pub solid: Solid
+    /// Index into the model's materials for surfaces that name none.
+    pub material: Option<u32>
+    pub joint: Option<Joint>
+    /// In place of a joint, for a part that stays between two others.
+    pub reach: Option<kernel.motion.Reach>
+    pub sockets: Vec<Socket>
+    pub decals: Vec<Decal>
+    pub colliders: Vec<Collider>
+    pub touches: Vec<str>
+    /// Kilograms that the recipe states.
+    pub mass: Option<f64>
+    /// Digest of everything that shaped this part. Equal digests mean the part did not change.
+    pub digest: str
+}
+
+/// Something drawn on a part's surface.
+pub struct Decal {
+    /// The middle in part space, turned and offset already.
+    pub frame: Frame
+    pub look: recipe.DocDecal
+}
+
+pub struct Joint {
+    pub kind: recipe.JointKind
+    /// Unit vector in part space at rest, which is also model space.
+    pub axis: DVec3
+    /// Radians for turning joints, metres for a slider. A ball leans as far one way as the other.
+    pub limits: Option<[f64; 2]>
+    /// Metres along the axis for one turn. 0 for all but a screw.
+    pub pitch: f64
+    /// Moves with another joint and has no value of its own. The limits are then what the other one
+    /// lets it do.
+    pub follows: Option<kernel.motion.Follow>
+    pub physics: Map<str, std.json.Value>
+}
+
+@deterministic
+pub fn Joint.motion(j: Joint, value: f64) -> Affine {
+    if j.kind == .Slider { return Affine.from_translation(j.axis * value) }
+    Affine.from_translation(j.axis * j.climb(value)).mul(Affine.from_mat3(Mat3.from_axis_angle(j.about(), value)))
+}
+/// What a value turns the part about. A ball leans, so that is X, or Z for a ball whose own axis is X.
+@deterministic
+pub fn Joint.about(j: Joint) -> DVec3 { if j.kind == .Ball { basis(j.axis).x_axis } else { j.axis } }
+/// How far a turn carries a screw along its axis.
+@deterministic
+pub fn Joint.climb(j: Joint, turn: f64) -> f64 { j.pitch * turn / TAU }
+
+/// A frame in part space: +Y along the normal, the way a prop stands on it.
+pub struct Socket {
+    pub name: str
+    pub frame: Affine
+    pub accepts: Vec<str>
+}
+pub struct Collider {
+    pub kind: recipe.ColliderKind
+    /// In part space. None uses the part's solid.
+    pub solid: Option<Solid>
+}
+
+pub struct Clip {
+    pub name: str
+    pub seconds: f64
+    pub looping: bool
+    pub tracks: Vec<Track>
+}
+/// Local transforms over time for one part or bone, already combined with its rest pose.
+pub struct Track {
+    pub target: Target
+    pub keys: Vec<Key>
+}
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Part(u64)
+    Bone(u64)
+}
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub time: f64
+    pub translation: DVec3
+    pub rotation: Quat
+    pub scale: DVec3
+}
+
+/// What a player shows: straight lines, and the short way round.
+@deterministic
+pub fn Track.at(t: Track, time: f64) -> Affine {
+    let n = t.keys.len()
+    if n == 0 { return Affine.IDENTITY }
+    let i = std.slice.partition_point(t.keys, |k: Key| -> bool { k.time <= time })
+    let (a, b) = (t.keys[if i > 0 { i - 1 } else { 0u64 }], t.keys[if i < n { i } else { n - 1 }])
+    let x = if b.time > a.time { clamp((time - a.time) / (b.time - a.time), 0.0, 1.0) } else { 0.0 }
+    Affine.from_scale_rotation_translation(lerp(a.scale, b.scale, x), slerp(a.rotation, b.rotation, x), lerp(a.translation, b.translation, x))
+}
+
+pub struct Skeleton {
+    pub bones: Vec<Bone>
+    /// For each skinned part, four influences for every solid point.
+    pub weights: std.BTreeMap<u64, Vec<[(u16, f32); 4]>>
+    /// Points of each part that no bone reaches properly.
+    pub loose: std.BTreeMap<u64, Vec<u32>>
+}
+pub struct Bone {
+    pub name: str
+    pub parent: Option<u64>
+    /// In model space.
+    pub head: DVec3
+    pub tail: DVec3
+}
+
+pub fn Model.find(m: Model, name: str) -> Option<u64> { part_named(m.parts, name) }
+pub fn part_named(parts: [Part], name: str) -> Option<u64> {
+    for i in 0..parts.len() { if parts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where every part is. `pose` has joint values by the names of parts, in radians or metres. Missing
+/// ones stay at rest, and joints that follow another go where that one takes them.
+@deterministic
+pub fn Model.world(m: Model, pose: Map<str, f64>) -> Vec<Affine> {
+    let given = [(pose.get(p.name) ?? 0.0) for p in m.parts]
+    kernel.motion.stands(m.parts, given)
+}
+/// The same with every joint at 0.
+@deterministic
+pub fn Model.rest(m: Model) -> Vec<Affine> { kernel.motion.stands(m.parts, [0.0f64 for _ in m.parts]) }
+
+/// The body each part belongs to. A joint starts a new one, and every fixed part without a parent
+/// stands on the same base. In a model with joints a part that reaches goes its own way too.
+@deterministic
+pub fn Model.bodies(m: Model) -> Vec<u64> {
+    let of: Vec<u64> = []
+    let count = 0u64
+    let base: Option<u64> = .None
+    let jointed = for p in m.parts { if p.joint is .Some(_) { break true } } else { false }
+    for p in m.parts {
+        let join: Option<u64> = if p.joint is .Some(_) { .None }
+            else if p.parent is .Some(up) { if jointed && p.reach is .Some(_) { .None } else { .Some(of[up]) } }
+            else { base }
+        of.push(join ?? count)
+        if join is .None {
+            if p.parent is .None && p.joint is .None { base = .Some(count) }
+            count += 1
+        }
+    }
+    of
+}
+
+/// At rest, in model space.
+@deterministic
+pub fn Model.bounds(m: Model) -> Option<Bounds> {
+    let world = m.rest()
+    let out: Option<Bounds> = .None
+    for i in 0..m.parts.len() {
+        let points = [world[i].point(p) for p in m.parts[i].solid.points]
+        let .Some(own) = Bounds.of(points) else { continue }
+        out = .Some(if out is .Some(b) { b.union(own) } else { own })
+    }
+    out
+}
+@deterministic
+pub fn Model.triangles(m: Model) -> u64 {
+    let n = 0u64
+    for p in m.parts { n += p.solid.triangles.len() }
+    n
+}

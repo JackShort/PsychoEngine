@@ -1,0 +1,200 @@
+/// Binds the points of a solid to bones. `voxel` finds the nearest bone through the body, and `heat`
+/// spreads the weights smoothly.
+namespace kernel.skin
+
+/// Weights below this do more harm to the budget than good to the shape.
+priv const FAINT: f64 = 0.02
+/// How firmly a point keeps to its nearest bone. At one, a wide torso follows the arms and thighs as
+/// far as the waist.
+priv const HOLD: f64 = 2.5
+/// How much further skin behind a joint counts. It belongs to the parent, even when the joint is
+/// nearer: a belt stays on the hips when a thigh swings.
+priv const BEHIND: f64 = 1.5
+
+pub struct Bound {
+    /// Four bones with their shares for every point.
+    pub weights: Vec<[(u16, f32); 4]>
+    /// Points that no bone reaches properly. They follow the nearest one.
+    pub loose: Vec<u32>
+}
+priv struct Rig {
+    lines: Vec<[DVec3; 2]>
+    /// The bones that each one is joined to. It shares its skin with them.
+    joined: Vec<Vec<u16>>
+    parents: Vec<Option<u64>>
+    /// Whether a child carries on where the bone ends.
+    chained: Vec<bool>
+    radii: Vec<Option<f64>>
+}
+/// A bone with a number.
+@derive(Copy)
+priv struct Share {
+    bone: u16
+    x: f64
+}
+priv struct Claim {
+    pull: f64
+    /// Bones with their share.
+    to: Vec<Share>
+    loose: bool
+}
+
+/// `solids` are in model space, like the bones. They deform together, so a glove and the hand inside it
+/// share one body. `radii` limits how far a bone reaches, and none leaves it to the shape.
+@deterministic
+pub fn skin(solids: [kernel.Solid], bones: [kernel.Bone], radii: [Option<f64>]) -> Vec<Bound> {
+    if bones.is_empty() { return [Bound { weights: [], loose: [] } for _ in solids] }
+    let lines: Vec<[DVec3; 2]> = [[b.head, b.tail] for b in bones]
+    let faces: Vec<[DVec3; 3]> = []
+    for s in solids { for t in 0..s.triangles.len() { faces.push(s.corners(t)) } }
+    let voxels = Voxels.new(faces, lines)
+    let joined: Vec<Vec<u16>> = [[] for _ in bones]
+    let chained = [false for _ in bones]
+    for i in 0..bones.len() {
+        let .Some(p) = bones[i].parent else { continue }
+        joined[i].push(p.to_u16())
+        joined[p].push(i.to_u16())
+        if kernel.distance(bones[i].head, bones[p].tail) < 0.05 * kernel.distance(bones[p].tail, bones[p].head) { chained[p] = true }
+    }
+    let rig = Rig { lines, joined, parents: [b.parent for b in bones], chained, radii: [r for r in radii] }
+    [bound(s, voxels, rig) for s in solids]
+}
+/// How far a point lies behind the joint that a bone turns about.
+@deterministic
+priv fn Rig.behind(r: Rig, p: DVec3, b: u16) -> f64 {
+    let i = b.to_u64()
+    if r.parents[i] is .None { return 0.0 }
+    kernel.max(DVec3.dot(r.lines[i][0] - p, kernel.unit_or_zero(r.lines[i][1] - r.lines[i][0])), 0.0)
+}
+/// How far a point lies past the end where a child takes over.
+@deterministic
+priv fn Rig.beyond(r: Rig, p: DVec3, b: u16) -> f64 {
+    let i = b.to_u64()
+    if !r.chained[i] { return 0.0 }
+    kernel.max(DVec3.dot(p - r.lines[i][1], kernel.unit_or_zero(r.lines[i][1] - r.lines[i][0])), 0.0)
+}
+/// Full strength within a bone's radius, nothing at one and a half of it.
+@deterministic
+priv fn Rig.reach(r: Rig, b: u16, far: f64) -> f64 {
+    let .Some(radius) = r.radii[b.to_u64()] else { return 1.0 }
+    let t = kernel.clamp((1.5 * radius - far) / (0.5 * radius), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+@deterministic
+priv fn least(all: [Share]) -> f64 {
+    let out = kernel.INFINITY
+    for s in all { out = kernel.min(out, s.x) }
+    out
+}
+
+@deterministic
+priv fn claim(p: DVec3, voxels: Voxels, rig: Rig) -> Claim {
+    let (walk, found) = voxels.near(p)
+    // The grid finds a neighbour only from two steps away, when its share is already large. With this
+    // the share grows from nothing.
+    let near = found.clone()
+    for b in found {
+        for j in rig.joined[b.to_u64()] { near.push(j) }
+        if rig.parents[b.to_u64()] is .Some(up) { if rig.behind(p, b) > 0.0 { for j in rig.joined[up] { near.push(j) } } }
+    }
+    near.sort()
+    near.dedup()
+    let floor = 0.25 * voxels.size
+    let all = [Share { bone: b, x: kernel.max(to_bone(p, rig.lines[b.to_u64()]), floor) } for b in near]
+    let within = [s for s in all if rig.reach(s.bone, s.x) > 0.5]
+    let straight = least(all)
+    let loose = walk > 2.5 * straight + 4.0 * voxels.size
+    let used = if within.is_empty() { all } else { within }
+    let had = for s in used { if rig.reach(s.bone, s.x) > 0.5 { break true } } else { false }
+    if least(used) > straight || !had {
+        // Another bone further off may still claim this point.
+        let wide: Vec<Share> = []
+        for i in 0..rig.lines.len() {
+            let b = i.to_u16()
+            if rig.radii[i] is .None { continue }
+            let far = kernel.max(to_bone(p, rig.lines[i]), floor)
+            if !(rig.reach(b, far) > 0.5) { continue }
+            let known = for u in used { if u.bone == b { break true } } else { false }
+            if !known { wide.push(Share { bone: b, x: far }) }
+        }
+        if !had && wide.is_empty() { loose = true }
+        if !had && !wide.is_empty() { used = wide }
+    }
+    let d = least(used)
+    // Almost equal distances share the point, so the middle of a symmetric body belongs to both sides
+    // alike.
+    let felt = [s.x + BEHIND * (rig.behind(p, s.bone) + rig.beyond(p, s.bone)) for s in used]
+    let closest = kernel.INFINITY
+    for x in felt { closest = kernel.min(closest, x) }
+    let to: Vec<Share> = []
+    let sum = 0.0
+    for k in 0..used.len() {
+        let r = (closest / felt[k]) * (closest / felt[k])
+        let x = r * r * r * r * r * r
+        sum += x
+        to.push(Share { bone: used[k].bone, x })
+    }
+    Claim { pull: HOLD / (d * d), to: [Share { bone: s.bone, x: s.x / sum } for s in to], loose }
+}
+
+/// Points that one task works on.
+priv const BATCH: u64 = 256
+
+@deterministic
+priv fn bound(solid: kernel.Solid, voxels: Voxels, rig: Rig) -> Bound {
+    let n = solid.points.len()
+    let claims: Vec<Claim> = [Claim { pull: 0.0, to: [], loose: false } for _ in 0..n]
+    std.sync.SimPool.par_chunks_mut(mut claims.slice_mut(0, n), BATCH, |k: u64, mut slots: [Claim]| {
+        for i in 0..slots.len() { slots[i] = claim(solid.points[k * BATCH + i], voxels, rig) }
+    })
+    let known = [false for _ in rig.lines]
+    for c in claims { for s in c.to { known[s.bone.to_u64()] = true } }
+    let used = [b.to_u16() for b in 0..known.len() if known[b]]
+    let place = [0u64 for _ in rig.lines]
+    for k in 0..used.len() { place[used[k].to_u64()] = k }
+    let sources: Vec<Vec<f64>> = [[0.0f64 for _ in 0..n] for _ in used]
+    for i in 0..n { for s in claims[i].to { sources[place[s.bone.to_u64()]][i] = s.x } }
+    let settled = Net.new(solid).settle([c.pull for c in claims], sources)
+    let weights: Vec<[(u16, f32); 4]> = Vec.with_capacity(n)
+    let loose: Vec<u32> = []
+    for i in 0..n {
+        let all: Vec<Share> = Vec.with_capacity(used.len())
+        let faint = true
+        for k in 0..used.len() {
+            let limit = if claims[i].loose { 1.0 } else { rig.reach(used[k], to_bone(solid.points[i], rig.lines[used[k].to_u64()])) }
+            let x = settled[k][i] * limit
+            if !(x <= FAINT) { faint = false }
+            all.push(Share { bone: used[k], x })
+        }
+        weights.push(strongest(if faint { claims[i].to.clone() } else { all }))
+        if claims[i].loose { loose.push(i.to_u32()) }
+    }
+    Bound { weights, loose }
+}
+
+/// The four largest, adding up to one. A bone must have faded out before another takes its place, or
+/// the skin tears between two points that keep different bones. So the fifth weight is taken off the
+/// first four.
+@deterministic
+priv fn strongest(given: Vec<Share>) -> [(u16, f32); 4] {
+    let all = given.clone()
+    all.sort_by(|a: Share, b: Share| -> Ordering {
+        if a.x != b.x { return if a.x > b.x { .Less } else { .Greater } }
+        if a.bone < b.bone { .Less } else if a.bone > b.bone { .Greater } else { .Equal }
+    })
+    let fifth = if all.len() > 4 { all[4].x } else { 0.0 }
+    let first = if all.is_empty() { 0.0 } else { all[0].x }
+    let floor = kernel.max(fifth, FAINT * first)
+    all.truncate(4)
+    if floor < 0.9 * first {
+        let kept: Vec<Share> = []
+        for s in all { if kernel.max(s.x - floor, 0.0) > 0.0 { kept.push(Share { bone: s.bone, x: kernel.max(s.x - floor, 0.0) }) } }
+        all = kept
+    }
+    let sum = 0.0
+    for s in all { sum += s.x }
+    let none = (0u16, 0.0f32)
+    let out: [(u16, f32); 4] = [none, none, none, none]
+    for k in 0..all.len() { out[k] = (all[k].bone, (all[k].x / sum).to_f32()) }
+    out
+}

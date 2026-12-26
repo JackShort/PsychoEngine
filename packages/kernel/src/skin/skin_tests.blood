@@ -1,0 +1,57 @@
+/// Weights of skin around bones.
+namespace kernel.skin
+
+/// The solid that one part of a document has, given its steps.
+priv fn made(steps: str) -> kernel.Solid fails { kernel.Fault } {
+    let count = steps.split("\"op\"").len() - 1
+    let doc = match try std.json.decode<recipe.Doc>("{\"version\":1,\"nodes\":[$steps],\"parts\":[{\"name\":\"a\",\"node\":${count - 1}}],\"materials\":[],\"budget\":{}}") {
+        .Ok(d) => d
+        .Err(_) => { fail kernel.Fault.new("unreadable", "The document of this test cannot be read.") }
+    }
+    kernel.eval.evaluate(doc, mut kernel.eval.Cache.new())?.0.parts[0].solid.clone()
+}
+priv fn bone(name: str, parent: Option<u64>, head: [f64; 3], tail: [f64; 3]) -> kernel.Bone {
+    kernel.Bone { name: name.clone(), parent, head: DVec3.from_array(head), tail: DVec3.from_array(tail) }
+}
+priv fn share(w: [(u16, f32); 4], bone: u16) -> f64 {
+    let sum: f64 = 0.0
+    for (b, x) in w { if b == bone { sum += x.to_f64() } }
+    sum
+}
+priv fn moved(of: u64, by: str) -> str { "{\"op\":\"transform\",\"of\":$of,\"moveBy\":$by}" }
+
+test "a hand beside the hip does not pull on it" {
+    // Two separate uprights, close together, joined far above.
+    let leg = "{\"op\":\"cylinder\",\"radius\":0.05,\"height\":1,\"axis\":\"y\"}"
+    let arm = "{\"op\":\"cylinder\",\"radius\":0.03,\"height\":1,\"axis\":\"y\"}"
+    let joint = "{\"op\":\"cylinder\",\"radius\":0.03,\"height\":0.12,\"axis\":\"x\"}"
+    let solid = made("$leg,$arm,${moved(1, "[0.105,0,0]")},$joint,${moved(3, "[0.05,0.47,0]")},{\"op\":\"union\",\"items\":[0,2,4]}")?
+    let bones = [bone("leg", .None, [0.0, 0.45, 0.0], [0.0, -0.45, 0.0]), bone("arm", .Some(0), [0.105, 0.45, 0.0], [0.105, 0.2, 0.0]), bone("hand", .Some(1), [0.105, 0.2, 0.0], [0.105, -0.45, 0.0])]
+    let b = skin([solid.clone()], bones, [.None, .None, .None])
+    let seen = 0u64
+    for i in 0..solid.points.len() {
+        let p = solid.points[i]
+        if !(p.y < 0.1) { continue }
+        let own = share(b[0].weights[i], 0)
+        assert if p.x < 0.06 { own > 0.98 } else { own < 0.02 }
+        seen += 1
+    }
+    assert seen > 40
+    for w in b[0].weights {
+        let sum: f64 = 0.0
+        for (_, x) in w { sum += x.to_f64() }
+        assert std.f64.abs(sum - 1.0) < 1.0e-5
+    }
+}
+
+test "the wave goes around a gap" {
+    // A horseshoe: two uprights joined at the top, a bone in the left one.
+    let upright = "{\"op\":\"box\",\"size\":[0.1,1,0.1]}"
+    let s = made("$upright,${moved(0, "[-0.1,0,0]")},${moved(0, "[0.1,0,0]")},{\"op\":\"box\",\"size\":[0.3,0.1,0.1]},${moved(3, "[0,0.5,0]")},{\"op\":\"union\",\"items\":[1,2,4]}")?
+    let line: [DVec3; 2] = [DVec3.new(-0.1, -0.5, 0.0), DVec3.new(-0.1, 0.4, 0.0)]
+    let v = Voxels.new([s.corners(t) for t in 0..s.triangles.len()], [line])
+    let foot = DVec3.new(0.1, -0.45, 0.0)
+    assert to_bone(foot, line) < 0.21
+    assert v.near(foot).0 > 0.4
+    assert v.near(DVec3.new(-0.05, 0.0, 0.05)).0 < 0.08
+}

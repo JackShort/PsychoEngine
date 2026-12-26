@@ -1,0 +1,116 @@
+/// Cuts that follow one another run together where they can.
+///
+/// Every cut costs time for the whole solid, so cuts whose tools stay clear of each other's run as one
+/// group. What a cut gives must follow from its own chain of cuts alone, never from what happens to be
+/// cached or from who else reads it. So groups are always formed from the first cut of the chain on,
+/// each as long as it can be, and where one ends depends only on the cuts up to there. That makes the
+/// shape at the end of a full group the very shape that this cut has by itself, and a safe place to go
+/// on from.
+namespace kernel.eval
+
+/// The cuts from the first of its chain up to this one, or nothing for any other operation.
+priv fn chain(doc: recipe.Doc, last: u64, same: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = last
+    while doc.nodes[at].op is .Cut { from, .. } {
+        out.push(at)
+        at = same[from.to_u64()]
+    }
+    out.reverse()
+    out
+}
+/// What a chain reads from outside: all the first cut's inputs, then the tools of the others.
+priv fn chain_reads(doc: recipe.Doc, chain: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..chain.len() {
+        let inputs = doc.nodes[chain[k]].op.inputs()
+        for i in (if k > 0 { 1u64 } else { 0u64 })..inputs.len() { out.push(inputs[i]) }
+    }
+    out
+}
+
+pub struct Group {
+    /// The last cut of the group.
+    node: u64
+    shape: kernel.Shape
+}
+pub struct Done {
+    /// The shape after each group that ran.
+    shapes: Vec<Group>
+    /// The nodes that ran.
+    ran: Vec<u64>
+    remark: Option<kernel.Remark>
+}
+/// A fault with the node it belongs to.
+pub struct Stumble {
+    node: u64
+    fault: kernel.Fault
+}
+
+/// Runs a chain. `ops` are its cuts with places in `pool` for what they read, `start` is the place of
+/// the shape that the first one cuts, and `known` has the places of shapes from before.
+priv fn run_chain(chain: [u64], ops: [recipe.Op], start: u64, known: [Option<u64>], pool: [kernel.Shape]) -> Result<Done, Stumble> {
+    let tools: Vec<Vec<u32>> = [tools_of(op) for op in ops]
+    let state = pool[start].clone()
+    let done = Done { shapes: [], ran: [], remark: .None }
+    let at: u64 = 0
+    while at < chain.len() {
+        let end = at + 1
+        while end < chain.len() && joins(state, tools, at, end, pool) { end += 1 }
+        if known[end - 1] is .Some(k) { state = pool[k].clone() } else {
+            match move group(ops, tools, at, end, state, pool) {
+                .Ok(shape) => { state = move shape }
+                .Err(e) => { return .Err(Stumble { node: chain[e.node], fault: e.fault.clone() }) }
+            }
+            done.shapes.push(Group { node: chain[end - 1], shape: state.clone() })
+            for k in at..end { done.ran.push(chain[k]) }
+        }
+        at = end
+    }
+    .Ok(move done)
+}
+priv fn tools_of(op: recipe.Op) -> Vec<u32> { if op is .Cut { tools, .. } { tools.clone() } else { [] } }
+priv fn label_of(op: recipe.Op) -> Option<str> { if op is .Cut { label, .. } { label.clone() } else { .None } }
+
+/// Whether a cut can join the group before it.
+priv fn joins(from: kernel.Shape, tools: [Vec<u32>], first: u64, next: u64, pool: [kernel.Shape]) -> bool {
+    if tools[next].is_empty() { return false }
+    for k in first..next { if tools[k].is_empty() { return false } }
+    for k in first..next { for a in tools[k] { for b in tools[next] {
+        if !kernel.csg.clear(pool[a.to_u64()].solid, pool[b.to_u64()].solid) { return false }
+    } } }
+    let one = kernel.inherit.Paints.of(from.solid)
+    for k in first..=next { for t in tools[k] { one.with(pool[t.to_u64()].solid) } }
+    one.any_order()
+}
+priv fn group(ops: [recipe.Op], tools: [Vec<u32>], first: u64, end: u64, from: kernel.Shape, pool: [kernel.Shape]) -> Result<kernel.Shape, Stumble> {
+    let read: Option<kernel.csg.Read> = .None
+    if end - first > 1 { if together(ops, tools, first, end, from, pool, mut read) is .Some(shape) { return .Ok(shape.clone()) } }
+    // One at a time, so that a fault is about the cut it belongs to.
+    let state = from.clone()
+    for k in first..end {
+        match move (try kernel.cut_again(state, pool, ops[k], read)) {
+            .Ok(next) => { state = move next }
+            .Err(e) => { return .Err(Stumble { node: k, fault: e.clone() }) }
+        }
+    }
+    .Ok(move state)
+}
+/// None when anything is unusual enough that the order might matter.
+priv fn together(ops: [recipe.Op], tools: [Vec<u32>], first: u64, end: u64, from: kernel.Shape, pool: [kernel.Shape], mut read: Option<kernel.csg.Read>) -> Option<kernel.Shape> {
+    let marks = from.marks.clone()
+    let all: Vec<kernel.Solid> = [from.solid.clone()]
+    let labels: Vec<Option<str>> = []
+    for k in first..end {
+        let label = label_of(ops[k])
+        kernel.add_marks(mut marks, pool, tools[k], label)
+        for t in tools[k] {
+            all.push(kernel.opened(from.solid, pool[t.to_u64()].solid))
+            labels.push(label.clone())
+        }
+    }
+    let .Some(solid) = kernel.csg.cut_together(all, labels, mut read) else { return .None }
+    kernel.inherit.close(mut solid)
+    if (try kernel.trust(ops[end - 1], solid)) is .Err(_) { return .None }
+    .Some(kernel.Shape { solid: move solid, marks: move marks })
+}

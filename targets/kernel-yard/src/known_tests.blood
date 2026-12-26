@@ -1,0 +1,26 @@
+/// Models that must come out to the last bit as the Rust version made them. `tests/models.jsonl` has a
+/// document on each line, the test of that version it comes from, and a digest of its model or fault.
+namespace yard
+
+@derive(std.Json)
+priv struct Known {
+    name: str
+    facts: str
+    doc: recipe.Doc
+}
+
+test "models come out as they always did" {
+    provide { std.sys.SystemFs } {
+        let lines = [l.clone() for l in std.sys.Fs.read_text("targets/kernel-yard/tests/models.jsonl")?.split("\n") if l != ""]
+        assert lines.len() > 100
+        let wrong: Vec<str> = ["" for _ in lines]
+        std.sync.SimPool.par_chunks_mut(mut wrong.slice_mut(0, lines.len()), 1, |i: u64, mut slot: [str]| {
+            match try std.json.decode<Known>(lines[i]) {
+                .Ok(k) => { if model_digest(k.doc) != .Some(k.facts.clone()) { slot[0] = "line ${i + 1}, ${k.name}" } }
+                .Err(_) => { slot[0] = "line ${i + 1} cannot be read" }
+            }
+        })
+        let told = std.text.join([w.clone() for w in wrong if w != ""], "\n")
+        assert told == ""
+    }
+}

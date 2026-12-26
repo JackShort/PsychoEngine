@@ -1,0 +1,255 @@
+/// Parts that reach between two places on other parts: the halves of a ram, a gas strut, a steering
+/// rod, a chain.
+///
+/// Such a part begins at a place on its parent and turns, the shortest way from how it rests, to face
+/// a place on another part. It has no joint of its own. `Reach.local` is the only code that says where
+/// it is. Pictures, checks, clips and placed models all ask it.
+///
+/// One that stretches is never pulled longer, because that would draw out its links and its texture.
+/// It is a row of equal pieces instead. The first begins at the near place. The last one in use slides
+/// over the one before it until it ends at the far place, in whole steps of the pattern, so that links
+/// lie exactly on links. Pieces that are not needed yet lie in the first.
+namespace kernel.motion
+
+/// The most pieces that one stretching part may need.
+pub const PIECES: u64 = 24
+/// Metres that count as nothing.
+priv const NONE: f64 = 1.0e-6
+
+@derive(Copy, Eq, Show)
+pub struct Reach {
+    /// Where it begins, in the parent's space.
+    pub from: DVec3
+    /// The part that it faces, which comes before it, and the place in its space.
+    pub to: u64
+    pub at: DVec3
+    /// From one to the other at rest, in model space.
+    pub way: DVec3
+    /// For one that stretches.
+    pub run: Option<Run>
+}
+/// One piece of a part that stretches.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    /// The part that is the first piece, and the number of this one.
+    pub first: u64
+    pub piece: u64
+    pub count: u64
+    /// Metres from the start of one piece to the start of the next.
+    pub length: f64
+    /// Metres after which the pattern repeats, or 0.
+    pub pitch: f64
+}
+/// How far from the near place this piece begins when the other is `far` away.
+@deterministic
+pub fn Run.start(r: Run, far: f64) -> f64 {
+    let own = r.piece.to_f64() * r.length
+    if own >= far - NONE { return 0.0 }
+    let last = far - r.length
+    if own <= last { return own }
+    if r.pitch > 0.0 { last = std.f64.ceil((last - NONE) / r.pitch) * r.pitch }
+    kernel.clamp(last, 0.0, own)
+}
+/// The transform relative to the parent, which `above` puts in the model as `other` does with the part
+/// that this one faces.
+@deterministic
+pub fn Reach.local(r: Reach, above: kernel.Affine, other: kernel.Affine) -> kernel.Affine {
+    let way = above.inverse().point(other.point(r.at)) - r.from
+    // At rest to the last bit, whatever rounding did on the way. A clip may also shrink the parent to
+    // nothing.
+    if kernel.distance(way, r.way) < 1.0e-9 || !kernel.is_finite(way) { way = r.way }
+    let start = if r.run is .Some(run) { run.start(DVec3.length(way)) } else { 0.0 }
+    kernel.Affine.from_rotation_translation(turn(r.way, way), r.from + kernel.unit_or_zero(way) * start)
+}
+
+/// The shortest turn that takes one direction to another.
+@deterministic
+pub fn turn(from: DVec3, to: DVec3) -> kernel.Quat {
+    let (a, b) = (kernel.unit_or_zero(from), kernel.unit_or_zero(to))
+    if a == DVec3.ZERO || b == DVec3.ZERO || a == b { return kernel.Quat.IDENTITY }
+    let cos = DVec3.dot(a, b)
+    if cos < -1.0 + 1.0e-12 {
+        // Any way is as short as another.
+        let side = kernel.basis(a).x_axis
+        return kernel.Quat { x: side.x, y: side.y, z: side.z, w: 0.0 }
+    }
+    let axis = DVec3.cross(a, b)
+    kernel.Quat { x: axis.x, y: axis.y, z: axis.z, w: 1.0 + cos }.normalize()
+}
+/// How an upright shape stands along `way`: leaned over the shortest way, and turned over sideways
+/// first if that points down, so its front stays in front. None for no direction at all.
+@deterministic
+pub fn stand(way: DVec3) -> Option<kernel.Quat> {
+    if !kernel.is_finite(way) || !(DVec3.length(way) > NONE) { return .None }
+    let over = kernel.Quat { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+    .Some(if way.y < 0.0 { turn(-DVec3.Y, way).mul(over) } else { turn(DVec3.Y, way) })
+}
+
+/// Where each part is. `own` has the local transforms of the ordinary ones.
+@deterministic
+pub fn world(parts: [kernel.Part], own: [kernel.Affine]) -> Vec<kernel.Affine> {
+    let out: Vec<kernel.Affine> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let above = if parts[i].parent is .Some(k) { out[k] } else { kernel.Affine.IDENTITY }
+        let local = if parts[i].reach is .Some(r) { r.local(above, out[r.to]) } else { own[i] }
+        out.push(if parts[i].parent is .Some(_) { above.mul(local) } else { local })
+    }
+    out
+}
+/// Where each part is with these values in the joints that follow none.
+@deterministic
+pub fn stands(parts: [kernel.Part], given: [f64]) -> Vec<kernel.Affine> {
+    let value = values(parts, given)
+    let own: Vec<kernel.Affine> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let rest = kernel.Affine.from_translation(parts[i].origin)
+        own.push(if parts[i].joint is .Some(j) { if value[i] != 0.0 { rest.mul(j.motion(value[i])) } else { rest } } else { rest })
+    }
+    world(parts, own)
+}
+
+/// For each part the joints that it hangs on, from the root outward. One that reaches hangs on those
+/// of both its ends.
+pub fn paths(parts: [kernel.Part]) -> Vec<Vec<Vec<u64>>> {
+    let out: Vec<Vec<Vec<u64>>> = []
+    for i in 0..parts.len() {
+        let own: Vec<Vec<u64>> = if parts[i].parent is .Some(k) { out[k].clone() } else { [[]] }
+        if parts[i].reach is .Some(r) {
+            for path in out[r.to] { own.push(path.clone()) }
+            own.sort_by(in_order)
+            let kept: Vec<Vec<u64>> = []
+            for path in own { if kept.is_empty() || kept[kept.len() - 1] != path { kept.push(path.clone()) } }
+            own = kept
+        }
+        if parts[i].joint is .Some(_) { for k in 0..own.len() { own[k].push(i) } }
+        out.push(own)
+    }
+    out
+}
+priv fn in_order(a: Vec<u64>, b: Vec<u64>) -> Ordering {
+    for k in 0..std.num.min(a.len(), b.len()) {
+        if a[k] < b[k] { return .Less }
+        if a[k] > b[k] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+/// The joints that move two parts against each other, in their order.
+pub fn between(a: [Vec<u64>], b: [Vec<u64>]) -> Vec<u64> {
+    let all: Vec<Vec<u64>> = []
+    for p in a { all.push(p.clone()) }
+    for p in b { all.push(p.clone()) }
+    let shared = 0u64
+    while true {
+        let same = for p in all { if p.len() <= shared || p[shared] != all[0][shared] { break false } } else { !all.is_empty() }
+        if !same { break }
+        shared += 1
+    }
+    let out: Vec<u64> = []
+    for p in all { for k in shared..p.len() { out.push(p[k]) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// One pose: joints with their values, or a moment of a clip.
+@derive(Eq, Show)
+pub enum Moment {
+    Joints(Vec<(u64, f64)>)
+    During { name: str, time: f64 }
+}
+/// Radians or metres that a joint goes through. None for a slider without limits, which has no end.
+priv fn range(p: kernel.Part) -> Option<[f64; 2]> {
+    let .Some(j) = p.joint else { return .None }
+    if j.limits is .Some(l) { return .Some(l) }
+    match j.kind {
+        .Slider => .None
+        .Hinge => .Some([-kernel.PI, kernel.PI])
+        .Ball => .Some([-0.7853981633974483, 0.7853981633974483])
+        .Spin | .Screw => .Some([0.0, kernel.TAU])
+    }
+}
+/// Values spread over the whole range of these joints, both ends of each among them. More joints get
+/// fewer steps each.
+@deterministic
+priv fn spread(ranges: [[f64; 2]]) -> Vec<Vec<f64>> {
+    let steps: u64 = match ranges.len() { 0 => 0, 1 => 256, 2 => 24, 3 => 8, 4 | 5 => 4, 6 | 7 | 8 => 2, _ => 1 }
+    let out: Vec<Vec<f64>> = [[]]
+    for k in 0..ranges.len() {
+        // With very many, the later ones stay at one end.
+        let steps = if k >= 10 { 0u64 } else { steps }
+        let next: Vec<Vec<f64>> = Vec.with_capacity(out.len() * (steps + 1))
+        for row in out {
+            for i in 0..=steps {
+                let more = row.clone()
+                more.push(if steps == 0 { ranges[k][1] } else { ranges[k][0] + (ranges[k][1] - ranges[k][0]) * i.to_f64() / steps.to_f64() })
+                next.push(more)
+            }
+        }
+        out = next
+    }
+    out
+}
+/// What `see` tells about every pose that matters for how two parts stand to each other. It gets where
+/// all parts are. The second answer is false if one of the joints has no end.
+pub fn poses<T>(parts: [kernel.Part], clips: [kernel.Clip], a: u64, b: u64, see: ([kernel.Affine], Moment) -> Option<T>) -> (Vec<T>, bool) {
+    let hang = paths(parts)
+    // One that follows another goes where that one takes it.
+    let joints = [head(parts, j) for j in between(hang[a], hang[b])]
+    joints.sort()
+    joints.dedup()
+    let known: Vec<u64> = []
+    let ranges: Vec<[f64; 2]> = []
+    for j in joints { if range(parts[j]) is .Some(r) { known.push(j); ranges.push(r) } }
+    let out: Vec<T> = []
+    for row in spread(ranges) {
+        let given = [0.0f64 for _ in parts]
+        for k in 0..known.len() { given[known[k]] = row[k] }
+        if see(stands(parts, given), .Joints([(known[k], row[k]) for k in 0..known.len()])) is .Some(told) { out.push(told) }
+    }
+    for c in clips {
+        let times: Vec<f64> = []
+        for t in c.tracks { for k in t.keys { times.push(k.time) } }
+        times.sort_by(by_size)
+        times.dedup()
+        let n = times.len()
+        for k in 1..n { times.push((times[k - 1] + times[k]) * 0.5) }
+        for time in times { if see(during(parts, c, time), .During { name: c.name.clone(), time }) is .Some(told) { out.push(told) } }
+    }
+    (out, known.len() == joints.len())
+}
+@deterministic
+pub fn by_size(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+/// Where every part is at one moment of a clip.
+@deterministic
+pub fn during(parts: [kernel.Part], c: kernel.Clip, time: f64) -> Vec<kernel.Affine> {
+    let own = [kernel.Affine.from_translation(p.origin) for p in parts]
+    let known = [false for _ in parts]
+    for t in c.tracks { if t.target is .Part(i) { if !known[i] { own[i] = t.at(time); known[i] = true } } }
+    world(parts, own)
+}
+/// From the near place to the far one.
+@deterministic
+pub fn apart(parts: [kernel.Part], i: u64, at: [kernel.Affine]) -> f64 {
+    let .Some(r) = parts[i].reach else { return 0.0 }
+    let .Some(up) = parts[i].parent else { return 0.0 }
+    kernel.distance(at[up].point(r.from), at[r.to].point(r.at))
+}
+/// Whether two parts reach between the same two places from either end.
+@deterministic
+pub fn halves(parts: [kernel.Part], a: u64, b: u64) -> bool {
+    let .Some(p) = parts[a].reach else { return false }
+    let .Some(q) = parts[b].reach else { return false }
+    parts[a].parent == .Some(q.to) && parts[b].parent == .Some(p.to) && kernel.distance(p.from, q.at) < 1.0e-4 && kernel.distance(q.from, p.at) < 1.0e-4
+}
+/// How far a part's solid goes along its way, behind the near place and ahead of it.
+@deterministic
+pub fn extent(p: kernel.Part) -> [f64; 2] {
+    let way = if p.reach is .Some(r) { kernel.normalize_or(r.way, DVec3.Y) } else { DVec3.Y }
+    let (low, high) = (0.0f64, 0.0f64)
+    for q in p.solid.points {
+        let x = DVec3.dot(q, way)
+        low = kernel.min(low, x)
+        high = kernel.max(high, x)
+    }
+    [low, high]
+}

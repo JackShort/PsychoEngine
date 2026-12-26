@@ -1,0 +1,261 @@
+/// What a part that reaches needs from the whole model: ends that move against each other, as many
+/// pieces as the longest way takes, and a track in every clip that moves an end.
+namespace kernel.eval
+
+/// How far a clip may stray from the true pose between two keys, in metres.
+priv const WANDER: f64 = 3.0e-5
+/// The shortest time between two keys. Still distinct as a 32-bit float.
+pub const JUMP: f64 = 1.0e-4
+/// Samples of one part in one clip, before the needless ones go.
+priv const SAMPLES: u64 = 40_000
+
+/// Completes the parts that reach. Pieces of one that stretches come after all other parts, so no
+/// index changes.
+pub fn reach_out(doc: recipe.Doc, mut parts: Vec<kernel.Part>, mut clips: Vec<kernel.Clip>, skeleton: Option<kernel.Skeleton>) fails { kernel.Fault } {
+    let any = for p in parts { if p.reach is .Some(_) { break true } } else { false }
+    if !any { return }
+    for i in 0..parts.len() { if unheld(parts, i, skeleton) is .Some(e) { fail about_part(doc, parts[i].name, e.clone()) } }
+    for i in 0..parts.len() {
+        let .Some(r) = parts[i].reach else { continue }
+        let name = parts[i].name.clone()
+        let pitch: Option<f64> = .None
+        if listed_part(doc, name) is .Some(n) { if doc.parts[n].reach is .Some(ask) { pitch = ask.stretch } }
+        if stuck(parts, clips, i) is .Some(e) { fail about_part(doc, name, e.clone()) }
+        let ink = Ink.new("modeler part that reaches")
+        ink.bytes(parts[i].digest)
+        for v in [r.from, r.at, r.way] { ink.point(v) }
+        ink.number(pitch ?? -1.0)
+        ink.text(parts[r.to].name)
+        parts[i].digest = ink.hex()
+        if pitch is .Some(repeat) {
+            let made = try pieces(mut parts, clips, i, repeat)
+            match move made {
+                .Ok(more) => { for p in more { parts.push(p.clone()) } }
+                .Err(e) => { fail about_part(doc, name, e.clone()) }
+            }
+        }
+    }
+    for c in 0..clips.len() {
+        for t in clips[c].tracks {
+            let .Part(i) = t.target else { continue }
+            if parts[i].reach is .None { continue }
+            let name = parts[i].name.clone()
+            fail about_part(doc, name, kernel.Fault.new("clip_reach", "Clip `${clips[c].name}` moves `$name`, which reaches between two other parts and gets its motion from them.")
+                .with_fix("Leave `$name` out of the clip. It follows by itself."))
+        }
+        let more: Vec<kernel.Track> = []
+        for i in 0..parts.len() {
+            let .Some(r) = parts[i].reach else { continue }
+            let up = if parts[i].parent is .Some(k) { carried(parts, clips[c], k) } else { false }
+            if up || carried(parts, clips[c], r.to) { if way_of(parts, clips[c], i) is .Some(t) { more.push(t.clone()) } }
+        }
+        for t in more { clips[c].tracks.push(t.clone()) }
+    }
+}
+/// Whether a clip moves this part or anything that it hangs on.
+priv fn carried(parts: [kernel.Part], c: kernel.Clip, i: u64) -> bool {
+    for t in c.tracks { if t.target == kernel.Target.Part(i) { return true } }
+    if parts[i].parent is .Some(k) { if carried(parts, c, k) { return true } }
+    if parts[i].reach is .Some(r) { return carried(parts, c, r.to) }
+    false
+}
+
+/// What nothing could carry out.
+priv fn unheld(parts: [kernel.Part], i: u64, skeleton: Option<kernel.Skeleton>) -> Option<kernel.Fault> {
+    let p = parts[i]
+    if p.joint is .Some(_) {
+        let next = p.parent
+        while next is .Some(k) {
+            if parts[k].reach is .Some(_) {
+                return .Some(kernel.Fault.new("joint_on_reach", "`${p.name}` has a joint on `${parts[k].name}`, which reaches between two other parts. Physics has no body there that could hold it.")
+                    .with_fix("Hang `${p.name}` on one of the parts that `${parts[k].name}` reaches between."))
+            }
+            next = if parts[k].joint is .Some(_) { .None } else { parts[k].parent }
+        }
+    }
+    let .Some(r) = p.reach else { return .None }
+    let .Some(s) = skeleton else { return .None }
+    for start in [p.parent, Option.Some(r.to)] {
+        let next = start
+        while next is .Some(k) {
+            if s.weights.contains(k) {
+                return .Some(kernel.Fault.new("reach_bone", "`${p.name}` reaches to a place on `${parts[k].name}`, which bones carry. It can only follow joints and clips that move whole parts.")
+                    .with_fix("Give `${parts[k].name}` a joint instead of a bone, or give `${p.name}` a bone of its own."))
+            }
+            next = parts[k].parent
+        }
+    }
+    .None
+}
+/// Both places on one stiff body are a mistake: the part would never move.
+priv fn stuck(parts: [kernel.Part], clips: [kernel.Clip], i: u64) -> Option<kernel.Fault> {
+    let .Some(r) = parts[i].reach else { return .None }
+    let .Some(up) = parts[i].parent else { return .None }
+    let paths = kernel.motion.paths(parts)
+    let moves = !kernel.motion.between(paths[up], paths[r.to]).is_empty()
+    for c in clips { if carried(parts, c, up) || carried(parts, c, r.to) { moves = true } }
+    if moves && up != r.to { return .None }
+    let (a, b) = (parts[up].name.clone(), parts[r.to].name.clone())
+    let place = if up == r.to { "Both places are on `$a`" } else { "Nothing moves `$a` and `$b` against each other" }
+    .Some(kernel.Fault.new("reach_still", "$place, so `${parts[i].name}` has nothing to follow.")
+        .with_fix(if up == r.to { "Put one of the places on another part, or leave out `reach`." } else { "Give `$b` or `$a` a joint, or leave out `reach` and place the part with .on()." }))
+}
+
+priv fn metres(x: f64) -> f64 { kernel.round(x * 1.0e4) / 1.0e4 + 0.0 }
+/// Makes a part that stretches the first of as many equal pieces as it needs at most, and gives the
+/// others.
+priv fn pieces(mut parts: Vec<kernel.Part>, clips: [kernel.Clip], i: u64, pitch: f64) -> Vec<kernel.Part> fails { kernel.Fault } {
+    let name = parts[i].name.clone()
+    let .Some(r) = parts[i].reach else { return [] }
+    let .Some(up) = parts[i].parent else { return [] }
+    let long = kernel.motion.extent(parts[i])[1]
+    if long < 1.0e-4 {
+        fail kernel.Fault.new("reach_shape", "`$name` has nothing above its origin. A part that reaches is modelled upright: y = 0 goes to `from`, and up points to `to`.")
+            .with_fix("cylinder(0.02, 0.4).at([0, 0.2, 0]) stands on y = 0")
+    }
+    let length = if pitch > 0.0 { kernel.round(long / pitch) * pitch } else { long }
+    if length <= 0.0 {
+        fail kernel.Fault.new("reach_shape", "The pattern of `$name` repeats every ${kernel.short(pitch)} m, and the part is only ${kernel.short(metres(long))} m long. It must have at least one whole repeat.")
+            .with_fix("Model a longer piece, such as 10 links with .row(10, [0, pitch, 0])")
+    }
+    let still = [p.clone() for p in parts]
+    let (all, whole) = kernel.motion.poses(still, clips, up, r.to, |at: [kernel.Affine], m: kernel.motion.Moment| -> Option<f64> { .Some(kernel.motion.apart(still, i, at)) })
+    if !whole {
+        fail kernel.Fault.new("reach_endless", "A slider between the two ends of `$name` has no limits, so nobody can say how long it must get.").with_fix("limits: [0, 1.2] on that slider")
+    }
+    let (near, far) = (kernel.INFINITY, 0.0f64)
+    for x in all {
+        near = kernel.min(near, x)
+        far = kernel.max(far, x)
+    }
+    let count = kernel.max(std.f64.ceil((far - 1.0e-5) / length), 1.0).to_u64()
+    if count > kernel.motion.PIECES {
+        let least = metres(far / kernel.motion.PIECES.to_f64() + 5.0e-5)
+        fail kernel.Fault.new("reach_pieces", "`$name` is ${kernel.short(metres(length))} m long and has to cover up to ${kernel.short(metres(far))} m, which takes $count pieces of it. ${kernel.motion.PIECES} is the most.")
+            .with_fix("Model it at least ${kernel.short(least)} m long, and no longer than ${kernel.short(metres(near))} m, the least distance between its two ends.")
+    }
+    parts[i].reach = .Some(on_piece(r, i, 0, count, length, pitch))
+    let first = parts[i].clone()
+    let out: Vec<kernel.Part> = []
+    for k in 1..count {
+        let called = "${name}_${k + 1}"
+        if kernel.part_named(parts, called) is .Some(_) {
+            fail kernel.Fault.new("reach_name", "`$name` stretches and needs $count pieces, called `${name}_2` and so on, but the recipe has a part `$called` already.").with_fix("Give `$called` another name.")
+        }
+        let p = first.clone()
+        p.name = called
+        p.sockets = []
+        p.colliders = []
+        p.mass = .None
+        let own = on_piece(r, i, k, count, length, pitch)
+        p.reach = .Some(own)
+        if own.run is .Some(run) { p.origin = r.from + kernel.unit_or_zero(r.way) * run.start(DVec3.length(r.way)) }
+        let ink = Ink.new("modeler piece of a part that stretches")
+        ink.bytes(first.digest)
+        ink.count(k)
+        p.digest = ink.hex()
+        out.push(p)
+    }
+    out
+}
+priv fn on_piece(r: kernel.motion.Reach, first: u64, piece: u64, count: u64, length: f64, pitch: f64) -> kernel.motion.Reach {
+    kernel.motion.Reach { from: r.from, to: r.to, at: r.at, way: r.way, run: .Some(kernel.motion.Run { first, piece, count, length, pitch }) }
+}
+
+/// A clip in the file has no link between parts, so the way of this one is sampled, as often as it
+/// takes to follow the true one.
+priv fn way_of(parts: [kernel.Part], c: kernel.Clip, i: u64) -> Option<kernel.Track> {
+    let .Some(r) = parts[i].reach else { return .None }
+    let .Some(up) = parts[i].parent else { return .None }
+    let times: Vec<f64> = []
+    for t in c.tracks { for k in t.keys { times.push(k.time) } }
+    times.push(0.0)
+    times.push(c.seconds)
+    let times = settled(times)
+    let pose = |time: f64| -> kernel.Key {
+        let at = kernel.motion.during(parts, c, time)
+        let local = r.local(at[up], at[r.to])
+        kernel.Key { time, translation: local.translation, rotation: kernel.Quat.from_mat3(local.matrix).normalize(), scale: DVec3.ONE }
+    }
+    let tip = kernel.unit_or_zero(r.way) * kernel.motion.extent(parts[i])[1]
+    // Close enough that no step of a pattern is missed.
+    let steps = |from: f64, to: f64| -> f64 {
+        let .Some(run) = r.run else { return 4.0 }
+        let far = [kernel.motion.apart(parts, i, kernel.motion.during(parts, c, from + (to - from) * k.to_f64() / 16.0)) for k in 0u64..=16u64]
+        let way = 0.0
+        for k in 1..far.len() { way += std.f64.abs(far[k] - far[k - 1]) }
+        let step = if run.pitch > 0.0 { kernel.min(run.pitch, run.length) } else { run.length }
+        kernel.clamp(std.f64.ceil(way / step * 4.0), 4.0, 4000.0)
+    }
+    let keys = sampled(times, steps, pose, tip, WANDER * 0.5)
+    let rest = kernel.Key { time: 0.0, translation: parts[i].origin, rotation: kernel.Quat.IDENTITY, scale: DVec3.ONE }
+    for k in keys { if tips_apart(tip, k, rest) > 1.0e-7 { return .Some(kernel.Track { target: kernel.Target.Part(i), keys }) } }
+    .None
+}
+/// In order, without those that are as good as the one before.
+@deterministic
+pub fn settled(times: Vec<f64>) -> Vec<f64> {
+    let all = times.clone()
+    all.sort_by(kernel.motion.by_size)
+    let out: Vec<f64> = Vec.with_capacity(all.len())
+    for t in all { if out.is_empty() || !(t - out[out.len() - 1] < JUMP * 0.5) { out.push(t) } }
+    out
+}
+
+@deterministic
+priv fn tips_apart(tip: DVec3, a: kernel.Key, b: kernel.Key) -> f64 {
+    let (p, q) = (a.translation + a.rotation.vec(tip), b.translation + b.rotation.vec(tip))
+    kernel.max(kernel.distance(a.translation, b.translation), kernel.distance(p, q))
+}
+@deterministic
+priv fn mixed_key(a: kernel.Key, b: kernel.Key, time: f64) -> kernel.Key {
+    let x = kernel.clamp((time - a.time) / (b.time - a.time), 0.0, 1.0)
+    kernel.Key { time, translation: kernel.lerp(a.translation, b.translation, x), rotation: kernel.slerp(a.rotation, b.rotation, x), scale: DVec3.ONE }
+}
+/// Whether a straight way from one key to another passes near those between them.
+@deterministic
+priv fn straight(all: [kernel.Key], from: u64, to: u64, tip: DVec3, stray: f64) -> bool {
+    for k in from + 1..to { if !(tips_apart(tip, all[k], mixed_key(all[from], all[to], all[k].time)) <= stray) { return false } }
+    true
+}
+/// Keys that follow `pose` as closely as `stray` metres at `tip`, a place that moves with it. `times`
+/// in order, and `steps` gives the least steps between two of them.
+pub fn sampled(times: [f64], steps: |f64, f64| -> f64, pose: |f64| -> kernel.Key, tip: DVec3, stray: f64) -> Vec<kernel.Key> {
+    let all: Vec<kernel.Key> = [pose(times[0])]
+    for w in 1..times.len() {
+        let (start, end) = (times[w - 1], times[w])
+        let count = kernel.min(steps(start, end), kernel.max(std.f64.ceil((end - start) / JUMP), 1.0)).to_u64()
+        for k in 1..=count {
+            let open: Vec<kernel.Key> = [pose(if k == count { end } else { start + (end - start) * k.to_f64() / count.to_f64() })]
+            while !open.is_empty() {
+                let (a, b) = (all[all.len() - 1], open[open.len() - 1])
+                let middle = pose((a.time + b.time) * 0.5)
+                if b.time - a.time > JUMP * 1.5 && all.len() + open.len() < SAMPLES && tips_apart(tip, middle, mixed_key(a, b, middle.time)) > stray {
+                    open.push(middle)
+                } else {
+                    all.push(b)
+                    open.truncate(open.len() - 1)
+                }
+            }
+        }
+    }
+    // Straight stretches need only their ends.
+    let keys: Vec<kernel.Key> = [all[0]]
+    let from = 0u64
+    while from + 1 < all.len() {
+        let (to, far) = (from + 1, 1u64)
+        // Longer and longer, then back to the last that fits.
+        while to + 1 < all.len() {
+            let next = std.num.min(to + far, all.len() - 1)
+            if straight(all, from, next, tip, stray) {
+                to = next
+                far *= 2
+            } else if far > 1 { far = 1 } else { break }
+        }
+        keys.push(all[to])
+        from = to
+    }
+    // Following samples never flip sign.
+    for k in 1..keys.len() { if keys[k].rotation.dot(keys[k - 1].rotation) < 0.0 { keys[k].rotation = keys[k].rotation.negate() } }
+    keys
+}

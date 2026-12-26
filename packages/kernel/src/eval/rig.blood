@@ -1,0 +1,153 @@
+/// The skeleton, and the weights that tie skinned parts to it.
+namespace kernel.eval
+
+pub fn skeleton_of(rig: recipe.DocRig, doc: recipe.Doc) -> kernel.Skeleton fails { kernel.Fault } {
+    let bones: Vec<kernel.Bone> = []
+    let all = [b.name.clone() for b in rig.bones]
+    for b in rig.bones {
+        if b.name.is_empty() || bone_named(bones, b.name) is .Some(_) {
+            fail kernel.Fault.new("bone_name", "Every bone needs its own name. `${b.name}` is empty or used twice.")
+        }
+        if listed_part(doc, b.name) is .Some(_) {
+            fail kernel.Fault.new("bone_name", "There is a part and a bone called `${b.name}`. Clips and poses name both, so they could not tell which one moves.")
+                .with_fix("part(\"${b.name}_skin\", ...), and keep `${b.name}` for the bone")
+        }
+        let parent: Option<u64> = .None
+        if b.parent is .Some(name) {
+            parent = bone_named(bones, name)
+            if parent is .None {
+                fail kernel.Fault.new("unknown_bone", "Bone `${b.name}` hangs from `$name`, which is not listed before it.")
+                    .with_fix(if kernel.nearest(name, all) is .Some(n) { "`$n`, listed before `${b.name}`" } else { "List parents before their children." })
+            }
+        }
+        let (head, tail) = (DVec3.from_array(b.head), DVec3.from_array(b.tail))
+        if !(kernel.is_finite(head) && kernel.is_finite(tail) && kernel.distance(head, tail) > 1.0e-6) {
+            fail kernel.Fault.new("bone_length", "Bone `${b.name}` needs a head and a tail in different places.")
+        }
+        bones.push(kernel.Bone { name: b.name.clone(), parent, head, tail })
+    }
+    for name in rig.skin { if listed_part(doc, name) is .None { fail unknown_part(doc, name, "The rig deforms") } }
+    for part in rigid_parts(rig) {
+        let bone = rig.rigid.get_cloned(part) ?? ""
+        let .Some(i) = listed_part(doc, part) else { fail unknown_part(doc, part, "The rig carries") }
+        if doc.parts[i].joint is .Some(_) {
+            fail kernel.Fault.new("part_is_jointed", "`$part` has a joint and a bone. Only one of them can move it.").with_fix("Leave out the joint, or leave out `bone`.")
+        }
+        if carriers(bones, bone) is .None {
+            fail kernel.Fault.new("unknown_bone", "`$part` goes with bone `$bone`, which rig() does not have.")
+                .with_fix(if kernel.nearest(bone, all) is .Some(n) { "bone: \"$n\"" } else { "Name a bone of rig()." })
+        }
+    }
+    kernel.Skeleton { bones, weights: std.BTreeMap.new<u64, Vec<[(u16, f32); 4]>>(), loose: std.BTreeMap.new<u64, Vec<u32>>() }
+}
+priv fn rigid_parts(rig: recipe.DocRig) -> Vec<str> {
+    let out = rig.rigid.keys()
+    out.sort()
+    out
+}
+pub fn bone_named(bones: [kernel.Bone], name: str) -> Option<u64> {
+    for i in 0..bones.len() { if bones[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The bones right and left that carry a hard part, the same one twice unless `name` is a pair.
+priv fn carriers(bones: [kernel.Bone], name: str) -> Option<[u64; 2]> {
+    if bone_named(bones, name) is .Some(b) { return .Some([b, b]) }
+    let .Some(right) = bone_named(bones, "${name}_right") else { return .None }
+    let .Some(left) = bone_named(bones, "${name}_left") else { return .None }
+    .Some([right, left])
+}
+
+/// Fills in the weights of every part that bones carry. Its digest then also covers how it is bound.
+pub fn bind(rig: recipe.DocRig, mut skeleton: kernel.Skeleton, mut parts: Vec<kernel.Part>, mut cache: Cache) {
+    let skinned: Vec<u64> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.reach is .Some(_) || rig.rigid.get_cloned(p.name) is .Some(_) { continue }
+        let named = for n in rig.skin { if n == p.name { break true } } else { false }
+        if if rig.skin.is_empty() { p.joint is .None } else { named } { skinned.push(i) }
+    }
+    let world = kernel.motion.stands(parts, [0.0f64 for _ in parts])
+    let radii = [b.radius for b in rig.bones]
+    let ink = Ink.new("modeler skin")
+    // Which bones are joined decides who shares the skin at a joint.
+    ink.count(skeleton.bones.len())
+    for b in 0..skeleton.bones.len() {
+        ink.point(skeleton.bones[b].head)
+        ink.point(skeleton.bones[b].tail)
+        ink.count(if skeleton.bones[b].parent is .Some(up) { up + 1 } else { 0 })
+        ink.number(radii[b] ?? -1.0)
+    }
+    for i in skinned {
+        ink.point(world[i].translation)
+        ink.bytes(solid_digest(parts[i].solid))
+    }
+    let key = ink.finish()
+    let own = cache.skin(key)
+    if own.len() != skinned.len() {
+        let solids: Vec<kernel.Solid> = []
+        for i in skinned {
+            let s = parts[i].solid.clone()
+            s.transform(world[i])
+            solids.push(s)
+        }
+        own = soft_skin(solids, skeleton.bones, radii)
+        cache.keep_skin(key, own)
+    }
+    for i in 0..parts.len() {
+        let .Some(bone) = rig.rigid.get_cloned(parts[i].name) else { continue }
+        let .Some(pair) = carriers(skeleton.bones, bone) else { continue }
+        let at = world[i].translation.x
+        let none = (0u16, 0.0f32)
+        let weights: Vec<[(u16, f32); 4]> = [[(pair[if p.x + at >= 0.0 { 0u64 } else { 1u64 }].to_u16(), 1.0f32), none, none, none] for p in parts[i].solid.points]
+        skeleton.weights.insert(i, weights)
+        let ink = Ink.new("modeler rigid part")
+        ink.bytes(parts[i].digest)
+        for own in pair {
+            // The part turns about this bone, and about every one it hangs from.
+            let next: Option<u64> = .Some(own)
+            while next is .Some(b) {
+                ink.count(b)
+                ink.point(skeleton.bones[b].head)
+                next = skeleton.bones[b].parent
+            }
+            ink.count(NOWHERE)
+        }
+        parts[i].digest = ink.hex()
+    }
+    for k in 0..skinned.len() {
+        let i = skinned[k]
+        let ink = Ink.new("modeler skinned part")
+        ink.bytes(parts[i].digest)
+        ink.bytes(key)
+        parts[i].digest = ink.hex()
+        skeleton.weights.insert(i, own[k].weights.clone())
+        if !own[k].loose.is_empty() { skeleton.loose.insert(i, own[k].loose.clone()) }
+    }
+}
+
+/// Weights for the bones that bend skin. One with a radius of zero only carries whole parts and
+/// children, so its neighbours share what is near it.
+priv fn soft_skin(solids: [kernel.Solid], bones: [kernel.Bone], radii: [Option<f64>]) -> Vec<kernel.skin.Bound> {
+    let soft = [b for b in 0..bones.len() if radii[b] != .Some(0.0)]
+    let list: Vec<kernel.Bone> = []
+    for b in soft {
+        let up = bones[b].parent
+        let above: Option<u64> = .None
+        while up is .Some(p) {
+            for k in 0..soft.len() { if soft[k] == p { above = .Some(k) } }
+            up = if above is .Some(_) { .None } else { bones[p].parent }
+        }
+        list.push(kernel.Bone { name: bones[b].name.clone(), parent: above, head: bones[b].head, tail: bones[b].tail })
+    }
+    let out = kernel.skin.skin(solids, list, [radii[b] for b in soft])
+    for s in 0..out.len() {
+        for p in 0..out[s].weights.len() {
+            for k in 0u64..4u64 {
+                let (b, x) = out[s].weights[p][k]
+                if x > 0.0 { out[s].weights[p][k] = (soft[b.to_u64()].to_u16(), x) }
+            }
+        }
+    }
+    out
+}

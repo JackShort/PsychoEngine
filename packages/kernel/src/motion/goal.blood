@@ -1,0 +1,138 @@
+/// Turns bones so that they point at, face or touch a place in the model.
+///
+/// A reach moves two bones. The lengths of the two and the distance to the place fix the angles by the
+/// law of cosines, and the pole says to which side the joint between them goes.
+namespace kernel.motion
+
+/// Where a bone goes. Places and directions are in model space.
+@derive(Copy, Eq, Show)
+pub enum Goal {
+    /// The bone's tail points at a place. `roll` turns it about its own length, in degrees,
+    /// right-handed seen along it.
+    Aim { at: DVec3, roll: f64 }
+    /// The front of the bone's surroundings faces a place, upright.
+    Look(DVec3)
+    /// The bone's tail touches a place. Its parent turns too, and the joint between them goes toward
+    /// `pole`, or the way it bends at rest.
+    Reach { to: DVec3, pole: Option<DVec3>, roll: f64 }
+}
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+pub struct Fields {
+    @std.Json(omit_empty) pub aim: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub look: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub reach: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub pole: Option<[f64; 3]> = .None
+    @std.Json(omit_empty) pub roll: Option<f64> = .None
+}
+priv fn goal_fault(message: str) -> kernel.Fault { kernel.Fault.new("bone_goal", message).with_fix("{ reach: [0.1, 1.2, -0.3], pole: [1, 0, 0] }") }
+/// None without a goal.
+pub fn Fields.goal(f: Fields) -> Option<Goal> fails { kernel.Fault } {
+    let all: Vec<f64> = []
+    for place in [f.aim, f.look, f.reach, f.pole] { if place is .Some(p) { for x in p { all.push(x) } } }
+    if f.roll is .Some(x) { all.push(x) }
+    for x in all { if !std.f64.is_finite(x) { fail goal_fault("A place for a bone is not a finite number.") } }
+    if f.pole is .Some(_) && f.reach is .None { fail goal_fault("`pole` says which way a joint bends in a `reach`, and there is none.") }
+    if f.roll is .Some(_) && f.aim is .None && f.reach is .None { fail goal_fault("`roll` turns a bone about its length in an `aim` or a `reach`, and there is none.") }
+    let roll = f.roll ?? 0.0
+    let count = 0u64
+    for place in [f.aim, f.look, f.reach] { if place is .Some(_) { count += 1 } }
+    if count > 1 { fail goal_fault("A bone takes one of `aim`, `look` and `reach` at a time.") }
+    if f.aim is .Some(at) { return .Some(.Aim { at: DVec3.from_array(at), roll }) }
+    if f.look is .Some(at) { return .Some(.Look(DVec3.from_array(at))) }
+    if f.reach is .Some(to) { return .Some(.Reach { to: DVec3.from_array(to), pole: if f.pole is .Some(p) { .Some(DVec3.from_array(p)) } else { .None }, roll }) }
+    .None
+}
+
+/// Degrees about X, then Y, then Z, as `rotate` in a clip.
+@deterministic
+pub fn bent(degrees: [f64; 3]) -> kernel.Quat { kernel.Quat.from_mat3(kernel.place.euler(degrees)) }
+
+/// What carries a bone: how far its parent is turned, and where the bone's own head is.
+@derive(Copy)
+pub struct Held {
+    pub turn: kernel.Quat
+    pub head: DVec3
+}
+/// `above` is the parent's place in the model, `offset` the head from it.
+@deterministic
+pub fn Held.by(above: kernel.Affine, offset: DVec3) -> Held {
+    let (_, turned, _) = above.to_scale_rotation_translation()
+    Held { turn: turned.normalize(), head: above.point(offset) }
+}
+@deterministic
+priv fn Held.toward(h: Held, place: DVec3) -> DVec3 { h.turn.inverse().vec(place - h.head) }
+
+/// The turn of one bone, relative to its parent.
+@deterministic
+pub fn aim(bone: kernel.Bone, at: DVec3, roll: f64, held: Held) -> kernel.Quat {
+    let along = DVec3.normalize(bone.tail - bone.head)
+    let way = kernel.unit_or_zero(held.toward(at))
+    let swing = if way == DVec3.ZERO { kernel.Quat.IDENTITY } else { kernel.Quat.from_rotation_arc(along, way) }
+    swing.mul(rolled(along, roll))
+}
+/// About a unit axis at rest, so it goes before the turn that points the bone.
+@deterministic
+pub fn rolled(along: DVec3, degrees: f64) -> kernel.Quat { kernel.Quat.from_mat3(kernel.place.rotation(along, degrees)) }
+/// Turn sideways, then up or down, so that the head never tips over.
+@deterministic
+pub fn look(at: DVec3, held: Held) -> kernel.Quat {
+    let way = kernel.unit_or_zero(held.toward(at))
+    if way == DVec3.ZERO { return kernel.Quat.IDENTITY }
+    let side = if pe_math.libm_hypot(way.x, way.z) < 1.0e-9 { 0.0 } else { pe_math.libm_atan2(-way.x, -way.z) }
+    bent([kernel.degrees(pe_math.libm_asin(kernel.clamp(way.y, -1.0, 1.0))), kernel.degrees(side), 0.0])
+}
+
+/// The turns of `upper` and `lower`, each relative to its parent. `held` is what carries `upper`. Out
+/// of reach is a fault when `strict`. Otherwise the bones go as far as they can.
+pub fn reach(upper: kernel.Bone, lower: kernel.Bone, to: DVec3, pole: Option<DVec3>, held: Held, strict: bool) -> [kernel.Quat; 2] fails { kernel.Fault } {
+    let (thigh, shin) = (lower.head - upper.head, lower.tail - lower.head)
+    let (a, b) = (DVec3.length(thigh), DVec3.length(shin))
+    let goal = held.toward(to)
+    let (far, most, least) = (DVec3.length(goal), a + b, std.f64.abs(a - b))
+    let slack = most * 1.0e-3
+    let ahead = kernel.unit_or_zero(goal)
+    if strict && !(far >= least - slack && far <= most + slack) {
+        let (near, how) = if far > most { (most * 0.999, "at most") } else { (least + slack, "at least") }
+        let way = if ahead == DVec3.ZERO { kernel.over(shin, b) } else { ahead }
+        let p = held.head + held.turn.vec(way) * near
+        let tidy = |x: f64| -> f64 { kernel.round(x * 1000.0) / 1000.0 }
+        fail kernel.Fault.new("out_of_reach", "`${lower.name}` cannot reach [${to.x}, ${to.y}, ${to.z}]. That is ${kernel.fixed(far, 3)} m from the head of `${upper.name}`, and the two bones reach $how ${kernel.fixed(if far > most { most } else { least }, 3)} m. `reach` names the bone that ends there, such as the forearm for a hand.")
+            .with_fix("reach: [${tidy(p.x)}, ${tidy(p.y)}, ${tidy(p.z)}], or move the body closer")
+    }
+    let way = if ahead == DVec3.ZERO { kernel.normalize_or(thigh + shin, -DVec3.Y) } else { ahead }
+    let far = kernel.clamp(far, kernel.min(least + slack, most), most)
+    // Without a pole the joint goes where it is at rest, seen from the body.
+    let rest = kernel.normalize_or(thigh + shin, way)
+    let out = thigh - rest * DVec3.dot(thigh, rest)
+    let aside = DVec3.Z
+    if pole is .Some(p) { aside = held.turn.inverse().vec(p) }
+    else if DVec3.length(out) > most * 0.01 { aside = out }
+    else if strict {
+        fail kernel.Fault.new("no_pole", "`${upper.name}` and `${lower.name}` are in one line at rest, so it is not clear which way the joint between them bends.")
+            .with_fix("pole: [0, 0, 1] bends an elbow back, pole: [0, 0, -1] a knee forward")
+    }
+    let side = aside - way * DVec3.dot(aside, way)
+    let unit = kernel.unit_or_zero(side)
+    if unit == DVec3.ZERO || !(DVec3.length(side) > DVec3.length(aside) * 1.0e-3) {
+        if strict {
+            fail kernel.Fault.new("no_pole", "The pole of `${lower.name}` points along the line it reaches along, so it does not say which way to bend.")
+                .with_fix("Give a pole that points to one side, such as [1, 0, 0]")
+        }
+        unit = kernel.any_orthonormal_vector(way)
+    }
+    let cos = kernel.clamp((a * a + far * far - b * b) / (2.0 * a * far), -1.0, 1.0)
+    let joint = way * (a * cos) + unit * (a * std.f64.sqrt(1.0 - cos * cos))
+    let first = kernel.Quat.from_rotation_arc(kernel.over(thigh, a), DVec3.normalize(joint))
+    let second = kernel.Quat.from_rotation_arc(kernel.over(shin, b), DVec3.normalize(first.inverse().vec(way * far - joint)))
+    [first, second]
+}
+
+/// Only one bone can bend.
+pub fn alone(bone: kernel.Bone) -> kernel.Fault {
+    kernel.Fault.new("out_of_reach", "`${bone.name}` has no parent, and a reach bends two bones.")
+        .with_fix("Name the second of two bones, such as the forearm or the shin. For one bone use `aim`.")
+}
+pub fn taken(upper: kernel.Bone, lower: kernel.Bone) -> kernel.Fault {
+    kernel.Fault.new("bone_goal", "The reach of `${lower.name}` also turns `${upper.name}`, which has a turn of its own at that time.")
+        .with_fix("Leave out `${upper.name}`, and use `pole` to say which way the joint goes.")
+}
