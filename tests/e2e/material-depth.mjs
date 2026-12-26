@@ -365,14 +365,17 @@ export async function material(root,content,compact){
     const eyeView={eye:[80.5,1.1,1.6],target:[80,1,0],fov:30,sun:[-.3,.17,.94]}
     const eb=[.3,.15,.7,.85]
     const eyeBase=await grab(page,{},{on:{...eyeView,debug:7},off:{...eyeView,debug:7,shading:{eyes:false}}},eb)
-    const eyeSpec=await grab(page,{},{on:{...eyeView,debug:3},off:{...eyeView,debug:3,shading:{eyes:false}}},eb)
+    // The cornea mirrors the sky as well, and a low sun's glow would blur the
+    // edge of its disc. So this one stands higher, seen from further down.
+    const glintView={...eyeView,eye:[80.5,.5,1.55],sun:[-.3,.5,.81],debug:3}
+    const eyeSpec=await grab(page,{},{on:glintView,off:{...glintView,shading:{eyes:false}}},eb)
     const eye=disc(eyeBase,eb,eyeView,[80,1,0],.5)
     const pupil=n=>mean(eyeBase,n,(px,i)=>Number(luma(px,i)<.004),eye)
     const iris=n=>mean(eyeBase,n,(px,i)=>Number(px[3*i+1]>1.6*px[3*i]&&luma(px,i)>.004),eye)
     const irisTone=n=>mean(eyeBase,n,luma,i=>eye(i)&&eyeBase.pixels[n][3*i+1]>1.6*eyeBase.pixels[n][3*i])
     // The iris faces +Z with a radius of 0.16 m; keep inside 0.13 m of it,
     // clear of the bright rim where the cornea meets the sclera.
-    const [ix,iy]=project(eyeView,[80,1,.5]),[jx]=project(eyeView,[80.13,1,.5])
+    const [ix,iy]=project(glintView,[80,1,.5]),[jx]=project(glintView,[80.13,1,.5])
     const inner=circle(eyeSpec,eb,ix,iy,Math.abs(jx-ix))
     const glint={on:spread(eyeSpec,'on',inner),off:spread(eyeSpec,'off',inner)}
     const dull=n=>mean(eyeSpec,n,luma,i=>inner(i)&&luma(eyeSpec.pixels[n],i)<.5*glint[n].peak)
@@ -384,9 +387,10 @@ export async function material(root,content,compact){
     }
     // A second eye mirrors a glowing card behind the camera. With traced
     // reflections the cornea shows it as one sharp catchlight over the iris;
-    // the iris beneath must not add a second.
+    // the iris beneath must not add a second. Without rays the sky would stand
+    // in the card's place, so it is night.
     {
-      const view={eye:[84.5,1.1,1.6],target:[84,1,0],fov:30,sun:[-.3,.17,.94],debug:3}
+      const view={eye:[84.5,1.1,1.6],target:[84,1,0],fov:30,sun:[-.3,.17,.94],strength:0,debug:3}
       const shot=await grab(page,{},{on:view,off:{...view,shading:{meshTracing:false}}},eb)
       const d=difference(shot,'on','off')
       const ball=disc(d,eb,view,[84,1,0],.5)
