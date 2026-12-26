@@ -1,0 +1,161 @@
+/// Kits, with those that come with the engine and with small ones made here.
+namespace engine
+
+fn kit_text(name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("kits/${name}.json") catch { _ => "{}" } }
+
+/// A kit `cells` with one component, one prefab and what else is given.
+priv fn cells(version: str, field: str, more: str) -> str {
+    let text = r##"{"id":"cells","version":"@version","engineApi":1,"targets":["headless","web"],"permissions":[],"license":"Made for this test","components":["cells.Charge"],"schemas":{"cells.Charge":{"type":"object","properties":{"@field":{"type":"integer","minimum":0}},"required":["@field"],"additionalProperties":false}},"sdk":{"events":{"cells.empty":{"type":"object"}},"prefabs":{"cells.cell":{"Visual":{"kind":"box"},"cells.Charge":{"@field":4}}}}@more}"##
+    text.replace("@version", version).replace("@field", field).replace("@more", more)
+}
+
+priv fn apply_text(kit: str) -> str { "[{\"op\":\"kit.apply\",\"manifest\":${kit}}]" }
+
+test "a kit brings its parts and takes them away again" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let saves = kit_text("saves/1.1.0")
+        assert run_ops(mut p, apply_text(kit_text("quest/1.0.0"))).contains("the kit 'saves' is needed and not here")
+        assert run_ops(mut p, "[{\"op\":\"kit.apply\",\"digest\":\"0\",\"manifest\":${saves}}]").starts_with("digest_mismatch")
+        std.test.assert_eq("saves", run_ops(mut p, apply_text(saves)), "")
+        assert value_at(p, "game.json", "play/sdk/libraries") == "{\"saves.slots\":\"saves.slots\"}"
+        assert value_at(p, "game.json", "play/sdk/events").contains("saves.written")
+        assert value_at(p, "game.json", "requirements") == "[\"saves\"]"
+        assert file_text_of(p, "scripts/saves.slots.venom").contains("pub fn step(")
+        let once = p.clone()
+        std.test.assert_eq("again", run_ops(mut p, apply_text(saves)), "")
+        assert same_files(once, p)
+
+        std.test.assert_eq("quest", run_ops(mut p, apply_text(kit_text("quest/1.0.0"))), "")
+        assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"saves\"}]").contains("the kit 'saves' is needed and not here")
+        assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"none\"}]").starts_with("not_found")
+        std.test.assert_eq("both", run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"quest\"},{\"op\":\"kit.remove\",\"id\":\"saves\"}]"), "")
+        assert value_at(p, "game.json", "play/sdk/events") == "{}" && value_at(p, "game.json", "requirements") == "[]"
+        assert file_text_of(p, "scripts/saves.slots.venom") == "" && file_text_of(p, "kits/saves.json") == ""
+    }
+}
+
+priv fn same_files(a: pe_project.ProjectFiles, b: pe_project.ProjectFiles) -> bool {
+    let paths = a.files.keys_cloned()
+    if paths.len() != b.files.len() { return false }
+    for i in 0u64..paths.len() { if file_text_of(a, paths[i]) != file_text_of(b, paths[i]) { return false } }
+    true
+}
+
+test "a bundle brings the kits that a kit needs, and no others" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        for name in ["saves/1.1.0", "inventory/1.0.0", "quest/1.0.0", "dialogue/1.0.0"] {
+            assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${kit_text(name)}}")
+        }
+        let bundle = read_with(mut svc, sid, "kit.bundle", ",\"id\":\"dialogue\"")
+
+        let .Some((other, there)) = yard_service() else { assert false; return }
+        let base = head_of(other)
+        let ask = "{\"session\":\"${there}\",\"base\":\"${base}\",\"requestKey\":\"one\",${bundle[1u64..bundle.len()]}"
+        let done = match other.call("kit.apply", ask) { .Ok(answer) => answer, .Err(f) => "${f.code}: ${f.message}" }
+        assert done.contains("\"id\":\"dialogue\",\"version\":\"1.0.0\"") && done.contains("\"dependencies\":[{\"id\":\"saves\"")
+        assert read_with(mut other, there, "kit.bundle", ",\"id\":\"dialogue\"") == bundle
+
+        // One with a wrong digest, and one that nobody needs
+        let cell = cells("1.0.0", "power", "")
+        let digest = request_hash(cell)
+        let head = head_of(other)
+        let saves = kit_text("saves/1.1.0")
+        let start = "{\"session\":\"${there}\",\"base\":\"${head}\",\"requestKey\":\"two\",\"manifest\":${saves}"
+        let wrong = "${start},\"dependencies\":[{\"manifest\":${cell},\"digest\":\"0\"}]}"
+        assert (match other.call("kit.apply", wrong) { .Ok(_) => "", .Err(f) => f.code.clone() }) == "digest_mismatch"
+        let spare = "${start},\"dependencies\":[{\"manifest\":${cell},\"digest\":\"${digest}\"}]}"
+        assert (match other.call("kit.apply", spare) { .Ok(_) => "", .Err(f) => f.message.clone() }).contains("does not need")
+        assert head_of(other) == head
+    }
+}
+
+test "a newer version of a kit changes the data that it had" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let first = cells("1.0.0", "power", "")
+        std.test.assert_eq("first", run_ops(mut p, apply_text(first)), "")
+        std.test.assert_eq("users", run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-1\"},{\"op\":\"prefab.instantiate\",\"prefab\":\"cells.cell\",\"id\":\"cell-2\",\"components\":{\"cells.Charge\":{\"power\":9}}},{\"op\":\"create\",\"id\":\"lamp-9\",\"components\":{\"cells.Charge\":{\"power\":2}}}]"), "")
+        assert run_ops(mut p, "[{\"op\":\"component.set\",\"entity\":\"lamp-9\",\"component\":\"cells.Charge\",\"value\":{\"power\":-1}},{\"op\":\"kit.apply\",\"manifest\":${first}}]").contains("lamp-9.cells.Charge.power is outside of its range")
+
+        assert run_ops(mut p, apply_text(cells("0.9.0", "power", ""))).contains("needs a higher one")
+        assert run_ops(mut p, apply_text(cells("2.0.0", "charge", ""))).contains("no migrations to it")
+        let steps = r##","migrations":[{"from":"1.0.0","to":"1.5.0","component":"cells.Charge","rename":{"power":"level"}},{"from":"1.5.0","to":"2.0.0","component":"cells.Charge","rename":{"level":"charge"},"defaults":{"charge":1}}]"##
+        std.test.assert_eq("newer", run_ops(mut p, apply_text(cells("2.0.0", "charge", steps))), "")
+        assert in_scene(p, "cell-1", "cells.Charge") == "{\"charge\":4}"
+        assert in_scene(p, "cell-2", "cells.Charge") == "{\"charge\":9}"
+        assert in_scene(p, "lamp-9", "cells.Charge") == "{\"charge\":2}"
+        assert !file_text_of(p, "scenes/main.scene.json").contains("\"power\"")
+
+        // What uses the kit keeps it
+        assert run_ops(mut p, "[{\"op\":\"kit.remove\",\"id\":\"cells\"}]").contains("is still a copy of 'cells.cell'")
+        assert run_ops(mut p, "[{\"op\":\"remove\",\"entity\":\"cell-1\"},{\"op\":\"remove\",\"entity\":\"cell-2\"},{\"op\":\"kit.remove\",\"id\":\"cells\"}]").contains("'lamp-9' still has the component 'cells.Charge'")
+        std.test.assert_eq("gone", run_ops(mut p, "[{\"op\":\"remove\",\"entity\":\"cell-1\"},{\"op\":\"remove\",\"entity\":\"cell-2\"},{\"op\":\"remove\",\"entity\":\"lamp-9\"},{\"op\":\"kit.remove\",\"id\":\"cells\"}]"), "")
+        assert value_at(p, "scenes/main.scene.json", "prefabs/cells.cell") == ""
+    }
+}
+
+test "nothing of the project is overwritten by a kit" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let kit = cells("1.0.0", "power", "")
+        let taken = "[{\"op\":\"prefab.define\",\"prefab\":\"cells.cell\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"kit.apply\",\"manifest\":${kit}}]"
+        assert run_ops(mut p, taken).contains("has a 'cells.cell' of its own")
+        std.test.assert_eq("saves", run_ops(mut p, apply_text(kit_text("saves/1.1.0"))), "")
+        let edited = "{\"op\":\"script.set\",\"id\":\"saves.slots\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}"
+        assert run_ops(mut p, "[${edited},{\"op\":\"kit.remove\",\"id\":\"saves\"}]").starts_with("changed_kit: 'saves.slots'")
+        assert run_ops(mut p, "[${edited},{\"op\":\"kit.apply\",\"manifest\":${kit}}]").starts_with("changed_kit: 'saves.slots'")
+        assert run_ops(mut p, "[{\"op\":\"game.set\",\"field\":\"play\",\"value\":null},{\"op\":\"kit.apply\",\"manifest\":${kit}}]") != ""
+    }
+}
+
+test "a kit that is not whole, or wants too much, is refused" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let kit = cells("1.0.0", "power", "")
+        let wrong: [(str, str, str); 12] = [
+            ("\"version\":\"1.0.0\"", "\"version\":\"1.0\"", "is no version"),
+            ("\"engineApi\":1", "\"engineApi\":7", "another version of the engine"),
+            ("\"license\":\"Made for this test\"", "\"license\":\" \"", "no license"),
+            ("[\"headless\",\"web\"]", "[\"web\"]", "does not support headless"),
+            ("\"permissions\":[]", "\"permissions\":[\"files.write\"]", "cannot have the right files.write"),
+            ("\"permissions\":[]", "\"postInstall\":\"run\"", "cannot have 'postInstall'"),
+            ("\"permissions\":[]", "\"generators\":{}", "needs the right scene.stage"),
+            ("\"permissions\":[]", "\"requiresPlugins\":[\"rain\"]", "the kit needs the plugin 'rain'"),
+            ("\"components\":[\"cells.Charge\"]", "\"components\":[\"Charge\"]", "has to begin with 'cells.'"),
+            ("\"events\":{\"cells.empty\"", "\"events\":{\"empty\"", "have to begin with 'cells.'"),
+            ("\"events\":{\"cells.empty\":{\"type\":\"object\"}}", "\"libraries\":{\"cells.a\":\"cells.a\"}", "needs the script 'cells.a'"),
+            ("\"events\":{\"cells.empty\":{\"type\":\"object\"}}", "\"scripts\":{\"cells.a\":\"pub fn step()\"}", "nothing in the kit uses the script"),
+        ]
+        for i in 0u64..wrong.len() {
+            let (from, to, why) = wrong[i]
+            let answer = run_ops(mut p, apply_text(kit.replace(from, to)))
+            std.test.assert_eq(why, if answer.contains(why) { "" } else { answer }, "")
+        }
+        assert file_text_of(p, "kits/cells.json") == ""
+    }
+}
+
+test "a kit is read from a file of the project's folder" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(reads_a_kit_file())
+    }
+}
+
+fn reads_a_kit_file() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("kit-file")?
+    let kit = cells("1.0.0", "power", "")
+    write_text(db.root, "incoming.json", "${kit}\n")
+    let head = head_of(svc)
+    let start = "\"session\":\"${sid}\",\"base\":\"${head}\""
+    assert folder_asks(mut svc, "kit.apply", "${start},\"requestKey\":\"one\",\"path\":\"absent.json\"").starts_with("missing_file\n")
+    assert folder_asks(mut svc, "kit.apply", "${start},\"requestKey\":\"two\",\"path\":\"../incoming.json\"").contains("\n")
+    assert folder_asks(mut svc, "kit.apply", "${start},\"requestKey\":\"three\"").contains("manifest")
+    assert head_of(svc) == head
+    let ask = "${start},\"requestKey\":\"four\",\"path\":\"incoming.json\""
+    let done = folder_asks(mut svc, "kit.apply", ask)
+    assert done.contains("\"id\":\"cells\"") && done.contains(request_hash(kit)) && head_of(svc) != head
+    assert folder_asks(mut svc, "kit.apply", ask) == done
+    end_service(mut svc, db)
+}
