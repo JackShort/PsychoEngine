@@ -309,6 +309,7 @@ where
     // Dedicated GPU/worker thread executing jobs strictly FIFO.
     let gpu_state = state.clone();
     let gpu_endpoint = endpoint.clone();
+    let address = dir.join("gpu");
     let gpu_thread = thread::Builder::new()
         .name("preview-gpu".into())
         .stack_size(16 << 20)
@@ -337,6 +338,9 @@ where
                     gpu_state.request_shutdown();
                 }
             }
+            // Giving back a large scene takes a moment. A request in that time has to find
+            // nobody here and start another worker, not wait for one that never answers.
+            let _ = fs::remove_file(address);
             // Idle shutdown or explicit close: wake accept loop so process exits cleanly.
             gpu_endpoint.wake_for_shutdown();
         })
@@ -447,6 +451,28 @@ mod tests {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).unwrap();
         (dir, name)
+    }
+
+    /// It takes a while to give back a large scene, and a request in that time got no answer.
+    #[test]
+    fn nobody_finds_a_worker_that_is_ending() {
+        struct Scene(PathBuf, Arc<Mutex<Option<bool>>>);
+        impl Drop for Scene {
+            fn drop(&mut self) {
+                *self.1.lock().unwrap() = Some(self.0.join("gpu").exists());
+            }
+        }
+        let (dir, _) = temp_channel_dir("end");
+        let found = Arc::new(Mutex::new(None));
+        let (folder, seen) = (dir.clone(), found.clone());
+        let config = WorkerConfig { idle_timeout: Duration::from_millis(50), ..Default::default() };
+        run_with_config(&dir, config, move || {
+            let scene = Scene(folder.clone(), seen.clone());
+            move |_: &Value, _: &AtomicBool, _: &ProgressTracker| Ok(json!(scene.0.exists()))
+        })
+        .unwrap();
+        assert_eq!(*found.lock().unwrap(), Some(false));
+        assert!(!dir.exists());
     }
 
     #[test]
