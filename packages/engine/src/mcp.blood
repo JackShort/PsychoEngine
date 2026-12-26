@@ -516,6 +516,33 @@ pub fn McpServer.handle_raw_with_plugin<P: pe_plugin.AuthorPlugin>(
     }
 }
 
+/// The arguments of `job.wait` if this message is that one call, as the command gets them. Nothing for a
+/// batch, for a notification, and for what the server refuses anyway.
+pub fn McpServer.job_wait_args(srv: McpServer, svc: EngineService, raw: str) -> Option<str> {
+    let .Ok(req) = parse_json_obj(raw) else { return .None }
+    if is_notification(req) || !mcp_text_is(req, "jsonrpc", "2.0") || !mcp_text_is(req, "method", "tools/call") { return .None }
+    let .Some(params_json) = j_field_json(req, "params") else { return .None }
+    let .Ok(params) = parse_json_obj(params_json) else { return .None }
+    let .Some(args_json) = j_field_json(params, "arguments") else { return .None }
+    if mcp_text_is(params, "name", "call") {
+        let .Ok(call) = parse_json_obj(args_json) else { return .None }
+        if !mcp_text_is(call, "name", "job.wait") { return .None }
+        let .Some(inner) = j_field_json(call, "args") else { return .None }
+        let .Some(sid) = j_opt_str(call, "session") else { return .Some(inner) }
+        return match inject_session_arg(inner, sid) { .Ok(a) => .Some(a), .Err(_) => .None }
+    }
+    let commands = builtin_commands()
+    for i in 0u64..commands.len() {
+        if commands[i].name != "job.wait" { continue }
+        if mcp_text_is(params, "name", commands[i].mcp_name()) && is_direct_command(srv, svc, commands[i]) { return .Some(args_json) }
+    }
+    .None
+}
+
+priv fn mcp_text_is(v: std.json.Value, key: str, wanted: str) -> bool {
+    match j_opt_str(v, key) { .Some(s) => s == wanted, .None => false }
+}
+
 /// Whether a message gets an answer. A notification has no `id` and gets none, nor does a batch of only
 /// those, so who sends one must not wait for it.
 pub fn mcp_gets_answer(raw: str) -> bool {
@@ -533,7 +560,7 @@ pub fn mcp_gets_answer(raw: str) -> bool {
 
 /// What is wrong in another way is answered with an error, also without an `id`.
 priv fn is_notification(req: std.json.Value) -> bool {
-    req.is_object() && j_opt_str(req, "jsonrpc") == .Some("2.0") && j_opt_str(req, "method") is .Some(_) && j_field_json(req, "id") is .None
+    req.is_object() && mcp_text_is(req, "jsonrpc", "2.0") && j_opt_str(req, "method") is .Some(_) && j_field_json(req, "id") is .None
 }
 
 /// Dummy zero-sized placeholder `AuthorPlugin` for invoking `McpServer.handle_raw` without custom plugins.

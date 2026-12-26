@@ -16,10 +16,12 @@ priv struct JobWait {
 }
 
 /// The wait that this request asks for. Nothing if the answer is known at once: the job has ended, or
-/// the request is wrong. `text` is one as `dispatch_daemon_message` takes it. MCP clients get the
-/// state at once.
-priv fn job_wait_of(svc: engine.EngineService, text: str) -> Option<JobWait> {
-    if !text.contains("job.wait") { return .None }
+/// the request is wrong. `text` is one as `dispatch_daemon_message` takes it.
+priv fn job_wait_of(svc: engine.EngineService, mcp: engine.McpServer, text: str) -> Option<JobWait> {
+    if !text.contains("job.wait") && !text.contains("job_wait") { return .None }
+    if is_mcp_message(text) {
+        return match mcp.job_wait_args(svc, text.trim()) { .Some(args) => job_wait_with(svc, args), .None => .None }
+    }
     let .Ok(req) = engine.parse_json_obj(text.trim()) else { return .None }
     let op = match engine.j_opt_str(req, "op") { .Some(o) => o, .None => "" }
     let args = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
@@ -31,6 +33,11 @@ priv fn job_wait_of(svc: engine.EngineService, text: str) -> Option<JobWait> {
     } else if op != "job.wait" {
         return .None
     }
+    job_wait_with(svc, args)
+}
+
+/// The wait for the job that the arguments of `job.wait` name.
+priv fn job_wait_with(svc: engine.EngineService, args: str) -> Option<JobWait> {
     let .Ok(asked) = engine.parse_json_obj(args) else { return .None }
     let .Some(session) = engine.j_opt_str(asked, "session") else { return .None }
     let .Some(job_id) = engine.j_opt_str(asked, "job") else { return .None }
@@ -99,7 +106,7 @@ priv fn answer_client(
                 }
                 let .Some((line, consumed)) = line_opt else { break }
                 if may_wait {
-                    let wait = job_wait_of(svc, line)
+                    let wait = job_wait_of(svc, mcp, line)
                     if wait is .Some(_) {
                         c.waiting = move wait
                         break
@@ -138,10 +145,12 @@ priv fn answer_client(
         .Http => {
             match engine.try_parse_complete_http_request(c.rx.view_of()) {
                 .Ok(.Some(http_req)) => {
-                    if may_wait && http_req.method == "POST" && engine.strip_http_query(http_req.path) == "/api/rpc" {
+                    let way = engine.strip_http_query(http_req.path)
+                    let takes_wait = way == "/api/rpc" || (way == "/api/mcp" && is_mcp_message(http_req.body))
+                    if may_wait && http_req.method == "POST" && takes_wait {
                         // Who may not ask at all gets that answer at once.
                         let port = match actual_http_port { .Some(p) => p, .None => 0u16 }
-                        let wait = if engine.refuse_web_request(http_req, port, web_token) is .None { job_wait_of(svc, http_req.body) } else { .None }
+                        let wait = if engine.refuse_web_request(http_req, port, web_token) is .None { job_wait_of(svc, mcp, http_req.body) } else { .None }
                         if wait is .Some(_) {
                             c.waiting = move wait
                             return (0u64, false)
