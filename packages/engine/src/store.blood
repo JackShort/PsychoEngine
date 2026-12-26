@@ -324,6 +324,23 @@ pub fn StoreEvent.to_json(e: StoreEvent) -> str {
     jb.into_str()
 }
 
+/// The tables that a change of the store can touch.
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    Revision
+    Branch
+    Session
+    Stage
+    Receipt
+    Event
+}
+
+/// One row that is new, different or gone. `key` is the key of its map, for an event its sequence.
+pub struct ChangedRow {
+    pub kind: RowKind
+    pub key: str
+}
+
 /// Complete snapshot of `ProjectStore` state for atomic `checkpoint()` / `rollback()`.
 pub struct StoreCheckpoint {
     pub pieces: PieceStore
@@ -339,6 +356,8 @@ pub struct StoreCheckpoint {
     pub clock_tick: u64
     pub checkout_revision: str
     pub checkout_files: pe_codec.SortedMap<str>
+    /// How long `ProjectStore.changed` was.
+    pub changes: u64
 }
 
 /// Core content-addressed project revision/branch/session/audit store.
@@ -359,6 +378,30 @@ pub struct ProjectStore {
     pub checkout_files: pe_codec.SortedMap<str>
     pub saved_checkpoint: Option<StoreCheckpoint>
     pub rollback_count: u64
+    /// Every row that has changed since the store was made or loaded, in order. It only grows, so
+    /// whoever saves remembers how far it was and writes the rest.
+    pub changed: Vec<ChangedRow>
+}
+
+priv fn ProjectStore.touch(mut st: ProjectStore, kind: RowKind, key: str) {
+    st.changed.push(ChangedRow { kind, key: key.clone() })
+}
+
+/// For a store that is nowhere in a database yet.
+priv fn every_row(st: ProjectStore) -> Vec<ChangedRow> {
+    let out = Vec.new<ChangedRow>()
+    for i in 0u64..st.revision_order.len() { out.push(ChangedRow { kind: .Revision, key: st.revision_order[i].clone() }) }
+    for i in 0u64..st.branches.len() {
+        if st.branches.key_at(i) is .Some(k) { out.push(ChangedRow { kind: .Branch, key: k.to_owned() }) }
+    }
+    for i in 0u64..st.events.len() { out.push(ChangedRow { kind: .Event, key: "${st.events[i].sequence}" }) }
+    out
+}
+
+priv fn clone_changes(rows: Vec<ChangedRow>, from: u64) -> Vec<ChangedRow> {
+    let out = Vec.new<ChangedRow>()
+    for i in from..rows.len() { out.push(ChangedRow { kind: rows[i].kind, key: rows[i].key.clone() }) }
+    out
 }
 
 priv fn clone_rev_map(m: pe_codec.SortedMap<Revision>) -> pe_codec.SortedMap<Revision> {
@@ -434,6 +477,7 @@ pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
         checkout_files: st.checkout_files.clone_map()
         saved_checkpoint: .None
         rollback_count: st.rollback_count
+        changed: clone_changes(st.changed, 0u64)
     }
 }
 
@@ -484,7 +528,7 @@ pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str
         time: 1u64
     })
 
-    ProjectStore {
+    let st = ProjectStore {
         root_label: root_label.clone()
         pieces: move ps
         revisions: move revisions
@@ -501,7 +545,10 @@ pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str
         checkout_files: move checkout_files
         saved_checkpoint: .None
         rollback_count: 0u64
+        changed: Vec.new<ChangedRow>()
     }
+    st.changed = every_row(st)
+    st
 }
 
 /// Deterministic store token generator (`prefix_<16hex>`).
@@ -523,6 +570,7 @@ pub fn ProjectStore.emit_event(mut st: ProjectStore, kind: str, actor: str, data
         data_json: data_json.clone()
         time: st.clock_tick
     })
+    st.touch(.Event, "${seq}")
     seq
 }
 
@@ -546,6 +594,7 @@ pub fn ProjectStore.checkpoint(mut st: ProjectStore) {
         clock_tick: st.clock_tick
         checkout_revision: st.checkout_revision.clone()
         checkout_files: st.checkout_files.clone_map()
+        changes: st.changed.len()
     })
 }
 
@@ -573,6 +622,9 @@ pub fn ProjectStore.rollback(mut st: ProjectStore) -> bool {
             st.checkout_revision = cp.checkout_revision.clone()
             st.checkout_files = cp.checkout_files.clone_map()
             st.rollback_count += 1u64
+            // What was changed since then may be saved already, so it has changed once more.
+            let again = clone_changes(st.changed, cp.changes)
+            for i in 0u64..again.len() { st.touch(again[i].kind, again[i].key) }
             true
         }
     }
@@ -671,6 +723,7 @@ pub fn ProjectStore.save_receipt(
         result_json: result_json.clone()
         created: st.clock_tick
     })
+    st.touch(.Receipt, "${actor}\n${op}\n${key}")
 }
 
 /// Opens a new authoring session on an existing branch or a new private branch (`session.open`).
@@ -734,7 +787,10 @@ pub fn ProjectStore.open_session(
         opened: st.clock_tick
         active: true
     }
-    let _ = st.sessions.insert(sid, sess.clone_session())
+    let _ = st.sessions.insert(sid.clone(), sess.clone_session())
+    // The branch may be new too.
+    st.touch(.Branch, target_branch)
+    st.touch(.Session, sid)
     let head_rev = st.branch_head(target_branch)?
     let info = sess.info_json(head_rev)
     let _ = st.emit_event("session.opened", actor, info)
@@ -745,6 +801,7 @@ pub fn ProjectStore.close_session(mut st: ProjectStore, actor: str, sid: str) ->
     let sess = st.get_session(actor, sid)?
     sess.active = false
     let _ = st.sessions.insert(sid.clone(), sess.clone_session())
+    st.touch(.Session, sid)
     let head_rev = st.branch_head(sess.branch)?
     let _ = st.emit_event("session.closed", actor, "{\"session\":\"${sid}\"}")
     .Ok("{\"session\":\"${sid}\",\"closed\":true,\"revision\":\"${head_rev}\"}")
@@ -783,6 +840,7 @@ pub fn ProjectStore.fork_branch(
         undo_stack: Vec.new<str>()
         redo_stack: Vec.new<str>()
     })
+    st.touch(.Branch, name)
     let jb = JsonOut.with_capacity(128u64)
     jb.push_raw("{\"branch\":")
     jb.push_str(name)
@@ -864,6 +922,7 @@ pub fn ProjectStore.commit_tree(
     }
     let _ = st.revisions.insert(rev_id.clone(), rev.clone_rev())
     st.revision_order.push(rev_id.clone())
+    st.touch(.Revision, rev_id)
 
     // Update branch head + linear undo stack (clear redo stack on fresh commit)
     let .Some(b_view) = st.branches.get_view(sess.branch) else {
@@ -874,6 +933,7 @@ pub fn ProjectStore.commit_tree(
     b.redo_stack.clear()
     b.head = rev_id.clone()
     let _ = st.branches.insert(sess.branch.clone(), move b)
+    st.touch(.Branch, sess.branch)
 
     let ev_data = "{\"branch\":\"${sess.branch}\",\"revision\":\"${rev_id}\",\"base\":\"${expected_base}\",\"tree\":\"${tree_digest}\"}"
     let _ = st.emit_event("revision.committed", sess.actor, ev_data)
@@ -909,6 +969,7 @@ pub fn ProjectStore.stage_tree(
         created: st.clock_tick
     }
     let _ = st.stages.insert(stage_id.clone(), rec.clone_stage())
+    st.touch(.Stage, stage_id)
     let _ = st.emit_event("transaction.staged", sess.actor, "{\"stageId\":\"${stage_id}\",\"session\":\"${sess.id}\",\"base\":\"${expected_base}\"}")
     .Ok(move rec)
 }
@@ -932,6 +993,7 @@ pub fn ProjectStore.commit_stage(
     let proj = Project.from_json(tree_json)?
     let rev = st.commit_tree(sess, rec.base, rec.merged, proj, message)?
     let _ = st.stages.remove(stage_id)
+    st.touch(.Stage, stage_id)
     .Ok(move rev)
 }
 
@@ -1002,6 +1064,7 @@ pub fn ProjectStore.undo(mut st: ProjectStore, sess: Session) -> Result<str, Eng
     b.redo_stack.push(old_head.clone())
     b.head = prev.clone()
     let _ = st.branches.insert(sess.branch.clone(), move b)
+    st.touch(.Branch, sess.branch)
     let _ = st.emit_event("branch.undo", sess.actor, "{\"branch\":\"${sess.branch}\",\"from\":\"${old_head}\",\"to\":\"${prev}\"}")
     .Ok(prev)
 }
@@ -1021,6 +1084,7 @@ pub fn ProjectStore.redo(mut st: ProjectStore, sess: Session) -> Result<str, Eng
     b.undo_stack.push(old_head.clone())
     b.head = next_rev.clone()
     let _ = st.branches.insert(sess.branch.clone(), move b)
+    st.touch(.Branch, sess.branch)
     let _ = st.emit_event("branch.redo", sess.actor, "{\"branch\":\"${sess.branch}\",\"from\":\"${old_head}\",\"to\":\"${next_rev}\"}")
     .Ok(next_rev)
 }
@@ -1281,7 +1345,9 @@ pub fn ProjectStore.load_from_disk(root: str) -> Result<ProjectStore, EngineFaul
         checkout_files: pe_codec.SortedMap.new<str>()
         saved_checkpoint: .None
         rollback_count: 0u64
+        changed: Vec.new<ChangedRow>()
     }
+    st.changed = every_row(st)
     // Populate checkout file digest map from disk head
     if st.branch_head("main") is .Ok(hrev) {
         if st.read_revision(hrev) is .Ok(hp) {
