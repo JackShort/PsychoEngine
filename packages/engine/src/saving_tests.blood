@@ -1,0 +1,185 @@
+/// What a save writes, and that a restart finds the same state again.
+namespace engine
+
+const SAVING_DIR: str = "/tmp/pe-engine-test-saving"
+
+fn saving_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${SAVING_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+    assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
+    root
+}
+
+fn open_saved(root: str) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    SqliteProjectStore.open(root, .None, "alice", .Normal)
+}
+
+/// So that the body of a test can hand on an error with `?`.
+fn no_fault(outcome: Result<(), EngineFault>) needs { std.test.Asserts } {
+    match outcome {
+        .Ok(_) => assert true
+        .Err(f) => std.test.assert_eq("error", "${f.code}: ${f.message}", "")
+    }
+}
+
+fn all_rights() -> pe_plugin.GrantSet { pe_plugin.GrantSet.all() }
+
+fn rows_written(db: SqliteProjectStore) -> Result<u64, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    match pe.ffi.sqlite.run(db.handle, "SELECT total_changes();") {
+        .Ok(rows) => .Ok(std.num.parse_u64(rows.trim()) catch { _ => 0u64 })
+        .Err(e) => .Err(EngineFault.new("sqlite_error", e.message))
+    }
+}
+
+/// Adds nothing to the project, so every change is as large as the one before it.
+fn rename(mut st: ProjectStore, sess: Session, mut p: Project, name: str) -> Result<Revision, EngineFault> {
+    p.scene.entities[0u64].name = name.clone()
+    let head = st.branch_head(sess.branch)?
+    st.commit_tree(sess, head, .None, p, name)
+}
+
+test "a change writes as much after a thousand revisions as after ten" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(writes_only_the_change()) }
+}
+
+fn writes_only_the_change() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saving_project("thousand")
+    let db = open_saved(root)?
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
+    let p = db.store.read_revision(db.store.branch_head("main")?)?
+    let rows = Vec.new<u64>()
+    let bytes = Vec.new<u64>()
+    for n in 1u64..1001u64 {
+        let one = n == 10u64 || n == 1000u64
+        if one { db.sync_store()? }
+        let from = db.store.changed.len()
+        let _ = rename(mut db.store, sess, mut p, "step ${1000u64 + n}")?
+        if one {
+            let before = rows_written(db)?
+            let script = save_script(db.store, from, .None)?
+            db.sync_store()?
+            rows.push(rows_written(db)? - before)
+            bytes.push(script.len())
+        }
+    }
+    assert rows[0u64] == rows[1u64]
+    // Some numbers have more digits, such as the sequence of the revision.
+    assert bytes[1u64] < bytes[0u64] + 64u64
+    let status = db.status()?
+    assert status.revisions_count == 1001u64
+    db.close()
+    .Ok(())
+}
+
+/// Saves, opens again and compares what undo and redo would do.
+fn restarted(move db: SqliteProjectStore) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    db.sync_store()?
+    let before = db.store.journal_to_json()
+    let root = db.root.clone()
+    db.close()
+    let again = open_saved(root)?
+    let broken = match pe.ffi.sqlite.run(again.handle, "PRAGMA foreign_key_check;") { .Ok(rows) => rows, .Err(e) => e.message.clone() }
+    assert broken == ""
+    assert branches_of(again.store.journal_to_json()) == branches_of(before)
+    .Ok(move again)
+}
+
+/// Head, undo and redo of every branch, and all events after them.
+fn branches_of(journal: str) -> str {
+    let parts = journal.split(",\"branches\":")
+    if parts.len() == 2u64 { parts[1u64].to_owned() } else { "no branches in ${journal}" }
+}
+
+test "undo and redo go on after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(keeps_undo_and_redo()) }
+}
+
+fn keeps_undo_and_redo() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let db = open_saved(saving_project("undo"))?
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
+    let start = db.store.branch_head("main")?
+    let p = db.store.read_revision(start)?
+    let a = rename(mut db.store, sess, mut p, "a")?
+    let b = rename(mut db.store, sess, mut p, "b")?
+    let c = rename(mut db.store, sess, mut p, "c")?
+    db = restarted(move db)?
+    assert db.store.undo(sess)? == b.id
+    db = restarted(move db)?
+    assert db.store.undo(sess)? == a.id
+    db = restarted(move db)?
+    assert db.store.redo(sess)? == b.id
+    db = restarted(move db)?
+    assert db.store.redo(sess)? == c.id
+    assert db.store.redo(sess) is .Err(_)
+    for _ in 0u64..3u64 { let _ = db.store.undo(sess)? }
+    db = restarted(move db)?
+    assert db.store.branch_head("main")? == start
+    assert db.store.undo(sess) is .Err(_)
+    // A change after an undo ends what a redo could bring back.
+    let _ = rename(mut db.store, sess, mut p, "d")?
+    db = restarted(move db)?
+    assert db.store.redo(sess) is .Err(_)
+    db.close()
+    .Ok(())
+}
+
+test "a saved change that is taken back is gone after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(forgets_what_was_taken_back()) }
+}
+
+fn forgets_what_was_taken_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let db = open_saved(saving_project("back"))?
+    let (sess, _) = db.store.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
+    let p = db.store.read_revision(db.store.branch_head("main")?)?
+    db.sync_store()?
+
+    db.store.checkpoint()
+    let lost = rename(mut db.store, sess, mut p, "lost")?
+    let _ = db.store.fork_branch(sess, "side", .None, true)?
+    let _ = db.store.open_session("alice", .Some("new"), "side", all_rights(), all_rights())?
+    let _ = db.store.stage_tree(sess, lost.id, p)?
+    // The key of a request comes from a client.
+    db.store.save_receipt("alice", "scene.patch", "one\ntwo", "hash", "{}")
+    db.sync_store()?
+    assert db.store.rollback()
+    // It gets the sequence number, and even the id, of the lost one.
+    let kept = rename(mut db.store, sess, mut p, "kept")?
+    assert kept.sequence == lost.sequence
+    db = restarted(move db)?
+    assert db.store.revisions.len() == 2u64
+    assert db.store.read_revision(kept.id)?.scene.entities[0u64].name == "kept"
+    assert db.store.branches.len() == 1u64
+    assert db.store.sessions.len() == 1u64
+    assert db.store.stages.len() == 0u64
+    assert db.store.receipts.len() == 0u64
+    db.close()
+    .Ok(())
+}
+
+test "a committed stage, a closed session and a receipt are saved" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(saves_the_other_rows()) }
+}
+
+fn saves_the_other_rows() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let db = open_saved(saving_project("others"))?
+    let (sess, _) = db.store.open_session("alice", .Some("new"), "main", all_rights(), all_rights())?
+    let head = db.store.branch_head(sess.branch)?
+    let p = db.store.read_revision(head)?
+    p.scene.entities[0u64].name = "staged"
+    let first = db.store.stage_tree(sess, head, p)?
+    let second = db.store.stage_tree(sess, head, p)?
+    db = restarted(move db)?
+    assert db.store.stages.len() == 2u64
+    let made = db.store.commit_stage(sess, first.id, "commit")?
+    let _ = db.store.close_session("alice", sess.id)?
+    db.store.save_receipt("alice", "scene.patch", "one\ntwo", "hash", "{}")
+    db = restarted(move db)?
+    assert !db.store.stages.contains(first.id)
+    assert db.store.stages.contains(second.id)
+    assert db.store.branch_head(sess.branch)? == made.id
+    assert !db.store.get_session("alice", sess.id)?.active
+    assert db.store.check_receipt("alice", "scene.patch", "one\ntwo", "hash") == .Ok(.Some("{}"))
+    db.close()
+    .Ok(())
+}
