@@ -39,7 +39,9 @@ pub fn told_checks(doc: recipe.Doc, model: kernel.Model, cache: kernel.eval.Cach
     out
 }
 
-pub fn compare_checks(folder: str, only: str, most: u64) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+/// `own` builds every step here. Otherwise the steps that came ready from there are taken, and remarks on
+/// them are not known.
+pub fn compare_checks(folder: str, only: str, most: u64, own: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let names = match try std.sys.Fs.list(folder) {
         .Ok(list) => [e.name.clone() for e in list]
         .Err(_) => { std.sys.Stdio.eprintln("$folder: no such folder"); return }
@@ -58,22 +60,21 @@ pub fn compare_checks(folder: str, only: str, most: u64) needs { std.sys.Stdio, 
         let .Some(said) = (try std.json.decode<std.json.Value>(original)).ok() else { continue }
         let cache = kernel.eval.Cache.with_limit(1 << 40)
         let hashes = kernel.eval.node_hashes(doc)
-        for i in 0..doc.nodes.len() { if read_original("$dir/ready/$i.shape") is .Some(o) { let _ = cache.put(hashes[i], o.shape.clone()) } }
+        if !own { for i in 0..doc.nodes.len() { if read_original("$dir/ready/$i.shape") is .Some(o) { let _ = cache.put(hashes[i], o.shape.clone()) } } }
         let .Some(done) = (try kernel.eval.evaluate(doc, mut cache)).ok() else { missing += 1; continue }
         let start = std.sys.Clock.now()
-        let own = told_checks(doc, done.0, cache)
+        let mine = told_checks(doc, done.0, cache)
         let took = std.sys.Clock.now() - start
         time += took
         let wanted: Vec<str> = []
         flatten(said, "", mut wanted)
-        // Remarks on steps that came ready from there are not known here.
         let odd: Vec<str> = []
-        let kept = |l: str| -> bool { l.starts_with(".report") }
-        let (a, b) = ([l.clone() for l in own if kept(l)], [l.clone() for l in wanted if kept(l)])
+        let kept = |l: str| -> bool { own || l.starts_with(".report") }
+        let (a, b) = ([l.clone() for l in mine if kept(l)], [l.clone() for l in wanted if kept(l)])
         for i in 0..std.num.max(a.len(), b.len()) {
-            let mine = if i < a.len() { a[i].clone() } else { "-" }
-            let theirs = if i < b.len() { b[i].clone() } else { "-" }
-            if mine != theirs { odd.push("$mine\n      $theirs") }
+            let here = if i < a.len() { a[i].clone() } else { "-" }
+            let there = if i < b.len() { b[i].clone() } else { "-" }
+            if here != there { odd.push("$here\n      $there") }
         }
         if only != "" { std.sys.Stdio.eprintln("$name ${took / 1000000} ms") }
         if odd.is_empty() { same += 1; continue }
