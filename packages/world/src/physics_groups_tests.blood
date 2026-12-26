@@ -1,0 +1,216 @@
+/// A tick leaves out the groups of bodies that rest. No result may show that: after every tick a
+/// world has to equal its copy, which visits all bodies because a copy remembers no groups.
+namespace world
+
+priv const NO_TURN: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+priv fn box_of(x: f32, y: f32, z: f32) -> Body {
+    let b = Body.default()
+    b.shape = .Box { half_extents: [x, y, z] }
+    b
+}
+
+priv fn ball_of(radius: f32) -> Body {
+    let b = Body.default()
+    b.shape = .Sphere { radius }
+    b
+}
+
+/// Stacks, a table, two platforms, a hanging chain, a zone and a cork around a ball that never
+/// stops. The names mix static, resting and moving bodies, so the places of all change when some
+/// are left out.
+priv fn yard() -> Physics {
+    let w = Physics.default()
+    for k in 0u64..24u64 {
+        let x = (k % 8u64).to_f32() * 2.0f32 - 7.0f32
+        let z = -4.0f32 - (k / 8u64).to_f32() * 3.0f32
+        for level in 0u64..=(k % 3u64) {
+            let y = 0.26f32 + level.to_f32() * 0.51f32
+            let _ = w.insert("${level}stack${k}", box_of(0.25f32, 0.25f32, 0.25f32), [x, y, z], NO_TURN)
+        }
+    }
+    let table = box_of(1.0f32, 0.1f32, 1.0f32)
+    table.kind = .Static
+    let _ = w.insert("table", table, [-6.0f32, 1.0f32, 0.0f32], NO_TURN)
+    let _ = w.insert("cup", ball_of(0.15f32), [-6.0f32, 1.26f32, 0.0f32], NO_TURN)
+    let _ = w.insert("tray", box_of(0.3f32, 0.1f32, 0.3f32), [-5.4f32, 1.21f32, 0.5f32], NO_TURN)
+    let plate = box_of(1.0f32, 0.1f32, 1.0f32)
+    plate.kind = .Kinematic
+    let _ = w.insert("lift", plate, [-2.0f32, 1.0f32, 0.0f32], NO_TURN)
+    let _ = w.insert("pallet", plate, [10.0f32, 1.0f32, 0.0f32], NO_TURN)
+    let load = box_of(0.2f32, 0.2f32, 0.2f32)
+    let _ = w.insert("cargo", load, [-2.0f32, 1.31f32, 0.4f32], NO_TURN)
+    let _ = w.insert("sack", load, [10.0f32, 1.31f32, 0.4f32], NO_TURN)
+    load.frame = .Some("lift")
+    let _ = w.insert("rider", load, [-2.0f32, 1.31f32, -0.4f32], NO_TURN)
+    let broom = box_of(0.1f32, 0.1f32, 0.5f32)
+    broom.kind = .Kinematic
+    let _ = w.insert("broom", broom, [-9.0f32, 0.2f32, -4.0f32], NO_TURN)
+    let hook = box_of(0.1f32, 0.1f32, 0.1f32)
+    hook.kind = .Static
+    let _ = w.insert("hook", hook, [2.0f32, 3.0f32, 0.0f32], NO_TURN)
+    let chain: [str; 4] = ["hook", "bell", "Bell", "clapper"]
+    for k in 1u64..4u64 {
+        let _ = w.insert(chain[k], ball_of(0.15f32), [2.0f32, 3.0f32 - k.to_f32() * 0.5f32, 0.0f32], NO_TURN)
+        let rope = Joint.default(chain[k], chain[k - 1u64])
+        rope.kind = .Rope { length: 0.5f32 }
+        let _ = w.add_joint(move rope)
+    }
+    let zone = box_of(1.5f32, 1.0f32, 1.5f32)
+    zone.kind = .Static
+    zone.sensor = true
+    let _ = w.insert("zone", zone, [6.0f32, 0.5f32, 0.0f32], NO_TURN)
+    let _ = w.insert("caller", box_of(0.3f32, 0.3f32, 0.3f32), [6.0f32, 0.31f32, 0.0f32], NO_TURN)
+    let cork = box_of(0.2f32, 0.2f32, 0.2f32)
+    cork.buoyancy = 0.6f32
+    let _ = w.insert("cork", cork, [6.0f32, 0.21f32, 4.0f32], NO_TURN)
+    let ball = ball_of(0.3f32)
+    ball.can_sleep = false
+    ball.velocity = [1.2f32, 0.0f32, 0.9f32]
+    let _ = w.insert("a_ball", ball, [-8.0f32, 0.3f32, 2.5f32], NO_TURN)
+    w
+}
+
+/// The next number below `n` of a row that only depends on `state`.
+priv fn roll(mut state: u32, n: u32) -> u32 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (state >> 8u32) % n
+}
+
+/// One change at random. Bodies refuse some of them, and that is fine: the copy is made afterwards.
+priv fn disturb(mut w: Physics, mut ground: Terrain, mut level: f32, mut state: u32, tick: u32) {
+    let at = roll(mut state, w.entries.len().to_u32()).to_u64()
+    let id = w.entries[at].id.clone()
+    let p = w.entries[at].pose.translation
+    let q = w.entries[at].pose.rotation
+    let on = w.entries[at].pose.enabled
+    let framed = w.entries[at].pose.frame is .Some(_)
+    let side = roll(mut state, 5u32).to_f32() * 0.4f32 - 0.8f32
+    let plate = if roll(mut state, 2u32) == 0u32 { "lift" } else { "pallet" }
+    let from = match w.pose(plate) { .Some(pose) => pose.translation, .None => p }
+    let heights = [0.0f32, 0.05f32, -0.1f32]
+    let levels = [-2.0f32, 0.3f32, 0.8f32]
+    let which = roll(mut state, 3u32)
+    let heavy = roll(mut state, 2u32) == 0u32
+    let _: Result<(), str> = match roll(mut state, 15u32) {
+        0u32 => w.apply(id, .Force { v: [side * 30.0f32, 40.0f32, 0.0f32] })
+        1u32 => w.apply(id, .Impulse { v: [side, 1.0f32, -side] })
+        2u32 => w.apply(id, .Teleport { translation: [side * 8.0f32, p[1u64] + 0.6f32, p[2u64]], rotation: q })
+        3u32 => w.apply(id, .Enabled { enabled: !on })
+        4u32 => w.apply(plate, .KinematicTarget { translation: [from[0u64] + side * 0.1f32, from[1u64] + 0.05f32, from[2u64]], rotation: NO_TURN })
+        5u32 => {
+            let walk = CharacterMove.default()
+            walk.displacement = [0.05f32, 0.0f32, 0.02f32]
+            w.apply(plate, .MoveAndSlide { request: walk })
+        }
+        6u32 => w.apply("broom", .Velocity { v: [side * 6.0f32, 0.0f32, 0.0f32] })
+        7u32 => w.apply(id, .Frame { frame: if framed { .None } else { .Some("lift") } })
+        8u32 => w.apply(id, .Wake)
+        9u32 => w.set_joint_break(which.to_u64(), .Some(0.001f32), .None)
+        10u32 => {
+            ground.elevation = heights[which.to_u64()]
+            .Ok(())
+        }
+        11u32 => {
+            level = levels[which.to_u64()]
+            .Ok(())
+        }
+        12u32 => {
+            w.config.gravity = [0.0f32, if heavy { -9.81f32 } else { -7.0f32 }, 0.0f32]
+            .Ok(())
+        }
+        13u32 => w.insert("${which}crate${tick}", box_of(0.2f32, 0.2f32, 0.2f32), [p[0u64] + side, p[1u64] + 0.8f32, p[2u64]], NO_TURN)
+        _ => {
+            let wall = box_of(0.4f32, 0.2f32, 0.4f32)
+            wall.kind = .Static
+            w.insert("${which}wall${tick}", wall, [p[0u64] + side, p[1u64] - 0.4f32, p[2u64]], NO_TURN)
+        }
+    }
+}
+
+/// Disturb the yard for 500 ticks. Returns the first tick after which the copy differs, or 0, and
+/// how many ticks left bodies out.
+priv fn compare_yard(seed: u32) -> (u32, u64) {
+    let w = yard()
+    let ground = Terrain.default()
+    ground.water = .Sea
+    let level = -2.0f32
+    let state = seed
+    let partly: u64 = 0u64
+    for tick in 1u32..=500u32 {
+        if tick >= 60u32 && tick % 20u32 == 0u32 { disturb(mut w, mut ground, mut level, mut state, tick) }
+        let all = w.clone_physics()
+        let divided = w.has_sleep_groups
+        let one = w.step_at(ground, level, tick) is .Ok(_)
+        let two = all.step_at(ground, level, tick) is .Ok(_)
+        if one != two || w.digest_u64() != all.digest_u64() { return (tick, partly) }
+        if divided && w.has_sleep_groups { partly += 1u64 }
+    }
+    (0u32, partly)
+}
+
+test "no result shows which bodies a tick leaves out" {
+    assert yard().entries.len() == 65u64
+    let threads: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    for k in 0u64..4u64 {
+        let found: (u32, u64) = (0u32, 0u64)
+        std.sync.SimPool.with_threads(threads[k], || -> () { found = compare_yard(k.to_u32() + 1u32) })
+        let (differs, partly) = found
+        assert differs == 0u32
+        // Else this test would compare full ticks with full ticks
+        assert partly > 100u64
+    }
+}
+
+/// Twenty balls that float side by side without gravity, asleep and left out.
+priv fn balls_at_rest(ground: Terrain) -> Physics needs { std.test.Asserts } {
+    let still = PhysicsConfig.default()
+    still.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let .Ok(w) = Physics.new(move still) else { assert false; return Physics.default() }
+    let ball = ball_of(0.4f32)
+    ball.buoyancy = 0.5f32
+    for i in 0u64..20u64 {
+        assert w.insert("ball${i}", ball, [i.to_f32() * 2.0f32, 5.0f32, 0.0f32], NO_TURN) is .Ok(_)
+    }
+    for tick in 1u32..=80u32 { assert w.step_at(ground, 0.0f32, tick) is .Ok(_) }
+    assert w.has_sleep_groups && w.sleep_groups.resting()
+    w
+}
+
+test "balls that rest without gravity fall when some comes" {
+    let ground = Terrain.default()
+    let w = balls_at_rest(ground)
+    w.config.gravity = [0.0f32, -9.81f32, 0.0f32]
+    assert w.step_at(ground, 0.0f32, 81u32) is .Ok(_)
+    for i in 0u64..20u64 {
+        assert !w.entries[i].pose.sleeping && w.entries[i].pose.velocity[1u64] < -0.1f32
+    }
+}
+
+test "what rests is asked again when the settings, the ground or the water change" {
+    let ground = Terrain.default()
+    let w = balls_at_rest(ground)
+    let n = w.entries.len()
+    assert w.sleep_groups.holds(w.config, ground, 0.0f32, n)
+    assert !w.sleep_groups.holds(w.config, ground, 0.5f32, n)
+    assert !w.sleep_groups.holds(PhysicsConfig.default(), ground, 0.0f32, n)
+    ground.water = .Sea
+    assert !w.sleep_groups.holds(w.config, ground, 0.0f32, n)
+    ground.water = .Dry
+    ground.elevation = 0.25f32
+    assert !w.sleep_groups.holds(w.config, ground, 0.0f32, n)
+    // Colours carry nobody
+    ground.elevation = 0.0f32
+    ground.turf = 0x102030u32
+    assert w.sleep_groups.holds(w.config, ground, 0.0f32, n)
+}
+
+test "neither the text of a state nor a copy knows which bodies are left out" {
+    let ground = Terrain.default()
+    let w = balls_at_rest(ground)
+    let copy = w.clone_physics()
+    assert !copy.has_sleep_groups
+    assert w.snapshot_json() == copy.snapshot_json()
+    w.forget_sleep_groups()
+    assert w.digest_u64() == copy.digest_u64()
+}
