@@ -6,7 +6,7 @@
 //! address before the next submission, so a cut can never select it, and a
 //! cut that wants it again requests it like any other missing page.
 use serde_json::{json,Value};
-use std::collections::{BTreeMap,BTreeSet};
+use std::{cmp::Reverse,collections::{BTreeMap,BTreeSet,BinaryHeap}};
 
 /// Observed cut frames a page stays protected after it was last needed or
 /// installed. Covers the three-deep readback ring and split views, which
@@ -41,6 +41,7 @@ impl Pool{
     /// between them and the fewest used ones. A single run that is long enough
     /// costs nothing. None when there is not that much room in all.
     pub fn opening(&self,n:u32)->Option<Opening>{
+        if let Some((&from,&len))=self.free.iter().find(|run|n>0&&*run.1>=n){return Some(Opening{cost:0,from,to:from+len})}
         let runs=self.free.iter().map(|(&start,&len)|(start,len)).collect::<Vec<_>>();
         let (mut low,mut free,mut best)=(0,0,None::<Opening>);
         for &(start,len) in &runs{
@@ -370,10 +371,13 @@ impl Residency{
     /// others. Ties go to the older installation, then the lower ID, so the
     /// order is reproducible.
     pub fn candidates(&self,demand:&Demand)->Vec<u32>{
-        let mut out=self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand))
-            .map(|(&p,e)|(self.coarse.contains(&p),demand.last(p),e.installed,p)).collect::<Vec<_>>();
+        let mut out=self.ranked(demand).collect::<Vec<_>>();
         out.sort_unstable();
         out.into_iter().map(|v|v.3).collect()
+    }
+    fn ranked<'a>(&'a self,demand:&'a Demand)->impl Iterator<Item=(bool,u64,u64,u32)>+'a{
+        self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand))
+            .map(|(&p,e)|(self.coarse.contains(&p),demand.last(p),e.installed,p))
     }
     fn remove(&mut self,page:u32){
         if let Some(e)=self.entries.remove(&page){
@@ -431,28 +435,31 @@ impl Residency{
         let bytes=self.bytes(v,i);
         // Plan the evictions on a copy first. A refusal must leave every
         // resident page in place.
-        let mut order=None;
+        // Most pages push out one or two others, so a heap that gives the next
+        // one is enough. The rest needs no order.
+        let mut order=None::<BinaryHeap<_>>;
         let mut trial=(self.vertices.clone(),self.indices.clone(),self.used);
-        let (mut take,mut extra)=(0,0);
+        let (mut evicted,mut extra)=(vec![],0);
         let scattered=loop{
             let room=if trial.2+bytes<=self.limit{trial.0.opening(v).zip(trial.1.opening(i))}else{None};
             // Room enough, though maybe scattered. Sliding a few pages
             // together opens a run. Where many would have to slide, more
             // pages that no view needs leave instead, up to a point.
             if let Some((a,b))=&room&&a.cost<=v.saturating_mul(SPREAD)&&b.cost<=i.saturating_mul(SPREAD){break a.cost>0||b.cost>0}
-            let spare=order.get_or_insert_with(||demand.map_or(vec![],|d|self.candidates(d))).get(take);
+            let order=order.get_or_insert_with(||demand.map_or_else(BinaryHeap::new,|d|self.ranked(d).map(Reverse).collect::<Vec<_>>().into()));
+            let spare=order.peek().map(|v|v.0.3);
             if let Some((a,b))=room{
                 if spare.is_none()||extra>=bytes*SPREAD as usize{break a.cost>0||b.cost>0}
-                extra+=self.entries[spare.unwrap()].bytes;
+                extra+=self.entries[&spare.unwrap()].bytes;
             }
             let Some(victim)=spare else{self.deferred+=1;return None};
-            let e=self.entries[victim];
+            order.pop();
+            let e=self.entries[&victim];
             trial.0.release(e.vertex[0],e.vertex[1]);
             trial.1.release(e.index[0],e.index[1]);
             trial.2-=e.bytes;
-            take+=1;
+            evicted.push(victim);
         };
-        let evicted=order.map_or(vec![],|mut o|{o.truncate(take);o});
         for &p in &evicted{self.remove(p)}
         let moves=if scattered{self.gather(v,i)}else{vec![]};
         let (a,b)=self.place(v,i).expect("planned allocation");
@@ -473,7 +480,6 @@ impl Residency{
         let mut moves=BTreeMap::<u32,Move>::new();
         for (kind,need) in [v,i].into_iter().enumerate(){
             let pool=if kind==0{&self.vertices}else{&self.indices};
-            let capacity=pool.capacity();
             let Some(Opening{cost:1..,from,to})=pool.opening(need)else{continue};
             let run=|e:&Entry|if kind==0{e.vertex}else{e.index};
             let mut inside=self.entries.iter().filter(|(_,e)|run(e)[1]>0&&(from..to).contains(&run(e)[0])).map(|(&p,e)|(run(e),p)).collect::<Vec<_>>();
@@ -485,10 +491,10 @@ impl Residency{
                 if kind==0{m.vertex[1]=next;e.vertex[0]=next;}else{m.index[1]=next;e.index[0]=next;}
                 next+=n;
             }
-            let mut runs=self.entries.values().map(run).collect::<Vec<_>>();
-            runs.sort_unstable();
+            // The stretch begins and ends with free elements. Now they lie together.
             let pool=if kind==0{&mut self.vertices}else{&mut self.indices};
-            *pool=Pool::holding(capacity,runs.into_iter());
+            while let Some((&start,_))=pool.free.range(from..to).next(){pool.free.remove(&start);}
+            pool.free.insert(next,to-next);
         }
         self.moved_bytes+=moves.keys().map(|p|self.entries[p].bytes as u64).sum::<u64>();
         self.compactions+=1;
