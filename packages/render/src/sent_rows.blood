@@ -1,0 +1,98 @@
+/// Rows on the card that follow those of the processor, of which only the ones that changed are sent.
+namespace pe_render
+
+/// Bytes that are compared and sent at once. Smaller pieces find more that is still the same, but a
+/// write for each of them costs more than its bytes.
+pub const SENT_BLOCK: u64 = 7680u64
+
+pub struct SentRows {
+    pub buffer: pe_gpu_abi.Buffer
+    /// Bytes that the last call of `send` sent
+    pub written: u64 = 0u64
+    pool: Pool
+    label: str
+    usage: u32
+    /// What the card holds, and how much of that has been sent
+    held: Vec<u8>
+    known: u64 = 0u64
+}
+
+/// `bytes` is how much fits before the buffer has to grow.
+pub fn SentRows.new(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: u64) -> SentRows fails { KeepError, pe_gpu_abi.AbiError } {
+    let buffer = k.buffer(pool, label, bytes, usage)?
+    SentRows { buffer, pool, label: label.clone(), usage, held: Vec.filled<u8>(buffer.size, 0u8) }
+}
+
+/// Brings the card's rows to these. Returns whether the buffer is another one, so that all that binds it
+/// has to be made anew. What lay behind the rows stays as it was.
+pub fn SentRows.send(mut s: SentRows, mut k: Keeper, bytes: [u8]) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    s.written = 0u64
+    let grows = bytes.len() > s.buffer.size
+    if grows {
+        k.release_buffer(s.pool, s.buffer)
+        s.buffer = k.buffer(s.pool, s.label, power_of_two(bytes.len()), s.usage)?
+        s.held = Vec.filled<u8>(s.buffer.size, 0u8)
+        s.known = 0u64
+    }
+    let known = std.num.min(s.known, bytes.len())
+    let (at, from) = (0u64, 0u64)
+    let differs = false
+    while at < known {
+        let to = std.num.min(at + SENT_BLOCK, known)
+        let same = bytes[at..to] == s.held.view_of()[at..to]
+        if same && differs { s.write(mut k, bytes, from, at)? }
+        if !same && !differs { from = at }
+        differs = !same
+        at = to
+    }
+    if !differs { from = known }
+    if from < bytes.len() { s.write(mut k, bytes, from, bytes.len())? }
+    grows
+}
+
+priv fn SentRows.write(mut s: SentRows, mut k: Keeper, bytes: [u8], from: u64, to: u64) fails { pe_gpu_abi.AbiError } {
+    k.dev.queue_write_buffer(s.buffer, from.to_u32(), bytes[from..to])?
+    s.written += to - from
+    s.known = std.num.max(s.known, to)
+    let _ = std.slice.copy_bytes(mut s.held.slice_mut(from, to), bytes[from..to])
+}
+
+fn power_of_two(n: u64) -> u64 {
+    let size = 1u64
+    while size < n { size *= 2u64 }
+    size
+}
+
+/// The rows of all pieces, and the numbers 0, 1, 2 and so on that the vertex stage counts them by.
+pub struct PieceBuffers {
+    pub rows: SentRows
+    pub numbers: pe_gpu_abi.Buffer
+}
+
+/// `rows` is how many fit before the buffers have to grow.
+pub fn PieceBuffers.new(mut k: Keeper, rows: u64) -> PieceBuffers fails { KeepError, pe_gpu_abi.AbiError } {
+    let room = std.num.max(rows, 1u64)
+    PieceBuffers {
+        rows: SentRows.new(mut k, .Geometry, "visual instances", gpu.BUF_STORAGE, room * OBJECT_BYTES)?
+        numbers: k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, counted(room).view_of())?
+    }
+}
+
+/// Sends the rows of a picture, once `InstanceLists.commit` has added those of the shadow maps. Returns
+/// whether the buffer is another one.
+pub fn PieceBuffers.send(mut p: PieceBuffers, mut k: Keeper, rows: Vec<ObjectRow>) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if rows.is_empty() { return false }
+    let grown = p.rows.send(mut k, std.pod.vec_as_bytes<ObjectRow>(rows))?
+    if grown {
+        k.release_buffer(.Geometry, p.numbers)
+        let count = std.num.max(p.rows.buffer.size / OBJECT_BYTES, rows.len())
+        p.numbers = k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, counted(count).view_of())?
+    }
+    grown
+}
+
+priv fn counted(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n { push_word(mut out, i.to_u32()) }
+    out
+}

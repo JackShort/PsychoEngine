@@ -1,0 +1,60 @@
+namespace pe_render
+
+/// Does to `card` what the writes to a buffer have asked for since `from`.
+priv fn written_to(k: Keeper, buffer: pe_gpu_abi.Buffer, from: u64, mut card: Vec<u8>) {
+    let words: [u32] = k.dev.stream.cmds
+    let at = from
+    while at < words.len() {
+        if words[at] & 0xffffu32 == pe_gpu_abi.OP_WRITE_BUFFER && words[at + 1u64] == buffer.id {
+            let (to, source, n) = (words[at + 2u64].to_u64(), words[at + 3u64].to_u64(), words[at + 4u64].to_u64())
+            while card.len() < to + n { card.push(0u8) }
+            for i in 0u64..n { card[to + i] = k.dev.stream.payload[source + i] }
+        }
+        at += (words[at] >> 16u32).to_u64()
+    }
+}
+
+test "the card holds the rows of every picture though only what changed is sent" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let s = SentRows.new(mut k, .Geometry, "rows", gpu.BUF_STORAGE, 40000u64)?
+    let r = TestRng { seed: 3u32 }
+    let (rows, card): (Vec<u8>, Vec<u8>) = ([], [])
+    let (grown, sent, whole) = (0u32, 0u64, 0u64)
+    for t in 0u32..60u32 {
+        // Some pictures have more rows and some fewer, and a few places change.
+        let n = r.one(if t < 30u32 { 9000u32 } else { 90000u32 }).to_u64() * 4u64
+        rows.truncate(n)
+        while rows.len() < n { rows.push((r.next() & 0xffu32).to_u8()) }
+        for _ in 0u32..r.one(5u32) { if n > 0u64 { rows[r.one(n.to_u32()).to_u64()] = 7u8 } }
+        let from = k.dev.stream.cmds.len()
+        if s.send(mut k, rows.view_of())? {
+            card.clear()
+            grown += 1u32
+        }
+        written_to(k, s.buffer, from, mut card)
+        assert card.view_of()[0u64..n] == rows.view_of()[0u64..n]
+        sent += s.written
+        whole += n
+    }
+    assert grown >= 1u32 && sent < whole * 2u64 / 3u64
+    // The same rows again send nothing.
+    let from = k.dev.stream.cmds.len()
+    assert !s.send(mut k, rows.view_of())?
+    assert s.written == 0u64 && k.dev.stream.cmds.len() == from
+}
+
+test "one changed row sends its block" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = PieceBuffers.new(mut k, 1000u64)?
+    let rows = Vec.filled<ObjectRow>(1000u64, ObjectRow.none())
+    assert !p.send(mut k, rows)? && p.rows.written == 1000u64 * OBJECT_BYTES
+    rows[500u64].glow[1u64] = 2.0f32
+    assert !p.send(mut k, rows)? && p.rows.written == SENT_BLOCK
+    // Two neighbours go together, and what is gone needs no word.
+    rows[39u64].glow[1u64] = 2.0f32
+    rows[40u64].glow[1u64] = 2.0f32
+    rows.truncate(600u64)
+    assert !p.send(mut k, rows)? && p.rows.written == SENT_BLOCK * 2u64
+    while rows.len() < 1001u64 { rows.push(ObjectRow.none()) }
+    assert p.send(mut k, rows)? && p.rows.buffer.size == 262144u64 && p.numbers.size == 1365u64 * 4u64
+}
