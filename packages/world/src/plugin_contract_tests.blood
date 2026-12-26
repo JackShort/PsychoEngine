@@ -27,6 +27,9 @@ impl pe_plugin.PluginState for UnitsState {
     }
 }
 
+/// Has nothing to tell
+impl PluginServices for UnitsState {}
+
 impl<O: PluginServices> WorldPlugin<UnitsState, O> for UnitsSim<O> {
     fn id(_p: UnitsSim<O>) -> str { "units" }
 
@@ -85,11 +88,13 @@ impl pe_plugin.PluginState for TideState {
     }
 }
 
-impl pe_plugin.WaterField for TideState {
-    fn sample(f: TideState, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
-        let s = pe_plugin.WaterSurfaceSample.default()
-        s.height = f.level
-        .Some(s)
+impl PluginServices for TideState {
+    fn has_water(_s: TideState) -> bool { true }
+
+    fn water(s: TideState, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let out = pe_plugin.WaterSurfaceSample.default()
+        out.height = s.level
+        .Some(out)
     }
 }
 
@@ -128,10 +133,21 @@ struct Linked {
 fn Linked.new() -> Linked { Linked { order: Vec.new<u64>(), units: .None, tide: .None } }
 
 impl PluginServices for Linked {
-    fn has_water(s: Linked) -> bool { s.tide is .Some(_) }
+    fn has_water(s: Linked) -> bool {
+        if s.units is .Some(state) && PluginServices.has_water(state) { return true }
+        if s.tide is .Some(state) && PluginServices.has_water(state) { return true }
+        false
+    }
 
     fn water(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
-        match s.tide { .Some(state) => pe_plugin.WaterField.sample(state, point, seconds), .None => .None }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64 => { if s.units is .Some(state) && PluginServices.water(state, point, seconds) is .Some(found) { return .Some(found) } }
+                1u64 => { if s.tide is .Some(state) && PluginServices.water(state, point, seconds) is .Some(found) { return .Some(found) } }
+                _ => {}
+            }
+        }
+        .None
     }
 }
 
@@ -198,17 +214,11 @@ impl PluginSet for Linked {
     ) -> Result<str, str> {
         let units: UnitsSim<Linked> = UnitsSim {}
         if id == WorldPlugin.id(units) && s.units is .Some(state) {
-            return match try WorldPlugin.query(units, state, method, args_json, at, terrain, s, physics, poses) {
-                .Ok(answer) => .Ok(answer)
-                .Err(e) => .Err("${id}.${method}: ${e}")
-            }
+            return ask_plugin(units, state, method, args_json, at, terrain, s, physics, poses)
         }
         let tide: TideSim<Linked> = TideSim {}
         if id == WorldPlugin.id(tide) && s.tide is .Some(state) {
-            return match try WorldPlugin.query(tide, state, method, args_json, at, terrain, s, physics, poses) {
-                .Ok(answer) => .Ok(answer)
-                .Err(e) => .Err("${id}.${method}: ${e}")
-            }
+            return ask_plugin(tide, state, method, args_json, at, terrain, s, physics, poses)
         }
         .Err("inactive plugin ${id}")
     }
@@ -221,9 +231,9 @@ impl PluginSet for Linked {
         if id == WorldPlugin.id(tide) {
             if std.mem.replace(mut s.tide, Option<TideState>.None) is .Some(taken) {
                 let own = move taken
-                let done = try WorldPlugin.command(tide, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+                let answer = tell_plugin(tide, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
                 s.tide = .Some(move own)
-                return match done { .Ok(answer) => .Ok(answer), .Err(e) => .Err("${id}.${method}: ${e}") }
+                return answer
             }
         }
         .Err("inactive plugin ${id}")
