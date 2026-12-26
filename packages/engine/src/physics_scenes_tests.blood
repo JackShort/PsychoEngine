@@ -22,7 +22,7 @@ priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
 /// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
 /// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 40] = [
+priv const PLAYED_SCENES: [str; 41] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
     "actions-boxes", "changes", "mass",
@@ -30,7 +30,7 @@ priv const PLAYED_SCENES: [str; 40] = [
     "removed-round", "pieces",
     "walks", "walks-decks", "walks-hills", "walks-crowd",
     "hills", "water-dry", "water-dug", "water-sleep",
-    "water-fault", "water-load", "water-lying", "water-falls",
+    "water-fault", "water-load", "water-lying", "water-falls", "water-decks",
     "ship-fault", "ship-rest", "ship-doze", "ship-crowd", "ship-dynamic",
     "shape-convex", "solids-parts", "solids-asked", "solids-hills", "solids-pushed",
     "solids-tide", "solids-lake", "solids-afloat", "solids-pile",
@@ -75,6 +75,36 @@ priv fn SceneArea.holds(a: SceneArea, p: pe_math.Vec3) -> bool {
     p.x >= a.sides[0u64] && p.z >= a.sides[1u64] && p.x <= a.sides[2u64] && p.z <= a.sides[3u64]
 }
 
+/// A dry room that goes with a body, a box between two corners as the body sees them. It keeps the water
+/// from everybody but this body.
+priv struct SceneRoom {
+    body: str
+    from: [f32; 3]
+    to: [f32; 3]
+    /// Its samples still tell of water. Only the question for dry rooms knows better.
+    veiled: bool
+}
+
+/// Whether a place lies in the room, if its body is at `deck`.
+priv fn SceneRoom.holds(r: SceneRoom, p: pe_math.Vec3, deck: pe_plugin.DeckPlace) -> bool {
+    let d = p.sub(deck.at)
+    let x = -deck.turn.x
+    let y = -deck.turn.y
+    let z = -deck.turn.z
+    let tx = 2.0f32 * (y * d.z - z * d.y)
+    let ty = 2.0f32 * (z * d.x - x * d.z)
+    let tz = 2.0f32 * (x * d.y - y * d.x)
+    let at: [f32; 3] = [
+        d.x + deck.turn.w * tx + (y * tz - z * ty),
+        d.y + deck.turn.w * ty + (z * tx - x * tz),
+        d.z + deck.turn.w * tz + (x * ty - y * tx),
+    ]
+    for i in 0u64..3u64 {
+        if at[i] < r.from[i] || at[i] > r.to[i] { return false }
+    }
+    true
+}
+
 /// The water of a plugin, made of `+ - * /` and `floor` alone.
 priv struct SceneField {
     height: f32
@@ -91,6 +121,18 @@ priv struct SceneField {
     /// Waterfalls. Of the first only a sample tells, of the second the field does too.
     fall: Option<SceneArea>
     sheet: Option<SceneArea>
+    rooms: Vec<SceneRoom>
+}
+
+/// Whether a dry room keeps the water from `body` at this place.
+priv fn SceneField.is_dry(
+    f: SceneField, p: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>], also_veiled: bool,
+) -> bool {
+    for i in 0u64..f.rooms.len() {
+        if f.rooms[i].body == body || (f.rooms[i].veiled && !also_veiled) { continue }
+        if places[i] is .Some(deck) && f.rooms[i].holds(p, deck) { return true }
+    }
+    false
 }
 
 priv fn SceneField.falling(f: SceneField, times: f32) -> pe_plugin.WaterSurfaceSample {
@@ -125,6 +167,30 @@ impl pe_plugin.WaterField for SceneField {
     fn waterfall(f: SceneField, p: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
         if f.sheet is .Some(a) && a.holds(p) { return .Some(f.falling(2.0f32)) }
         .None
+    }
+
+    fn decks(f: SceneField) -> Vec<str> {
+        let out = Vec.new<str>()
+        for i in 0u64..f.rooms.len() { out.push(f.rooms[i].body.clone()) }
+        out
+    }
+
+    fn sample_for_body(
+        f: SceneField, p: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if f.is_dry(p, body, places, false) { return .None }
+        pe_plugin.WaterField.sample(f, p, seconds)
+    }
+
+    fn is_clipped_for_body(f: SceneField, p: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        f.is_dry(p, body, places, true)
+    }
+
+    fn waterfall_for_body(
+        f: SceneField, p: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if f.is_dry(p, body, places, true) { return .None }
+        pe_plugin.WaterField.waterfall(f, p)
     }
 }
 
@@ -168,8 +234,17 @@ priv fn read_scene_area(mut f: world.Fields, name: str) -> Option<SceneArea> {
     .Some(SceneArea { sides: [sides[0u64], sides[1u64], sides[2u64], sides[3u64]] })
 }
 
-priv fn read_scene_field(mut f: world.Fields) -> SceneField {
+priv fn read_scene_field(mut f: world.Fields, mut issues: Vec<world.Issue>) -> SceneField {
     let along = f.pair("along", [0.0f32, 0.0f32])
+    let none = [0.0f32, 0.0f32, 0.0f32]
+    let rooms = Vec.new<SceneRoom>()
+    for one in move f.objects("rooms") {
+        let body = one.text("body", "")
+        rooms.push(SceneRoom {
+            body: move body, from: one.triple("from", none), to: one.triple("to", none), veiled: one.flag("veiled", false)
+        })
+        one.end([], mut issues)
+    }
     SceneField {
         height: f.number("height", 0.0f32)
         amplitude: f.number("amplitude", 0.0f32)
@@ -182,6 +257,7 @@ priv fn read_scene_field(mut f: world.Fields) -> SceneField {
         inside: read_scene_area(mut f, "inside")
         fall: read_scene_area(mut f, "fall")
         sheet: read_scene_area(mut f, "sheet")
+        rooms: move rooms
     }
 }
 
@@ -226,7 +302,7 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
 
     let field: Option<SceneField> = .None
     if f.object("field") is .Some(part) {
-        field = .Some(read_scene_field(mut part))
+        field = .Some(read_scene_field(mut part, mut issues))
         part.end([], mut issues)
     }
 
