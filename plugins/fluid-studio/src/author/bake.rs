@@ -128,6 +128,8 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
         planes.iter().for_each(|p| out.extend(p.bytes()));
         Ok(out)
     })?;
+    // Fitting the flames, the motion and the size of the file takes a while too.
+    watch(&json!({"say":"packing"}))?;
     let head = kept.iter().position(|b| *b == b'\n').ok_or_else(|| anyhow::anyhow!("a kept film cannot be read"))?;
     let (film, ground): (Film, Ground) = serde_json::from_slice(&kept[..head])?;
     let (w, h) = (EDGES[0] / film.columns, EDGES[0] / film.rows);
