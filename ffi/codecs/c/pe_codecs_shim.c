@@ -17,6 +17,10 @@
 #if defined(__has_include) && __has_include(<brotli/encode.h>) && __has_include(<brotli/decode.h>)
 #include <brotli/decode.h>
 #include <brotli/encode.h>
+#if defined(__APPLE__)
+/* `optional=` in package.blood only works for ELF. This asks for the libraries here. */
+__asm__(".linker_option \"-lbrotlienc\"\n.linker_option \"-lbrotlidec\"");
+#endif
 #define PE_BROTLI_MODE PE_BROTLI_BACKEND_LIBBROTLI
 #elif defined(__APPLE__)
 #include <compression.h>
