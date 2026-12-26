@@ -194,4 +194,28 @@ pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
     out
 }
 
+/// A sky that is ready to be shown.
+pub struct SkyPackage {
+    /// What `read_sky` takes. Empty if there is none.
+    pub base: Vec<u8> = Vec.new<u8>()
+    /// What `decode_backdrop` takes: a finer picture for the sky alone. Empty if there is none.
+    pub finer: Vec<u8> = Vec.new<u8>()
+}
+
+/// `cook_sky` for the file of an asset, which may hold a finer picture of the same sky (`DMB1`).
+pub fn package_sky(data: [u8], plain: bool) -> SkyPackage fails { ArtError } {
+    if !starts_with4(data, 68u8, 77u8, 66u8, 49u8) { return SkyPackage { base: cook_sky(data, plain)? } }
+    if data.len() < 9u64 { fail .Truncated("invalid background source length") }
+    let size = read_u32_le(data, 4u64).to_u64()
+    if size > data.len() - 8u64 { fail .Truncated("incomplete base panorama") }
+    let raw = data[8u64..8u64 + size]
+    if !starts_with4(raw, 68u8, 77u8, 69u8, 49u8) { fail .InvalidData("expected an unfiltered background source") }
+    let base = cook_sky(raw, plain)?
+    let finer = Vec.with_capacity<u8>(data.len() - size + BACKDROP_HEADER)
+    for c in [68u8, 77u8, 68u8, 49u8] { finer.push(c) }
+    push_slice(mut finer, pe_codec.digest_bytes(base.view_of()))
+    push_slice(mut finer, data[8u64 + size..data.len()])
+    SkyPackage { base: move base, finer: move finer }
+}
+
 priv fn push_sky_word(mut out: Vec<u8>, w: u32) { for i in 0u32..4u32 { out.push((w >> (8u32 * i) & 255u32).to_u8()) } }

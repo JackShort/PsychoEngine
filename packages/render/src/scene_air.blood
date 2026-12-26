@@ -16,6 +16,8 @@ pub struct PictureAir {
     pub clouds: Option<PlanetClouds> = .None
     /// The sky that the project brings, in place of the one that is worked out
     pub own: Option<OwnSky> = .None
+    /// Its picture, for `Painter.hang_sky`. Without one it has the one colour of `own`.
+    pub sky: art.SkyPackage = art.SkyPackage {}
     /// `pe_atmosphere.ambient_gain` of the weather
     pub ambient_gain: f32 = 1.0f32
     pub decals: Vec<SceneDecal> = Vec.new<SceneDecal>()
@@ -27,7 +29,7 @@ pub struct PictureAir {
 }
 
 /// The air of a level when it opens, without the clouds, which `pe_atmosphere.ResolvedClouds` works
-/// out. The picture of its sky is for whoever can read files to install.
+/// out. The picture of its sky is for whoever can read files to add.
 pub fn PictureAir.of(e: world.Environment) -> PictureAir {
     let w = e.weather()
     let air = PictureAir { weather: FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }, ambient_gain: 1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow }
@@ -131,6 +133,17 @@ fn SceneAir.outlook(a: SceneAir) -> Outlook {
     }
 }
 
+/// Puts up the sky of a picture in place of the one before.
+fn SceneAir.hang(mut a: SceneAir, mut k: Keeper, file: art.SkyPackage, compact: bool) fails { SkyPictureError, art.ArtError, KeepError, pe_gpu_abi.AbiError } {
+    if a.own.is_empty() || !a.own[0u64].panorama {
+        let sky = SkyPicture.new(mut k, true, compact)?
+        if !a.own.is_empty() { a.own[0u64].free(mut k); a.own.clear() }
+        a.own.push(move sky)
+    }
+    a.own[0u64].install(mut k, file.base.view_of())?
+    if !compact && !file.finer.is_empty() { a.own[0u64].refine(mut k, art.decode_backdrop(file.finer.view_of())?)? }
+}
+
 /// The sky, the air and what lies on the ground, before the lamps of the frame are known. `count`
 /// counts the pictures, and `links` says where the relief of each texture lies. What the clouds need
 /// before the picture goes into `e`.
@@ -140,6 +153,8 @@ fn SceneAir.enter(
     let air = p.air
     if air.own is .Some(own) {
         if a.own.is_empty() { a.own.push(SkyPicture.new(mut k, false, p.tier.is_compact())?) }
+        // The finer picture of a sky comes some rows at a time.
+        let _ = a.own[0u64].add_rows(mut k)?
         f.show_sky(a.own[0u64], own, air.ambient_gain)
     }
     f.fill_air(air.weather, air.volumes)
@@ -205,4 +220,28 @@ fn SceneAir.record_air(a: SceneAir, mut e: pe_gpu_abi.CommandEncoder, f: FrameBl
 /// The clouds themselves, once the depth of the picture is done.
 fn SceneAir.record_clouds(a: SceneAir, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64) {
     if !a.clouds.is_empty() && frame_word_at(f, OFF_FRAME_CLOUD_SHELL + 80u64) != 0u32 { a.clouds[0u64].view.record(mut e, a.clouds[0u64].programs, turn) }
+}
+
+/// Shows the sky of a project from its picture, instead of the one before. A file with a fault leaves
+/// that as it was. The finer picture, which small devices do without, comes with the next pictures.
+pub fn Painter.hang_sky(mut t: Painter, mut k: Keeper, file: art.SkyPackage, compact: bool) -> Result<(), str> {
+    t.air.hang(mut k, file, compact) catch {
+        SkyPictureError.Size { wanted, width, height } => return .Err("a level of the sky is ${width} by ${height} instead of ${wanted} wide")
+        SkyPictureError.Gray { width } => return .Err("the level of the sky that is ${width} wide has no colours")
+        SkyPictureError.Stranger { what } => return .Err(what)
+        SkyPictureError.Undeclared => return .Err("the scene has no picture for its sky")
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        art.ArtError.InvalidData(s) | art.ArtError.InvalidFormat(s) | art.ArtError.InvalidDimensions(s) | art.ArtError.Truncated(s) | art.ArtError.Unsupported(s) | art.ArtError.LimitExceeded(s) => return .Err("the sky cannot be read: ${s}")
+        why => return .Err("the list of commands for the graphics card is full or wrong: ${why}")
+    }
+    .Ok(())
+}
+
+/// Sends more of a finer sky to the card, for a picture that waits for it. Says whether rows are still
+/// missing.
+pub fn Painter.refine_sky(mut t: Painter, mut k: Keeper) -> Result<bool, str> {
+    if t.air.own.is_empty() { return .Ok(false) }
+    let _ = t.air.own[0u64].add_rows(mut k) catch { e => return .Err("the finer sky cannot be shown: ${e}") }
+    .Ok(t.air.own[0u64].coming.image is .Some(_))
 }

@@ -463,6 +463,29 @@ priv fn halves(slot: u32, flags: u32, above: [u8; 3], below: [u8; 3]) -> Vec<u8>
     art.write_mat1_packet(slot, 64u32, flags, color.view_of(), maps.view_of(), packed.view_of())
 }
 
+priv fn flat_sky(w: u32, c: [u8; 3]) -> Vec<u8> fails { art.ArtError } {
+    let rgb = Vec.with_capacity<u8>((w * w / 2u32 * 3u32).to_u64())
+    for _ in 0u32..w * w / 2u32 { for i in 0u64..3u64 { rgb.push(c[i]) } }
+    art.jpeg_encode_baseline(rgb.view_of(), w, w / 2u32, 3u8, 90u32)?
+}
+
+/// The file of a sky in one colour, with a finer picture of it in another one.
+priv fn two_skies(base: [u8; 3], finer: [u8; 3]) -> Vec<u8> fails { art.ArtError } {
+    let whole = Vec.new<u8>()
+    for c in [68u8, 77u8, 69u8, 49u8] { whole.push(c) }
+    for level in 0u32..7u32 {
+        let image = flat_sky(2048u32 >> level, base)?
+        for i in 0u32..4u32 { whole.push((image.len().to_u32() >> (8u32 * i) & 255u32).to_u8()) }
+        art.push_slice(mut whole, image.view_of())
+    }
+    let out = Vec.new<u8>()
+    for c in [68u8, 77u8, 66u8, 49u8] { out.push(c) }
+    for i in 0u32..4u32 { out.push((whole.len().to_u32() >> (8u32 * i) & 255u32).to_u8()) }
+    art.push_slice(mut out, whole.view_of())
+    art.push_slice(mut out, flat_sky(4096u32, finer)?.view_of())
+    out
+}
+
 test "the renderer's own shaders draw a small scene on the real graphics card" {
     provide {
         std.sys.SystemFs,
@@ -524,6 +547,20 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
                 assert seen.rgba[gone + 2u64] > seen.rgba[gone] && std.i32.abs(seen.rgba[gone + 2u64].to_i32() - seen.rgba[sky + 2u64].to_i32()) < 12i32
             }
         }
+        // A sky from a file shows its finer picture, and small devices the plain one.
+        squares.air.own = .Some(pe_render.OwnSky { tint: pe_math.Vec3.one(), brightness: 1.0f32, ambient: 1.0f32, yaw: 0.0f32 })
+        squares.air.sky = art.package_sky(two_skies([150u8, 60u8, 60u8], [60u8, 150u8, 60u8])?.view_of(), true)?
+        for tier in [pe_render.QualityTier.Standard, pe_render.QualityTier.Compact] {
+            squares.tier = tier
+            match b.view_scene(squares, 1073741824u64) {
+                .Err(why) => assert why == "drawn"
+                .Ok(seen) => {
+                    let (sky, small) = ((120u64 * 480u64 + 400u64) * 4u64, tier.is_compact())
+                    let (most, less) = if small { (sky, sky + 1u64) } else { (sky + 1u64, sky) }
+                    assert seen.rgba[most] > seen.rgba[less] + 40u8
+                }
+            }
+        }
         // Without a single model as well.
         picture.models = pe_render.Models.none()
         let bare = b.view_scene(picture, 1073741824u64)
@@ -540,7 +577,7 @@ test "the renderer's own shaders draw a small scene on the real graphics card" {
         for k in 0u64..3u64 {
             let last = p.scene.entities.len() - 1u64
             if k > 0u64 { p.scene.entities[last].visual = .Some(world.VisualSpec { visible: false, ..world.VisualSpec.default() }) }
-            p.scene.entities[last].has_driver = k == 2u64
+            p.scene.entities[last].driver = if k == 2u64 { .Some(world.Driver {}) } else { .None }
             let air = pe_render.FirstAir.of(p, b.largest_binding(), false)
             match b.view_within(picture, pe_render.PoolLimits.shared(1073741824u64), StillOptions { warmup: 1u32 }, move air) {
                 .Err(why) => assert why == "drawn"

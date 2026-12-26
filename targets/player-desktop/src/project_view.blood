@@ -90,6 +90,21 @@ priv fn read_models(root: str, p: world.Project, mut textures: pe_render.Texture
     out
 }
 
+/// The sky that a project has as a picture, from the file of its asset.
+priv fn read_sky(root: str, p: world.Project, mut issues: Vec<world.Issue>) -> art.SkyPackage needs { std.sys.Fs } {
+    let .Some(sky) = p.game.environment.sky else { return art.SkyPackage {} }
+    let .Some(name) = sky.asset else { return art.SkyPackage {} }
+    let lacks = |message: str| world.Issue { path: "assets/${name}", message: message.clone() }
+    let .Some(a) = p.assets.get_view(name) else { issues.push(lacks("there is no such asset")); return art.SkyPackage {} }
+    let bytes = match move asset_bytes(root, a) {
+        .Ok(b) => move b
+        .Err(why) => { issues.push(lacks(why)); return art.SkyPackage {} }
+    }
+    art.package_sky(bytes.view_of(), sky.filter is .Some(.Box)) catch {
+        why => { issues.push(lacks("'${a.source}' is no sky that this version reads: ${why}")); art.SkyPackage {} }
+    }
+}
+
 /// The picture of a project before play begins, with everything that it lacks. Its textures are for
 /// whoever can read files to add, and so are the models in `library`.
 pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
@@ -108,6 +123,7 @@ pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32,
         terrain: move terrain
         models: move models
         lamps: move lamps
+        volumes: env.reflection_probes.clone()
         air: move air
         absent: pe_render.FWD_ABSENT_ALL
     }
@@ -128,6 +144,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     let library = read_models(root, read.project, mut textures, mut missing)
     let (picture, lacks) = project_picture(read.project, library, cli.width, cli.height)
     picture.textures = move textures
+    picture.air.sky = read_sky(root, read.project, mut missing)
     for i in 0u64..missing.len() { lines.push("${missing[i].path}: ${missing[i].message}") }
     for i in 0u64..lacks.len() { lines.push("${lacks[i].path}: ${lacks[i].message}") }
     let (choice, limits) = card.level(read.project)

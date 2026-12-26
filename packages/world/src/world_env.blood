@@ -553,6 +553,8 @@ pub fn reflection_resolution_for_tier(tier: RenderTier) -> u32 {
     }
 }
 
+/// A box whose shiny surfaces mirror what lies around one point in it. Lengths in metres.
+@derive(Eq)
 pub struct ReflectionProbe {
     pub id: str
     pub center: [f32; 3]
@@ -560,6 +562,30 @@ pub struct ReflectionProbe {
     pub capture: Option<[f32; 3]>
     pub fade: Option<f32>
     pub strength: f32
+}
+
+/// The probes of an environment. Each says what is wrong with it.
+fn Fields.reflection_probes(mut f: Fields) -> Vec<ReflectionProbe> {
+    let (out, names) = (Vec.new<ReflectionProbe>(), std.Set.with_capacity<str>(16u64))
+    for part in move f.objects("reflectionProbes") {
+        let own = move part
+        own.needs(["id", "center", "halfExtents"])
+        let p = ReflectionProbe {
+            id: own.text("id", ""), center: own.triple("center", [0.0f32; 3]), half_extents: own.triple("halfExtents", [1.0f32; 3])
+            capture: own.maybe_triple("capture"), fade: own.maybe_number("fade"), strength: own.within("strength", 1.0f32, 0.0f32, 1.0f32)
+        }
+        if !valid_id(p.id) || !names.insert(p.id.clone()) { own.issue("id", "needs to be a valid id that no other probe has") }
+        let (size, at) = (p.half_extents, p.origin().to_array())
+        let least = pe_math.f32_min(pe_math.f32_min(size[0u64], size[1u64]), size[2u64])
+        if !(least >= 0.05f32) { own.issue("halfExtents", "needs numbers from 0.05") }
+        for i in 0u64..3u64 {
+            if !(std.f32.abs(at[i] - p.center[i]) + 0.005f32 < size[i]) { own.issue("capture", "needs to be over 5 mm inside the box"); break }
+        }
+        if !(p.feather() >= 0.001f32 && p.feather() <= least) { own.issue("fade", "needs to fit inside halfExtents") }
+        own.end([], mut f.found)
+        out.push(move p)
+    }
+    out
 }
 
 @deterministic
